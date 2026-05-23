@@ -1,6 +1,6 @@
 import json
 from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Final, Literal, cast
+from typing import TYPE_CHECKING, Final, Literal, cast, overload
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
@@ -490,6 +490,53 @@ class FireworksAIConfig(FireworksAIMixin, OpenAIGPTConfig):
         return [self._fireworks_tool(tool) for tool in tools]
 
     @staticmethod
+    @overload
+    def _sanitize_tool_schema(node: Mapping[str, object]) -> Mapping[str, object]: ...
+
+    @staticmethod
+    @overload
+    def _sanitize_tool_schema(node: object) -> object: ...
+
+    @staticmethod
+    def _sanitize_tool_schema(node: object) -> object:
+        """Drop unsupported annotations without changing property names or literal data."""
+        if not isinstance(node, Mapping):
+            return node
+        schema: Final = cast(Mapping[str, object], node)  # cast-ok: JSON schema objects have string keys
+        return {
+            key: FireworksAIConfig._sanitize_tool_subschemas(key, value)
+            for key, value in schema.items()
+            if key != "title" and not (key == "default" and value is None)
+        }
+
+    @staticmethod
+    def _sanitize_tool_subschemas(key: str, value: object) -> object:
+        if key in {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"} and isinstance(
+            value, Mapping
+        ):
+            named: Final = cast(Mapping[str, object], value)  # cast-ok: JSON schema names are strings
+            return {name: FireworksAIConfig._sanitize_tool_schema(subschema) for name, subschema in named.items()}
+        if key in {"allOf", "anyOf", "oneOf", "prefixItems", "items"} and isinstance(value, list):
+            schemas: Final = cast(Sequence[object], value)  # cast-ok: JSON schema arrays have heterogeneous entries
+            return [FireworksAIConfig._sanitize_tool_schema(schema) for schema in schemas]
+        if key in {
+            "items",
+            "additionalItems",
+            "additionalProperties",
+            "unevaluatedItems",
+            "unevaluatedProperties",
+            "contains",
+            "not",
+            "if",
+            "then",
+            "else",
+            "propertyNames",
+            "contentSchema",
+        }:
+            return FireworksAIConfig._sanitize_tool_schema(value)
+        return value
+
+    @staticmethod
     def _fireworks_tool(tool: OpenAIChatCompletionToolParam) -> OpenAIChatCompletionToolParam:
         if tool.get("type") != "function":
             return tool
@@ -498,11 +545,15 @@ class FireworksAIConfig(FireworksAIMixin, OpenAIGPTConfig):
         unstrict_function: Final = cast(  # cast-ok: the same function definition minus `strict`
             ChatCompletionToolParamFunctionChunk, {key: value for key, value in function.items() if key != "strict"}
         )
-        new_function: Final[ChatCompletionToolParamFunctionChunk] = (
-            {**unstrict_function, "parameters": unpack_legacy_defs(params, copy=True)}
-            if isinstance(params, dict)
-            else unstrict_function
+        if not isinstance(params, dict):
+            return {**tool, "function": unstrict_function}
+        normalized: Final = cast(  # cast-ok: unpacking legacy definitions preserves JSON schema object keys
+            Mapping[str, object], unpack_legacy_defs(params, copy=True)
         )
+        new_function: Final[ChatCompletionToolParamFunctionChunk] = {
+            **unstrict_function,
+            "parameters": dict(FireworksAIConfig._sanitize_tool_schema(normalized)),
+        }
         return {**tool, "function": new_function}
 
     def _transform_messages_helper(
