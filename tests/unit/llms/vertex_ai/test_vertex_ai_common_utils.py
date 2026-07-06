@@ -29,12 +29,14 @@ from litellm.llms.vertex_ai.common_utils import (
     build_vertex_schema,
     convert_anyof_null_to_nullable,
     convert_vertex_datetime_to_openai_datetime,
+    enums_fit,
     gemini_row_flag,
+    get_vertex_interaction_id_from_url,
     get_vertex_location_from_url,
     get_vertex_project_id_from_url,
-    enums_fit,
     get_vertex_url,
     has_const,
+    is_vertex_interactions_route,
     needs_parameters_json_schema,
     parameters_json_schema_for,
     pop_vertex_request_labels,
@@ -4323,3 +4325,64 @@ def test_gemini_tool_mapping_keeps_a_true_property_nested_in_an_anyof_branch() -
     declared: Final = mapped["tools"][0]["function_declarations"][0]["parameters"]
     object_branch: Final = declared["properties"]["source"]["anyOf"][1]
     assert "evidence" in object_branch["properties"]
+
+
+class TestVertexInteractionsUrlClassification:
+    def test_is_interactions_route_create(self):
+        url = "/vertex_ai/v1beta1/projects/p/locations/global/interactions"
+        assert is_vertex_interactions_route(url) is True
+
+    def test_is_interactions_route_get(self):
+        url = "/vertex_ai/v1beta1/projects/p/locations/global/interactions/video-abc"
+        assert is_vertex_interactions_route(url) is True
+
+    def test_is_interactions_route_cancel(self):
+        url = "/vertex_ai/v1beta1/projects/p/locations/global/interactions/video-abc:cancel"
+        assert is_vertex_interactions_route(url) is True
+
+    def test_is_interactions_route_false_for_generate_content(self):
+        url = "/vertex_ai/v1/projects/p/locations/us/publishers/google/models/gemini-2.5-flash:generateContent"
+        assert is_vertex_interactions_route(url) is False
+
+    def test_get_interaction_id_from_get_url(self):
+        url = "/vertex_ai/v1beta1/projects/p/locations/global/interactions/video-abc"
+        assert get_vertex_interaction_id_from_url(url) == "video-abc"
+
+    def test_get_interaction_id_from_cancel_url(self):
+        url = "/vertex_ai/v1beta1/projects/p/locations/global/interactions/video-abc:cancel"
+        assert get_vertex_interaction_id_from_url(url) == "video-abc"
+
+    def test_get_interaction_id_none_for_create(self):
+        url = "/vertex_ai/v1beta1/projects/p/locations/global/interactions"
+        assert get_vertex_interaction_id_from_url(url) is None
+
+    def test_is_interactions_route_false_for_project_named_interactions(self):
+        url = "/vertex_ai/v1beta1/projects/interactions/locations/global/publishers/google/models/gemini-2.5-flash:generateContent"
+        assert is_vertex_interactions_route(url) is False
+
+    def test_get_interaction_id_none_for_project_named_interactions(self):
+        url = "/vertex_ai/v1beta1/projects/interactions/locations/global/publishers/google/models/m:generateContent"
+        assert get_vertex_interaction_id_from_url(url) is None
+
+    # Short form (no projects/locations in the URL, like generateContent);
+    # litellm fills project/location in from the resolved deployment.
+    def test_is_interactions_route_short_form_create(self):
+        assert is_vertex_interactions_route("v1beta1/interactions") is True
+
+    def test_is_interactions_route_short_form_get(self):
+        assert is_vertex_interactions_route("v1beta1/interactions/video-abc") is True
+
+    def test_is_interactions_route_short_form_cancel(self):
+        assert is_vertex_interactions_route("v1beta1/interactions/video-abc:cancel") is True
+
+    def test_is_interactions_route_short_form_with_query(self):
+        assert is_vertex_interactions_route("v1beta1/interactions?alt=sse") is True
+
+    def test_get_interaction_id_short_form_get(self):
+        assert get_vertex_interaction_id_from_url("v1beta1/interactions/video-abc") == "video-abc"
+
+    def test_get_interaction_id_short_form_cancel(self):
+        assert get_vertex_interaction_id_from_url("v1beta1/interactions/video-abc:cancel") == "video-abc"
+
+    def test_get_interaction_id_none_for_short_form_create(self):
+        assert get_vertex_interaction_id_from_url("v1beta1/interactions") is None
