@@ -16,6 +16,7 @@ from litellm.llms.a2a.common_utils import A2AError
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
+from litellm.utils import get_optional_params
 
 
 def _raw_response(text: str) -> MagicMock:
@@ -290,3 +291,28 @@ def test_estimated_usage_leaves_out_the_audio_a2a_never_sends():
         )
 
     assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)
+
+
+def test_a2a_only_claims_stream():
+    """A2A has no sampling params, so it must not advertise any.
+
+    Claiming one suppresses the UnsupportedParamsError and the value is
+    dropped without telling the caller.
+    """
+    supported = A2AConfig().get_supported_openai_params("test-agent")
+    assert "stream" in supported
+    for param in ("temperature", "max_tokens", "top_p"):
+        assert param not in supported
+
+
+@pytest.mark.parametrize("param,value", [("temperature", 0.5), ("max_tokens", 100), ("top_p", 0.9)])
+def test_a2a_sampling_params_raise(param, value):
+    """Sampling params should surface an error rather than vanish."""
+    with pytest.raises(litellm.UnsupportedParamsError):
+        get_optional_params(model="test-agent", custom_llm_provider="a2a", **{param: value})
+
+
+def test_a2a_stream_still_maps():
+    """stream is the one real param, it must survive."""
+    params = get_optional_params(model="test-agent", custom_llm_provider="a2a", stream=True)
+    assert params["stream"] is True
