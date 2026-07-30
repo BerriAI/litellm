@@ -147,6 +147,9 @@ class BaseConfig(ABC):
         """The supported OpenAI params that the endpoint at `api_base` rejects, for providers with more than one API."""
         return ()
 
+    def get_health_check_mode(self) -> str | None:
+        return None
+
     @classmethod
     def get_config(cls):
         class_attributes: Final[Mapping[str, object]] = types.MappingProxyType(cls.__dict__)
