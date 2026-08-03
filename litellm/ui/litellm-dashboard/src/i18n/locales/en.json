@@ -9239,7 +9239,7 @@
       "subtitle": "Access your LiteLLM Admin UI.",
       "defaultCredentials": {
         "title": "Default Credentials",
-        "body": "By default, Username is <username/> and Password is your set LiteLLM Proxy<masterkey/>.",
+        "body": "By default, the username is <username/> and the password is the LiteLLM Proxy <masterkey/> you set.",
         "help": "Need to set UI credentials or SSO? <docs>Check the documentation</docs>."
       },
       "worker": {
