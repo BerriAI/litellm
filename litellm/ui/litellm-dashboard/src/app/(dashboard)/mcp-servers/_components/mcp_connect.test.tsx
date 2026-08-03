@@ -1,13 +1,14 @@
 import React from "react";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi } from "vitest";
-import { NuqsTestingAdapter, type OnUrlUpdateFunction } from "nuqs/adapters/testing";
+import type { OnUrlUpdateFunction } from "nuqs/adapters/testing";
 import MCPConnect from "./mcp_connect";
-import { render, renderWithProviders, screen, waitFor, within } from "@/../tests/test-utils";
+import { renderWithProviders, screen, waitFor, within } from "@/../tests/test-utils";
 
 vi.mock("@/components/networking", () => ({
   getProxyBaseUrl: vi.fn().mockReturnValue("https://backend.example.com"),
   getGatewayBaseUrl: vi.fn().mockReturnValue("https://gateway.example.com"),
+  getProxyUISettings: vi.fn(),
 }));
 
 const activePanel = () => screen.getByRole("tabpanel");
@@ -74,16 +75,11 @@ describe("MCPConnect client tab URL state", () => {
 
   it("falls back to the first client and drops an unknown one from the URL", async () => {
     const onUrlUpdate = vi.fn<OnUrlUpdateFunction>();
-    render(
-      <NuqsTestingAdapter
-        searchParams="?connect_client=vim"
-        onUrlUpdate={onUrlUpdate}
-        hasMemory
-        resetUrlUpdateQueueOnMount={false}
-      >
-        <MCPConnect />
-      </NuqsTestingAdapter>,
-    );
+    renderWithProviders(<MCPConnect />, {
+      searchParams: "?connect_client=vim",
+      onUrlUpdate,
+      resetUrlUpdateQueueOnMount: false,
+    });
 
     expect(screen.getByRole("tab", { name: "OpenAI API" })).toHaveAttribute("aria-selected", "true");
     await waitFor(() => expect(onUrlUpdate).toHaveBeenCalled());
