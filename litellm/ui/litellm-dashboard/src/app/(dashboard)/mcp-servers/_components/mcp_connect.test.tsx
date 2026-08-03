@@ -1,9 +1,10 @@
 import React from "react";
 import userEvent from "@testing-library/user-event";
-import { describe, it, expect, vi } from "vitest";
+import { beforeEach, describe, it, expect, vi } from "vitest";
 import type { OnUrlUpdateFunction } from "nuqs/adapters/testing";
+import * as networking from "@/components/networking";
 import MCPConnect from "./mcp_connect";
-import { renderWithProviders, screen, waitFor, within } from "@/../tests/test-utils";
+import { renderWithProviders, screen, testQueryClient, waitFor, within } from "@/../tests/test-utils";
 
 vi.mock("@/components/networking", () => ({
   getProxyBaseUrl: vi.fn().mockReturnValue("https://backend.example.com"),
@@ -12,6 +13,45 @@ vi.mock("@/components/networking", () => ({
 }));
 
 const activePanel = () => screen.getByRole("tabpanel");
+
+describe("MCPConnect doc base URL", () => {
+  beforeEach(() => {
+    testQueryClient.clear();
+    vi.mocked(networking.getProxyBaseUrl).mockReturnValue("https://backend.example.com");
+    vi.mocked(networking.getGatewayBaseUrl).mockReturnValue("https://gateway.example.com");
+  });
+
+  it("prefers LITELLM_UI_API_DOC_BASE_URL over PROXY_BASE_URL for Server URL snippets", async () => {
+    vi.mocked(networking.getProxyUISettings).mockResolvedValue({
+      PROXY_BASE_URL: "https://proxy.example.com",
+      PROXY_LOGOUT_URL: "",
+      LITELLM_UI_API_DOC_BASE_URL: "https://docs.example.com",
+    });
+
+    renderWithProviders(<MCPConnect accessToken="test-token" />);
+
+    await waitFor(() => {
+      expect(screen.getAllByText("https://docs.example.com/mcp").length).toBeGreaterThan(0);
+    });
+    expect(screen.queryByText("https://proxy.example.com/mcp")).not.toBeInTheDocument();
+    expect(screen.queryByText("https://backend.example.com/mcp")).not.toBeInTheDocument();
+  });
+
+  it("falls back to PROXY_BASE_URL when docs URL is unset", async () => {
+    vi.mocked(networking.getProxyUISettings).mockResolvedValue({
+      PROXY_BASE_URL: "https://proxy.example.com",
+      PROXY_LOGOUT_URL: "",
+      LITELLM_UI_API_DOC_BASE_URL: null,
+    });
+
+    renderWithProviders(<MCPConnect accessToken="test-token" />);
+
+    await waitFor(() => {
+      expect(screen.getAllByText("https://proxy.example.com/mcp").length).toBeGreaterThan(0);
+    });
+    expect(screen.queryByText("https://backend.example.com/mcp")).not.toBeInTheDocument();
+  });
+});
 
 describe("MCPConnect routing", () => {
   it("uses the gateway for Responses and the backend for MCP server URLs", async () => {
