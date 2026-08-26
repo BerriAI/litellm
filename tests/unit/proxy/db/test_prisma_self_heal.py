@@ -270,30 +270,18 @@ async def test_run_reconnect_cycle_timeout_should_use_single_overall_budget(
 
 
 @pytest.mark.asyncio
-async def test_db_health_watchdog_should_trigger_reconnect_on_db_error(
-    mock_proxy_logging,
+async def test_db_health_watchdog_should_trigger_reconnect_on_engine_error(
+    mock_proxy_logging, mock_prisma_binary,
 ):
-    client = PrismaClient(
-        database_url="mock://test", proxy_logging_obj=mock_proxy_logging
-    )
-    client.db.query_raw = AsyncMock(side_effect=Exception("db connection dropped"))
+    status_request: Final = AsyncMock(side_effect=httpx.ConnectError("query engine unavailable"))
+    mock_prisma_binary.Prisma.return_value._engine.request = status_request
+    client: Final = PrismaClient(database_url="mock://test", proxy_logging_obj=mock_proxy_logging)
     client.attempt_db_reconnect = AsyncMock(return_value=True)
-    client._db_health_watchdog_interval_seconds = 1
     client._db_watchdog_reconnect_timeout_seconds = 7.0
-    client._db_health_watchdog_probe_timeout_seconds = 0.2
 
-    with (
-        patch(
-            "litellm.proxy.utils.asyncio.sleep",
-            AsyncMock(side_effect=[None, asyncio.CancelledError()]),
-        ),
-        patch(
-            "litellm.proxy.db.exception_handler.PrismaDBExceptionHandler.is_database_infrastructure_error",
-            return_value=True,
-        ),
-    ):
-        await client._db_health_watchdog_loop()
+    await client._db_health_watchdog_iteration()
 
+    status_request.assert_awaited_once_with("GET", "/status")
     client.attempt_db_reconnect.assert_awaited_once_with(
         reason="db_health_watchdog_connection_error",
         timeout_seconds=7.0,
@@ -307,23 +295,15 @@ async def test_db_health_watchdog_should_trigger_reconnect_on_probe_timeout(
     client = PrismaClient(
         database_url="mock://test", proxy_logging_obj=mock_proxy_logging
     )
-    client.db.query_raw = AsyncMock(side_effect=asyncio.TimeoutError())
+    client.writer_db.query_engine_status = AsyncMock(
+        side_effect=asyncio.TimeoutError()
+    )
     client.attempt_db_reconnect = AsyncMock(return_value=True)
     client._db_health_watchdog_interval_seconds = 1
     client._db_watchdog_reconnect_timeout_seconds = 9.0
     client._db_health_watchdog_probe_timeout_seconds = 0.2
 
-    with (
-        patch(
-            "litellm.proxy.utils.asyncio.sleep",
-            AsyncMock(side_effect=[None, asyncio.CancelledError()]),
-        ),
-        patch(
-            "litellm.proxy.db.exception_handler.PrismaDBExceptionHandler.is_database_infrastructure_error",
-            return_value=False,
-        ),
-    ):
-        await client._db_health_watchdog_loop()
+    await client._db_health_watchdog_iteration()
 
     client.attempt_db_reconnect.assert_awaited_once_with(
         reason="db_health_watchdog_connection_error",
@@ -564,7 +544,7 @@ async def test_db_health_watchdog_should_reconnect_degraded_writer(
     )
     writer = MagicMock()
     reader = MagicMock()
-    reader.query_raw = AsyncMock(return_value=[{"result": 1}])
+    writer.query_engine_status = AsyncMock(return_value={"status": "ok"})
     routing = RoutingPrismaWrapper(writer=writer, reader=reader)
     routing._writer_unavailable = True
     client.db = routing
@@ -592,7 +572,7 @@ async def test_db_health_watchdog_brings_a_bypassed_reader_back(
     from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 
     client: Final = PrismaClient(database_url="mock://test", proxy_logging_obj=mock_proxy_logging)
-    writer: Final = MagicMock()
+    writer: Final = MagicMock(query_engine_status=AsyncMock())
     writer.query_raw = AsyncMock(return_value=[{"transaction_read_only": "off"}])
     reader: Final = MagicMock()
     reader.iam_token_db_auth = False
@@ -629,7 +609,7 @@ async def test_db_health_watchdog_should_not_reconnect_healthy_writer(
     )
     writer = MagicMock()
     reader = MagicMock()
-    reader.query_raw = AsyncMock(return_value=[{"result": 1}])
+    writer.query_engine_status = AsyncMock(return_value={"status": "ok"})
     routing = RoutingPrismaWrapper(writer=writer, reader=reader)
     client.db = routing
     client.attempt_db_reconnect = AsyncMock(return_value=True)

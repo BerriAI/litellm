@@ -90,9 +90,15 @@ class Database:
         rust_database.install(native)
         return cls(prisma=prisma, native=native, tasks=(*writer_refresh, *reader_refresh))
 
-    async def unreachable_pools(self, round_trip_seconds: float) -> tuple[UnreachablePool, ...]:
+    async def unreachable_pools(
+        self, round_trip_seconds: float, *, reconnect_prisma: bool = False
+    ) -> tuple[UnreachablePool, ...]:
         checks: Final = (
-            _unreachable("Prisma", _ping_prisma(self.prisma, round_trip_seconds), round_trip_seconds),
+            _unreachable(
+                "Prisma",
+                _ping_prisma(self.prisma, round_trip_seconds, reconnect=reconnect_prisma),
+                round_trip_seconds,
+            ),
             *(
                 ()
                 if self.native is None
@@ -113,11 +119,11 @@ class Database:
                 await self.native.close()
 
 
-async def _ping_prisma(prisma: "PrismaClient", round_trip_seconds: float) -> None:
+async def _ping_prisma(prisma: "PrismaClient", round_trip_seconds: float, *, reconnect: bool) -> None:
     try:
         await asyncio.wait_for(prisma.health_check(), timeout=round_trip_seconds)
     except Exception as error:
-        if not PrismaDBExceptionHandler.is_database_transport_error(error):
+        if not reconnect or not PrismaDBExceptionHandler.is_database_transport_error(error):
             raise
         verbose_proxy_logger.warning("Prisma failed its database health check, attempting reconnect")
         await prisma.attempt_db_reconnect(
@@ -151,7 +157,9 @@ async def refuse_unreachable(
     raise_unless_tolerated: Callable[[Exception], None],
     round_trip_seconds: float = BOOT_PING_DEADLINE_SECONDS,
 ) -> None:
-    unreachable: Final = () if database is None else await database.unreachable_pools(round_trip_seconds)
+    unreachable: Final = (
+        () if database is None else await database.unreachable_pools(round_trip_seconds, reconnect_prisma=True)
+    )
     for failure in unreachable:
         verbose_proxy_logger.error(
             "The %s database pool cannot reach the database, so operations on it would fail on first use. Cause: %s",
