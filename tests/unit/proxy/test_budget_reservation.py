@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -5,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+import litellm
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.proxy._types import (
     LiteLLM_BudgetTable,
@@ -15,12 +17,16 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.common_utils.reset_budget_job import _model_access_group_counter_key
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.spend_tracking import budget_reservation
 from litellm.proxy.spend_tracking.budget_reservation import (
     _get_model_access_group_budget_counters,
+    cap_reservation_cost,
     estimate_request_max_cost,
     get_budget_window_start,
+    reconcile_budget_reservation,
     release_budget_reservation_on_cancel,
     reserve_budget_for_request,
+    reservation_cost_cap,
 )
 from litellm.proxy.utils import ProxyLogging
 from litellm.redis.stores.connection import connect
@@ -488,3 +494,211 @@ async def test_model_access_group_counter_accumulates_across_calls_without_a_res
     )
     assert counter_cache.get_local(counter_key) == pytest.approx(2.0)
     assert counter_cache.get_local(model_access_group_counter("")) is None
+
+
+COST_CAP_ENV: Final = "LITELLM_BUDGET_RESERVATION_MAX_COST_USD"
+
+
+@pytest.fixture()
+def cost_cap(monkeypatch: pytest.MonkeyPatch) -> Callable[[str | None], None]:
+    """Set (``None`` clears) the cost-cap override for one test; the parse cache is reset around every change."""
+
+    def _set(raw: str | None) -> None:
+        monkeypatch.delenv(COST_CAP_ENV, raising=False)
+        if raw is not None:
+            monkeypatch.setenv(COST_CAP_ENV, raw)
+        reservation_cost_cap.cache_clear()
+
+    yield _set
+    reservation_cost_cap.cache_clear()
+
+
+@pytest.mark.parametrize(("raw", "expected"), [("0.1", 0.1), ("12.5", 12.5), (" 2 ", 2.0)])
+def test_reservation_cost_cap_reads_a_positive_finite_override(cost_cap, raw: str, expected: float) -> None:
+    cost_cap(raw)
+
+    assert reservation_cost_cap() == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("raw", [None, "", "   ", "0", "-1"])
+def test_reservation_cost_cap_is_off_unless_the_override_is_positive(cost_cap, raw: str | None) -> None:
+    cost_cap(raw)
+
+    assert reservation_cost_cap() is None
+
+
+@pytest.mark.parametrize("raw", ["abc", "nan", "inf", "-inf"])
+def test_an_invalid_cost_cap_disables_the_cap_and_warns_once(cost_cap, raw: str) -> None:
+    """A bad value falls back to strict reservations instead of poisoning the counters, and the warning is emitted
+    once per worker rather than once per request."""
+
+    cost_cap(raw)
+    with patch.object(budget_reservation.verbose_proxy_logger, "warning") as warn:
+        assert reservation_cost_cap() is None
+        assert reservation_cost_cap() is None
+
+    warn.assert_called_once()
+    assert warn.call_args.args[-1] == raw
+
+
+def test_an_unknown_cost_estimate_passes_through_the_cap_unchanged(cost_cap) -> None:
+    """``None`` means the route has no token-priced estimate; the caller keeps its read-time enforcement fallback."""
+
+    cost_cap("0.1")
+
+    assert cap_reservation_cost(None, input_cost=0.5) is None
+
+
+def test_the_cap_only_shrinks_estimates_above_it(cost_cap) -> None:
+    cost_cap("0.1")
+
+    assert cap_reservation_cost(3.0, input_cost=0.05) == pytest.approx(0.1)
+    assert cap_reservation_cost(0.05, input_cost=0.05) == pytest.approx(0.05)
+
+
+def test_the_cap_never_shrinks_the_hold_below_the_input_cost(cost_cap) -> None:
+    """The engine records the cancel floor as min(input_cost, hold); a hold under the input cost would settle a
+    cancelled request for less than the provider already billed."""
+
+    cost_cap("0.1")
+
+    assert cap_reservation_cost(3.0, input_cost=0.5) == pytest.approx(0.5)
+    assert cap_reservation_cost(3.0) == pytest.approx(0.1)  # unknown input cost: the cap alone applies
+
+
+def test_without_an_override_nothing_is_capped(cost_cap) -> None:
+    cost_cap(None)
+
+    assert cap_reservation_cost(3.0, input_cost=0.5) == pytest.approx(3.0)
+
+
+def _install_native_key_store(monkeypatch: pytest.MonkeyPatch) -> SpendCounterStore:
+    """A key-level reservation runs on the native engine over the proxy's installed counter store."""
+
+    import litellm.proxy.proxy_server as ps
+
+    store: Final = SpendCounterStore(connect(None).spend_counters())
+    monkeypatch.setattr(ps, "spend_counter_store", store)
+    install_native_owner(store)
+    return store
+
+
+async def _reserve_with_estimates(
+    token: str, max_budget: float, reservation_cost: float, input_cost: float | None = None
+) -> dict | None:
+    key_cache: Final = UserApiKeyCache()
+    with (
+        patch(  # test-quality-ok: pin the worst-case estimate so the test exercises the cap alone
+            "litellm.proxy.spend_tracking.budget_reservation.estimate_request_max_cost",
+            return_value=reservation_cost,
+        ),
+        patch(  # test-quality-ok: pin the cancel-path floor the same way
+            "litellm.proxy.spend_tracking.budget_reservation.estimate_request_input_cost",
+            return_value=input_cost,
+        ),
+    ):
+        return await reserve_budget_for_request(
+            request_body=_request_body(),
+            route="/v1/chat/completions",
+            llm_router=None,
+            valid_token=UserAPIKeyAuth(token=token, spend=0.0, max_budget=max_budget),
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=key_cache,
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=key_cache),
+        )
+
+
+@pytest.mark.asyncio
+async def test_without_the_cap_the_reservation_keeps_its_worst_case_size(
+    spend_counter_state, native_budgets_on, monkeypatch, cost_cap
+) -> None:
+    store: Final = _install_native_key_store(monkeypatch)
+    cost_cap(None)
+
+    reservation: Final = await _reserve_with_estimates("key-cost-cap-off", max_budget=10.0, reservation_cost=3.0)
+
+    assert reservation is not None
+    assert reservation["reserved_cost"] == pytest.approx(3.0)
+    assert store.get_local("spend:key:key-cost-cap-off") == pytest.approx(3.0)
+
+
+@pytest.mark.asyncio
+async def test_a_worst_case_estimate_above_the_budget_no_longer_takes_the_whole_budget(
+    spend_counter_state, native_budgets_on, monkeypatch, cost_cap
+) -> None:
+    """The native engine clamps a hold to the remaining budget instead of refusing it, so one coding-agent request
+    that estimates above the whole key budget takes all of it and every later request is refused with
+    ``Current cost: <max_budget>`` while recorded spend is still near zero."""
+
+    _install_native_key_store(monkeypatch)
+
+    cost_cap(None)
+    uncapped: Final = await _reserve_with_estimates("key-cost-cap-uncapped", max_budget=30.0, reservation_cost=45.0)
+
+    assert uncapped is not None
+    assert uncapped["reserved_cost"] == pytest.approx(30.0)
+    with pytest.raises(litellm.BudgetExceededError):
+        await _reserve_with_estimates("key-cost-cap-uncapped", max_budget=30.0, reservation_cost=0.01)
+
+    cost_cap("1")
+    capped: Final = await _reserve_with_estimates("key-cost-cap-capped", max_budget=30.0, reservation_cost=45.0)
+
+    assert capped is not None
+    assert capped["reserved_cost"] == pytest.approx(1.0)
+    follow_up: Final = await _reserve_with_estimates("key-cost-cap-capped", max_budget=30.0, reservation_cost=0.01)
+
+    assert follow_up is not None
+
+
+@pytest.mark.asyncio
+async def test_a_capped_reservation_settles_to_the_true_cost_on_success(
+    spend_counter_state, native_budgets_on, monkeypatch, cost_cap
+) -> None:
+    """The cap only shrinks the in-flight hold; the success reconcile still lands what the request really cost."""
+
+    store: Final = _install_native_key_store(monkeypatch)
+    counter_key: Final = "spend:key:key-cost-cap-success"
+    cost_cap("0.1")
+
+    reservation: Final = await _reserve_with_estimates("key-cost-cap-success", max_budget=10.0, reservation_cost=3.0)
+
+    assert reservation is not None
+    assert reservation["reserved_cost"] == pytest.approx(0.1)
+    assert store.get_local(counter_key) == pytest.approx(0.1)
+
+    await reconcile_budget_reservation(budget_reservation=reservation, actual_cost=0.6)
+
+    assert store.get_local(counter_key) == pytest.approx(0.6)
+    assert reservation["finalized"] is True
+
+
+@pytest.mark.parametrize(("input_cost", "held", "settled"), [(0.5, 0.5, 0.5), (0.05, 0.1, 0.05)])
+@pytest.mark.asyncio
+async def test_a_cancelled_capped_request_pays_its_true_input_cost(
+    spend_counter_state, native_budgets_on, monkeypatch, cost_cap, input_cost, held, settled
+) -> None:
+    """By cancel time the provider already billed the input tokens, so the counter lands on the true input cost:
+    the hold is floored there when it exceeds the cap, and settles down to it when the cap is larger."""
+
+    store: Final = _install_native_key_store(monkeypatch)
+    token: Final = f"key-cost-cap-cancel-{input_cost}"
+    counter_key: Final = f"spend:key:{token}"
+    cost_cap("0.1")
+
+    reservation: Final = await _reserve_with_estimates(
+        token, max_budget=10.0, reservation_cost=3.0, input_cost=input_cost
+    )
+
+    assert reservation is not None
+    assert reservation["reserved_cost"] == pytest.approx(held)
+    assert store.get_local(counter_key) == pytest.approx(held)
+
+    await release_budget_reservation_on_cancel(reservation)
+
+    assert store.get_local(counter_key) == pytest.approx(settled)
+    assert reservation["finalized"] is True
+
+    await release_budget_reservation_on_cancel(reservation)  # idempotent once finalized
+    assert store.get_local(counter_key) == pytest.approx(settled)

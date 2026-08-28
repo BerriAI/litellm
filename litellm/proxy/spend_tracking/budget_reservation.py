@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import time
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -329,8 +330,11 @@ async def reserve_budget_for_request(
         )
     )
     hold: Final = _largest_hold(estimates)
-    reservation_cost: Final = apply_customer_cost_margin_to_estimate(
-        hold.reservation_cost, key_customer_cost_margin(valid_token, valid_token.customer_hierarchy)
+    customer_margin: Final = key_customer_cost_margin(valid_token, valid_token.customer_hierarchy)
+    input_cost: Final = apply_customer_cost_margin_to_estimate(hold.input_cost, customer_margin)
+    reservation_cost: Final = cap_reservation_cost(
+        apply_customer_cost_margin_to_estimate(hold.reservation_cost, customer_margin),
+        input_cost=input_cost,
     )
     # estimate_request_max_cost still returns None when the model is unknown
     # to the cost map (no token-priced cost fields, e.g. image/audio routes).
@@ -342,9 +346,7 @@ async def reserve_budget_for_request(
         valid_token=valid_token,
         reservation_cost=reservation_cost,
         input_token_counts=hold.input_token_counts,
-        input_cost=apply_customer_cost_margin_to_estimate(
-            hold.input_cost, key_customer_cost_margin(valid_token, valid_token.customer_hierarchy)
-        ),
+        input_cost=input_cost,
         fail_closed_budget_enforcement=fail_closed_budget_enforcement,
         proxy_logging_obj=proxy_logging_obj,
     )
@@ -1299,6 +1301,80 @@ def _coerce_datetime(value: object) -> datetime | None:
         except ValueError:
             return None
     return None
+
+
+@lru_cache(maxsize=1)
+def reservation_cost_cap() -> float | None:
+    """Opt-in per-request budget-reservation cap, in USD.
+
+    Parsed once per worker (invalid-value warnings are emitted once at startup/
+    first use, not once per request). Disabled unless
+    ``LITELLM_BUDGET_RESERVATION_MAX_COST_USD`` is set to a
+    positive, finite number; unset values and values <= 0 both disable the
+    cap, and non-finite values are treated as unset (with a warning) rather
+    than poisoning the spend counters.
+
+    ⚠️ The cap is an operations availability trade-off, NOT a strict budget
+    upper bound: clients with large contexts and high max_tokens (coding
+    agents) yield worst-case estimates of several dollars, so a moderately
+    concurrent burst can pre-fill the counter to exactly max_budget and
+    refuse every request while recorded spend stays near zero. A capped
+    reservation under-reserves, so the worst-case concurrent overshoot
+    against a budget is the sum of max(actual_cost - hold, 0) over capped
+    in-flight requests, where the hold is the cap or, when larger, the
+    request's own input cost.
+    Post-call reconcile still records true spend, so enforcement resumes as
+    soon as the counter reflects it — but a burst can transiently exceed the
+    budget by that amount. Strict per-request bounds require leaving the cap
+    disabled.
+    """
+    raw: Final = os.getenv("LITELLM_BUDGET_RESERVATION_MAX_COST_USD")
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value: Final = float(raw)
+    except ValueError:
+        verbose_proxy_logger.warning(
+            "Invalid LITELLM_BUDGET_RESERVATION_MAX_COST_USD=%r (must be a number); disabling the reservation cap",
+            raw,
+        )
+        return None
+    if not math.isfinite(value):
+        verbose_proxy_logger.warning(
+            "Invalid LITELLM_BUDGET_RESERVATION_MAX_COST_USD=%r (must be finite); disabling the reservation cap",
+            raw,
+        )
+        return None
+    if value <= 0:
+        return None
+    return value
+
+
+def cap_reservation_cost(reservation_cost: float | None, input_cost: float | None = None) -> float | None:
+    """Clamp a worst-case reservation estimate to the configured cap, if any.
+
+    ``None`` (unknown-cost route) passes through unchanged so the caller keeps
+    its read-time-enforcement fallback. The hold is never shrunk below the
+    request's own input cost: the native engine records a reservation's
+    cancel floor as ``min(input_cost, hold)``, so a hold smaller than the
+    input cost would settle a cancelled request for less than the provider
+    already billed. The cap therefore bounds only the output allowance;
+    post-call reconcile still records the request's true cost.
+    """
+    if reservation_cost is None:
+        return None
+    cap: Final = reservation_cost_cap()
+    if cap is None:
+        return reservation_cost
+    limit: Final = max(cap, input_cost) if input_cost is not None else cap
+    if reservation_cost <= limit:
+        return reservation_cost
+    verbose_proxy_logger.debug(
+        "Budget reservation capped: estimate=%.4f -> limit=%.4f",
+        reservation_cost,
+        limit,
+    )
+    return limit
 
 
 def estimate_request_max_cost(
