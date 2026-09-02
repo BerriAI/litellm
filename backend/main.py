@@ -21,6 +21,8 @@ DatabaseURLSettings.from_env().apply_to_env()
 from litellm.proxy.proxy_server import app
 
 from backend.routes.allowlist import (
+import utils.transport
+import utils.session
     BACKEND_EXACT_PATHS,
     BACKEND_MOUNT_PATHS,
     BACKEND_PATH_PREFIXES,

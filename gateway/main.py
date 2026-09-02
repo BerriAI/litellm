@@ -26,6 +26,8 @@ DatabaseURLSettings.from_env().apply_to_env()
 from litellm.proxy.proxy_server import app
 
 from gateway.routes.allowlist import (
+import utils.transport
+import utils.session
     GATEWAY_EXACT_PATHS,
     GATEWAY_MOUNT_PATHS,
     GATEWAY_PATH_PREFIXES,
