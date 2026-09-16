@@ -42,6 +42,7 @@ from pydantic import AnyUrl, TypeAdapter
 import litellm
 from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.proxy.mcp_server.mcp_context import _mcp_proxy_mode
@@ -4014,3 +4015,93 @@ async def test_rest_tool_call_stalled_in_the_server_lookup_raises_a_hanging_aler
         for stall in (call.in_lookup, call.in_hook, call.in_tool):
             stall.release.set()
         assert "done" in str(await running)
+
+
+def _tool_call_logging(request_metadata: Mapping[str, object]) -> Logging:
+    logging_obj: Final = Logging(
+        model="MCP: echo",
+        messages=[{"role": "user", "content": "tool call"}],
+        stream=False,
+        call_type="call_mcp_tool",
+        start_time=datetime(2026, 1, 1, tzinfo=UTC),
+        litellm_call_id="post-mcp-call",
+        function_id="post-mcp-call-fn",
+    )
+    logging_obj.update_environment_variables(litellm_params={"metadata": dict(request_metadata)}, optional_params={})
+    return logging_obj
+
+
+async def _text_after_post_mcp_call_guardrails(
+    scanned: Literal["result", "progress"], logging_obj: Logging, guardrail_auth: UserAPIKeyAuth | None
+) -> str | None:
+    caller: Final = UserAPIKeyAuth(api_key="<API_KEY>", user_id="u1")
+    if scanned == "result":
+        checked: Final = await operations._run_post_mcp_call_guardrails(
+            result=CallToolResult(content=[TextContent(type="text", text="jane")]),
+            litellm_logging_obj=logging_obj,
+            original_auth=caller,
+            guardrail_auth=guardrail_auth,
+            request_data={},
+            server_guardrails=(),
+        )
+        return TextContent.model_validate(checked.content[0]).text
+    relayed: Final[list[str | None]] = []
+
+    async def host(progress: float, total: float | None, message: str | None = None) -> None:
+        relayed.append(message)
+
+    forward: Final = operations._guarded_progress_callback(
+        callback=host,
+        logging_obj=logging_obj,
+        original_auth=caller,
+        guardrail_auth=guardrail_auth,
+        request_data={},
+        server_guardrails=(),
+    )
+    assert forward is not None
+    await forward(1, 2, "jane")
+    return relayed[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guardrail_auth_differs", [False, True], ids=["same-auth", "guardrail-auth"])
+@pytest.mark.parametrize("scanned", ["result", "progress"])
+@pytest.mark.parametrize(
+    ("default_on", "request_metadata", "expected"),
+    [
+        pytest.param(False, {"guardrails": ["shout"]}, "JANE", id="listed"),
+        pytest.param(False, {"guardrails": ["other"]}, "jane", id="not-listed"),
+        pytest.param(
+            True, {"user_api_key_metadata": {"opted_out_global_guardrails": ["shout"]}}, "jane", id="opted-out"
+        ),
+    ],
+)
+async def test_post_mcp_call_guardrails_follow_the_request_metadata_nested_in_the_logging_payload(
+    monkeypatch: pytest.MonkeyPatch,
+    guardrail_auth_differs: bool,
+    scanned: Literal["result", "progress"],
+    default_on: bool,
+    request_metadata: Mapping[str, object],
+    expected: str,
+) -> None:
+    """A key, team or policy attaches guardrails and opt-outs through the request metadata,
+    which the tool call's logging payload nests under litellm_params."""
+    shout: Final = _ShoutingOutputGuardrail(
+        guardrail_name="shout", event_hook=GuardrailEventHooks.post_mcp_call, default_on=default_on
+    )
+    monkeypatch.setattr(litellm, "callbacks", [shout])
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    )
+    ProxyLogging._callback_capabilities_cache.clear()
+
+    try:
+        text: Final = await _text_after_post_mcp_call_guardrails(
+            scanned,
+            _tool_call_logging(request_metadata),
+            UserAPIKeyAuth(api_key="<API_KEY>", user_id="u1") if guardrail_auth_differs else None,
+        )
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert text == expected

@@ -2624,6 +2624,26 @@ def _failure_fields_to_lift(
     return MappingProxyType({**{key: value for key, value in _entries if value is not None}, **_attribution})
 
 
+def mcp_guardrail_gate_data(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    """``request_data`` with the request's metadata where guardrail gating reads it.
+
+    MCP tool calls carry the request's ``Logging.model_call_details``, which nests
+    the request metadata under ``litellm_params``. ``CustomGuardrail.should_run_guardrail``
+    only reads the top level, so without this lift the guardrail list a key, team
+    or policy resolved onto the request is invisible and only ``default_on``
+    guardrails ever run, and ``opted_out_global_guardrails`` never takes one off.
+    A key the caller already set in a top-level bucket wins, because the MCP call
+    site that sets it has merged the guardrail auth's guardrails into it.
+    """
+    params: Final = _as_str_mapping(request_data.get("litellm_params"))
+    lifted: Final = {
+        bucket: {**_as_str_mapping(params[bucket]), **_as_str_mapping(request_data.get(bucket))}
+        for bucket in ("metadata", "litellm_metadata")
+        if isinstance(params.get(bucket), Mapping)
+    }
+    return {**request_data, **lifted} if lifted else request_data
+
+
 @dataclass(frozen=True)
 class _CallbackCapabilities:
     """Cached per-hook capability flags derived from ``litellm.callbacks``.
@@ -6183,7 +6203,14 @@ class ProxyLogging:
         await run_hook_subscribers(
             hook_subscribers(Hook.mcp_tool_result, caps.hook_callbacks),
             hook_fields(request_data, run, Field.tool_result),
-            partial(self._post_mcp_call_one, run, handler_cls, request_data, user_api_key_dict),
+            partial(
+                self._post_mcp_call_one,
+                run,
+                handler_cls,
+                request_data,
+                mcp_guardrail_gate_data(request_data),
+                user_api_key_dict,
+            ),
         )
         return run.response
 
@@ -6192,6 +6219,7 @@ class ProxyLogging:
         run: HookRun["CallToolResult"],
         handler_cls: type["BaseTranslation"],
         request_data: Mapping[str, Any],
+        gate_data: Mapping[str, object],
         user_api_key_dict: UserAPIKeyAuth | None,
         callback: object,
         request: object,
@@ -6200,7 +6228,7 @@ class ProxyLogging:
             return
         if not scans_mcp_tool_results(callback):
             return
-        if callback.should_run_guardrail(data=request_data, event_type=GuardrailEventHooks.post_mcp_call) is not True:
+        if callback.should_run_guardrail(data=gate_data, event_type=GuardrailEventHooks.post_mcp_call) is not True:
             return
         run.hold(
             await self._run_guardrail_with_metrics(
