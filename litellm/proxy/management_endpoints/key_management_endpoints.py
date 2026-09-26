@@ -1473,6 +1473,20 @@ async def validate_team_id_used_in_service_account_request(
     return True
 
 
+def _key_expiration_exceeds_limit(
+    data: GenerateKeyRequest | UpdateKeyRequest, maximum_duration: str, fill_defaults: bool
+) -> bool:
+    if data.duration:
+        return False
+    if not fill_defaults and data.duration is None and "duration" in data.model_fields_set:
+        return True
+    if data.expires is None:
+        return not fill_defaults and "expires" in data.model_fields_set
+    expires: Final = data.expires if data.expires.tzinfo is not None else data.expires.replace(tzinfo=timezone.utc)
+    maximum_expiration: Final = datetime.now(timezone.utc) + timedelta(seconds=duration_in_seconds(maximum_duration))
+    return expires > maximum_expiration
+
+
 def _enforce_upperbound_key_params(
     data: GenerateKeyRequest | UpdateKeyRequest,
     fill_defaults: bool = True,
@@ -1507,7 +1521,20 @@ def _enforce_upperbound_key_params(
     if upperbound is None:
         return
 
-    _enforce_duration_upperbound(data, "duration", data.duration, upperbound.duration, fill_defaults=fill_defaults)
+    maximum_duration: Final = upperbound.duration
+    if maximum_duration is not None and _key_expiration_exceeds_limit(data, maximum_duration, fill_defaults):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": f"expires is over max limit set in config - max_duration={maximum_duration}"},
+        )
+
+    _enforce_duration_upperbound(
+        data,
+        "duration",
+        data.duration,
+        maximum_duration,
+        fill_defaults=fill_defaults and data.expires is None,
+    )
     _enforce_numeric_upperbound(data, "max_budget", data.max_budget, upperbound.max_budget, fill_defaults=fill_defaults)
     _enforce_numeric_upperbound(
         data,
@@ -1730,6 +1757,7 @@ async def _common_key_generation_helper(
                     or key not in data.model_fields_set
                     or user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
                 )
+                and (key != "duration" or data.expires is None)
                 and key
                 in [
                     "max_budget",
