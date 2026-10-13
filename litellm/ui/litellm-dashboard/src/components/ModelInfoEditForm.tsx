@@ -411,6 +411,18 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
               t("modelInfoEditForm.fields.streamTimeout.placeholder"),
               localModelData.litellm_params?.stream_timeout,
             )}
+            {numberField(
+              "weight",
+              t("modelInfoEditForm.fields.weight.label"),
+              t("modelInfoEditForm.fields.weight.placeholder"),
+              localModelData.litellm_params?.weight,
+            )}
+            {numberField(
+              "order",
+              t("modelInfoEditForm.fields.order.label"),
+              t("modelInfoEditForm.fields.order.placeholder"),
+              localModelData.litellm_params?.order,
+            )}
 
             <div>
               <FieldLabel>{t("modelInfoEditForm.fields.modelAccessGroups.label")}</FieldLabel>
