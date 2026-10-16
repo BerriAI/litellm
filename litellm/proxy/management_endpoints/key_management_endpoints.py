@@ -2044,7 +2044,8 @@ async def _common_key_generation_helper(
         )
         response = await generate_key_helper_fn(
             request_type="key",
-            **data_json,
+            expires=data.expires,
+            **{key: value for key, value in data_json.items() if key != "expires"},
             table_name="key",
             llm_router=llm_router,
             actor=user_api_key_dict,
