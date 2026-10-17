@@ -65,6 +65,7 @@ from litellm.llms.anthropic.messages.utils import (
     message_fields,
     object_items,
     reject_messages_that_are_not_objects,
+    search_result_fields,
     search_result_inner_texts,
 )
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
@@ -156,6 +157,16 @@ class ToolResultSearchResultTextTarget:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolResultSearchResultFieldTarget:
+    """The title or source string of a search_result block inside a tool_result."""
+
+    msg_idx: int
+    content_idx: int
+    block_idx: int
+    field: Literal["title", "source"]
+
+
+@dataclass(frozen=True, slots=True)
 class SystemStringTarget:
     pass
 
@@ -177,6 +188,7 @@ MessageTextTarget = (
     | ToolResultStringTarget
     | ToolResultBlockTextTarget
     | ToolResultSearchResultTextTarget
+    | ToolResultSearchResultFieldTarget
 )
 InputWriteBackTarget = SystemStringTarget | SystemBlockTextTarget | MessageTextTarget
 
@@ -673,6 +685,9 @@ def _write_back_message_text(message: _WritableMessage, target: MessageTextTarge
         case ToolResultSearchResultTextTarget(content_idx=content_idx, block_idx=block_idx, inner_idx=inner_idx):
             if isinstance(content, list):
                 content[content_idx]["content"][block_idx]["content"][inner_idx]["text"] = response
+        case ToolResultSearchResultFieldTarget(content_idx=content_idx, block_idx=block_idx, field=field):
+            if isinstance(content, list):
+                content[content_idx]["content"][block_idx][field] = response
         case _:
             assert_never(target)
 
@@ -1785,10 +1800,17 @@ class AnthropicMessagesHandler(BaseTranslation):
 
     @staticmethod
     def _search_result_texts(block: object, msg_idx: int, content_idx: int, block_idx: int) -> tuple[ScannedText, ...]:
-        """The text blocks a search_result carries, each written back to its own place."""
-        return tuple(
-            ScannedText(text, ToolResultSearchResultTextTarget(msg_idx, content_idx, block_idx, inner_idx))
-            for inner_idx, text in search_result_inner_texts(block)
+        """The title, source and text blocks a search_result carries, each written back to its own place."""
+        fields: Final = search_result_fields(block)
+        return (
+            *(
+                ScannedText(value, ToolResultSearchResultFieldTarget(msg_idx, content_idx, block_idx, field))
+                for field, value in fields
+            ),
+            *(
+                ScannedText(text, ToolResultSearchResultTextTarget(msg_idx, content_idx, block_idx, inner_idx))
+                for inner_idx, text in search_result_inner_texts(block)
+            ),
         )
 
     @staticmethod
@@ -1840,7 +1862,8 @@ class AnthropicMessagesHandler(BaseTranslation):
                     | ContentBlockTextTarget()
                     | ToolResultStringTarget()
                     | ToolResultBlockTextTarget()
-                    | ToolResultSearchResultTextTarget() as message_target
+                    | ToolResultSearchResultTextTarget()
+                    | ToolResultSearchResultFieldTarget() as message_target
                 ):
                     _write_back_message_text(messages[message_target.msg_idx], message_target, guardrail_response)
                 case _:
