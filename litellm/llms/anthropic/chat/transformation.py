@@ -3067,9 +3067,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
         request_body: Final = {
             "model": model,
-            "messages": anthropic_messages,
             **{key: value for key, value in request_params.items() if key != "extra_body"},
             **({} if marked_tools is None else {"tools": list(marked_tools)}),
+            "messages": anthropic_messages,
         }
         self._apply_output_config(data=request_body, model=model, optional_params=optional_params)
         admitted: Final = admitted_extra_body(extra_body, request_body, drop_params)
