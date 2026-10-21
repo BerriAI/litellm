@@ -2090,7 +2090,7 @@ async def _authorize_test_connection(
     request_litellm_params: Mapping[str, object],
     requested_mode: str | None,
 ) -> bool:
-    """Returns True when a non-admin was admitted to probe a team-less deployment as configured."""
+    """Returns True when an internal user was admitted to probe a team-less deployment as configured."""
     from litellm.proxy.management_endpoints.model_management_endpoints import (
         ModelManagementAuthChecks,
     )
@@ -2106,6 +2106,7 @@ async def _authorize_test_connection(
     except HTTPException as management_denial:
         if (
             management_denial.status_code != 403
+            or user_api_key_dict.user_role != LitellmUserRoles.INTERNAL_USER
             or configured_model_name is None
             or not _probe_is_configured_deployment(
                 model_params=model_params,

@@ -4319,6 +4319,38 @@ async def test_test_model_connection_denies_internal_user_without_model_access()
 
 
 @pytest.mark.asyncio
+async def test_test_model_connection_keeps_view_only_users_out_of_the_probe():
+    from fastapi import HTTPException
+
+    health_check = AsyncMock()
+
+    with (
+        _probe_environment(
+            _configured_non_team_deployment(),
+            key_check=AsyncMock(return_value=True),
+            user_lookup=AsyncMock(return_value=None),
+            user_check=AsyncMock(return_value=True),
+            health_check=health_check,
+        ),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await health_test_model_connection(
+            request=MagicMock(),
+            mode="chat",
+            litellm_params={"model": "openai/gpt-4o"},
+            model_info={"id": "non-team-deployment-id"},
+            user_api_key_dict=UserAPIKeyAuth(
+                token="view-only-token",
+                user_id="view-only-user",
+                user_role=LitellmUserRoles.INTERNAL_USER_VIEW_ONLY,
+            ),
+        )
+
+    assert exc_info.value.status_code == 403
+    health_check.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "litellm_params, mode",
     [
