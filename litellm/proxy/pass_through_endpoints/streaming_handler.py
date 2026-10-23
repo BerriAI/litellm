@@ -32,6 +32,7 @@ from .background_response_creator import (
     SettlesForCreator,
     leaves_the_caller_unbilled,
 )
+from .bounded_chunk_buffer import BoundedChunkBuffer
 from .llm_provider_handlers.anthropic_passthrough_logging_handler import (
     AnthropicPassthroughLoggingHandler,
 )
@@ -69,7 +70,7 @@ class RouteStreamingLogging(Protocol):
         request_body: dict[str, object],
         endpoint_type: EndpointType,
         start_time: datetime,
-        raw_bytes: list[bytes],
+        raw_bytes: Sequence[bytes],
         end_time: datetime,
     ) -> Coroutine[None, None, None]: ...
 
@@ -245,7 +246,7 @@ class PassThroughStreamingHandler:
             route_streaming_logging or PassThroughStreamingHandler.route_streaming_logging_to_handler
         )
         PassThroughStreamingHandler._retain_anthropic_response_headers(response, endpoint_type, litellm_logging_obj)
-        raw_bytes: Final[list[bytes]] = []
+        raw_bytes: Final = BoundedChunkBuffer(litellm.pass_through_max_logged_stream_bytes)
         resolved_request_body: Final[dict[str, object]] = request_body or {}
 
         def _build_logging_coroutine() -> Coroutine[None, None, None]:
@@ -367,6 +368,7 @@ class PassThroughStreamingHandler:
             # a success would double-log the same request.
             if not logging_scheduled and raw_bytes and response.status_code < 400:
                 logging_scheduled = True
+                PassThroughStreamingHandler._warn_if_truncated(raw_bytes, url_route)
                 await PassThroughStreamingHandler._log_stream_end(
                     litellm_logging_obj=litellm_logging_obj,
                     endpoint_type=endpoint_type,
@@ -466,6 +468,17 @@ class PassThroughStreamingHandler:
         details: Final = logging_obj.model_call_details
         if endpoint_type == EndpointType.ANTHROPIC and response_headers is not None:
             details["response_headers"] = dict(response_headers)
+
+    @staticmethod
+    def _warn_if_truncated(raw_bytes: BoundedChunkBuffer, url_route: str) -> None:
+        if raw_bytes.truncated:
+            verbose_proxy_logger.warning(
+                "Pass-through stream for %s was %s bytes; only the first and last %s bytes are kept for logging "
+                "(litellm.pass_through_max_logged_stream_bytes)",
+                url_route,
+                raw_bytes.total_bytes,
+                raw_bytes.retained_bytes,
+            )
 
     @staticmethod
     def _error_frame_closed_at(endpoint_type: EndpointType, raw_bytes: Sequence[bytes]) -> tuple[str, str, int] | None:
