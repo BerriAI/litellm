@@ -7,6 +7,7 @@ from typing import Final, Literal, Protocol
 import httpx
 from pydantic import TypeAdapter
 
+import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import (
