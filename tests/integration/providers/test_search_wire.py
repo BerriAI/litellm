@@ -257,6 +257,9 @@ _EXPECTED_TAVILY_RESPONSE: Final = {
             "snippet": "Route traffic [...] track spend",
             "date": None,
             "last_updated": None,
+            "raw_content": "# Gateway guide\n\nRoute traffic and track spend.",
+            "score": 0.83,
+            "favicon": "https://result.invalid/favicon.ico",
         },
         {
             "title": "Unfetched",
@@ -264,8 +267,10 @@ _EXPECTED_TAVILY_RESPONSE: Final = {
             "snippet": "Excerpt",
             "date": None,
             "last_updated": None,
+            "raw_content": None,
         },
     ],
+    "provider_metadata": _TAVILY_ENVELOPE,
 }
 
 
@@ -280,6 +285,34 @@ def _create_tavily_tool(gateway: Gateway, scenario: Scenario, name: str, api_bas
         },
     )
     scenario.cleanups.callback(gateway.request, "DELETE", f"/search_tools/{created['search_tool_id']}")
+
+
+def test_tavily_raw_content_score_favicon_and_response_envelope_reach_the_caller_on_every_route_spelling(
+    gateway: Gateway,
+) -> None:
+    def respond(request: Request) -> Reply:
+        assert (request.method, request.target) == ("POST", "/tavily/search"), request.target
+        assert request.headers["authorization"] == f"Bearer {_TAVILY_KEY}", request.headers
+        assert json.loads(request.body) == {"query": _QUERY, "max_results": 2, **_TAVILY_OPTIONS}, request.body
+        return Reply(body=json.dumps({**_TAVILY_ENVELOPE, "results": list(_TAVILY_RESULTS)}).encode())
+
+    tool: Final = f"tavily-tool-{uuid.uuid4().hex}"
+    body: Final = {"query": _QUERY, "max_results": 2, **_TAVILY_OPTIONS}
+    with wire_server(respond) as wire, gateway.scenario() as scenario:
+        _create_tavily_tool(gateway, scenario, tool, f"{wire.url}/tavily")
+        spellings: Final = (
+            (f"/v1/search/{tool}", body),
+            (f"/search/{tool}", body),
+            ("/v1/search", {"search_tool_name": tool, **body}),
+            ("/search", {"model": tool, **body}),
+        )
+        for path, payload in spellings:
+            response = gateway.request("POST", path, payload)
+            assert response.status_code == 200, f"{path}: {response.text}"
+            assert json.loads(response.content) == _EXPECTED_TAVILY_RESPONSE, f"{path}: {response.text}"
+        assert [(request.method, request.target) for request in wire.drain()] == [("POST", "/tavily/search")] * len(
+            spellings
+        )
 
 
 def _tavily_reply(request: Request) -> Reply:
