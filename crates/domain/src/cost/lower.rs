@@ -15,8 +15,8 @@ use serde_json::{Map, Number, Value};
 use crate::cost::key::PriceKey;
 use crate::cost::meter::{Feature, InputUnit, Meter, OutputUnit, TokenKind};
 use crate::cost::price::{
-    Adjustments, Band, BandEdge, Billing, CacheReadFallback, FreeRequests, OffPeak, OffPeakRates,
-    Price, Prices, TextUnit, TierScope, Uplift, WallClock, WebSearchUnit, When,
+    Adjustments, Band, BandEdge, Billing, CacheReadFallback, FreePeriod, FreeRequests, OffPeak,
+    OffPeakRates, Price, Prices, TextUnit, TierScope, Uplift, WallClock, WebSearchUnit, When,
 };
 use crate::cost::schedule::{Schedule, UtcWindow, Weekday, Window};
 use crate::money::UnitPrice;
@@ -486,7 +486,7 @@ fn billing(
 #[serde(deny_unknown_fields)]
 struct FreeRequestsWire {
     count: u64,
-    period: String,
+    period: FreePeriod,
     shared_group: Option<String>,
 }
 

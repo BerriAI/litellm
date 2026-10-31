@@ -221,7 +221,16 @@ fn missing_price_without_fallback_stays_none() {
         p.rate(&Meter::Output(OutputUnit::Pixel), STD, Band::Base),
         None
     );
-    assert_eq!(p.rate(&EXPLICIT_CACHE_READ, STD, Band::Base), None);
+    assert_eq!(
+        p.rate(&Meter::Feature(Feature::OcrPage), STD, Band::Base),
+        None
+    );
+    // An explicit cache read without its own price bills the regular cache-read price
+    // (Python utils.py:1568-1570), so it is not missing.
+    assert_eq!(
+        per_unit(p.rate(&EXPLICIT_CACHE_READ, STD, Band::Base)),
+        Some(dec("0.000001"))
+    );
 }
 
 #[test]

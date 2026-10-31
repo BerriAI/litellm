@@ -1,0 +1,20 @@
+[
+  {"name": "claude-haiku-4-5-cache_read", "_source": "anthropic.py:70-118", "model": "claude-haiku-4-5",
+   "usage_fixture": "usage/anthropic_cache_read.json", "report": "anthropic", "at": "2026-11-02T02:00:00Z",
+   "total": "0.0037688"},
+  {"name": "claude-haiku-4-5-cache_write_5m", "_source": "anthropic.py:122-170", "model": "claude-haiku-4-5",
+   "usage_fixture": "usage/anthropic_cache_write_5m.json", "report": "anthropic", "at": "2026-11-02T02:00:00Z",
+   "total": "0.013782"},
+  {"name": "claude-haiku-4-5-cache_write_1h", "_source": "anthropic.py:174-222", "model": "claude-haiku-4-5",
+   "usage_fixture": "usage/anthropic_cache_write_1h.json", "report": "anthropic", "at": "2026-11-02T02:00:00Z",
+   "total": "0.019158"},
+  {"name": "deepseek-flash-peak", "_source": "catalog deepseek-flash × usage misc.py:575-582", "model": "deepseek-flash",
+   "usage_fixture": "usage/deepseek_cache_hit.json", "report": "deepseek", "at": "2026-11-02T02:00:00Z",
+   "total": "0.0006936"},
+  {"name": "deepseek-flash-off-peak-weekday", "_source": "同上", "model": "deepseek-flash",
+   "usage_fixture": "usage/deepseek_cache_hit.json", "report": "deepseek", "at": "2026-11-02T05:00:00Z",
+   "total": "0.0003468"},
+  {"name": "deepseek-flash-off-peak-weekend", "_source": "同上", "model": "deepseek-flash",
+   "usage_fixture": "usage/deepseek_cache_hit.json", "report": "deepseek", "at": "2026-11-07T12:00:00Z",
+   "total": "0.0003468"}
+]
