@@ -27,6 +27,7 @@ fn secret_patterns(minimum_custom_key_length: usize) -> String {
         r#"(?<=[?&])key=[^\s&'"]{8,}"#,
         r#"(?:^|(?<=\W))\w*(?:password|passwd|client_secret|secret_key|_secret)['"]?\s*[:=]\s*['"]?[^\s,'"})\]{}>]+"#,
         r#"(?<=://)[^\s'":]{0,4096}:[^\s'"]{1,4096}(?=@)"#,
+        r#"(?<=://)[^\s'"/@]{1,4096}(?=@)"#,
         r"dapi[0-9a-f]{32}",
         r#"litellm\.[A-Za-z0-9_]*_key['"]?\s*[:=]\s*['"]?[^\s,'"})\]{}>]+"#,
         r#"private_key['"]?\s*[:=]\s*['"]?(?:-----BEGIN[A-Z \-]*PRIVATE KEY-----[\s\S]*?-----END[A-Z \-]*PRIVATE KEY-----|[^\s,'"})\]{}>]+)"#,
@@ -47,9 +48,21 @@ fn secret_patterns(minimum_custom_key_length: usize) -> String {
     .join("|")
 }
 
+/// Key names whose values are secrets regardless of their content.
+const SENSITIVE_KEY_PATTERN: &str = concat!(
+    r"(?i)^(?:api[_-]?key|x-api-key|token|private_key|",
+    r"\w*(?:password|passwd|client_secret|secret_key|_secret)|",
+    r"azure_username|master_key|xai_key|database_url|db_url|connection_string|",
+    r"aws_secret_access_key|aws_session_token|aws_access_key_id|",
+    r"s3_secret_access_key|s3_access_key_id|signing_key|encryption_key|",
+    r"auth_token|access_token|refresh_token|slack_webhook_url|webhook_url|",
+    r"database_connection_string|huggingface_token|jwt_secret|litellm\.\w*_key)$",
+);
+
 #[derive(Clone, Debug)]
 pub struct SecretRedactor {
     pattern: Regex,
+    sensitive_key: Regex,
     internal_pattern: Regex,
 }
 
@@ -66,8 +79,10 @@ impl SecretRedactor {
             r"192\.168(?:\.\d{1,3}){2}|127(?:\.\d{1,3}){3})\b|",
             r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:internal|local|corp|lan|intra|private)\b",
         ))?;
+        let sensitive_key = Regex::new(SENSITIVE_KEY_PATTERN)?;
         Ok(Self {
             pattern,
+            sensitive_key,
             internal_pattern,
         })
     }
@@ -89,19 +104,12 @@ impl SecretRedactor {
         key: Option<&str>,
         value: &str,
     ) -> Result<String, RedactionError> {
-        let scrubbed = self.try_redact(value)?;
-        let Some(key) = key else {
-            return Ok(scrubbed);
-        };
-        if scrubbed != value {
-            return Ok(scrubbed);
+        if let Some(key) = key
+            && self.sensitive_key.is_match(key)?
+        {
+            return Ok(REDACTED.to_owned());
         }
-        let rendered = format!("'{key}': '{value}'");
-        Ok(if self.try_redact(&rendered)? != rendered {
-            REDACTED.to_owned()
-        } else {
-            value.to_owned()
-        })
+        self.try_redact(value)
     }
 
     pub fn try_redact_internal(&self, value: &str) -> Result<String, RedactionError> {

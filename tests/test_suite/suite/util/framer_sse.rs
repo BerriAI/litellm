@@ -342,3 +342,73 @@ async fn invalid_utf8_stops_block_framing_after_prior_events() {
     ));
     assert!(blocks.next().await.is_none());
 }
+
+#[tokio::test]
+async fn an_oversize_unterminated_block_is_rejected() {
+    let mut wire = b"data: ".to_vec();
+    wire.resize(16 * 1024 * 1024 + 1, b'a');
+    let mut events = Box::pin(frames(input(every(&wire, 1 << 20)), SseCodec::default()));
+    assert!(matches!(
+        events.next().await,
+        Some(Err(SseError::BlockTooLarge(_)))
+    ));
+    assert!(events.next().await.is_none());
+
+    let mut blocks = Box::pin(frames(
+        input(every(&wire, 1 << 20)),
+        SseBlockCodec::default(),
+    ));
+    assert!(matches!(
+        blocks.next().await,
+        Some(Err(SseError::BlockTooLarge(_)))
+    ));
+}
+
+#[tokio::test]
+async fn a_stream_fed_one_byte_at_a_time_decodes_like_the_whole_wire() {
+    let wire =
+        b"\xEF\xBB\xBF: hi\r\nevent: a\r\ndata: x\r\ndata: y\r\n\r\ndata: z\r\rid: 3\ndata: w\n\n";
+    let whole = decode_all(wire).unwrap();
+    assert_eq!(whole.len(), 3);
+    assert_eq!(collect(every(wire, 1)).await.unwrap(), whole);
+}
+
+#[tokio::test]
+async fn a_block_with_many_data_lines_decodes_in_order() {
+    let lines = 20_000;
+    let wire: Vec<u8> = (0..lines)
+        .flat_map(|i| format!("data: line{i}\n").into_bytes())
+        .chain(*b"\n")
+        .collect();
+    let decoded = collect(every(&wire, 4096)).await.unwrap();
+    let expected = (0..lines)
+        .map(|i| format!("line{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(decoded, vec![event(None, &expected)]);
+}
+
+#[rstest]
+#[case::event_lf(SseEvent { event: Some("a\nb".into()), ..event(None, "x") })]
+#[case::event_cr(SseEvent { event: Some("a\rb".into()), ..event(None, "x") })]
+#[case::id_lf(SseEvent { id: Some("a\nb".into()), ..event(None, "x") })]
+#[case::id_cr(SseEvent { id: Some("a\rb".into()), ..event(None, "x") })]
+#[case::id_nul(SseEvent { id: Some("a\0b".into()), ..event(None, "x") })]
+fn the_encoder_rejects_field_injection(#[case] injected: SseEvent) {
+    let mut dst = bytes::BytesMut::new();
+    assert!(matches!(
+        tokio_util::codec::Encoder::encode(&mut SseCodec::default(), injected, &mut dst),
+        Err(SseError::ForbiddenCharacter(_))
+    ));
+    assert!(dst.is_empty());
+}
+
+#[tokio::test]
+async fn data_with_any_line_break_is_split_into_data_lines() {
+    let wire = encode_all(SseCodec::default(), [event(None, "a\r\nb\rc\nd")]);
+    assert_eq!(wire, b"data: a\ndata: b\ndata: c\ndata: d\n\n");
+    assert_eq!(
+        collect(every(&wire, 3)).await.unwrap(),
+        vec![event(None, "a\nb\nc\nd")]
+    );
+}
