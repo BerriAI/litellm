@@ -412,3 +412,37 @@ async fn data_with_any_line_break_is_split_into_data_lines() {
         vec![event(None, "a\nb\nc\nd")]
     );
 }
+
+#[tokio::test]
+async fn a_long_unterminated_line_fed_in_small_chunks_trips_the_cap() {
+    let mut wire = b"data: ".to_vec();
+    wire.resize(16 * 1024 * 1024 + 1, b'a');
+    let mut events = Box::pin(frames(input(every(&wire, 1024)), SseCodec::default()));
+    assert!(matches!(
+        events.next().await,
+        Some(Err(SseError::BlockTooLarge(_)))
+    ));
+    assert!(events.next().await.is_none());
+}
+
+#[tokio::test]
+async fn a_long_terminated_line_fed_in_small_chunks_decodes_like_the_whole_wire() {
+    let mut wire = b"data: ".to_vec();
+    wire.resize(200_000, b'a');
+    wire.extend_from_slice(b"\r\n\r\ndata: tail\r\n\r\n");
+    let whole = decode_all(&wire).unwrap();
+    assert_eq!(whole.len(), 2);
+    for size in [1, 7, 1024] {
+        assert_eq!(collect(every(&wire, size)).await.unwrap(), whole);
+    }
+}
+
+#[tokio::test]
+async fn data_lines_totalling_more_than_the_cap_are_rejected() {
+    let wire = b"data: x\n".repeat(16 * 1024 * 1024 / 8 + 1);
+    let mut events = Box::pin(frames(input(every(&wire, 1 << 20)), SseCodec::default()));
+    assert!(matches!(
+        events.next().await,
+        Some(Err(SseError::BlockTooLarge(_)))
+    ));
+}

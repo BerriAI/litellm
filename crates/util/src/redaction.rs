@@ -48,15 +48,16 @@ fn secret_patterns(minimum_custom_key_length: usize) -> String {
     .join("|")
 }
 
-/// Key names whose values are secrets regardless of their content.
+/// Key names whose values are secrets regardless of their content, matched against the key
+/// lowercased with `_` folded to `-`: names containing a credential word, names that are or end
+/// in a credential noun, and any `*-key`. Plural `*-tokens` count fields are exempt (see
+/// `is_sensitive_key`).
 const SENSITIVE_KEY_PATTERN: &str = concat!(
-    r"(?i)^(?:api[_-]?key|x-api-key|token|private_key|",
-    r"\w*(?:password|passwd|client_secret|secret_key|_secret)|",
-    r"azure_username|master_key|xai_key|database_url|db_url|connection_string|",
-    r"aws_secret_access_key|aws_session_token|aws_access_key_id|",
-    r"s3_secret_access_key|s3_access_key_id|signing_key|encryption_key|",
-    r"auth_token|access_token|refresh_token|slack_webhook_url|webhook_url|",
-    r"database_connection_string|huggingface_token|jwt_secret|litellm\.\w*_key)$",
+    r"^(?:.*(?:api-?key|secret|password|passwd|credential|private-key|access-token|",
+    r"refresh-token|id-token|auth-token|bearer).*|",
+    r"(?:.*-)?(?:token|authorization|cookie|dsn|connection-string|database-url|db-url|",
+    r"webhook-url|master-key|azure-username|aws-access-key-id|s3-access-key-id)|",
+    r".*-key)$",
 );
 
 #[derive(Clone, Debug)]
@@ -105,11 +106,19 @@ impl SecretRedactor {
         value: &str,
     ) -> Result<String, RedactionError> {
         if let Some(key) = key
-            && self.sensitive_key.is_match(key)?
+            && self.is_sensitive_key(key)?
         {
             return Ok(REDACTED.to_owned());
         }
         self.try_redact(value)
+    }
+
+    fn is_sensitive_key(&self, key: &str) -> Result<bool, RedactionError> {
+        let normalized = key.to_ascii_lowercase().replace('_', "-");
+        if normalized == "tokens" || normalized.ends_with("-tokens") {
+            return Ok(false);
+        }
+        Ok(self.sensitive_key.is_match(&normalized)?)
     }
 
     pub fn try_redact_internal(&self, value: &str) -> Result<String, RedactionError> {
