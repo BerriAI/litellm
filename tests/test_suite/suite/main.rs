@@ -11,5 +11,7 @@ mod xtask;
 
 mod util;
 
+mod domain;
+
 #[path = "../support/mod.rs"]
 mod support;
