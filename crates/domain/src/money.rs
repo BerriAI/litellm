@@ -48,8 +48,22 @@ impl Money {
 
 /// A non-negative quantity of billable units (tokens, seconds, calls, ...).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "Decimal", into = "Decimal")]
 pub struct Quantity(Decimal);
+
+impl TryFrom<Decimal> for Quantity {
+    type Error = MoneyError;
+
+    fn try_from(value: Decimal) -> Result<Self, Self::Error> {
+        Quantity::new(value)
+    }
+}
+
+impl From<Quantity> for Decimal {
+    fn from(value: Quantity) -> Decimal {
+        value.0
+    }
+}
 
 impl Quantity {
     pub fn new(value: Decimal) -> Result<Quantity, MoneyError> {
@@ -70,8 +84,22 @@ impl Quantity {
 
 /// A non-negative price per unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "Decimal", into = "Decimal")]
 pub struct UnitPrice(Decimal);
+
+impl TryFrom<Decimal> for UnitPrice {
+    type Error = MoneyError;
+
+    fn try_from(value: Decimal) -> Result<Self, Self::Error> {
+        UnitPrice::new(value)
+    }
+}
+
+impl From<UnitPrice> for Decimal {
+    fn from(value: UnitPrice) -> Decimal {
+        value.0
+    }
+}
 
 impl UnitPrice {
     pub fn new(per_unit: Decimal) -> Result<UnitPrice, MoneyError> {

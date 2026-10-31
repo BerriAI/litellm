@@ -87,3 +87,28 @@ fn money_error_display() {
     assert_eq!(MoneyError::Negative.to_string(), "negative value");
     assert_eq!(MoneyError::Overflow.to_string(), "decimal overflow");
 }
+
+#[test]
+fn negative_json_is_rejected_on_deserialize() {
+    assert!(serde_json::from_str::<Quantity>("\"-1\"").is_err());
+    assert!(serde_json::from_str::<UnitPrice>("\"-0.1\"").is_err());
+}
+
+#[test]
+fn quantity_and_unit_price_json_roundtrip_unchanged() {
+    let q = Quantity::new(d("12.50")).unwrap();
+    let qj = serde_json::to_string(&q).unwrap();
+    assert_eq!(qj, "\"12.50\"");
+    assert_eq!(serde_json::from_str::<Quantity>(&qj).unwrap(), q);
+    let p = UnitPrice::new(d("0.00000125")).unwrap();
+    let pj = serde_json::to_string(&p).unwrap();
+    assert_eq!(pj, "\"0.00000125\"");
+    assert_eq!(serde_json::from_str::<UnitPrice>(&pj).unwrap(), p);
+}
+
+#[test]
+fn negative_zero_is_accepted() {
+    let neg_zero = -Decimal::ZERO;
+    assert!(Quantity::new(neg_zero).is_ok());
+    assert!(UnitPrice::new(neg_zero).is_ok());
+}
