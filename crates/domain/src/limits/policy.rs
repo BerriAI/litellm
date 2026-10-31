@@ -103,17 +103,6 @@ pub struct LimitPolicy {
     pub resource_budgets: BTreeMap<ResourceRef, Budget>,
 }
 
-impl LimitPolicy {
-    pub fn validate(&self) -> Result<(), LimitPolicyError> {
-        if let Some(budget) = &self.budget {
-            budget.validate()?;
-        }
-        self.resource_budgets
-            .values()
-            .try_for_each(Budget::validate)
-    }
-}
-
 mod resource_budget_pairs {
     use std::collections::BTreeMap;
 
