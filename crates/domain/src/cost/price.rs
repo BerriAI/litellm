@@ -1,15 +1,19 @@
 //! Price data types lowered from a catalog entry (spec §6.4, §8.8).
-//! Rates are always per single usage unit; tier selection and fallback land in Task 16.
+//! Rates are always per single usage unit; tier and band selection with fallback live on `Prices`.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use rust_decimal::Decimal;
 
-use crate::cost::meter::Meter;
+use crate::cost::lower::PriceError;
+use crate::cost::meter::{CacheReadMode, CacheTtl, InputUnit, Meter, OutputUnit, TokenKind};
 use crate::cost::schedule::Schedule;
 use crate::money::UnitPrice;
 use crate::usage::ServiceTier;
+
+/// One half; the cache-read rate of rows that bill it as half the input rate.
+const HALF: Decimal = Decimal::from_parts(5, 0, 0, false, 1);
 
 /// Rate tier a price applies to (`_flex`, `_priority`, ...). Batch and decisions are channels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -151,6 +155,40 @@ pub struct FreeRequests {
     pub shared_group: Option<String>,
 }
 
+/// The off-peak rate slot a meter maps to; only text meters have one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OffPeakSlot {
+    Input,
+    Output,
+    CacheRead,
+    ExplicitCacheRead,
+    CacheWrite,
+    Reasoning,
+}
+
+impl OffPeakSlot {
+    fn of(meter: &Meter) -> Option<OffPeakSlot> {
+        match meter {
+            Meter::Input(InputUnit::Token(TokenKind::Text)) => Some(OffPeakSlot::Input),
+            Meter::Output(OutputUnit::Token(TokenKind::Text)) => Some(OffPeakSlot::Output),
+            Meter::Output(OutputUnit::ReasoningToken) => Some(OffPeakSlot::Reasoning),
+            Meter::CacheRead {
+                kind: TokenKind::Text,
+                mode: CacheReadMode::Implicit,
+            } => Some(OffPeakSlot::CacheRead),
+            Meter::CacheRead {
+                kind: TokenKind::Text,
+                mode: CacheReadMode::Explicit,
+            } => Some(OffPeakSlot::ExplicitCacheRead),
+            Meter::CacheWrite {
+                kind: TokenKind::Text,
+                ttl: CacheTtl::Default,
+            } => Some(OffPeakSlot::CacheWrite),
+            _ => None,
+        }
+    }
+}
+
 /// Off-peak rates; at least one is set.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OffPeakRates {
@@ -160,6 +198,43 @@ pub struct OffPeakRates {
     pub explicit_cache_read: Option<UnitPrice>,
     pub cache_write: Option<UnitPrice>,
     pub reasoning: Option<UnitPrice>,
+}
+
+impl OffPeakRates {
+    fn slot_mut(&mut self, slot: OffPeakSlot) -> &mut Option<UnitPrice> {
+        match slot {
+            OffPeakSlot::Input => &mut self.input,
+            OffPeakSlot::Output => &mut self.output,
+            OffPeakSlot::CacheRead => &mut self.cache_read,
+            OffPeakSlot::ExplicitCacheRead => &mut self.explicit_cache_read,
+            OffPeakSlot::CacheWrite => &mut self.cache_write,
+            OffPeakSlot::Reasoning => &mut self.reasoning,
+        }
+    }
+
+    fn slot(&self, slot: OffPeakSlot) -> Option<UnitPrice> {
+        match slot {
+            OffPeakSlot::Input => self.input,
+            OffPeakSlot::Output => self.output,
+            OffPeakSlot::CacheRead => self.cache_read,
+            OffPeakSlot::ExplicitCacheRead => self.explicit_cache_read,
+            OffPeakSlot::CacheWrite => self.cache_write,
+            OffPeakSlot::Reasoning => self.reasoning,
+        }
+    }
+
+    /// The exact off-peak rate of `meter`; no fallback to another meter.
+    pub fn rate(&self, meter: &Meter) -> Option<UnitPrice> {
+        OffPeakSlot::of(meter).and_then(|slot| self.slot(slot))
+    }
+
+    /// Sets the off-peak rate of `meter`; `false` when the meter has no off-peak slot.
+    pub fn set(&mut self, meter: &Meter, rate: UnitPrice) -> bool {
+        OffPeakSlot::of(meter).is_some_and(|slot| {
+            *self.slot_mut(slot) = Some(rate);
+            true
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,13 +274,44 @@ pub enum Uplift {
     NonGlobalEndpoint,
 }
 
+impl Uplift {
+    pub const ALL: [Uplift; 3] = [
+        Uplift::NonGlobalEndpoint,
+        Uplift::Residency(Residency::Eu),
+        Uplift::Residency(Residency::Us),
+    ];
+
+    /// The catalog field that spells this uplift.
+    pub const fn catalog_key(&self) -> &'static str {
+        match self {
+            Uplift::NonGlobalEndpoint => "regional_endpoint_uplift_multiplier",
+            Uplift::Residency(Residency::Eu) => "regional_processing_uplift_multiplier_eu",
+            Uplift::Residency(Residency::Us) => "regional_processing_uplift_multiplier_us",
+        }
+    }
+}
+
 /// Amount multipliers by uplift; every multiplier is at least 1.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Adjustments(BTreeMap<Uplift, Decimal>);
 
 impl Adjustments {
-    pub fn new(uplifts: impl IntoIterator<Item = (Uplift, Decimal)>) -> Adjustments {
-        Adjustments(uplifts.into_iter().collect())
+    /// A multiplier below 1 would discount a call below its catalog price, so it is rejected.
+    pub fn new(
+        uplifts: impl IntoIterator<Item = (Uplift, Decimal)>,
+    ) -> Result<Adjustments, PriceError> {
+        uplifts
+            .into_iter()
+            .map(|(uplift, factor)| {
+                if factor < Decimal::ONE {
+                    return Err(PriceError::InvalidNumber {
+                        field: uplift.catalog_key().to_owned(),
+                    });
+                }
+                Ok((uplift, factor))
+            })
+            .collect::<Result<_, _>>()
+            .map(Adjustments)
     }
 
     pub fn get(&self, uplift: &Uplift) -> Option<Decimal> {
@@ -253,8 +359,105 @@ impl Prices {
         self.free_requests.as_ref()
     }
 
-    /// The online rate for `meter` at exactly `(tier, band)`; Task 16 adds the fallback order.
+    /// The online prompt band a call falls in: the highest `_above_` floor the prompt passes
+    /// among the prompt-band meters priced at the standard tier or at `tier`. The floor itself
+    /// is in the band when `billing.band_edge` is inclusive.
+    pub fn band(&self, tier: RateTier, prompt_tokens: u64) -> Band {
+        let inclusive = self.billing.band_edge == BandEdge::Inclusive;
+        self.rates
+            .keys()
+            .filter(|price| {
+                price.channel == Channel::Online
+                    && price.meter.sets_prompt_band()
+                    && (price.when.tier == RateTier::Standard || price.when.tier == tier)
+            })
+            .filter_map(|price| match price.when.band {
+                Band::OverPromptTokens(floor) => Some(floor.get()),
+                Band::Base => None,
+            })
+            .filter(|floor| prompt_tokens > *floor || (inclusive && prompt_tokens == *floor))
+            .max()
+            .map_or(Band::Base, Band::over_prompt_tokens)
+    }
+
+    /// The online rate for `meter`; see `rate_on_channel` for the lookup order.
     pub fn rate(&self, meter: &Meter, tier: RateTier, band: Band) -> Option<UnitPrice> {
-        self.get(&Price::online(meter.clone(), When { tier, band }))
+        self.rate_on_channel(meter, Channel::Online, tier, band)
+    }
+
+    /// The rate for `meter` on exactly `channel`, tried at `(tier, band)`, `(standard, band)`,
+    /// `(tier, base)` and `(standard, base)` in that order, then for the meter's fallback
+    /// (`Meter::fallback`) on the same channel. A cache read the row never prices bills half the
+    /// input rate when the row's billing says so. `None` is a missing price, never zero.
+    pub fn rate_on_channel(
+        &self,
+        meter: &Meter,
+        channel: Channel,
+        tier: RateTier,
+        band: Band,
+    ) -> Option<UnitPrice> {
+        let whens = [
+            When { tier, band },
+            When {
+                tier: RateTier::Standard,
+                band,
+            },
+            When {
+                tier,
+                band: Band::Base,
+            },
+            When::default(),
+        ];
+        whens
+            .into_iter()
+            .find_map(|when| {
+                self.get(&Price {
+                    meter: meter.clone(),
+                    channel,
+                    when,
+                })
+            })
+            .or_else(|| {
+                let borrowed = self.rate_on_channel(&meter.fallback()?, channel, tier, band)?;
+                self.borrowed_rate(meter, borrowed)
+            })
+    }
+
+    /// Batch and decisions rows without a price for `meter` bill at the online rate (spec
+    /// §8.18.6.4); callers detect that with `rate_on_channel` and record `price_tier_fallback`.
+    pub fn rate_for_channel(
+        &self,
+        meter: &Meter,
+        channel: Channel,
+        tier: RateTier,
+        band: Band,
+    ) -> Option<UnitPrice> {
+        self.rate_on_channel(meter, channel, tier, band)
+            .or_else(|| self.rate(meter, tier, band))
+    }
+
+    /// The off-peak rate of `meter` when `at` is inside the off-peak schedule and the entry
+    /// prices that meter off-peak; `None` means bill at the regular rate.
+    pub fn off_peak_rate(&self, meter: &Meter, at: jiff::Timestamp) -> Option<UnitPrice> {
+        let off_peak = self.off_peak.as_ref()?;
+        off_peak
+            .schedule
+            .contains(at)
+            .then(|| off_peak.rates.rate(meter))
+            .flatten()
+    }
+
+    fn borrowed_rate(&self, meter: &Meter, input_rate: UnitPrice) -> Option<UnitPrice> {
+        let half = matches!(
+            meter,
+            Meter::CacheRead {
+                kind: TokenKind::Text,
+                mode: CacheReadMode::Implicit,
+            }
+        ) && self.billing.cache_read_fallback == CacheReadFallback::HalfInputRate;
+        if half {
+            return input_rate.scaled(HALF).ok();
+        }
+        Some(input_rate)
     }
 }

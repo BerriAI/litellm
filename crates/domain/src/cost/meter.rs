@@ -53,8 +53,11 @@ pub enum OutputUnit {
     Character,
     Image(Option<ImageSize>),
     Pixel,
-    Second(Option<VideoResolution>),
-    VideoSecond,
+    /// `output_cost_per_second` of an audio mode (spec §6.4 `AudioOutSeconds`).
+    AudioSecond,
+    /// `output_cost_per_video_per_second` (no resolution) and `output_cost_per_second_{res}`
+    /// (spec §6.4 `VideoOutSeconds{resolution}`); `output_cost_per_second` of a video mode too.
+    VideoSecond(Option<VideoResolution>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -92,4 +95,49 @@ pub enum Feature {
     DbuTokenIn,
     /// `output_dbu_cost_per_token` (Databricks).
     DbuTokenOut,
+}
+
+impl Meter {
+    pub const TEXT_INPUT: Meter = Meter::Input(InputUnit::Token(TokenKind::Text));
+
+    /// Whether this meter's `_above_` prices decide the prompt band of a call.
+    pub fn sets_prompt_band(&self) -> bool {
+        matches!(
+            self,
+            Meter::Input(InputUnit::Token(TokenKind::Text))
+                | Meter::Output(OutputUnit::Token(TokenKind::Text))
+                | Meter::CacheRead {
+                    kind: TokenKind::Text,
+                    mode: CacheReadMode::Implicit,
+                }
+                | Meter::CacheWrite {
+                    kind: TokenKind::Text,
+                    ..
+                }
+        )
+    }
+
+    /// The meter whose price stands in when this one has none: a text cache read or default
+    /// cache write borrows the input price, a long-TTL cache write the default write price
+    /// (spec §6.4 cache price fallbacks). No other meter has a stand-in.
+    pub fn fallback(&self) -> Option<Meter> {
+        match self {
+            Meter::CacheRead {
+                kind: TokenKind::Text,
+                mode: CacheReadMode::Implicit,
+            }
+            | Meter::CacheWrite {
+                kind: TokenKind::Text,
+                ttl: CacheTtl::Default,
+            } => Some(Meter::TEXT_INPUT),
+            Meter::CacheWrite {
+                kind: TokenKind::Text,
+                ttl: CacheTtl::OneHour | CacheTtl::TwelveHours,
+            } => Some(Meter::CacheWrite {
+                kind: TokenKind::Text,
+                ttl: CacheTtl::Default,
+            }),
+            _ => None,
+        }
+    }
 }

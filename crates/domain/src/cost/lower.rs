@@ -13,12 +13,10 @@ use serde::Deserialize;
 use serde_json::{Map, Number, Value};
 
 use crate::cost::key::PriceKey;
-use crate::cost::meter::{
-    CacheReadMode, CacheTtl, Feature, InputUnit, Meter, OutputUnit, TokenKind,
-};
+use crate::cost::meter::{Feature, InputUnit, Meter, OutputUnit, TokenKind};
 use crate::cost::price::{
     Adjustments, Band, BandEdge, Billing, CacheReadFallback, FreeRequests, OffPeak, OffPeakRates,
-    Price, Prices, Residency, TextUnit, TierScope, Uplift, WallClock, WebSearchUnit, When,
+    Price, Prices, TextUnit, TierScope, Uplift, WallClock, WebSearchUnit, When,
 };
 use crate::cost::schedule::{Schedule, UtcWindow, Weekday, Window};
 use crate::money::UnitPrice;
@@ -31,21 +29,6 @@ const GUARDRAIL: &str = "guardrail_cost_per_unit";
 const SEARCH_FREE_REQUESTS: &str = "search_free_requests";
 const WEB_SEARCH_BILLING_UNIT: &str = "web_search_billing_unit";
 
-const UPLIFT_KEYS: [(&str, Uplift); 3] = [
-    (
-        "regional_endpoint_uplift_multiplier",
-        Uplift::NonGlobalEndpoint,
-    ),
-    (
-        "regional_processing_uplift_multiplier_eu",
-        Uplift::Residency(Residency::Eu),
-    ),
-    (
-        "regional_processing_uplift_multiplier_us",
-        Uplift::Residency(Residency::Us),
-    ),
-];
-
 /// Pricing-looking keys that lowering reads outside the flat key grammar.
 const CONSUMED_KEYS: [&str; 9] = [
     TIERED_PRICING,
@@ -54,9 +37,9 @@ const CONSUMED_KEYS: [&str; 9] = [
     GUARDRAIL,
     SEARCH_FREE_REQUESTS,
     WEB_SEARCH_BILLING_UNIT,
-    UPLIFT_KEYS[0].0,
-    UPLIFT_KEYS[1].0,
-    UPLIFT_KEYS[2].0,
+    Uplift::ALL[0].catalog_key(),
+    Uplift::ALL[1].catalog_key(),
+    Uplift::ALL[2].catalog_key(),
 ];
 
 /// A key containing one of these is pricing; one outside the mapping is reported, not priced.
@@ -73,6 +56,8 @@ pub enum PriceError {
     InvalidShape { field: String },
     #[error("`{field}` is a negative price")]
     NegativePrice { field: String },
+    #[error("`{field}` is a price the entry's mode never bills")]
+    UnbilledPrice { field: String },
     #[error("`{field}` conflicts with another spelling of the same price")]
     ConflictingPrice { field: String },
 }
@@ -206,14 +191,47 @@ pub fn lower_entry(entry: &Map<String, Value>) -> Result<LoweredEntry, PriceErro
     sourced.extend(block_prices(entry, GUARDRAIL, |_, unit| {
         Ok(Meter::Guardrail(GuardrailUnitName::new(unit)))
     })?);
+    resolve_output_seconds(&mut sourced, string_attr(entry, "mode")?)?;
     let rates = dedupe(&sourced)?;
     let billing = billing(entry, &rates)?;
+    reject_unbilled_wall_clock(&sourced, billing)?;
     let prices = Prices::new(rates, off_peak(entry)?, billing, free_requests(entry)?);
     Ok(LoweredEntry {
         prices,
         adjustments: adjustments(entry)?,
         report,
     })
+}
+
+/// `output_cost_per_second` parses as audio seconds; a video mode bills it as video seconds
+/// (spec §6.4: audio vs video by mode), the same meter as `output_cost_per_video_per_second`.
+/// A mode that is neither would leave the price without a unit, so it is an error.
+fn resolve_output_seconds(sourced: &mut [Sourced], mode: Option<&str>) -> Result<(), PriceError> {
+    let audio = Meter::Output(OutputUnit::AudioSecond);
+    for item in sourced.iter_mut().filter(|item| item.price.meter == audio) {
+        match mode {
+            Some("audio_speech" | "audio_transcription") => {}
+            Some("video_generation") => {
+                item.price.meter = Meter::Output(OutputUnit::VideoSecond(None));
+            }
+            _ => return Err(shape(&item.field)),
+        }
+    }
+    Ok(())
+}
+
+/// A wall-clock price on a mode that never bills by wall clock would be dropped silently
+/// and under-bill, so the entry is rejected (spec §6.4: no silent price drop).
+fn reject_unbilled_wall_clock(sourced: &[Sourced], billing: Billing) -> Result<(), PriceError> {
+    let unbilled = sourced
+        .iter()
+        .find(|item| item.price.meter == Meter::WallClockSecond);
+    match unbilled {
+        Some(item) if billing.wall_clock == WallClock::Never => Err(PriceError::UnbilledPrice {
+            field: item.field.clone(),
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// Two spellings of one price must agree; the first one is not allowed to win silently.
@@ -390,8 +408,8 @@ fn tier_prices(entry: &Map<String, Value>) -> Result<Vec<Sourced>, PriceError> {
         return Err(shape(TIERED_PRICING));
     }
     if basis == Basis::PromptTokens
-        && let Some(banded) = entry
-            .keys()
+        && let Some(banded) = non_null(entry)
+            .map(|(key, _)| key)
             .find(|key| PriceKey::parse(key).is_some_and(|parsed| parsed.band != Band::Base))
     {
         return Err(shape(banded));
@@ -486,22 +504,20 @@ fn free_requests(entry: &Map<String, Value>) -> Result<Option<FreeRequests>, Pri
         .transpose()
 }
 
-/// An uplift multiplier is a number of at least 1.
 fn multiplier(field: &str, value: &Value) -> Result<Decimal, PriceError> {
     let number = value.as_number().ok_or_else(|| shape(field))?;
-    Some(decimal(field, number)?)
-        .filter(|factor| *factor >= Decimal::ONE)
-        .ok_or_else(|| invalid_number(field))
+    decimal(field, number)
 }
 
 fn adjustments(entry: &Map<String, Value>) -> Result<Adjustments, PriceError> {
     let mut found = Vec::new();
-    for (key, uplift) in UPLIFT_KEYS {
+    for uplift in Uplift::ALL {
+        let key = uplift.catalog_key();
         if let Some(value) = present(entry, key) {
             found.push((uplift, multiplier(key, value)?));
         }
     }
-    Ok(Adjustments::new(found))
+    Adjustments::new(found)
 }
 
 fn weekday(field: &str, value: &Value) -> Result<Weekday, PriceError> {
@@ -576,30 +592,6 @@ fn timezone(field: &str, value: &Value) -> Result<jiff::tz::TimeZone, PriceError
         .ok_or_else(|| shape(field))
 }
 
-fn off_peak_slot<'a>(
-    rates: &'a mut OffPeakRates,
-    meter: &Meter,
-) -> Option<&'a mut Option<UnitPrice>> {
-    match meter {
-        Meter::Input(InputUnit::Token(TokenKind::Text)) => Some(&mut rates.input),
-        Meter::Output(OutputUnit::Token(TokenKind::Text)) => Some(&mut rates.output),
-        Meter::Output(OutputUnit::ReasoningToken) => Some(&mut rates.reasoning),
-        Meter::CacheRead {
-            kind: TokenKind::Text,
-            mode: CacheReadMode::Implicit,
-        } => Some(&mut rates.cache_read),
-        Meter::CacheRead {
-            kind: TokenKind::Text,
-            mode: CacheReadMode::Explicit,
-        } => Some(&mut rates.explicit_cache_read),
-        Meter::CacheWrite {
-            kind: TokenKind::Text,
-            ttl: CacheTtl::Default,
-        } => Some(&mut rates.cache_write),
-        _ => None,
-    }
-}
-
 fn off_peak(entry: &Map<String, Value>) -> Result<Option<OffPeak>, PriceError> {
     let Some(block) = object_block(entry, OFF_PEAK_PRICING)? else {
         return Ok(None);
@@ -630,9 +622,9 @@ fn off_peak(entry: &Map<String, Value>) -> Result<Option<OffPeak>, PriceError> {
     dedupe(&sourced)?;
     let mut rates = OffPeakRates::default();
     for item in &sourced {
-        let slot =
-            off_peak_slot(&mut rates, &item.price.meter).ok_or_else(|| shape(&item.field))?;
-        *slot = Some(item.rate);
+        if !rates.set(&item.price.meter, item.rate) {
+            return Err(shape(&item.field));
+        }
     }
     let schedule = Schedule {
         windows: every_day
