@@ -112,6 +112,8 @@ fn band_and_rate_match_the_python_reference() {
     let models = reference["models"].as_array().unwrap();
     let meters = [TEXT_IN, TEXT_OUT, CACHE_WRITE, CACHE_WRITE_1H, CACHE_READ];
     let mut mismatches = Vec::new();
+    // Reads at the fixed ON_PEAK instant; if a row ever covers Monday 02:00Z off-peak this
+    // needs an off-peak-aware expectation.
     for model in models {
         let mut info = model["info"].as_object().unwrap().clone();
         let provider = if model["inclusive"].as_bool().unwrap() {

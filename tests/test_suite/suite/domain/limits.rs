@@ -39,51 +39,58 @@ fn mg(n: u128) -> ResourceRef {
     ResourceRef::ModelGroup(ModelGroupId::new(Ulid::from_parts(1_793_491_200_000, n)))
 }
 
+/// Deserializes a policy, validating it; `Err` carries the validation message.
+fn load(value: serde_json::Value) -> Result<LimitPolicy, String> {
+    serde_json::from_value::<LimitPolicy>(value).map_err(|e| e.to_string())
+}
+
+fn budget_json(h: Option<&str>, s: Option<&str>) -> serde_json::Value {
+    serde_json::json!({"hard_limit": h, "soft_limit": s, "period": "month"})
+}
+
 #[test]
 fn validate_rules_from_section_6_1() {
-    let ok = |h: Option<&str>, s: Option<&str>| {
-        LimitPolicy {
-            budget: Some(budget(h, s)),
-            ..Default::default()
-        }
-        .validate()
-    };
-    assert_eq!(ok(None, None), Ok(()));
-    assert_eq!(ok(Some("0"), None), Ok(()));
+    let ok =
+        |h: Option<&str>, s: Option<&str>| load(serde_json::json!({ "budget": budget_json(h, s) }));
+    let err = |text: &str| Err(text.to_owned());
+    assert_eq!(ok(None, None).unwrap().budget, Some(budget(None, None)));
     assert_eq!(
-        ok(Some("-1"), None),
-        Err(LimitPolicyError::NegativeLimit {
-            field: "hard_limit"
-        })
+        ok(Some("0"), None).unwrap().budget,
+        Some(budget(Some("0"), None))
     );
     assert_eq!(
-        ok(None, Some("-1")),
-        Err(LimitPolicyError::NegativeLimit {
-            field: "soft_limit"
-        })
+        ok(Some("-1"), None).map(|_| ()),
+        err("hard_limit must not be negative")
     );
     assert_eq!(
-        ok(Some("10"), Some("20")),
-        Err(LimitPolicyError::SoftAboveHard)
+        ok(None, Some("-1")).map(|_| ()),
+        err("soft_limit must not be negative")
     );
-    assert_eq!(ok(Some("10"), Some("10")), Ok(()));
-    assert_eq!(LimitPolicy::default().validate(), Ok(()));
+    assert_eq!(
+        ok(Some("10"), Some("20")).map(|_| ()),
+        err("soft_limit must not exceed hard_limit")
+    );
+    assert_eq!(
+        ok(Some("10"), Some("10")).unwrap().budget,
+        Some(budget(Some("10"), Some("10")))
+    );
+    assert_eq!(load(serde_json::json!({})), Ok(LimitPolicy::default()));
 }
 
 #[test]
 fn validate_covers_resource_budgets() {
-    let mut p = LimitPolicy::default();
-    p.resource_budgets.insert(mg(1), budget(Some("5"), None));
-    assert_eq!(p.validate(), Ok(()));
-    p.resource_budgets
-        .insert(mg(2), budget(Some("5"), Some("6")));
-    assert_eq!(p.validate(), Err(LimitPolicyError::SoftAboveHard));
-    p.resource_budgets.insert(mg(2), budget(Some("-5"), None));
+    let with = |b: serde_json::Value| load(serde_json::json!({ "resource_budgets": [[mg(1), b]] }));
     assert_eq!(
-        p.validate(),
-        Err(LimitPolicyError::NegativeLimit {
-            field: "hard_limit"
-        })
+        with(budget_json(Some("5"), None)).unwrap().resource_budgets[&mg(1)],
+        budget(Some("5"), None)
+    );
+    assert_eq!(
+        with(budget_json(Some("5"), Some("6"))).map(|_| ()),
+        Err("soft_limit must not exceed hard_limit".to_owned())
+    );
+    assert_eq!(
+        with(budget_json(Some("-5"), None)).map(|_| ()),
+        Err("hard_limit must not be negative".to_owned())
     );
 }
 
@@ -200,7 +207,6 @@ fn invalid_policies_cannot_be_deserialized() {
 fn valid_policy_round_trips_through_validating_deserialization() {
     let text = r#"{"budget":{"hard_limit":"10","soft_limit":"10","period":"month"},"rate":{"rpm":1,"tpm":null,"tpm_basis":"input","max_concurrency":null,"tpd":7},"resource_budgets":[]}"#;
     let p: LimitPolicy = serde_json::from_str(text).unwrap();
-    assert_eq!(p.validate(), Ok(()));
     assert_eq!(p.budget, Some(budget(Some("10"), Some("10"))));
     assert_eq!(serde_json::to_string(&p).unwrap(), text);
 }
