@@ -1285,6 +1285,7 @@ Redis 故障时只有限流可显式配置 `fail_open`，此时降级为进程�
 - **Cooldown（单一模型：熔断器 FSM）**：每个 deployment 一个熔断器：`Closed`（healthy）→ `Open`（cooling_down，持续 `cooldown_secs`，默认 5s）→ `HalfOpen`（probing）→ 成功回 Closed，失败回 Open。FSM 的迁移函数与触发规则都在 **domain** 中实现（移植 `circuit-breaker` 的状态机部分），app::router 只负责读写共享状态。分布式语义：Open 状态与到期时间存 Redis 跨实例共享，本地缓存 1s 刷新；Open 到期后，实例必须用 `SET NX`（键 `probe:{deployment}`，TTL = 探测超时）取得**唯一**探测权才放行一个真实请求，未取得者视为仍在冷却（这一次 Redis 往返只在冷却到期时发生，计入 §10）。成功/失败计数先在本地累加，每秒批量上报 Redis。
 - **触发规则**（domain 纯函数，按旧系统源码 `litellm/router_utils/cooldown_handlers.py:480-555` 逐条核实，并有测试表）：
   - 定义：`single` = group 内只有一个 deployment 且没有路由备选；`lone` = `single` 且没有 fallback 组。
+  - **规则 0（前置过滤，实现期回写 2026-11-01，依据 `litellm/router_utils/cooldown_handlers.py:257` `_is_cooldown_required`）**：状态码不是 401、402、404、408、429 的 4xx 以及连接错误，一律不触发冷却，也不进入下列规则。
   - 未配置 `allowed_fails` 时，按顺序判定，命中即熔断：
     1. `single` 且状态码 402 → **不**熔断；
     2. 429 且非 `single` → 熔断；
@@ -1480,7 +1481,9 @@ pub trait Plugin: Send + Sync {
 
 **待核对积压的隔离**：uncertain 积压按 `(org, deployment)` 计数。超过阈值时先停止**该组织**在该 deployment 上的新准入并告警；只有全部组织合计超过平台阈值时才停止该 deployment。单个租户不能让全局共享 deployment 对其他租户停用。
 
-#### 8.7.1 结算依据矩阵与迁移表 **[决定：结算依据矩阵]**
+#### 8.7.1 结算依据矩阵与**取值补充（实现期回写 2026-11-01，经用户授权）**：精确缓存命中的零费用 operation 按 `ProvenZero` 结算；`PartialEvidence` 的 `safety_factor` 只乘已转发的 output token 数，结果向上取整到整 token，已观测的 input 不乘系数；`fail_closed` 插件自身故障（非业务拒绝）一律按 503 拒绝请求，与 §8.20 的 guardrail 失败处理一致。
+
+迁移表 **[决定：结算依据矩阵]**
 
 结算依据（`settlement_basis`，domain 枚举，写入 operation 与 spend_event）：
 
