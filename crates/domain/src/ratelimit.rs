@@ -37,6 +37,7 @@ pub struct SlidingCounts {
 /// Two or more windows later: both counts are forgotten. A `now_ms` before the
 /// stored window (clock skew) keeps the stored counts, the conservative choice.
 /// A zero-length window cannot be divided; the state is kept and `check` rejects it.
+/// On clock skew `elapsed_in_current_ms` is reported as 0, i.e. full previous weight.
 pub fn rotate(spec: WindowSpec, state: WindowState, now_ms: u64) -> (WindowState, SlidingCounts) {
     let (Some(index), Some(elapsed)) = (
         now_ms.checked_div(spec.length_ms),
@@ -45,7 +46,8 @@ pub fn rotate(spec: WindowSpec, state: WindowState, now_ms: u64) -> (WindowState
         return (state, counts_of(state, 0));
     };
     let rotated = match index.checked_sub(state.window_index) {
-        Some(0) | None => state,
+        Some(0) => state,
+        None => return (state, counts_of(state, 0)),
         Some(1) => WindowState {
             window_index: index,
             current: 0,
@@ -78,9 +80,9 @@ fn scaled_with(spec: WindowSpec, c: SlidingCounts, extra: u64) -> Option<u128> {
 }
 
 /// Sliding estimate scaled by the window length (count x ms, no fractions).
-/// Saturates to `u128::MAX` on overflow so a caller comparing against a limit rejects.
-pub fn estimate_scaled(spec: WindowSpec, c: SlidingCounts) -> u128 {
-    scaled_with(spec, c, 0).unwrap_or(u128::MAX)
+/// `None` on `u128` overflow; callers must treat that as a rejection.
+pub fn estimate_scaled(spec: WindowSpec, c: SlidingCounts) -> Option<u128> {
+    scaled_with(spec, c, 0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +100,10 @@ const NEVER: LimitCheck = LimitCheck::Rejected {
 };
 
 /// Admission check for `cost` units against `limit` in a sliding window.
+///
+/// A zero-length window or `elapsed_in_current_ms >= length_ms` is a config or
+/// caller bug and fails closed with `Rejected { retry_after_ms: None }`, as does
+/// any arithmetic overflow.
 pub fn check(limit: u64, cost: u64, spec: WindowSpec, c: SlidingCounts) -> LimitCheck {
     if limit == 0 {
         return LimitCheck::LimitIsZero;
@@ -157,6 +163,12 @@ impl RetryAfter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RateLimitError {
+    #[error("settlement delta exceeds the i64 range")]
+    DeltaOverflow,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettleTarget {
     /// Apply the signed difference to the window that was reserved into.
@@ -172,12 +184,17 @@ pub enum SettleTarget {
 
 /// Settlement for a windowed counter: the reservation window is still inside the
 /// sliding range when `now_window` is `reserved_window` or its successor.
+///
+/// Any other `now_window`, including one before `reserved_window` (clock skew), is
+/// deliberately treated as slid out: an over-reservation is not refunded
+/// (conservative) and an under-estimate is added to the current window, so
+/// nothing is counted twice.
 pub fn settle_delta(
     reserved_window: u64,
     now_window: u64,
     reserved: u64,
     actual: u64,
-) -> SettleTarget {
+) -> Result<SettleTarget, RateLimitError> {
     let in_range =
         now_window == reserved_window || reserved_window.checked_add(1) == Some(now_window);
     settle(in_range, reserved, actual)
@@ -189,21 +206,20 @@ pub fn settle_daily(
     today: jiff::civil::Date,
     reserved: u64,
     actual: u64,
-) -> SettleTarget {
+) -> Result<SettleTarget, RateLimitError> {
     settle(reserved_day == today, reserved, actual)
 }
 
-fn settle(in_range: bool, reserved: u64, actual: u64) -> SettleTarget {
+fn settle(in_range: bool, reserved: u64, actual: u64) -> Result<SettleTarget, RateLimitError> {
     if in_range {
         let diff = i128::from(actual) - i128::from(reserved);
-        // Clamp to the i64 range; the counters never hold values that large.
-        let delta = i64::try_from(diff).unwrap_or(if diff < 0 { i64::MIN } else { i64::MAX });
-        return SettleTarget::ReservationWindow { delta };
+        let delta = i64::try_from(diff).map_err(|_| RateLimitError::DeltaOverflow)?;
+        return Ok(SettleTarget::ReservationWindow { delta });
     }
-    match actual.checked_sub(reserved) {
+    Ok(match actual.checked_sub(reserved) {
         Some(add) if add > 0 => SettleTarget::CurrentWindow { add },
         _ => SettleTarget::Dropped,
-    }
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,24 +228,26 @@ pub struct InputTokens {
     pub cache_read: u64,
 }
 
-/// Tokens to reserve up front. Saturates at `u64::MAX`, which `check` always rejects.
+/// Tokens to reserve up front; `None` on `u64` overflow, which callers must reject.
 pub fn reserved_tokens(
     basis: TpmBasis,
     count_cache_read: bool,
     input: InputTokens,
     max_output: u64,
     n: u32,
-) -> u64 {
-    let cache = if count_cache_read {
-        input.cache_read
-    } else {
-        0
+) -> Option<u64> {
+    let input_tokens = || {
+        let cache = if count_cache_read {
+            input.cache_read
+        } else {
+            0
+        };
+        input.uncached.checked_add(cache)
     };
-    let input_tokens = input.uncached.saturating_add(cache);
-    let output_tokens = max_output.saturating_mul(u64::from(n));
+    let output_tokens = || max_output.checked_mul(u64::from(n));
     match basis {
-        TpmBasis::Input => input_tokens,
-        TpmBasis::Output => output_tokens,
-        TpmBasis::Total => input_tokens.saturating_add(output_tokens),
+        TpmBasis::Input => input_tokens(),
+        TpmBasis::Output => output_tokens(),
+        TpmBasis::Total => input_tokens()?.checked_add(output_tokens()?),
     }
 }
