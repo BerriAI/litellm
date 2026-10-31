@@ -501,6 +501,9 @@ dependencies = [
 [[package]]
 name = "litellm-util"
 version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
 
 [[package]]
 name = "log"
