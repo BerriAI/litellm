@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 //! Workspace automation tasks (subcommands are added by later tasks).
 
+pub mod deps;
 pub mod repo;
 pub mod zero_python;
 
