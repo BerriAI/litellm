@@ -4,7 +4,6 @@ use litellm_util::secret::SecretValue;
 fn secret_value_never_prints_plaintext() {
     let s = SecretValue::new("sk-live-0123456789abcdef");
     assert_eq!(format!("{s:?}"), "SecretValue([REDACTED])");
-    assert_eq!(serde_json::to_string(&s).unwrap(), "\"[REDACTED]\"");
     assert_eq!(s.expose(), "sk-live-0123456789abcdef");
     assert_eq!(s, SecretValue::new("sk-live-0123456789abcdef"));
 }
@@ -27,4 +26,28 @@ fn equality_compares_plaintext_values() {
 fn deserialize_reads_the_original_value() {
     let s: SecretValue = serde_json::from_str("\"plain\"").unwrap();
     assert_eq!(s.expose(), "plain");
+}
+
+/// Inherent methods win over trait methods only when their bounds hold, so `is_serialize`
+/// reports whether `T: Serialize` without requiring it to compile.
+struct Probe<T>(std::marker::PhantomData<T>);
+
+trait NotSerialize {
+    fn is_serialize(&self) -> bool {
+        false
+    }
+}
+
+impl<T> NotSerialize for Probe<T> {}
+
+impl<T: serde::Serialize> Probe<T> {
+    fn is_serialize(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn secret_value_cannot_be_serialized() {
+    assert!(Probe::<String>(std::marker::PhantomData).is_serialize());
+    assert!(!Probe::<SecretValue>(std::marker::PhantomData).is_serialize());
 }

@@ -1,11 +1,15 @@
 use std::hash::{Hash, Hasher};
 
-use serde::{Deserialize, Serialize, Serializer};
+use serde::Deserialize;
 use veil::Redact;
 
-const REDACTED_TEXT: &str = "[REDACTED]";
-
-/// A credential string whose plaintext never reaches `Debug` or `Serialize` output.
+/// A credential string whose plaintext never reaches `Debug` output.
+///
+/// It deliberately does not implement `Serialize`: serializing a placeholder would make
+/// persisting a credential silently store `[REDACTED]` and lose the secret, while serializing
+/// the plaintext would leak it into logs and responses. Code that must store a credential
+/// calls `expose()` at the one place that writes it, so persisting a secret by accident is a
+/// compile error.
 #[derive(Redact, Clone, Deserialize)]
 #[serde(transparent)]
 pub struct SecretValue(#[redact(with = "[REDACTED]")] String);
@@ -17,12 +21,6 @@ impl SecretValue {
 
     pub fn expose(&self) -> &str {
         &self.0
-    }
-}
-
-impl Serialize for SecretValue {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(REDACTED_TEXT)
     }
 }
 
