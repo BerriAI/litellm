@@ -570,7 +570,7 @@ pub enum UsageDetail {
 | `input_cost_per_pixel`、`output_cost_per_pixel` | `ImagePixels` | 像素 = 宽 × 高 × 张数 |
 | `input_cost_per_second`、`input_cost_per_audio_per_second` | `AudioInSeconds` | `input_cost_per_second` 在 realtime/transcription 模式下指音频 |
 | `output_cost_per_second` | `AudioOutSeconds` 或 `VideoOutSeconds`（按 mode） | |
-| `output_cost_per_second_{480p,720p,768p,1080p,2k,4k}`、`output_cost_per_video_per_second` | `VideoOutSeconds{resolution}` | |
+| `output_cost_per_second_{480p,720p,768p,1080p,2k,4k}`、`output_cost_per_video_per_second` | `VideoOutSeconds{resolution}` | **[设计方决定]**（实现期回写）：`output_cost_per_video_per_second` 是不分分辨率的价格；带分辨率的用量在该分辨率无专门价时回退到它，二者都缺才进入 `price_missing` |
 | `input_cost_per_video_per_second`（含 `_above_8s_interval`/`_above_15s_interval`） | `VideoInSeconds`（区间分层） | |
 | `input_cost_per_character`、`output_cost_per_character` | `TtsCharacters`（输出字符为少数 provider 的翻译/语音输出，适配器声明） | |
 | `input_cost_per_query` | `SearchQueries`（search/vector_store mode）或 `RerankQueries`（rerank mode） | |

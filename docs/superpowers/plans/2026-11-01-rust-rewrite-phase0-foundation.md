@@ -1470,7 +1470,7 @@ fn claude_haiku_4_5_lowers_to_catalog_rates() {
   - `Prices::off_peak(&self) -> Option<&OffPeak>`、`OffPeak::schedule(&self) -> &Schedule`、`OffPeak::rates(&self) -> &OffPeakRates`（与来源 `price.rs:195-256` 同名）
   - `Prices::band(&self, tier: RateTier, prompt_tokens: u64) -> Band`（取所有 Online、`sets_prompt_band` 的计量中 prompt 越过的最高档，`BandEdge::Inclusive` 时等于下限也算越过）
   - `Prices::rate(&self, meter: &Meter, tier: RateTier, band: Band) -> Option<UnitPrice>`（依次尝试 `(tier, band)`、`(Standard, band)`、`(tier, Base)`、`(Standard, Base)`，再按 `Meter::fallback()` 递归；缓存读缺价回退到输入价）
-  - `Prices::rate_for_channel(&self, meter: &Meter, channel: Channel, tier: RateTier, band: Band) -> Option<UnitPrice>`（Batch/Decisions 渠道缺价时回退 Online 并由调用方记录 `price_tier_fallback`，§8.18.6.4）
+  - `Prices::rate_for_channel(&self, meter: &Meter, channel: Channel, tier: RateTier, band: Band) -> Option<ChannelRate>`，`ChannelRate { pub price: UnitPrice, pub served: Channel }`（Batch/Decisions 渠道缺价时回退 Online，`served != channel` 即由调用方记录 `price_tier_fallback`，§8.18.6.4；精确渠道查找私有，同渠道内的计量回退不算 tier 回退；实现期裁定：单一 API 避免回退信号丢失）
   - `Schedule::contains(&self, at: jiff::Timestamp) -> bool`：小时窗口按 UTC 判断，起点含、终点不含，起点 ≥ 终点表示跨午夜，起点 = 终点表示全天；星期按 `weekday_timezone`（缺省 UTC）判断（对等 `REF/litellm/litellm_core_utils/llm_cost_calc/utils.py:458-580`）
   - `Prices::off_peak_rate(&self, meter: &Meter, at: jiff::Timestamp) -> Option<UnitPrice>`（在 off-peak 窗口内且 `OffPeakRates` 有该计量价时返回）
 
@@ -1535,7 +1535,7 @@ fn weekday_timezone_entry_lowers_and_evaluates() {
 
 计价规则：
 - 渠道与档：`(channel, tier) = From<usage.service_tier>`；`band = prices.band(tier, usage.prompt_total()?)`。
-- 每个非零计量：先 `off_peak_rate(meter, ctx.at)`，再 `rate_for_channel(meter, channel, tier, band)`；取到价 → 一行 `CostLine`；取不到 → 计量放入 `price_missing`，不计 0（§6.4"不按 0 计费静默通过"）。
+- 每个非零计量：先 `off_peak_rate(meter, ctx.at)`，再 `rate_for_channel(meter, channel, tier, band)`；取到价（`ChannelRate.served` ≠ 请求渠道时记录 `price_tier_fallback`）→ 一行 `CostLine`；取不到 → 计量放入 `price_missing`，不计 0（§6.4"不按 0 计费静默通过"）。
 - `output_reasoning` 缺 reasoning 价时按 output 价（§6.4 表）：官方 `Meter::fallback()`（`REF/litellm-rust/crates/cost/src/price/meter.rs:116-136`）只有缓存读写回退，移植时新增 `Output(ReasoningToken) → Output(Token(Text))` 一条；音频、图片等其他计量没有回退，缺价即进入 `price_missing`；`cache_read` 在 `explicit_cache` 时用 `CacheReadMode::Explicit`。
 - uplift：`usage.region_class` 为 `Eu`/`Us` 且 `Adjustments` 有对应 `Residency` 乘数、`Regional` 且有 `NonGlobalEndpoint` 乘数时，对每行金额乘以该乘数。
 - `ServiceUnit` 中需要覆盖价或外部数据的单位（`TrainingTokens`、`SandboxSeconds`、`SandboxSessions`；`GuardrailUnits` 按 region 解析在 P8；`SearchQueries` 的免费额度扣减在 P5）在目录中没有对应费率时进入 `price_missing`。
