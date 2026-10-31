@@ -119,23 +119,79 @@ fn shebang_scripts_are_detected() {
     std::fs::write(dir.join("bin/sync"), "#!/usr/bin/env python3\nprint(1)\n").unwrap();
     let hits = scan(&dir, &[PathBuf::from("bin/sync")]).unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].rule, HitRule::Shebang);
+    assert_eq!(hits[0].reasons, vec![HitRule::Shebang]);
 }
 
 #[test]
 fn one_finding_per_file_even_with_several_reasons() {
     let dir = litellm_test_suite::dist_dir("zero_python_one_per_file").unwrap();
+    std::fs::create_dir_all(dir.join(".githooks")).unwrap();
     std::fs::write(
         dir.join("run.sh"),
         "#!/usr/bin/env python3\npip install x\n",
     )
     .unwrap();
     std::fs::write(dir.join("a.py"), "# python\n").unwrap();
-    let files = [PathBuf::from("run.sh"), PathBuf::from("a.py")];
+    std::fs::write(dir.join(".githooks/b.py"), "#!/bin/sh\npython3 x\n").unwrap();
+    let files = [
+        PathBuf::from("run.sh"),
+        PathBuf::from("a.py"),
+        PathBuf::from(".githooks/b.py"),
+    ];
     let hits = scan(&dir, &files).unwrap();
-    assert_eq!(hits.len(), 2);
-    assert_eq!(hits[0].rule, HitRule::Shebang);
-    assert_eq!(hits[1].rule, HitRule::Extension("py".into()));
+    assert_eq!(hits.len(), 3);
+    assert_eq!(
+        hits[0].reasons,
+        vec![HitRule::Shebang, HitRule::ScriptInvokesPython { line: 2 }]
+    );
+    assert_eq!(hits[1].reasons, vec![HitRule::Extension("py".into())]);
+    assert_eq!(
+        hits[2].reasons,
+        vec![
+            HitRule::Extension("py".into()),
+            HitRule::ScriptInvokesPython { line: 2 }
+        ]
+    );
+}
+
+#[test]
+fn dockerfile_run_and_exec_forms_are_detected() {
+    let dir = litellm_test_suite::dist_dir("zero_python_dockerfile").unwrap();
+    std::fs::write(
+        dir.join("Dockerfile"),
+        "FROM scratch\nRUN pip install x\nCMD [\"python\", \"app.py\"]\nENTRYPOINT [\"python3\"]\nrun cargo build\n",
+    )
+    .unwrap();
+    let hits = scan(&dir, &[PathBuf::from("Dockerfile")]).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        hits[0].reasons,
+        vec![
+            HitRule::ScriptInvokesPython { line: 2 },
+            HitRule::ScriptInvokesPython { line: 3 },
+            HitRule::ScriptInvokesPython { line: 4 },
+        ]
+    );
+}
+
+#[rstest::rstest]
+#[case("elif python3 -c 1; then")]
+#[case("while pip3 --version; do")]
+#[case("until python x; do")]
+#[case("ls | xargs python x")]
+#[case("@python x")]
+#[case("-pip install x")]
+#[case("+uv sync")]
+#[case("sudo -E python x")]
+#[case("env -i python x")]
+#[case("env -i FOO=1 python x")]
+fn extended_command_position_forms_are_detected(#[case] line: &str) {
+    let hits = scan_content(Path::new("Makefile"), &format!("{line}\n"));
+    assert_eq!(
+        hits,
+        vec![HitRule::ScriptInvokesPython { line: 1 }],
+        "{line}"
+    );
 }
 
 #[test]
