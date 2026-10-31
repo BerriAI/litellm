@@ -217,7 +217,7 @@ impl Pending {
                 ..self
             },
             b"data" => Self {
-                data: Some(append_data(self.data, str::from_utf8(value)?)?),
+                data: Some(append_data(self.data, str::from_utf8(value)?)),
                 ..self
             },
             b"id" if !value.contains(&0) => Self {
@@ -254,7 +254,9 @@ fn split_field(line: &[u8]) -> (&[u8], &[u8]) {
     (name, value.strip_prefix(b" ").unwrap_or(value))
 }
 
-fn append_data(buffer: Option<String>, line: &str) -> Result<String, SseError> {
+/// No size check here: the data of one event never exceeds its block, and every block passed
+/// `within_cap` before it is parsed.
+fn append_data(buffer: Option<String>, line: &str) -> String {
     let mut data = match buffer {
         Some(mut existing) => {
             existing.push('\n');
@@ -262,9 +264,8 @@ fn append_data(buffer: Option<String>, line: &str) -> Result<String, SseError> {
         }
         None => String::new(),
     };
-    within_cap(data.len() + line.len())?;
     data.push_str(line);
-    Ok(data)
+    data
 }
 
 fn parse_retry(value: &[u8]) -> Option<u64> {

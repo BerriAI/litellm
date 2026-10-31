@@ -51,14 +51,33 @@ fn secret_patterns(minimum_custom_key_length: usize) -> String {
 /// Key names whose values are secrets regardless of their content, matched against the key
 /// lowercased with `_` folded to `-`: names containing a credential word, names that are or end
 /// in a credential noun, and any `*-key`. Plural `*-tokens` count fields are exempt (see
-/// `is_sensitive_key`).
+/// `is_token_count`). `(?s)` lets `.` cross line breaks, so a key with an embedded newline
+/// cannot slip past the anchors.
 const SENSITIVE_KEY_PATTERN: &str = concat!(
-    r"^(?:.*(?:api-?key|secret|password|passwd|credential|private-key|access-token|",
+    r"(?s)^(?:.*(?:api-?key|secret|password|passwd|credential|private-key|access-token|",
     r"refresh-token|id-token|auth-token|bearer).*|",
     r"(?:.*-)?(?:token|authorization|cookie|dsn|connection-string|database-url|db-url|",
     r"webhook-url|master-key|azure-username|aws-access-key-id|s3-access-key-id)|",
     r".*-key)$",
 );
+
+/// Words that make a plural `*-tokens` name a credential (`access_tokens`), not a count.
+const CREDENTIAL_TOKEN_WORDS: [&str; 4] = ["access", "refresh", "id", "auth"];
+
+/// `tokens` or `*-tokens` (a usage count such as `prompt-tokens`), unless a `-`-separated word
+/// of the name is a credential word.
+fn is_token_count(normalized: &str) -> bool {
+    match normalized.strip_suffix("tokens") {
+        Some("") => true,
+        Some(prefix) => {
+            prefix.ends_with('-')
+                && !prefix
+                    .split('-')
+                    .any(|word| CREDENTIAL_TOKEN_WORDS.contains(&word))
+        }
+        None => false,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SecretRedactor {
@@ -88,6 +107,9 @@ impl SecretRedactor {
         })
     }
 
+    /// Redacts known secret shapes in `value`. Fails closed: when the pattern engine errors
+    /// (for example by exceeding its backtrack limit) the whole value becomes `REDACTED`
+    /// rather than passing through unredacted. Use `try_redact` to observe the error.
     pub fn redact(&self, value: &str) -> String {
         self.try_redact(value)
             .unwrap_or_else(|_| REDACTED.to_owned())
@@ -115,7 +137,7 @@ impl SecretRedactor {
 
     fn is_sensitive_key(&self, key: &str) -> Result<bool, RedactionError> {
         let normalized = key.to_ascii_lowercase().replace('_', "-");
-        if normalized == "tokens" || normalized.ends_with("-tokens") {
+        if is_token_count(&normalized) {
             return Ok(false);
         }
         Ok(self.sensitive_key.is_match(&normalized)?)

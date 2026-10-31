@@ -125,6 +125,12 @@ fn sensitive_keys_are_redacted_whatever_the_value_holds(#[case] value: &str) {
 #[case::database_url("database_url")]
 #[case::dsn("dsn")]
 #[case::webhook_url("slack_webhook_url")]
+#[case::plural_access_tokens("access_tokens")]
+#[case::plural_refresh_tokens("Refresh-Tokens")]
+#[case::plural_id_tokens("id_tokens")]
+#[case::plural_auth_tokens("x_auth_tokens")]
+#[case::newline_in_key("note\napi_key")]
+#[case::newline_before_suffix("first\nsecond_token")]
 fn sensitive_key_names_are_redacted(#[case] key: &str) {
     let r = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).unwrap();
     assert_eq!(
@@ -142,7 +148,10 @@ fn sensitive_key_names_are_redacted(#[case] key: &str) {
 #[case::cached_tokens("cached_tokens")]
 #[case::reasoning_tokens("reasoning_tokens")]
 #[case::other_plural("input-tokens")]
-#[case::plural_with_credential_word("access_tokens")]
+#[case::bare_plural("tokens")]
+#[case::hidden_is_not_id("hidden_tokens")]
+#[case::paid_is_not_id("paid_tokens")]
+#[case::glued_plural("xtokens")]
 #[case::message("message")]
 fn count_and_plain_fields_keep_their_value(#[case] key: &str) {
     let r = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).unwrap();
