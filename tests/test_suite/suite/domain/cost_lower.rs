@@ -683,6 +683,56 @@ fn search_context_and_free_requests() {
 }
 
 #[test]
+fn web_search_unit_defaults_to_per_query_except_for_gemini() {
+    let unit = |name: &str| lowered(name).prices.billing().web_search;
+    // Absent field: Gemini on the Gemini API or Vertex AI bills per prompt
+    // (Python llms/__init__.py routes these to gemini/cost_calculator.py:65).
+    assert_eq!(unit("gemini/gemini-2.5-flash"), WebSearchUnit::PerPrompt);
+    assert_eq!(unit("gemini-2.5-flash"), WebSearchUnit::PerPrompt);
+    // Everyone else, Claude on Vertex AI included, bills per query.
+    assert_eq!(unit("claude-sonnet-4-5"), WebSearchUnit::PerQuery);
+    assert_eq!(unit("vertex_ai/claude-haiku-4-5"), WebSearchUnit::PerQuery);
+    assert_eq!(unit("gpt-4o-search-preview"), WebSearchUnit::PerQuery);
+    // An explicit unit wins over the provider default.
+    let per_prompt = edited("claude-sonnet-4-5", |m| {
+        m.insert("web_search_billing_unit".into(), json!("per_prompt"));
+    });
+    assert_eq!(
+        lower_entry(&per_prompt)
+            .unwrap()
+            .prices
+            .billing()
+            .web_search,
+        WebSearchUnit::PerPrompt
+    );
+}
+
+#[test]
+fn chat_input_cost_per_second_is_the_wall_clock_price() {
+    let name = "bedrock/*/1-month-commitment/cohere.command-light-text-v14";
+    let p = lowered(name).prices;
+    assert_eq!(
+        rate_of(&p, Meter::WallClockSecond, RateTier::Standard, Band::Base).as_deref(),
+        Some("0.001902")
+    );
+    assert!(!p.prices_any(|meter| *meter == Meter::Input(InputUnit::Second)));
+    // Transcription and realtime rows keep input_cost_per_second as audio seconds.
+    assert!(
+        lowered("whisper-1")
+            .prices
+            .prices_any(|meter| *meter == Meter::Input(InputUnit::Second))
+    );
+    let differ = edited(name, |m| {
+        m.insert("input_cost_per_second".into(), json!(0.002));
+    });
+    assert!(matches!(
+        fails(differ),
+        PriceError::ConflictingPrice { field }
+            if field == "input_cost_per_second" || field == "cost_per_second"
+    ));
+}
+
+#[test]
 fn guardrail_units_become_meters() {
     let p = lowered("bedrock/guardrails").prices;
     let unit = |name| Meter::Guardrail(GuardrailUnitName::new(name));

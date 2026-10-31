@@ -191,7 +191,9 @@ pub fn lower_entry(entry: &Map<String, Value>) -> Result<LoweredEntry, PriceErro
     sourced.extend(block_prices(entry, GUARDRAIL, |_, unit| {
         Ok(Meter::Guardrail(GuardrailUnitName::new(unit)))
     })?);
-    resolve_output_seconds(&mut sourced, string_attr(entry, "mode")?)?;
+    let mode = string_attr(entry, "mode")?;
+    resolve_output_seconds(&mut sourced, mode)?;
+    resolve_chat_input_seconds(&mut sourced, mode);
     let rates = dedupe(&sourced)?;
     let billing = billing(entry, &rates)?;
     reject_unbilled_wall_clock(&sourced, billing)?;
@@ -218,6 +220,22 @@ fn resolve_output_seconds(sourced: &mut [Sourced], mode: Option<&str>) -> Result
         }
     }
     Ok(())
+}
+
+/// `input_cost_per_second` of a chat row (Bedrock commitment rows) is the provisioned
+/// wall-clock price, a second spelling of `cost_per_second`; dedupe then rejects two different
+/// values. Transcription and realtime rows keep it as audio seconds (spec §6.4).
+fn resolve_chat_input_seconds(sourced: &mut [Sourced], mode: Option<&str>) {
+    if mode != Some("chat") {
+        return;
+    }
+    let seconds = Meter::Input(InputUnit::Second);
+    for item in sourced
+        .iter_mut()
+        .filter(|item| item.price.meter == seconds)
+    {
+        item.price.meter = Meter::WallClockSecond;
+    }
 }
 
 /// A wall-clock price on a mode that never bills by wall clock would be dropped silently
@@ -470,8 +488,10 @@ fn billing(
             Some(_) => WallClock::Never,
         },
         web_search: match string_attr(entry, WEB_SEARCH_BILLING_UNIT)? {
-            None | Some("per_prompt") => WebSearchUnit::PerPrompt,
+            Some("per_prompt") => WebSearchUnit::PerPrompt,
             Some("per_query") => WebSearchUnit::PerQuery,
+            None if serves_gemini(provider) => WebSearchUnit::PerPrompt,
+            None => WebSearchUnit::PerQuery,
             Some(_) => return Err(shape(WEB_SEARCH_BILLING_UNIT)),
         },
         tier_scope: if provider == Some("dashscope") && present(entry, TIERED_PRICING).is_some() {
@@ -479,6 +499,17 @@ fn billing(
         } else {
             TierScope::PerMeter
         },
+    })
+}
+
+/// Providers whose web search Python prices with `gemini/cost_calculator.py`, which bills once
+/// per grounded prompt when `web_search_billing_unit` is absent: `gemini`, and `vertex_ai*`
+/// except Claude on Vertex AI (`llms/__init__.py` routes `claude` models to the per-search
+/// Anthropic calculator; every catalog Claude row on Vertex is `vertex_ai-anthropic_models`).
+fn serves_gemini(provider: Option<&str>) -> bool {
+    provider.is_some_and(|provider| {
+        provider == "gemini"
+            || (provider.starts_with("vertex_ai") && provider != "vertex_ai-anthropic_models")
     })
 }
 
