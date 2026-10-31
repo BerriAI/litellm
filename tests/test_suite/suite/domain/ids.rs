@@ -54,6 +54,8 @@ fn prefixed_ids_serialize_as_prefixed_strings() {
     assert_eq!(json, format!("\"{id}\""));
     assert_eq!(serde_json::from_str::<RequestId>(&json).unwrap(), id);
     assert!(serde_json::from_str::<RequestId>("\"nope\"").is_err());
+    // an id is a JSON string, never a number
+    assert!(serde_json::from_str::<RequestId>("42").is_err());
 }
 
 macro_rules! entity_id_roundtrip {

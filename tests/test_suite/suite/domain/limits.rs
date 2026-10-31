@@ -137,6 +137,15 @@ fn policy_defaults_and_duplicate_rejection() {
     let r = serde_json::to_value(mg(1)).unwrap();
     let dup = serde_json::json!({ "resource_budgets": [[r.clone(), b.clone()], [r, b]] });
     assert!(serde_json::from_value::<LimitPolicy>(dup).is_err());
+    // resource_budgets must be a list of [resource, budget] pairs
+    let malformed = serde_json::json!({ "resource_budgets": {"not": "a list"} });
+    assert!(serde_json::from_value::<LimitPolicy>(malformed).is_err());
+    // the same inputs through the streaming deserializer, a separate monomorphization of the pairs codec
+    let dup_text = serde_json::json!({ "resource_budgets": [[mg(1), budget(Some("1"), None)], [mg(1), budget(Some("1"), None)]] }).to_string();
+    assert!(serde_json::from_str::<LimitPolicy>(&dup_text).is_err());
+    assert!(
+        serde_json::from_str::<LimitPolicy>(r#"{"resource_budgets":{"not":"a list"}}"#).is_err()
+    );
 }
 
 #[rstest::rstest]

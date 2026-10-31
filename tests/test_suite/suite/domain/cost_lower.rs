@@ -1089,6 +1089,11 @@ fn bad_tier_blocks_fail_the_entry() {
         shape_field(tiered(json!([row(json!([-1, 1]), json!({}))]))),
         "tiered_pricing[0].range"
     );
+    // a valid start with a malformed end
+    assert_eq!(
+        shape_field(tiered(json!([row(json!([0, 0.5]), json!({}))]))),
+        "tiered_pricing[0].range"
+    );
     assert_eq!(
         shape_field(tiered(json!([row(json!(["a", 1]), json!({}))]))),
         "tiered_pricing[0].range"
@@ -1130,6 +1135,13 @@ fn bad_tier_blocks_fail_the_entry() {
             json!([{"input_cost_per_token": 5e-8, "max_results_range": [0, 1]}])
         )),
         "tiered_pricing[0].input_cost_per_token"
+    );
+    // a results range must be a [start, end] pair
+    assert_eq!(
+        shape_field(tiered(
+            json!([{"input_cost_per_query": 0.005, "max_results_range": "0-1"}])
+        )),
+        "tiered_pricing[0].max_results_range"
     );
     // a price in a row must be a number
     assert_eq!(
@@ -1440,6 +1452,19 @@ fn bad_off_peak_blocks_fail_the_entry() {
     for (edit, field) in cases {
         assert_eq!(shape_field(with(edit)), field);
     }
+    // a malformed hours_utc inside a listed window, and a malformed rate in the block
+    assert_eq!(
+        shape_field(with(|b| {
+            b.insert("windows".into(), json!([{"hours_utc": 5}]));
+        })),
+        "off_peak_pricing.windows[0].hours_utc"
+    );
+    assert_eq!(
+        shape_field(with(|b| {
+            b.insert("input_cost_per_token".into(), json!("x"));
+        })),
+        "off_peak_pricing.input_cost_per_token"
+    );
     assert_eq!(
         fails(with(|b| {
             b.insert("input_cost_per_token_cache_hit".into(), json!(9e-9));

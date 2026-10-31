@@ -239,6 +239,12 @@ fn missing(s: KeyScope) -> Decision {
     in_team(1, 5),
     NOT_PERMITTED
 )]
+#[case::ta_read_audit(
+    team_role(Role::TeamAdmin, 5),
+    Action::Read(R::AuditLogs),
+    in_team(1, 5),
+    NOT_PERMITTED
+)]
 #[case::ta_rotate(team_role(Role::TeamAdmin, 5), Action::RotateKey, in_team(1, 5), ALLOW)]
 #[case::ta_claim(team_role(Role::TeamAdmin, 5), Action::ClaimKey, in_team(1, 5), ALLOW)]
 #[case::ta_other_team(
@@ -296,6 +302,12 @@ fn missing(s: KeyScope) -> Decision {
     team_role(Role::Member, 5),
     Action::Read(R::Spend),
     owned(1, 5, 999),
+    NOT_PERMITTED
+)]
+#[case::m_read_teams(
+    team_role(Role::Member, 5),
+    Action::Read(R::Teams),
+    owned(1, 5, ME),
     NOT_PERMITTED
 )]
 #[case::m_write_spend(

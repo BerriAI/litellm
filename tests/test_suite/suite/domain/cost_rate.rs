@@ -552,11 +552,11 @@ fn null_valued_band_key_does_not_block_a_token_range_ladder() {
 fn adjustments_enforce_the_multiplier_floor() {
     let field = "regional_endpoint_uplift_multiplier".to_owned();
     assert_eq!(
-        Adjustments::new([(Uplift::NonGlobalEndpoint, dec("0.9"))]),
+        Adjustments::new(&[(Uplift::NonGlobalEndpoint, dec("0.9"))]),
         Err(PriceError::InvalidNumber { field })
     );
     let eu = Uplift::Residency(Residency::Eu);
-    let ok = Adjustments::new([
+    let ok = Adjustments::new(&[
         (eu.clone(), Decimal::ONE),
         (Uplift::NonGlobalEndpoint, dec("1.1")),
     ])
@@ -565,13 +565,13 @@ fn adjustments_enforce_the_multiplier_floor() {
     assert_eq!(ok.get(&Uplift::NonGlobalEndpoint), Some(dec("1.1")));
     let us = Uplift::Residency(Residency::Us);
     assert_eq!(
-        Adjustments::new([(us, dec("0.5"))]),
+        Adjustments::new(&[(us, dec("0.5"))]),
         Err(PriceError::InvalidNumber {
             field: "regional_processing_uplift_multiplier_us".to_owned()
         })
     );
     assert_eq!(
-        Adjustments::new([(eu, dec("0"))]),
+        Adjustments::new(&[(eu, dec("0"))]),
         Err(PriceError::InvalidNumber {
             field: "regional_processing_uplift_multiplier_eu".to_owned()
         })
@@ -710,7 +710,7 @@ fn off_peak_rates_map_every_text_meter_to_its_own_slot() {
 #[test]
 fn adjustments_reject_a_duplicate_uplift() {
     assert_eq!(
-        Adjustments::new([
+        Adjustments::new(&[
             (Uplift::NonGlobalEndpoint, dec("1.1")),
             (Uplift::NonGlobalEndpoint, dec("1.2")),
         ]),
