@@ -1,0 +1,269 @@
+use jiff::Timestamp;
+use litellm_domain::ids::{McpServerId, ModelGroupId};
+use litellm_domain::limits::*;
+use litellm_domain::money::Money;
+use litellm_domain::resource::ResourceRef;
+use ulid::Ulid;
+
+const MAX_DEC: &str = "79228162514264337593543950335";
+
+fn m(s: &str) -> Money {
+    Money::new(rust_decimal::Decimal::from_str_exact(s).unwrap())
+}
+fn ts(s: &str) -> Timestamp {
+    s.parse().unwrap()
+}
+fn bal(
+    hard: Option<&str>,
+    soft: Option<&str>,
+    settled: &str,
+    reserved: &str,
+    adj: &str,
+) -> AccountBalance {
+    AccountBalance {
+        hard_limit: hard.map(m),
+        soft_limit: soft.map(m),
+        settled: m(settled),
+        reserved: m(reserved),
+        adjustments: m(adj),
+    }
+}
+fn budget(h: Option<&str>, s: Option<&str>) -> Budget {
+    Budget {
+        hard_limit: h.map(m),
+        soft_limit: s.map(m),
+        period: BudgetPeriod::Month,
+    }
+}
+fn mg(n: u128) -> ResourceRef {
+    ResourceRef::ModelGroup(ModelGroupId::new(Ulid::from_parts(1_793_491_200_000, n)))
+}
+
+#[test]
+fn validate_rules_from_section_6_1() {
+    let ok = |h: Option<&str>, s: Option<&str>| {
+        LimitPolicy {
+            budget: Some(budget(h, s)),
+            ..Default::default()
+        }
+        .validate()
+    };
+    assert_eq!(ok(None, None), Ok(()));
+    assert_eq!(ok(Some("0"), None), Ok(()));
+    assert_eq!(
+        ok(Some("-1"), None),
+        Err(LimitPolicyError::NegativeLimit {
+            field: "hard_limit"
+        })
+    );
+    assert_eq!(
+        ok(None, Some("-1")),
+        Err(LimitPolicyError::NegativeLimit {
+            field: "soft_limit"
+        })
+    );
+    assert_eq!(
+        ok(Some("10"), Some("20")),
+        Err(LimitPolicyError::SoftAboveHard)
+    );
+    assert_eq!(ok(Some("10"), Some("10")), Ok(()));
+    assert_eq!(LimitPolicy::default().validate(), Ok(()));
+}
+
+#[test]
+fn validate_covers_resource_budgets() {
+    let mut p = LimitPolicy::default();
+    p.resource_budgets.insert(mg(1), budget(Some("5"), None));
+    assert_eq!(p.validate(), Ok(()));
+    p.resource_budgets
+        .insert(mg(2), budget(Some("5"), Some("6")));
+    assert_eq!(p.validate(), Err(LimitPolicyError::SoftAboveHard));
+    p.resource_budgets.insert(mg(2), budget(Some("-5"), None));
+    assert_eq!(
+        p.validate(),
+        Err(LimitPolicyError::NegativeLimit {
+            field: "hard_limit"
+        })
+    );
+}
+
+#[test]
+fn error_display_names_field() {
+    assert_eq!(
+        LimitPolicyError::NegativeLimit {
+            field: "hard_limit"
+        }
+        .to_string(),
+        "hard_limit must not be negative"
+    );
+    assert_eq!(
+        LimitPolicyError::SoftAboveHard.to_string(),
+        "soft_limit must not exceed hard_limit"
+    );
+}
+
+#[test]
+fn policy_json_round_trip_with_resource_budget_pairs() {
+    let mut p = LimitPolicy {
+        budget: Some(budget(Some("100"), Some("50"))),
+        rate: Some(RateLimits {
+            rpm: Some(60),
+            tpm: Some(1000),
+            tpm_basis: TpmBasis::Output,
+            max_concurrency: Some(4),
+            tpd: None,
+        }),
+        ..Default::default()
+    };
+    p.resource_budgets.insert(mg(1), budget(Some("0"), None));
+    p.resource_budgets.insert(
+        ResourceRef::McpServer(McpServerId::new(Ulid::from_parts(1_793_491_200_000, 9))),
+        budget(Some("3"), None),
+    );
+    let json = serde_json::to_string(&p).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["resource_budgets"].as_array().unwrap().len(), 2);
+    assert_eq!(serde_json::from_str::<LimitPolicy>(&json).unwrap(), p);
+}
+
+#[test]
+fn policy_defaults_and_duplicate_rejection() {
+    let p: LimitPolicy = serde_json::from_str("{}").unwrap();
+    assert_eq!(p, LimitPolicy::default());
+    assert_eq!(TpmBasis::default(), TpmBasis::Total);
+    let r: RateLimits = serde_json::from_str(r#"{"rpm":1}"#).unwrap();
+    assert_eq!(r.tpm_basis, TpmBasis::Total);
+    let b = serde_json::to_value(budget(Some("1"), None)).unwrap();
+    let r = serde_json::to_value(mg(1)).unwrap();
+    let dup = serde_json::json!({ "resource_budgets": [[r.clone(), b.clone()], [r, b]] });
+    assert!(serde_json::from_value::<LimitPolicy>(dup).is_err());
+}
+
+#[rstest::rstest]
+#[case(BudgetPeriod::Month, "2026-10-31T23:59:59Z", "2026-10-01", "2026-10")]
+#[case(BudgetPeriod::Month, "2026-11-01T00:00:00Z", "2026-11-01", "2026-11")]
+#[case(BudgetPeriod::Week, "2027-01-01T12:00:00Z", "2026-12-28", "2026-W53")]
+#[case(BudgetPeriod::Week, "2024-12-30T00:00:00Z", "2024-12-30", "2025-W01")]
+#[case(BudgetPeriod::Week, "2026-11-01T08:00:00Z", "2026-10-26", "2026-W44")]
+#[case(BudgetPeriod::Day, "2026-02-28T23:59:59Z", "2026-02-28", "2026-02-28")]
+#[case(BudgetPeriod::Total, "2026-11-01T00:00:00Z", "1970-01-01", "total")]
+fn periods_are_utc_calendar_aligned(
+    #[case] p: BudgetPeriod,
+    #[case] at: &str,
+    #[case] start: &str,
+    #[case] id: &str,
+) {
+    assert_eq!(period_start(p, ts(at)).to_string(), start);
+    assert_eq!(period_id(p, ts(at)), id);
+}
+
+#[test]
+fn period_uses_utc_even_for_offset_input() {
+    let at: Timestamp = "2026-11-01T07:30:00+08:00".parse().unwrap();
+    assert_eq!(period_id(BudgetPeriod::Month, at), "2026-10");
+    assert_eq!(period_id(BudgetPeriod::Day, at), "2026-10-31");
+}
+
+#[test]
+fn hard_budget_reservation_rules() {
+    let exceeded = |available: &str| BudgetDecision::Exceeded {
+        available: m(available),
+    };
+    assert_eq!(
+        check_reservation(&bal(Some("10"), None, "9.99", "0", "0"), m("0.05")),
+        exceeded("0.01")
+    );
+    assert_eq!(
+        check_reservation(&bal(Some("10"), None, "9.95", "0", "0"), m("0.05")),
+        BudgetDecision::Admit
+    );
+    assert_eq!(
+        check_reservation(&bal(Some("10"), None, "9.95", "0.01", "0"), m("0.05")),
+        exceeded("0.04")
+    );
+    assert_eq!(
+        check_reservation(&bal(Some("10"), None, "9.99", "0", "1"), m("0.05")),
+        BudgetDecision::Admit
+    );
+    assert_eq!(
+        check_reservation(&bal(None, None, "1000", "0", "0"), m("5")),
+        BudgetDecision::Admit
+    );
+    assert_eq!(
+        check_reservation(&bal(Some("0"), None, "0", "0", "0"), m("0")),
+        exceeded("0")
+    );
+}
+
+#[test]
+fn zero_hard_limit_is_never_reopened_by_adjustments() {
+    assert_eq!(
+        check_reservation(&bal(Some("0"), None, "0", "0", "100"), m("1")),
+        BudgetDecision::Exceeded { available: m("0") }
+    );
+}
+
+#[test]
+fn reservation_overflow_fails_closed() {
+    let zero = BudgetDecision::Exceeded { available: m("0") };
+    assert_eq!(
+        check_reservation(&bal(Some("10"), None, MAX_DEC, MAX_DEC, "0"), m("1")),
+        zero
+    );
+    assert_eq!(
+        check_reservation(&bal(Some("10"), None, "1", "0", "0"), m(MAX_DEC)),
+        BudgetDecision::Exceeded { available: m("9") }
+    );
+    assert_eq!(
+        check_reservation(&bal(Some(MAX_DEC), None, "0", "0", MAX_DEC), m("1")),
+        zero
+    );
+}
+
+#[test]
+fn soft_alert_thresholds_fire_once_per_crossing() {
+    let b = bal(Some("100"), Some("50"), "0", "0", "0");
+    assert_eq!(
+        crossed_thresholds(&b, m("40"), m("90")),
+        vec![AlertThreshold::SoftLimit, AlertThreshold::Pct85]
+    );
+    assert_eq!(
+        crossed_thresholds(&b, m("90"), m("100")),
+        vec![AlertThreshold::Pct95, AlertThreshold::Pct100]
+    );
+    assert_eq!(crossed_thresholds(&b, m("50"), m("60")), vec![]);
+    let soft_only = bal(None, Some("50"), "0", "0", "0");
+    assert_eq!(
+        crossed_thresholds(&soft_only, m("49"), m("51")),
+        vec![AlertThreshold::SoftLimit]
+    );
+}
+
+#[test]
+fn thresholds_scale_with_adjustments_and_skip_disabled_budgets() {
+    let b = bal(Some("100"), None, "0", "0", "100");
+    assert_eq!(
+        crossed_thresholds(&b, m("160"), m("171")),
+        vec![AlertThreshold::Pct85]
+    );
+    let zero = bal(Some("0"), None, "0", "0", "100");
+    assert_eq!(crossed_thresholds(&zero, m("0"), m("500")), vec![]);
+    let neg = bal(Some("10"), None, "0", "0", "-10");
+    assert_eq!(crossed_thresholds(&neg, m("0"), m("500")), vec![]);
+    let big = bal(Some(MAX_DEC), None, "0", "0", "0");
+    assert_eq!(crossed_thresholds(&big, m("0"), m("1")), vec![]);
+}
+
+#[test]
+fn scope_serde_is_snake_case() {
+    let s = LimitScope {
+        kind: ScopeKind::EndUser,
+        id: "u1".into(),
+    };
+    assert_eq!(
+        serde_json::to_string(&s).unwrap(),
+        r#"{"kind":"end_user","id":"u1"}"#
+    );
+    let back: LimitScope = serde_json::from_str(r#"{"kind":"shadow_eval_job","id":"j"}"#).unwrap();
+    assert_eq!(back.kind, ScopeKind::ShadowEvalJob);
+}
