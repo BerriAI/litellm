@@ -15,7 +15,7 @@ fn counts(previous: u64, current: u64, elapsed_in_current_ms: u64) -> SlidingCou
 fn d_w1_weighted_previous_window_rejects_at_one_second_past_the_boundary() {
     // rpm=10, previous window sent 10 at 0:59, one more at 1:01
     let c = counts(10, 0, 1_000);
-    assert_eq!(estimate_scaled(L, c), 590_000); // = 10 x (1 - 1/60) x 60_000
+    assert_eq!(estimate_scaled(L, c), Some(590_000)); // = 10 x (1 - 1/60) x 60_000
     assert_eq!(
         check(10, 1, L, c),
         LimitCheck::Rejected {
@@ -95,9 +95,9 @@ fn d_z1_zero_limit_and_d_t1_oversized_request() {
         500,
         1,
     );
-    assert_eq!(need, 1_400);
+    assert_eq!(need, Some(1_400));
     assert_eq!(
-        check(1_000, need, L, idle),
+        check(1_000, need.unwrap(), L, idle),
         LimitCheck::Rejected {
             retry_after_ms: None
         }
@@ -126,12 +126,13 @@ fn malformed_window_or_counts_fail_closed() {
         check(u64::MAX, 1, big, counts(u64::MAX, u64::MAX - 1, 1)),
         none
     );
-    // estimate saturates instead of wrapping, and an expired previous weighs nothing
+    // estimate reports overflow as None, and an expired previous weighs nothing
+    assert_eq!(estimate_scaled(big, counts(u64::MAX, u64::MAX, 1)), None);
     assert_eq!(
-        estimate_scaled(big, counts(u64::MAX, u64::MAX, 1)),
-        u128::MAX
+        estimate_scaled(big, counts(0, u64::MAX, 0)),
+        Some(u128::from(u64::MAX) * u128::from(u64::MAX))
     );
-    assert_eq!(estimate_scaled(L, counts(7, 0, 90_000)), 0);
+    assert_eq!(estimate_scaled(L, counts(7, 0, 90_000)), Some(0));
 }
 
 #[test]
@@ -165,39 +166,59 @@ fn d_t2_cache_read_counting_and_n_multiplier() {
         uncached: 200,
         cache_read: 800,
     };
-    assert_eq!(reserved_tokens(TpmBasis::Input, false, i, 0, 1), 200);
-    assert_eq!(reserved_tokens(TpmBasis::Input, true, i, 0, 1), 1_000);
+    let t = |b, ccr, i, m, n| reserved_tokens(b, ccr, i, m, n);
+    assert_eq!(t(TpmBasis::Input, false, i, 0, 1), Some(200));
+    assert_eq!(t(TpmBasis::Input, true, i, 0, 1), Some(1_000));
     let i2 = InputTokens {
         uncached: 900,
         cache_read: 0,
     };
-    assert_eq!(reserved_tokens(TpmBasis::Total, false, i2, 500, 3), 2_400);
-    assert_eq!(reserved_tokens(TpmBasis::Output, false, i2, 500, 3), 1_500);
+    assert_eq!(t(TpmBasis::Total, false, i2, 500, 3), Some(2_400));
+    assert_eq!(t(TpmBasis::Output, false, i2, 500, 3), Some(1_500));
 }
 
 #[test]
-fn reserved_tokens_saturate_so_overflow_is_rejected_by_check() {
+fn reserved_tokens_overflow_is_none_so_callers_reject() {
     let max_in = InputTokens {
         uncached: u64::MAX,
         cache_read: 1,
     };
+    assert_eq!(reserved_tokens(TpmBasis::Input, true, max_in, 0, 1), None);
     assert_eq!(
-        reserved_tokens(TpmBasis::Input, true, max_in, 0, 1),
-        u64::MAX
+        reserved_tokens(TpmBasis::Input, false, max_in, 0, 1),
+        Some(u64::MAX)
     );
     assert_eq!(
         reserved_tokens(TpmBasis::Output, false, max_in, u64::MAX, u32::MAX),
-        u64::MAX
+        None
+    );
+    assert_eq!(reserved_tokens(TpmBasis::Total, false, max_in, 1, 1), None);
+    // only the dimension the basis uses can overflow it
+    assert_eq!(
+        reserved_tokens(TpmBasis::Output, true, max_in, 2, 3),
+        Some(6)
     );
     assert_eq!(
-        reserved_tokens(TpmBasis::Total, false, max_in, 1, 1),
-        u64::MAX
+        reserved_tokens(TpmBasis::Input, false, max_in, u64::MAX, u32::MAX),
+        Some(u64::MAX)
     );
     assert_eq!(
-        check(u64::MAX - 1, u64::MAX, L, counts(0, 0, 0)),
-        LimitCheck::Rejected {
-            retry_after_ms: None
-        }
+        reserved_tokens(
+            TpmBasis::Total,
+            false,
+            InputTokens {
+                uncached: 1,
+                cache_read: 0
+            },
+            u64::MAX,
+            2
+        ),
+        None
+    );
+    // the old saturating result (u64::MAX) must never be what an overflow turns into
+    assert_ne!(
+        check(u64::MAX, u64::MAX, L, counts(0, 1, 0)),
+        LimitCheck::Admit
     );
 }
 
@@ -240,9 +261,10 @@ fn rotate_keeps_counts_on_clock_skew_and_zero_length() {
         current: 7,
         previous: 3,
     };
+    // skew: stored counts kept, elapsed reported as 0 (full previous weight)
     let (kept, c) = rotate(L, s, 99 * 60_000 + 5);
     assert_eq!(kept, s);
-    assert_eq!(c, counts(3, 7, 5));
+    assert_eq!(c, counts(3, 7, 0));
     let (kept, c) = rotate(WindowSpec { length_ms: 0 }, s, 12_345);
     assert_eq!(kept, s);
     assert_eq!(c, counts(3, 7, 0));
@@ -252,50 +274,69 @@ fn rotate_keeps_counts_on_clock_skew_and_zero_length() {
 fn settlement_adjusts_reservation_window_or_only_adds_positive_diff() {
     assert_eq!(
         settle_delta(100, 100, 1_400, 1_000),
-        SettleTarget::ReservationWindow { delta: -400 }
+        Ok(SettleTarget::ReservationWindow { delta: -400 })
     );
     assert_eq!(
         settle_delta(100, 101, 1_400, 1_000),
-        SettleTarget::ReservationWindow { delta: -400 }
+        Ok(SettleTarget::ReservationWindow { delta: -400 })
     );
     assert_eq!(
         settle_delta(100, 102, 1_000, 1_400),
-        SettleTarget::CurrentWindow { add: 400 }
+        Ok(SettleTarget::CurrentWindow { add: 400 })
     );
-    assert_eq!(settle_delta(100, 102, 1_400, 1_000), SettleTarget::Dropped);
-    assert_eq!(settle_delta(100, 102, 1_000, 1_000), SettleTarget::Dropped);
+    assert_eq!(
+        settle_delta(100, 102, 1_400, 1_000),
+        Ok(SettleTarget::Dropped)
+    );
+    assert_eq!(
+        settle_delta(100, 102, 1_000, 1_000),
+        Ok(SettleTarget::Dropped)
+    );
     let d1: jiff::civil::Date = "2026-10-31".parse().unwrap();
     let d2: jiff::civil::Date = "2026-11-01".parse().unwrap();
     assert_eq!(
         settle_daily(d1, d1, 500, 300),
-        SettleTarget::ReservationWindow { delta: -200 }
+        Ok(SettleTarget::ReservationWindow { delta: -200 })
     );
     assert_eq!(
         settle_daily(d1, d2, 300, 500),
-        SettleTarget::CurrentWindow { add: 200 }
+        Ok(SettleTarget::CurrentWindow { add: 200 })
     );
-    assert_eq!(settle_daily(d1, d2, 500, 300), SettleTarget::Dropped);
+    assert_eq!(settle_daily(d1, d2, 500, 300), Ok(SettleTarget::Dropped));
 }
 
 #[test]
-fn settlement_edges_saturate_and_do_not_wrap() {
+fn settlement_edges_do_not_wrap() {
     // reserved window index at u64::MAX has no successor
     assert_eq!(
         settle_delta(u64::MAX, 0, 1, 2),
-        SettleTarget::CurrentWindow { add: 1 }
+        Ok(SettleTarget::CurrentWindow { add: 1 })
     );
     // clock skew: now before the reservation window is outside the sliding range
     assert_eq!(
         settle_delta(100, 99, 1, 2),
-        SettleTarget::CurrentWindow { add: 1 }
+        Ok(SettleTarget::CurrentWindow { add: 1 })
     );
-    // i64 range is clamped, never wrapped
+    assert_eq!(settle_delta(100, 99, 2, 1), Ok(SettleTarget::Dropped));
+}
+
+#[test]
+fn settlement_delta_beyond_i64_is_an_error() {
     assert_eq!(
         settle_delta(5, 5, 0, u64::MAX),
-        SettleTarget::ReservationWindow { delta: i64::MAX }
+        Err(RateLimitError::DeltaOverflow)
     );
     assert_eq!(
         settle_delta(5, 5, u64::MAX, 0),
-        SettleTarget::ReservationWindow { delta: i64::MIN }
+        Err(RateLimitError::DeltaOverflow)
+    );
+    let d: jiff::civil::Date = "2026-11-01".parse().unwrap();
+    assert_eq!(
+        settle_daily(d, d, 0, u64::MAX),
+        Err(RateLimitError::DeltaOverflow)
+    );
+    assert_eq!(
+        RateLimitError::DeltaOverflow.to_string(),
+        "settlement delta exceeds the i64 range"
     );
 }
