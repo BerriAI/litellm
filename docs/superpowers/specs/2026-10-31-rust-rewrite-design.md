@@ -1529,6 +1529,11 @@ pub trait Plugin: Send + Sync {
 
 operation 另记 `response_saved: bool`（§8.15 用于避免迟到结算复活资源）与 `settlement_basis`。
 
+实现期回写 **[设计方决定]**（Phase 0 Task 13 review）：
+- `settlement_basis` 列可空：`resolve`（人工核对）迁移到 settled 时不写 basis（五种取值都不适用），核对依据与金额只写 `billing_resolutions`；其余进入 settled 的迁移必须写 basis。
+- operation 另记 `settlement_contract ∈ {metered, price_contract}`，准入（`admit`）时写入且不可变；恢复任务按该列选择迁移（price_contract 的 dispatched 租约过期按价格表 `Authoritative` 结算），不得在恢复时重新推导，避免与 worker 判断不一致使有价格工具进入 uncertain。price_contract 下 dispatched 只接受 `settle(Authoritative)` / `settle(Unknown)` / 租约过期，`settle_not_invoked` 与 `async_job_accepted` 拒绝。
+- `resolve` / `resolve_not_executed` 同样校验 lease generation：人工核对先接管租约（generation + 1，§8.7"人工释放前须接管 generation"），再以新 generation 写入；由 async_pending 转来、租约字段已清空的 uncertain 也走同一接管步骤。
+
 **墓碑围栏**：已结算或取消的 operation 在满足"距终态超过 `max_lease_ttl × 2 + reconciliation_sla`（默认 30 天）且其 spend_event 分区已到保留期"后，归档为不含正文与上游关联信息的最小记录并移出主表（`billing_operations_archive`，按月分区），主表只保留近期与未决记录。归档后迟到的同 operation_id 写入因主表与归档表的联合检查而被拒绝。
 
 **人工核对落地面**：管理 API `GET /admin/v1/billing-operations?state=uncertain`、`POST /admin/v1/billing-operations/{id}/resolve`（§8.11）；能力 `billing:resolve` 仅授予 `platform_admin` 与显式委派的 `billing_admin` 角色（§6.2）；证据与决定写 `billing_resolutions` 表（§9）；进入 §11 验收矩阵。

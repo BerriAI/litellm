@@ -1154,7 +1154,7 @@ fn binding_retry_limit_is_24_attempts_or_7_days() {
   - `billing::CallEnd { CompletedWithUsage, CompletedEstimated, ErrorBeforeCommit { no_charge_declared: bool }, NotInvoked, Partial { reason: PartialReason }, NoEvidence }`、`billing::PartialReason { ClientCancelled, StreamInterrupted, PluginAborted }`
   - `billing::classify(end: &CallEnd) -> SettlementBasis`
   - `billing::SafetyFactor`：`new(Decimal) -> Result<SafetyFactor, BillingRuleError>`（< 1 → `BillingRuleError::SafetyFactorBelowOne`）、`DEFAULT`（1.2）
-  - `billing::PartialEvidence { pub observed_input: Option<u64>, pub forwarded_output: u64, pub safety_factor: SafetyFactor, pub reason: PartialReason }`、`billing::PartialTokens { pub input: u64, pub output: u64 }`、`billing::partial_billable_tokens(e: &PartialEvidence) -> PartialTokens`
+  - `billing::PartialEvidence { pub observed_input: Option<u64>, pub forwarded_output: u64, pub safety_factor: SafetyFactor, pub reason: PartialReason }`、`billing::PartialTokens { pub input: u64, pub output: u64 }`、`billing::partial_billable_tokens(e: &PartialEvidence) -> Result<PartialTokens, BillingRuleError>`（`BillingRuleError::TokenOverflow`：Decimal 乘法溢出或向上取整后超出 u64；实现期裁定，禁止饱和）
   - `billing::roles::{Slot(pub u16), OperationRole { Primary, Attached(AttachedRole), StorageAccrual }, AttachedRole { GuardrailPre, GuardrailDuring, GuardrailPost, GuardrailLogging, RouterClassifier, RouterEmbedding, CacheEmbedding, ToolFilterEmbedding, Compaction, RagEmbedding, RagRerank, RagVectorSearch }, ChargePolicy { Billable, MeteredOnly }, UsageOrigin { User, RouterClassifier, RouterEmbedding, Compaction, ShadowEval, Judge, Harness, RagSubcall, Estimator, Probe, System }, CredentialSource { Deployment, Request }}`；`Slot::PRIMARY = Slot(0)`；`ChargePolicy::counts_toward_budget(&self) -> bool`（仅 Billable，§8.7.1）；`UsageOrigin::counts_as_request(&self) -> bool`（仅 User，§6.4）
 
 迁移表（`from = None` 表示 operation 尚不存在；Settled、Cancelled 上的任何事件返回 `AlreadyFinal`；其余组合 `Err`）：
@@ -1167,11 +1167,11 @@ fn binding_retry_limit_is_24_attempts_or_7_days() {
 | Reserved / Dispatched | Rebound | 任意 | 不变 | Increase | — |
 | Reserved | CacheHitSettle | 任意 | Settled | ConvertToSettled | ProvenZero |
 | Reserved | AbortBeforeDispatch / LeaseExpired | 任意 | Cancelled | Release | — |
-| Dispatched | Settle{b}，b ∈ {Authoritative, ProvenZero, ContractEstimated, PartialEvidence} | 任意 | Settled | ConvertToSettled | b |
-| Dispatched | SettleNotInvoked | 任意 | Settled | ConvertToSettled | ProvenZero |
+| Dispatched | Settle{b}，b ∈ {Authoritative, ProvenZero, ContractEstimated, PartialEvidence} | Metered（PriceContract 仅 b = Authoritative，其余 Err；§8.10.16，实现期裁定） | Settled | ConvertToSettled | b |
+| Dispatched | SettleNotInvoked | Metered（PriceContract → Err：有价格工具调用不是附属 operation 或 realtime 回合窗口；实现期裁定） | Settled | ConvertToSettled | ProvenZero |
 | Dispatched | Settle{Unknown} / LeaseExpired | Metered | Uncertain | Keep | — |
 | Dispatched | Settle{Unknown} / LeaseExpired | PriceContract | Settled | ConvertToSettled | Authoritative |
-| Dispatched | AsyncJobAccepted | 任意 | AsyncPending | Keep | — |
+| Dispatched | AsyncJobAccepted | Metered（PriceContract → Err：有价格工具调用不进入 async_pending/uncertain；实现期裁定） | AsyncPending | Keep | — |
 | AsyncPending | AsyncCancelRequested | 任意 | AsyncPending | Keep | — |
 | AsyncPending | AsyncJobFinished{b}，b ∈ {Authoritative, ProvenZero, PartialEvidence} | 任意 | Settled | ConvertToSettled | b |
 | AsyncPending | AsyncJobTimeout / AsyncJobLost | 任意 | Uncertain | Keep | — |
