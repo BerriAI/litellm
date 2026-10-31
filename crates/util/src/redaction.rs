@@ -61,20 +61,56 @@ const SENSITIVE_KEY_PATTERN: &str = concat!(
     r".*-key)$",
 );
 
-/// Words that make a plural `*-tokens` name a credential (`access_tokens`), not a count.
-const CREDENTIAL_TOKEN_WORDS: [&str; 4] = ["access", "refresh", "id", "auth"];
+/// Words of usage-count and rate-limit field names (`cache_read_input_tokens`,
+/// `x-ratelimit-remaining-tokens`). A plural `*-tokens` name is a count only when every word
+/// before `tokens` is one of these.
+const TOKEN_COUNT_WORDS: [&str; 32] = [
+    "prompt",
+    "completion",
+    "total",
+    "max",
+    "min",
+    "num",
+    "cached",
+    "cache",
+    "read",
+    "write",
+    "creation",
+    "input",
+    "output",
+    "reasoning",
+    "thinking",
+    "thoughts",
+    "audio",
+    "image",
+    "text",
+    "video",
+    "accepted",
+    "rejected",
+    "prediction",
+    "candidates",
+    "tool",
+    "use",
+    "context",
+    "billed",
+    "x",
+    "ratelimit",
+    "remaining",
+    "limit",
+];
 
-/// `tokens` or `*-tokens` (a usage count such as `prompt-tokens`), unless a `-`-separated word
-/// of the name is a credential word.
+/// `tokens` or `*-tokens` made only of usage-count words (`prompt-tokens`). Every other
+/// plural is matched in its singular form, where `*-token` is sensitive, so it fails closed
+/// (`session-tokens`, `api-tokens`, `github-tokens`). The singular rule alone cannot tell
+/// counts apart, since `prompt-token` matches it as well as `session-token`.
 fn is_token_count(normalized: &str) -> bool {
     match normalized.strip_suffix("tokens") {
         Some("") => true,
-        Some(prefix) => {
-            prefix.ends_with('-')
-                && !prefix
-                    .split('-')
-                    .any(|word| CREDENTIAL_TOKEN_WORDS.contains(&word))
-        }
+        Some(prefix) => prefix.strip_suffix('-').is_some_and(|words| {
+            words
+                .split('-')
+                .all(|word| TOKEN_COUNT_WORDS.contains(&word))
+        }),
         None => false,
     }
 }
@@ -140,7 +176,12 @@ impl SecretRedactor {
         if is_token_count(&normalized) {
             return Ok(false);
         }
-        Ok(self.sensitive_key.is_match(&normalized)?)
+        // Any other plural is judged by its singular: `session-tokens` as `session-token`.
+        let singular = match normalized.strip_suffix("tokens") {
+            Some(prefix) => format!("{prefix}token"),
+            None => normalized,
+        };
+        Ok(self.sensitive_key.is_match(&singular)?)
     }
 
     pub fn try_redact_internal(&self, value: &str) -> Result<String, RedactionError> {
