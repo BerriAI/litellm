@@ -267,14 +267,71 @@ fn request_state_table_is_exhaustive() {
 
 #[test]
 fn request_names_and_serde() {
-    assert_eq!(RS::AbortedByPlugin.name(), "aborted_by_plugin");
-    assert_eq!(RS::ClientCancelled.name(), "client_cancelled");
-    assert_eq!(RE::FirstContent.name(), "first_content");
-    assert_eq!(RE::PluginAbort.name(), "plugin_abort");
+    let states: Vec<_> = [
+        RS::Accepted,
+        RS::Admitted,
+        RS::Dispatched,
+        RS::Streaming,
+        RS::Completed,
+        RS::Rejected,
+        RS::Failed,
+        RS::ClientCancelled,
+        RS::AbortedByPlugin,
+    ]
+    .iter()
+    .map(RS::name)
+    .collect();
+    assert_eq!(
+        states,
+        [
+            "accepted",
+            "admitted",
+            "dispatched",
+            "streaming",
+            "completed",
+            "rejected",
+            "failed",
+            "client_cancelled",
+            "aborted_by_plugin"
+        ]
+    );
+    let events: Vec<_> = [
+        RE::Admit,
+        RE::Dispatch,
+        RE::FirstContent,
+        RE::Complete,
+        RE::Reject,
+        RE::Fail,
+        RE::ClientCancel,
+        RE::PluginAbort,
+    ]
+    .iter()
+    .map(RE::name)
+    .collect();
+    assert_eq!(
+        events,
+        [
+            "admit",
+            "dispatch",
+            "first_content",
+            "complete",
+            "reject",
+            "fail",
+            "client_cancel",
+            "plugin_abort"
+        ]
+    );
     assert_eq!(
         serde_json::to_string(&RS::ClientCancelled).expect("serialize"),
         r#""client_cancelled""#
     );
+}
+
+#[test]
+fn block_reasons_iterate_in_set_order() {
+    let rs = BlockReasons::single(R::OwnerDisabled).with(R::Admin);
+    let order: Vec<R> = rs.iter().copied().collect();
+    assert_eq!(order, [R::Admin, R::OwnerDisabled]);
 }
 
 #[test]
