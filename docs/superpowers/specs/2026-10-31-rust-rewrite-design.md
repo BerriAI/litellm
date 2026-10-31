@@ -654,7 +654,7 @@ pub enum UsageDetail {
 
 | 对象 | 状态 | 合法迁移 |
 |---|---|---|
-| `ApiKey` | `active`、`pending_claim`、`rotating`、`expired`、`revoked`、`blocked` | pending_claim -> active（claim）或 expired/revoked（未领取到期或取消）。active -> rotating（rotate），rotating -> expired（宽限期到）。active/rotating/blocked -> revoked，active <-> blocked，active -> expired。expired、revoked 为终态，pending_claim 从不参与认证 |
+| `ApiKey` | `active`、`pending_claim`、`rotating`、`expired`、`revoked`、`blocked` | pending_claim -> active（claim）或 expired/revoked（未领取到期或取消）。active -> rotating（rotate），rotating -> expired（宽限期到）。active/rotating/blocked -> revoked，active <-> blocked，active -> expired。**[设计方决定]**（Phase 0 终审回写）：rotating 收到 block（owner 禁用或管理员封禁）直接 -> revoked——前任 key 已被继任 key 取代，无需恢复语义，且不得在宽限期内继续认证。expired、revoked 为终态，pending_claim 从不参与认证 |
 | `Deployment` 管理态 | `enabled`、`disabled` | 管理员切换 |
 | `Deployment` 健康态 | `healthy`、`cooling_down`、`probing` | 见 §8.3 |
 | 请求（Call 形态） | `accepted`→`admitted`→`dispatched`→`streaming`→`completed`；任一阶段可→`rejected`（准入前）、`failed`、`client_cancelled`、`aborted_by_plugin` | 终态之后不可迁移；附属 operation 不改变请求状态 |

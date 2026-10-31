@@ -740,10 +740,11 @@ fn request_id_parsing_rejects_wrong_prefix_and_bad_ulid() {
   - `limits::check_reservation(balance: &AccountBalance, upper_bound: Money) -> BudgetDecision`
   - `limits::AlertThreshold { SoftLimit, Pct85, Pct95, Pct100 }`
   - `limits::crossed_thresholds(balance: &AccountBalance, settled_before: Money, settled_after: Money) -> Vec<AlertThreshold>`
-  - `limits::ScopeKind { Key, Project, Team, Membership, Org, EndUser, Tag, ModelGroup, AgentSession, McpServer, ShadowEvalJob }`、`limits::LimitScope { pub kind: ScopeKind, pub id: String }`（DomainError 使用）
+  - `limits::ScopeKind { Key, Project, Team, Membership, Org, EndUser, Tag, ModelGroup, AgentSession, McpServer, ShadowEvalJob }`、`limits::LimitScope { pub kind: ScopeKind, pub id: String, pub resource: Option<ResourceRef> }`（DomainError 使用；`resource` 表示资源级预算超限，实现 `Display`，Phase 0 终审裁定）
 
 规则（逐条来自设计）：
 - `validate`：`None` 不限；`hard_limit = 0` 合法（表示禁止调用）；任何负数 → `NegativeLimit`；`soft_limit > hard_limit`（二者都存在时）→ `SoftAboveHard`（§6.1）。
+- **Phase 0 终审裁定**：校验只在反序列化中执行（`Budget` 经原始形态 `try_from` 校验，`Budget`/`RateLimits`/`LimitPolicy` 均 `deny_unknown_fields`），不再保留公开的 `LimitPolicy::validate`（单一校验路径）；字段拼写错误（如 `hard_limt`、`rpms`）反序列化失败，而非被读成不限额。下方测试示例的 `.validate()` 断言改为对 JSON 反序列化结果断言。
 - `check_reservation`：`hard_limit = None` → `Admit`；`hard_limit = 0` → 恒 `Exceeded { available: 0 }`（§6.1"禁止调用"，与上界大小无关）；否则当 `settled + reserved + upper_bound ≤ hard_limit + adjustments` 时 `Admit`，否则 `Exceeded { available: hard_limit + adjustments − settled − reserved }`（§8.2 与 §9 `budget_accounts` 的可用额度公式合并）。
 - `crossed_thresholds`：阈值点 = `soft_limit`、`0.85 × E`、`0.95 × E`、`1.00 × E`，其中 `E = hard_limit + adjustments`；"越过"定义为 `settled_before < t ≤ settled_after`；按 SoftLimit、Pct85、Pct95、Pct100 顺序返回；无 hard_limit 时只判 SoftLimit（§8.2、§8.22.2"首次越过 soft limit、85%、95%、100%"）。
 
@@ -1473,6 +1474,7 @@ fn claude_haiku_4_5_lowers_to_catalog_rates() {
   - `Prices::rate_for_channel(&self, meter: &Meter, channel: Channel, tier: RateTier, band: Band) -> Option<ChannelRate>`，`ChannelRate { pub price: UnitPrice, pub served: Channel }`（Batch/Decisions 渠道缺价时回退 Online，`served != channel` 即由调用方记录 `price_tier_fallback`，§8.18.6.4；精确渠道查找私有，同渠道内的计量回退不算 tier 回退；实现期裁定：单一 API 避免回退信号丢失）
   - `Schedule::contains(&self, at: jiff::Timestamp) -> bool`：小时窗口按 UTC 判断，起点含、终点不含，起点 ≥ 终点表示跨午夜，起点 = 终点表示全天；星期按 `weekday_timezone`（缺省 UTC）判断（对等 `REF/litellm/litellm_core_utils/llm_cost_calc/utils.py:458-580`）
   - `Prices::off_peak_rate(&self, meter: &Meter, at: jiff::Timestamp) -> Option<UnitPrice>`（在 off-peak 窗口内且 `OffPeakRates` 有该计量价时返回）
+  - **Phase 0 终审裁定（取代上面三个公开函数）**：唯一公开的取价入口为 `Prices::billed_rate(&self, meter: &Meter, channel: Channel, tier: RateTier, band: Band, at: jiff::Timestamp) -> Option<ChannelRate>`，内部依次处理 off-peak、tier/band 回退、计量回退与渠道回退；`rate`、`rate_for_channel`、`off_peak_rate` 不再公开（已删除），对应测试经 `billed_rate`/`apply` 断言（SSOT：避免后续阶段调用到跳过 off-peak 或渠道的旧入口）
 
 - [ ] **Step 1: 写失败测试**
 
@@ -1531,11 +1533,11 @@ fn weekday_timezone_entry_lowers_and_evaluates() {
   - `cost::apply::CostBreakdown { pub total: Money, pub lines: Vec<CostLine>, pub price_missing: BTreeSet<Meter>, pub price_version: PriceVersion }`，`is_complete(&self) -> bool`（`price_missing` 为空）
   - `cost::apply::CostError { Money(MoneyError), Usage(UsageError) }`
   - `cost::apply::apply(prices: &Prices, usage: &Usage, ctx: &PricingContext) -> Result<CostBreakdown, CostError>`
-  - `cost::apply::meters_for(usage: &Usage) -> Vec<(Meter, Quantity)>`（Usage 字段 → 计量的单一映射表，§6.4"目录字段 → 计量单位映射"的反向）
+  - `cost::apply` 内部的 Usage 字段 → 计量映射表（§6.4"目录字段 → 计量单位映射"的反向；Phase 0 终审裁定为私有，原 `meters_for` 公开函数已删除）
 
 计价规则：
 - 渠道与档：`(channel, tier) = From<usage.service_tier>`；`band = prices.band(tier, usage.prompt_total()?)`。
-- 每个非零计量：先 `off_peak_rate(meter, ctx.at)`，再 `rate_for_channel(meter, channel, tier, band)`；取到价（`ChannelRate.served` ≠ 请求渠道时记录 `price_tier_fallback`）→ 一行 `CostLine`；取不到 → 计量放入 `price_missing`，不计 0（§6.4"不按 0 计费静默通过"）。
+- 每个非零计量：`billed_rate(meter, channel, tier, band, ctx.at)`（off-peak 在取价内部替换 tier/band 价）；取到价（`ChannelRate.served` ≠ 请求渠道时记录 `price_tier_fallback`）→ 一行 `CostLine`；取不到 → 计量放入 `price_missing`，不计 0（§6.4"不按 0 计费静默通过"）。
 - `output_reasoning` 缺 reasoning 价时按 output 价（§6.4 表）：官方 `Meter::fallback()`（`REF/litellm-rust/crates/cost/src/price/meter.rs:116-136`）只有缓存读写回退，移植时新增 `Output(ReasoningToken) → Output(Token(Text))` 一条；音频、图片等其他计量没有回退，缺价即进入 `price_missing`；`cache_read` 在 `explicit_cache` 时用 `CacheReadMode::Explicit`。
 - uplift：`usage.region_class` 为 `Eu`/`Us` 且 `Adjustments` 有对应 `Residency` 乘数、`Regional` 且有 `NonGlobalEndpoint` 乘数时，对每行金额乘以该乘数。
 - `ServiceUnit` 中需要覆盖价或外部数据的单位（`TrainingTokens`、`SandboxSeconds`、`SandboxSessions`；`GuardrailUnits` 按 region 解析在 P8；`SearchQueries` 的免费额度扣减在 P5）在目录中没有对应费率时进入 `price_missing`。

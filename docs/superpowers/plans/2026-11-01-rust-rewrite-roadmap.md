@@ -91,12 +91,15 @@
 - **退出**：真实 PG/Redis 上的测试覆盖：revision 递增与回滚、LISTEN 断线重连后先订阅再快照、局部重载不跳过其他组织、KEK 轮换门槛、`schema_meta` 不一致拒绝启动、两个 leader 交错时旧 leader 事务因 `leader_epoch` 被拒（§11 表对应行）；附录 A.3.5（9 个 secret 后端）、A.2 `/health/*` 行验收。
 - **依赖**：P0。
 
+- **Phase 0 终审转来（P1）**：(M5) 将持久化的 domain 类型尚无 serde：`Usage`、`UsageDetail`、`CostBreakdown`/`Meter`（`price_missing`、cost lines）、`SettlementContract`——P1 设计其持久化形态（含 jsonb 形态与往返测试），与 `settlement_contract` 列、`settlement_basis` 可空、目录条目失败隔离、`arbitrary_precision` 等已记 carry 一并落地。
+
 ### P2 认证、准入与计费核心
 
 - **目标**：Call 形态第 1、1a、3、5、6、8、10 步的认证、准入与计费部分在真实 PG/Redis 上成立。
 - **覆盖**：§6.1（实体、EndUser 自动创建与配额行锁、key 轮换/待领取/领取、级联矩阵、ServiceAccount）、§6.3（资源归属、解析顺序、grants）、§6.4（`UsageEvent`、CostBound 规则表）、§8.1（key 格式、缓存、负缓存、bootstrap、管理调用角色来源）、§8.2（每作用域 Lua、补偿、锁顺序、硬预算 PG 事务、Redis 降级、优先级配额判定）、§8.7、§8.7.1（`BillingRepo` 全部迁移、租约、恢复、积压隔离、归档、墓碑）、§8.19.3（业务事务写 `event_outbox`）、§8.11.3（key 用例与幂等，HTTP 在 P10）、A.3.3.1、A.3.3（限流类 hook 与两项"不适用"）、ADR-004/005/010/012/027。
 - **入口**：P1 退出；R3 性能门槛已冻结。
 - **退出**：§11 表中计费相关行全部通过（并发竞争最后一份预算、三个时点 kill -9、ACK 丢失重放、跨月、EndUser 上限并发、自动轮换领取、结算依据矩阵四种结局、PG 故障切换在途长流、uncertain 积压隔离、Redis 主从切换长流）；A.3.3.1 的 D-* 行为差异用例在真实 Redis 上通过；A.3.7 virtual key 行验收。
+- **Phase 0 终审转来（P2）**：(M1) PartialEvidence 在上游未报告 input 时按 0 计——流在最终 usage 块前中断的 OpenAI/Gemini 调用会少计 input：结算改用准入时的 prompt 计数作为已观测 input，并定义 `PartialTokens` → `Usage` 的转换后再进入 `apply`；(M2) 重复终态事件的约定：billing 返回 `AlreadyFinal`，其他状态机返回 `InvalidTransition`，P2 handler 统一按"终态重复 = 幂等成功、返回已有结果"处理并有用例；(M7) `Usage::default()` 的 `usage_source = Upstream`，估算器必须显式设置 `Estimated`，加断言用例。
 - **依赖**：P1。
 
 ### P3 单次调用推理管道、Router 与核心 provider
@@ -118,7 +121,7 @@
 ### P5 Provider 家族全量
 
 - **目标**：附录 A.1 全部 215 个 provider 按家族验收。
-- **覆盖**：§7.3.1–§7.3.7、§7.4.6、§6.4 中依赖 PG 或覆盖价的计价（`search_free_requests` 免费额度经 `free_quota_counters`、fine-tuning 的 `training_cost_per_token` 覆盖价）、§8.18.3 各族 provider、ADR-032。另含 Phase 0 Task 17 转来的 Usage schema 扩展（§6.4 实现期回写）：文本输入/输出字符、输入图片张数、输出像素/字符、`BrowserOpen`、`AdditionalResult`、输出视频 token 的计量来源，由对应家族适配器填充，消除这些计量的 `price_missing`。
+- **覆盖**：§7.3.1–§7.3.7、§7.4.6、§6.4 中依赖 PG 或覆盖价的计价（`search_free_requests` 免费额度经 `free_quota_counters`、fine-tuning 的 `training_cost_per_token` 覆盖价）、§8.18.3 各族 provider、ADR-032。另含 Phase 0 Task 17 转来的 Usage schema 扩展（§6.4 实现期回写）：文本输入/输出字符、输入图片张数、输出像素/字符、`BrowserOpen`、`AdditionalResult`、输出视频 token 的计量来源，由对应家族适配器填充，消除这些计量的 `price_missing`。Phase 0 终审 M3：OpenAI Chat/Responses 的 `service_tier` 在响应顶层而非 `usage` 内，归一化不读取；适配器负责设置 `Usage.service_tier`（`default`/`auto` 映射 Standard、`scale`/`flex`/`priority` 按 §6.4），并有用例。
 - **入口**：P4 退出；每个家族的凭证到位与"凭证配置 + 真实响应录制"里程碑完成；该家族费用上界能力矩阵已确认。
 - **退出**：附录 A.1 全部行为"已验收"或"不适用（附理由）"；`LITELLM_TEST_MODE=release` 下全部 provider 录制回放通过。
 - **依赖**：P4。
