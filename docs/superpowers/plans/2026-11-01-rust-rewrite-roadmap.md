@@ -118,7 +118,7 @@
 ### P5 Provider 家族全量
 
 - **目标**：附录 A.1 全部 215 个 provider 按家族验收。
-- **覆盖**：§7.3.1–§7.3.7、§7.4.6、§6.4 中依赖 PG 或覆盖价的计价（`search_free_requests` 免费额度经 `free_quota_counters`、fine-tuning 的 `training_cost_per_token` 覆盖价）、§8.18.3 各族 provider、ADR-032。
+- **覆盖**：§7.3.1–§7.3.7、§7.4.6、§6.4 中依赖 PG 或覆盖价的计价（`search_free_requests` 免费额度经 `free_quota_counters`、fine-tuning 的 `training_cost_per_token` 覆盖价）、§8.18.3 各族 provider、ADR-032。另含 Phase 0 Task 17 转来的 Usage schema 扩展（§6.4 实现期回写）：文本输入/输出字符、输入图片张数、输出像素/字符、`BrowserOpen`、`AdditionalResult`、输出视频 token 的计量来源，由对应家族适配器填充，消除这些计量的 `price_missing`。
 - **入口**：P4 退出；每个家族的凭证到位与"凭证配置 + 真实响应录制"里程碑完成；该家族费用上界能力矩阵已确认。
 - **退出**：附录 A.1 全部行为"已验收"或"不适用（附理由）"；`LITELLM_TEST_MODE=release` 下全部 provider 录制回放通过。
 - **依赖**：P4。
