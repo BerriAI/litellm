@@ -1636,7 +1636,7 @@ fn tiered_pricing_uses_prompt_band() {
   - `router::cooldown::is_retryable_status(status: u16) -> bool`（408、409、429、≥ 500）
   - `router::cooldown::counts_toward_failure_rate(class: FailureClass) -> bool`（BadRequest、ContextWindow、ContentPolicy、PayloadTooLarge → false）
   - `router::cooldown::{CooldownScope { Global, OrgOnly }, cooldown_scope(org_failures: u64, total_failures: u64) -> CooldownScope}`（org 占比 > 80% → OrgOnly）
-  - `router::health::{HealthState { Healthy, CoolingDown { until_ms: u64 }, Probing }, HealthEvent { Trip { now_ms: u64, cooldown_ms: u64 }, ProbeGranted { now_ms: u64 }, ProbeSucceeded, ProbeFailed { now_ms: u64, cooldown_ms: u64 } }, Admission { Admit, Probe, Reject { retry_at_ms: u64 } }, transition, admission(state: &HealthState, now_ms: u64, probe_right: bool) -> Admission, DEFAULT_COOLDOWN_MS: u64 = 5_000}`
+  - `router::health::{HealthState { Healthy, CoolingDown { until_ms: u64 }, Probing }, HealthEvent { Trip { now_ms: u64, cooldown_ms: u64 }, ProbeGranted { now_ms: u64 }, ProbeSucceeded, ProbeFailed { now_ms: u64, cooldown_ms: u64 }, ProbeExpired { now_ms: u64, cooldown_ms: u64 } }, Admission { Admit, Probe, Reject { retry_at_ms: u64 } }, transition, admission(state: &HealthState, now_ms: u64, probe_right: bool) -> Admission, DEFAULT_COOLDOWN_MS: u64 = 5_000}`
 
 `should_cooldown` 的判定顺序（规则 1–6 取自 §8.3，按 `REF/litellm/router_utils/cooldown_handlers.py:480-555` 核实；规则 0 取自同文件 `_is_cooldown_required` `:257-300`，它在调用链上先于规则 1–6 执行，§8.3 的规则列表没有写出，本计划补入并在 Task 21 Review 中记录）：
 
@@ -1656,7 +1656,7 @@ fn tiered_pricing_uses_prompt_band() {
 `MinuteStats.failures` 由调用方只累计 `counts_toward_failure_rate` 为真的失败（§8.3 租户归因）。
 
 健康 FSM（移植 `REF/litellm-rust/crates/circuit-breaker/src/breaker.rs:53-120` 的 step 语义：Open 到期后 Admit 转 HalfOpen 并发出唯一 Probe；阈值计数换成 §8.3 规则，`Shared`/观察者等进程内封装不移植，因为共享状态在 Redis，见 P3）：
-- Healthy–Trip→CoolingDown{now+cd}；CoolingDown–Trip→CoolingDown{max(until, now+cd)}；CoolingDown–ProbeGranted{now}（now ≥ until）→Probing，now < until → Err；Probing–ProbeSucceeded→Healthy；Probing–ProbeFailed→CoolingDown{now+cd}；其余 Err。
+- Healthy–Trip→CoolingDown{now+cd}；CoolingDown–Trip→CoolingDown{max(until, now+cd)}；CoolingDown–ProbeGranted{now}（now ≥ until）→Probing，now < until → Err；Probing–ProbeSucceeded→Healthy；Probing–ProbeFailed→CoolingDown{now+cd}；Probing–ProbeExpired→CoolingDown{now+cd}（探测结果丢失，对应探测键 TTL；实现期裁定）；其余 Err。所有 `now+cd` 用 `saturating_add`：溢出即冷却到最大时刻（fail closed，实现期裁定，不得因溢出返回 Err 而保持 Healthy）。
 - `admission`：Healthy → Admit；CoolingDown 且 now < until → Reject{until}；CoolingDown 且 now ≥ until 且 probe_right → Probe；否则 Reject{max(until, now)}；Probing → Reject{now}（"未取得探测权者视为仍在冷却"）。
 
 - [ ] **Step 1: 写失败测试**
