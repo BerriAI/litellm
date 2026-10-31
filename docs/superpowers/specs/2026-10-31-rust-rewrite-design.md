@@ -572,17 +572,17 @@ pub enum UsageDetail {
 | `output_cost_per_second` | `AudioOutSeconds` 或 `VideoOutSeconds`（按 mode） | |
 | `output_cost_per_second_{480p,720p,768p,1080p,2k,4k}`、`output_cost_per_video_per_second` | `VideoOutSeconds{resolution}` | **[设计方决定]**（实现期回写）：`output_cost_per_video_per_second` 是不分分辨率的价格；带分辨率的用量在该分辨率无专门价时回退到它，二者都缺才进入 `price_missing` |
 | `input_cost_per_video_per_second`（含 `_above_8s_interval`/`_above_15s_interval`） | `VideoInSeconds`（区间分层） | |
-| `input_cost_per_character`、`output_cost_per_character` | `TtsCharacters`（输出字符为少数 provider 的翻译/语音输出，适配器声明） | |
+| `input_cost_per_character`、`output_cost_per_character` | `TtsCharacters`（输出字符为少数 provider 的翻译/语音输出，适配器声明） | **实现期回写（Phase 0 Task 17）**：chat 文本按字符计价的条目（Vertex gemma、medlm 等）与 `Usage` 当前无来源的计量（输入图片张数、输出字符/像素、`BrowserOpen`、`AdditionalResult`、输出视频 token）在 Phase 0 一律进入 `price_missing`；由 provider 阶段的 Usage schema 任务补充文本输入/输出字符等计量单位，各适配器填充，列入附录 A 对等矩阵门禁 |
 | `input_cost_per_query` | `SearchQueries`（search/vector_store mode）或 `RerankQueries`（rerank mode） | |
 | `search_context_cost_per_query{low,medium,high}` | `server_tool_calls{web_search}` 按 `search_context_size` 档 | |
 | `google_maps_grounding_cost_per_query` | `server_tool_calls{google_maps}` | |
-| `web_search_billing_unit` | 决定 web search 按 query 还是按请求计次 | 计价规则，不是计量字段 |
+| `web_search_billing_unit` | 决定 web search 按 query 还是按请求计次 | 计价规则，不是计量字段。**[设计方决定]**（实现期回写）：字段缺省时按 query 计次（计上报的 `server_tool_calls{web_search}` 次数，Anthropic/Bedrock/xAI/OpenAI Responses 均如此）；仅当条目写明 `per_prompt`，或 provider 为 Gemini（含 vertex_ai 上的 Gemini）且字段缺省时按请求计 1 次；OpenAI chat 的“至少计 1 次”由适配器上报，不在 `apply` 中处理 |
 | `search_free_requests{count, period, shared_group}` | 免费额度：按 `(credential, shared_group, period_start)` 在 PG 计数（结算事务内更新 `free_quota_counters`，锁顺序见 §8.2），上界不扣减免费额度 | |
 | `ocr_cost_per_page`、`annotation_cost_per_page`、`ocr_cost_per_credit` | `OcrPages`、`OcrAnnotationPages`、`OcrCredits` | annotation 缺价时按 page 价（对等 `cost_calculator.py:2590-2667`） |
-| `input_cost_per_request` | `requests` | |
+| `input_cost_per_request` | `requests` | `requests` 是附加费：条目无此价时不计入 `price_missing`（唯一例外，其余非零计量缺价一律进入 `price_missing`） |
 | `input_cost_per_text_message` | `TextMessages` | |
 | `citation_cost_per_token` | `citation` | |
-| `cost_per_second` | `ProvisionedSeconds`（按调用耗时） | Bedrock commitment 型号 |
+| `cost_per_second` | `ProvisionedSeconds`（按调用耗时） | Bedrock commitment 型号；chat 模式下同一条目的 `input_cost_per_second` 视为 `cost_per_second` 的另一写法（值必须一致，否则拒绝该条目） |
 | `input_dbu_cost_per_token`、`output_dbu_cost_per_token` | `DbuTokensIn/Out`（Databricks） | |
 | `code_interpreter_cost_per_session` | `CodeInterpreterSessions` | |
 | `file_search_cost_per_1k_calls`、`file_search_cost_per_gb_per_day` | `FileSearchCalls`、`StorageGbDays{file_search}` | 对等 `tool_call_cost_tracking.py:690-745` |
@@ -590,7 +590,7 @@ pub enum UsageDetail {
 | `computer_use_input/output_cost_per_1k_tokens` | `ComputerUseTokensIn/Out` | |
 | `guardrail_cost_per_unit{unit → price}` | `GuardrailUnits{unit}` | 按 region 解析（对等 `guardrail_cost.py:68`） |
 | `tiered_pricing[{range, …}]` | 按输入 token 总量（chat）或 `max_results`（search）选档 | 区间语义由 mode 决定 |
-| `off_peak_pricing{windows, …}` | 价格档选择：按 operation 的 `event_at`（UTC）落入窗口则用 off-peak 价 | 上界按非 off-peak 价（较高者）计算 |
+| `off_peak_pricing{windows, …}` | 价格档选择：按 operation 的 `event_at`（UTC）落入窗口则用 off-peak 价 | 上界按非 off-peak 价（较高者）计算；off-peak 价在价格查找内替换 tier/band 价，计量回退（如 reasoning → output、cache read → input）取同一时段的价 |
 | `regional_endpoint_uplift_multiplier`、`regional_processing_uplift_multiplier_{eu,us}` | 金额乘数，由 deployment 的 region 配置决定 `region_class` | |
 | （新增，仅价格覆盖）`training_cost_per_token` | `TrainingTokens` | 目录无此字段，fine-tuning 必须配置覆盖价，否则 `price_missing` |
 
