@@ -154,9 +154,11 @@ pub enum MinBindings {
     Any,
 }
 
+/// `All` needs a non-empty placement with every target active (an empty placement never
+/// activates a resource); `Any` needs at least one active binding.
 pub fn bindings_satisfied(active: usize, placement: usize, min: MinBindings) -> bool {
     match min {
-        MinBindings::All => active >= placement,
+        MinBindings::All => placement > 0 && active >= placement,
         MinBindings::Any => active >= 1,
     }
 }
