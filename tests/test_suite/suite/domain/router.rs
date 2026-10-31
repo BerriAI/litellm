@@ -29,7 +29,10 @@ fn inp(status: u16, class: FailureClass, single: bool, req: u64, fail: u64) -> C
 #[case::r4_5_requests_boundary(inp(500, FailureClass::Server, false, 5, 3), true)]
 #[case::r4_needs_5_requests(inp(500, FailureClass::Server, false, 4, 3), false)]
 #[case::r4_not_single(inp(500, FailureClass::Server, true, 10, 6), false)]
-#[case::r4_u64_max_no_overflow(inp(500, FailureClass::Server, false, u64::MAX, u64::MAX), true)]
+#[case::r4_u64_max_no_overflow(inp(500, FailureClass::Server, false, u64::MAX, u64::MAX - 1), true)]
+#[case::r4_u64_max_half_exact(inp(500, FailureClass::Server, false, u64::MAX - 1, (u64::MAX - 1) / 2), false)]
+#[case::r4_u64_max_just_over_half(inp(500, FailureClass::Server, false, u64::MAX - 1, (u64::MAX - 1) / 2 + 1), true)]
+#[case::r4_u64_max_below_half(inp(500, FailureClass::Server, false, u64::MAX, u64::MAX / 2), false)]
 #[case::zero_samples_retryable(inp(500, FailureClass::Server, false, 0, 0), false)]
 #[case::r5_401(inp(401, FailureClass::Auth, true, 1, 1), true)]
 #[case::r5_404(inp(404, FailureClass::NotFound, false, 1, 1), true)]
@@ -208,7 +211,7 @@ fn states() -> [HealthState; 3] {
     ]
 }
 
-fn events() -> [HealthEvent; 6] {
+fn events() -> [HealthEvent; 7] {
     [
         // now + CD = 6_000 < UNTIL
         HealthEvent::Trip {
@@ -225,6 +228,10 @@ fn events() -> [HealthEvent; 6] {
         HealthEvent::ProbeSucceeded,
         HealthEvent::ProbeFailed {
             now_ms: 20_000,
+            cooldown_ms: CD,
+        },
+        HealthEvent::ProbeExpired {
+            now_ms: 30_000,
             cooldown_ms: CD,
         },
     ]
@@ -265,6 +272,15 @@ fn expected(s: HealthState, e: HealthEvent) -> Option<HealthState> {
         ) => Some(S::CoolingDown {
             until_ms: now_ms + cooldown_ms,
         }),
+        (
+            S::Probing,
+            E::ProbeExpired {
+                now_ms,
+                cooldown_ms,
+            },
+        ) => Some(S::CoolingDown {
+            until_ms: now_ms + cooldown_ms,
+        }),
         _ => None,
     }
 }
@@ -291,54 +307,82 @@ fn health_table_is_exhaustive() {
             }
         }
     }
-    // Healthy-Trip x2, Cooling-Trip x2, Cooling-Granted, Probing-Succeeded, Probing-Failed
-    assert_eq!(legal, 7);
+    // Healthy-Trip x2, Cooling-Trip x2, Cooling-Granted, Probing-Succeeded/Failed/Expired
+    assert_eq!(legal, 8);
 }
 
 #[test]
 fn health_names_are_distinct_and_stable() {
     let s: Vec<_> = states().iter().map(|s| s.name()).collect();
     assert_eq!(s, ["healthy", "cooling_down", "probing"]);
-    let e: Vec<_> = [events()[0], events()[2], events()[4], events()[5]]
-        .iter()
-        .map(|e| e.name())
-        .collect();
-    assert_eq!(
-        e,
-        ["trip", "probe_granted", "probe_succeeded", "probe_failed"]
-    );
+    let named = [
+        (
+            HealthEvent::Trip {
+                now_ms: 0,
+                cooldown_ms: 0,
+            },
+            "trip",
+        ),
+        (HealthEvent::ProbeGranted { now_ms: 0 }, "probe_granted"),
+        (HealthEvent::ProbeSucceeded, "probe_succeeded"),
+        (
+            HealthEvent::ProbeFailed {
+                now_ms: 0,
+                cooldown_ms: 0,
+            },
+            "probe_failed",
+        ),
+        (
+            HealthEvent::ProbeExpired {
+                now_ms: 0,
+                cooldown_ms: 0,
+            },
+            "probe_expired",
+        ),
+    ];
+    for (event, name) in named {
+        assert_eq!(event.name(), name);
+    }
 }
 
 #[test]
-fn cooldown_end_overflow_is_an_error_not_a_wrong_value() {
-    let trip = HealthEvent::Trip {
-        now_ms: u64::MAX,
-        cooldown_ms: 1,
-    };
-    for s in [
-        HealthState::Healthy,
-        HealthState::CoolingDown { until_ms: UNTIL },
-    ] {
-        assert_eq!(
-            transition(&s, &trip),
-            Err(InvalidTransition {
-                from: s.name(),
-                event: "trip"
-            })
-        );
-    }
-    let failed = HealthEvent::ProbeFailed {
-        now_ms: u64::MAX,
-        cooldown_ms: 1,
-    };
+fn cooldown_end_saturates_fail_closed() {
+    let max = HealthState::CoolingDown { until_ms: u64::MAX };
+    let big = |now_ms| (now_ms, u64::MAX / 2);
+    let (now, cd) = big(u64::MAX - 1);
     assert_eq!(
-        transition(&HealthState::Probing, &failed),
-        Err(InvalidTransition {
-            from: "probing",
-            event: "probe_failed"
-        })
+        transition(
+            &HealthState::Healthy,
+            &HealthEvent::Trip {
+                now_ms: now,
+                cooldown_ms: cd
+            }
+        ),
+        Ok(max)
     );
-    // the exact representable maximum is fine
+    assert_eq!(
+        transition(
+            &HealthState::CoolingDown { until_ms: UNTIL },
+            &HealthEvent::Trip {
+                now_ms: now,
+                cooldown_ms: cd
+            }
+        ),
+        Ok(max)
+    );
+    for e in [
+        HealthEvent::ProbeFailed {
+            now_ms: now,
+            cooldown_ms: cd,
+        },
+        HealthEvent::ProbeExpired {
+            now_ms: now,
+            cooldown_ms: cd,
+        },
+    ] {
+        assert_eq!(transition(&HealthState::Probing, &e), Ok(max));
+    }
+    // exact boundary: sum equals u64::MAX without saturating
     assert_eq!(
         transition(
             &HealthState::Healthy,
@@ -347,7 +391,32 @@ fn cooldown_end_overflow_is_an_error_not_a_wrong_value() {
                 cooldown_ms: 1
             }
         ),
-        Ok(HealthState::CoolingDown { until_ms: u64::MAX })
+        Ok(max)
+    );
+    // an already-saturated cooldown is never shortened by a later trip
+    assert_eq!(
+        transition(
+            &max,
+            &HealthEvent::Trip {
+                now_ms: 1,
+                cooldown_ms: 1
+            }
+        ),
+        Ok(max)
+    );
+}
+
+#[test]
+fn lost_probe_result_expires_back_to_cooling_down() {
+    assert_eq!(
+        transition(
+            &HealthState::Probing,
+            &HealthEvent::ProbeExpired {
+                now_ms: 40_000,
+                cooldown_ms: DEFAULT_COOLDOWN_MS
+            }
+        ),
+        Ok(HealthState::CoolingDown { until_ms: 45_000 })
     );
 }
 

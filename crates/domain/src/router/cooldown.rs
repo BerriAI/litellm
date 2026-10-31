@@ -82,6 +82,9 @@ fn cooldown_required(status: u16, class: FailureClass) -> bool {
 }
 
 /// Whether this failure trips the deployment into cooldown.
+///
+/// Rule 5 (`!is_retryable_status`) is also true for statuses below 400; in practice such
+/// statuses are not upstream failures and never reach this function.
 pub fn should_cooldown(input: &CooldownInput) -> bool {
     if !cooldown_required(input.status, input.class) {
         return false;
