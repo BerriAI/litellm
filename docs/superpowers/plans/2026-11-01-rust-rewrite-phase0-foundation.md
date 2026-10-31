@@ -832,15 +832,16 @@ fn soft_alert_thresholds_fire_once_per_crossing() {
   - `ratelimit::WindowState { pub window_index: u64, pub current: u64, pub previous: u64 }`（Redis 中保存的形态）
   - `ratelimit::SlidingCounts { pub previous: u64, pub current: u64, pub elapsed_in_current_ms: u64 }`
   - `ratelimit::rotate(spec: WindowSpec, state: WindowState, now_ms: u64) -> (WindowState, SlidingCounts)`（now 落在同窗口：不变；下一窗口：previous = current、current = 0；≥ 2 个窗口后：二者为 0）
-  - `ratelimit::estimate_scaled(spec: WindowSpec, c: SlidingCounts) -> u128` = `previous × (length − elapsed) + current × length`（单位：计数×毫秒，避免小数）
+  - `ratelimit::estimate_scaled(spec: WindowSpec, c: SlidingCounts) -> Option<u128>`（溢出 → `None`，`check` 据此拒绝；实现期裁定） = `previous × (length − elapsed) + current × length`（单位：计数×毫秒，避免小数）
   - `ratelimit::LimitCheck { Admit, LimitIsZero, Rejected { retry_after_ms: Option<u64> } }`（`None` = 单次请求自身就超过限额，等待也不会通过）
   - `ratelimit::check(limit: u64, cost: u64, spec: WindowSpec, c: SlidingCounts) -> LimitCheck`
   - `ratelimit::RetryAfter { secs: u64 }`，`RetryAfter::from_millis_ceil(ms: u64) -> RetryAfter`（向上取整到整秒，A.3.3.1"retry-after 为整数秒"）
   - `ratelimit::SettleTarget { ReservationWindow { delta: i64 }, CurrentWindow { add: u64 }, Dropped }`
-  - `ratelimit::settle_delta(reserved_window: u64, now_window: u64, reserved: u64, actual: u64) -> SettleTarget`
-  - `ratelimit::settle_daily(reserved_day: jiff::civil::Date, today: jiff::civil::Date, reserved: u64, actual: u64) -> SettleTarget`
+  - `ratelimit::settle_delta(reserved_window: u64, now_window: u64, reserved: u64, actual: u64) -> Result<SettleTarget, RateLimitError>`（差额超出 i64 → `RateLimitError::DeltaOverflow`，禁止截断；实现期裁定）
+  - `ratelimit::settle_daily(reserved_day: jiff::civil::Date, today: jiff::civil::Date, reserved: u64, actual: u64) -> Result<SettleTarget, RateLimitError>`（同上）
   - `ratelimit::InputTokens { pub uncached: u64, pub cache_read: u64 }`
-  - `ratelimit::reserved_tokens(basis: TpmBasis, count_cache_read: bool, input: InputTokens, max_output: u64, n: u32) -> u64`
+  - `ratelimit::reserved_tokens(basis: TpmBasis, count_cache_read: bool, input: InputTokens, max_output: u64, n: u32) -> Option<u64>`（溢出 → `None`，调用方必须拒绝；禁止饱和到 `u64::MAX`，因为 `limit == u64::MAX` 时会被放行；实现期裁定）
+  - `ratelimit::RateLimitError { DeltaOverflow }`；`rotate` 在时钟回拨（now 早于已存窗口）时保留计数并令 `elapsed_in_current_ms = 0`（previous 全权重，保守）
 
 算法（测试只确定部分取值，此处固定实现）：
 
@@ -882,7 +883,7 @@ const L: WindowSpec = WindowSpec::MINUTE;
 fn d_w1_weighted_previous_window_rejects_at_one_second_past_the_boundary() {
     // rpm=10，上一窗口 0:59 发了 10 个，当前窗口第 1 秒（1:01）再发 1 个
     let c = SlidingCounts { previous: 10, current: 0, elapsed_in_current_ms: 1_000 };
-    assert_eq!(estimate_scaled(L, c), 590_000); // = 10 × (1 − 1/60) × 60_000
+    assert_eq!(estimate_scaled(L, c), Some(590_000)); // = 10 × (1 − 1/60) × 60_000
     assert_eq!(check(10, 1, L, c), LimitCheck::Rejected { retry_after_ms: Some(5_000) });
     assert_eq!(RetryAfter::from_millis_ceil(5_000).secs, 5);
     let later = SlidingCounts { elapsed_in_current_ms: 6_000, ..c };
@@ -900,7 +901,7 @@ fn retry_after_rolls_into_next_window_when_current_is_full() {
 fn d_z1_zero_limit_and_d_t1_oversized_request() {
     let idle = SlidingCounts { previous: 0, current: 0, elapsed_in_current_ms: 0 };
     assert_eq!(check(0, 1, L, idle), LimitCheck::LimitIsZero);
-    let need = reserved_tokens(TpmBasis::Total, false, InputTokens { uncached: 900, cache_read: 0 }, 500, 1);
+    let need = reserved_tokens(TpmBasis::Total, false, InputTokens { uncached: 900, cache_read: 0 }, 500, 1).unwrap();
     assert_eq!(need, 1_400);
     assert_eq!(check(1_000, need, L, idle), LimitCheck::Rejected { retry_after_ms: None });
 }
@@ -908,11 +909,11 @@ fn d_z1_zero_limit_and_d_t1_oversized_request() {
 #[test]
 fn d_t2_cache_read_counting_and_n_multiplier() {
     let i = InputTokens { uncached: 200, cache_read: 800 };
-    assert_eq!(reserved_tokens(TpmBasis::Input, false, i, 0, 1), 200);
-    assert_eq!(reserved_tokens(TpmBasis::Input, true, i, 0, 1), 1_000);
+    assert_eq!(reserved_tokens(TpmBasis::Input, false, i, 0, 1), Some(200));
+    assert_eq!(reserved_tokens(TpmBasis::Input, true, i, 0, 1), Some(1_000));
     let i2 = InputTokens { uncached: 900, cache_read: 0 };
-    assert_eq!(reserved_tokens(TpmBasis::Total, false, i2, 500, 3), 2_400);
-    assert_eq!(reserved_tokens(TpmBasis::Output, false, i2, 500, 3), 1_500);
+    assert_eq!(reserved_tokens(TpmBasis::Total, false, i2, 500, 3), Some(2_400));
+    assert_eq!(reserved_tokens(TpmBasis::Output, false, i2, 500, 3), Some(1_500));
 }
 
 #[test]
@@ -925,15 +926,15 @@ fn rotate_after_idle_gap_forgets_stale_counts() {
 
 #[test]
 fn settlement_adjusts_reservation_window_or_only_adds_positive_diff() {
-    assert_eq!(settle_delta(100, 100, 1_400, 1_000), SettleTarget::ReservationWindow { delta: -400 });
-    assert_eq!(settle_delta(100, 101, 1_400, 1_000), SettleTarget::ReservationWindow { delta: -400 });
-    assert_eq!(settle_delta(100, 102, 1_000, 1_400), SettleTarget::CurrentWindow { add: 400 });
-    assert_eq!(settle_delta(100, 102, 1_400, 1_000), SettleTarget::Dropped);
+    assert_eq!(settle_delta(100, 100, 1_400, 1_000), Ok(SettleTarget::ReservationWindow { delta: -400 }));
+    assert_eq!(settle_delta(100, 101, 1_400, 1_000), Ok(SettleTarget::ReservationWindow { delta: -400 }));
+    assert_eq!(settle_delta(100, 102, 1_000, 1_400), Ok(SettleTarget::CurrentWindow { add: 400 }));
+    assert_eq!(settle_delta(100, 102, 1_400, 1_000), Ok(SettleTarget::Dropped));
     let d1: jiff::civil::Date = "2026-10-31".parse().unwrap();
     let d2: jiff::civil::Date = "2026-11-01".parse().unwrap();
-    assert_eq!(settle_daily(d1, d1, 500, 300), SettleTarget::ReservationWindow { delta: -200 });
-    assert_eq!(settle_daily(d1, d2, 300, 500), SettleTarget::CurrentWindow { add: 200 });
-    assert_eq!(settle_daily(d1, d2, 500, 300), SettleTarget::Dropped);
+    assert_eq!(settle_daily(d1, d1, 500, 300), Ok(SettleTarget::ReservationWindow { delta: -200 }));
+    assert_eq!(settle_daily(d1, d2, 300, 500), Ok(SettleTarget::CurrentWindow { add: 200 }));
+    assert_eq!(settle_daily(d1, d2, 500, 300), Ok(SettleTarget::Dropped));
 }
 ```
 
