@@ -117,3 +117,9 @@ fn id_error_display() {
         "missing prefix `req_`"
     );
 }
+
+#[test]
+fn id_prefix_constants() {
+    assert_eq!(RequestId::PREFIX, "req_");
+    assert_eq!(ResponseId::PREFIX, "resp_");
+}
