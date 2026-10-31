@@ -267,3 +267,31 @@ fn scope_serde_is_snake_case() {
     let back: LimitScope = serde_json::from_str(r#"{"kind":"shadow_eval_job","id":"j"}"#).unwrap();
     assert_eq!(back.kind, ScopeKind::ShadowEvalJob);
 }
+
+#[test]
+fn overspent_account_reports_zero_available() {
+    assert_eq!(
+        check_reservation(&bal(Some("10"), None, "12", "0", "0"), m("1")),
+        BudgetDecision::Exceeded { available: m("0") }
+    );
+    assert_eq!(
+        check_reservation(&bal(Some("10"), None, "5", "0", "-6"), m("0")),
+        BudgetDecision::Exceeded { available: m("0") }
+    );
+}
+
+#[test]
+fn negative_upper_bound_is_never_admitted() {
+    assert_eq!(
+        check_reservation(&bal(Some("10"), None, "9", "0", "0"), m("-5")),
+        BudgetDecision::Exceeded { available: m("1") }
+    );
+}
+
+#[test]
+fn week_start_at_minimum_timestamp_is_exact() {
+    assert_eq!(
+        period_start(BudgetPeriod::Week, Timestamp::MIN).to_string(),
+        "-009999-01-01"
+    );
+}

@@ -38,23 +38,24 @@ pub fn check_reservation(balance: &AccountBalance, upper_bound: Money) -> Budget
             available: Money::ZERO,
         };
     }
-    let Some((effective, committed)) = effective_and_committed(balance, hard) else {
+    let Some(remaining) = remaining_budget(balance, hard) else {
         return BudgetDecision::Exceeded {
             available: Money::ZERO,
         };
     };
-    match committed.checked_add(upper_bound) {
-        Ok(total) if total <= effective => BudgetDecision::Admit,
-        _ => BudgetDecision::Exceeded {
-            available: effective.checked_sub(committed).unwrap_or(Money::ZERO),
-        },
+    if upper_bound.is_negative() || upper_bound > remaining {
+        return BudgetDecision::Exceeded {
+            available: remaining.max(Money::ZERO),
+        };
     }
+    BudgetDecision::Admit
 }
 
-fn effective_and_committed(balance: &AccountBalance, hard: Money) -> Option<(Money, Money)> {
+/// `hard + adjustments - settled - reserved`; negative when overspent; `None` on overflow.
+fn remaining_budget(balance: &AccountBalance, hard: Money) -> Option<Money> {
     let effective = hard.checked_add(balance.adjustments).ok()?;
     let committed = balance.settled.checked_add(balance.reserved).ok()?;
-    Some((effective, committed))
+    effective.checked_sub(committed).ok()
 }
 
 /// Thresholds `t` with `settled_before < t <= settled_after`, in `AlertThreshold` order.
