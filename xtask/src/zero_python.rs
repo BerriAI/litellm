@@ -111,7 +111,10 @@ pub fn is_script_like(path: &Path, head: &[u8]) -> bool {
         return true;
     }
     let ext = lowercase_extension(path);
-    if matches!(ext.as_deref(), Some("sh" | "yml" | "yaml")) {
+    if matches!(
+        ext.as_deref(),
+        Some("sh" | "bash" | "zsh" | "bats" | "yml" | "yaml")
+    ) {
         return true;
     }
     let Some(name) = lowercase_name(path) else {
