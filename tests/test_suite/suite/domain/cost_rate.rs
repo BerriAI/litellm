@@ -267,41 +267,54 @@ fn fireworks_cache_read_without_a_price_bills_half_the_input_rate() {
 #[test]
 fn channel_rate_prefers_the_channel_price() {
     let p = prices("writer.palmyra-vision-7b");
-    let online = p.rate(&TEXT_IN, STD, Band::Base);
-    let batch = p.rate_for_channel(&TEXT_IN, Channel::Batch, STD, Band::Base);
-    assert!(batch.is_some() && batch != online);
-    assert_eq!(
-        batch,
-        p.rate_on_channel(&TEXT_IN, Channel::Batch, STD, Band::Base)
-    );
-    assert_eq!(
-        p.rate_for_channel(&TEXT_IN, Channel::Online, STD, Band::Base),
-        online
-    );
+    let online = p.rate(&TEXT_IN, STD, Band::Base).unwrap();
+    let batch = p
+        .rate_for_channel(&TEXT_IN, Channel::Batch, STD, Band::Base)
+        .unwrap();
+    assert_ne!(batch.price, online);
+    assert_eq!(batch.served, Channel::Batch);
+    let served_online = p
+        .rate_for_channel(&TEXT_IN, Channel::Online, STD, Band::Base)
+        .unwrap();
+    assert_eq!(served_online.price, online);
+    assert_eq!(served_online.served, Channel::Online);
 }
 
 #[test]
-fn channel_without_a_price_falls_back_to_online_and_is_detectable() {
+fn channel_without_a_price_falls_back_to_online_and_says_so() {
     let p = prices("fireworks-ai-4.1b-to-16b");
     for channel in [Channel::Batch, Channel::Decisions] {
-        assert_eq!(p.rate_on_channel(&TEXT_IN, channel, STD, Band::Base), None);
-        assert_eq!(
-            p.rate_for_channel(&TEXT_IN, channel, STD, Band::Base),
-            p.rate(&TEXT_IN, STD, Band::Base)
-        );
+        let found = p
+            .rate_for_channel(&TEXT_IN, channel, STD, Band::Base)
+            .unwrap();
+        assert_eq!(Some(found.price), p.rate(&TEXT_IN, STD, Band::Base));
+        assert_eq!(found.served, Channel::Online);
     }
+    assert_eq!(
+        p.rate_for_channel(
+            &Meter::Output(OutputUnit::Pixel),
+            Channel::Batch,
+            STD,
+            Band::Base
+        ),
+        None
+    );
 }
 
 #[test]
-fn channel_cache_fallback_stays_on_the_channel_first() {
+fn channel_cache_fallback_stays_on_the_channel_and_is_not_a_tier_fallback() {
     let mut e = entry("writer.palmyra-vision-7b");
     e.insert("cache_read_input_token_cost".to_owned(), json!(0.00000001));
     let p = lower_entry(&e).unwrap().prices;
-    // batch has an input price but no cache-read price: cache read falls back to the batch input
-    assert_eq!(
-        p.rate_for_channel(&CACHE_READ, Channel::Batch, STD, Band::Base),
-        p.rate_on_channel(&TEXT_IN, Channel::Batch, STD, Band::Base)
-    );
+    // batch has an input price but no cache-read price: cache read borrows the batch input
+    let batch_input = p
+        .rate_for_channel(&TEXT_IN, Channel::Batch, STD, Band::Base)
+        .unwrap();
+    let cache_read = p
+        .rate_for_channel(&CACHE_READ, Channel::Batch, STD, Band::Base)
+        .unwrap();
+    assert_eq!(cache_read, batch_input);
+    assert_eq!(cache_read.served, Channel::Batch);
     // while online keeps the explicit price
     assert_eq!(
         per_unit(p.rate(&CACHE_READ, STD, Band::Base)),
@@ -309,7 +322,59 @@ fn channel_cache_fallback_stays_on_the_channel_first() {
     );
 }
 
-// ---------------------------------------------------------------- off-peak
+#[test]
+fn missing_reasoning_price_bills_at_the_output_price() {
+    let reasoning = Meter::Output(OutputUnit::ReasoningToken);
+    let p = prices("gpt-6-astra");
+    assert_eq!(
+        p.get(&Price::online(reasoning.clone(), When::default())),
+        None
+    );
+    assert_eq!(
+        per_unit(p.rate(&reasoning, STD, Band::Base)),
+        per_unit(p.rate(&TEXT_OUT, STD, Band::Base))
+    );
+    // the output price is resolved at the same tier and band
+    assert_eq!(
+        per_unit(p.rate(&reasoning, RateTier::Priority, over(272_000))),
+        Some(dec("0.00015"))
+    );
+    // a row with no output price has no reasoning price either
+    assert_eq!(
+        prices("assemblyai/best").rate(&reasoning, STD, Band::Base),
+        None
+    );
+}
+
+#[test]
+fn resolution_video_second_falls_back_to_the_resolution_free_price() {
+    let video = |resolution: Option<&str>| {
+        Meter::Output(OutputUnit::VideoSecond(
+            resolution.map(VideoResolution::new),
+        ))
+    };
+    let sora = prices("openai/sora-2");
+    assert_eq!(
+        per_unit(sora.rate(&video(Some("720p")), STD, Band::Base)),
+        Some(dec("0.1"))
+    );
+    // an exact resolution price wins over the resolution-free one
+    let wan = prices("dashscope/wan3.0-video");
+    assert_eq!(
+        per_unit(wan.rate(&video(Some("720p")), STD, Band::Base)),
+        Some(dec("0.082513"))
+    );
+    // a resolution the row does not price falls to the resolution-free price
+    assert_eq!(
+        per_unit(wan.rate(&video(Some("4k")), STD, Band::Base)),
+        Some(dec("0.165025"))
+    );
+    // a row with only audio seconds has no video price at all
+    assert_eq!(
+        prices("azure/gpt-4o-mini-tts").rate(&video(Some("720p")), STD, Band::Base),
+        None
+    );
+}
 
 #[rstest::rstest]
 #[case("2026-11-02T02:00:00Z", false)]
@@ -631,4 +696,17 @@ fn off_peak_rates_map_every_text_meter_to_its_own_slot() {
         assert_eq!(rates.rate(&meter), None);
         assert!(!rates.set(&meter, price("9")));
     }
+}
+
+#[test]
+fn adjustments_reject_a_duplicate_uplift() {
+    assert_eq!(
+        Adjustments::new([
+            (Uplift::NonGlobalEndpoint, dec("1.1")),
+            (Uplift::NonGlobalEndpoint, dec("1.2")),
+        ]),
+        Err(PriceError::ConflictingPrice {
+            field: "regional_endpoint_uplift_multiplier".to_owned()
+        })
+    );
 }

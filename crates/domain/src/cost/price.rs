@@ -69,6 +69,13 @@ impl From<ServiceTier> for (Channel, RateTier) {
     }
 }
 
+/// A rate with the channel it was priced on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelRate {
+    pub price: UnitPrice,
+    pub served: Channel,
+}
+
 /// Key of one rate: a meter on a channel at a tier and band.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Price {
@@ -300,18 +307,17 @@ impl Adjustments {
     pub fn new(
         uplifts: impl IntoIterator<Item = (Uplift, Decimal)>,
     ) -> Result<Adjustments, PriceError> {
-        uplifts
-            .into_iter()
-            .map(|(uplift, factor)| {
-                if factor < Decimal::ONE {
-                    return Err(PriceError::InvalidNumber {
-                        field: uplift.catalog_key().to_owned(),
-                    });
-                }
-                Ok((uplift, factor))
-            })
-            .collect::<Result<_, _>>()
-            .map(Adjustments)
+        let mut factors = BTreeMap::new();
+        for (uplift, factor) in uplifts {
+            let field = || uplift.catalog_key().to_owned();
+            if factor < Decimal::ONE {
+                return Err(PriceError::InvalidNumber { field: field() });
+            }
+            if factors.insert(uplift.clone(), factor).is_some() {
+                return Err(PriceError::ConflictingPrice { field: field() });
+            }
+        }
+        Ok(Adjustments(factors))
     }
 
     pub fn get(&self, uplift: &Uplift) -> Option<Decimal> {
@@ -389,7 +395,7 @@ impl Prices {
     /// `(tier, base)` and `(standard, base)` in that order, then for the meter's fallback
     /// (`Meter::fallback`) on the same channel. A cache read the row never prices bills half the
     /// input rate when the row's billing says so. `None` is a missing price, never zero.
-    pub fn rate_on_channel(
+    fn rate_on_channel(
         &self,
         meter: &Meter,
         channel: Channel,
@@ -423,17 +429,21 @@ impl Prices {
             })
     }
 
-    /// Batch and decisions rows without a price for `meter` bill at the online rate (spec
-    /// §8.18.6.4); callers detect that with `rate_on_channel` and record `price_tier_fallback`.
+    /// The rate for `meter` on `channel`, or on the online channel when that channel has no price
+    /// (spec §8.18.6.4). `served` is the channel whose price was used: a caller records
+    /// `price_tier_fallback` when `served != channel`. A meter fallback on the same channel
+    /// (batch cache read -> batch input) is not a tier fallback and keeps `served == channel`.
     pub fn rate_for_channel(
         &self,
         meter: &Meter,
         channel: Channel,
         tier: RateTier,
         band: Band,
-    ) -> Option<UnitPrice> {
-        self.rate_on_channel(meter, channel, tier, band)
-            .or_else(|| self.rate(meter, tier, band))
+    ) -> Option<ChannelRate> {
+        [channel, Channel::Online].into_iter().find_map(|served| {
+            self.rate_on_channel(meter, served, tier, band)
+                .map(|price| ChannelRate { price, served })
+        })
     }
 
     /// The off-peak rate of `meter` when `at` is inside the off-peak schedule and the entry
