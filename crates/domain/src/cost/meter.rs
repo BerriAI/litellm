@@ -117,9 +117,11 @@ impl Meter {
         )
     }
 
-    /// The meter whose price stands in when this one has none: a text cache read or default
-    /// cache write borrows the input price, a long-TTL cache write the default write price
-    /// (spec §6.4 cache price fallbacks). No other meter has a stand-in.
+    /// The meter whose price stands in when this one has none. A text cache read or default
+    /// cache write borrows the input price and a long-TTL cache write the default write price
+    /// (REF `meter.rs`); a reasoning token bills at the output price (spec §6.4); a video
+    /// second of a given resolution falls to the resolution-free price (design decision,
+    /// Task 16 fix round 1). No other meter has a stand-in.
     pub fn fallback(&self) -> Option<Meter> {
         match self {
             Meter::CacheRead {
@@ -137,6 +139,12 @@ impl Meter {
                 kind: TokenKind::Text,
                 ttl: CacheTtl::Default,
             }),
+            Meter::Output(OutputUnit::ReasoningToken) => {
+                Some(Meter::Output(OutputUnit::Token(TokenKind::Text)))
+            }
+            Meter::Output(OutputUnit::VideoSecond(Some(_))) => {
+                Some(Meter::Output(OutputUnit::VideoSecond(None)))
+            }
             _ => None,
         }
     }
