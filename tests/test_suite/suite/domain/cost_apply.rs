@@ -397,17 +397,36 @@ fn region_uplift_multiplies_every_line() {
 // ---------------------------------------------------------------- server tools and requests
 
 #[test]
-fn web_search_bills_per_prompt_unless_the_row_bills_per_query() {
+fn web_search_bills_per_query_unless_gemini_bills_per_prompt() {
     let medium = ServerToolKind::WebSearch {
         tier: SearchTier::Medium,
     };
     let low = ServerToolKind::WebSearch {
         tier: SearchTier::Low,
     };
-    // Default per_prompt: three searches in one prompt bill once (Python gemini cost_calculator.py:65-69).
-    let prompt = cost("gpt-4o-search-preview", &tools(medium, 3), &ctx(AT_PEAK));
-    assert_eq!(prompt.total, money("0.025"));
-    assert_eq!(prompt.lines[0].quantity, Quantity::from_u64(1));
+    // No billing unit on an OpenAI row: every reported search bills
+    // (Python tool_call_cost_tracking.py:221-242).
+    let openai = cost("gpt-4o-search-preview", &tools(medium, 3), &ctx(AT_PEAK));
+    assert_eq!(openai.total, money("0.075"));
+    assert_eq!(openai.lines[0].quantity, Quantity::from_u64(3));
+    // Anthropic: searches × search_context medium (Python anthropic/cost_calculation.py:115-125).
+    assert_eq!(total("claude-sonnet-4-5", &tools(medium, 3)), money("0.03"));
+    // Claude on Vertex AI routes to the Anthropic calculator: per query.
+    assert_eq!(
+        total("vertex_ai/claude-haiku-4-5", &tools(medium, 3)),
+        money("0.03")
+    );
+    // Gemini rows without a billing unit bill once per grounded prompt
+    // (Python gemini/cost_calculator.py:65-69), on the Gemini API and on Vertex AI.
+    let gemini = cost("gemini/gemini-2.5-flash", &tools(medium, 3), &ctx(AT_PEAK));
+    assert_eq!(gemini.total, money("0.035"));
+    assert_eq!(gemini.lines[0].quantity, Quantity::from_u64(1));
+    assert_eq!(total("gemini-2.5-flash", &tools(medium, 3)), money("0.035"));
+    assert_eq!(
+        total("gemini-2.5-flash", &tools(ServerToolKind::GoogleMaps, 2)),
+        money("0.025")
+    );
+    // Gemini rows that say per_query bill each query.
     assert_eq!(
         total("gemini-3.1-flash-lite", &tools(low, 3)),
         money("0.042")
@@ -419,14 +438,22 @@ fn web_search_bills_per_prompt_unless_the_row_bills_per_query() {
         ),
         money("0.028")
     );
-    assert_eq!(
-        total("gemini-2.5-flash", &tools(ServerToolKind::GoogleMaps, 2)),
-        money("0.025")
-    );
     // A row with no web-search price leaves the calls unpriced.
     assert_eq!(
         cost("claude-haiku-4-5", &tools(medium, 1), &ctx(AT_PEAK)).price_missing,
         missing(&[Meter::WebSearch(SearchTier::Medium)])
+    );
+}
+
+#[test]
+fn provisioned_seconds_bill_the_commitment_rate() {
+    // cost_per_second and input_cost_per_second are both 0.001902 on this row.
+    assert_eq!(
+        total(
+            "bedrock/*/1-month-commitment/cohere.command-light-text-v14",
+            &service(ServiceUnit::ProvisionedSeconds, "10")
+        ),
+        money("0.01902")
     );
 }
 

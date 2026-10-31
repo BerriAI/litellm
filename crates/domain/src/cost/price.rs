@@ -128,11 +128,11 @@ pub enum WallClock {
     AudioFile,
 }
 
-/// From `web_search_billing_unit`: per query or once per prompt.
+/// From `web_search_billing_unit`: per query (the default) or once per prompt.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WebSearchUnit {
-    PerQuery,
     #[default]
+    PerQuery,
     PerPrompt,
 }
 
