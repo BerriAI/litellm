@@ -13,4 +13,5 @@ workspace = true
 serde.workspace = true
 thiserror.workspace = true
 rust_decimal.workspace = true
+jiff.workspace = true
 ulid.workspace = true
