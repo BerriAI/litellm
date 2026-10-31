@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use crate::usage::{ServiceTier, Usage};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UsageError {
     #[error("cached tokens {cached} exceed prompt tokens {prompt}")]
     CachedExceedsPrompt { prompt: u64, cached: u64 },
@@ -15,6 +15,12 @@ pub enum UsageError {
     ReasoningExceedsCompletion { completion: u64, reasoning: u64 },
     #[error("cache hit {hit} + miss {miss} != prompt tokens {prompt}")]
     HitMissMismatch { prompt: u64, hit: u64, miss: u64 },
+    #[error("unknown service tier `{0}`")]
+    UnknownServiceTier(String),
+    #[error("cache write total {total} != 5m {five_m} + 1h {one_h}")]
+    CacheWriteMismatch { total: u64, five_m: u64, one_h: u64 },
+    #[error("provider did not report required field `{0}`")]
+    MissingField(&'static str),
     #[error("token count overflow")]
     Overflow,
 }
@@ -33,6 +39,21 @@ fn upstream(f: impl FnOnce(&mut Usage)) -> Usage {
     };
     f(&mut usage);
     usage
+}
+
+fn required(value: Option<u64>, field: &'static str) -> Result<u64, UsageError> {
+    value.ok_or(UsageError::MissingField(field))
+}
+
+/// Absent means Standard; an unrecognized tier would be billed at the wrong price.
+fn service_tier(raw: Option<&str>) -> Result<ServiceTier, UsageError> {
+    match raw {
+        None | Some("standard") => Ok(ServiceTier::Standard),
+        Some("priority") => Ok(ServiceTier::Priority),
+        Some("batch") => Ok(ServiceTier::Batch),
+        Some("flex") => Ok(ServiceTier::Flex),
+        Some(other) => Err(UsageError::UnknownServiceTier(other.to_owned())),
+    }
 }
 
 fn uncached(prompt: u64, cached: u64) -> Result<u64, UsageError> {
@@ -86,37 +107,47 @@ pub struct AnthropicUsage {
 
 impl AnthropicUsage {
     pub fn normalize(&self) -> Result<Usage, UsageError> {
+        let input = required(self.input_tokens, "input_tokens")?;
+        let output = required(self.output_tokens, "output_tokens")?;
         let (write_5m, write_1h) = match &self.cache_creation {
-            Some(detail) => (
-                detail.ephemeral_5m_input_tokens.unwrap_or_default(),
-                detail.ephemeral_1h_input_tokens.unwrap_or_default(),
-            ),
+            Some(detail) => {
+                let five_m = detail.ephemeral_5m_input_tokens.unwrap_or_default();
+                let one_h = detail.ephemeral_1h_input_tokens.unwrap_or_default();
+                let sum = five_m.checked_add(one_h).ok_or(UsageError::Overflow)?;
+                if let Some(total) = self.cache_creation_input_tokens
+                    && total != sum
+                {
+                    return Err(UsageError::CacheWriteMismatch {
+                        total,
+                        five_m,
+                        one_h,
+                    });
+                }
+                (five_m, one_h)
+            }
             None => (self.cache_creation_input_tokens.unwrap_or_default(), 0),
         };
-        let service_tier = match self.service_tier.as_deref() {
-            Some("priority") => ServiceTier::Priority,
-            Some("batch") => ServiceTier::Batch,
-            Some("flex") => ServiceTier::Flex,
-            _ => ServiceTier::Standard,
-        };
+        let tier = service_tier(self.service_tier.as_deref())?;
         Ok(upstream(|u| {
-            u.input_uncached = self.input_tokens.unwrap_or_default();
+            u.input_uncached = input;
             u.cache_read = self.cache_read_input_tokens.unwrap_or_default();
             u.cache_write_5m = write_5m;
             u.cache_write_1h = write_1h;
-            u.output_text = self.output_tokens.unwrap_or_default();
-            u.service_tier = service_tier;
+            u.output_text = output;
+            u.service_tier = tier;
         }))
     }
 }
 
+/// `prompt_tokens_details` (chat) and `input_tokens_details` (Responses).
 #[derive(Debug, Clone, Deserialize)]
-pub struct PromptTokensDetails {
+pub(crate) struct PromptTokensDetails {
     cached_tokens: Option<u64>,
 }
 
+/// `completion_tokens_details` (chat) and `output_tokens_details` (Responses).
 #[derive(Debug, Clone, Deserialize)]
-pub struct CompletionTokensDetails {
+pub(crate) struct CompletionTokensDetails {
     reasoning_tokens: Option<u64>,
 }
 
@@ -146,22 +177,12 @@ pub struct OpenAiChatUsage {
 impl OpenAiChatUsage {
     pub fn normalize(&self) -> Result<Usage, UsageError> {
         openai_style(
-            self.prompt_tokens.unwrap_or_default(),
+            required(self.prompt_tokens, "prompt_tokens")?,
             cached_of(&self.prompt_tokens_details),
-            self.completion_tokens.unwrap_or_default(),
+            required(self.completion_tokens, "completion_tokens")?,
             reasoning_of(&self.completion_tokens_details),
         )
     }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct InputTokensDetails {
-    cached_tokens: Option<u64>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct OutputTokensDetails {
-    reasoning_tokens: Option<u64>,
 }
 
 /// OpenAI Responses API usage.
@@ -169,54 +190,53 @@ pub struct OutputTokensDetails {
 pub struct OpenAiResponsesUsage {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
-    input_tokens_details: Option<InputTokensDetails>,
-    output_tokens_details: Option<OutputTokensDetails>,
+    input_tokens_details: Option<PromptTokensDetails>,
+    output_tokens_details: Option<CompletionTokensDetails>,
 }
 
 impl OpenAiResponsesUsage {
     pub fn normalize(&self) -> Result<Usage, UsageError> {
         openai_style(
-            self.input_tokens.unwrap_or_default(),
-            self.input_tokens_details
-                .as_ref()
-                .and_then(|d| d.cached_tokens)
-                .unwrap_or_default(),
-            self.output_tokens.unwrap_or_default(),
-            self.output_tokens_details
-                .as_ref()
-                .and_then(|d| d.reasoning_tokens)
-                .unwrap_or_default(),
+            required(self.input_tokens, "input_tokens")?,
+            cached_of(&self.input_tokens_details),
+            required(self.output_tokens, "output_tokens")?,
+            reasoning_of(&self.output_tokens_details),
         )
     }
 }
 
-/// Gemini `usageMetadata`; `candidatesTokenCount` excludes thoughts.
+/// Gemini `usageMetadata`; `candidatesTokenCount` excludes thoughts and is
+/// omitted by Gemini when zero (the Python reference reads it with default 0).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GeminiUsageMetadata {
-    #[serde(default)]
-    prompt_token_count: u64,
+    prompt_token_count: Option<u64>,
     #[serde(default)]
     cached_content_token_count: u64,
     #[serde(default)]
     candidates_token_count: u64,
     #[serde(default)]
     thoughts_token_count: u64,
+    service_tier: Option<String>,
 }
 
 impl GeminiUsageMetadata {
     pub fn normalize(&self) -> Result<Usage, UsageError> {
-        let input_uncached = uncached(self.prompt_token_count, self.cached_content_token_count)?;
+        let prompt = required(self.prompt_token_count, "promptTokenCount")?;
+        let input_uncached = uncached(prompt, self.cached_content_token_count)?;
+        let tier = service_tier(self.service_tier.as_deref())?;
         Ok(upstream(|u| {
             u.input_uncached = input_uncached;
             u.cache_read = self.cached_content_token_count;
             u.output_text = self.candidates_token_count;
             u.output_reasoning = self.thoughts_token_count;
+            u.service_tier = tier;
         }))
     }
 }
 
-/// Bedrock Converse `usage`; `cacheWriteInputTokens` carries no TTL.
+/// Bedrock Converse `usage`; `cacheWriteInputTokens` carries no TTL, so the
+/// adapter must pass the cache TTL it requested in `cachePoint` to `normalize`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BedrockConverseUsage {
@@ -256,7 +276,8 @@ pub struct DeepSeekUsage {
 
 impl DeepSeekUsage {
     pub fn normalize(&self) -> Result<Usage, UsageError> {
-        let prompt = self.prompt_tokens.unwrap_or_default();
+        let prompt = required(self.prompt_tokens, "prompt_tokens")?;
+        let completion = required(self.completion_tokens, "completion_tokens")?;
         let hit = self.prompt_cache_hit_tokens.unwrap_or_default();
         let miss = self.prompt_cache_miss_tokens.unwrap_or_default();
         let total = hit.checked_add(miss).ok_or(UsageError::Overflow)?;
@@ -264,7 +285,7 @@ impl DeepSeekUsage {
             return Err(UsageError::HitMissMismatch { prompt, hit, miss });
         }
         let reasoning = reasoning_of(&self.completion_tokens_details);
-        let output_text = text_output(self.completion_tokens.unwrap_or_default(), reasoning)?;
+        let output_text = text_output(completion, reasoning)?;
         Ok(upstream(|u| {
             u.input_uncached = miss;
             u.cache_read = hit;
@@ -283,8 +304,9 @@ pub struct CohereBilledUnits {
 
 impl CohereBilledUnits {
     pub fn normalize(&self) -> Result<Usage, UsageError> {
+        let input = required(self.input_tokens, "input_tokens")?;
         Ok(upstream(|u| {
-            u.input_uncached = self.input_tokens.unwrap_or_default();
+            u.input_uncached = input;
             u.output_text = self.output_tokens.unwrap_or_default();
         }))
     }

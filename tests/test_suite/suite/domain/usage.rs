@@ -105,11 +105,15 @@ fn anthropic_service_tier_strings() {
         ("flex", ServiceTier::Flex),
         ("standard", ServiceTier::Standard),
     ] {
-        let a: AnthropicUsage = parse(json!({"input_tokens": 1, "service_tier": s}));
+        let a: AnthropicUsage =
+            parse(json!({"input_tokens": 1, "output_tokens": 1, "service_tier": s}));
         assert_eq!(a.normalize().unwrap().service_tier, tier);
     }
-    let nulls: AnthropicUsage = parse(json!({"input_tokens": 1, "cache_read_input_tokens": null}));
-    assert_eq!(nulls.normalize().unwrap().cache_read, 0);
+    let nulls: AnthropicUsage = parse(json!({
+        "input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": null, "service_tier": null
+    }));
+    let n = nulls.normalize().unwrap();
+    assert_eq!((n.cache_read, n.service_tier), (0, ServiceTier::Standard));
 }
 
 #[test]
@@ -420,4 +424,147 @@ fn usage_detail_variants_hold_their_payloads() {
     ]
     .into();
     assert_eq!(families.len(), 2);
+}
+
+// The negative cases below are the real fixtures (or minimal rule inputs derived
+// from them) with a field removed or altered.
+
+fn fixture_json(name: &str) -> serde_json::Value {
+    litellm_test_suite::read_json(&litellm_test_suite::fixture_path(&format!("usage/{name}")))
+        .unwrap()["usage"]
+        .clone()
+}
+
+#[test]
+fn unknown_service_tier_is_an_error() {
+    let mut v = fixture_json("anthropic_priority.json");
+    v["service_tier"] = json!("priority_plus");
+    let a: AnthropicUsage = parse(v);
+    assert_eq!(
+        a.normalize(),
+        Err(UsageError::UnknownServiceTier("priority_plus".to_owned()))
+    );
+    let mut g = fixture_json("gemini_cached.json");
+    g["serviceTier"] = json!("turbo");
+    let g: GeminiUsageMetadata = parse(g);
+    assert_eq!(
+        g.normalize(),
+        Err(UsageError::UnknownServiceTier("turbo".to_owned()))
+    );
+}
+
+#[test]
+fn gemini_service_tier_strings() {
+    for (s, tier) in [
+        ("standard", ServiceTier::Standard),
+        ("flex", ServiceTier::Flex),
+        ("priority", ServiceTier::Priority),
+    ] {
+        let mut g = fixture_json("gemini_cached.json");
+        g["serviceTier"] = json!(s);
+        let g: GeminiUsageMetadata = parse(g);
+        assert_eq!(g.normalize().unwrap().service_tier, tier);
+    }
+    let mut g = fixture_json("gemini_cached.json");
+    g.as_object_mut().unwrap().remove("serviceTier");
+    let g: GeminiUsageMetadata = parse(g);
+    assert_eq!(g.normalize().unwrap().service_tier, ServiceTier::Standard);
+}
+
+#[test]
+fn anthropic_cache_write_breakdown_must_match_total() {
+    let mut v = fixture_json("anthropic_cache_write_1h.json");
+    v["cache_creation_input_tokens"] = json!(9000);
+    let a: AnthropicUsage = parse(v);
+    assert_eq!(
+        a.normalize(),
+        Err(UsageError::CacheWriteMismatch {
+            total: 9000,
+            five_m: 2048,
+            one_h: 7168
+        })
+    );
+    let empty: AnthropicUsage = parse(json!({
+        "input_tokens": 1, "output_tokens": 1,
+        "cache_creation_input_tokens": 5, "cache_creation": {}
+    }));
+    assert_eq!(
+        empty.normalize(),
+        Err(UsageError::CacheWriteMismatch {
+            total: 5,
+            five_m: 0,
+            one_h: 0
+        })
+    );
+    let overflow: AnthropicUsage = parse(json!({
+        "input_tokens": 1, "output_tokens": 1, "cache_creation_input_tokens": 1,
+        "cache_creation": {"ephemeral_5m_input_tokens": u64::MAX, "ephemeral_1h_input_tokens": 1}
+    }));
+    assert_eq!(overflow.normalize(), Err(UsageError::Overflow));
+    let no_total: AnthropicUsage = parse(json!({
+        "input_tokens": 1, "output_tokens": 1,
+        "cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 4}
+    }));
+    let n = no_total.normalize().unwrap();
+    assert_eq!((n.cache_write_5m, n.cache_write_1h), (3, 4));
+}
+
+fn without(name: &str, field: &str) -> serde_json::Value {
+    let mut v = fixture_json(name);
+    v.as_object_mut().unwrap().remove(field);
+    v
+}
+
+#[test]
+fn missing_core_counts_are_errors_not_zero() {
+    let missing = |f: &'static str| Err(UsageError::MissingField(f));
+    assert_eq!(
+        parse::<AnthropicUsage>(json!({})).normalize(),
+        missing("input_tokens")
+    );
+    assert_eq!(
+        parse::<AnthropicUsage>(without("anthropic_cache_read.json", "output_tokens")).normalize(),
+        missing("output_tokens")
+    );
+    assert_eq!(
+        parse::<OpenAiChatUsage>(json!({})).normalize(),
+        missing("prompt_tokens")
+    );
+    assert_eq!(
+        parse::<OpenAiChatUsage>(without("openai_chat_reasoning.json", "completion_tokens"))
+            .normalize(),
+        missing("completion_tokens")
+    );
+    assert_eq!(
+        parse::<OpenAiResponsesUsage>(json!({})).normalize(),
+        missing("input_tokens")
+    );
+    assert_eq!(
+        parse::<OpenAiResponsesUsage>(without("openai_responses_cached.json", "output_tokens"))
+            .normalize(),
+        missing("output_tokens")
+    );
+    assert_eq!(
+        parse::<DeepSeekUsage>(json!({})).normalize(),
+        missing("prompt_tokens")
+    );
+    assert_eq!(
+        parse::<DeepSeekUsage>(without("deepseek_cache_hit.json", "completion_tokens")).normalize(),
+        missing("completion_tokens")
+    );
+    assert_eq!(
+        parse::<GeminiUsageMetadata>(json!({})).normalize(),
+        missing("promptTokenCount")
+    );
+    assert_eq!(
+        parse::<CohereBilledUnits>(json!({})).normalize(),
+        missing("input_tokens")
+    );
+}
+
+#[test]
+fn gemini_omitted_candidates_count_is_zero_output() {
+    // Python reference reads usageMetadata.get("candidatesTokenCount", 0): Gemini omits zero fields.
+    let g: GeminiUsageMetadata = parse(without("gemini_cached.json", "candidatesTokenCount"));
+    assert_eq!(g.normalize().unwrap().output_text, 0);
 }
