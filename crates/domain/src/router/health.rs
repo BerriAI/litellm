@@ -28,6 +28,7 @@ pub enum HealthEvent {
     ProbeGranted { now_ms: u64 },
     ProbeSucceeded,
     ProbeFailed { now_ms: u64, cooldown_ms: u64 },
+    ProbeExpired { now_ms: u64, cooldown_ms: u64 },
 }
 
 impl HealthEvent {
@@ -37,6 +38,7 @@ impl HealthEvent {
             Self::ProbeGranted { .. } => "probe_granted",
             Self::ProbeSucceeded => "probe_succeeded",
             Self::ProbeFailed { .. } => "probe_failed",
+            Self::ProbeExpired { .. } => "probe_expired",
         }
     }
 }
@@ -48,21 +50,20 @@ pub enum Admission {
     Reject { retry_at_ms: u64 },
 }
 
-/// Apply `event`; an illegal pair or an unrepresentable cooldown end (`now + cooldown`
-/// overflowing `u64`) is reported as `InvalidTransition`.
+/// Apply `event`; an illegal pair is reported as `InvalidTransition`.
+///
+/// A cooldown end is `now_ms.saturating_add(cooldown_ms)`: if it is not representable the
+/// deployment is cooled until the maximum instant. That fails closed (no traffic), never open.
+///
+/// A `Trip` while `Probing` is `Err`: it is a stale in-flight failure, so the caller logs it
+/// and keeps the state. `ProbeExpired` (probe key TTL elapsed without a result) is the only
+/// way out of `Probing` besides `ProbeSucceeded`/`ProbeFailed`.
 pub fn transition(
     from: &HealthState,
     event: &HealthEvent,
 ) -> Result<HealthState, InvalidTransition> {
-    let invalid = || InvalidTransition {
-        from: from.name(),
-        event: event.name(),
-    };
-    let cooling = |now_ms: u64, cooldown_ms: u64| {
-        now_ms
-            .checked_add(cooldown_ms)
-            .map(|until_ms| HealthState::CoolingDown { until_ms })
-            .ok_or_else(invalid)
+    let cooling = |now_ms: u64, cooldown_ms: u64| HealthState::CoolingDown {
+        until_ms: now_ms.saturating_add(cooldown_ms),
     };
     match (*from, *event) {
         (
@@ -77,27 +78,31 @@ pub fn transition(
             HealthEvent::ProbeFailed {
                 now_ms,
                 cooldown_ms,
+            }
+            | HealthEvent::ProbeExpired {
+                now_ms,
+                cooldown_ms,
             },
-        ) => cooling(now_ms, cooldown_ms),
+        ) => Ok(cooling(now_ms, cooldown_ms)),
         (
             HealthState::CoolingDown { until_ms },
             HealthEvent::Trip {
                 now_ms,
                 cooldown_ms,
             },
-        ) => match cooling(now_ms, cooldown_ms)? {
-            HealthState::CoolingDown { until_ms: new } => Ok(HealthState::CoolingDown {
-                until_ms: until_ms.max(new),
-            }),
-            other => Ok(other),
-        },
+        ) => Ok(HealthState::CoolingDown {
+            until_ms: until_ms.max(now_ms.saturating_add(cooldown_ms)),
+        }),
         (HealthState::CoolingDown { until_ms }, HealthEvent::ProbeGranted { now_ms })
             if now_ms >= until_ms =>
         {
             Ok(HealthState::Probing)
         }
         (HealthState::Probing, HealthEvent::ProbeSucceeded) => Ok(HealthState::Healthy),
-        _ => Err(invalid()),
+        _ => Err(InvalidTransition {
+            from: from.name(),
+            event: event.name(),
+        }),
     }
 }
 
