@@ -25,8 +25,9 @@ pub fn period_start(period: BudgetPeriod, at: Timestamp) -> Date {
         BudgetPeriod::Day => date,
         BudgetPeriod::Week => {
             let back = i64::from(date.weekday().to_monday_zero_offset());
-            // Underflow only possible at the minimum representable date; that date is itself a valid start.
-            date.checked_sub(Span::new().days(back)).unwrap_or(date)
+            // Never saturates: the earliest UTC date reachable from a Timestamp is -9999-01-02,
+            // a Tuesday (offset 1), so the result stays within the representable range.
+            date.saturating_sub(Span::new().days(back))
         }
         BudgetPeriod::Month => date.first_of_month(),
         BudgetPeriod::Total => Date::constant(1970, 1, 1),
