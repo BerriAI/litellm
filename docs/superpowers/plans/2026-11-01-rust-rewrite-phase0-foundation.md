@@ -1819,7 +1819,7 @@ Expected: 全部 passed，0 failed，0 ignored。
 
 - [ ] **Step 4: domain 覆盖率（§11 要求 100%）**
 
-Run: `cargo llvm-cov --profile release-fast --test test_suite --package litellm-domain --fail-under-lines 100 --summary-only`
+Run: `cargo llvm-cov --profile release-fast -p litellm-test-suite --test test_suite --summary-only`，再以 `cargo llvm-cov report --profile release-fast --summary-only` 过滤 `crates/domain/src` 各文件（测试目标在 `litellm-test-suite` 包内，`--package litellm-domain` 无此目标；实现期更正，与 PF20 一致）
 Expected: `litellm-domain` 行覆盖率 100%，退出码 0。未覆盖的行：补测试（属于本阶段某任务的规则）或删除无用代码，不得为覆盖率加注释豁免。
 
 - [ ] **Step 5: 门禁命令**
