@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 //! Shared helpers for the single `test_suite` target.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Errors raised by test-support helpers.
 #[derive(Debug, thiserror::Error)]
@@ -13,6 +13,9 @@ pub enum SupportError {
     /// JSON parse failure.
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    /// A `dist_dir` case name that is not one plain path component.
+    #[error("invalid dist case name `{0}`")]
+    InvalidCase(String),
 }
 
 /// Workspace root (`CARGO_MANIFEST_DIR/../..`).
@@ -33,8 +36,18 @@ pub fn read_json(path: &Path) -> Result<serde_json::Value, SupportError> {
     Ok(serde_json::from_str(&text)?)
 }
 
-/// Deletes and recreates `dist/test_suite/<case>/`, returning its path.
+/// Deletes and recreates `dist/test_suite/<case>/`, returning its path. `case` must be exactly
+/// one normal path component (not empty, `.`, `..`, absolute or containing a separator), so
+/// the directory removed is always inside `dist/test_suite/`.
 pub fn dist_dir(case: &str) -> Result<PathBuf, SupportError> {
+    let mut components = Path::new(case).components();
+    let single = matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(name)), None) if name == case
+    );
+    if !single {
+        return Err(SupportError::InvalidCase(case.to_owned()));
+    }
     let dir = workspace_root().join("dist/test_suite").join(case);
     if dir.exists() {
         std::fs::remove_dir_all(&dir)?;

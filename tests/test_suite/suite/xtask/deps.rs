@@ -158,3 +158,36 @@ fn real_workspace_has_no_violations() {
     let g = CrateGraph::from_metadata(&metadata).unwrap();
     assert_eq!(check(&g), vec![]);
 }
+
+#[rstest::rstest]
+#[case("litellm-util")]
+#[case("litellm-protocol")]
+#[case("litellm-domain")]
+#[case("litellm-ports")]
+#[case("litellm-app")]
+#[case("litellm-infra-postgres")]
+#[case("litellm-api-http")]
+#[case("litellm-server")]
+#[case("litellm-sandbox-runner")]
+#[case("litellm-client")]
+#[case("litellm-cli")]
+#[case("litellm-license-signer")]
+fn production_crates_must_not_depend_on_test_or_tool_crates(#[case] prod: &str) {
+    for dev_only in ["litellm-test-suite", "xtask"] {
+        let g = CrateGraph::from_edges(&[prod, dev_only], &[(prod, dev_only)]);
+        assert_eq!(check(&g), vec![v(prod, dev_only)], "{prod} -> {dev_only}");
+    }
+}
+
+#[test]
+fn self_dependency_is_reported_once_and_not_as_a_cycle() {
+    let g = CrateGraph::from_edges(&["litellm-domain"], &[("litellm-domain", "litellm-domain")]);
+    let found = check(&g);
+    assert_eq!(
+        found,
+        vec![Violation::SelfDependency {
+            name: "litellm-domain".into()
+        }]
+    );
+    assert_eq!(found[0].to_string(), "self dependency: litellm-domain");
+}

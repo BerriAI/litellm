@@ -1,5 +1,6 @@
 //! Repository discovery: workspace root and git-backed file listings.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -8,7 +9,8 @@ use crate::XtaskError;
 /// Which set of repository files to list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileSet {
-    /// Tracked files plus untracked files not ignored by git.
+    /// Tracked files plus untracked files not ignored by git, minus tracked files deleted
+    /// from the working tree (there is nothing on disk to scan).
     Tracked,
     /// Files staged for commit (added, copied, modified, renamed).
     Staged,
@@ -44,22 +46,39 @@ pub fn workspace_root() -> Result<PathBuf, XtaskError> {
 
 /// Lists repository files (relative to `root`) from git.
 pub fn list_files(root: &Path, set: FileSet) -> Result<Vec<PathBuf>, XtaskError> {
-    let args: &[&str] = match set {
-        FileSet::Tracked => &[
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ],
-        FileSet::Staged => &[
-            "diff",
-            "--cached",
-            "--name-only",
-            "-z",
-            "--diff-filter=ACMR",
-        ],
-    };
+    match set {
+        FileSet::Tracked => {
+            let deleted: BTreeSet<PathBuf> = git_paths(root, &["ls-files", "-z", "--deleted"])?
+                .into_iter()
+                .collect();
+            let mut files = git_paths(
+                root,
+                &[
+                    "ls-files",
+                    "-z",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                ],
+            )?;
+            files.retain(|path| !deleted.contains(path));
+            Ok(files)
+        }
+        FileSet::Staged => git_paths(
+            root,
+            &[
+                "diff",
+                "--cached",
+                "--name-only",
+                "-z",
+                "--diff-filter=ACMR",
+            ],
+        ),
+    }
+}
+
+/// Runs a NUL-separated git listing in `root`.
+fn git_paths(root: &Path, args: &[&str]) -> Result<Vec<PathBuf>, XtaskError> {
     let out = Command::new("git")
         .arg("-C")
         .arg(root)

@@ -37,3 +37,30 @@ fn only_one_test_target_exists() {
     assert_eq!(tests.len(), 1);
     assert_eq!(tests[0]["name"].as_str(), Some("test_suite"));
 }
+
+#[rstest::rstest]
+#[case::empty("")]
+#[case::current(".")]
+#[case::parent("..")]
+#[case::absolute("/tmp")]
+#[case::nested("a/b")]
+#[case::escaping("../escape")]
+#[case::trailing_separator("case/")]
+#[case::leading_current("./case")]
+fn dist_dir_rejects_anything_but_one_plain_component(#[case] case: &str) {
+    let err = litellm_test_suite::dist_dir(case).unwrap_err();
+    assert!(
+        matches!(&err, litellm_test_suite::SupportError::InvalidCase(name) if name == case),
+        "{err}"
+    );
+}
+
+#[test]
+fn dist_dir_recreates_an_empty_directory_under_dist() {
+    let dir = litellm_test_suite::dist_dir("workspace_dist_dir").unwrap();
+    std::fs::write(dir.join("stale"), b"x").unwrap();
+    let again = litellm_test_suite::dist_dir("workspace_dist_dir").unwrap();
+    assert_eq!(again, dir);
+    assert!(again.ends_with("dist/test_suite/workspace_dist_dir"));
+    assert_eq!(std::fs::read_dir(&again).unwrap().count(), 0);
+}

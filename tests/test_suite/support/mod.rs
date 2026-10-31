@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::{error::Error, io};
 
 use bytes::{Bytes, BytesMut};

@@ -244,6 +244,31 @@ fn staged_and_tracked_file_sets_come_from_git() {
 }
 
 #[test]
+fn tracked_files_deleted_from_the_worktree_are_skipped() {
+    let dir = litellm_test_suite::dist_dir("zero_python_deleted").unwrap();
+    git(&dir, &["init", "--quiet"]);
+    std::fs::write(dir.join("kept.sh"), "#!/bin/sh\ncargo build\n").unwrap();
+    std::fs::write(dir.join("removed.sh"), "#!/bin/sh\n").unwrap();
+    git(&dir, &["add", "kept.sh", "removed.sh"]);
+    std::fs::remove_file(dir.join("removed.sh")).unwrap();
+
+    let tracked = list_files(&dir, FileSet::Tracked).unwrap();
+    assert_eq!(tracked, vec![PathBuf::from("kept.sh")]);
+    assert!(scan(&dir, &tracked).unwrap().is_empty());
+}
+
+#[rstest::rstest]
+#[case("tools/run.bash")]
+#[case("tools/run.zsh")]
+#[case("tests/hooks.bats")]
+#[case("TOOLS/RUN.BASH")]
+fn shell_dialect_files_are_script_like(#[case] p: &str) {
+    assert!(is_script_like(Path::new(p), b""));
+    let hits = scan_content(Path::new(p), "set -e\npython3 x\n");
+    assert_eq!(hits, vec![HitRule::ScriptInvokesPython { line: 2 }]);
+}
+
+#[test]
 fn git_failure_is_reported_with_status() {
     let dir = litellm_test_suite::dist_dir("zero_python_not_a_repo").unwrap();
     let err = list_files(&dir.join("missing"), FileSet::Tracked).unwrap_err();
