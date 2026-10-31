@@ -10,3 +10,6 @@ mod workspace;
 mod xtask;
 
 mod util;
+
+#[path = "../support/mod.rs"]
+mod support;

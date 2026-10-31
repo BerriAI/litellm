@@ -29,6 +29,7 @@ rstest.workspace = true
 proptest.workspace = true
 tokio.workspace = true
 bytes.workspace = true
+tokio-util.workspace = true
 futures-util.workspace = true
 rust_decimal.workspace = true
 jiff.workspace = true
