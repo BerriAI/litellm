@@ -4,8 +4,14 @@
 
 use std::process::ExitCode;
 
+use xtask::XtaskError;
+use xtask::repo::{FileSet, list_files, workspace_root};
+use xtask::zero_python::{PythonHit, scan};
+
 fn main() -> ExitCode {
-    match std::env::args().nth(1).as_deref() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("zero-python") => zero_python_command(args.get(1..).unwrap_or_default()),
         Some(name) => {
             eprintln!("xtask: unknown subcommand `{name}`");
             ExitCode::from(2)
@@ -15,4 +21,34 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn zero_python_command(flags: &[String]) -> ExitCode {
+    let set = match flags {
+        [] => FileSet::Tracked,
+        [flag] if flag == "--staged" => FileSet::Staged,
+        _ => {
+            eprintln!("usage: xtask zero-python [--staged]");
+            return ExitCode::from(2);
+        }
+    };
+    match run_zero_python(set) {
+        Ok(hits) if hits.is_empty() => ExitCode::SUCCESS,
+        Ok(hits) => {
+            for hit in &hits {
+                println!("{}: {}", hit.path.display(), hit.rule);
+            }
+            ExitCode::from(1)
+        }
+        Err(err) => {
+            eprintln!("xtask zero-python: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_zero_python(set: FileSet) -> Result<Vec<PythonHit>, XtaskError> {
+    let root = workspace_root()?;
+    let files = list_files(&root, set)?;
+    scan(&root, &files)
 }

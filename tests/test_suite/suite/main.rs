@@ -6,3 +6,5 @@
 )]
 
 mod workspace;
+
+mod xtask;
