@@ -1,0 +1,8 @@
+{
+  "_source": "tests/integration/cost_calculation/cases/anthropic.py:263",
+  "usage": {
+    "input_tokens": 1840,
+    "output_tokens": 412,
+    "service_tier": "priority"
+  }
+}

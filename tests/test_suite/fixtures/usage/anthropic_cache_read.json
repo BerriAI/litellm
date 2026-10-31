@@ -1,0 +1,8 @@
+{
+  "_source": "tests/integration/cost_calculation/cases/anthropic.py:108",
+  "usage": {
+    "input_tokens": 640,
+    "output_tokens": 380,
+    "cache_read_input_tokens": 12288
+  }
+}

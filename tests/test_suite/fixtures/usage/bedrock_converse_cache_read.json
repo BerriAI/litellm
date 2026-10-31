@@ -1,0 +1,9 @@
+{
+  "_source": "tests/integration/cost_calculation/cases/bedrock_converse.py:102",
+  "usage": {
+    "inputTokens": 640,
+    "outputTokens": 380,
+    "totalTokens": 13308,
+    "cacheReadInputTokens": 12288
+  }
+}

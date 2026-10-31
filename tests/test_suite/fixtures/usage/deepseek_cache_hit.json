@@ -1,0 +1,13 @@
+{
+  "_source": "tests/integration/cost_calculation/cases/misc.py:575-582",
+  "usage": {
+    "prompt_tokens": 1840,
+    "completion_tokens": 412,
+    "total_tokens": 2252,
+    "prompt_cache_hit_tokens": 1200,
+    "prompt_cache_miss_tokens": 640,
+    "prompt_tokens_details": {
+      "cached_tokens": 1200
+    }
+  }
+}
