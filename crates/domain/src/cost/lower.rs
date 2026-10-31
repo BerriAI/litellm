@@ -195,7 +195,7 @@ pub fn lower_entry(entry: &Map<String, Value>) -> Result<LoweredEntry, PriceErro
     resolve_output_seconds(&mut sourced, mode)?;
     resolve_chat_input_seconds(&mut sourced, mode);
     let rates = dedupe(&sourced)?;
-    let billing = billing(entry, &rates)?;
+    let billing = billing(entry, mode, &rates)?;
     reject_unbilled_wall_clock(&sourced, billing)?;
     let prices = Prices::new(rates, off_peak(entry)?, billing, free_requests(entry)?);
     Ok(LoweredEntry {
@@ -439,6 +439,7 @@ fn tier_prices(entry: &Map<String, Value>) -> Result<Vec<Sourced>, PriceError> {
 
 fn billing(
     entry: &Map<String, Value>,
+    mode: Option<&str>,
     rates: &BTreeMap<Price, UnitPrice>,
 ) -> Result<Billing, PriceError> {
     let provider = string_attr(entry, "litellm_provider")?;
@@ -480,7 +481,7 @@ fn billing(
         } else {
             CacheReadFallback::InputRate
         },
-        wall_clock: match string_attr(entry, "mode")? {
+        wall_clock: match mode {
             None | Some("chat" | "completion" | "embedding" | "responses") => {
                 WallClock::ResponseTime
             }
@@ -548,7 +549,7 @@ fn adjustments(entry: &Map<String, Value>) -> Result<Adjustments, PriceError> {
             found.push((uplift, multiplier(key, value)?));
         }
     }
-    Adjustments::new(found)
+    Adjustments::new(&found)
 }
 
 fn weekday(field: &str, value: &Value) -> Result<Weekday, PriceError> {

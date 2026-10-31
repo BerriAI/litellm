@@ -193,6 +193,12 @@ fn reserved_tokens_overflow_is_none_so_callers_reject() {
         None
     );
     assert_eq!(reserved_tokens(TpmBasis::Total, false, max_in, 1, 1), None);
+    // Total: either dimension overflowing rejects, input first or output second
+    assert_eq!(reserved_tokens(TpmBasis::Total, true, max_in, 0, 1), None);
+    assert_eq!(
+        reserved_tokens(TpmBasis::Total, false, max_in, u64::MAX, 2),
+        None
+    );
     // only the dimension the basis uses can overflow it
     assert_eq!(
         reserved_tokens(TpmBasis::Output, true, max_in, 2, 3),

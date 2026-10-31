@@ -71,10 +71,11 @@ fn counts_of(state: WindowState, elapsed_in_current_ms: u64) -> SlidingCounts {
 }
 
 /// `previous x (L - t) + (current + extra) x L`, `None` on `u128` overflow.
+/// The first product is below 2^128 (both factors fit `u64`), so only the second term can overflow.
 fn scaled_with(spec: WindowSpec, c: SlidingCounts, extra: u64) -> Option<u128> {
     let length = u128::from(spec.length_ms);
     let remaining = length.saturating_sub(u128::from(c.elapsed_in_current_ms));
-    let weighted_previous = u128::from(c.previous).checked_mul(remaining)?;
+    let weighted_previous = u128::from(c.previous) * remaining;
     let current = u128::from(c.current) + u128::from(extra);
     weighted_previous.checked_add(current.checked_mul(length)?)
 }

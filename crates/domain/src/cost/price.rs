@@ -314,16 +314,14 @@ pub struct Adjustments(BTreeMap<Uplift, Decimal>);
 
 impl Adjustments {
     /// A multiplier below 1 would discount a call below its catalog price, so it is rejected.
-    pub fn new(
-        uplifts: impl IntoIterator<Item = (Uplift, Decimal)>,
-    ) -> Result<Adjustments, PriceError> {
+    pub fn new(uplifts: &[(Uplift, Decimal)]) -> Result<Adjustments, PriceError> {
         let mut factors = BTreeMap::new();
         for (uplift, factor) in uplifts {
             let field = || uplift.catalog_key().to_owned();
-            if factor < Decimal::ONE {
+            if *factor < Decimal::ONE {
                 return Err(PriceError::InvalidNumber { field: field() });
             }
-            if factors.insert(uplift.clone(), factor).is_some() {
+            if factors.insert(uplift.clone(), *factor).is_some() {
                 return Err(PriceError::ConflictingPrice { field: field() });
             }
         }
