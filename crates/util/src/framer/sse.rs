@@ -19,7 +19,7 @@ pub struct SseEvent {
 #[derive(Clone, Debug, Default)]
 pub struct SseCodec {
     past_bom: bool,
-    scanned: usize,
+    scan: Scan,
 }
 
 impl Decoder for SseCodec {
@@ -30,9 +30,9 @@ impl Decoder for SseCodec {
         if !self.skip_bom(src) {
             return Ok(None);
         }
-        while let Some(end) = block_end(src, &mut self.scanned) {
+        while let Some(end) = block_end(src, &mut self.scan) {
             within_cap(end)?;
-            self.scanned = 0;
+            self.scan = Scan::default();
             if let Some(event) = event_in(&src.split_to(end))? {
                 return Ok(Some(event));
             }
@@ -82,7 +82,7 @@ pub struct SseBlock {
 #[derive(Clone, Debug, Default)]
 pub struct SseBlockCodec {
     past_bom: bool,
-    scanned: usize,
+    scan: Scan,
 }
 
 impl Decoder for SseBlockCodec {
@@ -107,12 +107,12 @@ impl SseBlockCodec {
         if !skip_bom(&mut self.past_bom, src) {
             return Ok(None);
         }
-        while let Some(end) = block_end(src, &mut self.scanned) {
+        while let Some(end) = block_end(src, &mut self.scan) {
             within_cap(end)?;
             if !eof && end == src.len() && src.ends_with(b"\r") {
                 return Ok(None);
             }
-            self.scanned = 0;
+            self.scan = Scan::default();
             let block = src.split_to(end);
             if let Some(event) = event_in(&block)? {
                 return Ok(Some(SseBlock {
@@ -146,22 +146,39 @@ fn within_cap(len: usize) -> Result<(), SseError> {
     Ok(())
 }
 
-/// End offset of the first complete block. `scanned` is the offset of the first line not yet
-/// known to be non-blank, so each call scans only bytes that arrived since the previous one.
-fn block_end(bytes: &[u8], scanned: &mut usize) -> Option<usize> {
+/// How far a codec has already looked into its buffer, so each decode call examines only the
+/// bytes that arrived since the previous one.
+#[derive(Clone, Copy, Debug, Default)]
+struct Scan {
+    /// Offset where the line being examined began.
+    line_start: usize,
+    /// Offset up to which that line's bytes were examined for a terminator.
+    examined: usize,
+}
+
+/// End offset of the first complete block.
+fn block_end(bytes: &[u8], scan: &mut Scan) -> Option<usize> {
     loop {
-        let rest = bytes.get(*scanned..)?;
-        let end = rest.iter().position(|byte| matches!(byte, b'\n' | b'\r'))?;
-        let (line, terminated) = rest.split_at_checked(end)?;
-        let consumed = end + terminator_len(terminated);
-        if line.is_empty() {
-            return Some(*scanned + consumed);
+        let rest = bytes.get(scan.examined..)?;
+        let end = scan.examined
+            + rest
+                .iter()
+                .position(|byte| matches!(byte, b'\n' | b'\r'))
+                .or_else(|| {
+                    scan.examined = bytes.len();
+                    None
+                })?;
+        let terminated = bytes.get(end..)?;
+        if end == scan.line_start {
+            return Some(end + terminator_len(terminated));
         }
         if terminated == b"\r" {
             // A trailing CR may be the first half of a CRLF that has not fully arrived.
+            scan.examined = end;
             return None;
         }
-        *scanned += consumed;
+        scan.line_start = end + terminator_len(terminated);
+        scan.examined = scan.line_start;
     }
 }
 

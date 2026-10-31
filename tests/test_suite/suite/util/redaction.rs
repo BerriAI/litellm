@@ -72,23 +72,82 @@ fn sensitive_keys_are_redacted_whatever_the_value_holds(#[case] value: &str) {
     for key in [
         "api_key",
         "db_password",
-        "Authorization_Token",
         "aws_secret_access_key",
+        "x-api-key",
     ] {
-        let redacted = r.try_redact_structured(Some(key), value).unwrap();
-        if key == "Authorization_Token" {
-            assert_eq!(redacted, value, "only listed key names are sensitive");
-        } else {
-            assert_eq!(redacted, REDACTED, "key {key}");
-        }
+        assert_eq!(
+            r.try_redact_structured(Some(key), value).unwrap(),
+            REDACTED,
+            "key {key}"
+        );
     }
 }
 
-#[test]
-fn a_non_sensitive_key_keeps_its_value() {
+#[rstest::rstest]
+#[case::authorization("authorization")]
+#[case::authorization_cased("Authorization")]
+#[case::proxy_authorization("proxy-authorization")]
+#[case::proxy_authorization_underscore("Proxy_Authorization")]
+#[case::api_dash("api-key")]
+#[case::api_underscore("API_KEY")]
+#[case::apikey("apikey")]
+#[case::x_api_key("X-API-Key")]
+#[case::cookie("cookie")]
+#[case::set_cookie("Set-Cookie")]
+#[case::set_cookie_underscore("set_cookie")]
+#[case::password("password")]
+#[case::passwd("passwd")]
+#[case::secret("secret")]
+#[case::client_secret("client_secret")]
+#[case::client_secret_dash("Client-Secret")]
+#[case::access_token("access_token")]
+#[case::refresh_token("refresh-token")]
+#[case::id_token("id_token")]
+#[case::private_key("private_key")]
+#[case::token("token")]
+#[case::credentials("credentials")]
+#[case::suffix_secret("app_secret")]
+#[case::suffix_password("db-password")]
+#[case::suffix_token("github_token")]
+#[case::suffix_api_key("openai_api_key")]
+#[case::contains_api_key("github_api_key_value")]
+#[case::contains_secret("secret_value_blob")]
+#[case::contains_password("password_hash_input")]
+#[case::contains_passwd("passwd_file_body")]
+#[case::contains_credential("gcp_credential_json")]
+#[case::contains_bearer("bearer_header")]
+#[case::contains_access_token("access_token_value")]
+#[case::contains_auth_token("x_auth_token_raw")]
+#[case::suffix_key("cache_key")]
+#[case::master_key("master_key")]
+#[case::connection_string("connection_string")]
+#[case::composite_connection_string("db_connection_string")]
+#[case::database_url("database_url")]
+#[case::dsn("dsn")]
+#[case::webhook_url("slack_webhook_url")]
+fn sensitive_key_names_are_redacted(#[case] key: &str) {
     let r = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).unwrap();
     assert_eq!(
-        r.try_redact_structured(Some("max_tokens"), "it's\n\"fine\"")
+        r.try_redact_structured(Some(key), "plain-value").unwrap(),
+        REDACTED
+    );
+}
+
+#[rstest::rstest]
+#[case::max_tokens("max_tokens")]
+#[case::prompt_tokens("prompt_tokens")]
+#[case::completion_tokens("completion_tokens")]
+#[case::total_tokens("total_tokens")]
+#[case::max_completion_tokens("max_completion_tokens")]
+#[case::cached_tokens("cached_tokens")]
+#[case::reasoning_tokens("reasoning_tokens")]
+#[case::other_plural("input-tokens")]
+#[case::plural_with_credential_word("access_tokens")]
+#[case::message("message")]
+fn count_and_plain_fields_keep_their_value(#[case] key: &str) {
+    let r = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).unwrap();
+    assert_eq!(
+        r.try_redact_structured(Some(key), "it's\n\"fine\"")
             .unwrap(),
         "it's\n\"fine\""
     );
