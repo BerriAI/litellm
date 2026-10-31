@@ -1,0 +1,23 @@
+# SPEC §5.1: reqwest may only be built in infra-http; only compile-time-checked sqlx macros are allowed.
+# allow-invalid = true because the P0 dependency graph contains neither reqwest nor sqlx.
+disallowed-methods = [
+    { path = "reqwest::Client::new", reason = "build clients only in infra-http", allow-invalid = true },
+    { path = "reqwest::Client::builder", reason = "build clients only in infra-http", allow-invalid = true },
+    { path = "reqwest::ClientBuilder::danger_accept_invalid_certs", reason = "TLS verification must stay on", allow-invalid = true },
+    { path = "reqwest::ClientBuilder::tls_danger_accept_invalid_certs", reason = "TLS verification must stay on", allow-invalid = true },
+    { path = "reqwest::ClientBuilder::tls_danger_accept_invalid_hostnames", reason = "TLS verification must stay on", allow-invalid = true },
+    { path = "reqwest::ClientBuilder::identity", reason = "build clients only in infra-http", allow-invalid = true },
+    { path = "reqwest::ClientBuilder::use_preconfigured_tls", reason = "build clients only in infra-http", allow-invalid = true },
+    { path = "reqwest::ClientBuilder::tls_backend_preconfigured", reason = "build clients only in infra-http", allow-invalid = true },
+    { path = "sqlx::query", reason = "use sqlx::query! (compile-time checked)", allow-invalid = true },
+    { path = "sqlx::query_as", reason = "use sqlx::query_as! (compile-time checked)", allow-invalid = true },
+    { path = "sqlx::query_scalar", reason = "use sqlx::query_scalar! (compile-time checked)", allow-invalid = true },
+    { path = "sqlx::query_with", reason = "use sqlx::query! (compile-time checked)", allow-invalid = true },
+    { path = "sqlx::query_as_with", reason = "use sqlx::query_as! (compile-time checked)", allow-invalid = true },
+    { path = "sqlx::query_scalar_with", reason = "use sqlx::query_scalar! (compile-time checked)", allow-invalid = true },
+    { path = "sqlx::raw_sql", reason = "dynamic SQL is forbidden", allow-invalid = true },
+]
+disallowed-types = [
+    { path = "reqwest::Client", reason = "build clients only in infra-http", allow-invalid = true },
+    { path = "reqwest::ClientBuilder", reason = "build clients only in infra-http", allow-invalid = true },
+]
