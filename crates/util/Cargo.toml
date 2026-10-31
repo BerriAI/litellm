@@ -11,3 +11,7 @@ workspace = true
 
 [dependencies]
 thiserror.workspace = true
+serde.workspace = true
+subtle.workspace = true
+veil.workspace = true
+fancy-regex.workspace = true

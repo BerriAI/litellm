@@ -3,3 +3,5 @@
 //! Business-agnostic utilities shared across the workspace.
 
 pub mod error;
+pub mod redaction;
+pub mod secret;
