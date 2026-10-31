@@ -1,0 +1,65 @@
+[workspace]
+resolver = "3"
+members = ["crates/util", "crates/domain", "xtask", "tests/test_suite"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+litellm-util = { path = "crates/util" }
+litellm-domain = { path = "crates/domain" }
+xtask = { path = "xtask" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+thiserror = "2.0"
+rust_decimal = { version = "1.41", features = ["serde"] }
+jiff = { version = "0.2.37", default-features = false, features = ["std", "serde", "tzdb-bundle-always"] }
+ulid = { version = "1", features = ["serde"] }
+subtle = "2.6"
+veil = "0.3.0"
+fancy-regex = "0.19.2"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tokio-util = { version = "0.7", features = ["codec", "io"] }
+aws-smithy-eventstream = "=0.61.4"
+aws-smithy-types = "1.6.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+toml = "0.8"
+rstest = "0.26.1"
+proptest = "1.7.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+let_underscore_must_use = "deny"
+let_underscore_future = "deny"
+dbg_macro = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+incremental = false
+strip = "symbols"
+
+[profile.release-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+incremental = true
+debug-assertions = false
+overflow-checks = false
