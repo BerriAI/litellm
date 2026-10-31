@@ -74,6 +74,7 @@ fn resource_ref_kind_maps_every_variant() {
     ];
     for (r, k) in cases {
         assert_eq!(r.kind(), k);
+        assert_eq!(r.to_string(), format!("{} {}", k.as_str(), u(1)));
     }
 }
 

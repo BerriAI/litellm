@@ -241,7 +241,7 @@ impl OffPeakRates {
     }
 
     /// The exact off-peak rate of `meter`; no fallback to another meter.
-    pub fn rate(&self, meter: &Meter) -> Option<UnitPrice> {
+    pub(crate) fn rate(&self, meter: &Meter) -> Option<UnitPrice> {
         OffPeakSlot::of(meter).and_then(|slot| self.slot(slot))
     }
 
@@ -399,11 +399,6 @@ impl Prices {
         self.rates.keys().any(|price| priced(&price.meter))
     }
 
-    /// The online rate for `meter`; see `rate_on_channel` for the lookup order.
-    pub fn rate(&self, meter: &Meter, tier: RateTier, band: Band) -> Option<UnitPrice> {
-        self.rate_on_channel(meter, Channel::Online, tier, band, None)
-    }
-
     /// The rate for `meter` on exactly `channel`, tried at `(tier, band)`, `(standard, band)`,
     /// `(tier, base)` and `(standard, base)` in that order, then for the meter's fallback
     /// (`Meter::fallback`) on the same channel. A cache read the row never prices bills half the
@@ -450,24 +445,14 @@ impl Prices {
             })
     }
 
-    /// The rate for `meter` on `channel`, or on the online channel when that channel has no price
-    /// (spec §8.18.6.4). `served` is the channel whose price was used: a caller records
-    /// `price_tier_fallback` when `served != channel`. A meter fallback on the same channel
-    /// (batch cache read -> batch input) is not a tier fallback and keeps `served == channel`.
-    pub fn rate_for_channel(
-        &self,
-        meter: &Meter,
-        channel: Channel,
-        tier: RateTier,
-        band: Band,
-    ) -> Option<ChannelRate> {
-        self.channel_rate(meter, channel, tier, band, None)
-    }
-
-    /// The rate a call made at `at` is billed: `rate_for_channel`, except that while `at` is
-    /// off-peak the off-peak rates replace the online rates (spec §8.8 `off_peak_pricing`).
-    /// A batch or decisions price is never replaced; a call that falls back to the online
-    /// channel gets the off-peak online rate.
+    /// The single rate lookup: the rate a call made at `at` is billed for `meter` on `channel`,
+    /// or on the online channel when that channel has no price (spec §8.18.6.4). `served` is
+    /// the channel whose price was used: a caller records `price_tier_fallback` when
+    /// `served != channel`. A meter fallback on the same channel (batch cache read -> batch
+    /// input) is not a tier fallback and keeps `served == channel`. While `at` is off-peak the
+    /// off-peak rates replace the online rates (spec §8.8 `off_peak_pricing`); a batch or
+    /// decisions price is never replaced, and a call that falls back to the online channel
+    /// gets the off-peak online rate. See `rate_on_channel` for the tier and band order.
     pub fn billed_rate(
         &self,
         meter: &Meter,
@@ -476,13 +461,11 @@ impl Prices {
         band: Band,
         at: jiff::Timestamp,
     ) -> Option<ChannelRate> {
-        self.channel_rate(meter, channel, tier, band, self.active_off_peak(at))
-    }
-
-    /// The off-peak rate of `meter` when `at` is inside the off-peak schedule and the entry
-    /// prices that meter off-peak; `None` means bill at the regular rate.
-    pub fn off_peak_rate(&self, meter: &Meter, at: jiff::Timestamp) -> Option<UnitPrice> {
-        self.active_off_peak(at)?.rate(meter)
+        let off_peak = self.active_off_peak(at);
+        [channel, Channel::Online].into_iter().find_map(|served| {
+            self.rate_on_channel(meter, served, tier, band, off_peak)
+                .map(|price| ChannelRate { price, served })
+        })
     }
 
     fn active_off_peak(&self, at: jiff::Timestamp) -> Option<&OffPeakRates> {
@@ -490,20 +473,6 @@ impl Prices {
             .as_ref()
             .filter(|off_peak| off_peak.schedule.contains(at))
             .map(|off_peak| &off_peak.rates)
-    }
-
-    fn channel_rate(
-        &self,
-        meter: &Meter,
-        channel: Channel,
-        tier: RateTier,
-        band: Band,
-        off_peak: Option<&OffPeakRates>,
-    ) -> Option<ChannelRate> {
-        [channel, Channel::Online].into_iter().find_map(|served| {
-            self.rate_on_channel(meter, served, tier, band, off_peak)
-                .map(|price| ChannelRate { price, served })
-        })
     }
 
     fn borrowed_rate(&self, meter: &Meter, input_rate: UnitPrice) -> Option<UnitPrice> {

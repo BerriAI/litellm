@@ -1,11 +1,12 @@
 use std::num::NonZeroU64;
 use std::sync::OnceLock;
 
+use jiff::civil::Weekday;
 use litellm_domain::cost::key::{PriceKey, TierSuffix};
 use litellm_domain::cost::lower::{LoweredEntry, PriceError, lower_entry, parse_price};
 use litellm_domain::cost::meter::*;
 use litellm_domain::cost::price::*;
-use litellm_domain::cost::schedule::{UtcWindow, Weekday};
+use litellm_domain::cost::schedule::{UtcWindow, parse_weekday, weekday_from_iso};
 use litellm_domain::money::UnitPrice;
 use litellm_domain::usage::{
     GuardrailUnitName, ImageSize, SearchTier, ServiceTier, StorageKind, VideoResolution,
@@ -38,8 +39,15 @@ fn dec(text: &str) -> Decimal {
     Decimal::from_str_exact(text).unwrap()
 }
 
+/// The on-peak online rate through `Prices::billed_rate`; Monday 02:00 UTC is outside every
+/// catalog off-peak window.
 fn rate_of(p: &Prices, meter: Meter, tier: RateTier, band: Band) -> Option<String> {
-    p.rate(&meter, tier, band).map(|r| r.per_unit().to_string())
+    let on_peak: jiff::Timestamp = "2026-11-02T02:00:00Z".parse().unwrap();
+    p.billed_rate(&meter, Channel::Online, tier, band, on_peak)
+        .map(|found| {
+            assert_eq!(found.served, Channel::Online);
+            found.price.per_unit().to_string()
+        })
 }
 
 const TEXT_IN: Meter = Meter::Input(InputUnit::Token(TokenKind::Text));
@@ -569,9 +577,16 @@ fn schedule_text_parsers() {
         (7, Weekday::Sunday),
     ];
     for (number, day) in days {
-        assert_eq!(Weekday::from_iso(number), Some(day));
+        assert_eq!(weekday_from_iso(number), Some(day));
     }
-    assert_eq!((Weekday::from_iso(0), Weekday::from_iso(8)), (None, None));
+    assert_eq!(
+        (
+            weekday_from_iso(0),
+            weekday_from_iso(8),
+            weekday_from_iso(300)
+        ),
+        (None, None, None)
+    );
     let names = [
         ("mon", Weekday::Monday),
         ("Monday", Weekday::Monday),
@@ -592,12 +607,9 @@ fn schedule_text_parsers() {
         ("sunday", Weekday::Sunday),
     ];
     for (name, day) in names {
-        assert_eq!(Weekday::parse(name), Some(day), "{name}");
+        assert_eq!(parse_weekday(name), Some(day), "{name}");
     }
-    assert_eq!(
-        (Weekday::parse("someday"), Weekday::parse("")),
-        (None, None)
-    );
+    assert_eq!((parse_weekday("someday"), parse_weekday("")), (None, None));
 }
 
 // ---------------------------------------------------------------- lowering real entries

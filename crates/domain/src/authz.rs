@@ -197,8 +197,7 @@ fn grant_allows(grant: &RoleGrant, me: Option<UserId>, action: &Action, target: 
         }
         (Role::Member, RoleScope::Team(t)) => {
             target.team == Some(t)
-                && me.is_some()
-                && target.owner_user == me
+                && matches!((me, target.owner_user), (Some(a), Some(b)) if a == b)
                 && member_allows(action)
         }
         (Role::Viewer, RoleScope::Team(t)) => target.team == Some(t) && viewer_allows(action),

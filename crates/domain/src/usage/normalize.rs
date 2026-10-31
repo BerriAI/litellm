@@ -240,10 +240,8 @@ impl GeminiUsageMetadata {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BedrockConverseUsage {
-    #[serde(default)]
-    input_tokens: u64,
-    #[serde(default)]
-    output_tokens: u64,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
     #[serde(default)]
     cache_read_input_tokens: u64,
     #[serde(default)]
@@ -252,14 +250,16 @@ pub struct BedrockConverseUsage {
 
 impl BedrockConverseUsage {
     pub fn normalize(&self, ttl: CacheWriteTtl) -> Result<Usage, UsageError> {
+        let input = required(self.input_tokens, "inputTokens")?;
+        let output = required(self.output_tokens, "outputTokens")?;
         Ok(upstream(|u| {
-            u.input_uncached = self.input_tokens;
+            u.input_uncached = input;
             u.cache_read = self.cache_read_input_tokens;
             match ttl {
                 CacheWriteTtl::FiveMinutes => u.cache_write_5m = self.cache_write_input_tokens,
                 CacheWriteTtl::OneHour => u.cache_write_1h = self.cache_write_input_tokens,
             }
-            u.output_text = self.output_tokens;
+            u.output_text = output;
         }))
     }
 }

@@ -203,15 +203,6 @@ fn service_meter(unit: &ServiceUnit) -> Meter {
     }
 }
 
-/// The non-zero meters of `usage` with their quantities, in table order; cache reads are
-/// implicit (`apply` makes them explicit for a `cachedContent` request).
-pub fn meters_for(usage: &Usage) -> Vec<(Meter, Quantity)> {
-    metered(usage, CacheReadMode::Implicit)
-        .into_iter()
-        .map(|(meter, quantity, _)| (meter, quantity))
-        .collect()
-}
-
 /// Whether the entry prices `meter` in quantity bands selected by a request fact usage does
 /// not carry (search `max_results`, video embedding interval); billing the base band would
 /// under-bill, so such a meter is unpriced.

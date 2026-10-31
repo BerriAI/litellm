@@ -148,6 +148,63 @@ fn policy_defaults_and_duplicate_rejection() {
     );
 }
 
+fn policy_err(value: serde_json::Value) -> String {
+    serde_json::from_value::<LimitPolicy>(value.clone())
+        .expect_err("must be rejected")
+        .to_string()
+        + " | "
+        + &serde_json::from_str::<LimitPolicy>(&value.to_string())
+            .expect_err("must be rejected")
+            .to_string()
+}
+
+#[test]
+fn misspelled_policy_fields_are_rejected() {
+    let typo_budget = serde_json::json!({
+        "budget": {"hard_limt": "10", "soft_limit": null, "period": "month"}
+    });
+    assert!(policy_err(typo_budget).contains("hard_limt"));
+    let typo_rate = serde_json::json!({ "rate": {"rpms": 60} });
+    assert!(policy_err(typo_rate).contains("rpms"));
+    let typo_policy = serde_json::json!({ "budgets": null });
+    assert!(policy_err(typo_policy).contains("budgets"));
+    let b = serde_json::to_value(budget(Some("1"), None)).unwrap();
+    let mut typo_resource = b.clone();
+    typo_resource["hardlimit"] = serde_json::json!("1");
+    let resource = serde_json::json!({ "resource_budgets": [[mg(1), typo_resource]] });
+    assert!(policy_err(resource).contains("hardlimit"));
+}
+
+#[test]
+fn invalid_policies_cannot_be_deserialized() {
+    let negative = serde_json::json!({
+        "budget": {"hard_limit": "-1", "soft_limit": null, "period": "day"}
+    });
+    assert!(policy_err(negative).contains("hard_limit must not be negative"));
+    let soft_above_hard = serde_json::json!({
+        "budget": {"hard_limit": "10", "soft_limit": "20", "period": "day"}
+    });
+    assert!(policy_err(soft_above_hard).contains("soft_limit must not exceed hard_limit"));
+    let bad_resource = serde_json::json!({
+        "resource_budgets": [[mg(1), {"hard_limit": "5", "soft_limit": "-1", "period": "week"}]]
+    });
+    assert!(policy_err(bad_resource).contains("soft_limit must not be negative"));
+    // a standalone budget validates too
+    assert!(
+        serde_json::from_str::<Budget>(r#"{"hard_limit":"1","soft_limit":"2","period":"total"}"#)
+            .is_err()
+    );
+}
+
+#[test]
+fn valid_policy_round_trips_through_validating_deserialization() {
+    let text = r#"{"budget":{"hard_limit":"10","soft_limit":"10","period":"month"},"rate":{"rpm":1,"tpm":null,"tpm_basis":"input","max_concurrency":null,"tpd":7},"resource_budgets":[]}"#;
+    let p: LimitPolicy = serde_json::from_str(text).unwrap();
+    assert_eq!(p.validate(), Ok(()));
+    assert_eq!(p.budget, Some(budget(Some("10"), Some("10"))));
+    assert_eq!(serde_json::to_string(&p).unwrap(), text);
+}
+
 #[rstest::rstest]
 #[case(BudgetPeriod::Month, "2026-10-31T23:59:59Z", "2026-10-01", "2026-10")]
 #[case(BudgetPeriod::Month, "2026-11-01T00:00:00Z", "2026-11-01", "2026-11")]
@@ -265,16 +322,59 @@ fn thresholds_scale_with_adjustments_and_skip_disabled_budgets() {
 
 #[test]
 fn scope_serde_is_snake_case() {
-    let s = LimitScope {
-        kind: ScopeKind::EndUser,
-        id: "u1".into(),
-    };
+    let s = LimitScope::owner(ScopeKind::EndUser, "u1");
     assert_eq!(
         serde_json::to_string(&s).unwrap(),
         r#"{"kind":"end_user","id":"u1"}"#
     );
     let back: LimitScope = serde_json::from_str(r#"{"kind":"shadow_eval_job","id":"j"}"#).unwrap();
     assert_eq!(back.kind, ScopeKind::ShadowEvalJob);
+    assert_eq!(back.resource, None);
+}
+
+#[test]
+fn resource_scope_names_the_owner_and_the_resource() {
+    let s = LimitScope::owner(ScopeKind::Team, "t1").with_resource(mg(1));
+    assert_eq!(s.kind, ScopeKind::Team);
+    assert_eq!(s.id, "t1");
+    assert_eq!(s.resource, Some(mg(1)));
+    let json = serde_json::to_value(&s).unwrap();
+    assert_eq!(json["resource"], serde_json::to_value(mg(1)).unwrap());
+    assert_eq!(serde_json::from_value::<LimitScope>(json).unwrap(), s);
+    assert!(
+        serde_json::from_str::<LimitScope>(r#"{"kind":"team","id":"t","resuorce":null}"#).is_err()
+    );
+}
+
+#[rstest::rstest]
+#[case(ScopeKind::Key, "key")]
+#[case(ScopeKind::Project, "project")]
+#[case(ScopeKind::Team, "team")]
+#[case(ScopeKind::Membership, "membership")]
+#[case(ScopeKind::Org, "org")]
+#[case(ScopeKind::EndUser, "end_user")]
+#[case(ScopeKind::Tag, "tag")]
+#[case(ScopeKind::ModelGroup, "model_group")]
+#[case(ScopeKind::AgentSession, "agent_session")]
+#[case(ScopeKind::McpServer, "mcp_server")]
+#[case(ScopeKind::ShadowEvalJob, "shadow_eval_job")]
+fn scope_kind_display_matches_its_serde_name(#[case] kind: ScopeKind, #[case] name: &str) {
+    assert_eq!(kind.to_string(), name);
+    assert_eq!(serde_json::to_value(kind).unwrap(), name);
+}
+
+#[test]
+fn scope_display_never_uses_debug_formatting() {
+    let owner = LimitScope::owner(ScopeKind::Team, "t1");
+    assert_eq!(owner.to_string(), "team t1");
+    let resource = owner.with_resource(mg(1));
+    assert_eq!(
+        resource.to_string(),
+        format!(
+            "team t1 on model_group {}",
+            ModelGroupId::new(Ulid::from_parts(1_793_491_200_000, 1))
+        )
+    );
 }
 
 #[test]
