@@ -1,0 +1,16 @@
+{
+  "_source": "tests/integration/cost_calculation/cases/gemini.py:189-196",
+  "usage": {
+    "promptTokenCount": 12928,
+    "candidatesTokenCount": 380,
+    "totalTokenCount": 13308,
+    "cachedContentTokenCount": 12288,
+    "promptTokensDetails": [
+      {
+        "modality": "TEXT",
+        "tokenCount": 12928
+      }
+    ],
+    "serviceTier": "standard"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "_source": "tests/integration/cost_calculation/cases/openai.py:2439-2444",
+  "usage": {
+    "prompt_tokens": 1240,
+    "completion_tokens": 4040,
+    "total_tokens": 5280,
+    "completion_tokens_details": {
+      "reasoning_tokens": 3480
+    }
+  }
+}

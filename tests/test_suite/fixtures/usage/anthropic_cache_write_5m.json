@@ -1,0 +1,12 @@
+{
+  "_source": "tests/integration/cost_calculation/cases/anthropic.py:160-165",
+  "usage": {
+    "input_tokens": 512,
+    "output_tokens": 350,
+    "cache_creation_input_tokens": 9216,
+    "cache_creation": {
+      "ephemeral_5m_input_tokens": 9216,
+      "ephemeral_1h_input_tokens": 0
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "_source": "tests/integration/cost_calculation/cases/openai.py:389-394",
+  "usage": {
+    "input_tokens": 12928,
+    "output_tokens": 380,
+    "total_tokens": 13308,
+    "input_tokens_details": {
+      "cached_tokens": 12288
+    }
+  }
+}
