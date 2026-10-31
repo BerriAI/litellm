@@ -95,6 +95,12 @@ pub enum Feature {
     DbuTokenIn,
     /// `output_dbu_cost_per_token` (Databricks).
     DbuTokenOut,
+    /// `training_cost_per_token`: no catalog field, priced only by an override (spec §6.4).
+    TrainingToken,
+    /// Sandbox `price_per_second`: priced only by an override (spec §6.4, §8.23.6).
+    SandboxSecond,
+    /// Sandbox `price_per_session`: priced only by an override (spec §6.4, §8.23.6).
+    SandboxSession,
 }
 
 impl Meter {
@@ -121,7 +127,11 @@ impl Meter {
     /// cache write borrows the input price and a long-TTL cache write the default write price
     /// (REF `meter.rs`); a reasoning token bills at the output price (spec §6.4); a video
     /// second of a given resolution falls to the resolution-free price (design decision,
-    /// Task 16 fix round 1). No other meter has a stand-in.
+    /// Task 16 fix round 1). An explicit cache read bills the regular cache-read price
+    /// (Python `utils.py` `effective_cache_read_cost`); an image of a given size the flat image
+    /// price (Python `fal_ai/cost_calculator.py` `_passthrough_cost_per_image`); an annotation
+    /// page the OCR page price (spec §6.4); an audio second `input_cost_per_second`, the other
+    /// catalog spelling of `AudioInSeconds` (spec §6.4). No other meter has a stand-in.
     pub fn fallback(&self) -> Option<Meter> {
         match self {
             Meter::CacheRead {
@@ -145,6 +155,18 @@ impl Meter {
             Meter::Output(OutputUnit::VideoSecond(Some(_))) => {
                 Some(Meter::Output(OutputUnit::VideoSecond(None)))
             }
+            Meter::CacheRead {
+                kind: TokenKind::Text,
+                mode: CacheReadMode::Explicit,
+            } => Some(Meter::CacheRead {
+                kind: TokenKind::Text,
+                mode: CacheReadMode::Implicit,
+            }),
+            Meter::Output(OutputUnit::Image(Some(_))) => {
+                Some(Meter::Output(OutputUnit::Image(None)))
+            }
+            Meter::Feature(Feature::AnnotationPage) => Some(Meter::Feature(Feature::OcrPage)),
+            Meter::Input(InputUnit::AudioSecond) => Some(Meter::Input(InputUnit::Second)),
             _ => None,
         }
     }

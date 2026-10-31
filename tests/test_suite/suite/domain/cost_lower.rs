@@ -666,7 +666,7 @@ fn search_context_and_free_requests() {
         out.prices.free_requests(),
         Some(&FreeRequests {
             count: 1500,
-            period: "day".into(),
+            period: FreePeriod::Day,
             shared_group: Some("gemini-2-flash".into())
         })
     );
@@ -1181,6 +1181,8 @@ fn bad_blocks_fail_the_entry() {
         json!({"count": 1}),
         json!({"count": -1, "period": "day"}),
         json!({"count": 1, "period": "day", "typo": 1}),
+        json!({"count": 1, "period": "week"}),
+        json!({"count": 1, "period": "Day"}),
     ] {
         assert_eq!(
             shape_field(set(haiku, "search_free_requests", bad)),
@@ -1197,7 +1199,7 @@ fn bad_blocks_fail_the_entry() {
         free.prices.free_requests(),
         Some(&FreeRequests {
             count: 5,
-            period: "month".into(),
+            period: FreePeriod::Month,
             shared_group: None
         })
     );
