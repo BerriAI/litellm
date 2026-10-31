@@ -17,11 +17,37 @@ pub enum LimitPolicyError {
 }
 
 /// `hard_limit = 0` means calls are forbidden; `None` means unlimited.
+/// Deserialization rejects unknown fields and runs `validate`, so a stored policy with a
+/// misspelled or invalid budget fails to load instead of silently admitting calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "BudgetShape")]
 pub struct Budget {
     pub hard_limit: Option<Money>,
     pub soft_limit: Option<Money>,
     pub period: BudgetPeriod,
+}
+
+/// The wire shape of `Budget` before validation.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BudgetShape {
+    hard_limit: Option<Money>,
+    soft_limit: Option<Money>,
+    period: BudgetPeriod,
+}
+
+impl TryFrom<BudgetShape> for Budget {
+    type Error = LimitPolicyError;
+
+    fn try_from(shape: BudgetShape) -> Result<Budget, LimitPolicyError> {
+        let budget = Budget {
+            hard_limit: shape.hard_limit,
+            soft_limit: shape.soft_limit,
+            period: shape.period,
+        };
+        budget.validate()?;
+        Ok(budget)
+    }
 }
 
 impl Budget {
@@ -53,6 +79,7 @@ pub enum TpmBasis {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RateLimits {
     pub rpm: Option<u64>,
     pub tpm: Option<u64>,
@@ -62,7 +89,10 @@ pub struct RateLimits {
     pub tpd: Option<u64>,
 }
 
+/// Every invariant of a policy is a budget invariant, and each `Budget` validates while it
+/// deserializes, so a deserialized policy is always valid.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LimitPolicy {
     #[serde(default)]
     pub budget: Option<Budget>,

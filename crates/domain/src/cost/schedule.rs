@@ -1,5 +1,7 @@
 //! Off-peak schedule data and window evaluation (spec §8.8 `off_peak_pricing`).
 
+use jiff::civil::Weekday;
+
 /// Off-peak windows; `weekday_timezone` is the zone the window weekdays are read in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schedule {
@@ -22,17 +24,6 @@ pub struct UtcWindow {
     pub end_minute: u16,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Weekday {
-    Monday,
-    Tuesday,
-    Wednesday,
-    Thursday,
-    Friday,
-    Saturday,
-    Sunday,
-}
-
 impl Schedule {
     /// Whether `at` is off-peak. Hours are read in UTC, weekdays on the `weekday_timezone`
     /// calendar (UTC when unset); a window without weekdays applies every day
@@ -44,7 +35,7 @@ impl Schedule {
             .weekday_timezone
             .clone()
             .unwrap_or(jiff::tz::TimeZone::UTC);
-        let day = Weekday::of(at.to_zoned(zone).weekday());
+        let day = at.to_zoned(zone).weekday();
         self.windows.iter().any(|window| {
             window
                 .weekdays
@@ -87,44 +78,23 @@ fn minute_of_day(clock: &str) -> Option<u16> {
     Some(hour * 60 + minute)
 }
 
-impl Weekday {
-    pub fn of(day: jiff::civil::Weekday) -> Weekday {
-        match day {
-            jiff::civil::Weekday::Monday => Weekday::Monday,
-            jiff::civil::Weekday::Tuesday => Weekday::Tuesday,
-            jiff::civil::Weekday::Wednesday => Weekday::Wednesday,
-            jiff::civil::Weekday::Thursday => Weekday::Thursday,
-            jiff::civil::Weekday::Friday => Weekday::Friday,
-            jiff::civil::Weekday::Saturday => Weekday::Saturday,
-            jiff::civil::Weekday::Sunday => Weekday::Sunday,
-        }
-    }
+/// ISO weekday number, Monday = 1.
+pub fn weekday_from_iso(number: u64) -> Option<Weekday> {
+    i8::try_from(number)
+        .ok()
+        .and_then(|offset| Weekday::from_monday_one_offset(offset).ok())
+}
 
-    /// ISO weekday number, Monday = 1.
-    pub fn from_iso(number: u64) -> Option<Weekday> {
-        match number {
-            1 => Some(Weekday::Monday),
-            2 => Some(Weekday::Tuesday),
-            3 => Some(Weekday::Wednesday),
-            4 => Some(Weekday::Thursday),
-            5 => Some(Weekday::Friday),
-            6 => Some(Weekday::Saturday),
-            7 => Some(Weekday::Sunday),
-            _ => None,
-        }
-    }
-
-    /// English day name or abbreviation, as Python's catalog reader accepts.
-    pub fn parse(name: &str) -> Option<Weekday> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "mon" | "monday" => Some(Weekday::Monday),
-            "tue" | "tues" | "tuesday" => Some(Weekday::Tuesday),
-            "wed" | "wednesday" => Some(Weekday::Wednesday),
-            "thu" | "thur" | "thurs" | "thursday" => Some(Weekday::Thursday),
-            "fri" | "friday" => Some(Weekday::Friday),
-            "sat" | "saturday" => Some(Weekday::Saturday),
-            "sun" | "sunday" => Some(Weekday::Sunday),
-            _ => None,
-        }
+/// English day name or abbreviation, as Python's catalog reader accepts.
+pub fn parse_weekday(name: &str) -> Option<Weekday> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "mon" | "monday" => Some(Weekday::Monday),
+        "tue" | "tues" | "tuesday" => Some(Weekday::Tuesday),
+        "wed" | "wednesday" => Some(Weekday::Wednesday),
+        "thu" | "thur" | "thurs" | "thursday" => Some(Weekday::Thursday),
+        "fri" | "friday" => Some(Weekday::Friday),
+        "sat" | "saturday" => Some(Weekday::Saturday),
+        "sun" | "sunday" => Some(Weekday::Sunday),
+        _ => None,
     }
 }

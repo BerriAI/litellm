@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
+use jiff::civil::Weekday;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
@@ -18,7 +19,7 @@ use crate::cost::price::{
     Adjustments, Band, BandEdge, Billing, CacheReadFallback, FreePeriod, FreeRequests, OffPeak,
     OffPeakRates, Price, Prices, TextUnit, TierScope, Uplift, WallClock, WebSearchUnit, When,
 };
-use crate::cost::schedule::{Schedule, UtcWindow, Weekday, Window};
+use crate::cost::schedule::{Schedule, UtcWindow, Window, parse_weekday, weekday_from_iso};
 use crate::money::UnitPrice;
 use crate::usage::{GuardrailUnitName, SearchTier};
 
@@ -554,8 +555,8 @@ fn adjustments(entry: &Map<String, Value>) -> Result<Adjustments, PriceError> {
 
 fn weekday(field: &str, value: &Value) -> Result<Weekday, PriceError> {
     match value {
-        Value::Number(number) => number.as_u64().and_then(Weekday::from_iso),
-        Value::String(name) => Weekday::parse(name),
+        Value::Number(number) => number.as_u64().and_then(weekday_from_iso),
+        Value::String(name) => parse_weekday(name),
         _ => None,
     }
     .ok_or_else(|| shape(field))

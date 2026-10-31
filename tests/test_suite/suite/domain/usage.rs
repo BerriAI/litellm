@@ -560,6 +560,15 @@ fn missing_core_counts_are_errors_not_zero() {
         parse::<CohereBilledUnits>(json!({})).normalize(),
         missing("input_tokens")
     );
+    assert_eq!(
+        parse::<BedrockConverseUsage>(json!({})).normalize(CacheWriteTtl::FiveMinutes),
+        missing("inputTokens")
+    );
+    assert_eq!(
+        parse::<BedrockConverseUsage>(without("bedrock_converse_cache_read.json", "outputTokens"))
+            .normalize(CacheWriteTtl::FiveMinutes),
+        missing("outputTokens")
+    );
 }
 
 #[test]

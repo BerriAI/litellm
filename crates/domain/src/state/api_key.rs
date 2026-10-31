@@ -147,6 +147,9 @@ pub fn transition(
         (S::Rotating, E::GraceElapsed) => Ok(S::Expired),
         (S::Active, E::Block(r)) => Ok(S::Blocked(BlockReasons::single(*r))),
         (S::Blocked(rs), E::Block(r)) => Ok(S::Blocked(rs.with(*r))),
+        // A rotating predecessor is already superseded: a block revokes it outright
+        // so it cannot keep authenticating through the grace period (§6.6).
+        (S::Rotating, E::Block(_)) => Ok(S::Revoked),
         (S::Blocked(rs), E::Unblock(r)) if rs.contains(*r) => {
             Ok(rs.without(*r).map_or(S::Active, S::Blocked))
         }

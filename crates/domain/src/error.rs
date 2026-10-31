@@ -8,9 +8,9 @@ pub enum DomainError {
     Unauthenticated,
     #[error("forbidden")]
     Forbidden,
-    #[error("budget exceeded for {scope:?}")]
+    #[error("budget exceeded for {scope}")]
     BudgetExceeded { scope: LimitScope },
-    #[error("rate limited for {scope:?}, retry after {} s", retry_after.secs)]
+    #[error("rate limited for {scope}, retry after {} s", retry_after.secs)]
     RateLimited {
         scope: LimitScope,
         retry_after: RetryAfter,

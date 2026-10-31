@@ -100,7 +100,8 @@ pub struct BillingStep {
     pub to: BillingOpState,
     pub effect: ReservationEffect,
     /// Basis recorded by a settling step; `None` for non-settling steps and
-    /// for manual `Resolve` (its basis lives in `billing_resolutions`).
+    /// for manual `Resolve`: its basis lives in `billing_resolutions`, which is
+    /// why the operation's basis column is nullable (§8.7.1 write-back).
     pub basis: Option<SettlementBasis>,
 }
 
@@ -212,6 +213,11 @@ pub enum Fencing {
 /// All writes check the lease generation, except `submit_evidence` (checked
 /// against evidence) and writes on `async_pending` (checked against
 /// `async_jobs.poll_generation`); creating an operation has nothing to fence.
+///
+/// This only names the generation; the repository compares the generation the
+/// writer presents against the stored one in the same conditional update and
+/// rejects a stale writer. A manual resolve takes over the lease first (bumping
+/// the lease generation), so a late write from the original holder is fenced.
 pub fn fencing(from: Option<BillingOpState>, event: &BillingEvent) -> Fencing {
     match (from, event) {
         (None, _) => Fencing::None,

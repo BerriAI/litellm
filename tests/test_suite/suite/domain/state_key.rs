@@ -49,6 +49,7 @@ fn api_key_transition_table_is_exhaustive() {
             (S::Active | S::Blocked(_), E::Expire) => Some(S::Expired),
             (S::Rotating, E::GraceElapsed) => Some(S::Expired),
             (S::Active, E::Block(r)) => Some(blocked(&[*r])),
+            (S::Rotating, E::Block(_)) => Some(S::Revoked),
             (S::Blocked(rs), E::Block(r)) => {
                 let mut v: Vec<R> = rs.iter().copied().collect();
                 if !v.contains(r) {

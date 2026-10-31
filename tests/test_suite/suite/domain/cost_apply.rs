@@ -2,11 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::sync::OnceLock;
 
-use litellm_domain::cost::apply::{
-    CostBreakdown, CostError, CostLine, PricingContext, apply, meters_for,
-};
+use litellm_domain::cost::apply::{CostBreakdown, CostError, CostLine, PricingContext, apply};
 use litellm_domain::cost::lower::{LoweredEntry, lower_entry};
 use litellm_domain::cost::meter::*;
+use litellm_domain::cost::price::{Adjustments, Billing, Price, Prices, When};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::CatalogVersionId;
 use litellm_domain::money::{Money, MoneyError, Quantity, UnitPrice};
@@ -622,7 +621,7 @@ fn quantity_bands_usage_does_not_carry_are_missing_not_base_priced() {
 }
 
 #[test]
-fn meters_for_maps_every_usage_field_once() {
+fn apply_maps_every_usage_field_to_one_line_in_table_order() {
     let q = |text: &str| Quantity::new(dec(text)).unwrap();
     let usage = Usage {
         input_uncached: 1,
@@ -806,10 +805,30 @@ fn meters_for_maps_every_usage_field_once() {
         (Meter::Feature(Feature::DbuTokenIn), q("44")),
         (Meter::Feature(Feature::DbuTokenOut), q("45")),
     ];
-    assert_eq!(meters_for(&usage), expected);
-    assert_eq!(meters_for(&Usage::default()), vec![]);
+    // every meter priced at 1 per unit, so each non-zero field becomes exactly one line
+    let rates: BTreeMap<Price, UnitPrice> = expected
+        .iter()
+        .map(|(meter, _)| {
+            (
+                Price::online(meter.clone(), When::default()),
+                UnitPrice::new(Decimal::ONE).unwrap(),
+            )
+        })
+        .collect();
+    let every = Prices::new(rates, None, Billing::default(), None);
+    let lines = |usage: &Usage| {
+        let breakdown = apply(&every, &Adjustments::default(), usage, &ctx(AT_PEAK)).unwrap();
+        assert!(breakdown.is_complete());
+        breakdown
+            .lines
+            .into_iter()
+            .map(|line| (line.meter, line.quantity))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lines(&usage), expected);
+    assert_eq!(lines(&Usage::default()), vec![]);
     assert_eq!(
-        meters_for(&service(ServiceUnit::OcrPages, "0")),
+        lines(&service(ServiceUnit::OcrPages, "0")),
         vec![(Meter::Input(InputUnit::Request), n(1))]
     );
 }

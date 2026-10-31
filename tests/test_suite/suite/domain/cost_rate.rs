@@ -1,9 +1,10 @@
 use std::sync::OnceLock;
 
+use jiff::civil::Weekday;
 use litellm_domain::cost::lower::{PriceError, lower_entry};
 use litellm_domain::cost::meter::*;
 use litellm_domain::cost::price::*;
-use litellm_domain::cost::schedule::{Schedule, UtcWindow, Weekday, Window};
+use litellm_domain::cost::schedule::{Schedule, UtcWindow, Window};
 use litellm_domain::money::UnitPrice;
 use litellm_domain::usage::VideoResolution;
 use rust_decimal::Decimal;
@@ -59,6 +60,25 @@ const CACHE_WRITE_1H: Meter = Meter::CacheWrite {
 };
 const STD: RateTier = RateTier::Standard;
 
+/// Monday 02:00 UTC: outside the off-peak windows of every row this file reads
+/// (`deepseek_flash_off_peak_windows`, `weekday_timezone_entry_lowers_and_evaluates`).
+const ON_PEAK: &str = "2026-11-02T02:00:00Z";
+const OFF_PEAK: &str = "2026-11-02T05:00:00Z";
+
+/// The on-peak online rate, through the single public lookup `Prices::billed_rate`.
+fn online_rate(p: &Prices, meter: &Meter, tier: RateTier, band: Band) -> Option<UnitPrice> {
+    p.billed_rate(meter, Channel::Online, tier, band, at(ON_PEAK))
+        .map(|found| {
+            assert_eq!(found.served, Channel::Online);
+            found.price
+        })
+}
+
+/// The on-peak standard-tier base-band rate on `channel`.
+fn channel_rate(p: &Prices, meter: &Meter, channel: Channel) -> Option<ChannelRate> {
+    p.billed_rate(meter, channel, STD, Band::Base, at(ON_PEAK))
+}
+
 fn over(tokens: u64) -> Band {
     Band::over_prompt_tokens(tokens)
 }
@@ -106,7 +126,8 @@ fn band_and_rate_match_the_python_reference() {
             let prompt = check[1].as_u64().unwrap();
             let band = prices.band(tier, prompt);
             for (meter, expected) in meters.iter().zip(check[2].as_array().unwrap()) {
-                let rust = per_unit(prices.rate(meter, tier, band)).unwrap_or(Decimal::ZERO);
+                let rust =
+                    per_unit(online_rate(&prices, meter, tier, band)).unwrap_or(Decimal::ZERO);
                 let python = decimal_of(expected.as_number().unwrap());
                 if rust != python {
                     mismatches.push(format!(
@@ -183,7 +204,7 @@ fn band_ignores_other_tiers_and_non_online_channels() {
 #[test]
 fn rate_tries_tier_band_then_standard_band_then_tier_base_then_standard_base() {
     let p = prices("gpt-6-astra");
-    let rate = |meter: &Meter, tier, band| per_unit(p.rate(meter, tier, band));
+    let rate = |meter: &Meter, tier, band| per_unit(online_rate(&p, meter, tier, band));
     let band = over(272_000);
     // (tier, band) exists
     assert_eq!(
@@ -218,17 +239,17 @@ fn rate_tries_tier_band_then_standard_band_then_tier_base_then_standard_base() {
 fn missing_price_without_fallback_stays_none() {
     let p = prices("gpt-6-astra");
     assert_eq!(
-        p.rate(&Meter::Output(OutputUnit::Pixel), STD, Band::Base),
+        online_rate(&p, &Meter::Output(OutputUnit::Pixel), STD, Band::Base),
         None
     );
     assert_eq!(
-        p.rate(&Meter::Feature(Feature::OcrPage), STD, Band::Base),
+        online_rate(&p, &Meter::Feature(Feature::OcrPage), STD, Band::Base),
         None
     );
     // An explicit cache read without its own price bills the regular cache-read price
     // (Python utils.py:1568-1570), so it is not missing.
     assert_eq!(
-        per_unit(p.rate(&EXPLICIT_CACHE_READ, STD, Band::Base)),
+        per_unit(online_rate(&p, &EXPLICIT_CACHE_READ, STD, Band::Base)),
         Some(dec("0.000001"))
     );
 }
@@ -236,11 +257,20 @@ fn missing_price_without_fallback_stays_none() {
 #[test]
 fn cache_prices_fall_back_to_the_input_price() {
     let p = prices("writer.palmyra-vision-7b");
-    let input = per_unit(p.rate(&TEXT_IN, STD, Band::Base));
+    let input = per_unit(online_rate(&p, &TEXT_IN, STD, Band::Base));
     assert!(input.is_some());
-    assert_eq!(per_unit(p.rate(&CACHE_READ, STD, Band::Base)), input);
-    assert_eq!(per_unit(p.rate(&CACHE_WRITE, STD, Band::Base)), input);
-    assert_eq!(per_unit(p.rate(&CACHE_WRITE_1H, STD, Band::Base)), input);
+    assert_eq!(
+        per_unit(online_rate(&p, &CACHE_READ, STD, Band::Base)),
+        input
+    );
+    assert_eq!(
+        per_unit(online_rate(&p, &CACHE_WRITE, STD, Band::Base)),
+        input
+    );
+    assert_eq!(
+        per_unit(online_rate(&p, &CACHE_WRITE_1H, STD, Band::Base)),
+        input
+    );
 }
 
 #[test]
@@ -248,7 +278,7 @@ fn long_cache_write_falls_back_to_the_default_write_price() {
     let p = prices("deepseek-flash");
     // the row prices a default write of 0 and no 1h write
     assert_eq!(
-        per_unit(p.rate(&CACHE_WRITE_1H, STD, Band::Base)),
+        per_unit(online_rate(&p, &CACHE_WRITE_1H, STD, Band::Base)),
         Some(Decimal::ZERO)
     );
 }
@@ -261,12 +291,12 @@ fn fireworks_cache_read_without_a_price_bills_half_the_input_rate() {
         CacheReadFallback::HalfInputRate
     );
     assert_eq!(
-        per_unit(p.rate(&CACHE_READ, STD, Band::Base)),
+        per_unit(online_rate(&p, &CACHE_READ, STD, Band::Base)),
         Some(dec("0.0000001"))
     );
     // cache writes keep the plain input rate
     assert_eq!(
-        per_unit(p.rate(&CACHE_WRITE, STD, Band::Base)),
+        per_unit(online_rate(&p, &CACHE_WRITE, STD, Band::Base)),
         Some(dec("0.0000002"))
     );
 }
@@ -276,15 +306,11 @@ fn fireworks_cache_read_without_a_price_bills_half_the_input_rate() {
 #[test]
 fn channel_rate_prefers_the_channel_price() {
     let p = prices("writer.palmyra-vision-7b");
-    let online = p.rate(&TEXT_IN, STD, Band::Base).unwrap();
-    let batch = p
-        .rate_for_channel(&TEXT_IN, Channel::Batch, STD, Band::Base)
-        .unwrap();
+    let online = online_rate(&p, &TEXT_IN, STD, Band::Base).unwrap();
+    let batch = channel_rate(&p, &TEXT_IN, Channel::Batch).unwrap();
     assert_ne!(batch.price, online);
     assert_eq!(batch.served, Channel::Batch);
-    let served_online = p
-        .rate_for_channel(&TEXT_IN, Channel::Online, STD, Band::Base)
-        .unwrap();
+    let served_online = channel_rate(&p, &TEXT_IN, Channel::Online).unwrap();
     assert_eq!(served_online.price, online);
     assert_eq!(served_online.served, Channel::Online);
 }
@@ -293,19 +319,15 @@ fn channel_rate_prefers_the_channel_price() {
 fn channel_without_a_price_falls_back_to_online_and_says_so() {
     let p = prices("fireworks-ai-4.1b-to-16b");
     for channel in [Channel::Batch, Channel::Decisions] {
-        let found = p
-            .rate_for_channel(&TEXT_IN, channel, STD, Band::Base)
-            .unwrap();
-        assert_eq!(Some(found.price), p.rate(&TEXT_IN, STD, Band::Base));
+        let found = channel_rate(&p, &TEXT_IN, channel).unwrap();
+        assert_eq!(
+            Some(found.price),
+            online_rate(&p, &TEXT_IN, STD, Band::Base)
+        );
         assert_eq!(found.served, Channel::Online);
     }
     assert_eq!(
-        p.rate_for_channel(
-            &Meter::Output(OutputUnit::Pixel),
-            Channel::Batch,
-            STD,
-            Band::Base
-        ),
+        channel_rate(&p, &Meter::Output(OutputUnit::Pixel), Channel::Batch),
         None
     );
 }
@@ -316,17 +338,13 @@ fn channel_cache_fallback_stays_on_the_channel_and_is_not_a_tier_fallback() {
     e.insert("cache_read_input_token_cost".to_owned(), json!(0.00000001));
     let p = lower_entry(&e).unwrap().prices;
     // batch has an input price but no cache-read price: cache read borrows the batch input
-    let batch_input = p
-        .rate_for_channel(&TEXT_IN, Channel::Batch, STD, Band::Base)
-        .unwrap();
-    let cache_read = p
-        .rate_for_channel(&CACHE_READ, Channel::Batch, STD, Band::Base)
-        .unwrap();
+    let batch_input = channel_rate(&p, &TEXT_IN, Channel::Batch).unwrap();
+    let cache_read = channel_rate(&p, &CACHE_READ, Channel::Batch).unwrap();
     assert_eq!(cache_read, batch_input);
     assert_eq!(cache_read.served, Channel::Batch);
     // while online keeps the explicit price
     assert_eq!(
-        per_unit(p.rate(&CACHE_READ, STD, Band::Base)),
+        per_unit(online_rate(&p, &CACHE_READ, STD, Band::Base)),
         Some(dec("0.00000001"))
     );
 }
@@ -340,17 +358,22 @@ fn missing_reasoning_price_bills_at_the_output_price() {
         None
     );
     assert_eq!(
-        per_unit(p.rate(&reasoning, STD, Band::Base)),
-        per_unit(p.rate(&TEXT_OUT, STD, Band::Base))
+        per_unit(online_rate(&p, &reasoning, STD, Band::Base)),
+        per_unit(online_rate(&p, &TEXT_OUT, STD, Band::Base))
     );
     // the output price is resolved at the same tier and band
     assert_eq!(
-        per_unit(p.rate(&reasoning, RateTier::Priority, over(272_000))),
+        per_unit(online_rate(
+            &p,
+            &reasoning,
+            RateTier::Priority,
+            over(272_000)
+        )),
         Some(dec("0.00015"))
     );
     // a row with no output price has no reasoning price either
     assert_eq!(
-        prices("assemblyai/best").rate(&reasoning, STD, Band::Base),
+        online_rate(&prices("assemblyai/best"), &reasoning, STD, Band::Base),
         None
     );
 }
@@ -364,23 +387,28 @@ fn resolution_video_second_falls_back_to_the_resolution_free_price() {
     };
     let sora = prices("openai/sora-2");
     assert_eq!(
-        per_unit(sora.rate(&video(Some("720p")), STD, Band::Base)),
+        per_unit(online_rate(&sora, &video(Some("720p")), STD, Band::Base)),
         Some(dec("0.1"))
     );
     // an exact resolution price wins over the resolution-free one
     let wan = prices("dashscope/wan3.0-video");
     assert_eq!(
-        per_unit(wan.rate(&video(Some("720p")), STD, Band::Base)),
+        per_unit(online_rate(&wan, &video(Some("720p")), STD, Band::Base)),
         Some(dec("0.082513"))
     );
     // a resolution the row does not price falls to the resolution-free price
     assert_eq!(
-        per_unit(wan.rate(&video(Some("4k")), STD, Band::Base)),
+        per_unit(online_rate(&wan, &video(Some("4k")), STD, Band::Base)),
         Some(dec("0.165025"))
     );
     // a row with only audio seconds has no video price at all
     assert_eq!(
-        prices("azure/gpt-4o-mini-tts").rate(&video(Some("720p")), STD, Band::Base),
+        online_rate(
+            &prices("azure/gpt-4o-mini-tts"),
+            &video(Some("720p")),
+            STD,
+            Band::Base
+        ),
         None
     );
 }
@@ -403,32 +431,63 @@ fn deepseek_flash_off_peak_windows(#[case] when: &str, #[case] off_peak: bool) {
 }
 
 #[test]
-fn off_peak_rate_applies_only_inside_the_window_and_to_priced_meters() {
+fn billed_rate_replaces_online_rates_only_inside_the_off_peak_window() {
     let p = prices("deepseek-flash");
-    let inside = at("2026-11-02T05:00:00Z");
-    let outside = at("2026-11-02T02:00:00Z");
+    let reasoning = Meter::Output(OutputUnit::ReasoningToken);
+    let online = |meter: &Meter, when: &str| {
+        p.billed_rate(meter, Channel::Online, STD, Band::Base, at(when))
+            .map(|found| {
+                assert_eq!(found.served, Channel::Online);
+                found.price.per_unit()
+            })
+    };
+    // inside the window the off-peak price replaces the online rate
+    assert_eq!(online(&TEXT_IN, OFF_PEAK), Some(dec("0.00000015")));
+    assert_eq!(online(&TEXT_OUT, OFF_PEAK), Some(dec("0.0000006")));
+    assert_eq!(online(&CACHE_READ, OFF_PEAK), Some(dec("0.000000003")));
+    // outside it the regular rate applies
+    assert_eq!(online(&TEXT_IN, ON_PEAK), Some(dec("0.0000003")));
+    assert_eq!(online(&TEXT_OUT, ON_PEAK), Some(dec("0.0000012")));
+    assert_eq!(online(&CACHE_READ, ON_PEAK), Some(dec("0.000000006")));
+    // a meter without an off-peak price keeps its regular rate inside the window
+    assert_eq!(online(&CACHE_WRITE, OFF_PEAK), Some(Decimal::ZERO));
+    // a meter that borrows another meter's price borrows its off-peak rate
+    assert_eq!(online(&reasoning, OFF_PEAK), Some(dec("0.0000006")));
+    assert_eq!(online(&reasoning, ON_PEAK), Some(dec("0.0000012")));
     assert_eq!(
-        per_unit(p.off_peak_rate(&TEXT_IN, inside)),
-        Some(dec("0.00000015"))
-    );
-    assert_eq!(
-        per_unit(p.off_peak_rate(&TEXT_OUT, inside)),
-        Some(dec("0.0000006"))
-    );
-    assert_eq!(
-        per_unit(p.off_peak_rate(&CACHE_READ, inside)),
+        online(&EXPLICIT_CACHE_READ, OFF_PEAK),
         Some(dec("0.000000003"))
     );
-    assert_eq!(p.off_peak_rate(&TEXT_IN, outside), None);
-    // no off-peak price for this meter, even in the window
-    assert_eq!(p.off_peak_rate(&CACHE_WRITE, inside), None);
-    assert_eq!(
-        p.off_peak_rate(&Meter::Output(OutputUnit::ReasoningToken), inside),
-        None
-    );
-    assert_eq!(p.off_peak_rate(&EXPLICIT_CACHE_READ, inside), None);
-    // a row without an off-peak block never has one
-    assert_eq!(prices("gpt-6-astra").off_peak_rate(&TEXT_IN, inside), None);
+    // a row without an off-peak block bills the same rate at any time
+    let astra = prices("gpt-6-astra");
+    let astra_at =
+        |when: &str| astra.billed_rate(&TEXT_IN, Channel::Online, STD, Band::Base, at(when));
+    assert_eq!(astra_at(OFF_PEAK), astra_at(ON_PEAK));
+    assert!(astra_at(ON_PEAK).is_some());
+}
+
+#[test]
+fn billed_rate_off_peak_never_replaces_a_channel_price() {
+    let p = prices("deepseek-flash");
+    // a channel without a price falls back to the off-peak online rate and says so
+    for channel in [Channel::Batch, Channel::Decisions] {
+        let found = p
+            .billed_rate(&TEXT_IN, channel, STD, Band::Base, at(OFF_PEAK))
+            .unwrap();
+        assert_eq!(found.price.per_unit(), dec("0.00000015"));
+        assert_eq!(found.served, Channel::Online);
+    }
+    // an exact batch price is billed as is, inside the window or not
+    let mut e = entry("deepseek-flash");
+    e.insert("input_cost_per_token_batches".to_owned(), json!(0.0000001));
+    let batched = lower_entry(&e).unwrap().prices;
+    for when in [OFF_PEAK, ON_PEAK] {
+        let found = batched
+            .billed_rate(&TEXT_IN, Channel::Batch, STD, Band::Base, at(when))
+            .unwrap();
+        assert_eq!(found.price.per_unit(), dec("0.0000001"));
+        assert_eq!(found.served, Channel::Batch);
+    }
 }
 
 #[test]
@@ -616,27 +675,27 @@ fn output_seconds_split_audio_from_video_by_mode() {
     };
     let tts = prices("azure/gpt-4o-mini-tts");
     assert_eq!(
-        per_unit(tts.rate(&audio, STD, Band::Base)),
+        per_unit(online_rate(&tts, &audio, STD, Band::Base)),
         Some(dec("0.00025"))
     );
-    assert_eq!(tts.rate(&video(None), STD, Band::Base), None);
+    assert_eq!(online_rate(&tts, &video(None), STD, Band::Base), None);
     let stt = prices("assemblyai/best");
     assert_eq!(
-        per_unit(stt.rate(&audio, STD, Band::Base)),
+        per_unit(online_rate(&stt, &audio, STD, Band::Base)),
         Some(Decimal::ZERO)
     );
     let wan = prices("dashscope/wan3.0-video");
-    assert_eq!(wan.rate(&audio, STD, Band::Base), None);
+    assert_eq!(online_rate(&wan, &audio, STD, Band::Base), None);
     assert_eq!(
-        per_unit(wan.rate(&video(None), STD, Band::Base)),
+        per_unit(online_rate(&wan, &video(None), STD, Band::Base)),
         Some(dec("0.165025"))
     );
     assert_eq!(
-        per_unit(wan.rate(&video(Some("480p")), STD, Band::Base)),
+        per_unit(online_rate(&wan, &video(Some("480p")), STD, Band::Base)),
         Some(dec("0.041256"))
     );
     assert_eq!(
-        per_unit(wan.rate(&video(Some("1080p")), STD, Band::Base)),
+        per_unit(online_rate(&wan, &video(Some("1080p")), STD, Band::Base)),
         Some(dec("0.165025"))
     );
 }
@@ -646,7 +705,7 @@ fn video_per_second_and_resolution_free_output_second_are_one_meter() {
     let video = Meter::Output(OutputUnit::VideoSecond(None));
     let sora = prices("openai/sora-2");
     assert_eq!(
-        per_unit(sora.rate(&video, STD, Band::Base)),
+        per_unit(online_rate(&sora, &video, STD, Band::Base)),
         Some(dec("0.1"))
     );
     let mut same = entry("openai/sora-2");
@@ -689,22 +748,25 @@ fn off_peak_rates_map_every_text_meter_to_its_own_slot() {
     ];
     let mut rates = OffPeakRates::default();
     for (meter, text) in &slots {
-        assert_eq!(rates.rate(meter), None);
         assert!(rates.set(meter, price(text)));
     }
-    for (meter, text) in &slots {
-        assert_eq!(rates.rate(meter), Some(price(text)));
-    }
-    assert_eq!(rates.input, Some(price("0.1")));
-    assert_eq!(rates.reasoning, Some(price("0.6")));
-    // meters without a slot are neither readable nor settable
+    let every_slot = OffPeakRates {
+        input: Some(price("0.1")),
+        output: Some(price("0.2")),
+        cache_read: Some(price("0.3")),
+        explicit_cache_read: Some(price("0.4")),
+        cache_write: Some(price("0.5")),
+        reasoning: Some(price("0.6")),
+    };
+    assert_eq!(rates, every_slot);
+    // meters without a slot are not settable and leave the rates unchanged
     for meter in [
         CACHE_WRITE_1H,
         Meter::Input(InputUnit::Token(TokenKind::Audio)),
     ] {
-        assert_eq!(rates.rate(&meter), None);
         assert!(!rates.set(&meter, price("9")));
     }
+    assert_eq!(rates, every_slot);
 }
 
 #[test]

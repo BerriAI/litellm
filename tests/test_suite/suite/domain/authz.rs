@@ -5,9 +5,10 @@ use litellm_domain::authz::{
     Subject, Target, authorize,
 };
 use litellm_domain::error::DomainError;
-use litellm_domain::ids::{ApiKeyId, OrgId, ProjectId, TeamId, UserId};
+use litellm_domain::ids::{ApiKeyId, ModelGroupId, OrgId, ProjectId, TeamId, UserId};
 use litellm_domain::limits::{LimitScope, ScopeKind};
 use litellm_domain::ratelimit::RetryAfter;
+use litellm_domain::resource::ResourceRef;
 use rstest::rstest;
 use ulid::Ulid;
 
@@ -474,6 +475,17 @@ fn missing(s: KeyScope) -> Decision {
 #[case::claim_self_own(api_key(&[KeyScope::KeyClaimSelf], None, vec![]), Action::ClaimKey, key_target(1), ALLOW)]
 #[case::claim_self_other(api_key(&[KeyScope::KeyClaimSelf], None, vec![]), Action::ClaimKey, key_target(2), Decision::Deny(DenyReason::ClaimNotSelf))]
 #[case::claim_self_no_target_key(api_key(&[KeyScope::KeyClaimSelf], None, vec![]), Action::ClaimKey, global(), Decision::Deny(DenyReason::ClaimNotSelf))]
+// KeyClaimSelf is final for ClaimKey even with AdminWrite and a team grant that could claim
+#[case::claim_self_admin_write_teammate_key(
+    api_key(
+        &[KeyScope::KeyClaimSelf, KeyScope::AdminWrite],
+        Some(user(ME)),
+        vec![grant(Role::TeamAdmin, RoleScope::Team(team(1)))]
+    ),
+    Action::ClaimKey,
+    Target { key: Some(key(2)), ..owned(1, 1, 7) },
+    Decision::Deny(DenyReason::ClaimNotSelf)
+)]
 #[case::claim_self_read(api_key(&[KeyScope::KeyClaimSelf], None, vec![]), Action::Read(R::Teams), in_org(1), missing(KeyScope::AdminRead))]
 #[case::claim_self_write(api_key(&[KeyScope::KeyClaimSelf], None, vec![]), Action::Write(R::Keys), key_target(1), missing(KeyScope::AdminWrite))]
 #[case::claim_self_inference(api_key(&[KeyScope::KeyClaimSelf], None, vec![]), Action::Inference, global(), missing(KeyScope::Inference))]
@@ -497,10 +509,7 @@ fn authorize_table(
 #[test]
 fn rate_limited_error_carries_whole_second_retry_after() {
     let e = DomainError::RateLimited {
-        scope: LimitScope {
-            kind: ScopeKind::Key,
-            id: "01JBX0000000000000000000AA".into(),
-        },
+        scope: LimitScope::owner(ScopeKind::Key, "01JBX0000000000000000000AA"),
         retry_after: RetryAfter::from_millis_ceil(1_001),
     };
     assert!(matches!(
@@ -514,10 +523,7 @@ fn rate_limited_error_carries_whole_second_retry_after() {
 
 #[test]
 fn every_domain_error_variant_has_a_distinct_message() {
-    let scope = LimitScope {
-        kind: ScopeKind::Team,
-        id: "t".into(),
-    };
+    let scope = LimitScope::owner(ScopeKind::Team, "t");
     let all = vec![
         DomainError::Unauthenticated,
         DomainError::Forbidden,
@@ -553,4 +559,32 @@ fn every_domain_error_variant_has_a_distinct_message() {
     assert!(msgs.iter().all(|m| !m.is_empty()));
     assert_eq!(all[0], DomainError::Unauthenticated);
     assert_ne!(all[0], all[1]);
+}
+
+#[test]
+fn scoped_errors_display_the_scope_without_debug_formatting() {
+    let team = LimitScope::owner(ScopeKind::Team, "t");
+    assert_eq!(
+        DomainError::BudgetExceeded {
+            scope: team.clone()
+        }
+        .to_string(),
+        "budget exceeded for team t"
+    );
+    assert_eq!(
+        DomainError::RateLimited {
+            scope: team.clone(),
+            retry_after: RetryAfter { secs: 3 },
+        }
+        .to_string(),
+        "rate limited for team t, retry after 3 s"
+    );
+    let mg = ModelGroupId::new(u(1));
+    let resource = DomainError::BudgetExceeded {
+        scope: team.with_resource(ResourceRef::ModelGroup(mg)),
+    };
+    assert_eq!(
+        resource.to_string(),
+        format!("budget exceeded for team t on model_group {mg}")
+    );
 }
