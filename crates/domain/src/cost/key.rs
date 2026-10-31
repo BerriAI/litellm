@@ -233,7 +233,7 @@ fn output_unit(unit: &str) -> Option<OutputUnit> {
         }
         Some(("second", label)) => {
             return resolution_label(label)
-                .then(|| OutputUnit::Second(Some(VideoResolution::new(label))));
+                .then(|| OutputUnit::VideoSecond(Some(VideoResolution::new(label))));
         }
         _ => {}
     }
@@ -242,8 +242,8 @@ fn output_unit(unit: &str) -> Option<OutputUnit> {
         "character" => Some(OutputUnit::Character),
         "image" => Some(OutputUnit::Image(None)),
         "pixel" => Some(OutputUnit::Pixel),
-        "second" => Some(OutputUnit::Second(None)),
-        "video_per_second" => Some(OutputUnit::VideoSecond),
+        "second" => Some(OutputUnit::AudioSecond),
+        "video_per_second" => Some(OutputUnit::VideoSecond(None)),
         _ => None,
     }
 }

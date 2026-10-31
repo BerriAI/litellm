@@ -174,8 +174,21 @@ fn claude_haiku_4_5_lowers_to_catalog_rates() {
         rate_of(&p, write(CacheTtl::OneHour), std, Band::Base).as_deref(),
         Some("0.000002")
     );
-    // exact lookup only: no price at this tier, no fallback in Task 15
-    assert_eq!(rate_of(&p, TEXT_IN, RateTier::Flex, Band::Base), None);
+    // no flex row: the exact key is absent, `rate` borrows the standard one (Task 16)
+    assert_eq!(
+        p.get(&Price::online(
+            TEXT_IN,
+            When {
+                tier: RateTier::Flex,
+                band: Band::Base
+            }
+        )),
+        None
+    );
+    assert_eq!(
+        rate_of(&p, TEXT_IN, RateTier::Flex, Band::Base).as_deref(),
+        Some("0.000001")
+    );
     let batch = Price {
         meter: TEXT_IN,
         channel: Channel::Batch,
@@ -192,7 +205,7 @@ fn claude_haiku_4_5_lowers_to_catalog_rates() {
 #[test]
 fn keys_parse_to_their_meters() {
     let image = |label| Meter::Output(OutputUnit::Image(Some(ImageSize::new(label))));
-    let second = |label| Meter::Output(OutputUnit::Second(Some(VideoResolution::new(label))));
+    let second = |label| Meter::Output(OutputUnit::VideoSecond(Some(VideoResolution::new(label))));
     let cases: Vec<(&str, Meter)> = vec![
         ("input_cost_per_token", TEXT_IN),
         ("output_cost_per_token", TEXT_OUT),
@@ -247,11 +260,11 @@ fn keys_parse_to_their_meters() {
         ("output_cost_per_pixel", Meter::Output(OutputUnit::Pixel)),
         (
             "output_cost_per_second",
-            Meter::Output(OutputUnit::Second(None)),
+            Meter::Output(OutputUnit::AudioSecond),
         ),
         (
             "output_cost_per_video_per_second",
-            Meter::Output(OutputUnit::VideoSecond),
+            Meter::Output(OutputUnit::VideoSecond(None)),
         ),
         (
             "output_cost_per_image_token",

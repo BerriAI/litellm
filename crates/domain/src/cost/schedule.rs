@@ -1,4 +1,4 @@
-//! Off-peak schedule data (spec §8.8 `off_peak_pricing`); window evaluation is Task 16.
+//! Off-peak schedule data and window evaluation (spec §8.8 `off_peak_pricing`).
 
 /// Off-peak windows; `weekday_timezone` is the zone the window weekdays are read in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +33,40 @@ pub enum Weekday {
     Sunday,
 }
 
+impl Schedule {
+    /// Whether `at` is off-peak. Hours are read in UTC, weekdays on the `weekday_timezone`
+    /// calendar (UTC when unset); a window without weekdays applies every day
+    /// (parity with Python `_is_off_peak`).
+    pub fn contains(&self, at: jiff::Timestamp) -> bool {
+        let utc = at.to_zoned(jiff::tz::TimeZone::UTC);
+        let minute = i32::from(utc.hour()) * 60 + i32::from(utc.minute());
+        let zone = self
+            .weekday_timezone
+            .clone()
+            .unwrap_or(jiff::tz::TimeZone::UTC);
+        let day = Weekday::of(at.to_zoned(zone).weekday());
+        self.windows.iter().any(|window| {
+            window
+                .weekdays
+                .as_ref()
+                .is_none_or(|days| days.contains(&day))
+                && window.hours.iter().any(|hours| hours.contains(minute))
+        })
+    }
+}
+
 impl UtcWindow {
+    /// Whether a minute of the UTC day is in the window: start inclusive, end exclusive,
+    /// `start > end` wraps midnight and `start == end` is the whole day.
+    pub fn contains(&self, minute: i32) -> bool {
+        let (start, end) = (i32::from(self.start_minute), i32::from(self.end_minute));
+        if start < end {
+            start <= minute && minute < end
+        } else {
+            minute >= start || minute < end
+        }
+    }
+
     /// Parses `HH:MM-HH:MM`.
     pub fn parse(window: &str) -> Option<UtcWindow> {
         let (start, end) = window.split_once('-')?;
@@ -55,6 +88,18 @@ fn minute_of_day(clock: &str) -> Option<u16> {
 }
 
 impl Weekday {
+    pub fn of(day: jiff::civil::Weekday) -> Weekday {
+        match day {
+            jiff::civil::Weekday::Monday => Weekday::Monday,
+            jiff::civil::Weekday::Tuesday => Weekday::Tuesday,
+            jiff::civil::Weekday::Wednesday => Weekday::Wednesday,
+            jiff::civil::Weekday::Thursday => Weekday::Thursday,
+            jiff::civil::Weekday::Friday => Weekday::Friday,
+            jiff::civil::Weekday::Saturday => Weekday::Saturday,
+            jiff::civil::Weekday::Sunday => Weekday::Sunday,
+        }
+    }
+
     /// ISO weekday number, Monday = 1.
     pub fn from_iso(number: u64) -> Option<Weekday> {
         match number {

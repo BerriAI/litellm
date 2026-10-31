@@ -1,5 +1,6 @@
 mod billing;
 mod cost_lower;
+mod cost_rate;
 mod ids;
 mod limits;
 mod money;
