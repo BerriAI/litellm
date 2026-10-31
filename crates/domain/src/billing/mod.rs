@@ -1,0 +1,17 @@
+//! Billing authority rules (§8.7, §8.7.1, §8.18.1): the operation state
+//! machine with its reservation effects and fencing, the settlement-basis
+//! matrix, and the operation role / charge policy vocabulary.
+
+mod operation;
+pub mod roles;
+mod settlement;
+
+pub use operation::{
+    BillingEvent, BillingOpState, BillingOutcome, BillingStep, Fencing, ReservationEffect,
+    SettlementContract, fencing, transition,
+};
+pub use roles::{AttachedRole, ChargePolicy, CredentialSource, OperationRole, Slot, UsageOrigin};
+pub use settlement::{
+    BillingRuleError, CallEnd, PartialEvidence, PartialReason, PartialTokens, SafetyFactor,
+    SettlementBasis, classify, partial_billable_tokens,
+};

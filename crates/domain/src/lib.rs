@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 //! Pure domain rules and models; depends on no I/O crates.
 
+pub mod billing;
 pub mod ids;
 pub mod limits;
 pub mod money;
