@@ -6,6 +6,7 @@ use tokio_util::codec::{Decoder, Encoder};
 use super::SseError;
 
 const BOM: &[u8] = b"\xEF\xBB\xBF";
+const MAX_BLOCK_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SseEvent {
@@ -15,9 +16,10 @@ pub struct SseEvent {
     pub retry: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SseCodec {
     past_bom: bool,
+    scanned: usize,
 }
 
 impl Decoder for SseCodec {
@@ -28,11 +30,14 @@ impl Decoder for SseCodec {
         if !self.skip_bom(src) {
             return Ok(None);
         }
-        while let Some(end) = block_end(src) {
+        while let Some(end) = block_end(src, &mut self.scanned) {
+            within_cap(end)?;
+            self.scanned = 0;
             if let Some(event) = event_in(&src.split_to(end))? {
                 return Ok(Some(event));
             }
         }
+        within_cap(src.len())?;
         Ok(None)
     }
 
@@ -74,9 +79,10 @@ pub struct SseBlock {
     pub event: SseEvent,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SseBlockCodec {
     past_bom: bool,
+    scanned: usize,
 }
 
 impl Decoder for SseBlockCodec {
@@ -101,10 +107,12 @@ impl SseBlockCodec {
         if !skip_bom(&mut self.past_bom, src) {
             return Ok(None);
         }
-        while let Some(end) = block_end(src) {
+        while let Some(end) = block_end(src, &mut self.scanned) {
+            within_cap(end)?;
             if !eof && end == src.len() && src.ends_with(b"\r") {
                 return Ok(None);
             }
+            self.scanned = 0;
             let block = src.split_to(end);
             if let Some(event) = event_in(&block)? {
                 return Ok(Some(SseBlock {
@@ -113,6 +121,7 @@ impl SseBlockCodec {
                 }));
             }
         }
+        within_cap(src.len())?;
         Ok(None)
     }
 }
@@ -130,10 +139,30 @@ fn skip_bom(past_bom: &mut bool, src: &mut BytesMut) -> bool {
     true
 }
 
-fn block_end(bytes: &[u8]) -> Option<usize> {
-    lines(bytes)
-        .find(|(line, _)| line.is_empty())
-        .map(|(_, end)| end)
+fn within_cap(len: usize) -> Result<(), SseError> {
+    if len > MAX_BLOCK_BYTES {
+        return Err(SseError::BlockTooLarge(len));
+    }
+    Ok(())
+}
+
+/// End offset of the first complete block. `scanned` is the offset of the first line not yet
+/// known to be non-blank, so each call scans only bytes that arrived since the previous one.
+fn block_end(bytes: &[u8], scanned: &mut usize) -> Option<usize> {
+    loop {
+        let rest = bytes.get(*scanned..)?;
+        let end = rest.iter().position(|byte| matches!(byte, b'\n' | b'\r'))?;
+        let (line, terminated) = rest.split_at_checked(end)?;
+        let consumed = end + terminator_len(terminated);
+        if line.is_empty() {
+            return Some(*scanned + consumed);
+        }
+        if terminated == b"\r" {
+            // A trailing CR may be the first half of a CRLF that has not fully arrived.
+            return None;
+        }
+        *scanned += consumed;
+    }
 }
 
 fn lines(bytes: &[u8]) -> impl Iterator<Item = (&[u8], usize)> {
@@ -171,7 +200,7 @@ impl Pending {
                 ..self
             },
             b"data" => Self {
-                data: Some(append_data(self.data, str::from_utf8(value)?)),
+                data: Some(append_data(self.data, str::from_utf8(value)?)?),
                 ..self
             },
             b"id" if !value.contains(&0) => Self {
@@ -208,11 +237,17 @@ fn split_field(line: &[u8]) -> (&[u8], &[u8]) {
     (name, value.strip_prefix(b" ").unwrap_or(value))
 }
 
-fn append_data(buffer: Option<String>, line: &str) -> String {
-    match buffer {
-        Some(existing) => format!("{existing}\n{line}"),
-        None => line.to_owned(),
-    }
+fn append_data(buffer: Option<String>, line: &str) -> Result<String, SseError> {
+    let mut data = match buffer {
+        Some(mut existing) => {
+            existing.push('\n');
+            existing
+        }
+        None => String::new(),
+    };
+    within_cap(data.len() + line.len())?;
+    data.push_str(line);
+    Ok(data)
 }
 
 fn parse_retry(value: &[u8]) -> Option<u64> {
@@ -226,10 +261,25 @@ impl Encoder<SseEvent> for SseCodec {
     type Error = SseError;
 
     fn encode(&mut self, event: SseEvent, dst: &mut BytesMut) -> Result<(), SseError> {
+        if event.event.as_deref().is_some_and(has_line_break) {
+            return Err(SseError::ForbiddenCharacter("event"));
+        }
+        if event
+            .id
+            .as_deref()
+            .is_some_and(|id| has_line_break(id) || id.contains('\0'))
+        {
+            return Err(SseError::ForbiddenCharacter("id"));
+        }
         if let Some(name) = event.event {
             dst.put_slice(format!("event: {name}\n").as_bytes());
         }
-        for line in event.data.split('\n') {
+        for line in event
+            .data
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .split('\n')
+        {
             dst.put_slice(format!("data: {line}\n").as_bytes());
         }
         if let Some(id) = event.id {
@@ -241,4 +291,8 @@ impl Encoder<SseEvent> for SseCodec {
         dst.put_u8(b'\n');
         Ok(())
     }
+}
+
+fn has_line_break(text: &str) -> bool {
+    text.contains(['\r', '\n'])
 }

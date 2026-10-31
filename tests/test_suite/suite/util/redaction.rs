@@ -61,3 +61,47 @@ fn structured_redaction_checks_the_key_value_rendering() {
         REDACTED
     );
 }
+
+#[rstest::rstest]
+#[case::single_quote("ab'cd")]
+#[case::double_quote("ab\"cd")]
+#[case::key_value_separator("x': 'y")]
+#[case::newline("line1\nline2")]
+fn sensitive_keys_are_redacted_whatever_the_value_holds(#[case] value: &str) {
+    let r = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).unwrap();
+    for key in [
+        "api_key",
+        "db_password",
+        "Authorization_Token",
+        "aws_secret_access_key",
+    ] {
+        let redacted = r.try_redact_structured(Some(key), value).unwrap();
+        if key == "Authorization_Token" {
+            assert_eq!(redacted, value, "only listed key names are sensitive");
+        } else {
+            assert_eq!(redacted, REDACTED, "key {key}");
+        }
+    }
+}
+
+#[test]
+fn a_non_sensitive_key_keeps_its_value() {
+    let r = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).unwrap();
+    assert_eq!(
+        r.try_redact_structured(Some("max_tokens"), "it's\n\"fine\"")
+            .unwrap(),
+        "it's\n\"fine\""
+    );
+}
+
+#[rstest::rstest]
+#[case::token_only(
+    "https://ghp_abcdef123456@github.com/o/r",
+    "https://REDACTED@github.com/o/r"
+)]
+#[case::user_and_password("https://user:pass@github.com/o/r", "https://REDACTED@github.com/o/r")]
+#[case::no_userinfo("https://github.com/o/r@v1", "https://github.com/o/r@v1")]
+fn url_userinfo_is_redacted_and_the_host_kept(#[case] input: &str, #[case] expected: &str) {
+    let r = SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).unwrap();
+    assert_eq!(r.redact(input), expected);
+}

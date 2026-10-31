@@ -4,6 +4,10 @@ pub enum SseError {
     Body(#[from] std::io::Error),
     #[error("SSE field is not UTF-8")]
     InvalidUtf8(#[from] std::str::Utf8Error),
+    #[error("SSE block exceeds the maximum size: {0} bytes buffered")]
+    BlockTooLarge(usize),
+    #[error("SSE {0} contains a forbidden control character")]
+    ForbiddenCharacter(&'static str),
 }
 
 #[derive(Debug, thiserror::Error)]
