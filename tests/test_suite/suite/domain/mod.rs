@@ -7,6 +7,7 @@ mod limits;
 mod money;
 mod ratelimit;
 mod resource;
+mod router;
 mod state_key;
 mod state_lifecycle;
 mod usage;
