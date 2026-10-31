@@ -25,9 +25,12 @@ const PYTHON_FILE_NAMES: [&str; 8] = [
 /// Bytes of a file inspected to decide whether an extensionless file is a script.
 const HEAD_LEN: u64 = 512;
 /// Tokens that may precede the real command in a shell segment.
-const COMMAND_PREFIXES: [&str; 11] = [
-    "exec", "sudo", "env", "time", "then", "do", "else", "nohup", "command", "if", "!",
+const COMMAND_PREFIXES: [&str; 15] = [
+    "exec", "sudo", "env", "time", "then", "do", "else", "nohup", "command", "if", "elif", "while",
+    "until", "xargs", "!",
 ];
+/// Dockerfile instructions that introduce a command, valid as the first token only.
+const DOCKERFILE_KEYWORDS: [&str; 3] = ["run", "cmd", "entrypoint"];
 /// Tools that count as Python tooling when run as a command.
 const PYTHON_TOOLS: [&str; 5] = ["uv", "uvx", "pytest", "poetry", "pipx"];
 
@@ -61,13 +64,13 @@ impl fmt::Display for HitRule {
     }
 }
 
-/// A flagged file; `rule` is the first reason found for it.
+/// A flagged file with every reason found for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PythonHit {
     /// Path relative to the scan root.
     pub path: PathBuf,
-    /// First rule the file violated.
-    pub rule: HitRule,
+    /// All rules the file violated (never empty).
+    pub reasons: Vec<HitRule>,
 }
 
 fn lowercase_name(path: &Path) -> Option<String> {
@@ -173,14 +176,33 @@ fn is_python_command(token: &str) -> bool {
 
 /// Whether a shell/YAML segment runs python or Python tooling as its command.
 fn segment_runs_python(segment: &str, yaml: bool) -> bool {
-    for token in segment.split_whitespace() {
-        if yaml && (token == "-" || token == "run:") {
+    let mut after_prefix = false;
+    for (idx, raw) in segment.split_whitespace().enumerate() {
+        // Makefile recipe prefixes (`@`, `-`, `+`) only precede the first token.
+        let token = if idx == 0 {
+            raw.trim_start_matches(['@', '-', '+'])
+        } else {
+            raw
+        };
+        if token.is_empty() || (yaml && (token == "-" || token == "run:")) {
             continue;
         }
-        if COMMAND_PREFIXES.contains(&token) || is_env_assignment(token) {
+        let lower = token.to_ascii_lowercase();
+        if COMMAND_PREFIXES.contains(&lower.as_str())
+            || (idx == 0 && DOCKERFILE_KEYWORDS.contains(&lower.as_str()))
+        {
+            after_prefix = true;
             continue;
         }
-        return is_python_command(token.trim_matches(['\'', '"']));
+        if is_env_assignment(token) || (after_prefix && token.starts_with('-')) {
+            continue;
+        }
+        // Dockerfile exec form: `CMD ["python", ...]`.
+        let command = token.trim_matches(['\'', '"', '[', ']', ',']);
+        if command.is_empty() {
+            continue;
+        }
+        return is_python_command(command);
     }
     false
 }
@@ -203,7 +225,8 @@ pub fn scan_content(rel: &Path, content: &str) -> Vec<HitRule> {
         let number = idx + 1;
         if number == 1 && is_python_shebang(line) {
             hits.push(HitRule::Shebang);
-        } else if line_invokes_python(line, yaml) {
+        }
+        if line_invokes_python(line, yaml) {
             hits.push(HitRule::ScriptInvokesPython { line: number });
         }
     }
@@ -216,27 +239,21 @@ fn read_head(path: &Path) -> Result<Vec<u8>, XtaskError> {
     Ok(head)
 }
 
-/// Scans `files` (relative to `root`), reporting one hit per offending file.
-/// Unreadable files are errors, never skipped.
+/// Scans `files` (relative to `root`), reporting one hit per offending file
+/// that aggregates every reason. Unreadable files are errors, never skipped.
 pub fn scan(root: &Path, files: &[PathBuf]) -> Result<Vec<PythonHit>, XtaskError> {
     let mut hits = Vec::new();
     for rel in files {
-        if let Some(rule) = classify_path(rel) {
-            hits.push(PythonHit {
-                path: rel.clone(),
-                rule,
-            });
-            continue;
-        }
+        let mut reasons: Vec<HitRule> = classify_path(rel).into_iter().collect();
         let abs = root.join(rel);
-        if !is_script_like(rel, &read_head(&abs)?) {
-            continue;
+        if is_script_like(rel, &read_head(&abs)?) {
+            let content = String::from_utf8(std::fs::read(&abs)?)?;
+            reasons.extend(scan_content(rel, &content));
         }
-        let content = String::from_utf8(std::fs::read(&abs)?)?;
-        if let Some(rule) = scan_content(rel, &content).into_iter().next() {
+        if !reasons.is_empty() {
             hits.push(PythonHit {
                 path: rel.clone(),
-                rule,
+                reasons,
             });
         }
     }

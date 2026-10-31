@@ -36,7 +36,8 @@ fn zero_python_command(flags: &[String]) -> ExitCode {
         Ok(hits) if hits.is_empty() => ExitCode::SUCCESS,
         Ok(hits) => {
             for hit in &hits {
-                println!("{}: {}", hit.path.display(), hit.rule);
+                let reasons: Vec<String> = hit.reasons.iter().map(ToString::to_string).collect();
+                println!("{}: {}", hit.path.display(), reasons.join("; "));
             }
             ExitCode::from(1)
         }
