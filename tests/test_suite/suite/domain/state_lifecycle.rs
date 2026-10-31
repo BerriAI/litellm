@@ -724,12 +724,14 @@ fn binding_retry_limit_is_24_attempts_or_7_days() {
         ts("2026-11-02T00:00:00Z")
     ));
     assert!(binding_retries_exhausted(1, t0, ts("2026-11-08T00:00:00Z")));
-    assert!(bindings_satisfied(1, 3, MinBindings::Any));
-    assert!(!bindings_satisfied(2, 3, MinBindings::All));
 }
 
 #[test]
-fn bindings_satisfied_boundaries() {
+fn bindings_satisfied_rules() {
+    assert!(bindings_satisfied(1, 3, MinBindings::Any));
+    assert!(!bindings_satisfied(2, 3, MinBindings::All));
+    assert!(!bindings_satisfied(0, 0, MinBindings::All));
+    assert!(!bindings_satisfied(0, 0, MinBindings::Any));
     assert!(bindings_satisfied(3, 3, MinBindings::All));
     assert!(!bindings_satisfied(0, 3, MinBindings::Any));
     assert!(!bindings_satisfied(0, 3, MinBindings::All));
