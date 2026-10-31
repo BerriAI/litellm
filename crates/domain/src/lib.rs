@@ -9,5 +9,6 @@ pub mod limits;
 pub mod money;
 pub mod ratelimit;
 pub mod resource;
+pub mod router;
 pub mod state;
 pub mod usage;
