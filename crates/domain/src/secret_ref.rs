@@ -2,7 +2,11 @@
 
 use std::{fmt, str::FromStr};
 
-const SCHEME: &str = "secret://";
+use litellm_util::secret::SecretValue;
+use serde::{Deserialize, Deserializer};
+
+/// The prefix that marks a value as a `secret://` reference.
+pub const SCHEME: &str = "secret://";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecretRef {
@@ -299,5 +303,30 @@ impl fmt::Display for SecretRef {
                 write!(f, "{SCHEME}cyberark/{account}/{kind}/{id}")
             }
         }
+    }
+}
+
+/// A secret given either inline or as a `secret://` reference (a value starting with
+/// [`SCHEME`] must parse as a reference). It has no `Serialize`: inline plaintext must never be
+/// written back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretField {
+    Inline(SecretValue),
+    Reference(SecretRef),
+}
+
+impl<'de> Deserialize<'de> for SecretField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<SecretField, D::Error> {
+        let value = SecretValue::deserialize(deserializer)?;
+        if value.expose().starts_with(SCHEME) {
+            return value
+                .expose()
+                .parse::<SecretRef>()
+                .map(SecretField::Reference)
+                .map_err(|error| {
+                    serde::de::Error::custom(format!("invalid secret reference: {error}"))
+                });
+        }
+        Ok(SecretField::Inline(value))
     }
 }

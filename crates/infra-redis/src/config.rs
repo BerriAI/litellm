@@ -1,6 +1,9 @@
 use std::time::Duration;
 
 use litellm_util::secret::SecretValue;
+use redis::IntoConnectionInfo;
+
+use crate::error::RedisError;
 
 const DEFAULT_KEY_PREFIX: &str = "lgw:";
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -20,6 +23,15 @@ pub enum RedisMode {
         /// Seed node URLs.
         urls: Vec<SecretValue>,
     },
+}
+
+/// Checks that `url` is a node URL the client accepts (the parser `connect` uses), without
+/// connecting: a malformed URL would otherwise only show as a client that stays `Down`.
+pub fn check_url(url: &SecretValue) -> Result<(), RedisError> {
+    url.expose()
+        .into_connection_info()
+        .map(drop)
+        .map_err(|_| RedisError::InvalidUrl)
 }
 
 /// Connection settings of a [`crate::RedisClient`].

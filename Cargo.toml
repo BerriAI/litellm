@@ -41,7 +41,7 @@ tokio-util = { version = "0.7", features = ["codec", "io"] }
 aws-smithy-eventstream = "=0.61.4"
 aws-smithy-types = "1.6.1"
 tracing = "0.1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "signal", "sync", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "signal", "sync", "process", "fs"] }
 url = { version = "2.5.8", features = ["serde"] }
 sha2 = "0.10"
 hex = "0.4"

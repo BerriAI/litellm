@@ -55,3 +55,31 @@ impl PartialEq for Source {
 }
 
 impl Eq for Source {}
+
+/// The text of a `serde` deserialization error without the input it quotes. serde's standard
+/// messages name the offending value (`invalid type: string "…", expected …`,
+/// `unknown variant `…``); in a configuration file that value may be a secret pasted into the
+/// wrong key, so those messages are reduced to their category (and the kind of input found)
+/// plus what was expected. Every other message is kept: missing and unknown keys, lengths, and
+/// custom messages, which by convention never quote input.
+pub fn value_free_de_message(message: &str) -> String {
+    let expected = |rest: &str| {
+        rest.rsplit_once(", expected ")
+            .map(|(_, expected)| format!(", expected {expected}"))
+            .unwrap_or_default()
+    };
+    if let Some(rest) = message.strip_prefix("invalid type: ") {
+        let found = rest.split_whitespace().next().unwrap_or_default();
+        format!("invalid type: found {found}{}", expected(rest))
+    } else if let Some(rest) = message.strip_prefix("invalid value: ") {
+        format!("invalid value{}", expected(rest))
+    } else if let Some(rest) = message.strip_prefix("unknown variant ") {
+        // serde ends the message with ", expected <variants>", or with this when there are none.
+        if rest.ends_with(", there are no variants") {
+            return "unknown variant".to_owned();
+        }
+        format!("unknown variant{}", expected(rest))
+    } else {
+        message.to_owned()
+    }
+}

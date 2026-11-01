@@ -42,14 +42,14 @@ impl ConfigWatcher {
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => return,
-                _ = ticker.tick() => self.poll(),
+                _ = ticker.tick() => self.poll().await,
             }
         }
     }
 
     /// Re-reads the file; acts only when its content changed since the last poll.
-    fn poll(&mut self) {
-        let bytes = match std::fs::read(&self.path) {
+    async fn poll(&mut self) {
+        let bytes = match tokio::fs::read(&self.path).await {
             Ok(bytes) => bytes,
             Err(error) => {
                 tracing::warn!(path = %self.path.display(), %error, "config_reload_failed");

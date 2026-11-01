@@ -220,3 +220,218 @@ fn schema_hash_subcommand_prints_embedded_hash() {
         xtask::db::schema_sha256(&workspace_root()).unwrap()
     );
 }
+
+/// A secret-looking value (a Redis URL with a password) unique to one test run.
+fn pasted_secret() -> String {
+    format!("redis://:pw{}@cache.internal:6379", ulid::Ulid::new()).to_lowercase()
+}
+
+/// `fx.config()` with `path = value`.
+fn with(fx: &Fixture, path: &str, value: toml::Value) -> String {
+    let mut config = fx.config();
+    set(&mut config, path, value);
+    toml::to_string(&config).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn check_config_never_echoes_a_mistyped_value() {
+    let fx = Fixture::new("server_config_no_echo");
+    let secret = pasted_secret();
+    // A string where a list, a mode, a duration and a number belong: each type or format
+    // error names the key and its category only.
+    for (n, (key, category)) in [
+        ("redis.urls", "invalid type"),
+        ("redis.mode", "unknown variant"),
+        ("heartbeat.interval", "invalid duration"),
+        ("server.http1.max_buf_size", "invalid type"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = with(&fx, key, toml::Value::String(secret.clone()));
+        let (code, stderr) = check_config(&format!("server_config_no_echo_{n}"), &text);
+        assert_eq!(code, Some(2), "{key}: {stderr}");
+        assert!(stderr.contains(key), "{key}: {stderr}");
+        assert!(stderr.contains(category), "{key}: {stderr}");
+        assert!(
+            !stderr.contains(&secret),
+            "{key} echoed its value: {stderr}"
+        );
+        assert!(!stderr.contains("cache.internal"), "{key}: {stderr}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn startup_with_a_mistyped_secret_exits_2_without_echoing_it() {
+    let fx = Fixture::new("server_config_no_echo_start");
+    let secret = pasted_secret();
+    let mut config = fx.config();
+    set(
+        &mut config,
+        "redis.urls",
+        toml::Value::String(secret.clone()),
+    );
+    let mut server = fx.spawn("server_config_no_echo_start", &config, &[]);
+    let status = server.wait_exit(STARTUP).await.unwrap();
+    assert_eq!(status.code(), Some(2), "{}", server.output_text());
+    let failed = server
+        .wait_for_log(|line| line["message"] == "startup_failed", STARTUP)
+        .await
+        .unwrap();
+    assert_eq!(str_field(&failed, "error_kind"), Some("config_invalid"));
+    assert_eq!(str_field(&failed, "step"), Some("bootstrap_config"));
+    assert!(str_field(&failed, "error").unwrap().contains("redis.urls"));
+    assert!(
+        !server.output_text().contains(&secret),
+        "{}",
+        server.output_text()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn hot_reload_failure_never_echoes_a_mistyped_value() {
+    let fx = Fixture::new("server_reload_no_echo");
+    let server = fx.spawn("server_reload_no_echo", &fx.config(), &[]);
+    server.wait_ready(STARTUP).await.unwrap();
+    let secret = pasted_secret();
+    let reload_failures = |server: &litellm_test_suite::server::ServerProcess| {
+        server
+            .log_lines()
+            .into_iter()
+            .filter(|line| line["message"] == "config_reload_failed")
+            .collect::<Vec<_>>()
+    };
+    for (n, key) in ["redis.urls", "redis.mode"].into_iter().enumerate() {
+        let text = with(&fx, key, toml::Value::String(secret.clone()));
+        // `listen` is rewritten by the spawn helper; keep the running port so only `key` is wrong.
+        let mut config: toml::Table = toml::from_str(&text).unwrap();
+        let running: toml::Table =
+            toml::from_str(&std::fs::read_to_string(server.config_path()).unwrap()).unwrap();
+        set(
+            &mut config,
+            "server.listen",
+            running["server"]["listen"].clone(),
+        );
+        replace_file(server.config_path(), &toml::to_string(&config).unwrap()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let failures = loop {
+            let failures = reload_failures(&server);
+            if failures.len() > n {
+                break failures;
+            }
+            assert!(Instant::now() < deadline, "{}", server.output_text());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let warning = &failures[n];
+        assert_eq!(warning["level"], "WARN");
+        assert!(
+            str_field(warning, "error").unwrap().contains(key),
+            "{warning}"
+        );
+    }
+    assert!(
+        !server.output_text().contains(&secret),
+        "{}",
+        server.output_text()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn check_config_rejects_malformed_connection_urls() {
+    let fx = Fixture::new("server_config_urls");
+    let cases = [
+        (
+            "postgres.url",
+            toml::Value::String("not a url".to_owned()),
+            "postgres.url",
+            "PostgreSQL URL",
+        ),
+        (
+            "postgres.listen_url",
+            toml::Value::String("http://db.internal/litellm".to_owned()),
+            "postgres.listen_url",
+            "PostgreSQL URL",
+        ),
+        (
+            "redis.url",
+            toml::Value::String("cache.internal:6379".to_owned()),
+            "redis.url",
+            "Redis URL",
+        ),
+    ];
+    for (n, (path, value, key, reason)) in cases.into_iter().enumerate() {
+        let (code, stderr) =
+            check_config(&format!("server_config_urls_{n}"), &with(&fx, path, value));
+        assert_eq!(code, Some(2), "{path}: {stderr}");
+        assert!(stderr.contains(key), "{path}: {stderr}");
+        assert!(stderr.contains(reason), "{path}: {stderr}");
+        assert!(
+            !stderr.contains("internal"),
+            "{path} echoed its value: {stderr}"
+        );
+    }
+
+    let mut cluster = fx.config();
+    set(
+        &mut cluster,
+        "redis.mode",
+        toml::Value::String("cluster".to_owned()),
+    );
+    super::unset(&mut cluster, "redis.url");
+    set(
+        &mut cluster,
+        "redis.urls",
+        toml::Value::Array(vec![
+            toml::Value::String("redis://127.0.0.1:7000".to_owned()),
+            toml::Value::String("nonsense".to_owned()),
+        ]),
+    );
+    let (code, stderr) = check_config(
+        "server_config_urls_cluster",
+        &toml::to_string(&cluster).unwrap(),
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("redis.urls[1]"), "{stderr}");
+    assert!(stderr.contains("Redis URL"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn check_config_enforces_interval_ordering() {
+    let fx = Fixture::new("server_config_intervals");
+    for (n, (settings, key)) in [
+        (
+            [
+                ("config_sync.check_interval", "2m"),
+                ("config_sync.deadline", "2m"),
+            ],
+            "config_sync.check_interval",
+        ),
+        (
+            [
+                ("readiness.probe_interval", "20s"),
+                ("readiness.probe_max_age", "15s"),
+            ],
+            "readiness.probe_interval",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut config = fx.config();
+        for (path, value) in settings {
+            set(&mut config, path, toml::Value::String(value.to_owned()));
+        }
+        let (code, stderr) = check_config(
+            &format!("server_config_intervals_{n}"),
+            &toml::to_string(&config).unwrap(),
+        );
+        assert_eq!(code, Some(2), "{key}: {stderr}");
+        assert!(stderr.contains(key), "{key}: {stderr}");
+        assert!(stderr.contains("must be shorter than"), "{key}: {stderr}");
+    }
+}

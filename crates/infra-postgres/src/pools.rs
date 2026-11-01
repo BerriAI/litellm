@@ -147,9 +147,24 @@ async fn close_pool(name: &'static str, pool: &PgPool, timeout: Duration) -> Res
         })
 }
 
+/// Checks that `url` is a PostgreSQL connection URL the pools accept, without connecting.
+pub fn check_url(url: &SecretValue) -> Result<(), PoolError> {
+    connect_options(url).map(drop)
+}
+
+fn connect_options(url: &SecretValue) -> Result<PgConnectOptions, PoolError> {
+    let postgres_scheme = url
+        .expose()
+        .split_once("://")
+        .is_some_and(|(scheme, _)| matches!(scheme, "postgres" | "postgresql"));
+    if !postgres_scheme {
+        return Err(PoolError::InvalidUrl);
+    }
+    PgConnectOptions::from_str(url.expose()).map_err(|_| PoolError::InvalidUrl)
+}
+
 fn base_options(url: &SecretValue, application_name: &str) -> Result<PgConnectOptions, PoolError> {
-    Ok(PgConnectOptions::from_str(url.expose())
-        .map_err(PoolError::Connect)?
+    Ok(connect_options(url)?
         .application_name(application_name)
         .options([("synchronous_commit", "on")]))
 }
