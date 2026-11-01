@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use litellm_infra_postgres::durability::{self, Durability, DurabilityStatus};
+use litellm_infra_postgres::error::PoolError;
 use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
@@ -16,6 +17,7 @@ fn config(db: &TestDb) -> PoolsConfig {
         acquire_timeout: Duration::from_secs(5),
         analytics_statement_timeout: Duration::from_secs(30),
         application_name: "litellm-test-pools".to_owned(),
+        close_timeout: Duration::from_secs(30),
     }
 }
 
@@ -65,7 +67,7 @@ async fn pools_are_isolated() {
         let admission = pools.admission().acquire().await.unwrap();
         drop(admission);
         drop(held);
-        pools.close().await;
+        pools.close().await.unwrap();
     })
     .await;
 }
@@ -84,7 +86,7 @@ async fn analytics_pool_applies_statement_timeout() {
         };
         assert_eq!(db_err.code().as_deref(), Some("57014"));
         assert_eq!(sleep_half_second(pools.admission()).await.unwrap(), 1);
-        pools.close().await;
+        pools.close().await.unwrap();
     })
     .await;
 }
@@ -103,7 +105,7 @@ async fn pooled_sessions_never_lower_synchronous_commit() {
         ] {
             assert_eq!(setting(pool, "synchronous_commit").await, "on");
         }
-        pools.close().await;
+        pools.close().await.unwrap();
     })
     .await;
 }
@@ -153,6 +155,54 @@ async fn persist_probe_commits_a_write_transaction() {
         .await
         .unwrap();
         assert_eq!(status.as_deref(), Some("committed"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn close_is_bounded_when_a_connection_is_leaked() {
+    bounded(async {
+        let db = TestDb::fresh("pools_close_bounded").unwrap();
+        let mut cfg = config(&db);
+        cfg.close_timeout = Duration::from_secs(1);
+        let pools = PgPools::connect(&cfg).await.unwrap();
+
+        let leaked = pools.admission().acquire().await.unwrap();
+        let started = Instant::now();
+        let err = pools.close().await.unwrap_err();
+        assert!(
+            matches!(err, PoolError::CloseTimeout { pool: "admission" }),
+            "{err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(leaked);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn zero_timeouts_are_rejected() {
+    bounded(async {
+        let db = TestDb::fresh("pools_zero_timeouts").unwrap();
+        let mut cfg = config(&db);
+        cfg.close_timeout = Duration::ZERO;
+        let err = PgPools::connect(&cfg).await.unwrap_err();
+        assert!(matches!(err, PoolError::Config(_)), "{err:?}");
+
+        let mut cfg = config(&db);
+        cfg.analytics_statement_timeout = Duration::ZERO;
+        let err = PgPools::connect(&cfg).await.unwrap_err();
+        assert!(matches!(err, PoolError::Config(_)), "{err:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn single_node_has_no_sync_standby() {
+    bounded(async {
+        let db = TestDb::fresh("durability_no_standby").unwrap();
+        let pool = db.pool().await.unwrap();
+        assert!(!durability::has_sync_standby(&pool).await.unwrap());
     })
     .await;
 }
