@@ -1,0 +1,156 @@
+//! Credential use cases: validate, envelope-encrypt, store and open (design §8.13, §7.3.5).
+
+use std::sync::Arc;
+
+use litellm_domain::credential::{
+    CredentialError, CredentialKind, CredentialPayload, credential_aad, parse_payload,
+    validate_scope,
+};
+use litellm_domain::ids::{CredentialId, UserId};
+use litellm_ports::config::{ConfigScope, CredentialRow};
+use litellm_ports::credentials::{
+    CredentialOwner, CredentialRepo, CredentialRepoError, NewCredential,
+};
+use litellm_ports::secrets::{Envelope, EnvelopeError, KekId};
+use ulid::Ulid;
+use zeroize::Zeroizing;
+
+use super::PlaintextCache;
+
+/// Why a credential use case failed. No variant carries payload bytes.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CredentialServiceError {
+    /// The submitted payload is malformed or not allowed in the requested scope; nothing was
+    /// written.
+    #[error("credential rejected: {0}")]
+    Validation(CredentialError),
+    #[error("credential encryption failed: {0}")]
+    Envelope(#[from] EnvelopeError),
+    #[error("credential storage failed: {0}")]
+    Repo(#[from] CredentialRepoError),
+    /// A stored payload decrypted but does not parse as its kind.
+    #[error("stored credential payload is invalid: {0}")]
+    Payload(CredentialError),
+}
+
+/// Creates, updates and opens credentials. Payloads are validated before they are sealed and
+/// sealed before they reach the repository, so plaintext never leaves this type except through
+/// [`CredentialService::open`].
+pub struct CredentialService<R: CredentialRepo, E: Envelope> {
+    repo: R,
+    envelope: E,
+    cache: Arc<PlaintextCache>,
+}
+
+impl<R: CredentialRepo, E: Envelope> CredentialService<R, E> {
+    pub fn new(repo: R, envelope: E, cache: Arc<PlaintextCache>) -> Self {
+        Self {
+            repo,
+            envelope,
+            cache,
+        }
+    }
+
+    /// Validates `payload_json` for `kind` and `scope`, seals it under `active_kek` and stores
+    /// it as a new credential. Fails with `Repo(CredentialRepoError::StaleKek)`, writing
+    /// nothing, when `active_kek` is not the active KEK in `kek_state` (a rotation activated
+    /// after the caller's snapshot was loaded, D42); the caller retries after its snapshot
+    /// reloads.
+    pub async fn create(
+        &self,
+        scope: ConfigScope,
+        owner_user: Option<UserId>,
+        name: &str,
+        kind: CredentialKind,
+        payload_json: &[u8],
+        active_kek: &KekId,
+    ) -> Result<CredentialId, CredentialServiceError> {
+        validate(kind, payload_json, &scope, owner_user)?;
+        let id = CredentialId::new(Ulid::new());
+        let sealed = self
+            .envelope
+            .seal(active_kek, &credential_aad(id), payload_json)?;
+        self.repo
+            .insert(&NewCredential {
+                id,
+                scope,
+                owner_user,
+                name: name.to_owned(),
+                kind,
+                allowed_provider: None,
+                allowed_origins: Vec::new(),
+                sealed,
+            })
+            .await?;
+        Ok(id)
+    }
+
+    /// Replaces the payload of `id` if it is still at `expected_version` and stored with
+    /// exactly the `scope`, `owner_user` and `kind` the payload was validated against (any
+    /// mismatch is `VersionConflict`), then drops every cached plaintext of the credential.
+    /// Returns the new version. `active_kek` is checked as in [`CredentialService::create`]
+    /// (`Repo(StaleKek)`, D42).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_payload(
+        &self,
+        id: CredentialId,
+        expected_version: u64,
+        kind: CredentialKind,
+        scope: ConfigScope,
+        owner_user: Option<UserId>,
+        payload_json: &[u8],
+        active_kek: &KekId,
+    ) -> Result<u64, CredentialServiceError> {
+        validate(kind, payload_json, &scope, owner_user)?;
+        let sealed = self
+            .envelope
+            .seal(active_kek, &credential_aad(id), payload_json)?;
+        let version = self
+            .repo
+            .replace_sealed(
+                id,
+                expected_version,
+                &CredentialOwner {
+                    scope,
+                    owner_user,
+                    kind,
+                },
+                &sealed,
+            )
+            .await?;
+        self.cache.evict_credential(id).await;
+        Ok(version)
+    }
+
+    /// Decrypts and parses the payload of `row`; plaintext is cached per `(id, version)`. Opening
+    /// a row from a stale snapshot can re-cache an old version until the cache TTL; that entry
+    /// is never served for the new version.
+    pub async fn open(
+        &self,
+        row: &CredentialRow,
+    ) -> Result<CredentialPayload, CredentialServiceError> {
+        let plaintext = match self.cache.get(row.id, row.version).await {
+            Some(hit) => hit,
+            None => {
+                let opened: Zeroizing<Vec<u8>> =
+                    self.envelope.open(&row.sealed, &credential_aad(row.id))?;
+                let shared = Arc::new(opened);
+                self.cache
+                    .insert(row.id, row.version, Arc::clone(&shared))
+                    .await;
+                shared
+            }
+        };
+        parse_payload(row.kind, &plaintext).map_err(CredentialServiceError::Payload)
+    }
+}
+
+fn validate(
+    kind: CredentialKind,
+    payload_json: &[u8],
+    scope: &ConfigScope,
+    owner_user: Option<UserId>,
+) -> Result<(), CredentialServiceError> {
+    let payload = parse_payload(kind, payload_json).map_err(CredentialServiceError::Validation)?;
+    validate_scope(&payload, scope, owner_user).map_err(CredentialServiceError::Validation)
+}

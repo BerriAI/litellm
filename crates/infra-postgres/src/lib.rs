@@ -3,10 +3,13 @@
 //! PostgreSQL adapters: schema verification, identifier and timestamp conversions.
 
 pub mod catalog;
+pub mod credentials;
 pub mod durability;
 pub mod error;
 pub mod ids;
+pub mod instances;
 pub mod jobs;
+pub mod kek;
 pub mod listener;
 pub mod pools;
 pub mod revision;

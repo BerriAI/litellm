@@ -62,7 +62,7 @@ pub fn request(
 
 #[derive(Deserialize)]
 struct Response {
-    value: Option<String>,
+    value: Option<SecretValue>,
 }
 
 pub fn decode_response(status: StatusCode, body: &[u8]) -> Result<SecretValue, SecretError> {
@@ -71,7 +71,6 @@ pub fn decode_response(status: StatusCode, body: &[u8]) -> Result<SecretValue, S
         serde_json::from_slice(body).map_err(|_| malformed(BACKEND, "response is not json"))?;
     response
         .value
-        .map(SecretValue::new)
         .ok_or_else(|| malformed(BACKEND, "response has no value"))
 }
 

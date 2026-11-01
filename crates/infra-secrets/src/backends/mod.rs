@@ -28,6 +28,7 @@ use litellm_ports::secrets::SecretError;
 use litellm_util::secret::SecretValue;
 use serde::Deserialize;
 use url::Url;
+use zeroize::Zeroizing;
 
 /// Secrets are at most 64 KiB (AWS) / 64 KiB (GCP); a response beyond 1 MiB is not one.
 const MAX_RESPONSE_BYTES: usize = 1 << 20;
@@ -138,14 +139,21 @@ pub(crate) fn check_status(backend: &str, status: StatusCode) -> Result<(), Secr
     }
 }
 
-pub(crate) fn decode_base64(backend: &str, what: &str, b64: &str) -> Result<Vec<u8>, SecretError> {
+/// The decoded bytes are zeroized on drop: they are usually secret plaintext.
+pub(crate) fn decode_base64(
+    backend: &str,
+    what: &str,
+    b64: &str,
+) -> Result<Zeroizing<Vec<u8>>, SecretError> {
     LENIENT_BASE64
         .decode(b64)
+        .map(Zeroizing::new)
         .map_err(|_| malformed(backend, what))
 }
 
-pub(crate) fn utf8_secret(backend: &str, bytes: Vec<u8>) -> Result<SecretValue, SecretError> {
-    String::from_utf8(bytes)
+/// Copies `bytes` straight into a [`SecretValue`]; the caller's buffer stays its own to wipe.
+pub(crate) fn utf8_secret(backend: &str, bytes: &[u8]) -> Result<SecretValue, SecretError> {
+    std::str::from_utf8(bytes)
         .map(SecretValue::new)
         .map_err(|_| malformed(backend, "secret is not valid UTF-8"))
 }
@@ -154,7 +162,7 @@ pub(crate) fn utf8_secret(backend: &str, bytes: Vec<u8>) -> Result<SecretValue, 
 /// KMS APIs expect.
 pub(crate) fn normalize_ciphertext(backend: &str, b64: &str) -> Result<String, SecretError> {
     let bytes = decode_base64(backend, "ciphertext is not valid base64", b64)?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes.as_slice()))
 }
 
 /// Path segment of a resource name: non-empty, not a dot segment, no control characters.

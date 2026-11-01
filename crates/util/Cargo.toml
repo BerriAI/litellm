@@ -14,6 +14,7 @@ thiserror.workspace = true
 serde.workspace = true
 subtle.workspace = true
 veil.workspace = true
+zeroize.workspace = true
 fancy-regex.workspace = true
 bytes.workspace = true
 futures-util.workspace = true

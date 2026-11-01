@@ -1,0 +1,46 @@
+[package]
+name = "litellm-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "litellm-server"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+litellm-util.workspace = true
+litellm-domain.workspace = true
+litellm-ports.workspace = true
+litellm-app.workspace = true
+litellm-api-http.workspace = true
+litellm-infra-postgres.workspace = true
+litellm-infra-catalog.workspace = true
+litellm-infra-http.workspace = true
+litellm-infra-secrets.workspace = true
+litellm-infra-redis.workspace = true
+litellm-infra-telemetry.workspace = true
+clap.workspace = true
+humantime.workspace = true
+toml.workspace = true
+serde.workspace = true
+serde_path_to_error.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+hex.workspace = true
+url.workspace = true
+ipnet.workspace = true
+ulid.workspace = true
+jiff.workspace = true
+thiserror.workspace = true

@@ -14,13 +14,14 @@ use litellm_ports::config::{
     ConfigScope, ConfigSnapshotData, CredentialRow, DeploymentRow, GlobalConfig, ModelGroupRow,
     OrgConfig, OrgRow, PartialSnapshotData, RevisionVector, SnapshotError, SnapshotSource, TeamRow,
 };
-use litellm_ports::secrets::{KekId, KekState, RewrapPhase, SealedRecord};
+use litellm_ports::secrets::{KekId, KekState, SealedRecord};
 use litellm_util::secret::SecretValue;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::catalog::fetch_active_meta;
 use crate::ids::{from_uuid, to_uuid};
+use crate::kek::kek_state;
 use crate::listener::PgConfigSubscription;
 use crate::pools::PgPools;
 use crate::revision;
@@ -384,17 +385,8 @@ async fn fetch_kek(conn: &mut PgConnection) -> Result<Option<KekState>, Snapshot
             .await
             .map_err(db)?;
     row.map(|r| {
-        let phase = match r.phase.as_str() {
-            "idle" => RewrapPhase::Idle,
-            "waiting_for_instances" => RewrapPhase::WaitingForInstances,
-            "rewrapping" => RewrapPhase::Rewrapping,
-            other => return Err(decode("kek_state", 1, format!("phase `{other}`"))),
-        };
-        Ok(KekState {
-            active: KekId(r.active_kek_id),
-            target: r.target_kek_id.map(KekId),
-            phase,
-        })
+        kek_state(r.active_kek_id, r.target_kek_id, &r.phase)
+            .map_err(|reason| decode("kek_state", 1, reason))
     })
     .transpose()
 }

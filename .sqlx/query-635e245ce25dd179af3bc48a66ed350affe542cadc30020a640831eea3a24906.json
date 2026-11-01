@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO kek_state (id, active_kek_id, phase) VALUES (1, 'k2', 'idle')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "635e245ce25dd179af3bc48a66ed350affe542cadc30020a640831eea3a24906"
+}

@@ -31,5 +31,7 @@ mod infra_tokenizer;
 
 mod infra_redis;
 
+mod server;
+
 #[path = "../support/mod.rs"]
 mod support;

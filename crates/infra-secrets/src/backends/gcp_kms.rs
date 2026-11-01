@@ -48,7 +48,7 @@ pub fn request(
 
 #[derive(Deserialize)]
 struct Response {
-    plaintext: Option<String>,
+    plaintext: Option<SecretValue>,
     #[serde(rename = "plaintextCrc32c")]
     plaintext_crc32c: Option<serde_json::Value>,
 }
@@ -61,11 +61,11 @@ pub fn decode_response(status: StatusCode, body: &[u8]) -> Result<SecretValue, S
     let plaintext = response
         .plaintext
         .ok_or_else(|| malformed(BACKEND, "response has no plaintext"))?;
-    let bytes = decode_base64(BACKEND, "plaintext is not valid base64", &plaintext)?;
+    let bytes = decode_base64(BACKEND, "plaintext is not valid base64", plaintext.expose())?;
     if let Some(claimed) = &response.plaintext_crc32c {
         verify_crc32c(BACKEND, &bytes, claimed)?;
     }
-    utf8_secret(BACKEND, bytes)
+    utf8_secret(BACKEND, &bytes)
 }
 
 pub async fn read(

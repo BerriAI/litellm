@@ -1,0 +1,163 @@
+# litellm-server bootstrap configuration (design §8.12).
+#
+# Validate offline with `litellm-server check-config litellm.example.toml`.
+# Unknown keys are rejected. Durations use humantime form ("30s", "5m", "6h") and must not be
+# zero. A value written as `secret://<backend>/...` is a secret reference resolved at startup
+# (`secret://env/<VAR>` reads an environment variable); other values are taken literally.
+# Only `log.level` is applied while running (the file is re-read every 5 s); every other change
+# is logged as `config_change_requires_restart` and takes effect after a restart.
+
+[server]
+# Address the HTTP listener binds.
+listen = "0.0.0.0:4000"
+# Externally visible base URL (http or https, no userinfo or query). Optional.
+# public_base_url = "https://gateway.example.com"
+# On SIGTERM/SIGINT: how long in-flight requests may finish after the listener closed.
+shutdown_grace = "30s"
+# A connection that has not sent its complete request headers within this time is closed.
+header_read_timeout = "10s"
+
+[server.inbound]
+# Largest accepted request body in bytes (413 above it).
+max_body_bytes = 33554432
+# Requests served at once outside the /health routes; beyond it requests get 503 "overloaded".
+max_concurrency = 4096
+# Allowed CORS origins per plane; empty adds no CORS layer. Invalid header values are rejected.
+data_plane_cors_origins = []
+admin_cors_origins = []
+
+[log]
+# tracing filter directive, e.g. "info" or "litellm=debug,warn". Hot-reloadable.
+level = "info"
+
+[postgres]
+# Persistence prerequisites (design §4.1, §13.1): with `durability = "sync_replicated"` the
+# database must flush WAL on commit (fsync and full_page_writes on, synchronous_commit not off),
+# replicate synchronously to every failover candidate (non-empty synchronous_standby_names with
+# a standby streaming as sync or quorum; the gateway role needs pg_monitor to see it), and
+# failover must never promote a replica that lacks acknowledged commits. Without a synchronous
+# standby the instance starts but stays unready (`checks.postgres = sync_replication_unavailable`).
+# `single_node_dev` accepts a single node and logs a warning: functional testing only.
+durability = "sync_replicated"
+# Primary connection: a secret reference or a plain DSN.
+url = "secret://env/LITELLM_PG_URL"
+# Direct connection (no transaction pooler) for LISTEN and the job lock session. Required.
+listen_url = "secret://env/LITELLM_PG_LISTEN_URL"
+# Read replica for analytics queries. Optional; analytics use the primary without it.
+# read_replica_url = "secret://env/LITELLM_PG_REPLICA_URL"
+
+[postgres.pools]
+# Maximum connections per isolated pool.
+auth = 8
+admission = 32
+admin = 8
+jobs = 4
+analytics = 4
+# Longest wait for a pooled connection.
+acquire_timeout = "5s"
+# statement_timeout of analytics sessions.
+analytics_statement_timeout = "30s"
+# On shutdown, longest wait per pool for checked-out connections to come back.
+close_timeout = "30s"
+
+[redis]
+# "single" (one `url`) or "cluster" (seed node `urls`). URLs may carry a password: use a
+# secret reference for them. Redis being unreachable does not block startup or readiness.
+mode = "single"
+url = "secret://env/LITELLM_REDIS_URL"
+# urls = ["secret://env/LITELLM_REDIS_NODE_1", "secret://env/LITELLM_REDIS_NODE_2"]
+# Prefix of every key the gateway writes.
+key_prefix = "lgw:"
+# Interval of the PING that detects a silently broken connection.
+health_interval = "5s"
+
+[secrets]
+# How long resolved remote secrets are cached.
+cache_ttl = "300s"
+# External backends for `secret://` references; configure only those you use. Credentials in
+# backend settings must themselves be `secret://env/<VAR>` references.
+#
+# [secrets.aws]                      # secret://aws-sm/..., secret://aws-kms/...
+# region = "us-east-1"
+# role_arn = "arn:aws:iam::123456789012:role/litellm"   # optional
+# external_id = "litellm"                              # optional
+#
+# [secrets.gcp]                      # secret://gcp-sm/..., secret://gcp-kms/...
+# service_account_json = "secret://env/GCP_SA_JSON"    # optional; default credentials otherwise
+#
+# [secrets.azure]                    # secret://azure-kv/...
+# tenant_id = "..."                                    # these three together, or none
+# client_id = "..."
+# client_secret = "secret://env/AZURE_CLIENT_SECRET"
+#
+# [secrets.vault]                    # secret://vault/<mount>/<path>#<field>
+# addr = "https://vault.example.com:8200"
+# namespace = "admin"                                  # optional
+# [secrets.vault.auth.token]                           # or .approle / .cert
+# token = "secret://env/VAULT_TOKEN"
+# # [secrets.vault.auth.approle]
+# # role_id = "..."
+# # secret_id = "secret://env/VAULT_SECRET_ID"
+# # mount = "approle"
+# # [secrets.vault.auth.cert]
+# # cert_pem_path = "/etc/litellm/vault-client.pem"
+# # key = "secret://env/VAULT_CLIENT_KEY"
+# # role = "litellm"                                   # optional
+# # mount = "cert"
+#
+# [secrets.cyberark]                 # secret://cyberark/<account>/<kind>/<id>
+# url = "https://conjur.example.com"
+# account = "acme"
+# login = "host/litellm"
+# api_key = "secret://env/CONJUR_API_KEY"
+
+# Key-encryption keys: base64 of 32 bytes each, from a backed-up secret manager (losing a KEK
+# loses every credential it wraps). At least one; the first one becomes the active KEK of a new
+# database. To rotate, add the new KEK on every instance first; an instance that does not hold
+# the active KEK, or a KEK still wrapping stored data keys, refuses to start (exit code 4).
+[[kek]]
+id = "k1"
+source = "secret://env/LITELLM_KEK_K1"
+
+[config_sync]
+# Period of the revision check that backstops lost change notifications.
+check_interval = "60s"
+# Without a confirmed configuration sync for this long the instance is not ready.
+deadline = "120s"
+
+[heartbeat]
+# How often the instance reports itself in instance_heartbeats.
+interval = "15s"
+# A heartbeat older than this no longer counts (KEK rotation gate, cleanup). Above interval.
+ttl = "60s"
+
+[readiness]
+# Period of the PostgreSQL durability probe and the Redis state check.
+probe_interval = "5s"
+# Limit of one probe.
+probe_timeout = "2s"
+# The last successful probe may be at most this old for the instance to be ready.
+probe_max_age = "15s"
+
+[catalog]
+# Remote refresh of the price catalog (design §8.8); off by default, the catalog embedded in the
+# binary is used. When enabled, `refresh_url` is required, e.g. the upstream
+# "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json".
+# The URL is stored with each version and must not carry a query, fragment or userinfo.
+refresh_enabled = false
+# refresh_url = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+refresh_interval = "6h"
+# Hex sha256 the fetched document must have. Optional.
+# expected_sha256 = "..."
+# 40-hex commit; the URL must then be a raw.githubusercontent.com URL of that commit. Optional.
+# pinned_commit = "..."
+# Internal networks the source may resolve to (public addresses only by default).
+allow_private_cidrs = []
+
+[http]
+# Outbound HTTP (secret backends, catalog refresh).
+connect_timeout = "10s"
+request_timeout = "600s"
+# Outbound proxy; credentials must not be embedded in the URL. Optional.
+# proxy = "http://proxy.example.com:3128"
+# user_agent = "litellm-rust/0.1.0"                    # optional; defaults to the binary version

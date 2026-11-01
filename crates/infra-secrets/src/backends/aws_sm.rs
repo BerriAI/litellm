@@ -53,9 +53,9 @@ pub async fn build_request(
 #[derive(Deserialize)]
 struct Response {
     #[serde(rename = "SecretString")]
-    secret_string: Option<String>,
+    secret_string: Option<SecretValue>,
     #[serde(rename = "SecretBinary")]
-    secret_binary: Option<String>,
+    secret_binary: Option<SecretValue>,
 }
 
 /// `SecretString` is the value, or the named member of the JSON object it holds; a
@@ -74,29 +74,30 @@ pub fn decode_response(
     }
     let response: Response =
         serde_json::from_slice(body).map_err(|_| malformed(BACKEND, "response is not json"))?;
-    let text = match (response.secret_string, response.secret_binary) {
+    let secret = match (response.secret_string, response.secret_binary) {
         (Some(text), _) => text,
         (None, Some(binary)) => {
-            let bytes = decode_base64(BACKEND, "SecretBinary is not valid base64", &binary)?;
-            utf8_secret(BACKEND, bytes)?.expose().to_owned()
+            let bytes =
+                decode_base64(BACKEND, "SecretBinary is not valid base64", binary.expose())?;
+            utf8_secret(BACKEND, &bytes)?
         }
         (None, None) => return Err(malformed(BACKEND, "response has no secret value")),
     };
     match json_key {
-        None => Ok(SecretValue::new(text)),
-        Some(key) => json_member(&text, key),
+        None => Ok(secret),
+        Some(key) => json_member(secret.expose(), key),
     }
 }
 
 fn json_member(text: &str, key: &str) -> Result<SecretValue, SecretError> {
     let parsed: serde_json::Value = serde_json::from_str(text)
         .map_err(|_| malformed(BACKEND, "secret is not a json object"))?;
-    let object = parsed
-        .as_object()
-        .ok_or_else(|| malformed(BACKEND, "secret is not a json object"))?;
-    match object.get(key) {
+    let serde_json::Value::Object(mut object) = parsed else {
+        return Err(malformed(BACKEND, "secret is not a json object"));
+    };
+    match object.remove(key) {
         None => Err(SecretError::NotFound),
-        Some(serde_json::Value::String(value)) => Ok(SecretValue::new(value.clone())),
+        Some(serde_json::Value::String(value)) => Ok(SecretValue::new(value)),
         Some(_) => Err(malformed(BACKEND, "json member is not a string")),
     }
 }
