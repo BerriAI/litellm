@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use litellm_ports::catalog::CatalogStoreError;
+use litellm_ports::idempotency::IdempotencyRepo;
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
+use litellm_ports::keys::KeyError;
 use litellm_ports::ops::RegistryError;
 use litellm_ports::secrets::{DekRepoError, KekStoreError};
 
@@ -122,6 +124,44 @@ impl From<RegistryError> for RunFailure {
         match error {
             RegistryError::Fenced(fenced @ JobError::Fenced { .. }) => Self::Fenced(fenced),
             other => Self::failed(other),
+        }
+    }
+}
+
+const IDEMPOTENCY_CLEANUP: JobName = JobName("idempotency_cleanup");
+const IDEMPOTENCY_CLEANUP_PERIOD: Duration = Duration::from_secs(3600);
+
+/// Deletes expired idempotency records hourly (design §8.16, D28; leader-elected, admin only).
+#[derive(Debug, Clone)]
+pub struct IdempotencyCleanup<I> {
+    pub repo: I,
+}
+
+impl<I: IdempotencyRepo> Job for IdempotencyCleanup<I> {
+    fn name(&self) -> JobName {
+        IDEMPOTENCY_CLEANUP
+    }
+
+    fn schedule(&self) -> Schedule {
+        Schedule::Every(IDEMPOTENCY_CLEANUP_PERIOD)
+    }
+
+    fn admin_only(&self) -> bool {
+        true
+    }
+
+    async fn run_once(&self, lease: &LeaderLease) -> Result<(), JobError> {
+        match self.repo.delete_expired(lease).await {
+            Ok(deleted) => {
+                if deleted > 0 {
+                    tracing::info!(event = "idempotency_cleanup", deleted);
+                }
+                Ok(())
+            }
+            Err(KeyError::Fenced(fenced)) => Err(fenced),
+            Err(error) => {
+                Err(RunFailure::failed(error).into_job_error("idempotency_cleanup_failed"))
+            }
         }
     }
 }

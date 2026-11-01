@@ -52,6 +52,16 @@ pub enum KeyScope {
     KeyClaimSelf,
 }
 
+persisted_names!(KeyScope, name, {
+    Inference => "inference",
+    Mcp => "mcp",
+    AdminRead => "admin:read",
+    AdminWrite => "admin:write",
+    GuardrailsApply => "guardrails:apply",
+    WorkflowsWrite => "workflows:write",
+    KeyClaimSelf => "key:claim_self",
+});
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Caller {
     Session {

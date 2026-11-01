@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM api_keys\n          WHERE predecessor_key_id = $1 AND state = 'pending_claim' AND NOT (id = ANY($2))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "dd9b6155ebd708aa398d3a2cfbbd31d6703e785ce1ed59b3b32db0fa80165bc4"
+}

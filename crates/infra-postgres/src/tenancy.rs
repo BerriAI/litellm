@@ -84,7 +84,7 @@ fn policy_json(policy: Option<&LimitPolicy>) -> Result<Option<serde_json::Value>
         .map_err(persistence)
 }
 
-async fn bump_org(conn: &mut PgConnection, org: OrgId) -> Result<(), TenancyError> {
+pub(crate) async fn bump_org(conn: &mut PgConnection, org: OrgId) -> Result<(), TenancyError> {
     bump(conn, &ConfigScope::Org(org))
         .await
         .map(|_| ())
@@ -92,16 +92,16 @@ async fn bump_org(conn: &mut PgConnection, org: OrgId) -> Result<(), TenancyErro
 }
 
 /// What an audited write touched.
-struct Audited<'a> {
-    action: &'a str,
-    target_kind: &'a str,
-    target_id: String,
-    org: Option<OrgId>,
-    team: Option<TeamId>,
+pub(crate) struct Audited<'a> {
+    pub(crate) action: &'a str,
+    pub(crate) target_kind: &'a str,
+    pub(crate) target_id: String,
+    pub(crate) org: Option<OrgId>,
+    pub(crate) team: Option<TeamId>,
 }
 
 /// One statement: the `audit_log` row and its `admin_audit` outbox event (same id).
-async fn record(
+pub(crate) async fn record(
     conn: &mut PgConnection,
     audit: &AuditEntry,
     what: Audited<'_>,
@@ -1089,14 +1089,19 @@ fn locked_key(
     state: &str,
     reasons: &[String],
 ) -> Result<LockedKey, TenancyError> {
+    let state = key_state(state, reasons)?;
+    Ok(LockedKey { id, org, state })
+}
+
+/// The `ApiKeyState` of a key row's `state` and `block_reasons` columns.
+pub(crate) fn key_state(state: &str, reasons: &[String]) -> Result<ApiKeyState, TenancyError> {
     let status = ApiKeyStatus::from_str(state).map_err(persistence)?;
     let reasons = reasons
         .iter()
         .map(|r| BlockReason::from_str(r))
         .collect::<Result<Vec<_>, _>>()
         .map_err(persistence)?;
-    let state = ApiKeyState::from_parts(status, reasons).map_err(persistence)?;
-    Ok(LockedKey { id, org, state })
+    ApiKeyState::from_parts(status, reasons).map_err(persistence)
 }
 
 /// The live keys of a team, locked in id order.

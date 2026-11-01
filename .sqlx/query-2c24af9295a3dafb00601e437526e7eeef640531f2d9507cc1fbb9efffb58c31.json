@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE api_keys\n                SET state = $2, key_hash = $3, key_prefix = $4,\n                    issued_at = timestamptz 'epoch' + $5::bigint * interval '1 microsecond',\n                    next_rotation_at = timestamptz 'epoch' + $5::bigint * interval '1 microsecond'\n                                       + rotation_interval_s * interval '1 second',\n                    version = version + 1, updated_at = now()\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bytea",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2c24af9295a3dafb00601e437526e7eeef640531f2d9507cc1fbb9efffb58c31"
+}

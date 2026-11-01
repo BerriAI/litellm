@@ -1,0 +1,1190 @@
+//! Key use cases and idempotency (plan Task 16; design §6.1, §8.11, §8.11.3; D18, D27, D28;
+//! Review Focus 5; ruling C2 lock order).
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use futures_util::future::join_all;
+use jiff::{SignedDuration, Timestamp};
+use litellm_app::admin::keys::{KeyRequest, Keys, OwnerRef};
+use litellm_app::admin::tenancy::Tenancy;
+use litellm_app::{OsSecretRng, UlidGen};
+use litellm_domain::authz::{Caller, KeyScope, Role, RoleScope, Subject};
+use litellm_domain::ids::{ApiKeyId, EventId, InstanceId, OrgId, TeamId, UserId};
+use litellm_domain::keys::{RotationPolicy, parse_key};
+use litellm_domain::state::api_key::ApiKeyEvent;
+use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
+use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::jobs::PgJobLock;
+use litellm_infra_postgres::keys::PgKeyRepo;
+use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
+use litellm_infra_postgres::tenancy::PgTenancyRepo;
+use litellm_ports::clock::Clock;
+use litellm_ports::jobs::{JobError, JobLock, JobName, LeaderLease};
+use litellm_ports::keys::{Issued, KeyError, KeyRepo};
+use litellm_ports::tenancy::{Actor, CascadeMode, NewProject, NewServiceAccount};
+use litellm_test_suite::pg::test_pool_sizes;
+use litellm_util::secret::SecretValue;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use tracing_subscriber::fmt::format::FmtSpan;
+use ulid::Ulid;
+
+use super::tenancy::{Harness, at, harness};
+use crate::support::{LogBuf, bounded, wait_for_lock_waiters};
+
+const LIFECYCLE_JOB: JobName = JobName("key_lifecycle");
+
+/// Business time the tests move by hand (`Clock` is a replaceable seam, §11), whole
+/// microseconds like `timestamptz`.
+#[derive(Clone)]
+struct TestClock(Arc<Mutex<Timestamp>>);
+
+impl TestClock {
+    fn new() -> TestClock {
+        let now = Timestamp::from_microsecond(Timestamp::now().as_microsecond()).unwrap();
+        TestClock(Arc::new(Mutex::new(now)))
+    }
+
+    fn advance(&self, by: SignedDuration) {
+        let mut now = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *now = now.checked_add(by).unwrap();
+    }
+}
+
+impl Clock for TestClock {
+    fn now(&self) -> Timestamp {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+type TestKeys = Keys<PgKeyRepo, PgIdempotencyRepo, PgTenancyRepo, OsSecretRng, TestClock, UlidGen>;
+
+fn keys_over(pools: &PgPools, clock: &TestClock) -> TestKeys {
+    Keys::new(
+        PgKeyRepo::new(pools),
+        PgIdempotencyRepo::new(pools),
+        PgTenancyRepo::new(pools),
+        OsSecretRng,
+        clock.clone(),
+        UlidGen,
+        RotationPolicy::default(),
+    )
+}
+
+struct Fx {
+    h: Harness,
+    clock: TestClock,
+    keys: TestKeys,
+    repo: PgKeyRepo,
+    org: OrgId,
+    team: TeamId,
+    /// A `member` of the team, owner of most test keys.
+    owner: UserId,
+    member: Actor,
+    /// The team's `team_admin`.
+    admin: Actor,
+}
+
+async fn fixture(case: &str) -> Fx {
+    let h = harness(case).await;
+    let org = h.org("acme").await;
+    let team = h.team(org, "core").await;
+    let owner = h.user("dev@example.test", None).await;
+    let member = h.member(owner, org, Some(team), Role::Member).await;
+    let lead = h.user("lead@example.test", None).await;
+    let admin = h.member(lead, org, Some(team), Role::TeamAdmin).await;
+    let clock = TestClock::new();
+    let keys = keys_over(&h.pools, &clock);
+    let repo = PgKeyRepo::new(&h.pools);
+    Fx {
+        h,
+        clock,
+        keys,
+        repo,
+        org,
+        team,
+        owner,
+        member,
+        admin,
+    }
+}
+
+fn request(team: TeamId, owner: OwnerRef) -> KeyRequest {
+    KeyRequest {
+        team,
+        project: None,
+        owner,
+        name: "ci".to_owned(),
+        scopes: BTreeSet::from([KeyScope::Inference]),
+        allowed_models: Vec::new(),
+        allowed_tags: Vec::new(),
+        default_tags: Vec::new(),
+        limit_policy: None,
+        expires_at: None,
+        rotation_interval: None,
+    }
+}
+
+fn body(name: &str) -> serde_json::Value {
+    json!({ "name": name, "scopes": ["inference"] })
+}
+
+/// An actor authenticated by an API key with its owner's (or bound) role at `team`.
+fn key_actor(
+    key: ApiKeyId,
+    owner: Option<UserId>,
+    scopes: &[KeyScope],
+    team: TeamId,
+    role: Role,
+) -> Actor {
+    Actor {
+        subject: Subject {
+            caller: Caller::Key {
+                key,
+                owner_user: owner,
+                scopes: scopes.iter().copied().collect(),
+            },
+            grants: at(role, RoleScope::Team(team)),
+        },
+        audit_id: key.to_string(),
+    }
+}
+
+/// The part after the prefix: the bytes that must never be stored or logged.
+fn secret32(issued: &Issued) -> String {
+    let (_, secret) = issued.secret.expose().rsplit_once('-').unwrap();
+    assert_eq!(secret.len(), 32);
+    secret.to_owned()
+}
+
+/// Rows of the four tables an issue writes whose text form contains `needle`.
+async fn plaintext_rows(pool: &PgPool, needle: &str) -> i64 {
+    sqlx::query_scalar!(
+        r#"SELECT (SELECT count(*) FROM api_keys t WHERE t::text LIKE '%' || $1 || '%')
+                + (SELECT count(*) FROM idempotency_keys t WHERE t::text LIKE '%' || $1 || '%')
+                + (SELECT count(*) FROM audit_log t WHERE t::text LIKE '%' || $1 || '%')
+                + (SELECT count(*) FROM event_outbox t WHERE t::text LIKE '%' || $1 || '%')
+                AS "n!""#,
+        needle
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn state_of(pool: &PgPool, key: ApiKeyId) -> String {
+    sqlx::query_scalar!(
+        "SELECT state FROM api_keys WHERE id = $1",
+        to_uuid(key.ulid())
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn grace_us(pool: &PgPool, key: ApiKeyId) -> Option<i64> {
+    sqlx::query_scalar!(
+        r#"SELECT (extract(epoch from grace_until) * 1000000)::bigint AS "us"
+             FROM api_keys WHERE id = $1"#,
+        to_uuid(key.ulid())
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn idempotency_rows(pool: &PgPool) -> i64 {
+    sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM idempotency_keys"#)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// `key_lifecycle` events about `key` with event name `event`.
+async fn lifecycle_events(pool: &PgPool, key: ApiKeyId, event: &str) -> i64 {
+    sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM event_outbox
+            WHERE kind = 'key_lifecycle' AND metadata->>'key_id' = $1
+              AND metadata->>'event' = $2"#,
+        key.to_string(),
+        event
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Key use cases over their own pools (`admin` connections), optionally with sessions that give
+/// up a lock wait after 300 ms.
+async fn own_pools(fx: &Fx, admin: u32, lock_timeout: bool) -> PgPools {
+    let url = fx.h.db.url();
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let url = if lock_timeout {
+        format!("{url}{sep}options=-c%20lock_timeout%3D300ms")
+    } else {
+        url
+    };
+    let cfg = PoolsConfig {
+        url: SecretValue::new(url),
+        read_replica_url: None,
+        sizes: PoolSizes {
+            admin,
+            ..test_pool_sizes()
+        },
+        acquire_timeout: Duration::from_secs(5),
+        analytics_statement_timeout: Duration::from_secs(30),
+        application_name: "litellm-test-keys".to_owned(),
+        close_timeout: Duration::from_secs(30),
+    };
+    PgPools::connect(&cfg).await.unwrap()
+}
+
+impl Fx {
+    fn user_key(&self, owner: UserId) -> KeyRequest {
+        request(self.team, OwnerRef::User(owner))
+    }
+
+    /// A key of the fixture's member, issued by the member.
+    async fn issue(&self, idem: &str) -> Issued {
+        self.keys
+            .create(&self.member, self.user_key(self.owner), idem, &body(idem))
+            .await
+            .unwrap()
+    }
+
+    async fn lease(&self) -> (PgJobLock, LeaderLease) {
+        let lock = PgJobLock::connect(
+            &SecretValue::new(self.h.db.url()),
+            InstanceId::new(Ulid::new()),
+            &self.h.pools,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let lease = lock.try_acquire(LIFECYCLE_JOB).await.unwrap().unwrap();
+        (lock, lease)
+    }
+
+    /// A pending claim of `predecessor` that expires `window` after now.
+    async fn pending_for(
+        &self,
+        lease: &LeaderLease,
+        predecessor: ApiKeyId,
+        window: SignedDuration,
+    ) -> ApiKeyId {
+        let id = ApiKeyId::new(Ulid::new());
+        let now = self.clock.now();
+        let created = self
+            .repo
+            .create_pending(
+                EventId::new(Ulid::new()),
+                predecessor,
+                id,
+                now.checked_add(window).unwrap(),
+                lease,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(created);
+        id
+    }
+
+    async fn pending(&self, lease: &LeaderLease, predecessor: ApiKeyId) -> ApiKeyId {
+        self.pending_for(lease, predecessor, RotationPolicy::default().claim_window)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn create_returns_plaintext_once_and_persists_only_hash() {
+    bounded(async {
+        let logs = LogBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_span_events(FmtSpan::FULL)
+            .finish();
+        let _guard = litellm_test_suite::spans::set_thread_default(subscriber);
+
+        let fx = fixture("keys_create_once").await;
+        let revision = fx.h.revision(fx.org).await;
+        let issued = fx.issue("create-1").await;
+        let text = issued.secret.expose().to_owned();
+        let parsed = parse_key(&text).unwrap();
+        let secret = secret32(&issued);
+
+        let row = sqlx::query!(
+            "SELECT state, key_hash, key_prefix, issued_at IS NOT NULL AS \"issued!\",
+                    owner_user_id, scopes
+               FROM api_keys WHERE id = $1",
+            to_uuid(issued.key.ulid())
+        )
+        .fetch_one(&fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(row.state, "active");
+        assert!(row.issued);
+        assert_eq!(
+            row.key_hash.unwrap(),
+            Sha256::digest(text.as_bytes()).to_vec()
+        );
+        assert_eq!(row.key_prefix.as_deref(), Some(&text[3..11]));
+        assert_eq!(parsed.prefix.to_string(), &text[3..11]);
+        assert_eq!(row.owner_user_id, Some(to_uuid(fx.owner.ulid())));
+        assert_eq!(row.scopes, vec!["inference".to_owned()]);
+
+        let idem = sqlx::query!(
+            "SELECT principal_id, completed, resource_id, response IS NULL AS \"empty!\"
+               FROM idempotency_keys"
+        )
+        .fetch_one(&fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(idem.principal_id, format!("user:{}", fx.owner));
+        assert!(idem.completed);
+        assert_eq!(idem.resource_id, Some(issued.key.to_string()));
+        assert!(idem.empty);
+
+        let kinds = sqlx::query_scalar!(
+            "SELECT kind FROM event_outbox
+              WHERE metadata->>'key_id' = $1 OR metadata->>'target_id' = $1
+              ORDER BY created_seq",
+            issued.key.to_string()
+        )
+        .fetch_all(&fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(kinds, ["key_lifecycle", "admin_audit"]);
+        assert_eq!(lifecycle_events(&fx.h.pool, issued.key, "create").await, 1);
+        assert_eq!(fx.h.revision(fx.org).await, revision + 1);
+
+        for needle in [secret.as_str(), text.as_str()] {
+            assert_eq!(plaintext_rows(&fx.h.pool, needle).await, 0, "stored");
+        }
+        assert!(!format!("{issued:?}").contains(&secret));
+        let logged = logs.text();
+        assert!(logged.contains("key_issued"), "capture saw nothing");
+        assert!(logged.contains(&text[3..11]), "the prefix is loggable");
+        assert!(!logged.contains(&secret), "the secret was logged");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn same_idempotency_key_different_request_is_422() {
+    bounded(async {
+        let fx = fixture("keys_idem_mismatch").await;
+        let req = fx.user_key(fx.owner);
+        let first = fx
+            .keys
+            .create(&fx.member, req.clone(), "idem-1", &body("a"))
+            .await
+            .unwrap();
+        let other = fx
+            .keys
+            .create(&fx.member, req.clone(), "idem-1", &body("b"))
+            .await;
+        assert_eq!(other, Err(KeyError::IdempotencyMismatch));
+        // Secret members are not part of the digest; member order is not either.
+        let same = json!({ "scopes": ["inference"], "key": "sk-chosen", "name": "a" });
+        let again = fx.keys.create(&fx.member, req, "idem-1", &same).await;
+        assert_eq!(again, Err(KeyError::SecretAlreadyIssued { key: first.key }));
+        let keys = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM api_keys"#)
+            .fetch_one(&fx.h.pool)
+            .await
+            .unwrap();
+        assert_eq!(keys, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn retry_after_success_is_409_with_key_id() {
+    bounded(async {
+        let fx = fixture("keys_retry_409").await;
+        let first = fx.issue("idem-r").await;
+        let retry = fx
+            .keys
+            .create(&fx.member, fx.user_key(fx.owner), "idem-r", &body("idem-r"))
+            .await;
+        assert_eq!(retry, Err(KeyError::SecretAlreadyIssued { key: first.key }));
+        let hashes = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM api_keys WHERE key_hash IS NOT NULL"#
+        )
+        .fetch_one(&fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(hashes, 1);
+        assert_eq!(idempotency_rows(&fx.h.pool).await, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rolled_back_issue_can_retry_with_same_key() {
+    bounded(async {
+        let fx = fixture("keys_rollback_retry").await;
+        let pools = own_pools(&fx, 1, true).await;
+        let keys = keys_over(&pools, &fx.clock);
+
+        // A concurrent transaction holds the team row; the issue gives up after 300 ms.
+        let mut blocker = fx.h.pool.begin().await.unwrap();
+        sqlx::query!(
+            "SELECT id FROM teams WHERE id = $1 FOR UPDATE",
+            to_uuid(fx.team.ulid())
+        )
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+        let req = fx.user_key(fx.owner);
+        match keys
+            .create(&fx.member, req.clone(), "idem-rb", &body("rb"))
+            .await
+        {
+            Err(KeyError::Persistence(msg)) => assert!(msg.contains("lock timeout"), "{msg}"),
+            other => panic!("expected the lock timeout to abort the issue, got {other:?}"),
+        }
+        blocker.rollback().await.unwrap();
+        assert_eq!(idempotency_rows(&fx.h.pool).await, 0);
+
+        let issued = keys
+            .create(&fx.member, req, "idem-rb", &body("rb"))
+            .await
+            .unwrap();
+        assert_eq!(state_of(&fx.h.pool, issued.key).await, "active");
+        assert_eq!(idempotency_rows(&fx.h.pool).await, 1);
+        pools.close().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rotate_requires_active_and_revokes_existing_pending() {
+    bounded(async {
+        let fx = fixture("keys_rotate").await;
+        let k = fx.issue("c1").await;
+        let (lock, lease) = fx.lease().await;
+        let pending = fx.pending(&lease, k.key).await;
+        lock.close().await;
+
+        let next = fx
+            .keys
+            .rotate(&fx.member, k.key, "r1", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(state_of(&fx.h.pool, pending).await, "revoked");
+        assert_eq!(state_of(&fx.h.pool, k.key).await, "rotating");
+        let grace = fx
+            .clock
+            .now()
+            .checked_add(SignedDuration::from_hours(24))
+            .unwrap();
+        assert_eq!(
+            grace_us(&fx.h.pool, k.key).await,
+            Some(grace.as_microsecond())
+        );
+        let succ = sqlx::query!(
+            "SELECT state, predecessor_key_id, key_hash FROM api_keys WHERE id = $1",
+            to_uuid(next.key.ulid())
+        )
+        .fetch_one(&fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(succ.state, "active");
+        assert_eq!(succ.predecessor_key_id, Some(to_uuid(k.key.ulid())));
+        assert_eq!(
+            succ.key_hash.unwrap(),
+            Sha256::digest(next.secret.expose().as_bytes()).to_vec()
+        );
+        let revoked = sqlx::query_scalar!(
+            r#"SELECT metadata->'revoked_key_ids' AS "ids!" FROM event_outbox
+                WHERE kind = 'key_lifecycle' AND metadata->>'event' = 'rotate'"#
+        )
+        .fetch_one(&fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(revoked, json!([pending.to_string()]));
+
+        let again = fx.keys.rotate(&fx.member, k.key, "r2", &json!({})).await;
+        assert!(
+            matches!(again, Err(KeyError::InvalidTransition(_))),
+            "{again:?}"
+        );
+        let retry = fx.keys.rotate(&fx.member, k.key, "r1", &json!({})).await;
+        assert_eq!(retry, Err(KeyError::SecretAlreadyIssued { key: next.key }));
+        for secret in [secret32(&k), secret32(&next)] {
+            assert_eq!(plaintext_rows(&fx.h.pool, &secret).await, 0);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rotation_successor_keeps_owner_and_bound_role() {
+    bounded(async {
+        let fx = fixture("keys_successor_owner").await;
+        let sa =
+            fx.h.tenancy
+                .create_service_account(
+                    &fx.admin,
+                    NewServiceAccount {
+                        team: fx.team,
+                        name: "bot".to_owned(),
+                        role: Role::Member,
+                    },
+                )
+                .await
+                .unwrap();
+        let sa_key = fx
+            .keys
+            .create(
+                &fx.admin,
+                request(fx.team, OwnerRef::ServiceAccount(sa)),
+                "sa-1",
+                &body("sa"),
+            )
+            .await
+            .unwrap();
+        let user_key = fx.issue("u-1").await;
+        let (lock, lease) = fx.lease().await;
+        let sa_pending = fx.pending(&lease, sa_key.key).await;
+        lock.close().await;
+        let sa_next = fx
+            .keys
+            .rotate(&fx.admin, sa_key.key, "sa-r", &json!({}))
+            .await
+            .unwrap();
+        let user_next = fx
+            .keys
+            .rotate(&fx.admin, user_key.key, "u-r", &json!({}))
+            .await
+            .unwrap();
+
+        let owners = |id: ApiKeyId| {
+            let pool = fx.h.pool.clone();
+            async move {
+                let r = sqlx::query!(
+                    "SELECT owner_user_id, owner_service_account_id, bound_role, scopes
+                       FROM api_keys WHERE id = $1",
+                    to_uuid(id.ulid())
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                (
+                    r.owner_user_id,
+                    r.owner_service_account_id,
+                    r.bound_role,
+                    r.scopes,
+                )
+            }
+        };
+        let sa_owner = (
+            None,
+            Some(to_uuid(sa.ulid())),
+            Some("member".to_owned()),
+            vec!["inference".to_owned(), "key:claim_self".to_owned()],
+        );
+        for id in [sa_key.key, sa_pending, sa_next.key] {
+            assert_eq!(owners(id).await, sa_owner, "{id}");
+        }
+        let user_owner = (
+            Some(to_uuid(fx.owner.ulid())),
+            None,
+            None,
+            vec!["inference".to_owned()],
+        );
+        for id in [user_key.key, user_next.key] {
+            assert_eq!(owners(id).await, user_owner, "{id}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pending_claim_survives_restart_and_has_no_secret() {
+    bounded(async {
+        let fx = fixture("keys_pending_restart").await;
+        let k = fx.issue("c1").await;
+        let (lock, lease) = fx.lease().await;
+        let pending = fx.pending(&lease, k.key).await;
+        // A retried job run creates nothing more (one pending claim per predecessor).
+        let retried = fx
+            .repo
+            .create_pending(
+                EventId::new(Ulid::new()),
+                k.key,
+                ApiKeyId::new(Ulid::new()),
+                fx.clock
+                    .now()
+                    .checked_add(SignedDuration::from_hours(1))
+                    .unwrap(),
+                &lease,
+                fx.clock.now(),
+            )
+            .await
+            .unwrap();
+        assert!(!retried);
+        lock.close().await;
+        let row = sqlx::query!(
+            "SELECT state, issued_at IS NULL AS \"no_issued!\", key_hash, key_prefix,
+                    predecessor_key_id, owner_user_id
+               FROM api_keys WHERE predecessor_key_id = $1",
+            to_uuid(k.key.ulid())
+        )
+        .fetch_all(&fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(row.len(), 1);
+        let row = &row[0];
+        assert_eq!(row.state, "pending_claim");
+        assert!(row.no_issued);
+        assert_eq!(row.key_hash, None);
+        assert_eq!(row.key_prefix, None);
+        assert_eq!(row.owner_user_id, Some(to_uuid(fx.owner.ulid())));
+        assert_eq!(
+            lifecycle_events(&fx.h.pool, pending, "rotation_pending").await,
+            1
+        );
+
+        // Restart: every application object and pool goes away; nothing of the claim was in
+        // memory, so a new process claims it.
+        let Fx {
+            h,
+            clock,
+            keys,
+            repo,
+            admin,
+            ..
+        } = fx;
+        drop(keys);
+        drop(repo);
+        h.pools.close().await.unwrap();
+        let cfg = PoolsConfig {
+            url: SecretValue::new(h.db.url()),
+            read_replica_url: None,
+            sizes: test_pool_sizes(),
+            acquire_timeout: Duration::from_secs(5),
+            analytics_statement_timeout: Duration::from_secs(30),
+            application_name: "litellm-test-keys-restarted".to_owned(),
+            close_timeout: Duration::from_secs(30),
+        };
+        let pools = PgPools::connect(&cfg).await.unwrap();
+        let keys = keys_over(&pools, &clock);
+        let issued = keys
+            .claim(&admin, pending, "claim-1", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(issued.key, pending);
+        assert_eq!(state_of(&h.pool, pending).await, "active");
+        assert_eq!(state_of(&h.pool, k.key).await, "rotating");
+        let hash = sqlx::query_scalar!(
+            "SELECT key_hash FROM api_keys WHERE id = $1",
+            to_uuid(pending.ulid())
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            hash.unwrap(),
+            Sha256::digest(issued.secret.expose().as_bytes()).to_vec()
+        );
+        pools.close().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn claim_is_issued_at_most_once_and_never_persists_plaintext() {
+    bounded(async {
+        let fx = fixture("keys_claim_once").await;
+        let k = fx.issue("c1").await;
+        let (lock, lease) = fx.lease().await;
+        let pending = fx.pending(&lease, k.key).await;
+        lock.close().await;
+
+        let pools = own_pools(&fx, 8, false).await;
+        let keys = keys_over(&pools, &fx.clock);
+        let keys = &keys;
+        let admin = &fx.admin;
+        let attempts = (0..8).map(|i| async move {
+            let idem = if i < 4 {
+                "same".to_owned()
+            } else {
+                format!("other-{i}")
+            };
+            keys.claim(admin, pending, &idem, &json!({})).await
+        });
+        let results = join_all(attempts).await;
+        let issued: Vec<&Issued> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+        assert_eq!(issued.len(), 1, "{results:?}");
+        assert_eq!(issued[0].key, pending);
+        for r in &results {
+            match r {
+                Ok(_) => {}
+                Err(KeyError::SecretAlreadyIssued { key }) => assert_eq!(*key, pending),
+                Err(KeyError::InvalidTransition(_)) => {}
+                Err(other) => panic!("unexpected claim outcome {other:?}"),
+            }
+        }
+        assert_eq!(lifecycle_events(&fx.h.pool, pending, "claim").await, 1);
+        let secret = secret32(issued[0]);
+        assert_eq!(plaintext_rows(&fx.h.pool, &secret).await, 0);
+        assert_eq!(
+            plaintext_rows(&fx.h.pool, issued[0].secret.expose()).await,
+            0
+        );
+        pools.close().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn claim_rechecks_owner_and_expiry() {
+    bounded(async {
+        let fx = fixture("keys_claim_rechecks").await;
+        let k1 = fx.issue("c1").await;
+        let other = fx.h.user("ops@example.test", None).await;
+        let other_member =
+            fx.h.member(other, fx.org, Some(fx.team), Role::Member)
+                .await;
+        let k2 = fx
+            .keys
+            .create(&other_member, fx.user_key(other), "c2", &body("c2"))
+            .await
+            .unwrap();
+        let (lock, lease) = fx.lease().await;
+        let p1 = fx.pending(&lease, k1.key).await;
+        let p2 = fx
+            .pending_for(&lease, k2.key, SignedDuration::from_hours(1))
+            .await;
+        lock.close().await;
+        let records = idempotency_rows(&fx.h.pool).await;
+
+        fx.h.tenancy
+            .disable_user(&fx.h.root, fx.owner)
+            .await
+            .unwrap();
+        let disabled = fx.keys.claim(&fx.admin, p1, "claim-1", &json!({})).await;
+        assert_eq!(disabled, Err(KeyError::OwnerUnavailable));
+
+        fx.clock.advance(SignedDuration::from_hours(2));
+        let late = fx.keys.claim(&fx.admin, p2, "claim-2", &json!({})).await;
+        assert_eq!(late, Err(KeyError::ClaimExpired));
+        assert_eq!(state_of(&fx.h.pool, k2.key).await, "active");
+        assert_eq!(grace_us(&fx.h.pool, k2.key).await, None);
+        assert_eq!(state_of(&fx.h.pool, p2).await, "pending_claim");
+        assert_eq!(idempotency_rows(&fx.h.pool).await, records);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn service_account_predecessor_claims_only_itself() {
+    bounded(async {
+        let fx = fixture("keys_sa_claim_self").await;
+        let sa =
+            fx.h.tenancy
+                .create_service_account(
+                    &fx.admin,
+                    NewServiceAccount {
+                        team: fx.team,
+                        name: "bot".to_owned(),
+                        role: Role::Member,
+                    },
+                )
+                .await
+                .unwrap();
+        let sa_req = request(fx.team, OwnerRef::ServiceAccount(sa));
+        let k1 = fx
+            .keys
+            .create(&fx.admin, sa_req.clone(), "s1", &body("s1"))
+            .await
+            .unwrap();
+        let k2 = fx
+            .keys
+            .create(&fx.admin, sa_req.clone(), "s2", &body("s2"))
+            .await
+            .unwrap();
+        let (lock, lease) = fx.lease().await;
+        let p1 = fx.pending(&lease, k1.key).await;
+        let p2 = fx.pending(&lease, k2.key).await;
+        lock.close().await;
+
+        // The key authenticates with the scopes stored on it and the ServiceAccount's role.
+        let bot = key_actor(
+            k1.key,
+            None,
+            &[KeyScope::Inference, KeyScope::KeyClaimSelf],
+            fx.team,
+            Role::Member,
+        );
+        let mine = fx.keys.claim(&bot, p1, "b1", &json!({})).await.unwrap();
+        assert_eq!(mine.key, p1);
+        assert_eq!(state_of(&fx.h.pool, p1).await, "active");
+
+        let theirs = fx.keys.claim(&bot, p2, "b2", &json!({})).await;
+        assert_eq!(theirs, Err(KeyError::Forbidden));
+        let rotate = fx.keys.rotate(&bot, k2.key, "b3", &json!({})).await;
+        assert_eq!(rotate, Err(KeyError::Forbidden));
+        let create = fx.keys.create(&bot, sa_req, "b4", &body("b4")).await;
+        assert_eq!(create, Err(KeyError::Forbidden));
+        assert_eq!(fx.keys.revoke(&bot, k2.key).await, Err(KeyError::Forbidden));
+        assert_eq!(state_of(&fx.h.pool, p2).await, "pending_claim");
+        assert_eq!(state_of(&fx.h.pool, k2.key).await, "active");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn lost_response_recovery_by_revoke_and_reissue() {
+    bounded(async {
+        let fx = fixture("keys_lost_response").await;
+        let mut req = fx.user_key(fx.owner);
+        req.scopes = BTreeSet::from([KeyScope::Inference, KeyScope::AdminWrite]);
+        let k = fx
+            .keys
+            .create(&fx.member, req, "l1", &body("l1"))
+            .await
+            .unwrap();
+        let (lock, lease) = fx.lease().await;
+        let pending = fx.pending(&lease, k.key).await;
+        lock.close().await;
+        let lost = fx
+            .keys
+            .claim(&fx.admin, pending, "l2", &json!({}))
+            .await
+            .unwrap();
+        drop(lost);
+        let grace = grace_us(&fx.h.pool, k.key).await;
+        assert!(grace.is_some());
+
+        // The old key, still in its grace period, revokes the successor nobody received.
+        let old = key_actor(
+            k.key,
+            Some(fx.owner),
+            &[KeyScope::Inference, KeyScope::AdminWrite],
+            fx.team,
+            Role::Member,
+        );
+        fx.keys.revoke(&old, pending).await.unwrap();
+        assert_eq!(state_of(&fx.h.pool, pending).await, "revoked");
+        let rotate = fx.keys.rotate(&old, k.key, "l3", &json!({})).await;
+        assert!(
+            matches!(rotate, Err(KeyError::InvalidTransition(_))),
+            "{rotate:?}"
+        );
+        let fresh = fx
+            .keys
+            .create(&fx.admin, fx.user_key(fx.owner), "l4", &body("l4"))
+            .await
+            .unwrap();
+        assert_eq!(state_of(&fx.h.pool, fresh.key).await, "active");
+        assert_eq!(state_of(&fx.h.pool, k.key).await, "rotating");
+        assert_eq!(grace_us(&fx.h.pool, k.key).await, grace);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn active_record_cannot_be_claimed_again_after_idempotency_expiry() {
+    bounded(async {
+        let fx = fixture("keys_reclaim").await;
+        let k = fx.issue("c1").await;
+        let (lock, lease) = fx.lease().await;
+        let pending = fx.pending(&lease, k.key).await;
+        lock.close().await;
+        fx.keys
+            .claim(&fx.admin, pending, "x", &json!({}))
+            .await
+            .unwrap();
+
+        // Expired but not yet cleaned up: the record no longer answers, the state does.
+        sqlx::query!(
+            "UPDATE idempotency_keys SET expires_at = now() - interval '1 second' WHERE key = 'x'"
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        let expired = fx.keys.claim(&fx.admin, pending, "x", &json!({})).await;
+        assert!(
+            matches!(expired, Err(KeyError::InvalidTransition(_))),
+            "{expired:?}"
+        );
+        sqlx::query!("DELETE FROM idempotency_keys")
+            .execute(&fx.h.pool)
+            .await
+            .unwrap();
+        let deleted = fx.keys.claim(&fx.admin, pending, "x", &json!({})).await;
+        assert!(
+            matches!(deleted, Err(KeyError::InvalidTransition(_))),
+            "{deleted:?}"
+        );
+        let hashes = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM event_outbox
+                WHERE kind = 'key_lifecycle' AND metadata->>'event' = 'claim'"#
+        )
+        .fetch_one(&fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(hashes, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn keys_authorize_before_revealing_and_respect_the_owner_ceiling() {
+    bounded(async {
+        let fx = fixture("keys_authorize_first").await;
+        let missing = ApiKeyId::new(Ulid::new());
+        assert_eq!(
+            fx.keys.revoke(&fx.admin, missing).await,
+            Err(KeyError::Forbidden)
+        );
+        assert_eq!(
+            fx.keys.claim(&fx.admin, missing, "m", &json!({})).await,
+            Err(KeyError::Forbidden)
+        );
+        assert_eq!(
+            fx.keys.revoke(&fx.h.root, missing).await,
+            Err(KeyError::NotFound)
+        );
+
+        // Another organization's key is as invisible as a missing one.
+        let org2 = fx.h.org("globex").await;
+        let team2 = fx.h.team(org2, "core").await;
+        let stranger = fx.h.user("x@globex.test", None).await;
+        fx.h.member(stranger, org2, Some(team2), Role::Member).await;
+        let foreign = fx
+            .keys
+            .create(
+                &fx.h.root,
+                request(team2, OwnerRef::User(stranger)),
+                "f1",
+                &body("f1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fx.keys.revoke(&fx.admin, foreign.key).await,
+            Err(KeyError::Forbidden)
+        );
+        assert_eq!(
+            fx.keys
+                .rotate(&fx.admin, foreign.key, "f2", &json!({}))
+                .await,
+            Err(KeyError::Forbidden)
+        );
+        assert_eq!(state_of(&fx.h.pool, foreign.key).await, "active");
+
+        // The issuer receives a secret that acts as the owner: a team admin cannot mint one for
+        // the organization's admin, and a member only for themselves.
+        let boss = fx.h.user("boss@example.test", None).await;
+        fx.h.member(boss, fx.org, None, Role::OrgAdmin).await;
+        assert_eq!(
+            fx.keys
+                .create(&fx.admin, fx.user_key(boss), "b1", &body("b1"))
+                .await,
+            Err(KeyError::Forbidden)
+        );
+        assert_eq!(
+            fx.keys
+                .create(&fx.member, fx.user_key(boss), "b2", &body("b2"))
+                .await,
+            Err(KeyError::Forbidden)
+        );
+        let boss_key = fx
+            .keys
+            .create(&fx.h.root, fx.user_key(boss), "b3", &body("b3"))
+            .await
+            .unwrap();
+        assert_eq!(
+            fx.keys
+                .rotate(&fx.admin, boss_key.key, "b4", &json!({}))
+                .await,
+            Err(KeyError::Forbidden)
+        );
+
+        // A project of another team, and a claim-self scope on a user key, are refused.
+        let project2 =
+            fx.h.tenancy
+                .create_project(
+                    &fx.h.root,
+                    NewProject {
+                        team: team2,
+                        name: "p".to_owned(),
+                    },
+                )
+                .await
+                .unwrap();
+        let mut cross: KeyRequest = fx.user_key(fx.owner);
+        cross.project = Some(project2);
+        assert_eq!(
+            fx.keys.create(&fx.admin, cross, "p1", &body("p1")).await,
+            Err(KeyError::Forbidden)
+        );
+        let mut claim_self = fx.user_key(fx.owner);
+        claim_self.scopes.insert(KeyScope::KeyClaimSelf);
+        assert!(matches!(
+            fx.keys
+                .create(&fx.member, claim_self, "p2", &body("p2"))
+                .await,
+            Err(KeyError::Validation(_))
+        ));
+        assert_eq!(idempotency_rows(&fx.h.pool).await, 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn revoke_block_unblock_follow_the_state_machine() {
+    bounded(async {
+        let fx = fixture("keys_state_changes").await;
+        let k = fx.issue("c1").await;
+        let revision = fx.h.revision(fx.org).await;
+        let audit = fx.h.audit_rows().await;
+        fx.keys.block(&fx.admin, k.key).await.unwrap();
+        let blocked = sqlx::query!(
+            "SELECT state, block_reasons FROM api_keys WHERE id = $1",
+            to_uuid(k.key.ulid())
+        )
+        .fetch_one(&fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (blocked.state, blocked.block_reasons),
+            ("blocked".to_owned(), vec!["admin".to_owned()])
+        );
+        fx.keys.unblock(&fx.admin, k.key).await.unwrap();
+        assert_eq!(state_of(&fx.h.pool, k.key).await, "active");
+        fx.keys.revoke(&fx.member, k.key).await.unwrap();
+        assert_eq!(state_of(&fx.h.pool, k.key).await, "revoked");
+        let again = fx.keys.revoke(&fx.member, k.key).await;
+        assert!(
+            matches!(again, Err(KeyError::InvalidTransition(_))),
+            "{again:?}"
+        );
+        for event in ["block", "unblock", "revoke"] {
+            assert_eq!(
+                lifecycle_events(&fx.h.pool, k.key, event).await,
+                1,
+                "{event}"
+            );
+        }
+        assert_eq!(fx.h.audit_rows().await, audit + 3);
+        assert_eq!(fx.h.revision(fx.org).await, revision + 3);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn lifecycle_transitions_apply_only_when_due() {
+    bounded(async {
+        let fx = fixture("keys_lifecycle_due").await;
+        let k = fx.issue("c1").await;
+        fx.keys
+            .rotate(&fx.member, k.key, "r1", &json!({}))
+            .await
+            .unwrap();
+        let (lock, lease) = fx.lease().await;
+        let now = fx.clock.now();
+        let early = fx
+            .repo
+            .apply_lifecycle(
+                EventId::new(Ulid::new()),
+                k.key,
+                ApiKeyEvent::GraceElapsed,
+                &lease,
+                now,
+            )
+            .await;
+        assert_eq!(early, Ok(false));
+        assert_eq!(state_of(&fx.h.pool, k.key).await, "rotating");
+        let later = now.checked_add(SignedDuration::from_hours(25)).unwrap();
+        let due = fx
+            .repo
+            .apply_lifecycle(
+                EventId::new(Ulid::new()),
+                k.key,
+                ApiKeyEvent::GraceElapsed,
+                &lease,
+                later,
+            )
+            .await;
+        assert_eq!(due, Ok(true));
+        assert_eq!(state_of(&fx.h.pool, k.key).await, "expired");
+        assert_eq!(
+            lifecycle_events(&fx.h.pool, k.key, "grace_elapsed").await,
+            1
+        );
+
+        // A deposed leader writes nothing.
+        lock.release(&lease).await.unwrap();
+        let current = lock.try_acquire(LIFECYCLE_JOB).await.unwrap().unwrap();
+        let stale = fx
+            .repo
+            .create_pending(
+                EventId::new(Ulid::new()),
+                k.key,
+                ApiKeyId::new(Ulid::new()),
+                later,
+                &lease,
+                later,
+            )
+            .await;
+        assert!(
+            matches!(stale, Err(KeyError::Fenced(JobError::Fenced { .. }))),
+            "{stale:?}"
+        );
+        lock.release(&current).await.unwrap();
+        lock.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn issuing_racing_a_team_deletion_never_leaves_a_live_key() {
+    bounded(async {
+        let fx = fixture("keys_race_team_delete").await;
+        let pools = own_pools(&fx, 2, false).await;
+        let keys = keys_over(&pools, &fx.clock);
+        let tenancy = Tenancy::new(PgTenancyRepo::new(&pools), UlidGen);
+
+        // Pin the interleaving: the issue holds the team `FOR KEY SHARE` and waits on the owner
+        // row; the deletion then waits on the team; only then does the owner row come free.
+        let mut blocker = fx.h.pool.begin().await.unwrap();
+        sqlx::query!(
+            "SELECT id FROM users WHERE id = $1 FOR UPDATE",
+            to_uuid(fx.owner.ulid())
+        )
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+        let race = body("race");
+        let issue = keys.create(&fx.member, fx.user_key(fx.owner), "race", &race);
+        let delete = async {
+            wait_for_lock_waiters(&fx.h.pool, 1).await;
+            tenancy
+                .delete_team(&fx.h.root, fx.team, CascadeMode::Revoke)
+                .await
+        };
+        let release = async {
+            wait_for_lock_waiters(&fx.h.pool, 2).await;
+            blocker.commit().await.unwrap();
+        };
+        let (issued, deleted, ()) = tokio::join!(issue, delete, release);
+        let issued = issued.unwrap();
+        let effects = deleted.unwrap();
+        assert_eq!(effects.revoked_keys, 1);
+        assert_eq!(state_of(&fx.h.pool, issued.key).await, "revoked");
+        pools.close().await.unwrap();
+    })
+    .await;
+}

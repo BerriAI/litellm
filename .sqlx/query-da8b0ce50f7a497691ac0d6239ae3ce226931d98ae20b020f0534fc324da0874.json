@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (SELECT count(*) FROM api_keys t WHERE t::text LIKE '%' || $1 || '%')\n                + (SELECT count(*) FROM idempotency_keys t WHERE t::text LIKE '%' || $1 || '%')\n                + (SELECT count(*) FROM audit_log t WHERE t::text LIKE '%' || $1 || '%')\n                + (SELECT count(*) FROM event_outbox t WHERE t::text LIKE '%' || $1 || '%')\n                AS \"n!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "da8b0ce50f7a497691ac0d6239ae3ce226931d98ae20b020f0534fc324da0874"
+}

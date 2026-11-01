@@ -269,14 +269,19 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
     }
 
     pub(super) fn audit(&self, actor: &Actor) -> AuditEntry {
-        AuditEntry {
-            id: EventId::new(self.ids.ulid()),
-            actor_kind: match actor.subject.caller {
-                Caller::Session { .. } => AuditActorKind::User,
-                Caller::Key { .. } => AuditActorKind::Key,
-            },
-            actor_id: actor.audit_id.clone(),
-        }
+        audit_entry(actor, EventId::new(self.ids.ulid()))
+    }
+}
+
+/// The audit record `id` of a write by `actor`.
+pub(super) fn audit_entry(actor: &Actor, id: EventId) -> AuditEntry {
+    AuditEntry {
+        id,
+        actor_kind: match actor.subject.caller {
+            Caller::Session { .. } => AuditActorKind::User,
+            Caller::Key { .. } => AuditActorKind::Key,
+        },
+        actor_id: actor.audit_id.clone(),
     }
 }
 

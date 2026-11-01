@@ -1,0 +1,231 @@
+//! Key issuance, rotation, claim and state writes (design §6.1, §8.11.3; plan Task 16, D18, D27,
+//! D28).
+//!
+//! Each write method is one transaction. Issuing methods (`create`, `rotate`, `claim`) first take
+//! the caller's idempotency slot (`idempotency_keys`, `completed = true`, the key id as
+//! `resource_id`; a live record of the same key answers `SecretAlreadyIssued` or
+//! `IdempotencyMismatch` and the transaction writes nothing), so a rolled-back issue leaves no
+//! record. Only the key's sha256 hash and prefix are persisted. Every state change writes a
+//! `key_lifecycle` outbox event (ids and time only); management writes also record an
+//! `audit_log` row with its `admin_audit` event and bump the key's organization revision (D17).
+//!
+//! Lock order (ruling C2): organization → team → project → owner user → its covering membership
+//! or the owning ServiceAccount (all `FOR KEY SHARE`, each re-checked live, the owner `active`)
+//! → keys `FOR UPDATE` in id order. Lifecycle cascades lock parents `FOR UPDATE` in the same
+//! order, so an issue either commits before a cascade scans the keys or sees the parent gone.
+//! A successor (rotation or pending claim) copies its predecessor's owner and bound role: the
+//! successor row is built from the predecessor row, never from caller input.
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::time::Duration;
+
+use jiff::Timestamp;
+use litellm_domain::authz::{KeyScope, Role, Target};
+use litellm_domain::ids::{ApiKeyId, EventId, ProjectId, ServiceAccountId, TeamId, UserId};
+use litellm_domain::keys::{KeyHash, KeyPrefix};
+use litellm_domain::limits::LimitPolicy;
+use litellm_domain::state::InvalidTransition;
+use litellm_domain::state::api_key::{ApiKeyEvent, ApiKeyState, BlockReason};
+use litellm_util::secret::SecretValue;
+
+use crate::idempotency::IdempotencyKey;
+use crate::jobs::{JobError, LeaderLease};
+use crate::tenancy::{AuditEntry, TenancyError};
+
+/// Who a key belongs to. A ServiceAccount's key carries the role bound to it at creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyOwner {
+    User(UserId),
+    ServiceAccount(ServiceAccountId, Role),
+}
+
+/// A key to issue; the owner's role comes from the database, not from the caller.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewKey {
+    pub id: ApiKeyId,
+    pub team: TeamId,
+    pub project: Option<ProjectId>,
+    pub owner: KeyOwner,
+    pub name: String,
+    pub scopes: BTreeSet<KeyScope>,
+    pub allowed_models: Vec<String>,
+    pub allowed_tags: Vec<String>,
+    pub default_tags: Vec<String>,
+    pub limit_policy: Option<LimitPolicy>,
+    pub expires_at: Option<Timestamp>,
+    /// Periodic rotation (D27): the first `next_rotation_at` is issue time plus this.
+    pub rotation_interval: Option<Duration>,
+}
+
+/// The persisted form of a freshly rendered key.
+#[derive(Debug, Clone, Copy)]
+pub struct IssuedSecret {
+    pub hash: KeyHash,
+    pub prefix: KeyPrefix,
+}
+
+/// The one response that carries a key's plaintext (`SecretValue`: redacted in `Debug`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issued {
+    pub key: ApiKeyId,
+    pub secret: SecretValue,
+}
+
+/// The audit record, `key_lifecycle` event id and business time of one management write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyWrite {
+    pub audit: AuditEntry,
+    pub event: EventId,
+    pub now: Timestamp,
+}
+
+/// A live key as its rows say: its authorization target (`key` is its own id), owner,
+/// predecessor and state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredKey {
+    pub target: Target,
+    pub owner: KeyOwner,
+    pub predecessor: Option<ApiKeyId>,
+    pub state: ApiKeyState,
+}
+
+/// The team and bound role of a live ServiceAccount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceAccountInfo {
+    pub team: TeamId,
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum KeyError {
+    #[error("not permitted")]
+    Forbidden,
+    #[error("not found")]
+    NotFound,
+    #[error(transparent)]
+    InvalidTransition(InvalidTransition),
+    /// A retry of a committed issue (409 `secret_already_issued`); the secret is not shown again.
+    #[error("secret already issued for key {key}")]
+    SecretAlreadyIssued { key: ApiKeyId },
+    /// The idempotency key was used with a different request (422).
+    #[error("idempotency key reused with a different request")]
+    IdempotencyMismatch,
+    #[error("claim window has passed")]
+    ClaimExpired,
+    /// The owner user is not active or no longer a member covering the key's team, or the
+    /// owning ServiceAccount is disabled.
+    #[error("key owner is unavailable")]
+    OwnerUnavailable,
+    #[error("invalid input: {0}")]
+    Validation(String),
+    /// A job write whose lease is no longer current; the run must stop.
+    #[error(transparent)]
+    Fenced(JobError),
+    #[error("persistence failed: {0}")]
+    Persistence(String),
+}
+
+impl From<TenancyError> for KeyError {
+    fn from(e: TenancyError) -> KeyError {
+        match e {
+            TenancyError::Forbidden | TenancyError::RoleAboveActor => KeyError::Forbidden,
+            TenancyError::NotFound => KeyError::NotFound,
+            TenancyError::Validation(why) => KeyError::Validation(why),
+            TenancyError::Persistence(why) => KeyError::Persistence(why),
+            other @ (TenancyError::Conflict(_) | TenancyError::CascadeConflict { .. }) => {
+                KeyError::Persistence(other.to_string())
+            }
+        }
+    }
+}
+
+/// Key persistence. Ids come from the caller; each write method is one transaction.
+pub trait KeyRepo: Send + Sync {
+    /// A live key (`NotFound` if missing or deleted).
+    fn load(&self, id: ApiKeyId) -> impl Future<Output = Result<StoredKey, KeyError>> + Send;
+
+    /// A live ServiceAccount (`NotFound` if missing or deleted).
+    fn service_account(
+        &self,
+        id: ServiceAccountId,
+    ) -> impl Future<Output = Result<ServiceAccountInfo, KeyError>> + Send;
+
+    /// Issues an `active` key.
+    fn create(
+        &self,
+        w: &KeyWrite,
+        k: &NewKey,
+        s: &IssuedSecret,
+        idem: &IdempotencyKey,
+    ) -> impl Future<Output = Result<(), KeyError>> + Send;
+
+    /// Issues `new_id` as the successor of the `active` predecessor, which becomes `rotating`
+    /// until `grace_until`; the predecessor's pending claim, if any, is revoked.
+    fn rotate(
+        &self,
+        w: &KeyWrite,
+        predecessor: ApiKeyId,
+        new_id: ApiKeyId,
+        s: &IssuedSecret,
+        grace_until: Timestamp,
+        idem: &IdempotencyKey,
+    ) -> impl Future<Output = Result<(), KeyError>> + Send;
+
+    /// Periodic rotation (D27): a `pending_claim` successor without secret. A predecessor with
+    /// a pending claim already keeps it (`false`, nothing written).
+    fn create_pending(
+        &self,
+        event: EventId,
+        predecessor: ApiKeyId,
+        new_id: ApiKeyId,
+        claim_expires_at: Timestamp,
+        lease: &LeaderLease,
+        now: Timestamp,
+    ) -> impl Future<Output = Result<bool, KeyError>> + Send;
+
+    /// Issues the secret of a pending claim: the owner must still be available, the record
+    /// unexpired (`ClaimExpired`, nothing written) and the predecessor `active`; the
+    /// predecessor becomes `rotating` until `grace_until`.
+    fn claim(
+        &self,
+        w: &KeyWrite,
+        pending: ApiKeyId,
+        s: &IssuedSecret,
+        grace_until: Timestamp,
+        idem: &IdempotencyKey,
+    ) -> impl Future<Output = Result<(), KeyError>> + Send;
+
+    /// Revokes a key (a pending claim is cancelled).
+    fn revoke(
+        &self,
+        w: &KeyWrite,
+        key: ApiKeyId,
+    ) -> impl Future<Output = Result<(), KeyError>> + Send;
+
+    fn block(
+        &self,
+        w: &KeyWrite,
+        key: ApiKeyId,
+        reason: BlockReason,
+    ) -> impl Future<Output = Result<(), KeyError>> + Send;
+
+    fn unblock(
+        &self,
+        w: &KeyWrite,
+        key: ApiKeyId,
+        reason: BlockReason,
+    ) -> impl Future<Output = Result<(), KeyError>> + Send;
+
+    /// A time-based transition (`GraceElapsed`, `ClaimExpired`, `Expire`) of the key-lifecycle
+    /// job, applied only if it is still due at `now` under the key's row lock (`false`
+    /// otherwise, nothing written).
+    fn apply_lifecycle(
+        &self,
+        event_id: EventId,
+        key: ApiKeyId,
+        event: ApiKeyEvent,
+        lease: &LeaderLease,
+        now: Timestamp,
+    ) -> impl Future<Output = Result<bool, KeyError>> + Send;
+}
