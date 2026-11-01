@@ -1,0 +1,297 @@
+//! Pooled outbound clients keyed by purpose, origin, TLS profile, credential and policy.
+
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use litellm_util::secret::SecretValue;
+use sha2::{Digest, Sha256};
+use url::Url;
+
+use crate::error::{HttpError, chain_message, from_reqwest};
+use crate::policy::UrlPolicy;
+use crate::resolver::{NameResolver, PolicyResolver, SystemResolver};
+
+/// Settings shared by every pooled client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpConfig {
+    /// TCP + TLS connect timeout.
+    pub connect_timeout: Duration,
+    /// Whole-request timeout (headers and body).
+    pub request_timeout: Duration,
+    /// Idle pooled connections are closed after this long.
+    pub pool_idle_timeout: Duration,
+    /// Maximum number of cached clients (least recently used are evicted).
+    pub max_clients: usize,
+    /// Outbound proxy for all requests; the proxy resolves targets (D19).
+    pub proxy: Option<Url>,
+    /// `User-Agent` header value.
+    pub user_agent: String,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(600),
+            pool_idle_timeout: Duration::from_secs(90),
+            max_clients: 1024,
+            proxy: None,
+            user_agent: concat!("litellm-rust/", env!("CARGO_PKG_VERSION")).to_owned(),
+        }
+    }
+}
+
+/// A TLS client certificate chain and key (mTLS).
+#[derive(Clone)]
+pub struct ClientIdentity {
+    identity: reqwest::Identity,
+    fingerprint: [u8; 32],
+}
+
+impl ClientIdentity {
+    /// Parses a PEM certificate chain and PEM private key.
+    pub fn from_pem(cert_chain_pem: &[u8], key_pem: &SecretValue) -> Result<Self, HttpError> {
+        let key = key_pem.expose().as_bytes();
+        let mut combined = Vec::with_capacity(cert_chain_pem.len() + key.len() + 1);
+        combined.extend_from_slice(cert_chain_pem);
+        combined.push(b'\n');
+        combined.extend_from_slice(key);
+        let identity = reqwest::Identity::from_pem(&combined)
+            .map_err(|e| HttpError::Tls(chain_message(&e)))?;
+        let mut hasher = Sha256::new();
+        // Length prefix keeps (chain, key) pairs with a shifted boundary distinct.
+        hasher.update((cert_chain_pem.len() as u64).to_be_bytes());
+        hasher.update(cert_chain_pem);
+        hasher.update(key);
+        Ok(Self {
+            identity,
+            fingerprint: hasher.finalize().into(),
+        })
+    }
+
+    /// sha256 over the certificate chain PEM and the key PEM, computed at construction.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        self.fingerprint
+    }
+}
+
+impl fmt::Debug for ClientIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientIdentity")
+            .field("fingerprint", &hex::encode(self.fingerprint))
+            .finish_non_exhaustive()
+    }
+}
+
+/// TLS settings of a pooled client.
+#[derive(Debug, Clone)]
+pub enum TlsProfile {
+    /// Platform roots, no client certificate.
+    Default,
+    /// Platform roots plus a client certificate.
+    ClientIdentity(Arc<ClientIdentity>),
+}
+
+impl PartialEq for TlsProfile {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Default, Self::Default) => true,
+            (Self::ClientIdentity(a), Self::ClientIdentity(b)) => a.fingerprint == b.fingerprint,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for TlsProfile {}
+
+impl Hash for TlsProfile {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Default => state.write_u8(0),
+            Self::ClientIdentity(id) => {
+                state.write_u8(1);
+                id.fingerprint.hash(state);
+            }
+        }
+    }
+}
+
+/// Cache key of a pooled client.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PoolKey {
+    /// Caller-chosen purpose label (pools of different purposes never share connections).
+    pub purpose: String,
+    /// `scheme://host:port` (see `PoolKey::origin_of`).
+    pub origin: String,
+    /// TLS settings.
+    pub tls: TlsProfile,
+    /// Credential identity; when set the client only sends to `origin`.
+    pub credential: Option<String>,
+}
+
+impl PoolKey {
+    /// `scheme://host:port` of `url` with the scheme's default port filled in; `None` when the
+    /// URL has no host or no known port.
+    pub fn origin_of(url: &Url) -> Option<String> {
+        let host = url.host_str()?;
+        let port = url.port_or_known_default()?;
+        Some(format!("{}://{host}:{port}", url.scheme()))
+    }
+}
+
+type CacheKey = (PoolKey, UrlPolicy);
+
+/// Factory and LRU cache of outbound clients; the only place reqwest clients are built.
+#[derive(Clone)]
+pub struct HttpClients {
+    cfg: Arc<HttpConfig>,
+    resolver: Arc<dyn NameResolver>,
+    cache: moka::sync::Cache<CacheKey, OutboundClient>,
+}
+
+impl fmt::Debug for HttpClients {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpClients")
+            .field("cfg", &self.cfg)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HttpClients {
+    /// Clients resolving names with the operating system resolver.
+    pub fn new(cfg: HttpConfig) -> Result<Self, HttpError> {
+        Self::with_resolver(cfg, Arc::new(SystemResolver))
+    }
+
+    /// Clients resolving names with `resolver`; every answer still passes the policy.
+    pub fn with_resolver(
+        cfg: HttpConfig,
+        resolver: Arc<dyn NameResolver>,
+    ) -> Result<Self, HttpError> {
+        if let Some(proxy) = &cfg.proxy {
+            reqwest::Proxy::all(proxy.as_str()).map_err(|e| HttpError::Build(chain_message(&e)))?;
+        }
+        let capacity = u64::try_from(cfg.max_clients)
+            .map_err(|e| HttpError::Build(format!("max_clients: {e}")))?;
+        Ok(Self {
+            cfg: Arc::new(cfg),
+            resolver,
+            cache: moka::sync::Cache::new(capacity),
+        })
+    }
+
+    /// The cached client for `(key, policy)`, built on first use.
+    pub fn client(&self, key: PoolKey, policy: UrlPolicy) -> Result<OutboundClient, HttpError> {
+        let cache_key = (key, policy);
+        self.cache
+            .try_get_with_by_ref(&cache_key, || self.build(&cache_key.0, &cache_key.1))
+            .map_err(|e| (*e).clone())
+    }
+
+    fn build(&self, key: &PoolKey, policy: &UrlPolicy) -> Result<OutboundClient, HttpError> {
+        let cfg = &self.cfg;
+        let proxy_host = cfg
+            .proxy
+            .as_ref()
+            .and_then(Url::host_str)
+            .map(str::to_owned);
+        let resolver = PolicyResolver::new(policy.clone(), Arc::clone(&self.resolver), proxy_host);
+        // `no_proxy` drops environment proxies: an `HTTP_PROXY` variable would otherwise route
+        // requests past the resolver check.
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(cfg.connect_timeout)
+            .timeout(cfg.request_timeout)
+            .pool_idle_timeout(cfg.pool_idle_timeout)
+            .user_agent(cfg.user_agent.as_str())
+            .dns_resolver(Arc::new(resolver));
+        if let Some(proxy) = &cfg.proxy {
+            let proxy = reqwest::Proxy::all(proxy.as_str())
+                .map_err(|e| HttpError::Build(chain_message(&e)))?;
+            builder = builder.proxy(proxy);
+        }
+        if let TlsProfile::ClientIdentity(identity) = &key.tls {
+            builder = builder.identity(identity.identity.clone());
+        }
+        let inner = builder
+            .build()
+            .map_err(|e| HttpError::Build(chain_message(&e)))?;
+        Ok(OutboundClient {
+            inner,
+            key: Arc::new(key.clone()),
+            policy: Arc::new(policy.clone()),
+        })
+    }
+}
+
+/// One pooled client; cheap to clone.
+#[derive(Debug, Clone)]
+pub struct OutboundClient {
+    inner: reqwest::Client,
+    key: Arc<PoolKey>,
+    policy: Arc<UrlPolicy>,
+}
+
+impl OutboundClient {
+    /// Sends `req` after the URL policy and origin binding pass. Redirects are returned to the
+    /// caller, never followed.
+    pub async fn send(&self, req: http::Request<Bytes>) -> Result<OutboundResponse, HttpError> {
+        let req =
+            reqwest::Request::try_from(req).map_err(|e| HttpError::Request(chain_message(&e)))?;
+        // The URL checked is the one reqwest sends to.
+        self.policy.check_url(req.url())?;
+        if self.key.credential.is_some() {
+            let actual = PoolKey::origin_of(req.url()).unwrap_or_default();
+            if actual != self.key.origin {
+                return Err(HttpError::OriginMismatch {
+                    expected: self.key.origin.clone(),
+                    actual,
+                });
+            }
+        }
+        let response = self
+            .inner
+            .execute(req)
+            .await
+            .map_err(|e| from_reqwest(&e))?;
+        Ok(OutboundResponse {
+            status: response.status(),
+            headers: response.headers().clone(),
+            body: response,
+        })
+    }
+}
+
+/// Response head plus an unread body.
+#[derive(Debug)]
+pub struct OutboundResponse {
+    /// Status code.
+    pub status: http::StatusCode,
+    /// Response headers.
+    pub headers: http::HeaderMap,
+    body: reqwest::Response,
+}
+
+impl OutboundResponse {
+    /// Reads the whole body, failing once it exceeds `max` bytes.
+    pub async fn bytes_limited(mut self, max: usize) -> Result<Bytes, HttpError> {
+        let too_large = HttpError::BodyTooLarge { max };
+        if let Some(len) = self.body.content_length()
+            && u64::try_from(max).is_ok_and(|max| len > max)
+        {
+            return Err(too_large);
+        }
+        let mut buf = BytesMut::new();
+        while let Some(chunk) = self.body.chunk().await.map_err(|e| from_reqwest(&e))? {
+            if buf.len().saturating_add(chunk.len()) > max {
+                return Err(too_large);
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf.freeze())
+    }
+}
