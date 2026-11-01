@@ -827,3 +827,253 @@ async fn auth_failures_and_iterations_use_their_own_counters() {
         Some(3)
     );
 }
+
+/// Every counter and permit of one scope (`class`: its priority class counters too).
+#[derive(Debug, PartialEq)]
+struct ScopeState {
+    rpm: BTreeMap<String, String>,
+    tpm: BTreeMap<String, String>,
+    tpd: Option<u64>,
+    permits: Vec<(String, f64)>,
+    class_rpm: BTreeMap<String, String>,
+    class_tpm: BTreeMap<String, String>,
+}
+
+async fn scope_state(
+    conn: &mut MultiplexedConnection,
+    keys: &ScopeKeys,
+    day: jiff::civil::Date,
+    class: &str,
+) -> ScopeState {
+    ScopeState {
+        rpm: hash_all(conn, &keys.rpm).await,
+        tpm: hash_all(conn, &keys.tpm).await,
+        tpd: get_u64(conn, &keys.tpd(day)).await,
+        permits: permits(conn, &keys.conc).await,
+        class_rpm: hash_all(conn, &keys.class_rpm(class)).await,
+        class_tpm: hash_all(conn, &keys.class_tpm(class)).await,
+    }
+}
+
+fn priority_high() -> PriorityCheck {
+    PriorityCheck {
+        class: "high".to_owned(),
+        share: Decimal::new(5, 1),
+        saturation_threshold: Decimal::new(5, 1),
+        capacity_rpm: Some(100),
+        capacity_tpm: Some(10_000),
+    }
+}
+
+#[tokio::test]
+async fn compensate_restores_counters_and_permits() {
+    let t = TestRedis::new("limiter_compensate").unwrap();
+    let limiter = limiter(&t, PERMIT_TTL).await;
+    let mut raw = t.connection().await.unwrap();
+    let ks = KeySpace::new(t.prefix());
+    let group = LimitScope::owner(
+        ScopeKind::ModelGroup,
+        ModelGroupId::new(Ulid::new()).to_string(),
+    );
+    let limits = rates(Some(100), Some(10_000), Some(100_000), Some(5));
+    let call = || {
+        request(vec![
+            scope_req(key_scope("k1"), limits, 10, true),
+            ScopeRequest {
+                priority: Some(priority_high()),
+                ..scope_req(group.clone(), limits, 10, true)
+            },
+        ])
+    };
+    away_from_window_end(&mut raw).await;
+    let baseline = granted(limiter.admit(&call()).await.unwrap());
+    let day = baseline[0].day;
+    let (key_keys, group_keys) = (
+        ScopeKeys::new(&ks, &key_scope("k1")),
+        ScopeKeys::new(&ks, &group),
+    );
+    let before = (
+        scope_state(&mut raw, &key_keys, day, "high").await,
+        scope_state(&mut raw, &group_keys, day, "high").await,
+    );
+    assert_eq!(
+        before.1.class_tpm.get("cur").map(String::as_str),
+        Some("10")
+    );
+
+    let second = call();
+    let grants = granted(limiter.admit(&second).await.unwrap());
+    assert!(
+        grants
+            .iter()
+            .all(|grant| grant.permit && grant.rpm_cost == 1)
+    );
+    assert!(grants[1].priority.is_some());
+    limiter
+        .compensate(&grants, &second.request_token)
+        .await
+        .unwrap();
+
+    let after = (
+        scope_state(&mut raw, &key_keys, day, "high").await,
+        scope_state(&mut raw, &group_keys, day, "high").await,
+    );
+    assert_eq!(
+        after, before,
+        "a compensated request still counts somewhere"
+    );
+}
+
+#[tokio::test]
+async fn compensate_after_a_window_rotation_takes_back_from_the_previous_window() {
+    let t = TestRedis::new("limiter_compensate_rotated").unwrap();
+    let limiter = limiter(&t, PERMIT_TTL).await;
+    let mut raw = t.connection().await.unwrap();
+    let keys = ScopeKeys::new(&KeySpace::new(t.prefix()), &key_scope("k1"));
+    let one = || {
+        request(vec![scope_req(
+            key_scope("k1"),
+            rates(Some(100), Some(10_000), None, None),
+            10,
+            false,
+        )])
+    };
+
+    wait_until_elapsed(&mut raw, 58_000, 59_000).await;
+    let reserved_window = redis_now_ms(&mut raw).await / WINDOW_MS;
+    granted(limiter.admit(&one()).await.unwrap());
+    let rolled_back = one();
+    let grants = granted(limiter.admit(&rolled_back).await.unwrap());
+    assert_eq!(grants[0].rpm_window, reserved_window);
+    // The next window: a third request rotates the counters.
+    wait_until_elapsed(&mut raw, 500, 5_000).await;
+    granted(limiter.admit(&one()).await.unwrap());
+
+    limiter
+        .compensate(&grants, &rolled_back.request_token)
+        .await
+        .unwrap();
+
+    let next = Some(reserved_window + 1);
+    assert_eq!(window(&mut raw, &keys.rpm).await, (next, 1, 1));
+    assert_eq!(window(&mut raw, &keys.tpm).await, (next, 10, 10));
+}
+
+#[tokio::test]
+async fn an_errored_scope_rolls_back_the_others_and_releases_its_permit() {
+    let t = TestRedis::new("limiter_errored").unwrap();
+    let limiter = limiter(&t, PERMIT_TTL).await;
+    let mut raw = t.connection().await.unwrap();
+    let ks = KeySpace::new(t.prefix());
+    let (good, bad) = (
+        ScopeKeys::new(&ks, &key_scope("k1")),
+        ScopeKeys::new(&ks, &key_scope("k2")),
+    );
+    let limits = rates(Some(100), Some(10_000), Some(100_000), Some(5));
+    away_from_window_end(&mut raw).await;
+    let baseline = granted(
+        limiter
+            .admit(&request(vec![scope_req(key_scope("k1"), limits, 10, true)]))
+            .await
+            .unwrap(),
+    );
+    let before = scope_state(&mut raw, &good, baseline[0].day, "none").await;
+    // A counter of the wrong type makes k2's script fail (WRONGTYPE) before it writes anything.
+    redis::cmd("SET")
+        .arg(&bad.rpm)
+        .arg("not a hash")
+        .query_async::<()>(&mut raw)
+        .await
+        .unwrap();
+
+    let failed = limiter
+        .admit(&request(vec![
+            scope_req(key_scope("k1"), limits, 10, true),
+            scope_req(key_scope("k2"), limits, 10, true),
+        ]))
+        .await;
+
+    assert!(
+        matches!(failed, Err(LimiterError::Command(_))),
+        "{failed:?}"
+    );
+    assert_eq!(
+        scope_state(&mut raw, &good, baseline[0].day, "none").await,
+        before
+    );
+    assert!(permits(&mut raw, &bad.conc).await.is_empty());
+}
+
+#[tokio::test]
+async fn out_of_range_costs_are_refused_before_anything_is_written() {
+    let t = TestRedis::new("limiter_invalid").unwrap();
+    let limiter = limiter(&t, PERMIT_TTL).await;
+    let mut raw = t.connection().await.unwrap();
+    let keys = ScopeKeys::new(&KeySpace::new(t.prefix()), &key_scope("k1"));
+    let limits = rates(Some(100), Some(10_000), None, None);
+    let max = litellm_domain::limits::RATE_LIMIT_MAX;
+
+    for req in [
+        ScopeRequest {
+            rpm_cost: 2,
+            ..scope_req(key_scope("k1"), limits, 10, false)
+        },
+        scope_req(key_scope("k1"), limits, max + 1, false),
+    ] {
+        let outcome = limiter
+            .admit(&request(vec![
+                scope_req(key_scope("k0"), limits, 1, false),
+                req,
+            ]))
+            .await;
+        assert!(
+            matches!(outcome, Err(LimiterError::InvalidRequest(_))),
+            "{outcome:?}"
+        );
+    }
+    assert!(!exists(&mut raw, &keys.rpm).await);
+    let other = ScopeKeys::new(&KeySpace::new(t.prefix()), &key_scope("k0"));
+    assert!(
+        !exists(&mut raw, &other.rpm).await,
+        "a valid scope of the request was sent"
+    );
+}
+
+#[tokio::test]
+async fn degraded_admission_rejects_permits_and_compensates() {
+    let (_live, instances) = watch::channel(4_u32);
+    let local = LocalLimiter::new(instances);
+    let permits = local.admit(&request(vec![scope_req(
+        key_scope("k1"),
+        rates(Some(10), None, None, Some(2)),
+        0,
+        true,
+    )]));
+    assert_eq!(
+        permits,
+        AdmitOutcome::Rejected {
+            scope: key_scope("k1"),
+            kind: LimitKind::Concurrency,
+            retry_after: None,
+            limit_is_zero: false,
+            compensated: true,
+        }
+    );
+
+    // share ceil(10 / 4) = 3: the third admission is rolled back, so a third fits again.
+    let limits = rates(Some(10), Some(10_000), Some(100_000), None);
+    let one = || request(vec![scope_req(key_scope("k2"), limits, 100, false)]);
+    granted(local.admit(&one()));
+    granted(local.admit(&one()));
+    let third = granted(local.admit(&one()));
+    assert!(matches!(local.admit(&one()), AdmitOutcome::Rejected { .. }));
+    local.compensate(&third);
+    granted(local.admit(&one()));
+    assert!(matches!(
+        local.admit(&one()),
+        AdmitOutcome::Rejected {
+            kind: LimitKind::Requests,
+            ..
+        }
+    ));
+}

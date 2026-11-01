@@ -403,3 +403,20 @@ fn remaining_is_the_limit_less_the_rounded_up_estimate() {
     };
     assert_eq!(remaining(10, huge, counts(u64::MAX, u64::MAX, 0)), 0);
 }
+
+#[test]
+fn uncount_takes_back_from_the_slot_that_holds_the_window() {
+    let state = WindowState {
+        window_index: 10,
+        current: 5,
+        previous: 3,
+    };
+    assert_eq!(uncount(state, 10, 2).current, 3);
+    assert_eq!(uncount(state, 9, 2).previous, 1);
+    assert_eq!(uncount(state, 10, 9).current, 0);
+    assert_eq!(uncount(state, 9, 9).previous, 0);
+    // a forgotten (or future) window is left alone
+    assert_eq!(uncount(state, 8, 2), state);
+    assert_eq!(uncount(state, 11, 2), state);
+    assert_eq!(uncount(state, u64::MAX, 2), state);
+}
