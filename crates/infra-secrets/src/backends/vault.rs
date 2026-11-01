@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{HeaderValue, Method};
+use http::{HeaderValue, Method, StatusCode};
 use litellm_infra_http::{ClientIdentity, TlsProfile};
 use litellm_ports::secrets::SecretError;
 use litellm_util::secret::SecretValue;
@@ -13,8 +13,8 @@ use serde::Deserialize;
 use url::Url;
 
 use super::{
-    TokenSlot, Transport, check_login_status, check_segment, check_status, env_credential,
-    malformed, sensitive_header, url_with_segments,
+    SessionCache, Transport, check_login_status, check_segment, check_status, env_credential,
+    invalidate_session, malformed, sensitive_header, session, url_with_segments,
 };
 use crate::{VaultAuth, VaultConfig};
 
@@ -42,7 +42,7 @@ pub struct Vault {
     addr: Url,
     namespace: Option<HeaderValue>,
     credentials: VaultCredentials,
-    session: TokenSlot,
+    session: SessionCache,
 }
 
 #[derive(Deserialize)]
@@ -120,7 +120,7 @@ impl Vault {
             addr,
             namespace,
             credentials,
-            session: TokenSlot::default(),
+            session: SessionCache::new(),
         })
     }
 
@@ -141,8 +141,16 @@ impl Vault {
         }
         let url = url_with_segments(BACKEND, &self.addr, segments)?;
         let token = self.session_token(transport).await?;
-        let req = self.request(Method::GET, &url, Some(&token), Bytes::new())?;
-        let (status, body) = transport.send(BACKEND, req).await?;
+        let (mut status, mut body) = self.get(transport, &url, &token).await?;
+        // A login session can be revoked before its lease ends: log in again and retry once.
+        // A static token has nothing to renew.
+        if status == StatusCode::FORBIDDEN
+            && !matches!(self.credentials, VaultCredentials::Token(_))
+        {
+            invalidate_session(&self.session, &token).await;
+            let token = self.session_token(transport).await?;
+            (status, body) = self.get(transport, &url, &token).await?;
+        }
         check_status(BACKEND, status)?;
         let response: ReadResponse =
             serde_json::from_slice(&body).map_err(|_| malformed(BACKEND, "read response"))?;
@@ -153,6 +161,16 @@ impl Vault {
         }
     }
 
+    async fn get(
+        &self,
+        transport: &Transport,
+        url: &Url,
+        token: &SecretValue,
+    ) -> Result<(StatusCode, Bytes), SecretError> {
+        let req = self.request(Method::GET, url, Some(token), Bytes::new())?;
+        transport.send(BACKEND, req).await
+    }
+
     async fn session_token(&self, transport: &Transport) -> Result<SecretValue, SecretError> {
         match &self.credentials {
             VaultCredentials::Token(token) => Ok(token.clone()),
@@ -161,12 +179,19 @@ impl Vault {
                 secret_id,
                 mount,
             } => {
-                let body = serde_json::json!({
-                    "role_id": role_id,
-                    "secret_id": secret_id.expose(),
-                });
                 self.session
-                    .get_or_login(|| self.login(transport, mount, &body, TlsProfile::Default))
+                    .get_or_refresh(|| async {
+                        let body = || {
+                            serde_json::json!({
+                                "role_id": role_id,
+                                "secret_id": secret_id.expose(),
+                            })
+                        };
+                        let (token, lifetime) = self
+                            .login(transport, mount, body, TlsProfile::Default)
+                            .await?;
+                        Ok(session(token, lifetime))
+                    })
                     .await
             }
             VaultCredentials::Cert {
@@ -174,30 +199,33 @@ impl Vault {
                 role,
                 mount,
             } => {
-                let body = match role {
-                    Some(name) => serde_json::json!({ "name": name }),
-                    None => serde_json::json!({}),
-                };
-                let tls = TlsProfile::ClientIdentity(Arc::clone(identity));
                 self.session
-                    .get_or_login(|| self.login(transport, mount, &body, tls))
+                    .get_or_refresh(|| async {
+                        let body = || match role {
+                            Some(name) => serde_json::json!({ "name": name }),
+                            None => serde_json::json!({}),
+                        };
+                        let tls = TlsProfile::ClientIdentity(Arc::clone(identity));
+                        let (token, lifetime) = self.login(transport, mount, body, tls).await?;
+                        Ok(session(token, lifetime))
+                    })
                     .await
             }
         }
     }
 
     /// `POST /v1/auth/<mount>/login`; returns `auth.client_token` and its lease (0 means the
-    /// token does not expire).
+    /// token does not expire). `body` is built here so credentials live only for the call.
     async fn login(
         &self,
         transport: &Transport,
         mount: &str,
-        body: &serde_json::Value,
+        body: impl FnOnce() -> serde_json::Value,
         tls: TlsProfile,
     ) -> Result<(SecretValue, Option<Duration>), SecretError> {
         check_segment(BACKEND, mount)?;
         let url = url_with_segments(BACKEND, &self.addr, ["v1", "auth", mount, "login"])?;
-        let body = serde_json::to_vec(body).map_err(|_| malformed(BACKEND, "login body"))?;
+        let body = serde_json::to_vec(&body()).map_err(|_| malformed(BACKEND, "login body"))?;
         let req = self.request(Method::POST, &url, None, Bytes::from(body))?;
         let (status, body) = transport.send_with_tls(BACKEND, tls, req).await?;
         check_login_status(BACKEND, status)?;
