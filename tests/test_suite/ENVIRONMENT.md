@@ -64,9 +64,9 @@ not a pass.
 The shared server has the default `max_connections = 100` and other projects use it. Rules:
 
 - `TestDb::pool()` uses `max_connections = 2`.
-- Test `PgPools` always use `litellm_test_suite::pg::test_pool_sizes()` (`PoolSizes`) (auth 1, admission 2,
-  admin 1, jobs 1, analytics 1; `min_connections` stays 1), roughly 6 connections per test plus one
-  LISTEN and one lock connection. Server subprocess test configs use the same small
+- Test `PgPools` always use `litellm_test_suite::pg::test_pool_sizes()`, which returns a
+  `PoolSizes` of auth 1, admission 2, admin 1, jobs 1, analytics 1 (`min_connections` stays 1).
+  That is about 6 connections per test, plus one LISTEN and one lock connection. Server subprocess test configs use the same small
   `[postgres.pools]` values.
 - These groups run mutually exclusive via `#[serial_test::serial(pg_heavy)]`: `server::*`,
   `app::config_reload::*`, `app::scheduler::*`, `app::kek_rotation::*`,

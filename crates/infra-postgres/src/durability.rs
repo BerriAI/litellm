@@ -27,7 +27,12 @@ pub enum DurabilityStatus {
 /// `synchronous_commit` values whose commits wait for a standby.
 const REPLICATED_COMMIT_MODES: [&str; 3] = ["on", "remote_write", "remote_apply"];
 
-/// Compares the server's synchronous replication settings with the configured requirement.
+/// Compares the server's synchronous replication state with the configured requirement.
+///
+/// Settings and `pg_stat_replication` only; whether commits actually complete is proven by
+/// `persist_probe`, and readiness must gate on both. `pg_stat_replication.sync_state` is only
+/// visible to superusers and `pg_monitor` members, so the role must have one of them; for any
+/// other role the check fails closed.
 pub async fn check(pool: &PgPool, d: Durability) -> Result<DurabilityStatus, PoolError> {
     if d == Durability::SingleNodeDev {
         return Ok(DurabilityStatus::SingleNodeDev);
@@ -49,6 +54,11 @@ pub async fn check(pool: &PgPool, d: Durability) -> Result<DurabilityStatus, Poo
             "synchronous_commit is `{commit}`, expected one of on, remote_write, remote_apply"
         )));
     }
+    if !has_sync_standby(pool).await? {
+        return Ok(unavailable(
+            "no standby is streaming with sync_state sync or quorum".to_owned(),
+        ));
+    }
     Ok(DurabilityStatus::Ok)
 }
 
@@ -56,8 +66,23 @@ fn unavailable(reason: String) -> DurabilityStatus {
     DurabilityStatus::SyncReplicationUnavailable { reason }
 }
 
+/// Whether a standby currently streams with a synchronous or quorum role.
+pub async fn has_sync_standby(pool: &PgPool) -> Result<bool, PoolError> {
+    sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+               SELECT 1 FROM pg_stat_replication WHERE sync_state IN ('sync', 'quorum')
+           ) AS "present!""#
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(PoolError::Db)
+}
+
 /// Commits one write transaction (it allocates an xid) and returns that xid. With a synchronous
 /// standby the commit only returns once the standby confirmed it.
+///
+/// When the timeout fires the future is dropped mid-commit, so the commit outcome is
+/// ambiguous; the xid is only meaningful on success.
 pub async fn persist_probe(pool: &PgPool, timeout: Duration) -> Result<u64, PoolError> {
     tokio::time::timeout(timeout, probe(pool))
         .await

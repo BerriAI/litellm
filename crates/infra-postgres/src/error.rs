@@ -20,6 +20,12 @@ pub enum PoolError {
     /// The durable-commit probe did not finish in time.
     #[error("durable commit probe timed out")]
     ProbeTimeout,
+    /// A timeout in the pool configuration is zero.
+    #[error("invalid pool configuration: {0}")]
+    Config(&'static str),
+    /// A pool did not drain within `close_timeout`; a connection was still checked out.
+    #[error("pool `{pool}` did not drain within the close timeout")]
+    CloseTimeout { pool: &'static str },
     /// A query failed.
     #[error("database error: {0}")]
     Db(#[source] sqlx::Error),
