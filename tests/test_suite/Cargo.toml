@@ -31,6 +31,7 @@ litellm-infra-cloud-auth.workspace = true
 litellm-infra-secrets.workspace = true
 litellm-ports.workspace = true
 litellm-infra-telemetry.workspace = true
+litellm-infra-tokenizer.workspace = true
 tracing.workspace = true
 axum.workspace = true
 
