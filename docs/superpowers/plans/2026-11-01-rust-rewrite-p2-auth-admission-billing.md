@@ -1,0 +1,1380 @@
+# P2 认证、准入与计费核心 Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Call 形态第 1、1a、3、5、6、8、10 步（§4.2）的认证、准入与计费部分在真实 PG/Redis 上成立：virtual key 认证组装 `Principal`；每作用域一个 Lua 脚本完成限流与并发许可；一次计费调用在 PG 中有完整的意图（`billing_operations`）、硬预算预占（`budget_accounts`/`budget_reservations`）、dispatch、结算（`spend_events`/`spend_rollups`/`event_outbox`）、租约恢复、积压隔离、归档与墓碑；租户实体、EndUser 自动创建、key 签发/轮换/领取/吊销与级联矩阵作为 app 用例落地（HTTP 在 P3/P10）；G3 热点账户吞吐在最小准入/结算事务完成后立即测量。
+
+**Architecture:** 纯规则（作用域展开、模型解析顺序、tag 可信性、优先级份额、CostBound 规则表、key 格式与 hash、账户确定性 id、`PartialEvidence → Usage`、角色上限）进 domain，全部 pub 纯函数、100% 覆盖；ports 新增 `billing`、`auth`、`tenancy`、`keys`、`limits`、`end_users`、`idempotency` 模块（trait 方法返回 `impl Future + Send`，与 P1 一致）；infra-postgres 实现每个方法为一个完整事务，事务内语句数受 adr_007 §1 上限约束并以 span 字段可观测；infra-redis 实现每作用域 Lua（算法以 domain 为准，表驱动对照）；app 编排 `Authenticator`、`AdmissionService`、`Billing`、恢复与后台任务、租户与 key 用例。api-http 本阶段不新增路由。`scripts/schema.sql` 继续是唯一 DDL。
+
+**Tech Stack:** P1 已有依赖不变（Rust 1.98.0 edition 2024、sqlx 0.8.6、tokio、redis 1.8.1、moka 0.12.16、jiff、rust_decimal、tracing）。新增：`subtle 2.6`（已在 workspace，常量时间比较）、`rand 0.8.5` 的 `OsRng`（app 的 `SecretRng` 默认实现，与 P1 test-suite 版本一致；移入 `[workspace.dependencies]` 供 app 使用）、`base62`（不引入：base62 编码由 domain 手写 62 字符表，见 Task 6）、仅 test-suite：`hdrhistogram 7`（G3 驱动的原始样本分位数用 nearest-rank 自算，HdrHistogram 只做 3 位有效数字的辅助统计，见 Task 9）、`libc`（不引入：`std::process::Child::kill` 在 Unix 上即发送 SIGKILL）。外部服务：本机共享 PostgreSQL 16、Redis 8.x 单节点（命令集限 7.0）；adr_007 基准环境（G3 正式测量，live）。
+
+**Spec:** `docs/superpowers/specs/2026-10-31-rust-rewrite-design.md`（P2 覆盖：§6.1、§6.3、§6.4（UsageEvent、CostBound 规则表）、§8.1（key 格式、缓存、负缓存、bootstrap、管理调用角色来源）、§8.2、§8.7、§8.7.1（`BillingRepo` 全部迁移、租约、恢复、积压隔离、归档、墓碑）、§8.11.3（key 用例与幂等、budget-adjustments 用例）、§8.19.3（业务事务写 `event_outbox`）、§8.24.8（`priority_reservation` 准入判定）、§8.16 的 P2 任务行（分区预创建与清理、billing 恢复、billing 归档、幂等记录清理、key 生命周期、PTU 固定成本分摊）、§9（本阶段表）、§11（计费相关测试行）、§15（账户分片评审触发）、附录 A.3.3、A.3.3.1、A.3.7（virtual key）、A.3.10（#4、#8、#13、#15、#16）、设计 ADR-004/005/010/012/027；§3、§5.2 为约束）。路线图：`docs/superpowers/plans/2026-11-01-rust-rewrite-roadmap.md` 的 P2 节、P1"范围调整"与"P2 交接"、Phase 0 终审转来的 M1/M2/M7、P10 节 Phase 0 Task 19 转来的两条安全约束（Target 取自 DB 行、角色上限，P2 构造推理请求的 Target 同样适用）。性能门槛：`docs/adrs/adr_007_performance_gates_and_benchmark_baseline.md`（G3、§1 语句上限、§5 测量方法、§7 判定规则）。上一阶段：`docs/superpowers/plans/2026-11-01-rust-rewrite-p1-persistence-infra.md`（接口与 Global Constraints 沿用）。参考源（只读）：`/Users/aidenpan/RustroverProjects/litellm`（`main` = `a713ed6bab`），下文以 `REF/` 表示；旧限流器行为以附录 A.3.3.1 的"旧"列为准，不移植其代码。
+
+## Global Constraints
+
+- 工具链 `1.98.0`、edition 2024；**一切 cargo 命令带 `--profile release-fast`**。
+- **唯一测试入口** `cargo test --profile release-fast --test test_suite`（package `litellm-test-suite`）；测试只在 `tests/test_suite/`；生产代码无 `#[cfg(test)]`；测试临时目录在 `dist/test_suite/<用例名>/`。本阶段在 test-suite package 增加两个 `[[bin]]`（`billing_probe`、`bench_hot_account`，D10、D2），由集成测试经 `env!("CARGO_BIN_EXE_<name>")` 启动；它们不是第二个测试入口，不含 `#[test]`。
+- **不用模拟数据**：PG 与 Redis 一律真实服务（§11）；价格来自真实 `crates/infra-catalog/data/model_prices_and_context_window.json` 经 P1 `upsert_embedded` 激活的版本；限流与预算的输入取设计文档与附录 A.3.3.1 表中的数值。可替换的只有 `Clock`、`IdGen`（§11）。**没有内存版 `BillingRepo`、`RateLimiter` 或任何财务语义的第二份实现**；Redis 降级时的进程内计数器直接调用 domain 函数（§11"算法单一实现"）。G3 驱动中的固定时延"上游"是 adr_007 §4 定义的基准工具，不用于任何正确性验收。
+- 每个库 crate 根 `#![deny(warnings)]`、`#![forbid(unsafe_code)]`；`cargo clippy --profile release-fast --workspace --all-targets -- -D warnings`；生产代码禁止 `unwrap/expect/panic!/todo!/unreachable!`、禁止 `let _ = fallible()`、禁止索引切片；无 dead code（自己的改动产生的孤儿同步清理）。
+- **SQL**：只用 `sqlx::query!`/`query_as!`/`query_scalar!`（编译期校验）；禁止动态拼接 SQL、禁止 `SELECT *`；离线元数据 `.sqlx/` 入库，门禁 `xtask sqlx-prepare --check`。测试中的故障注入与篡改语句同样写成宏形式。多行批量写一律 `unnest($1::uuid[], …)` 绑定数组，不拼 `VALUES` 列表。分区 DDL 只在 `schema.sql` 的 PL/pgSQL 函数中出现（P1 D22），Rust 静态调用。
+- **timestamptz**：沿用 P1 PF6——读 `(extract(epoch from col) * 1000000)::bigint AS "col_us!"`，写 `timestamptz 'epoch' + $n::bigint * interval '1 microsecond'`，转换只经 `litellm_infra_postgres::ids::{ts_to_micros, ts_from_micros}`。**金额**：`numeric` 列 ↔ `rust_decimal::Decimal`（sqlx `rust_decimal` feature 已开），Rust 侧经 `Money::new`/`Quantity::new` 校验，不出现 f64。
+- **DDL**：`scripts/schema.sql` 是唯一 DDL（SSOT），无 `migrations/`、不用 `sqlx migrate`，删除重建；顺序固定"先改 `schema.sql` → `xtask db-reset` 重建 dev 库 → 改 Rust → `xtask sqlx-prepare`"；DDL 与依赖它的代码在同一个 `chore(db): <subject>` 提交中。`schema_meta` hash 随文件自动变化（P1 D10）。
+- **分层**（§5.2）：`api-http` 不依赖 ports；`app` 不依赖任何 infra；domain 只依赖 util 与纯库（本阶段新增 `sha2` 给 domain，用于 key hash 与账户确定性 id，纯计算库）；infra 之间只允许依赖 `infra-http`、`infra-cloud-auth`、`infra-secrets`（`infra-redis` 与 `infra-postgres` 互不依赖）；`xtask deps` 零违规。
+- **Secret 纪律**：key 明文（`sk-…`）只存在于签发调用的返回值与调用方内存，类型为 `util::secret::SecretValue`（`Debug`/`Display` 打码、`ZeroizeOnDrop`）；绝不进入日志、span 字段、错误文本、`audit_log`、`event_outbox`、`idempotency_keys`、`Debug` 输出。master key 同样。认证失败日志只记 key 前缀（`sk-<prefix8>`）与来源 IP。
+- **共享 PG/Redis 安全**：只使用名称匹配 `^litellm_rust_[0-9a-f]{8}_(dev|tpl|t_[0-9a-z]{26})$` 的库；连接只经 `LITELLM_TEST_PG_ADMIN_URL`；Redis 键一律带 `lgwtest:<wstag>:` 前缀，只用 Redis 7.0 已有命令；**绝不终止其他库的后端**——测试中的 `pg_terminate_backend` 必须同时以 `datname = current_database()` 与本用例连接的 `application_name` 过滤（`support::pg::terminate_own_backends`，Task 1）；Redis 只 `CLIENT KILL ID <本用例连接 id>`，禁止 `FLUSHALL`、`CLIENT PAUSE`、`DEBUG`、`CONFIG SET`、`SHUTDOWN`（它们影响共享实例上的其他使用者）。"Redis 清空"类用例只删除本用例前缀下的键（`SCAN MATCH lgwtest:<wstag>:<case>:*` + `UNLINK`）。
+- **测试 PG 连接预算**：沿用 P1 PF15（`TestDb::pool()` 2 条、`test_pool_sizes()` 约 6 条）。以下用例组加 `#[serial_test::serial(pg_heavy)]`：`infra_postgres::billing::concurrency::*`、`app::billing::recovery::*`、`app::billing::crash::*`、`app::jobs_p2::*`、`bench::*`、`app::admission::e2e::*`。
+- **编译纪律**：迭代期只用 `cargo check --profile release-fast -p <crate>`；每任务红、绿各一次过滤测试；同一时刻只有一个编译（与其他 worktree 共用 `lockf -k` 锁，沿用 P1 流程裁定）；阶段末一次全量 clippy + build + test。
+- **提交**：`<type>(<scope>): <subject>` + 空行 + 正文 + 空行 + `Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>`；subject 小写开头；只在本地 `feature/rust-rewrite` 提交，不 push。
+- `enterprise/` 代码不得阅读或移植；不得引入 Python（`xtask zero-python`）。
+
+**编译次数预算**：代码任务 Task 1–22 每个"红、绿"各一次过滤测试（约 44 次增量编译）；含 `query!` 的任务另跑一次 `xtask sqlx-prepare`（只做 `cargo check`）；Task 9 另有 `cargo build --profile release-fast -p litellm-test-suite --bins` 1 次（基准驱动在基准环境运行前构建）；Task 11 的 `billing_probe` 随测试构建，不另计；Task 23 不编译；Task 24 全量 clippy 1 + build 1 + test 1 + llvm-cov 1（domain、`app::admission`、`app::billing` 100%）。超出时在该任务提交正文写明原因。
+
+## Review Focus
+
+设计隐含、主路径测试不会自然覆盖、最可能伤到使用者的五类情况，已作为测试加入所属任务：
+
+1. **同一组织的并发请求在新周期第一笔时同时建账户行**：多个准入事务同时 `INSERT … ON CONFLICT DO NOTHING` 新周期的 `budget_accounts` 再 `FOR UPDATE`，若插入顺序与加锁顺序不一致会死锁；若账户 id 不确定则两个事务各插一行。期望：账户 id 由自然键确定性生成（D4），插入与加锁同序，64 个并发首笔准入无死锁（SQLSTATE `40P01` 计数 = 0），每个自然键恰一行。→ Task 8 `first_admissions_of_a_new_period_never_deadlock`。
+2. **结算 ACK 丢失后，原 worker 重试与恢复任务同时结算同一 operation**：期望只有一次账户转换、一条 `spend_events`、一次 rollup 增量与一行 outbox；后到者得到 `AlreadyFinal` 并按 M2 视为幂等成功返回已有结果。→ Task 11 `ack_loss_replay_and_recovery_race_settle_once`。
+3. **Redis 主从切换（连接中断）期间的长流**：并发许可续约失败不得取消在途流；许可 TTL 内续约恢复后无影响；同一时刻的新请求按 `fail_closed` 拒绝（503）而不是放行。→ Task 21 `long_stream_survives_redis_connection_loss`。
+4. **策略降额与准入并发**：管理员把 hard_limit 降到"已用 + 预占"之下的同时有准入事务在等账户锁。期望：降额事务与准入事务按同一锁顺序串行化，降额提交后的准入一律 402，已有预占不被撤销，`settled + reserved` 可大于新的 hard_limit 但不再增长。→ Task 10 `lowering_hard_limit_blocks_new_admissions_but_keeps_reservations`。
+5. **key 轮换的签发结果丢失**：rotate/claim 提交后响应丢失、调用方以同一 `Idempotency-Key` 重试或并发 claim。期望：最多一次签发、重试返回 409 `secret_already_issued` 与 key id、`idempotency_keys`/`audit_log`/`event_outbox`/日志中无明文；事务回滚时同键可重试。→ Task 16 `claim_is_issued_at_most_once_and_never_persists_plaintext`。
+
+---
+
+## P2 退出条件 → 测试
+
+| 路线图退出条件 | 证明它的测试（任务） |
+|---|---|
+| 并发竞争最后一份预算 | `infra_postgres::billing::concurrency::last_budget_race_never_overcommits`、`long_input_fallback_and_unknown_cost_cannot_bypass_budget`（Task 8、10） |
+| 三个时点 kill -9 | `app::billing::crash::kill_after_reserved_commit_cancels_safely`、`kill_after_dispatched_commit_keeps_uncertain_reservation`、`kill_after_upstream_completion_keeps_uncertain_reservation`（Task 11） |
+| ACK 丢失重放 | `app::billing::recovery::ack_loss_replay_and_recovery_race_settle_once`（Task 11）、`app::jobs_p2::replay_after_archive_is_rejected_by_tombstone`（Task 12） |
+| 跨月 | `infra_postgres::billing::transitions::settle_never_rederives_period_or_partition`、`admission_period_comes_from_transaction_time`、`later_attempt_uses_root_anchor`（Task 10）、`app::billing::recovery::cross_month_replay_keeps_event_at`（Task 11） |
+| EndUser 上限并发 | `app::end_users::concurrent_unknown_users_respect_cap`、`same_identity_never_takes_two_slots`、`default_zero_budget_never_reaches_upstream`（Task 20）、`app::admission::e2e::failed_admission_releases_redis_permits`（Task 21） |
+| 自动轮换领取 | `app::keys::pending_claim_survives_restart_and_has_no_secret`、`claim_is_issued_at_most_once_and_never_persists_plaintext`、`rolled_back_issue_can_retry_with_same_key`、`lost_response_recovery_by_revoke_and_reissue`（Task 16、22） |
+| 结算依据矩阵四种结局 | `app::billing::settlement_matrix_four_outcomes`（Task 10、11） |
+| PG 故障切换在途长流 | 本地：`app::billing::recovery::in_flight_stream_survives_connection_loss_and_settles_with_original_generation`、`taken_over_worker_submits_evidence`（Task 11）；live：`app::billing::live::pg_failover_long_stream`（D11，adr_007 环境） |
+| uncertain 积压隔离 | `app::admission::backlog_blocks_only_the_offending_org_on_that_deployment`、`platform_threshold_blocks_deployment_for_all`（Task 11、21） |
+| Redis 主从切换长流 | 本地：`app::admission::e2e::long_stream_survives_redis_connection_loss`（Task 21）；live：`app::admission::live::redis_replica_switch_long_stream`（D11，`LITELLM_TEST_REDIS_CLUSTER_URLS`） |
+| A.3.3.1 D-* 行为差异 | `infra_redis::limiter_diff::*`（Task 18，逐条用例名见该任务） |
+| A.3.7 virtual key | `app::auth::*`（Task 19） |
+| G3 先测 | `bench::hot_account_driver_smoke`（本地，工具与语句上限）；基准环境运行报告 `docs/bench/2026-p2-g3-hot-account.md`（Task 9，live） |
+
+§11 测试表中由 P2 负责的其余行：「Redis 清空、PG 中断、PG 安全故障切换」（Task 11、21）、「吊销 key 后 LISTEN 断线重连」的 key 部分（Task 19）、「uncertain 人工核对」的用例层（Task 10；HTTP 与 RBAC 端点在 P10）、「月初零点附近持续写入」（Task 12）、「短图片 URL…硬预算准入」中 CostBound 规则表部分（Task 4；适配器输入在 P3/P5）。
+
+**本地无法测试、推迟到 live 环境的项（D11、D31 式两层退出）**：真实 PG 同步副本故障切换（P12 灾备演练环境或 adr_007 环境）；Redis Cluster 与主从切换（`LITELLM_TEST_REDIS_CLUSTER_URLS`）；G3 的正式测量（adr_007 §2 环境）。本地以可证明的部分代替：终止本用例自己的 PG 后端模拟连接中断、`CLIENT KILL ID` 本用例 Redis 连接模拟切换。
+
+---
+
+## 文件结构
+
+```
+/
+├── Cargo.toml*                          # workspace 依赖：rand（移入）、hdrhistogram（test-suite）
+├── scripts/schema.sql*                  # 本阶段新增表与列（Task 7、13），分区函数（Task 7）
+├── crates/
+│   ├── domain/src/
+│   │   ├── ids.rs*                      # EndUserId、MembershipId（PF4）
+│   │   ├── billing/{roles.rs*, settlement.rs*, usage_convert.rs}   # name/FromStr；M1 转换
+│   │   ├── limits/{scope.rs*, policy.rs*, account.rs}              # FromStr；RateLimits 扩展；账户确定性 id
+│   │   ├── resource.rs*                 # ResourceKind FromStr
+│   │   ├── usage/mod.rs*                # Usage::estimated（M7）
+│   │   ├── cost/bound.rs                # CostBound 规则表与 UpperBound（§6.4）
+│   │   ├── admission/{mod.rs, scopes.rs, models.rs, tags.rs, end_user.rs, priority.rs, headers.rs}
+│   │   ├── keys.rs                      # key 格式、hash、轮换规则
+│   │   └── authz.rs*                    # 角色上限 role_ceiling_allows
+│   ├── ports/src/{lib.rs*, clock.rs*, billing.rs, auth.rs, tenancy.rs, keys.rs, limits.rs, end_users.rs, idempotency.rs, config.rs*}
+│   ├── app/src/
+│   │   ├── lib.rs*                      # OsSecretRng
+│   │   ├── auth/{mod.rs, cache.rs, bootstrap.rs}
+│   │   ├── admission/{mod.rs, gate.rs, degrade.rs, backlog.rs}
+│   │   ├── billing/{mod.rs, lease.rs, recovery.rs}
+│   │   ├── end_users.rs
+│   │   ├── admin/{mod.rs, tenancy.rs, cascade.rs, keys.rs}
+│   │   └── jobs/{partitions.rs, archive.rs, idempotency_cleanup.rs, key_lifecycle.rs, ptu.rs}
+│   ├── infra-postgres/src/{billing/{mod.rs, admit.rs, settle.rs, lease.rs, archive.rs}, tenancy.rs, keys.rs, auth.rs, end_users.rs, idempotency.rs, partitions.rs, snapshot.rs*}
+│   └── infra-redis/src/{limiter/{mod.rs, scripts.rs, keys.rs}, lua/{scope_admit.lua, scope_compensate.lua, scope_settle.lua, permit.lua, iterations.lua}}
+├── docs/bench/2026-p2-g3-hot-account.md # Task 9 基准环境报告（live 运行后提交）
+└── tests/test_suite/
+    ├── Cargo.toml*                      # [[bin]] billing_probe、bench_hot_account
+    ├── bin/{billing_probe.rs, bench_hot_account.rs}
+    ├── src/{lib.rs*, tenant.rs, spans.rs, pg.rs*, redis.rs*}
+    └── suite/{domain/{admission.rs, bound.rs, keys.rs, billing_p2.rs}, infra_postgres/{billing/{mod.rs, admit.rs, transitions.rs, concurrency.rs}, tenancy.rs, partitions.rs},
+               infra_redis/{limiter.rs, limiter_equivalence.rs, limiter_diff.rs}, app/{auth.rs, admission/{mod.rs, e2e.rs}, billing/{mod.rs, recovery.rs, crash.rs}, end_users.rs, tenancy.rs, cascade.rs, keys.rs, jobs_p2.rs}, bench.rs}
+```
+
+依赖边（全部在 §5.2 白名单内）：`domain → util`（+ `sha2`）；`ports → domain, util`；`app → ports, domain, util`；`infra-postgres → ports, domain, util`；`infra-redis → ports, domain, util`（本阶段新增 `domain`：Lua 参数用 domain 类型，§5.2 允许 infra → domain）；`test-suite` 新增 bin 目标依赖已有的 lib 依赖。
+
+## 设计方决定（**[设计方决定]**，用户已授权；均在对应任务中落地，Task 23 回写设计与路线图；adr_007 不修改，以新 ADR adr_022 补充先测方法）
+
+| # | 决定 | 依据 / 理由 | 任务 |
+|---|---|---|---|
+| D1 | P2 交付 app 层服务（`Authenticator`、`AdmissionService`、`Billing`、租户与 key 用例），**不新增 HTTP 路由**：推理端点在 P3，`/admin/v1` 在 P10。验收通过 app/infra 的公共 API 在真实 PG/Redis 上进行。限流响应头（A.3.3.1 D-H1/D-H2）P2 产出 domain 值 `RateLimitHeaders`（数值与名称），HTTP 写出在 P3；429 响应体文本由 domain `rate_limit_message()` 生成，P3 的 api-http 只做封装 | 路线图 P2 目标"认证、准入与计费部分"；§5.2 api-http 只做协议映射 | 5、19、21 |
+| D2 | **G3 先测为事务级驱动**：adr_007 的 G3 在 HTTP 路径上用 k6 测量，而 P2 没有推理端点（P3）。P2 在 Task 8（最小准入/结算事务）之后立即以 test-suite 的 `bench_hot_account` 驱动按 adr_007 §5 的协议（重建库与数据集、校准、120 s 预热、600 s 采样、3 次新状态运行、开环到达、从 50 req/s 起每 120 s 加 25 req/s 的阶梯）直接驱动 `PgBillingRepo` 的 admit → dispatch →（固定时延 50 ms 非流式 / 185 ms 流式，各半）→ settle，测得 `Θ_hot` 与 `Θ_max = 1/(H_adm + H_set)`（`H_adm = 2p + C`、`H_set = 3p + C`，p 与 C 取 adr_007 §3 校准值的 p50），按 adr_007 §7 判定：效率 < 0.7 先修实现，≥ 0.7 且 150 req/s 达不到（完成率 < 0.99 或错误率 > 0.01%）立即发起 §15 账户分片评审，评审结论回写设计后才继续 Task 10 起修改准入/结算事务体的任务。G3 的延迟两项（`Q50/Q99` 上限）含 HTTP 往返项，在 P3 首个端到端路径可运行时由 k6 正式测量（同一 ADR 门槛，不改数值与方法），P2 不另设延迟门槛。基准环境是 live 依赖：未提供时 Task 9 只完成本地冒烟（报告标 `environment = non_conforming`，不构成判定），Task 10–12 暂停并向用户报告（不跳过） | 路线图 P2"G3 先测"；adr_007 §5/§7；P2 无 HTTP 推理路径；§11"不能测试后降低阈值" | 9、23 |
+| D3 | **事务语句结构固定**（adr_007 §1 上限，含 `BEGIN` 不含 `COMMIT`）：准入 = `BEGIN` + S1 写/读 operation（单语句 CTE，含归档表围栏）+ S2 新周期账户 `INSERT … ON CONFLICT DO NOTHING`（按 id 排序）+ S3 `SELECT … FROM budget_accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE`（加锁）+ S4 单语句 CTE（更新 reserved 与策略副本、插入 `budget_reservations`）= 5，加锁后 1；无预算作用域时只有 `BEGIN` + S1 = 2；重复准入在 S1 后直接提交。dispatch = `BEGIN` + 1 条 `UPDATE … RETURNING` = 2。结算 = `BEGIN` + S1 operation `FOR UPDATE` + S2 账户 `FOR UPDATE`（加锁）+ S3 单语句 CTE（账户、reservations、operation 终态、`spend_events`、`spend_rollups`）+ S4 `event_outbox`（usage 事件与去重告警）= 5，加锁后 2。EndUser 新建路径（D15）在 S2 之前条件性增加 1 条（并发冲突时再 1 条），不延长账户锁持有时间，记为 adr_007 §1 所说的条件行（单独测量，不计入门槛）。每个事务在 span（`billing.admit_txn`、`billing.dispatch_txn`、`billing.settle_txn`）上记录 `db.statements` 与 `db.statements_after_lock`，测试经捕获层断言，G3 驱动报告观测最大值 | adr_007 §1"超过上限即新往返，需要设计评审"；§8.2 锁顺序；§8.7 单事务转换 | 8、9、10、20 |
+| D4 | `budget_accounts.id` = `domain::limits::account_id(scope, resource, period_type, period_start)`：自然键的规范文本 `"{scope_kind}|{scope_id}|{resource_kind|-}|{resource_id|-}|{period_type}|{YYYY-MM-DD}"` 的 sha256 前 16 字节作为 UUID（version 位置为 8、variant RFC 4122，即 UUIDv8）；"按主键顺序"由此在插入前即可确定，S2 与 S3 同序 | §8.2"新周期账户行先按主键顺序 INSERT … ON CONFLICT DO NOTHING，再按同一顺序 FOR UPDATE"；随机 id 无法在插入前排序 | 2、7、8 |
+| D5 | 账户行携带 `hard_limit`、`soft_limit`、`policy_version`（所属实体的 `version`）副本。准入在锁内比较：快照中的策略版本 > 账户 `policy_version` → S4 同时写入新限额与版本；≤ → 以账户行为准（账户是最新权威）。配置更新（`app::admin::tenancy::update_limit_policy`）在同一事务内锁定该实体当前周期的全部账户（按 id 序）并更新副本与版本；降额到"已用 + 预占"之下时阻止新准入、不撤销已有预占。残余窗口：配置提交后、某实例快照收敛前首次插入新周期账户时会写入旧副本，下一笔来自已收敛实例的准入即更正；快照收敛受 P1 同步期限约束（超期 ready=false 拒绝准入） | §8.2"验证最新策略版本…配置更新也锁定相关账户并更新策略版本" | 8、10、14 |
+| D6 | 预算周期锚点：根请求第一个准入事务以 `transaction_timestamp()` 为锚（写入 `billing_operations.period_anchor` 与 `event_at`），同一 `request_id` 之后的 attempt/part/slot 以 `PeriodAnchor::Root` 准入时 S1 读取该请求已存在 operation 的 `period_anchor`（同一语句内子查询，不增加语句），不接受调用方传入的时间；结算只读取 reservation 指向的账户与 operation 的 `event_at`，从不按当前时间重算周期或分区键。PG 时间不可在测试中控制，跨月以结构证明（结算在 `Clock` 位于下月时只触及原账户与原分区）并有一个以 `support::billing::backdate_admitted_operation`（测试侧故障注入，`query!`）把已准入 operation 及其账户移到上月边界的端到端用例 | §6.1、§8.2"周期由准入事务中的 PG 事务时间决定""跨日流和重试在该周期结算"；§8.7"重试保留原 event_at" | 8、10、11 |
+| D7 | 租约时间一律用 PG `clock_timestamp()`（避免实例时钟偏差）；`billing.lease_ttl` 默认 600 s、续约间隔 `ttl/5`；配置校验 `lease_ttl > billing.pg_failover_rto`（默认 120 s），否则启动失败（退出码 2，P1 D30）；`dispatch` 设置 `lease_owner = instance_id`、`lease_generation = generation + 1`、`lease_until = clock_timestamp() + ttl`；续约 `UPDATE … WHERE id = ANY($1) AND lease_generation = $g AND state = 'dispatched'`，0 行 → `LeaseLost`（调用方停止续约，结算时以 `submit_evidence` 提交） | §8.7"租约 TTL 必须大于 PG 故障切换 RTO 上限（配置校验强制）" | 11 |
+| D8 | billing 恢复是**每个 data-plane/all 实例的本地循环**（每 60 s，不经 JobScheduler 选主），以 `FOR UPDATE SKIP LOCKED LIMIT 100` 领取 `lease_until < clock_timestamp()` 的 reserved/dispatched 行，迁移经 domain `transition(…, LeaseExpired, contract)`，写入带 `lease_generation` CAS。**宽限**：本实例启动后、以及本实例观测到 PG 由不可用恢复为可用（P1 `ReadinessWriter::set_postgres` 状态类别变化）后的一个 `lease_ttl` 内，不接管 dispatched（reserved 照常取消）。原 worker 是否已终止的判定（人工释放前置条件）：generation 已被接管且接管后超过一个完整 TTL 未见旧 generation 写入，或旧 `lease_owner` 不在未过期的 `instance_heartbeats` 中（P1 Task 19 `InstanceRegistry::live_instances`） | §8.16"billing 恢复：每分钟，多实例 SKIP LOCKED"；§8.7 宽限窗口与人工释放判定 | 11 |
+| D9 | uncertain 积压隔离：`billing_backlog(org_id, deployment_id, uncertain_count)` 计数表在进入/离开 uncertain 的同一事务中增减（结算事务的 S3 CTE、恢复迁移语句内）；阈值 `billing.backlog.org_deployment_threshold` 默认 100、`billing.backlog.platform_deployment_threshold` 默认 1000。准入不在 PG 事务中读取它（不增加语句）：每实例 `BacklogGuard` 每 10 s 从计数表加载"被阻断的 (org, deployment) 与 deployment"集合，准入前在内存判定，越线返回 503 `billing_backlog_exceeded` 并告警事件 `uncertain_backlog`（outbox，P8 投递）。阻断生效延迟 ≤ 10 s，是安全阀而非财务约束 | §8.7"按 (org, deployment) 计数…单个租户不能让全局共享 deployment 对其他租户停用"；adr_007 语句上限 | 11、21 |
+| D10 | 崩溃时点测试：test-suite package 的 `[[bin]] billing_probe`（`tests/test_suite/bin/billing_probe.rs`）连接用例库，执行到指定时点（`--stop-after reserved|dispatched|upstream-complete`）后在 stdout 打印 `READY <operation_id>` 并阻塞；测试读到该行后 `Child::kill()`（Unix 上为 SIGKILL）。测试经 `env!("CARGO_BIN_EXE_billing_probe")` 取路径，cargo 随集成测试构建该 bin | §11"故障由进程终止注入"；§5.2 test-suite 不依赖 server，P2 无 server 推理路径 | 11 |
+| D11 | 故障切换类 §11 行两层：**本地**以 `support::pg::terminate_own_backends(db, application_name)`（只终止 `datname = current_database()` 且 `application_name` 匹配本用例的后端）模拟 PG 连接中断，以 `RedisClient::connection_id()` + `CLIENT KILL ID` 模拟 Redis 切换；**live**：真实同步副本故障切换（`LITELLM_TEST_PG_FAILOVER_ADMIN_URL` 与运维钩子 `LITELLM_TEST_PG_FAILOVER_CMD`）与 Redis 主从切换（`LITELLM_TEST_REDIS_CLUSTER_URLS` + `LITELLM_TEST_REDIS_FAILOVER_CMD`）按 P1 D2 的 live 规则（`local` 跳过并记 `skipped.tsv`，`release` 失败） | 共享 PG/Redis 安全规则；P1 D2/D31/D36 | 11、21 |
+| D12 | Lua 算术与 domain 单一实现：Lua 只做原子封装——按 domain `ratelimit::{rotate, check}` 的同一整数公式（`previous × (L − t) + (current + cost) × L ≤ limit × L`）判定；Redis Lua 数字为 double，因此 domain 增加 `RateLimits` 上限校验：`rpm`、`tpm`、`tpd` ≤ 10_000_000_000、`max_concurrency` ≤ 1_000_000，窗口固定 60 000 ms，使所有中间值 < 2^53 精确；`retry_after` 不在 Lua 中计算——拒绝时脚本返回该计数器的 `(previous, current, elapsed_ms)`，Rust 调 domain `check` 的同一路径得出 `retry_after_ms`。表驱动对照用例在真实 Redis 上逐项比较 domain 与 Lua 的判定 | §11"算法单一实现…Lua 只做原子封装…逐项对照"；路线图 Review Focus 第 4 条 | 2、17 |
+| D13 | Redis 键（生产前缀 `lgw:`，测试 `lgwtest:<wstag>:<case>:`，均经 P1 `KeySpace::scoped`）：`rl:{<scope_kind>:<scope_id>}:{rpm|tpm}` 为一个 hash（字段 `w`、`cur`、`prev`），TTL 120 s；`rl:{…}:tpd:<YYYY-MM-DD>`（UTC 日计数），TTL 2 天；`conc:{…}` 为 ZSET（member = request token，score = 到期毫秒）；模型级限额作用域的 tag 为 `{<owner_kind>_mg:<owner_id>:<model_group_id>}`；优先级份额计数 `rl:{mg:<id>}:class:<label>:{rpm|tpm}` 与该 group 计数同 tag；迭代计数 `iter:{<org_id>:<session_id>}`；认证失败 `authfail:{<ip>}`、`authfail_prefix:{<prefix8>}` | §9 Redis 键空间；§4.1 Cluster 约束 | 17、19 |
+| D14 | model group 准入配置：`model_groups.admission jsonb NOT NULL DEFAULT '{}'`（domain `GroupAdmission { priority_reservation: BTreeMap<String, Decimal>, default_priority: Decimal /*0.25*/, saturation_threshold: Decimal /*0.50*/, default_max_output_tokens: Option<u64> }`，经快照下发）；group 容量 = 已启用 deployment 的 `rpm`/`tpm` 之和（`deployments.rpm`、`deployments.tpm` 新列，可空，任一缺失则该维度容量未知，优先级份额在该维度不执行）；`priority_class` 为 `teams`/`projects`/`api_keys` 列（team 优先于 key），请求头 `x-litellm-priority` 只能降级到 key 允许的集合内（P2 提供 domain 判定，头解析在 P3） | §8.24.8 准入维度；A.3.3.1 优先级行、D-P1–D-P3 | 5、13、17、18 |
+| D15 | EndUser 自动创建 SQL：准入事务中、S2 之前，仅当实例缓存与无锁主键查询都未命中时执行一条语句——`WITH q AS (SELECT used FROM org_end_user_quota WHERE org_id = $1 FOR UPDATE), ins AS (INSERT INTO end_users … SELECT … FROM q, organizations o WHERE o.id = $1 AND q.used < o.end_user_cap ON CONFLICT (org_id, external_id) DO NOTHING RETURNING id), upd AS (UPDATE org_end_user_quota SET used = used + (SELECT count(*) FROM ins) WHERE org_id = $1) SELECT (SELECT id FROM ins), (SELECT used FROM q)`；返回 id 为空且 `used >= cap` → `EndUserCapacityExceeded`（403，事务回滚，调用方释放 Redis 许可）；为空且未达上限 → 并发方已创建，同事务再执行一条主键查询取 id（不计数）。`org_end_user_quota` 行由 `organizations` 插入触发器创建（与 P1 PF12 同一触发器函数） | §6.1 EndUser 自动创建与锁规则；§8.2 锁顺序 ②；D3 | 13、20 |
+| D16 | EndUser 读取：实例内 moka 缓存（TTL 60 s，按 `(org_id, external_id)`），未命中一次主键查询；变更（管理用例 `set_end_user_policy`、`block_end_user`）在同一事务 `pg_notify('litellm_end_users', '{"org_id":…,"external_id":…}')`，缓存精确驱逐；LISTEN 复用 P1 监听连接的第二个频道，断线时清空整个 EndUser 缓存；EndUser 不进快照、不 bump revision | §6.1"EndUser 策略读取路径" | 20 |
+| D17 | Principal 缓存失效按组织：凡影响 Principal 的写（key、team、org、project、membership、grant、ServiceAccount、user 状态）在同一事务 bump 受影响组织的 revision（user 变更 bump 该用户全部 key 与成员关系所在组织），经 P1 `SnapshotHandle::subscribe_invalidations()` 清空这些组织的 Principal 条目（反向索引 `OrgId → BTreeSet<KeyHash>`）；`InvalidationScope::All`（含 LISTEN 断开）清空全部；不做 key 级精确驱逐 | §8.1"无法精确定位时只清空受影响组织"；ADR-016 | 14、16、19 |
+| D18 | API key：`sk-<prefix8>-<secret32>`，两段均为 base62（`0-9A-Za-z`）随机字符，由 `ports::clock::SecretRng::fill(&mut [u8])` 的字节按拒绝采样映射（每字节 `< 248` 取 `% 62`，否则丢弃）；hash = `sha256(完整 key 的 UTF-8 字节)`（32 字节，`bytea UNIQUE`）；认证以 hash 走唯一索引查找，取回后以 `subtle::ConstantTimeEq` 再比较一次；不匹配格式的 token 直接 401 且不回源 PG（不进负缓存）。`SecretRng` 默认实现 `app::OsSecretRng`（`rand::rngs::OsRng`），测试也用它（随机性不替换） | §8.1 key 格式与常量时间比较 | 6、16、19 |
+| D19 | `grants` 逐阶段增长：P2 只建 `model_group_id` 资源列与 `org_id`/`team_id`/`project_id` 被授予列，`CHECK (num_nonnulls(model_group_id) = 1)` 与 `CHECK (num_nonnulls(org_id, team_id, project_id) = 1)`；后续阶段随资源表增加可空外键列并在同一 `chore(db)` 中把 CHECK 扩展到全部资源列 | §6.1 grants；资源表尚不存在时无法建外键；路线图 Review Focus 第 2 条 | 13、14 |
+| D20 | 模型访问：`allowed_models` 存 model group **名字** `text[]`（空 = 继承上级）；解析顺序 ①–③（team 别名、组织私有 exact、已授权全局 exact，含别名）在 P2 落地为 domain `resolve_model_group`；④⑤ 通配 group 与访问组名（`access_groups`）在 P3/P10 扩展同一函数（`ModelGroupRow` 增加 `kind` 时）；交集按解析后的 `ModelGroupId` 计算 | §6.3 解析顺序；§8.4.2.2 匹配规则在 P3 | 5 |
+| D21 | `event_outbox` 在 P2 的列：`created_seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY`、`event_id uuid UNIQUE`、`kind`（`usage`、`usage_failed`、`budget_alert`、`key_lifecycle`、`admin_audit`、`uncertain_backlog`）、`org_id`、`team_id`、`metadata jsonb`（§8.19.4 元数据，无正文）、`payload_ref uuid`（P8 正文引用，P2 恒为 NULL）、`dedup_key text`（唯一部分索引）、`created_at`；`feature_id`、`deferred_unlicensed` 在 P6 加。**已知限制**：`dedup_key` 只在行仍在 outbox 时去重，排序器（P8）搬走后不再约束——P2 的软预算阈值由 `crossed_thresholds`（结算前后跨越）保证同一账户每阈值只触发一次；P8 须把 dedup 迁到 `event_log`（列入设计更正清单） | §8.19.3 写入端；§8.2 软预算去重 | 7、10 |
+| D22 | `spend_rollups` 主键 `(scope_type, scope_id, period_type, period_start, resource_kind, resource_id, provider)`，`provider NOT NULL`；P2 写入的 scope_type：`key`、`team`、`org`、`project`、`membership`、`end_user`、`tag`（每个生效 tag 一行）；period_type `day` 与 `month`；一次结算的全部 rollup 行在 S3 CTE 的单条 `INSERT … SELECT … ORDER BY <主键> ON CONFLICT DO UPDATE` 中按主键序写入；`MeteredOnly` 只加 `metered_only_cost` 与用量列，不加 `cost`；`requests` 只计 `origin = user` | §8.7 rollup；§9；§8.7.1 计费政策 | 7、8、10 |
+| D23 | 分区：`spend_events` 按 `event_at` 月分区 + DEFAULT；`billing_operations_archive` 按 `request_month`（`request_id` ULID 时间戳所在 UTC 月）月分区，主键 `(request_month, operation_id)`、唯一 `(request_month, request_id, attempt_index, part_index, slot)`，准入 S1 与结算的墓碑检查以该月份裁剪到单分区。预创建任务（每日）：两表各提前 3 个月；清理任务（每日）：`cutoff = least(now − spend_events.retention（默认 13 个月）, 最早未终态 operation 的 event_at 所在月初)`，经 `litellm_drop_partitions_before('spend_events', cutoff)` DETACH + DROP；可选 `spend_events_max_bytes` 在同一任务内从最旧分区起删除直到不超出、同样不越过 cutoff；DEFAULT 分区有行即 ERROR 日志 `partition_default_has_rows` 并发 `ops` 告警事件 | §8.16 分区预创建/清理；§8.7.1 墓碑与"未决分区不得清理"；P1 D22 | 7、12 |
+| D24 | CostBound 规则表（§6.4）在 domain 实现为 `cost::bound::unit_upper_bound(unit, &BoundInputs) -> Result<Quantity, Unboundable>` 与 `price_upper_bound(prices, &UnitBounds, ctx) -> Result<UpperBound, Unboundable>`（off-peak 不降价：取非 off-peak 价，与 §6.4 一致）；P2 只交付规则与价格乘法，各适配器给出 `BoundInputs`（精确计数、tokenizer、容器头时长等）在 P3/P5 | §6.4 CostBound；路线图 P2 覆盖"CostBound 规则表" | 4 |
+| D25 | M1：`domain::billing::partial_usage(e: &PartialEvidence, admitted_prompt: u64) -> Result<Usage, BillingRuleError>`——`observed_input` 为 `None` 时以准入时的 prompt 计数代替（不乘系数），input 记入 `input_uncached`，`ceil(forwarded × factor)` 记入 `output_text`，`usage_source = Estimated`；M2：`app::billing` 对 `BillingOutcome::AlreadyFinal` 一律返回 `Ok(SettleResult::Existing { state, amount })`，其他状态机的 `InvalidTransition` 原样上抛；M7：`Usage::estimated()` 构造器（`usage_source = Estimated`），`ContractEstimated` 结算路径断言 `usage_source == Estimated` | 路线图 Phase 0 终审 M1/M2/M7 | 3、10 |
+| D26 | 级联矩阵在 P2 落地的行：删除 Team（有 active key → 409 列数；`cascade=revoke` 同事务吊销 key 与 ServiceAccount 后软删除）、删除 Team/Org 时有未决 operation → 409 列数、删除 Organization（须先删全部 team；软删除组织私有 ModelGroup/Deployment、吊销 grants）、移除团队成员（同事务吊销其在该 team 的 key）、禁用 User（active key → blocked(`owner_disabled`)、pending_claim 吊销、`session_epoch` 递增）、删除全局资源有 grant 引用 → 409、删除 Credential 有 deployment 引用 → 409。各行的后续阶段钩子（Responses 不可访问 P4、L2 namespace 作废 P3、延迟 crypto-shred P4、授权服务器 grant 吊销 P6、async/托管资源引用 P4）在 P2 以 `CascadeEffects` 返回值中的"待后续阶段处理"列表表示，不做空实现 | §6.1 级联矩阵 | 15 |
+| D27 | key 生命周期默认值：轮换宽限 `keys.rotation_grace` 24 h；领取期限 `keys.claim_window` 7 天；周期自动轮换由 key 的 `rotation_interval`（可空）与 `next_rotation_at` 驱动；`key_lifecycle` 任务每分钟：rotating 且 `grace_until ≤ now` → expired；`expires_at ≤ now` 的 active/blocked → expired；pending_claim 且 `claim_expires_at ≤ now` → expired（旧 key 不变）；`next_rotation_at ≤ now` 且无有效 pending → 建 pending_claim（每前任最多一条，部分唯一索引保证，任务重试不重复）；时间取 `Clock`（业务时间可在测试替换），每个事务以 `fence` 开头 | §6.1 key 轮换；§8.16 key 生命周期；A.3.10 #13 | 16、22 |
+| D28 | 幂等：`idempotency_keys(principal_id text, key text, request_sha256 text, completed boolean, resource_id text, response jsonb, created_at, expires_at)`，主键 `(principal_id, key)`；`principal_id` 形如 `user:<ulid>` / `key:<ulid>`；请求摘要 = 规范化 JSON（键排序，剔除 secret 字段）的 sha256；与业务写同一事务；含明文的签发响应只存 `resource_id`；同键不同摘要 → 422 `IdempotencyMismatch`；`completed` 的签发记录重放 → 409 `secret_already_issued` + key id；24 h 过期由"幂等记录清理"（每小时）删除 | §8.11 幂等；§8.11.3 | 7、12、16 |
+| D29 | bootstrap 状态持久化在单行表 `bootstrap_state(id = 1, initialized_at, initialized_by_user_id)`（行不存在 = `uninitialized`）；`POST /admin/v1/bootstrap` 的用例 `app::auth::bootstrap(master_key, email)` 在一个事务中创建首个 `platform_admin` 用户、`platform-system` team（所属的平台系统组织 `platform-system`）与该行，行已存在 → 409；`initialized` 后 master key 只在 `break_glass = true` 时可用于管理调用（每次写 `audit_log` 与 `admin_audit` outbox 事件），任何时候都不能调用推理 | §8.1 bootstrap 状态机；派生判定（"存在 platform_admin"）会在管理员被全部降级后退回 uninitialized，形成重新 bootstrap 的后门 | 13、19 |
+| D30 | system team：bootstrap 创建平台组织 `platform-system` 与其 team `platform-system`；每个组织创建时同事务创建 `org-system` team（`teams.is_system = true`，不可删除、不可加成员）。PTU 固定成本分摊每日 00:15 UTC 为上一 UTC 日结算：对 `ptu_count IS NOT NULL AND cost_per_ptu_per_hour IS NOT NULL` 的 deployment，活跃小时 = `ceil((日末 − max(日初, created_at)) ÷ 1 h)`（deployment 当前 `admin_state = enabled` 时；当前 disabled 记 0 并跳过；不追溯管理态历史），`accrue` 金额 = `ptu_count × cost_per_ptu_per_hour × hours`，`UsageDetail::Service`、`ProvisionedSeconds = hours × 3600`、资源 `(model_group, id)`、basis `ContractEstimated`、`origin = system`，operation 幂等键 = `request_id` 由 `(deployment, day)` 确定性派生：`Ulid::from_parts(该日 00:00Z 的毫秒, derived_id("ptu", [deployment, day]) 的低 80 位)`（时间部分取该日，使 D23 按 request ULID 月份的归档分区正确），失败发 `failed_tracking_spend` 事件 | A.3.10 #8；§8.16 PTU 行 | 13、22 |
+| D31 | P2 退出分两层（同 P1 D31）：**核心退出**（P3 入口）= 除 live 组外全部测试通过 + G3 先测有符合 adr_007 环境的结论（D2）；**live 验收**（PG 真实故障切换、Redis 主从切换/Cluster）在凭证与环境到位后以 `LITELLM_TEST_MODE=release` 通过才记"已验收"，此前不阻塞 P3，阻塞 P12 parity | 用户决定"凭证与环境由用户提供"；不用 mock | 24 |
+| D32 | ports 层的准入批次不携带 `Principal`：`ports::billing::AdmissionBatch { request_id, anchor: PeriodAnchor, attribution: Attribution, budgets: Vec<BudgetScope>, end_user: Option<EndUserAdmission>, ops: Vec<OperationSpec> }`——app 由 `Principal` 与快照解析出生效的预算作用域（含策略版本）与归属（org/team/project/key/user/end_user/tags），repo 只做事务；设计 §8.18.1 的 `AdmissionBatch { principal, period, ops }` 是 app 层形态，二者由 `app::billing::to_port_batch` 单向转换 | §5.2 infra 不依赖 app；repo 不应理解 Principal 组装规则 | 8 |
+| D33 | trait 形态：ports trait 方法返回 `impl Future<Output = …> + Send`（P1 惯例，不引入 async_trait）；设计 §8.18.1 的 `BillingService` 是 app 中的具体类型 `app::billing::Billing<R: BillingRepo>`，`accept_async` 与 async_pending 相关迁移在 P4（需要 `async_jobs` 表）随 `AsyncJobRepo` 加入，P2 的 `BillingRepo` 不预留空方法 | P1 惯例；YAGNI；§8.18.6 在 P4 | 8、10 |
+| D34 | Redis 降级：限流作用域可配置 `fail_open`（默认 fail_closed）——Redis `Down`/`Timeout` 时以进程内计数器调用 domain `rotate/check`，限额 = `ceil(limit ÷ live_instances)`（`live_instances` 取 P1 `InstanceRegistry::live_instances(ttl)` 的数量，每 15 s 刷新，最少 1）并告警（WARN `ratelimit_degraded` + `ops` 事件）；并发许可恒为 fail_closed，只作用于准入（503 `concurrency_unavailable`）；在途续约失败不取消调用；仅涉及可降级功能时实例保持 ready | §8.2 Redis 故障规则 | 17、21 |
+| D35 | 认证失败防护：hash 不存在的 key 进入负缓存（TTL 10 s，容量 100 000）；每来源 IP 与每 key 前缀各一个 Redis 计数（`authfail:{ip}`、`authfail_prefix:{prefix8}`，60 s 滑动窗口，复用作用域 Lua），超过 `auth.fail_threshold`（默认每分钟 20 次）返回 429 并不再回源 PG；来源 IP 在 P2 取 socket 对端地址（可信代理头在 P6 §8.21.9 接入同一参数） | §8.1 无效 key 防护 | 19 |
+| D36 | 业务时间与租约时间：key 生命周期、claim 期限、宽限期、EndUser 缓存等业务时间取 `Clock`（测试可替换，SQL 以参数传入）；PG 侧租约、周期锚点、`event_at` 取 PG 时间（D6、D7） | §11"只有 Clock/IdGen 可替换"；§6.1 周期由 PG 事务时间决定 | 6、16、22 |
+| D37 | 测试租户夹具 `litellm_test_suite::tenant`：Task 7–12 的账本测试以 `query!` 直接插入最小 org/team/key 行（这是测试数据的建立，不是财务语义的第二份实现）；Task 14 之后的用例层测试一律经 `app::admin::tenancy` 用例建租户 | 账本任务先于租户用例（Task 8 必须尽早完成以测 G3） | 1、7、14 |
+| D38 | `LimitPolicy` 增加 `resource_rates: BTreeMap<ResourceRef, RateLimits>`（`serde_pairs` 形态，默认空）表达"按 key/team/org/project 的模型级限额"；`RateLimits` 增加 `enforce: Enforce { Always, OnUpstreamPressure }`（默认 Always）与 `count_cache_read: bool`（默认 false）；均为加法变更（P1 D5"只做加法、读新字段的版本先发布"） | A.3.3.1 作用域行、`dynamic` 行、D-T2；§8.2 | 2 |
+| D39 | `on_upstream_pressure` 的压力信号：P2 读取 Redis `hs:{deployment}` 的失败计数（键与写入方在 P3 Router），P2 只实现读取与"每分钟 ≥ 1 次即视为有压力"的判定；P3 写入前该信号恒为"无压力"（作用域限额因此不执行），P3 的 `hs` 写入任务中加对照用例 | A.3.3.1 `dynamic` 行；`hs:*` 生产者在 P3 | 17 |
+
+### 控制方裁定（计划审核时）
+
+（计划审核时填写。）
+
+## 预检裁定（执行前）
+
+编写本计划时对照现有代码（`feature/rust-rewrite` @ `5e95b48bd6`，含 P1 Task 1–18、20–25；Task 19、26、27 尚未实现）做的冲突扫描。实施以任务正文为准。
+
+| # | 发现 | 裁定 | 修改的任务 / 章节 |
+|---|---|---|---|
+| PF1 | P1 Task 19（`InstanceRegistry`、心跳）、Task 26（`litellm-server`、启动步骤）、Task 27（seed）在代码中尚不存在 | P2 入口 = P1 核心退出，三者必须先完成；本计划 Consumes 中引用它们处按 P1 计划的签名书写，开工前逐一核对实际代码，不符时以实际代码为准并在任务提交正文说明 | Task 8、11、17、21 |
+| PF2 | `ScopeKind`、`ResourceKind` 用 `as_str()`（P0），与 P1 D4 的 `name()` 惯例不同 | 不改名（改名会波及 P0/P1 调用点且无收益）；为二者补 `FromStr`，DB 映射只经 `as_str/FromStr` 这一条路径（SSOT） | Task 2 |
+| PF3 | `OperationRole`、`AttachedRole`、`ChargePolicy`、`UsageOrigin`、`CredentialSource`、`PartialReason` 无 `name()/FromStr` | 补齐（D4 惯例），并加"`name()` 与 serde 名一致"测试 | Task 2 |
+| PF4 | domain 无 `EndUserId`、`MembershipId`（`EndUserRef` 是外部字符串） | 新增两个 ULID id；`EndUserRef` 保留为外部标识 | Task 2 |
+| PF5 | `ports::config::{ModelGroupRow, DeploymentRow, OrgRow, TeamRow}` 缺准入所需字段（别名、admission 配置、rpm/tpm、allowed_models、blocked、tags 与 EndUser 设置） | Task 13 扩展这些行类型与 `snapshot.rs` 的查询（加法），P1 的快照测试随之更新 | Task 13 |
+| PF6 | `api_keys` 只有 P1 的状态列（P1 D35） | Task 13 增加 hash/prefix/`issued_at`/轮换/归属列与签发 CHECK；`credentials.owner_user_id` 的外键随 `users` 补上（P1 D35） | Task 13 |
+| PF7 | xtask 不得依赖 infra-postgres（P1 D10），G3 驱动需要 `PgBillingRepo` | 驱动放 test-suite 的 `[[bin]]`（D2） | Task 9 |
+| PF8 | `RateLimits` 无 `enforce`/`count_cache_read`，`LimitPolicy` 无模型级限额 | D38 加法扩展 | Task 2 |
+| PF9 | 设计 §8.18.1 的 trait 用 `#[async_trait]` 与 `Arc<dyn …>` | D33：ports 用 `impl Future + Send`，app 用泛型具体类型；P3 组装 `PipelineServices` 时再决定 dyn 包装 | Task 8、21 |
+| PF10 | `api_keys.org_id` 与 `team_id` 无一致性约束；`authz::Target` 信任调用方（路线图 P10 carry） | `teams` 增加 `UNIQUE (id, org_id)`，`api_keys`、`projects`、`memberships`、`billing_operations` 以 `(team_id, org_id)` 复合外键引用；app 构造 `Target` 一律取自 DB 行 | Task 7、13、14 |
+| PF11 | 设计 §8.18.1 `BillingService::accept_async`、§8.7.1 async_pending 迁移需要 `async_jobs`（P4） | D33：P2 不实现，P4 加 | Task 10 |
+| PF12 | adr_007 G3 以 HTTP k6 测量，P2 无推理端点 | D2 | Task 9 |
+| PF13 | domain 已有 `limits::check_reservation`、`crossed_thresholds`、`ratelimit::{rotate, check, settle_delta, settle_daily, reserved_tokens}`、`billing::{transition, fencing, classify, partial_billable_tokens}` | 一律复用，不在 infra/app 中重写判定；Lua 按 D12 封装 | Task 8、10、19 |
+| PF14 | test-suite 的 `[[bin]]` 会随 `--test test_suite` 一同构建 | 计入编译预算（两个小 bin，复用 lib 依赖）；bin 中禁止 `unwrap/expect`（受 workspace lints 约束，返回 `SupportError` 并以退出码 1 结束） | Task 9、11 |
+
+## 执行期裁定（回写）
+
+（执行中改变设计语义的裁定逐条写入本节，格式同 P1 计划。）
+
+---
+### Task 1: 测试支撑（span 捕获、自有后端终止、Redis 连接终止、前缀清理）
+
+**Files:**
+- Create: `tests/test_suite/src/spans.rs`
+- Modify: `tests/test_suite/src/{lib.rs（pub mod spans）, pg.rs, redis.rs}`、`tests/test_suite/Cargo.toml`（`tracing-subscriber` 移到 `[dependencies]`，lib 目标需要）、`tests/test_suite/ENVIRONMENT.md`（P2 新增的 live 变量：`LITELLM_TEST_PG_FAILOVER_ADMIN_URL`、`LITELLM_TEST_PG_FAILOVER_CMD`、`LITELLM_TEST_REDIS_FAILOVER_CMD`、`LITELLM_BENCH_*`，见 Task 9、11、21）
+- Test: `tests/test_suite/suite/harness.rs`（追加）
+
+**Interfaces:**
+- Consumes: P1 `TestDb`（`name()`、`pool()`）、`TestRedis`（`prefix()`、`connection()`）、`SupportError`
+- Produces:
+  - `litellm_test_suite::spans::{SpanCapture::install() -> SpanCapture /*线程局部 subscriber guard，捕获 span 关闭时的字段*/, SpanCapture::closed(&self, name: &str) -> Vec<BTreeMap<String, String>>}`
+  - `litellm_test_suite::pg::terminate_own_backends(db: &TestDb, application_name: &str) -> Result<u64, SupportError>`：`SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = current_database() AND application_name = $1 AND pid <> pg_backend_pid()`（`query_scalar!`）；`current_database()` 必须等于 `db.name()`，否则 `SupportError`（守卫：绝不触及其他库）
+  - `litellm_test_suite::redis::{kill_client(redis: &TestRedis, client_id: i64) -> Result<(), SupportError> /*CLIENT KILL ID*/, unlink_case_keys(redis: &TestRedis) -> Result<u64, SupportError> /*SCAN MATCH <prefix>* COUNT 500 + UNLINK，只删本用例前缀*/}`
+
+- [ ] **Step 1: 写失败测试**：
+  - `harness::span_capture_records_fields`：在 `SpanCapture` 下创建 `tracing::info_span!("billing.admit_txn", db.statements = 5_u64, db.statements_after_lock = 1_u64)` 并关闭 → `closed("billing.admit_txn")` 恰一条，字段 `db.statements = "5"`。
+  - `harness::terminate_own_backends_spares_other_databases`：用例库 A、B 各开一条 `application_name = 'p2_term_probe'` 的连接；在 A 上调用 → 返回 1；B 的连接 `SELECT 1` 仍成功；A 的连接下一次查询报连接错误。
+  - `harness::kill_client_only_kills_given_connection`：两个 `RedisClient`（同一 `TestRedis` 前缀）取 `connection_id()`，`kill_client(id1)` 后 client2 `ping` 成功、client1 下一次 `eval` 返回 `RedisError::Down`。
+  - `harness::unlink_case_keys_keeps_other_prefixes`：写入本用例前缀 3 个键与另一用例前缀 1 个键 → 返回 3，另一键仍存在。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite harness::` → FAIL（未定义）。
+- [ ] **Step 3: 实现**；`xtask sqlx-prepare`（新增 `query_scalar!`）。
+- [ ] **Step 4: 运行确认通过** → passed。
+- [ ] **Step 5: Commit**：`test(test-suite): add span capture and own-resource fault injection helpers`。
+
+---
+
+### Task 2: domain 持久化名、id 与限额值对象补全（PF2/3/4/8，D12、D38，M7）
+
+**Files:**
+- Modify: `crates/domain/src/{ids.rs, billing/roles.rs, billing/settlement.rs, limits/scope.rs, limits/policy.rs, limits/mod.rs, resource.rs, usage/mod.rs}`、`crates/domain/Cargo.toml`（`sha2`，供 Task 4–6）
+- Create: `crates/domain/src/limits/account.rs`
+- Test: `tests/test_suite/suite/domain/billing_p2.rs`；Modify: `suite/domain/mod.rs`
+
+**Interfaces:**
+- Consumes: P0/P1 domain（`UnknownVariant`、`define_ulid_id!`、`serde_pairs`、`BudgetPeriod`、`period_start`、`LimitScope`）
+- Produces:
+  - `ids::{EndUserId, MembershipId}`（`define_ulid_id!`）
+  - `OperationRole::name(&self) -> &'static str`（`primary`、`attached`、`storage_accrual`）与 `OperationRole::attached(&self) -> Option<AttachedRole>`；`OperationRole::from_parts(role: &str, attached: Option<&str>) -> Result<OperationRole, UnknownVariant>`；`AttachedRole::name/FromStr`（12 个 snake_case 名）；`ChargePolicy`、`UsageOrigin`、`CredentialSource`、`PartialReason` 的 `name()/FromStr`
+  - `impl FromStr for ScopeKind`、`impl FromStr for ResourceKind`（经各自 `as_str`，PF2）；`ResourceRef::from_parts(kind: ResourceKind, id: Ulid) -> ResourceRef`、`ResourceRef::id(&self) -> Ulid`
+  - `limits::policy::{Enforce { Always, OnUpstreamPressure }（#[default] Always）, RateLimits { …, #[serde(default)] enforce: Enforce, #[serde(default)] count_cache_read: bool }, LimitPolicy { …, #[serde(default, with = "crate::serde_pairs")] resource_rates: BTreeMap<ResourceRef, RateLimits> }}`；`RateLimits` 反序列化时校验 `rpm/tpm/tpd ≤ RATE_LIMIT_MAX = 10_000_000_000`、`max_concurrency ≤ 1_000_000`（`LimitPolicyError::RateTooLarge { field }`）
+  - `BudgetPeriod::name/FromStr`（`day`、`week`、`month`、`total`，`period_type` 列；不另设 `PeriodType`，SSOT）
+  - `limits::account::{AccountKey { pub scope: LimitScope, pub period: BudgetPeriod, pub period_start: jiff::civil::Date }, account_id(key: &AccountKey) -> [u8; 16]}`：规范文本见 D4（`AccountKey::canonical(&self) -> String`），取 sha256 前 16 字节，`b[6] = (b[6] & 0x0f) | 0x80`、`b[8] = (b[8] & 0x3f) | 0x80`（UUIDv8 位型）；domain 不依赖 uuid，infra 以 `Uuid::from_bytes` 转换；`limits::account::derived_id(namespace: &str, parts: &[&str]) -> [u8; 16]` 为同一算法的通用形式（`account_id` 与 D30 的 PTU 幂等键共用，唯一实现）
+  - `usage::Usage::estimated() -> Usage`（全零、`usage_source = Estimated`，M7）
+- [ ] **Step 1: 写失败测试**（`suite/domain/billing_p2.rs`）：
+  - `role_names_match_serde`：对每个 `OperationRole`（含 12 个 `Attached`）、`ChargePolicy`、`UsageOrigin`（11 个）、`CredentialSource`、`PartialReason`：`name()` 等于 `serde_json::to_value` 的字符串（`Attached(x)` 比对 `attached` + `x.name()`），`FromStr(name())` 往返相等；`FromStr("bogus")` → `UnknownVariant("bogus")`。
+  - `scope_and_resource_kinds_parse`：11 个 `ScopeKind`、10 个 `ResourceKind` 的 `as_str` 往返。
+  - `rate_limits_extension_is_additive`：P1 形态 JSON `{"rpm":10,"tpm":null,"max_concurrency":2,"tpd":null}` 仍可读，`enforce = Always`、`count_cache_read = false`；`{"rpm":10000000001,…}` → `RateTooLarge { field: "rpm" }`；`resource_rates` 往返为 `[[{"model_group":"<ulid>"}, {...}]]` 数组形态。
+  - `account_id_is_deterministic_and_version8`：同一 `AccountKey` 两次相等；`period_start` 改一天则不同；字节 6 高 4 位 = 8、字节 8 高 2 位 = `0b10`；规范文本 = `"team|<ulid>|-|-|month|2026-11-01"`。
+  - `usage_estimated_sets_source`：`Usage::estimated().usage_source == UsageSource::Estimated`；`Usage::default().usage_source == UsageSource::Upstream`（M7 断言）。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::billing_p2` → FAIL。
+- [ ] **Step 3: 实现**。
+- [ ] **Step 4: 运行确认通过** → passed；`cargo llvm-cov` 留到 Task 24。
+- [ ] **Step 5: Commit**：`feat(domain): add persisted names, end-user and membership ids, rate limit extensions`。
+
+---
+
+### Task 3: domain 结算用量转换、`UsageEvent` 与终态幂等约定（§6.4，M1、M2，D25）
+
+**Files:**
+- Create: `crates/domain/src/billing/usage_convert.rs`、`crates/domain/src/usage/event.rs`（`UsageEvent`）；Modify: `crates/domain/src/usage/mod.rs`；Modify: `crates/domain/src/billing/mod.rs`（`pub use`）
+- Test: `tests/test_suite/suite/domain/billing_p2.rs`（追加）
+
+**Interfaces:**
+- Consumes: Task 2；P0 `PartialEvidence`、`partial_billable_tokens`、`BillingOutcome`
+- Produces:
+  - `billing::partial_usage(e: &PartialEvidence, admitted_prompt: u64) -> Result<Usage, BillingRuleError>`：`input = e.observed_input.unwrap_or(admitted_prompt)`（不乘系数）→ `input_uncached`；`output = partial_billable_tokens(e)?.output` → `output_text`；`usage_source = Estimated`；其余字段 0
+  - `billing::BillingOutcome::is_already_final(&self) -> bool`
+  - `usage::event::UsageEvent`（§6.4"一个类型"）：`{ event_id: EventId, operation_id: OperationId, request_id: RequestId, attempt_index: u16, part_index: u32, slot: Slot, role: OperationRole, origin: UsageOrigin, parent_operation_id: Option<OperationId>, parent_request_id: Option<RequestId>, org: OrgId, team: TeamId, project: Option<ProjectId>, key: Option<ApiKeyId>, user: Option<UserId>, end_user: Option<EndUserId>, tags: Vec<String>, resource: ResourceRef, charge: ChargePolicy, settlement_basis: Option<SettlementBasis>, price_version: PriceVersion, cost: Money, price_missing: bool, status: UsageEventStatus { Settled, Resolved }, detail: UsageDetail, session_id: Option<String>, credential_source: Option<CredentialSource>, event_at: jiff::Timestamp }`（`Serialize/Deserialize`，P1 D5 形态：外部标记、`deny_unknown_fields`、金额为字符串）；它是 `spend_events` 行与 `event_outbox(kind = usage).metadata` 的唯一来源（Task 8 组装一次、两处写入）；`family`、`job_id`、`controls_used` 的取值在 P3/P4 加入（加法变更）
+- [ ] **Step 1: 写失败测试**：
+  - `partial_usage_uses_admitted_prompt_when_input_unreported`（M1）：`observed_input = None`、`forwarded_output = 10`、factor 1.2、`admitted_prompt = 900` → `input_uncached = 900`、`output_text = 12`、`usage_source = Estimated`。
+  - `partial_usage_prefers_observed_input`：`observed_input = Some(700)`、`admitted_prompt = 900` → `input_uncached = 700`（Anthropic `message_start` 值优先）。
+  - `partial_usage_rounds_output_up`：`forwarded_output = 7`、factor 1.2 → `output_text = 9`（`ceil(8.4)`）。
+  - `partial_usage_overflow_is_error`：`forwarded_output = u64::MAX`、factor 1.2 → `Err(TokenOverflow)`。
+  - `repeated_terminal_event_is_already_final`（M2）：`transition(Some(Settled), &Settle{Authoritative}, Metered)` → `AlreadyFinal(Settled)` 且 `is_already_final()`；`transition(Some(Cancelled), &Dispatch, Metered)` → `AlreadyFinal(Cancelled)`。
+  - `usage_event_serde_shape`：构造一个 `UsageEvent`（`Llm` 明细、`cost = 0.12`）→ JSON 中 `cost` 为字符串 `"0.12"`、`detail` 为 `{"llm": {...}}`、未知字段被拒；往返相等。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::billing_p2` → FAIL。
+- [ ] **Step 3: 实现**。
+- [ ] **Step 4: 运行确认通过** → passed。
+- [ ] **Step 5: Commit**：`feat(domain): convert partial evidence to usage with the admitted prompt count`。
+
+---
+
+### Task 4: domain CostBound 规则表与 `UpperBound`（§6.4，D24）
+
+**Files:**
+- Create: `crates/domain/src/cost/bound.rs`；Modify: `crates/domain/src/cost/mod.rs`
+- Test: `tests/test_suite/suite/domain/bound.rs`；Modify: `suite/domain/mod.rs`
+
+**Interfaces:**
+- Consumes: P0 `cost::{Prices, Meter, apply, PricingContext}`、`usage::{Usage, ServiceUnit}`、`money::{Money, Quantity}`、`error::DomainError::Unboundable`
+- Produces:
+  - `cost::bound::Unboundable { pub unit: &'static str, pub reason: &'static str }`（`thiserror`）
+  - `cost::bound::BoundInputs`（每单位一个可选字段，名称与 §6.4 表一一对应）：`input_tokens: Option<u64>`（精确计数 → tokenizer → 上下文容量，由调用方按优先级给出最终值）、`output_cap: Option<u64>`（下发给上游的上限）、`n: u32`、`image_n`、`image_tier: Option<ImageTierBound /*Exact(size, quality) | Auto*/>`、`image_pixels: Option<(u32, u32)>`、`audio_seconds: Option<Decimal>`、`tts_chars: Option<u64>`、`video_out_seconds: Option<Decimal>`、`ocr_pages: Option<u64>`、`ocr_max_credit_per_page: Option<Decimal>`、`queries: Option<u64>`、`rerank_documents: Option<u64>`、`file_search_max_calls: Option<u64>`、`training_tokens_times_epochs: Option<u64>`、`guardrail_chars: Option<u64>`、`guardrail_unit_chars: Option<u64>`、`guardrail_checks: Option<u64>`、`text_messages: Option<u64>`、`sandbox_max_session_seconds: Option<u64>`、`provisioned_timeout_seconds: Option<Decimal>`、`streaming: bool`
+  - `cost::bound::unit_upper_bound(unit: BoundUnit, inp: &BoundInputs) -> Result<Quantity, Unboundable>`（`BoundUnit` = `Usage` 的 token 字段组与 `ServiceUnit` 种类的并集，`StorageGbDays` 返回 `Ok(0)` 并由调用方走 `accrue`）
+  - `cost::bound::UpperBound { pub amount: Money, pub units: BTreeMap<Meter, Quantity>, pub price_version: PriceVersion }`（`Serialize/Deserialize`，P1 D5 形态，存入 `billing_operations.bound_units`）
+  - `cost::bound::price_upper_bound(prices: &Prices, adjustments: &Adjustments, units: &Usage, ctx: &PricingContext) -> Result<UpperBound, Unboundable>`：以 `apply` 计价，`ctx.at` 取不落入 off-peak 窗口的时刻语义（调用方传入 `PricingContext { at, … }` 时由本函数忽略 off-peak 覆盖层，§6.4"上界按非 off-peak 价"）；`price_missing` 非空 → `Unboundable { unit: <首个缺价 meter>, reason: "price_missing" }`（§6.4"硬预算作用域下该组合在准入时即拒绝"）
+- [ ] **Step 1: 写失败测试**（表驱动，取值来自 §6.4 CostBound 表）：
+  - `token_bound_multiplies_output_by_n`：`input_tokens = 1000`、`output_cap = 256`、`n = 3` → input 1000、output 768。
+  - `token_bound_without_output_cap_is_unboundable`：`output_cap = None` → `Unboundable { unit: "output_text", .. }`。
+  - `image_auto_tier_takes_highest`：`image_n = 2`、`Auto`，档位价取真实目录 `dall-e-3` 条目 → 数量 2、单价取该条目最高尺寸档。
+  - `audio_seconds_fall_back_to_bytes_at_8kbps`：容器头缺失，`bytes = 96_000` → 96 s（`bytes × 8 / 8000`），且受 provider 最大时长 3600 s 截断。
+  - `rerank_search_units_ceil_per_hundred`：`documents = 250`、`queries = 2` → `ceil(250/100) × 2 = 6`。
+  - `guardrail_units_ceil`：`chars = 2500`、`unit_chars = 1000`、`checks = 3` → 9。
+  - `provisioned_streaming_is_unboundable`：`streaming = true` → `Unboundable { unit: "provisioned_seconds", reason: "streaming" }`；非流式 `timeout = 600` → 600。
+  - `storage_is_not_reserved`：`StorageGbDays` → `Ok(0)`。
+  - `file_search_without_limit_is_unboundable`：`file_search_max_calls = None` → `Unboundable`。
+  - `price_bound_ignores_off_peak`：真实目录中带 `off_peak_pricing` 的条目（实现者从 `data/model_prices_and_context_window.json` 选取首个，测试内按名查找并断言该条目确有 off-peak 窗口），`ctx.at` 落在 off-peak 窗口内 → 上界金额等于非 off-peak 价计算值。
+  - `price_bound_rejects_missing_price`：真实条目 `gpt-4o` 上 `audio_in = 10`（该条目无音频价）→ `Unboundable { reason: "price_missing" }`。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::bound` → FAIL。
+- [ ] **Step 3: 实现**。
+- [ ] **Step 4: 运行确认通过** → passed。
+- [ ] **Step 5: Commit**：`feat(domain): add cost-bound rules per unit and priced upper bounds`。
+
+---
+
+### Task 5: domain 准入规则（作用域、模型解析、tag、EndUser 来源、优先级份额、限流头，D1、D14、D20）
+
+**Files:**
+- Create: `crates/domain/src/admission/{mod.rs, scopes.rs, models.rs, tags.rs, end_user.rs, priority.rs, headers.rs}`；Modify: `crates/domain/src/lib.rs`（`pub mod admission`）
+- Test: `tests/test_suite/suite/domain/admission.rs`；Modify: `suite/domain/mod.rs`
+
+**Interfaces:**
+- Consumes: Task 2（`LimitPolicy`、`RateLimits`、`ScopeKind`、`LimitScope`、`EndUserId`、`MembershipId`）；P0 `ids`、`ratelimit::{check, LimitCheck, RetryAfter, SlidingCounts, WindowSpec}`、`state::api_key::ApiKeyState`
+- Produces:
+  - `admission::scopes::{EntityFacts { pub scope: LimitScope, pub policy: Option<LimitPolicy>, pub policy_version: u64, pub blocked: bool, pub expired: bool, pub allowed_models: Option<BTreeSet<ModelGroupId>> }, PrincipalFacts { pub key: EntityFacts, pub project: Option<EntityFacts>, pub team: EntityFacts, pub membership: Option<EntityFacts>, pub org: EntityFacts, pub end_user: Option<EntityFacts>, pub tags: Vec<EntityFacts> }, ScopeRejection { Blocked(LimitScope), Expired(LimitScope), ModelNotAllowed }}`
+  - `admission::scopes::admission_scopes(p: &PrincipalFacts, served: ModelGroupId) -> Result<Vec<EffectiveScope>, ScopeRejection>`：顺序固定 `key, project?, team, membership?, org, end_user?, tag*`；任一 blocked/expired → 拒绝；每个实体有 `resource_budgets`/`resource_rates` 中 `ModelGroup(served)` 项时追加对应的模型作用域（`LimitScope::with_resource`）；`EffectiveScope { scope: LimitScope, budget: Option<Budget>, rate: Option<RateLimits>, policy_version: u64 }`
+  - `admission::scopes::allowed_models(p: &PrincipalFacts) -> Option<BTreeSet<ModelGroupId>>`：各层非空集合的交集，空值继承上级（`None` = 不限）
+  - `admission::models::{ModelCandidate { pub id: ModelGroupId, pub owner_org: Option<OrgId>, pub name: String, pub aliases: Vec<String>, pub granted: bool }, resolve_model_group(requested: &str, team_aliases: &BTreeMap<String, ModelGroupId>, caller_org: OrgId, candidates: &[ModelCandidate]) -> Option<ModelGroupId>}`：顺序 ① team 别名 → ② 本组织私有 exact 名或别名 → ③ `granted` 的全局 exact 名或别名（D20；④⑤ 在 P3 扩展）
+  - `admission::tags::{TagCheck { Accept(Vec<String>), Reject { tag: String } }, check_request_tags(requested: &[String], allowed: &BTreeSet<String>, default_tags: &[String]) -> TagCheck}`：去掉 `!`/`&` 前缀后须在 `allowed` 中，`!tag` 免检且不参与预算；结果 = 请求 tag（不含 `!` 项）∪ default tags，去重排序
+  - `admission::end_user::{EndUserSource { Header, BodyUser, AnthropicMetadataUserId, SafetyIdentifier }, DEFAULT_SOURCES: [EndUserSource; 2] = [Header, BodyUser], RequestIdentities { pub header: Option<String>, pub body_user: Option<String>, pub anthropic_user_id: Option<String>, pub safety_identifier: Option<String> }, pick_end_user(sources: &[EndUserSource], ids: &RequestIdentities) -> Option<EndUserRef>}`
+  - `admission::priority::{normalize_shares(raw: &BTreeMap<String, Decimal>, default_priority: Decimal) -> BTreeMap<String, Decimal>, saturation(used_scaled: u128, limit: u64, spec: WindowSpec) -> Decimal, class_limit(capacity: u64, share: Decimal) -> u64, effective_class(team: Option<&str>, key: Option<&str>, header: Option<&str>, key_allowed: &BTreeSet<String>) -> Option<String>}`（权重和 > 1 归一化；`class_limit = floor(capacity × share)`；header 只能降级：只在 `key_allowed` 内且份额不高于 team/key 类时生效）；`admission::priority::{PtuShareExceeded, ptu_share_check(estimate_tokens: u64, ptu_capacity_tpm: u64, share: Decimal) -> Result<(), PtuShareExceeded>}`（`estimate > floor(capacity × share)` → 拒绝，A.3.3.1 PTU 行，400 `request_exceeds_ptu_share`）
+  - `admission::headers::{RateLimitHeaders { pub generic: Vec<(String, String)>, pub per_scope: Vec<(String, String)> }, ScopeUsage { pub scope: LimitScope, pub limit_requests: Option<u64>, pub remaining_requests: Option<u64>, pub limit_tokens: Option<u64>, pub remaining_tokens: Option<u64>, pub reset_ms: Option<u64> }, render(usages: &[ScopeUsage], per_scope: bool) -> RateLimitHeaders, v3_scope_name(kind: ScopeKind) -> &'static str, rate_limit_message(scope: &LimitScope, kind: LimitKind, limit: u64, remaining: u64, reset_at: jiff::Timestamp) -> String}`
+- [ ] **Step 1: 写失败测试**：
+  - `scopes_are_ordered_and_model_scopes_added`：key、team、org 各有策略，team 的 `resource_budgets` 含 `ModelGroup(g)` → 结果顺序 `[key, team, team on model_group g, org]`。
+  - `blocked_team_rejects` / `expired_key_rejects`。
+  - `allowed_models_intersect_and_inherit`：key `None`、team `{a,b}`、org `{b,c}` → `{b}`；全部 `None` → `None`。
+  - `served_group_outside_allowed_is_rejected`：`ModelNotAllowed`。
+  - `resolution_order`（表驱动）：同名 `gpt-4o` 同时存在 team 别名 → 别名目标；组织私有与全局同名 → 私有；全局未授权 → `None`；全局已授权 → 全局；别名命中全局 exact 的 `aliases` → 该组。
+  - `tags_require_allowed_except_exclusions`：请求 `["prod","!beta","&eu"]`、allowed `{prod, eu}`、default `["team-x"]` → `Accept(["eu","prod","team-x"])`；请求 `["secret"]` → `Reject { tag: "secret" }`。
+  - `end_user_defaults_ignore_metadata_user_id`：仅 `anthropic_user_id` 有值、默认来源 → `None`；header 与 body 都有 → header。
+  - `priority_shares_normalize_like_v3`（D-P2 的 domain 部分）：`{"high": 0.9}`、default 0.25 → `high = 0.9/1.15 ≈ 0.7826`、`default = 0.2174`（断言到 4 位小数）。
+  - `header_can_only_downgrade`（D-P3 domain 部分）：team `high`、key `low`、header `high` → `high`（team 优先）；key allowed `{low}`、header `high`、team 无 → `low`。
+  - `ptu_share_exceeded`（D-PTU1 domain 部分）：容量 1000、份额 0.25 → 估算 250 通过、251 拒绝。
+  - `headers_render_tightest_and_v3_names`（D-H1 domain 部分）：key 剩 5/10、team 剩 2/100 → 通用 `x-ratelimit-remaining-requests: 2`、`x-ratelimit-limit-requests: 100`；逐作用域 `x-ratelimit-api_key-remaining-requests: 5`、`x-ratelimit-team-remaining-requests: 2`；`per_scope = false` 时只有通用头。
+  - `rate_limit_message_matches_v3_text`：`"Rate limit exceeded for key: <key_id>. Limit type: requests. Current limit: 10, Remaining: 0. Limit resets at: 2026-11-01 00:01:00 UTC"`。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::admission` → FAIL。
+- [ ] **Step 3: 实现**。
+- [ ] **Step 4: 运行确认通过** → passed。
+- [ ] **Step 5: Commit**：`feat(domain): add admission scope expansion, model resolution, tag and priority rules`。
+
+---
+
+### Task 6: domain key 规则与角色上限（§8.1、§6.1，D18、D27，路线图 P10 carry (2)）
+
+**Files:**
+- Create: `crates/domain/src/keys.rs`；Modify: `crates/domain/src/{lib.rs, authz.rs}`
+- Test: `tests/test_suite/suite/domain/keys.rs`；Modify: `suite/domain/mod.rs`
+
+**Interfaces:**
+- Consumes: Task 2；P0 `authz::{Role, RoleScope, RoleGrant}`、`state::api_key::{ApiKeyState, ApiKeyEvent, transition}`
+- Produces:
+  - `keys::{KeyPrefix([u8; 8]) /*base62 ASCII*/, KeyHash(pub [u8; 32]), ParsedKey { pub prefix: KeyPrefix, pub hash: KeyHash }, KeyFormatError { WrongShape, NotEnoughEntropy }}`；`Cargo.toml` 增加 `subtle`（workspace 已有）
+  - `keys::render_key(prefix_bytes: &[u8], secret_bytes: &[u8]) -> Result<(String, KeyPrefix), KeyFormatError>`：输入为 `SecretRng` 产生的原始随机字节，拒绝采样（`b < 248` → `ALPHABET[b % 62]`）直到凑满 8 + 32 个字符，字节不足 → `KeyFormatError::NotEnoughEntropy`（调用方再取字节）；输出 `sk-<8>-<32>`
+  - `keys::parse_key(token: &str) -> Result<ParsedKey, KeyFormatError>`：严格匹配 `^sk-[0-9A-Za-z]{8}-[0-9A-Za-z]{32}$`（不用正则库，逐字节判断），hash = `sha256(token)`
+  - `keys::hash_matches(stored: &KeyHash, presented: &KeyHash) -> bool`（`subtle::ConstantTimeEq`；domain 依赖 `subtle`，纯库）
+  - `keys::RotationPolicy { pub grace: jiff::SignedDuration /*24h*/, pub claim_window: jiff::SignedDuration /*7d*/ }`、`keys::lifecycle_due(state: &ApiKeyState, facts: &KeyTimes, now: Timestamp) -> Option<ApiKeyEvent>`（`KeyTimes { expires_at, grace_until, claim_expires_at, next_rotation_at }`；优先级：rotating 宽限到期 → `GraceElapsed`；pending 领取到期 → `ClaimExpired`；active/blocked 到期 → `Expire`）
+  - `authz::role_ceiling_allows(actor: &[RoleGrant], granted: Role, at: RoleScope) -> bool`（被授予/被修改的角色不高于操作者在该作用域（或其祖先作用域）的最高角色；层级 `PlatformAdmin > OrgAdmin > TeamAdmin > ProjectAdmin > Member > Viewer`，`PlatformViewer`、`BillingAdmin` 只能由 `PlatformAdmin` 授予）；`authz::Role::name/FromStr`（DB 列）
+- [ ] **Step 1: 写失败测试**：
+  - `render_and_parse_round_trip`：固定字节序列（测试内写死 64 字节，含 ≥ 248 的值验证被跳过）→ 渲染结果匹配格式，`parse_key` 得到相同前缀与 `sha256(token)`。
+  - `parse_rejects_wrong_shapes`（表驱动）：`sk-abc`、`sk-ABCDEFGH-<31 字符>`、`sk-ABCDEFG!-…`、前后空格、`Bearer sk-…` → `WrongShape`。
+  - `rejection_sampling_has_no_modulo_bias_inputs`：字节 248–255 不产生字符；全 255 输入 → `NotEnoughEntropy`。
+  - `constant_time_match`：相同 → true；最后一字节不同 → false。
+  - `lifecycle_due_priority`（表驱动，`now = 2026-11-01T00:00Z`）：rotating 且 `grace_until = now` → `GraceElapsed`；pending 且 `claim_expires_at < now` → `ClaimExpired`；blocked 且 `expires_at < now` → `Expire`；active 无到期 → `None`。
+  - `role_ceiling`（路线图 P10 carry (2)）：TeamAdmin(team T) 授予 `Member@T` → true、授予 `OrgAdmin@org` → false、授予 `TeamAdmin@T2`（其他 team）→ false；OrgAdmin(org O) 授予 `TeamAdmin@T∈O` → true（调用方传入的 T 由 DB 行确认属于 O，见 Task 14）、授予 `PlatformViewer` → false；PlatformAdmin 授予 `BillingAdmin` → true。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite domain::keys` → FAIL。
+- [ ] **Step 3: 实现**。
+- [ ] **Step 4: 运行确认通过** → passed。
+- [ ] **Step 5: Commit**：`feat(domain): add api key format, hashing, lifecycle rules and role ceiling`。
+
+---
+### Task 7: `schema.sql` 账本表与分区函数（§8.7、§8.7.1、§8.19.3、§9，P1 D22/D32 交接，D3、D4、D21–D23）
+
+**Files:**
+- Modify: `scripts/schema.sql`（追加下列 DDL；`teams` 增加 `UNIQUE (id, org_id)`，PF10）
+- Create: `crates/infra-postgres/src/partitions.rs`；Modify: `crates/infra-postgres/src/lib.rs`
+- Create: `tests/test_suite/src/tenant.rs`（D37：`TenantFixture::insert_org_team_key(pool) -> Result<FixtureIds { org, team, key }, SupportError>`，`query!` 直接插入；Task 13 改为同时写签发列）；Modify: `tests/test_suite/src/lib.rs`
+- Test: `tests/test_suite/suite/infra_postgres/partitions.rs`、`suite/infra_postgres/billing/mod.rs`（schema 约束用例）；Modify: `suite/infra_postgres/mod.rs`
+
+**DDL（契约，逐字落地；列顺序可调整，约束不可省略）：**
+
+```sql
+-- teams 的 CREATE TABLE 内追加：UNIQUE (id, org_id)（PF10，供复合外键；schema.sql 不用 ALTER）
+
+CREATE TABLE billing_operations (
+  id uuid PRIMARY KEY,
+  request_id uuid NOT NULL,
+  attempt_index integer NOT NULL CHECK (attempt_index BETWEEN 0 AND 65535),
+  part_index bigint NOT NULL CHECK (part_index BETWEEN 0 AND 4294967295),
+  slot integer NOT NULL CHECK (slot BETWEEN 0 AND 65535),
+  role text NOT NULL CHECK (role IN ('primary','attached','storage_accrual')),
+  attached_role text CHECK (attached_role IN ('guardrail_pre','guardrail_during','guardrail_post','guardrail_logging',
+    'router_classifier','router_embedding','cache_embedding','tool_filter_embedding','compaction','rag_embedding','rag_rerank','rag_vector_search')),
+  parent_operation_id uuid,                  -- 逻辑引用，不建外键：父子可能在不同批次归档（Task 12）
+  charge_policy text NOT NULL CHECK (charge_policy IN ('billable','metered_only')),
+  origin text NOT NULL CHECK (origin IN ('user','router_classifier','router_embedding','compaction','shadow_eval','judge',
+    'harness','rag_subcall','estimator','probe','system')),
+  settlement_contract text NOT NULL CHECK (settlement_contract IN ('metered','price_contract')),
+  state text NOT NULL CHECK (state IN ('reserved','dispatched','async_pending','uncertain','settled','cancelled')),
+  settlement_basis text CHECK (settlement_basis IN ('authoritative','proven_zero','contract_estimated','partial_evidence','unknown')),
+  resolved_by_resolution boolean NOT NULL DEFAULT false,
+  org_id uuid NOT NULL, team_id uuid NOT NULL, project_id uuid, key_id uuid, user_id uuid, end_user_id uuid,
+  tags text[] NOT NULL DEFAULT '{}',
+  resource_kind text NOT NULL, resource_id uuid NOT NULL, deployment_id uuid REFERENCES deployments (id), provider text,
+  catalog_version_id uuid NOT NULL REFERENCES catalog_versions (id),
+  overrides_revision bigint NOT NULL REFERENCES price_override_versions (revision),
+  upper_bound numeric NOT NULL CHECK (upper_bound >= 0), bound_units jsonb NOT NULL,
+  period_anchor timestamptz NOT NULL, event_id uuid NOT NULL UNIQUE, event_at timestamptz NOT NULL,
+  lease_owner uuid, lease_generation bigint NOT NULL DEFAULT 0 CHECK (lease_generation >= 0), lease_until timestamptz,
+  dispatched_at timestamptz, terminal_at timestamptz,
+  settled_amount numeric CHECK (settled_amount >= 0), evidence jsonb, response_saved boolean NOT NULL DEFAULT false,
+  async_job_id uuid, session_id text,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  UNIQUE (request_id, attempt_index, part_index, slot),
+  FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id),
+  CHECK ((role = 'attached') = (attached_role IS NOT NULL)),
+  CHECK (state <> 'settled' OR settlement_basis IS NOT NULL OR resolved_by_resolution),
+  CHECK (NOT resolved_by_resolution OR state = 'settled'),
+  CHECK ((state IN ('settled','cancelled')) = (terminal_at IS NOT NULL)),
+  CHECK (state <> 'dispatched' OR (lease_owner IS NOT NULL AND lease_until IS NOT NULL AND dispatched_at IS NOT NULL))
+);
+CREATE INDEX billing_operations_hanging ON billing_operations (state, dispatched_at);
+CREATE INDEX billing_operations_lease ON billing_operations (lease_until) WHERE state IN ('reserved','dispatched');
+CREATE INDEX billing_operations_open_event_at ON billing_operations (event_at) WHERE state NOT IN ('settled','cancelled');
+CREATE INDEX billing_operations_terminal ON billing_operations (terminal_at) WHERE state IN ('settled','cancelled');
+
+CREATE TABLE billing_operations_archive (
+  request_month date NOT NULL, operation_id uuid NOT NULL, request_id uuid NOT NULL,
+  attempt_index integer NOT NULL, part_index bigint NOT NULL, slot integer NOT NULL,
+  final_state text NOT NULL CHECK (final_state IN ('settled','cancelled')), terminal_at timestamptz NOT NULL,
+  archived_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (request_month, operation_id),
+  UNIQUE (request_month, request_id, attempt_index, part_index, slot)
+) PARTITION BY RANGE (request_month);
+CREATE TABLE billing_operations_archive_default PARTITION OF billing_operations_archive DEFAULT;
+
+CREATE TABLE billing_resolutions (
+  id uuid PRIMARY KEY, operation_id uuid NOT NULL,   -- 不建外键：operation 归档后核对记录永久保留（§8.7.1）
+  decision text NOT NULL CHECK (decision IN ('settled','not_executed')),
+  verified_amount numeric CHECK (verified_amount >= 0), evidence jsonb NOT NULL, actor_user_id uuid NOT NULL,
+  amount_before numeric NOT NULL, amount_after numeric NOT NULL, created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  CHECK ((decision = 'settled') = (verified_amount IS NOT NULL))
+);
+
+CREATE TABLE budget_accounts (
+  id uuid PRIMARY KEY,                       -- domain::limits::account_id（D4）
+  scope_kind text NOT NULL CHECK (scope_kind IN ('key','project','team','membership','org','end_user','tag','model_group',
+    'agent_session','mcp_server','shadow_eval_job')),
+  scope_id text NOT NULL, resource_kind text, resource_id uuid,
+  period_type text NOT NULL CHECK (period_type IN ('day','week','month','total')), period_start date NOT NULL,
+  hard_limit numeric CHECK (hard_limit >= 0), soft_limit numeric CHECK (soft_limit >= 0), policy_version bigint NOT NULL,
+  settled numeric NOT NULL DEFAULT 0 CHECK (settled >= 0), reserved numeric NOT NULL DEFAULT 0 CHECK (reserved >= 0),
+  adjustments numeric NOT NULL DEFAULT 0 CHECK (adjustments >= 0),
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(), updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  CHECK ((resource_kind IS NULL) = (resource_id IS NULL)),
+  UNIQUE NULLS NOT DISTINCT (scope_kind, scope_id, resource_kind, resource_id, period_type, period_start)
+);
+CREATE TABLE budget_reservations (
+  operation_id uuid NOT NULL REFERENCES billing_operations (id), account_id uuid NOT NULL REFERENCES budget_accounts (id),
+  amount numeric NOT NULL CHECK (amount >= 0),
+  state text NOT NULL DEFAULT 'held' CHECK (state IN ('held','settled','released')),
+  settled_amount numeric CHECK (settled_amount >= 0),
+  PRIMARY KEY (operation_id, account_id),
+  CHECK ((state = 'settled') = (settled_amount IS NOT NULL))
+);
+CREATE INDEX budget_reservations_account ON budget_reservations (account_id) WHERE state = 'held';
+CREATE TABLE budget_adjustments (
+  id uuid PRIMARY KEY, account_id uuid NOT NULL REFERENCES budget_accounts (id), amount numeric NOT NULL CHECK (amount > 0),
+  reason text NOT NULL CHECK (length(reason) BETWEEN 1 AND 1000), actor_user_id uuid NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE billing_backlog (
+  org_id uuid NOT NULL, deployment_id uuid NOT NULL, uncertain_count bigint NOT NULL DEFAULT 0 CHECK (uncertain_count >= 0),
+  PRIMARY KEY (org_id, deployment_id)
+);
+
+CREATE TABLE spend_events (
+  event_at timestamptz NOT NULL, event_id uuid NOT NULL, operation_id uuid NOT NULL,
+  request_id uuid NOT NULL, attempt_index integer NOT NULL, part_index bigint NOT NULL, slot integer NOT NULL,
+  role text NOT NULL, attached_role text, origin text NOT NULL, parent_operation_id uuid, parent_request_id uuid,
+  org_id uuid NOT NULL, team_id uuid NOT NULL, project_id uuid, key_id uuid, user_id uuid, end_user_id uuid,
+  tags text[] NOT NULL DEFAULT '{}',
+  resource_kind text NOT NULL, resource_id uuid NOT NULL, deployment_id uuid, provider text,
+  charge_policy text NOT NULL, settlement_basis text, status text NOT NULL CHECK (status IN ('settled','resolved')),
+  catalog_version_id uuid NOT NULL, overrides_revision bigint NOT NULL,
+  cost numeric NOT NULL CHECK (cost >= 0), price_missing boolean NOT NULL,
+  detail jsonb NOT NULL, cost_breakdown jsonb NOT NULL, evidence jsonb,
+  credential_source text, controls_used jsonb NOT NULL DEFAULT '[]',
+  PRIMARY KEY (event_at, event_id)
+) PARTITION BY RANGE (event_at);
+CREATE TABLE spend_events_default PARTITION OF spend_events DEFAULT;
+CREATE INDEX spend_events_request ON spend_events (request_id);
+CREATE INDEX spend_events_tags ON spend_events USING gin (tags);
+
+CREATE TABLE spend_rollups (
+  scope_type text NOT NULL CHECK (scope_type IN ('key','team','org','project','membership','end_user','tag')),
+  scope_id text NOT NULL, period_type text NOT NULL CHECK (period_type IN ('day','month')), period_start date NOT NULL,
+  resource_kind text NOT NULL, resource_id uuid NOT NULL, provider text NOT NULL,
+  cost numeric NOT NULL DEFAULT 0, metered_only_cost numeric NOT NULL DEFAULT 0,
+  input_tokens bigint NOT NULL DEFAULT 0, output_tokens bigint NOT NULL DEFAULT 0,
+  cache_read_tokens bigint NOT NULL DEFAULT 0, cache_write_tokens bigint NOT NULL DEFAULT 0, requests bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (scope_type, scope_id, period_type, period_start, resource_kind, resource_id, provider)
+);
+
+CREATE TABLE event_outbox (
+  created_seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, event_id uuid NOT NULL UNIQUE,
+  kind text NOT NULL CHECK (kind IN ('usage','usage_failed','budget_alert','key_lifecycle','admin_audit','uncertain_backlog',
+    'failed_tracking_spend','ops')),
+  org_id uuid, team_id uuid, metadata jsonb NOT NULL, payload_ref uuid, dedup_key text,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE UNIQUE INDEX event_outbox_dedup ON event_outbox (dedup_key) WHERE dedup_key IS NOT NULL;
+
+CREATE TABLE idempotency_keys (
+  principal_id text NOT NULL, key text NOT NULL CHECK (length(key) BETWEEN 1 AND 255),
+  request_sha256 text NOT NULL CHECK (request_sha256 ~ '^[0-9a-f]{64}$'), completed boolean NOT NULL DEFAULT false,
+  resource_id text, response jsonb, created_at timestamptz NOT NULL DEFAULT clock_timestamp(), expires_at timestamptz NOT NULL,
+  PRIMARY KEY (principal_id, key)
+);
+CREATE INDEX idempotency_keys_expiry ON idempotency_keys (expires_at);
+
+-- 分区函数（P1 D22）：分区名与边界是计算值，只在此处以 format() 生成 DDL
+CREATE FUNCTION litellm_ensure_partitions(parent regclass, granularity text, ahead integer) RETURNS integer LANGUAGE plpgsql AS $$ … $$;
+CREATE FUNCTION litellm_drop_partitions_before(parent regclass, cutoff timestamptz) RETURNS integer LANGUAGE plpgsql AS $$ … $$;
+```
+
+分区函数规格（函数体由实施者写出，行为由下列测试固定）：`granularity ∈ {'month','day'}`，其他值 `RAISE EXCEPTION`；分区名 `<parent>_pYYYYMM` / `<parent>_pYYYYMMDD`；范围以 UTC 计（函数内 `SET LOCAL TIME ZONE 'UTC'`）；从当前月（日）起创建到 `ahead` 个月（日）之后，已存在则跳过，返回新建个数；分区键为 `date` 列（archive 的 `request_month`）时边界取 date，为 `timestamptz` 时取 `timestamptz`（以 `pg_partitioned_table`/`pg_attribute` 读取键类型）；`litellm_drop_partitions_before` 只处理名称匹配上述模式且上界 ≤ `cutoff` 的分区：`ALTER TABLE … DETACH PARTITION` + `DROP TABLE`，从不触及 DEFAULT 分区，返回删除个数。
+
+**Interfaces:**
+- Consumes: P1 `schema.rs`（`schema_meta`）、`ids`、`xtask db-reset/sqlx-prepare`
+- Produces:
+  - `litellm_infra_postgres::partitions::{PartitionedTable { SpendEvents, BillingArchive }, ensure(conn: &mut PgConnection, t: PartitionedTable, ahead_months: i32) -> Result<i32, DbError>, drop_before(conn: &mut PgConnection, t: PartitionedTable, cutoff: jiff::Timestamp) -> Result<i32, DbError>, default_rows(conn: &mut PgConnection, t: PartitionedTable) -> Result<i64, DbError>}`（静态 `query_scalar!("SELECT litellm_ensure_partitions('spend_events'::regclass, 'month', $1)")` 等，每张表一条宏语句）
+  - `PartitionedTable::name(&self) -> &'static str`
+- [ ] **Step 1: 写失败测试**：
+  - `infra_postgres::partitions::ensure_creates_months_ahead_idempotently`：`ensure(SpendEvents, 3)` → 4（当月 + 3）；再次 → 0；`pg_inherits` 中 `spend_events_pYYYYMM` 共 4 个 + `spend_events_default`。
+  - `ensure_rejects_unknown_granularity`：在测试中以 `query_scalar!("SELECT litellm_ensure_partitions('spend_events'::regclass, 'week', 1)")` → SQLSTATE `P0001`。
+  - `drop_before_skips_default_and_newer`：`ensure(SpendEvents, 3)` 后以 `cutoff = 下月 1 日 00:00Z` 调用 → 返回 1（只删当月分区，其上界 = cutoff）；DEFAULT 与下月起的 3 个分区仍在；以 `cutoff = 当月 15 日` 调用 → 0（上界晚于 cutoff 的分区不删）。
+  - `archive_partitions_use_date_bounds`：`ensure(BillingArchive, 1)` 后插入 `request_month = 当月 1 日` 的行落在 `billing_operations_archive_pYYYYMM`（`tableoid::regclass` 断言）。
+  - `infra_postgres::billing::schema::settled_requires_basis_unless_resolved`：直接 `query!` 插入 `state='settled'`、`settlement_basis=NULL`、`resolved_by_resolution=false` → `23514`；`resolved_by_resolution=true` → 成功。
+  - `attached_role_matches_role`：`role='attached'`、`attached_role=NULL` → `23514`。
+  - `operation_key_is_unique`：同 `(request_id, attempt_index, part_index, slot)` 两行 → `23505`。
+  - `team_must_belong_to_org`：`billing_operations` 以 org B、team∈A 插入 → `23503`（PF10）。
+  - `outbox_dedup_is_unique_only_when_set`：两行 `dedup_key = NULL` 成功，两行同 key → `23505`。
+  - `account_natural_key_unique_with_null_resource`：两行同自然键（`resource_kind/id` 均 NULL）不同 id → `23505`。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite -- infra_postgres::partitions infra_postgres::billing::schema` → FAIL。
+- [ ] **Step 3: 实现**：先改 `schema.sql` → `cargo run --profile release-fast -p xtask -- db-reset <dev>` → 写 Rust → `xtask sqlx-prepare`。
+- [ ] **Step 4: 运行确认通过** → passed；`infra_postgres::schema::*`（P1）仍通过（`schema_meta` hash 随文件变化）。
+- [ ] **Step 5: Commit**：`chore(db): add billing ledger, budget accounts, outbox and partition functions`。
+
+---
+
+### Task 8: `BillingRepo` 最小事务：admit / dispatch / settle（§8.2、§8.7、§8.18.1，D3–D6、D22、D32、D33）
+
+**Files:**
+- Create: `crates/ports/src/billing.rs`；Modify: `crates/ports/src/lib.rs`
+- Create: `crates/infra-postgres/src/billing/{mod.rs, admit.rs, settle.rs}`；Modify: `crates/infra-postgres/src/lib.rs`
+- Create: `crates/app/src/billing/mod.rs`；Modify: `crates/app/src/lib.rs`
+- Test: `tests/test_suite/suite/infra_postgres/billing/{admit.rs, concurrency.rs}`
+
+**Interfaces:**
+- Consumes: Task 2–4、7；P1 `PgPools::admission()`、`ids::{to_uuid, from_uuid, ts_*}`、`ports::clock::Clock`；P0 `billing::{transition, BillingEvent, BillingOutcome, ReservationEffect, SettlementContract, SettlementBasis}`、`limits::{check_reservation, crossed_thresholds, AccountBalance}`、`cost::apply`
+- Produces（ports，全部 `Serialize` 不要求；金额 `Money`）：
+  - `ports::billing::{OperationKey { pub request_id: RequestId, pub attempt_index: u16, pub part_index: u32, pub slot: Slot }, PeriodAnchor { Transaction, Root }, Attribution { pub org: OrgId, pub team: TeamId, pub project: Option<ProjectId>, pub key: Option<ApiKeyId>, pub user: Option<UserId>, pub membership: Option<MembershipId>, pub end_user: Option<EndUserId>, pub tags: Vec<(TagId, String)> }, BudgetScope { pub scope: LimitScope, pub budget: Budget /*period 取 budget.period；period_start 由 repo 依锚点以 domain period_start 计算*/, pub policy_version: u64 }, OperationSpec { pub key: OperationKey, pub role: OperationRole, pub parent: Option<OperationKey>, pub origin: UsageOrigin, pub resource: ResourceRef, pub deployment: Option<DeploymentId>, pub provider: Option<String>, pub contract: SettlementContract, pub charge: ChargePolicy, pub bound: UpperBound }, AdmissionBatch { pub request_id: RequestId, pub anchor: PeriodAnchor, pub attribution: Attribution, pub budgets: Vec<BudgetScope>, pub ops: Vec<OperationSpec> }}`
+  - `ports::billing::{Admitted { pub ops: Vec<AdmittedOp { pub key: OperationKey, pub id: OperationId, pub event_at: jiff::Timestamp, pub replayed: bool }> }, AdmitError { BudgetExceeded { scope: LimitScope, available: Money }, Conflict /*重复准入并发进行中，调用方重读*/, Fenced /*归档墓碑命中*/, RootMissing, Persistence(String) }}`
+  - `ports::billing::{Lease { pub owner: InstanceId, pub generation: u64 }, Dispatched { pub lease: Lease, pub lease_until: jiff::Timestamp }, BillingError { NotFound(OperationId), InvalidTransition { from: &'static str, event: &'static str }, StaleGeneration { presented: u64, current: u64 }, Persistence(String) }}`
+  - `ports::billing::{SettleItem { pub op: OperationId, pub event: BillingEvent, pub usage_detail: UsageDetail, pub cost: CostBreakdown, pub evidence: Option<serde_json::Value> }, SettlementBatch { pub lease: Option<Lease>, pub items: Vec<SettleItem> }, Settled { pub items: Vec<SettledItem { pub op: OperationId, pub outcome: SettleOutcome { Applied { state: BillingOpState, amount: Money }, Existing { state: BillingOpState, amount: Option<Money> } } }> }}`
+  - `ports::billing::trait BillingRepo: Send + Sync { fn admit(&self, b: AdmissionBatch) -> impl Future<Output = Result<Admitted, AdmitError>> + Send; fn dispatch(&self, ops: &[OperationId], owner: InstanceId) -> impl Future<Output = Result<Dispatched, BillingError>> + Send; fn settle(&self, b: SettlementBatch) -> impl Future<Output = Result<Settled, BillingError>> + Send; }`（Task 10–12 在同一 trait 上增加方法）
+  - `litellm_infra_postgres::billing::{PgBillingRepo::new(pools: &PgPools, cfg: BillingConfig { pub lease_ttl: Duration }) -> PgBillingRepo}`；span 名与字段见 D3
+  - `app::billing::{Billing<R: BillingRepo, C: Clock>::new(repo: R, clock: C), settle_one(&self, …) -> Result<SettleOutcome, BillingError>}`（M2：`AlreadyFinal` → `SettleOutcome::Existing`）
+- 语义（D3 语句结构，伪代码只写钉死的部分）：
+
+```text
+admit(b):
+  BEGIN
+  S1  WITH want(...) AS (SELECT * FROM unnest($ids, $request, $attempt, $part, $slot, …)),
+           root AS (SELECT period_anchor FROM billing_operations WHERE request_id = $req ORDER BY created_at LIMIT 1),  -- 仅 anchor=Root
+           fenced AS (SELECT 1 FROM billing_operations_archive WHERE request_month = $month AND request_id = $req AND (attempt,part,slot) IN want),
+           ins AS (INSERT INTO billing_operations (…, state='reserved', period_anchor = COALESCE((SELECT … FROM root), transaction_timestamp()),
+                   event_at = transaction_timestamp()) SELECT … FROM want WHERE NOT EXISTS (SELECT 1 FROM fenced)
+                   ON CONFLICT (request_id, attempt_index, part_index, slot) DO NOTHING RETURNING …)
+      SELECT …ins…, …existing rows…, (SELECT count(*) FROM fenced), (SELECT period_anchor FROM root)
+      → fenced>0 ⇒ ROLLBACK, Fenced；anchor=Root 且 root 为空 ⇒ RootMissing；全部已存在 ⇒ COMMIT, replayed=true（不预占）；
+        部分存在部分新建（不应发生：同一批次同生同灭）⇒ Conflict
+  若 budgets 为空 ⇒ COMMIT（2 条语句）
+  period_start ← domain period_start(budget.period, anchor)（锚点为 S1 返回值）；ids ← account_id（D4），排序
+  S2  INSERT INTO budget_accounts (id, …, hard_limit, soft_limit, policy_version) SELECT … FROM unnest(…) ORDER BY id ON CONFLICT (id) DO NOTHING
+  S3  SELECT id, hard_limit, soft_limit, policy_version, settled, reserved, adjustments FROM budget_accounts WHERE id = ANY($ids) ORDER BY id FOR UPDATE
+      对每个账户：policy_version 规则（D5）得到生效限额 → domain check_reservation(balance, Σ 计入该账户的 bound)；
+      MeteredOnly 的 op 不计入任何账户；任一 Exceeded ⇒ ROLLBACK, BudgetExceeded{第一个失败作用域（按作用域展开顺序）}
+  S4  WITH acc AS (UPDATE budget_accounts SET reserved = reserved + d.delta, hard_limit = …, soft_limit = …, policy_version = GREATEST(…), updated_at = clock_timestamp()
+                   FROM unnest(…) d WHERE …), res AS (INSERT INTO budget_reservations … SELECT … FROM unnest(…)) SELECT 1
+  COMMIT
+dispatch(ops, owner): BEGIN; UPDATE billing_operations SET state='dispatched', lease_owner=$o, lease_generation=lease_generation+1,
+      lease_until=clock_timestamp()+$ttl, dispatched_at=clock_timestamp() WHERE id=ANY($1) AND state='reserved' RETURNING id, lease_generation;
+      返回行数 ≠ 输入数 ⇒ ROLLBACK，逐个报告 InvalidTransition；COMMIT
+settle(b):
+  BEGIN
+  S1  SELECT id, state, settlement_contract, lease_generation, … FROM billing_operations WHERE id = ANY($1) ORDER BY id FOR UPDATE
+      每项 domain transition(from, event, contract)：AlreadyFinal ⇒ 记 Existing（读 settled_amount）；Applied ⇒ 校验 fencing（LeaseGeneration ⇒ b.lease.generation == 行值，否则 StaleGeneration）
+  S2  SELECT a.* FROM budget_accounts a JOIN budget_reservations r ON r.account_id = a.id WHERE r.operation_id = ANY($applied) ORDER BY a.id FOR UPDATE OF a
+      alerts ← crossed_thresholds(每账户 before/after)
+  S3  WITH acc AS (UPDATE budget_accounts … reserved -= Σheld, settled += Σactual（MeteredOnly 不加）),
+           res AS (UPDATE budget_reservations SET state='settled', settled_amount=… WHERE …),
+           op AS (UPDATE billing_operations SET state=…, settlement_basis=…, settled_amount=…, evidence=…, terminal_at=clock_timestamp() WHERE …),
+           ev AS (INSERT INTO spend_events (event_at = op.event_at, event_id = op.event_id, …) SELECT …),
+           ru AS (INSERT INTO spend_rollups … SELECT … ORDER BY <pk> ON CONFLICT (<pk>) DO UPDATE SET cost = spend_rollups.cost + EXCLUDED.cost, …)
+      SELECT 1
+  S4  INSERT INTO event_outbox (event_id, kind, org_id, team_id, metadata, dedup_key) SELECT … FROM unnest(…)   -- usage 每 op 一行 + budget_alert 去重
+      ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
+  COMMIT
+```
+
+- [ ] **Step 1: 写失败测试**（`suite/infra_postgres/billing/admit.rs`，租户经 Task 7 夹具；价格版本取 P1 `upsert_embedded` 激活的目录与覆盖版本 0；`SpanCapture` 断言语句数）：
+  - `admit_creates_reserved_operation_and_reservations`：key 与 team 各 hard 10.00 USD/Month，bound 0.50 → 两个账户 `reserved = 0.50`、两行 `budget_reservations`（`held`）、operation `reserved`、`event_at = period_anchor`、`period_start` = 当前 UTC 月 1 日。
+  - `admit_statement_counts_match_adr_007`：上例 span `billing.admit_txn` 的 `db.statements = 5`、`db.statements_after_lock = 1`；无预算作用域时 `db.statements = 2`；`dispatch` 为 2；`settle` 为 5 与 2。
+  - `replayed_admission_reserves_nothing`：同一批次第二次 `admit` → `replayed = true`，账户 `reserved` 仍为 0.50。
+  - `budget_exceeded_rolls_back_everything`：team 剩余 0.30、bound 0.50 → `BudgetExceeded { scope: team, available: 0.30 }`；`billing_operations`、`budget_reservations` 无新行，key 账户 `reserved` 不变。
+  - `metered_only_does_not_touch_accounts`：`ChargePolicy::MeteredOnly` 的 op → 无 reservation 行。
+  - `dispatch_then_settle_authoritative`：dispatch → `lease_generation = 1`、`lease_until - dispatched_at = lease_ttl`；settle 的实际金额 `A` = `apply` 对激活目录中 `gpt-4o` 条目、`input_uncached = 1000, output_text = 100` 的 `total`（测试内调用 `apply` 求得，不写死数值）→ 账户 `reserved = 0`、`settled = A`；一行 `spend_events`（`event_at` 与 operation 相同）；rollup 行数 = 作用域数 × 2（day、month），org/month 行 `cost = A`、`input_tokens = 1000`、`requests = 1`；一行 `event_outbox(kind='usage')`。
+  - `duplicate_settle_is_existing`（M2）：同一 settle 再执行 → `SettleOutcome::Existing { state: Settled, amount: Some(A) }`，账户、事件、rollup、outbox 计数不变。
+  - `stale_generation_is_rejected`：以 `generation = 0` 结算 → `StaleGeneration { presented: 0, current: 1 }`，无写入。
+  - `concurrency::last_budget_race_never_overcommits`（§11）：team 剩余 1.00；64 个并发 `admit`（各 bound 0.05，不同 request）→ 恰 20 个成功、44 个 `BudgetExceeded`，`reserved = 1.00`。
+  - `concurrency::first_admissions_of_a_new_period_never_deadlock`（Review Focus 1）：新 org（无账户行），64 个并发准入涉及 key/team/org 三个新账户 → 无 `40P01`（错误计数 0），`budget_accounts` 恰 3 行。
+  - `concurrency::settle_and_admit_interleave_without_deadlock`：32 个结算与 32 个准入并发作用于同一组账户 → 全部完成、无 `40P01`。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite infra_postgres::billing` → FAIL。
+- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [ ] **Step 4: 运行确认通过** → passed。
+- [ ] **Step 5: Commit**：`feat(infra-postgres): add billing admission, dispatch and settlement transactions`。
+
+---
+
+### Task 9: G3 热点账户先测（adr_007 §5、§7，§15，D2，live）
+
+**Files:**
+- Create: `tests/test_suite/bin/bench_hot_account.rs`；Modify: `tests/test_suite/Cargo.toml`（`[[bin]] name = "bench_hot_account" path = "bin/bench_hot_account.rs"`；`hdrhistogram`、`clap` 加入 `[dependencies]`）、根 `Cargo.toml`（workspace `hdrhistogram = "7"`）
+- Test: `tests/test_suite/suite/bench.rs`；Modify: `suite/main.rs`（`mod bench`）
+- Create（live 运行后）：`docs/bench/2026-p2-g3-hot-account.md`
+
+**Interfaces:**
+- Consumes: Task 8（`PgBillingRepo`、`AdmissionBatch`）；Task 7 夹具；P1 `PgPools`
+- Produces（CLI，不是库 API）：`bench_hot_account --pg-url <pooler url> --direct-url <url> --calibration <toml> --instances 2 --pool-admission 32 --hot-rate <req/s|step> --background-rate 500 --warmup 120s --window 600s --runs 3 --out <dir>`；`--calibration` 文件为 adr_007 §3 四个原语的 p50/p99（运营方以 sockperf/memtier/pgbench 测得，见 ENVIRONMENT.md）；`--smoke` 只运行 5 s、20 req/s，报告标 `environment = "non_conforming"`
+- 行为（adr_007 §4/§5 的 PG 部分）：数据集 = 1000 组织 × 5 team × 4 key，全部组织与 team、10% key 有 hard 预算（额度足够大永不拒绝）；1 个热点组织；开环到达（tokio 按到达时刻 spawn，不等待前一个完成；在途数超过 `instances × pool_admission × 4` 记为 dropped 并使本次运行失败，对应 k6 `dropped_iterations`）；每个请求 `admit → dispatch → sleep(50ms | 185ms 各半) → settle(Authoritative, 128 output tokens)`；`--instances 2` 用两个独立 `PgPools` 模拟两个网关实例；记录每请求 `admit 开始 → settle 提交` 时延、每事务 span 的 `db.statements` 与锁持有时间（S3 返回到 COMMIT 返回）；阶梯：热点组织从 50 req/s 起每 120 s 加 25 req/s，直到"完成率 < 0.99 或错误率 > 0.01%"，报告最后通过的 `Θ_hot`；`Θ_max = 1/(H_adm + H_set)`，`H_adm = 2p + C`、`H_set = 3p + C`（p50）；输出 `report.toml`（原始样本 nearest-rank 分位数、`Θ_hot`、`Θ_max`、效率、150 req/s 档的完成率与错误率、观测到的最大语句数、校准值、环境标记、git SHA）
+- [ ] **Step 1: 写失败测试**（`suite/bench.rs`，`#[serial_test::serial(pg_heavy)]`）：
+  - `bench::hot_account_driver_smoke`：以 `env!("CARGO_BIN_EXE_bench_hot_account")` 对用例库运行 `--smoke`（校准文件取 adr_007 §3 包络 p50：R 0.25、r 0.30、p 0.40、C 1.50 ms）→ 退出码 0；`report.toml` 中 `environment = "non_conforming"`、`theta_max_rps = 200`（`1/((2×0.4+1.5)+(3×0.4+1.5)) = 1/5.0ms`）、`max_statements.admit = 5`、`max_statements_after_lock.admit = 1`、`max_statements.settle = 5`、`max_statements_after_lock.settle = 2`、`completed > 0`、`dropped = 0`。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite bench::` → FAIL。
+- [ ] **Step 3: 实现**。
+- [ ] **Step 4: 运行确认通过** → passed。
+- [ ] **Step 5: Commit**：`test(bench): add the hot-account billing driver for the g3 measurement`。
+- [ ] **Step 6（live，adr_007 §2 环境，D2/D31）**：`cargo build --profile release-fast -p litellm-test-suite --bins`；运营方按 adr_007 §3 校准并写 `calibration.toml`；以 `--runs 3` 在新状态（`xtask db-reset` + 数据集）上运行，热点组织 150 req/s（流式/非流式各半）+ 其余组织 500 req/s/实例，再跑阶梯。按 adr_007 §7：任一次运行在 150 req/s 档完成率 < 0.99 或错误率 > 0.01% 时——效率 `Θ_hot/Θ_max < 0.7` → 定位锁内耗时（语句数、池等待、锁顺序）并修复后重测；`≥ 0.7` → 停止 P2 中修改准入/结算事务体的任务（Task 10–12），提交 §15 账户分片评审材料（报告 + 原始样本），评审结论回写设计后继续。结果写入 `docs/bench/2026-p2-g3-hot-account.md`（提交：`docs(bench): record the p2 g3 hot-account measurement`）。环境未提供时向用户报告并暂停 Task 10–12（D2），不得以本地结果代替。
+
+---
+### Task 10: `BillingRepo` 全部 P2 迁移、结算依据矩阵、软预算告警与预算调整（§8.7.1、§8.2、§8.11.3，D5、D21、D25、D33）
+
+**前置**：Task 9 Step 6 已有符合环境的结论且未触发分片评审（D2）。
+
+**Files:**
+- Modify: `crates/ports/src/billing.rs`、`crates/infra-postgres/src/billing/{mod.rs, admit.rs, settle.rs}`、`crates/app/src/billing/mod.rs`
+- Test: `tests/test_suite/suite/infra_postgres/billing/transitions.rs`、`tests/test_suite/suite/app/billing/mod.rs`；Modify: `suite/app/mod.rs`
+
+**Interfaces:**
+- Consumes: Task 3（`partial_usage`）、Task 4（`UpperBound`）、Task 8
+- Produces（`BillingRepo` 新增方法，均为单事务、写入经 domain `transition` 与 `fencing`）：
+  - `rebound(&self, op: OperationId, new_bound: UpperBound, lease: Option<Lease>) -> Result<(), AdmitError>`：锁 operation → 按 D3 的 S3/S4 形态只对增量加锁预占；不足 → `BudgetExceeded`，状态不变
+  - `abort_before_dispatch(&self, ops: &[OperationId]) -> Result<Settled, BillingError>`（reserved → cancelled，释放）
+  - `SettleItem.event` 覆盖 `CacheHitSettle`、`SettleNotInvoked`、`Settle { basis: 五种 }`（Unknown → uncertain，保留预占，`billing_backlog` +1（D9））、`Accrue` 不经此路径
+  - `accrue(&self, a: Accrual { pub key: OperationKey, pub attribution: Attribution, pub spec: OperationSpec, pub detail: UsageDetail, pub cost: CostBreakdown }) -> Result<Settled, BillingError>`：一个事务完成"建 operation（settled、basis `ContractEstimated`）+ 账户 `settled` 增加（无硬预算检查）+ 事件 + rollup + outbox"，以 `OperationKey` 幂等
+  - `submit_evidence(&self, op: OperationId, basis: SettlementBasis, detail: UsageDetail, cost: CostBreakdown, evidence: serde_json::Value) -> Result<SettleOutcome, BillingError>`（uncertain → settled，不校验 generation，`billing_backlog` −1）
+  - `take_over(&self, op: OperationId, owner: InstanceId) -> Result<Lease, BillingError>`（generation + 1，供人工核对与恢复，§8.7.1 回写）
+  - `resolve(&self, op: OperationId, lease: Lease, verified: Money, evidence: serde_json::Value, actor: UserId) -> Result<SettleOutcome, BillingError>`（写 `billing_resolutions`，`resolved_by_resolution = true`、basis NULL、`spend_events.status = 'resolved'`）；`resolve_not_executed(&self, op, lease, evidence, actor)`（→ cancelled，释放）
+  - `adjust_budget(&self, account: AccountKey, amount: Money, reason: String, actor: UserId) -> Result<(), BillingError>`（锁账户、`adjustments += amount`、写 `budget_adjustments`、`policy_version` 不变、`admin_audit` outbox；§8.11.3"调整写入审计，并递增策略版本"→ 账户 `policy_version` 在本阶段解释为限额副本版本，调整另记 `updated_at`；见审查结论第 7 条）
+  - 限额副本更新不作为 trait 方法（它必须与实体写在同一事务）：`litellm_infra_postgres::billing::refresh_limit_copies(tx: &mut PgConnection, scope: &LimitScope, budget: Option<Budget>, policy_version: u64) -> Result<u64, DbError>`——按 id 序 `FOR UPDATE` 该作用域当前周期（含模型作用域）的全部账户并写入新副本与版本，由 Task 14 的实体写事务调用（D5）
+  - `app::billing::{settlement_basis_for(end: CallEnd) -> SettlementBasis /*= domain classify*/, Billing::settle_partial(&self, op, e: PartialEvidence, admitted_prompt: u64, …)}`（M1）
+- [ ] **Step 1: 写失败测试**：
+  - `transitions::rebound_increases_reservation_or_fails_unchanged`：bound 0.10 → rebound 0.30 成功（账户 `reserved` +0.20）；剩余不足时 rebound → `BudgetExceeded`，`reserved` 与 operation 不变。
+  - `transitions::cache_hit_settles_zero_proven`：reserved → `CacheHitSettle` → settled、basis `proven_zero`、`settled_amount = 0`、预占释放、`spend_events.cost = 0`。
+  - `transitions::abort_before_dispatch_releases`。
+  - `transitions::settle_not_invoked_for_attached`：`Attached(GuardrailPost)` dispatched → `SettleNotInvoked` → proven_zero。
+  - `transitions::price_contract_unknown_settles_authoritative`：`PriceContract` 的 op `Settle{Unknown}` → settled Authoritative（不进 uncertain）。
+  - `transitions::uncertain_keeps_reservation_and_counts_backlog`：`Settle{Unknown}` → uncertain、`reserved` 不变、`billing_backlog(org, deployment) = 1`；`submit_evidence(Authoritative)` → settled、计数 0。
+  - `transitions::resolve_writes_resolution_and_releases`：uncertain（预占 0.50）→ `take_over` → `resolve(0.20)` → 账户 `reserved −0.50`、`settled +0.20`、`billing_resolutions` 一行 `amount_before = 0.50`、`amount_after = 0.20`、operation `settlement_basis IS NULL`；以旧 generation 再 `resolve` → `StaleGeneration`。
+  - `transitions::accrue_is_idempotent_and_skips_hard_budget`：team 剩余 0、accrue 1.00 → 成功（不检查硬预算）；同 key 再 accrue → `Existing`，账户只加一次。
+  - `transitions::soft_budget_alert_once_per_threshold`：soft 5.00、hard 10.00；结算使 settled 4.90 → 5.10 → outbox 一行 `budget_alert`（dedup `budget_alert:team:<id>:month:2026-11-01:soft_limit`），再结算到 8.60 → 新增 `pct85` 一行；同阈值不重复。
+  - `transitions::lowering_hard_limit_blocks_new_admissions_but_keeps_reservations`（Review Focus 4）：hard 1.00、已预占 0.80；并发：事务 A 调 `refresh_limit_copies(hard = 0.50, version + 1)` 与 16 个准入 → A 提交后的准入全部 `BudgetExceeded`；已有 0.80 预占仍为 held；`settled + reserved` 不再增长。
+  - `transitions::admission_period_comes_from_transaction_time`：`period_start` = `date_trunc('month', transaction_timestamp())`（测试以 `query_scalar!("SELECT (date_trunc('month', now() AT TIME ZONE 'UTC'))::date")` 对照）。
+  - `transitions::settle_never_rederives_period_or_partition`（D6）：admit 后把 `Clock` 置为下月 1 日 00:00:05Z 再 settle → 只更新原账户（`period_start` 为本月），`spend_events.event_at` 等于 operation 的 `event_at`。
+  - `transitions::later_attempt_uses_root_anchor`：attempt 0 准入；以 `support::billing::backdate_admitted_operation(op0, 上月最后一秒)` 把根 operation 的 `period_anchor`/`event_at` 移到上月；attempt 1 以 `PeriodAnchor::Root` 准入 → 其账户 `period_start` 为上月 1 日；`RootMissing`：未知 request 以 Root 准入 → 错误。
+  - `app::billing::price_version_fixed_at_admission`（路线图 Review Focus 第 3 条）：准入后在 `price_override_versions` 插入新版本并把覆盖价改为 0 → 结算金额仍按准入时的 `PriceVersion` 计算（不等于 0），`spend_events.overrides_revision` = 准入时的值。
+  - `app::billing::settlement_matrix_four_outcomes`（§11，与 Task 11 的崩溃用例共同组成该行）：由 `CallEnd` 驱动——提交点前 429 且契约声明不计费 → ProvenZero/0；Claude Code 取消流（`Partial{ClientCancelled}`，`observed_input = Some(1200)`、`forwarded_output = 300`、factor 1.2）→ PartialEvidence，`spend_events.detail.usage.input_uncached = 1200`、`output_text = 360`、`evidence` 含三字段；`CompletedEstimated` → ContractEstimated 且 `usage_source = estimated`（M7 断言）；`NoEvidence` → uncertain 且只有这一种保留预占。
+  - `app::billing::partial_without_reported_input_uses_admitted_prompt`（M1）：`observed_input = None`、准入 prompt 计数 900 → `input_uncached = 900`。
+  - `app::billing::budget_adjustment_raises_available`：hard 1.00、settled 1.00 → 准入 402；`adjust_budget(+0.50)` 后 bound 0.40 准入成功；`budget_adjustments` 一行、`audit` outbox 一行，`spend_events` 不变。
+  - `concurrency::long_input_fallback_and_unknown_cost_cannot_bypass_budget`（§11）：剩余 1.00；op A bound 0.90 → uncertain（保留）；fallback attempt B bound 0.20 → `BudgetExceeded`；rebound 使上界变大超出 → 402。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite -- infra_postgres::billing::transitions app::billing` → FAIL。
+- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [ ] **Step 4: 运行确认通过** → passed。
+- [ ] **Step 5: Commit**：`feat(infra-postgres): complete billing transitions, evidence, resolution and budget alerts`。
+
+---
+
+### Task 11: 租约、恢复、崩溃时点、ACK 丢失重放、积压隔离与故障切换（§8.7，§11 多行，D7–D11）
+
+**Files:**
+- Create: `crates/infra-postgres/src/billing/lease.rs`、`crates/app/src/billing/{lease.rs, recovery.rs}`、`crates/app/src/admission/backlog.rs`（`BacklogGuard`，Task 21 接入准入）
+- Create: `tests/test_suite/bin/billing_probe.rs`、`tests/test_suite/src/billing.rs`（`backdate_admitted_operation`、`wait_for_line`）；Modify: `tests/test_suite/Cargo.toml`（`[[bin]] name = "billing_probe"`）、`tests/test_suite/src/lib.rs`
+- Test: `tests/test_suite/suite/app/billing/{recovery.rs, crash.rs}`
+
+**Interfaces:**
+- Consumes: Task 8、10；P1 Task 19 `InstanceRegistry::live_instances`（PF1）、P1 `ReadinessHandle`（PG 状态类别变化）、`ports::clock::Clock`
+- Produces:
+  - `BillingRepo::{renew(&self, ops: &[OperationId], lease: Lease) -> impl Future<Output = Result<jiff::Timestamp, BillingError>>（D7，0 行 → `BillingError::LeaseLost`）, claim_expired(&self, limit: u32, skip_dispatched: bool) -> Vec<ExpiredOp { id, state, contract, generation, lease_owner, org, deployment }>, expire(&self, op: OperationId, observed_generation: u64, owner: InstanceId) -> Result<ExpireOutcome { Cancelled, Uncertain, SettledByContract }, BillingError>, backlog(&self, org_threshold: u64, platform_threshold: u64) -> Result<BacklogSnapshot { pub blocked_pairs: BTreeSet<(OrgId, DeploymentId)>, pub blocked_deployments: BTreeSet<DeploymentId> }, BillingError>}`（`BillingError` 增加 `LeaseLost`）
+  - `app::billing::lease::LeaseKeeper::spawn(repo, ops: Vec<OperationId>, lease: Lease, interval: Duration /*ttl/5*/) -> LeaseKeeperHandle`（`stop()`；`lost()` → `watch::Receiver<bool>`；续约失败只记 WARN、不取消调用）
+  - `app::billing::recovery::{RecoveryConfig { pub interval: Duration /*60s*/, pub batch: u32 /*100*/, pub lease_ttl: Duration }, RecoveryLoop::run(repo, registry, readiness_pg: watch::Receiver<PostgresHealth>, clock, cfg, shutdown)}`（D8 宽限；对 `PriceContract` 的过期 dispatched 按价格表 `Authoritative` 结算，依 operation 列而非重新推导，§8.7.1 回写）
+  - `app::billing::recovery::worker_is_gone(op: &ExpiredOp, live: &BTreeSet<InstanceId>, taken_over_at: Option<Timestamp>, now: Timestamp, ttl: Duration) -> bool`（D8 判定，供人工核对前置检查）
+  - `app::admission::backlog::BacklogGuard::{spawn(repo, cfg: BacklogConfig { org_deployment_threshold: u64 /*100*/, platform_deployment_threshold: u64 /*1000*/, refresh: Duration /*10s*/ }, shutdown) -> BacklogGuard, check(&self, org: OrgId, deployment: DeploymentId) -> Result<(), BacklogBlocked>}`
+  - 配置校验：`billing::validate(cfg) -> Result<(), ConfigError::LeaseTtlNotAboveRto>`（`lease_ttl > pg_failover_rto`，D7）
+  - `billing_probe` CLI：`--db-url <url> --stop-after reserved|dispatched|upstream-complete --fixture <json>`；打印 `READY <operation_id>` 后 `sleep` 直至被杀
+- [ ] **Step 1: 写失败测试**（`#[serial_test::serial(pg_heavy)]`；测试配置 `lease_ttl = 3s`、`pg_failover_rto = 1s`、恢复间隔 200 ms）：
+  - `crash::kill_after_reserved_commit_cancels_safely`：probe 停在 reserved → SIGKILL → 恢复（宽限只针对 dispatched）→ operation `cancelled`、预占释放、无 `spend_events`；"未发送"可证（从未 dispatched）。
+  - `crash::kill_after_dispatched_commit_keeps_uncertain_reservation`：停在 dispatched → SIGKILL → 过 TTL 且过宽限 → `uncertain`、预占保留、`billing_backlog = 1`、`lease_generation = 2`；恢复从不重放上游（probe 退出后无第二次 dispatch 记录：operation 的 `dispatched_at` 未变）。
+  - `crash::kill_after_upstream_completion_keeps_uncertain_reservation`：probe 在"上游完成、结算前"（`--stop-after upstream-complete`，已观测用量写入 probe 的 stdout 证据行）被杀 → `uncertain`；随后以证据 `submit_evidence(Authoritative)` → settled，账户只转换一次。
+  - `crash::validate_rejects_ttl_not_above_rto`：`lease_ttl = 1s`、`rto = 1s` → `LeaseTtlNotAboveRto`。
+  - `recovery::ack_loss_replay_and_recovery_race_settle_once`（Review Focus 2）：把 op 置为 uncertain（`Settle{Unknown}`）模拟"提交结果未知"，然后并发发起 8 个原 worker 的 `submit_evidence` 重试与 8 个恢复路径的 `submit_evidence`（同一证据）→ 恰一个 `Applied`、其余 `Existing`；另一组：dispatched op 的 `settle` 成功后丢弃返回值，worker 以同一请求重试 `settle` 3 次 → 均 `Existing`；`spend_events` 1 行、rollup 增量一次、outbox `usage` 1 行。
+  - `recovery::cross_month_replay_keeps_event_at`：`backdate_admitted_operation` 把 dispatched op 移到上月最后一秒后结算 ACK 丢失重放（`Clock` 位于下月）→ `spend_events.event_at` = 上月最后一秒（落在上月分区），重放 `Existing`。
+  - `recovery::in_flight_stream_survives_connection_loss_and_settles_with_original_generation`（§11 PG 故障切换行，本地层）：dispatched 且 `LeaseKeeper` 运行；`terminate_own_backends(db, "<admission 池 application_name>")` 两次（间隔 500 ms）→ 续约在重连后成功、`lease_generation` 仍为 1；结算以 generation 1 成功。
+  - `recovery::taken_over_worker_submits_evidence`：停止续约使租约过期并被恢复接管为 uncertain（generation 2）→ 原 worker 以 generation 1 `settle` → `StaleGeneration`；改用 `submit_evidence` → settled。
+  - `recovery::no_takeover_within_ttl_after_pg_recovery`：`readiness_pg` 由 `Unavailable` 变 `Available` 后的一个 TTL 内，过期 dispatched 不被接管（仍 dispatched）；过期 reserved 被取消；TTL 后被接管。
+  - `recovery::skip_locked_allows_parallel_recovery`：两个 `RecoveryLoop` 实例、50 个过期 op → 每个 op 恰被迁移一次（`lease_generation = 2`），无重复写。
+  - `recovery::worker_is_gone_rules`（表驱动）：旧 owner 不在 live 集合 → true；在 live 集合且接管后不足一个 TTL → false；接管后超过一个 TTL → true。
+  - `app::admission::backlog_blocks_only_the_offending_org_on_that_deployment`：org A 在 deployment D 上 101 个 uncertain（阈值 100）→ `check(A, D)` 拒绝；`check(B, D)`、`check(A, D2)` 通过。
+  - `app::admission::platform_threshold_blocks_deployment_for_all`：platform 阈值 150，A、B 各 80 → `check(C, D)` 拒绝。
+  - `app::billing::live::pg_failover_long_stream`（live，D11）：`LITELLM_TEST_PG_FAILOVER_*` 缺失时按 P1 D2 记 skipped；存在时对真实主备执行故障切换脚本，断言在途 operation 以原 generation 结算或经 `submit_evidence` 结算、已确认终态不丢。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite -- app::billing::recovery app::billing::crash app::admission::backlog` → FAIL。
+- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [ ] **Step 4: 运行确认通过** → passed（live 用例在 `local` 模式记 skipped）。
+- [ ] **Step 5: Commit**：`feat(app): add billing leases, recovery, backlog isolation and crash-point coverage`。
+
+---
+
+### Task 12: 分区预创建与清理、billing 归档与墓碑、幂等记录清理（§8.16 三个任务行，§8.7.1 墓碑，D23、D28）
+
+**Files:**
+- Create: `crates/infra-postgres/src/billing/archive.rs`、`crates/app/src/jobs/{partitions.rs, archive.rs, idempotency_cleanup.rs}`；Modify: `crates/app/src/jobs/mod.rs`
+- Test: `tests/test_suite/suite/app/jobs_p2.rs`
+
+**Interfaces:**
+- Consumes: Task 7（`partitions::*`）、Task 8/10；P1 `Job`、`JobScheduler`、`fence`、`LeaderLease`
+- Produces:
+  - `BillingRepo::archive_batch(&self, lease: &LeaderLease, older_than: Duration, limit: u32) -> Result<u64, BillingError>`：一个事务以 `fence` 开头，选取 `terminal_at < now − older_than` 且其 `event_at` 所在分区已越过 `spend_events.retention` 的终态 op（`FOR UPDATE SKIP LOCKED LIMIT $n`），插入 `billing_operations_archive`（`request_month` = request ULID 月）并删除主表行与其 `budget_reservations`（`billing_resolutions` 与 `parent_operation_id` 不建外键，Task 7 DDL，因此归档不受其阻挡）
+  - `app::jobs::{PartitionMaintenance { ahead_months: 3, retention: 13 个月, max_bytes: Option<u64> } as Job（name "partition_maintenance"，Every(24h)，admin_only false）, BillingArchive { older_than: max_lease_ttl × 2 + reconciliation_sla（默认 30 天） } as Job（"billing_archive"，Every(24h)）, IdempotencyCleanup as Job（"idempotency_cleanup"，Every(1h)）}`；每个 `run_once` 的事务以 `fence(lease)` 开头
+- [ ] **Step 1: 写失败测试**（`#[serial_test::serial(pg_heavy)]`）：
+  - `jobs_p2::partitions_are_created_three_months_ahead`：运行一次 → `spend_events` 与 `billing_operations_archive` 各有当月 + 3 个分区。
+  - `jobs_p2::default_partition_rows_are_reported`：以 `query!` 删除当月分区后写入一行 spend_event（落入 DEFAULT）→ 任务记 ERROR `partition_default_has_rows`（`SpanCapture`/日志捕获断言）与一行 `event_outbox(kind='ops')`。
+  - `jobs_p2::cleanup_skips_partitions_with_open_operations`：保留期设为 0、存在一个 event_at 在当月的 uncertain op → 当月分区不被删除；op 终态后再运行 → 删除。
+  - `jobs_p2::month_start_writes_never_hit_default`（§11"月初零点附近持续写入"）：`ensure` 后对"当月最后一秒"与"下月第一秒"的 `event_at`（经 `backdate_admitted_operation` 构造）各结算一笔 → 均落在命名分区，DEFAULT 计数 0。
+  - `jobs_p2::archive_moves_old_final_operations`：终态且超期的 op → 主表无该行、archive 有一行；未决与未超期的不动。
+  - `jobs_p2::replay_after_archive_is_rejected_by_tombstone`（§11 ACK 丢失行"明细清理后墓碑仍阻止重复结算"）：归档后以同一 `OperationKey` 再 `admit` → `AdmitError::Fenced`；以原 operation id `settle` → `Existing`（来自 archive）。
+  - `jobs_p2::idempotency_records_expire`：`expires_at < now` 的行被删，未过期保留。
+  - `jobs_p2::fenced_job_writes_nothing`：以旧 epoch 的 lease 调 `archive_batch` → `JobError::Fenced`，主表不变。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite app::jobs_p2` → FAIL。
+- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [ ] **Step 4: 运行确认通过** → passed。
+- [ ] **Step 5: Commit**：`feat(app): add partition maintenance, billing archive and idempotency cleanup jobs`。
+
+---
+### Task 13: `schema.sql` 租户与身份表、`api_keys` 签发列、快照行扩展（§6.1、§6.3、§9，P1 D35，PF5、PF6、PF10，D14、D15、D19、D29、D30）
+
+**Files:**
+- Modify: `scripts/schema.sql`、`crates/ports/src/config.rs`（行类型加法扩展）、`crates/infra-postgres/src/snapshot.rs`（查询加列）、`tests/test_suite/src/tenant.rs`（夹具写签发列，D37）
+- Test: `tests/test_suite/suite/infra_postgres/tenancy.rs`（约束）；Modify: `suite/infra_postgres/snapshot.rs`（P1 用例断言新字段）
+
+**DDL（契约）：**
+
+```sql
+-- organizations 追加列
+  allowed_models text[] NOT NULL DEFAULT '{}', is_system boolean NOT NULL DEFAULT false,
+  end_user_auto_create boolean NOT NULL DEFAULT true, end_user_cap integer NOT NULL DEFAULT 100000 CHECK (end_user_cap >= 0),
+  end_user_default_policy jsonb,
+-- organizations 插入触发器函数（P1 PF12 的同一函数）追加：INSERT INTO org_end_user_quota (org_id) VALUES (NEW.id) ON CONFLICT DO NOTHING
+-- teams 追加列
+  allowed_models text[] NOT NULL DEFAULT '{}', model_aliases jsonb NOT NULL DEFAULT '{}', blocked boolean NOT NULL DEFAULT false,
+  allowed_tags text[] NOT NULL DEFAULT '{}', default_tags text[] NOT NULL DEFAULT '{}',
+  end_user_sources text[] NOT NULL DEFAULT '{header,body_user}', priority_class text, is_system boolean NOT NULL DEFAULT false,
+  ptu_share numeric CHECK (ptu_share > 0 AND ptu_share <= 1),
+  UNIQUE (id, org_id)
+
+CREATE TABLE users (
+  id uuid PRIMARY KEY, email text NOT NULL, idp_subject text,
+  status text NOT NULL DEFAULT 'active' CHECK (status IN ('active','disabled','scim_deactivated')),
+  platform_role text CHECK (platform_role IN ('platform_admin','platform_viewer','billing_admin')),
+  home_org_id uuid REFERENCES organizations (id), session_epoch bigint NOT NULL DEFAULT 0,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+);
+CREATE UNIQUE INDEX users_email_live ON users (lower(email)) WHERE deleted_at IS NULL;
+-- credentials.owner_user_id 补外键 REFERENCES users (id)（P1 D35）
+CREATE TABLE projects (
+  id uuid PRIMARY KEY, org_id uuid NOT NULL, team_id uuid NOT NULL, name text NOT NULL, limit_policy jsonb,
+  allowed_models text[] NOT NULL DEFAULT '{}', priority_class text,
+  created_at …, updated_at …, version …, deleted_at timestamptz,
+  FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id), UNIQUE (id, team_id)
+);
+CREATE TABLE memberships (
+  id uuid PRIMARY KEY, user_id uuid NOT NULL REFERENCES users (id), org_id uuid NOT NULL REFERENCES organizations (id),
+  team_id uuid, role text NOT NULL CHECK (role IN ('org_admin','team_admin','project_admin','member','viewer')),
+  project_id uuid, limit_policy jsonb, created_at …, updated_at …, version …,
+  FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id),
+  FOREIGN KEY (project_id, team_id) REFERENCES projects (id, team_id),
+  CHECK ((role = 'org_admin') = (team_id IS NULL)), CHECK ((role = 'project_admin') = (project_id IS NOT NULL)),
+  UNIQUE NULLS NOT DISTINCT (user_id, org_id, team_id, project_id)
+);
+CREATE TABLE service_accounts (
+  id uuid PRIMARY KEY, org_id uuid NOT NULL, team_id uuid NOT NULL, name text NOT NULL,
+  role text NOT NULL CHECK (role IN ('team_admin','project_admin','member','viewer')),
+  status text NOT NULL DEFAULT 'active' CHECK (status IN ('active','disabled')), created_by_user_id uuid NOT NULL REFERENCES users (id),
+  created_at …, updated_at …, version …, deleted_at timestamptz,
+  FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id)
+);
+CREATE TABLE tags (
+  id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations (id), name text NOT NULL, limit_policy jsonb,
+  created_at …, updated_at …, version …, deleted_at timestamptz
+);
+CREATE UNIQUE INDEX tags_org_name_live ON tags (org_id, name) WHERE deleted_at IS NULL;
+CREATE TABLE end_users (
+  id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations (id), external_id text NOT NULL CHECK (length(external_id) BETWEEN 1 AND 512),
+  limit_policy jsonb, blocked boolean NOT NULL DEFAULT false, created_at timestamptz NOT NULL DEFAULT now(), version …,
+  UNIQUE (org_id, external_id)
+);
+CREATE TABLE org_end_user_quota (org_id uuid PRIMARY KEY REFERENCES organizations (id), used integer NOT NULL DEFAULT 0 CHECK (used >= 0));
+CREATE TABLE grants (
+  id uuid PRIMARY KEY, model_group_id uuid REFERENCES model_groups (id),
+  org_id uuid REFERENCES organizations (id), team_id uuid REFERENCES teams (id), project_id uuid REFERENCES projects (id),
+  created_by_user_id uuid NOT NULL REFERENCES users (id), created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (num_nonnulls(model_group_id) = 1), CHECK (num_nonnulls(org_id, team_id, project_id) = 1),
+  UNIQUE NULLS NOT DISTINCT (model_group_id, org_id, team_id, project_id)
+);
+-- api_keys 追加列（P1 D35）
+  owner_user_id uuid REFERENCES users (id), owner_service_account_id uuid REFERENCES service_accounts (id), project_id uuid,
+  name text, key_hash bytea UNIQUE CHECK (octet_length(key_hash) = 32), key_prefix text CHECK (key_prefix ~ '^[0-9A-Za-z]{8}$'), issued_at timestamptz,
+  scopes text[] NOT NULL DEFAULT '{inference}', allowed_models text[] NOT NULL DEFAULT '{}', allowed_tags text[] NOT NULL DEFAULT '{}',
+  default_tags text[] NOT NULL DEFAULT '{}', end_user_sources text[], limit_policy jsonb, priority_class text, bound_role text,
+  kind text NOT NULL DEFAULT 'standard' CHECK (kind IN ('standard','sandbox_session','oauth_session')),
+  origin text NOT NULL DEFAULT 'manual' CHECK (origin IN ('manual','cli_login','jwt_mapping')),
+  expires_at timestamptz, predecessor_key_id uuid REFERENCES api_keys (id), claim_expires_at timestamptz, grace_until timestamptz,
+  rotation_interval_s bigint CHECK (rotation_interval_s > 0), next_rotation_at timestamptz, deleted_at timestamptz,
+  FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id),
+  CHECK (num_nonnulls(owner_user_id, owner_service_account_id) = 1),
+  CHECK ((issued_at IS NULL) = (key_hash IS NULL) AND (key_hash IS NULL) = (key_prefix IS NULL)),
+  CHECK (issued_at IS NOT NULL OR state IN ('pending_claim','expired','revoked')),
+  CHECK (state <> 'pending_claim' OR (predecessor_key_id IS NOT NULL AND claim_expires_at IS NOT NULL AND issued_at IS NULL)),
+  CHECK (state <> 'rotating' OR grace_until IS NOT NULL),
+  CHECK ((owner_service_account_id IS NULL) = (bound_role IS NULL))
+CREATE UNIQUE INDEX api_keys_one_pending_per_predecessor ON api_keys (predecessor_key_id) WHERE state = 'pending_claim';
+CREATE INDEX api_keys_team ON api_keys (team_id) WHERE deleted_at IS NULL;
+-- model_groups 追加：aliases text[] NOT NULL DEFAULT '{}', admission jsonb NOT NULL DEFAULT '{}'（D14）
+-- deployments 追加：rpm bigint CHECK (rpm > 0), tpm bigint CHECK (tpm > 0), ptu_count integer CHECK (ptu_count > 0),
+--                    cost_per_ptu_per_hour numeric CHECK (cost_per_ptu_per_hour >= 0)
+CREATE TABLE audit_log (
+  id uuid PRIMARY KEY, at timestamptz NOT NULL DEFAULT clock_timestamp(), actor_kind text NOT NULL CHECK (actor_kind IN ('user','key','master_key','system')),
+  actor_id text NOT NULL, action text NOT NULL, target_kind text NOT NULL, target_id text NOT NULL, org_id uuid, details jsonb NOT NULL DEFAULT '{}'
+);
+CREATE INDEX audit_log_org_at ON audit_log (org_id, at);
+CREATE TABLE bootstrap_state (id smallint PRIMARY KEY CHECK (id = 1), initialized_at timestamptz NOT NULL DEFAULT now(), initialized_by_user_id uuid NOT NULL REFERENCES users (id));
+```
+
+（`…` 表示与 P1 实体表相同的 `created_at`、`updated_at`、`version` 三列定义。）
+
+**Interfaces:**
+- Consumes: Task 2（`LimitPolicy`、`EndUserId`、`MembershipId`）、Task 5（`GroupAdmission` 定义于 `domain::admission::priority`）；P1 `SnapshotSource`、`ConfigSnapshotData`
+- Produces（ports 行类型加法扩展，P1 快照查询同步）：
+  - `OrgRow { …, allowed_models: Vec<String>, end_user_auto_create: bool, end_user_cap: u32, end_user_default_policy: Option<LimitPolicy>, is_system: bool }`
+  - `TeamRow { …, allowed_models: Vec<String>, model_aliases: BTreeMap<String, String>, blocked: bool, allowed_tags: Vec<String>, default_tags: Vec<String>, end_user_sources: Vec<EndUserSource>, priority_class: Option<String>, ptu_share: Option<Decimal>, is_system: bool }`
+  - `ModelGroupRow { …, aliases: Vec<String>, admission: GroupAdmission }`；`DeploymentRow { …, rpm: Option<u64>, tpm: Option<u64>, ptu_count: Option<u32>, cost_per_ptu_per_hour: Option<Decimal> }`
+  - `OrgConfig { …, projects: Vec<ProjectRow>, tags: Vec<TagRow>, grants: Vec<GrantRow> }`（`ProjectRow { id, team_id, name, limit_policy, allowed_models, priority_class, version }`、`TagRow { id, name, limit_policy, version }`、`GrantRow { id, model_group_id, grantee: Grantee { Org(OrgId) | Team(TeamId) | Project(ProjectId) } }`；全局 model group 的 grant 按被授予方所在组织放入该组织的 `OrgConfig`，§6.3"已授权给调用方"）
+- [ ] **Step 1: 写失败测试**：
+  - `tenancy::schema::issued_key_requires_hash_prefix_and_issued_at`：`state='active'`、`key_hash` 为空 → `23514`。
+  - `tenancy::schema::one_pending_claim_per_predecessor`：同一前任两行 pending → `23505`；前一行置 expired 后再插入成功。
+  - `tenancy::schema::key_has_exactly_one_owner`：两个 owner 都空 → `23514`。
+  - `tenancy::schema::service_account_key_binds_a_role`：SA 所有的 key `bound_role` 为空 → `23514`。
+  - `tenancy::schema::grant_references_exactly_one_resource_and_grantee`。
+  - `tenancy::schema::org_insert_creates_quota_and_revision_rows`：插入组织 → `org_end_user_quota.used = 0`、`config_revision` 行存在（P1 PF12）。
+  - `tenancy::schema::membership_role_shape`：`org_admin` 带 team → `23514`；`member` 无 team → `23514`。
+  - `snapshot::org_config_carries_projects_tags_and_grants`（扩展 P1 用例）：建 project、tag、全局 model group 并授予该组织 → `load_full()` 的 `OrgConfig` 含三者；`ModelGroupRow.admission.default_priority = 0.25`（默认值）。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite -- infra_postgres::tenancy infra_postgres::snapshot` → FAIL。
+- [ ] **Step 3: 实现**（schema 先行 → `db-reset` → Rust → `sqlx-prepare`）；P1 的快照与重载测试全部仍通过。
+- [ ] **Step 4: 运行确认通过** → passed。
+- [ ] **Step 5: Commit**：`chore(db): add users, memberships, projects, service accounts, tags, end users, grants and key issuance columns`。
+
+---
+
+### Task 14: 租户用例：组织、team、project、用户、成员、ServiceAccount、tag、grant 与限额写入（§6.1、§6.3、§8.11.2 的 P2 子集，路线图 P10 carry (1)(2)，D5、D17、D30）
+
+**Files:**
+- Create: `crates/ports/src/tenancy.rs`、`crates/infra-postgres/src/tenancy.rs`、`crates/app/src/admin/{mod.rs, tenancy.rs}`；Modify: 各 `lib.rs`
+- Test: `tests/test_suite/suite/app/tenancy.rs`
+
+**Interfaces:**
+- Consumes: Task 6（`role_ceiling_allows`、`Role::name`）、Task 10（`refresh_limit_copies`）、Task 13；P1 `revision::bump`、`ports::clock::{Clock, IdGen}`；P0 `authz::{authorize, Subject, Action, Target}`
+- Produces:
+  - `ports::tenancy::{Actor { pub subject: Subject, pub audit_id: String }, NewOrg { name }, NewTeam { org, name }, NewProject { team, name }, NewUser { email, platform_role: Option<Role> }, NewMembership { user, org, team: Option<TeamId>, project: Option<ProjectId>, role: Role }, NewServiceAccount { team, name, role: Role }, NewTag { org, name, policy: Option<LimitPolicy> }, NewGrant { model_group: ModelGroupId, grantee: Grantee }, LimitTarget { Org(OrgId) | Team(TeamId) | Project(ProjectId) | Key(ApiKeyId) | Membership(MembershipId) | Tag(TagId) | EndUser(EndUserId) }, TenancyError { Forbidden, RoleAboveActor, NotFound, Conflict(String), Validation(String), Persistence(String) }}`
+  - `ports::tenancy::trait TenancyRepo`（每方法一个事务，写实体 + 同事务 bump 受影响组织 revision（D17）+ `audit_log` 行 + `admin_audit` outbox 行）：`create_org(&self, actor_audit: &str, o: NewOrg, id: OrgId, system_team: TeamId) -> Result<(), TenancyError>`（同事务建 `org-system` team，D30）、`create_team`、`create_project`、`create_user`、`add_membership`、`create_service_account`、`create_tag`、`grant`、`revoke_grant`、`set_limit_policy(&self, target: LimitTarget, policy: Option<LimitPolicy>, expected_version: u64) -> Result<u64, TenancyError>`（版本 CAS；同事务 `refresh_limit_copies`）、`load_target(&self, r: TargetRef) -> Result<Target, TenancyError>`（Target 一律由 DB 行构造：读 team 行得 org，读 project 行得 team 与 org，P10 carry (1)）
+  - `app::admin::tenancy::Tenancy<R: TenancyRepo, C: Clock, G: IdGen>` 的同名用例：每个先 `repo.load_target` 构造 `Target` → `authorize(actor.subject, Write(resource), target)` → 涉及角色的写入另调 `role_ceiling_allows`（P10 carry (2)）→ `LimitPolicy` 经 domain 校验 → repo
+- [ ] **Step 1: 写失败测试**：
+  - `tenancy::create_org_bumps_revision_and_creates_system_team`：org 的 revision = 1（触发器建行后 bump 一次）；`teams` 有 `org-system`、`is_system = true`；`audit_log` 一行、outbox `admin_audit` 一行。
+  - `tenancy::target_comes_from_db_rows_not_input`（P10 carry (1) 负向）：OrgAdmin(org A) 以 `team_id ∈ B` 调 `create_project` → `Forbidden`（Target 由 DB 得 org B），B 无新行。
+  - `tenancy::team_admin_cannot_grant_org_admin`（P10 carry (2)）：TeamAdmin(T) `add_membership(role = OrgAdmin)` → `RoleAboveActor`；`role = Member` → 成功。
+  - `tenancy::org_admin_cannot_touch_platform_admin`：OrgAdmin 修改平台管理员的成员关系 → `RoleAboveActor`。
+  - `tenancy::service_account_role_not_above_creator`：Member 创建 `team_admin` 角色的 SA → `RoleAboveActor`。
+  - `tenancy::set_limit_policy_is_versioned_and_refreshes_accounts`：team 已有当前周期账户 → `set_limit_policy(hard 0.50, expected_version = 1)` 返回 2，账户 `hard_limit = 0.50`、`policy_version = 2`；以 `expected_version = 1` 再写 → `Conflict`。
+  - `tenancy::invalid_policy_is_rejected`：soft > hard → `Validation`，无写入。
+  - `tenancy::grant_makes_global_group_resolvable`：grant 前 `resolve_model_group`（以快照 `OrgConfig` 构造候选）→ `None`；grant 后 → 该组；`revoke_grant` 后 → `None`；每次写 bump 该组织 revision。
+  - `tenancy::tag_names_unique_per_org`：同组织同名 → `Conflict`，不同组织可同名。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite app::tenancy` → FAIL。
+- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [ ] **Step 4: 运行确认通过** → passed。
+- [ ] **Step 5: Commit**：`feat(app): add tenancy use cases with db-sourced targets and role ceilings`。
+
+---
+
+### Task 15: 生命周期级联矩阵（§6.1 级联表，D26）
+
+**Files:**
+- Create: `crates/app/src/admin/cascade.rs`；Modify: `crates/ports/src/tenancy.rs`、`crates/infra-postgres/src/tenancy.rs`
+- Test: `tests/test_suite/suite/app/cascade.rs`
+
+**Interfaces:**
+- Consumes: Task 14、Task 8（`billing_operations` 未决计数）
+- Produces:
+  - `TenancyRepo::{delete_team(&self, team: TeamId, cascade: CascadeMode { Reject, Revoke }) -> Result<CascadeEffects, TenancyError>, delete_org(&self, org: OrgId) -> Result<CascadeEffects, TenancyError>, remove_member(&self, membership: MembershipId) -> Result<CascadeEffects, TenancyError>, disable_user(&self, user: UserId) -> Result<CascadeEffects, TenancyError>, delete_model_group(&self, id: ModelGroupId) -> …, delete_credential(&self, id: CredentialId) -> …}`
+  - `TenancyError::CascadeConflict { kind: ConflictKind { ActiveKeys, PendingOperations, Teams, Grants, Deployments }, count: u64 }`（映射 `DomainError::CascadeConflict`）
+  - `CascadeEffects { pub revoked_keys: u64, pub blocked_keys: u64, pub revoked_pending: u64, pub disabled_service_accounts: u64, pub bumped_orgs: BTreeSet<OrgId>, pub deferred: Vec<DeferredEffect { ResponsesInaccessible, L2NamespaceRetired, DekCryptoShred, OauthGrantsRevoked } > }`（`deferred` 列出由 P3/P4/P6 消费的效果，D26；P2 不做空实现）
+- [ ] **Step 1: 写失败测试**：
+  - `cascade::delete_team_with_active_keys_is_409`：2 个 active key → `CascadeConflict { ActiveKeys, 2 }`，team 未删除。
+  - `cascade::delete_team_with_revoke_cascade`：`Revoke` → key 全部 revoked、SA disabled、team `deleted_at` 非空，同一事务（中途注入失败——以并发事务持有某 key 行锁并设 `lock_timeout` 300 ms → 整体回滚，无部分吊销）。
+  - `cascade::pending_operations_block_team_and_org_deletion`：team 下有 reserved/dispatched/uncertain op 各 1 → `CascadeConflict { PendingOperations, 3 }`。
+  - `cascade::delete_org_requires_no_teams`：有非系统 team → `CascadeConflict { Teams, n }`；删除后组织私有 model group/deployment 软删除、grants 删除、`deferred` 含 `DekCryptoShred`、账本行仍在。
+  - `cascade::remove_member_revokes_their_team_keys`：成员在 T 的 2 个 key revoked，其在 T2 的 key 不变。
+  - `cascade::disable_user_blocks_keys_and_revokes_pending`：active key → blocked(`owner_disabled`)；已 admin 封禁的 key → reasons `{admin, owner_disabled}`；rotating key → revoked（§6.6 回写）；pending_claim → revoked；`session_epoch` +1；涉及的每个组织 revision +1。
+  - `cascade::global_resource_with_grant_is_409`、`cascade::credential_referenced_by_deployment_is_409`。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite app::cascade` → FAIL。
+- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [ ] **Step 4: 运行确认通过** → passed。
+- [ ] **Step 5: Commit**：`feat(app): enforce the lifecycle cascade matrix for teams, orgs, members and users`。
+
+---
+
+### Task 16: key 用例与幂等（§6.1 key 轮换/待领取/领取、§8.11、§8.11.3，D18、D27、D28，§11 自动轮换行）
+
+**Files:**
+- Create: `crates/ports/src/{keys.rs, idempotency.rs}`、`crates/infra-postgres/src/{keys.rs, idempotency.rs}`、`crates/app/src/admin/keys.rs`；Modify: `crates/ports/src/clock.rs`（`SecretRng`）、`crates/app/src/lib.rs`（`OsSecretRng`）、`crates/app/Cargo.toml`（`rand`）、根 `Cargo.toml`（`rand` 移入 workspace 依赖）
+- Test: `tests/test_suite/suite/app/keys.rs`
+
+**Interfaces:**
+- Consumes: Task 6（`render_key`、`parse_key`、`KeyHash`、`lifecycle_due`）、Task 13–14；P0 `state::api_key::transition`；P1 `util::secret::SecretValue`
+- Produces:
+  - `ports::clock::trait SecretRng: Send + Sync { fn fill(&self, buf: &mut [u8]); }`；`app::OsSecretRng`
+  - `ports::idempotency::{IdempotencyKey { pub principal_id: String, pub key: String, pub request_sha256: [u8; 32] }, IdemState { New, InFlightOrCompleted { resource_id: Option<String>, response: Option<serde_json::Value> }, Mismatch }}`；`trait IdempotencyRepo { fn lookup(&self, k: &IdempotencyKey) -> impl Future<Output = Result<IdemState, KeyError>> + Send; fn delete_expired(&self, lease: &LeaderLease) -> …; }`（写入只在业务事务内，由 `KeyRepo` 方法完成）
+  - `ports::keys::{NewKey { pub id: ApiKeyId, pub team: TeamId, pub project: Option<ProjectId>, pub owner: KeyOwner { User(UserId) | ServiceAccount(ServiceAccountId, Role) }, pub name: String, pub scopes: BTreeSet<KeyScope>, pub allowed_models: Vec<String>, pub allowed_tags: Vec<String>, pub default_tags: Vec<String>, pub limit_policy: Option<LimitPolicy>, pub expires_at: Option<Timestamp>, pub rotation_interval: Option<Duration> }, IssuedSecret { pub hash: KeyHash, pub prefix: KeyPrefix }, Issued { pub key: ApiKeyId, pub secret: SecretValue }, KeyError { Forbidden, NotFound, InvalidTransition(InvalidTransition), SecretAlreadyIssued { key: ApiKeyId }, IdempotencyMismatch, ClaimExpired, OwnerUnavailable, Persistence(String) }}`
+  - `ports::keys::trait KeyRepo`（每方法一个事务；签发类方法同事务写 `idempotency_keys(completed = true, resource_id)`、`audit_log`、`key_lifecycle` outbox（只含 id 与时间）、bump 组织 revision）：`create(&self, k: NewKey, s: IssuedSecret, idem: &IdempotencyKey, now: Timestamp)`、`rotate(&self, predecessor: ApiKeyId, new_id: ApiKeyId, s: IssuedSecret, grace_until: Timestamp, idem: &IdempotencyKey, now)`（锁前任且须 active；同事务吊销该前任已有 pending）、`create_pending(&self, predecessor: ApiKeyId, new_id: ApiKeyId, claim_expires_at: Timestamp, lease: &LeaderLease)`（`ON CONFLICT` 部分唯一索引 → 已存在则 no-op）、`claim(&self, pending: ApiKeyId, s: IssuedSecret, grace_until, idem, now)`（锁前任与 pending；重查 owner/team/org 可用、前任 active、未过期）、`revoke`、`block(reason)`、`unblock(reason)`、`apply_lifecycle(&self, key: ApiKeyId, event: ApiKeyEvent, lease: &LeaderLease, now)`
+  - `app::admin::keys::Keys<R: KeyRepo, I: IdempotencyRepo, T: TenancyRepo, S: SecretRng, C: Clock, G: IdGen>`：`create/rotate/claim(&self, actor: &Actor, …, idem_key: &str, request: &serde_json::Value) -> Result<Issued, KeyError>`——顺序：权限（Target 由 DB 行，`Action::Write(Keys)`/`RotateKey`/`ClaimKey`；ServiceAccount 前任 key 以 `key:claim_self` 只能 claim 自身，P0 `ClaimNotSelf`）→ `lookup`（`Mismatch` → 422；已完成 → `SecretAlreadyIssued { key }`）→ 生成 secret（`SecretRng` → `render_key`）→ repo 事务 → 返回明文一次
+- [ ] **Step 1: 写失败测试**：
+  - `keys::create_returns_plaintext_once_and_persists_only_hash`：返回 `sk-…` 匹配格式；`api_keys.key_hash = sha256(明文)`、`key_prefix` = 第 4–11 字符；对 `api_keys`、`idempotency_keys`、`audit_log`、`event_outbox` 全表的文本列与 jsonb 做 `LIKE '%' || <secret32> || '%'` 检索 → 0 行；`SpanCapture` 与日志捕获中无该子串。
+  - `keys::same_idempotency_key_different_request_is_422`。
+  - `keys::retry_after_success_is_409_with_key_id`：同键同请求重试 → `SecretAlreadyIssued { key }`，不生成第二个 hash。
+  - `keys::rolled_back_issue_can_retry_with_same_key`：首次签发事务因并发持有 team 行锁 + `lock_timeout` 失败 → 无 `idempotency_keys` 行；同键重试成功。
+  - `keys::rotate_requires_active_and_revokes_existing_pending`：前任 rotating 时再 rotate（新幂等键）→ `InvalidTransition`；前任有 pending 时 rotate → 该 pending revoked；前任 `rotating`、`grace_until = now + 24h`。
+  - `keys::pending_claim_survives_restart_and_has_no_secret`（§11）：`create_pending` → 行 `issued_at/key_hash/key_prefix` 为空；丢弃全部 app 对象并以新连接池重建（模拟重启）→ `claim` 成功签发。
+  - `keys::claim_is_issued_at_most_once_and_never_persists_plaintext`（Review Focus 5，§11）：同一 pending 并发 8 个 `claim`（同一幂等键 4 个、不同幂等键 4 个）→ 恰 1 个 `Issued`，其余 `SecretAlreadyIssued { key }` 或 `InvalidTransition`；明文检索同第一条用例为 0。
+  - `keys::claim_rechecks_owner_and_expiry`：owner 禁用后 claim → `OwnerUnavailable`；`claim_expires_at` 已过 → `ClaimExpired`，旧 key 状态不变。
+  - `keys::service_account_predecessor_claims_only_itself`：SA 前任 key（scopes `{key:claim_self}`）claim 自身的 pending → 成功；claim 其他 key → `Forbidden`；调用其他管理操作 → `Forbidden`。
+  - `keys::lost_response_recovery_by_revoke_and_reissue`（§11）：claim 成功后丢弃明文 → 以旧 key（仍在宽限期）`revoke` 新 key → 以新幂等键 `rotate` 旧 key 失败（旧 key 已 rotating）→ 由 team_admin 以新幂等键 `create` 新 key 成功；旧 key 的 `grace_until` 未被延长。
+  - `keys::active_record_cannot_be_claimed_again_after_idempotency_expiry`：删除幂等记录后再 claim 已 active 的记录 → `InvalidTransition`。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite app::keys` → FAIL。
+- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [ ] **Step 4: 运行确认通过** → passed。
+- [ ] **Step 5: Commit**：`feat(app): issue, rotate and claim keys at most once with idempotency records`。
+
+---
+
+### Task 17: Redis 限流与并发许可：每作用域 Lua、补偿、结算、续约与降级（§8.2，A.3.3.1 统一语义，D12、D13、D34、D39）
+
+**Files:**
+- Create: `crates/ports/src/limits.rs`、`crates/infra-redis/src/limiter/{mod.rs, scripts.rs, keys.rs}`、`crates/infra-redis/src/lua/{scope_admit.lua, scope_compensate.lua, scope_settle.lua, permit.lua, iterations.lua}`（`include_str!`）；Modify: `crates/infra-redis/{src/lib.rs, Cargo.toml（litellm-domain）}`、`crates/ports/src/lib.rs`
+- Create: `crates/app/src/admission/degrade.rs`（进程内降级计数，调用 domain）
+- Test: `tests/test_suite/suite/infra_redis/{limiter.rs, limiter_equivalence.rs}`；Modify: `suite/infra_redis.rs` → `suite/infra_redis/mod.rs`（目录化，原用例移入 `client.rs`，内容不变）
+
+**Interfaces:**
+- Consumes: Task 2（`RateLimits`、`Enforce`、`RATE_LIMIT_MAX`）、Task 5（`EffectiveScope`、`priority::*`、`headers::ScopeUsage`）；P0 `ratelimit::{rotate, check, settle_delta, settle_daily, reserved_tokens, RetryAfter, WindowSpec}`；P1 `RedisClient::eval`、`KeySpace::scoped`、`Script::new`、`RedisError`
+- Produces:
+  - `ports::limits::{ScopeRequest { pub scope: LimitScope, pub limits: RateLimits, pub rpm_cost: u64 /*0 或 1*/, pub tpm_cost: u64, pub take_permit: bool, pub priority: Option<PriorityCheck { pub class: String, pub share: Decimal, pub saturation_threshold: Decimal, pub capacity_rpm: Option<u64>, pub capacity_tpm: Option<u64> }> }, AdmitRequest { pub request_token: String /*ULID*/, pub scopes: Vec<ScopeRequest>, pub precheck_only: bool /*第 1a 步*/ }, ScopeGrant { pub scope: LimitScope, pub window_index: u64, pub day: jiff::civil::Date, pub reserved_tokens: u64, pub permit: bool, pub usage: ScopeUsage }, AdmitOutcome { Admitted(Vec<ScopeGrant>), Rejected { scope: LimitScope, kind: LimitKind { Requests, Tokens, Concurrency, DailyTokens, PriorityShare, IterationCap }, retry_after: Option<RetryAfter>, limit_is_zero: bool, compensated: bool } }, LimiterError { Unavailable, Timeout, Command(String) }}`
+  - `ports::limits::trait RateLimiter: Send + Sync { fn admit(&self, r: &AdmitRequest) -> impl Future<Output = Result<AdmitOutcome, LimiterError>> + Send; fn settle(&self, grants: &[ScopeGrant], actual_tokens: u64) -> impl Future<Output = Result<(), LimiterError>> + Send /*pipeline，不阻塞响应*/; fn hit_counter(&self, scope: &LimitScope, limit: u64) -> impl Future<Output = Result<LimitCheck, LimiterError>> + Send /*认证失败计数，D35*/; fn incr_iterations(&self, org: OrgId, session: &str, max: u64) -> impl Future<Output = Result<LimitCheck, LimiterError>> + Send; }`
+  - `ports::limits::trait ConcurrencyLimiter: Send + Sync { fn renew(&self, scopes: &[LimitScope], token: &str, ttl: Duration) -> impl Future<Output = Result<u32, LimiterError>> + Send; fn release(&self, scopes: &[LimitScope], token: &str) -> impl Future<Output = Result<(), LimiterError>> + Send; }`（续约/释放均校验 token，只动自己的 member）
+  - `litellm_infra_redis::limiter::{RedisLimiter::new(client: RedisClient, keys: KeySpace, permit_ttl: Duration /*默认 30s，续约 ttl/3*/) -> RedisLimiter}`
+  - `app::admission::degrade::LocalLimiter::{new(live_instances: watch::Receiver<u32>), admit(&self, r: &AdmitRequest) -> AdmitOutcome}`（D34；只调 domain `rotate/check`，限额 `ceil(limit / n)`）
+- 语义：每个 `ScopeRequest` 一次 `EVALSHA scope_admit`（该作用域全部键同 hash tag，D13），各作用域**并行**发出（`futures::join_all`）；任一 `Rejected` → 对已 `Admitted` 的作用域并行发 `scope_compensate`（回滚其 rpm/tpm/tpd 增量并移除许可，D-C2）；`scope_admit` 内顺序：许可 ZSET 先 `ZREMRANGEBYSCORE` 清过期 → rpm → tpm（`tpm_cost` 由调用方以 `reserved_tokens` 计算）→ tpd（UTC 日键）→ 优先级份额（仅 group 饱和度 ≥ 阈值时检查 class 计数）→ 并发（`ZCARD < max`）；全部通过才写入（全有或全无）；时间取脚本内 `redis.call('TIME')`；`precheck_only` 只判定不写；拒绝时返回该计数器 `(prev, cur, elapsed_ms)`，Rust 以 domain `check` 计算 `retry_after`（D12）；`enforce = OnUpstreamPressure` 且无压力（D39）时该作用域不判定 rpm/tpm（仍计数）；`settle` 对每个 grant 用 domain `settle_delta`/`settle_daily` 得到 `SettleTarget`，以 `scope_settle` 应用到预占窗口或当前窗口
+- [ ] **Step 1: 写失败测试**：
+  - `limiter_equivalence::domain_and_lua_agree`（路线图 Review Focus 第 4 条，D12）：表驱动 ≥ 40 行，每行 `(limit, cost, prev, cur, elapsed_ms)`（覆盖 limit 0、cost > limit、恰好等于、previous 权重 0/满、窗口末 59 999 ms、`RATE_LIMIT_MAX` 边界）：先以测试专用的状态写入（`HSET` 到本用例前缀键，`query` 之外的 redis 命令）构造计数器，再 `precheck_only` 调 Lua → 判定与 domain `check` 完全一致；拒绝时 Rust 侧 `retry_after` 与 domain 一致。
+  - `limiter::rpm_sliding_window_matches_d_w1`（A.3.3.1 D-W1 的计数器层）：rpm 10；在窗口 0 的第 59 s 写入 10 次后，窗口 1 的第 1 s 第 1 个请求 → `Rejected{Requests}`，`retry_after.secs` 为整数且 = domain 计算值。
+  - `limiter::tpm_reserves_input_plus_capped_output`（D-T1）：tpm 1000、输入 900、`max_output` 500 → `Rejected{Tokens}`。
+  - `limiter::cross_scope_failure_compensates`（D-C2）：key 通过、team rpm 已满 → 结果 `Rejected{scope: team, compensated: true}`，key 的 rpm 计数与许可 ZSET 均恢复原值。
+  - `limiter::limit_zero_is_flagged`（D-Z1）：`limit_is_zero = true`。
+  - `limiter::permit_ttl_and_token_checked_renew`（D-C1、D-C3）：max_concurrency 2 → 第 3 个拒绝；以错误 token `renew` → 0；以正确 token `renew` 延长；不续约时 TTL 后第 3 个通过。
+  - `limiter::settle_adjusts_reservation_window`：预占 1400、实际 600 → 同窗口计数 −800；跨两个窗口后结算实际 2000 → 当前窗口 +600、预占窗口不变（domain `settle_delta`）。
+  - `limiter::tpd_uses_utc_day_key`：tpd 键名含 `YYYY-MM-DD`（Redis `TIME` 的 UTC 日期），TTL ≤ 172 800 s。
+  - `limiter::priority_share_only_when_saturated`（D-P1/D-P2 计数器层）：group tpm 容量 1000、已用 400（40% < 50%）→ 默认类请求 600 tokens 通过；已用 600（60%）、默认类份额 0.2174 → 超出 217 的请求 `Rejected{PriorityShare}`。
+  - `limiter::keys_share_one_slot_per_scope`：每个作用域的全部键 `hash_tag` 相同（P1 `CrossSlot` 守卫不触发）。
+  - `limiter::redis_down_fails_closed_by_default` / `fail_open_uses_domain_share`（D34、D-R1）：`kill_client` 后 `admit` → `LimiterError::Unavailable`；降级配置下 `LocalLimiter`（live 实例数 4、rpm 10）每实例份额 `ceil(10 ÷ 4) = 3`，第 4 个请求被拒（断言值由 domain 公式计算）。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite infra_redis::limiter` → FAIL。
+- [ ] **Step 3: 实现**。
+- [ ] **Step 4: 运行确认通过** → passed。
+- [ ] **Step 5: Commit**：`feat(infra-redis): add per-scope atomic rate limit and concurrency scripts checked against domain`。
+
+---
+
+### Task 18: 附录 A.3.3.1 行为差异用例与 A.3.3 限流类 hook（D-* 全部 P2 可覆盖行，D14、D38）
+
+**Files:**
+- Test: `tests/test_suite/suite/infra_redis/limiter_diff.rs`（每条 D-* 一个用例，用例名即附录编号小写，便于 `xtask parity` 关联）
+- Modify（仅当用例暴露缺口时）：Task 5、17 的实现文件
+
+**Interfaces:**
+- Consumes: Task 5、8、10、17；P1 `TestRedis`、`TestDb`
+- Produces: 无新接口；附录 A.3.3.1 行到用例 id 的映射（Task 23 写入附录状态列）
+
+**用例（真实 Redis 与 PG；"新期望"列逐条断言）：**
+
+| 用例 | 断言 |
+|---|---|
+| `d_w1` | rpm 10，窗口 0 第 59 s 发 10 个，窗口 1 第 1 s 再发：第 1 个即被拒，`retry_after` 整数秒 |
+| `d_w2` | 窗口序号与键名只来自 Redis `TIME`（`RedisLimiter` 不接受 `Clock`，不读实例时区）：两个实例对同一作用域写入同一键，合计计数 = 两者之和 |
+| `d_a1` | 2 个 `RedisLimiter` 实例各并发 10 个（rpm 10）→ 合计通过恰 10 |
+| `d_t1` | tpm 1000、输入 900、max_tokens 500 → 429 Tokens |
+| `d_t2` | `tpm_basis = input`、输入 1000 其中 cache_read 800：`count_cache_read = false` 计 200，`true` 计 1000（经 `reserved_tokens`） |
+| `d_t3` | 未设 max_tokens：group `default_max_output_tokens = 300` → 预占输出 300；未配置时 → domain 上下文容量上界（`Unboundable` 时硬预算作用域拒绝，经 Task 4） |
+| `d_t4` | 客户端中途断开：`PartialEvidence` 结算，差额以 `settle_delta` 回调到预占窗口（Task 10 的结算 + 本任务的限流结算） |
+| `d_c1` | max_parallel 2、单流持续 > 60 s（以续约维持；测试用 permit TTL 3 s、续约 1 s，持续 7 s）→ 期间第 3 个始终拒绝 |
+| `d_c2` | 被 rpm 拒绝的请求不计入任何作用域、不占许可 |
+| `d_c3` | 持有者不续约（模拟崩溃）→ TTL（3 × 续约间隔）后许可消失 |
+| `d_z1` | 限额 0 → `limit_is_zero`，错误码 `limit_is_zero` |
+| `d_r1` | Redis 不可用：默认 fail_closed（503）；`fail_open` → `ceil(limit ÷ 实例数)` 并告警 |
+| `d_h1` | 成功响应头：通用最紧 + 逐作用域 v3 名（domain `render`，D1） |
+| `d_h2` | 429 `retry-after` 为真实最早可准入秒数（整数），`reset_at` 为真实恢复时间 |
+| `d_p1` | 模型 tpm 1000、3 个无优先级 key、已用 400 → 饱和度 40% 不执行池限额，可用到 1000 |
+| `d_p2` | 饱和度 60%、`high` 0.9、默认 0.25 → 份额归一化 0.78/0.22，按份额拒绝 |
+| `d_p3` | team 与 key 都有 priority → team 优先；请求头只能降级 |
+| `d_b1` | 按模型预算 `period = Month`（旧 `30d`）→ 账户 `period_start` 为当月 1 日（经 Task 8 的准入） |
+| `d_b2` | 按模型预算剩余 0.01、上界 0.05 → `BudgetExceeded`（402），无超支 |
+| `d_s1` | `agent_session` 作用域预算剩余 0.01、上界 0.05 → `BudgetExceeded { scope: agent_session }`（错误码 `session_budget_exceeded` 的 domain 映射；agent session 的来源在 P9，本用例以 `LimitScope::owner(AgentSession, "<session>")` 直接构造预算作用域） |
+| `d_i1` | 两组织相同 session_id、max_iterations 3 → 计数按组织隔离（`iter:{org:session}`），各自第 4 次被拒 |
+| `d_ptu1` | team `ptu_share = 0.25`、group 中 PTU deployment（`ptu_count` 非空）的 `tpm` 之和 = 1000 → 估算 300 tokens 的请求被 Task 5 的 `ptu_share_check` 拒绝为 `request_exceeds_ptu_share`（400），250 通过 |
+
+不在 P2 覆盖、在附录中标注归属阶段的行：`d_p4`（未授权的 `priority_reservation` 按 §8.17.4 表 C `skip_with_alert`，需要授权机制 → P6）、`d_bt1`/`d_bt2`（batch 文件解析与 `enqueued_tokens` 释放 → P4；P2 交付 `enqueued_tokens` 作用域的 `ScopeKind` 与 tpd 计数原语，P4 接入）。A.3.3 表中 `batch_redis_get`、`model_budget_shared_windows` 记"不适用（附理由）"（Task 23）；`model_max_budget_limiter` 的 `budget_fallbacks`（预算类错误触发 fallback）在 P3 随 fallback 链实现，P2 交付其前提（402 `BudgetExceeded` 携带作用域）。
+
+- [ ] **Step 1: 写失败测试**（上表全部用例）。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite infra_redis::limiter_diff` → FAIL（用例文件新建；若个别用例因 Task 17 已覆盖而直接通过，在提交正文列出）。
+- [ ] **Step 3: 实现缺口**：只修 Task 5、17 中被用例暴露的偏差（不新增接口）；`xtask sqlx-prepare`（若有 SQL 变更）。
+- [ ] **Step 4: 运行确认通过** → passed。
+- [ ] **Step 5: Commit**：`test(infra-redis): cover the a.3.3.1 limiter behavior differences on real redis`。
+
+---
+### Task 19: 认证：virtual key → Principal、缓存与失效、负缓存与失败限速、bootstrap 与 break-glass、管理角色来源（§8.1，A.3.7 virtual key，D17、D18、D29、D35）
+
+**Files:**
+- Create: `crates/ports/src/auth.rs`、`crates/infra-postgres/src/auth.rs`、`crates/app/src/auth/{mod.rs, cache.rs, bootstrap.rs}`；Modify: `crates/app/Cargo.toml`（`moka` 已在 workspace）
+- Test: `tests/test_suite/suite/app/auth.rs`
+
+**Interfaces:**
+- Consumes: Task 5（`PrincipalFacts`、`allowed_models`）、Task 6、Task 13–16；P1 `SnapshotHandle::{load, subscribe_invalidations, is_admissible}`；Task 17 的 `RateLimiter::hit_counter`（认证失败计数，D35）
+- Produces:
+  - `ports::auth::{PrincipalRecord { pub key: KeyRow, pub team: TeamId, pub org: OrgId, pub project: Option<ProjectRow>, pub owner: OwnerRecord { User { id, status, platform_role, memberships: Vec<MembershipRow> } | ServiceAccount { id, status, role } }, pub membership_policy: Option<(MembershipId, Option<LimitPolicy>, u64)> }, trait PrincipalRepo { fn by_hash(&self, h: &KeyHash) -> impl Future<Output = Result<Option<PrincipalRecord>, AuthRepoError>> + Send; fn bootstrap_state(&self) -> …; fn bootstrap(&self, user: UserId, email: &str, platform_org: OrgId, platform_team: TeamId) -> …; }`
+  - `app::auth::{Principal { pub key: ApiKeyId, pub org: OrgId, pub team: TeamId, pub project: Option<ProjectId>, pub user: Option<UserId>, pub scopes: BTreeSet<KeyScope>, pub facts: PrincipalFacts, pub subject: Subject, pub snapshot_generation: u64 }, AuthConfig { pub cache_ttl: Duration /*60s*/, pub cache_capacity: u64, pub negative_ttl: Duration /*10s*/, pub fail_threshold: u64 /*20/min*/, pub break_glass: bool }, Credentials { Bearer(String) | XApiKey(String) | XLitellmApiKey(String) }, AuthError { Unauthenticated, Throttled { retry_after: RetryAfter }, Forbidden, NotReady, Persistence }}`
+  - `app::auth::Authenticator<P: PrincipalRepo, L: RateLimiter, C: Clock>::{new(repo, limiter, snapshot: SnapshotHandle, clock, cfg), authenticate(&self, creds: &Credentials, source_ip: IpAddr) -> Result<Arc<Principal>, AuthError>, run_invalidation(&self, shutdown)}`：顺序 = 格式校验（失败 → `Unauthenticated`，计入 IP 失败计数）→ 失败计数超阈值 → `Throttled` → 快照 `is_admissible` 否 → `NotReady`（503）→ 负缓存命中 → `Unauthenticated` → 正缓存 → 回源 `by_hash` → 常量时间比较 → 状态检查（`can_authenticate`、owner active、team 未 blocked、`expires_at`）→ 组装（effective limits 来自快照中 org/team/project 行与 key/membership 行）
+  - `app::auth::admin_subject(record: &PrincipalRecord) -> Subject`：带 `admin:*` scope 的 key 以 owner user 的**当前**角色（`platform_role` + memberships）执行；SA key 以 `bound_role`；master key 只在 `initialized && break_glass` 时为 `PlatformAdmin`，且 `Action::Inference` 一律拒绝
+  - `app::auth::bootstrap::{BootstrapState { Uninitialized, Initialized }, bootstrap(&self, master_key: &SecretValue, email: &str) -> Result<UserId, AuthError>}`
+- [ ] **Step 1: 写失败测试**：
+  - `auth::valid_key_yields_principal_with_effective_limits`：经 `Keys::create` 签发的 key → `Principal.team/org` 正确，`facts.team.policy` = 快照中 team 策略，`scopes = {inference}`。
+  - `auth::header_variants_are_equivalent`：`Bearer`、`x-api-key`、`x-litellm-api-key` 三种得到同一 Principal。
+  - `auth::malformed_token_never_queries_pg`：`Bearer abc` → `Unauthenticated`，`by_hash` 调用计数（`PgPools` 的 auth 池 `pg_stat_activity`/span 计数）为 0。
+  - `auth::unknown_hash_is_negatively_cached`：同一随机格式正确 key 两次 → 第二次不回源（span 计数 1）；10 s 后（`Clock` 前进不影响 moka 的真实时间——负缓存 TTL 用测试配置 300 ms）再回源。
+  - `auth::failure_flood_from_one_ip_is_throttled`：同 IP 21 个无效 key → 第 21 个 `Throttled`，且不回源。
+  - `auth::revoked_key_stops_after_invalidation`：认证成功（入缓存）→ `revoke`（同事务 bump org）→ 1 s 内 `authenticate` → `Unauthenticated`。
+  - `auth::listen_loss_clears_cache_and_refuses_until_reload`（§11"吊销 key 后 LISTEN 断线重连"的 key 部分）：入缓存 → 以 `terminate_own_backends(db, "<listen application_name>")` 断开 LISTEN 的同时在另一连接吊销 key → 在快照重载完成前 `authenticate` → `NotReady`；重载后 → `Unauthenticated`。
+  - `auth::rotating_key_authenticates_until_grace_elapses`：rotate 后旧 key 仍可认证；`apply_lifecycle(GraceElapsed)` 后不可。
+  - `auth::blocked_team_or_disabled_owner_rejects`。
+  - `auth::admin_role_follows_current_user_role`：admin key 的 owner 由 OrgAdmin 降为 Member 后 → `admin_subject` 的 grants 为 Member（不使用缓存中的旧角色：管理调用每次以 `by_hash` 读当前角色，§8.1"不依赖过期的 Principal 角色"）。
+  - `auth::bootstrap_once_then_master_key_is_break_glass_only`：未初始化 → `bootstrap(master, "admin@example.com")` 成功并建 `platform-system` 组织与 team；再次 → `Conflict`；`break_glass = false` 时 master key 管理调用 → `Forbidden`；`true` 时成功并写 `audit_log`（`actor_kind = master_key`）与 outbox；任何情况下 master key 推理 → `Forbidden`。
+  - `auth::pending_claim_never_authenticates`。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite app::auth` → FAIL。
+- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [ ] **Step 4: 运行确认通过** → passed。
+- [ ] **Step 5: Commit**：`feat(app): authenticate virtual keys into principals with scoped cache invalidation`。
+
+---
+
+### Task 20: EndUser 识别、自动创建、配额与缓存（§6.1、§8.2 锁顺序 ②，D15、D16，§11 EndUser 行）
+
+**Files:**
+- Create: `crates/ports/src/end_users.rs`、`crates/infra-postgres/src/end_users.rs`、`crates/app/src/end_users.rs`；Modify: `crates/infra-postgres/src/billing/admit.rs`（`EndUserAdmission` 分支，D3 条件语句）、`crates/ports/src/billing.rs`（`AdmissionBatch.end_user`）
+- Test: `tests/test_suite/suite/app/end_users.rs`
+
+**Interfaces:**
+- Consumes: Task 5（`pick_end_user`）、Task 8、Task 13；P1 LISTEN 连接（`listener.rs`，第二频道）
+- Produces:
+  - `ports::end_users::{EndUserRow { pub id: EndUserId, pub org: OrgId, pub external_id: EndUserRef, pub policy: Option<LimitPolicy>, pub blocked: bool, pub version: u64 }, trait EndUserRepo { fn get(&self, org: OrgId, ext: &EndUserRef) -> impl Future<Output = Result<Option<EndUserRow>, EndUserError>> + Send; fn set_policy(&self, …) -> …; fn block(&self, …) -> …; fn subscribe(&self) -> … /*litellm_end_users 频道*/; }`
+  - `ports::billing::EndUserAdmission { Existing(EndUserId), Create { external_id: EndUserRef } }`；`AdmitError::EndUserCapacityExceeded`、`AdmitError::EndUserAutoCreateDisabled`
+  - `app::end_users::{EndUserCache::new(repo, ttl /*60s*/, capacity), resolve(&self, org: &OrgConfig, team: &TeamRow, key_sources: Option<&[EndUserSource]>, ids: &RequestIdentities) -> Result<EndUserResolution { None, Known(EndUserRow), Unknown { external_id: EndUserRef, policy: Option<LimitPolicy> /*组织默认*/ } }, EndUserError>}`（未知身份使用组织默认策略，不查库第二次；组织关闭自动创建 → `Forbidden`（403））
+- [ ] **Step 1: 写失败测试**（`#[serial_test::serial(pg_heavy)]` 的并发用例）：
+  - `end_users::known_user_takes_no_lock`：已存在的 EndUser 准入 → span `db.statements` 与无 EndUser 时相同（无条件语句）。
+  - `end_users::unknown_user_is_created_in_admission`：首个请求 → `end_users` 一行、`org_end_user_quota.used = 1`、operation `end_user_id` 已填。
+  - `end_users::concurrent_unknown_users_respect_cap`（§11）：`end_user_cap = 10`、已有 9；32 个不同未知身份并发准入 → 恰 1 个新建成功，31 个 `EndUserCapacityExceeded`；`used = 10`；已有 EndUser 的请求仍成功。
+  - `end_users::same_identity_never_takes_two_slots`（§11）：同一未知身份 16 个并发 → `end_users` 一行、`used` +1。
+  - `end_users::default_zero_budget_never_reaches_upstream`（§11）：组织默认 EndUser 策略 `hard_limit = 0` → 准入 `BudgetExceeded`（end_user 作用域），无 operation 处于 dispatched。
+  - `end_users::auto_create_disabled_is_403`。
+  - `end_users::metadata_user_id_ignored_by_default`：只有 `metadata.user_id` → 不创建 EndUser（`EndUserResolution::None`）。
+  - `end_users::policy_change_evicts_cache`：缓存后 `block` → 1 s 内 `resolve` 返回 blocked；LISTEN 断开 → 缓存清空。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite app::end_users` → FAIL。
+- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [ ] **Step 4: 运行确认通过** → passed。
+- [ ] **Step 5: Commit**：`feat(app): auto-create end users under an org quota inside the admission transaction`。
+
+---
+### Task 21: `app::admission` 编排：轻量闸门、准入、dispatch、结算与清理（§4.2 第 1a、3、5、6、8、10 步，§8.2，§8.18.1/§8.18.8，设计 ADR-012/027，D1、D9、D11、D32、D34）
+
+**Files:**
+- Create: `crates/app/src/admission/{mod.rs, gate.rs}`；Modify: `crates/app/src/admission/{backlog.rs, degrade.rs}`、`crates/app/src/billing/mod.rs`（`to_port_batch`）
+- Test: `tests/test_suite/suite/app/admission/{mod.rs, e2e.rs}`
+
+**Interfaces:**
+- Consumes: Task 5、8、10、11、17、19、20；P1 `SnapshotHandle`、`ReadinessHandle`
+- Produces:
+  - `app::admission::{AdmissionShape { pub counts_rpm: bool, pub counts_tpm: bool, pub counts_concurrency: bool, pub billable: bool }, AdmissionShape::COUNT_TOKENS /*只计 rpm、不建 operation（§8.2）*/, AdmissionShape::CALL}`
+  - `app::admission::{CallPlan { pub served_group: ModelGroupId, pub deployment: Option<DeploymentId>, pub provider: Option<String>, pub tags: Vec<String>, pub end_user: EndUserResolution, pub input: InputTokens, pub max_output: u64, pub n: u32, pub ops: Vec<PlannedOp { pub key: OperationKey, pub role: OperationRole, pub parent: Option<OperationKey>, pub origin: UsageOrigin, pub resource: ResourceRef, pub contract: SettlementContract, pub charge: ChargePolicy, pub bound: UpperBound }> }, AdmissionFailure { RateLimited { scope: LimitScope, kind: LimitKind, retry_after: Option<RetryAfter>, headers: RateLimitHeaders, message: String }, BudgetExceeded { scope: LimitScope }, ModelNotAllowed, Blocked(LimitScope), EndUserCapacityExceeded, EndUserAutoCreateDisabled, BacklogBlocked, ConcurrencyUnavailable, PersistenceUnavailable, NotReady, Unboundable }}`（`AdmissionFailure::to_domain(&self) -> Option<DomainError>`；`PersistenceUnavailable`/`ConcurrencyUnavailable`/`BacklogBlocked`/`NotReady` 映射为 P3 `AppError` 的 503，P2 只给出类别）
+  - `app::admission::AdmissionService<B: BillingRepo, L: RateLimiter + ConcurrencyLimiter, E: EndUserRepo, C: Clock, G: IdGen>::{gate(&self, p: &Principal, shape: AdmissionShape) -> Result<(), AdmissionFailure> /*1a：key 与 team 的 rpm 与并发，precheck_only*/, admit(&self, p: &Principal, shape: AdmissionShape, plan: CallPlan) -> Result<Ticket, AdmissionFailure> /*3 + 5*/, dispatch(&self, t: &mut Ticket, keys: &[OperationKey]) -> Result<(), AdmissionFailure> /*6，启动 LeaseKeeper 与许可续约*/, settle(&self, t: Ticket, items: Vec<SettleItem>, actual_tokens: u64) -> Result<Settled, BillingError> /*8 + 10*/, abandon(&self, t: Ticket) /*未 dispatch 的退出路径：abort_before_dispatch + 补偿*/}`
+  - `app::admission::Ticket`：持有 `ScopeGrant`、request token、`LeaseKeeperHandle`、已准入 operation；`Drop` 时若未经 `settle`/`abandon` 结束，`tokio::spawn` 一个清理任务（释放许可与限流补偿；不改变 PG 财务状态——未结算的 dispatched 由恢复处理），并记 ERROR `ticket_dropped_without_finish`
+- 编排顺序（固定）：快照 `is_admissible` → `admission_scopes`（blocked/expired/模型权限）→ `BacklogGuard::check` → Redis `admit`（Redis 不可用：限流作用域按配置 `fail_open` 走 `LocalLimiter`，并发 fail_closed → `ConcurrencyUnavailable`）→ PG `admit`（失败时并行补偿 Redis）→ 返回 `Ticket`；`settle` 先 PG 结算（提交确认后才可发最终成功，§4.2 第 9 步由 P3 调用方执行），再以 pipeline 异步执行限流结算与许可释放（失败只告警，依赖 TTL）
+- [ ] **Step 1: 写失败测试**（`e2e` 组 `#[serial_test::serial(pg_heavy)]`）：
+  - `admission::e2e::call_shape_happy_path`：签发 key（Task 16）→ `authenticate`（Task 19）→ `gate` → `admit` → `dispatch` → `settle(Authoritative)` → 账户、事件、rollup、outbox 各一次；Redis 许可 ZSET 为空、rpm 计数 1、tpm 计数 = 实际 tokens（结算差额已回调）。
+  - `admission::e2e::budget_rejection_compensates_redis`：PG 402 → 各作用域 rpm/tpm 计数与许可恢复原值；无 operation。
+  - `admission::e2e::failed_admission_releases_redis_permits`（§11 EndUser 行）：`EndUserCapacityExceeded` → 许可释放、计数回滚。
+  - `admission::e2e::persistence_unavailable_never_dispatches`（§11"PG 中断"）：admission 池以 `terminate_own_backends` 持续终止（每 50 ms，2 s）期间 `admit` → `PersistenceUnavailable`，无任何 operation 进入 dispatched，Redis 已补偿。
+  - `admission::e2e::redis_flush_does_not_change_financial_truth`（§11"Redis 清空"）：在途调用期间 `unlink_case_keys` → `settle` 成功、账户与账本正确；之后新请求的限流从零计数。
+  - `admission::e2e::long_stream_survives_redis_connection_loss`（Review Focus 3，§11"Redis 主从切换期间的长流"，本地层）：许可 TTL 3 s、续约 1 s；dispatched 的"长流"持有 Ticket 6 s；第 2 s 时 `kill_client(limiter 连接)` → 续约失败 WARN，流不被取消；Redis 在 TTL 内重连后续约恢复；断开期间新请求 `ConcurrencyUnavailable`（503）；流结束后正常结算。
+  - `admission::e2e::count_tokens_counts_rpm_only`：`AdmissionShape::COUNT_TOKENS` → rpm +1、tpm 与许可不变、无 operation。
+  - `admission::e2e::attached_and_fan_out_ops_share_transactions`（设计 ADR-027/034 的计费部分）：主调用 + 2 个附属（`GuardrailPre`、`RouterEmbedding`）+ 2048 个 fan-out part → 准入 1 个事务（span 1 个 `billing.admit_txn`，`db.statements = 5`）、dispatch 1 个、结算 1 个；2051 个 operation 各一行 `spend_events`，附属 `parent_operation_id` 指向主调用。
+  - `admission::e2e::model_not_allowed_and_blocked_are_rejected_before_redis`：Redis 计数不变。
+  - `admission::e2e::backlog_blocked_is_503_before_pg`：BacklogGuard 阻断 → 无 PG 写入。
+  - `admission::e2e::ticket_drop_cleans_permits`：`admit` 后丢弃 Ticket → 1 s 内许可释放，日志 ERROR `ticket_dropped_without_finish`。
+  - `app::admission::live::redis_replica_switch_long_stream`（live，D11）：`LITELLM_TEST_REDIS_CLUSTER_URLS` 与 `LITELLM_TEST_REDIS_FAILOVER_CMD` 缺失时记 skipped；存在时在长流期间执行主从切换，断言同上。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite app::admission` → FAIL。
+- [ ] **Step 3: 实现**。
+- [ ] **Step 4: 运行确认通过** → passed（live 在 `local` 记 skipped）。
+- [ ] **Step 5: Commit**：`feat(app): orchestrate the call-shape gate, admission, dispatch and settlement`。
+
+---
+
+### Task 22: key 生命周期任务与 PTU 固定成本分摊任务（§8.16 两行，A.3.10 #8、#13，D27、D30、D36）
+
+**Files:**
+- Create: `crates/app/src/jobs/{key_lifecycle.rs, ptu.rs}`；Modify: `crates/app/src/jobs/mod.rs`、`crates/ports/src/keys.rs`（`due_keys`）、`crates/infra-postgres/src/keys.rs`
+- Test: `tests/test_suite/suite/app/jobs_p2.rs`（追加）
+
+**Interfaces:**
+- Consumes: Task 6（`lifecycle_due`）、Task 10（`accrue`）、Task 13、Task 16（`KeyRepo::{apply_lifecycle, create_pending}`）；P1 `Job`、`fence`、`Clock`
+- Produces:
+  - `KeyRepo::due_keys(&self, now: Timestamp, limit: u32) -> Result<Vec<DueKey { id, state, times: KeyTimes, has_pending: bool }>, KeyError>`（索引扫描 `expires_at`、`grace_until`、`claim_expires_at`、`next_rotation_at`）
+  - `app::jobs::{KeyLifecycle { policy: RotationPolicy } as Job（"key_lifecycle"，Every(60s)，admin_only true）, PtuAccrual as Job（"ptu_fixed_cost"，每日 00:15 UTC：`Schedule::Every(24h)` 加首轮对齐到 00:15，见下）}`；PTU 的 `request_id` = `RequestId::from_ulid(Ulid::from_parts(day_start_ms, low80(derived_id("ptu", [deployment, day]))))`（D4 的同一派生函数，时间部分为该日以保证归档分区正确，D30）
+  - `app::jobs::align_daily(now: Timestamp, at: civil::Time) -> Duration`（首次运行等待到下一个 `at`；与 P1 `last_started` 共同保证每天一次）
+- [ ] **Step 1: 写失败测试**（`Clock` 可替换，D36）：
+  - `jobs_p2::grace_elapsed_expires_rotating_key`：rotating 且 `grace_until < now` → expired；认证失败。
+  - `jobs_p2::unclaimed_pending_expires_without_touching_predecessor`。
+  - `jobs_p2::auto_rotation_creates_one_pending_even_on_retry`：`next_rotation_at < now`，任务运行两次（模拟重试）→ 恰一条 pending、`next_rotation_at` 前移一个间隔；前任仍 active。
+  - `jobs_p2::expired_blocked_key_becomes_expired`。
+  - `jobs_p2::ptu_accrues_once_per_deployment_day`：PTU deployment `ptu_count = 2`、`cost_per_ptu_per_hour = 1.50`、全天启用 → 一笔 `accrue` 72.00、`origin = system`、basis `contract_estimated`、`ProvisionedSeconds = 86400`、归属组织私有 → `org-system` team / 全局 → `platform-system` team；重跑 → `Existing`，账户只加一次。
+  - `jobs_p2::ptu_partial_first_day_and_disabled`：当日 10:20 创建 → `ceil(13 h 40 min)` = 14 小时、金额 `2 × 1.50 × 14 = 42.00`；disabled → 无 accrue。
+  - `jobs_p2::ptu_failure_emits_failed_tracking_spend`：目标组织的 `org-system` team 被测试以 `query!` 软删除（模拟系统 team 缺失）→ outbox 一行 `failed_tracking_spend`，任务记录失败、下周期重试。
+  - `jobs_p2::align_daily_waits_until_0015`：`now = 00:10` → 5 min；`now = 00:20` → 23 h 55 min。
+- [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite app::jobs_p2` → FAIL。
+- [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
+- [ ] **Step 4: 运行确认通过** → passed。
+- [ ] **Step 5: Commit**：`feat(app): add key lifecycle and ptu fixed-cost accrual jobs`。
+
+---
+
+### Task 23: ADR 写入与设计、路线图、附录 A 回写（§14，设计 ADR-004/005/010/012/027，D2）
+
+**Files:**
+- Create: `docs/adrs/adr_017_pg_sole_budget_and_ledger_authority.md`（设计 ADR-004）、`adr_018_per_attempt_operation_and_unpartitioned_idempotency.md`（ADR-005）、`adr_019_global_and_org_private_resource_ownership.md`（ADR-010）、`adr_020_intent_before_call_and_settle_before_success.md`（ADR-012）、`adr_021_fan_out_parts_batched_admission.md`（ADR-027）、`adr_022_g3_early_transaction_level_measurement.md`（无设计编号：D2 的先测方法与正式 k6 测量的时点；不修改 adr_007 的数值、公式与方法，只补充"先测"与"正式门禁在 P3 首个端到端路径"两点，状态 Proposed，待用户确认后 Accepted）
+- Modify: `docs/superpowers/specs/2026-10-31-rust-rewrite-design.md`：§14"两套编号的对应"补 5 条映射；§5.2 ports 表增加 `PrincipalRepo`、`TenancyRepo`（P2 子集）、`KeyRepo`、`IdempotencyRepo`、`EndUserRepo`、`BillingRepo`（P2 方法集）、`RateLimiter`/`ConcurrencyLimiter`（方法集）、`SecretRng`；§9 增加 `billing_backlog`、`bootstrap_state`，补 `teams.ptu_share`、`model_groups.admission`、`deployments.rpm/tpm/ptu_*`、`event_outbox` 的 P2 列与 kind（D21），标"实现期回写（P2）"；§8.2 增加 D3 的事务语句结构、D4 账户确定性 id、D5 策略副本规则、D15 EndUser 语句；§8.7 增加 D7（租约用 PG 时钟、`pg_failover_rto`）、D8（恢复为每实例本地循环与两个宽限）、D9（积压计数表与 10 s 内存阻断）；§8.1 增加 D18、D29、D35；§6.1 增加 D30（system team）；§6.3 增加 D20；§8.16 表"billing 恢复"注明不经 JobScheduler；§11 增加 D10（test-suite bin）与 D11（本地故障注入方式）；§8.19.3/§8.19.4 增加 D21 的 dedup 限制与 P8 待办；附录 A.3.3 两项"不适用"与各限流 hook 状态、A.3.3.1 每条 D-* 的用例 id 与状态（D-P4 → P6、D-BT1/2 → P4）、A.3.7 virtual key "已验收"、A.3.10 #4/#15/#16"不适用"确认、#8/#13 已验收
+- Modify: `docs/superpowers/plans/2026-11-01-rust-rewrite-roadmap.md`：P2 节加 D2（G3 先测为事务级、正式 k6 测量在 P3）、D31（两层退出）、D-P4 → P6、D-BT1/2 → P4；P3 节入口加"G3 正式测量（adr_007，k6）"；后台任务归属行"billing 恢复（每实例本地循环）"
+- Modify: 本计划"执行期裁定（回写）"一节（执行中的裁定）
+
+**Interfaces:** 无代码接口。ADR 格式按 `docs/adrs/AGENTS.md`。
+
+- [ ] **Step 1: 写入六篇 ADR 与三处回写。**
+- [ ] **Step 2: 验证**：`ls docs/adrs` 列出 adr_017–adr_022；`cargo run --quiet --profile release-fast -p xtask -- zero-python` 退出码 0。
+- [ ] **Step 3: Commit**：`docs(adr): record p2 billing, admission and ownership decisions`。
+
+---
+
+### Task 24: 阶段收尾验证
+
+**Files:** 无新增；只在验证失败时修改相应源文件（提交正文说明原因）。
+
+- [ ] **Step 1: 格式与静态检查**：`cargo fmt --all -- --check && cargo clippy --profile release-fast --workspace --all-targets -- -D warnings` → 退出码 0（报错一次读完、统一修复后只再跑一次）。
+- [ ] **Step 2: SQL 离线元数据**：`cargo run --profile release-fast -p xtask -- sqlx-prepare --check` → 退出码 0。
+- [ ] **Step 3: 全量构建**：`cargo build --profile release-fast --all-features` → 无 warning。
+- [ ] **Step 4: 全量测试（核心退出）**：`cargo test --profile release-fast --test test_suite` → 全部 passed、0 failed、0 ignored；`dist/test_suite/skipped.tsv` 只含 live 组（`pg_failover_long_stream`、`redis_replica_switch_long_stream`、P1 遗留 live 组），逐条列入提交正文。
+- [ ] **Step 5: 覆盖率**：`cargo llvm-cov --profile release-fast -p litellm-test-suite --test test_suite --summary-only`：`crates/domain/src` 100%；`crates/app/src/admission`、`crates/app/src/billing` 100%（§11）；`crates/app/src` 其余 ≥ 90%。
+- [ ] **Step 6: G3 结论核对（D2）**：`docs/bench/2026-p2-g3-hot-account.md` 存在且 `environment = "adr_007"`、3 次运行均记录；结论为"通过"或"已发起 §15 评审且结论已回写设计"。不满足 → P2 核心退出不成立，向用户报告。
+- [ ] **Step 7: live 验收（D31）**：环境到位时 `LITELLM_TEST_MODE=release cargo test --profile release-fast --test test_suite -- app::billing::live app::admission::live` → passed；否则保持"实现中"并在提交正文列出缺失变量。
+- [ ] **Step 8: 门禁**：`cargo run --quiet --profile release-fast -p xtask -- zero-python && cargo run --quiet --profile release-fast -p xtask -- deps` → 均退出码 0。
+- [ ] **Step 9: Commit（仅当 Step 1–8 引起修改时）**：`chore(p2): fix findings from p2 gate run`（正文写明本任务的全量编译次数）。
+
+---
+## 设计 ↔ 计划对照表
+
+正向（设计条目 → 本计划任务）。只列 P2 负责的部分；同一条目的其余部分按路线图归属其他阶段（在"其他阶段"列注明）。
+
+| 设计条目 | P2 负责的内容 | 任务 | 其他阶段 |
+|---|---|---|---|
+| §3 约束 | release-fast、唯一测试入口、DDL SSOT、`query!`、lints | Global Constraints、7、13、24 | — |
+| §4.2 第 1 步（认证、固定 principal 与配置版本） | virtual key → `Principal`（含快照 generation） | 19 | 请求级控制参数 P3 |
+| §4.2 第 1a 步（轻量闸门） | key 与 team 的 rpm 与并发预检（同一 Lua 的 precheck 形式） | 17、21 | — |
+| §4.2 第 3 步（Redis 限流与并发许可） | 每作用域 Lua、并行发出、补偿 | 17、21 | — |
+| §4.2 第 5 步（PG 准入事务） | 主调用、附属、fan-out part 一次建立并预占 | 8、21 | 附属计划冻结 P3/P8/P9 |
+| §4.2 第 6 步（PG dispatch） | 批量 reserved → dispatched，提交后才可发上游 | 8、21 | provider 调用 P3 |
+| §4.2 第 8 步（PG 结算） | 主调用、附属、part 批量结算 | 8、10、21 | Responses/async job/托管资源附带写入 P4 |
+| §4.2 第 10 步（限流结算、并发释放、outbox） | pipeline 异步结算与释放；结算事务写 outbox | 17、21、8 | 缓存写入 P3；请求日志 P10 |
+| §5.2 依赖规则 | infra-redis → domain 边；ports 新模块；app 不依赖 infra；api-http 不变 | 文件结构、17、24 | — |
+| §5.2 ports 全表 | `PrincipalRepo`、`TenancyRepo`（子集）、`BillingRepo`（P2 方法集）、`IdempotencyRepo`、`RateLimiter`/`ConcurrencyLimiter`；新增 `KeyRepo`、`EndUserRepo`、`SecretRng` | 8、10–12、14–17、19、20、23 | 其余方法随各阶段 |
+| §5.3 运行时并发模型 | 有界 mpsc 不保存计费事件（结算同步写 PG）；repository 借用池 | 8、21 | — |
+| §6.1 实体表与 `LimitPolicy` | users、memberships、projects、service_accounts、tags、end_users、api_keys 全列；`LimitPolicy` 加法扩展 | 2、13、14 | 访问组 P10；JWT→key P6 |
+| §6.1 EndUser 自动创建、上限、默认策略、读取路径、识别来源 | 准入事务内创建、配额行锁、缓存与 NOTIFY、来源优先级 | 5、13、20 | — |
+| §6.1 Tag 可信性 | `allowed_tags` 检查、default tags | 5、21 | tag 路由 P9 |
+| §6.1 Key 种类、必须属于 Team、轮换/待领取/领取、ServiceAccount 领取 | key 用例、`key:claim_self`、签发约束 | 6、13、16 | sandbox/oauth key 签发 P7/P9 |
+| §6.1 生命周期级联矩阵 | D26 所列各行 | 15 | 延迟效果 P3/P4/P6 |
+| §6.1 grants（不使用多态外键） | `model_group_id` 列与被授予三列（D19） | 13、14 | 其余资源列随资源表 |
+| §6.1 预算周期由 PG 事务时间决定 | `period_anchor`、根锚点 | 8、10 | — |
+| §6.2 RBAC / key scopes | 角色 DB 名、角色上限、`key:claim_self` 只领取自身 | 6、14、16、19 | 权限静态表扩展 P6/P10 |
+| §6.3 资源归属、唯一性、解析顺序 ①–③、grants 校验、served_group 计入模型级预算 | `resolve_model_group`、模型作用域按 served_group | 5、14、21 | ④⑤ 通配 P3；fallback 重新授权 P3 |
+| §6.4 `UsageEvent` | 单一类型，spend_events 与 outbox 元数据同源 | 3、8 | family/job_id/controls_used P3/P4 |
+| §6.4 CostBound 规则表 | 全部单位的上界规则与价格上界 | 4 | 各适配器输入 P3/P5 |
+| §6.4 `price_missing` 硬预算拒绝 | `price_upper_bound` → `Unboundable` | 4 | — |
+| §6.5 领域错误 | `BudgetExceeded`、`RateLimited`、`EndUserCapacityExceeded`、`SecretAlreadyIssued`、`CascadeConflict`、`IdempotencyMismatch`、`Unboundable` 的产生点 | 10、14–21 | HTTP 映射 P3 |
+| §6.6 ApiKey 状态机与 `block_reasons` | 用例按 domain `transition` 迁移 | 15、16、22 | — |
+| §6.6 billing_operations 状态机 | 全部 P2 迁移 | 8、10、11 | async_pending 迁移 P4 |
+| §8.1 key 格式、hash、常量时间比较 | D18 | 6、16、19 | — |
+| §8.1 解析顺序与 moka 缓存、失效、LISTEN 断开、同步期限 | D17 | 19 | JWT/OAuth2/webhook 链 P6 |
+| §8.1 无效 key 防护 | 负缓存、IP 与前缀计数 → 429 | 17、19 | 可信代理 P6 |
+| §8.1 bootstrap 状态机与 break-glass | D29 | 13、19 | HTTP P10 |
+| §8.1 管理调用的角色来源 | `admin_subject` | 19 | UI 登录 P6 |
+| §8.2 作用域、blocked/expired、模型权限交集、模型作用域 | `admission_scopes`、`allowed_models` | 5、21 | — |
+| §8.2 每作用域一个 Lua、并行、补偿、结算 pipeline | Task 17 | 17、21 | — |
+| §8.2 滑动窗口、tpd UTC 日、tpm 口径、n 倍预占、结算差额 | domain 复用 + Lua 封装 | 17、18 | — |
+| §8.2 并发许可 token + TTL + TTL/3 续约 | `ConcurrencyLimiter` | 17、21 | — |
+| §8.2 count_tokens 只计 rpm | `AdmissionShape::COUNT_TOKENS` | 21 | 端点 P3 |
+| §8.2 作用域统一（project、model_group、agent_session、mcp_server、enqueued_tokens、priority_reservation、enforce、count_cache_read） | 作用域与原语 | 2、5、17、18 | agent_session 来源 P9；mcp_server P7；enqueued_tokens 接入 P4 |
+| §8.2 锁顺序 ①–④ 与新周期账户 upsert 顺序 | D3、D4、D15 | 8、20 | ④ free_quota_counters P5 |
+| §8.2 硬预算原子检查、批量预占、rebound、402/429/503、重复准入、配置更新锁账户 | | 8、10、14、21 | — |
+| §8.2 每 attempt 新 operation、周期固定、未知费用占用 | | 8、10、11 | — |
+| §8.2 软预算告警 outbox 去重 | | 10 | 投递 P8 |
+| §8.2 Redis 故障 fail_open/fail_closed、ready 规则 | D34 | 17、21 | — |
+| §8.7 PG 唯一权威、事务流程 | | 8 | — |
+| §8.7 operation 唯一键、slot、fan-out 批量 2+1 | | 7、8、21 | — |
+| §8.7 租约、generation、TTL > RTO、恢复宽限、submit_evidence、reserved 过期取消、dispatched 过期 → uncertain | D7、D8 | 10、11 | — |
+| §8.7 结算同序锁、唯一事件、rollup、outbox；缓存命中零费用 | | 8、10 | — |
+| §8.7 崩溃不静默结案、人工释放前置判定 | `worker_is_gone` | 11 | HTTP P10 |
+| §8.7 积压隔离 | D9 | 11、21 | 告警投递 P8 |
+| §8.7 spend_events 分区、固定 event_at、保留、墓碑、rollup 永久 | D23 | 7、12 | — |
+| §8.7 PG 故障期间不接收新计费调用、在途不返回最终成功 | | 21、11 | — |
+| §8.7.1 结算依据矩阵与迁移表（P2 部分）、`settlement_contract`、`settlement_basis` 可空、resolve 接管 generation | | 3、7、10、11 | async_pending 行 P4 |
+| §8.7.1 墓碑围栏与归档 | | 12 | — |
+| §8.7.1 计费政策 MeteredOnly | | 8、10 | — |
+| §8.7.1 人工核对落地面（用例层） | `take_over`、`resolve`、`resolve_not_executed` | 10 | HTTP 与 RBAC P10 |
+| §8.11 幂等（`Idempotency-Key`、422、记录与业务同事务、含明文不入表） | D28 | 7、16 | HTTP P10 |
+| §8.11.3 key 用例（create/rotate/claim/revoke/block/unblock）与签发规则 | | 16 | list/get/update/bulk-update 与 HTTP P10 |
+| §8.11.3 budget-adjustments | `adjust_budget` | 10 | HTTP P10 |
+| §8.16 分区预创建、分区清理 | | 12 | 其他分区表随各阶段 |
+| §8.16 billing 恢复、billing 归档、幂等记录清理、key 生命周期、PTU 固定成本分摊 | | 11、12、22 | — |
+| §8.18.1 `AdmissionBatch`/`OperationSpec`/`OperationKey`/`Slot`/`OperationRole`/`BillingService` | D32、D33 | 8、10、21 | `accept_async` P4；`PipelineServices` 组装 P3 |
+| §8.18.8 附属 operation 批量准入/派发/结算、`settle_not_invoked`、MeteredOnly | 计费原语 | 8、10、21 | 计划冻结与调用 P3/P8/P9 |
+| §8.19.3 业务事务写 `event_outbox`（一行、event_id 唯一、dedup_key） | D21 | 7、8、10、14、16 | 排序器与投递 P8 |
+| §8.24.8 priority_reservation 准入判定、请求头降级 | D14 | 5、17、18 | 排队维度 P9；授权门控 P6 |
+| §9 本阶段表 | Task 7、13 的 DDL | 7、13 | — |
+| §9 Redis 键空间 | D13 | 17、19 | — |
+| §10 / adr_007 §1 语句上限 | D3 span 断言 | 8、9、10、20 | — |
+| §10 / adr_007 G3 | D2 先测 | 9 | 正式 k6 测量 P3 |
+| §11 计费、准入、预算用真实 PG/Redis，无内存版 | Global Constraints | 全部 | — |
+| §11 算法单一实现与表驱动对照 | D12 | 17 | — |
+| §11 覆盖率 domain、app::admission、app::billing 100% | | 24 | — |
+| §11 表"并发竞争最后一份硬预算" | | 8、10 | — |
+| §11 表"三个时点 kill -9" | | 11 | — |
+| §11 表"ACK 丢失、重复恢复、跨月重投、墓碑" | | 11、12 | — |
+| §11 表"Redis 清空、PG 中断、PG 安全故障切换" | | 21、11（live D11） | 故障切换演练 P12 |
+| §11 表"月初零点附近持续写入" | | 12 | — |
+| §11 表"吊销 key 后 LISTEN 断线重连"（key 部分） | | 19 | — |
+| §11 表"EndUser 上限并发" | | 20、21 | — |
+| §11 表"自动轮换待领取、并发 claim、回滚、丢失响应" | | 16、22 | — |
+| §11 表"结算依据矩阵四种结局" | | 10、11 | — |
+| §11 表"PG 故障切换在途长流" | | 11（live D11） | — |
+| §11 表"uncertain 人工核对"（用例层） | | 10 | HTTP/RBAC P10 |
+| §11 表"单个组织大量 uncertain" | | 11、21 | — |
+| §11 表"Redis 主从切换期间的长流" | | 21（live D11） | — |
+| §11 表"embeddings 2048 条…2+1 次事务"（计费部分） | | 21 | 端点与 provider P3 |
+| §11 表"短图片 URL…硬预算准入"（规则表部分） | | 4 | 适配器输入 P3/P5 |
+| §11 压力验收"压测脚本在 P2 实现" | G3 事务级驱动 | 9 | k6 场景 P3、P12 |
+| §12 移植矩阵 | P2 无新 crate；`infra-redis` 的限流脚本为新写（官方无对应） | 17 | — |
+| §14 设计 ADR-004/005/010/012/027 | adr_017–adr_021 | 23 | — |
+| §15 同租户预算账户争用 → 分片评审 | G3 先测与 0.7 判定 | 9 | — |
+| §15 每请求 3 次同步提交、不合并 reserved/dispatched | 事务结构保持 3 次 | 8 | — |
+| §15 billing_operations 主表膨胀 → 归档 | | 12 | — |
+| A.3.3 限流类 hook（parallel_request_limiter v1/v3、dynamic v1/v3、model_max_budget_limiter、max_budget_per_session_limiter、max_iterations_limiter、proxy_track_cost_callback）与两项"不适用" | | 17、18、23 | batch 类 P4；guardrail/Responses/skills/智能路由/key 事件 hook 见路线图 |
+| A.3.3.1 统一语义表 | | 17 | — |
+| A.3.3.1 D-W1…D-PTU1（P2 可覆盖行） | 逐条用例 | 18 | D-P4 → P6；D-BT1/2 → P4 |
+| A.3.7 virtual key | | 16、19 | 其余身份 P6 |
+| A.3.10 #4、#15、#16（不适用确认） | | 23 | — |
+| A.3.10 #8 PTU、#13 key 轮换 | | 22 | — |
+| 路线图 M1 / M2 / M7 | D25 | 3、10、2 | — |
+| 路线图 P10 carry (1) Target 取自 DB 行 / (2) 角色上限 | | 14、6、19 | §8.11 HTTP 验收 P10 |
+| 路线图 Review Focus：价格版本跨阶段一致 | `price_version_fixed_at_admission` | 10 | — |
+| 路线图 Review Focus：domain 与 Lua 双实现 | D12 | 17 | cooldown 对照 P3 |
+| P1 交接：`billing_operations` 结算列、组织 revision 触发器、分区函数、`subscribe_invalidations` | | 7、14、12、19 | — |
+
+反向（任务 → 设计条目）：
+
+| 任务 | 设计依据 |
+|---|---|
+| Task 1 | §11（真实服务与故障注入）、共享环境安全规则 |
+| Task 2 | §6.1（LimitPolicy、RateLimits）、§6.4（ResourceKind）、§8.7（role/charge/origin 列）、§8.2（账户顺序）、A.3.3.1（enforce、count_cache_read）、M7 |
+| Task 3 | §6.4（UsageEvent）、§8.7.1（PartialEvidence）、§6.6（终态）、M1、M2 |
+| Task 4 | §6.4 CostBound、§8.2 upper_bound、off-peak 规则 |
+| Task 5 | §8.2（作用域、模型权限）、§6.3（解析顺序）、§6.1（tag、EndUser 来源）、§8.24.8（优先级）、A.3.3.1（响应头、429 文本、PTU） |
+| Task 6 | §8.1（key 格式、比较）、§6.1（轮换规则、角色不高于创建者）、§6.6、路线图 P10 carry (2) |
+| Task 7 | §9（账本表）、§8.7、§8.7.1、§8.19.3、§8.16（分区函数）、P1 交接 |
+| Task 8 | §8.2（锁顺序、硬预算）、§8.7、§8.18.1、§10/adr_007 §1、§11 并发预算行 |
+| Task 9 | adr_007 G3/§5/§7、§15、§11 压力验收 |
+| Task 10 | §8.7.1、§8.2（rebound、软预算、配置降额）、§8.11.3（budget-adjustments）、§11 结算依据矩阵行、路线图 Review Focus（价格版本）、M1、M2 |
+| Task 11 | §8.7（租约、恢复、积压）、§8.16 billing 恢复、§11 kill -9 / ACK / 跨月 / PG 故障切换 / 积压行 |
+| Task 12 | §8.16（分区、归档、幂等清理）、§8.7.1 墓碑、§11 月初写入行 |
+| Task 13 | §9（租户、身份、key 签发约束）、§6.1、§6.3、§8.1 bootstrap、P1 D35 |
+| Task 14 | §6.1、§6.3（grants、解析输入）、§8.12（revision bump）、§8.2（配置更新锁账户）、路线图 P10 carry |
+| Task 15 | §6.1 级联矩阵 |
+| Task 16 | §6.1 key 轮换/领取、§8.11 幂等、§8.11.3、§11 自动轮换行 |
+| Task 17 | §8.2（Redis 部分）、§9 Redis 键、§11 算法单一实现、A.3.3.1 统一语义 |
+| Task 18 | A.3.3.1 D-* 行、A.3.3 限流类 hook |
+| Task 19 | §8.1、A.3.7 virtual key、§11 吊销 key 行 |
+| Task 20 | §6.1 EndUser、§8.2 锁顺序 ②、§11 EndUser 行 |
+| Task 21 | §4.2 第 1a/3/5/6/8/10 步、§8.2、§8.18.1、§8.18.8、设计 ADR-012/027/034（计费部分）、§11 Redis/PG 行 |
+| Task 22 | §8.16（key 生命周期、PTU）、A.3.10 #8、#13 |
+| Task 23 | §14、路线图"ADR 归属"、附录 A 状态 |
+| Task 24 | §3、§11、§5.2、adr_007 |
+
+## 审查结论
+
+### writing-plans 自审
+
+1. **设计覆盖**：逐条核对路线图 P2 覆盖清单（§6.1、§6.3、§6.4、§8.1、§8.2、§8.7、§8.7.1、§8.11.3、§8.19.3、§8.24.8 优先级判定、A.3.3、A.3.3.1、A.3.7、设计 ADR-004/005/010/012/027）、退出条件 10 行 + A.3.3.1 + A.3.7 + G3、§8.16 的 6 个 P2 任务、P1"P2 交接"4 条、M1/M2/M7、P10 carry 两条、路线图 Review Focus 两条（价格版本、Lua 对照）；每项都在上表有任务。自审中补上的遗漏：(a) §6.4 `UsageEvent` 原未定义为 domain 类型，补入 Task 3 并规定它是 `spend_events` 与 outbox 元数据的唯一来源；(b) A.3.3.1 D-PTU1 需要 `teams.ptu_share` 与 domain `ptu_share_check`，补入 Task 13 与 Task 5；(c) §8.11.3 的 budget-adjustments 用例补入 Task 10。
+2. **步骤扫描**：每个代码任务给出 Files、Consumes/Produces 签名、带断言与取值的失败用例、红/绿命令与提交信息；只为测试无法唯一确定的算法写了伪代码（Task 8 的三个事务结构、D15 的 EndUser 语句）；DDL 写出全文，因为它是 SSOT 契约。数值取自设计（rpm/tpm 场景值取自 A.3.3.1 表、EndUser 默认上限 100 000、宽限 24 h、租约 600 s、TTL/5、负缓存 10 s、缓存 60 s、soft/85/95/100 阈值、safety_factor 1.2）或标为 [设计方决定] 的 D 项。
+3. **类型一致性**（与 P1 代码核对）：复用而不重写 `ratelimit::{rotate, check, settle_delta, settle_daily, reserved_tokens}`、`limits::{check_reservation, crossed_thresholds, period_start}`、`billing::{transition, fencing, classify, partial_billable_tokens}`、`cost::apply`、`KeySpace::scoped`、`RedisClient::{eval, connection_id}`、`PgPools`、`ids::{to_uuid, ts_*}`、`revision::bump`、`fence`、`Job`、`SnapshotHandle::subscribe_invalidations`；`ScopeKind`/`ResourceKind` 沿用 `as_str`（PF2）；不新设 `PeriodType`（复用 `BudgetPeriod`，自审修正）；`account_id` 与 PTU 幂等键共用 `derived_id`（自审修正，SSOT）；`OperationKey`/`Slot`/`OperationRole` 用 domain 已有类型；ports 方法风格与 P1 一致（`impl Future + Send`，D33）。跨任务名称核对：`AdmissionBatch`/`OperationSpec`/`BudgetScope`/`Attribution`/`Lease`/`SettleItem`（Task 8 定义，10、11、20、21 使用）、`ScopeGrant`/`AdmitRequest`（Task 17，21 使用）、`Principal`（Task 19，21 使用）、`EndUserResolution`（Task 20，21 使用）、`Actor`/`Target` 构造（Task 14，15、16 使用）、`KeyTimes`/`lifecycle_due`（Task 6，22 使用）。
+4. **任务顺序**：最小准入/结算事务（Task 8）之前只放其直接依赖（domain 1–4、schema 7），G3 先测为 Task 9（路线图要求"立即"）；Task 10–12 以 G3 结论为前置；限流器（17）先于依赖它的认证失败计数（19）——自审中把原先排在限流器之前的认证与 EndUser 任务后移重编号。
+5. **Review Focus**：五类情况已在 Task 8、11、21、10、16 加测（见文首）。
+6. **篇幅**：移植类内容无；代码块只有 DDL、三个事务的语句结构与 D 项中的单条 SQL；其余为签名、用例名与断言。
+
+### 设计 ↔ 计划匹配性审查
+
+**核对范围**：路线图 P2 节全部内容（目标、覆盖、入口、G3 先测、退出 10 行、M1/M2/M7、P2 交接 4 条）、P1 计划"P2 交接"与执行期裁定中指向 P2 的条目（E2、E14、D32、D35、PF12）、路线图 P10 节的 Phase 0 Task 19 carry、路线图 Review Focus、后台任务归属表的 P2 行、ADR 归属表 P2 行；设计 §4.2、§5.2、§6.1–§6.6、§8.1、§8.2、§8.7、§8.7.1、§8.11、§8.11.3、§8.16、§8.18.1、§8.18.8、§8.19.3、§8.24.8、§9、§10、§11、§12、§14、§15、A.3.3、A.3.3.1、A.3.7、A.3.10；adr_007 全文。正向、反向两张表均无空行。
+
+**发现的不匹配及处理**：
+
+1. `[不匹配] adr_007 G3（k6 经 HTTP 测量、失败阻塞 P2 退出）↔ P2 无推理端点（P3） → 建议修复：P2 以事务级驱动按同一协议先测 Θ_hot/Θ_max 并按 §7 的 0.7 规则判定是否发起 §15 评审；含 HTTP 项的延迟两条在 P3 首个端到端路径由 k6 正式测量；以 adr_022 补充（不改 adr_007 的数值与方法）。` 已处理（D2、Task 9、23）。**需要用户确认**：adr_022 以 Proposed 写入，"P2 退出以先测结论为准、G3 延迟项在 P3 正式测量"这一时点调整须经用户同意后改为 Accepted。
+2. `[不匹配] G3 需要 adr_007 §2 基准环境 ↔ 本机共享单节点 PG/Redis → 建议修复：本地只做驱动冒烟（non_conforming，不构成判定）；正式运行为 live 依赖，环境未提供时暂停 Task 10–12 并报告用户。` 已处理（D2、D31、Task 9 Step 6）。**需要用户提供**基准环境。
+3. `[不匹配] §8.18.1 AdmissionBatch { principal, period, ops } 与 #[async_trait] dyn 服务 ↔ §5.2（infra 不理解 Principal 组装）与 P1 的 impl Future 惯例 → 建议修复：ports 层批次携带解析后的预算作用域与归属；app 中 Billing 为泛型具体类型；accept_async 随 P4。` 已处理（D32、D33），Task 23 回写 §8.18.1 注释。
+4. `[不匹配] §8.16 表把"billing 恢复"列在选主任务表内，同时注明"多实例 SKIP LOCKED" → 建议修复：恢复为每实例本地循环，以 SKIP LOCKED 与 generation CAS 保证互斥。` 已处理（D8），Task 23 回写 §8.16。
+5. `[不匹配] §8.7"PG 刚恢复后的一个 TTL 窗口内不接管 dispatched"未定义"刚恢复"的观测方式 → 建议修复：以本实例启动与本实例观测到的 PG 不可用→可用转换为起点。` 已处理（D8）。
+6. `[不匹配] §8.2"验证最新策略版本" + §8.11.3"调整…递增策略版本" ↔ 账户行在锁内本就是最新权威 → 建议修复：账户携带限额副本与实体版本（D5），预算调整直接写 `adjustments` 列（锁内可见），不递增实体策略版本；设计 §8.11.3 该句改为"调整在账户锁内写入，准入在同一锁下读取"。` 已处理（D5、Task 10），列入设计更正清单。
+7. `[不匹配] §8.19.3 event_outbox.dedup_key 唯一部分索引 ↔ 排序器搬走后删除 outbox 行，去重随之失效 → 建议修复：P2 以"跨越阈值"判定保证单次触发；P8 把 dedup 迁移到 event_log。` 已处理（D21），列入设计更正清单与 P8 carry。
+8. `[不匹配] §9 grants 的 CHECK 覆盖全部资源列 ↔ 多数资源表在后续阶段才建立 → 建议修复：逐阶段增加列并扩展 CHECK。` 已处理（D19）。
+9. `[不匹配] §6.3 解析顺序 ④⑤ 依赖 §8.4.2.2 通配匹配（P3）与访问组（P10） → 建议修复：P2 落地 ①–③，同一函数在 P3/P10 扩展。` 已处理（D20）。
+10. `[不匹配] §11 跨月验收 ↔ 周期取 PG 事务时间、测试无法控制 PG 时钟 → 建议修复：结构证明（结算从不重算周期/分区）+ 测试侧回拨夹具的端到端用例。` 已处理（D6、Task 10、11）。
+11. `[不匹配] §11 PG 安全故障切换、Redis 主从切换 ↔ 本机共享单节点、禁止影响其他使用者 → 建议修复：本地以终止自有后端/连接模拟，真实切换为 live 组。` 已处理（D11、D31）。
+12. `[不匹配] §8.1 bootstrap 状态机未规定持久化位置 → 建议修复：单行 bootstrap_state 表（派生判定会形成重新 bootstrap 的后门）。` 已处理（D29），Task 23 回写 §9。
+13. `[不匹配] §8.7 积压隔离需要在准入时判定 ↔ adr_007 准入语句上限不允许再加一条读计数的语句 → 建议修复：计数表随迁移维护，准入前按 10 s 刷新的内存集合判定。` 已处理（D9）。
+14. `[不匹配] §6.1 EndUser 在准入事务中创建 ↔ adr_007 §1 准入 5 条语句上限 → 建议修复：EndUser 新建语句位于账户锁之前、只在首次出现时执行，按 adr_007"条件行单独测量"处理；不延长热点锁持有。` 已处理（D3、D15）；**需要用户知悉**：这是对语句上限的条件性例外，Task 23 在 §10/§8.2 记录。
+15. `[不匹配] A.3.3.1 D-P4（未授权 priority_reservation）、D-BT1/D-BT2（batch）、D-S1（agent session 来源） ↔ 授权机制 P6、batch P4、agent P9 → 建议修复：D-P4 → P6、D-BT1/2 → P4（P2 交付原语）；D-S1 在 P2 以直接构造的 agent_session 预算作用域验证。` 已处理（Task 18、23）。
+16. `[不匹配] A.3.10 #8"按活跃小时数""org-system team"在 §6.1 未定义（只有 platform-system） → 建议修复：活跃小时按当前管理态与创建时间计算；每组织建 org-system team。` 已处理（D30），列入设计更正清单（§6.1 增加 org-system）。
+17. `[不匹配] §11 只描述"唯一 [[test]]" ↔ 崩溃时点与基准驱动需要独立进程 → 建议修复：test-suite package 的 [[bin]]，经 CARGO_BIN_EXE 启动，不含 #[test]。` 已处理（D10、D2），Task 23 回写 §11。
+18. `[不匹配] §8.24.8 priority_reservation 的"group 容量"来源未定义 → 建议修复：已启用 deployment 的 rpm/tpm 之和，任一缺失则该维度不执行份额。` 已处理（D14）。
+19. `[不匹配] A.3.3.1 dynamic 行的压力信号 hs:{deployment} ↔ 写入方在 P3 → 建议修复：P2 只实现读取与判定，P3 写入前恒为无压力。` 已处理（D39）。
+20. `[不匹配] P1 Task 19/26/27 在代码中未实现 ↔ P2 Consumes 引用它们 → 建议修复：P2 入口要求 P1 核心退出，开工前核对签名。` 已处理（PF1）。
+
+**设计更正清单（Task 23 回写或提交用户裁定，不在本计划中修改设计文档）**：第 1、3、4、6、7、12、14、16、17 条及 §5.2 ports 表、§9 新表与新列（`billing_backlog`、`bootstrap_state`、`teams.ptu_share`、`model_groups.admission`、`deployments.rpm/tpm/ptu_*`）。
+
+**结论**：处理后，P2 范围内的设计条目均有任务实现或有记录的阶段转移（第 8、9、15、19 条），每个任务均可追溯到设计条目，没有超出范围的任务。第 1 条（adr_022 时点调整）与第 2 条（基准环境）**需要用户确认/提供**；第 14 条需要用户知悉。其余为 [设计方决定]，按用户授权裁定。
