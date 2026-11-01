@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE budget_accounts\n                SET reserved = reserved + CASE WHEN id = $2 THEN $3::numeric ELSE -$3::numeric END\n              WHERE id IN ($1, $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Numeric"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cf6021470886ba2c33cd5637932c3c2e7f7e8bb6bd96b7519624ca1b393a64d4"
+}

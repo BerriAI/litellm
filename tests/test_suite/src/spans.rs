@@ -3,10 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
+use tracing::subscriber::NoSubscriber;
 use tracing::{Dispatch, Subscriber};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
@@ -74,9 +75,17 @@ pub struct SpanCapture {
     _guard: tracing::subscriber::DefaultGuard,
 }
 
+/// A dispatcher registered for the whole process. While exactly one dispatcher is registered,
+/// tracing-core rebuilds callsite interest and the global max level from the *registering
+/// thread's* default only; a callsite first hit on another test thread (no-op default) then
+/// caches `never` and sets the max level to `OFF`, so the capture's spans are never created.
+/// Keeping this second dispatcher alive makes every rebuild consult all live dispatchers.
+static PINNED: OnceLock<Dispatch> = OnceLock::new();
+
 impl SpanCapture {
     /// Installs the capturing subscriber for the current thread.
     pub fn install() -> SpanCapture {
+        PINNED.get_or_init(|| Dispatch::new(NoSubscriber::default()));
         let closed = Closed::default();
         let subscriber = Registry::default().with(CaptureLayer(Arc::clone(&closed)));
         SpanCapture {

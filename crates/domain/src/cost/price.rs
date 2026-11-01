@@ -361,6 +361,14 @@ impl Prices {
         self.rates.get(price).copied()
     }
 
+    /// The rates at the base tier and band on the online channel.
+    pub fn online_base_rates(&self) -> impl Iterator<Item = (&Meter, UnitPrice)> {
+        self.rates
+            .iter()
+            .filter(|(price, _)| price.channel == Channel::Online && price.when == When::default())
+            .map(|(price, rate)| (&price.meter, *rate))
+    }
+
     pub fn off_peak(&self) -> Option<&OffPeak> {
         self.off_peak.as_ref()
     }
@@ -461,7 +469,28 @@ impl Prices {
         band: Band,
         at: jiff::Timestamp,
     ) -> Option<ChannelRate> {
-        let off_peak = self.active_off_peak(at);
+        self.rate_with_overlay(meter, channel, tier, band, self.active_off_peak(at))
+    }
+
+    /// `billed_rate` ignoring the off-peak overlay: the rate outside every off-peak window.
+    pub fn peak_rate(
+        &self,
+        meter: &Meter,
+        channel: Channel,
+        tier: RateTier,
+        band: Band,
+    ) -> Option<ChannelRate> {
+        self.rate_with_overlay(meter, channel, tier, band, None)
+    }
+
+    fn rate_with_overlay(
+        &self,
+        meter: &Meter,
+        channel: Channel,
+        tier: RateTier,
+        band: Band,
+        off_peak: Option<&OffPeakRates>,
+    ) -> Option<ChannelRate> {
         [channel, Channel::Online].into_iter().find_map(|served| {
             self.rate_on_channel(meter, served, tier, band, off_peak)
                 .map(|price| ChannelRate { price, served })

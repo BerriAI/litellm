@@ -2,6 +2,7 @@ mod admission;
 mod authz;
 mod billing;
 mod billing_p2;
+mod bound;
 mod catalog_doc;
 mod cost_apply;
 mod cost_lower;
