@@ -26,12 +26,16 @@ use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::ids::{from_uuid, to_uuid, ts_from_micros};
+use crate::jobs::job_lock_key;
 use crate::pools::PgPools;
 use crate::revision::bump;
 use crate::tenancy::{Audited, key_state, write_audit};
 
 /// Name of the platform system organization and of its system team (D30).
 pub const PLATFORM_SYSTEM: &str = "platform-system";
+
+/// The advisory lock name that serializes bootstraps (D29).
+const BOOTSTRAP_LOCK: &str = "bootstrap";
 
 /// Authentication reads (auth pool) and bootstrap writes (admin pool).
 #[derive(Debug, Clone)]
@@ -234,6 +238,15 @@ impl PrincipalRepo for PgPrincipalRepo {
         platform_team: TeamId,
     ) -> Result<(), AuthRepoError> {
         let mut tx = self.admin.begin().await.map_err(persistence)?;
+        // Concurrent bootstraps queue on this lock; each then sees the committed row of the
+        // winner and conflicts, before any insert can collide on the email or the org name.
+        sqlx::query!(
+            "SELECT pg_advisory_xact_lock($1)",
+            job_lock_key(BOOTSTRAP_LOCK)
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(persistence)?;
         if initialized(&mut tx).await? == BootstrapState::Initialized {
             return Err(AuthRepoError::Conflict);
         }
@@ -263,7 +276,6 @@ impl PrincipalRepo for PgPrincipalRepo {
         .execute(&mut *tx)
         .await
         .map_err(bootstrap_error)?;
-        // The primary key serializes concurrent bootstraps: the loser waits here, then conflicts.
         sqlx::query!(
             "INSERT INTO bootstrap_state (id, initialized_by_user_id) VALUES (1, $1)",
             to_uuid(user.ulid())
