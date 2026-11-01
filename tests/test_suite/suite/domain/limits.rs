@@ -470,3 +470,11 @@ fn validate_checks_a_policy_built_in_memory() {
     };
     assert_eq!(fine.validate(), Ok(()));
 }
+
+#[test]
+fn enforce_applies_always_or_under_upstream_pressure() {
+    assert!(Enforce::Always.applies(false));
+    assert!(Enforce::Always.applies(true));
+    assert!(!Enforce::OnUpstreamPressure.applies(false));
+    assert!(Enforce::OnUpstreamPressure.applies(true));
+}

@@ -96,6 +96,17 @@ pub enum Enforce {
     OnUpstreamPressure,
 }
 
+impl Enforce {
+    /// Whether a scope's rpm/tpm limits are judged for this request (plan D39); the counters are
+    /// kept either way.
+    pub fn applies(self, upstream_pressure: bool) -> bool {
+        match self {
+            Enforce::Always => true,
+            Enforce::OnUpstreamPressure => upstream_pressure,
+        }
+    }
+}
+
 /// Deserialization rejects values above `RATE_LIMIT_MAX` / `MAX_CONCURRENCY_MAX`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(try_from = "RateLimitsShape")]

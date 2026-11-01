@@ -2303,7 +2303,10 @@ dependencies = [
 name = "litellm-infra-redis"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "jiff",
+ "litellm-domain",
+ "litellm-ports",
  "litellm-util",
  "redis",
  "thiserror",
