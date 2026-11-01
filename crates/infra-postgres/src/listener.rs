@@ -69,7 +69,13 @@ impl PgConfigSubscription {
             end_users::NOTIFY_CHANNEL => match EndUserNotification::from_payload(payload) {
                 Ok(parsed) => Some(SubscriptionEvent::EndUser(parsed)),
                 Err(error) => {
-                    tracing::warn!(%error, payload, "unreadable end-user notification; dropped");
+                    // The payload carries the external end-user identifier (PII), and so may the
+                    // error text: log the error kind and the payload size only.
+                    tracing::warn!(
+                        error_kind = error.kind(),
+                        payload_len = payload.len(),
+                        "unreadable end-user notification; dropped"
+                    );
                     None
                 }
             },
