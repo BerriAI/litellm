@@ -76,9 +76,11 @@ pub(crate) fn chain_message(err: &(dyn StdError + 'static)) -> String {
 }
 
 /// Maps a reqwest error; a `PolicyViolation` raised by the resolver anywhere in the source
-/// chain wins over the transport classification.
-pub(crate) fn from_reqwest(err: &reqwest::Error) -> HttpError {
-    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+/// chain wins over the transport classification. The URL is stripped first.
+pub(crate) fn from_reqwest(err: reqwest::Error) -> HttpError {
+    // The request URL may carry userinfo, query secrets or a fragment: never in an error.
+    let err = err.without_url();
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(&err);
     while let Some(e) = cur {
         if let Some(violation) = e.downcast_ref::<PolicyViolation>() {
             return HttpError::Policy(violation.clone());
@@ -88,10 +90,10 @@ pub(crate) fn from_reqwest(err: &reqwest::Error) -> HttpError {
     if err.is_timeout() {
         HttpError::Timeout
     } else if err.is_connect() {
-        HttpError::Connect(chain_message(err))
+        HttpError::Connect(chain_message(&err))
     } else if err.is_builder() {
-        HttpError::Request(chain_message(err))
+        HttpError::Request(chain_message(&err))
     } else {
-        HttpError::Transport(chain_message(err))
+        HttpError::Transport(chain_message(&err))
     }
 }

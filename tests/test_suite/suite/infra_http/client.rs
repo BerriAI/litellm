@@ -267,3 +267,188 @@ async fn public_https_request_succeeds() {
         .unwrap();
     assert_eq!(resp.status, http::StatusCode::OK);
 }
+
+fn proxied(proxy: &str, resolver: StaticResolver) -> HttpClients {
+    let cfg = HttpConfig {
+        proxy: Some(url::Url::parse(proxy).unwrap()),
+        ..HttpConfig::default()
+    };
+    HttpClients::with_resolver(cfg, Arc::new(resolver)).unwrap()
+}
+
+#[tokio::test]
+async fn proxy_mode_still_rejects_internal_literals_and_denied_names() {
+    let proxy = HttpFixture::start(None).await.unwrap();
+    let clients = proxied(
+        &format!("http://127.0.0.1:{}", proxy.port()),
+        StaticResolver::default(),
+    );
+    let outbound = client(&clients, UrlPolicy::public_only());
+    for uri in [
+        "http://10.0.0.1/",
+        "http://[::1]/",
+        "http://metadata/",
+        "http://metadata.google.internal/",
+        "http://instance-data/",
+    ] {
+        let err = outbound.send(get(uri)).await.unwrap_err();
+        assert!(matches!(err, HttpError::Policy(_)), "{uri}: {err:?}");
+    }
+    assert_eq!(proxy.connections(), 0);
+}
+
+#[tokio::test]
+async fn proxy_mode_leaves_target_resolution_to_the_proxy() {
+    // `unknown.test` has no answer anywhere and `proxy.test` resolves to loopback: the request
+    // reaching the proxy proves the target was not resolved locally and the proxy host is
+    // exempt from the policy (D19).
+    let proxy = HttpFixture::start(None).await.unwrap();
+    let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+    let clients = proxied(
+        &format!("http://proxy.test:{}", proxy.port()),
+        StaticResolver::new(&[("proxy.test", &[loopback])]),
+    );
+    client(&clients, UrlPolicy::public_only())
+        .send(get("http://unknown.test/"))
+        .await
+        .unwrap();
+    assert_eq!(proxy.connections(), 1);
+}
+
+const CHILD_TARGET_VAR: &str = "LITELLM_TEST_INFRA_HTTP_CHILD_TARGET";
+
+#[tokio::test]
+async fn environment_proxy_variables_are_ignored() {
+    // Child role: runs with HTTP_PROXY etc. set by the parent and sends one direct request.
+    if let Ok(target) = std::env::var(CHILD_TARGET_VAR) {
+        let clients = HttpClients::new(HttpConfig::default()).unwrap();
+        let resp = client(&clients, loopback_v4())
+            .send(get(&format!("{target}/")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, http::StatusCode::OK);
+        return;
+    }
+    // Parent role: the environment is per process, so the child gets the proxy variables
+    // without mutating this test process.
+    let proxy = HttpFixture::start(None).await.unwrap();
+    let target = HttpFixture::start(None).await.unwrap();
+    let proxy_url = format!("http://127.0.0.1:{}", proxy.port());
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args([
+            "infra_http::client::environment_proxy_variables_are_ignored",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(
+            CHILD_TARGET_VAR,
+            format!("http://127.0.0.1:{}", target.port()),
+        )
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy");
+    for var in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        child.env(var, &proxy_url);
+    }
+    let out = child.output().await.unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "child failed: {stdout}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
+    assert_eq!(proxy.connections(), 0);
+    assert_eq!(target.connections(), 1);
+}
+
+#[tokio::test]
+async fn equal_keys_reuse_the_pooled_connection() {
+    let server = HttpFixture::start(None).await.unwrap();
+    let clients = HttpClients::new(HttpConfig::default()).unwrap();
+    let uri = format!("http://127.0.0.1:{}/", server.port());
+    for _ in 0..2 {
+        let resp = client(&clients, loopback_v4())
+            .send(get(&uri))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.bytes_limited(64).await.unwrap(),
+            Bytes::from_static(b"ok")
+        );
+    }
+    assert_eq!(server.connections(), 1);
+}
+
+#[test]
+fn non_canonical_pool_origins_are_rejected() {
+    let clients = HttpClients::new(HttpConfig::default()).unwrap();
+    for origin in [
+        "not a url",
+        "http://example.com",
+        "HTTP://example.com:80",
+        "http://example.com:80/",
+        "http://user@example.com:80",
+        "file:///etc",
+    ] {
+        let result = clients.client(key(origin, Some("c1")), UrlPolicy::public_only());
+        assert!(matches!(result, Err(HttpError::Build(_))), "{origin}");
+    }
+    assert!(
+        clients
+            .client(key("http://[::1]:8080", None), UrlPolicy::public_only())
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn caller_supplied_host_header_is_rejected() {
+    let server = HttpFixture::start(None).await.unwrap();
+    let clients = HttpClients::new(HttpConfig::default()).unwrap();
+    let req = http::Request::get(format!("http://127.0.0.1:{}/", server.port()))
+        .header(http::header::HOST, "SECRET-HOST.internal")
+        .body(Bytes::new())
+        .unwrap();
+    let err = client(&clients, loopback_v4()).send(req).await.unwrap_err();
+    assert!(matches!(err, HttpError::Request(_)), "{err:?}");
+    assert!(!format!("{err} {err:?}").contains("SECRET-HOST"));
+    assert_eq!(server.connections(), 0);
+}
+
+fn assert_no_secret(text: String) {
+    assert!(!text.contains("SECRET-123"), "leaked: {text}");
+}
+
+#[tokio::test]
+async fn errors_and_responses_never_contain_the_request_url() {
+    let closed_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let clients = HttpClients::new(HttpConfig::default()).unwrap();
+    let outbound = client(&clients, loopback_v4());
+    let err = outbound
+        .send(get(&format!(
+            "http://127.0.0.1:{closed_port}/x?key=SECRET-123#SECRET-123"
+        )))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, HttpError::Connect(_)), "{err:?}");
+    assert_no_secret(format!("{err} {err:?}"));
+    for uri in ["/x?key=SECRET-123", "http://u:SECRET-123@127.0.0.1:1/"] {
+        let err = outbound.send(get(uri)).await.unwrap_err();
+        assert_no_secret(format!("{err} {err:?}"));
+    }
+    let server = HttpFixture::start(None).await.unwrap();
+    let resp = outbound
+        .send(get(&format!(
+            "http://127.0.0.1:{}/?key=SECRET-123",
+            server.port()
+        )))
+        .await
+        .unwrap();
+    assert_no_secret(format!("{resp:?}"));
+}

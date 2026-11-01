@@ -142,6 +142,27 @@ impl PoolKey {
     }
 }
 
+/// Rejects a pool origin that is not exactly `PoolKey::origin_of` of itself (`http`/`https`,
+/// lowercase, explicit port, no userinfo or path), so equal origins always compare equal.
+fn check_origin(origin: &str) -> Result<(), HttpError> {
+    let canonical = Url::parse(origin)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .and_then(|url| PoolKey::origin_of(&url));
+    if canonical.as_deref() == Some(origin) {
+        Ok(())
+    } else {
+        Err(HttpError::Build(
+            "pool origin must be a canonical http(s)://host:port".to_owned(),
+        ))
+    }
+}
+
+/// Proxy URLs may embed credentials: the error never carries the URL.
+fn proxy_error(err: reqwest::Error) -> HttpError {
+    HttpError::Build(chain_message(&err.without_url()))
+}
+
 type CacheKey = (PoolKey, UrlPolicy);
 
 /// Factory and LRU cache of outbound clients; the only place reqwest clients are built.
@@ -172,7 +193,7 @@ impl HttpClients {
         resolver: Arc<dyn NameResolver>,
     ) -> Result<Self, HttpError> {
         if let Some(proxy) = &cfg.proxy {
-            reqwest::Proxy::all(proxy.as_str()).map_err(|e| HttpError::Build(chain_message(&e)))?;
+            reqwest::Proxy::all(proxy.as_str()).map_err(proxy_error)?;
         }
         let capacity = u64::try_from(cfg.max_clients)
             .map_err(|e| HttpError::Build(format!("max_clients: {e}")))?;
@@ -185,6 +206,7 @@ impl HttpClients {
 
     /// The cached client for `(key, policy)`, built on first use.
     pub fn client(&self, key: PoolKey, policy: UrlPolicy) -> Result<OutboundClient, HttpError> {
+        check_origin(&key.origin)?;
         let cache_key = (key, policy);
         self.cache
             .try_get_with_by_ref(&cache_key, || self.build(&cache_key.0, &cache_key.1))
@@ -210,8 +232,7 @@ impl HttpClients {
             .user_agent(cfg.user_agent.as_str())
             .dns_resolver(Arc::new(resolver));
         if let Some(proxy) = &cfg.proxy {
-            let proxy = reqwest::Proxy::all(proxy.as_str())
-                .map_err(|e| HttpError::Build(chain_message(&e)))?;
+            let proxy = reqwest::Proxy::all(proxy.as_str()).map_err(proxy_error)?;
             builder = builder.proxy(proxy);
         }
         if let TlsProfile::ClientIdentity(identity) = &key.tls {
@@ -240,8 +261,14 @@ impl OutboundClient {
     /// Sends `req` after the URL policy and origin binding pass. Redirects are returned to the
     /// caller, never followed.
     pub async fn send(&self, req: http::Request<Bytes>) -> Result<OutboundResponse, HttpError> {
-        let req =
-            reqwest::Request::try_from(req).map_err(|e| HttpError::Request(chain_message(&e)))?;
+        // The Host header must follow the checked URL; its value is not echoed.
+        if req.headers().contains_key(http::header::HOST) {
+            return Err(HttpError::Request(
+                "caller-supplied Host header is not allowed".to_owned(),
+            ));
+        }
+        let req = reqwest::Request::try_from(req)
+            .map_err(|e| HttpError::Request(chain_message(&e.without_url())))?;
         // The URL checked is the one reqwest sends to.
         self.policy.check_url(req.url())?;
         if self.key.credential.is_some() {
@@ -253,11 +280,7 @@ impl OutboundClient {
                 });
             }
         }
-        let response = self
-            .inner
-            .execute(req)
-            .await
-            .map_err(|e| from_reqwest(&e))?;
+        let response = self.inner.execute(req).await.map_err(from_reqwest)?;
         Ok(OutboundResponse {
             status: response.status(),
             headers: response.headers().clone(),
@@ -267,13 +290,22 @@ impl OutboundClient {
 }
 
 /// Response head plus an unread body.
-#[derive(Debug)]
 pub struct OutboundResponse {
     /// Status code.
     pub status: http::StatusCode,
     /// Response headers.
     pub headers: http::HeaderMap,
     body: reqwest::Response,
+}
+
+// Manual: `reqwest::Response`'s Debug prints the request URL; header values may echo it.
+impl fmt::Debug for OutboundResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutboundResponse")
+            .field("status", &self.status)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
 }
 
 impl OutboundResponse {
@@ -286,7 +318,7 @@ impl OutboundResponse {
             return Err(too_large);
         }
         let mut buf = BytesMut::new();
-        while let Some(chunk) = self.body.chunk().await.map_err(|e| from_reqwest(&e))? {
+        while let Some(chunk) = self.body.chunk().await.map_err(from_reqwest)? {
             if buf.len().saturating_add(chunk.len()) > max {
                 return Err(too_large);
             }
