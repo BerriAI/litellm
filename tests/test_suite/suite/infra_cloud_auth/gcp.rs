@@ -70,3 +70,20 @@ async fn gcp_service_account_token_fetch() {
     let token = auth.token().await.unwrap();
     assert!(!token.expose().is_empty());
 }
+
+#[tokio::test]
+async fn application_default_never_falls_back_to_the_gcloud_cli() {
+    // Only GOOGLE_APPLICATION_CREDENTIALS and the metadata server are consulted. With neither
+    // available the error is `Credentials`; the gcloud-CLI provider (a child process) is not
+    // part of the chain, which is what `gcp_auth::provider()` would add.
+    if std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS").is_some() {
+        return;
+    }
+    let auth = GcpAuth::application_default(SCOPES).unwrap();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(90), auth.token())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, CloudAuthError::Credentials(_)), "{err:?}");
+    assert!(!err.to_string().to_lowercase().contains("gcloud"), "{err}");
+}

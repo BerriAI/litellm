@@ -157,3 +157,38 @@ async fn aws_default_chain_signs_sts_get_caller_identity() {
     let body = resp.bytes_limited(64 * 1024).await.unwrap();
     assert!(String::from_utf8_lossy(&body).contains("<Arn>"));
 }
+
+#[test]
+fn region_is_validated() {
+    for region in [
+        "us-east-1",
+        "eu-central-1",
+        "cn-north-1",
+        "us-gov-west-1",
+        "a",
+    ] {
+        assert!(
+            AwsAuth::new(config(region, SUITE_ACCESS_KEY)).is_ok(),
+            "{region}"
+        );
+    }
+    let too_long = "a".repeat(33);
+    for region in [
+        "us-east-1.evil.com",
+        "../x",
+        "US-EAST-1",
+        "",
+        too_long.as_str(),
+        "us east",
+        "us-east-1\n",
+        "us_east_1",
+    ] {
+        let err = AwsAuth::new(config(region, SUITE_ACCESS_KEY))
+            .err()
+            .unwrap();
+        assert!(matches!(err, CloudAuthError::Credentials(_)), "{region:?}");
+        if !region.is_empty() {
+            assert!(!err.to_string().contains(region.trim()), "{err}");
+        }
+    }
+}
