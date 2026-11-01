@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
+use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use hyper_util::server::graceful::GracefulShutdown;
@@ -53,8 +54,11 @@ use litellm_util::secret::SecretValue;
 use tokio::net::TcpListener;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
 
-use crate::config::{self, BootstrapConfig, LoadedConfig, RedisTopology, SecretSource};
+use crate::config::{
+    self, BootstrapConfig, LoadedConfig, RedisTopology, SecretSource, ServerSection,
+};
 use crate::hot_reload::ConfigWatcher;
 use crate::signals::ShutdownSignals;
 
@@ -735,6 +739,7 @@ async fn http_listen(
     let task = tokio::spawn(serve(
         listener,
         router,
+        connection_builder(&cfg.server),
         cfg.server.header_read_timeout,
         cfg.server.shutdown_grace,
         stop.clone(),
@@ -742,21 +747,37 @@ async fn http_listen(
     Ok((stop, task))
 }
 
-/// Accepts connections until `stop` — HTTP/1.1 (with `header_read_timeout`) and HTTP/2 (h2c,
-/// prior knowledge) — then closes the listener and waits up to `grace` for in-flight requests.
-async fn serve(
-    listener: TcpListener,
-    router: Router,
-    header_read_timeout: Duration,
-    grace: Duration,
-    stop: CancellationToken,
-) {
-    let graceful = GracefulShutdown::new();
+/// HTTP/1.1 and HTTP/2 (h2c, prior knowledge) with the configured per-connection limits.
+fn connection_builder(server: &ServerSection) -> AutoBuilder<TokioExecutor> {
     let mut builder = AutoBuilder::new(TokioExecutor::new());
     builder
         .http1()
         .timer(TokioTimer::new())
-        .header_read_timeout(header_read_timeout);
+        .header_read_timeout(server.header_read_timeout)
+        .max_buf_size(server.http1.max_buf_size);
+    let http2 = &server.http2;
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(http2.keep_alive_interval)
+        .keep_alive_timeout(http2.keep_alive_timeout)
+        .max_concurrent_streams(http2.max_concurrent_streams.get())
+        .max_header_list_size(http2.max_header_list_size.get());
+    builder
+}
+
+/// Accepts connections until `stop`, then closes the listener and waits up to `grace` for
+/// in-flight requests. A connection whose first request head (either protocol, protocol
+/// detection included) has not reached the router within `first_request_timeout` is dropped.
+async fn serve(
+    listener: TcpListener,
+    router: Router,
+    builder: AutoBuilder<TokioExecutor>,
+    first_request_timeout: Duration,
+    grace: Duration,
+    stop: CancellationToken,
+) {
+    let graceful = GracefulShutdown::new();
     let builder = Arc::new(builder);
     loop {
         let accepted = tokio::select! {
@@ -765,13 +786,30 @@ async fn serve(
         };
         match accepted {
             Ok((stream, _)) => {
-                let service = TowerToHyperService::new(router.clone());
                 let builder = Arc::clone(&builder);
+                let router = router.clone();
                 let watcher = graceful.watcher();
                 tokio::spawn(async move {
-                    let connection = builder.serve_connection(TokioIo::new(stream), service);
-                    if let Err(error) = watcher.watch(connection).await {
-                        tracing::debug!(%error, "http connection closed with an error");
+                    let first_request = CancellationToken::new();
+                    let seen = first_request.clone();
+                    let service = TowerToHyperService::new(router.map_request(
+                        move |request: http::Request<Incoming>| {
+                            seen.cancel();
+                            request
+                        },
+                    ));
+                    let connection =
+                        watcher.watch(builder.serve_connection(TokioIo::new(stream), service));
+                    // Dropping the connection future closes the socket and leaves the drain set.
+                    tokio::select! {
+                        result = connection => {
+                            if let Err(error) = result {
+                                tracing::debug!(%error, "http connection closed with an error");
+                            }
+                        }
+                        () = first_request_deadline(&first_request, first_request_timeout) => {
+                            tracing::debug!("http connection sent no request in time; closed");
+                        }
                     }
                 });
             }
@@ -844,5 +882,14 @@ async fn join_all(tasks: &mut JoinSet<()>) {
         {
             tracing::error!(%error, "background task failed");
         }
+    }
+}
+
+/// Completes `timeout` after it is called unless `first_request` is cancelled first, in which
+/// case it never completes.
+async fn first_request_deadline(first_request: &CancellationToken, timeout: Duration) {
+    tokio::select! {
+        () = first_request.cancelled() => std::future::pending().await,
+        () = tokio::time::sleep(timeout) => {}
     }
 }

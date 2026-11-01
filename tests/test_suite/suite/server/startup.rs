@@ -248,22 +248,57 @@ async fn header_read_timeout_closes_slow_connections() {
     );
     let server = fx.spawn("server_header_timeout", &config, &[]);
     server.wait_ready(STARTUP).await.unwrap();
-    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", server.port()))
+    let h2_preface_and_settings: &[u8] =
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    for (case, sent) in [
+        (
+            "partial http/1.1 head",
+            &b"GET /health/live HTTP/1.1\r\n"[..],
+        ),
+        ("nothing at all", &b""[..]),
+        ("h2c preface and settings only", h2_preface_and_settings),
+    ] {
+        let elapsed = time_until_closed(server.port(), sent).await;
+        // header_read_timeout (1s) plus scheduling slack.
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{case}: closed only after {elapsed:?}"
+        );
+    }
+    // Once the first request arrived the bound is disarmed: an h2c connection idle for longer
+    // than header_read_timeout still serves a second request.
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", server.port()))
         .await
         .unwrap();
-    stream
-        .write_all(b"GET /health/live HTTP/1.1\r\n")
+    let (mut sender, connection) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    let driver = tokio::spawn(connection);
+    for pause in [Duration::ZERO, Duration::from_millis(1500)] {
+        tokio::time::sleep(pause).await;
+        let request = http::Request::get(format!("{}/health/live", server.base_url()))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        assert_eq!(response.status(), 200);
+    }
+    driver.abort();
+}
+
+/// Connects, sends `sent`, then waits (up to 5s) until the server closes the connection.
+async fn time_until_closed(port: u16, sent: &[u8]) -> Duration {
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
+    stream.write_all(sent).await.unwrap();
     let started = Instant::now();
     let mut sink = Vec::new();
     let read = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut sink)).await;
     assert!(read.is_ok(), "connection still open after 5s");
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "closed only after {:?}",
-        started.elapsed()
-    );
+    started.elapsed()
 }
 
 #[tokio::test(flavor = "multi_thread")]

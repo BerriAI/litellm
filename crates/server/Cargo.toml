@@ -35,6 +35,7 @@ tokio-util.workspace = true
 axum.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+tower.workspace = true
 http.workspace = true
 tracing.workspace = true
 sha2.workspace = true
