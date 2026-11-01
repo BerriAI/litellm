@@ -280,12 +280,12 @@ fn org_admin_allows(action: &Action) -> bool {
                 )
         }
         Action::Write(r) => org_manages(*r),
+        // Claiming issues a key, so it follows `keys:write` (ruling D27-a).
+        Action::ClaimKey => org_manages(AdminResource::Keys),
         Action::RotateKey => true,
-        Action::Inference
-        | Action::Mcp
-        | Action::ClaimKey
-        | Action::ResolveBilling
-        | Action::ReadRequestLogBody => false,
+        Action::Inference | Action::Mcp | Action::ResolveBilling | Action::ReadRequestLogBody => {
+            false
+        }
     }
 }
 
@@ -312,12 +312,10 @@ fn project_admin_allows(action: &Action) -> bool {
         Action::Read(r) | Action::Write(r) => {
             matches!(r, AdminResource::Keys | AdminResource::Limits)
         }
-        Action::RotateKey => true,
-        Action::Inference
-        | Action::Mcp
-        | Action::ClaimKey
-        | Action::ResolveBilling
-        | Action::ReadRequestLogBody => false,
+        Action::RotateKey | Action::ClaimKey => true,
+        Action::Inference | Action::Mcp | Action::ResolveBilling | Action::ReadRequestLogBody => {
+            false
+        }
     }
 }
 
@@ -325,12 +323,11 @@ fn member_allows(action: &Action) -> bool {
     match action {
         Action::Read(r) => matches!(r, AdminResource::Keys | AdminResource::Spend),
         Action::Write(r) => matches!(r, AdminResource::Keys),
-        Action::RotateKey => true,
-        Action::Inference
-        | Action::Mcp
-        | Action::ClaimKey
-        | Action::ResolveBilling
-        | Action::ReadRequestLogBody => false,
+        // Only on the member's own keys (`role_allows` checks the owner): the owner claims (D27-a).
+        Action::RotateKey | Action::ClaimKey => true,
+        Action::Inference | Action::Mcp | Action::ResolveBilling | Action::ReadRequestLogBody => {
+            false
+        }
     }
 }
 

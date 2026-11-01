@@ -11,7 +11,9 @@ use litellm_app::admin::keys::{KeyRequest, Keys, OwnerRef};
 use litellm_app::admin::tenancy::Tenancy;
 use litellm_app::{OsSecretRng, UlidGen};
 use litellm_domain::authz::{Caller, KeyScope, Role, RoleScope, Subject};
-use litellm_domain::ids::{ApiKeyId, EventId, InstanceId, OrgId, TeamId, UserId};
+use litellm_domain::ids::{
+    ApiKeyId, EventId, InstanceId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
+};
 use litellm_domain::keys::{RotationPolicy, parse_key};
 use litellm_domain::state::api_key::ApiKeyEvent;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
@@ -23,7 +25,9 @@ use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_ports::clock::Clock;
 use litellm_ports::jobs::{JobError, JobLock, JobName, LeaderLease};
 use litellm_ports::keys::{Issued, KeyError, KeyRepo};
-use litellm_ports::tenancy::{Actor, CascadeMode, NewProject, NewServiceAccount};
+use litellm_ports::tenancy::{
+    Actor, CascadeMode, NewMembership, NewProject, NewServiceAccount, TenancyError,
+};
 use litellm_test_suite::pg::test_pool_sizes;
 use litellm_util::secret::SecretValue;
 use serde_json::json;
@@ -32,7 +36,7 @@ use sqlx::PgPool;
 use tracing_subscriber::fmt::format::FmtSpan;
 use ulid::Ulid;
 
-use super::tenancy::{Harness, at, harness};
+use super::tenancy::{Harness, at, harness, session};
 use crate::support::{LogBuf, bounded, wait_for_lock_waiters};
 
 const LIFECYCLE_JOB: JobName = JobName("key_lifecycle");
@@ -1185,6 +1189,216 @@ async fn issuing_racing_a_team_deletion_never_leaves_a_live_key() {
         assert_eq!(effects.revoked_keys, 1);
         assert_eq!(state_of(&fx.h.pool, issued.key).await, "revoked");
         pools.close().await.unwrap();
+    })
+    .await;
+}
+
+/// A membership at `project` (with its team) for `user`, and the matching actor.
+async fn project_member(fx: &Fx, user: UserId, project: ProjectId, role: Role) -> Actor {
+    let m = NewMembership {
+        user,
+        org: fx.org,
+        team: Some(fx.team),
+        project: Some(project),
+        role,
+    };
+    fx.h.tenancy.add_membership(&fx.h.root, m).await.unwrap();
+    session(user, at(role, RoleScope::Project(project)))
+}
+
+#[tokio::test]
+async fn owner_and_admins_who_may_issue_claim_pending_keys() {
+    bounded(async {
+        let fx = fixture("keys_claim_d27a").await;
+        let other = fx.h.user("ops@example.test", None).await;
+        let other_member =
+            fx.h.member(other, fx.org, Some(fx.team), Role::Member)
+                .await;
+        let mine = fx.issue("m1").await;
+        let theirs = fx
+            .keys
+            .create(&other_member, fx.user_key(other), "o1", &body("o1"))
+            .await
+            .unwrap();
+        let boss = fx.h.user("boss@example.test", None).await;
+        let org_admin = fx.h.member(boss, fx.org, None, Role::OrgAdmin).await;
+        let boss_key = fx
+            .keys
+            .create(&fx.h.root, fx.user_key(boss), "b1", &body("b1"))
+            .await
+            .unwrap();
+        let project =
+            fx.h.tenancy
+                .create_project(
+                    &fx.h.root,
+                    NewProject {
+                        team: fx.team,
+                        name: "p".to_owned(),
+                    },
+                )
+                .await
+                .unwrap();
+        let p1_user = fx.h.user("p1@example.test", None).await;
+        let p1 = project_member(&fx, p1_user, project, Role::ProjectAdmin).await;
+        let p2_user = fx.h.user("p2@example.test", None).await;
+        let p2 = project_member(&fx, p2_user, project, Role::ProjectAdmin).await;
+        let mut in_project = fx.user_key(p1_user);
+        in_project.project = Some(project);
+        let p1_key = fx
+            .keys
+            .create(&p1, in_project, "p1", &body("p1"))
+            .await
+            .unwrap();
+        let (lock, lease) = fx.lease().await;
+        let my_pending = fx.pending(&lease, mine.key).await;
+        let their_pending = fx.pending(&lease, theirs.key).await;
+        let boss_pending = fx.pending(&lease, boss_key.key).await;
+        let p1_pending = fx.pending(&lease, p1_key.key).await;
+        lock.close().await;
+
+        // The owner claims its own pending key; a member never claims someone else's.
+        let own = fx
+            .keys
+            .claim(&fx.member, my_pending, "c1", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(own.key, my_pending);
+        assert_eq!(
+            fx.keys
+                .claim(&fx.member, their_pending, "c2", &json!({}))
+                .await,
+            Err(KeyError::Forbidden)
+        );
+        // Admins who may issue keys for the owner may claim on its behalf.
+        fx.keys
+            .claim(&org_admin, their_pending, "c3", &json!({}))
+            .await
+            .unwrap();
+        fx.keys
+            .claim(&p2, p1_pending, "c4", &json!({}))
+            .await
+            .unwrap();
+        // A team admin is below the organization admin who owns the key.
+        assert_eq!(
+            fx.keys
+                .claim(&fx.admin, boss_pending, "c5", &json!({}))
+                .await,
+            Err(KeyError::Forbidden)
+        );
+        assert_eq!(state_of(&fx.h.pool, boss_pending).await, "pending_claim");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn revoke_block_unblock_respect_the_owner_ceiling() {
+    bounded(async {
+        let fx = fixture("keys_change_ceiling").await;
+        let k = fx.issue("c1").await;
+        fx.keys.block(&fx.admin, k.key).await.unwrap();
+        // The owner may not lift an administrative block on its own key.
+        assert_eq!(
+            fx.keys.unblock(&fx.member, k.key).await,
+            Err(KeyError::Forbidden)
+        );
+        assert_eq!(state_of(&fx.h.pool, k.key).await, "blocked");
+        fx.keys.unblock(&fx.admin, k.key).await.unwrap();
+
+        let boss = fx.h.user("boss@example.test", None).await;
+        fx.h.member(boss, fx.org, None, Role::OrgAdmin).await;
+        let boss_key = fx
+            .keys
+            .create(&fx.h.root, fx.user_key(boss), "b1", &body("b1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            fx.keys.revoke(&fx.admin, boss_key.key).await,
+            Err(KeyError::Forbidden)
+        );
+        assert_eq!(
+            fx.keys.block(&fx.admin, boss_key.key).await,
+            Err(KeyError::Forbidden)
+        );
+        assert_eq!(state_of(&fx.h.pool, boss_key.key).await, "active");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn idempotency_key_reused_for_another_key_is_422() {
+    bounded(async {
+        let fx = fixture("keys_idem_target").await;
+        let k1 = fx.issue("c1").await;
+        let k2 = fx.issue("c2").await;
+        fx.keys
+            .rotate(&fx.member, k1.key, "r", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            fx.keys.rotate(&fx.member, k2.key, "r", &json!({})).await,
+            Err(KeyError::IdempotencyMismatch)
+        );
+        assert_eq!(state_of(&fx.h.pool, k2.key).await, "active");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn project_admin_service_account_owns_only_project_keys() {
+    bounded(async {
+        let fx = fixture("keys_sa_project_admin").await;
+        // The tenancy use case refuses the role at team level.
+        let refused =
+            fx.h.tenancy
+                .create_service_account(
+                    &fx.admin,
+                    NewServiceAccount {
+                        team: fx.team,
+                        name: "pbot".to_owned(),
+                        role: Role::ProjectAdmin,
+                    },
+                )
+                .await;
+        assert_eq!(refused, Err(TenancyError::RoleAboveActor));
+        // A row with that role (the DDL allows it) owns keys only inside a project.
+        let sa = ServiceAccountId::new(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO service_accounts (id, org_id, team_id, name, role, created_by_user_id)
+             VALUES ($1, $2, $3, 'pbot', 'project_admin', $4)",
+            to_uuid(sa.ulid()),
+            to_uuid(fx.org.ulid()),
+            to_uuid(fx.team.ulid()),
+            to_uuid(fx.owner.ulid())
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        let project =
+            fx.h.tenancy
+                .create_project(
+                    &fx.h.root,
+                    NewProject {
+                        team: fx.team,
+                        name: "p".to_owned(),
+                    },
+                )
+                .await
+                .unwrap();
+        let team_level = request(fx.team, OwnerRef::ServiceAccount(sa));
+        assert_eq!(
+            fx.keys
+                .create(&fx.admin, team_level.clone(), "s1", &body("s1"))
+                .await,
+            Err(KeyError::Forbidden)
+        );
+        let mut in_project = team_level;
+        in_project.project = Some(project);
+        let issued = fx
+            .keys
+            .create(&fx.admin, in_project, "s2", &body("s2"))
+            .await
+            .unwrap();
+        assert_eq!(state_of(&fx.h.pool, issued.key).await, "active");
     })
     .await;
 }
