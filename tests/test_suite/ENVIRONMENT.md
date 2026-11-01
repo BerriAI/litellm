@@ -1,0 +1,65 @@
+# Test environment
+
+The test suite runs against real local services (no mocks). Run everything through the single
+entry point: `cargo test --profile release-fast --test test_suite`.
+
+## Required services
+
+| Service | Requirement |
+|---|---|
+| PostgreSQL | >= 15 (local: 16). Shared instance, socket `/tmp`, port 5432. |
+| Redis | 7.x (>= 7.0), single node, no password (or a password only inside the URL environment variable). Tests use only commands available in 7.0. |
+| Redis Cluster (optional) | 7.x, >= 3 primaries, for cluster tests. |
+| libpq CLI | `psql`, `createdb`, `dropdb` on `PATH` (Homebrew: `/opt/homebrew/opt/libpq/bin`). |
+| sqlx-cli | 0.8.6 |
+
+## Environment variables
+
+| Variable | Example / meaning |
+|---|---|
+| `LITELLM_TEST_PG_ADMIN_URL` | `postgres:///litellm_rust_test?host=/tmp&port=5432&user=litellm_rust` — points at the dedicated maintenance database `litellm_rust_test` (never the `postgres` database). Required. |
+| `LITELLM_TEST_REDIS_URL` | `redis://127.0.0.1:6379`. Required. |
+| `LITELLM_TEST_REDIS_CLUSTER_URLS` | Optional comma-separated cluster node URLs. |
+| `LITELLM_TEST_MODE` | `local` (default), `release` or `record`. |
+| `LITELLM_TEST_NETWORK` | `1` enables tests that need outbound network. |
+| Cloud credential variables | Defined by the AWS / GCP / Azure / secret-backend tests (Tasks 12, 16, 17). |
+
+Missing PG or Redis variables fail the test. Missing live (cloud credential) variables skip the
+test in `local` mode and fail it in `release`/`record` mode.
+
+## PostgreSQL role and database rules
+
+- Role `litellm_rust`: LOGIN and CREATEDB only; not superuser, not CREATEROLE.
+- The maintenance database `litellm_rust_test` is used only to run `createdb`/`dropdb`. It does
+  not match the owned-name pattern and tests must never drop it.
+- Tests create and drop only databases named
+  `^litellm_rust_[0-9a-f]{8}_(dev|tpl|t_[0-9a-z]{26})$` (`litellm_rust_<workspace tag>_dev|tpl|t_<ulid>`;
+  the tag is the first 8 hex digits of the SHA-256 of the canonical workspace path).
+  `xtask::db::assert_owned_name` refuses every other name; no other database is ever read,
+  modified or dropped.
+- Each `TestDb` is dropped (`dropdb --if-exists --force`) when it goes out of scope.
+
+## Redis rules
+
+Every test key lives under `lgwtest:<workspace tag>:<case>:<ulid>:`. `TestRedis` removes its own
+prefix on drop (`SCAN MATCH` + `UNLINK`); no other key is touched.
+
+## `dist/test_suite/skipped.tsv`
+
+Each test process truncates it on first use and then appends one `<test>\tmissing: A,B` line per
+skipped live test. It therefore lists only the skips of the current run. A skip in `local` mode is
+not a pass.
+
+## PostgreSQL connection budget
+
+The shared server has the default `max_connections = 100` and other projects use it. Rules:
+
+- `TestDb::pool()` uses `max_connections = 2`.
+- Test `PgPools` always use `litellm_test_suite::pg::test_pool_sizes()` (auth 1, admission 2,
+  admin 1, jobs 1, analytics 1; `min_connections` stays 1), roughly 6 connections per test plus one
+  LISTEN and one lock connection. Server subprocess test configs use the same small
+  `[postgres.pools]` values.
+- These groups run mutually exclusive via `#[serial_test::serial(pg_heavy)]`: `server::*`,
+  `app::config_reload::*`, `app::scheduler::*`, `app::kek_rotation::*`,
+  `app::catalog_refresh::*`, `infra_postgres::jobs::*`. All other PG tests run in parallel.
+- On `too many clients`, rerun with `RUST_TEST_THREADS=4`.

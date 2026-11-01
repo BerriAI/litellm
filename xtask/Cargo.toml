@@ -12,3 +12,7 @@ workspace = true
 [dependencies]
 serde_json.workspace = true
 thiserror.workspace = true
+ulid.workspace = true
+url.workspace = true
+sha2.workspace = true
+hex.workspace = true

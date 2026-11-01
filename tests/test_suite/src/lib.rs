@@ -2,6 +2,11 @@
 #![forbid(unsafe_code)]
 //! Shared helpers for the single `test_suite` target.
 
+pub mod env;
+pub mod live;
+pub mod pg;
+pub mod redis;
+
 use std::path::{Component, Path, PathBuf};
 
 /// Errors raised by test-support helpers.
@@ -16,6 +21,29 @@ pub enum SupportError {
     /// A `dist_dir` case name that is not one plain path component.
     #[error("invalid dist case name `{0}`")]
     InvalidCase(String),
+    /// A required local service variable is unset.
+    #[error("required test service variable `{0}` is not set")]
+    MissingService(&'static str),
+    /// Live dependencies are missing in `release`/`record` mode.
+    #[error("{test}: missing live dependencies: {}", missing.join(","))]
+    MissingLiveDependency {
+        /// Test identifier.
+        test: String,
+        /// Names of the missing environment variables.
+        missing: Vec<String>,
+    },
+    /// `LITELLM_TEST_MODE` holds an unknown value.
+    #[error("invalid LITELLM_TEST_MODE `{0}` (expected local, release or record)")]
+    InvalidTestMode(String),
+    /// A URL in the environment failed to parse.
+    #[error("invalid url: {0}")]
+    Url(#[from] url::ParseError),
+    /// xtask database helper failure.
+    #[error("xtask error: {0}")]
+    Xtask(#[from] xtask::XtaskError),
+    /// Redis failure.
+    #[error("redis error: {0}")]
+    Redis(#[from] ::redis::RedisError),
 }
 
 /// Workspace root (`CARGO_MANIFEST_DIR/../..`).
@@ -36,18 +64,25 @@ pub fn read_json(path: &Path) -> Result<serde_json::Value, SupportError> {
     Ok(serde_json::from_str(&text)?)
 }
 
-/// Deletes and recreates `dist/test_suite/<case>/`, returning its path. `case` must be exactly
-/// one normal path component (not empty, `.`, `..`, absolute or containing a separator), so
-/// the directory removed is always inside `dist/test_suite/`.
-pub fn dist_dir(case: &str) -> Result<PathBuf, SupportError> {
+/// Rejects a case name that is not exactly one normal path component.
+pub(crate) fn check_case(case: &str) -> Result<(), SupportError> {
     let mut components = Path::new(case).components();
     let single = matches!(
         (components.next(), components.next()),
         (Some(Component::Normal(name)), None) if name == case
     );
-    if !single {
-        return Err(SupportError::InvalidCase(case.to_owned()));
+    if single {
+        Ok(())
+    } else {
+        Err(SupportError::InvalidCase(case.to_owned()))
     }
+}
+
+/// Deletes and recreates `dist/test_suite/<case>/`, returning its path. `case` must be exactly
+/// one normal path component (not empty, `.`, `..`, absolute or containing a separator), so
+/// the directory removed is always inside `dist/test_suite/`.
+pub fn dist_dir(case: &str) -> Result<PathBuf, SupportError> {
+    check_case(case)?;
     let dir = workspace_root().join("dist/test_suite").join(case);
     if dir.exists() {
         std::fs::remove_dir_all(&dir)?;

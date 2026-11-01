@@ -5,6 +5,8 @@
     clippy::indexing_slicing
 )]
 
+mod harness;
+
 mod workspace;
 
 mod xtask;

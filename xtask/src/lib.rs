@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 //! Workspace automation tasks (subcommands are added by later tasks).
 
+pub mod db;
 pub mod deps;
 pub mod repo;
 pub mod zero_python;
@@ -29,4 +30,17 @@ pub enum XtaskError {
     /// `cargo metadata` failed or lacked the expected data.
     #[error("cargo metadata error: {0}")]
     Metadata(String),
+    /// An external command (`createdb`, `dropdb`) exited unsuccessfully.
+    #[error("{program} exited with status {status}: {stderr}")]
+    Command {
+        /// Program name.
+        program: &'static str,
+        /// Exit status (`-1` when terminated by a signal).
+        status: i32,
+        /// Captured standard error.
+        stderr: String,
+    },
+    /// A database name outside the owned `litellm_rust_*` namespace was refused.
+    #[error("refusing to touch foreign database `{0}`")]
+    ForeignDatabase(String),
 }

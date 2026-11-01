@@ -27,7 +27,12 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 aws-smithy-eventstream = "=0.61.4"
 aws-smithy-types = "1.6.1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "signal", "sync", "process"] }
+url = { version = "2.5.8", features = ["serde"] }
+sha2 = "0.10"
+hex = "0.4"
+redis = { version = "1.8", features = ["tokio-comp", "cluster-async", "connection-manager", "script"] }
+serial_test = "3"
 toml = "0.8"
 rstest = "0.26.1"
 proptest = "1.7.0"
