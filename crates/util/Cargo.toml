@@ -18,5 +18,6 @@ fancy-regex.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 tokio-util.workspace = true
+flate2.workspace = true
 aws-smithy-eventstream.workspace = true
 aws-smithy-types.workspace = true

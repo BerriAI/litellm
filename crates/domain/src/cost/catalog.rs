@@ -1,0 +1,193 @@
+//! Catalog document: every entry lowered in isolation, plus capability fields and integrity
+//! rules (spec §8.8).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rust_decimal::Decimal;
+use serde::Serialize;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+
+use crate::cost::lower::{LoweredEntry, lower_entry};
+
+/// Upper bound of a decompressed catalog document.
+pub const MAX_CATALOG_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capabilities {
+    pub provider: Option<String>,
+    pub mode: Option<String>,
+    pub max_input_tokens: Option<u64>,
+    pub max_output_tokens: Option<u64>,
+    pub supports: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogEntry {
+    pub lowered: LoweredEntry,
+    pub capabilities: Capabilities,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct LoadReport {
+    pub entries_total: usize,
+    pub failed: BTreeMap<String, String>,
+    pub unrecognized_pricing: BTreeMap<String, usize>,
+    pub skipped_keys: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CatalogDocument {
+    pub content_sha256: String,
+    pub report: LoadReport,
+    entries: BTreeMap<String, CatalogEntry>,
+    /// Lower-cased model name -> every loaded model spelling it; unique means usable for lookup.
+    folded: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CatalogError {
+    #[error("catalog is not valid JSON: {0}")]
+    Json(String),
+    #[error("catalog document is not a JSON object")]
+    NotAnObject,
+}
+
+#[derive(Debug, Clone)]
+pub struct IntegrityLimits {
+    pub min_entries: usize,
+    pub max_shrink_ratio: Decimal,
+}
+
+impl Default for IntegrityLimits {
+    fn default() -> Self {
+        Self {
+            min_entries: 50,
+            max_shrink_ratio: Decimal::new(5, 1),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum IntegrityError {
+    #[error("catalog has {loaded} usable entries, below the minimum {min}")]
+    TooFewEntries { loaded: usize, min: usize },
+    #[error("catalog shrank from {previous} to {loaded} usable entries")]
+    ShrankTooMuch { previous: usize, loaded: usize },
+}
+
+const SKIPPED_TOP_LEVEL_KEYS: [&str; 1] = ["sample_spec"];
+const SUPPORTS_PREFIX: &str = "supports_";
+
+impl CatalogDocument {
+    /// Exact name first; then a case-insensitive match, but only when it is unambiguous.
+    pub fn entry(&self, model: &str) -> Option<&CatalogEntry> {
+        self.entries.get(model).or_else(|| {
+            match self.folded.get(&model.to_lowercase())?.as_slice() {
+                [only] => self.entries.get(only),
+                _ => None,
+            }
+        })
+    }
+
+    pub fn loaded(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn models(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
+    }
+}
+
+fn capabilities(entry: &Map<String, Value>) -> Capabilities {
+    let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_owned);
+    let count = |key: &str| entry.get(key).and_then(Value::as_u64);
+    Capabilities {
+        provider: text("litellm_provider"),
+        mode: text("mode"),
+        max_input_tokens: count("max_input_tokens"),
+        max_output_tokens: count("max_output_tokens"),
+        supports: entry
+            .iter()
+            .filter(|(_, value)| value.as_bool() == Some(true))
+            .filter_map(|(key, _)| key.strip_prefix(SUPPORTS_PREFIX))
+            .map(str::to_owned)
+            .collect(),
+    }
+}
+
+fn load_entry(value: &Value) -> Result<CatalogEntry, String> {
+    let entry = value
+        .as_object()
+        .ok_or_else(|| "entry is not a JSON object".to_owned())?;
+    let lowered = lower_entry(entry).map_err(|error| error.to_string())?;
+    Ok(CatalogEntry {
+        lowered,
+        capabilities: capabilities(entry),
+    })
+}
+
+/// Parses a whole catalog document; one bad entry is recorded in the report, never fatal.
+pub fn parse_document(bytes: &[u8]) -> Result<CatalogDocument, CatalogError> {
+    let root: Value =
+        serde_json::from_slice(bytes).map_err(|error| CatalogError::Json(error.to_string()))?;
+    let Value::Object(map) = root else {
+        return Err(CatalogError::NotAnObject);
+    };
+    let mut report = LoadReport::default();
+    let mut entries = BTreeMap::new();
+    for (name, value) in &map {
+        if SKIPPED_TOP_LEVEL_KEYS.contains(&name.as_str()) {
+            report.skipped_keys.insert(name.clone());
+            continue;
+        }
+        report.entries_total += 1;
+        match load_entry(value) {
+            Ok(entry) => {
+                for key in &entry.lowered.report.unrecognized_pricing {
+                    *report.unrecognized_pricing.entry(key.clone()).or_default() += 1;
+                }
+                entries.insert(name.clone(), entry);
+            }
+            Err(reason) => {
+                report.failed.insert(name.clone(), reason);
+            }
+        }
+    }
+    let mut folded: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for name in entries.keys() {
+        folded
+            .entry(name.to_lowercase())
+            .or_default()
+            .push(name.clone());
+    }
+    Ok(CatalogDocument {
+        content_sha256: hex::encode(Sha256::digest(bytes)),
+        report,
+        entries,
+        folded,
+    })
+}
+
+/// Rejects a catalog that is too small or lost more than `max_shrink_ratio` of the previously
+/// loaded entries; only entries that lowered successfully count.
+pub fn check_integrity(
+    doc: &CatalogDocument,
+    previous_loaded: Option<usize>,
+    limits: &IntegrityLimits,
+) -> Result<(), IntegrityError> {
+    let loaded = doc.loaded();
+    if loaded < limits.min_entries {
+        return Err(IntegrityError::TooFewEntries {
+            loaded,
+            min: limits.min_entries,
+        });
+    }
+    if let Some(previous) = previous_loaded {
+        let floor = Decimal::from(previous) * (Decimal::ONE - limits.max_shrink_ratio);
+        if Decimal::from(loaded) < floor {
+            return Err(IntegrityError::ShrankTooMuch { previous, loaded });
+        }
+    }
+    Ok(())
+}
