@@ -1987,6 +1987,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
+name = "litellm-api-http"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "http",
+ "litellm-app",
+ "serde_json",
+ "tower",
+ "tower-http",
+]
+
+[[package]]
 name = "litellm-app"
 version = "0.1.0"
 dependencies = [
@@ -2175,6 +2187,7 @@ dependencies = [
  "http",
  "ipnet",
  "jiff",
+ "litellm-api-http",
  "litellm-app",
  "litellm-domain",
  "litellm-infra-catalog",
@@ -2200,7 +2213,9 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+ "tower",
  "tracing",
+ "tracing-subscriber",
  "ulid",
  "url",
  "xtask",
@@ -3953,8 +3968,10 @@ dependencies = [
  "pin-project-lite",
  "sync_wrapper",
  "tokio",
+ "tokio-util",
  "tower-layer",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]
