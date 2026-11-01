@@ -19,6 +19,7 @@ thiserror.workspace = true
 serde.workspace = true
 tokio.workspace = true
 litellm-domain.workspace = true
+litellm-ports.workspace = true
 litellm-util.workspace = true
 
 [build-dependencies]
