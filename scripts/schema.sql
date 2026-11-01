@@ -110,6 +110,10 @@ CREATE TABLE api_keys (
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
   CHECK ((state = 'blocked') = (cardinality(block_reasons) > 0)),
   FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id),
+  -- 轮换谱系不跨租户：前任必须属于同一 team 与 org。同一归属（owner）由 Task 16 用例层保证：
+  -- 两个 owner 列均可空（二选一），MATCH SIMPLE 复合外键遇 NULL 不检查，无法在 DDL 中约束
+  UNIQUE (id, team_id, org_id),
+  FOREIGN KEY (predecessor_key_id, team_id, org_id) REFERENCES api_keys (id, team_id, org_id),
   CHECK (num_nonnulls(owner_user_id, owner_service_account_id) = 1),
   CHECK ((issued_at IS NULL) = (key_hash IS NULL) AND (key_hash IS NULL) = (key_prefix IS NULL)),
   CHECK (issued_at IS NOT NULL OR state IN ('pending_claim','expired','revoked')),
