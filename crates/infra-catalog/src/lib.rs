@@ -3,3 +3,4 @@
 //! Price catalog snapshot embedded in the binary (design §8.8).
 
 pub mod embedded;
+pub mod remote;

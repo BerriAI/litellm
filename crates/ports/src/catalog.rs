@@ -3,6 +3,8 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use crate::jobs::{JobError, LeaderLease};
+use bytes::Bytes;
 use litellm_domain::cost::catalog::CatalogDocument;
 use litellm_domain::ids::CatalogVersionId;
 
@@ -54,6 +56,9 @@ pub enum CatalogStoreError {
     Encode(String),
     #[error("catalog version {0} not found")]
     NotFound(CatalogVersionId),
+    /// The lease is no longer the job's current epoch (or could not be checked); nothing was written.
+    #[error("catalog write fenced: {0}")]
+    Fenced(JobError),
 }
 
 /// Stored catalog versions.
@@ -79,4 +84,47 @@ pub trait CatalogStore: Send + Sync {
         &self,
         kind: DocKind,
     ) -> impl Future<Output = Result<Option<CatalogVersionMeta>, CatalogStoreError>> + Send;
+
+    /// Stores `raw` (the parse of which is `doc`) as a remote version fetched from `url` and
+    /// makes it the active version of `kind`, in one transaction that starts with the lease's
+    /// fence. A version with the same digest is reused; the previously active one is
+    /// deactivated and the global config revision is bumped. A stale lease writes nothing.
+    fn insert_and_activate(
+        &self,
+        lease: &LeaderLease,
+        kind: DocKind,
+        raw: &[u8],
+        doc: &CatalogDocument,
+        url: &str,
+    ) -> impl Future<Output = Result<CatalogVersionId, CatalogStoreError>> + Send;
+}
+
+/// A catalog document as fetched from a remote source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedCatalog {
+    pub bytes: Bytes,
+    /// Where the bytes came from; recorded as the version's source URL.
+    pub url: String,
+}
+
+/// Failure to fetch a catalog document. Messages never contain the URL or response bodies.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CatalogSourceError {
+    /// Invalid source configuration (rejected at construction).
+    #[error("invalid catalog source configuration: {0}")]
+    Config(String),
+    /// Transport or policy failure; the reason carries no URL.
+    #[error("catalog fetch failed: {0}")]
+    Http(String),
+    #[error("catalog fetch returned status {0}")]
+    Status(u16),
+    #[error("catalog document exceeds the size limit")]
+    TooLarge,
+    #[error("catalog sha256 {actual} does not match the expected {expected}")]
+    ChecksumMismatch { expected: String, actual: String },
+}
+
+/// A remote origin of catalog documents.
+pub trait CatalogSource: Send + Sync {
+    fn fetch(&self) -> impl Future<Output = Result<FetchedCatalog, CatalogSourceError>> + Send;
 }

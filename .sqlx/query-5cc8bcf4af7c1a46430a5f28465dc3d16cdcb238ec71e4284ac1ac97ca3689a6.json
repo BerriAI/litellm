@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO catalog_versions (id, doc_kind, content_sha256, content_gz, entry_count, load_report, source, source_url) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (doc_kind, content_sha256) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Bytea",
+        "Int4",
+        "Jsonb",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5cc8bcf4af7c1a46430a5f28465dc3d16cdcb238ec71e4284ac1ac97ca3689a6"
+}
