@@ -3,12 +3,14 @@
 pub mod account;
 mod budget;
 mod period;
-pub mod policy;
+mod policy;
 mod scope;
 
 pub use budget::{
     AccountBalance, AlertThreshold, BudgetDecision, check_reservation, crossed_thresholds,
 };
 pub use period::{BudgetPeriod, period_id, period_start};
-pub use policy::{Budget, LimitPolicy, LimitPolicyError, RateLimits, TpmBasis};
+pub use policy::{
+    Budget, Enforce, LimitPolicy, LimitPolicyError, RATE_LIMIT_MAX, RateLimits, TpmBasis,
+};
 pub use scope::{LimitScope, ScopeKind};

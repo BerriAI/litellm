@@ -40,6 +40,10 @@ pub fn account_id(key: &AccountKey) -> [u8; 16] {
 }
 
 /// The same derivation for any `namespace|part|...` text, e.g. an idempotency key.
+///
+/// Parts are joined with `|`, so no part may contain `|` (tag names are validated to exclude it).
+/// A namespace (`ptu`, `idempotency`, ...) must stay distinct from every `ScopeKind` name, because
+/// `account_id` texts start with the scope kind and share this hash space.
 pub fn derived_id(namespace: &str, parts: &[&str]) -> [u8; 16] {
     let text = std::iter::once(namespace)
         .chain(parts.iter().copied())
@@ -50,16 +54,42 @@ pub fn derived_id(namespace: &str, parts: &[&str]) -> [u8; 16] {
 
 fn digest_id(text: &str) -> [u8; 16] {
     let hash: [u8; 32] = Sha256::digest(text.as_bytes()).into();
-    let mut id = [0u8; 16];
-    for (dst, src) in id.iter_mut().zip(hash) {
-        *dst = src;
-    }
-    // Version 8 (custom) and the RFC 4122 variant.
-    if let Some(b) = id.get_mut(6) {
-        *b = (*b & 0x0f) | 0x80;
-    }
-    if let Some(b) = id.get_mut(8) {
-        *b = (*b & 0x3f) | 0x80;
-    }
-    id
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+        ..,
+    ] = hash;
+    // Version 8 (custom) in byte 6 and the RFC 4122 variant in byte 8.
+    [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        (b6 & 0x0f) | 0x80,
+        b7,
+        (b8 & 0x3f) | 0x80,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+    ]
 }
