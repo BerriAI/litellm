@@ -28,16 +28,16 @@ use ulid::Ulid;
 
 use crate::support::bounded;
 
-struct Harness {
-    db: TestDb,
-    pool: PgPool,
-    pools: PgPools,
-    tenancy: Tenancy<PgTenancyRepo, UlidGen>,
+pub(super) struct Harness {
+    pub(super) db: TestDb,
+    pub(super) pool: PgPool,
+    pub(super) pools: PgPools,
+    pub(super) tenancy: Tenancy<PgTenancyRepo, UlidGen>,
     /// A platform admin (inserted directly: bootstrap is Task 19).
-    root: Actor,
+    pub(super) root: Actor,
 }
 
-fn session(user: UserId, grants: Vec<RoleGrant>) -> Actor {
+pub(super) fn session(user: UserId, grants: Vec<RoleGrant>) -> Actor {
     Actor {
         subject: Subject {
             caller: Caller::Session { user },
@@ -47,11 +47,11 @@ fn session(user: UserId, grants: Vec<RoleGrant>) -> Actor {
     }
 }
 
-fn at(role: Role, scope: RoleScope) -> Vec<RoleGrant> {
+pub(super) fn at(role: Role, scope: RoleScope) -> Vec<RoleGrant> {
     vec![RoleGrant { role, scope }]
 }
 
-async fn harness(case: &str) -> Harness {
+pub(super) async fn harness(case: &str) -> Harness {
     let db = TestDb::fresh(case).unwrap();
     let pool = db.pool().await.unwrap();
     let cfg = PoolsConfig {
@@ -83,14 +83,14 @@ async fn harness(case: &str) -> Harness {
 }
 
 impl Harness {
-    async fn org(&self, name: &str) -> OrgId {
+    pub(super) async fn org(&self, name: &str) -> OrgId {
         let o = NewOrg {
             name: name.to_owned(),
         };
         self.tenancy.create_org(&self.root, o).await.unwrap()
     }
 
-    async fn team(&self, org: OrgId, name: &str) -> TeamId {
+    pub(super) async fn team(&self, org: OrgId, name: &str) -> TeamId {
         let t = NewTeam {
             org,
             name: name.to_owned(),
@@ -98,7 +98,7 @@ impl Harness {
         self.tenancy.create_team(&self.root, t).await.unwrap()
     }
 
-    async fn user(&self, email: &str, platform_role: Option<Role>) -> UserId {
+    pub(super) async fn user(&self, email: &str, platform_role: Option<Role>) -> UserId {
         let u = NewUser {
             email: email.to_owned(),
             platform_role,
@@ -108,7 +108,13 @@ impl Harness {
 
     /// Makes `user` a `role` member at the team (or the organization when `team` is `None`)
     /// and returns the matching actor.
-    async fn member(&self, user: UserId, org: OrgId, team: Option<TeamId>, role: Role) -> Actor {
+    pub(super) async fn member(
+        &self,
+        user: UserId,
+        org: OrgId,
+        team: Option<TeamId>,
+        role: Role,
+    ) -> Actor {
         let m = NewMembership {
             user,
             org,
@@ -121,7 +127,7 @@ impl Harness {
         session(user, at(role, scope))
     }
 
-    async fn revision(&self, org: OrgId) -> i64 {
+    pub(super) async fn revision(&self, org: OrgId) -> i64 {
         sqlx::query_scalar!(
             "SELECT revision FROM config_revision WHERE org_id = $1",
             to_uuid(org.ulid())
@@ -131,7 +137,7 @@ impl Harness {
         .unwrap()
     }
 
-    async fn audit_rows(&self) -> i64 {
+    pub(super) async fn audit_rows(&self) -> i64 {
         sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM audit_log"#)
             .fetch_one(&self.pool)
             .await
@@ -162,7 +168,7 @@ impl Harness {
         resolve_model_group(requested, &BTreeMap::new(), org, &candidates)
     }
 
-    async fn insert_group(&self, owner: Option<OrgId>, name: &str) -> ModelGroupId {
+    pub(super) async fn insert_group(&self, owner: Option<OrgId>, name: &str) -> ModelGroupId {
         let id = ModelGroupId::new(Ulid::new());
         sqlx::query!(
             "INSERT INTO model_groups (id, owner_org, name) VALUES ($1, $2, $3)",

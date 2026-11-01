@@ -1,6 +1,6 @@
 use crate::support::bounded;
 
-mod billing;
+pub(crate) mod billing;
 mod catalog;
 mod credentials;
 mod instances;

@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (SELECT count(*) FROM projects WHERE team_id = $1 AND deleted_at IS NULL)\n                    + (SELECT count(*) FROM service_accounts WHERE team_id = $1 AND status = 'active')\n                    AS \"n!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9fc2bc2315535359398e5d05d7b0ddeff6af6b989a7481b1dfa6436ec0d5ca4c"
+}

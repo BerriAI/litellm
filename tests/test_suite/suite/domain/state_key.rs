@@ -1,6 +1,6 @@
 use litellm_domain::state::InvalidTransition;
 use litellm_domain::state::api_key::{
-    ApiKeyEvent as E, ApiKeyState as S, BlockReason as R, BlockReasons, transition,
+    ApiKeyEvent as E, ApiKeyState as S, BlockReason as R, BlockReasons, KeyCascade, transition,
 };
 use litellm_domain::state::deployment::{self, AdminEvent, AdminState};
 use litellm_domain::state::plugin::{FailureMode, PluginFault, PluginOutcome, fold};
@@ -412,5 +412,50 @@ fn plugin_faults_fold_by_failure_mode() {
             message: "no".into(),
         };
         assert_eq!(fold("pii", Ok(rej.clone()), mode), rej);
+    }
+}
+
+#[test]
+fn key_cascades_cancel_pending_claims_and_revoke_or_block_the_rest() {
+    let live = [
+        S::PendingClaim,
+        S::Active,
+        S::Rotating,
+        blocked(&[R::Admin]),
+        blocked(&[R::OwnerDisabled]),
+    ];
+    for s in &live {
+        let pending = matches!(s, S::PendingClaim);
+        let revoke = KeyCascade::Revoke.event(s);
+        assert_eq!(
+            revoke,
+            if pending { E::CancelClaim } else { E::Revoke },
+            "{s:?}"
+        );
+        assert_eq!(transition(s, &revoke), Ok(S::Revoked), "{s:?}");
+        let disable = KeyCascade::OwnerDisabled.event(s);
+        let want = if pending {
+            E::CancelClaim
+        } else {
+            E::Block(R::OwnerDisabled)
+        };
+        assert_eq!(disable, want, "{s:?}");
+    }
+    let owner_disabled = |s: &S| transition(s, &KeyCascade::OwnerDisabled.event(s));
+    assert_eq!(owner_disabled(&S::Active), Ok(blocked(&[R::OwnerDisabled])));
+    assert_eq!(
+        owner_disabled(&blocked(&[R::Admin])),
+        Ok(blocked(&[R::Admin, R::OwnerDisabled]))
+    );
+    assert_eq!(
+        owner_disabled(&blocked(&[R::OwnerDisabled])),
+        Ok(blocked(&[R::OwnerDisabled]))
+    );
+    assert_eq!(owner_disabled(&S::Rotating), Ok(S::Revoked));
+    assert_eq!(owner_disabled(&S::PendingClaim), Ok(S::Revoked));
+    // Terminal keys are never selected by a cascade; the transition table refuses them.
+    for s in [S::Expired, S::Revoked] {
+        assert!(owner_disabled(&s).is_err());
+        assert!(transition(&s, &KeyCascade::Revoke.event(&s)).is_err());
     }
 }

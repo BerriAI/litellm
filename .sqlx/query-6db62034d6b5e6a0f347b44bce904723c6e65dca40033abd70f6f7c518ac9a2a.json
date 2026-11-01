@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deployments SET deleted_at = now(), updated_at = now()\n          WHERE deleted_at IS NULL\n            AND (owner_org = $1\n                 OR model_group_id IN (SELECT id FROM model_groups WHERE owner_org = $1))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6db62034d6b5e6a0f347b44bce904723c6e65dca40033abd70f6f7c518ac9a2a"
+}

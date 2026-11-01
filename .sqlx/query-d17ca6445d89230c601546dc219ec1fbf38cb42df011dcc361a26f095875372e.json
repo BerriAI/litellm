@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO billing_operations\n           (id, request_id, attempt_index, part_index, slot, role, charge_policy, origin,\n            settlement_contract, state, settlement_basis, org_id, team_id, resource_kind,\n            resource_id, catalog_version_id, overrides_revision, upper_bound, bound_units,\n            period_anchor, event_id, event_at, lease_owner, lease_until, dispatched_at, terminal_at)\n         VALUES ($1, gen_random_uuid(), 0, 0, 0, 'primary', 'billable', 'user', 'metered', $2::text,\n                 CASE WHEN $2::text = 'settled' THEN 'authoritative' END, $3, $4, 'model_group',\n                 gen_random_uuid(), $5, 0, 0, '{}', transaction_timestamp(), gen_random_uuid(),\n                 transaction_timestamp(),\n                 CASE WHEN $2::text = 'dispatched' THEN gen_random_uuid() END,\n                 CASE WHEN $2::text = 'dispatched' THEN now() + interval '1 hour' END,\n                 CASE WHEN $2::text = 'dispatched' THEN now() END,\n                 CASE WHEN $2::text IN ('settled', 'cancelled') THEN clock_timestamp() END)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d17ca6445d89230c601546dc219ec1fbf38cb42df011dcc361a26f095875372e"
+}

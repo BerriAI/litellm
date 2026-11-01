@@ -234,6 +234,28 @@ impl ApiKeyEvent {
     }
 }
 
+/// Why a lifecycle cascade (§6.1) touches a live key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyCascade {
+    /// Team deletion with `cascade=revoke`, member removal, organization deletion.
+    Revoke,
+    /// The key's owner user is disabled.
+    OwnerDisabled,
+}
+
+impl KeyCascade {
+    /// The event this cascade applies to a key in `from`. A pending claim is cancelled (it
+    /// never authenticates and has no secret yet); any other key is revoked, or blocked with
+    /// `owner_disabled` (which [`transition`] turns into a revocation for a rotating key).
+    pub fn event(&self, from: &ApiKeyState) -> ApiKeyEvent {
+        match (self, from) {
+            (_, ApiKeyState::PendingClaim) => ApiKeyEvent::CancelClaim,
+            (KeyCascade::Revoke, _) => ApiKeyEvent::Revoke,
+            (KeyCascade::OwnerDisabled, _) => ApiKeyEvent::Block(BlockReason::OwnerDisabled),
+        }
+    }
+}
+
 pub fn transition(
     from: &ApiKeyState,
     event: &ApiKeyEvent,

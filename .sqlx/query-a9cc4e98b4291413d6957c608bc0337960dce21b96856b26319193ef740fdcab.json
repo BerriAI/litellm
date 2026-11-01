@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO api_keys (id, org_id, team_id, state, owner_user_id, owner_service_account_id,\n                               bound_role, key_hash, key_prefix, issued_at)\n         VALUES ($1, $2, $3, 'active', $4, $5, CASE WHEN $5::uuid IS NOT NULL THEN 'member' END,\n                 $6, $7, now())",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a9cc4e98b4291413d6957c608bc0337960dce21b96856b26319193ef740fdcab"
+}

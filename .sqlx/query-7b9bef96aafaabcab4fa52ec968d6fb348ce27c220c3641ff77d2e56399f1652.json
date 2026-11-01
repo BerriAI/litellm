@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE billing_operations SET state = 'cancelled', terminal_at = clock_timestamp()\n              WHERE id = ANY($1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7b9bef96aafaabcab4fa52ec968d6fb348ce27c220c3641ff77d2e56399f1652"
+}
