@@ -53,3 +53,25 @@ pub fn runtime() -> tokio::runtime::Runtime {
         .build()
         .unwrap()
 }
+
+/// Runs a PG-touching test body and fails it after 45 seconds, so a deadlock never holds the
+/// shared compile lock.
+pub async fn bounded<F: std::future::Future>(body: F) -> F::Output {
+    let limit = std::time::Duration::from_secs(45);
+    match tokio::time::timeout(limit, body).await {
+        Ok(out) => out,
+        Err(_) => panic!("test body exceeded {limit:?}"),
+    }
+}
+
+/// The embedded real price catalog with `model` removed: a valid, distinct derivative (its
+/// content digest differs from the original).
+pub fn catalog_without(model: &str) -> Vec<u8> {
+    let mut entries: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(litellm_infra_catalog::embedded::EMBEDDED_PRICE_CATALOG).unwrap();
+    assert!(
+        entries.remove(model).is_some(),
+        "{model} is not in the embedded catalog"
+    );
+    serde_json::to_vec(&entries).unwrap()
+}

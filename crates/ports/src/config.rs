@@ -1,0 +1,250 @@
+//! Configuration revision vector and change notifications (design §8.12, plan D14).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+
+use litellm_domain::credential::CredentialKind;
+use litellm_domain::ids::{CredentialId, DeploymentId, ModelGroupId, OrgId, TeamId, UserId};
+use litellm_domain::limits::LimitPolicy;
+use serde::{Deserialize, Serialize};
+
+pub use litellm_domain::scope::ConfigScope;
+
+use crate::catalog::{CatalogStoreError, CatalogVersionMeta};
+use crate::secrets::{KekState, SealedRecord};
+
+/// PostgreSQL `LISTEN`/`NOTIFY` channel carrying [`ConfigNotification`] payloads.
+pub const NOTIFY_CHANNEL: &str = "litellm_config";
+
+/// Revision of every configuration scope; `orgs` is keyed by the organization's ULID string.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionVector {
+    pub global: u64,
+    pub orgs: BTreeMap<OrgId, u64>,
+}
+
+impl RevisionVector {
+    /// The revision of `scope`, if the vector knows it.
+    pub fn get(&self, s: &ConfigScope) -> Option<u64> {
+        match s {
+            ConfigScope::Global => Some(self.global),
+            ConfigScope::Org(id) => self.orgs.get(id).copied(),
+        }
+    }
+}
+
+/// A committed configuration change: the scope that changed and its new revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigNotification {
+    pub scope: ConfigScope,
+    pub revision: u64,
+}
+
+/// A `NOTIFY` payload that is not a valid [`ConfigNotification`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NotificationError {
+    #[error("notification payload is not valid JSON: {0}")]
+    Json(String),
+    #[error("unknown notification scope `{0}`")]
+    UnknownScope(String),
+    #[error("invalid organization id in notification: {0}")]
+    InvalidOrgId(String),
+}
+
+#[derive(Deserialize)]
+struct WireIncoming {
+    scope: String,
+    org_id: Option<String>,
+    revision: u64,
+}
+
+impl ConfigNotification {
+    /// JSON payload: `{"scope":"global","revision":N}` or `{"scope":"org","org_id":"<ulid>","revision":N}`.
+    pub fn to_payload(&self) -> String {
+        match self.scope {
+            ConfigScope::Global => format!(r#"{{"scope":"global","revision":{}}}"#, self.revision),
+            ConfigScope::Org(id) => format!(
+                r#"{{"scope":"org","org_id":"{id}","revision":{}}}"#,
+                self.revision
+            ),
+        }
+    }
+
+    pub fn from_payload(s: &str) -> Result<ConfigNotification, NotificationError> {
+        let wire: WireIncoming =
+            serde_json::from_str(s).map_err(|e| NotificationError::Json(e.to_string()))?;
+        let scope = match (wire.scope.as_str(), wire.org_id) {
+            ("global", _) => ConfigScope::Global,
+            ("org", Some(raw)) => {
+                let id = raw
+                    .parse::<OrgId>()
+                    .map_err(|e| NotificationError::InvalidOrgId(format!("{raw}: {e}")))?;
+                ConfigScope::Org(id)
+            }
+            ("org", None) => {
+                return Err(NotificationError::InvalidOrgId("missing org_id".to_owned()));
+            }
+            (other, _) => return Err(NotificationError::UnknownScope(other.to_owned())),
+        };
+        Ok(ConfigNotification {
+            scope,
+            revision: wire.revision,
+        })
+    }
+}
+
+/// A stored organization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrgRow {
+    pub id: OrgId,
+    pub name: String,
+    pub limit_policy: Option<LimitPolicy>,
+    pub version: u64,
+}
+
+/// A stored, non-deleted team.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TeamRow {
+    pub id: TeamId,
+    pub org_id: OrgId,
+    pub name: String,
+    pub limit_policy: Option<LimitPolicy>,
+    pub version: u64,
+}
+
+/// A stored model group; `owner_org = None` means gateway-wide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelGroupRow {
+    pub id: ModelGroupId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub version: u64,
+}
+
+/// A stored deployment of a model group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeploymentRow {
+    pub id: DeploymentId,
+    pub model_group_id: ModelGroupId,
+    pub owner_org: Option<OrgId>,
+    pub provider: String,
+    pub endpoint: serde_json::Value,
+    pub credential_id: Option<CredentialId>,
+    pub enabled: bool,
+    pub version: u64,
+}
+
+/// A stored credential with its sealed payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialRow {
+    pub id: CredentialId,
+    pub owner_org: Option<OrgId>,
+    pub owner_user_id: Option<UserId>,
+    pub name: String,
+    pub kind: CredentialKind,
+    pub allowed_provider: Option<String>,
+    pub allowed_origins: Vec<String>,
+    pub sealed: SealedRecord,
+    pub version: u64,
+}
+
+/// Gateway-wide configuration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlobalConfig {
+    pub model_groups: Vec<ModelGroupRow>,
+    pub deployments: Vec<DeploymentRow>,
+    pub credentials: Vec<CredentialRow>,
+    pub active_catalog: Option<CatalogVersionMeta>,
+    pub kek: Option<KekState>,
+}
+
+/// Configuration of one organization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrgConfig {
+    pub org: OrgRow,
+    pub teams: Vec<TeamRow>,
+    pub model_groups: Vec<ModelGroupRow>,
+    pub deployments: Vec<DeploymentRow>,
+    pub credentials: Vec<CredentialRow>,
+}
+
+/// Every scope, read in one consistent snapshot together with its revision vector.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfigSnapshotData {
+    pub revisions: RevisionVector,
+    pub global: GlobalConfig,
+    pub orgs: BTreeMap<OrgId, OrgConfig>,
+}
+
+/// The requested scopes of one consistent snapshot; `revisions` always covers every scope.
+/// An organization mapped to `None` no longer exists (deleted).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartialSnapshotData {
+    pub revisions: RevisionVector,
+    pub global: Option<GlobalConfig>,
+    pub orgs: BTreeMap<OrgId, Option<OrgConfig>>,
+}
+
+/// What a subscription yields: a committed change, or the loss of the subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubscriptionEvent {
+    Notification(ConfigNotification),
+    /// The subscription is dead (connection lost or an unreadable payload arrived); the caller
+    /// must reload everything and subscribe again.
+    Lost,
+}
+
+/// Failure to subscribe to or read a configuration snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SnapshotError {
+    #[error("database error: {0}")]
+    Db(String),
+    /// A stored row cannot be turned into its domain type.
+    #[error("cannot decode {table} row {id}: {reason}")]
+    Decode {
+        table: &'static str,
+        id: String,
+        reason: String,
+    },
+    #[error("cannot subscribe to configuration changes: {0}")]
+    Subscribe(String),
+}
+
+impl From<CatalogStoreError> for SnapshotError {
+    fn from(e: CatalogStoreError) -> SnapshotError {
+        match e {
+            CatalogStoreError::Db(m) => SnapshotError::Db(m),
+            other => SnapshotError::Decode {
+                table: "catalog_versions",
+                id: "active".to_owned(),
+                reason: other.to_string(),
+            },
+        }
+    }
+}
+
+/// A live stream of configuration change notifications.
+pub trait ConfigSubscription: Send {
+    /// The next event; after `Lost` the subscription is dead and keeps returning `Lost`.
+    fn next(&mut self) -> impl Future<Output = SubscriptionEvent> + Send;
+}
+
+/// Consistent reads of persisted configuration plus change subscription.
+pub trait SnapshotSource: Send + Sync {
+    type Subscription: ConfigSubscription;
+
+    /// Starts listening; changes committed after this returns are delivered.
+    fn subscribe(&self) -> impl Future<Output = Result<Self::Subscription, SnapshotError>> + Send;
+
+    /// Reads every scope and the revision vector in one snapshot.
+    fn load_full(&self) -> impl Future<Output = Result<ConfigSnapshotData, SnapshotError>> + Send;
+
+    /// Reads the given scopes and the full revision vector in one snapshot.
+    fn load_scopes(
+        &self,
+        scopes: &BTreeSet<ConfigScope>,
+    ) -> impl Future<Output = Result<PartialSnapshotData, SnapshotError>> + Send;
+
+    /// Reads only the revision vector.
+    fn read_revisions(&self) -> impl Future<Output = Result<RevisionVector, SnapshotError>> + Send;
+}

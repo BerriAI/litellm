@@ -695,6 +695,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmaps"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "031043d04099746d8db04daf1fa424b2bc8bd69d92b25962dcde24da39ab64a2"
+dependencies = [
+ "typenum",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1779,6 +1788,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "im"
+version = "15.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0acd33ff0285af998aaf9b57342af478078f53492322fafc47450e09397e0e9"
+dependencies = [
+ "bitmaps",
+ "rand_core 0.6.4",
+ "rand_xoshiro",
+ "sized-chunks",
+ "typenum",
+ "version_check",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1964,6 +1987,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
+name = "litellm-app"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "futures-util",
+ "im",
+ "jiff",
+ "litellm-domain",
+ "litellm-ports",
+ "litellm-util",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "ulid",
+]
+
+[[package]]
 name = "litellm-domain"
 version = "0.1.0"
 dependencies = [
@@ -1976,6 +2017,21 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror",
  "ulid",
+ "url",
+]
+
+[[package]]
+name = "litellm-infra-catalog"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "ipnet",
+ "litellm-domain",
+ "litellm-infra-http",
+ "litellm-ports",
+ "rand 0.8.8",
+ "tokio",
  "url",
 ]
 
@@ -2024,10 +2080,15 @@ dependencies = [
  "hex",
  "jiff",
  "litellm-domain",
+ "litellm-ports",
  "litellm-util",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "sqlx",
  "thiserror",
+ "tokio",
+ "tracing",
  "ulid",
  "uuid",
 ]
@@ -2089,9 +2150,15 @@ dependencies = [
 name = "litellm-ports"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "jiff",
  "litellm-domain",
  "litellm-util",
+ "serde",
+ "serde_json",
  "thiserror",
+ "tokio",
+ "ulid",
 ]
 
 [[package]]
@@ -2108,7 +2175,9 @@ dependencies = [
  "http",
  "ipnet",
  "jiff",
+ "litellm-app",
  "litellm-domain",
+ "litellm-infra-catalog",
  "litellm-infra-cloud-auth",
  "litellm-infra-http",
  "litellm-infra-postgres",
@@ -2691,6 +2760,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "rand_xoshiro"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f97cdb2a36ed4183de61b2f824cc45c9f1037f28afe0a322e9fff4c108b5aaa"
+dependencies = [
+ "rand_core 0.6.4",
 ]
 
 [[package]]
@@ -3306,6 +3384,16 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "sized-chunks"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16d69225bde7a69b235da73377861095455d298f2b970996eec25ddbb42b3d1e"
+dependencies = [
+ "bitmaps",
+ "typenum",
+]
 
 [[package]]
 name = "slab"
@@ -4573,9 +4661,15 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "ipnet",
+ "litellm-domain",
+ "litellm-infra-catalog",
+ "litellm-infra-http",
+ "litellm-ports",
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
+ "tokio",
  "ulid",
  "url",
 ]

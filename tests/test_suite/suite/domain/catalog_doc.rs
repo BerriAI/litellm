@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 
 use litellm_domain::cost::catalog::{
     CatalogDocument, CatalogError, IntegrityError, IntegrityLimits, MAX_CATALOG_BYTES,
-    check_integrity, parse_document,
+    check_integrity, content_sha256, parse_document,
 };
 use litellm_util::compress::{CompressError, gunzip_limited, gzip};
 use rust_decimal::Decimal;
@@ -298,4 +298,12 @@ fn malformed_token_limits_are_reported_not_silently_dropped() {
     );
     assert_eq!(doc.report.malformed_capabilities.len(), 1);
     assert!(real_doc().report.malformed_capabilities.is_empty());
+}
+
+#[test]
+fn content_sha256_is_the_digest_parse_document_records() {
+    let bytes = real_bytes();
+    assert_eq!(content_sha256(bytes), hex::encode(Sha256::digest(bytes)));
+    assert_eq!(content_sha256(bytes), real_doc().content_sha256);
+    assert_ne!(content_sha256(b"{}"), content_sha256(bytes));
 }

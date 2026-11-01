@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/util", "crates/domain", "crates/infra-postgres", "crates/infra-http", "crates/infra-cloud-auth", "crates/ports", "crates/infra-secrets", "crates/infra-telemetry", "crates/infra-tokenizer", "crates/infra-redis", "xtask", "tests/test_suite"]
+members = ["crates/util", "crates/domain", "crates/ports", "crates/infra-postgres", "crates/infra-catalog", "crates/app", "crates/infra-http", "crates/infra-cloud-auth", "crates/infra-secrets", "crates/infra-telemetry", "crates/infra-tokenizer", "crates/infra-redis", "xtask", "tests/test_suite"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,11 +12,13 @@ publish = false
 [workspace.dependencies]
 litellm-util = { path = "crates/util" }
 litellm-domain = { path = "crates/domain" }
+litellm-ports = { path = "crates/ports" }
 litellm-infra-postgres = { path = "crates/infra-postgres" }
+litellm-infra-catalog = { path = "crates/infra-catalog" }
+litellm-app = { path = "crates/app" }
 litellm-infra-http = { path = "crates/infra-http" }
 litellm-infra-telemetry = { path = "crates/infra-telemetry" }
 litellm-infra-cloud-auth = { path = "crates/infra-cloud-auth" }
-litellm-ports = { path = "crates/ports" }
 litellm-infra-secrets = { path = "crates/infra-secrets" }
 litellm-infra-tokenizer = { path = "crates/infra-tokenizer" }
 litellm-infra-redis = { path = "crates/infra-redis" }
@@ -37,6 +39,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 aws-smithy-eventstream = "=0.61.4"
 aws-smithy-types = "1.6.1"
+tracing = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "signal", "sync", "process"] }
 url = { version = "2.5.8", features = ["serde"] }
 sha2 = "0.10"
@@ -49,11 +52,12 @@ serial_test = "3"
 toml = "0.8"
 rstest = "0.26.1"
 proptest = "1.7.0"
+arc-swap = "1"
+im = "15.1"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots", "http2"] }
 http = "1.4"
 ipnet = "2.11"
 moka = { version = "0.12", features = ["sync"] }
-tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "registry", "env-filter"] }
 aws-config = { version = "1.9.0", features = ["behavior-version-latest"] }
 aws-sigv4 = { version = "1.5.1", features = ["http1"] }
@@ -63,6 +67,7 @@ azure_core = { version = "1.0.0", features = ["tokio"] }
 azure_identity = { version = "1.0.0", features = ["tokio"] }
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1"] }
 tiktoken-rs = "0.12.0"
+rand = "0.8"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
