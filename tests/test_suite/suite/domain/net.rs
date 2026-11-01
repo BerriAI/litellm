@@ -35,6 +35,13 @@ fn internal_ranges_are_classified() {
         "::10.0.0.1",
         "64:ff9b::a9fe:a9fe",
         "64:ff9b::7f00:1",
+        "2002:7f00:1::1",
+        "2002:a9fe:a9fe::1",
+        "64:ff9b:1::1",
+        "2001::1",
+        "fec0::1",
+        "100::1",
+        "2001:db8::1",
     ] {
         assert!(is_internal_ip(ip(s)), "{s} must be internal");
     }
@@ -54,6 +61,8 @@ fn public_addresses_pass() {
         "::ffff:8.8.8.8",
         "64:ff9b::808:808",
         "2606:4700::1111",
+        "2606:4700:4700::1111",
+        "2002:808:808::1",
     ] {
         assert!(!is_internal_ip(ip(s)), "{s} must be public");
     }

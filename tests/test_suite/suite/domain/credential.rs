@@ -189,7 +189,7 @@ fn secret_ref_error_variants_identify_the_cause() {
     );
     assert_eq!(
         SecretRef::from_str("secret://ftp/x"),
-        Err(SecretRefError::Backend("ftp".into()))
+        Err(SecretRefError::Backend("<redacted>".into()))
     );
     assert_eq!(
         SecretRef::from_str("secret://"),
@@ -729,7 +729,6 @@ fn org_scope_rejects_internal_ip_literals_in_every_url_field() {
         for url in [
             "https://8.8.8.8/t",
             "https://8.8.8.8:8443/t",
-            "https://localhost/t",
             "https://idp.example/t",
         ] {
             let p = parse(kind, &url_payload(template, url)).unwrap();
@@ -741,9 +740,10 @@ fn org_scope_rejects_internal_ip_literals_in_every_url_field() {
 }
 
 #[test]
-fn unknown_backend_name_is_not_echoed_unless_plausible() {
+fn unknown_backend_name_is_never_echoed() {
     for text in [
         "secret://sk-live-abc",
+        "secret://sk-live-abc/x",
         "secret://SK_LIVE_ABC/x",
         "secret://averyveryverylongbackendname/x",
         "secret://",
@@ -763,4 +763,43 @@ fn unknown_backend_name_is_not_echoed_unless_plausible() {
 #[test]
 fn aws_sm_rejects_fragment_inside_version_stage() {
     assert!(SecretRef::from_str("secret://aws-sm/id?version_stage=a#b").is_err());
+}
+
+#[test]
+fn org_scope_rejects_localhost_names_only() {
+    for (kind, field, template) in URL_CASES {
+        for url in [
+            "https://localhost/t",
+            "https://LOCALHOST/t",
+            "https://localhost./t",
+            "https://api.localhost/t",
+            "https://a.b.Localhost.:8443/t",
+        ] {
+            let p = parse(kind, &url_payload(template, url)).unwrap();
+            assert_eq!(
+                validate_scope(&p, &org(), None),
+                Err(CredentialError::InternalAddress { field }),
+                "{url}"
+            );
+            assert_eq!(
+                validate_scope(&p, &ConfigScope::Global, None),
+                Ok(()),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://notlocalhost/t",
+            "https://localhost.example/t",
+            "https://idp.example/t",
+        ] {
+            let p = parse(kind, &url_payload(template, url)).unwrap();
+            assert_eq!(validate_scope(&p, &org(), None), Ok(()), "{url}");
+        }
+    }
+}
+
+#[test]
+fn known_backend_with_bad_path_still_names_the_backend() {
+    let err = SecretRef::from_str("secret://vault/kv/path").unwrap_err();
+    assert!(err.to_string().contains("vault"), "{err}");
 }
