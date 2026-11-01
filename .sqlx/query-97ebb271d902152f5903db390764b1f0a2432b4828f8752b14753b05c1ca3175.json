@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, content_sha256, entry_count, source, source_url FROM catalog_versions WHERE doc_kind = $1 AND is_active",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "content_sha256",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "entry_count",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 3,
+        "name": "source",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "source_url",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "97ebb271d902152f5903db390764b1f0a2432b4828f8752b14753b05c1ca3175"
+}

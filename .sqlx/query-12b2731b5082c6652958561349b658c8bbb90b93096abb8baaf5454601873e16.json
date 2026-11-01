@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE catalog_versions SET content_sha256 = repeat('0', 64) WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "12b2731b5082c6652958561349b658c8bbb90b93096abb8baaf5454601873e16"
+}
