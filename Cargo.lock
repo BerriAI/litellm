@@ -2015,7 +2015,15 @@ dependencies = [
 name = "litellm-infra-catalog"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "http",
+ "ipnet",
  "litellm-domain",
+ "litellm-infra-http",
+ "litellm-ports",
+ "rand 0.8.8",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -2115,6 +2123,7 @@ dependencies = [
 name = "litellm-ports"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "jiff",
  "litellm-domain",
  "litellm-util",

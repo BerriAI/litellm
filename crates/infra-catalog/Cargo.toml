@@ -11,3 +11,11 @@ workspace = true
 
 [dependencies]
 litellm-domain.workspace = true
+litellm-ports.workspace = true
+litellm-infra-http.workspace = true
+url.workspace = true
+ipnet.workspace = true
+bytes.workspace = true
+http.workspace = true
+tokio.workspace = true
+rand.workspace = true

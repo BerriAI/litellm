@@ -10,11 +10,13 @@ use litellm_ports::catalog::{
     CatalogOrigin, CatalogStore, CatalogStoreError, CatalogVersionMeta, DocKind, UpsertOutcome,
 };
 use litellm_ports::config::ConfigScope;
+use litellm_ports::jobs::LeaderLease;
 use litellm_util::compress::{gunzip_limited, gzip};
 use sqlx::{PgConnection, PgPool};
 use ulid::Ulid;
 
-use crate::ids::{from_uuid, to_uuid};
+use crate::ids::{from_uuid, to_uuid, ts_to_micros};
+use crate::jobs::fence;
 use crate::pools::PgPools;
 use crate::revision::bump;
 
@@ -64,45 +66,10 @@ impl CatalogStore for PgCatalogStore {
         raw: &[u8],
         doc: &CatalogDocument,
     ) -> Result<UpsertOutcome, CatalogStoreError> {
-        if content_sha256(raw) != doc.content_sha256 {
-            return Err(CatalogStoreError::Mismatch);
-        }
-        let content_gz = gzip(raw)
-            .map_err(|e| CatalogStoreError::Encode(format!("cannot compress catalog: {e}")))?;
-        let entry_count = i32::try_from(doc.loaded())
-            .map_err(|_| CatalogStoreError::Encode("entry count exceeds i32".to_owned()))?;
-        let load_report = serde_json::to_value(&doc.report)
-            .map_err(|e| CatalogStoreError::Encode(format!("cannot encode load report: {e}")))?;
+        let encoded = EncodedVersion::new(raw, doc)?;
         let mut tx = self.pool.begin().await.map_err(db)?;
-        // Serializes concurrent first activations: a second transaction waits here and then
-        // sees the first one's active row instead of hitting `catalog_versions_one_active`.
-        sqlx::query_scalar!("SELECT revision FROM config_revision WHERE org_id IS NULL FOR UPDATE")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db)?;
-        sqlx::query!(
-            "INSERT INTO catalog_versions \
-             (id, doc_kind, content_sha256, content_gz, entry_count, load_report, source) \
-             VALUES ($1, $2, $3, $4, $5, $6, 'embedded') \
-             ON CONFLICT (doc_kind, content_sha256) DO NOTHING",
-            to_uuid(Ulid::new()),
-            kind_name(kind),
-            doc.content_sha256,
-            content_gz,
-            entry_count,
-            load_report
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
-        let id = sqlx::query_scalar!(
-            "SELECT id FROM catalog_versions WHERE doc_kind = $1 AND content_sha256 = $2",
-            kind_name(kind),
-            doc.content_sha256
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db)?;
+        lock_global_revision(&mut tx).await?;
+        let id = insert_version(&mut tx, kind, &encoded, doc, None).await?;
         let has_active = sqlx::query_scalar!(
             "SELECT EXISTS (SELECT 1 FROM catalog_versions \
              WHERE doc_kind = $1 AND is_active) AS \"present!\"",
@@ -134,6 +101,128 @@ impl CatalogStore for PgCatalogStore {
         let mut conn = self.pool.acquire().await.map_err(db)?;
         fetch_active_meta(&mut conn, kind).await
     }
+
+    async fn insert_and_activate(
+        &self,
+        lease: &LeaderLease,
+        kind: DocKind,
+        raw: &[u8],
+        doc: &CatalogDocument,
+        url: &str,
+    ) -> Result<CatalogVersionId, CatalogStoreError> {
+        let encoded = EncodedVersion::new(raw, doc)?;
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        fence(&mut tx, lease)
+            .await
+            .map_err(CatalogStoreError::Fenced)?;
+        lock_global_revision(&mut tx).await?;
+        let id = insert_version(&mut tx, kind, &encoded, doc, Some(url)).await?;
+        let active = sqlx::query_scalar!(
+            "SELECT id FROM catalog_versions WHERE doc_kind = $1 AND is_active",
+            kind_name(kind)
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        if active != Some(id) {
+            sqlx::query!(
+                "UPDATE catalog_versions SET is_active = false WHERE doc_kind = $1 AND is_active",
+                kind_name(kind)
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+            sqlx::query!(
+                "UPDATE catalog_versions SET is_active = true, \
+                 activated_at = timestamptz 'epoch' + $2::bigint * interval '1 microsecond' \
+                 WHERE id = $1",
+                id,
+                ts_to_micros(jiff::Timestamp::now())
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+            bump(&mut tx, &ConfigScope::Global)
+                .await
+                .map_err(|e| CatalogStoreError::Db(e.to_string()))?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(CatalogVersionId::new(from_uuid(id)))
+    }
+}
+
+/// A catalog document prepared for storage.
+struct EncodedVersion {
+    content_gz: Vec<u8>,
+    entry_count: i32,
+    load_report: serde_json::Value,
+}
+
+impl EncodedVersion {
+    /// Checks that `raw` is the document `doc` was parsed from, then compresses and encodes it.
+    fn new(raw: &[u8], doc: &CatalogDocument) -> Result<Self, CatalogStoreError> {
+        if content_sha256(raw) != doc.content_sha256 {
+            return Err(CatalogStoreError::Mismatch);
+        }
+        let content_gz = gzip(raw)
+            .map_err(|e| CatalogStoreError::Encode(format!("cannot compress catalog: {e}")))?;
+        let entry_count = i32::try_from(doc.loaded())
+            .map_err(|_| CatalogStoreError::Encode("entry count exceeds i32".to_owned()))?;
+        let load_report = serde_json::to_value(&doc.report)
+            .map_err(|e| CatalogStoreError::Encode(format!("cannot encode load report: {e}")))?;
+        Ok(Self {
+            content_gz,
+            entry_count,
+            load_report,
+        })
+    }
+}
+
+/// Serializes concurrent activations: a second transaction waits here and then sees the first
+/// one's active row instead of hitting `catalog_versions_one_active`.
+async fn lock_global_revision(conn: &mut PgConnection) -> Result<(), CatalogStoreError> {
+    sqlx::query_scalar!("SELECT revision FROM config_revision WHERE org_id IS NULL FOR UPDATE")
+        .fetch_one(conn)
+        .await
+        .map_err(db)?;
+    Ok(())
+}
+
+/// Inserts the version keyed by its digest (an existing row is kept as is) and returns its id.
+/// `url` is the remote source; `None` stores an embedded version.
+async fn insert_version(
+    conn: &mut PgConnection,
+    kind: DocKind,
+    encoded: &EncodedVersion,
+    doc: &CatalogDocument,
+    url: Option<&str>,
+) -> Result<uuid::Uuid, CatalogStoreError> {
+    let source = if url.is_some() { "remote" } else { "embedded" };
+    sqlx::query!(
+        "INSERT INTO catalog_versions \
+         (id, doc_kind, content_sha256, content_gz, entry_count, load_report, source, source_url) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+         ON CONFLICT (doc_kind, content_sha256) DO NOTHING",
+        to_uuid(Ulid::new()),
+        kind_name(kind),
+        doc.content_sha256,
+        encoded.content_gz,
+        encoded.entry_count,
+        encoded.load_report,
+        source,
+        url
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
+    sqlx::query_scalar!(
+        "SELECT id FROM catalog_versions WHERE doc_kind = $1 AND content_sha256 = $2",
+        kind_name(kind),
+        doc.content_sha256
+    )
+    .fetch_one(conn)
+    .await
+    .map_err(db)
 }
 
 /// The active version of `kind` on `conn`; shared by [`CatalogStore::active`] and the snapshot
