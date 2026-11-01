@@ -1,5 +1,6 @@
 mod authz;
 mod billing;
+mod catalog_doc;
 mod cost_apply;
 mod cost_lower;
 mod cost_rate;

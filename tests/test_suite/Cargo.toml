@@ -39,6 +39,8 @@ rust_decimal.workspace = true
 jiff.workspace = true
 aws-smithy-eventstream.workspace = true
 aws-smithy-types.workspace = true
+sha2.workspace = true
+hex.workspace = true
 
 [lints]
 workspace = true

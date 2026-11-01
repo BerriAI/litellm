@@ -31,6 +31,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net",
 url = { version = "2.5.8", features = ["serde"] }
 sha2 = "0.10"
 hex = "0.4"
+flate2 = "1"
 redis = { version = "1.8", features = ["tokio-comp", "cluster-async", "connection-manager", "script"] }
 serial_test = "3"
 toml = "0.8"
