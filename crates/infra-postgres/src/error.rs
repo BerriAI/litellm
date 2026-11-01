@@ -7,3 +7,20 @@ pub enum DbError {
     #[error("timestamp {0} microseconds since epoch is out of range")]
     TimestampOutOfRange(i64),
 }
+
+/// Failure to build the connection pools or to probe durable commits.
+#[derive(Debug, thiserror::Error)]
+pub enum PoolError {
+    /// A pool could not establish its initial connection.
+    #[error("failed to connect: {0}")]
+    Connect(#[source] sqlx::Error),
+    /// A connection could not be acquired from a pool.
+    #[error("failed to acquire a connection: {0}")]
+    Acquire(#[source] sqlx::Error),
+    /// The durable-commit probe did not finish in time.
+    #[error("durable commit probe timed out")]
+    ProbeTimeout,
+    /// A query failed.
+    #[error("database error: {0}")]
+    Db(#[source] sqlx::Error),
+}
