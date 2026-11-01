@@ -50,19 +50,19 @@ const RFC3720_CRC: &str = "3808858755";
 // ---- loopback server answering with documented response shapes ----
 
 #[derive(Clone)]
-struct Recorded {
-    method: String,
-    path_and_query: String,
-    headers: HeaderMap,
-    body: Bytes,
+pub(super) struct Recorded {
+    pub(super) method: String,
+    pub(super) path_and_query: String,
+    pub(super) headers: HeaderMap,
+    pub(super) body: Bytes,
 }
 
-struct Canned {
+pub(super) struct Canned {
     status: u16,
     body: String,
 }
 
-fn canned(status: u16, body: &str) -> Canned {
+pub(super) fn canned(status: u16, body: &str) -> Canned {
     Canned {
         status,
         body: body.to_owned(),
@@ -76,7 +76,7 @@ struct Shared {
     responder: Responder,
 }
 
-struct Server {
+pub(super) struct Server {
     port: u16,
     shared: Arc<Shared>,
     task: tokio::task::JoinHandle<()>,
@@ -115,7 +115,9 @@ async fn handle(State(shared): State<Arc<Shared>>, req: Request) -> Response {
 }
 
 impl Server {
-    async fn start(responder: impl Fn(&Recorded) -> Canned + Send + Sync + 'static) -> Self {
+    pub(super) async fn start(
+        responder: impl Fn(&Recorded) -> Canned + Send + Sync + 'static,
+    ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let shared = Arc::new(Shared {
@@ -133,11 +135,11 @@ impl Server {
         Self { port, shared, task }
     }
 
-    fn url(&self) -> Url {
+    pub(super) fn url(&self) -> Url {
         Url::parse(&format!("http://127.0.0.1:{}/", self.port)).unwrap()
     }
 
-    fn hits(&self) -> Vec<Recorded> {
+    pub(super) fn hits(&self) -> Vec<Recorded> {
         self.shared
             .hits
             .lock()
@@ -145,18 +147,18 @@ impl Server {
             .clone()
     }
 
-    fn only_hit(&self) -> Recorded {
+    pub(super) fn only_hit(&self) -> Recorded {
         let hits = self.hits();
         assert_eq!(hits.len(), 1);
         hits[0].clone()
     }
 }
 
-fn loopback_policy() -> UrlPolicy {
+pub(super) fn loopback_policy() -> UrlPolicy {
     UrlPolicy::with_allowed(vec!["127.0.0.0/8".parse().unwrap()])
 }
 
-fn http_clients() -> HttpClients {
+pub(super) fn http_clients() -> HttpClients {
     HttpClients::new(HttpConfig::default()).unwrap()
 }
 
@@ -164,7 +166,7 @@ fn transport() -> Transport {
     Transport::new(http_clients(), loopback_policy())
 }
 
-fn header(rec: &Recorded, name: &str) -> String {
+pub(super) fn header(rec: &Recorded, name: &str) -> String {
     rec.headers
         .get(name)
         .unwrap_or_else(|| panic!("missing header {name}"))

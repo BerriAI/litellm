@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,8 +13,11 @@ use litellm_ports::secrets::{SecretError, SecretResolver};
 use url::Url;
 
 use crate::ReadCache;
+use crate::backends::cyberark::{self, CyberArk};
+use crate::backends::vault::{self, Vault};
 use crate::backends::{
-    self, Transport, aws_kms, aws_sm, azure_kv, credentials_unavailable, gcp_kms, gcp_sm, malformed,
+    self, Transport, aws_kms, aws_sm, azure_kv, credentials_unavailable, env_credential, gcp_kms,
+    gcp_sm, malformed,
 };
 use litellm_util::secret::SecretValue;
 
@@ -42,10 +46,44 @@ pub struct AzureSecretsConfig {
     pub client_secret: Option<SecretRef>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct VaultConfig {}
-#[derive(Debug, Clone, Default)]
-pub struct CyberArkConfig {}
+/// HashiCorp Vault / OpenBao KV v2. Every credential reference must be `secret://env/<VAR>`.
+#[derive(Debug, Clone)]
+pub struct VaultConfig {
+    pub addr: Url,
+    pub namespace: Option<String>,
+    pub auth: VaultAuth,
+}
+
+#[derive(Debug, Clone)]
+pub enum VaultAuth {
+    Token {
+        token: SecretRef,
+    },
+    AppRole {
+        role_id: String,
+        secret_id: SecretRef,
+        /// Auth mount, `approle` by default in Vault.
+        mount: String,
+    },
+    /// TLS certificate login: `cert_pem_path` is the client certificate chain, `key` holds
+    /// its PEM private key.
+    Cert {
+        cert_pem_path: PathBuf,
+        key: SecretRef,
+        role: Option<String>,
+        /// Auth mount, `cert` by default in Vault.
+        mount: String,
+    },
+}
+
+/// CyberArk Conjur. `api_key` must be a `secret://env/<VAR>` reference.
+#[derive(Debug, Clone)]
+pub struct CyberArkConfig {
+    pub url: Url,
+    pub account: String,
+    pub login: String,
+    pub api_key: SecretRef,
+}
 
 #[derive(Debug, Clone)]
 pub struct SecretsConfig {
@@ -105,6 +143,8 @@ pub struct Resolver {
     aws: Option<AwsState>,
     gcp: Option<GcpState>,
     azure: Option<AzureState>,
+    vault: Option<Vault>,
+    cyberark: Option<CyberArk>,
 }
 
 impl Resolver {
@@ -132,6 +172,8 @@ impl Resolver {
             .as_ref()
             .map(|c| azure_state(c, &overrides))
             .transpose()?;
+        let vault = cfg.vault.as_ref().map(Vault::new).transpose()?;
+        let cyberark = cfg.cyberark.as_ref().map(CyberArk::new).transpose()?;
         let cache = ReadCache::new(cfg.cache_ttl, CACHE_MAX_ENTRIES);
         let transport = Transport::new(http.clone(), overrides.policy);
         Ok(Resolver {
@@ -142,6 +184,8 @@ impl Resolver {
             aws,
             gcp,
             azure,
+            vault,
+            cyberark,
         })
     }
 
@@ -208,27 +252,23 @@ impl Resolver {
                     .map_err(|_| credentials_unavailable(azure_kv::BACKEND))?;
                 azure_kv::read(t, &base, &token, name, version.as_deref()).await
             }
-            SecretRef::Env { .. } | SecretRef::Vault { .. } | SecretRef::CyberArk { .. } => {
-                Err(SecretError::BackendNotConfigured(backend_name(r)))
+            SecretRef::Vault { mount, path, field } => {
+                require(self.vault.as_ref(), vault::BACKEND)?
+                    .read(t, mount, path, field)
+                    .await
             }
+            SecretRef::CyberArk { account, kind, id } => {
+                require(self.cyberark.as_ref(), cyberark::BACKEND)?
+                    .read(t, account, kind, id)
+                    .await
+            }
+            SecretRef::Env { .. } => Err(SecretError::BackendNotConfigured(backend_name(r))),
         }
     }
 }
 
 fn require<'a, T>(state: Option<&'a T>, backend: &'static str) -> Result<&'a T, SecretError> {
     state.ok_or(SecretError::BackendNotConfigured(backend))
-}
-
-/// Bootstrap credentials come from the environment only: a cloud backend cannot depend on
-/// another remote read to obtain its own credentials.
-fn env_credential(r: &SecretRef) -> Result<SecretValue, SecretError> {
-    match r {
-        SecretRef::Env { var } => backends::env::read(var),
-        _ => Err(malformed(
-            "credentials",
-            "reference must be secret://env/<VAR>",
-        )),
-    }
 }
 
 fn aws_state(
