@@ -17,5 +17,6 @@ tokio.workspace = true
 bytes.workspace = true
 jiff.workspace = true
 ulid.workspace = true
+zeroize.workspace = true
 litellm-domain.workspace = true
 litellm-util.workspace = true

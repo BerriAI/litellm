@@ -2,6 +2,7 @@ use std::hash::{Hash, Hasher};
 
 use serde::Deserialize;
 use veil::Redact;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// A credential string whose plaintext never reaches `Debug` output.
 ///
@@ -10,6 +11,8 @@ use veil::Redact;
 /// the plaintext would leak it into logs and responses. Code that must store a credential
 /// calls `expose()` at the one place that writes it, so persisting a secret by accident is a
 /// compile error.
+///
+/// The plaintext is zeroized when the value is dropped.
 #[derive(Redact, Clone, Deserialize)]
 #[serde(transparent)]
 pub struct SecretValue(#[redact(with = "[REDACTED]")] String);
@@ -23,6 +26,14 @@ impl SecretValue {
         &self.0
     }
 }
+
+impl Drop for SecretValue {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SecretValue {}
 
 impl PartialEq for SecretValue {
     fn eq(&self, other: &Self) -> bool {

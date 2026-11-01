@@ -1,12 +1,16 @@
 #![deny(warnings)]
 #![forbid(unsafe_code)]
-//! `secret://` resolution (§8.13): backend dispatch and a read cache that keeps only successes.
+//! `secret://` resolution (§8.13): backend dispatch and a read cache that keeps only successes;
+//! the KEK ring and envelope encryption of credential records.
 
 pub mod backends;
 pub mod cache;
+mod envelope;
+mod keyring;
 mod resolver;
 
 pub use cache::ReadCache;
+pub use keyring::{KekConfig, KeyRing, SubkeyPurpose};
 pub use resolver::{
     AwsSecretsConfig, AzureSecretsConfig, BackendOverrides, CyberArkConfig, GcpSecretsConfig,
     Resolver, SecretsConfig, VaultAuth, VaultConfig,
