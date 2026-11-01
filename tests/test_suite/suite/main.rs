@@ -18,6 +18,15 @@ mod domain;
 mod infra_postgres;
 
 mod app;
+mod infra_http;
+
+mod infra_cloud_auth;
+
+mod infra_telemetry;
+
+mod infra_secrets;
+
+mod infra_tokenizer;
 
 #[path = "../support/mod.rs"]
 mod support;

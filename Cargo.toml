@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/util", "crates/domain", "crates/ports", "crates/infra-postgres", "crates/infra-catalog", "crates/app", "xtask", "tests/test_suite"]
+members = ["crates/util", "crates/domain", "crates/ports", "crates/infra-postgres", "crates/infra-catalog", "crates/app", "crates/infra-http", "crates/infra-cloud-auth", "crates/infra-secrets", "crates/infra-telemetry", "crates/infra-tokenizer", "xtask", "tests/test_suite"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,6 +16,11 @@ litellm-ports = { path = "crates/ports" }
 litellm-infra-postgres = { path = "crates/infra-postgres" }
 litellm-infra-catalog = { path = "crates/infra-catalog" }
 litellm-app = { path = "crates/app" }
+litellm-infra-http = { path = "crates/infra-http" }
+litellm-infra-telemetry = { path = "crates/infra-telemetry" }
+litellm-infra-cloud-auth = { path = "crates/infra-cloud-auth" }
+litellm-infra-secrets = { path = "crates/infra-secrets" }
+litellm-infra-tokenizer = { path = "crates/infra-tokenizer" }
 xtask = { path = "xtask" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip", "arbitrary_precision"] }
@@ -46,6 +51,19 @@ rstest = "0.26.1"
 proptest = "1.7.0"
 arc-swap = "1"
 im = "15.1"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots", "http2"] }
+http = "1.4"
+ipnet = "2.11"
+moka = { version = "0.12", features = ["sync"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "registry", "env-filter"] }
+aws-config = { version = "1.9.0", features = ["behavior-version-latest"] }
+aws-sigv4 = { version = "1.5.1", features = ["http1"] }
+aws-credential-types = "1.3.0"
+gcp_auth = "0.12.7"
+azure_core = { version = "1.0.0", features = ["tokio"] }
+azure_identity = { version = "1.0.0", features = ["tokio"] }
+axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1"] }
+tiktoken-rs = "0.12.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
