@@ -157,16 +157,19 @@ impl ReadinessWriter {
     /// Records a probe outcome observed at `at`.
     pub fn set_postgres(&self, status: PostgresHealth, at: jiff::Timestamp) {
         let previous = self.inner.state().postgres.replace((status.clone(), at));
-        let was_ok = matches!(previous, Some((PostgresHealth::Ok, _)));
-        match (&status, was_ok) {
-            (PostgresHealth::Ok, false) => tracing::info!("postgres_probe_recovered"),
-            (PostgresHealth::ProbeFailed(reason), true) => {
-                tracing::warn!(%reason, "postgres_probe_failed");
+        let class_changed = previous
+            .as_ref()
+            .is_none_or(|(old, _)| std::mem::discriminant(old) != std::mem::discriminant(&status));
+        if class_changed {
+            match &status {
+                PostgresHealth::Ok => tracing::info!("postgres_probe_ok"),
+                PostgresHealth::ProbeFailed(reason) => {
+                    tracing::warn!(%reason, "postgres_probe_failed");
+                }
+                PostgresHealth::SyncReplicationUnavailable(reason) => {
+                    tracing::warn!(%reason, "postgres_sync_replication_unavailable");
+                }
             }
-            (PostgresHealth::SyncReplicationUnavailable(reason), true) => {
-                tracing::warn!(%reason, "postgres_sync_replication_unavailable");
-            }
-            _ => {}
         }
         self.inner.changed.notify_one();
     }

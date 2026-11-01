@@ -1992,8 +1992,10 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "http",
+ "http-body",
  "litellm-app",
  "serde_json",
+ "tokio",
  "tower",
  "tower-http",
 ]
@@ -3968,10 +3970,8 @@ dependencies = [
  "pin-project-lite",
  "sync_wrapper",
  "tokio",
- "tokio-util",
  "tower-layer",
  "tower-service",
- "tracing",
 ]
 
 [[package]]
