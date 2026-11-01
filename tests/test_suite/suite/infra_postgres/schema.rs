@@ -2,6 +2,7 @@ use litellm_domain::state::api_key::{ApiKeyState, ApiKeyStatus, BlockReason, Blo
 use litellm_infra_postgres::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
 use litellm_test_suite::pg::TestDb;
+use litellm_test_suite::tenant::{FixtureIds, TenantFixture, fixture_key_hash, fixture_key_prefix};
 use sqlx::PgPool;
 use ulid::Ulid;
 
@@ -104,36 +105,58 @@ fn sqlstate(err: sqlx::Error) -> Option<String> {
         .map(|c| c.into_owned())
 }
 
+/// Inserts a key of the fixture's team in `state` with the issuance columns that state requires
+/// (D35): issued states carry hash, prefix and `issued_at`; `pending_claim` a predecessor and a
+/// claim deadline; `rotating` a grace deadline.
+async fn insert_key_in_state(
+    pool: &PgPool,
+    t: FixtureIds,
+    state: &str,
+    reasons: &[String],
+) -> Result<Ulid, sqlx::Error> {
+    let id = Ulid::new();
+    let issued = matches!(state, "active" | "rotating" | "blocked");
+    let (hash, prefix) = if issued {
+        (Some(fixture_key_hash(id)), Some(fixture_key_prefix(id)))
+    } else {
+        (None, None)
+    };
+    let predecessor = (state == "pending_claim").then(|| to_uuid(t.key));
+    sqlx::query!(
+        "INSERT INTO api_keys (id, org_id, team_id, state, block_reasons, owner_user_id, key_hash, \
+         key_prefix, issued_at, predecessor_key_id, claim_expires_at, grace_until) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9 THEN now() END, $10, \
+         CASE WHEN $10::uuid IS NOT NULL THEN now() + interval '7 days' END, \
+         CASE WHEN $4 = 'rotating' THEN now() + interval '1 day' END)",
+        to_uuid(id),
+        to_uuid(t.org),
+        to_uuid(t.team),
+        state,
+        reasons,
+        to_uuid(t.user),
+        hash,
+        prefix,
+        issued,
+        predecessor
+    )
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
 #[tokio::test]
 async fn api_key_state_columns_enforce_parts() {
     let db = TestDb::fresh("schema_api_key_state").unwrap();
     let pool = db.pool().await.unwrap();
-    let org = insert_org(&pool, "keys-org").await;
-    let team = Ulid::new();
-    sqlx::query!(
-        "INSERT INTO teams (id, org_id, name) VALUES ($1, $2, 'keys-team')",
-        to_uuid(team),
-        to_uuid(org)
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
+    let t = TenantFixture::insert_org_team_key(&pool).await.unwrap();
 
     for (state, reasons) in [
         ("blocked", Vec::<String>::new()),
         ("active", vec!["admin".to_owned()]),
     ] {
-        let err = sqlx::query!(
-            "INSERT INTO api_keys (id, org_id, team_id, state, block_reasons) VALUES ($1, $2, $3, $4, $5)",
-            to_uuid(Ulid::new()),
-            to_uuid(org),
-            to_uuid(team),
-            state,
-            &reasons
-        )
-        .execute(&pool)
-        .await
-        .unwrap_err();
+        let err = insert_key_in_state(&pool, t, state, &reasons)
+            .await
+            .unwrap_err();
         assert_eq!(
             sqlstate(err).as_deref(),
             Some("23514"),
@@ -152,19 +175,10 @@ async fn api_key_state_columns_enforce_parts() {
         ApiKeyState::Revoked,
     ] {
         let (status, reasons) = state.to_parts();
-        let id = Ulid::new();
         let names: Vec<String> = reasons.iter().map(|r| r.name().to_owned()).collect();
-        sqlx::query!(
-            "INSERT INTO api_keys (id, org_id, team_id, state, block_reasons) VALUES ($1, $2, $3, $4, $5)",
-            to_uuid(id),
-            to_uuid(org),
-            to_uuid(team),
-            status.name(),
-            &names
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        let id = insert_key_in_state(&pool, t, status.name(), &names)
+            .await
+            .unwrap();
         let row = sqlx::query!(
             r#"SELECT state AS "state!", block_reasons AS "block_reasons!" FROM api_keys WHERE id = $1"#,
             to_uuid(id)

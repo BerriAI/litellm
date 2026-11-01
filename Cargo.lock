@@ -2362,6 +2362,7 @@ dependencies = [
  "jiff",
  "litellm-domain",
  "litellm-util",
+ "rust_decimal",
  "serde",
  "serde_json",
  "thiserror",

@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
+use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::credential::{
     CredentialError, CredentialKind, credential_aad, parse_payload, validate_scope,
 };
@@ -267,6 +268,8 @@ impl<R: SeedRepo, E: Envelope> SeedImporter<R, E> {
                 owner_org: None,
                 name: g.name.clone(),
                 version: 1,
+                aliases: Vec::new(),
+                admission: GroupAdmission::default(),
             })
             .collect();
         let mut deployments = Vec::with_capacity(doc.deployments.len());
@@ -296,6 +299,10 @@ impl<R: SeedRepo, E: Envelope> SeedImporter<R, E> {
                 credential_id,
                 enabled: seed.enabled,
                 version: 1,
+                rpm: None,
+                tpm: None,
+                ptu_count: None,
+                cost_per_ptu_per_hour: None,
             });
         }
         Ok(SeedRows {

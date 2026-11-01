@@ -26,6 +26,7 @@ macro_rules! persisted_names {
     };
 }
 
+pub mod admission;
 pub mod authz;
 pub mod billing;
 pub mod cost;
