@@ -1,0 +1,175 @@
+//! `litellm-server` as a child process (plan D26, D29, D30). Every test here is in the
+//! `pg_heavy` serial group: each server holds about eight PostgreSQL connections.
+
+mod config;
+mod roles;
+mod startup;
+
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use litellm_domain::ids::InstanceId;
+use litellm_test_suite::env::TestEnv;
+use litellm_test_suite::pg::{TestDb, test_pool_sizes};
+use litellm_test_suite::redis::TestRedis;
+use litellm_test_suite::server::ServerProcess;
+use rand::RngCore;
+use serde_json::Value;
+
+/// Startup of a server against a fresh database stays well below this.
+const STARTUP: Duration = Duration::from_secs(60);
+
+const STARTUP_STEPS: [&str; 10] = [
+    "bootstrap_config",
+    "secrets_kek",
+    "postgres",
+    "redis",
+    "listen",
+    "snapshot_load",
+    "backlog_drain",
+    "scheduler",
+    "http_listen",
+    "ready",
+];
+
+/// The services and secrets one test hands to its server processes.
+struct Fixture {
+    db: TestDb,
+    redis: TestRedis,
+    /// Base64 KEK material of `k1`, passed only through the environment.
+    kek: String,
+    /// Password carried in the PostgreSQL URL; the local server does not ask for it (socket
+    /// trust), so it only serves to prove that the URL never reaches the output.
+    pg_password: String,
+}
+
+impl Fixture {
+    fn new(case: &str) -> Fixture {
+        let mut key = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut key);
+        Fixture {
+            db: TestDb::fresh(case).unwrap(),
+            redis: TestRedis::new(case).unwrap(),
+            kek: STANDARD.encode(key),
+            pg_password: format!("pw{}", ulid::Ulid::new()).to_lowercase(),
+        }
+    }
+
+    fn pg_url(&self) -> String {
+        format!("{}&password={}", self.db.url(), self.pg_password)
+    }
+
+    /// The child's whole environment: the PostgreSQL URL and the KEK, by reference.
+    fn env(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("LITELLM_PG_URL", self.pg_url()),
+            ("LITELLM_KEK_K1", self.kek.clone()),
+        ]
+    }
+
+    /// A complete configuration with test-sized pools and fast loops; `durability` is
+    /// `single_node_dev`.
+    fn config(&self) -> toml::Table {
+        let sizes = test_pool_sizes();
+        let text = format!(
+            r#"
+[server]
+shutdown_grace = "5s"
+
+[log]
+level = "info"
+
+[postgres]
+url = "secret://env/LITELLM_PG_URL"
+listen_url = "secret://env/LITELLM_PG_URL"
+durability = "single_node_dev"
+
+[postgres.pools]
+auth = {auth}
+admission = {admission}
+admin = {admin}
+jobs = {jobs}
+analytics = {analytics}
+
+[redis]
+mode = "single"
+url = "{redis_url}"
+key_prefix = "{prefix}"
+
+[[kek]]
+id = "k1"
+source = "secret://env/LITELLM_KEK_K1"
+
+[heartbeat]
+interval = "1s"
+
+[readiness]
+probe_interval = "1s"
+"#,
+            auth = sizes.auth,
+            admission = sizes.admission,
+            admin = sizes.admin,
+            jobs = sizes.jobs,
+            analytics = sizes.analytics,
+            redis_url = TestEnv::get().unwrap().redis_url,
+            prefix = self.redis.prefix(),
+        );
+        toml::from_str(&text).unwrap()
+    }
+
+    fn spawn(&self, case: &str, config: &toml::Table, args: &[&str]) -> ServerProcess {
+        let env = self.env();
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        ServerProcess::spawn(case, &toml::to_string(config).unwrap(), args, &env).unwrap()
+    }
+}
+
+/// Sets `table.path = value` (creating intermediate tables).
+fn set(config: &mut toml::Table, path: &str, value: toml::Value) {
+    let mut keys: Vec<&str> = path.split('.').collect();
+    let last = keys.pop().unwrap();
+    let mut table = config;
+    for key in keys {
+        table = table
+            .entry(key)
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .unwrap();
+    }
+    table.insert(last.to_owned(), value);
+}
+
+/// Removes `table.path`.
+fn unset(config: &mut toml::Table, path: &str) {
+    let mut keys: Vec<&str> = path.split('.').collect();
+    let last = keys.pop().unwrap();
+    let mut table = config;
+    for key in keys {
+        table = table.get_mut(key).unwrap().as_table_mut().unwrap();
+    }
+    table.remove(last).unwrap();
+}
+
+fn str_field<'a>(line: &'a Value, field: &str) -> Option<&'a str> {
+    line.get("fields")?.get(field)?.as_str()
+}
+
+fn is_step(line: &Value, step: &str) -> bool {
+    str_field(line, "startup_step") == Some(step)
+}
+
+/// The instance id the server logged with its `ready` step.
+async fn instance_id(server: &ServerProcess) -> InstanceId {
+    let line = server
+        .wait_for_log(|line| is_step(line, "ready"), STARTUP)
+        .await
+        .unwrap();
+    str_field(&line, "instance_id").unwrap().parse().unwrap()
+}
+
+/// `/health/ready` as status code and parsed body.
+async fn readiness(server: &ServerProcess) -> (u16, Value) {
+    let (status, body) = server.get("/health/ready").await.unwrap();
+    (status, serde_json::from_str(&body).unwrap())
+}

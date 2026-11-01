@@ -8,6 +8,7 @@ pub mod http_fixture;
 pub mod live;
 pub mod pg;
 pub mod redis;
+pub mod server;
 
 use std::path::{Component, Path, PathBuf};
 
@@ -55,6 +56,18 @@ pub enum SupportError {
     /// An external command failed.
     #[error("command failed: {0}")]
     Command(String),
+    /// The prebuilt `litellm-server` is older than a source it is built from (plan D29).
+    #[error(
+        "litellm-server is older than {}; run `cargo build --profile release-fast -p litellm-server`",
+        newest_source.display()
+    )]
+    StaleServerBinary {
+        /// The newest source file.
+        newest_source: PathBuf,
+    },
+    /// A wait for a child process condition ran out.
+    #[error("timed out: {0}")]
+    Timeout(String),
 }
 
 /// Workspace root (`CARGO_MANIFEST_DIR/../..`).

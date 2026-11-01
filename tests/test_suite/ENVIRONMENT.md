@@ -72,3 +72,14 @@ The shared server has the default `max_connections = 100` and other projects use
   `app::config_reload::*`, `app::scheduler::*`, `app::kek_rotation::*`,
   `app::catalog_refresh::*`, `infra_postgres::jobs::*`. All other PG tests run in parallel.
 - On `too many clients`, rerun with `RUST_TEST_THREADS=4`.
+
+## Server subprocess tests
+
+`server::*` runs the prebuilt `target/release-fast/litellm-server` as a child process (the suite
+must not depend on the server crate). Build it first with
+`cargo build --profile release-fast -p litellm-server`; `litellm_test_suite::server::binary_path()`
+fails with `StaleServerBinary` when any file under `crates/`, `Cargo.lock` or
+`scripts/schema.sql` is newer than the binary. Each child gets only the environment the test
+passes (PostgreSQL URL and KEK by `secret://env/...` reference), a `TestDb::fresh` database, the
+test's Redis key prefix and a free loopback port; it is killed and reaped when its
+`ServerProcess` is dropped, before the database (declare the `ServerProcess` after the `TestDb`).
