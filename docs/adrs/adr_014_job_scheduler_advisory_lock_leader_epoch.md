@@ -4,7 +4,7 @@ Status: Accepted
 
 ## Context
 
-设计 §14 ADR-020；设计 §8.16（后台任务与选主）、§4.1（`--role`）、§13.1。实现位置：`crates/ports/src/{jobs.rs, ops.rs}`（`JobLock`、`JobRunRepo`、`LeaderLease`、`Role`）、`crates/infra-postgres/src/jobs.rs`（`PgJobLock`、`PgJobRunRepo`、`fence`、`job_lock_key`）、`crates/app/src/jobs/{mod.rs, scheduler.rs}`（`Job`、`JobScheduler`）；Task 19 的实例心跳、心跳清理与 KEK rewrap 任务（`crates/app/src/ops/heartbeat.rs`、`crates/app/src/secrets/kek.rs`）尚未实现。计划 D21、D22、PF7（P1 计划）。
+设计 §14 ADR-020；设计 §8.16（后台任务与选主）、§4.1（`--role`）、§13.1。实现位置：`crates/ports/src/{jobs.rs, ops.rs}`（`JobLock`、`JobRunRepo`、`LeaderLease`、`Role`）、`crates/infra-postgres/src/jobs.rs`（`PgJobLock`、`PgJobRunRepo`、`fence`、`job_lock_key`）、`crates/app/src/jobs/{mod.rs, scheduler.rs}`（`Job`、`JobScheduler`）、`crates/app/src/ops/heartbeat.rs`（`HeartbeatLoop`、`HeartbeatCleanupJob`）、`crates/app/src/secrets/kek.rs`（`KekRewrapJob`）（Task 19 已落地）。计划 D21、D22、PF7（P1 计划）。
 
 许多周期任务只能由一个实例执行：分区清理、目录激活、KEK rewrap、key 生命周期等。会话级 advisory lock 在持锁连接断开时自动释放，足以做选主，但锁连接与业务事务不在同一条连接上（锁在直连会话，业务事务走 pooler），锁连接断开后旧 leader 可能仍在执行。如果不加围栏，旧 leader 与新 leader 会双写
 
@@ -22,7 +22,7 @@ Status: Accepted
 
 **分区任务移到 P2（D22）。** P1 没有分区表，分区预创建与清理随首个分区表 `spend_events` 移到 P2；分区 DDL 由 `schema.sql` 中的 PL/pgSQL 函数执行，Rust 侧以静态 `query!("SELECT litellm_ensure_partitions($1, $2, $3)")` 调用，任务事务以 `fence` 开头
 
-**心跳与 KEK rewrap（Task 19，尚未实现）。** 实例心跳每 15s（`heartbeat.interval`）写 `instance_heartbeats`；`heartbeat_cleanup`（每 60s）与 `kek_rewrap`（每 30s）为 admin 任务，其门槛与算法按 ADR 012 与 D16，此处不重复
+**心跳与 KEK rewrap（Task 19 已落地）。** `HeartbeatLoop`（每个实例都跑，不选主）每 15s（`heartbeat.interval`）`beat` 一次，上报模板里的 KEK、当前快照的 revision 与就绪 `watch` 的值，`last_seen_at` 取 DB 时钟；行被清理（`NotRegistered`）时以完整心跳模板重新 `register`（WARN `heartbeat_reregistered`），该注册与启动注册同为 KEK 守卫注册，被拒记 ERROR `heartbeat_reregister_refused` 且不注册。`heartbeat_cleanup`（每 60s）与 `kek_rewrap`（每 30s）为 admin 任务，事务以 `fence` 开头；`kek_rewrap` 与 `catalog_refresh` 的运行失败共用 `app::jobs::RunFailure`（围栏错误原样上交，其余记 ERROR `<job>_failed` 并写入 `job_runs.last_error`）。门槛与算法按 ADR 012、D16、D42，此处不重复
 
 ## Alternatives Considered
 
