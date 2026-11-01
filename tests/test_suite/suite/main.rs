@@ -19,5 +19,7 @@ mod infra_postgres;
 
 mod infra_http;
 
+mod infra_telemetry;
+
 #[path = "../support/mod.rs"]
 mod support;
