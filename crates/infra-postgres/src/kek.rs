@@ -312,15 +312,16 @@ impl WrappedDekRepo for PgWrappedDekRepo {
         tx.commit().await.map_err(dek_db)?;
         Ok(updated == 1)
     }
+}
 
-    async fn kek_ids_in_use(&self) -> Result<BTreeSet<KekId>, DekRepoError> {
-        let ids = sqlx::query_scalar!(
-            "SELECT kek_id AS \"kek_id!\" FROM credentials \
-             UNION SELECT kek_id FROM team_deks"
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(dek_db)?;
-        Ok(ids.into_iter().map(KekId).collect())
-    }
+/// Every KEK that wraps at least one stored data key.
+pub(crate) async fn kek_ids_in_use(
+    conn: &mut PgConnection,
+) -> Result<BTreeSet<KekId>, sqlx::Error> {
+    let ids = sqlx::query_scalar!(
+        "SELECT kek_id AS \"kek_id!\" FROM credentials UNION SELECT kek_id FROM team_deks"
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(ids.into_iter().map(KekId).collect())
 }

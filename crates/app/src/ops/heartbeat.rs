@@ -28,8 +28,10 @@ impl HeartbeatLoop {
     /// `heartbeat.kek_ids`, the current snapshot's revisions and the current value of `ready`.
     /// When the row is gone (cleaned up after this instance was unreachable for longer than the
     /// TTL), it registers `heartbeat` again with the fresh revisions and readiness, so the
-    /// instance rejoins the KEK rotation gate. A failed beat is logged and retried on the next
-    /// tick.
+    /// instance rejoins the KEK rotation gate. That registration is guarded like the one at
+    /// startup ([`InstanceRegistry::register`]): if the instance no longer holds the active KEK
+    /// or a KEK in use, it logs ERROR `heartbeat_reregister_refused` and stays unregistered. A
+    /// failed beat or registration is logged and retried on the next tick.
     pub async fn run<R: InstanceRegistry>(
         registry: R,
         heartbeat: InstanceHeartbeat,
@@ -62,6 +64,11 @@ impl HeartbeatLoop {
                     match registry.register(&fresh).await {
                         Ok(()) => {
                             tracing::warn!(event = "heartbeat_reregistered", %instance);
+                        }
+                        // A rotation activated a KEK this instance does not hold while its row
+                        // was gone; it must not rejoin (readiness reports `active_not_loaded`).
+                        Err(RegistryError::KekNotLoaded(error)) => {
+                            tracing::error!(event = "heartbeat_reregister_refused", %instance, %error);
                         }
                         Err(error) => {
                             tracing::warn!(event = "heartbeat_failed", %instance, %error);

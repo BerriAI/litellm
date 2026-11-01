@@ -152,7 +152,17 @@ async fn job_runs_only_on_the_leader() {
         };
         let a = start_instance(&db, Role::All, job(&runs_a)).await;
         let b = start_instance(&db, Role::Admin, job(&runs_b)).await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // Until the leader ran a few times (bounded), then stop both.
+        for _ in 0..500 {
+            if runs_a
+                .load(Ordering::SeqCst)
+                .max(runs_b.load(Ordering::SeqCst))
+                >= 3
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let (id_a, id_b) = (a.id, b.id);
         tokio::join!(a.stop(), b.stop());
 

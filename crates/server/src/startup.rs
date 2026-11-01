@@ -27,7 +27,7 @@ use litellm_app::ops::{
     HeartbeatCleanupJob, HeartbeatLoop, PostgresHealth, Readiness, ReadinessConfig,
     ReadinessHandle, ReadinessWriter, RedisHealth,
 };
-use litellm_app::secrets::kek::{KekRewrapJob, check_loaded};
+use litellm_app::secrets::kek::KekRewrapJob;
 use litellm_domain::cost::catalog::IntegrityLimits;
 use litellm_domain::ids::InstanceId;
 use litellm_domain::secret_ref::SecretField;
@@ -49,8 +49,8 @@ use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
 use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind};
 use litellm_ports::clock::Clock;
 use litellm_ports::config::{SeedRepoError, SnapshotError};
-use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, Role};
-use litellm_ports::secrets::{KekStore, SecretResolver, WrappedDekRepo};
+use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Role};
+use litellm_ports::secrets::{KekStore, SecretResolver};
 use litellm_util::secret::SecretValue;
 use tokio::net::TcpListener;
 use tokio::task::{JoinHandle, JoinSet};
@@ -447,7 +447,8 @@ async fn resolve_url(
 }
 
 /// Connects the pools, verifies the schema and durability, activates the embedded catalog when
-/// none is active, checks the loaded KEKs, registers the instance and imports the seed once.
+/// none is active, registers the instance (refused unless it holds the active and in-use KEKs)
+/// and imports the seed once.
 async fn postgres(
     cfg: &BootstrapConfig,
     secrets: &Secrets,
@@ -480,19 +481,18 @@ async fn postgres(
         .initialize(cfg.kek.first())
         .await
         .map_err(fail(POSTGRES, Exit::Dependency, "postgres_error"))?;
-    let in_use = PgWrappedDekRepo::new(&pools)
-        .kek_ids_in_use()
-        .await
-        .map_err(fail(POSTGRES, Exit::Dependency, "postgres_error"))?;
-    check_loaded(&heartbeat.kek_ids, &state, &in_use).map_err(fail(
-        POSTGRES,
-        Exit::Dependency,
-        "kek_not_loaded",
-    ))?;
+    // Registration checks the loaded KEKs against the active and in-use ones under the
+    // `kek_state` lock, atomically with the row write (D16, D42).
     PgInstanceRegistry::new(&pools)
         .register(heartbeat)
         .await
-        .map_err(fail(POSTGRES, Exit::Dependency, "postgres_error"))?;
+        .map_err(|error| {
+            let kind = match error {
+                RegistryError::KekNotLoaded(_) => "kek_not_loaded",
+                _ => "postgres_error",
+            };
+            fail(POSTGRES, Exit::Dependency, kind)(error)
+        })?;
     if let Some(text) = seed {
         SeedImporter::new(PgSeedRepo::new(&pools), &secrets.keyring)
             .import(text, &state.active, heartbeat.instance)

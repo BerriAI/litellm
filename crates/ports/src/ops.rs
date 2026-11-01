@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::RevisionVector;
 use crate::jobs::{JobError, LeaderLease};
-use crate::secrets::KekId;
+use crate::secrets::{KekId, KekReadinessError};
 
 /// The role an instance is started with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -74,6 +74,10 @@ pub enum RegistryError {
     /// `beat` found no row for the instance (it expired and was cleaned up).
     #[error("instance {0} has no heartbeat row")]
     NotRegistered(InstanceId),
+    /// `register` refused the heartbeat: the instance lacks the active KEK or a KEK still in use;
+    /// nothing was written.
+    #[error("instance refused: {0}")]
+    KekNotLoaded(KekReadinessError),
     #[error("database error: {0}")]
     Db(String),
 }
@@ -82,7 +86,14 @@ pub enum RegistryError {
 /// judged by the database clock.
 pub trait InstanceRegistry: Send + Sync {
     /// Inserts (or replaces) the heartbeat row of `hb.instance`; `last_seen_at` is the
-    /// database's `now()`, `hb.last_seen_at` is ignored.
+    /// database's `now()`, `hb.last_seen_at` is ignored. Guarded (D16, D42): in one transaction
+    /// it holds `kek_state` `FOR SHARE`, checks `hb.kek_ids` with [`check_loaded`]
+    /// against the active KEK and the KEKs in use, and writes the row only when that passes
+    /// (`KekNotLoaded` otherwise). A KEK transition, which locks the row `FOR UPDATE`, is
+    /// therefore ordered before or after the registration: an activation either sees the new
+    /// heartbeat in its gate or the registration sees the new active KEK.
+    ///
+    /// [`check_loaded`]: crate::secrets::check_loaded
     fn register(
         &self,
         hb: &InstanceHeartbeat,

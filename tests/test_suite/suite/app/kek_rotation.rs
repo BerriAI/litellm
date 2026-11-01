@@ -8,7 +8,7 @@ use litellm_app::SystemClock;
 use litellm_app::config::{ReloadConfig, Reloader};
 use litellm_app::jobs::{Job, Schedule};
 use litellm_app::ops::{HeartbeatCleanupJob, HeartbeatLoop};
-use litellm_app::secrets::kek::{KekReadinessError, KekRewrapJob, check_loaded};
+use litellm_app::secrets::kek::KekRewrapJob;
 use litellm_app::secrets::{CredentialService, CredentialServiceError, PlaintextCache};
 use litellm_domain::credential::{CredentialKind, credential_aad};
 use litellm_domain::ids::{CredentialId, InstanceId};
@@ -25,10 +25,10 @@ use litellm_infra_secrets::KeyRing;
 use litellm_ports::config::{ConfigScope, RevisionVector};
 use litellm_ports::credentials::CredentialRepoError;
 use litellm_ports::jobs::{JobError, JobLock, JobName, LeaderLease};
-use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, Role};
+use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Role};
 use litellm_ports::secrets::{
-    ActivateOutcome, DekRepoError, DekRowId, Envelope, FinishOutcome, KekId, KekState, KekStore,
-    KekStoreError, RewrapPhase, SealedRecord, WrappedDekRepo,
+    ActivateOutcome, DekRepoError, DekRowId, Envelope, FinishOutcome, KekId, KekReadinessError,
+    KekState, KekStore, KekStoreError, RewrapPhase, SealedRecord, WrappedDekRepo, check_loaded,
 };
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 use zeroize::Zeroizing;
 
-use crate::support::{backdate_heartbeat, bounded};
+use crate::support::{LogBuf, backdate_heartbeat, bounded, wait_for_lock_waiters};
 
 const REWRAP: JobName = JobName("kek_rewrap");
 const TTL: Duration = Duration::from_secs(60);
@@ -448,7 +448,6 @@ async fn rotation_waits_until_every_live_instance_has_new_kek() {
             .await;
         // `activate` and `finish` each bumped the global revision once.
         assert_eq!(e.global_revision().await, revision_before + 2);
-        assert_eq!(e.deks.kek_ids_in_use().await.unwrap(), keks(&[k2()]));
         e.lock.release(&lease).await.unwrap();
         e.close().await;
     })
@@ -695,21 +694,17 @@ async fn finish_waits_for_rows_written_under_an_old_kek() {
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn check_loaded_rules() {
-    let active_k2 = KekState {
-        active: k2(),
-        target: None,
-        phase: RewrapPhase::Idle,
-    };
+    let active_k2 = k2();
     assert_eq!(
-        check_loaded(&keks(&[k1()]), &active_k2, &keks(&[k1()])),
+        check_loaded(&active_k2, &keks(&[k1()]), &keks(&[k1()])),
         Err(KekReadinessError::ActiveNotLoaded(k2()))
     );
     assert_eq!(
-        check_loaded(&keks(&[k2()]), &active_k2, &keks(&[k1(), k2()])),
+        check_loaded(&active_k2, &keks(&[k2()]), &keks(&[k1(), k2()])),
         Err(KekReadinessError::InUseNotLoaded(keks(&[k1()])))
     );
     assert_eq!(
-        check_loaded(&keks(&[k1(), k2()]), &active_k2, &keks(&[k1(), k2()])),
+        check_loaded(&active_k2, &keks(&[k1(), k2()]), &keks(&[k1(), k2()])),
         Ok(())
     );
 }
@@ -772,6 +767,7 @@ async fn kek_transitions_are_guarded() {
 async fn heartbeat_loop_publishes_ready_from_watch() {
     bounded(async {
         let e = env("kek_heartbeat_loop").await;
+        e.store.initialize(&k1()).await.unwrap();
         let mut tx = e.pool.begin().await.unwrap();
         bump(&mut tx, &ConfigScope::Global).await.unwrap();
         bump(&mut tx, &ConfigScope::Global).await.unwrap();
@@ -811,8 +807,15 @@ async fn heartbeat_loop_publishes_ready_from_watch() {
             shutdown.clone(),
         ));
 
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let hb = e.heartbeat_row(instance).await.unwrap();
+        // The first beat replaces the registered KEKs with the template's.
+        let mut hb = e.heartbeat_row(instance).await.unwrap();
+        for _ in 0..50 {
+            if hb.kek_ids == keks(&[k1(), k2()]) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            hb = e.heartbeat_row(instance).await.unwrap();
+        }
         assert!(!hb.ready);
         assert_eq!(hb.applied_revisions, revisions);
         assert_eq!(hb.kek_ids, keks(&[k1(), k2()]));
@@ -862,6 +865,7 @@ async fn heartbeat_loop_publishes_ready_from_watch() {
 async fn heartbeat_cleanup_job_deletes_expired_heartbeats() {
     bounded(async {
         let e = env("kek_heartbeat_cleanup_job").await;
+        e.store.initialize(&k1()).await.unwrap();
         let live = e.heartbeat(&[k1()], true, Duration::ZERO).await;
         e.heartbeat(&[k1()], true, TTL + Duration::from_secs(1))
             .await;
@@ -1034,7 +1038,7 @@ async fn finish_waits_for_an_in_flight_writer_and_sees_its_row() {
 
         let store = e.store.clone();
         let finish = tokio::spawn(async move { store.finish(&lease).await });
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_for_lock_waiters(&e.pool, 1).await;
         assert!(!finish.is_finished(), "finish did not wait for the writer");
         writer.commit().await.unwrap();
         assert_eq!(finish.await.unwrap().unwrap(), FinishOutcome::DeksRemaining);
@@ -1085,6 +1089,197 @@ async fn activate_rechecks_live_instances_under_the_lock() {
             activated(&k2())
         );
         assert_eq!(e.global_revision().await, revision + 1);
+        e.lock.release(&lease).await.unwrap();
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn registration_requires_the_active_and_in_use_keks() {
+    bounded(async {
+        let e = env("kek_register_guard").await;
+        e.seed().await;
+        let refused = |error| Err(RegistryError::KekNotLoaded(error));
+
+        // Active k1 is missing.
+        let k2_only = heartbeat_template(&[k2()], true);
+        assert_eq!(
+            e.registry.register(&k2_only).await,
+            refused(KekReadinessError::ActiveNotLoaded(k1()))
+        );
+        assert!(e.heartbeat_row(k2_only.instance).await.is_none());
+
+        // k2 is active while k1 still wraps every data key.
+        e.store.request_rotation(&k2()).await.unwrap();
+        let lease = e.lease().await;
+        assert_eq!(
+            e.store.activate(&lease, &k2(), TTL).await.unwrap(),
+            activated(&k2())
+        );
+        assert_eq!(
+            e.registry.register(&k2_only).await,
+            refused(KekReadinessError::InUseNotLoaded(keks(&[k1()])))
+        );
+        assert!(e.heartbeat_row(k2_only.instance).await.is_none());
+        let both = e.heartbeat(&[k1(), k2()], true, Duration::ZERO).await;
+        assert!(e.heartbeat_row(both).await.is_some());
+        e.lock.release(&lease).await.unwrap();
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn activation_waits_for_a_registration_and_sees_its_row() {
+    bounded(async {
+        let e = env("kek_register_before_activate").await;
+        e.store.initialize(&k1()).await.unwrap();
+        e.store.request_rotation(&k2()).await.unwrap();
+        let lease = e.lease().await;
+        let late = heartbeat_template(&[k1()], true);
+
+        // An uncommitted row with the same id stalls the registration after its KEK check,
+        // while it holds `kek_state` FOR SHARE.
+        let mut blocker = e.pool.begin().await.unwrap();
+        sqlx::query!(
+            "INSERT INTO instance_heartbeats (instance_id, role, binary_version, schema_sha256, \
+             kek_ids, applied_revisions, ready, started_at, last_seen_at) \
+             VALUES ($1, 'all', 'blocker', 'blocker', '{}', '{}'::jsonb, false, now(), now())",
+            to_uuid(late.instance.ulid())
+        )
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+        let registry = e.registry.clone();
+        let hb = late.clone();
+        let registration = tokio::spawn(async move { registry.register(&hb).await });
+        wait_for_lock_waiters(&e.pool, 1).await;
+        let store = e.store.clone();
+        let activation = tokio::spawn(async move { store.activate(&lease, &k2(), TTL).await });
+        wait_for_lock_waiters(&e.pool, 2).await;
+
+        blocker.rollback().await.unwrap();
+        registration.await.unwrap().unwrap();
+        assert_eq!(
+            activation.await.unwrap().unwrap(),
+            ActivateOutcome::InstancesMissing
+        );
+        assert_eq!(e.store.state().await.unwrap(), waiting_for(&k1(), &k2()));
+        assert!(e.heartbeat_row(late.instance).await.is_some());
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn registration_after_an_activation_sees_the_new_active_kek() {
+    bounded(async {
+        let e = env("kek_register_after_activate").await;
+        e.store.initialize(&k1()).await.unwrap();
+        e.store.request_rotation(&k2()).await.unwrap();
+        let lease = e.lease().await;
+
+        // A lock on the global revision row stalls the activation at its revision bump, after
+        // it changed `kek_state` under FOR UPDATE.
+        let mut blocker = e.pool.begin().await.unwrap();
+        sqlx::query_scalar!("SELECT revision FROM config_revision WHERE org_id IS NULL FOR UPDATE")
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap();
+        let store = e.store.clone();
+        let activation = tokio::spawn(async move { store.activate(&lease, &k2(), TTL).await });
+        wait_for_lock_waiters(&e.pool, 1).await;
+        let k1_only = heartbeat_template(&[k1()], true);
+        let registry = e.registry.clone();
+        let hb = k1_only.clone();
+        let registration = tokio::spawn(async move { registry.register(&hb).await });
+        wait_for_lock_waiters(&e.pool, 2).await;
+
+        blocker.rollback().await.unwrap();
+        assert_eq!(activation.await.unwrap().unwrap(), activated(&k2()));
+        assert_eq!(
+            registration.await.unwrap(),
+            Err(RegistryError::KekNotLoaded(
+                KekReadinessError::ActiveNotLoaded(k2())
+            ))
+        );
+        assert!(e.heartbeat_row(k1_only.instance).await.is_none());
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn heartbeat_loop_does_not_rejoin_without_the_active_kek() {
+    bounded(async {
+        let logs = LogBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let e = env("kek_heartbeat_refused").await;
+        e.store.initialize(&k1()).await.unwrap();
+        e.store.request_rotation(&k2()).await.unwrap();
+        let lease = e.lease().await;
+        assert_eq!(
+            e.store.activate(&lease, &k2(), TTL).await.unwrap(),
+            activated(&k2())
+        );
+        let source = PgSnapshotSource::new(
+            &e.pools,
+            SecretValue::new(e.db.url()),
+            format!("litellm-test-heartbeat-refused-{}", Ulid::new()),
+        );
+        let (mut reloader, snapshot) = Reloader::new(
+            source,
+            PgCatalogStore::new(&e.pools),
+            SystemClock,
+            ReloadConfig::default(),
+        );
+        reloader.start().await.unwrap();
+
+        // The row of a k1-only instance expired while k2 was activated: no row, so the loop
+        // tries to register again and is refused.
+        let template = heartbeat_template(&[k1()], true);
+        let instance = template.instance;
+        let (_ready_tx, ready_rx) = watch::channel(true);
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(HeartbeatLoop::run(
+            e.registry.clone(),
+            template,
+            snapshot,
+            ready_rx,
+            Duration::from_millis(50),
+            shutdown.clone(),
+        ));
+        let mut refusals = 0;
+        for _ in 0..100 {
+            refusals = logs.text().matches("heartbeat_reregister_refused").count();
+            if refusals >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(refusals >= 2, "{}", logs.text());
+        let text = logs.text();
+        let line = text
+            .lines()
+            .find(|line| line.contains("heartbeat_reregister_refused"))
+            .unwrap();
+        assert!(line.contains("ERROR"), "{line}");
+        assert!(line.contains("active kek `k2` is not loaded"), "{line}");
+        assert!(e.heartbeat_row(instance).await.is_none());
+
+        shutdown.cancel();
+        task.await.unwrap();
+        drop(reloader);
         e.lock.release(&lease).await.unwrap();
         e.close().await;
     })

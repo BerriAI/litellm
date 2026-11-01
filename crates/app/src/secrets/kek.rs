@@ -1,57 +1,24 @@
-//! KEK rotation (design §8.13, plan D16): the gate on live instance heartbeats, the fenced
-//! batch rewrap of every wrapped data key, and the startup check of loaded KEKs.
+//! KEK rotation (design §8.13, plan D16): the gate on live instance heartbeats and the fenced
+//! batch rewrap of every wrapped data key. The check of loaded KEKs is part of instance
+//! registration ([`litellm_ports::ops::InstanceRegistry::register`]).
 //!
 //! Rewrapping changes only `wrapped_dek` and `kek_id`, never the ciphertext or the version, so
 //! a `SealedRecord` in an instance's snapshot keeps opening with the old KEK, which every
-//! instance must hold until the rotation completes (the startup check guarantees it).
+//! instance must hold until the rotation completes (guarded registration guarantees it).
 
-use std::collections::BTreeSet;
 use std::time::Duration;
 
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
-use litellm_ports::ops::{InstanceRegistry, RegistryError};
+use litellm_ports::ops::InstanceRegistry;
 use litellm_ports::secrets::{
-    ActivateOutcome, DekRepoError, Envelope, EnvelopeError, FinishOutcome, KekId, KekState,
-    KekStore, KekStoreError, RewrapPhase, WrappedDekRepo,
+    ActivateOutcome, Envelope, EnvelopeError, FinishOutcome, KekId, KekStore, RewrapPhase,
+    WrappedDekRepo,
 };
 
-use crate::jobs::{Job, Schedule};
+use crate::jobs::{Job, RunFailure, Schedule};
 
 const REWRAP_JOB: JobName = JobName("kek_rewrap");
 const REWRAP_PERIOD: Duration = Duration::from_secs(30);
-
-/// Why this instance must not start with its loaded KEKs.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum KekReadinessError {
-    #[error("active kek `{}` is not loaded", .0.0)]
-    ActiveNotLoaded(KekId),
-    #[error("keks in use are not loaded: {}", kek_list(.0))]
-    InUseNotLoaded(BTreeSet<KekId>),
-}
-
-fn kek_list(ids: &BTreeSet<KekId>) -> String {
-    ids.iter()
-        .map(|id| id.0.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Startup check: the active KEK and every KEK still wrapping a stored data key are loaded.
-pub fn check_loaded(
-    loaded: &BTreeSet<KekId>,
-    state: &KekState,
-    in_use: &BTreeSet<KekId>,
-) -> Result<(), KekReadinessError> {
-    if !loaded.contains(&state.active) {
-        return Err(KekReadinessError::ActiveNotLoaded(state.active.clone()));
-    }
-    let missing: BTreeSet<KekId> = in_use.difference(loaded).cloned().collect();
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(KekReadinessError::InUseNotLoaded(missing))
-    }
-}
 
 /// Activates a requested KEK once every live instance holds it, then rewraps every data key
 /// under it in batches of `batch` and closes the rotation (leader-elected, admin only).
@@ -67,14 +34,14 @@ pub struct KekRewrapJob<S, D, R, E> {
 }
 
 impl<S: KekStore, D: WrappedDekRepo, R: InstanceRegistry, E: Envelope> KekRewrapJob<S, D, R, E> {
-    async fn rotate(&self, lease: &LeaderLease) -> Result<(), RewrapFailure> {
+    async fn rotate(&self, lease: &LeaderLease) -> Result<(), RunFailure> {
         let mut state = self.store.state().await?;
         match state.phase {
             RewrapPhase::Idle => return Ok(()),
             RewrapPhase::WaitingForInstances => {
                 let Some(target) = state.target.clone() else {
-                    return Err(RewrapFailure::Failed(
-                        "waiting_for_instances without a target kek".to_owned(),
+                    return Err(RunFailure::failed(
+                        "waiting_for_instances without a target kek",
                     ));
                 };
                 if !self.gate_open(&target).await? {
@@ -100,7 +67,7 @@ impl<S: KekStore, D: WrappedDekRepo, R: InstanceRegistry, E: Envelope> KekRewrap
     }
 
     /// Whether every live instance holds `target`; logs the ones that do not.
-    async fn gate_open(&self, target: &KekId) -> Result<bool, RewrapFailure> {
+    async fn gate_open(&self, target: &KekId) -> Result<bool, RunFailure> {
         let missing: Vec<String> = self
             .registry
             .live_instances(self.ttl)
@@ -120,7 +87,7 @@ impl<S: KekStore, D: WrappedDekRepo, R: InstanceRegistry, E: Envelope> KekRewrap
         Ok(false)
     }
 
-    async fn rewrap_all(&self, lease: &LeaderLease, active: &KekId) -> Result<(), RewrapFailure> {
+    async fn rewrap_all(&self, lease: &LeaderLease, active: &KekId) -> Result<(), RunFailure> {
         loop {
             let batch = self.deks.next_batch(lease, active, self.batch).await?;
             if batch.is_empty() {
@@ -140,7 +107,7 @@ impl<S: KekStore, D: WrappedDekRepo, R: InstanceRegistry, E: Envelope> KekRewrap
                 let rewrapped = self
                     .envelope
                     .rewrap(&row.kek_id, &row.wrapped_dek, active)
-                    .map_err(|e| RewrapFailure::envelope(row.kek_id.clone(), e))?;
+                    .map_err(|e| rewrap_failure(&row.kek_id, e))?;
                 if !self.deks.replace(lease, row, active, &rewrapped).await? {
                     tracing::debug!(
                         event = "kek_rewrap_row_changed",
@@ -169,50 +136,13 @@ impl<S: KekStore, D: WrappedDekRepo, R: InstanceRegistry, E: Envelope> Job
     }
 
     async fn run_once(&self, lease: &LeaderLease) -> Result<(), JobError> {
-        match self.rotate(lease).await {
-            Ok(()) => Ok(()),
-            // A deposed leader gives its lease up; that is not a rewrap failure.
-            Err(RewrapFailure::Fenced(fenced)) => Err(fenced),
-            Err(RewrapFailure::Failed(reason)) => {
-                tracing::error!(event = "kek_rewrap_failed", %reason);
-                Err(JobError::Job(format!("kek_rewrap_failed: {reason}")))
-            }
-        }
+        self.rotate(lease)
+            .await
+            .map_err(|failure| failure.into_job_error("kek_rewrap_failed"))
     }
 }
 
-enum RewrapFailure {
-    Fenced(JobError),
-    Failed(String),
-}
-
-impl RewrapFailure {
-    /// An envelope failure on a row wrapped by `from`; carries only the KEK id.
-    fn envelope(from: KekId, error: EnvelopeError) -> RewrapFailure {
-        RewrapFailure::Failed(format!("rewrap from kek `{}`: {error}", from.0))
-    }
-}
-
-impl From<KekStoreError> for RewrapFailure {
-    fn from(error: KekStoreError) -> Self {
-        match error {
-            KekStoreError::Fenced(fenced @ JobError::Fenced { .. }) => Self::Fenced(fenced),
-            other => Self::Failed(other.to_string()),
-        }
-    }
-}
-
-impl From<DekRepoError> for RewrapFailure {
-    fn from(error: DekRepoError) -> Self {
-        match error {
-            DekRepoError::Fenced(fenced @ JobError::Fenced { .. }) => Self::Fenced(fenced),
-            other => Self::Failed(other.to_string()),
-        }
-    }
-}
-
-impl From<RegistryError> for RewrapFailure {
-    fn from(error: RegistryError) -> Self {
-        Self::Failed(error.to_string())
-    }
+/// An envelope failure on a row wrapped by `from`; carries only the KEK id.
+fn rewrap_failure(from: &KekId, error: EnvelopeError) -> RunFailure {
+    RunFailure::failed(format!("rewrap from kek `{}`: {error}", from.0))
 }

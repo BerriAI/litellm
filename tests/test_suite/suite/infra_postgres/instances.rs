@@ -4,11 +4,12 @@ use std::time::Duration;
 use litellm_domain::ids::{InstanceId, OrgId};
 use litellm_infra_postgres::instances::PgInstanceRegistry;
 use litellm_infra_postgres::jobs::PgJobLock;
+use litellm_infra_postgres::kek::PgKekStore;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_ports::config::RevisionVector;
 use litellm_ports::jobs::{JobError, JobLock, JobName};
 use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Role};
-use litellm_ports::secrets::KekId;
+use litellm_ports::secrets::{KekId, KekStore};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
 use sqlx::PgPool;
@@ -49,6 +50,11 @@ async fn harness(case: &str) -> Harness {
     )
     .await
     .unwrap();
+    // Registration checks the loaded KEKs against `kek_state` (active `k1`, no data keys).
+    PgKekStore::new(&pools)
+        .initialize(&KekId("k1".to_owned()))
+        .await
+        .unwrap();
     let registry = PgInstanceRegistry::new(&pools);
     Harness {
         _db: db,
@@ -208,6 +214,26 @@ async fn heartbeat_cleanup_deletes_only_expired() {
             .collect();
         assert_eq!(live, left);
         h.lock.release(&lease).await.unwrap();
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn register_requires_kek_state() {
+    bounded(async {
+        let h = harness("instances_no_kek_state").await;
+        sqlx::query!("DELETE FROM kek_state")
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        let hb = heartbeat();
+        assert!(matches!(
+            h.registry.register(&hb).await,
+            Err(RegistryError::Db(reason)) if reason.contains("kek_state is not initialized")
+        ));
+        assert!(h.registry.live_instances(TTL).await.unwrap().is_empty());
         h.close().await;
     })
     .await;

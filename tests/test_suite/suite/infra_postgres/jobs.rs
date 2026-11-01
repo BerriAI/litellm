@@ -12,6 +12,7 @@ use sqlx::PgPool;
 use ulid::Ulid;
 
 use super::bounded;
+use crate::support::wait_for_lock_waiters;
 
 const JOB: JobName = JobName("infra_jobs_test");
 
@@ -258,7 +259,7 @@ async fn epoch_bump_waits_for_in_flight_fenced_tx() {
 
         let contender = lock_b.clone();
         let election = tokio::spawn(async move { contender.try_acquire(JOB).await });
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        wait_for_lock_waiters(&h.pool, 1).await;
         assert!(!election.is_finished(), "epoch bump did not wait");
 
         tx_a.commit().await.unwrap();
