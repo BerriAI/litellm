@@ -50,6 +50,9 @@ impl PgConfigSubscription {
 }
 
 impl ConfigSubscription for PgConfigSubscription {
+    /// Cancel-safe: `PgListener::try_recv` only awaits `recv_unchecked`, which sqlx-postgres
+    /// 0.8.6 documents as cancel-safe (it leaves the read buffer untouched until a whole
+    /// message has arrived), and a notification is returned in the same poll that consumes it.
     async fn next(&mut self) -> SubscriptionEvent {
         if self.dead {
             return SubscriptionEvent::Lost;

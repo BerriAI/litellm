@@ -256,7 +256,7 @@ async fn revision_increment_and_rollback_converge() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(pg_heavy)]
 async fn listen_reconnect_resubscribes_then_full_reloads() {
     bounded(async {

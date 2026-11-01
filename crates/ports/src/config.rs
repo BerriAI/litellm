@@ -226,6 +226,9 @@ impl From<CatalogStoreError> for SnapshotError {
 /// A live stream of configuration change notifications.
 pub trait ConfigSubscription: Send {
     /// The next event; after `Lost` the subscription is dead and keeps returning `Lost`.
+    ///
+    /// Cancel-safe: callers poll it inside `select!`, so dropping the future must not lose or
+    /// corrupt an event.
     fn next(&mut self) -> impl Future<Output = SubscriptionEvent> + Send;
 }
 

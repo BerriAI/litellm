@@ -2193,7 +2193,6 @@ dependencies = [
  "jiff",
  "litellm-domain",
  "litellm-ports",
- "litellm-util",
  "moka",
  "thiserror",
  "tokio",

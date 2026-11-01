@@ -41,6 +41,8 @@ pub struct CostLine {
     pub amount: Money,
 }
 
+/// The meter collections are sets on purpose: the writer never emits a meter twice, so
+/// deduplication on read is intended and lossless.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CostBreakdown {
