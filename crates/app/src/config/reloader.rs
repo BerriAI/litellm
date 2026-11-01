@@ -18,11 +18,15 @@ use litellm_ports::config::{
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+use crate::end_users::EndUserInvalidation;
+
 use super::snapshot::{
     Invalidation, InvalidationScope, Shared, Snapshot, SnapshotHandle, StaleReason, SyncState,
 };
 
 const EVENT_CAPACITY: usize = 64;
+/// End-user invalidations a follower may fall behind by before it must clear its cache.
+const END_USER_CAPACITY: usize = 1024;
 const RETRY_INITIAL: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
@@ -82,12 +86,15 @@ pub struct Reloader<S: SnapshotSource, K: CatalogStore, C: Clock> {
     subscription: Option<S::Subscription>,
     shared: Arc<Shared>,
     events: broadcast::Sender<ReloaderEvent>,
+    /// End-user changes go to the EndUser cache, never to the snapshot (D16, R5).
+    end_users: broadcast::Sender<EndUserInvalidation>,
 }
 
 impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
     pub fn new(source: S, catalog: K, clock: C, cfg: ReloadConfig) -> (Self, SnapshotHandle) {
         let shared = Arc::new(Shared::new());
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let (end_users, _) = broadcast::channel(END_USER_CAPACITY);
         let handle = SnapshotHandle::new(Arc::clone(&shared));
         let reloader = Reloader {
             source,
@@ -97,6 +104,7 @@ impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
             subscription: None,
             shared,
             events,
+            end_users,
         };
         (reloader, handle)
     }
@@ -106,6 +114,14 @@ impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
     /// `sync_state` stay authoritative.
     pub fn events(&self) -> broadcast::Receiver<ReloaderEvent> {
         self.events.subscribe()
+    }
+
+    /// The EndUser cache's change feed (`EndUserCache::follow`): one `Evict` per end-user
+    /// notification, and `Clear` when the subscription is lost and again whenever one is
+    /// (re-)established, since end-user changes committed while no LISTEN was active were never
+    /// announced.
+    pub fn end_user_invalidations(&self) -> broadcast::Receiver<EndUserInvalidation> {
+        self.end_users.subscribe()
     }
 
     /// Startup step 1: LISTEN is in effect when this returns.
@@ -142,6 +158,10 @@ impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
     pub async fn handle(&mut self, ev: SubscriptionEvent) -> Result<ReloadOutcome, ReloadError> {
         let r = match ev {
             SubscriptionEvent::Notification(n) => self.on_notification(n).await,
+            SubscriptionEvent::EndUser(n) => {
+                self.send_end_user(EndUserInvalidation::Evict(n));
+                Ok(ReloadOutcome::Ignored)
+            }
             SubscriptionEvent::Lost => self.on_lost().await,
         };
         self.track(r)
@@ -209,6 +229,7 @@ impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
         let subscription = self.source.subscribe().await?;
         self.subscription = Some(subscription);
         tracing::info!("configuration subscription established");
+        self.send_end_user(EndUserInvalidation::Clear);
         self.emit(ReloaderEvent::Subscribed);
         Ok(())
     }
@@ -221,6 +242,7 @@ impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
         }));
         let generation = self.shared.snapshot.load().generation;
         self.invalidate(generation, InvalidationScope::All);
+        self.send_end_user(EndUserInvalidation::Clear);
         self.subscription = None;
         tracing::warn!("configuration subscription lost; reloading after re-subscribing");
         self.emit(ReloaderEvent::Lost);
@@ -371,6 +393,12 @@ impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
         self.shared
             .invalidations
             .send_modify(|current| *current = Invalidation { generation, scope });
+    }
+
+    fn send_end_user(&self, inv: EndUserInvalidation) {
+        if self.end_users.send(inv).is_err() {
+            tracing::trace!("no end-user cache follows the reloader");
+        }
     }
 
     fn emit(&self, ev: ReloaderEvent) {
