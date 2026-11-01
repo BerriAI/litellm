@@ -28,5 +28,7 @@ mod infra_secrets;
 
 mod infra_tokenizer;
 
+mod infra_redis;
+
 #[path = "../support/mod.rs"]
 mod support;

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/util", "crates/domain", "crates/ports", "crates/infra-postgres", "crates/infra-catalog", "crates/app", "crates/infra-http", "crates/infra-cloud-auth", "crates/infra-secrets", "crates/infra-telemetry", "crates/infra-tokenizer", "xtask", "tests/test_suite"]
+members = ["crates/util", "crates/domain", "crates/ports", "crates/infra-postgres", "crates/infra-catalog", "crates/app", "crates/infra-http", "crates/infra-cloud-auth", "crates/infra-secrets", "crates/infra-telemetry", "crates/infra-tokenizer", "crates/infra-redis", "xtask", "tests/test_suite"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,6 +21,7 @@ litellm-infra-telemetry = { path = "crates/infra-telemetry" }
 litellm-infra-cloud-auth = { path = "crates/infra-cloud-auth" }
 litellm-infra-secrets = { path = "crates/infra-secrets" }
 litellm-infra-tokenizer = { path = "crates/infra-tokenizer" }
+litellm-infra-redis = { path = "crates/infra-redis" }
 xtask = { path = "xtask" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip", "arbitrary_precision"] }
@@ -43,6 +44,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net",
 url = { version = "2.5.8", features = ["serde"] }
 sha2 = "0.10"
 hex = "0.4"
+base64 = "0.22"
+crc32c = "0.6.8"
 flate2 = "1"
 redis = { version = "1.8", features = ["tokio-comp", "cluster-async", "connection-manager", "script"] }
 serial_test = "3"

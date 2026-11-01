@@ -1,0 +1,33 @@
+/// Builds keys under one prefix so that related keys share a Redis Cluster hash tag (§9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeySpace {
+    prefix: String,
+}
+
+impl KeySpace {
+    /// A key space rooted at `prefix` (for example `lgw:`).
+    pub fn new(prefix: &str) -> Self {
+        Self {
+            prefix: prefix.to_owned(),
+        }
+    }
+
+    /// `{prefix}{family}:{{{scope}:{id}}}[:rest...]`; keys with equal `scope` and `id` hash to
+    /// one cluster slot whatever their `family` and `rest`.
+    pub fn scoped(&self, family: &str, scope: &str, id: &str, rest: &[&str]) -> String {
+        let mut key = format!("{}{family}:{{{scope}:{id}}}", self.prefix);
+        for part in rest {
+            key.push(':');
+            key.push_str(part);
+        }
+        key
+    }
+}
+
+/// The hash tag of `key` by the Redis rule: the text between the first `{` and the first `}`
+/// after it, provided it is not empty.
+pub fn hash_tag(key: &str) -> Option<&str> {
+    let (_, after_open) = key.split_once('{')?;
+    let (tag, _) = after_open.split_once('}')?;
+    (!tag.is_empty()).then_some(tag)
+}

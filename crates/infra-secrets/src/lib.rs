@@ -8,6 +8,6 @@ mod resolver;
 
 pub use cache::ReadCache;
 pub use resolver::{
-    AwsSecretsConfig, AzureSecretsConfig, CyberArkConfig, GcpSecretsConfig, Resolver,
-    SecretsConfig, VaultConfig,
+    AwsSecretsConfig, AzureSecretsConfig, BackendOverrides, CyberArkConfig, GcpSecretsConfig,
+    Resolver, SecretsConfig, VaultAuth, VaultConfig,
 };
