@@ -84,7 +84,8 @@ close_timeout = "30s"
 [redis]
 # "single" (one `url`) or "cluster" (seed node `urls`). URLs may carry a password: use a
 # secret reference for them. Redis being unreachable does not block startup or readiness, but
-# a URL the client cannot parse (redis:// or rediss://) is a configuration error (exit 2).
+# a URL the client cannot parse (redis://, rediss://, redis+unix:// or unix://) is a configuration
+# error (exit 2).
 mode = "single"
 url = "secret://env/LITELLM_REDIS_URL"
 # urls = ["secret://env/LITELLM_REDIS_NODE_1", "secret://env/LITELLM_REDIS_NODE_2"]

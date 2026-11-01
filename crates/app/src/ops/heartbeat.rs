@@ -2,7 +2,10 @@
 //! instance's KEKs, applied revisions and readiness, and the leader-elected cleanup of expired
 //! rows.
 
+use std::sync::Arc;
 use std::time::Duration;
+
+use litellm_domain::ids::InstanceId;
 
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
 use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError};
@@ -12,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::SnapshotHandle;
 use crate::jobs::{Job, Schedule};
+use crate::ops::readiness::ReadinessWriter;
 
 const CLEANUP_JOB: JobName = JobName("heartbeat_cleanup");
 const CLEANUP_PERIOD: Duration = Duration::from_secs(60);
@@ -30,19 +34,23 @@ impl HeartbeatLoop {
     /// TTL), it registers `heartbeat` again with the fresh revisions and readiness, so the
     /// instance rejoins the KEK rotation gate. That registration is guarded like the one at
     /// startup ([`InstanceRegistry::register`]): if the instance no longer holds the active KEK
-    /// or a KEK in use, it logs ERROR `heartbeat_reregister_refused` and stays unregistered. A
-    /// failed beat or registration is logged and retried on the next tick.
+    /// or a KEK in use, it stays unregistered and `readiness` marks the KEK check
+    /// `registration_refused` (not ready; ERROR `heartbeat_reregister_refused` when that state
+    /// begins, DEBUG on later refusals) until a later registration succeeds. A failed beat or
+    /// registration is logged and retried on the next tick.
     pub async fn run<R: InstanceRegistry>(
         registry: R,
         heartbeat: InstanceHeartbeat,
         snapshot: SnapshotHandle,
         ready: watch::Receiver<bool>,
+        readiness: Arc<ReadinessWriter>,
         interval: Duration,
         shutdown: CancellationToken,
     ) {
         let mut ticker = tokio::time::interval(interval.max(MIN_INTERVAL));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let instance = heartbeat.instance;
+        let mut refused = false;
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => return,
@@ -61,24 +69,47 @@ impl HeartbeatLoop {
                         ready: is_ready,
                         ..heartbeat.clone()
                     };
-                    match registry.register(&fresh).await {
-                        Ok(()) => {
-                            tracing::warn!(event = "heartbeat_reregistered", %instance);
-                        }
-                        // A rotation activated a KEK this instance does not hold while its row
-                        // was gone; it must not rejoin (readiness reports `active_not_loaded`).
-                        Err(RegistryError::KekNotLoaded(error)) => {
-                            tracing::error!(event = "heartbeat_reregister_refused", %instance, %error);
-                        }
-                        Err(error) => {
-                            tracing::warn!(event = "heartbeat_failed", %instance, %error);
-                        }
-                    }
+                    let outcome = registry.register(&fresh).await;
+                    refused = record_registration(outcome, instance, refused, &readiness);
                 }
                 Err(error) => {
                     tracing::warn!(event = "heartbeat_failed", %instance, %error);
                 }
             }
+        }
+    }
+}
+
+/// Logs a re-registration outcome and keeps the readiness mark in step; returns whether the
+/// instance is now refused.
+fn record_registration(
+    outcome: Result<(), RegistryError>,
+    instance: InstanceId,
+    was_refused: bool,
+    readiness: &ReadinessWriter,
+) -> bool {
+    match outcome {
+        Ok(()) => {
+            tracing::warn!(event = "heartbeat_reregistered", %instance);
+            if was_refused {
+                readiness.set_registration_refused(false);
+            }
+            false
+        }
+        // A rotation activated a KEK this instance does not hold, or a KEK it lacks still wraps
+        // data keys, while its row was gone: it must not rejoin and must not serve.
+        Err(RegistryError::KekNotLoaded(error)) => {
+            if was_refused {
+                tracing::debug!(event = "heartbeat_reregister_refused", %instance, %error);
+            } else {
+                tracing::error!(event = "heartbeat_reregister_refused", %instance, %error);
+                readiness.set_registration_refused(true);
+            }
+            true
+        }
+        Err(error) => {
+            tracing::warn!(event = "heartbeat_failed", %instance, %error);
+            was_refused
         }
     }
 }

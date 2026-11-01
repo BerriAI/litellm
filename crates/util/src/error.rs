@@ -69,7 +69,12 @@ pub fn value_free_de_message(message: &str) -> String {
             .unwrap_or_default()
     };
     if let Some(rest) = message.strip_prefix("invalid type: ") {
-        let found = rest.split_whitespace().next().unwrap_or_default();
+        // A found kind without a value is followed directly by the comma (`map, expected …`).
+        let found = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(',');
         format!("invalid type: found {found}{}", expected(rest))
     } else if let Some(rest) = message.strip_prefix("invalid value: ") {
         format!("invalid value{}", expected(rest))

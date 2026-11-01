@@ -82,6 +82,8 @@ struct State {
     shutting_down: bool,
     postgres: Option<(PostgresHealth, jiff::Timestamp)>,
     redis: RedisHealth,
+    /// The guarded re-registration of this instance was refused (D42).
+    registration_refused: bool,
 }
 
 struct Inner {
@@ -123,6 +125,7 @@ impl Readiness {
                 postgres: None,
                 // Not confirmed up until the server reports it.
                 redis: RedisHealth::Down,
+                registration_refused: false,
             }),
             changed: Notify::new(),
             ready,
@@ -174,6 +177,13 @@ impl ReadinessWriter {
         self.inner.changed.notify_one();
     }
 
+    /// Marks (or clears) a refused re-registration: the instance lacks the active KEK or a KEK
+    /// still in use, so the KEK check reports `registration_refused` and it is not ready.
+    pub fn set_registration_refused(&self, refused: bool) {
+        self.inner.state().registration_refused = refused;
+        self.inner.changed.notify_one();
+    }
+
     /// Records Redis reachability.
     pub fn set_redis(&self, health: RedisHealth) {
         self.inner.state().redis = health;
@@ -206,13 +216,14 @@ impl ReadinessHandle {
     fn evaluate(&self) -> Evaluation {
         let inner = &self.inner;
         let now = inner.clock.now();
-        let (started, shutting_down, postgres, redis) = {
+        let (started, shutting_down, postgres, redis, registration_refused) = {
             let state = inner.state();
             (
                 state.started,
                 state.shutting_down,
                 state.postgres.clone(),
                 state.redis,
+                state.registration_refused,
             )
         };
         let config = if inner.snapshot.is_admissible(now, inner.cfg.config_deadline) {
@@ -234,6 +245,8 @@ impl ReadinessHandle {
             .cloned();
         let kek = if missing_kek.is_some() {
             "active_not_loaded"
+        } else if registration_refused {
+            "registration_refused"
         } else {
             OK
         };

@@ -94,6 +94,10 @@ fn value_free_de_message_drops_quoted_input() {
             "unknown variant",
         ),
         (
+            "invalid type: map, expected a string".to_owned(),
+            "invalid type: found map, expected a string",
+        ),
+        (
             "invalid type: unit value".to_owned(),
             "invalid type: found unit",
         ),

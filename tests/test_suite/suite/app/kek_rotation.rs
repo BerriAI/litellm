@@ -5,9 +5,12 @@ use std::time::Duration;
 
 use base64::Engine;
 use litellm_app::SystemClock;
-use litellm_app::config::{ReloadConfig, Reloader};
+use litellm_app::config::{ReloadConfig, Reloader, SnapshotHandle};
 use litellm_app::jobs::{Job, Schedule};
-use litellm_app::ops::{HeartbeatCleanupJob, HeartbeatLoop};
+use litellm_app::ops::{
+    HeartbeatCleanupJob, HeartbeatLoop, Readiness, ReadinessConfig, ReadinessHandle,
+    ReadinessWriter, ReadyStatus,
+};
 use litellm_app::secrets::kek::KekRewrapJob;
 use litellm_app::secrets::{CredentialService, CredentialServiceError, PlaintextCache};
 use litellm_domain::credential::{CredentialKind, credential_aad};
@@ -803,6 +806,7 @@ async fn heartbeat_loop_publishes_ready_from_watch() {
             template,
             snapshot.clone(),
             ready_rx,
+            readiness_pair(&snapshot, &[k1(), k2()]).0,
             Duration::from_millis(100),
             shutdown.clone(),
         ));
@@ -1215,17 +1219,19 @@ async fn registration_after_an_activation_sees_the_new_active_kek() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn heartbeat_loop_does_not_rejoin_without_the_active_kek() {
+async fn heartbeat_loop_refused_reregistration_is_not_ready_until_it_succeeds() {
     bounded(async {
         let logs = LogBuf::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(logs.clone())
             .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
 
+        // k2 is active while k1 still wraps every data key.
         let e = env("kek_heartbeat_refused").await;
-        e.store.initialize(&k1()).await.unwrap();
+        e.seed().await;
         e.store.request_rotation(&k2()).await.unwrap();
         let lease = e.lease().await;
         assert_eq!(
@@ -1245,10 +1251,12 @@ async fn heartbeat_loop_does_not_rejoin_without_the_active_kek() {
         );
         reloader.start().await.unwrap();
 
-        // The row of a k1-only instance expired while k2 was activated: no row, so the loop
-        // tries to register again and is refused.
-        let template = heartbeat_template(&[k1()], true);
+        // The row of an instance holding only k2 expired: the loop registers again and is
+        // refused because k1 is still in use.
+        let template = heartbeat_template(&[k2()], true);
         let instance = template.instance;
+        let (writer, handle) = readiness_pair(&snapshot, &[k2()]);
+        writer.set_started();
         let (_ready_tx, ready_rx) = watch::channel(true);
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(HeartbeatLoop::run(
@@ -1256,26 +1264,56 @@ async fn heartbeat_loop_does_not_rejoin_without_the_active_kek() {
             template,
             snapshot,
             ready_rx,
+            Arc::clone(&writer),
             Duration::from_millis(50),
             shutdown.clone(),
         ));
-        let mut refusals = 0;
+        let refusal_lines = || {
+            logs.text()
+                .lines()
+                .filter(|line| line.contains("heartbeat_reregister_refused"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
         for _ in 0..100 {
-            refusals = logs.text().matches("heartbeat_reregister_refused").count();
-            if refusals >= 2 {
+            if refusal_lines().len() >= 3 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(refusals >= 2, "{}", logs.text());
-        let text = logs.text();
-        let line = text
-            .lines()
-            .find(|line| line.contains("heartbeat_reregister_refused"))
-            .unwrap();
-        assert!(line.contains("ERROR"), "{line}");
-        assert!(line.contains("active kek `k2` is not loaded"), "{line}");
+        let lines = refusal_lines();
+        assert!(lines.len() >= 3, "{}", logs.text());
+        // ERROR when the refusal begins, DEBUG on every later tick.
+        assert!(lines[0].contains("ERROR"), "{}", lines[0]);
+        assert!(
+            lines[0].contains("keks in use are not loaded: k1"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1..].iter().all(|line| line.contains("DEBUG")),
+            "{lines:?}"
+        );
+        let report = handle.report();
+        assert_eq!(report.checks["kek"], "registration_refused");
+        assert_eq!(report.status, ReadyStatus::NotReady);
         assert!(e.heartbeat_row(instance).await.is_none());
+
+        // Once every data key is rewrapped under k2 the registration succeeds and the mark
+        // clears.
+        e.job(500).run_once(&lease).await.unwrap();
+        assert_eq!(e.store.state().await.unwrap(), idle_at(&k2()));
+        let mut kek_check = "";
+        for _ in 0..100 {
+            kek_check = handle.report().checks["kek"];
+            if kek_check == "ok" && e.heartbeat_row(instance).await.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(kek_check, "ok", "{}", logs.text());
+        assert!(e.heartbeat_row(instance).await.is_some());
+        assert!(logs.text().contains("heartbeat_reregistered"));
 
         shutdown.cancel();
         task.await.unwrap();
@@ -1284,4 +1322,21 @@ async fn heartbeat_loop_does_not_rejoin_without_the_active_kek() {
         e.close().await;
     })
     .await;
+}
+
+/// Readiness of an instance holding `loaded`, on `snapshot`.
+fn readiness_pair(
+    snapshot: &SnapshotHandle,
+    loaded: &[KekId],
+) -> (Arc<ReadinessWriter>, ReadinessHandle) {
+    let (writer, handle) = Readiness::new(
+        ReadinessConfig {
+            config_deadline: Duration::from_secs(120),
+            probe_max_age: Duration::from_secs(15),
+            loaded_keks: keks(loaded),
+        },
+        Arc::new(SystemClock),
+        snapshot.clone(),
+    );
+    (Arc::new(writer), handle)
 }
