@@ -86,10 +86,16 @@
 ### P1 持久化、配置快照与基础设施
 
 - **目标**：`litellm-server` 按 §8.12 启动顺序启动并 ready（授权评估步骤除外，P6 插入）。
-- **覆盖**：§4.1（`--role`、`/health/live|ready`、连接池隔离、入站上限、CORS 配置项）、§5.3（ArcSwap 分片快照、pool 生命周期）、§7.3.5（`credential_kind` 枚举与结构校验）、§8.8（infra-catalog：内嵌快照 upsert、`catalog_versions` 完整内容、active 版本、刷新任务与完整性策略、`xtask catalog-sync`）、§8.9（tracing JSON 日志 + SecretRedactor 接线）、§8.12、§8.13、§8.14（UrlPolicy）、§8.16（JobScheduler、advisory lock、`leader_epoch`、实例心跳）、§9（租户、配置、目录、job_runs、instance_heartbeats 等基础表）、§12（http、cloud-auth、secrets、redis、cache-memory、catalog、tokenizer 行）、§13.1（PG 持久性前提）、设计 ADR-006/007/013/020/025/026。
+- **覆盖**：§4.1（`--role`、`/health/live|ready`、连接池隔离、入站上限、CORS 配置项）、§5.3（ArcSwap 分片快照、pool 生命周期）、§7.3.5（`credential_kind` 枚举与结构校验）、§8.8（infra-catalog：内嵌快照 upsert、`catalog_versions` 完整内容、active 版本、刷新任务与完整性策略、`xtask catalog-sync`）、§8.9（tracing JSON 日志 + SecretRedactor 接线）、§8.12、§8.13、§8.14（UrlPolicy）、§8.16（JobScheduler、advisory lock、`leader_epoch`、实例心跳）、§9（租户、配置、目录、job_runs、instance_heartbeats 等基础表）、§12（http、cloud-auth、secrets、redis、catalog、tokenizer 行；cache-memory 移 P3、HF tokenizer 移 P5，见下"范围调整"）、§13.1（PG 持久性前提）、设计 ADR-006/007/013/020/025/026。
 - **入口**：P0 退出。
 - **退出**：真实 PG/Redis 上的测试覆盖：revision 递增与回滚、LISTEN 断线重连后先订阅再快照、局部重载不跳过其他组织、KEK 轮换门槛、`schema_meta` 不一致拒绝启动、两个 leader 交错时旧 leader 事务因 `leader_epoch` 被拒（§11 表对应行）；附录 A.3.5（9 个 secret 后端）、A.2 `/health/*` 行验收。
 - **依赖**：P0。
+- **范围调整（P1 执行期，计划 D22、D23、D24、D31）**：
+  - D22：分区预创建与清理任务（原归 P1）移到 P2，随首个分区表 `spend_events`；分区 DDL 由 `schema.sql` 的 PL/pgSQL 函数承载，Rust 侧静态调用。
+  - D23：§12 的 `infra-cache-memory` 行移到 P3（与 `CacheStore` port、A.3.4 local 后端一起，P1 无消费方）；HF tokenizer 移到 P5（随需要它的 provider 家族），P1 的 tokenizer 只交付 tiktoken（`o200k_base`、`cl100k_base`）。
+  - D24：A.2-g49 的 `/health/*` 行重新分配，P1 只验收 `/health/liveliness`、`/health/liveness`、`/health/readiness` 的 GET 与 OPTIONS 共 6 行（新路径 `/health/live`、`/health/ready`，无旧路径别名）；`/health`、`/health/latest`、`/health/history`、`/health/deployment_warnings`（GET/PATCH）、`/health/readiness/details`、`/health/test_connection` → P10；`/health/backlog`、`/health/drain`、`/health/shared-status` → P3；`/health/services` → P8；`/health/license` → P6；独立端口 `/health` 与 `/metrics` → P8。
+  - D31：P1 退出分两层：核心退出（P2 入口）= 除云凭证 live 组外全部测试通过；A.3.5 验收 = 对应后端在凭证到位后以 `LITELLM_TEST_MODE=release` 通过才记"已验收"，凭证未到位的行保持"实现中"，在 P12 parity 前补齐（A.3.5 云后端、Vault、CyberArk，以及 Redis Cluster 路径）。
+  - 部署文档（P11）携带项：网关 DB 角色需要 `pg_monitor`（`pg_stat_replication` 的 `sync_state` 可见），否则持久化就绪检查 fail closed（`adr_013`）。
 
 - **Phase 0 终审转来（P1）**：(M5) 将持久化的 domain 类型尚无 serde：`Usage`、`UsageDetail`、`CostBreakdown`/`Meter`（`price_missing`、cost lines）、`SettlementContract`——P1 设计其持久化形态（含 jsonb 形态与往返测试），与 `settlement_contract` 列、`settlement_basis` 可空、目录条目失败隔离、`arbitrary_precision` 等已记 carry 一并落地。
 
@@ -102,11 +108,16 @@
 - **退出**：§11 表中计费相关行全部通过（并发竞争最后一份预算、三个时点 kill -9、ACK 丢失重放、跨月、EndUser 上限并发、自动轮换领取、结算依据矩阵四种结局、PG 故障切换在途长流、uncertain 积压隔离、Redis 主从切换长流）；A.3.3.1 的 D-* 行为差异用例在真实 Redis 上通过；A.3.7 virtual key 行验收。
 - **Phase 0 终审转来（P2）**：(M1) PartialEvidence 在上游未报告 input 时按 0 计——流在最终 usage 块前中断的 OpenAI/Gemini 调用会少计 input：结算改用准入时的 prompt 计数作为已观测 input，并定义 `PartialTokens` → `Usage` 的转换后再进入 `apply`；(M2) 重复终态事件的约定：billing 返回 `AlreadyFinal`，其他状态机返回 `InvalidTransition`，P2 handler 统一按"终态重复 = 幂等成功、返回已有结果"处理并有用例；(M7) `Usage::default()` 的 `usage_source = Upstream`，估算器必须显式设置 `Estimated`，加断言用例。
 - **依赖**：P1。
+- **P2 交接（P1 写定、P2 落地的契约，详见 P1 计划"P2 交接"一节）**：
+  - `billing_operations` 的结算列 DDL（D32）：`settlement_contract text NOT NULL CHECK (… IN ('metered','price_contract'))`、`settlement_basis text CHECK (… IN 五个取值)`，且只有人工 `resolve` 的 settled 行 basis 为空；Rust 映射使用 domain 的 `SettlementContract::name/FromStr`、`SettlementBasis::name/FromStr`。
+  - 组织的 `config_revision` 行（PF12）：`schema.sql` 的 `AFTER INSERT ON organizations` 触发器自动写入；P2 建组织只需 `INSERT INTO organizations` 并在同事务 bump `Org(id)`，不得另写 `config_revision` 行。
+  - 分区预创建与清理（D22）：`schema.sql` 增加 `litellm_ensure_partitions(parent regclass, granularity text, ahead integer)` 与 `litellm_drop_partitions_before(parent regclass, cutoff timestamptz)`，任务体经 `Job` trait 注册，事务以 `fence` 开头。
+  - Principal 缓存失效订阅 `SnapshotHandle::subscribe_invalidations()`（失效范围最多到单个组织，ADR 016）。
 
 ### P3 单次调用推理管道、Router 与核心 provider
 
 - **目标**：数据面核心端点经 15 个样板 provider 端到端可用（§2.1 列出的核心数据面细节）。
-- **覆盖**：§4.2（Call 形态 1–9 步与第 10 步除请求日志外的部分）、§4.3、§6.5（`AppError` 与 api-http 映射表）、§7.1–§7.5（protocol、ports::provider、样板适配器、声明式 spec 引擎、18 个对话桥接器）、§8.3（候选选择、连续性域、亲和、重试、fallback、截止时间、流式提交点）、§8.4（含 §8.4.1 请求级参数与 BYOK、§8.4.2 通配与模型发现任务）、§8.5（L1/L2 精确缓存与逐次授权）、§8.6、§8.14.1、§8.9（请求/路由指标与 span）、§12（protocol、providers、inference 行）、设计 ADR-001/002/008/015/016/017/018/024/036/037。
+- **覆盖**：§4.2（Call 形态 1–9 步与第 10 步除请求日志外的部分）、§4.3、§6.5（`AppError` 与 api-http 映射表）、§7.1–§7.5（protocol、ports::provider、样板适配器、声明式 spec 引擎、18 个对话桥接器）、§8.3（候选选择、连续性域、亲和、重试、fallback、截止时间、流式提交点）、§8.4（含 §8.4.1 请求级参数与 BYOK、§8.4.2 通配与模型发现任务）、§8.5（L1/L2 精确缓存与逐次授权）、§8.6、§8.14.1、§8.9（请求/路由指标与 span）、§12（protocol、providers、inference 行，另含自 P1 移入的 `infra-cache-memory`，D23）、设计 ADR-001/002/008/015/016/017/018/024/036/037。
 - **入口**：P2 退出；15 个样板 provider 凭证到位并完成真实响应录制（§11）；样板 provider 的费用上界能力矩阵已确认（§17）。
 - **退出**：§11 表中路由/流式/缓存/桥接相关行通过（提交点前后失败、全组熔断、连续性域、亲和、缓存授权、`n>1` 桥接 400、18 个桥接器录制用例、请求级控制参数、通配 group）；官方 Node SDK 契约测试（chat/messages 流式与错误）通过；附录 A.1 中 15 个样板 provider × 原生端点、A.2 Chat/Messages 能力域、A.3.4（内存与 Redis）、A.3.6（基础路由）、A.3.13（除 13.5）验收。
 - **依赖**：P2。
@@ -124,7 +135,7 @@
 ### P5 Provider 家族全量
 
 - **目标**：附录 A.1 全部 215 个 provider 按家族验收。
-- **覆盖**：§7.3.1–§7.3.7、§7.4.6、§6.4 中依赖 PG 或覆盖价的计价（`search_free_requests` 免费额度经 `free_quota_counters`、fine-tuning 的 `training_cost_per_token` 覆盖价）、§8.18.3 各族 provider、设计 ADR-032。另含 Phase 0 Task 17 转来的 Usage schema 扩展（§6.4 实现期回写）：文本输入/输出字符、输入图片张数、输出像素/字符、`BrowserOpen`、`AdditionalResult`、输出视频 token 的计量来源，由对应家族适配器填充，消除这些计量的 `price_missing`。Phase 0 终审 M3：OpenAI Chat/Responses 的 `service_tier` 在响应顶层而非 `usage` 内，归一化不读取；适配器负责设置 `Usage.service_tier`（`default`/`auto` 映射 Standard、`scale`/`flex`/`priority` 按 §6.4），并有用例。
+- **覆盖**：（自 P1 移入，D23）HF tokenizer（随需要它的 provider 家族，需模型专用 `tokenizer.json` 与已验证 golden）；§7.3.1–§7.3.7、§7.4.6、§6.4 中依赖 PG 或覆盖价的计价（`search_free_requests` 免费额度经 `free_quota_counters`、fine-tuning 的 `training_cost_per_token` 覆盖价）、§8.18.3 各族 provider、设计 ADR-032。另含 Phase 0 Task 17 转来的 Usage schema 扩展（§6.4 实现期回写）：文本输入/输出字符、输入图片张数、输出像素/字符、`BrowserOpen`、`AdditionalResult`、输出视频 token 的计量来源，由对应家族适配器填充，消除这些计量的 `price_missing`。Phase 0 终审 M3：OpenAI Chat/Responses 的 `service_tier` 在响应顶层而非 `usage` 内，归一化不读取；适配器负责设置 `Usage.service_tier`（`default`/`auto` 映射 Standard、`scale`/`flex`/`priority` 按 §6.4），并有用例。
 - **入口**：P4 退出；每个家族的凭证到位与"凭证配置 + 真实响应录制"里程碑完成；该家族费用上界能力矩阵已确认。
 - **退出**：附录 A.1 全部行为"已验收"或"不适用（附理由）"；`LITELLM_TEST_MODE=release` 下全部 provider 录制回放通过。
 - **依赖**：P4。
@@ -194,7 +205,7 @@
 |---|---|---|
 | P0 | 003（日历周期 ID）、009（删除旧实现）、021（Usage 互不相交）、023（结算依据矩阵）、028（完整替换与零 Python） | 003 → `adr_002`、009 → `adr_003`、021 → `adr_004`、023 → `adr_005`、028 → `adr_006`（Phase 0 已写入） |
 | P0-R | —（无设计编号） | `adr_007`（性能门槛，P2 入口、P12 压测）、`adr_009`（SAML 库，P6 入口）、`adr_010`（离线回放，P12 入口）；另有设计 019 的实现方案 `adr_008`（见 P7 行） |
-| P1 | 006（DB 配置 + LISTEN/NOTIFY）、007（信封加密）、013（运行环境前提）、020（选主）、025（price_version）、026（范围化 revision） | — |
+| P1 | 006（DB 配置 + LISTEN/NOTIFY）、007（信封加密）、013（运行环境前提）、020（选主）、025（price_version）、026（范围化 revision） | 006 → `adr_011`、007 → `adr_012`、013 → `adr_013`、020 → `adr_014`、025 → `adr_015`、026 → `adr_016`（P1 Task 28 写入） |
 | P2 | 004（PG 唯一权威）、005（每 attempt 独立 operation）、010（资源归属）、012（意图先于调用）、027（fan-out part） | — |
 | P3 | 001（直接 async trait）、002（协议族 + 桥接）、008（编译期插件）、015（缓存与 Responses 分离）、016（单跳桥接）、017（候选选择顺序）、018（流式提交点）、024（连续性域）、036（请求级控制参数）、037（声明式 spec） | — |
 | P4 | 011（Responses 网关自存）、022（item 去重）、033（四种管道形态）、034（附属 operation） | — |
@@ -207,7 +218,7 @@
 
 ## 后台任务归属（§8.16、附录 A.3.10）
 
-JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12 逐项核对：P1（分区预创建与清理、实例心跳、KEK rewrap、目录刷新）、P2（billing 恢复、billing 归档、幂等记录清理、key 生命周期、PTU 固定成本分摊）、P3（模型发现、主动探活、上游模型信息刷新）、P4（Responses 清理、异步作业轮询、托管资源补偿、存储计量、延迟 crypto-shred）、P5（provider OAuth 令牌刷新）、P6（授权时钟、授权计数对账、域名认领验证）、P7（MCP 健康检查、上游发现重试、OAuth 记录清理）、P8（outbox 排序器、集成投递、event_log 保留、告警检测器、FinOps 导出、spend 捕获率核对）、P9（外部配置同步、router profile embedding、harness 回收、shadow eval 收尾、beta header 刷新）、P10（日志分区清理、组织级短保留、请求日志擦除、spend 导出、导出产物清理）。
+JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12 逐项核对：P1（实例心跳与心跳清理、KEK rewrap、目录刷新；分区预创建与清理按 D22 移到 P2）、P2（分区预创建与清理、billing 恢复、billing 归档、幂等记录清理、key 生命周期、PTU 固定成本分摊）、P3（模型发现、主动探活、上游模型信息刷新）、P4（Responses 清理、异步作业轮询、托管资源补偿、存储计量、延迟 crypto-shred）、P5（provider OAuth 令牌刷新）、P6（授权时钟、授权计数对账、域名认领验证）、P7（MCP 健康检查、上游发现重试、OAuth 记录清理）、P8（outbox 排序器、集成投递、event_log 保留、告警检测器、FinOps 导出、spend 捕获率核对）、P9（外部配置同步、router profile embedding、harness 回收、shadow eval 收尾、beta header 刷新）、P10（日志分区清理、组织级短保留、请求日志擦除、spend 导出、导出产物清理）。
 
 ## 跨阶段的资源与编译纪律
 
@@ -452,7 +463,7 @@ JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12
 | §9 | 9. 数据模型（`scripts/schema.sql` 概要） | 跨阶段（P1 起） | `scripts/schema.sql` 在 P1 建立基础表，各阶段按 DDL 流程追加本阶段的表 |
 | §10 | 10. 非功能需求 | P0-R（+P12） | P0-R：冻结硬件、DB RTT、同步复制拓扑与门槛；P12：压测验证 |
 | §11 | 11. 测试策略 | 跨阶段（P0 起） | P0：唯一 test_suite 入口与规则；每阶段按本节写测试；P12：严格发布模式 |
-| §12 | 12. 移植矩阵（官方 crate → 新 crate） | 跨阶段 | P0：util、domain::cost、circuit-breaker FSM；P1：http、cloud-auth、secrets、redis、cache-memory、catalog、tokenizer；P3：protocol、providers、inference；P7：gateway-mcp；P8：clickhouse；P9：语义/对象缓存 |
+| §12 | 12. 移植矩阵（官方 crate → 新 crate） | 跨阶段 | P0：util、domain::cost、circuit-breaker FSM；P1：http、cloud-auth、secrets、redis、catalog、tokenizer（仅 tiktoken，D23）；P3：protocol、providers、inference、cache-memory（D23，自 P1 移入）；P5：HF tokenizer（D23）；P7：gateway-mcp；P8：clickhouse；P9：语义/对象缓存 |
 | §13 | 13. 一刀切上线 | P12 | 一刀切上线 |
 | §13.1 | 13.1 灾备 | P12（+P1） | P1：PG 持久性前提写入部署文档与 ready 判定；P12：灾备演练 |
 | §14 | 14. ADR 清单（实现阶段写入 `docs/adrs/`） | 跨阶段 | 每条 ADR 在其决定首次落地的阶段写入 `docs/adrs/`（见"ADR 归属"表） |
@@ -511,7 +522,7 @@ JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12
 | A.2-g46 | UI 插件（3 条，Rust 归属：app::platform::ui_plugins） | P9 | UI 插件 |
 | A.2-g47 | Compliance（2 条，Rust 归属：app::platform::compliance） | P9 | Compliance |
 | A.2-g48 | 控制台静态资源与品牌（8 条，Rust 归属：api-http::console） | P10 | 控制台静态资源与品牌 |
-| A.2-g49 | Health / Metrics / Debug / Ops（31 条，Rust 归属：api-http::ops） | P10（+P1） | Health / Metrics / Debug / Ops（`/health/*` 在 P1） |
+| A.2-g49 | Health / Metrics / Debug / Ops（31 条，Rust 归属：api-http::ops） | P10（+P1、P3、P6、P8） | Health / Metrics / Debug / Ops（P1 验收 `/health/liveliness`、`/health/liveness`、`/health/readiness` 的 GET 与 OPTIONS 共 6 行，D24；`/health/backlog`、`/health/drain`、`/health/shared-status` → P3；`/health/license` → P6；`/health/services`、独立端口 `/health` 与 `/metrics` → P8；其余 `/health*` → P10） |
 | A.2-g50 | 运行时注册路由（不计入总数） | P0-R（+P1、P7、P10） | 已核实并逐条列出 11 条（P0-R）：admin MCP `/admin` 挂载在 P7；`/metrics`、独立端口 `/health` 在 P1/P8；文档与 OpenAPI 路由、根路径在 P10；配置式透传在 P4 |
 | A.2-g51 | 源码中定义但未接入 app 的路由（30 条，不计入总数，状态均为 `不适用`，P0-R R1-c 核实） | P0-R | 已全部记"不适用"（P0-R）；ROI calculator 已于参考源退役，无可达能力 |
 | A.2-g52 | 多处定义的同一路由（生效者按注册顺序取第一个匹配者，P0-R R1-c 核实） | P0-R | 生效者已核实（P0-R）：`GET /` 默认为 Swagger UI，新系统不适用；`/.well-known/oauth-authorization-server` 由 discoverable 生效，归 P7 |
