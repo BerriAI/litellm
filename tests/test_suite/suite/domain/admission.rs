@@ -529,28 +529,49 @@ fn saturation_and_class_limit() {
 
 #[test]
 fn header_can_only_downgrade() {
-    let set = |names: &[&str]| allowed(names);
+    let shares = BTreeMap::from([
+        ("high".to_owned(), dec("0.6")),
+        ("mid".to_owned(), dec("0.2")),
+        ("low".to_owned(), dec("0.2")),
+        (DEFAULT_CLASS.to_owned(), dec("0.1")),
+    ]);
+    let all = allowed(&["high", "mid", "low", "ghost", DEFAULT_CLASS]);
+    let class = |team, key, header, allowed: &BTreeSet<String>| {
+        effective_class(team, key, header, allowed, &shares)
+    };
+    let some = |s: &str| Some(s.to_owned());
+    // downgrade applies, team beats key as the base
     assert_eq!(
-        effective_class(Some("high"), Some("low"), Some("high"), &set(&["low"])),
-        Some("high".to_owned())
+        class(Some("high"), Some("low"), Some("low"), &all),
+        some("low")
+    );
+    // upgrade attempt ignored
+    assert_eq!(class(None, Some("low"), Some("high"), &all), some("low"));
+    assert_eq!(class(Some("low"), None, Some("high"), &all), some("low"));
+    // equal share applies
+    assert_eq!(class(Some("mid"), None, Some("low"), &all), some("low"));
+    // unknown class, class outside key_allowed, unknown base: header ignored
+    assert_eq!(class(Some("high"), None, Some("nope"), &all), some("high"));
+    assert_eq!(class(Some("high"), None, Some("ghost"), &all), some("high"));
+    assert_eq!(
+        class(Some("high"), None, Some("low"), &allowed(&["mid"])),
+        some("high")
     );
     assert_eq!(
-        effective_class(None, Some("low"), Some("high"), &set(&["low"])),
-        Some("low".to_owned())
+        class(Some("unlisted"), None, Some("low"), &all),
+        some("unlisted")
     );
+    // no team or key class: base is the default class
+    assert_eq!(class(None, None, Some("low"), &all), None);
     assert_eq!(
-        effective_class(None, Some("low"), None, &set(&[])),
-        Some("low".to_owned())
+        class(None, None, Some(DEFAULT_CLASS), &all),
+        some(DEFAULT_CLASS)
     );
+    assert_eq!(class(None, None, None, &all), None);
     assert_eq!(
-        effective_class(Some("high"), Some("low"), None, &set(&[])),
-        Some("high".to_owned())
+        effective_class(None, None, Some("low"), &all, &BTreeMap::new()),
+        None
     );
-    assert_eq!(
-        effective_class(Some("high"), None, Some("low"), &set(&["low"])),
-        Some("low".to_owned())
-    );
-    assert_eq!(effective_class(None, None, Some("low"), &set(&[])), None);
 }
 
 #[test]
