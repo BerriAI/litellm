@@ -1,14 +1,15 @@
 //! Credential kinds, payload structure validation, scope rules (design §7.3.5, §8.13).
 
-use std::{collections::BTreeMap, str::FromStr};
+use std::{collections::BTreeMap, net::IpAddr, str::FromStr};
 
 use litellm_util::secret::SecretValue;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use url::Url;
+use url::{Host, Url};
 
 use crate::{
     UnknownVariant,
     ids::{CredentialId, UserId},
+    net::is_internal_ip,
     scope::ConfigScope,
     secret_ref::SecretRef,
 };
@@ -256,6 +257,10 @@ pub enum CredentialError {
     HostIdentityNotAllowed,
     #[error("workload identity credentials are not allowed in an organization credential")]
     WorkloadIdentityNotAllowed,
+    #[error("`{field}` URL must not carry userinfo, query or fragment")]
+    UrlHasCredentials { field: &'static str },
+    #[error("`{field}` points at an internal address")]
+    InternalAddress { field: &'static str },
     #[error("owner_user requires an organization scope")]
     OwnerUserRequiresOrg,
 }
@@ -272,12 +277,20 @@ fn from_json<T: serde::de::DeserializeOwned>(json: &[u8]) -> Result<T, Credentia
     })
 }
 
+/// https only, and no userinfo, query or fragment: those parts could carry secrets that would
+/// then surface in `Debug` output and logs.
 fn require_https(url: &Url, field: &'static str) -> Result<(), CredentialError> {
-    if url.scheme() == "https" {
-        Ok(())
-    } else {
-        Err(CredentialError::NonHttpsUrl { field })
+    if url.scheme() != "https" {
+        return Err(CredentialError::NonHttpsUrl { field });
     }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(CredentialError::UrlHasCredentials { field });
+    }
+    Ok(())
 }
 
 /// Parses `json` as the payload of `kind` and checks its structure (https URLs, AWS key pair,
@@ -360,6 +373,16 @@ impl CredentialPayload {
         }
     }
 
+    fn urls(&self) -> Vec<(&'static str, &Url)> {
+        match self {
+            Self::OauthDevice(p) => vec![("token_endpoint", &p.token_endpoint)],
+            Self::OauthClientCredentials(p) => vec![("token_endpoint", &p.token_endpoint)],
+            Self::IbmIam(p) => p.iam_endpoint.iter().map(|u| ("iam_endpoint", u)).collect(),
+            Self::DatabricksOauth(p) => vec![("host", &p.host)],
+            _ => Vec::new(),
+        }
+    }
+
     /// Host identity: the credential carries no secret and relies on the gateway host's
     /// ambient identity (AWS default chain / assume-role, GCP ADC).
     fn uses_host_identity(&self) -> bool {
@@ -393,6 +416,17 @@ pub fn validate_scope(
                 .any(|f| matches!(f, SecretField::Reference(_)))
             {
                 return Err(CredentialError::ExternalReferenceNotAllowed);
+            }
+            for (field, url) in p.urls() {
+                let internal = match url.host() {
+                    Some(Host::Ipv4(ip)) => is_internal_ip(IpAddr::V4(ip)),
+                    Some(Host::Ipv6(ip)) => is_internal_ip(IpAddr::V6(ip)),
+                    // Names are not resolved here; connect-time policy enforces them.
+                    Some(Host::Domain(_)) | None => false,
+                };
+                if internal {
+                    return Err(CredentialError::InternalAddress { field });
+                }
             }
             Ok(())
         }

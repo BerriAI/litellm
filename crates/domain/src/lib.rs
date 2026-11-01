@@ -10,6 +10,7 @@ pub mod error;
 pub mod ids;
 pub mod limits;
 pub mod money;
+pub mod net;
 pub mod ratelimit;
 pub mod resource;
 pub mod router;
