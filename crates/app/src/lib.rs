@@ -5,6 +5,7 @@
 pub mod catalog;
 pub mod config;
 pub mod jobs;
+pub mod ops;
 
 use litellm_ports::clock::{Clock, IdGen};
 

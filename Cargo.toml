@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/util", "crates/domain", "crates/ports", "crates/infra-postgres", "crates/infra-catalog", "crates/app", "crates/infra-http", "crates/infra-cloud-auth", "crates/infra-secrets", "crates/infra-telemetry", "crates/infra-tokenizer", "crates/infra-redis", "xtask", "tests/test_suite"]
+members = ["crates/util", "crates/domain", "crates/ports", "crates/infra-postgres", "crates/infra-catalog", "crates/app", "crates/infra-http", "crates/infra-cloud-auth", "crates/infra-secrets", "crates/infra-telemetry", "crates/infra-tokenizer", "crates/infra-redis", "crates/api-http", "xtask", "tests/test_suite"]
 
 [workspace.package]
 version = "0.1.0"
@@ -22,6 +22,7 @@ litellm-infra-cloud-auth = { path = "crates/infra-cloud-auth" }
 litellm-infra-secrets = { path = "crates/infra-secrets" }
 litellm-infra-tokenizer = { path = "crates/infra-tokenizer" }
 litellm-infra-redis = { path = "crates/infra-redis" }
+litellm-api-http = { path = "crates/api-http" }
 xtask = { path = "xtask" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip", "arbitrary_precision"] }
@@ -68,6 +69,8 @@ azure_identity = { version = "1.0.0", features = ["tokio"] }
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1"] }
 tiktoken-rs = "0.12.0"
 rand = "0.8"
+tower = { version = "0.5", default-features = false, features = ["limit", "load-shed", "util"] }
+tower-http = { version = "0.6", default-features = false, features = ["cors", "limit"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
