@@ -1,0 +1,67 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH acc AS (\n             UPDATE budget_accounts a\n                SET reserved = a.reserved - d.held, settled = a.settled + d.actual,\n                    updated_at = clock_timestamp()\n               FROM unnest($1::uuid[], $2::numeric[], $3::numeric[]) AS d(id, held, actual)\n              WHERE a.id = d.id\n             RETURNING a.id),\n           res AS (\n             UPDATE budget_reservations r\n                SET state = 'settled', settled_amount = d.amount\n               FROM unnest($4::uuid[], $5::numeric[]) AS d(operation_id, amount)\n              WHERE r.operation_id = d.operation_id AND r.state = 'held'\n             RETURNING r.operation_id),\n           upd AS (\n             UPDATE billing_operations o\n                SET state = 'settled', settlement_basis = d.basis, settled_amount = d.amount,\n                    evidence = d.evidence, terminal_at = clock_timestamp()\n               FROM unnest($6::uuid[], $7::text[], $8::numeric[], $9::jsonb[])\n                    AS d(id, basis, amount, evidence)\n              WHERE o.id = d.id\n             RETURNING o.id, o.event_at, o.event_id, o.request_id, o.attempt_index, o.part_index,\n                       o.slot, o.role, o.attached_role, o.origin, o.parent_operation_id,\n                       o.org_id, o.team_id, o.project_id, o.key_id, o.user_id, o.end_user_id,\n                       o.tags, o.resource_kind, o.resource_id, o.deployment_id, o.provider,\n                       o.charge_policy, o.settlement_basis, o.catalog_version_id,\n                       o.overrides_revision, o.settled_amount, o.evidence),\n           ev AS (\n             INSERT INTO spend_events\n               (event_at, event_id, operation_id, request_id, attempt_index, part_index, slot,\n                role, attached_role, origin, parent_operation_id, parent_request_id, org_id,\n                team_id, project_id, key_id, user_id, end_user_id, tags, resource_kind,\n                resource_id, deployment_id, provider, charge_policy, settlement_basis, status,\n                catalog_version_id, overrides_revision, cost, price_missing, detail,\n                cost_breakdown, evidence)\n             SELECT u.event_at, u.event_id, u.id, u.request_id, u.attempt_index, u.part_index,\n                    u.slot, u.role, u.attached_role, u.origin, u.parent_operation_id,\n                    e.parent_request_id, u.org_id, u.team_id, u.project_id, u.key_id, u.user_id,\n                    u.end_user_id, u.tags, u.resource_kind, u.resource_id, u.deployment_id,\n                    u.provider, u.charge_policy, u.settlement_basis, 'settled',\n                    u.catalog_version_id, u.overrides_revision, u.settled_amount,\n                    e.price_missing, e.detail, e.cost_breakdown, u.evidence\n               FROM upd u\n               JOIN unnest($10::uuid[], $11::uuid[], $12::bool[], $13::jsonb[], $14::jsonb[])\n                    AS e(id, parent_request_id, price_missing, detail, cost_breakdown)\n                 ON e.id = u.id\n             RETURNING event_id),\n           ru AS (\n             INSERT INTO spend_rollups\n               (scope_type, scope_id, period_type, period_start, resource_kind, resource_id,\n                provider, cost, metered_only_cost, input_tokens, output_tokens,\n                cache_read_tokens, cache_write_tokens, requests)\n             SELECT k.scope_type, k.scope_id, k.period_type, k.period_start::date, k.resource_kind,\n                    k.resource_id, k.provider, k.cost, k.metered_only_cost, k.input_tokens,\n                    k.output_tokens, k.cache_read_tokens, k.cache_write_tokens, k.requests\n               FROM unnest($15::text[], $16::text[], $17::text[], $18::text[], $19::text[],\n                           $20::uuid[], $21::text[], $22::numeric[], $23::numeric[], $24::int8[],\n                           $25::int8[], $26::int8[], $27::int8[], $28::int8[])\n                    AS k(scope_type, scope_id, period_type, period_start, resource_kind,\n                         resource_id, provider, cost, metered_only_cost, input_tokens,\n                         output_tokens, cache_read_tokens, cache_write_tokens, requests)\n              ORDER BY k.scope_type, k.scope_id, k.period_type, k.period_start::date,\n                       k.resource_kind, k.resource_id, k.provider\n             ON CONFLICT (scope_type, scope_id, period_type, period_start, resource_kind,\n                          resource_id, provider)\n             DO UPDATE SET cost = spend_rollups.cost + EXCLUDED.cost,\n                           metered_only_cost = spend_rollups.metered_only_cost\n                                               + EXCLUDED.metered_only_cost,\n                           input_tokens = spend_rollups.input_tokens + EXCLUDED.input_tokens,\n                           output_tokens = spend_rollups.output_tokens + EXCLUDED.output_tokens,\n                           cache_read_tokens = spend_rollups.cache_read_tokens\n                                               + EXCLUDED.cache_read_tokens,\n                           cache_write_tokens = spend_rollups.cache_write_tokens\n                                                + EXCLUDED.cache_write_tokens,\n                           requests = spend_rollups.requests + EXCLUDED.requests\n             RETURNING 1 AS one)\n           SELECT (SELECT count(*) FROM acc) AS \"accounts!\",\n                  (SELECT count(*) FROM upd) AS \"operations!\",\n                  (SELECT count(*) FROM ev) AS \"events!\",\n                  (SELECT count(*) FROM ru) AS \"rollups!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "accounts!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "operations!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "events!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "rollups!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "NumericArray",
+        "NumericArray",
+        "UuidArray",
+        "NumericArray",
+        "UuidArray",
+        "TextArray",
+        "NumericArray",
+        "JsonbArray",
+        "UuidArray",
+        "UuidArray",
+        "BoolArray",
+        "JsonbArray",
+        "JsonbArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "UuidArray",
+        "TextArray",
+        "NumericArray",
+        "NumericArray",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "54adb90b676480b19d7156c9a21f4538159957036bbbbb4d15bc5efa8f137084"
+}

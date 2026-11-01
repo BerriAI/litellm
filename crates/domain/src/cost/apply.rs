@@ -13,7 +13,7 @@ use crate::cost::meter::{
     CacheReadMode, CacheTtl, Feature, InputUnit, Meter, OutputUnit, TokenKind,
 };
 use crate::cost::price::{
-    Adjustments, Channel, Prices, RateTier, Residency, Uplift, WebSearchUnit,
+    Adjustments, Band, Channel, ChannelRate, Prices, RateTier, Residency, Uplift, WebSearchUnit,
 };
 use crate::cost::version::PriceVersion;
 use crate::money::{Money, MoneyError, Quantity, UnitPrice};
@@ -256,6 +256,39 @@ pub fn apply(
     usage: &Usage,
     ctx: &PricingContext,
 ) -> Result<CostBreakdown, CostError> {
+    price_usage(
+        prices,
+        adjustments,
+        usage,
+        ctx,
+        |meter, channel, tier, band| prices.billed_rate(meter, channel, tier, band, ctx.at),
+    )
+}
+
+/// `apply` at the non-off-peak rates whatever `ctx.at` is: the off-peak overlay never lowers
+/// the result, so the amount is an upper bound over the time of day (spec §6.4 CostBound).
+pub fn apply_peak(
+    prices: &Prices,
+    adjustments: &Adjustments,
+    usage: &Usage,
+    ctx: &PricingContext,
+) -> Result<CostBreakdown, CostError> {
+    price_usage(
+        prices,
+        adjustments,
+        usage,
+        ctx,
+        |meter, channel, tier, band| prices.peak_rate(meter, channel, tier, band),
+    )
+}
+
+fn price_usage(
+    prices: &Prices,
+    adjustments: &Adjustments,
+    usage: &Usage,
+    ctx: &PricingContext,
+    rate_of: impl Fn(&Meter, Channel, RateTier, Band) -> Option<ChannelRate>,
+) -> Result<CostBreakdown, CostError> {
     let (channel, tier): (Channel, RateTier) = usage.service_tier.into();
     let band = prices.band(tier, usage.prompt_total()?);
     let factor = uplift(adjustments, usage.region_class);
@@ -274,7 +307,7 @@ pub fn apply(
     };
     for (meter, quantity, billed) in metered(usage, text_read) {
         let rate = (!band_unselectable(prices, &meter))
-            .then(|| prices.billed_rate(&meter, channel, tier, band, ctx.at))
+            .then(|| rate_of(&meter, channel, tier, band))
             .flatten();
         let Some(rate) = rate else {
             if billed != Billed::Surcharge {

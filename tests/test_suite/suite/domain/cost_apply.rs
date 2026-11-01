@@ -36,22 +36,22 @@ fn catalog() -> &'static Map<String, Value> {
         .unwrap()
 }
 
-fn entry(name: &str) -> LoweredEntry {
+pub(crate) fn entry(name: &str) -> LoweredEntry {
     lower_entry(catalog()[name].as_object().unwrap()).unwrap()
 }
 
 /// A real catalog row with one field replaced.
-fn entry_with(name: &str, field: &str, value: Value) -> LoweredEntry {
+pub(crate) fn entry_with(name: &str, field: &str, value: Value) -> LoweredEntry {
     let mut row = catalog()[name].as_object().unwrap().clone();
     row.insert(field.to_owned(), value);
     lower_entry(&row).unwrap()
 }
 
-fn dec(text: &str) -> Decimal {
+pub(crate) fn dec(text: &str) -> Decimal {
     Decimal::from_str_exact(text).unwrap()
 }
 
-fn money(text: &str) -> Money {
+pub(crate) fn money(text: &str) -> Money {
     Money::new(dec(text))
 }
 
