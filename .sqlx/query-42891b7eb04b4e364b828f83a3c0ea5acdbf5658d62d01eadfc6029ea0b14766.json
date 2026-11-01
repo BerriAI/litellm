@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, owner_org, name, version FROM model_groups WHERE (owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2) ORDER BY id",
+  "query": "SELECT id, owner_org, name, version, aliases, admission FROM model_groups WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2)) ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -22,6 +22,16 @@
         "ordinal": 3,
         "name": "version",
         "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "aliases",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 5,
+        "name": "admission",
+        "type_info": "Jsonb"
       }
     ],
     "parameters": {
@@ -34,8 +44,10 @@
       false,
       true,
       false,
+      false,
+      false,
       false
     ]
   },
-  "hash": "b7d5e059b71475986d61e70439279205c2e30f5303fa4c7f0d2171d5ddb770b5"
+  "hash": "42891b7eb04b4e364b828f83a3c0ea5acdbf5658d62d01eadfc6029ea0b14766"
 }

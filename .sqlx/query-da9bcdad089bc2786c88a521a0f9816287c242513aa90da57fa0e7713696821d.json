@@ -1,15 +1,16 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO teams (id, org_id, name) VALUES ($1, $2, 'keys-team')",
+  "query": "INSERT INTO users (id, email, home_org_id) VALUES ($1, $2, $3)",
   "describe": {
     "columns": [],
     "parameters": {
       "Left": [
         "Uuid",
+        "Text",
         "Uuid"
       ]
     },
     "nullable": []
   },
-  "hash": "9a289bea747d413628fd531ac9213664493e06e965388e5ebb60dd208bce1f1d"
+  "hash": "da9bcdad089bc2786c88a521a0f9816287c242513aa90da57fa0e7713696821d"
 }
