@@ -5,6 +5,7 @@ use litellm_util::secret::SecretValue;
 const DEFAULT_KEY_PREFIX: &str = "lgw:";
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
+const DEFAULT_HEALTH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Redis topology; URLs may embed a password and are therefore secrets.
 #[derive(Debug, Clone)]
@@ -32,23 +33,19 @@ pub struct RedisConfig {
     pub connect_timeout: Duration,
     /// Maximum time to wait for a reply.
     pub response_timeout: Duration,
+    /// Interval of the `PING` that detects a connection that silently stopped answering.
+    pub health_interval: Duration,
 }
 
 impl RedisConfig {
-    /// `mode` with the default prefix `lgw:`, 2 s connect and 1 s response timeouts.
+    /// `mode` with the default prefix `lgw:`, 2 s connect and 1 s response timeouts and a 5 s health interval.
     pub fn new(mode: RedisMode) -> Self {
         Self {
             mode,
             key_prefix: DEFAULT_KEY_PREFIX.to_owned(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,
-        }
-    }
-
-    pub(crate) fn secrets(&self) -> Vec<&SecretValue> {
-        match &self.mode {
-            RedisMode::Single { url } => vec![url],
-            RedisMode::Cluster { urls } => urls.iter().collect(),
+            health_interval: DEFAULT_HEALTH_INTERVAL,
         }
     }
 }

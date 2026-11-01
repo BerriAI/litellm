@@ -1,5 +1,6 @@
 //! Refresh rule and single-flight cache for short-lived credentials.
 
+use std::fmt::Display;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -29,13 +30,13 @@ pub struct Fetched<T> {
     pub expires_at: Option<Timestamp>,
 }
 
-struct State<T> {
+struct State<T, E> {
     entry: Option<Fetched<T>>,
     /// Error of the latest failed refresh, shared with callers that waited for it.
-    last_error: Option<CloudAuthError>,
+    last_error: Option<E>,
 }
 
-impl<T: Clone> State<T> {
+impl<T: Clone, E: Display> State<T, E> {
     /// The cached value while it has not expired (it may be inside the refresh window).
     fn unexpired(&self) -> Option<T> {
         let entry = self.entry.as_ref()?;
@@ -55,7 +56,7 @@ impl<T: Clone> State<T> {
     }
 
     /// Outcome of a failed refresh: a still-valid cached value, else the error.
-    fn failed(&self, err: CloudAuthError) -> Result<T, CloudAuthError> {
+    fn failed(&self, err: E) -> Result<T, E> {
         match self.unexpired() {
             Some(value) => {
                 tracing::warn!(error = %err, "credential refresh failed; serving the still-valid cached credential");
@@ -66,20 +67,21 @@ impl<T: Clone> State<T> {
     }
 }
 
-/// Caches one value; concurrent callers share a single refresh.
-pub struct TokenCache<T> {
-    state: tokio::sync::Mutex<State<T>>,
+/// Caches one value; concurrent callers share a single refresh. `E` is the error of a failed
+/// refresh (shared with the callers that waited for it).
+pub struct TokenCache<T, E = CloudAuthError> {
+    state: tokio::sync::Mutex<State<T, E>>,
     /// Counts finished refresh attempts; lets waiters tell whether one finished while they queued.
     attempts: AtomicU64,
 }
 
-impl<T: Clone> Default for TokenCache<T> {
+impl<T: Clone, E: Clone + Display> Default for TokenCache<T, E> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T: Clone> TokenCache<T> {
+impl<T: Clone, E: Clone + Display> TokenCache<T, E> {
     /// An empty cache.
     pub fn new() -> Self {
         Self {
@@ -97,10 +99,10 @@ impl<T: Clone> TokenCache<T> {
     /// cached: a caller arriving afterwards retries. When a refresh fails but the cached value
     /// has not expired yet, that value is served (with a WARN log); otherwise the error is
     /// returned.
-    pub async fn get_or_refresh<F, Fut>(&self, refresh: F) -> Result<T, CloudAuthError>
+    pub async fn get_or_refresh<F, Fut>(&self, refresh: F) -> Result<T, E>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Fetched<T>, CloudAuthError>>,
+        Fut: Future<Output = Result<Fetched<T>, E>>,
     {
         let seen = self.attempts.load(Ordering::SeqCst);
         let mut state = self.state.lock().await;
@@ -125,6 +127,19 @@ impl<T: Clone> TokenCache<T> {
                 state.last_error = Some(err.clone());
                 state.failed(err)
             }
+        }
+    }
+
+    /// Drops the cached value if `is_stale` accepts it. A caller whose credential was rejected
+    /// passes a check against that credential, so a fresher one stored since is kept.
+    pub async fn invalidate_if(&self, is_stale: impl FnOnce(&T) -> bool) {
+        let mut state = self.state.lock().await;
+        if state
+            .entry
+            .as_ref()
+            .is_some_and(|entry| is_stale(&entry.value))
+        {
+            state.entry = None;
         }
     }
 }

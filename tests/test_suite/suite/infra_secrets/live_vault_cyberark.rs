@@ -339,6 +339,96 @@ async fn vault_rejected_login_is_denied_without_a_read() {
 }
 
 #[tokio::test]
+async fn vault_login_server_failure_is_transport() {
+    let server = Server::start(|_| canned(503, BODY_MARKER)).await;
+    let err = vault_password(&vault_approle(&server, None))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SecretError::Transport(_)), "{err:?}");
+    assert_no_leak(&err, &server);
+    assert_eq!(server.hits().len(), 1);
+}
+
+/// Logins hand out `tok-1`, `tok-2`, ...; reads accept only tokens from `accepted` on.
+fn rotating_vault(accepted: usize) -> impl Fn(&Recorded) -> Canned + Send + Sync + 'static {
+    let logins = AtomicUsize::new(0);
+    move |rec| {
+        if rec.method == "POST" {
+            let n = logins.fetch_add(1, Ordering::SeqCst) + 1;
+            return canned(
+                200,
+                &login_body(3600).replace(LOGIN_TOKEN, &format!("tok-{n}")),
+            );
+        }
+        let token = rec
+            .headers
+            .get("x-vault-token")
+            .and_then(|v| v.to_str().ok());
+        if token.is_some_and(|t| t >= format!("tok-{accepted}").as_str()) {
+            canned(200, KV2_BODY)
+        } else {
+            canned(403, r#"{"errors":["permission denied"]}"#)
+        }
+    }
+}
+
+#[tokio::test]
+async fn vault_approle_forbidden_read_logs_in_again_once_and_retries() {
+    let server = Server::start(rotating_vault(2)).await;
+    let vault = vault_approle(&server, None);
+    assert!(vault_password(&vault).await.unwrap().expose() == "s3cr3t-pw");
+    let hits = server.hits();
+    let shape: Vec<&str> = hits.iter().map(|h| h.method.as_str()).collect();
+    assert_eq!(shape, ["POST", "GET", "POST", "GET"]);
+    assert_eq!(header(&hits[1], "x-vault-token"), "tok-1");
+    assert_eq!(header(&hits[3], "x-vault-token"), "tok-2");
+    // The new session is kept: the next read neither logs in nor is refused.
+    vault_password(&vault).await.unwrap();
+    assert_eq!(server.hits().len(), 5);
+}
+
+#[tokio::test]
+async fn vault_approle_second_forbidden_is_denied() {
+    let server = Server::start(rotating_vault(99)).await;
+    let err = vault_password(&vault_approle(&server, None))
+        .await
+        .unwrap_err();
+    assert_eq!(err, SecretError::Denied);
+    assert_eq!(server.hits().len(), 4);
+}
+
+#[tokio::test]
+async fn vault_static_token_forbidden_is_denied_without_a_retry() {
+    let server = Server::start(rotating_vault(99)).await;
+    let err = vault_password(&vault_token(&server, None))
+        .await
+        .unwrap_err();
+    assert_eq!(err, SecretError::Denied);
+    assert_eq!(server.hits().len(), 1);
+}
+
+#[tokio::test]
+async fn vault_failed_refresh_serves_the_token_that_has_not_expired() {
+    // A 30 s lease is unexpired but inside the 60 s refresh window; the second login fails.
+    let logins = AtomicUsize::new(0);
+    let inner = vault_server(30);
+    let server = Server::start(move |rec| {
+        if rec.method == "POST" && logins.fetch_add(1, Ordering::SeqCst) > 0 {
+            return canned(500, BODY_MARKER);
+        }
+        inner(rec)
+    })
+    .await;
+    let vault = vault_approle(&server, None);
+    vault_password(&vault).await.unwrap();
+    assert!(vault_password(&vault).await.unwrap().expose() == "s3cr3t-pw");
+    let hits = server.hits();
+    let shape: Vec<&str> = hits.iter().map(|h| h.method.as_str()).collect();
+    assert_eq!(shape, ["POST", "GET", "POST", "GET"]);
+    assert_eq!(header(&hits[3], "x-vault-token"), LOGIN_TOKEN);
+}
+
+#[tokio::test]
 async fn vault_rejects_unsafe_path_segments_before_any_request() {
     let server = Server::start(vault_server(3600)).await;
     let vault = vault_token(&server, None);
@@ -611,6 +701,34 @@ async fn conjur_missing_variable_is_not_found_and_failure_is_transport() {
         .unwrap_err();
     assert!(matches!(boom, SecretError::Transport(_)), "{boom:?}");
     assert_no_leak(&boom, &server);
+}
+
+#[tokio::test]
+async fn conjur_concurrent_reads_share_one_failed_login() {
+    let server = Server::start(|rec| {
+        assert!(is_authenticate(rec));
+        canned(500, BODY_MARKER)
+    })
+    .await;
+    let conjur = conjur(&server);
+    let t = transport();
+    let results = futures_util::future::join_all(
+        (0..8).map(|_| conjur.read(&t, "myorg", "variable", "plain")),
+    )
+    .await;
+    for result in &results {
+        let err = result.as_ref().unwrap_err();
+        assert!(matches!(err, SecretError::Transport(_)), "{err:?}");
+        assert_no_leak(err, &server);
+    }
+    // One login attempt for the whole failure window, its error shared by every waiter.
+    assert_eq!(server.hits().len(), 1);
+    // A caller arriving afterwards tries again.
+    conjur
+        .read(&t, "myorg", "variable", "plain")
+        .await
+        .unwrap_err();
+    assert_eq!(server.hits().len(), 2);
 }
 
 #[tokio::test]

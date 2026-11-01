@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use redis::{
-    AsyncConnectionConfig, Cmd, RedisFuture, RedisResult, Value,
+    AsyncConnectionConfig, Cmd, ErrorKind, RedisFuture, RedisResult, ServerErrorKind, Value,
     aio::{ConnectionLike, MultiplexedConnection},
     cluster::ClusterClientBuilder,
     cluster_async::ClusterConnection,
@@ -28,7 +28,7 @@ pub enum RedisStatus {
     Down {
         /// When the connection was lost (or the client was created).
         since: jiff::Timestamp,
-        /// The most recent failure, with connection URLs removed.
+        /// The most recent failure as fixed category text (never driver message text).
         error: String,
     },
 }
@@ -69,6 +69,8 @@ impl ConnectionLike for Connection {
 
 struct State {
     connection: Option<Connection>,
+    /// Bumped per established connection; a failure report only counts for its own connection.
+    generation: u64,
     status: RedisStatus,
 }
 
@@ -83,10 +85,12 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn set_up(&self, connection: Connection) {
+    fn set_up(&self, connection: Connection) -> u64 {
         let mut state = self.lock();
+        state.generation += 1;
         state.connection = Some(connection);
         state.status = RedisStatus::Up;
+        state.generation
     }
 
     /// Records a failed connect attempt, keeping the original `since` of an ongoing outage.
@@ -100,24 +104,41 @@ impl Shared {
         state.status = RedisStatus::Down { since, error };
     }
 
-    /// Drops a broken connection and wakes the supervisor; only the Up to Down transition wakes it.
-    fn connection_lost(&self, error: String) {
-        let was_up = self.lock().connection.is_some();
-        if was_up {
-            self.set_down(error);
+    /// Drops connection `generation` if it is still the current one; `false` when a newer
+    /// connection has replaced it (a late failure of the old one must not tear down the new).
+    fn drop_connection(&self, generation: u64, error: &str) -> bool {
+        let current = {
+            let state = self.lock();
+            state.connection.is_some() && state.generation == generation
+        };
+        if current {
+            self.set_down(error.to_owned());
+        }
+        current
+    }
+
+    /// Reports a broken connection from a command and wakes the supervisor to replace it.
+    fn connection_lost(&self, generation: u64, error: &str) {
+        if self.drop_connection(generation, error) {
             self.reconnect.notify_one();
         }
     }
 
-    /// Error text with every configured URL removed (URLs may carry a password).
-    fn redact(&self, message: &str) -> String {
-        self.config
-            .secrets()
-            .into_iter()
-            .filter(|secret| !secret.expose().is_empty())
-            .fold(message.to_owned(), |text, secret| {
-                text.replace(secret.expose(), "[REDACTED]")
-            })
+    /// Pings the live connection; any failure drops it so the supervisor reconnects.
+    async fn health_check(&self, mut connection: Connection, generation: u64) -> bool {
+        let timeout = self.config.response_timeout;
+        let reply = tokio::time::timeout(
+            timeout,
+            redis::cmd("PING").query_async::<String>(&mut connection),
+        )
+        .await;
+        let failure = match reply {
+            Ok(Ok(_)) => return true,
+            Ok(Err(error)) => category(&error),
+            Err(_) => "timed out",
+        };
+        self.drop_connection(generation, failure);
+        false
     }
 
     async fn connect(&self) -> RedisResult<Connection> {
@@ -145,18 +166,33 @@ impl Shared {
         }
     }
 
+    /// Returns when the connection is reported lost or fails a periodic health ping, which is
+    /// what detects a silent partition (no reset, no reply).
+    async fn watch(&self, connection: Connection, generation: u64) {
+        loop {
+            tokio::select! {
+                () = self.reconnect.notified() => return,
+                () = tokio::time::sleep(self.config.health_interval) => {
+                    if !self.health_check(connection.clone(), generation).await {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     /// Keeps one connection alive: reconnects with 0.5 s to 30 s exponential backoff.
     async fn supervise(self: Arc<Self>) {
         let mut delay = BACKOFF_START;
         loop {
             match self.connect().await {
                 Ok(connection) => {
-                    self.set_up(connection);
+                    let generation = self.set_up(connection.clone());
                     delay = BACKOFF_START;
-                    self.reconnect.notified().await;
+                    self.watch(connection, generation).await;
                 }
                 Err(error) => {
-                    self.set_down(self.redact(&error.to_string()));
+                    self.set_down(category(&error).to_owned());
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(BACKOFF_MAX);
                 }
@@ -201,6 +237,7 @@ impl RedisClient {
             config,
             state: Mutex::new(State {
                 connection: None,
+                generation: 0,
                 status: RedisStatus::Down {
                     since: jiff::Timestamp::now(),
                     error: "not connected yet".to_owned(),
@@ -231,21 +268,21 @@ impl RedisClient {
 
     /// Round-trip time of `PING`.
     pub async fn ping(&self) -> Result<Duration, RedisError> {
-        let mut connection = self.connection()?;
+        let (mut connection, generation) = self.connection()?;
         let started = Instant::now();
         let reply: RedisResult<String> = redis::cmd("PING").query_async(&mut connection).await;
-        reply.map_err(|error| self.fail(&error))?;
+        reply.map_err(|error| self.fail(&error, generation))?;
         Ok(started.elapsed())
     }
 
     /// Id of the connection that serves the next command (`CLIENT ID`).
     pub async fn connection_id(&self) -> Result<i64, RedisError> {
-        let mut connection = self.connection()?;
+        let (mut connection, generation) = self.connection()?;
         let reply: RedisResult<i64> = redis::cmd("CLIENT")
             .arg("ID")
             .query_async(&mut connection)
             .await;
-        reply.map_err(|error| self.fail(&error))
+        reply.map_err(|error| self.fail(&error, generation))
     }
 
     /// Runs `script` via `EVALSHA`, loading it first when the server does not know it. Keys
@@ -257,35 +294,62 @@ impl RedisClient {
         args: &[Vec<u8>],
     ) -> Result<Value, RedisError> {
         ensure_one_slot(keys)?;
-        let mut connection = self.connection()?;
+        let (mut connection, generation) = self.connection()?;
         let reply: RedisResult<Value> = script
             .invocation(keys, args)
             .invoke_async(&mut connection)
             .await;
-        reply.map_err(|error| self.fail(&error))
+        reply.map_err(|error| self.fail(&error, generation))
     }
 
-    fn connection(&self) -> Result<Connection, RedisError> {
-        self.inner
-            .shared
-            .lock()
+    fn connection(&self) -> Result<(Connection, u64), RedisError> {
+        let state = self.inner.shared.lock();
+        state
             .connection
             .clone()
+            .map(|connection| (connection, state.generation))
             .ok_or(RedisError::Down)
     }
 
-    /// Maps a driver error; a broken connection is dropped so the supervisor replaces it.
-    fn fail(&self, error: &redis::RedisError) -> RedisError {
-        let shared = &self.inner.shared;
+    /// Maps a driver error to a fixed category; a broken connection is dropped so the
+    /// supervisor replaces it. A timeout leaves the connection to the health check.
+    fn fail(&self, error: &redis::RedisError, generation: u64) -> RedisError {
         if error.is_timeout() {
             return RedisError::Timeout;
         }
-        let message = shared.redact(&error.to_string());
+        let message = category(error);
         if error.is_io_error() || error.is_connection_dropped() {
-            shared.connection_lost(message);
+            self.inner.shared.connection_lost(generation, message);
             return RedisError::Down;
         }
-        RedisError::Command(message)
+        RedisError::Command(message.to_owned())
+    }
+}
+
+/// Fixed description of a driver error. Driver message text is never passed on: it can echo
+/// connection details such as the user name or password from the URL.
+fn category(error: &redis::RedisError) -> &'static str {
+    if error.is_timeout() {
+        return "timed out";
+    }
+    if error.is_connection_refusal() {
+        return "connection refused";
+    }
+    match error.kind() {
+        ErrorKind::Io => "connection failed",
+        ErrorKind::AuthenticationFailed => "authentication failed",
+        ErrorKind::InvalidClientConfig => "invalid client configuration",
+        ErrorKind::Parse | ErrorKind::UnexpectedReturnType => "unexpected reply",
+        ErrorKind::Server(ServerErrorKind::NoScript) => "script not loaded",
+        ErrorKind::Server(ServerErrorKind::CrossSlot) => "keys span slots",
+        ErrorKind::Server(ServerErrorKind::NoPerm) => "permission denied",
+        ErrorKind::Server(ServerErrorKind::BusyLoading) => "server loading",
+        ErrorKind::Server(ServerErrorKind::ReadOnly) => "server read-only",
+        ErrorKind::Server(ServerErrorKind::ResponseError | ServerErrorKind::ExecAbort) => {
+            "server rejected command"
+        }
+        ErrorKind::Server(_) => "server error",
+        _ => "redis error",
     }
 }
 
