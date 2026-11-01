@@ -16,6 +16,8 @@ use crate::revision::bump;
 /// The job name whose advisory lock serializes seed imports.
 const SEED_JOB: &str = "seed_import";
 
+const GROUP_NAME_INDEX: &str = "model_groups_owner_name";
+
 /// Imports seed rows through the admin pool.
 #[derive(Debug, Clone)]
 pub struct PgSeedRepo {
@@ -34,9 +36,13 @@ fn db(e: impl std::fmt::Display) -> SeedRepoError {
     SeedRepoError::Db(e.to_string())
 }
 
-fn credential_error(e: CredentialRepoError) -> SeedRepoError {
+fn credential_error(e: CredentialRepoError, name: &str) -> SeedRepoError {
     match e {
         CredentialRepoError::StaleKek => SeedRepoError::StaleKek,
+        CredentialRepoError::DuplicateName => SeedRepoError::NameConflict {
+            kind: "credential",
+            name: name.to_owned(),
+        },
         other => db(other),
     }
 }
@@ -52,7 +58,20 @@ async fn insert_model_group(
     )
     .execute(conn)
     .await
-    .map_err(db)?;
+    .map_err(|e| {
+        let duplicate = e
+            .as_database_error()
+            .and_then(|d| d.constraint())
+            .is_some_and(|c| c == GROUP_NAME_INDEX);
+        if duplicate {
+            SeedRepoError::NameConflict {
+                kind: "model_group",
+                name: row.name.clone(),
+            }
+        } else {
+            db(e)
+        }
+    })?;
     Ok(())
 }
 
@@ -86,10 +105,10 @@ async fn write_rows(
     for credential in &rows.credentials {
         require_active_kek(conn, &credential.sealed)
             .await
-            .map_err(credential_error)?;
+            .map_err(|e| credential_error(e, &credential.name))?;
         insert_row(conn, credential)
             .await
-            .map_err(credential_error)?;
+            .map_err(|e| credential_error(e, &credential.name))?;
     }
     for group in &rows.model_groups {
         insert_model_group(conn, group).await?;

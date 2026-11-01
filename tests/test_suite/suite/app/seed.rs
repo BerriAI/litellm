@@ -1,3 +1,4 @@
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,7 +7,7 @@ use litellm_app::config::seed::{
     SeedDocument, SeedError, SeedImporter, parse_seed, seed_sha256, validate,
 };
 use litellm_app::secrets::{CredentialService, PlaintextCache};
-use litellm_domain::credential::{CredentialError, parse_payload};
+use litellm_domain::credential::{CredentialError, CredentialKind, parse_payload};
 use litellm_domain::ids::InstanceId;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::kek::PgKekStore;
@@ -225,6 +226,41 @@ fn validation_errors() {
 }
 
 #[test]
+fn secrets_in_kind_or_payload_never_reach_errors() {
+    let secret = "sk-live-leaky-1234567890";
+    for text in [
+        format!("[[credentials]]\nname = \"c\"\nkind = \"api_key\"\npayload = \"{secret}\"\n"),
+        format!(
+            "[[credentials]]\nname = \"c\"\nkind = \"{secret}\"\npayload = {{ api_key = \"x\" }}\n"
+        ),
+        format!(
+            "[[credentials]]\nname = \"c\"\nkind = 7\npayload = {{ api_key = \"{secret}\" }}\n"
+        ),
+    ] {
+        let error = match parse_seed(&text) {
+            Ok(doc) => validate(&doc).unwrap_err(),
+            Err(error) => error,
+        };
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains(secret), "{shown}");
+    }
+    let error = rejected(&format!(
+        "[[credentials]]\nname = \"c\"\nkind = \"api_key\"\npayload = \"{secret}\"\n"
+    ));
+    assert!(
+        matches!(&error, SeedError::Credential { name, .. } if name == "c"),
+        "{error:?}"
+    );
+    let error = rejected(&format!(
+        "[[credentials]]\nname = \"c\"\nkind = \"{secret}\"\npayload = {{}}\n"
+    ));
+    assert!(
+        matches!(&error, SeedError::Credential { name, .. } if name == "c"),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn parse_errors_never_quote_the_file() {
     let secret = "leaky-secret-value-5678";
     let text = format!(
@@ -343,10 +379,11 @@ async fn seeded_credentials_open_with_active_kek() {
                 .find(|r| r.name == seed.name)
                 .unwrap();
             assert_eq!(row.owner_org, None);
-            assert_eq!(row.kind, seed.kind);
+            let kind = CredentialKind::from_str(&seed.kind).unwrap();
+            assert_eq!(row.kind, kind);
             assert_eq!(row.sealed.kek_id, kek(KEK));
             let expected =
-                parse_payload(seed.kind, &serde_json::to_vec(&seed.payload).unwrap()).unwrap();
+                parse_payload(kind, &serde_json::to_vec(&seed.payload).unwrap()).unwrap();
             assert_eq!(service.open(row).await.unwrap(), expected);
         }
 
@@ -401,6 +438,67 @@ async fn import_under_a_stale_kek_writes_nothing() {
         assert_eq!(error, SeedError::Repo(SeedRepoError::StaleKek));
         assert_eq!(h.counts().await, (0, 0, 0, 0));
         assert_eq!(h.global_revision().await, before);
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pre_existing_names_are_a_conflict_and_roll_back() {
+    bounded(async {
+        let h = harness("seed_conflict").await;
+        let text = seed_text("sk-seed-conflict");
+        let group = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO model_groups (id, name) VALUES ($1, 'gpt-4o')",
+            litellm_infra_postgres::ids::to_uuid(group)
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let error = h.import(&text).await.unwrap_err();
+        assert_eq!(
+            error,
+            SeedError::Repo(SeedRepoError::NameConflict {
+                kind: "model_group",
+                name: "gpt-4o".to_owned()
+            })
+        );
+        // The credentials written before the conflict were rolled back.
+        assert_eq!(h.counts().await, (0, 1, 0, 0));
+
+        sqlx::query!(
+            "DELETE FROM model_groups WHERE id = $1",
+            litellm_infra_postgres::ids::to_uuid(group)
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let service = CredentialService::new(
+            PgCredentialRepo::new(&h.pools),
+            ring(KEK, &h.material),
+            Arc::new(PlaintextCache::new(Duration::from_secs(300), 1_000)),
+        );
+        service
+            .create(
+                litellm_ports::config::ConfigScope::Global,
+                None,
+                "openai-main",
+                CredentialKind::ApiKey,
+                br#"{"api_key":"sk-existing"}"#,
+                &kek(KEK),
+            )
+            .await
+            .unwrap();
+        let error = h.import(&text).await.unwrap_err();
+        assert_eq!(
+            error,
+            SeedError::Repo(SeedRepoError::NameConflict {
+                kind: "credential",
+                name: "openai-main".to_owned()
+            })
+        );
+        assert_eq!(h.counts().await, (1, 0, 0, 0));
         h.close().await;
     })
     .await;

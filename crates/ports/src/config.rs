@@ -280,6 +280,9 @@ pub enum SeedRepoError {
     /// A credential is not sealed under the active KEK of `kek_state` (D42).
     #[error("seed credential is not sealed under the active kek")]
     StaleKek,
+    /// A row of the same owner and name already exists although no seed was imported.
+    #[error("seed {kind} `{name}` already exists in the database")]
+    NameConflict { kind: &'static str, name: String },
     #[error("database error: {0}")]
     Db(String),
 }
