@@ -67,6 +67,9 @@ end
 
 -- Adds `delta` to the slot holding window `reserved` (current or previous), never below 0. When
 -- that window is gone, an increase is charged to the current window and a decrease dropped.
+-- The stored hash is not rotated first: a stored window that is stale (`w == reserved + 1` while
+-- Redis is already further on) is still adjusted, which is harmless because the next rotation
+-- forgets it, exactly as `rotate` would.
 local function adjust_window(key, reserved, delta)
   if delta == 0 then
     return

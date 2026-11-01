@@ -269,6 +269,25 @@ fn settle(in_range: bool, reserved: u64, actual: u64) -> Result<SettleTarget, Ra
     })
 }
 
+/// Takes `amount` back out of the window it was counted in (compensation, appendix A.3.3.1
+/// D-C2): the current slot while `state` is still in `window`, the previous slot one window
+/// later, never below 0. A window `state` no longer holds is left as is: it counts no more.
+pub fn uncount(state: WindowState, window: u64, amount: u64) -> WindowState {
+    if state.window_index == window {
+        WindowState {
+            current: state.current.saturating_sub(amount),
+            ..state
+        }
+    } else if window.checked_add(1) == Some(state.window_index) {
+        WindowState {
+            previous: state.previous.saturating_sub(amount),
+            ..state
+        }
+    } else {
+        state
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputTokens {
     pub uncached: u64,

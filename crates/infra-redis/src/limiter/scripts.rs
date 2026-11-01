@@ -7,9 +7,11 @@ use std::time::Duration;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use litellm_domain::admission::priority::{class_limit, saturation_reached_at};
+use litellm_domain::limits::RATE_LIMIT_MAX;
 use litellm_domain::ratelimit::{self, LimitCheck, SettleTarget, SlidingCounts, WindowSpec};
 use litellm_ports::limits::{
-    LimitKind, LimiterError, PriorityCheck, Rejection, ScopeGrant, ScopeRequest, window_usage,
+    GrantedClass, LimitKind, LimiterError, PriorityCheck, Rejection, ScopeGrant, ScopeRequest,
+    window_usage,
 };
 use redis::Value;
 
@@ -88,23 +90,8 @@ pub struct AdmitMode<'a> {
 /// The outcome of one scope's `scope_admit` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScopeOutcome {
-    Admitted(Box<AdmittedScope>),
+    Admitted(Box<ScopeGrant>),
     Rejected(Rejection),
-}
-
-/// An admitted scope: its grant and the window each counter was written to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AdmittedScope {
-    pub grant: ScopeGrant,
-    windows: Windows,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Windows {
-    rpm: u64,
-    tpm: u64,
-    class_rpm: u64,
-    class_tpm: u64,
 }
 
 fn arg(value: impl ToString) -> Vec<u8> {
@@ -155,12 +142,31 @@ fn priority_args(
     )
 }
 
-/// The `scope_admit` call of one scope.
+/// Refuses costs the scripts cannot count as intended: a request counts 0 or 1 in rpm, and a
+/// token cost above `RATE_LIMIT_MAX` could leave the exact range of Lua doubles (D12).
+fn validate(req: &ScopeRequest) -> Result<(), LimiterError> {
+    if req.rpm_cost > 1 {
+        return Err(LimiterError::InvalidRequest(format!(
+            "rpm cost {} is not 0 or 1",
+            req.rpm_cost
+        )));
+    }
+    if req.tpm_cost > RATE_LIMIT_MAX {
+        return Err(LimiterError::InvalidRequest(format!(
+            "token cost {} exceeds {RATE_LIMIT_MAX}",
+            req.tpm_cost
+        )));
+    }
+    Ok(())
+}
+
+/// The `scope_admit` call of one scope; an out-of-range cost is refused before anything is sent.
 pub fn admit_call(
     keys: &ScopeKeys,
     req: &ScopeRequest,
     mode: &AdmitMode<'_>,
 ) -> Result<ScriptCall, LimiterError> {
+    validate(req)?;
     let day0 = (mode.local_now_ms / WindowSpec::DAY.length_ms).saturating_sub(1);
     let mut names = vec![keys.rpm.clone(), keys.tpm.clone()];
     for offset in 0..3 {
@@ -228,14 +234,7 @@ pub(crate) fn counter_call(
 }
 
 /// The `scope_compensate` call that rolls back one admitted scope.
-pub(crate) fn compensate_call(
-    keys: &ScopeKeys,
-    req: &ScopeRequest,
-    admitted: &AdmittedScope,
-    token: &str,
-) -> ScriptCall {
-    let grant = &admitted.grant;
-    let windows = admitted.windows;
+pub(crate) fn compensate_call(keys: &ScopeKeys, grant: &ScopeGrant, token: &str) -> ScriptCall {
     let mut names = vec![
         keys.rpm.clone(),
         keys.tpm.clone(),
@@ -248,17 +247,17 @@ pub(crate) fn compensate_call(
         Vec::new()
     };
     let mut args = vec![
-        arg(windows.rpm),
-        arg(req.rpm_cost),
-        arg(windows.tpm),
-        arg(req.tpm_cost),
+        arg(grant.rpm_window),
+        arg(grant.rpm_cost),
+        arg(grant.window_index),
+        arg(grant.reserved_tokens),
         permit,
     ];
-    if let Some(class) = &grant.priority_class {
-        names.push(keys.class_rpm(class));
-        names.push(keys.class_tpm(class));
-        args.push(arg(windows.class_rpm));
-        args.push(arg(windows.class_tpm));
+    if let Some(class) = &grant.priority {
+        names.push(keys.class_rpm(&class.class));
+        names.push(keys.class_tpm(&class.class));
+        args.push(arg(class.rpm_window));
+        args.push(arg(class.tpm_window));
     }
     ScriptCall { keys: names, args }
 }
@@ -303,8 +302,8 @@ pub(crate) fn settle_call(
         return Ok(None);
     }
     let mut names = vec![keys.tpm.clone(), keys.tpd(grant.day), keys.tpd(today)];
-    if let Some(class) = &grant.priority_class {
-        names.push(keys.class_tpm(class));
+    if let Some(class) = &grant.priority {
+        names.push(keys.class_tpm(&class.class));
     }
     let (window_op, window_amount) = target_args(window);
     let (day_op, day_amount) = target_args(day);
@@ -478,22 +477,19 @@ pub fn outcome(req: &ScopeRequest, reply: &Value) -> Result<ScopeOutcome, Limite
             let grant = ScopeGrant {
                 scope: req.scope.clone(),
                 window_index: tpm.0,
+                rpm_window: rpm.0,
                 day: day_of(day)?,
+                rpm_cost: req.rpm_cost,
                 reserved_tokens: req.tpm_cost,
                 permit,
-                priority_class: req.priority.as_ref().map(|p| p.class.clone()),
+                priority: req.priority.as_ref().map(|p| GrantedClass {
+                    class: p.class.clone(),
+                    rpm_window: class_windows.0,
+                    tpm_window: class_windows.1,
+                }),
                 usage: window_usage(req.scope.clone(), limits.rpm, rpm.1, limits.tpm, tpm.1),
             };
-            let windows = Windows {
-                rpm: rpm.0,
-                tpm: tpm.0,
-                class_rpm: class_windows.0,
-                class_tpm: class_windows.1,
-            };
-            Ok(ScopeOutcome::Admitted(Box::new(AdmittedScope {
-                grant,
-                windows,
-            })))
+            Ok(ScopeOutcome::Admitted(Box::new(grant)))
         }
     }
 }
