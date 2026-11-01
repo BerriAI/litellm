@@ -2,6 +2,30 @@
 #![forbid(unsafe_code)]
 //! Pure domain rules and models; depends on no I/O crates.
 
+/// Persisted-name pair for a unit-variant enum: `$method()` and `FromStr` share one table (SSOT).
+macro_rules! persisted_names {
+    ($ty:ident, $method:ident, { $($variant:ident => $name:literal),+ $(,)? }) => {
+        impl $ty {
+            pub fn $method(&self) -> &'static str {
+                match self {
+                    $($ty::$variant => $name,)+
+                }
+            }
+        }
+
+        impl ::std::str::FromStr for $ty {
+            type Err = $crate::UnknownVariant;
+
+            fn from_str(s: &str) -> Result<$ty, $crate::UnknownVariant> {
+                match s {
+                    $($name => Ok($ty::$variant),)+
+                    _ => Err($crate::UnknownVariant(s.to_owned())),
+                }
+            }
+        }
+    };
+}
+
 pub mod authz;
 pub mod billing;
 pub mod cost;
