@@ -1,0 +1,102 @@
+//! Gating of tests that need live external dependencies (cloud credentials, network).
+
+use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::Path;
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+use crate::{SupportError, workspace_root};
+
+const MODE_VAR: &str = "LITELLM_TEST_MODE";
+
+/// How missing live dependencies are treated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestMode {
+    /// Missing dependencies skip the test (recorded in `skipped.tsv`).
+    Local,
+    /// Missing dependencies fail the test.
+    Release,
+    /// Like `Release`, used when recording live fixtures.
+    Record,
+}
+
+/// Reads `LITELLM_TEST_MODE` (unset means `local`).
+pub fn mode() -> Result<TestMode, SupportError> {
+    match std::env::var(MODE_VAR).as_deref() {
+        Err(_) | Ok("local") => Ok(TestMode::Local),
+        Ok("release") => Ok(TestMode::Release),
+        Ok("record") => Ok(TestMode::Record),
+        Ok(other) => Err(SupportError::InvalidTestMode(other.to_owned())),
+    }
+}
+
+/// Returns `true` when nothing is missing. Otherwise `Local` appends
+/// `<test>\tmissing: A,B` to `skip_log` and returns `false`; other modes fail.
+pub fn evaluate(
+    mode: TestMode,
+    test: &str,
+    missing: &[&str],
+    skip_log: &Path,
+) -> Result<bool, SupportError> {
+    if missing.is_empty() {
+        return Ok(true);
+    }
+    let joined = missing.join(",");
+    if mode != TestMode::Local {
+        return Err(SupportError::MissingLiveDependency {
+            test: test.to_owned(),
+            missing: missing.iter().map(|m| (*m).to_owned()).collect(),
+        });
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(skip_log)?;
+    writeln!(file, "{test}\tmissing: {joined}")?;
+    eprintln!("SKIPPED {test}: missing {joined}");
+    Ok(false)
+}
+
+static SKIP_LOG: OnceLock<std::path::PathBuf> = OnceLock::new();
+static SKIP_LOG_INIT: Mutex<()> = Mutex::new(());
+
+/// `dist/test_suite/skipped.tsv`, truncated on the first call in each test process.
+pub fn skip_log() -> Result<&'static Path, SupportError> {
+    if let Some(path) = SKIP_LOG.get() {
+        return Ok(path);
+    }
+    let _guard = SKIP_LOG_INIT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(path) = SKIP_LOG.get() {
+        return Ok(path);
+    }
+    let dir = workspace_root().join("dist/test_suite");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("skipped.tsv");
+    std::fs::File::create(&path)?;
+    Ok(SKIP_LOG.get_or_init(|| path))
+}
+
+/// Collects `vars` from the environment: all present gives `Some`; otherwise the test is
+/// skipped (`Local`, `None`) or fails (`Release`/`Record`).
+pub fn require(
+    test: &str,
+    vars: &[&str],
+) -> Result<Option<BTreeMap<String, String>>, SupportError> {
+    let mut found = BTreeMap::new();
+    let mut missing = Vec::new();
+    for var in vars {
+        match std::env::var(var) {
+            Ok(value) => {
+                found.insert((*var).to_owned(), value);
+            }
+            Err(_) => missing.push(*var),
+        }
+    }
+    let ok = if missing.is_empty() {
+        true
+    } else {
+        evaluate(mode()?, test, &missing, skip_log()?)?
+    };
+    Ok(ok.then_some(found))
+}

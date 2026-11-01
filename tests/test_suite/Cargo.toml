@@ -18,22 +18,25 @@ harness = true
 [dependencies]
 serde_json.workspace = true
 thiserror.workspace = true
+xtask.workspace = true
+ulid.workspace = true
+tokio.workspace = true
+redis.workspace = true
+url.workspace = true
+serial_test.workspace = true
 
 [dev-dependencies]
 litellm-util.workspace = true
 litellm-domain.workspace = true
-xtask.workspace = true
 serde.workspace = true
 toml.workspace = true
 rstest.workspace = true
 proptest.workspace = true
-tokio.workspace = true
 bytes.workspace = true
 tokio-util.workspace = true
 futures-util.workspace = true
 rust_decimal.workspace = true
 jiff.workspace = true
-ulid.workspace = true
 aws-smithy-eventstream.workspace = true
 aws-smithy-types.workspace = true
 
