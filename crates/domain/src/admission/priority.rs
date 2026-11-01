@@ -4,21 +4,26 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::ratelimit::WindowSpec;
 
 /// Admission settings of one model group, stored as `model_groups.admission` JSONB (D14).
 /// Missing fields take the v3 defaults; deserialization rejects unknown fields, so a
-/// misspelled stored setting fails to load instead of silently taking its default.
+/// misspelled stored setting fails to load instead of silently taking its default. Shares
+/// are checked in both directions: an out-of-range share fails to deserialize and to serialize,
+/// so no write path can store a value the snapshot would refuse to load.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GroupAdmission {
     /// Reserved share of the group's rpm/tpm per priority class label; every share is in [0, 1].
-    #[serde(deserialize_with = "reservation_shares")]
+    #[serde(
+        deserialize_with = "reservation_shares",
+        serialize_with = "serialize_reservation_shares"
+    )]
     pub priority_reservation: BTreeMap<String, Decimal>,
     /// Share of requests without a reserved class (default 0.25).
-    #[serde(deserialize_with = "share")]
+    #[serde(deserialize_with = "share", serialize_with = "serialize_share")]
     pub default_priority: Decimal,
     /// Group saturation at or above which the shares are enforced (default 0.50).
     pub saturation_threshold: Decimal,
@@ -26,15 +31,16 @@ pub struct GroupAdmission {
     pub default_max_output_tokens: Option<u64>,
 }
 
-fn check_share<E: serde::de::Error>(value: Decimal) -> Result<Decimal, E> {
+fn check_share(value: Decimal) -> Result<Decimal, String> {
     if value < Decimal::ZERO || value > Decimal::ONE {
-        return Err(E::custom(format!("share {value} is outside [0, 1]")));
+        return Err(format!("share {value} is outside [0, 1]"));
     }
     Ok(value)
 }
 
 fn share<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Error> {
     check_share(<Decimal as Deserialize>::deserialize(deserializer)?)
+        .map_err(serde::de::Error::custom)
 }
 
 fn reservation_shares<'de, D: Deserializer<'de>>(
@@ -42,9 +48,24 @@ fn reservation_shares<'de, D: Deserializer<'de>>(
 ) -> Result<BTreeMap<String, Decimal>, D::Error> {
     let shares = BTreeMap::<String, Decimal>::deserialize(deserializer)?;
     for value in shares.values() {
-        check_share::<D::Error>(*value)?;
+        check_share(*value).map_err(serde::de::Error::custom)?;
     }
     Ok(shares)
+}
+
+fn serialize_share<S: Serializer>(value: &Decimal, serializer: S) -> Result<S::Ok, S::Error> {
+    let value = check_share(*value).map_err(serde::ser::Error::custom)?;
+    Serialize::serialize(&value, serializer)
+}
+
+fn serialize_reservation_shares<S: Serializer>(
+    shares: &BTreeMap<String, Decimal>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    for value in shares.values() {
+        check_share(*value).map_err(serde::ser::Error::custom)?;
+    }
+    Serialize::serialize(shares, serializer)
 }
 
 impl Default for GroupAdmission {

@@ -53,7 +53,7 @@ impl TryFrom<BudgetShape> for Budget {
 }
 
 impl Budget {
-    fn validate(&self) -> Result<(), LimitPolicyError> {
+    pub fn validate(&self) -> Result<(), LimitPolicyError> {
         if self.hard_limit.is_some_and(|m| m.is_negative()) {
             return Err(LimitPolicyError::NegativeLimit {
                 field: "hard_limit",
@@ -129,20 +129,7 @@ impl TryFrom<RateLimitsShape> for RateLimits {
     type Error = LimitPolicyError;
 
     fn try_from(shape: RateLimitsShape) -> Result<RateLimits, LimitPolicyError> {
-        for (field, value) in [("rpm", shape.rpm), ("tpm", shape.tpm), ("tpd", shape.tpd)] {
-            if value.is_some_and(|v| v > RATE_LIMIT_MAX) {
-                return Err(LimitPolicyError::RateTooLarge { field });
-            }
-        }
-        if shape
-            .max_concurrency
-            .is_some_and(|v| v > MAX_CONCURRENCY_MAX)
-        {
-            return Err(LimitPolicyError::RateTooLarge {
-                field: "max_concurrency",
-            });
-        }
-        Ok(RateLimits {
+        let rates = RateLimits {
             rpm: shape.rpm,
             tpm: shape.tpm,
             tpm_basis: shape.tpm_basis,
@@ -150,7 +137,28 @@ impl TryFrom<RateLimitsShape> for RateLimits {
             tpd: shape.tpd,
             enforce: shape.enforce,
             count_cache_read: shape.count_cache_read,
-        })
+        };
+        rates.validate()?;
+        Ok(rates)
+    }
+}
+
+impl RateLimits {
+    pub fn validate(&self) -> Result<(), LimitPolicyError> {
+        for (field, value) in [("rpm", self.rpm), ("tpm", self.tpm), ("tpd", self.tpd)] {
+            if value.is_some_and(|v| v > RATE_LIMIT_MAX) {
+                return Err(LimitPolicyError::RateTooLarge { field });
+            }
+        }
+        if self
+            .max_concurrency
+            .is_some_and(|v| v > MAX_CONCURRENCY_MAX)
+        {
+            return Err(LimitPolicyError::RateTooLarge {
+                field: "max_concurrency",
+            });
+        }
+        Ok(())
     }
 }
 
@@ -169,4 +177,20 @@ pub struct LimitPolicy {
     /// Per-resource (model-level) rate limits, same pair shape as `resource_budgets`.
     #[serde(default, with = "crate::serde_pairs")]
     pub resource_rates: BTreeMap<ResourceRef, RateLimits>,
+}
+
+impl LimitPolicy {
+    /// Checks every budget and rate limit of a policy built in memory (a deserialized policy
+    /// is already valid); the management write paths call it before storing (§6.1).
+    pub fn validate(&self) -> Result<(), LimitPolicyError> {
+        let budgets = self.budget.iter().chain(self.resource_budgets.values());
+        for budget in budgets {
+            budget.validate()?;
+        }
+        let rates = self.rate.iter().chain(self.resource_rates.values());
+        for rate in rates {
+            rate.validate()?;
+        }
+        Ok(())
+    }
 }

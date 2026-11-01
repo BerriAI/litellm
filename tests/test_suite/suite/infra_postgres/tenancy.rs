@@ -2,7 +2,7 @@
 
 mod schema {
     use litellm_infra_postgres::ids::to_uuid;
-    use litellm_test_suite::pg::TestDb;
+    use litellm_test_suite::pg::{TestDb, sqlstate};
     use litellm_test_suite::tenant::{
         FixtureIds, TenantFixture, fixture_key_hash, fixture_key_prefix,
     };
@@ -11,12 +11,6 @@ mod schema {
     use ulid::Ulid;
 
     use crate::support::bounded;
-
-    fn sqlstate(err: sqlx::Error) -> Option<String> {
-        err.as_database_error()
-            .and_then(|e| e.code())
-            .map(|c| c.into_owned())
-    }
 
     struct Tenancy {
         _db: TestDb,
@@ -475,6 +469,162 @@ mod schema {
                 .await
                 .unwrap_err();
             assert_eq!(sqlstate(err).as_deref(), Some("23505"));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn key_project_must_belong_to_the_key_team() {
+        bounded(async {
+            let t = tenancy("tenancy_key_project").await;
+            let other = TenantFixture::insert_org_team_key(&t.pool).await.unwrap();
+            let foreign_project = to_uuid(Ulid::new());
+            sqlx::query!(
+                "INSERT INTO projects (id, org_id, team_id, name) VALUES ($1, $2, $3, 'p')",
+                foreign_project,
+                to_uuid(other.org),
+                to_uuid(other.team)
+            )
+            .execute(&t.pool)
+            .await
+            .unwrap();
+            let own_project = t.insert_project().await;
+            for (project, expected) in [(foreign_project, Some("23503")), (own_project, None)] {
+                let id = Ulid::new();
+                let res = sqlx::query!(
+                    "INSERT INTO api_keys (id, org_id, team_id, project_id, state, owner_user_id, \
+                     key_hash, key_prefix, issued_at) \
+                     VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, now())",
+                    to_uuid(id),
+                    t.org(),
+                    t.team(),
+                    project,
+                    t.user(),
+                    fixture_key_hash(id),
+                    fixture_key_prefix(id)
+                )
+                .execute(&t.pool)
+                .await;
+                assert_eq!(res.err().and_then(sqlstate).as_deref(), expected);
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn user_email_is_unique_case_insensitively_among_live_users() {
+        bounded(async {
+            let t = tenancy("tenancy_user_email").await;
+            let insert = |email: &'static str| {
+                let pool = t.pool.clone();
+                async move {
+                    sqlx::query!(
+                        "INSERT INTO users (id, email) VALUES ($1, $2)",
+                        to_uuid(Ulid::new()),
+                        email
+                    )
+                    .execute(&pool)
+                    .await
+                }
+            };
+            insert("Alice@Example.test").await.unwrap();
+            let err = insert("alice@example.TEST").await.unwrap_err();
+            assert_eq!(sqlstate(err).as_deref(), Some("23505"));
+            sqlx::query!(
+                "UPDATE users SET deleted_at = now() WHERE lower(email) = 'alice@example.test'"
+            )
+            .execute(&t.pool)
+            .await
+            .unwrap();
+            insert("alice@example.test").await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn tag_names_are_unique_per_org_among_live_tags() {
+        bounded(async {
+            let t = tenancy("tenancy_tag_names").await;
+            let other = TenantFixture::insert_org_team_key(&t.pool).await.unwrap();
+            let insert = |org: Uuid| {
+                let pool = t.pool.clone();
+                async move {
+                    sqlx::query!(
+                        "INSERT INTO tags (id, org_id, name) VALUES ($1, $2, 'prod')",
+                        to_uuid(Ulid::new()),
+                        org
+                    )
+                    .execute(&pool)
+                    .await
+                }
+            };
+            insert(t.org()).await.unwrap();
+            let err = insert(t.org()).await.unwrap_err();
+            assert_eq!(sqlstate(err).as_deref(), Some("23505"));
+            insert(to_uuid(other.org)).await.unwrap();
+            sqlx::query!(
+                "UPDATE tags SET deleted_at = now() WHERE org_id = $1",
+                t.org()
+            )
+            .execute(&t.pool)
+            .await
+            .unwrap();
+            insert(t.org()).await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn end_user_external_id_is_1_to_512_characters() {
+        bounded(async {
+            let t = tenancy("tenancy_end_user_external_id").await;
+            for (external_id, expected) in [
+                (String::new(), Some("23514")),
+                ("x".repeat(513), Some("23514")),
+                ("x".repeat(512), None),
+                ("y".to_owned(), None),
+            ] {
+                let res = sqlx::query!(
+                    "INSERT INTO end_users (id, org_id, external_id) VALUES ($1, $2, $3)",
+                    to_uuid(Ulid::new()),
+                    t.org(),
+                    external_id
+                )
+                .execute(&t.pool)
+                .await;
+                assert_eq!(
+                    res.err().and_then(sqlstate).as_deref(),
+                    expected,
+                    "length {}",
+                    external_id.len()
+                );
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn team_ptu_share_is_in_zero_exclusive_to_one() {
+        bounded(async {
+            let t = tenancy("tenancy_ptu_share").await;
+            for (share, expected) in [
+                ("0", Some("23514")),
+                ("-0.1", Some("23514")),
+                ("1.01", Some("23514")),
+                ("0.01", None),
+                ("1", None),
+            ] {
+                let res = sqlx::query!(
+                    "INSERT INTO teams (id, org_id, name, ptu_share) VALUES ($1, $2, $3, $4::numeric)",
+                    to_uuid(Ulid::new()),
+                    t.org(),
+                    format!("ptu-{share}"),
+                    rust_decimal::Decimal::from_str_exact(share).unwrap()
+                )
+                .execute(&t.pool)
+                .await;
+                assert_eq!(res.err().and_then(sqlstate).as_deref(), expected, "{share}");
+            }
         })
         .await;
     }

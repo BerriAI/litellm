@@ -2,7 +2,7 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 use litellm_infra_postgres::partitions::{PartitionedTable, default_rows, drop_before, ensure};
-use litellm_test_suite::pg::TestDb;
+use litellm_test_suite::pg::{TestDb, sqlstate};
 use sqlx::PgPool;
 
 use super::bounded;
@@ -43,12 +43,6 @@ async fn table_exists(pool: &PgPool, name: &str) -> bool {
         .fetch_one(pool)
         .await
         .unwrap()
-}
-
-fn sqlstate(err: sqlx::Error) -> Option<String> {
-    err.as_database_error()
-        .and_then(|e| e.code())
-        .map(|c| c.into_owned())
 }
 
 #[tokio::test]

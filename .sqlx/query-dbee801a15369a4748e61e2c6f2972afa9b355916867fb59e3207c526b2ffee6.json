@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO service_accounts (id, org_id, team_id, name, role, created_by_user_id)\n             SELECT $1, org_id, id, $3, $4, $5 FROM teams WHERE id = $2 AND deleted_at IS NULL\n             RETURNING org_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "dbee801a15369a4748e61e2c6f2972afa9b355916867fb59e3207c526b2ffee6"
+}

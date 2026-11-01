@@ -135,3 +135,10 @@ pub async fn terminate_own_backends(
     .await?;
     u64::try_from(killed).map_err(|_| SupportError::Command(format!("negative count {killed}")))
 }
+
+/// The SQLSTATE code of `err` when it is a database error.
+pub fn sqlstate(err: sqlx::Error) -> Option<String> {
+    err.as_database_error()
+        .and_then(|e| e.code())
+        .map(|c| c.into_owned())
+}

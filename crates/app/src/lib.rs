@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 //! Application layer: use-case orchestration over `domain` and `ports`.
 
+pub mod admin;
 pub mod catalog;
 pub mod config;
 pub mod jobs;

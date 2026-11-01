@@ -1,0 +1,283 @@
+//! Tenancy use cases (design §6.1, §6.3, §8.11.2 P2 subset; plan Task 14, D17, D30).
+//!
+//! Every use case builds the authorization [`Target`] from database rows
+//! ([`TenancyRepo::load_target`], roadmap P10 carry (1)), authorizes the actor against it, and
+//! for writes that grant or touch a role also checks the role ceiling against the same
+//! `Target` (roadmap P10 carry (2)). Input is validated before anything is stored.
+
+use litellm_domain::admission::tags::validate_tag_name;
+use litellm_domain::authz::{
+    Action, AdminResource, Caller, Decision, Role, Target, authorize, may_manage_member,
+    role_ceiling_allows,
+};
+use litellm_domain::ids::{
+    EventId, GrantId, MembershipId, OrgId, ProjectId, ServiceAccountId, TagId, TeamId, UserId,
+};
+use litellm_domain::limits::LimitPolicy;
+use litellm_ports::clock::IdGen;
+use litellm_ports::tenancy::{
+    Actor, AuditActorKind, AuditEntry, LimitTarget, NewGrant, NewMembership, NewOrg, NewProject,
+    NewServiceAccount, NewTag, NewTeam, NewUser, TenancyError, TenancyRepo,
+};
+
+/// Organization, team, project, user, membership, ServiceAccount, tag, grant and limit
+/// writes.
+pub struct Tenancy<R: TenancyRepo, G: IdGen> {
+    repo: R,
+    ids: G,
+}
+
+impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
+    pub fn new(repo: R, ids: G) -> Self {
+        Self { repo, ids }
+    }
+
+    /// Platform only; the organization gets its `org-system` team in the same transaction.
+    pub async fn create_org(&self, actor: &Actor, o: NewOrg) -> Result<OrgId, TenancyError> {
+        require_name("organization name", &o.name)?;
+        permit(actor, AdminResource::Organizations, &Target::default())?;
+        let id = OrgId::new(self.ids.ulid());
+        let system_team = TeamId::new(self.ids.ulid());
+        self.repo
+            .create_org(&self.audit(actor), &o, id, system_team)
+            .await?;
+        Ok(id)
+    }
+
+    pub async fn create_team(&self, actor: &Actor, t: NewTeam) -> Result<TeamId, TenancyError> {
+        require_name("team name", &t.name)?;
+        let target = self.repo.load_target(LimitTarget::Org(t.org)).await?;
+        permit(actor, AdminResource::Teams, &target)?;
+        let id = TeamId::new(self.ids.ulid());
+        self.repo.create_team(&self.audit(actor), &t, id).await?;
+        Ok(id)
+    }
+
+    /// Projects are managed with the team (`teams:write`; the static RBAC table has no
+    /// separate project resource in P2).
+    pub async fn create_project(
+        &self,
+        actor: &Actor,
+        p: NewProject,
+    ) -> Result<ProjectId, TenancyError> {
+        require_name("project name", &p.name)?;
+        let target = self.repo.load_target(LimitTarget::Team(p.team)).await?;
+        permit(actor, AdminResource::Teams, &target)?;
+        let id = ProjectId::new(self.ids.ulid());
+        self.repo.create_project(&self.audit(actor), &p, id).await?;
+        Ok(id)
+    }
+
+    /// Users are gateway-wide; a platform role must be within the actor's ceiling.
+    pub async fn create_user(&self, actor: &Actor, u: NewUser) -> Result<UserId, TenancyError> {
+        if !u.email.contains('@') {
+            return Err(TenancyError::Validation(
+                "email must contain `@`".to_owned(),
+            ));
+        }
+        let target = Target::default();
+        permit(actor, AdminResource::Users, &target)?;
+        if let Some(role) = u.platform_role {
+            if !matches!(
+                role,
+                Role::PlatformAdmin | Role::PlatformViewer | Role::BillingAdmin
+            ) {
+                return Err(TenancyError::Validation(format!(
+                    "`{}` is not a platform role",
+                    role.name()
+                )));
+            }
+            ceiling(actor, role, &target)?;
+        }
+        let id = UserId::new(self.ids.ulid());
+        self.repo.create_user(&self.audit(actor), &u, id).await?;
+        Ok(id)
+    }
+
+    /// The granted role must fit and stay within the actor's ceiling at the membership's
+    /// scope, and the actor must outrank every role the user already holds there (an OrgAdmin
+    /// cannot touch a platform admin).
+    pub async fn add_membership(
+        &self,
+        actor: &Actor,
+        m: NewMembership,
+    ) -> Result<MembershipId, TenancyError> {
+        let scope = match (m.project, m.team) {
+            (Some(p), _) => LimitTarget::Project(p),
+            (None, Some(t)) => LimitTarget::Team(t),
+            (None, None) => LimitTarget::Org(m.org),
+        };
+        let target = self.repo.load_target(scope).await?;
+        if target.org != Some(m.org) || target.team != m.team {
+            return Err(TenancyError::Validation(
+                "membership organization, team and project do not belong together".to_owned(),
+            ));
+        }
+        permit(actor, AdminResource::Memberships, &target)?;
+        ceiling(actor, m.role, &target)?;
+        let member = self.repo.member_grants(m.user, m.org).await?;
+        if !may_manage_member(&actor.subject.grants, &member, &target) {
+            return Err(TenancyError::RoleAboveActor);
+        }
+        let id = MembershipId::new(self.ids.ulid());
+        self.repo.add_membership(&self.audit(actor), &m, id).await?;
+        Ok(id)
+    }
+
+    /// A ServiceAccount is the creator's automation identity in the team: the creator needs
+    /// `keys:write` on keys they own there, and its role is not above the creator's (§6.1).
+    pub async fn create_service_account(
+        &self,
+        actor: &Actor,
+        s: NewServiceAccount,
+    ) -> Result<ServiceAccountId, TenancyError> {
+        require_name("service account name", &s.name)?;
+        let creator = acting_user(actor)?;
+        let team = self.repo.load_target(LimitTarget::Team(s.team)).await?;
+        let target = Target {
+            owner_user: Some(creator),
+            ..team
+        };
+        permit(actor, AdminResource::Keys, &target)?;
+        ceiling(actor, s.role, &target)?;
+        let id = ServiceAccountId::new(self.ids.ulid());
+        self.repo
+            .create_service_account(&self.audit(actor), &s, id, creator)
+            .await?;
+        Ok(id)
+    }
+
+    pub async fn create_tag(&self, actor: &Actor, t: NewTag) -> Result<TagId, TenancyError> {
+        validate_tag_name(&t.name).map_err(|e| TenancyError::Validation(e.to_string()))?;
+        validate_policy(t.policy.as_ref())?;
+        let target = self.repo.load_target(LimitTarget::Org(t.org)).await?;
+        permit(actor, AdminResource::Tags, &target)?;
+        let id = TagId::new(self.ids.ulid());
+        self.repo.create_tag(&self.audit(actor), &t, id).await?;
+        Ok(id)
+    }
+
+    /// Grants a global model group (platform only) or a group owned by the grantee's own
+    /// organization (that organization's admins); another organization's private group is
+    /// never grantable.
+    pub async fn grant(&self, actor: &Actor, g: NewGrant) -> Result<GrantId, TenancyError> {
+        let owner = self.repo.model_group_owner(g.model_group).await?;
+        self.permit_grant(actor, owner, g.grantee.into()).await?;
+        let creator = acting_user(actor)?;
+        let id = GrantId::new(self.ids.ulid());
+        self.repo.grant(&self.audit(actor), &g, id, creator).await?;
+        Ok(id)
+    }
+
+    pub async fn revoke_grant(&self, actor: &Actor, id: GrantId) -> Result<(), TenancyError> {
+        let grant = self.repo.load_grant(id).await?;
+        self.permit_grant(actor, grant.group_owner, grant.grantee.into())
+            .await?;
+        self.repo.revoke_grant(&self.audit(actor), id).await
+    }
+
+    /// Replaces an entity's policy at `expected_version` and returns the new version. An
+    /// organization's own policy is platform-managed (`organizations:write`); every other
+    /// entity's needs `limits:write` at its scope.
+    pub async fn set_limit_policy(
+        &self,
+        actor: &Actor,
+        target: LimitTarget,
+        policy: Option<LimitPolicy>,
+        expected_version: u64,
+    ) -> Result<u64, TenancyError> {
+        validate_policy(policy.as_ref())?;
+        let at = self.repo.load_target(target).await?;
+        let resource = match target {
+            LimitTarget::Org(_) => AdminResource::Organizations,
+            LimitTarget::Team(_)
+            | LimitTarget::Project(_)
+            | LimitTarget::Key(_)
+            | LimitTarget::Membership(_)
+            | LimitTarget::Tag(_)
+            | LimitTarget::EndUser(_) => AdminResource::Limits,
+        };
+        permit(actor, resource, &at)?;
+        self.repo
+            .set_limit_policy(
+                &self.audit(actor),
+                target,
+                policy.as_ref(),
+                expected_version,
+            )
+            .await
+    }
+
+    async fn permit_grant(
+        &self,
+        actor: &Actor,
+        group_owner: Option<OrgId>,
+        grantee: LimitTarget,
+    ) -> Result<(), TenancyError> {
+        let grantee = self.repo.load_target(grantee).await?;
+        match group_owner {
+            None => permit(actor, AdminResource::ModelGroups, &Target::default()),
+            Some(owner) if grantee.org == Some(owner) => {
+                permit(actor, AdminResource::ModelGroups, &grantee)
+            }
+            Some(_) => Err(TenancyError::Forbidden),
+        }
+    }
+
+    fn audit(&self, actor: &Actor) -> AuditEntry {
+        AuditEntry {
+            id: EventId::new(self.ids.ulid()),
+            actor_kind: match actor.subject.caller {
+                Caller::Session { .. } => AuditActorKind::User,
+                Caller::Key { .. } => AuditActorKind::Key,
+            },
+            actor_id: actor.audit_id.clone(),
+        }
+    }
+}
+
+fn permit(actor: &Actor, resource: AdminResource, target: &Target) -> Result<(), TenancyError> {
+    match authorize(&actor.subject, &Action::Write(resource), target) {
+        Decision::Allow => Ok(()),
+        Decision::Deny(_) => Err(TenancyError::Forbidden),
+    }
+}
+
+fn ceiling(actor: &Actor, role: Role, target: &Target) -> Result<(), TenancyError> {
+    if role_ceiling_allows(&actor.subject.grants, role, target) {
+        Ok(())
+    } else {
+        Err(TenancyError::RoleAboveActor)
+    }
+}
+
+/// The user behind the actor (`created_by_user_id` columns); a key without an owner user
+/// cannot create user-attributed rows.
+fn acting_user(actor: &Actor) -> Result<UserId, TenancyError> {
+    match actor.subject.caller {
+        Caller::Session { user } => Ok(user),
+        Caller::Key {
+            owner_user: Some(user),
+            ..
+        } => Ok(user),
+        Caller::Key {
+            owner_user: None, ..
+        } => Err(TenancyError::Forbidden),
+    }
+}
+
+fn require_name(what: &str, name: &str) -> Result<(), TenancyError> {
+    if name.trim().is_empty() {
+        Err(TenancyError::Validation(format!("{what} is empty")))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_policy(policy: Option<&LimitPolicy>) -> Result<(), TenancyError> {
+    policy
+        .map(LimitPolicy::validate)
+        .transpose()
+        .map(|_| ())
+        .map_err(|e| TenancyError::Validation(e.to_string()))
+}

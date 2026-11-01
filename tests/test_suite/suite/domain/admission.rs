@@ -75,6 +75,22 @@ fn group_admission_defaults_and_rejects_unknown_fields() {
     assert!(serde_json::from_str::<GroupAdmission>(r#"{"default_prio":0.1}"#).is_err());
 }
 
+#[test]
+fn group_admission_with_an_out_of_range_share_cannot_be_serialized() {
+    let reserved = GroupAdmission {
+        priority_reservation: BTreeMap::from([("high".to_owned(), Decimal::new(11, 1))]),
+        ..GroupAdmission::default()
+    };
+    let err = serde_json::to_value(&reserved).unwrap_err().to_string();
+    assert!(err.contains("share 1.1 is outside [0, 1]"), "{err}");
+    let default = GroupAdmission {
+        default_priority: Decimal::new(-1, 2),
+        ..GroupAdmission::default()
+    };
+    let err = serde_json::to_value(&default).unwrap_err().to_string();
+    assert!(err.contains("share -0.01 is outside [0, 1]"), "{err}");
+}
+
 fn mg(n: u128) -> ModelGroupId {
     ModelGroupId::new(Ulid::from(n))
 }
