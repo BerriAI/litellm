@@ -322,7 +322,9 @@ pub trait TenancyRepo: Send + Sync {
     // Lifecycle cascades (§6.1, D26). Each takes `FOR UPDATE` on the deleted or disabled
     // parent row as its first statement and scans the children only afterwards; child inserts
     // check that their parent is live with `FOR KEY SHARE`, which waits for that lock and then
-    // re-checks the parent, so no child is ever left attached to a deleted parent (C2). Key
+    // re-checks the parent, so no child is ever left attached to a deleted parent (C2). Every
+    // write locks in one global order, organization → team → project → model group → keys, so
+    // cascades and child writes never deadlock. Key
     // states move by `domain::state::api_key::transition`. The cascade writes, the revision
     // bumps, the audit row and its outbox event share one transaction.
 
@@ -342,15 +344,17 @@ pub trait TenancyRepo: Send + Sync {
     /// or live non-system teams (`Teams`). Otherwise retires its system team as
     /// [`TenancyRepo::delete_team`] with `Revoke` does, soft-deletes its private model groups
     /// and deployments, deletes every grant to or of it and its memberships, and soft-deletes
-    /// it. Ledger, audit and credential rows stay.
+    /// it. Ledger, audit and credential rows stay. The system organization is refused
+    /// (`Validation`).
     fn delete_org(
         &self,
         audit: &AuditEntry,
         org: OrgId,
     ) -> impl Future<Output = Result<CascadeEffects, TenancyError>> + Send;
 
-    /// Deletes the membership and revokes the keys its user owns in its team (in its project,
-    /// for a project membership); an organization membership has no team keys.
+    /// Deletes the membership (after `FOR KEY SHARE` on its live team, or organization for an
+    /// organization membership) and revokes the user's live keys in its scope (organization,
+    /// team or project) that no other membership of the user still covers (ruling S1).
     fn remove_member(
         &self,
         audit: &AuditEntry,
@@ -359,12 +363,17 @@ pub trait TenancyRepo: Send + Sync {
 
     /// Marks the user `disabled` and increments its `session_epoch`; its keys get
     /// `block(owner_disabled)` (a rotating key is revoked) and its pending claims are revoked.
-    /// Bumps every live organization of its memberships and changed keys.
+    /// Bumps every live organization of its memberships and changed keys. `authorized_orgs` is
+    /// the organization set the caller authorized against (`None` for a platform-wide actor);
+    /// if the user's live organizations ([`TenancyRepo::user_orgs`]) differ once the user row
+    /// is locked, nothing is written (`Forbidden`). An already-disabled user is left untouched
+    /// (`None`: no epoch, revision or audit change).
     fn disable_user(
         &self,
         audit: &AuditEntry,
         user: UserId,
-    ) -> impl Future<Output = Result<CascadeEffects, TenancyError>> + Send;
+        authorized_orgs: Option<&BTreeSet<OrgId>>,
+    ) -> impl Future<Output = Result<Option<CascadeEffects>, TenancyError>> + Send;
 
     /// A global group with grants is refused (`Grants`); a private group's grants are deleted.
     /// Its deployments are soft-deleted with it.

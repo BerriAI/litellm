@@ -1,4 +1,5 @@
-//! Lifecycle cascade matrix (plan Task 15; design §6.1, §6.6, D26; reviews M1, C2, F3, C1).
+//! Lifecycle cascade matrix (plan Task 15; design §6.1, §6.6, D26; reviews M1, C2, F3, C1;
+//! Task 15 review F1–F5, S1).
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -7,7 +8,7 @@ use litellm_app::UlidGen;
 use litellm_app::admin::tenancy::Tenancy;
 use litellm_domain::authz::Role;
 use litellm_domain::ids::{
-    ApiKeyId, CredentialId, DeploymentId, GrantId, MembershipId, ModelGroupId, OrgId,
+    ApiKeyId, CredentialId, DeploymentId, EventId, GrantId, MembershipId, ModelGroupId, OrgId,
     ServiceAccountId, TeamId, UserId,
 };
 use litellm_infra_postgres::ids::{from_uuid, to_uuid};
@@ -16,8 +17,8 @@ use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_ports::config::{Grantee, SnapshotSource};
 use litellm_ports::tenancy::{
-    CascadeEffects, CascadeMode, ConflictKind, DeferredEffect, NewGrant, NewMembership, NewProject,
-    NewServiceAccount, NewTeam, TenancyError,
+    AuditActorKind, AuditEntry, CascadeEffects, CascadeMode, ConflictKind, DeferredEffect,
+    NewGrant, NewMembership, NewProject, NewServiceAccount, NewTeam, TenancyError, TenancyRepo,
 };
 use litellm_test_suite::pg::test_pool_sizes;
 use litellm_test_suite::tenant::{fixture_key_hash, fixture_key_prefix};
@@ -1254,6 +1255,251 @@ async fn cascades_authorize_before_revealing_anything() {
         .await
         .unwrap();
         assert_eq!(statuses, vec!["active".to_owned(), "active".to_owned()]);
+    })
+    .await;
+}
+
+/// Review F1: the system organization is never deleted.
+#[tokio::test]
+async fn delete_org_refuses_the_system_org() {
+    bounded(async {
+        let h = harness("cascade_system_org").await;
+        let id = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO organizations (id, name, is_system) VALUES ($1, 'platform-system', true)",
+            to_uuid(id)
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let org = OrgId::new(id);
+        let revision = h.revision(org).await;
+        assert!(matches!(
+            h.tenancy.delete_org(&h.root, org).await,
+            Err(TenancyError::Validation(_))
+        ));
+        assert_eq!(deleted(&h.pool, "organizations", id).await, Some(false));
+        assert_eq!(h.revision(org).await, revision);
+    })
+    .await;
+}
+
+/// Ruling S1: removing any membership revokes the user's live keys in its scope (an
+/// organization membership: the whole organization) unless another of the user's memberships
+/// still covers the key.
+#[tokio::test]
+async fn removing_a_membership_revokes_keys_no_other_membership_covers() {
+    bounded(async {
+        let h = harness("cascade_remove_member_scope").await;
+        let org = h.org("acme").await;
+        let other_org = h.org("other").await;
+        let t1 = h.team(org, "t1").await;
+        let t2 = h.team(org, "t2").await;
+        let elsewhere = h.team(other_org, "x").await;
+        let user = h.user("u@example.test", None).await;
+        let org_admin = membership(&h, user, org, None, Role::OrgAdmin).await;
+        let in_t1 = membership(&h, user, org, Some(t1), Role::Member).await;
+        membership(&h, user, other_org, Some(elsewhere), Role::Member).await;
+        let k1 = insert_key(&h.pool, org, t1, Owner::User(user)).await;
+        let k2 = insert_key(&h.pool, org, t2, Owner::User(user)).await;
+        let kx = insert_key(&h.pool, other_org, elsewhere, Owner::User(user)).await;
+
+        // The team membership is still covered by the organization membership.
+        let effects = h.tenancy.remove_member(&h.root, in_t1).await.unwrap();
+        assert_eq!(effects.revoked_keys, 0);
+        assert_eq!(key_state(&h.pool, k1).await, state("active"));
+
+        // Re-add it; removing the organization membership now revokes only what it alone
+        // covered (t2), not the t1 key covered by the team membership or the other org's key.
+        membership(&h, user, org, Some(t1), Role::Member).await;
+        let effects = h.tenancy.remove_member(&h.root, org_admin).await.unwrap();
+        assert_eq!(
+            effects,
+            CascadeEffects {
+                revoked_keys: 1,
+                bumped_orgs: BTreeSet::from([org]),
+                ..CascadeEffects::default()
+            }
+        );
+        assert_eq!(key_state(&h.pool, k1).await, state("active"));
+        assert_eq!(key_state(&h.pool, k2).await, state("revoked"));
+        assert_eq!(key_state(&h.pool, kx).await, state("active"));
+    })
+    .await;
+}
+
+/// Review F2: `remove_member` locks its team before the membership and keys (the cascades'
+/// order), so racing a team cascade it waits and then finds the team gone; no deadlock.
+#[tokio::test]
+async fn remove_member_racing_a_team_cascade_never_deadlocks() {
+    bounded(async {
+        let h = harness("cascade_remove_member_race").await;
+        let org = h.org("acme").await;
+        let team = h.team(org, "t").await;
+        let user = h.user("u@example.test", None).await;
+        let other = h.user("v@example.test", None).await;
+        let member = membership(&h, user, org, Some(team), Role::Member).await;
+        insert_key(&h.pool, org, team, Owner::User(user)).await;
+        // A later millisecond gives a larger id: the cascade locks the member's key first and
+        // then waits on this one.
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        let held = insert_key(&h.pool, org, team, Owner::User(other)).await;
+        let (children_pools, children) = own_tenancy(&h, 1, false).await;
+
+        let mut blocker = h.pool.begin().await.unwrap();
+        sqlx::query!(
+            "SELECT id FROM api_keys WHERE id = $1 FOR UPDATE",
+            to_uuid(held.ulid())
+        )
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+        let delete = h.tenancy.delete_team(&h.root, team, CascadeMode::Revoke);
+        let remove = async {
+            lock_waiters(&h.pool, 1).await;
+            children.remove_member(&h.root, member).await
+        };
+        let release = async {
+            lock_waiters(&h.pool, 2).await;
+            blocker.commit().await.unwrap();
+        };
+        let (deleted_team, removed, ()) = tokio::join!(delete, remove, release);
+        assert_eq!(deleted_team.map(|e| e.revoked_keys), Ok(2));
+        assert_eq!(removed, Err(TenancyError::NotFound));
+        children_pools.close().await.unwrap();
+    })
+    .await;
+}
+
+/// Review F3: a grant locks its grantee before its model group (organization → team → group,
+/// the cascades' order), so racing an organization cascade it waits and then finds the
+/// organization gone; no deadlock.
+#[tokio::test]
+async fn grant_racing_an_org_cascade_never_deadlocks() {
+    bounded(async {
+        let h = harness("cascade_grant_race").await;
+        let org = h.org("acme").await;
+        let private = h.insert_group(Some(org), "private").await;
+        let system = system_team(&h.pool, org).await;
+        let user = h.user("ops@example.test", None).await;
+        let held = insert_key(&h.pool, org, system, Owner::User(user)).await;
+        let (children_pools, children) = own_tenancy(&h, 1, false).await;
+
+        let mut blocker = h.pool.begin().await.unwrap();
+        sqlx::query!(
+            "SELECT id FROM api_keys WHERE id = $1 FOR UPDATE",
+            to_uuid(held.ulid())
+        )
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+        let delete = h.tenancy.delete_org(&h.root, org);
+        let granted = async {
+            lock_waiters(&h.pool, 1).await;
+            let g = NewGrant {
+                model_group: private,
+                grantee: Grantee::Org(org),
+            };
+            children.grant(&h.root, g).await
+        };
+        let release = async {
+            lock_waiters(&h.pool, 2).await;
+            blocker.commit().await.unwrap();
+        };
+        let (deleted_org, granted, ()) = tokio::join!(delete, granted, release);
+        deleted_org.unwrap();
+        assert_eq!(granted, Err(TenancyError::NotFound));
+        assert_eq!(
+            deleted(&h.pool, "model_groups", private.ulid()).await,
+            Some(true)
+        );
+        children_pools.close().await.unwrap();
+    })
+    .await;
+}
+
+/// Review F4: the repository refuses when the user's organizations changed after the use case
+/// authorized against them.
+#[tokio::test]
+async fn disable_user_refuses_a_stale_authorized_org_set() {
+    bounded(async {
+        let h = harness("cascade_disable_stale_orgs").await;
+        let a = h.org("a").await;
+        let b = h.org("b").await;
+        let ta = h.team(a, "ta").await;
+        let tb = h.team(b, "tb").await;
+        let user = h.user("u@example.test", None).await;
+        membership(&h, user, a, Some(ta), Role::Member).await;
+        let authorized = BTreeSet::from([a]);
+        // A membership in b appears after authorization.
+        membership(&h, user, b, Some(tb), Role::Member).await;
+        let (rev_a, rev_b) = (h.revision(a).await, h.revision(b).await);
+
+        let repo = PgTenancyRepo::new(&h.pools);
+        let audit = AuditEntry {
+            id: EventId::new(Ulid::new()),
+            actor_kind: AuditActorKind::User,
+            actor_id: h.root.audit_id.clone(),
+        };
+        assert_eq!(
+            repo.disable_user(&audit, user, Some(&authorized)).await,
+            Err(TenancyError::Forbidden)
+        );
+        let status = sqlx::query_scalar!(
+            "SELECT status FROM users WHERE id = $1",
+            to_uuid(user.ulid())
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "active");
+        assert_eq!((h.revision(a).await, h.revision(b).await), (rev_a, rev_b));
+        let current = BTreeSet::from([a, b]);
+        assert!(
+            repo.disable_user(&audit, user, Some(&current))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    })
+    .await;
+}
+
+/// Review F5: disabling an already-disabled user changes nothing.
+#[tokio::test]
+async fn disabling_a_disabled_user_is_a_no_op() {
+    bounded(async {
+        let h = harness("cascade_disable_twice").await;
+        let org = h.org("acme").await;
+        let team = h.team(org, "t").await;
+        let user = h.user("u@example.test", None).await;
+        membership(&h, user, org, Some(team), Role::Member).await;
+        let key = insert_key(&h.pool, org, team, Owner::User(user)).await;
+        h.tenancy.disable_user(&h.root, user).await.unwrap();
+        let epoch = sqlx::query_scalar!(
+            "SELECT session_epoch FROM users WHERE id = $1",
+            to_uuid(user.ulid())
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        let (revision, audit) = (h.revision(org).await, h.audit_rows().await);
+
+        assert_eq!(
+            h.tenancy.disable_user(&h.root, user).await,
+            Ok(CascadeEffects::default())
+        );
+        let again = sqlx::query_scalar!(
+            "SELECT session_epoch FROM users WHERE id = $1",
+            to_uuid(user.ulid())
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(again, epoch);
+        assert_eq!(h.revision(org).await, revision);
+        assert_eq!(h.audit_rows().await, audit);
+        assert_eq!(key_state(&h.pool, key).await, blocked(&["owner_disabled"]));
     })
     .await;
 }
