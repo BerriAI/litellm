@@ -9,7 +9,8 @@ use xtask::db::{DbKind, DbTarget, owned_db_name};
 
 use crate::{SupportError, check_case, env::TestEnv, workspace_root};
 
-/// Whether this process already rebuilt the template database. The lock is also held while a
+/// Whether this process already rebuilt the template database (per process only: concurrent
+/// test processes of one workspace share the template name, so run one suite at a time). The lock is also held while a
 /// case database is cloned, because `createdb -T` needs exclusive access to the template.
 static TEMPLATE_BUILT: Mutex<bool> = Mutex::new(false);
 
