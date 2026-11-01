@@ -95,7 +95,10 @@ impl Shared {
 
     /// Records a failed connect attempt, keeping the original `since` of an ongoing outage.
     fn set_down(&self, error: String) {
-        let mut state = self.lock();
+        Self::mark_down(&mut self.lock(), error);
+    }
+
+    fn mark_down(state: &mut State, error: String) {
         state.connection = None;
         let since = match &state.status {
             RedisStatus::Down { since, .. } => *since,
@@ -106,13 +109,13 @@ impl Shared {
 
     /// Drops connection `generation` if it is still the current one; `false` when a newer
     /// connection has replaced it (a late failure of the old one must not tear down the new).
+    /// The check and the drop happen under one lock acquisition, so a connection established in
+    /// between can never be torn down by the old one's failure.
     fn drop_connection(&self, generation: u64, error: &str) -> bool {
-        let current = {
-            let state = self.lock();
-            state.connection.is_some() && state.generation == generation
-        };
+        let mut state = self.lock();
+        let current = state.connection.is_some() && state.generation == generation;
         if current {
-            self.set_down(error.to_owned());
+            Self::mark_down(&mut state, error.to_owned());
         }
         current
     }
