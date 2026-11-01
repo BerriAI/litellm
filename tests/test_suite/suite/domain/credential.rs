@@ -1,0 +1,610 @@
+use std::str::FromStr;
+
+use litellm_domain::UnknownVariant;
+use litellm_domain::credential::{
+    CredentialError, CredentialKind, CredentialPayload, SecretField, WorkloadProvider,
+    credential_aad, parse_payload, validate_scope,
+};
+use litellm_domain::ids::{CredentialId, OrgId, UserId};
+use litellm_domain::scope::ConfigScope;
+use litellm_domain::secret_ref::{SecretRef, SecretRefError};
+use ulid::Ulid;
+
+fn org() -> ConfigScope {
+    ConfigScope::Org(OrgId::new(Ulid::from_parts(1_793_491_200_000, 7)))
+}
+
+fn user() -> UserId {
+    UserId::new(Ulid::from_parts(1_793_491_200_000, 9))
+}
+
+fn parse(kind: CredentialKind, json: &str) -> Result<CredentialPayload, CredentialError> {
+    parse_payload(kind, json.as_bytes())
+}
+
+#[test]
+fn secret_ref_grammar_round_trips() {
+    let valid = [
+        "secret://env/OPENAI_API_KEY",
+        "secret://env/_X9",
+        "secret://aws-sm/prod/openai",
+        "secret://aws-sm/prod/openai#api_key",
+        "secret://aws-sm/prod/openai?version_stage=AWSPREVIOUS",
+        "secret://aws-sm/prod/openai#api_key?version_stage=AWSCURRENT",
+        "secret://aws-kms/AQICAHh+abc/def==",
+        "secret://gcp-sm/projects/p1/secrets/s1",
+        "secret://gcp-sm/projects/p1/secrets/s1/versions/3",
+        "secret://gcp-kms/projects/p/locations/global/keyRings/r/cryptoKeys/k#Q2lwaGVy",
+        "secret://azure-kv/myvault/mysecret",
+        "secret://azure-kv/myvault/mysecret/abc123",
+        "secret://vault/kv/team/openai#key",
+        "secret://cyberark/acct/Database/prod/openai-key",
+    ];
+    for text in valid {
+        let parsed = SecretRef::from_str(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(parsed.to_string(), text, "round trip of {text}");
+    }
+}
+
+#[test]
+fn secret_ref_parses_into_expected_variants() {
+    assert_eq!(
+        SecretRef::from_str("secret://env/OPENAI_API_KEY").unwrap(),
+        SecretRef::Env {
+            var: "OPENAI_API_KEY".into()
+        }
+    );
+    assert_eq!(
+        SecretRef::from_str("secret://aws-sm/prod/openai#api_key?version_stage=AWSCURRENT")
+            .unwrap(),
+        SecretRef::AwsSm {
+            secret_id: "prod/openai".into(),
+            json_key: Some("api_key".into()),
+            version_stage: Some("AWSCURRENT".into()),
+        }
+    );
+    assert_eq!(
+        SecretRef::from_str("secret://aws-sm/prod/openai").unwrap(),
+        SecretRef::AwsSm {
+            secret_id: "prod/openai".into(),
+            json_key: None,
+            version_stage: None
+        }
+    );
+    assert_eq!(
+        SecretRef::from_str("secret://aws-kms/AQICAHh+abc/def==").unwrap(),
+        SecretRef::AwsKms {
+            ciphertext_b64: "AQICAHh+abc/def==".into()
+        }
+    );
+    assert_eq!(
+        SecretRef::from_str("secret://gcp-sm/projects/p1/secrets/s1").unwrap(),
+        SecretRef::GcpSm {
+            project: "p1".into(),
+            secret: "s1".into(),
+            version: None
+        }
+    );
+    assert_eq!(
+        SecretRef::from_str("secret://gcp-sm/projects/p1/secrets/s1/versions/3").unwrap(),
+        SecretRef::GcpSm {
+            project: "p1".into(),
+            secret: "s1".into(),
+            version: Some("3".into())
+        }
+    );
+    assert_eq!(
+        SecretRef::from_str(
+            "secret://gcp-kms/projects/p/locations/global/keyRings/r/cryptoKeys/k#Q2lwaGVy"
+        )
+        .unwrap(),
+        SecretRef::GcpKms {
+            key_name: "projects/p/locations/global/keyRings/r/cryptoKeys/k".into(),
+            ciphertext_b64: "Q2lwaGVy".into(),
+        }
+    );
+    assert_eq!(
+        SecretRef::from_str("secret://azure-kv/myvault/mysecret/abc123").unwrap(),
+        SecretRef::AzureKv {
+            vault: "myvault".into(),
+            name: "mysecret".into(),
+            version: Some("abc123".into()),
+        }
+    );
+    assert_eq!(
+        SecretRef::from_str("secret://azure-kv/myvault/mysecret").unwrap(),
+        SecretRef::AzureKv {
+            vault: "myvault".into(),
+            name: "mysecret".into(),
+            version: None
+        }
+    );
+    assert_eq!(
+        SecretRef::from_str("secret://vault/kv/team/openai#key").unwrap(),
+        SecretRef::Vault {
+            mount: "kv".into(),
+            path: "team/openai".into(),
+            field: "key".into()
+        }
+    );
+    assert_eq!(
+        SecretRef::from_str("secret://cyberark/acct/Database/prod/openai-key").unwrap(),
+        SecretRef::CyberArk {
+            account: "acct".into(),
+            kind: "Database".into(),
+            id: "prod/openai-key".into(),
+        }
+    );
+}
+
+#[test]
+fn secret_ref_rejects_malformed() {
+    let malformed = [
+        "secret://",
+        "secret://env",
+        "secret://env/",
+        "secret://env/lower",
+        "secret://env/1ABC",
+        "secret://aws-sm/",
+        "secret://aws-sm/id#",
+        "secret://aws-sm/id?foo=bar",
+        "secret://aws-sm/id?version_stage=",
+        "secret://aws-sm/#key",
+        "secret://aws-kms/",
+        "secret://aws-kms/not base64!",
+        "secret://gcp-sm/projects/p/secrets",
+        "secret://gcp-sm/projects//secrets/s",
+        "secret://gcp-sm/projects/p/keys/s",
+        "secret://gcp-sm/projects/p/secrets/s/versions",
+        "secret://gcp-sm/projects/p/secrets/s/versions/1/extra",
+        "secret://gcp-kms/projects/p/locations/l/keyRings/r/cryptoKeys/k",
+        "secret://gcp-kms/projects/p/locations/l/keyRings/r/cryptoKeys/k#",
+        "secret://gcp-kms/projects/p/locations/l/keyRings/r#Q2lw",
+        "secret://gcp-kms/projects/p/locations/l/keyRings/r/other/k#Q2lw",
+        "secret://gcp-kms/projects/p/locations/l/keyRings/r/cryptoKeys/k#not base64!",
+        "secret://azure-kv/onlyvault",
+        "secret://azure-kv/vault//v",
+        "secret://azure-kv/vault/name/ver/extra",
+        "secret://vault/kv/path",
+        "secret://vault/kv#field",
+        "secret://vault/kv/path#",
+        "secret://vault//path#f",
+        "secret://cyberark/a/b",
+        "secret://cyberark/a/b/",
+        "secret://cyberark//b/c",
+    ];
+    for text in malformed {
+        assert!(
+            SecretRef::from_str(text).is_err(),
+            "{text} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn secret_ref_error_variants_identify_the_cause() {
+    assert_eq!(
+        SecretRef::from_str("https://x"),
+        Err(SecretRefError::Scheme)
+    );
+    assert_eq!(
+        SecretRef::from_str("secret://ftp/x"),
+        Err(SecretRefError::Backend("ftp".into()))
+    );
+    assert_eq!(
+        SecretRef::from_str("secret://"),
+        Err(SecretRefError::Backend(String::new()))
+    );
+    assert!(matches!(
+        SecretRef::from_str("secret://vault/kv/path"),
+        Err(SecretRefError::Shape {
+            backend: "vault",
+            ..
+        })
+    ));
+    assert!(matches!(
+        SecretRef::from_str("secret://env/lower"),
+        Err(SecretRefError::Shape { backend: "env", .. })
+    ));
+}
+
+#[test]
+fn credential_kind_names_round_trip_and_serde() {
+    let names = [
+        "api_key",
+        "aws",
+        "gcp_service_account",
+        "azure_client_secret",
+        "azure_api_key",
+        "oauth_device",
+        "oauth_client_credentials",
+        "ibm_iam",
+        "oci_api_key",
+        "gdch_service_account",
+        "workload_identity",
+        "integration_secret",
+        "tls_client",
+        "databricks_oauth",
+    ];
+    assert_eq!(CredentialKind::ALL.len(), names.len());
+    for (kind, name) in CredentialKind::ALL.iter().zip(names) {
+        assert_eq!(kind.name(), name);
+        assert_eq!(CredentialKind::from_str(name).unwrap(), *kind);
+        let json = serde_json::to_string(kind).unwrap();
+        assert_eq!(json, format!("\"{name}\""));
+        assert_eq!(
+            serde_json::from_str::<CredentialKind>(&json).unwrap(),
+            *kind
+        );
+    }
+    assert_eq!(
+        CredentialKind::from_str("nope"),
+        Err(UnknownVariant("nope".into()))
+    );
+    assert!(serde_json::from_str::<CredentialKind>("\"nope\"").is_err());
+}
+
+const MINIMAL: [(CredentialKind, &str); 14] = [
+    (CredentialKind::ApiKey, r#"{"api_key":"sk-inline-1"}"#),
+    (
+        CredentialKind::Aws,
+        r#"{"access_key_id":"AKIA1","secret_access_key":"sak-1"}"#,
+    ),
+    (
+        CredentialKind::GcpServiceAccount,
+        r#"{"service_account_json":"{\"type\":\"x\"}"}"#,
+    ),
+    (
+        CredentialKind::AzureClientSecret,
+        r#"{"tenant_id":"t","client_id":"c","client_secret":"cs-1"}"#,
+    ),
+    (CredentialKind::AzureApiKey, r#"{"api_key":"az-1"}"#),
+    (
+        CredentialKind::OauthDevice,
+        r#"{"client_id":"c","token_endpoint":"https://idp.example/token","refresh_token":"rt-1","scopes":["a","b"]}"#,
+    ),
+    (
+        CredentialKind::OauthClientCredentials,
+        r#"{"token_endpoint":"https://idp.example/token","client_id":"c","client_secret":"cs-1"}"#,
+    ),
+    (CredentialKind::IbmIam, r#"{"api_key":"ibm-1"}"#),
+    (
+        CredentialKind::OciApiKey,
+        r#"{"tenancy_ocid":"ocid1.t","user_ocid":"ocid1.u","fingerprint":"aa:bb","private_key_pem":"pem-1"}"#,
+    ),
+    (
+        CredentialKind::GdchServiceAccount,
+        r#"{"service_account_json":"{}","audience":"https://gdch.example"}"#,
+    ),
+    (
+        CredentialKind::WorkloadIdentity,
+        r#"{"provider":"anthropic","audience":"aud"}"#,
+    ),
+    (
+        CredentialKind::IntegrationSecret,
+        r#"{"values":{"token":"tok-1"}}"#,
+    ),
+    (
+        CredentialKind::TlsClient,
+        r#"{"certificate_pem":"-----BEGIN CERTIFICATE-----","private_key_pem":"key-1"}"#,
+    ),
+    (
+        CredentialKind::DatabricksOauth,
+        r#"{"host":"https://dbc.example","client_id":"c","client_secret":"cs-1"}"#,
+    ),
+];
+
+#[test]
+fn each_kind_parses_minimal_payload() {
+    for (kind, json) in MINIMAL {
+        let payload = parse(kind, json).unwrap_or_else(|e| panic!("{}: {e}", kind.name()));
+        let matches_kind = matches!(
+            (&payload, kind),
+            (CredentialPayload::ApiKey(_), CredentialKind::ApiKey)
+                | (CredentialPayload::Aws(_), CredentialKind::Aws)
+                | (
+                    CredentialPayload::GcpServiceAccount(_),
+                    CredentialKind::GcpServiceAccount
+                )
+                | (
+                    CredentialPayload::AzureClientSecret(_),
+                    CredentialKind::AzureClientSecret
+                )
+                | (
+                    CredentialPayload::AzureApiKey(_),
+                    CredentialKind::AzureApiKey
+                )
+                | (
+                    CredentialPayload::OauthDevice(_),
+                    CredentialKind::OauthDevice
+                )
+                | (
+                    CredentialPayload::OauthClientCredentials(_),
+                    CredentialKind::OauthClientCredentials,
+                )
+                | (CredentialPayload::IbmIam(_), CredentialKind::IbmIam)
+                | (CredentialPayload::OciApiKey(_), CredentialKind::OciApiKey)
+                | (
+                    CredentialPayload::GdchServiceAccount(_),
+                    CredentialKind::GdchServiceAccount
+                )
+                | (
+                    CredentialPayload::WorkloadIdentity(_),
+                    CredentialKind::WorkloadIdentity
+                )
+                | (
+                    CredentialPayload::IntegrationSecret(_),
+                    CredentialKind::IntegrationSecret
+                )
+                | (CredentialPayload::TlsClient(_), CredentialKind::TlsClient)
+                | (
+                    CredentialPayload::DatabricksOauth(_),
+                    CredentialKind::DatabricksOauth
+                )
+        );
+        assert!(
+            matches_kind,
+            "{} parsed into the wrong variant",
+            kind.name()
+        );
+    }
+    match parse(
+        CredentialKind::WorkloadIdentity,
+        r#"{"provider":"openai","audience":"a","token_file":"/t"}"#,
+    )
+    .unwrap()
+    {
+        CredentialPayload::WorkloadIdentity(w) => {
+            assert_eq!(w.provider, WorkloadProvider::Openai);
+            assert_eq!(w.token_file.as_deref(), Some("/t"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn secret_field_is_inline_or_validated_reference() {
+    match parse(CredentialKind::ApiKey, r#"{"api_key":"sk-inline-1"}"#).unwrap() {
+        CredentialPayload::ApiKey(p) => match p.api_key {
+            SecretField::Inline(v) => assert_eq!(v.expose(), "sk-inline-1"),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+    match parse(
+        CredentialKind::ApiKey,
+        r#"{"api_key":"secret://env/OPENAI_API_KEY"}"#,
+    )
+    .unwrap()
+    {
+        CredentialPayload::ApiKey(p) => assert_eq!(
+            p.api_key,
+            SecretField::Reference(SecretRef::Env {
+                var: "OPENAI_API_KEY".into()
+            })
+        ),
+        other => panic!("{other:?}"),
+    }
+    // A malformed secret:// string is an error, never an inline secret.
+    assert!(matches!(
+        parse(
+            CredentialKind::ApiKey,
+            r#"{"api_key":"secret://env/lower"}"#
+        ),
+        Err(CredentialError::Json(_))
+    ));
+}
+
+#[test]
+fn unknown_payload_field_is_rejected() {
+    assert!(matches!(
+        parse(CredentialKind::ApiKey, r#"{"api_key":"k","extra":1}"#),
+        Err(CredentialError::Json(_))
+    ));
+    assert!(matches!(
+        parse(CredentialKind::ApiKey, "{"),
+        Err(CredentialError::Json(_))
+    ));
+    assert!(matches!(
+        parse(CredentialKind::ApiKey, "{}"),
+        Err(CredentialError::Json(_))
+    ));
+}
+
+#[test]
+fn json_error_never_echoes_secret_values() {
+    let err = parse(CredentialKind::ApiKey, r#"{"api_key":987654321}"#).unwrap_err();
+    assert!(!err.to_string().contains("987654321"), "{err}");
+}
+
+#[test]
+fn aws_half_key_pair_is_rejected() {
+    assert_eq!(
+        parse(CredentialKind::Aws, r#"{"access_key_id":"AKIA1"}"#),
+        Err(CredentialError::AwsKeyPair)
+    );
+    assert_eq!(
+        parse(CredentialKind::Aws, r#"{"secret_access_key":"s"}"#),
+        Err(CredentialError::AwsKeyPair)
+    );
+    assert!(
+        parse(
+            CredentialKind::Aws,
+            r#"{"role_arn":"arn:aws:iam::1:role/r"}"#
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn integration_secret_requires_values() {
+    assert_eq!(
+        parse(CredentialKind::IntegrationSecret, r#"{"values":{}}"#),
+        Err(CredentialError::EmptyValues)
+    );
+}
+
+#[test]
+fn non_https_token_endpoint_is_rejected() {
+    assert_eq!(
+        parse(
+            CredentialKind::OauthDevice,
+            r#"{"client_id":"c","token_endpoint":"http://idp.example/token","refresh_token":"r","scopes":[]}"#
+        ),
+        Err(CredentialError::NonHttpsUrl {
+            field: "token_endpoint"
+        })
+    );
+    assert_eq!(
+        parse(
+            CredentialKind::OauthClientCredentials,
+            r#"{"token_endpoint":"http://idp.example/token","client_id":"c","client_secret":"s"}"#
+        ),
+        Err(CredentialError::NonHttpsUrl {
+            field: "token_endpoint"
+        })
+    );
+    assert_eq!(
+        parse(
+            CredentialKind::IbmIam,
+            r#"{"api_key":"k","iam_endpoint":"http://iam.example"}"#
+        ),
+        Err(CredentialError::NonHttpsUrl {
+            field: "iam_endpoint"
+        })
+    );
+    assert!(
+        parse(
+            CredentialKind::IbmIam,
+            r#"{"api_key":"k","iam_endpoint":"https://iam.example"}"#
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        parse(
+            CredentialKind::DatabricksOauth,
+            r#"{"host":"http://dbc.example","client_id":"c","client_secret":"s"}"#
+        ),
+        Err(CredentialError::NonHttpsUrl { field: "host" })
+    );
+}
+
+#[test]
+fn org_scope_rejects_references_host_identity_and_workload_identity() {
+    let reference_cases: [(CredentialKind, &str); 4] = [
+        (CredentialKind::ApiKey, r#"{"api_key":"secret://env/K"}"#),
+        (
+            CredentialKind::Aws,
+            r#"{"access_key_id":"A","secret_access_key":"secret://env/K"}"#,
+        ),
+        (
+            CredentialKind::IntegrationSecret,
+            r#"{"values":{"a":"inline","b":"secret://env/K"}}"#,
+        ),
+        (
+            CredentialKind::Aws,
+            r#"{"access_key_id":"A","secret_access_key":"s","session_token":"secret://env/T"}"#,
+        ),
+    ];
+    for (kind, json) in reference_cases {
+        let p = parse(kind, json).unwrap();
+        assert_eq!(
+            validate_scope(&p, &org(), None),
+            Err(CredentialError::ExternalReferenceNotAllowed),
+            "{json}"
+        );
+    }
+    for (kind, json) in [
+        (CredentialKind::Aws, "{}"),
+        (
+            CredentialKind::Aws,
+            r#"{"role_arn":"arn:aws:iam::1:role/r"}"#,
+        ),
+        (CredentialKind::GcpServiceAccount, "{}"),
+    ] {
+        let p = parse(kind, json).unwrap();
+        assert_eq!(
+            validate_scope(&p, &org(), None),
+            Err(CredentialError::HostIdentityNotAllowed),
+            "{json}"
+        );
+    }
+    let w = parse(
+        CredentialKind::WorkloadIdentity,
+        r#"{"provider":"anthropic","audience":"a"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        validate_scope(&w, &org(), None),
+        Err(CredentialError::WorkloadIdentityNotAllowed)
+    );
+    for (kind, json) in MINIMAL {
+        if kind == CredentialKind::WorkloadIdentity {
+            continue;
+        }
+        let p = parse(kind, json).unwrap();
+        assert_eq!(
+            validate_scope(&p, &org(), Some(user())),
+            Ok(()),
+            "{}",
+            kind.name()
+        );
+    }
+}
+
+#[test]
+fn global_scope_allows_references_and_host_identity() {
+    let cases = [
+        (CredentialKind::ApiKey, r#"{"api_key":"secret://env/K"}"#),
+        (CredentialKind::Aws, "{}"),
+        (CredentialKind::GcpServiceAccount, "{}"),
+        (
+            CredentialKind::WorkloadIdentity,
+            r#"{"provider":"openai","audience":"a"}"#,
+        ),
+    ];
+    for (kind, json) in cases {
+        let p = parse(kind, json).unwrap();
+        assert_eq!(
+            validate_scope(&p, &ConfigScope::Global, None),
+            Ok(()),
+            "{json}"
+        );
+    }
+}
+
+#[test]
+fn owner_user_requires_org_scope() {
+    let p = parse(CredentialKind::ApiKey, r#"{"api_key":"k"}"#).unwrap();
+    assert_eq!(
+        validate_scope(&p, &ConfigScope::Global, Some(user())),
+        Err(CredentialError::OwnerUserRequiresOrg)
+    );
+    assert_eq!(validate_scope(&p, &org(), Some(user())), Ok(()));
+}
+
+#[test]
+fn config_scope_orders_global_before_orgs() {
+    let a = ConfigScope::Org(OrgId::new(Ulid::from_parts(1, 1)));
+    let b = ConfigScope::Org(OrgId::new(Ulid::from_parts(2, 1)));
+    assert!(ConfigScope::Global < a && a < b);
+}
+
+#[test]
+fn inline_secret_never_appears_in_debug() {
+    let payload = parse(
+        CredentialKind::IntegrationSecret,
+        r#"{"values":{"token":"plaintext-needle-42"}}"#,
+    )
+    .unwrap();
+    let debug = format!("{payload:?}");
+    assert!(!debug.contains("plaintext-needle-42"), "{debug}");
+    assert!(debug.contains("[REDACTED]"), "{debug}");
+}
+
+#[test]
+fn credential_aad_is_prefixed_ulid() {
+    let id = CredentialId::new(Ulid::from_parts(1_793_491_200_000, 3));
+    assert_eq!(credential_aad(id), format!("credential:{id}").into_bytes());
+    assert!(credential_aad(id).starts_with(b"credential:"));
+}

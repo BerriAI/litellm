@@ -16,3 +16,5 @@ rust_decimal.workspace = true
 jiff.workspace = true
 serde_json.workspace = true
 ulid.workspace = true
+url.workspace = true
+litellm-util.workspace = true

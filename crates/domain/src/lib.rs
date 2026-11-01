@@ -5,6 +5,7 @@
 pub mod authz;
 pub mod billing;
 pub mod cost;
+pub mod credential;
 pub mod error;
 pub mod ids;
 pub mod limits;
@@ -12,6 +13,8 @@ pub mod money;
 pub mod ratelimit;
 pub mod resource;
 pub mod router;
+pub mod scope;
+pub mod secret_ref;
 mod serde_pairs;
 pub mod state;
 pub mod usage;
