@@ -314,6 +314,7 @@ bin 共三个：网关 `litellm-server`、独立服务 `sandbox-runner`、客户
 - `license-signer` 只用于离线签发环境；CI 检查发布镜像与 `litellm-server` 的依赖图中不存在它（§8.17.11）。
 
 - `domain` 只依赖 `util`（以及 `serde`/`time`/`rust_decimal` 等纯库），不依赖 `protocol`：领域规则不感知线协议。
+- **`ConfigScope` 的位置（实现期回写，P1，D37）**：`ConfigScope { Global, Org(OrgId) }` 只定义一次，位于 `domain::scope`（`domain::credential::validate_scope` 需要它，而 domain 不能依赖 ports）；`ports::config` 以 `pub use` 重导出，凭证作用域与 revision 作用域共用这一个类型，不另设 `CredentialScope`。
 - `api-http` **不得**依赖任何 `infra-*` 与 `ports`，通过 `app` 暴露的服务接口工作；依赖 `protocol` 仅用于请求与响应的序列化。
 - 协议桥接器放在 `app::bridge`（需要 domain 的 `Usage` 归一化与有损字段记录）；provider 适配器不依赖桥接器。
 
@@ -358,6 +359,7 @@ infra 内部允许依赖 `infra-http`、`infra-cloud-auth`、`infra-secrets`，�
 | `SpendSink` | ClickHouse spend 存储（对等 clickhouse 集成） | infra-clickhouse |
 | `Plugin` | 推理管道插件（只有管道 hook，§8.6） | infra-plugins |
 | `Clock` / `IdGen` | 时间与 ID | app 内默认实现，测试可替换 |
+| `InstanceRegistry` / `KekStore` / `WrappedDekRepo` / `SeedRepo` / `JobRunRepo` / `CredentialRepo` | **实现期回写（P1，计划 D15、D41）**：实例心跳注册与过期清理（`instance_heartbeats`，§8.13、§8.16）；active KEK 状态与轮换阶段（`kek_state`）；wrapped DEK 的分批取行与 CAS 替换（rewrap，`credentials`、`team_deks`）；seed 一次性导入（`seed_imports`）；任务最近执行记录（`job_runs`，带 `leader_epoch` 围栏）；凭证密文的 `insert` 与带所有者守卫的 `replace_sealed(id, expected_version, owner: &CredentialOwner, sealed)`（上表管理面行中的 `CredentialRepo` 在 P1 落地的是这一子集，其余管理面方法在 P2 起补充） | infra-postgres |
 
 ### 5.3 运行时并发模型
 
@@ -1772,7 +1774,7 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 
 **2026-07-28 无状态交互（MRTR）**：上游返回 `InputRequiredResult` 时，网关先就地处理自身可应答的输入请求（例如由网关服务的 sampling），把剩余的 elicitation 请求连同加密 continuation 返回下游；下游带 `input_responses` 与 `request_state` 重发原请求，任一实例可解开 continuation 继续。continuation 内容沿用旧 `interactions.py::ContinuationState`：principal、操作摘要、目标 server 与 `config_version` 摘要、上游 `request_state`、网关已收集的应答、`expires_at`（首次起 10 分钟，续传不延长）、nonce。打开时校验 principal、操作摘要、目标摘要与过期时间，任一不符返回 `-32602`。
 
-**状态密钥环 [设计方决定]**：分页游标与 continuation 使用 AES-256-GCM，密钥由 KEK 经 HKDF 派生（`info = "litellm:mcp:state:{purpose}:v1"`，purpose 区分 `cursor` 与 `continuation`），密文带 `kid`。KEK 轮换时旧 kid 继续可解，§8.13 的轮换流程保证所有实例先拥有新 kid 再启用。旧系统依赖 `LITELLM_SALT_KEY`、缺失时返回配置错误；新系统 KEK 是启动必需项，因此该错误路径不存在。令牌上限 64 KiB。
+**状态密钥环 [设计方决定]**：分页游标与 continuation 使用 AES-256-GCM，密钥由 KEK 经 HKDF 派生（**实现期回写，P1 D17**：`info = "litellm-subkey-v1|<snake_case purpose>"`，取代原写的 `litellm:mcp:state:{purpose}:v1`；purpose 由 `SubkeyPurpose` 枚举给出，游标用 `McpCursor`，continuation 在 P7 消费时增加自己的 `McpContinuation`，不复用 `McpCursor`），密文带 `kid`。KEK 轮换时旧 kid 继续可解，§8.13 的轮换流程保证所有实例先拥有新 kid 再启用。旧系统依赖 `LITELLM_SALT_KEY`、缺失时返回配置错误；新系统 KEK 是启动必需项，因此该错误路径不存在。令牌上限 64 KiB。
 
 **会话管理 API**（替代旧 `GET/DELETE /v1/mcp/sessions`）：`GET /admin/v1/mcp-sessions`（`platform_admin`、`platform_viewer`；`org_admin` 只看本组织）返回会话 id 前缀（8 字符）、client name/version、user、key alias、team、client IP、空闲秒数、在途数，以及按 client、按 user 的分组计数；`DELETE /admin/v1/mcp-sessions?session_id_prefix=&user_id=` 至少带一个选择条件，标记墓碑、发布 `revoke` 关闭各实例上的流与上游会话，返回被终止的会话列表。旧响应中的 `worker_pid` 改为 `instance_id` 列表，因为新系统是多实例聚合视图。
 
@@ -1790,7 +1792,7 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 
 **目录缓存**：上游目录（未做主体过滤）按 `(server_id, config_version, 凭证作用域)` 缓存在实例内（moka，TTL 默认 60s）；凭证作用域为 `shared`（server 级凭证）或 `user:{id}`（按用户凭证的 server 必须按用户分开缓存，目录可能因用户权限不同）。收到上游 `list_changed` 时驱逐。主体过滤后的结果以 `(server 集合版本, principal 授权版本)` 缓存，任一 grant、server 或 allowed_tools 变更经 §8.12 的快照版本使其失效。
 
-**分页**：网关保留上游分页边界，`nextCursor` 为加密游标（§8.10.5 密钥环，purpose `cursor`），内容为 `(principal 摘要, 作用域摘要, server 序列, 当前 server 的上游游标, 上游 _meta.revision)`，首页起 10 分钟过期，续页不延长。上游重复返回同一游标或超过页数上限（引导配置，默认 100 页）时返回明确错误，不截断。目录不完整（某 server 失败）时不建立裸名路由。
+**分页**：网关保留上游分页边界，`nextCursor` 为加密游标（§8.10.5 密钥环，purpose `mcp_cursor`（`SubkeyPurpose::McpCursor`）），内容为 `(principal 摘要, 作用域摘要, server 序列, 当前 server 的上游游标, 上游 _meta.revision)`，首页起 10 分钟过期，续页不延长。上游重复返回同一游标或超过页数上限（引导配置，默认 100 页）时返回明确错误，不截断。目录不完整（某 server 失败）时不建立裸名路由。
 
 **部分失败**：聚合列举保留成功的 server，在 `_meta["litellm.ai/server_outcomes"]` 中给出每个 server 的 `ok{tool_count}`、`timeout`、`unreachable`、`upstream_error`、`auth_required`、`internal`（`R/gateway-mcp/src/lib.rs::ServerOutcome` 增加 `auth_required`，对应旧 `faults/` 中 OAuth 未授权的分类）。全部失败时返回错误。outcome 不含上游 URL 与正文。
 
@@ -2274,7 +2276,13 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 - **revision 的范围化**：`config_revision` 不是全局单行，而是每个作用域一行：`global` 一行加每个组织一行。组织内的写入只锁并递增本组织的行，不同组织的管理写互不串行；影响全局资源的写入递增 `global` 行。NOTIFY payload 带作用域。Principal 缓存的清空范围最多到单个组织（按 `user_id → key_ids`、`grant → org` 反向索引精确驱逐，无法精确定位时清空该组织），任何单个组织的成员变更或 OIDC JIT 开户都不会清空其他组织的认证缓存。定期一致性校验读取 revision 表（行数 = 组织数 + 1，单次索引扫描）。下文的"单行"均指单个作用域的行。
 - 变更传播使用单行 `config_revision`。所有影响配置快照或 Principal 的写入，包括删除、级联、后台任务与 seed，在同一 repository 事务中更新实体、递增 revision 并执行 `pg_notify('litellm_config', payload)`，事务提交后由 PG 投递。payload 只包含 revision 和受影响范围，不含 secret。递增使用受行锁保护的事务更新，不以 sequence 或各实体的 `max(version)` 代替，事务回滚时 revision 也回滚
 
-各实例在直连 DSN 的专用连接上先执行并提交 LISTEN，再用新的一致性读事务加载快照及其 revision，加载期间缓冲通知。单实例只运行一个重载任务，连续 revision 可只重建受影响组织或全局部分，缺号、范围不完整或读取时数据库 revision 已超过该通知时全量重载。快照和已应用 revision 一起原子发布，不能用某个组织的局部重载冒充更高全局 revision 已全部应用。Principal 缓存项绑定其配置 generation，不能被使用新 generation 的请求复用，防止驱逐期间旧回源结果重新入缓存。旧通知可以忽略，失败不推进 revision。每 60s 从主库读取这一个 revision，不同即全量重载并清空 Principal 缓存，开销不随组织数增长。断线重连遵循相同的先订阅后快照流程，准入与 ready 规则见 §8.1
+各实例在直连 DSN 的专用连接上先执行并提交 LISTEN，再用新的一致性读事务加载快照及其 revision，加载期间缓冲通知。单实例只运行一个重载任务，连续 revision 可只重建受影响组织或全局部分，缺号、范围不完整或读取时数据库 revision 已超过该通知时全量重载。快照和已应用 revision 一起原子发布，不能用某个组织的局部重载冒充更高全局 revision 已全部应用。Principal 缓存项绑定其配置 generation，不能被使用新 generation 的请求复用，防止驱逐期间旧回源结果重新入缓存。旧通知可以忽略，失败不推进 revision。每 60s（`config_sync.check_interval`）从主库读取整个 revision 向量（单次索引扫描），任何作用域与已应用值不同即全量重载并清空 Principal 缓存，开销不随组织数增长（实现期回写，P1：原文"读取这一个 revision"与范围化后的多行不一致，以读向量为准）。断线重连遵循相同的先订阅后快照流程，准入与 ready 规则见 §8.1
+
+**实现期回写（P1，计划 D14、D40、PF10、PF12，正式记录见 `adr_011`、`adr_016`）**：
+
+- **NOTIFY 与重载规则**：频道 `litellm_config`，payload `{"scope":"global","revision":N}` 或 `{"scope":"org","org_id":"<ulid>","revision":N}`。重载：revision 不大于已应用值忽略；某个组织的下一个连续 revision 且读取时其余作用域未变则只重建该组织；`Global`、缺号、未知作用域、读取时 revision 已超过通知一律全量重载；LISTEN 连接断开（`Lost`）为终态，置 `Stale`、发布全部失效、重订阅后全量重载；加载失败不推进已应用 revision，按 1s 到 30s 的退避重试。`config_sync.check_interval` 默认 60s，`config_sync.deadline` 默认 120s，超过 deadline 未确认同步则停止准入（§8.1）。
+- **启动步骤名与 `Reloader` 的对应（D40）**：`Reloader` 公开三个启动步骤 `subscribe()`、`load_initial()`、`drain_backlog()`（`start` 依次执行），本节"建立并提交 LISTEN → 一致性快照 → 处理积压变更"对应 `startup_step` 日志中的 `listen`、`snapshot_load`、`backlog_drain`；完整步骤序列为 `bootstrap_config`、`secrets_kek`、`postgres`、`redis`、`listen`、`snapshot_load`、`backlog_drain`、`scheduler`、`http_listen`、`ready`，P6 在 `backlog_drain` 与 `scheduler` 之间插入 `license_evaluation`。
+- **组织 revision 行由触发器创建（PF12）**：`schema.sql` 的 `AFTER INSERT ON organizations` 触发器自动写入该组织的 `config_revision` 行；建组织的代码同事务 bump `Org(id)`，不另写 `config_revision` 行。
 
 以上顺序与提交语义依据 [PostgreSQL LISTEN](https://www.postgresql.org/docs/15/sql-listen.html) 和 [NOTIFY](https://www.postgresql.org/docs/15/sql-notify.html)，核对日期为 2026-10-31
 - 可选 `seed` 文件（TOML）：首次启动声明式导入模型组、deployments、平台级 IdP 与集成（便于 GitOps），之后以 DB 为准。导入在 advisory lock 下执行，并记录 `seed_hash`，同一 hash 只导入一次，多实例同时启动不会重复导入。
@@ -2288,13 +2296,17 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 - 云凭证链（SigV4 / GCP ADC / Azure AD）移植 `auth-aws/gcp/azure`，令牌缓存与提前刷新。
 - **外部引用与宿主身份的权限**：`secret://` 外部引用与宿主默认云身份（IRSA、GCP ADC 等）只允许 `platform_admin` 在全局凭证中使用；组织凭证只能以内联加密方式存储。否则组织管理员可借网关自身的身份读取平台或其他租户的 secret。
 - **凭证类型**：`credential_kind` 为枚举，每种有自己的结构校验：`api_key`、`aws`（access key / secret / session token / role ARN + external id）、`gcp_service_account`（SA JSON）、`azure_client_secret`（tenant / client id / secret）、`azure_api_key`，以及 provider 非常规鉴权的 `oauth_device`、`oauth_client_credentials`、`ibm_iam`、`oci_api_key`、`gdch_service_account`、`workload_identity`（§7.3.5）、集成用的 `integration_secret`（§8.19.5）、webhook 客户端证书 `tls_client`（§8.20.9）、agent 用的 `databricks_oauth`（§8.23.7）。部署位置信息（region、project、location）属于 deployment，不放在 credential。`credentials.owner_user_id` 非空表示用户自有凭证，只有该用户的 key 能路由到引用它的 deployment（§7.3.5）。
-- **KEK 轮换**：KEK 带 `kek_id`，可同时配置多个（一个 active，其余只用于解密）。轮换流程：① 把新 KEK 以"仅解密"身份分发到所有实例 → ② 各实例在 `instance_heartbeats` 中上报已加载的 `kek_ids` → ③ 只有当全部 ready 实例都包含新 kek_id 时，才允许把它设为 active 并启动 rewrap 任务（门槛由任务自身检查，不满足则等待并告警）→ ④ §8.16 的后台任务分批将所有 wrapped DEK 用新 KEK 重新包裹（不触碰密文）→ ⑤ 全部完成且所有实例确认后旧 KEK 可下线。这样任何实例都不会遇到解不开的 DEK。
+- **KEK 轮换**：KEK 带 `kek_id`，可同时配置多个（一个 active，其余只用于解密）。轮换流程：① 把新 KEK 以"仅解密"身份分发到所有实例 → ② 各实例在 `instance_heartbeats` 中上报已加载的 `kek_ids` → ③ 只有当**所有心跳未过期**的实例（不看 ready）都包含新 kek_id 时，才允许把它设为 active 并启动 rewrap 任务（门槛由任务自身检查，不满足则等待并告警；实现期回写，P1 PF8：原文"全部 ready 实例"会让存活但暂时 not ready 的实例恢复后解不开新 DEK）→ ④ §8.16 的后台任务分批将所有 wrapped DEK 用新 KEK 重新包裹（不触碰密文）→ ⑤ 全部完成且所有实例确认后旧 KEK 可下线。这样任何实例都不会遇到解不开的 DEK。
+  - **实现期回写（P1，D16）**：active KEK 存 DB `kek_state`（首次以引导配置 `[[kek]]` 第一项初始化，经 `global` revision 传播）；心跳已过期、之后才重新加入的实例由启动校验拒绝（未加载 active KEK 或任一在用 KEK 时退出码 4）；**运行中**快照里的 active KEK 不在本实例 KeyRing 中时，该实例就绪检查 `kek = active_not_loaded`、ready=false 并记 ERROR `kek_active_not_loaded`，而不是去解不开 DEK。
+- **信封格式与子密钥（实现期回写，P1，D17，正式记录见 `adr_012`）**：AES-256-GCM，12 字节随机 nonce 前置；DEK 包裹的 AAD 为 `litellm-dek-v1|<kek_id>`，凭证正文的 AAD 为 `credential:<credential_id>`；子密钥 HKDF-SHA256，`info = litellm-subkey-v1|<snake_case purpose>`。
+- **凭证写入的所有者守卫（实现期回写，P1，D41，执行期裁定）**：`CredentialRepo::replace_sealed(id, expected_version, owner: &CredentialOwner { scope: ConfigScope, owner_user: Option<UserId>, kind: CredentialKind }, sealed)` 的 UPDATE 以库中已存的 `owner_org`、`owner_user_id`、`credential_kind` 为条件，三者任一与 `owner` 不符即无行命中，返回 `VersionConflict`，不写、不 bump revision；`update_payload` 传入的正是它校验所用的 scope、owner_user 与 kind。原因：仅凭 `id + version` 更新时，以 Global 作用域声称更新一条组织凭证，会让"外部引用与宿主身份只限全局凭证"的校验按调用方声称的作用域通过。明文缓存的 TTL 同时限定回滚到旧版本密文后旧明文的重新缓存窗口。
 - **凭证明文缓存**：缓存键带 `credential.version`，凭证更新（如替换泄露的上游 key）经 §8.12 的通知精确驱逐，旧明文不会在 TTL 内继续被使用。KEK 丢失等于该 KEK 包裹的全部凭证不可恢复，因此 KEK 必须存放在有备份的外部 secret manager 中，灾备见 §13。
-- **其他静态加密**：Responses 正文与 background 事件（§8.15、§8.18.4）、L2 缓存内容（§8.5）、请求日志正文（§8.26）、集成事件正文（§8.19.4）、托管资源的 provider 资源 id（§8.18.7）使用 team 级 DEK 加密；MCP 按用户凭证与变量使用组织级 DEK（§8.10.9）。team 与组织 DEK 同样由 KEK 包裹；删除组织时 crypto-shred 其 DEK。由 KEK 经 HKDF 派生的专用子密钥用于来源编码（§8.15）、MCP 游标与 continuation（§8.10.5）、bridge 信封（§8.10.12）与 UI 插件 token（§8.23.21），随 KEK 轮换。
+- **其他静态加密**：Responses 正文与 background 事件（§8.15、§8.18.4）、L2 缓存内容（§8.5）、请求日志正文（§8.26）、集成事件正文（§8.19.4）、托管资源的 provider 资源 id（§8.18.7）使用 team 级 DEK 加密；MCP 按用户凭证与变量使用组织级 DEK（§8.10.9）。team 与组织 DEK 同样由 KEK 包裹；删除组织时 crypto-shred 其 DEK。由 KEK 经 HKDF 派生的专用子密钥（`info = litellm-subkey-v1|<snake_case purpose>`，purpose 为 `SourceEncoding`、`McpCursor`、`BridgeEnvelope`、`UiPluginToken`，P7 增加 `McpContinuation`）用于来源编码（§8.15）、MCP 游标与 continuation（§8.10.5）、bridge 信封（§8.10.12）与 UI 插件 token（§8.23.21），随 KEK 轮换。
 
 ### 8.14 出站 HTTP
 
 - 移植官方 `http` crate：唯一 reqwest 构建点（clippy 禁令保留）、连接池按 (provider, endpoint, TLS 配置) 复用、HTTP/2、代理、`UrlPolicy`（禁止访问私网/元数据地址，防 SSRF，用于用户可控的 URL，如图片 URL、组织私有 deployment 的自定义 base_url、MCP 上游、webhook；平台管理员可为特定全局 deployment 放行内网地址，如 ollama）。
+- **与云 SDK 的边界（实现期回写，P1，D19）**：云 SDK 的**凭证获取**（aws-config 的 IMDS/STS/SSO、azure_identity、gcp_auth 的元数据服务器与令牌端点）可使用其内置 HTTP 栈，仅限这些 SDK 的固定平台端点；所有 secret、KMS、目录与业务调用一律经 `infra-http` 与 `UrlPolicy`，不使用 vaultrs 与 AWS/GCP 服务 SDK（它们自建 HTTP 客户端）。连接池配置了出站代理时，`UrlPolicy` 只做 URL 与 IP 字面量检查，目标由代理解析。服务端凭证链不调用 CLI 凭证源（Azure `az`/`azd`、`gcloud`），GCP ADC 只取环境变量指向的文件与元数据服务器，其 `token_uri` 限 https 的 `*.googleapis.com`。
 - **校验时机**：`UrlPolicy` 通过 resolver/connector 钩子在**每次建连**时校验解析出的 IP（写配置时的校验只是提前反馈），防止 DNS rebinding；默认禁止重定向；携带凭证的连接按 `(origin, credential)` 分池，不复用到其他 origin。`UrlPolicy` 是全部出站的唯一规则源，覆盖 provider、MCP 上游与其 OAuth 元数据端点（§8.10.20）、集成与告警 webhook、JWKS/SAML metadata（§8.21.2）、sandbox egress 的元数据地址禁止（§8.10.13）；唯一的私网例外是 §8.14.1 的 K8s Service endpoint 校验分支。
 
 #### 8.14.1 K8s Service endpoint（对等 `kubernetes_pod_discovery`）
@@ -2370,6 +2382,8 @@ Codex 的典型用法是客户端 `store=false` 并自己携带包含 `encrypted
 ### 8.16 后台任务与选主
 
 所有需要单实例执行的周期任务由统一的 `JobScheduler` 管理。选主使用 PG advisory lock，**必须**在 `postgres.listen_url` 直连上获取（PgBouncer transaction 模式下会话级 advisory lock 不可用）；持锁实例断线即自动释放，其他实例接管。每个任务记录最近成功时间与失败次数（§8.9）。
+
+**实现期回写（P1，D21 修订与 Task 18 裁定，正式记录见 `adr_014`）**：每个任务一把会话级 advisory lock，key 为 `sha256("litellm-job:" + name)` 前 8 字节按大端解释的 `i64`；同一实例的全部任务锁在一条直连会话上，该会话的 `application_name = litellm_jobs_<instance ulid 小写>`，**每实例唯一**（共用同一个名字时，按名终止连接会误杀其他实例的锁连接）。当选事务带 `lock_timeout`（等于选举间隔），避免被另一持有者的围栏事务无限期阻塞选举与关停；当选事务同时返回该任务的 `last_started_at`，使 `Every(d)` 任务的周期跨 leader 保持，发布与故障切换不会让每日、每小时任务立即重跑。分区预创建与清理随首个分区表 `spend_events` 移到 P2（D22）。
 
 **Fencing**：advisory lock 在直连会话上，而任务的业务事务走 pooler 连接，锁连接断开后旧 leader 可能仍在执行。因此每次当选时在 `job_runs` 中递增该任务的 `leader_epoch`，任务的每个业务事务都以 `WHERE leader_epoch = $mine` 条件校验（或在事务开头 `SELECT … FOR SHARE` 校验），epoch 不匹配即中止，杜绝新旧 leader 双写（分区 DROP、目录激活、rewrap、key 生命周期等）。
 
@@ -5739,6 +5753,8 @@ infra-postgres RequestLogWriter（每实例 1 个任务）
 | `schema_meta` | `schema.sql` 内容 hash（§8.12） |
 | `job_runs` | 后台任务最近执行记录与 `leader_epoch`（§8.16） |
 | `instance_heartbeats` | 实例 id、role、已加载的 kek_ids、快照 revision、最近心跳（§8.13、§8.7） |
+| `kek_state` | **实现期回写（P1，计划 D15、D16）**：单行（`id = 1`），`active_kek_id`、`target_kek_id`、`phase`（`idle`/`waiting_for_instances`/`rewrapping`，CHECK 约束各阶段的 target 取值）；active KEK 的唯一权威，首次以引导配置 `[[kek]]` 第一项初始化，切换随 `global` revision 传播（§8.13） |
+| `seed_imports` | **实现期回写（P1，计划 D15、D27）**：`seed_sha256` 主键、`instance_id`、`imported_at`；seed 只在该表为空时导入，之后出现不同 hash 只告警不导入（§8.12） |
 | `plugins`、`plugin_consents` | 管道插件实例配置（`owner_org` 可空、启用、顺序、参数）与组织对全局插件、全局集成、全局 guardrail 的同意记录（含同意的数据类别，§8.6、§8.20.9） |
 | `service_accounts` | ServiceAccount 实体（§6.1） |
 | `org_end_user_quota` | 每组织一行，EndUser 计数（§6.1、§8.2） |
@@ -5963,7 +5979,7 @@ Redis 键空间统一前缀 `lgw:`，同一限流作用域使用 hash tag `{scop
 
 **协议一致性**。MCP 互操作矩阵（5 个协议版本 × 3 种下游传输，§8.10.3）、限流器行为差异用例（附录 A.3.3.1）、控制台端到端用例（Playwright，§8.25.3）、VS Code 扩展与 Terraform provider 的验收测试（§8.27.2、§8.27.3）同样由 test_suite 以子进程方式拉起。Rust test_suite 启动网关并调用独立 Node 测试进程，使用真实的 [OpenAI TypeScript SDK](https://developers.openai.com/api/docs/libraries) 和 [Anthropic TypeScript SDK](https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/typescript)，版本固定在锁文件中，不依赖 Python。HTTP 请求录制回放只是适配器测试，不能替代 SDK 的反序列化、流解析、工具循环、取消和 Responses 续接验证。SDK 支持情况核对日期为 2026-10-31
 
-**集成与故障注入**。testcontainers 启动真实 PG 和 Redis，通过公共 HTTP/API 观察行为。provider 正常输入输出使用脱敏录制或 live 数据，故障由网络代理、进程终止及基础设施暂停注入，不伪造 provider 业务响应。以下验收必须进入发布矩阵，设计修订不等于这些测试已经执行
+**集成与故障注入**。testcontainers 或等价的隔离真实服务启动真实 PG 和 Redis，通过公共 HTTP/API 观察行为（实现期回写，P1 D1：本机无 Docker 时，使用共享 PG 中按工作树标签命名的独立库与按工作树标签带前缀的 Redis 键，每个用例从模板库克隆一库、结束即删，测试代码只操作名称匹配受管命名规则的库；PG 与 Redis 不可达即测试失败）。provider 正常输入输出使用脱敏录制或 live 数据，故障由网络代理、进程终止及基础设施暂停注入，不伪造 provider 业务响应。以下验收必须进入发布矩阵，设计修订不等于这些测试已经执行
 
 | 场景 | 必须观察到的结果 |
 |---|---|
@@ -6109,7 +6125,9 @@ V1 为单区域部署；跨区域主备不在 V1 范围，扩展点为 PG 跨区
 
 P0-R 已写入的正式 ADR：`adr_007`（性能门槛与基准基线，§10、§11、§15）、`adr_008`（MCP 会话恢复，对应下表 ADR-019 的实现方案，§8.10.3、§8.10.5）、`adr_009`（SAML 库选择，§8.21.4）、`adr_010`（离线回放验收，§11、§13）。
 
-**两套编号的对应**：正文中 `ADR-0xx` 一律指下表的设计编号；`adr_0xx` 一律指 `docs/adrs/` 下的正式文件。已有文件的设计编号：ADR-003 → `adr_002_calendar_aligned_budget_periods.md`；ADR-009 → `adr_003_delete_old_implementation_on_branch.md`；ADR-019 → `adr_008_mcp_session_resumption_with_rmcp.md`（实现方案）；ADR-021 → `adr_004_disjoint_usage_fields.md`；ADR-023 → `adr_005_settlement_basis_matrix.md`；ADR-028 → `adr_006_full_replacement_zero_python.md`。`adr_001`（provider 专有 usage 字段作为 usage extras，参考仓库既有）、`adr_007`、`adr_009`、`adr_010` 没有对应的设计编号。其余设计编号尚无文件，按路线图"ADR 归属"表在所属阶段写入，届时在本段补充对应。
+P1 已写入的正式 ADR：`adr_011`（DB 配置与 LISTEN/NOTIFY 快照，§8.12，设计 ADR-006）、`adr_012`（凭证信封加密，§8.13，设计 ADR-007）、`adr_013`（运行环境前提，§4.1、§13.1，设计 ADR-013）、`adr_014`（后台任务选主与围栏，§8.16，设计 ADR-020）、`adr_015`（价格版本与目录完整内容，§8.8，设计 ADR-025）、`adr_016`（范围化 config_revision，§8.12，设计 ADR-026）。
+
+**两套编号的对应**：正文中 `ADR-0xx` 一律指下表的设计编号；`adr_0xx` 一律指 `docs/adrs/` 下的正式文件。已有文件的设计编号：ADR-003 → `adr_002_calendar_aligned_budget_periods.md`；ADR-009 → `adr_003_delete_old_implementation_on_branch.md`；ADR-019 → `adr_008_mcp_session_resumption_with_rmcp.md`（实现方案）；ADR-021 → `adr_004_disjoint_usage_fields.md`；ADR-023 → `adr_005_settlement_basis_matrix.md`；ADR-028 → `adr_006_full_replacement_zero_python.md`；**P1 写入**：ADR-006 → `adr_011_db_config_listen_notify_snapshots.md`，ADR-007 → `adr_012_credential_envelope_encryption.md`，ADR-013 → `adr_013_runtime_environment_assumptions.md`，ADR-020 → `adr_014_job_scheduler_advisory_lock_leader_epoch.md`，ADR-025 → `adr_015_price_version_catalog_content.md`，ADR-026 → `adr_016_scoped_config_revision.md`。`adr_001`（provider 专有 usage 字段作为 usage extras，参考仓库既有）、`adr_007`、`adr_009`、`adr_010` 没有对应的设计编号。其余设计编号尚无文件，按路线图"ADR 归属"表在所属阶段写入，届时在本段补充对应。
 
 | ADR | 决定 |
 |---|---|
@@ -7753,6 +7771,8 @@ P0-R 已写入的正式 ADR：`adr_007`（性能门槛与基准基线，§10、�
 
 #### Health / Metrics / Debug / Ops（31 条，Rust 归属：api-http::ops）
 
+**阶段归属（实现期回写，P1，计划 D24）**：P1 只验收 `/health/liveliness`、`/health/liveness`、`/health/readiness` 的 GET 与 OPTIONS 共 6 行，对应新路径 `/health/live`、`/health/ready`（§2.1 不要求路径相同，不保留旧路径别名；关停中 live 与 ready 都返回 503，对等旧行为）。其余 `/health/*` 重新分配：`/health`、`/health/latest`、`/health/history`、`/health/deployment_warnings`（GET 与 PATCH）、`/health/readiness/details`（对应 `system/dependencies`）、`/health/test_connection` → P10；`/health/backlog`、`/health/drain`、`/health/shared-status` → P3；`/health/services` → P8；`/health/license` → P6；独立 metrics 端口的 `/health` 与 `/metrics` → P8。
+
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
 | GET | `/debug/asyncio-tasks` | `P/common_utils/debug_utils.py` |  | 未开始 |
@@ -7768,12 +7788,12 @@ P0-R 已写入的正式 ADR：`adr_007`（性能门槛与基准基线，§10、�
 | GET | `/health/history` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
 | GET | `/health/latest` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
 | GET | `/health/license` | `P/health_endpoints/_health_endpoints.py` | ENT | 未开始 |
-| GET | `/health/liveliness` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
-| OPTIONS | `/health/liveliness` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
-| GET | `/health/liveness` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
-| OPTIONS | `/health/liveness` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
-| GET | `/health/readiness` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
-| OPTIONS | `/health/readiness` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
+| GET | `/health/liveliness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名）|
+| OPTIONS | `/health/liveliness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名）|
+| GET | `/health/liveness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名）|
+| OPTIONS | `/health/liveness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名）|
+| GET | `/health/readiness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名）|
+| OPTIONS | `/health/readiness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名）|
 | GET | `/health/readiness/details` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
 | GET | `/health/services` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
 | GET | `/health/shared-status` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
@@ -8000,6 +8020,22 @@ local、redis（含 cluster、节点隔离、batch）、redis-semantic、valkey-
 #### A.3.5 Secret / 密钥管理（9）
 
 google_kms、azure_key_vault、aws_secret_manager（v1/v2）、google_secret_manager、hashicorp_vault、cyberark、local、aws_kms、custom；另有 Azure AD token provider、RDS IAM token。Rust 归属 `infra-secrets`（§8.13）。
+
+**状态（实现期回写，P1，计划 D18、D31）**：核心退出与 A.3.5 验收分两层。需要真实凭证或实例的后端（云 KMS 与 Secret Manager、Vault、CyberArk、云凭证链）只有在凭证到位后以 `LITELLM_TEST_MODE=release` 通过对应 live 用例才记"已验收"；此前其实现与本地可证的用例已落地，但状态保持"实现中"，在 P12 对等门禁前补齐。云后端的 secret 引用语法与 `credential` 校验见计划 Task 3，后端配置里的凭证引用只接受 `secret://env/<VAR>`。
+
+| 项 | Rust 实现（crate::模块） | 验收用例（`infra_secrets` / `infra_cloud_auth`） | 状态 |
+|---|---|---|---|
+| local | `infra-secrets` env 后端：`secret://env/<VAR>`（空值判 `Malformed`，缓存上限 4096） | `infra_secrets` 的 env 与解析器用例（Task 13，无需外部凭证） | 已验收 |
+| custom | 无 | 无 | 不适用（旧系统的用户 Python secret manager 类：§2.4 不执行用户 Python，设计 ADR-031 以 webhook 与 CEL 取代用户代码；secret 读取在启动关键路径上，不提供 webhook 形式的 secret 后端） |
+| aws_secret_manager（v1/v2） | `infra-secrets` aws-sm 后端（经 `infra-http`，`BackendOverrides` 单独的 aws_sm 端点，仅供测试与 VPC 端点，不可经配置到达） | Task 16 的 hermetic 用例已通过；live 用例待凭证 | 实现中 |
+| aws_kms | `infra-secrets` aws-kms 后端（同上，单独的 aws_kms 端点） | 同上 | 实现中 |
+| google_secret_manager | `infra-secrets` gcp-sm 后端 | 同上 | 实现中 |
+| google_kms | `infra-secrets` gcp-kms 后端 | 同上 | 实现中 |
+| azure_key_vault | `infra-secrets` azure-kv 后端（`BackendOverrides` 以 vault 名映射覆盖 URL，未映射的 vault 走默认 URL） | 同上 | 实现中 |
+| hashicorp_vault | `infra-secrets` vault 后端（Token、AppRole、TLS 证书登录；AppRole 与证书登录读取遇 403 时作废会话令牌并重新登录一次） | Task 17 的 hermetic 用例已通过；live（含 mTLS 证书登录）待实例与凭证 | 实现中 |
+| cyberark | `infra-secrets` cyberark（Conjur）后端 | 同上 | 实现中 |
+| Azure AD token provider | `infra-cloud-auth` Azure 凭证链（环境变量服务主体 → workload identity → managed identity；不调用 `az`/`azd`） | Task 12；live 用例待凭证 | 实现中 |
+| RDS IAM token | `infra-cloud-auth` `rds::generate_auth_token`（区域限 `^[a-z0-9-]{1,32}$`） | Task 12；live 用例待凭证 | 实现中 |
 
 #### A.3.6 路由
 
