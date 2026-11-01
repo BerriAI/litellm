@@ -1,4 +1,5 @@
-//! The instance cache of authenticated principals and its invalidation (design §8.1; D17).
+//! The instance cache of authenticated principals and its invalidation (design §8.1; D17), and
+//! the authentication-failure throttle (D35).
 //!
 //! Entries are keyed by the key's sha256 hash, never by the plaintext. A change that affects a
 //! principal bumps its organization's revision in the same transaction; the reloader then
@@ -6,14 +7,16 @@
 //! (no key-level eviction). `All` (a full reload, a lost LISTEN) and any gap in the
 //! invalidation generations drop everything.
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 use litellm_domain::ids::OrgId;
 use litellm_domain::keys::KeyHash;
+use litellm_domain::ratelimit::{self, LimitCheck, RetryAfter, WindowSpec, WindowState};
+use litellm_ports::limits::AuthFailureScope;
 use moka::future::Cache;
 
 use super::Principal;
@@ -106,5 +109,72 @@ impl PrincipalCache {
     pub(super) fn clear(&self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.cache.invalidate_all();
+    }
+}
+
+/// Authentication-failure throttling state of this instance (D35): the scopes refused by their
+/// failure counter, until when, and the per-instance counters used while the shared (Redis)
+/// counter is unavailable. The fallback counts with the same threshold through the domain
+/// window rules (`rotate`/`check`, as the Redis script does), so an outage throttles per
+/// instance instead of failing open.
+pub(super) struct FailureThrottle {
+    marks: Cache<AuthFailureScope, Instant>,
+    local: Mutex<LocalCounters>,
+}
+
+#[derive(Default)]
+struct LocalCounters {
+    windows: HashMap<AuthFailureScope, WindowState>,
+    /// The minute window of the last sweep of counters `rotate` has forgotten.
+    swept: u64,
+}
+
+impl FailureThrottle {
+    pub(super) fn new(window: Duration) -> FailureThrottle {
+        FailureThrottle {
+            marks: Cache::builder().time_to_live(window).build(),
+            local: Mutex::new(LocalCounters::default()),
+        }
+    }
+
+    /// How long `scope` is still refused, if it is.
+    pub(super) async fn refused(&self, scope: &AuthFailureScope) -> Option<RetryAfter> {
+        let now = Instant::now();
+        let until = self.marks.get(scope).await.filter(|until| *until > now)?;
+        let ms = u64::try_from(until.duration_since(now).as_millis()).unwrap_or(u64::MAX);
+        Some(RetryAfter::from_millis_ceil(ms))
+    }
+
+    pub(super) async fn mark(&self, scope: AuthFailureScope, refused_for: Duration) {
+        self.marks.insert(scope, Instant::now() + refused_for).await;
+    }
+
+    /// Counts one failure of `scope` against `limit` in this instance's one-minute window; a
+    /// refused hit is not counted (the Redis script's semantics).
+    pub(super) fn hit_local(&self, scope: AuthFailureScope, limit: u64) -> LimitCheck {
+        let now_ms = u64::try_from(Timestamp::now().as_millisecond()).unwrap_or(0);
+        let window = now_ms / WindowSpec::MINUTE.length_ms;
+        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        if local.swept != window {
+            local.swept = window;
+            local
+                .windows
+                .retain(|_, state| state.window_index.saturating_add(1) >= window);
+        }
+        let stored = local.windows.get(&scope).copied().unwrap_or(WindowState {
+            window_index: window,
+            current: 0,
+            previous: 0,
+        });
+        let (state, counts) = ratelimit::rotate(WindowSpec::MINUTE, stored, now_ms);
+        let check = ratelimit::check(limit, 1, WindowSpec::MINUTE, counts);
+        if matches!(check, LimitCheck::Admit) {
+            let counted = WindowState {
+                current: state.current.saturating_add(1),
+                ..state
+            };
+            local.windows.insert(scope, counted);
+        }
+        check
     }
 }

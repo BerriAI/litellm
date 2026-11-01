@@ -26,14 +26,18 @@ use litellm_domain::state::api_key::ApiKeyEvent;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
 use litellm_infra_postgres::revision::bump;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
-use litellm_infra_redis::{KeySpace, RedisLimiter};
+use litellm_infra_redis::{KeySpace, RedisClient, RedisConfig, RedisLimiter, RedisMode};
 use litellm_ports::auth::{AuthRepoError, PrincipalRecord, PrincipalRepo};
 use litellm_ports::clock::Clock;
 use litellm_ports::config::ConfigScope;
 use litellm_ports::keys::{Issued, KeyRepo};
-use litellm_ports::tenancy::{Actor, AuditEntry, LimitTarget, NewMembership, NewServiceAccount};
+use litellm_ports::tenancy::{
+    Actor, AuditActorKind, AuditEntry, LimitTarget, NewMembership, NewServiceAccount,
+};
+use litellm_test_suite::pg::test_pool_sizes;
 use litellm_test_suite::redis::TestRedis;
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
@@ -48,7 +52,8 @@ use crate::infra_redis::limiter::connect;
 use crate::support::bounded;
 
 const DEADLINE: Duration = Duration::from_secs(120);
-const MASTER: &str = "sk-master-break-glass-test-0001";
+/// 37 characters, not shaped like a virtual key.
+const MASTER: &str = "master-break-glass-test-key-000000001";
 
 /// The real repository, counting `by_hash` round trips (the lookups that reach PostgreSQL).
 #[derive(Clone)]
@@ -103,6 +108,11 @@ struct Running {
 }
 
 async fn start(fx: &Fx, case: &str, cfg: AuthConfig) -> Running {
+    start_with(fx, case, cfg, false).await
+}
+
+/// `unreachable_redis`: the limiter's client points at a closed port, so every counter call fails.
+async fn start_with(fx: &Fx, case: &str, cfg: AuthConfig, unreachable_redis: bool) -> Running {
     let listen = format!("litellm-test-auth-listen-{}", Ulid::new());
     let source =
         PgSnapshotSource::new(&fx.h.pools, SecretValue::new(fx.h.db.url()), listen.clone());
@@ -118,8 +128,19 @@ async fn start(fx: &Fx, case: &str, cfg: AuthConfig) -> Running {
     let events = reloader.events();
     reloader.start().await.unwrap();
     let redis = TestRedis::new(case).unwrap();
+    let client = if unreachable_redis {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        RedisClient::connect_lazy(RedisConfig::new(RedisMode::Single {
+            url: SecretValue::new(format!("redis://127.0.0.1:{port}")),
+        }))
+    } else {
+        connect(&redis).await
+    };
     let limiter = RedisLimiter::new(
-        connect(&redis).await,
+        client,
         KeySpace::new(redis.prefix()),
         Duration::from_secs(30),
     );
@@ -128,14 +149,17 @@ async fn start(fx: &Fx, case: &str, cfg: AuthConfig) -> Running {
         inner: PgPrincipalRepo::new(&fx.h.pools),
         lookups: Arc::clone(&lookups),
     };
-    let auth = Arc::new(Authenticator::new(
-        repo,
-        limiter,
-        handle.clone(),
-        fx.clock.clone(),
-        UlidGen,
-        cfg,
-    ));
+    let auth = Arc::new(
+        Authenticator::new(
+            repo,
+            limiter,
+            handle.clone(),
+            fx.clock.clone(),
+            UlidGen,
+            cfg,
+        )
+        .unwrap(),
+    );
     let shutdown = CancellationToken::new();
     let follower = {
         let auth = Arc::clone(&auth);
@@ -698,13 +722,13 @@ async fn bootstrap_once_then_master_key_is_break_glass_only() {
         );
         assert_eq!(
             run.auth
-                .bootstrap(&SecretValue::new("sk-wrong"), "admin@example.com")
+                .bootstrap(&SecretValue::new("sk-wrong"), "admin@example.com", ip(1))
                 .await,
             Err(AuthError::Unauthenticated)
         );
         let admin = run
             .auth
-            .bootstrap(&master, "admin@example.com")
+            .bootstrap(&master, "admin@example.com", ip(1))
             .await
             .unwrap();
         assert_eq!(
@@ -727,7 +751,9 @@ async fn bootstrap_once_then_master_key_is_break_glass_only() {
         assert_eq!(row.system, 1);
         assert_eq!(master_audit_rows(&fx).await, 1, "bootstrap is audited");
         assert_eq!(
-            run.auth.bootstrap(&master, "second@example.com").await,
+            run.auth
+                .bootstrap(&master, "second@example.com", ip(1))
+                .await,
             Err(AuthError::Conflict)
         );
 
@@ -751,8 +777,8 @@ async fn bootstrap_once_then_master_key_is_break_glass_only() {
             Decision::Deny(_)
         ));
         assert_eq!(master_audit_rows(&fx).await, 2);
-        // Never inference.
-        assert_eq!(run.auth(&master).await, Err(AuthError::Forbidden));
+        // Never inference: an unknown credential like any other.
+        assert_eq!(run.auth(&master).await, Err(AuthError::Unauthenticated));
         run.stop().await;
 
         // Break-glass disabled.
@@ -761,7 +787,7 @@ async fn bootstrap_once_then_master_key_is_break_glass_only() {
             run.auth.authenticate_admin(&as_master, ip(1)).await,
             Err(AuthError::Forbidden)
         );
-        assert_eq!(run.auth(&master).await, Err(AuthError::Forbidden));
+        assert_eq!(run.auth(&master).await, Err(AuthError::Unauthenticated));
         assert_eq!(
             master_audit_rows(&fx).await,
             2,
@@ -806,6 +832,257 @@ async fn pending_claim_never_authenticates() {
             .unwrap();
         assert_eq!(p.key, pending);
         run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn master_key_guessing_is_throttled_and_not_an_oracle() {
+    bounded(async {
+        let fx = fixture("auth_master_guess").await;
+        let short = AuthConfig {
+            master_key: Some(SecretValue::new("too-short-master-key")),
+            ..AuthConfig::default()
+        };
+        let source = PgSnapshotSource::new(
+            &fx.h.pools,
+            SecretValue::new(fx.h.db.url()),
+            "litellm-test-auth-short".to_owned(),
+        );
+        let (_reloader, handle) = Reloader::new(
+            source,
+            PgCatalogStore::new(&fx.h.pools),
+            fx.clock.clone(),
+            ReloadConfig::default(),
+        );
+        let redis = TestRedis::new("auth_master_guess_short").unwrap();
+        let limiter = RedisLimiter::new(
+            connect(&redis).await,
+            KeySpace::new(redis.prefix()),
+            Duration::from_secs(30),
+        );
+        let refused = Authenticator::new(
+            PgPrincipalRepo::new(&fx.h.pools),
+            limiter,
+            handle,
+            fx.clock.clone(),
+            UlidGen,
+            short,
+        );
+        assert!(matches!(refused, Err(AuthError::Validation(_))));
+
+        let run = start(&fx, "auth_master_guess", master_cfg(true)).await;
+        let master = SecretValue::new(MASTER);
+        let guess = |n: u32| SecretValue::new(format!("not-the-master-key-guess-{n:010}"));
+
+        // Inference never compares against the master key: same answer as a random key.
+        let as_master = run.auth(&master).await;
+        assert_eq!(as_master, Err(AuthError::Unauthenticated));
+        assert_eq!(as_master, run.auth(&random_key()).await);
+
+        // Administration: 20 failed guesses answer 401, the 21st and even the real key 429.
+        for n in 1..=20 {
+            let r = run
+                .auth
+                .authenticate_admin(&Credentials::Bearer(guess(n)), ip(7))
+                .await;
+            assert_eq!(r.map(|_| ()), Err(AuthError::Unauthenticated), "guess {n}");
+        }
+        for creds in [
+            Credentials::Bearer(guess(21)),
+            Credentials::Bearer(master.clone()),
+        ] {
+            assert!(matches!(
+                run.auth.authenticate_admin(&creds, ip(7)).await,
+                Err(AuthError::Throttled { .. })
+            ));
+        }
+
+        // Bootstrap likewise counts wrong master keys per source IP.
+        for n in 1..=20 {
+            assert_eq!(
+                run.auth
+                    .bootstrap(&guess(n), "admin@example.com", ip(8))
+                    .await,
+                Err(AuthError::Unauthenticated),
+                "guess {n}"
+            );
+        }
+        for key in [guess(21), master.clone()] {
+            assert!(matches!(
+                run.auth.bootstrap(&key, "admin@example.com", ip(8)).await,
+                Err(AuthError::Throttled { .. })
+            ));
+        }
+        assert_eq!(
+            run.auth.bootstrap_state().await.unwrap(),
+            BootstrapState::Uninitialized
+        );
+        assert_eq!(
+            run.lookups(),
+            1,
+            "only the random inference key reached PostgreSQL"
+        );
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn key_without_inference_scope_is_forbidden_for_inference() {
+    bounded(async {
+        let fx = fixture("auth_no_inference").await;
+        let admin_only = issue_scoped(&fx, &fx.h.root, fx.owner, &[KeyScope::AdminRead]).await;
+        let run = start(&fx, "auth_no_inference", AuthConfig::default()).await;
+        assert_eq!(
+            run.auth(&admin_only.secret).await,
+            Err(AuthError::Forbidden)
+        );
+        assert_eq!(
+            run.auth(&admin_only.secret).await,
+            Err(AuthError::Forbidden)
+        );
+        assert_eq!(run.lookups(), 2, "a refused principal is never cached");
+        // The same key still administers.
+        let actor = run
+            .auth
+            .authenticate_admin(&Credentials::Bearer(admin_only.secret.clone()), ip(1))
+            .await
+            .unwrap();
+        assert_eq!(actor.audit_id, admin_only.key.to_string());
+        run.stop().await;
+    })
+    .await;
+}
+
+/// `count` unknown, well-formed keys sharing `prefix`.
+fn same_prefix_failures(prefix: &str, count: u8) -> Vec<SecretValue> {
+    (0..count)
+        .map(|_| {
+            let a = Ulid::new().to_string();
+            SecretValue::new(format!("sk-{prefix}-{}{}", &a[..26], &a[..6]))
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn cached_key_survives_an_attack_on_its_prefix() {
+    bounded(async {
+        let fx = fixture("auth_prefix_attack").await;
+        let issued = fx.issue("k-1").await;
+        let run = start(&fx, "auth_prefix_attack", AuthConfig::default()).await;
+        run.auth(&issued.secret).await.unwrap();
+        let prefix = issued.secret.expose()[3..11].to_owned();
+
+        for (n, key) in same_prefix_failures(&prefix, 21).iter().enumerate() {
+            let r = run
+                .auth
+                .authenticate(
+                    &Credentials::Bearer(key.clone()),
+                    ip(100 + u8::try_from(n).unwrap()),
+                )
+                .await;
+            if n < 20 {
+                assert_eq!(r, Err(AuthError::Unauthenticated), "failure {n}");
+            } else {
+                assert!(matches!(r, Err(AuthError::Throttled { .. })), "{r:?}");
+            }
+        }
+        assert_eq!(run.lookups(), 21, "the 21st was refused before PostgreSQL");
+        // The cached key with that prefix keeps working from a fresh source.
+        let p = run
+            .auth
+            .authenticate(&Credentials::Bearer(issued.secret.clone()), ip(200))
+            .await
+            .unwrap();
+        assert_eq!(p.key, issued.key);
+        assert_eq!(run.lookups(), 21);
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn failures_are_throttled_locally_while_redis_is_down() {
+    bounded(async {
+        let fx = fixture("auth_redis_down").await;
+        let run = start_with(&fx, "auth_redis_down", AuthConfig::default(), true).await;
+        for n in 1..=20 {
+            assert_eq!(
+                run.auth(&random_key()).await,
+                Err(AuthError::Unauthenticated),
+                "failure {n}"
+            );
+        }
+        assert!(matches!(
+            run.auth(&random_key()).await,
+            Err(AuthError::Throttled { .. })
+        ));
+        assert_eq!(run.lookups(), 20);
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn concurrent_bootstraps_conflict() {
+    bounded(async {
+        let fx = fixture("auth_bootstrap_race").await;
+        let pools = PgPools::connect(&PoolsConfig {
+            url: SecretValue::new(fx.h.db.url()),
+            read_replica_url: None,
+            sizes: PoolSizes {
+                admin: 8,
+                ..test_pool_sizes()
+            },
+            acquire_timeout: Duration::from_secs(10),
+            analytics_statement_timeout: Duration::from_secs(30),
+            application_name: "litellm-test-auth-bootstrap".to_owned(),
+            close_timeout: Duration::from_secs(30),
+        })
+        .await
+        .unwrap();
+        let repo = PgPrincipalRepo::new(&pools);
+        let attempts = (0..8).map(|_| {
+            let repo = repo.clone();
+            tokio::spawn(async move {
+                let audit = AuditEntry {
+                    id: EventId::new(Ulid::new()),
+                    actor_kind: AuditActorKind::MasterKey,
+                    actor_id: "master_key".to_owned(),
+                };
+                repo.bootstrap(
+                    &audit,
+                    UserId::new(Ulid::new()),
+                    "admin@example.com",
+                    OrgId::new(Ulid::new()),
+                    litellm_domain::ids::TeamId::new(Ulid::new()),
+                )
+                .await
+            })
+        });
+        let mut outcomes = Vec::new();
+        for attempt in futures_util::future::join_all(attempts).await {
+            outcomes.push(attempt.unwrap());
+        }
+        assert_eq!(
+            outcomes.iter().filter(|o| o.is_ok()).count(),
+            1,
+            "{outcomes:?}"
+        );
+        assert!(
+            outcomes
+                .iter()
+                .filter(|o| o.is_err())
+                .all(|o| *o == Err(AuthRepoError::Conflict)),
+            "{outcomes:?}"
+        );
+        pools.close().await.unwrap();
     })
     .await;
 }

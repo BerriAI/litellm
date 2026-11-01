@@ -1,13 +1,16 @@
 //! Authentication of virtual keys into principals (design §8.1; plan Task 19, D17, D18, D29,
 //! D35).
 //!
-//! [`Authenticator::authenticate`] (inference) runs a fixed order: master-key refusal → format
-//! (`sk-<prefix8>-<secret32>`, else 401 without touching PostgreSQL) → failure throttling by
-//! source IP and key prefix (429) → snapshot freshness (503) → negative cache → principal cache
-//! → one indexed lookup by hash, re-compared in constant time → state checks → assembly from
-//! the key row and the snapshot's organization, team and project rows.
-//! [`Authenticator::authenticate_admin`] always reads the key and its owner's current roles
-//! from the database (§8.1 "管理操作按当前角色授权，不依赖过期的 Principal 角色").
+//! [`Authenticator::authenticate`] (inference) runs a fixed order: the source IP's throttle
+//! mark (429) → format (`sk-<prefix8>-<secret32>`, else 401 without touching PostgreSQL) →
+//! snapshot freshness (503) → negative cache → principal cache → the key prefix's throttle mark
+//! (429, only on the path that reaches PostgreSQL) → one indexed lookup by hash, re-compared in
+//! constant time → state checks → the `inference` scope (403) → assembly from the key row and
+//! the snapshot's organization, team and project rows. It never compares against the master
+//! key: a master key presented for inference is an unknown credential like any other (401).
+//! [`Authenticator::authenticate_admin`] checks the IP mark first, then the master key
+//! (break-glass), and otherwise always reads the key and its owner's current roles from the
+//! database (§8.1 "管理操作按当前角色授权，不依赖过期的 Principal 角色").
 //!
 //! Secrets: the plaintext key is never logged, cached or counted; caches are keyed by its
 //! sha256 and failures log only the 8-character prefix and the source IP. Timing: the lookup is
@@ -21,11 +24,11 @@ mod cache;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use jiff::Timestamp;
 use litellm_domain::admission::models::{ModelCandidate, resolve_model_group};
-use litellm_domain::admission::scopes::{EntityFacts, PrincipalFacts};
+use litellm_domain::admission::scopes::{AllowedModels, EntityFacts, PrincipalFacts};
 use litellm_domain::authz::{Caller, KeyScope, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{ApiKeyId, EventId, ModelGroupId, OrgId, ProjectId, TeamId, UserId};
 use litellm_domain::keys::{KeyHash, KeyPrefix, ParsedKey, hash_matches, hash_token, parse_key};
@@ -44,7 +47,7 @@ use moka::future::Cache;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Snapshot, SnapshotHandle};
-use cache::PrincipalCache;
+use cache::{FailureThrottle, PrincipalCache};
 
 /// D35: capacity of the negative cache of unknown key hashes.
 const NEGATIVE_CAPACITY: u64 = 100_000;
@@ -52,6 +55,8 @@ const NEGATIVE_CAPACITY: u64 = 100_000;
 const FAILURE_WINDOW: Duration = Duration::from_secs(60);
 /// The `audit_log.actor_id` and idempotency principal of the master key.
 const MASTER_KEY_ACTOR: &str = "master_key";
+/// The shortest master key accepted (enforced again when the configuration is loaded).
+pub const MASTER_KEY_MIN_CHARS: usize = 32;
 
 /// The authenticated caller of an inference request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,7 +129,7 @@ pub enum AuthError {
     /// 429: too many failures from this source IP or for this key prefix (D35).
     #[error("too many authentication failures")]
     Throttled { retry_after: RetryAfter },
-    /// 403: a valid credential that may not do this (master key inference, blocked team,
+    /// 403: a valid credential that may not do this (no `inference` scope, blocked team,
     /// break-glass disabled).
     #[error("forbidden")]
     Forbidden,
@@ -162,11 +167,12 @@ pub struct Authenticator<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> {
     cache: PrincipalCache,
     /// Hashes that matched no key (D35).
     negative: Cache<[u8; 32], ()>,
-    /// Failure scopes refused by their Redis counter, until when (D35).
-    throttled: Cache<AuthFailureScope, Instant>,
+    throttle: FailureThrottle,
 }
 
 impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C, G> {
+    /// `Validation` when a master key is configured that is shorter than
+    /// [`MASTER_KEY_MIN_CHARS`].
     pub fn new(
         repo: P,
         limiter: L,
@@ -174,13 +180,18 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         clock: C,
         ids: G,
         cfg: AuthConfig,
-    ) -> Authenticator<P, L, C, G> {
-        let master = cfg
+    ) -> Result<Authenticator<P, L, C, G>, AuthError> {
+        if cfg
             .master_key
             .as_ref()
-            .filter(|m| !m.expose().is_empty())
-            .map(|m| hash_token(m.expose()));
-        Authenticator {
+            .is_some_and(|m| m.expose().chars().count() < MASTER_KEY_MIN_CHARS)
+        {
+            return Err(AuthError::Validation(format!(
+                "the master key must be at least {MASTER_KEY_MIN_CHARS} characters"
+            )));
+        }
+        let master = cfg.master_key.as_ref().map(|m| hash_token(m.expose()));
+        Ok(Authenticator {
             repo,
             limiter,
             snapshot,
@@ -192,35 +203,37 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
                 .time_to_live(cfg.negative_ttl)
                 .max_capacity(NEGATIVE_CAPACITY)
                 .build(),
-            throttled: Cache::builder().time_to_live(FAILURE_WINDOW).build(),
+            throttle: FailureThrottle::new(FAILURE_WINDOW),
             cfg,
-        }
+        })
     }
 
-    /// The principal of an inference request.
+    /// The principal of an inference request; a key without the `inference` scope is
+    /// `Forbidden` and never cached.
     pub async fn authenticate(
         &self,
         creds: &Credentials,
         source_ip: IpAddr,
     ) -> Result<Arc<Principal>, AuthError> {
-        let token = creds.token();
-        if self.is_master(token) {
-            tracing::warn!(event = "master_key_inference_refused", ip = %source_ip);
-            return Err(AuthError::Forbidden);
-        }
-        let parsed = self.parse(token, source_ip).await?;
-        self.check_throttle(source_ip, parsed.prefix).await?;
+        self.check_refused(AuthFailureScope::Ip(source_ip)).await?;
+        let parsed = self.parse(creds.token(), source_ip).await?;
         let now = self.clock.now();
         if !self.snapshot.is_admissible(now, self.cfg.config_deadline) {
             return Err(AuthError::NotReady);
         }
         self.check_negative(&parsed, source_ip).await?;
         if let Some(principal) = self.cache.get(&parsed.hash, now).await {
-            return Ok(principal);
+            return inference_allowed(principal, &parsed, source_ip);
         }
+        self.check_refused(AuthFailureScope::KeyPrefix(parsed.prefix))
+            .await?;
         let epoch = self.cache.epoch();
         let record = self.lookup(&parsed, source_ip).await?;
         self.check_usable(&record, now, &parsed, source_ip).await?;
+        if !record.key.scopes.contains(&KeyScope::Inference) {
+            tracing::info!(event = "auth_rejected", reason = "no_inference_scope", prefix = %parsed.prefix, ip = %source_ip);
+            return Err(AuthError::Forbidden);
+        }
         let snap = self.snapshot.load();
         let principal = Arc::new(assemble(&record, &snap)?);
         let valid_until = valid_until(&record);
@@ -237,12 +250,16 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         creds: &Credentials,
         source_ip: IpAddr,
     ) -> Result<Actor, AuthError> {
+        self.check_refused(AuthFailureScope::Ip(source_ip)).await?;
         let token = creds.token();
         if self.is_master(token) {
             return self.break_glass(source_ip).await;
         }
+        // Not the master key: the token must be a usable virtual key, and every way it is not
+        // counts as one failure of this source.
         let parsed = self.parse(token, source_ip).await?;
-        self.check_throttle(source_ip, parsed.prefix).await?;
+        self.check_refused(AuthFailureScope::KeyPrefix(parsed.prefix))
+            .await?;
         self.check_negative(&parsed, source_ip).await?;
         let record = self.lookup(&parsed, source_ip).await?;
         self.check_usable(&record, self.clock.now(), &parsed, source_ip)
@@ -292,22 +309,12 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         }
     }
 
-    async fn check_throttle(&self, ip: IpAddr, prefix: KeyPrefix) -> Result<(), AuthError> {
-        let now = Instant::now();
-        for scope in [
-            AuthFailureScope::Ip(ip),
-            AuthFailureScope::KeyPrefix(prefix),
-        ] {
-            if let Some(until) = self.throttled.get(&scope).await
-                && until > now
-            {
-                let ms = u64::try_from(until.duration_since(now).as_millis()).unwrap_or(u64::MAX);
-                return Err(AuthError::Throttled {
-                    retry_after: RetryAfter::from_millis_ceil(ms),
-                });
-            }
+    /// `Throttled` while `scope` is marked (D35).
+    async fn check_refused(&self, scope: AuthFailureScope) -> Result<(), AuthError> {
+        match self.throttle.refused(&scope).await {
+            Some(retry_after) => Err(AuthError::Throttled { retry_after }),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     async fn check_negative(&self, parsed: &ParsedKey, ip: IpAddr) -> Result<(), AuthError> {
@@ -361,8 +368,8 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
     /// Logs the failure (prefix and IP only) and counts it against the source IP and the key
     /// prefix. Each counter allows `fail_threshold - 1` hits, so the failure that reaches the
     /// threshold is refused by Redis and marks its scope: from then on requests are refused
-    /// before PostgreSQL until the window has room again. A counter error is logged and does
-    /// not change the outcome.
+    /// before PostgreSQL until the window has room again. While the shared counter errors, this
+    /// instance counts with the same threshold instead (never fail-open).
     async fn fail(&self, ip: IpAddr, prefix: Option<KeyPrefix>, reason: &'static str) {
         match &prefix {
             Some(p) => tracing::info!(event = "auth_failed", reason, prefix = %p, ip = %ip),
@@ -372,26 +379,25 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         let scopes = std::iter::once(AuthFailureScope::Ip(ip))
             .chain(prefix.map(AuthFailureScope::KeyPrefix));
         for scope in scopes {
-            let refused_for = match self.limiter.hit_counter(&scope, limit).await {
-                Ok(LimitCheck::Admit) => continue,
-                Ok(LimitCheck::Rejected {
-                    retry_after_ms: Some(ms),
-                }) => Duration::from_millis(ms).min(FAILURE_WINDOW),
-                Ok(
-                    LimitCheck::Rejected {
-                        retry_after_ms: None,
-                    }
-                    | LimitCheck::LimitIsZero,
-                ) => FAILURE_WINDOW,
+            let check = match self.limiter.hit_counter(&scope, limit).await {
+                Ok(check) => check,
                 Err(e) => {
-                    tracing::warn!(error = %e, "authentication failure counter unavailable");
-                    continue;
+                    tracing::warn!(error = %e, "authentication failure counter unavailable; counting in this instance");
+                    self.throttle.hit_local(scope, limit)
                 }
             };
+            let refused_for = match check {
+                LimitCheck::Admit => continue,
+                LimitCheck::Rejected {
+                    retry_after_ms: Some(ms),
+                } => Duration::from_millis(ms).min(FAILURE_WINDOW),
+                LimitCheck::Rejected {
+                    retry_after_ms: None,
+                }
+                | LimitCheck::LimitIsZero => FAILURE_WINDOW,
+            };
             tracing::warn!(event = "auth_throttled", scope = ?scope, seconds = refused_for.as_secs());
-            self.throttled
-                .insert(scope, Instant::now() + refused_for)
-                .await;
+            self.throttle.mark(scope, refused_for).await;
         }
     }
 
@@ -461,6 +467,21 @@ fn unusable(record: &PrincipalRecord, now: Timestamp) -> Option<(&'static str, A
         return None;
     };
     Some((reason, AuthError::Unauthenticated))
+}
+
+/// A cached principal, re-checked for the `inference` scope (only such principals are cached,
+/// so this guards the invariant rather than a reachable case).
+fn inference_allowed(
+    principal: Arc<Principal>,
+    parsed: &ParsedKey,
+    ip: IpAddr,
+) -> Result<Arc<Principal>, AuthError> {
+    if principal.scopes.contains(&KeyScope::Inference) {
+        Ok(principal)
+    } else {
+        tracing::info!(event = "auth_rejected", reason = "no_inference_scope", prefix = %parsed.prefix, ip = %ip);
+        Err(AuthError::Forbidden)
+    }
 }
 
 /// When a usable key stops being usable without any write: `expires_at`, and while rotating
@@ -603,7 +624,7 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
                 &m.limit_policy,
                 m.version,
                 false,
-                None,
+                AllowedModels::Inherit,
             )
         }),
         org: entity(
@@ -636,7 +657,7 @@ fn entity(
     policy: &Option<LimitPolicy>,
     version: u64,
     blocked: bool,
-    allowed_models: Option<BTreeSet<ModelGroupId>>,
+    allowed_models: AllowedModels,
 ) -> EntityFacts {
     EntityFacts {
         scope: LimitScope::owner(kind, id),
@@ -687,22 +708,19 @@ impl ModelNames {
         }
     }
 
-    /// `None` for an empty list (inherit). A non-empty list none of whose names resolve any
-    /// more restricts to no model: it keeps only the nil id, which no group has.
-    fn resolve(&self, names: &[String]) -> Option<BTreeSet<ModelGroupId>> {
+    /// `Inherit` for an empty list; otherwise exactly the names that still resolve, so a list
+    /// none of whose names resolve any more allows no model.
+    fn resolve(&self, names: &[String]) -> AllowedModels {
         if names.is_empty() {
-            return None;
+            return AllowedModels::Inherit;
         }
-        let ids: BTreeSet<ModelGroupId> = names
-            .iter()
-            .filter_map(|name| {
-                resolve_model_group(name, &BTreeMap::new(), self.org, &self.candidates)
-            })
-            .collect();
-        Some(if ids.is_empty() {
-            BTreeSet::from([ModelGroupId::new(ulid::Ulid::nil())])
-        } else {
-            ids
-        })
+        AllowedModels::Only(
+            names
+                .iter()
+                .filter_map(|name| {
+                    resolve_model_group(name, &BTreeMap::new(), self.org, &self.candidates)
+                })
+                .collect(),
+        )
     }
 }
