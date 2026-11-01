@@ -265,3 +265,69 @@ async fn header_read_timeout_closes_slow_connections() {
         started.elapsed()
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn http2_prior_knowledge_is_served() {
+    let fx = Fixture::new("server_h2c");
+    let server = fx.spawn("server_h2c", &fx.config(), &[]);
+    server.wait_ready(STARTUP).await.unwrap();
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", server.port()))
+        .await
+        .unwrap();
+    let (mut sender, connection) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    let driver = tokio::spawn(connection);
+    let request = http::Request::get(format!("{}/health/live", server.base_url()))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.version(), http::Version::HTTP_2);
+    assert_eq!(response.status(), 200);
+    driver.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn sigterm_during_startup_stops_the_remaining_steps() {
+    let fx = Fixture::new("server_sigterm_startup");
+    // Accepts TCP (kernel backlog) but never answers: the postgres step hangs.
+    let silent = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let dsn = format!(
+        "postgres://litellm@127.0.0.1:{}/never",
+        silent.local_addr().unwrap().port()
+    );
+    let mut config = fx.config();
+    set(
+        &mut config,
+        "postgres.url",
+        toml::Value::String(dsn.clone()),
+    );
+    set(&mut config, "postgres.listen_url", toml::Value::String(dsn));
+    set(
+        &mut config,
+        "postgres.pools.acquire_timeout",
+        toml::Value::String("60s".to_owned()),
+    );
+    let mut server = fx.spawn("server_sigterm_startup", &config, &[]);
+    server
+        .wait_for_log(|line| is_step(line, "secrets_kek"), STARTUP)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    server.sigterm().unwrap();
+    let status = server.wait_exit(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(status.code(), Some(0), "{}", server.output_text());
+    let stopped = server
+        .wait_for_log(|line| line["message"] == "shutdown_started", STARTUP)
+        .await
+        .unwrap();
+    assert_eq!(stopped["fields"]["during_startup"], true);
+    assert_eq!(str_field(&stopped, "step"), Some("secrets_kek"));
+    assert_eq!(startup_steps(&server), ["bootstrap_config", "secrets_kek"]);
+    drop(silent);
+}

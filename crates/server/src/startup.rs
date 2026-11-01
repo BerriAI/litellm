@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use litellm_api_http::inbound::{self, Plane};
@@ -51,7 +52,7 @@ use tokio::net::TcpListener;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{self, BootstrapConfig, LoadedConfig, RedisTopology};
+use crate::config::{self, BootstrapConfig, LoadedConfig, RedisTopology, SecretSource};
 use crate::hot_reload::ConfigWatcher;
 use crate::signals::ShutdownSignals;
 
@@ -71,7 +72,7 @@ const ELECTION_INTERVAL: Duration = Duration::from_secs(5);
 /// Period of the readiness publisher that feeds the heartbeat's `ready` (PF9).
 const PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 /// Wrapped data keys rewrapped per fenced batch.
-const REWRAP_BATCH: u32 = 100;
+const REWRAP_BATCH: u32 = 500;
 /// Pause after a failed `accept` (e.g. out of file descriptors).
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
@@ -159,29 +160,83 @@ pub(crate) async fn run(path: &Path, role: Role) -> ExitCode {
             return fail(BOOTSTRAP_CONFIG, Exit::Other, "signal_handler_failed")(error).report();
         }
     };
-    let instance = InstanceId::new(ulid::Ulid::new());
-    let running = match start(path, role, instance, log).await {
-        Ok(running) => running,
-        Err(error) => return error.report(),
+    let mut life = Lifecycle::new(InstanceId::new(ulid::Ulid::new()));
+    // A signal during startup abandons the remaining steps; what already runs is stopped as on
+    // a normal shutdown and the exit code is 0 (a requested stop).
+    let outcome = tokio::select! {
+        started = start(path, role, log, &mut life) => Startup::Finished(started),
+        signal = signals.recv() => Startup::Interrupted(signal),
     };
-    let signal = signals.recv().await;
-    tracing::info!(signal, "shutdown_started");
-    running.shutdown().await
+    match outcome {
+        Startup::Finished(Err(error)) => return error.report(),
+        Startup::Finished(Ok(())) => {
+            let signal = signals.recv().await;
+            tracing::info!(signal, "shutdown_started");
+        }
+        Startup::Interrupted(signal) => tracing::info!(
+            signal,
+            during_startup = true,
+            step = life.last_step.unwrap_or("none"),
+            "shutdown_started"
+        ),
+    }
+    tokio::select! {
+        code = life.shutdown() => code,
+        signal = signals.recv() => {
+            tracing::error!(signal, "shutdown_forced");
+            Exit::Other.code()
+        }
+    }
 }
 
-fn step(name: &'static str, instance: InstanceId) {
-    tracing::info!(startup_step = name, instance_id = %instance, "startup step completed");
+/// How the startup phase ended.
+enum Startup {
+    Finished(Result<(), StartupError>),
+    Interrupted(&'static str),
 }
 
-/// What a fully started instance must stop on shutdown.
-struct Running {
-    readiness: Arc<ReadinessWriter>,
-    http_stop: CancellationToken,
-    http: JoinHandle<()>,
+/// What has been started so far: startup fills it step by step, shutdown stops whatever is set.
+struct Lifecycle {
+    instance: InstanceId,
+    /// The last completed startup step.
+    last_step: Option<&'static str>,
+    /// `server.shutdown_grace` once the configuration is loaded.
+    grace: Duration,
+    readiness: Option<Arc<ReadinessWriter>>,
+    http: Option<(CancellationToken, JoinHandle<()>)>,
     background_stop: CancellationToken,
     background: JoinSet<()>,
-    lock: PgJobLock,
-    pools: PgPools,
+    lock: Option<PgJobLock>,
+    pools: Option<PgPools>,
+}
+
+impl Lifecycle {
+    fn new(instance: InstanceId) -> Lifecycle {
+        Lifecycle {
+            instance,
+            last_step: None,
+            grace: Duration::ZERO,
+            readiness: None,
+            http: None,
+            background_stop: CancellationToken::new(),
+            background: JoinSet::new(),
+            lock: None,
+            pools: None,
+        }
+    }
+
+    fn completed(&mut self, name: &'static str) {
+        tracing::info!(startup_step = name, instance_id = %self.instance, "startup step completed");
+        self.last_step = Some(name);
+    }
+
+    /// The background task set with its stop token.
+    fn tasks(&mut self) -> Tasks<'_> {
+        Tasks {
+            stop: &self.background_stop,
+            set: &mut self.background,
+        }
+    }
 }
 
 /// Values resolved in the `secrets_kek` step.
@@ -203,20 +258,21 @@ struct Bootstrap {
 async fn start(
     path: &Path,
     role: Role,
-    instance: InstanceId,
     log: LogHandle,
-) -> Result<Running, StartupError> {
+    life: &mut Lifecycle,
+) -> Result<(), StartupError> {
+    let instance = life.instance;
     let boot = bootstrap(path, &log)?;
     let cfg = &boot.loaded.config;
+    life.grace = cfg.server.shutdown_grace;
     tracing::info!(
-        startup_step = BOOTSTRAP_CONFIG,
-        instance_id = %instance,
         role = role.name(),
         public_base_url = cfg.server.public_base_url().map(|url| url.as_str()),
-        "startup step completed"
+        "bootstrap configuration loaded"
     );
+    life.completed(BOOTSTRAP_CONFIG);
     let secrets = secrets_kek(cfg, &boot.http).await?;
-    step(SECRETS_KEK, instance);
+    life.completed(SECRETS_KEK);
     let heartbeat = InstanceHeartbeat {
         instance,
         role,
@@ -229,43 +285,59 @@ async fn start(
         last_seen_at: SystemClock.now(),
     };
     let pools = postgres(cfg, &secrets, &heartbeat).await?;
-    step(POSTGRES, instance);
+    life.pools = Some(pools.clone());
+    life.completed(POSTGRES);
     let redis = RedisClient::connect_lazy(cfg.redis.redis_config(secrets.redis.clone()));
-    step(REDIS, instance);
-    let background_stop = CancellationToken::new();
-    let mut background = JoinSet::new();
-    let snapshot = load_config(
-        cfg,
-        &pools,
-        &secrets,
-        instance,
-        &mut background,
-        &background_stop,
-    )
-    .await?;
-    let tasks = Tasks {
-        stop: &background_stop,
-        set: &mut background,
+    life.completed(REDIS);
+    let snapshot = load_config(cfg, &pools, &secrets, life).await?;
+    let readiness = readiness(cfg, &heartbeat, &snapshot);
+    life.readiness = Some(Arc::clone(&readiness.writer));
+    let lock = PgJobLock::connect(&secrets.listen_url, instance, &pools, ELECTION_INTERVAL)
+        .await
+        .map_err(fail(SCHEDULER, Exit::Dependency, "postgres_error"))?;
+    life.lock = Some(lock.clone());
+    let jobs = scheduler(&boot, &pools, lock, secrets.keyring, heartbeat.role);
+    let loops = Loops {
+        heartbeat,
+        snapshot,
+        redis,
+        log,
+        path,
     };
-    let (readiness, handle, lock) = scheduler(
-        &boot, &pools, secrets, heartbeat, snapshot, redis, log, tasks, path,
-    )
-    .await?;
-    step(SCHEDULER, instance);
-    let (http_stop, http) = http_listen(cfg, role, handle).await?;
-    step(HTTP_LISTEN, instance);
+    spawn_tasks(&boot, &pools, jobs, loops, &readiness, life.tasks());
+    life.completed(SCHEDULER);
+    life.http = Some(http_listen(cfg, role, readiness.handle.clone()).await?);
+    life.completed(HTTP_LISTEN);
     // Logged first so that no `/health/ready` 200 precedes the `ready` step.
-    step(READY, instance);
-    readiness.set_started();
-    Ok(Running {
-        readiness,
-        http_stop,
-        http,
-        background_stop,
-        background,
-        lock,
-        pools,
-    })
+    life.completed(READY);
+    readiness.writer.set_started();
+    Ok(())
+}
+
+/// Both sides of the instance's readiness.
+struct ReadinessPair {
+    writer: Arc<ReadinessWriter>,
+    handle: ReadinessHandle,
+}
+
+fn readiness(
+    cfg: &BootstrapConfig,
+    heartbeat: &InstanceHeartbeat,
+    snapshot: &SnapshotHandle,
+) -> ReadinessPair {
+    let (writer, handle) = Readiness::new(
+        ReadinessConfig {
+            config_deadline: cfg.config_sync.deadline,
+            probe_max_age: cfg.readiness.probe_max_age,
+            loaded_keks: heartbeat.kek_ids.clone(),
+        },
+        Arc::new(SystemClock),
+        snapshot.clone(),
+    );
+    ReadinessPair {
+        writer: Arc::new(writer),
+        handle,
+    }
 }
 
 /// Reads and checks the file, applies its log level and builds the outbound clients.
@@ -301,44 +373,20 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
     let keyring = KeyRing::load(cfg.kek.configs(), &resolver)
         .await
         .map_err(fail(SECRETS_KEK, Exit::Dependency, "kek_load_failed"))?;
-    let unresolved = fail(SECRETS_KEK, Exit::Dependency, "secret_resolve_failed");
-    let pg_url = cfg
-        .postgres
-        .url
-        .resolve(&resolver)
-        .await
-        .map_err(unresolved)?;
-    let unresolved = fail(SECRETS_KEK, Exit::Dependency, "secret_resolve_failed");
-    let listen_url = cfg
-        .postgres
-        .listen_url
-        .resolve(&resolver)
-        .await
-        .map_err(unresolved)?;
+    let pg_url = resolve(&cfg.postgres.url, &resolver).await?;
+    let listen_url = resolve(&cfg.postgres.listen_url, &resolver).await?;
     let read_replica_url = match &cfg.postgres.read_replica_url {
-        Some(source) => Some(source.resolve(&resolver).await.map_err(fail(
-            SECRETS_KEK,
-            Exit::Dependency,
-            "secret_resolve_failed",
-        ))?),
+        Some(source) => Some(resolve(source, &resolver).await?),
         None => None,
     };
     let redis = match &cfg.redis.topology {
         RedisTopology::Single(source) => RedisMode::Single {
-            url: source.resolve(&resolver).await.map_err(fail(
-                SECRETS_KEK,
-                Exit::Dependency,
-                "secret_resolve_failed",
-            ))?,
+            url: resolve(source, &resolver).await?,
         },
         RedisTopology::Cluster(sources) => {
             let mut urls = Vec::with_capacity(sources.len());
             for source in sources {
-                urls.push(source.resolve(&resolver).await.map_err(fail(
-                    SECRETS_KEK,
-                    Exit::Dependency,
-                    "secret_resolve_failed",
-                ))?);
+                urls.push(resolve(source, &resolver).await?);
             }
             RedisMode::Cluster { urls }
         }
@@ -350,6 +398,14 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
         read_replica_url,
         redis,
     })
+}
+
+async fn resolve(source: &SecretSource, resolver: &Resolver) -> Result<SecretValue, StartupError> {
+    source.resolve(resolver).await.map_err(fail(
+        SECRETS_KEK,
+        Exit::Dependency,
+        "secret_resolve_failed",
+    ))
 }
 
 /// Connects the pools, verifies the schema and durability, activates the embedded catalog when
@@ -446,14 +502,12 @@ async fn load_config(
     cfg: &BootstrapConfig,
     pools: &PgPools,
     secrets: &Secrets,
-    instance: InstanceId,
-    background: &mut JoinSet<()>,
-    stop: &CancellationToken,
+    life: &mut Lifecycle,
 ) -> Result<SnapshotHandle, StartupError> {
     let source = PgSnapshotSource::new(
         pools,
         secrets.listen_url.clone(),
-        format!("litellm_listen_{}", instance_suffix(instance)),
+        format!("litellm_listen_{}", instance_suffix(life.instance)),
     );
     let (mut reloader, snapshot) = Reloader::new(
         source,
@@ -465,18 +519,19 @@ async fn load_config(
         .subscribe()
         .await
         .map_err(|error| reload_failure(LISTEN, error))?;
-    step(LISTEN, instance);
+    life.completed(LISTEN);
     reloader
         .load_initial()
         .await
         .map_err(|error| reload_failure(SNAPSHOT_LOAD, error))?;
-    step(SNAPSHOT_LOAD, instance);
+    life.completed(SNAPSHOT_LOAD);
     reloader
         .drain_backlog()
         .await
         .map_err(|error| reload_failure(BACKLOG_DRAIN, error))?;
-    step(BACKLOG_DRAIN, instance);
-    background.spawn(reloader.run(stop.clone()));
+    life.completed(BACKLOG_DRAIN);
+    let stop = life.background_stop.clone();
+    life.background.spawn(reloader.run(stop));
     Ok(snapshot)
 }
 
@@ -486,44 +541,22 @@ struct Tasks<'a> {
     set: &'a mut JoinSet<()>,
 }
 
-/// Readiness, the leader-elected jobs and the loops every role runs.
-#[allow(clippy::too_many_arguments)] // one call site; each value is consumed by a different task
-async fn scheduler(
+/// The leader-elected jobs; the scheduler elects only those `role` runs (admin jobs are admin
+/// only).
+fn scheduler(
     boot: &Bootstrap,
     pools: &PgPools,
-    secrets: Secrets,
-    heartbeat: InstanceHeartbeat,
-    snapshot: SnapshotHandle,
-    redis: RedisClient,
-    log: LogHandle,
-    tasks: Tasks<'_>,
-    path: &Path,
-) -> Result<(Arc<ReadinessWriter>, ReadinessHandle, PgJobLock), StartupError> {
+    lock: PgJobLock,
+    keyring: KeyRing,
+    role: Role,
+) -> JobScheduler<PgJobLock, PgJobRunRepo, SystemClock> {
     let cfg = &boot.loaded.config;
-    let (writer, handle) = Readiness::new(
-        ReadinessConfig {
-            config_deadline: cfg.config_sync.deadline,
-            probe_max_age: cfg.readiness.probe_max_age,
-            loaded_keks: heartbeat.kek_ids.clone(),
-        },
-        Arc::new(SystemClock),
-        snapshot.clone(),
-    );
-    let writer = Arc::new(writer);
-    let lock = PgJobLock::connect(
-        &secrets.listen_url,
-        heartbeat.instance,
-        pools,
-        ELECTION_INTERVAL,
-    )
-    .await
-    .map_err(fail(SCHEDULER, Exit::Dependency, "postgres_error"))?;
     let registry = PgInstanceRegistry::new(pools);
     let mut jobs = JobScheduler::new(
-        lock.clone(),
+        lock,
         PgJobRunRepo::new(pools),
         SystemClock,
-        heartbeat.role,
+        role,
         ELECTION_INTERVAL,
     );
     jobs.register(Box::new(HeartbeatCleanupJob {
@@ -533,8 +566,8 @@ async fn scheduler(
     jobs.register(Box::new(KekRewrapJob {
         store: PgKekStore::new(pools),
         deks: PgWrappedDekRepo::new(pools),
-        registry: registry.clone(),
-        envelope: secrets.keyring,
+        registry,
+        envelope: keyring,
         ttl: cfg.heartbeat.ttl,
         batch: REWRAP_BATCH,
     }));
@@ -546,34 +579,55 @@ async fn scheduler(
             interval: refresh.interval,
         }));
     }
-    let stop = tasks.stop;
-    let set = tasks.set;
+    jobs
+}
+
+/// Inputs of the per-instance loops.
+struct Loops<'a> {
+    heartbeat: InstanceHeartbeat,
+    snapshot: SnapshotHandle,
+    redis: RedisClient,
+    log: LogHandle,
+    path: &'a Path,
+}
+
+/// Starts the scheduler and the loops every role runs: heartbeat, readiness probes and
+/// publisher, configuration hot reload.
+fn spawn_tasks(
+    boot: &Bootstrap,
+    pools: &PgPools,
+    jobs: JobScheduler<PgJobLock, PgJobRunRepo, SystemClock>,
+    loops: Loops<'_>,
+    readiness: &ReadinessPair,
+    tasks: Tasks<'_>,
+) {
+    let cfg = &boot.loaded.config;
+    let Tasks { stop, set } = tasks;
     set.spawn(jobs.run(stop.clone()));
     set.spawn(HeartbeatLoop::run(
-        registry,
-        heartbeat,
-        snapshot,
-        handle.watch(),
+        PgInstanceRegistry::new(pools),
+        loops.heartbeat,
+        loops.snapshot,
+        readiness.handle.watch(),
         cfg.heartbeat.interval,
         stop.clone(),
     ));
     set.spawn(probe_loop(
-        Arc::clone(&writer),
+        Arc::clone(&readiness.writer),
         pools.clone(),
         cfg.postgres.durability,
-        redis,
+        loops.redis,
         cfg.readiness.probe_interval,
         cfg.readiness.probe_timeout,
         stop.clone(),
     ));
     set.spawn(run_publisher(
-        handle.clone(),
+        readiness.handle.clone(),
         PUBLISH_INTERVAL,
         stop.clone(),
     ));
-    let watcher = ConfigWatcher::new(path.to_owned(), &boot.loaded, log);
+    let watcher = ConfigWatcher::new(loops.path.to_owned(), &boot.loaded, loops.log);
     set.spawn(watcher.run(stop.clone()));
-    Ok((writer, handle, lock))
 }
 
 /// Feeds readiness: the durability check and persistence probe of PostgreSQL, and the Redis
@@ -659,8 +713,8 @@ async fn http_listen(
     Ok((stop, task))
 }
 
-/// Accepts HTTP/1.1 connections until `stop`, then closes the listener and waits up to `grace`
-/// for in-flight requests.
+/// Accepts connections until `stop` — HTTP/1.1 (with `header_read_timeout`) and HTTP/2 (h2c,
+/// prior knowledge) — then closes the listener and waits up to `grace` for in-flight requests.
 async fn serve(
     listener: TcpListener,
     router: Router,
@@ -669,10 +723,12 @@ async fn serve(
     stop: CancellationToken,
 ) {
     let graceful = GracefulShutdown::new();
-    let mut http1 = hyper::server::conn::http1::Builder::new();
-    http1
+    let mut builder = AutoBuilder::new(TokioExecutor::new());
+    builder
+        .http1()
         .timer(TokioTimer::new())
         .header_read_timeout(header_read_timeout);
+    let builder = Arc::new(builder);
     loop {
         let accepted = tokio::select! {
             () = stop.cancelled() => break,
@@ -681,10 +737,11 @@ async fn serve(
         match accepted {
             Ok((stream, _)) => {
                 let service = TowerToHyperService::new(router.clone());
-                let connection =
-                    graceful.watch(http1.serve_connection(TokioIo::new(stream), service));
+                let builder = Arc::clone(&builder);
+                let watcher = graceful.watcher();
                 tokio::spawn(async move {
-                    if let Err(error) = connection.await {
+                    let connection = builder.serve_connection(TokioIo::new(stream), service);
+                    if let Err(error) = watcher.watch(connection).await {
                         tracing::debug!(%error, "http connection closed with an error");
                     }
                 });
@@ -707,23 +764,38 @@ async fn serve(
     }
 }
 
-impl Running {
+impl Lifecycle {
     /// Unready first, then: stop accepting and drain HTTP, stop every background task (the
-    /// scheduler releases its locks), close the lock session and the pools.
+    /// scheduler releases its locks; tasks still running after `grace` are aborted), close the
+    /// lock session and the pools. Only what was started is stopped.
     async fn shutdown(mut self) -> ExitCode {
-        self.readiness.set_shutting_down();
-        self.http_stop.cancel();
-        if let Err(error) = self.http.await {
-            tracing::error!(%error, "http server task failed");
+        if let Some(readiness) = &self.readiness {
+            readiness.set_shutting_down();
         }
-        self.background_stop.cancel();
-        while let Some(done) = self.background.join_next().await {
-            if let Err(error) = done {
-                tracing::error!(%error, "background task failed");
+        if let Some((stop, task)) = self.http.take() {
+            stop.cancel();
+            if let Err(error) = task.await {
+                tracing::error!(%error, "http server task failed");
             }
         }
-        self.lock.close().await;
-        match self.pools.close().await {
+        self.background_stop.cancel();
+        let background = &mut self.background;
+        if tokio::time::timeout(self.grace, join_all(background))
+            .await
+            .is_err()
+        {
+            tracing::warn!(grace = ?self.grace, "background_stop_timeout: aborting remaining tasks");
+            self.background.abort_all();
+            join_all(&mut self.background).await;
+        }
+        if let Some(lock) = &self.lock {
+            lock.close().await;
+        }
+        let closed = match &self.pools {
+            Some(pools) => pools.close().await,
+            None => Ok(()),
+        };
+        match closed {
             Ok(()) => {
                 tracing::info!("shutdown_complete");
                 ExitCode::SUCCESS
@@ -732,6 +804,16 @@ impl Running {
                 tracing::error!(%error, "shutdown_incomplete");
                 Exit::Other.code()
             }
+        }
+    }
+}
+
+async fn join_all(tasks: &mut JoinSet<()>) {
+    while let Some(done) = tasks.join_next().await {
+        if let Err(error) = done
+            && !error.is_cancelled()
+        {
+            tracing::error!(%error, "background task failed");
         }
     }
 }

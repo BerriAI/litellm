@@ -25,7 +25,8 @@ const POLL: Duration = Duration::from_millis(50);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The server binary next to this test executable (`<target>/release-fast/`), provided it is
-/// not older than any source it is built from (`crates/**`, `Cargo.lock`, `scripts/schema.sql`).
+/// not older than any source it is built from (`crates/**`, `Cargo.toml`, `Cargo.lock`,
+/// `scripts/schema.sql`).
 pub fn binary_path() -> Result<PathBuf, SupportError> {
     let exe = std::env::current_exe()?;
     // `<target>/<profile>/deps/test_suite-<hash>`
@@ -45,7 +46,7 @@ pub fn binary_path() -> Result<PathBuf, SupportError> {
     let root = workspace_root();
     let mut newest: Option<(SystemTime, PathBuf)> = None;
     newest_file(&root.join("crates"), &mut newest)?;
-    for file in ["Cargo.lock", "scripts/schema.sql"] {
+    for file in ["Cargo.toml", "Cargo.lock", "scripts/schema.sql"] {
         consider(&root.join(file), &mut newest)?;
     }
     match newest {

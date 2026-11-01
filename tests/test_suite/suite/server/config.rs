@@ -170,6 +170,17 @@ async fn log_level_hot_reload_and_restart_required_warning() {
         .wait_for_log(|line| line["level"] == "DEBUG", Duration::from_secs(10))
         .await
         .unwrap();
+    // Debug output (including third-party crates) carries no secret either.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let output = server.output_text();
+    assert!(
+        !output.contains(&fx.kek),
+        "KEK material leaked at debug level"
+    );
+    assert!(
+        !output.contains(&fx.pg_password),
+        "PostgreSQL password leaked at debug level"
+    );
 
     let other_port = free_port().unwrap();
     set(
