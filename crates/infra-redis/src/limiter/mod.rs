@@ -13,7 +13,7 @@ use litellm_domain::limits::LimitScope;
 use litellm_domain::ratelimit::{LimitCheck, WindowSpec};
 use litellm_ports::limits::{
     AdmitOutcome, AdmitRequest, AuthFailureScope, ConcurrencyLimiter, LimiterError, RateLimiter,
-    ScopeGrant, ScopeRequest,
+    ScopeGrant,
 };
 use redis::Value;
 
@@ -22,7 +22,7 @@ use crate::error::RedisError;
 use crate::keys::KeySpace;
 use crate::script::Script;
 use keys::{ScopeKeys, auth_failure_key, iterations_key, pressure_key};
-use scripts::{AdmitMode, AdmittedScope, PermitOp, ScopeOutcome, ScriptCall, Scripts};
+use scripts::{AdmitMode, PermitOp, ScopeOutcome, ScriptCall, Scripts};
 
 /// How long an agent session's iteration count lives after its last iteration.
 const ITERATION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -53,24 +53,36 @@ impl RedisLimiter {
             .map_err(limiter_error)
     }
 
-    /// Rolls back every admitted scope in parallel; `true` when all rollbacks succeeded.
-    async fn compensate(
+    /// Rolls back `grants` and releases the permit `token` may hold in each `errored` scope, all
+    /// in parallel. Every call is attempted; the first failure is returned.
+    ///
+    /// A scope whose `scope_admit` failed on the client (a timeout, a dropped connection) may
+    /// still have run on the server. Its counts cannot be told apart for compensation, so they
+    /// inflate that scope's counters only until its windows slide out (rpm/tpm, within two
+    /// minutes) or its UTC day ends (tpd); its permit is released here (`ZREM`, idempotent).
+    async fn roll_back(
         &self,
-        admitted: &[(&ScopeRequest, ScopeKeys, AdmittedScope)],
+        grants: &[ScopeGrant],
+        errored: &[&LimitScope],
         token: &str,
-    ) -> bool {
-        let calls: Vec<ScriptCall> = admitted
+    ) -> Result<(), LimiterError> {
+        let keys = |scope: &LimitScope| ScopeKeys::new(&self.keys, scope);
+        let compensate: Vec<ScriptCall> = grants
             .iter()
-            .map(|(req, keys, scope)| scripts::compensate_call(keys, req, scope, token))
+            .map(|grant| scripts::compensate_call(&keys(&grant.scope), grant, token))
             .collect();
-        join_all(
-            calls
-                .iter()
-                .map(|call| self.eval(&self.scripts.compensate, call)),
-        )
-        .await
-        .iter()
-        .all(Result::is_ok)
+        let release: Vec<ScriptCall> = errored
+            .iter()
+            .map(|scope| scripts::permit_call(&keys(scope), token, PermitOp::Release))
+            .collect();
+        let calls = compensate
+            .iter()
+            .map(|call| (&self.scripts.compensate, call))
+            .chain(release.iter().map(|call| (&self.scripts.permit, call)));
+        join_all(calls.map(|(script, call)| self.eval(script, call)))
+            .await
+            .into_iter()
+            .try_for_each(|reply| reply.map(drop))
     }
 
     async fn permits(
@@ -124,43 +136,50 @@ impl RateLimiter for RedisLimiter {
         for req in &r.scopes {
             let keys = ScopeKeys::new(&self.keys, &req.scope);
             let call = scripts::admit_call(&keys, req, &mode)?;
-            calls.push((req, keys, call));
+            calls.push((req, call));
         }
         let replies = join_all(
             calls
                 .iter()
-                .map(|(_, _, call)| self.eval(&self.scripts.admit, call)),
+                .map(|(_, call)| self.eval(&self.scripts.admit, call)),
         )
         .await;
 
         let mut admitted = Vec::new();
+        let mut errored = Vec::new();
         let mut rejection = None;
         let mut failure = None;
-        for ((req, keys, _), reply) in calls.into_iter().zip(replies) {
+        for ((req, _), reply) in calls.into_iter().zip(replies) {
             match reply.and_then(|value| scripts::outcome(req, &value)) {
-                Ok(ScopeOutcome::Admitted(scope)) => admitted.push((req, keys, *scope)),
+                Ok(ScopeOutcome::Admitted(grant)) => admitted.push(*grant),
                 Ok(ScopeOutcome::Rejected(rejected)) => {
                     rejection.get_or_insert((req.scope.clone(), rejected));
                 }
                 Err(error) => {
+                    if req.take_permit {
+                        errored.push(&req.scope);
+                    }
                     failure.get_or_insert(error);
                 }
             }
         }
         let rolled_back = (failure.is_some() || rejection.is_some()) && !r.precheck_only;
-        let compensated = !rolled_back || self.compensate(&admitted, &r.request_token).await;
+        let compensated = !rolled_back
+            || self
+                .roll_back(&admitted, &errored, &r.request_token)
+                .await
+                .is_ok();
         if let Some(error) = failure {
             return Err(error);
         }
         Ok(match rejection {
             Some((scope, rejected)) => rejected.into_outcome(scope, compensated),
-            None => AdmitOutcome::Admitted(
-                admitted
-                    .into_iter()
-                    .map(|(_, _, scope)| scope.grant)
-                    .collect(),
-            ),
+            None => AdmitOutcome::Admitted(admitted),
         })
+    }
+
+    async fn compensate(&self, grants: &[ScopeGrant], token: &str) -> Result<(), LimiterError> {
+        self.roll_back(grants, &[], token).await
     }
 
     async fn settle(&self, grants: &[ScopeGrant], actual_tokens: u64) -> Result<(), LimiterError> {

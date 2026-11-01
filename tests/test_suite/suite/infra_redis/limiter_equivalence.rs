@@ -31,7 +31,7 @@ const WINDOW_ROWS: [(u64, u64, u64, u64, u64); 48] = [
     // cost above the limit
     (10, 11, 0, 0, 0),
     (1, 2, 0, 0, 59_999),
-    (R, R + 1, 0, 0, 0),
+    (R - 1, R, 0, 0, 0),
     // exactly at the limit
     (10, 10, 0, 0, 0),
     (10, 10, 0, 1, 0),
@@ -190,7 +190,13 @@ async fn domain_and_lua_agree() {
     let window = redis_now_ms(&mut raw).await / WINDOW_MS;
 
     for (i, (limit, cost, previous, current, elapsed)) in WINDOW_ROWS.into_iter().enumerate() {
-        for dim in [Dim::Rpm, Dim::Tpm] {
+        // A request counts 0 or 1 in rpm (larger costs are refused before EVALSHA).
+        let dims: &[Dim] = if cost <= 1 {
+            &[Dim::Rpm, Dim::Tpm]
+        } else {
+            &[Dim::Tpm]
+        };
+        for &dim in dims {
             let row =
                 format!("row {i} {dim:?} ({limit}, {cost}, {previous}, {current}, {elapsed})");
             let scope = LimitScope::owner(ScopeKind::Key, format!("w{i}{dim:?}"));
