@@ -145,6 +145,11 @@ fn load_entry(value: &Value) -> Result<(CatalogEntry, Vec<String>), String> {
     ))
 }
 
+/// Lower-case hex SHA-256 of the raw catalog bytes: the identity of a catalog version.
+pub fn content_sha256(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
 /// Parses a whole catalog document; one bad entry is recorded in the report, never fatal.
 pub fn parse_document(bytes: &[u8]) -> Result<CatalogDocument, CatalogError> {
     let root: Value =
@@ -185,7 +190,7 @@ pub fn parse_document(bytes: &[u8]) -> Result<CatalogDocument, CatalogError> {
             .push(name.clone());
     }
     Ok(CatalogDocument {
-        content_sha256: hex::encode(Sha256::digest(bytes)),
+        content_sha256: content_sha256(bytes),
         report,
         entries,
         folded,

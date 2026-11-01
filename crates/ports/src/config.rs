@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 pub use litellm_domain::scope::ConfigScope;
 
-use crate::catalog::CatalogVersionMeta;
+use crate::catalog::{CatalogStoreError, CatalogVersionMeta};
 use crate::secrets::{KekState, SealedRecord};
 
 /// PostgreSQL `LISTEN`/`NOTIFY` channel carrying [`ConfigNotification`] payloads.
@@ -208,6 +208,19 @@ pub enum SnapshotError {
     },
     #[error("cannot subscribe to configuration changes: {0}")]
     Subscribe(String),
+}
+
+impl From<CatalogStoreError> for SnapshotError {
+    fn from(e: CatalogStoreError) -> SnapshotError {
+        match e {
+            CatalogStoreError::Db(m) => SnapshotError::Db(m),
+            other => SnapshotError::Decode {
+                table: "catalog_versions",
+                id: "active".to_owned(),
+                reason: other.to_string(),
+            },
+        }
+    }
 }
 
 /// A live stream of configuration change notifications.

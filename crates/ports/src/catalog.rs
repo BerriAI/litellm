@@ -46,6 +46,12 @@ pub enum CatalogStoreError {
     /// The stored bytes do not decompress, parse, or match their recorded digest.
     #[error("stored catalog is corrupt: {0}")]
     Corrupt(String),
+    /// The raw bytes handed to a write do not hash to the parsed document's digest.
+    #[error("raw catalog bytes do not match the parsed document digest")]
+    Mismatch,
+    /// The catalog could not be encoded for storage.
+    #[error("cannot encode catalog for storage: {0}")]
+    Encode(String),
     #[error("catalog version {0} not found")]
     NotFound(CatalogVersionId),
 }

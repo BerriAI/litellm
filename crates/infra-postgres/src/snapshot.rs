@@ -7,11 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
 use litellm_domain::credential::CredentialKind;
-use litellm_domain::ids::{
-    CatalogVersionId, CredentialId, DeploymentId, ModelGroupId, OrgId, TeamId, UserId,
-};
+use litellm_domain::ids::{CredentialId, DeploymentId, ModelGroupId, OrgId, TeamId, UserId};
 use litellm_domain::limits::LimitPolicy;
-use litellm_ports::catalog::{CatalogOrigin, CatalogVersionMeta, DocKind};
+use litellm_ports::catalog::DocKind;
 use litellm_ports::config::{
     ConfigScope, ConfigSnapshotData, CredentialRow, DeploymentRow, GlobalConfig, ModelGroupRow,
     OrgConfig, OrgRow, PartialSnapshotData, RevisionVector, SnapshotError, SnapshotSource, TeamRow,
@@ -21,6 +19,7 @@ use litellm_util::secret::SecretValue;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::catalog::fetch_active_meta;
 use crate::ids::{from_uuid, to_uuid};
 use crate::listener::PgConfigSubscription;
 use crate::pools::PgPools;
@@ -199,7 +198,7 @@ async fn load_entities(
             model_groups: g_groups,
             deployments: g_deps,
             credentials: g_creds,
-            active_catalog: fetch_active_catalog(conn).await?,
+            active_catalog: fetch_active_meta(conn, DocKind::PriceCatalog).await?,
             kek: fetch_kek(conn).await?,
         })
     } else {
@@ -376,46 +375,6 @@ async fn fetch_credentials(
             })
         })
         .collect()
-}
-
-async fn fetch_active_catalog(
-    conn: &mut PgConnection,
-) -> Result<Option<CatalogVersionMeta>, SnapshotError> {
-    let row = sqlx::query!(
-        "SELECT id, content_sha256, entry_count, source, source_url FROM catalog_versions \
-         WHERE is_active AND doc_kind = 'price_catalog'"
-    )
-    .fetch_optional(conn)
-    .await
-    .map_err(db)?;
-    row.map(|r| {
-        let source = match (r.source.as_str(), r.source_url) {
-            ("embedded", None) => CatalogOrigin::Embedded,
-            ("remote", Some(url)) => CatalogOrigin::Remote { url },
-            (other, _) => {
-                return Err(decode(
-                    "catalog_versions",
-                    from_uuid(r.id),
-                    format!("source `{other}`"),
-                ));
-            }
-        };
-        let entry_count = u32::try_from(r.entry_count).map_err(|_| {
-            decode(
-                "catalog_versions",
-                from_uuid(r.id),
-                format!("entry_count {}", r.entry_count),
-            )
-        })?;
-        Ok(CatalogVersionMeta {
-            id: CatalogVersionId::new(from_uuid(r.id)),
-            doc_kind: DocKind::PriceCatalog,
-            content_sha256: r.content_sha256,
-            entry_count,
-            source,
-        })
-    })
-    .transpose()
 }
 
 async fn fetch_kek(conn: &mut PgConnection) -> Result<Option<KekState>, SnapshotError> {
