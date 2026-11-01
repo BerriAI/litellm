@@ -19,6 +19,8 @@ mod infra_postgres;
 
 mod infra_http;
 
+mod infra_cloud_auth;
+
 mod infra_telemetry;
 
 #[path = "../support/mod.rs"]
