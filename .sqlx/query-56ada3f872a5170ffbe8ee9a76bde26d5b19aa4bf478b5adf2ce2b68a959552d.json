@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO bootstrap_state (id, initialized_by_user_id) VALUES (1, $1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "56ada3f872a5170ffbe8ee9a76bde26d5b19aa4bf478b5adf2ce2b68a959552d"
+}

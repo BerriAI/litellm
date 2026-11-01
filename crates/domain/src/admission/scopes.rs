@@ -15,8 +15,17 @@ pub struct EntityFacts {
     pub policy_version: u64,
     pub blocked: bool,
     pub expired: bool,
-    /// `None` or an empty set inherits the upper layer (D20).
-    pub allowed_models: Option<BTreeSet<ModelGroupId>>,
+    pub allowed_models: AllowedModels,
+}
+
+/// The model groups one entity allows (D20).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AllowedModels {
+    /// No restriction of its own: the upper layers decide (an empty `allowed_models` list).
+    #[default]
+    Inherit,
+    /// Exactly these groups; an empty set allows none (a list whose names no longer resolve).
+    Only(BTreeSet<ModelGroupId>),
 }
 
 /// The entity chain of one request.
@@ -106,11 +115,13 @@ pub fn admission_scopes(
     Ok(scopes)
 }
 
-/// Intersection of every layer's non-empty allowed set; `None` = unrestricted.
+/// Intersection of every restricting layer's set; `None` = unrestricted.
 pub fn allowed_models(p: &PrincipalFacts) -> Option<BTreeSet<ModelGroupId>> {
     p.entities()
-        .filter_map(|e| e.allowed_models.as_ref())
-        .filter(|set| !set.is_empty())
+        .filter_map(|e| match &e.allowed_models {
+            AllowedModels::Inherit => None,
+            AllowedModels::Only(set) => Some(set),
+        })
         .fold(None, |acc: Option<BTreeSet<ModelGroupId>>, set| {
             Some(match acc {
                 None => set.clone(),
