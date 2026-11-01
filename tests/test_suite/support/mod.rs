@@ -53,3 +53,13 @@ pub fn runtime() -> tokio::runtime::Runtime {
         .build()
         .unwrap()
 }
+
+/// Runs a PG-touching test body and fails it after 45 seconds, so a deadlock never holds the
+/// shared compile lock.
+pub async fn bounded<F: std::future::Future>(body: F) -> F::Output {
+    let limit = std::time::Duration::from_secs(45);
+    match tokio::time::timeout(limit, body).await {
+        Ok(out) => out,
+        Err(_) => panic!("test body exceeded {limit:?}"),
+    }
+}

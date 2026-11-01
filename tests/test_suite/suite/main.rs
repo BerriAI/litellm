@@ -17,5 +17,7 @@ mod domain;
 
 mod infra_postgres;
 
+mod app;
+
 #[path = "../support/mod.rs"]
 mod support;
