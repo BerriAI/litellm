@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT state, event_at = period_anchor AS \"same!\",\n                      (extract(epoch FROM event_at) * 1000000)::bigint AS \"event_at_us!\"\n                 FROM billing_operations WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "same!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 2,
+        "name": "event_at_us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "29d5c1af335c40b1addc4bd0aece9c303d32e34b82382de9c61846324084441e"
+}

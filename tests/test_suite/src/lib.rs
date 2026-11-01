@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 //! Shared helpers for the single `test_suite` target.
 
+pub mod billing;
 pub mod catalog_fixture;
 pub mod env;
 pub mod http_fixture;
