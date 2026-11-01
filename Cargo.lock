@@ -1075,9 +1075,11 @@ dependencies = [
  "jiff",
  "litellm-domain",
  "litellm-util",
+ "serde",
  "sha2",
  "sqlx",
  "thiserror",
+ "tokio",
  "ulid",
  "uuid",
 ]

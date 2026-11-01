@@ -1,7 +1,9 @@
 //! Per-test PostgreSQL databases inside the owned `litellm_rust_*` namespace.
 
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
+use litellm_infra_postgres::pools::PoolSizes;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use xtask::db::{DbKind, DbTarget, owned_db_name};
 
@@ -13,6 +15,9 @@ static TEMPLATE_BUILT: Mutex<bool> = Mutex::new(false);
 
 /// Connection cap per test pool; the shared server has a limited `max_connections` budget.
 const POOL_MAX_CONNECTIONS: u32 = 2;
+
+/// Longest a test pool waits for a connection before failing instead of hanging.
+const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A freshly created database, dropped when the value is dropped.
 #[derive(Debug)]
@@ -61,6 +66,7 @@ impl TestDb {
     pub async fn pool(&self) -> Result<PgPool, SupportError> {
         Ok(PgPoolOptions::new()
             .max_connections(POOL_MAX_CONNECTIONS)
+            .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
             .connect(self.target.url().as_str())
             .await?)
     }
@@ -81,5 +87,17 @@ impl Drop for TestDb {
         if let Err(err) = xtask::db::drop(&self.target) {
             eprintln!("failed to drop test database {}: {err}", self.target.name);
         }
+    }
+}
+
+/// Pool sizes for every test `PgPools`: about six connections in total, so parallel tests stay
+/// inside the shared server's connection budget.
+pub fn test_pool_sizes() -> PoolSizes {
+    PoolSizes {
+        auth: 1,
+        admission: 2,
+        admin: 1,
+        jobs: 1,
+        analytics: 1,
     }
 }
