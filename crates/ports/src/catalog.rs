@@ -30,6 +30,14 @@ pub struct CatalogVersionMeta {
     pub source: CatalogOrigin,
 }
 
+/// Result of storing a catalog version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpsertOutcome {
+    pub id: CatalogVersionId,
+    /// Whether this call made the version the active one of its kind.
+    pub activated: bool,
+}
+
 /// Failure to read a catalog version.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CatalogStoreError {
@@ -42,11 +50,27 @@ pub enum CatalogStoreError {
     NotFound(CatalogVersionId),
 }
 
-/// Read access to stored catalog versions.
+/// Stored catalog versions.
 pub trait CatalogStore: Send + Sync {
     /// Loads and verifies one stored catalog document.
     fn load_document(
         &self,
         id: CatalogVersionId,
     ) -> impl Future<Output = Result<Arc<CatalogDocument>, CatalogStoreError>> + Send;
+
+    /// Stores `raw` (already parsed into `doc`) as an embedded version, keyed by content digest,
+    /// and activates it when `kind` has no active version. An existing active version is never
+    /// replaced. `doc` must be the parse of `raw`.
+    fn upsert_embedded(
+        &self,
+        kind: DocKind,
+        raw: &[u8],
+        doc: &CatalogDocument,
+    ) -> impl Future<Output = Result<UpsertOutcome, CatalogStoreError>> + Send;
+
+    /// The active version of `kind`, if any.
+    fn active(
+        &self,
+        kind: DocKind,
+    ) -> impl Future<Output = Result<Option<CatalogVersionMeta>, CatalogStoreError>> + Send;
 }

@@ -7,12 +7,15 @@ use litellm_app::config::{
     InvalidationScope, ReloadConfig, ReloadOutcome, Reloader, ReloaderEvent, SnapshotHandle,
     StaleReason, SyncState,
 };
-use litellm_domain::ids::OrgId;
+use litellm_domain::cost::catalog::parse_document;
+use litellm_domain::ids::{CatalogVersionId, OrgId};
+use litellm_infra_catalog::embedded::EMBEDDED_PRICE_CATALOG;
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::revision::bump;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
+use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind};
 use litellm_ports::config::{
     ConfigNotification, ConfigScope, NOTIFY_CHANNEL, SnapshotSource, SubscriptionEvent,
 };
@@ -24,7 +27,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
-use crate::support::bounded;
+use crate::support::{bounded, catalog_without};
 
 type TestReloader = Reloader<PgSnapshotSource, PgCatalogStore, SystemClock>;
 
@@ -122,6 +125,34 @@ impl Env {
         let rev = bump(&mut tx, &ConfigScope::Global).await.unwrap();
         tx.commit().await.unwrap();
         rev
+    }
+
+    /// Stores `raw` as a catalog version; it becomes active only if none is.
+    async fn upsert_catalog(&self, raw: &[u8]) -> CatalogVersionId {
+        let doc = parse_document(raw).unwrap();
+        self.catalog
+            .upsert_embedded(DocKind::PriceCatalog, raw, &doc)
+            .await
+            .unwrap()
+            .id
+    }
+
+    /// Makes `to` the active catalog version and bumps the global revision, in one transaction.
+    async fn activate_catalog(&self, to: CatalogVersionId) {
+        let mut tx = self.pool.begin().await.unwrap();
+        sqlx::query!("UPDATE catalog_versions SET is_active = false WHERE is_active")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query!(
+            "UPDATE catalog_versions SET is_active = true WHERE id = $1",
+            to_uuid(to.ulid())
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        bump(&mut tx, &ConfigScope::Global).await.unwrap();
+        tx.commit().await.unwrap();
     }
 
     async fn terminate_listener(&self) -> usize {
@@ -644,6 +675,123 @@ async fn startup_load_converges_under_concurrent_updates() {
 
         token.cancel();
         task.await.unwrap();
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn snapshot_carries_active_catalog_document() {
+    bounded(async {
+        let e = env("reload_catalog_carried").await;
+        let active = e.upsert_catalog(EMBEDDED_PRICE_CATALOG).await;
+        let (mut reloader, handle) = e.reloader_without_check();
+        reloader.start().await.unwrap();
+
+        let first = handle.load();
+        let doc = first.catalog.clone().unwrap();
+        let meta = first.global.active_catalog.clone().unwrap();
+        assert_eq!(meta.id, active);
+        assert_eq!(doc.content_sha256, meta.content_sha256);
+
+        // The active id did not change: the reload must reuse the parsed document.
+        e.bump_global().await;
+        assert_eq!(
+            reloader.periodic_check().await.unwrap(),
+            ReloadOutcome::Full
+        );
+        let second = handle.load();
+        assert!(second.generation > first.generation);
+        assert!(Arc::ptr_eq(&doc, second.catalog.as_ref().unwrap()));
+
+        drop(reloader);
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn reload_after_catalog_activation_loads_the_new_document() {
+    bounded(async {
+        let e = env("reload_catalog_activated").await;
+        let v1 = e.upsert_catalog(EMBEDDED_PRICE_CATALOG).await;
+        let (mut reloader, handle) = e.reloader_without_check();
+        reloader.start().await.unwrap();
+        let before = handle.load().catalog.clone().unwrap();
+        assert!(before.entry("gpt-4o").is_some());
+
+        // Real catalog minus one entry, activated the way a refresh would.
+        let v2 = e.upsert_catalog(&catalog_without("gpt-4o")).await;
+        assert_ne!(v1, v2);
+        e.activate_catalog(v2).await;
+        assert_eq!(
+            reloader.periodic_check().await.unwrap(),
+            ReloadOutcome::Full
+        );
+
+        let snap = handle.load();
+        let after = snap.catalog.clone().unwrap();
+        let meta = snap.global.active_catalog.clone().unwrap();
+        assert_eq!(meta.id, v2);
+        assert_eq!(after.content_sha256, meta.content_sha256);
+        assert_ne!(after.content_sha256, before.content_sha256);
+        assert!(after.entry("gpt-4o").is_none());
+        assert!(after.entry("claude-haiku-4-5").is_some());
+        assert!(matches!(handle.sync_state(), SyncState::Synced { .. }));
+
+        drop(reloader);
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn catalog_load_failure_keeps_the_previous_snapshot_stale() {
+    bounded(async {
+        let e = env("reload_catalog_corrupt").await;
+        let v1 = e.upsert_catalog(EMBEDDED_PRICE_CATALOG).await;
+        let (mut reloader, handle) = e.reloader_without_check();
+        reloader.start().await.unwrap();
+        let before = handle.load();
+
+        // A version whose recorded digest no longer matches its content, then activated.
+        let v2 = e.upsert_catalog(&catalog_without("gpt-4o")).await;
+        sqlx::query!(
+            "UPDATE catalog_versions SET content_sha256 = repeat('0', 64) WHERE id = $1",
+            to_uuid(v2.ulid())
+        )
+        .execute(&e.pool)
+        .await
+        .unwrap();
+        e.activate_catalog(v2).await;
+
+        let err = reloader.periodic_check().await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                litellm_app::config::ReloadError::Catalog(CatalogStoreError::Corrupt(_))
+            ),
+            "{err}"
+        );
+        let after = handle.load();
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "the previous snapshot stays published"
+        );
+        assert_eq!(after.global.active_catalog.as_ref().unwrap().id, v1);
+        assert!(matches!(
+            handle.sync_state(),
+            SyncState::Stale {
+                reason: StaleReason::ReloadFailed(_),
+                ..
+            }
+        ));
+        assert!(!handle.is_admissible(jiff::Timestamp::now(), DEADLINE));
+
+        drop(reloader);
         e.close().await;
     })
     .await;

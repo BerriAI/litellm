@@ -63,3 +63,15 @@ pub async fn bounded<F: std::future::Future>(body: F) -> F::Output {
         Err(_) => panic!("test body exceeded {limit:?}"),
     }
 }
+
+/// The embedded real price catalog with `model` removed: a valid, distinct derivative (its
+/// content digest differs from the original).
+pub fn catalog_without(model: &str) -> Vec<u8> {
+    let mut entries: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(litellm_infra_catalog::embedded::EMBEDDED_PRICE_CATALOG).unwrap();
+    assert!(
+        entries.remove(model).is_some(),
+        "{model} is not in the embedded catalog"
+    );
+    serde_json::to_vec(&entries).unwrap()
+}

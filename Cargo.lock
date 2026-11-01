@@ -1108,6 +1108,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-infra-catalog"
+version = "0.1.0"
+dependencies = [
+ "litellm-domain",
+]
+
+[[package]]
 name = "litellm-infra-postgres"
 version = "0.1.0"
 dependencies = [
@@ -1152,6 +1159,7 @@ dependencies = [
  "jiff",
  "litellm-app",
  "litellm-domain",
+ "litellm-infra-catalog",
  "litellm-infra-postgres",
  "litellm-ports",
  "litellm-util",
