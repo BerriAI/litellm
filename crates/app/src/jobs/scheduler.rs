@@ -44,7 +44,6 @@ struct Slot {
     lease: Option<LeaderLease>,
     /// Token of the run in flight, if any.
     running: Option<CancellationToken>,
-    last_started: Option<Timestamp>,
     next_due: Option<Timestamp>,
 }
 
@@ -134,7 +133,6 @@ impl<L: JobLock, R: JobRunRepo + 'static, C: Clock> JobScheduler<L, R, C> {
                 job: Arc::clone(job),
                 lease: None,
                 running: None,
-                last_started: None,
                 next_due: None,
             })
             .collect()
@@ -151,7 +149,8 @@ impl<L: JobLock, R: JobRunRepo + 'static, C: Clock> JobScheduler<L, R, C> {
             let name = slot.job.name();
             match self.lock.try_acquire(name).await {
                 Ok(Some(lease)) => {
-                    slot.next_due = Some(match (slot.job.schedule(), slot.last_started) {
+                    // The last start recorded by any leader keeps the period across failovers and rollouts.
+                    slot.next_due = Some(match (slot.job.schedule(), lease.last_started) {
                         (Schedule::Every(period), Some(started)) => after(started, period),
                         _ => now,
                     });
@@ -199,7 +198,6 @@ impl<L: JobLock, R: JobRunRepo + 'static, C: Clock> JobScheduler<L, R, C> {
                 .spawn(async move { (idx, lease, execution.await) });
             runs.slots_by_task.insert(handle.id(), idx);
             slot.running = Some(token);
-            slot.last_started = Some(now);
             slot.next_due = match slot.job.schedule() {
                 Schedule::Every(period) => Some(after(now, period)),
                 Schedule::Continuous => None,

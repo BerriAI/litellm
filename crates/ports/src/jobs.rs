@@ -35,6 +35,9 @@ pub struct LeaderLease {
     pub job: JobName,
     pub epoch: LeaderEpoch,
     pub instance: InstanceId,
+    /// `job_runs.last_started_at` as read by the election: the previous leader's last start, so
+    /// periodic schedules survive failovers and rollouts.
+    pub last_started: Option<jiff::Timestamp>,
 }
 
 /// Failure of election, fencing, run bookkeeping or a job body.
