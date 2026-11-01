@@ -1,0 +1,829 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use base64::Engine;
+use litellm_app::SystemClock;
+use litellm_app::config::{ReloadConfig, Reloader};
+use litellm_app::jobs::{Job, Schedule};
+use litellm_app::ops::{HeartbeatCleanupJob, HeartbeatLoop};
+use litellm_app::secrets::kek::{KekReadinessError, KekRewrapJob, check_loaded};
+use litellm_app::secrets::{CredentialService, PlaintextCache};
+use litellm_domain::credential::{CredentialKind, credential_aad};
+use litellm_domain::ids::{CredentialId, InstanceId};
+use litellm_infra_postgres::catalog::PgCatalogStore;
+use litellm_infra_postgres::credentials::PgCredentialRepo;
+use litellm_infra_postgres::ids::{from_uuid, to_uuid};
+use litellm_infra_postgres::instances::PgInstanceRegistry;
+use litellm_infra_postgres::jobs::PgJobLock;
+use litellm_infra_postgres::kek::{PgKekStore, PgWrappedDekRepo};
+use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
+use litellm_infra_postgres::revision::bump;
+use litellm_infra_postgres::snapshot::PgSnapshotSource;
+use litellm_infra_secrets::KeyRing;
+use litellm_ports::config::{ConfigScope, RevisionVector};
+use litellm_ports::jobs::{JobError, JobLock, JobName, LeaderLease};
+use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, Role};
+use litellm_ports::secrets::{
+    DekRepoError, DekRowId, Envelope, KekId, KekState, KekStore, KekStoreError, RewrapPhase,
+    SealedRecord, WrappedDekRepo,
+};
+use litellm_test_suite::pg::{TestDb, test_pool_sizes};
+use litellm_util::secret::SecretValue;
+use rand::RngCore;
+use rand::rngs::OsRng;
+use sqlx::PgPool;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+use ulid::Ulid;
+use zeroize::Zeroizing;
+
+use crate::support::bounded;
+
+const REWRAP: JobName = JobName("kek_rewrap");
+const TTL: Duration = Duration::from_secs(60);
+const CREDENTIALS: usize = 20;
+const TEAM_DEKS: usize = 3;
+
+fn k1() -> KekId {
+    KekId("k1".to_owned())
+}
+
+fn k2() -> KekId {
+    KekId("k2".to_owned())
+}
+
+fn keks(ids: &[KekId]) -> BTreeSet<KekId> {
+    ids.iter().cloned().collect()
+}
+
+/// Random KEK material (base64 of 32 bytes), shared by every ring built for one test.
+struct Material {
+    k1: Zeroizing<String>,
+    k2: Zeroizing<String>,
+}
+
+impl Material {
+    fn random() -> Material {
+        let encode = || {
+            let mut raw = Zeroizing::new([0u8; 32]);
+            OsRng.fill_bytes(&mut *raw);
+            Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(*raw))
+        };
+        Material {
+            k1: encode(),
+            k2: encode(),
+        }
+    }
+
+    fn ring(&self, ids: &[KekId]) -> KeyRing {
+        let mut ring: Option<KeyRing> = None;
+        for id in ids {
+            let material = if *id == k1() { &self.k1 } else { &self.k2 };
+            let one =
+                KeyRing::from_material(id.clone(), SecretValue::new(material.to_string())).unwrap();
+            ring = Some(match ring {
+                None => one,
+                Some(ring) => ring.merge(one).unwrap(),
+            });
+        }
+        ring.unwrap()
+    }
+}
+
+type Rewrap = KekRewrapJob<PgKekStore, PgWrappedDekRepo, PgInstanceRegistry, KeyRing>;
+
+struct Env {
+    db: TestDb,
+    pool: PgPool,
+    pools: PgPools,
+    lock: PgJobLock,
+    store: PgKekStore,
+    deks: PgWrappedDekRepo,
+    registry: PgInstanceRegistry,
+    service: CredentialService<PgCredentialRepo, KeyRing>,
+    material: Material,
+}
+
+async fn env(case: &str) -> Env {
+    let db = TestDb::fresh(case).unwrap();
+    let pool = db.pool().await.unwrap();
+    let cfg = PoolsConfig {
+        url: SecretValue::new(db.url()),
+        read_replica_url: None,
+        sizes: test_pool_sizes(),
+        acquire_timeout: Duration::from_secs(5),
+        analytics_statement_timeout: Duration::from_secs(30),
+        application_name: "litellm-test-kek-rotation-pools".to_owned(),
+        close_timeout: Duration::from_secs(30),
+    };
+    let pools = PgPools::connect(&cfg).await.unwrap();
+    let lock = PgJobLock::connect(
+        &SecretValue::new(db.url()),
+        InstanceId::new(Ulid::new()),
+        &pools,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let material = Material::random();
+    let service = CredentialService::new(
+        PgCredentialRepo::new(&pools),
+        material.ring(&[k1(), k2()]),
+        Arc::new(PlaintextCache::new(Duration::from_secs(300), 1_000)),
+    );
+    Env {
+        store: PgKekStore::new(&pools),
+        deks: PgWrappedDekRepo::new(&pools),
+        registry: PgInstanceRegistry::new(&pools),
+        db,
+        pool,
+        pools,
+        lock,
+        service,
+        material,
+    }
+}
+
+/// One stored credential as read straight from the table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredCredential {
+    id: CredentialId,
+    sealed: SealedRecord,
+    version: i64,
+}
+
+impl Env {
+    async fn close(self) {
+        self.lock.close().await;
+        self.pool.close().await;
+        self.pools.close().await.unwrap();
+    }
+
+    fn job(&self, batch: u32) -> Rewrap {
+        KekRewrapJob {
+            store: self.store.clone(),
+            deks: self.deks.clone(),
+            registry: self.registry.clone(),
+            envelope: self.material.ring(&[k1(), k2()]),
+            ttl: TTL,
+            batch,
+        }
+    }
+
+    async fn lease(&self) -> LeaderLease {
+        self.lock.try_acquire(REWRAP).await.unwrap().unwrap()
+    }
+
+    /// A lease that was valid once and then superseded, plus the current one.
+    async fn stale_and_current_lease(&self) -> (LeaderLease, LeaderLease) {
+        let stale = self.lease().await;
+        self.lock.release(&stale).await.unwrap();
+        (stale, self.lease().await)
+    }
+
+    /// `kek_state` at k1, 20 credentials and 3 team DEKs all wrapped by k1.
+    async fn seed(&self) -> Vec<CredentialId> {
+        self.store.initialize(&k1()).await.unwrap();
+        let mut ids = Vec::new();
+        for n in 0..CREDENTIALS {
+            let id = self
+                .service
+                .create(
+                    ConfigScope::Global,
+                    None,
+                    &format!("cred-{n}"),
+                    CredentialKind::ApiKey,
+                    api_key_json(&format!("sk-{n}")).as_bytes(),
+                    &k1(),
+                )
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        let org = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO organizations (id, name) VALUES ($1, 'kek-org')",
+            to_uuid(org)
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        let ring = self.material.ring(&[k1()]);
+        for n in 0..TEAM_DEKS {
+            let team = Ulid::new();
+            sqlx::query!(
+                "INSERT INTO teams (id, org_id, name) VALUES ($1, $2, $3)",
+                to_uuid(team),
+                to_uuid(org),
+                format!("team-{n}")
+            )
+            .execute(&self.pool)
+            .await
+            .unwrap();
+            let wrapped = ring.seal(&k1(), b"team-dek", b"").unwrap().wrapped_dek;
+            sqlx::query!(
+                "INSERT INTO team_deks (team_id, wrapped_dek, kek_id) VALUES ($1, $2, $3)",
+                to_uuid(team),
+                wrapped,
+                k1().0
+            )
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        }
+        ids
+    }
+
+    async fn heartbeat(
+        &self,
+        kek_ids: &[KekId],
+        ready: bool,
+        last_seen_ago: Duration,
+    ) -> InstanceId {
+        let now = jiff::Timestamp::now();
+        let ago = jiff::SignedDuration::try_from(last_seen_ago).unwrap();
+        let hb = InstanceHeartbeat {
+            instance: InstanceId::new(Ulid::new()),
+            role: Role::All,
+            binary_version: "0.1.0-test".to_owned(),
+            schema_sha256: "cd".repeat(32),
+            kek_ids: keks(kek_ids),
+            applied_revisions: RevisionVector::default(),
+            ready,
+            started_at: now,
+            last_seen_at: now.checked_sub(ago).unwrap(),
+        };
+        self.registry.register(&hb).await.unwrap();
+        hb.instance
+    }
+
+    async fn beat(&self, instance: InstanceId, kek_ids: &[KekId], ready: bool) {
+        self.registry
+            .beat(instance, &keks(kek_ids), &RevisionVector::default(), ready)
+            .await
+            .unwrap();
+    }
+
+    async fn credentials(&self) -> Vec<StoredCredential> {
+        read_credentials(&self.pool).await
+    }
+
+    /// The KEK id of every wrapped data key (credentials and team DEKs).
+    async fn kek_ids(&self) -> Vec<String> {
+        sqlx::query_scalar!(
+            "SELECT kek_id AS \"kek_id!\" FROM credentials \
+             UNION ALL SELECT kek_id AS \"kek_id!\" FROM team_deks"
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn assert_all_wrapped_by(&self, kek: &KekId) {
+        let ids = self.kek_ids().await;
+        assert_eq!(ids.len(), CREDENTIALS + TEAM_DEKS);
+        assert!(ids.iter().all(|id| *id == kek.0), "kek ids: {ids:?}");
+    }
+
+    /// Every credential opens and every team DEK unwraps with `ring`.
+    async fn assert_ring_opens_everything(&self, ring: &KeyRing, kek: &KekId) {
+        for stored in self.credentials().await {
+            ring.open(&stored.sealed, &credential_aad(stored.id))
+                .unwrap();
+        }
+        let teams = sqlx::query!("SELECT kek_id, wrapped_dek FROM team_deks")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap();
+        assert_eq!(teams.len(), TEAM_DEKS);
+        for team in teams {
+            // Rewrapping into the same KEK succeeds only when the DEK unwraps.
+            ring.rewrap(&KekId(team.kek_id), &team.wrapped_dek, kek)
+                .unwrap();
+        }
+    }
+
+    async fn global_revision(&self) -> i64 {
+        sqlx::query_scalar!("SELECT revision FROM config_revision WHERE org_id IS NULL")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+}
+
+async fn read_credentials(pool: &PgPool) -> Vec<StoredCredential> {
+    sqlx::query!("SELECT id, kek_id, wrapped_dek, ciphertext, version FROM credentials ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| StoredCredential {
+            id: CredentialId::new(from_uuid(r.id)),
+            sealed: SealedRecord {
+                kek_id: KekId(r.kek_id),
+                wrapped_dek: r.wrapped_dek,
+                ciphertext: r.ciphertext,
+            },
+            version: r.version,
+        })
+        .collect()
+}
+
+fn api_key_json(api_key: &str) -> String {
+    format!(r#"{{"api_key":"{api_key}"}}"#)
+}
+
+fn idle_at(active: &KekId) -> KekState {
+    KekState {
+        active: active.clone(),
+        target: None,
+        phase: RewrapPhase::Idle,
+    }
+}
+
+fn waiting_for(active: &KekId, target: &KekId) -> KekState {
+    KekState {
+        active: active.clone(),
+        target: Some(target.clone()),
+        phase: RewrapPhase::WaitingForInstances,
+    }
+}
+
+/// Opens every credential with a k1+k2 ring until `stop`; returns (passes, failures).
+fn spawn_open_checker(
+    pool: PgPool,
+    ring: KeyRing,
+    stop: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<(usize, usize)> {
+    tokio::spawn(async move {
+        let (mut passes, mut failures) = (0, 0);
+        while !stop.load(Ordering::SeqCst) {
+            for stored in read_credentials(&pool).await {
+                match ring.open(&stored.sealed, &credential_aad(stored.id)) {
+                    Ok(_) => passes += 1,
+                    Err(_) => failures += 1,
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        (passes, failures)
+    })
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn rotation_waits_until_every_live_instance_has_new_kek() {
+    bounded(async {
+        let e = env("kek_rotation_gate").await;
+        e.seed().await;
+        e.heartbeat(&[k1(), k2()], true, Duration::ZERO).await;
+        let b = e.heartbeat(&[k1()], true, Duration::ZERO).await;
+        assert_eq!(
+            e.store.request_rotation(&k2()).await.unwrap(),
+            waiting_for(&k1(), &k2())
+        );
+        let revision_before = e.global_revision().await;
+        let lease = e.lease().await;
+
+        e.job(500).run_once(&lease).await.unwrap();
+        assert_eq!(e.store.state().await.unwrap(), waiting_for(&k1(), &k2()));
+        e.assert_all_wrapped_by(&k1()).await;
+        assert_eq!(e.global_revision().await, revision_before);
+
+        e.beat(b, &[k1(), k2()], true).await;
+        // Small batches, so the checker observes the table between many committed batches.
+        let stop = Arc::new(AtomicBool::new(false));
+        let checker =
+            spawn_open_checker(e.pool.clone(), e.material.ring(&[k1(), k2()]), stop.clone());
+        e.job(4).run_once(&lease).await.unwrap();
+        stop.store(true, Ordering::SeqCst);
+        let (passes, failures) = checker.await.unwrap();
+        assert!(passes > 0);
+        assert_eq!(failures, 0);
+
+        assert_eq!(e.store.state().await.unwrap(), idle_at(&k2()));
+        e.assert_all_wrapped_by(&k2()).await;
+        e.assert_ring_opens_everything(&e.material.ring(&[k2()]), &k2())
+            .await;
+        // `activate` and `finish` each bumped the global revision once.
+        assert_eq!(e.global_revision().await, revision_before + 2);
+        assert_eq!(e.deks.kek_ids_in_use().await.unwrap(), keks(&[k2()]));
+        e.lock.release(&lease).await.unwrap();
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn stale_instances_are_ignored_by_gate() {
+    bounded(async {
+        let e = env("kek_rotation_stale").await;
+        e.seed().await;
+        e.heartbeat(&[k1(), k2()], true, Duration::ZERO).await;
+        e.heartbeat(&[k1()], true, TTL + Duration::from_secs(5))
+            .await;
+        e.store.request_rotation(&k2()).await.unwrap();
+        let lease = e.lease().await;
+
+        e.job(500).run_once(&lease).await.unwrap();
+        assert_eq!(e.store.state().await.unwrap(), idle_at(&k2()));
+        e.assert_all_wrapped_by(&k2()).await;
+        e.lock.release(&lease).await.unwrap();
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn not_ready_live_instances_still_block_the_gate() {
+    bounded(async {
+        let e = env("kek_rotation_not_ready").await;
+        e.seed().await;
+        e.heartbeat(&[k1(), k2()], true, Duration::ZERO).await;
+        let b = e.heartbeat(&[k1()], false, Duration::ZERO).await;
+        e.store.request_rotation(&k2()).await.unwrap();
+        let lease = e.lease().await;
+
+        e.job(500).run_once(&lease).await.unwrap();
+        assert_eq!(e.store.state().await.unwrap(), waiting_for(&k1(), &k2()));
+        e.assert_all_wrapped_by(&k1()).await;
+
+        e.beat(b, &[k1(), k2()], false).await;
+        e.job(500).run_once(&lease).await.unwrap();
+        assert_eq!(e.store.state().await.unwrap(), idle_at(&k2()));
+        e.assert_all_wrapped_by(&k2()).await;
+        e.lock.release(&lease).await.unwrap();
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn rewrap_is_fenced() {
+    bounded(async {
+        let e = env("kek_rotation_fenced").await;
+        e.seed().await;
+        e.heartbeat(&[k1(), k2()], true, Duration::ZERO).await;
+        e.store.request_rotation(&k2()).await.unwrap();
+        let (stale, lease) = e.stale_and_current_lease().await;
+
+        // Waiting: the stale leader cannot activate.
+        assert!(matches!(
+            e.job(500).run_once(&stale).await,
+            Err(JobError::Fenced { .. })
+        ));
+        assert_eq!(e.store.state().await.unwrap(), waiting_for(&k1(), &k2()));
+        e.assert_all_wrapped_by(&k1()).await;
+
+        // Rewrapping: the stale leader can neither read a batch, replace a row nor finish.
+        e.store.activate(&lease, &k2()).await.unwrap();
+        let before = e.credentials().await;
+        assert!(matches!(
+            e.job(500).run_once(&stale).await,
+            Err(JobError::Fenced { .. })
+        ));
+        let row = e.deks.next_batch(&lease, &k2(), 1).await.unwrap().remove(0);
+        let rewrapped = e
+            .material
+            .ring(&[k1(), k2()])
+            .rewrap(&row.kek_id, &row.wrapped_dek, &k2())
+            .unwrap();
+        assert!(matches!(
+            e.deks.replace(&stale, &row, &k2(), &rewrapped).await,
+            Err(DekRepoError::Fenced(JobError::Fenced { .. }))
+        ));
+        assert!(matches!(
+            e.store.finish(&stale).await,
+            Err(KekStoreError::Fenced(JobError::Fenced { .. }))
+        ));
+        assert_eq!(e.credentials().await, before);
+        e.assert_all_wrapped_by(&k1()).await;
+        assert_eq!(
+            e.store.state().await.unwrap().phase,
+            RewrapPhase::Rewrapping
+        );
+        e.lock.release(&lease).await.unwrap();
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn rewrap_cas_skips_rows_updated_concurrently() {
+    bounded(async {
+        let e = env("kek_rotation_cas").await;
+        let ids = e.seed().await;
+        e.heartbeat(&[k1(), k2()], true, Duration::ZERO).await;
+        e.store.request_rotation(&k2()).await.unwrap();
+        let lease = e.lease().await;
+        e.store.activate(&lease, &k2()).await.unwrap();
+        let before = e.credentials().await;
+        let revision_before = e.global_revision().await;
+
+        let batch = e.deks.next_batch(&lease, &k2(), 500).await.unwrap();
+        assert_eq!(batch.len(), CREDENTIALS + TEAM_DEKS);
+        // A payload update lands between reading the batch and replacing its rows.
+        let updated = ids[3];
+        let version = e
+            .service
+            .update_payload(
+                updated,
+                1,
+                CredentialKind::ApiKey,
+                ConfigScope::Global,
+                None,
+                api_key_json("sk-rotated").as_bytes(),
+                &k1(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(version, 2);
+        let revision_after_update = e.global_revision().await;
+        assert_eq!(revision_after_update, revision_before + 1);
+
+        let ring = e.material.ring(&[k1(), k2()]);
+        let mut skipped = Vec::new();
+        for row in &batch {
+            let rewrapped = ring.rewrap(&row.kek_id, &row.wrapped_dek, &k2()).unwrap();
+            if !e
+                .deks
+                .replace(&lease, row, &k2(), &rewrapped)
+                .await
+                .unwrap()
+            {
+                skipped.push(row.id);
+            }
+        }
+        assert_eq!(skipped, vec![DekRowId::Credential(updated)]);
+        // `replace` changes neither ciphertext nor version, and bumps no revision.
+        assert_eq!(e.global_revision().await, revision_after_update);
+        for (old, new) in before.iter().zip(e.credentials().await) {
+            if old.id == updated {
+                continue;
+            }
+            assert_eq!(new.sealed.ciphertext, old.sealed.ciphertext);
+            assert_eq!(new.version, old.version);
+            assert_eq!(new.sealed.kek_id, k2());
+            assert_ne!(new.sealed.wrapped_dek, old.sealed.wrapped_dek);
+        }
+
+        // The next batch is exactly the updated row, as rewritten by the update.
+        let next = e.deks.next_batch(&lease, &k2(), 500).await.unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].id, DekRowId::Credential(updated));
+        let current = e
+            .credentials()
+            .await
+            .into_iter()
+            .find(|c| c.id == updated)
+            .unwrap();
+        assert_eq!(next[0].wrapped_dek, current.sealed.wrapped_dek);
+        assert_eq!(current.version, 2);
+
+        e.job(500).run_once(&lease).await.unwrap();
+        assert_eq!(e.store.state().await.unwrap(), idle_at(&k2()));
+        e.assert_all_wrapped_by(&k2()).await;
+        let k2_only = e.material.ring(&[k2()]);
+        e.assert_ring_opens_everything(&k2_only, &k2()).await;
+        let current = e
+            .credentials()
+            .await
+            .into_iter()
+            .find(|c| c.id == updated)
+            .unwrap();
+        let plaintext = k2_only
+            .open(&current.sealed, &credential_aad(updated))
+            .unwrap();
+        assert_eq!(plaintext.as_slice(), api_key_json("sk-rotated").as_bytes());
+        e.lock.release(&lease).await.unwrap();
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn finish_waits_for_rows_written_under_an_old_kek() {
+    bounded(async {
+        let e = env("kek_rotation_finish_guard").await;
+        e.seed().await;
+        e.store.request_rotation(&k2()).await.unwrap();
+        let lease = e.lease().await;
+        e.store.activate(&lease, &k2()).await.unwrap();
+        assert!(matches!(
+            e.store.finish(&lease).await,
+            Err(KekStoreError::InvalidTransition(_))
+        ));
+        assert_eq!(
+            e.store.state().await.unwrap().phase,
+            RewrapPhase::Rewrapping
+        );
+        e.lock.release(&lease).await.unwrap();
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn check_loaded_rules() {
+    let active_k2 = KekState {
+        active: k2(),
+        target: None,
+        phase: RewrapPhase::Idle,
+    };
+    assert_eq!(
+        check_loaded(&keks(&[k1()]), &active_k2, &keks(&[k1()])),
+        Err(KekReadinessError::ActiveNotLoaded(k2()))
+    );
+    assert_eq!(
+        check_loaded(&keks(&[k2()]), &active_k2, &keks(&[k1(), k2()])),
+        Err(KekReadinessError::InUseNotLoaded(keks(&[k1()])))
+    );
+    assert_eq!(
+        check_loaded(&keks(&[k1(), k2()]), &active_k2, &keks(&[k1(), k2()])),
+        Ok(())
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn kek_state_initializes_once() {
+    bounded(async {
+        let e = env("kek_state_init").await;
+        assert_eq!(e.store.state().await, Err(KekStoreError::NotInitialized));
+        assert_eq!(e.store.initialize(&k1()).await.unwrap(), idle_at(&k1()));
+        assert_eq!(e.store.initialize(&k1()).await.unwrap(), idle_at(&k1()));
+        let k9 = KekId("k9".to_owned());
+        assert_eq!(e.store.initialize(&k9).await.unwrap(), idle_at(&k1()));
+        assert_eq!(e.store.state().await.unwrap(), idle_at(&k1()));
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn kek_transitions_are_guarded() {
+    bounded(async {
+        let e = env("kek_state_transitions").await;
+        e.store.initialize(&k1()).await.unwrap();
+        let lease = e.lease().await;
+        let invalid = |r: Result<KekState, KekStoreError>| {
+            assert!(
+                matches!(r, Err(KekStoreError::InvalidTransition(_))),
+                "{r:?}"
+            );
+        };
+
+        // Idle: only `request_rotation` to another KEK.
+        invalid(e.store.request_rotation(&k1()).await);
+        invalid(e.store.activate(&lease, &k2()).await);
+        assert!(matches!(
+            e.store.finish(&lease).await,
+            Err(KekStoreError::InvalidTransition(_))
+        ));
+        e.store.request_rotation(&k2()).await.unwrap();
+
+        // Waiting: no second request; `activate` only with the requested target.
+        invalid(e.store.request_rotation(&k2()).await);
+        invalid(e.store.activate(&lease, &KekId("k9".to_owned())).await);
+        assert!(matches!(
+            e.store.finish(&lease).await,
+            Err(KekStoreError::InvalidTransition(_))
+        ));
+        assert_eq!(e.store.state().await.unwrap(), waiting_for(&k1(), &k2()));
+
+        // Rewrapping: no request, no second activation.
+        let rewrapping = e.store.activate(&lease, &k2()).await.unwrap();
+        assert_eq!(
+            rewrapping,
+            KekState {
+                active: k2(),
+                target: Some(k2()),
+                phase: RewrapPhase::Rewrapping
+            }
+        );
+        invalid(e.store.request_rotation(&k1()).await);
+        invalid(e.store.activate(&lease, &k2()).await);
+        e.store.finish(&lease).await.unwrap();
+        assert_eq!(e.store.state().await.unwrap(), idle_at(&k2()));
+        e.lock.release(&lease).await.unwrap();
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn heartbeat_loop_publishes_ready_from_watch() {
+    bounded(async {
+        let e = env("kek_heartbeat_loop").await;
+        let mut tx = e.pool.begin().await.unwrap();
+        bump(&mut tx, &ConfigScope::Global).await.unwrap();
+        bump(&mut tx, &ConfigScope::Global).await.unwrap();
+        tx.commit().await.unwrap();
+        let source = PgSnapshotSource::new(
+            &e.pools,
+            SecretValue::new(e.db.url()),
+            format!("litellm-test-heartbeat-listen-{}", Ulid::new()),
+        );
+        let (mut reloader, snapshot) = Reloader::new(
+            source,
+            PgCatalogStore::new(&e.pools),
+            SystemClock,
+            ReloadConfig::default(),
+        );
+        reloader.start().await.unwrap();
+        let revisions = snapshot.load().revisions.clone();
+        assert_eq!(revisions.global, 2);
+
+        let instance = e.heartbeat(&[k1()], false, Duration::ZERO).await;
+        let (ready_tx, ready_rx) = watch::channel(false);
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(HeartbeatLoop::run(
+            e.registry.clone(),
+            instance,
+            snapshot.clone(),
+            keks(&[k1(), k2()]),
+            ready_rx,
+            Duration::from_millis(100),
+            shutdown.clone(),
+        ));
+
+        let row = |registry: PgInstanceRegistry| async move {
+            registry
+                .live_instances(TTL)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|hb| hb.instance == instance)
+                .unwrap()
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let hb = row(e.registry.clone()).await;
+        assert!(!hb.ready);
+        assert_eq!(hb.applied_revisions, revisions);
+        assert_eq!(hb.kek_ids, keks(&[k1(), k2()]));
+
+        ready_tx.send(true).unwrap();
+        let mut published = false;
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if row(e.registry.clone()).await.ready {
+                published = true;
+                break;
+            }
+        }
+        assert!(published, "ready = true was not published within 500ms");
+
+        shutdown.cancel();
+        task.await.unwrap();
+        drop(reloader);
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn heartbeat_cleanup_job_deletes_expired_heartbeats() {
+    bounded(async {
+        let e = env("kek_heartbeat_cleanup_job").await;
+        let live = e.heartbeat(&[k1()], true, Duration::ZERO).await;
+        e.heartbeat(&[k1()], true, TTL + Duration::from_secs(1))
+            .await;
+        let job = HeartbeatCleanupJob {
+            registry: e.registry.clone(),
+            ttl: TTL,
+        };
+        assert_eq!(job.name(), JobName("heartbeat_cleanup"));
+        assert_eq!(job.schedule(), Schedule::Every(Duration::from_secs(60)));
+        assert!(job.admin_only());
+        let lease = e.lock.try_acquire(job.name()).await.unwrap().unwrap();
+        job.run_once(&lease).await.unwrap();
+        let left: Vec<InstanceId> = e
+            .registry
+            .live_instances(Duration::from_secs(3600))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|hb| hb.instance)
+            .collect();
+        assert_eq!(left, vec![live]);
+
+        let rewrap = e.job(500);
+        assert_eq!(rewrap.name(), REWRAP);
+        assert_eq!(rewrap.schedule(), Schedule::Every(Duration::from_secs(30)));
+        assert!(rewrap.admin_only());
+        e.lock.release(&lease).await.unwrap();
+        e.close().await;
+    })
+    .await;
+}

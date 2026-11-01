@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE kek_state SET active_kek_id = $1, phase = 'rewrapping', updated_at = now() WHERE id = 1 AND phase = 'waiting_for_instances' AND target_kek_id = $1 RETURNING active_kek_id, target_kek_id, phase",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "active_kek_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "target_kek_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "phase",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "f765fe8f86d94fb4c250b28937b1c06c1b930f1b75234c89131fec0f84c64f2b"
+}
