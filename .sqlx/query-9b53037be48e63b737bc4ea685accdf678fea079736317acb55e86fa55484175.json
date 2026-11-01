@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, name, limit_policy, version FROM organizations WHERE deleted_at IS NULL AND id = ANY($1) ORDER BY id",
+  "query": "SELECT id, name, is_system FROM teams WHERE org_id = $1",
   "describe": {
     "columns": [
       {
@@ -15,26 +15,20 @@
       },
       {
         "ordinal": 2,
-        "name": "limit_policy",
-        "type_info": "Jsonb"
-      },
-      {
-        "ordinal": 3,
-        "name": "version",
-        "type_info": "Int8"
+        "name": "is_system",
+        "type_info": "Bool"
       }
     ],
     "parameters": {
       "Left": [
-        "UuidArray"
+        "Uuid"
       ]
     },
     "nullable": [
       false,
       false,
-      true,
       false
     ]
   },
-  "hash": "06634d9e91626b8fb77453059e028722b57bd41f6c81ddd2a05d56bd891fda89"
+  "hash": "9b53037be48e63b737bc4ea685accdf678fea079736317acb55e86fa55484175"
 }

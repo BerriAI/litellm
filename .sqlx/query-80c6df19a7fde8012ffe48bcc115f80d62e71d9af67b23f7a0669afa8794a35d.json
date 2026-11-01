@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT end_user_cap, end_user_auto_create, is_system FROM organizations WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "end_user_cap",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 1,
+        "name": "end_user_auto_create",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 2,
+        "name": "is_system",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "80c6df19a7fde8012ffe48bcc115f80d62e71d9af67b23f7a0669afa8794a35d"
+}

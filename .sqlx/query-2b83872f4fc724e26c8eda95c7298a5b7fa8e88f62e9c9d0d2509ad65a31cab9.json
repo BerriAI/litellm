@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE teams SET model_aliases = '{\"fast\":\"gpt-4o\"}'::jsonb, blocked = true, allowed_tags = ARRAY['prod'], default_tags = ARRAY['team-x'], end_user_sources = ARRAY['safety_identifier','anthropic_metadata_user_id'], priority_class = 'low', ptu_share = 0.25 WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2b83872f4fc724e26c8eda95c7298a5b7fa8e88f62e9c9d0d2509ad65a31cab9"
+}

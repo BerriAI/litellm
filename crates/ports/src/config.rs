@@ -3,11 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
+use litellm_domain::admission::end_user::EndUserSource;
+use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{
-    CredentialId, DeploymentId, InstanceId, ModelGroupId, OrgId, TeamId, UserId,
+    CredentialId, DeploymentId, GrantId, InstanceId, ModelGroupId, OrgId, ProjectId, TagId, TeamId,
+    UserId,
 };
 use litellm_domain::limits::LimitPolicy;
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 pub use litellm_domain::scope::ConfigScope;
@@ -103,6 +107,14 @@ pub struct OrgRow {
     pub name: String,
     pub limit_policy: Option<LimitPolicy>,
     pub version: u64,
+    /// Model group names the organization may use; empty = not restricted (D20).
+    pub allowed_models: Vec<String>,
+    pub end_user_auto_create: bool,
+    pub end_user_cap: u32,
+    /// Policy of auto-created end users.
+    pub end_user_default_policy: Option<LimitPolicy>,
+    /// The platform system organization (D30).
+    pub is_system: bool,
 }
 
 /// A stored, non-deleted team.
@@ -113,18 +125,34 @@ pub struct TeamRow {
     pub name: String,
     pub limit_policy: Option<LimitPolicy>,
     pub version: u64,
+    /// Model group names the team may use; empty = inherit from the organization (D20).
+    pub allowed_models: Vec<String>,
+    /// Requested model name to model group name (§6.3 resolution step 1).
+    pub model_aliases: BTreeMap<String, String>,
+    pub blocked: bool,
+    pub allowed_tags: Vec<String>,
+    pub default_tags: Vec<String>,
+    pub end_user_sources: Vec<EndUserSource>,
+    pub priority_class: Option<String>,
+    /// Share of the PTU capacity one request may estimate, in (0, 1].
+    pub ptu_share: Option<Decimal>,
+    /// The organization's `org-system` team (D30).
+    pub is_system: bool,
 }
 
-/// A stored model group; `owner_org = None` means gateway-wide.
+/// A stored, non-deleted model group; `owner_org = None` means gateway-wide.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelGroupRow {
     pub id: ModelGroupId,
     pub owner_org: Option<OrgId>,
     pub name: String,
     pub version: u64,
+    /// Further names the group answers to (§6.3 resolution steps 2 and 3).
+    pub aliases: Vec<String>,
+    pub admission: GroupAdmission,
 }
 
-/// A stored deployment of a model group.
+/// A stored, non-deleted deployment of a model group.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeploymentRow {
     pub id: DeploymentId,
@@ -135,6 +163,13 @@ pub struct DeploymentRow {
     pub credential_id: Option<CredentialId>,
     pub enabled: bool,
     pub version: u64,
+    /// Capacity in requests per minute; `None` = unknown (D14).
+    pub rpm: Option<u64>,
+    /// Capacity in tokens per minute; `None` = unknown (D14).
+    pub tpm: Option<u64>,
+    /// Provisioned throughput units of a fixed-cost deployment (D30).
+    pub ptu_count: Option<u32>,
+    pub cost_per_ptu_per_hour: Option<Decimal>,
 }
 
 /// A stored credential with its sealed payload.
@@ -149,6 +184,44 @@ pub struct CredentialRow {
     pub allowed_origins: Vec<String>,
     pub sealed: SealedRecord,
     pub version: u64,
+}
+
+/// A stored, non-deleted project of a team.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectRow {
+    pub id: ProjectId,
+    pub team_id: TeamId,
+    pub name: String,
+    pub limit_policy: Option<LimitPolicy>,
+    /// Model group names the project may use; empty = inherit from the team (D20).
+    pub allowed_models: Vec<String>,
+    pub priority_class: Option<String>,
+    pub version: u64,
+}
+
+/// A stored, non-deleted tag of an organization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TagRow {
+    pub id: TagId,
+    pub name: String,
+    pub limit_policy: Option<LimitPolicy>,
+    pub version: u64,
+}
+
+/// Who a grant authorizes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Grantee {
+    Org(OrgId),
+    Team(TeamId),
+    Project(ProjectId),
+}
+
+/// Access to a model group granted to an organization, team or project (§6.3, D19).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrantRow {
+    pub id: GrantId,
+    pub model_group_id: ModelGroupId,
+    pub grantee: Grantee,
 }
 
 /// Gateway-wide configuration.
@@ -169,6 +242,11 @@ pub struct OrgConfig {
     pub model_groups: Vec<ModelGroupRow>,
     pub deployments: Vec<DeploymentRow>,
     pub credentials: Vec<CredentialRow>,
+    pub projects: Vec<ProjectRow>,
+    pub tags: Vec<TagRow>,
+    /// Grants whose grantee belongs to this organization, including grants of gateway-wide
+    /// model groups (§6.3 "已授权给调用方").
+    pub grants: Vec<GrantRow>,
 }
 
 /// Every scope, read in one consistent snapshot together with its revision vector.

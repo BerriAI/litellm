@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, name, limit_policy, version FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
+  "query": "SELECT id, actor_kind, actor_id, action, target_id FROM audit_log WHERE org_id = $1",
   "describe": {
     "columns": [
       {
@@ -10,37 +10,37 @@
       },
       {
         "ordinal": 1,
-        "name": "org_id",
-        "type_info": "Uuid"
+        "name": "actor_kind",
+        "type_info": "Text"
       },
       {
         "ordinal": 2,
-        "name": "name",
+        "name": "actor_id",
         "type_info": "Text"
       },
       {
         "ordinal": 3,
-        "name": "limit_policy",
-        "type_info": "Jsonb"
+        "name": "action",
+        "type_info": "Text"
       },
       {
         "ordinal": 4,
-        "name": "version",
-        "type_info": "Int8"
+        "name": "target_id",
+        "type_info": "Text"
       }
     ],
     "parameters": {
       "Left": [
-        "UuidArray"
+        "Uuid"
       ]
     },
     "nullable": [
       false,
       false,
       false,
-      true,
+      false,
       false
     ]
   },
-  "hash": "52ad193758ee8c1999307de56543170db618104a8b952b66fa031292ab9f74f9"
+  "hash": "a8abc91627220f23693e4cb420c4c27843a06d9b8827e1e7a9ce42d968679b79"
 }

@@ -6,16 +6,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
+use litellm_domain::admission::end_user::EndUserSource;
+use litellm_domain::admission::priority::GroupAdmission;
+use litellm_domain::admission::tags::validate_tag_name;
 use litellm_domain::credential::CredentialKind;
-use litellm_domain::ids::{CredentialId, DeploymentId, ModelGroupId, OrgId, TeamId, UserId};
+use litellm_domain::ids::{
+    CredentialId, DeploymentId, GrantId, ModelGroupId, OrgId, ProjectId, TagId, TeamId, UserId,
+};
 use litellm_domain::limits::LimitPolicy;
 use litellm_ports::catalog::DocKind;
 use litellm_ports::config::{
-    ConfigScope, ConfigSnapshotData, CredentialRow, DeploymentRow, GlobalConfig, ModelGroupRow,
-    OrgConfig, OrgRow, PartialSnapshotData, RevisionVector, SnapshotError, SnapshotSource, TeamRow,
+    ConfigScope, ConfigSnapshotData, CredentialRow, DeploymentRow, GlobalConfig, GrantRow, Grantee,
+    ModelGroupRow, OrgConfig, OrgRow, PartialSnapshotData, ProjectRow, RevisionVector,
+    SnapshotError, SnapshotSource, TagRow, TeamRow,
 };
 use litellm_ports::secrets::{KekId, KekState, SealedRecord};
 use litellm_util::secret::SecretValue;
+use serde::de::DeserializeOwned;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -139,15 +146,41 @@ fn version(table: &'static str, id: Uuid, value: i64) -> Result<u64, SnapshotErr
     u64::try_from(value).map_err(|_| decode(table, from_uuid(id), format!("version {value}")))
 }
 
+fn json<T: DeserializeOwned>(
+    table: &'static str,
+    id: Uuid,
+    field: &str,
+    value: serde_json::Value,
+) -> Result<T, SnapshotError> {
+    serde_json::from_value(value).map_err(|e| decode(table, from_uuid(id), format!("{field}: {e}")))
+}
+
 fn policy(
     table: &'static str,
     id: Uuid,
+    field: &str,
     value: Option<serde_json::Value>,
 ) -> Result<Option<LimitPolicy>, SnapshotError> {
-    value
-        .map(serde_json::from_value::<LimitPolicy>)
-        .transpose()
-        .map_err(|e| decode(table, from_uuid(id), format!("limit_policy: {e}")))
+    value.map(|v| json(table, id, field, v)).transpose()
+}
+
+/// An integer column whose CHECK keeps it non-negative, converted to its unsigned type.
+fn unsigned<S: Copy + Display, T: TryFrom<S>>(
+    table: &'static str,
+    id: Uuid,
+    field: &str,
+    value: S,
+) -> Result<T, SnapshotError> {
+    T::try_from(value).map_err(|_| decode(table, from_uuid(id), format!("{field} {value}")))
+}
+
+fn unsigned_opt<S: Copy + Display, T: TryFrom<S>>(
+    table: &'static str,
+    id: Uuid,
+    field: &str,
+    value: Option<S>,
+) -> Result<Option<T>, SnapshotError> {
+    value.map(|v| unsigned(table, id, field, v)).transpose()
 }
 
 async fn read_revisions(conn: &mut PgConnection) -> Result<RevisionVector, SnapshotError> {
@@ -183,6 +216,9 @@ async fn load_entities(
     let uuids: Vec<Uuid> = org_ids.iter().map(|o| to_uuid(o.ulid())).collect();
     let orgs = fetch_orgs(conn, &uuids).await?;
     let mut teams = fetch_teams(conn, &uuids).await?;
+    let mut projects = fetch_projects(conn, &uuids).await?;
+    let mut tags = fetch_tags(conn, &uuids).await?;
+    let mut grants = fetch_grants(conn, &uuids).await?;
     let (g_groups, mut o_groups) = partition(fetch_groups(conn, want_global, &uuids).await?, |r| {
         r.owner_org
     });
@@ -213,6 +249,9 @@ async fn load_entities(
             model_groups: o_groups.remove(id).unwrap_or_default(),
             deployments: o_deps.remove(id).unwrap_or_default(),
             credentials: o_creds.remove(id).unwrap_or_default(),
+            projects: projects.remove(id).unwrap_or_default(),
+            tags: tags.remove(id).unwrap_or_default(),
+            grants: grants.remove(id).unwrap_or_default(),
         });
         out.insert(*id, config);
     }
@@ -224,7 +263,8 @@ async fn fetch_orgs(
     ids: &[Uuid],
 ) -> Result<BTreeMap<OrgId, OrgRow>, SnapshotError> {
     let rows = sqlx::query!(
-        "SELECT id, name, limit_policy, version FROM organizations \
+        "SELECT id, name, limit_policy, version, allowed_models, end_user_auto_create, \
+         end_user_cap, end_user_default_policy, is_system FROM organizations \
          WHERE deleted_at IS NULL AND id = ANY($1) ORDER BY id",
         ids
     )
@@ -236,12 +276,56 @@ async fn fetch_orgs(
         let row = OrgRow {
             id: org_id(r.id),
             name: r.name,
-            limit_policy: policy("organizations", r.id, r.limit_policy)?,
+            limit_policy: policy("organizations", r.id, "limit_policy", r.limit_policy)?,
             version: version("organizations", r.id, r.version)?,
+            allowed_models: r.allowed_models,
+            end_user_auto_create: r.end_user_auto_create,
+            end_user_cap: unsigned("organizations", r.id, "end_user_cap", r.end_user_cap)?,
+            end_user_default_policy: policy(
+                "organizations",
+                r.id,
+                "end_user_default_policy",
+                r.end_user_default_policy,
+            )?,
+            is_system: r.is_system,
         };
         out.insert(row.id, row);
     }
     Ok(out)
+}
+
+/// A tag name containing the account-id joiner would alias budget accounts, so it never loads.
+fn tag_name(
+    table: &'static str,
+    id: Uuid,
+    field: &str,
+    name: String,
+) -> Result<String, SnapshotError> {
+    validate_tag_name(&name)
+        .map_err(|e| decode(table, from_uuid(id), format!("{field} `{name}`: {e}")))?;
+    Ok(name)
+}
+
+fn tag_names(
+    table: &'static str,
+    id: Uuid,
+    field: &str,
+    names: Vec<String>,
+) -> Result<Vec<String>, SnapshotError> {
+    names
+        .into_iter()
+        .map(|name| tag_name(table, id, field, name))
+        .collect()
+}
+
+fn end_user_sources(id: Uuid, names: &[String]) -> Result<Vec<EndUserSource>, SnapshotError> {
+    names
+        .iter()
+        .map(|n| {
+            n.parse::<EndUserSource>()
+                .map_err(|e| decode("teams", from_uuid(id), format!("end_user_sources: {e}")))
+        })
+        .collect()
 }
 
 async fn fetch_teams(
@@ -249,8 +333,9 @@ async fn fetch_teams(
     org_ids: &[Uuid],
 ) -> Result<BTreeMap<OrgId, Vec<TeamRow>>, SnapshotError> {
     let rows = sqlx::query!(
-        "SELECT id, org_id, name, limit_policy, version FROM teams \
-         WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
+        "SELECT id, org_id, name, limit_policy, version, allowed_models, model_aliases, blocked, \
+         allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, is_system \
+         FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
         org_ids
     )
     .fetch_all(conn)
@@ -263,9 +348,117 @@ async fn fetch_teams(
             id: TeamId::new(from_uuid(r.id)),
             org_id: org,
             name: r.name,
-            limit_policy: policy("teams", r.id, r.limit_policy)?,
+            limit_policy: policy("teams", r.id, "limit_policy", r.limit_policy)?,
             version: version("teams", r.id, r.version)?,
+            allowed_models: r.allowed_models,
+            model_aliases: json("teams", r.id, "model_aliases", r.model_aliases)?,
+            blocked: r.blocked,
+            allowed_tags: tag_names("teams", r.id, "allowed_tags", r.allowed_tags)?,
+            default_tags: tag_names("teams", r.id, "default_tags", r.default_tags)?,
+            end_user_sources: end_user_sources(r.id, &r.end_user_sources)?,
+            priority_class: r.priority_class,
+            ptu_share: r.ptu_share,
+            is_system: r.is_system,
         });
+    }
+    Ok(out)
+}
+
+async fn fetch_projects(
+    conn: &mut PgConnection,
+    org_ids: &[Uuid],
+) -> Result<BTreeMap<OrgId, Vec<ProjectRow>>, SnapshotError> {
+    let rows = sqlx::query!(
+        "SELECT id, org_id, team_id, name, limit_policy, allowed_models, priority_class, version \
+         FROM projects WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
+        org_ids
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(db)?;
+    let mut out: BTreeMap<OrgId, Vec<ProjectRow>> = BTreeMap::new();
+    for r in rows {
+        out.entry(org_id(r.org_id)).or_default().push(ProjectRow {
+            id: ProjectId::new(from_uuid(r.id)),
+            team_id: TeamId::new(from_uuid(r.team_id)),
+            name: r.name,
+            limit_policy: policy("projects", r.id, "limit_policy", r.limit_policy)?,
+            allowed_models: r.allowed_models,
+            priority_class: r.priority_class,
+            version: version("projects", r.id, r.version)?,
+        });
+    }
+    Ok(out)
+}
+
+async fn fetch_tags(
+    conn: &mut PgConnection,
+    org_ids: &[Uuid],
+) -> Result<BTreeMap<OrgId, Vec<TagRow>>, SnapshotError> {
+    let rows = sqlx::query!(
+        "SELECT id, org_id, name, limit_policy, version FROM tags \
+         WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
+        org_ids
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(db)?;
+    let mut out: BTreeMap<OrgId, Vec<TagRow>> = BTreeMap::new();
+    for r in rows {
+        out.entry(org_id(r.org_id)).or_default().push(TagRow {
+            id: TagId::new(from_uuid(r.id)),
+            name: tag_name("tags", r.id, "name", r.name)?,
+            limit_policy: policy("tags", r.id, "limit_policy", r.limit_policy)?,
+            version: version("tags", r.id, r.version)?,
+        });
+    }
+    Ok(out)
+}
+
+fn grantee(
+    id: Uuid,
+    org: Option<Uuid>,
+    team: Option<Uuid>,
+    project: Option<Uuid>,
+) -> Result<Grantee, SnapshotError> {
+    match (org, team, project) {
+        (Some(o), None, None) => Ok(Grantee::Org(org_id(o))),
+        (None, Some(t), None) => Ok(Grantee::Team(TeamId::new(from_uuid(t)))),
+        (None, None, Some(p)) => Ok(Grantee::Project(ProjectId::new(from_uuid(p)))),
+        _ => Err(decode("grants", from_uuid(id), "not exactly one grantee")),
+    }
+}
+
+/// Grants keyed by the organization the grantee belongs to (§6.3). Grants of deleted model
+/// groups, teams or projects are not effective and are left out.
+async fn fetch_grants(
+    conn: &mut PgConnection,
+    org_ids: &[Uuid],
+) -> Result<BTreeMap<OrgId, Vec<GrantRow>>, SnapshotError> {
+    let rows = sqlx::query!(
+        r#"SELECT g.id, mg.id AS model_group_id, g.org_id, g.team_id, g.project_id,
+                  COALESCE(g.org_id, t.org_id, p.org_id) AS "grantee_org!"
+           FROM grants g
+           JOIN model_groups mg ON mg.id = g.model_group_id AND mg.deleted_at IS NULL
+           LEFT JOIN teams t ON t.id = g.team_id
+           LEFT JOIN projects p ON p.id = g.project_id
+           WHERE COALESCE(g.org_id, t.org_id, p.org_id) = ANY($1)
+             AND t.deleted_at IS NULL AND p.deleted_at IS NULL
+           ORDER BY g.id"#,
+        org_ids
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(db)?;
+    let mut out: BTreeMap<OrgId, Vec<GrantRow>> = BTreeMap::new();
+    for r in rows {
+        out.entry(org_id(r.grantee_org))
+            .or_default()
+            .push(GrantRow {
+                id: GrantId::new(from_uuid(r.id)),
+                model_group_id: ModelGroupId::new(from_uuid(r.model_group_id)),
+                grantee: grantee(r.id, r.org_id, r.team_id, r.project_id)?,
+            });
     }
     Ok(out)
 }
@@ -276,8 +469,9 @@ async fn fetch_groups(
     org_ids: &[Uuid],
 ) -> Result<Vec<ModelGroupRow>, SnapshotError> {
     let rows = sqlx::query!(
-        "SELECT id, owner_org, name, version FROM model_groups \
-         WHERE (owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2) ORDER BY id",
+        "SELECT id, owner_org, name, version, aliases, admission FROM model_groups \
+         WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2)) \
+         ORDER BY id",
         want_global,
         org_ids
     )
@@ -291,6 +485,8 @@ async fn fetch_groups(
                 owner_org: r.owner_org.map(org_id),
                 name: r.name,
                 version: version("model_groups", r.id, r.version)?,
+                aliases: r.aliases,
+                admission: json::<GroupAdmission>("model_groups", r.id, "admission", r.admission)?,
             })
         })
         .collect()
@@ -303,8 +499,9 @@ async fn fetch_deployments(
 ) -> Result<Vec<DeploymentRow>, SnapshotError> {
     let rows = sqlx::query!(
         "SELECT id, model_group_id, owner_org, provider, endpoint, credential_id, admin_state, \
-         version FROM deployments \
-         WHERE (owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2) ORDER BY id",
+         version, rpm, tpm, ptu_count, cost_per_ptu_per_hour FROM deployments \
+         WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2)) \
+         ORDER BY id",
         want_global,
         org_ids
     )
@@ -333,6 +530,10 @@ async fn fetch_deployments(
                 credential_id: r.credential_id.map(|c| CredentialId::new(from_uuid(c))),
                 enabled,
                 version: version("deployments", r.id, r.version)?,
+                rpm: unsigned_opt("deployments", r.id, "rpm", r.rpm)?,
+                tpm: unsigned_opt("deployments", r.id, "tpm", r.tpm)?,
+                ptu_count: unsigned_opt("deployments", r.id, "ptu_count", r.ptu_count)?,
+                cost_per_ptu_per_hour: r.cost_per_ptu_per_hour,
             })
         })
         .collect()

@@ -4,3 +4,4 @@ mod credentials;
 mod kek_rotation;
 mod scheduler;
 mod seed;
+mod tenancy;

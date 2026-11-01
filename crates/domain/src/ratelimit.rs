@@ -13,6 +13,10 @@ pub struct WindowSpec {
 
 impl WindowSpec {
     pub const MINUTE: WindowSpec = WindowSpec { length_ms: 60_000 };
+    /// A UTC calendar day: the fixed (non-sliding) window of `tpd` counters.
+    pub const DAY: WindowSpec = WindowSpec {
+        length_ms: 86_400_000,
+    };
 }
 
 /// The shape stored in Redis for one counter.
@@ -121,6 +125,48 @@ pub fn check(limit: u64, cost: u64, spec: WindowSpec, c: SlidingCounts) -> Limit
     }
     LimitCheck::Rejected {
         retry_after_ms: u64::try_from(retry_after_ms(limit, cost, spec, c)).ok(),
+    }
+}
+
+/// Admission check of a fixed (non-sliding) counter: `used + cost <= limit`. Nothing frees such a
+/// counter by itself, so a rejection carries no retry time; overflow rejects.
+pub fn check_fixed(limit: u64, cost: u64, used: u64) -> LimitCheck {
+    if limit == 0 {
+        return LimitCheck::LimitIsZero;
+    }
+    match used.checked_add(cost) {
+        Some(total) if total <= limit => LimitCheck::Admit,
+        _ => NEVER,
+    }
+}
+
+/// Admission check of a UTC-day counter (`tpd`): `check_fixed`, and a rejected `cost` that fits a
+/// fresh day retries at the next UTC midnight. An `elapsed_in_day_ms` outside the day is a caller
+/// bug and fails closed with no retry time.
+pub fn check_daily(limit: u64, cost: u64, used: u64, elapsed_in_day_ms: u64) -> LimitCheck {
+    match check_fixed(limit, cost, used) {
+        LimitCheck::Rejected { .. } if cost <= limit => LimitCheck::Rejected {
+            retry_after_ms: WindowSpec::DAY
+                .length_ms
+                .checked_sub(elapsed_in_day_ms)
+                .filter(|ms| *ms > 0),
+        },
+        other => other,
+    }
+}
+
+/// What is left of `limit` now: `limit - ceil(estimate)`; 0 once used up, on overflow or with a
+/// zero-length window.
+pub fn remaining(limit: u64, spec: WindowSpec, c: SlidingCounts) -> u64 {
+    if spec.length_ms == 0 {
+        return 0;
+    }
+    match estimate_scaled(spec, c) {
+        Some(scaled) => {
+            let used = scaled.div_ceil(u128::from(spec.length_ms));
+            limit.saturating_sub(u64::try_from(used).unwrap_or(u64::MAX))
+        }
+        None => 0,
     }
 }
 

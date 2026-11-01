@@ -8,6 +8,8 @@ pub mod clock;
 pub mod config;
 pub mod credentials;
 pub mod jobs;
+pub mod limits;
 pub mod ops;
 pub mod secrets;
+pub mod tenancy;
 pub mod tokenizer;

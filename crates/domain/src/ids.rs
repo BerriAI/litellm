@@ -142,6 +142,7 @@ define_ulid_id!(
     InstanceId,
     EndUserId,
     MembershipId,
+    GrantId,
 );
 
 /// External end-user identifier supplied by the caller (spec §6.1).

@@ -16,6 +16,17 @@ pub enum Role {
     BillingAdmin,
 }
 
+persisted_names!(Role, name, {
+    PlatformAdmin => "platform_admin",
+    PlatformViewer => "platform_viewer",
+    OrgAdmin => "org_admin",
+    TeamAdmin => "team_admin",
+    ProjectAdmin => "project_admin",
+    Member => "member",
+    Viewer => "viewer",
+    BillingAdmin => "billing_admin",
+});
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RoleScope {
     Platform,
@@ -178,29 +189,20 @@ fn key_gate(
 }
 
 fn grant_allows(grant: &RoleGrant, me: Option<UserId>, action: &Action, target: &Target) -> bool {
+    grant_reaches(grant, target) && role_allows(grant.role, me, action, target)
+}
+
+/// A well-formed grant (the role's own scope kind) whose scope contains `target`.
+fn grant_reaches(grant: &RoleGrant, target: &Target) -> bool {
     match (grant.role, grant.scope) {
-        (Role::PlatformAdmin, RoleScope::Platform) => {
-            !matches!(action, Action::Inference | Action::Mcp)
+        (Role::PlatformAdmin | Role::PlatformViewer | Role::BillingAdmin, RoleScope::Platform) => {
+            true
         }
-        (Role::PlatformViewer, RoleScope::Platform) => matches!(action, Action::Read(_)),
-        (Role::BillingAdmin, RoleScope::Platform) => matches!(
-            action,
-            Action::ResolveBilling
-                | Action::Read(AdminResource::BillingOperations | AdminResource::Spend)
-        ),
-        (Role::OrgAdmin, RoleScope::Org(o)) => target.org == Some(o) && org_admin_allows(action),
-        (Role::TeamAdmin, RoleScope::Team(t)) => {
-            target.team == Some(t) && team_admin_allows(action)
-        }
-        (Role::ProjectAdmin, RoleScope::Project(p)) => {
-            target.project == Some(p) && project_admin_allows(action)
-        }
-        (Role::Member, RoleScope::Team(t)) => {
+        (Role::OrgAdmin, RoleScope::Org(o)) => target.org == Some(o),
+        (Role::TeamAdmin | Role::Member | Role::Viewer, RoleScope::Team(t)) => {
             target.team == Some(t)
-                && matches!((me, target.owner_user), (Some(a), Some(b)) if a == b)
-                && member_allows(action)
         }
-        (Role::Viewer, RoleScope::Team(t)) => target.team == Some(t) && viewer_allows(action),
+        (Role::ProjectAdmin, RoleScope::Project(p)) => target.project == Some(p),
         (
             Role::PlatformAdmin
             | Role::PlatformViewer
@@ -212,6 +214,25 @@ fn grant_allows(grant: &RoleGrant, me: Option<UserId>, action: &Action, target: 
             | Role::Viewer,
             RoleScope::Platform | RoleScope::Org(_) | RoleScope::Team(_) | RoleScope::Project(_),
         ) => false,
+    }
+}
+
+fn role_allows(role: Role, me: Option<UserId>, action: &Action, target: &Target) -> bool {
+    match role {
+        Role::PlatformAdmin => !matches!(action, Action::Inference | Action::Mcp),
+        Role::PlatformViewer => matches!(action, Action::Read(_)),
+        Role::BillingAdmin => matches!(
+            action,
+            Action::ResolveBilling
+                | Action::Read(AdminResource::BillingOperations | AdminResource::Spend)
+        ),
+        Role::OrgAdmin => org_admin_allows(action),
+        Role::TeamAdmin => team_admin_allows(action),
+        Role::ProjectAdmin => project_admin_allows(action),
+        Role::Member => {
+            matches!((me, target.owner_user), (Some(a), Some(b)) if a == b) && member_allows(action)
+        }
+        Role::Viewer => viewer_allows(action),
     }
 }
 
@@ -320,5 +341,84 @@ fn viewer_allows(action: &Action) -> bool {
         | Action::ClaimKey
         | Action::ResolveBilling
         | Action::ReadRequestLogBody => false,
+    }
+}
+
+/// Position in `PlatformAdmin > OrgAdmin > TeamAdmin > ProjectAdmin > Member > Viewer`
+/// (0 is highest); the platform-only roles sit outside the hierarchy.
+fn hierarchy_rank(role: Role) -> Option<u8> {
+    match role {
+        Role::PlatformAdmin => Some(0),
+        Role::OrgAdmin => Some(1),
+        Role::TeamAdmin => Some(2),
+        Role::ProjectAdmin => Some(3),
+        Role::Member => Some(4),
+        Role::Viewer => Some(5),
+        Role::PlatformViewer | Role::BillingAdmin => None,
+    }
+}
+
+/// Whether `role` can be held at the scope kind `target` denotes (its deepest set level).
+fn role_fits_target(role: Role, target: &Target) -> bool {
+    match (target.project, target.team, target.org) {
+        (Some(_), _, _) => matches!(role, Role::ProjectAdmin),
+        (None, Some(_), _) => matches!(role, Role::TeamAdmin | Role::Member | Role::Viewer),
+        (None, None, Some(_)) => matches!(role, Role::OrgAdmin),
+        (None, None, None) => matches!(
+            role,
+            Role::PlatformAdmin | Role::PlatformViewer | Role::BillingAdmin
+        ),
+    }
+}
+
+/// Role ceiling (§6.1): `granted` may be granted or changed at `at` only if it fits the scope
+/// kind of `at` and no actor grant reaching `at` is lower. `at` is the DB-loaded `Target`
+/// (same as for `authorize`); reach is exact-id matching on it, so the caller never asserts
+/// ancestry. `PlatformViewer` and `BillingAdmin` sit outside the hierarchy and can be granted
+/// only by `PlatformAdmin`.
+pub fn role_ceiling_allows(actor: &[RoleGrant], granted: Role, at: &Target) -> bool {
+    if !role_fits_target(granted, at) {
+        return false;
+    }
+    let mut reaching = actor.iter().filter(|held| grant_reaches(held, at));
+    match hierarchy_rank(granted) {
+        None => reaching.any(|held| held.role == Role::PlatformAdmin),
+        Some(granted_rank) => {
+            reaching.any(|held| hierarchy_rank(held.role).is_some_and(|rank| rank <= granted_rank))
+        }
+    }
+}
+
+/// Role ceiling for touching another user's access (§6.1, roadmap P10 carry (2)): `actor` may
+/// change `member`'s access at `at` only if every role the member holds that reaches `at` —
+/// a platform role always does — is itself within the actor's ceiling at that role's own
+/// level. So an OrgAdmin cannot change a platform admin's memberships, and a TeamAdmin cannot
+/// change those of the org's admin. `member` comes from DB rows, like `at`.
+pub fn may_manage_member(actor: &[RoleGrant], member: &[RoleGrant], at: &Target) -> bool {
+    member
+        .iter()
+        .filter(|held| grant_reaches(held, at))
+        .all(|held| role_ceiling_allows(actor, held.role, &level_of(held.scope, at)))
+}
+
+/// The part of `at` down to the level of `scope` (a scope that reaches `at`).
+fn level_of(scope: RoleScope, at: &Target) -> Target {
+    match scope {
+        RoleScope::Platform => Target::default(),
+        RoleScope::Org(_) => Target {
+            org: at.org,
+            ..Target::default()
+        },
+        RoleScope::Team(_) => Target {
+            org: at.org,
+            team: at.team,
+            ..Target::default()
+        },
+        RoleScope::Project(_) => Target {
+            org: at.org,
+            team: at.team,
+            project: at.project,
+            ..Target::default()
+        },
     }
 }

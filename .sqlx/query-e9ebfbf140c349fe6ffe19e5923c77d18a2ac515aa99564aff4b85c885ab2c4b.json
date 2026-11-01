@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT g.id, mg.id AS model_group_id, g.org_id, g.team_id, g.project_id,\n                  COALESCE(g.org_id, t.org_id, p.org_id) AS \"grantee_org!\"\n           FROM grants g\n           JOIN model_groups mg ON mg.id = g.model_group_id AND mg.deleted_at IS NULL\n           LEFT JOIN teams t ON t.id = g.team_id\n           LEFT JOIN projects p ON p.id = g.project_id\n           WHERE COALESCE(g.org_id, t.org_id, p.org_id) = ANY($1)\n             AND t.deleted_at IS NULL AND p.deleted_at IS NULL\n           ORDER BY g.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "model_group_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "project_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 5,
+        "name": "grantee_org!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "e9ebfbf140c349fe6ffe19e5923c77d18a2ac515aa99564aff4b85c885ab2c4b"
+}
