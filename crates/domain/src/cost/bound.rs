@@ -6,10 +6,9 @@ use std::collections::BTreeMap;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::cost::apply::{CostError, PricingContext, apply_peak, metered};
-use crate::cost::meter::CacheReadMode;
+use crate::cost::apply::{CostError, PricingContext, apply_peak};
 use crate::cost::meter::{Feature, InputUnit, Meter, OutputUnit, TokenKind};
-use crate::cost::price::{Adjustments, Prices};
+use crate::cost::price::{Adjustments, Prices, WebSearchUnit};
 use crate::cost::version::PriceVersion;
 use crate::money::{Money, MoneyError, Quantity};
 use crate::usage::normalize::UsageError;
@@ -73,6 +72,8 @@ pub struct BoundInputs {
     pub audio_output: bool,
     /// The request allows image output tokens (they share `output_cap`).
     pub image_output: bool,
+    /// The most calls the request allows per declared server tool (web search, maps grounding).
+    pub server_tool_max_calls: Option<u64>,
 }
 
 /// A bounded dimension: the token groups and one per `ServiceUnit` kind, plus `requests`.
@@ -107,6 +108,7 @@ pub enum BoundUnit {
     StorageGbDays,
     CodeInterpreterSessions,
     FileSearchCalls,
+    ServerToolCalls,
     TrainingTokens,
     GuardrailUnits,
     TextMessages,
@@ -154,6 +156,7 @@ impl BoundUnit {
             BoundUnit::StorageGbDays => "storage_gb_days",
             BoundUnit::CodeInterpreterSessions => "code_interpreter_sessions",
             BoundUnit::FileSearchCalls => "file_search_calls",
+            BoundUnit::ServerToolCalls => "server_tool_calls",
             BoundUnit::TrainingTokens => "training_tokens",
             BoundUnit::GuardrailUnits => "guardrail_units",
             BoundUnit::TextMessages => "text_messages",
@@ -243,6 +246,7 @@ pub fn unit_upper_bound(unit: BoundUnit, inp: &BoundInputs) -> Result<Quantity, 
         BoundUnit::CodeInterpreterSessions | BoundUnit::SandboxSessions => count(1),
         BoundUnit::Requests => count(REQUESTS_PER_CALL),
         BoundUnit::FileSearchCalls => count(unit.need(inp.file_search_max_calls)?),
+        BoundUnit::ServerToolCalls => count(unit.need(inp.server_tool_max_calls)?),
         BoundUnit::TrainingTokens => count(unit.need(inp.training_tokens_times_epochs)?),
         BoundUnit::GuardrailUnits => {
             let chars = unit.need(inp.guardrail_chars)?;
@@ -283,6 +287,21 @@ fn modal_output_tokens(
         output_tokens(unit, inp)
     } else {
         Ok(0)
+    }
+}
+
+/// The calls to record per declared server tool (D24-b). A row that bills a server tool once per
+/// prompt costs 1 call per tool whatever the request does; a per-query row costs the request's
+/// maximum, and without one the call is unboundable. The caller puts the count into
+/// `server_tool_calls` for each declared tool. `file_search` is a service unit with its own
+/// `FileSearchCalls` rule.
+pub fn server_tool_calls_bound(
+    prices: &Prices,
+    inp: &BoundInputs,
+) -> Result<Quantity, Unboundable> {
+    match prices.billing().web_search {
+        WebSearchUnit::PerPrompt => Ok(Quantity::from_u64(1)),
+        WebSearchUnit::PerQuery => unit_upper_bound(BoundUnit::ServerToolCalls, inp),
     }
 }
 
@@ -347,18 +366,40 @@ const INPUT_GROUP: [Setter; 4] = [
     |usage, n| usage.cache_write_12h = n,
 ];
 
-/// Fills `usage` with the bound of the token groups that share one upstream cap (D24-a): each
-/// group's whole cap goes to the member with the highest rate, which is the most the group can
-/// cost. Input is `input_tokens` over uncached and cache-write tokens (a cache read only lowers
-/// the cost, so it is bound as 0); output is `output_cap x n` over text, reasoning and, when the
-/// request allows the modality, audio and image tokens. A group whose members all lack a price
-/// is unboundable, as is any unit without a rule (see `unit_upper_bound`).
-pub fn token_bound_usage(prices: &Prices, inp: &BoundInputs) -> Result<Usage, Unboundable> {
-    let mut usage = Usage::estimated();
+/// Fills a usage with the bound of the token groups that share one upstream cap (D24-a). Each
+/// group's whole cap goes to the member whose assignment prices highest: every candidate is
+/// priced with `price_upper_bound` (the same non-off-peak lookup as the final pricing, at the
+/// call's tier and at the prompt band the input total selects), ties go to the first member, and
+/// an allowed member without a price makes the group unboundable. Input is `input_tokens` over
+/// uncached and cache-write tokens (a cache read only lowers the cost, so it is bound as 0);
+/// output is `output_cap x n` over text, reasoning and, when the request allows the modality,
+/// audio and image tokens. `call` supplies the call's `service_tier` and `region_class`; its
+/// token fields are ignored.
+///
+/// This covers only those token fields and `requests`. The caller must also bound every other
+/// modality the request carries (`AudioIn`, `ImageIn`, `VideoIn`, ...) with `unit_upper_bound`
+/// and add the quantities to the usage, or they are silently left out of the bound.
+pub fn token_bound_usage(
+    prices: &Prices,
+    adjustments: &Adjustments,
+    inp: &BoundInputs,
+    call: &Usage,
+    ctx: &PricingContext,
+) -> Result<Usage, Unboundable> {
+    let mut usage = Usage {
+        service_tier: call.service_tier,
+        region_class: call.region_class,
+        ..Usage::estimated()
+    };
     usage.requests = REQUESTS_PER_CALL;
     let input = BoundUnit::InputUncached.need(inp.input_tokens)?;
-    assign_group(
+    let pricing = GroupPricing {
         prices,
+        adjustments,
+        ctx,
+    };
+    assign_group(
+        &pricing,
         BoundUnit::InputUncached,
         input,
         &INPUT_GROUP.map(|set| (set, true)),
@@ -372,7 +413,7 @@ pub fn token_bound_usage(prices: &Prices, inp: &BoundInputs) -> Result<Usage, Un
         (|usage, n| usage.image_out = n, inp.image_output),
     ];
     assign_group(
-        prices,
+        &pricing,
         BoundUnit::OutputText,
         output,
         &output_group,
@@ -381,8 +422,14 @@ pub fn token_bound_usage(prices: &Prices, inp: &BoundInputs) -> Result<Usage, Un
     Ok(usage)
 }
 
+struct GroupPricing<'a> {
+    prices: &'a Prices,
+    adjustments: &'a Adjustments,
+    ctx: &'a PricingContext,
+}
+
 fn assign_group(
-    prices: &Prices,
+    pricing: &GroupPricing<'_>,
     group: BoundUnit,
     quantity: u64,
     members: &[(Setter, bool)],
@@ -391,24 +438,16 @@ fn assign_group(
     if quantity == 0 {
         return Ok(());
     }
-    let dearest = members
-        .iter()
-        .filter(|(_, allowed)| *allowed)
-        .filter_map(|(set, _)| {
-            let mut probe = Usage::default();
-            set(&mut probe, 1);
-            let (meter, _, _) = metered(&probe, CacheReadMode::Implicit)
-                .into_iter()
-                .next()?;
-            prices.max_rate(&meter).map(|rate| (rate, *set))
-        })
-        .reduce(|best, candidate| {
-            if candidate.0 > best.0 {
-                candidate
-            } else {
-                best
-            }
-        });
+    let mut dearest: Option<(Money, Setter)> = None;
+    for (set, _) in members.iter().filter(|(_, allowed)| *allowed) {
+        let mut candidate = usage.clone();
+        set(&mut candidate, quantity);
+        let bound =
+            price_upper_bound(pricing.prices, pricing.adjustments, &candidate, pricing.ctx)?;
+        if dearest.is_none_or(|(best, _)| bound.amount > best) {
+            dearest = Some((bound.amount, *set));
+        }
+    }
     let (_, set) = dearest.ok_or_else(|| group.fail("price_missing"))?;
     set(usage, quantity);
     Ok(())
