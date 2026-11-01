@@ -1,0 +1,70 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, name, limit_policy, version, allowed_models, end_user_auto_create, end_user_cap, end_user_default_policy, is_system FROM organizations WHERE deleted_at IS NULL AND id = ANY($1) ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "limit_policy",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 3,
+        "name": "version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "allowed_models",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 5,
+        "name": "end_user_auto_create",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 6,
+        "name": "end_user_cap",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 7,
+        "name": "end_user_default_policy",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 8,
+        "name": "is_system",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "2037ca1327d332b1124f5c76fcfc74b220a02040178024173822c1af2b50ac69"
+}

@@ -26,12 +26,14 @@ macro_rules! persisted_names {
     };
 }
 
+pub mod admission;
 pub mod authz;
 pub mod billing;
 pub mod cost;
 pub mod credential;
 pub mod error;
 pub mod ids;
+pub mod keys;
 pub mod limits;
 pub mod money;
 pub mod net;

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deployments SET rpm = 600, tpm = 90000, ptu_count = 2, cost_per_ptu_per_hour = 1.25 WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "55abe668d8bd39e60cad3c53a343c842c4a166dd3310f971fdbadbd44717b43d"
+}

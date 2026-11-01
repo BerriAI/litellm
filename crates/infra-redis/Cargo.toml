@@ -11,6 +11,9 @@ workspace = true
 
 [dependencies]
 litellm-util.workspace = true
+litellm-domain.workspace = true
+litellm-ports.workspace = true
+futures-util.workspace = true
 redis.workspace = true
 tokio.workspace = true
 jiff.workspace = true

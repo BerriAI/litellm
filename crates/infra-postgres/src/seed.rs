@@ -51,10 +51,14 @@ async fn insert_model_group(
     conn: &mut PgConnection,
     row: &ModelGroupRow,
 ) -> Result<(), SeedRepoError> {
+    let admission = serde_json::to_value(&row.admission).map_err(db)?;
     sqlx::query!(
-        "INSERT INTO model_groups (id, owner_org, name) VALUES ($1, NULL, $2)",
+        "INSERT INTO model_groups (id, owner_org, name, aliases, admission) \
+         VALUES ($1, NULL, $2, $3, $4)",
         to_uuid(row.id.ulid()),
-        row.name
+        row.name,
+        &row.aliases,
+        admission
     )
     .execute(conn)
     .await
@@ -80,15 +84,23 @@ async fn insert_deployment(
     row: &DeploymentRow,
 ) -> Result<(), SeedRepoError> {
     let admin_state = if row.enabled { "enabled" } else { "disabled" };
+    let rpm = row.rpm.map(i64::try_from).transpose().map_err(db)?;
+    let tpm = row.tpm.map(i64::try_from).transpose().map_err(db)?;
+    let ptu_count = row.ptu_count.map(i32::try_from).transpose().map_err(db)?;
     sqlx::query!(
         "INSERT INTO deployments (id, model_group_id, owner_org, provider, endpoint, \
-         credential_id, admin_state) VALUES ($1, $2, NULL, $3, $4, $5, $6)",
+         credential_id, admin_state, rpm, tpm, ptu_count, cost_per_ptu_per_hour) \
+         VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8, $9, $10)",
         to_uuid(row.id.ulid()),
         to_uuid(row.model_group_id.ulid()),
         row.provider,
         row.endpoint,
         row.credential_id.map(|c| to_uuid(c.ulid())),
-        admin_state
+        admin_state,
+        rpm,
+        tpm,
+        ptu_count,
+        row.cost_per_ptu_per_hour
     )
     .execute(conn)
     .await

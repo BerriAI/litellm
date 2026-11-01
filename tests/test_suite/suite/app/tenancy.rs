@@ -1,0 +1,628 @@
+//! Tenancy use cases (plan Task 14; roadmap P10 carry (1)(2); D5, D17, D30).
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use litellm_app::UlidGen;
+use litellm_app::admin::tenancy::Tenancy;
+use litellm_domain::admission::models::{ModelCandidate, resolve_model_group};
+use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
+use litellm_domain::ids::{ModelGroupId, OrgId, TeamId, UserId};
+use litellm_domain::limits::{Budget, BudgetPeriod, LimitPolicy};
+use litellm_domain::money::Money;
+use litellm_infra_postgres::ids::{from_uuid, to_uuid};
+use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
+use litellm_infra_postgres::snapshot::PgSnapshotSource;
+use litellm_infra_postgres::tenancy::PgTenancyRepo;
+use litellm_ports::config::{Grantee, SnapshotSource};
+use litellm_ports::tenancy::{
+    Actor, LimitTarget, NewGrant, NewMembership, NewOrg, NewProject, NewServiceAccount, NewTag,
+    NewTeam, NewUser, TenancyError,
+};
+use litellm_test_suite::pg::{TestDb, test_pool_sizes};
+use litellm_util::secret::SecretValue;
+use rust_decimal::Decimal;
+use sqlx::PgPool;
+use ulid::Ulid;
+
+use crate::support::bounded;
+
+struct Harness {
+    db: TestDb,
+    pool: PgPool,
+    pools: PgPools,
+    tenancy: Tenancy<PgTenancyRepo, UlidGen>,
+    /// A platform admin (inserted directly: bootstrap is Task 19).
+    root: Actor,
+}
+
+fn session(user: UserId, grants: Vec<RoleGrant>) -> Actor {
+    Actor {
+        subject: Subject {
+            caller: Caller::Session { user },
+            grants,
+        },
+        audit_id: user.to_string(),
+    }
+}
+
+fn at(role: Role, scope: RoleScope) -> Vec<RoleGrant> {
+    vec![RoleGrant { role, scope }]
+}
+
+async fn harness(case: &str) -> Harness {
+    let db = TestDb::fresh(case).unwrap();
+    let pool = db.pool().await.unwrap();
+    let cfg = PoolsConfig {
+        url: SecretValue::new(db.url()),
+        read_replica_url: None,
+        sizes: test_pool_sizes(),
+        acquire_timeout: Duration::from_secs(5),
+        analytics_statement_timeout: Duration::from_secs(30),
+        application_name: "litellm-test-tenancy".to_owned(),
+        close_timeout: Duration::from_secs(30),
+    };
+    let pools = PgPools::connect(&cfg).await.unwrap();
+    let root_user = UserId::new(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO users (id, email, platform_role) VALUES ($1, 'root@example.test', 'platform_admin')",
+        to_uuid(root_user.ulid())
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let tenancy = Tenancy::new(PgTenancyRepo::new(&pools), UlidGen);
+    Harness {
+        db,
+        pool,
+        pools,
+        tenancy,
+        root: session(root_user, at(Role::PlatformAdmin, RoleScope::Platform)),
+    }
+}
+
+impl Harness {
+    async fn org(&self, name: &str) -> OrgId {
+        let o = NewOrg {
+            name: name.to_owned(),
+        };
+        self.tenancy.create_org(&self.root, o).await.unwrap()
+    }
+
+    async fn team(&self, org: OrgId, name: &str) -> TeamId {
+        let t = NewTeam {
+            org,
+            name: name.to_owned(),
+        };
+        self.tenancy.create_team(&self.root, t).await.unwrap()
+    }
+
+    async fn user(&self, email: &str, platform_role: Option<Role>) -> UserId {
+        let u = NewUser {
+            email: email.to_owned(),
+            platform_role,
+        };
+        self.tenancy.create_user(&self.root, u).await.unwrap()
+    }
+
+    /// Makes `user` a `role` member at the team (or the organization when `team` is `None`)
+    /// and returns the matching actor.
+    async fn member(&self, user: UserId, org: OrgId, team: Option<TeamId>, role: Role) -> Actor {
+        let m = NewMembership {
+            user,
+            org,
+            team,
+            project: None,
+            role,
+        };
+        self.tenancy.add_membership(&self.root, m).await.unwrap();
+        let scope = team.map_or(RoleScope::Org(org), RoleScope::Team);
+        session(user, at(role, scope))
+    }
+
+    async fn revision(&self, org: OrgId) -> i64 {
+        sqlx::query_scalar!(
+            "SELECT revision FROM config_revision WHERE org_id = $1",
+            to_uuid(org.ulid())
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn audit_rows(&self) -> i64 {
+        sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM audit_log"#)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn resolve(&self, org: OrgId, requested: &str) -> Option<ModelGroupId> {
+        let listen = format!("litellm-test-tenancy-listen-{}", Ulid::new());
+        let source = PgSnapshotSource::new(&self.pools, SecretValue::new(self.db.url()), listen);
+        let data = source.load_full().await.unwrap();
+        let cfg = &data.orgs[&org];
+        let candidates: Vec<ModelCandidate> = data
+            .global
+            .model_groups
+            .iter()
+            .chain(&cfg.model_groups)
+            .map(|g| ModelCandidate {
+                id: g.id,
+                owner_org: g.owner_org,
+                name: g.name.clone(),
+                aliases: g.aliases.clone(),
+                granted: cfg
+                    .grants
+                    .iter()
+                    .any(|r| r.model_group_id == g.id && r.grantee == Grantee::Org(org)),
+            })
+            .collect();
+        resolve_model_group(requested, &BTreeMap::new(), org, &candidates)
+    }
+
+    async fn insert_group(&self, owner: Option<OrgId>, name: &str) -> ModelGroupId {
+        let id = ModelGroupId::new(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO model_groups (id, owner_org, name) VALUES ($1, $2, $3)",
+            to_uuid(id.ulid()),
+            owner.map(|o| to_uuid(o.ulid())),
+            name
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        id
+    }
+}
+
+fn hard(limit: &str, soft: Option<&str>) -> LimitPolicy {
+    let money = |s: &str| Money::new(Decimal::from_str_exact(s).unwrap());
+    LimitPolicy {
+        budget: Some(Budget {
+            hard_limit: Some(money(limit)),
+            soft_limit: soft.map(money),
+            period: BudgetPeriod::Month,
+        }),
+        ..LimitPolicy::default()
+    }
+}
+
+#[tokio::test]
+async fn create_org_bumps_revision_and_creates_system_team() {
+    bounded(async {
+        let h = harness("tenancy_create_org").await;
+        let org = h.org("acme").await;
+        assert_eq!(h.revision(org).await, 1);
+
+        let teams = sqlx::query!(
+            "SELECT id, name, is_system FROM teams WHERE org_id = $1",
+            to_uuid(org.ulid())
+        )
+        .fetch_all(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(teams.len(), 1);
+        assert_eq!((teams[0].name.as_str(), teams[0].is_system), ("org-system", true));
+
+        let audit = sqlx::query!(
+            "SELECT id, actor_kind, actor_id, action, target_id FROM audit_log WHERE org_id = $1",
+            to_uuid(org.ulid())
+        )
+        .fetch_all(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].action, "organization.create");
+        assert_eq!(audit[0].actor_kind, "user");
+        assert_eq!(audit[0].actor_id, h.root.audit_id);
+        assert_eq!(audit[0].target_id, org.to_string());
+        let events = sqlx::query!(
+            "SELECT event_id, metadata FROM event_outbox WHERE kind = 'admin_audit' AND org_id = $1",
+            to_uuid(org.ulid())
+        )
+        .fetch_all(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_id, audit[0].id);
+        assert_eq!(events[0].metadata["action"], "organization.create");
+
+        // The system team takes no members (D30).
+        let user = h.user("someone@example.test", None).await;
+        let system_team = TeamId::new(from_uuid(teams[0].id));
+        let m = NewMembership {
+            user,
+            org,
+            team: Some(system_team),
+            project: None,
+            role: Role::Member,
+        };
+        assert!(matches!(
+            h.tenancy.add_membership(&h.root, m).await,
+            Err(TenancyError::Validation(_))
+        ));
+        assert_eq!(h.revision(org).await, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn target_comes_from_db_rows_not_input() {
+    bounded(async {
+        let h = harness("tenancy_db_target").await;
+        let org_a = h.org("a").await;
+        let org_b = h.org("b").await;
+        let team_a = h.team(org_a, "a-team").await;
+        let team_b = h.team(org_b, "b-team").await;
+        let admin = h.user("admin-a@example.test", None).await;
+        let admin_a = h.member(admin, org_a, None, Role::OrgAdmin).await;
+        let revision_b = h.revision(org_b).await;
+
+        let foreign = NewProject {
+            team: team_b,
+            name: "sneaky".to_owned(),
+        };
+        assert_eq!(
+            h.tenancy.create_project(&admin_a, foreign).await,
+            Err(TenancyError::Forbidden)
+        );
+        let projects_b = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM projects WHERE org_id = $1"#,
+            to_uuid(org_b.ulid())
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(projects_b, 0);
+        assert_eq!(h.revision(org_b).await, revision_b);
+
+        // Claiming org A for a team of org B does not help: the team row says org B.
+        let forged = NewMembership {
+            user: admin,
+            org: org_a,
+            team: Some(team_b),
+            project: None,
+            role: Role::Member,
+        };
+        assert!(matches!(
+            h.tenancy.add_membership(&admin_a, forged).await,
+            Err(TenancyError::Validation(_))
+        ));
+
+        let own = NewProject {
+            team: team_a,
+            name: "fine".to_owned(),
+        };
+        h.tenancy.create_project(&admin_a, own).await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn team_admin_cannot_grant_org_admin() {
+    bounded(async {
+        let h = harness("tenancy_team_admin_ceiling").await;
+        let org = h.org("acme").await;
+        let team = h.team(org, "core").await;
+        let lead = h.user("lead@example.test", None).await;
+        let team_admin = h.member(lead, org, Some(team), Role::TeamAdmin).await;
+        let dev = h.user("dev@example.test", None).await;
+        let as_role = |role| NewMembership {
+            user: dev,
+            org,
+            team: Some(team),
+            project: None,
+            role,
+        };
+        assert_eq!(
+            h.tenancy
+                .add_membership(&team_admin, as_role(Role::OrgAdmin))
+                .await,
+            Err(TenancyError::RoleAboveActor)
+        );
+        let at_org = NewMembership {
+            team: None,
+            ..as_role(Role::OrgAdmin)
+        };
+        assert_eq!(
+            h.tenancy.add_membership(&team_admin, at_org).await,
+            Err(TenancyError::Forbidden)
+        );
+        let before = h.revision(org).await;
+        h.tenancy
+            .add_membership(&team_admin, as_role(Role::Member))
+            .await
+            .unwrap();
+        assert_eq!(h.revision(org).await, before + 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn org_admin_cannot_touch_platform_admin() {
+    bounded(async {
+        let h = harness("tenancy_touch_platform_admin").await;
+        let org = h.org("acme").await;
+        let team = h.team(org, "core").await;
+        let boss = h.user("boss@example.test", None).await;
+        let org_admin = h.member(boss, org, None, Role::OrgAdmin).await;
+        let platform = h.user("ops@example.test", Some(Role::PlatformAdmin)).await;
+        let into_team = |user| NewMembership {
+            user,
+            org,
+            team: Some(team),
+            project: None,
+            role: Role::Member,
+        };
+        assert_eq!(
+            h.tenancy
+                .add_membership(&org_admin, into_team(platform))
+                .await,
+            Err(TenancyError::RoleAboveActor)
+        );
+        let held = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM memberships WHERE user_id = $1"#,
+            to_uuid(platform.ulid())
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(held, 0);
+
+        // Nor may it create users with a platform role.
+        let elevated = NewUser {
+            email: "new-ops@example.test".to_owned(),
+            platform_role: Some(Role::PlatformAdmin),
+        };
+        assert_eq!(
+            h.tenancy.create_user(&org_admin, elevated).await,
+            Err(TenancyError::Forbidden)
+        );
+
+        let plain = h.user("plain@example.test", None).await;
+        h.tenancy
+            .add_membership(&org_admin, into_team(plain))
+            .await
+            .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn service_account_role_not_above_creator() {
+    bounded(async {
+        let h = harness("tenancy_sa_ceiling").await;
+        let org = h.org("acme").await;
+        let team = h.team(org, "core").await;
+        let dev = h.user("dev@example.test", None).await;
+        let member = h.member(dev, org, Some(team), Role::Member).await;
+        let sa = |role| NewServiceAccount {
+            team,
+            name: "ci-bot".to_owned(),
+            role,
+        };
+        assert_eq!(
+            h.tenancy
+                .create_service_account(&member, sa(Role::TeamAdmin))
+                .await,
+            Err(TenancyError::RoleAboveActor)
+        );
+        let id = h
+            .tenancy
+            .create_service_account(&member, sa(Role::Member))
+            .await
+            .unwrap();
+        let row = sqlx::query!(
+            "SELECT role, created_by_user_id, org_id FROM service_accounts WHERE id = $1",
+            to_uuid(id.ulid())
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(row.role, "member");
+        assert_eq!(row.created_by_user_id, to_uuid(dev.ulid()));
+        assert_eq!(row.org_id, to_uuid(org.ulid()));
+    })
+    .await;
+}
+
+/// The account-copy refresh of D5 (`refresh_limit_copies`, Task 8 on track B) is wired in
+/// when track B merges; this test covers the versioned write.
+#[tokio::test]
+async fn set_limit_policy_is_versioned_and_refreshes_accounts() {
+    bounded(async {
+        let h = harness("tenancy_limit_policy").await;
+        let org = h.org("acme").await;
+        let team = h.team(org, "core").await;
+        let before = h.revision(org).await;
+        let policy = hard("0.50", None);
+        assert_eq!(
+            h.tenancy
+                .set_limit_policy(&h.root, LimitTarget::Team(team), Some(policy.clone()), 1)
+                .await,
+            Ok(2)
+        );
+        let row = sqlx::query!(
+            "SELECT limit_policy, version FROM teams WHERE id = $1",
+            to_uuid(team.ulid())
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(row.version, 2);
+        let stored: LimitPolicy = serde_json::from_value(row.limit_policy.unwrap()).unwrap();
+        assert_eq!(stored, policy);
+        assert_eq!(h.revision(org).await, before + 1);
+
+        assert!(matches!(
+            h.tenancy
+                .set_limit_policy(&h.root, LimitTarget::Team(team), None, 1)
+                .await,
+            Err(TenancyError::Conflict(_))
+        ));
+        assert_eq!(
+            h.tenancy
+                .set_limit_policy(
+                    &h.root,
+                    LimitTarget::Team(TeamId::new(Ulid::new())),
+                    None,
+                    1
+                )
+                .await,
+            Err(TenancyError::NotFound)
+        );
+        assert_eq!(h.revision(org).await, before + 1);
+
+        // An organization's own policy is platform-managed.
+        let boss = h.user("boss@example.test", None).await;
+        let org_admin = h.member(boss, org, None, Role::OrgAdmin).await;
+        assert_eq!(
+            h.tenancy
+                .set_limit_policy(&org_admin, LimitTarget::Org(org), None, 1)
+                .await,
+            Err(TenancyError::Forbidden)
+        );
+        assert_eq!(
+            h.tenancy
+                .set_limit_policy(&org_admin, LimitTarget::Team(team), None, 2)
+                .await,
+            Ok(3)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn invalid_policy_is_rejected() {
+    bounded(async {
+        let h = harness("tenancy_invalid_policy").await;
+        let org = h.org("acme").await;
+        let team = h.team(org, "core").await;
+        let audits = h.audit_rows().await;
+        let revision = h.revision(org).await;
+        assert!(matches!(
+            h.tenancy
+                .set_limit_policy(
+                    &h.root,
+                    LimitTarget::Team(team),
+                    Some(hard("1.00", Some("2.00"))),
+                    1
+                )
+                .await,
+            Err(TenancyError::Validation(_))
+        ));
+        let row = sqlx::query!(
+            "SELECT limit_policy, version FROM teams WHERE id = $1",
+            to_uuid(team.ulid())
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!((row.limit_policy, row.version), (None, 1));
+        assert_eq!(h.audit_rows().await, audits);
+        assert_eq!(h.revision(org).await, revision);
+
+        let tag = NewTag {
+            org,
+            name: "prod".to_owned(),
+            policy: Some(hard("1.00", Some("2.00"))),
+        };
+        assert!(matches!(
+            h.tenancy.create_tag(&h.root, tag).await,
+            Err(TenancyError::Validation(_))
+        ));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn grant_makes_global_group_resolvable() {
+    bounded(async {
+        let h = harness("tenancy_grant_global").await;
+        let org = h.org("acme").await;
+        let other = h.org("other").await;
+        let group = h.insert_group(None, "gpt-x").await;
+        assert_eq!(h.resolve(org, "gpt-x").await, None);
+
+        let before = h.revision(org).await;
+        let grant = NewGrant {
+            model_group: group,
+            grantee: Grantee::Org(org),
+        };
+        let id = h.tenancy.grant(&h.root, grant).await.unwrap();
+        assert_eq!(h.revision(org).await, before + 1);
+        assert_eq!(h.resolve(org, "gpt-x").await, Some(group));
+
+        h.tenancy.revoke_grant(&h.root, id).await.unwrap();
+        assert_eq!(h.revision(org).await, before + 2);
+        assert_eq!(h.resolve(org, "gpt-x").await, None);
+
+        // An org admin cannot grant itself a global group, and another org's private group is
+        // never grantable (Task 13 M3); its own private group can go to its own team.
+        let boss = h.user("boss@example.test", None).await;
+        let org_admin = h.member(boss, org, None, Role::OrgAdmin).await;
+        assert_eq!(
+            h.tenancy.grant(&org_admin, grant).await,
+            Err(TenancyError::Forbidden)
+        );
+        let foreign = h.insert_group(Some(other), "theirs").await;
+        let foreign_grant = NewGrant {
+            model_group: foreign,
+            grantee: Grantee::Org(org),
+        };
+        assert_eq!(
+            h.tenancy.grant(&h.root, foreign_grant).await,
+            Err(TenancyError::Forbidden)
+        );
+        let own = h.insert_group(Some(org), "ours").await;
+        let team = h.team(org, "core").await;
+        let own_grant = NewGrant {
+            model_group: own,
+            grantee: Grantee::Team(team),
+        };
+        h.tenancy.grant(&org_admin, own_grant).await.unwrap();
+        let grants = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM grants WHERE model_group_id = $1"#,
+            to_uuid(foreign.ulid())
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(grants, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tag_names_unique_per_org() {
+    bounded(async {
+        let h = harness("tenancy_tag_names").await;
+        let org_a = h.org("a").await;
+        let org_b = h.org("b").await;
+        let tag = |org, name: &str| NewTag {
+            org,
+            name: name.to_owned(),
+            policy: None,
+        };
+        h.tenancy
+            .create_tag(&h.root, tag(org_a, "prod"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            h.tenancy.create_tag(&h.root, tag(org_a, "prod")).await,
+            Err(TenancyError::Conflict(_))
+        ));
+        h.tenancy
+            .create_tag(&h.root, tag(org_b, "prod"))
+            .await
+            .unwrap();
+        for bad in ["", "a|b"] {
+            assert!(matches!(
+                h.tenancy.create_tag(&h.root, tag(org_a, bad)).await,
+                Err(TenancyError::Validation(_))
+            ));
+        }
+    })
+    .await;
+}

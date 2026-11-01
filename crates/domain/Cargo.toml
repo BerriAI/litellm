@@ -19,4 +19,6 @@ ulid.workspace = true
 url.workspace = true
 sha2.workspace = true
 hex.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
 litellm-util.workspace = true

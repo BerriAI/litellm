@@ -27,7 +27,7 @@ use litellm_ports::billing::{
     AdmissionBatch, Attribution, BudgetScope, OperationKey, OperationSpec, PeriodAnchor, SettleItem,
 };
 use litellm_ports::catalog::{CatalogStore, DocKind};
-use litellm_test_suite::pg::{TestDb, test_pool_sizes};
+use litellm_test_suite::pg::{TestDb, sqlstate, test_pool_sizes};
 use litellm_test_suite::tenant::{FixtureIds, TenantFixture};
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
@@ -69,12 +69,6 @@ fn pools_config(db: &TestDb, sizes: PoolSizes) -> PoolsConfig {
         application_name: "litellm-test-billing".to_owned(),
         close_timeout: Duration::from_secs(30),
     }
-}
-
-fn sqlstate(err: sqlx::Error) -> Option<String> {
-    err.as_database_error()
-        .and_then(|e| e.code())
-        .map(|c| c.into_owned())
 }
 
 fn money(text: &str) -> Money {

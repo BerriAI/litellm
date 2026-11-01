@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO api_keys (id, org_id, team_id, state, owner_user_id) VALUES ($1, $2, $3, 'revoked', $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "823c613cd0dcce304db1593d5423e9b45a5d29a79ae89ac224284d6b87d2cded"
+}

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, model_group_id, owner_org, provider, endpoint, credential_id, admin_state, version FROM deployments WHERE (owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2) ORDER BY id",
+  "query": "SELECT id, model_group_id, owner_org, provider, endpoint, credential_id, admin_state, version, rpm, tpm, ptu_count, cost_per_ptu_per_hour FROM deployments WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2)) ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -42,6 +42,26 @@
         "ordinal": 7,
         "name": "version",
         "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "rpm",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 9,
+        "name": "tpm",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 10,
+        "name": "ptu_count",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 11,
+        "name": "cost_per_ptu_per_hour",
+        "type_info": "Numeric"
       }
     ],
     "parameters": {
@@ -58,8 +78,12 @@
       false,
       true,
       false,
-      false
+      false,
+      true,
+      true,
+      true,
+      true
     ]
   },
-  "hash": "bac573b1aeac7febaeec6b41f2e69bc8b05257da1032a43900a17413819cdb5b"
+  "hash": "4f8435e513959f7e4e1d04868dea6c412f94b7fcccf495c19885579951baebee"
 }

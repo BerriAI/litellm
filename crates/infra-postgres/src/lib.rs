@@ -18,3 +18,4 @@ pub mod revision;
 pub mod schema;
 pub mod seed;
 pub mod snapshot;
+pub mod tenancy;

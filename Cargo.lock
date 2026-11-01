@@ -2219,9 +2219,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "thiserror",
  "ulid",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -2302,7 +2304,10 @@ dependencies = [
 name = "litellm-infra-redis"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "jiff",
+ "litellm-domain",
+ "litellm-ports",
  "litellm-util",
  "redis",
  "thiserror",
@@ -2363,6 +2368,7 @@ dependencies = [
  "jiff",
  "litellm-domain",
  "litellm-util",
+ "rust_decimal",
  "serde",
  "serde_json",
  "thiserror",
