@@ -35,6 +35,8 @@ litellm-infra-secrets.workspace = true
 litellm-infra-telemetry.workspace = true
 litellm-infra-tokenizer.workspace = true
 litellm-infra-redis.workspace = true
+litellm-api-http.workspace = true
+tower.workspace = true
 tracing.workspace = true
 axum.workspace = true
 bytes.workspace = true
@@ -59,6 +61,7 @@ ipnet.workspace = true
 base64.workspace = true
 rand.workspace = true
 zeroize.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

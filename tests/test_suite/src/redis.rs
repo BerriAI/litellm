@@ -3,6 +3,10 @@
 use crate::{SupportError, check_case, env::TestEnv};
 
 /// A unique key prefix; every key under it is removed when the value is dropped.
+///
+/// Lua scripts are not covered: they live in the server-wide script cache and `SCRIPT FLUSH`
+/// is global (forbidden on the shared server). Tests use fixed-source scripts; only a test
+/// of the NOSCRIPT path may use a unique one, which leaves one cached script per run.
 #[derive(Debug)]
 pub struct TestRedis {
     client: ::redis::Client,

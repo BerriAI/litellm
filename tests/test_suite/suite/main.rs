@@ -17,6 +17,7 @@ mod domain;
 
 mod infra_postgres;
 
+mod api_http;
 mod app;
 mod infra_http;
 
