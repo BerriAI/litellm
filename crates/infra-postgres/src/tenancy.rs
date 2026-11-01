@@ -2,13 +2,15 @@
 //! writes the entity, bumps the affected organization's configuration revision (D17) and
 //! records an `audit_log` row with its `admin_audit` outbox event.
 
+use std::collections::BTreeSet;
 use std::str::FromStr;
 
 use litellm_domain::authz::{Role, RoleGrant, RoleScope, Target};
 use litellm_domain::ids::{
     GrantId, MembershipId, ModelGroupId, OrgId, ProjectId, ServiceAccountId, TagId, TeamId, UserId,
 };
-use litellm_domain::limits::LimitPolicy;
+use litellm_domain::limits::{LimitPolicy, LimitScope, ScopeKind};
+use litellm_domain::resource::ResourceRef;
 use litellm_ports::config::{ConfigScope, Grantee};
 use litellm_ports::tenancy::{
     AuditEntry, GrantInfo, LimitTarget, NewGrant, NewMembership, NewOrg, NewProject,
@@ -17,6 +19,7 @@ use litellm_ports::tenancy::{
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+use crate::billing::refresh_limit_copies;
 use crate::ids::{from_uuid, to_uuid};
 use crate::pools::PgPools;
 use crate::revision::bump;
@@ -429,12 +432,9 @@ impl TenancyRepo for PgTenancyRepo {
         commit(tx).await
     }
 
-    /// Version CAS on the entity row, then the organization bump and audit. End users are not
-    /// in the configuration snapshot (§6.1), so an end-user policy bumps no revision.
-    ///
-    /// Merge-time wiring (D5, R2): the account limit copies of the entity's current-period
-    /// budget accounts are refreshed in this transaction, right after the CAS, by Task 8's
-    /// `refresh_limit_copies` (track B).
+    /// Version CAS on the entity row, then (D5) the limit copies of the entity's current-period
+    /// budget accounts, then the organization bump and audit. End users are not in the
+    /// configuration snapshot (§6.1), so an end-user policy bumps no revision.
     async fn set_limit_policy(
         &self,
         audit: &AuditEntry,
@@ -442,11 +442,11 @@ impl TenancyRepo for PgTenancyRepo {
         policy: Option<&LimitPolicy>,
         expected_version: u64,
     ) -> Result<u64, TenancyError> {
-        let policy = policy_json(policy)?;
+        let json = policy_json(policy)?;
         let expected = i64::try_from(expected_version)
             .map_err(|_| TenancyError::Validation("expected_version is out of range".into()))?;
         let mut tx = self.pool.begin().await.map_err(persistence)?;
-        let cas = limit_cas(&mut tx, target, policy, expected).await?;
+        let cas = limit_cas(&mut tx, target, json, expected).await?;
         let new_version = match cas {
             None => return Err(TenancyError::NotFound),
             Some(Cas { updated: None, .. }) => {
@@ -456,8 +456,12 @@ impl TenancyRepo for PgTenancyRepo {
             }
             Some(Cas {
                 org,
+                old,
                 updated: Some(v),
             }) => {
+                let version = u64::try_from(v).map_err(persistence)?;
+                let old = stored_policy(old)?;
+                refresh_copies(&mut tx, target, old.as_ref(), policy, version).await?;
                 if !matches!(target, LimitTarget::EndUser(_)) {
                     bump_org(&mut tx, org).await?;
                 }
@@ -470,7 +474,7 @@ impl TenancyRepo for PgTenancyRepo {
                     team: None,
                 };
                 record(&mut tx, audit, what).await?;
-                u64::try_from(v).map_err(persistence)?
+                version
             }
         };
         commit(tx).await?;
@@ -525,6 +529,18 @@ impl TenancyRepo for PgTenancyRepo {
             });
         }
         Ok(grants)
+    }
+
+    async fn membership_user(&self, id: MembershipId) -> Result<UserId, TenancyError> {
+        sqlx::query_scalar!(
+            "SELECT user_id FROM memberships WHERE id = $1",
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(persistence)?
+        .map(|u| UserId::new(from_uuid(u)))
+        .ok_or(TenancyError::NotFound)
     }
 
     async fn model_group_owner(&self, id: ModelGroupId) -> Result<Option<OrgId>, TenancyError> {
@@ -587,10 +603,62 @@ fn limit_target_name(t: LimitTarget) -> (&'static str, String) {
     }
 }
 
+/// A policy read back from its row; a stored policy always decodes (it was validated on write).
+fn stored_policy(json: Option<serde_json::Value>) -> Result<Option<LimitPolicy>, TenancyError> {
+    json.map(serde_json::from_value)
+        .transpose()
+        .map_err(persistence)
+}
+
+/// The budget-account owner scope of a limit target (the scope id is the entity's ULID).
+fn owner_scope(t: LimitTarget) -> LimitScope {
+    let (kind, id) = match t {
+        LimitTarget::Org(id) => (ScopeKind::Org, id.to_string()),
+        LimitTarget::Team(id) => (ScopeKind::Team, id.to_string()),
+        LimitTarget::Project(id) => (ScopeKind::Project, id.to_string()),
+        LimitTarget::Key(id) => (ScopeKind::Key, id.to_string()),
+        LimitTarget::Membership(id) => (ScopeKind::Membership, id.to_string()),
+        LimitTarget::Tag(id) => (ScopeKind::Tag, id.to_string()),
+        LimitTarget::EndUser(id) => (ScopeKind::EndUser, id.to_string()),
+    };
+    LimitScope::owner(kind, id)
+}
+
+/// Writes the new limit copies (D5) into the entity's current-period accounts: the owner
+/// budget and every per-resource budget of the old or the new policy (a dropped resource
+/// gets no limit).
+async fn refresh_copies(
+    conn: &mut PgConnection,
+    target: LimitTarget,
+    old: Option<&LimitPolicy>,
+    new: Option<&LimitPolicy>,
+    version: u64,
+) -> Result<(), TenancyError> {
+    let owner = owner_scope(target);
+    refresh_limit_copies(conn, &owner, new.and_then(|p| p.budget), version)
+        .await
+        .map_err(persistence)?;
+    let resources: BTreeSet<&ResourceRef> = old
+        .into_iter()
+        .chain(new)
+        .flat_map(|p| p.resource_budgets.keys())
+        .collect();
+    for resource in resources {
+        let budget = new.and_then(|p| p.resource_budgets.get(resource)).copied();
+        let scope = owner.clone().with_resource(*resource);
+        refresh_limit_copies(conn, &scope, budget, version)
+            .await
+            .map_err(persistence)?;
+    }
+    Ok(())
+}
+
 /// The CAS outcome of a live entity: its organization and, when the version matched, the new
 /// version.
 struct Cas {
     org: OrgId,
+    /// The policy before the write.
+    old: Option<serde_json::Value>,
     updated: Option<i64>,
 }
 
@@ -610,76 +678,77 @@ async fn limit_cas(
                 .map_err(persistence)?
                 .map(|r| Cas {
                     org: org_id(r.org),
+                    old: r.old,
                     updated: r.updated,
                 })
         };
     }
     let cas = match target {
         LimitTarget::Org(id) => cas!(
-            r#"WITH cur AS (SELECT id, version FROM organizations
+            r#"WITH cur AS (SELECT id, version, limit_policy FROM organizations
                              WHERE id = $1 AND deleted_at IS NULL FOR UPDATE),
                     upd AS (UPDATE organizations e SET limit_policy = $2, version = e.version + 1,
                                    updated_at = now()
                               FROM cur WHERE e.id = cur.id AND cur.version = $3
                             RETURNING e.version)
-               SELECT cur.id AS "org!", (SELECT version FROM upd) AS updated FROM cur"#,
+               SELECT cur.id AS "org!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
             id
         ),
         LimitTarget::Team(id) => cas!(
-            r#"WITH cur AS (SELECT id, org_id, version FROM teams
+            r#"WITH cur AS (SELECT id, org_id, version, limit_policy FROM teams
                              WHERE id = $1 AND deleted_at IS NULL FOR UPDATE),
                     upd AS (UPDATE teams e SET limit_policy = $2, version = e.version + 1,
                                    updated_at = now()
                               FROM cur WHERE e.id = cur.id AND cur.version = $3
                             RETURNING e.version)
-               SELECT cur.org_id AS "org!", (SELECT version FROM upd) AS updated FROM cur"#,
+               SELECT cur.org_id AS "org!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
             id
         ),
         LimitTarget::Project(id) => cas!(
-            r#"WITH cur AS (SELECT id, org_id, version FROM projects
+            r#"WITH cur AS (SELECT id, org_id, version, limit_policy FROM projects
                              WHERE id = $1 AND deleted_at IS NULL FOR UPDATE),
                     upd AS (UPDATE projects e SET limit_policy = $2, version = e.version + 1,
                                    updated_at = now()
                               FROM cur WHERE e.id = cur.id AND cur.version = $3
                             RETURNING e.version)
-               SELECT cur.org_id AS "org!", (SELECT version FROM upd) AS updated FROM cur"#,
+               SELECT cur.org_id AS "org!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
             id
         ),
         LimitTarget::Key(id) => cas!(
-            r#"WITH cur AS (SELECT id, org_id, version FROM api_keys
+            r#"WITH cur AS (SELECT id, org_id, version, limit_policy FROM api_keys
                              WHERE id = $1 AND deleted_at IS NULL FOR UPDATE),
                     upd AS (UPDATE api_keys e SET limit_policy = $2, version = e.version + 1,
                                    updated_at = now()
                               FROM cur WHERE e.id = cur.id AND cur.version = $3
                             RETURNING e.version)
-               SELECT cur.org_id AS "org!", (SELECT version FROM upd) AS updated FROM cur"#,
+               SELECT cur.org_id AS "org!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
             id
         ),
         LimitTarget::Membership(id) => cas!(
-            r#"WITH cur AS (SELECT id, org_id, version FROM memberships WHERE id = $1 FOR UPDATE),
+            r#"WITH cur AS (SELECT id, org_id, version, limit_policy FROM memberships WHERE id = $1 FOR UPDATE),
                     upd AS (UPDATE memberships e SET limit_policy = $2, version = e.version + 1,
                                    updated_at = now()
                               FROM cur WHERE e.id = cur.id AND cur.version = $3
                             RETURNING e.version)
-               SELECT cur.org_id AS "org!", (SELECT version FROM upd) AS updated FROM cur"#,
+               SELECT cur.org_id AS "org!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
             id
         ),
         LimitTarget::Tag(id) => cas!(
-            r#"WITH cur AS (SELECT id, org_id, version FROM tags
+            r#"WITH cur AS (SELECT id, org_id, version, limit_policy FROM tags
                              WHERE id = $1 AND deleted_at IS NULL FOR UPDATE),
                     upd AS (UPDATE tags e SET limit_policy = $2, version = e.version + 1,
                                    updated_at = now()
                               FROM cur WHERE e.id = cur.id AND cur.version = $3
                             RETURNING e.version)
-               SELECT cur.org_id AS "org!", (SELECT version FROM upd) AS updated FROM cur"#,
+               SELECT cur.org_id AS "org!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
             id
         ),
         LimitTarget::EndUser(id) => cas!(
-            r#"WITH cur AS (SELECT id, org_id, version FROM end_users WHERE id = $1 FOR UPDATE),
+            r#"WITH cur AS (SELECT id, org_id, version, limit_policy FROM end_users WHERE id = $1 FOR UPDATE),
                     upd AS (UPDATE end_users e SET limit_policy = $2, version = e.version + 1
                               FROM cur WHERE e.id = cur.id AND cur.version = $3
                             RETURNING e.version)
-               SELECT cur.org_id AS "org!", (SELECT version FROM upd) AS updated FROM cur"#,
+               SELECT cur.org_id AS "org!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
             id
         ),
     };
