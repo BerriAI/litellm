@@ -44,15 +44,15 @@ const LIFECYCLE_JOB: JobName = JobName("key_lifecycle");
 /// Business time the tests move by hand (`Clock` is a replaceable seam, §11), whole
 /// microseconds like `timestamptz`.
 #[derive(Clone)]
-struct TestClock(Arc<Mutex<Timestamp>>);
+pub(super) struct TestClock(Arc<Mutex<Timestamp>>);
 
 impl TestClock {
-    fn new() -> TestClock {
+    pub(super) fn new() -> TestClock {
         let now = Timestamp::from_microsecond(Timestamp::now().as_microsecond()).unwrap();
         TestClock(Arc::new(Mutex::new(now)))
     }
 
-    fn advance(&self, by: SignedDuration) {
+    pub(super) fn advance(&self, by: SignedDuration) {
         let mut now = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         *now = now.checked_add(by).unwrap();
     }
@@ -64,7 +64,8 @@ impl Clock for TestClock {
     }
 }
 
-type TestKeys = Keys<PgKeyRepo, PgIdempotencyRepo, PgTenancyRepo, OsSecretRng, TestClock, UlidGen>;
+pub(super) type TestKeys =
+    Keys<PgKeyRepo, PgIdempotencyRepo, PgTenancyRepo, OsSecretRng, TestClock, UlidGen>;
 
 fn keys_over(pools: &PgPools, clock: &TestClock) -> TestKeys {
     Keys::new(
@@ -78,21 +79,21 @@ fn keys_over(pools: &PgPools, clock: &TestClock) -> TestKeys {
     )
 }
 
-struct Fx {
-    h: Harness,
-    clock: TestClock,
-    keys: TestKeys,
-    repo: PgKeyRepo,
-    org: OrgId,
-    team: TeamId,
+pub(super) struct Fx {
+    pub(super) h: Harness,
+    pub(super) clock: TestClock,
+    pub(super) keys: TestKeys,
+    pub(super) repo: PgKeyRepo,
+    pub(super) org: OrgId,
+    pub(super) team: TeamId,
     /// A `member` of the team, owner of most test keys.
-    owner: UserId,
-    member: Actor,
+    pub(super) owner: UserId,
+    pub(super) member: Actor,
     /// The team's `team_admin`.
-    admin: Actor,
+    pub(super) admin: Actor,
 }
 
-async fn fixture(case: &str) -> Fx {
+pub(super) async fn fixture(case: &str) -> Fx {
     let h = harness(case).await;
     let org = h.org("acme").await;
     let team = h.team(org, "core").await;
@@ -116,7 +117,7 @@ async fn fixture(case: &str) -> Fx {
     }
 }
 
-fn request(team: TeamId, owner: OwnerRef) -> KeyRequest {
+pub(super) fn request(team: TeamId, owner: OwnerRef) -> KeyRequest {
     KeyRequest {
         team,
         project: None,
@@ -132,7 +133,7 @@ fn request(team: TeamId, owner: OwnerRef) -> KeyRequest {
     }
 }
 
-fn body(name: &str) -> serde_json::Value {
+pub(super) fn body(name: &str) -> serde_json::Value {
     json!({ "name": name, "scopes": ["inference"] })
 }
 
@@ -252,14 +253,14 @@ impl Fx {
     }
 
     /// A key of the fixture's member, issued by the member.
-    async fn issue(&self, idem: &str) -> Issued {
+    pub(super) async fn issue(&self, idem: &str) -> Issued {
         self.keys
             .create(&self.member, self.user_key(self.owner), idem, &body(idem))
             .await
             .unwrap()
     }
 
-    async fn lease(&self) -> (PgJobLock, LeaderLease) {
+    pub(super) async fn lease(&self) -> (PgJobLock, LeaderLease) {
         let lock = PgJobLock::connect(
             &SecretValue::new(self.h.db.url()),
             InstanceId::new(Ulid::new()),
@@ -297,7 +298,7 @@ impl Fx {
         id
     }
 
-    async fn pending(&self, lease: &LeaderLease, predecessor: ApiKeyId) -> ApiKeyId {
+    pub(super) async fn pending(&self, lease: &LeaderLease, predecessor: ApiKeyId) -> ApiKeyId {
         self.pending_for(lease, predecessor, RotationPolicy::default().claim_window)
             .await
     }

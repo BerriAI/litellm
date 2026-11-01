@@ -188,7 +188,7 @@ pub enum LimiterError {
 }
 
 /// Authentication-failure counters (D35); separate from limit scopes and accounts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthFailureScope {
     Ip(IpAddr),
     KeyPrefix(KeyPrefix),
