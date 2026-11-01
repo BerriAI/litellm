@@ -88,6 +88,7 @@ async fn upsert(store: &PgCatalogStore, raw: &[u8]) -> UpsertOutcome {
 }
 
 #[tokio::test]
+#[serial_test::serial(pg_heavy)]
 async fn embedded_upsert_is_idempotent_by_content_hash() {
     bounded(async {
         let h = harness("catalog_idempotent", 1).await;
@@ -103,6 +104,7 @@ async fn embedded_upsert_is_idempotent_by_content_hash() {
 }
 
 #[tokio::test]
+#[serial_test::serial(pg_heavy)]
 async fn first_upsert_activates_and_bumps_global_revision() {
     bounded(async {
         let h = harness("catalog_first_activation", 1).await;
@@ -144,6 +146,7 @@ async fn first_upsert_activates_and_bumps_global_revision() {
 }
 
 #[tokio::test]
+#[serial_test::serial(pg_heavy)]
 async fn different_embedded_snapshot_does_not_change_active() {
     bounded(async {
         let h = harness("catalog_other_snapshot", 1).await;
@@ -167,6 +170,7 @@ async fn different_embedded_snapshot_does_not_change_active() {
 }
 
 #[tokio::test]
+#[serial_test::serial(pg_heavy)]
 async fn active_document_round_trips() {
     bounded(async {
         let h = harness("catalog_round_trip", 1).await;
@@ -189,6 +193,7 @@ async fn active_document_round_trips() {
 }
 
 #[tokio::test]
+#[serial_test::serial(pg_heavy)]
 async fn at_most_one_active_per_kind() {
     bounded(async {
         let h = harness("catalog_one_active", 1).await;
@@ -221,6 +226,7 @@ async fn overwrite_content(h: &Harness, id: CatalogVersionId, content_gz: Vec<u8
 }
 
 #[tokio::test]
+#[serial_test::serial(pg_heavy)]
 async fn corrupt_stored_content_is_detected() {
     bounded(async {
         let h = harness("catalog_corrupt", 1).await;
@@ -244,6 +250,7 @@ async fn corrupt_stored_content_is_detected() {
 }
 
 #[tokio::test]
+#[serial_test::serial(pg_heavy)]
 async fn concurrent_first_upserts_activate_exactly_once() {
     bounded(async {
         let h = harness("catalog_concurrent_first", 2).await;
@@ -266,6 +273,27 @@ async fn concurrent_first_upserts_activate_exactly_once() {
         assert_eq!(h.rows().await, 2);
         assert_eq!(h.active_rows().await, 1);
         assert_eq!(h.global_revision().await, 1);
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn upsert_rejects_raw_bytes_that_do_not_match_the_document() {
+    bounded(async {
+        let h = harness("catalog_digest_mismatch", 1).await;
+        // A document parsed from catalog A, stored together with the bytes of catalog B.
+        let doc_a = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
+        let raw_b = catalog_without("gpt-4o");
+        let err = h
+            .store
+            .upsert_embedded(DocKind::PriceCatalog, &raw_b, &doc_a)
+            .await
+            .unwrap_err();
+        assert_eq!(err, CatalogStoreError::Mismatch);
+        assert_eq!(h.rows().await, 0);
+        assert_eq!(h.global_revision().await, 0);
         h.close().await;
     })
     .await;

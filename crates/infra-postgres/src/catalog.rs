@@ -2,14 +2,16 @@
 
 use std::sync::Arc;
 
-use litellm_domain::cost::catalog::{CatalogDocument, MAX_CATALOG_BYTES, parse_document};
+use litellm_domain::cost::catalog::{
+    CatalogDocument, MAX_CATALOG_BYTES, content_sha256, parse_document,
+};
 use litellm_domain::ids::CatalogVersionId;
 use litellm_ports::catalog::{
     CatalogOrigin, CatalogStore, CatalogStoreError, CatalogVersionMeta, DocKind, UpsertOutcome,
 };
 use litellm_ports::config::ConfigScope;
 use litellm_util::compress::{gunzip_limited, gzip};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use ulid::Ulid;
 
 use crate::ids::{from_uuid, to_uuid};
@@ -62,12 +64,15 @@ impl CatalogStore for PgCatalogStore {
         raw: &[u8],
         doc: &CatalogDocument,
     ) -> Result<UpsertOutcome, CatalogStoreError> {
+        if content_sha256(raw) != doc.content_sha256 {
+            return Err(CatalogStoreError::Mismatch);
+        }
         let content_gz = gzip(raw)
-            .map_err(|e| CatalogStoreError::Corrupt(format!("cannot compress catalog: {e}")))?;
+            .map_err(|e| CatalogStoreError::Encode(format!("cannot compress catalog: {e}")))?;
         let entry_count = i32::try_from(doc.loaded())
-            .map_err(|_| CatalogStoreError::Corrupt("entry count exceeds i32".to_owned()))?;
+            .map_err(|_| CatalogStoreError::Encode("entry count exceeds i32".to_owned()))?;
         let load_report = serde_json::to_value(&doc.report)
-            .map_err(|e| CatalogStoreError::Corrupt(format!("cannot encode load report: {e}")))?;
+            .map_err(|e| CatalogStoreError::Encode(format!("cannot encode load report: {e}")))?;
         let mut tx = self.pool.begin().await.map_err(db)?;
         // Serializes concurrent first activations: a second transaction waits here and then
         // sees the first one's active row instead of hitting `catalog_versions_one_active`.
@@ -126,38 +131,48 @@ impl CatalogStore for PgCatalogStore {
     }
 
     async fn active(&self, kind: DocKind) -> Result<Option<CatalogVersionMeta>, CatalogStoreError> {
-        let row = sqlx::query!(
-            "SELECT id, content_sha256, entry_count, source, source_url FROM catalog_versions \
-             WHERE doc_kind = $1 AND is_active",
-            kind_name(kind)
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db)?;
-        row.map(|r| {
-            let id = CatalogVersionId::new(from_uuid(r.id));
-            let source = match (r.source.as_str(), r.source_url) {
-                ("embedded", None) => CatalogOrigin::Embedded,
-                ("remote", Some(url)) => CatalogOrigin::Remote { url },
-                (other, _) => {
-                    return Err(CatalogStoreError::Corrupt(format!(
-                        "{id}: unknown source `{other}`"
-                    )));
-                }
-            };
-            let entry_count = u32::try_from(r.entry_count).map_err(|_| {
-                CatalogStoreError::Corrupt(format!("{id}: entry_count {}", r.entry_count))
-            })?;
-            Ok(CatalogVersionMeta {
-                id,
-                doc_kind: kind,
-                content_sha256: r.content_sha256,
-                entry_count,
-                source,
-            })
-        })
-        .transpose()
+        let mut conn = self.pool.acquire().await.map_err(db)?;
+        fetch_active_meta(&mut conn, kind).await
     }
+}
+
+/// The active version of `kind` on `conn`; shared by [`CatalogStore::active`] and the snapshot
+/// loader so the row mapping exists once.
+pub(crate) async fn fetch_active_meta(
+    conn: &mut PgConnection,
+    kind: DocKind,
+) -> Result<Option<CatalogVersionMeta>, CatalogStoreError> {
+    let row = sqlx::query!(
+        "SELECT id, content_sha256, entry_count, source, source_url FROM catalog_versions \
+         WHERE doc_kind = $1 AND is_active",
+        kind_name(kind)
+    )
+    .fetch_optional(conn)
+    .await
+    .map_err(db)?;
+    row.map(|r| {
+        let id = CatalogVersionId::new(from_uuid(r.id));
+        let source = match (r.source.as_str(), r.source_url) {
+            ("embedded", None) => CatalogOrigin::Embedded,
+            ("remote", Some(url)) => CatalogOrigin::Remote { url },
+            (other, _) => {
+                return Err(CatalogStoreError::Corrupt(format!(
+                    "{id}: unknown source `{other}`"
+                )));
+            }
+        };
+        let entry_count = u32::try_from(r.entry_count).map_err(|_| {
+            CatalogStoreError::Corrupt(format!("{id}: entry_count {}", r.entry_count))
+        })?;
+        Ok(CatalogVersionMeta {
+            id,
+            doc_kind: kind,
+            content_sha256: r.content_sha256,
+            entry_count,
+            source,
+        })
+    })
+    .transpose()
 }
 
 fn kind_name(kind: DocKind) -> &'static str {
