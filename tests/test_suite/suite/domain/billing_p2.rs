@@ -13,8 +13,10 @@ use litellm_domain::ids::{
     OperationId, OrgId, RequestId, TeamId,
 };
 use litellm_domain::limits::account::{AccountKey, account_id, derived_id};
-use litellm_domain::limits::policy::{Enforce, LimitPolicyError, RATE_LIMIT_MAX};
-use litellm_domain::limits::{BudgetPeriod, LimitPolicy, LimitScope, RateLimits, ScopeKind};
+use litellm_domain::limits::{
+    BudgetPeriod, Enforce, LimitPolicy, LimitPolicyError, LimitScope, RATE_LIMIT_MAX, RateLimits,
+    ScopeKind,
+};
 use litellm_domain::money::Money;
 use litellm_domain::resource::{ResourceKind, ResourceRef};
 use litellm_domain::usage::detail::UsageDetail;
@@ -487,5 +489,19 @@ fn usage_event_serde_shape() {
     assert_eq!(
         serde_json::to_value(&resolved).unwrap()["status"],
         serde_json::json!("resolved")
+    );
+}
+
+fn hex_of(id: [u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn derived_ids_match_golden_vectors() {
+    let k = key(Date::constant(2026, 11, 1));
+    assert_eq!(hex_of(account_id(&k)), "bd37a6fab5968717939034a55b9ced86");
+    assert_eq!(
+        hex_of(derived_id("ptu", &["a", "b"])),
+        "dfbedb2aab338f208f34e9cc6154786c"
     );
 }
