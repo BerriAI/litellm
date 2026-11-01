@@ -1,6 +1,7 @@
 //! Disjoint usage metering fields and provider normalization (spec §6.4).
 
 pub mod detail;
+pub mod event;
 pub mod normalize;
 
 use std::collections::BTreeMap;

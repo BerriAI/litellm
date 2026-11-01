@@ -5,6 +5,7 @@
 mod operation;
 pub mod roles;
 mod settlement;
+mod usage_convert;
 
 pub use crate::UnknownVariant;
 pub use operation::{
@@ -16,3 +17,4 @@ pub use settlement::{
     BillingRuleError, CallEnd, PartialEvidence, PartialReason, PartialTokens, SafetyFactor,
     SettlementBasis, classify, partial_billable_tokens,
 };
+pub use usage_convert::partial_usage;

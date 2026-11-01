@@ -3,14 +3,24 @@ use std::str::FromStr;
 use jiff::civil::Date;
 use litellm_domain::UnknownVariant;
 use litellm_domain::billing::{
-    AttachedRole, ChargePolicy, CredentialSource, OperationRole, PartialReason, UsageOrigin,
+    AttachedRole, BillingEvent, BillingOpState, BillingOutcome, BillingRuleError, ChargePolicy,
+    CredentialSource, OperationRole, PartialEvidence, PartialReason, SafetyFactor, SettlementBasis,
+    SettlementContract, Slot, UsageOrigin, partial_usage, transition,
 };
-use litellm_domain::ids::{EndUserId, McpToolId, MembershipId, ModelGroupId};
+use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
+use litellm_domain::ids::{
+    CatalogVersionId, DeploymentId, EndUserId, EventId, McpToolId, MembershipId, ModelGroupId,
+    OperationId, OrgId, RequestId, TeamId,
+};
 use litellm_domain::limits::account::{AccountKey, account_id, derived_id};
 use litellm_domain::limits::policy::{Enforce, LimitPolicyError, RATE_LIMIT_MAX};
 use litellm_domain::limits::{BudgetPeriod, LimitPolicy, LimitScope, RateLimits, ScopeKind};
+use litellm_domain::money::Money;
 use litellm_domain::resource::{ResourceKind, ResourceRef};
+use litellm_domain::usage::detail::UsageDetail;
+use litellm_domain::usage::event::{UsageEvent, UsageEventStatus};
 use litellm_domain::usage::{Usage, UsageSource};
+use rust_decimal::Decimal;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use ulid::Ulid;
@@ -333,4 +343,149 @@ fn usage_estimated_sets_source() {
         }
     );
     assert_eq!(Usage::default().usage_source, UsageSource::Upstream);
+}
+
+fn evidence(observed_input: Option<u64>, forwarded_output: u64) -> PartialEvidence {
+    PartialEvidence {
+        observed_input,
+        forwarded_output,
+        safety_factor: SafetyFactor::DEFAULT,
+        reason: PartialReason::StreamInterrupted,
+    }
+}
+
+#[test]
+fn partial_usage_uses_admitted_prompt_when_input_unreported() {
+    let usage = partial_usage(&evidence(None, 10), 900).unwrap();
+    assert_eq!(usage.input_uncached, 900);
+    assert_eq!(usage.output_text, 12);
+    assert_eq!(usage.usage_source, UsageSource::Estimated);
+    assert_eq!(
+        usage,
+        Usage {
+            input_uncached: 900,
+            output_text: 12,
+            usage_source: UsageSource::Estimated,
+            ..Usage::default()
+        }
+    );
+}
+
+#[test]
+fn partial_usage_prefers_observed_input() {
+    let usage = partial_usage(&evidence(Some(700), 10), 900).unwrap();
+    assert_eq!(usage.input_uncached, 700);
+}
+
+#[test]
+fn partial_usage_rounds_output_up() {
+    let usage = partial_usage(&evidence(None, 7), 0).unwrap();
+    assert_eq!(usage.output_text, 9);
+}
+
+#[test]
+fn partial_usage_overflow_is_error() {
+    assert_eq!(
+        partial_usage(&evidence(None, u64::MAX), 0),
+        Err(BillingRuleError::TokenOverflow)
+    );
+}
+
+#[test]
+fn repeated_terminal_event_is_already_final() {
+    let settled = transition(
+        Some(BillingOpState::Settled),
+        &BillingEvent::Settle {
+            basis: SettlementBasis::Authoritative,
+        },
+        SettlementContract::Metered,
+    )
+    .unwrap();
+    assert_eq!(
+        settled,
+        BillingOutcome::AlreadyFinal(BillingOpState::Settled)
+    );
+    assert!(settled.is_already_final());
+
+    let cancelled = transition(
+        Some(BillingOpState::Cancelled),
+        &BillingEvent::Dispatch,
+        SettlementContract::Metered,
+    )
+    .unwrap();
+    assert_eq!(
+        cancelled,
+        BillingOutcome::AlreadyFinal(BillingOpState::Cancelled)
+    );
+    assert!(cancelled.is_already_final());
+
+    let applied = transition(None, &BillingEvent::Admit, SettlementContract::Metered).unwrap();
+    assert!(!applied.is_already_final());
+}
+
+fn usage_event() -> UsageEvent {
+    UsageEvent {
+        event_id: EventId::new(u(1)),
+        operation_id: OperationId::new(u(2)),
+        request_id: RequestId::from_ulid(u(3)),
+        attempt_index: 0,
+        part_index: 0,
+        slot: Slot::PRIMARY,
+        role: OperationRole::Primary,
+        origin: UsageOrigin::User,
+        parent_operation_id: None,
+        parent_request_id: None,
+        org: OrgId::new(u(4)),
+        team: TeamId::new(u(5)),
+        project: None,
+        key: None,
+        user: None,
+        end_user: None,
+        tags: vec!["batch".to_owned()],
+        resource: ResourceRef::ModelGroup(ModelGroupId::new(u(6))),
+        charge: ChargePolicy::Billable,
+        settlement_basis: Some(SettlementBasis::Authoritative),
+        price_version: PriceVersion {
+            catalog: CatalogVersionId::new(u(7)),
+            overrides: OverridesRevision(3),
+        },
+        cost: Money::new(Decimal::new(12, 2)),
+        price_missing: false,
+        status: UsageEventStatus::Settled,
+        detail: UsageDetail::Llm {
+            requested_group: ModelGroupId::new(u(6)),
+            served_group: ModelGroupId::new(u(6)),
+            deployment: DeploymentId::new(u(8)),
+            provider: "openai".to_owned(),
+            usage: Usage::default(),
+            cache_hit: false,
+        },
+        session_id: None,
+        credential_source: Some(CredentialSource::Deployment),
+        event_at: "2026-11-01T00:00:00Z".parse().unwrap(),
+    }
+}
+
+#[test]
+fn usage_event_serde_shape() {
+    let event = usage_event();
+    let value = serde_json::to_value(&event).unwrap();
+    assert_eq!(value["cost"], serde_json::json!("0.12"));
+    assert_eq!(value["status"], serde_json::json!("settled"));
+    assert!(value["detail"]["llm"].is_object());
+    let back: UsageEvent = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(back, event);
+
+    let mut unknown = value;
+    unknown["bogus"] = serde_json::json!(1);
+    assert!(serde_json::from_value::<UsageEvent>(unknown).is_err());
+
+    let resolved = UsageEvent {
+        status: UsageEventStatus::Resolved,
+        ..event
+    };
+    assert_eq!(
+        serde_json::to_value(&resolved).unwrap()["status"],
+        serde_json::json!("resolved")
+    );
 }
