@@ -665,6 +665,7 @@ fn spawn_tasks(
         loops.heartbeat,
         loops.snapshot,
         readiness.handle.watch(),
+        Arc::clone(&readiness.writer),
         cfg.heartbeat.interval,
         stop.clone(),
     ));
