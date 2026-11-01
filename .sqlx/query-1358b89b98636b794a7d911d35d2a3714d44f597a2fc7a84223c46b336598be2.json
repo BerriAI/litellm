@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE credentials SET ciphertext = $3, wrapped_dek = $4, kek_id = $5, version = version + 1, updated_at = now() WHERE id = $1 AND version = $2 RETURNING owner_org, version",
+  "query": "UPDATE credentials SET ciphertext = $3, wrapped_dek = $4, kek_id = $5, version = version + 1, updated_at = now() WHERE id = $1 AND version = $2 AND owner_org IS NOT DISTINCT FROM $6 AND owner_user_id IS NOT DISTINCT FROM $7 AND credential_kind = $8 RETURNING owner_org, version",
   "describe": {
     "columns": [
       {
@@ -20,6 +20,9 @@
         "Int8",
         "Bytea",
         "Bytea",
+        "Text",
+        "Uuid",
+        "Uuid",
         "Text"
       ]
     },
@@ -28,5 +31,5 @@
       false
     ]
   },
-  "hash": "d0c5b9fb057720278b23fb9fb9875009c5a6943fbfccbb485c2042a835db4495"
+  "hash": "1358b89b98636b794a7d911d35d2a3714d44f597a2fc7a84223c46b336598be2"
 }

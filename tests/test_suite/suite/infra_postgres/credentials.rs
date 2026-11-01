@@ -7,7 +7,9 @@ use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::revision::read_all;
 use litellm_ports::config::ConfigScope;
-use litellm_ports::credentials::{CredentialRepo, CredentialRepoError, NewCredential};
+use litellm_ports::credentials::{
+    CredentialOwner, CredentialRepo, CredentialRepoError, NewCredential,
+};
 use litellm_ports::secrets::{KekId, SealedRecord};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
@@ -89,6 +91,25 @@ fn new_credential(scope: ConfigScope, name: &str) -> NewCredential {
         allowed_origins: vec!["https://api.openai.com".to_owned()],
         sealed: sealed("v1"),
     }
+}
+
+fn owner_of(c: &NewCredential) -> CredentialOwner {
+    CredentialOwner {
+        scope: c.scope,
+        owner_user: c.owner_user,
+        kind: c.kind,
+    }
+}
+
+async fn stored(pool: &PgPool, id: CredentialId) -> (Vec<u8>, i64) {
+    let row = sqlx::query!(
+        "SELECT ciphertext, version FROM credentials WHERE id = $1",
+        to_uuid(id.ulid())
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (row.ciphertext, row.version)
 }
 
 #[tokio::test]
@@ -199,7 +220,10 @@ async fn replace_sealed_checks_version_and_bumps_the_owner_scope() {
         let c = new_credential(ConfigScope::Org(a), "k");
         h.repo.insert(&c).await.unwrap();
         assert_eq!(
-            h.repo.replace_sealed(c.id, 1, &sealed("v2")).await.unwrap(),
+            h.repo
+                .replace_sealed(c.id, 1, &owner_of(&c), &sealed("v2"))
+                .await
+                .unwrap(),
             2
         );
         let row = sqlx::query!(
@@ -213,11 +237,19 @@ async fn replace_sealed_checks_version_and_bumps_the_owner_scope() {
         assert_eq!(row.version, 2);
         assert_eq!(h.revisions().await.get(&ConfigScope::Org(a)), Some(2));
 
-        let stale = h.repo.replace_sealed(c.id, 1, &sealed("v3")).await;
+        let stale = h
+            .repo
+            .replace_sealed(c.id, 1, &owner_of(&c), &sealed("v3"))
+            .await;
         assert_eq!(stale.unwrap_err(), CredentialRepoError::VersionConflict);
         let missing = h
             .repo
-            .replace_sealed(CredentialId::new(Ulid::new()), 1, &sealed("v3"))
+            .replace_sealed(
+                CredentialId::new(Ulid::new()),
+                1,
+                &owner_of(&c),
+                &sealed("v3"),
+            )
             .await;
         assert_eq!(missing.unwrap_err(), CredentialRepoError::VersionConflict);
         assert_eq!(h.revisions().await.get(&ConfigScope::Org(a)), Some(2));
@@ -225,8 +257,80 @@ async fn replace_sealed_checks_version_and_bumps_the_owner_scope() {
         let g = new_credential(ConfigScope::Global, "g");
         h.repo.insert(&g).await.unwrap();
         let global_before = h.revisions().await.global;
-        h.repo.replace_sealed(g.id, 1, &sealed("g2")).await.unwrap();
+        h.repo
+            .replace_sealed(g.id, 1, &owner_of(&g), &sealed("g2"))
+            .await
+            .unwrap();
         assert_eq!(h.revisions().await.global, global_before + 1);
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn replace_sealed_requires_the_stored_owner_and_kind() {
+    bounded(async {
+        let h = harness("cred_repo_owner_bound").await;
+        let a = h.org("a").await;
+        let b = h.org("b").await;
+        let c = new_credential(ConfigScope::Org(a), "k");
+        h.repo.insert(&c).await.unwrap();
+        let untouched = (c.sealed.ciphertext.clone(), 1);
+        let revisions = h.revisions().await;
+        let genuine = owner_of(&c);
+        let wrong = [
+            CredentialOwner {
+                scope: ConfigScope::Global,
+                ..genuine
+            },
+            CredentialOwner {
+                scope: ConfigScope::Org(b),
+                ..genuine
+            },
+            CredentialOwner {
+                owner_user: Some(UserId::new(Ulid::new())),
+                ..genuine
+            },
+            CredentialOwner {
+                kind: CredentialKind::AzureApiKey,
+                ..genuine
+            },
+        ];
+        for owner in wrong {
+            let r = h
+                .repo
+                .replace_sealed(c.id, 1, &owner, &sealed("evil"))
+                .await;
+            assert_eq!(r.unwrap_err(), CredentialRepoError::VersionConflict);
+            assert_eq!(stored(&h.pool, c.id).await, untouched);
+            assert_eq!(h.revisions().await, revisions);
+        }
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn concurrent_replace_sealed_has_exactly_one_winner() {
+    bounded(async {
+        let h = harness("cred_repo_concurrent").await;
+        let a = h.org("a").await;
+        let c = new_credential(ConfigScope::Org(a), "k");
+        h.repo.insert(&c).await.unwrap();
+        let owner = owner_of(&c);
+        let (first, second) = (sealed("one"), sealed("two"));
+        let (r1, r2) = tokio::join!(
+            h.repo.replace_sealed(c.id, 1, &owner, &first),
+            h.repo.replace_sealed(c.id, 1, &owner, &second)
+        );
+        let mut results = [r1, r2];
+        results.sort_by_key(|r| r.is_err());
+        assert_eq!(results[0], Ok(2));
+        assert_eq!(results[1], Err(CredentialRepoError::VersionConflict));
+        assert_eq!(h.revisions().await.get(&ConfigScope::Org(a)), Some(2));
+        assert_eq!(stored(&h.pool, c.id).await.1, 2);
         h.close().await;
     })
     .await;
