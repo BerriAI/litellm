@@ -26,6 +26,8 @@ url.workspace = true
 serial_test.workspace = true
 sqlx.workspace = true
 litellm-infra-postgres.workspace = true
+litellm-infra-http.workspace = true
+axum.workspace = true
 
 [dev-dependencies]
 litellm-util.workspace = true
@@ -43,6 +45,8 @@ aws-smithy-eventstream.workspace = true
 aws-smithy-types.workspace = true
 sha2.workspace = true
 hex.workspace = true
+http.workspace = true
+ipnet.workspace = true
 
 [lints]
 workspace = true

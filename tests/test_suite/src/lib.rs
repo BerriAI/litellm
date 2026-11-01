@@ -3,6 +3,7 @@
 //! Shared helpers for the single `test_suite` target.
 
 pub mod env;
+pub mod http_fixture;
 pub mod live;
 pub mod pg;
 pub mod redis;
@@ -47,6 +48,9 @@ pub enum SupportError {
     /// Redis failure.
     #[error("redis error: {0}")]
     Redis(#[from] ::redis::RedisError),
+    /// An external command failed.
+    #[error("command failed: {0}")]
+    Command(String),
 }
 
 /// Workspace root (`CARGO_MANIFEST_DIR/../..`).
