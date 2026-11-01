@@ -1227,7 +1227,7 @@ async fn heartbeat_loop_refused_reregistration_is_not_ready_until_it_succeeds() 
             .with_ansi(false)
             .with_max_level(tracing::Level::DEBUG)
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = litellm_test_suite::spans::set_thread_default(subscriber);
 
         // k2 is active while k1 still wraps every data key.
         let e = env("kek_heartbeat_refused").await;
