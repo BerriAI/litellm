@@ -51,6 +51,10 @@ fn internal_ranges_are_classified() {
         "203.0.113.1",
         // D20: the whole IPv4-compatible block ::/96 is denied, whatever it embeds.
         "::8.8.8.8",
+        // SIIT IPv4-translated ::ffff:0:0:0/96 and the 6to4 relay anycast 192.88.99.0/24.
+        "::ffff:0:8.8.8.8",
+        "::ffff:0:7f00:1",
+        "192.88.99.1",
     ] {
         assert!(is_internal_ip(ip(s)), "{s} must be internal");
     }
@@ -76,6 +80,8 @@ fn public_addresses_pass() {
         "198.17.255.255",
         "198.20.0.1",
         "203.0.114.1",
+        "192.88.98.1",
+        "192.88.100.1",
     ] {
         assert!(!is_internal_ip(ip(s)), "{s} must be public");
     }
