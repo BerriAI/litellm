@@ -27,6 +27,8 @@ serial_test.workspace = true
 sqlx.workspace = true
 litellm-infra-postgres.workspace = true
 litellm-infra-http.workspace = true
+litellm-infra-telemetry.workspace = true
+tracing.workspace = true
 axum.workspace = true
 
 [dev-dependencies]

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/util", "crates/domain", "crates/infra-postgres", "crates/infra-http", "xtask", "tests/test_suite"]
+members = ["crates/util", "crates/domain", "crates/infra-postgres", "crates/infra-http", "crates/infra-telemetry", "xtask", "tests/test_suite"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,6 +14,7 @@ litellm-util = { path = "crates/util" }
 litellm-domain = { path = "crates/domain" }
 litellm-infra-postgres = { path = "crates/infra-postgres" }
 litellm-infra-http = { path = "crates/infra-http" }
+litellm-infra-telemetry = { path = "crates/infra-telemetry" }
 xtask = { path = "xtask" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip", "arbitrary_precision"] }
@@ -45,6 +46,8 @@ reqwest = { version = "0.12.28", default-features = false, features = ["rustls-t
 http = "1.4"
 ipnet = "2.11"
 moka = { version = "0.12", features = ["sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "registry", "env-filter"] }
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1"] }
 
 [workspace.lints.rust]
