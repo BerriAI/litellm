@@ -2007,6 +2007,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-infra-secrets"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "litellm-domain",
+ "litellm-infra-cloud-auth",
+ "litellm-infra-http",
+ "litellm-ports",
+ "litellm-util",
+ "moka",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "litellm-infra-telemetry"
 version = "0.1.0"
 dependencies = [
@@ -2016,6 +2031,15 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "litellm-ports"
+version = "0.1.0"
+dependencies = [
+ "litellm-domain",
+ "litellm-util",
+ "thiserror",
 ]
 
 [[package]]
@@ -2035,7 +2059,9 @@ dependencies = [
  "litellm-infra-cloud-auth",
  "litellm-infra-http",
  "litellm-infra-postgres",
+ "litellm-infra-secrets",
  "litellm-infra-telemetry",
+ "litellm-ports",
  "litellm-util",
  "proptest",
  "redis",

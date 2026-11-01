@@ -1,0 +1,21 @@
+[package]
+name = "litellm-infra-secrets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+litellm-ports.workspace = true
+litellm-domain.workspace = true
+litellm-util.workspace = true
+litellm-infra-http.workspace = true
+litellm-infra-cloud-auth.workspace = true
+moka.workspace = true
+jiff.workspace = true
+tokio.workspace = true
+thiserror.workspace = true

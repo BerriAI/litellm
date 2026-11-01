@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/util", "crates/domain", "crates/infra-postgres", "crates/infra-http", "crates/infra-cloud-auth", "crates/infra-telemetry", "xtask", "tests/test_suite"]
+members = ["crates/util", "crates/domain", "crates/infra-postgres", "crates/infra-http", "crates/infra-cloud-auth", "crates/ports", "crates/infra-secrets", "crates/infra-telemetry", "xtask", "tests/test_suite"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,6 +16,8 @@ litellm-infra-postgres = { path = "crates/infra-postgres" }
 litellm-infra-http = { path = "crates/infra-http" }
 litellm-infra-telemetry = { path = "crates/infra-telemetry" }
 litellm-infra-cloud-auth = { path = "crates/infra-cloud-auth" }
+litellm-ports = { path = "crates/ports" }
+litellm-infra-secrets = { path = "crates/infra-secrets" }
 xtask = { path = "xtask" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip", "arbitrary_precision"] }

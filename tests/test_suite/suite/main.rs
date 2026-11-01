@@ -23,5 +23,7 @@ mod infra_cloud_auth;
 
 mod infra_telemetry;
 
+mod infra_secrets;
+
 #[path = "../support/mod.rs"]
 mod support;
