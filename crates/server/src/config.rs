@@ -216,6 +216,8 @@ pub(crate) struct ServerSection {
     #[serde(deserialize_with = "de_duration")]
     pub(crate) header_read_timeout: Duration,
     pub(crate) inbound: InboundSection,
+    pub(crate) http1: Http1Section,
+    pub(crate) http2: Http2Section,
 }
 
 impl Default for ServerSection {
@@ -226,6 +228,8 @@ impl Default for ServerSection {
             shutdown_grace: Duration::from_secs(30),
             header_read_timeout: Duration::from_secs(10),
             inbound: InboundSection::default(),
+            http1: Http1Section::default(),
+            http2: Http2Section::default(),
         }
     }
 }
@@ -234,6 +238,62 @@ impl ServerSection {
     /// The externally visible base URL, when configured.
     pub(crate) fn public_base_url(&self) -> Option<&Url> {
         self.public_base_url.as_ref()
+    }
+}
+
+/// Smallest read buffer hyper accepts for HTTP/1 (it panics below it).
+const MIN_HTTP1_BUF: usize = 8192;
+
+/// HTTP/1.1 connection limits.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct Http1Section {
+    /// Largest read buffer, which bounds the request head (at least 8192).
+    #[serde(deserialize_with = "de_http1_buf")]
+    pub(crate) max_buf_size: usize,
+}
+
+impl Default for Http1Section {
+    fn default() -> Self {
+        Http1Section {
+            max_buf_size: 64 * 1024,
+        }
+    }
+}
+
+fn de_http1_buf<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    let size = usize::deserialize(d)?;
+    if size < MIN_HTTP1_BUF {
+        return Err(de::Error::custom(format!(
+            "must be at least {MIN_HTTP1_BUF}"
+        )));
+    }
+    Ok(size)
+}
+
+/// HTTP/2 (h2c) connection limits.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct Http2Section {
+    /// Interval of the PING that detects a dead peer.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) keep_alive_interval: Duration,
+    /// How long a PING may go unanswered before the connection is closed.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) keep_alive_timeout: Duration,
+    pub(crate) max_concurrent_streams: NonZeroU32,
+    /// Largest decoded header list of one request, in bytes.
+    pub(crate) max_header_list_size: NonZeroU32,
+}
+
+impl Default for Http2Section {
+    fn default() -> Self {
+        Http2Section {
+            keep_alive_interval: Duration::from_secs(30),
+            keep_alive_timeout: Duration::from_secs(10),
+            max_concurrent_streams: NonZeroU32::new(256).unwrap_or(NonZeroU32::MIN),
+            max_header_list_size: NonZeroU32::new(64 * 1024).unwrap_or(NonZeroU32::MIN),
+        }
     }
 }
 

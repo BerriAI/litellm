@@ -14,7 +14,9 @@ listen = "0.0.0.0:4000"
 # public_base_url = "https://gateway.example.com"
 # On SIGTERM/SIGINT: how long in-flight requests may finish after the listener closed.
 shutdown_grace = "30s"
-# A connection that has not sent its complete request headers within this time is closed.
+# A connection that has not delivered its first complete request head (HTTP/1.1 or HTTP/2,
+# protocol detection included) within this time is closed; for HTTP/1.1 it also bounds every
+# later request head on a keep-alive connection.
 header_read_timeout = "10s"
 
 [server.inbound]
@@ -25,6 +27,20 @@ max_concurrency = 4096
 # Allowed CORS origins per plane; empty adds no CORS layer. Invalid header values are rejected.
 data_plane_cors_origins = []
 admin_cors_origins = []
+
+[server.http1]
+# Largest HTTP/1.1 read buffer in bytes, which bounds a request head (at least 8192).
+max_buf_size = 65536
+
+[server.http2]
+# HTTP/2 (h2c, prior knowledge) is served on the same port.
+# Interval of the PING that detects a dead peer, and how long it may go unanswered.
+keep_alive_interval = "30s"
+keep_alive_timeout = "10s"
+# Concurrent streams per connection.
+max_concurrent_streams = 256
+# Largest decoded header list of one request, in bytes.
+max_header_list_size = 65536
 
 [log]
 # tracing filter directive, e.g. "info" or "litellm=debug,warn". Hot-reloadable.
