@@ -7,6 +7,7 @@ pub mod admission;
 pub mod billing;
 pub mod catalog;
 pub mod config;
+pub mod end_users;
 pub mod jobs;
 pub mod ops;
 pub mod secrets;

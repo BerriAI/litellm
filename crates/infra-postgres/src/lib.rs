@@ -6,6 +6,7 @@ pub mod billing;
 pub mod catalog;
 pub mod credentials;
 pub mod durability;
+pub mod end_users;
 pub mod error;
 pub mod ids;
 pub mod instances;

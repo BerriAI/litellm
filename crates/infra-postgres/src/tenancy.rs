@@ -25,6 +25,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::billing::refresh_limit_copies;
+use crate::end_users::notify_end_user;
 use crate::ids::{from_uuid, to_uuid};
 use crate::pools::PgPools;
 use crate::revision::bump;
@@ -492,8 +493,13 @@ impl TenancyRepo for PgTenancyRepo {
                 let version = u64::try_from(v).map_err(persistence)?;
                 let old = stored_policy(old)?;
                 refresh_copies(&mut tx, target, old.as_ref(), policy, version).await?;
-                if !matches!(target, LimitTarget::EndUser(_)) {
-                    bump_org(&mut tx, org).await?;
+                // End users are not part of the configuration snapshot: their change evicts the
+                // EndUser cache entry instead of bumping the organization (D16).
+                match target {
+                    LimitTarget::EndUser(id) => notify_end_user(&mut tx, org, id)
+                        .await
+                        .map_err(persistence)?,
+                    _ => bump_org(&mut tx, org).await?,
                 }
                 let (kind, id) = limit_target_name(target);
                 let what = Audited {
