@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 //! Workspace automation tasks (subcommands are added by later tasks).
 
+pub mod catalog_sync;
 pub mod db;
 pub mod deps;
 pub mod repo;
@@ -49,4 +50,7 @@ pub enum XtaskError {
     /// A database name outside the owned `litellm_rust_*` namespace was refused.
     #[error("refusing to touch foreign database `{0}`")]
     ForeignDatabase(String),
+    /// A catalog refresh failed (fetch, parse or integrity).
+    #[error("catalog sync failed: {0}")]
+    Catalog(#[from] catalog_sync::CatalogSyncError),
 }
