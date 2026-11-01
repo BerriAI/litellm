@@ -493,6 +493,7 @@ async fn uncertain_keeps_reservation_and_counts_backlog() {
 #[tokio::test]
 async fn resolve_writes_resolution_and_releases() {
     bounded(async {
+        let cap = SpanCapture::install();
         let l = Ledger::open("billing_resolve", 2).await;
         let deployment = l.deployment().await;
         let actor = UserId::new(l.tenant.user);
@@ -515,6 +516,13 @@ async fn resolve_writes_resolution_and_releases() {
                 current: lease.generation
             }
         );
+        assert!(matches!(
+            l.repo
+                .resolve(op, lease, money("-0.01"), evidence.clone(), actor)
+                .await
+                .unwrap_err(),
+            BillingError::InvalidBatch(_)
+        ));
         assert_eq!(
             l.repo
                 .resolve(op, lease, money("0.20"), evidence.clone(), actor)
@@ -604,6 +612,16 @@ async fn resolve_writes_resolution_and_releases() {
         );
         assert_eq!(backlog(&l, deployment).await, Some(0));
         assert_eq!(l.count(Table::SpendEvents).await, 1);
+        // Stale and negative attempts stop after S1; then the settled and the not-executed
+        // resolutions.
+        assert_eq!(
+            statement_counts(&cap, "billing.resolve_txn"),
+            vec![counted(2, 0), counted(2, 0), counted(5, 2), counted(4, 1)]
+        );
+        assert_eq!(
+            statement_counts(&cap, "billing.take_over_txn"),
+            vec![counted(3, 0), counted(3, 0)]
+        );
         l.close().await;
     })
     .await;
@@ -1190,6 +1208,113 @@ async fn evidence_needs_an_uncertain_operation_and_estimates_need_estimated_usag
                 event: "take_over"
             }
         );
+        // A dispatched call stays with its gateway: the refusal bumps no generation.
+        assert_eq!(
+            l.repo
+                .take_over(op.id, InstanceId::new(Ulid::new()))
+                .await
+                .unwrap_err(),
+            BillingError::InvalidTransition {
+                from: "dispatched",
+                event: "take_over"
+            }
+        );
+        let generation = sqlx::query_scalar!(
+            "SELECT lease_generation FROM billing_operations WHERE id = $1",
+            to_uuid(op.id.ulid())
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(u64::try_from(generation).unwrap(), lease.generation);
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn metered_only_settlement_locks_no_account() {
+    bounded(async {
+        let cap = SpanCapture::install();
+        let l = Ledger::open("billing_metered_only_settle", 2).await;
+        let mut batch = l.batch(team_budget(&l, "1.00"), "0.20");
+        batch.ops[0].charge = ChargePolicy::MeteredOnly;
+        let op = l.repo.admit(batch).await.unwrap().ops[0].id;
+        let lease = dispatch(&l, op).await;
+        settle_one(
+            &l,
+            Some(lease),
+            settlement(&l, op, money("0.20"), SettlementBasis::Authoritative),
+        )
+        .await;
+        // BEGIN + S1 + S3 + S4: no billable reservation moves, so no account is locked.
+        assert_eq!(
+            statement_counts(&cap, "billing.settle_txn"),
+            vec![counted(4, 0)]
+        );
+        assert_eq!(l.state(op).await, "settled");
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn racing_accrual_of_one_key_is_a_retryable_conflict() {
+    bounded(async {
+        let l = Ledger::open("billing_accrue_conflict", 2).await;
+        let request = RequestId::from_ulid(Ulid::new());
+        let mut spec = l.op(request, 0, "0.10", ChargePolicy::Billable);
+        let container = ContainerId::new(Ulid::new());
+        spec.role = OperationRole::StorageAccrual;
+        spec.origin = UsageOrigin::System;
+        spec.resource = ResourceRef::Container(container);
+        let accrual = Accrual {
+            attribution: l.attribution(l.tenant),
+            budgets: Vec::new(),
+            spec,
+            detail: UsageDetail::Storage {
+                resource: container,
+                day: Date::constant(2026, 11, 1),
+                usage: Usage::estimated(),
+            },
+            cost: CostBreakdown {
+                total: money("0.10"),
+                lines: Vec::new(),
+                price_missing: BTreeSet::new(),
+                price_tier_fallback: BTreeSet::new(),
+                price_version: l.price,
+            },
+        };
+        // Another transaction holds an uncommitted operation of the same key.
+        let mut rival = l.pool.begin().await.unwrap();
+        sqlx::query!(
+            "INSERT INTO billing_operations
+               (id, request_id, attempt_index, part_index, slot, role, charge_policy, origin,
+                settlement_contract, state, org_id, team_id, resource_kind, resource_id,
+                catalog_version_id, overrides_revision, upper_bound, bound_units, period_anchor,
+                event_id, event_at)
+             VALUES ($1, $2, 0, 0, 0, 'storage_accrual', 'billable', 'system', 'metered',
+                     'reserved', $3, $4, 'container', $5, $6, 0, 0.10, '{}'::jsonb, now(), $7,
+                     now())",
+            to_uuid(Ulid::new()),
+            to_uuid(request.ulid()),
+            to_uuid(l.tenant.org),
+            to_uuid(l.tenant.team),
+            to_uuid(container.ulid()),
+            to_uuid(l.price.catalog.ulid()),
+            to_uuid(Ulid::new())
+        )
+        .execute(&mut *rival)
+        .await
+        .unwrap();
+        let commit = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            rival.commit().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(l.repo.accrue(accrual), commit);
+        assert_eq!(result.unwrap_err(), BillingError::Conflict);
+        assert_eq!(l.count(Table::Operations).await, 1);
+        assert_eq!(l.count(Table::SpendEvents).await, 0);
         l.close().await;
     })
     .await;

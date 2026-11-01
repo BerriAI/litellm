@@ -15,7 +15,9 @@ mod settle;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use litellm_domain::billing::{BillingEvent, BillingOpState, SettlementBasis};
+use litellm_domain::billing::{
+    BillingEvent, BillingOpState, SettlementBasis, take_over as domain_take_over,
+};
 use litellm_domain::cost::apply::CostBreakdown;
 use litellm_domain::cost::bound::UpperBound;
 use litellm_domain::ids::{
@@ -38,7 +40,7 @@ use self::settle::{Item, Metered, Payload, Resolution};
 use crate::error::DbError;
 use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros};
 use crate::pools::PgPools;
-use crate::tenancy::{Audited, write_audit};
+use crate::tenancy::{Audited, write_audit, write_audit_details};
 
 pub use admit::refresh_limit_copies;
 
@@ -456,14 +458,10 @@ async fn dispatch(
     })
 }
 
-/// States whose lease can be taken over: a dispatched call (recovery, §8.7) and an uncertain
-/// operation (manual resolution, §8.7.1). A reserved operation has no lease yet, an async one is
-/// fenced by its poll generation, a final one has nothing left to write.
-const TAKE_OVER_STATES: [BillingOpState; 2] =
-    [BillingOpState::Dispatched, BillingOpState::Uncertain];
-
-/// `BEGIN` + one statement: the operation's lease moves to `owner` with generation + 1 and a new
-/// `lease_until` (D7), so every later write of the previous holder is fenced (§8.7.1).
+/// `BEGIN` + S1 the operation `FOR UPDATE` + S2 the take-over: when the domain allows it
+/// (`billing::take_over`, only an uncertain operation in P2) the lease moves to `owner` with
+/// generation + 1 and a new `lease_until` (D7), so every later write of the previous holder is
+/// fenced (§8.7.1). A refused take-over writes nothing.
 async fn take_over(
     pool: &PgPool,
     cfg: BillingConfig,
@@ -472,45 +470,9 @@ async fn take_over(
     n: &mut Statements,
 ) -> Result<Lease, BillingError> {
     let ttl_us = duration_to_micros(cfg.lease_ttl).map_err(persistence)?;
-    let states: Vec<String> = TAKE_OVER_STATES
-        .iter()
-        .map(|state| state.name().to_owned())
-        .collect();
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;
-    n.sent();
-    let row = sqlx::query!(
-        r#"WITH cur AS (SELECT id, state FROM billing_operations WHERE id = $1 FOR UPDATE),
-                up AS (UPDATE billing_operations o
-                          SET lease_owner = $2, lease_generation = o.lease_generation + 1,
-                              lease_until = clock_timestamp() + $3::bigint * interval '1 microsecond'
-                         FROM cur
-                        WHERE o.id = cur.id AND cur.state = ANY($4)
-                    RETURNING o.lease_generation)
-           SELECT cur.state, (SELECT lease_generation FROM up) AS "generation?" FROM cur"#,
-        to_uuid(op.ulid()),
-        to_uuid(owner.ulid()),
-        ttl_us,
-        &states
-    )
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(persistence)?;
-    let lease = match row {
-        None => Err(BillingError::NotFound(op)),
-        Some(row) => match row.generation {
-            Some(generation) => {
-                generation_of(generation).map(|generation| Lease { owner, generation })
-            }
-            None => match parse_state(&row.state) {
-                Ok(state) => Err(BillingError::InvalidTransition {
-                    from: state.name(),
-                    event: "take_over",
-                }),
-                Err(e) => Err(persistence(e)),
-            },
-        },
-    };
+    let lease = take_over_in(&mut tx, ttl_us, op, owner, n).await;
     match lease {
         Ok(lease) => {
             tx.commit().await.map_err(persistence)?;
@@ -523,8 +485,52 @@ async fn take_over(
     }
 }
 
+async fn take_over_in(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    ttl_us: i64,
+    op: OperationId,
+    owner: InstanceId,
+    n: &mut Statements,
+) -> Result<Lease, BillingError> {
+    let id = to_uuid(op.ulid());
+    n.sent();
+    let state = sqlx::query_scalar!(
+        "SELECT state FROM billing_operations WHERE id = $1 FOR UPDATE",
+        id
+    )
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(persistence)?
+    .ok_or(BillingError::NotFound(op))?;
+    let from = parse_state(&state).map_err(persistence)?;
+    domain_take_over(from).map_err(|e| BillingError::InvalidTransition {
+        from: e.from,
+        event: e.event,
+    })?;
+    n.sent();
+    let generation = sqlx::query_scalar!(
+        "UPDATE billing_operations
+            SET lease_owner = $2, lease_generation = lease_generation + 1,
+                lease_until = clock_timestamp() + $3::bigint * interval '1 microsecond'
+          WHERE id = $1
+         RETURNING lease_generation",
+        id,
+        to_uuid(owner.ulid()),
+        ttl_us
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(persistence)?;
+    Ok(Lease {
+        owner,
+        generation: generation_of(generation)?,
+    })
+}
+
 /// `BEGIN` + S1 the account `FOR UPDATE` + S2 `adjustments += amount` with its
-/// `budget_adjustments` row + S3 the audit record (§8.11.3). The limit copies and their policy
+/// `budget_adjustments` row, reading the org (and team) owning the account's scope + S3 the audit
+/// record with the amount and reason (§8.11.3). Scopes without an owning org row (tags, model
+/// groups, ...) audit without org. The limit copies and their policy
 /// version are untouched: admission reads `adjustments` under the same lock (plan review 6). An
 /// adjustment never creates an account (its limit copies would be unknown).
 async fn adjust_budget(
@@ -560,32 +566,63 @@ async fn adjust_budget(
         return Err(BillingError::AccountNotFound(account.canonical()));
     }
     n.sent();
-    sqlx::query!(
-        "WITH acc AS (
-           UPDATE budget_accounts SET adjustments = adjustments + $2, updated_at = clock_timestamp()
-            WHERE id = $1 RETURNING id)
-         INSERT INTO budget_adjustments (id, account_id, amount, reason, actor_user_id)
-         SELECT $3, acc.id, $2, $4, $5 FROM acc",
+    let scope_id = account.scope.id.parse::<ulid::Ulid>().ok().map(to_uuid);
+    let owner = sqlx::query!(
+        r#"WITH acc AS (
+             UPDATE budget_accounts SET adjustments = adjustments + $2, updated_at = clock_timestamp()
+              WHERE id = $1 RETURNING id),
+           adj AS (
+             INSERT INTO budget_adjustments (id, account_id, amount, reason, actor_user_id)
+             SELECT $3, acc.id, $2, $4, $5 FROM acc RETURNING 1 AS one)
+           SELECT (SELECT count(*) FROM adj) AS "adjusted!",
+                  CASE $6::text
+                    WHEN 'org' THEN $7::uuid
+                    WHEN 'team' THEN (SELECT org_id FROM teams WHERE id = $7::uuid)
+                    WHEN 'project' THEN (SELECT org_id FROM projects WHERE id = $7::uuid)
+                    WHEN 'key' THEN (SELECT org_id FROM api_keys WHERE id = $7::uuid)
+                    WHEN 'membership' THEN (SELECT org_id FROM memberships WHERE id = $7::uuid)
+                    WHEN 'end_user' THEN (SELECT org_id FROM end_users WHERE id = $7::uuid)
+                  END AS "org_id?",
+                  CASE $6::text
+                    WHEN 'team' THEN $7::uuid
+                    WHEN 'project' THEN (SELECT team_id FROM projects WHERE id = $7::uuid)
+                    WHEN 'key' THEN (SELECT team_id FROM api_keys WHERE id = $7::uuid)
+                    WHEN 'membership' THEN (SELECT team_id FROM memberships WHERE id = $7::uuid)
+                  END AS "team_id?""#,
         id,
         amount.amount(),
         to_uuid(ulid::Ulid::new()),
         reason,
-        to_uuid(actor.ulid())
+        to_uuid(actor.ulid()),
+        account.scope.kind.as_str(),
+        scope_id
     )
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await
     .map_err(persistence)?;
+    if owner.adjusted != 1 {
+        tx.rollback().await.map_err(persistence)?;
+        return Err(persistence(format!(
+            "the adjustment wrote {} rows, expected 1",
+            owner.adjusted
+        )));
+    }
     n.sent();
-    write_audit(
+    write_audit_details(
         &mut tx,
         &user_audit(actor),
         Audited {
             action: "budget.adjust",
             target_kind: "budget_account",
             target_id: id.to_string(),
-            org: None,
-            team: None,
+            org: owner.org_id.map(|org| OrgId::new(from_uuid(org))),
+            team: owner.team_id.map(|team| TeamId::new(from_uuid(team))),
         },
+        &serde_json::json!({
+            "account": account.canonical(),
+            "amount": amount,
+            "reason": reason,
+        }),
     )
     .await
     .map_err(persistence)?;

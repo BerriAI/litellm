@@ -159,7 +159,9 @@ impl<R: BillingRepo> Billing<R> {
 
     /// Resolves an uncertain operation at the verified amount, for an actor holding
     /// `billing:resolve` on it (§8.7.1, R10): authorization against the operation's stored
-    /// org/team/project, then a take-over of its lease by this instance, then the resolution.
+    /// org/team/project, then a take-over of its lease by this instance (only an uncertain
+    /// operation can be taken over; a dispatched one is refused before any write), then the
+    /// resolution.
     pub async fn resolve_as(
         &self,
         actor: &Subject,

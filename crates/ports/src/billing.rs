@@ -124,9 +124,10 @@ pub enum AdmitError {
     #[error("invalid admission batch: {0}")]
     InvalidBatch(&'static str),
     /// `rebound` on an operation that does not exist, cannot be rebound in its state, or
-    /// presents a stale lease.
+    /// presents a stale lease: only `BillingError::{NotFound, InvalidTransition,
+    /// StaleGeneration}` (a persistence failure is `AdmitError::Persistence`).
     #[error(transparent)]
-    Billing(#[from] BillingError),
+    Billing(BillingError),
     #[error("persistence error: {0}")]
     Persistence(String),
 }
@@ -163,6 +164,10 @@ pub enum BillingError {
     /// The actor may not perform the billing action (`billing:resolve`, §8.7.1).
     #[error("forbidden")]
     Forbidden,
+    /// The same operation is being created concurrently in another transaction (a racing
+    /// accrual of one key); retrying reads its result.
+    #[error("the operation is being created concurrently")]
+    Conflict,
     /// No `budget_accounts` row has this natural key (an adjustment never creates one).
     #[error("budget account {0} not found")]
     AccountNotFound(String),
@@ -285,8 +290,9 @@ pub trait BillingRepo: Send + Sync {
         evidence: serde_json::Value,
     ) -> impl Future<Output = Result<SettleOutcome, BillingError>> + Send;
 
-    /// Takes over the lease of a dispatched or uncertain operation for `owner` (generation + 1),
-    /// fencing every later write of the previous holder (§8.7.1).
+    /// Takes over the lease of an operation the domain lets be taken over (`billing::take_over`:
+    /// an uncertain one in P2) for `owner` (generation + 1), fencing every later write of the
+    /// previous holder (§8.7.1); a refused take-over writes nothing.
     fn take_over(
         &self,
         op: OperationId,

@@ -3,8 +3,8 @@
 //! transition, fencing and outcome come from the domain state machine; the account deltas,
 //! alert thresholds, rollup rows (D22), usage events, uncertain backlog counts (D9) and contract
 //! overage (R8) are computed between the account lock and S3, so at most two statements follow
-//! the `budget_accounts` lock. S2 runs only when a transition settles or releases a reservation,
-//! S4 only when there is an outbox row or a contract pause to write.
+//! the `budget_accounts` lock. S2 runs only when a transition settles or releases a billable
+//! reservation, S4 only when there is an outbox row or a contract pause to write.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -302,7 +302,7 @@ fn item_op(a: &Applied) -> OperationId {
     OperationId::new(from_uuid(a.row.id))
 }
 
-/// S2 (when a reservation moves), S3 and S4 (when there is something to emit) of the applied
+/// S2 (when a billable reservation moves), S3 and S4 (when there is something to emit) of the applied
 /// transitions.
 async fn write(
     tx: &mut Transaction<'static, Postgres>,
@@ -312,13 +312,13 @@ async fn write(
     if applied.is_empty() {
         return Ok(());
     }
+    let billable: Vec<Uuid> = applied
+        .iter()
+        .filter(|a| a.moves_reservations() && a.charge.counts_toward_budget())
+        .map(|a| a.row.id)
+        .collect();
     let mut held = Vec::new();
-    if applied.iter().any(Applied::moves_reservations) {
-        let billable: Vec<Uuid> = applied
-            .iter()
-            .filter(|a| a.moves_reservations() && a.charge.counts_toward_budget())
-            .map(|a| a.row.id)
-            .collect();
+    if !billable.is_empty() {
         n.sent_lock();
         held = lock_accounts(tx, &billable).await?;
         n.lock_acquired();
@@ -396,6 +396,11 @@ fn decide(row: OpRow, item: Item, presented: u64) -> Result<Decision, BillingErr
         ),
         (BillingOpState::Settled, ReservationEffect::ConvertToSettled, Payload::Resolution(r)) => {
             let verified = r.verified.ok_or_else(invalid)?;
+            if verified.is_negative() {
+                return Err(BillingError::InvalidBatch(
+                    "a verified amount is never negative",
+                ));
+            }
             (Effect::Settle(Box::new(resolved(&row, verified)?)), Some(r))
         }
         (BillingOpState::Uncertain, ReservationEffect::Keep, Payload::Usage(m)) => (
@@ -1634,7 +1639,7 @@ async fn create_accrual(
         (Some(op), Some(state), _, _) => (state, found.existing_amount, op),
         (None, _, Some(op), Some(state)) => (state, found.archived_amount, op),
         _ => {
-            return Err(persistence("the accrual is being created concurrently"));
+            return Err(BillingError::Conflict);
         }
     };
     let state = parse_state(&state).map_err(persistence)?;

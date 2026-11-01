@@ -699,7 +699,7 @@ async fn rebound_in(
     .fetch_optional(&mut **tx)
     .await
     .map_err(persistence)?
-    .ok_or(BillingError::NotFound(op))?;
+    .ok_or(AdmitError::Billing(BillingError::NotFound(op)))?;
     let from: BillingOpState = parse(&row.state, "billing_operations.state")?;
     let contract: SettlementContract = parse(
         &row.settlement_contract,
@@ -711,7 +711,7 @@ async fn rebound_in(
     };
     match transition(Some(from), &BillingEvent::Rebound, contract) {
         Ok(BillingOutcome::Applied(step)) if step.effect == ReservationEffect::Increase => {}
-        Ok(_) | Err(_) => return Err(invalid.into()),
+        Ok(_) | Err(_) => return Err(AdmitError::Billing(invalid)),
     }
     let presented = lease.map_or(0, |lease| lease.generation);
     let current = u64::try_from(row.lease_generation)
@@ -719,7 +719,10 @@ async fn rebound_in(
     if fencing(Some(from), &BillingEvent::Rebound) == Fencing::LeaseGeneration
         && presented != current
     {
-        return Err(BillingError::StaleGeneration { presented, current }.into());
+        return Err(AdmitError::Billing(BillingError::StaleGeneration {
+            presented,
+            current,
+        }));
     }
     let admitted = PriceVersion {
         catalog: CatalogVersionId::new(from_uuid(row.catalog_version_id)),
