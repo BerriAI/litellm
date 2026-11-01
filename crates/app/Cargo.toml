@@ -23,4 +23,3 @@ moka = { workspace = true, features = ["future"] }
 zeroize.workspace = true
 litellm-domain.workspace = true
 litellm-ports.workspace = true
-litellm-util.workspace = true
