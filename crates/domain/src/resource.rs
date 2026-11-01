@@ -3,6 +3,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use ulid::Ulid;
 
 use crate::ids::{
     AgentId, ContainerId, GuardrailId, McpServerId, McpToolId, ModelGroupId, PassthroughEndpointId,
@@ -24,22 +25,18 @@ pub enum ResourceKind {
     SandboxProfile,
 }
 
-impl ResourceKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            ResourceKind::ModelGroup => "model_group",
-            ResourceKind::McpServer => "mcp_server",
-            ResourceKind::McpTool => "mcp_tool",
-            ResourceKind::SearchTool => "search_tool",
-            ResourceKind::VectorStore => "vector_store",
-            ResourceKind::Guardrail => "guardrail",
-            ResourceKind::Agent => "agent",
-            ResourceKind::Passthrough => "passthrough",
-            ResourceKind::Container => "container",
-            ResourceKind::SandboxProfile => "sandbox_profile",
-        }
-    }
-}
+persisted_names!(ResourceKind, as_str, {
+    ModelGroup => "model_group",
+    McpServer => "mcp_server",
+    McpTool => "mcp_tool",
+    SearchTool => "search_tool",
+    VectorStore => "vector_store",
+    Guardrail => "guardrail",
+    Agent => "agent",
+    Passthrough => "passthrough",
+    Container => "container",
+    SandboxProfile => "sandbox_profile",
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,6 +66,37 @@ impl ResourceRef {
             ResourceRef::Passthrough(_) => ResourceKind::Passthrough,
             ResourceRef::Container(_) => ResourceKind::Container,
             ResourceRef::SandboxProfile(_) => ResourceKind::SandboxProfile,
+        }
+    }
+
+    /// Rebuilds a reference from its persisted `kind` and `id` columns.
+    pub fn from_parts(kind: ResourceKind, id: Ulid) -> ResourceRef {
+        match kind {
+            ResourceKind::ModelGroup => ResourceRef::ModelGroup(ModelGroupId::new(id)),
+            ResourceKind::McpServer => ResourceRef::McpServer(McpServerId::new(id)),
+            ResourceKind::McpTool => ResourceRef::McpTool(McpToolId::new(id)),
+            ResourceKind::SearchTool => ResourceRef::SearchTool(SearchToolId::new(id)),
+            ResourceKind::VectorStore => ResourceRef::VectorStore(VectorStoreId::new(id)),
+            ResourceKind::Guardrail => ResourceRef::Guardrail(GuardrailId::new(id)),
+            ResourceKind::Agent => ResourceRef::Agent(AgentId::new(id)),
+            ResourceKind::Passthrough => ResourceRef::Passthrough(PassthroughEndpointId::new(id)),
+            ResourceKind::Container => ResourceRef::Container(ContainerId::new(id)),
+            ResourceKind::SandboxProfile => ResourceRef::SandboxProfile(SandboxProfileId::new(id)),
+        }
+    }
+
+    pub fn id(&self) -> Ulid {
+        match self {
+            ResourceRef::ModelGroup(id) => id.ulid(),
+            ResourceRef::McpServer(id) => id.ulid(),
+            ResourceRef::McpTool(id) => id.ulid(),
+            ResourceRef::SearchTool(id) => id.ulid(),
+            ResourceRef::VectorStore(id) => id.ulid(),
+            ResourceRef::Guardrail(id) => id.ulid(),
+            ResourceRef::Agent(id) => id.ulid(),
+            ResourceRef::Passthrough(id) => id.ulid(),
+            ResourceRef::Container(id) => id.ulid(),
+            ResourceRef::SandboxProfile(id) => id.ulid(),
         }
     }
 }

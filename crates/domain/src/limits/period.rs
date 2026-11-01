@@ -47,3 +47,10 @@ pub fn period_id(period: BudgetPeriod, at: Timestamp) -> String {
         BudgetPeriod::Total => "total".to_string(),
     }
 }
+
+persisted_names!(BudgetPeriod, name, {
+    Day => "day",
+    Week => "week",
+    Month => "month",
+    Total => "total",
+});

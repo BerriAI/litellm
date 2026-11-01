@@ -14,6 +14,8 @@ pub enum LimitPolicyError {
     NegativeLimit { field: &'static str },
     #[error("soft_limit must not exceed hard_limit")]
     SoftAboveHard,
+    #[error("{field} exceeds the supported maximum")]
+    RateTooLarge { field: &'static str },
 }
 
 /// `hard_limit = 0` means calls are forbidden; `None` means unlimited.
@@ -78,15 +80,78 @@ pub enum TpmBasis {
     Total,
 }
 
+/// Largest `rpm`/`tpm`/`tpd`: keeps every limiter intermediate below 2^53, which the Redis Lua
+/// doubles represent exactly (the window is a fixed 60 000 ms).
+pub const RATE_LIMIT_MAX: u64 = 10_000_000_000;
+
+/// Largest `max_concurrency`.
+pub const MAX_CONCURRENCY_MAX: u32 = 1_000_000;
+
+/// When a rate limit applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
+pub enum Enforce {
+    #[default]
+    Always,
+    OnUpstreamPressure,
+}
+
+/// Deserialization rejects values above `RATE_LIMIT_MAX` / `MAX_CONCURRENCY_MAX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(try_from = "RateLimitsShape")]
 pub struct RateLimits {
     pub rpm: Option<u64>,
     pub tpm: Option<u64>,
-    #[serde(default)]
     pub tpm_basis: TpmBasis,
     pub max_concurrency: Option<u32>,
     pub tpd: Option<u64>,
+    pub enforce: Enforce,
+    pub count_cache_read: bool,
+}
+
+/// The wire shape of `RateLimits` before validation.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RateLimitsShape {
+    rpm: Option<u64>,
+    tpm: Option<u64>,
+    #[serde(default)]
+    tpm_basis: TpmBasis,
+    max_concurrency: Option<u32>,
+    tpd: Option<u64>,
+    #[serde(default)]
+    enforce: Enforce,
+    #[serde(default)]
+    count_cache_read: bool,
+}
+
+impl TryFrom<RateLimitsShape> for RateLimits {
+    type Error = LimitPolicyError;
+
+    fn try_from(shape: RateLimitsShape) -> Result<RateLimits, LimitPolicyError> {
+        for (field, value) in [("rpm", shape.rpm), ("tpm", shape.tpm), ("tpd", shape.tpd)] {
+            if value.is_some_and(|v| v > RATE_LIMIT_MAX) {
+                return Err(LimitPolicyError::RateTooLarge { field });
+            }
+        }
+        if shape
+            .max_concurrency
+            .is_some_and(|v| v > MAX_CONCURRENCY_MAX)
+        {
+            return Err(LimitPolicyError::RateTooLarge {
+                field: "max_concurrency",
+            });
+        }
+        Ok(RateLimits {
+            rpm: shape.rpm,
+            tpm: shape.tpm,
+            tpm_basis: shape.tpm_basis,
+            max_concurrency: shape.max_concurrency,
+            tpd: shape.tpd,
+            enforce: shape.enforce,
+            count_cache_read: shape.count_cache_read,
+        })
+    }
 }
 
 /// Every invariant of a policy is a budget invariant, and each `Budget` validates while it
@@ -101,4 +166,7 @@ pub struct LimitPolicy {
     /// JSON has no non-string map keys, so this is a sequence of `[ref, budget]` pairs.
     #[serde(default, with = "crate::serde_pairs")]
     pub resource_budgets: BTreeMap<ResourceRef, Budget>,
+    /// Per-resource (model-level) rate limits, same pair shape as `resource_budgets`.
+    #[serde(default, with = "crate::serde_pairs")]
+    pub resource_rates: BTreeMap<ResourceRef, RateLimits>,
 }

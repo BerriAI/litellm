@@ -22,24 +22,19 @@ pub enum ScopeKind {
     ShadowEvalJob,
 }
 
-impl ScopeKind {
-    /// The snake_case name, identical to the serde spelling.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            ScopeKind::Key => "key",
-            ScopeKind::Project => "project",
-            ScopeKind::Team => "team",
-            ScopeKind::Membership => "membership",
-            ScopeKind::Org => "org",
-            ScopeKind::EndUser => "end_user",
-            ScopeKind::Tag => "tag",
-            ScopeKind::ModelGroup => "model_group",
-            ScopeKind::AgentSession => "agent_session",
-            ScopeKind::McpServer => "mcp_server",
-            ScopeKind::ShadowEvalJob => "shadow_eval_job",
-        }
-    }
-}
+persisted_names!(ScopeKind, as_str, {
+    Key => "key",
+    Project => "project",
+    Team => "team",
+    Membership => "membership",
+    Org => "org",
+    EndUser => "end_user",
+    Tag => "tag",
+    ModelGroup => "model_group",
+    AgentSession => "agent_session",
+    McpServer => "mcp_server",
+    ShadowEvalJob => "shadow_eval_job",
+});
 
 impl fmt::Display for ScopeKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
