@@ -1,5 +1,7 @@
 use jiff::{SignedDuration, Timestamp};
-use litellm_domain::authz::{Role, RoleGrant, RoleScope, Target, role_ceiling_allows};
+use litellm_domain::authz::{
+    Role, RoleGrant, RoleScope, Target, may_manage_member, role_ceiling_allows,
+};
 use litellm_domain::ids::{OrgId, ProjectId, TeamId};
 use litellm_domain::keys::{
     KeyFormatError, KeyHash, KeyTimes, RotationPolicy, hash_matches, lifecycle_due, parse_key,
@@ -413,4 +415,53 @@ fn role_names_round_trip() {
     }
     assert_eq!(Role::BillingAdmin.name(), "billing_admin");
     assert!("root".parse::<Role>().is_err());
+}
+
+#[test]
+fn may_manage_member_requires_outranking_every_role_reaching_the_target() {
+    let org_admin = [grant(Role::OrgAdmin, org(9))];
+    let team_admin = [grant(Role::TeamAdmin, team(1))];
+    let platform_admin = [grant(Role::PlatformAdmin, PLATFORM)];
+    let at_team = at(9, 1, 0);
+
+    // A platform role always reaches: only a platform admin may touch its holder.
+    let platform_member = [grant(Role::PlatformAdmin, PLATFORM)];
+    assert!(!may_manage_member(&org_admin, &platform_member, &at_team));
+    assert!(may_manage_member(
+        &platform_admin,
+        &platform_member,
+        &at_team
+    ));
+    let viewer_member = [grant(Role::PlatformViewer, PLATFORM)];
+    assert!(!may_manage_member(&org_admin, &viewer_member, &at_team));
+
+    // The org's admin is above a team admin, not above another org admin.
+    let org_member = [grant(Role::OrgAdmin, org(9))];
+    assert!(!may_manage_member(&team_admin, &org_member, &at_team));
+    assert!(may_manage_member(&org_admin, &org_member, &at_team));
+
+    // Roles that do not reach the target are irrelevant.
+    let elsewhere = [
+        grant(Role::OrgAdmin, org(8)),
+        grant(Role::TeamAdmin, team(2)),
+        grant(Role::ProjectAdmin, project(5)),
+    ];
+    assert!(may_manage_member(&team_admin, &elsewhere, &at_team));
+    assert!(may_manage_member(&team_admin, &[], &at_team));
+
+    // Team and project roles at the target are judged at their own level.
+    let team_member = [grant(Role::TeamAdmin, team(1))];
+    assert!(may_manage_member(&team_admin, &team_member, &at_team));
+    assert!(!may_manage_member(
+        &[grant(Role::Member, team(1))],
+        &team_member,
+        &at_team
+    ));
+    let project_member = [grant(Role::ProjectAdmin, project(5))];
+    assert!(may_manage_member(&org_admin, &project_member, &at(9, 1, 5)));
+    assert!(!may_manage_member(
+        &[grant(Role::ProjectAdmin, project(6))],
+        &project_member,
+        &at(9, 1, 5)
+    ));
 }

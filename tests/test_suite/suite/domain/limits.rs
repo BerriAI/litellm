@@ -414,3 +414,59 @@ fn week_start_at_minimum_timestamp_is_exact() {
         "-009999-01-01"
     );
 }
+
+#[test]
+fn validate_checks_a_policy_built_in_memory() {
+    assert_eq!(LimitPolicy::default().validate(), Ok(()));
+    let soft_above = LimitPolicy {
+        budget: Some(budget(Some("1"), Some("2"))),
+        ..Default::default()
+    };
+    assert_eq!(soft_above.validate(), Err(LimitPolicyError::SoftAboveHard));
+
+    let mut negative_resource = LimitPolicy::default();
+    negative_resource
+        .resource_budgets
+        .insert(mg(1), budget(Some("-1"), None));
+    assert_eq!(
+        negative_resource.validate(),
+        Err(LimitPolicyError::NegativeLimit {
+            field: "hard_limit"
+        })
+    );
+
+    let rate = LimitPolicy {
+        rate: Some(RateLimits {
+            tpd: Some(RATE_LIMIT_MAX + 1),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        rate.validate(),
+        Err(LimitPolicyError::RateTooLarge { field: "tpd" })
+    );
+    let mut resource_rate = LimitPolicy::default();
+    resource_rate.resource_rates.insert(
+        mg(1),
+        RateLimits {
+            max_concurrency: Some(1_000_001),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        resource_rate.validate(),
+        Err(LimitPolicyError::RateTooLarge {
+            field: "max_concurrency"
+        })
+    );
+    let fine = LimitPolicy {
+        budget: Some(budget(Some("2"), Some("1"))),
+        rate: Some(RateLimits {
+            rpm: Some(RATE_LIMIT_MAX),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(fine.validate(), Ok(()));
+}

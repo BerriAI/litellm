@@ -388,3 +388,37 @@ pub fn role_ceiling_allows(actor: &[RoleGrant], granted: Role, at: &Target) -> b
         }
     }
 }
+
+/// Role ceiling for touching another user's access (§6.1, roadmap P10 carry (2)): `actor` may
+/// change `member`'s access at `at` only if every role the member holds that reaches `at` —
+/// a platform role always does — is itself within the actor's ceiling at that role's own
+/// level. So an OrgAdmin cannot change a platform admin's memberships, and a TeamAdmin cannot
+/// change those of the org's admin. `member` comes from DB rows, like `at`.
+pub fn may_manage_member(actor: &[RoleGrant], member: &[RoleGrant], at: &Target) -> bool {
+    member
+        .iter()
+        .filter(|held| grant_reaches(held, at))
+        .all(|held| role_ceiling_allows(actor, held.role, &level_of(held.scope, at)))
+}
+
+/// The part of `at` down to the level of `scope` (a scope that reaches `at`).
+fn level_of(scope: RoleScope, at: &Target) -> Target {
+    match scope {
+        RoleScope::Platform => Target::default(),
+        RoleScope::Org(_) => Target {
+            org: at.org,
+            ..Target::default()
+        },
+        RoleScope::Team(_) => Target {
+            org: at.org,
+            team: at.team,
+            ..Target::default()
+        },
+        RoleScope::Project(_) => Target {
+            org: at.org,
+            team: at.team,
+            project: at.project,
+            ..Target::default()
+        },
+    }
+}

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tags (id, org_id, name, limit_policy)\n             SELECT $1, id, $3, $4 FROM organizations WHERE id = $2 AND deleted_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bd2869b2b1871f182c90669379bb60b3a5eea7336a9de7257867ad2a4cd90d67"
+}

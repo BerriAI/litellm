@@ -6,7 +6,7 @@ use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_ports::catalog::{CatalogStore, DocKind};
-use litellm_test_suite::pg::{TestDb, test_pool_sizes};
+use litellm_test_suite::pg::{TestDb, sqlstate, test_pool_sizes};
 use litellm_util::secret::SecretValue;
 use sqlx::types::Uuid;
 
@@ -34,10 +34,4 @@ async fn activate_embedded_catalog(db: &TestDb) -> Uuid {
         .unwrap();
     pools.close().await.unwrap();
     to_uuid(outcome.id.ulid())
-}
-
-fn sqlstate(err: sqlx::Error) -> Option<String> {
-    err.as_database_error()
-        .and_then(|e| e.code())
-        .map(|c| c.into_owned())
 }

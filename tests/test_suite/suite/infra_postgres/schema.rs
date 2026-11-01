@@ -1,7 +1,7 @@
 use litellm_domain::state::api_key::{ApiKeyState, ApiKeyStatus, BlockReason, BlockReasons};
 use litellm_infra_postgres::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
-use litellm_test_suite::pg::TestDb;
+use litellm_test_suite::pg::{TestDb, sqlstate};
 use litellm_test_suite::tenant::{FixtureIds, TenantFixture, fixture_key_hash, fixture_key_prefix};
 use sqlx::PgPool;
 use ulid::Ulid;
@@ -97,12 +97,6 @@ async fn missing_schema_meta_row_is_rejected() {
         verify_schema(&pool).await,
         Err(SchemaError::Missing)
     ));
-}
-
-fn sqlstate(err: sqlx::Error) -> Option<String> {
-    err.as_database_error()
-        .and_then(|e| e.code())
-        .map(|c| c.into_owned())
 }
 
 /// Inserts a key of the fixture's team in `state` with the issuance columns that state requires
