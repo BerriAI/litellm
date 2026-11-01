@@ -18,7 +18,7 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-const AT_PEAK: &str = "2026-11-02T02:00:00Z";
+pub(crate) const AT_PEAK: &str = "2026-11-02T02:00:00Z";
 const AT_OFF_PEAK: &str = "2026-11-02T05:00:00Z";
 
 const TEXT_IN: Meter = Meter::TEXT_INPUT;
@@ -62,7 +62,7 @@ fn version() -> PriceVersion {
     }
 }
 
-fn ctx(at: &str) -> PricingContext {
+pub(crate) fn ctx(at: &str) -> PricingContext {
     PricingContext {
         at: at.parse().unwrap(),
         explicit_cache: false,
@@ -70,7 +70,7 @@ fn ctx(at: &str) -> PricingContext {
     }
 }
 
-fn cost(name: &str, usage: &Usage, ctx: &PricingContext) -> CostBreakdown {
+pub(crate) fn cost(name: &str, usage: &Usage, ctx: &PricingContext) -> CostBreakdown {
     let lowered = entry(name);
     apply(&lowered.prices, &lowered.adjustments, usage, ctx).unwrap()
 }

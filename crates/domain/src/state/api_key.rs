@@ -3,16 +3,38 @@
 //! independently (restoring a user must not lift an admin block).
 
 use std::collections::BTreeSet;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
 use super::InvalidTransition;
+use crate::UnknownVariant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockReason {
     Admin,
     OwnerDisabled,
+}
+
+impl BlockReason {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::OwnerDisabled => "owner_disabled",
+        }
+    }
+}
+
+impl FromStr for BlockReason {
+    type Err = UnknownVariant;
+
+    fn from_str(s: &str) -> Result<BlockReason, UnknownVariant> {
+        [Self::Admin, Self::OwnerDisabled]
+            .into_iter()
+            .find(|reason| reason.name() == s)
+            .ok_or_else(|| UnknownVariant(s.to_owned()))
+    }
 }
 
 /// Rejected when deserializing an empty reason set.
@@ -81,6 +103,57 @@ pub enum ApiKeyState {
     Revoked,
 }
 
+/// The `state` column of a persisted key; block reasons live in their own column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiKeyStatus {
+    PendingClaim,
+    Active,
+    Rotating,
+    Blocked,
+    Expired,
+    Revoked,
+}
+
+impl ApiKeyStatus {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::PendingClaim => "pending_claim",
+            Self::Active => "active",
+            Self::Rotating => "rotating",
+            Self::Blocked => "blocked",
+            Self::Expired => "expired",
+            Self::Revoked => "revoked",
+        }
+    }
+}
+
+impl FromStr for ApiKeyStatus {
+    type Err = UnknownVariant;
+
+    fn from_str(s: &str) -> Result<ApiKeyStatus, UnknownVariant> {
+        [
+            Self::PendingClaim,
+            Self::Active,
+            Self::Rotating,
+            Self::Blocked,
+            Self::Expired,
+            Self::Revoked,
+        ]
+        .into_iter()
+        .find(|status| status.name() == s)
+        .ok_or_else(|| UnknownVariant(s.to_owned()))
+    }
+}
+
+/// A status and reason list that do not describe one `ApiKeyState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ApiKeyPartsError {
+    #[error("blocked key has no block reasons")]
+    BlockedWithoutReasons,
+    #[error("block reasons on a key that is not blocked")]
+    ReasonsOnNonBlocked,
+}
+
 impl ApiKeyState {
     pub fn can_authenticate(&self) -> bool {
         matches!(self, Self::Active | Self::Rotating)
@@ -98,6 +171,36 @@ impl ApiKeyState {
             Self::Blocked(_) => "blocked",
             Self::Expired => "expired",
             Self::Revoked => "revoked",
+        }
+    }
+
+    /// The `state` column value and the sorted `block_reasons` column.
+    pub fn to_parts(&self) -> (ApiKeyStatus, Vec<BlockReason>) {
+        match self {
+            Self::PendingClaim => (ApiKeyStatus::PendingClaim, Vec::new()),
+            Self::Active => (ApiKeyStatus::Active, Vec::new()),
+            Self::Rotating => (ApiKeyStatus::Rotating, Vec::new()),
+            Self::Blocked(reasons) => (ApiKeyStatus::Blocked, reasons.iter().copied().collect()),
+            Self::Expired => (ApiKeyStatus::Expired, Vec::new()),
+            Self::Revoked => (ApiKeyStatus::Revoked, Vec::new()),
+        }
+    }
+
+    /// `Blocked` needs a non-empty reason list; every other status needs none.
+    pub fn from_parts(
+        status: ApiKeyStatus,
+        reasons: Vec<BlockReason>,
+    ) -> Result<ApiKeyState, ApiKeyPartsError> {
+        match (status, reasons.is_empty()) {
+            (ApiKeyStatus::Blocked, _) => BlockReasons::try_from(reasons)
+                .map(Self::Blocked)
+                .map_err(|_| ApiKeyPartsError::BlockedWithoutReasons),
+            (_, false) => Err(ApiKeyPartsError::ReasonsOnNonBlocked),
+            (ApiKeyStatus::PendingClaim, true) => Ok(Self::PendingClaim),
+            (ApiKeyStatus::Active, true) => Ok(Self::Active),
+            (ApiKeyStatus::Rotating, true) => Ok(Self::Rotating),
+            (ApiKeyStatus::Expired, true) => Ok(Self::Expired),
+            (ApiKeyStatus::Revoked, true) => Ok(Self::Revoked),
         }
     }
 }

@@ -1,10 +1,13 @@
 //! Per-event usage detail variants (spec §6.4 `UsageDetail`, §8.18.1 endpoint families).
 
+use serde::{Deserialize, Serialize};
+
 use crate::ids::{ContainerId, DeploymentId, McpServerId, McpToolId, ModelGroupId};
 use crate::resource::TargetRef;
 use crate::usage::Usage;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EndpointFamily {
     Chat,
     Messages,
@@ -40,14 +43,17 @@ pub enum EndpointFamily {
     AssistantRuns,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum UsageDetail {
     Llm {
         requested_group: ModelGroupId,
         served_group: ModelGroupId,
         deployment: DeploymentId,
         provider: String,
+        #[serde(default)]
         usage: Usage,
+        #[serde(default)]
         cache_hit: bool,
     },
     Service {
@@ -55,6 +61,7 @@ pub enum UsageDetail {
         target: TargetRef,
         deployment: Option<DeploymentId>,
         provider: String,
+        #[serde(default)]
         usage: Usage,
     },
     Tool {
@@ -66,6 +73,7 @@ pub enum UsageDetail {
     Storage {
         resource: ContainerId,
         day: jiff::civil::Date,
+        #[serde(default)]
         usage: Usage,
     },
 }

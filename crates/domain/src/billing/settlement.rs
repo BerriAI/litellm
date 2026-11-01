@@ -1,8 +1,12 @@
 //! Settlement-basis matrix (§8.7.1): how a call's end maps to a basis, and
 //! how partial evidence becomes billable tokens.
 
+use std::str::FromStr;
+
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+
+use crate::UnknownVariant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum BillingRuleError {
@@ -21,6 +25,35 @@ pub enum SettlementBasis {
     ContractEstimated,
     PartialEvidence,
     Unknown,
+}
+
+impl SettlementBasis {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Authoritative => "authoritative",
+            Self::ProvenZero => "proven_zero",
+            Self::ContractEstimated => "contract_estimated",
+            Self::PartialEvidence => "partial_evidence",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl FromStr for SettlementBasis {
+    type Err = UnknownVariant;
+
+    fn from_str(s: &str) -> Result<SettlementBasis, UnknownVariant> {
+        [
+            Self::Authoritative,
+            Self::ProvenZero,
+            Self::ContractEstimated,
+            Self::PartialEvidence,
+            Self::Unknown,
+        ]
+        .into_iter()
+        .find(|basis| basis.name() == s)
+        .ok_or_else(|| UnknownVariant(s.to_owned()))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

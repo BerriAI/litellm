@@ -6,6 +6,7 @@ mod cost_rate;
 mod ids;
 mod limits;
 mod money;
+mod persist;
 mod ratelimit;
 mod resource;
 mod router;

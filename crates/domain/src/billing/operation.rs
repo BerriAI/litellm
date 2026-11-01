@@ -4,7 +4,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use std::str::FromStr;
+
 use super::settlement::SettlementBasis;
+use crate::UnknownVariant;
 use crate::state::InvalidTransition;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -31,13 +34,52 @@ impl BillingOpState {
     }
 }
 
+impl FromStr for BillingOpState {
+    type Err = UnknownVariant;
+
+    fn from_str(s: &str) -> Result<BillingOpState, UnknownVariant> {
+        [
+            Self::Reserved,
+            Self::Dispatched,
+            Self::AsyncPending,
+            Self::Uncertain,
+            Self::Settled,
+            Self::Cancelled,
+        ]
+        .into_iter()
+        .find(|state| state.name() == s)
+        .ok_or_else(|| UnknownVariant(s.to_owned()))
+    }
+}
+
 /// How the operation's price is determined. `PriceContract` is a priced MCP
 /// tool call (§8.10.16): every dispatched outcome is billed at the price-table
 /// amount as `Authoritative`, so the operation never becomes uncertain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SettlementContract {
     Metered,
     PriceContract,
+}
+
+impl SettlementContract {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Metered => "metered",
+            Self::PriceContract => "price_contract",
+        }
+    }
+}
+
+impl FromStr for SettlementContract {
+    type Err = UnknownVariant;
+
+    fn from_str(s: &str) -> Result<SettlementContract, UnknownVariant> {
+        [Self::Metered, Self::PriceContract]
+            .into_iter()
+            .find(|contract| contract.name() == s)
+            .ok_or_else(|| UnknownVariant(s.to_owned()))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

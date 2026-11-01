@@ -5,10 +5,15 @@ pub mod normalize;
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::money::Quantity;
 use normalize::UsageError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum ServiceTier {
     #[default]
     Standard,
@@ -20,21 +25,26 @@ pub enum ServiceTier {
     Decisions,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RegionClass {
     Eu,
     Us,
     Regional,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum UsageSource {
     #[default]
     Upstream,
     Estimated,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SearchTier {
     Low,
     Medium,
@@ -42,13 +52,15 @@ pub enum SearchTier {
 }
 
 /// Tools that run inside a model call (distinct from `ServiceUnit::SearchQueries`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ServerToolKind {
     WebSearch { tier: SearchTier },
     GoogleMaps,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StorageKind {
     VectorStore,
     FileSearch,
@@ -58,7 +70,8 @@ pub enum StorageKind {
 macro_rules! define_label {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
         pub struct $name(Box<str>);
 
         impl $name {
@@ -91,7 +104,8 @@ define_label!(
 );
 
 /// Non-token metering units (§6.4 "Usage 的服务计量扩展").
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ServiceUnit {
     ImageCount {
         size: ImageSize,
@@ -133,7 +147,8 @@ pub enum ServiceUnit {
 }
 
 /// Disjoint metering fields: any token is counted in exactly one field.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Usage {
     pub input_uncached: u64,
     pub cache_read: u64,
@@ -150,8 +165,10 @@ pub struct Usage {
     pub cache_read_audio: u64,
     pub cache_read_image: u64,
     pub citation: u64,
+    #[serde(with = "crate::serde_pairs")]
     pub server_tool_calls: BTreeMap<ServerToolKind, u64>,
     pub requests: u64,
+    #[serde(with = "crate::serde_pairs")]
     pub service: BTreeMap<ServiceUnit, Quantity>,
     pub service_tier: ServiceTier,
     pub region_class: Option<RegionClass>,
