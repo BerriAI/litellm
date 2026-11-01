@@ -11,7 +11,7 @@ use litellm_domain::admission::headers::{
 use litellm_domain::admission::models::{ModelCandidate, resolve_model_group};
 use litellm_domain::admission::priority::{
     DEFAULT_CLASS, GroupAdmission, PtuShareExceeded, class_limit, effective_class,
-    normalize_shares, ptu_share_check, saturation,
+    normalize_shares, ptu_share_check, saturation, saturation_reached_at,
 };
 use litellm_domain::admission::scopes::{
     EntityFacts, PrincipalFacts, ScopeRejection, admission_scopes, allowed_models,
@@ -821,4 +821,45 @@ fn group_admission_rejects_shares_outside_zero_to_one() {
         serde_json::from_str(r#"{"priority_reservation":{"a":0,"b":1},"default_priority":1}"#)
             .unwrap();
     assert_eq!(edge.default_priority, Decimal::ONE);
+}
+
+#[test]
+fn saturation_reached_at_is_the_first_saturated_scaled_usage() {
+    let minute = WindowSpec::MINUTE;
+    assert_eq!(
+        saturation_reached_at(1_000, dec("0.5"), minute),
+        Some(30_000_000)
+    );
+    for threshold in ["-0.1", "0", "0.2174", "0.3333", "0.5", "1", "1.5"] {
+        let threshold = dec(threshold);
+        for capacity in [1, 3, 7, 1_000, 10_000_000_000] {
+            let at = saturation_reached_at(capacity, threshold, minute).unwrap();
+            for used in [at.saturating_sub(1), at, at + 1] {
+                assert_eq!(
+                    saturation(used, capacity, minute) >= threshold,
+                    used >= at,
+                    "capacity {capacity}, threshold {threshold}, used {used}"
+                );
+            }
+        }
+        // no capacity reads as fully saturated
+        let zero = saturation_reached_at(0, threshold, minute);
+        assert_eq!(
+            zero,
+            (threshold <= Decimal::ONE).then_some(0),
+            "{threshold}"
+        );
+    }
+}
+
+#[test]
+fn saturation_reached_at_beyond_decimal_range_is_never() {
+    let huge = WindowSpec {
+        length_ms: u64::MAX,
+    };
+    assert_eq!(saturation_reached_at(u64::MAX, dec("0.5"), huge), None);
+    let wide = WindowSpec {
+        length_ms: 4_000_000_000,
+    };
+    assert_eq!(saturation_reached_at(u64::MAX, dec("1.5"), wide), None);
 }

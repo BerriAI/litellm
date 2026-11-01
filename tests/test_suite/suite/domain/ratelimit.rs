@@ -346,3 +346,60 @@ fn settlement_delta_beyond_i64_is_an_error() {
         "settlement delta exceeds the i64 range"
     );
 }
+
+#[test]
+fn fixed_counters_admit_up_to_the_limit_without_retry() {
+    assert_eq!(check_fixed(0, 1, 0), LimitCheck::LimitIsZero);
+    assert_eq!(check_fixed(3, 1, 2), LimitCheck::Admit);
+    assert_eq!(check_fixed(3, 3, 0), LimitCheck::Admit);
+    let never = LimitCheck::Rejected {
+        retry_after_ms: None,
+    };
+    assert_eq!(check_fixed(3, 1, 3), never);
+    assert_eq!(check_fixed(3, 4, 0), never);
+    assert_eq!(check_fixed(u64::MAX, 1, u64::MAX), never);
+}
+
+#[test]
+fn daily_counters_retry_at_the_next_utc_day() {
+    assert_eq!(WindowSpec::DAY.length_ms, 86_400_000);
+    assert_eq!(check_daily(0, 1, 0, 0), LimitCheck::LimitIsZero);
+    assert_eq!(check_daily(100, 1, 99, 5), LimitCheck::Admit);
+    assert_eq!(
+        check_daily(100, 1, 100, 1_000),
+        LimitCheck::Rejected {
+            retry_after_ms: Some(86_399_000)
+        }
+    );
+    // more than a whole day can never pass
+    assert_eq!(
+        check_daily(100, 101, 0, 0),
+        LimitCheck::Rejected {
+            retry_after_ms: None
+        }
+    );
+    // an elapsed time outside the day is a caller bug and fails closed
+    assert_eq!(
+        check_daily(100, 1, 100, 86_400_000),
+        LimitCheck::Rejected {
+            retry_after_ms: None
+        }
+    );
+}
+
+#[test]
+fn remaining_is_the_limit_less_the_rounded_up_estimate() {
+    assert_eq!(remaining(10, L, counts(0, 3, 0)), 7);
+    assert_eq!(remaining(10, L, counts(6, 0, 30_000)), 7);
+    // 10 x 59/60 = 9.83 rounds up to 10
+    assert_eq!(remaining(10, L, counts(10, 0, 1_000)), 0);
+    assert_eq!(remaining(10, L, counts(0, 11, 0)), 0);
+    assert_eq!(
+        remaining(10, WindowSpec { length_ms: 0 }, counts(0, 0, 0)),
+        0
+    );
+    let huge = WindowSpec {
+        length_ms: u64::MAX,
+    };
+    assert_eq!(remaining(10, huge, counts(u64::MAX, u64::MAX, 0)), 0);
+}

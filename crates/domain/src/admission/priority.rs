@@ -114,6 +114,25 @@ pub fn saturation(used_scaled: u128, limit: u64, spec: WindowSpec) -> Decimal {
     ratio().unwrap_or(Decimal::ONE)
 }
 
+/// The smallest scaled usage (`ratelimit::estimate_scaled` units) at which `saturation` reaches
+/// `threshold`: `saturation(u, capacity, spec) >= threshold` exactly when `u >=` this bound, so the
+/// Redis limiter can compare integers (plan D12). With no capacity every usage reads as saturated:
+/// the bound is 0 when `threshold <= 1` and `None` (never) otherwise; `None` also when the bound
+/// is beyond the `Decimal` range.
+pub fn saturation_reached_at(capacity: u64, threshold: Decimal, spec: WindowSpec) -> Option<u128> {
+    let capacity_scaled = u128::from(capacity) * u128::from(spec.length_ms);
+    if capacity_scaled == 0 {
+        return (threshold <= Decimal::ONE).then_some(0);
+    }
+    if threshold <= Decimal::ZERO {
+        return Some(0);
+    }
+    Decimal::from_u128(capacity_scaled)?
+        .checked_mul(threshold)?
+        .ceil()
+        .to_u128()
+}
+
 /// `floor(capacity x share)`; a negative or out-of-range result is 0 (fail closed).
 pub fn class_limit(capacity: u64, share: Decimal) -> u64 {
     Decimal::from(capacity)
