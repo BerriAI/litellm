@@ -57,6 +57,23 @@ pub enum SecretRefError {
     },
 }
 
+const REDACTED_BACKEND: &str = "<redacted>";
+
+/// A mistyped value (`secret://<token>`) lands in the backend slot; echo the name only when it
+/// looks like a backend (`<name>/<path>`, `[a-z0-9-]{1,16}`), never arbitrary input.
+fn redacted_backend(name: &str, has_path: bool) -> String {
+    let plausible = has_path
+        && (1..=16).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-'));
+    if plausible {
+        name.to_owned()
+    } else {
+        REDACTED_BACKEND.to_owned()
+    }
+}
+
 fn shape(backend: &'static str, reason: &'static str) -> SecretRefError {
     SecretRefError::Shape { backend, reason }
 }
@@ -96,7 +113,10 @@ fn parse_env(rest: &str) -> Result<SecretRef, SecretRefError> {
 fn parse_aws_sm(rest: &str) -> Result<SecretRef, SecretRefError> {
     let (head, version_stage) = match rest.split_once('?') {
         Some((head, query)) => match query.strip_prefix("version_stage=") {
-            Some("") | None => return Err(shape("aws-sm", "query must be version_stage=<stage>")),
+            Some(stage) if stage.is_empty() || stage.contains('#') => {
+                return Err(shape("aws-sm", "invalid version_stage"));
+            }
+            None => return Err(shape("aws-sm", "query must be version_stage=<stage>")),
             Some(stage) => (head, Some(stage.to_owned())),
         },
         None => (rest, None),
@@ -229,6 +249,7 @@ impl FromStr for SecretRef {
     fn from_str(s: &str) -> Result<SecretRef, SecretRefError> {
         let body = s.strip_prefix(SCHEME).ok_or(SecretRefError::Scheme)?;
         let (backend, rest) = body.split_once('/').unwrap_or((body, ""));
+        let has_path = body.contains('/');
         match backend {
             "env" => parse_env(rest),
             "aws-sm" => parse_aws_sm(rest),
@@ -238,7 +259,7 @@ impl FromStr for SecretRef {
             "azure-kv" => parse_azure_kv(rest),
             "vault" => parse_vault(rest),
             "cyberark" => parse_cyberark(rest),
-            other => Err(SecretRefError::Backend(other.to_owned())),
+            other => Err(SecretRefError::Backend(redacted_backend(other, has_path))),
         }
     }
 }

@@ -193,7 +193,7 @@ fn secret_ref_error_variants_identify_the_cause() {
     );
     assert_eq!(
         SecretRef::from_str("secret://"),
-        Err(SecretRefError::Backend(String::new()))
+        Err(SecretRefError::Backend("<redacted>".into()))
     );
     assert!(matches!(
         SecretRef::from_str("secret://vault/kv/path"),
@@ -412,6 +412,24 @@ fn unknown_payload_field_is_rejected() {
 }
 
 #[test]
+fn json_error_never_echoes_quoted_input() {
+    for json in [
+        r#"{"api_key":"k","needle":1}"#,
+        r#"{"api_key":"k","x":"needle"}"#,
+        r#"{"api_key":["needle"]}"#,
+    ] {
+        let err = parse(CredentialKind::ApiKey, json).unwrap_err();
+        assert!(!err.to_string().contains("needle"), "{err}");
+    }
+    let err = parse(
+        CredentialKind::DatabricksOauth,
+        r#"{"host":"not a needle url","client_id":"c","client_secret":"s"}"#,
+    )
+    .unwrap_err();
+    assert!(!err.to_string().contains("needle"), "{err}");
+}
+
+#[test]
 fn json_error_never_echoes_secret_values() {
     let err = parse(CredentialKind::ApiKey, r#"{"api_key":987654321}"#).unwrap_err();
     assert!(!err.to_string().contains("987654321"), "{err}");
@@ -604,7 +622,145 @@ fn inline_secret_never_appears_in_debug() {
 
 #[test]
 fn credential_aad_is_prefixed_ulid() {
-    let id = CredentialId::new(Ulid::from_parts(1_793_491_200_000, 3));
-    assert_eq!(credential_aad(id), format!("credential:{id}").into_bytes());
-    assert!(credential_aad(id).starts_with(b"credential:"));
+    let id = CredentialId::from_str("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+    assert_eq!(
+        credential_aad(id),
+        b"credential:01ARZ3NDEKTSV4RRFFQ69G5FAV".to_vec()
+    );
+}
+
+const URL_CASES: [(CredentialKind, &str, &str); 4] = [
+    (
+        CredentialKind::OauthDevice,
+        "token_endpoint",
+        r#"{"client_id":"c","token_endpoint":"URL","refresh_token":"r","scopes":[]}"#,
+    ),
+    (
+        CredentialKind::OauthClientCredentials,
+        "token_endpoint",
+        r#"{"token_endpoint":"URL","client_id":"c","client_secret":"s"}"#,
+    ),
+    (
+        CredentialKind::IbmIam,
+        "iam_endpoint",
+        r#"{"api_key":"k","iam_endpoint":"URL"}"#,
+    ),
+    (
+        CredentialKind::DatabricksOauth,
+        "host",
+        r#"{"host":"URL","client_id":"c","client_secret":"s"}"#,
+    ),
+];
+
+fn url_payload(template: &str, url: &str) -> String {
+    template.replace("URL", url)
+}
+
+#[test]
+fn urls_with_userinfo_query_or_fragment_are_rejected_without_echo() {
+    for (kind, field, template) in URL_CASES {
+        for url in [
+            "https://user:pw-needle@idp.example/t",
+            "https://user-needle@idp.example/t",
+            "https://:pw-needle@idp.example/t",
+            "https://idp.example/t?token=needle",
+            "https://idp.example/t#needle",
+        ] {
+            let err = parse(kind, &url_payload(template, url)).unwrap_err();
+            assert_eq!(err, CredentialError::UrlHasCredentials { field }, "{url}");
+            assert!(!format!("{err} {err:?}").contains("needle"));
+        }
+        assert!(parse(kind, &url_payload(template, "https://idp.example:8443/a/b")).is_ok());
+    }
+}
+
+#[test]
+fn payload_debug_never_contains_planted_secrets() {
+    let secrets = [
+        "sk-inline-1",
+        "sak-1",
+        "cs-1",
+        "rt-1",
+        "az-1",
+        "ibm-1",
+        "pem-1",
+        "key-1",
+        "tok-1",
+    ];
+    for (kind, json) in MINIMAL {
+        let debug = format!("{:?}", parse(kind, json).unwrap());
+        for secret in secrets {
+            assert!(
+                !debug.contains(secret),
+                "{} leaks {secret}: {debug}",
+                kind.name()
+            );
+        }
+    }
+}
+
+#[test]
+fn org_scope_rejects_internal_ip_literals_in_every_url_field() {
+    let internal = [
+        "https://127.0.0.1/",
+        "https://10.1.2.3:8443/",
+        "https://169.254.169.254/latest",
+        "https://100.64.0.1/",
+        "https://[::1]/",
+        "https://[fd00::1]/",
+        "https://[::ffff:127.0.0.1]/",
+        "https://2130706433/",
+        "https://0x7f000001/",
+    ];
+    for (kind, field, template) in URL_CASES {
+        for url in internal {
+            let p = parse(kind, &url_payload(template, url)).unwrap();
+            assert_eq!(
+                validate_scope(&p, &org(), None),
+                Err(CredentialError::InternalAddress { field }),
+                "{url}"
+            );
+            assert_eq!(
+                validate_scope(&p, &ConfigScope::Global, None),
+                Ok(()),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://8.8.8.8/t",
+            "https://8.8.8.8:8443/t",
+            "https://localhost/t",
+            "https://idp.example/t",
+        ] {
+            let p = parse(kind, &url_payload(template, url)).unwrap();
+            assert_eq!(validate_scope(&p, &org(), None), Ok(()), "{url}");
+        }
+    }
+    let ibm = parse(CredentialKind::IbmIam, r#"{"api_key":"k"}"#).unwrap();
+    assert_eq!(validate_scope(&ibm, &org(), None), Ok(()));
+}
+
+#[test]
+fn unknown_backend_name_is_not_echoed_unless_plausible() {
+    for text in [
+        "secret://sk-live-abc",
+        "secret://SK_LIVE_ABC/x",
+        "secret://averyveryverylongbackendname/x",
+        "secret://",
+    ] {
+        let err = SecretRef::from_str(text).unwrap_err();
+        let shown = format!("{err} {err:?}");
+        assert!(
+            !shown.contains("sk-live")
+                && !shown.contains("SK_LIVE")
+                && !shown.contains("averyvery"),
+            "{shown}"
+        );
+        assert!(matches!(err, SecretRefError::Backend(_)));
+    }
+}
+
+#[test]
+fn aws_sm_rejects_fragment_inside_version_stage() {
+    assert!(SecretRef::from_str("secret://aws-sm/id?version_stage=a#b").is_err());
 }

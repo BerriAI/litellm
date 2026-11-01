@@ -7,6 +7,7 @@ mod credential;
 mod ids;
 mod limits;
 mod money;
+mod net;
 mod persist;
 mod ratelimit;
 mod resource;
