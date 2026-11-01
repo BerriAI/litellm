@@ -1,6 +1,8 @@
 //! The bootstrap configuration (design §8.12): TOML, unknown keys rejected, durations in
-//! humantime form. Every check happens while loading, so `check-config` and startup reject the
-//! same files; errors name the key path and never echo a value.
+//! humantime form. `check-config` and startup share every offline check (syntax, keys, value
+//! formats, cross-field rules, outbound clients and the catalog source); only startup builds the
+//! secret resolver, which reads backend credentials from the environment (a failure there also
+//! exits 2). Errors name the key path and never echo a value.
 
 use std::fmt;
 use std::net::SocketAddr;

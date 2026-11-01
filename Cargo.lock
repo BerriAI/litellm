@@ -2413,6 +2413,8 @@ dependencies = [
  "futures-util",
  "hex",
  "http",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "jiff",
  "litellm-api-http",

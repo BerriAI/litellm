@@ -78,8 +78,8 @@ The shared server has the default `max_connections = 100` and other projects use
 `server::*` runs the prebuilt `target/release-fast/litellm-server` as a child process (the suite
 must not depend on the server crate). Build it first with
 `cargo build --profile release-fast -p litellm-server`; `litellm_test_suite::server::binary_path()`
-fails with `StaleServerBinary` when any file under `crates/`, `Cargo.lock` or
-`scripts/schema.sql` is newer than the binary. Each child gets only the environment the test
-passes (PostgreSQL URL and KEK by `secret://env/...` reference), a `TestDb::fresh` database, the
+fails with `StaleServerBinary` when any file under `crates/`, the root `Cargo.toml`,
+`Cargo.lock` or `scripts/schema.sql` is newer than the binary. Each child gets only the
+environment the test passes (PostgreSQL URL and KEK by `secret://env/...` reference), a `TestDb::fresh` database, the
 test's Redis key prefix and a free loopback port; it is killed and reaped when its
 `ServerProcess` is dropped, before the database (declare the `ServerProcess` after the `TestDb`).

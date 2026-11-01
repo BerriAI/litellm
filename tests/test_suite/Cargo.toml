@@ -62,6 +62,8 @@ base64.workspace = true
 rand.workspace = true
 zeroize.workspace = true
 tracing-subscriber.workspace = true
+hyper = { workspace = true, features = ["client", "http2"] }
+hyper-util.workspace = true
 
 [lints]
 workspace = true
