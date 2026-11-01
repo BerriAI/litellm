@@ -1,0 +1,114 @@
+//! Credential writes with the scope's configuration revision bumped in the same transaction
+//! (design §8.13).
+
+use litellm_domain::ids::{CredentialId, OrgId};
+use litellm_ports::config::ConfigScope;
+use litellm_ports::credentials::{CredentialRepo, CredentialRepoError, NewCredential};
+use litellm_ports::secrets::SealedRecord;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::ids::{from_uuid, to_uuid};
+use crate::pools::PgPools;
+use crate::revision::bump;
+
+const OWNER_NAME_INDEX: &str = "credentials_owner_name";
+
+/// Writes credentials through the admin pool.
+#[derive(Debug, Clone)]
+pub struct PgCredentialRepo {
+    pool: PgPool,
+}
+
+impl PgCredentialRepo {
+    pub fn new(pools: &PgPools) -> PgCredentialRepo {
+        PgCredentialRepo {
+            pool: pools.admin().clone(),
+        }
+    }
+}
+
+fn db(e: impl std::fmt::Display) -> CredentialRepoError {
+    CredentialRepoError::Db(e.to_string())
+}
+
+fn write_error(e: sqlx::Error) -> CredentialRepoError {
+    let duplicate = e
+        .as_database_error()
+        .and_then(|d| d.constraint())
+        .is_some_and(|c| c == OWNER_NAME_INDEX);
+    if duplicate {
+        CredentialRepoError::DuplicateName
+    } else {
+        db(e)
+    }
+}
+
+fn owner_org_uuid(scope: &ConfigScope) -> Option<Uuid> {
+    match scope {
+        ConfigScope::Global => None,
+        ConfigScope::Org(id) => Some(to_uuid(id.ulid())),
+    }
+}
+
+fn version(raw: i64) -> Result<u64, CredentialRepoError> {
+    u64::try_from(raw).map_err(|_| db(format!("negative credential version {raw}")))
+}
+
+impl CredentialRepo for PgCredentialRepo {
+    async fn insert(&self, c: &NewCredential) -> Result<u64, CredentialRepoError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let row = sqlx::query!(
+            "INSERT INTO credentials (id, owner_org, owner_user_id, name, credential_kind, \
+             allowed_provider, allowed_origins, ciphertext, wrapped_dek, kek_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING version",
+            to_uuid(c.id.ulid()),
+            owner_org_uuid(&c.scope),
+            c.owner_user.map(|u| to_uuid(u.ulid())),
+            c.name,
+            c.kind.name(),
+            c.allowed_provider,
+            &c.allowed_origins,
+            c.sealed.ciphertext,
+            c.sealed.wrapped_dek,
+            c.sealed.kek_id.0
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(write_error)?;
+        bump(&mut tx, &c.scope).await.map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        version(row.version)
+    }
+
+    async fn replace_sealed(
+        &self,
+        id: CredentialId,
+        expected_version: u64,
+        sealed: &SealedRecord,
+    ) -> Result<u64, CredentialRepoError> {
+        let expected = i64::try_from(expected_version).map_err(|_| db("version out of range"))?;
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let row = sqlx::query!(
+            "UPDATE credentials SET ciphertext = $3, wrapped_dek = $4, kek_id = $5, \
+             version = version + 1, updated_at = now() WHERE id = $1 AND version = $2 \
+             RETURNING owner_org, version",
+            to_uuid(id.ulid()),
+            expected,
+            sealed.ciphertext,
+            sealed.wrapped_dek,
+            sealed.kek_id.0
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?
+        .ok_or(CredentialRepoError::VersionConflict)?;
+        let scope = match row.owner_org {
+            None => ConfigScope::Global,
+            Some(org) => ConfigScope::Org(OrgId::new(from_uuid(org))),
+        };
+        bump(&mut tx, &scope).await.map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        version(row.version)
+    }
+}
