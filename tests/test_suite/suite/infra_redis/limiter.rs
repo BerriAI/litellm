@@ -38,7 +38,7 @@ const WINDOW_MS: u64 = 60_000;
 const PERMIT_TTL: Duration = Duration::from_secs(30);
 
 /// A client whose production key prefix is the case prefix, once it is up.
-pub(super) async fn connect(t: &TestRedis) -> RedisClient {
+pub(crate) async fn connect(t: &TestRedis) -> RedisClient {
     let url = TestEnv::get().unwrap().redis_url.clone();
     let mut cfg = RedisConfig::new(RedisMode::Single {
         url: SecretValue::new(url),

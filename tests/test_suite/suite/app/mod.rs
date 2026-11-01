@@ -2,6 +2,7 @@ mod cascade;
 mod catalog_refresh;
 mod config_reload;
 mod credentials;
+mod end_users;
 mod kek_rotation;
 mod scheduler;
 mod seed;

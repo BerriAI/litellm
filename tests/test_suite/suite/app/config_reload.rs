@@ -7,10 +7,13 @@ use litellm_app::config::{
     InvalidationScope, ReloadConfig, ReloadOutcome, Reloader, ReloaderEvent, SnapshotHandle,
     StaleReason, SyncState,
 };
+use litellm_app::end_users::{EndUserCache, EndUserResolution};
+use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::cost::catalog::parse_document;
 use litellm_domain::ids::{CatalogVersionId, OrgId};
 use litellm_infra_catalog::embedded::EMBEDDED_PRICE_CATALOG;
 use litellm_infra_postgres::catalog::PgCatalogStore;
+use litellm_infra_postgres::end_users::PgEndUserRepo;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::revision::bump;
@@ -19,7 +22,9 @@ use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind};
 use litellm_ports::config::{
     ConfigNotification, ConfigScope, NOTIFY_CHANNEL, SnapshotSource, SubscriptionEvent,
 };
+use litellm_ports::end_users::{self, EndUserRow};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
+use litellm_test_suite::spans::SpanCapture;
 use litellm_util::secret::SecretValue;
 use sqlx::PgPool;
 use sqlx::postgres::PgListener;
@@ -792,6 +797,131 @@ async fn catalog_load_failure_keeps_the_previous_snapshot_stale() {
         assert!(!handle.is_admissible(jiff::Timestamp::now(), DEADLINE));
 
         drop(reloader);
+        e.close().await;
+    })
+    .await;
+}
+
+/// Resolves `u1` of the first team of `org` through `cache`.
+async fn resolve_u1(
+    cache: &EndUserCache<PgEndUserRepo>,
+    handle: &SnapshotHandle,
+    org: OrgId,
+) -> EndUserRow {
+    let snap = handle.load();
+    let config = &snap.orgs[&org];
+    let ids = RequestIdentities {
+        header: None,
+        body_user: Some("u1".to_owned()),
+        anthropic_user_id: None,
+        safety_identifier: None,
+    };
+    match cache
+        .resolve(config, &config.teams[0], None, &ids)
+        .await
+        .unwrap()
+    {
+        EndUserResolution::Known(row) => Arc::unwrap_or_clone(row),
+        EndUserResolution::None => panic!("u1 was not identified"),
+    }
+}
+
+/// Resolves `u1` until the cache misses once more (one more `end_users.get` span than `seen`).
+async fn wait_for_miss(
+    cap: &SpanCapture,
+    cache: &EndUserCache<PgEndUserRepo>,
+    handle: &SnapshotHandle,
+    org: OrgId,
+    seen: usize,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        resolve_u1(cache, handle, org).await;
+        if cap.closed("end_users.get").len() > seen {
+            assert_eq!(cap.closed("end_users.get").len(), seen + 1);
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the end-user cache entry was never dropped"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// R5: an end-user notification evicts one EndUser cache entry and never reloads; configuration
+/// notifications still reload; losing LISTEN clears the EndUser cache and reloads everything.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(pg_heavy)]
+async fn end_user_notify_does_not_reload() {
+    bounded(async {
+        let e = env("reload_end_user_notify").await;
+        let a = e.insert_org("a").await;
+        sqlx::query!(
+            "INSERT INTO teams (id, org_id, name) VALUES ($1, $2, 't')",
+            to_uuid(Ulid::new()),
+            to_uuid(a.ulid())
+        )
+        .execute(&e.pool)
+        .await
+        .unwrap();
+        let (mut reloader, handle) = e.reloader_without_check();
+        reloader.start().await.unwrap();
+        let mut rx = reloader.events();
+        let cache = Arc::new(EndUserCache::new(
+            PgEndUserRepo::new(&e.pools),
+            Duration::from_secs(60),
+            1_000,
+        ));
+        let token = CancellationToken::new();
+        let follower = {
+            let cache = Arc::clone(&cache);
+            let feed = reloader.end_user_invalidations();
+            let token = token.clone();
+            tokio::spawn(async move { cache.follow(feed, token).await })
+        };
+        let task = tokio::spawn(reloader.run(token.clone()));
+        let cap = SpanCapture::install();
+
+        let created = resolve_u1(&cache, &handle, a).await;
+        assert_eq!(cap.closed("end_users.get").len(), 1);
+        assert_eq!(resolve_u1(&cache, &handle, a).await, created);
+        assert_eq!(cap.closed("end_users.get").len(), 1, "cached");
+
+        let generation = handle.load().generation;
+        let mut inval = handle.subscribe_invalidations();
+        inval.mark_unchanged();
+        let payload = format!(r#"{{"org_id":"{a}","external_id":"u1"}}"#);
+        sqlx::query!(
+            "SELECT pg_notify($1, $2)",
+            end_users::NOTIFY_CHANNEL,
+            payload
+        )
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+        wait_for_miss(&cap, &cache, &handle, a, 1).await;
+        assert_eq!(handle.load().generation, generation, "no reload");
+        assert!(!inval.has_changed().unwrap(), "no snapshot invalidation");
+
+        e.rename_org(a, "renamed").await;
+        wait_for_name(&handle, a, "renamed").await;
+        assert_eq!(handle.load().generation, generation + 1);
+        assert_eq!(cap.closed("end_users.get").len(), 2, "still cached");
+
+        assert_eq!(e.terminate_listener().await, 1);
+        loop {
+            if matches!(recv_event(&mut rx).await, ReloaderEvent::FullLoaded(_)) {
+                break;
+            }
+        }
+        assert!(handle.load().generation > generation + 1, "full reload");
+        wait_for_miss(&cap, &cache, &handle, a, 2).await;
+
+        drop(cap);
+        token.cancel();
+        task.await.unwrap();
+        follower.await.unwrap();
         e.close().await;
     })
     .await;
