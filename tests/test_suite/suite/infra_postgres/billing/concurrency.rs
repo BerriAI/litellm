@@ -242,3 +242,53 @@ async fn concurrent_dispatch_reports_the_committed_state() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn long_input_fallback_and_unknown_cost_cannot_bypass_budget() {
+    bounded(async {
+        let l = Ledger::open("billing_fallback_cannot_bypass", POOL).await;
+        let team = || vec![l.budget(ScopeKind::Team, monthly("1.00"))];
+        let first = l.batch(team(), "0.90");
+        let request = first.request_id;
+        let a = l.repo.admit(first).await.unwrap().ops[0].id;
+        let lease = l
+            .repo
+            .dispatch(&[a], InstanceId::new(Ulid::new()))
+            .await
+            .unwrap()
+            .lease;
+        l.repo
+            .settle(SettlementBatch {
+                lease: Some(lease),
+                items: vec![settlement(&l, a, Money::ZERO, SettlementBasis::Unknown)],
+            })
+            .await
+            .unwrap();
+        assert_eq!(l.state(a).await, "uncertain");
+        assert_eq!(l.reserved(ScopeKind::Team).await, dec("0.90"));
+
+        let attempt = |index: u16, bound: &str| {
+            let mut b = l.batch(team(), bound);
+            b.request_id = request;
+            b.anchor = PeriodAnchor::Root;
+            b.ops = vec![l.op(request, index, bound, ChargePolicy::Billable)];
+            b
+        };
+        let fallbacks = join_all((1..=8u16).map(|i| l.repo.admit(attempt(i, "0.20")))).await;
+        assert_eq!(tally(&fallbacks), (0, 8));
+        let small = l.repo.admit(attempt(9, "0.05")).await.unwrap().ops[0].id;
+        let mut grown = l.op(request, 9, "0.20", ChargePolicy::Billable).bound;
+        grown.amount = Money::new(dec("0.20"));
+        assert_eq!(
+            l.repo.rebound(small, grown, None).await.unwrap_err(),
+            AdmitError::BudgetExceeded {
+                scope: l.scope(ScopeKind::Team),
+                available: Money::new(dec("0.05")),
+            }
+        );
+        assert_eq!(l.reserved(ScopeKind::Team).await, dec("0.95"));
+        l.close().await;
+    })
+    .await;
+}

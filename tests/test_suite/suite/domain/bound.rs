@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use litellm_domain::cost::apply::{CostError, apply};
 use litellm_domain::cost::bound::{
-    BoundInputs, BoundUnit, ImageTierBound, Unboundable, image_service_unit, meter_label,
-    price_upper_bound, server_tool_calls_bound, token_bound_usage, unit_upper_bound,
+    BoundInputs, BoundUnit, ImageTierBound, Unboundable, UpperBound, exceeds, image_service_unit,
+    meter_label, price_upper_bound, server_tool_calls_bound, token_bound_usage, unit_upper_bound,
 };
 use litellm_domain::cost::lower::LoweredEntry;
 use litellm_domain::cost::meter::{
@@ -891,4 +891,132 @@ fn meter_labels_are_static_per_unit_variant() {
     for (meter, label) in labels {
         assert_eq!(meter_label(&meter), label);
     }
+}
+
+fn upper(units: &[(Meter, u64)]) -> UpperBound {
+    UpperBound {
+        amount: money("1"),
+        units: units.iter().map(|(m, n)| (m.clone(), q(*n))).collect(),
+        price_version: ctx(AT_PEAK).price_version,
+    }
+}
+
+#[test]
+fn exceeds_reports_output_beyond_the_bound() {
+    let bound = upper(&[(Meter::TEXT_INPUT, 1000), (OUT_TEXT, 256)]);
+    let within = Usage {
+        input_uncached: 1000,
+        output_text: 256,
+        requests: 1,
+        ..Usage::default()
+    };
+    assert!(exceeds(&bound, &within).is_empty());
+    let over = Usage {
+        output_text: 400,
+        ..within
+    };
+    assert_eq!(exceeds(&bound, &over), vec![OUT_TEXT]);
+}
+
+#[test]
+fn exceeds_compares_one_cap_per_token_family() {
+    // The bound put the whole input cap on a cache write; the upstream split it differently.
+    let write_1h = Meter::CacheWrite {
+        kind: TokenKind::Text,
+        ttl: CacheTtl::OneHour,
+    };
+    let bound = upper(&[
+        (write_1h.clone(), 1000),
+        (Meter::Output(OutputUnit::ReasoningToken), 300),
+    ]);
+    let split = Usage {
+        input_uncached: 600,
+        cache_read: 300,
+        cache_write_1h: 100,
+        output_text: 100,
+        output_reasoning: 200,
+        ..Usage::default()
+    };
+    assert!(exceeds(&bound, &split).is_empty());
+    let over = Usage {
+        input_uncached: 601,
+        output_text: 101,
+        ..split
+    };
+    let read = Meter::CacheRead {
+        kind: TokenKind::Text,
+        mode: CacheReadMode::Implicit,
+    };
+    assert_eq!(
+        exceeds(&bound, &over),
+        vec![
+            Meter::TEXT_INPUT,
+            read,
+            write_1h,
+            OUT_TEXT,
+            Meter::Output(OutputUnit::ReasoningToken),
+        ]
+    );
+}
+
+#[test]
+fn exceeds_bounds_unnamed_meters_at_zero_and_skips_per_call_counts() {
+    let bound = upper(&[(Meter::TEXT_INPUT, 10)]);
+    let audio = Usage {
+        input_uncached: 10,
+        audio_in: 5,
+        requests: 3,
+        server_tool_calls: [(
+            ServerToolKind::WebSearch {
+                tier: SearchTier::Low,
+            },
+            4,
+        )]
+        .into_iter()
+        .collect(),
+        ..Usage::default()
+    };
+    assert_eq!(
+        exceeds(&bound, &audio),
+        vec![Meter::Input(InputUnit::Token(TokenKind::Audio))]
+    );
+}
+
+#[test]
+fn exceeds_sums_image_and_video_output_across_labels() {
+    let image = |size: &str| Meter::Output(OutputUnit::Image(Some(ImageSize::new(size))));
+    let bound = upper(&[
+        (image("auto"), 2),
+        (Meter::Output(OutputUnit::VideoSecond(None)), 8),
+    ]);
+    let count = |size: &str, n: u64| {
+        (
+            ServiceUnit::ImageCount {
+                size: ImageSize::new(size),
+                quality: ImageQuality::new("high"),
+            },
+            q(n),
+        )
+    };
+    let video = (
+        ServiceUnit::VideoOutSeconds {
+            resolution: litellm_domain::usage::VideoResolution::new("720p"),
+        },
+        q(8),
+    );
+    let within = Usage {
+        service: [count("1024x1024", 2), video.clone()].into_iter().collect(),
+        ..Usage::default()
+    };
+    assert!(exceeds(&bound, &within).is_empty());
+    let over = Usage {
+        service: [count("1024x1024", 2), count("512x512", 1), video]
+            .into_iter()
+            .collect(),
+        ..Usage::default()
+    };
+    assert_eq!(
+        exceeds(&bound, &over),
+        vec![image("1024x1024"), image("512x512")]
+    );
 }

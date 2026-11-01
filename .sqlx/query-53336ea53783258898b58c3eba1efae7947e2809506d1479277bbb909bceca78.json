@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (date_trunc('month', now() AT TIME ZONE 'UTC') - interval '1 month')::date::text\n                 AS \"m!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "m!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "53336ea53783258898b58c3eba1efae7947e2809506d1479277bbb909bceca78"
+}

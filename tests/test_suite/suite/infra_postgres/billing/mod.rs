@@ -40,9 +40,10 @@ use super::bounded;
 mod admit;
 mod concurrency;
 mod schema;
+mod transitions;
 
 /// Lease length granted by the test repositories.
-const LEASE_TTL: Duration = Duration::from_secs(600);
+pub(crate) const LEASE_TTL: Duration = Duration::from_secs(600);
 
 /// Activates the real embedded price catalog in `db` (P1 `upsert_embedded`) and returns its
 /// `catalog_versions.id`, which every `billing_operations` row references.
@@ -71,15 +72,15 @@ fn pools_config(db: &TestDb, sizes: PoolSizes) -> PoolsConfig {
     }
 }
 
-fn money(text: &str) -> Money {
+pub(crate) fn money(text: &str) -> Money {
     Money::new(Decimal::from_str(text).unwrap())
 }
 
-fn dec(text: &str) -> Decimal {
+pub(crate) fn dec(text: &str) -> Decimal {
     Decimal::from_str(text).unwrap()
 }
 
-fn monthly(hard: &str) -> Budget {
+pub(crate) fn monthly(hard: &str) -> Budget {
     Budget {
         hard_limit: Some(money(hard)),
         soft_limit: None,
@@ -88,19 +89,19 @@ fn monthly(hard: &str) -> Budget {
 }
 
 /// A repository over a fresh database with the real catalog active and one tenant.
-struct Ledger {
-    db: TestDb,
-    pools: PgPools,
-    pool: PgPool,
-    repo: PgBillingRepo,
-    price: PriceVersion,
-    tenant: FixtureIds,
-    group: ModelGroupId,
+pub(crate) struct Ledger {
+    pub(crate) db: TestDb,
+    pub(crate) pools: PgPools,
+    pub(crate) pool: PgPool,
+    pub(crate) repo: PgBillingRepo,
+    pub(crate) price: PriceVersion,
+    pub(crate) tenant: FixtureIds,
+    pub(crate) group: ModelGroupId,
 }
 
 impl Ledger {
     /// `admission` is the admission pool size (concurrency cases contend through it).
-    async fn open(case: &str, admission: u32) -> Ledger {
+    pub(crate) async fn open(case: &str, admission: u32) -> Ledger {
         let db = TestDb::fresh(case).unwrap();
         let catalog = activate_embedded_catalog(&db).await;
         let pools = PgPools::connect(&pools_config(
@@ -134,13 +135,13 @@ impl Ledger {
         }
     }
 
-    async fn close(self) {
+    pub(crate) async fn close(self) {
         self.pools.close().await.unwrap();
         self.pool.close().await;
         drop(self.db);
     }
 
-    fn attribution(&self, tenant: FixtureIds) -> Attribution {
+    pub(crate) fn attribution(&self, tenant: FixtureIds) -> Attribution {
         Attribution {
             org: OrgId::new(tenant.org),
             team: TeamId::new(tenant.team),
@@ -153,12 +154,12 @@ impl Ledger {
         }
     }
 
-    fn scope(&self, kind: ScopeKind) -> LimitScope {
+    pub(crate) fn scope(&self, kind: ScopeKind) -> LimitScope {
         scope_of(self.tenant, kind)
     }
 
     /// The budget scope of the fixture tenant's `kind` entity, policy version 1.
-    fn budget(&self, kind: ScopeKind, budget: Budget) -> BudgetScope {
+    pub(crate) fn budget(&self, kind: ScopeKind, budget: Budget) -> BudgetScope {
         BudgetScope {
             scope: self.scope(kind),
             budget,
@@ -167,7 +168,7 @@ impl Ledger {
     }
 
     /// The primary operation (slot 0, part 0) of `request`'s attempt `attempt`.
-    fn op(
+    pub(crate) fn op(
         &self,
         request: RequestId,
         attempt: u16,
@@ -198,7 +199,7 @@ impl Ledger {
     }
 
     /// A one-operation batch of a new request of the fixture tenant.
-    fn batch(&self, budgets: Vec<BudgetScope>, bound: &str) -> AdmissionBatch {
+    pub(crate) fn batch(&self, budgets: Vec<BudgetScope>, bound: &str) -> AdmissionBatch {
         let request = RequestId::from_ulid(Ulid::new());
         AdmissionBatch {
             request_id: request,
@@ -211,7 +212,7 @@ impl Ledger {
 
     /// `(period_start, reserved, settled, hard_limit, policy_version)` of every account of the
     /// owner scope `kind`/`id`, newest period first.
-    async fn accounts(
+    pub(crate) async fn accounts(
         &self,
         kind: ScopeKind,
         id: &str,
@@ -242,14 +243,14 @@ impl Ledger {
     }
 
     /// `reserved` of the fixture tenant's current-period `kind` account.
-    async fn reserved(&self, kind: ScopeKind) -> Decimal {
+    pub(crate) async fn reserved(&self, kind: ScopeKind) -> Decimal {
         let scope = self.scope(kind);
         let accounts = self.accounts(kind, &scope.id).await;
         assert_eq!(accounts.len(), 1, "{kind} accounts: {accounts:?}");
         accounts[0].1
     }
 
-    async fn count(&self, table: Table) -> i64 {
+    pub(crate) async fn count(&self, table: Table) -> i64 {
         let pool = &self.pool;
         let n = match table {
             Table::Operations => {
@@ -287,7 +288,7 @@ impl Ledger {
     }
 
     /// The UTC first day of PostgreSQL's current month.
-    async fn current_month(&self) -> String {
+    pub(crate) async fn current_month(&self) -> String {
         sqlx::query_scalar!(
             r#"SELECT date_trunc('month', now() AT TIME ZONE 'UTC')::date::text AS "m!""#
         )
@@ -298,7 +299,7 @@ impl Ledger {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Table {
+pub(crate) enum Table {
     Operations,
     Reservations,
     Accounts,
@@ -307,7 +308,7 @@ enum Table {
     Outbox,
 }
 
-fn scope_of(tenant: FixtureIds, kind: ScopeKind) -> LimitScope {
+pub(crate) fn scope_of(tenant: FixtureIds, kind: ScopeKind) -> LimitScope {
     let id = match kind {
         ScopeKind::Key => tenant.key,
         ScopeKind::Team => tenant.team,
@@ -319,7 +320,12 @@ fn scope_of(tenant: FixtureIds, kind: ScopeKind) -> LimitScope {
 
 /// A settlement of `op` with zero usage whose priced cost is `total` under the admission's
 /// price version (the amount is what the ledger records; pricing itself is the domain's).
-fn settlement(l: &Ledger, op: OperationId, total: Money, basis: SettlementBasis) -> SettleItem {
+pub(crate) fn settlement(
+    l: &Ledger,
+    op: OperationId,
+    total: Money,
+    basis: SettlementBasis,
+) -> SettleItem {
     SettleItem {
         op,
         event: BillingEvent::Settle { basis },
@@ -359,5 +365,103 @@ impl Ledger {
         .unwrap();
         assert_eq!(rows.len(), 1, "accounts of {scope}");
         (rows[0].reserved, rows[0].settled)
+    }
+}
+
+impl Ledger {
+    /// A new deployment of the ledger's model group (the group row is created on first use), for
+    /// the ledger tables that reference `deployments`.
+    pub(crate) async fn deployment(&self) -> DeploymentId {
+        sqlx::query!(
+            "INSERT INTO model_groups (id, name) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            to_uuid(self.group.ulid()),
+            format!("ledger-group-{}", self.group)
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        let id = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO deployments (id, model_group_id, provider, endpoint)
+             VALUES ($1, $2, 'openai', '{\"base_url\":\"https://api.openai.com\"}'::jsonb)",
+            to_uuid(id),
+            to_uuid(self.group.ulid())
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        DeploymentId::new(id)
+    }
+
+    /// The `state` column of `op`.
+    pub(crate) async fn state(&self, op: OperationId) -> String {
+        sqlx::query_scalar!(
+            "SELECT state FROM billing_operations WHERE id = $1",
+            to_uuid(op.ulid())
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+}
+
+/// `(db.statements, db.statements_after_lock)` of every closed span `name`, in closing order.
+pub(crate) fn statement_counts(
+    cap: &litellm_test_suite::spans::SpanCapture,
+    name: &str,
+) -> Vec<(String, String)> {
+    cap.closed(name)
+        .into_iter()
+        .map(|fields| {
+            (
+                fields["db.statements"].clone(),
+                fields["db.statements_after_lock"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// `(total, after lock)` as the span fields record them.
+pub(crate) fn counted(total: u64, after_lock: u64) -> (String, String) {
+    (total.to_string(), after_lock.to_string())
+}
+
+/// The real embedded catalog entry of `gpt-4o`.
+pub(crate) fn gpt4o() -> litellm_domain::cost::catalog::CatalogEntry {
+    parse_document(EMBEDDED_PRICE_CATALOG)
+        .unwrap()
+        .entry("gpt-4o")
+        .unwrap()
+        .clone()
+}
+
+/// `usage` priced by the domain `apply` against the real `gpt-4o` entry under the ledger's
+/// admission price version, at `at`.
+pub(crate) fn gpt4o_cost(l: &Ledger, usage: &Usage, at: jiff::Timestamp) -> CostBreakdown {
+    let entry = gpt4o();
+    let cost = litellm_domain::cost::apply::apply(
+        &entry.lowered.prices,
+        &entry.lowered.adjustments,
+        usage,
+        &litellm_domain::cost::apply::PricingContext {
+            at,
+            explicit_cache: false,
+            price_version: l.price,
+        },
+    )
+    .unwrap();
+    assert!(cost.is_complete());
+    cost
+}
+
+/// An LLM usage detail of the ledger's model group served by `deployment`.
+pub(crate) fn llm_detail(l: &Ledger, deployment: DeploymentId, usage: Usage) -> UsageDetail {
+    UsageDetail::Llm {
+        requested_group: l.group,
+        served_group: l.group,
+        deployment,
+        provider: "openai".to_owned(),
+        usage,
+        cache_hit: false,
     }
 }

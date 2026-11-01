@@ -1,4 +1,5 @@
 mod auth;
+mod billing;
 mod cascade;
 mod catalog_refresh;
 mod config_reload;

@@ -1,37 +1,77 @@
-//! The settlement transaction (D3: `BEGIN` + S1 [+ S1b] + S2 + S3 + S4). Each operation's
+//! The transition transaction of settlement, late evidence, manual resolution and abort (D3:
+//! `BEGIN` + S1 [+ S1b] [+ S2] + S3 [+ S4]), and the accrual transaction. Each operation's
 //! transition, fencing and outcome come from the domain state machine; the account deltas,
-//! alert thresholds, rollup rows (D22) and the usage event are computed between S2 and S3, so
-//! two statements follow the `budget_accounts` lock.
+//! alert thresholds, rollup rows (D22), usage events, uncertain backlog counts (D9) and contract
+//! overage (R8) are computed between the account lock and S3, so at most two statements follow
+//! the `budget_accounts` lock. S2 runs only when a transition settles or releases a reservation,
+//! S4 only when there is an outbox row or a contract pause to write.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use litellm_domain::billing::{
-    BillingOpState, BillingOutcome, ChargePolicy, Fencing, OperationRole, ReservationEffect,
-    SettlementBasis, SettlementContract, Slot, UsageOrigin, fencing, transition,
+    BillingEvent, BillingOpState, BillingOutcome, BillingStep, ChargePolicy, Fencing,
+    OperationRole, ReservationEffect, SettlementBasis, SettlementContract, Slot, UsageOrigin,
+    fencing, transition,
 };
+use litellm_domain::cost::apply::CostBreakdown;
+use litellm_domain::cost::bound::{UpperBound, exceeds};
+use litellm_domain::cost::meter::Meter;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{
-    ApiKeyId, CatalogVersionId, EndUserId, EventId, OperationId, OrgId, ProjectId, RequestId,
-    TeamId, UserId,
+    ApiKeyId, CatalogVersionId, DeploymentId, EndUserId, EventId, ModelGroupId, OperationId, OrgId,
+    ProjectId, RequestId, TeamId, UserId,
 };
 use litellm_domain::limits::{
     AccountBalance, AlertThreshold, BudgetPeriod, crossed_thresholds, period_start,
 };
 use litellm_domain::money::Money;
 use litellm_domain::resource::{ResourceKind, ResourceRef};
-use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_domain::usage::event::{UsageEvent, UsageEventStatus};
+use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::billing::{
-    BillingError, SettleItem, SettleOutcome, Settled, SettledItem, SettlementBatch,
+    Accrual, BillingError, Lease, SettleItem, SettleOutcome, Settled, SettledItem, SettlementBatch,
 };
 use rust_decimal::Decimal;
+use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use super::admit::{Account, Load, covers, insert_accounts};
 use super::{Statements, parse_state, persistence};
 use crate::error::DbError;
 use crate::ids::{from_uuid, to_uuid, ts_from_micros};
+
+/// What a transition carries besides its event.
+pub(super) enum Payload {
+    Usage(Box<Metered>),
+    Resolution(Resolution),
+    /// Nothing: an abort before dispatch.
+    Bare,
+}
+
+/// A metered outcome: the usage, its cost priced under the admission's price version, and the
+/// evidence saved with it.
+pub(super) struct Metered {
+    pub(super) detail: UsageDetail,
+    pub(super) cost: CostBreakdown,
+    pub(super) evidence: Option<Value>,
+}
+
+/// A manual resolution (§8.7.1): the verified amount (`None`: not executed), its evidence and
+/// who decided.
+pub(super) struct Resolution {
+    pub(super) verified: Option<Money>,
+    pub(super) evidence: Value,
+    pub(super) actor: UserId,
+}
+
+/// One operation's transition request.
+pub(super) struct Item {
+    pub(super) op: OperationId,
+    pub(super) event: BillingEvent,
+    pub(super) payload: Payload,
+}
 
 /// An operation row locked by S1.
 struct OpRow {
@@ -61,15 +101,19 @@ struct OpRow {
     tag_ids: Vec<Uuid>,
     resource_kind: String,
     resource_id: Uuid,
+    deployment_id: Option<Uuid>,
     provider: Option<String>,
     catalog_version_id: Uuid,
     overrides_revision: i64,
+    upper_bound: Decimal,
+    bound_units: Value,
     event_id: Uuid,
     event_at_us: i64,
     session_id: Option<String>,
 }
 
-/// A held reservation of an applied operation with its account, locked by S2.
+/// A held reservation of an applied operation with its account, locked by S2 (an accrual's
+/// accounts carry amount 0: nothing was reserved).
 struct HeldRow {
     account_id: Uuid,
     scope_kind: String,
@@ -87,31 +131,106 @@ struct HeldRow {
     amount: Decimal,
 }
 
+/// A settled outcome: what the spend event, the usage event and the rollups record.
+struct Settlement {
+    detail: UsageDetail,
+    cost: CostBreakdown,
+    evidence: Option<Value>,
+    status: UsageEventStatus,
+    /// Meters beyond the operation's bound (R8).
+    overage: Vec<Meter>,
+}
+
+/// What an applied transition does.
+enum Effect {
+    Settle(Box<Settlement>),
+    /// Into uncertain: the reservation is kept.
+    Uncertain {
+        evidence: Option<Value>,
+    },
+    /// Cancelled: the reservation is released.
+    Release,
+}
+
 /// An item whose transition applies in this transaction.
 struct Applied {
     row: OpRow,
-    item: SettleItem,
-    basis: Option<SettlementBasis>,
+    /// `None`: the operation is created by this transaction (accrual).
+    from: Option<BillingOpState>,
+    step: BillingStep,
     amount: Money,
     charge: ChargePolicy,
     origin: UsageOrigin,
+    effect: Effect,
+    resolution: Option<Resolution>,
 }
 
+impl Applied {
+    /// Whether the transition settles or releases the operation's reservations.
+    fn moves_reservations(&self) -> bool {
+        matches!(self.effect, Effect::Settle(_) | Effect::Release)
+    }
+
+    fn settlement(&self) -> Option<&Settlement> {
+        match &self.effect {
+            Effect::Settle(s) => Some(s),
+            Effect::Uncertain { .. } | Effect::Release => None,
+        }
+    }
+}
+
+/// `settle`: only settlement events (`CacheHitSettle`, `SettleNotInvoked`, `Settle`).
 pub(super) async fn settle(
     pool: &PgPool,
     b: SettlementBatch,
     n: &mut Statements,
 ) -> Result<Settled, BillingError> {
-    if b.items.is_empty() {
+    let mut items = Vec::with_capacity(b.items.len());
+    for item in b.items {
+        if !matches!(
+            item.event,
+            BillingEvent::CacheHitSettle
+                | BillingEvent::SettleNotInvoked
+                | BillingEvent::Settle { .. }
+        ) {
+            return Err(BillingError::InvalidBatch("the event is not a settlement"));
+        }
+        items.push(metered(item));
+    }
+    transact(pool, b.lease, items, n).await
+}
+
+fn metered(item: SettleItem) -> Item {
+    Item {
+        op: item.op,
+        event: item.event,
+        payload: Payload::Usage(Box::new(Metered {
+            detail: item.usage_detail,
+            cost: item.cost,
+            evidence: item.evidence,
+        })),
+    }
+}
+
+/// Applies `items` in one transaction; `lease` is the writer's lease (`None` presents
+/// generation 0).
+pub(super) async fn transact(
+    pool: &PgPool,
+    lease: Option<Lease>,
+    items: Vec<Item>,
+    n: &mut Statements,
+) -> Result<Settled, BillingError> {
+    if items.is_empty() {
         return Ok(Settled { items: Vec::new() });
     }
-    let ids: Vec<Uuid> = b.items.iter().map(|item| to_uuid(item.op.ulid())).collect();
+    let ids: Vec<Uuid> = items.iter().map(|item| to_uuid(item.op.ulid())).collect();
     if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
         return Err(BillingError::InvalidBatch("operation listed twice"));
     }
+    let presented = lease.map_or(0, |lease| lease.generation);
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;
-    match decide_and_write(&mut tx, b, &ids, n).await {
+    match decide_and_write(&mut tx, presented, items, &ids, n).await {
         Ok(settled) => {
             tx.commit().await.map_err(persistence)?;
             Ok(settled)
@@ -125,7 +244,8 @@ pub(super) async fn settle(
 
 async fn decide_and_write(
     tx: &mut Transaction<'static, Postgres>,
-    b: SettlementBatch,
+    presented: u64,
+    items: Vec<Item>,
     ids: &[Uuid],
     n: &mut Statements,
 ) -> Result<Settled, BillingError> {
@@ -148,10 +268,9 @@ async fn decide_and_write(
             return Err(BillingError::NotFound(OperationId::new(from_uuid(*id))));
         }
     }
-    let presented = b.lease.map_or(0, |lease| lease.generation);
-    let mut outcomes = Vec::with_capacity(b.items.len());
+    let mut outcomes = Vec::with_capacity(items.len());
     let mut applied = Vec::new();
-    for item in b.items {
+    for item in items {
         let id = to_uuid(item.op.ulid());
         if let Some(outcome) = tombstones.remove(&id) {
             outcomes.push(SettledItem {
@@ -165,9 +284,9 @@ async fn decide_and_write(
             Decision::Existing(settled) => outcomes.push(settled),
             Decision::Apply(a) => {
                 outcomes.push(SettledItem {
-                    op: OperationId::new(from_uuid(a.row.id)),
+                    op: item_op(&a),
                     outcome: SettleOutcome::Applied {
-                        state: BillingOpState::Settled,
+                        state: a.step.to,
                         amount: a.amount,
                     },
                 });
@@ -175,23 +294,53 @@ async fn decide_and_write(
             }
         }
     }
-    if applied.is_empty() {
-        return Ok(Settled { items: outcomes });
-    }
-    let billable: Vec<Uuid> = applied
-        .iter()
-        .filter(|a| a.charge.counts_toward_budget())
-        .map(|a| a.row.id)
-        .collect();
-    n.sent_lock();
-    let held = lock_accounts(tx, &billable).await?;
-    n.lock_acquired();
-    let plan = Plan::of(&applied, &held)?;
-    n.sent();
-    write_settlement(tx, &applied, &plan).await?;
-    n.sent();
-    write_outbox(tx, &applied, &plan).await?;
+    write(tx, &applied, n).await?;
     Ok(Settled { items: outcomes })
+}
+
+fn item_op(a: &Applied) -> OperationId {
+    OperationId::new(from_uuid(a.row.id))
+}
+
+/// S2 (when a reservation moves), S3 and S4 (when there is something to emit) of the applied
+/// transitions.
+async fn write(
+    tx: &mut Transaction<'static, Postgres>,
+    applied: &[Applied],
+    n: &mut Statements,
+) -> Result<(), BillingError> {
+    if applied.is_empty() {
+        return Ok(());
+    }
+    let mut held = Vec::new();
+    if applied.iter().any(Applied::moves_reservations) {
+        let billable: Vec<Uuid> = applied
+            .iter()
+            .filter(|a| a.moves_reservations() && a.charge.counts_toward_budget())
+            .map(|a| a.row.id)
+            .collect();
+        n.sent_lock();
+        held = lock_accounts(tx, &billable).await?;
+        n.lock_acquired();
+    }
+    finish(tx, applied, &held, n).await
+}
+
+/// S3 and S4 over the locked accounts.
+async fn finish(
+    tx: &mut Transaction<'static, Postgres>,
+    applied: &[Applied],
+    held: &[HeldRow],
+    n: &mut Statements,
+) -> Result<(), BillingError> {
+    let plan = Plan::of(applied, held)?;
+    n.sent();
+    write_transitions(tx, applied, &plan).await?;
+    if !plan.outbox.is_empty() || !plan.pauses.is_empty() {
+        n.sent();
+        write_outbox(tx, applied, &plan).await?;
+    }
+    Ok(())
 }
 
 enum Decision {
@@ -200,14 +349,19 @@ enum Decision {
 }
 
 /// The domain transition of one item: a final operation keeps its result (M2); an applied
-/// transition must present the current lease generation. Only settling transitions are written
-/// here; the other effects arrive with their bookkeeping (Task 10).
-fn decide(row: OpRow, item: SettleItem, presented: u64) -> Result<Decision, BillingError> {
+/// transition must present the current lease generation (late evidence is fenced by the
+/// evidence instead). The effect must match what the item carries: usage for a settlement or an
+/// uncertain outcome, a resolution for a manual decision, nothing for an abort.
+fn decide(row: OpRow, item: Item, presented: u64) -> Result<Decision, BillingError> {
     let from = parse_state(&row.state).map_err(persistence)?;
     let contract: SettlementContract = parse(
         &row.settlement_contract,
         "billing_operations.settlement_contract",
     )?;
+    let invalid = || BillingError::InvalidTransition {
+        from: from.name(),
+        event: item.event.name(),
+    };
     let step = match transition(Some(from), &item.event, contract) {
         Err(e) => {
             return Err(BillingError::InvalidTransition {
@@ -233,46 +387,147 @@ fn decide(row: OpRow, item: SettleItem, presented: u64) -> Result<Decision, Bill
             return Err(BillingError::StaleGeneration { presented, current });
         }
         Fencing::LeaseGeneration | Fencing::None | Fencing::EvidenceOnly => {}
-        Fencing::PollGeneration => {
-            return Err(BillingError::InvalidTransition {
-                from: from.name(),
-                event: item.event.name(),
-            });
+        Fencing::PollGeneration => return Err(invalid()),
+    }
+    let (effect, resolution) = match (step.to, step.effect, item.payload) {
+        (BillingOpState::Settled, ReservationEffect::ConvertToSettled, Payload::Usage(m)) => (
+            Effect::Settle(Box::new(settlement(&row, step.basis, contract, *m)?)),
+            None,
+        ),
+        (BillingOpState::Settled, ReservationEffect::ConvertToSettled, Payload::Resolution(r)) => {
+            let verified = r.verified.ok_or_else(invalid)?;
+            (Effect::Settle(Box::new(resolved(&row, verified)?)), Some(r))
         }
-    }
-    if step.to != BillingOpState::Settled || step.effect != ReservationEffect::ConvertToSettled {
-        return Err(BillingError::InvalidTransition {
-            from: from.name(),
-            event: item.event.name(),
-        });
-    }
-    if step.basis == Some(SettlementBasis::ProvenZero) && item.cost.total != Money::ZERO {
-        return Err(BillingError::InvalidBatch(
-            "a proven-zero settlement carries a non-zero amount",
-        ));
-    }
-    let admitted_version = PriceVersion {
+        (BillingOpState::Uncertain, ReservationEffect::Keep, Payload::Usage(m)) => (
+            Effect::Uncertain {
+                evidence: m.evidence,
+            },
+            None,
+        ),
+        (BillingOpState::Cancelled, ReservationEffect::Release, Payload::Bare) => {
+            (Effect::Release, None)
+        }
+        (BillingOpState::Cancelled, ReservationEffect::Release, Payload::Resolution(r))
+            if r.verified.is_none() =>
+        {
+            (Effect::Release, Some(r))
+        }
+        _ => return Err(invalid()),
+    };
+    make_applied(row, Some(from), step, effect, resolution).map(|a| Decision::Apply(Box::new(a)))
+}
+
+fn make_applied(
+    row: OpRow,
+    from: Option<BillingOpState>,
+    step: BillingStep,
+    effect: Effect,
+    resolution: Option<Resolution>,
+) -> Result<Applied, BillingError> {
+    let charge = parse(&row.charge_policy, "billing_operations.charge_policy")?;
+    let origin = parse(&row.origin, "billing_operations.origin")?;
+    let amount = match &effect {
+        Effect::Settle(s) => s.cost.total,
+        Effect::Uncertain { .. } | Effect::Release => Money::ZERO,
+    };
+    Ok(Applied {
+        row,
+        from,
+        step,
+        amount,
+        charge,
+        origin,
+        effect,
+        resolution,
+    })
+}
+
+/// The price version the operation was admitted under (its rows' columns).
+fn admitted_version(row: &OpRow) -> Result<PriceVersion, BillingError> {
+    Ok(PriceVersion {
         catalog: CatalogVersionId::new(from_uuid(row.catalog_version_id)),
         overrides: OverridesRevision(
             u64::try_from(row.overrides_revision)
                 .map_err(|_| persistence(DbError::IntegerOutOfRange("overrides_revision")))?,
         ),
-    };
-    if item.cost.price_version != admitted_version {
+    })
+}
+
+/// A metered settlement: a proven-zero basis carries amount 0, the cost is priced under the
+/// admission's price version, a contract estimate carries estimated usage (M7). Upstream-reported
+/// usage (`Authoritative` on a metered contract) beyond the operation's bound is a contract
+/// overage of its deployment (R8); estimates and price-contract amounts are not compared.
+fn settlement(
+    row: &OpRow,
+    basis: Option<SettlementBasis>,
+    contract: SettlementContract,
+    m: Metered,
+) -> Result<Settlement, BillingError> {
+    if basis == Some(SettlementBasis::ProvenZero) && m.cost.total != Money::ZERO {
+        return Err(BillingError::InvalidBatch(
+            "a proven-zero settlement carries a non-zero amount",
+        ));
+    }
+    if m.cost.price_version != admitted_version(row)? {
         return Err(BillingError::InvalidBatch(
             "the cost is priced under another price version than the admission",
         ));
     }
-    let charge = parse(&row.charge_policy, "billing_operations.charge_policy")?;
-    let origin = parse(&row.origin, "billing_operations.origin")?;
-    Ok(Decision::Apply(Box::new(Applied {
-        amount: item.cost.total,
-        basis: step.basis,
-        row,
-        item,
-        charge,
-        origin,
-    })))
+    let usage = usage_of(&m.detail);
+    if basis == Some(SettlementBasis::ContractEstimated)
+        && usage.is_some_and(|u| u.usage_source != UsageSource::Estimated)
+    {
+        return Err(BillingError::InvalidBatch(
+            "a contract estimate must carry estimated usage",
+        ));
+    }
+    let mut overage = Vec::new();
+    if let (Some(SettlementBasis::Authoritative), SettlementContract::Metered, Some(_), Some(u)) =
+        (basis, contract, row.deployment_id, usage)
+    {
+        let bound: UpperBound =
+            serde_json::from_value(row.bound_units.clone()).map_err(persistence)?;
+        overage = exceeds(&bound, u);
+    }
+    Ok(Settlement {
+        detail: m.detail,
+        cost: m.cost,
+        evidence: m.evidence,
+        status: UsageEventStatus::Settled,
+        overage,
+    })
+}
+
+/// A manual resolution at `verified`: no basis, a `resolved` event of the operation's model group
+/// and deployment with no metered usage. Only such an operation can be resolved to an amount.
+fn resolved(row: &OpRow, verified: Money) -> Result<Settlement, BillingError> {
+    let kind: ResourceKind = parse(&row.resource_kind, "billing_operations.resource_kind")?;
+    let (ResourceKind::ModelGroup, Some(deployment)) = (kind, row.deployment_id) else {
+        return Err(BillingError::InvalidBatch(
+            "only a model-group operation with a deployment resolves to an amount",
+        ));
+    };
+    let group = ModelGroupId::new(from_uuid(row.resource_id));
+    Ok(Settlement {
+        detail: UsageDetail::Llm {
+            requested_group: group,
+            served_group: group,
+            deployment: DeploymentId::new(from_uuid(deployment)),
+            provider: row.provider.clone().unwrap_or_default(),
+            usage: Usage::default(),
+            cache_hit: false,
+        },
+        cost: CostBreakdown {
+            total: verified,
+            lines: Vec::new(),
+            price_missing: BTreeSet::new(),
+            price_tier_fallback: BTreeSet::new(),
+            price_version: admitted_version(row)?,
+        },
+        evidence: None,
+        status: UsageEventStatus::Resolved,
+        overage: Vec::new(),
+    })
 }
 
 /// S1: the batch's operations in id order, locked.
@@ -287,9 +542,9 @@ async fn lock_operations(
                   o.origin, o.charge_policy, o.parent_operation_id,
                   p.request_id AS "parent_request_id?", o.org_id, o.team_id, o.project_id,
                   o.key_id, o.user_id, o.end_user_id, o.membership_id, o.tags, o.tag_ids,
-                  o.resource_kind, o.resource_id, o.provider, o.catalog_version_id,
-                  o.overrides_revision, o.event_id,
-                  (extract(epoch FROM o.event_at) * 1000000)::bigint AS "event_at_us!",
+                  o.resource_kind, o.resource_id, o.deployment_id, o.provider,
+                  o.catalog_version_id, o.overrides_revision, o.upper_bound, o.bound_units,
+                  o.event_id, (extract(epoch FROM o.event_at) * 1000000)::bigint AS "event_at_us!",
                   o.session_id
              FROM billing_operations o
              LEFT JOIN billing_operations p ON p.id = o.parent_operation_id
@@ -330,8 +585,8 @@ async fn read_tombstones(
         .collect()
 }
 
-/// S2: the accounts holding reservations of the billable applied operations, locked in id order
-/// (the admission order, §8.2).
+/// S2: the accounts holding reservations of the given operations, locked in id order (the
+/// admission order, §8.2).
 async fn lock_accounts(
     tx: &mut Transaction<'static, Postgres>,
     ops: &[Uuid],
@@ -388,8 +643,15 @@ struct OutboxRow {
     kind: &'static str,
     org_id: Uuid,
     team_id: Uuid,
-    metadata: serde_json::Value,
+    metadata: Value,
     dedup_key: Option<String>,
+}
+
+/// One `deployment_contract_pauses` row (R8).
+struct PauseRow {
+    deployment_id: Uuid,
+    operation_id: Uuid,
+    meters: Value,
 }
 
 /// Everything the writes need, computed under the account locks.
@@ -397,6 +659,9 @@ struct Plan {
     accounts: BTreeMap<Uuid, AccountDelta>,
     rollups: BTreeMap<RollupKey, RollupDelta>,
     outbox: Vec<OutboxRow>,
+    pauses: Vec<PauseRow>,
+    /// Net change of `billing_backlog.uncertain_count` per `(org, deployment)` (D9).
+    backlog: BTreeMap<(Uuid, Uuid), i64>,
 }
 
 impl Plan {
@@ -415,28 +680,80 @@ impl Plan {
             delta.actual = add(delta.actual, a.amount.amount())?;
         }
         let mut outbox = Vec::new();
+        let mut pauses = Vec::new();
+        let mut paused = BTreeSet::new();
+        let mut rollups = BTreeMap::new();
+        let mut backlog: BTreeMap<(Uuid, Uuid), i64> = BTreeMap::new();
         for a in applied {
-            outbox.push(OutboxRow {
-                event_id: a.row.event_id,
-                kind: "usage",
-                org_id: a.row.org_id,
-                team_id: a.row.team_id,
-                metadata: serde_json::to_value(usage_event(a).map_err(persistence)?)
-                    .map_err(persistence)?,
-                dedup_key: None,
-            });
+            if let Some(s) = a.settlement() {
+                outbox.push(OutboxRow {
+                    event_id: a.row.event_id,
+                    kind: "usage",
+                    org_id: a.row.org_id,
+                    team_id: a.row.team_id,
+                    metadata: serde_json::to_value(usage_event(a, s).map_err(persistence)?)
+                        .map_err(persistence)?,
+                    dedup_key: None,
+                });
+                add_rollups(&mut rollups, a, s)?;
+                if let (Some(deployment), false) = (a.row.deployment_id, s.overage.is_empty()) {
+                    let (row, pause) = overage(a, deployment, &s.overage)?;
+                    outbox.push(row);
+                    if paused.insert(deployment) {
+                        pauses.push(pause);
+                    }
+                }
+            }
+            if let Some(deployment) = a.row.deployment_id {
+                let into = i64::from(a.step.to == BillingOpState::Uncertain);
+                let out = i64::from(a.from == Some(BillingOpState::Uncertain));
+                if into != out {
+                    *backlog.entry((a.row.org_id, deployment)).or_default() += into - out;
+                }
+            }
         }
         outbox.extend(alerts(&by_id, held, &accounts)?);
-        let mut rollups = BTreeMap::new();
-        for a in applied {
-            add_rollups(&mut rollups, a)?;
-        }
         Ok(Plan {
             accounts,
             rollups,
             outbox,
+            pauses,
+            backlog,
         })
     }
+}
+
+/// The `contract_overage` event of an operation (one per operation and deployment) and the pause
+/// of its deployment (R8).
+fn overage(
+    a: &Applied,
+    deployment: Uuid,
+    meters: &[Meter],
+) -> Result<(OutboxRow, PauseRow), BillingError> {
+    let meters = serde_json::to_value(meters).map_err(persistence)?;
+    let deployment_id = DeploymentId::new(from_uuid(deployment));
+    let op = OperationId::new(from_uuid(a.row.id));
+    Ok((
+        OutboxRow {
+            event_id: to_uuid(ulid::Ulid::new()),
+            kind: "contract_overage",
+            org_id: a.row.org_id,
+            team_id: a.row.team_id,
+            metadata: serde_json::json!({
+                "deployment_id": deployment_id.to_string(),
+                "operation_id": op.to_string(),
+                "meters": meters,
+                "bound": a.row.upper_bound,
+                "cost": a.amount,
+            }),
+            dedup_key: Some(format!("contract_overage:{deployment_id}:{op}")),
+        },
+        PauseRow {
+            deployment_id: deployment,
+            operation_id: a.row.id,
+            meters,
+        },
+    ))
 }
 
 /// `budget_alert` rows for every threshold an account's settled amount crosses (D21); the
@@ -511,16 +828,24 @@ fn threshold_name(t: AlertThreshold) -> &'static str {
     }
 }
 
+fn status_name(s: UsageEventStatus) -> &'static str {
+    match s {
+        UsageEventStatus::Settled => "settled",
+        UsageEventStatus::Resolved => "resolved",
+    }
+}
+
 /// The rollup rows of one operation (D22): its key, team, org, project, membership, end user and
 /// every tag, each by UTC day and month of the operation's `event_at`. `MeteredOnly` adds to
 /// `metered_only_cost` instead of `cost`; `requests` counts only user-originated operations.
 fn add_rollups(
     rollups: &mut BTreeMap<RollupKey, RollupDelta>,
     a: &Applied,
+    s: &Settlement,
 ) -> Result<(), BillingError> {
     let r = &a.row;
     let event_at = ts_from_micros(r.event_at_us).map_err(persistence)?;
-    let usage = usage_of(&a.item.usage_detail);
+    let usage = usage_of(&s.detail);
     let tokens = usage.map(token_columns).transpose()?.unwrap_or_default();
     let mut scopes: Vec<(&'static str, Uuid)> = vec![("team", r.team_id), ("org", r.org_id)];
     for (kind, id) in [
@@ -599,9 +924,9 @@ fn token_columns(u: &Usage) -> Result<TokenColumns, BillingError> {
     })
 }
 
-/// The usage event of an applied operation (§6.4): the `event_outbox(kind = usage)` metadata;
+/// The usage event of a settled operation (§6.4): the `event_outbox(kind = usage)` metadata;
 /// the `spend_events` row is written from the same operation row.
-fn usage_event(a: &Applied) -> Result<UsageEvent, DbError> {
+fn usage_event(a: &Applied, s: &Settlement) -> Result<UsageEvent, DbError> {
     let r = &a.row;
     let role = OperationRole::from_parts(&r.role, r.attached_role.as_deref()).map_err(|_| {
         DbError::Unreadable {
@@ -636,21 +961,116 @@ fn usage_event(a: &Applied) -> Result<UsageEvent, DbError> {
         tags: r.tags.clone(),
         resource: ResourceRef::from_parts(kind, from_uuid(r.resource_id)),
         charge: a.charge,
-        settlement_basis: a.basis,
-        price_version: a.item.cost.price_version,
+        settlement_basis: a.step.basis,
+        price_version: s.cost.price_version,
         cost: a.amount,
-        price_missing: !a.item.cost.is_complete(),
-        status: UsageEventStatus::Settled,
-        detail: a.item.usage_detail.clone(),
+        price_missing: !s.cost.is_complete(),
+        status: s.status,
+        detail: s.detail.clone(),
         session_id: r.session_id.clone(),
         credential_source: None,
         event_at: ts_from_micros(r.event_at_us)?,
     })
 }
 
-/// S3: accounts, reservations, operation final state, spend events and rollups in one
-/// statement. Rollups are inserted in primary-key order (D22).
-async fn write_settlement(
+/// Column arrays of the operation updates, spend events and resolutions of S3.
+#[derive(Default)]
+struct TransitionColumns {
+    res_ops: Vec<Uuid>,
+    res_states: Vec<String>,
+    res_amounts: Vec<Option<Decimal>>,
+    op_ids: Vec<Uuid>,
+    states: Vec<String>,
+    bases: Vec<Option<String>>,
+    amounts: Vec<Option<Decimal>>,
+    evidence: Vec<Option<Value>>,
+    resolved: Vec<bool>,
+    terminal: Vec<bool>,
+    ev_ids: Vec<Uuid>,
+    parent_requests: Vec<Option<Uuid>>,
+    price_missing: Vec<bool>,
+    details: Vec<Value>,
+    breakdowns: Vec<Value>,
+    statuses: Vec<String>,
+    rz_ids: Vec<Uuid>,
+    rz_ops: Vec<Uuid>,
+    rz_decisions: Vec<String>,
+    rz_verified: Vec<Option<Decimal>>,
+    rz_evidence: Vec<Value>,
+    rz_actors: Vec<Uuid>,
+    rz_before: Vec<Decimal>,
+    rz_after: Vec<Decimal>,
+}
+
+impl TransitionColumns {
+    fn of(applied: &[Applied]) -> Result<TransitionColumns, BillingError> {
+        let mut c = TransitionColumns::default();
+        for a in applied {
+            let settlement = a.settlement();
+            if a.moves_reservations() && a.charge.counts_toward_budget() {
+                c.res_ops.push(a.row.id);
+                c.res_states.push(
+                    if settlement.is_some() {
+                        "settled"
+                    } else {
+                        "released"
+                    }
+                    .to_owned(),
+                );
+                c.res_amounts.push(settlement.map(|_| a.amount.amount()));
+            }
+            c.op_ids.push(a.row.id);
+            c.states.push(a.step.to.name().to_owned());
+            c.bases
+                .push(a.step.basis.map(|basis| basis.name().to_owned()));
+            c.amounts.push(settlement.map(|_| a.amount.amount()));
+            c.evidence.push(match &a.effect {
+                Effect::Settle(s) => s.evidence.clone(),
+                Effect::Uncertain { evidence } => evidence.clone(),
+                Effect::Release => None,
+            });
+            c.resolved
+                .push(settlement.is_some() && a.resolution.is_some());
+            c.terminal.push(matches!(
+                a.step.to,
+                BillingOpState::Settled | BillingOpState::Cancelled
+            ));
+            if let Some(s) = settlement {
+                c.ev_ids.push(a.row.id);
+                c.parent_requests.push(a.row.parent_request_id);
+                c.price_missing.push(!s.cost.is_complete());
+                c.details
+                    .push(serde_json::to_value(&s.detail).map_err(persistence)?);
+                c.breakdowns
+                    .push(serde_json::to_value(&s.cost).map_err(persistence)?);
+                c.statuses.push(status_name(s.status).to_owned());
+            }
+            if let Some(r) = &a.resolution {
+                c.rz_ids.push(to_uuid(ulid::Ulid::new()));
+                c.rz_ops.push(a.row.id);
+                c.rz_decisions.push(
+                    if r.verified.is_some() {
+                        "settled"
+                    } else {
+                        "not_executed"
+                    }
+                    .to_owned(),
+                );
+                c.rz_verified.push(r.verified.map(|m| m.amount()));
+                c.rz_evidence.push(r.evidence.clone());
+                c.rz_actors.push(to_uuid(r.actor.ulid()));
+                c.rz_before.push(a.row.upper_bound);
+                c.rz_after.push(a.amount.amount());
+            }
+        }
+        Ok(c)
+    }
+}
+
+/// S3: accounts, reservations, operation states, spend events, rollups, the uncertain backlog
+/// and manual resolutions in one statement. Rollups are inserted in primary-key order (D22);
+/// backlog increments are upserted, decrements update the rows their increments created.
+async fn write_transitions(
     tx: &mut Transaction<'static, Postgres>,
     applied: &[Applied],
     plan: &Plan,
@@ -658,31 +1078,21 @@ async fn write_settlement(
     let acc_ids: Vec<Uuid> = plan.accounts.keys().copied().collect();
     let acc_held: Vec<Decimal> = plan.accounts.values().map(|d| d.held).collect();
     let acc_actual: Vec<Decimal> = plan.accounts.values().map(|d| d.actual).collect();
-    let mut res_ops = Vec::new();
-    let mut res_amounts = Vec::new();
-    let mut op_ids = Vec::with_capacity(applied.len());
-    let mut bases = Vec::with_capacity(applied.len());
-    let mut amounts = Vec::with_capacity(applied.len());
-    let mut evidence = Vec::with_capacity(applied.len());
-    let mut parent_requests = Vec::with_capacity(applied.len());
-    let mut price_missing = Vec::with_capacity(applied.len());
-    let mut details = Vec::with_capacity(applied.len());
-    let mut breakdowns = Vec::with_capacity(applied.len());
-    for a in applied {
-        if a.charge.counts_toward_budget() {
-            res_ops.push(a.row.id);
-            res_amounts.push(a.amount.amount());
-        }
-        op_ids.push(a.row.id);
-        bases.push(a.basis.map(|basis| basis.name().to_owned()));
-        amounts.push(a.amount.amount());
-        evidence.push(a.item.evidence.clone());
-        parent_requests.push(a.row.parent_request_id);
-        price_missing.push(!a.item.cost.is_complete());
-        details.push(serde_json::to_value(&a.item.usage_detail).map_err(persistence)?);
-        breakdowns.push(serde_json::to_value(&a.item.cost).map_err(persistence)?);
-    }
+    let c = TransitionColumns::of(applied)?;
     let r = RollupColumns::of(&plan.rollups);
+    let (mut inc_orgs, mut inc_deps, mut inc_n) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut dec_orgs, mut dec_deps, mut dec_n) = (Vec::new(), Vec::new(), Vec::new());
+    for ((org, deployment), delta) in &plan.backlog {
+        if *delta > 0 {
+            inc_orgs.push(*org);
+            inc_deps.push(*deployment);
+            inc_n.push(*delta);
+        } else {
+            dec_orgs.push(*org);
+            dec_deps.push(*deployment);
+            dec_n.push(-*delta);
+        }
+    }
     let written = sqlx::query!(
         r#"WITH acc AS (
              UPDATE budget_accounts a
@@ -693,16 +1103,19 @@ async fn write_settlement(
              RETURNING a.id),
            res AS (
              UPDATE budget_reservations r
-                SET state = 'settled', settled_amount = d.amount
-               FROM unnest($4::uuid[], $5::numeric[]) AS d(operation_id, amount)
+                SET state = d.state, settled_amount = d.amount
+               FROM unnest($4::uuid[], $5::text[], $6::numeric[]) AS d(operation_id, state, amount)
               WHERE r.operation_id = d.operation_id AND r.state = 'held'
              RETURNING r.operation_id),
            upd AS (
              UPDATE billing_operations o
-                SET state = 'settled', settlement_basis = d.basis, settled_amount = d.amount,
-                    evidence = d.evidence, terminal_at = clock_timestamp()
-               FROM unnest($6::uuid[], $7::text[], $8::numeric[], $9::jsonb[])
-                    AS d(id, basis, amount, evidence)
+                SET state = d.state, settlement_basis = d.basis, settled_amount = d.amount,
+                    evidence = COALESCE(d.evidence, o.evidence),
+                    resolved_by_resolution = d.resolved,
+                    terminal_at = CASE WHEN d.terminal THEN clock_timestamp() END
+               FROM unnest($7::uuid[], $8::text[], $9::text[], $10::numeric[], $11::jsonb[],
+                           $12::bool[], $13::bool[])
+                    AS d(id, state, basis, amount, evidence, resolved, terminal)
               WHERE o.id = d.id
              RETURNING o.id, o.event_at, o.event_id, o.request_id, o.attempt_index, o.part_index,
                        o.slot, o.role, o.attached_role, o.origin, o.parent_operation_id,
@@ -722,12 +1135,13 @@ async fn write_settlement(
                     u.slot, u.role, u.attached_role, u.origin, u.parent_operation_id,
                     e.parent_request_id, u.org_id, u.team_id, u.project_id, u.key_id, u.user_id,
                     u.end_user_id, u.tags, u.resource_kind, u.resource_id, u.deployment_id,
-                    u.provider, u.charge_policy, u.settlement_basis, 'settled',
+                    u.provider, u.charge_policy, u.settlement_basis, e.status,
                     u.catalog_version_id, u.overrides_revision, u.settled_amount,
                     e.price_missing, e.detail, e.cost_breakdown, u.evidence
                FROM upd u
-               JOIN unnest($10::uuid[], $11::uuid[], $12::bool[], $13::jsonb[], $14::jsonb[])
-                    AS e(id, parent_request_id, price_missing, detail, cost_breakdown)
+               JOIN unnest($14::uuid[], $15::uuid[], $16::bool[], $17::jsonb[], $18::jsonb[],
+                           $19::text[])
+                    AS e(id, parent_request_id, price_missing, detail, cost_breakdown, status)
                  ON e.id = u.id
              RETURNING event_id),
            ru AS (
@@ -738,9 +1152,9 @@ async fn write_settlement(
              SELECT k.scope_type, k.scope_id, k.period_type, k.period_start::date, k.resource_kind,
                     k.resource_id, k.provider, k.cost, k.metered_only_cost, k.input_tokens,
                     k.output_tokens, k.cache_read_tokens, k.cache_write_tokens, k.requests
-               FROM unnest($15::text[], $16::text[], $17::text[], $18::text[], $19::text[],
-                           $20::uuid[], $21::text[], $22::numeric[], $23::numeric[], $24::int8[],
-                           $25::int8[], $26::int8[], $27::int8[], $28::int8[])
+               FROM unnest($20::text[], $21::text[], $22::text[], $23::text[], $24::text[],
+                           $25::uuid[], $26::text[], $27::numeric[], $28::numeric[], $29::int8[],
+                           $30::int8[], $31::int8[], $32::int8[], $33::int8[])
                     AS k(scope_type, scope_id, period_type, period_start, resource_kind,
                          resource_id, provider, cost, metered_only_cost, input_tokens,
                          output_tokens, cache_read_tokens, cache_write_tokens, requests)
@@ -758,25 +1172,58 @@ async fn write_settlement(
                            cache_write_tokens = spend_rollups.cache_write_tokens
                                                 + EXCLUDED.cache_write_tokens,
                            requests = spend_rollups.requests + EXCLUDED.requests
+             RETURNING 1 AS one),
+           bl_inc AS (
+             INSERT INTO billing_backlog (org_id, deployment_id, uncertain_count)
+             SELECT b.org_id, b.deployment_id, b.n
+               FROM unnest($34::uuid[], $35::uuid[], $36::int8[]) AS b(org_id, deployment_id, n)
+              ORDER BY b.org_id, b.deployment_id
+             ON CONFLICT (org_id, deployment_id)
+             DO UPDATE SET uncertain_count = billing_backlog.uncertain_count
+                                             + EXCLUDED.uncertain_count
+             RETURNING 1 AS one),
+           bl_dec AS (
+             UPDATE billing_backlog g
+                SET uncertain_count = g.uncertain_count - b.n
+               FROM unnest($37::uuid[], $38::uuid[], $39::int8[]) AS b(org_id, deployment_id, n)
+              WHERE g.org_id = b.org_id AND g.deployment_id = b.deployment_id
+             RETURNING 1 AS one),
+           rz AS (
+             INSERT INTO billing_resolutions
+               (id, operation_id, decision, verified_amount, evidence, actor_user_id,
+                amount_before, amount_after)
+             SELECT z.id, z.operation_id, z.decision, z.verified_amount, z.evidence,
+                    z.actor_user_id, z.amount_before, z.amount_after
+               FROM unnest($40::uuid[], $41::uuid[], $42::text[], $43::numeric[], $44::jsonb[],
+                           $45::uuid[], $46::numeric[], $47::numeric[])
+                    AS z(id, operation_id, decision, verified_amount, evidence, actor_user_id,
+                         amount_before, amount_after)
              RETURNING 1 AS one)
            SELECT (SELECT count(*) FROM acc) AS "accounts!",
                   (SELECT count(*) FROM upd) AS "operations!",
                   (SELECT count(*) FROM ev) AS "events!",
-                  (SELECT count(*) FROM ru) AS "rollups!""#,
+                  (SELECT count(*) FROM ru) AS "rollups!",
+                  (SELECT count(*) FROM bl_inc) + (SELECT count(*) FROM bl_dec) AS "backlog!",
+                  (SELECT count(*) FROM rz) AS "resolutions!""#,
         &acc_ids,
         &acc_held,
         &acc_actual,
-        &res_ops,
-        &res_amounts,
-        &op_ids,
-        &bases as &[Option<String>],
-        &amounts,
-        &evidence as &[Option<serde_json::Value>],
-        &op_ids,
-        &parent_requests as &[Option<Uuid>],
-        &price_missing,
-        &details,
-        &breakdowns,
+        &c.res_ops,
+        &c.res_states,
+        &c.res_amounts as &[Option<Decimal>],
+        &c.op_ids,
+        &c.states,
+        &c.bases as &[Option<String>],
+        &c.amounts as &[Option<Decimal>],
+        &c.evidence as &[Option<Value>],
+        &c.resolved,
+        &c.terminal,
+        &c.ev_ids,
+        &c.parent_requests as &[Option<Uuid>],
+        &c.price_missing,
+        &c.details,
+        &c.breakdowns,
+        &c.statuses,
         &r.scope_type,
         &r.scope_id,
         &r.period_type,
@@ -790,30 +1237,48 @@ async fn write_settlement(
         &r.output_tokens,
         &r.cache_read_tokens,
         &r.cache_write_tokens,
-        &r.requests
+        &r.requests,
+        &inc_orgs,
+        &inc_deps,
+        &inc_n,
+        &dec_orgs,
+        &dec_deps,
+        &dec_n,
+        &c.rz_ids,
+        &c.rz_ops,
+        &c.rz_decisions,
+        &c.rz_verified as &[Option<Decimal>],
+        &c.rz_evidence,
+        &c.rz_actors,
+        &c.rz_before,
+        &c.rz_after
     )
     .fetch_one(&mut **tx)
     .await
     .map_err(persistence)?;
     let expected = [
         acc_ids.len(),
-        op_ids.len(),
-        op_ids.len(),
+        c.op_ids.len(),
+        c.ev_ids.len(),
         r.scope_type.len(),
+        plan.backlog.len(),
+        c.rz_ids.len(),
     ];
     let wrote = [
         written.accounts,
         written.operations,
         written.events,
         written.rollups,
+        written.backlog,
+        written.resolutions,
     ]
     .map(|count| usize::try_from(count).unwrap_or(usize::MAX));
     if wrote == expected {
         Ok(())
     } else {
         Err(persistence(format!(
-            "settlement wrote {wrote:?} account, operation, event and rollup rows, expected \
-             {expected:?}"
+            "transition wrote {wrote:?} account, operation, event, rollup, backlog and \
+             resolution rows, expected {expected:?}"
         )))
     }
 }
@@ -860,8 +1325,9 @@ impl RollupColumns {
     }
 }
 
-/// S4: the usage events and budget alerts (an alert already pending under its dedup key is
-/// skipped).
+/// S4: the usage events, budget alerts and contract-overage events (a row already pending under
+/// its dedup key is skipped), and the contract pauses of the overrunning deployments (an existing
+/// pause stays; R8), in one statement.
 async fn write_outbox(
     tx: &mut Transaction<'static, Postgres>,
     applied: &[Applied],
@@ -871,13 +1337,15 @@ async fn write_outbox(
     let kinds: Vec<String> = plan.outbox.iter().map(|row| row.kind.to_owned()).collect();
     let orgs: Vec<Uuid> = plan.outbox.iter().map(|row| row.org_id).collect();
     let teams: Vec<Uuid> = plan.outbox.iter().map(|row| row.team_id).collect();
-    let metadata: Vec<serde_json::Value> =
-        plan.outbox.iter().map(|row| row.metadata.clone()).collect();
+    let metadata: Vec<Value> = plan.outbox.iter().map(|row| row.metadata.clone()).collect();
     let dedup: Vec<Option<String>> = plan
         .outbox
         .iter()
         .map(|row| row.dedup_key.clone())
         .collect();
+    let pause_deployments: Vec<Uuid> = plan.pauses.iter().map(|p| p.deployment_id).collect();
+    let pause_ops: Vec<Uuid> = plan.pauses.iter().map(|p| p.operation_id).collect();
+    let pause_meters: Vec<Value> = plan.pauses.iter().map(|p| p.meters.clone()).collect();
     let usage_rows = sqlx::query_scalar!(
         r#"WITH ob AS (
              INSERT INTO event_outbox (event_id, kind, org_id, team_id, metadata, dedup_key)
@@ -886,26 +1354,333 @@ async fn write_outbox(
                     WITH ORDINALITY AS e(event_id, kind, org_id, team_id, metadata, dedup_key, ord)
               ORDER BY e.ord
              ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
-             RETURNING kind)
+             RETURNING kind),
+           pz AS (
+             INSERT INTO deployment_contract_pauses (deployment_id, operation_id, meters)
+             SELECT p.deployment_id, p.operation_id, p.meters
+               FROM unnest($7::uuid[], $8::uuid[], $9::jsonb[])
+                    AS p(deployment_id, operation_id, meters)
+              ORDER BY p.deployment_id
+             ON CONFLICT (deployment_id) DO NOTHING
+             RETURNING 1 AS one)
            SELECT count(*) FILTER (WHERE kind = 'usage') AS "usage!" FROM ob"#,
         &event_ids,
         &kinds,
         &orgs,
         &teams,
         &metadata,
-        &dedup as &[Option<String>]
+        &dedup as &[Option<String>],
+        &pause_deployments,
+        &pause_ops,
+        &pause_meters
     )
     .fetch_one(&mut **tx)
     .await
     .map_err(persistence)?;
-    if usize::try_from(usage_rows).unwrap_or(usize::MAX) == applied.len() {
+    let settled = applied.iter().filter(|a| a.settlement().is_some()).count();
+    if usize::try_from(usage_rows).unwrap_or(usize::MAX) == settled {
         Ok(())
     } else {
         Err(persistence(format!(
-            "settlement wrote {usage_rows} usage events, expected {}",
-            applied.len()
+            "the transition wrote {usage_rows} usage events, expected {settled}"
         )))
     }
+}
+
+/// `accrue` (§8.7.1 `Accrue`): `BEGIN` + S1 (create the operation, or read it back, with the
+/// archive fence) [+ S2 new period accounts + S3 lock] + S4 transition writes + S5 outbox. The
+/// accounts take the amount without a hard-budget check.
+pub(super) async fn accrue(
+    pool: &PgPool,
+    a: Accrual,
+    n: &mut Statements,
+) -> Result<Settled, BillingError> {
+    let step = match transition(
+        None,
+        &BillingEvent::Accrue {
+            basis: SettlementBasis::ContractEstimated,
+        },
+        a.spec.contract,
+    ) {
+        Ok(BillingOutcome::Applied(step)) => step,
+        Ok(BillingOutcome::AlreadyFinal(_)) | Err(_) => {
+            return Err(BillingError::InvalidTransition {
+                from: "none",
+                event: "accrue",
+            });
+        }
+    };
+    if a.spec.parent.is_some() {
+        return Err(BillingError::InvalidBatch(
+            "an accrual has no parent operation",
+        ));
+    }
+    n.sent();
+    let mut tx = pool.begin().await.map_err(persistence)?;
+    match accrue_in(&mut tx, a, step, n).await {
+        Ok(settled) => {
+            tx.commit().await.map_err(persistence)?;
+            Ok(settled)
+        }
+        Err(e) => {
+            tx.rollback().await.map_err(persistence)?;
+            Err(e)
+        }
+    }
+}
+
+async fn accrue_in(
+    tx: &mut Transaction<'static, Postgres>,
+    a: Accrual,
+    step: BillingStep,
+    n: &mut Statements,
+) -> Result<Settled, BillingError> {
+    let id = to_uuid(ulid::Ulid::new());
+    n.sent();
+    let row = match create_accrual(tx, &a, id).await? {
+        Created::Existing(item) => return Ok(Settled { items: vec![item] }),
+        Created::Inserted(row) => *row,
+    };
+    let event_at = ts_from_micros(row.event_at_us).map_err(persistence)?;
+    let settlement = settlement(
+        &row,
+        step.basis,
+        a.spec.contract,
+        Metered {
+            detail: a.detail,
+            cost: a.cost,
+            evidence: None,
+        },
+    )?;
+    let amount = settlement.cost.total;
+    let applied = vec![make_applied(
+        row,
+        None,
+        step,
+        Effect::Settle(Box::new(settlement)),
+        None,
+    )?];
+    let loads: Vec<Load<'_>> = a
+        .budgets
+        .iter()
+        .filter(|scope| a.spec.charge.counts_toward_budget() && covers(scope, &a.spec))
+        .map(|scope| Load {
+            scope,
+            ops: vec![(id, amount)],
+            total: amount,
+        })
+        .collect();
+    let mut held = Vec::new();
+    if !loads.is_empty() {
+        let mut accounts = BTreeMap::new();
+        for load in &loads {
+            let account = Account::of(load, event_at);
+            accounts.entry(account.id()).or_insert(account);
+        }
+        n.sent();
+        insert_accounts(tx, &accounts).await.map_err(persistence)?;
+        let ids: Vec<Uuid> = accounts.keys().copied().collect();
+        n.sent_lock();
+        held = lock_accrual_accounts(tx, &ids, id).await?;
+        n.lock_acquired();
+    }
+    finish(tx, &applied, &held, n).await?;
+    Ok(Settled {
+        items: vec![SettledItem {
+            op: OperationId::new(from_uuid(id)),
+            outcome: SettleOutcome::Applied {
+                state: BillingOpState::Settled,
+                amount,
+            },
+        }],
+    })
+}
+
+enum Created {
+    Inserted(Box<OpRow>),
+    Existing(SettledItem),
+}
+
+/// S1 of an accrual: inserts the operation (in `reserved`, settled by S4 of the same
+/// transaction) unless its key exists or was archived. An existing settled operation is the
+/// accrual's earlier result (M2).
+async fn create_accrual(
+    tx: &mut Transaction<'static, Postgres>,
+    a: &Accrual,
+    id: Uuid,
+) -> Result<Created, BillingError> {
+    let s = &a.spec;
+    let at = &a.attribution;
+    let request = to_uuid(s.key.request_id.ulid());
+    let request_ms = i64::try_from(s.key.request_id.timestamp_ms())
+        .map_err(|_| persistence(DbError::IntegerOutOfRange("request_id timestamp")))?;
+    let overrides = i64::try_from(s.bound.price_version.overrides.0)
+        .map_err(|_| persistence(DbError::IntegerOutOfRange("overrides_revision")))?;
+    let tags: Vec<String> = at.tags.iter().map(|(_, name)| name.clone()).collect();
+    let tag_ids: Vec<Uuid> = at.tags.iter().map(|(id, _)| to_uuid(id.ulid())).collect();
+    let bound_units = serde_json::to_value(&s.bound).map_err(persistence)?;
+    let event_id = to_uuid(ulid::Ulid::new());
+    let found = sqlx::query!(
+        r#"WITH fenced AS (
+             SELECT x.operation_id, t.final_state, t.settled_amount
+               FROM billing_operations_archive x
+               JOIN billing_operation_tombstones t ON t.operation_id = x.operation_id
+              WHERE x.request_month = date_trunc('month',
+                        (timestamptz 'epoch' + $2::bigint * interval '1 millisecond')
+                        AT TIME ZONE 'UTC')::date
+                AND x.request_id = $3 AND x.attempt_index = $4 AND x.part_index = $5
+                AND x.slot = $6),
+           ins AS (
+             INSERT INTO billing_operations
+               (id, request_id, attempt_index, part_index, slot, role, attached_role,
+                charge_policy, origin, settlement_contract, state, org_id, team_id, project_id,
+                key_id, user_id, end_user_id, membership_id, tags, tag_ids, resource_kind,
+                resource_id, deployment_id, provider, catalog_version_id, overrides_revision,
+                upper_bound, bound_units, period_anchor, event_id, event_at)
+             SELECT $1, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'reserved', $12, $13, $14, $15,
+                    $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28,
+                    transaction_timestamp(), $29, transaction_timestamp()
+              WHERE NOT EXISTS (SELECT 1 FROM fenced)
+             ON CONFLICT (request_id, attempt_index, part_index, slot) DO NOTHING
+             RETURNING id, (extract(epoch FROM event_at) * 1000000)::bigint AS event_at_us)
+           SELECT (SELECT event_at_us FROM ins) AS "inserted_at_us?",
+                  e.id AS "existing_id?", e.state AS "existing_state?",
+                  e.settled_amount AS "existing_amount?",
+                  (SELECT operation_id FROM fenced) AS "archived_id?",
+                  (SELECT final_state FROM fenced) AS "archived_state?",
+                  (SELECT settled_amount FROM fenced) AS "archived_amount?"
+             FROM (SELECT 1) AS one
+             LEFT JOIN billing_operations e
+                    ON e.request_id = $3 AND e.attempt_index = $4 AND e.part_index = $5
+                   AND e.slot = $6"#,
+        id,
+        request_ms,
+        request,
+        i32::from(s.key.attempt_index),
+        i64::from(s.key.part_index),
+        i32::from(s.key.slot.0),
+        s.role.name(),
+        s.role.attached().map(|role| role.name()),
+        s.charge.name(),
+        s.origin.name(),
+        s.contract.name(),
+        to_uuid(at.org.ulid()),
+        to_uuid(at.team.ulid()),
+        at.project.map(|p| to_uuid(p.ulid())),
+        at.key.map(|k| to_uuid(k.ulid())),
+        at.user.map(|u| to_uuid(u.ulid())),
+        at.end_user.map(|e| to_uuid(e.ulid())),
+        at.membership.map(|m| to_uuid(m.ulid())),
+        &tags,
+        &tag_ids,
+        s.resource.kind().as_str(),
+        to_uuid(s.resource.id()),
+        s.deployment.map(|d| to_uuid(d.ulid())),
+        s.provider.as_deref(),
+        to_uuid(s.bound.price_version.catalog.ulid()),
+        overrides,
+        s.bound.amount.amount(),
+        bound_units,
+        event_id
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(persistence)?;
+    if let Some(event_at_us) = found.inserted_at_us {
+        return Ok(Created::Inserted(Box::new(OpRow {
+            id,
+            state: BillingOpState::Reserved.name().to_owned(),
+            settlement_contract: s.contract.name().to_owned(),
+            lease_generation: 0,
+            settled_amount: None,
+            request_id: request,
+            attempt_index: i32::from(s.key.attempt_index),
+            part_index: i64::from(s.key.part_index),
+            slot: i32::from(s.key.slot.0),
+            role: s.role.name().to_owned(),
+            attached_role: s.role.attached().map(|role| role.name().to_owned()),
+            origin: s.origin.name().to_owned(),
+            charge_policy: s.charge.name().to_owned(),
+            parent_operation_id: None,
+            parent_request_id: None,
+            org_id: to_uuid(at.org.ulid()),
+            team_id: to_uuid(at.team.ulid()),
+            project_id: at.project.map(|p| to_uuid(p.ulid())),
+            key_id: at.key.map(|k| to_uuid(k.ulid())),
+            user_id: at.user.map(|u| to_uuid(u.ulid())),
+            end_user_id: at.end_user.map(|e| to_uuid(e.ulid())),
+            membership_id: at.membership.map(|m| to_uuid(m.ulid())),
+            tags,
+            tag_ids,
+            resource_kind: s.resource.kind().as_str().to_owned(),
+            resource_id: to_uuid(s.resource.id()),
+            deployment_id: s.deployment.map(|d| to_uuid(d.ulid())),
+            provider: s.provider.clone(),
+            catalog_version_id: to_uuid(s.bound.price_version.catalog.ulid()),
+            overrides_revision: overrides,
+            upper_bound: s.bound.amount.amount(),
+            bound_units: serde_json::to_value(&s.bound).map_err(persistence)?,
+            event_id,
+            event_at_us,
+            session_id: None,
+        })));
+    }
+    let (state, amount, op) = match (
+        found.existing_id,
+        found.existing_state,
+        found.archived_id,
+        found.archived_state,
+    ) {
+        (Some(op), Some(state), _, _) => (state, found.existing_amount, op),
+        (None, _, Some(op), Some(state)) => (state, found.archived_amount, op),
+        _ => {
+            return Err(persistence("the accrual is being created concurrently"));
+        }
+    };
+    let state = parse_state(&state).map_err(persistence)?;
+    match transition(
+        Some(state),
+        &BillingEvent::Accrue {
+            basis: SettlementBasis::ContractEstimated,
+        },
+        s.contract,
+    ) {
+        Ok(BillingOutcome::AlreadyFinal(state)) => Ok(Created::Existing(SettledItem {
+            op: OperationId::new(from_uuid(op)),
+            outcome: SettleOutcome::Existing {
+                state,
+                amount: amount.map(Money::new),
+            },
+        })),
+        Ok(BillingOutcome::Applied(_)) | Err(_) => Err(BillingError::InvalidTransition {
+            from: state.name(),
+            event: "accrue",
+        }),
+    }
+}
+
+/// S3 of an accrual: its accounts in id order, locked, shaped as reservations of amount 0.
+async fn lock_accrual_accounts(
+    tx: &mut Transaction<'static, Postgres>,
+    ids: &[Uuid],
+    op: Uuid,
+) -> Result<Vec<HeldRow>, BillingError> {
+    sqlx::query_as!(
+        HeldRow,
+        r#"SELECT a.id AS account_id, a.scope_kind, a.scope_id, a.resource_kind, a.resource_id,
+                  a.period_type, a.period_start::text AS "period_start!", a.hard_limit,
+                  a.soft_limit, a.settled, a.reserved, a.adjustments,
+                  $2::uuid AS "operation_id!", 0::numeric AS "amount!"
+             FROM budget_accounts a
+            WHERE a.id = ANY($1)
+            ORDER BY a.id
+              FOR UPDATE"#,
+        ids,
+        op
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(persistence)
 }
 
 fn add(a: Decimal, b: Decimal) -> Result<Decimal, BillingError> {
