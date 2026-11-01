@@ -117,6 +117,10 @@ pub enum AdmitError {
     /// `PeriodAnchor::Root` for a request without an admitted operation.
     #[error("the request has no root operation")]
     RootMissing,
+    /// The batch itself is malformed (duplicate keys, a parent that was never admitted, an
+    /// overflowing bound sum); nothing was written.
+    #[error("invalid admission batch: {0}")]
+    InvalidBatch(&'static str),
     #[error("persistence error: {0}")]
     Persistence(String),
 }
@@ -146,6 +150,10 @@ pub enum BillingError {
     },
     #[error("stale lease generation {presented}, current {current}")]
     StaleGeneration { presented: u64, current: u64 },
+    /// The batch is malformed (an operation listed twice, a settlement whose amount contradicts
+    /// its basis, a cost priced under another price version); nothing was written.
+    #[error("invalid settlement batch: {0}")]
+    InvalidBatch(&'static str),
     #[error("persistence error: {0}")]
     Persistence(String),
 }

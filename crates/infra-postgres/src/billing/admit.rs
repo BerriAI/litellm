@@ -1,7 +1,7 @@
 //! The admission transaction (D3: `BEGIN` + S1 + S2 + S3 + S4) and the limit-copy refresh of
 //! configuration writes (D5).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use litellm_domain::ids::OperationId;
 use litellm_domain::limits::account::{AccountKey, account_id};
@@ -10,7 +10,8 @@ use litellm_domain::limits::{
 };
 use litellm_domain::money::Money;
 use litellm_ports::billing::{
-    AdmissionBatch, AdmitError, Admitted, AdmittedOp, BudgetScope, PeriodAnchor,
+    AdmissionBatch, AdmitError, Admitted, AdmittedOp, BudgetScope, OperationKey, OperationSpec,
+    PeriodAnchor,
 };
 use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
@@ -87,9 +88,65 @@ impl OpColumns {
     }
 }
 
-/// One `budget_accounts` row the batch reserves on: the first budget scope that maps to it.
-struct Account<'a> {
+/// Whether an account of `scope` counts `op`: an owner budget counts every operation, a
+/// resource budget only the operations on that resource (§8.2 model scopes).
+fn covers(scope: &BudgetScope, op: &OperationSpec) -> bool {
+    scope
+        .scope
+        .resource
+        .is_none_or(|resource| resource == op.resource)
+}
+
+/// A budget scope and the billable operations of the batch it covers: their positions in the
+/// batch and the sum of their bounds.
+struct Coverage<'a> {
     scope: &'a BudgetScope,
+    ops: Vec<usize>,
+    total: Money,
+}
+
+/// Checks the batch before any statement: operation keys are unique, and for every budget scope
+/// the bounds it covers sum without overflow. Scopes covering no billable operation are dropped.
+fn validate(b: &AdmissionBatch) -> Result<Vec<Coverage<'_>>, AdmitError> {
+    let keys: BTreeSet<OperationKey> = b.ops.iter().map(|op| op.key).collect();
+    if keys.len() != b.ops.len() {
+        return Err(AdmitError::InvalidBatch("duplicate operation key"));
+    }
+    if b.ops.iter().any(|op| op.key.request_id != b.request_id) {
+        return Err(AdmitError::InvalidBatch("operation of another request"));
+    }
+    let mut coverage = Vec::with_capacity(b.budgets.len());
+    for scope in &b.budgets {
+        let ops: Vec<usize> = b
+            .ops
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| op.charge.counts_toward_budget() && covers(scope, op))
+            .map(|(i, _)| i)
+            .collect();
+        if ops.is_empty() {
+            continue;
+        }
+        let total = ops
+            .iter()
+            .filter_map(|i| b.ops.get(*i))
+            .try_fold(Money::ZERO, |sum, op| sum.checked_add(op.bound.amount))
+            .map_err(|_| AdmitError::InvalidBatch("upper bound sum overflows"))?;
+        coverage.push(Coverage { scope, ops, total });
+    }
+    Ok(coverage)
+}
+
+/// A covered scope with the ids S1 gave its operations.
+struct Load<'a> {
+    scope: &'a BudgetScope,
+    ops: Vec<(Uuid, Money)>,
+    total: Money,
+}
+
+/// One `budget_accounts` row the batch reserves on: the first budget scope that maps to it.
+struct Account<'a, 'b> {
+    load: &'b Load<'a>,
     key: AccountKey,
 }
 
@@ -147,6 +204,7 @@ pub(super) async fn admit(
     if b.ops.is_empty() {
         return Ok(Admitted { ops: Vec::new() });
     }
+    let coverage = validate(&b)?;
     let cols = OpColumns::of(&b)?;
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;
@@ -159,18 +217,28 @@ pub(super) async fn admit(
         tx.commit().await.map_err(persistence)?;
         return Ok(Admitted { ops: admitted });
     };
-    let billable: Vec<(Uuid, Money)> = b
-        .ops
-        .iter()
-        .zip(&admitted)
-        .filter(|(spec, _)| spec.charge.counts_toward_budget())
-        .map(|(spec, op)| (to_uuid(op.id.ulid()), spec.bound.amount))
-        .collect();
-    if b.budgets.is_empty() || billable.is_empty() {
+    if coverage.is_empty() {
         tx.commit().await.map_err(persistence)?;
         return Ok(Admitted { ops: admitted });
     }
-    match reserve(&mut tx, &b.budgets, &billable, anchor_us, n).await {
+    let loads: Vec<Load<'_>> = coverage
+        .into_iter()
+        .map(|c| Load {
+            scope: c.scope,
+            ops: c
+                .ops
+                .iter()
+                .filter_map(|i| {
+                    Some((
+                        to_uuid(admitted.get(*i)?.id.ulid()),
+                        b.ops.get(*i)?.bound.amount,
+                    ))
+                })
+                .collect(),
+            total: c.total,
+        })
+        .collect();
+    match reserve(&mut tx, &loads, anchor_us, n).await {
         Ok(()) => {
             tx.commit().await.map_err(persistence)?;
             Ok(Admitted { ops: admitted })
@@ -187,7 +255,7 @@ async fn rollback<T>(tx: Transaction<'static, Postgres>, e: AdmitError) -> Resul
 
 /// S1: creates every operation of the batch, or reads it back. One statement: the archive fence
 /// (pruned to the request's ULID month), the root anchor (`PeriodAnchor::Root`), parent lookup
-/// and the insert in primary-key order.
+/// and the insert in operation-key order (concurrent identical batches lock rows in one order).
 async fn s1(
     tx: &mut Transaction<'static, Postgres>,
     b: &AdmissionBatch,
@@ -258,7 +326,7 @@ async fn s1(
               WHERE anchor.at IS NOT NULL
                 AND NOT EXISTS (SELECT 1 FROM fenced)
                 AND NOT EXISTS (SELECT 1 FROM parents WHERE orphan)
-              ORDER BY w.id
+              ORDER BY w.attempt_index, w.part_index, w.slot
              ON CONFLICT (request_id, attempt_index, part_index, slot) DO NOTHING
              RETURNING id, attempt_index, part_index, slot, event_at)
            SELECT COALESCE(i.id, e.id) AS id, (i.id IS NOT NULL) AS "inserted!",
@@ -323,7 +391,7 @@ async fn s1(
         return Err(AdmitError::RootMissing);
     };
     if first.orphans > 0 {
-        return Err(persistence("a parent operation is not admitted"));
+        return Err(AdmitError::InvalidBatch("parent operation not admitted"));
     }
     let inserted = rows.iter().filter(|row| row.inserted).count();
     let mut admitted = Vec::with_capacity(rows.len());
@@ -352,22 +420,22 @@ async fn s1(
 /// S2 (new period rows in id order), S3 (lock in the same order), domain budget check, S4.
 async fn reserve(
     tx: &mut Transaction<'static, Postgres>,
-    budgets: &[BudgetScope],
-    billable: &[(Uuid, Money)],
+    loads: &[Load<'_>],
     anchor_us: i64,
     n: &mut Statements,
 ) -> Result<(), AdmitError> {
     let anchor = ts_from_micros(anchor_us).map_err(persistence)?;
-    let mut accounts: BTreeMap<Uuid, Account<'_>> = BTreeMap::new();
-    let mut scope_accounts = Vec::with_capacity(budgets.len());
-    for scope in budgets {
+    let mut accounts: BTreeMap<Uuid, Account<'_, '_>> = BTreeMap::new();
+    let mut scope_accounts = Vec::with_capacity(loads.len());
+    for load in loads {
+        let period = load.scope.budget.period;
         let key = AccountKey {
-            scope: scope.scope.clone(),
-            period: scope.budget.period,
-            period_start: period_start(scope.budget.period, anchor),
+            scope: load.scope.scope.clone(),
+            period,
+            period_start: period_start(period, anchor),
         };
         let id = Uuid::from_bytes(account_id(&key));
-        accounts.entry(id).or_insert(Account { scope, key });
+        accounts.entry(id).or_insert(Account { load, key });
         scope_accounts.push(id);
     }
     n.sent();
@@ -397,14 +465,11 @@ async fn reserve(
         )
     })
     .collect();
-    let total = billable
-        .iter()
-        .try_fold(Money::ZERO, |sum, (_, bound)| sum.checked_add(*bound));
-    for (scope, id) in budgets.iter().zip(&scope_accounts) {
+    for (load, id) in loads.iter().zip(&scope_accounts) {
         let row = locked
             .get(id)
             .ok_or_else(|| persistence("a budget account was not locked"))?;
-        let effective = Effective::of(scope, row)?;
+        let effective = Effective::of(load.scope, row)?;
         let balance = AccountBalance {
             hard_limit: effective.hard_limit.map(Money::new),
             soft_limit: effective.soft_limit.map(Money::new),
@@ -412,31 +477,26 @@ async fn reserve(
             reserved: Money::new(row.reserved),
             adjustments: Money::new(row.adjustments),
         };
-        // An overflowing sum of bounds fails closed, as `check_reservation` does.
-        let decision = match total {
-            Ok(total) => check_reservation(&balance, total),
-            Err(_) => BudgetDecision::Exceeded {
-                available: Money::ZERO,
-            },
-        };
-        if let BudgetDecision::Exceeded { available } = decision {
+        if let BudgetDecision::Exceeded { available } = check_reservation(&balance, load.total) {
             return Err(AdmitError::BudgetExceeded {
-                scope: scope.scope.clone(),
+                scope: load.scope.scope.clone(),
                 available,
             });
         }
     }
-    let total = total.map_err(persistence)?;
     n.sent();
-    write_reservations(tx, &accounts, &locked, billable, total).await?;
+    write_reservations(tx, &accounts, &locked).await?;
     Ok(())
 }
 
 /// S2: the batch's account rows, inserted in id order with the snapshot's limit copies; existing
-/// rows are left untouched (their copies are reconciled under the lock).
+/// rows are left untouched (their copies are reconciled under the lock). The conflict clause
+/// names no constraint: the id is derived from the natural key, so a concurrent first insert of
+/// the same account may surface on either unique index, and both must be arbiters (an `ON
+/// CONFLICT (id)` arbiter leaves the natural-key index raising 23505).
 async fn insert_accounts(
     tx: &mut Transaction<'static, Postgres>,
-    accounts: &BTreeMap<Uuid, Account<'_>>,
+    accounts: &BTreeMap<Uuid, Account<'_, '_>>,
 ) -> Result<(), AdmitError> {
     let mut ids = Vec::with_capacity(accounts.len());
     let mut kinds = Vec::with_capacity(accounts.len());
@@ -457,9 +517,9 @@ async fn insert_accounts(
         resource_ids.push(resource_id);
         periods.push(account.key.period.name().to_owned());
         starts.push(account.key.period_start.to_string());
-        hard.push(account.scope.budget.hard_limit.map(|m| m.amount()));
-        soft.push(account.scope.budget.soft_limit.map(|m| m.amount()));
-        versions.push(policy_version(account.scope.policy_version).map_err(persistence)?);
+        hard.push(account.load.scope.budget.hard_limit.map(|m| m.amount()));
+        soft.push(account.load.scope.budget.soft_limit.map(|m| m.amount()));
+        versions.push(policy_version(account.load.scope.policy_version).map_err(persistence)?);
     }
     sqlx::query!(
         "INSERT INTO budget_accounts
@@ -472,7 +532,7 @@ async fn insert_accounts(
                 AS a(id, scope_kind, scope_id, resource_kind, resource_id, period_type,
                      period_start, hard_limit, soft_limit, policy_version)
           ORDER BY a.id
-         ON CONFLICT (id) DO NOTHING",
+         ON CONFLICT DO NOTHING",
         &ids,
         &kinds,
         &scope_ids,
@@ -491,13 +551,12 @@ async fn insert_accounts(
 }
 
 /// S4: raises `reserved` (and, for a newer snapshot policy, the limit copies) of every locked
-/// account and inserts one reservation per billable operation and account.
+/// account by the bounds of the operations it covers, and inserts one reservation per covered
+/// (operation, account) pair.
 async fn write_reservations(
     tx: &mut Transaction<'static, Postgres>,
-    accounts: &BTreeMap<Uuid, Account<'_>>,
+    accounts: &BTreeMap<Uuid, Account<'_, '_>>,
     locked: &BTreeMap<Uuid, Locked>,
-    billable: &[(Uuid, Money)],
-    total: Money,
 ) -> Result<(), AdmitError> {
     let mut ids = Vec::with_capacity(accounts.len());
     let mut deltas = Vec::with_capacity(accounts.len());
@@ -509,19 +568,19 @@ async fn write_reservations(
         let row = locked
             .get(id)
             .ok_or_else(|| persistence("a budget account was not locked"))?;
-        let effective = Effective::of(account.scope, row)?;
+        let effective = Effective::of(account.load.scope, row)?;
         ids.push(*id);
-        deltas.push(total.amount());
+        deltas.push(account.load.total.amount());
         newer.push(effective.newer);
         hard.push(effective.hard_limit);
         soft.push(effective.soft_limit);
         versions.push(effective.policy_version);
     }
-    let mut res_ops = Vec::with_capacity(billable.len() * accounts.len());
-    let mut res_accounts = Vec::with_capacity(billable.len() * accounts.len());
-    let mut res_amounts = Vec::with_capacity(billable.len() * accounts.len());
-    for (op, bound) in billable {
-        for id in accounts.keys() {
+    let mut res_ops = Vec::new();
+    let mut res_accounts = Vec::new();
+    let mut res_amounts = Vec::new();
+    for (id, account) in accounts {
+        for (op, bound) in &account.load.ops {
             res_ops.push(*op);
             res_accounts.push(*id);
             res_amounts.push(bound.amount());
@@ -580,6 +639,10 @@ async fn write_reservations(
 /// in id order first, inside the caller's entity-write transaction. Accounts whose copy already
 /// carries `policy_version` or a newer one are locked but left unchanged. Returns the number
 /// of accounts updated. `budget = None` clears the copies (no limit).
+///
+/// The current period start is computed in SQL from `transaction_timestamp()` and must equal
+/// `domain::limits::period_start` at that instant (UTC day, ISO-Monday week, month, 1970-01-01
+/// for total); the test `refresh_limit_copies_matches_domain_period_starts` pins the two together.
 pub async fn refresh_limit_copies(
     tx: &mut PgConnection,
     scope: &LimitScope,

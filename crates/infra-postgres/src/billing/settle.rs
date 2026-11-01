@@ -107,9 +107,7 @@ pub(super) async fn settle(
     }
     let ids: Vec<Uuid> = b.items.iter().map(|item| to_uuid(item.op.ulid())).collect();
     if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
-        return Err(persistence(
-            "an operation appears twice in the settlement batch",
-        ));
+        return Err(BillingError::InvalidBatch("operation listed twice"));
     }
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;
@@ -246,6 +244,23 @@ fn decide(row: OpRow, item: SettleItem, presented: u64) -> Result<Decision, Bill
             from: from.name(),
             event: item.event.name(),
         });
+    }
+    if step.basis == Some(SettlementBasis::ProvenZero) && item.cost.total != Money::ZERO {
+        return Err(BillingError::InvalidBatch(
+            "a proven-zero settlement carries a non-zero amount",
+        ));
+    }
+    let admitted_version = PriceVersion {
+        catalog: CatalogVersionId::new(from_uuid(row.catalog_version_id)),
+        overrides: OverridesRevision(
+            u64::try_from(row.overrides_revision)
+                .map_err(|_| persistence(DbError::IntegerOutOfRange("overrides_revision")))?,
+        ),
+    };
+    if item.cost.price_version != admitted_version {
+        return Err(BillingError::InvalidBatch(
+            "the cost is priced under another price version than the admission",
+        ));
     }
     let charge = parse(&row.charge_policy, "billing_operations.charge_policy")?;
     let origin = parse(&row.origin, "billing_operations.origin")?;
@@ -621,13 +636,7 @@ fn usage_event(a: &Applied) -> Result<UsageEvent, DbError> {
         resource: ResourceRef::from_parts(kind, from_uuid(r.resource_id)),
         charge: a.charge,
         settlement_basis: a.basis,
-        price_version: PriceVersion {
-            catalog: CatalogVersionId::new(from_uuid(r.catalog_version_id)),
-            overrides: OverridesRevision(
-                u64::try_from(r.overrides_revision)
-                    .map_err(|_| DbError::IntegerOutOfRange("overrides_revision"))?,
-            ),
-        },
+        price_version: a.item.cost.price_version,
         cost: a.amount,
         price_missing: !a.item.cost.is_complete(),
         status: UsageEventStatus::Settled,

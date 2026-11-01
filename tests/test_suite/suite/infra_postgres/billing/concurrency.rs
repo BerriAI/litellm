@@ -3,24 +3,19 @@
 
 use futures_util::future::join_all;
 use jiff::Timestamp;
-use litellm_domain::billing::ChargePolicy;
-use litellm_domain::billing::{BillingEvent, SettlementBasis};
-use litellm_domain::cost::apply::CostBreakdown;
-use litellm_domain::ids::DeploymentId;
+use litellm_domain::billing::{ChargePolicy, SettlementBasis};
 use litellm_domain::ids::InstanceId;
 use litellm_domain::limits::ScopeKind;
 use litellm_domain::money::Money;
-use litellm_domain::usage::Usage;
-use litellm_domain::usage::detail::UsageDetail;
 use litellm_infra_postgres::ids::ts_from_micros;
 use litellm_ports::billing::{
-    AdmissionBatch, AdmitError, BillingRepo, PeriodAnchor, SettleItem, SettlementBatch,
+    AdmissionBatch, AdmitError, BillingError, BillingRepo, PeriodAnchor, SettlementBatch,
 };
 use litellm_test_suite::billing::backdate_admitted_operation;
 use std::collections::BTreeSet;
 use ulid::Ulid;
 
-use super::{Ledger, Table, bounded, dec, monthly};
+use super::{Ledger, Table, bounded, dec, monthly, settlement};
 
 /// Admission pool of the concurrency cases: enough connections to contend on the locks.
 const POOL: u32 = 8;
@@ -153,7 +148,12 @@ async fn settle_and_admit_interleave_without_deadlock() {
             let lease = l.repo.dispatch(&[op.id], owner).await.unwrap().lease;
             settlements.push(SettlementBatch {
                 lease: Some(lease),
-                items: vec![zero_usage_item(&l, op.id)],
+                items: vec![settlement(
+                    &l,
+                    op.id,
+                    Money::ZERO,
+                    SettlementBasis::Authoritative,
+                )],
             });
         }
         let admissions: Vec<AdmissionBatch> = (0..32).map(|_| l.batch(scopes(), "0.05")).collect();
@@ -182,28 +182,63 @@ async fn settle_and_admit_interleave_without_deadlock() {
     .await;
 }
 
-/// An authoritative settlement with zero usage and zero cost (the cost does not matter here).
-fn zero_usage_item(l: &Ledger, op: litellm_domain::ids::OperationId) -> SettleItem {
-    SettleItem {
-        op,
-        event: BillingEvent::Settle {
-            basis: SettlementBasis::Authoritative,
-        },
-        usage_detail: UsageDetail::Llm {
-            requested_group: l.group,
-            served_group: l.group,
-            deployment: DeploymentId::new(Ulid::new()),
-            provider: "openai".to_owned(),
-            usage: Usage::default(),
-            cache_hit: false,
-        },
-        cost: CostBreakdown {
-            total: Money::ZERO,
-            lines: Vec::new(),
-            price_missing: BTreeSet::new(),
-            price_tier_fallback: BTreeSet::new(),
-            price_version: l.price,
-        },
-        evidence: None,
-    }
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn identical_concurrent_batches_never_deadlock() {
+    bounded(async {
+        let l = Ledger::open("billing_identical_batches", POOL).await;
+        for _ in 0..8 {
+            // 64 parts admitted by 4 transactions at once: rows must be inserted in one order.
+            let mut batch = l.batch(vec![l.budget(ScopeKind::Team, monthly("1000.00"))], "0.05");
+            let first = batch.ops[0].clone();
+            batch.ops = (0..64u32)
+                .map(|part| {
+                    let mut op = first.clone();
+                    op.key.part_index = part;
+                    op
+                })
+                .collect();
+            let results = join_all((0..4).map(|_| l.repo.admit(batch.clone()))).await;
+            let mut created = 0;
+            for result in results {
+                match result {
+                    Ok(admitted) if admitted.ops.iter().all(|op| !op.replayed) => created += 1,
+                    Ok(admitted) => assert!(admitted.ops.iter().all(|op| op.replayed)),
+                    Err(AdmitError::Conflict) => {}
+                    Err(other) => panic!("identical batch failed: {other:?}"),
+                }
+            }
+            assert_eq!(created, 1);
+        }
+        assert_eq!(l.count(Table::Operations).await, 8 * 64);
+        assert_eq!(l.reserved(ScopeKind::Team).await, dec("25.60"));
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn concurrent_dispatch_reports_the_committed_state() {
+    bounded(async {
+        let l = Ledger::open("billing_concurrent_dispatch", POOL).await;
+        for _ in 0..8 {
+            let ops = [l.repo.admit(l.batch(Vec::new(), "0.05")).await.unwrap().ops[0].id];
+            let (x, y) = tokio::join!(
+                l.repo.dispatch(&ops, InstanceId::new(Ulid::new())),
+                l.repo.dispatch(&ops, InstanceId::new(Ulid::new()))
+            );
+            let (won, lost): (Vec<_>, Vec<_>) = [x, y].into_iter().partition(Result::is_ok);
+            assert_eq!(won.len(), 1);
+            assert_eq!(
+                lost.into_iter().map(Result::unwrap_err).collect::<Vec<_>>(),
+                vec![BillingError::InvalidTransition {
+                    from: "dispatched",
+                    event: "dispatch"
+                }]
+            );
+        }
+        l.close().await;
+    })
+    .await;
 }

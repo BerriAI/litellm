@@ -130,8 +130,9 @@ impl BillingRepo for PgBillingRepo {
 
 /// `BEGIN` + one `UPDATE … RETURNING`: every operation moves from reserved to dispatched under
 /// one lease (generation = the batch's highest generation + 1), with `lease_until` and
-/// `dispatched_at` taken from one `clock_timestamp()` (D7). Any operation that cannot move
-/// rolls the whole batch back.
+/// `dispatched_at` taken from one `clock_timestamp()` (D7). The rows are locked in id order first,
+/// so a concurrent dispatch of the same operations waits and then reports their committed state.
+/// Any operation that cannot move rolls the whole batch back.
 async fn dispatch(
     pool: &PgPool,
     cfg: BillingConfig,
@@ -145,22 +146,23 @@ async fn dispatch(
     let mut tx = pool.begin().await.map_err(persistence)?;
     n.sent();
     let rows = sqlx::query!(
-        r#"WITH now AS (SELECT clock_timestamp() AS t),
-                gen AS (SELECT COALESCE(max(lease_generation), 0) + 1 AS g
-                          FROM billing_operations WHERE id = ANY($1)),
+        r#"WITH locked AS (SELECT id, state, lease_generation FROM billing_operations
+                            WHERE id = ANY($1) ORDER BY id FOR UPDATE),
+                now AS (SELECT clock_timestamp() AS t),
+                gen AS (SELECT COALESCE(max(lease_generation), 0) + 1 AS g FROM locked),
                 up AS (UPDATE billing_operations o
                           SET state = 'dispatched', lease_owner = $2, lease_generation = gen.g,
                               lease_until = now.t + $3::bigint * interval '1 microsecond',
                               dispatched_at = now.t
-                         FROM now, gen
-                        WHERE o.id = ANY($1) AND o.state = 'reserved'
+                         FROM locked, now, gen
+                        WHERE o.id = locked.id AND locked.state = 'reserved'
                     RETURNING o.id, o.lease_generation, o.lease_until)
            SELECT w.id AS "id!", up.lease_generation AS "generation?",
                   (extract(epoch FROM up.lease_until) * 1000000)::bigint AS "lease_until_us?",
-                  cur.state AS "state?"
+                  locked.state AS "state?"
              FROM unnest($1::uuid[]) WITH ORDINALITY AS w(id, ord)
              LEFT JOIN up ON up.id = w.id
-             LEFT JOIN billing_operations cur ON cur.id = w.id
+             LEFT JOIN locked ON locked.id = w.id
             ORDER BY w.ord"#,
         &ids,
         to_uuid(owner.ulid()),
