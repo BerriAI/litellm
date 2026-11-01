@@ -4,7 +4,7 @@ Status: Accepted
 
 ## Context
 
-设计 §14 ADR-007；设计 §8.13（凭证与 Secret）、§7.3.5（凭证类型）、§6.3（owner 与 endpoint 绑定）、§5.3（明文缓存）、§8.10.5（状态子密钥）。实现位置：`crates/domain/src/{credential.rs, secret_ref.rs, scope.rs, net.rs}`（凭证结构校验、`SecretRef` 语法、`credential_aad`、内部地址范围表）、`crates/infra-secrets/src/{keyring.rs, envelope.rs}`（`KeyRing`、DEK/KEK、子密钥）、`crates/ports/src/{secrets.rs, credentials.rs}`（`Envelope`、`KekStore`、`WrappedDekRepo`、`CredentialRepo`）、`crates/infra-postgres/src/{credentials.rs, kek.rs}`、`crates/app/src/secrets/{plaintext_cache.rs, credentials.rs, kek.rs}`。计划 D15–D19、D37、D41（P1 计划）。
+设计 §14 ADR-007；设计 §8.13（凭证与 Secret）、§7.3.5（凭证类型）、§6.3（owner 与 endpoint 绑定）、§5.3（明文缓存）、§8.10.5（状态子密钥）。实现位置：`crates/domain/src/{credential.rs, secret_ref.rs, scope.rs, net.rs}`（凭证结构校验、`SecretRef` 语法、`credential_aad`、内部地址范围表）、`crates/infra-secrets/src/{keyring.rs, envelope.rs}`（`KeyRing`、DEK/KEK、子密钥）、`crates/ports/src/{secrets.rs, credentials.rs}`（`Envelope`、`KekStore`、`WrappedDekRepo`、`CredentialRepo`）、`crates/infra-postgres/src/{credentials.rs, kek.rs}`（`kek.rs` 属 Task 19，尚未实现）、`crates/app/src/secrets/{plaintext_cache.rs, credentials.rs, kek.rs}`（`kek.rs` 属 Task 19，尚未实现）。计划 D15–D19、D37、D41（P1 计划）。
 
 网关保存上游 provider 的 API key、云凭证和 SA JSON。数据库备份、副本或一次只读 SQL 注入不应让这些凭证以明文出现；组织管理员也不应借网关自身的身份读取平台或其他租户的 secret。KEK 轮换期间，任何心跳未过期的实例都不应遇到解不开的 DEK。需要定下加密格式、密钥层次、外部引用的权限边界、轮换门槛和凭证写入的校验口径
 
@@ -26,7 +26,7 @@ replace_sealed(id, expected_version, owner: &CredentialOwner { scope: ConfigScop
 
 `UPDATE … WHERE id = $1 AND version = $2 AND owner_org IS NOT DISTINCT FROM $o AND owner_user_id IS NOT DISTINCT FROM $u AND credential_kind = $k RETURNING owner_org, version`；无行即 `VersionConflict`（文档写作"no row matches id/version/owner"），不写、不 bump revision。`update_payload` 传入的就是它校验所用的 scope、owner_user 与 kind，不再由调用方另报。原因：只按 `id + version` 更新时，用 Global 作用域声称更新一条组织凭证，校验按调用者声称的作用域通过，却把外部引用写进了组织行（安全评审 HIGH）。并发 `replace_sealed(id, 1)` 两次恰好一个 `Ok(2)`、一个 `VersionConflict`，revision 只 bump 一次
 
-**明文缓存（§5.3）。** 解密后的明文放 `app::secrets::PlaintextCache`（moka，TTL 300s、容量 10 000，键 `(CredentialId, version)`），值是 `Zeroizing<Vec<u8>>`；更新成功后按 id 驱逐该凭证所有版本。TTL 同时限定一次回滚到旧版本密文后旧明文的重新缓存窗口
+**明文缓存（§5.3）。** 解密后的明文放 `app::secrets::PlaintextCache`（moka，TTL 300s、容量 10 000（取值来自计划 §5.3 与 Task 14 接口，由 Task 26 的引导配置提供），键 `(CredentialId, version)`），值是 `Zeroizing<Vec<u8>>`；更新成功后按 id 驱逐该凭证所有版本。TTL 同时限定一次回滚到旧版本密文后旧明文的重新缓存窗口
 
 ## Alternatives Considered
 

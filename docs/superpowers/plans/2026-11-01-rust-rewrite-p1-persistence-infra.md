@@ -136,7 +136,7 @@
 | D14 | NOTIFY 频道 `litellm_config`，payload `{"scope":"global","revision":N}` 或 `{"scope":"org","org_id":"<ulid>","revision":N}`；重载规则见 Task 9；`config_sync.check_interval` 默认 60s、`config_sync.deadline` 默认 120s | §8.12、§8.1 | 7、9 |
 | D15 | 新增 port：`InstanceRegistry`、`KekStore`、`WrappedDekRepo`、`SeedRepo`、`JobRunRepo`、`CredentialRepo`（§5.2 表中未列方法集）；新增表 `kek_state`、`seed_imports`、`price_override_versions` 的种子行 | §8.13、§8.12 需要它们，§9 未列 | 5、15、18、19、27 |
 | D16 | KEK：引导配置 `[[kek]]` 列表（`id`、`source = "secret://…"`，值为 base64 的 32 字节）；active KEK 存 DB `kek_state`，首次以列表第一项初始化；轮换门槛数**所有**心跳未过期（`heartbeat.ttl` 默认 60s）的实例，不看 ready（**预检 PF8 修订**：原为"未过期且 ready"，存活但暂时 not ready 的实例恢复后会解不开新 DEK）；实例未加载 active KEK 或任一在用 KEK 时启动失败（退出码 4）；运行中快照里的 active KEK 不在本实例 KeyRing 中时，就绪检查 `kek = active_not_loaded`、ready=false 并记 ERROR `kek_active_not_loaded`（Task 25） | §8.13 轮换五步；保证"任何心跳未过期的实例都不会遇到解不开的 DEK"；心跳过期后才重新加入的实例由启动校验拒绝 | 19、26 |
-| D17 | 信封格式：AES-256-GCM，12 字节随机 nonce 前置；DEK 包裹 AAD = `litellm-dek-v1|<kek_id>`；凭证正文 AAD = `credential:<credential_id>`；子密钥 HKDF-SHA256，`info = litellm-subkey-v1|<purpose>` | §8.13 | 14 |
+| D17 | 信封格式：AES-256-GCM，12 字节随机 nonce 前置；DEK 包裹 AAD = `litellm-dek-v1|<kek_id>`；凭证正文 AAD = `credential:<credential_id>`；子密钥 HKDF-SHA256，`info = litellm-subkey-v1|<snake_case purpose>` | §8.13 | 14 |
 | D18 | `SecretRef` 语法见 Task 3；A.3.5 `local` = `secret://env/<VAR>`；`custom`（旧系统的用户 Python 类）记"不适用"：§2.4 不执行用户 Python，设计 ADR-031 以 webhook/CEL 取代用户代码，secret 读取在启动关键路径上，不提供 webhook 形式的 secret 后端 | §2.4、§8.13 | 3、28 |
 | D19 | 云 SDK 的**凭证获取**（aws-config 的 IMDS/STS/SSO、azure_identity、gcp_auth 的元数据服务器）可使用其内置 HTTP 栈，仅限这些 SDK 的固定平台端点；所有 secret、KMS、目录与业务调用一律经 `infra-http`；不使用 vaultrs、AWS/GCP 服务 SDK（它们自建 HTTP 客户端）；连接池配置了出站代理时，`UrlPolicy` 只做 URL 与 IP 字面量检查（目标由代理解析） | §8.14"唯一 HTTP 客户端"与宿主身份的固定端点之间的边界 | 11、12、16、17 |
 | D20 | `UrlPolicy` 拒绝范围（IPv4：0/8、10/8、100.64/10、127/8、169.254/16、172.16/12、192.0.0/24、192.0.2/24、192.168/16、198.18/15、198.51.100/24、203.0.113/24、224/4、240/4；IPv6：::/128、::1/128、fc00::/7、fe80::/10、fec0::/10、ff00::/8、2001:db8::/32、2001::/32（Teredo）、`::/96`（IPv4 兼容 `::a.b.c.d`），`::ffff:0:0/96`、`64:ff9b::/96` 与 `2002::/16`（6to4，取第 2–5 字节）按内嵌 IPv4 再判；**执行期裁定（Task 3、Task 11）**：另拒绝 `64:ff9b:1::/48`、`100::/64`、`::ffff:0:0:0/96`（SIIT）与 IPv4 的 `192.88.99.0/24`；范围表唯一实现为 `domain::net::is_internal_ip`，Task 3 的组织作用域凭证写入检查与 Task 11 的 `UrlPolicy` 共用）、拒绝主机名 `metadata.google.internal`、`metadata`、`instance-data`；默认不跟随重定向；带凭证的池按 `(origin, credential)` 隔离且拒绝发往其他 origin | §8.14 | 11 |
@@ -1126,7 +1126,7 @@ periodic_check(): v = read_revisions()；v == applied -> sync_state = Synced(now
   - `update_bumps_version_notifies_and_evicts_old_plaintext`：更新后 version + 1、快照中为新密文、`open` 返回新值、缓存中 (id, 旧 version) 未命中。
   - `duplicate_name_in_same_owner_is_rejected`；`same_name_in_different_orgs_is_allowed`。
   - `owner_user_requires_org_is_enforced_by_db_and_domain`。
-  - D41（执行期裁定）：`global_claimed_update_of_org_credential_with_external_ref_is_rejected`（以 `Global` 作用域更新一条组织凭证并携带 `secret://` 引用 → `VersionConflict`，行与 revision 不变）、`kind_mismatch_update_is_rejected`、`concurrent_replace_sealed_has_exactly_one_winner`（`replace_sealed(id, 1)` ×2 → 恰一个 `Ok(2)`、一个 `VersionConflict`，revision 只 bump 一次）。
+  - D41（执行期裁定）：app 层（`suite/app/credentials.rs`）`update_cannot_claim_another_scope_or_kind_for_a_stored_credential`（以另一作用域或 kind 更新已存凭证，含 `Global` 声称更新带 `secret://` 引用的组织凭证 → 拒绝，行与 revision 不变）；infra_postgres 层（`suite/infra_postgres/credentials.rs`）`replace_sealed_requires_the_stored_owner_and_kind`、`concurrent_replace_sealed_has_exactly_one_winner`（`replace_sealed(id, 1)` ×2 → 恰一个 `Ok(2)`、一个 `VersionConflict`，revision 只 bump 一次）。
 - [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite -- infra_postgres::credentials app::credentials` → FAIL。
 - [ ] **Step 3: 实现**；`xtask sqlx-prepare`。
 - [ ] **Step 4: 运行确认通过** → passed。
@@ -1645,7 +1645,7 @@ loop:
 15. `[不匹配] A.3.5 custom（用户 Python secret manager 类）↔ §2.4 不执行用户 Python → 建议修复：记"不适用（附理由）"。` 已处理（D18），Task 28 回写附录。
 16. `[不匹配] §12 tokenizer 行（tiktoken + HF） ↔ P1 只有 OpenAI 族编码的需求，HF tokenizer 需要模型专用 tokenizer.json 且无已验证 golden → 建议修复：P1 只交付 tiktoken，HF 随需要它的 provider 家族在 P5。` 已处理（D23、D34）。
 17. `[不匹配] 用户规则"DDL 唯一、无迁移、删除重建" ↔ §9"DDL 变更流程" → 核对结论：二者一致（§9 已写明不用迁移机制、生产为"备份 → 重建 → 转换脚本恢复"）；补充一点：转换脚本同样不得是 Python（§2.4），P11/P12 的运维脚本按 shell 或 xtask 编写。` 无需修复，记录在案。
-18. `[不匹配] A.3.5 云后端验收 ↔ "凭证由用户提供、不用 mock" → 建议修复：P1 退出分核心退出与 A.3.5 验收两层（D31）；凭证未到位的行保持"实现中"，不阻塞 P2 入口，但阻塞 P12 parity。` 已处理（D31、Task 29 Step 6），**需要用户确认**这一分层。
+18. `[不匹配] A.3.5 云后端验收 ↔ "凭证由用户提供、不用 mock" → 建议修复：P1 退出分核心退出与 A.3.5 验收两层（D31）；凭证未到位的行保持"实现中"，不阻塞 P2 入口，但阻塞 P12 parity。` 已处理（D31、Task 29 Step 6），**需要用户确认**这一分层。 已按 D31 由设计方在用户授权下裁定 **[设计方决定]**，不再待用户确认。
 
 19. `[不匹配] 计划初稿 ↔ §5.2 白名单、clippy 禁令、sqlx 0.8.6 类型支持、domain 既有 API（预检扫描）` → 建议修复：按"预检裁定（执行前）"一节 PF1–PF15 与三项附加裁定修订。已处理：api-http 不依赖 ports（D39）、app 不依赖 infra（PF2）、`Reloader` 步骤与类型参数（D40）、KEK 门槛（D16 修订）、锁连接命名（D21 修订）、DB 字符串用 `name()`（D4 修订）、`ConfigScope` 唯一（D37）、timestamptz（D38）；两张对照表的条目与任务归属不变，仅 §5.2、§8.12、§8.13、§8.16 的 Task 28 回写内容增加（见 Task 28）。
 20. `[不匹配] 设计 §8.13 / 计划 Task 15 ↔ 安全评审 HIGH：replace_sealed 只按 id + version 更新，校验按调用方声称的作用域通过，组织行可被写入外部引用` → 建议修复：D41，写入所有者守卫并回写设计 §8.13。已处理（实现随 Task 15 修复轮落地）；Task 28 同时回写 §8.10.5 的 HKDF `info`、§8.12 的 revision 向量校验与重载规则、§8.14 的 D19 边界、§8.16 的锁连接命名与选举规则、§9 与 §5.2 的新增表与 port、附录 A.2/A.3.5 状态，以及"执行期裁定（回写）"一节。

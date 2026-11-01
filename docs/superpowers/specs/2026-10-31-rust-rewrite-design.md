@@ -1792,7 +1792,7 @@ adr_008 的 10 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8�
 
 **目录缓存**：上游目录（未做主体过滤）按 `(server_id, config_version, 凭证作用域)` 缓存在实例内（moka，TTL 默认 60s）；凭证作用域为 `shared`（server 级凭证）或 `user:{id}`（按用户凭证的 server 必须按用户分开缓存，目录可能因用户权限不同）。收到上游 `list_changed` 时驱逐。主体过滤后的结果以 `(server 集合版本, principal 授权版本)` 缓存，任一 grant、server 或 allowed_tools 变更经 §8.12 的快照版本使其失效。
 
-**分页**：网关保留上游分页边界，`nextCursor` 为加密游标（§8.10.5 密钥环，purpose `cursor`），内容为 `(principal 摘要, 作用域摘要, server 序列, 当前 server 的上游游标, 上游 _meta.revision)`，首页起 10 分钟过期，续页不延长。上游重复返回同一游标或超过页数上限（引导配置，默认 100 页）时返回明确错误，不截断。目录不完整（某 server 失败）时不建立裸名路由。
+**分页**：网关保留上游分页边界，`nextCursor` 为加密游标（§8.10.5 密钥环，purpose `mcp_cursor`（`SubkeyPurpose::McpCursor`）），内容为 `(principal 摘要, 作用域摘要, server 序列, 当前 server 的上游游标, 上游 _meta.revision)`，首页起 10 分钟过期，续页不延长。上游重复返回同一游标或超过页数上限（引导配置，默认 100 页）时返回明确错误，不截断。目录不完整（某 server 失败）时不建立裸名路由。
 
 **部分失败**：聚合列举保留成功的 server，在 `_meta["litellm.ai/server_outcomes"]` 中给出每个 server 的 `ok{tool_count}`、`timeout`、`unreachable`、`upstream_error`、`auth_required`、`internal`（`R/gateway-mcp/src/lib.rs::ServerOutcome` 增加 `auth_required`，对应旧 `faults/` 中 OAuth 未授权的分类）。全部失败时返回错误。outcome 不含上游 URL 与正文。
 

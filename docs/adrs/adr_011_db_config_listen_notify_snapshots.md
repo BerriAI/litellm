@@ -4,7 +4,7 @@ Status: Accepted
 
 ## Context
 
-设计 §14 ADR-006；设计 §8.12（配置与热更新）、§5.3（ArcSwap 分片快照）、§8.1（LISTEN 断开与同步期限）、§4.1（`postgres.listen_url` 直连）。实现位置：`crates/infra-postgres/src/{snapshot.rs, listener.rs, revision.rs}`（一致性快照与订阅）、`crates/app/src/config/{snapshot.rs, reloader.rs, seed.rs}`（`Snapshot`、`Reloader`、seed）、`crates/ports/src/config.rs`（`SnapshotSource`、`ConfigSubscription`、`ConfigNotification`、`RevisionVector`）、`crates/server/src/{config.rs, startup.rs, hot_reload.rs}`（引导配置与启动顺序，Task 26 尚未实现）。计划 D10、D14、D26、D27、D40（P1 计划 `2026-11-01-rust-rewrite-p1-persistence-infra.md`）。
+设计 §14 ADR-006；设计 §8.12（配置与热更新）、§5.3（ArcSwap 分片快照）、§8.1（LISTEN 断开与同步期限）、§4.1（`postgres.listen_url` 直连）。实现位置：`crates/infra-postgres/src/{snapshot.rs, listener.rs, revision.rs}`（一致性快照与订阅）、`crates/app/src/config/{snapshot.rs, reloader.rs, seed.rs}`（`Snapshot`、`Reloader`、seed；`seed.rs` 属 Task 27，尚未实现）、`crates/ports/src/config.rs`（`SnapshotSource`、`ConfigSubscription`、`ConfigNotification`、`RevisionVector`）、`crates/server/src/{config.rs, startup.rs, hot_reload.rs}`（引导配置与启动顺序，Task 26 尚未实现）。计划 D10、D14、D26、D27、D40（P1 计划 `2026-11-01-rust-rewrite-p1-persistence-infra.md`）。
 
 网关是 N 个无状态实例，业务配置（模型组、deployment、凭证、组织、team、预算等）必须由所有实例看到同一份结果，并且不能因为一次通知丢失而让某个实例长期使用旧配置。需要定下四件事：配置放在哪里、变更如何传播、实例如何在"订阅"和"加载"之间不漏变更、引导配置与业务配置如何分工
 
