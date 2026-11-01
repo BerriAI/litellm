@@ -8,7 +8,7 @@ entry point: `cargo test --profile release-fast --test test_suite`.
 | Service | Requirement |
 |---|---|
 | PostgreSQL | >= 15 (local: 16). Shared instance, socket `/tmp`, port 5432. |
-| Redis | 7.x (>= 7.0), single node, no password (or a password only inside the URL environment variable). Tests use only commands available in 7.0. |
+| Redis | 7.x (>= 7.0), single node, no password (or a password only inside the URL environment variable). Local: Homebrew 8.10.3 accepted; tests use only Redis 7.0 commands; production target 7.2 (adr_007). |
 | Redis Cluster (optional) | 7.x, >= 3 primaries, for cluster tests. |
 | libpq CLI | `psql`, `createdb`, `dropdb` on `PATH` (Homebrew: `/opt/homebrew/opt/libpq/bin`). |
 | sqlx-cli | 0.8.6 |
@@ -38,6 +38,15 @@ test in `local` mode and fail it in `release`/`record` mode.
   `xtask::db::assert_owned_name` refuses every other name; no other database is ever read,
   modified or dropped.
 - Each `TestDb` is dropped (`dropdb --if-exists --force`) when it goes out of scope.
+- `TestDb::fresh(case)` clones a database from the template (`..._tpl`) that holds
+  `scripts/schema.sql`; the first call in a process rebuilds the template. `TestDb::empty(case)`
+  creates an empty database. `TestDb::pool()` returns a pool of at most two connections.
+- The template rebuild lock is a `Mutex` inside one process. Run the suite as a single process
+  (`cargo test`, not nextest, which starts one process per test and races on the template).
+- `cargo run --profile release-fast -p xtask -- db-reset <dev|tpl>` drops and recreates the dev or
+  template database from `scripts/schema.sql`.
+- `cargo run --profile release-fast -p xtask -- sqlx-prepare [--check]` regenerates (or verifies)
+  the `.sqlx/` offline metadata against the dev database.
 
 ## Redis rules
 
@@ -55,9 +64,9 @@ not a pass.
 The shared server has the default `max_connections = 100` and other projects use it. Rules:
 
 - `TestDb::pool()` uses `max_connections = 2`.
-- Test `PgPools` always use `litellm_test_suite::pg::test_pool_sizes()` (auth 1, admission 2,
-  admin 1, jobs 1, analytics 1; `min_connections` stays 1), roughly 6 connections per test plus one
-  LISTEN and one lock connection. Server subprocess test configs use the same small
+- Test `PgPools` always use `litellm_test_suite::pg::test_pool_sizes()`, which returns a
+  `PoolSizes` of auth 1, admission 2, admin 1, jobs 1, analytics 1 (`min_connections` stays 1).
+  That is about 6 connections per test, plus one LISTEN and one lock connection. Server subprocess test configs use the same small
   `[postgres.pools]` values.
 - These groups run mutually exclusive via `#[serial_test::serial(pg_heavy)]`: `server::*`,
   `app::config_reload::*`, `app::scheduler::*`, `app::kek_rotation::*`,

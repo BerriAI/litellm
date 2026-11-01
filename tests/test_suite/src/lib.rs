@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 //! Shared helpers for the single `test_suite` target.
 
+pub mod catalog_fixture;
 pub mod env;
 pub mod http_fixture;
 pub mod live;
@@ -22,6 +23,9 @@ pub enum SupportError {
     /// A `dist_dir` case name that is not one plain path component.
     #[error("invalid dist case name `{0}`")]
     InvalidCase(String),
+    /// A test fixture could not be derived from its source data.
+    #[error("fixture error: {0}")]
+    Fixture(String),
     /// A required local service variable is unset.
     #[error("required test service variable `{0}` is not set")]
     MissingService(&'static str),

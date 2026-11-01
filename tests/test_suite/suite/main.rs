@@ -17,6 +17,7 @@ mod domain;
 
 mod infra_postgres;
 
+mod app;
 mod infra_http;
 
 mod infra_cloud_auth;

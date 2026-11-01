@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE config_revision SET revision = revision + 1, updated_at = now() WHERE org_id IS NOT DISTINCT FROM $1 RETURNING revision",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "revision",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "4a871a7a305a4e006fcbe253ae49545d724ad77b6141535bb83f595afa0f65ad"
+}

@@ -1,0 +1,21 @@
+[package]
+name = "litellm-infra-catalog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+litellm-domain.workspace = true
+litellm-ports.workspace = true
+litellm-infra-http.workspace = true
+url.workspace = true
+ipnet.workspace = true
+bytes.workspace = true
+http.workspace = true
+tokio.workspace = true
+rand.workspace = true
