@@ -17,6 +17,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use jiff::Timestamp;
 use litellm_domain::ids::InstanceId;
 use litellm_ports::jobs::{JobError, JobLock, JobName, JobRunRepo, LeaderEpoch, LeaderLease};
 use litellm_util::secret::SecretValue;
@@ -27,7 +28,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
-use crate::ids::to_uuid;
+use crate::ids::{to_uuid, ts_from_micros};
 use crate::pools::PgPools;
 
 /// Period of the `SELECT 1` probe on the lock session; a probe slower than this counts as lost.
@@ -87,17 +88,22 @@ struct Shared {
     instance: InstanceId,
     application_name: String,
     jobs: PgPool,
+    /// `lock_timeout` of an election transaction.
+    election_timeout: Duration,
     commands: mpsc::Sender<Command>,
     lost: watch::Receiver<bool>,
     actor: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl PgJobLock {
-    /// Opens the lock session on the direct `listen_url`; elections run on the jobs pool.
+    /// Opens the lock session on the direct `listen_url`; elections run on the jobs pool and
+    /// give up after waiting `election_timeout` (the scheduler's election interval) for in-flight
+    /// fenced transactions, so a frozen former leader cannot block an election forever.
     pub async fn connect(
         listen_url: &SecretValue,
         instance: InstanceId,
         pools: &PgPools,
+        election_timeout: Duration,
     ) -> Result<PgJobLock, JobError> {
         let application_name = format!(
             "litellm_jobs_{}",
@@ -122,6 +128,7 @@ impl PgJobLock {
                 instance,
                 application_name,
                 jobs: pools.jobs().clone(),
+                election_timeout,
                 commands,
                 lost: lost_rx,
                 actor: Mutex::new(Some(handle)),
@@ -189,8 +196,15 @@ impl JobLock for PgJobLock {
         if !self.request(|reply| Command::Lock { key, reply }).await? {
             return Ok(None);
         }
-        let epoch = match elect(&self.shared.jobs, job, self.shared.instance).await {
-            Ok(epoch) => epoch,
+        let (epoch, last_started) = match elect(
+            &self.shared.jobs,
+            job,
+            self.shared.instance,
+            self.shared.election_timeout,
+        )
+        .await
+        {
+            Ok(elected) => elected,
             Err(error) => {
                 if let Err(unlock) = self.unlock(key, None).await {
                     tracing::warn!(%job, error = %unlock, "cannot release a lock after a failed election");
@@ -205,6 +219,7 @@ impl JobLock for PgJobLock {
             job,
             epoch,
             instance: self.shared.instance,
+            last_started,
         }))
     }
 
@@ -218,9 +233,25 @@ impl JobLock for PgJobLock {
     }
 }
 
-/// Starts a new epoch for `job` led by `instance`; waits for in-flight fenced transactions.
-async fn elect(pool: &PgPool, job: JobName, instance: InstanceId) -> Result<LeaderEpoch, JobError> {
+/// Starts a new epoch for `job` led by `instance` and reads the job's last start. Waits at most
+/// `lock_timeout` for in-flight fenced transactions; on timeout the transaction rolls back and
+/// the epoch is unchanged.
+async fn elect(
+    pool: &PgPool,
+    job: JobName,
+    instance: InstanceId,
+    lock_timeout: Duration,
+) -> Result<(LeaderEpoch, Option<Timestamp>), JobError> {
+    // `0` would mean "wait forever" to PostgreSQL.
+    let lock_timeout = format!("{}ms", lock_timeout.as_millis().max(1));
     let mut tx = pool.begin().await.map_err(db)?;
+    sqlx::query_scalar!(
+        "SELECT set_config('lock_timeout', $1, true) AS \"lock_timeout!\"",
+        lock_timeout
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
     sqlx::query!(
         "INSERT INTO job_runs (job_name) VALUES ($1) ON CONFLICT DO NOTHING",
         job.0
@@ -228,9 +259,10 @@ async fn elect(pool: &PgPool, job: JobName, instance: InstanceId) -> Result<Lead
     .execute(&mut *tx)
     .await
     .map_err(db)?;
-    let raw = sqlx::query_scalar!(
+    let row = sqlx::query!(
         "UPDATE job_runs SET leader_epoch = leader_epoch + 1, leader_instance_id = $2, \
-         elected_at = now() WHERE job_name = $1 RETURNING leader_epoch",
+         elected_at = now() WHERE job_name = $1 RETURNING leader_epoch, \
+         (extract(epoch from last_started_at) * 1000000)::bigint AS \"last_started_us?\"",
         job.0,
         to_uuid(instance.ulid())
     )
@@ -238,7 +270,12 @@ async fn elect(pool: &PgPool, job: JobName, instance: InstanceId) -> Result<Lead
     .await
     .map_err(db)?;
     tx.commit().await.map_err(db)?;
-    epoch_from_db(raw)
+    let last_started = row
+        .last_started_us
+        .map(ts_from_micros)
+        .transpose()
+        .map_err(db)?;
+    Ok((epoch_from_db(row.leader_epoch)?, last_started))
 }
 
 enum Command {
@@ -268,6 +305,8 @@ enum Command {
 /// thing `try_recv` can observe is the session ending.
 struct Session {
     pool: PgPool,
+    /// Backend pid, for logs.
+    pid: i32,
     listener: PgListener,
     held: HashMap<i64, Option<LeaderEpoch>>,
     heartbeat: Interval,
@@ -288,12 +327,24 @@ impl Session {
         };
         // A dropped session must surface as lost, never be replaced behind our back.
         listener.eager_reconnect(false);
+        let pid = match sqlx::query_scalar!("SELECT pg_backend_pid() AS \"pid!\"")
+            .fetch_one(&mut listener)
+            .await
+        {
+            Ok(pid) => pid,
+            Err(error) => {
+                drop(listener);
+                pool.close().await;
+                return Err(error);
+            }
+        };
         let mut heartbeat =
             tokio::time::interval_at(Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         Ok(Session {
             pool,
             listener,
+            pid,
             held: HashMap::new(),
             heartbeat,
         })
@@ -306,7 +357,11 @@ impl Session {
             .await
             .is_err()
         {
-            tracing::warn!(application_name, "job lock session did not close in time");
+            tracing::warn!(
+                application_name,
+                pid = self.pid,
+                "job lock session did not close in time"
+            );
         }
     }
 }

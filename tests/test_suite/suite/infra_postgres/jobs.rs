@@ -1,10 +1,10 @@
 use std::time::Duration;
 
 use litellm_domain::ids::InstanceId;
-use litellm_infra_postgres::ids::to_uuid;
-use litellm_infra_postgres::jobs::{PgJobLock, fence, job_lock_key};
+use litellm_infra_postgres::ids::{to_uuid, ts_from_micros};
+use litellm_infra_postgres::jobs::{PgJobLock, PgJobRunRepo, fence, job_lock_key};
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
-use litellm_ports::jobs::{JobError, JobLock, JobName, LeaderEpoch, LeaderLease};
+use litellm_ports::jobs::{JobError, JobLock, JobName, JobRunRepo, LeaderEpoch, LeaderLease};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
 use sha2::{Digest, Sha256};
@@ -14,6 +14,9 @@ use ulid::Ulid;
 use super::bounded;
 
 const JOB: JobName = JobName("infra_jobs_test");
+
+/// Production default (the scheduler's 5 s election interval).
+const ELECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Harness {
     _db: TestDb,
@@ -45,8 +48,12 @@ async fn harness(case: &str) -> Harness {
 
 impl Harness {
     async fn lock(&self) -> (InstanceId, PgJobLock) {
+        self.lock_with(ELECTION_TIMEOUT).await
+    }
+
+    async fn lock_with(&self, election_timeout: Duration) -> (InstanceId, PgJobLock) {
         let instance = InstanceId::new(Ulid::new());
-        let lock = PgJobLock::connect(&self.url, instance, &self.pools)
+        let lock = PgJobLock::connect(&self.url, instance, &self.pools, election_timeout)
             .await
             .unwrap();
         (instance, lock)
@@ -139,6 +146,7 @@ async fn only_one_instance_wins_the_lock() {
         assert_eq!(lease.job, JOB);
         assert_eq!(lease.instance, id_a);
         assert_eq!(lease.epoch, LeaderEpoch(1));
+        assert_eq!(lease.last_started, None);
         assert_eq!(lock_b.try_acquire(JOB).await.unwrap(), None);
         h.close(vec![lock_a, lock_b]).await;
     })
@@ -154,12 +162,17 @@ async fn each_election_increments_leader_epoch() {
         let (id_b, lock_b) = h.lock().await;
         let lease_a = lock_a.try_acquire(JOB).await.unwrap().unwrap();
         assert_eq!(lease_a.epoch, LeaderEpoch(1));
+        PgJobRunRepo::new(&h.pools)
+            .record_start(&lease_a)
+            .await
+            .unwrap();
         lock_a.release(&lease_a).await.unwrap();
         let lease_b = lock_b.try_acquire(JOB).await.unwrap().unwrap();
         assert_eq!(lease_b.epoch, LeaderEpoch(2));
         let row = sqlx::query!(
             "SELECT leader_epoch, leader_instance_id, \
              (extract(epoch from elected_at) * 1000000)::bigint AS \"elected_us?\" \
+             , (extract(epoch from last_started_at) * 1000000)::bigint AS \"started_us?\" \
              FROM job_runs WHERE job_name = $1",
             JOB.0
         )
@@ -169,6 +182,8 @@ async fn each_election_increments_leader_epoch() {
         assert_eq!(row.leader_epoch, 2);
         assert_eq!(row.leader_instance_id, Some(to_uuid(id_b.ulid())));
         assert!(row.elected_us.is_some());
+        let started = ts_from_micros(row.started_us.unwrap()).unwrap();
+        assert_eq!(lease_b.last_started, Some(started));
         h.close(vec![lock_a, lock_b]).await;
     })
     .await;
@@ -264,6 +279,41 @@ async fn epoch_bump_waits_for_in_flight_fenced_tx() {
             })
         );
         tx_a.rollback().await.unwrap();
+        h.close(vec![lock_a, lock_b]).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn election_gives_up_after_lock_timeout() {
+    bounded(async {
+        let h = harness("jobs_election_timeout").await;
+        let (_, lock_a) = h.lock().await;
+        let (_, lock_b) = h.lock_with(Duration::from_millis(300)).await;
+        let lease_a = lock_a.try_acquire(JOB).await.unwrap().unwrap();
+
+        // A frozen leader: a fenced transaction that never ends on its own.
+        let mut frozen = h.pool.begin().await.unwrap();
+        fence(&mut frozen, &lease_a).await.unwrap();
+        lock_a.release(&lease_a).await.unwrap();
+
+        let started = tokio::time::Instant::now();
+        let blocked = tokio::time::timeout(Duration::from_secs(3), lock_b.try_acquire(JOB)).await;
+        let waited = started.elapsed();
+        frozen.commit().await.unwrap();
+        assert!(
+            matches!(blocked, Ok(Err(JobError::Db(_)))),
+            "election did not give up: {blocked:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(2),
+            "election waited {waited:?}"
+        );
+
+        // The failed election released its lock and left the epoch unchanged.
+        let lease_b = lock_b.try_acquire(JOB).await.unwrap().unwrap();
+        assert_eq!(lease_b.epoch, LeaderEpoch(2));
         h.close(vec![lock_a, lock_b]).await;
     })
     .await;

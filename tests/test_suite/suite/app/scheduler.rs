@@ -3,12 +3,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use litellm_app::SystemClock;
-use litellm_app::jobs::{Job, JobScheduler, Schedule};
+use litellm_app::jobs::{DynJob, Job, JobScheduler, Schedule};
 use litellm_domain::ids::InstanceId;
-use litellm_infra_postgres::ids::{to_uuid, ts_from_micros};
+use litellm_infra_postgres::ids::{to_uuid, ts_from_micros, ts_to_micros};
 use litellm_infra_postgres::jobs::{PgJobLock, PgJobRunRepo, fence};
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
-use litellm_ports::jobs::{JobError, JobName, LeaderEpoch, LeaderLease};
+use litellm_ports::jobs::{JobError, JobLock, JobName, LeaderEpoch, LeaderLease};
 use litellm_ports::ops::Role;
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
@@ -21,6 +21,10 @@ use ulid::Ulid;
 use crate::support::bounded;
 
 const ELECTION_INTERVAL: Duration = Duration::from_millis(200);
+const EVERY_200MS: Schedule = Schedule::Every(Duration::from_millis(200));
+const HOURLY: Schedule = Schedule::Every(Duration::from_secs(3600));
+/// `application_name` of every scheduler instance's pools.
+const SCHEDULER_POOLS: &str = "litellm-test-scheduler-pools";
 
 /// One simulated gateway instance: its own pools, lock session and running scheduler.
 struct Instance {
@@ -32,18 +36,27 @@ struct Instance {
 }
 
 async fn start_instance(db: &TestDb, role: Role, job: impl Job + 'static) -> Instance {
-    let cfg = PoolsConfig {
+    start_instance_with(db, role, vec![Box::new(job)]).await
+}
+
+fn pools_config(db: &TestDb, application_name: &str) -> PoolsConfig {
+    PoolsConfig {
         url: SecretValue::new(db.url()),
         read_replica_url: None,
         sizes: test_pool_sizes(),
         acquire_timeout: Duration::from_secs(5),
         analytics_statement_timeout: Duration::from_secs(30),
-        application_name: "litellm-test-scheduler-pools".to_owned(),
+        application_name: application_name.to_owned(),
         close_timeout: Duration::from_secs(30),
-    };
-    let pools = PgPools::connect(&cfg).await.unwrap();
+    }
+}
+
+async fn start_instance_with(db: &TestDb, role: Role, jobs: Vec<Box<dyn DynJob>>) -> Instance {
+    let pools = PgPools::connect(&pools_config(db, SCHEDULER_POOLS))
+        .await
+        .unwrap();
     let id = InstanceId::new(Ulid::new());
-    let lock = PgJobLock::connect(&SecretValue::new(db.url()), id, &pools)
+    let lock = PgJobLock::connect(&SecretValue::new(db.url()), id, &pools, ELECTION_INTERVAL)
         .await
         .unwrap();
     let mut scheduler = JobScheduler::new(
@@ -53,7 +66,9 @@ async fn start_instance(db: &TestDb, role: Role, job: impl Job + 'static) -> Ins
         role,
         ELECTION_INTERVAL,
     );
-    scheduler.register(Box::new(job));
+    for job in jobs {
+        scheduler.register(job);
+    }
     let shutdown = CancellationToken::new();
     let task = tokio::spawn(scheduler.run(shutdown.clone()));
     Instance {
@@ -92,6 +107,7 @@ async fn terminate(pool: &PgPool, application_name: &str) {
 /// Opens a transaction on the jobs pool, fences it and commits: the shape of a real job body.
 struct FencedJob {
     name: JobName,
+    schedule: Schedule,
     pool: PgPool,
     runs: Arc<AtomicU32>,
 }
@@ -102,7 +118,7 @@ impl Job for FencedJob {
     }
 
     fn schedule(&self) -> Schedule {
-        Schedule::Every(Duration::from_millis(200))
+        self.schedule
     }
 
     fn admin_only(&self) -> bool {
@@ -130,6 +146,7 @@ async fn job_runs_only_on_the_leader() {
         let runs_b = Arc::new(AtomicU32::new(0));
         let job = |runs: &Arc<AtomicU32>| FencedJob {
             name,
+            schedule: EVERY_200MS,
             pool: pool.clone(),
             runs: Arc::clone(runs),
         };
@@ -257,6 +274,7 @@ async fn data_plane_does_not_elect_admin_jobs() {
         let runs = Arc::new(AtomicU32::new(0));
         let job = FencedJob {
             name,
+            schedule: EVERY_200MS,
             pool: pool.clone(),
             runs: Arc::clone(&runs),
         };
@@ -342,6 +360,136 @@ async fn failure_is_recorded_and_loop_continues() {
         assert!(row.started_us.is_some());
         assert_eq!(row.success_us, None);
         instance.stop().await;
+        pool.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn blocked_election_does_not_block_shutdown() {
+    bounded(async {
+        let db = TestDb::fresh("scheduler_blocked_election").unwrap();
+        let pool = db.pool().await.unwrap();
+        let name = JobName("blocked_election_job");
+
+        // Instance A: a frozen leader holding a fenced transaction open.
+        let holder_pools = PgPools::connect(&pools_config(&db, "litellm-test-scheduler-holder"))
+            .await
+            .unwrap();
+        let holder = PgJobLock::connect(
+            &SecretValue::new(db.url()),
+            InstanceId::new(Ulid::new()),
+            &holder_pools,
+            ELECTION_INTERVAL,
+        )
+        .await
+        .unwrap();
+        let lease = holder.try_acquire(name).await.unwrap().unwrap();
+        let mut frozen = pool.begin().await.unwrap();
+        fence(&mut frozen, &lease).await.unwrap();
+        holder.release(&lease).await.unwrap();
+
+        let runs = Arc::new(AtomicU32::new(0));
+        let job = FencedJob {
+            name,
+            schedule: EVERY_200MS,
+            pool: pool.clone(),
+            runs: Arc::clone(&runs),
+        };
+        let b = start_instance(&db, Role::All, job).await;
+        let mut blocked = false;
+        for _ in 0..250 {
+            let waiting = sqlx::query_scalar!(
+                "SELECT count(*) AS \"n!\" FROM pg_stat_activity \
+                 WHERE datname = current_database() AND application_name = $1 \
+                 AND wait_event_type = 'Lock'",
+                SCHEDULER_POOLS
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                blocked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(blocked, "B's election never waited on the job row");
+
+        let mut stop = tokio::spawn(b.stop());
+        let stopped_in_time = tokio::time::timeout(Duration::from_secs(2), &mut stop)
+            .await
+            .is_ok();
+        frozen.commit().await.unwrap();
+        if !stopped_in_time {
+            stop.await.unwrap();
+        }
+        assert!(stopped_in_time, "shutdown hung behind a blocked election");
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        holder.close().await;
+        holder_pools.close().await.unwrap();
+        pool.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn new_leader_keeps_the_period_of_the_previous_one() {
+    bounded(async {
+        let db = TestDb::fresh("scheduler_keeps_period").unwrap();
+        let pool = db.pool().await.unwrap();
+        let recent = JobName("hourly_started_30s_ago");
+        let stale = JobName("hourly_started_2h_ago");
+        let now = jiff::Timestamp::now();
+        for (name, ago) in [(recent, 30), (stale, 2 * 3600)] {
+            let started = now - jiff::SignedDuration::from_secs(ago);
+            sqlx::query!(
+                "INSERT INTO job_runs (job_name, leader_epoch, last_started_at) \
+                 VALUES ($1, 7, timestamptz 'epoch' + $2::bigint * interval '1 microsecond')",
+                name.0,
+                ts_to_micros(started)
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let recent_runs = Arc::new(AtomicU32::new(0));
+        let stale_runs = Arc::new(AtomicU32::new(0));
+        let job = |name, runs: &Arc<AtomicU32>| -> Box<dyn DynJob> {
+            Box::new(FencedJob {
+                name,
+                schedule: HOURLY,
+                pool: pool.clone(),
+                runs: Arc::clone(runs),
+            })
+        };
+        let instance = start_instance_with(
+            &db,
+            Role::All,
+            vec![job(recent, &recent_runs), job(stale, &stale_runs)],
+        )
+        .await;
+        for _ in 0..250 {
+            if stale_runs.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        instance.stop().await;
+
+        assert_eq!(stale_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(recent_runs.load(Ordering::SeqCst), 0);
+        let epochs = sqlx::query_scalar!(
+            "SELECT leader_epoch FROM job_runs WHERE job_name = ANY($1) ORDER BY job_name",
+            &[recent.0.to_owned(), stale.0.to_owned()][..]
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(epochs, vec![8, 8]);
         pool.close().await;
     })
     .await;
