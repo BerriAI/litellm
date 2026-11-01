@@ -1,0 +1,70 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT owner_org, name, credential_kind, allowed_provider, allowed_origins, ciphertext, wrapped_dek, kek_id, version FROM credentials WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_org",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "credential_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "allowed_provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "allowed_origins",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 5,
+        "name": "ciphertext",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 6,
+        "name": "wrapped_dek",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 7,
+        "name": "kek_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "70b468212bf829810a35eb3ec23570b73943673ac3c06fc104ad877c7db3cf25"
+}

@@ -28,7 +28,7 @@ pub fn default_endpoint(region: &str) -> Result<Url, SecretError> {
 #[derive(Deserialize)]
 struct Response {
     #[serde(rename = "Plaintext")]
-    plaintext: Option<String>,
+    plaintext: Option<SecretValue>,
 }
 
 pub fn decode_response(status: StatusCode, body: &[u8]) -> Result<SecretValue, SecretError> {
@@ -46,8 +46,8 @@ pub fn decode_response(status: StatusCode, body: &[u8]) -> Result<SecretValue, S
     let plaintext = response
         .plaintext
         .ok_or_else(|| malformed(BACKEND, "response has no plaintext"))?;
-    let bytes = decode_base64(BACKEND, "Plaintext is not valid base64", &plaintext)?;
-    utf8_secret(BACKEND, bytes)
+    let bytes = decode_base64(BACKEND, "Plaintext is not valid base64", plaintext.expose())?;
+    utf8_secret(BACKEND, &bytes)
 }
 
 pub async fn read(

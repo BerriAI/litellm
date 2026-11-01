@@ -1,0 +1,38 @@
+#![deny(warnings)]
+#![forbid(unsafe_code)]
+//! `litellm-server`: command line dispatch and the tokio runtime; the gateway is assembled in
+//! [`startup`].
+
+mod cli;
+mod config;
+mod hot_reload;
+mod signals;
+mod startup;
+
+use std::process::ExitCode;
+
+use clap::Parser;
+use litellm_infra_postgres::schema::SCHEMA_SHA256;
+
+use crate::cli::{Cli, Command};
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.command {
+        Some(Command::SchemaHash) => {
+            println!("{SCHEMA_SHA256}");
+            ExitCode::SUCCESS
+        }
+        Some(Command::CheckConfig { file }) => startup::check_config(&file),
+        None => match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime.block_on(startup::run(&cli.config, cli.role)),
+            Err(error) => {
+                eprintln!("cannot start the async runtime: {error}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}

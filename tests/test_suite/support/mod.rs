@@ -75,3 +75,23 @@ pub fn catalog_without(model: &str) -> Vec<u8> {
     );
     serde_json::to_vec(&entries).unwrap()
 }
+
+/// Moves an instance's `last_seen_at` to `ago` before the database's `now()` (`register` and
+/// `beat` always write `now()`).
+pub async fn backdate_heartbeat(
+    pool: &sqlx::PgPool,
+    instance: litellm_domain::ids::InstanceId,
+    ago: std::time::Duration,
+) {
+    let updated = sqlx::query!(
+        "UPDATE instance_heartbeats \
+         SET last_seen_at = now() - $2::bigint * interval '1 microsecond' WHERE instance_id = $1",
+        litellm_infra_postgres::ids::to_uuid(instance.ulid()),
+        i64::try_from(ago.as_micros()).unwrap()
+    )
+    .execute(pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(updated, 1);
+}

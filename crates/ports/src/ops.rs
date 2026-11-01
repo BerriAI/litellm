@@ -1,9 +1,17 @@
-//! Process roles: which planes and background jobs an instance runs.
+//! Process roles and instance heartbeats (design §8.13, §8.16).
 
+use std::collections::BTreeSet;
+use std::future::Future;
 use std::str::FromStr;
+use std::time::Duration;
 
 use litellm_domain::UnknownVariant;
+use litellm_domain::ids::InstanceId;
 use serde::{Deserialize, Serialize};
+
+use crate::config::RevisionVector;
+use crate::jobs::{JobError, LeaderLease};
+use crate::secrets::KekId;
 
 /// The role an instance is started with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -38,4 +46,67 @@ impl FromStr for Role {
             .find(|role| role.name() == s)
             .ok_or_else(|| UnknownVariant(s.to_owned()))
     }
+}
+
+/// What an instance reports about itself in `instance_heartbeats`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceHeartbeat {
+    pub instance: InstanceId,
+    pub role: Role,
+    pub binary_version: String,
+    pub schema_sha256: String,
+    /// The KEKs this instance holds; the KEK rotation gate reads them.
+    pub kek_ids: BTreeSet<KekId>,
+    /// The revision vector of the configuration snapshot the instance serves.
+    pub applied_revisions: RevisionVector,
+    pub ready: bool,
+    pub started_at: jiff::Timestamp,
+    pub last_seen_at: jiff::Timestamp,
+}
+
+/// Why a heartbeat read or write failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RegistryError {
+    /// The lease is no longer the job's current epoch (or could not be checked); nothing was
+    /// written.
+    #[error("heartbeat write fenced: {0}")]
+    Fenced(JobError),
+    /// `beat` found no row for the instance (it expired and was cleaned up).
+    #[error("instance {0} has no heartbeat row")]
+    NotRegistered(InstanceId),
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// The `instance_heartbeats` table. A heartbeat is live while `last_seen_at > now() - ttl`,
+/// judged by the database clock.
+pub trait InstanceRegistry: Send + Sync {
+    /// Inserts (or replaces) the heartbeat row of `hb.instance`; `last_seen_at` is the
+    /// database's `now()`, `hb.last_seen_at` is ignored.
+    fn register(
+        &self,
+        hb: &InstanceHeartbeat,
+    ) -> impl Future<Output = Result<(), RegistryError>> + Send;
+
+    /// Refreshes the reported state and sets `last_seen_at` to the database's `now()`.
+    fn beat(
+        &self,
+        instance: InstanceId,
+        kek_ids: &BTreeSet<KekId>,
+        revisions: &RevisionVector,
+        ready: bool,
+    ) -> impl Future<Output = Result<(), RegistryError>> + Send;
+
+    /// Every live heartbeat, ready or not.
+    fn live_instances(
+        &self,
+        ttl: Duration,
+    ) -> impl Future<Output = Result<Vec<InstanceHeartbeat>, RegistryError>> + Send;
+
+    /// Deletes every expired heartbeat in a transaction fenced by `lease`; returns the count.
+    fn delete_expired(
+        &self,
+        lease: &LeaderLease,
+        ttl: Duration,
+    ) -> impl Future<Output = Result<u64, RegistryError>> + Send;
 }

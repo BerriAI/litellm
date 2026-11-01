@@ -76,7 +76,7 @@ impl CyberArk {
             (status, body) = self.get(transport, &url, &token).await?;
         }
         check_status(BACKEND, status)?;
-        utf8_secret(BACKEND, body.to_vec())
+        utf8_secret(BACKEND, &body)
     }
 
     async fn get(

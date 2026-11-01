@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE team_deks SET wrapped_dek = $4, kek_id = $5 WHERE team_id = $1 AND kek_id = $2 AND wrapped_dek = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bytea",
+        "Bytea",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a647f77b35b08228a2a25b4379a60c0db3010a6247c0dd0fe16a0e9a147e950c"
+}

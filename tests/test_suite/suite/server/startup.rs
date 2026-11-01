@@ -1,0 +1,267 @@
+use std::time::{Duration, Instant, SystemTime};
+
+use litellm_infra_postgres::ids::to_uuid;
+use litellm_test_suite::server::{ServerProcess, free_port};
+use serial_test::serial;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::{
+    Fixture, STARTUP, STARTUP_STEPS, instance_id, is_step, readiness, set, str_field, unset,
+};
+
+fn startup_steps(server: &ServerProcess) -> Vec<String> {
+    server
+        .log_lines()
+        .iter()
+        .filter_map(|line| str_field(line, "startup_step").map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn startup_steps_follow_section_8_12_order() {
+    let fx = Fixture::new("server_steps");
+    let server = fx.spawn("server_steps", &fx.config(), &[]);
+    server.wait_ready(STARTUP).await.unwrap();
+    server
+        .wait_for_log(|line| is_step(line, "ready"), STARTUP)
+        .await
+        .unwrap();
+    assert_eq!(startup_steps(&server), STARTUP_STEPS);
+
+    // Neither the KEK material nor the PostgreSQL password reaches any output.
+    let output = server.output_text();
+    assert!(
+        !output.contains(&fx.kek),
+        "KEK material leaked into the output"
+    );
+    assert!(
+        !output.contains(&fx.pg_password),
+        "PostgreSQL password leaked into the output"
+    );
+}
+
+/// Seconds since the epoch of a log line's RFC 3339 `timestamp`.
+fn logged_at(line: &serde_json::Value) -> SystemTime {
+    let ts: jiff::Timestamp = line["timestamp"].as_str().unwrap().parse().unwrap();
+    SystemTime::from(ts)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn ready_only_after_startup_completes() {
+    let fx = Fixture::new("server_ready_order");
+    let server = fx.spawn("server_ready_order", &fx.config(), &[]);
+    let deadline = Instant::now() + STARTUP;
+    let first_ok = loop {
+        if let Ok((200, _)) = server.get("/health/ready").await {
+            break SystemTime::now();
+        }
+        assert!(Instant::now() < deadline, "{}", server.output_text());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let ready = server
+        .wait_for_log(|line| is_step(line, "ready"), STARTUP)
+        .await
+        .unwrap();
+    assert!(
+        logged_at(&ready) <= first_ok,
+        "/health/ready answered 200 before the ready step"
+    );
+    assert_eq!(startup_steps(&server), STARTUP_STEPS);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn schema_mismatch_refuses_to_start() {
+    let fx = Fixture::new("server_schema_mismatch");
+    let pool = fx.db.pool().await.unwrap();
+    sqlx::query!("UPDATE schema_meta SET schema_sha256 = repeat('0', 64)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let mut server = fx.spawn("server_schema_mismatch", &fx.config(), &[]);
+    let status = server.wait_exit(STARTUP).await.unwrap();
+    assert_eq!(status.code(), Some(3), "{}", server.output_text());
+    let failed = server
+        .wait_for_log(|line| line["message"] == "startup_failed", STARTUP)
+        .await
+        .unwrap();
+    assert_eq!(str_field(&failed, "error_kind"), Some("schema_mismatch"));
+    assert_eq!(str_field(&failed, "step"), Some("postgres"));
+    assert!(!startup_steps(&server).contains(&"http_listen".to_owned()));
+    let connect = tokio::net::TcpStream::connect(("127.0.0.1", server.port())).await;
+    assert!(connect.is_err(), "the port was listening");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn redis_unreachable_still_becomes_ready_with_degraded_check() {
+    let fx = Fixture::new("server_redis_down");
+    let mut config = fx.config();
+    let closed = free_port().unwrap();
+    set(
+        &mut config,
+        "redis.url",
+        toml::Value::String(format!("redis://127.0.0.1:{closed}")),
+    );
+    let server = fx.spawn("server_redis_down", &config, &[]);
+    server.wait_ready(STARTUP).await.unwrap();
+    let (status, body) = readiness(&server).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["checks"]["redis"], "degraded");
+    assert_eq!(body["checks"]["postgres"], "ok");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn sync_replicated_durability_on_single_node_is_never_ready() {
+    let fx = Fixture::new("server_sync_replicated");
+    let mut config = fx.config();
+    unset(&mut config, "postgres.durability");
+    let server = fx.spawn("server_sync_replicated", &config, &[]);
+    server
+        .wait_for_log(|line| is_step(line, "ready"), STARTUP)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (status, body) = readiness(&server).await;
+        assert_eq!(status, 503, "{body}");
+        if body["checks"]["postgres"] == "sync_replication_unavailable" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{body}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // Several probe rounds later it is still not ready.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (status, body) = readiness(&server).await;
+    assert_eq!(status, 503);
+    assert_eq!(body["checks"]["postgres"], "sync_replication_unavailable");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn instance_without_active_kek_refuses_to_start() {
+    let fx = Fixture::new("server_kek_missing");
+    let pool = fx.db.pool().await.unwrap();
+    sqlx::query!("INSERT INTO kek_state (id, active_kek_id, phase) VALUES (1, 'k2', 'idle')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let mut server = fx.spawn("server_kek_missing", &fx.config(), &[]);
+    let status = server.wait_exit(STARTUP).await.unwrap();
+    assert_eq!(status.code(), Some(4), "{}", server.output_text());
+    let failed = server
+        .wait_for_log(|line| line["message"] == "startup_failed", STARTUP)
+        .await
+        .unwrap();
+    assert_eq!(str_field(&failed, "error_kind"), Some("kek_not_loaded"));
+    assert!(!startup_steps(&server).contains(&"http_listen".to_owned()));
+}
+
+/// `(leader_instance_id, leader_epoch)` of `job`, once it has a leader.
+async fn leader_of(pool: &sqlx::PgPool, job: &str) -> Option<(sqlx::types::Uuid, i64)> {
+    sqlx::query!(
+        "SELECT leader_instance_id, leader_epoch FROM job_runs WHERE job_name = $1",
+        job
+    )
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+    .and_then(|row| row.leader_instance_id.map(|id| (id, row.leader_epoch)))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn sigterm_flips_health_then_exits_cleanly() {
+    let fx = Fixture::new("server_sigterm");
+    let first = fx.spawn("server_sigterm_a", &fx.config(), &[]);
+    let second = fx.spawn("server_sigterm_b", &fx.config(), &[]);
+    first.wait_ready(STARTUP).await.unwrap();
+    second.wait_ready(STARTUP).await.unwrap();
+    let ids = [
+        to_uuid(instance_id(&first).await.ulid()),
+        to_uuid(instance_id(&second).await.ulid()),
+    ];
+    let pool = fx.db.pool().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (leader, epoch) = loop {
+        if let Some(found) = leader_of(&pool, "heartbeat_cleanup").await {
+            break found;
+        }
+        assert!(Instant::now() < deadline, "no leader elected");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let (mut leading, other, other_id) = if leader == ids[0] {
+        (first, second, ids[1])
+    } else {
+        assert_eq!(leader, ids[1]);
+        (second, first, ids[0])
+    };
+
+    leading.sigterm().unwrap();
+    let flip_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match leading.get("/health/live").await {
+            Ok((503, _)) | Err(_) => break,
+            Ok((200, _)) => assert!(Instant::now() < flip_deadline, "still live after SIGTERM"),
+            Ok((status, body)) => panic!("unexpected /health/live {status}: {body}"),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // `shutdown_grace` is 5s; the process exits within it, cleanly.
+    let status = leading.wait_exit(Duration::from_secs(6)).await.unwrap();
+    assert_eq!(status.code(), Some(0), "{}", leading.output_text());
+
+    // The lock was released: the other instance takes over within a few election rounds.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some((now_leader, now_epoch)) = leader_of(&pool, "heartbeat_cleanup").await
+            && now_leader == other_id
+        {
+            assert!(now_epoch > epoch);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "lock not taken over: {}",
+            other.output_text()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn header_read_timeout_closes_slow_connections() {
+    let fx = Fixture::new("server_header_timeout");
+    let mut config = fx.config();
+    set(
+        &mut config,
+        "server.header_read_timeout",
+        toml::Value::String("1s".to_owned()),
+    );
+    let server = fx.spawn("server_header_timeout", &config, &[]);
+    server.wait_ready(STARTUP).await.unwrap();
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", server.port()))
+        .await
+        .unwrap();
+    stream
+        .write_all(b"GET /health/live HTTP/1.1\r\n")
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let mut sink = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut sink)).await;
+    assert!(read.is_ok(), "connection still open after 5s");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "closed only after {:?}",
+        started.elapsed()
+    );
+}

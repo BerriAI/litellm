@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE credentials SET wrapped_dek = $4, kek_id = $5 WHERE id = $1 AND kek_id = $2 AND wrapped_dek = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bytea",
+        "Bytea",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "790c8ffdfcb8793dcec68fd1f6e9c2f8af3cc33f1e68a9fdcd094938bcf460a4"
+}
