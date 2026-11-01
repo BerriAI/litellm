@@ -9,6 +9,7 @@ pub mod live;
 pub mod pg;
 pub mod redis;
 pub mod server;
+pub mod spans;
 
 use std::path::{Component, Path, PathBuf};
 
