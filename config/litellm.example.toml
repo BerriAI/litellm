@@ -187,6 +187,23 @@ allow_private_cidrs = []
 # Relative paths resolve against the working directory. Optional.
 # path = "/etc/litellm/seed.toml"
 
+[auth]
+# Authenticated virtual keys are cached per instance for at most `cache_ttl` (changes reach the
+# cache through configuration notifications sooner), up to `cache_capacity` entries.
+cache_ttl = "60s"
+cache_capacity = 100000
+# How long a key hash that matched no key is answered from memory.
+negative_ttl = "10s"
+# Authentication failures per minute from one source IP, or for one key prefix, before further
+# attempts get 429 until the minute has room again.
+fail_threshold = 20
+# Whether the master key may still administer after bootstrap (break-glass, audited).
+break_glass = false
+# Master key for the one-time management bootstrap (and break-glass): at least 32 characters.
+# Use a secret reference; a value given inline is checked when the file is loaded, a reference
+# at startup (a shorter key exits 2 without echoing it). Optional; unset disables bootstrap.
+# master_key = "secret://env/LITELLM_MASTER_KEY"
+
 [http]
 # Outbound HTTP (secret backends, catalog refresh).
 connect_timeout = "10s"

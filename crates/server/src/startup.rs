@@ -17,25 +17,30 @@ use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use litellm_api_http::inbound::{self, Plane};
 use litellm_api_http::ops;
-use litellm_app::SystemClock;
+use litellm_app::auth::Authenticator;
 use litellm_app::catalog::CatalogRefreshJob;
 use litellm_app::config::seed::{SeedError, SeedImporter};
 use litellm_app::config::{ReloadError, Reloader, SnapshotHandle};
-use litellm_app::jobs::JobScheduler;
+use litellm_app::end_users::EndUserCache;
+use litellm_app::jobs::{IdempotencyCleanup, JobScheduler};
 use litellm_app::ops::readiness::run_publisher;
 use litellm_app::ops::{
     HeartbeatCleanupJob, HeartbeatLoop, PostgresHealth, Readiness, ReadinessConfig,
     ReadinessHandle, ReadinessWriter, RedisHealth,
 };
 use litellm_app::secrets::kek::KekRewrapJob;
+use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::cost::catalog::IntegrityLimits;
 use litellm_domain::ids::InstanceId;
 use litellm_domain::secret_ref::SecretField;
 use litellm_infra_catalog::embedded::{self, EMBEDDED_PRICE_CATALOG};
 use litellm_infra_catalog::remote::RemoteCatalogSource;
 use litellm_infra_http::HttpClients;
+use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::durability::{self, Durability, DurabilityStatus};
+use litellm_infra_postgres::end_users::PgEndUserRepo;
+use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::instances::PgInstanceRegistry;
 use litellm_infra_postgres::jobs::{PgJobLock, PgJobRunRepo};
 use litellm_infra_postgres::kek::{PgKekStore, PgWrappedDekRepo};
@@ -43,7 +48,7 @@ use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
 use litellm_infra_postgres::seed::PgSeedRepo;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
-use litellm_infra_redis::{RedisClient, RedisMode, RedisStatus};
+use litellm_infra_redis::{KeySpace, RedisClient, RedisLimiter, RedisMode, RedisStatus};
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
 use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind};
@@ -59,7 +64,8 @@ use tower::ServiceExt;
 
 use crate::config::{
     self, BootstrapConfig, LoadedConfig, POSTGRES_LISTEN_URL, POSTGRES_READ_REPLICA_URL,
-    POSTGRES_URL, REDIS_URL, RedisTopology, ServerSection, UrlKind, redis_node_key,
+    POSTGRES_URL, REDIS_URL, RedisTopology, ServerSection, UrlKind, check_master_key,
+    redis_node_key,
 };
 use crate::hot_reload::ConfigWatcher;
 use crate::signals::ShutdownSignals;
@@ -83,6 +89,12 @@ const PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 const REWRAP_BATCH: u32 = 500;
 /// Pause after a failed `accept` (e.g. out of file descriptors).
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// Lifetime of a Redis concurrency permit (design default; holders renew every third of it).
+const PERMIT_TTL: Duration = Duration::from_secs(30);
+/// Staleness bound of a cached end user whose change notification was missed (design §6.1).
+const END_USER_CACHE_TTL: Duration = Duration::from_secs(60);
+/// End users cached per instance.
+const END_USER_CACHE_CAPACITY: u64 = 100_000;
 
 /// Process exit codes (plan D30).
 #[derive(Debug, Clone, Copy)]
@@ -254,6 +266,8 @@ struct Secrets {
     listen_url: SecretValue,
     read_replica_url: Option<SecretValue>,
     redis: RedisMode,
+    /// `auth.master_key`, length-checked.
+    master_key: Option<SecretValue>,
 }
 
 /// Products of the `bootstrap_config` step.
@@ -297,9 +311,16 @@ async fn start(
     let pools = postgres(cfg, &secrets, &heartbeat, boot.seed.as_deref()).await?;
     life.pools = Some(pools.clone());
     life.completed(POSTGRES);
-    let redis = RedisClient::connect_lazy(cfg.redis.redis_config(secrets.redis.clone()));
+    let redis_config = cfg.redis.redis_config(secrets.redis.clone());
+    let keys = KeySpace::new(&redis_config.key_prefix);
+    let redis = RedisClient::connect_lazy(redis_config);
     life.completed(REDIS);
-    let snapshot = load_config(cfg, &pools, &secrets, life).await?;
+    let (reloader, snapshot) = load_config(cfg, &pools, &secrets, life).await?;
+    let limiter = RedisLimiter::new(redis.clone(), keys, PERMIT_TTL);
+    let auth = authenticator(cfg, &pools, limiter, &snapshot, secrets.master_key)?;
+    follow_invalidations(auth, &pools, &reloader, life.tasks());
+    let stop = life.background_stop.clone();
+    life.background.spawn(reloader.run(stop));
     let readiness = readiness(cfg, &heartbeat, &snapshot);
     life.readiness = Some(Arc::clone(&readiness.writer));
     let lock = PgJobLock::connect(&secrets.listen_url, instance, &pools, ELECTION_INTERVAL)
@@ -413,13 +434,37 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
             RedisMode::Cluster { urls }
         }
     };
+    let master_key = match &cfg.auth.master_key {
+        Some(source) => Some(resolve_master_key(source, &resolver).await?),
+        None => None,
+    };
     Ok(Secrets {
         keyring,
         pg_url,
         listen_url,
         read_replica_url,
         redis,
+        master_key,
     })
+}
+
+/// Resolves `auth.master_key`; a resolved reference must meet the length rule (exit 2), an inline
+/// value was checked when the file was loaded. Errors never carry the value.
+async fn resolve_master_key(
+    source: &SecretField,
+    resolver: &Resolver,
+) -> Result<SecretValue, StartupError> {
+    let reference = match source {
+        SecretField::Inline(value) => return Ok(value.clone()),
+        SecretField::Reference(reference) => reference,
+    };
+    let value = resolver.resolve(reference).await.map_err(fail(
+        SECRETS_KEK,
+        Exit::Dependency,
+        "secret_resolve_failed",
+    ))?;
+    check_master_key(&value).map_err(fail(SECRETS_KEK, Exit::Config, "master_key_invalid"))?;
+    Ok(value)
 }
 
 /// Resolves the connection URL at `key`. A resolved reference must have the URL syntax of its
@@ -552,14 +597,20 @@ fn reload_failure(step: &'static str, error: ReloadError) -> StartupError {
     fail(step, exit, kind)(error)
 }
 
-/// The `listen`, `snapshot_load` and `backlog_drain` steps (D40), then the reloader runs in the
-/// background.
+/// The reloader of this instance's configuration snapshot.
+type PgReloader = Reloader<PgSnapshotSource, PgCatalogStore, SystemClock>;
+
+/// The authenticator of this instance (its callers, the HTTP entry points, arrive with P10).
+type PgAuthenticator = Authenticator<PgPrincipalRepo, RedisLimiter, SystemClock, UlidGen>;
+
+/// The `listen`, `snapshot_load` and `backlog_drain` steps (D40); the caller starts the reloader
+/// once its followers are subscribed.
 async fn load_config(
     cfg: &BootstrapConfig,
     pools: &PgPools,
     secrets: &Secrets,
     life: &mut Lifecycle,
-) -> Result<SnapshotHandle, StartupError> {
+) -> Result<(PgReloader, SnapshotHandle), StartupError> {
     let source = PgSnapshotSource::new(
         pools,
         secrets.listen_url.clone(),
@@ -586,9 +637,49 @@ async fn load_config(
         .await
         .map_err(|error| reload_failure(BACKLOG_DRAIN, error))?;
     life.completed(BACKLOG_DRAIN);
-    let stop = life.background_stop.clone();
-    life.background.spawn(reloader.run(stop));
-    Ok(snapshot)
+    Ok((reloader, snapshot))
+}
+
+/// The authenticator over `[auth]`; its failure counters live in Redis, with the per-instance
+/// fallback of E-T19-4 inside the authenticator.
+fn authenticator(
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    limiter: RedisLimiter,
+    snapshot: &SnapshotHandle,
+    master_key: Option<SecretValue>,
+) -> Result<PgAuthenticator, StartupError> {
+    Authenticator::new(
+        PgPrincipalRepo::new(pools),
+        limiter,
+        snapshot.clone(),
+        SystemClock,
+        UlidGen,
+        cfg.auth.auth_config(master_key, cfg.config_sync.deadline),
+    )
+    .map_err(fail(SCHEDULER, Exit::Config, "config_invalid"))
+}
+
+/// Applies the reloader's invalidations to the principal cache and the end-user cache. Started
+/// before the reloader runs (E-T19-7, E-T20-5): the end-user feed is subscribed here, so no
+/// change the reloader announces is missed.
+fn follow_invalidations(
+    auth: PgAuthenticator,
+    pools: &PgPools,
+    reloader: &PgReloader,
+    tasks: Tasks<'_>,
+) {
+    let Tasks { stop, set } = tasks;
+    let auth_stop = stop.clone();
+    set.spawn(async move { auth.run_invalidation(auth_stop).await });
+    let end_users = EndUserCache::new(
+        PgEndUserRepo::new(pools),
+        END_USER_CACHE_TTL,
+        END_USER_CACHE_CAPACITY,
+    );
+    let feed = reloader.end_user_invalidations();
+    let end_user_stop = stop.clone();
+    set.spawn(async move { end_users.follow(feed, end_user_stop).await });
 }
 
 /// Background tasks stopped together on shutdown.
@@ -618,6 +709,9 @@ fn scheduler(
     jobs.register(Box::new(HeartbeatCleanupJob {
         registry: registry.clone(),
         ttl: cfg.heartbeat.ttl,
+    }));
+    jobs.register(Box::new(IdempotencyCleanup {
+        repo: PgIdempotencyRepo::new(pools),
     }));
     jobs.register(Box::new(KekRewrapJob {
         store: PgKekStore::new(pools),

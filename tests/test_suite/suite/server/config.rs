@@ -7,7 +7,7 @@ use serial_test::serial;
 use super::{Fixture, STARTUP, is_step, set, str_field};
 
 /// Runs `check-config` on `text` written to `dist/test_suite/<case>/`; exit code and stderr.
-fn check_config(case: &str, text: &str) -> (Option<i32>, String) {
+pub(super) fn check_config(case: &str, text: &str) -> (Option<i32>, String) {
     let path = dist_dir(case).unwrap().join("litellm.toml");
     std::fs::write(&path, text).unwrap();
     let out = run(&["check-config", path.to_str().unwrap()], &[]).unwrap();
