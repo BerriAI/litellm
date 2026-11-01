@@ -13,7 +13,8 @@ CREATE UNIQUE INDEX organizations_name_live ON organizations (name) WHERE delete
 CREATE TABLE teams (
   id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations (id), name text NOT NULL, limit_policy jsonb,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
-  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
+  UNIQUE (id, org_id) -- 复合外键目标（PF10）：账本行的 team 必须属于其 org
 );
 CREATE UNIQUE INDEX teams_org_name_live ON teams (org_id, name) WHERE deleted_at IS NULL;
 CREATE TABLE config_revision (
@@ -109,4 +110,243 @@ CREATE TABLE seed_imports (
   seed_sha256 text PRIMARY KEY CHECK (seed_sha256 ~ '^[0-9a-f]{64}$'),
   instance_id uuid NOT NULL, imported_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- 计费账本（§8.7、§8.7.1、§9；P2 D3、D4、D21–D23）
+CREATE TABLE billing_operations (
+  id uuid PRIMARY KEY,
+  request_id uuid NOT NULL,
+  attempt_index integer NOT NULL CHECK (attempt_index BETWEEN 0 AND 65535),
+  part_index bigint NOT NULL CHECK (part_index BETWEEN 0 AND 4294967295),
+  slot integer NOT NULL CHECK (slot BETWEEN 0 AND 65535),
+  role text NOT NULL CHECK (role IN ('primary','attached','storage_accrual')),
+  attached_role text CHECK (attached_role IN ('guardrail_pre','guardrail_during','guardrail_post','guardrail_logging',
+    'router_classifier','router_embedding','cache_embedding','tool_filter_embedding','compaction','rag_embedding','rag_rerank','rag_vector_search')),
+  parent_operation_id uuid,                  -- 逻辑引用，不建外键：父子可能在不同批次归档（Task 12）
+  charge_policy text NOT NULL CHECK (charge_policy IN ('billable','metered_only')),
+  origin text NOT NULL CHECK (origin IN ('user','router_classifier','router_embedding','compaction','shadow_eval','judge',
+    'harness','rag_subcall','estimator','probe','system')),
+  settlement_contract text NOT NULL CHECK (settlement_contract IN ('metered','price_contract')),
+  state text NOT NULL CHECK (state IN ('reserved','dispatched','async_pending','uncertain','settled','cancelled')),
+  settlement_basis text CHECK (settlement_basis IN ('authoritative','proven_zero','contract_estimated','partial_evidence','unknown')),
+  resolved_by_resolution boolean NOT NULL DEFAULT false,
+  org_id uuid NOT NULL, team_id uuid NOT NULL, project_id uuid, key_id uuid, user_id uuid, end_user_id uuid,
+  tags text[] NOT NULL DEFAULT '{}',
+  resource_kind text NOT NULL, resource_id uuid NOT NULL, deployment_id uuid REFERENCES deployments (id), provider text,
+  catalog_version_id uuid NOT NULL REFERENCES catalog_versions (id),
+  overrides_revision bigint NOT NULL REFERENCES price_override_versions (revision),
+  upper_bound numeric NOT NULL CHECK (upper_bound >= 0), bound_units jsonb NOT NULL,
+  period_anchor timestamptz NOT NULL, event_id uuid NOT NULL UNIQUE, event_at timestamptz NOT NULL,
+  lease_owner uuid, lease_generation bigint NOT NULL DEFAULT 0 CHECK (lease_generation >= 0), lease_until timestamptz,
+  dispatched_at timestamptz, terminal_at timestamptz,
+  settled_amount numeric CHECK (settled_amount >= 0), evidence jsonb, response_saved boolean NOT NULL DEFAULT false,
+  async_job_id uuid, session_id text,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  UNIQUE (request_id, attempt_index, part_index, slot),
+  FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id),
+  CHECK ((role = 'attached') = (attached_role IS NOT NULL)),
+  CHECK (state <> 'settled' OR settlement_basis IS NOT NULL OR resolved_by_resolution),
+  CHECK (NOT resolved_by_resolution OR state = 'settled'),
+  CHECK ((state IN ('settled','cancelled')) = (terminal_at IS NOT NULL)),
+  CHECK (state <> 'dispatched' OR (lease_owner IS NOT NULL AND lease_until IS NOT NULL AND dispatched_at IS NOT NULL))
+);
+CREATE INDEX billing_operations_hanging ON billing_operations (state, dispatched_at);
+CREATE INDEX billing_operations_lease ON billing_operations (lease_until) WHERE state IN ('reserved','dispatched');
+CREATE INDEX billing_operations_open_event_at ON billing_operations (event_at) WHERE state NOT IN ('settled','cancelled');
+CREATE INDEX billing_operations_terminal ON billing_operations (terminal_at) WHERE state IN ('settled','cancelled');
+
+CREATE TABLE billing_operations_archive (
+  request_month date NOT NULL, operation_id uuid NOT NULL, request_id uuid NOT NULL,
+  attempt_index integer NOT NULL, part_index bigint NOT NULL, slot integer NOT NULL,
+  final_state text NOT NULL CHECK (final_state IN ('settled','cancelled')), terminal_at timestamptz NOT NULL,
+  archived_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (request_month, operation_id),
+  UNIQUE (request_month, request_id, attempt_index, part_index, slot)
+) PARTITION BY RANGE (request_month);
+CREATE TABLE billing_operations_archive_default PARTITION OF billing_operations_archive DEFAULT;
+-- 按 operation_id 的墓碑索引（不分区，R9）：结算/证据提交在主表未命中时以主键查它；与归档同事务写入
+CREATE TABLE billing_operation_tombstones (
+  operation_id uuid PRIMARY KEY, request_month date NOT NULL,
+  final_state text NOT NULL CHECK (final_state IN ('settled','cancelled')), settled_amount numeric CHECK (settled_amount >= 0)
+);
+
+CREATE TABLE billing_resolutions (
+  id uuid PRIMARY KEY, operation_id uuid NOT NULL,   -- 不建外键：operation 归档后核对记录永久保留（§8.7.1）
+  decision text NOT NULL CHECK (decision IN ('settled','not_executed')),
+  verified_amount numeric CHECK (verified_amount >= 0), evidence jsonb NOT NULL, actor_user_id uuid NOT NULL,
+  amount_before numeric NOT NULL, amount_after numeric NOT NULL, created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  CHECK ((decision = 'settled') = (verified_amount IS NOT NULL))
+);
+
+CREATE TABLE budget_accounts (
+  id uuid PRIMARY KEY,                       -- domain::limits::account_id（D4）
+  scope_kind text NOT NULL CHECK (scope_kind IN ('key','project','team','membership','org','end_user','tag','model_group',
+    'agent_session','mcp_server','shadow_eval_job')),
+  scope_id text NOT NULL, resource_kind text, resource_id uuid,
+  period_type text NOT NULL CHECK (period_type IN ('day','week','month','total')), period_start date NOT NULL,
+  hard_limit numeric CHECK (hard_limit >= 0), soft_limit numeric CHECK (soft_limit >= 0), policy_version bigint NOT NULL,
+  settled numeric NOT NULL DEFAULT 0 CHECK (settled >= 0), reserved numeric NOT NULL DEFAULT 0 CHECK (reserved >= 0),
+  adjustments numeric NOT NULL DEFAULT 0 CHECK (adjustments >= 0),
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(), updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  CHECK ((resource_kind IS NULL) = (resource_id IS NULL)),
+  UNIQUE NULLS NOT DISTINCT (scope_kind, scope_id, resource_kind, resource_id, period_type, period_start)
+);
+CREATE TABLE budget_reservations (
+  operation_id uuid NOT NULL REFERENCES billing_operations (id), account_id uuid NOT NULL REFERENCES budget_accounts (id),
+  amount numeric NOT NULL CHECK (amount >= 0),
+  state text NOT NULL DEFAULT 'held' CHECK (state IN ('held','settled','released')),
+  settled_amount numeric CHECK (settled_amount >= 0),
+  PRIMARY KEY (operation_id, account_id),
+  CHECK ((state = 'settled') = (settled_amount IS NOT NULL))
+);
+CREATE INDEX budget_reservations_account ON budget_reservations (account_id) WHERE state = 'held';
+CREATE TABLE budget_adjustments (
+  id uuid PRIMARY KEY, account_id uuid NOT NULL REFERENCES budget_accounts (id), amount numeric NOT NULL CHECK (amount > 0),
+  reason text NOT NULL CHECK (length(reason) BETWEEN 1 AND 1000), actor_user_id uuid NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE billing_backlog (
+  org_id uuid NOT NULL, deployment_id uuid NOT NULL, uncertain_count bigint NOT NULL DEFAULT 0 CHECK (uncertain_count >= 0),
+  PRIMARY KEY (org_id, deployment_id)
+);
+-- 超出目录/契约上界的上游用量（§8.2，R8）：暂停该 deployment 的硬预算准入，直至管理员清除（P2 用例层，HTTP 在 P10）
+CREATE TABLE deployment_contract_pauses (
+  deployment_id uuid PRIMARY KEY REFERENCES deployments (id), operation_id uuid NOT NULL, meters jsonb NOT NULL,
+  paused_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE TABLE spend_events (
+  event_at timestamptz NOT NULL, event_id uuid NOT NULL, operation_id uuid NOT NULL,
+  request_id uuid NOT NULL, attempt_index integer NOT NULL, part_index bigint NOT NULL, slot integer NOT NULL,
+  role text NOT NULL, attached_role text, origin text NOT NULL, parent_operation_id uuid, parent_request_id uuid,
+  org_id uuid NOT NULL, team_id uuid NOT NULL, project_id uuid, key_id uuid, user_id uuid, end_user_id uuid,
+  tags text[] NOT NULL DEFAULT '{}',
+  resource_kind text NOT NULL, resource_id uuid NOT NULL, deployment_id uuid, provider text,
+  charge_policy text NOT NULL, settlement_basis text, status text NOT NULL CHECK (status IN ('settled','resolved')),
+  catalog_version_id uuid NOT NULL, overrides_revision bigint NOT NULL,
+  cost numeric NOT NULL CHECK (cost >= 0), price_missing boolean NOT NULL,
+  detail jsonb NOT NULL, cost_breakdown jsonb NOT NULL, evidence jsonb,
+  credential_source text, controls_used jsonb NOT NULL DEFAULT '[]',
+  PRIMARY KEY (event_at, event_id)
+) PARTITION BY RANGE (event_at);
+CREATE TABLE spend_events_default PARTITION OF spend_events DEFAULT;
+CREATE INDEX spend_events_request ON spend_events (request_id);
+CREATE INDEX spend_events_tags ON spend_events USING gin (tags);
+
+CREATE TABLE spend_rollups (
+  scope_type text NOT NULL CHECK (scope_type IN ('key','team','org','project','membership','end_user','tag')),
+  scope_id text NOT NULL, period_type text NOT NULL CHECK (period_type IN ('day','month')), period_start date NOT NULL,
+  resource_kind text NOT NULL, resource_id uuid NOT NULL, provider text NOT NULL,
+  cost numeric NOT NULL DEFAULT 0, metered_only_cost numeric NOT NULL DEFAULT 0,
+  input_tokens bigint NOT NULL DEFAULT 0, output_tokens bigint NOT NULL DEFAULT 0,
+  cache_read_tokens bigint NOT NULL DEFAULT 0, cache_write_tokens bigint NOT NULL DEFAULT 0, requests bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (scope_type, scope_id, period_type, period_start, resource_kind, resource_id, provider)
+);
+
+CREATE TABLE event_outbox (
+  created_seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, event_id uuid NOT NULL UNIQUE,
+  kind text NOT NULL CHECK (kind IN ('usage','usage_failed','budget_alert','key_lifecycle','admin_audit','uncertain_backlog',
+    'failed_tracking_spend','contract_overage','end_user_capacity','ops')),   -- 与 D21 的清单逐项一致（R10）
+  org_id uuid, team_id uuid, metadata jsonb NOT NULL, payload_ref uuid, dedup_key text,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE UNIQUE INDEX event_outbox_dedup ON event_outbox (dedup_key) WHERE dedup_key IS NOT NULL;
+
+CREATE TABLE idempotency_keys (
+  principal_id text NOT NULL, key text NOT NULL CHECK (length(key) BETWEEN 1 AND 255),
+  request_sha256 text NOT NULL CHECK (request_sha256 ~ '^[0-9a-f]{64}$'), completed boolean NOT NULL DEFAULT false,
+  resource_id text, response jsonb, created_at timestamptz NOT NULL DEFAULT clock_timestamp(), expires_at timestamptz NOT NULL,
+  PRIMARY KEY (principal_id, key)
+);
+CREATE INDEX idempotency_keys_expiry ON idempotency_keys (expires_at);
+
+-- 分区函数（P1 D22、P2 D23）：分区名与边界是计算值，只在此处以 format() 生成 DDL。
+-- 范围以 UTC 计：函数级 SET TimeZone 只在函数执行期间生效，返回时恢复调用方的设置。
+-- 分区名 <parent>_pYYYYMM（month）/ <parent>_pYYYYMMDD（day）；分区键为 date 时边界取 date，为 timestamptz 时取 timestamptz。
+CREATE FUNCTION litellm_ensure_partitions(parent regclass, granularity text, ahead integer) RETURNS integer
+LANGUAGE plpgsql SET TimeZone = 'UTC' AS $$
+DECLARE
+  key_type regtype;
+  parent_schema name;
+  parent_name name;
+  step interval;
+  start_at timestamptz;
+  lo timestamptz;
+  hi timestamptz;
+  part_name text;
+  created integer := 0;
+BEGIN
+  IF granularity IS NULL OR granularity NOT IN ('month', 'day') THEN
+    RAISE EXCEPTION 'unknown partition granularity %', granularity;
+  END IF;
+  IF ahead IS NULL OR ahead < 0 THEN
+    RAISE EXCEPTION 'partitions ahead must be non-negative, got %', ahead;
+  END IF;
+  SELECT a.atttypid::regtype INTO key_type
+    FROM pg_partitioned_table pt
+    JOIN pg_attribute a ON a.attrelid = pt.partrelid AND a.attnum = pt.partattrs[0]
+   WHERE pt.partrelid = parent AND pt.partstrat = 'r' AND pt.partnatts = 1;
+  IF key_type IS NULL OR key_type NOT IN ('date'::regtype, 'timestamptz'::regtype) THEN
+    RAISE EXCEPTION '% is not range-partitioned on one date or timestamptz column', parent;
+  END IF;
+  SELECT ns.nspname, c.relname INTO parent_schema, parent_name
+    FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace
+   WHERE c.oid = parent;
+  step := ('1 ' || granularity)::interval;
+  start_at := date_trunc(granularity, now());
+  FOR step_no IN 0..ahead LOOP
+    lo := start_at + step_no * step;
+    hi := lo + step;
+    part_name := parent_name || '_p' || to_char(lo, CASE granularity WHEN 'month' THEN 'YYYYMM' ELSE 'YYYYMMDD' END);
+    CONTINUE WHEN EXISTS (
+      SELECT 1 FROM pg_inherits inh JOIN pg_class c ON c.oid = inh.inhrelid
+       WHERE inh.inhparent = parent AND c.relname = part_name);
+    IF key_type = 'date'::regtype THEN
+      EXECUTE format('CREATE TABLE %I.%I PARTITION OF %s FOR VALUES FROM (%L) TO (%L)',
+                     parent_schema, part_name, parent, lo::date, hi::date);
+    ELSE
+      EXECUTE format('CREATE TABLE %I.%I PARTITION OF %s FOR VALUES FROM (%L) TO (%L)',
+                     parent_schema, part_name, parent, lo, hi);
+    END IF;
+    created := created + 1;
+  END LOOP;
+  RETURN created;
+END
+$$;
+-- 只处理名称匹配 <parent>_pYYYYMM / <parent>_pYYYYMMDD 且上界 ≤ cutoff 的分区（DETACH + DROP）；从不触及 DEFAULT 分区
+CREATE FUNCTION litellm_drop_partitions_before(parent regclass, cutoff timestamptz) RETURNS integer
+LANGUAGE plpgsql SET TimeZone = 'UTC' AS $$
+DECLARE
+  prefix text;
+  part record;
+  upper_bound timestamptz;
+  dropped integer := 0;
+BEGIN
+  IF cutoff IS NULL THEN
+    RAISE EXCEPTION 'cutoff must not be null';
+  END IF;
+  SELECT c.relname || '_p' INTO prefix FROM pg_class c WHERE c.oid = parent;
+  FOR part IN
+    SELECT ns.nspname AS schema_name, c.relname AS table_name, pg_get_expr(c.relpartbound, c.oid) AS bound
+      FROM pg_inherits inh
+      JOIN pg_class c ON c.oid = inh.inhrelid
+      JOIN pg_namespace ns ON ns.oid = c.relnamespace
+     WHERE inh.inhparent = parent
+       AND left(c.relname, length(prefix)) = prefix
+       AND substr(c.relname, length(prefix) + 1) ~ '^([0-9]{6}|[0-9]{8})$'
+     ORDER BY c.relname
+  LOOP
+    CONTINUE WHEN part.bound = 'DEFAULT';
+    upper_bound := substring(part.bound FROM 'TO \(''([^'']+)''\)$')::timestamptz;
+    IF upper_bound IS NULL THEN
+      RAISE EXCEPTION 'partition % has no readable upper bound: %', part.table_name, part.bound;
+    END IF;
+    CONTINUE WHEN upper_bound > cutoff;
+    EXECUTE format('ALTER TABLE %s DETACH PARTITION %I.%I', parent, part.schema_name, part.table_name);
+    EXECUTE format('DROP TABLE %I.%I', part.schema_name, part.table_name);
+    dropped := dropped + 1;
+  END LOOP;
+  RETURN dropped;
+END
+$$;
+
 INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');
