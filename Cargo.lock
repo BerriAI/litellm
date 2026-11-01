@@ -2416,6 +2416,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "clap",
  "futures-util",
  "hex",
  "http",
