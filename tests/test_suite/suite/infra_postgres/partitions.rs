@@ -6,6 +6,7 @@ use litellm_test_suite::pg::TestDb;
 use sqlx::PgPool;
 
 use super::bounded;
+use crate::support::wait_for_lock_waiters;
 
 /// First day of the current UTC month.
 fn current_month() -> Date {
@@ -67,6 +68,36 @@ async fn ensure_creates_months_ahead_idempotently() {
         expected.sort();
         assert_eq!(partitions(&pool, t).await, expected);
         assert_eq!(default_rows(&mut conn, t).await.unwrap(), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn concurrent_ensure_calls_serialize() {
+    bounded(async {
+        let db = TestDb::fresh("partitions_concurrent_ensure").unwrap();
+        let pool = db.pool().await.unwrap();
+        let observer = db.pool().await.unwrap();
+        let t = PartitionedTable::SpendEvents;
+
+        // The first caller holds the parent's advisory lock until it commits.
+        let mut first = pool.begin().await.unwrap();
+        let created_first = ensure(&mut first, t, 3).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let second = tokio::spawn(async move { ensure(&mut conn, t, 3).await });
+        wait_for_lock_waiters(&observer, 1).await;
+        first.commit().await.unwrap();
+        let created_second = second.await.unwrap().unwrap();
+
+        assert_eq!(created_first + created_second, 4);
+        assert_eq!(created_second, 0);
+        let month = current_month();
+        let mut expected: Vec<String> = (0..4)
+            .map(|i| month_partition(t, month + i.months()))
+            .collect();
+        expected.push("spend_events_default".to_owned());
+        expected.sort();
+        assert_eq!(partitions(&pool, t).await, expected);
     })
     .await;
 }
