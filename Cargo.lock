@@ -1077,6 +1077,7 @@ dependencies = [
  "litellm-ports",
  "litellm-util",
  "serde",
+ "serde_json",
  "sha2",
  "sqlx",
  "thiserror",
