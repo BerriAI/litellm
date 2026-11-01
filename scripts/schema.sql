@@ -6,17 +6,76 @@ CREATE TABLE schema_meta (
 );
 CREATE TABLE organizations (
   id uuid PRIMARY KEY, name text NOT NULL, limit_policy jsonb,
+  allowed_models text[] NOT NULL DEFAULT '{}', is_system boolean NOT NULL DEFAULT false,
+  end_user_auto_create boolean NOT NULL DEFAULT true, end_user_cap integer NOT NULL DEFAULT 100000 CHECK (end_user_cap >= 0),
+  end_user_default_policy jsonb,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
 );
 CREATE UNIQUE INDEX organizations_name_live ON organizations (name) WHERE deleted_at IS NULL;
 CREATE TABLE teams (
   id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations (id), name text NOT NULL, limit_policy jsonb,
+  allowed_models text[] NOT NULL DEFAULT '{}', model_aliases jsonb NOT NULL DEFAULT '{}', blocked boolean NOT NULL DEFAULT false,
+  allowed_tags text[] NOT NULL DEFAULT '{}', default_tags text[] NOT NULL DEFAULT '{}',
+  end_user_sources text[] NOT NULL DEFAULT '{header,body_user}', priority_class text, is_system boolean NOT NULL DEFAULT false,
+  ptu_share numeric CHECK (ptu_share > 0 AND ptu_share <= 1),
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
   UNIQUE (id, org_id) -- 复合外键目标（PF10）：账本行的 team 必须属于其 org
 );
 CREATE UNIQUE INDEX teams_org_name_live ON teams (org_id, name) WHERE deleted_at IS NULL;
+
+-- 租户与身份（§6.1、§9；P2 Task 13）
+CREATE TABLE users (
+  id uuid PRIMARY KEY, email text NOT NULL, idp_subject text,
+  status text NOT NULL DEFAULT 'active' CHECK (status IN ('active','disabled','scim_deactivated')),
+  platform_role text CHECK (platform_role IN ('platform_admin','platform_viewer','billing_admin')),
+  home_org_id uuid REFERENCES organizations (id), session_epoch bigint NOT NULL DEFAULT 0,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+);
+CREATE UNIQUE INDEX users_email_live ON users (lower(email)) WHERE deleted_at IS NULL;
+CREATE TABLE projects (
+  id uuid PRIMARY KEY, org_id uuid NOT NULL, team_id uuid NOT NULL, name text NOT NULL, limit_policy jsonb,
+  allowed_models text[] NOT NULL DEFAULT '{}', priority_class text,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
+  FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id), UNIQUE (id, team_id)
+);
+CREATE TABLE memberships (
+  id uuid PRIMARY KEY, user_id uuid NOT NULL REFERENCES users (id), org_id uuid NOT NULL REFERENCES organizations (id),
+  team_id uuid, role text NOT NULL CHECK (role IN ('org_admin','team_admin','project_admin','member','viewer')),
+  project_id uuid, limit_policy jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id),
+  FOREIGN KEY (project_id, team_id) REFERENCES projects (id, team_id),
+  CHECK ((role = 'org_admin') = (team_id IS NULL)), CHECK ((role = 'project_admin') = (project_id IS NOT NULL)),
+  UNIQUE NULLS NOT DISTINCT (user_id, org_id, team_id, project_id)
+);
+CREATE TABLE service_accounts (
+  id uuid PRIMARY KEY, org_id uuid NOT NULL, team_id uuid NOT NULL, name text NOT NULL,
+  role text NOT NULL CHECK (role IN ('team_admin','project_admin','member','viewer')),
+  status text NOT NULL DEFAULT 'active' CHECK (status IN ('active','disabled')), created_by_user_id uuid NOT NULL REFERENCES users (id),
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
+  FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id)
+);
+CREATE TABLE tags (
+  id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations (id), name text NOT NULL, limit_policy jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+);
+CREATE UNIQUE INDEX tags_org_name_live ON tags (org_id, name) WHERE deleted_at IS NULL;
+CREATE TABLE end_users (
+  id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations (id), external_id text NOT NULL CHECK (length(external_id) BETWEEN 1 AND 512),
+  limit_policy jsonb, blocked boolean NOT NULL DEFAULT false, created_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  UNIQUE (org_id, external_id)
+);
+-- EndUser 名额计数（D15）：行由 organizations 插入触发器创建
+CREATE TABLE org_end_user_quota (org_id uuid PRIMARY KEY REFERENCES organizations (id), used integer NOT NULL DEFAULT 0 CHECK (used >= 0));
+
 CREATE TABLE config_revision (
   org_id uuid REFERENCES organizations (id),
   revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
@@ -24,10 +83,11 @@ CREATE TABLE config_revision (
 );
 CREATE UNIQUE INDEX config_revision_scope ON config_revision (org_id) NULLS NOT DISTINCT;
 INSERT INTO config_revision (org_id) VALUES (NULL);
--- 每个组织在插入时自动获得 revision 行（PF12；P2 建组织无需另写）
+-- 每个组织在插入时自动获得 revision 行（PF12）与 EndUser 名额行（D15）；P2 建组织无需另写
 CREATE FUNCTION litellm_org_revision_row() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   INSERT INTO config_revision (org_id) VALUES (NEW.id) ON CONFLICT DO NOTHING;
+  INSERT INTO org_end_user_quota (org_id) VALUES (NEW.id) ON CONFLICT DO NOTHING;
   RETURN NEW;
 END
 $$;
@@ -37,12 +97,30 @@ CREATE TABLE api_keys (
   id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations (id), team_id uuid NOT NULL REFERENCES teams (id),
   state text NOT NULL CHECK (state IN ('pending_claim','active','rotating','blocked','expired','revoked')),
   block_reasons text[] NOT NULL DEFAULT '{}' CHECK (block_reasons <@ ARRAY['admin','owner_disabled']::text[]),
+  -- 签发、归属与轮换列（P1 D35，P2 D18、D27）
+  owner_user_id uuid REFERENCES users (id), owner_service_account_id uuid REFERENCES service_accounts (id), project_id uuid,
+  name text, key_hash bytea UNIQUE CHECK (octet_length(key_hash) = 32), key_prefix text CHECK (key_prefix ~ '^[0-9A-Za-z]{8}$'), issued_at timestamptz,
+  scopes text[] NOT NULL DEFAULT '{inference}', allowed_models text[] NOT NULL DEFAULT '{}', allowed_tags text[] NOT NULL DEFAULT '{}',
+  default_tags text[] NOT NULL DEFAULT '{}', end_user_sources text[], limit_policy jsonb, priority_class text, bound_role text,
+  kind text NOT NULL DEFAULT 'standard' CHECK (kind IN ('standard','sandbox_session','oauth_session')),
+  origin text NOT NULL DEFAULT 'manual' CHECK (origin IN ('manual','cli_login','jwt_mapping')),
+  expires_at timestamptz, predecessor_key_id uuid REFERENCES api_keys (id), claim_expires_at timestamptz, grace_until timestamptz,
+  rotation_interval_s bigint CHECK (rotation_interval_s > 0), next_rotation_at timestamptz, deleted_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
-  CHECK ((state = 'blocked') = (cardinality(block_reasons) > 0))
+  CHECK ((state = 'blocked') = (cardinality(block_reasons) > 0)),
+  FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id),
+  CHECK (num_nonnulls(owner_user_id, owner_service_account_id) = 1),
+  CHECK ((issued_at IS NULL) = (key_hash IS NULL) AND (key_hash IS NULL) = (key_prefix IS NULL)),
+  CHECK (issued_at IS NOT NULL OR state IN ('pending_claim','expired','revoked')),
+  CHECK (state <> 'pending_claim' OR (predecessor_key_id IS NOT NULL AND claim_expires_at IS NOT NULL AND issued_at IS NULL)),
+  CHECK (state <> 'rotating' OR grace_until IS NOT NULL),
+  CHECK ((owner_service_account_id IS NULL) = (bound_role IS NULL))
 );
+CREATE UNIQUE INDEX api_keys_one_pending_per_predecessor ON api_keys (predecessor_key_id) WHERE state = 'pending_claim';
+CREATE INDEX api_keys_team ON api_keys (team_id) WHERE deleted_at IS NULL;
 CREATE TABLE credentials (
-  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), owner_user_id uuid, name text NOT NULL,
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), owner_user_id uuid REFERENCES users (id), name text NOT NULL,
   credential_kind text NOT NULL CHECK (credential_kind IN ('api_key','aws','gcp_service_account','azure_client_secret',
     'azure_api_key','oauth_device','oauth_client_credentials','ibm_iam','oci_api_key','gdch_service_account',
     'workload_identity','integration_secret','tls_client','databricks_oauth')),
@@ -57,17 +135,36 @@ CREATE UNIQUE INDEX credentials_owner_name ON credentials (owner_org, name) NULL
 CREATE INDEX credentials_kek ON credentials (kek_id);
 CREATE TABLE model_groups (
   id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL,
+  aliases text[] NOT NULL DEFAULT '{}', admission jsonb NOT NULL DEFAULT '{}',   -- D14：domain GroupAdmission
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
-  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1)
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
 );
-CREATE UNIQUE INDEX model_groups_owner_name ON model_groups (owner_org, name) NULLS NOT DISTINCT;
+-- 软删除（R4）：名称只在未删除的行中唯一
+CREATE UNIQUE INDEX model_groups_owner_name ON model_groups (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
 CREATE TABLE deployments (
   id uuid PRIMARY KEY, model_group_id uuid NOT NULL REFERENCES model_groups (id), owner_org uuid REFERENCES organizations (id),
   provider text NOT NULL, endpoint jsonb NOT NULL, credential_id uuid REFERENCES credentials (id),
   admin_state text NOT NULL DEFAULT 'enabled' CHECK (admin_state IN ('enabled','disabled')),
+  rpm bigint CHECK (rpm > 0), tpm bigint CHECK (tpm > 0), ptu_count integer CHECK (ptu_count > 0),
+  cost_per_ptu_per_hour numeric CHECK (cost_per_ptu_per_hour >= 0),
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
-  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1)
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
 );
+-- 授权（D19）：P2 只有 model_group 资源列；后续阶段随资源表扩展资源列与 CHECK
+CREATE TABLE grants (
+  id uuid PRIMARY KEY, model_group_id uuid REFERENCES model_groups (id),
+  org_id uuid REFERENCES organizations (id), team_id uuid REFERENCES teams (id), project_id uuid REFERENCES projects (id),
+  created_by_user_id uuid NOT NULL REFERENCES users (id), created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (num_nonnulls(model_group_id) = 1), CHECK (num_nonnulls(org_id, team_id, project_id) = 1),
+  UNIQUE NULLS NOT DISTINCT (model_group_id, org_id, team_id, project_id)
+);
+CREATE TABLE audit_log (
+  id uuid PRIMARY KEY, at timestamptz NOT NULL DEFAULT clock_timestamp(), actor_kind text NOT NULL CHECK (actor_kind IN ('user','key','master_key','system')),
+  actor_id text NOT NULL, action text NOT NULL, target_kind text NOT NULL, target_id text NOT NULL, org_id uuid, details jsonb NOT NULL DEFAULT '{}'
+);
+CREATE INDEX audit_log_org_at ON audit_log (org_id, at);
+-- bootstrap 状态（D29）：行不存在 = uninitialized
+CREATE TABLE bootstrap_state (id smallint PRIMARY KEY CHECK (id = 1), initialized_at timestamptz NOT NULL DEFAULT now(), initialized_by_user_id uuid NOT NULL REFERENCES users (id));
 CREATE TABLE team_deks (
   team_id uuid PRIMARY KEY REFERENCES teams (id), wrapped_dek bytea NOT NULL, kek_id text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(), version bigint NOT NULL DEFAULT 1 CHECK (version >= 1)
