@@ -11,11 +11,13 @@ use litellm_domain::ids::InstanceId;
 use litellm_ports::config::RevisionVector;
 use litellm_ports::jobs::LeaderLease;
 use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Role};
-use litellm_ports::secrets::KekId;
+use litellm_ports::secrets::{KekId, check_loaded};
 use sqlx::PgPool;
 
+use crate::credentials::share_active_kek;
 use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::jobs::fence;
+use crate::kek::kek_ids_in_use;
 use crate::pools::PgPools;
 
 /// Heartbeat reads and writes on the jobs pool.
@@ -51,6 +53,15 @@ fn revisions_column(revisions: &RevisionVector) -> Result<serde_json::Value, Reg
 
 impl InstanceRegistry for PgInstanceRegistry {
     async fn register(&self, hb: &InstanceHeartbeat) -> Result<(), RegistryError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        // Lock first, then read the KEKs in use in a later statement (a fresh snapshot after any
+        // transition this lock waited for), then write (D42 lock-then-check).
+        let active = share_active_kek(&mut tx)
+            .await
+            .map_err(db)?
+            .ok_or_else(|| db("kek_state is not initialized"))?;
+        let in_use = kek_ids_in_use(&mut tx).await.map_err(db)?;
+        check_loaded(&active, &hb.kek_ids, &in_use).map_err(RegistryError::KekNotLoaded)?;
         sqlx::query!(
             "INSERT INTO instance_heartbeats (instance_id, role, binary_version, schema_sha256, \
              kek_ids, applied_revisions, ready, started_at, last_seen_at) \
@@ -70,9 +81,10 @@ impl InstanceRegistry for PgInstanceRegistry {
             hb.ready,
             ts_to_micros(hb.started_at)
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db)?;
+        tx.commit().await.map_err(db)?;
         Ok(())
     }
 

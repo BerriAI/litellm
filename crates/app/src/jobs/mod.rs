@@ -2,11 +2,15 @@
 
 mod scheduler;
 
+use std::fmt;
 use std::future::Future;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use litellm_ports::catalog::CatalogStoreError;
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
+use litellm_ports::ops::RegistryError;
+use litellm_ports::secrets::{DekRepoError, KekStoreError};
 
 pub use scheduler::JobScheduler;
 
@@ -58,5 +62,66 @@ impl<T: Job> DynJob for T {
 
     fn run_once<'a>(&'a self, lease: &'a LeaderLease) -> BoxFuture<'a, Result<(), JobError>> {
         Box::pin(Job::run_once(self, lease))
+    }
+}
+
+/// Why one run of a led job failed: its lease was fenced (a deposed leader gives the lease up;
+/// not a job failure) or the work failed.
+pub(crate) enum RunFailure {
+    Fenced(JobError),
+    Failed(String),
+}
+
+impl RunFailure {
+    pub(crate) fn failed(reason: impl fmt::Display) -> RunFailure {
+        RunFailure::Failed(reason.to_string())
+    }
+
+    /// The run's result for the scheduler: a fenced run passes its error through; a failure is
+    /// logged at ERROR as `event` and returned as `JobError::Job("<event>: <reason>")`.
+    pub(crate) fn into_job_error(self, event: &'static str) -> JobError {
+        match self {
+            RunFailure::Fenced(fenced) => fenced,
+            RunFailure::Failed(reason) => {
+                tracing::error!(event, %reason);
+                JobError::Job(format!("{event}: {reason}"))
+            }
+        }
+    }
+}
+
+impl From<CatalogStoreError> for RunFailure {
+    fn from(error: CatalogStoreError) -> Self {
+        match error {
+            CatalogStoreError::Fenced(fenced @ JobError::Fenced { .. }) => Self::Fenced(fenced),
+            other => Self::failed(other),
+        }
+    }
+}
+
+impl From<KekStoreError> for RunFailure {
+    fn from(error: KekStoreError) -> Self {
+        match error {
+            KekStoreError::Fenced(fenced @ JobError::Fenced { .. }) => Self::Fenced(fenced),
+            other => Self::failed(other),
+        }
+    }
+}
+
+impl From<DekRepoError> for RunFailure {
+    fn from(error: DekRepoError) -> Self {
+        match error {
+            DekRepoError::Fenced(fenced @ JobError::Fenced { .. }) => Self::Fenced(fenced),
+            other => Self::failed(other),
+        }
+    }
+}
+
+impl From<RegistryError> for RunFailure {
+    fn from(error: RegistryError) -> Self {
+        match error {
+            RegistryError::Fenced(fenced @ JobError::Fenced { .. }) => Self::Fenced(fenced),
+            other => Self::failed(other),
+        }
     }
 }

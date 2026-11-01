@@ -98,6 +98,29 @@ pub async fn backdate_heartbeat(
     assert_eq!(updated, 1);
 }
 
+/// Waits (up to 10 s) until at least `count` sessions of the database behind `pool` wait on a
+/// lock: proof that a concurrent transaction is blocked, without a fixed sleep.
+pub async fn wait_for_lock_waiters(pool: &sqlx::PgPool, count: i64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let waiting = sqlx::query_scalar!(
+            "SELECT count(*) AS \"n!\" FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'"
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting >= count {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "only {waiting} of {count} sessions waited on a lock within 10s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// A `tracing` writer that keeps what a test logs, for assertions on log lines.
 #[derive(Clone, Default)]
 pub struct LogBuf(Arc<Mutex<Vec<u8>>>);

@@ -6,7 +6,7 @@ use litellm_ports::config::ConfigScope;
 use litellm_ports::credentials::{
     CredentialOwner, CredentialRepo, CredentialRepoError, NewCredential,
 };
-use litellm_ports::secrets::SealedRecord;
+use litellm_ports::secrets::{KekId, SealedRecord};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -53,18 +53,25 @@ fn owner_org_uuid(scope: &ConfigScope) -> Option<Uuid> {
     }
 }
 
-/// Holds `kek_state` `FOR SHARE` until the transaction ends and rejects a record not sealed
-/// under the active KEK (D42). A KEK transition waits for this transaction; a writer that
-/// starts after one sees the new active KEK.
+/// The active KEK, read with `kek_state` held `FOR SHARE` until the transaction ends (D42): a
+/// KEK transition (which locks the row `FOR UPDATE`) waits for this transaction, and one that
+/// starts after a transition sees its result. `None` before initialization.
+pub(crate) async fn share_active_kek(
+    conn: &mut PgConnection,
+) -> Result<Option<KekId>, sqlx::Error> {
+    let active = sqlx::query_scalar!("SELECT active_kek_id FROM kek_state WHERE id = 1 FOR SHARE")
+        .fetch_optional(conn)
+        .await?;
+    Ok(active.map(KekId))
+}
+
+/// Rejects a record not sealed under the active KEK ([`share_active_kek`], D42).
 pub(crate) async fn require_active_kek(
     conn: &mut PgConnection,
     sealed: &SealedRecord,
 ) -> Result<(), CredentialRepoError> {
-    let active = sqlx::query_scalar!("SELECT active_kek_id FROM kek_state WHERE id = 1 FOR SHARE")
-        .fetch_optional(conn)
-        .await
-        .map_err(db)?;
-    if active.as_deref() == Some(sealed.kek_id.0.as_str()) {
+    let active = share_active_kek(conn).await.map_err(db)?;
+    if active.as_ref() == Some(&sealed.kek_id) {
         Ok(())
     } else {
         Err(CredentialRepoError::StaleKek)

@@ -62,6 +62,40 @@ pub struct KekState {
     pub phase: RewrapPhase,
 }
 
+/// Whether an instance holding `loaded` may serve: it must hold the `active` KEK and every KEK
+/// that still wraps a stored data key (`in_use`). Instance registration enforces it (D16).
+pub fn check_loaded(
+    active: &KekId,
+    loaded: &BTreeSet<KekId>,
+    in_use: &BTreeSet<KekId>,
+) -> Result<(), KekReadinessError> {
+    if !loaded.contains(active) {
+        return Err(KekReadinessError::ActiveNotLoaded(active.clone()));
+    }
+    let missing: BTreeSet<KekId> = in_use.difference(loaded).cloned().collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(KekReadinessError::InUseNotLoaded(missing))
+    }
+}
+
+/// Why an instance must not serve with its loaded KEKs.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum KekReadinessError {
+    #[error("active kek `{}` is not loaded", .0.0)]
+    ActiveNotLoaded(KekId),
+    #[error("keks in use are not loaded: {}", kek_list(.0))]
+    InUseNotLoaded(BTreeSet<KekId>),
+}
+
+fn kek_list(ids: &BTreeSet<KekId>) -> String {
+    ids.iter()
+        .map(|id| id.0.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Why a `secret://` reference could not be resolved.
 ///
 /// Neither `Display` nor `Debug` shows the payload of `Malformed`, `Integrity` or `Transport`:
@@ -307,7 +341,4 @@ pub trait WrappedDekRepo: Send + Sync {
         new_kek: &KekId,
         new_wrapped: &[u8],
     ) -> impl Future<Output = Result<bool, DekRepoError>> + Send;
-
-    /// Every KEK that wraps at least one stored data key.
-    fn kek_ids_in_use(&self) -> impl Future<Output = Result<BTreeSet<KekId>, DekRepoError>> + Send;
 }
