@@ -12,8 +12,9 @@
 //! account lock hold times, sampled lock waits split into account rows and `spend_rollups`
 //! rows, `Θ_max = 1/(H_adm + H_set)` from the calibration, and the ladder's `Θ_hot`.
 //!
-//! The environment label is `conforming` only for a non-smoke run whose calibration lies inside
-//! the adr_007 §3 envelope; the adr_007 §2 topology itself is the operator's attestation.
+//! The environment label is `conforming` only for a non-smoke run given an operator
+//! `--environment-attestation` of the adr_007 §2 topology (every field present) whose calibration
+//! lies inside the adr_007 §3 envelope; without an attestation a run is always `non_conforming`.
 //! `--smoke` (5 s at 20 req/s, no warm-up, one run) is always `non_conforming`.
 
 use std::collections::BTreeMap;
@@ -143,6 +144,8 @@ enum BenchError {
     Io(#[from] std::io::Error),
     #[error("calibration file: {0}")]
     Calibration(#[from] toml::de::Error),
+    #[error("environment attestation file: {0}")]
+    Attestation(toml::de::Error),
     #[error("report: {0}")]
     Report(#[from] toml::ser::Error),
     #[error("postgres: {0}")]
@@ -218,6 +221,10 @@ struct Cli {
     /// Output directory (created): `report.toml` and the raw samples.
     #[arg(long)]
     out: PathBuf,
+    /// TOML file stating the adr_007 §2 topology facts (every field required). Without it the
+    /// run is `non_conforming`.
+    #[arg(long)]
+    environment_attestation: Option<PathBuf>,
     /// 5 s at 20 req/s, no warm-up, one run; always `non_conforming`.
     #[arg(long)]
     smoke: bool,
@@ -284,6 +291,104 @@ impl Calibration {
     /// `Θ_max = 1 / (H_adm + H_set)` in requests per second.
     fn theta_max_rps(&self) -> f64 {
         1000.0 / (self.h_adm_ms() + self.h_set_ms())
+    }
+}
+
+/// One host role of the adr_007 §2 topology.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Host {
+    count: u32,
+    vcpu: u32,
+    memory_gib: u32,
+    instance_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkFacts {
+    single_availability_zone: bool,
+    single_subnet: bool,
+    bandwidth_gbps: u32,
+    arch: String,
+    os: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GatewayFacts {
+    host: Host,
+    tokio_worker_threads: u32,
+    cargo_profile: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PgBouncerFacts {
+    host: Host,
+    version: String,
+    pool_mode: String,
+    default_pool_size: u32,
+    max_client_conn: u32,
+    max_prepared_statements: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PostgresFacts {
+    primary: Host,
+    standby: Host,
+    version: String,
+    pg_test_fsync_fdatasync_8k_avg_ms: f64,
+    synchronous_commit: String,
+    synchronous_standby_names: String,
+    fsync: String,
+    full_page_writes: String,
+    wal_sync_method: String,
+    wal_level: String,
+    commit_delay: u32,
+    wal_buffers: String,
+    shared_buffers: String,
+    max_wal_size: String,
+    checkpoint_timeout: String,
+    checkpoint_completion_target: f64,
+    wal_compression: String,
+    max_connections: u32,
+    autovacuum: String,
+    standby_hot_standby: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RedisFacts {
+    host: Host,
+    version: String,
+    primaries: u32,
+    replicas: u32,
+    cluster_mode: bool,
+    appendonly: String,
+}
+
+/// The operator's statement of the adr_007 §2 topology (`--environment-attestation`). Every
+/// field is required: a file missing one is rejected, so a run is never labelled
+/// `conforming` by inference. The content is copied into the report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Attestation {
+    attested_by: String,
+    attested_at: String,
+    network: NetworkFacts,
+    gateway: GatewayFacts,
+    pgbouncer: PgBouncerFacts,
+    postgres: PostgresFacts,
+    redis: RedisFacts,
+    mock_upstream: Host,
+    load_generator: Host,
+}
+
+impl Attestation {
+    fn load(path: &Path) -> Result<Attestation, BenchError> {
+        toml::from_str(&std::fs::read_to_string(path)?).map_err(BenchError::Attestation)
     }
 }
 
@@ -1463,6 +1568,8 @@ struct Report {
     max_statements: Maxima,
     max_statements_after_lock: Maxima,
     calibration: Calibration,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attestation: Option<Attestation>,
     config: Config,
     runs: Vec<RunReport>,
 }
@@ -1475,6 +1582,7 @@ struct Bench {
     cli: Cli,
     settings: Settings,
     calibration: Calibration,
+    attestation: Option<Attestation>,
     observed: Shared,
 }
 
@@ -1659,7 +1767,9 @@ impl Bench {
         let sum = |f: fn(&PhaseReport) -> u64| -> u64 {
             runs.iter().flat_map(|r| &r.phases).map(f).sum()
         };
-        let conforming = s.mode != Mode::Smoke && self.calibration.within_envelope();
+        let conforming = s.mode != Mode::Smoke
+            && self.attestation.is_some()
+            && self.calibration.within_envelope();
         Ok(Report {
             environment: if conforming {
                 "conforming"
@@ -1677,6 +1787,7 @@ impl Bench {
             max_statements: observed.statements,
             max_statements_after_lock: observed.after_lock,
             calibration: self.calibration,
+            attestation: self.attestation.clone(),
             config: Config {
                 instances: s.instances,
                 pool_admission: s.pool_admission,
@@ -1717,12 +1828,18 @@ fn git_sha() -> Result<String, BenchError> {
 async fn bench(cli: Cli) -> Result<(), BenchError> {
     let settings = Settings::of(&cli)?;
     let calibration = Calibration::load(&cli.calibration)?;
+    let attestation = cli
+        .environment_attestation
+        .as_deref()
+        .map(Attestation::load)
+        .transpose()?;
     std::fs::create_dir_all(&cli.out)?;
     let observed = install_observer()?;
     let bench = Bench {
         cli,
         settings,
         calibration,
+        attestation,
         observed,
     };
     let mut runs = Vec::new();
