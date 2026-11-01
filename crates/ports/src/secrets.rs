@@ -1,9 +1,15 @@
 //! Secret resolution contract and sealed credential records / KEK rotation state (design §8.13).
 
+use std::collections::BTreeSet;
+use std::str::FromStr;
 use std::{fmt, future::Future};
 
+use litellm_domain::UnknownVariant;
+use litellm_domain::ids::{CredentialId, TeamId};
 use litellm_domain::secret_ref::SecretRef;
 use litellm_util::secret::SecretValue;
+
+use crate::jobs::{JobError, LeaderLease};
 
 /// Identifier of a key-encryption key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -23,6 +29,28 @@ pub enum RewrapPhase {
     Idle,
     WaitingForInstances,
     Rewrapping,
+}
+
+impl RewrapPhase {
+    /// The `kek_state.phase` column value.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::WaitingForInstances => "waiting_for_instances",
+            Self::Rewrapping => "rewrapping",
+        }
+    }
+}
+
+impl FromStr for RewrapPhase {
+    type Err = UnknownVariant;
+
+    fn from_str(s: &str) -> Result<RewrapPhase, UnknownVariant> {
+        [Self::Idle, Self::WaitingForInstances, Self::Rewrapping]
+            .into_iter()
+            .find(|phase| phase.name() == s)
+            .ok_or_else(|| UnknownVariant(s.to_owned()))
+    }
 }
 
 /// The persisted KEK rotation state.
@@ -119,4 +147,105 @@ pub trait Envelope: Send + Sync {
         wrapped_dek: &[u8],
         to: &KekId,
     ) -> Result<Vec<u8>, EnvelopeError>;
+}
+
+/// Why a KEK state operation failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum KekStoreError {
+    /// The current state does not allow the requested transition; nothing was written.
+    #[error("invalid kek state transition: {0}")]
+    InvalidTransition(String),
+    /// `kek_state` has no row yet (`initialize` never ran).
+    #[error("kek state is not initialized")]
+    NotInitialized,
+    /// The lease is no longer the job's current epoch (or could not be checked); nothing was
+    /// written.
+    #[error("kek state write fenced: {0}")]
+    Fenced(JobError),
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// The single `kek_state` row and its rotation state machine (design §8.13, D16):
+/// `idle → waiting_for_instances → rewrapping → idle`. Every transition is checked in the
+/// database write itself, so concurrent callers cannot both make it.
+pub trait KekStore: Send + Sync {
+    /// Creates the row with `first` active when there is none; otherwise leaves it unchanged.
+    /// Returns the stored state.
+    fn initialize(
+        &self,
+        first: &KekId,
+    ) -> impl Future<Output = Result<KekState, KekStoreError>> + Send;
+
+    fn state(&self) -> impl Future<Output = Result<KekState, KekStoreError>> + Send;
+
+    /// `idle → waiting_for_instances` with `target`, which must differ from the active KEK.
+    fn request_rotation(
+        &self,
+        target: &KekId,
+    ) -> impl Future<Output = Result<KekState, KekStoreError>> + Send;
+
+    /// `waiting_for_instances` (with this `target`) `→ rewrapping`: `target` becomes active.
+    /// Fenced; bumps the global configuration revision in the same transaction.
+    fn activate(
+        &self,
+        lease: &LeaderLease,
+        target: &KekId,
+    ) -> impl Future<Output = Result<KekState, KekStoreError>> + Send;
+
+    /// `rewrapping → idle`, allowed only when no data key is still wrapped by another KEK.
+    /// Fenced; bumps the global configuration revision in the same transaction.
+    fn finish(&self, lease: &LeaderLease)
+    -> impl Future<Output = Result<(), KekStoreError>> + Send;
+}
+
+/// A row holding a KEK-wrapped data key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DekRowId {
+    Credential(CredentialId),
+    TeamDek(TeamId),
+}
+
+/// The wrapped data key of one row, as read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedDekRow {
+    pub id: DekRowId,
+    pub kek_id: KekId,
+    pub wrapped_dek: Vec<u8>,
+}
+
+/// Why a wrapped data key read or write failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DekRepoError {
+    /// The lease is no longer the job's current epoch (or could not be checked); nothing was
+    /// read or written.
+    #[error("data key access fenced: {0}")]
+    Fenced(JobError),
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// Every KEK-wrapped data key (`credentials`, `team_deks`), for rewrapping.
+pub trait WrappedDekRepo: Send + Sync {
+    /// Up to `limit` rows wrapped by a KEK other than `not_kek`. Fenced.
+    fn next_batch(
+        &self,
+        lease: &LeaderLease,
+        not_kek: &KekId,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<WrappedDekRow>, DekRepoError>> + Send;
+
+    /// Stores `new_wrapped` under `new_kek` if the row still has exactly `row.kek_id` and
+    /// `row.wrapped_dek`; `false` when it changed meanwhile. Touches neither the ciphertext nor
+    /// the version, and bumps no revision. Fenced.
+    fn replace(
+        &self,
+        lease: &LeaderLease,
+        row: &WrappedDekRow,
+        new_kek: &KekId,
+        new_wrapped: &[u8],
+    ) -> impl Future<Output = Result<bool, DekRepoError>> + Send;
+
+    /// Every KEK that wraps at least one stored data key.
+    fn kek_ids_in_use(&self) -> impl Future<Output = Result<BTreeSet<KekId>, DekRepoError>> + Send;
 }

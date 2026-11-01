@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE kek_state SET target_kek_id = NULL, phase = 'idle', updated_at = now() WHERE id = 1 AND phase = 'rewrapping' AND NOT EXISTS (SELECT 1 FROM credentials WHERE kek_id <> kek_state.active_kek_id) AND NOT EXISTS (SELECT 1 FROM team_deks WHERE kek_id <> kek_state.active_kek_id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "de22a564b06a940406b54169a0bbdaec76571db6f406c606e5f4a9545e244068"
+}
