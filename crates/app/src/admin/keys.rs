@@ -17,7 +17,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 use litellm_domain::admission::tags::validate_tag_name;
 use litellm_domain::authz::{
-    Action, AdminResource, Caller, Decision, KeyScope, Target, authorize, may_manage_member,
+    Action, AdminResource, Caller, Decision, KeyScope, Role, Target, authorize, may_manage_member,
     role_ceiling_allows,
 };
 use litellm_domain::ids::{ApiKeyId, EventId, ProjectId, ServiceAccountId, TeamId, UserId};
@@ -120,7 +120,7 @@ where
     ) -> Result<Issued, KeyError> {
         let now = self.clock.now();
         validate_request(&req, now)?;
-        let idem = idempotency_key(actor, idem_key, request)?;
+        let idem = idempotency_key(actor, "create", None, idem_key, request)?;
         let scope = req
             .project
             .map_or(LimitTarget::Team(req.team), LimitTarget::Project);
@@ -198,7 +198,7 @@ where
         request: &serde_json::Value,
     ) -> Result<Issued, KeyError> {
         let now = self.clock.now();
-        let idem = idempotency_key(actor, idem_key, request)?;
+        let idem = idempotency_key(actor, "rotate", Some(predecessor), idem_key, request)?;
         let stored = self.load(actor, predecessor).await?;
         permit_key(actor, Action::RotateKey, &stored.target)?;
         self.check_owner(actor, &stored.owner, &stored.target)
@@ -221,8 +221,9 @@ where
         Ok(Issued { key: id, secret })
     }
 
-    /// Claims a pending successor (`keys:claim` for the predecessor; a ServiceAccount's
-    /// predecessor key claims only its own successor with `key:claim_self`).
+    /// Claims a pending successor (ruling D27-a): its owner, or an actor who may issue keys for
+    /// that owner (`keys:claim` follows `keys:write`, with the same owner ceiling); a
+    /// ServiceAccount's predecessor key claims only its own successor with `key:claim_self`.
     pub async fn claim(
         &self,
         actor: &Actor,
@@ -231,7 +232,7 @@ where
         request: &serde_json::Value,
     ) -> Result<Issued, KeyError> {
         let now = self.clock.now();
-        let idem = idempotency_key(actor, idem_key, request)?;
+        let idem = idempotency_key(actor, "claim", Some(pending), idem_key, request)?;
         let stored = self.load(actor, pending).await?;
         // A claim acts for the predecessor: `key:claim_self` matches the caller against it.
         let target = Target {
@@ -253,17 +254,17 @@ where
         })
     }
 
-    /// Revokes a key, or cancels a pending claim (`keys:write` at it).
+    /// Revokes a key, or cancels a pending claim (`keys:write` at it, over its owner).
     pub async fn revoke(&self, actor: &Actor, key: ApiKeyId) -> Result<(), KeyError> {
-        self.authorized_write(actor, key).await?;
+        self.authorized_change(actor, key).await?;
         self.repo
             .revoke(&self.write(actor, self.clock.now()), key)
             .await
     }
 
-    /// Blocks a key by administrative decision (`keys:write` at it).
+    /// Blocks a key by administrative decision (`keys:write` at it, over its owner).
     pub async fn block(&self, actor: &Actor, key: ApiKeyId) -> Result<(), KeyError> {
-        self.authorized_write(actor, key).await?;
+        self.authorized_change(actor, key).await?;
         self.repo
             .block(
                 &self.write(actor, self.clock.now()),
@@ -273,9 +274,13 @@ where
             .await
     }
 
-    /// Lifts the administrative block; an owner-disabled block stays (§6.6).
+    /// Lifts the administrative block; an owner-disabled block stays (§6.6). The owner never
+    /// lifts an administrative block on its own key: the actor must outrank the owner.
     pub async fn unblock(&self, actor: &Actor, key: ApiKeyId) -> Result<(), KeyError> {
-        self.authorized_write(actor, key).await?;
+        let stored = self.authorized_change(actor, key).await?;
+        if self.actor_owns(actor, &stored.owner).await? {
+            return Err(KeyError::Forbidden);
+        }
         self.repo
             .unblock(
                 &self.write(actor, self.clock.now()),
@@ -289,14 +294,36 @@ where
         self.repo.load(id).await.map_err(|e| hide(actor, e))
     }
 
-    async fn authorized_write(&self, actor: &Actor, key: ApiKeyId) -> Result<(), KeyError> {
+    /// The key, after `actor` may write it (`keys:write` at it) and is or outranks its owner.
+    async fn authorized_change(&self, actor: &Actor, key: ApiKeyId) -> Result<StoredKey, KeyError> {
         let stored = self.load(actor, key).await?;
-        permit_key(actor, Action::Write(AdminResource::Keys), &stored.target)
+        permit_key(actor, Action::Write(AdminResource::Keys), &stored.target)?;
+        self.check_owner(actor, &stored.owner, &stored.target)
+            .await?;
+        Ok(stored)
+    }
+
+    /// Whether `actor` is the key owner itself: its user, or a key of the same ServiceAccount.
+    async fn actor_owns(&self, actor: &Actor, owner: &KeyOwner) -> Result<bool, KeyError> {
+        match (owner, &actor.subject.caller) {
+            (KeyOwner::User(user), _) => Ok(caller_user(actor) == Some(*user)),
+            (KeyOwner::ServiceAccount(..), Caller::Session { .. }) => Ok(false),
+            (KeyOwner::ServiceAccount(sa, _), Caller::Key { key, .. }) => {
+                match self.repo.load(*key).await {
+                    Ok(caller) => {
+                        Ok(matches!(caller.owner, KeyOwner::ServiceAccount(own, _) if own == *sa))
+                    }
+                    Err(KeyError::NotFound) => Ok(false),
+                    Err(e) => Err(e),
+                }
+            }
+        }
     }
 
     /// The actor receives a secret that acts with `owner`'s roles: it must be that user,
     /// outrank every role the user holds at the key's scope, or hold a role at or above the
-    /// ServiceAccount's bound role at the key's team.
+    /// ServiceAccount's bound role at that role's level of the key (its project for a
+    /// `project_admin` role, so such a ServiceAccount owns only project keys).
     async fn check_owner(
         &self,
         actor: &Actor,
@@ -315,12 +342,13 @@ where
                 may_manage_member(&actor.subject.grants, &member, target)
             }
             KeyOwner::ServiceAccount(_, role) => {
-                let team = Target {
+                let level = Target {
                     org: target.org,
                     team: target.team,
+                    project: target.project.filter(|_| *role == Role::ProjectAdmin),
                     ..Target::default()
                 };
-                role_ceiling_allows(&actor.subject.grants, *role, &team)
+                role_ceiling_allows(&actor.subject.grants, *role, &level)
             }
         };
         if allowed {
@@ -448,6 +476,8 @@ fn validate_request(req: &KeyRequest, now: Timestamp) -> Result<(), KeyError> {
 /// The record key of `actor`'s write: `user:<ulid>` or `key:<ulid>` and the request digest.
 fn idempotency_key(
     actor: &Actor,
+    op: &str,
+    target: Option<ApiKeyId>,
     key: &str,
     request: &serde_json::Value,
 ) -> Result<IdempotencyKey, KeyError> {
@@ -460,8 +490,15 @@ fn idempotency_key(
         Caller::Session { user } => format!("user:{user}"),
         Caller::Key { key, .. } => format!("key:{key}"),
     };
+    // The digest covers the operation and its target key, so one idempotency key reused for
+    // another operation or key is a mismatch even with an identical body.
+    let envelope = serde_json::json!({
+        "op": op,
+        "target": target.map(|t| t.to_string()),
+        "body": request,
+    });
     let mut canonical = String::new();
-    canonical_json(request, &mut canonical).map_err(|e| KeyError::Validation(e.to_string()))?;
+    canonical_json(&envelope, &mut canonical).map_err(|e| KeyError::Validation(e.to_string()))?;
     Ok(IdempotencyKey {
         principal_id,
         key: key.to_owned(),

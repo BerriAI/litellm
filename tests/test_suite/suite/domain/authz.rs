@@ -185,7 +185,8 @@ fn missing(s: KeyScope) -> Decision {
 )]
 #[case::oa_resolve(org_admin(1), Action::ResolveBilling, in_org(1), NOT_PERMITTED)]
 #[case::oa_body(org_admin(1), Action::ReadRequestLogBody, in_org(1), NOT_PERMITTED)]
-#[case::oa_claim(org_admin(1), Action::ClaimKey, in_org(1), NOT_PERMITTED)]
+#[case::oa_claim(org_admin(1), Action::ClaimKey, in_team(1, 5), ALLOW)]
+#[case::oa_claim_other_org(org_admin(1), Action::ClaimKey, in_team(2, 5), NOT_PERMITTED)]
 #[case::oa_wrong_scope(session(vec![grant(Role::OrgAdmin, RoleScope::Team(team(1)))]), Action::Read(R::Teams), in_org(1), NOT_PERMITTED)]
 // org_admin manages every listed resource (read + write)
 #[case::oa_users(org_admin(1), Action::Write(R::Users), in_org(1), ALLOW)]
@@ -272,7 +273,7 @@ fn missing(s: KeyScope) -> Decision {
 #[case::pja_rotate(session(vec![grant(Role::ProjectAdmin, RoleScope::Project(project(7)))]), Action::RotateKey, in_project(1, 7), ALLOW)]
 #[case::pja_teams(session(vec![grant(Role::ProjectAdmin, RoleScope::Project(project(7)))]), Action::Write(R::Teams), in_project(1, 7), NOT_PERMITTED)]
 #[case::pja_other_project(session(vec![grant(Role::ProjectAdmin, RoleScope::Project(project(7)))]), Action::Write(R::Limits), in_project(1, 8), NOT_PERMITTED)]
-#[case::pja_claim(session(vec![grant(Role::ProjectAdmin, RoleScope::Project(project(7)))]), Action::ClaimKey, in_project(1, 7), NOT_PERMITTED)]
+#[case::pja_claim(session(vec![grant(Role::ProjectAdmin, RoleScope::Project(project(7)))]), Action::ClaimKey, in_project(1, 7), ALLOW)]
 // member
 #[case::m_write_own_key(
     team_role(Role::Member, 5),
@@ -329,10 +330,11 @@ fn missing(s: KeyScope) -> Decision {
     in_team(1, 5),
     NOT_PERMITTED
 )]
-#[case::m_claim(
+#[case::m_claim_own(team_role(Role::Member, 5), Action::ClaimKey, owned(1, 5, ME), ALLOW)]
+#[case::m_claim_other(
     team_role(Role::Member, 5),
     Action::ClaimKey,
-    owned(1, 5, ME),
+    owned(1, 5, 999),
     NOT_PERMITTED
 )]
 // viewer
