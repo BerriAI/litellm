@@ -5,8 +5,6 @@ use litellm_app::billing::Billing;
 use litellm_domain::billing::{
     AttachedRole, BillingEvent, BillingOpState, ChargePolicy, OperationRole, SettlementBasis, Slot,
 };
-use litellm_domain::cost::apply::{PricingContext, apply};
-use litellm_domain::cost::catalog::parse_document;
 use litellm_domain::cost::version::OverridesRevision;
 use litellm_domain::ids::{
     DeploymentId, GuardrailId, InstanceId, MembershipId, OperationId, RequestId, TagId,
@@ -17,7 +15,6 @@ use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
-use litellm_infra_catalog::embedded::EMBEDDED_PRICE_CATALOG;
 use litellm_infra_postgres::billing::refresh_limit_copies;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::billing::{
@@ -29,43 +26,21 @@ use litellm_test_suite::tenant::TenantFixture;
 use rust_decimal::Decimal;
 use ulid::Ulid;
 
-use super::{LEASE_TTL, Ledger, Table, bounded, dec, money, monthly, settlement};
-
-/// `(db.statements, db.statements_after_lock)` of every closed span `name`, in closing order.
-fn statement_counts(cap: &SpanCapture, name: &str) -> Vec<(String, String)> {
-    cap.closed(name)
-        .into_iter()
-        .map(|fields| {
-            (
-                fields["db.statements"].clone(),
-                fields["db.statements_after_lock"].clone(),
-            )
-        })
-        .collect()
-}
+use super::{
+    LEASE_TTL, Ledger, Table, bounded, dec, gpt4o_cost, money, monthly, settlement,
+    statement_counts,
+};
 
 /// An authoritative settlement of `gpt-4o` with 1000 uncached input and 100 output tokens,
 /// priced by the domain `apply` against the real embedded catalog entry.
 fn gpt4o_settlement(l: &Ledger, op: OperationId, event_at: Timestamp) -> SettleItem {
-    let doc = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
-    let entry = doc.entry("gpt-4o").unwrap();
     let usage = Usage {
         input_uncached: 1000,
         output_text: 100,
         ..Usage::default()
     };
-    let cost = apply(
-        &entry.lowered.prices,
-        &entry.lowered.adjustments,
-        &usage,
-        &PricingContext {
-            at: event_at,
-            explicit_cache: false,
-            price_version: l.price,
-        },
-    )
-    .unwrap();
-    assert!(cost.is_complete() && cost.total > Money::ZERO);
+    let cost = gpt4o_cost(l, &usage, event_at);
+    assert!(cost.total > Money::ZERO);
     SettleItem {
         op,
         event: BillingEvent::Settle {
@@ -318,7 +293,8 @@ async fn refresh_limit_copies_updates_current_period_accounts() {
 async fn dispatch_then_settle_authoritative() {
     bounded(async {
         let l = Ledger::open("billing_dispatch_settle", 2).await;
-        let billing = Billing::new(l.repo.clone());
+        let owner = InstanceId::new(Ulid::new());
+        let billing = Billing::new(l.repo.clone(), owner);
         let mut batch = l.batch(
             vec![
                 l.budget(ScopeKind::Key, monthly("10.00")),
@@ -332,8 +308,7 @@ async fn dispatch_then_settle_authoritative() {
         batch.attribution.membership = Some(membership);
         let admitted = billing.admit(batch).await.unwrap();
         let op = &admitted.ops[0];
-        let owner = InstanceId::new(Ulid::new());
-        let dispatched = billing.dispatch(&[op.id], owner).await.unwrap();
+        let dispatched = billing.dispatch(&[op.id]).await.unwrap();
         assert_eq!(
             dispatched.lease,
             Lease {
@@ -458,17 +433,13 @@ async fn dispatch_then_settle_authoritative() {
 async fn duplicate_settle_is_existing() {
     bounded(async {
         let l = Ledger::open("billing_duplicate_settle", 2).await;
-        let billing = Billing::new(l.repo.clone());
+        let billing = Billing::new(l.repo.clone(), InstanceId::new(Ulid::new()));
         let admitted = billing
             .admit(l.batch(vec![l.budget(ScopeKind::Team, monthly("10.00"))], "0.50"))
             .await
             .unwrap();
         let op = &admitted.ops[0];
-        let lease = billing
-            .dispatch(&[op.id], InstanceId::new(Ulid::new()))
-            .await
-            .unwrap()
-            .lease;
+        let lease = billing.dispatch(&[op.id]).await.unwrap().lease;
         let item = gpt4o_settlement(&l, op.id, op.event_at);
         let a = item.cost.total;
         billing.settle_one(Some(lease), item.clone()).await.unwrap();

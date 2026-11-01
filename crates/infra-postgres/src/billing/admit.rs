@@ -1,17 +1,24 @@
-//! The admission transaction (D3: `BEGIN` + S1 + S2 + S3 + S4) and the limit-copy refresh of
-//! configuration writes (D5).
+//! The admission transaction (D3: `BEGIN` + S1 + S2 + S3 + S4), the rebound of an admitted
+//! bound, and the limit-copy refresh of configuration writes (D5).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use litellm_domain::ids::OperationId;
+use litellm_domain::billing::{
+    BillingEvent, BillingOpState, BillingOutcome, ChargePolicy, Fencing, ReservationEffect,
+    SettlementContract, fencing, transition,
+};
+use litellm_domain::cost::bound::UpperBound;
+use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
+use litellm_domain::ids::{CatalogVersionId, OperationId};
 use litellm_domain::limits::account::{AccountKey, account_id};
 use litellm_domain::limits::{
     AccountBalance, Budget, BudgetDecision, LimitScope, check_reservation, period_start,
 };
 use litellm_domain::money::Money;
+use litellm_domain::resource::ResourceRef;
 use litellm_ports::billing::{
-    AdmissionBatch, AdmitError, Admitted, AdmittedOp, BudgetScope, OperationKey, OperationSpec,
-    PeriodAnchor,
+    AdmissionBatch, AdmitError, Admitted, AdmittedOp, BillingError, BudgetScope, Lease,
+    OperationKey, OperationSpec, PeriodAnchor,
 };
 use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
@@ -90,7 +97,7 @@ impl OpColumns {
 
 /// Whether an account of `scope` counts `op`: an owner budget counts every operation, a
 /// resource budget only the operations on that resource (§8.2 model scopes).
-fn covers(scope: &BudgetScope, op: &OperationSpec) -> bool {
+pub(super) fn covers(scope: &BudgetScope, op: &OperationSpec) -> bool {
     scope
         .scope
         .resource
@@ -138,16 +145,36 @@ fn validate(b: &AdmissionBatch) -> Result<Vec<Coverage<'_>>, AdmitError> {
 }
 
 /// A covered scope with the ids S1 gave its operations.
-struct Load<'a> {
-    scope: &'a BudgetScope,
-    ops: Vec<(Uuid, Money)>,
-    total: Money,
+pub(super) struct Load<'a> {
+    pub(super) scope: &'a BudgetScope,
+    pub(super) ops: Vec<(Uuid, Money)>,
+    pub(super) total: Money,
 }
 
 /// One `budget_accounts` row the batch reserves on: the first budget scope that maps to it.
-struct Account<'a, 'b> {
+pub(super) struct Account<'a, 'b> {
     load: &'b Load<'a>,
     key: AccountKey,
+}
+
+impl<'a, 'b> Account<'a, 'b> {
+    /// The account of `load`'s scope in the period containing `anchor`.
+    pub(super) fn of(load: &'b Load<'a>, anchor: jiff::Timestamp) -> Account<'a, 'b> {
+        let period = load.scope.budget.period;
+        Account {
+            load,
+            key: AccountKey {
+                scope: load.scope.scope.clone(),
+                period,
+                period_start: period_start(period, anchor),
+            },
+        }
+    }
+
+    /// Its deterministic `budget_accounts.id` (D4).
+    pub(super) fn id(&self) -> Uuid {
+        Uuid::from_bytes(account_id(&self.key))
+    }
 }
 
 /// A locked `budget_accounts` row (S3).
@@ -428,18 +455,13 @@ async fn reserve(
     let mut accounts: BTreeMap<Uuid, Account<'_, '_>> = BTreeMap::new();
     let mut scope_accounts = Vec::with_capacity(loads.len());
     for load in loads {
-        let period = load.scope.budget.period;
-        let key = AccountKey {
-            scope: load.scope.scope.clone(),
-            period,
-            period_start: period_start(period, anchor),
-        };
-        let id = Uuid::from_bytes(account_id(&key));
-        accounts.entry(id).or_insert(Account { load, key });
+        let account = Account::of(load, anchor);
+        let id = account.id();
+        accounts.entry(id).or_insert(account);
         scope_accounts.push(id);
     }
     n.sent();
-    insert_accounts(tx, &accounts).await?;
+    insert_accounts(tx, &accounts).await.map_err(persistence)?;
     let ids: Vec<Uuid> = accounts.keys().copied().collect();
     n.sent_lock();
     let rows = sqlx::query!(
@@ -496,10 +518,10 @@ async fn reserve(
 /// names no constraint: the id is derived from the natural key, so a concurrent first insert of
 /// the same account may surface on either unique index, and both must be arbiters (an `ON
 /// CONFLICT (id)` arbiter leaves the natural-key index raising 23505).
-async fn insert_accounts(
+pub(super) async fn insert_accounts(
     tx: &mut Transaction<'static, Postgres>,
     accounts: &BTreeMap<Uuid, Account<'_, '_>>,
-) -> Result<(), AdmitError> {
+) -> Result<(), DbError> {
     let mut ids = Vec::with_capacity(accounts.len());
     let mut kinds = Vec::with_capacity(accounts.len());
     let mut scope_ids = Vec::with_capacity(accounts.len());
@@ -521,7 +543,7 @@ async fn insert_accounts(
         starts.push(account.key.period_start.to_string());
         hard.push(account.load.scope.budget.hard_limit.map(|m| m.amount()));
         soft.push(account.load.scope.budget.soft_limit.map(|m| m.amount()));
-        versions.push(policy_version(account.load.scope.policy_version).map_err(persistence)?);
+        versions.push(policy_version(account.load.scope.policy_version)?);
     }
     sqlx::query!(
         "INSERT INTO budget_accounts
@@ -547,8 +569,7 @@ async fn insert_accounts(
         &versions
     )
     .execute(&mut **tx)
-    .await
-    .map_err(persistence)?;
+    .await?;
     Ok(())
 }
 
@@ -636,6 +657,196 @@ async fn write_reservations(
     }
 }
 
+/// `rebound` (§8.7.1 `Rebound`): `BEGIN` + S1 operation `FOR UPDATE` + S2 the accounts holding
+/// its reservations `FOR UPDATE` (id order) + S3 one statement raising those accounts, the
+/// reservations and the operation's bound by the increase. The increase is checked against each
+/// account's own limit copies (the account is the authority under its lock, D5); the first
+/// account in id order that cannot hold it fails the whole call. S2 is skipped when nothing is
+/// reserved (an unchanged bound, a `MeteredOnly` operation).
+pub(super) async fn rebound(
+    pool: &PgPool,
+    op: OperationId,
+    new_bound: UpperBound,
+    lease: Option<Lease>,
+    n: &mut Statements,
+) -> Result<(), AdmitError> {
+    n.sent();
+    let mut tx = pool.begin().await.map_err(persistence)?;
+    match rebound_in(&mut tx, op, new_bound, lease, n).await {
+        Ok(()) => {
+            tx.commit().await.map_err(persistence)?;
+            Ok(())
+        }
+        Err(e) => rollback(tx, e).await,
+    }
+}
+
+async fn rebound_in(
+    tx: &mut Transaction<'static, Postgres>,
+    op: OperationId,
+    new_bound: UpperBound,
+    lease: Option<Lease>,
+    n: &mut Statements,
+) -> Result<(), AdmitError> {
+    let id = to_uuid(op.ulid());
+    n.sent();
+    let row = sqlx::query!(
+        "SELECT state, settlement_contract, lease_generation, upper_bound, charge_policy,
+                catalog_version_id, overrides_revision
+           FROM billing_operations WHERE id = $1 FOR UPDATE",
+        id
+    )
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(persistence)?
+    .ok_or(BillingError::NotFound(op))?;
+    let from: BillingOpState = parse(&row.state, "billing_operations.state")?;
+    let contract: SettlementContract = parse(
+        &row.settlement_contract,
+        "billing_operations.settlement_contract",
+    )?;
+    let invalid = BillingError::InvalidTransition {
+        from: from.name(),
+        event: BillingEvent::Rebound.name(),
+    };
+    match transition(Some(from), &BillingEvent::Rebound, contract) {
+        Ok(BillingOutcome::Applied(step)) if step.effect == ReservationEffect::Increase => {}
+        Ok(_) | Err(_) => return Err(invalid.into()),
+    }
+    let presented = lease.map_or(0, |lease| lease.generation);
+    let current = u64::try_from(row.lease_generation)
+        .map_err(|_| persistence(DbError::IntegerOutOfRange("lease_generation")))?;
+    if fencing(Some(from), &BillingEvent::Rebound) == Fencing::LeaseGeneration
+        && presented != current
+    {
+        return Err(BillingError::StaleGeneration { presented, current }.into());
+    }
+    let admitted = PriceVersion {
+        catalog: CatalogVersionId::new(from_uuid(row.catalog_version_id)),
+        overrides: OverridesRevision(
+            u64::try_from(row.overrides_revision)
+                .map_err(|_| persistence(DbError::IntegerOutOfRange("overrides_revision")))?,
+        ),
+    };
+    if new_bound.price_version != admitted {
+        return Err(AdmitError::InvalidBatch(
+            "the new bound is priced under another price version than the admission",
+        ));
+    }
+    let delta = new_bound
+        .amount
+        .checked_sub(Money::new(row.upper_bound))
+        .map_err(|_| AdmitError::InvalidBatch("upper bound overflows"))?;
+    if delta.is_negative() {
+        return Err(AdmitError::InvalidBatch("a rebound never lowers the bound"));
+    }
+    let charge: ChargePolicy = parse(&row.charge_policy, "billing_operations.charge_policy")?;
+    let mut accounts = Vec::new();
+    if charge.counts_toward_budget() && delta != Money::ZERO {
+        n.sent_lock();
+        let held = sqlx::query!(
+            "SELECT a.id, a.scope_kind, a.scope_id, a.resource_kind, a.resource_id, a.hard_limit,
+                    a.soft_limit, a.settled, a.reserved, a.adjustments
+               FROM budget_reservations r JOIN budget_accounts a ON a.id = r.account_id
+              WHERE r.operation_id = $1 AND r.state = 'held'
+              ORDER BY a.id
+                FOR UPDATE OF a",
+            id
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(persistence)?;
+        n.lock_acquired();
+        for a in held {
+            let balance = AccountBalance {
+                hard_limit: a.hard_limit.map(Money::new),
+                soft_limit: a.soft_limit.map(Money::new),
+                settled: Money::new(a.settled),
+                reserved: Money::new(a.reserved),
+                adjustments: Money::new(a.adjustments),
+            };
+            if let BudgetDecision::Exceeded { available } = check_reservation(&balance, delta) {
+                return Err(AdmitError::BudgetExceeded {
+                    scope: stored_scope(&a.scope_kind, a.scope_id, a.resource_kind, a.resource_id)?,
+                    available,
+                });
+            }
+            accounts.push(a.id);
+        }
+    }
+    n.sent();
+    let bound_units = serde_json::to_value(&new_bound).map_err(persistence)?;
+    let written = sqlx::query!(
+        r#"WITH acc AS (
+             UPDATE budget_accounts
+                SET reserved = reserved + $2, updated_at = clock_timestamp()
+              WHERE id = ANY($3)
+             RETURNING 1 AS one),
+           res AS (
+             UPDATE budget_reservations SET amount = amount + $2
+              WHERE operation_id = $1 AND state = 'held' AND account_id = ANY($3)
+             RETURNING 1 AS one),
+           op AS (
+             UPDATE billing_operations SET upper_bound = $4, bound_units = $5
+              WHERE id = $1
+             RETURNING 1 AS one)
+           SELECT (SELECT count(*) FROM acc) AS "accounts!",
+                  (SELECT count(*) FROM res) AS "reservations!",
+                  (SELECT count(*) FROM op) AS "operations!""#,
+        id,
+        delta.amount(),
+        &accounts,
+        new_bound.amount.amount(),
+        bound_units
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(persistence)?;
+    let expected = (accounts.len(), accounts.len(), 1);
+    let wrote = (
+        usize::try_from(written.accounts).unwrap_or(usize::MAX),
+        usize::try_from(written.reservations).unwrap_or(usize::MAX),
+        usize::try_from(written.operations).unwrap_or(usize::MAX),
+    );
+    if wrote == expected {
+        Ok(())
+    } else {
+        Err(persistence(format!(
+            "rebound wrote {wrote:?} account, reservation and operation rows, expected \
+             {expected:?}"
+        )))
+    }
+}
+
+/// The `LimitScope` of a stored account.
+fn stored_scope(
+    kind: &str,
+    id: String,
+    resource_kind: Option<String>,
+    resource_id: Option<Uuid>,
+) -> Result<LimitScope, AdmitError> {
+    let resource = match (resource_kind, resource_id) {
+        (Some(kind), Some(id)) => Some(ResourceRef::from_parts(
+            parse(&kind, "budget_accounts.resource_kind")?,
+            from_uuid(id),
+        )),
+        _ => None,
+    };
+    Ok(LimitScope {
+        kind: parse(kind, "budget_accounts.scope_kind")?,
+        id,
+        resource,
+    })
+}
+
+fn parse<T: std::str::FromStr>(value: &str, column: &'static str) -> Result<T, AdmitError> {
+    value.parse().map_err(|_| {
+        persistence(DbError::Unreadable {
+            column,
+            value: value.to_owned(),
+        })
+    })
+}
 /// Writes a configuration change's limit copies (D5) into every current-period account of
 /// `scope` (all period types; a resource scope selects that resource's accounts), locking them
 /// in id order first, inside the caller's entity-write transaction. Accounts whose copy already

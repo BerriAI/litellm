@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH cur AS (SELECT id, state FROM billing_operations WHERE id = $1 FOR UPDATE),\n                up AS (UPDATE billing_operations o\n                          SET lease_owner = $2, lease_generation = o.lease_generation + 1,\n                              lease_until = clock_timestamp() + $3::bigint * interval '1 microsecond'\n                         FROM cur\n                        WHERE o.id = cur.id AND cur.state = ANY($4)\n                    RETURNING o.lease_generation)\n           SELECT cur.state, (SELECT lease_generation FROM up) AS \"generation?\" FROM cur",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "generation?",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "a32bac162faaa7d8a19d820c6c635337e3f0135a82d0946936f7310b5c8afe59"
+}

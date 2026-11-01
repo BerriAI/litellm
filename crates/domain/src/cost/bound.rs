@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::cost::apply::{CostError, PricingContext, apply_peak};
-use crate::cost::meter::{Feature, InputUnit, Meter, OutputUnit, TokenKind};
+use crate::cost::apply::{Billed, CostError, PricingContext, apply_peak, metered};
+use crate::cost::meter::{CacheReadMode, Feature, InputUnit, Meter, OutputUnit, TokenKind};
 use crate::cost::price::{Adjustments, Prices, WebSearchUnit};
 use crate::cost::version::PriceVersion;
 use crate::money::{Money, MoneyError, Quantity};
@@ -562,4 +562,63 @@ pub fn price_upper_bound(
             .collect(),
         price_version: breakdown.price_version,
     })
+}
+
+/// The unit a bound and a usage are compared in by [`exceeds`]. The meters of one upstream cap
+/// form one family (D24-a): the bound puts the whole cap on the dearest member, so the actual
+/// split between members is free and only the family total is bound. Prompt text covers uncached
+/// input, cache reads and cache writes; output tokens cover every output token kind and
+/// reasoning; image and video output cover every size and resolution label (the bound may name
+/// another label than the one the upstream reports).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Family {
+    PromptText,
+    OutputTokens,
+    OutputImages,
+    OutputVideoSeconds,
+    Meter(Meter),
+}
+
+fn family(meter: &Meter) -> Family {
+    match meter {
+        Meter::Input(InputUnit::Token(TokenKind::Text))
+        | Meter::CacheRead {
+            kind: TokenKind::Text,
+            ..
+        }
+        | Meter::CacheWrite {
+            kind: TokenKind::Text,
+            ..
+        } => Family::PromptText,
+        Meter::Output(OutputUnit::Token(_) | OutputUnit::ReasoningToken) => Family::OutputTokens,
+        Meter::Output(OutputUnit::Image(_)) => Family::OutputImages,
+        Meter::Output(OutputUnit::VideoSecond(_)) => Family::OutputVideoSeconds,
+        other => Family::Meter(other.clone()),
+    }
+}
+
+/// The meters of `usage` beyond the operation's bound (§8.2 contract overage, R8): for every
+/// family whose metered total exceeds the bound's total of that family (a family the bound does
+/// not name is bound at 0), its non-zero meters, by family and then in usage order. Only per-unit meters are
+/// compared: `requests` is one per call, and a server tool billed once per prompt is bound at
+/// one call whatever the upstream ran, so neither can tell an overage apart from the usage alone.
+pub fn exceeds(bound: &UpperBound, usage: &Usage) -> Vec<Meter> {
+    let mut allowed: BTreeMap<Family, Decimal> = BTreeMap::new();
+    for (meter, quantity) in &bound.units {
+        let total = allowed.entry(family(meter)).or_default();
+        *total = total.saturating_add(quantity.value());
+    }
+    let mut used: BTreeMap<Family, (Decimal, Vec<Meter>)> = BTreeMap::new();
+    for (meter, quantity, billed) in metered(usage, CacheReadMode::Implicit) {
+        if billed != Billed::PerUnit {
+            continue;
+        }
+        let (total, meters) = used.entry(family(&meter)).or_default();
+        *total = total.saturating_add(quantity.value());
+        meters.push(meter);
+    }
+    used.into_iter()
+        .filter(|(family, (total, _))| *total > allowed.get(family).copied().unwrap_or_default())
+        .flat_map(|(_, (_, meters))| meters)
+        .collect()
 }

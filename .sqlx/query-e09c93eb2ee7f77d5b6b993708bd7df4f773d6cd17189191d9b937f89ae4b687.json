@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO billing_operation_tombstones\n               (operation_id, request_month, final_state, settled_amount)\n             VALUES ($1, date_trunc('month', now() AT TIME ZONE 'UTC')::date, 'settled', 0.40)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e09c93eb2ee7f77d5b6b993708bd7df4f773d6cd17189191d9b937f89ae4b687"
+}

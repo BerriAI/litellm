@@ -4,11 +4,12 @@
 //! The admission batch carries resolved budget scopes and attribution, not a `Principal`: the
 //! application resolves those from the principal and the configuration snapshot (D32).
 
+use std::collections::BTreeSet;
 use std::future::Future;
 
 use litellm_domain::billing::{
-    BillingEvent, BillingOpState, ChargePolicy, OperationRole, SettlementContract, Slot,
-    UsageOrigin,
+    BillingEvent, BillingOpState, ChargePolicy, OperationRole, SettlementBasis, SettlementContract,
+    Slot, UsageOrigin,
 };
 use litellm_domain::cost::apply::CostBreakdown;
 use litellm_domain::cost::bound::UpperBound;
@@ -16,6 +17,7 @@ use litellm_domain::ids::{
     ApiKeyId, DeploymentId, EndUserId, InstanceId, MembershipId, OperationId, OrgId, ProjectId,
     RequestId, TagId, TeamId, UserId,
 };
+use litellm_domain::limits::account::AccountKey;
 use litellm_domain::limits::{Budget, LimitScope};
 use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
@@ -121,6 +123,10 @@ pub enum AdmitError {
     /// overflowing bound sum); nothing was written.
     #[error("invalid admission batch: {0}")]
     InvalidBatch(&'static str),
+    /// `rebound` on an operation that does not exist, cannot be rebound in its state, or
+    /// presents a stale lease.
+    #[error(transparent)]
+    Billing(#[from] BillingError),
     #[error("persistence error: {0}")]
     Persistence(String),
 }
@@ -154,6 +160,12 @@ pub enum BillingError {
     /// its basis, a cost priced under another price version); nothing was written.
     #[error("invalid settlement batch: {0}")]
     InvalidBatch(&'static str),
+    /// The actor may not perform the billing action (`billing:resolve`, §8.7.1).
+    #[error("forbidden")]
+    Forbidden,
+    /// No `budget_accounts` row has this natural key (an adjustment never creates one).
+    #[error("budget account {0} not found")]
+    AccountNotFound(String),
     #[error("persistence error: {0}")]
     Persistence(String),
 }
@@ -201,6 +213,27 @@ pub struct Settled {
     pub items: Vec<SettledItem>,
 }
 
+/// A charge accrued without admission (storage accrual, §8.7.1 `Accrue`): the operation is
+/// created settled as `ContractEstimated`, idempotent on `spec.key`; the budget accounts take
+/// the amount without a hard-budget check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Accrual {
+    pub attribution: Attribution,
+    /// The budget scopes whose accounts of the accrual's period take the amount.
+    pub budgets: Vec<BudgetScope>,
+    pub spec: OperationSpec,
+    pub detail: UsageDetail,
+    pub cost: CostBreakdown,
+}
+
+/// Who an operation is billed to, as stored on its row: the target of an authorization on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperationScope {
+    pub org: OrgId,
+    pub team: TeamId,
+    pub project: Option<ProjectId>,
+}
+
 /// The billing ledger; every method is one transaction.
 pub trait BillingRepo: Send + Sync {
     /// Creates (or reads back) every operation of the batch and reserves its bound on every
@@ -215,9 +248,96 @@ pub trait BillingRepo: Send + Sync {
         owner: InstanceId,
     ) -> impl Future<Output = Result<Dispatched, BillingError>> + Send;
 
-    /// Applies the settlement events; a final operation reports its existing result.
+    /// Applies the settlement events (`CacheHitSettle`, `SettleNotInvoked`, `Settle` with any
+    /// basis); a final operation reports its existing result.
     fn settle(
         &self,
         b: SettlementBatch,
     ) -> impl Future<Output = Result<Settled, BillingError>> + Send;
+
+    /// Raises a reserved or dispatched operation's bound to `new_bound` (same price version),
+    /// reserving only the increase on the accounts already holding it; when an account cannot
+    /// hold the increase nothing changes (`BudgetExceeded`).
+    fn rebound(
+        &self,
+        op: OperationId,
+        new_bound: UpperBound,
+        lease: Option<Lease>,
+    ) -> impl Future<Output = Result<(), AdmitError>> + Send;
+
+    /// Cancels reserved operations that were never dispatched and releases their reservations.
+    fn abort_before_dispatch(
+        &self,
+        ops: &[OperationId],
+    ) -> impl Future<Output = Result<Settled, BillingError>> + Send;
+
+    /// Creates the accrual's operation settled and adds its amount to the budget accounts.
+    fn accrue(&self, a: Accrual) -> impl Future<Output = Result<Settled, BillingError>> + Send;
+
+    /// Settles an uncertain operation on late evidence (`Authoritative` or `PartialEvidence`);
+    /// fenced by the evidence, not by a lease generation.
+    fn submit_evidence(
+        &self,
+        op: OperationId,
+        basis: SettlementBasis,
+        detail: UsageDetail,
+        cost: CostBreakdown,
+        evidence: serde_json::Value,
+    ) -> impl Future<Output = Result<SettleOutcome, BillingError>> + Send;
+
+    /// Takes over the lease of a dispatched or uncertain operation for `owner` (generation + 1),
+    /// fencing every later write of the previous holder (§8.7.1).
+    fn take_over(
+        &self,
+        op: OperationId,
+        owner: InstanceId,
+    ) -> impl Future<Output = Result<Lease, BillingError>> + Send;
+
+    /// Settles an uncertain operation at the manually verified amount: a `billing_resolutions`
+    /// row, no settlement basis, a `resolved` spend event.
+    fn resolve(
+        &self,
+        op: OperationId,
+        lease: Lease,
+        verified: Money,
+        evidence: serde_json::Value,
+        actor: UserId,
+    ) -> impl Future<Output = Result<SettleOutcome, BillingError>> + Send;
+
+    /// Cancels an uncertain operation verified as never executed and releases its reservation.
+    fn resolve_not_executed(
+        &self,
+        op: OperationId,
+        lease: Lease,
+        evidence: serde_json::Value,
+        actor: UserId,
+    ) -> impl Future<Output = Result<SettleOutcome, BillingError>> + Send;
+
+    /// Raises an existing account's `adjustments` by `amount` (> 0) under its lock, with a
+    /// `budget_adjustments` row and the audit record; the limit copies and their version stay.
+    fn adjust_budget(
+        &self,
+        account: AccountKey,
+        amount: Money,
+        reason: String,
+        actor: UserId,
+    ) -> impl Future<Output = Result<(), BillingError>> + Send;
+
+    /// Deployments whose hard-budget admission is paused by a contract overage (R8).
+    fn contract_pauses(
+        &self,
+    ) -> impl Future<Output = Result<BTreeSet<DeploymentId>, BillingError>> + Send;
+
+    /// Lifts a deployment's contract pause, with the audit record; no pause is a no-op.
+    fn clear_contract_pause(
+        &self,
+        deployment: DeploymentId,
+        actor: UserId,
+    ) -> impl Future<Output = Result<(), BillingError>> + Send;
+
+    /// Who `op` is billed to.
+    fn operation_scope(
+        &self,
+        op: OperationId,
+    ) -> impl Future<Output = Result<OperationScope, BillingError>> + Send;
 }

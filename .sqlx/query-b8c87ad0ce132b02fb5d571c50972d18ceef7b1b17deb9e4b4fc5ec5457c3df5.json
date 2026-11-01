@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH acc AS (\n           UPDATE budget_accounts SET adjustments = adjustments + $2, updated_at = clock_timestamp()\n            WHERE id = $1 RETURNING id)\n         INSERT INTO budget_adjustments (id, account_id, amount, reason, actor_user_id)\n         SELECT $3, acc.id, $2, $4, $5 FROM acc",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Numeric",
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b8c87ad0ce132b02fb5d571c50972d18ceef7b1b17deb9e4b4fc5ec5457c3df5"
+}
