@@ -3,12 +3,14 @@
 //! Each `BillingRepo` method is one transaction on the admission pool with the statement
 //! structure of D3 (adr_007 §1 caps, `BEGIN` counted, `COMMIT` not). The span of each
 //! transaction (`billing.admit_txn`, `billing.dispatch_txn`, `billing.settle_txn`) records
-//! `db.statements` and `db.statements_after_lock` (statements after the `budget_accounts` lock).
+//! `db.statements`, `db.statements_after_lock` (statements after the `budget_accounts` lock) and
+//! `db.lock_held_us` (from the return of the locking statement to the end of the transaction;
+//! absent when no account was locked).
 
 mod admit;
 mod settle;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use litellm_domain::billing::BillingOpState;
 use litellm_domain::ids::{InstanceId, OperationId};
@@ -57,6 +59,8 @@ struct Statements {
     total: u64,
     after_lock: u64,
     locked: bool,
+    /// When the locking statement returned.
+    lock_acquired: Option<Instant>,
 }
 
 impl Statements {
@@ -73,10 +77,21 @@ impl Statements {
         self.locked = true;
     }
 
-    /// Records the counts on the transaction's span, on success and on failure alike.
+    /// The locking statement returned: the `budget_accounts` rows are held from here until the
+    /// transaction ends.
+    fn lock_acquired(&mut self) {
+        self.lock_acquired = Some(Instant::now());
+    }
+
+    /// Records the counts, and how long the account lock was held, on the transaction's span,
+    /// on success and on failure alike. Called after the transaction ended.
     fn record(&self, span: &tracing::Span) {
         span.record("db.statements", self.total);
         span.record("db.statements_after_lock", self.after_lock);
+        if let Some(at) = self.lock_acquired {
+            let held = u64::try_from(at.elapsed().as_micros()).unwrap_or(u64::MAX);
+            span.record("db.lock_held_us", held);
+        }
     }
 }
 
@@ -85,7 +100,8 @@ impl BillingRepo for PgBillingRepo {
         let span = tracing::info_span!(
             "billing.admit_txn",
             db.statements = Empty,
-            db.statements_after_lock = Empty
+            db.statements_after_lock = Empty,
+            db.lock_held_us = Empty
         );
         let mut n = Statements::default();
         let result = admit::admit(&self.pool, b, &mut n)
@@ -117,7 +133,8 @@ impl BillingRepo for PgBillingRepo {
         let span = tracing::info_span!(
             "billing.settle_txn",
             db.statements = Empty,
-            db.statements_after_lock = Empty
+            db.statements_after_lock = Empty,
+            db.lock_held_us = Empty
         );
         let mut n = Statements::default();
         let result = settle::settle(&self.pool, b, &mut n)

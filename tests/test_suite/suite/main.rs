@@ -7,6 +7,8 @@
 
 mod harness;
 
+mod bench;
+
 mod workspace;
 
 mod xtask;

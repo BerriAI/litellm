@@ -442,29 +442,31 @@ async fn reserve(
     insert_accounts(tx, &accounts).await?;
     let ids: Vec<Uuid> = accounts.keys().copied().collect();
     n.sent_lock();
-    let locked: BTreeMap<Uuid, Locked> = sqlx::query!(
+    let rows = sqlx::query!(
         "SELECT id, hard_limit, soft_limit, policy_version, settled, reserved, adjustments
            FROM budget_accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE",
         &ids
     )
     .fetch_all(&mut **tx)
     .await
-    .map_err(persistence)?
-    .into_iter()
-    .map(|row| {
-        (
-            row.id,
-            Locked {
-                hard_limit: row.hard_limit,
-                soft_limit: row.soft_limit,
-                policy_version: row.policy_version,
-                settled: row.settled,
-                reserved: row.reserved,
-                adjustments: row.adjustments,
-            },
-        )
-    })
-    .collect();
+    .map_err(persistence)?;
+    n.lock_acquired();
+    let locked: BTreeMap<Uuid, Locked> = rows
+        .into_iter()
+        .map(|row| {
+            (
+                row.id,
+                Locked {
+                    hard_limit: row.hard_limit,
+                    soft_limit: row.soft_limit,
+                    policy_version: row.policy_version,
+                    settled: row.settled,
+                    reserved: row.reserved,
+                    adjustments: row.adjustments,
+                },
+            )
+        })
+        .collect();
     for (load, id) in loads.iter().zip(&scope_accounts) {
         let row = locked
             .get(id)

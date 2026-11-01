@@ -185,6 +185,7 @@ async fn decide_and_write(
         .collect();
     n.sent_lock();
     let held = lock_accounts(tx, &billable).await?;
+    n.lock_acquired();
     let plan = Plan::of(&applied, &held)?;
     n.sent();
     write_settlement(tx, &applied, &plan).await?;
