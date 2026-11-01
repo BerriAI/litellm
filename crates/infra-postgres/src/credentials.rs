@@ -3,7 +3,9 @@
 
 use litellm_domain::ids::{CredentialId, OrgId};
 use litellm_ports::config::ConfigScope;
-use litellm_ports::credentials::{CredentialRepo, CredentialRepoError, NewCredential};
+use litellm_ports::credentials::{
+    CredentialOwner, CredentialRepo, CredentialRepoError, NewCredential,
+};
 use litellm_ports::secrets::SealedRecord;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -85,6 +87,7 @@ impl CredentialRepo for PgCredentialRepo {
         &self,
         id: CredentialId,
         expected_version: u64,
+        owner: &CredentialOwner,
         sealed: &SealedRecord,
     ) -> Result<u64, CredentialRepoError> {
         let expected = i64::try_from(expected_version).map_err(|_| db("version out of range"))?;
@@ -92,12 +95,16 @@ impl CredentialRepo for PgCredentialRepo {
         let row = sqlx::query!(
             "UPDATE credentials SET ciphertext = $3, wrapped_dek = $4, kek_id = $5, \
              version = version + 1, updated_at = now() WHERE id = $1 AND version = $2 \
-             RETURNING owner_org, version",
+             AND owner_org IS NOT DISTINCT FROM $6 AND owner_user_id IS NOT DISTINCT FROM $7 \
+             AND credential_kind = $8 RETURNING owner_org, version",
             to_uuid(id.ulid()),
             expected,
             sealed.ciphertext,
             sealed.wrapped_dek,
-            sealed.kek_id.0
+            sealed.kek_id.0,
+            owner_org_uuid(&owner.scope),
+            owner.owner_user.map(|u| to_uuid(u.ulid())),
+            owner.kind.name()
         )
         .fetch_optional(&mut *tx)
         .await

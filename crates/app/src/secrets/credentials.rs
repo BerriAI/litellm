@@ -8,7 +8,9 @@ use litellm_domain::credential::{
 };
 use litellm_domain::ids::{CredentialId, UserId};
 use litellm_ports::config::{ConfigScope, CredentialRow};
-use litellm_ports::credentials::{CredentialRepo, CredentialRepoError, NewCredential};
+use litellm_ports::credentials::{
+    CredentialOwner, CredentialRepo, CredentialRepoError, NewCredential,
+};
 use litellm_ports::secrets::{Envelope, EnvelopeError, KekId};
 use ulid::Ulid;
 use zeroize::Zeroizing;
@@ -80,8 +82,10 @@ impl<R: CredentialRepo, E: Envelope> CredentialService<R, E> {
         Ok(id)
     }
 
-    /// Replaces the payload of `id` if it is still at `expected_version`, then drops every
-    /// cached plaintext of the credential. Returns the new version.
+    /// Replaces the payload of `id` if it is still at `expected_version` and stored with
+    /// exactly the `scope`, `owner_user` and `kind` the payload was validated against (any
+    /// mismatch is `VersionConflict`), then drops every cached plaintext of the credential.
+    /// Returns the new version.
     #[allow(clippy::too_many_arguments)]
     pub async fn update_payload(
         &self,
@@ -99,13 +103,24 @@ impl<R: CredentialRepo, E: Envelope> CredentialService<R, E> {
             .seal(active_kek, &credential_aad(id), payload_json)?;
         let version = self
             .repo
-            .replace_sealed(id, expected_version, &sealed)
+            .replace_sealed(
+                id,
+                expected_version,
+                &CredentialOwner {
+                    scope,
+                    owner_user,
+                    kind,
+                },
+                &sealed,
+            )
             .await?;
         self.cache.evict_credential(id).await;
         Ok(version)
     }
 
-    /// Decrypts and parses the payload of `row`; plaintext is cached per `(id, version)`.
+    /// Decrypts and parses the payload of `row`; plaintext is cached per `(id, version)`. Opening
+    /// a row from a stale snapshot can re-cache an old version until the cache TTL; that entry
+    /// is never served for the new version.
     pub async fn open(
         &self,
         row: &CredentialRow,

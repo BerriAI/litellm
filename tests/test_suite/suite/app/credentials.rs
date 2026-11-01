@@ -398,6 +398,67 @@ async fn update_with_stale_version_or_invalid_scope_changes_nothing() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
+async fn update_cannot_claim_another_scope_or_kind_for_a_stored_credential() {
+    bounded(async {
+        let h = harness("cred_svc_update_owner").await;
+        let org = h.org("acme").await;
+        let key = random_key();
+        let id = h
+            .create_api_key(ConfigScope::Org(org), "k", &key)
+            .await
+            .unwrap();
+        let before = h.row(id).await;
+        let revisions = h.source.read_revisions().await.unwrap();
+        let reference: &[u8] = br#"{"api_key":"secret://env/OPENAI_API_KEY"}"#;
+
+        // Global scope accepts external references, but the stored credential belongs to an org.
+        let as_global = h
+            .service
+            .update_payload(
+                id,
+                1,
+                CredentialKind::ApiKey,
+                ConfigScope::Global,
+                None,
+                reference,
+                &kek(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            as_global,
+            CredentialServiceError::Repo(CredentialRepoError::VersionConflict)
+        );
+        // The payload is valid for azure_api_key, but the stored kind is api_key.
+        let as_other_kind = h
+            .service
+            .update_payload(
+                id,
+                1,
+                CredentialKind::AzureApiKey,
+                ConfigScope::Org(org),
+                None,
+                api_key_json("other").as_bytes(),
+                &kek(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            as_other_kind,
+            CredentialServiceError::Repo(CredentialRepoError::VersionConflict)
+        );
+
+        let after = h.row(id).await;
+        assert_eq!(after, before);
+        assert_eq!(h.source.read_revisions().await.unwrap(), revisions);
+        assert_eq!(exposed_api_key(&h.service.open(&after).await.unwrap()), key);
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
 async fn duplicate_name_in_same_owner_is_rejected() {
     bounded(async {
         let h = harness("cred_svc_duplicate").await;
