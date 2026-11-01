@@ -41,12 +41,12 @@ tracing.workspace = true
 axum.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 litellm-util.workspace = true
 litellm-domain.workspace = true
 serde.workspace = true
-toml.workspace = true
 rstest.workspace = true
 proptest.workspace = true
 tokio-util.workspace = true
