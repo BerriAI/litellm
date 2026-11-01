@@ -620,6 +620,14 @@ pub enum UsageDetail {
 | `ProvisionedSeconds` | `total_non_stream` 超时（非流式）；流式不可界定 → 硬预算拒绝 |
 | `requests` | 1 |
 
+**实现期回写（P2，D24-a / D24-b）** **[设计方决定]**：
+
+- `BoundUnit` 覆盖 `Usage` 全部 token 字段与全部 `ServiceUnit` 种类，另含 `ServerToolCalls`。
+- **共享上限的 token 组（D24-a）**：同组成员共享一个上游上限，整个上限记在"计价后总费用最高"的成员上——对每个候选分配用 `price_upper_bound`（非 off-peak、按请求的服务档与输入总量决定的 prompt 价格带）计价，取最高者，平局取组内第一个成员，参与分配的成员无价格则整组 `Unboundable`。输出组 = text + reasoning（请求允许该模态时再加 audio / image 输出 token）共享 `output_cap × n`；输入组 = uncached + cache_write 共享 `input_tokens`；cache_read 只会降低费用，按 0 界定。
+- **暂无规则的单位**：`AudioIn`、`ImageIn`、`VideoIn`、`Citation`、`AudioOutSeconds`、`VideoInSeconds`、`ComputerUseTokensIn/Out`、`DbuTokensIn/Out` 返回 `Unboundable { reason: "no_rule" }`，由 P3/P5 适配器补规则；调用方必须为请求携带的其余模态逐一调用 `unit_upper_bound`，否则它们不进入上界。
+- **server tool（D24-b，fail-closed）**：按目录行的 `web_search_billing_unit` 决定——按 prompt 计价的行，每个声明的工具记 1 次；按 query 计价的行取请求的 `server_tool_max_calls`，缺失则 `Unboundable { reason: "missing_input" }`（硬预算下拒绝）。调用方在 `price_upper_bound` 前把次数写入每个声明工具的 `usage.server_tool_calls`。`file_search` 是服务单位，沿用 `FileSearchCalls` 规则。
+- `Auto` 图片档在入口全部基础档在线单价（分档与扁平 `output_cost_per_image`）中取最高；`Unboundable.unit` 对 price_missing 使用每个 InputUnit / OutputUnit / Feature 变体的静态标签。
+
 ### 6.5 领域错误
 
 `DomainError`（领域规则错误）：`Unauthenticated`、`Forbidden`、`BudgetExceeded{scope}`、`RateLimited{scope, retry_after}`、`ModelNotFound`、`ModelNotAllowed`、`ContextWindowExceeded`、`ContentPolicy`、`InvalidRequest`、`EndUserCapacityExceeded`、`PreviousResponseNotCompleted`、`PinnedTargetUnavailable`、`SecretAlreadyIssued`、`CascadeConflict`、`IdempotencyMismatch`。
