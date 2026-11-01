@@ -111,3 +111,34 @@ fn skip_log_is_truncated_once_per_process() {
     assert!(path.exists());
     assert_eq!(live::skip_log().unwrap(), path); // 同一进程内不再截断
 }
+
+#[test]
+fn concurrent_skip_records_stay_whole_rows() {
+    const THREADS: usize = 16;
+    const ROWS_PER_THREAD: usize = 50;
+    let dir = litellm_test_suite::dist_dir("harness_live_parallel").unwrap();
+    let log = dir.join("skipped.tsv");
+    std::fs::File::create(&log).unwrap();
+    let long_dep = "LITELLM_TEST_NEVER_SET_".to_owned() + &"X".repeat(2048);
+    std::thread::scope(|scope| {
+        for t in 0..THREADS {
+            let (log, long_dep) = (&log, &long_dep);
+            scope.spawn(move || {
+                for i in 0..ROWS_PER_THREAD {
+                    let name = format!("harness::parallel_{t}_{i}");
+                    let missing = [long_dep.as_str()];
+                    assert!(!live::evaluate(live::TestMode::Local, &name, &missing, log).unwrap());
+                }
+            });
+        }
+    });
+    let content = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(lines.len(), THREADS * ROWS_PER_THREAD);
+    let mut names = std::collections::BTreeSet::new();
+    for line in lines {
+        let (name, rest) = line.split_once('\t').unwrap();
+        assert_eq!(rest, format!("missing: {long_dep}"));
+        assert!(names.insert(name.to_owned()), "duplicate row {name}");
+    }
+}
