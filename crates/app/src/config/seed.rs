@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::str::FromStr;
 
 use litellm_domain::credential::{
     CredentialError, CredentialKind, credential_aad, parse_payload, validate_scope,
@@ -33,20 +34,21 @@ pub struct SeedDocument {
     pub deployments: Vec<SeedDeployment>,
 }
 
-/// A `[[credentials]]` entry. `payload` holds secrets, so `Debug` omits it.
+/// A `[[credentials]]` entry. `kind` and `payload` are kept untyped until [`validate`]: a TOML
+/// type error quotes the offending value, and a secret pasted into either key must not surface.
+/// `Debug` omits both.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeedCredential {
     pub name: String,
-    pub kind: CredentialKind,
-    pub payload: toml::Table,
+    pub kind: String,
+    pub payload: toml::Value,
 }
 
 impl fmt::Debug for SeedCredential {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SeedCredential")
             .field("name", &self.name)
-            .field("kind", &self.kind)
             .finish_non_exhaustive()
     }
 }
@@ -78,8 +80,8 @@ fn enabled_by_default() -> bool {
 /// Why a seed file was rejected or its import failed. No variant carries a payload value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SeedError {
-    /// Not valid TOML, or a key or type the seed format does not allow; the text locates it by
-    /// line and never quotes the source.
+    /// Not valid TOML, or a key or type the seed format does not allow outside credential
+    /// `kind` and `payload`; the text locates it by line and never quotes the source file.
     #[error("invalid seed file: {0}")]
     Toml(String),
     #[error("seed credential `{name}`: {error}")]
@@ -114,11 +116,24 @@ pub fn seed_sha256(text: &str) -> String {
     hex::encode(Sha256::digest(text.as_bytes()))
 }
 
-fn payload_json(credential: &SeedCredential) -> Result<Vec<u8>, SeedError> {
-    serde_json::to_vec(&credential.payload).map_err(|e| SeedError::Credential {
+fn rejected(credential: &SeedCredential, reason: &str) -> SeedError {
+    SeedError::Credential {
         name: credential.name.clone(),
-        error: CredentialError::Json(format!("{:?}", e.classify())),
-    })
+        error: CredentialError::Json(reason.to_owned()),
+    }
+}
+
+fn credential_kind(credential: &SeedCredential) -> Result<CredentialKind, SeedError> {
+    CredentialKind::from_str(&credential.kind)
+        .map_err(|_| rejected(credential, "`kind` is not a known credential kind"))
+}
+
+fn payload_json(credential: &SeedCredential) -> Result<Vec<u8>, SeedError> {
+    if !credential.payload.is_table() {
+        return Err(rejected(credential, "`payload` must be a table"));
+    }
+    serde_json::to_vec(&credential.payload)
+        .map_err(|e| rejected(credential, &format!("{:?}", e.classify())))
 }
 
 fn unique<'a>(
@@ -159,7 +174,8 @@ pub fn validate(doc: &SeedDocument) -> Result<(), SeedError> {
             name: credential.name.clone(),
             error,
         };
-        let payload = parse_payload(credential.kind, &payload_json(credential)?).map_err(reject)?;
+        let kind = credential_kind(credential)?;
+        let payload = parse_payload(kind, &payload_json(credential)?).map_err(reject)?;
         validate_scope(&payload, &ConfigScope::Global, None).map_err(reject)?;
     }
     for deployment in &doc.deployments {
@@ -233,7 +249,7 @@ impl<R: SeedRepo, E: Envelope> SeedImporter<R, E> {
                 scope: ConfigScope::Global,
                 owner_user: None,
                 name: seed.name.clone(),
-                kind: seed.kind,
+                kind: credential_kind(seed)?,
                 allowed_provider: None,
                 allowed_origins: Vec::new(),
                 sealed,

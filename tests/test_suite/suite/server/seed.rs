@@ -262,6 +262,78 @@ async fn check_config_validates_seed_offline() {
     assert_eq!(code, Some(2), "{stderr}");
     assert!(stderr.contains("twin"), "{stderr}");
 
+    for (case, text) in [
+        (
+            "server_seed_check_secret_payload",
+            format!("[[credentials]]\nname = \"c\"\nkind = \"api_key\"\npayload = \"{API_KEY}\"\n"),
+        ),
+        (
+            "server_seed_check_secret_kind",
+            format!("[[credentials]]\nname = \"c\"\nkind = \"{API_KEY}\"\npayload = {{}}\n"),
+        ),
+    ] {
+        let (code, _, stderr) = check_seed(case, &config, &text);
+        assert_eq!(code, Some(2), "{stderr}");
+        assert!(stderr.contains("`c`"), "{stderr}");
+        assert!(!stderr.contains(API_KEY), "{stderr}");
+    }
+
     let (code, _, stderr) = check_seed("server_seed_check_syntax", &config, "not toml [");
     assert_eq!(code, Some(2), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn secret_in_seed_never_reaches_startup_output() {
+    let fx = Fixture::new("server_seed_secret_start");
+    let mut config = fx.config();
+    let text =
+        format!("[[credentials]]\nname = \"c\"\nkind = \"{API_KEY}\"\npayload = \"{API_KEY}\"\n");
+    set(
+        &mut config,
+        "seed.path",
+        toml::Value::String(write_seed("server_seed_secret_start", &text)),
+    );
+    let mut server = fx.spawn("server_seed_secret_start", &config, &[]);
+    let status = server.wait_exit(STARTUP).await.unwrap();
+    assert_eq!(status.code(), Some(2), "{}", server.output_text());
+    assert!(!server.output_text().contains(API_KEY));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn pre_existing_name_refuses_to_start_with_a_conflict() {
+    let fx = Fixture::new("server_seed_conflict");
+    let pool = fx.db.pool().await.unwrap();
+    sqlx::query!(
+        "INSERT INTO model_groups (id, name) VALUES ($1, 'gpt-4o')",
+        to_uuid(ulid::Ulid::new())
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let mut config = fx.config();
+    set(
+        &mut config,
+        "seed.path",
+        toml::Value::String(write_seed("server_seed_conflict", &seed_text())),
+    );
+    let mut server = fx.spawn("server_seed_conflict", &config, &[]);
+    let status = server.wait_exit(STARTUP).await.unwrap();
+    assert_eq!(status.code(), Some(2), "{}", server.output_text());
+    let failed = server
+        .wait_for_log(|line| line["message"] == "startup_failed", STARTUP)
+        .await
+        .unwrap();
+    assert_eq!(
+        super::str_field(&failed, "error_kind"),
+        Some("seed_conflict")
+    );
+    assert!(
+        super::str_field(&failed, "error")
+            .unwrap()
+            .contains("gpt-4o")
+    );
+    assert!(!server.output_text().contains(API_KEY));
 }

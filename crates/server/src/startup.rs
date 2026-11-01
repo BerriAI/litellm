@@ -47,7 +47,7 @@ use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
 use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind};
 use litellm_ports::clock::Clock;
-use litellm_ports::config::SnapshotError;
+use litellm_ports::config::{SeedRepoError, SnapshotError};
 use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, Role};
 use litellm_ports::secrets::{KekStore, WrappedDekRepo};
 use litellm_util::secret::SecretValue;
@@ -483,7 +483,9 @@ async fn postgres(
 
 fn seed_failure(error: SeedError) -> StartupError {
     let (exit, kind) = match &error {
-        SeedError::Repo(_) => (Exit::Dependency, "postgres_error"),
+        SeedError::Repo(SeedRepoError::NameConflict { .. }) => (Exit::Config, "seed_conflict"),
+        SeedError::Repo(SeedRepoError::StaleKek) => (Exit::Dependency, "seed_stale_kek"),
+        SeedError::Repo(SeedRepoError::Db(_)) => (Exit::Dependency, "postgres_error"),
         SeedError::Envelope(_) => (Exit::Other, "seed_seal_failed"),
         _ => (Exit::Config, "seed_invalid"),
     };

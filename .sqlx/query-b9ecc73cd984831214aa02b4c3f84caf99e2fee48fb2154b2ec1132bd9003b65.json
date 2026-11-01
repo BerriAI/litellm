@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO model_groups (id, name) VALUES ($1, 'gpt-4o')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b9ecc73cd984831214aa02b4c3f84caf99e2fee48fb2154b2ec1132bd9003b65"
+}
