@@ -15,7 +15,7 @@ use crate::policy::UrlPolicy;
 use crate::resolver::{NameResolver, PolicyResolver, SystemResolver};
 
 /// Settings shared by every pooled client.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpConfig {
     /// TCP + TLS connect timeout.
     pub connect_timeout: Duration,
@@ -29,6 +29,20 @@ pub struct HttpConfig {
     pub proxy: Option<Url>,
     /// `User-Agent` header value.
     pub user_agent: String,
+}
+
+// Manual: the proxy prints as scheme://host:port only (no userinfo, path or query).
+impl fmt::Debug for HttpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpConfig")
+            .field("connect_timeout", &self.connect_timeout)
+            .field("request_timeout", &self.request_timeout)
+            .field("pool_idle_timeout", &self.pool_idle_timeout)
+            .field("max_clients", &self.max_clients)
+            .field("proxy", &self.proxy.as_ref().and_then(PoolKey::origin_of))
+            .field("user_agent", &self.user_agent)
+            .finish()
+    }
 }
 
 impl Default for HttpConfig {
@@ -60,7 +74,7 @@ impl ClientIdentity {
         combined.push(b'\n');
         combined.extend_from_slice(key);
         let identity = reqwest::Identity::from_pem(&combined)
-            .map_err(|e| HttpError::Tls(chain_message(&e)))?;
+            .map_err(|e| HttpError::Tls(chain_message(&e.without_url())))?;
         let mut hasher = Sha256::new();
         // Length prefix keeps (chain, key) pairs with a shifted boundary distinct.
         hasher.update((cert_chain_pem.len() as u64).to_be_bytes());
@@ -193,6 +207,12 @@ impl HttpClients {
         resolver: Arc<dyn NameResolver>,
     ) -> Result<Self, HttpError> {
         if let Some(proxy) = &cfg.proxy {
+            // Proxy credentials must come from a secret reference, never from the config URL.
+            if !proxy.username().is_empty() || proxy.password().is_some() {
+                return Err(HttpError::Build(
+                    "proxy url must not carry userinfo".to_owned(),
+                ));
+            }
             reqwest::Proxy::all(proxy.as_str()).map_err(proxy_error)?;
         }
         let capacity = u64::try_from(cfg.max_clients)
@@ -240,7 +260,7 @@ impl HttpClients {
         }
         let inner = builder
             .build()
-            .map_err(|e| HttpError::Build(chain_message(&e)))?;
+            .map_err(|e| HttpError::Build(chain_message(&e.without_url())))?;
         Ok(OutboundClient {
             inner,
             key: Arc::new(key.clone()),

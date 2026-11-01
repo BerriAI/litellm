@@ -346,7 +346,8 @@ async fn environment_proxy_variables_are_ignored() {
             format!("http://127.0.0.1:{}", target.port()),
         )
         .env_remove("NO_PROXY")
-        .env_remove("no_proxy");
+        .env_remove("no_proxy")
+        .kill_on_drop(true);
     for var in [
         "HTTP_PROXY",
         "http_proxy",
@@ -357,7 +358,10 @@ async fn environment_proxy_variables_are_ignored() {
     ] {
         child.env(var, &proxy_url);
     }
-    let out = child.output().await.unwrap();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(60), child.output())
+        .await
+        .expect("child test process timed out after 60s")
+        .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "child failed: {stdout}");
     assert!(stdout.contains("1 passed"), "{stdout}");
@@ -451,4 +455,35 @@ async fn errors_and_responses_never_contain_the_request_url() {
         .await
         .unwrap();
     assert_no_secret(format!("{resp:?}"));
+}
+
+#[test]
+fn proxy_userinfo_is_rejected_without_echo() {
+    let cfg = HttpConfig {
+        proxy: Some(url::Url::parse("http://user:SECRET-PW@127.0.0.1:3128").unwrap()),
+        ..HttpConfig::default()
+    };
+    let err = HttpClients::new(cfg).unwrap_err();
+    assert!(matches!(err, HttpError::Build(_)), "{err:?}");
+    let text = format!("{err} {err:?}");
+    assert!(
+        !text.contains("SECRET-PW") && !text.contains("user:"),
+        "{text}"
+    );
+}
+
+#[test]
+fn config_debug_prints_only_the_proxy_origin() {
+    let cfg = HttpConfig {
+        proxy: Some(
+            url::Url::parse("http://user:SECRET-PW@proxy.example:3128/path?q=SECRET-Q#SECRET-F")
+                .unwrap(),
+        ),
+        ..HttpConfig::default()
+    };
+    let text = format!("{cfg:?}");
+    assert!(text.contains("http://proxy.example:3128"), "{text}");
+    for leaked in ["SECRET", "user:", "/path"] {
+        assert!(!text.contains(leaked), "{leaked} in {text}");
+    }
 }
