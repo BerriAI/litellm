@@ -1,6 +1,7 @@
 use litellm_infra_cloud_auth::CloudAuthError;
 use litellm_infra_cloud_auth::gcp::GcpAuth;
-use litellm_test_suite::live;
+use litellm_test_suite::http_fixture::generate_identity;
+use litellm_test_suite::{dist_dir, live};
 use litellm_util::secret::SecretValue;
 
 const SCOPES: &[&str] = &["https://www.googleapis.com/auth/cloud-platform"];
@@ -73,6 +74,16 @@ async fn gcp_service_account_token_fetch() {
 
 #[tokio::test]
 async fn application_default_never_falls_back_to_the_gcloud_cli() {
+    // Reaches the metadata server address, so it needs network access.
+    if live::require(
+        "infra_cloud_auth::gcp::application_default_never_falls_back_to_the_gcloud_cli",
+        &["LITELLM_TEST_NETWORK"],
+    )
+    .unwrap()
+    .is_none()
+    {
+        return;
+    }
     // Only GOOGLE_APPLICATION_CREDENTIALS and the metadata server are consulted. With neither
     // available the error is `Credentials`; the gcloud-CLI provider (a child process) is not
     // part of the chain, which is what `gcp_auth::provider()` would add.
@@ -86,4 +97,46 @@ async fn application_default_never_falls_back_to_the_gcloud_cli() {
         .unwrap_err();
     assert!(matches!(err, CloudAuthError::Credentials(_)), "{err:?}");
     assert!(!err.to_string().to_lowercase().contains("gcloud"), "{err}");
+}
+
+/// A real-shaped service account key file (RSA key generated with openssl) in `dist/`.
+fn write_sa_file(case: &str, token_uri: &str) -> std::path::PathBuf {
+    let dir = dist_dir(case).unwrap();
+    let (_cert, key) = generate_identity(&dir, "sa").unwrap();
+    let json = serde_json::json!({
+        "type": "service_account",
+        "project_id": "p",
+        "private_key": key,
+        "client_email": "sa@p.iam.gserviceaccount.com",
+        "token_uri": token_uri,
+    });
+    let path = dir.join("sa.json");
+    std::fs::write(&path, json.to_string()).unwrap();
+    path
+}
+
+#[test]
+fn credentials_file_token_uri_must_be_a_google_https_endpoint() {
+    // GOOGLE_APPLICATION_CREDENTIALS files get the same `token_uri` check as pasted JSON.
+    let evil = write_sa_file("gcp_sa_file_evil", "https://evil.example/token");
+    let err = GcpAuth::from_credentials_file(&evil, SCOPES).err().unwrap();
+    assert!(
+        matches!(&err, CloudAuthError::InvalidServiceAccount(m) if m.contains("token_uri")),
+        "{err:?}"
+    );
+    assert!(!err.to_string().contains("evil.example"), "{err}");
+
+    let good = write_sa_file("gcp_sa_file_good", "https://oauth2.googleapis.com/token");
+    assert!(GcpAuth::from_credentials_file(&good, SCOPES).is_ok());
+}
+
+#[test]
+fn missing_credentials_file_is_rejected_with_a_fixed_message() {
+    let path = dist_dir("gcp_sa_file_missing").unwrap().join("absent.json");
+    let err = GcpAuth::from_credentials_file(&path, SCOPES).err().unwrap();
+    assert!(
+        matches!(err, CloudAuthError::InvalidServiceAccount(_)),
+        "{err:?}"
+    );
+    assert!(!err.to_string().contains("absent.json"), "{err}");
 }
