@@ -1,7 +1,6 @@
 //! Price data types lowered from a catalog entry (spec §6.4, §8.8).
 //! Rates are always per single usage unit; tier and band selection with fallback live on `Prices`.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
@@ -370,15 +369,15 @@ impl Prices {
             .map(|(price, rate)| (&price.meter, *rate))
     }
 
-    /// These prices with the off-peak overlay removed; borrowed when there is none.
-    pub fn without_off_peak(&self) -> Cow<'_, Prices> {
-        if self.off_peak.is_none() {
-            return Cow::Borrowed(self);
-        }
-        Cow::Owned(Prices {
-            off_peak: None,
-            ..self.clone()
-        })
+    /// The highest rate of `meter` over every channel, tier and band, or of its fallback meter
+    /// when it has none: the dearest the meter can bill.
+    pub fn max_rate(&self, meter: &Meter) -> Option<UnitPrice> {
+        self.rates
+            .iter()
+            .filter(|(price, _)| price.meter == *meter)
+            .map(|(_, rate)| *rate)
+            .max()
+            .or_else(|| self.max_rate(&meter.fallback()?))
     }
 
     pub fn off_peak(&self) -> Option<&OffPeak> {
@@ -481,7 +480,28 @@ impl Prices {
         band: Band,
         at: jiff::Timestamp,
     ) -> Option<ChannelRate> {
-        let off_peak = self.active_off_peak(at);
+        self.rate_with_overlay(meter, channel, tier, band, self.active_off_peak(at))
+    }
+
+    /// `billed_rate` ignoring the off-peak overlay: the rate outside every off-peak window.
+    pub fn peak_rate(
+        &self,
+        meter: &Meter,
+        channel: Channel,
+        tier: RateTier,
+        band: Band,
+    ) -> Option<ChannelRate> {
+        self.rate_with_overlay(meter, channel, tier, band, None)
+    }
+
+    fn rate_with_overlay(
+        &self,
+        meter: &Meter,
+        channel: Channel,
+        tier: RateTier,
+        band: Band,
+        off_peak: Option<&OffPeakRates>,
+    ) -> Option<ChannelRate> {
         [channel, Channel::Online].into_iter().find_map(|served| {
             self.rate_on_channel(meter, served, tier, band, off_peak)
                 .map(|price| ChannelRate { price, served })

@@ -6,11 +6,13 @@ use std::collections::BTreeMap;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::cost::apply::{PricingContext, apply};
-use crate::cost::meter::{Meter, OutputUnit};
+use crate::cost::apply::{CostError, PricingContext, apply_peak, metered};
+use crate::cost::meter::CacheReadMode;
+use crate::cost::meter::{Feature, InputUnit, Meter, OutputUnit, TokenKind};
 use crate::cost::price::{Adjustments, Prices};
 use crate::cost::version::PriceVersion;
-use crate::money::{Money, Quantity};
+use crate::money::{Money, MoneyError, Quantity};
+use crate::usage::normalize::UsageError;
 use crate::usage::{ImageQuality, ImageSize, ServiceUnit, Usage};
 
 /// Why a cost cannot be bounded; a hard-budget scope rejects the call at admission.
@@ -25,6 +27,7 @@ const MISSING_INPUT: &str = "missing_input";
 const OVERFLOW: &str = "overflow";
 const BYTES_PER_SECOND_DIVISOR: Decimal = Decimal::ONE_THOUSAND;
 const RERANK_DOCUMENTS_PER_UNIT: u64 = 100;
+const REQUESTS_PER_CALL: u64 = 1;
 
 /// The image tier a request selects; `Auto` bills the highest tier of the entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,13 +69,30 @@ pub struct BoundInputs {
     pub sandbox_max_session_seconds: Option<u64>,
     pub provisioned_timeout_seconds: Option<Decimal>,
     pub streaming: bool,
+    /// The request allows audio output tokens (they share `output_cap`).
+    pub audio_output: bool,
+    /// The request allows image output tokens (they share `output_cap`).
+    pub image_output: bool,
 }
 
 /// A bounded dimension: the token groups and one per `ServiceUnit` kind, plus `requests`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BoundUnit {
-    InputTokens,
-    OutputTokens,
+    InputUncached,
+    CacheRead,
+    CacheWrite5m,
+    CacheWrite1h,
+    CacheWrite12h,
+    OutputText,
+    OutputReasoning,
+    AudioIn,
+    AudioOut,
+    ImageIn,
+    ImageOut,
+    VideoIn,
+    CacheReadAudio,
+    CacheReadImage,
+    Citation,
     ImageCount,
     ImagePixels,
     AudioInSeconds,
@@ -93,14 +113,33 @@ pub enum BoundUnit {
     SandboxSeconds,
     SandboxSessions,
     ProvisionedSeconds,
+    AudioOutSeconds,
+    VideoInSeconds,
+    ComputerUseTokensIn,
+    ComputerUseTokensOut,
+    DbuTokensIn,
+    DbuTokensOut,
     Requests,
 }
 
 impl BoundUnit {
     pub fn name(&self) -> &'static str {
         match self {
-            BoundUnit::InputTokens => "input_uncached",
-            BoundUnit::OutputTokens => "output_text",
+            BoundUnit::InputUncached => "input_uncached",
+            BoundUnit::CacheRead => "cache_read",
+            BoundUnit::CacheWrite5m => "cache_write_5m",
+            BoundUnit::CacheWrite1h => "cache_write_1h",
+            BoundUnit::CacheWrite12h => "cache_write_12h",
+            BoundUnit::OutputText => "output_text",
+            BoundUnit::OutputReasoning => "output_reasoning",
+            BoundUnit::AudioIn => "audio_in",
+            BoundUnit::AudioOut => "audio_out",
+            BoundUnit::ImageIn => "image_in",
+            BoundUnit::ImageOut => "image_out",
+            BoundUnit::VideoIn => "video_in",
+            BoundUnit::CacheReadAudio => "cache_read_audio",
+            BoundUnit::CacheReadImage => "cache_read_image",
+            BoundUnit::Citation => "citation",
             BoundUnit::ImageCount => "image_count",
             BoundUnit::ImagePixels => "image_pixels",
             BoundUnit::AudioInSeconds => "audio_in_seconds",
@@ -121,6 +160,12 @@ impl BoundUnit {
             BoundUnit::SandboxSeconds => "sandbox_seconds",
             BoundUnit::SandboxSessions => "sandbox_sessions",
             BoundUnit::ProvisionedSeconds => "provisioned_seconds",
+            BoundUnit::AudioOutSeconds => "audio_out_seconds",
+            BoundUnit::VideoInSeconds => "video_in_seconds",
+            BoundUnit::ComputerUseTokensIn => "computer_use_tokens_in",
+            BoundUnit::ComputerUseTokensOut => "computer_use_tokens_out",
+            BoundUnit::DbuTokensIn => "dbu_tokens_in",
+            BoundUnit::DbuTokensOut => "dbu_tokens_out",
             BoundUnit::Requests => "requests",
         }
     }
@@ -149,14 +194,27 @@ impl BoundUnit {
 pub fn unit_upper_bound(unit: BoundUnit, inp: &BoundInputs) -> Result<Quantity, Unboundable> {
     let count = |n: u64| Ok(Quantity::from_u64(n));
     match unit {
-        BoundUnit::InputTokens => count(unit.need(inp.input_tokens)?),
-        BoundUnit::OutputTokens => {
-            let cap = unit.need(inp.output_cap)?;
-            if inp.n == 0 {
-                return Err(unit.fail("invalid_n"));
-            }
-            count(unit.mul(cap, u64::from(inp.n))?)
-        }
+        // Input groups share `input_tokens`; each member alone is bounded by the whole count.
+        BoundUnit::InputUncached
+        | BoundUnit::CacheWrite5m
+        | BoundUnit::CacheWrite1h
+        | BoundUnit::CacheWrite12h => count(unit.need(inp.input_tokens)?),
+        // A cache read can only lower the cost of the input it replaces.
+        BoundUnit::CacheRead | BoundUnit::CacheReadAudio | BoundUnit::CacheReadImage => count(0),
+        BoundUnit::OutputText | BoundUnit::OutputReasoning => count(output_tokens(unit, inp)?),
+        BoundUnit::AudioOut => count(modal_output_tokens(unit, inp, inp.audio_output)?),
+        BoundUnit::ImageOut => count(modal_output_tokens(unit, inp, inp.image_output)?),
+        // No rule yet: the adapters define these bounds in P3/P5 (D24-a).
+        BoundUnit::AudioIn
+        | BoundUnit::ImageIn
+        | BoundUnit::VideoIn
+        | BoundUnit::Citation
+        | BoundUnit::AudioOutSeconds
+        | BoundUnit::VideoInSeconds
+        | BoundUnit::ComputerUseTokensIn
+        | BoundUnit::ComputerUseTokensOut
+        | BoundUnit::DbuTokensIn
+        | BoundUnit::DbuTokensOut => Err(unit.fail("no_rule")),
         BoundUnit::ImageCount => count(u64::from(unit.need(inp.image_n)?)),
         BoundUnit::ImagePixels => {
             let (width, height) = unit.need(inp.image_pixels)?;
@@ -182,9 +240,8 @@ pub fn unit_upper_bound(unit: BoundUnit, inp: &BoundInputs) -> Result<Quantity, 
             count(unit.mul(documents.div_ceil(RERANK_DOCUMENTS_PER_UNIT), queries)?)
         }
         BoundUnit::StorageGbDays => count(0),
-        BoundUnit::CodeInterpreterSessions | BoundUnit::SandboxSessions | BoundUnit::Requests => {
-            count(1)
-        }
+        BoundUnit::CodeInterpreterSessions | BoundUnit::SandboxSessions => count(1),
+        BoundUnit::Requests => count(REQUESTS_PER_CALL),
         BoundUnit::FileSearchCalls => count(unit.need(inp.file_search_max_calls)?),
         BoundUnit::TrainingTokens => count(unit.need(inp.training_tokens_times_epochs)?),
         BoundUnit::GuardrailUnits => {
@@ -207,6 +264,28 @@ pub fn unit_upper_bound(unit: BoundUnit, inp: &BoundInputs) -> Result<Quantity, 
     }
 }
 
+/// `output_cap x n`, the output the request can produce.
+fn output_tokens(unit: BoundUnit, inp: &BoundInputs) -> Result<u64, Unboundable> {
+    let cap = unit.need(inp.output_cap)?;
+    if inp.n == 0 {
+        return Err(unit.fail("invalid_n"));
+    }
+    unit.mul(cap, u64::from(inp.n))
+}
+
+/// Audio or image output tokens: the output bound when the request allows the modality, else 0.
+fn modal_output_tokens(
+    unit: BoundUnit,
+    inp: &BoundInputs,
+    allowed: bool,
+) -> Result<u64, Unboundable> {
+    if allowed {
+        output_tokens(unit, inp)
+    } else {
+        Ok(0)
+    }
+}
+
 /// The container-header duration, else `bytes x 8 / 8000` (8 kbps), capped by the provider maximum.
 fn audio_seconds(unit: BoundUnit, inp: &BoundInputs) -> Result<Quantity, Unboundable> {
     let seconds = match (inp.audio_seconds, inp.audio_bytes) {
@@ -220,8 +299,11 @@ fn audio_seconds(unit: BoundUnit, inp: &BoundInputs) -> Result<Quantity, Unbound
     )
 }
 
-/// The `ImageCount` service unit a request's image tier selects; `Auto` takes the entry's
-/// highest-priced size (the quality has no price dimension, so it is labelled `auto`).
+/// The `ImageCount` service unit a request's image tier selects. `Auto` takes the highest of the
+/// entry's base-tier online image rates, sized and flat (`output_cost_per_image`) alike; the
+/// quality has no price dimension and is labelled `auto`, and so is the size when the flat rate
+/// wins (an unpriced size label bills at the flat rate). Tier and band variants of a rate are
+/// not considered.
 pub fn image_service_unit(prices: &Prices, inp: &BoundInputs) -> Result<ServiceUnit, Unboundable> {
     let unit = BoundUnit::ImageCount;
     match unit.need(inp.image_tier.as_ref())? {
@@ -230,17 +312,16 @@ pub fn image_service_unit(prices: &Prices, inp: &BoundInputs) -> Result<ServiceU
             quality: quality.clone(),
         }),
         ImageTierBound::Auto => {
-            let size = prices
+            let (size, _) = prices
                 .online_base_rates()
                 .filter_map(|(meter, rate)| match meter {
-                    Meter::Output(OutputUnit::Image(Some(size))) => Some((size, rate)),
+                    Meter::Output(OutputUnit::Image(size)) => Some((size, rate)),
                     _ => None,
                 })
                 .max_by_key(|(_, rate)| *rate)
-                .map(|(size, _)| size.clone())
                 .ok_or_else(|| unit.fail("no_image_tier"))?;
             Ok(ServiceUnit::ImageCount {
-                size,
+                size: size.clone().unwrap_or_else(|| ImageSize::new("auto")),
                 quality: ImageQuality::new("auto"),
             })
         }
@@ -257,14 +338,159 @@ pub struct UpperBound {
     pub price_version: PriceVersion,
 }
 
-/// A coarse, stable name of a meter for `Unboundable::unit`.
+type Setter = fn(&mut Usage, u64);
+
+const INPUT_GROUP: [Setter; 4] = [
+    |usage, n| usage.input_uncached = n,
+    |usage, n| usage.cache_write_5m = n,
+    |usage, n| usage.cache_write_1h = n,
+    |usage, n| usage.cache_write_12h = n,
+];
+
+/// Fills `usage` with the bound of the token groups that share one upstream cap (D24-a): each
+/// group's whole cap goes to the member with the highest rate, which is the most the group can
+/// cost. Input is `input_tokens` over uncached and cache-write tokens (a cache read only lowers
+/// the cost, so it is bound as 0); output is `output_cap x n` over text, reasoning and, when the
+/// request allows the modality, audio and image tokens. A group whose members all lack a price
+/// is unboundable, as is any unit without a rule (see `unit_upper_bound`).
+pub fn token_bound_usage(prices: &Prices, inp: &BoundInputs) -> Result<Usage, Unboundable> {
+    let mut usage = Usage::estimated();
+    usage.requests = REQUESTS_PER_CALL;
+    let input = BoundUnit::InputUncached.need(inp.input_tokens)?;
+    assign_group(
+        prices,
+        BoundUnit::InputUncached,
+        input,
+        &INPUT_GROUP.map(|set| (set, true)),
+        &mut usage,
+    )?;
+    let output = output_tokens(BoundUnit::OutputText, inp)?;
+    let output_group: [(Setter, bool); 4] = [
+        (|usage, n| usage.output_text = n, true),
+        (|usage, n| usage.output_reasoning = n, true),
+        (|usage, n| usage.audio_out = n, inp.audio_output),
+        (|usage, n| usage.image_out = n, inp.image_output),
+    ];
+    assign_group(
+        prices,
+        BoundUnit::OutputText,
+        output,
+        &output_group,
+        &mut usage,
+    )?;
+    Ok(usage)
+}
+
+fn assign_group(
+    prices: &Prices,
+    group: BoundUnit,
+    quantity: u64,
+    members: &[(Setter, bool)],
+    usage: &mut Usage,
+) -> Result<(), Unboundable> {
+    if quantity == 0 {
+        return Ok(());
+    }
+    let dearest = members
+        .iter()
+        .filter(|(_, allowed)| *allowed)
+        .filter_map(|(set, _)| {
+            let mut probe = Usage::default();
+            set(&mut probe, 1);
+            let (meter, _, _) = metered(&probe, CacheReadMode::Implicit)
+                .into_iter()
+                .next()?;
+            prices.max_rate(&meter).map(|rate| (rate, *set))
+        })
+        .reduce(|best, candidate| {
+            if candidate.0 > best.0 {
+                candidate
+            } else {
+                best
+            }
+        });
+    let (_, set) = dearest.ok_or_else(|| group.fail("price_missing"))?;
+    set(usage, quantity);
+    Ok(())
+}
+
+impl From<CostError> for Unboundable {
+    fn from(error: CostError) -> Unboundable {
+        let reason = match error {
+            CostError::Money(MoneyError::Overflow) | CostError::Usage(UsageError::Overflow) => {
+                OVERFLOW
+            }
+            CostError::Money(MoneyError::Negative) => "negative",
+            CostError::Usage(_) => "invalid_usage",
+        };
+        Unboundable {
+            unit: "cost",
+            reason,
+        }
+    }
+}
+
+/// A static label of a meter for `Unboundable::unit`: one per unit variant, without the
+/// dynamic payloads (sizes, tiers, thresholds).
 pub fn meter_label(meter: &Meter) -> &'static str {
     match meter {
-        Meter::Input(_) => "input",
-        Meter::Output(_) => "output",
-        Meter::CacheRead { .. } => "cache_read",
-        Meter::CacheWrite { .. } => "cache_write",
-        Meter::Feature(_) => "feature",
+        Meter::Input(unit) => match unit {
+            InputUnit::Token(TokenKind::Text) => "input_text_tokens",
+            InputUnit::Token(TokenKind::Audio) => "input_audio_tokens",
+            InputUnit::Token(TokenKind::Image) => "input_image_tokens",
+            InputUnit::Token(TokenKind::Video) => "input_video_tokens",
+            InputUnit::Character => "input_characters",
+            InputUnit::Image => "input_images",
+            InputUnit::Pixel => "input_pixels",
+            InputUnit::Query { .. } => "input_queries",
+            InputUnit::Request => "input_requests",
+            InputUnit::Second => "input_seconds",
+            InputUnit::TextMessage => "input_text_messages",
+            InputUnit::AudioSecond => "input_audio_seconds",
+            InputUnit::VideoSecond { .. } => "input_video_seconds",
+        },
+        Meter::Output(unit) => match unit {
+            OutputUnit::Token(TokenKind::Text) => "output_text_tokens",
+            OutputUnit::Token(TokenKind::Audio) => "output_audio_tokens",
+            OutputUnit::Token(TokenKind::Image) => "output_image_tokens",
+            OutputUnit::Token(TokenKind::Video) => "output_video_tokens",
+            OutputUnit::ReasoningToken => "output_reasoning_tokens",
+            OutputUnit::Character => "output_characters",
+            OutputUnit::Image(_) => "output_images",
+            OutputUnit::Pixel => "output_pixels",
+            OutputUnit::AudioSecond => "output_audio_seconds",
+            OutputUnit::VideoSecond(_) => "output_video_seconds",
+        },
+        Meter::CacheRead { kind, .. } => match kind {
+            TokenKind::Text => "cache_read_text",
+            TokenKind::Audio => "cache_read_audio",
+            TokenKind::Image => "cache_read_image",
+            TokenKind::Video => "cache_read_video",
+        },
+        Meter::CacheWrite { kind, .. } => match kind {
+            TokenKind::Text => "cache_write_text",
+            TokenKind::Audio => "cache_write_audio",
+            TokenKind::Image => "cache_write_image",
+            TokenKind::Video => "cache_write_video",
+        },
+        Meter::Feature(feature) => match feature {
+            Feature::AnnotationPage => "annotation_page",
+            Feature::CitationToken => "citation_token",
+            Feature::CodeInterpreterSession => "code_interpreter_session",
+            Feature::GoogleMapsGroundingQuery => "google_maps_grounding_query",
+            Feature::OcrCredit => "ocr_credit",
+            Feature::OcrPage => "ocr_page",
+            Feature::BrowserOpen => "browser_open",
+            Feature::AdditionalResult => "additional_result",
+            Feature::FileSearchCall => "file_search_call",
+            Feature::ComputerUseTokenIn => "computer_use_token_in",
+            Feature::ComputerUseTokenOut => "computer_use_token_out",
+            Feature::DbuTokenIn => "dbu_token_in",
+            Feature::DbuTokenOut => "dbu_token_out",
+            Feature::TrainingToken => "training_token",
+            Feature::SandboxSecond => "sandbox_second",
+            Feature::SandboxSession => "sandbox_session",
+        },
         Meter::WallClockSecond => "wall_clock_second",
         Meter::WebSearch(_) => "web_search",
         Meter::Guardrail(_) => "guardrail",
@@ -281,11 +507,7 @@ pub fn price_upper_bound(
     units: &Usage,
     ctx: &PricingContext,
 ) -> Result<UpperBound, Unboundable> {
-    let breakdown =
-        apply(&prices.without_off_peak(), adjustments, units, ctx).map_err(|_| Unboundable {
-            unit: "cost",
-            reason: OVERFLOW,
-        })?;
+    let breakdown = apply_peak(prices, adjustments, units, ctx)?;
     if let Some(meter) = breakdown.price_missing.iter().next() {
         return Err(Unboundable {
             unit: meter_label(meter),

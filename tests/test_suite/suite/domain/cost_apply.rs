@@ -41,7 +41,7 @@ pub(crate) fn entry(name: &str) -> LoweredEntry {
 }
 
 /// A real catalog row with one field replaced.
-fn entry_with(name: &str, field: &str, value: Value) -> LoweredEntry {
+pub(crate) fn entry_with(name: &str, field: &str, value: Value) -> LoweredEntry {
     let mut row = catalog()[name].as_object().unwrap().clone();
     row.insert(field.to_owned(), value);
     lower_entry(&row).unwrap()
