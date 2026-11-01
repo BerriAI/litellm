@@ -7,7 +7,7 @@ use litellm_ports::credentials::{
     CredentialOwner, CredentialRepo, CredentialRepoError, NewCredential,
 };
 use litellm_ports::secrets::SealedRecord;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::ids::{from_uuid, to_uuid};
@@ -53,6 +53,24 @@ fn owner_org_uuid(scope: &ConfigScope) -> Option<Uuid> {
     }
 }
 
+/// Holds `kek_state` `FOR SHARE` until the transaction ends and rejects a record not sealed
+/// under the active KEK (D42). A KEK transition waits for this transaction; a writer that
+/// starts after one sees the new active KEK.
+async fn require_active_kek(
+    conn: &mut PgConnection,
+    sealed: &SealedRecord,
+) -> Result<(), CredentialRepoError> {
+    let active = sqlx::query_scalar!("SELECT active_kek_id FROM kek_state WHERE id = 1 FOR SHARE")
+        .fetch_optional(conn)
+        .await
+        .map_err(db)?;
+    if active.as_deref() == Some(sealed.kek_id.0.as_str()) {
+        Ok(())
+    } else {
+        Err(CredentialRepoError::StaleKek)
+    }
+}
+
 fn version(raw: i64) -> Result<u64, CredentialRepoError> {
     u64::try_from(raw).map_err(|_| db(format!("negative credential version {raw}")))
 }
@@ -60,6 +78,7 @@ fn version(raw: i64) -> Result<u64, CredentialRepoError> {
 impl CredentialRepo for PgCredentialRepo {
     async fn insert(&self, c: &NewCredential) -> Result<u64, CredentialRepoError> {
         let mut tx = self.pool.begin().await.map_err(db)?;
+        require_active_kek(&mut tx, &c.sealed).await?;
         let row = sqlx::query!(
             "INSERT INTO credentials (id, owner_org, owner_user_id, name, credential_kind, \
              allowed_provider, allowed_origins, ciphertext, wrapped_dek, kek_id) \
@@ -92,6 +111,7 @@ impl CredentialRepo for PgCredentialRepo {
     ) -> Result<u64, CredentialRepoError> {
         let expected = i64::try_from(expected_version).map_err(|_| db("version out of range"))?;
         let mut tx = self.pool.begin().await.map_err(db)?;
+        require_active_kek(&mut tx, sealed).await?;
         let row = sqlx::query!(
             "UPDATE credentials SET ciphertext = $3, wrapped_dek = $4, kek_id = $5, \
              version = version + 1, updated_at = now() WHERE id = $1 AND version = $2 \

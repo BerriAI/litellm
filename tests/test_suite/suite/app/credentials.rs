@@ -9,6 +9,7 @@ use litellm_domain::credential::{
 use litellm_domain::ids::{CredentialId, OrgId, UserId};
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::kek::PgKekStore;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_secrets::KeyRing;
@@ -16,7 +17,7 @@ use litellm_ports::config::{
     ConfigNotification, ConfigScope, CredentialRow, NOTIFY_CHANNEL, SnapshotSource,
 };
 use litellm_ports::credentials::CredentialRepoError;
-use litellm_ports::secrets::KekId;
+use litellm_ports::secrets::{KekId, KekStore};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
 use rand::RngCore;
@@ -109,6 +110,8 @@ async fn harness(case: &str) -> Harness {
         SecretValue::new(db.url()),
         format!("litellm-test-credentials-{}", Ulid::new()),
     );
+    // Writes are accepted only under the active KEK (D42).
+    PgKekStore::new(&pools).initialize(&kek()).await.unwrap();
     let cache = Arc::new(PlaintextCache::new(Duration::from_secs(300), 1_000));
     let service = CredentialService::new(PgCredentialRepo::new(&pools), key_ring(), cache.clone());
     Harness {

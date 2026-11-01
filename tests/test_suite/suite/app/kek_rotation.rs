@@ -9,7 +9,7 @@ use litellm_app::config::{ReloadConfig, Reloader};
 use litellm_app::jobs::{Job, Schedule};
 use litellm_app::ops::{HeartbeatCleanupJob, HeartbeatLoop};
 use litellm_app::secrets::kek::{KekReadinessError, KekRewrapJob, check_loaded};
-use litellm_app::secrets::{CredentialService, PlaintextCache};
+use litellm_app::secrets::{CredentialService, CredentialServiceError, PlaintextCache};
 use litellm_domain::credential::{CredentialKind, credential_aad};
 use litellm_domain::ids::{CredentialId, InstanceId};
 use litellm_infra_postgres::catalog::PgCatalogStore;
@@ -23,11 +23,12 @@ use litellm_infra_postgres::revision::bump;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_secrets::KeyRing;
 use litellm_ports::config::{ConfigScope, RevisionVector};
+use litellm_ports::credentials::CredentialRepoError;
 use litellm_ports::jobs::{JobError, JobLock, JobName, LeaderLease};
 use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, Role};
 use litellm_ports::secrets::{
-    DekRepoError, DekRowId, Envelope, KekId, KekState, KekStore, KekStoreError, RewrapPhase,
-    SealedRecord, WrappedDekRepo,
+    ActivateOutcome, DekRepoError, DekRowId, Envelope, FinishOutcome, KekId, KekState, KekStore,
+    KekStoreError, RewrapPhase, SealedRecord, WrappedDekRepo,
 };
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
@@ -39,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 use zeroize::Zeroizing;
 
-use crate::support::bounded;
+use crate::support::{backdate_heartbeat, bounded};
 
 const REWRAP: JobName = JobName("kek_rewrap");
 const TTL: Duration = Duration::from_secs(60);
@@ -236,27 +237,35 @@ impl Env {
         ids
     }
 
+    /// Registers a heartbeat last seen `last_seen_ago` before the database's `now()`.
     async fn heartbeat(
         &self,
         kek_ids: &[KekId],
         ready: bool,
         last_seen_ago: Duration,
     ) -> InstanceId {
-        let now = jiff::Timestamp::now();
-        let ago = jiff::SignedDuration::try_from(last_seen_ago).unwrap();
-        let hb = InstanceHeartbeat {
-            instance: InstanceId::new(Ulid::new()),
-            role: Role::All,
-            binary_version: "0.1.0-test".to_owned(),
-            schema_sha256: "cd".repeat(32),
-            kek_ids: keks(kek_ids),
-            applied_revisions: RevisionVector::default(),
-            ready,
-            started_at: now,
-            last_seen_at: now.checked_sub(ago).unwrap(),
-        };
+        let hb = heartbeat_template(kek_ids, ready);
         self.registry.register(&hb).await.unwrap();
+        if !last_seen_ago.is_zero() {
+            backdate_heartbeat(&self.pool, hb.instance, last_seen_ago).await;
+        }
         hb.instance
+    }
+
+    async fn heartbeat_row(&self, instance: InstanceId) -> Option<InstanceHeartbeat> {
+        self.registry
+            .live_instances(TTL)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|hb| hb.instance == instance)
+    }
+
+    async fn credential_count(&self) -> i64 {
+        sqlx::query_scalar!("SELECT count(*) AS \"n!\" FROM credentials")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
     }
 
     async fn beat(&self, instance: InstanceId, kek_ids: &[KekId], ready: bool) {
@@ -329,6 +338,36 @@ async fn read_credentials(pool: &PgPool) -> Vec<StoredCredential> {
             version: r.version,
         })
         .collect()
+}
+
+fn heartbeat_template(kek_ids: &[KekId], ready: bool) -> InstanceHeartbeat {
+    let now = jiff::Timestamp::now();
+    InstanceHeartbeat {
+        instance: InstanceId::new(Ulid::new()),
+        role: Role::All,
+        binary_version: "0.1.0-test".to_owned(),
+        schema_sha256: "cd".repeat(32),
+        kek_ids: keks(kek_ids),
+        applied_revisions: RevisionVector::default(),
+        ready,
+        started_at: now,
+        last_seen_at: now,
+    }
+}
+
+fn activated(active: &KekId) -> ActivateOutcome {
+    ActivateOutcome::Activated(KekState {
+        active: active.clone(),
+        target: Some(active.clone()),
+        phase: RewrapPhase::Rewrapping,
+    })
+}
+
+fn assert_invalid<T: std::fmt::Debug>(r: Result<T, KekStoreError>) {
+    assert!(
+        matches!(r, Err(KekStoreError::InvalidTransition(_))),
+        "{r:?}"
+    );
 }
 
 fn api_key_json(api_key: &str) -> String {
@@ -481,7 +520,10 @@ async fn rewrap_is_fenced() {
         e.assert_all_wrapped_by(&k1()).await;
 
         // Rewrapping: the stale leader can neither read a batch, replace a row nor finish.
-        e.store.activate(&lease, &k2()).await.unwrap();
+        assert_eq!(
+            e.store.activate(&lease, &k2(), TTL).await.unwrap(),
+            activated(&k2())
+        );
         let before = e.credentials().await;
         assert!(matches!(
             e.job(500).run_once(&stale).await,
@@ -522,13 +564,17 @@ async fn rewrap_cas_skips_rows_updated_concurrently() {
         e.heartbeat(&[k1(), k2()], true, Duration::ZERO).await;
         e.store.request_rotation(&k2()).await.unwrap();
         let lease = e.lease().await;
-        e.store.activate(&lease, &k2()).await.unwrap();
+        assert_eq!(
+            e.store.activate(&lease, &k2(), TTL).await.unwrap(),
+            activated(&k2())
+        );
         let before = e.credentials().await;
         let revision_before = e.global_revision().await;
 
         let batch = e.deks.next_batch(&lease, &k2(), 500).await.unwrap();
         assert_eq!(batch.len(), CREDENTIALS + TEAM_DEKS);
-        // A payload update lands between reading the batch and replacing its rows.
+        // A payload update (sealed under the active KEK, D42) lands between reading the batch
+        // and replacing its rows.
         let updated = ids[3];
         let version = e
             .service
@@ -539,7 +585,7 @@ async fn rewrap_cas_skips_rows_updated_concurrently() {
                 ConfigScope::Global,
                 None,
                 api_key_json("sk-rotated").as_bytes(),
-                &k1(),
+                &k2(),
             )
             .await
             .unwrap();
@@ -573,18 +619,31 @@ async fn rewrap_cas_skips_rows_updated_concurrently() {
             assert_ne!(new.sealed.wrapped_dek, old.sealed.wrapped_dek);
         }
 
-        // The next batch is exactly the updated row, as rewritten by the update.
-        let next = e.deks.next_batch(&lease, &k2(), 500).await.unwrap();
-        assert_eq!(next.len(), 1);
-        assert_eq!(next[0].id, DekRowId::Credential(updated));
+        // The update's own record (under k2) was kept, not overwritten by the stale rewrap.
+        assert!(
+            e.deks
+                .next_batch(&lease, &k2(), 500)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let current = e
             .credentials()
             .await
             .into_iter()
             .find(|c| c.id == updated)
             .unwrap();
-        assert_eq!(next[0].wrapped_dek, current.sealed.wrapped_dek);
         assert_eq!(current.version, 2);
+        assert_eq!(current.sealed.kek_id, k2());
+        assert_ne!(
+            current.sealed.ciphertext,
+            before
+                .iter()
+                .find(|c| c.id == updated)
+                .unwrap()
+                .sealed
+                .ciphertext
+        );
 
         e.job(500).run_once(&lease).await.unwrap();
         assert_eq!(e.store.state().await.unwrap(), idle_at(&k2()));
@@ -615,11 +674,14 @@ async fn finish_waits_for_rows_written_under_an_old_kek() {
         e.seed().await;
         e.store.request_rotation(&k2()).await.unwrap();
         let lease = e.lease().await;
-        e.store.activate(&lease, &k2()).await.unwrap();
-        assert!(matches!(
-            e.store.finish(&lease).await,
-            Err(KekStoreError::InvalidTransition(_))
-        ));
+        assert_eq!(
+            e.store.activate(&lease, &k2(), TTL).await.unwrap(),
+            activated(&k2())
+        );
+        assert_eq!(
+            e.store.finish(&lease).await.unwrap(),
+            FinishOutcome::DeksRemaining
+        );
         assert_eq!(
             e.store.state().await.unwrap().phase,
             RewrapPhase::Rewrapping
@@ -675,44 +737,29 @@ async fn kek_transitions_are_guarded() {
         let e = env("kek_state_transitions").await;
         e.store.initialize(&k1()).await.unwrap();
         let lease = e.lease().await;
-        let invalid = |r: Result<KekState, KekStoreError>| {
-            assert!(
-                matches!(r, Err(KekStoreError::InvalidTransition(_))),
-                "{r:?}"
-            );
-        };
-
         // Idle: only `request_rotation` to another KEK.
-        invalid(e.store.request_rotation(&k1()).await);
-        invalid(e.store.activate(&lease, &k2()).await);
-        assert!(matches!(
-            e.store.finish(&lease).await,
-            Err(KekStoreError::InvalidTransition(_))
-        ));
+        assert_invalid(e.store.request_rotation(&k1()).await);
+        assert_invalid(e.store.activate(&lease, &k2(), TTL).await);
+        assert_invalid(e.store.finish(&lease).await);
         e.store.request_rotation(&k2()).await.unwrap();
 
         // Waiting: no second request; `activate` only with the requested target.
-        invalid(e.store.request_rotation(&k2()).await);
-        invalid(e.store.activate(&lease, &KekId("k9".to_owned())).await);
-        assert!(matches!(
-            e.store.finish(&lease).await,
-            Err(KekStoreError::InvalidTransition(_))
-        ));
+        assert_invalid(e.store.request_rotation(&k2()).await);
+        assert_invalid(e.store.activate(&lease, &KekId("k9".to_owned()), TTL).await);
+        assert_invalid(e.store.finish(&lease).await);
         assert_eq!(e.store.state().await.unwrap(), waiting_for(&k1(), &k2()));
 
         // Rewrapping: no request, no second activation.
-        let rewrapping = e.store.activate(&lease, &k2()).await.unwrap();
         assert_eq!(
-            rewrapping,
-            KekState {
-                active: k2(),
-                target: Some(k2()),
-                phase: RewrapPhase::Rewrapping
-            }
+            e.store.activate(&lease, &k2(), TTL).await.unwrap(),
+            activated(&k2())
         );
-        invalid(e.store.request_rotation(&k1()).await);
-        invalid(e.store.activate(&lease, &k2()).await);
-        e.store.finish(&lease).await.unwrap();
+        assert_invalid(e.store.request_rotation(&k1()).await);
+        assert_invalid(e.store.activate(&lease, &k2(), TTL).await);
+        assert_eq!(
+            e.store.finish(&lease).await.unwrap(),
+            FinishOutcome::Completed
+        );
         assert_eq!(e.store.state().await.unwrap(), idle_at(&k2()));
         e.lock.release(&lease).await.unwrap();
         e.close().await;
@@ -744,30 +791,28 @@ async fn heartbeat_loop_publishes_ready_from_watch() {
         let revisions = snapshot.load().revisions.clone();
         assert_eq!(revisions.global, 2);
 
-        let instance = e.heartbeat(&[k1()], false, Duration::ZERO).await;
+        let template = heartbeat_template(&[k1(), k2()], false);
+        let instance = template.instance;
+        e.registry
+            .register(&InstanceHeartbeat {
+                kek_ids: keks(&[k1()]),
+                ..template.clone()
+            })
+            .await
+            .unwrap();
         let (ready_tx, ready_rx) = watch::channel(false);
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(HeartbeatLoop::run(
             e.registry.clone(),
-            instance,
+            template,
             snapshot.clone(),
-            keks(&[k1(), k2()]),
             ready_rx,
             Duration::from_millis(100),
             shutdown.clone(),
         ));
 
-        let row = |registry: PgInstanceRegistry| async move {
-            registry
-                .live_instances(TTL)
-                .await
-                .unwrap()
-                .into_iter()
-                .find(|hb| hb.instance == instance)
-                .unwrap()
-        };
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let hb = row(e.registry.clone()).await;
+        let hb = e.heartbeat_row(instance).await.unwrap();
         assert!(!hb.ready);
         assert_eq!(hb.applied_revisions, revisions);
         assert_eq!(hb.kek_ids, keks(&[k1(), k2()]));
@@ -776,12 +821,33 @@ async fn heartbeat_loop_publishes_ready_from_watch() {
         let mut published = false;
         for _ in 0..10 {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            if row(e.registry.clone()).await.ready {
+            if e.heartbeat_row(instance).await.unwrap().ready {
                 published = true;
                 break;
             }
         }
         assert!(published, "ready = true was not published within 500ms");
+
+        // Cleanup removed the row while the instance was alive: the loop registers again.
+        sqlx::query!(
+            "DELETE FROM instance_heartbeats WHERE instance_id = $1",
+            to_uuid(instance.ulid())
+        )
+        .execute(&e.pool)
+        .await
+        .unwrap();
+        let mut back = None;
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            back = e.heartbeat_row(instance).await;
+            if back.is_some() {
+                break;
+            }
+        }
+        let back = back.expect("row was not re-registered within 2 intervals");
+        assert!(back.ready);
+        assert_eq!(back.applied_revisions, revisions);
+        assert_eq!(back.kek_ids, keks(&[k1(), k2()]));
 
         shutdown.cancel();
         task.await.unwrap();
@@ -822,6 +888,203 @@ async fn heartbeat_cleanup_job_deletes_expired_heartbeats() {
         assert_eq!(rewrap.name(), REWRAP);
         assert_eq!(rewrap.schedule(), Schedule::Every(Duration::from_secs(30)));
         assert!(rewrap.admin_only());
+        e.lock.release(&lease).await.unwrap();
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn credential_writes_require_the_active_kek() {
+    bounded(async {
+        let e = env("kek_rotation_stale_writer").await;
+        // No `kek_state` row: nothing can be written.
+        assert_eq!(
+            e.service
+                .create(
+                    ConfigScope::Global,
+                    None,
+                    "early",
+                    CredentialKind::ApiKey,
+                    api_key_json("sk-early").as_bytes(),
+                    &k1(),
+                )
+                .await,
+            Err(CredentialServiceError::Repo(CredentialRepoError::StaleKek))
+        );
+        let ids = e.seed().await;
+        e.store.request_rotation(&k2()).await.unwrap();
+        let lease = e.lease().await;
+        assert_eq!(
+            e.store.activate(&lease, &k2(), TTL).await.unwrap(),
+            activated(&k2())
+        );
+        let before = e.credentials().await;
+        let revision = e.global_revision().await;
+
+        // A writer whose snapshot still names k1 is turned away; nothing is written.
+        assert_eq!(
+            e.service
+                .create(
+                    ConfigScope::Global,
+                    None,
+                    "late",
+                    CredentialKind::ApiKey,
+                    api_key_json("sk-late").as_bytes(),
+                    &k1(),
+                )
+                .await,
+            Err(CredentialServiceError::Repo(CredentialRepoError::StaleKek))
+        );
+        assert_eq!(
+            e.service
+                .update_payload(
+                    ids[0],
+                    1,
+                    CredentialKind::ApiKey,
+                    ConfigScope::Global,
+                    None,
+                    api_key_json("sk-late").as_bytes(),
+                    &k1(),
+                )
+                .await,
+            Err(CredentialServiceError::Repo(CredentialRepoError::StaleKek))
+        );
+        assert_eq!(e.credentials().await, before);
+        assert_eq!(e.global_revision().await, revision);
+
+        // Sealed under the active KEK, both succeed.
+        e.service
+            .create(
+                ConfigScope::Global,
+                None,
+                "late",
+                CredentialKind::ApiKey,
+                api_key_json("sk-late").as_bytes(),
+                &k2(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            e.service
+                .update_payload(
+                    ids[0],
+                    1,
+                    CredentialKind::ApiKey,
+                    ConfigScope::Global,
+                    None,
+                    api_key_json("sk-late").as_bytes(),
+                    &k2(),
+                )
+                .await,
+            Ok(2)
+        );
+        assert_eq!(
+            e.credential_count().await,
+            i64::try_from(CREDENTIALS).unwrap() + 1
+        );
+        e.lock.release(&lease).await.unwrap();
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn finish_waits_for_an_in_flight_writer_and_sees_its_row() {
+    bounded(async {
+        let e = env("kek_rotation_finish_order").await;
+        e.store.initialize(&k1()).await.unwrap();
+        e.store.request_rotation(&k2()).await.unwrap();
+        let lease = e.lease().await;
+        assert_eq!(
+            e.store.activate(&lease, &k2(), TTL).await.unwrap(),
+            activated(&k2())
+        );
+
+        // A writer holds `kek_state` FOR SHARE (as the credential repository does) and writes a
+        // row under the old KEK.
+        let mut writer = e.pool.begin().await.unwrap();
+        sqlx::query_scalar!("SELECT active_kek_id FROM kek_state WHERE id = 1 FOR SHARE")
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap();
+        let id = CredentialId::new(Ulid::new());
+        let sealed = e
+            .material
+            .ring(&[k1()])
+            .seal(
+                &k1(),
+                &credential_aad(id),
+                api_key_json("sk-old").as_bytes(),
+            )
+            .unwrap();
+        sqlx::query!(
+            "INSERT INTO credentials (id, name, credential_kind, ciphertext, wrapped_dek, kek_id) \
+             VALUES ($1, 'in-flight', 'api_key', $2, $3, $4)",
+            to_uuid(id.ulid()),
+            sealed.ciphertext,
+            sealed.wrapped_dek,
+            sealed.kek_id.0
+        )
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+
+        let store = e.store.clone();
+        let finish = tokio::spawn(async move { store.finish(&lease).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!finish.is_finished(), "finish did not wait for the writer");
+        writer.commit().await.unwrap();
+        assert_eq!(finish.await.unwrap().unwrap(), FinishOutcome::DeksRemaining);
+        assert_eq!(
+            e.store.state().await.unwrap().phase,
+            RewrapPhase::Rewrapping
+        );
+
+        // The next run rewraps the row and completes.
+        e.job(500).run_once(&lease).await.unwrap();
+        assert_eq!(e.store.state().await.unwrap(), idle_at(&k2()));
+        let stored = e.credentials().await;
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].sealed.kek_id, k2());
+        e.material
+            .ring(&[k2()])
+            .open(&stored[0].sealed, &credential_aad(id))
+            .unwrap();
+        e.lock.release(&lease).await.unwrap();
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn activate_rechecks_live_instances_under_the_lock() {
+    bounded(async {
+        let e = env("kek_rotation_activate_gate").await;
+        e.store.initialize(&k1()).await.unwrap();
+        e.store.request_rotation(&k2()).await.unwrap();
+        e.heartbeat(&[k1(), k2()], true, Duration::ZERO).await;
+        let lease = e.lease().await;
+        let revision = e.global_revision().await;
+
+        // An instance without k2 registered after the job's own gate read.
+        let late = e.heartbeat(&[k1()], false, Duration::ZERO).await;
+        assert_eq!(
+            e.store.activate(&lease, &k2(), TTL).await.unwrap(),
+            ActivateOutcome::InstancesMissing
+        );
+        assert_eq!(e.store.state().await.unwrap(), waiting_for(&k1(), &k2()));
+        assert_eq!(e.global_revision().await, revision);
+
+        backdate_heartbeat(&e.pool, late, TTL + Duration::from_secs(5)).await;
+        assert_eq!(
+            e.store.activate(&lease, &k2(), TTL).await.unwrap(),
+            activated(&k2())
+        );
+        assert_eq!(e.global_revision().await, revision + 1);
         e.lock.release(&lease).await.unwrap();
         e.close().await;
     })

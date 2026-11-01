@@ -6,6 +6,9 @@ pub enum DbError {
     /// Epoch microseconds outside the range `jiff::Timestamp` can represent.
     #[error("timestamp {0} microseconds since epoch is out of range")]
     TimestampOutOfRange(i64),
+    /// A duration with more microseconds than a `bigint` holds.
+    #[error("duration {0:?} is out of range")]
+    DurationOutOfRange(std::time::Duration),
 }
 
 /// Failure to build the connection pools or to probe durable commits.

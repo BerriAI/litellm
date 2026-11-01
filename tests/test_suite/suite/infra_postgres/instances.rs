@@ -11,15 +11,18 @@ use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Rol
 use litellm_ports::secrets::KekId;
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
+use sqlx::PgPool;
 use ulid::Ulid;
 
 use super::bounded;
+use crate::support::backdate_heartbeat;
 
 const CLEANUP: JobName = JobName("heartbeat_cleanup");
 const TTL: Duration = Duration::from_secs(60);
 
 struct Harness {
     _db: TestDb,
+    pool: PgPool,
     pools: PgPools,
     lock: PgJobLock,
     registry: PgInstanceRegistry,
@@ -27,6 +30,7 @@ struct Harness {
 
 async fn harness(case: &str) -> Harness {
     let db = TestDb::fresh(case).unwrap();
+    let pool = db.pool().await.unwrap();
     let cfg = PoolsConfig {
         url: SecretValue::new(db.url()),
         read_replica_url: None,
@@ -48,6 +52,7 @@ async fn harness(case: &str) -> Harness {
     let registry = PgInstanceRegistry::new(&pools);
     Harness {
         _db: db,
+        pool,
         pools,
         lock,
         registry,
@@ -57,6 +62,7 @@ async fn harness(case: &str) -> Harness {
 impl Harness {
     async fn close(self) {
         self.lock.close().await;
+        self.pool.close().await;
         self.pools.close().await.unwrap();
     }
 }
@@ -72,7 +78,7 @@ fn micros_ago(ago: Duration) -> jiff::Timestamp {
     jiff::Timestamp::from_microsecond(now - ago).unwrap()
 }
 
-fn heartbeat(last_seen_ago: Duration) -> InstanceHeartbeat {
+fn heartbeat() -> InstanceHeartbeat {
     InstanceHeartbeat {
         instance: InstanceId::new(Ulid::new()),
         role: Role::DataPlane,
@@ -82,7 +88,7 @@ fn heartbeat(last_seen_ago: Duration) -> InstanceHeartbeat {
         applied_revisions: RevisionVector::default(),
         ready: true,
         started_at: micros_ago(Duration::from_secs(3600)),
-        last_seen_at: micros_ago(last_seen_ago),
+        last_seen_at: micros_ago(Duration::ZERO),
     }
 }
 
@@ -92,7 +98,9 @@ async fn heartbeat_round_trips_timestamps_and_revisions() {
     bounded(async {
         let h = harness("instances_round_trip").await;
         let org = OrgId::new(Ulid::new());
-        let mut hb = heartbeat(Duration::ZERO);
+        let mut hb = heartbeat();
+        // `register` ignores the client's `last_seen_at` and writes the database's `now()`.
+        hb.last_seen_at = micros_ago(Duration::from_secs(600));
         hb.role = Role::Admin;
         hb.kek_ids = keks(&["k1", "k2"]);
         hb.applied_revisions = RevisionVector {
@@ -109,11 +117,17 @@ async fn heartbeat_round_trips_timestamps_and_revisions() {
             got.started_at.as_microsecond(),
             hb.started_at.as_microsecond()
         );
+        let skew = jiff::Timestamp::now()
+            .duration_since(got.last_seen_at)
+            .abs();
+        assert!(skew < jiff::SignedDuration::from_secs(5), "{skew:?}");
         assert_eq!(
-            got.last_seen_at.as_microsecond(),
-            hb.last_seen_at.as_microsecond()
+            got,
+            &InstanceHeartbeat {
+                last_seen_at: got.last_seen_at,
+                ..hb.clone()
+            }
         );
-        assert_eq!(got, &hb);
 
         // A beat refreshes the reported state and moves `last_seen_at` to the database clock.
         let revisions = RevisionVector {
@@ -131,7 +145,7 @@ async fn heartbeat_round_trips_timestamps_and_revisions() {
         assert_eq!(beaten.applied_revisions, revisions);
         assert!(beaten.ready);
         assert_eq!(beaten.started_at, hb.started_at);
-        assert!(beaten.last_seen_at >= hb.last_seen_at);
+        assert!(beaten.last_seen_at >= got.last_seen_at);
 
         let unknown = InstanceId::new(Ulid::new());
         assert_eq!(
@@ -150,12 +164,14 @@ async fn heartbeat_round_trips_timestamps_and_revisions() {
 async fn heartbeat_cleanup_deletes_only_expired() {
     bounded(async {
         let h = harness("instances_cleanup").await;
-        let fresh = heartbeat(Duration::ZERO);
-        let recent = heartbeat(Duration::from_secs(59));
-        let expired = heartbeat(Duration::from_secs(61));
+        let fresh = heartbeat();
+        let recent = heartbeat();
+        let expired = heartbeat();
         for hb in [&fresh, &recent, &expired] {
             h.registry.register(hb).await.unwrap();
         }
+        backdate_heartbeat(&h.pool, recent.instance, Duration::from_secs(59)).await;
+        backdate_heartbeat(&h.pool, expired.instance, Duration::from_secs(61)).await;
 
         // A deposed leader's cleanup is fenced and deletes nothing.
         let stale = h.lock.try_acquire(CLEANUP).await.unwrap().unwrap();

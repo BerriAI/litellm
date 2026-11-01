@@ -5,6 +5,8 @@
 //! `(extract(epoch from col) * 1000000)::bigint`. These two functions are the only place the
 //! conversion happens.
 
+use std::time::Duration;
+
 use jiff::Timestamp;
 use ulid::Ulid;
 use uuid::Uuid;
@@ -29,4 +31,10 @@ pub fn ts_to_micros(t: Timestamp) -> i64 {
 /// Rebuilds a timestamp from epoch microseconds read from the database.
 pub fn ts_from_micros(us: i64) -> Result<Timestamp, DbError> {
     Timestamp::from_microsecond(us).map_err(|_| DbError::TimestampOutOfRange(us))
+}
+
+/// Whole microseconds of `d`, the wire form of an interval parameter
+/// (`$n::bigint * interval '1 microsecond'`).
+pub fn duration_to_micros(d: Duration) -> Result<i64, DbError> {
+    i64::try_from(d.as_micros()).map_err(|_| DbError::DurationOutOfRange(d))
 }

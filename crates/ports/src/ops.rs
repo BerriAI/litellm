@@ -81,7 +81,8 @@ pub enum RegistryError {
 /// The `instance_heartbeats` table. A heartbeat is live while `last_seen_at > now() - ttl`,
 /// judged by the database clock.
 pub trait InstanceRegistry: Send + Sync {
-    /// Inserts (or replaces) the full heartbeat row of `hb.instance`.
+    /// Inserts (or replaces) the heartbeat row of `hb.instance`; `last_seen_at` is the
+    /// database's `now()`, `hb.last_seen_at` is ignored.
     fn register(
         &self,
         hb: &InstanceHeartbeat,

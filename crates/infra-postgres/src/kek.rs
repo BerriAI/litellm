@@ -1,22 +1,24 @@
 //! KEK rotation state and the wrapped data keys it rewraps (design §8.13, plan D16).
 //!
-//! Every state transition is a single `UPDATE … WHERE phase = <from>` on the `kek_state` row,
-//! so of two concurrent callers at most one makes it; the other gets `InvalidTransition`. The
-//! leader-only transitions and every rewrap access begin with the lease's [`fence`] on the same
-//! transaction.
+//! Every state transition first locks the `kek_state` row `FOR UPDATE` and checks its
+//! precondition on what it read, so of two concurrent callers at most one makes it; the other
+//! gets `InvalidTransition`. The lock also waits for credential writers, which hold the row
+//! `FOR SHARE` while they check their KEK (D42). The leader-only transitions and every rewrap
+//! access begin with the lease's [`fence`] on the same transaction.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use litellm_domain::ids::{CredentialId, TeamId};
 use litellm_ports::config::ConfigScope;
 use litellm_ports::jobs::LeaderLease;
 use litellm_ports::secrets::{
-    DekRepoError, DekRowId, KekId, KekState, KekStore, KekStoreError, RewrapPhase, WrappedDekRepo,
-    WrappedDekRow,
+    ActivateOutcome, DekRepoError, DekRowId, FinishOutcome, KekId, KekState, KekStore,
+    KekStoreError, RewrapPhase, WrappedDekRepo, WrappedDekRow,
 };
 use sqlx::{PgConnection, PgPool};
 
-use crate::ids::{from_uuid, to_uuid};
+use crate::ids::{duration_to_micros, from_uuid, to_uuid};
 use crate::jobs::fence;
 use crate::pools::PgPools;
 use crate::revision::bump;
@@ -69,18 +71,27 @@ async fn read_state(conn: &mut PgConnection) -> Result<KekState, KekStoreError> 
     kek_state(row.active_kek_id, row.target_kek_id, &row.phase).map_err(kek_db)
 }
 
-/// The error for a transition the `UPDATE` did not make: the state it found, or
-/// `NotInitialized`.
-async fn rejected(conn: &mut PgConnection, attempted: &str) -> KekStoreError {
-    match read_state(conn).await {
-        Ok(state) => KekStoreError::InvalidTransition(format!(
-            "{attempted} is not allowed in phase {} (active `{}`, target {:?})",
-            state.phase.name(),
-            state.active.0,
-            state.target.as_ref().map(|t| t.0.as_str())
-        )),
-        Err(error) => error,
-    }
+/// Reads the row `FOR UPDATE`: waits for in-flight credential writers (which hold it
+/// `FOR SHARE`, D42) and for concurrent transitions, and blocks new ones until commit. Every
+/// later statement of the transaction sees what they committed.
+async fn lock_state(conn: &mut PgConnection) -> Result<KekState, KekStoreError> {
+    let row = sqlx::query!(
+        "SELECT active_kek_id, target_kek_id, phase FROM kek_state WHERE id = 1 FOR UPDATE"
+    )
+    .fetch_optional(conn)
+    .await
+    .map_err(kek_db)?
+    .ok_or(KekStoreError::NotInitialized)?;
+    kek_state(row.active_kek_id, row.target_kek_id, &row.phase).map_err(kek_db)
+}
+
+fn invalid(state: &KekState, attempted: &str) -> KekStoreError {
+    KekStoreError::InvalidTransition(format!(
+        "{attempted} is not allowed in phase {} (active `{}`, target {:?})",
+        state.phase.name(),
+        state.active.0,
+        state.target.as_ref().map(|t| t.0.as_str())
+    ))
 }
 
 impl KekStore for PgKekStore {
@@ -104,80 +115,101 @@ impl KekStore for PgKekStore {
     }
 
     async fn request_rotation(&self, target: &KekId) -> Result<KekState, KekStoreError> {
-        let mut conn = self.pool.acquire().await.map_err(kek_db)?;
-        let row = sqlx::query!(
+        let mut tx = self.pool.begin().await.map_err(kek_db)?;
+        let state = lock_state(&mut tx).await?;
+        if state.phase != RewrapPhase::Idle || state.active == *target {
+            return Err(invalid(&state, &format!("rotation to `{}`", target.0)));
+        }
+        sqlx::query!(
             "UPDATE kek_state SET target_kek_id = $1, phase = 'waiting_for_instances', \
-             updated_at = now() WHERE id = 1 AND phase = 'idle' AND active_kek_id <> $1 \
-             RETURNING active_kek_id, target_kek_id, phase",
+             updated_at = now() WHERE id = 1",
             target.0
         )
-        .fetch_optional(&mut *conn)
+        .execute(&mut *tx)
         .await
         .map_err(kek_db)?;
-        match row {
-            Some(r) => {
-                let state =
-                    kek_state(r.active_kek_id, r.target_kek_id, &r.phase).map_err(kek_db)?;
-                tracing::info!(
-                    event = "kek_rotation_requested",
-                    active = %state.active.0,
-                    target = %target.0
-                );
-                Ok(state)
-            }
-            None => Err(rejected(&mut conn, &format!("rotation to `{}`", target.0)).await),
-        }
+        tx.commit().await.map_err(kek_db)?;
+        tracing::info!(
+            event = "kek_rotation_requested",
+            active = %state.active.0,
+            target = %target.0
+        );
+        Ok(KekState {
+            active: state.active,
+            target: Some(target.clone()),
+            phase: RewrapPhase::WaitingForInstances,
+        })
     }
 
     async fn activate(
         &self,
         lease: &LeaderLease,
         target: &KekId,
-    ) -> Result<KekState, KekStoreError> {
+        ttl: Duration,
+    ) -> Result<ActivateOutcome, KekStoreError> {
+        let ttl = duration_to_micros(ttl).map_err(kek_db)?;
         let mut tx = self.pool.begin().await.map_err(kek_db)?;
         fence(&mut tx, lease).await.map_err(KekStoreError::Fenced)?;
-        let row = sqlx::query!(
+        let state = lock_state(&mut tx).await?;
+        if state.phase != RewrapPhase::WaitingForInstances || state.target.as_ref() != Some(target)
+        {
+            return Err(invalid(&state, &format!("activating `{}`", target.0)));
+        }
+        // The gate again, under the row lock: a live instance without the target that
+        // registered after the caller's own check still blocks the activation.
+        let activated = sqlx::query!(
             "UPDATE kek_state SET active_kek_id = $1, phase = 'rewrapping', updated_at = now() \
-             WHERE id = 1 AND phase = 'waiting_for_instances' AND target_kek_id = $1 \
-             RETURNING active_kek_id, target_kek_id, phase",
-            target.0
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(kek_db)?;
-        let Some(row) = row else {
-            return Err(rejected(&mut tx, &format!("activating `{}`", target.0)).await);
-        };
-        let state = kek_state(row.active_kek_id, row.target_kek_id, &row.phase).map_err(kek_db)?;
-        bump(&mut tx, &ConfigScope::Global).await.map_err(kek_db)?;
-        tx.commit().await.map_err(kek_db)?;
-        Ok(state)
-    }
-
-    async fn finish(&self, lease: &LeaderLease) -> Result<(), KekStoreError> {
-        let mut tx = self.pool.begin().await.map_err(kek_db)?;
-        fence(&mut tx, lease).await.map_err(KekStoreError::Fenced)?;
-        // A row written under an old KEK after the last batch (by a writer whose snapshot still
-        // named it) keeps the rotation open until a later run rewraps it.
-        let finished = sqlx::query!(
-            "UPDATE kek_state SET target_kek_id = NULL, phase = 'idle', updated_at = now() \
-             WHERE id = 1 AND phase = 'rewrapping' \
-             AND NOT EXISTS (SELECT 1 FROM credentials WHERE kek_id <> kek_state.active_kek_id) \
-             AND NOT EXISTS (SELECT 1 FROM team_deks WHERE kek_id <> kek_state.active_kek_id)"
+             WHERE id = 1 AND NOT EXISTS (SELECT 1 FROM instance_heartbeats \
+             WHERE last_seen_at > now() - $2::bigint * interval '1 microsecond' \
+             AND NOT ($1 = ANY(kek_ids)))",
+            target.0,
+            ttl
         )
         .execute(&mut *tx)
         .await
         .map_err(kek_db)?
         .rows_affected();
-        if finished == 0 {
-            return Err(rejected(
-                &mut tx,
-                "finishing (requires phase rewrapping and no data key wrapped by another kek)",
-            )
-            .await);
+        if activated == 0 {
+            return Ok(ActivateOutcome::InstancesMissing);
         }
         bump(&mut tx, &ConfigScope::Global).await.map_err(kek_db)?;
-        tx.commit().await.map_err(kek_db)
+        tx.commit().await.map_err(kek_db)?;
+        Ok(ActivateOutcome::Activated(KekState {
+            active: target.clone(),
+            target: Some(target.clone()),
+            phase: RewrapPhase::Rewrapping,
+        }))
+    }
+
+    async fn finish(&self, lease: &LeaderLease) -> Result<FinishOutcome, KekStoreError> {
+        let mut tx = self.pool.begin().await.map_err(kek_db)?;
+        fence(&mut tx, lease).await.map_err(KekStoreError::Fenced)?;
+        let state = lock_state(&mut tx).await?;
+        if state.phase != RewrapPhase::Rewrapping {
+            return Err(invalid(&state, "finishing the rewrap"));
+        }
+        // A statement after the lock: it sees every credential write committed before it.
+        let remaining = sqlx::query_scalar!(
+            "SELECT EXISTS (SELECT 1 FROM credentials WHERE kek_id <> $1) \
+             OR EXISTS (SELECT 1 FROM team_deks WHERE kek_id <> $1) AS \"remaining!\"",
+            state.active.0
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(kek_db)?;
+        if remaining {
+            return Ok(FinishOutcome::DeksRemaining);
+        }
+        sqlx::query!(
+            "UPDATE kek_state SET target_kek_id = NULL, phase = 'idle', updated_at = now() \
+             WHERE id = 1"
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(kek_db)?;
+        bump(&mut tx, &ConfigScope::Global).await.map_err(kek_db)?;
+        tx.commit().await.map_err(kek_db)?;
+        Ok(FinishOutcome::Completed)
     }
 }
 
