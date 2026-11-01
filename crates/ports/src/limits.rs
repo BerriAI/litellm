@@ -63,14 +63,26 @@ pub struct ScopeGrant {
     pub scope: LimitScope,
     /// The tpm window the tokens were reserved in.
     pub window_index: u64,
+    /// The rpm window the request was counted in.
+    pub rpm_window: u64,
     /// The UTC day the tokens were reserved in (`tpd`).
     pub day: jiff::civil::Date,
+    /// Requests counted (0 or 1).
+    pub rpm_cost: u64,
     pub reserved_tokens: u64,
     /// Whether a concurrency permit was taken (released by `ConcurrencyLimiter::release`).
     pub permit: bool,
-    /// The priority class counted, whose token counter settles with the scope's.
-    pub priority_class: Option<String>,
+    /// The priority class counted; its token counter settles with the scope's.
+    pub priority: Option<GrantedClass>,
     pub usage: ScopeUsage,
+}
+
+/// The priority class a grant was counted under and the windows its counters were written to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantedClass {
+    pub class: String,
+    pub rpm_window: u64,
+    pub tpm_window: u64,
 }
 
 /// Which limit rejected a request.
@@ -170,6 +182,9 @@ pub enum LimiterError {
     Timeout,
     #[error("rate limiter command failed: {0}")]
     Command(String),
+    /// The request itself is out of range (nothing was sent or written).
+    #[error("invalid rate limit request: {0}")]
+    InvalidRequest(String),
 }
 
 /// Authentication-failure counters (D35); separate from limit scopes and accounts.
@@ -192,6 +207,15 @@ pub trait RateLimiter: Send + Sync {
         &self,
         grants: &[ScopeGrant],
         actual_tokens: u64,
+    ) -> impl Future<Output = Result<(), LimiterError>> + Send;
+
+    /// Rolls back admitted grants exactly (appendix A.3.3.1 D-C2: a request rejected later counts
+    /// nowhere): their costs leave the windows and day they were counted in, and the permits
+    /// `token` took are removed. Every grant is attempted; the first failure is returned.
+    fn compensate(
+        &self,
+        grants: &[ScopeGrant],
+        token: &str,
     ) -> impl Future<Output = Result<(), LimiterError>> + Send;
 
     /// Counts one authentication failure in a one-minute sliding window against `limit`.

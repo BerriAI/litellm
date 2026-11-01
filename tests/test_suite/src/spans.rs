@@ -1,5 +1,6 @@
-//! Captures the fields of closed `tracing` spans, for assertions on span-borne measurements
-//! (for example statement counts of a transaction).
+//! Thread-local `tracing` capture for tests: `set_thread_default` installs any capturing
+//! subscriber safely under parallel tests, and `SpanCapture` records the fields of closed spans
+//! for assertions on span-borne measurements (for example statement counts of a transaction).
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
@@ -7,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
+use tracing::subscriber::DefaultGuard;
 use tracing::subscriber::NoSubscriber;
 use tracing::{Dispatch, Subscriber};
 use tracing_subscriber::layer::{Context, SubscriberExt};
@@ -72,25 +74,37 @@ where
 /// spans closed on other threads are not seen.
 pub struct SpanCapture {
     closed: Closed,
-    _guard: tracing::subscriber::DefaultGuard,
+    _guard: DefaultGuard,
 }
 
-/// A dispatcher registered for the whole process. While exactly one dispatcher is registered,
-/// tracing-core rebuilds callsite interest and the global max level from the *registering
-/// thread's* default only; a callsite first hit on another test thread (no-op default) then
-/// caches `never` and sets the max level to `OFF`, so the capture's spans are never created.
-/// Keeping this second dispatcher alive makes every rebuild consult all live dispatchers.
+/// A dispatcher alive for the whole process. tracing-core 0.1 recomputes `has_just_one` (live
+/// dispatchers <= 1) on every dispatcher registration; while it holds, a callsite first hit on
+/// *any* thread caches the interest of that thread's own default only. A test thread with no
+/// subscriber then caches `never` for a callsite another test is capturing on its thread (a
+/// shared library `error!`, say), and that test's event or span is silently dropped. With this
+/// second live dispatcher every registration sees at least two, so interest is always the union
+/// over all live dispatchers.
 static PINNED: OnceLock<Dispatch> = OnceLock::new();
+
+/// Installs `subscriber` as the current thread's default until the guard is dropped. Every
+/// thread-local capture in the suite must use this instead of `tracing::subscriber::set_default`
+/// or `with_default`: it pins the process-wide dispatcher first (see `PINNED`).
+pub fn set_thread_default<S>(subscriber: S) -> DefaultGuard
+where
+    S: Subscriber + Send + Sync + 'static,
+{
+    PINNED.get_or_init(|| Dispatch::new(NoSubscriber::default()));
+    tracing::subscriber::set_default(subscriber)
+}
 
 impl SpanCapture {
     /// Installs the capturing subscriber for the current thread.
     pub fn install() -> SpanCapture {
-        PINNED.get_or_init(|| Dispatch::new(NoSubscriber::default()));
         let closed = Closed::default();
         let subscriber = Registry::default().with(CaptureLayer(Arc::clone(&closed)));
         SpanCapture {
             closed,
-            _guard: tracing::dispatcher::set_default(&Dispatch::new(subscriber)),
+            _guard: set_thread_default(subscriber),
         }
     }
 

@@ -97,4 +97,8 @@ test's Redis key prefix and a free loopback port; it is killed and reaped when i
   (id from `CLIENT ID`); `redis::unlink_case_keys(redis)` deletes only keys under the case's own
   `lgwtest:<wstag>:...` prefix via `SCAN MATCH` + `UNLINK`. Never `KEYS`, `FLUSHDB`, `FLUSHALL`,
   `SCRIPT FLUSH`, `CONFIG SET` or `CLIENT KILL` by address/type/user.
-- `spans::SpanCapture::install()` captures closed-span fields on the current thread.
+- `spans::SpanCapture::install()` captures closed-span fields on the current thread. Any other
+  thread-local capture (for example an fmt subscriber writing to a `LogBuf`) is installed with
+  `spans::set_thread_default(subscriber)`, never `tracing::subscriber::set_default` or
+  `with_default`: it pins a process-wide dispatcher so a callsite first hit on another test
+  thread cannot cache `never` interest and drop the capture's events.

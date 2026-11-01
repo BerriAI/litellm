@@ -198,6 +198,22 @@ fn check(body: &serde_json::Value, name: &str) -> String {
     body["checks"][name].as_str().unwrap().to_owned()
 }
 
+/// Waits until the captured log contains `needle` and returns the whole log.
+async fn wait_log(logs: &LogBuf, needle: &str, within: Duration) -> String {
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        let text = logs.text();
+        if text.contains(needle) {
+            return text;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "`{needle}` not logged within {within:?}; log was: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn wait_watch(rx: &mut tokio::sync::watch::Receiver<bool>, want: bool, within: Duration) {
     tokio::time::timeout(within, rx.wait_for(|v| *v == want))
         .await
@@ -214,7 +230,7 @@ async fn missing_active_kek_makes_instance_not_ready() {
             .with_writer(logs.clone())
             .with_ansi(false)
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = litellm_test_suite::spans::set_thread_default(subscriber);
 
         let mut e = env("ready_kek").await;
         let (writer, handle) = e.readiness(&["k1"]);
@@ -237,11 +253,11 @@ async fn missing_active_kek_makes_instance_not_ready() {
         assert_eq!(report.status, ReadyStatus::NotReady);
         assert_eq!(report.checks["kek"], "active_not_loaded");
         wait_watch(&mut rx, false, Duration::from_secs(2)).await;
-        let text = logs.text();
-        assert!(
-            text.contains("ERROR") && text.contains("kek_active_not_loaded"),
-            "log was: {text}"
-        );
+        // The flag can already be false here (a publish during the re-subscribe saw the config
+        // as stale while the old snapshot still had a loaded KEK), and a snapshot change does
+        // not wake the publisher: the ERROR comes with its next tick (interval 1 s).
+        let text = wait_log(&logs, "kek_active_not_loaded", Duration::from_secs(3)).await;
+        assert!(text.contains("ERROR"), "log was: {text}");
 
         token.cancel();
         task.await.unwrap();

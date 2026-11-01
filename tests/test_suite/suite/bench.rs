@@ -27,6 +27,64 @@ p50_ms = 1.50
 p99_ms = 4.00
 ";
 
+/// An attestation with every adr_007 §2 field present (the §2 values).
+const ATTESTATION: &str = r#"
+attested_by = "test-suite"
+attested_at = "2026-11-01T00:00:00Z"
+mock_upstream = { count = 1, vcpu = 8, memory_gib = 16, instance_type = "c-8" }
+load_generator = { count = 1, vcpu = 16, memory_gib = 32, instance_type = "c-16" }
+
+[network]
+single_availability_zone = true
+single_subnet = true
+bandwidth_gbps = 10
+arch = "x86_64"
+os = "linux"
+
+[gateway]
+host = { count = 2, vcpu = 4, memory_gib = 8, instance_type = "c-4" }
+tokio_worker_threads = 4
+cargo_profile = "release-fast"
+
+[pgbouncer]
+host = { count = 1, vcpu = 2, memory_gib = 4, instance_type = "c-2" }
+version = "1.23.1"
+pool_mode = "transaction"
+default_pool_size = 80
+max_client_conn = 1000
+max_prepared_statements = 200
+
+[postgres]
+primary = { count = 1, vcpu = 8, memory_gib = 64, instance_type = "m-8" }
+standby = { count = 1, vcpu = 8, memory_gib = 64, instance_type = "m-8" }
+version = "15.10"
+pg_test_fsync_fdatasync_8k_avg_ms = 0.4
+synchronous_commit = "on"
+synchronous_standby_names = "FIRST 1 (standby1)"
+fsync = "on"
+full_page_writes = "on"
+wal_sync_method = "fdatasync"
+wal_level = "replica"
+commit_delay = 0
+wal_buffers = "64MB"
+shared_buffers = "16GB"
+max_wal_size = "16GB"
+checkpoint_timeout = "15min"
+checkpoint_completion_target = 0.9
+wal_compression = "off"
+max_connections = 200
+autovacuum = "on"
+standby_hot_standby = "on"
+
+[redis]
+host = { count = 6, vcpu = 2, memory_gib = 8, instance_type = "r-2" }
+version = "7.2.5"
+primaries = 3
+replicas = 3
+cluster_mode = true
+appendonly = "no"
+"#;
+
 /// Longest the smoke may take, database rebuild and seeding included.
 const SMOKE_LIMIT: Duration = Duration::from_secs(180);
 
@@ -60,6 +118,8 @@ async fn hot_account_driver_smoke() {
     let dir = dist_dir("bench_hot_account_smoke").unwrap();
     let calibration = dir.join("calibration.toml");
     std::fs::write(&calibration, ENVELOPE).unwrap();
+    let attestation = dir.join("attestation.toml");
+    std::fs::write(&attestation, ATTESTATION).unwrap();
     let out = dir.join("report");
     let mut driver = tokio::process::Command::new(env!("CARGO_BIN_EXE_bench_hot_account"));
     driver
@@ -69,6 +129,8 @@ async fn hot_account_driver_smoke() {
         .arg(db.url())
         .arg("--calibration")
         .arg(&calibration)
+        .arg("--environment-attestation")
+        .arg(&attestation)
         .args(["--instances", "2", "--pool-admission", "2"])
         .args(["--background-rate", "10"])
         .arg("--out")
@@ -85,7 +147,16 @@ async fn hot_account_driver_smoke() {
         .unwrap()
         .parse()
         .unwrap();
+    // A smoke is never conforming, attestation or not; the attestation is recorded.
     assert_eq!(report["environment"].as_str(), Some("non_conforming"));
+    assert_eq!(
+        at(
+            &report,
+            &["attestation", "postgres", "synchronous_standby_names"]
+        )
+        .as_str(),
+        Some("FIRST 1 (standby1)")
+    );
     assert_eq!(report["mode"].as_str(), Some("smoke"));
     assert!(!report["git_sha"].as_str().unwrap().is_empty());
     // Θ_max = 1/((2·0.4 + 1.5) + (3·0.4 + 1.5)) ms = 1/5.0 ms.
@@ -112,4 +183,40 @@ async fn hot_account_driver_smoke() {
     int(window, &["lock_waits", "rollup_waiters"]);
     int(window, &["lock_waits", "account_waiters"]);
     drop(db);
+}
+
+/// An attestation missing a §2 field is rejected before any database work: a run is never
+/// labelled from an incomplete statement of the environment.
+#[tokio::test]
+async fn incomplete_attestation_is_rejected() {
+    let dir = dist_dir("bench_hot_account_attestation").unwrap();
+    let calibration = dir.join("calibration.toml");
+    std::fs::write(&calibration, ENVELOPE).unwrap();
+    let attestation = dir.join("attestation.toml");
+    let incomplete =
+        ATTESTATION.replace("synchronous_standby_names = \"FIRST 1 (standby1)\"\n", "");
+    assert_ne!(incomplete, ATTESTATION);
+    std::fs::write(&attestation, incomplete).unwrap();
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_bench_hot_account"))
+        .args(["--pg-url", "postgres://unused.invalid/none"])
+        .args(["--direct-url", "postgres://unused.invalid/none"])
+        .arg("--calibration")
+        .arg(&calibration)
+        .arg("--environment-attestation")
+        .arg(&attestation)
+        .args(["--hot-rate", "150", "--out"])
+        .arg(dir.join("report"))
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(30), out)
+        .await
+        .expect("the driver did not exit")
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("synchronous_standby_names"),
+        "stderr: {stderr}"
+    );
+    assert!(!dir.join("report/report.toml").exists());
 }

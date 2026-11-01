@@ -4,7 +4,8 @@
 //! allows `ceil(limit / live instances)` through the domain rules (`rotate`/`check`, the daily
 //! and priority-share checks), an approximation of the shared limit. Concurrency permits never
 //! degrade: they stay fail-closed and only gate admission, so this limiter never grants one and
-//! a caller rejects a request that needs a permit (503 `concurrency_unavailable`) before asking.
+//! rejects every scope that asks for one (`LimitKind::Concurrency`; the caller answers 503
+//! `concurrency_unavailable`).
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -15,7 +16,8 @@ use litellm_domain::admission::priority::{class_limit, saturation};
 use litellm_domain::limits::LimitScope;
 use litellm_domain::ratelimit::{self, SlidingCounts, WindowSpec, WindowState};
 use litellm_ports::limits::{
-    AdmitOutcome, AdmitRequest, LimitKind, Rejection, ScopeGrant, ScopeRequest, window_usage,
+    AdmitOutcome, AdmitRequest, GrantedClass, LimitKind, Rejection, ScopeGrant, ScopeRequest,
+    window_usage,
 };
 use tokio::sync::watch;
 
@@ -123,6 +125,13 @@ impl Counters {
     ) -> Result<Plan, Rejection> {
         let share = |limit: u64| limit.div_ceil(instances);
         let limits = &s.limits;
+        if let (true, Some(max)) = (s.take_permit, limits.max_concurrency) {
+            return Err(Rejection {
+                kind: LimitKind::Concurrency,
+                retry_after: None,
+                limit_is_zero: max == 0,
+            });
+        }
         let (rpm_key, rpm_state, rpm) = self.window(&s.scope, Counter::Rpm, now);
         let (tpm_key, tpm_state, tpm) = self.window(&s.scope, Counter::Tpm, now);
         if limits.enforce.applies(upstream_pressure) {
@@ -149,6 +158,7 @@ impl Counters {
             (rpm_key, counted(rpm_state, s.rpm_cost)),
             (tpm_key, counted(tpm_state, s.tpm_cost)),
         ];
+        let mut granted_class = None;
         if let Some(priority) = &s.priority {
             let dimensions = [
                 (
@@ -164,7 +174,7 @@ impl Counters {
                     tpm,
                 ),
             ];
-            for (counter, capacity, cost, group) in dimensions {
+            let [class_rpm, class_tpm] = dimensions.map(|(counter, capacity, cost, group)| {
                 let (key, state, class) = self.window(&s.scope, counter, now);
                 if let Some(capacity) = capacity.map(share) {
                     let saturated = ratelimit::estimate_scaled(MINUTE, group).is_none_or(|used| {
@@ -178,16 +188,25 @@ impl Counters {
                         )?;
                     }
                 }
-                windows.push((key, counted(state, cost)));
-            }
+                Ok((key, counted(state, cost)))
+            });
+            let (class_rpm, class_tpm) = (class_rpm?, class_tpm?);
+            granted_class = Some(GrantedClass {
+                class: priority.class.clone(),
+                rpm_window: class_rpm.1.window_index,
+                tpm_window: class_tpm.1.window_index,
+            });
+            windows.extend([class_rpm, class_tpm]);
         }
         let grant = ScopeGrant {
             scope: s.scope.clone(),
             window_index: tpm_state.window_index,
+            rpm_window: rpm_state.window_index,
             day: now.today,
+            rpm_cost: s.rpm_cost,
             reserved_tokens: s.tpm_cost,
             permit: false,
-            priority_class: s.priority.as_ref().map(|p| p.class.clone()),
+            priority: granted_class,
             usage: window_usage(
                 s.scope.clone(),
                 limits.rpm.map(share),
@@ -209,6 +228,43 @@ impl Counters {
         }
         self.days
             .insert(plan.grant.scope.clone(), (plan.grant.day, plan.used_today));
+    }
+
+    fn uncount(&mut self, scope: &LimitScope, counter: Counter, window: u64, amount: u64) {
+        if let Some(state) = self.windows.get_mut(&(scope.clone(), counter)) {
+            *state = ratelimit::uncount(*state, window, amount);
+        }
+    }
+
+    fn compensate(&mut self, grant: &ScopeGrant) {
+        let scope = &grant.scope;
+        self.uncount(scope, Counter::Rpm, grant.rpm_window, grant.rpm_cost);
+        self.uncount(
+            scope,
+            Counter::Tpm,
+            grant.window_index,
+            grant.reserved_tokens,
+        );
+        if let Some(class) = &grant.priority {
+            let (rpm, tpm) = (class.rpm_window, class.tpm_window);
+            self.uncount(
+                scope,
+                Counter::ClassRpm(class.class.clone()),
+                rpm,
+                grant.rpm_cost,
+            );
+            self.uncount(
+                scope,
+                Counter::ClassTpm(class.class.clone()),
+                tpm,
+                grant.reserved_tokens,
+            );
+        }
+        if let Some((day, used)) = self.days.get_mut(scope)
+            && *day == grant.day
+        {
+            *used = used.saturating_sub(grant.reserved_tokens);
+        }
     }
 }
 
@@ -232,7 +288,8 @@ impl LocalLimiter {
         self.counters.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Admits every scope of `r` or none; a rejection has written nothing (`compensated`).
+    /// Admits every scope of `r` or none; a rejection has written nothing (`compensated`). A scope that
+    /// asks for a concurrency permit is rejected (`Concurrency`): permits are always fail-closed.
     pub fn admit(&self, r: &AdmitRequest) -> AdmitOutcome {
         let now = Now::current();
         let instances = u64::from((*self.live_instances.borrow()).max(1));
@@ -251,5 +308,14 @@ impl LocalLimiter {
             }
         }
         AdmitOutcome::Admitted(plans.into_iter().map(|plan| plan.grant).collect())
+    }
+
+    /// Rolls back grants this limiter admitted (appendix A.3.3.1 D-C2): their costs leave the
+    /// windows and the day they were counted in.
+    pub fn compensate(&self, grants: &[ScopeGrant]) {
+        let mut counters = self.lock();
+        for grant in grants {
+            counters.compensate(grant);
+        }
     }
 }

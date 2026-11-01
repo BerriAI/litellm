@@ -318,7 +318,7 @@ async fn different_seed_after_init_is_ignored() {
             .with_writer(logs.clone())
             .with_ansi(false)
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = litellm_test_suite::spans::set_thread_default(subscriber);
 
         let h = harness("seed_ignored").await;
         let first = seed_text("sk-seed-first");
