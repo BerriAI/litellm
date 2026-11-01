@@ -27,8 +27,6 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use http::HeaderMap;
 use litellm_domain::secret_ref::SecretRef;
-use litellm_infra_cloud_auth::azure::AzureAuth;
-use litellm_infra_cloud_auth::gcp::GcpAuth;
 use litellm_infra_http::{HttpClients, HttpConfig, UrlPolicy};
 use litellm_infra_secrets::backends::{Transport, aws_kms, aws_sm, azure_kv, gcp_kms, gcp_sm};
 use litellm_infra_secrets::{
@@ -684,6 +682,34 @@ async fn azure_kv_status_codes_map_to_not_found_and_denied() {
     ));
 }
 
+#[tokio::test]
+async fn azure_endpoint_override_applies_only_to_its_own_vault() {
+    let server = Server::start(|_| canned(200, r#"{"value":"v"}"#)).await;
+    let overrides = std::collections::BTreeMap::from([("vaulta".to_owned(), server.url())]);
+    let a = azure_kv::base_url(&overrides, "vaulta").unwrap();
+    assert_eq!(a, server.url());
+    let b = azure_kv::base_url(&overrides, "vaultb").unwrap();
+    assert_eq!(b.as_str(), "https://vaultb.vault.azure.net/");
+    // The unrelated vault is never routed to the overridden server.
+    azure_kv::read(&transport(), &a, &token(), "n", None)
+        .await
+        .unwrap();
+    assert_eq!(server.hits().len(), 1);
+    // Under the public-only policy the loopback override is refused before connecting.
+    let fixture = HttpFixture::start(None).await.unwrap();
+    let overrides = std::collections::BTreeMap::from([(
+        "vaulta".to_owned(),
+        Url::parse(&format!("http://127.0.0.1:{}/", fixture.port())).unwrap(),
+    )]);
+    let strict = Transport::new(http_clients(), UrlPolicy::public_only());
+    let base = azure_kv::base_url(&overrides, "vaulta").unwrap();
+    let err = azure_kv::read(&strict, &base, &token(), "n", None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SecretError::Transport(_)), "{err:?}");
+    assert_eq!(fixture.connections(), 0);
+}
+
 // ---- policy ----
 
 #[tokio::test]
@@ -755,7 +781,8 @@ fn aws_resolver(server: &Server) -> Resolver {
         http_clients(),
         BackendOverrides {
             policy: loopback_policy(),
-            aws_endpoint: Some(server.url()),
+            aws_sm_endpoint: Some(server.url()),
+            aws_kms_endpoint: Some(server.url()),
             aws_auth: Some(Arc::new(suite_auth(REGION, None))),
             ..BackendOverrides::default()
         },
@@ -890,43 +917,24 @@ fn live_aws(region: &str) -> Resolver {
     live_resolver(cfg, BackendOverrides::default())
 }
 
-fn live_gcp(sa_json_path: Option<&str>) -> Resolver {
+/// Production wiring: the service account JSON comes from `secret://env/<VAR>`.
+fn live_gcp() -> Resolver {
     let mut cfg = secrets_config(false);
-    cfg.gcp = Some(GcpSecretsConfig::default());
-    let gcp_auth = sa_json_path.map(|path| {
-        Arc::new(
-            GcpAuth::from_credentials_file(
-                std::path::Path::new(path),
-                &["https://www.googleapis.com/auth/cloud-platform"],
-            )
-            .unwrap(),
-        )
+    cfg.gcp = Some(GcpSecretsConfig {
+        service_account_json: Some(parse("secret://env/LITELLM_TEST_GCP_SA_JSON")),
     });
-    live_resolver(
-        cfg,
-        BackendOverrides {
-            gcp_auth,
-            ..BackendOverrides::default()
-        },
-    )
+    Resolver::new(cfg, http_clients()).unwrap()
 }
 
+/// Production wiring: the client secret comes from `secret://env/<VAR>`.
 fn live_azure(env: &std::collections::BTreeMap<String, String>) -> Resolver {
     let mut cfg = secrets_config(false);
-    cfg.azure = Some(AzureSecretsConfig::default());
-    let auth = AzureAuth::client_secret(
-        &env["LITELLM_TEST_AZURE_TENANT_ID"],
-        &env["LITELLM_TEST_AZURE_CLIENT_ID"],
-        &SecretValue::new(env["LITELLM_TEST_AZURE_CLIENT_SECRET"].clone()),
-    )
-    .unwrap();
-    live_resolver(
-        cfg,
-        BackendOverrides {
-            azure_auth: Some(Arc::new(auth)),
-            ..BackendOverrides::default()
-        },
-    )
+    cfg.azure = Some(AzureSecretsConfig {
+        tenant_id: Some(env["LITELLM_TEST_AZURE_TENANT_ID"].clone()),
+        client_id: Some(env["LITELLM_TEST_AZURE_CLIENT_ID"].clone()),
+        client_secret: Some(parse("secret://env/LITELLM_TEST_AZURE_CLIENT_SECRET")),
+    });
+    Resolver::new(cfg, http_clients()).unwrap()
 }
 
 fn random_suffix() -> String {
@@ -1035,17 +1043,15 @@ async fn aws_kms_decrypts() {
     );
 }
 
-fn gcp_credentials_path() -> Option<String> {
-    std::env::var("LITELLM_TEST_GCP_SA_JSON_PATH")
-        .ok()
-        .or_else(|| std::env::var("GOOGLE_APPLICATION_CREDENTIALS").ok())
-}
-
 #[tokio::test]
 async fn gcp_sm_reads_and_verifies_crc() {
     let Some(env) = live::require(
         "infra_secrets::live_cloud::gcp_sm_reads_and_verifies_crc",
-        &["LITELLM_TEST_GCP_SM_SECRET", "LITELLM_TEST_GCP_SM_EXPECTED"],
+        &[
+            "LITELLM_TEST_GCP_SM_SECRET",
+            "LITELLM_TEST_GCP_SM_EXPECTED",
+            "LITELLM_TEST_GCP_SA_JSON",
+        ],
     )
     .unwrap() else {
         return;
@@ -1054,10 +1060,7 @@ async fn gcp_sm_reads_and_verifies_crc() {
         "secret://gcp-sm/{}",
         env["LITELLM_TEST_GCP_SM_SECRET"]
     ));
-    let value = live_gcp(gcp_credentials_path().as_deref())
-        .resolve(&r)
-        .await
-        .unwrap();
+    let value = live_gcp().resolve(&r).await.unwrap();
     assert!(
         value.expose() == env["LITELLM_TEST_GCP_SM_EXPECTED"],
         "value mismatch"
@@ -1068,7 +1071,7 @@ async fn gcp_sm_reads_and_verifies_crc() {
 async fn gcp_sm_missing_is_not_found() {
     let Some(env) = live::require(
         "infra_secrets::live_cloud::gcp_sm_missing_is_not_found",
-        &["LITELLM_TEST_GCP_SM_SECRET"],
+        &["LITELLM_TEST_GCP_SM_SECRET", "LITELLM_TEST_GCP_SA_JSON"],
     )
     .unwrap() else {
         return;
@@ -1082,10 +1085,7 @@ async fn gcp_sm_missing_is_not_found() {
         "secret://gcp-sm/projects/{project}/secrets/litellm-test-missing-{}",
         random_suffix()
     ));
-    let err = live_gcp(gcp_credentials_path().as_deref())
-        .resolve(&r)
-        .await
-        .unwrap_err();
+    let err = live_gcp().resolve(&r).await.unwrap_err();
     assert_eq!(err, SecretError::NotFound);
 }
 
@@ -1097,6 +1097,7 @@ async fn gcp_kms_decrypts() {
             "LITELLM_TEST_GCP_KMS_KEY",
             "LITELLM_TEST_GCP_KMS_CIPHERTEXT_B64",
             "LITELLM_TEST_GCP_KMS_EXPECTED",
+            "LITELLM_TEST_GCP_SA_JSON",
         ],
     )
     .unwrap() else {
@@ -1106,10 +1107,7 @@ async fn gcp_kms_decrypts() {
         "secret://gcp-kms/{}#{}",
         env["LITELLM_TEST_GCP_KMS_KEY"], env["LITELLM_TEST_GCP_KMS_CIPHERTEXT_B64"]
     ));
-    let value = live_gcp(gcp_credentials_path().as_deref())
-        .resolve(&r)
-        .await
-        .unwrap();
+    let value = live_gcp().resolve(&r).await.unwrap();
     assert!(
         value.expose() == env["LITELLM_TEST_GCP_KMS_EXPECTED"],
         "value mismatch"

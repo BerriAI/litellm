@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -62,9 +63,11 @@ pub struct SecretsConfig {
 #[derive(Default)]
 pub struct BackendOverrides {
     pub policy: UrlPolicy,
-    pub aws_endpoint: Option<Url>,
+    pub aws_sm_endpoint: Option<Url>,
+    pub aws_kms_endpoint: Option<Url>,
     pub gcp_endpoint: Option<Url>,
-    pub azure_endpoint: Option<Url>,
+    /// Vault name to endpoint; a vault without an entry keeps its default host.
+    pub azure_endpoints: BTreeMap<String, Url>,
     pub aws_auth: Option<Arc<AwsAuth>>,
     pub gcp_auth: Option<Arc<GcpAuth>>,
     pub azure_auth: Option<Arc<AzureAuth>>,
@@ -90,7 +93,7 @@ struct GcpState {
 
 struct AzureState {
     auth: Arc<AzureAuth>,
-    endpoint: Option<Url>,
+    endpoints: BTreeMap<String, Url>,
 }
 
 /// Dispatches a `SecretRef` to its backend; remote results go through the read cache.
@@ -197,10 +200,7 @@ impl Resolver {
                 version,
             } => {
                 let azure = require(self.azure.as_ref(), azure_kv::BACKEND)?;
-                let base = match &azure.endpoint {
-                    Some(url) => url.clone(),
-                    None => azure_kv::vault_endpoint(vault)?,
-                };
+                let base = azure_kv::base_url(&azure.endpoints, vault)?;
                 let token = azure
                     .auth
                     .token(AZURE_SCOPE)
@@ -247,15 +247,15 @@ fn aws_state(
             .map_err(|_| malformed("aws", "invalid configuration"))?,
         ),
     };
-    let endpoint = |default: fn(&str) -> Result<Url, SecretError>| match &overrides.aws_endpoint {
+    let endpoint = |over: &Option<Url>, default: fn(&str) -> Result<Url, SecretError>| match over {
         Some(url) => Ok(url.clone()),
         None => default(&cfg.region),
     };
     Ok(AwsState {
         auth,
         region: cfg.region.clone(),
-        sm_endpoint: endpoint(aws_sm::default_endpoint)?,
-        kms_endpoint: endpoint(aws_kms::default_endpoint)?,
+        sm_endpoint: endpoint(&overrides.aws_sm_endpoint, aws_sm::default_endpoint)?,
+        kms_endpoint: endpoint(&overrides.aws_kms_endpoint, aws_kms::default_endpoint)?,
     })
 }
 
@@ -313,7 +313,7 @@ fn azure_state(
     };
     Ok(AzureState {
         auth,
-        endpoint: overrides.azure_endpoint.clone(),
+        endpoints: overrides.azure_endpoints.clone(),
     })
 }
 

@@ -1,5 +1,7 @@
 //! Azure Key Vault `Get Secret` over REST with a bearer token.
 
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 use http::StatusCode;
 use litellm_ports::secrets::SecretError;
@@ -24,6 +26,15 @@ pub fn vault_endpoint(vault: &str) -> Result<Url, SecretError> {
     }
     Url::parse(&format!("https://{vault}.vault.azure.net/"))
         .map_err(|_| malformed(BACKEND, "invalid vault name"))
+}
+
+/// Base URL of `vault`: its entry in `overrides`, else the default host. An override never
+/// applies to another vault.
+pub fn base_url(overrides: &BTreeMap<String, Url>, vault: &str) -> Result<Url, SecretError> {
+    match overrides.get(vault) {
+        Some(url) => Ok(url.clone()),
+        None => vault_endpoint(vault),
+    }
 }
 
 /// `GET {base}secrets/{name}[/{version}]?api-version=7.4`. Secret names and versions are
