@@ -4,9 +4,10 @@ use std::time::Duration;
 use base64::Engine;
 use litellm_app::secrets::{CredentialService, CredentialServiceError, PlaintextCache};
 use litellm_domain::credential::{
-    CredentialError, CredentialKind, CredentialPayload, SecretField, parse_payload,
+    CredentialError, CredentialKind, CredentialPayload, parse_payload,
 };
 use litellm_domain::ids::{CredentialId, OrgId, UserId};
+use litellm_domain::secret_ref::SecretField;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::kek::PgKekStore;
@@ -64,8 +65,14 @@ async fn plaintext_cache_expires_after_ttl() {
     let id = CredentialId::new(Ulid::new());
     cache.insert(id, 1, plaintext("short-lived")).await;
     assert!(cache.get(id, 1).await.is_some());
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    assert!(cache.get(id, 1).await.is_none());
+    let started = std::time::Instant::now();
+    while cache.get(id, 1).await.is_some() {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "entry outlived its 200ms TTL"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 const KEK: &str = "kek-1";

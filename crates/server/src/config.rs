@@ -17,25 +17,24 @@ use litellm_api_http::inbound::InboundConfig;
 use litellm_app::config::ReloadConfig;
 use litellm_app::config::seed::{parse_seed, validate};
 use litellm_domain::cost::catalog::MAX_CATALOG_BYTES;
-use litellm_domain::secret_ref::SecretRef;
+use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_infra_catalog::remote::{RefreshSourceConfig, RemoteCatalogSource, RetryPolicy};
 use litellm_infra_http::{HttpClients, HttpConfig};
 use litellm_infra_postgres::durability::Durability;
-use litellm_infra_postgres::pools::{PoolSizes, PoolsConfig};
-use litellm_infra_redis::{RedisConfig, RedisMode};
+use litellm_infra_postgres::pools::{self, PoolSizes, PoolsConfig};
+use litellm_infra_redis::{RedisConfig, RedisMode, check_url as check_redis_url};
 use litellm_infra_secrets::{
     AwsSecretsConfig, AzureSecretsConfig, CyberArkConfig, GcpSecretsConfig, KekConfig,
     SecretsConfig, VaultAuth, VaultConfig,
 };
 use litellm_infra_telemetry::{LogConfig, build_subscriber};
-use litellm_ports::secrets::{KekId, SecretError, SecretResolver};
+use litellm_ports::secrets::KekId;
+use litellm_util::error::value_free_de_message;
 use litellm_util::secret::SecretValue;
 use serde::Deserialize;
 use serde::de::{self, Deserializer};
 use sha2::{Digest, Sha256};
 use url::Url;
-
-const SECRET_SCHEME: &str = "secret://";
 
 /// Why a configuration file was rejected. No variant carries a configured value.
 #[derive(Debug, thiserror::Error)]
@@ -95,22 +94,26 @@ pub(crate) fn parse(text: &str) -> Result<(BootstrapConfig, toml::Table), Config
     let config: BootstrapConfig = serde_path_to_error::deserialize(toml::Deserializer::new(text))
         .map_err(|error| {
         let key = error.path().to_string();
-        let inner = error.into_inner();
-        ConfigError::Invalid {
-            key,
-            line: inner.span().map(|span| line_of(text, span.start)),
-            reason: inner.message().to_owned(),
-        }
+        toml_error(text, key, &error.into_inner())
     })?;
-    let raw: toml::Table = toml::from_str(text).map_err(|error| ConfigError::Invalid {
-        key: "<file>".to_owned(),
-        line: error.span().map(|span| line_of(text, span.start)),
-        reason: error.message().to_owned(),
-    })?;
+    let raw: toml::Table =
+        toml::from_str(text).map_err(|error| toml_error(text, "<file>".to_owned(), &error))?;
     // The filter syntax is only known to the logging stack; build one subscriber to check it.
+    // Its parse error may quote the directive, so only the category is reported.
     build_subscriber(&config.log.config(), std::io::sink)
-        .map_err(|error| invalid("log.level", error))?;
+        .map_err(|_| invalid("log.level", "not a valid log filter directive"))?;
+    config.check_rules()?;
     Ok((config, raw))
+}
+
+/// A TOML syntax or type error at `key`: its line and the value-free text of the message (a
+/// type error quotes the value, which may be a secret pasted into the wrong key).
+fn toml_error(text: &str, key: String, error: &toml::de::Error) -> ConfigError {
+    ConfigError::Invalid {
+        key,
+        line: error.span().map(|span| line_of(text, span.start)),
+        reason: value_free_de_message(error.message()),
+    }
 }
 
 /// Offline validation for `check-config`: the file and the outbound objects built from it.
@@ -202,6 +205,81 @@ impl BootstrapConfig {
                 .map_err(|error| invalid("catalog", error))
             })
             .transpose()
+    }
+
+    /// Cross-field rules and the syntax of every connection URL given inline (a `secret://`
+    /// reference is checked once resolved, in the `secrets_kek` step).
+    fn check_rules(&self) -> Result<(), ConfigError> {
+        let sync = &self.config_sync;
+        if sync.check_interval >= sync.deadline {
+            return Err(invalid(
+                "config_sync.check_interval",
+                "must be shorter than config_sync.deadline",
+            ));
+        }
+        let readiness = &self.readiness;
+        if readiness.probe_interval >= readiness.probe_max_age {
+            return Err(invalid(
+                "readiness.probe_interval",
+                "must be shorter than readiness.probe_max_age",
+            ));
+        }
+        for (key, field, kind) in self.connection_urls() {
+            if let SecretField::Inline(url) = field {
+                kind.check(url).map_err(|reason| invalid(&key, reason))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every connection URL with its key and the client it is for.
+    fn connection_urls(&self) -> Vec<(String, &SecretField, UrlKind)> {
+        let postgres = &self.postgres;
+        let pg = UrlKind::Postgres;
+        let mut urls = vec![
+            (POSTGRES_URL.to_owned(), &postgres.url, pg),
+            (POSTGRES_LISTEN_URL.to_owned(), &postgres.listen_url, pg),
+        ];
+        if let Some(replica) = &postgres.read_replica_url {
+            urls.push((POSTGRES_READ_REPLICA_URL.to_owned(), replica, pg));
+        }
+        match &self.redis.topology {
+            RedisTopology::Single(url) => urls.push((REDIS_URL.to_owned(), url, UrlKind::Redis)),
+            RedisTopology::Cluster(nodes) => {
+                for (index, url) in nodes.iter().enumerate() {
+                    urls.push((redis_node_key(index), url, UrlKind::Redis));
+                }
+            }
+        }
+        urls
+    }
+}
+
+// Keys of the connection URLs, as errors name them.
+pub(crate) const POSTGRES_URL: &str = "postgres.url";
+pub(crate) const POSTGRES_LISTEN_URL: &str = "postgres.listen_url";
+pub(crate) const POSTGRES_READ_REPLICA_URL: &str = "postgres.read_replica_url";
+pub(crate) const REDIS_URL: &str = "redis.url";
+
+/// The key of the cluster seed node at `index`.
+pub(crate) fn redis_node_key(index: usize) -> String {
+    format!("redis.urls[{index}]")
+}
+
+/// The client a connection URL is for; its syntax is checked by that client's own parser.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum UrlKind {
+    Postgres,
+    Redis,
+}
+
+impl UrlKind {
+    /// The error names the expected form, never the value.
+    pub(crate) fn check(self, url: &SecretValue) -> Result<(), String> {
+        match self {
+            UrlKind::Postgres => pools::check_url(url).map_err(|error| error.to_string()),
+            UrlKind::Redis => check_redis_url(url).map_err(|error| error.to_string()),
+        }
     }
 }
 
@@ -364,44 +442,14 @@ impl LogSection {
     }
 }
 
-/// A value given either as a `secret://` reference or in plain text.
-#[derive(Debug, Clone)]
-pub(crate) enum SecretSource {
-    Ref(SecretRef),
-    Plain(SecretValue),
-}
-
-impl<'de> Deserialize<'de> for SecretSource {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let value = SecretValue::deserialize(d)?;
-        if value.expose().starts_with(SECRET_SCHEME) {
-            parse_secret_ref(value.expose()).map(SecretSource::Ref)
-        } else {
-            Ok(SecretSource::Plain(value))
-        }
-    }
-}
-
-impl SecretSource {
-    pub(crate) async fn resolve(
-        &self,
-        resolver: &impl SecretResolver,
-    ) -> Result<SecretValue, SecretError> {
-        match self {
-            SecretSource::Ref(reference) => resolver.resolve(reference).await,
-            SecretSource::Plain(value) => Ok(value.clone()),
-        }
-    }
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PostgresSection {
-    pub(crate) url: SecretSource,
+    pub(crate) url: SecretField,
     /// Direct connection (no transaction pooler) for `LISTEN` and the job lock session.
-    pub(crate) listen_url: SecretSource,
+    pub(crate) listen_url: SecretField,
     #[serde(default)]
-    pub(crate) read_replica_url: Option<SecretSource>,
+    pub(crate) read_replica_url: Option<SecretField>,
     #[serde(default = "default_durability")]
     pub(crate) durability: Durability,
     #[serde(default)]
@@ -485,9 +533,9 @@ struct RawRedis {
     #[serde(default)]
     mode: RedisModeName,
     #[serde(default)]
-    url: Option<SecretSource>,
+    url: Option<SecretField>,
     #[serde(default)]
-    urls: Vec<SecretSource>,
+    urls: Vec<SecretField>,
     #[serde(default)]
     key_prefix: Option<String>,
     #[serde(default, deserialize_with = "de_opt_duration")]
@@ -505,8 +553,8 @@ pub(crate) struct RedisSection {
 
 #[derive(Debug)]
 pub(crate) enum RedisTopology {
-    Single(SecretSource),
-    Cluster(Vec<SecretSource>),
+    Single(SecretField),
+    Cluster(Vec<SecretField>),
 }
 
 impl TryFrom<RawRedis> for RedisSection {
@@ -979,8 +1027,9 @@ fn de_opt_secret_ref<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SecretRef
 /// A non-zero humantime duration (`"30s"`, `"6h"`).
 fn de_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
     let raw = String::deserialize(d)?;
+    // humantime's error quotes the unit it did not recognize, a piece of the value.
     let duration = humantime::parse_duration(&raw)
-        .map_err(|error| de::Error::custom(format!("invalid duration: {error}")))?;
+        .map_err(|_| de::Error::custom("invalid duration (humantime form such as \"30s\")"))?;
     if duration.is_zero() {
         return Err(de::Error::custom("duration must not be zero"));
     }

@@ -26,5 +26,6 @@ serde_json.workspace = true
 toml.workspace = true
 sha2.workspace = true
 hex.workspace = true
+litellm-util.workspace = true
 litellm-domain.workspace = true
 litellm-ports.workspace = true

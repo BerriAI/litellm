@@ -2,12 +2,12 @@ use std::str::FromStr;
 
 use litellm_domain::UnknownVariant;
 use litellm_domain::credential::{
-    CredentialError, CredentialKind, CredentialPayload, SecretField, WorkloadProvider,
-    credential_aad, parse_payload, validate_scope,
+    CredentialError, CredentialKind, CredentialPayload, WorkloadProvider, credential_aad,
+    parse_payload, validate_scope,
 };
 use litellm_domain::ids::{CredentialId, OrgId, UserId};
 use litellm_domain::scope::ConfigScope;
-use litellm_domain::secret_ref::{SecretRef, SecretRefError};
+use litellm_domain::secret_ref::{SecretField, SecretRef, SecretRefError};
 use ulid::Ulid;
 
 fn org() -> ConfigScope {

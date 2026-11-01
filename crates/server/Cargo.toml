@@ -43,5 +43,4 @@ hex.workspace = true
 url.workspace = true
 ipnet.workspace = true
 ulid.workspace = true
-jiff.workspace = true
 thiserror.workspace = true

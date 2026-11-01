@@ -66,3 +66,49 @@ fn a_clone_shares_its_cause() {
     assert_eq!(source.clone(), source);
     assert_ne!(Source::new(denied()), source);
 }
+
+#[test]
+fn value_free_de_message_drops_quoted_input() {
+    use litellm_util::error::value_free_de_message;
+
+    let secret = "redis://:s3cret, expected x@host";
+    for (message, expected) in [
+        (
+            format!("invalid type: string \"{secret}\", expected a sequence"),
+            "invalid type: found string, expected a sequence",
+        ),
+        (
+            "invalid type: integer `7`, expected a string".to_owned(),
+            "invalid type: found integer, expected a string",
+        ),
+        (
+            format!("invalid value: string \"{secret}\", expected a nonzero u32"),
+            "invalid value, expected a nonzero u32",
+        ),
+        (
+            format!("unknown variant `{secret}`, expected `single` or `cluster`"),
+            "unknown variant, expected `single` or `cluster`",
+        ),
+        (
+            format!("unknown variant `{secret}`, there are no variants"),
+            "unknown variant",
+        ),
+        (
+            "invalid type: unit value".to_owned(),
+            "invalid type: found unit",
+        ),
+        (
+            "unknown field `urll`, expected `url` or `urls`".to_owned(),
+            "unknown field `urll`, expected `url` or `urls`",
+        ),
+        ("missing field `url`".to_owned(), "missing field `url`"),
+        (
+            "duration must not be zero".to_owned(),
+            "duration must not be zero",
+        ),
+    ] {
+        let reduced = value_free_de_message(&message);
+        assert_eq!(reduced, expected, "{message}");
+        assert!(!reduced.contains("s3cret"));
+    }
+}

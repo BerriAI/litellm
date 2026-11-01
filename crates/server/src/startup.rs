@@ -30,6 +30,7 @@ use litellm_app::ops::{
 use litellm_app::secrets::kek::{KekRewrapJob, check_loaded};
 use litellm_domain::cost::catalog::IntegrityLimits;
 use litellm_domain::ids::InstanceId;
+use litellm_domain::secret_ref::SecretField;
 use litellm_infra_catalog::embedded::{self, EMBEDDED_PRICE_CATALOG};
 use litellm_infra_catalog::remote::RemoteCatalogSource;
 use litellm_infra_http::HttpClients;
@@ -49,7 +50,7 @@ use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind};
 use litellm_ports::clock::Clock;
 use litellm_ports::config::{SeedRepoError, SnapshotError};
 use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, Role};
-use litellm_ports::secrets::{KekStore, WrappedDekRepo};
+use litellm_ports::secrets::{KekStore, SecretResolver, WrappedDekRepo};
 use litellm_util::secret::SecretValue;
 use tokio::net::TcpListener;
 use tokio::task::{JoinHandle, JoinSet};
@@ -57,7 +58,8 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 use crate::config::{
-    self, BootstrapConfig, LoadedConfig, RedisTopology, SecretSource, ServerSection,
+    self, BootstrapConfig, LoadedConfig, POSTGRES_LISTEN_URL, POSTGRES_READ_REPLICA_URL,
+    POSTGRES_URL, REDIS_URL, RedisTopology, ServerSection, UrlKind, redis_node_key,
 };
 use crate::hot_reload::ConfigWatcher;
 use crate::signals::ShutdownSignals;
@@ -390,20 +392,23 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
     let keyring = KeyRing::load(cfg.kek.configs(), &resolver)
         .await
         .map_err(fail(SECRETS_KEK, Exit::Dependency, "kek_load_failed"))?;
-    let pg_url = resolve(&cfg.postgres.url, &resolver).await?;
-    let listen_url = resolve(&cfg.postgres.listen_url, &resolver).await?;
-    let read_replica_url = match &cfg.postgres.read_replica_url {
-        Some(source) => Some(resolve(source, &resolver).await?),
+    let postgres = &cfg.postgres;
+    let pg = UrlKind::Postgres;
+    let pg_url = resolve_url(POSTGRES_URL, &postgres.url, pg, &resolver).await?;
+    let listen_url = resolve_url(POSTGRES_LISTEN_URL, &postgres.listen_url, pg, &resolver).await?;
+    let read_replica_url = match &postgres.read_replica_url {
+        Some(source) => Some(resolve_url(POSTGRES_READ_REPLICA_URL, source, pg, &resolver).await?),
         None => None,
     };
     let redis = match &cfg.redis.topology {
         RedisTopology::Single(source) => RedisMode::Single {
-            url: resolve(source, &resolver).await?,
+            url: resolve_url(REDIS_URL, source, UrlKind::Redis, &resolver).await?,
         },
         RedisTopology::Cluster(sources) => {
             let mut urls = Vec::with_capacity(sources.len());
-            for source in sources {
-                urls.push(resolve(source, &resolver).await?);
+            for (index, source) in sources.iter().enumerate() {
+                let key = redis_node_key(index);
+                urls.push(resolve_url(&key, source, UrlKind::Redis, &resolver).await?);
             }
             RedisMode::Cluster { urls }
         }
@@ -417,12 +422,28 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
     })
 }
 
-async fn resolve(source: &SecretSource, resolver: &Resolver) -> Result<SecretValue, StartupError> {
-    source.resolve(resolver).await.map_err(fail(
+/// Resolves the connection URL at `key`. A resolved reference must have the URL syntax of its
+/// client (exit 2); an inline value was checked when the file was loaded. Errors never carry
+/// the value.
+async fn resolve_url(
+    key: &str,
+    source: &SecretField,
+    kind: UrlKind,
+    resolver: &Resolver,
+) -> Result<SecretValue, StartupError> {
+    let reference = match source {
+        SecretField::Inline(value) => return Ok(value.clone()),
+        SecretField::Reference(reference) => reference,
+    };
+    let value = resolver.resolve(reference).await.map_err(fail(
         SECRETS_KEK,
         Exit::Dependency,
         "secret_resolve_failed",
-    ))
+    ))?;
+    kind.check(&value).map_err(|reason| {
+        fail(SECRETS_KEK, Exit::Config, "secret_url_invalid")(format!("`{key}`: {reason}"))
+    })?;
+    Ok(value)
 }
 
 /// Connects the pools, verifies the schema and durability, activates the embedded catalog when

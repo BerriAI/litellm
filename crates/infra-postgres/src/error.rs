@@ -23,6 +23,10 @@ pub enum PoolError {
     /// The durable-commit probe did not finish in time.
     #[error("durable commit probe timed out")]
     ProbeTimeout,
+    /// A connection URL is not a `postgres://` or `postgresql://` URL the driver accepts; the
+    /// URL itself is never part of the error.
+    #[error("not a valid PostgreSQL URL (postgres:// or postgresql://)")]
+    InvalidUrl,
     /// A timeout in the pool configuration is zero.
     #[error("invalid pool configuration: {0}")]
     Config(&'static str),

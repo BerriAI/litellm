@@ -10,7 +10,7 @@ pub mod keys;
 pub mod script;
 
 pub use client::{RedisClient, RedisStatus};
-pub use config::{RedisConfig, RedisMode};
+pub use config::{RedisConfig, RedisMode, check_url};
 pub use error::RedisError;
 pub use keys::KeySpace;
 pub use script::Script;

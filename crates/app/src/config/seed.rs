@@ -18,6 +18,7 @@ use litellm_ports::config::{
 };
 use litellm_ports::credentials::NewCredential;
 use litellm_ports::secrets::{Envelope, EnvelopeError, KekId};
+use litellm_util::error::value_free_de_message;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use ulid::Ulid;
@@ -99,7 +100,7 @@ pub enum SeedError {
     Repo(#[from] SeedRepoError),
 }
 
-/// Parses `text`; the error never quotes the file.
+/// Parses `text`; the error never quotes the file, nor a value a type error would name.
 pub fn parse_seed(text: &str) -> Result<SeedDocument, SeedError> {
     toml::from_str(text).map_err(|error| {
         let line = error
@@ -107,7 +108,10 @@ pub fn parse_seed(text: &str) -> Result<SeedDocument, SeedError> {
             .and_then(|span| text.get(..span.start))
             .map_or(0, |head| head.matches('\n').count())
             .saturating_add(1);
-        SeedError::Toml(format!("{} (line {line})", error.message()))
+        SeedError::Toml(format!(
+            "{} (line {line})",
+            value_free_de_message(error.message())
+        ))
     })
 }
 

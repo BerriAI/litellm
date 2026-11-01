@@ -90,7 +90,7 @@ impl<R: CredentialRepo, E: Envelope> CredentialService<R, E> {
     /// mismatch is `VersionConflict`), then drops every cached plaintext of the credential.
     /// Returns the new version. `active_kek` is checked as in [`CredentialService::create`]
     /// (`Repo(StaleKek)`, D42).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // distinct inputs (id, version, owner, kind, payload, KEK) the update is checked against
     pub async fn update_payload(
         &self,
         id: CredentialId,

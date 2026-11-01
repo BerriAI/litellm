@@ -13,6 +13,9 @@ pub enum RedisError {
     /// Redis did not answer within the response timeout.
     #[error("redis did not answer in time")]
     Timeout,
+    /// A connection URL is not one the client accepts; the URL itself is never part of the error.
+    #[error("not a valid Redis URL (redis:// or rediss://)")]
+    InvalidUrl,
     /// Redis rejected the command or replied with an unexpected value.
     #[error("redis command failed: {0}")]
     Command(String),

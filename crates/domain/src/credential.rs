@@ -2,7 +2,6 @@
 
 use std::{collections::BTreeMap, net::IpAddr, str::FromStr};
 
-use litellm_util::secret::SecretValue;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use url::{Host, Url};
 
@@ -11,7 +10,7 @@ use crate::{
     ids::{CredentialId, UserId},
     net::is_internal_ip,
     scope::ConfigScope,
-    secret_ref::SecretRef,
+    secret_ref::SecretField,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -91,27 +90,6 @@ impl<'de> Deserialize<'de> for CredentialKind {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<CredentialKind, D::Error> {
         let s = String::deserialize(deserializer)?;
         s.parse().map_err(serde::de::Error::custom)
-    }
-}
-
-/// A secret that is either stored inline (encrypted at rest by the caller) or an external
-/// `secret://` reference. It has no `Serialize`: inline plaintext must never be written back.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SecretField {
-    Inline(SecretValue),
-    Reference(SecretRef),
-}
-
-impl<'de> Deserialize<'de> for SecretField {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<SecretField, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        if s.starts_with("secret://") {
-            return s
-                .parse::<SecretRef>()
-                .map(SecretField::Reference)
-                .map_err(serde::de::Error::custom);
-        }
-        Ok(SecretField::Inline(SecretValue::new(s)))
     }
 }
 
@@ -411,9 +389,6 @@ pub fn validate_scope(
         ConfigScope::Global if owner_user.is_some() => Err(CredentialError::OwnerUserRequiresOrg),
         ConfigScope::Global => Ok(()),
         ConfigScope::Org(_) => {
-            if matches!(p, CredentialPayload::WorkloadIdentity(_)) {
-                return Err(CredentialError::WorkloadIdentityNotAllowed);
-            }
             if p.uses_host_identity() {
                 return Err(CredentialError::HostIdentityNotAllowed);
             }
@@ -423,14 +398,18 @@ pub fn validate_scope(
             {
                 return Err(CredentialError::ExternalReferenceNotAllowed);
             }
+            // Neither check above applies to a workload identity (no secret, no host identity).
+            if matches!(p, CredentialPayload::WorkloadIdentity(_)) {
+                return Err(CredentialError::WorkloadIdentityNotAllowed);
+            }
             for (field, url) in p.urls() {
-                let internal = match url.host() {
-                    Some(Host::Ipv4(ip)) => is_internal_ip(IpAddr::V4(ip)),
-                    Some(Host::Ipv6(ip)) => is_internal_ip(IpAddr::V6(ip)),
-                    Some(Host::Domain(name)) => is_localhost_name(name),
-                    // Other names are not resolved here; connect-time policy enforces them.
-                    None => false,
-                };
+                // Every payload URL is https, so it has a host. Names other than `localhost` are
+                // not resolved here; connect-time policy enforces them.
+                let internal = url.host().is_some_and(|host| match host {
+                    Host::Ipv4(ip) => is_internal_ip(IpAddr::V4(ip)),
+                    Host::Ipv6(ip) => is_internal_ip(IpAddr::V6(ip)),
+                    Host::Domain(name) => is_localhost_name(name),
+                });
                 if internal {
                     return Err(CredentialError::InternalAddress { field });
                 }

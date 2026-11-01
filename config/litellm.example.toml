@@ -12,7 +12,10 @@
 listen = "0.0.0.0:4000"
 # Externally visible base URL (http or https, no userinfo or query). Optional.
 # public_base_url = "https://gateway.example.com"
-# On SIGTERM/SIGINT: how long in-flight requests may finish after the listener closed.
+# On SIGTERM/SIGINT: how long in-flight requests may finish after the listener closed; then
+# background tasks get the same time again before they are aborted. Worst-case shutdown is
+# about 2 x shutdown_grace + postgres.pools.close_timeout + 5s (job lock session close), i.e.
+# 95s with these defaults; set the orchestrator's termination grace period above it.
 shutdown_grace = "30s"
 # A connection that has not delivered its first complete request head (HTTP/1.1 or HTTP/2,
 # protocol detection included) within this time is closed; for HTTP/1.1 it also bounds every
@@ -55,7 +58,9 @@ level = "info"
 # standby the instance starts but stays unready (`checks.postgres = sync_replication_unavailable`).
 # `single_node_dev` accepts a single node and logs a warning: functional testing only.
 durability = "sync_replicated"
-# Primary connection: a secret reference or a plain DSN.
+# Primary connection: a secret reference or a plain DSN. A DSN must be a postgres:// or
+# postgresql:// URL: a plain one is checked when the file is loaded (also by check-config), a
+# resolved reference at startup; a malformed one exits 2 and is never echoed.
 url = "secret://env/LITELLM_PG_URL"
 # Direct connection (no transaction pooler) for LISTEN and the job lock session. Required.
 listen_url = "secret://env/LITELLM_PG_LISTEN_URL"
@@ -78,7 +83,8 @@ close_timeout = "30s"
 
 [redis]
 # "single" (one `url`) or "cluster" (seed node `urls`). URLs may carry a password: use a
-# secret reference for them. Redis being unreachable does not block startup or readiness.
+# secret reference for them. Redis being unreachable does not block startup or readiness, but
+# a URL the client cannot parse (redis:// or rediss://) is a configuration error (exit 2).
 mode = "single"
 url = "secret://env/LITELLM_REDIS_URL"
 # urls = ["secret://env/LITELLM_REDIS_NODE_1", "secret://env/LITELLM_REDIS_NODE_2"]
@@ -136,7 +142,8 @@ id = "k1"
 source = "secret://env/LITELLM_KEK_K1"
 
 [config_sync]
-# Period of the revision check that backstops lost change notifications.
+# Period of the revision check that backstops lost change notifications. Must be shorter
+# than `deadline`.
 check_interval = "60s"
 # Without a confirmed configuration sync for this long the instance is not ready.
 deadline = "120s"
@@ -148,7 +155,8 @@ interval = "15s"
 ttl = "60s"
 
 [readiness]
-# Period of the PostgreSQL durability probe and the Redis state check.
+# Period of the PostgreSQL durability probe and the Redis state check. Must be shorter than
+# `probe_max_age`.
 probe_interval = "5s"
 # Limit of one probe.
 probe_timeout = "2s"
