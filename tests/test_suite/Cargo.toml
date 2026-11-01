@@ -26,6 +26,7 @@ url.workspace = true
 serial_test.workspace = true
 sqlx.workspace = true
 litellm-infra-postgres.workspace = true
+litellm-ports.workspace = true
 
 [dev-dependencies]
 litellm-util.workspace = true

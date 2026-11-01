@@ -2,6 +2,7 @@ use std::future::Future;
 use std::time::Duration;
 
 mod pools;
+mod revision;
 mod schema;
 
 /// Runs a PG-touching test body and fails it after 45 seconds, so a deadlock never holds the

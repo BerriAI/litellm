@@ -1074,6 +1074,7 @@ dependencies = [
  "hex",
  "jiff",
  "litellm-domain",
+ "litellm-ports",
  "litellm-util",
  "serde",
  "sha2",
@@ -1082,6 +1083,19 @@ dependencies = [
  "tokio",
  "ulid",
  "uuid",
+]
+
+[[package]]
+name = "litellm-ports"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "litellm-domain",
+ "litellm-util",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "ulid",
 ]
 
 [[package]]
@@ -1096,6 +1110,7 @@ dependencies = [
  "jiff",
  "litellm-domain",
  "litellm-infra-postgres",
+ "litellm-ports",
  "litellm-util",
  "proptest",
  "redis",
