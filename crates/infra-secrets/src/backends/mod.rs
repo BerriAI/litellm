@@ -12,7 +12,6 @@ pub mod gcp_kms;
 pub mod gcp_sm;
 pub mod vault;
 
-use std::future::Future;
 use std::time::{Duration, SystemTime};
 
 use base64::Engine;
@@ -23,7 +22,7 @@ use http::StatusCode;
 use jiff::Timestamp;
 use litellm_domain::secret_ref::SecretRef;
 use litellm_infra_cloud_auth::aws::{AwsAuth, is_valid_region};
-use litellm_infra_cloud_auth::cache::needs_refresh;
+use litellm_infra_cloud_auth::cache::{Fetched, TokenCache};
 use litellm_infra_http::{HttpClients, HttpError, PoolKey, TlsProfile, UrlPolicy};
 use litellm_ports::secrets::SecretError;
 use litellm_util::secret::SecretValue;
@@ -258,61 +257,27 @@ pub(crate) fn check_login_status(backend: &str, status: StatusCode) -> Result<()
     }
 }
 
-struct Session {
-    token: SecretValue,
-    issued_at: Timestamp,
-    expires_at: Option<Timestamp>,
+/// Login sessions of a backend: single flight, refreshed per `cache::needs_refresh`, the
+/// still-valid token served when a refresh fails.
+pub(crate) type SessionCache = TokenCache<SecretValue, SecretError>;
+
+/// A new login session valid for `lifetime` (`None`: it does not expire).
+pub(crate) fn session(token: SecretValue, lifetime: Option<Duration>) -> Fetched<SecretValue> {
+    let issued_at = Timestamp::now();
+    // A lifetime beyond the timestamp range is treated as never expiring.
+    let expires_at = lifetime.and_then(|l| issued_at.checked_add(l).ok());
+    Fetched {
+        value: token,
+        issued_at,
+        expires_at,
+    }
 }
 
-/// One login session shared by all reads of a backend. A read logs in again once the session
-/// is inside the refresh window of `cache::needs_refresh`; concurrent readers share one login.
-/// A failed login is not cached.
-#[derive(Default)]
-pub(crate) struct TokenSlot {
-    session: tokio::sync::Mutex<Option<Session>>,
-}
-
-impl TokenSlot {
-    /// The session token while it is fresh, otherwise the token of a new `login`, which
-    /// returns it with its lifetime (`None`: it does not expire).
-    pub(crate) async fn get_or_login<F, Fut>(&self, login: F) -> Result<SecretValue, SecretError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(SecretValue, Option<Duration>), SecretError>>,
-    {
-        let mut guard = self.session.lock().await;
-        let now = Timestamp::now();
-        if let Some(session) = guard.as_ref()
-            && session
-                .expires_at
-                .is_none_or(|expires| !needs_refresh(expires, session.issued_at, now))
-        {
-            return Ok(session.token.clone());
-        }
-        *guard = None;
-        let (token, lifetime) = login().await?;
-        let issued_at = Timestamp::now();
-        // A lifetime beyond the timestamp range is treated as never expiring.
-        let expires_at = lifetime.and_then(|l| issued_at.checked_add(l).ok());
-        *guard = Some(Session {
-            token: token.clone(),
-            issued_at,
-            expires_at,
-        });
-        Ok(token)
-    }
-
-    /// Drops the session if `stale` is still its token (another reader may have logged in
-    /// again since).
-    pub(crate) async fn invalidate(&self, stale: &SecretValue) {
-        let mut guard = self.session.lock().await;
-        if guard
-            .as_ref()
-            .is_some_and(|s| s.token.expose() == stale.expose())
-        {
-            *guard = None;
-        }
-    }
+/// Drops `stale` from `cache` unless a newer session replaced it meanwhile.
+pub(crate) async fn invalidate_session(cache: &SessionCache, stale: &SecretValue) {
+    cache
+        .invalidate_if(|current| current.expose() == stale.expose())
+        .await;
 }
 
 /// `base_url` with `segments` appended (each percent-encoded, none interpreted as a path).

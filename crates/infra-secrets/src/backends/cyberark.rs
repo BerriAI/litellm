@@ -13,8 +13,8 @@ use litellm_util::secret::SecretValue;
 use url::Url;
 
 use super::{
-    TokenSlot, Transport, check_login_status, check_segment, check_status, env_credential,
-    malformed, sensitive_header, url_with_segments, utf8_secret,
+    SessionCache, Transport, check_login_status, check_segment, check_status, env_credential,
+    invalidate_session, malformed, sensitive_header, session, url_with_segments, utf8_secret,
 };
 use crate::CyberArkConfig;
 
@@ -29,7 +29,7 @@ pub struct CyberArk {
     account: String,
     login: String,
     api_key: SecretValue,
-    token: TokenSlot,
+    token: SessionCache,
 }
 
 impl CyberArk {
@@ -45,7 +45,7 @@ impl CyberArk {
             account: cfg.account.clone(),
             login: cfg.login.clone(),
             api_key: env_credential(&cfg.api_key)?,
-            token: TokenSlot::default(),
+            token: SessionCache::new(),
         })
     }
 
@@ -71,7 +71,7 @@ impl CyberArk {
         let mut token = self.access_token(transport).await?;
         let (mut status, mut body) = self.get(transport, &url, &token).await?;
         if status == StatusCode::UNAUTHORIZED {
-            self.token.invalidate(&token).await;
+            invalidate_session(&self.token, &token).await;
             token = self.access_token(transport).await?;
             (status, body) = self.get(transport, &url, &token).await?;
         }
@@ -99,7 +99,10 @@ impl CyberArk {
     /// The cached access token (the base64 of the authenticate response), or a new one.
     async fn access_token(&self, transport: &Transport) -> Result<SecretValue, SecretError> {
         self.token
-            .get_or_login(|| self.authenticate(transport))
+            .get_or_refresh(|| async {
+                let (token, lifetime) = self.authenticate(transport).await?;
+                Ok(session(token, lifetime))
+            })
             .await
     }
 
