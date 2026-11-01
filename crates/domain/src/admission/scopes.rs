@@ -1,0 +1,118 @@
+//! Scope expansion of one request (design §8.2, §6.3; plan Task 5): which limit scopes apply, in
+//! which order, and whether the principal may use the served model group at all.
+
+use std::collections::BTreeSet;
+
+use crate::ids::ModelGroupId;
+use crate::limits::{Budget, LimitPolicy, LimitScope, RateLimits};
+use crate::resource::ResourceRef;
+
+/// What admission needs to know about one entity of the principal's chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntityFacts {
+    pub scope: LimitScope,
+    pub policy: Option<LimitPolicy>,
+    pub policy_version: u64,
+    pub blocked: bool,
+    pub expired: bool,
+    /// `None` or an empty set inherits the upper layer (D20).
+    pub allowed_models: Option<BTreeSet<ModelGroupId>>,
+}
+
+/// The entity chain of one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrincipalFacts {
+    pub key: EntityFacts,
+    pub project: Option<EntityFacts>,
+    pub team: EntityFacts,
+    pub membership: Option<EntityFacts>,
+    pub org: EntityFacts,
+    pub end_user: Option<EntityFacts>,
+    pub tags: Vec<EntityFacts>,
+}
+
+impl PrincipalFacts {
+    /// Fixed admission order: `key, project?, team, membership?, org, end_user?, tag*`.
+    fn entities(&self) -> impl Iterator<Item = &EntityFacts> {
+        std::iter::once(&self.key)
+            .chain(self.project.as_ref())
+            .chain(std::iter::once(&self.team))
+            .chain(self.membership.as_ref())
+            .chain(std::iter::once(&self.org))
+            .chain(self.end_user.as_ref())
+            .chain(self.tags.iter())
+    }
+}
+
+/// One scope a request is admitted against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveScope {
+    pub scope: LimitScope,
+    pub budget: Option<Budget>,
+    pub rate: Option<RateLimits>,
+    pub policy_version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeRejection {
+    Blocked(LimitScope),
+    Expired(LimitScope),
+    ModelNotAllowed,
+}
+
+/// The scopes `served` is admitted against, in fixed order. An entity with a policy contributes
+/// its own scope, followed by a model scope when the policy carries a budget or rate for `served`.
+/// The first blocked or expired entity (in that order) rejects; then the model must be allowed.
+pub fn admission_scopes(
+    p: &PrincipalFacts,
+    served: ModelGroupId,
+) -> Result<Vec<EffectiveScope>, ScopeRejection> {
+    for entity in p.entities() {
+        if entity.blocked {
+            return Err(ScopeRejection::Blocked(entity.scope.clone()));
+        }
+        if entity.expired {
+            return Err(ScopeRejection::Expired(entity.scope.clone()));
+        }
+    }
+    if allowed_models(p).is_some_and(|allowed| !allowed.contains(&served)) {
+        return Err(ScopeRejection::ModelNotAllowed);
+    }
+    let resource = ResourceRef::ModelGroup(served);
+    let mut scopes = Vec::new();
+    for entity in p.entities() {
+        let Some(policy) = &entity.policy else {
+            continue;
+        };
+        scopes.push(EffectiveScope {
+            scope: entity.scope.clone(),
+            budget: policy.budget,
+            rate: policy.rate,
+            policy_version: entity.policy_version,
+        });
+        let budget = policy.resource_budgets.get(&resource).copied();
+        let rate = policy.resource_rates.get(&resource).copied();
+        if budget.is_some() || rate.is_some() {
+            scopes.push(EffectiveScope {
+                scope: entity.scope.clone().with_resource(resource),
+                budget,
+                rate,
+                policy_version: entity.policy_version,
+            });
+        }
+    }
+    Ok(scopes)
+}
+
+/// Intersection of every layer's non-empty allowed set; `None` = unrestricted.
+pub fn allowed_models(p: &PrincipalFacts) -> Option<BTreeSet<ModelGroupId>> {
+    p.entities()
+        .filter_map(|e| e.allowed_models.as_ref())
+        .filter(|set| !set.is_empty())
+        .fold(None, |acc: Option<BTreeSet<ModelGroupId>>, set| {
+            Some(match acc {
+                None => set.clone(),
+                Some(acc) => acc.intersection(set).copied().collect(),
+            })
+        })
+}

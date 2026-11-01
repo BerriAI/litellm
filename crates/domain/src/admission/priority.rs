@@ -1,9 +1,12 @@
 //! Model-group priority shares (design §8.24.8, appendix A.3.3.1 priority row; plan D14).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rust_decimal::Decimal;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use serde::{Deserialize, Serialize};
+
+use crate::ratelimit::WindowSpec;
 
 /// Admission settings of one model group, stored as `model_groups.admission` JSONB (D14).
 /// Missing fields take the v3 defaults; deserialization rejects unknown fields, so a
@@ -30,4 +33,86 @@ impl Default for GroupAdmission {
             default_max_output_tokens: None,
         }
     }
+}
+
+/// The class label of requests without a reserved class; its share is `default_priority`.
+pub const DEFAULT_CLASS: &str = "default";
+
+/// Shares per class including `DEFAULT_CLASS`; when they sum above 1 every share is divided by
+/// the sum (v3, D-P2). An explicit `default` entry in `raw` is kept, not added twice.
+pub fn normalize_shares(
+    raw: &BTreeMap<String, Decimal>,
+    default_priority: Decimal,
+) -> BTreeMap<String, Decimal> {
+    let mut shares = raw.clone();
+    shares
+        .entry(DEFAULT_CLASS.to_owned())
+        .or_insert(default_priority);
+    let sum = shares
+        .values()
+        .fold(Decimal::ZERO, |acc, v| acc.saturating_add(*v));
+    if sum > Decimal::ONE {
+        for share in shares.values_mut() {
+            *share /= sum;
+        }
+    }
+    shares
+}
+
+/// Window usage over capacity, from the scaled estimate (`ratelimit::estimate_scaled`: count x
+/// window ms). A zero limit, a zero-length window or a value beyond `Decimal` range reads as
+/// fully saturated, so shares are enforced.
+pub fn saturation(used_scaled: u128, limit: u64, spec: WindowSpec) -> Decimal {
+    let ratio = || {
+        let capacity_scaled = u128::from(limit).checked_mul(u128::from(spec.length_ms))?;
+        Decimal::from_u128(used_scaled)?.checked_div(Decimal::from_u128(capacity_scaled)?)
+    };
+    ratio().unwrap_or(Decimal::ONE)
+}
+
+/// `floor(capacity x share)`; a negative or out-of-range result is 0 (fail closed).
+pub fn class_limit(capacity: u64, share: Decimal) -> u64 {
+    Decimal::from(capacity)
+        .checked_mul(share)
+        .and_then(|limit| limit.floor().to_u64())
+        .unwrap_or(0)
+}
+
+/// Priority class of a request: the header's class when the key allows it, else the team's
+/// class, else the key's (team first, D14). `key_allowed` holds the classes the header may
+/// select; keeping it to classes at or below the team/key class is the configuration's duty.
+pub fn effective_class(
+    team: Option<&str>,
+    key: Option<&str>,
+    header: Option<&str>,
+    key_allowed: &BTreeSet<String>,
+) -> Option<String> {
+    header
+        .filter(|h| key_allowed.contains(*h))
+        .or(team)
+        .or(key)
+        .map(str::to_owned)
+}
+
+/// A request whose token estimate exceeds the team's PTU share (400 `request_exceeds_ptu_share`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("request_exceeds_ptu_share: estimate {estimate} tokens exceeds the PTU share of {allowed}")]
+pub struct PtuShareExceeded {
+    pub estimate: u64,
+    pub allowed: u64,
+}
+
+pub fn ptu_share_check(
+    estimate_tokens: u64,
+    ptu_capacity_tpm: u64,
+    share: Decimal,
+) -> Result<(), PtuShareExceeded> {
+    let allowed = class_limit(ptu_capacity_tpm, share);
+    if estimate_tokens > allowed {
+        return Err(PtuShareExceeded {
+            estimate: estimate_tokens,
+            allowed,
+        });
+    }
+    Ok(())
 }

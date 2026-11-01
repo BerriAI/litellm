@@ -1,9 +1,33 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use jiff::Timestamp;
 use litellm_domain::UnknownVariant;
-use litellm_domain::admission::end_user::EndUserSource;
-use litellm_domain::admission::priority::GroupAdmission;
+use litellm_domain::admission::end_user::{
+    DEFAULT_SOURCES, EndUserSource, RequestIdentities, pick_end_user,
+};
+use litellm_domain::admission::headers::{
+    LimitKind, ScopeUsage, rate_limit_message, render, v3_scope_name,
+};
+use litellm_domain::admission::models::{ModelCandidate, resolve_model_group};
+use litellm_domain::admission::priority::{
+    DEFAULT_CLASS, GroupAdmission, PtuShareExceeded, class_limit, effective_class,
+    normalize_shares, ptu_share_check, saturation,
+};
+use litellm_domain::admission::scopes::{
+    EntityFacts, PrincipalFacts, ScopeRejection, admission_scopes, allowed_models,
+};
+use litellm_domain::admission::tags::{
+    TagCheck, TagNameError, check_request_tags, validate_tag_name,
+};
+use litellm_domain::ids::{EndUserRef, ModelGroupId, OrgId};
+use litellm_domain::limits::{
+    Budget, BudgetPeriod, LimitPolicy, LimitScope, RateLimits, ScopeKind,
+};
+use litellm_domain::money::Money;
+use litellm_domain::ratelimit::WindowSpec;
+use litellm_domain::resource::ResourceRef;
 use rust_decimal::Decimal;
+use ulid::Ulid;
 
 #[test]
 fn end_user_source_names_round_trip() {
@@ -49,4 +73,617 @@ fn group_admission_defaults_and_rejects_unknown_fields() {
     assert_eq!(back, set);
 
     assert!(serde_json::from_str::<GroupAdmission>(r#"{"default_prio":0.1}"#).is_err());
+}
+
+fn mg(n: u128) -> ModelGroupId {
+    ModelGroupId::new(Ulid::from(n))
+}
+
+fn org(n: u128) -> OrgId {
+    OrgId::new(Ulid::from(n))
+}
+
+fn facts(kind: ScopeKind, id: &str, policy: Option<LimitPolicy>) -> EntityFacts {
+    EntityFacts {
+        scope: LimitScope::owner(kind, id),
+        policy,
+        policy_version: 7,
+        blocked: false,
+        expired: false,
+        allowed_models: None,
+    }
+}
+
+fn rpm_policy(rpm: u64) -> LimitPolicy {
+    LimitPolicy {
+        rate: Some(RateLimits {
+            rpm: Some(rpm),
+            ..RateLimits::default()
+        }),
+        ..LimitPolicy::default()
+    }
+}
+
+fn models(ids: &[ModelGroupId]) -> Option<BTreeSet<ModelGroupId>> {
+    Some(ids.iter().copied().collect())
+}
+
+fn principal() -> PrincipalFacts {
+    PrincipalFacts {
+        key: facts(ScopeKind::Key, "k1", Some(rpm_policy(10))),
+        project: None,
+        team: facts(ScopeKind::Team, "t1", Some(rpm_policy(100))),
+        membership: None,
+        org: facts(ScopeKind::Org, "o1", Some(rpm_policy(1000))),
+        end_user: None,
+        tags: Vec::new(),
+    }
+}
+
+fn scope_names(p: &PrincipalFacts, served: ModelGroupId) -> Vec<String> {
+    admission_scopes(p, served)
+        .unwrap()
+        .iter()
+        .map(|s| s.scope.to_string())
+        .collect()
+}
+
+#[test]
+fn scopes_are_ordered_and_model_scopes_added() {
+    let g = mg(1);
+    let model_budget = Budget {
+        hard_limit: Some(Money::new(Decimal::new(5, 0))),
+        soft_limit: None,
+        period: BudgetPeriod::Day,
+    };
+    let mut p = principal();
+    p.team.policy = Some(LimitPolicy {
+        resource_budgets: BTreeMap::from([(ResourceRef::ModelGroup(g), model_budget)]),
+        resource_rates: BTreeMap::from([(
+            ResourceRef::ModelGroup(g),
+            RateLimits {
+                tpm: Some(500),
+                ..RateLimits::default()
+            },
+        )]),
+        ..rpm_policy(100)
+    });
+    let scopes = admission_scopes(&p, g).unwrap();
+    assert_eq!(
+        scopes.iter().map(|s| s.scope.clone()).collect::<Vec<_>>(),
+        vec![
+            LimitScope::owner(ScopeKind::Key, "k1"),
+            LimitScope::owner(ScopeKind::Team, "t1"),
+            LimitScope::owner(ScopeKind::Team, "t1").with_resource(ResourceRef::ModelGroup(g)),
+            LimitScope::owner(ScopeKind::Org, "o1"),
+        ]
+    );
+    assert_eq!(scopes[0].rate.and_then(|r| r.rpm), Some(10));
+    assert_eq!(scopes[0].budget, None);
+    assert_eq!(scopes[2].budget, Some(model_budget));
+    assert_eq!(scopes[2].rate.and_then(|r| r.tpm), Some(500));
+    assert!(scopes.iter().all(|s| s.policy_version == 7));
+
+    // A model of another group adds no model scope.
+    assert_eq!(scope_names(&p, mg(2)).len(), 3);
+}
+
+#[test]
+fn model_scope_is_added_for_a_rate_only_entry() {
+    let g = mg(1);
+    let mut p = principal();
+    p.key.policy = Some(LimitPolicy {
+        resource_rates: BTreeMap::from([(ResourceRef::ModelGroup(g), RateLimits::default())]),
+        ..LimitPolicy::default()
+    });
+    let scopes = admission_scopes(&p, g).unwrap();
+    assert_eq!(scopes[1].scope.resource, Some(ResourceRef::ModelGroup(g)));
+    assert_eq!(scopes[1].budget, None);
+}
+
+#[test]
+fn scope_order_covers_every_layer() {
+    let mut p = principal();
+    p.project = Some(facts(ScopeKind::Project, "p1", Some(rpm_policy(1))));
+    p.membership = Some(facts(ScopeKind::Membership, "m1", Some(rpm_policy(1))));
+    p.end_user = Some(facts(ScopeKind::EndUser, "e1", Some(rpm_policy(1))));
+    p.tags = vec![
+        facts(ScopeKind::Tag, "a", Some(rpm_policy(1))),
+        facts(ScopeKind::Tag, "b", None),
+        facts(ScopeKind::Tag, "c", Some(rpm_policy(1))),
+    ];
+    assert_eq!(
+        scope_names(&p, mg(1)),
+        [
+            "key k1",
+            "project p1",
+            "team t1",
+            "membership m1",
+            "org o1",
+            "end_user e1",
+            "tag a",
+            "tag c"
+        ]
+    );
+}
+
+#[test]
+fn blocked_team_rejects() {
+    let mut p = principal();
+    p.team.blocked = true;
+    assert_eq!(
+        admission_scopes(&p, mg(1)),
+        Err(ScopeRejection::Blocked(LimitScope::owner(
+            ScopeKind::Team,
+            "t1"
+        )))
+    );
+}
+
+#[test]
+fn expired_key_rejects() {
+    let mut p = principal();
+    p.key.expired = true;
+    p.team.blocked = true;
+    assert_eq!(
+        admission_scopes(&p, mg(1)),
+        Err(ScopeRejection::Expired(LimitScope::owner(
+            ScopeKind::Key,
+            "k1"
+        )))
+    );
+}
+
+#[test]
+fn blocked_tag_and_end_user_reject() {
+    let mut p = principal();
+    p.tags = vec![facts(ScopeKind::Tag, "a", None)];
+    p.tags[0].blocked = true;
+    assert_eq!(
+        admission_scopes(&p, mg(1)),
+        Err(ScopeRejection::Blocked(LimitScope::owner(
+            ScopeKind::Tag,
+            "a"
+        )))
+    );
+    let mut p = principal();
+    p.end_user = Some(facts(ScopeKind::EndUser, "e1", None));
+    if let Some(e) = p.end_user.as_mut() {
+        e.expired = true;
+    }
+    assert_eq!(
+        admission_scopes(&p, mg(1)),
+        Err(ScopeRejection::Expired(LimitScope::owner(
+            ScopeKind::EndUser,
+            "e1"
+        )))
+    );
+}
+
+#[test]
+fn allowed_models_intersect_and_inherit() {
+    let (a, b, c) = (mg(1), mg(2), mg(3));
+    let mut p = principal();
+    assert_eq!(allowed_models(&p), None);
+
+    p.team.allowed_models = models(&[a, b]);
+    p.org.allowed_models = models(&[b, c]);
+    assert_eq!(allowed_models(&p), models(&[b]));
+
+    // An empty set inherits instead of denying everything.
+    p.key.allowed_models = models(&[]);
+    assert_eq!(allowed_models(&p), models(&[b]));
+
+    p.tags = vec![facts(ScopeKind::Tag, "a", None)];
+    p.tags[0].allowed_models = models(&[a, b]);
+    let mut project = facts(ScopeKind::Project, "p", None);
+    project.allowed_models = models(&[b, c]);
+    p.project = Some(project);
+    assert_eq!(allowed_models(&p), models(&[b]));
+    let mut membership = facts(ScopeKind::Membership, "m", None);
+    membership.allowed_models = models(&[c]);
+    p.membership = Some(membership);
+    assert_eq!(allowed_models(&p), models(&[]));
+    let mut end_user = facts(ScopeKind::EndUser, "e", None);
+    end_user.allowed_models = models(&[a]);
+    p.end_user = Some(end_user);
+    assert_eq!(allowed_models(&p), models(&[]));
+}
+
+#[test]
+fn served_group_outside_allowed_is_rejected() {
+    let mut p = principal();
+    p.team.allowed_models = models(&[mg(1), mg(2)]);
+    p.org.allowed_models = models(&[mg(2)]);
+    assert_eq!(
+        admission_scopes(&p, mg(1)),
+        Err(ScopeRejection::ModelNotAllowed)
+    );
+    assert!(admission_scopes(&p, mg(2)).is_ok());
+}
+
+fn candidate(
+    id: u128,
+    owner: Option<OrgId>,
+    name: &str,
+    aliases: &[&str],
+    granted: bool,
+) -> ModelCandidate {
+    ModelCandidate {
+        id: mg(id),
+        owner_org: owner,
+        name: name.to_owned(),
+        aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
+        granted,
+    }
+}
+
+#[test]
+fn resolution_order() {
+    let caller = org(1);
+    let other = org(2);
+    let team_aliases = BTreeMap::from([("gpt-4o".to_owned(), mg(10))]);
+    let none = BTreeMap::new();
+
+    // team alias beats every candidate with the same name
+    let c = [candidate(20, Some(caller), "gpt-4o", &[], true)];
+    assert_eq!(
+        resolve_model_group("gpt-4o", &team_aliases, caller, &c),
+        Some(mg(10))
+    );
+    // private beats global of the same name
+    let c = [
+        candidate(30, None, "gpt-4o", &[], true),
+        candidate(31, Some(caller), "gpt-4o", &[], false),
+    ];
+    assert_eq!(
+        resolve_model_group("gpt-4o", &none, caller, &c),
+        Some(mg(31))
+    );
+    // another org's private group is never visible
+    let c = [candidate(32, Some(other), "gpt-4o", &[], true)];
+    assert_eq!(resolve_model_group("gpt-4o", &none, caller, &c), None);
+    // ungranted global is invisible, granted global resolves
+    let c = [candidate(33, None, "gpt-4o", &[], false)];
+    assert_eq!(resolve_model_group("gpt-4o", &none, caller, &c), None);
+    let c = [candidate(34, None, "gpt-4o", &[], true)];
+    assert_eq!(
+        resolve_model_group("gpt-4o", &none, caller, &c),
+        Some(mg(34))
+    );
+    // alias of a granted global, alias of a private group
+    let c = [candidate(35, None, "gpt-4o-2024", &["gpt-4o"], true)];
+    assert_eq!(
+        resolve_model_group("gpt-4o", &none, caller, &c),
+        Some(mg(35))
+    );
+    let c = [candidate(36, Some(caller), "internal", &["gpt-4o"], false)];
+    assert_eq!(
+        resolve_model_group("gpt-4o", &none, caller, &c),
+        Some(mg(36))
+    );
+    // within a tier an exact name beats an alias
+    let c = [
+        candidate(37, None, "x", &["gpt-4o"], true),
+        candidate(38, None, "gpt-4o", &[], true),
+    ];
+    assert_eq!(
+        resolve_model_group("gpt-4o", &none, caller, &c),
+        Some(mg(38))
+    );
+    // nothing matches
+    assert_eq!(
+        resolve_model_group("other", &team_aliases, caller, &c),
+        None
+    );
+}
+
+fn tags(names: &[&str]) -> Vec<String> {
+    names.iter().map(|n| (*n).to_owned()).collect()
+}
+
+fn allowed(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|n| (*n).to_owned()).collect()
+}
+
+#[test]
+fn tags_require_allowed_except_exclusions() {
+    assert_eq!(
+        check_request_tags(
+            &tags(&["prod", "!beta", "&eu"]),
+            &allowed(&["prod", "eu"]),
+            &tags(&["team-x"])
+        ),
+        TagCheck::Accept(tags(&["eu", "prod", "team-x"]))
+    );
+    assert_eq!(
+        check_request_tags(&tags(&["secret"]), &allowed(&["prod"]), &[]),
+        TagCheck::Reject {
+            tag: "secret".to_owned()
+        }
+    );
+    // duplicates between request and defaults collapse
+    assert_eq!(
+        check_request_tags(
+            &tags(&["prod", "prod"]),
+            &allowed(&["prod"]),
+            &tags(&["prod"])
+        ),
+        TagCheck::Accept(tags(&["prod"]))
+    );
+}
+
+#[test]
+fn tag_names_must_not_contain_the_account_id_joiner() {
+    assert_eq!(validate_tag_name("a|b"), Err(TagNameError::ContainsPipe));
+    assert_eq!(validate_tag_name(""), Err(TagNameError::Empty));
+    assert_eq!(validate_tag_name("prod"), Ok(()));
+    assert_eq!(
+        check_request_tags(&tags(&["a|b"]), &allowed(&["a|b"]), &[]),
+        TagCheck::Reject {
+            tag: "a|b".to_owned()
+        }
+    );
+    assert_eq!(
+        check_request_tags(&tags(&["&"]), &allowed(&[""]), &[]),
+        TagCheck::Reject {
+            tag: "&".to_owned()
+        }
+    );
+    assert_eq!(
+        check_request_tags(&[], &allowed(&[]), &tags(&["x|y"])),
+        TagCheck::Reject {
+            tag: "x|y".to_owned()
+        }
+    );
+}
+
+fn ids() -> RequestIdentities {
+    RequestIdentities {
+        header: None,
+        body_user: None,
+        anthropic_user_id: None,
+        safety_identifier: None,
+    }
+}
+
+#[test]
+fn end_user_defaults_ignore_metadata_user_id() {
+    let mut r = ids();
+    r.anthropic_user_id = Some("meta".to_owned());
+    assert_eq!(pick_end_user(&DEFAULT_SOURCES, &r), None);
+
+    r.header = Some("h".to_owned());
+    r.body_user = Some("b".to_owned());
+    assert_eq!(
+        pick_end_user(&DEFAULT_SOURCES, &r),
+        EndUserRef::new("h").ok()
+    );
+    // an empty value falls through to the next source
+    r.header = Some(String::new());
+    assert_eq!(
+        pick_end_user(&DEFAULT_SOURCES, &r),
+        EndUserRef::new("b").ok()
+    );
+    // configured sources decide the order and the fields
+    r.safety_identifier = Some("s".to_owned());
+    assert_eq!(
+        pick_end_user(
+            &[
+                EndUserSource::SafetyIdentifier,
+                EndUserSource::AnthropicMetadataUserId
+            ],
+            &r
+        ),
+        EndUserRef::new("s").ok()
+    );
+    assert_eq!(
+        pick_end_user(&[EndUserSource::AnthropicMetadataUserId], &r),
+        EndUserRef::new("meta").ok()
+    );
+    assert_eq!(pick_end_user(&[], &r), None);
+}
+
+fn dec(s: &str) -> Decimal {
+    Decimal::from_str_exact(s).unwrap()
+}
+
+#[test]
+fn priority_shares_normalize_like_v3() {
+    let raw = BTreeMap::from([("high".to_owned(), dec("0.9"))]);
+    let n = normalize_shares(&raw, dec("0.25"));
+    assert_eq!(n["high"].round_dp(4), dec("0.7826"));
+    assert_eq!(n[DEFAULT_CLASS].round_dp(4), dec("0.2174"));
+    // within 1: unchanged
+    let raw = BTreeMap::from([("high".to_owned(), dec("0.5"))]);
+    let n = normalize_shares(&raw, dec("0.25"));
+    assert_eq!(n["high"], dec("0.5"));
+    assert_eq!(n[DEFAULT_CLASS], dec("0.25"));
+    // an explicit default class is not counted twice
+    let raw = BTreeMap::from([(DEFAULT_CLASS.to_owned(), dec("0.4"))]);
+    assert_eq!(
+        normalize_shares(&raw, dec("0.25"))[DEFAULT_CLASS],
+        dec("0.4")
+    );
+}
+
+#[test]
+fn saturation_and_class_limit() {
+    // 600 of 1000 in a minute window: used_scaled = 600 x 60_000
+    assert_eq!(
+        saturation(600 * 60_000, 1000, WindowSpec::MINUTE),
+        dec("0.6")
+    );
+    assert_eq!(saturation(0, 1000, WindowSpec::MINUTE), Decimal::ZERO);
+    // degenerate inputs read as saturated
+    assert_eq!(saturation(1, 0, WindowSpec::MINUTE), Decimal::ONE);
+    assert_eq!(saturation(1, 10, WindowSpec { length_ms: 0 }), Decimal::ONE);
+    assert_eq!(saturation(u128::MAX, 10, WindowSpec::MINUTE), Decimal::ONE);
+
+    assert_eq!(class_limit(1000, dec("0.2174")), 217);
+    assert_eq!(class_limit(1000, dec("1")), 1000);
+    assert_eq!(class_limit(1000, dec("-0.5")), 0);
+    assert_eq!(class_limit(1000, Decimal::MAX), 0);
+    assert_eq!(class_limit(u64::MAX, Decimal::MAX), 0);
+}
+
+#[test]
+fn header_can_only_downgrade() {
+    let set = |names: &[&str]| allowed(names);
+    assert_eq!(
+        effective_class(Some("high"), Some("low"), Some("high"), &set(&["low"])),
+        Some("high".to_owned())
+    );
+    assert_eq!(
+        effective_class(None, Some("low"), Some("high"), &set(&["low"])),
+        Some("low".to_owned())
+    );
+    assert_eq!(
+        effective_class(None, Some("low"), None, &set(&[])),
+        Some("low".to_owned())
+    );
+    assert_eq!(
+        effective_class(Some("high"), Some("low"), None, &set(&[])),
+        Some("high".to_owned())
+    );
+    assert_eq!(
+        effective_class(Some("high"), None, Some("low"), &set(&["low"])),
+        Some("low".to_owned())
+    );
+    assert_eq!(effective_class(None, None, Some("low"), &set(&[])), None);
+}
+
+#[test]
+fn ptu_share_exceeded() {
+    assert_eq!(ptu_share_check(250, 1000, dec("0.25")), Ok(()));
+    let exceeded = PtuShareExceeded {
+        estimate: 251,
+        allowed: 250,
+    };
+    assert_eq!(ptu_share_check(251, 1000, dec("0.25")), Err(exceeded));
+    assert!(exceeded.to_string().contains("251"));
+}
+
+fn usage(kind: ScopeKind, id: &str, lr: u64, rr: u64) -> ScopeUsage {
+    ScopeUsage {
+        scope: LimitScope::owner(kind, id),
+        limit_requests: Some(lr),
+        remaining_requests: Some(rr),
+        limit_tokens: None,
+        remaining_tokens: None,
+        reset_ms: Some(1500),
+    }
+}
+
+fn header<'a>(h: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    h.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+}
+
+#[test]
+fn headers_render_tightest_and_v3_names() {
+    let usages = [
+        usage(ScopeKind::Key, "k", 10, 5),
+        usage(ScopeKind::Team, "t", 100, 2),
+    ];
+    let h = render(&usages, true);
+    assert_eq!(
+        header(&h.generic, "x-ratelimit-remaining-requests"),
+        Some("2")
+    );
+    assert_eq!(
+        header(&h.generic, "x-ratelimit-limit-requests"),
+        Some("100")
+    );
+    assert_eq!(
+        header(&h.generic, "x-ratelimit-reset-requests"),
+        Some("1500ms")
+    );
+    assert_eq!(header(&h.generic, "x-ratelimit-remaining-tokens"), None);
+    assert_eq!(
+        header(&h.per_scope, "x-ratelimit-api_key-remaining-requests"),
+        Some("5")
+    );
+    assert_eq!(
+        header(&h.per_scope, "x-ratelimit-api_key-limit-requests"),
+        Some("10")
+    );
+    assert_eq!(
+        header(&h.per_scope, "x-ratelimit-team-remaining-requests"),
+        Some("2")
+    );
+
+    let h = render(&usages, false);
+    assert!(h.per_scope.is_empty());
+    assert_eq!(h.generic.len(), 3);
+    assert!(render(&[], true).generic.is_empty());
+}
+
+#[test]
+fn headers_cover_tokens_and_model_scopes() {
+    let g = mg(1);
+    let tokens = ScopeUsage {
+        scope: LimitScope::owner(ScopeKind::Team, "t").with_resource(ResourceRef::ModelGroup(g)),
+        limit_requests: None,
+        remaining_requests: None,
+        limit_tokens: Some(1000),
+        remaining_tokens: Some(40),
+        reset_ms: None,
+    };
+    let other = ScopeUsage {
+        limit_tokens: Some(500),
+        remaining_tokens: Some(400),
+        scope: LimitScope::owner(ScopeKind::Org, "o"),
+        ..tokens.clone()
+    };
+    let h = render(&[tokens, other], true);
+    assert_eq!(
+        header(&h.generic, "x-ratelimit-remaining-tokens"),
+        Some("40")
+    );
+    assert_eq!(header(&h.generic, "x-ratelimit-limit-tokens"), Some("1000"));
+    assert_eq!(header(&h.generic, "x-ratelimit-reset-tokens"), None);
+    assert_eq!(
+        header(&h.per_scope, "x-ratelimit-model_per_team-remaining-tokens"),
+        Some("40")
+    );
+    assert_eq!(
+        header(&h.per_scope, "x-ratelimit-organization-remaining-tokens"),
+        Some("400")
+    );
+}
+
+#[test]
+fn v3_scope_names_are_fixed() {
+    for (kind, name) in [
+        (ScopeKind::Key, "api_key"),
+        (ScopeKind::Project, "project"),
+        (ScopeKind::Team, "team"),
+        (ScopeKind::Membership, "team_member"),
+        (ScopeKind::Org, "organization"),
+        (ScopeKind::EndUser, "end_user"),
+        (ScopeKind::Tag, "tag"),
+        (ScopeKind::ModelGroup, "model_group"),
+        (ScopeKind::AgentSession, "agent_session"),
+        (ScopeKind::McpServer, "mcp_server"),
+        (ScopeKind::ShadowEvalJob, "shadow_eval_job"),
+    ] {
+        assert_eq!(v3_scope_name(kind), name);
+    }
+}
+
+#[test]
+fn rate_limit_message_matches_v3_text() {
+    let reset: Timestamp = "2026-11-01T00:01:00Z".parse().unwrap();
+    let scope = LimitScope::owner(ScopeKind::Key, "key_id_1");
+    assert_eq!(
+        rate_limit_message(&scope, LimitKind::Requests, 10, 0, reset),
+        "Rate limit exceeded for key: key_id_1. Limit type: requests. Current limit: 10, Remaining: 0. Limit resets at: 2026-11-01 00:01:00 UTC"
+    );
+    assert!(
+        rate_limit_message(&scope, LimitKind::Tokens, 1, 0, reset).contains("Limit type: tokens.")
+    );
+    assert!(
+        rate_limit_message(&scope, LimitKind::Concurrency, 1, 0, reset)
+            .contains("Limit type: concurrency.")
+    );
 }
