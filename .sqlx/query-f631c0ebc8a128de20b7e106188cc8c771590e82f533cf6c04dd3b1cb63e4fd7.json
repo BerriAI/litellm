@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT period_start::text AS \"period_start!\", reserved, settled, hard_limit,\n                      policy_version\n                 FROM budget_accounts\n                WHERE scope_kind = $1 AND scope_id = $2 AND resource_kind IS NULL\n                ORDER BY period_start DESC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "period_start!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "reserved",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 2,
+        "name": "settled",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 3,
+        "name": "hard_limit",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 4,
+        "name": "policy_version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "f631c0ebc8a128de20b7e106188cc8c771590e82f533cf6c04dd3b1cb63e4fd7"
+}

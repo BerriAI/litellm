@@ -10,6 +10,12 @@ pub enum DbError {
     /// A duration with more microseconds than a `bigint` holds.
     #[error("duration {0:?} is out of range")]
     DurationOutOfRange(std::time::Duration),
+    /// An integer outside the range of its column type (`bigint`, `integer`) or of its Rust type.
+    #[error("{0} is out of range")]
+    IntegerOutOfRange(&'static str),
+    /// A stored value that does not parse into its domain type.
+    #[error("unreadable {column} value `{value}`")]
+    Unreadable { column: &'static str, value: String },
     /// A statement failed.
     #[error("database error: {0}")]
     Query(#[from] sqlx::Error),

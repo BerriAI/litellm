@@ -2286,6 +2286,7 @@ dependencies = [
  "litellm-domain",
  "litellm-ports",
  "litellm-util",
+ "rust_decimal",
  "serde",
  "serde_json",
  "sha2 0.10.9",

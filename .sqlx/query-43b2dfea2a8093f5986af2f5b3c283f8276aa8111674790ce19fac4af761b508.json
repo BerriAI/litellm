@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO budget_accounts\n           (id, scope_kind, scope_id, resource_kind, resource_id, period_type, period_start,\n            hard_limit, soft_limit, policy_version)\n         SELECT a.id, a.scope_kind, a.scope_id, a.resource_kind, a.resource_id, a.period_type,\n                a.period_start::date, a.hard_limit, a.soft_limit, a.policy_version\n           FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[], $5::uuid[], $6::text[],\n                       $7::text[], $8::numeric[], $9::numeric[], $10::int8[])\n                AS a(id, scope_kind, scope_id, resource_kind, resource_id, period_type,\n                     period_start, hard_limit, soft_limit, policy_version)\n          ORDER BY a.id\n         ON CONFLICT (id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "UuidArray",
+        "TextArray",
+        "TextArray",
+        "NumericArray",
+        "NumericArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "43b2dfea2a8093f5986af2f5b3c283f8276aa8111674790ce19fac4af761b508"
+}

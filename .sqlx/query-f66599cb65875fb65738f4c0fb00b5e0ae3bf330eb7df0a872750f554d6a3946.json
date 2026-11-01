@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.account_id, r.amount, a.scope_kind, a.scope_id, a.resource_kind, a.resource_id,\n                a.period_type, a.hard_limit, a.soft_limit, a.policy_version\n           FROM budget_reservations r JOIN budget_accounts a ON a.id = r.account_id\n          WHERE r.operation_id = $1\n          ORDER BY a.id\n            FOR UPDATE OF a",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "account_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "amount",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 2,
+        "name": "scope_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "scope_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "resource_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "resource_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 6,
+        "name": "period_type",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "hard_limit",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 8,
+        "name": "soft_limit",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 9,
+        "name": "policy_version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "f66599cb65875fb65738f4c0fb00b5e0ae3bf330eb7df0a872750f554d6a3946"
+}
