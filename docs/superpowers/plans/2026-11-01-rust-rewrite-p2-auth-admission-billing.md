@@ -180,6 +180,10 @@
 
 （执行中改变设计语义的裁定逐条写入本节，格式同 P1 计划。）
 
+| # | 裁定 | 落地 |
+|---|---|---|
+| C1（Task 14 审核） | **[设计方决定]** 用户级写入（禁用、改 email、删除）只能由 platform_admin 执行，或对该用户在**全部**组织中的角色逐一通过 `authz::may_manage_member`；P2 的 `create_user` 只允许 platform_admin（组织级用户开通随 SSO/SCIM 在 P6）。租户用例一律先授权再做存在性与归属检查：`org`/`team` 与 DB 行不符 → `Forbidden`；对非平台写入者，缺失行同样报 `Forbidden`（不暴露其他租户的 id 是否存在）；成员关系的限额写入同样经 `may_manage_member` | Task 14（`app::admin::tenancy`）；用户编辑/禁用用例（Task 15 级联、P6/P10）按本条实现；列入设计更正清单（§6.1、§8.11.2） |
+
 ---
 ### Task 1: 测试支撑（span 捕获、自有后端终止、Redis 连接终止、前缀清理）
 
@@ -1452,7 +1456,7 @@ CREATE TABLE bootstrap_state (id smallint PRIMARY KEY CHECK (id = 1), initialize
 19. `[不匹配] A.3.3.1 dynamic 行的压力信号 hs:{deployment} ↔ 写入方在 P3 → 建议修复：P2 只实现读取与判定，P3 写入前恒为无压力。` 已处理（D39）。
 20. `[不匹配] P1 Task 19/26/27 在代码中未实现 ↔ P2 Consumes 引用它们 → 建议修复：P2 入口要求 P1 核心退出，开工前核对签名。` 已处理（PF1）。
 
-**设计更正清单（Task 24 回写或提交用户裁定，不在本计划中修改设计文档）**：第 1、3、4、6、7、12、16、17 条；§5.2 ports 表（新增与扩展的 port，含 `PartitionMaintenanceRepo`、`EndUserRepo::resolve_end_user`、`AuthFailureScope`）；§9 新表与新列（`billing_backlog`、`bootstrap_state`、`billing_operation_tombstones`、`deployment_contract_pauses`、`audit_log`、`end_users`/`org_end_user_quota` 与组织触发器、`teams.{ptu_share, is_system, …}`、`organizations.{is_system, end_user_*}`、`model_groups.{admission, aliases, deleted_at}`、`deployments.{rpm, tpm, ptu_*, deleted_at}`）；§8.2 的 D12（Lua 数值上限）、D38（`resource_rates`、`enforce`、`count_cache_read`）、契约超额暂停（R8）、EndUser 独立事务（R1）；§8.12 的 `litellm_end_users` 频道（R5）；§8.19.3/§8.19.4 的告警真实语义与 P8 dedup 承接（D21）；§6.1 级联矩阵「删除 Deployment」归 P4（R4）。（原第 14 条已按 R1 消除，不再需要语句上限例外。）
+**设计更正清单（Task 24 回写或提交用户裁定，不在本计划中修改设计文档）**：第 1、3、4、6、7、12、16、17 条；§5.2 ports 表（新增与扩展的 port，含 `PartitionMaintenanceRepo`、`EndUserRepo::resolve_end_user`、`AuthFailureScope`）；§9 新表与新列（`billing_backlog`、`bootstrap_state`、`billing_operation_tombstones`、`deployment_contract_pauses`、`audit_log`、`end_users`/`org_end_user_quota` 与组织触发器、`teams.{ptu_share, is_system, …}`、`organizations.{is_system, end_user_*}`、`model_groups.{admission, aliases, deleted_at}`、`deployments.{rpm, tpm, ptu_*, deleted_at}`）；§8.2 的 D12（Lua 数值上限）、D38（`resource_rates`、`enforce`、`count_cache_read`）、契约超额暂停（R8）、EndUser 独立事务（R1）；§8.12 的 `litellm_end_users` 频道（R5）；§8.19.3/§8.19.4 的告警真实语义与 P8 dedup 承接（D21）；§6.1 级联矩阵「删除 Deployment」归 P4（R4）。；C1（用户级写入的角色上限与 `create_user` 仅 platform_admin，§6.1、§8.11.2 `users` 行）。（原第 14 条已按 R1 消除，不再需要语句上限例外。）
 
 **结论**：处理后，P2 范围内的设计条目均有任务实现或有记录的阶段转移（第 8、9、15、19 条；G9 → P12；ResolveBilling 的 HTTP/RBAC 端点 → P10；删除 Deployment → P4），每个任务均可追溯到设计条目，没有超出范围的任务。第 2 条（adr_007 基准环境）**需要用户提供**；其余（含第 1 条 adr_022）为 [设计方决定]，按用户授权裁定。
 
