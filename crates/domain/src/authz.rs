@@ -189,29 +189,20 @@ fn key_gate(
 }
 
 fn grant_allows(grant: &RoleGrant, me: Option<UserId>, action: &Action, target: &Target) -> bool {
+    grant_reaches(grant, target) && role_allows(grant.role, me, action, target)
+}
+
+/// A well-formed grant (the role's own scope kind) whose scope contains `target`.
+fn grant_reaches(grant: &RoleGrant, target: &Target) -> bool {
     match (grant.role, grant.scope) {
-        (Role::PlatformAdmin, RoleScope::Platform) => {
-            !matches!(action, Action::Inference | Action::Mcp)
+        (Role::PlatformAdmin | Role::PlatformViewer | Role::BillingAdmin, RoleScope::Platform) => {
+            true
         }
-        (Role::PlatformViewer, RoleScope::Platform) => matches!(action, Action::Read(_)),
-        (Role::BillingAdmin, RoleScope::Platform) => matches!(
-            action,
-            Action::ResolveBilling
-                | Action::Read(AdminResource::BillingOperations | AdminResource::Spend)
-        ),
-        (Role::OrgAdmin, RoleScope::Org(o)) => target.org == Some(o) && org_admin_allows(action),
-        (Role::TeamAdmin, RoleScope::Team(t)) => {
-            target.team == Some(t) && team_admin_allows(action)
-        }
-        (Role::ProjectAdmin, RoleScope::Project(p)) => {
-            target.project == Some(p) && project_admin_allows(action)
-        }
-        (Role::Member, RoleScope::Team(t)) => {
+        (Role::OrgAdmin, RoleScope::Org(o)) => target.org == Some(o),
+        (Role::TeamAdmin | Role::Member | Role::Viewer, RoleScope::Team(t)) => {
             target.team == Some(t)
-                && matches!((me, target.owner_user), (Some(a), Some(b)) if a == b)
-                && member_allows(action)
         }
-        (Role::Viewer, RoleScope::Team(t)) => target.team == Some(t) && viewer_allows(action),
+        (Role::ProjectAdmin, RoleScope::Project(p)) => target.project == Some(p),
         (
             Role::PlatformAdmin
             | Role::PlatformViewer
@@ -223,6 +214,25 @@ fn grant_allows(grant: &RoleGrant, me: Option<UserId>, action: &Action, target: 
             | Role::Viewer,
             RoleScope::Platform | RoleScope::Org(_) | RoleScope::Team(_) | RoleScope::Project(_),
         ) => false,
+    }
+}
+
+fn role_allows(role: Role, me: Option<UserId>, action: &Action, target: &Target) -> bool {
+    match role {
+        Role::PlatformAdmin => !matches!(action, Action::Inference | Action::Mcp),
+        Role::PlatformViewer => matches!(action, Action::Read(_)),
+        Role::BillingAdmin => matches!(
+            action,
+            Action::ResolveBilling
+                | Action::Read(AdminResource::BillingOperations | AdminResource::Spend)
+        ),
+        Role::OrgAdmin => org_admin_allows(action),
+        Role::TeamAdmin => team_admin_allows(action),
+        Role::ProjectAdmin => project_admin_allows(action),
+        Role::Member => {
+            matches!((me, target.owner_user), (Some(a), Some(b)) if a == b) && member_allows(action)
+        }
+        Role::Viewer => viewer_allows(action),
     }
 }
 
@@ -348,35 +358,33 @@ fn hierarchy_rank(role: Role) -> Option<u8> {
     }
 }
 
-fn scope_depth(scope: RoleScope) -> u8 {
-    match scope {
-        RoleScope::Platform => 0,
-        RoleScope::Org(_) => 1,
-        RoleScope::Team(_) => 2,
-        RoleScope::Project(_) => 3,
+/// Whether `role` can be held at the scope kind `target` denotes (its deepest set level).
+fn role_fits_target(role: Role, target: &Target) -> bool {
+    match (target.project, target.team, target.org) {
+        (Some(_), _, _) => matches!(role, Role::ProjectAdmin),
+        (None, Some(_), _) => matches!(role, Role::TeamAdmin | Role::Member | Role::Viewer),
+        (None, None, Some(_)) => matches!(role, Role::OrgAdmin),
+        (None, None, None) => matches!(
+            role,
+            Role::PlatformAdmin | Role::PlatformViewer | Role::BillingAdmin
+        ),
     }
 }
 
-/// A grant at `held` reaches `at` when it is the same scope, or sits strictly higher in the
-/// platform > org > team > project chain. Ancestry between distinct ids is not knowable here:
-/// the caller must pass an `at` whose containment in the actor's wider scope it has already
-/// confirmed from the database rows (Task 14).
-fn scope_reaches(held: RoleScope, at: RoleScope) -> bool {
-    held == at || scope_depth(held) < scope_depth(at)
-}
-
-/// Role ceiling (§6.1): a role may be granted or changed only up to the actor's own highest
-/// role covering `at`. `PlatformViewer` and `BillingAdmin` are outside the hierarchy and can
-/// be granted only by a platform-wide `PlatformAdmin`.
-pub fn role_ceiling_allows(actor: &[RoleGrant], granted: Role, at: RoleScope) -> bool {
-    let Some(granted_rank) = hierarchy_rank(granted) else {
-        return actor.contains(&RoleGrant {
-            role: Role::PlatformAdmin,
-            scope: RoleScope::Platform,
-        });
-    };
-    actor.iter().any(|held| {
-        scope_reaches(held.scope, at)
-            && hierarchy_rank(held.role).is_some_and(|rank| rank <= granted_rank)
-    })
+/// Role ceiling (§6.1): `granted` may be granted or changed at `at` only if it fits the scope
+/// kind of `at` and no actor grant reaching `at` is lower. `at` is the DB-loaded `Target`
+/// (same as for `authorize`); reach is exact-id matching on it, so the caller never asserts
+/// ancestry. `PlatformViewer` and `BillingAdmin` sit outside the hierarchy and can be granted
+/// only by `PlatformAdmin`.
+pub fn role_ceiling_allows(actor: &[RoleGrant], granted: Role, at: &Target) -> bool {
+    if !role_fits_target(granted, at) {
+        return false;
+    }
+    let mut reaching = actor.iter().filter(|held| grant_reaches(held, at));
+    match hierarchy_rank(granted) {
+        None => reaching.any(|held| held.role == Role::PlatformAdmin),
+        Some(granted_rank) => {
+            reaching.any(|held| hierarchy_rank(held.role).is_some_and(|rank| rank <= granted_rank))
+        }
+    }
 }

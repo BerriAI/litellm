@@ -11,6 +11,7 @@ use jiff::{SignedDuration, Timestamp};
 use litellm_util::secret::SecretValue;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use crate::state::api_key::{ApiKeyEvent, ApiKeyState};
 
@@ -60,43 +61,53 @@ impl fmt::Display for KeyPrefix {
 }
 
 /// `sha256` of the full key string; the only form of a key that is persisted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy)]
 pub struct KeyHash(pub [u8; 32]);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct ParsedKey {
     pub prefix: KeyPrefix,
     pub hash: KeyHash,
 }
 
-/// Maps `bytes` to `count` base62 characters by rejection sampling (no modulo bias).
-fn sample(bytes: &[u8], count: usize) -> Result<String, KeyFormatError> {
-    let chars: String = bytes
+/// Appends `count` base62 characters mapped from `bytes` by rejection sampling (no modulo bias).
+fn sample_into(bytes: &[u8], count: usize, out: &mut String) -> Result<(), KeyFormatError> {
+    let mut pushed = 0;
+    let chars = bytes
         .iter()
         .filter(|byte| **byte < REJECT_FROM)
         .filter_map(|byte| ALPHABET.get(usize::from(*byte % 62)))
-        .take(count)
-        .map(|ch| char::from(*ch))
-        .collect();
-    if chars.len() == count {
-        Ok(chars)
+        .take(count);
+    for ch in chars {
+        out.push(char::from(*ch));
+        pushed += 1;
+    }
+    if pushed == count {
+        Ok(())
     } else {
         Err(KeyFormatError::NotEnoughEntropy)
     }
 }
 
 /// Renders `sk-<prefix8>-<secret32>` from raw random bytes. `NotEnoughEntropy` means the
-/// caller should draw more bytes and retry.
+/// caller should draw more bytes and retry. The plaintext is built in one zeroizing buffer
+/// that is moved, not copied, into the returned `SecretValue`.
 pub fn render_key(
     prefix_bytes: &[u8],
     secret_bytes: &[u8],
 ) -> Result<(SecretValue, KeyPrefix), KeyFormatError> {
-    let prefix = sample(prefix_bytes, PREFIX_LEN)?;
-    let secret = SecretValue::new(format!(
-        "{MARKER}{prefix}-{}",
-        sample(secret_bytes, SECRET_LEN)?
+    let mut key = Zeroizing::new(String::with_capacity(
+        MARKER.len() + PREFIX_LEN + 1 + SECRET_LEN,
     ));
-    Ok((secret, KeyPrefix::parse(&prefix)?))
+    key.push_str(MARKER);
+    sample_into(prefix_bytes, PREFIX_LEN, &mut key)?;
+    key.push('-');
+    sample_into(secret_bytes, SECRET_LEN, &mut key)?;
+    let prefix = key
+        .get(MARKER.len()..MARKER.len() + PREFIX_LEN)
+        .ok_or(KeyFormatError::WrongShape)
+        .and_then(KeyPrefix::parse)?;
+    Ok((SecretValue::new(std::mem::take(&mut *key)), prefix))
 }
 
 /// Strict `^sk-[0-9A-Za-z]{8}-[0-9A-Za-z]{32}$`; anything else is never looked up.

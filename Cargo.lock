@@ -2223,6 +2223,7 @@ dependencies = [
  "thiserror",
  "ulid",
  "url",
+ "zeroize",
 ]
 
 [[package]]

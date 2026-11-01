@@ -1,5 +1,5 @@
 use jiff::{SignedDuration, Timestamp};
-use litellm_domain::authz::{Role, RoleGrant, RoleScope, role_ceiling_allows};
+use litellm_domain::authz::{Role, RoleGrant, RoleScope, Target, role_ceiling_allows};
 use litellm_domain::ids::{OrgId, ProjectId, TeamId};
 use litellm_domain::keys::{
     KeyFormatError, KeyHash, KeyTimes, RotationPolicy, hash_matches, lifecycle_due, parse_key,
@@ -27,7 +27,7 @@ fn render_and_parse_round_trip() {
     assert_eq!(token.expose(), format!("sk-01234567-{EXPECTED_SECRET}"));
     assert_eq!(prefix.to_string(), "01234567");
     let parsed = parse_key(token.expose()).unwrap();
-    assert_eq!(parsed.prefix, prefix);
+    assert_eq!(parsed.prefix.as_bytes(), prefix.as_bytes());
     assert_eq!(parsed.prefix.as_bytes(), b"01234567");
     assert_eq!(
         parsed.hash.0.as_slice(),
@@ -168,117 +168,221 @@ fn project(n: u128) -> RoleScope {
 fn grant(role: Role, scope: RoleScope) -> RoleGrant {
     RoleGrant { role, scope }
 }
+const PLATFORM: RoleScope = RoleScope::Platform;
+
+/// A DB-loaded target: `(org, team, project)` ids, `0` meaning unset.
+fn at(o: u128, t: u128, p: u128) -> Target {
+    let id = |n: u128| (n != 0).then(|| u(n));
+    Target {
+        org: id(o).map(OrgId::new),
+        team: id(t).map(TeamId::new),
+        project: id(p).map(ProjectId::new),
+        ..Target::default()
+    }
+}
 
 #[rstest]
-#[case::team_admin_grants_member(Role::TeamAdmin, team(1), Role::Member, team(1), true)]
-#[case::team_admin_grants_same_rank(Role::TeamAdmin, team(1), Role::TeamAdmin, team(1), true)]
-#[case::team_admin_cannot_grant_org_admin(Role::TeamAdmin, team(1), Role::OrgAdmin, org(9), false)]
-#[case::team_admin_other_team(Role::TeamAdmin, team(1), Role::TeamAdmin, team(2), false)]
-#[case::team_admin_other_team_member(Role::TeamAdmin, team(1), Role::Member, team(2), false)]
+#[case::team_admin_grants_member(Role::TeamAdmin, team(1), Role::Member, at(9, 1, 0), true)]
+#[case::team_admin_grants_same_rank(Role::TeamAdmin, team(1), Role::TeamAdmin, at(9, 1, 0), true)]
+#[case::team_admin_cannot_grant_org_admin(
+    Role::TeamAdmin,
+    team(1),
+    Role::OrgAdmin,
+    at(9, 0, 0),
+    false
+)]
+#[case::team_admin_other_team(Role::TeamAdmin, team(1), Role::TeamAdmin, at(9, 2, 0), false)]
+#[case::team_admin_other_team_member(Role::TeamAdmin, team(1), Role::Member, at(9, 2, 0), false)]
 #[case::team_admin_cannot_grant_platform(
     Role::TeamAdmin,
     team(1),
     Role::PlatformAdmin,
-    RoleScope::Platform,
+    at(0, 0, 0),
     false
 )]
-#[case::org_admin_grants_team_admin(Role::OrgAdmin, org(9), Role::TeamAdmin, team(1), true)]
-#[case::org_admin_grants_org_admin(Role::OrgAdmin, org(9), Role::OrgAdmin, org(9), true)]
-#[case::org_admin_other_org(Role::OrgAdmin, org(9), Role::OrgAdmin, org(8), false)]
+#[case::org_admin_grants_team_admin(Role::OrgAdmin, org(9), Role::TeamAdmin, at(9, 1, 0), true)]
+#[case::org_admin_other_orgs_team(Role::OrgAdmin, org(9), Role::TeamAdmin, at(8, 1, 0), false)]
+#[case::org_admin_grants_org_admin(Role::OrgAdmin, org(9), Role::OrgAdmin, at(9, 0, 0), true)]
+#[case::org_admin_other_org(Role::OrgAdmin, org(9), Role::OrgAdmin, at(8, 0, 0), false)]
 #[case::org_admin_cannot_grant_platform_viewer(
     Role::OrgAdmin,
     org(9),
     Role::PlatformViewer,
-    RoleScope::Platform,
+    at(0, 0, 0),
     false
 )]
 #[case::org_admin_cannot_grant_billing_admin(
     Role::OrgAdmin,
     org(9),
     Role::BillingAdmin,
-    RoleScope::Platform,
+    at(0, 0, 0),
     false
 )]
 #[case::org_admin_cannot_grant_platform_admin(
     Role::OrgAdmin,
     org(9),
     Role::PlatformAdmin,
-    RoleScope::Platform,
+    at(0, 0, 0),
     false
 )]
 #[case::platform_admin_grants_billing_admin(
     Role::PlatformAdmin,
-    RoleScope::Platform,
+    PLATFORM,
     Role::BillingAdmin,
-    RoleScope::Platform,
+    at(0, 0, 0),
     true
 )]
 #[case::platform_admin_grants_platform_viewer(
     Role::PlatformAdmin,
-    RoleScope::Platform,
+    PLATFORM,
     Role::PlatformViewer,
-    RoleScope::Platform,
+    at(0, 0, 0),
     true
 )]
 #[case::platform_admin_grants_platform_admin(
     Role::PlatformAdmin,
-    RoleScope::Platform,
+    PLATFORM,
     Role::PlatformAdmin,
-    RoleScope::Platform,
+    at(0, 0, 0),
     true
 )]
 #[case::platform_admin_grants_org_admin(
     Role::PlatformAdmin,
-    RoleScope::Platform,
+    PLATFORM,
     Role::OrgAdmin,
-    org(9),
+    at(9, 0, 0),
+    true
+)]
+#[case::platform_admin_grants_team_viewer(
+    Role::PlatformAdmin,
+    PLATFORM,
+    Role::Viewer,
+    at(9, 1, 0),
+    true
+)]
+#[case::platform_admin_grants_project_admin(
+    Role::PlatformAdmin,
+    PLATFORM,
+    Role::ProjectAdmin,
+    at(9, 1, 5),
     true
 )]
 #[case::project_admin_cannot_grant_team_admin(
     Role::ProjectAdmin,
     project(5),
     Role::TeamAdmin,
-    team(1),
+    at(9, 1, 0),
     false
 )]
-#[case::project_admin_grants_viewer_in_project(
+#[case::project_admin_grants_project_admin(
     Role::ProjectAdmin,
     project(5),
-    Role::Viewer,
-    project(5),
+    Role::ProjectAdmin,
+    at(9, 1, 5),
     true
+)]
+#[case::project_admin_other_project(
+    Role::ProjectAdmin,
+    project(5),
+    Role::ProjectAdmin,
+    at(9, 1, 6),
+    false
 )]
 #[case::member_cannot_grant_project_admin(
     Role::Member,
     team(1),
     Role::ProjectAdmin,
-    team(1),
+    at(9, 1, 5),
     false
 )]
-#[case::viewer_cannot_grant_member(Role::Viewer, team(1), Role::Member, team(1), false)]
+#[case::member_grants_member(Role::Member, team(1), Role::Member, at(9, 1, 0), true)]
+#[case::viewer_cannot_grant_member(Role::Viewer, team(1), Role::Member, at(9, 1, 0), false)]
 #[case::platform_viewer_grants_nothing(
     Role::PlatformViewer,
-    RoleScope::Platform,
+    PLATFORM,
     Role::Viewer,
-    team(1),
+    at(9, 1, 0),
     false
 )]
 #[case::billing_admin_grants_nothing(
     Role::BillingAdmin,
-    RoleScope::Platform,
+    PLATFORM,
     Role::Viewer,
+    at(9, 1, 0),
+    false
+)]
+#[case::platform_admin_cannot_grant_org_admin_at_team(
+    Role::PlatformAdmin,
+    PLATFORM,
+    Role::OrgAdmin,
+    at(9, 1, 0),
+    false
+)]
+#[case::platform_admin_cannot_grant_platform_admin_at_org(
+    Role::PlatformAdmin,
+    PLATFORM,
+    Role::PlatformAdmin,
+    at(9, 0, 0),
+    false
+)]
+#[case::platform_admin_cannot_grant_member_at_org(
+    Role::PlatformAdmin,
+    PLATFORM,
+    Role::Member,
+    at(9, 0, 0),
+    false
+)]
+#[case::platform_admin_cannot_grant_team_admin_at_org(
+    Role::PlatformAdmin,
+    PLATFORM,
+    Role::TeamAdmin,
+    at(9, 0, 0),
+    false
+)]
+#[case::platform_admin_cannot_grant_viewer_at_project(
+    Role::PlatformAdmin,
+    PLATFORM,
+    Role::Viewer,
+    at(9, 1, 5),
+    false
+)]
+#[case::platform_admin_cannot_grant_billing_admin_at_org(
+    Role::PlatformAdmin,
+    PLATFORM,
+    Role::BillingAdmin,
+    at(9, 0, 0),
+    false
+)]
+#[case::malformed_org_admin_at_team_scope(
+    Role::OrgAdmin,
     team(1),
+    Role::TeamAdmin,
+    at(9, 1, 0),
+    false
+)]
+#[case::malformed_platform_admin_at_org_scope(
+    Role::PlatformAdmin,
+    org(9),
+    Role::OrgAdmin,
+    at(9, 0, 0),
+    false
+)]
+#[case::malformed_viewer_at_platform_scope(
+    Role::Viewer,
+    PLATFORM,
+    Role::Viewer,
+    at(9, 1, 0),
     false
 )]
 fn role_ceiling(
     #[case] actor_role: Role,
     #[case] actor_scope: RoleScope,
     #[case] granted: Role,
-    #[case] at: RoleScope,
+    #[case] target: Target,
     #[case] expected: bool,
 ) {
     let actor = [grant(actor_role, actor_scope)];
-    assert_eq!(role_ceiling_allows(&actor, granted, at), expected);
+    assert_eq!(role_ceiling_allows(&actor, granted, &target), expected);
 }
 
 #[test]
@@ -288,8 +392,9 @@ fn role_ceiling_uses_the_best_applicable_grant() {
         grant(Role::OrgAdmin, org(9)),
         grant(Role::TeamAdmin, team(2)),
     ];
-    assert!(role_ceiling_allows(&actor, Role::TeamAdmin, team(3)));
-    assert!(!role_ceiling_allows(&[], Role::Viewer, team(3)));
+    assert!(role_ceiling_allows(&actor, Role::TeamAdmin, &at(9, 3, 0)));
+    assert!(!role_ceiling_allows(&actor, Role::TeamAdmin, &at(8, 3, 0)));
+    assert!(!role_ceiling_allows(&[], Role::Viewer, &at(9, 3, 0)));
 }
 
 #[test]
