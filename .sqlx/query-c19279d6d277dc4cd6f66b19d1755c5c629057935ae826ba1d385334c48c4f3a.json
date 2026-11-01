@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO billing_operations\n               (id, request_id, attempt_index, part_index, slot, role, attached_role,\n                charge_policy, origin, settlement_contract, state, settlement_basis,\n                resolved_by_resolution, org_id, team_id, resource_kind, resource_id,\n                catalog_version_id, overrides_revision, upper_bound, bound_units,\n                period_anchor, event_id, event_at, terminal_at)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, 'billable', 'user', 'metered', $8, $9, $10,\n                     $11, $12, 'model_group', gen_random_uuid(), $13, 0, 0, '{}',\n                     transaction_timestamp(), gen_random_uuid(), transaction_timestamp(),\n                     CASE WHEN $8 IN ('settled', 'cancelled') THEN clock_timestamp() END)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Int8",
+        "Int4",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c19279d6d277dc4cd6f66b19d1755c5c629057935ae826ba1d385334c48c4f3a"
+}

@@ -23,6 +23,10 @@ entry point: `cargo test --profile release-fast --test test_suite`.
 | `LITELLM_TEST_MODE` | `local` (default), `release` or `record`. |
 | `LITELLM_TEST_NETWORK` | `1` enables tests that need outbound network. |
 | Cloud credential variables | Defined by the AWS / GCP / Azure / secret-backend tests (Tasks 12, 16, 17). |
+| `LITELLM_TEST_PG_FAILOVER_ADMIN_URL` | P2 live (Task 9, 21): admin URL of a disposable PostgreSQL instance a test may restart through `LITELLM_TEST_PG_FAILOVER_CMD`. Never the shared instance. |
+| `LITELLM_TEST_PG_FAILOVER_CMD` | P2 live: command that triggers the PostgreSQL failover/restart for that disposable instance. |
+| `LITELLM_TEST_REDIS_FAILOVER_CMD` | P2 live: command that triggers the Redis primary switch of a disposable Redis (never the shared one). |
+| `LITELLM_BENCH_*` | P2 live (Task 9, 11): benchmark driver parameters (`billing_probe`, `bench_hot_account`); see each task. |
 
 Missing PG or Redis variables fail the test. Missing live (cloud credential) variables skip the
 test in `local` mode and fail it in `release`/`record` mode.
@@ -83,3 +87,14 @@ fails with `StaleServerBinary` when any file under `crates/`, the root `Cargo.to
 environment the test passes (PostgreSQL URL and KEK by `secret://env/...` reference), a `TestDb::fresh` database, the
 test's Redis key prefix and a free loopback port; it is killed and reaped when its
 `ServerProcess` is dropped, before the database (declare the `ServerProcess` after the `TestDb`).
+
+## Fault-injection helpers (own resources only)
+
+- `pg::terminate_own_backends(db, application_name)` terminates only backends of `db` itself
+  (`datname = current_database()`, `usename = current_user`, matching `application_name`,
+  never its own session) and refuses unless the connected database is the owned `db`.
+- `redis::kill_client(redis, id)` issues `CLIENT KILL ID <id>` for a connection the test opened
+  (id from `CLIENT ID`); `redis::unlink_case_keys(redis)` deletes only keys under the case's own
+  `lgwtest:<wstag>:...` prefix via `SCAN MATCH` + `UNLINK`. Never `KEYS`, `FLUSHDB`, `FLUSHALL`,
+  `SCRIPT FLUSH`, `CONFIG SET` or `CLIENT KILL` by address/type/user.
+- `spans::SpanCapture::install()` captures closed-span fields on the current thread.

@@ -102,3 +102,36 @@ pub fn test_pool_sizes() -> PoolSizes {
         analytics: 1,
     }
 }
+
+/// Terminates every other backend of `db` that carries `application_name`. Refuses (and
+/// touches nothing) unless the connected database is exactly `db` and `db` is an owned
+/// `litellm_rust_*` name; the filter also pins `usename = current_user`, so no other database
+/// or role is ever affected. Returns the number of backends signalled.
+pub async fn terminate_own_backends(
+    db: &TestDb,
+    application_name: &str,
+) -> Result<u64, SupportError> {
+    xtask::db::assert_owned_name(db.name())?;
+    let pool = db.pool().await?;
+    let connected = sqlx::query_scalar!(r#"SELECT current_database() AS "name!""#)
+        .fetch_one(&pool)
+        .await?;
+    if connected != db.name() {
+        return Err(SupportError::Command(format!(
+            "refusing to terminate backends: connected to `{connected}`, expected `{}`",
+            db.name()
+        )));
+    }
+    let killed = sqlx::query_scalar!(
+        r#"SELECT count(pg_terminate_backend(pid)) AS "n!"
+           FROM pg_stat_activity
+           WHERE datname = current_database()
+             AND usename = current_user
+             AND application_name = $1
+             AND pid <> pg_backend_pid()"#,
+        application_name
+    )
+    .fetch_one(&pool)
+    .await?;
+    u64::try_from(killed).map_err(|_| SupportError::Command(format!("negative count {killed}")))
+}
