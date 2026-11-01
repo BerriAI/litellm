@@ -101,11 +101,29 @@ pub fn create(target: &DbTarget, template: Option<&str>) -> Result<(), XtaskErro
     run(cmd, "createdb")
 }
 
-/// `dropdb --if-exists --force --maintenance-db=<admin> <name>`.
+/// Ends this role's other sessions on `target`, then `dropdb --if-exists`.
+///
+/// `dropdb --force` is not used: it signals every backend attached to the database and fails
+/// with `permission denied to terminate process` as soon as one has no advertised role (an
+/// autovacuum worker, a session still starting up) while the owned-database role is neither
+/// superuser nor `pg_signal_backend` (seen in the PostgreSQL log: each leaked case database
+/// carries that error). A plain `DROP DATABASE` itself cancels autovacuum workers and waits for
+/// exiting sessions, so only the sessions this role may terminate are ended explicitly.
 pub fn drop(target: &DbTarget) -> Result<(), XtaskError> {
     assert_owned_name(&target.name)?;
+    // `assert_owned_name` limits the name to `[0-9a-z_]`, so it is safe inside a SQL literal.
+    let terminate = format!(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+         WHERE datname = '{}' AND usename = current_user AND pid <> pg_backend_pid()",
+        target.name
+    );
+    let mut cmd = Command::new("psql");
+    cmd.args(["-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c"])
+        .arg(terminate)
+        .arg(target.admin_url.as_str());
+    run(cmd, "psql")?;
     let mut cmd = Command::new("dropdb");
-    cmd.args(["--if-exists", "--force"])
+    cmd.arg("--if-exists")
         .arg(format!("--maintenance-db={}", target.admin_url))
         .arg(&target.name);
     run(cmd, "dropdb")
