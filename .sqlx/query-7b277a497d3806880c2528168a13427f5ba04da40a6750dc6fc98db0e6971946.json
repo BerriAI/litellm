@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT o.id FROM organizations o\n           JOIN (SELECT org_id FROM memberships WHERE user_id = $1\n                 UNION\n                 SELECT org_id FROM api_keys\n                  WHERE owner_user_id = $1 AND state NOT IN ('expired','revoked')\n                    AND deleted_at IS NULL) x ON x.org_id = o.id\n          WHERE o.deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7b277a497d3806880c2528168a13427f5ba04da40a6750dc6fc98db0e6971946"
+}

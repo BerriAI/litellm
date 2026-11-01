@@ -667,14 +667,19 @@ impl TenancyRepo for PgTenancyRepo {
     ) -> Result<CascadeEffects, TenancyError> {
         let id = to_uuid(org.ulid());
         let mut tx = self.pool.begin().await.map_err(persistence)?;
-        sqlx::query_scalar!(
-            "SELECT id FROM organizations WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+        let system = sqlx::query_scalar!(
+            "SELECT is_system FROM organizations WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
             id
         )
         .fetch_optional(&mut *tx)
         .await
         .map_err(persistence)?
         .ok_or(TenancyError::NotFound)?;
+        if system {
+            return Err(TenancyError::Validation(
+                "the system organization cannot be deleted".to_owned(),
+            ));
+        }
         let pending = sqlx::query_scalar!(
             r#"SELECT count(*) AS "n!" FROM billing_operations
                 WHERE org_id = $1 AND state IN ('reserved','dispatched','async_pending','uncertain')"#,
@@ -727,36 +732,72 @@ impl TenancyRepo for PgTenancyRepo {
         audit: &AuditEntry,
         membership: MembershipId,
     ) -> Result<CascadeEffects, TenancyError> {
+        let id = to_uuid(membership.ulid());
         let mut tx = self.pool.begin().await.map_err(persistence)?;
+        let row = sqlx::query!("SELECT org_id, team_id FROM memberships WHERE id = $1", id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(persistence)?
+            .ok_or(TenancyError::NotFound)?;
+        // Parent before child (organization → team → keys, the cascades' lock order): a live
+        // parent under `FOR KEY SHARE` waits for a cascade deleting it and then re-checks it.
+        let parent = match row.team_id {
+            Some(team) => {
+                sqlx::query_scalar!(
+                    "SELECT id FROM teams WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE",
+                    team
+                )
+                .fetch_optional(&mut *tx)
+                .await
+            }
+            None => sqlx::query_scalar!(
+                "SELECT id FROM organizations WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE",
+                row.org_id
+            )
+            .fetch_optional(&mut *tx)
+            .await,
+        }
+        .map_err(persistence)?;
+        if parent.is_none() {
+            return Err(TenancyError::NotFound);
+        }
         let removed = sqlx::query!(
             "DELETE FROM memberships WHERE id = $1 RETURNING user_id, org_id, team_id, project_id",
-            to_uuid(membership.ulid())
+            id
         )
         .fetch_optional(&mut *tx)
         .await
         .map_err(persistence)?
         .ok_or(TenancyError::NotFound)?;
         let org = org_id(removed.org_id);
+        // Ruling S1: the user's live keys in the membership's scope (organization, team or
+        // project) are revoked unless another of the user's memberships still covers them.
+        let keys = sqlx::query!(
+            "SELECT k.id, k.org_id, k.state, k.block_reasons FROM api_keys k
+              WHERE k.owner_user_id = $1 AND k.org_id = $2
+                AND ($3::uuid IS NULL OR k.team_id = $3)
+                AND ($4::uuid IS NULL OR k.project_id = $4)
+                AND k.state NOT IN ('expired','revoked') AND k.deleted_at IS NULL
+                AND NOT EXISTS (
+                      SELECT 1 FROM memberships m
+                       WHERE m.user_id = k.owner_user_id AND m.org_id = k.org_id
+                         AND (m.team_id IS NULL
+                              OR (m.team_id = k.team_id
+                                  AND (m.project_id IS NULL OR m.project_id = k.project_id))))
+              ORDER BY k.id FOR UPDATE OF k",
+            removed.user_id,
+            removed.org_id,
+            removed.team_id,
+            removed.project_id
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .into_iter()
+        .map(|k| locked_key(k.id, k.org_id, &k.state, &k.block_reasons))
+        .collect::<Result<Vec<_>, _>>()?;
         let mut effects = CascadeEffects::default();
-        if let Some(team) = removed.team_id {
-            let keys = sqlx::query!(
-                "SELECT id, org_id, state, block_reasons FROM api_keys
-                  WHERE owner_user_id = $1 AND team_id = $2
-                    AND ($3::uuid IS NULL OR project_id = $3)
-                    AND state NOT IN ('expired','revoked') AND deleted_at IS NULL
-                  ORDER BY id FOR UPDATE",
-                removed.user_id,
-                team,
-                removed.project_id
-            )
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(persistence)?
-            .into_iter()
-            .map(|k| locked_key(k.id, k.org_id, &k.state, &k.block_reasons))
-            .collect::<Result<Vec<_>, _>>()?;
-            apply_key_cascade(&mut tx, &keys, KeyCascade::Revoke, &mut effects).await?;
-        }
+        apply_key_cascade(&mut tx, &keys, KeyCascade::Revoke, &mut effects).await?;
         bump_org(&mut tx, org).await?;
         effects.bumped_orgs.insert(org);
         let what = Audited {
@@ -775,17 +816,28 @@ impl TenancyRepo for PgTenancyRepo {
         &self,
         audit: &AuditEntry,
         user: UserId,
-    ) -> Result<CascadeEffects, TenancyError> {
+        authorized_orgs: Option<&BTreeSet<OrgId>>,
+    ) -> Result<Option<CascadeEffects>, TenancyError> {
         let id = to_uuid(user.ulid());
         let mut tx = self.pool.begin().await.map_err(persistence)?;
-        sqlx::query_scalar!(
-            "SELECT id FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+        let status = sqlx::query_scalar!(
+            "SELECT status FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
             id
         )
         .fetch_optional(&mut *tx)
         .await
         .map_err(persistence)?
         .ok_or(TenancyError::NotFound)?;
+        if status == "disabled" {
+            return Ok(None);
+        }
+        // The organizations the use case authorized against must still be the user's (F4): a
+        // membership or key added since would otherwise escape that authorization.
+        if let Some(authorized) = authorized_orgs
+            && *authorized != live_user_orgs(&mut tx, id).await?
+        {
+            return Err(TenancyError::Forbidden);
+        }
         sqlx::query!(
             "UPDATE users SET status = 'disabled', session_epoch = session_epoch + 1,
                               version = version + 1, updated_at = now()
@@ -833,7 +885,7 @@ impl TenancyRepo for PgTenancyRepo {
         };
         record(&mut tx, audit, what).await?;
         commit(tx).await?;
-        Ok(effects)
+        Ok(Some(effects))
     }
 
     async fn delete_model_group(
@@ -957,20 +1009,7 @@ impl TenancyRepo for PgTenancyRepo {
         .await
         .map_err(persistence)?
         .ok_or(TenancyError::NotFound)?;
-        let orgs = sqlx::query_scalar!(
-            "SELECT o.id FROM organizations o
-               JOIN (SELECT org_id FROM memberships WHERE user_id = $1
-                     UNION
-                     SELECT org_id FROM api_keys
-                      WHERE owner_user_id = $1 AND state NOT IN ('expired','revoked')
-                        AND deleted_at IS NULL) x ON x.org_id = o.id
-              WHERE o.deleted_at IS NULL",
-            id
-        )
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(persistence)?;
-        Ok(orgs.into_iter().map(org_id).collect())
+        live_user_orgs(&mut conn, id).await
     }
 
     async fn credential_owner(&self, id: CredentialId) -> Result<Option<OrgId>, TenancyError> {
@@ -984,6 +1023,27 @@ impl TenancyRepo for PgTenancyRepo {
         .map(|owner| owner.map(org_id))
         .ok_or(TenancyError::NotFound)
     }
+}
+
+/// The live organizations where `user` holds a membership or owns a live key.
+async fn live_user_orgs(
+    conn: &mut PgConnection,
+    user: Uuid,
+) -> Result<BTreeSet<OrgId>, TenancyError> {
+    let orgs = sqlx::query_scalar!(
+        "SELECT o.id FROM organizations o
+           JOIN (SELECT org_id FROM memberships WHERE user_id = $1
+                 UNION
+                 SELECT org_id FROM api_keys
+                  WHERE owner_user_id = $1 AND state NOT IN ('expired','revoked')
+                    AND deleted_at IS NULL) x ON x.org_id = o.id
+          WHERE o.deleted_at IS NULL",
+        user
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(persistence)?;
+    Ok(orgs.into_iter().map(org_id).collect())
 }
 
 /// `CascadeConflict` when `count` dependents of `kind` block a deletion.
@@ -1212,20 +1272,14 @@ async fn retire_org_resources(conn: &mut PgConnection, org: Uuid) -> Result<(), 
     Ok(())
 }
 
-/// Grant parents must be live (C2): `FOR KEY SHARE` on the model group and on the grantee's
-/// row (a project's team, whose lock a team cascade holds) waits for a cascade deleting either
-/// and then re-checks it.
+/// Grant parents must be live (C2): `FOR KEY SHARE` on the grantee's row (a project's team,
+/// whose lock a team cascade holds) and then on the model group waits for a cascade deleting
+/// either and then re-checks it. The order follows the global lock order of the cascades
+/// (organization → team → project → model group → keys), so a grant never deadlocks with them.
 async fn lock_live_grant_parents(
     conn: &mut PgConnection,
     g: &NewGrant,
 ) -> Result<(), TenancyError> {
-    let group = sqlx::query_scalar!(
-        "SELECT id FROM model_groups WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE",
-        to_uuid(g.model_group.ulid())
-    )
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(persistence)?;
     let grantee =
         match g.grantee {
             Grantee::Org(o) => sqlx::query_scalar!(
@@ -1254,6 +1308,13 @@ async fn lock_live_grant_parents(
             }
         }
         .map_err(persistence)?;
+    let group = sqlx::query_scalar!(
+        "SELECT id FROM model_groups WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE",
+        to_uuid(g.model_group.ulid())
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(persistence)?;
     match (group, grantee) {
         (Some(_), Some(_)) => Ok(()),
         _ => Err(TenancyError::NotFound),

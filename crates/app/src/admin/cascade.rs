@@ -51,7 +51,8 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
     }
 
     /// Removes a membership (`memberships:write` at it, and the actor must outrank every role
-    /// the member holds there) and revokes the member's keys in its team.
+    /// the member holds there) and revokes the member's keys in its scope that no other of
+    /// their memberships still covers (ruling S1).
     pub async fn remove_member(
         &self,
         actor: &Actor,
@@ -70,14 +71,18 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
 
     /// Disables a user (ruling C1): a platform-wide `users:write` actor, or one with
     /// `users:write` in every organization of the user that outranks the user's roles in each.
-    /// A user in no organization is the platform's alone.
+    /// A user in no organization is the platform's alone. The repository re-checks the
+    /// organization set under the user's row lock; disabling a disabled user changes nothing
+    /// and returns empty effects.
     pub async fn disable_user(
         &self,
         actor: &Actor,
         user: UserId,
     ) -> Result<CascadeEffects, TenancyError> {
         let resource = AdminResource::Users;
-        if permit(actor, resource, &Target::default()).is_err() {
+        let authorized = if permit(actor, resource, &Target::default()).is_ok() {
+            None
+        } else {
             let orgs = self
                 .repo
                 .user_orgs(user)
@@ -86,20 +91,23 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
             if orgs.is_empty() {
                 return Err(TenancyError::Forbidden);
             }
-            for org in orgs {
+            for org in &orgs {
                 let at = Target {
-                    org: Some(org),
+                    org: Some(*org),
                     ..Target::default()
                 };
                 permit(actor, resource, &at)?;
                 self.check_member(actor, resource, user, &at).await?;
             }
-        }
-        let effects = self.repo.disable_user(&self.audit(actor), user).await?;
-        Ok(with_deferred(
-            effects,
-            &[DeferredEffect::OauthGrantsRevoked],
-        ))
+            Some(orgs)
+        };
+        let effects = self
+            .repo
+            .disable_user(&self.audit(actor), user, authorized.as_ref())
+            .await?;
+        Ok(effects.map_or_else(CascadeEffects::default, |e| {
+            with_deferred(e, &[DeferredEffect::OauthGrantsRevoked])
+        }))
     }
 
     /// Deletes a model group: a global one is the platform's, a private one its organization's
