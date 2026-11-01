@@ -25,5 +25,7 @@ mod infra_telemetry;
 
 mod infra_secrets;
 
+mod infra_tokenizer;
+
 #[path = "../support/mod.rs"]
 mod support;
