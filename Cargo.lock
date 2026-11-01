@@ -944,6 +944,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "338089f42c427b86394a5ee60ff321da23a5c89c9d89514c829687b26359fcff"
 
 [[package]]
+name = "crc32c"
+version = "0.6.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a47af21622d091a8f0fb295b88bc886ac74efcc613efc19f5d0b21de5c89e47"
+dependencies = [
+ "rustc_version",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2027,6 +2036,10 @@ dependencies = [
 name = "litellm-infra-secrets"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "crc32c",
+ "http",
  "jiff",
  "litellm-domain",
  "litellm-infra-cloud-auth",
@@ -2034,8 +2047,11 @@ dependencies = [
  "litellm-ports",
  "litellm-util",
  "moka",
+ "serde",
+ "serde_json",
  "thiserror",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -2074,6 +2090,7 @@ dependencies = [
  "aws-smithy-eventstream",
  "aws-smithy-types",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "hex",
