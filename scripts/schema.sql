@@ -114,6 +114,8 @@ CREATE TABLE api_keys (
   -- 两个 owner 列均可空（二选一），MATCH SIMPLE 复合外键遇 NULL 不检查，无法在 DDL 中约束
   UNIQUE (id, team_id, org_id),
   FOREIGN KEY (predecessor_key_id, team_id, org_id) REFERENCES api_keys (id, team_id, org_id),
+  -- key 所属 project 必须在该 key 的 team 内（Task 13 M2）
+  FOREIGN KEY (project_id, team_id) REFERENCES projects (id, team_id),
   CHECK (num_nonnulls(owner_user_id, owner_service_account_id) = 1),
   CHECK ((issued_at IS NULL) = (key_hash IS NULL) AND (key_hash IS NULL) = (key_prefix IS NULL)),
   CHECK (issued_at IS NOT NULL OR state IN ('pending_claim','expired','revoked')),
