@@ -98,7 +98,7 @@ The prototype lived outside the repository (`rmcp = "=3.8.0"`, axum 0.8, `[profi
 | S5 | B: GET without `Last-Event-ID`, then `emit` on B | 200; live `ev-9`, `ev-10`, `ev-11` on B's new standalone stream, stored under the same `<sid>:common` |
 | S6 | B: POST with an unknown session id | `load(does-not-exist) -> None`, 404 `Not Found: Session not found` |
 | S7 | B: new session S2, GET with S2's `Mcp-Session-Id` and `Last-Event-ID: ev-2` (an event of S1) | 200; S2 received S1's `ev-3`, `ev-4`, `ev-9`, `ev-10`, `ev-11`. **Events of one session are served to another session** |
-| S8 | Start C while B still holds S1; POST `whoami` with S1's id to C, then to B | Both 200: `served-by=C` and `served-by=B`; `total restores = 2`. **Two live workers serve one session at once**; rmcp has no ownership check across instances |
+| S8 | Start C while B still holds S1; POST `whoami` with S1's id to C, then to B | Both 200: `served-by=C` and `served-by=B`; `total restores = 2`. **Two live workers serve one session at once**; rmcp has no ownership check across instances. POSTs on two instances are allowed by design §8.10.5; the defect is that nothing would stop two instances from holding the session's GET/resume stream, so the P7 assertion for S8 is made on GET/resume streams |
 
 What works with rmcp's own extension points: session lookup through `SessionStore` (S3, S6), rebuilding the session from the stored `initialize` params with the current request's HTTP parts visible to the handler (S3), and replay after `Last-Event-ID` from a shared `EventStore` on another instance (S4)
 
@@ -110,7 +110,7 @@ What rmcp does not provide or prevents:
 4. **Fail-closed persistence**. A failed `SessionStore::store` after `initialize` is only logged, so a client can hold a session that no other instance can restore
 5. **Gateway session fields**. `SessionState` holds only `initialize_params` and is `#[non_exhaustive]`, so `owner_fp`, `principal_ref`, `scope`, `upstream`, `stream_owner`, `in_flight`, `state` (tombstone) cannot travel through it; restore performs no owner check
 6. **Cross-instance client responses**. A JSON-RPC response from the client (for example an elicitation result) that lands on an instance whose worker did not send the request has nothing to match; rmcp's crate docs (`session.rs:81-89`) also say that a manager that serializes messages between processes loses the SEP-2260 `OriginatingRequestId` association
-7. **Replay-window semantics**. If `replay_events_after` fails, the client receives an empty 200, not the §8.10.5 "full window plus a `warning` message"
+7. **Replay-window and replay-error semantics**. If `replay_events_after` fails, the client receives an empty 200 (`tower.rs:1925-1958`): neither the §8.10.5 "full window plus a `warning` message" nor an error. A silent empty stream hides a store outage or a rejected event id from the client
 8. **Stateless replay authorization**. For `2026-07-28` requests rmcp replays by event id alone, with no session to check
 
 ### Decision: (b) `infra-mcp` implements a custom `SessionManager`, built on rmcp's stores **[设计方决定]**
@@ -118,22 +118,22 @@ What rmcp does not provide or prevents:
 rmcp's extension points are necessary but not sufficient: with a Redis-backed `SessionStore` and `EventStore` alone, items 1–3 above are a cross-session data leak and a split-brain on the stream, which design §8.10.5 forbids. The evidence is partial (no real Redis, no process kill), so the choice is marked **[设计方决定]**. `infra-mcp` builds:
 
 1. **`RedisSessionStore: rmcp::…::session::SessionStore`**. Stores the serialized `SessionState` as one field (`init`) of the existing hash `lgw:mcp:sess:{sid}`; `load` returns `None` for a missing or `terminated` record, so a tombstone gives 404; `delete` writes the tombstone instead of deleting. Other record fields are written by the gateway, not through this trait
-2. **`RedisEventStore: rmcp::…::session::EventStore`**. `XADD` to `lgw:mcp:ev:{sid}` with `MAXLEN ~ N` and key TTL equal to the replay window. Event id = `{stream_epoch}-{redis_stream_id}` plus a session-bound tag, so the session can be recovered from the id. Request streams (UUID stream ids) need a `stream_id → sid` mapping recorded by item 3. `replay_events_after` returns a stream that replays and then keeps tailing (`XREAD BLOCK`) until the stream is revoked or the client disconnects; an id outside the window returns the whole window prefixed by a synthesized `notifications/message` (level `warning`)
+2. **`RedisEventStore: rmcp::…::session::EventStore`**. `XADD` to `lgw:mcp:ev:{sid}` with `MAXLEN ~ N` and key TTL equal to the replay window. Event id = `{stream_epoch}-{redis_stream_id}` plus a session-bound tag, so the session can be recovered from the id. Request streams (UUID stream ids) need a `stream_id → sid` mapping recorded by item 3. `replay_events_after` returns a stream that replays and then keeps tailing (`XREAD BLOCK`) until the stream is revoked or the client disconnects; an id outside the window returns the whole window prefixed by a synthesized `notifications/message` (level `warning`). A failure inside the replay or tail after the response has started yields one explicit error event (`notifications/message`, level `error`) and then closes the stream
 3. **`GatewaySessionManager: rmcp::…::session::SessionManager`**, delegating the in-memory worker to `LocalSessionManager` (configured `with_event_store`, `SessionConfig::keep_alive` aligned with the idle timeout) and adding:
    - `initialize_session`: persist the record before returning, and return an error on failure, so persistence fails closed (item 4)
    - `create_stream`, `create_standalone_stream`: record the stream's session in Redis from the first event id (item 1); for the standalone stream, take ownership by the §8.10.5 Lua CAS on `stream_epoch`, and close the stream when a `revoke` arrives on `lgw:mcp:inst:{instance_id}` (item 3)
-   - `resume(id, last_event_id)`: reject an event id whose session is not `id` (item 1), take stream ownership by CAS, then return the tailing replay (item 2)
+   - `resume(id, last_event_id)`: reject an event id whose session is not `id` (item 1), take stream ownership by CAS, then return the tailing replay (item 2). Because rmcp turns a `resume` error into an empty 200 (item 7), the checks that can fail (event-id ownership, event store reachable) also run in the axum layer of item 4 before rmcp is called
    - `restore_session`: delegate to `LocalSessionManager` and register the instance on the record
    - `accept_message`: route a client JSON-RPC response through `lgw:mcp:pending:{sid}:{rpc_id}` and the instance channel when the waiting worker is elsewhere; drop it with 404 semantics when the waiter is gone (item 6)
    - `close_session`: release ownership and in-flight leases; the record's idle TTL, not the in-memory close, ends the session
-4. **An axum layer in front of `StreamableHttpService`**: owner fingerprint check (`foreign_session` 404), tombstone check, TTL refresh on each request, the per-owner session cap, and authorization of `Last-Event-ID` on the stateless `2026-07-28` path (items 5, 8)
+4. **An axum layer in front of `StreamableHttpService`**: owner fingerprint check (`foreign_session` 404), tombstone check, TTL refresh on each request, the per-owner session cap, and authorization of `Last-Event-ID` on the stateless `2026-07-28` path (items 5, 8). For every GET with `Last-Event-ID` it validates the event id's session and principal and opens the replay before delegating: a foreign or unbound id returns 404 `foreign_session`, an event-store error returns 503; it never lets rmcp answer with an empty 200 (item 7, design §8.10.5)
 5. **Handler restore rule**: the gateway `ServerHandler::initialize` treats a request carrying `SessionRestoreMarker` as a restore. It re-reads the principal and `upstream` map from the record and must not create new upstream sessions or send client-visible side effects
 
 The pinned version is `rmcp = "=3.8.0"`. Design §8.10.3 ("`rmcp` 版本固定（官方为 `=3.4.1`）") is stale and is to be corrected by the P0-R integration task. An upgrade still requires the §11 MCP interop matrix and a rerun of the P7 tests below, because `SessionManager` and `SessionState` are the surfaces this decision depends on
 
 ### P7 follow-up tests
 
-1. Real Redis (single node and cluster with hash-tagged keys): S1–S8 against `RedisSessionStore`, `RedisEventStore` and `GatewaySessionManager`, with S7 expected to fail with an empty stream and S8 expected to leave one stream owner
+1. Real Redis (single node and cluster with hash-tagged keys): S1–S8 against `RedisSessionStore`, `RedisEventStore` and `GatewaySessionManager`. S7 is expected to be rejected with an error response (404 `foreign_session`, no events), not a silent empty 200. S8 is asserted on streams: with the session's GET stream held on one instance, a GET or a `Last-Event-ID` resume for the same session on another instance leaves exactly one stream owner. POSTs to two instances both succeeding is expected and is not a failure
 2. Instance killed with SIGKILL while its GET stream and an in-flight POST stream are open: the client reconnects to another instance with `Last-Event-ID`, receives every event after it, then live events, without duplicates; `in_flight` leases expire
 3. SIGTERM drain: the owner writes `retry` and closes; the reconnect lands elsewhere and replays
 4. Concurrent restore of one session on two instances (the cross-instance form of S8): exactly one stream owner after the CAS; the loser's stream is closed by `revoke`
@@ -142,6 +142,7 @@ The pinned version is `rmcp = "=3.8.0"`. Design §8.10.3 ("`rmcp` 版本固定�
 7. Redis unavailable at `initialize`: the request fails, no session id is returned
 8. `2026-07-28` stateless GET with another principal's event id: rejected
 9. Idle worker closed by `keep_alive` on one instance, next request on the same instance: restored from Redis, `initialize` side effects not repeated
+10. Event store failure during replay (Redis error injected before and after the response starts): the client receives 503 before the stream opens, or one explicit error event before the stream closes; never an empty 200 stream
 
 ## Alternatives Considered
 
