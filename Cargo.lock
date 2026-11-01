@@ -1079,6 +1079,7 @@ name = "litellm-app"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "futures-util",
  "im",
  "jiff",
  "litellm-domain",
@@ -1144,6 +1145,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
  "ulid",
 ]
 
