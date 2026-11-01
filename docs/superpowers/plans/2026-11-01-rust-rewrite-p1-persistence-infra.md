@@ -197,7 +197,7 @@
 
 ## 执行期裁定（回写）
 
-执行中改变设计语义（接口、状态、时序、判据、错误路径）的裁定逐条列出，每条注明任务与改动位置。来源是执行台账 `.superpowers/sdd/2026-11-01-rust-rewrite-p1-persistence-infra/progress.md` 中的 Ruling 条目与评审结论；设计正文已在 Task 28 回写（§5.2、§8.10.5、§8.12、§8.13、§8.14、§8.16、§9、§11、附录 A.2/A.3.5），正式记录见 `adr_011`–`adr_016`。任务正文与本节冲突时以本节为准。标 **[设计方决定]** 的是经用户授权由设计方裁定的事项。Task 19、26、27 在编写本节时尚未实现，其条目只来自上文 D 项，不含实现细节。
+执行中改变设计语义（接口、状态、时序、判据、错误路径）的裁定逐条列出，每条注明任务与改动位置。来源是执行台账 `.superpowers/sdd/2026-11-01-rust-rewrite-p1-persistence-infra/progress.md` 中的 Ruling 条目与评审结论；设计正文已在 Task 28 回写（§5.2、§8.10.5、§8.12、§8.13、§8.14、§8.16、§9、§11、附录 A.2/A.3.5），正式记录见 `adr_011`–`adr_016`。任务正文与本节冲突时以本节为准。标 **[设计方决定]** 的是经用户授权由设计方裁定的事项。Task 19、26、27 在编写本节时尚未实现，其条目只来自上文 D 项，不含实现细节；Task 26 实现后，E25 已改写为执行期裁定。
 
 | # | 任务 | 裁定 | 改动的设计章节 / 计划位置 |
 |---|---|---|---|
@@ -225,7 +225,8 @@
 | E22 | Task 23 | tokenizer 构造函数返回 `Result`；用 `count()` 而非 `count_ordinary`（特殊 token 拼写按普通文本，无 panic 路径）；`Tokenizer` trait 为同步方法；golden 夹具为 Python tiktoken 预先生成的数据（每种编码 4053 行；只用其数据，不执行 Python） | D34 |
 | E23 | Task 24 | 日志层的脱敏只做值模式匹配、不感知键名：任何代码不得经 `Debug` 记录头 map 或含 secret 的结构（须以带键字段或 `SecretValue` 传递，P3 携带）；名为 `message` 的 span 字段被丢弃（文档注明）；补测 `record_error` 带 token URL、`on_record` 更新 span、JSON 转义注入、多线程行完整性（最终评审项） | §8.9 |
 | E24 | Task 25 | 并发许可由信号量中间件持有到响应 body 结束（错误、结束、丢弃均释放），取代 tower 限制器（它在响应头返回时释放，SSE 会不受限）；`data_plane_cors_origins`/`admin_cors_origins` 在 `InboundConfig` 中为预解析的 `Vec<HeaderValue>`，**Task 26 的配置加载（`check-config` 与启动）必须拒绝非法 origin 字符串**（退出码 2）；`set_postgres` 对每次状态类别变化都记日志 | D25、§4.1、`adr_013` |
-| E25 | Task 26 | 引导配置按 D26、D29、D30 与 E24：CORS origin 在加载时解析并拒绝非法值；启动步骤名与 `Reloader` 三步一一对应（D40）；退出码与 `startup_failed` 的 `error_kind` 按 D30；本条尚未实现，不含实现细节 | D26、D29、D30、D40、§8.12、`adr_011`、`adr_013` |
+| E25 | Task 26 | 按 D26、D29、D30、D40 与 E24 实现，执行期裁定：① HTTP 由 `hyper_util::server::conn::auto::Builder` 直接服务（HTTP/1.1 与 HTTP/2 h2c prior knowledge），`.http1().timer(..).header_read_timeout(..)` 保留请求头读取超时（`axum::serve` 不设 timer，无法强制该超时），graceful shutdown 在 `shutdown_grace` 内排空；② `[seed]` 与 `check-config --seed` 推迟到 Task 27（与导入一起增加，此前该表按未知键拒绝）；③ 增补键 `postgres.pools.close_timeout = "30s"`（`PoolsConfig` 必需，D12 默认值）与 `redis.health_interval = "5s"`（E21），`redis.key_prefix`/`health_interval` 与 `[http]` 未设项取 `RedisConfig::new`/`HttpConfig::default` 的默认值（SSOT）；④ `Resolver::new` 失败 → 退出码 2（`secrets_config_invalid`，后端配置或其 `secret://env` 凭证变量缺失）；`check-config` 只做离线检查（语法、键、取值格式、跨字段规则、出站客户端与目录源构造），不构造 `Resolver`（它读取环境中的后端凭证）；⑤ 固定内部参数（不进配置）：选主间隔 5s（同时为选举 `lock_timeout`）、readiness 发布 1s（PF9）、热加载轮询 5s（D26）、rewrap 批量 500；⑥ `RemoteCatalogSource::new` 拒绝的目录源配置在键 `catalog` 处报告（源一并校验 url、sha、commit），缺 `refresh_url` 在 `catalog.refresh_url` 处报告；⑦ PG 就绪探针（`durability::check` + `persist_probe`，`probe_timeout` 限时）走 admission 池，P2 有负载数据后复核；⑧ 关停不删除心跳行，行在 `heartbeat.ttl` 后过期（期间仍计入 KEK 轮换门槛）；⑨ 启动期间收到 SIGTERM/SIGINT 放弃剩余步骤，按关停顺序停止已启动部分（有界关闭已打开的池），记 `shutdown_started { during_startup = true, step = <最后完成的步骤> }`，退出 0；关停中第二个信号 → `shutdown_forced`、退出 1；后台任务在 `shutdown_grace` 内未结束 → `abort_all` + WARN；⑩ `ready` 步骤日志先于 `set_started()` 写出，保证没有 `/health/ready` 200 早于它；服务端子进程测试的二进制陈旧性输入为 `crates/**`、根 `Cargo.toml`、`Cargo.lock`、`scripts/schema.sql` | D26、D29、D30、D40、§8.12、`adr_011`、`adr_013` |
+
 | E26 | Task 27 | 按 D27：seed 只含全局 `credentials`、`model_groups`、`deployments`，只在 `seed_imports` 为空时导入，之后不同 hash 记 WARN 并忽略，导入在 `job_lock_key("seed_import")` 的 advisory lock 下执行；本条尚未实现，不含实现细节 | D27、§8.12、`adr_011` |
 | E27 | Task 29 前置 | D31：A.3.5 云后端（AWS/GCP/Azure KMS 与 Secret Manager）、Vault、CyberArk、云凭证链与 Redis Cluster 路径只有 live 验收未完成，状态保持"实现中"，在有凭证的 `LITELLM_TEST_MODE=release` 运行后改为"已验收" | D31、附录 A.3.5、`adr_012`、`adr_013` |
 
@@ -1447,7 +1448,7 @@ loop:
 **Interfaces:**
 - Consumes: Task 5–25 全部
 - Produces:
-  - CLI：`litellm-server [--config <path>] [--role all|data-plane|admin]`（缺省 `./litellm.toml`、`all`）；`litellm-server check-config <file> [--seed <file>]`；`litellm-server schema-hash`（打印嵌入的 `SCHEMA_SHA256`）
+  - CLI：`litellm-server [--config <path>] [--role all|data-plane|admin]`（缺省 `./litellm.toml`、`all`）；`litellm-server check-config <file>`（`--seed <file>` 由 Task 27 增加，E25）；`litellm-server schema-hash`（打印嵌入的 `SCHEMA_SHA256`）
   - 引导配置（TOML，`deny_unknown_fields`，P1 的全部键）：
 
     ```toml
@@ -1455,21 +1456,21 @@ loop:
     [server.inbound]  # max_body_bytes = 33554432; max_concurrency = 4096; data_plane_cors_origins = []; admin_cors_origins = []（两个列表在配置加载时解析为 `HeaderValue`，非法 origin 字符串 → 退出码 2，`check-config` 同样拒绝，E24）
     [log]          # level = "info"（唯一可热更新键，D26）
     [postgres]     # url = "secret://env/LITELLM_PG_URL"（SecretRef 或明文 DSN）; listen_url（直连，必填）; read_replica_url; durability = "sync_replicated"
-    [postgres.pools]  # auth/admission/admin/jobs/analytics; acquire_timeout = "5s"; analytics_statement_timeout = "30s"
-    [redis]        # mode = "single"|"cluster"; url / urls（可为 SecretRef）; key_prefix = "lgw:"
+    [postgres.pools]  # auth/admission/admin/jobs/analytics; acquire_timeout = "5s"; analytics_statement_timeout = "30s"; close_timeout = "30s"（E25 增补）
+    [redis]        # mode = "single"|"cluster"; url / urls（可为 SecretRef）; key_prefix = "lgw:"; health_interval = "5s"（E25 增补）
     [secrets]      # cache_ttl = "300s"; [secrets.aws] [secrets.gcp] [secrets.azure] [secrets.vault] [secrets.cyberark]
     [[kek]]        # id = "k1"; source = "secret://env/LITELLM_KEK_K1"（至少一项）
     [config_sync]  # check_interval = "60s"; deadline = "120s"
     [heartbeat]    # interval = "15s"; ttl = "60s"
     [readiness]    # probe_interval = "5s"; probe_timeout = "2s"; probe_max_age = "15s"
     [catalog]      # refresh_enabled = false; refresh_url; refresh_interval = "6h"; expected_sha256; pinned_commit; allow_private_cidrs = []
-    [seed]         # path（可选，Task 27）
+    [seed]         # path（可选；Task 26 不接受该表，由 Task 27 与其导入一起增加，E25）
     [http]         # connect_timeout = "10s"; request_timeout = "600s"; proxy; user_agent
     ```
     时长用 humantime 形式（`"30s"`、`"6h"`）；`refresh_enabled = true` 时 `refresh_url` 必填（§8.8 默认不开启、开启须显式 URL）。`config/litellm.example.toml` 逐键注释，并写明 §4.1/§13.1 的 PG 持久性前提（WAL 落盘、同步复制到故障切换候选、禁止提升未含已确认提交的副本；`single_node_dev` 只用于功能验证）。
   - 启动步骤（每步完成记 INFO `{"startup_step": "<名>"}`，顺序固定，P6 在 `backlog_drain` 与 `scheduler` 之间插入 `license_evaluation`）：`bootstrap_config` → `secrets_kek`（Resolver、KeyRing）→ `postgres`（`PgPools::connect`、`verify_schema`、`durability::check`、`upsert_embedded`、`KekStore::initialize`、`check_loaded`、实例注册、seed 导入（Task 27））→ `redis`（`connect_lazy`，不等待）→ `listen`（`Reloader::subscribe()`）→ `snapshot_load`（`Reloader::load_initial()`：目录 last-good、业务配置、revision）→ `backlog_drain`（`Reloader::drain_backlog()`）→ 之后 `Reloader::run` 进入后台（D40/PF10：三个步骤名与三个公开方法一一对应）→ `scheduler`（按 role 注册任务：`heartbeat_cleanup`、`kek_rewrap`、`catalog_refresh`（仅 `refresh_enabled`）均为 admin 任务；心跳循环、探针循环与 `readiness::run_publisher` 所有 role 都运行，心跳的 `ready` 取 `ReadinessHandle::watch()`）→ `http_listen`（绑定端口；`api_http::ops::router(readiness_handle)` 加 `inbound::apply`：`all`、`data-plane` 以 `Plane::DataPlane` 装配，`admin` 以 `Plane::Admin`——P1 只有 health 路由，P2 起 `all` 分别挂载两个平面的业务路由）→ `ready`（`set_started`）
   - 失败退出码（D30）：配置/CLI 错误 2；`SchemaError::Mismatch|Missing` 3（不绑定端口）；PG 不可达、KEK 加载失败、`KekReadinessError` 4；其他 1。错误日志事件 `startup_failed`，字段 `step`、`error_kind`（`schema_mismatch`、`kek_not_loaded` 等）
-  - SIGTERM/SIGINT：`set_shutting_down` → 停止接受新连接（axum graceful shutdown）→ 在 `shutdown_grace` 内等待在途请求 → 取消调度器与循环（释放 advisory lock）→ `PgPools::close` → 退出 0（P3 增加流与结算排空）
+  - SIGTERM/SIGINT：`set_shutting_down` → 停止接受新连接（hyper-util auto builder 的 graceful shutdown，E25）→ 在 `shutdown_grace` 内等待在途请求 → 取消调度器与循环（释放 advisory lock）→ `PgPools::close` → 退出 0（P3 增加流与结算排空）；后台任务在 `shutdown_grace` 内未结束则 `abort_all` 并记 WARN；关停中再收到信号 → ERROR `shutdown_forced`、退出 1；启动期间收到信号 → 放弃剩余步骤、按同一顺序停止已启动的部分、记 `shutdown_started { during_startup, step }`、退出 0（E25）
   - `litellm_test_suite::server::{binary_path() -> Result<PathBuf, SupportError> /*StaleServerBinary { newest_source }*/, ServerProcess::spawn(case: &str, config_toml: &str, args: &[&str], env: &[(&str, &str)]) -> Result<ServerProcess, SupportError>, ServerProcess::{base_url, log_lines() -> Vec<serde_json::Value>, wait_for_log(pred, timeout), wait_ready(timeout), sigterm(), wait_exit(timeout) -> Result<std::process::ExitStatus, SupportError>}}`（端口取 `127.0.0.1:0` 绑定后释放的空闲端口；`sigterm` 调用系统 `kill -TERM <pid>`；进程在 `Drop` 时被 kill）
 
 - [ ] **Step 1: 写失败测试**（配置中 PG 指向 `TestDb::fresh`，`[postgres.pools]` 用与 `test_pool_sizes()` 相同的小值（PF15）；KEK 经 `secret://env/…` 由 `ServerProcess::spawn` 的 `env` 传入随机 base64；`durability = "single_node_dev"`，除非用例另行说明；`suite/server/**` 全部 `#[serial_test::serial(pg_heavy)]`）：
