@@ -293,6 +293,12 @@ fn require_https(url: &Url, field: &'static str) -> Result<(), CredentialError> 
     Ok(())
 }
 
+/// `localhost` and `*.localhost` always resolve to loopback (RFC 6761).
+fn is_localhost_name(name: &str) -> bool {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    name == "localhost" || name.ends_with(".localhost")
+}
+
 /// Parses `json` as the payload of `kind` and checks its structure (https URLs, AWS key pair,
 /// non-empty integration values). Unknown fields are rejected.
 pub fn parse_payload(
@@ -421,8 +427,9 @@ pub fn validate_scope(
                 let internal = match url.host() {
                     Some(Host::Ipv4(ip)) => is_internal_ip(IpAddr::V4(ip)),
                     Some(Host::Ipv6(ip)) => is_internal_ip(IpAddr::V6(ip)),
-                    // Names are not resolved here; connect-time policy enforces them.
-                    Some(Host::Domain(_)) | None => false,
+                    Some(Host::Domain(name)) => is_localhost_name(name),
+                    // Other names are not resolved here; connect-time policy enforces them.
+                    None => false,
                 };
                 if internal {
                     return Err(CredentialError::InternalAddress { field });
