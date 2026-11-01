@@ -278,7 +278,7 @@ bin 共三个：网关 `litellm-server`、独立服务 `sandbox-runner`、客户
 | `app::mcp` | MCP 网关（§8.10） |
 | `app::guardrails`、`app::policy`、`app::prompts` | guardrail（§8.20）、策略引擎（§8.23.2）、prompt 管理（§8.23.1） |
 | `app::agents`、`app::sandbox` | A2A 与 agent registry（§8.23.7）、harness 会话编排（§8.23.6） |
-| `app::platform::{skills,memory,workflows,decisions,traces,lens,telemetry,roi,claude_code_gateway,claude_code_marketplace,public_catalog,subscription_accounts,ui_plugins,compliance}` | 平台功能（§8.23） |
+| `app::platform::{skills,memory,workflows,decisions,traces,lens,telemetry,claude_code_gateway,claude_code_marketplace,public_catalog,subscription_accounts,ui_plugins,compliance}` | 平台功能（§8.23） |
 | `app::identity`、`app::identity::onboarding` | 身份、SSO、SCIM、授权服务器（§8.21、§8.10.12），邀请与 onboarding（§8.23.23） |
 | `app::license` | 授权评估与受控写入判定（§8.17） |
 | `app::integrations`、`app::integrations::{finops,connectors}` | 集成配置与投递（§8.19），FinOps 导出，外部连接器（Moyai 等，§8.23.24） |
@@ -1667,7 +1667,7 @@ PG outbox 只传播已提交事实，不负责财务结算：业务事务只写�
 | `api-http::mcp` | 下游传输（streamable HTTP、旧式 SSE）、`/.well-known/*` 与 OAuth 端点、`/mcp-rest/*`；管理路由在 `api-http::admin` |
 | `sandbox-runner`（新 bin crate） | 独立服务，§8.10.13；与网关共享 `domain`、`ports::sandbox` 契约与 `infra-http`，不依赖 `app` |
 
-`rmcp` 版本固定（官方为 `=3.4.1`），升级必须经过 §11 的 MCP 互操作测试矩阵（5 个协议版本 × 3 种下游传输）。
+`rmcp` 版本固定为 `=3.8.0`（P0-R 原型所用版本，见 `docs/adrs/adr_008_mcp_session_resumption_with_rmcp.md`；官方 `gateway-mcp` 的 `=3.4.1` 不沿用），升级必须经过 §11 的 MCP 互操作测试矩阵（5 个协议版本 × 3 种下游传输），并重跑 ADR 008 列出的 P7 后续测试——`SessionManager`、`SessionState` 与 `LocalSessionManager` 的若干源码行为（`resume` 忽略会话 id、`{sid}:common` 流 id、`close_session` 不删存储项）是本设计依赖的面，每次升级逐项复核。
 
 #### 8.10.4 数据模型
 
@@ -1747,7 +1747,15 @@ PG outbox 只传播已提交事实，不负责财务结算：业务事务只写�
 - 每个所有者最多 100 个活动会话（旧 `_MAX_STATEFUL_SESSIONS_PER_OWNER`），用 `lgw:mcp:owner:{fp}` 有序集合（按 last_seen）维护；超过时驱逐该所有者最旧的空闲会话，全部在途则 `initialize` 返回 429。
 - 全局索引 `lgw:mcp:sessions`（按 org 分桶的有序集合）供管理查询，查询按 cursor 分页，不做全量 `SCAN`。
 
-**请求处理**：任一实例收到带会话 id 的 POST 时，从 Redis 读取会话记录，以 `rmcp` 的会话恢复接口重建服务端会话上下文（协商能力、作用域），在本实例上执行请求。POST 的响应流（JSON 或 SSE）由接收该 POST 的实例持有，期间上游发起的 sampling/elicitation/roots/progress 通过这条响应流发给客户端，不需要跨实例转交。
+**请求处理**：任一实例收到带会话 id 的 POST 时，从 Redis 读取会话记录，以 `rmcp` 的会话恢复接口重建服务端会话上下文（协商能力、作用域），在本实例上执行请求。
+
+**rmcp 扩展点与网关补足的防线**（P0-R 已定，`docs/adrs/adr_008_mcp_session_resumption_with_rmcp.md`，**[设计方决定]**，P7 测试通过前保持该标记）：`infra-mcp` 实现 `RedisSessionStore`（rmcp `SessionStore`，`SessionState` 存于 `lgw:mcp:sess:{sid}` 的 `init` 字段，墓碑记录 `load` 返回 `None`）、`RedisEventStore`（rmcp `EventStore`，replay 后持续 tail 直到流被 revoke 或客户端断开）与 `GatewaySessionManager`（包装 `LocalSessionManager`），前置一个 axum 所有权层。rmcp 3.8.0 自身缺少下列规则，原型观察到 S7（跨会话事件泄露）与 S8（同一会话两个实例同时服务），因此以下三条为强制防线：
+
+- **事件 id 按会话授权，禁止跨会话回放**：事件 id 携带会话绑定标记；`resume(id, last_event_id)` 与 2026-07-28 无状态 `Last-Event-ID` 路径都先校验该事件属于当前会话与当前 principal，不符时拒绝（不返回任何事件）。请求流（UUID 流 id）在首个事件时登记 `stream_id → sid` 映射。
+- **单一所有者校验**：所有权层先校验 `owner_fp`（不符返回 404 `foreign_session`）与墓碑；standalone GET 与 resume 都经 `stream_epoch` 的 Lua CAS 取得流持有权，输家的流由 `revoke` 关闭，任一时刻一个会话只有一个流持有者。
+- **会话持久化失败则 `initialize` 失败**：`initialize_session` 在返回前写入会话记录，写入失败即返回错误、不下发 `Mcp-Session-Id`（rmcp 默认只记 `warn` 并照常返回会话 id，不沿用）。
+
+ADR 008 的 9 项 P7 后续测试（真实 Redis 单点与集群重跑 S1–S8、SIGKILL 续传、SIGTERM 排空、并发恢复只留一个持有者、窗口外回放、跨实例 elicitation 回应、Redis 不可用时 `initialize` 失败、无状态跨 principal 事件 id 被拒、`keep_alive` 关闭后从 Redis 恢复且不重复副作用）是 P7 的退出条件。POST 的响应流（JSON 或 SSE）由接收该 POST 的实例持有，期间上游发起的 sampling/elicitation/roots/progress 通过这条响应流发给客户端，不需要跨实例转交。
 
 **客户端对服务端请求的回应**（JSON-RPC response，例如 elicitation 结果）可能落在另一个实例：等待方实例在 `lgw:mcp:pending:{sid}:{rpc_id}` 写入自身实例 id（TTL = 该请求超时），接收方实例查到等待方后经 Redis sharded pub/sub 频道 `lgw:mcp:inst:{instance_id}` 转交；等待方已不存在时返回 404 并丢弃。转交消息只包含会话 id、rpc id 与响应正文，不含凭证。
 
@@ -2176,7 +2184,7 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 
 | 资源 | 操作 | 权限 | 作用域 | 门控 |
 |---|---|---|---|---|
-| `keys` | create（必须带 `Idempotency-Key`，§8.11）、list（`?q=` 按 alias 或 prefix 搜索、`?state=deleted`、`?owner=me`、`?project_id=`）、get、update、`revoke`、`rotate`、`claim`、`block`、`unblock`、`bulk-update` | `keys:read/write`、`keys:rotate` | P；O；T；M（自己的 key） | 自动轮换：`key_rotation_policy`；key 级 guardrail/callback：`scoped_guardrails`、`scoped_callbacks` |
+| `keys` | create（必须带 `Idempotency-Key`，§8.11）、list（`?q=` 按 alias 或 prefix 搜索、`?state=deleted`、`?owner=me`、`?project_id=`）、get、update、`revoke`、`rotate`、`claim`、`block`、`unblock`、`bulk-update` | `keys:read/write`、`keys:rotate` | P；O；T；M（自己的 key） | 自动（定时）轮换为**核心**，不设 FeatureId（§8.17.2 key 轮换；§8.17.4 有意差异）；key 级 guardrail/callback：`scoped_guardrails`、`scoped_callbacks` |
 | `budget-adjustments` | create、list（旧 `reset_spend`、`reset_budget` 的等价物，见下） | `billing:adjust` | P；B；O（本组织） | — |
 
 **`reset_spend` 的对等方式 [设计方决定]**：账本不可变（§8.7），所以不提供"清零"。`budget-adjustments` 在当前周期的 `budget_accounts` 上写一条带原因与操作人的贷记（`adjustments` 列加上抵扣额），使"可用额度 = hard_limit − settled − reserved + adjustments"。`spend_events` 与 `spend_rollups` 保持不变，报表仍显示真实花费。调整写入审计，并递增策略版本（§8.2 准入时校验）。
@@ -2195,7 +2203,7 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 | `pricing/estimate` | `POST`（按模型、token 数和价格版本试算，不写库） | `pricing:read` | 已登录 | — |
 | `catalog-versions` | list、get、`activate`、`rollback`、`refresh`（立即拉取远程源） | `catalog:write` | P | — |
 | `routing-defaults` | GET、PUT（全局默认策略、重试、cooldown、超时、全局 fallback；存于 `settings` 的 `routing-defaults` namespace） | `routing:write` | P | — |
-| `router-profiles` | CRUD（auto、complexity、quality、adaptive 四种智能路由配置，§8.24）、`test-routing`、`validate`、`benchmarks`、`shadow-evals`（start、stop、get）、`state`（adaptive 状态） | `routing:write` | P；O | `smart_routing`（待核实） |
+| `router-profiles` | CRUD（auto、complexity、quality、adaptive 四种智能路由配置，§8.24）、`test-routing`、`validate`、`benchmarks`、`shadow-evals`（start、stop、get）、`state`（adaptive 状态） | `routing:write` | P；O | `auto_router`（§8.17.4 表 A：旧门控只在每种能力超过 1 个的新建与成员写入，`P/management_endpoints/auto_router_endpoints.py:285,291,476`；benchmarks、shadow-evals、state 不另设门控）**[设计方决定]** |
 | `passthrough-endpoints` | CRUD | `passthrough:write` | P；O | — |
 | `hub-settings` | GET、PUT（是否开放公开目录、介绍、useful links） | `settings:write` | P | — |
 | `meta/*` | `providers`（provider 列表与表单字段）、`guardrail-providers`、`search-providers`、`routing-fields`、`roles`、`mcp-registry`、`openapi-registry`、`agent-fields` | 已登录 | — | — |
@@ -2219,14 +2227,14 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 
 | 资源 | 操作 | 权限 | 作用域 | 门控 |
 |---|---|---|---|---|
-| 平台功能资源（§8.23.26） | `agents`（含 identity、kill-switch、make-public、discover）、`verified-subjects`、`skills`、`memories`、`sandbox-profiles`、`sandbox-tools`、`harness`（数据面 `/v1/harness/*`）、`search-tools`、`workflows/runs`、`roi/*`、`claude-code-plugins`、`model-groups/{id}/fallbacks`、`catalogs/anthropic-beta-headers/*`、`subscription-accounts`、`ui-plugins`、`invitations`、`connected-apps`、`router-profiles`、`shadow-evals`、`provider-budgets`、`cache/*` | 见 §8.23.26 | P；O；T；M（按资源） | 见 §8.17.4 |
+| 平台功能资源（§8.23.26） | `agents`（含 identity、kill-switch、make-public、discover）、`verified-subjects`、`skills`、`memories`、`sandbox-profiles`、`sandbox-tools`、`harness`（数据面 `/v1/harness/*`）、`search-tools`、`workflows/runs`、`claude-code-plugins`、`model-groups/{id}/fallbacks`、`catalogs/anthropic-beta-headers/*`、`subscription-accounts`、`ui-plugins`、`invitations`、`connected-apps`、`router-profiles`、`shadow-evals`、`provider-budgets`、`cache/*` | 见 §8.23.26 | P；O；T；M（按资源） | 见 §8.17.4 |
 | `vector-stores` | 注册表：CRUD（外部索引登记与托管 store），`ingest` 转发到数据面 RAG | `vector_stores:write` | P；O；T | 托管：`managed_vector_stores` |
 
 #### 8.11.8 用量、计费、日志与健康（`app::admin::spend`、`app::ops`）
 
 | 资源 | 操作 | 权限 | 作用域 | 门控 |
 |---|---|---|---|---|
-| `spend`、`spend/events`、`spend/exports` | 原有（§8.11）；`scope_type` 增加 `agent`、`project`、`end_user` | `spend:read` | P；B；O；T；M（自己） | 跨组织报表：`advanced_usage_reports`（待核实） |
+| `spend`、`spend/events`、`spend/exports` | 原有（§8.11）；`scope_type` 增加 `agent`、`project`、`end_user` | `spend:read` | P；B；O；T；M（自己） | **核心**，不设 FeatureId：旧 `/spend/report`、`/global/spend/report` 的 premium 判定（`P/spend_tracking/spend_management_endpoints.py:1526,1841`）在 §8.17.4 表 A 已归核心（§8.17.2 计费），跨组织范围只由 RBAC（`platform_*`）决定 **[设计方决定]** |
 | `budget-balances` | 原有 | `spend:read` | 同上 | — |
 | `billing-operations` | 原有（查询、`resolve`） | `billing:read`、`billing:resolve` | P；B | — |
 | `request-logs` | list、get、`body`（§8.26.5） | `request_logs:read`、`request_logs:read_body` | P；O；T；M（自己）；B（不含 body） | 正文保留：`advanced_logging_settings` |
@@ -2278,7 +2286,7 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
 - 也可只存外部引用：`secret://aws-sm/<name>`、`secret://gcp-sm/...`、`secret://azure-kv/...`、`secret://vault/...`（移植 `secrets-*` 后端，去掉 `compatibility.rs`、`PythonSecretRead`）。
 - 云凭证链（SigV4 / GCP ADC / Azure AD）移植 `auth-aws/gcp/azure`，令牌缓存与提前刷新。
 - **外部引用与宿主身份的权限**：`secret://` 外部引用与宿主默认云身份（IRSA、GCP ADC 等）只允许 `platform_admin` 在全局凭证中使用；组织凭证只能以内联加密方式存储。否则组织管理员可借网关自身的身份读取平台或其他租户的 secret。
-- **凭证类型**：`credential_kind` 为枚举，每种有自己的结构校验：`api_key`、`aws`（access key / secret / session token / role ARN + external id）、`gcp_service_account`（SA JSON）、`azure_client_secret`（tenant / client id / secret）、`azure_api_key`，以及 provider 非常规鉴权的 `oauth_device`、`oauth_client_credentials`、`ibm_iam`、`oci_api_key`、`gdch_service_account`、`workload_identity`（§7.3.5）、集成用的 `integration_secret`（§8.19.5）、webhook 客户端证书 `tls_client`（§8.20.9）、agent 与 ROI 用的 `databricks_oauth`、`github_app`、`github_token`、`gitlab_token`（§8.23.7、§8.23.15）。部署位置信息（region、project、location）属于 deployment，不放在 credential。`credentials.owner_user_id` 非空表示用户自有凭证，只有该用户的 key 能路由到引用它的 deployment（§7.3.5）。
+- **凭证类型**：`credential_kind` 为枚举，每种有自己的结构校验：`api_key`、`aws`（access key / secret / session token / role ARN + external id）、`gcp_service_account`（SA JSON）、`azure_client_secret`（tenant / client id / secret）、`azure_api_key`，以及 provider 非常规鉴权的 `oauth_device`、`oauth_client_credentials`、`ibm_iam`、`oci_api_key`、`gdch_service_account`、`workload_identity`（§7.3.5）、集成用的 `integration_secret`（§8.19.5）、webhook 客户端证书 `tls_client`（§8.20.9）、agent 用的 `databricks_oauth`（§8.23.7）。部署位置信息（region、project、location）属于 deployment，不放在 credential。`credentials.owner_user_id` 非空表示用户自有凭证，只有该用户的 key 能路由到引用它的 deployment（§7.3.5）。
 - **KEK 轮换**：KEK 带 `kek_id`，可同时配置多个（一个 active，其余只用于解密）。轮换流程：① 把新 KEK 以"仅解密"身份分发到所有实例 → ② 各实例在 `instance_heartbeats` 中上报已加载的 `kek_ids` → ③ 只有当全部 ready 实例都包含新 kek_id 时，才允许把它设为 active 并启动 rewrap 任务（门槛由任务自身检查，不满足则等待并告警）→ ④ §8.16 的后台任务分批将所有 wrapped DEK 用新 KEK 重新包裹（不触碰密文）→ ⑤ 全部完成且所有实例确认后旧 KEK 可下线。这样任何实例都不会遇到解不开的 DEK。
 - **凭证明文缓存**：缓存键带 `credential.version`，凭证更新（如替换泄露的上游 key）经 §8.12 的通知精确驱逐，旧明文不会在 TTL 内继续被使用。KEK 丢失等于该 KEK 包裹的全部凭证不可恢复，因此 KEK 必须存放在有备份的外部 secret manager 中，灾备见 §13。
 - **其他静态加密**：Responses 正文与 background 事件（§8.15、§8.18.4）、L2 缓存内容（§8.5）、请求日志正文（§8.26）、集成事件正文（§8.19.4）、托管资源的 provider 资源 id（§8.18.7）使用 team 级 DEK 加密；MCP 按用户凭证与变量使用组织级 DEK（§8.10.9）。team 与组织 DEK 同样由 KEK 包裹；删除组织时 crypto-shred 其 DEK。由 KEK 经 HKDF 派生的专用子密钥用于来源编码（§8.15）、MCP 游标与 continuation（§8.10.5）、bridge 信封（§8.10.12）与 UI 插件 token（§8.23.21），随 KEK 轮换。
@@ -2328,7 +2336,7 @@ key 创建、rotate、claim 必须带 `Idempotency-Key`，记录只保存请求�
   - 校验在 connector 建连时执行（与 §8.14 相同的时机），因此 DNS rebinding 无效。
   - 豁免只作用于该 endpoint 的连接，凭证仍按 §6.3 的 origin 绑定：`allowed_origins` 记录 `scheme://service_host:port`，与 pod IP 无关。
 - **管理 API**：
-  - `GET /admin/v1/deployments/{id}/k8s-pods`：platform_admin 或 platform_viewer，执行一次新的 DNS 查询，返回 `{deployment_id, service_host, port, pod_ips, pod_count, selection, error}`。404、400 的语义对等（未启用时返回 400 `not_k8s_service`）。
+  - `GET /admin/v1/deployments/{id}/k8s-pods`：platform_admin 或 platform_viewer，执行一次新的 DNS 查询，返回 `{deployment_id, service_host, port, pod_ips, pod_count, selection, error}`。404、400 的语义对等（未启用时返回 400 `not_k8s_service`）。console 每 10s 轮询该接口（对等旧 `KubernetesPodsCard.tsx:57-62`），接口按 platform_viewer 限流（P0-R R1-c 已核实用途：headless Service 背后 pod 的客户端负载均衡）。
 - **可观测性**：UsageEvent 的 `routing_decision` 中记录 `k8s{service_host, pod_ip, pod_count, selection}`（对等 metadata 的 `kubernetes_pod_routing`）；指标 `lgw_k8s_pods{deployment}` 与 `lgw_k8s_dns_errors_total`。
 
 ### 8.15 Responses 状态存储 **[决定，网关自存]**
@@ -2404,7 +2412,6 @@ Codex 的典型用法是客户端 `store=false` 并自己携带包含 `encrypted
 | 授权计数对账 `license_usage_reconcile` | 每日 | 重新计数并修正 `license_usage`（§8.17.9） |
 | 域名认领验证 | 每 10 分钟 | 组织 email 域名的 DNS TXT 挑战验证（§8.21.5） |
 | spend 捕获率核对 | 每日 01:15 UTC | 对比 `spend_rollups` 与 provider 账单 API，写 `spend_capture_checks`（附录 A.3.10 #22） |
-| ROI 同步 | 按 workspace 配置（默认不调度） | §8.23.15 |
 | router profile embedding 计算 | 按需 | profile 写入后计算路由表 embedding（§8.24.2） |
 | harness 会话回收 | 每 5 分钟 | 过期会话的卷删除与失联会话结算（§8.23.6） |
 | shadow eval 收尾 | 每小时 | 到期任务标记结束，清理 Redis 中暂存的正文（§8.24.7） |
@@ -2450,7 +2457,7 @@ Codex 的典型用法是客户端 `store=false` 并自己携带包含 `encrypted
 | 推理全部端点，包括 fine-tuning、files、batches、managed files 与 managed vector stores 的 id 映射 | 受控：`P/fine_tuning_endpoints/endpoints.py:113,265,419,540`；`enterprise/…/hooks/managed_files.py`、`managed_vector_stores.py`（仅文件名） | 推理是核心。managed_resources 映射承担 §8.18 的归属与隔离校验，控制它等于放开跨 team 访问 |
 | 请求、响应、文件大小上限 | 受控：`P/proxy_server.py:2858,21829`、`P/auth/auth_utils.py:1106,1171`、`P/common_utils/http_parsing_utils.py:550`（未授权时**不检查**） | 大小上限是防 DoS 的安全控制，旧系统未授权时不检查，属于 fail-open（违反 L-3） |
 | 平台级 IP 白名单、可信代理与 XFF 解析 | 受控：`P/proxy_server.py:7210`、`P/auth/auth_utils.py:839` | 网络访问控制是基础安全设置。授权失效时如果放开，属于 fail-open；如果拒绝全部请求，则系统停摆 |
-| key 轮换（regenerate、rotate、claim） | 受控：`key_management_endpoints.py:6588` | key 泄露后的轮换是安全应急动作 |
+| key 轮换（regenerate、rotate、claim，含周期自动轮换 `pending_claim`） | 受控：`key_management_endpoints.py:6588`；公开文档把 Key Rotations（含定时轮换）列为 Enterprise | key 泄露后的轮换是安全应急动作；定时轮换是安全卫生，同属核心，不新增 FeatureId（P0-R 裁定，§8.17.4 有意差异）|
 | key tags、带通配符的 allowed_models、模型 created_by 等元数据 | 受控：`key_management_endpoints.py:1679,5198`、`P/proxy_server.py:7645` | 这些是 §6.1/§6.3 领域模型的普通字段，没有单独的商业价值，控制它们只会让模型不一致 |
 | 组织私有资源（旧 team 级模型） | 受控：`P/management_endpoints/model_management_endpoints.py:2572,2648` | 已拍板的"全局 + 组织私有资源"是租户模型的组成部分 |
 | 本地管理员、密码登录、break-glass、登录限流、密码策略 | 不受控 | 认证的最后兜底 |
@@ -2576,15 +2583,15 @@ app 层在用例入口统一调用这两个函数：管理写入走 `classify_wr
 |---|---|---|
 | `proxy/audit_logging_endpoints.py` | 审计查询接口 | **核心** |
 | `proxy/enterprise_routes.py`、`proxy/proxy_server.py`、`proxy/utils.py`、`types/*` | 路由聚合与类型定义 | 不是独立能力 |
-| `proxy/liteadmin.py` | [待核实]，按名称推测为管理助手 | 暂归 `admin_mcp`，实现计划第一阶段依据公开文档确认 |
+| `proxy/liteadmin.py`（路由 `GET/POST /liteadmin/slack/connect/{token}`） | 网关到外部 admin-agent worker（Slack 管理员聊天 agent）的桥接；独立进程，来源仓库 `litellm-admin-agent`（`Dockerfile:121-129`、`docker-compose.liteadmin.yml`），与 `admin_mcp`（包 `litellm-admin-mcp`，`pyproject.toml:254`，`/admin/mcp`）是两个不同的包。**[设计方决定]** | **不移植**，不新增 FeatureId。外部 agent 如需接入，使用 `admin_mcp` 或 `/admin/v1/*`，由其自身授权判定。console 内置的 Aria 助手是另一件事，见 §8.25.2 与表 C `console_admin_assistant` |
 | `proxy/vector_stores/endpoints.py`、`proxy/hooks/managed_vector_stores.py`、`proxy/hooks/managed_files.py` | 托管向量库与托管文件 | **核心**（managed_resources，§8.18） |
 | `proxy/common_utils/check_batch_cost.py`、`check_responses_cost.py`、`managed_object_attribution.py` | 异步作业计费与归属 | **核心**（§8.7、§8.18） |
 | `proxy/auth/custom_sso_handler.py` | 自定义 SSO 处理器 | `custom_sso_webhook` |
 | `proxy/auth/route_checks.py` | 企业路由检查 | `key_route_acl` |
-| `proxy/auth/user_api_key_auth.py`（MIT 侧调用点为 `enterprise_custom_auth`，见 `P/auth/user_api_key_auth.py:2230`） | 企业版自定义认证包装 | [待核实]，暂按公开文档并入 `custom_auth_webhook`（核心） |
+| `proxy/auth/user_api_key_auth.py`（MIT 侧调用点为 `enterprise_custom_auth`，见 `P/auth/user_api_key_auth.py:2230`） | 对 `user_custom_auth` 的包装：返回 `UserAPIKeyAuth` 后标记 `authenticated_by_custom_auth` 并可执行后置检查（`P/auth/user_api_key_auth.py:192-198,2230-2245`）。公开文档称"自定义认证与 virtual key 并用需企业授权"（docs.litellm.ai `proxy/custom_auth`）。**[设计方决定]** | **核心**：并入 `custom_auth_webhook`（§8.21），不新增 FeatureId；旧系统"与 virtual key 并用需授权"的限制不沿用（见下方有意差异） |
 | `proxy/ui_crud_endpoints/ui_settings_extensions.py`、`enterprise_ui/_enterprise_colors.json` | UI 设置与主题 | `ui_customization` |
 | `proxy/management_endpoints/project_endpoints.py`、`project_model_quota.py` | 项目与项目模型配额 | `projects` |
-| `proxy/management_endpoints/internal_user_endpoints.py`、`key_management_endpoints.py` | 用户与 key 管理增强，具体内容 [待核实] | 默认归**核心**。核实后若确认是可独立销售的能力，再经评审加入注册表 |
+| `proxy/management_endpoints/internal_user_endpoints.py`、`key_management_endpoints.py` | key 侧：`generate_key_fn` 中 `apply_enterprise_key_management_params` 对请求参数的改写（`key_management_endpoints.py:1573`），涉及字段均已在表 A 登记；user 侧：MIT 侧无调用点，授权判定仅 `max_users`（`internal_user_endpoints.py:567`）。**[设计方决定]** | **不新增 FeatureId**。key 参数按表 A 落到 `key_duration_policy`、`scoped_guardrails`、`scoped_policies`、`scoped_prompts`、`scoped_callbacks`；用户数量上限为 limit `max_users`；其余**核心**（含定时 key 轮换，§8.17.2） |
 | `enterprise_callbacks/callback_controls.py` | callback 动态控制 | `request_callback_override` |
 | `enterprise_callbacks/llama_guard.py`、`llm_guard.py`、`secret_detection.py`、`secrets_plugins/*` | 内容类 guardrail | `ent_guardrail.*` |
 | `enterprise_hooks/aporia_ai.py`、`banned_keywords.py`、`google_text_moderation.py`、`openai_moderation.py` | 内容类 guardrail | `ent_guardrail.aporia` 等 |
@@ -2593,8 +2600,15 @@ app 层在用例入口统一调用这两个函数：管理写入走 `classify_wr
 | `enterprise_callbacks/send_emails/sendgrid_email.py`、`resend_email.py` | SendGrid、Resend 邮件 | `alert.email_sendgrid`、`alert.email_resend` |
 | `enterprise_callbacks/pagerduty/pagerduty.py` | PagerDuty | `alert.pagerduty` |
 | `enterprise_callbacks/example_logging_api.py` | 示例 | 不适用 |
-| `integrations/custom_guardrail.py`、`litellm_core_utils/litellm_logging.py` | guardrail 与日志框架的企业扩展，[待核实] | 默认归核心框架（§8.19、§8.20）；核实后再经评审 |
+| `integrations/custom_guardrail.py`、`litellm_core_utils/litellm_logging.py` | `custom_guardrail.py`：guardrail `mode` 为带 `tags` 的字典时按请求头选执行 mode（`L/integrations/custom_guardrail.py:1337,1366`，旧系统缺企业包即抛 `ImportError`；公开文档 `guardrails/quick_start#-tag-based-guardrail-modes` 标 Enterprise）；`litellm_logging.py`：`StandardLoggingPayloadSetup` 扩展与 `EnterpriseCallbackControls`（`L/litellm_core_utils/litellm_logging.py:270-280`）。**[设计方决定]** | **核心**：tag 选 mode 并入 guardrail 框架（§8.20），不新增 FeatureId；payload 构造并入日志框架（§8.19）；`EnterpriseCallbackControls` 对应已有 `request_callback_override` |
+| `ui/litellm-dashboard/src/components/liteadmin/`（MIT 侧 UI，非 `enterprise/`；列此处是为与 `liteadmin.py` 区分） | console 内置 Aria 助手：只读用量问答对所有 console 角色开放；管理（变更）模式旧系统仅 `premiumUser` 且非 view-only 的 proxy admin（`LiteAdmin.tsx:67`） | 只读问答**核心**；管理模式 `console_admin_assistant`（表 C，§8.25.2） |
 | `cloudformation_stack/litellm.yaml` | 部署模板 | 不适用（新系统提供 helm/terraform 产物） |
+
+表 B 中原需确认的四项已于 P0-R 归类（只按文件名、MIT 侧调用点与公开文档，未读 `enterprise/` 代码）。**有意差异**（用户决定：能力对等，不做兼容）：下列旧系统中受企业授权门控的能力在新系统中归**核心**，不受控——
+
+- 自定义认证与 virtual key 并用（旧 `enterprise_custom_auth`）：认证路径不可按 `block_request` 门控，否则等于锁死或绕过认证。
+- 按 tag 选择 guardrail 执行 mode（旧 `EnterpriseCustomGuardrailHelper._should_run_if_mode_by_tag`）：门控会迫使已挂载 guardrail 改变执行时机，`skip_with_alert` 行为不可预期，`block_request` 违反"核心不门控"。
+- 定时 key 轮换（公开文档列为 Enterprise）：安全卫生属核心（§8.17.2），不新增 FeatureId。
 
 ##### C. FeatureId 定义与 `unlicensed_behavior`
 
@@ -2632,6 +2646,7 @@ app 层在用例入口统一调用这两个函数：管理写入走 `classify_wr
 | `projects` | 项目层级与项目模型配额 | — | `deny_new_config` | 已有项目在计费层级中，预算继续执行（预算属于核心），只禁止新建项目 |
 | `worker_registry` | 全局控制面 worker 登记 | — | `deny_new_config` | 只影响展示与管理入口 |
 | `admin_mcp` | 托管 admin MCP | — | `block_request` | 该端点直接返回 403，属于独立入口，不影响其他能力 |
+| `console_admin_assistant` | console Aria 助手的管理（变更）模式（§8.25.2；旧系统 premium 门控，`ui/litellm-dashboard/src/components/liteadmin/LiteAdmin.tsx:67`） | — | `skip_with_alert` | 退回只读用量问答（核心）。变更本身仍经 `/admin/v1` 的 RBAC 与确认卡执行，门控只决定 console 是否提供变更模式，不是访问控制，因此是 fail-safe **[设计方决定]** |
 
 #### 8.17.5 `unlicensed_behavior` 的精确语义
 
@@ -2761,7 +2776,7 @@ valid/expiring ──(over_limit_since 设置)──▶ over_limit_grace ──(
 
 ### 8.18 端点族与管道形态
 
-> 证据路径均相对参考仓库根 `/Users/aidenpan/RustroverProjects/litellm`，`ep` = `litellm/proxy/response_api_endpoints/endpoints.py`。凡标 **[待核实]** 的旧行为，在实现计划第一阶段读源码确认后才能进入实现（§17）。`enterprise/` 下的代码只记录路径与公开行为，不作为改写蓝本（§2.4）。
+> 证据路径均相对参考仓库根 `/Users/aidenpan/RustroverProjects/litellm`，`ep` = `litellm/proxy/response_api_endpoints/endpoints.py`。凡标 **[设计方决定]** 的条目，是参考源无法回答而由设计方裁定的事项；§8.18 内原需确认的旧行为已在 P0-R 阶段（R1-a）逐条对照参考源 `a713ed6bab` 核实，结论见各条正文。`enterprise/` 下的代码只记录路径与公开行为，不作为改写蓝本（§2.4）。
 
 #### 8.18.0 旧系统事实（本节设计的输入）
 
@@ -2778,12 +2793,12 @@ valid/expiring ──(over_limit_since 设置)──▶ over_limit_grace ──(
 | Realtime guardrail 开启时注入 `session.update` 关闭 server VAD 自动回复 | `realtime_streaming.py:1214-1220` | 新设计复用此手段让网关控制每回合的启动时机 |
 | Realtime 只有建立阶段截止（`REALTIME_LAZY_SETUP_DEADLINE_SECONDS=240`），未见会话总时长与 idle 超时 | `litellm/constants.py:426` | 新设计新增总时长与 idle 上限 |
 | WebSocket 路由：`/v1/realtime`、`/v1/live/sessions`、`/vertex_ai/live`，passthrough 的 `/openai/{path}`、`/deepgram/v1/listen`、`/anthropic/ws` | `litellm/proxy/proxy_server.py:13674-14003`，`litellm/proxy/pass_through_endpoints/llm_passthrough_endpoints.py:3493-4211` | 全部归入会话形态 |
-| 托管文件 **1:N**：一行 `model_mappings: {model_id → provider_file_id}`；网关 id 是 `litellm_proxy:…;unified_id,…;target_model_names,…` 的 urlsafe-base64（无完整性保护）；删除时逐个删 provider 副本，**无 try/except**，中途失败则 DB 行保留、已删副本不可恢复 [待核实] | `litellm/types/utils.py:5141-5155`，`litellm/proxy/openai_files_endpoints/common_utils.py:140-157`；hook 在 `enterprise/litellm_enterprise/proxy/hooks/managed_files.py`（仅记路径） | 新设计：随机不透明 id + 绑定表 + 删除状态机与补偿任务（8.18.7） |
+| 托管文件 **1:N**：一行 `model_mappings: {model_id → provider_file_id}`（`LiteLLM_ManagedFileTable`，`litellm/proxy/schema.prisma:1149-1163`）；网关 id 是 `litellm_proxy:…;unified_id,…;target_model_names,…` 的 urlsafe-base64，解码时只校验前缀，**无完整性保护**。删除副本的容错行为位于 `enterprise/` 钩子内，按 §2.4 未读，不作为设计输入（P0-R R1-a：MIT 侧 `files_endpoints.py:1586,1601-1611` 只委托给钩子）；新设计的删除状态机与补偿任务（8.18.7）不对旧行为做任何假设 | `litellm/types/utils.py:5141-5155`，`litellm/proxy/openai_files_endpoints/common_utils.py:140-157`；hook 在 `enterprise/litellm_enterprise/proxy/hooks/managed_files.py`（仅记路径） | 新设计：随机不透明 id + 绑定表 + 删除状态机与补偿任务（8.18.7） |
 | batch 成本：周期任务 `CheckBatchCost`（默认 3600s + 0–30s 抖动）在终态后读取 output file 逐行按 `*_batches` 价格计价 | `litellm/batches/batch_utils.py:58,119,301`，`litellm/cost_calculator.py:3022`，`litellm/proxy/proxy_server.py:11669-11692`，`litellm/constants.py:1944-1960` | async_pending 结算（8.18.6） |
 | batch 创建时读取 input file 统计请求数与 token 并原子扣 RPM/TPM；`batch_enqueued_token_limit` 为长期额度；`max_batch_file_records` 限行数 | `litellm/proxy/hooks/batch_rate_limiter.py:464,714-761`，`hooks/batch_enqueued_tokens.py`，`openai_files_endpoints/batch_file_validation.py:113-120`，`file_usage_caps.py:14-89` | 上传时计算并保存硬预算上界（8.18.6.4） |
 | 网关自执行 batch（provider 无 batch API 时逐行调用 `/v1/chat/completions` 等） | `litellm/proxy/batches_endpoints/litellm_executed_batches.py:45-63` | 作为 fan-out 异步作业 |
 | 视频在**创建时**按 `output_cost_per_video_per_second × duration_seconds` 计价，status/content/list 不计价 | `litellm/cost_calculator.py:181-190,1892-1929,2977-2990` | 新设计创建时预占、完成时结算 |
-| fine-tuning 未见成本跟踪 [待核实] | `litellm/proxy/fine_tuning_endpoints/endpoints.py` | 新增 `TrainingTokens` 计量 |
+| fine-tuning 无成本跟踪：价格目录无训练价字段，成本计算无 fine-tuning 分支，`trained_tokens` 不参与计费；四个路由均限 premium | `litellm/proxy/fine_tuning_endpoints/endpoints.py:113-114,265-266,419-420,540-541`，`model_prices_and_context_window.json`（无 `training` 字段），`litellm/cost_calculator.py` | 新增 `TrainingTokens` 计量，价格覆盖 `training_cost_per_token`；新系统不沿用 premium 门槛（fine-tuning 为核心，§8.17.2） |
 | guardrail 费用（Bedrock `*Units` × `guardrail_cost_per_unit`，Azure Prompt Shield）加到触发它的请求的 `response_cost`；`guardrail_cost_in_spend=false` 时不计入 spend | `litellm/litellm_core_utils/llm_cost_calc/guardrail_cost.py:27-266`，`litellm/litellm_core_utils/litellm_logging.py:7613-7617` | 附属 operation（8.18.8） |
 | auto_router 的 embedding 以调用方 metadata 调用并计费到调用方 key/team | `litellm/router_strategy/auto_router/auto_router.py:257-270` | 附属 operation |
 | 语义缓存 embedding 经 `router.embedding` 并带调用方 metadata（`semantic-cache-embedding=True`） | `litellm/caching/_embedding_router.py:41-47`，`qdrant_semantic_cache.py:230-245` | 附属 operation |
@@ -3012,7 +3027,7 @@ Provider 端口按端点族拆分（§7.2 同形）：`ImagesProvider`、`AudioP
 | generateContent / streamGenerateContent | `gemini::GenerateContentRequest`（新协议族）；`POST /v1beta/models/{m}:generateContent`、`:streamGenerateContent`（Gemini 原生路径，不提供其他前缀的别名） | `GeminiGenerateProvider` 原生；其他 deployment 经 generateContent↔chat 桥接（一跳） | tokens（§6.4 Gemini 行）+ `server_tool_calls{google_search, google_maps}` | 同 chat；`maxOutputTokens` 必须下发 | 同 chat | model_group | SSE/JSON 数组（按 `alt=sse`）；提交点 = 首个含 `parts` 的 candidate | `google_endpoints/endpoints.py:194-325` |
 | countTokens（Gemini） | `POST /v1beta/models/{m}:countTokens` | `CountTokensProvider` | 不计费 | — | 不建 operation，只计 rpm（同 §8.2 count_tokens） | — | 无 | 同上 |
 | responses input_tokens | `POST /v1/responses/input_tokens` | `CountTokensProvider` 或 Tokenizer | 不计费 | — | 同上 | — | 无 | ep 路由提取 |
-| compact | `responses::CompactRequest`；`POST /v1/responses/compact` | `CompactProvider`（OpenAI/Azure 原生）| tokens | 同 responses | 同 responses；产出的加密 item 记录连续性域（§8.3） | model_group | 无 | ep:1412-1480，`litellm/responses/main.py:2587` |
+| compact | `responses::CompactRequest`；`POST /v1/responses/compact` | `CompactProvider`（按 deployment 声明：OpenAI/Azure 原生默认声明，其他 OpenAI 兼容 Responses 上游显式声明，8.18.4.4）| tokens | 同 responses | 同 responses；产出的加密 item 记录连续性域（§8.3） | model_group | 无 | ep:1412-1480，`litellm/responses/main.py:2587` |
 | interactions（同步/流式） | `interactions::CreateRequest`；`POST /v1beta/interactions`（`background=false`） | `InteractionsProvider` | tokens（Gemini 行） | 同 chat | 同 chat | model_group 或 agent | SSE | `google_endpoints/endpoints.py:396-403` |
 | vector store search | `vector_stores::SearchRequest`；`POST /v1/vector_stores/{id}/search` | `VectorStoresProvider::search` | `SearchQueries` + 查询 embedding tokens（网关托管型向量库，见 8.18.8） | 查询数精确 + embedding 输入上界 | A/E | vector_store | 无 | `cost_calculator.py:2753` |
 | RAG query | `rag::QueryRequest`；`POST /v1/rag/query` | 组合：embedding → vector search →（可选）rerank → 模型 | 各子调用各自单位 | 各子 operation 上界之和，一个准入事务（8.18.8） | 各子 operation 分别结算 | model_group + vector_store | 最终模型调用可流式 | `rag_endpoints/endpoints.py` |
@@ -3039,8 +3054,8 @@ Provider 端口按端点族拆分（§7.2 同形）：`ImagesProvider`、`AudioP
 | vector store files | `/v1/vector_stores/{id}/files[...]`（含 `/content`） | `vector_store_file`（父资源 vector_store） | 跟随父资源 | 导入处理为 provider 异步：状态由 Resource GET 刷新，不计费；网关托管型向量库的 embedding 走 RAG ingest 计费 | 引用的 file 必须在同一 deployment 上有绑定，否则先在该 deployment 上补建 file 绑定（需要内容：仅当 file 仍有 active 绑定可读取时，经网关流式复制） |
 | assistants、threads、messages | `/v1/assistants[...]`、`/v1/threads[...]`、`/v1/threads/{id}/messages` | `assistant`、`thread`、`thread_message` | 单个 deployment；thread 与其 assistant 必须同 deployment | rpm | runs 见 D 表 |
 | containers、container files | `POST/GET /v1/containers`、`GET/DELETE /v1/containers/{id}`、`/v1/containers/{id}/files[...]` | `container`、`container_file` | 单个 deployment | 创建按 `CodeInterpreterSessions` 计价（`code_interpreter_cost_per_session`），以 Call 规则准入与结算（创建成功 A，失败 Z） | 旧所有权：`container_endpoints/ownership.py:229-277` |
-| evals | `POST/GET /v1/evals`、`GET/POST/DELETE /v1/evals/{id}`、`POST /v1/evals/{id}/cancel`（旧路由存在，语义 [待核实]） | `eval` | 单个 deployment | rpm | runs 见 D 表 |
-| skills | `POST/GET /v1/skills`、`GET/DELETE /v1/skills/{id}` | `skill` | 单个 deployment（Anthropic） | rpm | 旧实现未见所有权字段 [待核实]，新系统统一按 8.18.7.4 校验 |
+| evals | `POST/GET /v1/evals`、`GET/POST/DELETE /v1/evals/{id}`、`POST /v1/evals/{id}/cancel`（旧系统均为对 OpenAI Evals API 的透传，模型取自 header `x-litellm-model` > query `model` > body `model`，provider 默认 `openai`；网关不计费、无所有权校验；`litellm/proxy/openai_evals_endpoints/endpoints.py:27-577`） | `eval` | 单个 deployment | rpm | runs 见 D 表；旧系统另有 `GET/DELETE /v1/evals/{id}/runs/{run_id}`（:770、:946，附录 A.2 已列），按 `eval_run` 子资源随父 `eval` 的绑定放置；新系统按 8.18.7.4 增加所有权校验（旧系统缺失，属有意收紧）；状态字面量以 provider 响应为准（旧类型写作 `cancelled`，`litellm/types/llms/openai_evals.py:201,332,403`；OpenAI 为 `canceled`），网关不改写 |
+| skills | `POST/GET /v1/skills`、`GET/DELETE /v1/skills/{id}` | `skill` | 单个 deployment（Anthropic） | rpm | 旧系统：`custom_llm_provider=anthropic`（默认）为纯透传，无所有权；`custom_llm_provider=litellm_proxy` 的 DB 托管 skills 在 `LiteLLM_SkillsTable.created_by` 记录主所有者范围（user > team > org > key），读写按所有者范围校验，无身份调用者拒绝创建（`litellm/llms/litellm_proxy/skills/handler.py:75-90,126-135,178,192`，`litellm/litellm_core_utils/resource_ownership.py:17-93`）。新系统对两类 skill 统一按 8.18.7.4 校验，托管类沿用"不存在与跨租户同一 404"的规则 |
 | 作业类查询 | `GET /v1/batches[/{id}]`、`GET /v1/fine_tuning/jobs[/{id}]`、`GET /v1/videos[/{id}]`、`GET /v1/videos/{id}/content`、`GET /v1/videos/characters/{id}`、`GET /v1beta/interactions/{id}`、`DELETE /v1beta/interactions/{id}` | 对应作业的托管资源 | — | rpm | GET 不结算（旧 interactions 也规定 GET 不计费，`litellm/interactions/background_cost_polling.py:1-40`）；读取到终态时只"唤醒"轮询者，不在请求线程内结算 |
 
 ##### D. AsyncJob 形态
@@ -3050,8 +3065,8 @@ Provider 端口按端点族拆分（§7.2 同形）：`ImagesProvider`、`AudioP
 | batches（provider 执行） | `POST /v1/batches`、`POST /v1/batches/{id}/cancel` | 各行 tokens，按 `*_batches` 价格档 | 上传时保存的 `batch_input_bounds`（8.18.6.4）× 创建时 price_version 的 batch 价格 | 读取 output file（及 error file）逐行求和：completed/cancelled/expired 均 A（provider 对已完成的行计费）；`failed`（校验失败，无输出行）Z | `completion_window` + 24h |
 | batches（网关执行） | 同上，deployment 无 batch 能力时 | 每行一个 part operation（`part_index` = 行号） | 每行一个上界，创建时一个准入事务批量预占 | 每行按 Call 规则独立结算；作业 operation 本身为零费用父记录 | 同上 |
 | fine-tuning | `POST /v1/fine_tuning/jobs`、`.../cancel` | `TrainingTokens`（`trained_tokens`）；需要价格覆盖 `training_cost_per_token`（目录无此字段） | `训练文件 token 上界 × n_epochs`（`n_epochs=auto` 时取 provider 声明的最大 epoch 数） | succeeded A；cancelled 以 provider 报告的 `trained_tokens` A，缺失则 P（按已完成 epoch 比例 × 上界）；failed 未开始训练 Z | 7 天 |
-| video 创建/remix/edits/extensions | `POST /v1/videos`、`/v1/videos/{id}/remix`、`/v1/videos/edits`、`/v1/videos/extensions`、`POST /v1/videos/characters` | `VideoSeconds{resolution}`、`VideoInputSeconds` | 请求的 `seconds` × 分辨率单价；未给 seconds 取模型最大时长 | completed 按实际 `seconds` A；failed 按 provider 契约表（OpenAI 失败不收费则 Z，否则 A）[待核实契约] | 6 小时 |
-| eval runs | `POST /v1/evals/{id}/runs`、`.../runs/{run_id}`（取消） | run 的 `per_model_usage` tokens | 数据源行数 × 被测模型的 `max_completion_tokens` + 输入上界；无法界定时硬预算拒绝 | completed/canceled A（`per_model_usage`）；failed 有 usage 则 A，否则 Z | 24 小时 |
+| video 创建/remix/edits/extensions | `POST /v1/videos`、`/v1/videos/{id}/remix`、`/v1/videos/edits`、`/v1/videos/extensions`、`POST /v1/videos/characters` | `VideoSeconds{resolution}`、`VideoInputSeconds` | 请求的 `seconds` × 分辨率单价；未给 seconds 取模型最大时长 | completed 按实际 `seconds` A；failed 按 deployment 声明的 `failed_job_billing = charged | free` 结算（**[设计方决定]**）：`charged` → A（对等旧系统"创建时一次性计价、不看状态"，`litellm/cost_calculator.py:1885-1933`），`free` → Z；视频类 deployment 必须显式声明，**默认 `charged`**（保守，不低估支出）。provider 计费条款不由代码可证，由运维按公开文档配置为 `free`，网关不内置 provider 契约表 | 6 小时 |
+| eval runs | `POST /v1/evals/{id}/runs`、`.../runs/{run_id}`（取消） | run 的 `per_model_usage` tokens | 数据源行数 × 被测模型的 `max_completion_tokens` + 输入上界；无法界定时硬预算拒绝 | completed/canceled A（`per_model_usage`；终态字面量为 provider 原样，`canceled`/`cancelled` 均识别，网关不改写）；failed 有 usage 则 A，否则 Z | 24 小时 |
 | assistants runs（非流式） | `POST /v1/threads/{id}/runs`、`POST /v1/threads/runs` | run `usage` tokens | thread 上下文容量上界 + `max_completion_tokens`（必须下发；未设置时硬预算拒绝） | `completed/failed/cancelled/expired/incomplete` 读 `run.usage` A；`requires_action` 视为阶段性终态：先按当时 usage 结算本 operation，`submit_tool_outputs` 开启新 operation（`part_index`+1） | 1 小时 |
 | assistants runs（`stream=true`） | 同上 | 同上 | 同上 | 按 Call 形态流式处理：`thread.run.completed` 的 usage A，中断 P | — |
 | interactions `background=true` | `POST /v1beta/interactions`、`POST /v1beta/interactions/{id}/cancel` | tokens | 同 chat；agent 型 interaction（如 deep research）用 deployment 声明的最大费用上界 | 终态（含 `requires_action`，沿用旧规则）读 usage A | 24 小时 |
@@ -3083,7 +3098,7 @@ Session 形态。连接建立前完成认证（沿用 ep:2715-2745 的"先认证
 
 ##### 8.18.4.4 compact
 
-见 8.18.3 A 表。只路由到声明 `CompactProvider` 的 deployment（OpenAI/Azure Responses）；其他 deployment 不支持时 400，不做网关侧摘要替代（旧系统对非原生 provider 的行为 [待核实]，若旧系统有替代实现，按对等要求补充设计）。
+见 8.18.3 A 表。`CompactProvider` 是**按 deployment 声明**的能力：OpenAI/Azure Responses 默认声明；其他 OpenAI 兼容 Responses 上游由 deployment 显式声明开启——旧系统对继承 `OpenAIResponsesAPIConfig` 的 15 个 provider 原样转发 `{api_base}/compact`（`litellm/llms/openai/responses/transformation.py:1354-1356`；azure_ai Foundry agent 与 BigModel 明确拒绝）。未声明的 deployment 返回 400，不做网关侧摘要替代——旧系统同样没有替代实现，无 Responses 配置的 provider 直接报 `COMPACT responses is not supported for {provider}`（`litellm/responses/main.py:2721`），无需补充对等设计。`/v1/messages` 的 `compact_20260112` polyfill 属于 Messages 管道，不在本节范围。
 
 ##### 8.18.4.5 状态补充
 
@@ -3256,11 +3271,12 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
   - `cost_per_request` 默认 0（对等旧默认值），上游自报用量优先。
   - 硬预算作用域下要求费用可界定：有 `cost_per_request` 且无解析器时上界即该值；有解析器时必须配置 `max_cost_per_request`。
   - **`auth` [设计方决定]**：旧系统默认 `auth=false`（8.18.0）。新系统默认要求认证；`auth=none` 只允许 platform_admin 创建的全局端点，且不得注入凭证，其请求计入 `platform-system` team、只计 rpm（按来源 IP 限流）。组织级端点必须认证。
+  - **匹配优先级**（对等旧 `SafeRouteAdder` 与 `route_priority`，P0-R R1-c 已核实：`P/pass_through_endpoints/pass_through_endpoints.py:3271-3346,3370,3452,3457`，`P/route_priority.py:24-91`）：① 内置路由对同一 path 与任一重叠 method 已存在时，配置项不生效（启动与热更新时返回配置告警，不静默）；② 配置项 path 落在内置通配前缀（如 `/openai/{endpoint:path}`）之内时，配置项优先于该通配（旧 `LITELLM_BUILTIN_PASS_THROUGH_ROUTES_FIRST` 对应的引导配置项保留，默认 false）；③ `methods` 缺省 GET、POST、PUT、DELETE、PATCH；`include_subpath` 时同时匹配 `{path}` 与 `{path}/**`；热更新移除已不在注册表中的配置路由。
 - **资源作用域**：`(passthrough, endpoint_id)` 与可解析时的 `model_group`。
 
 ### 8.19 callback 集成
 
-> 旧系统路径均相对 `litellm/`（`P/` = `litellm/proxy/`，`E/` = `enterprise/`）。`enterprise/` 下的能力只按行为规范重写，不复制代码（§2.4）。标为 `未核实` 的是源码盘点中未能逐行确认的事实，进入实现计划第一阶段核实。
+> 旧系统路径均相对 `litellm/`（`P/` = `litellm/proxy/`，`E/` = `enterprise/`）。`enterprise/` 下的能力只按行为规范重写，不复制代码（§2.4）。原需确认的端点、凭证与模式已于 P0-R（R1-b）对照参考源 `a713ed6bab` 与第三方 SDK 公开源码核实；参考源无法回答的项标 **[设计方决定]**。
 
 #### 8.19.1 术语与边界 **[设计方决定]**
 
@@ -3290,7 +3306,7 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 |---|---|---|---|---|---|---|---|
 | otel（别名 opentelemetry） | `integrations/opentelemetry.py`；V2 `integrations/otel/` | span（`Received Proxy Server Request` → `litellm_request` → `raw_gen_ai_request`、guardrail、service span），`gen_ai.*` 属性；可选 OTel metrics/events | OTLP http/protobuf、http/json、gRPC；console | BatchSpanProcessor（SDK 默认） | endpoint、headers、protocol、service_name | 基类否 | core |
 | arize | `integrations/arize/` | OpenInference 属性 span | OTLP gRPC `ARIZE_ENDPOINT` 或 HTTP `https://otlp.arize.com/v1`，头 `space_id`、`api_key` | OTel batch | ARIZE_API_KEY、ARIZE_SPACE_ID/KEY、项目名 | 是（api_key、space、采样率、protocol） | core |
-| arize_phoenix | `integrations/arize/arize_phoenix.py` | 同上 | OTLP `PHOENIX_COLLECTOR_(HTTP_)ENDPOINT`（默认 `https://app.phoenix.arize.com/s/workspace/v1`） | OTel batch | PHOENIX_API_KEY（本地可选）、项目名 | 未核实 | core |
+| arize_phoenix | `integrations/arize/arize_phoenix.py` | 同上 | OTLP `PHOENIX_COLLECTOR_HTTP_ENDPOINT`（优先）或 `PHOENIX_COLLECTOR_ENDPOINT`；默认 `http://localhost:6006/v1/traces`（HTTP）；`grpc://` 或 `:4317` 判 gRPC；云端 `app.phoenix.arize.com` 必须带 key（`arize_phoenix.py:394-440`） | OTel batch | PHOENIX_API_KEY（`Authorization: Bearer`；本地可选；云端必填）、`PHOENIX_PROJECT_NAME` | 否（凭证）；项目由 key/team 配置 `phoenix_project_name(_override)` 选择，只读认证后的 key/team 配置，不读请求 metadata（`arize_phoenix.py:231-253`）；新系统以 `x-project-name` 头路由 | core |
 | langfuse | `integrations/langfuse/`（本 fork 已改为 OTLP 编码） | trace + generation + span；`mask_input/mask_output` 只对 Langfuse 生效 | OTLP HTTP `{host}/api/public/otel/v1/traces`，头 `x-langfuse-ingestion-version`，5xx/408/429 退避 | BatchSpanProcessor，`LANGFUSE_FLUSH_AT/INTERVAL` | public_key、secret_key、host、environment、release、sample_rate | 是（public/secret/host/environment/span_scope/prompt_version） | core |
 | langfuse_otel | `integrations/langfuse/langfuse_otel.py` | span | OTLP HTTP `{LANGFUSE_OTEL_HOST}/api/public/otel` | OTel batch | 同 langfuse | 是 | core |
 | langsmith | `integrations/langsmith.py` | 由 SLP 构造的 run | POST `{base}/api/v1/runs/batch`（默认 `https://api.smith.langchain.com`） | CBL，`LANGSMITH_BATCH_SIZE`，采样率 | api_key、project、base_url、tenant_id | 是 | core |
@@ -3299,24 +3315,24 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 | weave_otel | `integrations/weave/weave_otel.py` | span + weave 属性 | OTLP HTTP `https://trace.wandb.ai` | OTel batch | WANDB_API_KEY、WANDB_PROJECT_ID、WANDB_HOST | 是 | core |
 | levo | `integrations/levo/levo.py` | span（API 安全） | OTLP HTTP `LEVOAI_COLLECTOR_URL` | OTel batch | LEVOAI_API_KEY、ORG_ID、WORKSPACE_ID | 否 | core |
 | signoz | `litellm_logging.py:5836`；V2 preset | span | OTLP HTTP `{endpoint}/v1/traces`，头 `signoz-ingestion-key` | OTel batch | endpoint、ingestion_key | 是（V2；主机须在 allowlist） | core |
-| agentops | `integrations/agentops/agentops.py` | span | 先 POST `https://api.agentops.ai/v3/auth/token` 取 JWT，再 OTLP `https://otlp.agentops.cloud/v1/traces` | OTel batch | AGENTOPS_API_KEY、environment、service_name | 未核实 | core |
+| agentops | `integrations/agentops/agentops.py`；V2 `integrations/otel/presets/agentops.py` | span | 先 POST `https://api.agentops.ai/v3/auth/token`（body `{"api_key"}`，10s）取 JWT，再 OTLP HTTP `/v1/traces`，头 `Authorization: Bearer <jwt>`；旧 V1 默认 `https://otlp.agentops.cloud/v1/traces`（`agentops.py:20`），旧 V2 为 `https://otlp.agentops.ai/v1/traces`（`presets/agentops.py:29`），两者不一致 **[设计方决定]**：端点作为可配置项，预设默认取 V1 值，P5 联调时以厂商文档为准；JWT 首次导出时懒取并在 401 时重取（旧实现永不刷新、取失败静默无认证，新系统不保留） | OTel batch | AGENTOPS_API_KEY、environment、service_name | 否 | core |
 | newrelic | `integrations/newrelic/`（agent 事件 + team 指标）；V2 preset | 全局：NR agent 自定义事件；team：Metric API 聚合与预算 gauge | NR agent 协议 / Metric API `/metric/v1` / OTLP（V2） | team 指标 CBL，4xx 丢弃、5xx 重排 | license key、region、app name | 是（受信 callback vars） | core |
-| datadog_llm_observability | `integrations/datadog/datadog_llm_obs.py` | LLM Obs span | POST `https://api.{site}/api/intake/llm-obs/v1/trace/spans` 或 agent `:8126` | CBL | DD_API_KEY、DD_SITE | 未核实 | core |
-| braintrust | `integrations/braintrust_logging.py` | span 行 | POST `{base}/project_logs/{id}/insert` | 无（逐条） | api_key、project | 未核实 | core |
+| datadog_llm_observability | `integrations/datadog/datadog_llm_obs.py` | LLM Obs span | POST `https://api.{DD_SITE}/api/intake/llm-obs/v1/trace/spans`（头 `DD-API-KEY`），或 agent 模式 `http://{LITELLM_DD_AGENT_HOST}:{LITELLM_DD_LLM_OBS_PORT，默认 8126}/api/intake/llm-obs/v1/trace/spans`（无需 key）；仅 HTTP 202 视为成功（`datadog_llm_obs.py:467-614`） | CBL | DD_API_KEY、DD_SITE（agent 模式不需要）、DD_SERVICE（ml_app，默认 `litellm-server`） | 否（`dd_api_key/dd_site` 动态覆盖仅 `datadog` 日志 sink 支持） | core |
+| braintrust | `integrations/braintrust_logging.py` | span 行（**仅成功事件**；旧实现 `log_failure_event` 只调 `super()`，不上报失败，`braintrust_logging.py:389-390`，新系统对等只发成功事件） | POST `{base}/project_logs/{project_id}/insert`，body `{"events":[...]}`；默认 base `https://api.braintrustdata.com/v1`；project 名经 `POST {base}/project` 取 id | 无（逐条） | BRAINTRUST_API_KEY（`Authorization: Bearer`）、BRAINTRUST_API_BASE、project | 否（凭证）；project 旧版取自请求 metadata（`project_id`/`project_name`），新系统只取 key/team 认证配置，不读请求 metadata（防数据外泄）**[设计方决定]** | core |
 | opik | `integrations/opik/opik.py` | trace/span JSON | POST `{base}/v1/private/traces/batch`、`/spans/batch` | CBL | api_key、workspace、project | 否 | core |
-| mlflow | `integrations/mlflow.py` | span（MLflow SDK） | MLflow tracking server（REST，SDK 封装） | SDK | tracking URI、token（未核实） | 否 | core |
+| mlflow | `integrations/mlflow.py` | span（旧：MLflow SDK `MlflowClient` 的 trace/span API，LiteLLM 侧不读任何 URL/凭证环境变量，`mlflow.py:16-18,248-291`） | **[设计方决定]** 以 OTLP preset 实现：`POST {MLflow tracking server}/v1/traces`（OTLP/HTTP，无 gRPC），头 `x-mlflow-experiment-id`（MLflow 公开文档 `genai/tracing/opentelemetry/ingest`）；不复现 SDK 私有 REST | OTel batch | tracking server base URL、experiment id、认证（Basic：`MLFLOW_TRACKING_USERNAME/PASSWORD`；或自定义静态头）；旧实现无 token 读取 | 否 | core，映射为 otel preset |
 | galileo | `integrations/galileo.py` | trace | POST `{base}/v2/projects/{id}/traces`（先 `/login`） | batch_size=1 | api_key 或 username/password、project、log_stream | 否 | core |
 | literalai | `integrations/literal_ai.py` | step（GraphQL） | POST `{base}/api/graphql` | CBL | LITERAL_API_KEY | 否 | core |
 | deepeval | `integrations/deepeval/` | trace/span | POST Confident AI `/v1/tracing` | 逐条 | CONFIDENT_API_KEY | 否 | core |
 | argilla | `integrations/argilla.py` | 由 SLP 转换的数据集记录 | PUT `{base}/api/v1/datasets/{ds}/records/bulk` | CBL，采样率 | api_key、base_url、dataset | 否 | core |
 | posthog | `integrations/posthog.py` | `$ai_generation` 事件 | POST `{base}/batch/`（默认 `https://us.i.posthog.com`） | CBL | api_key、api_url | 是 | core |
-| traceloop（非 Literal） | `integrations/traceloop.py` | span（Traceloop SDK） | OTLP（SDK） | SDK | TRACELOOP_*（未核实） | 否 | core，映射为 otel preset |
-| helicone（非 Literal） | `integrations/helicone.py` | provider 请求/响应 | POST `{base}/oai/v1/log`、`/anthropic/v1/log`、`/custom/v1/log` | 同步逐条 | HELICONE_API_KEY | 否 | core |
-| lunary（非 Literal） | `integrations/lunary.py` | start/end/error 事件 | lunary SDK（HTTP，端点未核实） | SDK | LUNARY 公钥（未核实） | 否 | core |
-| athina（非 Literal） | `integrations/athina.py` | 请求 + 响应 | POST `https://log.athina.ai/api/v1/log/inference` | 同步逐条 | ATHINA_API_KEY | 否 | core |
+| traceloop（非 Literal，旧实现已标 DEPRECATED） | `integrations/traceloop.py` | span（Traceloop SDK，`disable_batch=True` **逐 span 同步导出**，`traceloop.py:25-28`） | OTLP HTTP `{TRACELOOP_BASE_URL，默认 https://api.traceloop.com}/v1/traces`；`grpc(s)://` 为 gRPC | 旧：逐 span；新：OTel batch | TRACELOOP_API_KEY（`Authorization: Bearer`）、TRACELOOP_BASE_URL、TRACELOOP_HEADERS（均为 SDK 变量，LiteLLM 侧不读） | 否 | core，映射为 otel preset（endpoint + 头） |
+| helicone（非 Literal） | `integrations/helicone.py` | provider 请求/响应 | POST `{HELICONE_API_BASE，默认 https://api.hconeai.com}/oai/v1/log`；模型含 claude（非 vertex）用 `/anthropic/v1/log`，vertex 或 gemini 用 `/custom/v1/log`（`helicone.py:39,160-168`） | 同步逐条 | HELICONE_API_KEY、HELICONE_API_BASE | 否 | core |
+| lunary（非 Literal） | `integrations/lunary.py` | start/end/error 事件（经 `lunary.track_event`） | POST `{LUNARY_API_URL，默认 https://api.lunary.ai}/v1/runs/ingest`，头 `Authorization: Bearer <key>`，body `{"events":[...]}`（lunary-py SDK `consumer.py`、`config.py`） | 旧：SDK 后台线程约 0.5s 一批、失败回队；新：CBL | `LUNARY_PRIVATE_KEY` 优先，其次 `LUNARY_PUBLIC_KEY`，再 `LUNARY_APP_ID`（SDK 读取，LiteLLM 侧不读）、LUNARY_API_URL | 否 | core |
+| athina（非 Literal） | `integrations/athina.py` | 请求 + 响应 | POST 基址 `ATHINA_BASE_URL`（默认 `https://log.athina.ai`）+ `/api/v1/log/inference`（`athina.py:16`） | 同步逐条 | ATHINA_API_KEY、ATHINA_BASE_URL | 否 | core |
 | promptlayer（非 Literal，文档中误写为 prompt_layer） | `integrations/prompt_layer.py` | 请求/响应 | POST `https://api.promptlayer.com/rest/track-request`、`/track-metadata` | 逐条 | PROMPTLAYER_API_KEY | 否 | core |
 | wandb（非 Literal，文档中误写为 weights_biases） | `integrations/weights_biases.py` | trace_tree | wandb SDK | SDK | WANDB_API_KEY | 否 | core，实现为 weave_otel preset 的兼容模式 |
-| greenscale（非 Literal） | `integrations/greenscale.py` | token 计数 + 元数据 | POST `GREENSCALE_ENDPOINT` | 逐条 | api_key、endpoint | 否 | core |
+| greenscale（非 Literal） | `integrations/greenscale.py` | token 计数 + 元数据 | POST `GREENSCALE_ENDPOINT` | 逐条 | GREENSCALE_API_KEY、GREENSCALE_ENDPOINT（无默认，必填） | 否 | core |
 
 **B. 日志 / 存储 sink 族**（`infra-integrations-sinks`）
 
@@ -3335,10 +3351,10 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 | zerobus | `integrations/zerobus/` | Unity Catalog 表行 | OAuth `{ws}/oidc/v1/token` 后 ingest 至 `*.zerobus.*.cloud.databricks.com` | CBL | workspace、server endpoint、table、client id/secret | 否 | core |
 | generic_api（别名 custom_callback_api） | `integrations/generic_api/generic_api_callback.py` | SLP；`log_format` json_array / ndjson / single；按 `event_types` 过滤 | HTTP POST 到配置 endpoint | CBL | endpoint、headers（`{{environment_variables.X}}` 模板） | 否 | **core [设计方决定]**：旧 registry 依赖 enterprise 包（`custom_logger_registry.py:130-155`），但它是用户 Python `CustomLogger` 的唯一替代，零 Python 要求其必须可用 |
 | generic_api 预设：sample_callback、rubrik、sumologic、qualifire_eval、ramp | JSON 预设 | 同 generic_api | 预设 endpoint/header 模板 | CBL | 预设所需变量 | 否 | core（作为 generic_api 的内置模板） |
-| dynamodb（非 Literal） | `integrations/dynamodb.py` | 每调用一行 | DynamoDB `PutItem`（SigV4 HTTP） | 逐条 | table、region、AWS 凭证 | 否 | core |
-| supabase（非 Literal） | `integrations/supabase.py` | 请求行，upsert `request_logs`（冲突键 litellm_call_id） | PostgREST HTTP | 逐条 | SUPABASE_URL、SUPABASE_KEY | 否 | core |
+| dynamodb（非 Literal） | `integrations/dynamodb.py` | 每调用一行 | DynamoDB `PutItem`（SigV4 HTTP） | 逐条 | table（旧为 `litellm.dynamodb_table_name`）、`AWS_REGION_NAME`、AWS 凭证（旧仅 acompletion/aembedding 触发，`utils.py:1303-1306`，属旧限制，新 outbox 不区分） | 否 | core |
+| supabase（非 Literal） | `integrations/supabase.py` | 请求行，upsert `request_logs`（冲突键 litellm_call_id） | PostgREST：POST `{SUPABASE_URL}/rest/v1/request_logs?on_conflict=litellm_call_id`（upsert，头 `apikey`、`Authorization: Bearer`，`Prefer: resolution=merge-duplicates`，头与参数以 PostgREST 文档为准） | 逐条 | SUPABASE_URL、SUPABASE_KEY | 否 | core |
 | pointfive | `integrations/pointfive/` | SLP gzip NDJSON（可脱敏） | POST `{api}/upload-url` 预签名后 PUT | batch 1000 / 300s / 8 MiB | api_key、api_url | 否 | core |
-| sentry（非 Literal） | `litellm_logging.py:5266` | 异常与 breadcrumb | Sentry envelope API | SDK | DSN、采样率 | 否 | 移入 `infra-telemetry`（平台级错误上报），不作为租户集成 |
+| sentry（非 Literal） | `litellm_logging.py:5266` | 异常与 breadcrumb | Sentry envelope API | SDK | DSN、采样率 | 否 | 移入 `infra-telemetry`（平台级错误上报），不作为租户集成；由引导配置的 DSN 启用，**禁止运行时安装包**（旧实现缺包时 `pip install sentry_sdk`，`litellm_logging.py:5261-5262`，不沿用） |
 | slack（非 Literal，SDK 级 slack_bolt） | `litellm_logging.py:5314-5326` | 每请求消息 | Slack Web API | 逐条 | bot token、channel | 否 | 映射为 §8.22 Slack 渠道 + 事件路由；不保留"每请求发 Slack"的形态（以 generic_api 指向 Slack webhook 等价实现） |
 
 **C. 指标族**
@@ -3736,7 +3752,7 @@ pub struct GuardrailBlocked {
 |---|---|---|---|---|---|---|
 | aporia | `aporia_ai/` | POST `{base}/validate` | dur, post | messages、响应 → B | — | api_key、api_base（旧 env 名拼写为 `APORIO_*`） |
 | bedrock | `bedrock_guardrails.py` | Bedrock Runtime `ApplyGuardrail` `POST /guardrail/{id}/version/{v}/apply`（SigV4）；checks 模式 `/guardrail-checks/invoke` | pre, post, dur, preM, durM; +S; AG | 文本、响应、图片 → B / M（ANONYMIZED） | 8 种 Bedrock 单元（§8.20.5），大内容分块 | guardrailIdentifier、guardrailVersion、AWS 凭证、region |
-| dynamoai | `dynamoai/` | `{base}/v1/moderation/analyze/`（默认 api.dynamo.ai） | pre, post, dur; +S | 文本 → B | — | api_key（env 名未核实）、api_base |
+| dynamoai | `dynamoai/` | `{base}/v1/moderation/analyze/`（默认 `https://api.dynamo.ai`，头 `Authorization: Bearer`） | pre, post, dur（无 +S：旧 `async_post_call_streaming_iterator_hook` 只原样转发流、不检查，`dynamoai.py:447-461,472-476`） | 文本 → B | — | api_key（旧 env `DYNAMOAI_API_KEY`，新系统存 `credentials`）、api_base（`DYNAMOAI_API_BASE`）、policy_ids（`DYNAMOAI_POLICY_IDS`，逗号分隔）、model_id（`DYNAMOAI_MODEL_ID`，仅追踪） |
 | guardrails_ai | `guardrails_ai/` | 自托管 Guardrails AI `{base}/guards/{guard}/validate` | post, pre, log | 最后消息 / 响应 → B | — | api_base、guard_name |
 | lakera | `lakera_ai.py` | `POST {base}/v1/prompt_injection` | pre, dur | messages（含 tool 内容）→ 按类别阈值 B | — | LAKERA_API_KEY、category_thresholds |
 | lakera_v2 | `lakera_ai_v2.py` | `POST {base}/v2/guard` | pre, dur, post | 文本 → B / M，on_flagged=monitor 时 F | — | api_key、project_id |
@@ -3757,7 +3773,7 @@ pub struct GuardrailBlocked {
 | model_armor | `model_armor/` | `modelarmor.{loc}.rep.googleapis.com/v1/projects/{p}/locations/{l}/templates/{t}:sanitizeUserPrompt` / `:sanitizeModelResponse` | pre, dur, post, preM, durM, log; +S; AG | 文本、文件 → B 或以 sanitizedText 替换 | — | template_id、project_id、location（默认 us-central1）、GCP 凭证；实现 fail_on_error |
 | openai_moderation | `openai/moderations.py` | `POST {base}/moderations`，模型 `omni-moderation-latest` | pre, dur, post; AG | 文本 → flagged 则 B | 走模型调用计费（moderation 模型价格，若目录有） | OPENAI_API_KEY 或引用某 deployment |
 | noma | `noma/noma.py` | `/ai-dr/v2/prompt/scan`（默认 api.noma.security） | pre, dur, post, preM; +S | 文本 → B / 匿名化 / monitor | — | api_key、application_id、monitor_mode、block_failures、anonymize_input |
-| noma_v2 | `noma/noma_v2.py` | `{base}/litellm/guardrail` | durM（其余未核实）; AG | 文本、MCP → B / M / monitor | — | api_key、gateway_name、monitor_mode |
+| noma_v2 | `noma/noma_v2.py` | `{base}/litellm/guardrail`（默认 `https://api.noma.security`，头 `Authorization: Bearer`；自托管 base 可无 key） | pre, dur, post, preM, durM; +S; AG（无 postM、log、rt；`noma_v2.py:140-146`） | 文本、MCP → B / M / monitor（`monitor_mode` 只记录不阻断；`block_failures` 默认 true，扫描失败即阻断） | — | api_key、application_id、gateway_name、monitor_mode、block_failures；流式：buffer_until_moderated、end_of_stream_only、sampling_rate、buffer_release_on_scan |
 | tool_permission | `tool_permission.py` | 本地 | pre, post; +S | tool 定义、tool_calls → B 或 rewrite | — | rules `[{id, tool_name?, tool_type?, decision, allowed_param_patterns?}]`，首个匹配生效，`default_action`（默认 deny）、`on_disallowed_action`（block / rewrite） |
 | zscaler_ai_guard | `zscaler_ai_guard/` | `https://api.us1.zseclipse.net/v1/detection/execute-policy` | pre, post; AG | 文本 → `action==BLOCK` 则 B | — | api_key、policy_id |
 | javelin | `javelin/` | `{base}/{ver}/guardrail/{name}/apply` | pre | 最后用户消息 → B | — | api_key、api_base |
@@ -3794,7 +3810,7 @@ pub struct GuardrailBlocked {
 | reco | `reco/` | generic API 子类 | pre | 同 generic → B | — | api_base、tenant_id（头 `X-Reco-Tenant-Id`） |
 | agent_365 | `agent_365/` | `{prod}/agents/tool-evaluation/evaluate`，Entra OBO token | preM | 待执行的 MCP 工具调用 → B | — | tenant_id、client_id、client_secret |
 | llm_shield_proxy | `llm_shield_proxy/` | `/v1/guard/redact`、`/v1/guard/rehydrate(/stream)` | pre, post; +S; AG；deployment 级 hook | 文本、tools → R（请求脱敏，响应还原） | — | api_base、api_key |
-| conduct | `conduct/` | PyPI SDK `conduct-litellm-guard`（底层端点未核实） | 未核实; AG | 请求消息 → block/approval 判定 B，warning 判定 F | — | **需先确认底层 HTTP API**；无公开 HTTP 协议时只能以 webhook 适配，附录 A 记"待核实" |
+| conduct | `conduct/` | Conduct Guard 网关（默认 `https://gateway.conductai.ai`）：HTTP POST `{base}/mcp`，JSON-RPC 2.0 `tools/call`（无 `initialize` 握手，响应为普通 JSON），工具 `guard_check_prompt`（提示）与 `guard_check`（MCP 动作），头 `Authorization: Bearer <agent_token>`、`X-Workspace-Id`、`X-Conduct-Session-Id`；响应取 `result.content[].text` 纯文本信封（`BLOCKED`/`PENDING approval`/`WARNING`/`advisory`/`ok`，`[rule:…]` 取 rule_id）。协议取自第三方 SDK `conduct-litellm-guard` 0.2.x 公开源码，以**原生驱动**实现（`generic_guardrail_api` 无法复现 JSON-RPC 信封与纯文本判定）；钉 SDK 0.2.x，**P8 契约测试**以抓包复核 wire 工具名与信封语法 | pre, preM; AG（响应方向直接放行，不检查，`conduct.py:52-53`） | 请求消息 → block/approval 判定 B，warning/advisory 判定 F；`unreachable_fallback` 默认 fail_closed | — | api_base、agent_token（`cond_agt_*`）、workspace_id、tool_name（默认 `llm_call`）、unreachable_fallback、timeout（默认 8s） |
 | airia | `airia/` | `{base}/v1/guardrails/litellm` | pre, post; AG | 文本 → B / M | — | api_key、api_base |
 | wingback | `wingback/` | generic API 子类（`https://api.wingback.ai/connectors`） | 继承 generic; AG | 同 generic | — | integration_api_key、app_id |
 | decision_model | `decision_model/` | decisions API 模型（经 Router `adecisions`） | pre, dur, post; AG | 请求、响应、tool calls → 按 check 阈值 B 或记录；流式抽样 | 模型调用作为附属 operation 计费（§8.18.8） | decision_model、checks（name/threshold/action）、max_concurrent_decision_calls |
@@ -3887,7 +3903,8 @@ pub struct GuardrailBlocked {
 
 **SAML 2.0**（需 `saml_sso` 授权）：
 
-- **库选择**：`samael` crate，启用其 `xmlsec` feature 做 XML-DSig 验签。该 feature 依赖 C 库 **libxml2、xmlsec1、OpenSSL**，构建镜像需要安装这些开发包。运行镜像改为静态链接，或使用带这几个库的 distroless-cc 基础镜像。这是 V1 唯一引入的 XML C 依赖，不违反"零 Python"，但要纳入 CVE 监控（重点是 libxml2）。纯 Rust 的 XML-DSig 实现不够成熟，自研排他规范化（exc-c14n）的风险高于引入这些 C 依赖。实现计划第一阶段要评估 `samael` 的维护状态，若不满足要求，备选方案是同样基于 xmlsec1 的薄 FFI 封装，单独评审。
+- **库选择**：`samael` crate，启用其 `xmlsec` feature 做 XML-DSig 验签。该 feature 依赖 C 库 **libxml2、xmlsec1、OpenSSL**，构建镜像需要安装这些开发包。运行镜像改为静态链接，或使用带这几个库的 distroless-cc 基础镜像。这是 V1 唯一引入的 XML C 依赖，不违反"零 Python"，但要纳入 CVE 监控（重点是 libxml2）。纯 Rust 的 XML-DSig 实现不够成熟，自研排他规范化（exc-c14n）的风险高于引入这些 C 依赖。P0-R 已完成评估（`docs/adrs/adr_009_saml_library_choice.md`，**[设计方决定]**）：`samael` 钉为 `=0.0.22`（`default-features = false, features = ["xmlsec"]`）并 `cargo vendor`，xmlsec1 与 libxml2 版本在构建镜像中钉死；`infra-identity` 暴露网关自有的 `SamlVerifier` 包装，`samael` 的类型与默认值不进入 `app`/`domain`，与本设计不同的默认值全部显式设置（算法白名单、`max_clock_skew = 60s`、`max_issue_delay`）。xmlsec1 薄 FFI 封装保留为备选（不并行实现），触发条件见 ADR 009（`samael` 出现签名包装或验签绕过且 30 天未修、12 个月无维护而 C 库公告未关闭、或 P6 攻击套件仅靠包装层改动无法通过）；P6 开始时重跑该评估。
+- **ADR 009 的 10 项防线**（P6 必须实现并以真实样本先写失败测试，与库选择无关）：① XML 库之前的预解析守卫（256 KiB、拒绝 `<!DOCTYPE`/`<!ENTITY`、限深度与属性数）；② 签名包装（XSW）攻击测试，至少 8 种经典变体加重复 ID、多 Assertion、签名覆盖元素与消费元素不一致；③ 默认拒绝的算法表（只允许 RSA/ECDSA-SHA256/384/512、SHA-256/384/512 摘要、exc-c14n；拒绝 SHA-1、MD5、HMAC、DSA、< 2048 位 RSA、`rsa-1_5`）；④ 只用预配置证书，忽略 `KeyInfo`；⑤ 时钟界限（60s 偏差，Conditions 与 SubjectConfirmationData 两端都校验）；⑥ Audience、Recipient、Destination、InResponseTo（`saml_req:{id}` GETDEL）；⑦ 重放缓存 `saml_replay:{assertion_id}` SET NX 至 NotOnOrAfter+偏差，Redis 不可用时 fail closed；⑧ Assertion 结构（默认 `WantAssertionsSigned`、未配置解密时拒绝加密 Assertion、拒绝非 success `StatusCode`）；⑨ 身份字段只读规范化文本节点；⑩ 库版本门（钉死的 xmlsec1/libxml2 跑全套件，`cargo audit` 与镜像扫描覆盖 C 库）。下列加固条目是这 10 项的设计侧摘要。
 - **加固**：
   - SAMLResponse 解码后不超过 256 KiB；禁用 DTD 与外部实体（XXE），限制节点深度。
   - 签名算法白名单为 RSA-SHA256 及以上与 ECDSA-SHA256 及以上；默认拒绝 SHA-1，也拒绝 HMAC。
@@ -4145,7 +4162,7 @@ PG 不可用时无法写 outbox。实例内 `AlertSidecar` 维护有界队列（
 | `guardrails` | GET/POST/PATCH/PUT/DELETE | 实例 CRUD；组织管理员创建的实例进入 `pending_review` 时需平台审批（对应旧 submissions） | `guardrails:read/write` | `/guardrails`、`/guardrails/{id}`、`/guardrails/list`、`/v2/guardrails/list`、`/guardrails/{id}/info` |
 | `guardrails/{id}/approve`、`reject` | POST | 审批 | `platform_admin` 或 `guardrails:review` | `/guardrails/submissions/{id}/approve\|reject`、`/guardrails/register`、`/guardrails/submissions` |
 | `guardrails/test` | POST | 对实例草稿或 CEL 程序执行一次（不计费），返回 verdict、耗时、编译期 cost 估算 | `guardrails:write` | `/guardrails/test_custom_code` |
-| `guardrail-drivers` | GET | 驱动清单、模式、配置 schema、厂商参数 | 已登录 | `/guardrails/ui/add_guardrail_settings`、`/guardrails/ui/provider_specific_params` |
+| `guardrail-drivers` | GET | 驱动清单、模式、配置 schema、厂商参数；另含 `decision_model_providers`（适配器能力矩阵中声明支持 decisions 的 provider 集合，供 decision_model guardrail 表单选项；对等旧 `GET /guardrails/ui/settings`，`P/guardrails/guardrail_endpoints.py:1552`） | 已登录 | `/guardrails/ui/add_guardrail_settings`、`/guardrails/ui/provider_specific_params` |
 | `content-filter-lists` | GET/POST/DELETE；`/validate` POST | 上传与校验 blocked words、类别文件；内置类别与模板只读查询 | `guardrails:write` | `/guardrails/validate_blocked_words_file`、`/guardrails/ui/category_yaml/{name}`、`/guardrails/ui/major_airlines` |
 | `guardrail-usage` | GET（overview、`/{id}`、logs） | 来自 `guardrail_rollups` 与 `guardrail_results` | `guardrails:read` | `/guardrails/usage/overview\|detail/{id}\|logs`、`/policies/usage/overview` |
 | `policies` | GET/POST/PUT/DELETE；`/{id}/status`、`/{name}/versions`、`/compare`、`/{id}/resolved-guardrails` | 策略与版本 | `policies:read/write` | `/policies*`（附录 A.2 全部条目） |
@@ -4175,7 +4192,7 @@ PG 不可用时无法写 outbox。实例内 `AlertSidecar` 维护有界队列（
 
 | 能力 | Rust 归属 | 运行单元 |
 |---|---|---|
-| prompt 管理、策略引擎、skills（网关侧）、memory、workflows、search tools、RAG、compression、response polling、telemetry、lens 代理、agent traces 代理、ROI calculator、Claude Code marketplace、公共目录、fallback 管理、beta header 目录、subscription accounts、UI 插件代理、compliance、onboarding、moyai | `app::platform::*`（领域规则在 `domain::platform::*`，端口在 `ports::platform`，实现在 `infra-*`） | 网关进程 |
+| prompt 管理、策略引擎、skills（网关侧）、memory、workflows、search tools、RAG、compression、response polling、telemetry、lens 代理、agent traces 代理、Claude Code marketplace、公共目录、fallback 管理、beta header 目录、subscription accounts、UI 插件代理、compliance、onboarding、moyai | `app::platform::*`（领域规则在 `domain::platform::*`，端口在 `ports::platform`，实现在 `infra-*`） | 网关进程 |
 | A2A 服务端/客户端、agent registry | `app::agents` + `infra-a2a` | 网关进程 |
 | harness、sandbox（kubernetes、docker、e2b、opensandbox 后端）、code interpreter 执行、Deep Agents、Tool Loop、stdio MCP | **`sandbox-runner` 独立服务**（服务边界见 §8.10.13，harness 见 8.23.6），网关侧只有 `app::sandbox`（会话编排、计费、鉴权）与 `infra-sandbox-client`（经 mTLS 调用 runner），网关不持有任何 sandbox 后端凭证 | 独立部署 |
 
@@ -4326,9 +4343,20 @@ pipeline 执行器：
 - 流式请求：旧系统有单独的流式变体（`P/utils.py:4886,4984`）。新系统的 post_call pipeline 默认要求 `requires_full_response`（§8.6），只有在显式配置的缓冲模式下才执行。
 - `modify_response`：非流式时替换输出；流式且尚未发出首个内容事件时替换输出；流已开始时按协议错误事件结束（§8.3）。
 
-模板与辅助接口：
-- `/admin/v1/policy-templates`：内置模板编译进二进制（来自 `policy_templates_backup.json`）。可选远程 URL 刷新，失败回退内置模板（对等）。
-- `enrich`、`suggest` 两个接口调用模型，作为子调用计费，计入调用者 team。
+模板与辅助接口（旧行为已于 P0-R R1-c 核实：`P/management_endpoints/policy_endpoints/endpoints.py`、`ai_policy_suggester.py`、`litellm/constants.py:2188-2190`；旧路由落入"仅 admin"默认分支，`P/auth/route_checks.py:439`）：
+- `/admin/v1/policy-templates`：内置模板（18 个，来自 `policy_templates_backup.json`）编译进二进制，列表与 enrich/suggest/test 的 id 查找使用同一份内置模板（旧系统列表来自 GitHub、查找来自本地备份，新模板 id 会 404，不对等）。可选远程 URL 刷新（旧 URL 为 `https://raw.githubusercontent.com/BerriAI/litellm/main/policy_templates.json`，超时 10s，经 `UrlPolicy`），失败回退内置；离线模式或等价配置直接用内置。
+- enrich：默认模型 `gpt-4o-mini`（可由请求 `model` 覆盖）、`temperature = 0.3`（旧 `COMPETITOR_LLM_TEMPERATURE`），经网关路由器调用；只有 `aviation-operations-security` 与 `competitor-mention-detection` 两个模板带 `llm_enrichment`，发现 prompt 为模板 `llm_enrichment.prompt` 代入 `{{brand_name}}`，变体 prompt 与细化 prompt 原文逐字移植（原文见下方）；列表上限 100（旧 `MAX_COMPETITOR_NAMES`）、逐行 `strip().strip(".-) ")` 后长度 ≤ 1 丢弃、大小写不敏感去重规则对等；调用失败时发现返回空列表、变体返回空映射（对等，但响应附 `warnings`）；流式 SSE 事件 `competitor`、`status`、`error`、`done`（带 keepalive）对等；合成把 blocked words 写入 11 个固定 guardrail 名（名称类 5、推荐类 3、比较类 3）逐字对等。
+  - 移植 prompt 原文（参考源 `litellm/policy_templates_backup.json:1611-1615、2043-2047`、`P/management_endpoints/policy_endpoints/endpoints.py:775-792、932-964`）：
+    - `List the top 30 direct competitors of {{brand_name}} in the airline industry. Include major international carriers, regional competitors, and low-cost carriers that operate on overlapping routes. Return ONLY airline/brand names, one per line, no numbering, no explanations.`
+    - `List the top 30 direct competitors of {{brand_name}} in the same industry. Return ONLY company/brand names, one per line, no numbering, no explanations.`
+    - 变体 prompt（:932-964）：`For each company/brand name below, list 3-5 common misspellings, abbreviations, and alternate names that people might type. Include typos, missing spaces, wrong suffixes (e.g. 'Airlines' vs 'Airways' vs 'Airline'), and common shortcuts.\n\nNames:\n{names_list}\n\nReturn the result as one line per variation in the format:\nOriginalName: variation1, variation2, variation3\nUse the EXACT original name before the colon. No numbering, no extra text.`（名称截断到 100 个，换行连接）
+    - 细化 prompt（:775-792）：`I have a brand called '{brand_name}' and the following competitor list:\n{existing_list}\n\nUser instruction: {instruction}\n\nReturn ONLY the NEW names to add (not the existing ones), one per line, no numbering, no explanations. If the instruction asks to remove names, return nothing.`
+- suggest：默认同上模型，要求目标 deployment 支持 `tools`（否则 400），`temperature = 0.2`、强制工具 `select_policy_templates`；系统与用户 prompt 逐字移植（参考源 `P/management_endpoints/policy_endpoints/ai_policy_suggester.py:125-143`，原文见下方）；无 tool call 时返回空选择与固定说明；结果过滤到有效模板 id。
+  - suggest prompt 原文：
+    - 系统 prompt（:125-132）：`You are a security policy advisor. The user will describe attacks or content they want to block. Your job is to select the most relevant policy templates from the available set. Use the select_policy_templates tool to return your selections. Only select templates that are clearly relevant to what the user wants to block.\n\nAvailable templates:\n\n` 加每个模板 `- ID: {id}\n  Title: {title}\n  Description: {description}\n  Example attacks it protects against: {例句加引号逗号连接，无则 none}`，条目间空行。
+    - 用户 prompt（:134-143）：`Example attack prompts I want to block:\n  {i}. {example}`（跳过空串）加 `\nDescription of what I want to block: {description}`（非空时）。
+- **[设计方决定]** 两个接口作为子调用经过准入与计费，计入调用者 team（`origin = policy_template_assist`）；旧系统不带调用者身份，suggest 还绕过路由器直接用 SDK 凭证，新系统统一经路由器与准入。
+- test：只对 `litellm_content_filter` 类定义生效，其余返回 `unsupported`；整体结果优先级 blocked > masked > error > unsupported > passed。
 - resolve、estimate-impact、test-pipeline 均对等实现。estimate-impact 基于 `spend_events`，在只读副本上统计过去 N 天被影响的请求数。
 
 失败处理：策略引用的 guardrail 不存在时，写入阶段返回 422（对等旧系统的"add 中不存在报错，remove 中不存在只告警"）。运行时快照中的 guardrail 被删除时，该策略按 fail_closed 处理（请求 503 `policy_unresolvable`）并告警。**[设计方决定]** 不静默跳过。
@@ -4362,6 +4390,7 @@ pipeline 执行器：
   - provider 适配器按上述列表实现（附录 A.1 增加 decisions、extraction 两列）。
 - **[设计方决定]** `/v1/extraction` 与 `/extraction` 一样对所有持 key 的调用者开放，修正旧系统的列表遗漏。
 - 透传路由归入 §8.18 passthrough。
+- console 契约（P0-R R1-c 核实：console 是数据面端点的纯客户端，无专用后端；`ui/litellm-dashboard/src/app/(dashboard)/playground/components/systemOneUI/SystemOneUI.tsx:89-101`、`ui/litellm-dashboard/src/lib/decisionModels.ts:8-45`；路由 decorator 行为 `P/decisions_endpoints/endpoints.py:208,217,252,261,296,306`，上文行号为 def 行）：playground 的 System One 标签直接调用数据面 `POST /v1/systemone` 与 `POST /v1/decisions`；模型选择器要求模型组列表暴露 `mode`（`decisions` 与旧别名 `evaluation`）与 `supported_endpoints`（含 `/v1/decisions`、`/v1/systemone`）；guardrails 页的 decision_model 测试同样调用 `POST /v1/decisions`；guardrail UI 设置接口须返回 `decision_model_providers`（§8.22.6 `guardrail-drivers`）。
 
 ---
 
@@ -4788,37 +4817,11 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 
 ---
 
-#### 8.23.15 ROI calculator（含 GitHub 仓库同步）
+#### 8.23.15 ROI calculator —— 不适用（参考源已退役）
 
-**旧系统行为（已核实）**
-- 用途：从 GitHub 或 GitLab 拉取 PR/MR，用 LLM 估算每个变更"不使用 AI 需要多少工时"，再与按 `repo:`、`branch:` tag 归属的 LiteLLM spend 对比。另有 observed 模式，经 GitHub GraphQL 统计合并耗时与身份。
-- 路由：
-  - legacy 模式（`P/management_endpoints/roi_calculator_endpoints.py`）：`/roi-calculator/{settings, repositories, sync(GET/POST/DELETE), report, identity-map, connections/test, setup/reset}`；
-  - observed 模式（`roi_observed_endpoints.py`，前缀 `/roi-calculator/observed`）：`settings`、`report`、`identities`、`sync`（POST 返回 202，已在运行时返回 409）、`repositories`、`apps`、`oauth/{provider}/start`、`oauth/{provider}/callback`、`oauth/github/installed`。
-  - 附录 A.2 中 `/apps`、`/identities`、`/report`、`/repositories`、`/sync` 这几条省略了这一前缀。
-- RBAC：读需要 admin 或 viewer，写需要 PROXY_ADMIN。OAuth callback 无鉴权，以 state 加 cookie `litellm_roi_oauth` 校验。
-- 存储：没有专用表，全部放在 `LiteLLM_Config` 行中：
-  - settings（token 加密存储）、report、observed report；
-  - `roi_calculator_sync`（分布式锁，60s 视为过期）；
-  - 每个 PR 的估算缓存；
-  - OAuth state（20 分钟后清除）。
-- 同步：PR 并发 3。estimator 以存储的 `estimator_key` 在进程内调用 `/v1/chat/completions`（`temperature=0`、`json_object`、`max_tokens=1200`、tag `litellm-roi-estimator`），PR 元数据超过 160k 字符时标为 `needs_review`。branch spend 是在 `SpendLogs.request_tags` 上执行的原生 SQL。
-- 定时任务 `roi_calculator_refresh`（30s 一次，检查 `next_update`）存在注册函数，但**生产代码中没有调用点**（`roi_calculator_endpoints.py:635-643`），因此 `update_interval_minutes` 实际不生效，只有手动 POST /sync 会触发同步。
+**结论（P0-R R1-c N1，[设计方决定]，经用户授权）**：不适用。参考源已正式退役集成的 ROI calculator：提交 `eeb192d4a7`（2026-10-05，"chore!: retire the integrated ROI calculator"）是对等基准 `a713ed6bab` 的祖先，它删除了 `P/_lazy_features.py` 中的 `roi_calculator` 惰性特性、`P/proxy_server.py` 中的 `register_scheduled_sync`、UI 页面与导航项，并新增测试断言 `/roi-calculator/*` 与 `POST /lazy/warm/roi_calculator` 在两种惰性模式下均为 404；`litellm/proxy/roi_calculator/README.md` 标题为 "ROI Calculator (retired)"，正文称页面、API、OAuth 回调与定时刷新均不再可用。旧源码中残留的 `roi_calculator_endpoints.py`、`roi_observed_endpoints.py` 两个模块只互相引用，不可达（附录 A.2"源码中定义但未接入 app 的路由"）。
 
-**新设计**
-- 表：
-  - `roi_workspaces`：`owner_org` 可空。全局 workspace 只统计全平台 spend（需 platform_admin）；组织 workspace 只统计本组织 spend。字段包括 settings 与 connections，其中 token 存为 `credential_id`（新增 credential 类型 `github_app`、`github_token`、`gitlab_token`）；
-  - `roi_pr_estimates`：`(workspace_id, provider, repo, pr_number, head_sha)` 唯一；
-  - `roi_reports`：快照；
-  - `roi_sync_runs`：状态、owner_instance、heartbeat。
-  - OAuth state 存 Redis，TTL 20 分钟。
-- API 对等，前缀为 `/admin/v1/roi/*`。未挂载到旧 app 的 30 条 ROI 相关路由是否属于对等范围见附录 A.2 末尾的待定项（§16.1）。RBAC 映射：读 → platform_viewer / org 内 viewer 以上；写 → platform_admin / org_admin。
-- 同步执行：§8.16 新增任务"ROI 同步"。
-  - **[设计方决定]** 使 `update_interval_minutes` 真正生效（旧系统疑似漏注册）。设置中新增 `scheduled_sync_enabled`，默认 false，与旧系统的实际行为一致；用户显式开启后才按间隔同步。
-  - 手动 sync 写入 `roi_sync_runs`，由持有 leader 的实例执行，同一 workspace 同时只允许一个同步（部分唯一索引）。
-- estimator 调用：使用 workspace 绑定的 ServiceAccount key（替代旧的 `estimator_key`），走 `CallPipeline`，tag `litellm-roi-estimator`，费用计入该 ServiceAccount 所在 team。估算参数与 160k 截断规则对等。
-- branch spend：在只读副本上查询 `spend_events`，取 `tags` 中恰好一个 `repo:` 和恰好一个 `branch:` 的事件（规则对等）。需要 `spend_events(tags)` 上的 GIN 索引（按分区建立），并排除 tag `litellm-roi-estimator`。
-- GitHub/GitLab API 出站经 `UrlPolicy`。GitHub App 的私钥存为 credential。
+因此新系统**不实现** ROI calculator：不建 `roi_*` 表、不注册"ROI 同步"任务、不新增仅为 ROI 服务的 `github_app`、`github_token`、`gitlab_token` 凭证类型（§8.13 已移除）、不提供 `/admin/v1/roi/*`。对等目标以参考源 `a713ed6bab` 为准；若用户日后需要该能力，按新增能力（非对等）从 git 历史重新设计。
 
 ---
 
@@ -4943,34 +4946,46 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 
 #### 8.23.21 UI 插件系统
 
-**旧系统行为（已核实）**（`P/plugin_routes.py`）
-- 配置：`general_settings.plugins: [{name, url, display_name, plugin_key}]`，只在内存中，没有表。
-- `GET /api/plugins`：列出插件，不返回 `plugin_key`。
-- `GET /api/plugins/auth-token?plugin_name=`：签发 30s 有效的 Fernet 身份声明 `{plugin, user_id, user_role, exp}`，密钥为 `HMAC(LITELLM_SALT_KEY, plugin_name)`，供插件 iframe 获取调用者身份。
-- `ANY /plugin-proxy/{plugin}/{path}`：只允许 proxy_admin。
-  - 剥离 hop-by-hop 头、cookie 与全部 LiteLLM 凭证头；
-  - 注入 `Authorization: Bearer <plugin_key>`、`x-litellm-user-id`、`x-litellm-user-role`；
-  - 不跟随重定向；
-  - 响应中剥离 set-cookie 与 content-encoding 等头，强制 `content-security-policy: sandbox` 与 `nosniff`；
-  - 连接失败返回 502。
+**旧系统行为（已核实，P0-R R1-c）**（`P/plugin_routes.py`）
+- 配置：`general_settings.plugins: [{name, url, display_name, plugin_key}]`，只在内存中（`_plugin_registry`，:132），没有表；每次加载配置整体替换，不是合并（:194-204）。
+- `GET /api/plugins`：任何已认证调用者可用；返回 `[{name, display_name（缺省为 name）, url}]`，不返回 `plugin_key`。
+- `GET /api/plugins/auth-token?plugin_name=`（缺省 `litellm-platform-plugin`）：任何已认证调用者可用。`LITELLM_SALT_KEY` 未配置返回 503，插件未注册返回 404。签发 30s 有效的 Fernet 身份声明 `{plugin, user_id, user_role, exp}`（空值写空串），密钥为 `HMAC-SHA256(LITELLM_SALT_KEY, plugin_name)`；响应 `{"session_claim": …}`。网关内没有校验调用点，校验在插件侧用自己的派生密钥完成（Fernet ttl 30s、`plugin` 必须等于自己的名字、`exp` 未过期）。
+- `ANY /plugin-proxy/{plugin}/{path}`（GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD）：先检查角色，只允许 `proxy_admin`（`proxy_admin_viewer` 也返回 403，:281-285），再查插件（未注册 404）。
+  - 目标为 `url.rstrip('/') + '/' + path`，原样追加查询串；
+  - 请求头剥离：host、connection、transfer-encoding、te、trailers、upgrade、cookie，全部 LiteLLM 凭证头（authorization、api-key、x-api-key、x-goog-api-key、ocp-apim-subscription-key、x-litellm-api-key）与配置的自定义 key 头；`x-mcp-auth`、`x-mcp-servers`、`x-mcp-access-groups` 旧系统不剥离；
+  - 注入：`plugin_key` 非空时加 `Authorization: Bearer <plugin_key>`；`x-litellm-user-id`、`x-litellm-user-role` 非空时加；
+  - 不跟随重定向；任何连接或传输异常返回 502，响应体带插件 URL；
+  - 响应剥离 `content-encoding`、`transfer-encoding`、`content-length`、`set-cookie`，最后强制 `content-security-policy: sandbox` 与 `x-content-type-options: nosniff`（覆盖插件自带的同名头）。
+- console 嵌入（`ui/litellm-dashboard/src/app/(dashboard)/layout.tsx:46-117`）：`<iframe src="{url}/">`，没有 `sandbox` 属性，仅 `allow="clipboard-write"`；切换插件时调 `auth-token` 取声明，经 `postMessage({type:"litellm-auth", session_claim}, <插件 URL>)` 投递，只对当前插件发送，iframe `load` 时重发。
 
 **新设计**
-- 表 `ui_plugins`：`id`、`name`、`display_name`、`url`、`credential_id`（plugin_key）、`enabled`。**[设计方决定]** 只允许全局插件，由 platform_admin 管理。旧系统同样只有 admin 可使用，这里不扩展到组织。
-- 三条路由路径对等。auth-token 的密钥改为 KEK 派生的专用子密钥，格式改为 AEAD token，与插件的契约为 `{plugin, user_id, user_role, exp}`。**[设计方决定]** 旧的 Fernet 格式不兼容；插件侧须改为调用新增的校验端点 `POST /api/plugins/verify-token`（插件以 plugin_key 鉴权）。该不兼容点记入附录 A。
-- 反向代理：头处理与响应改写规则逐条对等；出站经 `UrlPolicy`（插件 URL 指向内网时由 platform_admin 在 UrlPolicy 中显式放行）。
+- 表 `ui_plugins`：`id`、`name`、`display_name`、`url`、`credential_id`（plugin_key）、`enabled`。**[设计方决定]** 只允许全局插件，由 platform_admin 管理。`GET /api/plugins` 与 `auth-token` 对任何已登录主体开放（对等）。
+- 三条路由路径对等。auth-token 密钥改为 KEK 派生的专用子密钥，格式改为 AEAD token，字段与 30s 有效期对等。**[设计方决定]** 旧 Fernet 格式不兼容，插件侧须改调新增的 `POST /api/plugins/verify-token`（插件以 plugin_key 鉴权）。该不兼容点记入附录 A。
+- 反向代理：只允许 `platform_admin`（`platform_viewer` 拒绝），角色检查先于插件查找；头处理与响应改写按上述旧行为逐条对等。**[设计方决定]** 在旧集合之外额外剥离 `x-mcp-auth`、`x-mcp-servers`、`x-mcp-access-groups`；502 响应体不回显插件 URL，记审计日志。
+- 出站经 `UrlPolicy`（插件 URL 指向内网时由 platform_admin 显式放行）。
+- console 嵌入：插件以 iframe 嵌入，`src` 为插件 URL 根；每个插件单独调用 `GET /api/plugins/auth-token?plugin_name=` 获取声明，切换后重取；声明经 `postMessage({type:"litellm-auth", session_claim}, <插件 origin>)` 投递，`targetOrigin` 必须是该插件 URL 的 origin，只对当前挂载的插件发送，iframe `load` 时重发。**[设计方决定]** 旧 iframe 没有 `sandbox` 属性；新 console 加 `sandbox="allow-scripts allow-same-origin allow-forms allow-popups"` 与 `allow="clipboard-write"`，`ui_plugins.url` 的 origin 与 console origin 相同时拒绝保存（同源时 sandbox 失效）。
 
 ---
 
 #### 8.23.22 Compliance
 
-**旧系统行为（已核实）**：`POST /compliance/eu-ai-act`、`POST /compliance/gdpr`（`P/management_endpoints/compliance_endpoints.py`）。
-- 都是**无状态校验器**：输入为调用方提供的 spend-log 形态数据，输出 `{compliant, regulation, checks[]}`（`P/compliance_checks.py`）。
-- EU AI Act 检查 Art. 9（已应用 guardrail）、Art. 5（调用前筛查）、Art. 12（审计记录完整）。GDPR 检查 Art. 32、Art. 5(1)(c)（敏感数据被遮蔽或阻断）、Art. 30。
-- 不访问 DB。
+**旧系统行为（已核实，P0-R R1-c）**：`POST /compliance/eu-ai-act`、`POST /compliance/gdpr`（`P/management_endpoints/compliance_endpoints.py:26-81`），无状态，不访问 DB，任何已认证 key（含内部用户与 viewer）可调用（`compliance_check_routes`，`P/_types.py:784-787`）。规则在 `P/compliance_checks.py`。
+- 输入 `{request_id（必填）, user_id?, model?, timestamp?, guardrail_information?: [spend log 的 guardrail 记录]}`，输出 `{compliant, regulation: "EU AI Act" | "GDPR", checks[{check_name, article, passed, detail}]}`；`compliant` 为全部 `passed` 的与。
+- 预处理：丢弃 `guardrail_status == "not_run"` 的记录，余下为"已运行 guardrail"。
+- 模式判据 `ran_in_pre_call(guardrail_mode)`：缺省按 pre_call；字符串须等于 `pre_call`；列表须非空且全部为 `pre_call`；`{default, tags}` 须 `default` 存在，且 `default` 与全部 tag 分支都只运行于 `pre_call`；其他类型为假（保守：不能保证已运行就不计）。
+- 状态判据：介入 = 状态 ∈ {`guardrail_intervened`, `failed`, `blocked`}（后两者不在日志枚举 `success|guardrail_flagged|guardrail_intervened|guardrail_failed_to_respond|not_run` 中，`litellm/types/utils.py:3553-3555`，永不命中，golden 测试须保留）；通过 = 列表非空且全部为 `success`；`guardrail_flagged` 与 `guardrail_failed_to_respond` 既不是介入也不是通过。
+- EU AI Act，按序三条：
+  1. Art. 9 "Guardrails applied"：已运行 guardrail 数 > 0。detail `"{n} guardrail(s) applied"` / `"No guardrails applied"`。
+  2. Art. 5 "Content screened before LLM"：pre_call guardrail 数 > 0。detail `"{n} pre-call guardrail(s) screened content"` / `"No pre-call screening applied"`。
+  3. Art. 12 "Audit record complete"：`user_id`、`model`、`timestamp` 均非空且已运行 guardrail 数 > 0。失败 detail `"Missing: "` 加缺失项（顺序 `user_id`、`model`、`timestamp`、`guardrail_results`，逗号加空格）；通过 `"All required audit fields present"`。
+- GDPR，按序三条：
+  1. Art. 32 "Data protection applied"：pre_call guardrail 数 > 0。detail `"{n} pre-call guardrail(s) protect data"` / `"No pre-call data protection applied"`。
+  2. Art. 5(1)(c) "Sensitive data protected"：pre_call 子集上"有介入 或 全部通过"。detail：有介入 `"Guardrail intervened to protect sensitive data"`；否则全部通过 `"No sensitive data detected"`；否则 `"No pre-call guardrails to protect sensitive data"`。
+  3. Art. 30 "Audit record complete"：判据与 detail 同 Art. 12，`article` 为 `"Art. 30"`。
 
 **新设计**
-- `domain::compliance` 中的纯函数，规则表逐条移植，用 golden 测试对齐输出。路径对等，任何持 key 的调用者可调用（对等 `compliance_check_routes`）。
-- **[设计方决定]** 新增 `GET /admin/v1/compliance/{regulation}?request_id=`，直接对网关自身的 `spend_events` 与 guardrail 记录做检查，RBAC 同 spend 明细。这是能力增强，不影响对等。
+- `domain::compliance` 纯函数，规则逐条移植（含死状态与保守模式判据），golden 输入取自旧系统 spend log 的真实 `guardrail_information` 样本。路径对等，任何持 key 的调用者可调用（对等 `compliance_check_routes`）。
+- **[设计方决定]** 新增 `GET /admin/v1/compliance/{regulation}?request_id=`：从 `spend_events` 与 guardrail 记录重建 `guardrail_information`（状态词汇映射到上述枚举，模式字段保持"配置的模式"语义），调用同一纯函数，RBAC 同 spend 明细。这是能力增强，不影响对等。
 
 ---
 
@@ -5021,7 +5036,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 
 ---
 
-#### 8.23.25 未分类分组中其余条目的归属（逐条解决"待核实"）
+#### 8.23.25 未分类分组中其余条目的归属（逐条确认，P0-R R1-c 复核）
 
 | 旧路径（来源） | 实际行为（已核实） | 新归属 |
 |---|---|---|
@@ -5030,7 +5045,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 | `/public/autorouter_presets`、`/public/complexity_router/*` | 见 8.23.17 | 8.23.17 + §8.24 |
 | `POST /api/event_logging/batch` | 无鉴权的空实现，供 Claude Code 客户端使用 | 8.23.13 |
 | `GET /api/plugins`、`/plugin-proxy/...` | UI 插件 | 8.23.21 |
-| `/apps`、`/identities`、`/report`、`/repositories`、`/sync` | 前缀为 `/roi-calculator/observed` | 8.23.15 |
+| `/apps`、`/identities`、`/report`、`/repositories`、`/sync` | 前缀为 `/roi-calculator/observed` | 不适用（ROI calculator 已于参考源退役，§8.23.15） |
 | `GET /callbacks/list`（还有 `/callbacks/configs`） | 列出当前生效的 callback 与 callback 配置 schema（admin viewer） | `GET /admin/v1/integration-kinds`（§8.22.6，manifest 生成的驱动清单与配置 schema） |
 | `/claude-code/*` | 插件市场 | 8.23.16 |
 | `/compliance/*` | 无状态校验 | 8.23.22 |
@@ -5046,7 +5061,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 | `/public/*` | 公共目录 | 8.23.17 |
 | `/reload/anthropic_beta_headers`、`/schedule/anthropic_beta_headers_reload*` | beta 头目录 | 8.23.19 |
 | `GET /robots.txt`（ENT） | 返回禁止爬取 | `api-http::ops` 中的静态路由 `User-agent: *\nDisallow: /`，按行为实现 |
-| `/roi-calculator/*` | ROI | 8.23.15 |
+| `/roi-calculator/*` | ROI | 不适用（已于参考源退役，§8.23.15） |
 | `GET /service`、`/{path:path}`、`lens_request`（`P/lens/adapter.py`） | 实际路径为 `/lens/service`、`/lens/{path}` | 8.23.13 |
 | `GET /telemetry/reports` | 遥测报告 | 8.23.12 |
 | `/v1/traces*` | Lens 查询代理与 410 | 8.23.13 |
@@ -5054,9 +5069,9 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 | `POST /utils/token_counter[?call_endpoint=true]` | 本地计数；`call_endpoint=true` 时调用 provider 的计数 API；不计费 | 同上，本地计数使用适配器的 tokenizer。provider 计数调用与 `/v1/messages/count_tokens` 规则一致（只计入 rpm，不创建 operation，§8.2） |
 | `POST /utils/transform_request` | 返回发往 provider 的原始请求（URL、头、body），不实际发送；不计费 | 同上，由适配器的 `build_request` 生成。**[设计方决定]** 头中的凭证值一律遮蔽为 `***`（旧系统在 `return_raw_request` 中同样做了遮蔽，这里固化为契约） |
 | `/v1/workflows/*` | 状态存储 | 8.23.14 |
-| `<dynamic>`（`P/proxy_server.py:21957`） | `BASE_MCP_ROUTE="/mcp"` 的裸路径聚合 MCP streamable HTTP 端点（避免 307） | §8.10：axum 路由同时注册 `/mcp` 与 `/mcp/`，不重定向 |
+| `<dynamic>`（`P/proxy_server.py:21957`） | `BASE_MCP_ROUTE="/mcp"` 的裸路径聚合 MCP streamable HTTP 端点（避免 307） | §8.10：axum 路由同时注册 `/mcp` 与 `/mcp/`，不重定向。`/mcp/proxy`、`/mcp`、`/toolset/{name}/mcp`、`/{mcp_server_name}/mcp` 四条 `@app.api_route`（`P/proxy_server.py:21932,21957,21982,22116`）都在 `attach_lazy_features` 之后注册，优先于所有惰性特性路由；axum 中字面量优先、`/{server}/mcp` 通配在后 |
 | `<dynamic>`（运行时注册的透传端点） | 配置或 DB 定义的 pass-through | §8.18 passthrough：在配置快照中由一个 catch-all 分发器匹配，不在运行时修改路由表 |
-| `<dynamic>`（ENT `liteadmin.py`） | LiteAdmin：独立 worker（Slack Socket Mode 的管理员聊天 agent）与网关之间的 Slack 账号绑定页面 `/liteadmin/slack/connect/{token}` | 只做识别，不复制代码。新系统按行为实现：作为一个 `connected_apps` 类型（kind=`liteadmin`），绑定页由 `console/` 提供；worker 调用管理 API 时使用 ServiceAccount 加短期管理会话，属于 §8.17 授权特性 `liteadmin`。worker 本身是外部服务，不在重写范围内 |
+| `<dynamic>`（ENT `liteadmin.py`） | LiteAdmin：独立 worker（Slack Socket Mode 的管理员聊天 agent，来源仓库 `litellm-admin-agent`，`Dockerfile:121-129`、`docker-compose.liteadmin.yml`）与网关之间的 Slack 账号绑定页面 `/liteadmin/slack/connect/{token}`（路径见 `backend/routes/allowlist.py:25`） | **不移植**（P0-R R2-1，**[设计方决定]**）：不新增 `connected_apps` 类型，不新增 FeatureId；外部 agent 如需接入，使用 `admin_mcp` 或 `/admin/v1/*`，由其自身授权判定（§8.17.4 表 B）。liteadmin 与 `admin_mcp`（包 `litellm-admin-mcp`，`/admin/mcp`）是两个独立的东西；console 内置 Aria 助手另见 §8.25.2 |
 
 ---
 
@@ -5076,7 +5091,6 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 | `search-tools`（含 test-connection、providers） | CRUD | platform_admin / org_admin；列表允许成员（对等） | `/search_tools/*` |
 | `telemetry/settings`、`telemetry/reports`（附录 A.4 待定项） | 读写 | platform_admin；读允许 platform_viewer | `/telemetry/*` |
 | `workflows/runs`（含 events、messages） | CRUD | `workflows:write` scope；读见 8.23.14 | `/v1/workflows/*` |
-| `roi/workspaces/{id}/{settings,sync,report,identities,repositories,apps,oauth}` | 读写 | platform_admin / org_admin；读允许 viewer | `/roi-calculator/*`、`/roi-calculator/observed/*` |
 | `claude-code-plugins` | CRUD、enable、disable | platform_admin / org_admin | `/claude-code/*` |
 | `model-groups/{id}/fallbacks` | GET/PUT/DELETE | platform_admin / org_admin | `/fallback*` |
 | `catalogs/anthropic-beta-headers/{reload,schedule,schedule/status}` | 动作 | platform_admin；status 允许 platform_viewer | `/reload/anthropic_beta_headers`、`/schedule/anthropic_beta_headers_reload*` |
@@ -5129,7 +5143,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - fallback 链取**目标组**的配置。路由器组本身可以再配置 fallback（全部 tier 不可用时使用）。
 - 每 tier 的参数覆盖（tier 写成 `{model_name, litellm_params}` 对象时）：只允许白名单内的推理参数（`reasoning_effort`、`max_tokens`、`temperature`、`thinking` 等），作为请求参数覆盖写入。**[设计方决定]** 不允许覆盖 `api_base`、凭证等连接字段，这些属于 deployment。
 - 路由器自身的参数补缺合并规则对等（只补缺失的字段）。
-- provenance：`CallContext.routing_decision`，包含 `router_group_id`、`router_type`、`router_profile_version`、`cause`、`tier`、`classifier_model`、`classifier_cost`、`savings_baseline_group` 等，写入 UsageEvent 的 `routing_decision` JSONB 列。§6.3 中 `requested_group` 为路由器组，`served_group` 为目标组。
+- provenance：`CallContext.routing_decision`，包含 `router_group_id`、`router_type`、`router_profile_version`、`cause`、`tier`、`classifier_model`、`classifier_cost`、`savings_baseline_model`、`savings_baseline_deployment_id`（§8.24.7）等，写入 UsageEvent 的 `routing_decision` JSONB 列。§6.3 中 `requested_group` 为路由器组，`served_group` 为目标组。
 - 响应头对等：`x-litellm-adaptive-router-model`、`x-litellm-quality-router-*`、`x-litellm-request-prioritization-used` 等。
 - 会话亲和（`session_affinity_ttl_seconds`）：Redis `lgw:saff:{router_group}:{session}` → `{target_group_id, tier}`，复用时刷新 TTL。会话 id 的来源与 §8.3 亲和一致（`x-litellm-session-id`、`litellm_session_id`、`metadata.session_id`）。
 - 授权特性：旧系统的 `GATED_AUTO_ROUTER_CAPABILITIES`（heuristic_v2、capability classifier、llm_v2、customization）与"未授权时只允许修改一个路由器的调参"额度，统一纳入 §8.17 的 `feature_id` 与 `limits`，`auto_router_capability_limit` 作为 limits 中的一项。
@@ -5297,18 +5311,23 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 
 #### 8.24.7 savings baseline、benchmarks、autorouter baseline cache、shadow eval
 
-**savings baseline**（`litellm/router_strategy/savings_baseline.py`）
-- 旧算法：反事实基线 = 最难的已配置 tier 中最贵的模型。
-  - 候选模型名取 `model_info.base_model`、`litellm_params.base_model`、`model` 中第一个存在的，再加 provider 前缀；
-  - 用固定参考请求计价：prompt 20,000 token（其中 cache read 19,000、cache write 1,000），completion 1,000 token；
-  - 价格 ≤ 0 的候选排除；无法计价时返回 None，不抛异常；
-  - 每个实例计算一次后固定。
-- 新设计：`domain::smart_routing::savings_baseline` 纯函数，输入为目标组集合与价格目录版本。结果按 `(profile_version, price_version)` 缓存，写入 `routing_decision.savings_baseline_group`。
-- 结算时额外计算 `baseline_cost`：按实际 Usage 与基线模型价格计算，**仅用于展示**，写入 UsageEvent 的 `baseline_cost` 列，不进入预算。
+**savings baseline**（`litellm/router_strategy/savings_baseline.py`；只有 complexity 路由器派生基线，adaptive、quality 不派生也不报告节省，`complexity_router.py:2001-2005`；P0-R R1-c 核实并更正）
+- 旧算法：反事实基线 = 候选池中对固定参考请求报价最贵的模型。
+  - 候选池：内置 tier 取已配置的最严重 tier 的模型；自定义 tier 集没有严重度顺序，所有 tier 的模型都是候选（`complexity_router.py:1672-1689`）；
+  - 候选模型：tier 条目对应 deployment 时，取 `model_info.base_model`、`litellm_params.base_model`、`litellm_params.model` 中第一个非空者（`savings_baseline.py:94`），与 `custom_llm_provider` 规范化为 `provider/model`，无法解析 provider 的候选排除；条目名不匹配任何 deployment 时按该名自身计价；
+  - 参考请求：prompt 20,000 token（cache read 19,000、cache write 1,000）、completion 1,000 token，用价格目录与 deployment 的有效价格计价；价格 ≤ 0 或无法计价的候选排除；无候选或任何失败返回 None，不抛异常，节省驱动归零；
+  - 每个路由器实例首次使用时计算一次并固定（创建或编辑路由器即换新实例重算；docstring 提到的 TTL 缓存在代码中不存在，不实现）；`test_routing` 的 dry-run 不派生。
+- 新设计：`domain::smart_routing::savings_baseline` 纯函数，输入为候选目标组集合（含 tier 集类型）与价格目录版本；同价按（价格、model、deployment_id，None 最小）取最大，确定性全序（旧实现同 model 一有一无 deployment_id 时比较抛 TypeError 被兜底为 None，不沿用）。结果按 `(profile_version, price_version)` 缓存，写入 `routing_decision.savings_baseline_model`（provider/model）与 `savings_baseline_deployment_id`（对等旧字段；旧基线是模型而不是组）。
+- 净节省 `saved_spend = baseline_cost − actual_cost − classifier_cost`，**仅用于展示**，不进入预算（旧 `P/spend_tracking/savings.py:331-396`）：
+  - `baseline_cost` 用基线路径的用量计价。请求含 cache token 而没有基线用量时不估计（`saved_spend` 为空，不为 0）；基线模型没有 cache read/write 单价时，对应 token 按普通输入计价；
+  - 基线用量来源为 autorouter baseline cache 的观测（`observed_initial` 与 `modeled` 两种来源，`observed_initial` 仅当基线与所选完全等价才记 0）；
+  - `actual_cost` 优先取 UsageEvent 记录的 token 成本；失败请求与内部子调用不记节省；
+  - 写入 UsageEvent 的 `baseline_cost`、`saved_spend` 列（可空）。
 
-**benchmarks**（`GET /auto_router/benchmarks`）
-- 旧行为：读取 rollup 表 `LiteLLM_AutoRouterSession`、`UserSession`、`DailySpend`（每个 turn 在写 spend 时写入，`P/db/autorouter_session_rollup.py`）以及 `DailyUserSpend`，报告会话形态、相对基线的节省、按 same_model / first_visit / return_to_tier 分桶的 cache 命中率。
-- 新设计：表 `smart_router_session_rollups`（`router_group_id`、`session_hash`、`day`、`turns`、`cost`、`baseline_cost`、`cache_buckets` JSONB），在结算事务中与 `spend_rollups` 一并更新（增量 upsert）。接口为 `GET /admin/v1/router-profiles/{id}/benchmarks`，参数对等。RBAC：platform_viewer 或该组织的 viewer 以上。
+**benchmarks**（`GET /auto_router/benchmarks`，`P/management_endpoints/auto_router_endpoints.py:951-1030`）
+- 旧行为：读取三张 rollup 表——`LiteLLM_AutoRouterSession`（按 key）、`LiteLLM_AutoRouterUserSession`（按 user）、`LiteLLM_AutoRouterDailySpend`（按 UTC 日、key、user、路由器）（`P/schema.prisma:1717-1817`；没有 `DailyUserSpend` 参与，原设计误写）。每个成功的、有 routing_decision 的、非内部子调用的 turn 由支出日志刷新任务做一次原子 upsert（按会话事件顺序串行，不在结算事务内，`P/db/autorouter_session_rollup.py:268-282,420-612`）；无 session id 的请求只写日表。报告：会话形态、相对基线的节省（金额按选定天从日表取，会话形态取与窗口重叠的整个会话）、tier 分布、按 same_model / first_visit / return_to_tier 分桶的 cache 命中率，以及 return 桶的未命中拆分（TTL 已过 / TTL 内）与 5 分钟 / 1 小时 TTL 的 turn 数。semantic 路由器不记录 routing decision，不出现。权限为 PROXY_ADMIN 或 PROXY_ADMIN_VIEW_ONLY。
+- 分桶判据：turn 按 `turn_at >= last_turn_at` 判顺序，乱序只计 `unordered_turns`；same = 顺序且上一 turn 同模型；first_visit = 顺序且该模型此前未出现；return = 顺序且该模型出现过但上一 turn 不是它；`cache_hit` = cache read token > 0；`covered` = 有 usage 记录；return 桶中 covered 且未命中且该模型记录过 TTL 的 turn，按 `idle = turn_at − 该模型上次访问时间` 与其 TTL（1h 写入为 3600、5m 为 300，有写入无拆分按 300；常量 `autorouter_session_rollup.py:38-39`）比较，分为 TTL 已过 与 TTL 内 两类；`models` 以 `{model: {at, ttl}}` 记录每个模型最近访问（仅在 cache 被触达时前移 `at`）。
+- 新设计：表 `smart_router_session_rollups`（主键 `(router_group_id, principal_kind, principal_id, session_hash)`，`principal_kind` 为 `api_key` 或 `user`；列对等旧会话表：first_turn_at、last_turn_at、last_group、models JSONB、turns、unordered_turns、covered_turns、cache_hits、same_turns/hits、first_visit_turns/hits、return_turns/hits、return_expired_misses、return_within_ttl_misses、ttl_5m_turns、ttl_1h_turns、total_tokens、cost、saved_cost、estimated_*、classifier_cost、tier_turns JSONB、baseline_models JSONB）与 `smart_router_daily_rollups`（主键 `(day, principal_id, user_id, router_group_id)`，列对等旧日表）。会话 id 超 256 字符存 `sha256:` 摘要。**[设计方决定]** 更新点放在 §8.19.3 `event_log` 的 `usage` 事件消费者（与旧"刷新任务"同为异步，不在结算事务内），按会话事件顺序串行。接口 `GET /admin/v1/router-profiles/{id}/benchmarks`，参数 start_date、end_date（UTC，缺省 30 天，end < start 返回 400）、api_key_id、user_id 对等。RBAC：platform_viewer 或该组织的 viewer 以上（旧系统只有 admin 与 admin-viewer，按组织放宽属 **[设计方决定]**）。
 
 **autorouter baseline cache**（`P/hooks/autorouter_baseline_cache.py`）
 - 旧行为：只作用于带 `_autorouter_baseline_route` 与 session id 的 anthropic_messages 请求。
@@ -5319,20 +5338,21 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 - 新设计：§8.6 的内置插件（pre_call 加 post_call），逐条移植。
   - token 计数通过 provider 的 count_tokens（不计费，§8.2）。
   - 表 `autorouter_baseline_comparisons`、`autorouter_baseline_observations` 结构对等，增加 `team_id`；按 §8.16 的"导出产物清理"同一个日任务清理，保留期可配。
+  - 观测结果是 savings baseline 中基线用量（`baseline_usage`）的来源；基线晚到时按 `revision` 订正对应 rollup 行（同事务）。旧参数已核实：scope key `autorouter-baseline:v3:` + sha256（`P/hooks/autorouter_baseline_cache.py:173`）、token 计数并发 8、缓存 4096 项、TTL 3600s、期限 `optional_callback_budget(3.0, fraction=0.75)`、捕获上限 4 MiB / 32768 节点 / 深度 32（`litellm/router_strategy/auto_router/baseline_request.py:59-61`）。
 
-**shadow eval**（`auto_router_endpoints.py:1085-2057`，运行时在 `litellm/integrations/shadow_eval_logger.py`）
+**shadow eval**（`auto_router_endpoints.py:1704-2057`，运行时在 `litellm/integrations/shadow_eval_logger.py`；P0-R R1-c 核实并更正）
 - 旧行为：
-  - 创建任务（admin）：`direction` 为 forward（对路由器**未服务**的请求用候选路由器重放，最多 4 个）或 reverse（对路由器**已服务**的请求用固定 `baseline_model` 重放）；
-  - 目标为 key、team、user，每类最多 100 个；`shadow_percentage` 0.1–100；judge 模型默认 `anthropic/claude-sonnet-5`；持续 1–30 天；每个目标的 `max_budget` 默认 10 美元；
-  - 每个目标同方向只能有一个活动任务（部分唯一索引，冲突返回 409）；
-  - 采样：`sha256(job_id:request_id)[:8]/2^64·100 < pct`；
+  - 创建任务（只有 PROXY_ADMIN，`auto_router_endpoints.py:1101-1103`）：`direction` 为 forward（对候选路由器未服务的请求，用最多 4 个候选路由器重放；多路由器只能 forward）或 reverse（对该路由器已服务的请求，用固定 `baseline_model` 重放，单路由器）；`models` 把采样限定到这些请求模型组，仅 forward 可用；
+  - 目标为 key、team、user，**三类合计**至少 1 个、至多 100 个（`litellm/types/management_endpoints/auto_router_endpoints.py:383-384`）；`shadow_percentage` 0.1–100（保留 2 位小数）；judge 默认 `anthropic/claude-sonnet-5`，必须是普通模型且不能是候选路由器的目标；持续 1–30 天（默认 7）；每个目标的 `max_budget` 默认 10 美元（0.01–10,000），一个 job 最多花 N 倍；旧 `max_turns` 参数被拒绝，内部固定 10,000 次尝试作为零成本错误循环的安全阀；
+  - 每个 `(目标类型, 目标 id, 方向)` 只能有一个活动 leg（部分唯一索引）；start 前先给已过期或预算耗尽的 leg 盖 `stopped_at` 释放槽位，仍冲突返回 409；一个 job 是共享 `group_id` 的多条 leg，各有独立预算与停止状态；
+  - 采样：活动任务缓存 10s；`sha256(job_id:request_id)[:8]/2^64·100 < pct`；只处理 chat、anthropic messages、responses 三类调用；跳过内部子调用与已脱敏日志的请求；目标按请求的 key hash、team id、user id 三种身份匹配；
   - 每 pod 最多 16 个并发任务，溢出计为 shed；
-  - 盲评：随机交换 A/B 顺序；judge 输出 `{preference: A|B|tie, confidence}`；截断上限为每个回复 8000 字符、prompt 24000 字符、输出 4096 token；
-  - 预算：Redis 计数器加 DB 求和兜底，可能被在途样本略微超出；
-  - attempts 只追加；funnel 计数器为 not_sampled、unjudgeable、shed、withheld；
-  - **影子调用与 judge 调用计入被采样请求的身份**，但不计入请求数。
+  - 盲评：随机交换 A/B；judge temperature 0、max_tokens 4096、输出 `{preference: A|B|tie, confidence∈[0,1]}`，无法解析记 error attempt；截断上限为 prompt 总计 24000 字符、每个回复 8000 字符、工具定义 2000 字符；
+  - 预算：spend 计数器加 DB 求和兜底，可能被在途样本略微超出；无 DB、key 或 team 已超预算、eval 预算耗尽时该请求计 withheld；
+  - attempts 只追加（每个路由器臂一行，含 real_cost、real_classifier_cost、shadow_classifier_cost、real_cache_hit）；funnel 计数器为 not_sampled、unjudgeable、shed、withheld，start 时预置零行；
+  - **影子调用与 judge 调用计入被采样请求的身份**，但不计入请求数与 auto-router 采用指标（带 `internal_call_origin = shadow_eval_router | shadow_eval_judge`）。
 - 新设计：
-  - 表 `shadow_eval_jobs`（结构对等，增加 `owner_org`）、`shadow_eval_attempts`（只追加）、`shadow_eval_funnel`。部分唯一索引对等。
+  - 表 `shadow_eval_jobs`（列集合对等上述旧列，含 `group_id`、`router_names`、`models`、`max_turns`（固定 10,000）、`target_type`，增加 `owner_org`）、`shadow_eval_attempts`（只追加）、`shadow_eval_funnel`。部分唯一索引对等。
   - 运行时是 §8.19.3 `event_log` 的内置消费者（与 `alert_router` 同机制）：读取 `usage` 事件，只处理 chat、anthropic messages、responses 三类，并跳过 `origin != user` 的事件。采样公式对等。重放需要原始请求正文，因此只对开启了 shadow eval 的目标，在 post_call 中把正文（team DEK 加密）暂存 Redis 10 分钟。**[设计方决定]** outbox 中不携带正文。
   - 执行：每实例并发上限 16（可配），溢出计为 shed（对等）。影子与 judge 调用是子调用，`origin = shadow_eval`，归属被采样请求的 team（对等），**照常经过准入**。被预算拒绝时计入 funnel 的 `withheld`。
   - **[设计方决定]** 任务级 `max_budget` 改为 PG 中的 `budget_accounts`（scope 为 `shadow_eval_job`）：硬限额，在准入中原子预占，**不再超出**。
@@ -5341,8 +5361,9 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 
 **其他 auto_router 管理路由**
 - `POST /auto_router/validate_complexity_router_config`：domain 校验，返回逐项错误。
-- `POST /auto_router/test_routing`：dry-run，执行 ⓪ 但不调用目标组。分类器子调用照常计费。
-- `GET /auto_router/session`：返回会话的亲和与停滞状态（读 Redis）。
+- `POST /auto_router/test_routing`：dry-run，执行 ⓪ 但不调用目标组（旧 dry-run 不派生 savings baseline，`derive_savings_baseline=False`）。分类器子调用照常计费并计入调用者。
+- 旧 `validate` 与 `test_routing` 只覆盖 complexity 配置；新系统 `router-profiles/validate` 与 `test-routing` 覆盖 complexity、adaptive、quality、semantic 四种配置（能力增强，**[设计方决定]**）；非 admin 调用者必须指明 team 且为该 team 的 admin 或已被 team 开启自助的成员，成员的测试须通过模型访问与准入检查（旧 `_authorize_router_dry_run`，`P/management_endpoints/auto_router_endpoints.py:247-293,610-641`）。
+- `GET /auto_router/session?session_id=`（旧行为已核实，`auto_router_endpoints.py:1033-1090`：任何 key 可调用，只返回该 key 自己写入的 `LiteLLM_AutoRouterSession` DB 汇总行，无记录 404；不返回 Redis 亲和状态）：新系统读 `smart_router_session_rollups`（主体为调用 key），字段 `{session_id, router, router_type, turns, last_model, spend, savings_estimated_turns, savings_estimated_actual_spend, saved_spend, baseline_spend, savings_estimated_baseline_spend, baseline_model, baseline_models}`；汇总异步刷新，尚无记录返回 404；路径 `GET /admin/v1/router-profiles/session?session_id=`（对任何已登录主体与 key 开放，供 `litellm statusline` 使用）。会话亲和状态（Redis `lgw:saff:*`）另提供 `GET /admin/v1/router-profiles/{id}/affinity?session_id=`（admin 视图，能力增强，**[设计方决定]**）。
 - `POST /auto_router/availability`：返回授权额度，`allowances[{key, limit, remaining, used_by_this_router, available}]`，数据来自 §8.17 的 limits。旧规则对等：非 admin 只能查本 team 中自己创建的路由器。
 - 以上全部对应到 `/admin/v1/router-profiles/*`。
 
@@ -5450,7 +5471,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 | `budgets` | 可复用的限额模板：创建、编辑、删除，挂到 end-user、key、team 上，修改模板后所有引用者同时生效 | `limit-policy-templates` | — | `/budget/new`、`/budget/update`、`/budget/delete`、`/budget/list`、`/budget/info` |
 | `caching` | 响应缓存：按模型组开关与 TTL、命中率分析、按 namespace 清空、Redis 依赖状态 | `model-groups/{id}/cache-policy`、`analytics/cache`、`POST cache/flush`、`system/dependencies` | 旧 UI 在此页有 premium 判断，具体特性待 §17 映射 | `/cache/settings(/test)`、`/cache/ping`、`/coordination_redis/settings(/test)`、`/global/activity/cache_hits` |
 | `change-password` | 修改本地密码 | `POST me/password` | — | `/user/password/change` |
-| `cost-optimization` | 成本优化。tab：用量；prompt caching（只写不读的请求，即"cache leakage"，以及受影响的 key）；prompt 压缩；auto router 基准；影子评估（启动、停止、查看） | `analytics/prompt-caching`、`analytics/prompt-caching/leaky-keys`、`plugins`（压缩插件实例）、`router-profiles/{id}/benchmarks`、`router-profiles/{id}/shadow-evals` | `smart_routing`（待核实） | `/cost_optimization/prompt_caching/requests`、`/user/daily/activity/aggregated/cache_leakage_keys`、`/auto_router/benchmarks`、`/auto_router/shadow_eval/*` |
+| `cost-optimization` | 成本优化。tab：用量；prompt caching（只写不读的请求，即"cache leakage"，以及受影响的 key）；prompt 压缩；auto router 基准；影子评估（启动、停止、查看） | `analytics/prompt-caching`、`analytics/prompt-caching/leaky-keys`、`plugins`（压缩插件实例）、`router-profiles/{id}/benchmarks`、`router-profiles/{id}/shadow-evals` | `auto_router`（仅超出数量上限的新建，§8.11.4） | `/cost_optimization/prompt_caching/requests`、`/user/daily/activity/aggregated/cache_leakage_keys`、`/auto_router/benchmarks`、`/auto_router/shadow_eval/*` |
 | `cost-tracking` | 计价设置：按 provider 或模型的 margin（加价）与 discount；"无价格模型拒绝调用"开关；成本估算器；价格覆盖；价格目录版本（查看、重载、激活、回退） | `cost-adjustments`、`settings/pricing`、`POST pricing/estimate`、`price-overrides`、`catalog-versions`（含 `refresh`） | — | `/config/cost_margin_config`、`/config/cost_discount_config`、`/config/block_requests_for_models_without_pricing`、`/cost/estimate`、`/reload/model_cost_map`、`/schedule/model_cost_map_reload` |
 | `guardrails` | guardrail 实例：增删改；provider 参数 schema；测试（apply）；CEL 规则测试；违禁词文件校验；team 提交的 guardrail 审批；realtime 测试 | `guardrails`（含 `approve`、`reject`）、`guardrails/test`、`guardrail-drivers`、`content-filter-lists`（含 `validate`）（§8.22.6） | scoped guardrail：`scoped_guardrails` | `/guardrails`、`/guardrails/{x}/info`、`/guardrails/apply_guardrail`、`/guardrails/test_custom_code`、`/guardrails/validate_blocked_words_file`、`/guardrails/submissions*`、`/guardrails/ui/*` |
 | `guardrails-monitor` | guardrail 效果：总览（触发率、拦截率、时延、费用）、单个 guardrail 详情与分布、日志钻取、评估设置、合规检查（EU AI Act、GDPR） | `analytics/guardrails`、`analytics/guardrails/{id}`、`request-logs?guardrail_id=`、`compliance-checks` | — | `/guardrails/usage/overview`、`/guardrails/usage/detail/{id}`、`/guardrails/usage/logs`、`/compliance/eu-ai-act`、`/compliance/gdpr` |
@@ -5463,7 +5484,7 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 | `model-insights` | 模型使用洞察：按日或按周的请求数、spend、token；top 模型的份额与环比 | `analytics/model-insights` | — | `/model-insights`（`model-insights/_components/modelInsightsData.ts`） |
 | `models-and-endpoints` | 模型组与 deployment：增删改、启停；凭证管理；健康检查（手动执行、最新状态、历史）；测试连接；价格目录来源与重载；按组的路由策略（fallback、重试、cooldown、亲和）；智能路由配置、测试与校验；passthrough endpoint；team 模型别名；访问组分配；K8s pod 发现；按模型的 spend | `model-groups`（含 `routing-policy`、`aliases`）、`deployments`（含 `test-connection`、`enable`、`disable`）、`credentials`、`deployments/{id}/health-checks`、`health/latest`、`catalog-versions`、`router-profiles`（含 `test-routing`、`validate`）、`passthrough-endpoints`、`grants`、`access-groups`、`deployments/{id}/k8s-pods`（§8.14.1）、`spend?group_by=resource` | — | `/model/new`、`/model/{x}/update`、`/model/delete`、`/v2/model/info`、`/credentials*`、`/health`、`/health/latest`、`/health/test_connection`、`/auto_router/test_routing`、`/auto_router/validate_complexity_router_config`、`/config/pass_through_endpoint*`、`/model/{id}/kubernetes_pods` |
 | `organizations` | 组织：增删改；成员（增、删、改角色）；组织级模型、限额、object 权限；组织下的 team | `organizations`、`organizations/{id}/members`、`grants?grantee_org=` | `org_management`（旧 OrganizationsPanel 有 premium 判断） | `/organization/new`、`/organization/info`、`/organization/member_*`、`/v2/organization/{id}` |
-| `playground` | 交互测试。模式：chat、对比（多模型并排）、agent builder、合规测试、SystemOne/decisions；端点覆盖 chat、responses、messages、images（生成、编辑）、audio（TTS、转写）、embeddings、realtime；可挂 MCP 工具、vector store、guardrail 和 policy | `POST me/playground-keys`；数据面 `/v1/{chat/completions,responses,messages,images/*,audio/*,embeddings,realtime}`、`/v1/mcp-rest/tools/*`；`POST policies/test-pipeline`、`POST guardrails/{id}/test`；decisions 见 §8.23（待核实） | — | `/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/v1/images/*`、`/v1/audio/*`、`/v1/embeddings`、`/v1/realtime`、`/v1/decisions`、`/v1/systemone`、`/utils/test_policies_and_guardrails` |
+| `playground` | 交互测试。模式：chat、对比（多模型并排）、agent builder、合规测试、SystemOne/decisions；端点覆盖 chat、responses、messages、images（生成、编辑）、audio（TTS、转写）、embeddings、realtime；可挂 MCP 工具、vector store、guardrail 和 policy | `POST me/playground-keys`；数据面 `/v1/{chat/completions,responses,messages,images/*,audio/*,embeddings,realtime}`、`/v1/mcp-rest/tools/*`；`POST policies/test-pipeline`、`POST guardrails/{id}/test`；decisions 见 §8.23.3（console 为数据面纯客户端，P0-R 已确认） | — | `/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/v1/images/*`、`/v1/audio/*`、`/v1/embeddings`、`/v1/realtime`、`/v1/decisions`、`/v1/systemone`、`/utils/test_policies_and_guardrails` |
 | `policies` | 策略引擎：policy 增删改与版本（草稿、发布、归档）；挂载（作用域）；解析；pipeline 测试；影响评估；模板（列表、LLM 补全 enrich、推荐 suggest、测试） | `policies`、`policies/{id}/versions`、`policies/{id}/status`、`policy-attachments`（含 `estimate-impact`）、`POST policies/resolve`、`POST policies/test-pipeline`、`policy-templates`（含 `enrich`、`suggest`、`test`） | — | `/policies*`、`/policy/templates*`、`/policies/attachments*` |
 | `projects` | 项目（team 下一层）：增删改；项目 key；项目模型配额 | `projects`、`keys?project_id=`、`budget-balances?scope_type=project` | `projects`（附录 A.3.12） | `LiteLLM_ProjectTable` 相关 `/project/*` |
 | `prompts` | prompt 管理：增删改；版本与环境；dotprompt 导入与转换；外部源同步状态 | `prompts`、`prompts/{id}/versions`、`POST prompts/convert`、`prompt-sources`（含 `sync`） | — | `/prompts*`、`/utils/dotprompt_json_converter` |
@@ -5471,17 +5492,26 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
 | `search-tools` | search tool：增删改；可用 provider 列表；连接测试 | `search-tools`（含 `test`）、`meta/search-providers` | — | `/search_tools*` |
 | `skills` | Claude Code 插件市场：注册、启停、删除；托管 skills | `claude-code-plugins`（§8.23.26）；数据面 `/claude-code/marketplace.json`（§8.23.16）；`skills`（§8.23.4） | — | `/claude-code/plugins*`、`/claude-code/marketplace.json` |
 | `tag-management` | tag：增删改（LimitPolicy、允许的模型、路由用途）；tag 用量 | `tags`、`spend?scope_type=tag` | — | `/tag/new`、`/tag/update`、`/tag/delete`、`/tag/list`、`/tag/info` |
-| `teams` | team：增删改；成员（含批量添加）；成员权限；成员级限额与重置；team 模型与别名；team 级 callback；team 元数据 schema；默认 team 设置；可自助加入的 team；team key；按成员拆分的 spend | `teams`、`teams/{id}/members`（含 `bulk`）、`teams/{id}/member-permissions`、`budget-adjustments`、`tenant-defaults/team`、`teams?joinable=true`、`spend?scope_type=team&group_by=user` | team callback：`scoped_callbacks`；成员预算：`member_budgets`（待核实） | `/team/*`、`/team/{t}/member/{u}/reset_spend`、`/team/{t}/member/{u}/reset_budget`、`/team/permissions_*`、`/team/metadata_schema`、`/get(update)/default_team_settings`、`/team/available`、`/team/spend/by_user` |
+| `teams` | team：增删改；成员（含批量添加）；成员权限；成员级限额与重置；team 模型与别名；team 级 callback；team 元数据 schema；默认 team 设置；可自助加入的 team；team key；按成员拆分的 spend | `teams`、`teams/{id}/members`（含 `bulk`）、`teams/{id}/member-permissions`、`budget-adjustments`、`tenant-defaults/team`、`teams?joinable=true`、`spend?scope_type=team&group_by=user` | team callback：`scoped_callbacks`；成员预算：**核心**（旧 `team_endpoints.py` 无成员预算的 premium 判定，§8.17.4 表 A 未列；预算属 §8.17.2 核心） | `/team/*`、`/team/{t}/member/{u}/reset_spend`、`/team/{t}/member/{u}/reset_budget`、`/team/permissions_*`、`/team/metadata_schema`、`/get(update)/default_team_settings`、`/team/available`、`/team/spend/by_user` |
 | `telemetry` | 产品遥测的开关和报告预览 | 是否实现见附录 A.4（§16.1）；实现时为 §8.23.12 的 `telemetry/settings`、`telemetry/reports` | — | `/telemetry/settings`、`/telemetry/ui_events*`、`/telemetry/reports` |
 | `tool-policies` | 工具注册表（MCP 工具与函数工具）：列表、默认策略（允许、拒绝、需审批）；按 key/team 覆盖；工具详情；调用日志；工具 spend | `tools`、`tools/{id}/policy`、`tools/{id}/overrides`、`request-logs?tool=`、`analytics/tools` | — | `/v1/tool/list`、`/v1/tool/policy(/options)`、`/v1/tool/{x}/detail`、`/v1/tool/{x}/logs`、`/v1/tool/{x}/overrides`、`/v1/tool/spend` |
 | `transform-request` | 请求转换预览：输入 OpenAI 格式请求与目标模型，展示发往上游的实际请求（URL、头、体，凭证已脱敏），不发送 | 数据面 `POST /v1/utils/transform_request`（附录 A.4.1，用 playground key，需 `transform_debug` 能力） | — | `/utils/transform_request` |
 | `ui-theme` | 主题色、logo、favicon | `ui-settings`（`theme`）、`PUT ui-settings/logo`、`PUT ui-settings/favicon` | `ui_branding` | `/get(update)/ui_theme_settings`、`/upload/logo`、`/get_logo_url`、`/get_favicon` |
-| `usage` | 用量分析。tab：cost、models、keys、users、mcp、endpoints、errors；实体视图：team、org、tag、customer、agent；user-agent 分析（DAU/WAU/MAU、按用户）；订阅账户（固定费用，与计量 spend 并列显示）；导出 | `spend`、`analytics/requests`、`analytics/errors`、`analytics/user-agents`、`subscription-accounts`、`spend/exports` | 组织/team 维度的高级报表：`advanced_usage_reports`（待核实） | `/user/daily/activity*`、`/team/daily/activity*`、`/tag/daily/activity*`、`/gateway/daily/activity`、`/gateway/errors/activity`、`/tag/{dau,wau,mau,distinct,summary}`、`/tag/user-agent/per-user-analytics`、`/subscription_accounts/*`、`/customer/*`、`/global/spend/report`（ENT） |
+| `usage` | 用量分析。tab：cost、models、keys、users、mcp、endpoints、errors；实体视图：team、org、tag、customer、agent；user-agent 分析（DAU/WAU/MAU、按用户）；订阅账户（固定费用，与计量 spend 并列显示）；导出 | `spend`、`analytics/requests`、`analytics/errors`、`analytics/user-agents`、`subscription-accounts`、`spend/exports` | 核心（§8.11.8：spend 报表不设 FeatureId） | `/user/daily/activity*`、`/team/daily/activity*`、`/tag/daily/activity*`、`/gateway/daily/activity`、`/gateway/errors/activity`、`/tag/{dau,wau,mau,distinct,summary}`、`/tag/user-agent/per-user-analytics`、`/subscription_accounts/*`、`/customer/*`、`/global/spend/report`（ENT） |
 | `users` | 用户：增删改；批量创建与批量更新；角色；邀请；默认内部用户设置；用户详情（key、team、spend） | `users`（含 `bulk-create`、`bulk-update`）、`meta/roles`、`invitations`、`tenant-defaults/user` | 用户数受 `limits.users` 限制 | `/user/new`、`/user/update`、`/user/bulk_update`、`/user/delete`、`/user/list`、`/user/available_roles`、`/invitation/new`、`/get(update)/internal_user_settings` |
 | `vector-stores` | vector store：登记外部索引或创建托管 store；编辑、删除；RAG 导入；检索测试；凭证 | `vector-stores`（管理注册表）；数据面 `/v1/vector_stores*`、`/v1/rag/ingest`；`credentials` | 托管 vector store：`managed_vector_stores` | `/vector_store/*`、`/rag/ingest`、`/v1/indexes` |
 | `workflows` | workflow run 列表、详情、事件流与消息 | `workflow-runs`（管理只读视图）；数据面 `/v1/workflows/runs*` | — | `/v1/workflows/runs*` |
 
 **C. 各页共用的 API**：`me`、`GET /ui/v1/config`、`POST /auth/v1/logout`；选择器统一使用资源 list 接口的 `?q=` 前缀搜索与 `fields=` 精简投影（旧 `/user/filter/ui`、`/key/aliases`、`/v2/team/list` 的用途）。
+
+**D. 跨页面组件：Aria 管理助手**（对等旧 `ui/litellm-dashboard/src/components/liteadmin/`：`LiteAdmin.tsx`、`agent.ts`、`operations.ts`、`toolResults.ts`；P0-R R1-c N4，**[设计方决定]**）
+
+- 范围：console 内置的聊天助手，**纯前端**，不新增后端接口。只使用现有 `/admin/v1` 资源与数据面 chat（会话凭证调 `GET /v1/models` 与 `POST /v1/chat/completions`），调用经各资源自身的 RBAC 判定。旧系统挂在 home 与 usage 页（`HomePage.tsx:11,44`、`UsagePageView.tsx:74`），快捷键 Meta/Ctrl+J，每用户可在浏览器本地关闭（`useDisableLiteAdmin.ts`）；默认模型按正则 `sonnet-5[-.]5` 优先选 anthropic 的 chat 模型（新系统改为从调用者可见模型中选择，可由用户切换）。
+- 两种模式：
+  - **只读用量问答**：对所有 console 角色开放，属**核心**。工具对应旧 `operations.ts` 的用量类调用（旧 `/user|team|tag/daily/activity/aggregated`、`/spend/logs/ui`、`/global|team|key/spend/report`），新系统映射到 `spend`、`analytics/*`、`request-logs`，可见范围受调用者 RBAC 限制。
+  - **管理（变更）模式**：key、team、user、budget 的增删改，映射到 `keys`、`teams`、`users`、`budget-adjustments` 等资源；**每次变更先弹确认卡，用户确认后才执行**，变更写审计（与直接调用 API 相同）。旧系统仅 `premiumUser === true` 且非 view-only 的 proxy admin 可用（`LiteAdmin.tsx:67`）；新系统由 `FeatureId` `console_admin_assistant` 门控（§8.17.4 表 C，未授权退回只读问答），且要求调用者本身具备相应资源的写权限。
+- 与另外两件事的边界：不同于外部 Slack 管理 agent 的绑定桥（`liteadmin.py`，不移植，§8.17.4 表 B），也不同于把管理 API 暴露为 MCP 工具的 `admin_mcp`（§8.17.4）。
+- 助手自身的 LLM 调用是调用者的普通数据面请求，按调用者身份准入与计费。
 
 #### 8.25.3 控制台验收
 
@@ -5784,7 +5814,6 @@ infra-postgres RequestLogWriter（每实例 1 个任务）
 | `search_tools` | search tool（§8.23.9） |
 | `telemetry_reports` | 产品遥测报告（§8.23.12，是否实现见附录 A.4） |
 | `workflow_runs`、`workflow_events`、`workflow_messages` | workflow run（§8.23.14） |
-| `roi_workspaces`、`roi_pr_estimates`、`roi_reports`、`roi_sync_runs` | ROI calculator（§8.23.15） |
 | `claude_code_plugins` | Claude Code 插件市场条目（§8.23.16） |
 | `subscription_accounts` | 订阅制 provider 账户的固定费用（§8.23.20） |
 | `ui_plugins` | 嵌入控制台的外部应用（§8.23.21） |
@@ -5792,7 +5821,7 @@ infra-postgres RequestLogWriter（每实例 1 个任务）
 | `connected_apps`、`connected_app_nonces` | 外部应用快速连接（§8.23.24，是否实现见附录 A.4） |
 | `router_profiles`、`router_profile_embeddings` | 智能路由配置与路由表 embedding（§8.24.1、§8.24.2） |
 | `adaptive_router_cells`、`adaptive_router_sessions` | adaptive router 状态（§8.24.4） |
-| `smart_router_session_rollups`、`autorouter_baseline_comparisons`、`autorouter_baseline_observations` | 节省估算与基线（§8.24.7） |
+| `smart_router_session_rollups`、`smart_router_daily_rollups`、`autorouter_baseline_comparisons`、`autorouter_baseline_observations` | 节省估算与基线（§8.24.7） |
 | `shadow_eval_jobs`、`shadow_eval_attempts`、`shadow_eval_funnel` | 影子评估（§8.24.7） |
 | `provider_budgets` | provider 预算路由窗口配置（§8.24.8） |
 | `spend_capture_checks` | spend 捕获率核对结果（附录 A.3.10 #22） |
@@ -5814,7 +5843,7 @@ infra-postgres RequestLogWriter（每实例 1 个任务）
 | `cost_adjustments` | 按 provider 或模型组的 margin 与 discount，带生效区间，写入时生成不可变版本行（§8.8） |
 | `user_provider_connections` | 用户个人的 provider 凭证或 OAuth 连接，team DEK 加密 |
 | `tools`、`tool_policies`、`tool_policy_overrides` | 工具注册表与策略（§8.11.5） |
-| `compliance_reports` | 合规检查结果（规则行为待核实，§8.23.22） |
+| `compliance_reports` | 合规检查结果（规则见 §8.23.22） |
 
 
 可变业务实体含 created_at、updated_at、version，追加账本与事件使用各自不可变标识，不套用实体更新规则。keys/teams/users/orgs/responses 支持 deleted_at，账本和幂等墓碑不得经管理删除接口移除
@@ -5825,18 +5854,20 @@ Redis 键空间统一前缀 `lgw:`，同一限流作用域使用 hash tag `{scop
 
 ## 10. 非功能需求 **[设计方决定，待基准验证]**
 
+> **门槛已冻结（P0-R）**：本节目标的测量方法、硬件与拓扑、负载模型、判定公式与初值见 `docs/adrs/adr_007_performance_gates_and_benchmark_baseline.md`（G1–G9），它是本节的冻结发布门槛。门槛数值为初值，P2 首次实测后只能经 ADR 修订，不能测试后降低阈值。下表"计划阶段冻结"的各项均以 ADR 007 为准。
+
 | 指标 | 目标 |
 |---|---|
-| 网关自身开销 | 原 p50 < 1 ms、p99 < 5 ms @ 2,000 RPS 目标撤回，计划阶段测量含 PG 同步提交的端到端开销并冻结发布门槛，禁止扣除 DB 时间 |
-| 流式首字节附加时延 | 包含准入和 dispatched 提交，计划阶段按数据库 RTT 与同租户账户争用实测并冻结门槛 |
+| 网关自身开销 | 原 p50 < 1 ms、p99 < 5 ms @ 2,000 RPS 目标撤回，测量含 PG 同步提交的端到端开销，禁止扣除 DB 时间；门槛为 ADR 007 G1（按形态的公式与初值） |
+| 流式首字节附加时延 | 包含准入和 dispatched 提交；门槛为 ADR 007 G2（xtask TTFB 探针测量），同租户热点账户吞吐为 G3 |
 | 关键路径往返预算 | 见下方按管道形态的逐步清单。计划阶段按此清单建模延迟，必选项之外的新增往返需设计评审 |
-| outbox 排序器吞吐 | 单批 5000 行事务的时延与每秒事件数，计划阶段按目标吞吐冻结门槛（§8.19.3） |
-| 单实例内存 | 空载 < 150 MB |
+| outbox 排序器吞吐 | 目标入口吞吐 **5,000 events/s**（§8.19.3）；单批 5000 行事务时延、饱和吞吐与目标速率下的滞后为 ADR 007 G6a–G6c |
+| 单实例内存 | 空载 < 150 MB（ADR 007 G7） |
 | 计费责任 | 已确认提交不丢，每次上游尝试均有 PG 意图，未知结果保留 uncertain 及预占，恢复不能重复结算，依赖 §4.1 的 PG 持久性条件 |
 | 可用性 | 实例无本地权威状态，Redis 故障按功能降级，PG 无法持久提交时停止新计费调用，优先保证预算和账本正确性 |
-| 启动 | < 2 s 可服务（目录快照内嵌） |
+| 启动 | < 2 s 可服务（目录快照内嵌；ADR 007 G8） |
 
-**关键路径往返清单**：
+**关键路径往返清单**：下列各表的"PG"列对写事务计的是**同步复制提交**次数（每个事务一次 COMMIT 往返），不是语句往返，只读查询（轮询 GET、Resource GET/list）计的是只读语句数、无提交；每个事务内的语句数另按 ADR 007 §1 的语句上限 `n_tx`（含 `budget_accounts` 加锁后的语句上限）预算，实现不得超出。
 
 **Call 形态**（一次计费请求，按 §4.2 步骤；"必选"为每个请求都发生，"条件"为满足条件才发生）：
 
@@ -5877,7 +5908,7 @@ Redis 键空间统一前缀 `lgw:`，同一限流作用域使用 hash tag `{scop
 | 后台：dispatch | — | 1 | — | 必选，非客户端关键路径 |
 | 后台：事件批量写入 | 每批 1 次 publish（非阻塞） | 每 250ms / 64 事件 1 次 | — | 必选 |
 | 后台：结算 + 资源终态 | — | 1 | 1（上游流） | 必选 |
-| 轮询 GET | — | 1（资源行 + 事件折叠） | — | 每次 |
+| 轮询 GET | 1（闸门，与 Resource GET 一致，ADR 007 §1） | 1（只读语句：资源行 + 事件折叠，无提交） | — | 每次 |
 | 流式续传 GET | 订阅 1 | 1 + 每次唤醒 1 | — | 每次 |
 | 取消 | — | 1（含 NOTIFY） | 执行者侧取消上游 | 条件 |
 
@@ -5914,20 +5945,20 @@ Redis 键空间统一前缀 `lgw:`，同一限流作用域使用 hash tag `{scop
 | 删除 | 2 | 2（写 deleting、写 deleted）+ 失败绑定交给补偿任务 | N（并行） | 每次 |
 | 存储计量（后台每日） | — | 每资源 1（`accrue`） | 0–1（读取大小） | 后台 |
 
-每个条件项都必须在压测（§11）中单独计量；Session 形态的"每回合结束合并事务"时延与 AsyncJob 轮询吞吐（每实例每分钟领取作业数）作为新增发布门槛项在计划阶段冻结。
+每个条件项都必须在压测（§11）中单独计量；Session 形态的"每回合结束合并事务"时延与 AsyncJob 轮询吞吐（每实例每分钟领取作业数）作为新增发布门槛项已冻结为 ADR 007 G4、G5；未决 operation 积压为 G9。
 
 ## 11. 测试策略
 
 - **入口**：唯一 `cargo test --profile release-fast --test test_suite`。`tests/test_suite/` 是 workspace 中一个独立的 package（`litellm-test-suite`，`publish = false`），在其 `Cargo.toml` 中声明唯一的 `[[test]] name = "test_suite"`，内部按被测 crate 分模块，覆盖单元与集成测试；生产代码中无 `#[cfg(test)]` 模块。
 - **测试只经 pub API**：domain 的规则函数设计为 pub 纯函数。**计费、准入、预算、Responses 存储一律用 testcontainers 上的真实 PG 与 Redis 测试，不提供内存版 `BillingRepo` 等财务语义的第二份实现**（内存版测不到真实的锁与隔离级别，也违反 §2.3 的"同一能力多实现"）。只有与事务语义无关的 port（`Clock`、`IdGen`）可在测试中替换。
 - **测试辅助 crate**：需要在测试中访问的 app 内部组件（router 选择、桥接器）通过独立的 dev-only crate `litellm-test-support` 暴露，它只被 `litellm-test-suite` 依赖，不出现在 server 的依赖图中（CI 依赖检查强制），因此 `cargo build --all-features` 不会把它编进生产二进制。
-- **凭证与录制**：15 个样板 provider 的真实凭证由用户提供 **[决定]**，计划中设"凭证配置 + 真实响应录制"前置里程碑；录制文件脱敏后入库。附录 A.1 其余约 200 个 provider 的真实凭证**同样全部由用户提供 [决定]**（含搜索、向量库、媒体类等付费服务）。实现计划为每个 provider 家族设"凭证配置 + 真实响应录制"里程碑，凭证到位是该家族进入验收的前置条件；附录 A.1 增加"凭证就绪"列跟踪。
+- **凭证与录制**：15 个样板 provider 的真实凭证由用户提供 **[决定]**，计划中设"凭证配置 + 真实响应录制"前置里程碑；录制文件脱敏后入库。录制目录布局（ADR 010）：`tests/test_suite/fixtures/replay/<provider>/<family>/<mode>/<sample_id>/` 下存 `request.json`（客户端请求）、`exchange.*`（每次尝试的出站请求与上游响应）与经审阅的 `expect.toml`，每个录制批次另有 `manifest.toml`（批次信息、O2 对账记录与豁免记录）；入库前替换授权头、cookie、URL 中的 key 与账户/组织/项目 id 为固定占位符，并以 secret 模式扫描，命中即构建失败；只使用本项目自己的录制，不引入第三方数据集或参考仓库的 cassette。附录 A.1 其余约 200 个 provider 的真实凭证**同样全部由用户提供 [决定]**（含搜索、向量库、媒体类等付费服务）。实现计划为每个 provider 家族设"凭证配置 + 真实响应录制"里程碑，凭证到位是该家族进入验收的前置条件；附录 A.1 增加"凭证就绪"列跟踪。
 - **零 Python 门禁**（§2.4）：CI 中的 `xtask zero-python` 扫描仓库文件与容器镜像，构建与测试在不含 Python 解释器的镜像中执行，任一命中即失败。
 - **对等矩阵门禁**：`xtask parity` 校验附录 A 中每一项都是"已验收"或带审阅理由的"不适用"，并核对每个"已验收"项有对应的 test_suite 用例 id，否则失败。
 - **覆盖率**：domain（authz、限额判定、成本计算、周期计算、Usage 归一化、状态迁移、结算依据矩阵、cooldown 触发规则、滑动窗口算法）要求 100%；按用户规范中"风控/订单类关键业务模块 100%"的要求，`app::admission`、`app::billing`、`app::router` 也要求 100%；app 其余部分 ≥ 90%。
 - **算法单一实现**：限流滑动窗口、cooldown 触发、预算判定的算法只在 domain 中实现一次（pub 纯函数）。Redis Lua 脚本只做原子封装，用同一组表驱动用例在 testcontainers 的真实 Redis 上运行，与 domain 结果逐项对照；Redis 降级时的进程内计数器直接调用 domain 算法。不允许出现第三套独立实现。
 
-**Provider 与发布门禁**。本地模式允许缺凭证的 live 用例标记 skipped，必须在结果中列出原因，不能算通过。发布仍使用唯一 cargo test 入口，通过 `LITELLM_TEST_MODE=release` 选择严格模式，预检附录 A.1 的**全部** provider、通用适配器、其声明的每个协议族、流式与非流式能力。**分层门禁 [设计方决定]**：每次发布对全部 provider 运行真实录制回放；live 用例按 canary 每晚运行，结果在 72 小时内有效；耗时长或费用高的异步族（batch 24 小时窗口、fine-tune、video）按计划周期运行，结果在 7 天内有效；provider 下线、地域不可用时经审阅记为"不适用（provider 下线）"并从门禁移除；测试开销经网关自身计费与预算管理。适用的 live 用例、官方 SDK 契约测试或故障恢复测试缺依赖、缺凭证、跳过或失败，入口均返回非零。能力不适用项由受审阅的矩阵声明，不能运行时静默跳过。发布报告记录 tip SHA、镜像摘要、配置版本、SDK 锁定版本、模型目录版本与每项实际执行结果
+**Provider 与发布门禁**。本地模式允许缺凭证的 live 用例标记 skipped，必须在结果中列出原因，不能算通过。发布仍使用唯一 cargo test 入口，通过 `LITELLM_TEST_MODE=release` 选择严格模式，另有第三种模式 `LITELLM_TEST_MODE=record`：运行 live 用例并由网关出站 HTTP 层保存每次尝试的出站请求与原始上游响应，用于生成离线回放样本（`docs/adrs/adr_010_offline_replay_acceptance.md` §3）；预检附录 A.1 的**全部** provider、通用适配器、其声明的每个协议族、流式与非流式能力。**分层门禁 [设计方决定]**：每次发布对全部 provider 运行真实录制回放；live 用例按 canary 每晚运行，结果在 72 小时内有效；耗时长或费用高的异步族（batch 24 小时窗口、fine-tune、video）按计划周期运行，结果在 7 天内有效；provider 下线、地域不可用时经审阅记为"不适用（provider 下线）"并从门禁移除；测试开销经网关自身计费与预算管理。适用的 live 用例、官方 SDK 契约测试或故障恢复测试缺依赖、缺凭证、跳过或失败，入口均返回非零。能力不适用项由受审阅的矩阵声明，不能运行时静默跳过。发布报告记录 tip SHA、镜像摘要、配置版本、SDK 锁定版本、模型目录版本与每项实际执行结果
 
 **协议一致性**。MCP 互操作矩阵（5 个协议版本 × 3 种下游传输，§8.10.3）、限流器行为差异用例（附录 A.3.3.1）、控制台端到端用例（Playwright，§8.25.3）、VS Code 扩展与 Terraform provider 的验收测试（§8.27.2、§8.27.3）同样由 test_suite 以子进程方式拉起。Rust test_suite 启动网关并调用独立 Node 测试进程，使用真实的 [OpenAI TypeScript SDK](https://developers.openai.com/api/docs/libraries) 和 [Anthropic TypeScript SDK](https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/typescript)，版本固定在锁文件中，不依赖 Python。HTTP 请求录制回放只是适配器测试，不能替代 SDK 的反序列化、流解析、工具循环、取消和 Responses 续接验证。SDK 支持情况核对日期为 2026-10-31
 
@@ -5996,7 +6027,7 @@ Redis 键空间统一前缀 `lgw:`，同一限流作用域使用 hash tag `{scop
 | 追加 provider spec：`unverified` 声明输出上限、spec 内容变化后的证明 | `unverified` 在硬预算作用域不可用；内容变化使证明失效，回到 `unverified` 行为（§7.4.6） |
 | 桥接矩阵 18 个桥接器的有损字段表 | 每行至少一条真实录制用例，`reject`/`drop` 行为与有损计数符合 §7.5.3 |
 
-**压力验收**。使用 oha/k6 测量包含 PG 同步提交的端到端开销，覆盖同组织热点账户和多组织负载。计划阶段先冻结目标、硬件、数据库 RTT、同步复制拓扑及负载模型，再决定是否通过发布门槛，不能测试后降低阈值。另检查未决 operation 的数量、最老年龄和恢复耗时，确保容量限制与告警能阻止无限积压
+**压力验收**。工具为 k6（`constant-arrival-rate` 开环执行器，避免协调遗漏，版本记入每次运行报告）加 `xtask` 中的 Rust TTFB 探针（k6 无法为 SSE 首个内容事件打时间戳；hyper + HdrHistogram），Session 合并事务与 outbox 批次从 100% 采样的原始 span 测量。测量包含 PG 同步提交的端到端开销，覆盖同组织热点账户和多组织负载。目标、硬件、数据库 RTT、同步复制拓扑、负载模型与门槛 G1–G9 已于 P0-R 冻结（`docs/adrs/adr_007_performance_gates_and_benchmark_baseline.md`），不能测试后降低阈值；压测脚本在 P2 实现。另检查未决 operation 的数量、最老年龄和恢复耗时，确保容量限制与告警能阻止无限积压
 
 ## 12. 移植矩阵（官方 crate → 新 crate）
 
@@ -6036,10 +6067,10 @@ Redis 键空间统一前缀 `lgw:`，同一限流作用域使用 hash tag `{scop
 1. 附录 A 对等矩阵 100% 为"已验收"或带审阅理由的"不适用"（`xtask parity`，§11）。
 2. 零 Python 门禁通过（§2.4，`xtask zero-python`）。
 3. §11 严格发布模式全部通过，包括附录 A.1 全部 provider 的验收（凭证由用户提供，§11）、官方 SDK 契约测试、故障注入与压测（含同步提交）。
-4. **离线回放验收 [设计方决定，全量对等修订]**：用户没有历史生产数据，也不存在可镜像的旧系统生产流量（用户决定），因此不做在线影子流量。改为离线回放已录制的真实 `(request, upstream response)` 对：覆盖无状态族（chat、messages、embeddings、images、audio、rerank 等），逐项对比路由决策、错误映射、用量归一化与成本计算，偏差超过阈值的条目必须修复或在矩阵中记录理由。有状态族（Responses 续接与 background、realtime、MCP 会话、batches、files、托管资源）在预发环境做完整的上线演练，用真实 provider 验收。
+4. **离线回放验收 [设计方决定，全量对等修订]**：用户没有历史生产数据，也不存在可镜像的旧系统生产流量（用户决定），因此不做在线影子流量。改为离线回放已录制的真实 `(request, upstream response)` 对：覆盖无状态族（chat、messages、embeddings、images、audio、rerank 等），逐项对比路由决策、错误映射、用量归一化与成本计算，偏差超过阈值的条目必须修复或在矩阵中记录理由。有状态族（Responses 续接与 background、realtime、MCP 会话、batches、files、托管资源）在预发环境做完整的上线演练，用真实 provider 验收。覆盖范围、预言机（O1 经审阅的 `expect.toml`、O2 provider 自身的用量/成本导出对账）、单元 `(provider, family, mode)` 的最少样本数、比较字段 F1–F10 与易变字段清单、偏差阈值（O1 精确 0 偏差，O2 按公式）、通过判定与豁免流程已于 P0-R 冻结，以 `docs/adrs/adr_010_offline_replay_acceptance.md` 为验收标准：豁免只能锚定到附录 A 的"不适用"行或已编号的设计条目，批准人为用户或其代理人且不得是提议人；全部单元的录制须在切换前 90 天内完成；有状态族按 ADR 010 §8 以 `record` 模式在预发演练验收。
 5. 新系统中已建立全部组织、团队、模型、凭证与授权文件，并完成内部流量灰度（灰度期间的租户只在新系统中使用）。
 
-**对等基线冻结 [设计方决定]**：附录 A 取自参考仓库 `main` 的 `a713ed6bab`（2026-10-31）。实现期间上游 Python 仍在演进，为避免对等目标持续移动：以该 commit 为对等基线；每季度对上游新增能力做一次增量分诊（纳入或记为不适用），结果写入附录 A；在计划中设"对等冻结日"，此后上游新增能力不再进入本次上线的门禁。
+**对等基线冻结 [设计方决定]**：附录 A 取自参考仓库 `main` 的 `a713ed6bab`（2026-10-31）。实现期间上游 Python 仍在演进，为避免对等目标持续移动：以该 commit 为对等基线；每季度对上游新增能力做一次增量分诊（纳入或记为不适用），结果写入附录 A；在计划中设"对等冻结日"，此后上游新增能力不再进入本次上线的门禁。回放录制的 90 天新鲜度窗口与对等冻结日在路线图 P12 中一并排期（ADR 010）。
 
 **上线 [决定：不做迁移，无历史数据]**：用户没有历史数据，因此不存在数据迁移、预算期初余额、在途异步作业或历史 spend 的处置问题，上线即新系统首次投入生产。客户端配置新系统的 base URL 与新 key；若环境中存在任何试用中的 Python LiteLLM 实例，在上线的同一维护窗口内停止。
 
@@ -6074,6 +6105,8 @@ V1 为单区域部署；跨区域主备不在 V1 范围，扩展点为 PG 跨区
 ## 14. ADR 清单（实现阶段写入 `docs/adrs/`）
 
 下表编号仅用于本设计引用，正式 ADR 编号接续已有目录，不覆盖既有 usage ADR
+
+P0-R 已写入的正式 ADR：`adr_007`（性能门槛与基准基线，§10、§11、§15）、`adr_008`（MCP 会话恢复，对应下表 ADR-019 的实现方案，§8.10.3、§8.10.5）、`adr_009`（SAML 库选择，§8.21.4）、`adr_010`（离线回放验收，§11、§13）。
 
 | ADR | 决定 |
 |---|---|
@@ -6128,12 +6161,12 @@ V1 为单区域部署；跨区域主备不在 V1 范围，扩展点为 PG 跨区
 | 约 190 个非样板 provider 的真实凭证 | 中 | 用户已决定全部提供（§11）；风险转为凭证到位的时间与费用，按家族里程碑跟踪，任一 provider 凭证缺失即阻塞其验收与最终切换 |
 | 旧系统中依赖用户 Python 代码的扩展（自定义 callback、custom_code guardrail、自定义认证） | 中 | 以 webhook 与 CEL 取代（§8.19、§8.20、§8.21）；使用方需在切换前改造，切换前清点在用情况 |
 | 企业能力只能黑盒重新实现 | 中 | 依据公开文档与接口行为设计，附录 A 中 `[ENT]` 项单独评审，禁止参考 `enterprise/` 代码 |
-| 盘点盲区（运行时注册的路由、未登记的 callback、待核实的平台功能） | 中 | 附录 A 中标为"待核实"，实现计划第一阶段逐项读源码确认 |
+| 盘点盲区（运行时注册的路由、未登记的 callback、需确认的平台功能） | 中 | 已于 P0-R 逐项读源码确认（R1-a/R1-b/R1-c 发现文件；附录 A.2 新增 11 条运行时注册路由与生效者表），结论已回写正文与附录 A |
 | Gemini / Azure OpenAI / Cohere / embeddings 需新写 | 中 | 排在 provider 阶段前部；参考 Python 实现的行为（只读参考，不复刻其结构） |
 | Responses 状态链展开放大 input（长链 → 大请求、高成本） | 中 | 快照深度与输入容量限制，硬预算按 §8.2 的费用上界预占 |
 | "删除重建"DDL 规范与生产账本保留的张力 | 中 | §9 DDL 变更流程：备份 → 重建 → 转换脚本恢复 → 校验 |
 | 多实例下限流/预算的并发正确性 | 高 | 限流使用 Redis Lua，财务使用 PG 事务，验证并发及崩溃恢复 |
-| 同租户预算账户争用与同步复制延迟 | 高 | 在计划阶段实测并冻结性能门槛，不以异步记账绕过。同一组织的每个计费请求在准入和结算时都要锁 org/team 级 `budget_accounts` 行，高并发下在热行上串行化。若实测不达标，备选方向是账户分片（一个逻辑账户拆为 k 个子账户，额度按片切分并在片间再平衡），该方案会改变 §8.2 的判定逻辑，需单独设计评审后才能采用 |
+| 同租户预算账户争用与同步复制延迟 | 高 | 门槛已于 P0-R 冻结为 ADR 007 G3（同租户热点账户吞吐），不以异步记账绕过；ADR 007 估计包络下热点组织上限约 200 计费请求/s，G3 是最可能不通过的门槛，P2 早期即测量（路线图 P2）。G3 失败时按 ADR 007 §7 区分：效率 < 0.7 先修实现，≥ 0.7 触发下述分片评审。同一组织的每个计费请求在准入和结算时都要锁 org/team 级 `budget_accounts` 行，高并发下在热行上串行化。若实测不达标，备选方向是账户分片（一个逻辑账户拆为 k 个子账户，额度按片切分并在片间再平衡），该方案会改变 §8.2 的判定逻辑，需单独设计评审后才能采用 |
 | 每个计费请求 3 次同步复制的 PG 事务 | 高 | 计入 §10 的往返预算并在压测中单列；不合并 reserved 与 dispatched（合并后崩溃时无法区分"未发送"与"可能已执行"） |
 | Codex 加密 reasoning 与跨 deployment 路由 | 中 | §8.3 连续性域 + AEAD 来源编码；域内全部不可用时按配置剥离或报错 |
 | MCP 有状态会话的多实例复杂度 | 中 | 会话元数据外置 Redis、流跨实例转交、`Last-Event-ID` 续传（§8.10），在故障注入测试中覆盖实例下线 |
@@ -6142,10 +6175,10 @@ V1 为单区域部署；跨区域主备不在 V1 范围，扩展点为 PG 跨区
 | 硬预算上界过于保守导致频繁 402 | 中 | 优先使用 provider count_tokens 作为输入上界（§7.2）；压测中统计预占/实际费用比 |
 | billing_operations 主表膨胀 | 中 | 围栏期限后归档（§8.7.1），主表只保留近期与未决记录 |
 | 删除 Python 代码后参考不便 | 低 | 主 checkout 保持 `main`；移植矩阵逐项注明来源路径 |
-| `rmcp` 对 Redis 会话恢复的接口支持不足 | 中 | 在 `infra-mcp` 内实现自定义 `SessionManager`，实现计划第一阶段原型验证（§8.10.5） |
+| `rmcp` 对 Redis 会话恢复的接口支持不足 | 中 | P0-R 已原型验证（rmcp 3.8.0，ADR 008）：rmcp 自带扩展点不足以防止跨会话回放（S7）与双持有者（S8），在 `infra-mcp` 内实现包装 `LocalSessionManager` 的 `GatewaySessionManager` 加 Redis 存储与 axum 所有权层（§8.10.5）；真实 Redis 与实例 kill 场景为 P7 后续测试 |
 | stdio 包模式（npm/pypi/deno）的供应链风险 | 中 | 精确版本 + integrity + runner 的镜像代理 + egress 默认拒绝（§8.10.13） |
-| SAML 依赖 libxml2、xmlsec1、OpenSSL 等 C 库 | 中 | 纳入 CVE 监控；第一阶段评估 `samael` 维护状态，备选为基于 xmlsec1 的薄 FFI 封装（§8.21.4） |
-| outbox 排序器单写者成为事件吞吐瓶颈 | 中 | 单批 5000 行、预计单事务 < 50 ms，计划阶段按 §10 基准冻结门槛；leader 切换期间事件只在 outbox 堆积（§8.19.3） |
+| SAML 依赖 libxml2、xmlsec1、OpenSSL 等 C 库 | 中 | 纳入 CVE 监控；P0-R 已评估并选定 `samael =0.0.22`（ADR 009），以网关自有 `SamlVerifier` 包装与 10 项防线兜底，xmlsec1 薄 FFI 封装为有明确触发条件的备选，P6 开始时复评（§8.21.4） |
+| outbox 排序器单写者成为事件吞吐瓶颈 | 中 | 单批 5000 行、预计单事务 < 50 ms；目标 5,000 events/s，门槛已冻结为 ADR 007 G6a–G6c；leader 切换期间事件只在 outbox 堆积（§8.19.3） |
 | 异步作业与托管资源的 provider 侧状态与网关不一致（作业丢失、资源残留） | 中 | 轮询 fencing、deadline 转 uncertain、补偿任务与 `orphaned` 告警，人工核对可定位 provider 作业（§8.18.6、§8.18.7） |
 | 离线授权无法对抗有 DB 超级用户权限、有意篡改全部追加表的运营者 | 低 | 只保证意外或随意的回拨可被发现，用短有效期授权限制滥用时长（§8.17.7） |
 
@@ -6309,7 +6342,7 @@ V1 为单区域部署；跨区域主备不在 V1 范围，扩展点为 PG 跨区
 
 以下 9 项原为待定。2026-11-01 用户授权设计方直接决定并进入实现（"完成直接写计划，按照 tdd subagent 方式执行计划，不用我再批准"），各项已在正文相应位置改为 **[设计方决定，经用户授权代决 2026-11-01]**，用户可随时推翻：
 
-1. 附录 A.2 中 30 条源码定义但未接入旧 app 的路由（主要是 ROI calculator）：按死代码记为不适用，还是把其能力纳入对等范围（默认：保持待核实，§8.23.15 的设计不受影响）。 → 已决定：不适用（旧系统未挂载）；可达的 ROI 能力仍按 §8.23.15 实现。
+1. 附录 A.2 中 30 条源码定义但未接入旧 app 的路由（主要是 ROI calculator）：按死代码记为不适用，还是把其能力纳入对等范围。 → 已决定：不适用（旧系统未挂载）。P0-R（R1-c N1）进一步确认 ROI calculator 已于参考源提交 `eeb192d4a7`（对等基准 `a713ed6bab` 的祖先）正式退役，旧系统可达的 ROI 能力为零，§8.23.15 整节改为不适用，相关表、任务、凭证类型与 `roi/*` 资源已删除；对等目标以 `a713ed6bab` 为准。若需该能力，按新增能力从 git 历史重新设计。
 2. Lens 远程适配：记为不适用，还是按 §8.23.13 实现（附录 A.4）。 → 已决定：不适用；由请求日志、内置基础 trace 浏览与用户自有 OTel 后端取代。
 3. 产品遥测：记为不适用，还是按 §8.23.12 实现（附录 A.4）。 → 已决定：不适用（不向厂商回传数据）。
 4. Moyai quick-connect：记为不适用，还是按 §8.23.24 实现（附录 A.4）。 → 已决定：不适用（只对接 BerriAI 外部产品，无公开契约）。
@@ -6324,11 +6357,12 @@ V1 为单区域部署；跨区域主备不在 V1 范围，扩展点为 PG 跨区
 - 各 crate 内部模块划分、私有类型命名。
 - 具体退避参数默认值、缓存容量默认值（需写入示例配置并文档化）。
 - console 的页面结构与组件库（遵循 OpenAPI 生成的类型）。
-- 压测工具与脚本的具体选择，PG 拓扑和性能门槛须在实现计划批准前冻结
-- provider 费用上界与未知用量核对能力矩阵，必须在对应适配器实现前确认，不得以普通估算代替硬预算契约
-- 附录 A 与正文中仍标为"待核实"或"未核实"的事实（例如 §8.18.0 中的旧行为、§8.19.2 的少数 callback 端点、`conduct` guardrail 的底层 API、§8.23.22 的合规规则、§8.23.21 的 UI 插件安全模型、附录 A.2 的运行时注册路由与多处定义路由的生效者），必须在实现计划第一阶段读源码确认行为与范围，再更新矩阵
-- §8.17.4 表 B 中标 [待核实] 的四项 `enterprise/` 能力到 `FeatureId` 的归类（只按文件名与公开行为确认，不读代码）
-- 离线回放验收的覆盖范围、偏差阈值与对比字段（§13），在计划阶段冻结
+- 压测脚本的具体实现（P2，首个可测阶段）。**已于 P0-R 完成**：工具选型（k6 开环 + xtask TTFB 探针）、PG 拓扑、负载模型与性能门槛 G1–G9 已冻结（`docs/adrs/adr_007_performance_gates_and_benchmark_baseline.md`，§10、§11）；门槛数值为初值，P2 首次实测后只能经 ADR 修订，不得无记录放宽
+- provider 费用上界与未知用量核对能力矩阵，必须在对应适配器实现前确认，不得以普通估算代替硬预算契约（不属 P0-R，按路线图在 P3/P5 入口确认）
+- **已于 P0-R 完成**：附录 A 与正文中原需读源码确认的事实（§8.18.0 旧行为、§8.19.2 callback 端点、`conduct` guardrail 的底层 API、§8.23.22 合规规则、§8.23.21 UI 插件安全模型、附录 A.2 运行时注册路由与多处定义路由的生效者）已逐项确认并回写（§8.18、§8.19.2、§8.20.10、§8.23.21、§8.23.22、§8.24.7、附录 A.2/A.3；ROI calculator 记不适用，§8.23.15）
+- **已于 P0-R 完成**：§8.17.4 表 B 四项 `enterprise/` 能力到 `FeatureId` 的归类（只按文件名、MIT 侧调用点与公开文档，未读代码；§8.17.4 表 B 与有意差异说明）
+- **已于 P0-R 完成**：离线回放验收的覆盖范围、偏差阈值与对比字段已冻结（`docs/adrs/adr_010_offline_replay_acceptance.md`，§11、§13）
+- **已于 P0-R 完成**：rmcp 跨实例会话恢复原型与结论（`docs/adrs/adr_008_mcp_session_resumption_with_rmcp.md`，§8.10.3、§8.10.5）；SAML 库评估（`docs/adrs/adr_009_saml_library_choice.md`，§8.21.4）
 
 ## 附录 A. 能力对等矩阵
 
@@ -6593,7 +6627,7 @@ V1 为单区域部署；跨区域主备不在 V1 范围，扩展点为 PG 跨区
 
 **生成方法**：对参考源（主 checkout `main`，提交 `a713ed6bab`）中 `litellm/proxy/**` 与 `enterprise/**`（排除测试）做 `ast` 静态扫描：按模块变量解析 `APIRouter(prefix=...)` / 子 `FastAPI()`；从 `proxy_server.app` 出发沿 `include_router(child, prefix=...)`、`app.mount(prefix, sub_app)` 与模块级别名（如 `enterprise_router = _enterprise_router`）递归拼接前缀；惰性路由注册表 `_lazy_features.LAZY_FEATURES` 中的 37 个特性按其 `register_fn`（`_include_router` / `_mount_app("/mcp")`）接入；路径与方法中的常量、跨模块导入常量、`import *` 再导出与常量 f-string 均静态求值；`api_route` / `add_api_route` 取 `methods=` 实参（缺省为 GET），`websocket` 记为 `WEBSOCKET`，`app.router.routes.append(Route(...))` 与字面量 `for` 循环展开登记；`daily_activity_routes.py` 中按 resolver `route_prefixes` 循环注册的路由按 `daily_activity_scopes.py` 的常量静态展开；非路由 ASGI 挂载（MCP streamable handler、静态文件）记为 `MOUNT`。`[ENT]` 判定：位于 `enterprise/`，或 handler 函数体 / 路由装饰器 / 所属 router 的 `dependencies` 引用了 `premium_user`、`_license_check`、`enterprise_license`、`require_enterprise` 类标识符。
 
-**已知局限**（实现前逐项核实）：① `[ENT]` 只看 handler 本身及路由级依赖，不追踪 handler 调用的下游 helper 中的授权检查，可能少标；② `.well-known` 路由中的 `well_known_root_suffix()` 按 `SERVER_ROOT_PATH` 未设置（空串）求值，设置后路径中会插入根路径段；`SERVER_ROOT_PATH` / `SERVER_ROOT_PATHS` 对全部路由的整体前缀不在表中体现；③ 同一 (方法, 路径) 多处定义时合并为一行并列出全部来源，明细见文末；④ FastAPI 框架自带的 `/openapi.json`、`/redoc` 与 docs 页（默认 `/`，与 `GET /` handler 冲突）由环境变量控制，列入运行时注册清单；⑤ 扫描不执行代码，`if` 分支内的条件注册（如 UI 静态目录存在才挂载）一律视为已注册。
+**已知局限**（实现前逐项核实）：① `[ENT]` 只看 handler 本身及路由级依赖，不追踪 handler 调用的下游 helper 中的授权检查，可能少标；② `.well-known` 路由中的 `well_known_root_suffix()` 按 `SERVER_ROOT_PATH` 未设置（空串）求值，设置后路径中会插入根路径段；`SERVER_ROOT_PATH` / `SERVER_ROOT_PATHS` 对全部路由的整体前缀不在表中体现；③ 同一 (方法, 路径) 多处定义时合并为一行并列出全部来源，明细见文末；④ FastAPI 框架自带的 `/openapi.json`、`/redoc` 与 docs 页（默认 `/`，与 `GET /` handler 冲突）由环境变量控制，列入运行时注册清单；⑤ 扫描不执行代码，`if` 分支内的条件注册（如 UI 静态目录存在才挂载）一律视为已注册。 P0-R（R1-c）复核：参考源中没有任何 `include_router` 携带 `prefix` 实参（`git grep -E "include_router\([^)]*prefix"` 无命中），前缀全部来自 `APIRouter(prefix=…)`，拼接正确；非字面量路径共 5 处装饰器（常量）与 8 处 f-string（`.well-known/oauth-*{well_known_root_suffix()}…`），均已解析并含于各表；扫描未覆盖的只有 ENT `liteadmin.py` 的两条路由，已按文件名与公开资料登记（外部连接器表）。
 
 状态取值：`未开始` / `实现中` / `已验收` / `不适用（附理由）` / `待核实`。
 
@@ -7597,8 +7631,8 @@ V1 为单区域部署；跨区域主备不在 V1 范围，扩展点为 PG 跨区
 
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| GET | `/liteadmin/slack/connect/{token}` | `E/proxy/liteadmin.py` | ENT | 未开始 |
-| POST | `/liteadmin/slack/connect/{token}` | `E/proxy/liteadmin.py` | ENT | 未开始 |
+| GET | `/liteadmin/slack/connect/{token}` | `E/proxy/liteadmin.py` | ENT | 不适用（不移植：外部 Slack admin-agent 桥接，§8.17.4 表 B） |
+| POST | `/liteadmin/slack/connect/{token}` | `E/proxy/liteadmin.py` | ENT | 不适用（不移植：外部 Slack admin-agent 桥接，§8.17.4 表 B） |
 | POST | `/moyai/connect/exchange` | `P/moyai_endpoints.py` |  | 未开始 |
 | POST | `/moyai/connect/start` | `P/moyai_endpoints.py` |  | 未开始 |
 
@@ -7762,55 +7796,75 @@ V1 为单区域部署；跨区域主备不在 V1 范围，扩展点为 PG 跨区
 | 惰性特性路由 | `LAZY_FEATURES` 中 37 个特性在首个匹配前缀的请求到达时 import 并注册（`LITELLM_DISABLE_LAZY_ROUTES` 可改为启动时注册）；其路径为静态字面量，已计入上表 | `P/_lazy_features.py` | 按各特性所属域 |
 | Worker 启动钩子 | `LITELLM_WORKER_STARTUP_HOOKS` 加载用户 Python 钩子，可任意修改路由表；新系统不执行用户 Python（§2.4），按不适用处理 | `P/proxy_server.py` | Health / Metrics / Debug / Ops（api-http::ops） |
 
-#### 源码中定义但未接入 app 的路由（30 条，不计入总数，状态 `待核实`）
+**逐条清单**（11 条，不计入总数；P0-R R1-c 核实，`git grep` 全量检索 `add_api_route|add_route(|routes.insert|routes.append|.mount(|Mount(|include_router(` 后逐一判定）：
 
-这些 router 在参考源中没有任何 `include_router` / 惰性注册路径可达 `proxy_server.app`（`roi_calculator_endpoints.router` 无引用；`config_management_endpoints/pass_through_endpoints.py`、企业 `vector_stores/endpoints.py`、`example_logging_api.py` 均无挂载点）。**[设计方决定，经用户授权代决 2026-11-01]** 这 30 条路由在旧系统中不可达，用户从未能使用，按死代码记为 `不适用（旧系统未挂载）`。ROI calculator 中旧系统可达的能力仍按 §8.23.15 对等实现，不受影响。
+| 方法 | 旧路径 | 来源 | 企业 | 状态 |
+|---|---|---|---|---|
+| MOUNT | `/admin`（入口 `/admin/mcp`；`LITELLM_ENABLE_ADMIN_MCP=true` 且企业授权时在 lifespan 插入 `routes[0]`；保留 `/admin` 前缀，同名 MCP server 别名须先改名） | `P/admin_mcp.py:276-278` | ENT | 未开始 |
+| MOUNT | `/metrics`（主端口；启用 `prometheus` callback 时，无鉴权） | `litellm/integrations/prometheus.py:5026` |  | 未开始 |
+| MOUNT | `/metrics`（独立 metrics 端口） | `P/prometheus_metrics_server.py:80` |  | 未开始 |
+| GET | `/health`（独立 metrics 端口，返回 `{status, multiproc_dir}`） | `P/prometheus_metrics_server.py:82` |  | 未开始 |
+| GET | `/openapi.json`（`OPENAPI_URL` / `NO_OPENAPI` 控制） | `P/proxy_server.py:2045-2048`、`P/utils.py:9389-9405`、`P/common_utils/openapi_route.py` |  | 未开始 |
+| GET | `/redoc`（`REDOC_URL` / `NO_REDOC` 控制） | `P/proxy_server.py:2045-2048`、`P/utils.py:9351-9365` |  | 未开始 |
+| GET | `/`（FastAPI Swagger UI，`docs_url` 默认值；`DOCS_URL` / `NO_DOCS` 控制） | `P/proxy_server.py:2045-2048`、`P/utils.py:9371-9385`、`P/proxy_server.py:2923-3004` |  | 未开始 |
+| GET | `/docs/oauth2-redirect`（FastAPI 默认，仅 docs 启用时存在；框架行为，仓库内无覆盖） | `P/proxy_server.py:2045-2048` |  | 未开始 |
+| GET | `/`（条件重定向：`docs_url != "/"` 且 `ROOT_REDIRECT_URL` 已设） | `P/proxy_server.py:3011-3014` |  | 未开始 |
+| GET/POST/PUT/DELETE/PATCH（缺省；配置项 `methods` 可改） | `<配置的 path>`（`general_settings.pass_through_endpoints` 与 DB；`target` 为空则忽略；匹配优先级见 §8.18.9） | `P/pass_through_endpoints/pass_through_endpoints.py:3352-3434`、`:3722-3817` |  | 未开始 |
+| GET/POST/PUT/DELETE/PATCH（缺省；同上） | `<配置的 path>/{subpath:path}`（`include_subpath: true` 时） | `P/pass_through_endpoints/pass_through_endpoints.py:3436-3500`、`:3811-3828` |  | 未开始 |
 
-| 方法 | 旧路径 | 来源 | 归属域（Rust） |
-|---|---|---|---|
-| POST | `/log-event` | `E/enterprise_callbacks/example_logging_api.py` | Callbacks / 集成管理（app::integrations） |
-| GET | `/config/pass_through_endpoints/settings` | `P/config_management_endpoints/pass_through_endpoints.py` | Passthrough（内置 provider 透传与配置）（app::passthrough） |
-| POST | `/roi-calculator/connections/test` | `P/management_endpoints/roi_calculator_endpoints.py` | ROI calculator（app::platform::roi） |
-| PUT | `/roi-calculator/identity-map` | `P/management_endpoints/roi_calculator_endpoints.py` | ROI calculator（app::platform::roi） |
-| GET | `/roi-calculator/observed/apps` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（app::platform::roi） |
-| GET | `/roi-calculator/observed/identities` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（app::platform::roi） |
-| PUT | `/roi-calculator/observed/identities` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（app::platform::roi） |
-| GET | `/roi-calculator/observed/oauth/github/installed` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（app::platform::roi） |
-| GET | `/roi-calculator/observed/oauth/{provider}/callback` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（app::platform::roi） |
-| POST | `/roi-calculator/observed/oauth/{provider}/start` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（app::platform::roi） |
-| GET | `/roi-calculator/observed/report` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（app::platform::roi） |
-| GET | `/roi-calculator/observed/repositories` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（app::platform::roi） |
-| GET | `/roi-calculator/observed/settings` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（app::platform::roi） |
-| PUT | `/roi-calculator/observed/settings` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（app::platform::roi） |
-| DELETE | `/roi-calculator/observed/sync` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（app::platform::roi） |
-| GET | `/roi-calculator/observed/sync` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（app::platform::roi） |
-| POST | `/roi-calculator/observed/sync` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（app::platform::roi） |
-| GET | `/roi-calculator/report` | `P/management_endpoints/roi_calculator_endpoints.py` | ROI calculator（app::platform::roi） |
-| GET | `/roi-calculator/repositories` | `P/management_endpoints/roi_calculator_endpoints.py` | ROI calculator（app::platform::roi） |
-| GET | `/roi-calculator/settings` | `P/management_endpoints/roi_calculator_endpoints.py` | ROI calculator（app::platform::roi） |
-| PUT | `/roi-calculator/settings` | `P/management_endpoints/roi_calculator_endpoints.py` | ROI calculator（app::platform::roi） |
-| POST | `/roi-calculator/setup/reset` | `P/management_endpoints/roi_calculator_endpoints.py` | ROI calculator（app::platform::roi） |
-| DELETE | `/roi-calculator/sync` | `P/management_endpoints/roi_calculator_endpoints.py` | ROI calculator（app::platform::roi） |
-| GET | `/roi-calculator/sync` | `P/management_endpoints/roi_calculator_endpoints.py` | ROI calculator（app::platform::roi） |
-| POST | `/roi-calculator/sync` | `P/management_endpoints/roi_calculator_endpoints.py` | ROI calculator（app::platform::roi） |
-| POST | `/vector_store/delete` | `E/proxy/vector_stores/endpoints.py` | Vector stores / RAG / Search（app::inference::{vector_stores,rag,search}） |
-| POST | `/vector_store/info` | `E/proxy/vector_stores/endpoints.py` | Vector stores / RAG / Search（app::inference::{vector_stores,rag,search}） |
-| GET | `/vector_store/list` | `E/proxy/vector_stores/endpoints.py` | Vector stores / RAG / Search（app::inference::{vector_stores,rag,search}） |
-| POST | `/vector_store/new` | `E/proxy/vector_stores/endpoints.py` | Vector stores / RAG / Search（app::inference::{vector_stores,rag,search}） |
-| POST | `/vector_store/update` | `E/proxy/vector_stores/endpoints.py` | Vector stores / RAG / Search（app::inference::{vector_stores,rag,search}） |
+此外，`/mcp/proxy`、`/mcp`、`/toolset/{name}/mcp`、`/{mcp_server_name}/mcp` 四条 `@app.api_route`（`P/proxy_server.py:21932,21957,21982,22116`）都在 `attach_lazy_features`（:21824）之后注册，优先于所有惰性特性路由（已列入 MCP 表）。
 
-#### 多处定义的同一路由（Starlette 按路由表顺序取首个匹配，生效者需按注册顺序核实）
+#### 源码中定义但未接入 app 的路由（30 条，不计入总数，状态均为 `不适用`，P0-R R1-c 核实）
 
-`GET /.well-known/oauth-authorization-server`：按 `_lazy_features.py` 注释，`mcp_discoverable` 先于 `mcp_byok_oauth` 注册，根路径文档为网关自身授权服务器元数据（`discoverable_endpoints.py` 生效）。`GET /`：`proxy_server.py` 中两个 handler 同路径，文件内先定义者生效，且与 docs_url 默认值 `/` 冲突。
+这些 router 在参考源中没有任何 `include_router` / 惰性注册路径可达 `proxy_server.app`（`roi_calculator_endpoints.router` 无引用；`config_management_endpoints/pass_through_endpoints.py`、企业 `vector_stores/endpoints.py`、`example_logging_api.py` 均无挂载点）。**[设计方决定，经用户授权代决 2026-11-01]** 这 30 条路由在旧系统中不可达，用户从未能使用，按死代码记为 `不适用（旧系统未挂载）`。P0-R（R1-c）进一步确认：ROI calculator 已于参考源提交 `eeb192d4a7`（`a713ed6bab` 的祖先）正式退役，旧系统可达的 ROI 能力为零，§8.23.15 记为不适用；ENT `vector_stores` 的 5 条路径在旧系统中由 OSS `P/vector_store_endpoints/management_endpoints.py` 提供（见 Vector stores 表），ENT 同名定义是不可达的重复；`/config/pass_through_endpoints/settings` 的 handler 为空桩（`P/config_management_endpoints/pass_through_endpoints.py:14-30`）。
 
-| 方法 | 路径 | 定义 A | 定义 B |
-|---|---|---|---|
-| GET | `/` | `P/proxy_server.py:3013` | `P/proxy_server.py:21667` |
-| GET | `/.well-known/oauth-authorization-server` | `P/mcp_server/byok_oauth_endpoints.py:705` | `P/mcp_server/discoverable_endpoints.py:3390` |
+| 方法 | 旧路径 | 来源 | 归属域（Rust） | 状态 |
+|---|---|---|---|---|
+| POST | `/log-event` | `E/enterprise_callbacks/example_logging_api.py` | Callbacks / 集成管理（app::integrations） | 不适用（旧系统未挂载；企业示例代码，webhook 集成 §8.19 覆盖该用途） |
+| GET | `/config/pass_through_endpoints/settings` | `P/config_management_endpoints/pass_through_endpoints.py` | Passthrough（内置 provider 透传与配置）（app::passthrough） | 不适用（旧系统未挂载，handler 为空桩） |
+| POST | `/roi-calculator/connections/test` | `P/management_endpoints/roi_calculator_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| PUT | `/roi-calculator/identity-map` | `P/management_endpoints/roi_calculator_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| GET | `/roi-calculator/observed/apps` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| GET | `/roi-calculator/observed/identities` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| PUT | `/roi-calculator/observed/identities` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| GET | `/roi-calculator/observed/oauth/github/installed` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| GET | `/roi-calculator/observed/oauth/{provider}/callback` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| POST | `/roi-calculator/observed/oauth/{provider}/start` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| GET | `/roi-calculator/observed/report` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| GET | `/roi-calculator/observed/repositories` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| GET | `/roi-calculator/observed/settings` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| PUT | `/roi-calculator/observed/settings` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| DELETE | `/roi-calculator/observed/sync` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| GET | `/roi-calculator/observed/sync` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| POST | `/roi-calculator/observed/sync` | `P/management_endpoints/roi_observed_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| GET | `/roi-calculator/report` | `P/management_endpoints/roi_calculator_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| GET | `/roi-calculator/repositories` | `P/management_endpoints/roi_calculator_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| GET | `/roi-calculator/settings` | `P/management_endpoints/roi_calculator_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| PUT | `/roi-calculator/settings` | `P/management_endpoints/roi_calculator_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| POST | `/roi-calculator/setup/reset` | `P/management_endpoints/roi_calculator_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| DELETE | `/roi-calculator/sync` | `P/management_endpoints/roi_calculator_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| GET | `/roi-calculator/sync` | `P/management_endpoints/roi_calculator_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| POST | `/roi-calculator/sync` | `P/management_endpoints/roi_calculator_endpoints.py` | ROI calculator（不实现） | 不适用（旧系统未挂载；已于 `eeb192d4a7` 退役，§8.23.15） |
+| POST | `/vector_store/delete` | `E/proxy/vector_stores/endpoints.py` | Vector stores / RAG / Search（app::inference::{vector_stores,rag,search}） | 不适用（旧系统未挂载；同路径由 `P/vector_store_endpoints/management_endpoints.py` 提供） |
+| POST | `/vector_store/info` | `E/proxy/vector_stores/endpoints.py` | Vector stores / RAG / Search（app::inference::{vector_stores,rag,search}） | 不适用（旧系统未挂载；同路径由 `P/vector_store_endpoints/management_endpoints.py` 提供） |
+| GET | `/vector_store/list` | `E/proxy/vector_stores/endpoints.py` | Vector stores / RAG / Search（app::inference::{vector_stores,rag,search}） | 不适用（旧系统未挂载；同路径由 `P/vector_store_endpoints/management_endpoints.py` 提供） |
+| POST | `/vector_store/new` | `E/proxy/vector_stores/endpoints.py` | Vector stores / RAG / Search（app::inference::{vector_stores,rag,search}） | 不适用（旧系统未挂载；同路径由 `P/vector_store_endpoints/management_endpoints.py` 提供） |
+| POST | `/vector_store/update` | `E/proxy/vector_stores/endpoints.py` | Vector stores / RAG / Search（app::inference::{vector_stores,rag,search}） | 不适用（旧系统未挂载；同路径由 `P/vector_store_endpoints/management_endpoints.py` 提供） |
+
+#### 多处定义的同一路由（生效者按注册顺序取第一个匹配者，P0-R R1-c 核实）
+
+注册顺序：FastAPI 构造时的文档路由 → 导入期 `@app.*` → `app.include_router` 顺序（`P/proxy_server.py:21756-21822`）→ 惰性特性按 `LAZY_FEATURES` 登记顺序（`P/_lazy_features.py:424-450`）→ `hot_routes_first`（`P/route_priority.py:13-33`）；Starlette 取第一个完全匹配的路由。
+
+| 方法 | 路径 | 全部定义 | 生效者 | 新系统 |
+|---|---|---|---|---|
+| GET | `/` | ① FastAPI 文档路由（`P/proxy_server.py:2045-2048`，`docs_url` 默认 `/`）；② `P/proxy_server.py:3013` 条件重定向（仅 `docs_url != "/"` 且设了 `ROOT_REDIRECT_URL`）；③ `P/proxy_server.py:21667` `home`（需鉴权，返回 `LiteLLM: RUNNING`） | 默认配置为 ① Swagger UI；设了非 `/` 的 `DOCS_URL`（或 `NO_DOCS`）且有 `ROOT_REDIRECT_URL` 时为 ②；文档被禁用且无 `ROOT_REDIRECT_URL` 时才是 ③（构造函数先于一切用户路由注册；原"文件内先定义者生效"漏了 ①；①依赖 FastAPI 框架行为，框架源码不在参考仓库内） | 不适用（新系统不要求路径兼容，§2.1；API 文档与健康探针按 §8.11、§8.27 的新路由提供） |
+| GET | `/.well-known/oauth-authorization-server` | `P/mcp_server/byok_oauth_endpoints.py:705`、`P/mcp_server/discoverable_endpoints.py:3390` | `discoverable_endpoints.py:3390`（`mcp_discoverable` 登记先于 `mcp_byok_oauth`，`P/_lazy_features.py:165,187`，二者无预留槽位，按 rank 排序）；`byok_oauth_endpoints.py:705` 被遮蔽，不可达 | 根文档为网关自身授权服务器元数据（§8.10.12）；BYOK 的元数据只通过 `/.well-known/oauth-authorization-server/v1/mcp/oauth` 暴露 |
+
+字面量装饰器 `(方法, 路径)` 全量 869 条中另有 4 个重复键（`GET /settings`、`POST /delete`、`POST /v1/logs`、`POST /v1/traces`）均为前缀不同的假重复，不影响生效者。
 
 ### A.3 非路由能力
 
-来源为 `litellm/` 与 `enterprise/` 目录及其 `Literal`/枚举定义的盘点。`[ENT]` 项只能按行为规范重新实现，不得复制代码（§2.4）。每项初始状态为 `未开始`，`待核实` 项需先确认实际行为。
+来源为 `litellm/` 与 `enterprise/` 目录及其 `Literal`/枚举定义的盘点。`[ENT]` 项只能按行为规范重新实现，不得复制代码（§2.4）。每项初始状态为 `未开始`；原需确认实际行为的项已于 P0-R 全部核实。
 
 #### A.3.1 日志 / 可观测性集成（callback）
 
@@ -7833,7 +7887,7 @@ V1 为单区域部署；跨区域主备不在 V1 范围，扩展点为 PG 跨区
 | sendgrid_email [ENT] | signoz | smtp_email [ENT] | ternary |
 | vantage | vector_store_pre_call_hook | weave_otel | zerobus |
 
-**Literal 之外的名称（已核实）**：helicone、lunary、supabase、dynamodb、s3、sentry、athina、traceloop、greenscale、promptlayer（文档中曾误写为 prompt_layer）、wandb（曾误写为 weights_biases）为 `set_callbacks` 旧路径名称；rubrik 是 guardrail 与 generic_api 预设，不是 callback 名称；shadow_eval_logger 为自动注册，不可按名配置（§8.24.7）。逐项归属见 §8.19.2。
+**Literal 之外的名称（已核实）**：helicone、lunary、supabase、dynamodb、s3、sentry、athina、traceloop（旧类已 DEPRECATED，映射 otel preset）、greenscale、promptlayer（文档中曾误写为 prompt_layer）、wandb（曾误写为 weights_biases）为 `set_callbacks` 旧路径名称；rubrik 是 guardrail 与 generic_api 预设，不是 callback 名称（预设 rubrik 仅在 llm_api_success 事件触发，endpoint 与 key 来自 `RUBRIK_WEBHOOK_URL`、`RUBRIK_API_KEY`，`generic_api_compatible_callbacks.json:11-19`）；shadow_eval_logger 为自动注册，不可按名配置（仅在有数据库时由 cost_tracking 注册，`P/proxy_server.py:3209-3215`；新系统无"无库模式"，恒启用，§8.24.7）。以上 13 个名称已于 P0-R（R1-b）逐一核实。逐项归属见 §8.19.2。
 
 模块族与归属以 §8.19.1、§8.19.2 为准：tracing（`infra-integrations-tracing`）、日志与存储 sink（`infra-integrations-sinks`）、指标（`infra-telemetry` 与租户 OTLP 指标）、计费与 FinOps（`infra-integrations-finops`）；拦截类、prompt 来源、告警渠道、旧式 guardrail 名称分别归管道插件（§8.6）、prompt 管理（§8.23.1）、告警（§8.22）与 guardrail（§8.20）。
 
@@ -7845,7 +7899,7 @@ aporia、bedrock、dynamoai、guardrails_ai、lakera、lakera_v2、presidio、hi
 
 执行模式（8）：pre_call、post_call、during_call、logging_only、pre_mcp_call、during_mcp_call、post_mcp_call、realtime_input_transcription（到管道挂点的映射见 §8.20.2）。
 
-新增驱动：`cel_rule`、`sensitive_data_routing`、`prompt_injection_heuristic`、`google_text_moderation`、`llama_guard`、`llm_guard`。`custom_code` 记"由 CEL / webhook 取代"（§8.20.8）；`conduct` 记"待核实（需确认底层 HTTP API）"。
+新增驱动：`cel_rule`、`sensitive_data_routing`、`prompt_injection_heuristic`、`google_text_moderation`、`llama_guard`、`llm_guard`。`custom_code` 记"由 CEL / webhook 取代"（§8.20.8）；`conduct` 记"已确认：MCP JSON-RPC over HTTP，原生驱动，见 §8.20.10（P8 契约测试抓包钉 SDK 0.2.x wire 名称）"。
 
 [ENT] guardrail 类能力（按行为重新实现，规范见 §8.20.11）：banned_keywords、blocked_user_list、google_text_moderation、aporia_ai（企业 hook 版本）、openai_moderation（企业 hook 版本）、llama_guard、llm_guard、secret_detection。
 
@@ -7970,7 +8024,7 @@ master key、virtual key、JWT（含 JWT→key 映射）、OAuth2（introspectio
 
 #### A.3.9 平台功能
 
-prompt 管理（registry、dotprompt、GitLab、Bitbucket、自定义）、策略引擎（registry、matcher、resolver、validator、pipeline executor、attachments）、decisions、skills、memory、harness 与 sandbox（Claude Code、Codex、OpenCode、pi、Deep Agents、Tool Loop；docker/local sandbox，另有 e2b、opensandbox provider）、A2A 协议、agent registry（kill switch、managed identity、Databricks OAuth）、RAG、search tools、vector stores 与 vector store files、managed files 与 batches [ENT 部分]、压缩（compression、native compaction）、response polling、telemetry、lens、workflows、ROI calculator、Claude Code 插件市场、公共目录、fallback 管理、beta header 目录、subscription accounts、UI 插件、compliance、onboarding、Moyai。逐项设计与 Rust 归属见 §8.23（原"待核实"项已在 §8.23.3、§8.23.12–§8.23.14、§8.23.20–§8.23.25 中核实）。
+prompt 管理（registry、dotprompt、GitLab、Bitbucket、自定义）、策略引擎（registry、matcher、resolver、validator、pipeline executor、attachments）、decisions、skills、memory、harness 与 sandbox（Claude Code、Codex、OpenCode、pi、Deep Agents、Tool Loop；docker/local sandbox，另有 e2b、opensandbox provider）、A2A 协议、agent registry（kill switch、managed identity、Databricks OAuth）、RAG、search tools、vector stores 与 vector store files、managed files 与 batches [ENT 部分]、压缩（compression、native compaction）、response polling、telemetry、lens、workflows、Claude Code 插件市场（ROI calculator 已于参考源退役，不适用，§8.23.15）、公共目录、fallback 管理、beta header 目录、subscription accounts、UI 插件、compliance、onboarding、Moyai。逐项设计与 Rust 归属见 §8.23（原需确认项已在 §8.23.3、§8.23.12–§8.23.14、§8.23.20–§8.23.25 中核实）。
 
 #### A.3.10 定时任务（22）
 
@@ -8011,7 +8065,7 @@ prompt 管理（registry、dotprompt、GitLab、Bitbucket、自定义）、策�
 | `flush_request_errors`（约 10s，`DailyRequestErrors`） | 并入 #14（`request_rollups` 的 `http_status` 维度与 `request_logs` 的错误明细，§8.26） |
 | CloudZero、FOCUS、Vantage、Mavvrik、Ternary 导出任务 | §8.16 §8.16"FinOps 导出"：每个启用的集成一个任务实例，周期取集成配置。数据来自 `spend_events` 与 `spend_rollups`，游标按 `job_runs` 中的高水位推进，保证至少一次加幂等（导出行带 `event_id`） |
 | `prometheus_budget_metrics_job`（5 分钟） | **每实例**：指标端点按需从 `budget_accounts` 读取当前周期的余额（结果缓存 60s），不需要定时任务 |
-| `roi_calculator_refresh`（30s，生产中未注册） | §8.16"ROI 同步"（8.23.15），默认不调度（对等旧系统的实际行为），由 workspace 的 `scheduled_sync_enabled` 开启 |
+| `roi_calculator_refresh`（30s，生产中未注册） | 不适用：ROI calculator 已于参考源退役（`eeb192d4a7`，§8.23.15），不注册任务 |
 | `_adaptive_router_flusher_loop`（10s asyncio 循环） | **每实例**刷写器（8.24.4） |
 | 后台健康检查循环（`use_background_health_checks`） | §8.16 "主动探活"，加可选的全量健康检查（按 group 配置间隔），结果写入 `deployment_health_checks`（§8.26.6，供 model hub 展示） |
 | `monitor_spend_logs_queue` | **不适用**（没有 spend 队列） |
@@ -8030,7 +8084,7 @@ prompt 管理（registry、dotprompt、GitLab、Bitbucket、自定义）、策�
 
 控制台页面（39，`ui/litellm-dashboard/src/app/(dashboard)/` 下 41 个子目录去掉 `components/`、`hooks/`）：access-groups、admin-panel、agents、api-keys、api-reference、budgets、caching、change-password、cost-optimization、cost-tracking、guardrails、guardrails-monitor、home、lens、logging-and-alerts、logs、mcp-servers、memory、model-hub-table、model-insights、models-and-endpoints、organizations、playground、policies、projects、prompts、router-settings、search-tools、skills、tag-management、teams、telemetry、tool-policies、transform-request、ui-theme、usage、users、vector-stores、workflows。Rust 系统的 `console/` 需覆盖全部页面的能力，页面到新 API 的映射与验收见 §8.25.2、§8.25.3。
 
-**UI 能力的后端设计索引**（旧 UI 能力在本设计中的落点；"待核实"项的行为需读源码确认）：
+**UI 能力的后端设计索引**（旧 UI 能力在本设计中的落点；原需确认项已于 P0-R R1-c 核实）：
 
 
 | UI 能力 | 页面 | 旧后端证据 | 处理 |
@@ -8041,7 +8095,7 @@ prompt 管理（registry、dotprompt、GitLab、Bitbucket、自定义）、策�
 | 模型洞察 | model-insights | `/model-insights` | 已补 |
 | user-agent DAU/WAU/MAU 与按用户分析 | usage | `/tag/{dau,wau,mau,summary}`、`/tag/user-agent/per-user-analytics` | 已补（`client_kind` 维度） |
 | prompt caching 分析、cache leakage key | cost-optimization | `/cost_optimization/prompt_caching/requests`、`…/cache_leakage_keys` | 已补（`usage_summary`） |
-| auto router 基准与影子评估 | cost-optimization | `/auto_router/benchmarks`、`/auto_router/shadow_eval*`、`LiteLLM_ShadowEval*` | 接口已补（`router-profiles/*`）；算法与表**待核实**（§8.24） |
+| auto router 基准与影子评估 | cost-optimization | `/auto_router/benchmarks`、`/auto_router/shadow_eval*`、`LiteLLM_ShadowEval*`、`LiteLLM_AutoRouter{Session,UserSession,DailySpend}` | 接口已补（`router-profiles/*`）；算法与表已核实（§8.24.7） |
 | margin、discount、无价格拒绝、成本估算 | cost-tracking | `cost_tracking_settings.py` | 已补（`cost-adjustments` 纳入 `price_version`） |
 | reset spend / reset budget | api-keys、teams | `/key/{x}/reset_spend`、`/team/{t}/member/{u}/reset_*` | 已补（`budget-adjustments`，不改账本） |
 | 限额模板（旧 budgets 页） | budgets | `/budget/*`、`LiteLLM_BudgetTable` | 已补（`limit_policy_templates`） |
@@ -8049,24 +8103,24 @@ prompt 管理（registry、dotprompt、GitLab、Bitbucket、自定义）、策�
 | SSO / SCIM / IP 白名单的运行时编辑 | admin-panel | `/get(update)/sso_settings`、`/add/allowed_ip` | 已补 |
 | 邀请与 onboarding | users、/onboarding | `/invitation/new`、`/onboarding/*` | 已补 |
 | UI 主题、logo、横幅、页面访问控制 | ui-theme、admin-panel | `/update/ui_theme_settings`、`/upload/logo`、`/update/user_banner`、`UIAccessControlForm.tsx` | 已补（`ui-settings`） |
-| UI 插件（iframe 嵌入加身份声明） | admin-panel | `plugin_routes.py`（`/api/plugins`、`/plugin-proxy/*`） | 接口已补；安全模型**待核实** |
+| UI 插件（iframe 嵌入加身份声明） | admin-panel | `plugin_routes.py`（`/api/plugins`、`/plugin-proxy/*`） | 已补；安全模型已核实（§8.23.21） |
 | 公开 hub（模型、agent、MCP、skill）与可见性 | model_hub、model-hub-table | `/public/*_hub`、`/model_group/make_public` | 已补 |
 | Claude Code 插件市场 | skills | `/claude-code/plugins*`、`/claude-code/marketplace.json` | 已补 |
 | 工具注册表与工具策略 | tool-policies | `/v1/tool/*`、`LiteLLM_ToolTable` | 已补 |
 | guardrail 与 MCP server 的提交审批 | guardrails、mcp-servers | `/guardrails/submissions*`、`/v1/mcp/server/submissions` | 已补 |
 | MCP toolset、会话终止、用户环境变量、出站 IP | mcp-servers | `/v1/mcp/toolset*`、`/v1/mcp/sessions`、`/v1/mcp/user-env-vars/status`、`/v1/mcp/network/client-ip` | 已补 |
-| 个人 provider 连接 | chat/credentials | `/credentials/user_connections` | 已补；OAuth provider 列表**待核实** |
+| 个人 provider 连接 | chat/credentials | `/credentials/user_connections`、`.../user_connection/{start,poll}`、`DELETE .../user_connection` | 已补；旧系统只有 `github_copilot`（GitHub device flow，scope `read:user`，`P/credential_endpoints/endpoints.py:84`）一种，凭证须标记 `per_user_oauth`；其他 provider 的个人连接走 BYOK（`byok`），不属于该流程。`me/provider-connections` 契约：list 返回 `{credential_name, provider, connected, github_login, connected_at}`；start 返回 `{user_code, verification_uri, expires_in, interval, flow_handle}`；poll 状态集 `pending|slow_down|expired|denied|no_copilot_seat|connected`；delete 先作废缓存再删行，失败 503，幂等；`flow_handle` 为 AEAD 令牌，绑定 `(user, credential, host, expires_at)` |
 | 请求转换预览 | transform-request | `/utils/transform_request` | 已补（`/v1/utils/transform_request`，附录 A.4.1） |
 | 订阅账户 | usage | `subscription_accounts.py` | 已补 |
-| 合规检查（EU AI Act、GDPR） | guardrails-monitor、playground | `compliance_endpoints.py` | 接口已补；规则**待核实** |
+| 合规检查（EU AI Act、GDPR） | guardrails-monitor、playground | `compliance_endpoints.py` | 接口已补；规则已核实（§8.23.22） |
 | guardrail 效果监控 | guardrails-monitor | `/guardrails/usage/*`、`LiteLLM_DailyGuardrailMetrics` | 已补（`guardrail_rollups`） |
-| policy 模板的 enrich/suggest（调用 LLM） | policies | `/policy/templates/*` | 接口已补；所用模型与 prompt **待核实** |
-| decisions / SystemOne 测试界面 | playground、guardrails | `/v1/decisions`、`/v1/systemone`、`decisions_endpoints/` | **待核实**（§8.23.3） |
+| policy 模板的 enrich/suggest（调用 LLM） | policies | `/policy/templates/*` | 接口已补；所用模型与 prompt 已核实（§8.23.2） |
+| decisions / SystemOne 测试界面 | playground、guardrails | `/v1/decisions`、`/v1/systemone`（数据面，任何 key）、`/model_group/info` | 已补（§8.23.3）；console 为纯客户端，无专用后端 |
 | workflow run | workflows | `workflow_management_endpoints.py` | 已补（表与数据面 API） |
 | memory 管理视图 | memory | `/v1/memory*` | 已补（管理视图；数据面已在 §8.23） |
 | Lens、产品遥测、Moyai | lens、telemetry、/moyai | 见附录 A.4 | 是否实现待用户决定（附录 A.4，§16.1），实现时的设计见 §8.23.12、§8.23.13、§8.23.24 |
 | agent 身份提供方、agent spend | agents | `/v1/agents/identity/providers`、`LiteLLM_DailyAgentSpend` | 已补（`agent` spend 作用域） |
-| K8s pod 发现展示 | models-and-endpoints | `/model/{id}/kubernetes_pods` | 接口已补；`kubernetes_pod_discovery` 的用途**待核实**（§8.24 已标注） |
+| K8s pod 发现展示 | models-and-endpoints | `/model/{id}/kubernetes_pods` | 接口已补；用途已核实（§8.14.1：headless Service 的客户端负载均衡） |
 
 #### A.3.12 企业能力（[ENT]）
 

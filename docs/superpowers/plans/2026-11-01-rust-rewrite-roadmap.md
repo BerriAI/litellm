@@ -97,7 +97,8 @@
 
 - **目标**：Call 形态第 1、1a、3、5、6、8、10 步的认证、准入与计费部分在真实 PG/Redis 上成立。
 - **覆盖**：§6.1（实体、EndUser 自动创建与配额行锁、key 轮换/待领取/领取、级联矩阵、ServiceAccount）、§6.3（资源归属、解析顺序、grants）、§6.4（`UsageEvent`、CostBound 规则表）、§8.1（key 格式、缓存、负缓存、bootstrap、管理调用角色来源）、§8.2（每作用域 Lua、补偿、锁顺序、硬预算 PG 事务、Redis 降级、优先级配额判定）、§8.7、§8.7.1（`BillingRepo` 全部迁移、租约、恢复、积压隔离、归档、墓碑）、§8.19.3（业务事务写 `event_outbox`）、§8.11.3（key 用例与幂等，HTTP 在 P10）、A.3.3.1、A.3.3（限流类 hook 与两项"不适用"）、ADR-004/005/010/012/027。
-- **入口**：P1 退出；R3 性能门槛已冻结。
+- **入口**：P1 退出；R3 性能门槛已冻结（已完成：`docs/adrs/adr_007_performance_gates_and_benchmark_baseline.md`，G1–G9）。
+- **G3 热点账户门槛先测（ADR 007）**：G3（同租户热点账户吞吐，150 计费请求/s 打到单一组织）是最可能不通过的门槛，在估计包络下热点组织上限约 200 计费请求/s，很可能触发设计 §15 的账户分片评审。P2 在准入/结算事务的最小可测实现完成后**立即**按 ADR 007 §5 的方法测量 G3（含 `budget_accounts` 加锁后的语句上限核对），早于在热点账户路径上叠加更多功能；效率 `Θ_hot / Θ_max` < 0.7 先修实现，≥ 0.7 立即发起 §15 分片评审，评审结论回写设计后再继续 P2 其余工作。
 - **退出**：§11 表中计费相关行全部通过（并发竞争最后一份预算、三个时点 kill -9、ACK 丢失重放、跨月、EndUser 上限并发、自动轮换领取、结算依据矩阵四种结局、PG 故障切换在途长流、uncertain 积压隔离、Redis 主从切换长流）；A.3.3.1 的 D-* 行为差异用例在真实 Redis 上通过；A.3.7 virtual key 行验收。
 - **Phase 0 终审转来（P2）**：(M1) PartialEvidence 在上游未报告 input 时按 0 计——流在最终 usage 块前中断的 OpenAI/Gemini 调用会少计 input：结算改用准入时的 prompt 计数作为已观测 input，并定义 `PartialTokens` → `Usage` 的转换后再进入 `apply`；(M2) 重复终态事件的约定：billing 返回 `AlreadyFinal`，其他状态机返回 `InvalidTransition`，P2 handler 统一按"终态重复 = 幂等成功、返回已有结果"处理并有用例；(M7) `Usage::default()` 的 `usage_source = Upstream`，估算器必须显式设置 `Estimated`，加断言用例。
 - **依赖**：P1。
@@ -117,6 +118,8 @@
 - **入口**：P3 退出；R1 中 §8.18.0 的核实结论。
 - **退出**：§11 表中 Responses（缓存不同 ID、incomplete/failed、旧 id 404、ServiceAccount 续接、非创建者 404）、realtime 回合、background Responses、异步作业、托管资源、embeddings fan-out 行通过；A.2 的 Responses/Realtime、Google 原生、Images/Audio/Video/OCR、Files/Batches/Fine-tuning、vector stores、Assistants/Containers/Evals、utils、Passthrough 能力域验收（provider 覆盖由 P5 补全）。
 - **依赖**：P3。
+
+- **P0-R 转来（P4）**：视频等异步作业失败时的计费由 deployment 配置 `failed_job_billing = charged|free`（默认 `charged`，§8.18.3 D 表）决定——把该字段加入 deployment 配置 schema（§7.4）并在异步作业 finalize 中按它结算，用例覆盖两种取值。
 
 ### P5 Provider 家族全量
 
@@ -138,8 +141,9 @@
 
 - **目标**：§8.10 能力对等清单全部落地。
 - **覆盖**：§8.10.1–§8.10.23、§8.21.11、§8.11.5、§6.2 的 §8.10.7 扩展、ADR-014（stdio 部分）/019/038/039。
-- **入口**：P6 退出；P4 退出（tool bridge 依赖 Responses/Chat 管道）；R4 完成。
+- **入口**：P6 退出；P4 退出（tool bridge 依赖 Responses/Chat 管道）；R4 完成（`docs/adrs/adr_008_mcp_session_resumption_with_rmcp.md`：rmcp `=3.8.0`，自定义 `GatewaySessionManager` 包装 `LocalSessionManager` + Redis `SessionStore`/`EventStore` + axum 所有权层）。
 - **退出**：MCP 互操作矩阵（5 协议版本 × 3 传输）、多实例会话故障注入、有价格/无价格工具计费行通过；A.2 MCP 与 Tool 管理能力域验收。
+- **ADR 008 后续测试（退出条目，全部通过前 §8.10.5 的方案保持 [设计方决定]）**：① 真实 Redis（单点与带 hash tag 的集群）上对 `RedisSessionStore`、`RedisEventStore`、`GatewaySessionManager` 重跑 S1–S8，S7 跨会话事件 id 得到空流、S8 只剩一个流持有者；② 持有 GET 流与在途 POST 流的实例被 SIGKILL，客户端以 `Last-Event-ID` 连到其他实例，收到其后全部事件再接实时事件、无重复，`in_flight` 租约过期；③ SIGTERM 排空：持有者写 `retry` 后关闭，重连到他处并回放；④ 两实例并发恢复同一会话，CAS 后只有一个流持有者，输家流被 `revoke` 关闭；⑤ `Last-Event-ID` 超出回放窗口：补发整窗并先发一条 `warning`；⑥ elicitation 在实例 A 发起、客户端回应 POST 到实例 B：转交给 A，A 已不在时 404 并丢弃；⑦ `initialize` 时 Redis 不可用：请求失败且不返回会话 id；⑧ 2026-07-28 无状态 GET 携带他人 principal 的事件 id：被拒绝；⑨ 某实例上空闲 worker 被 `keep_alive` 关闭后同实例的下一请求：从 Redis 恢复且 `initialize` 副作用不重复。rmcp 升级须重跑本组测试。
 - **依赖**：P6、P4。
 
 ### P8 集成、guardrail、告警与可观测性映射
@@ -147,11 +151,13 @@
 - **覆盖**：§8.9（OTel/Prometheus 映射、SLO 规则）、§8.17.13（受控集成投递）、§8.19、§8.20、§8.22、§8.11.6（guardrail 部分）、§8.11.9（集成与告警部分）、§16.1 #7、§12（clickhouse 行）、ADR-031/035。
 - **入口**：P4 退出（附属 operation 框架）、P6 退出（FeatureId 门控）。
 - **退出**：§11 guardrail 8 种模式、outbox 排序器 leader 切换/毒事件/落后目的地行通过；A.2 Guardrails、FinOps、Callbacks、告警能力域与 A.3.1、A.3.2、A.3.8 验收。
+- **conduct 契约测试（P0-R R1-b 转来，退出条目）**：conduct guardrail 以原生驱动实现 MCP JSON-RPC over HTTP（设计 §8.20.10），协议取自第三方 SDK `conduct-litellm-guard` 0.2.x 源码。钉 SDK 0.2.x，对其真实请求抓包，确认 wire 工具名（`guard_check_prompt` / `guard_check`）、请求头与纯文本判定信封语法，写成契约测试；抓包结论与设计不一致时先回写设计。
+- **P0-R R1-b 转来的联调项**：agentops OTLP 主机（V1 `.cloud` 与 V2 `.ai` 不一致）以厂商文档为准确定预设默认值；ADR 007 G6（outbox 排序器，目标 5,000 events/s）在本阶段排序器实现后首次实测。
 - **依赖**：P4、P6。
 
 ### P9 平台功能与智能路由
 
-- **覆盖**：§8.23（除 §8.23.11、§8.23.18、§8.23.23）、§8.24、§8.5 的语义与对象存储后端、§8.11.6（策略与 prompt）、§8.11.7、§16.1 #1–#5、§12（语义/对象缓存行）。
+- **覆盖**：§8.23（除 §8.23.11、§8.23.15（不适用）、§8.23.18、§8.23.23）、§8.24、§8.5 的语义与对象存储后端、§8.11.6（策略与 prompt）、§8.11.7、§16.1 #2–#5、§12（语义/对象缓存行）。ROI calculator（§8.23.15、§16.1 #1）不适用，不在本阶段覆盖（参考源已退役）。
 - **入口**：P7 退出（harness 依赖 sandbox-runner）、P8 退出（策略挂载 guardrail）。
 - **退出**：A.2 平台能力域（含按 §16.1 记"不适用"的 Telemetry、Lens、Moyai）、A.3.9 验收；智能路由准入上界与附属计费用例通过。
 - **依赖**：P7、P8。
@@ -159,6 +165,7 @@
 ### P10 管理 API、控制台与请求日志
 
 - **覆盖**：§8.11（全部约定与资源，§8.11.1 身份部分除外）、§8.23.18、§8.25、§8.26（含把请求日志入队接入 P3 管道的第 10 步）、§6.2 完整权限表、§8.7.1 人工核对 API、ADR-040。
+- **Aria 管理助手（P0-R R1-c N4，设计 §8.25.2 D）**：console 内置聊天助手，纯前端，只用现有 `/admin/v1` 资源与数据面 chat；只读用量问答对所有 console 角色开放（核心）；管理（变更）模式由 FeatureId `console_admin_assistant` 门控、每次变更先确认卡，未授权退回只读。退出用例：Playwright 覆盖只读问答、确认卡拒绝/确认两条路径、未授权降级、无写权限角色的变更被 RBAC 拒绝。
 - **Phase 0 Task 19 转来的安全约束**：(1) `authz::authorize` 信任调用方构造的 `Target`（team ∈ org、project ∈ team），app 层必须一律从 DB 读出的行构造 `Target`，不得取自请求输入，并有跨 org 构造的负向用例；(2) 角色上限（§6.1"role 不高于创建者"）不在 domain 判定中：成员关系写入与用户编辑必须校验被授予/被修改的角色不高于操作者（TeamAdmin 不能授予 org_admin，OrgAdmin 不能修改平台管理员或跨 org 用户），列入 §8.11 验收用例。P2 构造推理请求的 `Target` 同样适用 (1)。
 - **入口**：P2–P9 用例层就绪。
 - **退出**：控制台 Playwright 端到端用例、请求日志洪泛/队列满/正文读取权限行通过；A.2 管理能力域、A.3.11 验收。
@@ -173,8 +180,9 @@
 
 ### P12 对等验收、性能与上线门禁
 
-- **覆盖**：§1、§2.1、§10（按 R3 冻结的门槛压测）、§11 严格发布模式、§13、§13.1、附录 A 门禁（`xtask parity`）、A.3.10（22 个定时任务逐项核对）、ADR-028/029 的验证部分。
-- **入口**：P0–P11 退出；R6 完成。
+- **覆盖**：§1、§2.1、§10（按 ADR 007 冻结的门槛 G1–G9 压测）、§11 严格发布模式、§13、§13.1、附录 A 门禁（`xtask parity`）、A.3.10（22 个定时任务逐项核对）、ADR-028/029 的验证部分、离线回放验收（ADR 010）。
+- **回放录制与对等冻结日同排（ADR 010）**：切换时每个回放单元的录制必须在此前 90 天内完成，因此本阶段计划把对等冻结日（设计 §13）与录制窗口一并排期：录制批次（`LITELLM_TEST_MODE=record`，含有状态族的预发演练）安排在切换前 90 天内、对等冻结日之后，录制完成后才能跑门禁 4；折扣或非美元计价账户的 O2 对账按 ADR 010 §5 处理。
+- **入口**：P0–P11 退出；R6 完成（`docs/adrs/adr_010_offline_replay_acceptance.md`）。
 - **退出**：§13 切换前门禁 1–5 全部满足；灾备与回滚演练记录完成。
 - **依赖**：全部。
 
@@ -198,7 +206,7 @@
 
 ## 后台任务归属（§8.16、附录 A.3.10）
 
-JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12 逐项核对：P1（分区预创建与清理、实例心跳、KEK rewrap、目录刷新）、P2（billing 恢复、billing 归档、幂等记录清理、key 生命周期、PTU 固定成本分摊）、P3（模型发现、主动探活、上游模型信息刷新）、P4（Responses 清理、异步作业轮询、托管资源补偿、存储计量、延迟 crypto-shred）、P5（provider OAuth 令牌刷新）、P6（授权时钟、授权计数对账、域名认领验证）、P7（MCP 健康检查、上游发现重试、OAuth 记录清理）、P8（outbox 排序器、集成投递、event_log 保留、告警检测器、FinOps 导出、spend 捕获率核对）、P9（外部配置同步、ROI 同步、router profile embedding、harness 回收、shadow eval 收尾、beta header 刷新）、P10（日志分区清理、组织级短保留、请求日志擦除、spend 导出、导出产物清理）。
+JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12 逐项核对：P1（分区预创建与清理、实例心跳、KEK rewrap、目录刷新）、P2（billing 恢复、billing 归档、幂等记录清理、key 生命周期、PTU 固定成本分摊）、P3（模型发现、主动探活、上游模型信息刷新）、P4（Responses 清理、异步作业轮询、托管资源补偿、存储计量、延迟 crypto-shred）、P5（provider OAuth 令牌刷新）、P6（授权时钟、授权计数对账、域名认领验证）、P7（MCP 健康检查、上游发现重试、OAuth 记录清理）、P8（outbox 排序器、集成投递、event_log 保留、告警检测器、FinOps 导出、spend 捕获率核对）、P9（外部配置同步、router profile embedding、harness 回收、shadow eval 收尾、beta header 刷新）、P10（日志分区清理、组织级短保留、请求日志擦除、spend 导出、导出产物清理）。
 
 ## 跨阶段的资源与编译纪律
 
@@ -402,7 +410,7 @@ JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12
 | §8.23.12 | 8.23.12 Telemetry | P9 | Telemetry：按 §16.1 #3 记"不适用" |
 | §8.23.13 | 8.23.13 Lens 与 agent traces | P9 | Lens 记"不适用"（§16.1 #2）；agent traces 与内置基础 trace 浏览实现 |
 | §8.23.14 | 8.23.14 Workflows | P9 | Workflows |
-| §8.23.15 | 8.23.15 ROI calculator（含 GitHub 仓库同步） | P9 | ROI calculator |
+| §8.23.15 | 8.23.15 ROI calculator —— 不适用（参考源已退役） | —（不适用） | 无任务：参考源已于 `eeb192d4a7` 退役 ROI calculator（P0-R R1-c N1），任何阶段都不实现 |
 | §8.23.16 | 8.23.16 Claude Code 插件市场 | P9 | Claude Code 插件市场 |
 | §8.23.17 | 8.23.17 公共目录端点（model hub、cost map、skill hub 等） | P9 | 公共目录端点 |
 | §8.23.18 | 8.23.18 Fallback 管理端点 | P10 | Fallback 管理端点（app::admin::routing） |
@@ -412,7 +420,7 @@ JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12
 | §8.23.22 | 8.23.22 Compliance | P9 | Compliance（规则行为在 P0-R 核实） |
 | §8.23.23 | 8.23.23 Onboarding（邀请链接领取） | P6 | Onboarding 邀请领取 |
 | §8.23.24 | 8.23.24 Moyai | P9 | Moyai：按 §16.1 #4 记"不适用" |
-| §8.23.25 | 8.23.25 未分类分组中其余条目的归属（逐条解决"待核实"） | P0-R（+P9） | 逐条"待核实"在 P0-R 核实，结论交 P9 |
+| §8.23.25 | 8.23.25 未分类分组中其余条目的归属（逐条确认，P0-R R1-c 复核） | P0-R（+P9） | 已在 P0-R 核实，结论交 P9（liteadmin 不移植；ROI 行不适用） |
 | §8.23.26 | 8.23.26 管理 API 资源（平台功能与智能路由） | P9 | 平台功能与智能路由管理 API |
 | §8.24 | 8.24 智能路由 | P9 | 智能路由 |
 | §8.24.1 | 8.24.1 在候选选择中的位置与通用契约 | P9 | 候选选择位置与通用契约 |
@@ -449,7 +457,7 @@ JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12
 | §14 | 14. ADR 清单（实现阶段写入 `docs/adrs/`） | 跨阶段 | 每条 ADR 在其决定首次落地的阶段写入 `docs/adrs/`（见"ADR 归属"表） |
 | §15 | 15. 风险 | 跨阶段（P0-R） | 风险缓解随各阶段；"第一阶段"原型（rmcp、samael）在 P0-R |
 | §16 | 16. 设计 Review 记录（三轮） | 不产生任务 | 设计 Review 记录，供追溯 |
-| §16.1 | 16.1 原待定事项及其决定 | 跨阶段 | 9 项代决分别落在 P9（#1–#4）、P9（#5 内置 trace 浏览）、P11（#6 `lite` 别名）、P8（#7 key 外部存储）、P11（#8 semver）、P4（#9 conversation） |
+| §16.1 | 16.1 原待定事项及其决定 | 跨阶段 | 9 项代决分别落在 —（#1，ROI 已于参考源退役，不适用）、P9（#2–#4）、P9（#5 内置 trace 浏览）、P11（#6 `lite` 别名）、P8（#7 key 外部存储）、P11（#8 semver）、P4（#9 conversation） |
 | §17 | 17. 留给实现者的事项 | P0-R | 留给实现者的事项：待核实事实、表 B 归类、性能门槛冻结、离线回放范围冻结；费用上界能力矩阵在对应适配器阶段入口确认 |
 | 附录 A | 附录 A. 能力对等矩阵 | P12 | 对等矩阵为切换门禁，`xtask parity` 在 P12（矩阵状态由各阶段维护） |
 | §A.1 | A.1 Provider × 端点 | P3（+P5） | 15 个样板 provider 在 P3，其余约 200 个在 P5 |
@@ -503,9 +511,9 @@ JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12
 | A.2-g47 | Compliance（2 条，Rust 归属：app::platform::compliance） | P9 | Compliance |
 | A.2-g48 | 控制台静态资源与品牌（8 条，Rust 归属：api-http::console） | P10 | 控制台静态资源与品牌 |
 | A.2-g49 | Health / Metrics / Debug / Ops（31 条，Rust 归属：api-http::ops） | P10（+P1） | Health / Metrics / Debug / Ops（`/health/*` 在 P1） |
-| A.2-g50 | 运行时注册路由（不计入总数） | P0-R | 运行时注册路由：核实后交各归属阶段 |
-| A.2-g51 | 源码中定义但未接入 app 的路由（30 条，不计入总数，状态 `待核实`） | P0-R | 未接入路由：按 §16.1 #1 记"不适用"，可达 ROI 能力在 P9 |
-| A.2-g52 | 多处定义的同一路由（Starlette 按路由表顺序取首个匹配，生效者需按注册顺序核实） | P0-R | 多处定义路由：核实生效者后交各归属阶段 |
+| A.2-g50 | 运行时注册路由（不计入总数） | P0-R（+P1、P7、P10） | 已核实并逐条列出 11 条（P0-R）：admin MCP `/admin` 挂载在 P7；`/metrics`、独立端口 `/health` 在 P1/P8；文档与 OpenAPI 路由、根路径在 P10；配置式透传在 P4 |
+| A.2-g51 | 源码中定义但未接入 app 的路由（30 条，不计入总数，状态均为 `不适用`，P0-R R1-c 核实） | P0-R | 已全部记"不适用"（P0-R）；ROI calculator 已于参考源退役，无可达能力 |
+| A.2-g52 | 多处定义的同一路由（生效者按注册顺序取第一个匹配者，P0-R R1-c 核实） | P0-R | 生效者已核实（P0-R）：`GET /` 默认为 Swagger UI，新系统不适用；`/.well-known/oauth-authorization-server` 由 discoverable 生效，归 P7 |
 | §A.3 | A.3 非路由能力 | 跨阶段 | 按下列子节分配 |
 | §A.3.1 | A.3.1 日志 / 可观测性集成（callback） | P8 | callback 集成 |
 | §A.3.2 | A.3.2 Guardrails | P8 | guardrails |
@@ -537,7 +545,7 @@ JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12
 | P6 | §6.2、§8.1、§8.11.1、§8.17.*、§8.21.*（除 8.21.11）、§8.23.23、A.2-g24/g25、A.3.7、A.3.12 | 无。§8.12 启动顺序中授权评估的插入依据 §8.12"启动顺序" |
 | P7 | §6.2、§8.10.*、§8.11.5、§8.21.11、A.2-g14/g23 | 无 |
 | P8 | §6.4（guardrail 单位按 region）、§8.9、§8.11.6、§8.11.9、§8.17.13、§8.19.*、§8.20.*、§8.22.*、§16.1 #7、A.2-g20/g36/g39/g41、A.3.1、A.3.2、A.3.8 | 无 |
-| P9 | §6.4（sandbox 覆盖价）、§8.5、§8.11.6、§8.11.7、§8.23.*（除 .11/.18/.23）、§8.24.*、§16.1 #1–#5、A.2 平台各组、A.3.9 | 无 |
+| P9 | §6.4（sandbox 覆盖价）、§8.5、§8.11.6、§8.11.7、§8.23.*（除 .11/.15/.18/.23）、§8.24.*、§16.1 #2–#5、A.2 平台各组、A.3.9 | 无 |
 | P10 | §6.2、§8.7.1（人工核对 API）、§8.11.*、§8.23.18、§8.25.*、§8.26.*、A.2 管理各组、A.3.11 | 无。把请求日志入队接入第 10 步依据 §4.2 与 §8.26.3 |
 | P11 | §2.2、§2.4（镜像）、§8.10.12（CLI 复用）、§8.27.*、§16.1 #6/#8、A.4、A.4.1 | 无 |
 | P12 | §1、§2.1、§10、§11、§13、§13.1、附录 A、A.3.10 | 无 |
