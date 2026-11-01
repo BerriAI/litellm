@@ -63,16 +63,34 @@ fn validate_service_account(json: &str) -> Result<(), CloudAuthError> {
     Ok(())
 }
 
-/// Env key file first, then the metadata server: the two sources of `gcp_auth::provider()`
-/// that need no child process (it would also fall back to the `gcloud` CLI).
+/// Validates `json` and builds the SDK provider from it. The SDK error may quote key
+/// material: only a fixed message is kept.
+fn service_account_provider(json: &str) -> Result<Arc<dyn TokenProvider>, CloudAuthError> {
+    validate_service_account(json)?;
+    let account = CustomServiceAccount::from_json(json)
+        .map_err(|_| invalid("private key could not be parsed"))?;
+    Ok(Arc::new(account))
+}
+
+/// Reads and validates the key file ourselves: the SDK would post to whatever `token_uri` the
+/// file names.
+fn read_service_account(path: &std::path::Path) -> Result<Arc<dyn TokenProvider>, CloudAuthError> {
+    let json =
+        std::fs::read_to_string(path).map_err(|_| invalid("credentials file could not be read"))?;
+    service_account_provider(&json)
+}
+
+/// `GOOGLE_APPLICATION_CREDENTIALS` key file first, then the metadata server: the two sources
+/// of `gcp_auth::provider()` that need no child process (it would also fall back to the
+/// `gcloud` CLI).
 async fn application_default_provider() -> Result<Arc<dyn TokenProvider>, CloudAuthError> {
-    let credentials_error = |e: &gcp_auth::Error| CloudAuthError::Credentials(chain_message(e));
-    if let Some(account) = CustomServiceAccount::from_env().map_err(|e| credentials_error(&e))? {
-        return Ok(Arc::new(account));
+    if let Some(path) = std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS").filter(|p| !p.is_empty())
+    {
+        return read_service_account(std::path::Path::new(&path));
     }
     let metadata = MetadataServiceAccount::new()
         .await
-        .map_err(|e| credentials_error(&e))?;
+        .map_err(|e| CloudAuthError::Credentials(chain_message(&e)))?;
     Ok(Arc::new(metadata))
 }
 
@@ -82,13 +100,20 @@ impl GcpAuth {
         json: &SecretValue,
         scopes: &[&str],
     ) -> Result<Self, CloudAuthError> {
-        validate_service_account(json.expose())?;
-        // The SDK error may quote key material: only a fixed message is kept.
-        let account = CustomServiceAccount::from_json(json.expose())
-            .map_err(|_| invalid("private key could not be parsed"))?;
         Ok(Self {
             scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
-            source: Source::ServiceAccount(Arc::new(account)),
+            source: Source::ServiceAccount(service_account_provider(json.expose())?),
+        })
+    }
+
+    /// A service account key file on disk, validated like `from_service_account_json`.
+    pub fn from_credentials_file(
+        path: &std::path::Path,
+        scopes: &[&str],
+    ) -> Result<Self, CloudAuthError> {
+        Ok(Self {
+            scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+            source: Source::ServiceAccount(read_service_account(path)?),
         })
     }
 

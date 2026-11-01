@@ -55,8 +55,34 @@ fn default_chain_has_no_cli_credential_sources() {
     assert!(!names.contains(&"developer_tools"), "{names:?}");
 }
 
+#[test]
+fn sdk_error_urls_are_redacted() {
+    // The SDK's invalid-tenant error quotes a learn.microsoft.com help url; it is hermetic
+    // (raised before any request) and goes through the crate's error redaction.
+    let err = AzureAuth::client_secret("bad/tenant", "client-id", &SecretValue::new("s"))
+        .err()
+        .unwrap();
+    let text = err.to_string();
+    assert!(text.contains("invalid tenant ID"), "{text}");
+    assert!(
+        !text.contains("http://") && !text.contains("https://"),
+        "{text}"
+    );
+    assert!(text.contains("<url>"), "{text}");
+}
+
 #[tokio::test]
 async fn token_errors_carry_no_urls() {
+    // Contacts the Azure token endpoint, so it needs network access.
+    if live::require(
+        "infra_cloud_auth::azure::token_errors_carry_no_urls",
+        &["LITELLM_TEST_NETWORK"],
+    )
+    .unwrap()
+    .is_none()
+    {
+        return;
+    }
     // The token endpoint answers (or fails to connect) with text that quotes the endpoint
     // url; the error must keep it out. The tenant does not exist, so no token is issued.
     let auth = AzureAuth::client_secret(
