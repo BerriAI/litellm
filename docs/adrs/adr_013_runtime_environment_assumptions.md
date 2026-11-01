@@ -4,7 +4,7 @@ Status: Accepted
 
 ## Context
 
-设计 §14 ADR-013；设计 §4.1（基础设施约束、连接与查询隔离、入站保护、CORS）、§13.1（灾备）、§8.2（Redis 降级只在准入时生效）、§8.14（出站）。实现位置：`crates/infra-postgres/src/{pools.rs, durability.rs}`（连接池隔离、持久性检查与探针）、`crates/infra-redis/src/{client.rs, keys.rs, script.rs}`（懒连接、hash tag、`CrossSlot`）、`crates/app/src/ops/readiness.rs`、`crates/api-http/src/{ops.rs, inbound.rs}`（就绪状态、`/health/live|ready`、入站保护）、`crates/server/`（`--role`、退出码、SIGTERM，Task 26 尚未实现）。计划 D2、D12、D13、D24、D25、D30、D36、PF15（P1 计划）。
+设计 §14 ADR-013；设计 §4.1（基础设施约束、连接与查询隔离、入站保护、CORS）、§13.1（灾备）、§8.2（Redis 降级只在准入时生效）、§8.14（出站）。实现位置：`crates/infra-postgres/src/{pools.rs, durability.rs}`（连接池隔离、持久性检查与探针）、`crates/infra-redis/src/{client.rs, keys.rs, script.rs}`（懒连接、hash tag、`CrossSlot`）、`crates/app/src/ops/readiness.rs`、`crates/api-http/src/{ops.rs, inbound.rs}`（就绪状态、`/health/live|ready`、入站保护）、`crates/server/`（`--role`、退出码、SIGTERM、配置加载，Task 26 已落地）。计划 D2、D12、D13、D24、D25、D30、D36、PF15（P1 计划）。
 
 网关的计费与预算以 PG 为唯一权威。部署形态决定这些保证能否成立：实例跑在只有临时盘的 K8s 里，Redis 可能是 Cluster，PG 前可能有 PgBouncer（transaction pooling）。如果不把这些前提写成可检查的条件，一次同步副本丢失或一次主从切换就会把"已确认的提交"丢掉，或者让会话级特性（LISTEN、advisory lock）悄悄失效
 
@@ -22,7 +22,7 @@ Status: Accepted
 
 **就绪与入站（D24、D25，Task 25 已落地）。** `/health/live`、`/health/ready`（不保留旧路径别名），关停中两者都返回 503。Ready ⇔ 已启动 ∧ 非关停 ∧ 配置在同步期限内 ∧ PG 检查与最近探针 ∧ KEK 检查（ADR 012）；`redis = degraded` 不影响。入站：超过全局并发上限立即 503 `{"error":"overloaded"}` + `Retry-After: 1`，`/health/*` 不受并发上限；并发许可由信号量中间件持有到响应 **body 结束**（错误或丢弃同样释放），不是到响应头发出——tower 的并发限制器在返回响应头时就释放许可，SSE 流会因此不受限。body 上限按 `Content-Length` 预检返回 413，流式 body 超限同样 413。CORS 数据面与管理面分别配置，默认均为空，列表在配置加载时预解析为 `HeaderValue`，非法字符串在加载时即被拒绝（Task 26 的配置加载按此执行）
 
-**退出码（D30）。** 0 正常；1 其他错误；2 用法或配置无效；3 `schema_meta` 不一致；4 启动依赖失败（PG 不可达、KEK 加载失败或缺失），运维可据此区分（Task 26 尚未实现）
+**退出码（D30，Task 26 已落地）。** 0 正常；1 其他错误；2 用法或配置无效；3 `schema_meta` 不一致；4 启动依赖失败（PG 不可达、KEK 加载失败或缺失），运维可据此区分。失败的步骤记 ERROR `startup_failed { step, error_kind }`，映射由子进程测试逐项覆盖：`config_invalid`（键、类型、取值格式、跨字段规则、明文连接 URL 语法）→ 2；`secrets_config_invalid`（`Resolver::new` 拒绝的后端配置）→ 2；`secret_url_invalid`（`secret://` 解析出的 PG/Redis URL 不合语法，`secrets_kek` 步骤）→ 2；`seed_invalid`、`seed_conflict` → 2；`schema_mismatch`、`schema_missing` → 3；`postgres_unreachable`、`postgres_error`、`secret_resolve_failed`、`kek_load_failed`、`kek_not_loaded`、`seed_stale_kek` → 4。配置错误只给键路径与错误类别，从不回显取值（TOML 类型错误会引用取值，统一经 `util::error::value_free_de_message` 去值），`check-config`、启动日志与热加载 WARN `config_reload_failed` 同一口径；Redis URL 不合语法是配置错误，不会表现为永久 `Down`
 
 **测试环境（D1、D2、PF15）。** 本机无 Docker，测试使用共享 PG16 中按工作树标签命名的独立库与 Redis 键前缀；PG 与 Redis 不可达即测试失败，云凭证、远程网络、Redis Cluster、Vault/CyberArk 是 live 依赖，`local` 模式记录跳过，`release`/`record` 模式失败。共享 PG 的连接预算由 `test_pool_sizes()` 与 `pg_heavy` 串行组控制
 
