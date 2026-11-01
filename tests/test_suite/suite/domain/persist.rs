@@ -1,3 +1,4 @@
+use litellm_test_suite::pg::TestDb;
 use std::collections::BTreeMap;
 
 use litellm_domain::cost::apply::CostBreakdown;
@@ -389,5 +390,43 @@ fn limit_policy_numeric_budget_still_parses() {
     assert_eq!(
         p.budget.unwrap().hard_limit.unwrap().amount(),
         "10.5".parse().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn persisted_types_round_trip_through_pg_jsonb() {
+    use crate::domain::cost_apply::{AT_PEAK, cost, ctx};
+    let db = TestDb::empty("persist_jsonb").unwrap();
+    let pool = db.pool().await.unwrap();
+    let usage = usage();
+    let breakdown = cost(
+        "claude-haiku-4-5",
+        &Usage {
+            input_uncached: 1200,
+            cache_read: 300,
+            output_text: 50,
+            ..Default::default()
+        },
+        &ctx(AT_PEAK),
+    );
+    assert!(!breakdown.lines.is_empty());
+    let usage_back = sqlx::query_scalar!(
+        r#"SELECT $1::jsonb AS "v!: serde_json::Value""#,
+        serde_json::to_value(&usage).unwrap()
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(serde_json::from_value::<Usage>(usage_back).unwrap(), usage);
+    let breakdown_back = sqlx::query_scalar!(
+        r#"SELECT $1::jsonb AS "v!: serde_json::Value""#,
+        serde_json::to_value(&breakdown).unwrap()
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::from_value::<CostBreakdown>(breakdown_back).unwrap(),
+        breakdown
     );
 }

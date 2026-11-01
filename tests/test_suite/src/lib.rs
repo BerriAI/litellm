@@ -41,6 +41,9 @@ pub enum SupportError {
     /// xtask database helper failure.
     #[error("xtask error: {0}")]
     Xtask(#[from] xtask::XtaskError),
+    /// PostgreSQL failure.
+    #[error("sqlx error: {0}")]
+    Sqlx(#[from] sqlx::Error),
     /// Redis failure.
     #[error("redis error: {0}")]
     Redis(#[from] ::redis::RedisError),

@@ -30,7 +30,7 @@ pub enum XtaskError {
     /// `cargo metadata` failed or lacked the expected data.
     #[error("cargo metadata error: {0}")]
     Metadata(String),
-    /// An external command (`createdb`, `dropdb`) exited unsuccessfully.
+    /// An external command (`createdb`, `dropdb`, `psql`, `cargo sqlx`) exited unsuccessfully.
     #[error("{program} exited with status {status}: {stderr}")]
     Command {
         /// Program name.
@@ -40,6 +40,12 @@ pub enum XtaskError {
         /// Captured standard error.
         stderr: String,
     },
+    /// A required environment variable is unset.
+    #[error("required environment variable `{0}` is not set")]
+    MissingEnv(&'static str),
+    /// A URL failed to parse.
+    #[error("invalid url: {0}")]
+    Url(#[from] url::ParseError),
     /// A database name outside the owned `litellm_rust_*` namespace was refused.
     #[error("refusing to touch foreign database `{0}`")]
     ForeignDatabase(String),

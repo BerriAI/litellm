@@ -1,0 +1,217 @@
+use litellm_domain::state::api_key::{ApiKeyState, ApiKeyStatus, BlockReason, BlockReasons};
+use litellm_infra_postgres::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
+use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
+use litellm_test_suite::pg::TestDb;
+use sqlx::PgPool;
+use ulid::Ulid;
+
+async fn insert_org(pool: &PgPool, name: &str) -> Ulid {
+    let id = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO organizations (id, name) VALUES ($1, $2)",
+        to_uuid(id),
+        name
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn revisions(pool: &PgPool, org: Ulid) -> Vec<i64> {
+    sqlx::query_scalar!(
+        r#"SELECT revision AS "revision!" FROM config_revision WHERE org_id = $1"#,
+        to_uuid(org)
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn organization_insert_creates_revision_row() {
+    let db = TestDb::fresh("schema_org_revision").unwrap();
+    let pool = db.pool().await.unwrap();
+    let global = sqlx::query_scalar!(
+        r#"SELECT revision AS "revision!" FROM config_revision WHERE org_id IS NULL"#
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(global, vec![0]);
+
+    let single = insert_org(&pool, "single").await;
+    assert_eq!(revisions(&pool, single).await, vec![0]);
+
+    let (a, b) = (Ulid::new(), Ulid::new());
+    let mut tx = pool.begin().await.unwrap();
+    for (id, name) in [(a, "tx-a"), (b, "tx-b")] {
+        sqlx::query!(
+            "INSERT INTO organizations (id, name) VALUES ($1, $2)",
+            to_uuid(id),
+            name
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(revisions(&pool, a).await, vec![0]);
+    assert_eq!(revisions(&pool, b).await, vec![0]);
+}
+
+#[tokio::test]
+async fn fresh_db_passes_schema_verification() {
+    let db = TestDb::fresh("schema_verify_ok").unwrap();
+    let pool = db.pool().await.unwrap();
+    verify_schema(&pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn tampered_schema_meta_is_rejected() {
+    let db = TestDb::fresh("schema_verify_tampered").unwrap();
+    let pool = db.pool().await.unwrap();
+    sqlx::query!("UPDATE schema_meta SET schema_sha256 = repeat('0', 64)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    match verify_schema(&pool).await {
+        Err(SchemaError::Mismatch { expected, found }) => {
+            assert_eq!(expected, SCHEMA_SHA256);
+            assert_eq!(found, "0".repeat(64));
+        }
+        other => panic!("expected Mismatch, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn missing_schema_meta_row_is_rejected() {
+    let db = TestDb::fresh("schema_verify_missing").unwrap();
+    let pool = db.pool().await.unwrap();
+    sqlx::query!("DELETE FROM schema_meta")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        verify_schema(&pool).await,
+        Err(SchemaError::Missing)
+    ));
+}
+
+fn sqlstate(err: sqlx::Error) -> Option<String> {
+    err.as_database_error()
+        .and_then(|e| e.code())
+        .map(|c| c.into_owned())
+}
+
+#[tokio::test]
+async fn api_key_state_columns_enforce_parts() {
+    let db = TestDb::fresh("schema_api_key_state").unwrap();
+    let pool = db.pool().await.unwrap();
+    let org = insert_org(&pool, "keys-org").await;
+    let team = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO teams (id, org_id, name) VALUES ($1, $2, 'keys-team')",
+        to_uuid(team),
+        to_uuid(org)
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for (state, reasons) in [
+        ("blocked", Vec::<String>::new()),
+        ("active", vec!["admin".to_owned()]),
+    ] {
+        let err = sqlx::query!(
+            "INSERT INTO api_keys (id, org_id, team_id, state, block_reasons) VALUES ($1, $2, $3, $4, $5)",
+            to_uuid(Ulid::new()),
+            to_uuid(org),
+            to_uuid(team),
+            state,
+            &reasons
+        )
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            sqlstate(err).as_deref(),
+            Some("23514"),
+            "{state} {reasons:?}"
+        );
+    }
+
+    let blocked = BlockReasons::single(BlockReason::OwnerDisabled).with(BlockReason::Admin);
+    for state in [
+        ApiKeyState::PendingClaim,
+        ApiKeyState::Active,
+        ApiKeyState::Rotating,
+        ApiKeyState::Blocked(BlockReasons::single(BlockReason::Admin)),
+        ApiKeyState::Blocked(blocked),
+        ApiKeyState::Expired,
+        ApiKeyState::Revoked,
+    ] {
+        let (status, reasons) = state.to_parts();
+        let id = Ulid::new();
+        let names: Vec<String> = reasons.iter().map(|r| r.name().to_owned()).collect();
+        sqlx::query!(
+            "INSERT INTO api_keys (id, org_id, team_id, state, block_reasons) VALUES ($1, $2, $3, $4, $5)",
+            to_uuid(id),
+            to_uuid(org),
+            to_uuid(team),
+            status.name(),
+            &names
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let row = sqlx::query!(
+            r#"SELECT state AS "state!", block_reasons AS "block_reasons!" FROM api_keys WHERE id = $1"#,
+            to_uuid(id)
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let read_status: ApiKeyStatus = row.state.parse().unwrap();
+        let read_reasons: Vec<BlockReason> = row
+            .block_reasons
+            .iter()
+            .map(|r| r.parse().unwrap())
+            .collect();
+        assert_eq!(
+            ApiKeyState::from_parts(read_status, read_reasons).unwrap(),
+            state
+        );
+    }
+}
+
+#[test]
+fn ulid_uuid_conversion_is_lossless() {
+    for u in std::iter::repeat_with(Ulid::new).take(1000).chain([
+        Ulid::nil(),
+        Ulid::from_parts(u64::MAX >> 16, u128::MAX >> 48),
+    ]) {
+        assert_eq!(from_uuid(to_uuid(u)), u);
+        assert_eq!(to_uuid(u).as_u128(), u.0);
+    }
+}
+
+#[tokio::test]
+async fn timestamptz_round_trips_via_epoch_micros() {
+    let db = TestDb::fresh("schema_timestamptz").unwrap();
+    let pool = db.pool().await.unwrap();
+    for text in ["2026-11-01T12:34:56.123456Z", "1970-01-01T00:00:00Z"] {
+        let t: jiff::Timestamp = text.parse().unwrap();
+        let micros = sqlx::query_scalar!(
+            r#"SELECT (extract(epoch from (timestamptz 'epoch' + $1::bigint * interval '1 microsecond')) * 1000000)::bigint AS "v!""#,
+            ts_to_micros(t)
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(micros, ts_to_micros(t), "{text}");
+        assert_eq!(ts_from_micros(micros).unwrap(), t, "{text}");
+    }
+    let err = ts_from_micros(i64::MAX).unwrap_err();
+    assert!(err.to_string().contains(&i64::MAX.to_string()));
+}

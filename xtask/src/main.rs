@@ -5,6 +5,7 @@
 use std::process::ExitCode;
 
 use xtask::XtaskError;
+use xtask::db::{DbKind, reset, sqlx_prepare, target_from_env};
 use xtask::deps::{CrateGraph, cargo_metadata, check};
 use xtask::repo::{FileSet, list_files, workspace_root};
 use xtask::zero_python::{PythonHit, scan};
@@ -14,6 +15,8 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("zero-python") => zero_python_command(args.get(1..).unwrap_or_default()),
         Some("deps") => deps_command(args.get(1..).unwrap_or_default()),
+        Some("db-reset") => db_reset_command(args.get(1..).unwrap_or_default()),
+        Some("sqlx-prepare") => sqlx_prepare_command(args.get(1..).unwrap_or_default()),
         Some(name) => {
             eprintln!("xtask: unknown subcommand `{name}`");
             ExitCode::from(2)
@@ -80,4 +83,46 @@ fn run_deps() -> Result<Vec<xtask::deps::Violation>, XtaskError> {
     let root = workspace_root()?;
     let graph = CrateGraph::from_metadata(&cargo_metadata(&root)?)?;
     Ok(check(&graph))
+}
+
+fn db_reset_command(flags: &[String]) -> ExitCode {
+    let kind = match flags {
+        [kind] if kind == "dev" => DbKind::Dev,
+        [kind] if kind == "tpl" => DbKind::Template,
+        _ => {
+            eprintln!("usage: xtask db-reset <dev|tpl>");
+            return ExitCode::from(2);
+        }
+    };
+    finish("db-reset", run_db_reset(&kind))
+}
+
+fn run_db_reset(kind: &DbKind) -> Result<(), XtaskError> {
+    let root = workspace_root()?;
+    reset(&root, &target_from_env(&root, kind)?)
+}
+
+fn sqlx_prepare_command(flags: &[String]) -> ExitCode {
+    let check = match flags {
+        [] => false,
+        [flag] if flag == "--check" => true,
+        _ => {
+            eprintln!("usage: xtask sqlx-prepare [--check]");
+            return ExitCode::from(2);
+        }
+    };
+    finish(
+        "sqlx-prepare",
+        workspace_root().and_then(|root| sqlx_prepare(&root, check)),
+    )
+}
+
+fn finish(command: &str, result: Result<(), XtaskError>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("xtask {command}: {err}");
+            ExitCode::from(1)
+        }
+    }
 }
