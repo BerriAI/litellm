@@ -78,20 +78,24 @@ pub fn class_limit(capacity: u64, share: Decimal) -> u64 {
         .unwrap_or(0)
 }
 
-/// Priority class of a request: the header's class when the key allows it, else the team's
-/// class, else the key's (team first, D14). `key_allowed` holds the classes the header may
-/// select; keeping it to classes at or below the team/key class is the configuration's duty.
+/// Priority class of a request. The base is the team class, else the key class, else
+/// `DEFAULT_CLASS`. A header class applies only when `key_allowed` contains it and its share in
+/// `shares` (normalized) is at most the base class share, so a header can only downgrade; an
+/// unknown header class or an unknown base share ignores the header. `None` = no class set.
 pub fn effective_class(
     team: Option<&str>,
     key: Option<&str>,
     header: Option<&str>,
     key_allowed: &BTreeSet<String>,
+    shares: &BTreeMap<String, Decimal>,
 ) -> Option<String> {
-    header
-        .filter(|h| key_allowed.contains(*h))
-        .or(team)
-        .or(key)
-        .map(str::to_owned)
+    let base = team.or(key);
+    let base_share = shares.get(base.unwrap_or(DEFAULT_CLASS));
+    let downgrade = header.filter(|h| {
+        key_allowed.contains(*h)
+            && matches!((shares.get(*h), base_share), (Some(h), Some(b)) if h <= b)
+    });
+    downgrade.or(base).map(str::to_owned)
 }
 
 /// A request whose token estimate exceeds the team's PTU share (400 `request_exceeds_ptu_share`).
