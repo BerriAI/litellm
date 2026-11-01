@@ -1,6 +1,7 @@
 //! Price data types lowered from a catalog entry (spec §6.4, §8.8).
 //! Rates are always per single usage unit; tier and band selection with fallback live on `Prices`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
@@ -359,6 +360,25 @@ impl Prices {
 
     pub fn get(&self, price: &Price) -> Option<UnitPrice> {
         self.rates.get(price).copied()
+    }
+
+    /// The rates at the base tier and band on the online channel.
+    pub fn online_base_rates(&self) -> impl Iterator<Item = (&Meter, UnitPrice)> {
+        self.rates
+            .iter()
+            .filter(|(price, _)| price.channel == Channel::Online && price.when == When::default())
+            .map(|(price, rate)| (&price.meter, *rate))
+    }
+
+    /// These prices with the off-peak overlay removed; borrowed when there is none.
+    pub fn without_off_peak(&self) -> Cow<'_, Prices> {
+        if self.off_peak.is_none() {
+            return Cow::Borrowed(self);
+        }
+        Cow::Owned(Prices {
+            off_peak: None,
+            ..self.clone()
+        })
     }
 
     pub fn off_peak(&self) -> Option<&OffPeak> {

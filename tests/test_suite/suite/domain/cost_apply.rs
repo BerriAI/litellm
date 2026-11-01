@@ -36,7 +36,7 @@ fn catalog() -> &'static Map<String, Value> {
         .unwrap()
 }
 
-fn entry(name: &str) -> LoweredEntry {
+pub(crate) fn entry(name: &str) -> LoweredEntry {
     lower_entry(catalog()[name].as_object().unwrap()).unwrap()
 }
 
@@ -47,11 +47,11 @@ fn entry_with(name: &str, field: &str, value: Value) -> LoweredEntry {
     lower_entry(&row).unwrap()
 }
 
-fn dec(text: &str) -> Decimal {
+pub(crate) fn dec(text: &str) -> Decimal {
     Decimal::from_str_exact(text).unwrap()
 }
 
-fn money(text: &str) -> Money {
+pub(crate) fn money(text: &str) -> Money {
     Money::new(dec(text))
 }
 
