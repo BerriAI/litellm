@@ -19,7 +19,7 @@
 - 每个库 crate 根 `#![deny(warnings)]`、`#![forbid(unsafe_code)]`；`cargo clippy --profile release-fast --workspace --all-targets -- -D warnings`；生产代码禁止 `unwrap/expect/panic!/todo!/unreachable!`、禁止 `let _ = fallible()`、禁止索引切片；无 dead code（自己的改动产生的孤儿同步清理）。
 - **SQL**：只用 `sqlx::query!`/`query_as!`/`query_scalar!`（编译期校验）；禁止动态拼接 SQL、禁止 `SELECT *`；离线元数据 `.sqlx/` 入库，门禁 `xtask sqlx-prepare --check`。测试中的故障注入与篡改语句同样写成宏形式。多行批量写一律 `unnest($1::uuid[], …)` 绑定数组，不拼 `VALUES` 列表。分区 DDL 只在 `schema.sql` 的 PL/pgSQL 函数中出现（P1 D22），Rust 静态调用。
 - **timestamptz**：沿用 P1 PF6——读 `(extract(epoch from col) * 1000000)::bigint AS "col_us!"`，写 `timestamptz 'epoch' + $n::bigint * interval '1 microsecond'`，转换只经 `litellm_infra_postgres::ids::{ts_to_micros, ts_from_micros}`。**金额**：`numeric` 列 ↔ `rust_decimal::Decimal`（sqlx `rust_decimal` feature 已开），Rust 侧读出后以 `Money::new`（不校验符号；非负由列 CHECK 与 domain 计算保证）或 `Quantity::new`（校验非负，返回 `Result`）构造，不出现 f64（R11）。
-- **DDL**：`scripts/schema.sql` 是唯一 DDL（SSOT），无 `migrations/`、不用 `sqlx migrate`，删除重建；顺序固定"先改 `schema.sql` → `xtask db-reset` 重建 dev 库 → 改 Rust → `xtask sqlx-prepare`"；DDL 与依赖它的代码在同一个 `chore(db): <subject>` 提交中。`schema_meta` hash 随文件自动变化（P1 D10）。
+- **DDL**：`scripts/schema.sql` 是唯一 DDL（SSOT），无 `migrations/`、不用 `sqlx migrate`，删除重建；顺序固定"先改 `schema.sql` → `xtask db-reset` 重建 dev 库 → 改 Rust → `xtask sqlx-prepare`"；DDL 变更单独提交为 `chore(db): <subject>`，先于依赖它的代码提交（代码与 `.sqlx/` 在其后的提交中；用户 CLAUDE.md 规则）。`schema_meta` hash 随文件自动变化（P1 D10）。
 - **分层**（§5.2）：`api-http` 不依赖 ports；`app` 不依赖任何 infra；domain 只依赖 util 与纯库（本阶段新增 `sha2` 给 domain，用于 key hash 与账户确定性 id，纯计算库）；infra 之间只允许依赖 `infra-http`、`infra-cloud-auth`、`infra-secrets`（`infra-redis` 与 `infra-postgres` 互不依赖）；`xtask deps` 零违规。
 - **Secret 纪律**：key 明文（`sk-…`）只存在于签发调用的返回值与调用方内存，类型为 `util::secret::SecretValue`（`Debug`/`Display` 打码、`ZeroizeOnDrop`）；绝不进入日志、span 字段、错误文本、`audit_log`、`event_outbox`、`idempotency_keys`、`Debug` 输出。master key 同样。认证失败日志只记 key 前缀（`sk-<prefix8>`）与来源 IP。
 - **共享 PG/Redis 安全**：只使用名称匹配 `^litellm_rust_[0-9a-f]{8}_(dev|tpl|t_[0-9a-z]{26})$` 的库；连接只经 `LITELLM_TEST_PG_ADMIN_URL`；Redis 键一律带 `lgwtest:<wstag>:` 前缀，只用 Redis 7.0 已有命令；**绝不终止其他库的后端**——测试中的 `pg_terminate_backend` 必须同时以 `datname = current_database()` 与本用例连接的 `application_name` 过滤（`support::pg::terminate_own_backends`，Task 1）；Redis 只 `CLIENT KILL ID <本用例连接 id>`，禁止 `FLUSHALL`、`CLIENT PAUSE`、`DEBUG`、`CONFIG SET`、`SHUTDOWN`（它们影响共享实例上的其他使用者）。"Redis 清空"类用例只删除本用例前缀下的键（`SCAN MATCH lgwtest:<wstag>:<case>:*` + `UNLINK`）。
@@ -526,7 +526,7 @@ CREATE FUNCTION litellm_ensure_partitions(parent regclass, granularity text, ahe
 CREATE FUNCTION litellm_drop_partitions_before(parent regclass, cutoff timestamptz) RETURNS integer LANGUAGE plpgsql AS $$ … $$;
 ```
 
-分区函数规格（函数体由实施者写出，行为由下列测试固定）：`granularity ∈ {'month','day'}`，其他值 `RAISE EXCEPTION`；分区名 `<parent>_pYYYYMM` / `<parent>_pYYYYMMDD`；范围以 UTC 计（函数内 `SET LOCAL TIME ZONE 'UTC'`）；从当前月（日）起创建到 `ahead` 个月（日）之后，已存在则跳过，返回新建个数；分区键为 `date` 列（archive 的 `request_month`）时边界取 date，为 `timestamptz` 时取 `timestamptz`（以 `pg_partitioned_table`/`pg_attribute` 读取键类型）；`litellm_drop_partitions_before` 只处理名称匹配上述模式且上界 ≤ `cutoff` 的分区：`ALTER TABLE … DETACH PARTITION` + `DROP TABLE`，从不触及 DEFAULT 分区，返回删除个数。
+分区函数规格（函数体由实施者写出，行为由下列测试固定）：`granularity ∈ {'month','day'}`，其他值 `RAISE EXCEPTION`；分区名 `<parent>_pYYYYMM` / `<parent>_pYYYYMMDD`；范围以 UTC 计（函数级 `SET TimeZone = 'UTC' SET DateStyle = 'ISO'` 子句：只在函数执行期间生效、返回时恢复调用方设置，DateStyle 固定是因为 drop 函数解析 `pg_get_expr` 的边界文本）；两个函数开头 `PERFORM pg_advisory_xact_lock(parent::oid::bigint)`，并发调用者串行化（后到者看到已提交的分区，返回 0）；从当前月（日）起创建到 `ahead` 个月（日）之后，已存在则跳过，返回新建个数；分区键为 `date` 列（archive 的 `request_month`）时边界取 date，为 `timestamptz` 时取 `timestamptz`（以 `pg_partitioned_table`/`pg_attribute` 读取键类型）；`litellm_drop_partitions_before` 只处理名称匹配上述模式且上界 ≤ `cutoff` 的分区：`ALTER TABLE … DETACH PARTITION` + `DROP TABLE`，从不触及 DEFAULT 分区，返回删除个数。
 
 **Interfaces:**
 - Consumes: P1 `schema.rs`（`schema_meta`）、`ids`、`xtask db-reset/sqlx-prepare`
@@ -535,6 +535,7 @@ CREATE FUNCTION litellm_drop_partitions_before(parent regclass, cutoff timestamp
   - `PartitionedTable::name(&self) -> &'static str`
 - [ ] **Step 1: 写失败测试**：
   - `infra_postgres::partitions::ensure_creates_months_ahead_idempotently`：`ensure(SpendEvents, 3)` → 4（当月 + 3）；再次 → 0；`pg_inherits` 中 `spend_events_pYYYYMM` 共 4 个 + `spend_events_default`。
+  - `concurrent_ensure_calls_serialize`（Task 7 评审）：连接 A 在未提交事务中 `ensure(SpendEvents, 3)` → 4，连接 B 的 `ensure` 等待 advisory 锁（`pg_stat_activity` 锁等待为证），A 提交后 B 返回 0；两者均成功，分区各只一个。
   - `ensure_rejects_unknown_granularity`：在测试中以 `query_scalar!("SELECT litellm_ensure_partitions('spend_events'::regclass, 'week', 1)")` → SQLSTATE `P0001`。
   - `drop_before_skips_default_and_newer`：`ensure(SpendEvents, 3)` 后以 `cutoff = 下月 1 日 00:00Z` 调用 → 返回 1（只删当月分区，其上界 = cutoff）；DEFAULT 与下月起的 3 个分区仍在；以 `cutoff = 当月 15 日` 调用 → 0（上界晚于 cutoff 的分区不删）。
   - `archive_partitions_use_date_bounds`：`ensure(BillingArchive, 1)` 后插入 `request_month = 当月 1 日` 的行落在 `billing_operations_archive_pYYYYMM`（`tableoid::regclass` 断言）。
@@ -765,6 +766,9 @@ settle(b):
   - `BillingRepo::archive_batch(&self, lease: &LeaderLease, older_than: Duration, limit: u32) -> Result<u64, BillingError>`：一个事务（infra 内以 `fence` 开头），选取 `terminal_at < now − older_than` 且其 `event_at` 所在分区已越过 `spend_events.retention` 的终态 op（`FOR UPDATE SKIP LOCKED LIMIT $n`），在同一条 CTE 语句中插入 `billing_operations_archive`（`request_month` = request ULID 月）与 `billing_operation_tombstones`（按 operation_id，供结算重放路径 S1b，D3/R9），并删除主表行与其 `budget_reservations`（`billing_resolutions` 与 `parent_operation_id` 不建外键）
   - `app::jobs::{PartitionMaintenance<P: PartitionMaintenanceRepo> { ahead_months: 3, retention: 13 个月, max_bytes: Option<u64> } as Job（"partition_maintenance"，Every(24h)，admin_only true）, BillingArchive<B: BillingRepo> { older_than: max_lease_ttl × 2 + reconciliation_sla（默认 30 天） } as Job（"billing_archive"，Every(24h)，admin_only true）}`；`cutoff` 计算（D23）在 app：`min(now − retention, month_start(open_operation_floor))`；`admin_only` 是"哪些 role 运行该任务"的唯一权威：server 在所有 role 上注册全部任务，由 P1 `JobScheduler` 按 `!admin_only || role.runs_admin_jobs()` 过滤（re-review #2）
   - 幂等记录清理任务（`IdempotencyCleanup`）不在本任务：它依赖 Task 16 定义的 `IdempotencyRepo`，随 Task 16 交付（R3，顺序一致）
+- **承接说明（Task 7 评审）**：
+  - `PartitionMaintenance` 先做 `default_rows` 检查与告警（ERROR `partition_default_has_rows` + `ops` 事件），再调 `ensure`；`ensure` 的错误原样上报（不吞、不改写）——DEFAULT 中已有某月的行会使该月 `CREATE … PARTITION OF` 失败并回滚整个 `ensure` 调用（D23），告警在前才不会被该失败掩盖。
+  - 维护事务内 `SET LOCAL lock_timeout`（`CREATE … PARTITION OF` 与 `DETACH PARTITION` 对父表取 ACCESS EXCLUSIVE 锁，不得长时间阻塞结算写入）；超时即本次失败、下次运行重试。
 - [ ] **Step 1: 写失败测试**（`#[serial_test::serial(pg_heavy)]`）：
   - `jobs_p2::partitions_are_created_three_months_ahead`：运行一次 → `spend_events` 与 `billing_operations_archive` 各有当月 + 3 个分区。
   - `jobs_p2::default_partition_rows_are_reported`：以 `query!` 删除当月分区后写入一行 spend_event（落入 DEFAULT）→ 任务记 ERROR `partition_default_has_rows`（日志捕获断言）与一行 `event_outbox(kind='ops')`。
