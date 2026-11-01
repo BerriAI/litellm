@@ -15,7 +15,7 @@ use litellm_domain::admission::priority::{
     normalize_shares, ptu_share_check, saturation, saturation_reached_at,
 };
 use litellm_domain::admission::scopes::{
-    EntityFacts, PrincipalFacts, ScopeRejection, admission_scopes, allowed_models,
+    AllowedModels, EntityFacts, PrincipalFacts, ScopeRejection, admission_scopes, allowed_models,
 };
 use litellm_domain::admission::tags::{
     TagCheck, TagNameError, check_request_tags, validate_tag_name,
@@ -107,7 +107,7 @@ fn facts(kind: ScopeKind, id: &str, policy: Option<LimitPolicy>) -> EntityFacts 
         policy_version: 7,
         blocked: false,
         expired: false,
-        allowed_models: None,
+        allowed_models: AllowedModels::Inherit,
     }
 }
 
@@ -121,7 +121,11 @@ fn rpm_policy(rpm: u64) -> LimitPolicy {
     }
 }
 
-fn models(ids: &[ModelGroupId]) -> Option<BTreeSet<ModelGroupId>> {
+fn models(ids: &[ModelGroupId]) -> AllowedModels {
+    AllowedModels::Only(ids.iter().copied().collect())
+}
+
+fn set(ids: &[ModelGroupId]) -> Option<BTreeSet<ModelGroupId>> {
     Some(ids.iter().copied().collect())
 }
 
@@ -286,26 +290,29 @@ fn allowed_models_intersect_and_inherit() {
 
     p.team.allowed_models = models(&[a, b]);
     p.org.allowed_models = models(&[b, c]);
-    assert_eq!(allowed_models(&p), models(&[b]));
+    assert_eq!(allowed_models(&p), set(&[b]));
 
-    // An empty set inherits instead of denying everything.
+    // `Inherit` adds no restriction; `Only` of an empty set allows nothing.
+    p.key.allowed_models = AllowedModels::Inherit;
+    assert_eq!(allowed_models(&p), set(&[b]));
     p.key.allowed_models = models(&[]);
-    assert_eq!(allowed_models(&p), models(&[b]));
+    assert_eq!(allowed_models(&p), set(&[]));
+    p.key.allowed_models = AllowedModels::Inherit;
 
     p.tags = vec![facts(ScopeKind::Tag, "a", None)];
     p.tags[0].allowed_models = models(&[a, b]);
     let mut project = facts(ScopeKind::Project, "p", None);
     project.allowed_models = models(&[b, c]);
     p.project = Some(project);
-    assert_eq!(allowed_models(&p), models(&[b]));
+    assert_eq!(allowed_models(&p), set(&[b]));
     let mut membership = facts(ScopeKind::Membership, "m", None);
     membership.allowed_models = models(&[c]);
     p.membership = Some(membership);
-    assert_eq!(allowed_models(&p), models(&[]));
+    assert_eq!(allowed_models(&p), set(&[]));
     let mut end_user = facts(ScopeKind::EndUser, "e", None);
     end_user.allowed_models = models(&[a]);
     p.end_user = Some(end_user);
-    assert_eq!(allowed_models(&p), models(&[]));
+    assert_eq!(allowed_models(&p), set(&[]));
 }
 
 #[test]

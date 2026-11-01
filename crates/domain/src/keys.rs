@@ -123,8 +123,14 @@ pub fn parse_key(token: &str) -> Result<ParsedKey, KeyFormatError> {
     }
     Ok(ParsedKey {
         prefix: KeyPrefix::parse(prefix)?,
-        hash: KeyHash(Sha256::digest(token.as_bytes()).into()),
+        hash: hash_token(token),
     })
+}
+
+/// `sha256` of a presented token's UTF-8 bytes: the hash of a well-formed key (D18), and the
+/// form in which a configured master key is compared (D29).
+pub fn hash_token(token: &str) -> KeyHash {
+    KeyHash(Sha256::digest(token.as_bytes()).into())
 }
 
 pub fn hash_matches(stored: &KeyHash, presented: &KeyHash) -> bool {

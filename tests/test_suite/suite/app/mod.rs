@@ -1,3 +1,4 @@
+mod auth;
 mod cascade;
 mod catalog_refresh;
 mod config_reload;

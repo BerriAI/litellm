@@ -1,0 +1,128 @@
+//! Virtual-key lookup and the bootstrap state (design §8.1; plan Task 19, D17, D18, D29).
+//!
+//! [`PrincipalRepo::by_hash`] is the only read authentication makes: one indexed lookup by the
+//! key's sha256 (D18). It returns what the database says about the key and its owner; the
+//! organization, team and project limits come from the configuration snapshot, not from here.
+
+use std::collections::BTreeSet;
+use std::future::Future;
+
+use jiff::Timestamp;
+use litellm_domain::authz::{KeyScope, Role};
+use litellm_domain::ids::{
+    ApiKeyId, MembershipId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
+};
+use litellm_domain::keys::KeyHash;
+use litellm_domain::limits::LimitPolicy;
+use litellm_domain::state::api_key::ApiKeyState;
+
+use crate::tenancy::AuditEntry;
+
+/// The key row of a presented hash.
+#[derive(Debug, Clone)]
+pub struct KeyRecord {
+    pub id: ApiKeyId,
+    pub org: OrgId,
+    pub team: TeamId,
+    pub project: Option<ProjectId>,
+    /// The stored hash, compared once more in constant time after the indexed lookup (D18).
+    pub hash: KeyHash,
+    pub state: ApiKeyState,
+    pub scopes: BTreeSet<KeyScope>,
+    /// Model group names; empty = inherit (D20).
+    pub allowed_models: Vec<String>,
+    pub limit_policy: Option<LimitPolicy>,
+    pub version: u64,
+    pub expires_at: Option<Timestamp>,
+    /// Set while `rotating`: the predecessor authenticates until then (D27).
+    pub grace_until: Option<Timestamp>,
+}
+
+/// A membership of the owner user in the key's organization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MembershipRecord {
+    pub id: MembershipId,
+    pub team: Option<TeamId>,
+    pub project: Option<ProjectId>,
+    pub role: Role,
+    pub limit_policy: Option<LimitPolicy>,
+    pub version: u64,
+}
+
+/// The key's owner as its row says now.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OwnerRecord {
+    User {
+        id: UserId,
+        active: bool,
+        platform_role: Option<Role>,
+        /// Every membership of the user in the key's organization.
+        memberships: Vec<MembershipRecord>,
+    },
+    ServiceAccount {
+        id: ServiceAccountId,
+        active: bool,
+        /// The role bound to the key at issue (`api_keys.bound_role`).
+        role: Role,
+    },
+}
+
+/// Everything authentication reads about one key.
+#[derive(Debug, Clone)]
+pub struct PrincipalRecord {
+    pub key: KeyRecord,
+    /// The key's organization, team and project (if any) are not deleted.
+    pub scope_live: bool,
+    pub team_blocked: bool,
+    pub owner: OwnerRecord,
+}
+
+/// D29: the `bootstrap_state` row exists or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootstrapState {
+    Uninitialized,
+    Initialized,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AuthRepoError {
+    /// The gateway is already bootstrapped (or a concurrent bootstrap won).
+    #[error("already initialized")]
+    Conflict,
+    #[error("invalid input: {0}")]
+    Validation(String),
+    #[error("persistence failed: {0}")]
+    Persistence(String),
+}
+
+/// Authentication reads (auth pool) and the bootstrap writes.
+pub trait PrincipalRepo: Send + Sync {
+    /// The key whose `key_hash` equals `h`, with its owner; `None` if no key has that hash.
+    fn by_hash(
+        &self,
+        h: &KeyHash,
+    ) -> impl Future<Output = Result<Option<PrincipalRecord>, AuthRepoError>> + Send;
+
+    fn bootstrap_state(&self)
+    -> impl Future<Output = Result<BootstrapState, AuthRepoError>> + Send;
+
+    /// One transaction (D29, D30): the first `platform_admin` user, the `platform-system`
+    /// organization and its system team, and the `bootstrap_state` row, audited under `audit`.
+    /// `Conflict` (nothing written) when the row already exists.
+    fn bootstrap(
+        &self,
+        audit: &AuditEntry,
+        user: UserId,
+        email: &str,
+        platform_org: OrgId,
+        platform_team: TeamId,
+    ) -> impl Future<Output = Result<(), AuthRepoError>> + Send;
+
+    /// A break-glass use of the master key: when initialized, writes the `audit_log` row and
+    /// its `admin_audit` event under `audit` in one transaction; returns the state it saw
+    /// (nothing is written while uninitialized).
+    fn record_break_glass(
+        &self,
+        audit: &AuditEntry,
+    ) -> impl Future<Output = Result<BootstrapState, AuthRepoError>> + Send;
+}
