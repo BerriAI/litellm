@@ -2033,6 +2033,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-infra-redis"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "litellm-util",
+ "redis",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "litellm-infra-secrets"
 version = "0.1.0"
 dependencies = [
@@ -2101,6 +2112,7 @@ dependencies = [
  "litellm-infra-cloud-auth",
  "litellm-infra-http",
  "litellm-infra-postgres",
+ "litellm-infra-redis",
  "litellm-infra-secrets",
  "litellm-infra-telemetry",
  "litellm-infra-tokenizer",
