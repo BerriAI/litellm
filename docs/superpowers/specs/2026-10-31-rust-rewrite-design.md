@@ -410,9 +410,9 @@ Tag（经管理 API 注册的标签，归属于 Organization）
 - Key 必须属于 Team（旧系统允许游离 key），使权限与计费归属总是确定的。
 - **Key 轮换**，手动 `rotate` 锁定并要求前任 key 为 active，在事务中生成新 key，只持久化 hash 与 prefix，同时吊销前任已有的 pending_claim 记录。提交成功后向本次调用返回一次明文，旧 key 同时进入 `rotating`，在宽限期内仍可用，默认 24h。不能用不同幂等键再次轮换已 rotating 的前任。周期自动轮换只创建 `pending_claim` 记录，包含新 key id、前任 key id 与领取截止时间，此时不生成 secret，hash 与 prefix 为空。每个前任 key 最多有一条有效待领取记录，任务重试不重复创建。outbox 的 `KeyLifecycle` 事件仅含 id 与时间
 
-**ServiceAccount 的领取**：ServiceAccount 无法交互登录，因此由其前任 key 领取：前任 key 自动带有仅能调用自身 claim 的 `key:claim_self` scope（不能用于其他管理操作），也可由该 team 的 team_admin 代领。平台级自动化使用每个部署自动创建的 `platform-system` team 下的 ServiceAccount，其 spend 计入该系统 team。
+**ServiceAccount 的领取**：ServiceAccount 无法交互登录，因此由其前任 key 领取：前任 key 自动带有仅能调用自身 claim 的 `key:claim_self` scope（不能用于其他管理操作），也可由有权为该 ServiceAccount 签发 key 的管理员（角色不低于其绑定角色）代领。因每个 ServiceAccount key 都带有 `key:claim_self`，ServiceAccount 的管理型 key 不能代领同队其他 key（有意为之）。平台级自动化使用每个部署自动创建的 `platform-system` team 下的 ServiceAccount，其 spend 计入该系统 team。
 
-owner 通过受审计的 `POST /admin/v1/keys/{id}/claim` 领取。事务锁定前任与待领取记录，重新检查 owner/team/org 可用、前任仍为 active、记录未过期以及当前授权，才生成 secret、保存 hash/prefix、将新 key 置为 active 并启动旧 key 的宽限期。未领取到期只使待领取记录 expired，不改变旧 key。进程在领取前重启不会损失 secret，因为尚未生成。创建、rotate、claim 的明文仅存在于本次请求内存和首次响应，禁止写入日志、审计、outbox、插件、webhook 与幂等响应缓存。提交成功但响应丢失时不承诺再次领取，恢复方式见 §8.11
+owner 通过受审计的 `POST /admin/v1/keys/{id}/claim` 领取；有权为该 owner 签发 key 的管理员也可代领（`keys:claim` 与 `keys:write` 对齐：member 只限自己的 key，org_admin、team_admin、project_admin 在其作用域内，且须满足对 owner 的角色上限 `may_manage_member`）。**实现期回写（P2，裁定 D27-a）**。事务锁定前任与待领取记录，重新检查 owner/team/org 可用、前任仍为 active、记录未过期以及当前授权，才生成 secret、保存 hash/prefix、将新 key 置为 active 并启动旧 key 的宽限期。未领取到期只使待领取记录 expired，不改变旧 key。进程在领取前重启不会损失 secret，因为尚未生成。创建、rotate、claim 的明文仅存在于本次请求内存和首次响应，禁止写入日志、审计、outbox、插件、webhook 与幂等响应缓存。提交成功但响应丢失时不承诺再次领取，恢复方式见 §8.11
 
 **生命周期级联矩阵 [设计方决定]**：
 
