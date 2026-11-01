@@ -150,6 +150,11 @@ impl<L: JobLock, R: JobRunRepo + 'static, C: Clock> JobScheduler<L, R, C> {
             match self.lock.try_acquire(name).await {
                 Ok(Some(lease)) => {
                     // The last start recorded by any leader keeps the period across failovers and rollouts.
+                    // `last_started` is the database's `now()` while `now` is this instance's
+                    // clock, so clock skew between the two shifts the first due time of a newly
+                    // elected leader by the skew; later periods use the instance clock only.
+                    // Instances are expected to be clock-synchronised (skew far below the
+                    // shortest period); a skew beyond one period advances or delays one run.
                     slot.next_due = Some(match (slot.job.schedule(), lease.last_started) {
                         (Schedule::Every(period), Some(started)) => after(started, period),
                         _ => now,
