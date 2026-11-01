@@ -2,13 +2,10 @@
 //! instance's KEKs, applied revisions and readiness, and the leader-elected cleanup of expired
 //! rows.
 
-use std::collections::BTreeSet;
 use std::time::Duration;
 
-use litellm_domain::ids::InstanceId;
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
-use litellm_ports::ops::{InstanceRegistry, RegistryError};
-use litellm_ports::secrets::KekId;
+use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError};
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
@@ -28,19 +25,22 @@ pub struct HeartbeatLoop;
 
 impl HeartbeatLoop {
     /// Beats at once and then every `interval` until `shutdown`, each time reporting
-    /// `kek_ids`, the current snapshot's revisions and the current value of `ready`. The row
-    /// must already be registered. A failed beat is logged and retried on the next tick.
+    /// `heartbeat.kek_ids`, the current snapshot's revisions and the current value of `ready`.
+    /// When the row is gone (cleaned up after this instance was unreachable for longer than the
+    /// TTL), it registers `heartbeat` again with the fresh revisions and readiness, so the
+    /// instance rejoins the KEK rotation gate. A failed beat is logged and retried on the next
+    /// tick.
     pub async fn run<R: InstanceRegistry>(
         registry: R,
-        instance: InstanceId,
+        heartbeat: InstanceHeartbeat,
         snapshot: SnapshotHandle,
-        kek_ids: BTreeSet<KekId>,
         ready: watch::Receiver<bool>,
         interval: Duration,
         shutdown: CancellationToken,
     ) {
         let mut ticker = tokio::time::interval(interval.max(MIN_INTERVAL));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let instance = heartbeat.instance;
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => return,
@@ -49,12 +49,24 @@ impl HeartbeatLoop {
             let revisions = snapshot.load().revisions.clone();
             let is_ready = *ready.borrow();
             match registry
-                .beat(instance, &kek_ids, &revisions, is_ready)
+                .beat(instance, &heartbeat.kek_ids, &revisions, is_ready)
                 .await
             {
                 Ok(()) => {}
-                Err(error @ RegistryError::NotRegistered(_)) => {
-                    tracing::error!(event = "heartbeat_row_missing", %instance, %error);
+                Err(RegistryError::NotRegistered(_)) => {
+                    let fresh = InstanceHeartbeat {
+                        applied_revisions: revisions,
+                        ready: is_ready,
+                        ..heartbeat.clone()
+                    };
+                    match registry.register(&fresh).await {
+                        Ok(()) => {
+                            tracing::warn!(event = "heartbeat_reregistered", %instance);
+                        }
+                        Err(error) => {
+                            tracing::warn!(event = "heartbeat_failed", %instance, %error);
+                        }
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(event = "heartbeat_failed", %instance, %error);

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::str::FromStr;
+use std::time::Duration;
 use std::{fmt, future::Future};
 
 use litellm_domain::UnknownVariant;
@@ -166,9 +167,33 @@ pub enum KekStoreError {
     Db(String),
 }
 
-/// The single `kek_state` row and its rotation state machine (design §8.13, D16):
-/// `idle → waiting_for_instances → rewrapping → idle`. Every transition is checked in the
-/// database write itself, so concurrent callers cannot both make it.
+/// What [`KekStore::activate`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivateOutcome {
+    /// The target is active and the phase is `rewrapping`.
+    Activated(KekState),
+    /// A live instance (heartbeat within the TTL, ready or not) does not hold the target;
+    /// nothing was written and the phase is still `waiting_for_instances`.
+    InstancesMissing,
+}
+
+/// What [`KekStore::finish`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishOutcome {
+    /// The phase is `idle`; every data key is wrapped by the active KEK.
+    Completed,
+    /// A data key is still wrapped by another KEK; nothing was written, the phase stays
+    /// `rewrapping` and a later rewrap run picks the row up.
+    DeksRemaining,
+}
+
+/// The single `kek_state` row and its rotation state machine (design §8.13, D16, D42):
+/// `idle → waiting_for_instances → rewrapping → idle`. Every transition locks the row
+/// (`FOR UPDATE`) and then checks its precondition, so concurrent callers cannot both make it.
+///
+/// Credential writers hold the row `FOR SHARE` while they check that their record is sealed
+/// under the active KEK and write it (D42). A transition therefore waits for in-flight writers,
+/// and a writer that starts after a transition sees the new active KEK.
 pub trait KekStore: Send + Sync {
     /// Creates the row with `first` active when there is none; otherwise leaves it unchanged.
     /// Returns the stored state.
@@ -185,18 +210,26 @@ pub trait KekStore: Send + Sync {
         target: &KekId,
     ) -> impl Future<Output = Result<KekState, KekStoreError>> + Send;
 
-    /// `waiting_for_instances` (with this `target`) `→ rewrapping`: `target` becomes active.
-    /// Fenced; bumps the global configuration revision in the same transaction.
+    /// `waiting_for_instances` (with this `target`) `→ rewrapping`: `target` becomes active,
+    /// provided every heartbeat seen within `ttl` (database clock, ready or not) lists `target`;
+    /// otherwise [`ActivateOutcome::InstancesMissing`]. Fenced; bumps the global configuration
+    /// revision in the same transaction.
     fn activate(
         &self,
         lease: &LeaderLease,
         target: &KekId,
-    ) -> impl Future<Output = Result<KekState, KekStoreError>> + Send;
+        ttl: Duration,
+    ) -> impl Future<Output = Result<ActivateOutcome, KekStoreError>> + Send;
 
-    /// `rewrapping → idle`, allowed only when no data key is still wrapped by another KEK.
-    /// Fenced; bumps the global configuration revision in the same transaction.
-    fn finish(&self, lease: &LeaderLease)
-    -> impl Future<Output = Result<(), KekStoreError>> + Send;
+    /// `rewrapping → idle` when no data key is wrapped by a KEK other than the active one,
+    /// checked after the row lock is held, so it sees every credential write that committed
+    /// before it (later writers must seal under the active KEK, D42). Otherwise
+    /// [`FinishOutcome::DeksRemaining`]. Fenced; bumps the global configuration revision in the
+    /// same transaction when it completes.
+    fn finish(
+        &self,
+        lease: &LeaderLease,
+    ) -> impl Future<Output = Result<FinishOutcome, KekStoreError>> + Send;
 }
 
 /// A row holding a KEK-wrapped data key.

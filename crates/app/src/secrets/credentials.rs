@@ -52,7 +52,10 @@ impl<R: CredentialRepo, E: Envelope> CredentialService<R, E> {
     }
 
     /// Validates `payload_json` for `kind` and `scope`, seals it under `active_kek` and stores
-    /// it as a new credential.
+    /// it as a new credential. Fails with `Repo(CredentialRepoError::StaleKek)`, writing
+    /// nothing, when `active_kek` is not the active KEK in `kek_state` (a rotation activated
+    /// after the caller's snapshot was loaded, D42); the caller retries after its snapshot
+    /// reloads.
     pub async fn create(
         &self,
         scope: ConfigScope,
@@ -85,7 +88,8 @@ impl<R: CredentialRepo, E: Envelope> CredentialService<R, E> {
     /// Replaces the payload of `id` if it is still at `expected_version` and stored with
     /// exactly the `scope`, `owner_user` and `kind` the payload was validated against (any
     /// mismatch is `VersionConflict`), then drops every cached plaintext of the credential.
-    /// Returns the new version.
+    /// Returns the new version. `active_kek` is checked as in [`CredentialService::create`]
+    /// (`Repo(StaleKek)`, D42).
     #[allow(clippy::too_many_arguments)]
     pub async fn update_payload(
         &self,

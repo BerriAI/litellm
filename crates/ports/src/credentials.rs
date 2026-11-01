@@ -42,12 +42,18 @@ pub enum CredentialRepoError {
     /// another owner or kind).
     #[error("credential version conflict")]
     VersionConflict,
+    /// The record is not sealed under the active KEK of `kek_state` (or `kek_state` is not
+    /// initialized); nothing was written (D42). The caller reloads its snapshot and retries.
+    #[error("credential is not sealed under the active kek")]
+    StaleKek,
     #[error("database error: {0}")]
     Db(String),
 }
 
 /// Credential writes. Each write bumps the configuration revision of the credential's scope in
-/// the same transaction, so a snapshot reload observes it.
+/// the same transaction, so a snapshot reload observes it, and is accepted only when the record
+/// is sealed under the active KEK, checked under a `FOR SHARE` lock on `kek_state` held until
+/// commit (D42).
 pub trait CredentialRepo: Send + Sync {
     /// Inserts `c` and returns its version (1).
     fn insert(

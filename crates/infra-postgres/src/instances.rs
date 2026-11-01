@@ -14,7 +14,7 @@ use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Rol
 use litellm_ports::secrets::KekId;
 use sqlx::PgPool;
 
-use crate::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
+use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::jobs::fence;
 use crate::pools::PgPools;
 
@@ -38,7 +38,7 @@ fn db(e: impl std::fmt::Display) -> RegistryError {
 
 /// `ttl` in whole microseconds, the unit of the interval arithmetic in SQL.
 fn ttl_micros(ttl: Duration) -> Result<i64, RegistryError> {
-    i64::try_from(ttl.as_micros()).map_err(|_| db(format!("heartbeat ttl {ttl:?} is too large")))
+    duration_to_micros(ttl).map_err(db)
 }
 
 fn kek_column(kek_ids: &BTreeSet<KekId>) -> Vec<String> {
@@ -55,8 +55,7 @@ impl InstanceRegistry for PgInstanceRegistry {
             "INSERT INTO instance_heartbeats (instance_id, role, binary_version, schema_sha256, \
              kek_ids, applied_revisions, ready, started_at, last_seen_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, \
-             timestamptz 'epoch' + $8::bigint * interval '1 microsecond', \
-             timestamptz 'epoch' + $9::bigint * interval '1 microsecond') \
+             timestamptz 'epoch' + $8::bigint * interval '1 microsecond', now()) \
              ON CONFLICT (instance_id) DO UPDATE SET role = EXCLUDED.role, \
              binary_version = EXCLUDED.binary_version, schema_sha256 = EXCLUDED.schema_sha256, \
              kek_ids = EXCLUDED.kek_ids, applied_revisions = EXCLUDED.applied_revisions, \
@@ -69,8 +68,7 @@ impl InstanceRegistry for PgInstanceRegistry {
             &kek_column(&hb.kek_ids),
             revisions_column(&hb.applied_revisions)?,
             hb.ready,
-            ts_to_micros(hb.started_at),
-            ts_to_micros(hb.last_seen_at)
+            ts_to_micros(hb.started_at)
         )
         .execute(&self.pool)
         .await

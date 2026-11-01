@@ -11,8 +11,8 @@ use std::time::Duration;
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
 use litellm_ports::ops::{InstanceRegistry, RegistryError};
 use litellm_ports::secrets::{
-    DekRepoError, Envelope, EnvelopeError, KekId, KekState, KekStore, KekStoreError, RewrapPhase,
-    WrappedDekRepo,
+    ActivateOutcome, DekRepoError, Envelope, EnvelopeError, FinishOutcome, KekId, KekState,
+    KekStore, KekStoreError, RewrapPhase, WrappedDekRepo,
 };
 
 use crate::jobs::{Job, Schedule};
@@ -80,7 +80,18 @@ impl<S: KekStore, D: WrappedDekRepo, R: InstanceRegistry, E: Envelope> KekRewrap
                 if !self.gate_open(&target).await? {
                     return Ok(());
                 }
-                state = self.store.activate(lease, &target).await?;
+                match self.store.activate(lease, &target, self.ttl).await? {
+                    ActivateOutcome::Activated(activated) => state = activated,
+                    // An instance without the target registered after the gate was read.
+                    ActivateOutcome::InstancesMissing => {
+                        tracing::warn!(
+                            event = "kek_rotation_waiting",
+                            target = %target.0,
+                            "a live instance without the target appeared before activation"
+                        );
+                        return Ok(());
+                    }
+                }
                 tracing::info!(event = "kek_rotation_activated", active = %target.0);
             }
             RewrapPhase::Rewrapping => {}
@@ -113,8 +124,16 @@ impl<S: KekStore, D: WrappedDekRepo, R: InstanceRegistry, E: Envelope> KekRewrap
         loop {
             let batch = self.deks.next_batch(lease, active, self.batch).await?;
             if batch.is_empty() {
-                self.store.finish(lease).await?;
-                tracing::info!(event = "kek_rotation_complete", active = %active.0);
+                match self.store.finish(lease).await? {
+                    FinishOutcome::Completed => {
+                        tracing::info!(event = "kek_rotation_complete", active = %active.0);
+                    }
+                    // Committed between the last batch and the finish lock; the next run
+                    // rewraps it.
+                    FinishOutcome::DeksRemaining => {
+                        tracing::info!(event = "kek_rotation_rows_remaining", active = %active.0);
+                    }
+                }
                 return Ok(());
             }
             for row in &batch {

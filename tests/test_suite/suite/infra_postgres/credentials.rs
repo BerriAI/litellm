@@ -4,13 +4,14 @@ use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{CredentialId, OrgId, UserId};
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::kek::PgKekStore;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::revision::read_all;
 use litellm_ports::config::ConfigScope;
 use litellm_ports::credentials::{
     CredentialOwner, CredentialRepo, CredentialRepoError, NewCredential,
 };
-use litellm_ports::secrets::{KekId, SealedRecord};
+use litellm_ports::secrets::{KekId, KekStore, SealedRecord};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
 use sqlx::PgPool;
@@ -39,6 +40,11 @@ async fn harness(case: &str) -> Harness {
     };
     let pools = PgPools::connect(&cfg).await.unwrap();
     let repo = PgCredentialRepo::new(&pools);
+    // Writes are accepted only under the active KEK (D42).
+    PgKekStore::new(&pools)
+        .initialize(&KekId("kek-1".to_owned()))
+        .await
+        .unwrap();
     Harness {
         _db: db,
         pool,
