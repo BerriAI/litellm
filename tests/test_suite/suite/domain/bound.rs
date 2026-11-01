@@ -1,20 +1,23 @@
 use std::collections::BTreeMap;
 
-use litellm_domain::cost::apply::apply;
+use litellm_domain::cost::apply::{CostError, apply};
 use litellm_domain::cost::bound::{
     BoundInputs, BoundUnit, ImageTierBound, Unboundable, image_service_unit, meter_label,
-    price_upper_bound, unit_upper_bound,
+    price_upper_bound, token_bound_usage, unit_upper_bound,
 };
 use litellm_domain::cost::meter::{
     CacheReadMode, CacheTtl, Feature, InputUnit, Meter, OutputUnit, TokenKind,
 };
-use litellm_domain::money::Quantity;
+use litellm_domain::cost::price::Prices;
+use litellm_domain::money::{MoneyError, Quantity};
+use litellm_domain::usage::normalize::UsageError;
 use litellm_domain::usage::{
     GuardrailUnitName, ImageQuality, ImageSize, SearchTier, ServiceUnit, StorageKind, Usage,
+    UsageSource,
 };
 use rust_decimal::Decimal;
 
-use super::cost_apply::{ctx, dec, entry, money};
+use super::cost_apply::{ctx, dec, entry, entry_with, money};
 
 const AT_PEAK: &str = "2026-11-02T02:00:00Z";
 const AT_OFF_PEAK: &str = "2026-11-02T05:00:00Z";
@@ -39,8 +42,8 @@ fn token_bound_multiplies_output_by_n() {
         n: 3,
         ..BoundInputs::default()
     };
-    assert_eq!(bound(BoundUnit::InputTokens, &inp), Ok(q(1000)));
-    assert_eq!(bound(BoundUnit::OutputTokens, &inp), Ok(q(768)));
+    assert_eq!(bound(BoundUnit::InputUncached, &inp), Ok(q(1000)));
+    assert_eq!(bound(BoundUnit::OutputText, &inp), Ok(q(768)));
 }
 
 #[test]
@@ -50,7 +53,7 @@ fn token_bound_without_output_cap_is_unboundable() {
         ..BoundInputs::default()
     };
     assert_eq!(
-        bound(BoundUnit::OutputTokens, &inp),
+        bound(BoundUnit::OutputText, &inp),
         unbound("output_text", "missing_input")
     );
     let zero_n = BoundInputs {
@@ -58,7 +61,7 @@ fn token_bound_without_output_cap_is_unboundable() {
         ..BoundInputs::default()
     };
     assert_eq!(
-        bound(BoundUnit::OutputTokens, &zero_n),
+        bound(BoundUnit::OutputText, &zero_n),
         unbound("output_text", "invalid_n")
     );
     let huge = BoundInputs {
@@ -67,7 +70,7 @@ fn token_bound_without_output_cap_is_unboundable() {
         ..BoundInputs::default()
     };
     assert_eq!(
-        bound(BoundUnit::OutputTokens, &huge),
+        bound(BoundUnit::OutputText, &huge),
         unbound("output_text", "overflow")
     );
 }
@@ -319,8 +322,8 @@ fn declared_inputs_bound_the_remaining_units() {
 #[test]
 fn every_undeclared_unit_names_itself() {
     let expected = [
-        (BoundUnit::InputTokens, "input_uncached"),
-        (BoundUnit::OutputTokens, "output_text"),
+        (BoundUnit::InputUncached, "input_uncached"),
+        (BoundUnit::OutputText, "output_text"),
         (BoundUnit::ImageCount, "image_count"),
         (BoundUnit::ImagePixels, "image_pixels"),
         (BoundUnit::AudioInSeconds, "audio_in_seconds"),
@@ -357,6 +360,71 @@ fn every_undeclared_unit_names_itself() {
         (BoundUnit::Requests, "requests"),
     ] {
         assert_eq!(unit.name(), name);
+    }
+    for (unit, name) in [
+        (BoundUnit::CacheRead, "cache_read"),
+        (BoundUnit::CacheReadAudio, "cache_read_audio"),
+        (BoundUnit::CacheReadImage, "cache_read_image"),
+    ] {
+        assert_eq!(unit.name(), name);
+        assert_eq!(bound(unit, &BoundInputs::default()), Ok(q(0)), "{name}");
+    }
+    let input_cap = BoundInputs {
+        input_tokens: Some(700),
+        ..BoundInputs::default()
+    };
+    for (unit, name) in [
+        (BoundUnit::CacheWrite5m, "cache_write_5m"),
+        (BoundUnit::CacheWrite1h, "cache_write_1h"),
+        (BoundUnit::CacheWrite12h, "cache_write_12h"),
+    ] {
+        assert_eq!(unit.name(), name);
+        assert_eq!(bound(unit, &input_cap), Ok(q(700)), "{name}");
+    }
+    let output_cap = BoundInputs {
+        output_cap: Some(50),
+        n: 2,
+        audio_output: true,
+        ..BoundInputs::default()
+    };
+    assert_eq!(bound(BoundUnit::OutputReasoning, &output_cap), Ok(q(100)));
+    assert_eq!(bound(BoundUnit::AudioOut, &output_cap), Ok(q(100)));
+    assert_eq!(bound(BoundUnit::ImageOut, &output_cap), Ok(q(0)));
+    assert_eq!(
+        bound(BoundUnit::AudioOut, &BoundInputs::default()),
+        Ok(q(0))
+    );
+    let image_out = BoundInputs {
+        image_output: true,
+        ..output_cap
+    };
+    assert_eq!(bound(BoundUnit::ImageOut, &image_out), Ok(q(100)));
+    assert_eq!(
+        bound(BoundUnit::OutputReasoning, &BoundInputs::default()),
+        unbound("output_reasoning", "missing_input")
+    );
+}
+
+#[test]
+fn units_without_a_rule_are_unboundable() {
+    for (unit, name) in [
+        (BoundUnit::AudioIn, "audio_in"),
+        (BoundUnit::ImageIn, "image_in"),
+        (BoundUnit::VideoIn, "video_in"),
+        (BoundUnit::Citation, "citation"),
+        (BoundUnit::AudioOutSeconds, "audio_out_seconds"),
+        (BoundUnit::VideoInSeconds, "video_in_seconds"),
+        (BoundUnit::ComputerUseTokensIn, "computer_use_tokens_in"),
+        (BoundUnit::ComputerUseTokensOut, "computer_use_tokens_out"),
+        (BoundUnit::DbuTokensIn, "dbu_tokens_in"),
+        (BoundUnit::DbuTokensOut, "dbu_tokens_out"),
+    ] {
+        assert_eq!(unit.name(), name);
+        assert_eq!(
+            bound(unit, &BoundInputs::default()),
+            unbound(name, "no_rule"),
+            "{name}"
+        );
     }
 }
 
@@ -413,7 +481,7 @@ fn price_bound_rejects_missing_price() {
     assert_eq!(
         price_upper_bound(&lowered.prices, &lowered.adjustments, &usage, &ctx(AT_PEAK)),
         Err(Unboundable {
-            unit: "input",
+            unit: "input_audio_tokens",
             reason: "price_missing"
         })
     );
@@ -439,25 +507,205 @@ fn price_bound_overflow_is_unboundable() {
 }
 
 #[test]
-fn meter_labels_cover_every_family() {
-    let labels = [
-        (Meter::TEXT_INPUT, "input"),
-        (OUT_TEXT, "output"),
+fn image_auto_tier_includes_the_flat_rate() {
+    // `aiml/dall-e-3` is priced only by the flat `output_cost_per_image` (0.052).
+    let flat = entry("aiml/dall-e-3");
+    let auto = BoundInputs {
+        image_n: Some(2),
+        image_tier: Some(ImageTierBound::Auto),
+        ..BoundInputs::default()
+    };
+    let unit = image_service_unit(&flat.prices, &auto).unwrap();
+    assert_eq!(
+        unit,
+        ServiceUnit::ImageCount {
+            size: ImageSize::new("auto"),
+            quality: ImageQuality::new("auto"),
+        }
+    );
+    let usage = Usage {
+        service: BTreeMap::from([(unit, q(2))]),
+        ..Usage::default()
+    };
+    let upper = price_upper_bound(&flat.prices, &flat.adjustments, &usage, &ctx(AT_PEAK)).unwrap();
+    assert_eq!(upper.amount, money("0.104"));
+
+    // Derived from the real sized row (1K/2K 0.15, 4K 0.30) with a dearer flat rate added.
+    let both = entry_with(
+        "fal_ai/fal-ai/nano-banana-pro",
+        "output_cost_per_image",
+        serde_json::json!(0.5),
+    );
+    let unit = image_service_unit(&both.prices, &auto).unwrap();
+    let usage = Usage {
+        service: BTreeMap::from([(unit, q(2))]),
+        ..Usage::default()
+    };
+    let upper = price_upper_bound(&both.prices, &both.adjustments, &usage, &ctx(AT_PEAK)).unwrap();
+    assert_eq!(upper.amount, money("1.0"));
+}
+
+fn token_inp(input: u64, cap: u64) -> BoundInputs {
+    BoundInputs {
+        input_tokens: Some(input),
+        output_cap: Some(cap),
+        n: 2,
+        ..BoundInputs::default()
+    }
+}
+
+#[test]
+fn token_groups_assign_the_cap_to_the_dearest_member() {
+    // Haiku 4.5: the 1h cache write (2e-6) is dearer than uncached input (1e-6).
+    let haiku = entry("anthropic.claude-haiku-4-5-20251001-v1:0");
+    let usage = token_bound_usage(&haiku.prices, &token_inp(1000, 50)).unwrap();
+    assert_eq!(usage.cache_write_1h, 1000);
+    assert_eq!(usage.input_uncached, 0);
+    assert_eq!(usage.cache_write_5m, 0);
+    assert_eq!(usage.cache_read, 0);
+    assert_eq!(usage.output_text, 100);
+    assert_eq!(usage.requests, 1);
+    assert_eq!(usage.usage_source, UsageSource::Estimated);
+    let upper =
+        price_upper_bound(&haiku.prices, &haiku.adjustments, &usage, &ctx(AT_PEAK)).unwrap();
+    // 1000 x 2e-6 + 100 x 5e-6; the call carries no per-request price.
+    assert_eq!(upper.amount, money("0.0025"));
+
+    // Qwen: reasoning (4e-6) is dearer than text (1.2e-6); cache writes tie with input, and the
+    // first member (uncached) wins the tie.
+    let qwen = entry("dashscope/qwen-plus-2025-04-28");
+    let usage = token_bound_usage(&qwen.prices, &token_inp(10, 50)).unwrap();
+    assert_eq!(usage.output_reasoning, 100);
+    assert_eq!(usage.output_text, 0);
+    assert_eq!(usage.input_uncached, 10);
+    assert_eq!(usage.cache_write_12h, 0);
+}
+
+#[test]
+fn audio_output_joins_the_group_only_when_allowed() {
+    // Realtime row: audio output (2.2e-5) is dearer than text (2.64e-6).
+    let realtime = entry("azure/eu/gpt-4o-mini-realtime-preview-2024-12-17");
+    let text_only = token_bound_usage(&realtime.prices, &token_inp(1, 5)).unwrap();
+    assert_eq!((text_only.output_text, text_only.audio_out), (10, 0));
+    let allowed = BoundInputs {
+        audio_output: true,
+        ..token_inp(1, 5)
+    };
+    let usage = token_bound_usage(&realtime.prices, &allowed).unwrap();
+    assert_eq!((usage.output_text, usage.audio_out), (0, 10));
+    let images = BoundInputs {
+        image_output: true,
+        ..token_inp(1, 5)
+    };
+    let usage = token_bound_usage(&realtime.prices, &images).unwrap();
+    assert_eq!(usage.image_out, 0);
+}
+
+#[test]
+fn token_groups_reject_missing_facts_and_prices() {
+    let none = Prices::default();
+    assert_eq!(
+        token_bound_usage(&none, &BoundInputs::default()),
+        Err(Unboundable {
+            unit: "input_uncached",
+            reason: "missing_input"
+        })
+    );
+    assert_eq!(
+        token_bound_usage(&none, &token_inp(5, 5)),
+        Err(Unboundable {
+            unit: "input_uncached",
+            reason: "price_missing"
+        })
+    );
+    let priced = entry("gpt-4o");
+    let no_cap = BoundInputs {
+        input_tokens: Some(5),
+        ..BoundInputs::default()
+    };
+    assert_eq!(
+        token_bound_usage(&priced.prices, &no_cap),
+        Err(Unboundable {
+            unit: "output_text",
+            reason: "missing_input"
+        })
+    );
+    // An empty group needs no price.
+    let empty = token_bound_usage(&none, &token_inp(0, 0)).unwrap();
+    assert_eq!(empty.input_uncached + empty.output_text, 0);
+    assert_eq!(empty.requests, 1);
+    assert_eq!(
+        token_bound_usage(
+            &none,
+            &BoundInputs {
+                n: 1,
+                input_tokens: Some(0),
+                output_cap: Some(4),
+                ..BoundInputs::default()
+            }
+        ),
+        Err(Unboundable {
+            unit: "output_text",
+            reason: "price_missing"
+        })
+    );
+}
+
+#[test]
+fn cost_errors_map_to_distinct_reasons() {
+    let reason = |error| Unboundable::from(error).reason;
+    assert_eq!(reason(CostError::Money(MoneyError::Overflow)), "overflow");
+    assert_eq!(reason(CostError::Usage(UsageError::Overflow)), "overflow");
+    assert_eq!(reason(CostError::Money(MoneyError::Negative)), "negative");
+    assert_eq!(
+        reason(CostError::Usage(UsageError::MissingField("x"))),
+        "invalid_usage"
+    );
+    assert_eq!(
+        Unboundable::from(CostError::Money(MoneyError::Negative)).unit,
+        "cost"
+    );
+}
+
+#[test]
+fn meter_labels_are_static_per_unit_variant() {
+    let tokens = [
+        TokenKind::Text,
+        TokenKind::Audio,
+        TokenKind::Image,
+        TokenKind::Video,
+    ];
+    let mut labels: Vec<(Meter, &str)> = vec![
+        (Meter::Input(InputUnit::Character), "input_characters"),
+        (Meter::Input(InputUnit::Image), "input_images"),
+        (Meter::Input(InputUnit::Pixel), "input_pixels"),
         (
-            Meter::CacheRead {
-                kind: TokenKind::Text,
-                mode: CacheReadMode::Implicit,
-            },
-            "cache_read",
+            Meter::Input(InputUnit::Query { over_results: None }),
+            "input_queries",
+        ),
+        (Meter::Input(InputUnit::Request), "input_requests"),
+        (Meter::Input(InputUnit::Second), "input_seconds"),
+        (Meter::Input(InputUnit::TextMessage), "input_text_messages"),
+        (Meter::Input(InputUnit::AudioSecond), "input_audio_seconds"),
+        (
+            Meter::Input(InputUnit::VideoSecond { over_seconds: None }),
+            "input_video_seconds",
         ),
         (
-            Meter::CacheWrite {
-                kind: TokenKind::Text,
-                ttl: CacheTtl::Default,
-            },
-            "cache_write",
+            Meter::Output(OutputUnit::ReasoningToken),
+            "output_reasoning_tokens",
         ),
-        (Meter::Feature(Feature::OcrPage), "feature"),
+        (Meter::Output(OutputUnit::Character), "output_characters"),
+        (Meter::Output(OutputUnit::Image(None)), "output_images"),
+        (Meter::Output(OutputUnit::Pixel), "output_pixels"),
+        (
+            Meter::Output(OutputUnit::AudioSecond),
+            "output_audio_seconds",
+        ),
+        (
+            Meter::Output(OutputUnit::VideoSecond(None)),
+            "output_video_seconds",
+        ),
         (Meter::WallClockSecond, "wall_clock_second"),
         (Meter::WebSearch(SearchTier::Low), "web_search"),
         (
@@ -465,8 +713,73 @@ fn meter_labels_cover_every_family() {
             "guardrail",
         ),
         (Meter::Storage(StorageKind::VectorStore), "storage"),
-        (Meter::Input(InputUnit::Request), "input"),
     ];
+    let by_kind = [
+        [
+            "input_text_tokens",
+            "input_audio_tokens",
+            "input_image_tokens",
+            "input_video_tokens",
+        ],
+        [
+            "output_text_tokens",
+            "output_audio_tokens",
+            "output_image_tokens",
+            "output_video_tokens",
+        ],
+        [
+            "cache_read_text",
+            "cache_read_audio",
+            "cache_read_image",
+            "cache_read_video",
+        ],
+        [
+            "cache_write_text",
+            "cache_write_audio",
+            "cache_write_image",
+            "cache_write_video",
+        ],
+    ];
+    for (i, kind) in tokens.into_iter().enumerate() {
+        labels.push((Meter::Input(InputUnit::Token(kind)), by_kind[0][i]));
+        labels.push((Meter::Output(OutputUnit::Token(kind)), by_kind[1][i]));
+        labels.push((
+            Meter::CacheRead {
+                kind,
+                mode: CacheReadMode::Implicit,
+            },
+            by_kind[2][i],
+        ));
+        labels.push((
+            Meter::CacheWrite {
+                kind,
+                ttl: CacheTtl::Default,
+            },
+            by_kind[3][i],
+        ));
+    }
+    let features = [
+        (Feature::AnnotationPage, "annotation_page"),
+        (Feature::CitationToken, "citation_token"),
+        (Feature::CodeInterpreterSession, "code_interpreter_session"),
+        (
+            Feature::GoogleMapsGroundingQuery,
+            "google_maps_grounding_query",
+        ),
+        (Feature::OcrCredit, "ocr_credit"),
+        (Feature::OcrPage, "ocr_page"),
+        (Feature::BrowserOpen, "browser_open"),
+        (Feature::AdditionalResult, "additional_result"),
+        (Feature::FileSearchCall, "file_search_call"),
+        (Feature::ComputerUseTokenIn, "computer_use_token_in"),
+        (Feature::ComputerUseTokenOut, "computer_use_token_out"),
+        (Feature::DbuTokenIn, "dbu_token_in"),
+        (Feature::DbuTokenOut, "dbu_token_out"),
+        (Feature::TrainingToken, "training_token"),
+        (Feature::SandboxSecond, "sandbox_second"),
+        (Feature::SandboxSession, "sandbox_session"),
+    ];
+    labels.extend(features.map(|(feature, label)| (Meter::Feature(feature), label)));
     for (meter, label) in labels {
         assert_eq!(meter_label(&meter), label);
     }
