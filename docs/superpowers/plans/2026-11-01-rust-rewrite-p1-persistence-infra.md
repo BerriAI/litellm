@@ -261,7 +261,7 @@ fn empty_test_db_is_created_reachable_and_dropped() {
     drop(db);
     let admin = TestEnv::get().unwrap().pg_admin_url.to_string();
     let out = std::process::Command::new("psql")
-        .args(["-v", &format!("n={name}"), "-Atc", "select count(*) from pg_database where datname = :'n'", &admin])
+        .args(["-Atc", &format!("select count(*) from pg_database where datname = '{name}'"), &admin]) // `psql -c` 不代入 `-v` 变量；name 已经 assert_owned_name 校验（实现期更正）
         .output().unwrap();
     assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "0");
 }
