@@ -150,3 +150,34 @@ async fn non_utf8_env_variable_is_malformed_without_echoing_it() {
     assert!(out.status.success(), "child failed: {stdout}");
     assert!(stdout.contains("1 passed"), "{stdout}");
 }
+
+const EMPTY_VAR: &str = "LITELLM_TEST_SECRETS_EMPTY_VAR";
+
+#[tokio::test]
+async fn empty_env_variable_is_malformed() {
+    // Child role: the parent set the variable (to the empty string) only in this process.
+    if std::env::var_os(EMPTY_VAR).is_some() {
+        let err = resolver()
+            .resolve(&parse(&format!("secret://env/{EMPTY_VAR}")))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SecretError::Malformed(_)), "{err:?}");
+        return;
+    }
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args([
+            "infra_secrets::resolver::empty_env_variable_is_malformed",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(EMPTY_VAR, "")
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(60), child.output())
+        .await
+        .expect("child test process timed out after 60s")
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "child failed: {stdout}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
+}
