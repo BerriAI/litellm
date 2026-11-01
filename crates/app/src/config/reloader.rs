@@ -1,0 +1,402 @@
+//! Keeps the published [`Snapshot`] equal to the database (design §8.12, plan D14).
+//!
+//! Startup is three explicit steps: subscribe (LISTEN is active when it returns), load the full
+//! snapshot, drain the backlog. Subscribing before reading guarantees that a change committed
+//! while the snapshot is being read is either contained in it or delivered as a notification.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use litellm_domain::ids::OrgId;
+use litellm_ports::catalog::{CatalogStore, CatalogStoreError};
+use litellm_ports::clock::Clock;
+use litellm_ports::config::{
+    ConfigNotification, ConfigScope, ConfigSubscription, GlobalConfig, RevisionVector,
+    SnapshotError, SnapshotSource, SubscriptionEvent,
+};
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+use super::snapshot::{
+    Invalidation, InvalidationScope, Shared, Snapshot, SnapshotHandle, StaleReason, SyncState,
+};
+
+const EVENT_CAPACITY: usize = 64;
+const RETRY_INITIAL: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// Timing of reconciliation and of the freshness contract.
+#[derive(Debug, Clone, Copy)]
+pub struct ReloadConfig {
+    /// Period of the revision-vector check that backstops lost notifications.
+    pub check_interval: Duration,
+    /// How long a confirmation keeps the snapshot admissible.
+    pub deadline: Duration,
+}
+
+impl Default for ReloadConfig {
+    fn default() -> ReloadConfig {
+        ReloadConfig {
+            check_interval: Duration::from_secs(60),
+            deadline: Duration::from_secs(120),
+        }
+    }
+}
+
+/// Failure of a reload step; the published snapshot is unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReloadError {
+    #[error("the configuration subscription has not been established")]
+    NotSubscribed,
+    #[error(transparent)]
+    Snapshot(#[from] SnapshotError),
+    #[error(transparent)]
+    Catalog(#[from] CatalogStoreError),
+}
+
+/// What handling an event did to the snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReloadOutcome {
+    Ignored,
+    Partial(BTreeSet<OrgId>),
+    Full,
+}
+
+/// Reloader progress, emitted after the state it reports has been published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReloaderEvent {
+    Subscribed,
+    Lost,
+    FullLoaded(RevisionVector),
+    PartialLoaded(BTreeSet<OrgId>),
+    ReloadFailed(String),
+}
+
+/// Owns the subscription and publishes snapshots through the paired [`SnapshotHandle`].
+pub struct Reloader<S: SnapshotSource, K: CatalogStore, C: Clock> {
+    source: S,
+    catalog: K,
+    clock: C,
+    cfg: ReloadConfig,
+    subscription: Option<S::Subscription>,
+    shared: Arc<Shared>,
+    events: broadcast::Sender<ReloaderEvent>,
+}
+
+impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
+    pub fn new(source: S, catalog: K, clock: C, cfg: ReloadConfig) -> (Self, SnapshotHandle) {
+        let shared = Arc::new(Shared::new());
+        let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let handle = SnapshotHandle::new(Arc::clone(&shared));
+        let reloader = Reloader {
+            source,
+            catalog,
+            clock,
+            cfg,
+            subscription: None,
+            shared,
+            events,
+        };
+        (reloader, handle)
+    }
+
+    pub fn events(&self) -> broadcast::Receiver<ReloaderEvent> {
+        self.events.subscribe()
+    }
+
+    /// Startup step 1: LISTEN is in effect when this returns.
+    pub async fn subscribe(&mut self) -> Result<(), ReloadError> {
+        let r = self.subscribe_inner().await;
+        self.track(r)
+    }
+
+    /// Startup step 2: publishes the first full snapshot; requires [`Self::subscribe`].
+    pub async fn load_initial(&mut self) -> Result<(), ReloadError> {
+        if self.subscription.is_none() {
+            return Err(ReloadError::NotSubscribed);
+        }
+        let r = self.full_reload().await;
+        self.track(r).map(|_| ())
+    }
+
+    /// Startup step 3: reloads when the database moved on since [`Self::load_initial`].
+    pub async fn drain_backlog(&mut self) -> Result<ReloadOutcome, ReloadError> {
+        if self.subscription.is_none() {
+            return Err(ReloadError::NotSubscribed);
+        }
+        let r = self.reload_if_behind().await;
+        self.track(r)
+    }
+
+    /// The three startup steps in order.
+    pub async fn start(&mut self) -> Result<(), ReloadError> {
+        self.subscribe().await?;
+        self.load_initial().await?;
+        self.drain_backlog().await.map(|_| ())
+    }
+
+    pub async fn handle(&mut self, ev: SubscriptionEvent) -> Result<ReloadOutcome, ReloadError> {
+        let r = match ev {
+            SubscriptionEvent::Notification(n) => self.on_notification(n).await,
+            SubscriptionEvent::Lost => self.on_lost().await,
+        };
+        self.track(r)
+    }
+
+    /// Compares the revision vector with the applied one; a difference means a lost notification.
+    pub async fn periodic_check(&mut self) -> Result<ReloadOutcome, ReloadError> {
+        if self.subscription.is_none() {
+            return Err(ReloadError::NotSubscribed);
+        }
+        let r = self.reload_if_behind().await;
+        self.track(r)
+    }
+
+    /// Applies events until `shutdown`, re-checking periodically and retrying failures with
+    /// exponential backoff.
+    pub async fn run(mut self, shutdown: CancellationToken) {
+        let period = self.cfg.check_interval;
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut retry: Option<Duration> = None;
+        loop {
+            if let Some(delay) = retry {
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep(delay) => {}
+                }
+                retry = match self.recover().await {
+                    Ok(()) => None,
+                    Err(_) => Some(delay.saturating_mul(2).min(RETRY_MAX)),
+                };
+                continue;
+            }
+            let Some(subscription) = self.subscription.as_mut() else {
+                retry = Some(RETRY_INITIAL);
+                continue;
+            };
+            let failed = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                ev = subscription.next() => self.handle(ev).await.is_err(),
+                _ = tick.tick() => self.periodic_check().await.is_err(),
+            };
+            if failed {
+                retry = Some(RETRY_INITIAL);
+            }
+        }
+    }
+
+    /// Re-subscribes if the subscription is gone, then reloads everything.
+    async fn recover(&mut self) -> Result<(), ReloadError> {
+        let r = self.recover_inner().await;
+        self.track(r)
+    }
+
+    async fn recover_inner(&mut self) -> Result<(), ReloadError> {
+        if self.subscription.is_none() {
+            self.subscribe_inner().await?;
+        }
+        self.full_reload().await.map(|_| ())
+    }
+
+    async fn subscribe_inner(&mut self) -> Result<(), ReloadError> {
+        let subscription = self.source.subscribe().await?;
+        self.subscription = Some(subscription);
+        tracing::info!("configuration subscription established");
+        self.emit(ReloaderEvent::Subscribed);
+        Ok(())
+    }
+
+    async fn on_lost(&mut self) -> Result<ReloadOutcome, ReloadError> {
+        let now = self.clock.now();
+        self.shared.sync.store(Arc::new(SyncState::Stale {
+            reason: StaleReason::ListenLost,
+            since: now,
+        }));
+        let generation = self.shared.snapshot.load().generation;
+        self.invalidate(generation, InvalidationScope::All);
+        self.subscription = None;
+        tracing::warn!("configuration subscription lost; reloading after re-subscribing");
+        self.emit(ReloaderEvent::Lost);
+        self.subscribe_inner().await?;
+        self.full_reload().await
+    }
+
+    async fn on_notification(
+        &mut self,
+        n: ConfigNotification,
+    ) -> Result<ReloadOutcome, ReloadError> {
+        let applied = self.shared.snapshot.load_full();
+        match (n.scope, applied.revisions.get(&n.scope)) {
+            (_, Some(current)) if n.revision <= current => Ok(ReloadOutcome::Ignored),
+            (ConfigScope::Org(org), Some(current)) if n.revision == current.saturating_add(1) => {
+                self.reload_org(&applied, org, n.revision).await
+            }
+            _ => self.full_reload().await,
+        }
+    }
+
+    async fn reload_if_behind(&mut self) -> Result<ReloadOutcome, ReloadError> {
+        let current = self.source.read_revisions().await?;
+        if current == self.shared.snapshot.load().revisions {
+            self.mark_synced();
+            Ok(ReloadOutcome::Ignored)
+        } else {
+            self.full_reload().await
+        }
+    }
+
+    /// Publishes the one organization when it is the only thing that changed; any other
+    /// difference between the database and the applied vector falls back to a full reload.
+    async fn reload_org(
+        &self,
+        applied: &Arc<Snapshot>,
+        org: OrgId,
+        revision: u64,
+    ) -> Result<ReloadOutcome, ReloadError> {
+        let started = Instant::now();
+        let mut part = self
+            .source
+            .load_scopes(&BTreeSet::from([ConfigScope::Org(org)]))
+            .await?;
+        let mut expected = applied.revisions.clone();
+        let mut actual = part.revisions.clone();
+        expected.orgs.remove(&org);
+        actual.orgs.remove(&org);
+        let only_this_org = part.revisions.orgs.get(&org) == Some(&revision) && expected == actual;
+        let loaded = part.orgs.remove(&org);
+        let Some(entry) = loaded.filter(|_| only_this_org) else {
+            return self.full_reload().await;
+        };
+        let mut orgs = applied.orgs.clone();
+        match entry {
+            Some(config) => {
+                orgs.insert(org, Arc::new(config));
+            }
+            None => {
+                orgs.remove(&org);
+            }
+        }
+        let generation = applied.generation.saturating_add(1);
+        self.shared.snapshot.store(Arc::new(Snapshot {
+            revisions: part.revisions,
+            global: Arc::clone(&applied.global),
+            orgs,
+            catalog: applied.catalog.clone(),
+            generation,
+        }));
+        self.mark_synced();
+        let scope = BTreeSet::from([org]);
+        self.invalidate(generation, InvalidationScope::Orgs(scope.clone()));
+        tracing::info!(
+            org = %org,
+            revision,
+            generation,
+            elapsed_ms = elapsed_ms(started),
+            "organization configuration reloaded"
+        );
+        self.emit(ReloaderEvent::PartialLoaded(scope.clone()));
+        Ok(ReloadOutcome::Partial(scope))
+    }
+
+    async fn full_reload(&self) -> Result<ReloadOutcome, ReloadError> {
+        let started = Instant::now();
+        let data = self.source.load_full().await?;
+        let prev = self.shared.snapshot.load_full();
+        let catalog = self.resolve_catalog(&prev, &data.global).await?;
+        let global = if *prev.global == data.global {
+            Arc::clone(&prev.global)
+        } else {
+            Arc::new(data.global)
+        };
+        let orgs: im::HashMap<OrgId, Arc<_>> = data
+            .orgs
+            .into_iter()
+            .map(|(id, config)| match prev.orgs.get(&id) {
+                Some(old) if **old == config => (id, Arc::clone(old)),
+                _ => (id, Arc::new(config)),
+            })
+            .collect();
+        let generation = prev.generation.saturating_add(1);
+        self.shared.snapshot.store(Arc::new(Snapshot {
+            revisions: data.revisions.clone(),
+            global,
+            orgs,
+            catalog,
+            generation,
+        }));
+        self.mark_synced();
+        self.invalidate(generation, InvalidationScope::All);
+        tracing::info!(
+            global_revision = data.revisions.global,
+            orgs = data.revisions.orgs.len(),
+            generation,
+            elapsed_ms = elapsed_ms(started),
+            "configuration fully reloaded"
+        );
+        self.emit(ReloaderEvent::FullLoaded(data.revisions));
+        Ok(ReloadOutcome::Full)
+    }
+
+    /// Reuses the previous catalog document when the active version did not change.
+    async fn resolve_catalog(
+        &self,
+        prev: &Snapshot,
+        global: &GlobalConfig,
+    ) -> Result<Option<Arc<litellm_domain::cost::catalog::CatalogDocument>>, ReloadError> {
+        let Some(meta) = &global.active_catalog else {
+            return Ok(None);
+        };
+        if let (Some(old), Some(doc)) = (&prev.global.active_catalog, &prev.catalog)
+            && old.id == meta.id
+        {
+            return Ok(Some(Arc::clone(doc)));
+        }
+        Ok(Some(self.catalog.load_document(meta.id).await?))
+    }
+
+    fn mark_synced(&self) {
+        self.shared.sync.store(Arc::new(SyncState::Synced {
+            confirmed_at: self.clock.now(),
+        }));
+    }
+
+    fn invalidate(&self, generation: u64, scope: InvalidationScope) {
+        self.shared
+            .invalidations
+            .send_modify(|current| *current = Invalidation { generation, scope });
+    }
+
+    fn emit(&self, ev: ReloaderEvent) {
+        if self.events.send(ev).is_err() {
+            tracing::trace!("no reloader event subscribers");
+        }
+    }
+
+    /// Records a failed load as `Stale(ReloadFailed)` without touching the snapshot.
+    fn track<T>(&self, result: Result<T, ReloadError>) -> Result<T, ReloadError> {
+        if let Err(e) = &result
+            && *e != ReloadError::NotSubscribed
+        {
+            let message = e.to_string();
+            let since = match &**self.shared.sync.load() {
+                SyncState::Stale { since, .. } => *since,
+                SyncState::Starting | SyncState::Synced { .. } => self.clock.now(),
+            };
+            self.shared.sync.store(Arc::new(SyncState::Stale {
+                reason: StaleReason::ReloadFailed(message.clone()),
+                since,
+            }));
+            tracing::warn!(error = %message, "configuration reload failed; keeping the applied snapshot");
+            self.emit(ReloaderEvent::ReloadFailed(message));
+        }
+        result
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u128 {
+    started.elapsed().as_millis()
+}

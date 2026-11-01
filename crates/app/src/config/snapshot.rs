@@ -1,0 +1,125 @@
+//! The published configuration snapshot and the read side shared with request paths.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
+use litellm_domain::cost::catalog::CatalogDocument;
+use litellm_domain::ids::OrgId;
+use litellm_ports::config::{GlobalConfig, OrgConfig, RevisionVector};
+use tokio::sync::watch;
+
+/// Immutable view of all configuration; replaced atomically, never mutated.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub revisions: RevisionVector,
+    pub global: Arc<GlobalConfig>,
+    pub orgs: im::HashMap<OrgId, Arc<OrgConfig>>,
+    /// The active price catalog, loaded together with the snapshot that names it.
+    pub catalog: Option<Arc<CatalogDocument>>,
+    pub generation: u64,
+}
+
+/// Why the snapshot is no longer confirmed current.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StaleReason {
+    ListenLost,
+    ReloadFailed(String),
+}
+
+/// Whether the snapshot is confirmed against the database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncState {
+    Starting,
+    Synced {
+        confirmed_at: jiff::Timestamp,
+    },
+    Stale {
+        reason: StaleReason,
+        since: jiff::Timestamp,
+    },
+}
+
+/// Which cached entries a change invalidates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvalidationScope {
+    All,
+    Orgs(BTreeSet<OrgId>),
+}
+
+/// A published invalidation, carrying the snapshot generation it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invalidation {
+    pub generation: u64,
+    pub scope: InvalidationScope,
+}
+
+pub(super) struct Shared {
+    pub(super) snapshot: ArcSwap<Snapshot>,
+    pub(super) sync: ArcSwap<SyncState>,
+    pub(super) invalidations: watch::Sender<Invalidation>,
+}
+
+impl Shared {
+    pub(super) fn new() -> Shared {
+        let empty = Snapshot {
+            revisions: RevisionVector::default(),
+            global: Arc::new(GlobalConfig {
+                model_groups: Vec::new(),
+                deployments: Vec::new(),
+                credentials: Vec::new(),
+                active_catalog: None,
+                kek: None,
+            }),
+            orgs: im::HashMap::new(),
+            catalog: None,
+            generation: 0,
+        };
+        let (invalidations, _) = watch::channel(Invalidation {
+            generation: 0,
+            scope: InvalidationScope::All,
+        });
+        Shared {
+            snapshot: ArcSwap::from_pointee(empty),
+            sync: ArcSwap::from_pointee(SyncState::Starting),
+            invalidations,
+        }
+    }
+}
+
+/// Cheap, cloneable read access to the current snapshot and its sync state.
+#[derive(Clone)]
+pub struct SnapshotHandle {
+    shared: Arc<Shared>,
+}
+
+impl SnapshotHandle {
+    pub(super) fn new(shared: Arc<Shared>) -> SnapshotHandle {
+        SnapshotHandle { shared }
+    }
+
+    pub fn load(&self) -> Arc<Snapshot> {
+        self.shared.snapshot.load_full()
+    }
+
+    pub fn sync_state(&self) -> SyncState {
+        SyncState::clone(&self.shared.sync.load())
+    }
+
+    /// True when the snapshot was confirmed against the database no more than `deadline` ago.
+    pub fn is_admissible(&self, now: jiff::Timestamp, deadline: Duration) -> bool {
+        match &**self.shared.sync.load() {
+            SyncState::Synced { confirmed_at } => {
+                let limit =
+                    jiff::SignedDuration::try_from(deadline).unwrap_or(jiff::SignedDuration::MAX);
+                now.duration_since(*confirmed_at) <= limit
+            }
+            SyncState::Starting | SyncState::Stale { .. } => false,
+        }
+    }
+
+    pub fn subscribe_invalidations(&self) -> watch::Receiver<Invalidation> {
+        self.shared.invalidations.subscribe()
+    }
+}

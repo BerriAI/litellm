@@ -1,0 +1,9 @@
+//! Sharded configuration snapshots and their reloader (design §5.3, §8.12).
+
+mod reloader;
+mod snapshot;
+
+pub use reloader::{ReloadConfig, ReloadError, ReloadOutcome, Reloader, ReloaderEvent};
+pub use snapshot::{
+    Invalidation, InvalidationScope, Snapshot, SnapshotHandle, StaleReason, SyncState,
+};
