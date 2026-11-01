@@ -18,6 +18,7 @@ use litellm_api_http::inbound::{self, Plane};
 use litellm_api_http::ops;
 use litellm_app::SystemClock;
 use litellm_app::catalog::CatalogRefreshJob;
+use litellm_app::config::seed::{SeedError, SeedImporter};
 use litellm_app::config::{ReloadError, Reloader, SnapshotHandle};
 use litellm_app::jobs::JobScheduler;
 use litellm_app::ops::readiness::run_publisher;
@@ -38,6 +39,7 @@ use litellm_infra_postgres::jobs::{PgJobLock, PgJobRunRepo};
 use litellm_infra_postgres::kek::{PgKekStore, PgWrappedDekRepo};
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
+use litellm_infra_postgres::seed::PgSeedRepo;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_redis::{RedisClient, RedisMode, RedisStatus};
 use litellm_infra_secrets::{KeyRing, Resolver};
@@ -130,9 +132,9 @@ fn fail<E: std::fmt::Display>(
     }
 }
 
-/// `check-config <file>`: the same checks as startup, without any connection.
-pub(crate) fn check_config(path: &Path) -> ExitCode {
-    match config::check(path) {
+/// `check-config <file> [--seed <file>]`: the same checks as startup, without any connection.
+pub(crate) fn check_config(path: &Path, seed: Option<&Path>) -> ExitCode {
+    match config::check(path).and_then(|()| seed.map(config::load_seed).transpose().map(|_| ())) {
         Ok(()) => {
             println!("configuration ok");
             ExitCode::SUCCESS
@@ -251,6 +253,8 @@ struct Secrets {
 /// Products of the `bootstrap_config` step.
 struct Bootstrap {
     loaded: LoadedConfig,
+    /// The checked text of the seed file, when `[seed] path` is set.
+    seed: Option<String>,
     http: HttpClients,
     catalog_source: Option<RemoteCatalogSource>,
 }
@@ -284,7 +288,7 @@ async fn start(
         started_at: SystemClock.now(),
         last_seen_at: SystemClock.now(),
     };
-    let pools = postgres(cfg, &secrets, &heartbeat).await?;
+    let pools = postgres(cfg, &secrets, &heartbeat, boot.seed.as_deref()).await?;
     life.pools = Some(pools.clone());
     life.completed(POSTGRES);
     let redis = RedisClient::connect_lazy(cfg.redis.redis_config(secrets.redis.clone()));
@@ -356,8 +360,17 @@ fn bootstrap(path: &Path, log: &LogHandle) -> Result<Bootstrap, StartupError> {
         Exit::Config,
         "config_invalid",
     ))?;
+    let seed = loaded
+        .config
+        .seed
+        .path
+        .as_deref()
+        .map(config::load_seed)
+        .transpose()
+        .map_err(fail(BOOTSTRAP_CONFIG, Exit::Config, "config_invalid"))?;
     Ok(Bootstrap {
         loaded,
+        seed,
         http,
         catalog_source,
     })
@@ -409,11 +422,12 @@ async fn resolve(source: &SecretSource, resolver: &Resolver) -> Result<SecretVal
 }
 
 /// Connects the pools, verifies the schema and durability, activates the embedded catalog when
-/// none is active, checks the loaded KEKs and registers the instance.
+/// none is active, checks the loaded KEKs, registers the instance and imports the seed once.
 async fn postgres(
     cfg: &BootstrapConfig,
     secrets: &Secrets,
     heartbeat: &InstanceHeartbeat,
+    seed: Option<&str>,
 ) -> Result<PgPools, StartupError> {
     let pools = PgPools::connect(&cfg.postgres.pools_config(
         secrets.pg_url.clone(),
@@ -454,7 +468,22 @@ async fn postgres(
         .register(heartbeat)
         .await
         .map_err(fail(POSTGRES, Exit::Dependency, "postgres_error"))?;
+    if let Some(text) = seed {
+        SeedImporter::new(PgSeedRepo::new(&pools), &secrets.keyring)
+            .import(text, &state.active, heartbeat.instance)
+            .await
+            .map_err(seed_failure)?;
+    }
     Ok(pools)
+}
+
+fn seed_failure(error: SeedError) -> StartupError {
+    let (exit, kind) = match &error {
+        SeedError::Repo(_) => (Exit::Dependency, "postgres_error"),
+        SeedError::Envelope(_) => (Exit::Other, "seed_seal_failed"),
+        _ => (Exit::Config, "seed_invalid"),
+    };
+    fail(POSTGRES, exit, kind)(error)
 }
 
 fn instance_suffix(instance: InstanceId) -> String {

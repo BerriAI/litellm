@@ -1,8 +1,10 @@
+use std::sync::{Arc, Mutex, PoisonError};
 use std::{error::Error, io};
 
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, stream};
 use tokio_util::codec::Encoder;
+use tracing_subscriber::fmt::MakeWriter;
 
 pub fn encode_all<C, I>(mut codec: C, items: impl IntoIterator<Item = I>) -> Vec<u8>
 where
@@ -94,4 +96,38 @@ pub async fn backdate_heartbeat(
     .unwrap()
     .rows_affected();
     assert_eq!(updated, 1);
+}
+
+/// A `tracing` writer that keeps what a test logs, for assertions on log lines.
+#[derive(Clone, Default)]
+pub struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+pub struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for LogBuf {
+    type Writer = LogWriter;
+
+    fn make_writer(&'a self) -> LogWriter {
+        LogWriter(Arc::clone(&self.0))
+    }
+}
+
+impl LogBuf {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap_or_else(PoisonError::into_inner)).into_owned()
+    }
 }

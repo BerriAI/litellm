@@ -24,6 +24,9 @@ pub(crate) enum Command {
     CheckConfig {
         /// The configuration file to check.
         file: PathBuf,
+        /// A seed file to check as well (syntax, payloads, references); no database is touched.
+        #[arg(long)]
+        seed: Option<PathBuf>,
     },
     /// Prints the hash of the database schema this binary was built for.
     SchemaHash,

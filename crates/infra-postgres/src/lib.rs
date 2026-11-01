@@ -14,4 +14,5 @@ pub mod listener;
 pub mod pools;
 pub mod revision;
 pub mod schema;
+pub mod seed;
 pub mod snapshot;

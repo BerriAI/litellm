@@ -154,6 +154,14 @@ refresh_interval = "6h"
 # Internal networks the source may resolve to (public addresses only by default).
 allow_private_cidrs = []
 
+[seed]
+# Declarative seed (design §8.12): gateway-wide credentials, model groups and deployments, imported
+# once under an advisory lock when the database has not imported a seed yet; afterwards the
+# database is the source of truth and a different seed file is ignored with a WARN
+# `seed_ignored_db_initialized`. Check a file offline with `litellm-server check-config <file> --seed <seed>`.
+# Relative paths resolve against the working directory. Optional.
+# path = "/etc/litellm/seed.toml"
+
 [http]
 # Outbound HTTP (secret backends, catalog refresh).
 connect_timeout = "10s"

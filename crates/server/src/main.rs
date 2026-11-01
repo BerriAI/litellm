@@ -23,7 +23,7 @@ fn main() -> ExitCode {
             println!("{SCHEMA_SHA256}");
             ExitCode::SUCCESS
         }
-        Some(Command::CheckConfig { file }) => startup::check_config(&file),
+        Some(Command::CheckConfig { file, seed }) => startup::check_config(&file, seed.as_deref()),
         None => match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()

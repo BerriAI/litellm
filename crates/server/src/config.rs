@@ -15,6 +15,7 @@ use http::HeaderValue;
 use ipnet::IpNet;
 use litellm_api_http::inbound::InboundConfig;
 use litellm_app::config::ReloadConfig;
+use litellm_app::config::seed::{parse_seed, validate};
 use litellm_domain::cost::catalog::MAX_CATALOG_BYTES;
 use litellm_domain::secret_ref::SecretRef;
 use litellm_infra_catalog::remote::{RefreshSourceConfig, RemoteCatalogSource, RetryPolicy};
@@ -120,6 +121,17 @@ pub(crate) fn check(path: &Path) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Reads and checks the seed file at `path` (syntax, payloads, references) and returns its text.
+/// Errors name the credential or reference at fault and never echo a payload.
+pub(crate) fn load_seed(path: &Path) -> Result<String, ConfigError> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| invalid("seed", format!("cannot read {}: {error}", path.display())))?;
+    let text = String::from_utf8(bytes).map_err(|_| invalid("seed", "not UTF-8"))?;
+    let document = parse_seed(&text).map_err(|error| invalid("seed", error))?;
+    validate(&document).map_err(|error| invalid("seed", error))?;
+    Ok(text)
+}
+
 fn line_of(text: &str, offset: usize) -> usize {
     text.get(..offset)
         .map_or(0, |head| head.matches('\n').count())
@@ -146,6 +158,8 @@ pub(crate) struct BootstrapConfig {
     pub(crate) readiness: ReadinessSection,
     #[serde(default)]
     pub(crate) catalog: CatalogSection,
+    #[serde(default)]
+    pub(crate) seed: SeedSection,
     #[serde(default)]
     http: HttpSection,
 }
@@ -692,6 +706,14 @@ impl Keks {
     pub(crate) fn configs(&self) -> &[KekConfig] {
         &self.all
     }
+}
+
+/// The optional seed file (design §8.12): imported once when the database has no import yet.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SeedSection {
+    /// Relative paths resolve against the working directory.
+    pub(crate) path: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]

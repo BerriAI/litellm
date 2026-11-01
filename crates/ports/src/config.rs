@@ -4,13 +4,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
 use litellm_domain::credential::CredentialKind;
-use litellm_domain::ids::{CredentialId, DeploymentId, ModelGroupId, OrgId, TeamId, UserId};
+use litellm_domain::ids::{
+    CredentialId, DeploymentId, InstanceId, ModelGroupId, OrgId, TeamId, UserId,
+};
 use litellm_domain::limits::LimitPolicy;
 use serde::{Deserialize, Serialize};
 
 pub use litellm_domain::scope::ConfigScope;
 
 use crate::catalog::{CatalogStoreError, CatalogVersionMeta};
+use crate::credentials::NewCredential;
 use crate::secrets::{KekState, SealedRecord};
 
 /// PostgreSQL `LISTEN`/`NOTIFY` channel carrying [`ConfigNotification`] payloads.
@@ -247,4 +250,52 @@ pub trait SnapshotSource: Send + Sync {
 
     /// Reads only the revision vector.
     fn read_revisions(&self) -> impl Future<Output = Result<RevisionVector, SnapshotError>> + Send;
+}
+
+/// Everything a seed file declares, already validated and sealed. Every entity is
+/// gateway-wide: credentials carry `ConfigScope::Global` and no owner user, model groups and
+/// deployments have no `owner_org`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeedRows {
+    pub credentials: Vec<NewCredential>,
+    pub model_groups: Vec<ModelGroupRow>,
+    pub deployments: Vec<DeploymentRow>,
+}
+
+/// What [`SeedRepo::import_once`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeedOutcome {
+    /// The database was empty of imports; every row was written.
+    Imported,
+    /// A seed with the same hash was imported before; nothing was written.
+    AlreadyImported,
+    /// A seed with a different hash was imported before (`existing`); the database is the
+    /// source of truth and nothing was written.
+    IgnoredDbInitialized { existing: String },
+}
+
+/// Why a seed import failed; nothing was written. No variant carries payload bytes.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SeedRepoError {
+    /// A credential is not sealed under the active KEK of `kek_state` (D42).
+    #[error("seed credential is not sealed under the active kek")]
+    StaleKek,
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// One-time import of a seed file.
+pub trait SeedRepo: Send + Sync {
+    /// In one transaction under the `seed_import` advisory lock: returns `AlreadyImported` or
+    /// `IgnoredDbInitialized` when `seed_imports` has a row, otherwise writes every row of
+    /// `rows`, records `sha256` and `instance`, and bumps the global revision once. Credentials
+    /// are accepted under the same active-KEK rule as [`CredentialRepo::insert`] (D42).
+    ///
+    /// [`CredentialRepo::insert`]: crate::credentials::CredentialRepo::insert
+    fn import_once(
+        &self,
+        sha256: &str,
+        instance: InstanceId,
+        rows: &SeedRows,
+    ) -> impl Future<Output = Result<SeedOutcome, SeedRepoError>> + Send;
 }
