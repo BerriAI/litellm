@@ -67,7 +67,7 @@ fn credentials_error(message: &str) -> CloudAuthError {
 
 /// `^[a-z0-9-]{1,32}$`: the region becomes part of the STS host name, so nothing else may
 /// pass.
-fn is_valid_region(region: &str) -> bool {
+pub fn is_valid_region(region: &str) -> bool {
     (1..=32).contains(&region.len())
         && region
             .bytes()

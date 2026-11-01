@@ -17,7 +17,7 @@ use base64::alphabet::STANDARD as STANDARD_ALPHABET;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use bytes::Bytes;
 use http::StatusCode;
-use litellm_infra_cloud_auth::aws::AwsAuth;
+use litellm_infra_cloud_auth::aws::{AwsAuth, is_valid_region};
 use litellm_infra_http::{HttpClients, HttpError, PoolKey, TlsProfile, UrlPolicy};
 use litellm_ports::secrets::SecretError;
 use litellm_util::secret::SecretValue;
@@ -155,14 +155,10 @@ pub(crate) fn check_segment(backend: &str, segment: &str) -> Result<(), SecretEr
     }
 }
 
-/// `https://<service>.<region>.amazonaws.com[.cn]/`; the region is validated by `AwsAuth`
-/// (`^[a-z0-9-]{1,32}$`) and again here, since it becomes part of the host name.
+/// `https://<service>.<region>.amazonaws.com[.cn]/`; the region becomes part of the host name,
+/// so it must pass `is_valid_region`.
 pub(crate) fn aws_endpoint(backend: &str, service: &str, region: &str) -> Result<Url, SecretError> {
-    let valid = (1..=32).contains(&region.len())
-        && region
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    if !valid {
+    if !is_valid_region(region) {
         return Err(malformed(backend, "invalid region"));
     }
     let domain = if region.starts_with("cn-") {
