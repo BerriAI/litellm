@@ -1,6 +1,7 @@
 //! Where a request's end-user identity is read from (design §6.1 "EndUser 识别来源").
 
 use crate::ids::EndUserRef;
+use crate::limits::LimitPolicy;
 
 /// A request field that may carry the caller's end-user identifier; stored by name in
 /// `teams.end_user_sources` and `api_keys.end_user_sources`.
@@ -52,4 +53,21 @@ pub fn pick_end_user(sources: &[EndUserSource], ids: &RequestIdentities) -> Opti
     sources
         .iter()
         .find_map(|s| ids.get(*s).and_then(|v| EndUserRef::new(v.as_str()).ok()))
+}
+
+/// The policy an end user is held to (plan D15-a): its own when one was set explicitly, else the
+/// organization's default end-user policy (auto-created end users store none and inherit).
+pub fn effective_policy<'a>(
+    own: Option<&'a LimitPolicy>,
+    org_default: Option<&'a LimitPolicy>,
+) -> Option<&'a LimitPolicy> {
+    own.or(org_default)
+}
+
+/// The `policy_version` of an end user's budget-account limit copies (D5, D15-a): the sum of the
+/// end user's and its organization's row versions. Both only grow, so the sum grows whenever
+/// either the end user's own policy or the inherited organization default can have changed,
+/// including a switch between inheriting and an explicit policy.
+pub fn policy_version(end_user_version: u64, org_version: u64) -> u64 {
+    end_user_version.saturating_add(org_version)
 }

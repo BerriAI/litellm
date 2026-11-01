@@ -5,8 +5,8 @@ use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{
-    CatalogVersionId, CredentialId, DeploymentId, GrantId, ModelGroupId, OrgId, ProjectId, TagId,
-    TeamId,
+    CatalogVersionId, CredentialId, DeploymentId, EndUserRef, GrantId, ModelGroupId, OrgId,
+    ProjectId, TagId, TeamId,
 };
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::ids::to_uuid;
@@ -18,6 +18,7 @@ use litellm_ports::config::{
     ConfigNotification, ConfigScope, ConfigSubscription, Grantee, SnapshotError, SnapshotSource,
     SubscriptionEvent,
 };
+use litellm_ports::end_users::{self, EndUserNotification};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
@@ -780,6 +781,61 @@ async fn tag_names_with_the_account_joiner_fail_decode_with_location() {
             h.source.load_full().await,
             Err(SnapshotError::Decode { table: "tags", .. })
         ));
+        h.close().await;
+    })
+    .await;
+}
+
+/// R5: an end-user notification arrives as `EndUser` on the configuration subscription, an
+/// unreadable one is dropped, and neither kills the subscription.
+#[tokio::test]
+async fn end_user_notify_does_not_mark_lost() {
+    bounded(async {
+        let h = harness("snapshot_end_user_notify").await;
+        let org = insert_org(&h.pool, "a").await;
+        let mut sub = h.source.subscribe().await.unwrap();
+        let payload = format!(r#"{{"org_id":"{org}","external_id":"u1"}}"#);
+        sqlx::query!(
+            "SELECT pg_notify($1, $2)",
+            end_users::NOTIFY_CHANNEL,
+            payload
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), sub.next())
+            .await
+            .unwrap();
+        assert_eq!(
+            event,
+            SubscriptionEvent::EndUser(EndUserNotification {
+                org,
+                external_id: EndUserRef::new("u1").unwrap(),
+            })
+        );
+
+        for unreadable in ["not json", r#"{"org_id":"nope","external_id":"u1"}"#] {
+            sqlx::query!(
+                "SELECT pg_notify($1, $2)",
+                end_users::NOTIFY_CHANNEL,
+                unreadable
+            )
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+        }
+        let rev = bump_committed(&h.pool, &ConfigScope::Org(org)).await;
+        let event = tokio::time::timeout(Duration::from_secs(5), sub.next())
+            .await
+            .unwrap();
+        assert_eq!(
+            event,
+            SubscriptionEvent::Notification(ConfigNotification {
+                scope: ConfigScope::Org(org),
+                revision: rev
+            })
+        );
+        drop(sub);
         h.close().await;
     })
     .await;

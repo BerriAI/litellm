@@ -1,15 +1,17 @@
-//! Configuration change subscription over PostgreSQL `LISTEN`.
+//! Configuration and end-user change subscription over PostgreSQL `LISTEN` (design §8.12; plan
+//! D16, R5).
 
 use std::str::FromStr;
 
 use litellm_ports::config::{
     ConfigNotification, ConfigSubscription, NOTIFY_CHANNEL, SnapshotError, SubscriptionEvent,
 };
+use litellm_ports::end_users::{self, EndUserNotification};
 use litellm_util::secret::SecretValue;
-use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgListener, PgNotification, PgPoolOptions};
 
-/// A dedicated `LISTEN` connection on `litellm_config`. Once it reports `Lost` it stays dead:
-/// the caller reloads everything and subscribes again.
+/// A dedicated connection listening on `litellm_config` and `litellm_end_users`. Once it
+/// reports `Lost` it stays dead: the caller reloads everything and subscribes again.
 #[derive(Debug)]
 pub struct PgConfigSubscription {
     listener: PgListener,
@@ -17,8 +19,8 @@ pub struct PgConfigSubscription {
 }
 
 impl PgConfigSubscription {
-    /// Opens a direct connection named `application_name` and issues `LISTEN` before returning,
-    /// so every notification committed afterwards is delivered.
+    /// Opens a direct connection named `application_name` and issues both `LISTEN`s before
+    /// returning, so every notification committed afterwards is delivered.
     pub(crate) async fn connect(
         url: &SecretValue,
         application_name: &str,
@@ -34,7 +36,7 @@ impl PgConfigSubscription {
             .await
             .map_err(|e| SnapshotError::Subscribe(e.to_string()))?;
         listener
-            .listen(NOTIFY_CHANNEL)
+            .listen_all([NOTIFY_CHANNEL, end_users::NOTIFY_CHANNEL])
             .await
             .map_err(|e| SnapshotError::Subscribe(e.to_string()))?;
         Ok(PgConfigSubscription {
@@ -47,37 +49,68 @@ impl PgConfigSubscription {
         self.dead = true;
         SubscriptionEvent::Lost
     }
+
+    /// The event of one notification; `None` drops it (an unreadable end-user payload or an
+    /// unknown channel). Only an unreadable configuration payload loses the subscription.
+    fn dispatch(&mut self, notification: &PgNotification) -> Option<SubscriptionEvent> {
+        let payload = notification.payload();
+        match notification.channel() {
+            NOTIFY_CHANNEL => match ConfigNotification::from_payload(payload) {
+                Ok(parsed) => Some(SubscriptionEvent::Notification(parsed)),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        payload,
+                        "unreadable configuration notification; forcing a full reload"
+                    );
+                    Some(self.lose())
+                }
+            },
+            end_users::NOTIFY_CHANNEL => match EndUserNotification::from_payload(payload) {
+                Ok(parsed) => Some(SubscriptionEvent::EndUser(parsed)),
+                Err(error) => {
+                    // The payload carries the external end-user identifier (PII), and so may the
+                    // error text: log the error kind and the payload size only.
+                    tracing::warn!(
+                        error_kind = error.kind(),
+                        payload_len = payload.len(),
+                        "unreadable end-user notification; dropped"
+                    );
+                    None
+                }
+            },
+            channel => {
+                tracing::warn!(channel, "notification on an unexpected channel; ignored");
+                None
+            }
+        }
+    }
 }
 
 impl ConfigSubscription for PgConfigSubscription {
     /// Cancel-safe: `PgListener::try_recv` only awaits `recv_unchecked`, which sqlx-postgres
     /// 0.8.6 documents as cancel-safe (it leaves the read buffer untouched until a whole
-    /// message has arrived), and a notification is returned in the same poll that consumes it.
+    /// message has arrived), and a notification is either returned or dropped in the same poll
+    /// that consumes it.
     async fn next(&mut self) -> SubscriptionEvent {
-        if self.dead {
-            return SubscriptionEvent::Lost;
-        }
-        match self.listener.try_recv().await {
-            Ok(Some(notification)) => {
-                match ConfigNotification::from_payload(notification.payload()) {
-                    Ok(parsed) => SubscriptionEvent::Notification(parsed),
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            payload = notification.payload(),
-                            "unreadable configuration notification; forcing a full reload"
-                        );
-                        self.lose()
+        loop {
+            if self.dead {
+                return SubscriptionEvent::Lost;
+            }
+            match self.listener.try_recv().await {
+                Ok(Some(notification)) => {
+                    if let Some(event) = self.dispatch(&notification) {
+                        return event;
                     }
                 }
-            }
-            Ok(None) => {
-                tracing::warn!("configuration listener connection lost");
-                self.lose()
-            }
-            Err(error) => {
-                tracing::warn!(%error, "configuration listener failed");
-                self.lose()
+                Ok(None) => {
+                    tracing::warn!("configuration listener connection lost");
+                    return self.lose();
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "configuration listener failed");
+                    return self.lose();
+                }
             }
         }
     }

@@ -2,5 +2,5 @@
 //! their arithmetic against domain (`limiter_equivalence`).
 
 mod client;
-mod limiter;
+pub(crate) mod limiter;
 mod limiter_equivalence;

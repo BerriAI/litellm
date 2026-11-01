@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::Timestamp;
 use litellm_domain::UnknownVariant;
 use litellm_domain::admission::end_user::{
-    DEFAULT_SOURCES, EndUserSource, RequestIdentities, pick_end_user,
+    DEFAULT_SOURCES, EndUserSource, RequestIdentities, effective_policy, pick_end_user,
+    policy_version,
 };
 use litellm_domain::admission::headers::{
     LimitKind, ScopeUsage, rate_limit_message, render, v3_scope_name,
@@ -862,4 +863,28 @@ fn saturation_reached_at_beyond_decimal_range_is_never() {
         length_ms: 4_000_000_000,
     };
     assert_eq!(saturation_reached_at(u64::MAX, dec("1.5"), wide), None);
+}
+
+#[test]
+fn end_user_policy_is_own_else_org_default() {
+    let own = LimitPolicy {
+        rate: Some(RateLimits {
+            rpm: Some(1),
+            ..RateLimits::default()
+        }),
+        ..LimitPolicy::default()
+    };
+    let default = LimitPolicy::default();
+    assert_eq!(effective_policy(Some(&own), Some(&default)), Some(&own));
+    assert_eq!(effective_policy(None, Some(&default)), Some(&default));
+    assert_eq!(effective_policy(Some(&own), None), Some(&own));
+    assert_eq!(effective_policy(None, None), None);
+}
+
+#[test]
+fn end_user_policy_version_grows_with_either_row() {
+    assert_eq!(policy_version(1, 3), 4);
+    assert!(policy_version(2, 3) > policy_version(1, 3));
+    assert!(policy_version(1, 4) > policy_version(1, 3));
+    assert_eq!(policy_version(u64::MAX, 1), u64::MAX);
 }

@@ -18,6 +18,7 @@ pub use litellm_domain::scope::ConfigScope;
 
 use crate::catalog::{CatalogStoreError, CatalogVersionMeta};
 use crate::credentials::NewCredential;
+use crate::end_users::EndUserNotification;
 use crate::secrets::{KekState, SealedRecord};
 
 /// PostgreSQL `LISTEN`/`NOTIFY` channel carrying [`ConfigNotification`] payloads.
@@ -56,6 +57,20 @@ pub enum NotificationError {
     UnknownScope(String),
     #[error("invalid organization id in notification: {0}")]
     InvalidOrgId(String),
+    #[error("invalid end-user identity in notification: {0}")]
+    InvalidExternalId(String),
+}
+
+impl NotificationError {
+    /// The variant name, for logs that must not carry the payload's content.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            NotificationError::Json(_) => "json",
+            NotificationError::UnknownScope(_) => "unknown_scope",
+            NotificationError::InvalidOrgId(_) => "invalid_org_id",
+            NotificationError::InvalidExternalId(_) => "invalid_external_id",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -267,9 +282,12 @@ pub struct PartialSnapshotData {
 }
 
 /// What a subscription yields: a committed change, or the loss of the subscription.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubscriptionEvent {
     Notification(ConfigNotification),
+    /// A committed end-user change (`litellm_end_users`, R5): evicts one EndUser cache entry and
+    /// never reloads the configuration.
+    EndUser(EndUserNotification),
     /// The subscription is dead (connection lost or an unreadable payload arrived); the caller
     /// must reload everything and subscribe again.
     Lost,
