@@ -8,6 +8,7 @@ use std::fmt::Display;
 
 use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::admission::priority::GroupAdmission;
+use litellm_domain::admission::tags::validate_tag_name;
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{
     CredentialId, DeploymentId, GrantId, ModelGroupId, OrgId, ProjectId, TagId, TeamId, UserId,
@@ -293,6 +294,30 @@ async fn fetch_orgs(
     Ok(out)
 }
 
+/// A tag name containing the account-id joiner would alias budget accounts, so it never loads.
+fn tag_name(
+    table: &'static str,
+    id: Uuid,
+    field: &str,
+    name: String,
+) -> Result<String, SnapshotError> {
+    validate_tag_name(&name)
+        .map_err(|e| decode(table, from_uuid(id), format!("{field} `{name}`: {e}")))?;
+    Ok(name)
+}
+
+fn tag_names(
+    table: &'static str,
+    id: Uuid,
+    field: &str,
+    names: Vec<String>,
+) -> Result<Vec<String>, SnapshotError> {
+    names
+        .into_iter()
+        .map(|name| tag_name(table, id, field, name))
+        .collect()
+}
+
 fn end_user_sources(id: Uuid, names: &[String]) -> Result<Vec<EndUserSource>, SnapshotError> {
     names
         .iter()
@@ -328,8 +353,8 @@ async fn fetch_teams(
             allowed_models: r.allowed_models,
             model_aliases: json("teams", r.id, "model_aliases", r.model_aliases)?,
             blocked: r.blocked,
-            allowed_tags: r.allowed_tags,
-            default_tags: r.default_tags,
+            allowed_tags: tag_names("teams", r.id, "allowed_tags", r.allowed_tags)?,
+            default_tags: tag_names("teams", r.id, "default_tags", r.default_tags)?,
             end_user_sources: end_user_sources(r.id, &r.end_user_sources)?,
             priority_class: r.priority_class,
             ptu_share: r.ptu_share,
@@ -382,7 +407,7 @@ async fn fetch_tags(
     for r in rows {
         out.entry(org_id(r.org_id)).or_default().push(TagRow {
             id: TagId::new(from_uuid(r.id)),
-            name: r.name,
+            name: tag_name("tags", r.id, "name", r.name)?,
             limit_policy: policy("tags", r.id, "limit_policy", r.limit_policy)?,
             version: version("tags", r.id, r.version)?,
         });

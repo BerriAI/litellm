@@ -60,8 +60,8 @@ pub enum ScopeRejection {
     ModelNotAllowed,
 }
 
-/// The scopes `served` is admitted against, in fixed order. An entity with a policy contributes
-/// its own scope, followed by a model scope when the policy carries a budget or rate for `served`.
+/// The scopes `served` is admitted against, in fixed order. An entity contributes its own
+/// scope when its policy has a budget or a rate, followed by a model scope when the policy carries a budget or rate for `served`.
 /// The first blocked or expired entity (in that order) rejects; then the model must be allowed.
 pub fn admission_scopes(
     p: &PrincipalFacts,
@@ -84,12 +84,14 @@ pub fn admission_scopes(
         let Some(policy) = &entity.policy else {
             continue;
         };
-        scopes.push(EffectiveScope {
-            scope: entity.scope.clone(),
-            budget: policy.budget,
-            rate: policy.rate,
-            policy_version: entity.policy_version,
-        });
+        if policy.budget.is_some() || policy.rate.is_some() {
+            scopes.push(EffectiveScope {
+                scope: entity.scope.clone(),
+                budget: policy.budget,
+                rate: policy.rate,
+                policy_version: entity.policy_version,
+            });
+        }
         let budget = policy.resource_budgets.get(&resource).copied();
         let rate = policy.resource_rates.get(&resource).copied();
         if budget.is_some() || rate.is_some() {

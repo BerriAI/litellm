@@ -63,15 +63,12 @@ pub fn v3_scope_name(kind: ScopeKind) -> &'static str {
 
 /// The tightest scope per dimension (smallest remaining; the earlier scope on a tie) fills the
 /// generic headers, including `reset` as whole milliseconds (`1500ms`). With `per_scope`, every
-/// scope also gets its own `limit`/`remaining` headers; a model-level scope is named
-/// `model_per_<owner>`.
+/// distinct scope name also gets `limit`/`remaining` headers from its tightest scope (several
+/// tags share the name `tag`); names are those of `scope_name`.
 pub fn render(usages: &[ScopeUsage], per_scope: bool) -> RateLimitHeaders {
     let mut out = RateLimitHeaders::default();
-    let tightest_requests = usages
-        .iter()
-        .filter(|u| u.remaining_requests.is_some())
-        .min_by_key(|u| u.remaining_requests);
-    if let Some(u) = tightest_requests {
+    let requests = tightest(usages.iter(), |u| u.remaining_requests);
+    if let Some(u) = requests {
         push_generic(
             &mut out.generic,
             "requests",
@@ -80,11 +77,8 @@ pub fn render(usages: &[ScopeUsage], per_scope: bool) -> RateLimitHeaders {
             u.reset_ms,
         );
     }
-    let tightest_tokens = usages
-        .iter()
-        .filter(|u| u.remaining_tokens.is_some())
-        .min_by_key(|u| u.remaining_tokens);
-    if let Some(u) = tightest_tokens {
+    let tokens = tightest(usages.iter(), |u| u.remaining_tokens);
+    if let Some(u) = tokens {
         push_generic(
             &mut out.generic,
             "tokens",
@@ -94,30 +88,61 @@ pub fn render(usages: &[ScopeUsage], per_scope: bool) -> RateLimitHeaders {
         );
     }
     if per_scope {
+        let mut names: Vec<String> = Vec::new();
         for u in usages {
-            let owner = v3_scope_name(u.scope.kind);
-            let name = match u.scope.resource {
-                Some(_) => format!("model_per_{owner}"),
-                None => owner.to_owned(),
-            };
-            for (kind, limit, remaining) in [
-                ("requests", u.limit_requests, u.remaining_requests),
-                ("tokens", u.limit_tokens, u.remaining_tokens),
-            ] {
-                push_value(
+            let name = scope_name(&u.scope);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        for name in names {
+            let same = || usages.iter().filter(|u| scope_name(&u.scope) == name);
+            if let Some(u) = tightest(same(), |u| u.remaining_requests) {
+                push_scope(
                     &mut out.per_scope,
-                    format!("x-ratelimit-{name}-limit-{kind}"),
-                    limit,
+                    &name,
+                    "requests",
+                    u.limit_requests,
+                    u.remaining_requests,
                 );
-                push_value(
+            }
+            if let Some(u) = tightest(same(), |u| u.remaining_tokens) {
+                push_scope(
                     &mut out.per_scope,
-                    format!("x-ratelimit-{name}-remaining-{kind}"),
-                    remaining,
+                    &name,
+                    "tokens",
+                    u.limit_tokens,
+                    u.remaining_tokens,
                 );
             }
         }
     }
     out
+}
+
+/// The scope with the smallest remaining in one dimension; the earlier one on a tie.
+fn tightest<'a>(
+    usages: impl Iterator<Item = &'a ScopeUsage>,
+    remaining: fn(&ScopeUsage) -> Option<u64>,
+) -> Option<&'a ScopeUsage> {
+    usages
+        .filter(|u| remaining(u).is_some())
+        .min_by_key(|u| remaining(u))
+}
+
+fn push_scope(
+    headers: &mut Vec<(String, String)>,
+    name: &str,
+    kind: &str,
+    limit: Option<u64>,
+    remaining: Option<u64>,
+) {
+    push_value(headers, format!("x-ratelimit-{name}-limit-{kind}"), limit);
+    push_value(
+        headers,
+        format!("x-ratelimit-{name}-remaining-{kind}"),
+        remaining,
+    );
 }
 
 fn push_generic(
@@ -140,8 +165,17 @@ fn push_value(headers: &mut Vec<(String, String)>, name: String, value: Option<u
     }
 }
 
-/// The v3 429 text (design appendix A.3.3.1 "429 响应体"); the scope type is the scope kind and
-/// the reference its id (a key id, not a hash).
+/// The v3 name of a scope in headers and 429 messages; a model-level scope is `model_per_<owner>`.
+pub fn scope_name(scope: &LimitScope) -> String {
+    let owner = v3_scope_name(scope.kind);
+    match scope.resource {
+        Some(_) => format!("model_per_{owner}"),
+        None => owner.to_owned(),
+    }
+}
+
+/// The v3 429 text (design appendix A.3.3.1 "429 响应体"); the scope type is `scope_name`, the
+/// reference its id (a key id, not a hash), and a model-level scope also names its resource.
 pub fn rate_limit_message(
     scope: &LimitScope,
     kind: LimitKind,
@@ -152,8 +186,13 @@ pub fn rate_limit_message(
     let reset = reset_at
         .to_zoned(TimeZone::UTC)
         .strftime("%Y-%m-%d %H:%M:%S");
+    let resource = scope
+        .resource
+        .map(|r| format!(" on {r}"))
+        .unwrap_or_default();
     format!(
-        "Rate limit exceeded for {}: {}. Limit type: {kind}. Current limit: {limit}, Remaining: {remaining}. Limit resets at: {reset} UTC",
-        scope.kind, scope.id
+        "Rate limit exceeded for {}: {}{resource}. Limit type: {kind}. Current limit: {limit}, Remaining: {remaining}. Limit resets at: {reset} UTC",
+        scope_name(scope),
+        scope.id
     )
 }

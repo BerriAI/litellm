@@ -24,11 +24,17 @@ pub fn resolve_model_group(
     caller_org: OrgId,
     candidates: &[ModelCandidate],
 ) -> Option<ModelGroupId> {
-    if let Some(id) = team_aliases.get(requested) {
-        return Some(*id);
-    }
     let private = |c: &ModelCandidate| c.owner_org == Some(caller_org);
     let granted_global = |c: &ModelCandidate| c.owner_org.is_none() && c.granted;
+    if let Some(id) = team_aliases.get(requested) {
+        // An alias is team configuration, but its target may be stale or foreign: it counts only
+        // when the caller can see it (same predicates as ② and ③), and a miss does not fall
+        // through to them.
+        return candidates
+            .iter()
+            .any(|c| c.id == *id && (private(c) || granted_global(c)))
+            .then_some(*id);
+    }
     match_tier(requested, candidates, private)
         .or_else(|| match_tier(requested, candidates, granted_global))
 }

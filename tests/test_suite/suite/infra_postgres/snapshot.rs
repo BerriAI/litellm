@@ -681,3 +681,59 @@ async fn soft_deleted_groups_and_deployments_are_excluded() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn tag_names_with_the_account_joiner_fail_decode_with_location() {
+    bounded(async {
+        let h = harness("snapshot_bad_tag_names").await;
+        let org = insert_org(&h.pool, "a").await;
+        let team = insert_team(&h.pool, org, "t").await;
+        sqlx::query!(
+            "UPDATE teams SET default_tags = ARRAY['team|x'] WHERE id = $1",
+            to_uuid(team.ulid())
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        match h.source.load_full().await {
+            Err(SnapshotError::Decode { table, id, reason }) => {
+                assert_eq!(table, "teams");
+                assert_eq!(id, team.to_string());
+                assert!(reason.contains("default_tags `team|x`"), "{reason}");
+            }
+            other => panic!("expected a decode error, got {other:?}"),
+        }
+        sqlx::query!(
+            "UPDATE teams SET default_tags = '{}', allowed_tags = ARRAY['a|b'] WHERE id = $1",
+            to_uuid(team.ulid())
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            h.source.load_full().await,
+            Err(SnapshotError::Decode { table: "teams", .. })
+        ));
+        sqlx::query!(
+            "UPDATE teams SET allowed_tags = '{}' WHERE id = $1",
+            to_uuid(team.ulid())
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO tags (id, org_id, name) VALUES ($1, $2, 'bad|tag')",
+            to_uuid(Ulid::new()),
+            to_uuid(org.ulid())
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            h.source.load_full().await,
+            Err(SnapshotError::Decode { table: "tags", .. })
+        ));
+        h.close().await;
+    })
+    .await;
+}
