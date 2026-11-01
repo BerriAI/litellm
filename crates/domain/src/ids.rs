@@ -139,6 +139,7 @@ define_ulid_id!(
     OperationId,
     EventId,
     CatalogVersionId,
+    InstanceId,
 );
 
 /// External end-user identifier supplied by the caller (spec §6.1).

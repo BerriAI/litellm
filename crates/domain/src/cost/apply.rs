@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 
 use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 
 use crate::cost::meter::{
     CacheReadMode, CacheTtl, Feature, InputUnit, Meter, OutputUnit, TokenKind,
@@ -31,7 +32,8 @@ pub struct PricingContext {
 
 /// One priced meter. `unit_price` is the rate billed, region uplift included, so
 /// `amount = quantity × unit_price` exactly.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CostLine {
     pub meter: Meter,
     pub quantity: Quantity,
@@ -39,7 +41,8 @@ pub struct CostLine {
     pub amount: Money,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CostBreakdown {
     /// Sum of the line amounts; excludes every meter in `price_missing`.
     pub total: Money,

@@ -6,6 +6,7 @@ mod operation;
 pub mod roles;
 mod settlement;
 
+pub use crate::UnknownVariant;
 pub use operation::{
     BillingEvent, BillingOpState, BillingOutcome, BillingStep, Fencing, ReservationEffect,
     SettlementContract, fencing, transition,

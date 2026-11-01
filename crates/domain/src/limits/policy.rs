@@ -99,36 +99,6 @@ pub struct LimitPolicy {
     #[serde(default)]
     pub rate: Option<RateLimits>,
     /// JSON has no non-string map keys, so this is a sequence of `[ref, budget]` pairs.
-    #[serde(default, with = "resource_budget_pairs")]
+    #[serde(default, with = "crate::serde_pairs")]
     pub resource_budgets: BTreeMap<ResourceRef, Budget>,
-}
-
-mod resource_budget_pairs {
-    use std::collections::BTreeMap;
-
-    use serde::de::Error;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    use super::Budget;
-    use crate::resource::ResourceRef;
-
-    pub fn serialize<S: Serializer>(
-        map: &BTreeMap<ResourceRef, Budget>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(map.iter())
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<BTreeMap<ResourceRef, Budget>, D::Error> {
-        let pairs = Vec::<(ResourceRef, Budget)>::deserialize(deserializer)?;
-        let mut map = BTreeMap::new();
-        for (resource, budget) in pairs {
-            if map.insert(resource, budget).is_some() {
-                return Err(D::Error::custom("duplicate resource in resource_budgets"));
-            }
-        }
-        Ok(map)
-    }
 }

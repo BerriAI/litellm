@@ -12,5 +12,11 @@ pub mod money;
 pub mod ratelimit;
 pub mod resource;
 pub mod router;
+mod serde_pairs;
 pub mod state;
 pub mod usage;
+
+/// A persisted name that matches no variant of the target enum.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown variant `{0}`")]
+pub struct UnknownVariant(pub String);
