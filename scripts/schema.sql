@@ -260,10 +260,11 @@ CREATE TABLE idempotency_keys (
 CREATE INDEX idempotency_keys_expiry ON idempotency_keys (expires_at);
 
 -- 分区函数（P1 D22、P2 D23）：分区名与边界是计算值，只在此处以 format() 生成 DDL。
--- 范围以 UTC 计：函数级 SET TimeZone 只在函数执行期间生效，返回时恢复调用方的设置。
+-- 范围以 UTC 计：函数级 SET TimeZone（及 DateStyle，drop 函数解析 pg_get_expr 文本）只在函数执行期间生效，返回时恢复调用方的设置。
+-- 两个函数开头按 parent 取事务级 advisory 锁，并发调用者串行化（后到者看到已提交的分区）。
 -- 分区名 <parent>_pYYYYMM（month）/ <parent>_pYYYYMMDD（day）；分区键为 date 时边界取 date，为 timestamptz 时取 timestamptz。
 CREATE FUNCTION litellm_ensure_partitions(parent regclass, granularity text, ahead integer) RETURNS integer
-LANGUAGE plpgsql SET TimeZone = 'UTC' AS $$
+LANGUAGE plpgsql SET TimeZone = 'UTC' SET DateStyle = 'ISO' AS $$
 DECLARE
   key_type regtype;
   parent_schema name;
@@ -275,6 +276,7 @@ DECLARE
   part_name text;
   created integer := 0;
 BEGIN
+  PERFORM pg_advisory_xact_lock(parent::oid::bigint);
   IF granularity IS NULL OR granularity NOT IN ('month', 'day') THEN
     RAISE EXCEPTION 'unknown partition granularity %', granularity;
   END IF;
@@ -314,13 +316,14 @@ END
 $$;
 -- 只处理名称匹配 <parent>_pYYYYMM / <parent>_pYYYYMMDD 且上界 ≤ cutoff 的分区（DETACH + DROP）；从不触及 DEFAULT 分区
 CREATE FUNCTION litellm_drop_partitions_before(parent regclass, cutoff timestamptz) RETURNS integer
-LANGUAGE plpgsql SET TimeZone = 'UTC' AS $$
+LANGUAGE plpgsql SET TimeZone = 'UTC' SET DateStyle = 'ISO' AS $$
 DECLARE
   prefix text;
   part record;
   upper_bound timestamptz;
   dropped integer := 0;
 BEGIN
+  PERFORM pg_advisory_xact_lock(parent::oid::bigint);
   IF cutoff IS NULL THEN
     RAISE EXCEPTION 'cutoff must not be null';
   END IF;
