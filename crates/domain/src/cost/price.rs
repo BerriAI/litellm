@@ -369,17 +369,6 @@ impl Prices {
             .map(|(price, rate)| (&price.meter, *rate))
     }
 
-    /// The highest rate of `meter` over every channel, tier and band, or of its fallback meter
-    /// when it has none: the dearest the meter can bill.
-    pub fn max_rate(&self, meter: &Meter) -> Option<UnitPrice> {
-        self.rates
-            .iter()
-            .filter(|(price, _)| price.meter == *meter)
-            .map(|(_, rate)| *rate)
-            .max()
-            .or_else(|| self.max_rate(&meter.fallback()?))
-    }
-
     pub fn off_peak(&self) -> Option<&OffPeak> {
         self.off_peak.as_ref()
     }

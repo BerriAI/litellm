@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use litellm_domain::cost::apply::{CostError, apply};
 use litellm_domain::cost::bound::{
     BoundInputs, BoundUnit, ImageTierBound, Unboundable, image_service_unit, meter_label,
-    price_upper_bound, token_bound_usage, unit_upper_bound,
+    price_upper_bound, server_tool_calls_bound, token_bound_usage, unit_upper_bound,
 };
+use litellm_domain::cost::lower::LoweredEntry;
 use litellm_domain::cost::meter::{
     CacheReadMode, CacheTtl, Feature, InputUnit, Meter, OutputUnit, TokenKind,
 };
@@ -12,8 +13,8 @@ use litellm_domain::cost::price::Prices;
 use litellm_domain::money::{MoneyError, Quantity};
 use litellm_domain::usage::normalize::UsageError;
 use litellm_domain::usage::{
-    GuardrailUnitName, ImageQuality, ImageSize, SearchTier, ServiceUnit, StorageKind, Usage,
-    UsageSource,
+    GuardrailUnitName, ImageQuality, ImageSize, SearchTier, ServerToolKind, ServiceTier,
+    ServiceUnit, StorageKind, Usage, UsageSource,
 };
 use rust_decimal::Decimal;
 
@@ -554,11 +555,23 @@ fn token_inp(input: u64, cap: u64) -> BoundInputs {
     }
 }
 
+fn token_usage(
+    entry: &LoweredEntry,
+    inp: &BoundInputs,
+    call: &Usage,
+) -> Result<Usage, Unboundable> {
+    token_bound_usage(&entry.prices, &entry.adjustments, inp, call, &ctx(AT_PEAK))
+}
+
+fn standard() -> Usage {
+    Usage::default()
+}
+
 #[test]
 fn token_groups_assign_the_cap_to_the_dearest_member() {
     // Haiku 4.5: the 1h cache write (2e-6) is dearer than uncached input (1e-6).
     let haiku = entry("anthropic.claude-haiku-4-5-20251001-v1:0");
-    let usage = token_bound_usage(&haiku.prices, &token_inp(1000, 50)).unwrap();
+    let usage = token_usage(&haiku, &token_inp(1000, 50), &standard()).unwrap();
     assert_eq!(usage.cache_write_1h, 1000);
     assert_eq!(usage.input_uncached, 0);
     assert_eq!(usage.cache_write_5m, 0);
@@ -574,7 +587,7 @@ fn token_groups_assign_the_cap_to_the_dearest_member() {
     // Qwen: reasoning (4e-6) is dearer than text (1.2e-6); cache writes tie with input, and the
     // first member (uncached) wins the tie.
     let qwen = entry("dashscope/qwen-plus-2025-04-28");
-    let usage = token_bound_usage(&qwen.prices, &token_inp(10, 50)).unwrap();
+    let usage = token_usage(&qwen, &token_inp(10, 50), &standard()).unwrap();
     assert_eq!(usage.output_reasoning, 100);
     assert_eq!(usage.output_text, 0);
     assert_eq!(usage.input_uncached, 10);
@@ -585,36 +598,87 @@ fn token_groups_assign_the_cap_to_the_dearest_member() {
 fn audio_output_joins_the_group_only_when_allowed() {
     // Realtime row: audio output (2.2e-5) is dearer than text (2.64e-6).
     let realtime = entry("azure/eu/gpt-4o-mini-realtime-preview-2024-12-17");
-    let text_only = token_bound_usage(&realtime.prices, &token_inp(1, 5)).unwrap();
+    let text_only = token_usage(&realtime, &token_inp(1, 5), &standard()).unwrap();
     assert_eq!((text_only.output_text, text_only.audio_out), (10, 0));
     let allowed = BoundInputs {
         audio_output: true,
         ..token_inp(1, 5)
     };
-    let usage = token_bound_usage(&realtime.prices, &allowed).unwrap();
+    let usage = token_usage(&realtime, &allowed, &standard()).unwrap();
     assert_eq!((usage.output_text, usage.audio_out), (0, 10));
+    // Image output is allowed but the row has no image-output price: unboundable.
     let images = BoundInputs {
         image_output: true,
         ..token_inp(1, 5)
     };
-    let usage = token_bound_usage(&realtime.prices, &images).unwrap();
-    assert_eq!(usage.image_out, 0);
+    assert_eq!(
+        token_usage(&realtime, &images, &standard()),
+        Err(Unboundable {
+            unit: "output_image_tokens",
+            reason: "price_missing"
+        })
+    );
+}
+
+#[test]
+fn group_choice_follows_the_calls_service_tier() {
+    // Derived from the real realtime row: a priority text-output rate of 1e-4 is dearer than the
+    // audio-output rate (2.2e-5, which has no priority price and so bills at standard).
+    let derived = entry_with(
+        "azure/eu/gpt-4o-mini-realtime-preview-2024-12-17",
+        "output_cost_per_token_priority",
+        serde_json::json!(0.0001),
+    );
+    let inp = BoundInputs {
+        audio_output: true,
+        ..token_inp(1, 5)
+    };
+    let standard_usage = token_usage(&derived, &inp, &standard()).unwrap();
+    assert_eq!(
+        (standard_usage.output_text, standard_usage.audio_out),
+        (0, 10)
+    );
+    let priority = Usage {
+        service_tier: ServiceTier::Priority,
+        ..Usage::default()
+    };
+    let usage = token_usage(&derived, &inp, &priority).unwrap();
+    assert_eq!((usage.output_text, usage.audio_out), (10, 0));
+    assert_eq!(usage.service_tier, ServiceTier::Priority);
+}
+
+#[test]
+fn group_choice_follows_the_prompt_band() {
+    // Derived from the real Qwen row (text 1.2e-6, reasoning 4e-6): above 200k prompt tokens the
+    // text-output rate becomes 1e-4 while reasoning keeps its base rate.
+    let derived = entry_with(
+        "dashscope/qwen-plus-2025-04-28",
+        "output_cost_per_token_above_200k_tokens",
+        serde_json::json!(0.0001),
+    );
+    let below = token_usage(&derived, &token_inp(200_000, 5), &standard()).unwrap();
+    assert_eq!((below.output_text, below.output_reasoning), (0, 10));
+    let above = token_usage(&derived, &token_inp(200_001, 5), &standard()).unwrap();
+    assert_eq!((above.output_text, above.output_reasoning), (10, 0));
 }
 
 #[test]
 fn token_groups_reject_missing_facts_and_prices() {
-    let none = Prices::default();
+    let none = LoweredEntry {
+        prices: Prices::default(),
+        ..entry("gpt-4o")
+    };
     assert_eq!(
-        token_bound_usage(&none, &BoundInputs::default()),
+        token_usage(&none, &BoundInputs::default(), &standard()),
         Err(Unboundable {
             unit: "input_uncached",
             reason: "missing_input"
         })
     );
     assert_eq!(
-        token_bound_usage(&none, &token_inp(5, 5)),
+        token_usage(&none, &token_inp(5, 5), &standard()),
         Err(Unboundable {
-            unit: "input_uncached",
+            unit: "input_text_tokens",
             reason: "price_missing"
         })
     );
@@ -624,31 +688,75 @@ fn token_groups_reject_missing_facts_and_prices() {
         ..BoundInputs::default()
     };
     assert_eq!(
-        token_bound_usage(&priced.prices, &no_cap),
+        token_usage(&priced, &no_cap, &standard()),
         Err(Unboundable {
             unit: "output_text",
             reason: "missing_input"
         })
     );
     // An empty group needs no price.
-    let empty = token_bound_usage(&none, &token_inp(0, 0)).unwrap();
+    let empty = token_usage(&none, &token_inp(0, 0), &standard()).unwrap();
     assert_eq!(empty.input_uncached + empty.output_text, 0);
     assert_eq!(empty.requests, 1);
+    let output_only = BoundInputs {
+        n: 1,
+        input_tokens: Some(0),
+        output_cap: Some(4),
+        ..BoundInputs::default()
+    };
     assert_eq!(
-        token_bound_usage(
-            &none,
-            &BoundInputs {
-                n: 1,
-                input_tokens: Some(0),
-                output_cap: Some(4),
-                ..BoundInputs::default()
-            }
-        ),
+        token_usage(&none, &output_only, &standard()),
         Err(Unboundable {
-            unit: "output_text",
+            unit: "output_text_tokens",
             reason: "price_missing"
         })
     );
+}
+
+#[test]
+fn server_tool_calls_follow_the_billing_unit() {
+    let tool = |calls| {
+        let mut usage = Usage::default();
+        usage.server_tool_calls.insert(
+            ServerToolKind::WebSearch {
+                tier: SearchTier::Low,
+            },
+            calls,
+        );
+        usage
+    };
+    let bounded = |entry: &LoweredEntry, inp: &BoundInputs| {
+        let calls = server_tool_calls_bound(&entry.prices, inp)?;
+        let usage = tool(u64::try_from(calls.value()).unwrap());
+        price_upper_bound(&entry.prices, &entry.adjustments, &usage, &ctx(AT_PEAK))
+    };
+    let max3 = BoundInputs {
+        server_tool_max_calls: Some(3),
+        ..BoundInputs::default()
+    };
+
+    // Per-query row: the request's maximum, and without one the call is unboundable.
+    let per_query = entry("gemini-3-pro-image");
+    assert_eq!(bounded(&per_query, &max3).unwrap().amount, money("0.042"));
+    assert_eq!(
+        bounded(&per_query, &BoundInputs::default()),
+        Err(Unboundable {
+            unit: "server_tool_calls",
+            reason: "missing_input"
+        })
+    );
+
+    // Derived from the real per-query row with `web_search_billing_unit` set to `per_prompt`: one
+    // call per declared tool whatever the request's maximum.
+    let per_prompt = entry_with(
+        "gemini-3-pro-image",
+        "web_search_billing_unit",
+        serde_json::json!("per_prompt"),
+    );
+    for inp in [&max3, &BoundInputs::default()] {
+        assert_eq!(bounded(&per_prompt, inp).unwrap().amount, money("0.014"));
+    }
+    assert_eq!(BoundUnit::ServerToolCalls.name(), "server_tool_calls");
 }
 
 #[test]

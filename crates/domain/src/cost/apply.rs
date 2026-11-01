@@ -74,7 +74,7 @@ pub enum CostError {
 
 /// How a usage field's quantity is billed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Billed {
+enum Billed {
     /// Billed per unit; no price means `price_missing`.
     PerUnit,
     /// A server tool call; billed once per prompt unless the row bills per query.
@@ -86,7 +86,7 @@ pub(crate) enum Billed {
 /// The single usage-field → meter table (the reverse of spec §6.4 "目录字段 → 计量单位映射").
 /// `text_read` is the mode of `cache_read`: explicit when the request used Gemini
 /// `cachedContent`.
-pub(crate) fn metered(usage: &Usage, text_read: CacheReadMode) -> Vec<(Meter, Quantity, Billed)> {
+fn metered(usage: &Usage, text_read: CacheReadMode) -> Vec<(Meter, Quantity, Billed)> {
     let text = |kind| Meter::CacheWrite {
         kind: TokenKind::Text,
         ttl: kind,
