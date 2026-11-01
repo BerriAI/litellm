@@ -85,6 +85,7 @@
 
 ### P1 持久化、配置快照与基础设施
 
+- **状态**：已退出（核心退出），live 验收待凭证。P1 计划 Task 1–29 完成，整分支终审及复审通过；全量 1116 passed、0 failed，`crates/domain/src` 行覆盖率 100%。A.3.5 云后端（AWS/GCP/Azure KMS 与 Secret Manager）、RDS IAM、Vault、CyberArk、Redis Cluster 与远程网络用例因凭证未到位保持"实现中"（D31，缺失变量见 P1 计划 Task 29 Step 6）。转入 P2：后台任务监督（P1 终审 M-8：长期后台任务提前结束或 panic 须即时告警并使就绪 fail closed，见 P1 计划"P2 交接"）。
 - **目标**：`litellm-server` 按 §8.12 启动顺序启动并 ready（授权评估步骤除外，P6 插入）。
 - **覆盖**：§4.1（`--role`、`/health/live|ready`、连接池隔离、入站上限、CORS 配置项）、§5.3（ArcSwap 分片快照、pool 生命周期）、§7.3.5（`credential_kind` 枚举与结构校验）、§8.8（infra-catalog：内嵌快照 upsert、`catalog_versions` 完整内容、active 版本、刷新任务与完整性策略、`xtask catalog-sync`）、§8.9（tracing JSON 日志 + SecretRedactor 接线）、§8.12、§8.13、§8.14（UrlPolicy）、§8.16（JobScheduler、advisory lock、`leader_epoch`、实例心跳）、§9（租户、配置、目录、job_runs、instance_heartbeats 等基础表）、§12（http、cloud-auth、secrets、redis、catalog、tokenizer 行；cache-memory 移 P3、HF tokenizer 移 P5，见下"范围调整"）、§13.1（PG 持久性前提）、设计 ADR-006/007/013/020/025/026。
 - **入口**：P0 退出。

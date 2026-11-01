@@ -22,7 +22,7 @@ Status: Accepted
 
 **分区任务移到 P2（D22）。** P1 没有分区表，分区预创建与清理随首个分区表 `spend_events` 移到 P2；分区 DDL 由 `schema.sql` 中的 PL/pgSQL 函数执行，Rust 侧以静态 `query!("SELECT litellm_ensure_partitions($1, $2, $3)")` 调用，任务事务以 `fence` 开头
 
-**心跳与 KEK rewrap（Task 19 已落地）。** `HeartbeatLoop`（每个实例都跑，不选主）每 15s（`heartbeat.interval`）`beat` 一次，上报模板里的 KEK、当前快照的 revision 与就绪 `watch` 的值，`last_seen_at` 取 DB 时钟；行被清理（`NotRegistered`）时以完整心跳模板重新 `register`（WARN `heartbeat_reregistered`），该注册与启动注册同为 KEK 守卫注册，被拒记 ERROR `heartbeat_reregister_refused` 且不注册。`heartbeat_cleanup`（每 60s）与 `kek_rewrap`（每 30s）为 admin 任务，事务以 `fence` 开头；`kek_rewrap` 与 `catalog_refresh` 的运行失败共用 `app::jobs::RunFailure`（围栏错误原样上交，其余记 ERROR `<job>_failed` 并写入 `job_runs.last_error`）。门槛与算法按 ADR 012、D16、D42，此处不重复
+**心跳与 KEK rewrap（Task 19 已落地）。** `HeartbeatLoop`（每个实例都跑，不选主）每 15s（`heartbeat.interval`）`beat` 一次，上报模板里的 KEK、当前快照的 revision 与就绪 `watch` 的值，`last_seen_at` 取 DB 时钟；行被清理（`NotRegistered`）时以完整心跳模板重新 `register`（WARN `heartbeat_reregistered`），该注册与启动注册同为 KEK 守卫注册，被拒则不注册、就绪 `kek = registration_refused`（直到注册成功），ERROR `heartbeat_reregister_refused` 只在进入被拒状态时记一次。`heartbeat_cleanup`（每 60s）与 `kek_rewrap`（每 30s）为 admin 任务，事务以 `fence` 开头；`kek_rewrap` 与 `catalog_refresh` 的运行失败共用 `app::jobs::RunFailure`（围栏错误原样上交，其余记 ERROR `<job>_failed` 并写入 `job_runs.last_error`）。门槛与算法按 ADR 012、D16、D42，此处不重复
 
 ## Alternatives Considered
 
