@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.id FROM projects p JOIN teams t ON t.id = p.team_id\n              WHERE p.id = $1 AND p.deleted_at IS NULL AND t.deleted_at IS NULL\n                FOR KEY SHARE OF t",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c442348743d65685f3c3b3382e1e6a86b563511ee0672b9375db8c81b9700516"
+}

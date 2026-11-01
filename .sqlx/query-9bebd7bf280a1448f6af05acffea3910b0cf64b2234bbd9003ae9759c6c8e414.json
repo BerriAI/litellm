@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, model_group_id, owner_org, provider, endpoint, credential_id, admin_state, version, rpm, tpm, ptu_count, cost_per_ptu_per_hour FROM deployments WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2)) ORDER BY id",
+  "query": "SELECT d.id, d.model_group_id, d.owner_org, d.provider, d.endpoint, d.credential_id, d.admin_state, d.version, d.rpm, d.tpm, d.ptu_count, d.cost_per_ptu_per_hour FROM deployments d JOIN model_groups mg ON mg.id = d.model_group_id AND mg.deleted_at IS NULL WHERE d.deleted_at IS NULL AND ((d.owner_org IS NULL AND $1::boolean) OR d.owner_org = ANY($2)) ORDER BY d.id",
   "describe": {
     "columns": [
       {
@@ -85,5 +85,5 @@
       true
     ]
   },
-  "hash": "4f8435e513959f7e4e1d04868dea6c412f94b7fcccf495c19885579951baebee"
+  "hash": "9bebd7bf280a1448f6af05acffea3910b0cf64b2234bbd9003ae9759c6c8e414"
 }

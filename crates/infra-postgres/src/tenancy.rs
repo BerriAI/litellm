@@ -7,14 +7,19 @@ use std::str::FromStr;
 
 use litellm_domain::authz::{Role, RoleGrant, RoleScope, Target};
 use litellm_domain::ids::{
-    GrantId, MembershipId, ModelGroupId, OrgId, ProjectId, ServiceAccountId, TagId, TeamId, UserId,
+    CredentialId, GrantId, MembershipId, ModelGroupId, OrgId, ProjectId, ServiceAccountId, TagId,
+    TeamId, UserId,
 };
 use litellm_domain::limits::{LimitPolicy, LimitScope, ScopeKind};
 use litellm_domain::resource::ResourceRef;
+use litellm_domain::state::api_key::{
+    ApiKeyState, ApiKeyStatus, BlockReason, KeyCascade, transition,
+};
 use litellm_ports::config::{ConfigScope, Grantee};
 use litellm_ports::tenancy::{
-    AuditEntry, GrantInfo, LimitTarget, NewGrant, NewMembership, NewOrg, NewProject,
-    NewServiceAccount, NewTag, NewTeam, NewUser, TenancyError, TenancyRepo,
+    AuditEntry, CascadeEffects, CascadeMode, ConflictKind, GrantInfo, LimitTarget, NewGrant,
+    NewMembership, NewOrg, NewProject, NewServiceAccount, NewTag, NewTeam, NewUser, TenancyError,
+    TenancyRepo,
 };
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -177,7 +182,8 @@ impl TenancyRepo for PgTenancyRepo {
         let mut tx = self.pool.begin().await.map_err(persistence)?;
         let inserted = sqlx::query!(
             "INSERT INTO teams (id, org_id, name)
-             SELECT $1, id, $3 FROM organizations WHERE id = $2 AND deleted_at IS NULL",
+             SELECT $1, id, $3 FROM organizations WHERE id = $2 AND deleted_at IS NULL
+                FOR KEY SHARE",
             to_uuid(id.ulid()),
             to_uuid(t.org.ulid()),
             t.name
@@ -210,6 +216,7 @@ impl TenancyRepo for PgTenancyRepo {
         let org = sqlx::query_scalar!(
             "INSERT INTO projects (id, org_id, team_id, name)
              SELECT $1, org_id, id, $3 FROM teams WHERE id = $2 AND deleted_at IS NULL
+                FOR KEY SHARE
              RETURNING org_id",
             to_uuid(id.ulid()),
             to_uuid(p.team.ulid()),
@@ -266,27 +273,47 @@ impl TenancyRepo for PgTenancyRepo {
         id: MembershipId,
     ) -> Result<(), TenancyError> {
         let mut tx = self.pool.begin().await.map_err(persistence)?;
-        let team = m.team.map(|t| to_uuid(t.ulid()));
-        // A system team takes no members (D30).
-        let inserted = sqlx::query!(
+        let org = to_uuid(m.org.ulid());
+        // The parent (team, else organization) must be live (C2); a system team takes no
+        // members (D30).
+        let system = match m.team {
+            Some(t) => sqlx::query_scalar!(
+                "SELECT is_system FROM teams WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL
+                    FOR KEY SHARE",
+                to_uuid(t.ulid()),
+                org
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(persistence)?,
+            None => sqlx::query_scalar!(
+                r#"SELECT false AS "system!" FROM organizations WHERE id = $1 AND deleted_at IS NULL
+                    FOR KEY SHARE"#,
+                org
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(persistence)?,
+        }
+        .ok_or(TenancyError::NotFound)?;
+        if system {
+            return Err(TenancyError::Validation(
+                "a system team has no members".to_owned(),
+            ));
+        }
+        sqlx::query!(
             "INSERT INTO memberships (id, user_id, org_id, team_id, project_id, role)
-             SELECT $1, $2, $3, $4, $5, $6
-              WHERE NOT EXISTS (SELECT 1 FROM teams WHERE id = $4 AND is_system)",
+             VALUES ($1, $2, $3, $4, $5, $6)",
             to_uuid(id.ulid()),
             to_uuid(m.user.ulid()),
-            to_uuid(m.org.ulid()),
-            team,
+            org,
+            m.team.map(|t| to_uuid(t.ulid())),
             m.project.map(|p| to_uuid(p.ulid())),
             m.role.name()
         )
         .execute(&mut *tx)
         .await
         .map_err(write_error)?;
-        if inserted.rows_affected() == 0 {
-            return Err(TenancyError::Validation(
-                "a system team has no members".to_owned(),
-            ));
-        }
         bump_org(&mut tx, m.org).await?;
         let what = Audited {
             action: "membership.add",
@@ -310,6 +337,7 @@ impl TenancyRepo for PgTenancyRepo {
         let org = sqlx::query_scalar!(
             "INSERT INTO service_accounts (id, org_id, team_id, name, role, created_by_user_id)
              SELECT $1, org_id, id, $3, $4, $5 FROM teams WHERE id = $2 AND deleted_at IS NULL
+                FOR KEY SHARE
              RETURNING org_id",
             to_uuid(id.ulid()),
             to_uuid(s.team.ulid()),
@@ -344,7 +372,8 @@ impl TenancyRepo for PgTenancyRepo {
         let mut tx = self.pool.begin().await.map_err(persistence)?;
         let inserted = sqlx::query!(
             "INSERT INTO tags (id, org_id, name, limit_policy)
-             SELECT $1, id, $3, $4 FROM organizations WHERE id = $2 AND deleted_at IS NULL",
+             SELECT $1, id, $3, $4 FROM organizations WHERE id = $2 AND deleted_at IS NULL
+                FOR KEY SHARE",
             to_uuid(id.ulid()),
             to_uuid(t.org.ulid()),
             t.name,
@@ -377,6 +406,7 @@ impl TenancyRepo for PgTenancyRepo {
     ) -> Result<(), TenancyError> {
         let (org, team, project) = grantee_columns(g.grantee);
         let mut tx = self.pool.begin().await.map_err(persistence)?;
+        lock_live_grant_parents(&mut tx, g).await?;
         let grantee_org = sqlx::query_scalar!(
             r#"INSERT INTO grants (id, model_group_id, org_id, team_id, project_id, created_by_user_id)
                VALUES ($1, $2, $3, $4, $5, $6)
@@ -576,6 +606,657 @@ impl TenancyRepo for PgTenancyRepo {
             group_owner: r.owner_org.map(org_id),
             grantee,
         })
+    }
+
+    async fn delete_team(
+        &self,
+        audit: &AuditEntry,
+        team: TeamId,
+        mode: CascadeMode,
+    ) -> Result<CascadeEffects, TenancyError> {
+        let id = to_uuid(team.ulid());
+        let mut tx = self.pool.begin().await.map_err(persistence)?;
+        let locked = sqlx::query!(
+            "SELECT org_id, is_system FROM teams WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+            id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(TenancyError::NotFound)?;
+        if locked.is_system {
+            return Err(TenancyError::Validation(
+                "a system team is deleted with its organization".to_owned(),
+            ));
+        }
+        let org = org_id(locked.org_id);
+        let pending = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM billing_operations
+                WHERE team_id = $1 AND state IN ('reserved','dispatched','async_pending','uncertain')"#,
+            id
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(persistence)?;
+        blocked_by(ConflictKind::PendingOperations, pending)?;
+        let keys = team_keys(&mut tx, id).await?;
+        if mode == CascadeMode::Reject {
+            blocked_by(ConflictKind::ActiveKeys, keys.len())?;
+        }
+        let mut effects = CascadeEffects::default();
+        apply_key_cascade(&mut tx, &keys, KeyCascade::Revoke, &mut effects).await?;
+        retire_team(&mut tx, id, &mut effects).await?;
+        bump_org(&mut tx, org).await?;
+        effects.bumped_orgs.insert(org);
+        let what = Audited {
+            action: "team.delete",
+            target_kind: "team",
+            target_id: team.to_string(),
+            org: Some(org),
+            team: Some(team),
+        };
+        record(&mut tx, audit, what).await?;
+        commit(tx).await?;
+        Ok(effects)
+    }
+
+    async fn delete_org(
+        &self,
+        audit: &AuditEntry,
+        org: OrgId,
+    ) -> Result<CascadeEffects, TenancyError> {
+        let id = to_uuid(org.ulid());
+        let mut tx = self.pool.begin().await.map_err(persistence)?;
+        sqlx::query_scalar!(
+            "SELECT id FROM organizations WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+            id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(TenancyError::NotFound)?;
+        let pending = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM billing_operations
+                WHERE org_id = $1 AND state IN ('reserved','dispatched','async_pending','uncertain')"#,
+            id
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(persistence)?;
+        blocked_by(ConflictKind::PendingOperations, pending)?;
+        let teams = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM teams
+                WHERE org_id = $1 AND deleted_at IS NULL AND NOT is_system"#,
+            id
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(persistence)?;
+        blocked_by(ConflictKind::Teams, teams)?;
+        let mut effects = CascadeEffects::default();
+        let system_teams = sqlx::query_scalar!(
+            "SELECT id FROM teams WHERE org_id = $1 AND deleted_at IS NULL AND is_system
+              ORDER BY id FOR UPDATE",
+            id
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(persistence)?;
+        for team in system_teams {
+            let keys = team_keys(&mut tx, team).await?;
+            apply_key_cascade(&mut tx, &keys, KeyCascade::Revoke, &mut effects).await?;
+            retire_team(&mut tx, team, &mut effects).await?;
+        }
+        retire_org_resources(&mut tx, id).await?;
+        bump_org(&mut tx, org).await?;
+        effects.bumped_orgs.insert(org);
+        let what = Audited {
+            action: "organization.delete",
+            target_kind: "organization",
+            target_id: org.to_string(),
+            org: Some(org),
+            team: None,
+        };
+        record(&mut tx, audit, what).await?;
+        commit(tx).await?;
+        Ok(effects)
+    }
+
+    async fn remove_member(
+        &self,
+        audit: &AuditEntry,
+        membership: MembershipId,
+    ) -> Result<CascadeEffects, TenancyError> {
+        let mut tx = self.pool.begin().await.map_err(persistence)?;
+        let removed = sqlx::query!(
+            "DELETE FROM memberships WHERE id = $1 RETURNING user_id, org_id, team_id, project_id",
+            to_uuid(membership.ulid())
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(TenancyError::NotFound)?;
+        let org = org_id(removed.org_id);
+        let mut effects = CascadeEffects::default();
+        if let Some(team) = removed.team_id {
+            let keys = sqlx::query!(
+                "SELECT id, org_id, state, block_reasons FROM api_keys
+                  WHERE owner_user_id = $1 AND team_id = $2
+                    AND ($3::uuid IS NULL OR project_id = $3)
+                    AND state NOT IN ('expired','revoked') AND deleted_at IS NULL
+                  ORDER BY id FOR UPDATE",
+                removed.user_id,
+                team,
+                removed.project_id
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(persistence)?
+            .into_iter()
+            .map(|k| locked_key(k.id, k.org_id, &k.state, &k.block_reasons))
+            .collect::<Result<Vec<_>, _>>()?;
+            apply_key_cascade(&mut tx, &keys, KeyCascade::Revoke, &mut effects).await?;
+        }
+        bump_org(&mut tx, org).await?;
+        effects.bumped_orgs.insert(org);
+        let what = Audited {
+            action: "membership.remove",
+            target_kind: "membership",
+            target_id: membership.to_string(),
+            org: Some(org),
+            team: removed.team_id.map(team_id),
+        };
+        record(&mut tx, audit, what).await?;
+        commit(tx).await?;
+        Ok(effects)
+    }
+
+    async fn disable_user(
+        &self,
+        audit: &AuditEntry,
+        user: UserId,
+    ) -> Result<CascadeEffects, TenancyError> {
+        let id = to_uuid(user.ulid());
+        let mut tx = self.pool.begin().await.map_err(persistence)?;
+        sqlx::query_scalar!(
+            "SELECT id FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+            id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(TenancyError::NotFound)?;
+        sqlx::query!(
+            "UPDATE users SET status = 'disabled', session_epoch = session_epoch + 1,
+                              version = version + 1, updated_at = now()
+              WHERE id = $1",
+            id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(persistence)?;
+        let keys = sqlx::query!(
+            "SELECT id, org_id, state, block_reasons FROM api_keys
+              WHERE owner_user_id = $1 AND state NOT IN ('expired','revoked') AND deleted_at IS NULL
+              ORDER BY id FOR UPDATE",
+            id
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .into_iter()
+        .map(|k| locked_key(k.id, k.org_id, &k.state, &k.block_reasons))
+        .collect::<Result<Vec<_>, _>>()?;
+        let mut effects = CascadeEffects::default();
+        let mut orgs =
+            apply_key_cascade(&mut tx, &keys, KeyCascade::OwnerDisabled, &mut effects).await?;
+        let member_orgs = sqlx::query_scalar!(
+            "SELECT DISTINCT m.org_id FROM memberships m
+               JOIN organizations o ON o.id = m.org_id AND o.deleted_at IS NULL
+              WHERE m.user_id = $1",
+            id
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(persistence)?;
+        orgs.extend(member_orgs.into_iter().map(org_id));
+        for org in &orgs {
+            bump_org(&mut tx, *org).await?;
+        }
+        effects.bumped_orgs = orgs;
+        let what = Audited {
+            action: "user.disable",
+            target_kind: "user",
+            target_id: user.to_string(),
+            org: None,
+            team: None,
+        };
+        record(&mut tx, audit, what).await?;
+        commit(tx).await?;
+        Ok(effects)
+    }
+
+    async fn delete_model_group(
+        &self,
+        audit: &AuditEntry,
+        group: ModelGroupId,
+    ) -> Result<CascadeEffects, TenancyError> {
+        let id = to_uuid(group.ulid());
+        let mut tx = self.pool.begin().await.map_err(persistence)?;
+        let owner = sqlx::query_scalar!(
+            "SELECT owner_org FROM model_groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+            id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(TenancyError::NotFound)?
+        .map(org_id);
+        if owner.is_none() {
+            let grants = sqlx::query_scalar!(
+                r#"SELECT count(*) AS "n!" FROM grants WHERE model_group_id = $1"#,
+                id
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(persistence)?;
+            blocked_by(ConflictKind::Grants, grants)?;
+        } else {
+            sqlx::query!("DELETE FROM grants WHERE model_group_id = $1", id)
+                .execute(&mut *tx)
+                .await
+                .map_err(persistence)?;
+        }
+        let deployment_owners = sqlx::query_scalar!(
+            "UPDATE deployments SET deleted_at = now(), updated_at = now()
+              WHERE model_group_id = $1 AND deleted_at IS NULL
+             RETURNING owner_org",
+            id
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(persistence)?;
+        sqlx::query!(
+            "UPDATE model_groups SET deleted_at = now(), updated_at = now() WHERE id = $1",
+            id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(persistence)?;
+        let orgs: BTreeSet<OrgId> = owner
+            .into_iter()
+            .chain(deployment_owners.into_iter().flatten().map(org_id))
+            .collect();
+        let mut effects = CascadeEffects::default();
+        bump_owner(&mut tx, owner, &orgs).await?;
+        effects.bumped_orgs = orgs;
+        let what = Audited {
+            action: "model_group.delete",
+            target_kind: "model_group",
+            target_id: group.to_string(),
+            org: owner,
+            team: None,
+        };
+        record(&mut tx, audit, what).await?;
+        commit(tx).await?;
+        Ok(effects)
+    }
+
+    async fn delete_credential(
+        &self,
+        audit: &AuditEntry,
+        credential: CredentialId,
+    ) -> Result<CascadeEffects, TenancyError> {
+        let id = to_uuid(credential.ulid());
+        let mut tx = self.pool.begin().await.map_err(persistence)?;
+        let owner = sqlx::query_scalar!(
+            "SELECT owner_org FROM credentials WHERE id = $1 FOR UPDATE",
+            id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(TenancyError::NotFound)?
+        .map(org_id);
+        let users = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM deployments WHERE credential_id = $1"#,
+            id
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(persistence)?;
+        blocked_by(ConflictKind::Deployments, users)?;
+        sqlx::query!("DELETE FROM credentials WHERE id = $1", id)
+            .execute(&mut *tx)
+            .await
+            .map_err(persistence)?;
+        let orgs: BTreeSet<OrgId> = owner.into_iter().collect();
+        let mut effects = CascadeEffects::default();
+        bump_owner(&mut tx, owner, &orgs).await?;
+        effects.bumped_orgs = orgs;
+        let what = Audited {
+            action: "credential.delete",
+            target_kind: "credential",
+            target_id: credential.to_string(),
+            org: owner,
+            team: None,
+        };
+        record(&mut tx, audit, what).await?;
+        commit(tx).await?;
+        Ok(effects)
+    }
+
+    async fn user_orgs(&self, user: UserId) -> Result<BTreeSet<OrgId>, TenancyError> {
+        let id = to_uuid(user.ulid());
+        let mut conn = self.pool.acquire().await.map_err(persistence)?;
+        sqlx::query_scalar!(
+            "SELECT id FROM users WHERE id = $1 AND deleted_at IS NULL",
+            id
+        )
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(persistence)?
+        .ok_or(TenancyError::NotFound)?;
+        let orgs = sqlx::query_scalar!(
+            "SELECT o.id FROM organizations o
+               JOIN (SELECT org_id FROM memberships WHERE user_id = $1
+                     UNION
+                     SELECT org_id FROM api_keys
+                      WHERE owner_user_id = $1 AND state NOT IN ('expired','revoked')
+                        AND deleted_at IS NULL) x ON x.org_id = o.id
+              WHERE o.deleted_at IS NULL",
+            id
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(persistence)?;
+        Ok(orgs.into_iter().map(org_id).collect())
+    }
+
+    async fn credential_owner(&self, id: CredentialId) -> Result<Option<OrgId>, TenancyError> {
+        sqlx::query_scalar!(
+            "SELECT owner_org FROM credentials WHERE id = $1",
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(persistence)?
+        .map(|owner| owner.map(org_id))
+        .ok_or(TenancyError::NotFound)
+    }
+}
+
+/// `CascadeConflict` when `count` dependents of `kind` block a deletion.
+fn blocked_by<N>(kind: ConflictKind, count: N) -> Result<(), TenancyError>
+where
+    u64: TryFrom<N>,
+    <u64 as TryFrom<N>>::Error: std::fmt::Display,
+{
+    match u64::try_from(count).map_err(persistence)? {
+        0 => Ok(()),
+        count => Err(TenancyError::CascadeConflict { kind, count }),
+    }
+}
+
+/// Bumps the revision of a deleted resource's owner scope (`None` = global) and of every
+/// organization in `orgs`.
+async fn bump_owner(
+    conn: &mut PgConnection,
+    owner: Option<OrgId>,
+    orgs: &BTreeSet<OrgId>,
+) -> Result<(), TenancyError> {
+    if owner.is_none() {
+        bump(conn, &ConfigScope::Global)
+            .await
+            .map_err(persistence)?;
+    }
+    for org in orgs {
+        bump_org(conn, *org).await?;
+    }
+    Ok(())
+}
+
+/// A live key a cascade holds `FOR UPDATE`.
+struct LockedKey {
+    id: Uuid,
+    org: Uuid,
+    state: ApiKeyState,
+}
+
+fn locked_key(
+    id: Uuid,
+    org: Uuid,
+    state: &str,
+    reasons: &[String],
+) -> Result<LockedKey, TenancyError> {
+    let status = ApiKeyStatus::from_str(state).map_err(persistence)?;
+    let reasons = reasons
+        .iter()
+        .map(|r| BlockReason::from_str(r))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(persistence)?;
+    let state = ApiKeyState::from_parts(status, reasons).map_err(persistence)?;
+    Ok(LockedKey { id, org, state })
+}
+
+/// The live keys of a team, locked in id order.
+async fn team_keys(conn: &mut PgConnection, team: Uuid) -> Result<Vec<LockedKey>, TenancyError> {
+    sqlx::query!(
+        "SELECT id, org_id, state, block_reasons FROM api_keys
+          WHERE team_id = $1 AND state NOT IN ('expired','revoked') AND deleted_at IS NULL
+          ORDER BY id FOR UPDATE",
+        team
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(persistence)?
+    .into_iter()
+    .map(|k| locked_key(k.id, k.org_id, &k.state, &k.block_reasons))
+    .collect()
+}
+
+/// Moves every key by the domain transition of `cascade`, counts the outcomes into `effects`
+/// and writes the changed keys in one statement; returns the organizations of the changed keys.
+/// A cascade ends a key in `revoked` or `blocked`.
+async fn apply_key_cascade(
+    conn: &mut PgConnection,
+    keys: &[LockedKey],
+    cascade: KeyCascade,
+    effects: &mut CascadeEffects,
+) -> Result<BTreeSet<OrgId>, TenancyError> {
+    let mut ids = Vec::new();
+    let mut states = Vec::new();
+    let mut reasons = Vec::new();
+    let mut orgs = BTreeSet::new();
+    for key in keys {
+        let to = transition(&key.state, &cascade.event(&key.state)).map_err(persistence)?;
+        if to == key.state {
+            continue;
+        }
+        match (&key.state, &to) {
+            (ApiKeyState::PendingClaim, _) => effects.revoked_pending += 1,
+            (_, ApiKeyState::Blocked(_)) => effects.blocked_keys += 1,
+            _ => effects.revoked_keys += 1,
+        }
+        let (status, block) = to.to_parts();
+        ids.push(key.id);
+        states.push(status.name().to_owned());
+        reasons.push(
+            block
+                .iter()
+                .map(BlockReason::name)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        orgs.insert(org_id(key.org));
+    }
+    if !ids.is_empty() {
+        sqlx::query!(
+            "UPDATE api_keys k
+                SET state = u.state, block_reasons = string_to_array(u.reasons, ','),
+                    version = k.version + 1, updated_at = now()
+               FROM unnest($1::uuid[], $2::text[], $3::text[]) AS u(id, state, reasons)
+              WHERE k.id = u.id",
+            &ids,
+            &states,
+            &reasons
+        )
+        .execute(conn)
+        .await
+        .map_err(persistence)?;
+    }
+    Ok(orgs)
+}
+
+/// The rest of a team's deletion once its keys are handled (the caller holds the team row):
+/// its ServiceAccounts are disabled, the grants to it or its projects and its memberships
+/// deleted (F3), its projects and then the team soft-deleted.
+async fn retire_team(
+    conn: &mut PgConnection,
+    team: Uuid,
+    effects: &mut CascadeEffects,
+) -> Result<(), TenancyError> {
+    effects.disabled_service_accounts += sqlx::query!(
+        "UPDATE service_accounts SET status = 'disabled', version = version + 1, updated_at = now()
+          WHERE team_id = $1 AND status = 'active' AND deleted_at IS NULL",
+        team
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(persistence)?
+    .rows_affected();
+    sqlx::query!(
+        "DELETE FROM grants
+          WHERE team_id = $1 OR project_id IN (SELECT id FROM projects WHERE team_id = $1)",
+        team
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    sqlx::query!("DELETE FROM memberships WHERE team_id = $1", team)
+        .execute(&mut *conn)
+        .await
+        .map_err(persistence)?;
+    sqlx::query!(
+        "UPDATE projects SET deleted_at = now(), updated_at = now()
+          WHERE team_id = $1 AND deleted_at IS NULL",
+        team
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    sqlx::query!(
+        "UPDATE teams SET deleted_at = now(), updated_at = now() WHERE id = $1",
+        team
+    )
+    .execute(conn)
+    .await
+    .map_err(persistence)?;
+    Ok(())
+}
+
+/// The rest of an organization's deletion once its teams are gone (the caller holds the
+/// organization row): its private model groups (locked first) and every deployment it owns or
+/// that sits in them are soft-deleted, every grant to it, its teams or projects or of its groups
+/// and its memberships are deleted, and the organization is soft-deleted. Credentials, ledger
+/// and audit rows stay.
+async fn retire_org_resources(conn: &mut PgConnection, org: Uuid) -> Result<(), TenancyError> {
+    sqlx::query_scalar!(
+        "SELECT id FROM model_groups WHERE owner_org = $1 AND deleted_at IS NULL
+          ORDER BY id FOR UPDATE",
+        org
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    sqlx::query!(
+        "DELETE FROM grants
+          WHERE org_id = $1
+             OR team_id IN (SELECT id FROM teams WHERE org_id = $1)
+             OR project_id IN (SELECT id FROM projects WHERE org_id = $1)
+             OR model_group_id IN (SELECT id FROM model_groups WHERE owner_org = $1)",
+        org
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    sqlx::query!(
+        "UPDATE deployments SET deleted_at = now(), updated_at = now()
+          WHERE deleted_at IS NULL
+            AND (owner_org = $1
+                 OR model_group_id IN (SELECT id FROM model_groups WHERE owner_org = $1))",
+        org
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    sqlx::query!(
+        "UPDATE model_groups SET deleted_at = now(), updated_at = now()
+          WHERE owner_org = $1 AND deleted_at IS NULL",
+        org
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    sqlx::query!("DELETE FROM memberships WHERE org_id = $1", org)
+        .execute(&mut *conn)
+        .await
+        .map_err(persistence)?;
+    sqlx::query!(
+        "UPDATE organizations SET deleted_at = now(), updated_at = now() WHERE id = $1",
+        org
+    )
+    .execute(conn)
+    .await
+    .map_err(persistence)?;
+    Ok(())
+}
+
+/// Grant parents must be live (C2): `FOR KEY SHARE` on the model group and on the grantee's
+/// row (a project's team, whose lock a team cascade holds) waits for a cascade deleting either
+/// and then re-checks it.
+async fn lock_live_grant_parents(
+    conn: &mut PgConnection,
+    g: &NewGrant,
+) -> Result<(), TenancyError> {
+    let group = sqlx::query_scalar!(
+        "SELECT id FROM model_groups WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE",
+        to_uuid(g.model_group.ulid())
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    let grantee =
+        match g.grantee {
+            Grantee::Org(o) => sqlx::query_scalar!(
+                "SELECT id FROM organizations WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE",
+                to_uuid(o.ulid())
+            )
+            .fetch_optional(&mut *conn)
+            .await,
+            Grantee::Team(t) => {
+                sqlx::query_scalar!(
+                    "SELECT id FROM teams WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE",
+                    to_uuid(t.ulid())
+                )
+                .fetch_optional(&mut *conn)
+                .await
+            }
+            Grantee::Project(p) => {
+                sqlx::query_scalar!(
+                    "SELECT p.id FROM projects p JOIN teams t ON t.id = p.team_id
+              WHERE p.id = $1 AND p.deleted_at IS NULL AND t.deleted_at IS NULL
+                FOR KEY SHARE OF t",
+                    to_uuid(p.ulid())
+                )
+                .fetch_optional(&mut *conn)
+                .await
+            }
+        }
+        .map_err(persistence)?;
+    match (group, grantee) {
+        (Some(_), Some(_)) => Ok(()),
+        _ => Err(TenancyError::NotFound),
     }
 }
 

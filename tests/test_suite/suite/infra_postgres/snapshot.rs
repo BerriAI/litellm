@@ -682,6 +682,53 @@ async fn soft_deleted_groups_and_deployments_are_excluded() {
     .await;
 }
 
+/// Task 13 review M1: a deployment whose model group alone is soft-deleted is not loaded, for
+/// both global and private groups.
+#[tokio::test]
+async fn deployments_of_a_soft_deleted_group_are_excluded() {
+    bounded(async {
+        let h = harness("snapshot_deleted_group_only").await;
+        let org = insert_org(&h.pool, "a").await;
+        let private = insert_group(&h.pool, Some(org), "private").await;
+        let private_dep = insert_deployment(&h.pool, private, Some(org), None).await;
+        let global = insert_group(&h.pool, None, "global").await;
+        let global_dep = insert_deployment(&h.pool, global, None, None).await;
+        let kept = insert_group(&h.pool, Some(org), "kept").await;
+        let kept_dep = insert_deployment(&h.pool, kept, Some(org), None).await;
+        let before = h.source.load_full().await.unwrap();
+        assert_eq!(before.global.deployments.len(), 1);
+        assert_eq!(before.orgs[&org].deployments.len(), 2);
+
+        sqlx::query!(
+            "UPDATE model_groups SET deleted_at = now() WHERE id = ANY($1)",
+            &[to_uuid(private.ulid()), to_uuid(global.ulid())]
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+        let full = h.source.load_full().await.unwrap();
+        assert!(
+            full.global.deployments.is_empty(),
+            "{global_dep:?} is loaded"
+        );
+        let deps: Vec<DeploymentId> = full.orgs[&org].deployments.iter().map(|d| d.id).collect();
+        assert_eq!(deps, vec![kept_dep], "{private_dep:?} is loaded");
+        let part = h
+            .source
+            .load_scopes(&BTreeSet::from([
+                ConfigScope::Global,
+                ConfigScope::Org(org),
+            ]))
+            .await
+            .unwrap();
+        assert!(part.global.as_ref().unwrap().deployments.is_empty());
+        assert_eq!(part.orgs[&org].as_ref().unwrap().deployments.len(), 1);
+        h.close().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn tag_names_with_the_account_joiner_fail_decode_with_location() {
     bounded(async {

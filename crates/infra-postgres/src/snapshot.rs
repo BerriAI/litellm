@@ -492,16 +492,21 @@ async fn fetch_groups(
         .collect()
 }
 
+/// Live deployments of live model groups: a deployment whose group alone is soft-deleted is not
+/// effective either (Task 13 review M1).
 async fn fetch_deployments(
     conn: &mut PgConnection,
     want_global: bool,
     org_ids: &[Uuid],
 ) -> Result<Vec<DeploymentRow>, SnapshotError> {
     let rows = sqlx::query!(
-        "SELECT id, model_group_id, owner_org, provider, endpoint, credential_id, admin_state, \
-         version, rpm, tpm, ptu_count, cost_per_ptu_per_hour FROM deployments \
-         WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2)) \
-         ORDER BY id",
+        "SELECT d.id, d.model_group_id, d.owner_org, d.provider, d.endpoint, d.credential_id, \
+         d.admin_state, d.version, d.rpm, d.tpm, d.ptu_count, d.cost_per_ptu_per_hour \
+         FROM deployments d \
+         JOIN model_groups mg ON mg.id = d.model_group_id AND mg.deleted_at IS NULL \
+         WHERE d.deleted_at IS NULL \
+           AND ((d.owner_org IS NULL AND $1::boolean) OR d.owner_org = ANY($2)) \
+         ORDER BY d.id",
         want_global,
         org_ids
     )

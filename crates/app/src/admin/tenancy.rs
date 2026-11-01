@@ -23,7 +23,7 @@ use litellm_ports::tenancy::{
 /// Organization, team, project, user, membership, ServiceAccount, tag, grant and limit
 /// writes.
 pub struct Tenancy<R: TenancyRepo, G: IdGen> {
-    repo: R,
+    pub(super) repo: R,
     ids: G,
 }
 
@@ -231,7 +231,7 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
     }
 
     /// The DB-loaded target of `r`, after `actor` is allowed to write `resource` there.
-    async fn authorized_target(
+    pub(super) async fn authorized_target(
         &self,
         actor: &Actor,
         resource: AdminResource,
@@ -248,7 +248,7 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
 
     /// The actor must outrank every role `user` holds that reaches `at` (an OrgAdmin cannot
     /// touch a platform admin).
-    async fn check_member(
+    pub(super) async fn check_member(
         &self,
         actor: &Actor,
         resource: AdminResource,
@@ -268,7 +268,7 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
         }
     }
 
-    fn audit(&self, actor: &Actor) -> AuditEntry {
+    pub(super) fn audit(&self, actor: &Actor) -> AuditEntry {
         AuditEntry {
             id: EventId::new(self.ids.ulid()),
             actor_kind: match actor.subject.caller {
@@ -280,7 +280,11 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
     }
 }
 
-fn permit(actor: &Actor, resource: AdminResource, target: &Target) -> Result<(), TenancyError> {
+pub(super) fn permit(
+    actor: &Actor,
+    resource: AdminResource,
+    target: &Target,
+) -> Result<(), TenancyError> {
     match authorize(&actor.subject, &Action::Write(resource), target) {
         Decision::Allow => Ok(()),
         Decision::Deny(_) => Err(TenancyError::Forbidden),
@@ -289,7 +293,11 @@ fn permit(actor: &Actor, resource: AdminResource, target: &Target) -> Result<(),
 
 /// A missing row is `NotFound` only for an actor allowed to write `resource` everywhere; to
 /// anyone else it is `Forbidden`, so lookups never reveal whether another tenant's id exists.
-fn hide_missing(actor: &Actor, resource: AdminResource, e: TenancyError) -> TenancyError {
+pub(super) fn hide_missing(
+    actor: &Actor,
+    resource: AdminResource,
+    e: TenancyError,
+) -> TenancyError {
     match e {
         TenancyError::NotFound if permit(actor, resource, &Target::default()).is_err() => {
             TenancyError::Forbidden

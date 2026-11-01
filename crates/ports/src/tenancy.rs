@@ -5,12 +5,13 @@
 //! `admin_audit` outbox event. Authorization happens in the application layer against a
 //! [`Target`] built from database rows by [`TenancyRepo::load_target`] (roadmap P10 carry (1)).
 
+use std::collections::BTreeSet;
 use std::future::Future;
 
 use litellm_domain::authz::{Role, RoleGrant, Subject, Target};
 use litellm_domain::ids::{
-    ApiKeyId, EndUserId, EventId, GrantId, MembershipId, ModelGroupId, OrgId, ProjectId,
-    ServiceAccountId, TagId, TeamId, UserId,
+    ApiKeyId, CredentialId, EndUserId, EventId, GrantId, MembershipId, ModelGroupId, OrgId,
+    ProjectId, ServiceAccountId, TagId, TeamId, UserId,
 };
 use litellm_domain::limits::LimitPolicy;
 
@@ -133,6 +134,58 @@ pub struct GrantInfo {
     pub grantee: Grantee,
 }
 
+/// How deleting a team treats its live keys (§6.1): `Reject` refuses while any key is live,
+/// `Revoke` revokes them in the same transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CascadeMode {
+    Reject,
+    Revoke,
+}
+
+/// The dependents that block a deletion (§6.1, D26).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictKind {
+    /// Live keys (every state but `expired` and `revoked`) of the team.
+    ActiveKeys,
+    /// `reserved`, `dispatched`, `async_pending` or `uncertain` billing operations.
+    PendingOperations,
+    /// Live teams other than the organization's system team.
+    Teams,
+    /// Grants of a global model group.
+    Grants,
+    /// Deployments that use the credential.
+    Deployments,
+}
+
+/// A follow-up of a cascade that a later phase performs (D26): P2 lists it, it does not run it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredEffect {
+    /// Stored Responses of the deleted scope become inaccessible and are cleaned up (P4).
+    ResponsesInaccessible,
+    /// The L2 cache namespace of the deleted scope is retired (P3).
+    L2NamespaceRetired,
+    /// Team DEKs and private credentials are crypto-shredded once obligations settle (P4).
+    DekCryptoShred,
+    /// The user's authorization-server grants (CLI, MCP clients) are revoked (P6).
+    OauthGrantsRevoked,
+}
+
+/// What one cascade did, in its transaction.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CascadeEffects {
+    /// Keys moved to `revoked` from `active`, `rotating` or `blocked`.
+    pub revoked_keys: u64,
+    /// Keys that are `blocked` afterwards.
+    pub blocked_keys: u64,
+    /// `pending_claim` records revoked.
+    pub revoked_pending: u64,
+    pub disabled_service_accounts: u64,
+    /// Organizations whose configuration revision was bumped.
+    pub bumped_orgs: BTreeSet<OrgId>,
+    /// Follow-ups of later phases; filled by the use case, empty from the repository.
+    pub deferred: Vec<DeferredEffect>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TenancyError {
     #[error("not permitted")]
@@ -145,6 +198,10 @@ pub enum TenancyError {
     /// A uniqueness or version conflict; carries the constraint or a description.
     #[error("conflict: {0}")]
     Conflict(String),
+    /// A deletion blocked by `count` dependents of `kind` (§6.1; the api layer maps it to
+    /// `DomainError::CascadeConflict`, 409).
+    #[error("cascade conflict: {count} blocking {kind:?}")]
+    CascadeConflict { kind: ConflictKind, count: u64 },
     #[error("invalid input: {0}")]
     Validation(String),
     #[error("persistence failed: {0}")]
@@ -261,4 +318,80 @@ pub trait TenancyRepo: Send + Sync {
         &self,
         id: GrantId,
     ) -> impl Future<Output = Result<GrantInfo, TenancyError>> + Send;
+
+    // Lifecycle cascades (§6.1, D26). Each takes `FOR UPDATE` on the deleted or disabled
+    // parent row as its first statement and scans the children only afterwards; child inserts
+    // check that their parent is live with `FOR KEY SHARE`, which waits for that lock and then
+    // re-checks the parent, so no child is ever left attached to a deleted parent (C2). Key
+    // states move by `domain::state::api_key::transition`. The cascade writes, the revision
+    // bumps, the audit row and its outbox event share one transaction.
+
+    /// Refuses (`PendingOperations`) while the team has unfinished billing operations, and in
+    /// `Reject` mode while it has live keys (`ActiveKeys`). Otherwise revokes its keys,
+    /// disables its ServiceAccounts, soft-deletes its projects, deletes its memberships and the
+    /// grants to it or its projects, and soft-deletes it. A system team goes only with its
+    /// organization (`Validation`).
+    fn delete_team(
+        &self,
+        audit: &AuditEntry,
+        team: TeamId,
+        mode: CascadeMode,
+    ) -> impl Future<Output = Result<CascadeEffects, TenancyError>> + Send;
+
+    /// Refuses while the organization has unfinished billing operations (`PendingOperations`)
+    /// or live non-system teams (`Teams`). Otherwise retires its system team as
+    /// [`TenancyRepo::delete_team`] with `Revoke` does, soft-deletes its private model groups
+    /// and deployments, deletes every grant to or of it and its memberships, and soft-deletes
+    /// it. Ledger, audit and credential rows stay.
+    fn delete_org(
+        &self,
+        audit: &AuditEntry,
+        org: OrgId,
+    ) -> impl Future<Output = Result<CascadeEffects, TenancyError>> + Send;
+
+    /// Deletes the membership and revokes the keys its user owns in its team (in its project,
+    /// for a project membership); an organization membership has no team keys.
+    fn remove_member(
+        &self,
+        audit: &AuditEntry,
+        membership: MembershipId,
+    ) -> impl Future<Output = Result<CascadeEffects, TenancyError>> + Send;
+
+    /// Marks the user `disabled` and increments its `session_epoch`; its keys get
+    /// `block(owner_disabled)` (a rotating key is revoked) and its pending claims are revoked.
+    /// Bumps every live organization of its memberships and changed keys.
+    fn disable_user(
+        &self,
+        audit: &AuditEntry,
+        user: UserId,
+    ) -> impl Future<Output = Result<CascadeEffects, TenancyError>> + Send;
+
+    /// A global group with grants is refused (`Grants`); a private group's grants are deleted.
+    /// Its deployments are soft-deleted with it.
+    fn delete_model_group(
+        &self,
+        audit: &AuditEntry,
+        id: ModelGroupId,
+    ) -> impl Future<Output = Result<CascadeEffects, TenancyError>> + Send;
+
+    /// Refused while any deployment row, soft-deleted ones included, uses the credential
+    /// (`Deployments`); otherwise the row is deleted.
+    fn delete_credential(
+        &self,
+        audit: &AuditEntry,
+        id: CredentialId,
+    ) -> impl Future<Output = Result<CascadeEffects, TenancyError>> + Send;
+
+    /// The live organizations where `user` holds a membership or owns a live key (`NotFound`
+    /// if the user is missing or deleted).
+    fn user_orgs(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = Result<BTreeSet<OrgId>, TenancyError>> + Send;
+
+    /// The owner of a credential (`None` = global).
+    fn credential_owner(
+        &self,
+        id: CredentialId,
+    ) -> impl Future<Output = Result<Option<OrgId>, TenancyError>> + Send;
 }

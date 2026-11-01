@@ -46,7 +46,7 @@ const LEASE_TTL: Duration = Duration::from_secs(600);
 
 /// Activates the real embedded price catalog in `db` (P1 `upsert_embedded`) and returns its
 /// `catalog_versions.id`, which every `billing_operations` row references.
-async fn activate_embedded_catalog(db: &TestDb) -> Uuid {
+pub(crate) async fn activate_embedded_catalog(db: &TestDb) -> Uuid {
     let pools = PgPools::connect(&pools_config(db, test_pool_sizes()))
         .await
         .unwrap();
