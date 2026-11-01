@@ -2,6 +2,7 @@
 //! `pg_heavy` serial group: each server holds about eight PostgreSQL connections.
 
 mod config;
+mod p2_wiring;
 mod roles;
 mod seed;
 mod startup;

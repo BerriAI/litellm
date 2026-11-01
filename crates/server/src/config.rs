@@ -6,7 +6,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -14,6 +14,7 @@ use std::time::Duration;
 use http::HeaderValue;
 use ipnet::IpNet;
 use litellm_api_http::inbound::InboundConfig;
+use litellm_app::auth::{AuthConfig, MASTER_KEY_MIN_CHARS};
 use litellm_app::config::ReloadConfig;
 use litellm_app::config::seed::{parse_seed, validate};
 use litellm_domain::cost::catalog::MAX_CATALOG_BYTES;
@@ -165,6 +166,8 @@ pub(crate) struct BootstrapConfig {
     pub(crate) seed: SeedSection,
     #[serde(default)]
     http: HttpSection,
+    #[serde(default)]
+    pub(crate) auth: AuthSection,
 }
 
 impl BootstrapConfig {
@@ -229,6 +232,9 @@ impl BootstrapConfig {
                 kind.check(url).map_err(|reason| invalid(&key, reason))?;
             }
         }
+        if let Some(SecretField::Inline(master_key)) = &self.auth.master_key {
+            check_master_key(master_key)?;
+        }
         Ok(())
     }
 
@@ -260,6 +266,20 @@ pub(crate) const POSTGRES_URL: &str = "postgres.url";
 pub(crate) const POSTGRES_LISTEN_URL: &str = "postgres.listen_url";
 pub(crate) const POSTGRES_READ_REPLICA_URL: &str = "postgres.read_replica_url";
 pub(crate) const REDIS_URL: &str = "redis.url";
+
+pub(crate) const AUTH_MASTER_KEY: &str = "auth.master_key";
+
+/// The master key length rule of `Authenticator::new` (E-T19-1), checked when the file is
+/// loaded (inline) or once the reference is resolved; the error never carries the value.
+pub(crate) fn check_master_key(master_key: &SecretValue) -> Result<(), ConfigError> {
+    if master_key.expose().chars().count() < MASTER_KEY_MIN_CHARS {
+        return Err(invalid(
+            AUTH_MASTER_KEY,
+            format!("must be at least {MASTER_KEY_MIN_CHARS} characters"),
+        ));
+    }
+    Ok(())
+}
 
 /// The key of the cluster seed node at `index`.
 pub(crate) fn redis_node_key(index: usize) -> String {
@@ -822,6 +842,57 @@ impl Keks {
 pub(crate) struct SeedSection {
     /// Relative paths resolve against the working directory.
     pub(crate) path: Option<PathBuf>,
+}
+
+/// `[auth]` (plan Task 23, D29, D35): principal caches, failure throttling, the master key.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct AuthSection {
+    #[serde(deserialize_with = "de_duration")]
+    cache_ttl: Duration,
+    cache_capacity: NonZeroU64,
+    #[serde(deserialize_with = "de_duration")]
+    negative_ttl: Duration,
+    fail_threshold: NonZeroU64,
+    break_glass: bool,
+    /// Inline (checked when the file is loaded) or a secret reference (checked once resolved,
+    /// in the `secrets_kek` step); unset disables bootstrap and break-glass.
+    pub(crate) master_key: Option<SecretField>,
+}
+
+impl Default for AuthSection {
+    fn default() -> Self {
+        let defaults = AuthConfig::default();
+        let non_zero = |n: u64| NonZeroU64::new(n).unwrap_or(NonZeroU64::MIN);
+        AuthSection {
+            cache_ttl: defaults.cache_ttl,
+            cache_capacity: non_zero(defaults.cache_capacity),
+            negative_ttl: defaults.negative_ttl,
+            fail_threshold: non_zero(defaults.fail_threshold),
+            break_glass: defaults.break_glass,
+            master_key: None,
+        }
+    }
+}
+
+impl AuthSection {
+    /// The authenticator's configuration with the resolved master key; `config_deadline` is
+    /// the reloader's (`config_sync.deadline`).
+    pub(crate) fn auth_config(
+        &self,
+        master_key: Option<SecretValue>,
+        config_deadline: Duration,
+    ) -> AuthConfig {
+        AuthConfig {
+            cache_ttl: self.cache_ttl,
+            cache_capacity: self.cache_capacity.get(),
+            negative_ttl: self.negative_ttl,
+            fail_threshold: self.fail_threshold.get(),
+            break_glass: self.break_glass,
+            config_deadline,
+            master_key,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
