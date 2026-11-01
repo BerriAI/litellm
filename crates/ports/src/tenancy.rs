@@ -245,6 +245,12 @@ pub trait TenancyRepo: Send + Sync {
         org: OrgId,
     ) -> impl Future<Output = Result<Vec<RoleGrant>, TenancyError>> + Send;
 
+    /// The user of a membership.
+    fn membership_user(
+        &self,
+        id: MembershipId,
+    ) -> impl Future<Output = Result<UserId, TenancyError>> + Send;
+
     /// The owner of a live model group (`None` = global).
     fn model_group_owner(
         &self,

@@ -46,8 +46,8 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
 
     pub async fn create_team(&self, actor: &Actor, t: NewTeam) -> Result<TeamId, TenancyError> {
         require_name("team name", &t.name)?;
-        let target = self.repo.load_target(LimitTarget::Org(t.org)).await?;
-        permit(actor, AdminResource::Teams, &target)?;
+        self.authorized_target(actor, AdminResource::Teams, LimitTarget::Org(t.org))
+            .await?;
         let id = TeamId::new(self.ids.ulid());
         self.repo.create_team(&self.audit(actor), &t, id).await?;
         Ok(id)
@@ -61,14 +61,16 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
         p: NewProject,
     ) -> Result<ProjectId, TenancyError> {
         require_name("project name", &p.name)?;
-        let target = self.repo.load_target(LimitTarget::Team(p.team)).await?;
-        permit(actor, AdminResource::Teams, &target)?;
+        self.authorized_target(actor, AdminResource::Teams, LimitTarget::Team(p.team))
+            .await?;
         let id = ProjectId::new(self.ids.ulid());
         self.repo.create_project(&self.audit(actor), &p, id).await?;
         Ok(id)
     }
 
-    /// Users are gateway-wide; a platform role must be within the actor's ceiling.
+    /// Users are gateway-wide: creating one is platform-admin-only in P2 (organization-level
+    /// provisioning arrives with SSO/SCIM in P6), and a platform role must be within the
+    /// actor's ceiling.
     pub async fn create_user(&self, actor: &Actor, u: NewUser) -> Result<UserId, TenancyError> {
         if !u.email.contains('@') {
             return Err(TenancyError::Validation(
@@ -107,18 +109,17 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
             (None, Some(t)) => LimitTarget::Team(t),
             (None, None) => LimitTarget::Org(m.org),
         };
-        let target = self.repo.load_target(scope).await?;
+        let target = self
+            .authorized_target(actor, AdminResource::Memberships, scope)
+            .await?;
+        // The stated organization and team must be the ones the rows say (checked after
+        // authorization, so a mismatch reveals nothing about another tenant).
         if target.org != Some(m.org) || target.team != m.team {
-            return Err(TenancyError::Validation(
-                "membership organization, team and project do not belong together".to_owned(),
-            ));
+            return Err(TenancyError::Forbidden);
         }
-        permit(actor, AdminResource::Memberships, &target)?;
         ceiling(actor, m.role, &target)?;
-        let member = self.repo.member_grants(m.user, m.org).await?;
-        if !may_manage_member(&actor.subject.grants, &member, &target) {
-            return Err(TenancyError::RoleAboveActor);
-        }
+        self.check_member(actor, AdminResource::Memberships, m.user, &target)
+            .await?;
         let id = MembershipId::new(self.ids.ulid());
         self.repo.add_membership(&self.audit(actor), &m, id).await?;
         Ok(id)
@@ -133,7 +134,11 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
     ) -> Result<ServiceAccountId, TenancyError> {
         require_name("service account name", &s.name)?;
         let creator = acting_user(actor)?;
-        let team = self.repo.load_target(LimitTarget::Team(s.team)).await?;
+        let team = self
+            .repo
+            .load_target(LimitTarget::Team(s.team))
+            .await
+            .map_err(|e| hide_missing(actor, AdminResource::Keys, e))?;
         let target = Target {
             owner_user: Some(creator),
             ..team
@@ -150,8 +155,8 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
     pub async fn create_tag(&self, actor: &Actor, t: NewTag) -> Result<TagId, TenancyError> {
         validate_tag_name(&t.name).map_err(|e| TenancyError::Validation(e.to_string()))?;
         validate_policy(t.policy.as_ref())?;
-        let target = self.repo.load_target(LimitTarget::Org(t.org)).await?;
-        permit(actor, AdminResource::Tags, &target)?;
+        self.authorized_target(actor, AdminResource::Tags, LimitTarget::Org(t.org))
+            .await?;
         let id = TagId::new(self.ids.ulid());
         self.repo.create_tag(&self.audit(actor), &t, id).await?;
         Ok(id)
@@ -161,24 +166,38 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
     /// organization (that organization's admins); another organization's private group is
     /// never grantable.
     pub async fn grant(&self, actor: &Actor, g: NewGrant) -> Result<GrantId, TenancyError> {
-        let owner = self.repo.model_group_owner(g.model_group).await?;
-        self.permit_grant(actor, owner, g.grantee.into()).await?;
         let creator = acting_user(actor)?;
+        let grantee = self
+            .authorized_target(actor, AdminResource::ModelGroups, g.grantee.into())
+            .await?;
+        let owner = self
+            .repo
+            .model_group_owner(g.model_group)
+            .await
+            .map_err(|e| hide_missing(actor, AdminResource::ModelGroups, e))?;
+        permit_group(actor, owner, &grantee)?;
         let id = GrantId::new(self.ids.ulid());
         self.repo.grant(&self.audit(actor), &g, id, creator).await?;
         Ok(id)
     }
 
     pub async fn revoke_grant(&self, actor: &Actor, id: GrantId) -> Result<(), TenancyError> {
-        let grant = self.repo.load_grant(id).await?;
-        self.permit_grant(actor, grant.group_owner, grant.grantee.into())
+        let grant = self
+            .repo
+            .load_grant(id)
+            .await
+            .map_err(|e| hide_missing(actor, AdminResource::ModelGroups, e))?;
+        let grantee = self
+            .authorized_target(actor, AdminResource::ModelGroups, grant.grantee.into())
             .await?;
+        permit_group(actor, grant.group_owner, &grantee)?;
         self.repo.revoke_grant(&self.audit(actor), id).await
     }
 
     /// Replaces an entity's policy at `expected_version` and returns the new version. An
     /// organization's own policy is platform-managed (`organizations:write`); every other
-    /// entity's needs `limits:write` at its scope.
+    /// entity's needs `limits:write` at its scope. A membership's limits also need the actor to
+    /// outrank its user (`may_manage_member`).
     pub async fn set_limit_policy(
         &self,
         actor: &Actor,
@@ -187,7 +206,6 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
         expected_version: u64,
     ) -> Result<u64, TenancyError> {
         validate_policy(policy.as_ref())?;
-        let at = self.repo.load_target(target).await?;
         let resource = match target {
             LimitTarget::Org(_) => AdminResource::Organizations,
             LimitTarget::Team(_)
@@ -197,7 +215,11 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
             | LimitTarget::Tag(_)
             | LimitTarget::EndUser(_) => AdminResource::Limits,
         };
-        permit(actor, resource, &at)?;
+        let at = self.authorized_target(actor, resource, target).await?;
+        if let LimitTarget::Membership(id) = target {
+            let user = self.repo.membership_user(id).await?;
+            self.check_member(actor, resource, user, &at).await?;
+        }
         self.repo
             .set_limit_policy(
                 &self.audit(actor),
@@ -208,19 +230,41 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
             .await
     }
 
-    async fn permit_grant(
+    /// The DB-loaded target of `r`, after `actor` is allowed to write `resource` there.
+    async fn authorized_target(
         &self,
         actor: &Actor,
-        group_owner: Option<OrgId>,
-        grantee: LimitTarget,
+        resource: AdminResource,
+        r: LimitTarget,
+    ) -> Result<Target, TenancyError> {
+        let target = self
+            .repo
+            .load_target(r)
+            .await
+            .map_err(|e| hide_missing(actor, resource, e))?;
+        permit(actor, resource, &target)?;
+        Ok(target)
+    }
+
+    /// The actor must outrank every role `user` holds that reaches `at` (an OrgAdmin cannot
+    /// touch a platform admin).
+    async fn check_member(
+        &self,
+        actor: &Actor,
+        resource: AdminResource,
+        user: UserId,
+        at: &Target,
     ) -> Result<(), TenancyError> {
-        let grantee = self.repo.load_target(grantee).await?;
-        match group_owner {
-            None => permit(actor, AdminResource::ModelGroups, &Target::default()),
-            Some(owner) if grantee.org == Some(owner) => {
-                permit(actor, AdminResource::ModelGroups, &grantee)
-            }
-            Some(_) => Err(TenancyError::Forbidden),
+        let org = at.org.ok_or(TenancyError::Forbidden)?;
+        let member = self
+            .repo
+            .member_grants(user, org)
+            .await
+            .map_err(|e| hide_missing(actor, resource, e))?;
+        if may_manage_member(&actor.subject.grants, &member, at) {
+            Ok(())
+        } else {
+            Err(TenancyError::RoleAboveActor)
         }
     }
 
@@ -240,6 +284,31 @@ fn permit(actor: &Actor, resource: AdminResource, target: &Target) -> Result<(),
     match authorize(&actor.subject, &Action::Write(resource), target) {
         Decision::Allow => Ok(()),
         Decision::Deny(_) => Err(TenancyError::Forbidden),
+    }
+}
+
+/// A missing row is `NotFound` only for an actor allowed to write `resource` everywhere; to
+/// anyone else it is `Forbidden`, so lookups never reveal whether another tenant's id exists.
+fn hide_missing(actor: &Actor, resource: AdminResource, e: TenancyError) -> TenancyError {
+    match e {
+        TenancyError::NotFound if permit(actor, resource, &Target::default()).is_err() => {
+            TenancyError::Forbidden
+        }
+        other => other,
+    }
+}
+
+/// A global group is granted by the platform; a private group only by and to its own
+/// organization (`grantee` is already authorized); any other owner is never grantable.
+fn permit_group(
+    actor: &Actor,
+    group_owner: Option<OrgId>,
+    grantee: &Target,
+) -> Result<(), TenancyError> {
+    match group_owner {
+        None => permit(actor, AdminResource::ModelGroups, &Target::default()),
+        Some(owner) if grantee.org == Some(owner) => Ok(()),
+        Some(_) => Err(TenancyError::Forbidden),
     }
 }
 
