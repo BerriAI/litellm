@@ -46,3 +46,37 @@ async fn azure_client_secret_token_fetch() {
         .unwrap();
     assert!(!token.expose().is_empty());
 }
+
+#[test]
+fn default_chain_has_no_cli_credential_sources() {
+    // Server chains must not shell out to `az`/`azd` (host identity of a developer machine).
+    let names = AzureAuth::default_chain().unwrap().source_names();
+    assert!(names.contains(&"managed_identity"), "{names:?}");
+    assert!(!names.contains(&"developer_tools"), "{names:?}");
+}
+
+#[tokio::test]
+async fn token_errors_carry_no_urls() {
+    // The token endpoint answers (or fails to connect) with text that quotes the endpoint
+    // url; the error must keep it out. The tenant does not exist, so no token is issued.
+    let auth = AzureAuth::client_secret(
+        "litellm-rust-nonexistent-tenant.onmicrosoft.com",
+        "00000000-0000-0000-0000-000000000000",
+        &SecretValue::new("not-a-real-secret"),
+    )
+    .unwrap();
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(90),
+        auth.token("https://management.azure.com/.default"),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(err, CloudAuthError::Token(_)), "{err:?}");
+    let text = err.to_string();
+    assert!(
+        !text.contains("http://") && !text.contains("https://"),
+        "{text}"
+    );
+    assert!(!text.contains("not-a-real-secret"), "{text}");
+}

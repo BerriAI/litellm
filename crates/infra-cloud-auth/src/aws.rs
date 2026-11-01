@@ -23,6 +23,11 @@ const SESSION_NAME: &str = "litellm-rust";
 const STATIC_KEYS_PROVIDER: &str = "litellm-static-keys";
 
 /// Inputs of `AwsAuth`.
+///
+/// Ambient host identity (no `static_keys`: environment, profile, IMDS, web identity) is for
+/// operator global-scope configuration only. Tenant (Org-scope) credentials cannot reference
+/// host identity (`litellm_domain::credential::validate_scope` enforces it), and callers must
+/// never combine a tenant-supplied `role_arn` with ambient identity.
 #[derive(Clone)]
 pub struct AwsAuthConfig {
     /// Region of the STS and default-chain clients.
@@ -60,11 +65,20 @@ fn credentials_error(message: &str) -> CloudAuthError {
     CloudAuthError::Credentials(message.to_owned())
 }
 
+/// `^[a-z0-9-]{1,32}$`: the region becomes part of the STS host name, so nothing else may
+/// pass.
+fn is_valid_region(region: &str) -> bool {
+    (1..=32).contains(&region.len())
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 impl AwsAuth {
     /// Validates `cfg`; no credentials are fetched until the first signature.
     pub fn new(cfg: AwsAuthConfig) -> Result<Self, CloudAuthError> {
-        if cfg.region.trim().is_empty() {
-            return Err(credentials_error("region is empty"));
+        if !is_valid_region(&cfg.region) {
+            return Err(credentials_error("region must match ^[a-z0-9-]{1,32}$"));
         }
         if cfg.external_id.is_some() && cfg.role_arn.is_none() {
             return Err(credentials_error("external_id requires role_arn"));

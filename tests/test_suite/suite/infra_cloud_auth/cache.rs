@@ -142,3 +142,66 @@ async fn failed_refresh_is_not_cached() {
         5
     );
 }
+
+#[tokio::test]
+async fn concurrent_callers_share_one_failed_refresh() {
+    let cache = Arc::new(TokenCache::<u32>::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let cache = Arc::clone(&cache);
+        let calls = Arc::clone(&calls);
+        tasks.push(tokio::spawn(async move {
+            cache
+                .get_or_refresh(|| async {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Err(CloudAuthError::Token("boom".to_owned()))
+                })
+                .await
+        }));
+    }
+    for task in tasks {
+        assert_eq!(
+            task.await.unwrap().unwrap_err(),
+            CloudAuthError::Token("boom".to_owned())
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // Nothing was cached: the next caller refreshes again.
+    assert_eq!(
+        cache
+            .get_or_refresh(|| async { fetched(9, in_one_hour()) })
+            .await
+            .unwrap(),
+        9
+    );
+}
+
+#[tokio::test]
+async fn failed_refresh_serves_a_credential_that_is_still_valid() {
+    let cache = TokenCache::<u32>::new();
+    // Expires in 30s: inside the refresh window but not yet expired.
+    let soon = Some(Timestamp::now() + SignedDuration::from_secs(30));
+    cache
+        .get_or_refresh(|| async { fetched(1, soon) })
+        .await
+        .unwrap();
+    let served = cache
+        .get_or_refresh(|| async { Err(CloudAuthError::Token("boom".to_owned())) })
+        .await;
+    assert_eq!(served.unwrap(), 1);
+
+    // Already expired: the refresh error is returned.
+    let expired = TokenCache::<u32>::new();
+    let past = Some(Timestamp::now() - SignedDuration::from_secs(5));
+    expired
+        .get_or_refresh(|| async { fetched(2, past) })
+        .await
+        .unwrap();
+    let err = expired
+        .get_or_refresh(|| async { Err(CloudAuthError::Token("boom".to_owned())) })
+        .await
+        .unwrap_err();
+    assert_eq!(err, CloudAuthError::Token("boom".to_owned()));
+}

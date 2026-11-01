@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use gcp_auth::{CustomServiceAccount, TokenProvider};
+use gcp_auth::{CustomServiceAccount, MetadataServiceAccount, TokenProvider};
 use litellm_util::secret::SecretValue;
 use tokio::sync::OnceCell;
 
@@ -63,6 +63,19 @@ fn validate_service_account(json: &str) -> Result<(), CloudAuthError> {
     Ok(())
 }
 
+/// Env key file first, then the metadata server: the two sources of `gcp_auth::provider()`
+/// that need no child process (it would also fall back to the `gcloud` CLI).
+async fn application_default_provider() -> Result<Arc<dyn TokenProvider>, CloudAuthError> {
+    let credentials_error = |e: &gcp_auth::Error| CloudAuthError::Credentials(chain_message(e));
+    if let Some(account) = CustomServiceAccount::from_env().map_err(|e| credentials_error(&e))? {
+        return Ok(Arc::new(account));
+    }
+    let metadata = MetadataServiceAccount::new()
+        .await
+        .map_err(|e| credentials_error(&e))?;
+    Ok(Arc::new(metadata))
+}
+
 impl GcpAuth {
     /// A service account key file; the key is parsed now, nothing is fetched.
     pub fn from_service_account_json(
@@ -79,8 +92,10 @@ impl GcpAuth {
         })
     }
 
-    /// Application default credentials (environment, gcloud config, metadata server),
-    /// discovered on the first token request.
+    /// Application default credentials, discovered on the first token request: the key file
+    /// named by `GOOGLE_APPLICATION_CREDENTIALS`, else the metadata server. The `gcloud` CLI
+    /// is never consulted. Host identity is for operator global-scope configuration only (see
+    /// the crate docs).
     pub fn application_default(scopes: &[&str]) -> Result<Self, CloudAuthError> {
         Ok(Self {
             scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
@@ -93,12 +108,7 @@ impl GcpAuth {
         let provider = match &self.source {
             Source::ServiceAccount(provider) => provider,
             Source::ApplicationDefault(cell) => {
-                cell.get_or_try_init(|| async {
-                    gcp_auth::provider()
-                        .await
-                        .map_err(|e| CloudAuthError::Credentials(chain_message(&e)))
-                })
-                .await?
+                cell.get_or_try_init(application_default_provider).await?
             }
         };
         let scopes: Vec<&str> = self.scopes.iter().map(String::as_str).collect();
