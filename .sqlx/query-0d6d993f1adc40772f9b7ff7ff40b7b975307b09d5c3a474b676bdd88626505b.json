@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO billing_operations_archive\n                 (request_month, operation_id, request_id, attempt_index, part_index, slot,\n                  final_state, terminal_at)\n               VALUES (date_trunc('month', now() AT TIME ZONE 'UTC')::date, gen_random_uuid(),\n                       gen_random_uuid(), 0, 0, 0, 'settled', clock_timestamp())\n               RETURNING tableoid::regclass::text AS \"part!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "part!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "0d6d993f1adc40772f9b7ff7ff40b7b975307b09d5c3a474b676bdd88626505b"
+}

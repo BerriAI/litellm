@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT litellm_drop_partitions_before('spend_events'::regclass,\n                     timestamptz 'epoch' + $1::bigint * interval '1 microsecond') AS \"dropped!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "dropped!",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "db19af038c128ddb2e25e172d25236785ff2c7a1b17c570f86c5ea6dd39b8e66"
+}
