@@ -130,7 +130,9 @@ CREATE TABLE billing_operations (
   settlement_basis text CHECK (settlement_basis IN ('authoritative','proven_zero','contract_estimated','partial_evidence','unknown')),
   resolved_by_resolution boolean NOT NULL DEFAULT false,
   org_id uuid NOT NULL, team_id uuid NOT NULL, project_id uuid, key_id uuid, user_id uuid, end_user_id uuid,
+  membership_id uuid,                        -- 结算的 membership rollup 作用域（D22）
   tags text[] NOT NULL DEFAULT '{}',
+  tag_ids uuid[] NOT NULL DEFAULT '{}',      -- 与 tags 逐项对应；tag rollup 以 id 为 scope_id（名称只在组织内唯一，D22）
   resource_kind text NOT NULL, resource_id uuid NOT NULL, deployment_id uuid REFERENCES deployments (id), provider text,
   catalog_version_id uuid NOT NULL REFERENCES catalog_versions (id),
   overrides_revision bigint NOT NULL REFERENCES price_override_versions (revision),
@@ -144,6 +146,7 @@ CREATE TABLE billing_operations (
   UNIQUE (request_id, attempt_index, part_index, slot),
   FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id),
   CHECK ((role = 'attached') = (attached_role IS NOT NULL)),
+  CHECK (cardinality(tag_ids) = cardinality(tags)),
   CHECK (state <> 'settled' OR settlement_basis IS NOT NULL OR resolved_by_resolution),
   CHECK (NOT resolved_by_resolution OR state = 'settled'),
   CHECK ((state IN ('settled','cancelled')) = (terminal_at IS NOT NULL)),
