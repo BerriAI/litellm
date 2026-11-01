@@ -189,11 +189,11 @@ fn secret_ref_error_variants_identify_the_cause() {
     );
     assert_eq!(
         SecretRef::from_str("secret://ftp/x"),
-        Err(SecretRefError::Backend("<redacted>".into()))
+        Err(SecretRefError::UnknownBackend)
     );
     assert_eq!(
         SecretRef::from_str("secret://"),
-        Err(SecretRefError::Backend("<redacted>".into()))
+        Err(SecretRefError::UnknownBackend)
     );
     assert!(matches!(
         SecretRef::from_str("secret://vault/kv/path"),
@@ -756,7 +756,7 @@ fn unknown_backend_name_is_never_echoed() {
                 && !shown.contains("averyvery"),
             "{shown}"
         );
-        assert!(matches!(err, SecretRefError::Backend(_)));
+        assert!(matches!(err, SecretRefError::UnknownBackend));
     }
 }
 

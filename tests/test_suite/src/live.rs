@@ -53,7 +53,9 @@ pub fn evaluate(
         .create(true)
         .append(true)
         .open(skip_log)?;
-    writeln!(file, "{test}\tmissing: {joined}")?;
+    // One `write_all` of the complete row: an `O_APPEND` write is not interleaved with other
+    // writers, which `writeln!` (several partial writes) would allow.
+    file.write_all(format!("{test}\tmissing: {joined}\n").as_bytes())?;
     eprintln!("SKIPPED {test}: missing {joined}");
     Ok(false)
 }

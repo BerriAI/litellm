@@ -1,7 +1,7 @@
 use ::xtask::XtaskError;
-use ::xtask::db::{DbTarget, reset, schema_sha256};
+use ::xtask::db::{DbTarget, drop, reset, schema_sha256};
 use litellm_infra_postgres::schema::SCHEMA_SHA256;
-use litellm_test_suite::{env::TestEnv, workspace_root};
+use litellm_test_suite::{env::TestEnv, pg::TestDb, workspace_root};
 use serde_json::Value;
 
 #[test]
@@ -79,4 +79,59 @@ fn repository_has_no_migration_artifacts() {
     }
     checked.sort();
     assert_eq!(checked, ["sqlx", "sqlx-macros", "sqlx-macros-core"]);
+}
+
+fn session_count(admin: &str, name: &str) -> i64 {
+    let out = std::process::Command::new("psql")
+        .args([
+            "-Atc",
+            &format!("select count(*) from pg_stat_activity where datname = '{name}'"),
+            admin,
+        ])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn drop_ends_own_live_sessions_without_force() {
+    let db = TestDb::empty("xtask_drop_live_session").unwrap();
+    let admin = TestEnv::get().unwrap().pg_admin_url.clone();
+    let mut session = std::process::Command::new("psql")
+        .args(["-Atc", "select pg_sleep(60)", &db.url()])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut attached = false;
+    for _ in 0..100 {
+        if session_count(admin.as_str(), db.name()) > 0 {
+            attached = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(attached, "psql never attached to {}", db.name());
+
+    let target = DbTarget {
+        admin_url: admin.clone(),
+        name: db.name().to_owned(),
+    };
+    drop(&target).unwrap();
+    let out = std::process::Command::new("psql")
+        .args([
+            "-Atc",
+            &format!(
+                "select count(*) from pg_database where datname = '{}'",
+                db.name()
+            ),
+            admin.as_str(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "0");
+    session.wait().unwrap();
 }

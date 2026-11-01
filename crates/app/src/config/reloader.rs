@@ -101,6 +101,9 @@ impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
         (reloader, handle)
     }
 
+    /// Best-effort event feed for observers: a receiver that falls more than `EVENT_CAPACITY`
+    /// events behind gets `RecvError::Lagged` and skips the oldest ones. The applied snapshot and
+    /// `sync_state` stay authoritative.
     pub fn events(&self) -> broadcast::Receiver<ReloaderEvent> {
         self.events.subscribe()
     }
