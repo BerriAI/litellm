@@ -1,14 +1,17 @@
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
+use futures_util::stream;
 use ipnet::IpNet;
 use litellm_app::SystemClock;
 use litellm_app::catalog::CatalogRefreshJob;
@@ -51,6 +54,10 @@ struct Served {
     body: Bytes,
     /// The first `fail_first` requests get a 503.
     fail_first: usize,
+    /// Status of the requests that are not failed.
+    status: StatusCode,
+    /// Serve the body as a chunked stream without a Content-Length.
+    chunked: bool,
     requests: AtomicUsize,
 }
 
@@ -58,6 +65,17 @@ async fn serve_catalog(State(served): State<Arc<Served>>) -> Response {
     let n = served.requests.fetch_add(1, Ordering::SeqCst);
     if n < served.fail_first {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if served.status != StatusCode::OK {
+        return served.status.into_response();
+    }
+    if served.chunked {
+        let chunks: Vec<Result<Bytes, Infallible>> = served
+            .body
+            .chunks(512)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect();
+        return Body::from_stream(stream::iter(chunks)).into_response();
     }
     served.body.clone().into_response()
 }
@@ -70,9 +88,20 @@ struct Server {
 
 impl Server {
     async fn start(body: &[u8], fail_first: usize) -> Server {
+        Server::start_with(body, fail_first, StatusCode::OK, false).await
+    }
+
+    async fn start_with(
+        body: &[u8],
+        fail_first: usize,
+        status: StatusCode,
+        chunked: bool,
+    ) -> Server {
         let served = Arc::new(Served {
             body: Bytes::copy_from_slice(body),
             fail_first,
+            status,
+            chunked,
             requests: AtomicUsize::new(0),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -471,6 +500,15 @@ async fn oversized_document_is_rejected() {
             CatalogSourceError::TooLarge
         );
         assert_eq!(server.requests(), 1, "too large is not retried");
+
+        // Without a Content-Length only the streamed size check can catch it.
+        let chunked = Server::start_with(EMBEDDED_PRICE_CATALOG, 0, StatusCode::OK, true).await;
+        let source = remote(&chunked, |cfg| cfg.max_bytes = 1024);
+        assert_eq!(
+            source.fetch().await.unwrap_err(),
+            CatalogSourceError::TooLarge
+        );
+        assert_eq!(chunked.requests(), 1);
     })
     .await;
 }
@@ -511,6 +549,29 @@ async fn pinned_commit_must_match_url() {
     ));
     assert!(matches!(
         build(github(commit), "main"),
+        Err(CatalogSourceError::Config(_))
+    ));
+    let empty_owner: url::Url =
+        format!("https://raw.githubusercontent.com//litellm/{commit}/m.json")
+            .parse()
+            .unwrap();
+    assert!(matches!(
+        build(empty_owner, commit),
+        Err(CatalogSourceError::Config(_))
+    ));
+    let empty_repo: url::Url =
+        format!("https://raw.githubusercontent.com/BerriAI//{commit}/m.json")
+            .parse()
+            .unwrap();
+    assert!(matches!(
+        build(empty_repo, commit),
+        Err(CatalogSourceError::Config(_))
+    ));
+    let mut cfg = source_config(github(commit));
+    cfg.allow_private = Vec::new();
+    cfg.max_bytes = 0;
+    assert!(matches!(
+        RemoteCatalogSource::new(&http(), cfg),
         Err(CatalogSourceError::Config(_))
     ));
 }
@@ -575,4 +636,89 @@ async fn official_source_is_reachable_and_valid() {
     let doc = parse_document(&fetched.bytes).unwrap();
     let embedded = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
     check_integrity(&doc, Some(embedded.loaded()), &IntegrityLimits::default()).unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn urls_carrying_secrets_are_rejected() {
+    for bad in [
+        "https://mirror.example.com/c.json?token=s3cr3t-token",
+        "https://mirror.example.com/c.json#s3cr3t-token",
+        "https://user:s3cr3t-token@mirror.example.com/c.json",
+        "https://s3cr3t-token@mirror.example.com/c.json",
+    ] {
+        let cfg = RefreshSourceConfig {
+            allow_private: Vec::new(),
+            ..source_config(bad.parse().unwrap())
+        };
+        let err = RemoteCatalogSource::new(&http(), cfg).unwrap_err();
+        assert!(matches!(err, CatalogSourceError::Config(_)), "{bad}");
+        assert!(!err.to_string().contains("s3cr3t-token"), "{err}");
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn not_found_is_not_retried() {
+    bounded(async {
+        let server = Server::start_with(b"", 0, StatusCode::NOT_FOUND, false).await;
+        let err = remote(&server, |_| {}).fetch().await.unwrap_err();
+        assert_eq!(err, CatalogSourceError::Status(404));
+        assert_eq!(server.requests(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn inactive_version_is_reused_by_hash() {
+    bounded(async {
+        let e = env("refresh_reuse").await;
+        let changed = catalog_with_changed_price();
+        let lease = e.lease().await;
+        let to_changed = Server::start(&changed, 0).await;
+        Job::run_once(&e.job(remote(&to_changed, |_| {})), &lease)
+            .await
+            .unwrap();
+        assert_eq!(e.active_sha().await, content_sha256(&changed));
+        let before = e.global_revision().await;
+
+        let back = Server::start(EMBEDDED_PRICE_CATALOG, 0).await;
+        Job::run_once(&e.job(remote(&back, |_| {})), &lease)
+            .await
+            .unwrap();
+        assert_eq!(e.version_count().await, 2);
+        assert_eq!(e.active_sha().await, content_sha256(EMBEDDED_PRICE_CATALOG));
+        assert_eq!(e.global_revision().await, before + 1);
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn repeated_activation_of_the_same_document_changes_nothing() {
+    bounded(async {
+        let e = env("refresh_twice").await;
+        let lease = e.lease().await;
+        let changed = catalog_with_changed_price();
+        let doc = parse_document(&changed).unwrap();
+        let url = "http://127.0.0.1/catalog.json";
+        let first = e
+            .store
+            .insert_and_activate(&lease, DocKind::PriceCatalog, &changed, &doc, url)
+            .await
+            .unwrap();
+        let (revision, versions) = (e.global_revision().await, e.version_count().await);
+        let second = e
+            .store
+            .insert_and_activate(&lease, DocKind::PriceCatalog, &changed, &doc, url)
+            .await
+            .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(e.global_revision().await, revision);
+        assert_eq!(e.version_count().await, versions);
+        e.close().await;
+    })
+    .await;
 }
