@@ -41,7 +41,9 @@ fn capture(level: &str, run: impl FnOnce(&LogHandle)) -> Buf {
         move || writer.clone(),
     )
     .unwrap();
-    tracing::subscriber::with_default(subscriber, || run(&handle));
+    let guard = litellm_test_suite::spans::set_thread_default(subscriber);
+    run(&handle);
+    drop(guard);
     buf
 }
 
