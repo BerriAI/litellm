@@ -16,6 +16,17 @@ pub enum Role {
     BillingAdmin,
 }
 
+persisted_names!(Role, name, {
+    PlatformAdmin => "platform_admin",
+    PlatformViewer => "platform_viewer",
+    OrgAdmin => "org_admin",
+    TeamAdmin => "team_admin",
+    ProjectAdmin => "project_admin",
+    Member => "member",
+    Viewer => "viewer",
+    BillingAdmin => "billing_admin",
+});
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RoleScope {
     Platform,
@@ -321,4 +332,51 @@ fn viewer_allows(action: &Action) -> bool {
         | Action::ResolveBilling
         | Action::ReadRequestLogBody => false,
     }
+}
+
+/// Position in `PlatformAdmin > OrgAdmin > TeamAdmin > ProjectAdmin > Member > Viewer`
+/// (0 is highest); the platform-only roles sit outside the hierarchy.
+fn hierarchy_rank(role: Role) -> Option<u8> {
+    match role {
+        Role::PlatformAdmin => Some(0),
+        Role::OrgAdmin => Some(1),
+        Role::TeamAdmin => Some(2),
+        Role::ProjectAdmin => Some(3),
+        Role::Member => Some(4),
+        Role::Viewer => Some(5),
+        Role::PlatformViewer | Role::BillingAdmin => None,
+    }
+}
+
+fn scope_depth(scope: RoleScope) -> u8 {
+    match scope {
+        RoleScope::Platform => 0,
+        RoleScope::Org(_) => 1,
+        RoleScope::Team(_) => 2,
+        RoleScope::Project(_) => 3,
+    }
+}
+
+/// A grant at `held` reaches `at` when it is the same scope, or sits strictly higher in the
+/// platform > org > team > project chain. Ancestry between distinct ids is not knowable here:
+/// the caller must pass an `at` whose containment in the actor's wider scope it has already
+/// confirmed from the database rows (Task 14).
+fn scope_reaches(held: RoleScope, at: RoleScope) -> bool {
+    held == at || scope_depth(held) < scope_depth(at)
+}
+
+/// Role ceiling (§6.1): a role may be granted or changed only up to the actor's own highest
+/// role covering `at`. `PlatformViewer` and `BillingAdmin` are outside the hierarchy and can
+/// be granted only by a platform-wide `PlatformAdmin`.
+pub fn role_ceiling_allows(actor: &[RoleGrant], granted: Role, at: RoleScope) -> bool {
+    let Some(granted_rank) = hierarchy_rank(granted) else {
+        return actor.contains(&RoleGrant {
+            role: Role::PlatformAdmin,
+            scope: RoleScope::Platform,
+        });
+    };
+    actor.iter().any(|held| {
+        scope_reaches(held.scope, at)
+            && hierarchy_rank(held.role).is_some_and(|rank| rank <= granted_rank)
+    })
 }
