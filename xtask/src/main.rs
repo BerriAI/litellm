@@ -4,7 +4,9 @@
 
 use std::process::ExitCode;
 
+use litellm_infra_catalog::remote::DEFAULT_CATALOG_URL;
 use xtask::XtaskError;
+use xtask::catalog_sync::{SyncOptions, SyncOutcome, run as run_catalog_sync};
 use xtask::db::{DbKind, reset, sqlx_prepare, target_from_env};
 use xtask::deps::{CrateGraph, cargo_metadata, check};
 use xtask::repo::{FileSet, list_files, workspace_root};
@@ -17,6 +19,7 @@ fn main() -> ExitCode {
         Some("deps") => deps_command(args.get(1..).unwrap_or_default()),
         Some("db-reset") => db_reset_command(args.get(1..).unwrap_or_default()),
         Some("sqlx-prepare") => sqlx_prepare_command(args.get(1..).unwrap_or_default()),
+        Some("catalog-sync") => catalog_sync_command(args.get(1..).unwrap_or_default()),
         Some(name) => {
             eprintln!("xtask: unknown subcommand `{name}`");
             ExitCode::from(2)
@@ -115,6 +118,78 @@ fn sqlx_prepare_command(flags: &[String]) -> ExitCode {
         "sqlx-prepare",
         workspace_root().and_then(|root| sqlx_prepare(&root, check)),
     )
+}
+
+const CATALOG_TARGET: &str = "crates/infra-catalog/data/model_prices_and_context_window.json";
+const CATALOG_USAGE: &str = "usage: xtask catalog-sync [--url URL] [--sha256 HEX] [--check]";
+
+struct CatalogFlags {
+    url: Option<String>,
+    sha256: Option<String>,
+    check: bool,
+}
+
+fn parse_catalog_flags(flags: &[String]) -> Option<CatalogFlags> {
+    let mut parsed = CatalogFlags {
+        url: None,
+        sha256: None,
+        check: false,
+    };
+    let mut iter = flags.iter();
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--check" if !parsed.check => parsed.check = true,
+            "--url" if parsed.url.is_none() => parsed.url = Some(iter.next()?.clone()),
+            "--sha256" if parsed.sha256.is_none() => parsed.sha256 = Some(iter.next()?.clone()),
+            _ => return None,
+        }
+    }
+    Some(parsed)
+}
+
+fn catalog_sync_command(flags: &[String]) -> ExitCode {
+    let Some(flags) = parse_catalog_flags(flags) else {
+        eprintln!("{CATALOG_USAGE}");
+        return ExitCode::from(2);
+    };
+    match run_catalog_sync_flags(flags) {
+        Ok(SyncOutcome::Unchanged) => {
+            println!("catalog is up to date");
+            ExitCode::SUCCESS
+        }
+        Ok(SyncOutcome::Updated {
+            old_sha256,
+            new_sha256,
+            ..
+        }) => {
+            println!("catalog updated: {old_sha256} -> {new_sha256}");
+            ExitCode::SUCCESS
+        }
+        Ok(SyncOutcome::WouldUpdate {
+            old_sha256,
+            new_sha256,
+            ..
+        }) => {
+            println!("catalog differs: {old_sha256} -> {new_sha256}");
+            ExitCode::from(1)
+        }
+        Err(err) => {
+            eprintln!("xtask catalog-sync: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_catalog_sync_flags(flags: CatalogFlags) -> Result<SyncOutcome, XtaskError> {
+    let root = workspace_root()?;
+    let url = url::Url::parse(flags.url.as_deref().unwrap_or(DEFAULT_CATALOG_URL))?;
+    run_catalog_sync(&SyncOptions {
+        url,
+        expected_sha256: flags.sha256,
+        allow_private: Vec::new(),
+        target: root.join(CATALOG_TARGET),
+        check_only: flags.check,
+    })
 }
 
 fn finish(command: &str, result: Result<(), XtaskError>) -> ExitCode {

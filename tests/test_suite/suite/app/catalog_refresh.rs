@@ -1,17 +1,6 @@
-use std::convert::Infallible;
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use axum::Router;
-use axum::body::Body;
-use axum::extract::State;
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use bytes::Bytes;
-use futures_util::stream;
 use ipnet::IpNet;
 use litellm_app::SystemClock;
 use litellm_app::catalog::CatalogRefreshJob;
@@ -36,10 +25,12 @@ use litellm_ports::catalog::{
 use litellm_ports::config::SnapshotSource;
 use litellm_ports::jobs::{JobError, JobLock, JobName, LeaderLease};
 use litellm_ports::ops::Role;
+use litellm_test_suite::catalog_fixture::{
+    Server, catalog_truncated_to_40, catalog_with_changed_price,
+};
 use litellm_test_suite::live;
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
-use serde_json::{Map, Value};
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
@@ -48,89 +39,6 @@ use crate::support::bounded;
 
 const JOB: JobName = JobName("catalog_refresh");
 const ELECTION_INTERVAL: Duration = Duration::from_millis(200);
-
-/// What the loopback server answers to `/catalog.json`.
-struct Served {
-    body: Bytes,
-    /// The first `fail_first` requests get a 503.
-    fail_first: usize,
-    /// Status of the requests that are not failed.
-    status: StatusCode,
-    /// Serve the body as a chunked stream without a Content-Length.
-    chunked: bool,
-    requests: AtomicUsize,
-}
-
-async fn serve_catalog(State(served): State<Arc<Served>>) -> Response {
-    let n = served.requests.fetch_add(1, Ordering::SeqCst);
-    if n < served.fail_first {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
-    if served.status != StatusCode::OK {
-        return served.status.into_response();
-    }
-    if served.chunked {
-        let chunks: Vec<Result<Bytes, Infallible>> = served
-            .body
-            .chunks(512)
-            .map(|c| Ok(Bytes::copy_from_slice(c)))
-            .collect();
-        return Body::from_stream(stream::iter(chunks)).into_response();
-    }
-    served.body.clone().into_response()
-}
-
-struct Server {
-    addr: SocketAddr,
-    served: Arc<Served>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Server {
-    async fn start(body: &[u8], fail_first: usize) -> Server {
-        Server::start_with(body, fail_first, StatusCode::OK, false).await
-    }
-
-    async fn start_with(
-        body: &[u8],
-        fail_first: usize,
-        status: StatusCode,
-        chunked: bool,
-    ) -> Server {
-        let served = Arc::new(Served {
-            body: Bytes::copy_from_slice(body),
-            fail_first,
-            status,
-            chunked,
-            requests: AtomicUsize::new(0),
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = Router::new()
-            .route("/catalog.json", get(serve_catalog))
-            .with_state(Arc::clone(&served));
-        let task = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        Server { addr, served, task }
-    }
-
-    fn url(&self) -> url::Url {
-        format!("http://{}/catalog.json", self.addr)
-            .parse()
-            .unwrap()
-    }
-
-    fn requests(&self) -> usize {
-        self.served.requests.load(Ordering::SeqCst)
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
 
 fn loopback() -> Vec<IpNet> {
     vec!["127.0.0.0/8".parse().unwrap()]
@@ -165,27 +73,6 @@ fn remote(server: &Server, tweak: impl FnOnce(&mut RefreshSourceConfig)) -> Remo
     let mut cfg = source_config(server.url());
     tweak(&mut cfg);
     RemoteCatalogSource::new(&http(), cfg).unwrap()
-}
-
-fn embedded_entries() -> Map<String, Value> {
-    serde_json::from_slice(EMBEDDED_PRICE_CATALOG).unwrap()
-}
-
-/// The embedded catalog with one price changed.
-fn catalog_with_changed_price() -> Vec<u8> {
-    let mut entries = embedded_entries();
-    let entry = entries.get_mut("gpt-4o").unwrap().as_object_mut().unwrap();
-    entry.insert(
-        "input_cost_per_token".to_owned(),
-        serde_json::json!(0.000123),
-    );
-    serde_json::to_vec(&entries).unwrap()
-}
-
-/// The first 40 entries of the embedded catalog.
-fn catalog_truncated_to_40() -> Vec<u8> {
-    let entries: Map<String, Value> = embedded_entries().into_iter().take(40).collect();
-    serde_json::to_vec(&entries).unwrap()
 }
 
 type RefreshJob = CatalogRefreshJob<RemoteCatalogSource, PgCatalogStore>;
@@ -318,13 +205,15 @@ fn retry_policy_defaults_match_reference() {
 #[serial_test::serial(pg_heavy)]
 async fn transient_failures_are_retried_up_to_max_attempts() {
     bounded(async {
-        let server = Server::start(EMBEDDED_PRICE_CATALOG, 2).await;
+        let server = Server::start(EMBEDDED_PRICE_CATALOG, 2).await.unwrap();
         let fetched = remote(&server, |_| {}).fetch().await.unwrap();
         assert_eq!(fetched.bytes.as_ref(), EMBEDDED_PRICE_CATALOG);
         assert_eq!(fetched.url, server.url().to_string());
         assert_eq!(server.requests(), 3);
 
-        let down = Server::start(EMBEDDED_PRICE_CATALOG, usize::MAX).await;
+        let down = Server::start(EMBEDDED_PRICE_CATALOG, usize::MAX)
+            .await
+            .unwrap();
         let err = remote(&down, |_| {}).fetch().await.unwrap_err();
         assert_eq!(err, CatalogSourceError::Status(503));
         assert_eq!(down.requests(), 3);
@@ -337,9 +226,9 @@ async fn transient_failures_are_retried_up_to_max_attempts() {
 async fn refresh_activates_new_version_and_bumps_global_revision() {
     bounded(async {
         let e = env("refresh_activates").await;
-        let changed = catalog_with_changed_price();
+        let changed = catalog_with_changed_price().unwrap();
         let changed_sha = content_sha256(&changed);
-        let server = Server::start(&changed, 0).await;
+        let server = Server::start(&changed, 0).await.unwrap();
 
         let (mut reloader, handle) = Reloader::new(
             e.source.clone(),
@@ -393,7 +282,7 @@ async fn refresh_activates_new_version_and_bumps_global_revision() {
 async fn identical_content_is_no_change() {
     bounded(async {
         let e = env("refresh_identical").await;
-        let server = Server::start(EMBEDDED_PRICE_CATALOG, 0).await;
+        let server = Server::start(EMBEDDED_PRICE_CATALOG, 0).await.unwrap();
         let before = e.global_revision().await;
         let lease = e.lease().await;
         let job = e.job(remote(&server, |_| {}));
@@ -412,7 +301,9 @@ async fn identical_content_is_no_change() {
 async fn integrity_failure_keeps_last_good() {
     bounded(async {
         let e = env("refresh_integrity").await;
-        let server = Server::start(&catalog_truncated_to_40(), 0).await;
+        let server = Server::start(&catalog_truncated_to_40().unwrap(), 0)
+            .await
+            .unwrap();
         let before = e.global_revision().await;
         let good = e.active_sha().await;
 
@@ -466,7 +357,7 @@ async fn integrity_failure_keeps_last_good() {
 #[serial_test::serial(pg_heavy)]
 async fn expected_sha256_mismatch_is_rejected() {
     bounded(async {
-        let server = Server::start(EMBEDDED_PRICE_CATALOG, 0).await;
+        let server = Server::start(EMBEDDED_PRICE_CATALOG, 0).await.unwrap();
         let actual = content_sha256(EMBEDDED_PRICE_CATALOG);
         let expected = "0".repeat(64);
         let source = remote(&server, |cfg| cfg.expected_sha256 = Some(expected.clone()));
@@ -493,7 +384,7 @@ async fn expected_sha256_mismatch_is_rejected() {
 #[serial_test::serial(pg_heavy)]
 async fn oversized_document_is_rejected() {
     bounded(async {
-        let server = Server::start(EMBEDDED_PRICE_CATALOG, 0).await;
+        let server = Server::start(EMBEDDED_PRICE_CATALOG, 0).await.unwrap();
         let source = remote(&server, |cfg| cfg.max_bytes = 1024);
         assert_eq!(
             source.fetch().await.unwrap_err(),
@@ -502,7 +393,9 @@ async fn oversized_document_is_rejected() {
         assert_eq!(server.requests(), 1, "too large is not retried");
 
         // Without a Content-Length only the streamed size check can catch it.
-        let chunked = Server::start_with(EMBEDDED_PRICE_CATALOG, 0, StatusCode::OK, true).await;
+        let chunked = Server::start_with(EMBEDDED_PRICE_CATALOG, 0, StatusCode::OK, true)
+            .await
+            .unwrap();
         let source = remote(&chunked, |cfg| cfg.max_bytes = 1024);
         assert_eq!(
             source.fetch().await.unwrap_err(),
@@ -586,7 +479,7 @@ async fn refresh_is_fenced() {
         let current = e.lease().await;
         assert!(current.epoch > stale.epoch);
 
-        let changed = catalog_with_changed_price();
+        let changed = catalog_with_changed_price().unwrap();
         let doc = parse_document(&changed).unwrap();
         let url = "http://127.0.0.1/catalog.json";
         let before = e.global_revision().await;
@@ -661,7 +554,9 @@ async fn urls_carrying_secrets_are_rejected() {
 #[serial_test::serial(pg_heavy)]
 async fn not_found_is_not_retried() {
     bounded(async {
-        let server = Server::start_with(b"", 0, StatusCode::NOT_FOUND, false).await;
+        let server = Server::start_with(b"", 0, StatusCode::NOT_FOUND, false)
+            .await
+            .unwrap();
         let err = remote(&server, |_| {}).fetch().await.unwrap_err();
         assert_eq!(err, CatalogSourceError::Status(404));
         assert_eq!(server.requests(), 1);
@@ -674,16 +569,16 @@ async fn not_found_is_not_retried() {
 async fn inactive_version_is_reused_by_hash() {
     bounded(async {
         let e = env("refresh_reuse").await;
-        let changed = catalog_with_changed_price();
+        let changed = catalog_with_changed_price().unwrap();
         let lease = e.lease().await;
-        let to_changed = Server::start(&changed, 0).await;
+        let to_changed = Server::start(&changed, 0).await.unwrap();
         Job::run_once(&e.job(remote(&to_changed, |_| {})), &lease)
             .await
             .unwrap();
         assert_eq!(e.active_sha().await, content_sha256(&changed));
         let before = e.global_revision().await;
 
-        let back = Server::start(EMBEDDED_PRICE_CATALOG, 0).await;
+        let back = Server::start(EMBEDDED_PRICE_CATALOG, 0).await.unwrap();
         Job::run_once(&e.job(remote(&back, |_| {})), &lease)
             .await
             .unwrap();
@@ -701,7 +596,7 @@ async fn repeated_activation_of_the_same_document_changes_nothing() {
     bounded(async {
         let e = env("refresh_twice").await;
         let lease = e.lease().await;
-        let changed = catalog_with_changed_price();
+        let changed = catalog_with_changed_price().unwrap();
         let doc = parse_document(&changed).unwrap();
         let url = "http://127.0.0.1/catalog.json";
         let first = e

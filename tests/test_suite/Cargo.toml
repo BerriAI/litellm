@@ -36,6 +36,8 @@ litellm-infra-telemetry.workspace = true
 litellm-infra-tokenizer.workspace = true
 tracing.workspace = true
 axum.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
 
 [dev-dependencies]
 litellm-util.workspace = true
@@ -44,9 +46,7 @@ serde.workspace = true
 toml.workspace = true
 rstest.workspace = true
 proptest.workspace = true
-bytes.workspace = true
 tokio-util.workspace = true
-futures-util.workspace = true
 rust_decimal.workspace = true
 jiff.workspace = true
 aws-smithy-eventstream.workspace = true
