@@ -3,6 +3,7 @@
 //! Application layer: use-case orchestration over `domain` and `ports`.
 
 pub mod config;
+pub mod jobs;
 
 use litellm_ports::clock::{Clock, IdGen};
 

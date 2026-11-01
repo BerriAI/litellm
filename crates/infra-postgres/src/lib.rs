@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod durability;
 pub mod error;
 pub mod ids;
+pub mod jobs;
 pub mod listener;
 pub mod pools;
 pub mod revision;

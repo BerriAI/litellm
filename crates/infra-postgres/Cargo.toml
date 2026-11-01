@@ -20,6 +20,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+sha2.workspace = true
 litellm-domain.workspace = true
 litellm-ports.workspace = true
 litellm-util.workspace = true
