@@ -392,7 +392,9 @@ CREATE TABLE billing_operations (
   settlement_basis text CHECK (settlement_basis IN ('authoritative','proven_zero','contract_estimated','partial_evidence','unknown')),
   resolved_by_resolution boolean NOT NULL DEFAULT false,
   org_id uuid NOT NULL, team_id uuid NOT NULL, project_id uuid, key_id uuid, user_id uuid, end_user_id uuid,
+  membership_id uuid,                        -- 实现期回写（Task 8）：结算的 membership rollup 作用域（D22）
   tags text[] NOT NULL DEFAULT '{}',
+  tag_ids uuid[] NOT NULL DEFAULT '{}',      -- 实现期回写（Task 8）：与 tags 逐项对应；tag rollup 以 TagId 为 scope_id（名称只在组织内唯一，D22）
   resource_kind text NOT NULL, resource_id uuid NOT NULL, deployment_id uuid REFERENCES deployments (id), provider text,
   catalog_version_id uuid NOT NULL REFERENCES catalog_versions (id),
   overrides_revision bigint NOT NULL REFERENCES price_override_versions (revision),
@@ -406,6 +408,7 @@ CREATE TABLE billing_operations (
   UNIQUE (request_id, attempt_index, part_index, slot),
   FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id),
   CHECK ((role = 'attached') = (attached_role IS NOT NULL)),
+  CHECK (cardinality(tag_ids) = cardinality(tags)),
   CHECK (state <> 'settled' OR settlement_basis IS NOT NULL OR resolved_by_resolution),
   CHECK (NOT resolved_by_resolution OR state = 'settled'),
   CHECK ((state IN ('settled','cancelled')) = (terminal_at IS NOT NULL)),
@@ -1241,7 +1244,7 @@ CREATE TABLE bootstrap_state (id smallint PRIMARY KEY CHECK (id = 1), initialize
 
 **Files:**
 - Create: `docs/adrs/adr_017_pg_sole_budget_and_ledger_authority.md`（设计 ADR-004）、`adr_018_per_attempt_operation_and_unpartitioned_idempotency.md`（ADR-005）、`adr_019_global_and_org_private_resource_ownership.md`（ADR-010）、`adr_020_intent_before_call_and_settle_before_success.md`（ADR-012）、`adr_021_fan_out_parts_batched_admission.md`（ADR-027）、`adr_022_g3_early_transaction_level_measurement.md`（无设计编号；正文首行 `Amends: adr_007 §6 G3 与 §7（"阻塞 P2 退出"一句）`：G3 的 Θ_hot/效率判定改为 P2 的事务级先测，含 HTTP 项的延迟门槛在 P3 首个端到端路径以 k6 测量，数值与公式不变；状态 Accepted，标注 [设计方决定]（用户常设授权，R2）；adr_007 正文不编辑，在 adr_007 的读者指引处由 adr_022 反向引用）
-- Modify: `docs/superpowers/specs/2026-10-31-rust-rewrite-design.md`：§14"两套编号的对应"补 5 条映射；§5.2 ports 表增加 `PrincipalRepo`、`TenancyRepo`（P2 子集）、`KeyRepo`、`IdempotencyRepo`、`EndUserRepo`、`BillingRepo`（P2 方法集）、`RateLimiter`/`ConcurrencyLimiter`（方法集）、`SecretRng`；§9 增加 `billing_backlog`、`bootstrap_state`、`billing_operation_tombstones`、`deployment_contract_pauses`、`audit_log` 的 P2 列，补 `teams.{ptu_share, is_system, allowed_tags, default_tags, end_user_sources, priority_class}`、`organizations.{is_system, end_user_*}`、`model_groups.{admission, aliases, deleted_at}`、`deployments.{rpm, tpm, ptu_count, cost_per_ptu_per_hour, deleted_at}`、`end_users`/`org_end_user_quota`（触发器建行）、`event_outbox` 的 P2 列与 kind（D21），标"实现期回写（P2）"；§8.2 增加 D3 的事务语句结构、D4 账户确定性 id、D5 策略副本规则、D15 EndUser 独立事务（R1）、D12 Lua 数值上限、D38 `LimitPolicy.resource_rates` 与 `RateLimits` 扩展、契约超额暂停（R8）；§8.7 增加 D7（租约用 PG 时钟、`pg_failover_rto`）、D8（恢复为每实例本地循环与两个宽限）、D9（积压计数表与 10 s 内存阻断）；§8.1 增加 D18、D29、D35；§6.1 增加 D30（system team）；§6.3 增加 D20；§8.16 表"billing 恢复"注明不经 JobScheduler；§11 增加 D10（test-suite bin）与 D11（本地故障注入方式）；§8.19.3/§8.19.4 增加 D21 的真实告警语义与 P8 必须承接的 dedup 迁移；§8.12 增加 `litellm_end_users` 频道与按频道分派（R5）；§6.1 级联矩阵"删除 Deployment"注明 P4（R4）；附录 A.3.3 两项"不适用"与各限流 hook 状态、A.3.3.1 每条 D-* 的用例 id 与状态（D-P4 → P6、D-BT1/2 → P4）、A.3.7 virtual key "已验收"、A.3.10 #4/#15/#16"不适用"确认、#8/#13 已验收
+- Modify: `docs/superpowers/specs/2026-10-31-rust-rewrite-design.md`：§14"两套编号的对应"补 5 条映射；§5.2 ports 表增加 `PrincipalRepo`、`TenancyRepo`（P2 子集）、`KeyRepo`、`IdempotencyRepo`、`EndUserRepo`、`BillingRepo`（P2 方法集）、`RateLimiter`/`ConcurrencyLimiter`（方法集）、`SecretRng`；§9 增加 `billing_backlog`、`bootstrap_state`、`billing_operation_tombstones`、`billing_operations.{membership_id, tag_ids}`（Task 8：membership 与 tag rollup 只从 operation 行取归属，tag rollup 以 TagId 为 scope_id）、`deployment_contract_pauses`、`audit_log` 的 P2 列，补 `teams.{ptu_share, is_system, allowed_tags, default_tags, end_user_sources, priority_class}`、`organizations.{is_system, end_user_*}`、`model_groups.{admission, aliases, deleted_at}`、`deployments.{rpm, tpm, ptu_count, cost_per_ptu_per_hour, deleted_at}`、`end_users`/`org_end_user_quota`（触发器建行）、`event_outbox` 的 P2 列与 kind（D21），标"实现期回写（P2）"；§8.2 增加 D3 的事务语句结构、D4 账户确定性 id、D5 策略副本规则、D15 EndUser 独立事务（R1）、D12 Lua 数值上限、D38 `LimitPolicy.resource_rates` 与 `RateLimits` 扩展、契约超额暂停（R8）；§8.7 增加 D7（租约用 PG 时钟、`pg_failover_rto`）、D8（恢复为每实例本地循环与两个宽限）、D9（积压计数表与 10 s 内存阻断）；§8.1 增加 D18、D29、D35；§6.1 增加 D30（system team）；§6.3 增加 D20；§8.16 表"billing 恢复"注明不经 JobScheduler；§11 增加 D10（test-suite bin）与 D11（本地故障注入方式）；§8.19.3/§8.19.4 增加 D21 的真实告警语义与 P8 必须承接的 dedup 迁移；§8.12 增加 `litellm_end_users` 频道与按频道分派（R5）；§6.1 级联矩阵"删除 Deployment"注明 P4（R4）；附录 A.3.3 两项"不适用"与各限流 hook 状态、A.3.3.1 每条 D-* 的用例 id 与状态（D-P4 → P6、D-BT1/2 → P4）、A.3.7 virtual key "已验收"、A.3.10 #4/#15/#16"不适用"确认、#8/#13 已验收
 - Modify: `docs/superpowers/plans/2026-11-01-rust-rewrite-roadmap.md`：P2 节加 D2（G3 先测为事务级、正式 k6 测量在 P3）、D31（两层退出）、D-P4 → P6、D-BT1/2 → P4；P3 节入口加"G3 正式测量（adr_007，k6）"；后台任务归属行"billing 恢复（每实例本地循环）"
 - Modify: 本计划"执行期裁定（回写）"一节（执行中的裁定）
 
