@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::ratelimit::WindowSpec;
 
@@ -14,14 +14,37 @@ use crate::ratelimit::WindowSpec;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GroupAdmission {
-    /// Reserved share of the group's rpm/tpm per priority class label.
+    /// Reserved share of the group's rpm/tpm per priority class label; every share is in [0, 1].
+    #[serde(deserialize_with = "reservation_shares")]
     pub priority_reservation: BTreeMap<String, Decimal>,
     /// Share of requests without a reserved class (default 0.25).
+    #[serde(deserialize_with = "share")]
     pub default_priority: Decimal,
     /// Group saturation at or above which the shares are enforced (default 0.50).
     pub saturation_threshold: Decimal,
     /// Output budget injected when a request sets no `max_tokens` (appendix A.3.3.1 D-T3).
     pub default_max_output_tokens: Option<u64>,
+}
+
+fn check_share<E: serde::de::Error>(value: Decimal) -> Result<Decimal, E> {
+    if value < Decimal::ZERO || value > Decimal::ONE {
+        return Err(E::custom(format!("share {value} is outside [0, 1]")));
+    }
+    Ok(value)
+}
+
+fn share<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Error> {
+    check_share(<Decimal as Deserialize>::deserialize(deserializer)?)
+}
+
+fn reservation_shares<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Decimal>, D::Error> {
+    let shares = BTreeMap::<String, Decimal>::deserialize(deserializer)?;
+    for value in shares.values() {
+        check_share::<D::Error>(*value)?;
+    }
+    Ok(shares)
 }
 
 impl Default for GroupAdmission {

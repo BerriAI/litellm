@@ -177,8 +177,9 @@ fn model_scope_is_added_for_a_rate_only_entry() {
         ..LimitPolicy::default()
     });
     let scopes = admission_scopes(&p, g).unwrap();
-    assert_eq!(scopes[1].scope.resource, Some(ResourceRef::ModelGroup(g)));
-    assert_eq!(scopes[1].budget, None);
+    assert_eq!(scopes.len(), 3);
+    assert_eq!(scopes[0].scope.resource, Some(ResourceRef::ModelGroup(g)));
+    assert_eq!(scopes[0].budget, None);
 }
 
 #[test]
@@ -326,7 +327,28 @@ fn resolution_order() {
     let none = BTreeMap::new();
 
     // team alias beats every candidate with the same name
-    let c = [candidate(20, Some(caller), "gpt-4o", &[], true)];
+    let c = [
+        candidate(20, Some(caller), "gpt-4o", &[], true),
+        candidate(10, Some(caller), "azure-gpt", &[], false),
+    ];
+    assert_eq!(
+        resolve_model_group("gpt-4o", &team_aliases, caller, &c),
+        Some(mg(10))
+    );
+    // the alias target must be visible to the caller: another org's private group, an
+    // ungranted global group and an unknown group all resolve to nothing (no fall-through)
+    for target in [
+        candidate(10, Some(other), "azure-gpt", &[], true),
+        candidate(10, None, "azure-gpt", &[], false),
+        candidate(11, None, "azure-gpt", &[], true),
+    ] {
+        let c = [candidate(20, Some(caller), "gpt-4o", &[], true), target];
+        assert_eq!(
+            resolve_model_group("gpt-4o", &team_aliases, caller, &c),
+            None
+        );
+    }
+    let c = [candidate(10, None, "azure-gpt", &[], true)];
     assert_eq!(
         resolve_model_group("gpt-4o", &team_aliases, caller, &c),
         Some(mg(10))
@@ -698,7 +720,7 @@ fn rate_limit_message_matches_v3_text() {
     let scope = LimitScope::owner(ScopeKind::Key, "key_id_1");
     assert_eq!(
         rate_limit_message(&scope, LimitKind::Requests, 10, 0, reset),
-        "Rate limit exceeded for key: key_id_1. Limit type: requests. Current limit: 10, Remaining: 0. Limit resets at: 2026-11-01 00:01:00 UTC"
+        "Rate limit exceeded for api_key: key_id_1. Limit type: requests. Current limit: 10, Remaining: 0. Limit resets at: 2026-11-01 00:01:00 UTC"
     );
     assert!(
         rate_limit_message(&scope, LimitKind::Tokens, 1, 0, reset).contains("Limit type: tokens.")
@@ -707,4 +729,80 @@ fn rate_limit_message_matches_v3_text() {
         rate_limit_message(&scope, LimitKind::Concurrency, 1, 0, reset)
             .contains("Limit type: concurrency.")
     );
+}
+
+#[test]
+fn owner_without_budget_or_rate_adds_no_scope() {
+    let mut p = principal();
+    p.key.policy = Some(LimitPolicy::default());
+    assert_eq!(scope_names(&p, mg(1)), ["team t1", "org o1"]);
+    p.key.policy = None;
+    assert_eq!(scope_names(&p, mg(1)), ["team t1", "org o1"]);
+}
+
+#[test]
+fn per_scope_headers_keep_only_the_tightest_of_equal_names() {
+    let usages = [
+        usage(ScopeKind::Tag, "a", 10, 5),
+        usage(ScopeKind::Tag, "b", 20, 2),
+        usage(ScopeKind::Tag, "c", 30, 9),
+        usage(ScopeKind::Key, "k", 1, 1),
+    ];
+    let h = render(&usages, true);
+    let names: Vec<&str> = h.per_scope.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "x-ratelimit-tag-limit-requests",
+            "x-ratelimit-tag-remaining-requests",
+            "x-ratelimit-api_key-limit-requests",
+            "x-ratelimit-api_key-remaining-requests",
+        ]
+    );
+    assert_eq!(
+        header(&h.per_scope, "x-ratelimit-tag-limit-requests"),
+        Some("20")
+    );
+    assert_eq!(
+        header(&h.per_scope, "x-ratelimit-tag-remaining-requests"),
+        Some("2")
+    );
+}
+
+#[test]
+fn rate_limit_message_uses_v3_names_and_names_the_resource() {
+    let reset: Timestamp = "2026-11-01T00:01:00Z".parse().unwrap();
+    let g = mg(1);
+    let org_scope = LimitScope::owner(ScopeKind::Org, "o1");
+    assert!(
+        rate_limit_message(&org_scope, LimitKind::Requests, 1, 0, reset)
+            .starts_with("Rate limit exceeded for organization: o1. Limit type")
+    );
+    let model_scope =
+        LimitScope::owner(ScopeKind::Team, "t1").with_resource(ResourceRef::ModelGroup(g));
+    assert_eq!(
+        rate_limit_message(&model_scope, LimitKind::Tokens, 5, 1, reset),
+        format!(
+            "Rate limit exceeded for model_per_team: t1 on model_group {g}. Limit type: tokens. Current limit: 5, Remaining: 1. Limit resets at: 2026-11-01 00:01:00 UTC"
+        )
+    );
+}
+
+#[test]
+fn group_admission_rejects_shares_outside_zero_to_one() {
+    for bad in [
+        r#"{"priority_reservation":{"high":1.5}}"#,
+        r#"{"priority_reservation":{"high":-0.1}}"#,
+        r#"{"default_priority":1.01}"#,
+        r#"{"default_priority":-0.5}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<GroupAdmission>(bad).is_err(),
+            "{bad}"
+        );
+    }
+    let edge: GroupAdmission =
+        serde_json::from_str(r#"{"priority_reservation":{"a":0,"b":1},"default_priority":1}"#)
+            .unwrap();
+    assert_eq!(edge.default_priority, Decimal::ONE);
 }
