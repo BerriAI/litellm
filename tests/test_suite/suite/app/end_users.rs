@@ -2,12 +2,15 @@
 //! (design §6.1, §8.2, §11 EndUser row; plan Task 20, D15, D16, R1, R5).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use litellm_app::SystemClock;
 use litellm_app::config::{ReloadConfig, Reloader};
-use litellm_app::end_users::{EndUserCache, EndUserResolution};
+use litellm_app::end_users::{
+    EndUserCache, EndUserInvalidation, EndUserResolution, effective_policy,
+};
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::billing::{ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin};
 use litellm_domain::cost::bound::UpperBound;
@@ -34,7 +37,7 @@ use litellm_ports::billing::{
     PeriodAnchor,
 };
 use litellm_ports::config::{OrgConfig, SnapshotSource, TeamRow};
-use litellm_ports::end_users::{EndUserError, EndUserRepo, EndUserRow};
+use litellm_ports::end_users::{EndUserError, EndUserNotification, EndUserRepo, EndUserRow};
 use litellm_ports::limits::{AdmitOutcome, AdmitRequest, RateLimiter, ScopeRequest};
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry, LimitTarget, TenancyRepo};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
@@ -44,6 +47,7 @@ use litellm_test_suite::tenant::{FixtureIds, TenantFixture};
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
 use sqlx::PgPool;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
@@ -170,6 +174,15 @@ impl Env {
     }
 }
 
+/// An audit entry of the fixture user.
+fn audit(e: &Env) -> AuditEntry {
+    AuditEntry {
+        id: EventId::new(Ulid::new()),
+        actor_kind: AuditActorKind::User,
+        actor_id: e.tenant.user.to_string(),
+    }
+}
+
 fn ext(s: &str) -> EndUserRef {
     EndUserRef::new(s).unwrap()
 }
@@ -202,10 +215,16 @@ fn monthly_budget(hard: i64) -> LimitPolicy {
 }
 
 /// A one-operation admission of the fixture tenant attributed to `end_user`, with the end
-/// user's own budget as the only budget scope.
-fn admission(e: &Env, catalog: sqlx::types::Uuid, end_user: &EndUserRow) -> AdmissionBatch {
+/// user's effective budget (D15-a) as the only budget scope.
+fn admission(
+    e: &Env,
+    catalog: sqlx::types::Uuid,
+    org: &OrgConfig,
+    end_user: &EndUserRow,
+) -> AdmissionBatch {
     let request = RequestId::from_ulid(Ulid::new());
-    let budget = end_user.policy.as_ref().and_then(|p| p.budget).unwrap();
+    let effective = effective_policy(end_user, &org.org);
+    let budget = effective.policy.and_then(|p| p.budget).unwrap();
     AdmissionBatch {
         request_id: request,
         anchor: PeriodAnchor::Transaction,
@@ -222,7 +241,7 @@ fn admission(e: &Env, catalog: sqlx::types::Uuid, end_user: &EndUserRow) -> Admi
         budgets: vec![BudgetScope {
             scope: LimitScope::owner(ScopeKind::EndUser, end_user.id.to_string()),
             budget,
-            policy_version: end_user.version,
+            policy_version: effective.version,
         }],
         ops: vec![OperationSpec {
             key: OperationKey {
@@ -317,10 +336,10 @@ async fn unknown_user_is_created_before_admission() {
         );
         assert_eq!(row.org, e.org());
         assert_eq!(row.external_id, ext("new-user"));
+        assert_eq!(row.policy, None, "inherits the org default (D15-a)");
         assert_eq!(
-            row.policy,
-            Some(monthly_budget(100)),
-            "bound to the org default"
+            effective_policy(&row, &org.org).policy,
+            Some(&monthly_budget(100))
         );
         assert!(!row.blocked);
         assert_eq!(e.end_user_rows().await, 1);
@@ -372,7 +391,7 @@ async fn unknown_user_is_created_before_admission() {
 
         // The PG admission carries the same id and writes no end-user statement (R1).
         let admitted = billing(&e)
-            .admit(admission(&e, catalog, &row))
+            .admit(admission(&e, catalog, &org, &row))
             .await
             .unwrap();
         let admit = cap.closed("billing.admit_txn");
@@ -521,7 +540,7 @@ async fn default_zero_budget_never_reaches_upstream() {
                 .unwrap(),
         );
         let scope = LimitScope::owner(ScopeKind::EndUser, row.id.to_string());
-        match billing(&e).admit(admission(&e, catalog, &row)).await {
+        match billing(&e).admit(admission(&e, catalog, &org, &row)).await {
             Err(AdmitError::BudgetExceeded { scope: s, .. }) => assert_eq!(s, scope),
             other => panic!("expected BudgetExceeded, got {other:?}"),
         }
@@ -541,16 +560,29 @@ async fn default_zero_budget_never_reaches_upstream() {
 async fn auto_create_disabled_is_403() {
     bounded(async {
         let e = env("end_users_auto_create_off", 2).await;
+        let existing = e
+            .repo
+            .resolve_end_user(e.org(), &ext("known"))
+            .await
+            .unwrap();
         e.set_org(100_000, false, None).await;
         let (org, team) = e.config().await;
+        let cache = e.cache();
         assert_eq!(
-            e.cache()
+            cache
                 .resolve(&org, &team, None, &body_user("stranger"))
                 .await,
             Err(EndUserError::AutoCreateDisabled)
         );
-        assert_eq!(e.end_user_rows().await, 0);
-        assert_eq!(e.used().await, 0);
+        let row = known(
+            cache
+                .resolve(&org, &team, None, &body_user("known"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(row, existing, "an existing end user still resolves");
+        assert_eq!(e.end_user_rows().await, 1);
+        assert_eq!(e.used().await, 1);
         e.close().await;
     })
     .await;
@@ -641,11 +673,41 @@ async fn policy_change_evicts_cache() {
                 .unwrap(),
         );
         assert!(!row.blocked);
-        e.repo.block(e.org(), &ext("u1"), true).await.unwrap();
+        e.repo
+            .block(&audit(&e), e.org(), &ext("u1"), true)
+            .await
+            .unwrap();
 
         let blocked = wait_until(&cache, &org, &team, |r| r.blocked).await;
         assert_eq!(blocked.id, row.id);
         assert_eq!(blocked.version, row.version + 1);
+
+        // The block is audited in its transaction; blocking again writes nothing.
+        e.repo
+            .block(&audit(&e), e.org(), &ext("u1"), true)
+            .await
+            .unwrap();
+        let audited = sqlx::query!(
+            r#"SELECT a.action, a.target_id, a.org_id, count(o.event_id) AS "events!"
+                 FROM audit_log a LEFT JOIN event_outbox o
+                   ON o.event_id = a.id AND o.kind = 'admin_audit'
+                WHERE a.target_kind = 'end_user'
+                GROUP BY a.id, a.action, a.target_id, a.org_id"#
+        )
+        .fetch_all(&e.pool)
+        .await
+        .unwrap();
+        assert_eq!(audited.len(), 1);
+        assert_eq!(audited[0].action, "end_user.block");
+        assert_eq!(audited[0].target_id, row.id.to_string());
+        assert_eq!(audited[0].org_id, Some(to_uuid(e.tenant.org)));
+        assert_eq!(audited[0].events, 1);
+        assert_eq!(
+            e.repo
+                .block(&audit(&e), e.org(), &ext("nobody"), true)
+                .await,
+            Err(EndUserError::NotFound)
+        );
 
         // The limit-policy write of the tenancy use case notifies in its transaction as well.
         let revision = sqlx::query_scalar!(
@@ -655,14 +717,9 @@ async fn policy_change_evicts_cache() {
         .fetch_one(&e.pool)
         .await
         .unwrap();
-        let audit = AuditEntry {
-            id: EventId::new(Ulid::new()),
-            actor_kind: AuditActorKind::User,
-            actor_id: e.tenant.user.to_string(),
-        };
         let version = PgTenancyRepo::new(&e.pools)
             .set_limit_policy(
-                &audit,
+                &audit(&e),
                 LimitTarget::EndUser(row.id),
                 Some(&monthly_budget(5)),
                 blocked.version,
@@ -684,6 +741,297 @@ async fn policy_change_evicts_cache() {
         token.cancel();
         task.await.unwrap();
         follower.await.unwrap();
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(pg_heavy)]
+async fn deleted_or_missing_org_is_not_found() {
+    bounded(async {
+        let e = env("end_users_org_gone", 2).await;
+        assert_eq!(
+            e.repo
+                .resolve_end_user(OrgId::new(Ulid::new()), &ext("u1"))
+                .await,
+            Err(EndUserError::NotFound)
+        );
+
+        // A deletion holds the organization row; the resolve waits on it, re-checks the row
+        // after the deletion commits, and creates nothing.
+        let org = to_uuid(e.tenant.org);
+        let mut deletion = e.pool.begin().await.unwrap();
+        sqlx::query_scalar!("SELECT id FROM organizations WHERE id = $1 FOR UPDATE", org)
+            .fetch_one(&mut *deletion)
+            .await
+            .unwrap();
+        let resolving = {
+            let repo = e.repo.clone();
+            let org = e.org();
+            tokio::spawn(async move { repo.resolve_end_user(org, &ext("u1")).await })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let waiting = sqlx::query_scalar!(
+                r#"SELECT count(*) AS "n!" FROM pg_stat_activity
+                    WHERE datname = current_database() AND wait_event_type = 'Lock'
+                      AND application_name = 'litellm-test-end-users'"#
+            )
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+            if waiting == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "resolve never waited"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        sqlx::query!(
+            "UPDATE organizations SET deleted_at = now() WHERE id = $1",
+            org
+        )
+        .execute(&mut *deletion)
+        .await
+        .unwrap();
+        deletion.commit().await.unwrap();
+        assert_eq!(resolving.await.unwrap(), Err(EndUserError::NotFound));
+        assert_eq!(e.end_user_rows().await, 0);
+        assert_eq!(e.used().await, 0);
+        assert_eq!(
+            e.repo.resolve_end_user(e.org(), &ext("u2")).await,
+            Err(EndUserError::NotFound)
+        );
+        assert_eq!(e.end_user_rows().await, 0);
+        assert_eq!(e.used().await, 0);
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn follow_clears_on_lag_and_on_close() {
+    bounded(async {
+        let e = env("end_users_follow", 2).await;
+        let (org, team) = e.config().await;
+        let cache = e.cache();
+        let cap = SpanCapture::install();
+        known(
+            cache
+                .resolve(&org, &team, None, &body_user("u1"))
+                .await
+                .unwrap(),
+        );
+        known(
+            cache
+                .resolve(&org, &team, None, &body_user("u1"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(cap.closed("end_users.get").len(), 1);
+
+        // Two evictions of other users into a one-slot channel: the follower lags.
+        let (feed, rx) = tokio::sync::broadcast::channel(1);
+        for other in ["other-1", "other-2"] {
+            feed.send(EndUserInvalidation::Evict(EndUserNotification {
+                org: e.org(),
+                external_id: ext(other),
+            }))
+            .unwrap();
+        }
+        let driver = async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while cap.closed("end_users.get").len() < 2 {
+                assert!(tokio::time::Instant::now() < deadline, "lag never cleared");
+                known(
+                    cache
+                        .resolve(&org, &team, None, &body_user("u1"))
+                        .await
+                        .unwrap(),
+                );
+                tokio::task::yield_now().await;
+            }
+            drop(feed);
+        };
+        tokio::join!(cache.follow(rx, CancellationToken::new()), driver);
+        assert_eq!(cap.closed("end_users.get").len(), 2, "lagging cleared once");
+
+        // The feed closed: the follower cleared before returning.
+        known(
+            cache
+                .resolve(&org, &team, None, &body_user("u1"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(cap.closed("end_users.get").len(), 3);
+        drop(cap);
+        e.close().await;
+    })
+    .await;
+}
+
+/// Lets a test run an eviction while a lookup is between its read and its cache insert.
+struct Racing {
+    inner: PgEndUserRepo,
+    gets: Arc<AtomicUsize>,
+    hook: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+}
+
+impl EndUserRepo for Racing {
+    async fn get(&self, org: OrgId, ext: &EndUserRef) -> Result<Option<EndUserRow>, EndUserError> {
+        let found = self.inner.get(org, ext).await;
+        self.gets.fetch_add(1, Ordering::SeqCst);
+        let hook = self.hook.lock().unwrap().take();
+        if let Some((reached, resume)) = hook {
+            reached.send(()).unwrap();
+            resume.await.unwrap();
+        }
+        found
+    }
+
+    async fn resolve_end_user(
+        &self,
+        org: OrgId,
+        ext: &EndUserRef,
+    ) -> Result<EndUserRow, EndUserError> {
+        self.inner.resolve_end_user(org, ext).await
+    }
+
+    async fn block(
+        &self,
+        audit: &AuditEntry,
+        org: OrgId,
+        ext: &EndUserRef,
+        blocked: bool,
+    ) -> Result<(), EndUserError> {
+        self.inner.block(audit, org, ext, blocked).await
+    }
+}
+
+#[tokio::test]
+async fn eviction_racing_a_lookup_is_not_cached() {
+    bounded(async {
+        let e = env("end_users_evict_race", 2).await;
+        e.repo.resolve_end_user(e.org(), &ext("u1")).await.unwrap();
+        let (org, team) = e.config().await;
+        let gets = Arc::new(AtomicUsize::new(0));
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        let cache = EndUserCache::new(
+            Racing {
+                inner: e.repo.clone(),
+                gets: Arc::clone(&gets),
+                hook: Mutex::new(Some((reached_tx, resume_rx))),
+            },
+            TTL,
+            1_000,
+        );
+        let evicting = async {
+            reached_rx.await.unwrap();
+            cache
+                .evict(&EndUserNotification {
+                    org: e.org(),
+                    external_id: ext("u1"),
+                })
+                .await;
+            resume_tx.send(()).unwrap();
+        };
+        let u1 = body_user("u1");
+        let (resolved, ()) = tokio::join!(cache.resolve(&org, &team, None, &u1), evicting);
+        known(resolved.unwrap());
+        assert_eq!(gets.load(Ordering::SeqCst), 1);
+        known(
+            cache
+                .resolve(&org, &team, None, &body_user("u1"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            gets.load(Ordering::SeqCst),
+            2,
+            "the raced entry was dropped"
+        );
+        known(
+            cache
+                .resolve(&org, &team, None, &body_user("u1"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            gets.load(Ordering::SeqCst),
+            2,
+            "cached by the unraced lookup"
+        );
+        e.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn org_default_reaches_inheriting_users() {
+    bounded(async {
+        let e = env("end_users_inherit", 2).await;
+        e.set_org(100_000, true, Some(&monthly_budget(10))).await;
+        let inheriting = e
+            .repo
+            .resolve_end_user(e.org(), &ext("inherit"))
+            .await
+            .unwrap();
+        let explicit = e
+            .repo
+            .resolve_end_user(e.org(), &ext("explicit"))
+            .await
+            .unwrap();
+        PgTenancyRepo::new(&e.pools)
+            .set_limit_policy(
+                &audit(&e),
+                LimitTarget::EndUser(explicit.id),
+                Some(&monthly_budget(7)),
+                explicit.version,
+            )
+            .await
+            .unwrap();
+        let (org, _) = e.config().await;
+        let explicit = e
+            .repo
+            .get(e.org(), &ext("explicit"))
+            .await
+            .unwrap()
+            .unwrap();
+        let before = effective_policy(&inheriting, &org.org);
+        assert_eq!(before.policy, Some(&monthly_budget(10)));
+        assert_eq!(before.version, inheriting.version + org.org.version);
+        assert_eq!(
+            effective_policy(&explicit, &org.org).policy,
+            Some(&monthly_budget(7))
+        );
+
+        sqlx::query!(
+            "UPDATE organizations SET end_user_default_policy = $2, version = version + 1
+              WHERE id = $1",
+            to_uuid(e.tenant.org),
+            serde_json::to_value(monthly_budget(20)).unwrap()
+        )
+        .execute(&e.pool)
+        .await
+        .unwrap();
+        let (org, _) = e.config().await;
+        let inheriting = e.repo.get(e.org(), &ext("inherit")).await.unwrap().unwrap();
+        let after = effective_policy(&inheriting, &org.org);
+        assert_eq!(inheriting.policy, None);
+        assert_eq!(after.policy, Some(&monthly_budget(20)));
+        assert!(
+            after.version > before.version,
+            "the copies are refreshed on admission"
+        );
+        assert_eq!(
+            effective_policy(&explicit, &org.org).policy,
+            Some(&monthly_budget(7)),
+            "an explicit policy is kept"
+        );
         e.close().await;
     })
     .await;

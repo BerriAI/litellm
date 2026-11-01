@@ -61,6 +61,18 @@ pub enum NotificationError {
     InvalidExternalId(String),
 }
 
+impl NotificationError {
+    /// The variant name, for logs that must not carry the payload's content.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            NotificationError::Json(_) => "json",
+            NotificationError::UnknownScope(_) => "unknown_scope",
+            NotificationError::InvalidOrgId(_) => "invalid_org_id",
+            NotificationError::InvalidExternalId(_) => "invalid_external_id",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct WireIncoming {
     scope: String,

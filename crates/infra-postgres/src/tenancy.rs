@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
+use litellm_domain::admission::end_user;
 use litellm_domain::authz::{Role, RoleGrant, RoleScope, Target};
 use litellm_domain::ids::{
     CredentialId, GrantId, MembershipId, ModelGroupId, OrgId, ProjectId, ServiceAccountId, TagId,
@@ -93,20 +94,29 @@ async fn bump_org(conn: &mut PgConnection, org: OrgId) -> Result<(), TenancyErro
 }
 
 /// What an audited write touched.
-struct Audited<'a> {
-    action: &'a str,
-    target_kind: &'a str,
-    target_id: String,
-    org: Option<OrgId>,
-    team: Option<TeamId>,
+pub(crate) struct Audited<'a> {
+    pub(crate) action: &'a str,
+    pub(crate) target_kind: &'a str,
+    pub(crate) target_id: String,
+    pub(crate) org: Option<OrgId>,
+    pub(crate) team: Option<TeamId>,
 }
 
-/// One statement: the `audit_log` row and its `admin_audit` outbox event (same id).
 async fn record(
     conn: &mut PgConnection,
     audit: &AuditEntry,
     what: Audited<'_>,
 ) -> Result<(), TenancyError> {
+    write_audit(conn, audit, what).await.map_err(persistence)
+}
+
+/// One statement: the `audit_log` row and its `admin_audit` outbox event (same id). Every
+/// audited administrative write (tenancy, end users) records through it.
+pub(crate) async fn write_audit(
+    conn: &mut PgConnection,
+    audit: &AuditEntry,
+    what: Audited<'_>,
+) -> Result<(), sqlx::Error> {
     sqlx::query!(
         "WITH a AS (
            INSERT INTO audit_log (id, actor_kind, actor_id, action, target_kind, target_id, org_id)
@@ -129,7 +139,6 @@ async fn record(
     .execute(conn)
     .await
     .map(|_| ())
-    .map_err(persistence)
 }
 
 async fn commit(tx: sqlx::Transaction<'_, sqlx::Postgres>) -> Result<(), TenancyError> {
@@ -492,7 +501,24 @@ impl TenancyRepo for PgTenancyRepo {
             }) => {
                 let version = u64::try_from(v).map_err(persistence)?;
                 let old = stored_policy(old)?;
-                refresh_copies(&mut tx, target, old.as_ref(), policy, version).await?;
+                let copies = match target {
+                    LimitTarget::EndUser(_) => {
+                        end_user_copies(&mut tx, org, old, policy, version).await?
+                    }
+                    _ => Copies {
+                        old,
+                        new: policy.cloned(),
+                        version,
+                    },
+                };
+                refresh_copies(
+                    &mut tx,
+                    target,
+                    copies.old.as_ref(),
+                    copies.new.as_ref(),
+                    copies.version,
+                )
+                .await?;
                 // End users are not part of the configuration snapshot: their change evicts the
                 // EndUser cache entry instead of bumping the organization (D16).
                 match target {
@@ -1370,6 +1396,40 @@ fn owner_scope(t: LimitTarget) -> LimitScope {
         LimitTarget::EndUser(id) => (ScopeKind::EndUser, id.to_string()),
     };
     LimitScope::owner(kind, id)
+}
+
+/// The policies and version a limit write refreshes the budget-account copies with.
+struct Copies {
+    old: Option<LimitPolicy>,
+    new: Option<LimitPolicy>,
+    version: u64,
+}
+
+/// An end user is held to its own policy, else its organization's default (D15-a): the copies
+/// follow the effective policies before and after the write, under the combined end-user and
+/// organization version. The organization row is read without a lock; a concurrent change of
+/// its default carries a higher combined version, which admission adopts (D5).
+async fn end_user_copies(
+    conn: &mut PgConnection,
+    org: OrgId,
+    old: Option<LimitPolicy>,
+    new: Option<&LimitPolicy>,
+    end_user_version: u64,
+) -> Result<Copies, TenancyError> {
+    let o = sqlx::query!(
+        "SELECT version, end_user_default_policy FROM organizations WHERE id = $1",
+        to_uuid(org.ulid())
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    let default = stored_policy(o.end_user_default_policy)?;
+    let org_version = u64::try_from(o.version).map_err(persistence)?;
+    Ok(Copies {
+        old: end_user::effective_policy(old.as_ref(), default.as_ref()).cloned(),
+        new: end_user::effective_policy(new, default.as_ref()).cloned(),
+        version: end_user::policy_version(end_user_version, org_version),
+    })
 }
 
 /// Writes the new limit copies (D5) into the entity's current-period accounts: the owner

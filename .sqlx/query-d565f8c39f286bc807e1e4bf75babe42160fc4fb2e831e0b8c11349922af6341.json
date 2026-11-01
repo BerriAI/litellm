@@ -1,0 +1,48 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH o AS (SELECT id, end_user_cap FROM organizations\n                       WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE),\n                q AS (SELECT used FROM org_end_user_quota\n                       WHERE org_id = (SELECT id FROM o) FOR UPDATE),\n                ins AS (INSERT INTO end_users (id, org_id, external_id)\n                        SELECT $2, $1, $3 FROM q, o\n                         WHERE q.used < o.end_user_cap\n                        ON CONFLICT (org_id, external_id) DO NOTHING\n                        RETURNING id, blocked, version),\n                upd AS (UPDATE org_end_user_quota SET used = used + 1\n                         WHERE org_id = $1 AND EXISTS (SELECT 1 FROM ins))\n           SELECT (SELECT id FROM ins) AS \"id?\", (SELECT blocked FROM ins) AS \"blocked?\",\n                  (SELECT version FROM ins) AS \"version?\",\n                  (SELECT used FROM q) AS \"used?\", (SELECT end_user_cap FROM o) AS \"cap?\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id?",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "blocked?",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 2,
+        "name": "version?",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "used?",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 4,
+        "name": "cap?",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "d565f8c39f286bc807e1e4bf75babe42160fc4fb2e831e0b8c11349922af6341"
+}

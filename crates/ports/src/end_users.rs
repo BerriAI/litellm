@@ -12,6 +12,7 @@ use litellm_domain::limits::LimitPolicy;
 use serde::Deserialize;
 
 use crate::config::NotificationError;
+use crate::tenancy::AuditEntry;
 
 /// PostgreSQL `LISTEN`/`NOTIFY` channel carrying [`EndUserNotification`] payloads; it shares the
 /// configuration listener's connection and never triggers a configuration reload (R5).
@@ -98,10 +99,13 @@ pub trait EndUserRepo: Send + Sync {
         ext: &EndUserRef,
     ) -> impl Future<Output = Result<EndUserRow, EndUserError>> + Send;
 
-    /// Sets `blocked`, increments `version` and notifies [`NOTIFY_CHANNEL`] in one transaction;
-    /// setting the current value writes and notifies nothing. `NotFound` for an unknown end user.
+    /// Sets `blocked`, increments `version`, records `audit` (`audit_log` row and its
+    /// `admin_audit` outbox event) and notifies [`NOTIFY_CHANNEL`] in one transaction; setting
+    /// the current value writes, audits and notifies nothing. `NotFound` for an unknown end user.
+    /// Authorization is the caller's (application layer).
     fn block(
         &self,
+        audit: &AuditEntry,
         org: OrgId,
         ext: &EndUserRef,
         blocked: bool,

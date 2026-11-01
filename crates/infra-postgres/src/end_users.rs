@@ -8,6 +8,7 @@
 use litellm_domain::ids::{EndUserId, EndUserRef, OrgId};
 use litellm_domain::limits::LimitPolicy;
 use litellm_ports::end_users::{EndUserError, EndUserRepo, EndUserRow, NOTIFY_CHANNEL};
+use litellm_ports::tenancy::AuditEntry;
 use sqlx::{PgConnection, PgPool};
 use tracing::Instrument;
 use tracing::field::Empty;
@@ -15,6 +16,7 @@ use uuid::Uuid;
 
 use crate::ids::{from_uuid, to_uuid};
 use crate::pools::PgPools;
+use crate::tenancy::{Audited, write_audit};
 
 /// [`EndUserRepo`] over the admission pool (request path) and the admin pool (writes).
 #[derive(Debug, Clone)]
@@ -105,26 +107,31 @@ struct Inserted {
     cap: Option<i32>,
 }
 
-/// S1 (D15): locks the organization's quota row, inserts the identity with the organization's
-/// default policy while `used < end_user_cap`, and counts it only when this call inserted it.
+/// S1 (D15, lock order C2: organization, then its quota row): takes `FOR KEY SHARE` on the live
+/// organization row, which is re-checked after waiting under READ COMMITTED, so an organization
+/// deleted concurrently yields no row and nothing is created or counted; then locks the quota
+/// row (its key comes from the organization CTE, so the organization is locked first), inserts
+/// the identity while `used < end_user_cap` with no policy of its own (it inherits the
+/// organization default, D15-a), and counts it only when this call inserted it.
 async fn insert_counted(
     conn: &mut PgConnection,
     org: OrgId,
     ext: &EndUserRef,
 ) -> Result<Inserted, EndUserError> {
     let r = sqlx::query!(
-        r#"WITH q AS (SELECT used FROM org_end_user_quota WHERE org_id = $1 FOR UPDATE),
-                o AS (SELECT end_user_cap, end_user_default_policy FROM organizations
-                       WHERE id = $1 AND deleted_at IS NULL),
-                ins AS (INSERT INTO end_users (id, org_id, external_id, limit_policy)
-                        SELECT $2, $1, $3, o.end_user_default_policy FROM q, o
+        r#"WITH o AS (SELECT id, end_user_cap FROM organizations
+                       WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE),
+                q AS (SELECT used FROM org_end_user_quota
+                       WHERE org_id = (SELECT id FROM o) FOR UPDATE),
+                ins AS (INSERT INTO end_users (id, org_id, external_id)
+                        SELECT $2, $1, $3 FROM q, o
                          WHERE q.used < o.end_user_cap
                         ON CONFLICT (org_id, external_id) DO NOTHING
-                        RETURNING id, limit_policy, blocked, version),
+                        RETURNING id, blocked, version),
                 upd AS (UPDATE org_end_user_quota SET used = used + 1
                          WHERE org_id = $1 AND EXISTS (SELECT 1 FROM ins))
-           SELECT (SELECT id FROM ins) AS "id?", (SELECT limit_policy FROM ins) AS "policy?",
-                  (SELECT blocked FROM ins) AS "blocked?", (SELECT version FROM ins) AS "version?",
+           SELECT (SELECT id FROM ins) AS "id?", (SELECT blocked FROM ins) AS "blocked?",
+                  (SELECT version FROM ins) AS "version?",
                   (SELECT used FROM q) AS "used?", (SELECT end_user_cap FROM o) AS "cap?""#,
         to_uuid(org.ulid()),
         to_uuid(ulid::Ulid::new()),
@@ -135,7 +142,7 @@ async fn insert_counted(
     .map_err(persistence)?;
     let inserted = match (r.id, r.blocked, r.version) {
         (Some(id), Some(blocked), Some(version)) => {
-            Some(row(org, ext, id, r.policy, blocked, version)?)
+            Some(row(org, ext, id, None, blocked, version)?)
         }
         _ => None,
     };
@@ -189,24 +196,27 @@ async fn resolve(
         tracing::info!(org = %org, end_user = %created.id, "end user created");
         return Ok(created);
     }
-    // Not inserted: either the identity exists (created concurrently, counted by its creator)
-    // or the organization is at its cap.
+    // Not inserted: the organization is gone (deleted or never existed), or the identity exists
+    // (created concurrently, counted by its creator), or the organization is at its cap.
+    let (Some(used), Some(cap)) = (inserted.used, inserted.cap) else {
+        return Err(EndUserError::NotFound);
+    };
     let existing = select(&mut tx, org, ext).await?;
     *statements += 1;
     if let Some(found) = existing {
         tx.commit().await.map_err(persistence)?;
         return Ok(found);
     }
-    match (inserted.used, inserted.cap) {
-        (Some(used), Some(cap)) if used >= cap => {
-            capacity_alert(&mut tx, org, used, cap).await?;
-            *statements += 1;
-            tx.commit().await.map_err(persistence)?;
-            tracing::warn!(org = %org, used, cap, "end-user capacity exceeded");
-            Err(EndUserError::CapacityExceeded)
-        }
-        _ => Err(EndUserError::NotFound),
+    if used < cap {
+        // Below the cap the insert can only have conflicted with an existing row, which the
+        // lookup did not find: it was removed in between.
+        return Err(EndUserError::NotFound);
     }
+    capacity_alert(&mut tx, org, used, cap).await?;
+    *statements += 1;
+    tx.commit().await.map_err(persistence)?;
+    tracing::warn!(org = %org, used, cap, "end-user capacity exceeded");
+    Err(EndUserError::CapacityExceeded)
 }
 
 impl EndUserRepo for PgEndUserRepo {
@@ -234,7 +244,13 @@ impl EndUserRepo for PgEndUserRepo {
         result
     }
 
-    async fn block(&self, org: OrgId, ext: &EndUserRef, blocked: bool) -> Result<(), EndUserError> {
+    async fn block(
+        &self,
+        audit: &AuditEntry,
+        org: OrgId,
+        ext: &EndUserRef,
+        blocked: bool,
+    ) -> Result<(), EndUserError> {
         let mut tx = self.admin.begin().await.map_err(persistence)?;
         let found = sqlx::query!(
             r#"WITH cur AS (SELECT id, blocked FROM end_users
@@ -253,6 +269,20 @@ impl EndUserRepo for PgEndUserRepo {
         .ok_or(EndUserError::NotFound)?;
         if found.changed {
             let id = EndUserId::new(from_uuid(found.id));
+            let what = Audited {
+                action: if blocked {
+                    "end_user.block"
+                } else {
+                    "end_user.unblock"
+                },
+                target_kind: "end_user",
+                target_id: id.to_string(),
+                org: Some(org),
+                team: None,
+            };
+            write_audit(&mut tx, audit, what)
+                .await
+                .map_err(persistence)?;
             notify_end_user(&mut tx, org, id)
                 .await
                 .map_err(persistence)?;

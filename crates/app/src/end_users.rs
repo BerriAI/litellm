@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use litellm_domain::admission::end_user::{
-    DEFAULT_SOURCES, EndUserSource, RequestIdentities, pick_end_user,
+    self, DEFAULT_SOURCES, EndUserSource, RequestIdentities, pick_end_user,
 };
 use litellm_domain::ids::{EndUserRef, OrgId};
-use litellm_ports::config::{OrgConfig, TeamRow};
+use litellm_domain::limits::LimitPolicy;
+use litellm_ports::config::{OrgConfig, OrgRow, TeamRow};
 use litellm_ports::end_users::{EndUserError, EndUserNotification, EndUserRepo, EndUserRow};
 use moka::future::Cache;
 use tokio::sync::broadcast;
@@ -36,11 +37,31 @@ pub enum EndUserResolution {
     Known(Arc<EndUserRow>),
 }
 
+/// The policy an end user is held to and the `policy_version` of its budget-account limit copies
+/// (D15-a): the end user's own policy, else the organization's default end-user policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectivePolicy<'a> {
+    pub policy: Option<&'a LimitPolicy>,
+    pub version: u64,
+}
+
+/// The effective policy of `row`, an end user of `org` (computed at use time, never stored).
+pub fn effective_policy<'a>(row: &'a EndUserRow, org: &'a OrgRow) -> EffectivePolicy<'a> {
+    EffectivePolicy {
+        policy: end_user::effective_policy(
+            row.policy.as_ref(),
+            org.end_user_default_policy.as_ref(),
+        ),
+        version: end_user::policy_version(row.version, org.version),
+    }
+}
+
 /// Instance cache of end users keyed by `(org, external_id)` (D16).
 pub struct EndUserCache<R: EndUserRepo> {
     repo: R,
     cache: Cache<(OrgId, EndUserRef), Arc<EndUserRow>>,
-    /// Incremented by every eviction; a lookup that raced an eviction is not cached.
+    /// Incremented by every eviction before it invalidates; a lookup that raced an eviction
+    /// drops the entry it inserted.
     epoch: AtomicU64,
 }
 
@@ -92,8 +113,11 @@ impl<R: EndUserRepo> EndUserCache<R> {
             }
             None => return Err(EndUserError::AutoCreateDisabled),
         });
-        if self.epoch.load(Ordering::Acquire) == epoch {
-            self.cache.insert(key, Arc::clone(&row)).await;
+        // Insert first, then re-check: `evict` and `clear` bump the epoch before they invalidate,
+        // so an eviction that raced this lookup either sees the inserted entry or is seen here.
+        self.cache.insert(key.clone(), Arc::clone(&row)).await;
+        if self.epoch.load(Ordering::Acquire) != epoch {
+            self.cache.invalidate(&key).await;
         }
         Ok(EndUserResolution::Known(row))
     }
