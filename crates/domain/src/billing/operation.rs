@@ -155,6 +155,14 @@ pub enum BillingOutcome {
     AlreadyFinal(BillingOpState),
 }
 
+impl BillingOutcome {
+    /// A repeated terminal event is an idempotent success: the caller returns
+    /// the existing result instead of treating it as an invalid transition (M2).
+    pub fn is_already_final(&self) -> bool {
+        matches!(self, Self::AlreadyFinal(_))
+    }
+}
+
 /// `from = None` means the operation does not exist yet.
 ///
 /// Under `SettlementContract::PriceContract` (priced MCP tool, §8.10.16) every

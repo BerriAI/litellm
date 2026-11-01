@@ -140,6 +140,8 @@ define_ulid_id!(
     EventId,
     CatalogVersionId,
     InstanceId,
+    EndUserId,
+    MembershipId,
 );
 
 /// External end-user identifier supplied by the caller (spec §6.1).

@@ -119,6 +119,7 @@ fn policy_json_round_trip_with_resource_budget_pairs() {
             tpm_basis: TpmBasis::Output,
             max_concurrency: Some(4),
             tpd: None,
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -208,7 +209,10 @@ fn valid_policy_round_trips_through_validating_deserialization() {
     let text = r#"{"budget":{"hard_limit":"10","soft_limit":"10","period":"month"},"rate":{"rpm":1,"tpm":null,"tpm_basis":"input","max_concurrency":null,"tpd":7},"resource_budgets":[]}"#;
     let p: LimitPolicy = serde_json::from_str(text).unwrap();
     assert_eq!(p.budget, Some(budget(Some("10"), Some("10"))));
-    assert_eq!(serde_json::to_string(&p).unwrap(), text);
+    // A P1-shaped policy reads; writing it back adds the P2 fields with their defaults.
+    let written = r#"{"budget":{"hard_limit":"10","soft_limit":"10","period":"month"},"rate":{"rpm":1,"tpm":null,"tpm_basis":"input","max_concurrency":null,"tpd":7,"enforce":"always","count_cache_read":false},"resource_budgets":[],"resource_rates":[]}"#;
+    assert_eq!(serde_json::to_string(&p).unwrap(), written);
+    assert_eq!(serde_json::from_str::<LimitPolicy>(written).unwrap(), p);
 }
 
 #[rstest::rstest]
