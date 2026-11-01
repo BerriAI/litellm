@@ -140,8 +140,10 @@ fn print_report(doc: &CatalogDocument) {
     }
 }
 
-/// Writes `bytes` to a temporary file next to `target` and renames it over `target`. On any
-/// failure the temporary file is removed and `target` is left as it was.
+/// Writes `bytes` to a temporary file next to `target` and renames it over `target`, then (on
+/// unix) fsyncs the parent directory so the rename survives a crash. On any failure before the
+/// rename the temporary file is removed and `target` is left as it was; a directory fsync
+/// failure is returned after the rename, when `target` already holds the new content.
 pub fn write_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let name = target.file_name().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no file name")
@@ -164,5 +166,19 @@ pub fn write_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
         return Err(error);
     }
+    sync_parent_dir(target)
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(target: &Path) -> std::io::Result<()> {
+    let dir = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_target: &Path) -> std::io::Result<()> {
     Ok(())
 }
