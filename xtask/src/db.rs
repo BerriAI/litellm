@@ -10,6 +10,8 @@ use url::Url;
 
 use crate::XtaskError;
 
+const PG_ADMIN_VAR: &str = "LITELLM_TEST_PG_ADMIN_URL";
+const SCHEMA_PATH: &str = "scripts/schema.sql";
 const PREFIX: &str = "litellm_rust_";
 const TAG_LEN: usize = 8;
 const ULID_LEN: usize = 26;
@@ -119,4 +121,54 @@ fn run(mut cmd: Command, program: &'static str) -> Result<(), XtaskError> {
         status: out.status.code().unwrap_or(-1),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     })
+}
+
+/// Hex SHA-256 of the bytes of `scripts/schema.sql`.
+pub fn schema_sha256(root: &Path) -> Result<String, XtaskError> {
+    Ok(hex::encode(Sha256::digest(std::fs::read(
+        root.join(SCHEMA_PATH),
+    )?)))
+}
+
+/// Drops and recreates `target`, then applies `scripts/schema.sql` in one transaction with
+/// its hash recorded in `schema_meta`.
+pub fn reset(root: &Path, target: &DbTarget) -> Result<(), XtaskError> {
+    assert_owned_name(&target.name)?;
+    let hash = schema_sha256(root)?;
+    drop(target)?;
+    create(target, None)?;
+    let mut cmd = Command::new("psql");
+    cmd.args(["-X", "-q", "-1", "-v", "ON_ERROR_STOP=1", "-v"])
+        .arg(format!("schema_sha256={hash}"))
+        .arg("-f")
+        .arg(root.join(SCHEMA_PATH))
+        .arg(target.url().as_str());
+    run(cmd, "psql")
+}
+
+/// The owned database of `kind` for the workspace at `root`, reached through the admin URL in
+/// `LITELLM_TEST_PG_ADMIN_URL`.
+pub fn target_from_env(root: &Path, kind: &DbKind) -> Result<DbTarget, XtaskError> {
+    let raw = std::env::var(PG_ADMIN_VAR).map_err(|_| XtaskError::MissingEnv(PG_ADMIN_VAR))?;
+    Ok(DbTarget {
+        admin_url: Url::parse(&raw)?,
+        name: owned_db_name(&workspace_tag(root)?, kind),
+    })
+}
+
+/// Rebuilds the dev database from `scripts/schema.sql`, then regenerates (or with `check`
+/// verifies) the offline `.sqlx` metadata of every query in the workspace against it.
+pub fn sqlx_prepare(root: &Path, check: bool) -> Result<(), XtaskError> {
+    let dev = target_from_env(root, &DbKind::Dev)?;
+    reset(root, &dev)?;
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(root)
+        .args(["sqlx", "prepare", "--workspace"]);
+    if check {
+        cmd.arg("--check");
+    }
+    cmd.args(["--", "--all-targets", "--profile", "release-fast"])
+        .env("DATABASE_URL", dev.url().as_str())
+        .env("SQLX_OFFLINE", "false");
+    run(cmd, "cargo sqlx prepare")
 }

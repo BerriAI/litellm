@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/util", "crates/domain", "xtask", "tests/test_suite"]
+members = ["crates/util", "crates/domain", "crates/infra-postgres", "xtask", "tests/test_suite"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,13 +12,16 @@ publish = false
 [workspace.dependencies]
 litellm-util = { path = "crates/util" }
 litellm-domain = { path = "crates/domain" }
+litellm-infra-postgres = { path = "crates/infra-postgres" }
 xtask = { path = "xtask" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip", "arbitrary_precision"] }
 thiserror = "2.0"
 rust_decimal = { version = "1.41", features = ["serde", "serde-arbitrary-precision"] }
 jiff = { version = "0.2.37", default-features = false, features = ["std", "serde", "tzdb-bundle-always"] }
-ulid = { version = "1", features = ["serde"] }
+ulid = { version = "1", features = ["serde", "uuid"] }
+uuid = "1"
+sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-native-roots", "macros", "uuid", "json", "rust_decimal"] }
 subtle = "2.6"
 veil = "0.3.0"
 fancy-regex = "0.19.2"

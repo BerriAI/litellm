@@ -1,0 +1,24 @@
+[package]
+name = "litellm-infra-postgres"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+sqlx.workspace = true
+uuid.workspace = true
+ulid.workspace = true
+jiff.workspace = true
+thiserror.workspace = true
+litellm-domain.workspace = true
+litellm-util.workspace = true
+
+[build-dependencies]
+sha2.workspace = true
+hex.workspace = true

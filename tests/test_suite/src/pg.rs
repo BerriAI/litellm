@@ -1,8 +1,18 @@
 //! Per-test PostgreSQL databases inside the owned `litellm_rust_*` namespace.
 
+use std::sync::{Mutex, PoisonError};
+
+use sqlx::{PgPool, postgres::PgPoolOptions};
 use xtask::db::{DbKind, DbTarget, owned_db_name};
 
-use crate::{SupportError, check_case, env::TestEnv};
+use crate::{SupportError, check_case, env::TestEnv, workspace_root};
+
+/// Whether this process already rebuilt the template database. The lock is also held while a
+/// case database is cloned, because `createdb -T` needs exclusive access to the template.
+static TEMPLATE_BUILT: Mutex<bool> = Mutex::new(false);
+
+/// Connection cap per test pool; the shared server has a limited `max_connections` budget.
+const POOL_MAX_CONNECTIONS: u32 = 2;
 
 /// A freshly created database, dropped when the value is dropped.
 #[derive(Debug)]
@@ -21,6 +31,38 @@ impl TestDb {
         };
         xtask::db::create(&target, None)?;
         Ok(TestDb { target })
+    }
+
+    /// Creates a uniquely named database cloned from the template holding `scripts/schema.sql`.
+    /// The first call in a process rebuilds the template from the current schema file.
+    pub fn fresh(case: &str) -> Result<TestDb, SupportError> {
+        check_case(case)?;
+        let env = TestEnv::get()?;
+        let template = DbTarget {
+            admin_url: env.pg_admin_url.clone(),
+            name: owned_db_name(&env.workspace_tag, &DbKind::Template),
+        };
+        let target = DbTarget {
+            admin_url: env.pg_admin_url.clone(),
+            name: owned_db_name(&env.workspace_tag, &DbKind::Case(ulid::Ulid::new())),
+        };
+        let mut built = TEMPLATE_BUILT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !*built {
+            xtask::db::reset(&workspace_root(), &template)?;
+            *built = true;
+        }
+        xtask::db::create(&target, Some(&template.name))?;
+        Ok(TestDb { target })
+    }
+
+    /// A pool of at most two connections to this database.
+    pub async fn pool(&self) -> Result<PgPool, SupportError> {
+        Ok(PgPoolOptions::new()
+            .max_connections(POOL_MAX_CONNECTIONS)
+            .connect(self.target.url().as_str())
+            .await?)
     }
 
     /// Connection URL of this database.

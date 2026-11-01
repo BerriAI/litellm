@@ -1,0 +1,82 @@
+use ::xtask::XtaskError;
+use ::xtask::db::{DbTarget, reset, schema_sha256};
+use litellm_infra_postgres::schema::SCHEMA_SHA256;
+use litellm_test_suite::{env::TestEnv, workspace_root};
+use serde_json::Value;
+
+#[test]
+fn embedded_schema_hash_matches_file() {
+    assert_eq!(
+        SCHEMA_SHA256,
+        schema_sha256(&workspace_root()).unwrap(),
+        "scripts/schema.sql changed but litellm-infra-postgres was not rebuilt"
+    );
+}
+
+#[test]
+fn reset_refuses_foreign_database() {
+    let target = DbTarget {
+        admin_url: TestEnv::get().unwrap().pg_admin_url.clone(),
+        name: "litellm_rust_test".into(),
+    };
+    assert!(matches!(
+        reset(&workspace_root(), &target),
+        Err(XtaskError::ForeignDatabase(name)) if name == "litellm_rust_test"
+    ));
+    let out = std::process::Command::new("psql")
+        .args(["-Atc", "select 1", target.url().as_str()])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "1");
+}
+
+#[test]
+fn repository_has_no_migration_artifacts() {
+    let root = workspace_root();
+    assert!(!root.join("migrations").exists());
+    let out = std::process::Command::new("cargo")
+        .args(["metadata", "--format-version", "1", "--locked"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let meta: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let packages = meta["packages"].as_array().unwrap();
+    let name_of = |id: &str| {
+        packages
+            .iter()
+            .find(|p| p["id"] == id)
+            .map(|p| p["name"].as_str().unwrap().to_owned())
+    };
+    assert!(
+        packages.iter().all(|p| p["name"] != "sqlx-migrate"),
+        "sqlx-migrate is in the dependency graph"
+    );
+    // `sqlx-macros-core` unconditionally turns on `migrate` in sqlx-core and the driver crates
+    // (sqlx 0.8.6 Cargo.toml), so those internals always carry it. What decides whether the
+    // `migrate!`/`Migrator` API is reachable are the crates that expose it, which must stay off.
+    let mut checked = Vec::new();
+    for node in meta["resolve"]["nodes"].as_array().unwrap() {
+        let name = name_of(node["id"].as_str().unwrap()).unwrap();
+        if !["sqlx", "sqlx-macros", "sqlx-macros-core"].contains(&name.as_str()) {
+            continue;
+        }
+        let features: Vec<&str> = node["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap())
+            .collect();
+        assert!(
+            !features.contains(&"migrate"),
+            "{name} enables `migrate`: {features:?}"
+        );
+        checked.push(name);
+    }
+    checked.sort();
+    assert_eq!(checked, ["sqlx", "sqlx-macros", "sqlx-macros-core"]);
+}
