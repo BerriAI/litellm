@@ -83,6 +83,15 @@ fn ciphertext_swapped_between_records_fails() {
     std::mem::swap(&mut a.ciphertext, &mut b.ciphertext);
     assert_eq!(keys.open(&a, &aad_a).unwrap_err(), EnvelopeError::Decrypt);
     assert_eq!(keys.open(&b, &aad_b).unwrap_err(), EnvelopeError::Decrypt);
+
+    // Same AAD: only the per-record DEK can reject the swapped ciphertext.
+    let same = aad();
+    let mut c = keys.seal(&kek_id("k1"), &same, b"secret-c").unwrap();
+    let mut d = keys.seal(&kek_id("k1"), &same, b"secret-d").unwrap();
+    assert_eq!(keys.open(&c, &same).unwrap().as_slice(), b"secret-c");
+    std::mem::swap(&mut c.ciphertext, &mut d.ciphertext);
+    assert_eq!(keys.open(&c, &same).unwrap_err(), EnvelopeError::Decrypt);
+    assert_eq!(keys.open(&d, &same).unwrap_err(), EnvelopeError::Decrypt);
 }
 
 #[test]
