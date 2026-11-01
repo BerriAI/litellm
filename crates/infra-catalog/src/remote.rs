@@ -117,6 +117,19 @@ impl RemoteCatalogSource {
     /// pooled client.
     pub fn new(http: &HttpClients, cfg: RefreshSourceConfig) -> Result<Self, CatalogSourceError> {
         cfg.retry.validate()?;
+        if cfg.max_bytes == 0 {
+            return Err(config("max_bytes must be positive"));
+        }
+        // The URL is persisted as the version's source: it must not carry secrets.
+        if cfg.url.query().is_some()
+            || cfg.url.fragment().is_some()
+            || !cfg.url.username().is_empty()
+            || cfg.url.password().is_some()
+        {
+            return Err(config(
+                "catalog url must not have a query, fragment or userinfo",
+            ));
+        }
         let expected_sha256 = cfg
             .expected_sha256
             .as_deref()
@@ -264,7 +277,7 @@ fn check_pinned(url: &Url, commit: &str) -> Result<(), CatalogSourceError> {
     let well_formed = url.scheme() == "https"
         && url.host_str() == Some(PINNED_HOST)
         && url.port().is_none()
-        && matches!(segments.as_slice(), [_, _, _, path, ..] if !path.is_empty());
+        && matches!(segments.as_slice(), [owner, repo, _, path, ..] if ![owner, repo, path].iter().any(|s| s.is_empty()));
     if !well_formed {
         return Err(config(
             "pinned_commit requires an https://raw.githubusercontent.com/<owner>/<repo>/<commit>/<path> url",

@@ -79,13 +79,7 @@ impl CatalogStore for PgCatalogStore {
         .await
         .map_err(db)?;
         if !has_active {
-            sqlx::query!(
-                "UPDATE catalog_versions SET is_active = true, activated_at = now() WHERE id = $1",
-                id
-            )
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
+            mark_active(&mut tx, id).await?;
             bump(&mut tx, &ConfigScope::Global)
                 .await
                 .map_err(|e| CatalogStoreError::Db(e.to_string()))?;
@@ -132,16 +126,7 @@ impl CatalogStore for PgCatalogStore {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
-            sqlx::query!(
-                "UPDATE catalog_versions SET is_active = true, \
-                 activated_at = timestamptz 'epoch' + $2::bigint * interval '1 microsecond' \
-                 WHERE id = $1",
-                id,
-                ts_to_micros(jiff::Timestamp::now())
-            )
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
+            mark_active(&mut tx, id).await?;
             bump(&mut tx, &ConfigScope::Global)
                 .await
                 .map_err(|e| CatalogStoreError::Db(e.to_string()))?;
@@ -149,6 +134,21 @@ impl CatalogStore for PgCatalogStore {
         tx.commit().await.map_err(db)?;
         Ok(CatalogVersionId::new(from_uuid(id)))
     }
+}
+
+/// Makes version `id` active, stamping the app-side time as epoch microseconds.
+async fn mark_active(conn: &mut PgConnection, id: uuid::Uuid) -> Result<(), CatalogStoreError> {
+    sqlx::query!(
+        "UPDATE catalog_versions SET is_active = true, \
+         activated_at = timestamptz 'epoch' + $2::bigint * interval '1 microsecond' \
+         WHERE id = $1",
+        id,
+        ts_to_micros(jiff::Timestamp::now())
+    )
+    .execute(conn)
+    .await
+    .map_err(db)?;
+    Ok(())
 }
 
 /// A catalog document prepared for storage.
