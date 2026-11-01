@@ -69,7 +69,8 @@ azure_identity = { version = "1.0.0", features = ["tokio"] }
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1"] }
 tiktoken-rs = "0.12.0"
 rand = "0.8"
-tower = { version = "0.5", default-features = false, features = ["limit", "load-shed", "util"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+http-body = "1"
 tower-http = { version = "0.6", default-features = false, features = ["cors", "limit"] }
 
 [workspace.lints.rust]

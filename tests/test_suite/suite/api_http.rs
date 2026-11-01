@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
-use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use axum::routing::{get, post};
 use futures_util::StreamExt;
 use futures_util::stream;
@@ -652,6 +652,64 @@ async fn concurrency_limit_sheds_with_503_but_health_is_exempt() {
     .await;
 }
 
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn streaming_body_holds_its_concurrency_slot() {
+    bounded(async {
+        let e = env("inbound_streaming").await;
+        let (_writer, handle) = e.readiness(&[]);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+        let pending = Arc::new(Mutex::new(Some(rx)));
+        let routes = Router::new().route(
+            "/test/stream",
+            get(move || {
+                let taken = pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                async move {
+                    match taken {
+                        Some(rx) => Body::from_stream(stream::unfold(rx, |mut rx| async move {
+                            rx.recv()
+                                .await
+                                .map(|chunk| (Ok::<_, Infallible>(chunk), rx))
+                        })),
+                        None => Body::empty(),
+                    }
+                }
+            }),
+        );
+        let app = apply(
+            routes,
+            router(handle),
+            &inbound_cfg(1024, 1),
+            Plane::DataPlane,
+        );
+
+        let first = app
+            .clone()
+            .oneshot(Request::get("/test/stream").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        tx.send(Bytes::from_static(b"chunk")).await.unwrap();
+
+        let (status, headers, _) = call(&app, "GET", "/test/stream").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(headers[header::RETRY_AFTER], "1");
+        let (status, _) = get_json(&app, "/health/live").await;
+        assert_eq!(status, StatusCode::OK);
+
+        drop(tx);
+        let body = to_bytes(first.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], b"chunk");
+        let (status, _, _) = call(&app, "GET", "/test/stream").await;
+        assert_eq!(status, StatusCode::OK, "slot is free once the body ended");
+        e.close().await;
+    })
+    .await;
+}
+
 fn with_origin(method: &str, path: &str, origin: &str) -> Request<Body> {
     Request::builder()
         .method(method)
@@ -700,7 +758,7 @@ async fn cors_default_adds_no_headers_and_configured_origin_is_allowed() {
         assert_options_headers(&headers, "/health/live");
 
         let cfg = InboundConfig {
-            data_plane_cors_origins: vec![a.to_owned()],
+            data_plane_cors_origins: vec![HeaderValue::from_static(a)],
             ..inbound_cfg(1024, 16)
         };
         let data = apply(routes(), router(handle.clone()), &cfg, Plane::DataPlane);
