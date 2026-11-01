@@ -176,6 +176,14 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// All-zero usage for a gateway-side estimate; no upstream figure backs it.
+    pub fn estimated() -> Usage {
+        Usage {
+            usage_source: UsageSource::Estimated,
+            ..Usage::default()
+        }
+    }
+
     /// Total input-side tokens, the basis of `_above_Nk_tokens` price bands.
     pub fn prompt_total(&self) -> Result<u64, UsageError> {
         [

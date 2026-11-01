@@ -164,3 +164,9 @@ pub fn partial_billable_tokens(e: &PartialEvidence) -> Result<PartialTokens, Bil
         output,
     })
 }
+
+persisted_names!(PartialReason, name, {
+    ClientCancelled => "client_cancelled",
+    StreamInterrupted => "stream_interrupted",
+    PluginAborted => "plugin_aborted",
+});
