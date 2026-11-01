@@ -246,7 +246,7 @@ fn integrity_counts_only_loaded_entries() {
 
 #[test]
 fn gzip_round_trip_and_size_cap() {
-    let packed = gzip(real_bytes());
+    let packed = gzip(real_bytes()).unwrap();
     assert!(packed.len() < real_bytes().len());
     let unpacked = gunzip_limited(&packed, MAX_CATALOG_BYTES).unwrap();
     assert_eq!(unpacked, real_bytes());
@@ -260,10 +260,42 @@ fn gzip_round_trip_and_size_cap() {
         gunzip_limited(&packed[..packed.len() / 2], MAX_CATALOG_BYTES),
         Err(CompressError::Corrupt)
     );
+    // Fail closed: bytes after the gzip member and an empty input are corrupt, not accepted.
+    let mut trailing = packed.clone();
+    trailing.extend_from_slice(b"garbage");
+    assert_eq!(
+        gunzip_limited(&trailing, MAX_CATALOG_BYTES),
+        Err(CompressError::Corrupt)
+    );
+    assert_eq!(
+        gunzip_limited(&[], MAX_CATALOG_BYTES),
+        Err(CompressError::Corrupt)
+    );
     assert_eq!(
         gunzip_limited(b"not gzip", MAX_CATALOG_BYTES),
         Err(CompressError::Corrupt)
     );
     assert!(!CompressError::Corrupt.to_string().is_empty());
+    assert!(!CompressError::Encode.to_string().is_empty());
     assert!(!CompressError::TooLarge { max: 1 }.to_string().is_empty());
+}
+
+#[test]
+fn malformed_token_limits_are_reported_not_silently_dropped() {
+    // Minimal edit of the real claude-haiku-4-5 row: max_input_tokens as a float and
+    // max_output_tokens as a string are present but not integers.
+    let mut map = real_map();
+    let entry = map.get_mut(HAIKU).and_then(Value::as_object_mut).unwrap();
+    entry.insert("max_input_tokens".into(), json!(8192.0));
+    entry.insert("max_output_tokens".into(), json!("x"));
+    let doc = parse_map(map);
+    let caps = &doc.entry(HAIKU).unwrap().capabilities;
+    assert_eq!(caps.max_input_tokens, None);
+    assert_eq!(caps.max_output_tokens, None);
+    assert_eq!(
+        doc.report.malformed_capabilities[HAIKU],
+        ["max_input_tokens", "max_output_tokens"]
+    );
+    assert_eq!(doc.report.malformed_capabilities.len(), 1);
+    assert!(real_doc().report.malformed_capabilities.is_empty());
 }

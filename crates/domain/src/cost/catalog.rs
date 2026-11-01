@@ -34,6 +34,7 @@ pub struct LoadReport {
     pub failed: BTreeMap<String, String>,
     pub unrecognized_pricing: BTreeMap<String, usize>,
     pub skipped_keys: BTreeSet<String>,
+    pub malformed_capabilities: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,32 +100,49 @@ impl CatalogDocument {
     }
 }
 
-fn capabilities(entry: &Map<String, Value>) -> Capabilities {
+/// Reads the capability fields; token limits that are present but not integers stay `None`
+/// and their field names are returned so the load report can surface them.
+fn capabilities(entry: &Map<String, Value>) -> (Capabilities, Vec<String>) {
+    let mut malformed = Vec::new();
+    let mut count = |key: &str| {
+        let value = entry.get(key).filter(|value| !value.is_null())?;
+        let parsed = value.as_u64();
+        if parsed.is_none() {
+            malformed.push(key.to_owned());
+        }
+        parsed
+    };
+    let max_input_tokens = count("max_input_tokens");
+    let max_output_tokens = count("max_output_tokens");
     let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_owned);
-    let count = |key: &str| entry.get(key).and_then(Value::as_u64);
-    Capabilities {
+    let capabilities = Capabilities {
         provider: text("litellm_provider"),
         mode: text("mode"),
-        max_input_tokens: count("max_input_tokens"),
-        max_output_tokens: count("max_output_tokens"),
+        max_input_tokens,
+        max_output_tokens,
         supports: entry
             .iter()
             .filter(|(_, value)| value.as_bool() == Some(true))
             .filter_map(|(key, _)| key.strip_prefix(SUPPORTS_PREFIX))
             .map(str::to_owned)
             .collect(),
-    }
+    };
+    (capabilities, malformed)
 }
 
-fn load_entry(value: &Value) -> Result<CatalogEntry, String> {
+fn load_entry(value: &Value) -> Result<(CatalogEntry, Vec<String>), String> {
     let entry = value
         .as_object()
         .ok_or_else(|| "entry is not a JSON object".to_owned())?;
     let lowered = lower_entry(entry).map_err(|error| error.to_string())?;
-    Ok(CatalogEntry {
-        lowered,
-        capabilities: capabilities(entry),
-    })
+    let (capabilities, malformed) = capabilities(entry);
+    Ok((
+        CatalogEntry {
+            lowered,
+            capabilities,
+        },
+        malformed,
+    ))
 }
 
 /// Parses a whole catalog document; one bad entry is recorded in the report, never fatal.
@@ -143,7 +161,12 @@ pub fn parse_document(bytes: &[u8]) -> Result<CatalogDocument, CatalogError> {
         }
         report.entries_total += 1;
         match load_entry(value) {
-            Ok(entry) => {
+            Ok((entry, malformed)) => {
+                if !malformed.is_empty() {
+                    report
+                        .malformed_capabilities
+                        .insert(name.clone(), malformed);
+                }
                 for key in &entry.lowered.report.unrecognized_pricing {
                     *report.unrecognized_pricing.entry(key.clone()).or_default() += 1;
                 }
