@@ -51,3 +51,10 @@ fn secret_value_cannot_be_serialized() {
     assert!(Probe::<String>(std::marker::PhantomData).is_serialize());
     assert!(!Probe::<SecretValue>(std::marker::PhantomData).is_serialize());
 }
+
+fn assert_zod<T: zeroize::ZeroizeOnDrop>() {}
+
+#[test]
+fn secret_value_zeroizes_on_drop() {
+    assert_zod::<SecretValue>();
+}

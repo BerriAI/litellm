@@ -77,3 +77,46 @@ pub trait SecretResolver: Send + Sync {
         r: &SecretRef,
     ) -> impl Future<Output = Result<SecretValue, SecretError>> + Send;
 }
+
+/// Why an envelope operation failed. No variant carries key material or plaintext.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EnvelopeError {
+    #[error("kek `{}` is not loaded", .0.0)]
+    KekMissing(KekId),
+    #[error("kek material must be 32 bytes")]
+    KekLength,
+    #[error("kek `{}` is configured more than once", .0.0)]
+    DuplicateKek(KekId),
+    /// Authentication of a wrapped data key or a ciphertext failed (wrong key, wrong
+    /// associated data, tampered or truncated input). Seal and key derivation report it only
+    /// for inputs beyond the primitive's limits.
+    #[error("envelope cryptographic operation failed")]
+    Decrypt,
+    #[error("kek could not be resolved: {0}")]
+    Resolve(SecretError),
+}
+
+/// Envelope encryption: each record is sealed under its own random data key (DEK), which is
+/// wrapped by a key-encryption key (KEK).
+pub trait Envelope: Send + Sync {
+    /// Seals `plaintext` under a fresh DEK bound to `aad`, the DEK wrapped by `kek`.
+    fn seal(
+        &self,
+        kek: &KekId,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<SealedRecord, EnvelopeError>;
+    /// Opens `rec`, which must have been sealed with the same `aad`.
+    fn open(
+        &self,
+        rec: &SealedRecord,
+        aad: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, EnvelopeError>;
+    /// Re-wraps a DEK wrapped by `from` under `to`; the record ciphertext is untouched.
+    fn rewrap(
+        &self,
+        from: &KekId,
+        wrapped_dek: &[u8],
+        to: &KekId,
+    ) -> Result<Vec<u8>, EnvelopeError>;
+}

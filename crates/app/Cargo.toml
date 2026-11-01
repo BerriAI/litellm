@@ -19,6 +19,8 @@ tracing.workspace = true
 jiff.workspace = true
 ulid.workspace = true
 thiserror.workspace = true
+moka = { workspace = true, features = ["future"] }
+zeroize.workspace = true
 litellm-domain.workspace = true
 litellm-ports.workspace = true
 litellm-util.workspace = true

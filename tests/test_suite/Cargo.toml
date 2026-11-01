@@ -57,6 +57,8 @@ hex.workspace = true
 http.workspace = true
 ipnet.workspace = true
 base64.workspace = true
+rand.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

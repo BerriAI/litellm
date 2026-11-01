@@ -68,6 +68,9 @@ azure_identity = { version = "1.0.0", features = ["tokio"] }
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1"] }
 tiktoken-rs = "0.12.0"
 rand = "0.8"
+aes-gcm = { version = "0.10.3", features = ["zeroize"] }
+hkdf = "0.12.4"
+zeroize = "1.8"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

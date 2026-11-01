@@ -59,7 +59,7 @@ struct Response {
 
 #[derive(Deserialize)]
 struct Payload {
-    data: Option<String>,
+    data: Option<SecretValue>,
     #[serde(rename = "dataCrc32c")]
     data_crc32c: Option<serde_json::Value>,
 }
@@ -74,11 +74,11 @@ pub fn decode_access_response(body: &[u8]) -> Result<SecretValue, SecretError> {
     let data = payload
         .data
         .ok_or_else(|| malformed(BACKEND, "payload has no data"))?;
-    let bytes = decode_base64(BACKEND, "payload data is not valid base64", &data)?;
+    let bytes = decode_base64(BACKEND, "payload data is not valid base64", data.expose())?;
     if let Some(claimed) = &payload.data_crc32c {
         verify_crc32c(BACKEND, &bytes, claimed)?;
     }
-    utf8_secret(BACKEND, bytes)
+    utf8_secret(BACKEND, &bytes)
 }
 
 pub fn decode_response(status: StatusCode, body: &[u8]) -> Result<SecretValue, SecretError> {

@@ -52,7 +52,7 @@ struct LoginResponse {
 
 #[derive(Deserialize)]
 struct LoginAuth {
-    client_token: String,
+    client_token: SecretValue,
     #[serde(default)]
     lease_duration: u64,
 }
@@ -146,9 +146,9 @@ impl Vault {
         check_status(BACKEND, status)?;
         let response: ReadResponse =
             serde_json::from_slice(&body).map_err(|_| malformed(BACKEND, "read response"))?;
-        match response.data.data.as_ref().and_then(|data| data.get(field)) {
+        match response.data.data.and_then(|mut data| data.remove(field)) {
             None => Err(SecretError::NotFound),
-            Some(serde_json::Value::String(value)) => Ok(SecretValue::new(value.clone())),
+            Some(serde_json::Value::String(value)) => Ok(SecretValue::new(value)),
             Some(_) => Err(malformed(BACKEND, "field is not a string")),
         }
     }
@@ -203,12 +203,12 @@ impl Vault {
         check_login_status(BACKEND, status)?;
         let response: LoginResponse =
             serde_json::from_slice(&body).map_err(|_| malformed(BACKEND, "login response"))?;
-        if response.auth.client_token.is_empty() {
+        if response.auth.client_token.expose().is_empty() {
             return Err(malformed(BACKEND, "login response has no token"));
         }
         let lifetime = (response.auth.lease_duration > 0)
             .then(|| Duration::from_secs(response.auth.lease_duration));
-        Ok((SecretValue::new(response.auth.client_token), lifetime))
+        Ok((response.auth.client_token, lifetime))
     }
 
     fn request(
