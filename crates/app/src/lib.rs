@@ -11,7 +11,8 @@ pub mod jobs;
 pub mod ops;
 pub mod secrets;
 
-use litellm_ports::clock::{Clock, IdGen};
+use litellm_ports::clock::{Clock, IdGen, SecretRng};
+use rand::RngCore;
 
 /// Wall-clock [`Clock`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -30,5 +31,15 @@ pub struct UlidGen;
 impl IdGen for UlidGen {
     fn ulid(&self) -> ulid::Ulid {
         ulid::Ulid::new()
+    }
+}
+
+/// [`SecretRng`] over the operating system's CSPRNG (D18).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OsSecretRng;
+
+impl SecretRng for OsSecretRng {
+    fn fill(&self, buf: &mut [u8]) {
+        rand::rngs::OsRng.fill_bytes(buf);
     }
 }

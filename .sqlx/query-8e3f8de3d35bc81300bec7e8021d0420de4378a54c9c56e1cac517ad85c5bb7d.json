@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT kind FROM event_outbox\n              WHERE metadata->>'key_id' = $1 OR metadata->>'target_id' = $1\n              ORDER BY created_seq",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8e3f8de3d35bc81300bec7e8021d0420de4378a54c9c56e1cac517ad85c5bb7d"
+}

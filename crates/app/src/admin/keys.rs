@@ -1,0 +1,505 @@
+//! Key use cases: issue, rotate, claim, revoke, block, unblock (design §6.1, §8.11, §8.11.3;
+//! plan Task 16, D18, D27, D28).
+//!
+//! Every use case authorizes first against the target built from database rows (a missing or
+//! foreign id is `Forbidden` to anyone but a platform-wide key writer). Because the caller of an
+//! issuing use case receives the key's plaintext, and a key acts with its owner's roles, the
+//! actor must also be the owner or outrank it: `may_manage_member` for another user, the role
+//! ceiling for a ServiceAccount's bound role. Issuing then checks the idempotency record
+//! (`IdempotencyMismatch` → 422, a committed issue → `SecretAlreadyIssued`), renders the key
+//! from the injected [`SecretRng`], and lets one repository transaction persist only its hash
+//! and prefix together with the idempotency record. The plaintext is returned once.
+
+use std::collections::BTreeSet;
+use std::str::FromStr;
+use std::time::Duration;
+
+use jiff::Timestamp;
+use litellm_domain::admission::tags::validate_tag_name;
+use litellm_domain::authz::{
+    Action, AdminResource, Caller, Decision, KeyScope, Target, authorize, may_manage_member,
+    role_ceiling_allows,
+};
+use litellm_domain::ids::{ApiKeyId, EventId, ProjectId, ServiceAccountId, TeamId, UserId};
+use litellm_domain::keys::{KeyFormatError, RotationPolicy, parse_key, render_key};
+use litellm_domain::limits::LimitPolicy;
+use litellm_domain::state::api_key::BlockReason;
+use litellm_ports::clock::{Clock, IdGen, SecretRng};
+use litellm_ports::idempotency::{IdemState, IdempotencyKey, IdempotencyRepo};
+use litellm_ports::keys::{
+    Issued, IssuedSecret, KeyError, KeyOwner, KeyRepo, KeyWrite, NewKey, StoredKey,
+};
+use litellm_ports::tenancy::{Actor, LimitTarget, TenancyError, TenancyRepo};
+use litellm_util::secret::SecretValue;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use super::tenancy::{audit_entry, hide_missing};
+
+/// Request members never part of the idempotency digest (D28: secrets are not digested).
+const SECRET_FIELDS: [&str; 5] = ["key", "api_key", "secret", "token", "password"];
+/// Random bytes drawn per key part; rejection sampling keeps 31 of every 32 bytes on average.
+const PREFIX_BYTES: usize = 32;
+const SECRET_BYTES: usize = 96;
+/// Draws before giving up on rendering (each draw fails with negligible probability).
+const RENDER_ATTEMPTS: usize = 4;
+/// `idempotency_keys.key` length bounds (DDL CHECK).
+const IDEMPOTENCY_KEY_MAX: usize = 255;
+
+/// Who a requested key belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerRef {
+    User(UserId),
+    ServiceAccount(ServiceAccountId),
+}
+
+/// A key as requested; the ServiceAccount's role and `key:claim_self` scope are added from the
+/// database.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyRequest {
+    pub team: TeamId,
+    pub project: Option<ProjectId>,
+    pub owner: OwnerRef,
+    pub name: String,
+    pub scopes: BTreeSet<KeyScope>,
+    pub allowed_models: Vec<String>,
+    pub allowed_tags: Vec<String>,
+    pub default_tags: Vec<String>,
+    pub limit_policy: Option<LimitPolicy>,
+    pub expires_at: Option<Timestamp>,
+    pub rotation_interval: Option<Duration>,
+}
+
+/// Key management over its repositories, the key-material source, time and ids.
+pub struct Keys<R, I, T, S, C, G> {
+    repo: R,
+    idempotency: I,
+    tenancy: T,
+    rng: S,
+    clock: C,
+    ids: G,
+    policy: RotationPolicy,
+}
+
+impl<R, I, T, S, C, G> Keys<R, I, T, S, C, G>
+where
+    R: KeyRepo,
+    I: IdempotencyRepo,
+    T: TenancyRepo,
+    S: SecretRng,
+    C: Clock,
+    G: IdGen,
+{
+    pub fn new(
+        repo: R,
+        idempotency: I,
+        tenancy: T,
+        rng: S,
+        clock: C,
+        ids: G,
+        policy: RotationPolicy,
+    ) -> Self {
+        Self {
+            repo,
+            idempotency,
+            tenancy,
+            rng,
+            clock,
+            ids,
+            policy,
+        }
+    }
+
+    /// Issues a key (`keys:write` at its team or project; a member only for themselves).
+    pub async fn create(
+        &self,
+        actor: &Actor,
+        req: KeyRequest,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> Result<Issued, KeyError> {
+        let now = self.clock.now();
+        validate_request(&req, now)?;
+        let idem = idempotency_key(actor, idem_key, request)?;
+        let scope = req
+            .project
+            .map_or(LimitTarget::Team(req.team), LimitTarget::Project);
+        let place = self
+            .tenancy
+            .load_target(scope)
+            .await
+            .map_err(|e| hide(actor, e.into()))?;
+        let (owner, scopes, sa_team) = match req.owner {
+            OwnerRef::User(user) => {
+                if req.scopes.contains(&KeyScope::KeyClaimSelf) {
+                    return Err(KeyError::Validation(
+                        "`key:claim_self` is reserved for ServiceAccount keys".to_owned(),
+                    ));
+                }
+                (KeyOwner::User(user), req.scopes, None)
+            }
+            OwnerRef::ServiceAccount(sa) => {
+                let info = self
+                    .repo
+                    .service_account(sa)
+                    .await
+                    .map_err(|e| hide(actor, e))?;
+                // A ServiceAccount's key is always able to claim its own successor (§6.1).
+                let mut scopes = req.scopes;
+                scopes.insert(KeyScope::KeyClaimSelf);
+                (
+                    KeyOwner::ServiceAccount(sa, info.role),
+                    scopes,
+                    Some(info.team),
+                )
+            }
+        };
+        let target = Target {
+            owner_user: owner_user(&owner),
+            ..place
+        };
+        permit_key(actor, Action::Write(AdminResource::Keys), &target)?;
+        // Stated ids must be the ones the rows say (checked after authorization).
+        if target.team != Some(req.team) || sa_team.is_some_and(|t| t != req.team) {
+            return Err(KeyError::Forbidden);
+        }
+        self.check_owner(actor, &owner, &target).await?;
+        self.check_replay(&idem).await?;
+        let id = ApiKeyId::new(self.ids.ulid());
+        let k = NewKey {
+            id,
+            team: req.team,
+            project: req.project,
+            owner,
+            name: req.name,
+            scopes,
+            allowed_models: req.allowed_models,
+            allowed_tags: req.allowed_tags,
+            default_tags: req.default_tags,
+            limit_policy: req.limit_policy,
+            expires_at: req.expires_at,
+            rotation_interval: req.rotation_interval,
+        };
+        let (secret, s) = self.render()?;
+        self.repo
+            .create(&self.write(actor, now), &k, &s, &idem)
+            .await?;
+        tracing::info!(event = "key_issued", key = %id, prefix = %s.prefix);
+        Ok(Issued { key: id, secret })
+    }
+
+    /// Rotates an `active` key (`keys:rotate` at it): the successor keeps its owner and bound
+    /// role, the predecessor stays usable through the grace period.
+    pub async fn rotate(
+        &self,
+        actor: &Actor,
+        predecessor: ApiKeyId,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> Result<Issued, KeyError> {
+        let now = self.clock.now();
+        let idem = idempotency_key(actor, idem_key, request)?;
+        let stored = self.load(actor, predecessor).await?;
+        permit_key(actor, Action::RotateKey, &stored.target)?;
+        self.check_owner(actor, &stored.owner, &stored.target)
+            .await?;
+        self.check_replay(&idem).await?;
+        let id = ApiKeyId::new(self.ids.ulid());
+        let (secret, s) = self.render()?;
+        let grace_until = grace_until(now, &self.policy)?;
+        self.repo
+            .rotate(
+                &self.write(actor, now),
+                predecessor,
+                id,
+                &s,
+                grace_until,
+                &idem,
+            )
+            .await?;
+        tracing::info!(event = "key_rotated", key = %id, %predecessor, prefix = %s.prefix);
+        Ok(Issued { key: id, secret })
+    }
+
+    /// Claims a pending successor (`keys:claim` for the predecessor; a ServiceAccount's
+    /// predecessor key claims only its own successor with `key:claim_self`).
+    pub async fn claim(
+        &self,
+        actor: &Actor,
+        pending: ApiKeyId,
+        idem_key: &str,
+        request: &serde_json::Value,
+    ) -> Result<Issued, KeyError> {
+        let now = self.clock.now();
+        let idem = idempotency_key(actor, idem_key, request)?;
+        let stored = self.load(actor, pending).await?;
+        // A claim acts for the predecessor: `key:claim_self` matches the caller against it.
+        let target = Target {
+            key: stored.predecessor,
+            ..stored.target
+        };
+        permit_key(actor, Action::ClaimKey, &target)?;
+        self.check_owner(actor, &stored.owner, &target).await?;
+        self.check_replay(&idem).await?;
+        let (secret, s) = self.render()?;
+        let grace_until = grace_until(now, &self.policy)?;
+        self.repo
+            .claim(&self.write(actor, now), pending, &s, grace_until, &idem)
+            .await?;
+        tracing::info!(event = "key_claimed", key = %pending, prefix = %s.prefix);
+        Ok(Issued {
+            key: pending,
+            secret,
+        })
+    }
+
+    /// Revokes a key, or cancels a pending claim (`keys:write` at it).
+    pub async fn revoke(&self, actor: &Actor, key: ApiKeyId) -> Result<(), KeyError> {
+        self.authorized_write(actor, key).await?;
+        self.repo
+            .revoke(&self.write(actor, self.clock.now()), key)
+            .await
+    }
+
+    /// Blocks a key by administrative decision (`keys:write` at it).
+    pub async fn block(&self, actor: &Actor, key: ApiKeyId) -> Result<(), KeyError> {
+        self.authorized_write(actor, key).await?;
+        self.repo
+            .block(
+                &self.write(actor, self.clock.now()),
+                key,
+                BlockReason::Admin,
+            )
+            .await
+    }
+
+    /// Lifts the administrative block; an owner-disabled block stays (§6.6).
+    pub async fn unblock(&self, actor: &Actor, key: ApiKeyId) -> Result<(), KeyError> {
+        self.authorized_write(actor, key).await?;
+        self.repo
+            .unblock(
+                &self.write(actor, self.clock.now()),
+                key,
+                BlockReason::Admin,
+            )
+            .await
+    }
+
+    async fn load(&self, actor: &Actor, id: ApiKeyId) -> Result<StoredKey, KeyError> {
+        self.repo.load(id).await.map_err(|e| hide(actor, e))
+    }
+
+    async fn authorized_write(&self, actor: &Actor, key: ApiKeyId) -> Result<(), KeyError> {
+        let stored = self.load(actor, key).await?;
+        permit_key(actor, Action::Write(AdminResource::Keys), &stored.target)
+    }
+
+    /// The actor receives a secret that acts with `owner`'s roles: it must be that user,
+    /// outrank every role the user holds at the key's scope, or hold a role at or above the
+    /// ServiceAccount's bound role at the key's team.
+    async fn check_owner(
+        &self,
+        actor: &Actor,
+        owner: &KeyOwner,
+        target: &Target,
+    ) -> Result<(), KeyError> {
+        let allowed = match owner {
+            KeyOwner::User(user) if caller_user(actor) == Some(*user) => true,
+            KeyOwner::User(user) => {
+                let org = target.org.ok_or(KeyError::Forbidden)?;
+                let member = self
+                    .tenancy
+                    .member_grants(*user, org)
+                    .await
+                    .map_err(|e| hide(actor, e.into()))?;
+                may_manage_member(&actor.subject.grants, &member, target)
+            }
+            KeyOwner::ServiceAccount(_, role) => {
+                let team = Target {
+                    org: target.org,
+                    team: target.team,
+                    ..Target::default()
+                };
+                role_ceiling_allows(&actor.subject.grants, *role, &team)
+            }
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(KeyError::Forbidden)
+        }
+    }
+
+    /// A live record of the same request means the issue already committed (409); one of a
+    /// different request is a 422.
+    async fn check_replay(&self, idem: &IdempotencyKey) -> Result<(), KeyError> {
+        match self.idempotency.lookup(idem).await? {
+            IdemState::New => Ok(()),
+            IdemState::Mismatch => Err(KeyError::IdempotencyMismatch),
+            IdemState::InFlightOrCompleted { resource_id, .. } => {
+                let key = resource_id
+                    .as_deref()
+                    .map(ApiKeyId::from_str)
+                    .transpose()
+                    .map_err(|e| KeyError::Persistence(e.to_string()))?
+                    .ok_or_else(|| {
+                        KeyError::Persistence("idempotency record without a key id".to_owned())
+                    })?;
+                Err(KeyError::SecretAlreadyIssued { key })
+            }
+        }
+    }
+
+    /// A fresh `sk-<prefix8>-<secret32>` and its persisted form.
+    fn render(&self) -> Result<(SecretValue, IssuedSecret), KeyError> {
+        for _ in 0..RENDER_ATTEMPTS {
+            let mut prefix = Zeroizing::new([0u8; PREFIX_BYTES]);
+            let mut secret = Zeroizing::new([0u8; SECRET_BYTES]);
+            self.rng.fill(prefix.as_mut_slice());
+            self.rng.fill(secret.as_mut_slice());
+            match render_key(prefix.as_slice(), secret.as_slice()) {
+                Ok((key, prefix)) => {
+                    let parsed = parse_key(key.expose())
+                        .map_err(|e| KeyError::Persistence(e.to_string()))?;
+                    let s = IssuedSecret {
+                        hash: parsed.hash,
+                        prefix,
+                    };
+                    return Ok((key, s));
+                }
+                Err(KeyFormatError::NotEnoughEntropy) => continue,
+                Err(e @ KeyFormatError::WrongShape) => {
+                    return Err(KeyError::Persistence(e.to_string()));
+                }
+            }
+        }
+        Err(KeyError::Persistence(
+            KeyFormatError::NotEnoughEntropy.to_string(),
+        ))
+    }
+
+    fn write(&self, actor: &Actor, now: Timestamp) -> KeyWrite {
+        KeyWrite {
+            audit: audit_entry(actor, EventId::new(self.ids.ulid())),
+            event: EventId::new(self.ids.ulid()),
+            now,
+        }
+    }
+}
+
+fn permit_key(actor: &Actor, action: Action, target: &Target) -> Result<(), KeyError> {
+    match authorize(&actor.subject, &action, target) {
+        Decision::Allow => Ok(()),
+        Decision::Deny(_) => Err(KeyError::Forbidden),
+    }
+}
+
+/// A missing key, team or ServiceAccount is `NotFound` only to a platform-wide key writer.
+fn hide(actor: &Actor, e: KeyError) -> KeyError {
+    match e {
+        KeyError::NotFound => {
+            hide_missing(actor, AdminResource::Keys, TenancyError::NotFound).into()
+        }
+        other => other,
+    }
+}
+
+fn owner_user(owner: &KeyOwner) -> Option<UserId> {
+    match owner {
+        KeyOwner::User(user) => Some(*user),
+        KeyOwner::ServiceAccount(..) => None,
+    }
+}
+
+fn caller_user(actor: &Actor) -> Option<UserId> {
+    match actor.subject.caller {
+        Caller::Session { user } => Some(user),
+        Caller::Key { owner_user, .. } => owner_user,
+    }
+}
+
+fn grace_until(now: Timestamp, policy: &RotationPolicy) -> Result<Timestamp, KeyError> {
+    now.checked_add(policy.grace)
+        .map_err(|e| KeyError::Validation(e.to_string()))
+}
+
+fn validate_request(req: &KeyRequest, now: Timestamp) -> Result<(), KeyError> {
+    let invalid = |why: String| Err(KeyError::Validation(why));
+    if req.name.trim().is_empty() {
+        return invalid("key name is empty".to_owned());
+    }
+    if req.expires_at.is_some_and(|at| at <= now) {
+        return invalid("`expires_at` is not in the future".to_owned());
+    }
+    if req.rotation_interval.is_some_and(|d| d.as_secs() == 0) {
+        return invalid("`rotation_interval` is shorter than a second".to_owned());
+    }
+    for tag in req.allowed_tags.iter().chain(&req.default_tags) {
+        validate_tag_name(tag).map_err(|e| KeyError::Validation(e.to_string()))?;
+    }
+    req.limit_policy
+        .as_ref()
+        .map(LimitPolicy::validate)
+        .transpose()
+        .map(|_| ())
+        .map_err(|e| KeyError::Validation(e.to_string()))
+}
+
+/// The record key of `actor`'s write: `user:<ulid>` or `key:<ulid>` and the request digest.
+fn idempotency_key(
+    actor: &Actor,
+    key: &str,
+    request: &serde_json::Value,
+) -> Result<IdempotencyKey, KeyError> {
+    if key.is_empty() || key.len() > IDEMPOTENCY_KEY_MAX {
+        return Err(KeyError::Validation(format!(
+            "`Idempotency-Key` must be 1 to {IDEMPOTENCY_KEY_MAX} bytes"
+        )));
+    }
+    let principal_id = match &actor.subject.caller {
+        Caller::Session { user } => format!("user:{user}"),
+        Caller::Key { key, .. } => format!("key:{key}"),
+    };
+    let mut canonical = String::new();
+    canonical_json(request, &mut canonical).map_err(|e| KeyError::Validation(e.to_string()))?;
+    Ok(IdempotencyKey {
+        principal_id,
+        key: key.to_owned(),
+        request_sha256: Sha256::digest(canonical.as_bytes()).into(),
+    })
+}
+
+/// Canonical JSON (D28): object members sorted by name, secret members dropped, no whitespace.
+fn canonical_json(v: &serde_json::Value, out: &mut String) -> Result<(), serde_json::Error> {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut members: Vec<_> = map
+                .iter()
+                .filter(|(name, _)| !SECRET_FIELDS.contains(&name.as_str()))
+                .collect();
+            members.sort_by(|a, b| a.0.cmp(b.0));
+            out.push('{');
+            for (i, (name, value)) in members.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(name)?);
+                out.push(':');
+                canonical_json(value, out)?;
+            }
+            out.push('}');
+        }
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canonical_json(item, out)?;
+            }
+            out.push(']');
+        }
+        scalar => out.push_str(&serde_json::to_string(scalar)?),
+    }
+    Ok(())
+}

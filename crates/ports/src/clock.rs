@@ -9,3 +9,9 @@ pub trait Clock: Send + Sync {
 pub trait IdGen: Send + Sync {
     fn ulid(&self) -> ulid::Ulid;
 }
+
+/// Source of key material (D18): fills `buf` with cryptographically secure random bytes.
+/// Not a fakeable seam: tests use the production implementation too.
+pub trait SecretRng: Send + Sync {
+    fn fill(&self, buf: &mut [u8]);
+}

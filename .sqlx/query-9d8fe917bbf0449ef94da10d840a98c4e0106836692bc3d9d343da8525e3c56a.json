@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO event_outbox (event_id, kind, org_id, team_id, metadata)\n         VALUES ($1, 'key_lifecycle', $2, $3,\n                 jsonb_build_object('key_id', $4::text, 'predecessor_key_id', $5::text,\n                                    'revoked_key_ids', to_jsonb($6::text[]),\n                                    'event', $7::text, 'at', $8::text))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "TextArray",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9d8fe917bbf0449ef94da10d840a98c4e0106836692bc3d9d343da8525e3c56a"
+}

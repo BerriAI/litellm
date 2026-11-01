@@ -1,0 +1,876 @@
+//! Key issuance, rotation, claim and state writes (design §6.1, §8.11.3; plan Task 16): each
+//! method is one transaction. Issuing methods take the idempotency slot first, lock the key's
+//! parents `FOR KEY SHARE` in the global order (organization → team → project → owner user →
+//! covering membership or ServiceAccount) and re-check them, then lock keys `FOR UPDATE` in id
+//! order; the state change goes through `domain::state::api_key::transition`. Only the key's
+//! hash and prefix are written; a successor row is copied from its predecessor row.
+
+use std::str::FromStr;
+
+use jiff::Timestamp;
+use litellm_domain::authz::Role;
+use litellm_domain::authz::Target;
+use litellm_domain::ids::{ApiKeyId, EventId, OrgId, ServiceAccountId, TeamId, UserId};
+use litellm_domain::keys::{KeyTimes, lifecycle_due};
+use litellm_domain::state::api_key::{
+    ApiKeyEvent, ApiKeyState, BlockReason, KeyCascade, transition,
+};
+use litellm_ports::idempotency::{IdempotencyKey, RETENTION};
+use litellm_ports::jobs::LeaderLease;
+use litellm_ports::keys::{
+    IssuedSecret, KeyError, KeyOwner, KeyRepo, KeyWrite, NewKey, ServiceAccountInfo, StoredKey,
+};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+use crate::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
+use crate::jobs::fence;
+use crate::pools::PgPools;
+use crate::tenancy::{Audited, bump_org, key_state, record};
+
+/// Key persistence through the admin pool.
+#[derive(Debug, Clone)]
+pub struct PgKeyRepo {
+    pool: PgPool,
+}
+
+impl PgKeyRepo {
+    pub fn new(pools: &PgPools) -> PgKeyRepo {
+        PgKeyRepo {
+            pool: pools.admin().clone(),
+        }
+    }
+}
+
+fn persistence(e: impl std::fmt::Display) -> KeyError {
+    KeyError::Persistence(e.to_string())
+}
+
+/// Foreign key → `NotFound`, check → `Validation`, anything else → `Persistence`.
+fn write_error(e: sqlx::Error) -> KeyError {
+    let classified = e.as_database_error().and_then(|d| {
+        let constraint = d.constraint().unwrap_or_default().to_owned();
+        match d.code().as_deref() {
+            Some("23503") => Some(KeyError::NotFound),
+            Some("23514") => Some(KeyError::Validation(constraint)),
+            _ => None,
+        }
+    });
+    classified.unwrap_or_else(|| persistence(e))
+}
+
+fn key_id(u: Uuid) -> ApiKeyId {
+    ApiKeyId::new(from_uuid(u))
+}
+
+fn ts(us: Option<i64>) -> Result<Option<Timestamp>, KeyError> {
+    us.map(ts_from_micros).transpose().map_err(persistence)
+}
+
+async fn begin(pool: &PgPool) -> Result<Transaction<'static, Postgres>, KeyError> {
+    pool.begin().await.map_err(persistence)
+}
+
+async fn commit(tx: Transaction<'_, Postgres>) -> Result<(), KeyError> {
+    tx.commit().await.map_err(persistence)
+}
+
+/// Takes the caller's idempotency slot for `resource` as the transaction's first write. A live
+/// record of the same key ends the issue: same request → `SecretAlreadyIssued` (the committed
+/// key), different request → `IdempotencyMismatch`. An expired record is replaced. A concurrent
+/// issue under the same key waits here until the first one commits or rolls back.
+async fn take_slot(
+    conn: &mut PgConnection,
+    idem: &IdempotencyKey,
+    resource: ApiKeyId,
+) -> Result<(), KeyError> {
+    let retention = i64::try_from(RETENTION.as_micros()).map_err(persistence)?;
+    let taken = sqlx::query_scalar!(
+        r#"INSERT INTO idempotency_keys
+                  (principal_id, key, request_sha256, completed, resource_id, expires_at)
+           VALUES ($1, $2, encode($3, 'hex'), true, $4,
+                   clock_timestamp() + $5::bigint * interval '1 microsecond')
+           ON CONFLICT (principal_id, key) DO UPDATE
+              SET request_sha256 = EXCLUDED.request_sha256, completed = true,
+                  resource_id = EXCLUDED.resource_id, response = NULL,
+                  created_at = clock_timestamp(), expires_at = EXCLUDED.expires_at
+            WHERE idempotency_keys.expires_at <= clock_timestamp()
+           RETURNING true AS "taken!""#,
+        idem.principal_id,
+        idem.key,
+        &idem.request_sha256[..],
+        resource.to_string(),
+        retention
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(write_error)?;
+    if taken.is_some() {
+        return Ok(());
+    }
+    let live = sqlx::query!(
+        r#"SELECT request_sha256 = encode($3, 'hex') AS "same!", resource_id
+             FROM idempotency_keys WHERE principal_id = $1 AND key = $2"#,
+        idem.principal_id,
+        idem.key,
+        &idem.request_sha256[..]
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(persistence)?
+    .ok_or_else(|| persistence("idempotency record vanished while held"))?;
+    if !live.same {
+        return Err(KeyError::IdempotencyMismatch);
+    }
+    let key = live
+        .resource_id
+        .as_deref()
+        .map(ApiKeyId::from_str)
+        .transpose()
+        .map_err(persistence)?
+        .ok_or_else(|| persistence("idempotency record without a key id"))?;
+    Err(KeyError::SecretAlreadyIssued { key })
+}
+
+/// The owner columns of a key row.
+#[derive(Debug, Clone, Copy)]
+enum OwnerCols {
+    User(Uuid),
+    ServiceAccount(Uuid),
+}
+
+/// What a key hangs off: the rows its issue locks `FOR KEY SHARE`.
+#[derive(Debug, Clone, Copy)]
+struct Parents {
+    org: Uuid,
+    team: Uuid,
+    project: Option<Uuid>,
+    owner: OwnerCols,
+}
+
+/// A live key row, read without a lock (its parents and owner never change).
+struct KeyRow {
+    parents: Parents,
+    bound_role: Option<String>,
+    predecessor: Option<Uuid>,
+    state: ApiKeyState,
+}
+
+impl KeyRow {
+    fn owner(&self) -> Result<KeyOwner, KeyError> {
+        match self.parents.owner {
+            OwnerCols::User(u) => Ok(KeyOwner::User(UserId::new(from_uuid(u)))),
+            OwnerCols::ServiceAccount(s) => {
+                let role = self
+                    .bound_role
+                    .as_deref()
+                    .ok_or_else(|| persistence("ServiceAccount key without bound role"))
+                    .and_then(|r| Role::from_str(r).map_err(persistence))?;
+                Ok(KeyOwner::ServiceAccount(
+                    ServiceAccountId::new(from_uuid(s)),
+                    role,
+                ))
+            }
+        }
+    }
+}
+
+fn owner_cols(user: Option<Uuid>, sa: Option<Uuid>) -> Result<OwnerCols, KeyError> {
+    match (user, sa) {
+        (Some(u), None) => Ok(OwnerCols::User(u)),
+        (None, Some(s)) => Ok(OwnerCols::ServiceAccount(s)),
+        _ => Err(persistence("key row without exactly one owner")),
+    }
+}
+
+async fn key_row(conn: &mut PgConnection, id: ApiKeyId) -> Result<KeyRow, KeyError> {
+    let r = sqlx::query!(
+        "SELECT org_id, team_id, project_id, owner_user_id, owner_service_account_id, bound_role,
+                predecessor_key_id, state, block_reasons
+           FROM api_keys WHERE id = $1 AND deleted_at IS NULL",
+        to_uuid(id.ulid())
+    )
+    .fetch_optional(conn)
+    .await
+    .map_err(persistence)?
+    .ok_or(KeyError::NotFound)?;
+    Ok(KeyRow {
+        parents: Parents {
+            org: r.org_id,
+            team: r.team_id,
+            project: r.project_id,
+            owner: owner_cols(r.owner_user_id, r.owner_service_account_id)?,
+        },
+        bound_role: r.bound_role,
+        predecessor: r.predecessor_key_id,
+        state: key_state(&r.state, &r.block_reasons)?,
+    })
+}
+
+/// Takes `FOR KEY SHARE` on the key's parents in the global lock order and re-checks them: the
+/// organization, team and project live (`NotFound`), the owner user `active` with a membership
+/// covering the key's team or project, or the owning ServiceAccount `active` in the team
+/// (`OwnerUnavailable`). A cascade holding one of them `FOR UPDATE` makes this wait and then see
+/// the parent gone.
+async fn lock_parents(conn: &mut PgConnection, p: &Parents) -> Result<(), KeyError> {
+    let org = sqlx::query_scalar!(
+        "SELECT id FROM organizations WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE",
+        p.org
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    let team = sqlx::query_scalar!(
+        "SELECT id FROM teams WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL FOR KEY SHARE",
+        p.team,
+        p.org
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    if org.is_none() || team.is_none() {
+        return Err(KeyError::NotFound);
+    }
+    if let Some(project) = p.project {
+        sqlx::query_scalar!(
+            "SELECT id FROM projects WHERE id = $1 AND team_id = $2 AND deleted_at IS NULL
+                FOR KEY SHARE",
+            project,
+            p.team
+        )
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(persistence)?
+        .ok_or(KeyError::NotFound)?;
+    }
+    let available = match p.owner {
+        OwnerCols::User(user) => {
+            let status = sqlx::query_scalar!(
+                "SELECT status FROM users WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE",
+                user
+            )
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(persistence)?;
+            let covering = sqlx::query_scalar!(
+                "SELECT id FROM memberships
+                  WHERE user_id = $1 AND org_id = $2
+                    AND (team_id IS NULL
+                         OR (team_id = $3 AND (project_id IS NULL OR project_id = $4)))
+                  ORDER BY id FOR KEY SHARE",
+                user,
+                p.org,
+                p.team,
+                p.project
+            )
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(persistence)?;
+            status.as_deref() == Some("active") && !covering.is_empty()
+        }
+        OwnerCols::ServiceAccount(sa) => {
+            let status = sqlx::query_scalar!(
+                "SELECT status FROM service_accounts
+                  WHERE id = $1 AND team_id = $2 AND deleted_at IS NULL FOR KEY SHARE",
+                sa,
+                p.team
+            )
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(persistence)?;
+            status.as_deref() == Some("active")
+        }
+    };
+    if available {
+        Ok(())
+    } else {
+        Err(KeyError::OwnerUnavailable)
+    }
+}
+
+/// A key locked `FOR UPDATE`.
+struct Locked {
+    id: Uuid,
+    state: ApiKeyState,
+    claim_expires_at: Option<Timestamp>,
+}
+
+/// Locks `ids` (live keys) in id order.
+async fn lock_keys(conn: &mut PgConnection, ids: &[Uuid]) -> Result<Vec<Locked>, KeyError> {
+    sqlx::query!(
+        r#"SELECT id, state, block_reasons,
+                  (extract(epoch from claim_expires_at) * 1000000)::bigint AS "claim_expires_us"
+             FROM api_keys WHERE id = ANY($1) AND deleted_at IS NULL
+            ORDER BY id FOR UPDATE"#,
+        ids
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(persistence)?
+    .into_iter()
+    .map(|r| {
+        Ok(Locked {
+            id: r.id,
+            state: key_state(&r.state, &r.block_reasons)?,
+            claim_expires_at: ts(r.claim_expires_us)?,
+        })
+    })
+    .collect()
+}
+
+/// The pending claims of `predecessor` other than `known`.
+async fn pending_of(
+    conn: &mut PgConnection,
+    predecessor: Uuid,
+    known: &[Uuid],
+) -> Result<Vec<Uuid>, KeyError> {
+    sqlx::query_scalar!(
+        "SELECT id FROM api_keys
+          WHERE predecessor_key_id = $1 AND state = 'pending_claim' AND NOT (id = ANY($2))",
+        predecessor,
+        known
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(persistence)
+}
+
+fn find(locked: &[Locked], id: Uuid) -> Result<&Locked, KeyError> {
+    locked.iter().find(|k| k.id == id).ok_or(KeyError::NotFound)
+}
+
+fn moved(from: &ApiKeyState, event: &ApiKeyEvent) -> Result<ApiKeyState, KeyError> {
+    transition(from, event).map_err(KeyError::InvalidTransition)
+}
+
+/// Writes a key's new state; `grace_until` is set when given.
+async fn set_state(
+    conn: &mut PgConnection,
+    id: Uuid,
+    to: &ApiKeyState,
+    grace_until: Option<Timestamp>,
+) -> Result<(), KeyError> {
+    let (status, reasons) = to.to_parts();
+    let reasons: Vec<String> = reasons.iter().map(|r| r.name().to_owned()).collect();
+    sqlx::query!(
+        "UPDATE api_keys
+            SET state = $2, block_reasons = $3,
+                grace_until = COALESCE(timestamptz 'epoch' + $4::bigint * interval '1 microsecond',
+                                       grace_until),
+                version = version + 1, updated_at = now()
+          WHERE id = $1",
+        id,
+        status.name(),
+        &reasons,
+        grace_until.map(ts_to_micros)
+    )
+    .execute(conn)
+    .await
+    .map(|_| ())
+    .map_err(write_error)
+}
+
+/// One `key_lifecycle` outbox event: ids and time only, never key material.
+struct Lifecycle<'a> {
+    id: EventId,
+    org: Uuid,
+    team: Uuid,
+    key: ApiKeyId,
+    predecessor: Option<ApiKeyId>,
+    /// Pending claims revoked by the same write.
+    revoked: &'a [ApiKeyId],
+    event: &'a str,
+    at: Timestamp,
+}
+
+async fn lifecycle(conn: &mut PgConnection, e: Lifecycle<'_>) -> Result<(), KeyError> {
+    let revoked: Vec<String> = e.revoked.iter().map(ApiKeyId::to_string).collect();
+    sqlx::query!(
+        "INSERT INTO event_outbox (event_id, kind, org_id, team_id, metadata)
+         VALUES ($1, 'key_lifecycle', $2, $3,
+                 jsonb_build_object('key_id', $4::text, 'predecessor_key_id', $5::text,
+                                    'revoked_key_ids', to_jsonb($6::text[]),
+                                    'event', $7::text, 'at', $8::text))",
+        to_uuid(e.id.ulid()),
+        e.org,
+        e.team,
+        e.key.to_string(),
+        e.predecessor.map(|p| p.to_string()),
+        &revoked,
+        e.event,
+        e.at.to_string()
+    )
+    .execute(conn)
+    .await
+    .map(|_| ())
+    .map_err(persistence)
+}
+
+/// The audit row of a management write on `key`, plus the revision bump of its organization.
+async fn audit_and_bump(
+    conn: &mut PgConnection,
+    w: &KeyWrite,
+    action: &str,
+    key: ApiKeyId,
+    p: &Parents,
+) -> Result<(), KeyError> {
+    let what = Audited {
+        action,
+        target_kind: "key",
+        target_id: key.to_string(),
+        org: Some(OrgId::new(from_uuid(p.org))),
+        team: Some(TeamId::new(from_uuid(p.team))),
+    };
+    record(&mut *conn, &w.audit, what).await?;
+    bump_org(conn, OrgId::new(from_uuid(p.org))).await?;
+    Ok(())
+}
+
+/// Copies `predecessor` into the successor `new_id`: same organization, team, project, owner,
+/// bound role and settings. `secret` and `issued_at` are set for a rotation (state `active`,
+/// `next_rotation_at` restarts) and absent for a pending claim (`claim_expires_at`); a
+/// predecessor that already has a pending claim keeps it (`false`).
+async fn insert_successor(
+    conn: &mut PgConnection,
+    predecessor: Uuid,
+    new_id: ApiKeyId,
+    issue: Option<(&IssuedSecret, Timestamp)>,
+    claim_expires_at: Option<Timestamp>,
+) -> Result<bool, KeyError> {
+    let (hash, prefix, issued_us) = match issue {
+        Some((s, at)) => (
+            Some(s.hash.0.to_vec()),
+            Some(s.prefix.to_string()),
+            Some(ts_to_micros(at)),
+        ),
+        None => (None, None, None),
+    };
+    let inserted = sqlx::query_scalar!(
+        "INSERT INTO api_keys (id, org_id, team_id, project_id, state, owner_user_id,
+                               owner_service_account_id, bound_role, name, key_hash, key_prefix,
+                               issued_at, scopes, allowed_models, allowed_tags, default_tags,
+                               end_user_sources, limit_policy, priority_class, kind, origin,
+                               expires_at, predecessor_key_id, claim_expires_at,
+                               rotation_interval_s, next_rotation_at)
+         SELECT $1, org_id, team_id, project_id,
+                CASE WHEN $4::bigint IS NULL THEN 'pending_claim' ELSE 'active' END,
+                owner_user_id, owner_service_account_id, bound_role, name, $2, $3,
+                timestamptz 'epoch' + $4::bigint * interval '1 microsecond',
+                scopes, allowed_models, allowed_tags, default_tags, end_user_sources,
+                limit_policy, priority_class, kind, origin, expires_at, id,
+                timestamptz 'epoch' + $5::bigint * interval '1 microsecond', rotation_interval_s,
+                timestamptz 'epoch' + $4::bigint * interval '1 microsecond'
+                  + rotation_interval_s * interval '1 second'
+           FROM api_keys WHERE id = $6
+         ON CONFLICT (predecessor_key_id) WHERE state = 'pending_claim' DO NOTHING
+         RETURNING id",
+        to_uuid(new_id.ulid()),
+        hash,
+        prefix,
+        issued_us,
+        claim_expires_at.map(ts_to_micros),
+        predecessor
+    )
+    .fetch_optional(conn)
+    .await
+    .map_err(write_error)?;
+    Ok(inserted.is_some())
+}
+
+impl KeyRepo for PgKeyRepo {
+    async fn load(&self, id: ApiKeyId) -> Result<StoredKey, KeyError> {
+        let mut conn = self.pool.acquire().await.map_err(persistence)?;
+        let row = key_row(&mut conn, id).await?;
+        let owner = row.owner()?;
+        let p = row.parents;
+        Ok(StoredKey {
+            target: Target {
+                org: Some(OrgId::new(from_uuid(p.org))),
+                team: Some(TeamId::new(from_uuid(p.team))),
+                project: p
+                    .project
+                    .map(|u| litellm_domain::ids::ProjectId::new(from_uuid(u))),
+                owner_user: match owner {
+                    KeyOwner::User(u) => Some(u),
+                    KeyOwner::ServiceAccount(..) => None,
+                },
+                key: Some(id),
+            },
+            owner,
+            predecessor: row.predecessor.map(key_id),
+            state: row.state,
+        })
+    }
+
+    async fn service_account(&self, id: ServiceAccountId) -> Result<ServiceAccountInfo, KeyError> {
+        let r = sqlx::query!(
+            "SELECT team_id, role FROM service_accounts WHERE id = $1 AND deleted_at IS NULL",
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(persistence)?
+        .ok_or(KeyError::NotFound)?;
+        Ok(ServiceAccountInfo {
+            team: TeamId::new(from_uuid(r.team_id)),
+            role: Role::from_str(&r.role).map_err(persistence)?,
+        })
+    }
+
+    async fn create(
+        &self,
+        w: &KeyWrite,
+        k: &NewKey,
+        s: &IssuedSecret,
+        idem: &IdempotencyKey,
+    ) -> Result<(), KeyError> {
+        let mut tx = begin(&self.pool).await?;
+        take_slot(&mut tx, idem, k.id).await?;
+        let team = to_uuid(k.team.ulid());
+        let org = sqlx::query_scalar!("SELECT org_id FROM teams WHERE id = $1", team)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(persistence)?
+            .ok_or(KeyError::NotFound)?;
+        let (owner, user, sa, bound_role) = match k.owner {
+            KeyOwner::User(u) => {
+                let u = to_uuid(u.ulid());
+                (OwnerCols::User(u), Some(u), None, None)
+            }
+            KeyOwner::ServiceAccount(s, role) => {
+                let s = to_uuid(s.ulid());
+                (
+                    OwnerCols::ServiceAccount(s),
+                    None,
+                    Some(s),
+                    Some(role.name()),
+                )
+            }
+        };
+        let p = Parents {
+            org,
+            team,
+            project: k.project.map(|p| to_uuid(p.ulid())),
+            owner,
+        };
+        lock_parents(&mut tx, &p).await?;
+        let scopes: Vec<String> = k.scopes.iter().map(|s| s.name().to_owned()).collect();
+        let policy = k
+            .limit_policy
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(persistence)?;
+        let interval = k
+            .rotation_interval
+            .map(|d| i64::try_from(d.as_secs()))
+            .transpose()
+            .map_err(persistence)?;
+        sqlx::query!(
+            "INSERT INTO api_keys (id, org_id, team_id, project_id, state, owner_user_id,
+                                   owner_service_account_id, bound_role, name, key_hash,
+                                   key_prefix, issued_at, scopes, allowed_models, allowed_tags,
+                                   default_tags, limit_policy, expires_at, rotation_interval_s,
+                                   next_rotation_at)
+             VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10,
+                     timestamptz 'epoch' + $11::bigint * interval '1 microsecond',
+                     $12, $13, $14, $15, $16,
+                     timestamptz 'epoch' + $17::bigint * interval '1 microsecond', $18,
+                     timestamptz 'epoch' + $11::bigint * interval '1 microsecond'
+                       + $18::bigint * interval '1 second')",
+            to_uuid(k.id.ulid()),
+            p.org,
+            p.team,
+            p.project,
+            user,
+            sa,
+            bound_role,
+            k.name,
+            &s.hash.0[..],
+            s.prefix.to_string(),
+            ts_to_micros(w.now),
+            &scopes,
+            &k.allowed_models,
+            &k.allowed_tags,
+            &k.default_tags,
+            policy,
+            k.expires_at.map(ts_to_micros),
+            interval
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(write_error)?;
+        let event = Lifecycle {
+            id: w.event,
+            org: p.org,
+            team: p.team,
+            key: k.id,
+            predecessor: None,
+            revoked: &[],
+            event: "create",
+            at: w.now,
+        };
+        lifecycle(&mut tx, event).await?;
+        audit_and_bump(&mut tx, w, "key.create", k.id, &p).await?;
+        commit(tx).await
+    }
+
+    async fn rotate(
+        &self,
+        w: &KeyWrite,
+        predecessor: ApiKeyId,
+        new_id: ApiKeyId,
+        s: &IssuedSecret,
+        grace_until: Timestamp,
+        idem: &IdempotencyKey,
+    ) -> Result<(), KeyError> {
+        let mut tx = begin(&self.pool).await?;
+        take_slot(&mut tx, idem, new_id).await?;
+        let row = key_row(&mut tx, predecessor).await?;
+        lock_parents(&mut tx, &row.parents).await?;
+        let pred = to_uuid(predecessor.ulid());
+        // The predecessor and its pending claim, if any, in id order. A pending claim is only
+        // created under the predecessor's row lock, so once that lock is held the set is final;
+        // one created between the read and the lock is picked up by the second pass.
+        let mut ids = pending_of(&mut tx, pred, &[]).await?;
+        ids.push(pred);
+        let mut locked = lock_keys(&mut tx, &ids).await?;
+        let late = pending_of(&mut tx, pred, &ids).await?;
+        if !late.is_empty() {
+            locked.extend(lock_keys(&mut tx, &late).await?);
+        }
+        let rotating = moved(&find(&locked, pred)?.state, &ApiKeyEvent::Rotate)?;
+        let mut revoked = Vec::new();
+        for pending in locked.iter().filter(|k| k.id != pred) {
+            if matches!(pending.state, ApiKeyState::PendingClaim) {
+                let to = moved(&pending.state, &ApiKeyEvent::CancelClaim)?;
+                set_state(&mut tx, pending.id, &to, None).await?;
+                revoked.push(key_id(pending.id));
+            }
+        }
+        if !insert_successor(&mut tx, pred, new_id, Some((s, w.now)), None).await? {
+            return Err(persistence("rotation successor was not inserted"));
+        }
+        set_state(&mut tx, pred, &rotating, Some(grace_until)).await?;
+        let event = Lifecycle {
+            id: w.event,
+            org: row.parents.org,
+            team: row.parents.team,
+            key: new_id,
+            predecessor: Some(predecessor),
+            revoked: &revoked,
+            event: ApiKeyEvent::Rotate.name(),
+            at: w.now,
+        };
+        lifecycle(&mut tx, event).await?;
+        audit_and_bump(&mut tx, w, "key.rotate", new_id, &row.parents).await?;
+        commit(tx).await
+    }
+
+    async fn create_pending(
+        &self,
+        event: EventId,
+        predecessor: ApiKeyId,
+        new_id: ApiKeyId,
+        claim_expires_at: Timestamp,
+        lease: &LeaderLease,
+        now: Timestamp,
+    ) -> Result<bool, KeyError> {
+        let mut tx = begin(&self.pool).await?;
+        fence(&mut tx, lease).await.map_err(KeyError::Fenced)?;
+        let row = key_row(&mut tx, predecessor).await?;
+        lock_parents(&mut tx, &row.parents).await?;
+        let pred = to_uuid(predecessor.ulid());
+        let locked = lock_keys(&mut tx, &[pred]).await?;
+        // Only an active key rotates (the transition is checked, not applied: the predecessor
+        // keeps authenticating until its successor is claimed).
+        moved(&find(&locked, pred)?.state, &ApiKeyEvent::Rotate)?;
+        if !insert_successor(&mut tx, pred, new_id, None, Some(claim_expires_at)).await? {
+            return Ok(false);
+        }
+        let e = Lifecycle {
+            id: event,
+            org: row.parents.org,
+            team: row.parents.team,
+            key: new_id,
+            predecessor: Some(predecessor),
+            revoked: &[],
+            event: "rotation_pending",
+            at: now,
+        };
+        lifecycle(&mut tx, e).await?;
+        commit(tx).await?;
+        Ok(true)
+    }
+
+    async fn claim(
+        &self,
+        w: &KeyWrite,
+        pending: ApiKeyId,
+        s: &IssuedSecret,
+        grace_until: Timestamp,
+        idem: &IdempotencyKey,
+    ) -> Result<(), KeyError> {
+        let mut tx = begin(&self.pool).await?;
+        take_slot(&mut tx, idem, pending).await?;
+        let row = key_row(&mut tx, pending).await?;
+        lock_parents(&mut tx, &row.parents).await?;
+        let id = to_uuid(pending.ulid());
+        let pred = row.predecessor.ok_or_else(|| {
+            KeyError::InvalidTransition(litellm_domain::state::InvalidTransition {
+                from: row.state.name(),
+                event: ApiKeyEvent::Claim.name(),
+            })
+        })?;
+        let locked = lock_keys(&mut tx, &[id, pred]).await?;
+        let mine = find(&locked, id)?;
+        let active = moved(&mine.state, &ApiKeyEvent::Claim)?;
+        if mine.claim_expires_at.is_none_or(|at| at <= w.now) {
+            return Err(KeyError::ClaimExpired);
+        }
+        let rotating = moved(&find(&locked, pred)?.state, &ApiKeyEvent::Rotate)?;
+        sqlx::query!(
+            "UPDATE api_keys
+                SET state = $2, key_hash = $3, key_prefix = $4,
+                    issued_at = timestamptz 'epoch' + $5::bigint * interval '1 microsecond',
+                    next_rotation_at = timestamptz 'epoch' + $5::bigint * interval '1 microsecond'
+                                       + rotation_interval_s * interval '1 second',
+                    version = version + 1, updated_at = now()
+              WHERE id = $1",
+            id,
+            active.to_parts().0.name(),
+            &s.hash.0[..],
+            s.prefix.to_string(),
+            ts_to_micros(w.now)
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(write_error)?;
+        set_state(&mut tx, pred, &rotating, Some(grace_until)).await?;
+        let event = Lifecycle {
+            id: w.event,
+            org: row.parents.org,
+            team: row.parents.team,
+            key: pending,
+            predecessor: Some(key_id(pred)),
+            revoked: &[],
+            event: ApiKeyEvent::Claim.name(),
+            at: w.now,
+        };
+        lifecycle(&mut tx, event).await?;
+        audit_and_bump(&mut tx, w, "key.claim", pending, &row.parents).await?;
+        commit(tx).await
+    }
+
+    async fn revoke(&self, w: &KeyWrite, key: ApiKeyId) -> Result<(), KeyError> {
+        self.change(w, key, "key.revoke", |state| {
+            KeyCascade::Revoke.event(state)
+        })
+        .await
+    }
+
+    async fn block(
+        &self,
+        w: &KeyWrite,
+        key: ApiKeyId,
+        reason: BlockReason,
+    ) -> Result<(), KeyError> {
+        self.change(w, key, "key.block", |_| ApiKeyEvent::Block(reason))
+            .await
+    }
+
+    async fn unblock(
+        &self,
+        w: &KeyWrite,
+        key: ApiKeyId,
+        reason: BlockReason,
+    ) -> Result<(), KeyError> {
+        self.change(w, key, "key.unblock", |_| ApiKeyEvent::Unblock(reason))
+            .await
+    }
+
+    async fn apply_lifecycle(
+        &self,
+        event_id: EventId,
+        key: ApiKeyId,
+        event: ApiKeyEvent,
+        lease: &LeaderLease,
+        now: Timestamp,
+    ) -> Result<bool, KeyError> {
+        let mut tx = begin(&self.pool).await?;
+        fence(&mut tx, lease).await.map_err(KeyError::Fenced)?;
+        let r = sqlx::query!(
+            r#"SELECT org_id, team_id, predecessor_key_id, state, block_reasons,
+                      (extract(epoch from expires_at) * 1000000)::bigint AS "expires_us",
+                      (extract(epoch from grace_until) * 1000000)::bigint AS "grace_us",
+                      (extract(epoch from claim_expires_at) * 1000000)::bigint AS "claim_us",
+                      (extract(epoch from next_rotation_at) * 1000000)::bigint AS "rotation_us"
+                 FROM api_keys WHERE id = $1 AND deleted_at IS NULL FOR UPDATE"#,
+            to_uuid(key.ulid())
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(KeyError::NotFound)?;
+        let state = key_state(&r.state, &r.block_reasons)?;
+        let times = KeyTimes {
+            expires_at: ts(r.expires_us)?,
+            grace_until: ts(r.grace_us)?,
+            claim_expires_at: ts(r.claim_us)?,
+            next_rotation_at: ts(r.rotation_us)?,
+        };
+        if lifecycle_due(&state, &times, now) != Some(event) {
+            return Ok(false);
+        }
+        let to = moved(&state, &event)?;
+        set_state(&mut tx, to_uuid(key.ulid()), &to, None).await?;
+        let e = Lifecycle {
+            id: event_id,
+            org: r.org_id,
+            team: r.team_id,
+            key,
+            predecessor: r.predecessor_key_id.map(key_id),
+            revoked: &[],
+            event: event.name(),
+            at: now,
+        };
+        lifecycle(&mut tx, e).await?;
+        bump_org(&mut tx, OrgId::new(from_uuid(r.org_id))).await?;
+        commit(tx).await?;
+        Ok(true)
+    }
+}
+
+impl PgKeyRepo {
+    /// An administrative state change of one key: lock it, move it by `event_of(state)`, record
+    /// the lifecycle event and the audit row, bump its organization.
+    async fn change(
+        &self,
+        w: &KeyWrite,
+        key: ApiKeyId,
+        action: &str,
+        event_of: impl Fn(&ApiKeyState) -> ApiKeyEvent,
+    ) -> Result<(), KeyError> {
+        let mut tx = begin(&self.pool).await?;
+        let row = key_row(&mut tx, key).await?;
+        let id = to_uuid(key.ulid());
+        let locked = lock_keys(&mut tx, &[id]).await?;
+        let from = &find(&locked, id)?.state;
+        let event = event_of(from);
+        let to = moved(from, &event)?;
+        set_state(&mut tx, id, &to, None).await?;
+        let e = Lifecycle {
+            id: w.event,
+            org: row.parents.org,
+            team: row.parents.team,
+            key,
+            predecessor: row.predecessor.map(key_id),
+            revoked: &[],
+            event: event.name(),
+            at: w.now,
+        };
+        lifecycle(&mut tx, e).await?;
+        audit_and_bump(&mut tx, w, action, key, &row.parents).await?;
+        commit(tx).await
+    }
+}

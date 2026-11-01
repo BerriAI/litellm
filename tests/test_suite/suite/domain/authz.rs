@@ -588,3 +588,22 @@ fn scoped_errors_display_the_scope_without_debug_formatting() {
         format!("budget exceeded for team t on model_group {mg}")
     );
 }
+
+/// Key scopes persist under the names of design §6.2 (`api_keys.scopes`).
+#[test]
+fn key_scopes_round_trip_their_persisted_names() {
+    let names = [
+        (KeyScope::Inference, "inference"),
+        (KeyScope::Mcp, "mcp"),
+        (KeyScope::AdminRead, "admin:read"),
+        (KeyScope::AdminWrite, "admin:write"),
+        (KeyScope::GuardrailsApply, "guardrails:apply"),
+        (KeyScope::WorkflowsWrite, "workflows:write"),
+        (KeyScope::KeyClaimSelf, "key:claim_self"),
+    ];
+    for (scope, name) in names {
+        assert_eq!(scope.name(), name);
+        assert_eq!(name.parse::<KeyScope>(), Ok(scope));
+    }
+    assert!("admin".parse::<KeyScope>().is_err());
+}
