@@ -11,6 +11,7 @@ pub mod instances;
 pub mod jobs;
 pub mod kek;
 pub mod listener;
+pub mod partitions;
 pub mod pools;
 pub mod revision;
 pub mod schema;

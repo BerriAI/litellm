@@ -1,7 +1,8 @@
 //! Errors shared by the PostgreSQL adapters.
 
-/// A value read from or destined for PostgreSQL that has no Rust representation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+/// A value read from or destined for PostgreSQL that has no Rust representation, or a failed
+/// statement of an adapter function that has no error type of its own.
+#[derive(Debug, thiserror::Error)]
 pub enum DbError {
     /// Epoch microseconds outside the range `jiff::Timestamp` can represent.
     #[error("timestamp {0} microseconds since epoch is out of range")]
@@ -9,6 +10,9 @@ pub enum DbError {
     /// A duration with more microseconds than a `bigint` holds.
     #[error("duration {0:?} is out of range")]
     DurationOutOfRange(std::time::Duration),
+    /// A statement failed.
+    #[error("database error: {0}")]
+    Query(#[from] sqlx::Error),
 }
 
 /// Failure to build the connection pools or to probe durable commits.

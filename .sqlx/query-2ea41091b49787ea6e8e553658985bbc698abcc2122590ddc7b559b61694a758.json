@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO budget_accounts\n               (id, scope_kind, scope_id, resource_kind, period_type, period_start, policy_version)\n             VALUES (gen_random_uuid(), 'org', 'org-1', 'model_group', 'month', DATE '2026-11-01', 1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "2ea41091b49787ea6e8e553658985bbc698abcc2122590ddc7b559b61694a758"
+}
