@@ -3,6 +3,7 @@
 
 mod config;
 mod roles;
+mod seed;
 mod startup;
 
 use std::time::Duration;

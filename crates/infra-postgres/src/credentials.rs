@@ -56,7 +56,7 @@ fn owner_org_uuid(scope: &ConfigScope) -> Option<Uuid> {
 /// Holds `kek_state` `FOR SHARE` until the transaction ends and rejects a record not sealed
 /// under the active KEK (D42). A KEK transition waits for this transaction; a writer that
 /// starts after one sees the new active KEK.
-async fn require_active_kek(
+pub(crate) async fn require_active_kek(
     conn: &mut PgConnection,
     sealed: &SealedRecord,
 ) -> Result<(), CredentialRepoError> {
@@ -75,31 +75,41 @@ fn version(raw: i64) -> Result<u64, CredentialRepoError> {
     u64::try_from(raw).map_err(|_| db(format!("negative credential version {raw}")))
 }
 
+/// Writes the row of `c` and returns its version (1). The caller holds the transaction, has
+/// checked the active KEK ([`require_active_kek`]) and bumps the revision.
+pub(crate) async fn insert_row(
+    conn: &mut PgConnection,
+    c: &NewCredential,
+) -> Result<u64, CredentialRepoError> {
+    let row = sqlx::query!(
+        "INSERT INTO credentials (id, owner_org, owner_user_id, name, credential_kind, \
+         allowed_provider, allowed_origins, ciphertext, wrapped_dek, kek_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING version",
+        to_uuid(c.id.ulid()),
+        owner_org_uuid(&c.scope),
+        c.owner_user.map(|u| to_uuid(u.ulid())),
+        c.name,
+        c.kind.name(),
+        c.allowed_provider,
+        &c.allowed_origins,
+        c.sealed.ciphertext,
+        c.sealed.wrapped_dek,
+        c.sealed.kek_id.0
+    )
+    .fetch_one(conn)
+    .await
+    .map_err(write_error)?;
+    version(row.version)
+}
+
 impl CredentialRepo for PgCredentialRepo {
     async fn insert(&self, c: &NewCredential) -> Result<u64, CredentialRepoError> {
         let mut tx = self.pool.begin().await.map_err(db)?;
         require_active_kek(&mut tx, &c.sealed).await?;
-        let row = sqlx::query!(
-            "INSERT INTO credentials (id, owner_org, owner_user_id, name, credential_kind, \
-             allowed_provider, allowed_origins, ciphertext, wrapped_dek, kek_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING version",
-            to_uuid(c.id.ulid()),
-            owner_org_uuid(&c.scope),
-            c.owner_user.map(|u| to_uuid(u.ulid())),
-            c.name,
-            c.kind.name(),
-            c.allowed_provider,
-            &c.allowed_origins,
-            c.sealed.ciphertext,
-            c.sealed.wrapped_dek,
-            c.sealed.kek_id.0
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(write_error)?;
+        let version = insert_row(&mut tx, c).await?;
         bump(&mut tx, &c.scope).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
-        version(row.version)
+        Ok(version)
     }
 
     async fn replace_sealed(

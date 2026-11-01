@@ -21,6 +21,11 @@ ulid.workspace = true
 thiserror.workspace = true
 moka = { workspace = true, features = ["future"] }
 zeroize.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+sha2.workspace = true
+hex.workspace = true
 litellm-domain.workspace = true
 litellm-ports.workspace = true
 litellm-util.workspace = true
