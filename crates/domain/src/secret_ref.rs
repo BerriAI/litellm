@@ -48,17 +48,15 @@ pub enum SecretRef {
 pub enum SecretRefError {
     #[error("not a secret:// reference")]
     Scheme,
-    #[error("unknown secret backend `{0}`")]
-    Backend(String),
+    /// The backend name is never echoed: a mistyped value (`secret://<token>`) would land here.
+    #[error("unknown secret backend")]
+    UnknownBackend,
     #[error("malformed {backend} reference: {reason}")]
     Shape {
         backend: &'static str,
         reason: &'static str,
     },
 }
-
-/// Unknown backends are never echoed: a mistyped value (`secret://<token>`) would land here.
-const REDACTED_BACKEND: &str = "<redacted>";
 
 fn shape(backend: &'static str, reason: &'static str) -> SecretRefError {
     SecretRefError::Shape { backend, reason }
@@ -244,7 +242,7 @@ impl FromStr for SecretRef {
             "azure-kv" => parse_azure_kv(rest),
             "vault" => parse_vault(rest),
             "cyberark" => parse_cyberark(rest),
-            _ => Err(SecretRefError::Backend(REDACTED_BACKEND.to_owned())),
+            _ => Err(SecretRefError::UnknownBackend),
         }
     }
 }
