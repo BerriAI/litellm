@@ -28,6 +28,22 @@ pub fn fixture_key_prefix(key: Ulid) -> String {
     key.to_string().chars().skip(18).collect()
 }
 
+/// One organization of a bulk fixture, with its teams.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixtureOrg {
+    pub id: Ulid,
+    pub name: String,
+    pub teams: Vec<FixtureTeam>,
+}
+
+/// One team of a bulk fixture, with the ids of its active keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixtureTeam {
+    pub id: Ulid,
+    pub name: String,
+    pub keys: Vec<Ulid>,
+}
+
 /// Inserts tenant rows for tests.
 #[derive(Debug)]
 pub struct TenantFixture;
@@ -37,49 +53,106 @@ impl TenantFixture {
     /// by the user (with the issuance columns `key_hash`, `key_prefix` and `issued_at`, D35) in
     /// one transaction. Names derive from the new ids, so repeated calls never collide.
     pub async fn insert_org_team_key(pool: &PgPool) -> Result<FixtureIds, SupportError> {
-        let ids = FixtureIds {
-            org: Ulid::new(),
-            team: Ulid::new(),
-            user: Ulid::new(),
-            key: Ulid::new(),
+        let (org, team, key) = (Ulid::new(), Ulid::new(), Ulid::new());
+        let tenant = FixtureOrg {
+            id: org,
+            name: format!("fixture-org-{org}"),
+            teams: vec![FixtureTeam {
+                id: team,
+                name: format!("fixture-team-{team}"),
+                keys: vec![key],
+            }],
         };
+        let users = TenantFixture::insert_tenants(pool, std::slice::from_ref(&tenant)).await?;
+        let user = users
+            .first()
+            .copied()
+            .ok_or_else(|| SupportError::Fixture("no owner user was inserted".to_owned()))?;
+        Ok(FixtureIds {
+            org,
+            team,
+            user,
+            key,
+        })
+    }
+
+    /// Inserts `orgs` with their teams, one owner user per organization (homed there) and every
+    /// key as an active, issued key (D35) owned by that user, in one transaction with one
+    /// statement per table. Returns the owner user of each organization, in order.
+    pub async fn insert_tenants(
+        pool: &PgPool,
+        orgs: &[FixtureOrg],
+    ) -> Result<Vec<Ulid>, SupportError> {
+        let users: Vec<Ulid> = orgs.iter().map(|_| Ulid::new()).collect();
+        let mut org_rows = (Vec::new(), Vec::new());
+        let mut user_rows = (Vec::new(), Vec::new(), Vec::new());
+        let mut team_rows = (Vec::new(), Vec::new(), Vec::new());
+        let mut key_rows = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut key_issue = (Vec::new(), Vec::new());
+        for (org, user) in orgs.iter().zip(&users) {
+            org_rows.0.push(to_uuid(org.id));
+            org_rows.1.push(org.name.clone());
+            user_rows.0.push(to_uuid(*user));
+            user_rows
+                .1
+                .push(format!("fixture-user-{user}@example.test"));
+            user_rows.2.push(to_uuid(org.id));
+            for team in &org.teams {
+                team_rows.0.push(to_uuid(team.id));
+                team_rows.1.push(to_uuid(org.id));
+                team_rows.2.push(team.name.clone());
+                for key in &team.keys {
+                    key_rows.0.push(to_uuid(*key));
+                    key_rows.1.push(to_uuid(org.id));
+                    key_rows.2.push(to_uuid(team.id));
+                    key_rows.3.push(to_uuid(*user));
+                    key_issue.0.push(fixture_key_hash(*key));
+                    key_issue.1.push(fixture_key_prefix(*key));
+                }
+            }
+        }
         let mut tx = pool.begin().await?;
         sqlx::query!(
-            "INSERT INTO organizations (id, name) VALUES ($1, $2)",
-            to_uuid(ids.org),
-            format!("fixture-org-{}", ids.org)
+            "INSERT INTO organizations (id, name) SELECT * FROM unnest($1::uuid[], $2::text[])",
+            &org_rows.0,
+            &org_rows.1
         )
         .execute(&mut *tx)
         .await?;
         sqlx::query!(
-            "INSERT INTO teams (id, org_id, name) VALUES ($1, $2, $3)",
-            to_uuid(ids.team),
-            to_uuid(ids.org),
-            format!("fixture-team-{}", ids.team)
+            "INSERT INTO teams (id, org_id, name)
+             SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::text[])",
+            &team_rows.0,
+            &team_rows.1,
+            &team_rows.2
         )
         .execute(&mut *tx)
         .await?;
         sqlx::query!(
-            "INSERT INTO users (id, email, home_org_id) VALUES ($1, $2, $3)",
-            to_uuid(ids.user),
-            format!("fixture-user-{}@example.test", ids.user),
-            to_uuid(ids.org)
+            "INSERT INTO users (id, email, home_org_id)
+             SELECT * FROM unnest($1::uuid[], $2::text[], $3::uuid[])",
+            &user_rows.0,
+            &user_rows.1,
+            &user_rows.2
         )
         .execute(&mut *tx)
         .await?;
         sqlx::query!(
-            "INSERT INTO api_keys (id, org_id, team_id, state, owner_user_id, key_hash, key_prefix, \
-             issued_at) VALUES ($1, $2, $3, 'active', $4, $5, $6, now())",
-            to_uuid(ids.key),
-            to_uuid(ids.org),
-            to_uuid(ids.team),
-            to_uuid(ids.user),
-            fixture_key_hash(ids.key),
-            fixture_key_prefix(ids.key)
+            "INSERT INTO api_keys (id, org_id, team_id, state, owner_user_id, key_hash, key_prefix,
+                                   issued_at)
+             SELECT k.id, k.org_id, k.team_id, 'active', k.owner, k.hash, k.prefix, now()
+               FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::uuid[], $5::bytea[], $6::text[])
+                    AS k(id, org_id, team_id, owner, hash, prefix)",
+            &key_rows.0,
+            &key_rows.1,
+            &key_rows.2,
+            &key_rows.3,
+            &key_issue.0,
+            &key_issue.1
         )
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(ids)
+        Ok(users)
     }
 }

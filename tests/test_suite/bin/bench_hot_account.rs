@@ -46,13 +46,13 @@ use litellm_infra_catalog::embedded::EMBEDDED_PRICE_CATALOG;
 use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::error::PoolError;
-use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
 use litellm_ports::billing::{
     AdmissionBatch, Attribution, BillingRepo, BudgetScope, OperationKey, OperationSpec,
     PeriodAnchor, SettleItem, SettlementBatch,
 };
 use litellm_ports::catalog::{CatalogStore, DocKind};
+use litellm_test_suite::tenant::{FixtureOrg, FixtureTeam, TenantFixture};
 use litellm_test_suite::workspace_root;
 use litellm_util::secret::SecretValue;
 use rand::rngs::StdRng;
@@ -159,6 +159,8 @@ enum BenchError {
     Tracing(#[from] tracing::subscriber::SetGlobalDefaultError),
     #[error("url: {0}")]
     Url(#[from] url::ParseError),
+    #[error("tenant fixture: {0}")]
+    Fixture(#[from] litellm_test_suite::SupportError),
 }
 
 /// Hot organization rate: fixed (req/s) or the adr_007 G3 ladder.
@@ -506,53 +508,28 @@ impl Dataset {
     }
 }
 
-/// Inserts the dataset's organizations, teams and keys (one statement each).
+/// Inserts the dataset's organizations, teams and keys through the shared tenant fixture (D37).
 async fn seed_tenants(pool: &PgPool, data: &Dataset) -> Result<(), BenchError> {
-    let mut orgs = (Vec::new(), Vec::new());
-    let mut teams = (Vec::new(), Vec::new(), Vec::new());
-    let mut keys = (Vec::new(), Vec::new(), Vec::new());
-    for (i, org) in data.orgs.iter().enumerate() {
-        orgs.0.push(to_uuid(org.id));
-        orgs.1.push(format!("bench-org-{i}"));
-        for (j, team) in org.teams.iter().enumerate() {
-            teams.0.push(to_uuid(team.id));
-            teams.1.push(to_uuid(org.id));
-            teams.2.push(format!("bench-team-{i}-{j}"));
-            for key in &team.keys {
-                keys.0.push(to_uuid(key.id));
-                keys.1.push(to_uuid(org.id));
-                keys.2.push(to_uuid(team.id));
-            }
-        }
-    }
-    let mut tx = pool.begin().await?;
-    sqlx::query!(
-        "INSERT INTO organizations (id, name) SELECT * FROM unnest($1::uuid[], $2::text[])",
-        &orgs.0,
-        &orgs.1
-    )
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query!(
-        "INSERT INTO teams (id, org_id, name)
-         SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::text[])",
-        &teams.0,
-        &teams.1,
-        &teams.2
-    )
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query!(
-        "INSERT INTO api_keys (id, org_id, team_id, state)
-         SELECT k.id, k.org_id, k.team_id, 'active'
-           FROM unnest($1::uuid[], $2::uuid[], $3::uuid[]) AS k(id, org_id, team_id)",
-        &keys.0,
-        &keys.1,
-        &keys.2
-    )
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
+    let orgs: Vec<FixtureOrg> = data
+        .orgs
+        .iter()
+        .enumerate()
+        .map(|(i, org)| FixtureOrg {
+            id: org.id,
+            name: format!("bench-org-{i}"),
+            teams: org
+                .teams
+                .iter()
+                .enumerate()
+                .map(|(j, team)| FixtureTeam {
+                    id: team.id,
+                    name: format!("bench-team-{i}-{j}"),
+                    keys: team.keys.iter().map(|key| key.id).collect(),
+                })
+                .collect(),
+        })
+        .collect();
+    TenantFixture::insert_tenants(pool, &orgs).await?;
     Ok(())
 }
 
