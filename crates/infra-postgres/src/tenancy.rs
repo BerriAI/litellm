@@ -112,21 +112,33 @@ pub(crate) async fn record(
 }
 
 /// One statement: the `audit_log` row and its `admin_audit` outbox event (same id). Every
-/// audited administrative write (tenancy, end users) records through it.
+/// audited administrative write (tenancy, end users, billing) records through it.
 pub(crate) async fn write_audit(
     conn: &mut PgConnection,
     audit: &AuditEntry,
     what: Audited<'_>,
 ) -> Result<(), sqlx::Error> {
+    write_audit_details(conn, audit, what, &serde_json::json!({})).await
+}
+
+/// [`write_audit`] with `details` (an object, no secrets): stored as `audit_log.details` and
+/// merged into the outbox metadata.
+pub(crate) async fn write_audit_details(
+    conn: &mut PgConnection,
+    audit: &AuditEntry,
+    what: Audited<'_>,
+    details: &serde_json::Value,
+) -> Result<(), sqlx::Error> {
     sqlx::query!(
         "WITH a AS (
-           INSERT INTO audit_log (id, actor_kind, actor_id, action, target_kind, target_id, org_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id)
+           INSERT INTO audit_log
+             (id, actor_kind, actor_id, action, target_kind, target_id, org_id, details)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $9) RETURNING id)
          INSERT INTO event_outbox (event_id, kind, org_id, team_id, metadata)
          SELECT a.id, 'admin_audit', $7, $8,
-                jsonb_build_object('action', $4::text, 'target_kind', $5::text,
-                                   'target_id', $6::text, 'actor_kind', $2::text,
-                                   'actor_id', $3::text)
+                $9::jsonb || jsonb_build_object('action', $4::text, 'target_kind', $5::text,
+                                                'target_id', $6::text, 'actor_kind', $2::text,
+                                                'actor_id', $3::text)
            FROM a",
         to_uuid(audit.id.ulid()),
         audit.actor_kind.name(),
@@ -135,7 +147,8 @@ pub(crate) async fn write_audit(
         what.target_kind,
         what.target_id,
         what.org.map(|o| to_uuid(o.ulid())),
-        what.team.map(|t| to_uuid(t.ulid()))
+        what.team.map(|t| to_uuid(t.ulid())),
+        details
     )
     .execute(conn)
     .await

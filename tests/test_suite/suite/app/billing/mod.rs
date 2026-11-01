@@ -22,9 +22,10 @@ use litellm_ports::billing::{AdmitError, BillingError, BillingRepo, Lease, Settl
 use ulid::Ulid;
 
 use crate::infra_postgres::billing::{
-    Ledger, Table, dec, gpt4o, llm_detail, money, monthly, settlement,
+    Ledger, Table, counted, dec, gpt4o, llm_detail, money, monthly, settlement, statement_counts,
 };
 use crate::support::bounded;
+use litellm_test_suite::spans::SpanCapture;
 
 fn billing(l: &Ledger) -> Billing<PgBillingRepo> {
     Billing::new(l.repo.clone(), InstanceId::new(Ulid::new()))
@@ -418,6 +419,59 @@ async fn resolve_requires_billing_resolve_permission() {
                 .unwrap(),
             applied(BillingOpState::Cancelled, Money::ZERO)
         );
+        // A dispatched (in-flight) operation is never taken over by a resolution: the refusal
+        // writes nothing and the owning gateway's settlement still succeeds.
+        let (live, at, live_lease) = dispatched(&l, &b, "0.50", deployment).await;
+        let generation = || async {
+            sqlx::query_scalar!(
+                "SELECT lease_generation FROM billing_operations WHERE id = $1",
+                to_uuid(live.ulid())
+            )
+            .fetch_one(&l.pool)
+            .await
+            .unwrap()
+        };
+        let before = generation().await;
+        assert_eq!(
+            b.resolve_as(&admin, live, money("0.20"), serde_json::json!({}))
+                .await
+                .unwrap_err(),
+            BillingError::InvalidTransition {
+                from: "dispatched",
+                event: "take_over"
+            }
+        );
+        assert_eq!(
+            b.resolve_not_executed_as(&admin, live, serde_json::json!({}))
+                .await
+                .unwrap_err(),
+            BillingError::InvalidTransition {
+                from: "dispatched",
+                event: "take_over"
+            }
+        );
+        assert_eq!(generation().await, before);
+        assert_eq!(l.state(live).await, "dispatched");
+        let usage = Usage {
+            input_uncached: 100,
+            output_text: 10,
+            ..Usage::default()
+        };
+        assert!(matches!(
+            b.settle_end(
+                Some(live_lease),
+                live,
+                CallEnd::CompletedWithUsage,
+                llm_detail(&l, deployment, usage),
+                &pricing(&l, &entry, at),
+            )
+            .await
+            .unwrap(),
+            SettleOutcome::Applied {
+                state: BillingOpState::Settled,
+                ..
+            }
+        ));
         // An unknown operation is forbidden to a role without the permission, not found to one
         // with it.
         let unknown = OperationId::new(Ulid::new());
@@ -446,6 +500,7 @@ async fn resolve_requires_billing_resolve_permission() {
 #[tokio::test]
 async fn budget_adjustment_raises_available() {
     bounded(async {
+        let cap = SpanCapture::install();
         let l = Ledger::open("app_billing_budget_adjustment", 2).await;
         let b = billing(&l);
         let team = || vec![l.budget(ScopeKind::Team, monthly("1.00"))];
@@ -503,6 +558,31 @@ async fn budget_adjustment_raises_available() {
         .await
         .unwrap();
         assert_eq!(audit, 1);
+        let logged = sqlx::query!(
+            "SELECT a.org_id, a.details, o.team_id, o.metadata
+               FROM audit_log a JOIN event_outbox o ON o.event_id = a.id
+              WHERE a.action = 'budget.adjust'"
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(logged.org_id, Some(to_uuid(l.tenant.org)));
+        assert_eq!(logged.team_id, Some(to_uuid(l.tenant.team)));
+        assert_eq!(
+            logged.details["amount"],
+            serde_json::to_value(money("0.50")).unwrap()
+        );
+        assert_eq!(logged.details["reason"], "contract renewal");
+        assert_eq!(
+            logged.metadata["amount"],
+            serde_json::to_value(money("0.50")).unwrap()
+        );
+        assert_eq!(logged.metadata["reason"], "contract renewal");
+        assert_eq!(logged.metadata["action"], "budget.adjust");
+        assert_eq!(
+            statement_counts(&cap, "billing.adjust_txn"),
+            vec![counted(4, 2)]
+        );
         assert_eq!(l.count(Table::SpendEvents).await, events);
         // A non-positive adjustment is rejected; an account that does not exist is not created.
         let zero = AccountKey {

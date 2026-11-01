@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH acc AS (\n             UPDATE budget_accounts SET adjustments = adjustments + $2, updated_at = clock_timestamp()\n              WHERE id = $1 RETURNING id),\n           adj AS (\n             INSERT INTO budget_adjustments (id, account_id, amount, reason, actor_user_id)\n             SELECT $3, acc.id, $2, $4, $5 FROM acc RETURNING 1 AS one)\n           SELECT (SELECT count(*) FROM adj) AS \"adjusted!\",\n                  CASE $6::text\n                    WHEN 'org' THEN $7::uuid\n                    WHEN 'team' THEN (SELECT org_id FROM teams WHERE id = $7::uuid)\n                    WHEN 'project' THEN (SELECT org_id FROM projects WHERE id = $7::uuid)\n                    WHEN 'key' THEN (SELECT org_id FROM api_keys WHERE id = $7::uuid)\n                    WHEN 'membership' THEN (SELECT org_id FROM memberships WHERE id = $7::uuid)\n                    WHEN 'end_user' THEN (SELECT org_id FROM end_users WHERE id = $7::uuid)\n                  END AS \"org_id?\",\n                  CASE $6::text\n                    WHEN 'team' THEN $7::uuid\n                    WHEN 'project' THEN (SELECT team_id FROM projects WHERE id = $7::uuid)\n                    WHEN 'key' THEN (SELECT team_id FROM api_keys WHERE id = $7::uuid)\n                    WHEN 'membership' THEN (SELECT team_id FROM memberships WHERE id = $7::uuid)\n                  END AS \"team_id?\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "adjusted!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id?",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "team_id?",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Numeric",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "9b6ba54c1935c5d2ca43af7b54e069194454822db226bfa6d821d2a5917f124b"
+}

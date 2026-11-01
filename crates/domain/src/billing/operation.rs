@@ -276,3 +276,22 @@ pub fn fencing(from: Option<BillingOpState>, event: &BillingEvent) -> Fencing {
         _ => Fencing::LeaseGeneration,
     }
 }
+
+/// Whether an operation's lease may be taken over by another writer (generation + 1, which
+/// fences every later write of the previous holder, §8.7.1). In P2 only an uncertain operation
+/// may be taken over, by a manual resolution: a dispatched call is still owned by its gateway
+/// (taking over its expired lease is recovery, plan Task 11), a reserved one has no lease, an
+/// async one is fenced by its poll generation and a final one has nothing left to write.
+pub fn take_over(from: BillingOpState) -> Result<(), InvalidTransition> {
+    match from {
+        BillingOpState::Uncertain => Ok(()),
+        BillingOpState::Reserved
+        | BillingOpState::Dispatched
+        | BillingOpState::AsyncPending
+        | BillingOpState::Settled
+        | BillingOpState::Cancelled => Err(InvalidTransition {
+            from: from.name(),
+            event: "take_over",
+        }),
+    }
+}

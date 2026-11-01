@@ -532,3 +532,18 @@ fn roles_slot_and_serde() {
         CredentialSource::Deployment
     );
 }
+
+#[test]
+fn only_an_uncertain_operation_can_be_taken_over() {
+    for state in STATES {
+        let expected = if state == S::Uncertain {
+            Ok(())
+        } else {
+            Err(InvalidTransition {
+                from: state.name(),
+                event: "take_over",
+            })
+        };
+        assert_eq!(take_over(state), expected, "{state:?}");
+    }
+}
