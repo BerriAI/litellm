@@ -1,6 +1,10 @@
 //! `litellm-infra-redis` against the shared local Redis (7.0 commands only, keys under the
 //! `TestRedis` prefix) and, when configured, a real Redis Cluster.
 
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use litellm_infra_redis::keys::hash_tag;
@@ -142,7 +146,7 @@ async fn script_errors_are_command_errors_and_keep_the_client_up() {
     let client = RedisClient::connect_lazy(single_config());
     wait_up(&client).await;
     let ks = KeySpace::new(t.prefix());
-    let script = unique_script(t.prefix(), "return redis.call('NO_SUCH_COMMAND')");
+    let script = Script::new("return redis.call('NO_SUCH_COMMAND')");
 
     let failed = client
         .eval(&script, &[ks.scoped("c", "key", "A", &[])], &[])
@@ -303,4 +307,185 @@ async fn cluster_keys_with_same_tag_land_in_one_slot() {
             .await
             .unwrap();
     }
+}
+
+fn closed_loopback_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn assert_no_credential(text: &str, forms: &[&str]) {
+    for form in forms {
+        assert!(!text.contains(form), "`{form}` leaked into `{text}`");
+    }
+}
+
+async fn first_connect_error(client: &RedisClient, within: Duration) -> String {
+    let deadline = Instant::now() + within;
+    loop {
+        if let RedisStatus::Down { error, .. } = client.status()
+            && error != "not connected yet"
+        {
+            return error;
+        }
+        assert!(Instant::now() < deadline, "no connect failure reported");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+const PERCENT_FORMS: [&str; 4] = ["p@ss/w0rd", "p%40ss%2Fw0rd", "p%40ss%2fw0rd", "nouser-xyz"];
+
+#[tokio::test]
+async fn percent_encoded_credentials_never_leak_when_unreachable() {
+    let port = closed_loopback_port();
+    let cfg = RedisConfig::new(RedisMode::Single {
+        url: SecretValue::new(format!("redis://nouser-xyz:p%40ss%2Fw0rd@127.0.0.1:{port}")),
+    });
+    let client = RedisClient::connect_lazy(cfg.clone());
+
+    let error = first_connect_error(&client, Duration::from_secs(2)).await;
+
+    assert_eq!(error, "connection refused");
+    for text in [
+        error,
+        format!("{:?}", client.status()),
+        format!("{client:?}"),
+        format!("{cfg:?}"),
+    ] {
+        assert_no_credential(&text, &PERCENT_FORMS);
+    }
+}
+
+#[tokio::test]
+async fn percent_encoded_credentials_never_leak_when_the_server_rejects_auth() {
+    // AUTH with an unknown user fails with WRONGPASS; nothing on the server changes.
+    let base = url::Url::parse(&TestEnv::get().unwrap().redis_url).unwrap();
+    let host = base.host_str().unwrap();
+    let port = base.port().unwrap_or(6379);
+    let client = RedisClient::connect_lazy(RedisConfig::new(RedisMode::Single {
+        url: SecretValue::new(format!("redis://nouser-xyz:p%40ss%2Fw0rd@{host}:{port}")),
+    }));
+
+    let error = first_connect_error(&client, Duration::from_secs(3)).await;
+
+    assert_no_credential(&error, &PERCENT_FORMS);
+    assert_no_credential(&format!("{client:?}"), &PERCENT_FORMS);
+    assert_eq!(client.ping().await, Err(RedisError::Down));
+}
+
+/// Loopback TCP proxy to the real Redis whose forwarding can be switched to drop every byte
+/// without closing any socket (a silent partition).
+struct BlackholeProxy {
+    addr: SocketAddr,
+    blackhole: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+}
+
+impl BlackholeProxy {
+    fn start(upstream: SocketAddr) -> BlackholeProxy {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let proxy = BlackholeProxy {
+            addr: listener.local_addr().unwrap(),
+            blackhole: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let (blackhole, stop) = (proxy.blackhole.clone(), proxy.stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        let Ok(server) = TcpStream::connect(upstream) else {
+                            continue;
+                        };
+                        client.set_nonblocking(false).unwrap();
+                        for (from, to) in [
+                            (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                            (server, client),
+                        ] {
+                            let (blackhole, stop) = (blackhole.clone(), stop.clone());
+                            std::thread::spawn(move || pump(from, to, &blackhole, &stop));
+                        }
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+        proxy
+    }
+
+    fn set_blackhole(&self, on: bool) {
+        self.blackhole.store(on, Ordering::Relaxed);
+    }
+}
+
+impl Drop for BlackholeProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn pump(mut from: TcpStream, mut to: TcpStream, blackhole: &AtomicBool, stop: &AtomicBool) {
+    from.set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let mut buf = [0u8; 4096];
+    while !stop.load(Ordering::Relaxed) {
+        match from.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) => {
+                if !blackhole.load(Ordering::Relaxed) && to.write_all(&buf[..n]).is_err() {
+                    return;
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+async fn wait_status(client: &RedisClient, up: bool, within: Duration) {
+    let deadline = Instant::now() + within;
+    while (client.status() == RedisStatus::Up) != up {
+        assert!(
+            Instant::now() < deadline,
+            "status never became {} within {within:?}",
+            if up { "Up" } else { "Down" }
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn silent_partition_is_detected_by_health_ping_and_recovers() {
+    let base = url::Url::parse(&TestEnv::get().unwrap().redis_url).unwrap();
+    let upstream: SocketAddr = format!(
+        "{}:{}",
+        base.host_str().unwrap(),
+        base.port().unwrap_or(6379)
+    )
+    .parse()
+    .unwrap();
+    let proxy = BlackholeProxy::start(upstream);
+    let mut cfg = RedisConfig::new(RedisMode::Single {
+        url: SecretValue::new(format!("redis://{}", proxy.addr)),
+    });
+    cfg.connect_timeout = Duration::from_millis(300);
+    cfg.response_timeout = Duration::from_millis(300);
+    cfg.health_interval = Duration::from_millis(200);
+    let client = RedisClient::connect_lazy(cfg);
+    wait_up(&client).await;
+    client.ping().await.unwrap();
+
+    proxy.set_blackhole(true);
+    // health interval + response timeout + margin
+    wait_status(&client, false, Duration::from_millis(200 + 300 + 1500)).await;
+    assert_eq!(client.ping().await, Err(RedisError::Down));
+
+    proxy.set_blackhole(false);
+    wait_status(&client, true, Duration::from_secs(10)).await;
+    client.ping().await.unwrap();
 }
