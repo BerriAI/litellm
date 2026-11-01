@@ -1,22 +1,30 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::time::Duration;
 
-use litellm_domain::billing::{ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin};
+use litellm_domain::billing::{
+    BillingEvent, ChargePolicy, OperationRole, SettlementBasis, SettlementContract, Slot,
+    UsageOrigin,
+};
+use litellm_domain::cost::apply::CostBreakdown;
 use litellm_domain::cost::bound::UpperBound;
 use litellm_domain::cost::catalog::parse_document;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
-use litellm_domain::ids::{ApiKeyId, CatalogVersionId, ModelGroupId, OrgId, RequestId, TeamId};
+use litellm_domain::ids::{
+    ApiKeyId, CatalogVersionId, DeploymentId, ModelGroupId, OperationId, OrgId, RequestId, TeamId,
+};
 use litellm_domain::limits::{Budget, BudgetPeriod, LimitScope, ScopeKind};
 use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
+use litellm_domain::usage::Usage;
+use litellm_domain::usage::detail::UsageDetail;
 use litellm_infra_catalog::embedded::EMBEDDED_PRICE_CATALOG;
 use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::ids::{from_uuid, to_uuid};
 use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
 use litellm_ports::billing::{
-    AdmissionBatch, Attribution, BudgetScope, OperationKey, OperationSpec, PeriodAnchor,
+    AdmissionBatch, Attribution, BudgetScope, OperationKey, OperationSpec, PeriodAnchor, SettleItem,
 };
 use litellm_ports::catalog::{CatalogStore, DocKind};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
@@ -313,4 +321,49 @@ fn scope_of(tenant: FixtureIds, kind: ScopeKind) -> LimitScope {
         other => panic!("no fixture entity for {other}"),
     };
     LimitScope::owner(kind, id.to_string())
+}
+
+/// A settlement of `op` with zero usage whose priced cost is `total` under the admission's
+/// price version (the amount is what the ledger records; pricing itself is the domain's).
+fn settlement(l: &Ledger, op: OperationId, total: Money, basis: SettlementBasis) -> SettleItem {
+    SettleItem {
+        op,
+        event: BillingEvent::Settle { basis },
+        usage_detail: UsageDetail::Llm {
+            requested_group: l.group,
+            served_group: l.group,
+            deployment: DeploymentId::new(Ulid::new()),
+            provider: "openai".to_owned(),
+            usage: Usage::default(),
+            cache_hit: false,
+        },
+        cost: CostBreakdown {
+            total,
+            lines: Vec::new(),
+            price_missing: BTreeSet::new(),
+            price_tier_fallback: BTreeSet::new(),
+            price_version: l.price,
+        },
+        evidence: None,
+    }
+}
+
+impl Ledger {
+    /// `(reserved, settled)` of the single account of a resource scope.
+    async fn resource_account(&self, scope: &LimitScope) -> (Decimal, Decimal) {
+        let resource = scope.resource.unwrap();
+        let rows = sqlx::query!(
+            "SELECT reserved, settled FROM budget_accounts
+              WHERE scope_kind = $1 AND scope_id = $2 AND resource_kind = $3 AND resource_id = $4",
+            scope.kind.as_str(),
+            scope.id,
+            resource.kind().as_str(),
+            to_uuid(resource.id())
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1, "accounts of {scope}");
+        (rows[0].reserved, rows[0].settled)
+    }
 }

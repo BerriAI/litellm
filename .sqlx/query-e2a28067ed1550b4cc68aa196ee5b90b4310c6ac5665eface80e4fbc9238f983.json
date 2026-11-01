@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT period_type, cost, requests FROM spend_rollups\n                  WHERE scope_type = $1 AND scope_id = $2 ORDER BY period_type",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "period_type",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "cost",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 2,
+        "name": "requests",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "e2a28067ed1550b4cc68aa196ee5b90b4310c6ac5665eface80e4fbc9238f983"
+}
