@@ -30,6 +30,8 @@ pub struct Actor {
 pub enum AuditActorKind {
     User,
     Key,
+    /// The master key: bootstrap, and break-glass administration afterwards (D29).
+    MasterKey,
 }
 
 impl AuditActorKind {
@@ -37,6 +39,7 @@ impl AuditActorKind {
         match self {
             AuditActorKind::User => "user",
             AuditActorKind::Key => "key",
+            AuditActorKind::MasterKey => "master_key",
         }
     }
 }

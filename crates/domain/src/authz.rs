@@ -72,6 +72,8 @@ pub enum Caller {
         owner_user: Option<UserId>,
         scopes: BTreeSet<KeyScope>,
     },
+    /// The master key in break-glass use (D29): no user and no key scopes; its grants decide.
+    MasterKey,
 }
 
 /// `grants` are the owner user's current roles, or the roles bound to a ServiceAccount at creation.
@@ -159,6 +161,7 @@ fn caller_user(caller: &Caller) -> Option<UserId> {
     match caller {
         Caller::Session { user } => Some(*user),
         Caller::Key { owner_user, .. } => *owner_user,
+        Caller::MasterKey => None,
     }
 }
 

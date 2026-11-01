@@ -1,0 +1,708 @@
+//! Authentication of virtual keys into principals (design §8.1; plan Task 19, D17, D18, D29,
+//! D35).
+//!
+//! [`Authenticator::authenticate`] (inference) runs a fixed order: master-key refusal → format
+//! (`sk-<prefix8>-<secret32>`, else 401 without touching PostgreSQL) → failure throttling by
+//! source IP and key prefix (429) → snapshot freshness (503) → negative cache → principal cache
+//! → one indexed lookup by hash, re-compared in constant time → state checks → assembly from
+//! the key row and the snapshot's organization, team and project rows.
+//! [`Authenticator::authenticate_admin`] always reads the key and its owner's current roles
+//! from the database (§8.1 "管理操作按当前角色授权，不依赖过期的 Principal 角色").
+//!
+//! Secrets: the plaintext key is never logged, cached or counted; caches are keyed by its
+//! sha256 and failures log only the 8-character prefix and the source IP. Timing: the lookup is
+//! by the full hash through a unique index, so a response reveals only whether a row with
+//! exactly that hash exists, which requires knowing the whole key; there is no lookup by prefix
+//! and no separate "wrong secret" path whose timing could differ from "unknown key".
+
+pub mod bootstrap;
+mod cache;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use jiff::Timestamp;
+use litellm_domain::admission::models::{ModelCandidate, resolve_model_group};
+use litellm_domain::admission::scopes::{EntityFacts, PrincipalFacts};
+use litellm_domain::authz::{Caller, KeyScope, Role, RoleGrant, RoleScope, Subject};
+use litellm_domain::ids::{ApiKeyId, EventId, ModelGroupId, OrgId, ProjectId, TeamId, UserId};
+use litellm_domain::keys::{KeyHash, KeyPrefix, ParsedKey, hash_matches, hash_token, parse_key};
+use litellm_domain::limits::{LimitPolicy, LimitScope, ScopeKind};
+use litellm_domain::ratelimit::{LimitCheck, RetryAfter};
+use litellm_domain::state::api_key::ApiKeyState;
+use litellm_ports::auth::{
+    AuthRepoError, BootstrapState, MembershipRecord, OwnerRecord, PrincipalRecord, PrincipalRepo,
+};
+use litellm_ports::clock::{Clock, IdGen};
+use litellm_ports::config::{Grantee, OrgConfig};
+use litellm_ports::limits::{AuthFailureScope, RateLimiter};
+use litellm_ports::tenancy::{Actor, AuditActorKind, AuditEntry};
+use litellm_util::secret::SecretValue;
+use moka::future::Cache;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{Snapshot, SnapshotHandle};
+use cache::PrincipalCache;
+
+/// D35: capacity of the negative cache of unknown key hashes.
+const NEGATIVE_CAPACITY: u64 = 100_000;
+/// D35: the failure counters' sliding window; a throttle mark never outlives it.
+const FAILURE_WINDOW: Duration = Duration::from_secs(60);
+/// The `audit_log.actor_id` and idempotency principal of the master key.
+const MASTER_KEY_ACTOR: &str = "master_key";
+
+/// The authenticated caller of an inference request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Principal {
+    pub key: ApiKeyId,
+    pub org: OrgId,
+    pub team: TeamId,
+    pub project: Option<ProjectId>,
+    /// The owner user; `None` for a ServiceAccount key.
+    pub user: Option<UserId>,
+    pub scopes: BTreeSet<KeyScope>,
+    pub facts: PrincipalFacts,
+    pub subject: Subject,
+    /// The configuration snapshot the facts were taken from.
+    pub snapshot_generation: u64,
+}
+
+/// `[auth]` of the bootstrap configuration (plan Task 23).
+#[derive(Debug, Clone)]
+pub struct AuthConfig {
+    pub cache_ttl: Duration,
+    pub cache_capacity: u64,
+    pub negative_ttl: Duration,
+    /// Failures per minute and per source IP or key prefix before 429 (D35).
+    pub fail_threshold: u64,
+    /// Whether the master key may administer after bootstrap (D29).
+    pub break_glass: bool,
+    /// Equal to the reloader's `deadline` (P1 `config_sync.deadline`).
+    pub config_deadline: Duration,
+    /// The master key; `None` disables bootstrap and break-glass.
+    pub master_key: Option<SecretValue>,
+}
+
+impl Default for AuthConfig {
+    fn default() -> AuthConfig {
+        AuthConfig {
+            cache_ttl: Duration::from_secs(60),
+            cache_capacity: 100_000,
+            negative_ttl: Duration::from_secs(10),
+            fail_threshold: 20,
+            break_glass: false,
+            config_deadline: Duration::from_secs(120),
+            master_key: None,
+        }
+    }
+}
+
+/// A presented token by the header it came in (`SecretValue`: redacted in `Debug`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Credentials {
+    /// `Authorization: Bearer <token>`, the token only.
+    Bearer(SecretValue),
+    XApiKey(SecretValue),
+    XLitellmApiKey(SecretValue),
+}
+
+impl Credentials {
+    fn token(&self) -> &SecretValue {
+        match self {
+            Credentials::Bearer(t) | Credentials::XApiKey(t) | Credentials::XLitellmApiKey(t) => t,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AuthError {
+    /// 401: no usable key.
+    #[error("unauthenticated")]
+    Unauthenticated,
+    /// 429: too many failures from this source IP or for this key prefix (D35).
+    #[error("too many authentication failures")]
+    Throttled { retry_after: RetryAfter },
+    /// 403: a valid credential that may not do this (master key inference, blocked team,
+    /// break-glass disabled).
+    #[error("forbidden")]
+    Forbidden,
+    /// 503: the configuration snapshot is not confirmed current.
+    #[error("configuration not ready")]
+    NotReady,
+    /// 409: already bootstrapped.
+    #[error("already initialized")]
+    Conflict,
+    #[error("invalid input: {0}")]
+    Validation(String),
+    #[error("persistence failed: {0}")]
+    Persistence(String),
+}
+
+impl From<AuthRepoError> for AuthError {
+    fn from(e: AuthRepoError) -> AuthError {
+        match e {
+            AuthRepoError::Conflict => AuthError::Conflict,
+            AuthRepoError::Validation(why) => AuthError::Validation(why),
+            AuthRepoError::Persistence(why) => AuthError::Persistence(why),
+        }
+    }
+}
+
+/// Virtual-key and master-key authentication with its caches.
+pub struct Authenticator<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> {
+    repo: P,
+    limiter: L,
+    snapshot: SnapshotHandle,
+    clock: C,
+    ids: G,
+    cfg: AuthConfig,
+    master: Option<KeyHash>,
+    cache: PrincipalCache,
+    /// Hashes that matched no key (D35).
+    negative: Cache<[u8; 32], ()>,
+    /// Failure scopes refused by their Redis counter, until when (D35).
+    throttled: Cache<AuthFailureScope, Instant>,
+}
+
+impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C, G> {
+    pub fn new(
+        repo: P,
+        limiter: L,
+        snapshot: SnapshotHandle,
+        clock: C,
+        ids: G,
+        cfg: AuthConfig,
+    ) -> Authenticator<P, L, C, G> {
+        let master = cfg
+            .master_key
+            .as_ref()
+            .filter(|m| !m.expose().is_empty())
+            .map(|m| hash_token(m.expose()));
+        Authenticator {
+            repo,
+            limiter,
+            snapshot,
+            clock,
+            ids,
+            master,
+            cache: PrincipalCache::new(cfg.cache_ttl, cfg.cache_capacity),
+            negative: Cache::builder()
+                .time_to_live(cfg.negative_ttl)
+                .max_capacity(NEGATIVE_CAPACITY)
+                .build(),
+            throttled: Cache::builder().time_to_live(FAILURE_WINDOW).build(),
+            cfg,
+        }
+    }
+
+    /// The principal of an inference request.
+    pub async fn authenticate(
+        &self,
+        creds: &Credentials,
+        source_ip: IpAddr,
+    ) -> Result<Arc<Principal>, AuthError> {
+        let token = creds.token();
+        if self.is_master(token) {
+            tracing::warn!(event = "master_key_inference_refused", ip = %source_ip);
+            return Err(AuthError::Forbidden);
+        }
+        let parsed = self.parse(token, source_ip).await?;
+        self.check_throttle(source_ip, parsed.prefix).await?;
+        let now = self.clock.now();
+        if !self.snapshot.is_admissible(now, self.cfg.config_deadline) {
+            return Err(AuthError::NotReady);
+        }
+        self.check_negative(&parsed, source_ip).await?;
+        if let Some(principal) = self.cache.get(&parsed.hash, now).await {
+            return Ok(principal);
+        }
+        let epoch = self.cache.epoch();
+        let record = self.lookup(&parsed, source_ip).await?;
+        self.check_usable(&record, now, &parsed, source_ip).await?;
+        let snap = self.snapshot.load();
+        let principal = Arc::new(assemble(&record, &snap)?);
+        let valid_until = valid_until(&record);
+        self.cache
+            .insert(&parsed.hash, Arc::clone(&principal), valid_until, epoch)
+            .await;
+        Ok(principal)
+    }
+
+    /// The actor of an administrative call, with the key owner's current roles read now; the
+    /// master key only in break-glass use after bootstrap (D29).
+    pub async fn authenticate_admin(
+        &self,
+        creds: &Credentials,
+        source_ip: IpAddr,
+    ) -> Result<Actor, AuthError> {
+        let token = creds.token();
+        if self.is_master(token) {
+            return self.break_glass(source_ip).await;
+        }
+        let parsed = self.parse(token, source_ip).await?;
+        self.check_throttle(source_ip, parsed.prefix).await?;
+        self.check_negative(&parsed, source_ip).await?;
+        let record = self.lookup(&parsed, source_ip).await?;
+        self.check_usable(&record, self.clock.now(), &parsed, source_ip)
+            .await?;
+        Ok(Actor {
+            subject: admin_subject(&record),
+            audit_id: record.key.id.to_string(),
+        })
+    }
+
+    /// Applies the snapshot's invalidations to the principal cache until `shutdown` (D17).
+    /// Anything cached before this starts may have missed an invalidation, so it starts empty.
+    pub async fn run_invalidation(&self, shutdown: CancellationToken) {
+        let mut rx = self.snapshot.subscribe_invalidations();
+        let mut last = rx.borrow_and_update().generation;
+        self.cache.clear();
+        loop {
+            let changed = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                r = rx.changed() => r,
+            };
+            if changed.is_err() {
+                tracing::warn!("configuration invalidation feed closed; clearing principals");
+                self.cache.clear();
+                return;
+            }
+            let inv = rx.borrow_and_update().clone();
+            self.cache.apply(&inv, last);
+            last = inv.generation;
+        }
+    }
+
+    fn is_master(&self, token: &SecretValue) -> bool {
+        self.master
+            .as_ref()
+            .is_some_and(|master| hash_matches(master, &hash_token(token.expose())))
+    }
+
+    async fn parse(&self, token: &SecretValue, ip: IpAddr) -> Result<ParsedKey, AuthError> {
+        match parse_key(token.expose()) {
+            Ok(parsed) => Ok(parsed),
+            Err(_) => {
+                self.fail(ip, None, "malformed").await;
+                Err(AuthError::Unauthenticated)
+            }
+        }
+    }
+
+    async fn check_throttle(&self, ip: IpAddr, prefix: KeyPrefix) -> Result<(), AuthError> {
+        let now = Instant::now();
+        for scope in [
+            AuthFailureScope::Ip(ip),
+            AuthFailureScope::KeyPrefix(prefix),
+        ] {
+            if let Some(until) = self.throttled.get(&scope).await
+                && until > now
+            {
+                let ms = u64::try_from(until.duration_since(now).as_millis()).unwrap_or(u64::MAX);
+                return Err(AuthError::Throttled {
+                    retry_after: RetryAfter::from_millis_ceil(ms),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_negative(&self, parsed: &ParsedKey, ip: IpAddr) -> Result<(), AuthError> {
+        if self.negative.contains_key(&parsed.hash.0) {
+            self.fail(ip, Some(parsed.prefix), "unknown_key").await;
+            return Err(AuthError::Unauthenticated);
+        }
+        Ok(())
+    }
+
+    /// The one database read: by hash, then the stored hash compared in constant time.
+    async fn lookup(&self, parsed: &ParsedKey, ip: IpAddr) -> Result<PrincipalRecord, AuthError> {
+        let found = self.repo.by_hash(&parsed.hash).await.map_err(|e| {
+            tracing::error!(error = %e, prefix = %parsed.prefix, "key lookup failed");
+            AuthError::from(e)
+        })?;
+        match found {
+            Some(record) if hash_matches(&record.key.hash, &parsed.hash) => Ok(record),
+            Some(_) => {
+                self.fail(ip, Some(parsed.prefix), "hash_mismatch").await;
+                Err(AuthError::Unauthenticated)
+            }
+            None => {
+                self.negative.insert(parsed.hash.0, ()).await;
+                self.fail(ip, Some(parsed.prefix), "unknown_key").await;
+                Err(AuthError::Unauthenticated)
+            }
+        }
+    }
+
+    async fn check_usable(
+        &self,
+        record: &PrincipalRecord,
+        now: Timestamp,
+        parsed: &ParsedKey,
+        ip: IpAddr,
+    ) -> Result<(), AuthError> {
+        match unusable(record, now) {
+            None => Ok(()),
+            Some((reason, AuthError::Unauthenticated)) => {
+                self.fail(ip, Some(parsed.prefix), reason).await;
+                Err(AuthError::Unauthenticated)
+            }
+            Some((reason, e)) => {
+                tracing::info!(event = "auth_rejected", reason, prefix = %parsed.prefix, ip = %ip);
+                Err(e)
+            }
+        }
+    }
+
+    /// Logs the failure (prefix and IP only) and counts it against the source IP and the key
+    /// prefix. Each counter allows `fail_threshold - 1` hits, so the failure that reaches the
+    /// threshold is refused by Redis and marks its scope: from then on requests are refused
+    /// before PostgreSQL until the window has room again. A counter error is logged and does
+    /// not change the outcome.
+    async fn fail(&self, ip: IpAddr, prefix: Option<KeyPrefix>, reason: &'static str) {
+        match &prefix {
+            Some(p) => tracing::info!(event = "auth_failed", reason, prefix = %p, ip = %ip),
+            None => tracing::info!(event = "auth_failed", reason, ip = %ip),
+        }
+        let limit = self.cfg.fail_threshold.saturating_sub(1);
+        let scopes = std::iter::once(AuthFailureScope::Ip(ip))
+            .chain(prefix.map(AuthFailureScope::KeyPrefix));
+        for scope in scopes {
+            let refused_for = match self.limiter.hit_counter(&scope, limit).await {
+                Ok(LimitCheck::Admit) => continue,
+                Ok(LimitCheck::Rejected {
+                    retry_after_ms: Some(ms),
+                }) => Duration::from_millis(ms).min(FAILURE_WINDOW),
+                Ok(
+                    LimitCheck::Rejected {
+                        retry_after_ms: None,
+                    }
+                    | LimitCheck::LimitIsZero,
+                ) => FAILURE_WINDOW,
+                Err(e) => {
+                    tracing::warn!(error = %e, "authentication failure counter unavailable");
+                    continue;
+                }
+            };
+            tracing::warn!(event = "auth_throttled", scope = ?scope, seconds = refused_for.as_secs());
+            self.throttled
+                .insert(scope, Instant::now() + refused_for)
+                .await;
+        }
+    }
+
+    async fn break_glass(&self, ip: IpAddr) -> Result<Actor, AuthError> {
+        if !self.cfg.break_glass {
+            tracing::warn!(event = "master_key_refused", reason = "break_glass_disabled", ip = %ip);
+            return Err(AuthError::Forbidden);
+        }
+        let audit = self.master_audit();
+        match self.repo.record_break_glass(&audit).await? {
+            BootstrapState::Uninitialized => {
+                tracing::warn!(event = "master_key_refused", reason = "uninitialized", ip = %ip);
+                Err(AuthError::Forbidden)
+            }
+            BootstrapState::Initialized => {
+                tracing::warn!(event = "master_key_break_glass", audit = %audit.id, ip = %ip);
+                Ok(Actor {
+                    subject: Subject {
+                        caller: Caller::MasterKey,
+                        grants: vec![RoleGrant {
+                            role: Role::PlatformAdmin,
+                            scope: RoleScope::Platform,
+                        }],
+                    },
+                    audit_id: MASTER_KEY_ACTOR.to_owned(),
+                })
+            }
+        }
+    }
+
+    fn master_audit(&self) -> AuditEntry {
+        AuditEntry {
+            id: EventId::new(self.ids.ulid()),
+            actor_kind: AuditActorKind::MasterKey,
+            actor_id: MASTER_KEY_ACTOR.to_owned(),
+        }
+    }
+}
+
+/// Why `record` cannot authenticate at `now`, if it cannot, and the error: a key that is not
+/// usable is `Unauthenticated` (a counted failure); a usable key of a blocked team is `Forbidden`.
+fn unusable(record: &PrincipalRecord, now: Timestamp) -> Option<(&'static str, AuthError)> {
+    let key = &record.key;
+    let passed = |at: Option<Timestamp>| at.is_some_and(|at| at <= now);
+    let owner_active = match &record.owner {
+        OwnerRecord::User {
+            active,
+            memberships,
+            ..
+        } => *active && covering(memberships, key.team, key.project).is_some(),
+        OwnerRecord::ServiceAccount { active, .. } => *active,
+    };
+    let rotating = matches!(key.state, ApiKeyState::Rotating);
+    let reason = if !record.scope_live {
+        "scope_deleted"
+    } else if !key.state.can_authenticate() {
+        "key_state"
+    } else if passed(key.expires_at) {
+        "expired"
+    } else if rotating && key.grace_until.is_none_or(|g| g <= now) {
+        "grace_elapsed"
+    } else if !owner_active {
+        "owner_unavailable"
+    } else if record.team_blocked {
+        return Some(("team_blocked", AuthError::Forbidden));
+    } else {
+        return None;
+    };
+    Some((reason, AuthError::Unauthenticated))
+}
+
+/// When a usable key stops being usable without any write: `expires_at`, and while rotating
+/// also `grace_until`.
+fn valid_until(record: &PrincipalRecord) -> Option<Timestamp> {
+    let grace = matches!(record.key.state, ApiKeyState::Rotating)
+        .then_some(record.key.grace_until)
+        .flatten();
+    match (record.key.expires_at, grace) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The most specific membership covering a key of `team` (and `project`): project, then team,
+/// then organization level.
+fn covering(
+    memberships: &[MembershipRecord],
+    team: TeamId,
+    project: Option<ProjectId>,
+) -> Option<&MembershipRecord> {
+    memberships
+        .iter()
+        .filter_map(|m| {
+            let depth = match (m.team, m.project) {
+                (None, _) => 0,
+                (Some(t), None) if t == team => 1,
+                (Some(t), Some(p)) if t == team && Some(p) == project => 2,
+                _ => return None,
+            };
+            Some((depth, m))
+        })
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, m)| m)
+}
+
+/// The authorization subject of a key (§8.1 管理调用的角色来源): a user-owned key acts with its
+/// owner's current platform role and memberships in the key's organization; a ServiceAccount
+/// key with the role bound at issue, at the key's team (a `project_admin` binding at the key's
+/// project, none without one, ruling D27-a).
+pub fn admin_subject(record: &PrincipalRecord) -> Subject {
+    let key = &record.key;
+    let (owner_user, grants) = match &record.owner {
+        OwnerRecord::User {
+            id,
+            platform_role,
+            memberships,
+            ..
+        } => {
+            let platform = platform_role.map(|role| RoleGrant {
+                role,
+                scope: RoleScope::Platform,
+            });
+            let held = memberships.iter().map(|m| RoleGrant {
+                role: m.role,
+                scope: match (m.project, m.team) {
+                    (Some(p), _) => RoleScope::Project(p),
+                    (None, Some(t)) => RoleScope::Team(t),
+                    (None, None) => RoleScope::Org(key.org),
+                },
+            });
+            (Some(*id), platform.into_iter().chain(held).collect())
+        }
+        OwnerRecord::ServiceAccount { role, .. } => {
+            let scope = match role {
+                Role::ProjectAdmin => key.project.map(RoleScope::Project),
+                _ => Some(RoleScope::Team(key.team)),
+            };
+            let grants = scope
+                .map(|scope| RoleGrant { role: *role, scope })
+                .into_iter()
+                .collect();
+            (None, grants)
+        }
+    };
+    Subject {
+        caller: Caller::Key {
+            key: key.id,
+            owner_user,
+            scopes: key.scopes.clone(),
+        },
+        grants,
+    }
+}
+
+/// The principal of a usable `record`, with the limits of its organization, team and project
+/// from `snap`. An entity the database has but the snapshot does not yet is `NotReady`: the
+/// snapshot is behind (a reload is on its way).
+fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, AuthError> {
+    let key = &record.key;
+    let org = snap.orgs.get(&key.org).ok_or(AuthError::NotReady)?;
+    let team = org
+        .teams
+        .iter()
+        .find(|t| t.id == key.team)
+        .ok_or(AuthError::NotReady)?;
+    let project = key
+        .project
+        .map(|id| org.projects.iter().find(|p| p.id == id))
+        .map(|found| found.ok_or(AuthError::NotReady))
+        .transpose()?;
+    let models = ModelNames::new(snap, org, key.team, key.project);
+    let (user, membership) = match &record.owner {
+        OwnerRecord::User {
+            id, memberships, ..
+        } => (Some(*id), covering(memberships, key.team, key.project)),
+        OwnerRecord::ServiceAccount { .. } => (None, None),
+    };
+    let facts = PrincipalFacts {
+        key: entity(
+            ScopeKind::Key,
+            key.id.to_string(),
+            &key.limit_policy,
+            key.version,
+            false,
+            models.resolve(&key.allowed_models),
+        ),
+        project: project.map(|p| {
+            entity(
+                ScopeKind::Project,
+                p.id.to_string(),
+                &p.limit_policy,
+                p.version,
+                false,
+                models.resolve(&p.allowed_models),
+            )
+        }),
+        team: entity(
+            ScopeKind::Team,
+            team.id.to_string(),
+            &team.limit_policy,
+            team.version,
+            team.blocked,
+            models.resolve(&team.allowed_models),
+        ),
+        membership: membership.map(|m| {
+            entity(
+                ScopeKind::Membership,
+                m.id.to_string(),
+                &m.limit_policy,
+                m.version,
+                false,
+                None,
+            )
+        }),
+        org: entity(
+            ScopeKind::Org,
+            org.org.id.to_string(),
+            &org.org.limit_policy,
+            org.org.version,
+            false,
+            models.resolve(&org.org.allowed_models),
+        ),
+        end_user: None,
+        tags: Vec::new(),
+    };
+    Ok(Principal {
+        key: key.id,
+        org: key.org,
+        team: key.team,
+        project: key.project,
+        user,
+        scopes: key.scopes.clone(),
+        facts,
+        subject: admin_subject(record),
+        snapshot_generation: snap.generation,
+    })
+}
+
+fn entity(
+    kind: ScopeKind,
+    id: String,
+    policy: &Option<LimitPolicy>,
+    version: u64,
+    blocked: bool,
+    allowed_models: Option<BTreeSet<ModelGroupId>>,
+) -> EntityFacts {
+    EntityFacts {
+        scope: LimitScope::owner(kind, id),
+        policy: policy.clone(),
+        policy_version: version,
+        blocked,
+        expired: false,
+        allowed_models,
+    }
+}
+
+/// Model group names of `allowed_models` lists resolved to ids (D20 steps ②③: the
+/// organization's private groups, then global groups granted to the organization, the key's
+/// team or its project).
+struct ModelNames {
+    org: OrgId,
+    candidates: Vec<ModelCandidate>,
+}
+
+impl ModelNames {
+    fn new(snap: &Snapshot, org: &OrgConfig, team: TeamId, project: Option<ProjectId>) -> Self {
+        let grantees = [
+            Some(Grantee::Org(org.org.id)),
+            Some(Grantee::Team(team)),
+            project.map(Grantee::Project),
+        ];
+        let granted = |id: ModelGroupId| {
+            org.grants
+                .iter()
+                .any(|g| g.model_group_id == id && grantees.contains(&Some(g.grantee)))
+        };
+        let candidates = snap
+            .global
+            .model_groups
+            .iter()
+            .chain(&org.model_groups)
+            .map(|g| ModelCandidate {
+                id: g.id,
+                owner_org: g.owner_org,
+                name: g.name.clone(),
+                aliases: g.aliases.clone(),
+                granted: granted(g.id),
+            })
+            .collect();
+        ModelNames {
+            org: org.org.id,
+            candidates,
+        }
+    }
+
+    /// `None` for an empty list (inherit). A non-empty list none of whose names resolve any
+    /// more restricts to no model: it keeps only the nil id, which no group has.
+    fn resolve(&self, names: &[String]) -> Option<BTreeSet<ModelGroupId>> {
+        if names.is_empty() {
+            return None;
+        }
+        let ids: BTreeSet<ModelGroupId> = names
+            .iter()
+            .filter_map(|name| {
+                resolve_model_group(name, &BTreeMap::new(), self.org, &self.candidates)
+            })
+            .collect();
+        Some(if ids.is_empty() {
+            BTreeSet::from([ModelGroupId::new(ulid::Ulid::nil())])
+        } else {
+            ids
+        })
+    }
+}

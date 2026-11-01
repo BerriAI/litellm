@@ -280,6 +280,7 @@ pub(super) fn audit_entry(actor: &Actor, id: EventId) -> AuditEntry {
         actor_kind: match actor.subject.caller {
             Caller::Session { .. } => AuditActorKind::User,
             Caller::Key { .. } => AuditActorKind::Key,
+            Caller::MasterKey => AuditActorKind::MasterKey,
         },
         actor_id: actor.audit_id.clone(),
     }
@@ -344,7 +345,8 @@ fn acting_user(actor: &Actor) -> Result<UserId, TenancyError> {
         } => Ok(user),
         Caller::Key {
             owner_user: None, ..
-        } => Err(TenancyError::Forbidden),
+        }
+        | Caller::MasterKey => Err(TenancyError::Forbidden),
     }
 }
 

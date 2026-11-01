@@ -1,0 +1,811 @@
+//! Virtual-key authentication, the principal cache and its invalidation, the negative cache and
+//! failure throttling, bootstrap and break-glass, and the admin role source (plan Task 19;
+//! design §8.1; D17, D18, D29, D35).
+
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use jiff::SignedDuration;
+use litellm_app::UlidGen;
+use litellm_app::admin::keys::OwnerRef;
+use litellm_app::auth::bootstrap::BootstrapState;
+use litellm_app::auth::{AuthConfig, AuthError, Authenticator, Credentials, Principal};
+use litellm_app::config::{ReloadConfig, Reloader, ReloaderEvent, SnapshotHandle};
+use litellm_domain::authz::{
+    Action, AdminResource, Caller, Decision, KeyScope, Role, RoleGrant, RoleScope, Target,
+    authorize,
+};
+use litellm_domain::ids::{EventId, OrgId, UserId};
+use litellm_domain::keys::KeyHash;
+use litellm_domain::limits::{Budget, BudgetPeriod, LimitPolicy, LimitScope, ScopeKind};
+use litellm_domain::money::Money;
+use litellm_domain::state::api_key::ApiKeyEvent;
+use litellm_infra_postgres::auth::PgPrincipalRepo;
+use litellm_infra_postgres::catalog::PgCatalogStore;
+use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::revision::bump;
+use litellm_infra_postgres::snapshot::PgSnapshotSource;
+use litellm_infra_redis::{KeySpace, RedisLimiter};
+use litellm_ports::auth::{AuthRepoError, PrincipalRecord, PrincipalRepo};
+use litellm_ports::clock::Clock;
+use litellm_ports::config::ConfigScope;
+use litellm_ports::keys::{Issued, KeyRepo};
+use litellm_ports::tenancy::{Actor, AuditEntry, LimitTarget, NewMembership, NewServiceAccount};
+use litellm_test_suite::redis::TestRedis;
+use litellm_util::secret::SecretValue;
+use rust_decimal::Decimal;
+use serde_json::json;
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use ulid::Ulid;
+
+use super::keys::{Fx, TestClock, body, fixture, request};
+use crate::infra_redis::limiter::connect;
+use crate::support::bounded;
+
+const DEADLINE: Duration = Duration::from_secs(120);
+const MASTER: &str = "sk-master-break-glass-test-0001";
+
+/// The real repository, counting `by_hash` round trips (the lookups that reach PostgreSQL).
+#[derive(Clone)]
+struct CountingRepo {
+    inner: PgPrincipalRepo,
+    lookups: Arc<AtomicUsize>,
+}
+
+impl PrincipalRepo for CountingRepo {
+    async fn by_hash(&self, h: &KeyHash) -> Result<Option<PrincipalRecord>, AuthRepoError> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        self.inner.by_hash(h).await
+    }
+
+    async fn bootstrap_state(&self) -> Result<BootstrapState, AuthRepoError> {
+        self.inner.bootstrap_state().await
+    }
+
+    async fn bootstrap(
+        &self,
+        audit: &AuditEntry,
+        user: UserId,
+        email: &str,
+        platform_org: OrgId,
+        platform_team: litellm_domain::ids::TeamId,
+    ) -> Result<(), AuthRepoError> {
+        self.inner
+            .bootstrap(audit, user, email, platform_org, platform_team)
+            .await
+    }
+
+    async fn record_break_glass(
+        &self,
+        audit: &AuditEntry,
+    ) -> Result<BootstrapState, AuthRepoError> {
+        self.inner.record_break_glass(audit).await
+    }
+}
+
+type TestAuth = Authenticator<CountingRepo, RedisLimiter, TestClock, UlidGen>;
+
+/// A running reloader and authenticator over the fixture's database.
+struct Running {
+    auth: Arc<TestAuth>,
+    lookups: Arc<AtomicUsize>,
+    events: broadcast::Receiver<ReloaderEvent>,
+    handle: SnapshotHandle,
+    listen: String,
+    shutdown: CancellationToken,
+    tasks: Vec<JoinHandle<()>>,
+    _redis: TestRedis,
+}
+
+async fn start(fx: &Fx, case: &str, cfg: AuthConfig) -> Running {
+    let listen = format!("litellm-test-auth-listen-{}", Ulid::new());
+    let source =
+        PgSnapshotSource::new(&fx.h.pools, SecretValue::new(fx.h.db.url()), listen.clone());
+    let (mut reloader, handle) = Reloader::new(
+        source,
+        PgCatalogStore::new(&fx.h.pools),
+        fx.clock.clone(),
+        ReloadConfig {
+            check_interval: Duration::from_secs(3600),
+            deadline: DEADLINE,
+        },
+    );
+    let events = reloader.events();
+    reloader.start().await.unwrap();
+    let redis = TestRedis::new(case).unwrap();
+    let limiter = RedisLimiter::new(
+        connect(&redis).await,
+        KeySpace::new(redis.prefix()),
+        Duration::from_secs(30),
+    );
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let repo = CountingRepo {
+        inner: PgPrincipalRepo::new(&fx.h.pools),
+        lookups: Arc::clone(&lookups),
+    };
+    let auth = Arc::new(Authenticator::new(
+        repo,
+        limiter,
+        handle.clone(),
+        fx.clock.clone(),
+        UlidGen,
+        cfg,
+    ));
+    let shutdown = CancellationToken::new();
+    let follower = {
+        let auth = Arc::clone(&auth);
+        let token = shutdown.clone();
+        tokio::spawn(async move { auth.run_invalidation(token).await })
+    };
+    let reload = tokio::spawn(reloader.run(shutdown.clone()));
+    // Let the follower subscribe before the first request.
+    tokio::task::yield_now().await;
+    Running {
+        auth,
+        lookups,
+        events,
+        handle,
+        listen,
+        shutdown,
+        tasks: vec![follower, reload],
+        _redis: redis,
+    }
+}
+
+impl Running {
+    fn lookups(&self) -> usize {
+        self.lookups.load(Ordering::SeqCst)
+    }
+
+    async fn auth(&self, secret: &SecretValue) -> Result<Arc<Principal>, AuthError> {
+        self.auth
+            .authenticate(&Credentials::Bearer(secret.clone()), ip(1))
+            .await
+    }
+
+    /// Retries until `done` holds for the result or `within` passes; returns the last result.
+    async fn auth_until(
+        &self,
+        secret: &SecretValue,
+        within: Duration,
+        done: impl Fn(&Result<Arc<Principal>, AuthError>) -> bool,
+    ) -> Result<Arc<Principal>, AuthError> {
+        let deadline = Instant::now() + within;
+        loop {
+            let r = self.auth(secret).await;
+            if done(&r) || Instant::now() >= deadline {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn next_event(&mut self, wanted: impl Fn(&ReloaderEvent) -> bool) {
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(10), self.events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if wanted(&ev) {
+                return;
+            }
+        }
+    }
+
+    async fn stop(self) {
+        self.shutdown.cancel();
+        for task in self.tasks {
+            task.await.unwrap();
+        }
+    }
+}
+
+fn ip(n: u8) -> IpAddr {
+    IpAddr::from([10, 0, 0, n])
+}
+
+/// A well-formed key that was never issued.
+fn random_key() -> SecretValue {
+    let a = Ulid::new().to_string();
+    let b = Ulid::new().to_string();
+    SecretValue::new(format!("sk-{}-{}{}", &a[18..], &b[..26], &a[..6]))
+}
+
+fn monthly(units: i64) -> LimitPolicy {
+    LimitPolicy {
+        budget: Some(Budget {
+            hard_limit: Some(Money::new(Decimal::from(units))),
+            soft_limit: None,
+            period: BudgetPeriod::Month,
+        }),
+        ..LimitPolicy::default()
+    }
+}
+
+fn master_cfg(break_glass: bool) -> AuthConfig {
+    AuthConfig {
+        break_glass,
+        master_key: Some(SecretValue::new(MASTER)),
+        ..AuthConfig::default()
+    }
+}
+
+async fn issue_scoped(fx: &Fx, actor: &Actor, owner: UserId, scopes: &[KeyScope]) -> Issued {
+    let mut req = request(fx.team, OwnerRef::User(owner));
+    req.scopes = scopes.iter().copied().collect();
+    fx.keys
+        .create(actor, req, &Ulid::new().to_string(), &body("scoped"))
+        .await
+        .unwrap()
+}
+
+async fn bump_team_blocked(fx: &Fx, blocked: bool) {
+    let mut tx = fx.h.pool.begin().await.unwrap();
+    sqlx::query!(
+        "UPDATE teams SET blocked = $2, version = version + 1 WHERE id = $1",
+        to_uuid(fx.team.ulid()),
+        blocked
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    bump(&mut tx, &ConfigScope::Org(fx.org)).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn master_audit_rows(fx: &Fx) -> i64 {
+    sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM audit_log a
+             JOIN event_outbox e ON e.event_id = a.id AND e.kind = 'admin_audit'
+            WHERE a.actor_kind = 'master_key'"#
+    )
+    .fetch_one(&fx.h.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn valid_key_yields_principal_with_effective_limits() {
+    bounded(async {
+        let fx = fixture("auth_valid_key").await;
+        fx.h.tenancy
+            .set_limit_policy(&fx.h.root, LimitTarget::Team(fx.team), Some(monthly(50)), 1)
+            .await
+            .unwrap();
+        let issued = fx.issue("k-1").await;
+        let run = start(&fx, "auth_valid_key", AuthConfig::default()).await;
+
+        let p = run.auth(&issued.secret).await.unwrap();
+        assert_eq!(p.key, issued.key);
+        assert_eq!(p.team, fx.team);
+        assert_eq!(p.org, fx.org);
+        assert_eq!(p.user, Some(fx.owner));
+        assert_eq!(p.scopes, BTreeSet::from([KeyScope::Inference]));
+        assert_eq!(p.facts.team.policy, Some(monthly(50)));
+        assert_eq!(
+            p.facts.team.scope,
+            LimitScope::owner(ScopeKind::Team, fx.team.to_string())
+        );
+        assert_eq!(
+            p.facts.key.scope,
+            LimitScope::owner(ScopeKind::Key, issued.key.to_string())
+        );
+        assert_eq!(p.facts.org.scope.kind, ScopeKind::Org);
+        assert_eq!(
+            p.facts.membership.as_ref().map(|m| m.scope.kind),
+            Some(ScopeKind::Membership)
+        );
+        assert!(p.project.is_none() && p.facts.end_user.is_none());
+        assert_eq!(p.snapshot_generation, run.handle.load().generation);
+        assert_eq!(
+            p.subject.grants,
+            vec![RoleGrant {
+                role: Role::Member,
+                scope: RoleScope::Team(fx.team)
+            }]
+        );
+        // Cached: the second call does not reach PostgreSQL.
+        assert_eq!(run.auth(&issued.secret).await.unwrap(), p);
+        assert_eq!(run.lookups(), 1);
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn header_variants_are_equivalent() {
+    bounded(async {
+        let fx = fixture("auth_headers").await;
+        let issued = fx.issue("k-1").await;
+        let run = start(&fx, "auth_headers", AuthConfig::default()).await;
+        let s = &issued.secret;
+        let mut seen = Vec::new();
+        for creds in [
+            Credentials::Bearer(s.clone()),
+            Credentials::XApiKey(s.clone()),
+            Credentials::XLitellmApiKey(s.clone()),
+        ] {
+            seen.push(run.auth.authenticate(&creds, ip(1)).await.unwrap());
+        }
+        assert!(seen.iter().all(|p| **p == *seen[0]));
+        assert_eq!(seen[0].key, issued.key);
+        assert_eq!(run.lookups(), 1);
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn malformed_token_never_queries_pg() {
+    bounded(async {
+        let fx = fixture("auth_malformed").await;
+        let run = start(&fx, "auth_malformed", AuthConfig::default()).await;
+        for bad in [
+            "abc",
+            "sk-abc",
+            "sk-ABCDEFGH-short",
+            "sk-ABCDEFG!-0123456789abcdefghij0123456789ab",
+        ] {
+            assert_eq!(
+                run.auth(&SecretValue::new(bad)).await,
+                Err(AuthError::Unauthenticated)
+            );
+        }
+        assert_eq!(run.lookups(), 0);
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn unknown_hash_is_negatively_cached() {
+    bounded(async {
+        let fx = fixture("auth_negative").await;
+        let cfg = AuthConfig {
+            negative_ttl: Duration::from_millis(300),
+            ..AuthConfig::default()
+        };
+        let run = start(&fx, "auth_negative", cfg).await;
+        let unknown = random_key();
+        assert_eq!(run.auth(&unknown).await, Err(AuthError::Unauthenticated));
+        assert_eq!(run.lookups(), 1);
+        assert_eq!(run.auth(&unknown).await, Err(AuthError::Unauthenticated));
+        assert_eq!(
+            run.lookups(),
+            1,
+            "the second attempt is answered by the negative cache"
+        );
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(run.auth(&unknown).await, Err(AuthError::Unauthenticated));
+        assert_eq!(
+            run.lookups(),
+            2,
+            "after the negative TTL the hash is looked up again"
+        );
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn failure_flood_from_one_ip_is_throttled() {
+    bounded(async {
+        let fx = fixture("auth_flood").await;
+        let issued = fx.issue("k-1").await;
+        let run = start(&fx, "auth_flood", AuthConfig::default()).await;
+        for n in 1..=20 {
+            assert_eq!(
+                run.auth(&random_key()).await,
+                Err(AuthError::Unauthenticated),
+                "failure {n}"
+            );
+        }
+        assert_eq!(run.lookups(), 20);
+        let throttled = run.auth(&random_key()).await;
+        assert!(
+            matches!(throttled, Err(AuthError::Throttled { retry_after }) if retry_after.secs >= 1),
+            "{throttled:?}"
+        );
+        // The throttled IP is refused before PostgreSQL, even with a valid key.
+        assert!(matches!(
+            run.auth(&issued.secret).await,
+            Err(AuthError::Throttled { .. })
+        ));
+        assert_eq!(run.lookups(), 20);
+        // Another source is not affected.
+        let other = run
+            .auth
+            .authenticate(&Credentials::Bearer(issued.secret.clone()), ip(2))
+            .await
+            .unwrap();
+        assert_eq!(other.key, issued.key);
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn revoked_key_stops_after_invalidation() {
+    bounded(async {
+        let fx = fixture("auth_revoked").await;
+        let issued = fx.issue("k-1").await;
+        let run = start(&fx, "auth_revoked", AuthConfig::default()).await;
+        run.auth(&issued.secret).await.unwrap();
+        run.auth(&issued.secret).await.unwrap();
+        assert_eq!(run.lookups(), 1, "cached");
+
+        let revoked_at = Instant::now();
+        fx.keys.revoke(&fx.member, issued.key).await.unwrap();
+        let r = run
+            .auth_until(&issued.secret, Duration::from_secs(1), |r| r.is_err())
+            .await;
+        assert_eq!(r, Err(AuthError::Unauthenticated));
+        assert!(revoked_at.elapsed() <= Duration::from_secs(1));
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn listen_loss_clears_cache_and_refuses_until_reload() {
+    bounded(async {
+        let fx = fixture("auth_listen_loss").await;
+        let issued = fx.issue("k-1").await;
+        let mut run = start(&fx, "auth_listen_loss", AuthConfig::default()).await;
+        run.auth(&issued.secret).await.unwrap();
+
+        // Hold the full reload that follows the loss: it reads `model_groups`.
+        let mut blocker = fx.h.pool.begin().await.unwrap();
+        sqlx::query!("LOCK TABLE model_groups IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let killed = litellm_test_suite::pg::terminate_own_backends(&fx.h.db, &run.listen)
+            .await
+            .unwrap();
+        assert_eq!(killed, 1);
+        run.next_event(|e| *e == ReloaderEvent::Lost).await;
+        fx.keys.revoke(&fx.member, issued.key).await.unwrap();
+
+        assert_eq!(run.auth(&issued.secret).await, Err(AuthError::NotReady));
+        blocker.rollback().await.unwrap();
+        run.next_event(|e| matches!(e, ReloaderEvent::FullLoaded(_)))
+            .await;
+        assert_eq!(
+            run.auth(&issued.secret).await,
+            Err(AuthError::Unauthenticated)
+        );
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn rotating_key_authenticates_until_grace_elapses() {
+    bounded(async {
+        let fx = fixture("auth_rotating").await;
+        let old = fx.issue("k-1").await;
+        let mut run = start(&fx, "auth_rotating", AuthConfig::default()).await;
+        run.auth(&old.secret).await.unwrap();
+        let new = fx
+            .keys
+            .rotate(&fx.member, old.key, "rot-1", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(run.auth(&old.secret).await.unwrap().key, old.key);
+        assert_eq!(run.auth(&new.secret).await.unwrap().key, new.key);
+
+        fx.clock
+            .advance(SignedDuration::from_hours(24) + SignedDuration::from_secs(1));
+        let (lock, lease) = fx.lease().await;
+        let applied = fx
+            .repo
+            .apply_lifecycle(
+                EventId::new(Ulid::new()),
+                old.key,
+                ApiKeyEvent::GraceElapsed,
+                &lease,
+                fx.clock.now(),
+            )
+            .await
+            .unwrap();
+        lock.close().await;
+        assert!(applied);
+        run.next_event(|e| {
+            matches!(
+                e,
+                ReloaderEvent::PartialLoaded(_) | ReloaderEvent::FullLoaded(_)
+            )
+        })
+        .await;
+        assert_eq!(run.auth(&old.secret).await, Err(AuthError::Unauthenticated));
+        assert_eq!(run.auth(&new.secret).await.unwrap().key, new.key);
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn blocked_team_or_disabled_owner_rejects() {
+    bounded(async {
+        let fx = fixture("auth_blocked").await;
+        let issued = fx.issue("k-1").await;
+        let run = start(&fx, "auth_blocked", AuthConfig::default()).await;
+        run.auth(&issued.secret).await.unwrap();
+
+        bump_team_blocked(&fx, true).await;
+        let r = run
+            .auth_until(&issued.secret, Duration::from_secs(2), |r| r.is_err())
+            .await;
+        assert_eq!(r, Err(AuthError::Forbidden));
+        bump_team_blocked(&fx, false).await;
+        let r = run
+            .auth_until(&issued.secret, Duration::from_secs(2), |r| r.is_ok())
+            .await;
+        assert_eq!(r.unwrap().key, issued.key);
+
+        fx.h.tenancy
+            .disable_user(&fx.h.root, fx.owner)
+            .await
+            .unwrap();
+        let r = run
+            .auth_until(&issued.secret, Duration::from_secs(2), |r| r.is_err())
+            .await;
+        assert_eq!(r, Err(AuthError::Unauthenticated));
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn admin_role_follows_current_user_role() {
+    bounded(async {
+        let fx = fixture("auth_admin_role").await;
+        let boss = fx.h.user("boss@example.test", None).await;
+        let org_level =
+            fx.h.tenancy
+                .add_membership(
+                    &fx.h.root,
+                    NewMembership {
+                        user: boss,
+                        org: fx.org,
+                        team: None,
+                        project: None,
+                        role: Role::OrgAdmin,
+                    },
+                )
+                .await
+                .unwrap();
+        fx.h.member(boss, fx.org, Some(fx.team), Role::Member).await;
+        let key = issue_scoped(
+            &fx,
+            &fx.h.root,
+            boss,
+            &[KeyScope::AdminRead, KeyScope::AdminWrite],
+        )
+        .await;
+        let run = start(&fx, "auth_admin_role", AuthConfig::default()).await;
+        let creds = Credentials::XApiKey(key.secret.clone());
+
+        let actor = run.auth.authenticate_admin(&creds, ip(1)).await.unwrap();
+        assert_eq!(actor.audit_id, key.key.to_string());
+        assert!(actor.subject.grants.contains(&RoleGrant {
+            role: Role::OrgAdmin,
+            scope: RoleScope::Org(fx.org)
+        }));
+        let org_write = Target {
+            org: Some(fx.org),
+            ..Target::default()
+        };
+        let teams = Action::Write(AdminResource::Teams);
+        assert_eq!(
+            authorize(&actor.subject, &teams, &org_write),
+            Decision::Allow
+        );
+        fx.h.tenancy
+            .remove_member(&fx.h.root, org_level)
+            .await
+            .unwrap();
+        let actor = run.auth.authenticate_admin(&creds, ip(1)).await.unwrap();
+        assert_eq!(
+            actor.subject.grants,
+            vec![RoleGrant {
+                role: Role::Member,
+                scope: RoleScope::Team(fx.team)
+            }]
+        );
+        assert!(matches!(
+            authorize(&actor.subject, &teams, &org_write),
+            Decision::Deny(_)
+        ));
+
+        // A ServiceAccount key acts with the role bound at issue, at the key's team.
+        let sa =
+            fx.h.tenancy
+                .create_service_account(
+                    &fx.admin,
+                    NewServiceAccount {
+                        team: fx.team,
+                        name: "bot".to_owned(),
+                        role: Role::Member,
+                    },
+                )
+                .await
+                .unwrap();
+        let mut req = request(fx.team, OwnerRef::ServiceAccount(sa));
+        req.scopes = BTreeSet::from([KeyScope::AdminRead]);
+        let sa_key = fx
+            .keys
+            .create(&fx.admin, req, "sa-1", &body("sa"))
+            .await
+            .unwrap();
+        let actor = run
+            .auth
+            .authenticate_admin(&Credentials::Bearer(sa_key.secret.clone()), ip(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            actor.subject.grants,
+            vec![RoleGrant {
+                role: Role::Member,
+                scope: RoleScope::Team(fx.team)
+            }]
+        );
+        assert!(matches!(
+            actor.subject.caller,
+            Caller::Key {
+                owner_user: None,
+                ..
+            }
+        ));
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn bootstrap_once_then_master_key_is_break_glass_only() {
+    bounded(async {
+        let fx = fixture("auth_bootstrap").await;
+        let run = start(&fx, "auth_bootstrap", master_cfg(true)).await;
+        let master = SecretValue::new(MASTER);
+        let as_master = Credentials::Bearer(master.clone());
+
+        assert_eq!(
+            run.auth.bootstrap_state().await.unwrap(),
+            BootstrapState::Uninitialized
+        );
+        // Before bootstrap the master key administers nothing.
+        assert_eq!(
+            run.auth.authenticate_admin(&as_master, ip(1)).await,
+            Err(AuthError::Forbidden)
+        );
+        assert_eq!(
+            run.auth
+                .bootstrap(&SecretValue::new("sk-wrong"), "admin@example.com")
+                .await,
+            Err(AuthError::Unauthenticated)
+        );
+        let admin = run
+            .auth
+            .bootstrap(&master, "admin@example.com")
+            .await
+            .unwrap();
+        assert_eq!(
+            run.auth.bootstrap_state().await.unwrap(),
+            BootstrapState::Initialized
+        );
+        let row = sqlx::query!(
+            r#"SELECT u.platform_role, b.initialized_by_user_id,
+                      (SELECT count(*) FROM organizations o JOIN teams t ON t.org_id = o.id
+                        WHERE o.name = 'platform-system' AND o.is_system
+                          AND t.name = 'platform-system' AND t.is_system) AS "system!"
+                 FROM users u JOIN bootstrap_state b ON b.initialized_by_user_id = u.id
+                WHERE u.email = 'admin@example.com'"#
+        )
+        .fetch_one(&fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(row.platform_role.as_deref(), Some("platform_admin"));
+        assert_eq!(row.initialized_by_user_id, to_uuid(admin.ulid()));
+        assert_eq!(row.system, 1);
+        assert_eq!(master_audit_rows(&fx).await, 1, "bootstrap is audited");
+        assert_eq!(
+            run.auth.bootstrap(&master, "second@example.com").await,
+            Err(AuthError::Conflict)
+        );
+
+        // Break-glass enabled: a platform admin for administration, audited every time.
+        let actor = run
+            .auth
+            .authenticate_admin(&as_master, ip(1))
+            .await
+            .unwrap();
+        assert_eq!(actor.subject.caller, Caller::MasterKey);
+        assert_eq!(
+            authorize(
+                &actor.subject,
+                &Action::Write(AdminResource::Organizations),
+                &Target::default()
+            ),
+            Decision::Allow
+        );
+        assert!(matches!(
+            authorize(&actor.subject, &Action::Inference, &Target::default()),
+            Decision::Deny(_)
+        ));
+        assert_eq!(master_audit_rows(&fx).await, 2);
+        // Never inference.
+        assert_eq!(run.auth(&master).await, Err(AuthError::Forbidden));
+        run.stop().await;
+
+        // Break-glass disabled.
+        let run = start(&fx, "auth_bootstrap_off", master_cfg(false)).await;
+        assert_eq!(
+            run.auth.authenticate_admin(&as_master, ip(1)).await,
+            Err(AuthError::Forbidden)
+        );
+        assert_eq!(run.auth(&master).await, Err(AuthError::Forbidden));
+        assert_eq!(
+            master_audit_rows(&fx).await,
+            2,
+            "a refused use writes nothing"
+        );
+        run.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn pending_claim_never_authenticates() {
+    bounded(async {
+        let fx = fixture("auth_pending").await;
+        let old = fx.issue("k-1").await;
+        let (lock, lease) = fx.lease().await;
+        let pending = fx.pending(&lease, old.key).await;
+        lock.close().await;
+        let run = start(&fx, "auth_pending", AuthConfig::default()).await;
+
+        // The pending record has no secret, so no presented key can ever resolve to it.
+        let hashed = sqlx::query_scalar!(
+            r#"SELECT key_hash IS NOT NULL AS "hashed!" FROM api_keys WHERE id = $1"#,
+            to_uuid(pending.ulid())
+        )
+        .fetch_one(&fx.h.pool)
+        .await
+        .unwrap();
+        assert!(!hashed);
+        assert_eq!(run.auth(&old.secret).await.unwrap().key, old.key);
+
+        // Once claimed it authenticates as itself, and only with the newly issued secret.
+        let claimed = fx
+            .keys
+            .claim(&fx.member, pending, "claim-1", &json!({}))
+            .await
+            .unwrap();
+        let p = run
+            .auth_until(&claimed.secret, Duration::from_secs(2), |r| r.is_ok())
+            .await
+            .unwrap();
+        assert_eq!(p.key, pending);
+        run.stop().await;
+    })
+    .await;
+}
