@@ -93,6 +93,825 @@ fn ipv4_mapped_addresses_match_ipv4_proxies() {
         ip("10.0.0.3")
     );
 }
+mod network_session_tokens {
+    use std::time::Duration;
+
+    use jiff::{SignedDuration, Timestamp};
+    use litellm_domain::identity::PolicyError;
+    use litellm_domain::identity::jwt::{
+        ALLOWED_ALGS, CLOCK_SKEW_S, JwtRejection, claims_acceptable, header_acceptable,
+    };
+    use litellm_domain::identity::network::{
+        CidrLayers, DeniedLayer, admin_only, allowed, route_allowed,
+    };
+    use litellm_domain::identity::password::{
+        PasswordPolicy, PasswordRejection, check_password, validate_policy,
+    };
+    use litellm_domain::identity::session::{
+        SessionPolicy, return_to, session_alive, ttl_for, validate_session_policy,
+    };
+    use litellm_domain::identity::throttle::{
+        ThrottleParams, slow_delay, throttle_source, validate_throttle,
+    };
+    use litellm_domain::identity::webhook::{
+        AuthWebhookRequest, AuthWebhookResponse, SsoWebhookResponse, WebhookDecision, WebhookError,
+        WebhookPrincipal, WebhookSigError, parse_auth_webhook_response, parse_sso_webhook_response,
+        signature_header, verify_signature,
+    };
+    use litellm_domain::ids::{ApiKeyId, ServiceAccountId, TeamId, UserId};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use ulid::Ulid;
+
+    use super::{ip, nets};
+
+    fn routes(list: &[&str]) -> Vec<String> {
+        list.iter().map(|r| (*r).to_owned()).collect()
+    }
+
+    #[test]
+    fn cidr_layers_intersect() {
+        let layers = CidrLayers {
+            platform: Some(nets(&["10.0.0.0/8"])),
+            org: None,
+            key: Some(nets(&["10.1.0.0/16"])),
+            scim_token: None,
+        };
+        for (addr, expected) in [
+            ("10.1.2.3", Ok(())),
+            ("10.1.255.255", Ok(())),
+            ("10.2.0.1", Err(DeniedLayer::Key)),
+            ("192.0.2.1", Err(DeniedLayer::Platform)),
+            ("::ffff:10.1.2.3", Ok(())),
+            ("::ffff:10.2.0.1", Err(DeniedLayer::Key)),
+            ("2001:db8::1", Err(DeniedLayer::Platform)),
+        ] {
+            assert_eq!(allowed(ip(addr), &layers), expected, "{addr}");
+        }
+
+        let empty_org = CidrLayers {
+            org: Some(Vec::new()),
+            ..layers.clone()
+        };
+        assert_eq!(allowed(ip("10.1.2.3"), &empty_org), Err(DeniedLayer::Org));
+
+        assert_eq!(allowed(ip("203.0.113.9"), &CidrLayers::default()), Ok(()));
+        assert_eq!(allowed(ip("2001:db8::9"), &CidrLayers::default()), Ok(()));
+
+        let scim = CidrLayers {
+            scim_token: Some(nets(&["198.51.100.0/24"])),
+            ..CidrLayers::default()
+        };
+        assert_eq!(allowed(ip("198.51.100.7"), &scim), Ok(()));
+        assert_eq!(
+            allowed(ip("198.51.101.7"), &scim),
+            Err(DeniedLayer::ScimToken)
+        );
+
+        let v6 = CidrLayers {
+            key: Some(nets(&["2001:db8:1::/48"])),
+            ..CidrLayers::default()
+        };
+        assert_eq!(allowed(ip("2001:db8:1:ffff::1"), &v6), Ok(()));
+        assert_eq!(allowed(ip("2001:db8:2::1"), &v6), Err(DeniedLayer::Key));
+        assert_eq!(allowed(ip("10.0.0.1"), &v6), Err(DeniedLayer::Key));
+    }
+
+    #[test]
+    fn route_acl_is_exact_or_slash_star_prefix() {
+        let acl = routes(&["/v1/embeddings", "/v1/chat/*"]);
+        for (route, expected) in [
+            ("/v1/embeddings", true),
+            ("/v1/chat/completions", true),
+            ("/v1/chat", true),
+            ("/v1/chat/completions/stream", true),
+            ("/v1/embeddings/", false),
+            ("/v1/embeddings/x", false),
+            ("/v1/embeddingsx", false),
+            ("/V1/embeddings", false),
+            ("/v1/chatx", false),
+            ("/v1/chat/../admin", false),
+            ("/v1/chat/./completions", false),
+            ("/v1/chat/%2e%2e/admin", false),
+            ("/v1/%63hat/completions", false),
+            ("/v1/chat/completions%2F..%2Fadmin", false),
+            ("/v1/chat//completions", false),
+            ("/v1/chat/completions/", false),
+            ("/v1/chat/completions?x=1", false),
+            ("/v1\\chat/completions", false),
+            ("/v1/chat/\\..\\admin", false),
+            ("/v1/chat/compl\u{0}etions", false),
+            ("v1/embeddings", false),
+            ("", false),
+        ] {
+            assert_eq!(route_allowed(route, Some(&acl)), expected, "{route:?}");
+        }
+
+        let star_without_slash = routes(&["/v1/chat*"]);
+        for route in [
+            "/v1/chat/completions",
+            "/v1/chatty",
+            "/v1/chat",
+            "/v1/chat*",
+        ] {
+            assert!(!route_allowed(route, Some(&star_without_slash)), "{route}");
+        }
+
+        assert!(route_allowed("/v1/anything", None));
+        assert!(!route_allowed("/v1/embeddings", Some(&[])));
+    }
+
+    #[test]
+    fn admin_only_routes_need_admin_scope_and_fail_closed() {
+        let admin = routes(&["/v1/fine_tuning/*", "/key/generate"]);
+        for (route, permitted_without_admin) in [
+            ("/v1/chat/completions", true),
+            ("/key/generated", true),
+            ("/v1/fine_tuning/jobs", false),
+            ("/v1/fine_tuning", false),
+            ("/key/generate", false),
+            ("/key/generate/", false),
+            ("/key//generate", false),
+            ("/v1/fine_tuning/%6Aobs", false),
+            ("/v1/chat/../fine_tuning/jobs", false),
+        ] {
+            assert_eq!(
+                admin_only(route, &admin, false),
+                permitted_without_admin,
+                "{route}"
+            );
+            assert!(admin_only(route, &admin, true), "{route}");
+        }
+        assert!(admin_only("/v1/x/../y", &[], false));
+    }
+
+    #[test]
+    fn password_policy_bounds() {
+        assert_eq!(
+            PasswordPolicy::default(),
+            PasswordPolicy {
+                min_len: 12,
+                hibp: false
+            }
+        );
+        for (min_len, ok) in [
+            (0, false),
+            (7, false),
+            (8, true),
+            (12, true),
+            (128, true),
+            (129, false),
+            (255, false),
+        ] {
+            let p = PasswordPolicy {
+                min_len,
+                hibp: false,
+            };
+            let expected = if ok {
+                Ok(())
+            } else {
+                Err(PolicyError::OutOfRange { field: "min_len" })
+            };
+            assert_eq!(validate_policy(&p), expected, "{min_len}");
+        }
+
+        let default = PasswordPolicy::default();
+        let ascii = |n: usize| "a".repeat(n);
+        let wide = |n: usize| "é".repeat(n);
+        for (candidate, expected) in [
+            (String::new(), Err(PasswordRejection::TooShort { min: 12 })),
+            (ascii(11), Err(PasswordRejection::TooShort { min: 12 })),
+            (ascii(12), Ok(())),
+            (ascii(128), Ok(())),
+            (ascii(129), Err(PasswordRejection::TooLong)),
+            (wide(11), Err(PasswordRejection::TooShort { min: 12 })),
+            (wide(12), Ok(())),
+            (wide(128), Ok(())),
+            (wide(129), Err(PasswordRejection::TooLong)),
+        ] {
+            assert_eq!(
+                check_password(&default, &candidate),
+                expected,
+                "{} chars",
+                candidate.chars().count()
+            );
+        }
+        let eight = PasswordPolicy {
+            min_len: 8,
+            hibp: true,
+        };
+        assert_eq!(
+            check_password(&eight, &ascii(7)),
+            Err(PasswordRejection::TooShort { min: 8 })
+        );
+        assert_eq!(check_password(&eight, &ascii(8)), Ok(()));
+
+        assert_eq!(
+            serde_json::from_value::<PasswordPolicy>(json!({})).ok(),
+            Some(PasswordPolicy::default())
+        );
+        assert_eq!(
+            serde_json::from_value::<PasswordPolicy>(json!({"min_len": 9})).ok(),
+            Some(PasswordPolicy {
+                min_len: 9,
+                hibp: false
+            })
+        );
+        assert!(serde_json::from_value::<PasswordPolicy>(json!({"max_len": 9})).is_err());
+
+        let rendered = format!(
+            "{:?} {}",
+            PasswordRejection::TooLong,
+            PasswordRejection::TooShort { min: 12 }
+        );
+        assert!(!rendered.contains("aaaa"));
+    }
+
+    #[test]
+    fn throttle_aggregates_ipv6_per_64_and_delays() {
+        let a = throttle_source(ip("2001:db8:1:2:aaaa::1"));
+        assert_eq!(a, throttle_source(ip("2001:db8:1:2:bbbb::9")));
+        assert_eq!(a, "2001:db8:1:2::/64");
+        assert_ne!(a, throttle_source(ip("2001:db8:1:3::1")));
+        assert_eq!(throttle_source(ip("203.0.113.9")), "203.0.113.9");
+        assert_eq!(throttle_source(ip("::ffff:203.0.113.9")), "203.0.113.9");
+        assert_ne!(
+            throttle_source(ip("203.0.113.9")),
+            throttle_source(ip("203.0.113.10"))
+        );
+
+        for (failures, ms) in [
+            (0, 0),
+            (1, 250),
+            (2, 500),
+            (3, 1_000),
+            (4, 2_000),
+            (5, 4_000),
+            (6, 5_000),
+            (7, 5_000),
+            (64, 5_000),
+            (65, 5_000),
+            (u32::MAX, 5_000),
+        ] {
+            assert_eq!(
+                slow_delay(failures),
+                Duration::from_millis(ms),
+                "{failures}"
+            );
+        }
+
+        let default = ThrottleParams::default();
+        assert_eq!(
+            default,
+            ThrottleParams {
+                max_failures: 10,
+                window_s: 60,
+                ban_s: 300
+            }
+        );
+        assert_eq!(validate_throttle(&default), Ok(()));
+        for (p, field) in [
+            (
+                ThrottleParams {
+                    window_s: 9,
+                    ..default
+                },
+                Some("window_s"),
+            ),
+            (
+                ThrottleParams {
+                    window_s: 10,
+                    ..default
+                },
+                None,
+            ),
+            (
+                ThrottleParams {
+                    max_failures: 0,
+                    ..default
+                },
+                Some("max_failures"),
+            ),
+            (
+                ThrottleParams {
+                    max_failures: 1,
+                    ..default
+                },
+                None,
+            ),
+            (
+                ThrottleParams {
+                    ban_s: 0,
+                    ..default
+                },
+                Some("ban_s"),
+            ),
+            (
+                ThrottleParams {
+                    ban_s: 1,
+                    ..default
+                },
+                None,
+            ),
+        ] {
+            let expected = field.map_or(Ok(()), |field| Err(PolicyError::OutOfRange { field }));
+            assert_eq!(validate_throttle(&p), expected, "{p:?}");
+        }
+        assert_eq!(
+            serde_json::from_value::<ThrottleParams>(json!({"ban_s": 600})).ok(),
+            Some(ThrottleParams {
+                ban_s: 600,
+                ..default
+            })
+        );
+    }
+
+    #[test]
+    fn session_idle_and_absolute() {
+        let t0 = Timestamp::from_second(1_800_000_000).unwrap();
+        let at = |s: i64| t0.checked_add(SignedDuration::from_secs(s)).unwrap();
+        const H: i64 = 3_600;
+        let p = SessionPolicy::default();
+        assert_eq!(
+            p,
+            SessionPolicy {
+                idle_s: 28_800,
+                absolute_s: 86_400
+            }
+        );
+
+        assert!(session_alive(t0, t0, at(8 * H - 1), &p));
+        assert_eq!(ttl_for(t0, t0, at(8 * H - 1), &p), Duration::from_secs(1));
+        assert!(!session_alive(t0, t0, at(8 * H), &p));
+        assert_eq!(ttl_for(t0, t0, at(8 * H), &p), Duration::ZERO);
+
+        assert!(session_alive(t0, at(24 * H - 2), at(24 * H - 1), &p));
+        assert!(!session_alive(t0, at(24 * H - 1), at(24 * H), &p));
+        assert_eq!(ttl_for(t0, at(24 * H - 1), at(24 * H), &p), Duration::ZERO);
+        assert!(!session_alive(t0, at(30 * H), at(30 * H), &p));
+
+        assert_eq!(
+            ttl_for(t0, at(20 * H), at(20 * H), &p),
+            Duration::from_secs(4 * 3_600)
+        );
+        assert_eq!(
+            ttl_for(t0, at(H), at(2 * H), &p),
+            Duration::from_secs(7 * 3_600)
+        );
+
+        assert_eq!(validate_session_policy(&p), Ok(()));
+        for (idle_s, absolute_s, field) in [
+            (300, 300, None),
+            (299, 86_400, Some("idle_s")),
+            (28_800, 28_799, Some("absolute_s")),
+            (28_800, 2_592_000, None),
+            (28_800, 2_592_001, Some("absolute_s")),
+        ] {
+            let expected = field.map_or(Ok(()), |field| Err(PolicyError::OutOfRange { field }));
+            assert_eq!(
+                validate_session_policy(&SessionPolicy { idle_s, absolute_s }),
+                expected,
+                "{idle_s} {absolute_s}"
+            );
+        }
+        assert_eq!(
+            serde_json::from_value::<SessionPolicy>(json!({})).ok(),
+            Some(SessionPolicy::default())
+        );
+    }
+
+    #[test]
+    fn return_to_accepts_only_same_origin_relative_paths() {
+        for kept in [
+            "/ui/keys?x=1",
+            "/",
+            "/ui",
+            "/ui/keys#usage",
+            "/ui?next=%2Fui",
+            "/ui?next=//evil.example",
+            "/ui/a%20b",
+        ] {
+            assert_eq!(return_to(Some(kept)), kept, "{kept}");
+        }
+        for rejected in [
+            "",
+            "//evil.example",
+            "///evil.example",
+            "/\\evil.example",
+            "/\\/evil.example",
+            "https://evil.example",
+            "http:/evil.example",
+            "/%2F%2Fevil.example",
+            "/%2f%2fevil.example",
+            "/%252F%252Fevil.example",
+            "/%25252F%25252Fevil.example",
+            "%2F%2Fevil.example",
+            "/%5Cevil.example",
+            "/%2F%5Cevil.example",
+            "javascript:alert(1)",
+            "/a\r\nLocation: x",
+            "/a%0d%0aLocation:%20x",
+            "/\t/evil.example",
+            "ui/keys",
+            " /ui",
+            "/ui keys",
+            "/ui/../..//evil.example",
+            "/%2e%2e//evil.example",
+            "/ü",
+            "/%ff",
+            "/%zz",
+            "/%",
+        ] {
+            assert_eq!(return_to(Some(rejected)), "/", "{rejected:?}");
+        }
+        assert_eq!(return_to(None), "/");
+    }
+
+    #[test]
+    fn jwt_rules() {
+        let expected_algs = [
+            "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "EdDSA",
+        ];
+        assert_eq!(ALLOWED_ALGS.len(), expected_algs.len());
+        for alg in expected_algs {
+            assert_eq!(header_acceptable(alg, Some("k1")), Ok(()), "{alg}");
+        }
+        for alg in [
+            "none", "None", "NONE", "HS256", "HS384", "HS512", "rs256", "RS256 ", "ES512", "",
+        ] {
+            assert_eq!(
+                header_acceptable(alg, Some("k1")),
+                Err(JwtRejection::AlgNotAllowed),
+                "{alg:?}"
+            );
+        }
+        assert_eq!(
+            header_acceptable("RS256", None),
+            Err(JwtRejection::MissingKid)
+        );
+        assert_eq!(
+            header_acceptable("RS256", Some("")),
+            Err(JwtRejection::MissingKid)
+        );
+        assert_eq!(
+            header_acceptable("none", None),
+            Err(JwtRejection::AlgNotAllowed)
+        );
+
+        let now: i64 = 1_800_000_000;
+        let day: u32 = 86_400;
+        let check = |iat: i64, exp: i64, nbf: Option<i64>, max: u32| {
+            claims_acceptable(iat, exp, nbf, now, max, CLOCK_SKEW_S)
+        };
+        for (iat, exp, nbf, max, expected) in [
+            (now - 10, now + 3_600, None, day, Ok(())),
+            (now - 1_000, now - 59, None, day, Ok(())),
+            (now - 1_000, now - 60, None, day, Err(JwtRejection::Expired)),
+            (now - 10, now + 3_600, Some(now + 60), day, Ok(())),
+            (
+                now - 10,
+                now + 3_600,
+                Some(now + 61),
+                day,
+                Err(JwtRejection::NotYetValid),
+            ),
+            (now + 60, now + 600, None, day, Ok(())),
+            (
+                now + 61,
+                now + 600,
+                None,
+                day,
+                Err(JwtRejection::NotYetValid),
+            ),
+            (now, now + 86_400, None, day, Ok(())),
+            (
+                now,
+                now + 86_401,
+                None,
+                day,
+                Err(JwtRejection::LifetimeTooLong),
+            ),
+            (
+                now,
+                now + 3_601,
+                None,
+                3_600,
+                Err(JwtRejection::LifetimeTooLong),
+            ),
+            (now, i64::MAX, None, day, Err(JwtRejection::LifetimeTooLong)),
+            (
+                i64::MIN,
+                now + 10,
+                None,
+                day,
+                Err(JwtRejection::LifetimeTooLong),
+            ),
+            (now - 10, i64::MIN, None, day, Err(JwtRejection::Expired)),
+            (
+                now - 10,
+                now + 10,
+                Some(i64::MAX),
+                day,
+                Err(JwtRejection::NotYetValid),
+            ),
+            (
+                i64::MAX,
+                i64::MAX,
+                None,
+                day,
+                Err(JwtRejection::NotYetValid),
+            ),
+        ] {
+            assert_eq!(
+                check(iat, exp, nbf, max),
+                expected,
+                "iat={iat} exp={exp} nbf={nbf:?}"
+            );
+        }
+    }
+
+    fn reference_hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+        let mut block = [0u8; 64];
+        if key.len() > 64 {
+            block[..32].copy_from_slice(&Sha256::digest(key));
+        } else {
+            block[..key.len()].copy_from_slice(key);
+        }
+        let pad = |byte: u8| block.map(|b| b ^ byte);
+        let inner = Sha256::new()
+            .chain_update(pad(0x36))
+            .chain_update(message)
+            .finalize();
+        Sha256::new()
+            .chain_update(pad(0x5c))
+            .chain_update(inner)
+            .finalize()
+            .into()
+    }
+
+    #[test]
+    fn webhook_signatures_and_privilege_fields() {
+        // RFC 4231 test case 2 pins the reference implementation used below.
+        assert_eq!(
+            hex::encode(reference_hmac_sha256(
+                b"Jefe",
+                b"what do ya want for nothing?"
+            )),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+
+        let secret = b"whsec-test-0123456789abcdef";
+        let t: i64 = 1_800_000_000;
+        let body = br#"{"decision":"allow"}"#;
+        let header = signature_header(secret, t, body).unwrap();
+        let mut signed = t.to_string().into_bytes();
+        signed.push(b'.');
+        signed.extend_from_slice(body);
+        assert_eq!(
+            header,
+            format!(
+                "t={t}, v1={}",
+                hex::encode(reference_hmac_sha256(secret, &signed))
+            )
+        );
+
+        for (now, expected) in [
+            (t, Ok(())),
+            (t + 300, Ok(())),
+            (t - 300, Ok(())),
+            (t + 301, Err(WebhookSigError::Stale)),
+            (t - 301, Err(WebhookSigError::Stale)),
+            (t + 86_400, Err(WebhookSigError::Stale)),
+        ] {
+            assert_eq!(
+                verify_signature(secret, &header, body, now, 300),
+                expected,
+                "{now}"
+            );
+        }
+        let compact = header.replace(", ", ",");
+        assert_eq!(verify_signature(secret, &compact, body, t, 300), Ok(()));
+
+        assert_eq!(
+            verify_signature(secret, &header, br#"{"decision":"deny"}"#, t, 300),
+            Err(WebhookSigError::Mismatch)
+        );
+        assert_eq!(
+            verify_signature(b"another-secret", &header, body, t, 300),
+            Err(WebhookSigError::Mismatch)
+        );
+        let v1 = header.rsplit("v1=").next().unwrap().to_owned();
+        let flipped = format!(
+            "t={t}, v1={}{}",
+            if v1.starts_with('0') { '1' } else { '0' },
+            &v1[1..]
+        );
+        assert_eq!(
+            verify_signature(secret, &flipped, body, t, 300),
+            Err(WebhookSigError::Mismatch)
+        );
+        let resigned_later = format!("t={}, v1={v1}", t + 1);
+        assert_eq!(
+            verify_signature(secret, &resigned_later, body, t, 300),
+            Err(WebhookSigError::Mismatch)
+        );
+
+        for malformed in [
+            String::new(),
+            format!("t={t}"),
+            format!("v1={v1}"),
+            format!("t=abc, v1={v1}"),
+            format!("t=+{t}, v1={v1}"),
+            format!("t=0{t}, v1={v1}"),
+            format!("t={t}, t={t}, v1={v1}"),
+            format!("t={t}, v1={v1}, v1={v1}"),
+            format!("t={t}, v1=zz"),
+            format!("t={t}, v1={}", &v1[..62]),
+            format!("t={t}, v0={v1}"),
+            format!("t={t}; v1={v1}"),
+        ] {
+            assert_eq!(
+                verify_signature(secret, &malformed, body, t, 300),
+                Err(WebhookSigError::Malformed),
+                "{malformed:?}"
+            );
+        }
+        assert_eq!(
+            signature_header(b"", t, body),
+            Err(WebhookSigError::EmptySecret)
+        );
+        assert_eq!(
+            verify_signature(b"", &header, body, t, 300),
+            Err(WebhookSigError::EmptySecret)
+        );
+        for err in [
+            WebhookSigError::Mismatch,
+            WebhookSigError::Malformed,
+            WebhookSigError::Stale,
+        ] {
+            let rendered = format!("{err:?} {err}");
+            assert!(
+                !rendered.contains("whsec") && !rendered.contains(&v1),
+                "{rendered}"
+            );
+        }
+
+        let key = ApiKeyId::new(Ulid::from_parts(1_793_491_200_000, 1));
+        let user = UserId::new(Ulid::from_parts(1_793_491_200_000, 2));
+        let team = TeamId::new(Ulid::from_parts(1_793_491_200_000, 3));
+        let sa = ServiceAccountId::new(Ulid::from_parts(1_793_491_200_000, 4));
+        let parse = |v: serde_json::Value| parse_auth_webhook_response(v.to_string().as_bytes());
+        assert_eq!(
+            parse(json!({"decision": "allow", "principal": {"key_id": key}, "ttl_seconds": 30})),
+            Ok(AuthWebhookResponse {
+                decision: WebhookDecision::Allow,
+                principal: Some(WebhookPrincipal::Key(key)),
+                ttl_seconds: 30
+            })
+        );
+        assert_eq!(
+            parse(
+                json!({"decision": "allow", "principal": {"user_id": user, "team_id": team}, "ttl_seconds": 0})
+            ),
+            Ok(AuthWebhookResponse {
+                decision: WebhookDecision::Allow,
+                principal: Some(WebhookPrincipal::UserTeam(user, team)),
+                ttl_seconds: 0
+            })
+        );
+        assert_eq!(
+            parse(
+                json!({"decision": "allow", "principal": {"service_account_id": sa}, "ttl_seconds": 4_294_967_295_u32})
+            ),
+            Ok(AuthWebhookResponse {
+                decision: WebhookDecision::Allow,
+                principal: Some(WebhookPrincipal::ServiceAccount(sa)),
+                ttl_seconds: u32::MAX
+            })
+        );
+        assert_eq!(
+            parse(json!({"decision": "deny", "ttl_seconds": 10})),
+            Ok(AuthWebhookResponse {
+                decision: WebhookDecision::Deny,
+                principal: None,
+                ttl_seconds: 10
+            })
+        );
+
+        assert_eq!(
+            parse(
+                json!({"decision": "allow", "principal": {"key_id": key}, "ttl_seconds": 30, "role": "platform_admin"})
+            ),
+            Err(WebhookError::ForbiddenField("role".to_owned()))
+        );
+        for field in [
+            "roles",
+            "scopes",
+            "limits",
+            "models",
+            "max_budget",
+            "grants",
+        ] {
+            assert_eq!(
+                parse(
+                    json!({"decision": "allow", "principal": {"key_id": key}, "ttl_seconds": 30, field: ["x"]})
+                ),
+                Err(WebhookError::ForbiddenField(field.to_owned())),
+                "{field}"
+            );
+        }
+        assert_eq!(
+            parse(
+                json!({"decision": "allow", "principal": {"key_id": key, "role": "platform_admin"}, "ttl_seconds": 30})
+            ),
+            Err(WebhookError::ForbiddenField("role".to_owned()))
+        );
+
+        for shape in [
+            json!({"decision": "allow", "ttl_seconds": 30}),
+            json!({"decision": "allow", "principal": null, "ttl_seconds": 30}),
+            json!({"decision": "allow", "principal": {}, "ttl_seconds": 30}),
+            json!({"decision": "allow", "principal": {"key_id": key, "user_id": user}, "ttl_seconds": 30}),
+            json!({"decision": "allow", "principal": {"user_id": user}, "ttl_seconds": 30}),
+            json!({"decision": "allow", "principal": {"team_id": team}, "ttl_seconds": 30}),
+            json!({"decision": "deny", "principal": {"key_id": key}, "ttl_seconds": 30}),
+        ] {
+            assert_eq!(
+                parse(shape.clone()),
+                Err(WebhookError::InvalidPrincipal),
+                "{shape}"
+            );
+        }
+        for malformed in [
+            json!({"decision": "maybe", "ttl_seconds": 30}),
+            json!({"decision": "allow", "principal": {"key_id": "not-a-ulid"}, "ttl_seconds": 30}),
+            json!({"decision": "deny", "ttl_seconds": -1}),
+            json!({"decision": "deny", "ttl_seconds": 4_294_967_296_u64}),
+            json!({"decision": "deny"}),
+            json!(["deny"]),
+            json!({"decision": "allow", "principal": "key", "ttl_seconds": 30}),
+        ] {
+            assert_eq!(
+                parse(malformed.clone()),
+                Err(WebhookError::Malformed),
+                "{malformed}"
+            );
+        }
+        assert_eq!(
+            parse_auth_webhook_response(b"not json"),
+            Err(WebhookError::Malformed)
+        );
+        assert_eq!(
+            parse_auth_webhook_response(
+                br#"{"decision":"deny","decision":"allow","ttl_seconds":1}"#
+            ),
+            Err(WebhookError::Malformed)
+        );
+
+        assert_eq!(
+            parse_sso_webhook_response(br#"{"display_name":"Ada","groups":["eng","ops"]}"#),
+            Ok(SsoWebhookResponse {
+                display_name: Some("Ada".to_owned()),
+                groups: vec!["eng".to_owned(), "ops".to_owned()]
+            })
+        );
+        assert_eq!(
+            parse_sso_webhook_response(b"{}"),
+            Ok(SsoWebhookResponse {
+                display_name: None,
+                groups: Vec::new()
+            })
+        );
+        assert_eq!(
+            parse_sso_webhook_response(br#"{"groups":["eng"],"roles":["platform_admin"]}"#),
+            Err(WebhookError::ForbiddenField("roles".to_owned()))
+        );
+        assert_eq!(
+            parse_sso_webhook_response(br#"{"display_name":5}"#),
+            Err(WebhookError::Malformed)
+        );
+
+        let request = AuthWebhookRequest {
+            method: "POST".to_owned(),
+            path: "/v1/chat/completions".to_owned(),
+            client_ip: ip("203.0.113.9"),
+            headers: [("x-tenant".to_owned(), "acme".to_owned())]
+                .into_iter()
+                .collect(),
+            credential_sha256: "ab".repeat(32),
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({
+                "method": "POST",
+                "path": "/v1/chat/completions",
+                "client_ip": "203.0.113.9",
+                "headers": {"x-tenant": "acme"},
+                "credential_sha256": "ab".repeat(32),
+            })
+        );
+    }
+}
 
 mod providers_mapping_login {
     use std::collections::{BTreeMap, BTreeSet};

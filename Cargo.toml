@@ -54,6 +54,7 @@ tracing = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "signal", "sync", "process", "fs"] }
 url = { version = "2.5.8", features = ["serde"] }
 sha2 = "0.10"
+hmac = "0.12"
 hex = "0.4"
 base64 = "0.22"
 crc32c = "0.6.8"
