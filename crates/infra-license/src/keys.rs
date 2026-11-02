@@ -28,36 +28,64 @@ impl TrustedKey {
     pub(crate) fn window_contains(&self, issued_at: Timestamp) -> bool {
         issued_at >= self.window_from && self.window_until.is_none_or(|until| issued_at < until)
     }
-
-    /// The decoded key, or `None` for an encoding that is not a point or is of small order.
-    pub(crate) fn verifying_key(&self) -> Option<VerifyingKey> {
-        VerifyingKey::from_bytes(&self.public_key)
-            .ok()
-            .filter(|key| !key.is_weak())
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum KeySetError {
     #[error("duplicate key id `{0}`")]
     DuplicateKeyId(String),
+    #[error("key `{0}` reuses the public key of another trusted key")]
+    DuplicatePublicKey(String),
+    #[error("key `{0}` is not a valid prime-order Ed25519 public key")]
+    InvalidPublicKey(String),
     #[error("key `{0}` has an empty signing window")]
     EmptyWindow(String),
 }
 
-/// The set of keys a verifier trusts, plus the ids of revoked keys.
+/// A trusted key whose public key decoded to a prime-order point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidKey {
+    pub(crate) key: TrustedKey,
+    pub(crate) verifying_key: VerifyingKey,
+}
+
+impl ValidKey {
+    fn validate(key: TrustedKey) -> Result<ValidKey, KeySetError> {
+        let id = || key.key_id.clone().into_owned();
+        if key
+            .window_until
+            .is_some_and(|until| until <= key.window_from)
+        {
+            return Err(KeySetError::EmptyWindow(id()));
+        }
+        let verifying_key = VerifyingKey::from_bytes(&key.public_key)
+            .ok()
+            .filter(|k| !k.is_weak())
+            .ok_or_else(|| KeySetError::InvalidPublicKey(id()))?;
+        Ok(ValidKey { key, verifying_key })
+    }
+}
+
+/// The set of keys a verifier trusts, plus the ids of revoked keys. Key ids and public keys
+/// are unique across the set, so a license key can never also act as an SRL key (§8.17.11).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedKeys {
-    keys: BTreeMap<String, TrustedKey>,
+    keys: BTreeMap<String, ValidKey>,
     revoked: BTreeSet<String>,
 }
 
 impl TrustedKeys {
-    /// The key set compiled into the binary. A malformed table fails closed to the empty set.
+    /// The key set compiled into the binary.
     pub fn embedded() -> TrustedKeys {
-        let revoked = REVOKED_KEY_IDS.iter().map(|id| (*id).to_owned()).collect();
-        Self::new(EMBEDDED.to_vec(), revoked).unwrap_or_else(|e| {
-            tracing::error!(error = %e, "embedded license key table is invalid; trusting no keys");
+        Self::from_table(EMBEDDED, REVOKED_KEY_IDS)
+    }
+
+    /// Builds a set from a static table, failing closed to the empty set (and logging ERROR)
+    /// when the table is invalid: no trusted key means no license verifies (L-1).
+    pub fn from_table(keys: &[TrustedKey], revoked: &[&str]) -> TrustedKeys {
+        let revoked = revoked.iter().map(|id| (*id).to_owned()).collect();
+        Self::new(keys.to_vec(), revoked).unwrap_or_else(|e| {
+            tracing::error!(error = %e, "license key table is invalid; trusting no keys");
             TrustedKeys {
                 keys: BTreeMap::new(),
                 revoked: BTreeSet::new(),
@@ -66,19 +94,20 @@ impl TrustedKeys {
     }
 
     pub fn new(keys: Vec<TrustedKey>, revoked: Vec<String>) -> Result<TrustedKeys, KeySetError> {
-        let by_id = keys.into_iter().try_fold(BTreeMap::new(), |mut acc, key| {
-            let id = key.key_id.clone().into_owned();
-            if key
-                .window_until
-                .is_some_and(|until| until <= key.window_from)
-            {
-                return Err(KeySetError::EmptyWindow(id));
-            }
-            match acc.insert(id.clone(), key) {
-                Some(_) => Err(KeySetError::DuplicateKeyId(id)),
-                None => Ok(acc),
-            }
-        })?;
+        let (by_id, _) = keys.into_iter().try_fold(
+            (BTreeMap::new(), BTreeSet::new()),
+            |(mut by_id, mut public_keys), key| {
+                let valid = ValidKey::validate(key)?;
+                let id = valid.key.key_id.clone().into_owned();
+                if !public_keys.insert(valid.key.public_key) {
+                    return Err(KeySetError::DuplicatePublicKey(id));
+                }
+                match by_id.insert(id.clone(), valid) {
+                    Some(_) => Err(KeySetError::DuplicateKeyId(id)),
+                    None => Ok((by_id, public_keys)),
+                }
+            },
+        )?;
         Ok(TrustedKeys {
             keys: by_id,
             revoked: revoked.into_iter().collect(),
@@ -89,11 +118,11 @@ impl TrustedKeys {
     pub fn fingerprints(&self) -> BTreeSet<String> {
         self.keys
             .values()
-            .map(|key| hex::encode(Sha256::digest(key.public_key)))
+            .map(|valid| hex::encode(Sha256::digest(valid.key.public_key)))
             .collect()
     }
 
-    pub(crate) fn lookup(&self, key_id: &str) -> Result<&TrustedKey, LicenseRejection> {
+    pub(crate) fn lookup(&self, key_id: &str) -> Result<&ValidKey, LicenseRejection> {
         if self.revoked.contains(key_id) {
             return Err(LicenseRejection::RevokedKey);
         }
