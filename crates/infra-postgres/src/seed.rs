@@ -52,13 +52,25 @@ async fn insert_model_group(
     row: &ModelGroupRow,
 ) -> Result<(), SeedRepoError> {
     let admission = serde_json::to_value(&row.admission).map_err(db)?;
+    let routing = serde_json::to_value(&row.routing).map_err(db)?;
+    let cache = serde_json::to_value(row.cache).map_err(db)?;
+    let wildcard = row
+        .wildcard
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(db)?;
     sqlx::query!(
-        "INSERT INTO model_groups (id, owner_org, name, aliases, admission) \
-         VALUES ($1, NULL, $2, $3, $4)",
+        "INSERT INTO model_groups (id, owner_org, name, aliases, admission, kind, routing_policy, \
+         cache_policy, wildcard) VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8)",
         to_uuid(row.id.ulid()),
         row.name,
         &row.aliases,
-        admission
+        admission,
+        row.kind.name(),
+        routing,
+        cache,
+        wildcard
     )
     .execute(conn)
     .await
@@ -87,20 +99,30 @@ async fn insert_deployment(
     let rpm = row.rpm.map(i64::try_from).transpose().map_err(db)?;
     let tpm = row.tpm.map(i64::try_from).transpose().map_err(db)?;
     let ptu_count = row.ptu_count.map(i32::try_from).transpose().map_err(db)?;
+    let weight = i32::try_from(row.weight).map_err(db)?;
+    let endpoint = serde_json::to_value(&row.endpoint).map_err(db)?;
+    let params = serde_json::to_value(&row.params).map_err(db)?;
     sqlx::query!(
         "INSERT INTO deployments (id, model_group_id, owner_org, provider, endpoint, \
-         credential_id, admin_state, rpm, tpm, ptu_count, cost_per_ptu_per_hour) \
-         VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8, $9, $10)",
+         credential_id, admin_state, rpm, tpm, ptu_count, cost_per_ptu_per_hour, upstream_model, \
+         protocol, weight, region, tags, params) \
+         VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
         to_uuid(row.id.ulid()),
         to_uuid(row.model_group_id.ulid()),
         row.provider,
-        row.endpoint,
+        endpoint,
         row.credential_id.map(|c| to_uuid(c.ulid())),
         admin_state,
         rpm,
         tpm,
         ptu_count,
-        row.cost_per_ptu_per_hour
+        row.cost_per_ptu_per_hour,
+        row.upstream_model,
+        row.protocol,
+        weight,
+        row.region,
+        &row.tags,
+        params
     )
     .execute(conn)
     .await

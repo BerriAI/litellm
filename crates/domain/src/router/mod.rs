@@ -9,6 +9,7 @@ pub mod cooldown;
 pub mod error_class;
 pub mod fallback;
 pub mod health;
+pub mod policy;
 pub mod retry;
 pub mod select;
 pub mod strategy;

@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\" FROM spend_events\n               WHERE kind = 'usage' AND NOT cache_hit AND NOT mock AND routing_decision IS NULL\n                 AND requested_group_id IS NULL AND served_group_id IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1d1f7e1b32fd660758139ea5ec6802be5c4e8062a603ebc2fff9c8e13a364cfd"
+}

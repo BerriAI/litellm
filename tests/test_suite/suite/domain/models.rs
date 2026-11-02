@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use litellm_domain::admission::models::{
-    Discover, ModelCandidate, PatternError, ResolvedModel, UnknownModelPolicy, WildcardCandidate,
-    WildcardPolicy, conflicting_patterns, resolve_model_group, validate_pattern,
+    Discover, ModelCandidate, ModelGroupKind, PatternError, ResolvedModel, UnknownModelPolicy,
+    WildcardCandidate, WildcardPolicy, conflicting_patterns, names_wildcard_group,
+    resolve_model_group, validate_group_name, validate_pattern,
 };
 use litellm_domain::ids::{ModelGroupId, OrgId};
 use ulid::Ulid;
@@ -244,4 +245,56 @@ fn wildcard_policy_json_defaults_and_names() {
         p
     );
     assert!(serde_json::from_str::<WildcardPolicy>(r#"{"allowed":[]}"#).is_err());
+}
+
+#[test]
+fn wildcard_policy_entries_reject_interior_star() {
+    let policy = |allow: &[&str], deny: &[&str]| WildcardPolicy {
+        allow: allow.iter().map(|s| (*s).to_owned()).collect(),
+        deny: deny.iter().map(|s| (*s).to_owned()).collect(),
+        ..WildcardPolicy::default()
+    };
+    assert_eq!(
+        policy(&["gpt-4o", "gpt-4o-*", "*"], &["o1"]).validate(),
+        Ok(())
+    );
+    assert_eq!(
+        policy(&["gpt-*-mini"], &[]).validate(),
+        Err(PatternError::InteriorStar)
+    );
+    assert_eq!(
+        policy(&[], &["*-preview*"]).validate(),
+        Err(PatternError::InteriorStar)
+    );
+    assert_eq!(
+        policy(&["gpt-4o", ""], &[]).validate(),
+        Err(PatternError::EmptyEntry)
+    );
+}
+
+#[test]
+fn group_name_matches_its_kind() {
+    assert_eq!(
+        validate_group_name(ModelGroupKind::Wildcard, "openai/*"),
+        Ok(())
+    );
+    assert_eq!(
+        validate_group_name(ModelGroupKind::Wildcard, "openai/gpt-*-mini"),
+        Err(PatternError::InteriorStar)
+    );
+    assert_eq!(
+        validate_group_name(ModelGroupKind::Wildcard, "gpt-4o"),
+        Err(PatternError::MissingTrailingStar)
+    );
+    assert_eq!(validate_group_name(ModelGroupKind::Exact, "gpt-4o"), Ok(()));
+    assert_eq!(
+        validate_group_name(ModelGroupKind::Exact, "gpt-4o*"),
+        Err(PatternError::StarInExactName)
+    );
+    assert!(names_wildcard_group("openai/*"));
+    assert!(!names_wildcard_group("gpt-4o"));
+    for kind in [ModelGroupKind::Exact, ModelGroupKind::Wildcard] {
+        assert_eq!(kind.name().parse::<ModelGroupKind>(), Ok(kind));
+    }
+    assert_eq!(ModelGroupKind::Wildcard.name(), "wildcard");
 }

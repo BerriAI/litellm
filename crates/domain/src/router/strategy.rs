@@ -7,12 +7,16 @@
 
 use std::cmp::Reverse;
 
+use serde::{Deserialize, Serialize};
+
 use crate::ids::DeploymentId;
 
 use super::select::CandidateFacts;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Strategy {
+    #[default]
     WeightedRandom,
     LeastBusy,
     LowestLatency,
@@ -20,6 +24,15 @@ pub enum Strategy {
     UsageBasedV2,
     LowestCost,
 }
+
+persisted_names!(Strategy, name, {
+    WeightedRandom => "weighted_random",
+    LeastBusy => "least_busy",
+    LowestLatency => "lowest_latency",
+    UsageBased => "usage_based",
+    UsageBasedV2 => "usage_based_v2",
+    LowestCost => "lowest_cost",
+});
 
 impl Strategy {
     /// Whether the strategy may pick `c` at all; only the usage-based strategies exclude.

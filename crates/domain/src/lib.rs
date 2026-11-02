@@ -29,6 +29,7 @@ macro_rules! persisted_names {
 pub mod admission;
 pub mod authz;
 pub mod billing;
+pub mod cache;
 pub mod controls;
 pub mod cost;
 pub mod credential;

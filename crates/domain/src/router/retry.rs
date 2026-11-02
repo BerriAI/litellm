@@ -10,11 +10,31 @@ use super::error_class::UpstreamErrorClass;
 
 /// A class missing from `per_class` is not retried.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct RetryPolicy {
     pub per_class: BTreeMap<UpstreamErrorClass, u32>,
     pub base_ms: u64,
     pub max_ms: u64,
+}
+
+/// `litellm/constants.py`: `DEFAULT_MAX_RETRIES` (2) for the transient classes, backoff from
+/// `INITIAL_RETRY_DELAY` (0.5 s) capped at `MAX_RETRY_DELAY` (8 s). Errors caused by the request
+/// or the account are not retried.
+impl Default for RetryPolicy {
+    fn default() -> RetryPolicy {
+        const TRANSIENT: [UpstreamErrorClass; 5] = [
+            UpstreamErrorClass::RateLimited,
+            UpstreamErrorClass::Timeout,
+            UpstreamErrorClass::Server,
+            UpstreamErrorClass::Overloaded,
+            UpstreamErrorClass::Connection,
+        ];
+        RetryPolicy {
+            per_class: TRANSIENT.into_iter().map(|class| (class, 2)).collect(),
+            base_ms: 500,
+            max_ms: 8_000,
+        }
+    }
 }
 
 const NO_JITTER_PERMILLE: u16 = 1000;

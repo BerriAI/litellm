@@ -589,7 +589,7 @@ fn validate_ids(c: &RequestControls) -> Result<(), ControlError> {
 }
 
 /// RFC 9110 `token`.
-fn is_token(name: &str) -> bool {
+pub(crate) fn is_token(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()

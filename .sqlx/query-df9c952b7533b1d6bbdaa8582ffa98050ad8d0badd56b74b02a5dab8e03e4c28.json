@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO model_groups (id, name, kind) VALUES ($1, 'x', 'pattern')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "df9c952b7533b1d6bbdaa8582ffa98050ad8d0badd56b74b02a5dab8e03e4c28"
+}

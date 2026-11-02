@@ -7,13 +7,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
 use litellm_domain::admission::end_user::EndUserSource;
+use litellm_domain::admission::models::{
+    ModelGroupKind, WildcardPolicy, names_wildcard_group, validate_group_name,
+};
 use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::admission::tags::validate_tag_name;
+use litellm_domain::cache::CachePolicy;
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{
     CredentialId, DeploymentId, GrantId, ModelGroupId, OrgId, ProjectId, TagId, TeamId, UserId,
 };
 use litellm_domain::limits::LimitPolicy;
+use litellm_domain::router::policy::{
+    DeploymentParams, Endpoint, RoutingPolicy, validate_deployment_tags, validate_upstream_model,
+};
 use litellm_ports::catalog::DocKind;
 use litellm_ports::config::{
     ConfigScope, ConfigSnapshotData, CredentialRow, DeploymentRow, GlobalConfig, GrantRow, Grantee,
@@ -22,6 +29,7 @@ use litellm_ports::config::{
 };
 use litellm_ports::secrets::{KekId, KekState, SealedRecord};
 use litellm_util::secret::SecretValue;
+use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -318,6 +326,26 @@ fn tag_names(
         .collect()
 }
 
+/// A team alias must name an exact model group (E-T7-1 ⑥), so a team with an alias to a
+/// wildcard group fails to decode like any other invalid team.
+fn team_aliases(
+    id: Uuid,
+    value: serde_json::Value,
+) -> Result<BTreeMap<String, String>, SnapshotError> {
+    let aliases: BTreeMap<String, String> = json("teams", id, "model_aliases", value)?;
+    match aliases
+        .iter()
+        .find(|(_, target)| names_wildcard_group(target))
+    {
+        Some((alias, target)) => Err(decode(
+            "teams",
+            from_uuid(id),
+            format!("model_aliases `{alias}` targets wildcard group `{target}`"),
+        )),
+        None => Ok(aliases),
+    }
+}
+
 fn end_user_sources(id: Uuid, names: &[String]) -> Result<Vec<EndUserSource>, SnapshotError> {
     names
         .iter()
@@ -351,7 +379,7 @@ async fn fetch_teams(
             limit_policy: policy("teams", r.id, "limit_policy", r.limit_policy)?,
             version: version("teams", r.id, r.version)?,
             allowed_models: r.allowed_models,
-            model_aliases: json("teams", r.id, "model_aliases", r.model_aliases)?,
+            model_aliases: team_aliases(r.id, r.model_aliases)?,
             blocked: r.blocked,
             allowed_tags: tag_names("teams", r.id, "allowed_tags", r.allowed_tags)?,
             default_tags: tag_names("teams", r.id, "default_tags", r.default_tags)?,
@@ -468,8 +496,10 @@ async fn fetch_groups(
     want_global: bool,
     org_ids: &[Uuid],
 ) -> Result<Vec<ModelGroupRow>, SnapshotError> {
-    let rows = sqlx::query!(
-        "SELECT id, owner_org, name, version, aliases, admission FROM model_groups \
+    let rows = sqlx::query_as!(
+        GroupRecord,
+        "SELECT id, owner_org, name, version, aliases, admission, kind, routing_policy, \
+         cache_policy, wildcard FROM model_groups \
          WHERE deleted_at IS NULL AND ((owner_org IS NULL AND $1::boolean) OR owner_org = ANY($2)) \
          ORDER BY id",
         want_global,
@@ -478,18 +508,67 @@ async fn fetch_groups(
     .fetch_all(conn)
     .await
     .map_err(db)?;
-    rows.into_iter()
-        .map(|r| {
-            Ok(ModelGroupRow {
-                id: ModelGroupId::new(from_uuid(r.id)),
-                owner_org: r.owner_org.map(org_id),
-                name: r.name,
-                version: version("model_groups", r.id, r.version)?,
-                aliases: r.aliases,
-                admission: json::<GroupAdmission>("model_groups", r.id, "admission", r.admission)?,
-            })
-        })
-        .collect()
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| isolate_failed(group_row(r)))
+        .collect())
+}
+
+struct GroupRecord {
+    id: Uuid,
+    owner_org: Option<Uuid>,
+    name: String,
+    version: i64,
+    aliases: Vec<String>,
+    admission: serde_json::Value,
+    kind: String,
+    routing_policy: serde_json::Value,
+    cache_policy: serde_json::Value,
+    wildcard: Option<serde_json::Value>,
+}
+
+fn group_row(r: GroupRecord) -> Result<ModelGroupRow, SnapshotError> {
+    const TABLE: &str = "model_groups";
+    let invalid =
+        |field: &str, e: &dyn Display| decode(TABLE, from_uuid(r.id), format!("{field}: {e}"));
+    let kind = group_kind(TABLE, r.id, &r.kind)?;
+    validate_group_name(kind, &r.name).map_err(|e| invalid("name", &e))?;
+    let routing = json::<RoutingPolicy>(TABLE, r.id, "routing_policy", r.routing_policy)?;
+    routing
+        .validate()
+        .map_err(|e| invalid("routing_policy", &e))?;
+    let wildcard = r
+        .wildcard
+        .map(|w| json::<WildcardPolicy>(TABLE, r.id, "wildcard", w))
+        .transpose()?;
+    if let Some(policy) = &wildcard {
+        policy.validate().map_err(|e| invalid("wildcard", &e))?;
+    }
+    Ok(ModelGroupRow {
+        id: ModelGroupId::new(from_uuid(r.id)),
+        owner_org: r.owner_org.map(org_id),
+        version: version(TABLE, r.id, r.version)?,
+        admission: json::<GroupAdmission>(TABLE, r.id, "admission", r.admission)?,
+        cache: json::<CachePolicy>(TABLE, r.id, "cache_policy", r.cache_policy)?,
+        name: r.name,
+        aliases: r.aliases,
+        kind,
+        routing,
+        wildcard,
+    })
+}
+
+fn group_kind(table: &'static str, id: Uuid, kind: &str) -> Result<ModelGroupKind, SnapshotError> {
+    kind.parse::<ModelGroupKind>()
+        .map_err(|e| decode(table, from_uuid(id), format!("kind: {e}")))
+}
+
+/// Entry failure isolation: a group or deployment that does not decode is left out of the
+/// snapshot with an ERROR, and every other entry still loads.
+fn isolate_failed<T>(entry: Result<T, SnapshotError>) -> Option<T> {
+    entry
+        .inspect_err(|error| tracing::error!(%error, "config_entry_isolated"))
+        .ok()
 }
 
 /// Live deployments of live model groups: a deployment whose group alone is soft-deleted is not
@@ -499,9 +578,12 @@ async fn fetch_deployments(
     want_global: bool,
     org_ids: &[Uuid],
 ) -> Result<Vec<DeploymentRow>, SnapshotError> {
-    let rows = sqlx::query!(
+    let rows = sqlx::query_as!(
+        DeploymentRecord,
         "SELECT d.id, d.model_group_id, d.owner_org, d.provider, d.endpoint, d.credential_id, \
-         d.admin_state, d.version, d.rpm, d.tpm, d.ptu_count, d.cost_per_ptu_per_hour \
+         d.admin_state, d.version, d.rpm, d.tpm, d.ptu_count, d.cost_per_ptu_per_hour, \
+         d.upstream_model, d.protocol, d.weight, d.region, d.tags, d.params, \
+         mg.kind AS group_kind \
          FROM deployments d \
          JOIN model_groups mg ON mg.id = d.model_group_id AND mg.deleted_at IS NULL \
          WHERE d.deleted_at IS NULL \
@@ -513,35 +595,72 @@ async fn fetch_deployments(
     .fetch_all(conn)
     .await
     .map_err(db)?;
-    rows.into_iter()
-        .map(|r| {
-            let enabled = match r.admin_state.as_str() {
-                "enabled" => true,
-                "disabled" => false,
-                other => {
-                    return Err(decode(
-                        "deployments",
-                        from_uuid(r.id),
-                        format!("admin_state `{other}`"),
-                    ));
-                }
-            };
-            Ok(DeploymentRow {
-                id: DeploymentId::new(from_uuid(r.id)),
-                model_group_id: ModelGroupId::new(from_uuid(r.model_group_id)),
-                owner_org: r.owner_org.map(org_id),
-                provider: r.provider,
-                endpoint: r.endpoint,
-                credential_id: r.credential_id.map(|c| CredentialId::new(from_uuid(c))),
-                enabled,
-                version: version("deployments", r.id, r.version)?,
-                rpm: unsigned_opt("deployments", r.id, "rpm", r.rpm)?,
-                tpm: unsigned_opt("deployments", r.id, "tpm", r.tpm)?,
-                ptu_count: unsigned_opt("deployments", r.id, "ptu_count", r.ptu_count)?,
-                cost_per_ptu_per_hour: r.cost_per_ptu_per_hour,
-            })
-        })
-        .collect()
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| isolate_failed(deployment_row(r)))
+        .collect())
+}
+
+struct DeploymentRecord {
+    id: Uuid,
+    model_group_id: Uuid,
+    owner_org: Option<Uuid>,
+    provider: String,
+    endpoint: serde_json::Value,
+    credential_id: Option<Uuid>,
+    admin_state: String,
+    version: i64,
+    rpm: Option<i64>,
+    tpm: Option<i64>,
+    ptu_count: Option<i32>,
+    cost_per_ptu_per_hour: Option<Decimal>,
+    upstream_model: String,
+    protocol: Option<String>,
+    weight: i32,
+    region: Option<String>,
+    tags: Vec<String>,
+    params: serde_json::Value,
+    group_kind: String,
+}
+
+fn deployment_row(r: DeploymentRecord) -> Result<DeploymentRow, SnapshotError> {
+    const TABLE: &str = "deployments";
+    let invalid =
+        |field: &str, e: &dyn Display| decode(TABLE, from_uuid(r.id), format!("{field}: {e}"));
+    let enabled = match r.admin_state.as_str() {
+        "enabled" => true,
+        "disabled" => false,
+        other => return Err(invalid("admin_state", &other)),
+    };
+    let endpoint = json::<Endpoint>(TABLE, r.id, "endpoint", r.endpoint)?;
+    endpoint
+        .validate(r.owner_org.is_none())
+        .map_err(|e| invalid("endpoint", &e))?;
+    let params = json::<DeploymentParams>(TABLE, r.id, "params", r.params)?;
+    params.validate().map_err(|e| invalid("params", &e))?;
+    let kind = group_kind(TABLE, r.id, &r.group_kind)?;
+    validate_upstream_model(kind, &r.upstream_model).map_err(|e| invalid("upstream_model", &e))?;
+    validate_deployment_tags(&r.tags).map_err(|e| invalid("tags", &e))?;
+    Ok(DeploymentRow {
+        id: DeploymentId::new(from_uuid(r.id)),
+        model_group_id: ModelGroupId::new(from_uuid(r.model_group_id)),
+        owner_org: r.owner_org.map(org_id),
+        provider: r.provider,
+        endpoint,
+        upstream_model: r.upstream_model,
+        protocol: r.protocol,
+        weight: unsigned(TABLE, r.id, "weight", r.weight)?,
+        region: r.region,
+        tags: r.tags,
+        params,
+        credential_id: r.credential_id.map(|c| CredentialId::new(from_uuid(c))),
+        enabled,
+        version: version(TABLE, r.id, r.version)?,
+        rpm: unsigned_opt(TABLE, r.id, "rpm", r.rpm)?,
+        tpm: unsigned_opt(TABLE, r.id, "tpm", r.tpm)?,
+        ptu_count: unsigned_opt(TABLE, r.id, "ptu_count", r.ptu_count)?,
+        cost_per_ptu_per_hour: r.cost_per_ptu_per_hour,
+    })
 }
 
 async fn fetch_credentials(

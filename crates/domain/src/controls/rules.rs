@@ -19,7 +19,10 @@ persisted_names!(Capability, name, {
 });
 
 /// A switch in the target model group's `RoutingPolicy` that a `GroupOpt` control needs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum GroupFlag {
     RequestFallbacks,
     ClientKeepalive,

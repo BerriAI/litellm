@@ -2,6 +2,11 @@
 //! `query!`: this is test data setup, not a second implementation of the tenancy use cases,
 //! which later tests use instead.
 
+use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
+use litellm_domain::admission::priority::GroupAdmission;
+use litellm_domain::cache::CachePolicy;
+use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId};
+use litellm_domain::router::policy::{DeploymentParams, Endpoint, RoutingPolicy};
 use litellm_infra_postgres::ids::to_uuid;
 use sqlx::PgPool;
 use ulid::Ulid;
@@ -154,5 +159,78 @@ impl TenantFixture {
         .await?;
         tx.commit().await?;
         Ok(users)
+    }
+}
+
+/// The stored policies of a model group fixture; `wildcard` must be `Some` exactly for a
+/// wildcard group (the table's CHECK).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupPolicy {
+    pub admission: GroupAdmission,
+    pub routing: RoutingPolicy,
+    pub cache: CachePolicy,
+    pub wildcard: Option<WildcardPolicy>,
+}
+
+/// Inserts model groups and deployments for tests with their P3 routing columns (plan D27:
+/// fixture rows are written with `query!`, the admin API arrives in P10).
+#[derive(Debug)]
+pub struct ModelFixture;
+
+impl ModelFixture {
+    /// A live model group of `org` (`None` = gateway-wide).
+    pub async fn group(
+        pool: &PgPool,
+        org: Option<OrgId>,
+        name: &str,
+        kind: ModelGroupKind,
+        policy: &GroupPolicy,
+    ) -> Result<ModelGroupId, SupportError> {
+        let id = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO model_groups (id, owner_org, name, kind, admission, routing_policy, \
+             cache_policy, wildcard) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            to_uuid(id),
+            org.map(|o| to_uuid(o.ulid())),
+            name,
+            kind.name(),
+            serde_json::to_value(&policy.admission)?,
+            serde_json::to_value(&policy.routing)?,
+            serde_json::to_value(policy.cache)?,
+            policy
+                .wildcard
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()?
+        )
+        .execute(pool)
+        .await?;
+        Ok(ModelGroupId::new(id))
+    }
+
+    /// An enabled deployment of `group`, owned by the group's owner.
+    pub async fn deployment(
+        pool: &PgPool,
+        group: ModelGroupId,
+        provider: &str,
+        endpoint: &Endpoint,
+        upstream_model: &str,
+        params: &DeploymentParams,
+    ) -> Result<DeploymentId, SupportError> {
+        let id = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO deployments (id, model_group_id, owner_org, provider, endpoint, \
+             upstream_model, params) \
+             SELECT $1, mg.id, mg.owner_org, $3, $4, $5, $6 FROM model_groups mg WHERE mg.id = $2",
+            to_uuid(id),
+            to_uuid(group.ulid()),
+            provider,
+            serde_json::to_value(endpoint)?,
+            upstream_model,
+            serde_json::to_value(params)?
+        )
+        .execute(pool)
+        .await?;
+        Ok(DeploymentId::new(id))
     }
 }

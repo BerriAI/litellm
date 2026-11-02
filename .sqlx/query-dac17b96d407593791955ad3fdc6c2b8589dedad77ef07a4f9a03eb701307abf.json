@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO spend_events (event_at, event_id, operation_id, request_id, attempt_index, part_index, slot, role, origin, org_id, team_id, resource_kind, resource_id, charge_policy, status, catalog_version_id, overrides_revision, cost, price_missing, detail, cost_breakdown, kind, adjusts_event_id) VALUES (now(), $1, $2, $3, 0, 0, 0, 'primary', 'request', $4, $5, 'model_group', $6, 'charge', 'settled', $7, 0, 0, false, '{}', '{}', $8, $9)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dac17b96d407593791955ad3fdc6c2b8589dedad77ef07a4f9a03eb701307abf"
+}

@@ -67,7 +67,7 @@ arc-swap = "1"
 im = "15.1"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots", "http2"] }
 http = "1.4"
-ipnet = "2.11"
+ipnet = { version = "2.11", features = ["serde"] }
 moka = { version = "0.12", features = ["sync"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "registry", "env-filter"] }
 aws-config = { version = "1.9.0", features = ["behavior-version-latest"] }

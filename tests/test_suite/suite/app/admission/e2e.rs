@@ -243,8 +243,8 @@ impl Stack {
         for (tpm, ptu) in &s.deployments {
             let id = Ulid::new();
             sqlx::query!(
-                "INSERT INTO deployments (id, model_group_id, provider, endpoint, tpm, ptu_count)
-                 VALUES ($1, $2, 'openai', '{\"base_url\":\"https://api.openai.com\"}'::jsonb,
+                "INSERT INTO deployments (id, model_group_id, provider, endpoint, upstream_model, tpm, ptu_count)
+                 VALUES ($1, $2, 'openai', '{\"kind\":\"url\",\"base_url\":\"https://api.openai.com\"}'::jsonb, 'gpt-4o',
                          $3, $4)",
                 to_uuid(id),
                 to_uuid(group.ulid()),

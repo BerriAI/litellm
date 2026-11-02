@@ -10,6 +10,7 @@ use litellm_domain::ids::{
     CatalogVersionId, CredentialId, DeploymentId, EndUserRef, GrantId, ModelGroupId, OrgId,
     ProjectId, TagId, TeamId,
 };
+use litellm_domain::router::policy::Endpoint;
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
@@ -26,6 +27,7 @@ use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
 use sqlx::PgPool;
 use ulid::Ulid;
+use url::Url;
 
 use super::bounded;
 
@@ -135,8 +137,8 @@ async fn insert_deployment(
 ) -> DeploymentId {
     let id = Ulid::new();
     sqlx::query!(
-        "INSERT INTO deployments (id, model_group_id, owner_org, provider, endpoint, credential_id) \
-         VALUES ($1, $2, $3, 'openai', '{\"base_url\":\"https://api.openai.com\"}'::jsonb, $4)",
+        "INSERT INTO deployments (id, model_group_id, owner_org, provider, endpoint, upstream_model, credential_id) \
+         VALUES ($1, $2, $3, 'openai', '{\"kind\":\"url\",\"base_url\":\"https://api.openai.com\"}'::jsonb, 'gpt-4o', $4)",
         to_uuid(id),
         to_uuid(group.ulid()),
         owner.map(|o| to_uuid(o.ulid())),
@@ -194,7 +196,13 @@ async fn full_load_is_consistent_with_revision_vector() {
         assert_eq!(d.provider, "openai");
         assert_eq!(d.credential_id, Some(cred));
         assert!(d.enabled);
-        assert_eq!(d.endpoint["base_url"], "https://api.openai.com");
+        assert_eq!(
+            d.endpoint,
+            Endpoint::Url {
+                base_url: Url::parse("https://api.openai.com").unwrap()
+            }
+        );
+        assert_eq!(d.upstream_model, "gpt-4o");
         assert_eq!(
             (d.rpm, d.tpm, d.ptu_count, d.cost_per_ptu_per_hour),
             (None, None, None, None)

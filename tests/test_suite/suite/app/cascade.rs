@@ -195,8 +195,8 @@ async fn insert_deployment(
 ) -> DeploymentId {
     let id = Ulid::new();
     sqlx::query!(
-        "INSERT INTO deployments (id, model_group_id, owner_org, provider, endpoint, credential_id)
-         VALUES ($1, $2, $3, 'openai', '{\"base_url\":\"https://api.openai.com\"}'::jsonb, $4)",
+        "INSERT INTO deployments (id, model_group_id, owner_org, provider, endpoint, upstream_model, credential_id)
+         VALUES ($1, $2, $3, 'openai', '{\"kind\":\"url\",\"base_url\":\"https://api.openai.com\"}'::jsonb, 'gpt-4o', $4)",
         to_uuid(id),
         to_uuid(group.ulid()),
         owner.map(|o| to_uuid(o.ulid())),

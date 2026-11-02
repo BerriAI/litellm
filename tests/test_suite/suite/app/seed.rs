@@ -9,6 +9,7 @@ use litellm_app::config::seed::{
 use litellm_app::secrets::{CredentialService, PlaintextCache};
 use litellm_domain::credential::{CredentialError, CredentialKind, parse_payload};
 use litellm_domain::ids::InstanceId;
+use litellm_domain::router::policy::{Endpoint, PolicyError};
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::kek::PgKekStore;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
@@ -23,6 +24,7 @@ use rand::RngCore;
 use rand::rngs::OsRng;
 use sqlx::PgPool;
 use ulid::Ulid;
+use url::Url;
 
 use crate::support::{LogBuf, bounded};
 
@@ -63,13 +65,15 @@ name = "gpt-4o"
 [[deployments]]
 model_group = "gpt-4o"
 provider = "openai"
-endpoint = {{ base_url = "https://api.openai.com/v1" }}
+endpoint = {{ kind = "url", base_url = "https://api.openai.com/v1" }}
+upstream_model = "gpt-4o"
 credential = "openai-main"
 
 [[deployments]]
 model_group = "gpt-4o"
 provider = "azure"
-endpoint = {{ base_url = "https://example.openai.azure.com", deployment = "gpt4o" }}
+endpoint = {{ kind = "url", base_url = "https://example.openai.azure.com" }}
+upstream_model = "gpt4o"
 enabled = false
 "#
     )
@@ -165,7 +169,7 @@ fn validation_errors() {
         "[[credentials]]\nname = \"c\"\nkind = \"api_key\"\npayload = { api_key = \"sk-x\" }\n";
 
     let unknown_group = format!(
-        "{group}[[deployments]]\nmodel_group = \"nope\"\nprovider = \"openai\"\nendpoint = {{}}\n"
+        "{group}[[deployments]]\nmodel_group = \"nope\"\nprovider = \"openai\"\nendpoint = {{ kind = \"url\", base_url = \"https://a.example\" }}\nupstream_model = \"m\"\n"
     );
     assert_eq!(
         rejected(&unknown_group),
@@ -176,7 +180,7 @@ fn validation_errors() {
     );
 
     let unknown_credential = format!(
-        "{group}[[deployments]]\nmodel_group = \"g\"\nprovider = \"openai\"\nendpoint = {{}}\ncredential = \"ghost\"\n"
+        "{group}[[deployments]]\nmodel_group = \"g\"\nprovider = \"openai\"\nendpoint = {{ kind = \"url\", base_url = \"https://a.example\" }}\nupstream_model = \"m\"\ncredential = \"ghost\"\n"
     );
     assert_eq!(
         rejected(&unknown_credential),
@@ -198,6 +202,27 @@ fn validation_errors() {
         SeedError::DuplicateName {
             kind: "model_group",
             name: "g".to_owned()
+        }
+    );
+
+    let capture_in_exact = format!(
+        "{group}[[deployments]]\nmodel_group = \"g\"\nprovider = \"openai\"\nendpoint = {{ kind = \"url\", base_url = \"https://a.example\" }}\nupstream_model = \"{{capture}}\"\n"
+    );
+    assert_eq!(
+        rejected(&capture_in_exact),
+        SeedError::InvalidDeployment {
+            model_group: "g".to_owned(),
+            error: PolicyError::UpstreamModel
+        }
+    );
+    let k8s_without_cidrs = format!(
+        "{group}[[deployments]]\nmodel_group = \"g\"\nprovider = \"openai\"\nupstream_model = \"m\"\nendpoint = {{ kind = \"k8s_service\", scheme = \"http\", service_host = \"vllm.ns.svc\", port = 8000, allowed_cidrs = [] }}\n"
+    );
+    assert_eq!(
+        rejected(&k8s_without_cidrs),
+        SeedError::InvalidDeployment {
+            model_group: "g".to_owned(),
+            error: PolicyError::K8sNoCidrs
         }
     );
 
@@ -403,12 +428,18 @@ async fn seeded_credentials_open_with_active_kek() {
                 "openai" => {
                     assert_eq!(deployment.credential_id, Some(openai_credential));
                     assert!(deployment.enabled);
-                    assert_eq!(deployment.endpoint["base_url"], "https://api.openai.com/v1");
+                    assert_eq!(
+                        deployment.endpoint,
+                        Endpoint::Url {
+                            base_url: Url::parse("https://api.openai.com/v1").unwrap()
+                        }
+                    );
+                    assert_eq!(deployment.upstream_model, "gpt-4o");
                 }
                 "azure" => {
                     assert_eq!(deployment.credential_id, None);
                     assert!(!deployment.enabled);
-                    assert_eq!(deployment.endpoint["deployment"], "gpt4o");
+                    assert_eq!(deployment.upstream_model, "gpt4o");
                 }
                 other => panic!("unexpected provider {other}"),
             }

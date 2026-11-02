@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE deployments SET protocol = 'chat', weight = 0, region = 'eu-west-1', tags = ARRAY['gpu','batch'] WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "162f7894b75df85a3a53ad4743f5462af49d41fb0601471fd48bf423984e9147"
+}

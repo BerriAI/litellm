@@ -1,6 +1,7 @@
 mod affinity;
 mod commit;
 mod continuity;
+pub(crate) mod policy;
 mod retry;
 mod select;
 mod strategy;

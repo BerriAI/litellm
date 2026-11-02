@@ -66,12 +66,28 @@ pub struct ResolvedModel {
     pub captured: Option<String>,
 }
 
+/// `model_groups.kind` (§8.4.2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelGroupKind {
+    Exact,
+    Wildcard,
+}
+
+persisted_names!(ModelGroupKind, name, {
+    Exact => "exact",
+    Wildcard => "wildcard",
+});
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PatternError {
     #[error("a wildcard pattern must end with `*`")]
     MissingTrailingStar,
     #[error("`*` is only allowed once, at the end of the pattern")]
     InteriorStar,
+    #[error("an exact model group name must not contain `*`")]
+    StarInExactName,
+    #[error("an allow or deny entry must not be empty")]
+    EmptyEntry,
 }
 
 pub fn validate_pattern(p: &str) -> Result<(), PatternError> {
@@ -80,6 +96,22 @@ pub fn validate_pattern(p: &str) -> Result<(), PatternError> {
         _ if p.contains('*') => Err(PatternError::InteriorStar),
         _ => Err(PatternError::MissingTrailingStar),
     }
+}
+
+/// A wildcard group's name is its pattern; an exact name never contains `*`, so `*` in a name
+/// tells the two kinds apart.
+pub fn validate_group_name(kind: ModelGroupKind, name: &str) -> Result<(), PatternError> {
+    match kind {
+        ModelGroupKind::Wildcard => validate_pattern(name),
+        ModelGroupKind::Exact if names_wildcard_group(name) => Err(PatternError::StarInExactName),
+        ModelGroupKind::Exact => Ok(()),
+    }
+}
+
+/// Whether `name` can only be a wildcard group's name. A team alias must target an exact group
+/// (§8.4.2.2 ①, E-T7-1 ⑥), so a target for which this holds is rejected.
+pub fn names_wildcard_group(name: &str) -> bool {
+    name.contains('*')
 }
 
 /// Two patterns of one tier with the same literal prefix would tie on every name they match,
@@ -183,6 +215,20 @@ fn capture<'a>(pattern: &str, requested: &'a str) -> Option<&'a str> {
 }
 
 impl WildcardPolicy {
+    /// Every entry is a model name or a pattern with a single trailing `*` (E-T7-1 ⑥): an entry
+    /// such as `gpt-*-mini` is rejected rather than matched as a literal name.
+    pub fn validate(&self) -> Result<(), PatternError> {
+        self.allow.iter().chain(&self.deny).try_for_each(|entry| {
+            if entry.is_empty() {
+                Err(PatternError::EmptyEntry)
+            } else if entry.contains('*') {
+                validate_pattern(entry)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
     fn admits(&self, model: &str) -> bool {
         let listed = |list: &[String]| list.iter().any(|p| entry_matches(p, model));
         (self.allow.is_empty() || listed(&self.allow)) && !listed(&self.deny)
