@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::future::Future;
 
 use jiff::Timestamp;
+use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::authz::{KeyScope, Role};
 use litellm_domain::ids::{
     ApiKeyId, MembershipId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
@@ -31,6 +32,14 @@ pub struct KeyRecord {
     pub scopes: BTreeSet<KeyScope>,
     /// Model group names; empty = inherit (D20).
     pub allowed_models: Vec<String>,
+    /// Tag names a request through this key may carry (design §6.1 tag trust).
+    pub allowed_tags: Vec<String>,
+    /// Tags attached to every request through this key.
+    pub default_tags: Vec<String>,
+    /// Where the end-user identity is read from; empty = the team's sources (§6.1).
+    pub end_user_sources: Vec<EndUserSource>,
+    /// The key's priority class (D14; the team's class wins).
+    pub priority_class: Option<String>,
     pub limit_policy: Option<LimitPolicy>,
     pub version: u64,
     pub expires_at: Option<Timestamp>,

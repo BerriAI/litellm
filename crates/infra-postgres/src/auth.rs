@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
+use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::authz::{KeyScope, Role};
 use litellm_domain::ids::{
     ApiKeyId, MembershipId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
@@ -82,6 +83,15 @@ fn policy(v: Option<serde_json::Value>) -> Result<Option<LimitPolicy>, AuthRepoE
         .map_err(persistence)
 }
 
+/// A key's `end_user_sources`; NULL (not configured) is empty: the team's sources apply.
+fn end_user_sources(names: Option<&[String]>) -> Result<Vec<EndUserSource>, AuthRepoError> {
+    names
+        .unwrap_or_default()
+        .iter()
+        .map(|n| n.parse::<EndUserSource>().map_err(persistence))
+        .collect()
+}
+
 fn role(name: &str) -> Result<Role, AuthRepoError> {
     Role::from_str(name).map_err(persistence)
 }
@@ -124,7 +134,8 @@ async fn lookup(
 ) -> Result<Option<PrincipalRecord>, AuthRepoError> {
     let Some(r) = sqlx::query!(
         r#"SELECT k.id, k.org_id, k.team_id, k.project_id, k.key_hash AS "key_hash!", k.state,
-                  k.block_reasons, k.scopes, k.allowed_models, k.limit_policy, k.version,
+                  k.block_reasons, k.scopes, k.allowed_models, k.allowed_tags, k.default_tags,
+                  k.end_user_sources, k.priority_class, k.limit_policy, k.version,
                   k.bound_role, k.owner_user_id, k.owner_service_account_id,
                   (extract(epoch from k.expires_at) * 1000000)::bigint AS "expires_us",
                   (extract(epoch from k.grace_until) * 1000000)::bigint AS "grace_us",
@@ -188,6 +199,10 @@ async fn lookup(
             state: key_state(&r.state, &r.block_reasons).map_err(persistence)?,
             scopes,
             allowed_models: r.allowed_models,
+            allowed_tags: r.allowed_tags,
+            default_tags: r.default_tags,
+            end_user_sources: end_user_sources(r.end_user_sources.as_deref())?,
+            priority_class: r.priority_class,
             limit_policy: policy(r.limit_policy)?,
             version: unsigned("api_keys.version", r.version)?,
             expires_at: ts(r.expires_us)?,

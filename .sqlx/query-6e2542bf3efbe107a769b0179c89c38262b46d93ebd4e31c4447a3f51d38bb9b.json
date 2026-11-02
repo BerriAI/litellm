@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT k.id, k.org_id, k.team_id, k.project_id, k.key_hash AS \"key_hash!\", k.state,\n                  k.block_reasons, k.scopes, k.allowed_models, k.limit_policy, k.version,\n                  k.bound_role, k.owner_user_id, k.owner_service_account_id,\n                  (extract(epoch from k.expires_at) * 1000000)::bigint AS \"expires_us\",\n                  (extract(epoch from k.grace_until) * 1000000)::bigint AS \"grace_us\",\n                  (o.deleted_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL)\n                      AS \"scope_live!\",\n                  t.blocked AS \"team_blocked!\",\n                  u.status AS \"user_status?\", u.platform_role AS \"user_role?\",\n                  sa.status AS \"sa_status?\"\n             FROM api_keys k\n             JOIN organizations o ON o.id = k.org_id\n             JOIN teams t ON t.id = k.team_id\n             LEFT JOIN projects p ON p.id = k.project_id\n             LEFT JOIN users u ON u.id = k.owner_user_id AND u.deleted_at IS NULL\n             LEFT JOIN service_accounts sa\n                    ON sa.id = k.owner_service_account_id AND sa.deleted_at IS NULL\n            WHERE k.key_hash = $1 AND k.deleted_at IS NULL",
+  "query": "SELECT k.id, k.org_id, k.team_id, k.project_id, k.key_hash AS \"key_hash!\", k.state,\n                  k.block_reasons, k.scopes, k.allowed_models, k.allowed_tags, k.default_tags,\n                  k.end_user_sources, k.priority_class, k.limit_policy, k.version,\n                  k.bound_role, k.owner_user_id, k.owner_service_account_id,\n                  (extract(epoch from k.expires_at) * 1000000)::bigint AS \"expires_us\",\n                  (extract(epoch from k.grace_until) * 1000000)::bigint AS \"grace_us\",\n                  (o.deleted_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL)\n                      AS \"scope_live!\",\n                  t.blocked AS \"team_blocked!\",\n                  u.status AS \"user_status?\", u.platform_role AS \"user_role?\",\n                  sa.status AS \"sa_status?\"\n             FROM api_keys k\n             JOIN organizations o ON o.id = k.org_id\n             JOIN teams t ON t.id = k.team_id\n             LEFT JOIN projects p ON p.id = k.project_id\n             LEFT JOIN users u ON u.id = k.owner_user_id AND u.deleted_at IS NULL\n             LEFT JOIN service_accounts sa\n                    ON sa.id = k.owner_service_account_id AND sa.deleted_at IS NULL\n            WHERE k.key_hash = $1 AND k.deleted_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -50,61 +50,81 @@
       },
       {
         "ordinal": 9,
+        "name": "allowed_tags",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 10,
+        "name": "default_tags",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 11,
+        "name": "end_user_sources",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 12,
+        "name": "priority_class",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 13,
         "name": "limit_policy",
         "type_info": "Jsonb"
       },
       {
-        "ordinal": 10,
+        "ordinal": 14,
         "name": "version",
         "type_info": "Int8"
       },
       {
-        "ordinal": 11,
+        "ordinal": 15,
         "name": "bound_role",
         "type_info": "Text"
       },
       {
-        "ordinal": 12,
+        "ordinal": 16,
         "name": "owner_user_id",
         "type_info": "Uuid"
       },
       {
-        "ordinal": 13,
+        "ordinal": 17,
         "name": "owner_service_account_id",
         "type_info": "Uuid"
       },
       {
-        "ordinal": 14,
+        "ordinal": 18,
         "name": "expires_us",
         "type_info": "Int8"
       },
       {
-        "ordinal": 15,
+        "ordinal": 19,
         "name": "grace_us",
         "type_info": "Int8"
       },
       {
-        "ordinal": 16,
+        "ordinal": 20,
         "name": "scope_live!",
         "type_info": "Bool"
       },
       {
-        "ordinal": 17,
+        "ordinal": 21,
         "name": "team_blocked!",
         "type_info": "Bool"
       },
       {
-        "ordinal": 18,
+        "ordinal": 22,
         "name": "user_status?",
         "type_info": "Text"
       },
       {
-        "ordinal": 19,
+        "ordinal": 23,
         "name": "user_role?",
         "type_info": "Text"
       },
       {
-        "ordinal": 20,
+        "ordinal": 24,
         "name": "sa_status?",
         "type_info": "Text"
       }
@@ -124,6 +144,10 @@
       false,
       false,
       false,
+      false,
+      false,
+      true,
+      true,
       true,
       false,
       true,
@@ -138,5 +162,5 @@
       false
     ]
   },
-  "hash": "9be915e536ef68206338e87a65d2c24741e1a774c0e49bc5188a436aba2f3e34"
+  "hash": "6e2542bf3efbe107a769b0179c89c38262b46d93ebd4e31c4447a3f51d38bb9b"
 }

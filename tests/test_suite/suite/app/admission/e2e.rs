@@ -113,6 +113,14 @@ pub(super) struct Setup {
     pub(super) fail_open: bool,
     pub(super) redis: RedisChoice,
     pub(super) backlog_org_threshold: u64,
+    pub(super) key_allowed_tags: Vec<String>,
+    pub(super) key_default_tags: Vec<String>,
+    /// The key's end-user sources (`None` = not configured).
+    pub(super) key_sources: Option<Vec<String>>,
+    pub(super) key_class: Option<String>,
+    pub(super) team_allowed_tags: Vec<String>,
+    /// Tags of the organization: `(name, policy)`.
+    pub(super) tags: Vec<(String, Option<LimitPolicy>)>,
 }
 
 impl Default for Setup {
@@ -133,6 +141,12 @@ impl Default for Setup {
             fail_open: false,
             redis: RedisChoice::Case,
             backlog_org_threshold: 100,
+            key_allowed_tags: Vec::new(),
+            key_default_tags: Vec::new(),
+            key_sources: None,
+            key_class: None,
+            team_allowed_tags: Vec::new(),
+            tags: Vec::new(),
         }
     }
 }
@@ -232,13 +246,15 @@ impl Stack {
             deployments.push(DeploymentId::new(id));
         }
         sqlx::query!(
-            "UPDATE teams SET limit_policy = $2, ptu_share = $3, version = version + 1
+            "UPDATE teams SET limit_policy = $2, ptu_share = $3, allowed_tags = $4,
+                              version = version + 1
               WHERE id = $1",
             to_uuid(fx.team.ulid()),
             s.team_policy
                 .as_ref()
                 .map(|p| serde_json::to_value(p).unwrap()),
-            s.ptu_share
+            s.ptu_share,
+            &s.team_allowed_tags
         )
         .execute(&fx.h.pool)
         .await
@@ -258,6 +274,18 @@ impl Stack {
         .execute(&fx.h.pool)
         .await
         .unwrap();
+        for (name, policy) in &s.tags {
+            sqlx::query!(
+                "INSERT INTO tags (id, org_id, name, limit_policy) VALUES ($1, $2, $3, $4)",
+                to_uuid(Ulid::new()),
+                to_uuid(fx.org.ulid()),
+                name,
+                policy.as_ref().map(|p| serde_json::to_value(p).unwrap())
+            )
+            .execute(&fx.h.pool)
+            .await
+            .unwrap();
+        }
         let key = fx
             .keys
             .create(
@@ -269,12 +297,18 @@ impl Stack {
             .await
             .unwrap();
         sqlx::query!(
-            "UPDATE api_keys SET limit_policy = $2, allowed_models = $3 WHERE id = $1",
+            "UPDATE api_keys SET limit_policy = $2, allowed_models = $3, allowed_tags = $4,
+                                default_tags = $5, end_user_sources = $6, priority_class = $7
+              WHERE id = $1",
             to_uuid(key.key.ulid()),
             s.key_policy
                 .as_ref()
                 .map(|p| serde_json::to_value(p).unwrap()),
-            &s.key_models
+            &s.key_models,
+            &s.key_allowed_tags,
+            &s.key_default_tags,
+            s.key_sources.as_deref(),
+            s.key_class.as_deref()
         )
         .execute(&fx.h.pool)
         .await
@@ -436,6 +470,7 @@ impl Stack {
             deployment: Some(self.deployment),
             provider: Some("openai".to_owned()),
             tags: Vec::new(),
+            requested_class: None,
             end_user: RequestIdentities {
                 header: None,
                 body_user: user.map(str::to_owned),
@@ -1191,7 +1226,7 @@ async fn rejected_principal_creates_no_end_user() {
             ),
             (
                 altered(&p, |p| p.facts.key.expired = true),
-                AdmissionFailure::Blocked(s.key_scope()),
+                AdmissionFailure::Expired(s.key_scope()),
             ),
             (
                 altered(&p, |p| {
@@ -1777,6 +1812,315 @@ async fn lost_lease_never_dispatches_reserved_attached_op() {
         let guard_op = t.operation(&guard_key).unwrap();
         assert_eq!(s.state(guard_op).await, "cancelled");
         s.service.abandon(t).await;
+        s.close().await;
+    })
+    .await;
+}
+
+/// `(tags)` of every billing operation, oldest first.
+async fn op_tags(s: &Stack) -> Vec<Vec<String>> {
+    sqlx::query_scalar!("SELECT tags FROM billing_operations ORDER BY created_at, id")
+        .fetch_all(&s.fx.h.pool)
+        .await
+        .unwrap()
+}
+
+/// §6.1 tag trust (review M1): a requested tag counts only inside the key's or team's
+/// `allowed_tags`, must be a registered tag of the organization, and `!tag` is exempt and never
+/// charged; a refused tag writes nothing to Redis or PostgreSQL.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn request_tags_must_be_allowed_and_registered() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_tag_trust",
+            Setup {
+                team_policy: Some(team_limits()),
+                key_allowed_tags: vec!["ok-tag".to_owned()],
+                team_allowed_tags: vec!["unregistered".to_owned()],
+                tags: vec![("ok-tag".to_owned(), None), ("team-b-tag".to_owned(), None)],
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let with_tags = |tags: &[&str]| {
+            let mut plan = s.plan(None);
+            plan.tags = tags.iter().map(|t| (*t).to_owned()).collect();
+            plan
+        };
+        for tag in ["team-b-tag", "unregistered"] {
+            let failure = s
+                .service
+                .admit(&p, AdmissionShape::CALL, with_tags(&[tag]))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                failure,
+                AdmissionFailure::TagNotAllowed {
+                    tag: tag.to_owned()
+                }
+            );
+            assert_eq!(failure.code(), "tag_not_allowed");
+            assert!(
+                matches!(
+                    failure.to_domain(),
+                    Some(DomainError::InvalidRequest { .. })
+                ),
+                "{failure:?}"
+            );
+        }
+        assert_eq!(s.counters(&s.team_scope()).await, (0, 0, 0));
+        assert_eq!(s.operations().await, 0);
+        let allowed = s
+            .service
+            .admit(&p, AdmissionShape::CALL, with_tags(&["ok-tag"]))
+            .await
+            .unwrap();
+        let exempt = s
+            .service
+            .admit(&p, AdmissionShape::CALL, with_tags(&["!team-b-tag"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            op_tags(&s).await,
+            vec![vec!["ok-tag".to_owned()], Vec::<String>::new()]
+        );
+        s.service.abandon(allowed).await;
+        s.service.abandon(exempt).await;
+        s.close().await;
+    })
+    .await;
+}
+
+/// Review M1: a key's default tag is attached whatever the request carries, so leaving the tag
+/// out cannot bypass the tag's hard budget.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn no_tag_cannot_bypass_the_default_tag_budget() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_default_tag",
+            Setup {
+                key_default_tags: vec!["proj-x".to_owned()],
+                tags: vec![(
+                    "proj-x".to_owned(),
+                    Some(policy(Some(monthly("0.01")), None)),
+                )],
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan(None))
+            .await
+            .unwrap_err();
+        let AdmissionFailure::BudgetExceeded { scope } = &failure else {
+            panic!("{failure:?}");
+        };
+        assert_eq!(scope.kind, ScopeKind::Tag);
+        assert_eq!(s.operations().await, 0);
+        s.close().await;
+    })
+    .await;
+}
+
+/// Review M2: the key's end-user sources override the team's, so a body `user` cannot pick an
+/// identity when the key reads only the header.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn key_end_user_sources_override_the_team() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_key_sources",
+            Setup {
+                key_sources: Some(vec!["header".to_owned()]),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let body = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan(Some("chosen-by-body")))
+            .await
+            .unwrap();
+        assert_eq!(s.end_users().await, (0, 0, 0));
+        let mut plan = s.plan(None);
+        plan.end_user.header = Some("from-header".to_owned());
+        let header = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        assert_eq!(s.end_users().await, (1, 1, 0));
+        s.service.abandon(body).await;
+        s.service.abandon(header).await;
+        s.close().await;
+    })
+    .await;
+}
+
+/// Review M2 / D14: without a team class the key's class decides the share; a `low` key is held
+/// to its own small share where the default class would still be admitted.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn low_class_key_cannot_use_the_default_share() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_key_class",
+            Setup {
+                admission: "{\"priority_reservation\": {\"high\": 0.6, \"low\": 0.1}}",
+                deployments: vec![(Some(1_000), None)],
+                key_class: Some("low".to_owned()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let high = altered(&p, |p| p.key_admission.priority_class = Some("high".to_owned()));
+        let default = altered(&p, |p| p.key_admission.priority_class = None);
+        let mut held = Vec::new();
+        // 600 of 1000 tokens by `high`: the group is saturated (threshold 50 %).
+        for _ in 0..3 {
+            held.push(
+                s.service
+                    .admit(&high, AdmissionShape::CALL, s.plan_tokens(None, 150, 50))
+                    .await
+                    .unwrap(),
+            );
+        }
+        // 150 tokens fit the default share (250) but not `low` (100).
+        held.push(
+            s.service
+                .admit(&default, AdmissionShape::CALL, s.plan_tokens(None, 100, 50))
+                .await
+                .unwrap(),
+        );
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan_tokens(None, 100, 50))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&failure, AdmissionFailure::RateLimited(r) if r.kind == LimitKind::PriorityShare),
+            "{failure:?}"
+        );
+        for t in held {
+            s.service.abandon(t).await;
+        }
+        s.close().await;
+    })
+    .await;
+}
+
+/// Review M3: an admission cancelled while PostgreSQL works (a client gone) compensates its
+/// Redis counts and gives back its permits at once.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn cancelled_admission_compensates_redis() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_cancelled",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let mut cascade = s.fx.h.pool.begin().await.unwrap();
+        sqlx::query!(
+            "SELECT id FROM teams WHERE id = $1 FOR UPDATE",
+            to_uuid(s.fx.team.ulid())
+        )
+        .fetch_one(&mut *cascade)
+        .await
+        .unwrap();
+        let admit = s.service.admit(&p, AdmissionShape::CALL, s.plan(None));
+        let waited = async {
+            wait_for_lock_waiters(&s.fx.h.pool, 1).await;
+            assert_eq!(s.counters(&s.team_scope()).await, (1, 1_200, 1));
+        };
+        let cancelled = tokio::select! {
+            _ = admit => false,
+            () = waited => true,
+        };
+        assert!(
+            cancelled,
+            "the admission finished before it could be cancelled"
+        );
+        let started = Instant::now();
+        s.counters_become(&s.team_scope(), (0, 0, 0)).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        cascade.rollback().await.unwrap();
+        s.close().await;
+    })
+    .await;
+}
+
+/// Review M4 (E-T21-8): a permit is renewed from the Redis admission on, so it outlives its TTL
+/// before the first dispatch.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn permits_are_renewed_from_admission() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_renew_before_dispatch",
+            Setup {
+                team_policy: Some(team_limits()),
+                permit_ttl: Duration::from_secs(1),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan(None))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let permits = s.permits(&s.team_scope()).await;
+        assert_eq!(permits.len(), 1, "{permits:?}");
+        let now_ms = jiff::Timestamp::now().as_millisecond() as f64;
+        assert!(permits[0].1 > now_ms, "{permits:?}");
+        s.service.abandon(t).await;
+        assert_eq!(s.counters(&s.team_scope()).await, (0, 0, 0));
+        s.close().await;
+    })
+    .await;
+}
+
+/// Review S6: a ticket dropped after dispatch keeps its counts (the upstream was called), gives
+/// back its permits and leaves the dispatched operation to recovery.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn ticket_drop_after_dispatch_releases_permits_only() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_drop_dispatched",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        s.service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        drop(t);
+        s.counters_become(&s.team_scope(), (1, 1_200, 0)).await;
+        assert_eq!(s.state(op).await, "dispatched");
         s.close().await;
     })
     .await;

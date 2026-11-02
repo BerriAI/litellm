@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::Timestamp;
+use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::admission::models::{ModelCandidate, resolve_model_group};
 use litellm_domain::admission::scopes::{AllowedModels, EntityFacts, PrincipalFacts};
 use litellm_domain::authz::{Caller, KeyScope, Role, RoleGrant, RoleScope, Subject};
@@ -73,10 +74,23 @@ pub struct Principal {
     /// scope); `None` for a ServiceAccount key.
     pub membership: Option<MembershipId>,
     pub scopes: BTreeSet<KeyScope>,
+    /// The key's own admission settings (tags, end-user sources, priority class).
+    pub key_admission: KeyAdmission,
     pub facts: PrincipalFacts,
     pub subject: Subject,
     /// The configuration snapshot the facts were taken from.
     pub snapshot_generation: u64,
+}
+
+/// A key's admission settings, read with the key (design §6.1 tag trust and end-user sources,
+/// D14 priority class) and cached and invalidated with the principal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyAdmission {
+    pub allowed_tags: Vec<String>,
+    pub default_tags: Vec<String>,
+    /// Empty: the team's sources apply.
+    pub end_user_sources: Vec<EndUserSource>,
+    pub priority_class: Option<String>,
 }
 
 /// `[auth]` of the bootstrap configuration (plan Task 23).
@@ -651,6 +665,12 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
         user,
         membership: membership.map(|m| m.id),
         scopes: key.scopes.clone(),
+        key_admission: KeyAdmission {
+            allowed_tags: key.allowed_tags.clone(),
+            default_tags: key.default_tags.clone(),
+            end_user_sources: key.end_user_sources.clone(),
+            priority_class: key.priority_class.clone(),
+        },
         facts,
         subject: admin_subject(record),
         snapshot_generation: snap.generation,
