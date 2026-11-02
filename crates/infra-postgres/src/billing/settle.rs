@@ -40,7 +40,7 @@ use uuid::Uuid;
 use super::admit::{Account, Load, covers, insert_accounts};
 use super::{Statements, parse_state, persistence};
 use crate::error::DbError;
-use crate::ids::{from_uuid, to_uuid, ts_from_micros};
+use crate::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 
 /// What a transition carries besides its event.
 pub(super) enum Payload {
@@ -1398,6 +1398,7 @@ async fn write_outbox(
 pub(super) async fn accrue(
     pool: &PgPool,
     a: Accrual,
+    lookback_days: u32,
     n: &mut Statements,
 ) -> Result<Settled, BillingError> {
     let step = match transition(
@@ -1422,7 +1423,7 @@ pub(super) async fn accrue(
     }
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;
-    match accrue_in(&mut tx, a, step, n).await {
+    match accrue_in(&mut tx, a, step, lookback_days, n).await {
         Ok(settled) => {
             tx.commit().await.map_err(persistence)?;
             Ok(settled)
@@ -1438,15 +1439,15 @@ async fn accrue_in(
     tx: &mut Transaction<'static, Postgres>,
     a: Accrual,
     step: BillingStep,
+    lookback_days: u32,
     n: &mut Statements,
 ) -> Result<Settled, BillingError> {
     let id = to_uuid(ulid::Ulid::new());
     n.sent();
-    let row = match create_accrual(tx, &a, id).await? {
+    let row = match create_accrual(tx, &a, id, lookback_days).await? {
         Created::Existing(item) => return Ok(Settled { items: vec![item] }),
         Created::Inserted(row) => *row,
     };
-    let event_at = ts_from_micros(row.event_at_us).map_err(persistence)?;
     let settlement = settlement(
         &row,
         step.basis,
@@ -1479,7 +1480,7 @@ async fn accrue_in(
     if !loads.is_empty() {
         let mut accounts = BTreeMap::new();
         for load in &loads {
-            let account = Account::of(load, event_at);
+            let account = Account::of(load, a.period_anchor);
             accounts.entry(account.id()).or_insert(account);
         }
         n.sent();
@@ -1508,11 +1509,13 @@ enum Created {
 
 /// S1 of an accrual: inserts the operation (in `reserved`, settled by S4 of the same
 /// transaction) unless its key exists or was archived. An existing settled operation is the
-/// accrual's earlier result (M2).
+/// accrual's earlier result (M2). An anchor later than the transaction time or before the UTC
+/// day `lookback_days` before it writes nothing (`InvalidBatch`, E-T22-1).
 async fn create_accrual(
     tx: &mut Transaction<'static, Postgres>,
     a: &Accrual,
     id: Uuid,
+    lookback_days: u32,
 ) -> Result<Created, BillingError> {
     let s = &a.spec;
     let at = &a.attribution;
@@ -1526,7 +1529,14 @@ async fn create_accrual(
     let bound_units = serde_json::to_value(&s.bound).map_err(persistence)?;
     let event_id = to_uuid(ulid::Ulid::new());
     let found = sqlx::query!(
-        r#"WITH fenced AS (
+        r#"WITH anchor AS (
+             SELECT timestamptz 'epoch' + $30::bigint * interval '1 microsecond' AS at),
+           window_ok AS (
+             SELECT anchor.at <= transaction_timestamp()
+                    AND anchor.at >= (date_trunc('day', transaction_timestamp() AT TIME ZONE 'UTC')
+                                      - $31::int * interval '1 day') AT TIME ZONE 'UTC' AS ok
+               FROM anchor),
+           fenced AS (
              SELECT x.operation_id, t.final_state, t.settled_amount
                FROM billing_operations_archive x
                JOIN billing_operation_tombstones t ON t.operation_id = x.operation_id
@@ -1544,11 +1554,12 @@ async fn create_accrual(
                 upper_bound, bound_units, period_anchor, event_id, event_at)
              SELECT $1, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'reserved', $12, $13, $14, $15,
                     $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28,
-                    transaction_timestamp(), $29, transaction_timestamp()
-              WHERE NOT EXISTS (SELECT 1 FROM fenced)
+                    (SELECT at FROM anchor), $29, transaction_timestamp()
+              WHERE NOT EXISTS (SELECT 1 FROM fenced) AND (SELECT ok FROM window_ok)
              ON CONFLICT (request_id, attempt_index, part_index, slot) DO NOTHING
              RETURNING id, (extract(epoch FROM event_at) * 1000000)::bigint AS event_at_us)
-           SELECT (SELECT event_at_us FROM ins) AS "inserted_at_us?",
+           SELECT (SELECT ok FROM window_ok) AS "anchor_ok!",
+                  (SELECT event_at_us FROM ins) AS "inserted_at_us?",
                   e.id AS "existing_id?", e.state AS "existing_state?",
                   e.settled_amount AS "existing_amount?",
                   (SELECT operation_id FROM fenced) AS "archived_id?",
@@ -1586,11 +1597,19 @@ async fn create_accrual(
         overrides,
         s.bound.amount.amount(),
         bound_units,
-        event_id
+        event_id,
+        ts_to_micros(a.period_anchor),
+        i32::try_from(lookback_days)
+            .map_err(|_| persistence(DbError::IntegerOutOfRange("accrual_lookback_days")))?
     )
     .fetch_one(&mut **tx)
     .await
     .map_err(persistence)?;
+    if !found.anchor_ok {
+        return Err(BillingError::InvalidBatch(
+            "the accrual period anchor is outside the accrual window",
+        ));
+    }
     if let Some(event_at_us) = found.inserted_at_us {
         return Ok(Created::Inserted(Box::new(OpRow {
             id,

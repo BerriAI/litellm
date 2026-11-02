@@ -229,6 +229,11 @@ pub struct Accrual {
     pub spec: OperationSpec,
     pub detail: UsageDetail,
     pub cost: CostBreakdown,
+    /// The UTC start of the accrued period (E-T22-1): the budget accounts and the operation's
+    /// `period_anchor` follow it; `event_at` stays the transaction time (D36). It must not be
+    /// later than the database clock nor earlier than the repository's accrual lookback floor
+    /// (`InvalidBatch` otherwise).
+    pub period_anchor: jiff::Timestamp,
 }
 
 /// Who an operation is billed to, as stored on its row: the target of an authorization on it.
@@ -365,7 +370,6 @@ pub struct SystemTeam {
 pub struct PtuDeployment {
     pub id: DeploymentId,
     pub model_group: litellm_domain::ids::ModelGroupId,
-    pub owner_org: Option<OrgId>,
     pub provider: String,
     pub created_at: jiff::Timestamp,
     /// `admin_state = enabled` now (the admin-state history is not replayed, D30).
@@ -387,10 +391,12 @@ pub struct PtuInventory {
     pub deployments: Vec<PtuDeployment>,
 }
 
-/// A deployment whose daily PTU charge could not be accrued, and why (no secrets).
+/// A deployment day whose PTU charge could not be accrued, and why (no secrets).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailedPtuAccrual {
     pub deployment: DeploymentId,
+    pub provider: String,
+    pub day: jiff::civil::Date,
     pub reason: String,
 }
 
@@ -403,13 +409,13 @@ pub trait PtuRepo: Send + Sync {
         created_before: jiff::Timestamp,
     ) -> impl Future<Output = Result<PtuInventory, crate::jobs::JobError>> + Send;
 
-    /// One `failed_tracking_spend` outbox event listing the deployments of `day` that were not
-    /// accrued; deduplicated per day (a rerun of the day writes nothing). Fenced by `lease`.
+    /// One `failed_tracking_spend` outbox event listing the deployment days that were not
+    /// accrued, with their providers and the age of the oldest; deduplicated per reason and UTC
+    /// hour of the database clock (a rerun in the same hour writes nothing). Fenced by `lease`.
     fn report_failed_ptu(
         &self,
         lease: &crate::jobs::LeaderLease,
         event: litellm_domain::ids::EventId,
-        day: jiff::civil::Date,
         failed: &[FailedPtuAccrual],
     ) -> impl Future<Output = Result<(), crate::jobs::JobError>> + Send;
 }

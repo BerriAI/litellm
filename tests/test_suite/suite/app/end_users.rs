@@ -275,6 +275,7 @@ fn billing(e: &Env) -> PgBillingRepo {
         &e.pools,
         BillingConfig {
             lease_ttl: Duration::from_secs(600),
+            accrual_lookback_days: 7,
         },
     )
 }
