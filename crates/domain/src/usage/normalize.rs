@@ -25,6 +25,29 @@ pub enum UsageError {
     Overflow,
 }
 
+/// The normalization a provider spec names in `usage.mapping` (§7.4.3 rule 5): one per wire
+/// format below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UsageMapping {
+    OpenAiChat,
+    OpenAiResponses,
+    Anthropic,
+    Gemini,
+    BedrockConverse,
+    DeepSeek,
+    CohereV2,
+}
+
+persisted_names!(UsageMapping, id, {
+    OpenAiChat => "openai_chat",
+    OpenAiResponses => "openai_responses",
+    Anthropic => "anthropic",
+    Gemini => "gemini",
+    BedrockConverse => "bedrock_converse",
+    DeepSeek => "deepseek",
+    CohereV2 => "cohere_v2",
+});
+
 /// TTL of a Bedrock `cachePoint`, which `cacheWriteInputTokens` does not report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheWriteTtl {
