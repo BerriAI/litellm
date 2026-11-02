@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::ids::{ApiKeyId, OrgId, ProjectId, TeamId, UserId};
+use crate::ids::{ApiKeyId, IdentityProviderId, OrgId, ProjectId, TeamId, UserId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Role {
@@ -74,6 +74,23 @@ pub enum Caller {
     },
     /// The master key in break-glass use (D29): no user and no key scopes; its grants decide.
     MasterKey,
+    /// A caller authenticated without a virtual key of its own (§8.21.8, D2): its `scopes` gate
+    /// like a key's, then its grants decide.
+    External {
+        user: Option<UserId>,
+        method: AuthMethod,
+        scopes: BTreeSet<KeyScope>,
+    },
+}
+
+/// How an API caller authenticated (§8.21.8, D2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuthMethod {
+    VirtualKey,
+    Jwt { provider: IdentityProviderId },
+    Introspection { provider: IdentityProviderId },
+    Webhook { provider: IdentityProviderId },
+    TrustedHeader { provider: IdentityProviderId },
 }
 
 /// `grants` are the owner user's current roles, or the roles bound to a ServiceAccount at creation.
@@ -289,7 +306,8 @@ fn grant_merges(grant: &RoleGrant, from: &Target, into: &Target) -> bool {
 /// `Some(decision)` is final; every caller kind must be listed so none skips the key gate.
 fn caller_gate(caller: &Caller, action: &Action, target: &Target) -> Option<Decision> {
     match caller {
-        Caller::Key { key, scopes, .. } => key_gate(*key, scopes, action, target),
+        Caller::Key { key, scopes, .. } => key_gate(Some(*key), scopes, action, target),
+        Caller::External { scopes, .. } => key_gate(None, scopes, action, target),
         Caller::Session { .. } | Caller::MasterKey => None,
     }
 }
@@ -298,6 +316,7 @@ fn caller_user(caller: &Caller) -> Option<UserId> {
     match caller {
         Caller::Session { user } => Some(*user),
         Caller::Key { owner_user, .. } => *owner_user,
+        Caller::External { user, .. } => *user,
         Caller::MasterKey => None,
     }
 }
@@ -314,7 +333,7 @@ fn self_service_allows(
     match action {
         Action::ReadEntitlements => match caller {
             Caller::Session { .. } => true,
-            Caller::Key { .. } | Caller::MasterKey => false,
+            Caller::Key { .. } | Caller::External { .. } | Caller::MasterKey => false,
         },
         Action::Read(AdminResource::UserIdentities | AdminResource::Sessions)
         | Action::Write(AdminResource::Sessions) => own,
@@ -353,15 +372,16 @@ fn required_scope(action: &Action) -> KeyScope {
     }
 }
 
-/// `Some(decision)` is final; `None` continues to the role check.
+/// `Some(decision)` is final; `None` continues to the role check. `key` is the caller's own
+/// key, `None` for an external caller, which therefore never claims a key as itself.
 fn key_gate(
-    key: ApiKeyId,
+    key: Option<ApiKeyId>,
     scopes: &BTreeSet<KeyScope>,
     action: &Action,
     target: &Target,
 ) -> Option<Decision> {
     if matches!(action, Action::ClaimKey) && scopes.contains(&KeyScope::KeyClaimSelf) {
-        return Some(if target.key == Some(key) {
+        return Some(if key.is_some_and(|k| target.key == Some(k)) {
             Decision::Allow
         } else {
             Decision::Deny(DenyReason::ClaimNotSelf)

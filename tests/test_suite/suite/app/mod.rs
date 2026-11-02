@@ -6,6 +6,7 @@ mod catalog_refresh;
 mod config_reload;
 mod credentials;
 mod end_users;
+mod identity;
 mod jobs_p2;
 mod kek_rotation;
 mod keys;

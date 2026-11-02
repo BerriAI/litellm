@@ -435,3 +435,40 @@ async fn check_config_enforces_interval_ordering() {
         assert!(stderr.contains("must be shorter than"), "{key}: {stderr}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn trusted_proxies_bounds() {
+    let fx = Fixture::new("server_config_trusted_proxies");
+    let key = "server.trusted_proxies.xff_hops";
+    for hops in [0, 9] {
+        let text = with(&fx, key, toml::Value::Integer(hops));
+        let (code, stderr) = check_config(&format!("server_config_xff_hops_{hops}"), &text);
+        assert_eq!(code, Some(2), "{hops}: {stderr}");
+        assert!(stderr.contains(key), "{hops}: {stderr}");
+        assert!(!stderr.contains("cidrs"), "{hops}: {stderr}");
+    }
+    let mut valid = fx.config();
+    set(&mut valid, key, toml::Value::Integer(8));
+    set(
+        &mut valid,
+        "server.trusted_proxies.cidrs",
+        toml::Value::Array(vec![
+            toml::Value::String("10.0.0.0/8".to_owned()),
+            toml::Value::String("2001:db8::/32".to_owned()),
+        ]),
+    );
+    let (code, stderr) = check_config(
+        "server_config_trusted_proxies_valid",
+        &toml::to_string(&valid).unwrap(),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    let bad_cidr = with(
+        &fx,
+        "server.trusted_proxies.cidrs",
+        toml::Value::Array(vec![toml::Value::String("10.0.0.0/33".to_owned())]),
+    );
+    let (code, stderr) = check_config("server_config_trusted_proxies_cidr", &bad_cidr);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("server.trusted_proxies.cidrs"), "{stderr}");
+}

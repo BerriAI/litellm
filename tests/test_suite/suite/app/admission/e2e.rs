@@ -1246,7 +1246,7 @@ async fn model_not_allowed_and_blocked_are_rejected_before_redis() {
             .unwrap_err();
         assert_eq!(failure, AdmissionFailure::ModelNotAllowed);
         let blocked = altered(&p, |p| {
-            p.facts.key.allowed_models = AllowedModels::Inherit;
+            p.facts.key.as_mut().unwrap().allowed_models = AllowedModels::Inherit;
             p.facts.team.blocked = true;
         });
         let failure = s
@@ -1273,16 +1273,17 @@ async fn rejected_principal_creates_no_end_user() {
         let p = s.principal().await;
         let rejected = [
             (
-                altered(&p, |p| p.facts.key.blocked = true),
+                altered(&p, |p| p.facts.key.as_mut().unwrap().blocked = true),
                 AdmissionFailure::Blocked(s.key_scope()),
             ),
             (
-                altered(&p, |p| p.facts.key.expired = true),
+                altered(&p, |p| p.facts.key.as_mut().unwrap().expired = true),
                 AdmissionFailure::Expired(s.key_scope()),
             ),
             (
                 altered(&p, |p| {
-                    p.facts.key.allowed_models = AllowedModels::Only(BTreeSet::new());
+                    p.facts.key.as_mut().unwrap().allowed_models =
+                        AllowedModels::Only(BTreeSet::new());
                 }),
                 AdmissionFailure::ModelNotAllowed,
             ),
@@ -1649,7 +1650,8 @@ async fn zero_limit_and_reset_at_are_reported() {
         let s = Stack::open("adm_rate_fields", Setup::default()).await;
         let p = s.principal().await;
         let zero = altered(&p, |p| {
-            p.facts.key.policy = Some(policy(None, Some(rates(Some(0), None, None))));
+            p.facts.key.as_mut().unwrap().policy =
+                Some(policy(None, Some(rates(Some(0), None, None))));
         });
         let failure = s
             .service
@@ -1665,7 +1667,8 @@ async fn zero_limit_and_reset_at_are_reported() {
         );
         assert_eq!(failure.code(), "limit_is_zero");
         let one = altered(&p, |p| {
-            p.facts.key.policy = Some(policy(None, Some(rates(Some(1), None, None))));
+            p.facts.key.as_mut().unwrap().policy =
+                Some(policy(None, Some(rates(Some(1), None, None))));
         });
         let t = s
             .service
@@ -2180,7 +2183,7 @@ async fn rate_limits_name_the_rejecting_dimension() {
         let p = s.principal().await;
         let with_rates = |rate: RateLimits| {
             altered(&p, |p| {
-                p.facts.key.policy = Some(policy(None, Some(rate)));
+                p.facts.key.as_mut().unwrap().policy = Some(policy(None, Some(rate)));
             })
         };
         let tokens = with_rates(rates(None, Some(100), None));
@@ -2757,8 +2760,8 @@ async fn rotation_keeps_the_key_budget_and_counters_of_its_lineage() {
                 .await
                 .unwrap();
         let successor = s.running.auth(&next.secret).await.unwrap();
-        assert_eq!(successor.key, next.key);
-        assert_eq!(successor.facts.key.scope, s.key_scope());
+        assert_eq!(successor.key, Some(next.key));
+        assert_eq!(successor.facts.key.as_ref().unwrap().scope, s.key_scope());
         let failure = s
             .service
             .admit(&successor, AdmissionShape::CALL, s.plan(None))
@@ -3056,12 +3059,13 @@ async fn state_changes_never_revert_a_lineage_limit_edit() {
         let predecessor = s
             .running
             .auth_until(&s.key.secret, Duration::from_secs(5), |r| {
-                r.as_ref().is_ok_and(|p| p.facts.key.policy_version == 2)
+                r.as_ref()
+                    .is_ok_and(|p| p.facts.key.as_ref().unwrap().policy_version == 2)
             })
             .await
             .unwrap();
         assert_eq!(
-            predecessor.facts.key.policy,
+            predecessor.facts.key.as_ref().unwrap().policy,
             Some(policy(Some(monthly("0.03")), None))
         );
         let failure = s

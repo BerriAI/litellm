@@ -32,6 +32,8 @@ pub enum AuditActorKind {
     Key,
     /// The master key: bootstrap, and break-glass administration afterwards (D29).
     MasterKey,
+    /// A caller without a user or key of its own (an external ServiceAccount identity, D2).
+    System,
 }
 
 impl AuditActorKind {
@@ -40,6 +42,7 @@ impl AuditActorKind {
             AuditActorKind::User => "user",
             AuditActorKind::Key => "key",
             AuditActorKind::MasterKey => "master_key",
+            AuditActorKind::System => "system",
         }
     }
 }
