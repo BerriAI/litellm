@@ -1,17 +1,23 @@
 //! Pooled outbound clients keyed by purpose, origin, TLS profile, credential and policy.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use futures_util::Stream;
+use litellm_domain::ids::DeploymentId;
+use litellm_domain::router::policy::{K8sEndpoint, K8sScheme};
 use litellm_util::secret::SecretValue;
+use reqwest::dns::Resolve;
 use sha2::{Digest, Sha256};
 use url::{Host, Url};
 
 use crate::error::{HttpError, PolicyViolation, chain_message, from_reqwest};
+use crate::k8s::{HickoryResolver, K8sDiscovery, PinnedResolver};
 use crate::policy::UrlPolicy;
 use crate::resolver::{NameResolver, PolicyResolver, SystemResolver};
 
@@ -213,12 +219,25 @@ pub struct ClientTimeouts {
 
 type CacheKey = (PoolKey, UrlPolicy, ClientTimeouts, Egress);
 
+const K8S_PURPOSE: &str = "k8s";
+
+/// The pod clients of one K8s deployment, all built for `ep` and `timeouts`.
+struct K8sPools {
+    ep: K8sEndpoint,
+    timeouts: ClientTimeouts,
+    clients: HashMap<IpAddr, OutboundClient>,
+}
+
+type K8sPoolSlot = Arc<Mutex<Option<K8sPools>>>;
+
 /// Factory and LRU cache of outbound clients; the only place reqwest clients are built.
 #[derive(Clone)]
 pub struct HttpClients {
     cfg: Arc<HttpConfig>,
     resolver: Arc<dyn NameResolver>,
     cache: moka::sync::Cache<CacheKey, OutboundClient>,
+    k8s: K8sDiscovery,
+    k8s_pools: moka::sync::Cache<DeploymentId, K8sPoolSlot>,
 }
 
 impl fmt::Debug for HttpClients {
@@ -230,15 +249,27 @@ impl fmt::Debug for HttpClients {
 }
 
 impl HttpClients {
-    /// Clients resolving names with the operating system resolver.
+    /// Clients resolving names with the operating system resolver, and K8s Services with the
+    /// system's DNS servers.
     pub fn new(cfg: HttpConfig) -> Result<Self, HttpError> {
-        Self::with_resolver(cfg, Arc::new(SystemResolver))
+        let k8s = K8sDiscovery::new(Arc::new(HickoryResolver::from_system_conf()?));
+        Self::assemble(cfg, Arc::new(SystemResolver), k8s)
     }
 
-    /// Clients resolving names with `resolver`; every answer still passes the policy.
+    /// Clients resolving every name, K8s Services included, with `resolver`; every answer
+    /// still passes the policy.
     pub fn with_resolver(
         cfg: HttpConfig,
         resolver: Arc<dyn NameResolver>,
+    ) -> Result<Self, HttpError> {
+        let k8s = K8sDiscovery::new(Arc::clone(&resolver));
+        Self::assemble(cfg, resolver, k8s)
+    }
+
+    fn assemble(
+        cfg: HttpConfig,
+        resolver: Arc<dyn NameResolver>,
+        k8s: K8sDiscovery,
     ) -> Result<Self, HttpError> {
         if let Some(proxy) = &cfg.proxy {
             // Proxy credentials must come from a secret reference, never from the config URL.
@@ -254,11 +285,110 @@ impl HttpClients {
         }
         let capacity = u64::try_from(cfg.max_clients)
             .map_err(|e| HttpError::Build(format!("max_clients: {e}")))?;
+        let k8s_pools = moka::sync::Cache::builder()
+            .max_capacity(capacity)
+            .time_to_idle(cfg.pool_idle_timeout)
+            .build();
         Ok(Self {
             cfg: Arc::new(cfg),
             resolver,
             cache: moka::sync::Cache::new(capacity),
+            k8s,
+            k8s_pools,
         })
+    }
+
+    /// Pod discovery and selection of K8s Service endpoints.
+    pub fn k8s(&self) -> &K8sDiscovery {
+        &self.k8s
+    }
+
+    /// The client of one `(deployment, pod)`: it connects only to `pod`, directly (never
+    /// through the proxy), after `k8s::check_pinned` passes against the last DNS answer; the
+    /// Service host name stays the URL authority, `Host` header and TLS server name. Pools of
+    /// pods no longer in that answer are closed here.
+    pub fn k8s_client(
+        &self,
+        ep: &K8sEndpoint,
+        deployment: DeploymentId,
+        pod: IpAddr,
+        timeouts: ClientTimeouts,
+    ) -> Result<OutboundClient, HttpError> {
+        let slot = self.k8s_pools.get_with(deployment, K8sPoolSlot::default);
+        let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot
+            .as_ref()
+            .is_some_and(|pools| pools.ep != *ep || pools.timeouts != timeouts)
+        {
+            *slot = None;
+        }
+        let pools = slot.get_or_insert_with(|| K8sPools {
+            ep: ep.clone(),
+            timeouts,
+            clients: HashMap::new(),
+        });
+        let live = self.k8s.resolved(ep);
+        pools.clients.retain(|ip, _| live.contains(ip));
+        if let Some(client) = pools.clients.get(&pod) {
+            return Ok(client.clone());
+        }
+        let client = self.build_k8s(ep, deployment, pod, timeouts)?;
+        pools.clients.insert(pod, client.clone());
+        Ok(client)
+    }
+
+    fn build_k8s(
+        &self,
+        ep: &K8sEndpoint,
+        deployment: DeploymentId,
+        pod: IpAddr,
+        timeouts: ClientTimeouts,
+    ) -> Result<OutboundClient, HttpError> {
+        let scheme = match ep.scheme {
+            K8sScheme::Http => "http",
+            K8sScheme::Https => "https",
+        };
+        let key = PoolKey {
+            purpose: K8S_PURPOSE.to_owned(),
+            origin: format!("{scheme}://{}:{}", ep.service_host, ep.port),
+            tls: TlsProfile::Default,
+            credential: Some(deployment.to_string()),
+        };
+        check_origin(&key.origin)?;
+        let resolver = PinnedResolver {
+            discovery: self.k8s.clone(),
+            ep: ep.clone(),
+            pod,
+        };
+        let inner = self
+            .builder(&timeouts, Arc::new(resolver))
+            .build()
+            .map_err(|e| HttpError::Build(chain_message(&e.without_url())))?;
+        Ok(OutboundClient {
+            inner,
+            key: Arc::new(key),
+            policy: Arc::new(UrlPolicy::with_allowed(ep.allowed_cidrs.clone())),
+        })
+    }
+
+    /// Settings every client shares. `no_proxy` drops environment proxies: an `HTTP_PROXY`
+    /// variable would otherwise route requests past the resolver check.
+    fn builder<R: Resolve + 'static>(
+        &self,
+        timeouts: &ClientTimeouts,
+        resolver: Arc<R>,
+    ) -> reqwest::ClientBuilder {
+        let builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(timeouts.connect)
+            .pool_idle_timeout(self.cfg.pool_idle_timeout)
+            .user_agent(self.cfg.user_agent.as_str())
+            .dns_resolver(resolver);
+        match timeouts.total {
+            Some(total) => builder.timeout(total),
+            None => builder,
+        }
     }
 
     /// The cached client for `(key, policy)`, built on first use.
@@ -308,18 +438,7 @@ impl HttpClients {
         };
         let proxy_host = proxy.and_then(Url::host_str).map(str::to_owned);
         let resolver = PolicyResolver::new(policy.clone(), Arc::clone(&self.resolver), proxy_host);
-        // `no_proxy` drops environment proxies: an `HTTP_PROXY` variable would otherwise route
-        // requests past the resolver check.
-        let mut builder = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(timeouts.connect)
-            .pool_idle_timeout(cfg.pool_idle_timeout)
-            .user_agent(cfg.user_agent.as_str())
-            .dns_resolver(Arc::new(resolver));
-        if let Some(total) = timeouts.total {
-            builder = builder.timeout(total);
-        }
+        let mut builder = self.builder(timeouts, Arc::new(resolver));
         if let Some(proxy) = proxy {
             let proxy = reqwest::Proxy::all(proxy.as_str()).map_err(proxy_error)?;
             builder = builder.proxy(proxy);
