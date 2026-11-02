@@ -70,6 +70,10 @@ rand.workspace = true
 litellm-util.workspace = true
 litellm-protocol.workspace = true
 uuid.workspace = true
+litellm-infra-license.workspace = true
+ed25519-dalek.workspace = true
+base64.workspace = true
+hex.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true

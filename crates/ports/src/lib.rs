@@ -13,6 +13,7 @@ pub mod end_users;
 pub mod idempotency;
 pub mod jobs;
 pub mod keys;
+pub mod license;
 pub mod limits;
 pub mod models;
 pub mod ops;
