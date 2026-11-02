@@ -69,10 +69,13 @@ pub struct LinkedUser {
     pub home_org: Option<OrgId>,
 }
 
-/// A pending invitation whose email equals the assertion's email.
+/// A pending invitation whose email equals the assertion's email. `org` (`invitations.org_id`) and
+/// `user_home_org` (the invited user's `users.home_org_id`) are loaded from the database by id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvitationMatch {
     pub user: UserId,
+    pub org: OrgId,
+    pub user_home_org: Option<OrgId>,
 }
 
 /// `organizations.auth_policy` (§8.21.10).
@@ -101,13 +104,16 @@ pub struct LoginFacts<'a> {
     pub jit_enabled: bool,
     pub email: Option<&'a str>,
     pub email_trusted: bool,
-    pub email_domain_verified_for_org: bool,
+    /// The organization that verified the email's domain (`org_email_domains.status = verified`).
+    pub verified_domain_org: Option<OrgId>,
     pub invitation: Option<InvitationMatch>,
     pub allowed_email_domains: &'a [String],
     pub required_groups: &'a [String],
     pub groups: &'a [String],
-    /// Policy of the organization the user belongs to (for organization JIT, the provider's).
-    pub org_policy: Option<&'a OrgAuthPolicy>,
+    /// `organizations.auth_policy` of every organization that has one among the user's home
+    /// organization, the invitation's organization and the provider's organization; the domain
+    /// picks the one that applies.
+    pub org_policies: &'a BTreeMap<OrgId, OrgAuthPolicy>,
     pub user_is_platform_admin: bool,
 }
 
@@ -141,7 +147,7 @@ pub enum LoginDenied {
 /// (step 5). Never matches an account by email: only `linked_user` and an invitation name one.
 pub fn decide_login(f: &LoginFacts<'_>) -> Result<LoginPlan, LoginDenied> {
     let plan = plan(f)?;
-    admitted(f)?;
+    admitted(f, &plan)?;
     Ok(plan)
 }
 
@@ -155,7 +161,7 @@ fn plan(f: &LoginFacts<'_>) -> Result<LoginPlan, LoginDenied> {
     let LoginMethod::Sso { scope, .. } = f.method else {
         return Err(LoginDenied::NotProvisioned);
     };
-    if let Some(invitation) = f.invitation.filter(|_| f.email_trusted) {
+    if let Some(invitation) = f.invitation.filter(|i| may_link_invitation(f, scope, i)) {
         return Ok(LoginPlan::LinkInvited(invitation.user));
     }
     match scope {
@@ -164,14 +170,38 @@ fn plan(f: &LoginFacts<'_>) -> Result<LoginPlan, LoginDenied> {
         ProviderScope::Platform => Err(LoginDenied::NotProvisioned),
         ProviderScope::Org(_) if !f.jit_enabled => Err(LoginDenied::NotProvisioned),
         ProviderScope::Org(_) if !f.email_trusted => Err(LoginDenied::EmailUntrusted),
-        ProviderScope::Org(_) if !f.email_domain_verified_for_org => {
+        ProviderScope::Org(org) if f.verified_domain_org != Some(org) => {
             Err(LoginDenied::NotProvisioned)
         }
         ProviderScope::Org(org) => Ok(LoginPlan::JitOrg(org)),
     }
 }
 
-fn admitted(f: &LoginFacts<'_>) -> Result<(), LoginDenied> {
+/// A platform IdP links an invitation on a trusted email (§8.21.5). An organization IdP asserts
+/// emails for its own organization only, so it links only an invitation of that organization,
+/// for a user homed there, under a domain that organization verified (§8.21.2 ③, E-T5-1 ③).
+fn may_link_invitation(f: &LoginFacts<'_>, scope: ProviderScope, i: &InvitationMatch) -> bool {
+    f.email_trusted
+        && match scope {
+            ProviderScope::Platform => true,
+            ProviderScope::Org(org) => {
+                i.org == org && f.verified_domain_org == Some(org) && i.user_home_org == Some(org)
+            }
+        }
+}
+
+/// Existing users answer to their home organization's policy; a new or invited user to the
+/// organization it joins (E-T5-1 ⑦).
+fn policy_org(f: &LoginFacts<'_>, plan: &LoginPlan) -> Option<OrgId> {
+    match plan {
+        LoginPlan::Existing(_) => f.linked_user.and_then(|u| u.home_org),
+        LoginPlan::LinkInvited(_) => f.invitation.map(|i| i.user_home_org.unwrap_or(i.org)),
+        LoginPlan::JitPlatform => None,
+        LoginPlan::JitOrg(org) => Some(*org),
+    }
+}
+
+fn admitted(f: &LoginFacts<'_>, plan: &LoginPlan) -> Result<(), LoginDenied> {
     if !f.allowed_email_domains.is_empty() {
         if !f.email_trusted {
             return Err(LoginDenied::EmailUntrusted);
@@ -192,7 +222,8 @@ fn admitted(f: &LoginFacts<'_>) -> Result<(), LoginDenied> {
     if f.user_is_platform_admin {
         return Ok(());
     }
-    match (f.org_policy, f.method) {
+    let policy = policy_org(f, plan).and_then(|org| f.org_policies.get(&org));
+    match (policy, f.method) {
         (Some(policy), LoginMethod::LocalPassword) if policy.sso_enforced => {
             Err(LoginDenied::LocalLoginDisabledByPolicy)
         }

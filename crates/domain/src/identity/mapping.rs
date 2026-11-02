@@ -29,8 +29,9 @@ impl MappingMatch {
     }
 }
 
-/// What a mapping grants. A team target carries its organization (`teams.org_id`), so a
-/// mapping can be checked against an organization provider without a lookup.
+/// What a mapping grants. The `OrgId` of `Team` must be the `teams.org_id` the repository loaded by
+/// that team id (E-T5-1 ①), never an org from the request or the stored mapping: requests and
+/// `idp_role_mappings` carry only the team id, and every org comparison here trusts this value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MappingTarget {
     Platform(Role),
@@ -140,7 +141,9 @@ pub fn max_role_allowed(
     }
 }
 
-/// Mapping write check: the full chain with the creator's current grants (from the DB).
+/// Mapping write check: the full chain with the creator's current grants (from the DB). `target`
+/// is DB-loaded like `authz::role_ceiling_allows`'s `at`: a team target's org comes from
+/// `teams.org_id`, so an organization provider cannot reach another organization's team.
 pub fn mapping_write_allowed(
     target: &MappingTarget,
     provider_scope: ProviderScope,
@@ -166,7 +169,8 @@ pub struct EffectiveGrants {
 }
 
 /// The grants an assertion earns. Each matching mapping is re-checked against the provider's
-/// current scope and `max_role`; an unmapped user gets no grant, only a login (§8.1).
+/// current scope and `max_role`, including the organization of its target (loaded from
+/// `teams.org_id` at evaluation time); an unmapped user gets no grant, only a login (§8.1).
 pub fn effective_grants(
     mappings: &[RoleMapping],
     assertion: &VerifiedAssertion,
