@@ -11,26 +11,34 @@ use crate::state::license::{LicenseFacts, LicenseInput, LicenseInvalidity};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
-    pub id: LicenseId,
     pub parsed: ParsedLicense,
     pub signature_ok: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl Candidate {
+    pub fn id(&self) -> LicenseId {
+        self.parsed.license_id
+    }
+}
+
+/// Declaration order is the preference used when several candidates share one id, so a
+/// verified license is never reported under the status of an invalid duplicate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CandidateStatus {
     Effective,
     Superseded,
-    Revoked,
-    InstallMismatch,
     PendingSrl,
     NotYetValid,
+    InstallMismatch,
+    Revoked,
     Invalid,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
-    pub effective: Option<LicenseId>,
+    pub effective: Option<ParsedLicense>,
     pub statuses: BTreeMap<LicenseId, CandidateStatus>,
+    input: LicenseInput,
 }
 
 /// Revocation takes effect at `max(revoked_at, import time)`; an imported SRL is already
@@ -72,78 +80,41 @@ fn exclusion(
     None
 }
 
+type Judged<'a> = (&'a Candidate, Option<CandidateStatus>);
+
 /// Newest `issued_at` wins; equal `issued_at` falls back to the larger (later) license id.
-fn newest<'a>(cands: impl Iterator<Item = &'a Candidate>) -> Option<&'a Candidate> {
-    cands.max_by_key(|c| (c.parsed.issued_at, c.id))
+fn newest<'a, 'b>(judged: impl Iterator<Item = &'b Judged<'a>>) -> Option<&'b Judged<'a>>
+where
+    'a: 'b,
+{
+    judged.max_by_key(|(c, _)| (c.parsed.issued_at, c.id()))
 }
 
-pub fn select_effective(
-    cands: &[Candidate],
-    srl: Option<&ParsedSrl>,
-    install_id: Uuid,
-    t_eval: Timestamp,
-) -> Selection {
-    let excluded: BTreeMap<LicenseId, Option<CandidateStatus>> = cands
-        .iter()
-        .map(|c| (c.id, exclusion(c, srl, install_id, t_eval)))
-        .collect();
-    let effective = newest(
-        cands
-            .iter()
-            .filter(|c| excluded.get(&c.id).is_some_and(Option::is_none)),
-    )
-    .map(|c| c.id);
-    let statuses = excluded
-        .into_iter()
-        .map(|(id, ex)| {
-            let status = ex.unwrap_or(if Some(id) == effective {
-                CandidateStatus::Effective
-            } else {
-                CandidateStatus::Superseded
-            });
-            (id, status)
-        })
-        .collect();
-    Selection {
-        effective,
-        statuses,
-    }
-}
-
-fn facts(
-    parsed: &ParsedLicense,
-    over_limit_since: Option<Timestamp>,
-    srl_pending: bool,
-) -> LicenseFacts {
+fn facts(parsed: &ParsedLicense, srl_pending: bool) -> LicenseFacts {
     LicenseFacts {
         not_before: parsed.not_before,
         expires_at: parsed.expires_at,
         grace_days: parsed.grace_days,
-        over_limit_since,
+        over_limit_since: None,
         srl_pending,
     }
 }
 
-pub fn license_input(
-    sel: &Selection,
-    cands: &[Candidate],
-    over_limit_since: Option<Timestamp>,
-) -> LicenseInput {
-    let with_status = |wanted: &[CandidateStatus]| {
-        newest(
-            cands
-                .iter()
-                .filter(|c| sel.statuses.get(&c.id).is_some_and(|s| wanted.contains(s))),
+fn input_for(judged: &[Judged<'_>], effective: Option<&Candidate>) -> LicenseInput {
+    if let Some(c) = effective {
+        return LicenseInput::Present(facts(&c.parsed, false));
+    }
+    let waiting = newest(judged.iter().filter(|(_, ex)| {
+        matches!(
+            ex,
+            Some(CandidateStatus::PendingSrl | CandidateStatus::NotYetValid)
         )
-    };
-    if let Some(c) = with_status(&[CandidateStatus::Effective]) {
-        return LicenseInput::Present(facts(&c.parsed, over_limit_since, false));
+    }));
+    if let Some((c, ex)) = waiting {
+        let srl_pending = *ex == Some(CandidateStatus::PendingSrl);
+        return LicenseInput::Present(facts(&c.parsed, srl_pending));
     }
-    if let Some(c) = with_status(&[CandidateStatus::PendingSrl, CandidateStatus::NotYetValid]) {
-        let srl_pending = sel.statuses.get(&c.id) == Some(&CandidateStatus::PendingSrl);
-        return LicenseInput::Present(facts(&c.parsed, over_limit_since, srl_pending));
-    }
-    let any = |s: CandidateStatus| sel.statuses.values().any(|v| *v == s);
+    let any = |s: CandidateStatus| judged.iter().any(|(_, ex)| *ex == Some(s));
     if any(CandidateStatus::Revoked) {
         LicenseInput::Invalid(LicenseInvalidity::Revoked)
     } else if any(CandidateStatus::InstallMismatch) {
@@ -152,5 +123,52 @@ pub fn license_input(
         LicenseInput::Invalid(LicenseInvalidity::SignatureInvalid)
     } else {
         LicenseInput::Absent
+    }
+}
+
+/// Every candidate is judged on its own; nothing is looked up by id, so a duplicate id
+/// can neither lend its eligibility to nor take it from another candidate.
+pub fn select_effective(
+    cands: &[Candidate],
+    srl: Option<&ParsedSrl>,
+    install_id: Uuid,
+    t_eval: Timestamp,
+) -> Selection {
+    let judged: Vec<Judged<'_>> = cands
+        .iter()
+        .map(|c| (c, exclusion(c, srl, install_id, t_eval)))
+        .collect();
+    let effective = newest(judged.iter().filter(|(_, ex)| ex.is_none())).map(|(c, _)| *c);
+    let status_of = |c: &Candidate, ex: Option<CandidateStatus>| {
+        ex.unwrap_or(if effective.is_some_and(|e| std::ptr::eq(e, c)) {
+            CandidateStatus::Effective
+        } else {
+            CandidateStatus::Superseded
+        })
+    };
+    let statuses = judged
+        .iter()
+        .fold(BTreeMap::new(), |mut statuses, (c, ex)| {
+            let status = status_of(c, *ex);
+            statuses
+                .entry(c.id())
+                .and_modify(|s: &mut CandidateStatus| *s = (*s).min(status))
+                .or_insert(status);
+            statuses
+        });
+    Selection {
+        input: input_for(&judged, effective),
+        effective: effective.map(|c| c.parsed.clone()),
+        statuses,
+    }
+}
+
+pub fn license_input(sel: &Selection, over_limit_since: Option<Timestamp>) -> LicenseInput {
+    match &sel.input {
+        LicenseInput::Present(f) => LicenseInput::Present(LicenseFacts {
+            over_limit_since,
+            ..f.clone()
+        }),
+        other => other.clone(),
     }
 }

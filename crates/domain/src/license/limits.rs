@@ -123,15 +123,37 @@ pub enum LimitOutcome {
 /// Without an `auto_router` entitlement each capability may be held by one auto router.
 const UNLICENSED_AUTO_ROUTER_CAP: u64 = 1;
 
-/// `after` holds counter values after this write's increment; absent counters count as 0.
+/// Counter values after the write's increment. The four core rows always exist in
+/// `license_usage`, so they are required fields; an auto-router capability missing from
+/// the map fails closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageAfter {
+    pub users: u64,
+    pub orgs: u64,
+    pub teams: u64,
+    pub idp_users: u64,
+    pub auto_router: BTreeMap<String, u64>,
+}
+
+impl UsageAfter {
+    fn value(&self, counter: &LimitCounter) -> Option<u64> {
+        match counter {
+            LimitCounter::Users => Some(self.users),
+            LimitCounter::Orgs => Some(self.orgs),
+            LimitCounter::Teams => Some(self.teams),
+            LimitCounter::IdpUsers => Some(self.idp_users),
+            LimitCounter::AutoRouter(capability) => self.auto_router.get(capability).copied(),
+        }
+    }
+}
+
 /// `limits = None` is community: no limits apply except the unlicensed auto-router cap.
 pub fn limit_outcome(
     point: &LimitPoint,
-    after: &BTreeMap<LimitCounter, u64>,
+    after: &UsageAfter,
     limits: Option<&Limits>,
     auto_router_entitled: bool,
 ) -> LimitOutcome {
-    let value = |c: &LimitCounter| after.get(c).copied().unwrap_or(0);
     let cap_of = |c: &LimitCounter| match c {
         LimitCounter::AutoRouter(_) => {
             (!auto_router_entitled).then_some(UNLICENSED_AUTO_ROUTER_CAP)
@@ -140,7 +162,7 @@ pub fn limit_outcome(
     };
     let exceeded = counters_for(point)
         .into_iter()
-        .find(|c| cap_of(c).is_some_and(|cap| value(c) > cap));
+        .find(|c| cap_of(c).is_some_and(|cap| after.value(c).is_none_or(|v| v > cap)));
     match exceeded {
         None => LimitOutcome::Allow,
         Some(counter) if point.hard() => LimitOutcome::Reject { counter },
@@ -149,12 +171,12 @@ pub fn limit_outcome(
 }
 
 /// Whether any core counter (`users`, `orgs`, `teams`) is above its limit (`over_limit_since`).
-pub fn over_limit(after_core: &BTreeMap<LimitCounter, u64>, limits: &Limits) -> bool {
-    [LimitCounter::Users, LimitCounter::Orgs, LimitCounter::Teams]
-        .iter()
-        .any(|c| {
-            limits
-                .cap(c)
-                .is_some_and(|cap| after_core.get(c).copied().unwrap_or(0) > cap)
-        })
+pub fn over_limit(after: &UsageAfter, limits: &Limits) -> bool {
+    [
+        (after.users, limits.max_users),
+        (after.orgs, limits.max_orgs),
+        (after.teams, limits.max_teams),
+    ]
+    .into_iter()
+    .any(|(value, cap)| cap.is_some_and(|cap| value > cap))
 }
