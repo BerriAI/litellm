@@ -1,7 +1,11 @@
 //! L2 response cache on Redis (design §8.5): `CacheStore` over the hash-tagged key
-//! `cache:{team:<id>}:<hex digest>`. The payload is opaque (ciphertext, D41); it is stored behind a
-//! 12-byte header of `stored_at_ms` and `ttl_s` (big endian) in one string, with `PX` as lifetime.
+//! `cache:{team:<id>}:<hex digest>`. The payload is opaque (ciphertext, D41); it is stored behind
+//! an 8-byte big-endian `stored_at_ms` in one string, with `PX` as lifetime, and `get` reports the
+//! lifetime still left (`PTTL`).
 
+use std::num::NonZeroU32;
+
+use bytes::Bytes;
 use litellm_ports::cache::{CacheEntry, CacheError, CacheKey, CacheStore};
 use redis::Value;
 
@@ -9,6 +13,8 @@ use crate::client::RedisClient;
 use crate::error::RedisError;
 use crate::keys::KeySpace;
 use crate::script::Script;
+
+const HEADER_LEN: usize = 8;
 
 /// [`CacheStore`] on Redis.
 pub struct RedisCache {
@@ -37,23 +43,23 @@ impl RedisCache {
 
 impl CacheStore for RedisCache {
     async fn get(&self, k: &CacheKey) -> Result<Option<CacheEntry>, CacheError> {
-        match self
+        let reply = self
             .client
             .eval(&self.get, &self.key(k), &[])
             .await
-            .map_err(cache_error)?
-        {
+            .map_err(cache_error)?;
+        match reply {
             Value::Nil => Ok(None),
-            Value::BulkString(raw) => decode(&raw).map(Some),
+            Value::Array(items) => match <[Value; 2]>::try_from(items) {
+                Ok([Value::BulkString(raw), Value::Int(pttl_ms)]) => decode(raw, pttl_ms),
+                _ => Err(CacheError::Corrupt),
+            },
             _ => Err(CacheError::Corrupt),
         }
     }
 
     async fn put(&self, k: &CacheKey, e: CacheEntry) -> Result<(), CacheError> {
-        if e.ttl_s == 0 {
-            return Ok(());
-        }
-        let ttl_ms = u64::from(e.ttl_s) * 1000;
+        let ttl_ms = u64::from(e.ttl_s.get()) * 1000;
         self.client
             .eval(
                 &self.put,
@@ -75,21 +81,27 @@ impl CacheStore for RedisCache {
 }
 
 fn encode(e: &CacheEntry) -> Vec<u8> {
-    let mut raw = Vec::with_capacity(12 + e.payload.len());
+    let mut raw = Vec::with_capacity(HEADER_LEN + e.payload.len());
     raw.extend_from_slice(&e.stored_at_ms.to_be_bytes());
-    raw.extend_from_slice(&e.ttl_s.to_be_bytes());
     raw.extend_from_slice(&e.payload);
     raw
 }
 
-fn decode(raw: &[u8]) -> Result<CacheEntry, CacheError> {
-    let (stored_at_ms, rest) = raw.split_first_chunk::<8>().ok_or(CacheError::Corrupt)?;
-    let (ttl_s, payload) = rest.split_first_chunk::<4>().ok_or(CacheError::Corrupt)?;
-    Ok(CacheEntry {
-        payload: bytes::Bytes::copy_from_slice(payload),
-        stored_at_ms: u64::from_be_bytes(*stored_at_ms),
-        ttl_s: u32::from_be_bytes(*ttl_s),
-    })
+/// The entry in `raw` with `pttl_ms` rounded up to whole seconds; `None` when no lifetime is left.
+fn decode(raw: Vec<u8>, pttl_ms: i64) -> Result<Option<CacheEntry>, CacheError> {
+    let (stored_at_ms, _) = raw
+        .split_first_chunk::<HEADER_LEN>()
+        .ok_or(CacheError::Corrupt)?;
+    let stored_at_ms = u64::from_be_bytes(*stored_at_ms);
+    let left_s = u64::try_from(pttl_ms).unwrap_or(0).div_ceil(1000);
+    let Some(ttl_s) = u32::try_from(left_s).ok().and_then(NonZeroU32::new) else {
+        return Ok(None);
+    };
+    Ok(Some(CacheEntry {
+        payload: Bytes::from(raw).split_off(HEADER_LEN),
+        stored_at_ms,
+        ttl_s,
+    }))
 }
 
 fn cache_error(error: RedisError) -> CacheError {

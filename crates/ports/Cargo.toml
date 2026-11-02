@@ -15,6 +15,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 bytes.workspace = true
+hex.workspace = true
 jiff.workspace = true
 rust_decimal.workspace = true
 ulid.workspace = true

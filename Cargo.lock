@@ -2428,6 +2428,7 @@ name = "litellm-ports"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "hex",
  "jiff",
  "litellm-domain",
  "litellm-util",
