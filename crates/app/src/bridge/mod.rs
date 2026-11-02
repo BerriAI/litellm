@@ -254,6 +254,30 @@ pub(crate) fn effort_request(value: &str) -> Option<EffortRequest> {
     }
 }
 
+/// An effort string for a target that takes it as is (chat, Responses): known tiers only, and
+/// only for a reasoning model; `none` to a model without reasoning is simply not sent.
+pub(crate) fn gated_effort(
+    effort: &str,
+    field: &str,
+    cx: &BridgeCx<'_>,
+    rec: &mut Recorder,
+) -> Result<Option<String>, BridgeError> {
+    match effort_request(effort) {
+        Some(EffortRequest::Off) if !cx.target_model_caps.reasoning => {
+            rec.mapped(field);
+            Ok(None)
+        }
+        Some(_) if cx.target_model_caps.reasoning => {
+            rec.mapped(field);
+            Ok(Some(effort.to_owned()))
+        }
+        _ => {
+            rec.unsupported(field)?;
+            Ok(None)
+        }
+    }
+}
+
 pub(crate) fn to_raw<T: Serialize + ?Sized>(
     value: &T,
     field: &str,
