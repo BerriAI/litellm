@@ -21,7 +21,7 @@ use litellm_infra_providers_core::retry_after::{MAX_RETRY_AFTER, retry_after};
 use litellm_infra_providers_core::stream::{
     Frame, MAX_NDJSON_LINE_BYTES, aws_event_frames, ndjson_frames, sse_frames,
 };
-use litellm_infra_providers_core::transport::Transport;
+use litellm_infra_providers_core::transport::{PodRoute, Transport};
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
     DeploymentView, ParamMatrix, ResolvedCredentials, UnsupportedParam, UpstreamError,
@@ -64,6 +64,11 @@ fn base_url(row: &DeploymentRow) -> Url {
     }
 }
 
+const NO_SESSION: PodRoute<'static> = PodRoute {
+    session: None,
+    attempt_index: 0,
+};
+
 fn loopback() -> UrlPolicy {
     let net: IpNet = "127.0.0.0/8".parse().unwrap();
     UrlPolicy::with_allowed(vec![net])
@@ -86,7 +91,7 @@ async fn send(
         base_url: &base,
         provider_params: &row.params.provider,
     };
-    let transport = Transport::new(http, global_policy, &view)?;
+    let transport = Transport::new(http, global_policy, &view, NO_SESSION)?;
     let url = base.join(path).unwrap();
     transport
         .send(get(url.as_str()), &Timeouts::default())
@@ -454,7 +459,7 @@ fn base_url_without_origin_is_a_server_error() {
         provider_params: &row.params.provider,
     };
     let http = HttpClients::new(HttpConfig::default()).unwrap();
-    let err = Transport::new(http, loopback(), &view).unwrap_err();
+    let err = Transport::new(http, loopback(), &view, NO_SESSION).unwrap_err();
     assert_eq!(err.class, UpstreamErrorClass::Server);
     assert!(!err.sent);
 }
@@ -471,7 +476,7 @@ async fn malformed_outbound_request_is_a_server_error() {
         provider_params: &row.params.provider,
     };
     let http = HttpClients::new(HttpConfig::default()).unwrap();
-    let transport = Transport::new(http, loopback(), &view).unwrap();
+    let transport = Transport::new(http, loopback(), &view, NO_SESSION).unwrap();
     let err = transport
         .send(get("/relative/only"), &Timeouts::default())
         .await
@@ -791,7 +796,7 @@ async fn org_deployment_connects_directly_with_the_checked_answer() {
         base_url: &base,
         provider_params: &org.params.provider,
     };
-    let transport = Transport::new(http, loopback(), &view).unwrap();
+    let transport = Transport::new(http, loopback(), &view, NO_SESSION).unwrap();
     let timeouts = Timeouts {
         connect: Duration::from_millis(200),
         ..Timeouts::default()
