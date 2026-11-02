@@ -31,7 +31,7 @@ use litellm_domain::cost::catalog::MAX_CATALOG_BYTES;
 use litellm_domain::keys::RotationPolicy;
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_infra_catalog::remote::{RefreshSourceConfig, RemoteCatalogSource, RetryPolicy};
-use litellm_infra_http::{HttpClients, HttpConfig};
+use litellm_infra_http::{HttpClients, HttpConfig, OrgHostnameTargets};
 use litellm_infra_postgres::billing::BillingConfig;
 use litellm_infra_postgres::durability::Durability;
 use litellm_infra_postgres::partitions::DEFAULT_LOCK_TIMEOUT;
@@ -192,10 +192,18 @@ impl BootstrapConfig {
     pub(crate) fn http_clients(&self) -> Result<HttpClients, ConfigError> {
         let defaults = HttpConfig::default();
         let http = &self.http;
+        let org_hostname_targets = http.egress.org_hostname_targets_behind_proxy;
+        if org_hostname_targets == OrgHostnameTargets::Refuse && http.proxy.is_none() {
+            return Err(invalid(
+                "http.egress.org_hostname_targets_behind_proxy",
+                "`refuse` requires http.proxy",
+            ));
+        }
         HttpClients::new(HttpConfig {
             connect_timeout: http.connect_timeout.unwrap_or(defaults.connect_timeout),
             request_timeout: http.request_timeout.unwrap_or(defaults.request_timeout),
             proxy: http.proxy.clone(),
+            org_hostname_targets,
             user_agent: http.user_agent.clone().unwrap_or(defaults.user_agent),
             ..defaults
         })
@@ -1341,6 +1349,14 @@ struct HttpSection {
     #[serde(deserialize_with = "de_opt_url")]
     proxy: Option<Url>,
     user_agent: Option<String>,
+    egress: EgressSection,
+}
+
+/// `[http.egress]`: how organization deployments leave the gateway (E-T5-2).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct EgressSection {
+    org_hostname_targets_behind_proxy: OrgHostnameTargets,
 }
 
 fn parse_secret_ref<E: de::Error>(raw: &str) -> Result<SecretRef, E> {

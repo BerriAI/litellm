@@ -4,10 +4,9 @@
 use bytes::Bytes;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_infra_http::{
-    ClientTimeouts, HttpClients, OutboundResponse, PoolKey, TlsProfile, UrlPolicy,
+    ClientTimeouts, Egress, HttpClients, OutboundResponse, PoolKey, TlsProfile, UrlPolicy,
 };
 use litellm_ports::provider::{DeploymentView, UpstreamError};
-use url::Url;
 
 use crate::error::transport_error;
 
@@ -19,15 +18,14 @@ pub struct Transport {
     http: HttpClients,
     key: PoolKey,
     policy: UrlPolicy,
-    /// An organization's deployment: its target is resolved and checked before every send, so
-    /// an outbound proxy is never the enforcement point (E-T5-1 ①).
-    org: Option<Url>,
+    egress: Egress,
 }
 
 impl Transport {
     /// `global_policy` applies to gateway-wide deployments only; an organization's deployment
-    /// reaches public addresses only, checked on every resolved address (E-T9-1 ⑦). The pool is
-    /// per deployment and refuses any origin but the deployment's own.
+    /// reaches public addresses only (E-T9-1 ⑦) and connects directly, never through the outbound
+    /// proxy, so the one lookup that is checked is the one connected to (E-T5-2). The pool is per
+    /// deployment and refuses any origin but the deployment's own.
     pub fn new(
         http: HttpClients,
         global_policy: UrlPolicy,
@@ -40,9 +38,14 @@ impl Transport {
             retry_after: None,
             sent: false,
         })?;
-        let (policy, org) = match d.row.owner_org {
-            None => (global_policy, None),
-            Some(_) => (UrlPolicy::public_only(), Some(d.base_url.clone())),
+        let (policy, egress) = match d.row.owner_org {
+            None => (global_policy, Egress::Configured),
+            Some(_) => {
+                let egress = http
+                    .org_egress(d.base_url)
+                    .map_err(|err| transport_error(&err))?;
+                (UrlPolicy::public_only(), egress)
+            }
         };
         let key = PoolKey {
             purpose: PURPOSE.to_owned(),
@@ -54,7 +57,7 @@ impl Transport {
             http,
             key,
             policy,
-            org,
+            egress,
         })
     }
 
@@ -65,19 +68,13 @@ impl Transport {
         req: http::Request<Bytes>,
         timeouts: &Timeouts,
     ) -> Result<OutboundResponse, UpstreamError> {
-        if let Some(target) = &self.org {
-            self.http
-                .check_target(target, &self.policy)
-                .await
-                .map_err(|err| transport_error(&err))?;
-        }
         let limits = ClientTimeouts {
             connect: timeouts.connect,
             total: None,
         };
         let client = self
             .http
-            .client_with_timeouts(self.key.clone(), self.policy.clone(), limits)
+            .client_with(self.key.clone(), self.policy.clone(), limits, self.egress)
             .map_err(|err| transport_error(&err))?;
         client.send(req).await.map_err(|err| transport_error(&err))
     }

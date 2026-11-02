@@ -26,8 +26,10 @@ pub struct HttpConfig {
     pub pool_idle_timeout: Duration,
     /// Maximum number of cached clients (least recently used are evicted).
     pub max_clients: usize,
-    /// Outbound proxy for all requests; the proxy resolves targets (D19).
+    /// Outbound proxy for `Egress::Configured` requests; the proxy resolves their targets (D19).
     pub proxy: Option<Url>,
+    /// Whether an organization deployment may name a host-name target while a proxy is set.
+    pub org_hostname_targets: OrgHostnameTargets,
     /// `User-Agent` header value.
     pub user_agent: String,
 }
@@ -41,6 +43,7 @@ impl fmt::Debug for HttpConfig {
             .field("pool_idle_timeout", &self.pool_idle_timeout)
             .field("max_clients", &self.max_clients)
             .field("proxy", &self.proxy.as_ref().and_then(PoolKey::origin_of))
+            .field("org_hostname_targets", &self.org_hostname_targets)
             .field("user_agent", &self.user_agent)
             .finish()
     }
@@ -54,9 +57,31 @@ impl Default for HttpConfig {
             pool_idle_timeout: Duration::from_secs(90),
             max_clients: 1024,
             proxy: None,
+            org_hostname_targets: OrgHostnameTargets::default(),
             user_agent: concat!("litellm-rust/", env!("CARGO_PKG_VERSION")).to_owned(),
         }
     }
+}
+
+/// Organization deployments always connect directly (E-T5-2): through a proxy the address
+/// checked could not be the address connected to. `Refuse` is for networks whose only way out
+/// is the proxy: while a proxy is configured, an organization host-name target is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrgHostnameTargets {
+    #[default]
+    Direct,
+    Refuse,
+}
+
+/// The route a pooled client takes out of the gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Egress {
+    /// Through `HttpConfig.proxy` when one is set (gateway-wide and system traffic).
+    Configured,
+    /// Never through the proxy: every resolved address passes the policy and is the one
+    /// connected to (organization deployments).
+    Direct,
 }
 
 /// A TLS client certificate chain and key (mTLS).
@@ -186,7 +211,7 @@ pub struct ClientTimeouts {
     pub total: Option<Duration>,
 }
 
-type CacheKey = (PoolKey, UrlPolicy, ClientTimeouts);
+type CacheKey = (PoolKey, UrlPolicy, ClientTimeouts, Egress);
 
 /// Factory and LRU cache of outbound clients; the only place reqwest clients are built.
 #[derive(Clone)]
@@ -223,6 +248,9 @@ impl HttpClients {
                 ));
             }
             reqwest::Proxy::all(proxy.as_str()).map_err(proxy_error)?;
+            tracing::warn!(
+                "outbound proxy configured: organization deployments connect directly, not through it"
+            );
         }
         let capacity = u64::try_from(cfg.max_clients)
             .map_err(|e| HttpError::Build(format!("max_clients: {e}")))?;
@@ -239,52 +267,46 @@ impl HttpClients {
             connect: self.cfg.connect_timeout,
             total: Some(self.cfg.request_timeout),
         };
-        self.client_with_timeouts(key, policy, timeouts)
+        self.client_with(key, policy, timeouts, Egress::Configured)
     }
 
-    /// Like `client`, with `timeouts` instead of the configured ones.
-    pub fn client_with_timeouts(
+    /// Like `client`, with `timeouts` instead of the configured ones and an explicit `egress`.
+    pub fn client_with(
         &self,
         key: PoolKey,
         policy: UrlPolicy,
         timeouts: ClientTimeouts,
+        egress: Egress,
     ) -> Result<OutboundClient, HttpError> {
         check_origin(&key.origin)?;
-        let cache_key = (key, policy, timeouts);
+        let cache_key = (key, policy, timeouts, egress);
         self.cache
             .try_get_with_by_ref(&cache_key, || self.build(&cache_key))
             .map_err(|e| (*e).clone())
     }
 
-    /// Checks `url` before a request when an outbound proxy is configured: the proxy resolves
-    /// request targets (D19), so the connector checks no target address. The host is resolved
-    /// with this factory's resolver and every answer must pass `policy`; a failed or empty lookup
-    /// is refused. Without a proxy only the URL is checked here, the connector checks each address.
-    pub async fn check_target(&self, url: &Url, policy: &UrlPolicy) -> Result<(), HttpError> {
-        policy.check_url(url)?;
-        let (Some(_), Some(Host::Domain(name))) = (&self.cfg.proxy, url.host()) else {
-            return Ok(());
-        };
-        let ips = self
-            .resolver
-            .lookup(name)
-            .await
-            .map_err(|e| HttpError::Connect(format!("target resolution failed: {e}")))?;
-        if ips.is_empty() {
-            return Err(PolicyViolation::NoAddresses.into());
+    /// The egress of an organization deployment targeting `url`: `Direct`, unless a proxy is
+    /// configured with `OrgHostnameTargets::Refuse` and `url` names a host (an IP literal still
+    /// goes direct after the address check).
+    pub fn org_egress(&self, url: &Url) -> Result<Egress, HttpError> {
+        match (&self.cfg.proxy, self.cfg.org_hostname_targets, url.host()) {
+            (Some(_), OrgHostnameTargets::Refuse, Some(Host::Domain(name))) => {
+                Err(PolicyViolation::HostnameBehindProxy(name.to_ascii_lowercase()).into())
+            }
+            _ => Ok(Egress::Direct),
         }
-        ips.into_iter()
-            .try_for_each(|ip| policy.check_ip(ip))
-            .map_err(HttpError::from)
     }
 
-    fn build(&self, (key, policy, timeouts): &CacheKey) -> Result<OutboundClient, HttpError> {
+    fn build(
+        &self,
+        (key, policy, timeouts, egress): &CacheKey,
+    ) -> Result<OutboundClient, HttpError> {
         let cfg = &self.cfg;
-        let proxy_host = cfg
-            .proxy
-            .as_ref()
-            .and_then(Url::host_str)
-            .map(str::to_owned);
+        let proxy = match egress {
+            Egress::Configured => cfg.proxy.as_ref(),
+            Egress::Direct => None,
+        };
+        let proxy_host = proxy.and_then(Url::host_str).map(str::to_owned);
         let resolver = PolicyResolver::new(policy.clone(), Arc::clone(&self.resolver), proxy_host);
         // `no_proxy` drops environment proxies: an `HTTP_PROXY` variable would otherwise route
         // requests past the resolver check.
@@ -298,7 +320,7 @@ impl HttpClients {
         if let Some(total) = timeouts.total {
             builder = builder.timeout(total);
         }
-        if let Some(proxy) = &cfg.proxy {
+        if let Some(proxy) = proxy {
             let proxy = reqwest::Proxy::all(proxy.as_str()).map_err(proxy_error)?;
             builder = builder.proxy(proxy);
         }
