@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 use litellm_app::admission::degrade::LocalLimiter;
-use litellm_app::billing::{Billing, Pricing};
+use litellm_app::billing::{Pricing, settle_item_partial};
 use litellm_domain::admission::headers::{RateLimitHeaders, render};
 use litellm_domain::admission::priority::{
     CapacityDim, DEFAULT_CLASS, DeploymentCapacity, GroupAdmission, class_limit, effective_class,
@@ -56,7 +56,7 @@ use super::limiter::{
     key_scope, limiter, permits, rates, redis_now_ms, request, scope_req, scope_state, utc_day,
     wait_until_elapsed, window,
 };
-use crate::infra_postgres::billing::{Ledger, dec, gpt4o, llm_detail, money, monthly};
+use crate::infra_postgres::billing::{Ledger, dec, gpt4o, llm_detail, money, monthly, settle_item};
 use crate::support::bounded;
 
 fn rejected_kind(outcome: &AdmitOutcome) -> Option<LimitKind> {
@@ -527,7 +527,6 @@ async fn d_t4() {
         let t = TestRedis::new("diff_d_t4").unwrap();
         let limiter = limiter(&t, PERMIT_TTL).await;
         let mut raw = t.connection().await.unwrap();
-        let billing = Billing::new(l.repo.clone(), InstanceId::new(Ulid::new()));
         let deployment = l.deployment().await;
         let entry = gpt4o();
         away_from_window_end(&mut raw).await;
@@ -557,8 +556,13 @@ async fn d_t4() {
         );
         let mut batch = l.batch(vec![l.budget(ScopeKind::Team, monthly("10.00"))], "0.50");
         batch.ops[0].deployment = Some(deployment);
-        let op = billing.admit(batch).await.unwrap().ops[0].clone();
-        let lease = billing.dispatch(&[op.id]).await.unwrap().lease;
+        let op = l.repo.admit(batch).await.unwrap().ops[0].clone();
+        let lease = l
+            .repo
+            .dispatch(&[op.id], InstanceId::new(Ulid::new()))
+            .await
+            .unwrap()
+            .lease;
 
         let evidence = PartialEvidence {
             observed_input: Some(1_200),
@@ -566,25 +570,23 @@ async fn d_t4() {
             safety_factor: SafetyFactor::DEFAULT,
             reason: PartialReason::ClientCancelled,
         };
-        let outcome = billing
-            .settle_partial(
-                Some(lease),
-                op.id,
-                evidence,
-                1_200,
-                llm_detail(&l, deployment, Usage::default()),
-                &Pricing {
-                    prices: &entry.lowered.prices,
-                    adjustments: &entry.lowered.adjustments,
-                    ctx: PricingContext {
-                        at: op.event_at,
-                        explicit_cache: false,
-                        price_version: l.price,
-                    },
+        let item = settle_item_partial(
+            op.id,
+            evidence,
+            1_200,
+            llm_detail(&l, deployment, Usage::default()),
+            &Pricing {
+                prices: &entry.lowered.prices,
+                adjustments: &entry.lowered.adjustments,
+                ctx: PricingContext {
+                    at: op.event_at,
+                    explicit_cache: false,
+                    price_version: l.price,
                 },
-            )
-            .await
-            .unwrap();
+            },
+        )
+        .unwrap();
+        let outcome = settle_item(&l, Some(lease), item).await.unwrap();
         assert!(
             matches!(
                 outcome,

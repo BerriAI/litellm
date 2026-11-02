@@ -41,6 +41,9 @@ pub enum EndpointFamily {
     Video,
     EvalRuns,
     AssistantRuns,
+    /// The fixed-cost accrual of provisioned throughput (PTU, design §8.16), not a call of any
+    /// endpoint: kept apart so it never counts as chat usage (plan D6).
+    Provisioned,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

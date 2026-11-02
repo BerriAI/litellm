@@ -1,19 +1,26 @@
-//! The billing service over the real ledger: the settlement-basis matrix (§8.7.1, §11), partial
-//! evidence (M1, M7), the price version fixed at admission (roadmap Review Focus 3), manual
-//! resolution and its permission (§8.7.1, R10), and budget adjustments (§8.11.3).
+//! Billing over the real ledger: the settlement items of the settlement-basis matrix (§8.7.1, §11)
+//! and of partial evidence (M1, M7), settled on the ledger and through `AdmissionService::settle`
+//! (P3 D4), the price version fixed at admission (roadmap Review Focus 3), manual resolution and
+//! its permission (§8.7.1, R10), and budget adjustments (§8.11.3).
 
 pub(crate) mod crash;
 mod live;
 mod recovery;
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::Timestamp;
-use litellm_app::billing::{Billing, Pricing, settlement_basis_for};
+use litellm_app::UlidGen;
+use litellm_app::admission::AdmissionShape;
+use litellm_app::billing::{
+    ManualResolution, Pricing, settle_item_for_end, settle_item_partial, settlement_basis_for,
+};
 use litellm_domain::authz::{Caller, KeyScope, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::billing::{
-    BillingOpState, CallEnd, PartialEvidence, PartialReason, SafetyFactor, SettlementBasis,
+    BillingEvent, BillingOpState, CallEnd, PartialEvidence, PartialReason, SafetyFactor,
+    SettlementBasis,
 };
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::catalog::CatalogEntry;
@@ -31,16 +38,19 @@ use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
 use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::billing::{AdmitError, BillingError, BillingRepo, Lease, SettleOutcome};
+use sqlx::PgPool;
 use ulid::Ulid;
 
+use crate::app::admission::e2e::{Setup, Stack};
 use crate::infra_postgres::billing::{
-    Ledger, Table, counted, dec, gpt4o, llm_detail, money, monthly, settlement, statement_counts,
+    Ledger, Table, counted, dec, gpt4o, llm_detail, money, monthly, settle_item, settlement,
+    statement_counts,
 };
 use crate::support::bounded;
 use litellm_test_suite::spans::SpanCapture;
 
-fn billing(l: &Ledger) -> Billing<PgBillingRepo> {
-    Billing::new(l.repo.clone(), InstanceId::new(Ulid::new()))
+fn resolution(l: &Ledger) -> ManualResolution<PgBillingRepo> {
+    ManualResolution::new(l.repo.clone(), InstanceId::new(Ulid::new()))
 }
 
 /// The admission-time pricing of `entry` for an operation admitted at `at`.
@@ -59,37 +69,67 @@ fn pricing<'a>(l: &Ledger, entry: &'a CatalogEntry, at: Timestamp) -> Pricing<'a
 /// An admitted and dispatched operation of `deployment` on a team budget of 10.00.
 async fn dispatched(
     l: &Ledger,
-    b: &Billing<PgBillingRepo>,
     bound: &str,
     deployment: DeploymentId,
 ) -> (OperationId, Timestamp, Lease) {
     let mut batch = l.batch(vec![l.budget(ScopeKind::Team, monthly("10.00"))], bound);
     batch.ops[0].deployment = Some(deployment);
-    let op = b.admit(batch).await.unwrap().ops[0].clone();
-    let lease = b.dispatch(&[op.id]).await.unwrap().lease;
+    let op = l.repo.admit(batch).await.unwrap().ops[0].clone();
+    let lease = l
+        .repo
+        .dispatch(&[op.id], InstanceId::new(Ulid::new()))
+        .await
+        .unwrap()
+        .lease;
     (op.id, op.event_at, lease)
 }
 
-async fn basis(l: &Ledger, op: OperationId) -> Option<String> {
+/// The settlement of `op` by how its call ended (`settle_item_for_end` on the ledger).
+async fn settle_end(
+    l: &Ledger,
+    lease: Option<Lease>,
+    op: OperationId,
+    end: CallEnd,
+    detail: UsageDetail,
+    pricing: &Pricing<'_>,
+) -> Result<SettleOutcome, BillingError> {
+    settle_item(l, lease, settle_item_for_end(op, end, detail, pricing)?).await
+}
+
+/// The settlement of `op` on partial evidence (`settle_item_partial` on the ledger).
+async fn settle_partial(
+    l: &Ledger,
+    lease: Option<Lease>,
+    op: OperationId,
+    e: PartialEvidence,
+    admitted_prompt: u64,
+    detail: UsageDetail,
+    pricing: &Pricing<'_>,
+) -> Result<SettleOutcome, BillingError> {
+    let item = settle_item_partial(op, e, admitted_prompt, detail, pricing)?;
+    settle_item(l, lease, item).await
+}
+
+async fn basis(pool: &PgPool, op: OperationId) -> Option<String> {
     sqlx::query_scalar!(
         "SELECT settlement_basis FROM billing_operations WHERE id = $1",
         to_uuid(op.ulid())
     )
-    .fetch_one(&l.pool)
+    .fetch_one(pool)
     .await
     .unwrap()
 }
 
 /// The `detail` and `evidence` of the spend event of `op`.
 async fn spend_event(
-    l: &Ledger,
+    pool: &PgPool,
     op: OperationId,
 ) -> (serde_json::Value, Option<serde_json::Value>) {
     let row = sqlx::query!(
         "SELECT detail, evidence FROM spend_events WHERE operation_id = $1",
         to_uuid(op.ulid())
     )
-    .fetch_one(&l.pool)
+    .fetch_one(pool)
     .await
     .unwrap();
     (row.detail, row.evidence)
@@ -103,7 +143,6 @@ fn applied(state: BillingOpState, amount: Money) -> SettleOutcome {
 async fn settlement_matrix_four_outcomes() {
     bounded(async {
         let l = Ledger::open("app_billing_settlement_matrix", 2).await;
-        let b = billing(&l);
         let entry = gpt4o();
         let deployment = l.deployment().await;
         let no_charge = CallEnd::ErrorBeforeCommit {
@@ -113,10 +152,10 @@ async fn settlement_matrix_four_outcomes() {
         // ProvenZero: a 429 and a 529 (overloaded) before the commit point, both declared
         // not billed by the adapter contract (R10).
         for status in [429u16, 529] {
-            let (op, at, lease) = dispatched(&l, &b, "0.50", deployment).await;
+            let (op, at, lease) = dispatched(&l, "0.50", deployment).await;
             assert_eq!(settlement_basis_for(no_charge), SettlementBasis::ProvenZero);
-            let outcome = b
-                .settle_end(
+            let outcome = settle_end(
+                &l,
                     Some(lease),
                     op,
                     no_charge,
@@ -130,7 +169,7 @@ async fn settlement_matrix_four_outcomes() {
                 applied(BillingOpState::Settled, Money::ZERO),
                 "{status}"
             );
-            assert_eq!(basis(&l, op).await.as_deref(), Some("proven_zero"), "{status}");
+            assert_eq!(basis(&l.pool, op).await.as_deref(), Some("proven_zero"), "{status}");
         }
 
         // PartialEvidence: a Claude Code cancelled stream.
@@ -141,15 +180,15 @@ async fn settlement_matrix_four_outcomes() {
             settlement_basis_for(cancelled),
             SettlementBasis::PartialEvidence
         );
-        let (op, at, lease) = dispatched(&l, &b, "0.50", deployment).await;
+        let (op, at, lease) = dispatched(&l, "0.50", deployment).await;
         let evidence = PartialEvidence {
             observed_input: Some(1200),
             forwarded_output: 300,
             safety_factor: SafetyFactor::DEFAULT,
             reason: PartialReason::ClientCancelled,
         };
-        let outcome = b
-            .settle_partial(
+        let outcome = settle_partial(
+                &l,
                 Some(lease),
                 op,
                 evidence,
@@ -163,8 +202,8 @@ async fn settlement_matrix_four_outcomes() {
             outcome,
             SettleOutcome::Applied { state: BillingOpState::Settled, amount } if amount > Money::ZERO
         ));
-        assert_eq!(basis(&l, op).await.as_deref(), Some("partial_evidence"));
-        let (detail, saved) = spend_event(&l, op).await;
+        assert_eq!(basis(&l.pool, op).await.as_deref(), Some("partial_evidence"));
+        let (detail, saved) = spend_event(&l.pool, op).await;
         assert_eq!(detail["llm"]["usage"]["input_uncached"], 1200);
         assert_eq!(detail["llm"]["usage"]["output_text"], 360);
         assert_eq!(detail["llm"]["usage"]["usage_source"], "estimated");
@@ -181,13 +220,14 @@ async fn settlement_matrix_four_outcomes() {
             settlement_basis_for(CallEnd::CompletedEstimated),
             SettlementBasis::ContractEstimated
         );
-        let (op, at, lease) = dispatched(&l, &b, "0.50", deployment).await;
+        let (op, at, lease) = dispatched(&l, "0.50", deployment).await;
         let estimate = Usage {
             input_uncached: 500,
             output_text: 50,
             ..Usage::estimated()
         };
-        b.settle_end(
+        settle_end(
+                &l,
             Some(lease),
             op,
             CallEnd::CompletedEstimated,
@@ -196,12 +236,13 @@ async fn settlement_matrix_four_outcomes() {
         )
         .await
         .unwrap();
-        assert_eq!(basis(&l, op).await.as_deref(), Some("contract_estimated"));
-        let (detail, _) = spend_event(&l, op).await;
+        assert_eq!(basis(&l.pool, op).await.as_deref(), Some("contract_estimated"));
+        let (detail, _) = spend_event(&l.pool, op).await;
         assert_eq!(detail["llm"]["usage"]["usage_source"], "estimated");
-        let (op2, at2, lease2) = dispatched(&l, &b, "0.50", deployment).await;
+        let (op2, at2, lease2) = dispatched(&l, "0.50", deployment).await;
         assert!(matches!(
-            b.settle_end(
+            settle_end(
+                &l,
                 Some(lease2),
                 op2,
                 CallEnd::CompletedEstimated,
@@ -212,7 +253,8 @@ async fn settlement_matrix_four_outcomes() {
             .unwrap_err(),
             BillingError::InvalidBatch(_)
         ));
-        b.settle_end(
+        settle_end(
+                &l,
             Some(lease2),
             op2,
             no_charge,
@@ -227,9 +269,10 @@ async fn settlement_matrix_four_outcomes() {
             settlement_basis_for(CallEnd::NoEvidence),
             SettlementBasis::Unknown
         );
-        let (uncertain, at, lease) = dispatched(&l, &b, "0.50", deployment).await;
+        let (uncertain, at, lease) = dispatched(&l, "0.50", deployment).await;
         assert_eq!(
-            b.settle_end(
+            settle_end(
+                &l,
                 Some(lease),
                 uncertain,
                 CallEnd::NoEvidence,
@@ -257,11 +300,11 @@ async fn settlement_matrix_four_outcomes() {
 async fn partial_without_reported_input_uses_admitted_prompt() {
     bounded(async {
         let l = Ledger::open("app_billing_partial_admitted_prompt", 2).await;
-        let b = billing(&l);
         let entry = gpt4o();
         let deployment = l.deployment().await;
-        let (op, at, lease) = dispatched(&l, &b, "0.50", deployment).await;
-        b.settle_partial(
+        let (op, at, lease) = dispatched(&l, "0.50", deployment).await;
+        settle_partial(
+            &l,
             Some(lease),
             op,
             PartialEvidence {
@@ -276,7 +319,7 @@ async fn partial_without_reported_input_uses_admitted_prompt() {
         )
         .await
         .unwrap();
-        let (detail, saved) = spend_event(&l, op).await;
+        let (detail, saved) = spend_event(&l.pool, op).await;
         assert_eq!(detail["llm"]["usage"]["input_uncached"], 900);
         assert_eq!(detail["llm"]["usage"]["output_text"], 12);
         assert_eq!(saved.unwrap()["observed_input"], serde_json::Value::Null);
@@ -289,10 +332,9 @@ async fn partial_without_reported_input_uses_admitted_prompt() {
 async fn price_version_fixed_at_admission() {
     bounded(async {
         let l = Ledger::open("app_billing_price_version", 2).await;
-        let b = billing(&l);
         let entry = gpt4o();
         let deployment = l.deployment().await;
-        let (op, at, lease) = dispatched(&l, &b, "0.50", deployment).await;
+        let (op, at, lease) = dispatched(&l, "0.50", deployment).await;
         // After admission a new override version prices the model at 0.
         sqlx::query!(
             r#"INSERT INTO price_override_versions (revision, content)
@@ -309,7 +351,8 @@ async fn price_version_fixed_at_admission() {
         let mut repriced = pricing(&l, &entry, at);
         repriced.ctx.price_version.overrides = OverridesRevision(1);
         assert!(matches!(
-            b.settle_end(
+            settle_end(
+                &l,
                 Some(lease),
                 op,
                 CallEnd::CompletedWithUsage,
@@ -320,16 +363,16 @@ async fn price_version_fixed_at_admission() {
             .unwrap_err(),
             BillingError::InvalidBatch(_)
         ));
-        let outcome = b
-            .settle_end(
-                Some(lease),
-                op,
-                CallEnd::CompletedWithUsage,
-                llm_detail(&l, deployment, usage),
-                &pricing(&l, &entry, at),
-            )
-            .await
-            .unwrap();
+        let outcome = settle_end(
+            &l,
+            Some(lease),
+            op,
+            CallEnd::CompletedWithUsage,
+            llm_detail(&l, deployment, usage),
+            &pricing(&l, &entry, at),
+        )
+        .await
+        .unwrap();
         let SettleOutcome::Applied { amount, .. } = outcome else {
             panic!("not applied: {outcome:?}");
         };
@@ -358,7 +401,7 @@ fn subject(user: UserId, role: Role, scope: RoleScope) -> Subject {
 async fn resolve_requires_billing_resolve_permission() {
     bounded(async {
         let l = Ledger::open("app_billing_resolve_permission", 2).await;
-        let b = billing(&l);
+        let b = resolution(&l);
         let entry = gpt4o();
         let deployment = l.deployment().await;
         let user = UserId::new(l.tenant.user);
@@ -374,8 +417,9 @@ async fn resolve_requires_billing_resolve_permission() {
             (subject(user, Role::Member, RoleScope::Team(team)), false),
         ];
         for (actor, allowed) in cases {
-            let (op, at, lease) = dispatched(&l, &b, "0.50", deployment).await;
-            b.settle_end(
+            let (op, at, lease) = dispatched(&l, "0.50", deployment).await;
+            settle_end(
+                &l,
                 Some(lease),
                 op,
                 CallEnd::NoEvidence,
@@ -415,8 +459,9 @@ async fn resolve_requires_billing_resolve_permission() {
         }
         // Not executed, by the billing admin: the reservation is released.
         let admin = subject(user, Role::BillingAdmin, RoleScope::Platform);
-        let (op, at, lease) = dispatched(&l, &b, "0.50", deployment).await;
-        b.settle_end(
+        let (op, at, lease) = dispatched(&l, "0.50", deployment).await;
+        settle_end(
+            &l,
             Some(lease),
             op,
             CallEnd::NoEvidence,
@@ -433,7 +478,7 @@ async fn resolve_requires_billing_resolve_permission() {
         );
         // A dispatched (in-flight) operation is never taken over by a resolution: the refusal
         // writes nothing and the owning gateway's settlement still succeeds.
-        let (live, at, live_lease) = dispatched(&l, &b, "0.50", deployment).await;
+        let (live, at, live_lease) = dispatched(&l, "0.50", deployment).await;
         let generation = || async {
             sqlx::query_scalar!(
                 "SELECT lease_generation FROM billing_operations WHERE id = $1",
@@ -470,7 +515,8 @@ async fn resolve_requires_billing_resolve_permission() {
             ..Usage::default()
         };
         assert!(matches!(
-            b.settle_end(
+            settle_end(
+                &l,
                 Some(live_lease),
                 live,
                 CallEnd::CompletedWithUsage,
@@ -514,18 +560,23 @@ async fn budget_adjustment_raises_available() {
     bounded(async {
         let cap = SpanCapture::install();
         let l = Ledger::open("app_billing_budget_adjustment", 2).await;
-        let b = billing(&l);
         let team = || vec![l.budget(ScopeKind::Team, monthly("1.00"))];
-        let first = b.admit(l.batch(team(), "1.00")).await.unwrap().ops[0].id;
-        let lease = b.dispatch(&[first]).await.unwrap().lease;
-        b.settle_one(
+        let first = l.repo.admit(l.batch(team(), "1.00")).await.unwrap().ops[0].id;
+        let lease = l
+            .repo
+            .dispatch(&[first], InstanceId::new(Ulid::new()))
+            .await
+            .unwrap()
+            .lease;
+        settle_item(
+            &l,
             Some(lease),
             settlement(&l, first, money("1.00"), SettlementBasis::Authoritative),
         )
         .await
         .unwrap();
         assert_eq!(
-            b.admit(l.batch(team(), "0.40")).await.unwrap_err(),
+            l.repo.admit(l.batch(team(), "0.40")).await.unwrap_err(),
             AdmitError::BudgetExceeded {
                 scope: l.scope(ScopeKind::Team),
                 available: Money::ZERO,
@@ -546,7 +597,7 @@ async fn budget_adjustment_raises_available() {
             )
             .await
             .unwrap();
-        b.admit(l.batch(team(), "0.40")).await.unwrap();
+        l.repo.admit(l.batch(team(), "0.40")).await.unwrap();
         let adjustments =
             sqlx::query!("SELECT amount, reason, actor_user_id FROM budget_adjustments")
                 .fetch_all(&l.pool)
@@ -636,22 +687,22 @@ async fn budget_adjustment_raises_available() {
     .await;
 }
 
-/// §8.7.1: `settle_end` refuses a partial end (it settles with its evidence through
-/// `settle_partial`), and a call never sent upstream (`NotInvoked`) settles at zero as
+/// §8.7.1: `settle_item_for_end` refuses a partial end (it settles with its evidence through
+/// `settle_item_partial`), and a call never sent upstream (`NotInvoked`) settles at zero as
 /// `proven_zero`.
 #[tokio::test]
-async fn settle_end_routes_partial_and_not_invoked_ends() {
+async fn settle_item_for_end_routes_partial_and_not_invoked_ends() {
     bounded(async {
         let l = Ledger::open("app_billing_end_routes", 2).await;
-        let b = billing(&l);
         let entry = gpt4o();
         let deployment = l.deployment().await;
-        let (op, at, lease) = dispatched(&l, &b, "0.50", deployment).await;
+        let (op, at, lease) = dispatched(&l, "0.50", deployment).await;
         let partial = CallEnd::Partial {
             reason: PartialReason::ClientCancelled,
         };
         assert_eq!(
-            b.settle_end(
+            settle_end(
+                &l,
                 Some(lease),
                 op,
                 partial,
@@ -663,18 +714,18 @@ async fn settle_end_routes_partial_and_not_invoked_ends() {
             BillingError::InvalidBatch("a partial call end settles with its evidence")
         );
         assert_eq!(l.state(op).await, "dispatched");
-        let outcome = b
-            .settle_end(
-                Some(lease),
-                op,
-                CallEnd::NotInvoked,
-                llm_detail(&l, deployment, Usage::default()),
-                &pricing(&l, &entry, at),
-            )
-            .await
-            .unwrap();
+        let outcome = settle_end(
+            &l,
+            Some(lease),
+            op,
+            CallEnd::NotInvoked,
+            llm_detail(&l, deployment, Usage::default()),
+            &pricing(&l, &entry, at),
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, applied(BillingOpState::Settled, Money::ZERO));
-        assert_eq!(basis(&l, op).await.as_deref(), Some("proven_zero"));
+        assert_eq!(basis(&l.pool, op).await.as_deref(), Some("proven_zero"));
         l.close().await;
     })
     .await;
@@ -687,7 +738,6 @@ async fn settle_end_routes_partial_and_not_invoked_ends() {
 async fn partial_evidence_and_pricing_by_detail_kind() {
     bounded(async {
         let l = Ledger::open("app_billing_detail_kinds", 2).await;
-        let b = billing(&l);
         let entry = gpt4o();
         let deployment = l.deployment().await;
         let evidence = || PartialEvidence {
@@ -709,18 +759,18 @@ async fn partial_evidence_and_pricing_by_detail_kind() {
             usage: Usage::default(),
         };
         for (detail, kind) in [(service, "service"), (storage, "storage")] {
-            let (op, at, lease) = dispatched(&l, &b, "0.50", deployment).await;
-            let outcome = b
-                .settle_partial(
-                    Some(lease),
-                    op,
-                    evidence(),
-                    900,
-                    detail,
-                    &pricing(&l, &entry, at),
-                )
-                .await
-                .unwrap();
+            let (op, at, lease) = dispatched(&l, "0.50", deployment).await;
+            let outcome = settle_partial(
+                &l,
+                Some(lease),
+                op,
+                evidence(),
+                900,
+                detail,
+                &pricing(&l, &entry, at),
+            )
+            .await
+            .unwrap();
             assert!(
                 matches!(
                     outcome,
@@ -729,7 +779,7 @@ async fn partial_evidence_and_pricing_by_detail_kind() {
                 ),
                 "{kind}: {outcome:?}"
             );
-            let (saved, _) = spend_event(&l, op).await;
+            let (saved, _) = spend_event(&l.pool, op).await;
             assert_eq!(saved[kind]["usage"]["input_uncached"], 1200, "{kind}");
             assert_eq!(saved[kind]["usage"]["output_text"], 360, "{kind}");
         }
@@ -738,9 +788,10 @@ async fn partial_evidence_and_pricing_by_detail_kind() {
             tool: McpToolId::new(Ulid::new()),
             calls: 1,
         };
-        let (op, at, lease) = dispatched(&l, &b, "0.50", deployment).await;
+        let (op, at, lease) = dispatched(&l, "0.50", deployment).await;
         assert_eq!(
-            b.settle_partial(
+            settle_partial(
+                &l,
                 Some(lease),
                 op,
                 evidence(),
@@ -753,7 +804,8 @@ async fn partial_evidence_and_pricing_by_detail_kind() {
             BillingError::InvalidBatch("a tool call has no metered usage")
         );
         assert_eq!(
-            b.settle_end(
+            settle_end(
+                &l,
                 Some(lease),
                 op,
                 CallEnd::CompletedWithUsage,
@@ -777,7 +829,7 @@ async fn partial_evidence_and_pricing_by_detail_kind() {
 async fn resolution_requires_a_user_behind_the_caller() {
     bounded(async {
         let l = Ledger::open("app_billing_resolve_callers", 2).await;
-        let b = billing(&l);
+        let b = resolution(&l);
         let entry = gpt4o();
         let deployment = l.deployment().await;
         let user = UserId::new(l.tenant.user);
@@ -800,8 +852,9 @@ async fn resolution_requires_a_user_behind_the_caller() {
                 caller,
                 grants: vec![grant],
             };
-            let (op, at, lease) = dispatched(&l, &b, "0.50", deployment).await;
-            b.settle_end(
+            let (op, at, lease) = dispatched(&l, "0.50", deployment).await;
+            settle_end(
+                &l,
                 Some(lease),
                 op,
                 CallEnd::NoEvidence,
@@ -851,13 +904,14 @@ async fn resolution_reports_unreachable_storage() {
     bounded(async {
         let l = Ledger::open("app_billing_resolve_down", 2).await;
         let quick = l.quick_pools().await;
-        let b = Billing::new(
+        let b = ManualResolution::new(
             PgBillingRepo::new(
                 &quick,
                 BillingConfig {
                     lease_ttl: Duration::from_secs(600),
                     accrual_lookback_days: 7,
                 },
+                Arc::new(UlidGen),
             ),
             InstanceId::new(Ulid::new()),
         );
@@ -879,6 +933,180 @@ async fn resolution_reports_unreachable_storage() {
         );
         quick.close().await.unwrap();
         l.close().await;
+    })
+    .await;
+}
+
+/// An admitted and dispatched one-operation call of `s`'s key, with the admission-time event time
+/// of its operation.
+async fn dispatched_call(s: &Stack) -> (litellm_app::admission::Ticket, OperationId, Timestamp) {
+    let p = s.principal().await;
+    let plan = s.plan(None);
+    let key = plan.ops[0].key;
+    let mut t = s
+        .service
+        .admit(&p, AdmissionShape::CALL, plan)
+        .await
+        .unwrap();
+    s.service.dispatch(&mut t, &[key]).await.unwrap();
+    let op = t.operation(&key).unwrap();
+    let at = t
+        .operations()
+        .iter()
+        .find(|admitted| admitted.id == op)
+        .unwrap()
+        .event_at;
+    (t, op, at)
+}
+
+/// The admission-time pricing of `entry` for a call of `s` admitted at `at`.
+fn stack_pricing<'a>(s: &Stack, entry: &'a CatalogEntry, at: Timestamp) -> Pricing<'a> {
+    Pricing {
+        prices: &entry.lowered.prices,
+        adjustments: &entry.lowered.adjustments,
+        ctx: PricingContext {
+            at,
+            explicit_cache: false,
+            price_version: s.price,
+        },
+    }
+}
+
+/// An LLM usage detail of `s`'s group and deployment.
+fn stack_detail(s: &Stack, usage: Usage) -> UsageDetail {
+    UsageDetail::Llm {
+        requested_group: s.group,
+        served_group: s.group,
+        deployment: s.deployment,
+        provider: "openai".to_owned(),
+        usage,
+        cache_hit: false,
+    }
+}
+
+/// D4: the item of a proven-zero end (a declared no-charge error before the commit point, a call
+/// never sent upstream) costs nothing and settles at zero as `proven_zero` through
+/// `AdmissionService::settle`; a partial end is refused before anything is written.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn settle_item_for_end_proven_zero_is_zero_cost() {
+    bounded(async {
+        let s = Stack::open("billing_item_proven_zero", Setup::default()).await;
+        let entry = gpt4o();
+        let cases = [
+            (
+                CallEnd::ErrorBeforeCommit {
+                    no_charge_declared: true,
+                },
+                BillingEvent::Settle {
+                    basis: SettlementBasis::ProvenZero,
+                },
+            ),
+            (CallEnd::NotInvoked, BillingEvent::SettleNotInvoked),
+        ];
+        for (end, event) in cases {
+            let (t, op, at) = dispatched_call(&s).await;
+            let partial = CallEnd::Partial {
+                reason: PartialReason::ClientCancelled,
+            };
+            assert_eq!(
+                settle_item_for_end(
+                    op,
+                    partial,
+                    stack_detail(&s, Usage::default()),
+                    &stack_pricing(&s, &entry, at),
+                )
+                .unwrap_err(),
+                BillingError::InvalidBatch("a partial call end settles with its evidence")
+            );
+            let item = settle_item_for_end(
+                op,
+                end,
+                stack_detail(&s, Usage::default()),
+                &stack_pricing(&s, &entry, at),
+            )
+            .unwrap();
+            assert_eq!((item.op, &item.event), (op, &event), "{end:?}");
+            assert_eq!(item.cost.total, Money::ZERO, "{end:?}");
+            assert_eq!(item.cost.price_version, s.price, "{end:?}");
+            assert!(item.evidence.is_none(), "{end:?}");
+            let settled = s.service.settle(t, vec![item], 0).await.unwrap();
+            assert_eq!(
+                settled.items[0].outcome,
+                applied(BillingOpState::Settled, Money::ZERO),
+                "{end:?}"
+            );
+            assert_eq!(
+                basis(&s.fx.h.pool, op).await.as_deref(),
+                Some("proven_zero"),
+                "{end:?}"
+            );
+        }
+        s.close().await;
+    })
+    .await;
+}
+
+/// M1 through `AdmissionService::settle` (D4): the item of a cut stream prices the upstream's
+/// reported input (1200) and the forwarded output times the safety factor (300 → 360), records
+/// an estimated usage source, and carries its evidence into the spend event; without a reported
+/// input the admitted prompt (900) is used.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn settle_item_partial_prices_partial_usage() {
+    bounded(async {
+        let s = Stack::open("billing_item_partial", Setup::default()).await;
+        let entry = gpt4o();
+        let cases = [(Some(1200), 300, 1200, 360), (None, 10, 900, 12)];
+        for (observed_input, forwarded_output, input, output) in cases {
+            let (t, op, at) = dispatched_call(&s).await;
+            let evidence = PartialEvidence {
+                observed_input,
+                forwarded_output,
+                safety_factor: SafetyFactor::DEFAULT,
+                reason: PartialReason::ClientCancelled,
+            };
+            let item = settle_item_partial(
+                op,
+                evidence,
+                900,
+                stack_detail(&s, Usage::default()),
+                &stack_pricing(&s, &entry, at),
+            )
+            .unwrap();
+            assert_eq!(
+                item.event,
+                BillingEvent::Settle {
+                    basis: SettlementBasis::PartialEvidence
+                }
+            );
+            assert!(item.cost.total > Money::ZERO);
+            let settled = s.service.settle(t, vec![item], input).await.unwrap();
+            assert!(matches!(
+                settled.items[0].outcome,
+                SettleOutcome::Applied { state: BillingOpState::Settled, amount }
+                    if amount > Money::ZERO
+            ));
+            assert_eq!(
+                basis(&s.fx.h.pool, op).await.as_deref(),
+                Some("partial_evidence")
+            );
+            let (detail, saved) = spend_event(&s.fx.h.pool, op).await;
+            assert_eq!(detail["llm"]["usage"]["input_uncached"], input);
+            assert_eq!(detail["llm"]["usage"]["output_text"], output);
+            assert_eq!(detail["llm"]["usage"]["usage_source"], "estimated");
+            let saved = saved.unwrap();
+            assert_eq!(
+                saved["observed_input"],
+                serde_json::to_value(observed_input).unwrap()
+            );
+            assert_eq!(saved["forwarded_output"], forwarded_output);
+            assert_eq!(
+                saved["safety_factor"],
+                serde_json::to_value(SafetyFactor::DEFAULT).unwrap()
+            );
+        }
+        s.close().await;
     })
     .await;
 }

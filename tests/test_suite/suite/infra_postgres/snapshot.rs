@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
+use litellm_app::UlidGen;
 use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::credential::CredentialKind;
@@ -424,7 +426,7 @@ async fn soft_deleted_team_is_excluded() {
 async fn catalog_load_document_of_unknown_id_is_not_found() {
     bounded(async {
         let h = harness("snapshot_catalog_not_found").await;
-        let store = PgCatalogStore::new(&h.pools);
+        let store = PgCatalogStore::new(&h.pools, Arc::new(UlidGen));
         let id = CatalogVersionId::new(Ulid::new());
         assert_eq!(
             store.load_document(id).await.unwrap_err(),

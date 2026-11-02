@@ -20,6 +20,7 @@ use litellm_ports::billing::{
     AdmissionBatch, AdmitError, Admitted, AdmittedOp, BillingError, BudgetScope, Lease,
     OperationKey, OperationSpec, PeriodAnchor,
 };
+use litellm_ports::clock::IdGen;
 use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -56,11 +57,11 @@ struct OpColumns {
 }
 
 impl OpColumns {
-    fn of(b: &AdmissionBatch) -> Result<OpColumns, AdmitError> {
+    fn of(b: &AdmissionBatch, ids: &dyn IdGen) -> Result<OpColumns, AdmitError> {
         let mut c = OpColumns::default();
         for op in &b.ops {
-            c.ids.push(to_uuid(ulid::Ulid::new()));
-            c.event_ids.push(to_uuid(ulid::Ulid::new()));
+            c.ids.push(to_uuid(ids.ulid()));
+            c.event_ids.push(to_uuid(ids.ulid()));
             c.attempt.push(i32::from(op.key.attempt_index));
             c.part.push(i64::from(op.key.part_index));
             c.slot.push(i32::from(op.key.slot.0));
@@ -225,6 +226,7 @@ enum S1Outcome {
 
 pub(super) async fn admit(
     pool: &PgPool,
+    ids: &dyn IdGen,
     cfg: BillingConfig,
     b: AdmissionBatch,
     n: &mut Statements,
@@ -233,7 +235,7 @@ pub(super) async fn admit(
         return Ok(Admitted { ops: Vec::new() });
     }
     let coverage = validate(&b)?;
-    let cols = OpColumns::of(&b)?;
+    let cols = OpColumns::of(&b, ids)?;
     let ttl_us = duration_to_micros(cfg.lease_ttl).map_err(persistence)?;
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;

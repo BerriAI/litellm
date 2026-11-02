@@ -4,11 +4,15 @@
 //! statement budgets and the uncertain backlog across recovery cycles.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 use jiff::Timestamp;
-use litellm_app::billing::{Billing, LeaseKeeper, RecoveryConfig, RecoveryLoop, worker_is_gone};
+use litellm_app::UlidGen;
+use litellm_app::billing::{
+    LeaseKeeper, ManualResolution, RecoveryConfig, RecoveryLoop, worker_is_gone,
+};
 use litellm_app::ops::{PgHealthFeed, PgHealthReceiver, PostgresHealth};
 use litellm_domain::authz::{Role, RoleScope};
 use litellm_domain::billing::{
@@ -57,6 +61,7 @@ pub(super) fn repo_with(l: &Ledger, ttl: Duration) -> PgBillingRepo {
             lease_ttl: ttl,
             accrual_lookback_days: 7,
         },
+        Arc::new(UlidGen),
     )
 }
 
@@ -929,6 +934,7 @@ async fn lease_keeper_rides_out_unreachable_storage() {
                 lease_ttl: TTL,
                 accrual_lookback_days: 7,
             },
+            Arc::new(UlidGen),
         );
         let deployment = l.deployment().await;
         let (op, _, lease) = dispatched_on(&repo, &l, "0.50", deployment).await;
@@ -966,6 +972,7 @@ async fn recovery_logs_and_retries_failed_passes() {
                 lease_ttl: ttl,
                 accrual_lookback_days: 7,
             },
+            Arc::new(UlidGen),
         );
         let (feed, health) = PgHealthFeed::channel();
         feed.send(PostgresHealth::Ok);
@@ -1032,7 +1039,7 @@ async fn resolution_refuses_a_dispatched_operation_even_with_an_expired_lease() 
         .await
         .unwrap();
         assert!(expired);
-        let b = Billing::new(repo.clone(), InstanceId::new(Ulid::new()));
+        let b = ManualResolution::new(repo.clone(), InstanceId::new(Ulid::new()));
         let admin = subject(
             UserId::new(l.tenant.user),
             Role::BillingAdmin,
