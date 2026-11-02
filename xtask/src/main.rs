@@ -242,12 +242,8 @@ fn run_ttfb_probe_args(args: ProbeArgs) -> Result<(), XtaskError> {
         })
         .transpose()?;
     let config = ProbeConfig {
-        gateway: args.gateway,
-        direct: args.direct,
-        rate: args.rate,
-        duration: args.duration,
-        model: args.model,
         api_key,
+        ..args.config
     };
     let report = tokio::runtime::Runtime::new()?.block_on(run_ttfb_probe(&config))?;
     write_report(&args.out, &config, &report)
