@@ -171,8 +171,48 @@ pub enum BillingError {
     /// No `budget_accounts` row has this natural key (an adjustment never creates one).
     #[error("budget account {0} not found")]
     AccountNotFound(String),
+    /// A renewal found none of its operations still held under the lease, or one of them taken
+    /// over by a later generation (D7): the holder stops renewing and settles late results with
+    /// `submit_evidence`.
+    #[error("the lease was lost")]
+    LeaseLost,
     #[error("persistence error: {0}")]
     Persistence(String),
+}
+
+/// A reserved or dispatched operation whose lease expired, as claimed by recovery (D8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpiredOp {
+    pub id: OperationId,
+    pub state: BillingOpState,
+    pub contract: SettlementContract,
+    /// The lease generation recovery observed; `expire` presents it.
+    pub generation: u64,
+    /// The instance holding the lease (`None`: a reserved operation never dispatched).
+    pub lease_owner: Option<InstanceId>,
+    pub org: OrgId,
+    pub deployment: Option<DeploymentId>,
+}
+
+/// What recovery did with an expired operation (§8.7.1 `LeaseExpired`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpireOutcome {
+    /// A reserved operation: cancelled, its reservations released.
+    Cancelled,
+    /// A dispatched metered operation: uncertain, its reservations kept.
+    Uncertain,
+    /// A dispatched price-contract operation: settled at the price-table amount as
+    /// `Authoritative`.
+    SettledByContract,
+}
+
+/// The uncertain backlogs over their thresholds (D9).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BacklogSnapshot {
+    /// `(org, deployment)` pairs whose uncertain count exceeds the organization threshold.
+    pub blocked_pairs: BTreeSet<(OrgId, DeploymentId)>,
+    /// Deployments whose uncertain count over all organizations exceeds the platform threshold.
+    pub blocked_deployments: BTreeSet<DeploymentId>,
 }
 
 /// One operation's settlement event with the metered usage and its priced cost.
@@ -346,4 +386,40 @@ pub trait BillingRepo: Send + Sync {
         &self,
         op: OperationId,
     ) -> impl Future<Output = Result<OperationScope, BillingError>> + Send;
+
+    /// Extends the lease of the request's operations by the lease TTL from PostgreSQL's clock
+    /// (D7): dispatched ones still held by `lease` and reserved ones not yet dispatched (attached
+    /// operations of the same request). Returns the new `lease_until`; `LeaseLost` when nothing
+    /// was renewed or a later generation took one of them over.
+    fn renew(
+        &self,
+        ops: &[OperationId],
+        lease: Lease,
+    ) -> impl Future<Output = Result<jiff::Timestamp, BillingError>> + Send;
+
+    /// Up to `limit` reserved (and, unless `skip_dispatched`, dispatched) operations whose
+    /// lease expired, oldest lease first, skipping rows locked by other transactions (D8).
+    fn claim_expired(
+        &self,
+        limit: u32,
+        skip_dispatched: bool,
+    ) -> impl Future<Output = Result<Vec<ExpiredOp>, BillingError>> + Send;
+
+    /// Takes over the expired lease of `op` for `owner` (generation + 1) when its generation is
+    /// still `observed_generation` and the domain allows recovery (`billing::take_over`), and
+    /// applies `LeaseExpired` in the same transaction through the settlement engine.
+    fn expire(
+        &self,
+        op: OperationId,
+        observed_generation: u64,
+        owner: InstanceId,
+    ) -> impl Future<Output = Result<ExpireOutcome, BillingError>> + Send;
+
+    /// The `(org, deployment)` pairs over `org_threshold` and the deployments over
+    /// `platform_threshold` uncertain operations (D9).
+    fn backlog(
+        &self,
+        org_threshold: u64,
+        platform_threshold: u64,
+    ) -> impl Future<Output = Result<BacklogSnapshot, BillingError>> + Send;
 }

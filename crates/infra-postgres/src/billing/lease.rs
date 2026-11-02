@@ -1,0 +1,165 @@
+//! Leases and the uncertain backlog (design §8.7; plan D7–D9): renewal by the lease holder, the
+//! recovery claim of expired leases and the backlog thresholds read by admission. Each is one
+//! statement; the recovery transition itself (`expire`) goes through the settlement engine.
+
+use std::collections::BTreeSet;
+
+use litellm_domain::billing::{BillingOpState, SettlementContract};
+use litellm_domain::ids::{DeploymentId, InstanceId, OperationId, OrgId};
+use litellm_ports::billing::{BacklogSnapshot, BillingError, ExpiredOp, Lease};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::{BillingConfig, Statements, generation_of, parse_state, persistence};
+use crate::error::DbError;
+use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros};
+
+/// One statement: the request's operations still held under `lease` (dispatched, same owner and
+/// generation) and its reserved operations not yet dispatched (no owner: attached operations
+/// admitted with the request) are locked in id order and get `lease_until = clock_timestamp() +
+/// ttl` (D7). `LeaseLost` when nothing was renewed or any of the operations carries a later
+/// generation (taken over by recovery or a resolution).
+pub(super) async fn renew(
+    pool: &PgPool,
+    cfg: BillingConfig,
+    ops: &[OperationId],
+    lease: Lease,
+    n: &mut Statements,
+) -> Result<jiff::Timestamp, BillingError> {
+    let ids: Vec<Uuid> = ops.iter().map(|op| to_uuid(op.ulid())).collect();
+    let ttl_us = duration_to_micros(cfg.lease_ttl).map_err(persistence)?;
+    let generation = i64::try_from(lease.generation)
+        .map_err(|_| persistence(DbError::IntegerOutOfRange("lease_generation")))?;
+    n.sent();
+    let row = sqlx::query!(
+        r#"WITH locked AS (
+             SELECT id FROM billing_operations
+              WHERE id = ANY($1)
+                AND ((state = 'dispatched' AND lease_generation = $2 AND lease_owner = $3)
+                     OR (state = 'reserved' AND lease_owner IS NULL))
+              ORDER BY id
+                FOR UPDATE),
+           up AS (
+             UPDATE billing_operations o
+                SET lease_until = clock_timestamp() + $4::bigint * interval '1 microsecond'
+               FROM locked
+              WHERE o.id = locked.id
+             RETURNING o.lease_until)
+           SELECT (SELECT count(*) FROM up) AS "renewed!",
+                  (SELECT (extract(epoch FROM max(lease_until)) * 1000000)::bigint FROM up)
+                    AS "until_us?",
+                  (SELECT count(*) FROM billing_operations
+                    WHERE id = ANY($1) AND lease_generation > $2) AS "taken!""#,
+        &ids,
+        generation,
+        to_uuid(lease.owner.ulid()),
+        ttl_us
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(persistence)?;
+    match (row.renewed, row.until_us, row.taken) {
+        (1.., Some(until), 0) => ts_from_micros(until).map_err(persistence),
+        _ => Err(BillingError::LeaseLost),
+    }
+}
+
+/// One statement: up to `limit` reserved (and, unless `skip_dispatched`, dispatched) operations
+/// whose `lease_until` is before PostgreSQL's clock, oldest lease first, `FOR UPDATE SKIP LOCKED`
+/// so rows being settled or expired elsewhere are passed over (D8).
+pub(super) async fn claim_expired(
+    pool: &PgPool,
+    limit: u32,
+    skip_dispatched: bool,
+    n: &mut Statements,
+) -> Result<Vec<ExpiredOp>, BillingError> {
+    let states: Vec<String> = if skip_dispatched {
+        vec![BillingOpState::Reserved.name().to_owned()]
+    } else {
+        vec![
+            BillingOpState::Reserved.name().to_owned(),
+            BillingOpState::Dispatched.name().to_owned(),
+        ]
+    };
+    n.sent();
+    let rows = sqlx::query!(
+        "SELECT id, state, settlement_contract, lease_generation, lease_owner, org_id,
+                deployment_id
+           FROM billing_operations
+          WHERE state = ANY($1) AND lease_until < clock_timestamp()
+          ORDER BY lease_until
+          LIMIT $2
+            FOR UPDATE SKIP LOCKED",
+        &states,
+        i64::from(limit)
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(persistence)?;
+    rows.into_iter()
+        .map(|row| {
+            let contract: SettlementContract = row.settlement_contract.parse().map_err(|_| {
+                persistence(DbError::Unreadable {
+                    column: "billing_operations.settlement_contract",
+                    value: row.settlement_contract.clone(),
+                })
+            })?;
+            Ok(ExpiredOp {
+                id: OperationId::new(from_uuid(row.id)),
+                state: parse_state(&row.state).map_err(persistence)?,
+                contract,
+                generation: generation_of(row.lease_generation)?,
+                lease_owner: row.lease_owner.map(|id| InstanceId::new(from_uuid(id))),
+                org: OrgId::new(from_uuid(row.org_id)),
+                deployment: row.deployment_id.map(|id| DeploymentId::new(from_uuid(id))),
+            })
+        })
+        .collect()
+}
+
+/// One statement: the backlog rows over the organization threshold and the deployments whose
+/// total over all organizations exceeds the platform threshold (D9; "over" is strictly greater).
+pub(super) async fn backlog(
+    pool: &PgPool,
+    org_threshold: u64,
+    platform_threshold: u64,
+    n: &mut Statements,
+) -> Result<BacklogSnapshot, BillingError> {
+    let threshold = |t: u64| {
+        i64::try_from(t).map_err(|_| persistence(DbError::IntegerOutOfRange("backlog threshold")))
+    };
+    let (org_threshold, platform_threshold) =
+        (threshold(org_threshold)?, threshold(platform_threshold)?);
+    n.sent();
+    let rows = sqlx::query!(
+        r#"SELECT org_id, deployment_id, org_blocked AS "org_blocked!",
+                  platform_blocked AS "platform_blocked!"
+             FROM (SELECT org_id, deployment_id, uncertain_count > $1::bigint AS org_blocked,
+                          sum(uncertain_count) OVER (PARTITION BY deployment_id) > $2::bigint
+                            AS platform_blocked
+                     FROM billing_backlog
+                    WHERE uncertain_count > 0) b
+            WHERE org_blocked OR platform_blocked"#,
+        org_threshold,
+        platform_threshold
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(persistence)?;
+    let mut snapshot = BacklogSnapshot {
+        blocked_pairs: BTreeSet::new(),
+        blocked_deployments: BTreeSet::new(),
+    };
+    for row in rows {
+        let deployment = DeploymentId::new(from_uuid(row.deployment_id));
+        if row.org_blocked {
+            snapshot
+                .blocked_pairs
+                .insert((OrgId::new(from_uuid(row.org_id)), deployment));
+        }
+        if row.platform_blocked {
+            snapshot.blocked_deployments.insert(deployment);
+        }
+    }
+    Ok(snapshot)
+}

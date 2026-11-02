@@ -534,16 +534,47 @@ fn roles_slot_and_serde() {
 }
 
 #[test]
-fn only_an_uncertain_operation_can_be_taken_over() {
+fn take_over_rules_by_taker() {
+    let refused = |state: S| {
+        Err(InvalidTransition {
+            from: state.name(),
+            event: "take_over",
+        })
+    };
     for state in STATES {
-        let expected = if state == S::Uncertain {
+        // A manual resolution takes over only an uncertain operation (E-T10-2).
+        let manual = if state == S::Uncertain {
             Ok(())
         } else {
-            Err(InvalidTransition {
-                from: state.name(),
-                event: "take_over",
-            })
+            refused(state)
         };
-        assert_eq!(take_over(state), expected, "{state:?}");
+        assert_eq!(take_over(state, TakeOver::Resolution), manual, "{state:?}");
+        // Recovery takes over a reserved or dispatched operation whose lease expired (D8).
+        let expired = if matches!(state, S::Reserved | S::Dispatched) {
+            Ok(())
+        } else {
+            refused(state)
+        };
+        assert_eq!(
+            take_over(
+                state,
+                TakeOver::Recovery {
+                    lease_expired: true
+                }
+            ),
+            expired,
+            "{state:?}"
+        );
+        // A live lease is never taken over by recovery.
+        assert_eq!(
+            take_over(
+                state,
+                TakeOver::Recovery {
+                    lease_expired: false
+                }
+            ),
+            refused(state),
+            "{state:?}"
+        );
     }
 }

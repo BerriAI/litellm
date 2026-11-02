@@ -4,31 +4,35 @@
 //! structure of D3 (adr_007 §1 caps, `BEGIN` counted, `COMMIT` not). The span of each
 //! transaction (`billing.admit_txn`, `billing.dispatch_txn`, `billing.settle_txn`,
 //! `billing.rebound_txn`, `billing.abort_txn`, `billing.accrue_txn`, `billing.evidence_txn`,
-//! `billing.take_over_txn`, `billing.resolve_txn`, `billing.adjust_txn`) records
+//! `billing.take_over_txn`, `billing.resolve_txn`, `billing.adjust_txn`, `billing.renew_txn`,
+//! `billing.claim_txn`, `billing.expire_txn`, `billing.backlog_txn`) records
 //! `db.statements`, `db.statements_after_lock` (statements after the `budget_accounts` lock) and
 //! `db.lock_held_us` (from the return of the locking statement to the end of the transaction;
 //! absent when no account was locked).
 
 mod admit;
+mod lease;
 mod settle;
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use litellm_domain::billing::{
-    BillingEvent, BillingOpState, SettlementBasis, take_over as domain_take_over,
+    BillingEvent, BillingOpState, SettlementBasis, TakeOver, take_over as domain_take_over,
 };
 use litellm_domain::cost::apply::CostBreakdown;
 use litellm_domain::cost::bound::UpperBound;
 use litellm_domain::ids::{
     DeploymentId, EventId, InstanceId, OperationId, OrgId, ProjectId, TeamId, UserId,
 };
+use litellm_domain::limits::ScopeKind;
 use litellm_domain::limits::account::{AccountKey, account_id};
 use litellm_domain::money::Money;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::{
-    Accrual, AdmissionBatch, AdmitError, Admitted, BillingError, BillingRepo, Dispatched, Lease,
-    OperationScope, SettleOutcome, Settled, SettlementBatch,
+    Accrual, AdmissionBatch, AdmitError, Admitted, BacklogSnapshot, BillingError, BillingRepo,
+    Dispatched, ExpireOutcome, ExpiredOp, Lease, OperationScope, SettleOutcome, Settled,
+    SettlementBatch,
 };
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use sqlx::PgPool;
@@ -129,7 +133,7 @@ impl BillingRepo for PgBillingRepo {
     async fn admit(&self, b: AdmissionBatch) -> Result<Admitted, AdmitError> {
         let span = txn_span!("billing.admit_txn");
         let mut n = Statements::default();
-        let result = admit::admit(&self.pool, b, &mut n)
+        let result = admit::admit(&self.pool, self.cfg, b, &mut n)
             .instrument(span.clone())
             .await;
         n.record(&span);
@@ -345,6 +349,63 @@ impl BillingRepo for PgBillingRepo {
             project: row.project_id.map(|id| ProjectId::new(from_uuid(id))),
         })
     }
+
+    async fn renew(
+        &self,
+        ops: &[OperationId],
+        lease: Lease,
+    ) -> Result<jiff::Timestamp, BillingError> {
+        let span = txn_span!("billing.renew_txn");
+        let mut n = Statements::default();
+        let result = lease::renew(&self.pool, self.cfg, ops, lease, &mut n)
+            .instrument(span.clone())
+            .await;
+        n.record(&span);
+        result
+    }
+
+    async fn claim_expired(
+        &self,
+        limit: u32,
+        skip_dispatched: bool,
+    ) -> Result<Vec<ExpiredOp>, BillingError> {
+        let span = txn_span!("billing.claim_txn");
+        let mut n = Statements::default();
+        let result = lease::claim_expired(&self.pool, limit, skip_dispatched, &mut n)
+            .instrument(span.clone())
+            .await;
+        n.record(&span);
+        result
+    }
+
+    async fn expire(
+        &self,
+        op: OperationId,
+        observed_generation: u64,
+        owner: InstanceId,
+    ) -> Result<ExpireOutcome, BillingError> {
+        let span = txn_span!("billing.expire_txn");
+        let mut n = Statements::default();
+        let result = settle::expire(&self.pool, self.cfg, op, observed_generation, owner, &mut n)
+            .instrument(span.clone())
+            .await;
+        n.record(&span);
+        result
+    }
+
+    async fn backlog(
+        &self,
+        org_threshold: u64,
+        platform_threshold: u64,
+    ) -> Result<BacklogSnapshot, BillingError> {
+        let span = txn_span!("billing.backlog_txn");
+        let mut n = Statements::default();
+        let result = lease::backlog(&self.pool, org_threshold, platform_threshold, &mut n)
+            .instrument(span.clone())
+            .await;
+        n.record(&span);
+        result
+    }
 }
 
 impl PgBillingRepo {
@@ -503,11 +564,23 @@ async fn take_over_in(
     .map_err(persistence)?
     .ok_or(BillingError::NotFound(op))?;
     let from = parse_state(&state).map_err(persistence)?;
-    domain_take_over(from).map_err(|e| BillingError::InvalidTransition {
+    domain_take_over(from, TakeOver::Resolution).map_err(|e| BillingError::InvalidTransition {
         from: e.from,
         event: e.event,
     })?;
     n.sent();
+    let generation = bump_lease(tx, ttl_us, id, owner).await?;
+    Ok(Lease { owner, generation })
+}
+
+/// One statement: the lease of the locked operation `id` moves to `owner` with generation + 1
+/// and `lease_until = clock_timestamp() + ttl` (D7); returns the new generation.
+pub(super) async fn bump_lease(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    ttl_us: i64,
+    id: Uuid,
+    owner: InstanceId,
+) -> Result<u64, BillingError> {
     let generation = sqlx::query_scalar!(
         "UPDATE billing_operations
             SET lease_owner = $2, lease_generation = lease_generation + 1,
@@ -521,10 +594,7 @@ async fn take_over_in(
     .fetch_one(&mut **tx)
     .await
     .map_err(persistence)?;
-    Ok(Lease {
-        owner,
-        generation: generation_of(generation)?,
-    })
+    generation_of(generation)
 }
 
 /// `BEGIN` + S1 the account `FOR UPDATE` + S2 `adjustments += amount` with its
@@ -549,6 +619,7 @@ async fn adjust_budget(
             "an adjustment reason has 1 to 1000 characters",
         ));
     }
+    let scope_id = owner_entity_id(account)?;
     let id = Uuid::from_bytes(account_id(account));
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;
@@ -566,7 +637,6 @@ async fn adjust_budget(
         return Err(BillingError::AccountNotFound(account.canonical()));
     }
     n.sent();
-    let scope_id = account.scope.id.parse::<ulid::Ulid>().ok().map(to_uuid);
     let owner = sqlx::query!(
         r#"WITH acc AS (
              UPDATE budget_accounts SET adjustments = adjustments + $2, updated_at = clock_timestamp()
@@ -627,6 +697,30 @@ async fn adjust_budget(
     .await
     .map_err(persistence)?;
     tx.commit().await.map_err(persistence)
+}
+
+/// The entity id of an account whose owner is an org, team, project, key, membership or end
+/// user (the scopes whose owning org the audit record names); `None` for other scopes. A
+/// malformed id of such a scope is rejected before anything is written.
+fn owner_entity_id(account: &AccountKey) -> Result<Option<Uuid>, BillingError> {
+    match account.scope.kind {
+        ScopeKind::Org
+        | ScopeKind::Team
+        | ScopeKind::Project
+        | ScopeKind::Key
+        | ScopeKind::Membership
+        | ScopeKind::EndUser => account
+            .scope
+            .id
+            .parse::<ulid::Ulid>()
+            .map(|id| Some(to_uuid(id)))
+            .map_err(|_| BillingError::InvalidBatch("the account's owner id is not an entity id")),
+        ScopeKind::Tag
+        | ScopeKind::ModelGroup
+        | ScopeKind::AgentSession
+        | ScopeKind::McpServer
+        | ScopeKind::ShadowEvalJob => Ok(None),
+    }
 }
 
 fn generation_of(generation: i64) -> Result<u64, BillingError> {

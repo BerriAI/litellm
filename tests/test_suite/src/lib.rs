@@ -8,6 +8,7 @@ pub mod env;
 pub mod http_fixture;
 pub mod live;
 pub mod pg;
+pub mod process;
 pub mod redis;
 pub mod server;
 pub mod spans;

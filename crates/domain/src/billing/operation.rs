@@ -277,21 +277,37 @@ pub fn fencing(from: Option<BillingOpState>, event: &BillingEvent) -> Fencing {
     }
 }
 
+/// Who takes over an operation's lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakeOver {
+    /// A manual resolution (§8.7.1, `billing:resolve`).
+    Resolution,
+    /// The billing recovery loop (§8.7, plan D8); `lease_expired` is PostgreSQL's
+    /// `lease_until < clock_timestamp()` read under the operation's lock (D7).
+    Recovery { lease_expired: bool },
+}
+
 /// Whether an operation's lease may be taken over by another writer (generation + 1, which
-/// fences every later write of the previous holder, §8.7.1). In P2 only an uncertain operation
-/// may be taken over, by a manual resolution: a dispatched call is still owned by its gateway
-/// (taking over its expired lease is recovery, plan Task 11), a reserved one has no lease, an
-/// async one is fenced by its poll generation and a final one has nothing left to write.
-pub fn take_over(from: BillingOpState) -> Result<(), InvalidTransition> {
-    match from {
-        BillingOpState::Uncertain => Ok(()),
-        BillingOpState::Reserved
-        | BillingOpState::Dispatched
-        | BillingOpState::AsyncPending
-        | BillingOpState::Settled
-        | BillingOpState::Cancelled => Err(InvalidTransition {
+/// fences every later write of the previous holder, §8.7.1).
+///
+/// A manual resolution takes over only an uncertain operation: a dispatched call is still owned
+/// by its gateway, even when its lease has expired (E-T10-2). Recovery takes over a reserved or
+/// dispatched operation whose lease has expired (its owner stopped renewing), and nothing else:
+/// an async one is fenced by its poll generation, an uncertain one waits for evidence or a
+/// resolution and a final one has nothing left to write.
+pub fn take_over(from: BillingOpState, by: TakeOver) -> Result<(), InvalidTransition> {
+    let allowed = match by {
+        TakeOver::Resolution => from == BillingOpState::Uncertain,
+        TakeOver::Recovery { lease_expired } => {
+            lease_expired && matches!(from, BillingOpState::Reserved | BillingOpState::Dispatched)
+        }
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(InvalidTransition {
             from: from.name(),
             event: "take_over",
-        }),
+        })
     }
 }

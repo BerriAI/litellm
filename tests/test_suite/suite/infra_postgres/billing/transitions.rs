@@ -1319,3 +1319,31 @@ async fn racing_accrual_of_one_key_is_a_retryable_conflict() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn adjust_budget_rejects_a_malformed_owner_id() {
+    bounded(async {
+        let l = Ledger::open("billing_adjust_malformed_owner", 2).await;
+        let month: Date = l.current_month().await.parse().unwrap();
+        let account = AccountKey {
+            scope: litellm_domain::limits::LimitScope::owner(ScopeKind::Team, "not-a-ulid"),
+            period: BudgetPeriod::Month,
+            period_start: month,
+        };
+        assert_eq!(
+            l.repo
+                .adjust_budget(
+                    account,
+                    money("1.00"),
+                    "headroom".to_owned(),
+                    UserId::new(l.tenant.user),
+                )
+                .await
+                .unwrap_err(),
+            BillingError::InvalidBatch("the account's owner id is not an entity id")
+        );
+        assert_eq!(l.count(Table::Outbox).await, 0);
+        l.close().await;
+    })
+    .await;
+}

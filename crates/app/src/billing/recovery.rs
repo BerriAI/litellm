@@ -1,0 +1,147 @@
+//! Billing recovery (design §8.7, §8.16; plan D8): a local loop on every data-plane instance (not
+//! leader-elected) that takes over expired leases. A reserved operation is cancelled (it was
+//! never sent upstream), a dispatched metered one becomes uncertain with its reservation kept
+//! (it is never replayed), a dispatched price contract is settled at its price (§8.7.1). For one
+//! lease TTL after this instance starts and after it sees PostgreSQL recover, dispatched
+//! operations are left alone so in-flight workers can renew and settle first.
+
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
+use jiff::{SignedDuration, Timestamp};
+use litellm_domain::ids::InstanceId;
+use litellm_ports::billing::{BillingError, BillingRepo, ExpiredOp};
+use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
+
+use crate::ops::pg_health::PgHealthReceiver;
+
+/// Smallest recovery period; `tokio::time::interval` rejects a zero period.
+const MIN_INTERVAL: Duration = Duration::from_millis(1);
+
+/// Recovery settings (`[billing] recovery_interval`, `recovery_batch`, `lease_ttl`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryConfig {
+    /// Time between passes (60 s by default).
+    pub interval: Duration,
+    /// Operations claimed per statement (100 by default).
+    pub batch: u32,
+    /// The lease TTL: the length of both grace windows.
+    pub lease_ttl: Duration,
+}
+
+/// The per-instance recovery loop.
+#[derive(Debug, Clone, Copy)]
+pub struct RecoveryLoop;
+
+impl RecoveryLoop {
+    /// Runs a pass at once and then every `cfg.interval` until `shutdown`, taking leases over as
+    /// `instance`. Each pass claims expired operations batch by batch until a batch comes back
+    /// short or nothing in it could be moved. Losing a race to the lease holder or another
+    /// instance is normal (DEBUG); any other failure is logged and retried on the next pass.
+    pub async fn run<R: BillingRepo>(
+        repo: R,
+        instance: InstanceId,
+        pg_health: PgHealthReceiver,
+        cfg: RecoveryConfig,
+        shutdown: CancellationToken,
+    ) {
+        let started = Instant::now();
+        tracing::info!(event = "billing_recovery_started", %instance, lease_ttl = ?cfg.lease_ttl);
+        let mut ticker = tokio::time::interval(cfg.interval.max(MIN_INTERVAL));
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut seen_recovery = None;
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                _ = ticker.tick() => {}
+            }
+            let recovered = pg_health.last_recovery();
+            if recovered != seen_recovery {
+                seen_recovery = recovered;
+                tracing::info!(event = "billing_recovery_grace_started", %instance, lease_ttl = ?cfg.lease_ttl);
+            }
+            let grace = in_grace(started, recovered, cfg.lease_ttl);
+            pass(&repo, instance, cfg.batch, grace).await;
+        }
+    }
+}
+
+/// Whether dispatched operations are held off: within one TTL of `started` or of the last
+/// PostgreSQL recovery.
+fn in_grace(started: Instant, recovered: Option<Instant>, ttl: Duration) -> bool {
+    started.elapsed() < ttl || recovered.is_some_and(|at| at.elapsed() < ttl)
+}
+
+async fn pass<R: BillingRepo>(repo: &R, instance: InstanceId, batch: u32, grace: bool) {
+    loop {
+        let claimed = match repo.claim_expired(batch, grace).await {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                tracing::warn!(event = "billing_recovery_claim_failed", %error);
+                return;
+            }
+        };
+        let mut moved = 0usize;
+        for op in &claimed {
+            if expire(repo, instance, op).await {
+                moved += 1;
+            }
+        }
+        let full = u32::try_from(claimed.len()).is_ok_and(|n| n >= batch);
+        if !full || moved == 0 {
+            return;
+        }
+    }
+}
+
+/// Expires one claimed operation; `true` when this call moved it.
+async fn expire<R: BillingRepo>(repo: &R, instance: InstanceId, op: &ExpiredOp) -> bool {
+    match repo.expire(op.id, op.generation, instance).await {
+        Ok(outcome) => {
+            tracing::info!(
+                event = "billing_lease_expired",
+                operation = %op.id,
+                from = op.state.name(),
+                ?outcome,
+                previous_owner = ?op.lease_owner,
+                org = %op.org,
+                deployment = ?op.deployment
+            );
+            true
+        }
+        // The holder renewed or settled it, or another instance got there first.
+        Err(
+            error @ (BillingError::StaleGeneration { .. }
+            | BillingError::InvalidTransition { .. }
+            | BillingError::NotFound(_)),
+        ) => {
+            tracing::debug!(event = "billing_recovery_lost_race", operation = %op.id, %error);
+            false
+        }
+        Err(error) => {
+            tracing::error!(event = "billing_recovery_failed", operation = %op.id, %error);
+            false
+        }
+    }
+}
+
+/// Whether the worker that held `op`'s lease has certainly stopped (D8, the precondition of a
+/// manual release, §8.7): its instance is not among the live heartbeats, or recovery took the
+/// lease over (`taken_over_at`) more than one full TTL before `now`.
+pub fn worker_is_gone(
+    op: &ExpiredOp,
+    live: &BTreeSet<InstanceId>,
+    taken_over_at: Option<Timestamp>,
+    now: Timestamp,
+    ttl: Duration,
+) -> bool {
+    let owner_live = op.lease_owner.is_some_and(|owner| live.contains(&owner));
+    if !owner_live {
+        return true;
+    }
+    match (taken_over_at, SignedDuration::try_from(ttl)) {
+        (Some(at), Ok(ttl)) => now.duration_since(at) > ttl,
+        (None, _) | (_, Err(_)) => false,
+    }
+}

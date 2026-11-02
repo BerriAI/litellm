@@ -118,3 +118,57 @@ fn parse<T: std::str::FromStr>(value: &str) -> Result<T, SupportError> {
         .parse()
         .map_err(|_| SupportError::Fixture(format!("unreadable ledger value `{value}`")))
 }
+
+/// What the `billing_probe` crash-point driver admits (plan D10): one primary operation of a new
+/// request of the fixture tenant on `deployment` of `group`, with bound `bound` against a monthly
+/// team budget of `team_budget`, priced under catalog version `catalog_version` (overrides
+/// revision 0), leased for `lease_ttl_ms`. Ids are ULID strings, amounts decimal strings.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProbeFixture {
+    pub org: String,
+    pub team: String,
+    pub key: String,
+    pub group: String,
+    pub deployment: String,
+    pub catalog_version: String,
+    pub team_budget: String,
+    pub bound: String,
+    pub lease_ttl_ms: u64,
+}
+
+/// Where `billing_probe` stops and waits to be killed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopAfter {
+    /// The admission committed; nothing was dispatched.
+    Reserved,
+    /// The dispatch committed; the upstream call would be in flight.
+    Dispatched,
+    /// The upstream call completed (its usage printed as a `USAGE <json>` evidence line) and was
+    /// not settled.
+    UpstreamComplete,
+}
+
+impl StopAfter {
+    pub fn name(self) -> &'static str {
+        match self {
+            StopAfter::Reserved => "reserved",
+            StopAfter::Dispatched => "dispatched",
+            StopAfter::UpstreamComplete => "upstream-complete",
+        }
+    }
+}
+
+impl std::str::FromStr for StopAfter {
+    type Err = SupportError;
+
+    fn from_str(s: &str) -> Result<StopAfter, SupportError> {
+        [
+            StopAfter::Reserved,
+            StopAfter::Dispatched,
+            StopAfter::UpstreamComplete,
+        ]
+        .into_iter()
+        .find(|stop| stop.name() == s)
+        .ok_or_else(|| SupportError::Fixture(format!("unknown stop point `{s}`")))
+    }
+}
