@@ -17,6 +17,9 @@ const PARTITION_MAINTENANCE_PERIOD: Duration = Duration::from_secs(86_400);
 pub const DEFAULT_AHEAD_MONTHS: i32 = 3;
 /// `spend_events` detail retention in months (§8.7, `spend_events.retention`).
 pub const DEFAULT_RETENTION_MONTHS: u32 = 13;
+/// How long after a UTC month starts the size cap still keeps the previous month: an admission
+/// that began in it may not have committed yet when the open-operation floor is read (E-T12-1).
+pub const DEFAULT_MONTH_MARGIN: Duration = Duration::from_secs(3600);
 
 /// Tables whose partitions are created ahead; only `spend_events` is ever dropped (the archive
 /// carries the tombstone fence, §8.7.1).
@@ -29,7 +32,7 @@ const TABLES: [PartitionedTable; 2] = [
 /// partition, creates the current and `ahead_months` next monthly partitions of both tables,
 /// then drops the `spend_events` months before `min(now − retention, month_start(earliest open
 /// operation))` (D23), and with `max_bytes` the oldest further months down to the earlier of
-/// the current month and the earliest open operation's month.
+/// the month of `now − month_margin` and the earliest open operation's month (E-T12-1).
 #[derive(Debug, Clone)]
 pub struct PartitionMaintenance<P, C> {
     pub repo: P,
@@ -37,6 +40,8 @@ pub struct PartitionMaintenance<P, C> {
     pub ahead_months: i32,
     pub retention_months: u32,
     pub max_bytes: Option<u64>,
+    /// Cross-month margin of the size cap ([`DEFAULT_MONTH_MARGIN`]).
+    pub month_margin: Duration,
 }
 
 impl<P: PartitionMaintenanceRepo, C: Clock> Job for PartitionMaintenance<P, C> {
@@ -92,7 +97,7 @@ impl<P: PartitionMaintenanceRepo, C: Clock> Job for PartitionMaintenance<P, C> {
 
 impl<P: PartitionMaintenanceRepo, C: Clock> PartitionMaintenance<P, C> {
     /// Drops `spend_events` months oldest first while the table is over `max_bytes`, never a
-    /// month at or after the current one or the earliest open operation's.
+    /// month at or after the one of `now − month_margin` or the earliest open operation's.
     async fn cap_size(
         &self,
         lease: &LeaderLease,
@@ -101,7 +106,7 @@ impl<P: PartitionMaintenanceRepo, C: Clock> PartitionMaintenance<P, C> {
         max_bytes: u64,
     ) -> Result<(), JobError> {
         let t = PartitionedTable::SpendEvents;
-        let bound = size_cap_bound(now, floor)
+        let bound = size_cap_bound(now, self.month_margin, floor)
             .map_err(|e| e.into_job_error("partition_maintenance_failed"))?;
         let parts = self.repo.sizes(t).await?;
         let mut total = parts
@@ -143,9 +148,17 @@ fn retention_cutoff(
     }
 }
 
-/// The earlier of the current month's start and the earliest open operation's month start.
-fn size_cap_bound(now: Timestamp, floor: Option<Timestamp>) -> Result<Timestamp, RunFailure> {
-    let current = month_start(now)?;
+/// The earlier of the month start of `now − margin` and the earliest open operation's month
+/// start.
+fn size_cap_bound(
+    now: Timestamp,
+    margin: Duration,
+    floor: Option<Timestamp>,
+) -> Result<Timestamp, RunFailure> {
+    let settled = now
+        .checked_sub(jiff::SignedDuration::try_from(margin).map_err(RunFailure::failed)?)
+        .map_err(RunFailure::failed)?;
+    let current = month_start(settled)?;
     match floor {
         Some(floor) => Ok(current.min(month_start(floor)?)),
         None => Ok(current),
