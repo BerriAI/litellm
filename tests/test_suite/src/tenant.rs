@@ -138,9 +138,9 @@ impl TenantFixture {
         .execute(&mut *tx)
         .await?;
         sqlx::query!(
-            "INSERT INTO api_keys (id, org_id, team_id, state, owner_user_id, key_hash, key_prefix,
-                                   issued_at)
-             SELECT k.id, k.org_id, k.team_id, 'active', k.owner, k.hash, k.prefix, now()
+            "INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, state, owner_user_id,
+                                   key_hash, key_prefix, issued_at)
+             SELECT k.id, k.id, k.org_id, k.team_id, 'active', k.owner, k.hash, k.prefix, now()
                FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::uuid[], $5::bytea[], $6::text[])
                     AS k(id, org_id, team_id, owner, hash, prefix)",
             &key_rows.0,

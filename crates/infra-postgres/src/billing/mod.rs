@@ -50,7 +50,7 @@ use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros};
 use crate::pools::PgPools;
 use crate::tenancy::{Audited, write_audit, write_audit_details};
 
-pub use admit::refresh_limit_copies;
+pub use admit::{LimitCopy, refresh_limit_copies};
 
 /// `budget_adjustments.reason` length bound (DDL CHECK).
 const REASON_MAX_CHARS: usize = 1000;
@@ -141,6 +141,10 @@ impl Statements {
 }
 
 impl BillingRepo for PgBillingRepo {
+    fn lease_ttl(&self) -> Duration {
+        self.cfg.lease_ttl
+    }
+
     async fn admit(&self, b: AdmissionBatch) -> Result<Admitted, AdmitError> {
         let span = txn_span!("billing.admit_txn");
         let mut n = Statements::default();
@@ -379,10 +383,11 @@ impl BillingRepo for PgBillingRepo {
         &self,
         limit: u32,
         skip_dispatched: bool,
+        retry_after: Duration,
     ) -> Result<Vec<ExpiredOp>, BillingError> {
         let span = txn_span!("billing.claim_txn");
         let mut n = Statements::default();
-        let result = lease::claim_expired(&self.pool, limit, skip_dispatched, &mut n)
+        let result = lease::claim_expired(&self.pool, limit, skip_dispatched, retry_after, &mut n)
             .instrument(span.clone())
             .await;
         n.record(&span);
@@ -443,6 +448,15 @@ impl BillingRepo for PgBillingRepo {
                 serde_json::json!({
                     "scope": "platform",
                     "deployment_id": deployment.to_string(),
+                }),
+            ),
+            AdmissionAlert::UncertainBacklogOrg { org } => (
+                "uncertain_backlog",
+                Some(org),
+                format!("org:{org}"),
+                serde_json::json!({
+                    "scope": "org",
+                    "org_id": org.to_string(),
                 }),
             ),
             AdmissionAlert::RateLimitDegraded { instance } => (

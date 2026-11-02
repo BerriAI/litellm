@@ -11,7 +11,8 @@ mod usage_convert;
 pub use crate::UnknownVariant;
 pub use operation::{
     BillingEvent, BillingOpState, BillingOutcome, BillingStep, Fencing, ReservationEffect,
-    SettlementContract, TakeOver, fencing, take_over, transition,
+    SettlementContract, TakeOver, evidence_basis, fenced_generation, fencing, take_over,
+    transition,
 };
 pub use roles::{AttachedRole, ChargePolicy, CredentialSource, OperationRole, Slot, UsageOrigin};
 pub use settlement::{

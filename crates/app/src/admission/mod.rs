@@ -46,7 +46,7 @@ use litellm_domain::admission::scopes::{
 use litellm_domain::admission::tags::{TagCheck, check_request_tags};
 use litellm_domain::authz::{Action, Decision, Target, authorize};
 use litellm_domain::billing::{
-    BillingOpState, ChargePolicy, OperationRole, SettlementContract, UsageOrigin,
+    BillingOpState, ChargePolicy, OperationRole, SettlementContract, UsageOrigin, evidence_basis,
 };
 use litellm_domain::cost::bound::{Unboundable, UpperBound, output_cap};
 use litellm_domain::error::DomainError;
@@ -56,7 +56,7 @@ use litellm_domain::ratelimit::{InputTokens, RetryAfter, reserved_tokens};
 use litellm_domain::resource::ResourceRef;
 use litellm_ports::billing::{
     AdmitError, AdmittedOp, BillingError, BillingRepo, Lease, OperationKey, OperationSpec,
-    SettleItem, Settled, SettlementBatch,
+    SettleItem, Settled, SettledItem, SettlementBatch,
 };
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::{DeploymentRow, OrgConfig, OrgRow, TeamRow};
@@ -67,7 +67,7 @@ use litellm_ports::limits::{
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::auth::{KeyAdmission, Principal};
-use crate::billing::{LeaseKeeper, LeaseKeeperHandle, to_port_batch};
+use crate::billing::{LeaseKeeper, LeaseKeeperHandle, lease_renewal, to_port_batch};
 use crate::config::{Snapshot, SnapshotHandle};
 use crate::end_users::{EndUserCache, EndUserResolution, effective_policy};
 use backlog::{BacklogBlocked, BacklogGuard};
@@ -75,6 +75,8 @@ use degrade::{DegradedAlarm, LocalLimiter};
 
 /// Smallest permit renewal period; `tokio::time::interval` rejects a zero period.
 const MIN_RENEWAL: Duration = Duration::from_millis(1);
+/// The evidence recorded for a late settlement whose item carried none (`submit_evidence`).
+const LATE_EVIDENCE: &str = "settlement_after_lease_lost";
 
 /// The tokens of an estimate that overflows `u64` cannot be reserved or bounded.
 const TOKEN_OVERFLOW: Unboundable = Unboundable {
@@ -353,6 +355,34 @@ impl From<EndUserError> for AdmissionFailure {
     }
 }
 
+/// Why [`AdmissionService::settle`] did not settle every item (E-FR-1 ⑤).
+#[derive(Debug, thiserror::Error)]
+pub enum SettleError {
+    /// PostgreSQL did not confirm (unreachable, failover, a concurrent creation): the ticket
+    /// keeps its lease keeper and permits; settle again with the returned ticket and items.
+    #[error("settlement not confirmed: {}", .0.error)]
+    Retry(Box<SettleRetry>),
+    /// The lease was lost and these operations, now uncertain, carried no authoritative or
+    /// partial evidence to settle them (manual resolution, §8.7.1); `settled` has the others.
+    #[error("{} operations left uncertain after the lease was lost", .uncertain.len())]
+    Uncertain {
+        settled: Settled,
+        uncertain: Vec<OperationId>,
+    },
+    /// The ledger refused the settlement (a caller defect such as an invalid transition or
+    /// batch); the ticket is finished.
+    #[error(transparent)]
+    Failed(BillingError),
+}
+
+/// A settlement to try again: the unfinished ticket, the same items and the failure.
+#[derive(Debug)]
+pub struct SettleRetry {
+    pub ticket: Ticket,
+    pub items: Vec<SettleItem>,
+    pub error: BillingError,
+}
+
 fn rejected(r: ScopeRejection) -> AdmissionFailure {
     match r {
         ScopeRejection::Blocked(scope) => AdmissionFailure::Blocked(scope),
@@ -361,7 +391,10 @@ fn rejected(r: ScopeRejection) -> AdmissionFailure {
     }
 }
 
-/// Settings of the admission service.
+/// Settings of the admission service. The permit and lease renewal periods are not settings:
+/// they follow the limiter's permit TTL (`ConcurrencyLimiter::permit_ttl`, renewed every third
+/// of it) and the ledger's lease TTL (`BillingRepo::lease_ttl`, `billing::lease_renewal`), one
+/// source each (E-FR-1 ⑦).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdmissionConfig {
     /// How long a snapshot stays admissible after its last confirmation (`config_sync.deadline`).
@@ -369,10 +402,6 @@ pub struct AdmissionConfig {
     /// Rate limits keep being judged by this instance's counters while Redis is unavailable
     /// (D34; default `false`, fail-closed). Concurrency is fail-closed regardless.
     pub fail_open: bool,
-    /// Lifetime of a concurrency permit (the limiter's); renewed every third of it.
-    pub permit_ttl: Duration,
-    /// Billing lease renewal period (`lease_ttl / 5`, D7).
-    pub lease_renewal: Duration,
     /// Also produce the per-scope `x-ratelimit-<scope>-*` headers (D-H1).
     pub per_scope_headers: bool,
 }
@@ -549,6 +578,17 @@ impl Ticket {
     /// Whether the lease keeper found the lease lost (E-T11-1).
     pub fn lease_lost(&self) -> bool {
         self.keeper.as_ref().is_some_and(|k| *k.lost().borrow())
+    }
+
+    /// The admitted operations neither dispatched nor settled by `items`: their reservations are
+    /// released when the request settles (E-FR-1 ④).
+    fn unsettled_reserved(&self, items: &[SettleItem]) -> Vec<OperationId> {
+        let settled: BTreeSet<OperationId> = items.iter().map(|item| item.op).collect();
+        self.ops
+            .iter()
+            .map(|op| op.id)
+            .filter(|id| !self.dispatched.contains(id) && !settled.contains(id))
+            .collect()
     }
 
     /// Disarms the drop cleanup and stops the background work; the finishing call takes over.
@@ -792,11 +832,20 @@ where
         };
         let scopes = admission_scopes(&facts, plan.served_group).map_err(rejected)?;
         let group = Group::of(&snap, org, plan.served_group);
+        let ops: Vec<OperationSpec> = if shape.billable {
+            plan.ops.iter().map(|op| spec(op, &plan)).collect()
+        } else {
+            Vec::new()
+        };
         if shape.billable {
-            if let Some(deployment) = plan.deployment {
-                let hard_budget = scopes
-                    .iter()
-                    .any(|s| s.budget.is_some_and(|b| b.hard_limit.is_some()));
+            let hard_budget = scopes
+                .iter()
+                .any(|s| s.budget.is_some_and(|b| b.hard_limit.is_some()));
+            // The served deployment's backlog, and the organization-level backlog when an
+            // operation has no deployment (E-FR-1 ⑥).
+            let deployments: BTreeSet<Option<DeploymentId>> =
+                ops.iter().map(|op| op.deployment).collect();
+            for deployment in deployments {
                 self.backlog
                     .check(p.org, deployment, hard_budget)
                     .map_err(AdmissionFailure::BacklogBlocked)?;
@@ -818,11 +867,6 @@ where
         let armed = Armed {
             cleanup: Some(self.cleanup(&limited, &token)),
             renewal: self.renewal(&limited, &token),
-        };
-        let ops = if shape.billable {
-            plan.ops.iter().map(|op| spec(op, &plan)).collect()
-        } else {
-            Vec::new()
         };
         let admitted = match to_port_batch(p, end_user, tags, &scopes, ops) {
             None => Vec::new(),
@@ -888,31 +932,134 @@ where
             self.repo.clone(),
             t.ops.iter().map(|op| op.id).collect(),
             dispatched.lease,
-            self.cfg.lease_renewal,
+            lease_renewal(self.repo.lease_ttl()),
         ));
         Ok(())
     }
 
-    /// Steps 8 + 10: settles `items` in one ledger transaction (its commit is what lets P3 send
-    /// the final success, step 9), then settles the token reservation to `actual_tokens` and
-    /// releases the permits in the background (failures logged; windows and TTLs bound them).
+    /// Steps 8 + 10: settles `items`, and cancels every admitted operation neither dispatched
+    /// nor in `items` (attachments not run, unused fan-out parts) with its reservations released,
+    /// in one ledger transaction whose commit is what lets P3 send the final success (step 9);
+    /// then settles the token reservation to `actual_tokens` and releases the permits in the
+    /// background (failures logged; windows and TTLs bound them).
+    ///
+    /// The lease keeper and the permits stay with the ticket until the ledger has the outcome
+    /// (E-FR-1 ⑤): when PostgreSQL does not confirm, [`SettleError::Retry`] hands the ticket and
+    /// the items back to settle again (a settled operation reads back its result). When the lease
+    /// was lost (recovery took dispatched operations over), each item is settled on its own: an
+    /// operation still held settles under the lease, an uncertain one with authoritative or
+    /// partial evidence through `submit_evidence`; one without such evidence stays uncertain for
+    /// manual resolution ([`SettleError::Uncertain`]).
     pub async fn settle(
         &self,
-        mut t: Ticket,
+        t: Ticket,
         items: Vec<SettleItem>,
         actual_tokens: u64,
-    ) -> Result<Settled, BillingError> {
-        t.finish().await;
-        let settled = if items.is_empty() {
+    ) -> Result<Settled, SettleError> {
+        let release = t.unsettled_reserved(&items);
+        let outcome = if items.is_empty() && release.is_empty() {
             Ok(Settled { items: Vec::new() })
         } else {
             self.repo
                 .settle(SettlementBatch {
                     lease: t.lease,
-                    items,
+                    items: items.clone(),
+                    release: release.clone(),
                 })
                 .await
         };
+        let outcome = match outcome {
+            Ok(settled) => Ok((settled, Vec::new())),
+            Err(BillingError::StaleGeneration { .. } | BillingError::LeaseLost) => {
+                tracing::warn!(event = "settlement_after_lease_lost", token = %t.token);
+                self.settle_after_lease_lost(t.lease, &items, &release)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match outcome {
+            Err(error @ (BillingError::Persistence(_) | BillingError::Conflict)) => {
+                tracing::warn!(event = "settlement_retryable", token = %t.token, %error);
+                Err(SettleError::Retry(Box::new(SettleRetry {
+                    ticket: t,
+                    items,
+                    error,
+                })))
+            }
+            Err(error) => {
+                self.finish_settled(t, actual_tokens).await;
+                Err(SettleError::Failed(error))
+            }
+            Ok((settled, uncertain)) => {
+                self.finish_settled(t, actual_tokens).await;
+                if uncertain.is_empty() {
+                    Ok(settled)
+                } else {
+                    Err(SettleError::Uncertain { settled, uncertain })
+                }
+            }
+        }
+    }
+
+    /// The settlement of a request whose lease was lost, one operation per transaction: an
+    /// operation still held by the lease (or already final) settles as usual; one recovery made
+    /// uncertain settles through `submit_evidence` when its item carries authoritative or partial
+    /// evidence, else it is returned as uncertain. The undispatched operations are cancelled.
+    async fn settle_after_lease_lost(
+        &self,
+        lease: Option<Lease>,
+        items: &[SettleItem],
+        release: &[OperationId],
+    ) -> Result<(Settled, Vec<OperationId>), BillingError> {
+        let mut settled = Vec::with_capacity(items.len() + release.len());
+        let mut uncertain = Vec::new();
+        for item in items {
+            let single = SettlementBatch {
+                lease,
+                items: vec![item.clone()],
+                release: Vec::new(),
+            };
+            match self.repo.settle(single).await {
+                Ok(s) => settled.extend(s.items),
+                Err(BillingError::StaleGeneration { .. }) => match evidence_basis(&item.event) {
+                    Some(basis) => {
+                        let evidence = item
+                            .evidence
+                            .clone()
+                            .unwrap_or_else(|| serde_json::json!({ "source": LATE_EVIDENCE }));
+                        let outcome = self
+                            .repo
+                            .submit_evidence(
+                                item.op,
+                                basis,
+                                item.usage_detail.clone(),
+                                item.cost.clone(),
+                                evidence,
+                            )
+                            .await?;
+                        settled.push(SettledItem {
+                            op: item.op,
+                            outcome,
+                        });
+                    }
+                    None => {
+                        tracing::warn!(event = "settlement_left_uncertain", operation = %item.op);
+                        uncertain.push(item.op);
+                    }
+                },
+                Err(error) => return Err(error),
+            }
+        }
+        if !release.is_empty() {
+            settled.extend(self.repo.abort_before_dispatch(release).await?.items);
+        }
+        Ok((Settled { items: settled }, uncertain))
+    }
+
+    /// Ends `t` after the ledger has its outcome: stops the lease keeper and the permit renewal,
+    /// then settles the token reservation and releases the permits in the background.
+    async fn finish_settled(&self, mut t: Ticket, actual_tokens: u64) {
+        t.finish().await;
         let limiter = Arc::clone(&self.limiter);
         let limited = t.limited.clone();
         let token = t.token.clone();
@@ -937,7 +1084,6 @@ where
             };
             tokio::join!(settle, release);
         });
-        settled
     }
 
     /// The exit of a request that will not be (further) dispatched: its reserved operations are
@@ -1067,7 +1213,7 @@ where
                 Arc::clone(&self.limiter),
                 permits,
                 token.to_owned(),
-                self.cfg.permit_ttl,
+                self.limiter.permit_ttl(),
             )
         })
     }

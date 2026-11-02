@@ -24,6 +24,26 @@ pub fn validate_tag_name(name: &str) -> Result<(), TagNameError> {
     Ok(())
 }
 
+/// The tags of a key at issue or rotation (§6.1 tag trust, ruling E-FR-1 ③): every allowed and
+/// default tag must be one its team allows and a registered tag of the organization, so a key
+/// holder can never charge another team's tag budget or route by another team's tag. The first
+/// tag that breaks the rule is the error.
+pub fn check_key_tags<'a>(
+    allowed: &'a [String],
+    default_tags: &'a [String],
+    team_allowed: &BTreeSet<String>,
+    registered: &BTreeSet<String>,
+) -> Result<(), &'a str> {
+    match allowed
+        .iter()
+        .chain(default_tags)
+        .find(|tag| !team_allowed.contains(*tag) || !registered.contains(*tag))
+    {
+        Some(tag) => Err(tag),
+        None => Ok(()),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TagCheck {
     /// The effective tags: sorted, deduplicated.

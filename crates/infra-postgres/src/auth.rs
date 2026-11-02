@@ -133,7 +133,8 @@ async fn lookup(
     h: &KeyHash,
 ) -> Result<Option<PrincipalRecord>, AuthRepoError> {
     let Some(r) = sqlx::query!(
-        r#"SELECT k.id, k.org_id, k.team_id, k.project_id, k.key_hash AS "key_hash!", k.state,
+        r#"SELECT k.id, k.lineage_root_id, k.org_id, k.team_id, k.project_id,
+                  k.key_hash AS "key_hash!", k.state,
                   k.block_reasons, k.scopes, k.allowed_models, k.allowed_tags, k.default_tags,
                   k.end_user_sources, k.priority_class, k.limit_policy, k.version,
                   k.bound_role, k.owner_user_id, k.owner_service_account_id,
@@ -192,6 +193,7 @@ async fn lookup(
     Ok(Some(PrincipalRecord {
         key: KeyRecord {
             id: ApiKeyId::new(from_uuid(r.id)),
+            lineage_root: ApiKeyId::new(from_uuid(r.lineage_root_id)),
             org: OrgId::new(from_uuid(r.org_id)),
             team: TeamId::new(from_uuid(r.team_id)),
             project: r.project_id.map(|p| ProjectId::new(from_uuid(p))),

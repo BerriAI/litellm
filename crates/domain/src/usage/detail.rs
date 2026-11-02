@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{ContainerId, DeploymentId, McpServerId, McpToolId, ModelGroupId};
-use crate::resource::TargetRef;
+use crate::resource::{ResourceRef, TargetRef};
 use crate::usage::Usage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -75,5 +75,13 @@ pub enum UsageDetail {
         day: jiff::civil::Date,
         #[serde(default)]
         usage: Usage,
+    },
+    /// An outcome recorded from the billing operation row alone, with no metered usage
+    /// (recovery settling a price contract, a manual resolution) of an operation that is not a
+    /// model-group call with a deployment (E-FR-1 ⑥).
+    Operation {
+        resource: ResourceRef,
+        deployment: Option<DeploymentId>,
+        provider: Option<String>,
     },
 }

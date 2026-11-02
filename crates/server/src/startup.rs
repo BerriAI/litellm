@@ -675,7 +675,9 @@ async fn load_config(
 }
 
 /// The authenticator over `[auth]`; its failure counters live in Redis, with the per-instance
-/// fallback of E-T19-4 inside the authenticator.
+/// fallback of E-T19-4 inside the authenticator. `Authenticator::new` only refuses a master key
+/// shorter than `MASTER_KEY_MIN_CHARS`, the check `secrets_kek` already made on the key it
+/// resolved; its error is mapped to that step and kind (review N1), not to the step in progress.
 fn authenticator(
     cfg: &BootstrapConfig,
     pools: &PgPools,
@@ -691,7 +693,7 @@ fn authenticator(
         UlidGen,
         cfg.auth.auth_config(master_key, cfg.config_sync.deadline),
     )
-    .map_err(fail(SCHEDULER, Exit::Config, "config_invalid"))
+    .map_err(fail(SECRETS_KEK, Exit::Config, "master_key_invalid"))
 }
 
 /// Applies the reloader's invalidations to the principal cache and the end-user cache. Started

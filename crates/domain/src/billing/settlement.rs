@@ -150,17 +150,22 @@ pub struct PartialTokens {
     pub output: u64,
 }
 
-/// `observed input + ceil(forwarded output x safety_factor)` (§8.7.1). The
-/// observed input is upstream-reported and is not scaled; rounding up keeps
-/// the estimate biased toward over-charging. Overflow is an error.
-pub fn partial_billable_tokens(e: &PartialEvidence) -> Result<PartialTokens, BillingRuleError> {
+/// `input + ceil(forwarded output x safety_factor)` (§8.7.1). The input is the
+/// upstream-reported count, or the prompt count measured at admission
+/// (`admitted_prompt`) when the upstream had not reported one yet; it is never
+/// scaled. Rounding up keeps the estimate biased toward over-charging. Overflow
+/// is an error. The one rule for both (review N3).
+pub fn partial_billable_tokens(
+    e: &PartialEvidence,
+    admitted_prompt: u64,
+) -> Result<PartialTokens, BillingRuleError> {
     let scaled = Decimal::from(e.forwarded_output)
         .checked_mul(e.safety_factor.0)
         .ok_or(BillingRuleError::TokenOverflow)?
         .ceil();
     let output = u64::try_from(scaled).map_err(|_| BillingRuleError::TokenOverflow)?;
     Ok(PartialTokens {
-        input: e.observed_input.unwrap_or(0),
+        input: e.observed_input.unwrap_or(admitted_prompt),
         output,
     })
 }

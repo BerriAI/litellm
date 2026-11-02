@@ -30,7 +30,9 @@ use jiff::Timestamp;
 use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::admission::models::{ModelCandidate, resolve_model_group};
 use litellm_domain::admission::scopes::{AllowedModels, EntityFacts, PrincipalFacts};
-use litellm_domain::authz::{Caller, KeyScope, Role, RoleGrant, RoleScope, Subject};
+use litellm_domain::authz::{
+    Caller, KeyScope, Role, RoleGrant, RoleScope, Subject, membership_coverage,
+};
 use litellm_domain::ids::{
     ApiKeyId, EventId, MembershipId, ModelGroupId, OrgId, ProjectId, TeamId, UserId,
 };
@@ -516,7 +518,7 @@ fn valid_until(record: &PrincipalRecord) -> Option<Timestamp> {
 }
 
 /// The most specific membership covering a key of `team` (and `project`): project, then team,
-/// then organization level.
+/// then organization level (domain `membership_coverage`, the one definition, E-FR-1 ⑧).
 fn covering(
     memberships: &[MembershipRecord],
     team: TeamId,
@@ -524,16 +526,8 @@ fn covering(
 ) -> Option<&MembershipRecord> {
     memberships
         .iter()
-        .filter_map(|m| {
-            let depth = match (m.team, m.project) {
-                (None, _) => 0,
-                (Some(t), None) if t == team => 1,
-                (Some(t), Some(p)) if t == team && Some(p) == project => 2,
-                _ => return None,
-            };
-            Some((depth, m))
-        })
-        .max_by_key(|(depth, _)| *depth)
+        .filter_map(|m| membership_coverage(m.team, m.project, team, project).map(|c| (c, m)))
+        .max_by_key(|(coverage, _)| *coverage)
         .map(|(_, m)| m)
 }
 
@@ -610,9 +604,11 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
         OwnerRecord::ServiceAccount { .. } => (None, None),
     };
     let facts = PrincipalFacts {
+        // The key-level budget accounts and rate-limit counters belong to the key's lineage, so
+        // a rotation never starts them afresh (E-FR-1 ②).
         key: entity(
             ScopeKind::Key,
-            key.id.to_string(),
+            key.lineage_root.to_string(),
             &key.limit_policy,
             key.version,
             false,

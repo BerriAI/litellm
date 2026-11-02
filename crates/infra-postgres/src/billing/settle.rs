@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use litellm_domain::billing::{
     BillingEvent, BillingOpState, BillingOutcome, BillingStep, ChargePolicy, Fencing,
     OperationRole, ReservationEffect, SettlementBasis, SettlementContract, Slot, TakeOver,
-    UsageOrigin, fencing, take_over, transition,
+    UsageOrigin, fenced_generation, fencing, take_over, transition,
 };
 use litellm_domain::cost::apply::CostBreakdown;
 use litellm_domain::cost::bound::{UpperBound, exceeds};
@@ -184,13 +184,14 @@ impl Applied {
     }
 }
 
-/// `settle`: only settlement events (`CacheHitSettle`, `SettleNotInvoked`, `Settle`).
+/// `settle`: only settlement events (`CacheHitSettle`, `SettleNotInvoked`, `Settle`), plus an
+/// `AbortBeforeDispatch` of every `release` operation in the same transaction (E-FR-1 ④).
 pub(super) async fn settle(
     pool: &PgPool,
     b: SettlementBatch,
     n: &mut Statements,
 ) -> Result<Settled, BillingError> {
-    let mut items = Vec::with_capacity(b.items.len());
+    let mut items = Vec::with_capacity(b.items.len() + b.release.len());
     for item in b.items {
         if !matches!(
             item.event,
@@ -202,6 +203,11 @@ pub(super) async fn settle(
         }
         items.push(metered(item));
     }
+    items.extend(b.release.into_iter().map(|op| Item {
+        op,
+        event: BillingEvent::AbortBeforeDispatch,
+        payload: Payload::Bare,
+    }));
     transact(pool, b.lease, items, n).await
 }
 
@@ -381,7 +387,10 @@ async fn decide_and_write(
             continue;
         }
         let row = rows.remove(&id).ok_or(BillingError::NotFound(item.op))?;
-        match decide(row, item, presented)? {
+        // The batch's lease is judged per operation (E-FR-1 ④); a take-over (`expire_in`)
+        // presents the generation it just took instead.
+        let state = parse_state(&row.state).map_err(persistence)?;
+        match decide(row, item, fenced_generation(state, presented))? {
             Decision::Existing(settled) => outcomes.push(settled),
             Decision::Apply(a) => {
                 outcomes.push(SettledItem {
@@ -619,14 +628,11 @@ fn settlement(
     })
 }
 
-/// A manual resolution at `verified`: no basis, a `resolved` event of the operation's model group
-/// and deployment with no metered usage. Only such an operation can be resolved to an amount.
+/// A manual resolution at `verified`: no basis, a `resolved` event described by the operation row
+/// with no metered usage (`row_detail`).
 fn resolved(row: &OpRow, verified: Money) -> Result<Settlement, BillingError> {
     Ok(Settlement {
-        detail: row_detail(
-            row,
-            "only a model-group operation with a deployment resolves to an amount",
-        )?,
+        detail: row_detail(row)?,
         cost: row_cost(row, verified)?,
         evidence: None,
         status: UsageEventStatus::Resolved,
@@ -636,8 +642,8 @@ fn resolved(row: &OpRow, verified: Money) -> Result<Settlement, BillingError> {
 
 /// A price contract whose lease expired after dispatch (§8.7.1 write-back): settled by recovery
 /// at the price-table amount the operation was admitted with (its `upper_bound`), on the basis
-/// the domain transition records (`Authoritative`), never re-derived. The spend event carries
-/// the operation's model group and deployment with no metered usage.
+/// the domain transition records (`Authoritative`), never re-derived. The spend event is
+/// described by the operation row with no metered usage (`row_detail`).
 fn contract_settlement(
     row: &OpRow,
     basis: Option<SettlementBasis>,
@@ -649,10 +655,7 @@ fn contract_settlement(
             event: BillingEvent::LeaseExpired.name(),
         });
     }
-    let detail = row_detail(
-        row,
-        "only a model-group operation with a deployment settles its price contract on expiry",
-    )?;
+    let detail = row_detail(row)?;
     let evidence = serde_json::json!({ "settled_by": "lease_expired" });
     settlement(
         row,
@@ -666,21 +669,30 @@ fn contract_settlement(
     )
 }
 
-/// The usage detail of a model-group operation with a deployment, built from its row with no
-/// metered usage; other operations cannot be described from the row (`InvalidBatch(why)`).
-fn row_detail(row: &OpRow, why: &'static str) -> Result<UsageDetail, BillingError> {
+/// The usage detail of an outcome recorded from the operation row alone, with no metered usage
+/// (recovery of a price contract, manual resolution): a model-group operation with a deployment
+/// is a call of that group; every other operation (attached guardrail, tool, service, or no
+/// deployment) is described by its resource, deployment and provider (E-FR-1 ⑥).
+fn row_detail(row: &OpRow) -> Result<UsageDetail, BillingError> {
     let kind: ResourceKind = parse(&row.resource_kind, "billing_operations.resource_kind")?;
-    let (ResourceKind::ModelGroup, Some(deployment)) = (kind, row.deployment_id) else {
-        return Err(BillingError::InvalidBatch(why));
-    };
-    let group = ModelGroupId::new(from_uuid(row.resource_id));
-    Ok(UsageDetail::Llm {
-        requested_group: group,
-        served_group: group,
-        deployment: DeploymentId::new(from_uuid(deployment)),
-        provider: row.provider.clone().unwrap_or_default(),
-        usage: Usage::default(),
-        cache_hit: false,
+    let deployment = row.deployment_id.map(|d| DeploymentId::new(from_uuid(d)));
+    Ok(match (kind, deployment) {
+        (ResourceKind::ModelGroup, Some(deployment)) => {
+            let group = ModelGroupId::new(from_uuid(row.resource_id));
+            UsageDetail::Llm {
+                requested_group: group,
+                served_group: group,
+                deployment,
+                provider: row.provider.clone().unwrap_or_default(),
+                usage: Usage::default(),
+                cache_hit: false,
+            }
+        }
+        _ => UsageDetail::Operation {
+            resource: ResourceRef::from_parts(kind, from_uuid(row.resource_id)),
+            deployment,
+            provider: row.provider.clone(),
+        },
     })
 }
 
@@ -826,8 +838,9 @@ struct Plan {
     rollups: BTreeMap<RollupKey, RollupDelta>,
     outbox: Vec<OutboxRow>,
     pauses: Vec<PauseRow>,
-    /// Net change of `billing_backlog.uncertain_count` per `(org, deployment)` (D9).
-    backlog: BTreeMap<(Uuid, Uuid), i64>,
+    /// Net change of `billing_backlog.uncertain_count` per `(org, deployment)` (D9; no deployment:
+    /// the organization-level row).
+    backlog: BTreeMap<(Uuid, Option<Uuid>), i64>,
 }
 
 impl Plan {
@@ -849,7 +862,7 @@ impl Plan {
         let mut pauses = Vec::new();
         let mut paused = BTreeSet::new();
         let mut rollups = BTreeMap::new();
-        let mut backlog: BTreeMap<(Uuid, Uuid), i64> = BTreeMap::new();
+        let mut backlog: BTreeMap<(Uuid, Option<Uuid>), i64> = BTreeMap::new();
         for a in applied {
             if let Some(s) = a.settlement() {
                 outbox.push(OutboxRow {
@@ -870,12 +883,14 @@ impl Plan {
                     }
                 }
             }
-            if let Some(deployment) = a.row.deployment_id {
-                let into = i64::from(a.step.to == BillingOpState::Uncertain);
-                let out = i64::from(a.from == Some(BillingOpState::Uncertain));
-                if into != out {
-                    *backlog.entry((a.row.org_id, deployment)).or_default() += into - out;
-                }
+            // An operation without a deployment counts in its organization-level backlog
+            // (`deployment_id` NULL, E-FR-1 ⑥).
+            let into = i64::from(a.step.to == BillingOpState::Uncertain);
+            let out = i64::from(a.from == Some(BillingOpState::Uncertain));
+            if into != out {
+                *backlog
+                    .entry((a.row.org_id, a.row.deployment_id))
+                    .or_default() += into - out;
             }
         }
         outbox.extend(alerts(&by_id, held, &accounts)?);
@@ -1067,7 +1082,7 @@ fn usage_of(detail: &UsageDetail) -> Option<&Usage> {
         UsageDetail::Llm { usage, .. }
         | UsageDetail::Service { usage, .. }
         | UsageDetail::Storage { usage, .. } => Some(usage),
-        UsageDetail::Tool { .. } => None,
+        UsageDetail::Tool { .. } | UsageDetail::Operation { .. } => None,
     }
 }
 
@@ -1352,7 +1367,7 @@ async fn write_transitions(
              UPDATE billing_backlog g
                 SET uncertain_count = g.uncertain_count - b.n
                FROM unnest($37::uuid[], $38::uuid[], $39::int8[]) AS b(org_id, deployment_id, n)
-              WHERE g.org_id = b.org_id AND g.deployment_id = b.deployment_id
+              WHERE g.org_id = b.org_id AND g.deployment_id IS NOT DISTINCT FROM b.deployment_id
              RETURNING 1 AS one),
            rz AS (
              INSERT INTO billing_resolutions
@@ -1405,10 +1420,10 @@ async fn write_transitions(
         &r.cache_write_tokens,
         &r.requests,
         &inc_orgs,
-        &inc_deps,
+        &inc_deps as &[Option<Uuid>],
         &inc_n,
         &dec_orgs,
-        &dec_deps,
+        &dec_deps as &[Option<Uuid>],
         &dec_n,
         &c.rz_ids,
         &c.rz_ops,

@@ -15,7 +15,7 @@ use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
-use litellm_infra_postgres::billing::refresh_limit_copies;
+use litellm_infra_postgres::billing::{LimitCopy, refresh_limit_copies};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::billing::{
     AdmitError, BillingError, BillingRepo, BudgetScope, Lease, OperationKey, SettleItem,
@@ -131,6 +131,7 @@ async fn admit_statement_counts_match_adr_007() {
             .unwrap();
         l.repo
             .settle(SettlementBatch {
+                release: Vec::new(),
                 lease: Some(dispatched.lease),
                 items: vec![gpt4o_settlement(&l, op.id, op.event_at)],
             })
@@ -274,9 +275,16 @@ async fn refresh_limit_copies_updates_current_period_accounts() {
         l.repo.admit(batch).await.unwrap();
 
         let mut tx = l.pool.begin().await.unwrap();
-        let updated = refresh_limit_copies(&mut tx, &team, Some(monthly("0.50")), 2)
-            .await
-            .unwrap();
+        let updated = refresh_limit_copies(
+            &mut tx,
+            &[LimitCopy {
+                scope: &team,
+                budget: Some(monthly("0.50")),
+            }],
+            2,
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         assert_eq!(updated, 1);
         let mine = l.accounts(ScopeKind::Team, &team.id).await;
@@ -498,6 +506,7 @@ async fn stale_generation_is_rejected() {
         let err = l
             .repo
             .settle(SettlementBatch {
+                release: Vec::new(),
                 lease: Some(Lease {
                     owner,
                     generation: 0,
@@ -564,6 +573,7 @@ async fn resource_budgets_reserve_and_settle_only_their_own_operations() {
             .lease;
         l.repo
             .settle(SettlementBatch {
+                release: Vec::new(),
                 lease: Some(lease),
                 items: vec![
                     settlement(&l, ids[0], money("0.30"), SettlementBasis::Authoritative),
@@ -619,6 +629,7 @@ async fn invalid_batches_are_rejected_without_writes() {
 
         let op = OperationId::new(Ulid::new());
         let twice = SettlementBatch {
+            release: Vec::new(),
             lease: None,
             items: vec![
                 settlement(&l, op, Money::ZERO, SettlementBasis::Authoritative),
@@ -654,6 +665,7 @@ async fn settlement_amount_must_match_basis_and_price_version() {
             .lease;
         let settle = |item: SettleItem| {
             l.repo.settle(SettlementBatch {
+                release: Vec::new(),
                 lease: Some(lease),
                 items: vec![item],
             })
@@ -725,9 +737,16 @@ async fn refresh_limit_copies_matches_domain_period_starts() {
         assert_eq!(stored, expected);
         // The SQL period-start CASE selects exactly those four accounts as current.
         let mut tx = l.pool.begin().await.unwrap();
-        let updated = refresh_limit_copies(&mut tx, &team, Some(monthly("5.00")), 2)
-            .await
-            .unwrap();
+        let updated = refresh_limit_copies(
+            &mut tx,
+            &[LimitCopy {
+                scope: &team,
+                budget: Some(monthly("5.00")),
+            }],
+            2,
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         assert_eq!(updated, 4);
         l.close().await;

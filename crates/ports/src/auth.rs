@@ -23,6 +23,10 @@ use crate::tenancy::AuditEntry;
 #[derive(Debug, Clone)]
 pub struct KeyRecord {
     pub id: ApiKeyId,
+    /// The first key of the key's rotation lineage (itself for a key issued fresh): the owner of
+    /// the key-level budget accounts and rate-limit counters, shared by every rotated successor
+    /// (E-FR-1 ②).
+    pub lineage_root: ApiKeyId,
     pub org: OrgId,
     pub team: TeamId,
     pub project: Option<ProjectId>,

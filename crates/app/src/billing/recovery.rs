@@ -39,7 +39,9 @@ impl RecoveryLoop {
     /// Runs a pass at once and then every `cfg.interval` until `shutdown`, taking leases over as
     /// `instance`. Each pass claims expired operations batch by batch until a batch comes back
     /// short or nothing in it could be moved. Losing a race to the lease holder or another
-    /// instance is normal (DEBUG); any other failure is logged and retried on the next pass.
+    /// instance is normal (DEBUG); any other failure is logged and the row is retried once
+    /// `cfg.interval` has passed since its claim, while the rows behind it are claimed meanwhile
+    /// (E-FR-1 ⑥).
     pub async fn run<R: BillingRepo>(
         repo: R,
         instance: InstanceId,
@@ -63,7 +65,7 @@ impl RecoveryLoop {
                 tracing::info!(event = "billing_recovery_grace_started", %instance, lease_ttl = ?cfg.lease_ttl);
             }
             let grace = !pg_health.is_healthy() || in_grace(started, recovered, cfg.lease_ttl);
-            pass(&repo, instance, cfg.batch, grace).await;
+            pass(&repo, instance, &cfg, grace).await;
         }
     }
 }
@@ -75,9 +77,10 @@ fn in_grace(started: Instant, recovered: Option<Instant>, ttl: Duration) -> bool
     started.elapsed() < ttl || recovered.is_some_and(|at| at.elapsed() < ttl)
 }
 
-async fn pass<R: BillingRepo>(repo: &R, instance: InstanceId, batch: u32, grace: bool) {
+async fn pass<R: BillingRepo>(repo: &R, instance: InstanceId, cfg: &RecoveryConfig, grace: bool) {
+    let batch = cfg.batch;
     loop {
-        let claimed = match repo.claim_expired(batch, grace).await {
+        let claimed = match repo.claim_expired(batch, grace, cfg.interval).await {
             Ok(claimed) => claimed,
             Err(error) => {
                 tracing::warn!(event = "billing_recovery_claim_failed", %error);

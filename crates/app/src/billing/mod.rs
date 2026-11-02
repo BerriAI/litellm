@@ -6,7 +6,9 @@
 pub mod lease;
 pub mod recovery;
 
-pub use lease::{ConfigError, LeaseKeeper, LeaseKeeperHandle, LeaseSettings, validate};
+pub use lease::{
+    ConfigError, LeaseKeeper, LeaseKeeperHandle, LeaseSettings, lease_renewal, validate,
+};
 pub use recovery::{RecoveryConfig, RecoveryLoop, worker_is_gone};
 
 use std::collections::BTreeSet;
@@ -127,6 +129,7 @@ impl<R: BillingRepo> Billing<R> {
         let settled = self
             .repo
             .settle(SettlementBatch {
+                release: Vec::new(),
                 lease,
                 items: vec![item],
             })
@@ -330,6 +333,9 @@ fn with_usage(detail: UsageDetail, usage: Usage) -> Result<UsageDetail, BillingE
         UsageDetail::Tool { .. } => Err(BillingError::InvalidBatch(
             "a tool call has no metered usage",
         )),
+        UsageDetail::Operation { .. } => Err(BillingError::InvalidBatch(
+            "an operation-row outcome has no metered usage",
+        )),
     }
 }
 
@@ -342,6 +348,11 @@ fn price(detail: &UsageDetail, pricing: &Pricing<'_>) -> Result<CostBreakdown, B
         UsageDetail::Tool { .. } => {
             return Err(BillingError::InvalidBatch(
                 "a tool call is priced by its price contract",
+            ));
+        }
+        UsageDetail::Operation { .. } => {
+            return Err(BillingError::InvalidBatch(
+                "an operation-row outcome carries no usage to price",
             ));
         }
     };

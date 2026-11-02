@@ -254,6 +254,10 @@ impl RateLimiter for RedisLimiter {
 }
 
 impl ConcurrencyLimiter for RedisLimiter {
+    fn permit_ttl(&self) -> Duration {
+        self.permit_ttl
+    }
+
     async fn renew(
         &self,
         scopes: &[LimitScope],

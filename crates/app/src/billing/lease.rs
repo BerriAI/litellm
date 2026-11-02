@@ -12,6 +12,14 @@ use tokio_util::sync::CancellationToken;
 
 /// Smallest renewal period; `tokio::time::interval` rejects a zero period.
 const MIN_INTERVAL: Duration = Duration::from_millis(1);
+/// Lease renewals per lease TTL (D7: every TTL / 5).
+const RENEWALS_PER_TTL: u32 = 5;
+
+/// The renewal period of a lease of `lease_ttl` (D7: TTL / 5); the one derivation of it from
+/// `billing.lease_ttl` (E-FR-1 ⑦).
+pub fn lease_renewal(lease_ttl: Duration) -> Duration {
+    lease_ttl / RENEWALS_PER_TTL
+}
 
 /// The lease settings of `[billing]` (D7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -43,6 +43,12 @@ pub enum BacklogBlocked {
     /// The organization's uncertain backlog on the deployment is over its threshold.
     #[error("billing_backlog_exceeded: the organization's uncertain backlog on this deployment")]
     Org,
+    /// The organization's uncertain backlog of operations without a deployment is over its
+    /// threshold (E-FR-1 ⑥); only such operations are refused.
+    #[error(
+        "billing_backlog_exceeded: the organization's uncertain backlog of operations without a deployment"
+    )]
+    OrgUnplaced,
     /// The deployment's uncertain backlog over all organizations is over the platform threshold.
     #[error("billing_backlog_exceeded: the deployment's uncertain backlog")]
     Platform,
@@ -81,15 +87,23 @@ impl BacklogGuard {
         (BacklogGuard { blocked }, refresh)
     }
 
-    /// Whether an admission of `org` to `deployment` may proceed. `hard_budget`: the admission
-    /// has a scope with a hard budget, the only kind a contract pause stops (R8).
+    /// Whether an admission of `org`'s operations on `deployment` may proceed; `None`: operations
+    /// without a deployment, judged by the organization-level backlog (E-FR-1 ⑥). `hard_budget`:
+    /// the admission has a scope with a hard budget, the only kind a contract pause stops (R8).
     pub fn check(
         &self,
         org: OrgId,
-        deployment: DeploymentId,
+        deployment: Option<DeploymentId>,
         hard_budget: bool,
     ) -> Result<(), BacklogBlocked> {
         let blocked = self.blocked.load();
+        let Some(deployment) = deployment else {
+            return if blocked.backlog.blocked_orgs.contains(&org) {
+                Err(BacklogBlocked::OrgUnplaced)
+            } else {
+                Ok(())
+            };
+        };
         if blocked.backlog.blocked_deployments.contains(&deployment) {
             return Err(BacklogBlocked::Platform);
         }
@@ -188,8 +202,13 @@ async fn write_alerts<R: BillingRepo>(
     }
 }
 
-/// One `uncertain_backlog` alert per blocked deployment and per blocked `(org, deployment)`.
+/// One `uncertain_backlog` alert per blocked deployment, per blocked `(org, deployment)` and per
+/// organization blocked by its organization-level backlog.
 fn alerts(backlog: &BacklogSnapshot) -> Vec<AdmissionAlert> {
+    let orgs = backlog
+        .blocked_orgs
+        .iter()
+        .map(|org| AdmissionAlert::UncertainBacklogOrg { org: *org });
     let platform =
         backlog
             .blocked_deployments
@@ -206,7 +225,7 @@ fn alerts(backlog: &BacklogSnapshot) -> Vec<AdmissionAlert> {
                 org: Some(*org),
                 deployment: *deployment,
             });
-    platform.chain(pairs).collect()
+    platform.chain(pairs).chain(orgs).collect()
 }
 
 async fn load<R: BillingRepo>(repo: &R, cfg: &BacklogConfig) -> Result<Blocked, BillingError> {

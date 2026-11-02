@@ -11,7 +11,7 @@ use litellm_domain::ids::{
     CredentialId, GrantId, MembershipId, ModelGroupId, OrgId, ProjectId, ServiceAccountId, TagId,
     TeamId, UserId,
 };
-use litellm_domain::limits::{LimitPolicy, LimitScope, ScopeKind};
+use litellm_domain::limits::{Budget, LimitPolicy, LimitScope, ScopeKind};
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::state::api_key::{
     ApiKeyState, ApiKeyStatus, BlockReason, KeyCascade, transition,
@@ -25,7 +25,7 @@ use litellm_ports::tenancy::{
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::billing::refresh_limit_copies;
+use crate::billing::{LimitCopy, refresh_limit_copies};
 use crate::end_users::notify_end_user;
 use crate::ids::{from_uuid, to_uuid};
 use crate::pools::PgPools;
@@ -510,6 +510,7 @@ impl TenancyRepo for PgTenancyRepo {
             }
             Some(Cas {
                 org,
+                owner,
                 old,
                 updated: Some(v),
             }) => {
@@ -527,7 +528,7 @@ impl TenancyRepo for PgTenancyRepo {
                 };
                 refresh_copies(
                     &mut tx,
-                    target,
+                    owner_scope(target, owner),
                     copies.old.as_ref(),
                     copies.new.as_ref(),
                     copies.version,
@@ -1403,18 +1404,19 @@ fn stored_policy(json: Option<serde_json::Value>) -> Result<Option<LimitPolicy>,
         .map_err(persistence)
 }
 
-/// The budget-account owner scope of a limit target (the scope id is the entity's ULID).
-fn owner_scope(t: LimitTarget) -> LimitScope {
-    let (kind, id) = match t {
-        LimitTarget::Org(id) => (ScopeKind::Org, id.to_string()),
-        LimitTarget::Team(id) => (ScopeKind::Team, id.to_string()),
-        LimitTarget::Project(id) => (ScopeKind::Project, id.to_string()),
-        LimitTarget::Key(id) => (ScopeKind::Key, id.to_string()),
-        LimitTarget::Membership(id) => (ScopeKind::Membership, id.to_string()),
-        LimitTarget::Tag(id) => (ScopeKind::Tag, id.to_string()),
-        LimitTarget::EndUser(id) => (ScopeKind::EndUser, id.to_string()),
+/// The budget-account owner scope of a limit target whose rows name `owner` as the account owner
+/// (`Cas::owner`: the entity's id; a key's lineage root, E-FR-1 ②).
+fn owner_scope(t: LimitTarget, owner: Uuid) -> LimitScope {
+    let kind = match t {
+        LimitTarget::Org(_) => ScopeKind::Org,
+        LimitTarget::Team(_) => ScopeKind::Team,
+        LimitTarget::Project(_) => ScopeKind::Project,
+        LimitTarget::Key(_) => ScopeKind::Key,
+        LimitTarget::Membership(_) => ScopeKind::Membership,
+        LimitTarget::Tag(_) => ScopeKind::Tag,
+        LimitTarget::EndUser(_) => ScopeKind::EndUser,
     };
-    LimitScope::owner(kind, id)
+    LimitScope::owner(kind, from_uuid(owner).to_string())
 }
 
 /// The policies and version a limit write refreshes the budget-account copies with.
@@ -1456,27 +1458,34 @@ async fn end_user_copies(
 /// gets no limit).
 async fn refresh_copies(
     conn: &mut PgConnection,
-    target: LimitTarget,
+    owner: LimitScope,
     old: Option<&LimitPolicy>,
     new: Option<&LimitPolicy>,
     version: u64,
 ) -> Result<(), TenancyError> {
-    let owner = owner_scope(target);
-    refresh_limit_copies(conn, &owner, new.and_then(|p| p.budget), version)
-        .await
-        .map_err(persistence)?;
     let resources: BTreeSet<&ResourceRef> = old
         .into_iter()
         .chain(new)
         .flat_map(|p| p.resource_budgets.keys())
         .collect();
-    for resource in resources {
-        let budget = new.and_then(|p| p.resource_budgets.get(resource)).copied();
-        let scope = owner.clone().with_resource(*resource);
-        refresh_limit_copies(conn, &scope, budget, version)
-            .await
-            .map_err(persistence)?;
-    }
+    let scopes: Vec<(LimitScope, Option<Budget>)> =
+        std::iter::once((owner.clone(), new.and_then(|p| p.budget)))
+            .chain(resources.into_iter().map(|resource| {
+                let budget = new.and_then(|p| p.resource_budgets.get(resource)).copied();
+                (owner.clone().with_resource(*resource), budget)
+            }))
+            .collect();
+    let copies: Vec<LimitCopy<'_>> = scopes
+        .iter()
+        .map(|(scope, budget)| LimitCopy {
+            scope,
+            budget: *budget,
+        })
+        .collect();
+    // One statement over the owner and every resource account, locked in id order (E-FR-1 ①).
+    refresh_limit_copies(conn, &copies, version)
+        .await
+        .map_err(persistence)?;
     Ok(())
 }
 
@@ -1484,6 +1493,8 @@ async fn refresh_copies(
 /// version.
 struct Cas {
     org: OrgId,
+    /// The owner id of the entity's budget accounts: the entity itself, or a key's lineage root.
+    owner: Uuid,
     /// The policy before the write.
     old: Option<serde_json::Value>,
     updated: Option<i64>,
@@ -1505,6 +1516,7 @@ async fn limit_cas(
                 .map_err(persistence)?
                 .map(|r| Cas {
                     org: org_id(r.org),
+                    owner: r.owner,
                     old: r.old,
                     updated: r.updated,
                 })
@@ -1518,7 +1530,7 @@ async fn limit_cas(
                                    updated_at = now()
                               FROM cur WHERE e.id = cur.id AND cur.version = $3
                             RETURNING e.version)
-               SELECT cur.id AS "org!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
+               SELECT cur.id AS "org!", cur.id AS "owner!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
             id
         ),
         LimitTarget::Team(id) => cas!(
@@ -1528,7 +1540,7 @@ async fn limit_cas(
                                    updated_at = now()
                               FROM cur WHERE e.id = cur.id AND cur.version = $3
                             RETURNING e.version)
-               SELECT cur.org_id AS "org!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
+               SELECT cur.org_id AS "org!", cur.id AS "owner!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
             id
         ),
         LimitTarget::Project(id) => cas!(
@@ -1538,17 +1550,21 @@ async fn limit_cas(
                                    updated_at = now()
                               FROM cur WHERE e.id = cur.id AND cur.version = $3
                             RETURNING e.version)
-               SELECT cur.org_id AS "org!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
+               SELECT cur.org_id AS "org!", cur.id AS "owner!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
             id
         ),
+        // A key's accounts belong to its lineage (E-FR-1 ②): its new version is above every
+        // version of the lineage, so the account copies adopt the newest write of any of its keys.
         LimitTarget::Key(id) => cas!(
-            r#"WITH cur AS (SELECT id, org_id, version, limit_policy FROM api_keys
+            r#"WITH cur AS (SELECT id, org_id, lineage_root_id, version, limit_policy FROM api_keys
                              WHERE id = $1 AND deleted_at IS NULL FOR UPDATE),
-                    upd AS (UPDATE api_keys e SET limit_policy = $2, version = e.version + 1,
+                    upd AS (UPDATE api_keys e SET limit_policy = $2,
+                                   version = (SELECT max(l.version) FROM api_keys l
+                                               WHERE l.lineage_root_id = cur.lineage_root_id) + 1,
                                    updated_at = now()
                               FROM cur WHERE e.id = cur.id AND cur.version = $3
                             RETURNING e.version)
-               SELECT cur.org_id AS "org!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
+               SELECT cur.org_id AS "org!", cur.lineage_root_id AS "owner!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
             id
         ),
         LimitTarget::Membership(id) => cas!(
@@ -1557,7 +1573,7 @@ async fn limit_cas(
                                    updated_at = now()
                               FROM cur WHERE e.id = cur.id AND cur.version = $3
                             RETURNING e.version)
-               SELECT cur.org_id AS "org!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
+               SELECT cur.org_id AS "org!", cur.id AS "owner!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
             id
         ),
         LimitTarget::Tag(id) => cas!(
@@ -1567,7 +1583,7 @@ async fn limit_cas(
                                    updated_at = now()
                               FROM cur WHERE e.id = cur.id AND cur.version = $3
                             RETURNING e.version)
-               SELECT cur.org_id AS "org!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
+               SELECT cur.org_id AS "org!", cur.id AS "owner!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
             id
         ),
         LimitTarget::EndUser(id) => cas!(
@@ -1575,7 +1591,7 @@ async fn limit_cas(
                     upd AS (UPDATE end_users e SET limit_policy = $2, version = e.version + 1
                               FROM cur WHERE e.id = cur.id AND cur.version = $3
                             RETURNING e.version)
-               SELECT cur.org_id AS "org!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
+               SELECT cur.org_id AS "org!", cur.id AS "owner!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
             id
         ),
     };
