@@ -1614,3 +1614,64 @@ fn b6_thinking_budget_stays_below_max_tokens() {
         json!({"type": "enabled", "budget_tokens": 2999})
     );
 }
+
+// ---------------------------------------------------------------- fix round 2 (E-T12-1 ③)
+
+// sha256("a.b") = 2e7336dc8eba87ef472df568c35482abf2575dc3e5eac0c5c62b8ffaeac2c934 (`shasum -a 256`).
+const A_B_SHORT: &str = "a_b_2e7336dc";
+const A_B_FULL: &str = "a_b_2e7336dc8eba87ef472df568c35482abf2575dc3e5eac0c5c62b8ffaeac2c934";
+
+fn tool_history(ids: &[&str]) -> Value {
+    let calls: Vec<Value> = ids
+        .iter()
+        .map(|id| json!({"id": id, "type": "function", "function": {"name": "f", "arguments": "{}"}}))
+        .collect();
+    let results = ids
+        .iter()
+        .map(|id| json!({"role": "tool", "tool_call_id": id, "content": format!("for {id}")}));
+    let messages: Vec<Value> = [
+        json!({"role": "user", "content": "q"}),
+        json!({"role": "assistant", "content": null, "tool_calls": calls}),
+    ]
+    .into_iter()
+    .chain(results)
+    .collect();
+    json!({ "messages": messages })
+}
+
+#[test]
+fn b1_rewritten_tool_id_never_takes_a_kept_id() {
+    let (out, _) = b1_ok(tool_history(&["a.b", A_B_SHORT]), ModelCaps::default());
+    assert_eq!(out["messages"][1]["content"][0]["id"], json!(A_B_FULL));
+    assert_eq!(out["messages"][1]["content"][1]["id"], json!(A_B_SHORT));
+    assert_eq!(
+        out["messages"][2]["content"],
+        json!([
+            {"type": "tool_result", "tool_use_id": A_B_FULL, "content": "for a.b"},
+            {"type": "tool_result", "tool_use_id": A_B_SHORT, "content": format!("for {A_B_SHORT}")}
+        ])
+    );
+}
+
+#[test]
+fn b1_b6_tool_id_with_no_free_rewrite_is_malformed() {
+    let table = EffortTable::default();
+    let src = chat_req(tool_history(&["a.b", A_B_SHORT, A_B_FULL]));
+    assert_eq!(
+        b1::request(&src, &cx(&table, ModelCaps::default(), Drop)).err(),
+        Some(BridgeError::Malformed {
+            field: "tool_calls.id".to_owned()
+        })
+    );
+    let input: Vec<Value> = ["a.b", A_B_SHORT, A_B_FULL]
+        .into_iter()
+        .map(|id| json!({"type": "function_call", "call_id": id, "name": "f", "arguments": "{}"}))
+        .collect();
+    let src = responses_req(json!({ "input": input }));
+    assert_eq!(
+        b6::request(&src, &cx(&table, ModelCaps::default(), Drop)).err(),
+        Some(BridgeError::Malformed {
+            field: "tool_calls.id".to_owned()
+        })
+    );
+}

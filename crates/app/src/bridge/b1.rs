@@ -1,7 +1,7 @@
 //! B1: chat → messages (§7.5.3). Also the messages-target pieces B6 shares: system turns,
 //! structured output, thinking, image sources and the output cap.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use litellm_protocol::{ContentSource, Extra, chat, messages};
 use serde_json::json;
@@ -137,7 +137,14 @@ fn conversation(
         system.extend(system_blocks(message, rec)?);
         rec.mapped("messages.system");
     }
-    let mut turns = Turns::default();
+    let calls = source
+        .iter()
+        .flat_map(|message| message.tool_calls.iter().flatten())
+        .map(|call| call.id.as_str());
+    let answers = source
+        .iter()
+        .filter_map(|message| message.tool_call_id.as_deref());
+    let mut turns = Turns::new(ToolIds::new(calls.chain(answers))?);
     for message in source.iter().skip(leading) {
         turn(message, cx, rec, &mut turns)?;
     }
@@ -194,7 +201,7 @@ fn turn(
             if message.extra.contains_key("prefix") {
                 rec.mapped("prefix");
             }
-            let blocks = assistant_blocks(message, cx, rec)?;
+            let blocks = assistant_blocks(message, cx, rec, turns)?;
             if !blocks.is_empty() {
                 turns.push(Turn::new("assistant", messages::Content::Blocks(blocks)));
             }
@@ -202,7 +209,8 @@ fn turn(
         "tool" => {
             rec.unknown("messages", &message.extra, &[])?;
             rec.mapped("messages.tool");
-            turns.push_tool_result(tool_result(message, cx, rec)?);
+            let result = tool_result(message, cx, rec, turns)?;
+            turns.push_tool_result(result);
         }
         _ => rec.unsupported("messages.role")?,
     }
@@ -215,8 +223,7 @@ enum Slot {
     System(Vec<messages::TextBlock>),
 }
 
-#[derive(Default)]
-pub(super) struct Turns(Vec<Slot>);
+pub(super) struct Turns(Vec<Slot>, ToolIds);
 
 pub(super) struct Turn {
     role: &'static str,
@@ -235,6 +242,14 @@ impl Turn {
 }
 
 impl Turns {
+    pub(super) fn new(ids: ToolIds) -> Turns {
+        Turns(Vec::new(), ids)
+    }
+
+    pub(super) fn tool_id(&self, id: &str, rec: &mut Recorder) -> String {
+        self.1.get(id, rec)
+    }
+
     pub(super) fn push(&mut self, turn: Turn) {
         self.0.push(Slot::Turn(turn));
     }
@@ -493,21 +508,56 @@ fn system_blocks(
     }
 }
 
-/// A tool id as Anthropic accepts it (`^[a-zA-Z0-9_-]+$`). An id from another provider is
-/// rewritten with a hash suffix of the original, so the `tool_use` and its `tool_result` map to
-/// the same new id and two different ids never meet (E-T12-1 ③).
-pub(super) fn messages_tool_id(id: &str, rec: &mut Recorder) -> String {
-    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-    if !id.is_empty() && id.chars().all(allowed) {
-        return id.to_owned();
+fn valid_tool_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(tool_id_char)
+}
+
+fn tool_id_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+/// Tool ids as Anthropic accepts them (`^[a-zA-Z0-9_-]+$`), one-to-one within one request
+/// (E-T12-1 ③). Valid ids are kept and reserved first; an invalid id becomes its cleaned text
+/// plus a short sha256 suffix, the full digest when that is taken, and the request is refused
+/// when even that is taken. Every `tool_use` and `tool_result` reads the same map.
+#[derive(Debug, Default)]
+pub(super) struct ToolIds(HashMap<String, String>);
+
+impl ToolIds {
+    pub(super) fn new<'a>(ids: impl IntoIterator<Item = &'a str>) -> Result<ToolIds, BridgeError> {
+        let ids: BTreeSet<&str> = ids.into_iter().collect();
+        let mut used: HashSet<String> = ids
+            .iter()
+            .filter(|id| valid_tool_id(id))
+            .map(|id| (*id).to_owned())
+            .collect();
+        let mut map = HashMap::new();
+        for id in ids.into_iter().filter(|id| !valid_tool_id(id)) {
+            let cleaned: String = id
+                .chars()
+                .map(|c| if tool_id_char(c) { c } else { '_' })
+                .collect();
+            let digest = hex::encode(Sha256::digest(id.as_bytes()));
+            let short: String = digest.chars().take(8).collect();
+            let rewritten = [format!("{cleaned}_{short}"), format!("{cleaned}_{digest}")]
+                .into_iter()
+                .find(|candidate| !used.contains(candidate))
+                .ok_or_else(|| malformed("tool_calls.id"))?;
+            used.insert(rewritten.clone());
+            map.insert(id.to_owned(), rewritten);
+        }
+        Ok(ToolIds(map))
     }
-    rec.mapped("tool_calls.id");
-    let digest: Vec<u8> = Sha256::digest(id.as_bytes()).into_iter().take(4).collect();
-    let cleaned: String = id
-        .chars()
-        .map(|c| if allowed(c) { c } else { '_' })
-        .collect();
-    format!("{cleaned}_{}", hex::encode(digest))
+
+    fn get(&self, id: &str, rec: &mut Recorder) -> String {
+        match self.0.get(id) {
+            Some(rewritten) => {
+                rec.mapped("tool_calls.id");
+                rewritten.clone()
+            }
+            None => id.to_owned(),
+        }
+    }
 }
 
 /// A provider file id only resolves at the provider family that issued it (E-T12-1 ⑤).
@@ -713,6 +763,7 @@ fn assistant_blocks(
     message: &chat::Message,
     cx: &BridgeCx<'_>,
     rec: &mut Recorder,
+    turns: &Turns,
 ) -> Result<Vec<messages::ContentBlock>, BridgeError> {
     let mut blocks = thinking_history(message, cx, rec)?;
     match message
@@ -758,7 +809,7 @@ fn assistant_blocks(
         rec.unknown("tool_calls", &call.extra, &[])?;
         rec.unknown("tool_calls.function", &call.function.extra, &[])?;
         blocks.push(messages::ContentBlock::ToolUse(messages::ToolUseBlock {
-            id: messages_tool_id(&call.id, rec),
+            id: turns.tool_id(&call.id, rec),
             name: call.function.name.clone(),
             input: tool_input(&call.function.arguments)?,
             cache_control: None,
@@ -841,6 +892,7 @@ fn tool_result(
     message: &chat::Message,
     cx: &BridgeCx<'_>,
     rec: &mut Recorder,
+    turns: &Turns,
 ) -> Result<messages::ContentBlock, BridgeError> {
     let tool_use_id = message
         .tool_call_id
@@ -858,7 +910,7 @@ fn tool_result(
     };
     Ok(messages::ContentBlock::ToolResult(
         messages::ToolResultBlock {
-            tool_use_id: messages_tool_id(&tool_use_id, rec),
+            tool_use_id: turns.tool_id(&tool_use_id, rec),
             content,
             is_error: None,
             cache_control: None,
