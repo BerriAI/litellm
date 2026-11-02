@@ -831,7 +831,7 @@ async fn budget_rejection_compensates_redis() {
         );
         assert!(!failure.unavailable(), "402, not 503");
         for scope in [s.key_scope(), s.team_scope()] {
-            assert_eq!(s.counters(&scope).await, (0, 0, 0), "{scope}");
+            s.counters_become(&scope, (0, 0, 0)).await;
         }
         assert_eq!(s.operations().await, 0);
         s.close().await;
@@ -888,8 +888,8 @@ async fn failed_admission_releases_redis_permits() {
             panic!("{failure:?}");
         };
         assert_eq!(scope.kind, ScopeKind::EndUser);
-        assert_eq!(s.counters(&s.team_scope()).await, (0, 0, 0));
-        assert_eq!(s.counters(&scope).await, (0, 0, 0));
+        s.counters_become(&s.team_scope(), (0, 0, 0)).await;
+        s.counters_become(&scope, (0, 0, 0)).await;
         assert_eq!(s.operations().await, 0);
         s.close().await;
     })
@@ -939,7 +939,7 @@ async fn persistence_unavailable_never_dispatches() {
         let ((), unavailable) = tokio::join!(killer, admits);
         assert!(unavailable > 0, "no admission met the outage");
         assert_eq!(s.in_state("dispatched").await, 0);
-        assert_eq!(s.counters(&s.team_scope()).await, (0, 0, 0));
+        s.counters_become(&s.team_scope(), (0, 0, 0)).await;
         s.close().await;
     })
     .await;
@@ -1582,7 +1582,7 @@ async fn admission_rechecks_team_liveness() {
             vec![counted(2, 0)]
         );
         assert_eq!(s.operations().await, 0);
-        assert_eq!(s.counters(&s.team_scope()).await, (0, 0, 0));
+        s.counters_become(&s.team_scope(), (0, 0, 0)).await;
         s.close().await;
     })
     .await;

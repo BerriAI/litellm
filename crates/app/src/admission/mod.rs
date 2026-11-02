@@ -561,20 +561,16 @@ impl Ticket {
     }
 }
 
-/// The limiter side of an admission between its Redis grants and its ticket (review M3): if the
-/// admission future is dropped there (a client gone during the PostgreSQL step), the drop runs
-/// the same cleanup a ticket would (compensation, no ledger write) and stops the renewal.
+/// The limiter side of an admission between its Redis grants and its ticket (review M3, S-F1):
+/// the only compensation path of a failed admission. Dropped there — the PostgreSQL admission
+/// failed, or the admission future was dropped (a client gone) — it runs the same cleanup a
+/// ticket would (compensation in the background, no ledger write) and stops the renewal.
 struct Armed {
     cleanup: Option<Cleanup>,
     renewal: Option<DropGuard>,
 }
 
 impl Armed {
-    /// The caller undoes the limiter writes itself.
-    fn disarm(&mut self) {
-        self.cleanup = None;
-    }
-
     /// The cleanup and the renewal, for the ticket.
     fn hand_over(mut self) -> (Option<Cleanup>, Option<DropGuard>) {
         (self.cleanup.take(), self.renewal.take())
@@ -819,7 +815,7 @@ where
         let limited = self.limit(&request).await?;
         // From here on the limiter holds counts and permits: renew the permits at once (E-T21-8)
         // and undo everything if this future is dropped before the ticket exists (M3).
-        let mut armed = Armed {
+        let armed = Armed {
             cleanup: Some(self.cleanup(&limited, &token)),
             renewal: self.renewal(&limited, &token),
         };
@@ -833,8 +829,9 @@ where
             Some(batch) => match self.repo.admit(batch).await {
                 Ok(admitted) => admitted.ops,
                 Err(e) => {
-                    armed.disarm();
-                    release_limits(&*self.limiter, &self.local, &limited, &token, false).await;
+                    // The guard is the one compensation path: dropping it compensates in the
+                    // background, so a cancellation from here on cannot lose it.
+                    drop(armed);
                     let failure = AdmissionFailure::from_admit(e, &team_scope);
                     tracing::info!(event = "admission_refused", code = failure.code());
                     return Err(failure);
