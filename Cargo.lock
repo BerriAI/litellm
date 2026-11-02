@@ -1658,6 +1658,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hdrhistogram"
+version = "7.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f49d1053f4708f0af3cf9fc5bffc7e68a914a3c45becb231c80068c9c3f78bea"
+dependencies = [
+ "byteorder",
+ "num-traits",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2530,6 +2540,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "ipnet",
@@ -5089,7 +5100,14 @@ checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "futures-util",
+ "hdrhistogram",
  "hex",
+ "http-body-util",
+ "humantime",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "litellm-domain",
  "litellm-infra-catalog",
