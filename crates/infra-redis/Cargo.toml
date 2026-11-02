@@ -18,3 +18,4 @@ redis.workspace = true
 tokio.workspace = true
 jiff.workspace = true
 thiserror.workspace = true
+bytes.workspace = true

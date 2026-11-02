@@ -22,6 +22,11 @@ impl KeySpace {
         }
         key
     }
+
+    /// `{prefix}cache:{team:<team>}:<digest_hex>`; every cache key of one team shares a slot.
+    pub fn cache(&self, team: &str, digest_hex: &str) -> String {
+        self.scoped("cache", "team", team, &[digest_hex])
+    }
 }
 
 /// The hash tag of `key` by the Redis rule: the text between the first `{` and the first `}`
