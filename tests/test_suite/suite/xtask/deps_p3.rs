@@ -1,6 +1,6 @@
-use ::xtask::deps::{CrateGraph, Layer, Violation, check, layer_of};
+use ::xtask::deps::{CrateGraph, Violation, check, layer_of};
 
-const P3_CRATES: [&str; 11] = [
+const P3_CRATES: [&str; 10] = [
     "litellm-protocol",
     "litellm-infra-providers-core",
     "litellm-infra-providers-openai",
@@ -11,10 +11,17 @@ const P3_CRATES: [&str; 11] = [
     "litellm-infra-providers-azure-ai",
     "litellm-infra-providers-native",
     "litellm-infra-cache-memory",
-    "litellm-test-support",
 ];
 
-const FAMILIES: [&str; 6] = ["openai", "compat", "anthropic", "aws", "google", "azure-ai"];
+const FAMILIES: [&str; 7] = [
+    "openai",
+    "compat",
+    "anthropic",
+    "aws",
+    "google",
+    "azure-ai",
+    "native",
+];
 
 fn forbidden(from: &str, to: &str) -> Violation {
     Violation::Forbidden {
@@ -40,7 +47,6 @@ fn p3_crates_are_classified_and_clean() {
         assert!(names.contains(&krate), "{krate} is not a workspace member");
         assert!(layer_of(krate).is_some(), "{krate} is not classified");
     }
-    assert_eq!(layer_of("litellm-test-support"), Some(Layer::TestSupport));
     let graph = CrateGraph::from_metadata(&metadata).unwrap();
     assert_eq!(check(&graph), vec![]);
 }
@@ -48,7 +54,7 @@ fn p3_crates_are_classified_and_clean() {
 #[test]
 fn every_provider_family_depends_on_providers_core() {
     let metadata = workspace_metadata();
-    for family in FAMILIES.into_iter().chain(["native"]) {
+    for family in FAMILIES {
         let name = format!("litellm-infra-providers-{family}");
         let package = metadata["packages"]
             .as_array()
