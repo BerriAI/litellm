@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::get;
 use axum::serve::ListenerExt;
 use bytes::Bytes;
@@ -33,10 +33,10 @@ pub fn chunk(i: usize) -> Bytes {
     Bytes::from(format!("chunk-{i}\n"))
 }
 
-/// A loopback HTTP/1 server counting accepted TCP connections.
+/// An HTTP/1 server counting accepted TCP connections.
 ///
-/// Routes: `/` → `200 ok`; `/big` → `BIG_BODY_LEN` bytes; `/redirect` → `302` to the
-/// location given at start; `/chunks` → a chunked body of `CHUNK_COUNT` chunks, each sent only
+/// Routes: `/` → `200 ok`; `/host` → the request's `Host` header; `/big` → `BIG_BODY_LEN`
+/// bytes; `/redirect` → `302` to the location given at start; `/chunks` → a chunked body of `CHUNK_COUNT` chunks, each sent only
 /// after `release_chunks` allowed it.
 #[derive(Debug)]
 pub struct HttpFixture {
@@ -49,7 +49,12 @@ pub struct HttpFixture {
 impl HttpFixture {
     /// Binds `127.0.0.1:0` and serves until dropped.
     pub async fn start(redirect_to: Option<String>) -> Result<Self, SupportError> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        Self::start_on(IpAddr::V4(Ipv4Addr::LOCALHOST), redirect_to).await
+    }
+
+    /// Binds `ip:0` and serves until dropped.
+    pub async fn start_on(ip: IpAddr, redirect_to: Option<String>) -> Result<Self, SupportError> {
+        let listener = tokio::net::TcpListener::bind((ip, 0)).await?;
         let addr = listener.local_addr()?;
         let connections = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&connections);
@@ -58,6 +63,16 @@ impl HttpFixture {
         let gate = Arc::clone(&chunk_gate);
         let app = Router::new()
             .route("/", get(|| async { "ok" }))
+            .route(
+                "/host",
+                get(|headers: HeaderMap| async move {
+                    headers
+                        .get(header::HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned()
+                }),
+            )
             .route("/big", get(|| async { vec![b'x'; BIG_BODY_LEN] }))
             .route(
                 "/redirect",
