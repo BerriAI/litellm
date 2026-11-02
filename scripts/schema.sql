@@ -125,6 +125,11 @@ CREATE TABLE api_keys (
 );
 CREATE UNIQUE INDEX api_keys_one_pending_per_predecessor ON api_keys (predecessor_key_id) WHERE state = 'pending_claim';
 CREATE INDEX api_keys_team ON api_keys (team_id) WHERE deleted_at IS NULL;
+-- key 生命周期任务的到期扫描（Task 22，D27）：每个到期时刻列一个部分索引，谓词与 domain `lifecycle_due` 的状态一致
+CREATE INDEX api_keys_expiry_due ON api_keys (expires_at) WHERE state IN ('active','blocked') AND deleted_at IS NULL;
+CREATE INDEX api_keys_grace_due ON api_keys (grace_until) WHERE state = 'rotating' AND deleted_at IS NULL;
+CREATE INDEX api_keys_claim_due ON api_keys (claim_expires_at) WHERE state = 'pending_claim' AND deleted_at IS NULL;
+CREATE INDEX api_keys_rotation_due ON api_keys (next_rotation_at) WHERE state = 'active' AND deleted_at IS NULL;
 CREATE TABLE credentials (
   id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), owner_user_id uuid REFERENCES users (id), name text NOT NULL,
   credential_kind text NOT NULL CHECK (credential_kind IN ('api_key','aws','gcp_service_account','azure_client_secret',
