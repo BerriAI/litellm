@@ -96,6 +96,7 @@ async fn send(
     transport
         .send(get(url.as_str()), &Timeouts::default())
         .await
+        .map(|sent| sent.response)
 }
 
 #[test]
