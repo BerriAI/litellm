@@ -1,9 +1,14 @@
 //! OpenAI Responses (`POST /v1/responses`), served over HTTP and, for the stream events, WebSocket.
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
+use std::{borrow::Cow, fmt};
+
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{self, SeqAccess, Visitor},
+};
 use serde_json::{Number, Value, value::RawValue};
 
-use crate::Extra;
+use crate::{Extra, Nullable};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -91,11 +96,45 @@ impl Request {
     ];
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A string or a list of items. Deserialized by hand: the items hold `RawValue` payloads, which
+/// an untagged enum would buffer and break.
+#[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum Input {
     Text(String),
     Items(Vec<InputItem>),
+}
+
+impl<'de> Deserialize<'de> for Input {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(InputVisitor)
+    }
+}
+
+struct InputVisitor;
+
+impl<'de> Visitor<'de> for InputVisitor {
+    type Value = Input;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a string or an array of input items")
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Input, E> {
+        Ok(Input::Text(value.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Input, E> {
+        Ok(Input::Text(value))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Input, A::Error> {
+        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1 << 12));
+        while let Some(item) = seq.next_element::<Item>()? {
+            items.push(item);
+        }
+        Ok(Input::Items(items))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -127,21 +166,27 @@ pub struct Tool {
 
 /// An input or output item. The kinds the bridges read are typed; every other kind (built-in tool
 /// calls, `item_reference`, future items) is kept verbatim in `Other` so replayed history is not
-/// altered.
+/// altered. Large payloads (`Message.content`, `FunctionCallOutput.output`, reasoning parts) stay
+/// raw JSON: an item is read once as text, its `type` peeked, then the typed struct built from
+/// that text without a `Value` tree.
 #[derive(Clone, Debug)]
 pub enum Item {
     Message(Message),
     FunctionCall(FunctionCall),
     FunctionCallOutput(FunctionCallOutput),
     Reasoning(Reasoning),
-    Other(Value),
+    Other(Box<RawValue>),
 }
 
 pub type InputItem = Item;
 pub type OutputItem = Item;
 
+/// `kind` is `None` for the "easy" form (`{"role": …, "content": …}`) so it re-serializes as
+/// received.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -150,7 +195,7 @@ pub struct Message {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<Value>,
+    pub content: Option<Box<RawValue>>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -171,7 +216,8 @@ pub struct FunctionCall {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FunctionCallOutput {
     pub call_id: String,
-    pub output: Value,
+    /// A string or an array of content parts.
+    pub output: Box<RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -187,9 +233,9 @@ pub struct Reasoning {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub summary: Option<Vec<Value>>,
+    pub summary: Option<Box<RawValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<Vec<Value>>,
+    pub content: Option<Box<RawValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encrypted_content: Option<String>,
     #[serde(flatten)]
@@ -207,11 +253,7 @@ struct Tagged<'a, T: Serialize> {
 impl Serialize for Item {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::Message(body) => Tagged {
-                kind: "message",
-                body,
-            }
-            .serialize(serializer),
+            Self::Message(body) => body.serialize(serializer),
             Self::FunctionCall(body) => Tagged {
                 kind: "function_call",
                 body,
@@ -227,34 +269,47 @@ impl Serialize for Item {
                 body,
             }
             .serialize(serializer),
-            Self::Other(value) => value.serialize(serializer),
+            Self::Other(raw) => raw.serialize(serializer),
         }
     }
+}
+
+#[derive(Deserialize)]
+struct Peek<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Option<Cow<'a, str>>,
 }
 
 impl<'de> Deserialize<'de> for Item {
-    /// An item without `type` is the "easy" message form (`{"role": …, "content": …}`).
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        let kind = value.get("type").and_then(Value::as_str).map(str::to_owned);
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        let kind = serde_json::from_str::<Peek<'_>>(raw.get())
+            .map_err(de::Error::custom)?
+            .kind;
         match kind.as_deref() {
-            None | Some("message") => typed(value, Self::Message),
-            Some("function_call") => typed(value, Self::FunctionCall),
-            Some("function_call_output") => typed(value, Self::FunctionCallOutput),
-            Some("reasoning") => typed(value, Self::Reasoning),
-            Some(_) => Ok(Self::Other(value)),
+            None | Some("message") => parse(&raw).map(Self::Message),
+            Some("function_call") => {
+                let mut call: FunctionCall = parse(&raw)?;
+                call.extra.remove("type");
+                Ok(Self::FunctionCall(call))
+            }
+            Some("function_call_output") => {
+                let mut output: FunctionCallOutput = parse(&raw)?;
+                output.extra.remove("type");
+                Ok(Self::FunctionCallOutput(output))
+            }
+            Some("reasoning") => {
+                let mut reasoning: Reasoning = parse(&raw)?;
+                reasoning.extra.remove("type");
+                Ok(Self::Reasoning(reasoning))
+            }
+            Some(_) => Ok(Self::Other(raw)),
         }
     }
 }
 
-fn typed<T: DeserializeOwned, E: serde::de::Error>(
-    mut value: Value,
-    wrap: fn(T) -> Item,
-) -> Result<Item, E> {
-    if let Value::Object(fields) = &mut value {
-        fields.remove("type");
-    }
-    serde_json::from_value(value).map(wrap).map_err(E::custom)
+fn parse<'a, T: Deserialize<'a>, E: de::Error>(raw: &'a RawValue) -> Result<T, E> {
+    serde_json::from_str(raw.get()).map_err(E::custom)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -270,22 +325,22 @@ pub struct Response {
     pub status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub incomplete_details: Option<Value>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub error: Nullable<Value>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub incomplete_details: Nullable<Value>,
     #[serde(flatten)]
     pub extra: Extra,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Usage {
-    #[serde(default)]
-    pub input_tokens: u64,
-    #[serde(default)]
-    pub output_tokens: u64,
-    #[serde(default)]
-    pub total_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_tokens_details: Option<InputTokensDetails>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -6,7 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-/// `RawValue` fields only deserialize from text, never from a `Value`.
+/// Parses through the text path; `from_value` is covered by `chat_request_from_value`.
 fn parse<T: DeserializeOwned>(wire: Value) -> T {
     serde_json::from_str(&wire.to_string()).unwrap()
 }
@@ -454,7 +454,10 @@ fn responses_response_keeps_unknown_output_items_and_usage_details() {
         response.output[3],
         responses::OutputItem::Other(_)
     ));
-    assert_eq!(response.usage.as_ref().map(|u| u.total_tokens), Some(15));
+    assert_eq!(
+        response.usage.as_ref().and_then(|u| u.total_tokens),
+        Some(15)
+    );
     assert_eq!(serde_json::to_value(&response).unwrap(), wire);
 }
 
@@ -514,7 +517,7 @@ fn large_body_parses_once() {
         r#"{{"model":"m","messages":[{{"role":"user","content":"{text}"}}],"temperature":0.5}}"#
     );
     let request: chat::Request = serde_json::from_str(&wire).unwrap();
-    let raw = request.messages[0].content.as_deref().unwrap();
+    let raw = request.messages[0].content.value().unwrap();
     assert_eq!(raw.get(), format!("\"{text}\""));
     assert!(raw.get().len() > 1024 * 1024);
     assert_eq!(serde_json::to_string(&request).unwrap(), wire);
@@ -523,20 +526,207 @@ fn large_body_parses_once() {
 #[test]
 fn sse_encoding_frames_events_and_done() {
     assert_eq!(
-        sse::encode_event(None, r#"{"a":1}"#).as_ref(),
+        sse::encode_event(None, r#"{"a":1}"#).unwrap().as_ref(),
         b"data: {\"a\":1}\n\n"
     );
     assert_eq!(
-        sse::encode_event(Some("message_start"), "{}").as_ref(),
+        sse::encode_event(Some("message_start"), "{}")
+            .unwrap()
+            .as_ref(),
         b"event: message_start\ndata: {}\n\n"
     );
     assert_eq!(
-        sse::encode_event(None, "a\nb\r\nc").as_ref(),
+        sse::encode_event(None, "a\nb\r\nc").unwrap().as_ref(),
         b"data: a\ndata: b\ndata: c\n\n"
     );
-    assert_eq!(
-        sse::encode_event(Some("x\ny"), "d").as_ref(),
-        b"event: xy\ndata: d\n\n"
-    );
+    assert!(sse::encode_event(Some("x\ny"), "d").is_err());
+    assert!(sse::encode_event(Some("x\ry"), "d").is_err());
     assert_eq!(DONE, b"data: [DONE]\n\n");
+}
+
+#[test]
+fn sse_encoding_treats_each_line_break_form_as_one_line_end() {
+    assert_eq!(
+        sse::encode_event(None, "a\n\rb\r\n\r\nc").unwrap().as_ref(),
+        b"data: a\ndata: \ndata: b\ndata: \ndata: c\n\n"
+    );
+    assert_eq!(sse::encode_event(None, "").unwrap().as_ref(), b"data: \n\n");
+}
+
+#[test]
+fn chat_request_from_value() {
+    let wire = json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+        "tools": [{"type": "function", "function": {"name": "f",
+            "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}}],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "o",
+            "schema": {"type": "object"}}}
+    });
+    let request: chat::Request = serde_json::from_value(wire.clone()).unwrap();
+    let content = request.messages[0].content.value().unwrap();
+    assert_eq!(content.get(), r#"[{"text":"hi","type":"text"}]"#);
+    let tools = request.tools.as_ref().unwrap();
+    let parameters = tools[0]
+        .function
+        .as_ref()
+        .unwrap()
+        .parameters
+        .as_deref()
+        .unwrap();
+    assert_eq!(
+        parameters.get(),
+        r#"{"properties":{"a":{"type":"string"}},"type":"object"}"#
+    );
+    let schema = request
+        .response_format
+        .as_ref()
+        .unwrap()
+        .json_schema
+        .as_ref()
+        .unwrap()
+        .schema
+        .as_deref()
+        .unwrap();
+    assert_eq!(schema.get(), r#"{"type":"object"}"#);
+    assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+}
+
+#[test]
+fn chat_document_part_uses_shared_content_source() {
+    let parts: Vec<chat::ContentPart> = parse(json!([
+        {"type": "document",
+         "source": {"type": "text", "media_type": "text/plain", "data": "doc"},
+         "title": "T", "context": "C", "citations": {"enabled": true}},
+        {"type": "document", "source": {"type": "url", "url": "https://example.test/a.pdf"}},
+        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBE"}}
+    ]));
+    let chat::ContentPart::Document {
+        source,
+        title,
+        citations,
+        ..
+    } = &parts[0]
+    else {
+        panic!("document");
+    };
+    assert!(
+        matches!(**source, litellm_protocol::ContentSource::Text { ref data, .. } if data == "doc")
+    );
+    assert_eq!(title.as_deref(), Some("T"));
+    assert_eq!(citations.as_ref().unwrap().enabled, Some(true));
+    assert_eq!(
+        serde_json::to_value(&parts).unwrap()[1],
+        json!({"type": "document", "source": {"type": "url", "url": "https://example.test/a.pdf"}})
+    );
+}
+
+#[test]
+fn absent_usage_counts_stay_absent() {
+    let chunk = json!({
+        "id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m",
+        "choices": [], "usage": {"prompt_tokens": 5}
+    });
+    assert_round_trip::<chat::Chunk>(chunk.clone());
+    let parsed: chat::Chunk = parse(chunk);
+    let usage = parsed.usage.value().unwrap();
+    assert_eq!(usage.prompt_tokens, Some(5));
+    assert_eq!(usage.completion_tokens, None);
+    assert_eq!(usage.total_tokens, None);
+
+    assert_round_trip::<embeddings::Response>(json!({
+        "object": "list", "model": "m",
+        "data": [{"object": "embedding", "index": 0, "embedding": [0.5]}],
+        "usage": {"prompt_tokens": 3}
+    }));
+    assert_round_trip::<responses::Response>(json!({
+        "id": "r", "model": "m", "output": [], "usage": {"input_tokens": 2}
+    }));
+    let zero: chat::Usage =
+        parse(json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}));
+    assert_eq!(zero.total_tokens, Some(0));
+}
+
+#[test]
+fn explicit_nulls_round_trip_on_response_fields() {
+    assert_round_trip::<chat::Chunk>(json!({
+        "id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m",
+        "system_fingerprint": null, "service_tier": null, "usage": null,
+        "choices": [{"index": 0,
+            "delta": {"role": "assistant", "content": null, "refusal": null},
+            "finish_reason": null, "logprobs": null}]
+    }));
+    assert_round_trip::<chat::Response>(json!({
+        "id": "c", "object": "chat.completion", "created": 1, "model": "m",
+        "choices": [{"index": 0,
+            "message": {"role": "assistant", "content": null, "refusal": null,
+                "tool_calls": [{"id": "call_1", "type": "function",
+                    "function": {"name": "f", "arguments": "{}"}}]},
+            "finish_reason": "tool_calls", "logprobs": null}],
+        "service_tier": null
+    }));
+    assert_round_trip::<completions::Response>(json!({
+        "id": "cmpl-1", "object": "text_completion", "created": 1, "model": "m",
+        "choices": [{"text": "hi", "index": 0, "logprobs": null, "finish_reason": null}],
+        "system_fingerprint": null
+    }));
+    assert_round_trip::<responses::Response>(json!({
+        "id": "r", "model": "m", "output": [], "error": null, "incomplete_details": null
+    }));
+    let request: chat::Request = parse(json!({
+        "model": "m",
+        "messages": [{"role": "assistant", "content": null,
+            "tool_calls": [{"id": "call_1", "type": "function",
+                "function": {"name": "f", "arguments": "{}"}}]}]
+    }));
+    assert_eq!(
+        serde_json::to_value(&request).unwrap()["messages"][0]["content"],
+        Value::Null
+    );
+    assert!(request.messages[0].parsed_content().unwrap().is_none());
+}
+
+#[test]
+fn absent_response_fields_are_not_invented_as_null() {
+    assert_round_trip::<chat::Chunk>(json!({
+        "choices": [{"index": 0, "delta": {"content": "x"}}]
+    }));
+}
+
+#[test]
+fn responses_easy_message_reserializes_without_type() {
+    let wire = json!({"model": "m", "input": [{"role": "user", "content": "hi"}]});
+    let request: responses::Request = parse(wire.clone());
+    assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+}
+
+#[test]
+fn responses_items_keep_large_payloads_raw() {
+    let big = "y".repeat(1024 * 1024);
+    let wire = format!(
+        r#"{{"model":"m","input":[{{"role":"user","content":[{{"type":"input_text","text":"éé{big}"}}]}},{{"type":"function_call_output","call_id":"c1","output":"{big}"}},{{"type":"reasoning","id":"rs","summary":[{{"type":"summary_text","text":"s"}}],"content":[{{"type":"reasoning_text","text":"t"}}]}},{{"type":"web_search_call","id":"ws","status":"completed"}}]}}"#
+    );
+    let request: responses::Request = serde_json::from_str(&wire).unwrap();
+    let Some(responses::Input::Items(items)) = &request.input else {
+        panic!("items");
+    };
+    let responses::InputItem::Message(message) = &items[0] else {
+        panic!("message");
+    };
+    assert!(message.content.as_deref().unwrap().get().len() > 1024 * 1024);
+    let responses::InputItem::FunctionCallOutput(output) = &items[1] else {
+        panic!("output");
+    };
+    assert_eq!(output.output.get(), format!("\"{big}\""));
+    let responses::InputItem::Other(other) = &items[3] else {
+        panic!("other");
+    };
+    assert_eq!(
+        other.get(),
+        r#"{"type":"web_search_call","id":"ws","status":"completed"}"#
+    );
+    assert_eq!(serde_json::to_string(&request).unwrap(), wire);
+    let again: responses::Request =
+        serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
+    assert!(matches!(again.input, Some(responses::Input::Items(ref v)) if v.len() == 4));
 }

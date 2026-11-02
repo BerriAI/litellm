@@ -4,16 +4,22 @@
 //!
 //! Every request, response and chunk type names the fields the gateway reads and keeps every other
 //! field in [`Extra`], so an unknown field survives a parse and re-serialize unchanged. Fields the
-//! gateway only forwards (message content, tool schemas) are held as `Box<RawValue>` and are
-//! never re-parsed (§5.3); such types deserialize from text (`serde_json::from_str`/`from_slice`),
-//! not from a `serde_json::Value`.
+//! gateway only forwards (message content, tool schemas, Responses item payloads) are held as
+//! `Box<RawValue>` and are never re-parsed (§5.3). A `RawValue` cannot sit in a position serde
+//! buffers: inside an untagged or internally tagged enum, or inside a flattened field; the types
+//! here keep it in plain struct fields. Types holding one deserialize from text or from a
+//! `serde_json::Value` alike.
 
 pub mod chat;
+mod common;
 pub mod completions;
 pub mod embeddings;
 mod extra;
 pub mod models;
+mod nullable;
 pub mod responses;
 pub mod sse;
 
+pub use common::{CitationsConfig, ContentSource};
 pub use extra::Extra;
+pub use nullable::Nullable;
