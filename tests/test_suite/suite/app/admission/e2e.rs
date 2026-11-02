@@ -97,7 +97,7 @@ pub(super) enum RedisChoice {
 
 /// What one stack is configured with before the reloader starts.
 #[derive(Clone)]
-pub(super) struct Setup {
+pub(in crate::app) struct Setup {
     pub(super) team_policy: Option<LimitPolicy>,
     pub(super) key_policy: Option<LimitPolicy>,
     pub(super) key_models: Vec<String>,
@@ -201,8 +201,8 @@ pub(super) async fn wait_up(client: &RedisClient) {
 }
 
 /// Everything one admission case runs on.
-pub(super) struct Stack {
-    pub(super) fx: Fx,
+pub(in crate::app) struct Stack {
+    pub(in crate::app) fx: Fx,
     pub(super) running: Running,
     pub(super) redis: TestRedis,
     pub(super) client: RedisClient,
@@ -212,17 +212,17 @@ pub(super) struct Stack {
     pub(super) repo: PgBillingRepo,
     pub(super) end_users: Arc<EndUserCache<PgEndUserRepo>>,
     pub(super) backlog: BacklogGuard,
-    pub(super) service: Service,
+    pub(in crate::app) service: Service,
     pub(super) cfg: AdmissionConfig,
-    pub(super) price: PriceVersion,
-    pub(super) group: ModelGroupId,
-    pub(super) deployment: DeploymentId,
+    pub(in crate::app) price: PriceVersion,
+    pub(in crate::app) group: ModelGroupId,
+    pub(in crate::app) deployment: DeploymentId,
     pub(super) key: Issued,
     pub(super) shutdown: CancellationToken,
 }
 
 impl Stack {
-    pub(super) async fn open(case: &str, s: Setup) -> Stack {
+    pub(in crate::app) async fn open(case: &str, s: Setup) -> Stack {
         let fx = fixture(case).await;
         let catalog = activate_embedded_catalog(&fx.h.db).await;
         let price = PriceVersion {
@@ -365,6 +365,7 @@ impl Stack {
                 lease_ttl: s.lease_ttl,
                 accrual_lookback_days: 7,
             },
+            Arc::new(UlidGen),
         );
         let shutdown = CancellationToken::new();
         let (backlog, refresh) = BacklogGuard::new(
@@ -378,7 +379,7 @@ impl Stack {
         );
         tokio::spawn(refresh);
         let end_users = Arc::new(EndUserCache::new(
-            PgEndUserRepo::new(&fx.h.pools),
+            PgEndUserRepo::new(&fx.h.pools, Arc::new(UlidGen)),
             Duration::from_secs(60),
             1_000,
         ));
@@ -443,7 +444,7 @@ impl Stack {
         )
     }
 
-    pub(super) async fn principal(&self) -> Arc<Principal> {
+    pub(in crate::app) async fn principal(&self) -> Arc<Principal> {
         self.running.auth(&self.key.secret).await.unwrap()
     }
 
@@ -482,7 +483,7 @@ impl Stack {
     }
 
     /// A one-operation call of a new request: 1000 input tokens, 200 output tokens, `n = 1`.
-    pub(super) fn plan(&self, user: Option<&str>) -> CallPlan {
+    pub(in crate::app) fn plan(&self, user: Option<&str>) -> CallPlan {
         self.plan_tokens(user, 1_000, 200)
     }
 
@@ -711,7 +712,7 @@ impl Stack {
         self.running.caught_up(&self.fx).await;
     }
 
-    pub(super) async fn close(self) {
+    pub(in crate::app) async fn close(self) {
         self.shutdown.cancel();
         self.running.stop().await;
         self.pools.close().await.unwrap();
@@ -2689,6 +2690,7 @@ async fn degraded_alert_write_failure_is_logged() {
                 lease_ttl: Duration::from_secs(600),
                 accrual_lookback_days: 7,
             },
+            Arc::new(UlidGen),
         );
         let degraded = s.service_without_redis(&repo, true);
         let (closed, _) = s.fx.h.db.close_to_new_connections().await.unwrap();
@@ -2889,6 +2891,7 @@ async fn unconfirmed_settlement_keeps_the_ticket_for_a_retry() {
                 lease_ttl: Duration::from_secs(600),
                 accrual_lookback_days: 7,
             },
+            Arc::new(UlidGen),
         );
         let service = service_over(
             &repo,

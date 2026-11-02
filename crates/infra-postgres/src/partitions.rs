@@ -3,9 +3,11 @@
 //! `litellm_ensure_partitions` and `litellm_drop_partitions_before` of `scripts/schema.sql`;
 //! this module calls them with one static statement per table. Ranges are UTC months.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::Timestamp;
+use litellm_ports::clock::IdGen;
 use litellm_ports::jobs::{JobError, LeaderLease};
 pub use litellm_ports::partitions::PartitionedTable;
 use litellm_ports::partitions::{PartitionMaintenanceRepo, PartitionSize};
@@ -108,19 +110,33 @@ pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 /// with the lease's fence; its span (`partitions.ensure_txn`, `partitions.drop_txn`,
 /// `partitions.alert_txn`) records `db.statements` (`BEGIN` counted), `db.statements_after_lock`
 /// and `db.lock_held_us`, where the locking statement is the partition DDL call (it holds the
-/// parent table's lock until the transaction ends).
-#[derive(Debug, Clone)]
+/// parent table's lock until the transaction ends). Alert ids come from `ids` (D5).
+#[derive(Clone)]
 pub struct PgPartitionMaintenance {
     pool: PgPool,
     /// `lock_timeout` setting of the DDL transactions (whole milliseconds, at least 1).
     lock_timeout: String,
+    ids: Arc<dyn IdGen>,
+}
+
+impl std::fmt::Debug for PgPartitionMaintenance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgPartitionMaintenance")
+            .field("lock_timeout", &self.lock_timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PgPartitionMaintenance {
-    pub fn new(pools: &PgPools, lock_timeout: Duration) -> PgPartitionMaintenance {
+    pub fn new(
+        pools: &PgPools,
+        lock_timeout: Duration,
+        ids: Arc<dyn IdGen>,
+    ) -> PgPartitionMaintenance {
         PgPartitionMaintenance {
             pool: pools.jobs().clone(),
             lock_timeout: format!("{}ms", lock_timeout.as_millis().max(1)),
+            ids,
         }
     }
 
@@ -210,7 +226,7 @@ impl PgPartitionMaintenance {
                        'partition_default_has_rows:' || $2::text || ':'
                          || to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD'))
                ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING"#,
-            to_uuid(ulid::Ulid::new()),
+            to_uuid(self.ids.ulid()),
             t.name(),
             rows
         )

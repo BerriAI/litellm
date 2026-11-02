@@ -426,6 +426,21 @@ fn usage_detail_variants_hold_their_payloads() {
     assert_eq!(families.len(), 2);
 }
 
+/// D6: the PTU accrual family is persisted as `provisioned` and reads back as itself.
+#[test]
+fn provisioned_family_name_roundtrips() {
+    let name = serde_json::to_value(EndpointFamily::Provisioned).unwrap();
+    assert_eq!(name, json!("provisioned"));
+    assert_eq!(
+        serde_json::from_value::<EndpointFamily>(name).unwrap(),
+        EndpointFamily::Provisioned
+    );
+    assert_ne!(
+        serde_json::to_value(EndpointFamily::Chat).unwrap(),
+        json!("provisioned")
+    );
+}
+
 // The negative cases below are the real fixtures (or minimal rule inputs derived
 // from them) with a field removed or altered.
 

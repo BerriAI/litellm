@@ -5,8 +5,11 @@
 //! `end_users.get` and `end_users.resolve_txn` (with `db.statements`, `BEGIN` counted) make the
 //! request-path round trips observable.
 
+use std::sync::Arc;
+
 use litellm_domain::ids::{EndUserId, EndUserRef, OrgId};
 use litellm_domain::limits::LimitPolicy;
+use litellm_ports::clock::IdGen;
 use litellm_ports::end_users::{EndUserError, EndUserRepo, EndUserRow, NOTIFY_CHANNEL};
 use litellm_ports::tenancy::AuditEntry;
 use sqlx::{PgConnection, PgPool};
@@ -18,18 +21,27 @@ use crate::ids::{from_uuid, to_uuid};
 use crate::pools::PgPools;
 use crate::tenancy::{Audited, write_audit};
 
-/// [`EndUserRepo`] over the admission pool (request path) and the admin pool (writes).
-#[derive(Debug, Clone)]
+/// [`EndUserRepo`] over the admission pool (request path) and the admin pool (writes); new end
+/// user and alert ids come from `ids` (D5).
+#[derive(Clone)]
 pub struct PgEndUserRepo {
     admission: PgPool,
     admin: PgPool,
+    ids: Arc<dyn IdGen>,
+}
+
+impl std::fmt::Debug for PgEndUserRepo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgEndUserRepo").finish_non_exhaustive()
+    }
 }
 
 impl PgEndUserRepo {
-    pub fn new(pools: &PgPools) -> PgEndUserRepo {
+    pub fn new(pools: &PgPools, ids: Arc<dyn IdGen>) -> PgEndUserRepo {
         PgEndUserRepo {
             admission: pools.admission().clone(),
             admin: pools.admin().clone(),
+            ids,
         }
     }
 }
@@ -117,6 +129,7 @@ async fn insert_counted(
     conn: &mut PgConnection,
     org: OrgId,
     ext: &EndUserRef,
+    id: Uuid,
 ) -> Result<Inserted, EndUserError> {
     let r = sqlx::query!(
         r#"WITH o AS (SELECT id, end_user_cap FROM organizations
@@ -134,7 +147,7 @@ async fn insert_counted(
                   (SELECT version FROM ins) AS "version?",
                   (SELECT used FROM q) AS "used?", (SELECT end_user_cap FROM o) AS "cap?""#,
         to_uuid(org.ulid()),
-        to_uuid(ulid::Ulid::new()),
+        id,
         ext.as_str()
     )
     .fetch_one(conn)
@@ -156,6 +169,7 @@ async fn insert_counted(
 /// S3: the capacity alert, at most one per organization and UTC hour (dedup key, R10).
 async fn capacity_alert(
     conn: &mut PgConnection,
+    event_id: Uuid,
     org: OrgId,
     used: i32,
     cap: i32,
@@ -168,7 +182,7 @@ async fn capacity_alert(
                    'end_user_capacity:' || $3::text || ':'
                      || to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24'))
            ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING"#,
-        to_uuid(ulid::Ulid::new()),
+        event_id,
         to_uuid(org.ulid()),
         org.to_string(),
         used,
@@ -183,13 +197,14 @@ async fn capacity_alert(
 /// The resolve transaction; `statements` counts what was sent (`BEGIN` included).
 async fn resolve(
     pool: &PgPool,
+    ids: &dyn IdGen,
     org: OrgId,
     ext: &EndUserRef,
     statements: &mut u64,
 ) -> Result<EndUserRow, EndUserError> {
     let mut tx = pool.begin().await.map_err(persistence)?;
     *statements += 1;
-    let inserted = insert_counted(&mut tx, org, ext).await?;
+    let inserted = insert_counted(&mut tx, org, ext, to_uuid(ids.ulid())).await?;
     *statements += 1;
     if let Some(created) = inserted.row {
         tx.commit().await.map_err(persistence)?;
@@ -212,7 +227,7 @@ async fn resolve(
         // lookup did not find: it was removed in between.
         return Err(EndUserError::NotFound);
     }
-    capacity_alert(&mut tx, org, used, cap).await?;
+    capacity_alert(&mut tx, to_uuid(ids.ulid()), org, used, cap).await?;
     *statements += 1;
     tx.commit().await.map_err(persistence)?;
     tracing::warn!(org = %org, used, cap, "end-user capacity exceeded");
@@ -237,7 +252,7 @@ impl EndUserRepo for PgEndUserRepo {
     ) -> Result<EndUserRow, EndUserError> {
         let span = tracing::info_span!("end_users.resolve_txn", db.statements = Empty);
         let mut statements = 0;
-        let result = resolve(&self.admission, org, ext, &mut statements)
+        let result = resolve(&self.admission, &*self.ids, org, ext, &mut statements)
             .instrument(span.clone())
             .await;
         span.record("db.statements", statements);
