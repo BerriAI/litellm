@@ -770,6 +770,7 @@ impl ModelNames {
                 name: g.name.clone(),
                 aliases: g.aliases.clone(),
                 granted: granted(g.id),
+                available: g.settings.is_some(),
             })
             .collect();
         ModelNames {
@@ -789,7 +790,7 @@ impl ModelNames {
                 .iter()
                 .filter_map(|name| {
                     resolve_model_group(name, &BTreeMap::new(), self.org, &self.candidates, &[])
-                        .map(|r| r.group)
+                        .group()
                 })
                 .collect(),
         )

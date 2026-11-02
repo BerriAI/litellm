@@ -9,7 +9,9 @@ use litellm_domain::admission::end_user::{
 use litellm_domain::admission::headers::{
     LimitKind, ScopeUsage, rate_limit_message, render, v3_scope_name,
 };
-use litellm_domain::admission::models::{ModelCandidate, ResolvedModel, resolve_model_group};
+use litellm_domain::admission::models::{
+    ModelCandidate, Resolution, ResolvedModel, resolve_model_group,
+};
 use litellm_domain::admission::priority::{
     CapacityDim, DEFAULT_CLASS, DeploymentCapacity, GroupAdmission, PtuShareExceeded, class_limit,
     effective_class, group_capacity, normalize_shares, ptu_capacity, ptu_share_check, saturation,
@@ -341,11 +343,12 @@ fn candidate(
         name: name.to_owned(),
         aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
         granted,
+        available: true,
     }
 }
 
-fn resolved(id: u128) -> Option<ResolvedModel> {
-    Some(ResolvedModel {
+fn resolved(id: u128) -> Resolution {
+    Resolution::Resolved(ResolvedModel {
         group: mg(id),
         captured: None,
     })
@@ -377,7 +380,7 @@ fn resolution_order() {
         let c = [candidate(20, Some(caller), "gpt-4o", &[], true), target];
         assert_eq!(
             resolve_model_group("gpt-4o", &team_aliases, caller, &c, &[]),
-            None
+            Resolution::NotFound
         );
     }
     let c = [candidate(10, None, "azure-gpt", &[], true)];
@@ -396,10 +399,16 @@ fn resolution_order() {
     );
     // another org's private group is never visible
     let c = [candidate(32, Some(other), "gpt-4o", &[], true)];
-    assert_eq!(resolve_model_group("gpt-4o", &none, caller, &c, &[]), None);
+    assert_eq!(
+        resolve_model_group("gpt-4o", &none, caller, &c, &[]),
+        Resolution::NotFound
+    );
     // ungranted global is invisible, granted global resolves
     let c = [candidate(33, None, "gpt-4o", &[], false)];
-    assert_eq!(resolve_model_group("gpt-4o", &none, caller, &c, &[]), None);
+    assert_eq!(
+        resolve_model_group("gpt-4o", &none, caller, &c, &[]),
+        Resolution::NotFound
+    );
     let c = [candidate(34, None, "gpt-4o", &[], true)];
     assert_eq!(
         resolve_model_group("gpt-4o", &none, caller, &c, &[]),
@@ -428,7 +437,7 @@ fn resolution_order() {
     // nothing matches
     assert_eq!(
         resolve_model_group("other", &team_aliases, caller, &c, &[]),
-        None
+        Resolution::NotFound
     );
 }
 

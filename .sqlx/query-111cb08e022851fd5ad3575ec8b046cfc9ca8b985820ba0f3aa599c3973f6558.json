@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE discovered_models SET last_seen_at = now() WHERE deployment_id = $1 AND model_id = ANY($2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "111cb08e022851fd5ad3575ec8b046cfc9ca8b985820ba0f3aa599c3973f6558"
+}

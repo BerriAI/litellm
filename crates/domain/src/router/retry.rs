@@ -17,20 +17,22 @@ pub struct RetryPolicy {
     pub max_ms: u64,
 }
 
-/// `litellm/constants.py`: `DEFAULT_MAX_RETRIES` (2) for the transient classes, backoff from
+/// `litellm/constants.py`: `DEFAULT_MAX_RETRIES` (2) for the transient classes and `Auth`
+/// (401/403, retried on another deployment as `litellm/router.py` does), backoff from
 /// `INITIAL_RETRY_DELAY` (0.5 s) capped at `MAX_RETRY_DELAY` (8 s). Errors caused by the request
-/// or the account are not retried.
+/// are not retried (E-T9-1 ④).
 impl Default for RetryPolicy {
     fn default() -> RetryPolicy {
-        const TRANSIENT: [UpstreamErrorClass; 5] = [
+        const RETRIED: [UpstreamErrorClass; 6] = [
             UpstreamErrorClass::RateLimited,
+            UpstreamErrorClass::Auth,
             UpstreamErrorClass::Timeout,
             UpstreamErrorClass::Server,
             UpstreamErrorClass::Overloaded,
             UpstreamErrorClass::Connection,
         ];
         RetryPolicy {
-            per_class: TRANSIENT.into_iter().map(|class| (class, 2)).collect(),
+            per_class: RETRIED.into_iter().map(|class| (class, 2)).collect(),
             base_ms: 500,
             max_ms: 8_000,
         }

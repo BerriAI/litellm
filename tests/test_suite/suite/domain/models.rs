@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use litellm_domain::admission::models::{
-    Discover, ModelCandidate, ModelGroupKind, PatternError, ResolvedModel, UnknownModelPolicy,
-    WildcardCandidate, WildcardPolicy, conflicting_patterns, names_wildcard_group,
-    resolve_model_group, validate_group_name, validate_pattern,
+    Discover, ModelCandidate, ModelGroupKind, PatternError, Resolution, ResolvedModel,
+    UnknownModelPolicy, WildcardCandidate, WildcardPolicy, conflicting_patterns,
+    names_wildcard_group, resolve_model_group, validate_group_name, validate_pattern,
 };
 use litellm_domain::ids::{ModelGroupId, OrgId};
 use ulid::Ulid;
@@ -25,6 +25,7 @@ fn exact(id: u128, owner: Option<OrgId>, name: &str, granted: bool) -> ModelCand
         name: name.to_owned(),
         aliases: Vec::new(),
         granted,
+        available: true,
     }
 }
 
@@ -34,6 +35,7 @@ fn wild(id: u128, owner: Option<OrgId>, pattern: &str, granted: bool) -> Wildcar
         owner_org: owner,
         pattern: pattern.to_owned(),
         granted,
+        available: true,
         policy: WildcardPolicy::default(),
     }
 }
@@ -54,12 +56,12 @@ fn resolve(
     requested: &str,
     exacts: &[ModelCandidate],
     wildcards: &[WildcardCandidate],
-) -> Option<ResolvedModel> {
+) -> Resolution {
     resolve_model_group(requested, &BTreeMap::new(), org(CALLER), exacts, wildcards)
 }
 
-fn hit(id: u128, captured: Option<&str>) -> Option<ResolvedModel> {
-    Some(ResolvedModel {
+fn hit(id: u128, captured: Option<&str>) -> Resolution {
+    Resolution::Resolved(ResolvedModel {
         group: mg(id),
         captured: captured.map(str::to_owned),
     })
@@ -91,11 +93,11 @@ fn wildcard_order_private_before_global() {
     );
     assert_eq!(
         resolve(req, &[], &[wild(51, None, "openai/*", false)]),
-        None
+        Resolution::NotFound
     );
     assert_eq!(
         resolve(req, &[], &[wild(52, other, "openai/*", true)]),
-        None
+        Resolution::NotFound
     );
     // invisible exact groups do not shadow a visible wildcard
     let hidden = [exact(31, None, req, false), exact(32, other, req, true)];
@@ -116,8 +118,11 @@ fn wildcard_order_private_before_global() {
         hit(30, None)
     );
     // a pattern needs a non-empty capture; a pattern without its star never matches
-    assert_eq!(resolve("openai/", &[], &both), None);
-    assert_eq!(resolve(req, &[], &[wild(53, me, req, false)]), None);
+    assert_eq!(resolve("openai/", &[], &both), Resolution::NotFound);
+    assert_eq!(
+        resolve(req, &[], &[wild(53, me, req, false)]),
+        Resolution::NotFound
+    );
     assert_eq!(
         resolve("anything", &[], &[wild(54, me, "*", false)]),
         hit(54, Some("anything"))
@@ -161,13 +166,19 @@ fn wildcard_deny_excludes() {
         hit(40, Some("gpt-4o"))
     );
     // the first hit stops resolution: a denied model does not fall through to ⑤
-    assert_eq!(resolve("openai/gpt-3.5-turbo", &[], &tier), None);
+    assert_eq!(
+        resolve("openai/gpt-3.5-turbo", &[], &tier),
+        Resolution::NotFound
+    );
     // nor to a shorter prefix in the same tier
     let same_tier = [
         wild(41, me, "openai/*", false),
         limited(wild(42, me, "openai/gpt-*", false), &[], &["3*"]),
     ];
-    assert_eq!(resolve("openai/gpt-3.5", &[], &same_tier), None);
+    assert_eq!(
+        resolve("openai/gpt-3.5", &[], &same_tier),
+        Resolution::NotFound
+    );
     assert_eq!(
         resolve("openai/gpt-4o", &[], &same_tier),
         hit(42, Some("4o"))
@@ -179,9 +190,9 @@ fn wildcard_deny_excludes() {
         hit(50, Some("gpt-4o"))
     );
     assert_eq!(resolve("openai/o3", &[], &allow), hit(50, Some("o3")));
-    assert_eq!(resolve("openai/o3-mini", &[], &allow), None);
-    assert_eq!(resolve("openai/davinci", &[], &allow), None);
-    assert_eq!(resolve("openai/gpt-3.5", &[], &allow), None);
+    assert_eq!(resolve("openai/o3-mini", &[], &allow), Resolution::NotFound);
+    assert_eq!(resolve("openai/davinci", &[], &allow), Resolution::NotFound);
+    assert_eq!(resolve("openai/gpt-3.5", &[], &allow), Resolution::NotFound);
 }
 
 #[test]
@@ -213,13 +224,13 @@ fn alias_to_deleted_group_does_not_fall_through() {
     let wildcards = [wild(40, me, "*", false)];
     assert_eq!(
         resolve_model_group("gpt-4o", &aliases, org(CALLER), &exacts, &wildcards),
-        None
+        Resolution::NotFound
     );
     // an alias names an exact group; pointing it at a wildcard group yields no capture
     let to_wildcard = BTreeMap::from([("gpt-4o".to_owned(), mg(40))]);
     assert_eq!(
         resolve_model_group("gpt-4o", &to_wildcard, org(CALLER), &exacts, &wildcards),
-        None
+        Resolution::NotFound
     );
 }
 
@@ -297,4 +308,67 @@ fn group_name_matches_its_kind() {
         assert_eq!(kind.name().parse::<ModelGroupKind>(), Ok(kind));
     }
     assert_eq!(ModelGroupKind::Wildcard.name(), "wildcard");
+}
+
+fn down(c: ModelCandidate) -> ModelCandidate {
+    ModelCandidate {
+        available: false,
+        ..c
+    }
+}
+
+#[test]
+fn unavailable_group_stops_resolution_without_fall_through() {
+    let me = Some(org(CALLER));
+    let wildcards = [wild(40, None, "*", true)];
+    // an isolated private group keeps its name: no fallback to the global group or a wildcard
+    let exacts = [
+        down(exact(10, me, "gpt-4o", false)),
+        exact(20, None, "gpt-4o", true),
+    ];
+    assert_eq!(
+        resolve("gpt-4o", &exacts, &wildcards),
+        Resolution::Unavailable(mg(10))
+    );
+    // an isolated global group shadows the wildcard tiers below it
+    let exacts = [down(exact(20, None, "gpt-4o", true))];
+    assert_eq!(
+        resolve("gpt-4o", &exacts, &wildcards),
+        Resolution::Unavailable(mg(20))
+    );
+    // a team alias to an isolated group stops there too
+    let aliases = BTreeMap::from([("fast".to_owned(), mg(10))]);
+    let exacts = [
+        down(exact(10, me, "gpt-4o", false)),
+        exact(20, None, "fast", true),
+    ];
+    assert_eq!(
+        resolve_model_group("fast", &aliases, org(CALLER), &exacts, &wildcards),
+        Resolution::Unavailable(mg(10))
+    );
+    // an isolated wildcard group answers for its pattern
+    let down_wild = [
+        WildcardCandidate {
+            available: false,
+            ..wild(41, me, "openai/*", false)
+        },
+        wild(42, None, "openai/*", true),
+    ];
+    assert_eq!(
+        resolve("openai/gpt-4o", &[], &down_wild),
+        Resolution::Unavailable(mg(41))
+    );
+    // an invisible isolated group is not a hit
+    let exacts = [
+        down(exact(10, None, "gpt-4o", false)),
+        exact(20, me, "other", false),
+    ];
+    assert_eq!(resolve("gpt-4o", &exacts, &[]), Resolution::NotFound);
+}
+
+#[test]
+fn resolution_names_its_group() {
+    assert_eq!(hit(7, None).group(), Some(mg(7)));
+    assert_eq!(Resolution::Unavailable(mg(8)).group(), Some(mg(8)));
+    assert_eq!(Resolution::NotFound.group(), None);
 }
