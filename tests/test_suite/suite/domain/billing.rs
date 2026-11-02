@@ -388,7 +388,7 @@ fn partial_evidence_applies_safety_factor_to_forwarded_output() {
     let e = evidence(Some(1_840), 412, SafetyFactor::DEFAULT);
     // ceil(412 x 1.2 = 494.4) = 495; observed input is not scaled
     assert_eq!(
-        partial_billable_tokens(&e),
+        partial_billable_tokens(&e, 900),
         Ok(PartialTokens {
             input: 1_840,
             output: 495
@@ -399,25 +399,26 @@ fn partial_evidence_applies_safety_factor_to_forwarded_output() {
 
 #[test]
 fn partial_evidence_edges() {
-    // no observed input -> 0; exact product is not rounded up further
+    // no observed input -> the admitted prompt (one default, review N3); exact product is not
+    // rounded up further
     assert_eq!(
-        partial_billable_tokens(&evidence(None, 410, SafetyFactor::DEFAULT)),
+        partial_billable_tokens(&evidence(None, 410, SafetyFactor::DEFAULT), 1_234),
         Ok(PartialTokens {
-            input: 0,
+            input: 1_234,
             output: 492
         })
     );
     // factor exactly 1 leaves forwarded output unchanged
     let one = SafetyFactor::new(Decimal::ONE).unwrap();
     assert_eq!(
-        partial_billable_tokens(&evidence(Some(7), 9, one)),
+        partial_billable_tokens(&evidence(Some(7), 9, one), 1_234),
         Ok(PartialTokens {
             input: 7,
             output: 9
         })
     );
     assert_eq!(
-        partial_billable_tokens(&evidence(None, 0, SafetyFactor::DEFAULT)),
+        partial_billable_tokens(&evidence(None, 0, SafetyFactor::DEFAULT), 0),
         Ok(PartialTokens {
             input: 0,
             output: 0
@@ -426,13 +427,13 @@ fn partial_evidence_edges() {
     // product fits Decimal but not u64 -> error, never saturated
     let two = SafetyFactor::new(Decimal::TWO).unwrap();
     assert_eq!(
-        partial_billable_tokens(&evidence(None, u64::MAX, two)),
+        partial_billable_tokens(&evidence(None, u64::MAX, two), 0),
         Err(BillingRuleError::TokenOverflow)
     );
     // product overflows Decimal -> error
     let huge = SafetyFactor::new(Decimal::MAX).unwrap();
     assert_eq!(
-        partial_billable_tokens(&evidence(None, u64::MAX, huge)),
+        partial_billable_tokens(&evidence(None, u64::MAX, huge), 0),
         Err(BillingRuleError::TokenOverflow)
     );
 }
@@ -576,5 +577,32 @@ fn take_over_rules_by_taker() {
             refused(state),
             "{state:?}"
         );
+    }
+}
+
+/// E-FR-1 ④: a reserved operation is fenced at generation 0 whatever lease its batch presents.
+#[test]
+fn reserved_operations_are_fenced_at_generation_zero() {
+    assert_eq!(fenced_generation(S::Reserved, 3), 0);
+    for from in [
+        S::Dispatched,
+        S::AsyncPending,
+        S::Uncertain,
+        S::Settled,
+        S::Cancelled,
+    ] {
+        assert_eq!(fenced_generation(from, 3), 3, "{from:?}");
+    }
+}
+
+/// E-FR-1 ⑤: only a settlement on authoritative or partial evidence becomes late evidence.
+#[test]
+fn late_evidence_is_authoritative_or_partial() {
+    for basis in BASES {
+        let want = matches!(basis, B::Authoritative | B::PartialEvidence).then_some(basis);
+        assert_eq!(evidence_basis(&E::Settle { basis }), want, "{basis:?}");
+    }
+    for event in [E::CacheHitSettle, E::SettleNotInvoked, E::LeaseExpired] {
+        assert_eq!(evidence_basis(&event), None, "{event:?}");
     }
 }

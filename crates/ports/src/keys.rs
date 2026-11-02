@@ -81,13 +81,23 @@ pub struct KeyWrite {
 }
 
 /// A live key as its rows say: its authorization target (`key` is its own id), owner,
-/// predecessor and state.
+/// predecessor, state and tags (a successor copies them).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredKey {
     pub target: Target,
     pub owner: KeyOwner,
     pub predecessor: Option<ApiKeyId>,
     pub state: ApiKeyState,
+    pub allowed_tags: Vec<String>,
+    pub default_tags: Vec<String>,
+}
+
+/// The tags a key of a team may carry (§6.1 tag trust, E-FR-1 ③): the team's `allowed_tags` and
+/// the live tags registered in its organization.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TeamTags {
+    pub allowed: BTreeSet<String>,
+    pub registered: BTreeSet<String>,
 }
 
 /// The team and bound role of a live ServiceAccount.
@@ -156,6 +166,9 @@ impl From<TenancyError> for KeyError {
 pub trait KeyRepo: Send + Sync {
     /// A live key (`NotFound` if missing or deleted).
     fn load(&self, id: ApiKeyId) -> impl Future<Output = Result<StoredKey, KeyError>> + Send;
+
+    /// The tags a key of the live `team` may carry (`NotFound` if missing or deleted).
+    fn team_tags(&self, team: TeamId) -> impl Future<Output = Result<TeamTags, KeyError>> + Send;
 
     /// A live ServiceAccount (`NotFound` if missing or deleted).
     fn service_account(

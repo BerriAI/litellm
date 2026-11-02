@@ -19,7 +19,7 @@ use litellm_ports::idempotency::{IdempotencyKey, RETENTION};
 use litellm_ports::jobs::LeaderLease;
 use litellm_ports::keys::{
     DueKey, IssuedSecret, KeyError, KeyOwner, KeyRepo, KeyWrite, NewKey, ServiceAccountInfo,
-    StoredKey,
+    StoredKey, TeamTags,
 };
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -155,6 +155,8 @@ struct KeyRow {
     bound_role: Option<String>,
     predecessor: Option<Uuid>,
     state: ApiKeyState,
+    allowed_tags: Vec<String>,
+    default_tags: Vec<String>,
 }
 
 impl KeyRow {
@@ -187,7 +189,7 @@ fn owner_cols(user: Option<Uuid>, sa: Option<Uuid>) -> Result<OwnerCols, KeyErro
 async fn key_row(conn: &mut PgConnection, id: ApiKeyId) -> Result<KeyRow, KeyError> {
     let r = sqlx::query!(
         "SELECT org_id, team_id, project_id, owner_user_id, owner_service_account_id, bound_role,
-                predecessor_key_id, state, block_reasons
+                predecessor_key_id, state, block_reasons, allowed_tags, default_tags
            FROM api_keys WHERE id = $1 AND deleted_at IS NULL",
         to_uuid(id.ulid())
     )
@@ -205,6 +207,8 @@ async fn key_row(conn: &mut PgConnection, id: ApiKeyId) -> Result<KeyRow, KeyErr
         bound_role: r.bound_role,
         predecessor: r.predecessor_key_id,
         state: key_state(&r.state, &r.block_reasons)?,
+        allowed_tags: r.allowed_tags,
+        default_tags: r.default_tags,
     })
 }
 
@@ -428,8 +432,10 @@ async fn audit_and_bump(
 }
 
 /// Copies `predecessor` into the successor `new_id`: same organization, team, project, owner,
-/// bound role and settings. `secret` and `issued_at` are set for a rotation (state `active`,
-/// `next_rotation_at` restarts) and absent for a pending claim (`claim_expires_at`); a
+/// bound role and settings, the same lineage root (the key-level budget accounts and rate-limit
+/// counters stay the lineage's, E-FR-1 ②) and the same version (so the copied policy is not older
+/// than the copies it already wrote). `secret` and `issued_at` are set for a rotation (state
+/// `active`, `next_rotation_at` restarts) and absent for a pending claim (`claim_expires_at`); a
 /// predecessor that already has a pending claim keeps it (`false`).
 async fn insert_successor(
     conn: &mut PgConnection,
@@ -447,13 +453,13 @@ async fn insert_successor(
         None => (None, None, None),
     };
     let inserted = sqlx::query_scalar!(
-        "INSERT INTO api_keys (id, org_id, team_id, project_id, state, owner_user_id,
-                               owner_service_account_id, bound_role, name, key_hash, key_prefix,
-                               issued_at, scopes, allowed_models, allowed_tags, default_tags,
-                               end_user_sources, limit_policy, priority_class, kind, origin,
-                               expires_at, predecessor_key_id, claim_expires_at,
-                               rotation_interval_s, next_rotation_at)
-         SELECT $1, org_id, team_id, project_id,
+        "INSERT INTO api_keys (id, lineage_root_id, version, org_id, team_id, project_id, state,
+                               owner_user_id, owner_service_account_id, bound_role, name,
+                               key_hash, key_prefix, issued_at, scopes, allowed_models,
+                               allowed_tags, default_tags, end_user_sources, limit_policy,
+                               priority_class, kind, origin, expires_at, predecessor_key_id,
+                               claim_expires_at, rotation_interval_s, next_rotation_at)
+         SELECT $1, lineage_root_id, version, org_id, team_id, project_id,
                 CASE WHEN $4::bigint IS NULL THEN 'pending_claim' ELSE 'active' END,
                 owner_user_id, owner_service_account_id, bound_role, name, $2, $3,
                 timestamptz 'epoch' + $4::bigint * interval '1 microsecond',
@@ -500,6 +506,26 @@ impl KeyRepo for PgKeyRepo {
             owner,
             predecessor: row.predecessor.map(key_id),
             state: row.state,
+            allowed_tags: row.allowed_tags,
+            default_tags: row.default_tags,
+        })
+    }
+
+    async fn team_tags(&self, team: TeamId) -> Result<TeamTags, KeyError> {
+        let r = sqlx::query!(
+            r#"SELECT t.allowed_tags,
+                      ARRAY(SELECT g.name FROM tags g
+                             WHERE g.org_id = t.org_id AND g.deleted_at IS NULL) AS "registered!"
+                 FROM teams t WHERE t.id = $1 AND t.deleted_at IS NULL"#,
+            to_uuid(team.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(persistence)?
+        .ok_or(KeyError::NotFound)?;
+        Ok(TeamTags {
+            allowed: r.allowed_tags.into_iter().collect(),
+            registered: r.registered.into_iter().collect(),
         })
     }
 
@@ -667,12 +693,12 @@ impl KeyRepo for PgKeyRepo {
             .transpose()
             .map_err(persistence)?;
         sqlx::query!(
-            "INSERT INTO api_keys (id, org_id, team_id, project_id, state, owner_user_id,
-                                   owner_service_account_id, bound_role, name, key_hash,
-                                   key_prefix, issued_at, scopes, allowed_models, allowed_tags,
-                                   default_tags, limit_policy, expires_at, rotation_interval_s,
-                                   next_rotation_at)
-             VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10,
+            "INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, project_id, state,
+                                   owner_user_id, owner_service_account_id, bound_role, name,
+                                   key_hash, key_prefix, issued_at, scopes, allowed_models,
+                                   allowed_tags, default_tags, limit_policy, expires_at,
+                                   rotation_interval_s, next_rotation_at)
+             VALUES ($1, $1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10,
                      timestamptz 'epoch' + $11::bigint * interval '1 microsecond',
                      $12, $13, $14, $15, $16,
                      timestamptz 'epoch' + $17::bigint * interval '1 microsecond', $18,

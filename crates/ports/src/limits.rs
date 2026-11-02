@@ -242,6 +242,10 @@ pub trait RateLimiter: Send + Sync {
 
 /// Renewal and release of the permits a request holds; both touch only the member `token`.
 pub trait ConcurrencyLimiter: Send + Sync {
+    /// The lifetime of a permit this limiter grants: the one source of the holder's renewal
+    /// period and of the TTL each renewal extends to (E-FR-1 ⑦).
+    fn permit_ttl(&self) -> Duration;
+
     /// Extends `token`'s live permits to `ttl` from now; returns how many were renewed.
     fn renew(
         &self,

@@ -118,10 +118,10 @@ async fn insert_key_in_state(
     let predecessor = (state == "pending_claim").then(|| to_uuid(t.key));
     sqlx::query!(
         "INSERT INTO api_keys (id, org_id, team_id, state, block_reasons, owner_user_id, key_hash, \
-         key_prefix, issued_at, predecessor_key_id, claim_expires_at, grace_until) \
+         key_prefix, issued_at, predecessor_key_id, claim_expires_at, grace_until, lineage_root_id) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9 THEN now() END, $10, \
          CASE WHEN $10::uuid IS NOT NULL THEN now() + interval '7 days' END, \
-         CASE WHEN $4 = 'rotating' THEN now() + interval '1 day' END)",
+         CASE WHEN $4 = 'rotating' THEN now() + interval '1 day' END, COALESCE($10::uuid, $1::uuid))",
         to_uuid(id),
         to_uuid(t.org),
         to_uuid(t.team),

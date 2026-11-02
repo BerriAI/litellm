@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH cur AS (SELECT id, org_id, lineage_root_id, version, limit_policy FROM api_keys\n                             WHERE id = $1 AND deleted_at IS NULL FOR UPDATE),\n                    upd AS (UPDATE api_keys e SET limit_policy = $2,\n                                   version = (SELECT max(l.version) FROM api_keys l\n                                               WHERE l.lineage_root_id = cur.lineage_root_id) + 1,\n                                   updated_at = now()\n                              FROM cur WHERE e.id = cur.id AND cur.version = $3\n                            RETURNING e.version)\n               SELECT cur.org_id AS \"org!\", cur.lineage_root_id AS \"owner!\", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "old",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 3,
+        "name": "updated",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "4bf948693ed9aa47e72ee0fe9ad580a4c524307f1a555386656b2c94e2440c3b"
+}

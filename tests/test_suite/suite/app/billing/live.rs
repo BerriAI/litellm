@@ -80,6 +80,7 @@ async fn pg_failover_long_stream() {
         item.usage_detail = llm_detail(&l, deployment, usage.clone());
         item.cost = done_cost.clone();
         repo.settle(SettlementBatch {
+            release: Vec::new(),
             lease: Some(done_lease),
             items: vec![item],
         })
@@ -136,6 +137,7 @@ async fn pg_failover_long_stream() {
         let outcome = loop {
             match repo
                 .settle(SettlementBatch {
+                    release: Vec::new(),
                     lease: Some(lease),
                     items: vec![item.clone()],
                 })

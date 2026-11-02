@@ -224,6 +224,9 @@ pub struct BacklogSnapshot {
     pub blocked_pairs: BTreeSet<(OrgId, DeploymentId)>,
     /// Deployments whose uncertain count over all organizations exceeds the platform threshold.
     pub blocked_deployments: BTreeSet<DeploymentId>,
+    /// Organizations whose uncertain count of operations without a deployment (the
+    /// organization-level backlog, E-FR-1 ⑥) exceeds the organization threshold.
+    pub blocked_orgs: BTreeSet<OrgId>,
 }
 
 /// One operation's settlement event with the metered usage and its priced cost.
@@ -237,11 +240,16 @@ pub struct SettleItem {
 }
 
 /// Operations settled in one transaction; `lease` is the dispatching worker's lease (`None`
-/// presents generation 0).
+/// presents generation 0). Each operation is fenced on its own: a reserved one is judged at
+/// generation 0 whatever `lease` is (`billing::fenced_generation`, E-FR-1 ④).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettlementBatch {
     pub lease: Option<Lease>,
     pub items: Vec<SettleItem>,
+    /// Reserved operations of the request that were never dispatched and are not settled
+    /// (attachments not run, unused fan-out parts): cancelled with their reservations released
+    /// in the same transaction (`AbortBeforeDispatch`; one already final keeps its result).
+    pub release: Vec<OperationId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,6 +305,9 @@ pub enum AdmissionAlert {
         org: Option<OrgId>,
         deployment: DeploymentId,
     },
+    /// E-FR-1 ⑥: admissions of `org`'s operations without a deployment are blocked by its
+    /// organization-level uncertain backlog; kind `uncertain_backlog`.
+    UncertainBacklogOrg { org: OrgId },
     /// D34: `instance` judges `fail_open` rate limits with its own counters while Redis is
     /// unavailable; kind `ops`.
     RateLimitDegraded { instance: InstanceId },
@@ -312,6 +323,10 @@ pub struct OperationScope {
 
 /// The billing ledger; every method is one transaction.
 pub trait BillingRepo: Send + Sync {
+    /// The lease length `dispatch` and `take_over` grant (`billing.lease_ttl`, D7): the one
+    /// source of the lease renewal period (E-FR-1 ⑦). Not a transaction.
+    fn lease_ttl(&self) -> std::time::Duration;
+
     /// Creates (or reads back) every operation of the batch and reserves its bound on every
     /// budget account, or nothing at all.
     fn admit(&self, b: AdmissionBatch)
@@ -429,11 +444,17 @@ pub trait BillingRepo: Send + Sync {
     ) -> impl Future<Output = Result<jiff::Timestamp, BillingError>> + Send;
 
     /// Up to `limit` reserved (and, unless `skip_dispatched`, dispatched) operations whose
-    /// lease expired, oldest lease first, skipping rows locked by other transactions (D8).
+    /// lease expired, earliest due first (a row tried before is due at its next attempt, any other
+    /// at its lease expiry), skipping rows locked by other transactions (D8) and rows whose next
+    /// attempt is still ahead. Every claimed row's next attempt is set to `retry_after` from
+    /// PostgreSQL's clock in the same statement, so a row whose recovery fails is passed over
+    /// until then and queues behind the rows due earlier: it never holds back the others
+    /// (E-FR-1 ⑥).
     fn claim_expired(
         &self,
         limit: u32,
         skip_dispatched: bool,
+        retry_after: std::time::Duration,
     ) -> impl Future<Output = Result<Vec<ExpiredOp>, BillingError>> + Send;
 
     /// Takes over the expired lease of `op` for `owner` (generation + 1) when its generation is
@@ -446,8 +467,9 @@ pub trait BillingRepo: Send + Sync {
         owner: InstanceId,
     ) -> impl Future<Output = Result<ExpireOutcome, BillingError>> + Send;
 
-    /// The `(org, deployment)` pairs over `org_threshold` and the deployments over
-    /// `platform_threshold` uncertain operations (D9).
+    /// The `(org, deployment)` pairs over `org_threshold`, the deployments over
+    /// `platform_threshold` uncertain operations (D9), and the organizations whose
+    /// organization-level backlog (operations without a deployment) is over `org_threshold`.
     fn backlog(
         &self,
         org_threshold: u64,

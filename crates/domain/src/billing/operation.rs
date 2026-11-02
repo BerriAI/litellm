@@ -277,6 +277,32 @@ pub fn fencing(from: Option<BillingOpState>, event: &BillingEvent) -> Fencing {
     }
 }
 
+/// The lease generation an operation in `from` is fenced against when its write presents
+/// `presented` (ruling E-FR-1 ④: a batch is fenced per operation). A reserved operation was never
+/// dispatched, so it never held a lease: it is judged at generation 0 whatever lease the batch
+/// carries for its dispatched operations (recovery cancels it when taking it over, so a reserved
+/// operation is always at generation 0).
+pub fn fenced_generation(from: BillingOpState, presented: u64) -> u64 {
+    if from == BillingOpState::Reserved {
+        0
+    } else {
+        presented
+    }
+}
+
+/// The basis of the `SubmitEvidence` that stands in for `event` once its operation became
+/// uncertain (§8.7, E-FR-1 ⑤: a holder whose lease was taken over settles a late result through
+/// evidence): a settlement on authoritative or partial evidence. Any other outcome carries no
+/// evidence (`None`); its operation waits for a manual resolution.
+pub fn evidence_basis(event: &BillingEvent) -> Option<SettlementBasis> {
+    match event {
+        BillingEvent::Settle {
+            basis: basis @ (SettlementBasis::Authoritative | SettlementBasis::PartialEvidence),
+        } => Some(*basis),
+        _ => None,
+    }
+}
+
 /// Who takes over an operation's lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TakeOver {

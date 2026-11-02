@@ -97,6 +97,7 @@ async fn uncertain(l: &Ledger, tenant: FixtureIds, deployment: DeploymentId, n: 
         .collect();
     l.repo
         .settle(SettlementBatch {
+            release: Vec::new(),
             lease: Some(lease),
             items,
         })
@@ -116,7 +117,7 @@ fn config(org: u64, platform: u64) -> BacklogConfig {
 async fn eventually(
     guard: &BacklogGuard,
     org: OrgId,
-    deployment: DeploymentId,
+    deployment: Option<DeploymentId>,
     hard_budget: bool,
     want: Result<(), BacklogBlocked>,
 ) {
@@ -124,7 +125,7 @@ async fn eventually(
     while guard.check(org, deployment, hard_budget) != want {
         assert!(
             start.elapsed() < Duration::from_secs(10),
-            "check({org}, {deployment}, {hard_budget}) is {:?}, want {want:?}",
+            "check({org}, {deployment:?}, {hard_budget}) is {:?}, want {want:?}",
             guard.check(org, deployment, hard_budget)
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -144,9 +145,9 @@ async fn backlog_blocks_only_the_offending_org_on_that_deployment() {
         let (guard, refresh) = BacklogGuard::new(l.repo.clone(), config(100, 1000), stop.clone());
         tokio::spawn(refresh);
         let (a, b) = (OrgId::new(l.tenant.org), OrgId::new(b.org));
-        eventually(&guard, a, d, false, Err(BacklogBlocked::Org)).await;
-        assert_eq!(guard.check(b, d, false), Ok(()));
-        assert_eq!(guard.check(a, d2, false), Ok(()));
+        eventually(&guard, a, Some(d), false, Err(BacklogBlocked::Org)).await;
+        assert_eq!(guard.check(b, Some(d), false), Ok(()));
+        assert_eq!(guard.check(a, Some(d2), false), Ok(()));
         // The guard alerts once per (org, deployment) and UTC hour, whatever the refreshes.
         tokio::time::sleep(Duration::from_millis(350)).await;
         let alerts = backlog_alerts(&l.pool).await;
@@ -175,12 +176,12 @@ async fn platform_threshold_blocks_deployment_for_all() {
         let (guard, refresh) = BacklogGuard::new(l.repo.clone(), config(100, 150), stop.clone());
         tokio::spawn(refresh);
         let c = OrgId::new(Ulid::new());
-        eventually(&guard, c, d, false, Err(BacklogBlocked::Platform)).await;
+        eventually(&guard, c, Some(d), false, Err(BacklogBlocked::Platform)).await;
         assert_eq!(
-            guard.check(OrgId::new(l.tenant.org), d, false),
+            guard.check(OrgId::new(l.tenant.org), Some(d), false),
             Err(BacklogBlocked::Platform)
         );
-        assert_eq!(guard.check(c, d2, false), Ok(()));
+        assert_eq!(guard.check(c, Some(d2), false), Ok(()));
         tokio::time::sleep(Duration::from_millis(350)).await;
         let alerts = backlog_alerts(&l.pool).await;
         assert_eq!(alerts.len(), 1, "{alerts:?}");
@@ -238,6 +239,7 @@ async fn contract_pause_blocks_only_hard_budget_admissions() {
         item.usage_detail = llm_detail(&l, d, usage);
         l.repo
             .settle(SettlementBatch {
+                release: Vec::new(),
                 lease: Some(lease),
                 items: vec![item],
             })
@@ -248,13 +250,20 @@ async fn contract_pause_blocks_only_hard_budget_admissions() {
         let (guard, refresh) = BacklogGuard::new(l.repo.clone(), config(100, 1000), stop.clone());
         tokio::spawn(refresh);
         let a = OrgId::new(l.tenant.org);
-        eventually(&guard, a, d, true, Err(BacklogBlocked::ContractPaused)).await;
-        assert_eq!(guard.check(a, d, false), Ok(()));
+        eventually(
+            &guard,
+            a,
+            Some(d),
+            true,
+            Err(BacklogBlocked::ContractPaused),
+        )
+        .await;
+        assert_eq!(guard.check(a, Some(d), false), Ok(()));
         l.repo
             .clear_contract_pause(d, UserId::new(l.tenant.user))
             .await
             .unwrap();
-        eventually(&guard, a, d, true, Ok(())).await;
+        eventually(&guard, a, Some(d), true, Ok(())).await;
         stop.cancel();
         l.close().await;
     })
@@ -666,7 +675,7 @@ async fn backlog_failures_are_logged_and_alerts_retried() {
         let stop = CancellationToken::new();
         let (guard, refresh) = BacklogGuard::new(repo, config(1, 1000), stop.clone());
         let refresh = tokio::spawn(refresh);
-        eventually(&guard, org, d, false, Err(BacklogBlocked::Org)).await;
+        eventually(&guard, org, Some(d), false, Err(BacklogBlocked::Org)).await;
         wait_for_lock_waiters(&l.pool, 1).await;
         terminate_own_backends(&l.db, LEDGER_APP).await.unwrap();
         logged_times(&logs, "uncertain_backlog_alert_failed", 1).await;
@@ -682,7 +691,7 @@ async fn backlog_failures_are_logged_and_alerts_retried() {
 
         let (closed, _) = l.db.close_to_new_connections().await.unwrap();
         logged_times(&logs, "billing_backlog_refresh_failed", 1).await;
-        assert_eq!(guard.check(org, d, false), Err(BacklogBlocked::Org));
+        assert_eq!(guard.check(org, Some(d), false), Err(BacklogBlocked::Org));
         closed.reopen().await.unwrap();
         stop.cancel();
         refresh.await.unwrap();
@@ -701,7 +710,7 @@ async fn backlog_failures_are_logged_and_alerts_retried() {
         eventually(
             &guard,
             OrgId::new(other.org),
-            d,
+            Some(d),
             false,
             Err(BacklogBlocked::Org),
         )
@@ -717,6 +726,73 @@ async fn backlog_failures_are_logged_and_alerts_retried() {
         stop.cancel();
         refresh.await.unwrap();
         quick.close().await.unwrap();
+        l.close().await;
+    })
+    .await;
+}
+
+/// E-FR-1 ⑥: uncertain operations without a deployment count in their organization's
+/// organization-level backlog; over the threshold that organization's operations without a
+/// deployment are refused (and alerted once), its deployment admissions are not.
+#[tokio::test]
+async fn org_level_backlog_blocks_only_operations_without_deployment() {
+    bounded(async {
+        let l = Ledger::open("app_admission_backlog_unplaced", 2).await;
+        let d = l.deployment().await;
+        let mut batch = l.batch(Vec::new(), "0.01");
+        let template = batch.ops[0].clone();
+        batch.ops = (0..3)
+            .map(|part| {
+                let mut op = template.clone();
+                op.key.part_index = part;
+                op
+            })
+            .collect();
+        let ids: Vec<OperationId> = l
+            .repo
+            .admit(batch)
+            .await
+            .unwrap()
+            .ops
+            .iter()
+            .map(|op| op.id)
+            .collect();
+        let lease = l
+            .repo
+            .dispatch(&ids, InstanceId::new(Ulid::new()))
+            .await
+            .unwrap()
+            .lease;
+        let items = ids
+            .iter()
+            .map(|op| settlement(&l, *op, Money::ZERO, SettlementBasis::Unknown))
+            .collect();
+        l.repo
+            .settle(SettlementBatch {
+                lease: Some(lease),
+                items,
+                release: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let stop = CancellationToken::new();
+        let (guard, refresh) = BacklogGuard::new(l.repo.clone(), config(2, 1000), stop.clone());
+        tokio::spawn(refresh);
+        let a = OrgId::new(l.tenant.org);
+        eventually(&guard, a, None, false, Err(BacklogBlocked::OrgUnplaced)).await;
+        assert_eq!(guard.check(a, Some(d), true), Ok(()));
+        assert_eq!(guard.check(OrgId::new(Ulid::new()), None, false), Ok(()));
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let alerts = backlog_alerts(&l.pool).await;
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].0, Some(to_uuid(a.ulid())));
+        let dedup = alerts[0].1.clone().unwrap();
+        // `uncertain_backlog:org:<org>:<UTC hour>`: the organization alone is the subject.
+        let hour = dedup
+            .strip_prefix(&format!("uncertain_backlog:org:{a}:"))
+            .unwrap_or_else(|| panic!("{dedup}"));
+        assert_eq!(hour.len(), "YYYY-MM-DDTHH".len(), "{dedup}");
+        stop.cancel();
         l.close().await;
     })
     .await;

@@ -858,6 +858,7 @@ async fn billed_request(
     .await;
     let item = settlement(data, p, op)?;
     repo.settle(SettlementBatch {
+        release: Vec::new(),
         lease: Some(dispatched.lease),
         items: vec![item],
     })

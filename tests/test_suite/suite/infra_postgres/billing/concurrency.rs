@@ -3,19 +3,31 @@
 
 use futures_util::future::join_all;
 use jiff::Timestamp;
+use litellm_app::UlidGen;
+use litellm_app::admin::tenancy::Tenancy;
+use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::billing::{ChargePolicy, SettlementBasis};
-use litellm_domain::ids::InstanceId;
+use litellm_domain::ids::{InstanceId, ModelGroupId, OrgId, UserId};
 use litellm_domain::limits::ScopeKind;
+use litellm_domain::limits::account::{AccountKey, account_id};
+use litellm_domain::limits::{BudgetPeriod, LimitPolicy, LimitScope};
 use litellm_domain::money::Money;
-use litellm_infra_postgres::ids::ts_from_micros;
+use litellm_domain::resource::ResourceRef;
+use litellm_infra_postgres::ids::{to_uuid, ts_from_micros};
+use litellm_infra_postgres::tenancy::PgTenancyRepo;
+use litellm_ports::billing::BudgetScope;
 use litellm_ports::billing::{
     AdmissionBatch, AdmitError, BillingError, BillingRepo, PeriodAnchor, SettlementBatch,
 };
+use litellm_ports::tenancy::{Actor, LimitTarget};
 use litellm_test_suite::billing::backdate_admitted_operation;
+use litellm_test_suite::pg::sqlstate;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use ulid::Ulid;
 
 use super::{Ledger, Table, bounded, dec, monthly, settlement};
+use crate::support::wait_for_lock_waiters;
 
 /// Admission pool of the concurrency cases: enough connections to contend on the locks.
 const POOL: u32 = 8;
@@ -147,6 +159,7 @@ async fn settle_and_admit_interleave_without_deadlock() {
             let op = l.repo.admit(l.batch(scopes(), "0.05")).await.unwrap().ops[0].clone();
             let lease = l.repo.dispatch(&[op.id], owner).await.unwrap().lease;
             settlements.push(SettlementBatch {
+                release: Vec::new(),
                 lease: Some(lease),
                 items: vec![settlement(
                     &l,
@@ -260,6 +273,7 @@ async fn long_input_fallback_and_unknown_cost_cannot_bypass_budget() {
             .lease;
         l.repo
             .settle(SettlementBatch {
+                release: Vec::new(),
                 lease: Some(lease),
                 items: vec![settlement(&l, a, Money::ZERO, SettlementBasis::Unknown)],
             })
@@ -288,6 +302,174 @@ async fn long_input_fallback_and_unknown_cost_cannot_bypass_budget() {
             }
         );
         assert_eq!(l.reserved(ScopeKind::Team).await, dec("0.95"));
+        l.close().await;
+    })
+    .await;
+}
+
+/// A platform admin acting as the fixture user (an organization's own policy is
+/// platform-managed).
+fn platform_admin(l: &Ledger) -> Actor {
+    let user = UserId::new(l.tenant.user);
+    Actor {
+        subject: Subject {
+            caller: Caller::Session { user },
+            grants: vec![RoleGrant {
+                role: Role::PlatformAdmin,
+                scope: RoleScope::Platform,
+            }],
+        },
+        audit_id: user.to_string(),
+    }
+}
+
+/// A model group whose organization-level resource account (this month) sorts before the
+/// organization's own account: admission locks the resource account first, so a limit write that
+/// locked the owner account first would deadlock with it (review M1).
+async fn group_below_owner(l: &Ledger) -> ModelGroupId {
+    let period_start: jiff::civil::Date = l.current_month().await.parse().unwrap();
+    let key = |scope: LimitScope| AccountKey {
+        scope,
+        period: BudgetPeriod::Month,
+        period_start,
+    };
+    let org = l.scope(ScopeKind::Org);
+    let owner = account_id(&key(org.clone()));
+    loop {
+        let group = ModelGroupId::new(Ulid::new());
+        let resource = org.clone().with_resource(ResourceRef::ModelGroup(group));
+        if account_id(&key(resource)) < owner {
+            return group;
+        }
+    }
+}
+
+/// The organization's policy: `hard` on the organization and on the ledger's model group.
+fn org_and_group_policy(l: &Ledger, hard: &str) -> LimitPolicy {
+    LimitPolicy {
+        budget: Some(monthly(hard)),
+        resource_budgets: BTreeMap::from([(ResourceRef::ModelGroup(l.group), monthly(hard))]),
+        ..LimitPolicy::default()
+    }
+}
+
+/// An admission of one operation on the ledger's model group under the organization's own and
+/// per-group budgets.
+fn org_and_group_batch(l: &Ledger) -> AdmissionBatch {
+    let org = l.scope(ScopeKind::Org);
+    let resource = org.clone().with_resource(ResourceRef::ModelGroup(l.group));
+    let budgets = [org, resource]
+        .into_iter()
+        .map(|scope| BudgetScope {
+            scope,
+            budget: monthly("1000.00"),
+            policy_version: 1,
+        })
+        .collect();
+    l.batch(budgets, "0.01")
+}
+
+/// E-FR-1 ①: a limit write takes the owner and resource accounts in global id order, as
+/// admission does. With the lower-id resource account held elsewhere, the write waits on it
+/// holding no other account, so the owner account is still free.
+#[tokio::test]
+async fn limit_write_locks_owner_and_resource_accounts_in_id_order() {
+    bounded(async {
+        let mut l = Ledger::open("billing_limit_write_lock_order", 2).await;
+        l.group = group_below_owner(&l).await;
+        l.repo.admit(org_and_group_batch(&l)).await.unwrap();
+        let org = l.scope(ScopeKind::Org);
+        let resource = org.clone().with_resource(ResourceRef::ModelGroup(l.group));
+        let ids = |scope: &LimitScope| {
+            let resource_id = scope.resource.map(|r| to_uuid(r.id()));
+            sqlx::query_scalar!(
+                "SELECT id FROM budget_accounts
+                  WHERE scope_kind = 'org' AND scope_id = $1
+                    AND resource_id IS NOT DISTINCT FROM $2::uuid",
+                scope.id,
+                resource_id
+            )
+            .fetch_one(&l.pool)
+        };
+        let (owner_id, resource_id) = (ids(&org).await.unwrap(), ids(&resource).await.unwrap());
+        assert!(resource_id < owner_id);
+
+        let mut holder = l.pool.begin().await.unwrap();
+        sqlx::query!(
+            "SELECT id FROM budget_accounts WHERE id = $1 FOR UPDATE",
+            resource_id
+        )
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+        let tenancy = Tenancy::new(PgTenancyRepo::new(&l.pools), UlidGen);
+        let actor = platform_admin(&l);
+        let target = LimitTarget::Org(OrgId::new(l.tenant.org));
+        let write =
+            tenancy.set_limit_policy(&actor, target, Some(org_and_group_policy(&l, "500.00")), 1);
+        let probe = async {
+            wait_for_lock_waiters(&l.pool, 1).await;
+            let mut probe = l.pool.begin().await.unwrap();
+            let owner_free = sqlx::query!(
+                "SELECT id FROM budget_accounts WHERE id = $1 FOR UPDATE NOWAIT",
+                owner_id
+            )
+            .fetch_one(&mut *probe)
+            .await
+            .map(|_| ())
+            .map_err(sqlstate);
+            probe.rollback().await.unwrap();
+            holder.rollback().await.unwrap();
+            owner_free
+        };
+        let (written, owner_free) = tokio::join!(write, probe);
+        assert_eq!(
+            owner_free,
+            Ok(()),
+            "the limit write held the owner account first"
+        );
+        assert_eq!(written, Ok(2));
+        let copies = sqlx::query_scalar!(
+            "SELECT count(*) AS \"n!\" FROM budget_accounts
+              WHERE scope_kind = 'org' AND hard_limit = 500.00 AND policy_version = 2"
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(copies, 2);
+        l.close().await;
+    })
+    .await;
+}
+
+/// E-FR-1 ①, under load: limit writes on an organization with per-group budgets race with
+/// admissions on that group; no transaction is aborted as a deadlock (40P01) within a bounded
+/// number of rounds.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn limit_writes_and_admissions_never_deadlock() {
+    const ROUNDS: u64 = 30;
+    bounded(async {
+        let mut l = Ledger::open("billing_limit_write_vs_admission", POOL).await;
+        l.group = group_below_owner(&l).await;
+        let tenancy = Tenancy::new(PgTenancyRepo::new(&l.pools), UlidGen);
+        let actor = platform_admin(&l);
+        let target = LimitTarget::Org(OrgId::new(l.tenant.org));
+        for round in 1..=ROUNDS {
+            let hard = if round % 2 == 0 { "900.00" } else { "800.00" };
+            let admissions = join_all((0..3).map(|_| l.repo.admit(org_and_group_batch(&l))));
+            let write = tenancy.set_limit_policy(
+                &actor,
+                target,
+                Some(org_and_group_policy(&l, hard)),
+                round,
+            );
+            let (admitted, written) = tokio::join!(admissions, write);
+            for result in admitted {
+                result.unwrap();
+            }
+            assert_eq!(written, Ok(round + 1), "round {round}");
+        }
         l.close().await;
     })
     .await;

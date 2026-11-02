@@ -19,7 +19,7 @@ use litellm_domain::admission::scopes::{
     AllowedModels, EntityFacts, PrincipalFacts, ScopeRejection, admission_scopes, allowed_models,
 };
 use litellm_domain::admission::tags::{
-    TagCheck, TagNameError, check_request_tags, validate_tag_name,
+    TagCheck, TagNameError, check_key_tags, check_request_tags, validate_tag_name,
 };
 use litellm_domain::ids::{EndUserRef, ModelGroupId, OrgId};
 use litellm_domain::limits::{
@@ -958,4 +958,30 @@ fn ptu_capacity_sums_enabled_ptu_deployments_only() {
     assert_eq!(ptu_capacity(&[d(true, None, None, Some(1))]), None);
     assert_eq!(ptu_capacity(&[d(true, None, Some(5_000), None)]), None);
     assert_eq!(ptu_capacity(&[]), None);
+}
+
+/// E-FR-1 ③: a key's allowed and default tags must be allowed by its team and registered.
+#[test]
+fn key_tags_must_be_team_allowed_and_registered() {
+    let team = allowed(&["core", "unregistered"]);
+    let registered = allowed(&["core", "finance"]);
+    assert_eq!(check_key_tags(&[], &[], &team, &registered), Ok(()));
+    assert_eq!(
+        check_key_tags(&tags(&["core"]), &tags(&["core"]), &team, &registered),
+        Ok(())
+    );
+    let finance = tags(&["finance"]);
+    assert_eq!(
+        check_key_tags(&finance, &[], &team, &registered),
+        Err("finance")
+    );
+    assert_eq!(
+        check_key_tags(&tags(&["core"]), &finance, &team, &registered),
+        Err("finance")
+    );
+    let unregistered = tags(&["unregistered"]);
+    assert_eq!(
+        check_key_tags(&unregistered, &[], &team, &registered),
+        Err("unregistered")
+    );
 }

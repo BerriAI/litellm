@@ -15,13 +15,16 @@ use litellm_domain::billing::{
     AttachedRole, BillingOpState, ChargePolicy, OperationRole, SettlementBasis, SettlementContract,
     Slot,
 };
-use litellm_domain::ids::{DeploymentId, GuardrailId, InstanceId, OperationId, OrgId, UserId};
+use litellm_domain::ids::{
+    DeploymentId, GuardrailId, InstanceId, McpToolId, OperationId, OrgId, UserId,
+};
 use litellm_domain::limits::ScopeKind;
 use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::usage::Usage;
+use litellm_domain::usage::detail::UsageDetail;
 use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
-use litellm_infra_postgres::ids::{to_uuid, ts_from_micros};
+use litellm_infra_postgres::ids::{from_uuid, to_uuid, ts_from_micros};
 use litellm_ports::billing::{
     AdmissionBatch, BillingError, BillingRepo, ExpireOutcome, ExpiredOp, Lease, SettleOutcome,
     SettlementBatch,
@@ -229,6 +232,7 @@ async fn ack_loss_replay_and_recovery_race_settle_once() {
         unknown.usage_detail = llm_detail(&l, deployment, Usage::default());
         l.repo
             .settle(SettlementBatch {
+                release: Vec::new(),
                 lease: Some(lease),
                 items: vec![unknown],
             })
@@ -279,6 +283,7 @@ async fn ack_loss_replay_and_recovery_race_settle_once() {
         let _lost_ack = l
             .repo
             .settle(SettlementBatch {
+                release: Vec::new(),
                 lease: Some(lease2),
                 items: vec![item()],
             })
@@ -288,6 +293,7 @@ async fn ack_loss_replay_and_recovery_race_settle_once() {
             let settled = l
                 .repo
                 .settle(SettlementBatch {
+                    release: Vec::new(),
                     lease: Some(lease2),
                     items: vec![item()],
                 })
@@ -340,6 +346,7 @@ async fn cross_month_replay_keeps_event_at() {
             item
         };
         let batch = || SettlementBatch {
+            release: Vec::new(),
             lease: Some(lease),
             items: vec![item()],
         };
@@ -412,6 +419,7 @@ async fn in_flight_stream_survives_connection_loss_and_settles_with_original_gen
         item.cost = cost.clone();
         let settled = repo
             .settle(SettlementBatch {
+                release: Vec::new(),
                 lease: Some(lease),
                 items: vec![item],
             })
@@ -454,6 +462,7 @@ async fn taken_over_worker_submits_evidence() {
         // The original worker's settlement is fenced by the new generation...
         assert_eq!(
             repo.settle(SettlementBatch {
+                release: Vec::new(),
                 lease: Some(lease),
                 items: vec![item],
             })
@@ -677,11 +686,11 @@ async fn recovery_transactions_statement_counts() {
         priced.ops[0].contract = SettlementContract::PriceContract;
         let priced = dispatched_op(&repo, priced).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let claimed = repo.claim_expired(10, false).await.unwrap();
+        let claimed = repo.claim_expired(10, false, Duration::ZERO).await.unwrap();
         let claimed_ids: BTreeSet<OperationId> = claimed.iter().map(|op| op.id).collect();
         assert_eq!(claimed_ids, [reserved, metered, priced].into());
         assert!(
-            repo.claim_expired(10, true)
+            repo.claim_expired(10, true, Duration::ZERO)
                 .await
                 .unwrap()
                 .iter()
@@ -1154,6 +1163,7 @@ async fn settling_a_still_reserved_attached_op_is_an_invalid_transition() {
         let err = l
             .repo
             .settle(SettlementBatch {
+                release: Vec::new(),
                 lease: Some(lease),
                 items: vec![settlement(
                     &l,
@@ -1228,6 +1238,152 @@ async fn a_lost_lease_renews_nothing_even_through_a_cancelled_sibling() {
         // `b` was not extended through the cancelled `a`.
         assert_eq!(until().await, before);
         assert_eq!(l.state(b).await, "reserved");
+        l.close().await;
+    })
+    .await;
+}
+
+/// `(org_id, uncertain_count)` of the fixture org's organization-level backlog row (operations
+/// without a deployment, E-FR-1 ⑥).
+async fn org_backlog_count(l: &Ledger) -> Option<i64> {
+    sqlx::query_scalar!(
+        "SELECT uncertain_count FROM billing_backlog WHERE org_id = $1 AND deployment_id IS NULL",
+        to_uuid(l.tenant.org)
+    )
+    .fetch_optional(&l.pool)
+    .await
+    .unwrap()
+}
+
+/// A one-operation batch on an MCP tool (no model group, no deployment) on the team budget.
+fn tool_batch(l: &Ledger, bound: &str, contract: SettlementContract) -> AdmissionBatch {
+    let mut batch = l.batch(vec![l.budget(ScopeKind::Team, monthly("10.00"))], bound);
+    batch.ops[0].resource = ResourceRef::McpTool(McpToolId::new(Ulid::new()));
+    batch.ops[0].deployment = None;
+    batch.ops[0].contract = contract;
+    batch
+}
+
+/// The `detail` of `op`'s spend event.
+async fn spend_detail(l: &Ledger, op: OperationId) -> UsageDetail {
+    let detail = sqlx::query_scalar!(
+        "SELECT detail FROM spend_events WHERE operation_id = $1",
+        to_uuid(op.ulid())
+    )
+    .fetch_one(&l.pool)
+    .await
+    .unwrap();
+    serde_json::from_value(detail).unwrap()
+}
+
+/// E-FR-1 ⑥: recovery settles a dispatched price contract without a deployment (the canonical
+/// priced MCP tool) at its price, its spend event described by the operation row; a metered
+/// operation without a deployment that becomes uncertain counts in the organization-level
+/// backlog and resolves to a verified amount.
+#[tokio::test]
+async fn operations_without_deployment_recover_and_resolve() {
+    bounded(async {
+        let l = Ledger::open("app_recovery_no_deployment", 2).await;
+        let repo = repo_with(&l, Duration::from_millis(300));
+        let me = InstanceId::new(Ulid::new());
+        let priced = dispatched_op(
+            &repo,
+            tool_batch(&l, "0.25", SettlementContract::PriceContract),
+        )
+        .await;
+        let metered =
+            dispatched_op(&repo, tool_batch(&l, "0.50", SettlementContract::Metered)).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            repo.expire(priced, 1, me).await.unwrap(),
+            ExpireOutcome::SettledByContract
+        );
+        let tool = sqlx::query_scalar!(
+            "SELECT resource_id FROM billing_operations WHERE id = $1",
+            to_uuid(priced.ulid())
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            spend_detail(&l, priced).await,
+            UsageDetail::Operation {
+                resource: ResourceRef::McpTool(McpToolId::new(from_uuid(tool))),
+                deployment: None,
+                provider: Some("openai".to_owned()),
+            }
+        );
+        assert_eq!(
+            repo.expire(metered, 1, me).await.unwrap(),
+            ExpireOutcome::Uncertain
+        );
+        assert_eq!(org_backlog_count(&l).await, Some(1));
+        let snapshot = repo.backlog(0, 1000).await.unwrap();
+        assert_eq!(snapshot.blocked_orgs, [OrgId::new(l.tenant.org)].into());
+        assert!(snapshot.blocked_pairs.is_empty() && snapshot.blocked_deployments.is_empty());
+
+        let lease = repo.take_over(metered, me).await.unwrap();
+        let actor = UserId::new(l.tenant.user);
+        let evidence = serde_json::json!({ "invoice": "tool-7" });
+        assert_eq!(
+            repo.resolve(metered, lease, money("0.30"), evidence, actor)
+                .await
+                .unwrap(),
+            SettleOutcome::Applied {
+                state: BillingOpState::Settled,
+                amount: money("0.30"),
+            }
+        );
+        assert_eq!(org_backlog_count(&l).await, Some(0));
+        assert_eq!(team_account(&l).await, (dec("0"), dec("0.55")));
+        l.close().await;
+    })
+    .await;
+}
+
+/// E-FR-1 ⑥: operations whose recovery keeps failing (more of them than one claim holds) never
+/// starve the rows behind them: each claim records a next attempt, so the next pass reaches them.
+#[tokio::test]
+async fn failing_rows_never_stall_recovery() {
+    bounded(async {
+        let l = Ledger::open("app_recovery_poison_rows", 2).await;
+        let ttl = Duration::from_millis(300);
+        let repo = repo_with(&l, ttl);
+        let deployment = l.deployment().await;
+        let mut poison = Vec::new();
+        for _ in 0..3 {
+            let op = dispatched_op(
+                &repo,
+                tool_batch(&l, "0.01", SettlementContract::PriceContract),
+            )
+            .await;
+            poison.push(to_uuid(op.ulid()));
+        }
+        // A resource kind the settlement engine cannot read: every expiry of these rows fails.
+        sqlx::query!(
+            "UPDATE billing_operations SET resource_kind = 'unreadable' WHERE id = ANY($1)",
+            &poison
+        )
+        .execute(&l.pool)
+        .await
+        .unwrap();
+        let (healthy, _, _) = dispatched_on(&repo, &l, "0.02", deployment).await;
+        let (feed, health) = PgHealthFeed::channel();
+        feed.send(PostgresHealth::Ok);
+        let (logs, _guard) = capture_logs();
+        let recovery = Recovery::start(repo.clone(), health, ttl, 2, INTERVAL);
+        wait_state(&l, healthy, "uncertain", Duration::from_secs(10)).await;
+        logged_times(&logs, "billing_recovery_failed", 3).await;
+        recovery.stop().await;
+        let stuck = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM billing_operations
+                WHERE id = ANY($1) AND state = 'dispatched' AND recovery_retry_at IS NOT NULL"#,
+            &poison
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(stuck, 3);
         l.close().await;
     })
     .await;

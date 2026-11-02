@@ -272,6 +272,7 @@ async fn settled_op(
     let settled = l
         .repo
         .settle(SettlementBatch {
+            release: Vec::new(),
             lease: Some(lease),
             items: vec![settlement(
                 l,
@@ -310,6 +311,7 @@ async fn uncertain_at(l: &Ledger, at: Timestamp) -> OperationId {
     let settled = l
         .repo
         .settle(SettlementBatch {
+            release: Vec::new(),
             lease: Some(lease),
             items: vec![item],
         })
@@ -793,6 +795,7 @@ async fn replay_after_archive_is_rejected_by_tombstone() {
         let replay = l
             .repo
             .settle(SettlementBatch {
+                release: Vec::new(),
                 lease: None,
                 items: vec![settlement(
                     &l,

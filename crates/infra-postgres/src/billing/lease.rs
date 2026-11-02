@@ -2,8 +2,6 @@
 //! recovery claim of expired leases and the backlog thresholds read by admission. Each is one
 //! statement; the recovery transition itself (`expire`) goes through the settlement engine.
 
-use std::collections::BTreeSet;
-
 use litellm_domain::billing::{BillingOpState, SettlementContract};
 use litellm_domain::ids::{DeploymentId, InstanceId, OperationId, OrgId};
 use litellm_ports::billing::{BacklogSnapshot, BillingError, ExpiredOp, Lease};
@@ -72,14 +70,21 @@ pub(super) async fn renew(
 }
 
 /// One statement: up to `limit` reserved (and, unless `skip_dispatched`, dispatched) operations
-/// whose `lease_until` is before PostgreSQL's clock, oldest lease first, `FOR UPDATE SKIP LOCKED`
-/// so rows being settled or expired elsewhere are passed over (D8).
+/// whose `lease_until` is before PostgreSQL's clock and whose next recovery attempt is not ahead,
+/// earliest due first (the next attempt of a row tried before, else its lease expiry),
+/// `FOR UPDATE SKIP LOCKED` so rows being settled or expired elsewhere are passed over (D8). Each
+/// claimed row's `recovery_retry_at` becomes `retry_after` from now: a row whose recovery then
+/// fails is not claimed before that and then queues behind the rows due earlier, so failing rows
+/// never fill every claim and starve the others (E-FR-1 ⑥); a row recovery moves leaves the
+/// claimable states.
 pub(super) async fn claim_expired(
     pool: &PgPool,
     limit: u32,
     skip_dispatched: bool,
+    retry_after: std::time::Duration,
     n: &mut Statements,
 ) -> Result<Vec<ExpiredOp>, BillingError> {
+    let retry_us = duration_to_micros(retry_after).map_err(persistence)?;
     let states: Vec<String> = if skip_dispatched {
         vec![BillingOpState::Reserved.name().to_owned()]
     } else {
@@ -90,15 +95,22 @@ pub(super) async fn claim_expired(
     };
     n.sent();
     let rows = sqlx::query!(
-        "SELECT id, state, settlement_contract, lease_generation, lease_owner, org_id,
-                deployment_id
-           FROM billing_operations
-          WHERE state = ANY($1) AND lease_until < clock_timestamp()
-          ORDER BY lease_until
-          LIMIT $2
-            FOR UPDATE SKIP LOCKED",
+        "WITH c AS (
+           SELECT id FROM billing_operations
+            WHERE state = ANY($1) AND lease_until < clock_timestamp()
+              AND (recovery_retry_at IS NULL OR recovery_retry_at <= clock_timestamp())
+            ORDER BY COALESCE(recovery_retry_at, lease_until), id
+            LIMIT $2
+              FOR UPDATE SKIP LOCKED)
+         UPDATE billing_operations o
+            SET recovery_retry_at = clock_timestamp() + $3::bigint * interval '1 microsecond'
+           FROM c
+          WHERE o.id = c.id
+         RETURNING o.id, o.state, o.settlement_contract, o.lease_generation, o.lease_owner,
+                   o.org_id, o.deployment_id",
         &states,
-        i64::from(limit)
+        i64::from(limit),
+        retry_us
     )
     .fetch_all(pool)
     .await
@@ -142,8 +154,9 @@ pub(super) async fn backlog(
         r#"SELECT org_id, deployment_id, org_blocked AS "org_blocked!",
                   platform_blocked AS "platform_blocked!"
              FROM (SELECT org_id, deployment_id, uncertain_count > $1::bigint AS org_blocked,
-                          sum(uncertain_count) OVER (PARTITION BY deployment_id) > $2::bigint
-                            AS platform_blocked
+                          deployment_id IS NOT NULL
+                            AND sum(uncertain_count) OVER (PARTITION BY deployment_id)
+                                > $2::bigint AS platform_blocked
                      FROM billing_backlog
                     WHERE uncertain_count > 0) b
             WHERE org_blocked OR platform_blocked"#,
@@ -153,16 +166,18 @@ pub(super) async fn backlog(
     .fetch_all(pool)
     .await
     .map_err(persistence)?;
-    let mut snapshot = BacklogSnapshot {
-        blocked_pairs: BTreeSet::new(),
-        blocked_deployments: BTreeSet::new(),
-    };
+    let mut snapshot = BacklogSnapshot::default();
     for row in rows {
-        let deployment = DeploymentId::new(from_uuid(row.deployment_id));
+        let org = OrgId::new(from_uuid(row.org_id));
+        let Some(deployment) = row.deployment_id.map(|d| DeploymentId::new(from_uuid(d))) else {
+            // The organization-level backlog of operations without a deployment (E-FR-1 ⑥).
+            if row.org_blocked {
+                snapshot.blocked_orgs.insert(org);
+            }
+            continue;
+        };
         if row.org_blocked {
-            snapshot
-                .blocked_pairs
-                .insert((OrgId::new(from_uuid(row.org_id)), deployment));
+            snapshot.blocked_pairs.insert((org, deployment));
         }
         if row.platform_blocked {
             snapshot.blocked_deployments.insert(deployment);

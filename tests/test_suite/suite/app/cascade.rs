@@ -46,9 +46,9 @@ async fn insert_key(pool: &PgPool, org: OrgId, team: TeamId, owner: Owner) -> Ap
         Owner::ServiceAccount(s) => (None, Some(to_uuid(s.ulid()))),
     };
     sqlx::query!(
-        "INSERT INTO api_keys (id, org_id, team_id, state, owner_user_id, owner_service_account_id,
-                               bound_role, key_hash, key_prefix, issued_at)
-         VALUES ($1, $2, $3, 'active', $4, $5, CASE WHEN $5::uuid IS NOT NULL THEN 'member' END,
+        "INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, state, owner_user_id,
+                               owner_service_account_id, bound_role, key_hash, key_prefix, issued_at)
+         VALUES ($1, $1, $2, $3, 'active', $4, $5, CASE WHEN $5::uuid IS NOT NULL THEN 'member' END,
                  $6, $7, now())",
         to_uuid(id),
         to_uuid(org.ulid()),
@@ -74,9 +74,9 @@ async fn insert_pending(
 ) -> ApiKeyId {
     let id = Ulid::new();
     sqlx::query!(
-        "INSERT INTO api_keys (id, org_id, team_id, state, owner_user_id, predecessor_key_id,
-                               claim_expires_at)
-         VALUES ($1, $2, $3, 'pending_claim', $4, $5, now() + interval '7 days')",
+        "INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, state, owner_user_id,
+                               predecessor_key_id, claim_expires_at)
+         VALUES ($1, $5, $2, $3, 'pending_claim', $4, $5, now() + interval '7 days')",
         to_uuid(id),
         to_uuid(org.ulid()),
         to_uuid(team.ulid()),

@@ -15,7 +15,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use jiff::Timestamp;
-use litellm_domain::admission::tags::validate_tag_name;
+use litellm_domain::admission::tags::{check_key_tags, validate_tag_name};
 use litellm_domain::authz::{
     Action, AdminResource, Caller, Decision, KeyScope, Role, Target, authorize, may_manage_member,
     role_ceiling_allows,
@@ -164,6 +164,8 @@ where
             return Err(KeyError::Forbidden);
         }
         self.check_owner(actor, &owner, &target).await?;
+        self.check_tags(actor, req.team, &req.allowed_tags, &req.default_tags)
+            .await?;
         self.check_replay(&idem).await?;
         let id = ApiKeyId::new(self.ids.ulid());
         let k = NewKey {
@@ -203,6 +205,7 @@ where
         permit_key(actor, Action::RotateKey, &stored.target)?;
         self.check_owner(actor, &stored.owner, &stored.target)
             .await?;
+        self.check_stored_tags(actor, &stored).await?;
         self.check_replay(&idem).await?;
         let id = ApiKeyId::new(self.ids.ulid());
         let (secret, s) = self.render()?;
@@ -241,6 +244,7 @@ where
         };
         permit_key(actor, Action::ClaimKey, &target)?;
         self.check_owner(actor, &stored.owner, &target).await?;
+        self.check_stored_tags(actor, &stored).await?;
         self.check_replay(&idem).await?;
         let (secret, s) = self.render()?;
         let grace_until = grace_until(now, &self.policy)?;
@@ -356,6 +360,38 @@ where
         } else {
             Err(KeyError::Forbidden)
         }
+    }
+
+    /// The key's allowed and default tags must be allowed by its team and registered in its
+    /// organization (domain `check_key_tags`, E-FR-1 ③); a key without tags reads nothing.
+    async fn check_tags(
+        &self,
+        actor: &Actor,
+        team: TeamId,
+        allowed: &[String],
+        default_tags: &[String],
+    ) -> Result<(), KeyError> {
+        if allowed.is_empty() && default_tags.is_empty() {
+            return Ok(());
+        }
+        let tags = self
+            .repo
+            .team_tags(team)
+            .await
+            .map_err(|e| hide(actor, e))?;
+        check_key_tags(allowed, default_tags, &tags.allowed, &tags.registered).map_err(|tag| {
+            KeyError::Validation(format!(
+                "tag `{tag}` is not an allowed tag of the key's team"
+            ))
+        })
+    }
+
+    /// [`check_tags`](Self::check_tags) of the tags a successor copies from `stored` (rotation and
+    /// claim issue a secret for them under the team's current rules).
+    async fn check_stored_tags(&self, actor: &Actor, stored: &StoredKey) -> Result<(), KeyError> {
+        let team = stored.target.team.ok_or(KeyError::Forbidden)?;
+        self.check_tags(actor, team, &stored.allowed_tags, &stored.default_tags)
+            .await
     }
 
     /// A live record of the same request means the issue already committed (409); one of a

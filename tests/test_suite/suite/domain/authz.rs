@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use litellm_domain::authz::{
-    Action, AdminResource, Caller, Decision, DenyReason, KeyScope, Role, RoleGrant, RoleScope,
-    Subject, Target, authorize,
+    Action, AdminResource, Caller, Coverage, Decision, DenyReason, KeyScope, Role, RoleGrant,
+    RoleScope, Subject, Target, authorize, membership_coverage,
 };
 use litellm_domain::error::DomainError;
 use litellm_domain::ids::{ApiKeyId, ModelGroupId, OrgId, ProjectId, TeamId, UserId};
@@ -615,4 +615,38 @@ fn key_scopes_round_trip_their_persisted_names() {
         assert_eq!(name.parse::<KeyScope>(), Ok(scope));
     }
     assert!("admin".parse::<KeyScope>().is_err());
+}
+
+/// E-FR-1 ⑧: the one rule of which membership covers a key, and how specifically.
+#[test]
+fn membership_coverage_levels() {
+    let (team, other) = (TeamId::new(Ulid::new()), TeamId::new(Ulid::new()));
+    let (p1, p2) = (ProjectId::new(Ulid::new()), ProjectId::new(Ulid::new()));
+    assert_eq!(
+        membership_coverage(None, None, team, Some(p1)),
+        Some(Coverage::Org)
+    );
+    assert_eq!(
+        membership_coverage(Some(team), None, team, None),
+        Some(Coverage::Team)
+    );
+    assert_eq!(
+        membership_coverage(Some(team), None, team, Some(p1)),
+        Some(Coverage::Team)
+    );
+    assert_eq!(membership_coverage(Some(other), None, team, None), None);
+    assert_eq!(
+        membership_coverage(Some(team), Some(p1), team, Some(p1)),
+        Some(Coverage::Project)
+    );
+    assert_eq!(membership_coverage(Some(team), Some(p1), team, None), None);
+    assert_eq!(
+        membership_coverage(Some(team), Some(p2), team, Some(p1)),
+        None
+    );
+    assert_eq!(
+        membership_coverage(Some(other), Some(p1), team, Some(p1)),
+        None
+    );
+    assert!(Coverage::Org < Coverage::Team && Coverage::Team < Coverage::Project);
 }

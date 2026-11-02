@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, state, settlement_contract, lease_generation, lease_owner, org_id,\n                deployment_id\n           FROM billing_operations\n          WHERE state = ANY($1) AND lease_until < clock_timestamp()\n          ORDER BY lease_until\n          LIMIT $2\n            FOR UPDATE SKIP LOCKED",
+  "query": "WITH c AS (\n           SELECT id FROM billing_operations\n            WHERE state = ANY($1) AND lease_until < clock_timestamp()\n              AND (recovery_retry_at IS NULL OR recovery_retry_at <= clock_timestamp())\n            ORDER BY COALESCE(recovery_retry_at, lease_until), id\n            LIMIT $2\n              FOR UPDATE SKIP LOCKED)\n         UPDATE billing_operations o\n            SET recovery_retry_at = clock_timestamp() + $3::bigint * interval '1 microsecond'\n           FROM c\n          WHERE o.id = c.id\n         RETURNING o.id, o.state, o.settlement_contract, o.lease_generation, o.lease_owner,\n                   o.org_id, o.deployment_id",
   "describe": {
     "columns": [
       {
@@ -42,6 +42,7 @@
     "parameters": {
       "Left": [
         "TextArray",
+        "Int8",
         "Int8"
       ]
     },
@@ -55,5 +56,5 @@
       true
     ]
   },
-  "hash": "bfeb807a835d346a9cf4430e7622e07c853219db739a81e068607f6e8e192061"
+  "hash": "dd15bd7204ed6683f8d8dcb80dcd1e8b90b1514d3739c956c965bc00e010566a"
 }

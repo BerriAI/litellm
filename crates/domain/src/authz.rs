@@ -411,6 +411,35 @@ pub fn may_manage_member(actor: &[RoleGrant], member: &[RoleGrant], at: &Target)
         .all(|held| role_ceiling_allows(actor, held.role, &level_of(held.scope, at)))
 }
 
+/// How a membership covers a key (design §6.1; ruling C2/S1, D32), from the least to the most
+/// specific level: the most specific covering membership is the key's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Coverage {
+    Org,
+    Team,
+    Project,
+}
+
+/// Whether a membership at `(membership_team, membership_project)` covers a key of `key_team`
+/// (and `key_project`), and at which level: an organization-level membership covers every key
+/// of its organization, a team-level one every key of its team, a project-level one only the
+/// keys of its project. This is the one definition of the rule (E-FR-1 ⑧): authentication picks
+/// the key's membership with it, and the SQL of key issuance (`lock_parents`) and of membership
+/// removal (`remove_member`) is tested against it.
+pub fn membership_coverage(
+    membership_team: Option<TeamId>,
+    membership_project: Option<ProjectId>,
+    key_team: TeamId,
+    key_project: Option<ProjectId>,
+) -> Option<Coverage> {
+    match (membership_team, membership_project) {
+        (None, _) => Some(Coverage::Org),
+        (Some(t), None) if t == key_team => Some(Coverage::Team),
+        (Some(t), Some(p)) if t == key_team && Some(p) == key_project => Some(Coverage::Project),
+        _ => None,
+    }
+}
+
 /// The part of `at` down to the level of `scope` (a scope that reaches `at`).
 fn level_of(scope: RoleScope, at: &Target) -> Target {
     match scope {

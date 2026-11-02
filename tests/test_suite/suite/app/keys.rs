@@ -10,9 +10,9 @@ use jiff::{SignedDuration, Timestamp};
 use litellm_app::admin::keys::{KeyRequest, Keys, OwnerRef};
 use litellm_app::admin::tenancy::Tenancy;
 use litellm_app::{OsSecretRng, UlidGen};
-use litellm_domain::authz::{Caller, KeyScope, Role, RoleScope, Subject};
+use litellm_domain::authz::{Caller, KeyScope, Role, RoleScope, Subject, membership_coverage};
 use litellm_domain::ids::{
-    ApiKeyId, EventId, InstanceId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
+    ApiKeyId, EventId, InstanceId, MembershipId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
 };
 use litellm_domain::keys::{RotationPolicy, parse_key};
 use litellm_domain::state::api_key::ApiKeyEvent;
@@ -29,6 +29,7 @@ use litellm_ports::tenancy::{
     Actor, CascadeMode, NewMembership, NewProject, NewServiceAccount, TenancyError,
 };
 use litellm_test_suite::pg::test_pool_sizes;
+use litellm_test_suite::tenant::{fixture_key_hash, fixture_key_prefix};
 use litellm_util::secret::SecretValue;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -1400,6 +1401,228 @@ async fn project_admin_service_account_owns_only_project_keys() {
             .await
             .unwrap();
         assert_eq!(state_of(&fx.h.pool, issued.key).await, "active");
+    })
+    .await;
+}
+
+/// Registers `names` as tags of `org`.
+async fn register_tags(pool: &PgPool, org: OrgId, names: &[&str]) {
+    for name in names {
+        sqlx::query!(
+            "INSERT INTO tags (id, org_id, name) VALUES ($1, $2, $3)",
+            to_uuid(Ulid::new()),
+            to_uuid(org.ulid()),
+            *name
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+async fn allow_tags(pool: &PgPool, team: TeamId, names: &[&str]) {
+    let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+    sqlx::query!(
+        "UPDATE teams SET allowed_tags = $2 WHERE id = $1",
+        to_uuid(team.ulid()),
+        &names
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// E-FR-1 ③ (§6.1 tag trust): a key's allowed and default tags must be allowed by its team and
+/// registered in the organization, at issue and again when rotation or a claim issues a successor
+/// carrying them; a member cannot issue itself a key carrying another team's tag.
+#[tokio::test]
+async fn key_tags_must_be_allowed_by_the_team_and_registered() {
+    bounded(async {
+        let fx = fixture("keys_tag_trust").await;
+        let finance = fx.h.team(fx.org, "finance").await;
+        register_tags(&fx.h.pool, fx.org, &["core-tag", "finance-prod"]).await;
+        allow_tags(&fx.h.pool, fx.team, &["core-tag", "unregistered"]).await;
+        allow_tags(&fx.h.pool, finance, &["finance-prod"]).await;
+        let with_tags = |allowed: &[&str], defaults: &[&str]| KeyRequest {
+            allowed_tags: allowed.iter().map(|t| (*t).to_owned()).collect(),
+            default_tags: defaults.iter().map(|t| (*t).to_owned()).collect(),
+            ..fx.user_key(fx.owner)
+        };
+        let refused = [
+            ("t1", with_tags(&["finance-prod"], &[])),
+            ("t2", with_tags(&[], &["finance-prod"])),
+            ("t3", with_tags(&["unregistered"], &[])),
+        ];
+        for (idem, req) in refused {
+            let issued = fx.keys.create(&fx.member, req, idem, &body(idem)).await;
+            assert!(
+                matches!(issued, Err(KeyError::Validation(_))),
+                "{idem}: {issued:?}"
+            );
+        }
+        let keys = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM api_keys"#)
+            .fetch_one(&fx.h.pool)
+            .await
+            .unwrap();
+        assert_eq!(keys, 0);
+        let k = fx
+            .keys
+            .create(
+                &fx.member,
+                with_tags(&["core-tag"], &["core-tag"]),
+                "t4",
+                &body("t4"),
+            )
+            .await
+            .unwrap();
+        let (lock, lease) = fx.lease().await;
+        let pending = fx.pending(&lease, k.key).await;
+        lock.close().await;
+
+        // The team no longer allows the tag: no successor carrying it is issued.
+        allow_tags(&fx.h.pool, fx.team, &[]).await;
+        let rotated = fx.keys.rotate(&fx.member, k.key, "r1", &json!({})).await;
+        assert!(
+            matches!(rotated, Err(KeyError::Validation(_))),
+            "{rotated:?}"
+        );
+        let claimed = fx.keys.claim(&fx.member, pending, "c1", &json!({})).await;
+        assert!(
+            matches!(claimed, Err(KeyError::Validation(_))),
+            "{claimed:?}"
+        );
+        assert_eq!(state_of(&fx.h.pool, k.key).await, "active");
+        assert_eq!(state_of(&fx.h.pool, pending).await, "pending_claim");
+    })
+    .await;
+}
+
+/// Adds `user`'s membership at `(team, project)` of the fixture organization: `org_admin` at the
+/// organization, `member` at a team, `project_admin` at a project.
+async fn member_at(
+    fx: &Fx,
+    user: UserId,
+    team: Option<TeamId>,
+    project: Option<ProjectId>,
+) -> MembershipId {
+    let role = match (team, project) {
+        (None, _) => Role::OrgAdmin,
+        (Some(_), None) => Role::Member,
+        (Some(_), Some(_)) => Role::ProjectAdmin,
+    };
+    let m = NewMembership {
+        user,
+        org: fx.org,
+        team,
+        project,
+        role,
+    };
+    fx.h.tenancy.add_membership(&fx.h.root, m).await.unwrap()
+}
+
+/// An `active` key of `owner` in the fixture team (and `project`), inserted directly: it need not
+/// be covered by a membership of its owner.
+async fn raw_key(fx: &Fx, owner: UserId, project: Option<ProjectId>) -> ApiKeyId {
+    let id = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, project_id, state,
+                               owner_user_id, key_hash, key_prefix, issued_at)
+         VALUES ($1, $1, $2, $3, $4, 'active', $5, $6, $7, now())",
+        to_uuid(id),
+        to_uuid(fx.org.ulid()),
+        to_uuid(fx.team.ulid()),
+        project.map(|p| to_uuid(p.ulid())),
+        to_uuid(owner.ulid()),
+        fixture_key_hash(id),
+        fixture_key_prefix(id)
+    )
+    .execute(&fx.h.pool)
+    .await
+    .unwrap();
+    ApiKeyId::new(id)
+}
+
+/// E-FR-1 ⑧: "a membership covers a key" has one definition, domain `membership_coverage`. The
+/// SQL of key issuance (`lock_parents`: the owner needs a covering membership) and of membership
+/// removal (`remove_member`: the keys in the removed membership's scope are revoked unless
+/// another membership covers them) agree with it on every membership level and key scope.
+#[tokio::test]
+async fn membership_coverage_sql_agrees_with_the_domain_rule() {
+    bounded(async {
+        let fx = &fixture("keys_membership_coverage").await;
+        let other = fx.h.team(fx.org, "other").await;
+        let project = |name: &str| NewProject {
+            team: fx.team,
+            name: name.to_owned(),
+        };
+        let p1 =
+            fx.h.tenancy
+                .create_project(&fx.h.root, project("p1"))
+                .await
+                .unwrap();
+        let p2 =
+            fx.h.tenancy
+                .create_project(&fx.h.root, project("p2"))
+                .await
+                .unwrap();
+        let memberships = [
+            (None, None),
+            (Some(fx.team), None),
+            (Some(other), None),
+            (Some(fx.team), Some(p1)),
+            (Some(fx.team), Some(p2)),
+        ];
+        let mut n = 0;
+        for (team, project) in memberships {
+            for key_project in [None, Some(p1)] {
+                n += 1;
+                let case = format!("{team:?}/{project:?} over a key of {key_project:?}");
+                let covers = membership_coverage(team, project, fx.team, key_project).is_some();
+                let user = |who: &str| {
+                    let email = format!("{who}{n}@example.test");
+                    async move { fx.h.user(&email, None).await }
+                };
+                let issue = |owner: UserId, idem: String| {
+                    let req = KeyRequest {
+                        project: key_project,
+                        ..fx.user_key(owner)
+                    };
+                    async move { fx.keys.create(&fx.h.root, req, &idem, &body(&idem)).await }
+                };
+
+                // Issuance: the owner's only membership must cover the key.
+                let a = user("a").await;
+                member_at(fx, a, team, project).await;
+                let issued = issue(a, format!("a{n}")).await;
+                if covers {
+                    assert!(issued.is_ok(), "{case}: {issued:?}");
+                } else {
+                    assert_eq!(issued, Err(KeyError::OwnerUnavailable), "{case}");
+                }
+
+                // Removal: the owner's keys in the removed membership's scope are revoked.
+                let b = user("b").await;
+                let only = member_at(fx, b, team, project).await;
+                let key = raw_key(fx, b, key_project).await;
+                fx.h.tenancy.remove_member(&fx.h.root, only).await.unwrap();
+                let revoked = state_of(&fx.h.pool, key).await == "revoked";
+                assert_eq!(revoked, covers, "remove {case}");
+
+                // Removing the organization membership keeps the keys another one covers.
+                if team.is_some() {
+                    let c = user("c").await;
+                    let org_wide = member_at(fx, c, None, None).await;
+                    member_at(fx, c, team, project).await;
+                    let key = issue(c, format!("c{n}")).await.unwrap().key;
+                    fx.h.tenancy
+                        .remove_member(&fx.h.root, org_wide)
+                        .await
+                        .unwrap();
+                    let revoked = state_of(&fx.h.pool, key).await == "revoked";
+                    assert_eq!(revoked, !covers, "keep {case}");
+                }
+            }
+        }
     })
     .await;
 }

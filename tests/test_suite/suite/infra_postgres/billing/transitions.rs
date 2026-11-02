@@ -23,7 +23,7 @@ use litellm_domain::money::{Money, Quantity};
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
-use litellm_infra_postgres::billing::refresh_limit_copies;
+use litellm_infra_postgres::billing::{LimitCopy, refresh_limit_copies};
 use litellm_infra_postgres::ids::{to_uuid, ts_from_micros};
 use litellm_ports::billing::{
     Accrual, AdmitError, AdmittedOp, BillingError, BillingRepo, BudgetScope, Lease, PeriodAnchor,
@@ -57,6 +57,7 @@ async fn settle_one(l: &Ledger, lease: Option<Lease>, item: SettleItem) -> Settl
     let settled = l
         .repo
         .settle(SettlementBatch {
+            release: Vec::new(),
             lease,
             items: vec![item],
         })
@@ -803,9 +804,16 @@ async fn lowering_hard_limit_blocks_new_admissions_but_keeps_reservations() {
         let held = admit_one(&l, team_budget(&l, "1.00"), "0.80").await;
         let team = l.scope(ScopeKind::Team);
         let mut tx = l.pool.begin().await.unwrap();
-        let updated = refresh_limit_copies(&mut tx, &team, Some(monthly("0.50")), 2)
-            .await
-            .unwrap();
+        let updated = refresh_limit_copies(
+            &mut tx,
+            &[LimitCopy {
+                scope: &team,
+                budget: Some(monthly("0.50")),
+            }],
+            2,
+        )
+        .await
+        .unwrap();
         assert_eq!(updated, 1);
         let admissions =
             join_all((0..16).map(|_| l.repo.admit(l.batch(team_budget(&l, "1.00"), "0.01"))));
@@ -1117,6 +1125,7 @@ async fn archived_operations_replay_from_tombstones() {
         let mixed = l
             .repo
             .settle(SettlementBatch {
+                release: Vec::new(),
                 lease: Some(lease),
                 items: vec![
                     replay,
@@ -1169,6 +1178,7 @@ async fn evidence_needs_an_uncertain_operation_and_estimates_need_estimated_usag
         assert!(matches!(
             l.repo
                 .settle(SettlementBatch {
+                    release: Vec::new(),
                     lease: Some(lease),
                     items: vec![upstream],
                 })
@@ -1182,6 +1192,7 @@ async fn evidence_needs_an_uncertain_operation_and_estimates_need_estimated_usag
         assert!(matches!(
             l.repo
                 .settle(SettlementBatch {
+                    release: Vec::new(),
                     lease: Some(lease),
                     items: vec![resolve_event],
                 })

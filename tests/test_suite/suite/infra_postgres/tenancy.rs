@@ -84,9 +84,9 @@ mod schema {
             sqlx::query!(
                 "INSERT INTO api_keys (id, org_id, team_id, state, owner_user_id, \
                  owner_service_account_id, bound_role, key_hash, key_prefix, issued_at, \
-                 predecessor_key_id, claim_expires_at) \
+                 predecessor_key_id, claim_expires_at, lineage_root_id) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $10 THEN now() END, $11, \
-                 CASE WHEN $12 THEN now() + interval '7 days' END)",
+                 CASE WHEN $12 THEN now() + interval '7 days' END, COALESCE($11::uuid, $1::uuid))",
                 to_uuid(id),
                 self.org(),
                 self.team(),
@@ -205,8 +205,8 @@ mod schema {
 
             let half = to_uuid(Ulid::new());
             let err = sqlx::query!(
-                "INSERT INTO api_keys (id, org_id, team_id, state, owner_user_id, key_hash, \
-                 issued_at) VALUES ($1, $2, $3, 'active', $4, $5, now())",
+                "INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, state, owner_user_id, key_hash, \
+                 issued_at) VALUES ($1, $1, $2, $3, 'active', $4, $5, now())",
                 half,
                 t.org(),
                 t.team(),
@@ -285,8 +285,8 @@ mod schema {
             .unwrap();
             let other_team_key = to_uuid(Ulid::new());
             sqlx::query!(
-                "INSERT INTO api_keys (id, org_id, team_id, state, owner_user_id) \
-                 VALUES ($1, $2, $3, 'revoked', $4)",
+                "INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, state, owner_user_id) \
+                 VALUES ($1, $1, $2, $3, 'revoked', $4)",
                 other_team_key,
                 t.org(),
                 second_team,
@@ -492,9 +492,9 @@ mod schema {
             for (project, expected) in [(foreign_project, Some("23503")), (own_project, None)] {
                 let id = Ulid::new();
                 let res = sqlx::query!(
-                    "INSERT INTO api_keys (id, org_id, team_id, project_id, state, owner_user_id, \
+                    "INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, project_id, state, owner_user_id, \
                      key_hash, key_prefix, issued_at) \
-                     VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, now())",
+                     VALUES ($1, $1, $2, $3, $4, 'active', $5, $6, $7, now())",
                     to_uuid(id),
                     t.org(),
                     t.team(),

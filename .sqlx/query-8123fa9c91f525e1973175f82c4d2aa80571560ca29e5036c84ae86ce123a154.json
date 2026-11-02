@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT org_id, team_id, project_id, owner_user_id, owner_service_account_id, bound_role,\n                predecessor_key_id, state, block_reasons\n           FROM api_keys WHERE id = $1 AND deleted_at IS NULL",
+  "query": "SELECT org_id, team_id, project_id, owner_user_id, owner_service_account_id, bound_role,\n                predecessor_key_id, state, block_reasons, allowed_tags, default_tags\n           FROM api_keys WHERE id = $1 AND deleted_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -47,6 +47,16 @@
         "ordinal": 8,
         "name": "block_reasons",
         "type_info": "TextArray"
+      },
+      {
+        "ordinal": 9,
+        "name": "allowed_tags",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 10,
+        "name": "default_tags",
+        "type_info": "TextArray"
       }
     ],
     "parameters": {
@@ -63,8 +73,10 @@
       true,
       true,
       false,
+      false,
+      false,
       false
     ]
   },
-  "hash": "23905fe656fb98de07e91a8f78800262d8ccb9c6c8f6643a4951af6d7d023e96"
+  "hash": "8123fa9c91f525e1973175f82c4d2aa80571560ca29e5036c84ae86ce123a154"
 }

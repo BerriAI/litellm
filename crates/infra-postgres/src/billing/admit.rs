@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use litellm_domain::billing::{
     BillingEvent, BillingOpState, BillingOutcome, ChargePolicy, Fencing, ReservationEffect,
-    SettlementContract, fencing, transition,
+    SettlementContract, fenced_generation, fencing, transition,
 };
 use litellm_domain::cost::bound::UpperBound;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
@@ -735,7 +735,7 @@ async fn rebound_in(
         Ok(BillingOutcome::Applied(step)) if step.effect == ReservationEffect::Increase => {}
         Ok(_) | Err(_) => return Err(AdmitError::Billing(invalid)),
     }
-    let presented = lease.map_or(0, |lease| lease.generation);
+    let presented = fenced_generation(from, lease.map_or(0, |lease| lease.generation));
     let current = u64::try_from(row.lease_generation)
         .map_err(|_| persistence(DbError::IntegerOutOfRange("lease_generation")))?;
     if fencing(Some(from), &BillingEvent::Rebound) == Fencing::LeaseGeneration
@@ -872,45 +872,75 @@ fn parse<T: std::str::FromStr>(value: &str, column: &'static str) -> Result<T, A
         })
     })
 }
-/// Writes a configuration change's limit copies (D5) into every current-period account of
-/// `scope` (all period types; a resource scope selects that resource's accounts), locking them
-/// in id order first, inside the caller's entity-write transaction. Accounts whose copy already
-/// carries `policy_version` or a newer one are locked but left unchanged. Returns the number
-/// of accounts updated. `budget = None` clears the copies (no limit).
+/// One limit copy of a configuration write: the accounts of `scope` (a resource scope selects
+/// that resource's accounts) take `budget` (`None` clears the copies: no limit).
+#[derive(Debug, Clone, Copy)]
+pub struct LimitCopy<'a> {
+    pub scope: &'a LimitScope,
+    pub budget: Option<Budget>,
+}
+
+/// Writes a configuration change's limit copies (D5) into every current-period account of every
+/// scope of `copies` (all period types), inside the caller's entity-write transaction. One
+/// statement locks all those accounts in global id order first — the order admission (S3) and
+/// settlement (S2) lock them in — so a write covering an owner and its resources never deadlocks
+/// with them (ruling C2, E-FR-1 ①). Accounts whose copy already carries `policy_version` or a
+/// newer one are locked but left unchanged. Returns the number of accounts updated.
 ///
 /// The current period start is computed in SQL from `transaction_timestamp()` and must equal
 /// `domain::limits::period_start` at that instant (UTC day, ISO-Monday week, month, 1970-01-01
 /// for total); the test `refresh_limit_copies_matches_domain_period_starts` pins the two together.
 pub async fn refresh_limit_copies(
     tx: &mut PgConnection,
-    scope: &LimitScope,
-    budget: Option<Budget>,
+    copies: &[LimitCopy<'_>],
     policy_version_value: u64,
 ) -> Result<u64, DbError> {
-    let (resource_kind, resource_id) = resource_columns(scope);
+    let mut kinds = Vec::with_capacity(copies.len());
+    let mut scope_ids = Vec::with_capacity(copies.len());
+    let mut resource_kinds = Vec::with_capacity(copies.len());
+    let mut resource_ids = Vec::with_capacity(copies.len());
+    let mut hard = Vec::with_capacity(copies.len());
+    let mut soft = Vec::with_capacity(copies.len());
+    for copy in copies {
+        let (resource_kind, resource_id) = resource_columns(copy.scope);
+        kinds.push(copy.scope.kind.as_str().to_owned());
+        scope_ids.push(copy.scope.id.clone());
+        resource_kinds.push(resource_kind);
+        resource_ids.push(resource_id);
+        hard.push(copy.budget.and_then(|b| b.hard_limit).map(|m| m.amount()));
+        soft.push(copy.budget.and_then(|b| b.soft_limit).map(|m| m.amount()));
+    }
     let updated = sqlx::query!(
-        "WITH locked AS (
-           SELECT id FROM budget_accounts
-            WHERE scope_kind = $1 AND scope_id = $2
-              AND resource_kind IS NOT DISTINCT FROM $3::text
-              AND resource_id IS NOT DISTINCT FROM $4::uuid
-              AND period_start = CASE period_type
+        "WITH c AS (
+           SELECT c.scope_kind, c.scope_id, c.resource_kind, c.resource_id, c.hard_limit,
+                  c.soft_limit
+             FROM unnest($1::text[], $2::text[], $3::text[], $4::uuid[], $5::numeric[],
+                         $6::numeric[])
+                  AS c(scope_kind, scope_id, resource_kind, resource_id, hard_limit, soft_limit)),
+         locked AS (
+           SELECT a.id, c.hard_limit, c.soft_limit
+             FROM budget_accounts a
+             JOIN c ON a.scope_kind = c.scope_kind AND a.scope_id = c.scope_id
+                   AND a.resource_kind IS NOT DISTINCT FROM c.resource_kind
+                   AND a.resource_id IS NOT DISTINCT FROM c.resource_id
+            WHERE a.period_start = CASE a.period_type
                     WHEN 'day' THEN (transaction_timestamp() AT TIME ZONE 'UTC')::date
                     WHEN 'week' THEN date_trunc('week', transaction_timestamp() AT TIME ZONE 'UTC')::date
                     WHEN 'month' THEN date_trunc('month', transaction_timestamp() AT TIME ZONE 'UTC')::date
                     ELSE DATE '1970-01-01' END
-            ORDER BY id
-              FOR UPDATE)
+            ORDER BY a.id
+              FOR UPDATE OF a)
          UPDATE budget_accounts a
-            SET hard_limit = $5, soft_limit = $6, policy_version = $7, updated_at = clock_timestamp()
+            SET hard_limit = locked.hard_limit, soft_limit = locked.soft_limit,
+                policy_version = $7, updated_at = clock_timestamp()
            FROM locked
           WHERE a.id = locked.id AND a.policy_version < $7",
-        scope.kind.as_str(),
-        scope.id,
-        resource_kind,
-        resource_id,
-        budget.and_then(|b| b.hard_limit).map(|m| m.amount()),
-        budget.and_then(|b| b.soft_limit).map(|m| m.amount()),
+        &kinds,
+        &scope_ids,
+        &resource_kinds as &[Option<String>],
+        &resource_ids as &[Option<Uuid>],
+        &hard as &[Option<Decimal>],
+        &soft as &[Option<Decimal>],
         policy_version(policy_version_value)?
     )
     .execute(&mut *tx)

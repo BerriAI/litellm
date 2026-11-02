@@ -14,7 +14,7 @@ use litellm_app::admission::backlog::{BacklogBlocked, BacklogConfig, BacklogGuar
 use litellm_app::admission::degrade::LocalLimiter;
 use litellm_app::admission::{
     AdmissionConfig, AdmissionFailure, AdmissionParts, AdmissionService, AdmissionShape, CallPlan,
-    PlannedOp,
+    PlannedOp, SettleError, SettleRetry,
 };
 use litellm_app::auth::{AuthConfig, Principal};
 use litellm_app::end_users::EndUserCache;
@@ -49,10 +49,10 @@ use litellm_infra_redis::limiter::keys::ScopeKeys;
 use litellm_infra_redis::{
     KeySpace, RedisClient, RedisConfig, RedisLimiter, RedisMode, RedisStatus,
 };
-use litellm_ports::billing::{BillingRepo, OperationKey, SettleItem, SettleOutcome};
+use litellm_ports::billing::{BillingError, BillingRepo, OperationKey, SettleItem, SettleOutcome};
 use litellm_ports::config::ConfigScope;
 use litellm_ports::keys::Issued;
-use litellm_ports::limits::LimitKind;
+use litellm_ports::limits::{ConcurrencyLimiter, LimitKind};
 use litellm_test_suite::env::TestEnv;
 use litellm_test_suite::pg::{terminate_own_backends, test_pool_sizes};
 use litellm_test_suite::redis::{TestRedis, kill_client, unlink_case_keys};
@@ -109,7 +109,6 @@ pub(super) struct Setup {
     pub(super) end_user_default: Option<LimitPolicy>,
     pub(super) permit_ttl: Duration,
     pub(super) lease_ttl: Duration,
-    pub(super) lease_renewal: Duration,
     pub(super) fail_open: bool,
     pub(super) redis: RedisChoice,
     pub(super) backlog_org_threshold: u64,
@@ -137,7 +136,6 @@ impl Default for Setup {
             end_user_default: None,
             permit_ttl: Duration::from_secs(30),
             lease_ttl: Duration::from_secs(600),
-            lease_renewal: Duration::from_secs(120),
             fail_open: false,
             redis: RedisChoice::Case,
             backlog_org_threshold: 100,
@@ -386,8 +384,6 @@ impl Stack {
         let cfg = AdmissionConfig {
             config_deadline: DEADLINE,
             fail_open: s.fail_open,
-            permit_ttl: s.permit_ttl,
-            lease_renewal: s.lease_renewal,
             per_scope_headers: true,
         };
         Stack {
@@ -430,7 +426,7 @@ impl Stack {
         let limiter = Arc::new(RedisLimiter::new(
             unreachable_client(),
             KeySpace::new(self.redis.prefix()),
-            self.cfg.permit_ttl,
+            self.limiter.permit_ttl(),
         ));
         service_over(
             repo,
@@ -623,6 +619,45 @@ impl Stack {
         .fetch_one(&self.fx.h.pool)
         .await
         .unwrap()
+    }
+
+    /// Recovery, as another instance, of every reserved or dispatched operation of `request`:
+    /// their leases are set in the past and each claimed one is expired, until none is left (a
+    /// renewal of the lease keeper in between makes an expiry miss; the next round retries).
+    pub(super) async fn recover_request(&self, request: RequestId) {
+        let other = InstanceId::new(Ulid::new());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let open = sqlx::query_scalar!(
+                "UPDATE billing_operations SET lease_until = clock_timestamp() - interval '1 hour'
+                  WHERE request_id = $1 AND state IN ('reserved', 'dispatched') RETURNING id",
+                to_uuid(request.ulid())
+            )
+            .fetch_all(&self.fx.h.pool)
+            .await
+            .unwrap();
+            if open.is_empty() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "recovery never took {request} over"
+            );
+            let claimed = self
+                .repo
+                .claim_expired(100, false, Duration::ZERO)
+                .await
+                .unwrap();
+            for expired in claimed {
+                if let Err(error) = self
+                    .repo
+                    .expire(expired.id, expired.generation, other)
+                    .await
+                {
+                    tracing::debug!(%error, "expiry raced with a renewal");
+                }
+            }
+        }
     }
 
     pub(super) async fn end_users(&self) -> (i64, i32, i64) {
@@ -1780,7 +1815,6 @@ async fn lost_lease_never_dispatches_reserved_attached_op() {
             Setup {
                 team_policy: Some(team_limits()),
                 lease_ttl: Duration::from_secs(1),
-                lease_renewal: Duration::from_millis(1_500),
                 ..Setup::default()
             },
         )
@@ -1802,15 +1836,8 @@ async fn lost_lease_never_dispatches_reserved_attached_op() {
             .await
             .unwrap();
         s.service.dispatch(&mut t, &[main]).await.unwrap();
-        // The keeper renews too late: recovery expires the request's operations first.
-        tokio::time::sleep(Duration::from_millis(1_200)).await;
-        let other = InstanceId::new(Ulid::new());
-        for expired in s.repo.claim_expired(10, false).await.unwrap() {
-            s.repo
-                .expire(expired.id, expired.generation, other)
-                .await
-                .unwrap();
-        }
+        // Recovery takes the request's operations over (their leases made to look expired).
+        s.recover_request(main.request_id).await;
         let deadline = Instant::now() + Duration::from_secs(5);
         while !t.lease_lost() {
             assert!(
@@ -2669,6 +2696,304 @@ async fn degraded_alert_write_failure_is_logged() {
         closed.reopen().await.unwrap();
         assert_eq!(s.outbox("ops").await, 0);
         quick.close().await.unwrap();
+        s.close().await;
+    })
+    .await;
+}
+
+/// Polls until `scope` holds `want` permits (they are released in the background).
+async fn permits_become(s: &Stack, scope: &LimitScope, want: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while s.permits(scope).await.len() != want {
+        assert!(
+            Instant::now() < deadline,
+            "{scope}: permits never became {want}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// E-FR-1 ②: a rotated successor shares its lineage's key-level budget accounts and rate-limit
+/// counters, so rotation never resets them: after the predecessor spent most of the key's hard
+/// budget, the successor's call that would exceed it is refused (402) and its admitted calls
+/// count on the lineage's `rl:{key:<root>}`.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn rotation_keeps_the_key_budget_and_counters_of_its_lineage() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_key_lineage",
+            Setup {
+                team_policy: Some(team_limits()),
+                key_policy: Some(policy(
+                    Some(monthly("0.08")),
+                    Some(rates(Some(100), None, None)),
+                )),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        s.service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        s.service
+            .settle(t, vec![s.item(op, "0.05")], 700)
+            .await
+            .unwrap();
+
+        let next =
+            s.fx.keys
+                .rotate(&s.fx.member, s.key.key, "rot-1", &body("rot-1"))
+                .await
+                .unwrap();
+        let successor = s.running.auth(&next.secret).await.unwrap();
+        assert_eq!(successor.key, next.key);
+        assert_eq!(successor.facts.key.scope, s.key_scope());
+        let failure = s
+            .service
+            .admit(&successor, AdmissionShape::CALL, s.plan(None))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failure,
+            AdmissionFailure::BudgetExceeded {
+                scope: s.key_scope()
+            }
+        );
+        let mut small = s.plan(None);
+        small.ops[0].bound.amount = money("0.01");
+        let t = s
+            .service
+            .admit(&successor, AdmissionShape::CALL, small)
+            .await
+            .unwrap();
+        assert_eq!(s.rpm(&s.key_scope()).await, 2);
+        let own = LimitScope::owner(ScopeKind::Key, next.key.to_string());
+        assert_eq!(s.rpm(&own).await, 0);
+        s.service.abandon(t).await;
+        s.close().await;
+    })
+    .await;
+}
+
+/// E-FR-1 ④ (design §4.2 5a + 5b): the pre-call attachment was dispatched, the main call is an
+/// exact-cache hit (still reserved) and the post-call attachment never ran. The settlement fences
+/// each operation on its own generation, settles both and cancels the unrun attachment in the
+/// same transaction (still 5/2), so no reservation is left to refuse the next call (no false 402).
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn cache_hit_settles_beside_dispatched_attachments_and_releases_the_rest() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_mixed_batch",
+            Setup {
+                team_policy: Some(policy(
+                    Some(monthly("0.08")),
+                    Some(rates(Some(100), Some(1_000_000), Some(5))),
+                )),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let mut plan = s.plan(None);
+        let main = plan.ops[0].key;
+        let attached = |slot: u16, role: AttachedRole, bound: &str| PlannedOp {
+            role: OperationRole::Attached(role),
+            parent: Some(main),
+            resource: ResourceRef::Guardrail(GuardrailId::new(Ulid::new())),
+            ..s.op(main.request_id, 0, slot, bound)
+        };
+        let pre = attached(1, AttachedRole::GuardrailPre, "0.001");
+        let post = attached(2, AttachedRole::GuardrailPost, "0.02");
+        let (pre_key, post_key) = (pre.key, post.key);
+        plan.ops.extend([pre, post]);
+        let mut t = s.service.admit(&p, AdmissionShape::CALL, plan).await.unwrap();
+        s.service.dispatch(&mut t, &[pre_key]).await.unwrap();
+        let (main_op, pre_op, post_op) = (
+            t.operation(&main).unwrap(),
+            t.operation(&pre_key).unwrap(),
+            t.operation(&post_key).unwrap(),
+        );
+        let mut hit = s.item(main_op, "0");
+        hit.event = BillingEvent::CacheHitSettle;
+        let cap = SpanCapture::install();
+        let settled = s
+            .service
+            .settle(t, vec![hit, s.item(pre_op, "0.0001")], 0)
+            .await
+            .unwrap();
+        assert_eq!(settled.items.len(), 3);
+        assert_eq!(statement_counts(&cap, "billing.settle_txn"), vec![counted(5, 2)]);
+        assert_eq!(s.state(main_op).await, "settled");
+        assert_eq!(s.state(pre_op).await, "settled");
+        assert_eq!(s.state(post_op).await, "cancelled");
+        let team = sqlx::query!(
+            "SELECT settled, reserved FROM budget_accounts WHERE scope_kind = 'team' AND scope_id = $1",
+            s.fx.team.to_string()
+        )
+        .fetch_one(&s.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!((team.settled, team.reserved), (Decimal::new(1, 4), Decimal::ZERO));
+        let mut next = s.plan(None);
+        next.ops[0].bound.amount = money("0.07");
+        let t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, next)
+            .await
+            .unwrap();
+        s.service.abandon(t).await;
+        s.close().await;
+    })
+    .await;
+}
+
+/// E-FR-1 ⑤: a settlement PostgreSQL does not confirm hands the ticket and the items back; the
+/// permit stays held and the lease keeper keeps running until the retry commits.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn unconfirmed_settlement_keeps_the_ticket_for_a_retry() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_settle_retry",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        // A ledger whose pools give up acquiring after one second.
+        let quick = PgPools::connect(&PoolsConfig {
+            url: SecretValue::new(s.fx.h.db.url()),
+            read_replica_url: None,
+            sizes: test_pool_sizes(),
+            acquire_timeout: Duration::from_secs(1),
+            analytics_statement_timeout: Duration::from_secs(30),
+            application_name: s.app_name.clone(),
+            close_timeout: Duration::from_secs(30),
+        })
+        .await
+        .unwrap();
+        let repo = PgBillingRepo::new(
+            &quick,
+            BillingConfig {
+                lease_ttl: Duration::from_secs(600),
+                accrual_lookback_days: 7,
+            },
+        );
+        let service = service_over(
+            &repo,
+            &s.limiter,
+            &s.end_users,
+            &s.backlog,
+            &s.running,
+            &s.fx,
+            s.cfg,
+        );
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = service.admit(&p, AdmissionShape::CALL, plan).await.unwrap();
+        service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        let (closed, _) = s.fx.h.db.close_to_new_connections().await.unwrap();
+        let retry = match service.settle(t, vec![s.item(op, "0.01")], 700).await {
+            Err(SettleError::Retry(retry)) => retry,
+            other => panic!("{other:?}"),
+        };
+        closed.reopen().await.unwrap();
+        assert!(
+            matches!(retry.error, BillingError::Persistence(_)),
+            "{:?}",
+            retry.error
+        );
+        assert!(!retry.ticket.lease_lost());
+        assert_eq!(s.permits(&s.team_scope()).await.len(), 1);
+        assert_eq!(s.state(op).await, "dispatched");
+        let SettleRetry { ticket, items, .. } = *retry;
+        let settled = service.settle(ticket, items, 700).await.unwrap();
+        assert!(matches!(
+            settled.items[0].outcome,
+            SettleOutcome::Applied { .. }
+        ));
+        assert_eq!(s.state(op).await, "settled");
+        permits_become(&s, &s.team_scope(), 0).await;
+        quick.close().await.unwrap();
+        s.close().await;
+    })
+    .await;
+}
+
+/// E-FR-1 ⑤: once recovery took the dispatched operation over (uncertain), the settlement
+/// carries authoritative evidence through `submit_evidence`; an outcome without evidence stays
+/// uncertain for a manual resolution and is reported as such.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn settlement_after_a_lost_lease_goes_through_evidence() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_settle_lease_lost",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let mut ops = Vec::new();
+        let mut tickets = Vec::new();
+        for _ in 0..2 {
+            let plan = s.plan(None);
+            let key = plan.ops[0].key;
+            let mut t = s
+                .service
+                .admit(&p, AdmissionShape::CALL, plan)
+                .await
+                .unwrap();
+            s.service.dispatch(&mut t, &[key]).await.unwrap();
+            ops.push(t.operation(&key).unwrap());
+            s.recover_request(key.request_id).await;
+            tickets.push(t);
+        }
+        for op in &ops {
+            assert_eq!(s.state(*op).await, "uncertain");
+        }
+        let unknown_ticket = tickets.pop().unwrap();
+        let evidence_ticket = tickets.pop().unwrap();
+        let settled = s
+            .service
+            .settle(evidence_ticket, vec![s.item(ops[0], "0.02")], 700)
+            .await
+            .unwrap();
+        assert_eq!(settled.items.len(), 1);
+        assert_eq!(settled.items[0].op, ops[0]);
+        assert!(matches!(
+            settled.items[0].outcome,
+            SettleOutcome::Applied { amount, .. } if amount == money("0.02")
+        ));
+        assert_eq!(s.state(ops[0]).await, "settled");
+
+        let mut unknown = s.item(ops[1], "0");
+        unknown.event = BillingEvent::Settle {
+            basis: SettlementBasis::Unknown,
+        };
+        match s.service.settle(unknown_ticket, vec![unknown], 0).await {
+            Err(SettleError::Uncertain { settled, uncertain }) => {
+                assert!(settled.items.is_empty());
+                assert_eq!(uncertain, vec![ops[1]]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(s.state(ops[1]).await, "uncertain");
+        permits_become(&s, &s.team_scope(), 0).await;
         s.close().await;
     })
     .await;
