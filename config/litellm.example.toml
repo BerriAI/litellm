@@ -220,7 +220,8 @@ recovery_batch = 100
 # accrual window alike. One more day than this must stay shorter than the archive fence age,
 # 2 × lease_ttl + retention.reconciliation_sla.
 accrual_lookback_days = 7
-# lock_timeout of the partition create/drop transactions (they lock the parent table).
+# lock_timeout of the partition create/drop transactions (they lock the parent table): whole
+# milliseconds, 1ms to 2147483647ms.
 partition_lock_timeout = "500ms"
 
 [billing.backlog]
@@ -231,7 +232,7 @@ platform_deployment_threshold = 1000
 refresh = "10s"
 
 [billing.retention]
-# spend_events detail retention, in whole months.
+# spend_events detail retention, in whole months (1 to 1200).
 spend_events = "13 months"
 # Reconciliation SLA; final operations are archived 2 × lease_ttl + reconciliation_sla after
 # they end (the tombstone fence).

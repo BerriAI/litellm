@@ -127,7 +127,8 @@ impl TestDb {
 }
 
 /// A database closed by [`TestDb::close_to_new_connections`]; dropping it without
-/// [`ClosedDb::reopen`] leaves the limit, which the database's drop does not need lifted.
+/// [`ClosedDb::reopen`] leaves the limit, which the database's drop does not need lifted: a
+/// failed test relies on `TestDb::drop` removing the database through the maintenance database.
 #[derive(Debug)]
 pub struct ClosedDb {
     conn: PgConnection,

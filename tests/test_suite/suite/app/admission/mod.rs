@@ -132,7 +132,8 @@ async fn backlog_blocks_only_the_offending_org_on_that_deployment() {
         uncertain(&l, b, d, 5).await;
         uncertain(&l, l.tenant, d2, 5).await;
         let stop = CancellationToken::new();
-        let guard = BacklogGuard::spawn(l.repo.clone(), config(100, 1000), stop.clone());
+        let (guard, refresh) = BacklogGuard::new(l.repo.clone(), config(100, 1000), stop.clone());
+        tokio::spawn(refresh);
         let (a, b) = (OrgId::new(l.tenant.org), OrgId::new(b.org));
         eventually(&guard, a, d, false, Err(BacklogBlocked::Org)).await;
         assert_eq!(guard.check(b, d, false), Ok(()));
@@ -162,7 +163,8 @@ async fn platform_threshold_blocks_deployment_for_all() {
         uncertain(&l, l.tenant, d, 80).await;
         uncertain(&l, b, d, 80).await;
         let stop = CancellationToken::new();
-        let guard = BacklogGuard::spawn(l.repo.clone(), config(100, 150), stop.clone());
+        let (guard, refresh) = BacklogGuard::new(l.repo.clone(), config(100, 150), stop.clone());
+        tokio::spawn(refresh);
         let c = OrgId::new(Ulid::new());
         eventually(&guard, c, d, false, Err(BacklogBlocked::Platform)).await;
         assert_eq!(
@@ -234,7 +236,8 @@ async fn contract_pause_blocks_only_hard_budget_admissions() {
             .unwrap();
         assert!(l.repo.contract_pauses().await.unwrap().contains(&d));
         let stop = CancellationToken::new();
-        let guard = BacklogGuard::spawn(l.repo.clone(), config(100, 1000), stop.clone());
+        let (guard, refresh) = BacklogGuard::new(l.repo.clone(), config(100, 1000), stop.clone());
+        tokio::spawn(refresh);
         let a = OrgId::new(l.tenant.org);
         eventually(&guard, a, d, true, Err(BacklogBlocked::ContractPaused)).await;
         assert_eq!(guard.check(a, d, false), Ok(()));

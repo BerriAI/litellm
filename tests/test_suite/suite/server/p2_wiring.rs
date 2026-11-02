@@ -415,6 +415,32 @@ async fn p2_config_rules_exit_2_with_the_key_path_only() {
             Some("soon"),
         ),
         ("keys.bogus", int(1), "keys", None),
+        // PostgreSQL takes `lock_timeout` in whole milliseconds up to INT_MAX ms: a value it
+        // would round or refuse fails here, not at startup (exit 4) or in the daily job.
+        (
+            "billing.partition_lock_timeout",
+            text("500us"),
+            "billing.partition_lock_timeout",
+            Some("500us"),
+        ),
+        (
+            "billing.partition_lock_timeout",
+            text("1500us"),
+            "billing.partition_lock_timeout",
+            Some("1500us"),
+        ),
+        (
+            "billing.partition_lock_timeout",
+            text("30d"),
+            "billing.partition_lock_timeout",
+            Some("30d"),
+        ),
+        (
+            "billing.retention.spend_events",
+            text("1201 months"),
+            "billing.retention.spend_events",
+            Some("1201 months"),
+        ),
     ];
     for (index, (path, value, key, rejected)) in cases.into_iter().enumerate() {
         let (code, stderr) =
@@ -572,4 +598,59 @@ async fn probe_feeds_pg_health() {
         .wait_for_log(grace_started, Duration::from_secs(30))
         .await
         .unwrap();
+}
+
+/// The backlog guard's refresh is a background task of the instance: SIGTERM stops it with the
+/// recovery loop before the pools close, so shutdown completes cleanly (exit 0, within the
+/// grace period, no refresh against closed pools).
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn shutdown_stops_the_backlog_guard_cleanly() {
+    let fx = Fixture::new("server_p2_guard_shutdown");
+    let mut config = billing_defaults(&fx);
+    set(&mut config, "billing.backlog.refresh", text("100ms"));
+    set(&mut config, "billing.recovery_interval", text("1s"));
+    let mut server = fx.spawn(
+        "server_p2_guard_shutdown",
+        &config,
+        &["--role", "data-plane"],
+    );
+    server.wait_ready(STARTUP).await.unwrap();
+    server
+        .wait_for_log(
+            |line| event(line) == Some("billing_recovery_started"),
+            STARTUP,
+        )
+        .await
+        .unwrap();
+    // Several refreshes run before the stop.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    server.sigterm().unwrap();
+    let status = server.wait_exit(STARTUP).await.unwrap();
+    assert_eq!(status.code(), Some(0), "{}", server.output_text());
+    server
+        .wait_for_log(|line| line["message"] == "shutdown_complete", STARTUP)
+        .await
+        .unwrap();
+    let lines = server.log_lines();
+    for unwanted in [
+        "background_stop_timeout",
+        "background task failed",
+        "shutdown_incomplete",
+    ] {
+        assert!(
+            !lines.iter().any(|line| line["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with(unwanted))),
+            "{unwanted}: {}",
+            server.output_text()
+        );
+    }
+    assert!(
+        !lines
+            .iter()
+            .any(|line| event(line) == Some("billing_backlog_refresh_failed")),
+        "{}",
+        server.output_text()
+    );
 }

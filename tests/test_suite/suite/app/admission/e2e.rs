@@ -365,7 +365,7 @@ impl Stack {
             },
         );
         let shutdown = CancellationToken::new();
-        let backlog = BacklogGuard::spawn(
+        let (backlog, refresh) = BacklogGuard::new(
             repo.clone(),
             BacklogConfig {
                 org_deployment_threshold: s.backlog_org_threshold,
@@ -374,6 +374,7 @@ impl Stack {
             },
             shutdown.clone(),
         );
+        tokio::spawn(refresh);
         let end_users = Arc::new(EndUserCache::new(
             PgEndUserRepo::new(&fx.h.pools),
             Duration::from_secs(60),

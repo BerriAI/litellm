@@ -11,8 +11,6 @@ use super::{Job, RunFailure, Schedule};
 const BILLING_ARCHIVE: JobName = JobName("billing_archive");
 const BILLING_ARCHIVE_PERIOD: Duration = Duration::from_secs(86_400);
 
-/// The tombstone fence age `max_lease_ttl × 2 + reconciliation_sla` at its defaults (§8.7.1).
-pub const DEFAULT_ARCHIVE_AGE: Duration = Duration::from_secs(30 * 86_400);
 /// Operations moved per transaction.
 pub const DEFAULT_ARCHIVE_BATCH: u32 = 1000;
 
