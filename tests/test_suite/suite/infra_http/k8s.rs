@@ -495,7 +495,7 @@ async fn k8s_endpoint_is_global_only() {
         provider_params: &row.params.provider,
     };
     let err = Transport::new(http, UrlPolicy::public_only(), &view, NO_SESSION).unwrap_err();
-    assert_eq!(err.class, UpstreamErrorClass::NotFound);
+    assert_eq!(err.class, UpstreamErrorClass::Server);
     assert!(!err.sent);
     assert_eq!(resolver.lookups(), 0);
 }

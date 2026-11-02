@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,8 @@ const SYSTEM_RESOLV_CONF: &str = "/etc/resolv.conf";
 pub struct HickoryResolver {
     conf: Arc<PathBuf>,
     inner: Arc<OnceCell<TokioResolver>>,
+    /// Set by the first failed build: the ERROR is logged once, later failures at DEBUG.
+    build_failed: Arc<AtomicBool>,
 }
 
 impl HickoryResolver {
@@ -48,6 +51,7 @@ impl HickoryResolver {
         Self {
             conf: Arc::new(path.into()),
             inner: Arc::new(OnceCell::new()),
+            build_failed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -55,7 +59,14 @@ impl HickoryResolver {
         self.inner
             .get_or_try_init(|| build_resolver(&self.conf))
             .await
-            .inspect_err(|err| tracing::error!(conf = %self.conf.display(), "k8s dns resolver unavailable: {err}"))
+            .inspect_err(|err| {
+                let conf = self.conf.display();
+                if self.build_failed.swap(true, Ordering::Relaxed) {
+                    tracing::debug!(%conf, "k8s dns resolver still unavailable: {err}");
+                } else {
+                    tracing::error!(%conf, "k8s dns resolver unavailable: {err}");
+                }
+            })
     }
 }
 

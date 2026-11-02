@@ -47,7 +47,7 @@ fn default_class(status: u16) -> UpstreamErrorClass {
 /// `Server`, never the tenant's `BadRequest`.
 pub fn transport_error(err: &HttpError) -> UpstreamError {
     let (class, sent) = match err {
-        HttpError::Policy(PolicyViolation::K8sNotGlobal) => (UpstreamErrorClass::NotFound, false),
+        HttpError::Policy(PolicyViolation::K8sNotGlobal) => (UpstreamErrorClass::Server, false),
         HttpError::Policy(_)
         | HttpError::OriginMismatch { .. }
         | HttpError::Connect(_)
