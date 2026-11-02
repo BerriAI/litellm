@@ -1318,3 +1318,122 @@ fn file_input_is_unboundable_or_bounded_by_the_context() {
     let max_in = catalog_entry().capabilities.max_input_tokens.unwrap();
     assert_eq!(input_of(&bound), Quantity::from_u64(max_in));
 }
+
+const STORED: Unboundable = Unboundable {
+    unit: "input_uncached",
+    reason: "server_stored_content",
+};
+
+fn responses_body(body: &str) -> Option<FrozenBody> {
+    Some(FrozenBody::Responses(serde_json::from_str(body).unwrap()))
+}
+
+#[test]
+fn server_stored_responses_input_is_unboundable_unless_bounded() {
+    let stored = [
+        r#"{"model":"m","input":"hi","prompt":{"id":"pmpt_1"}}"#,
+        r#"{"model":"m","input":"hi","previous_response_id":"resp_1"}"#,
+        r#"{"model":"m","input":"hi","conversation":"conv_1"}"#,
+    ];
+    for body in stored {
+        assert_eq!(
+            bound_body(BASE, responses_body(body)),
+            Err(STORED),
+            "{body}"
+        );
+    }
+    let only_tools_bounded = edited(&[(
+        "tool_schema_overhead = \"context_window\"",
+        "tool_schema_overhead = \"context_window\"\nserver_tools = \"none\"",
+    )]);
+    assert_eq!(
+        bound_body(&only_tools_bounded, responses_body(stored[1])),
+        Err(STORED),
+        "files of the stored input are still unbounded"
+    );
+    let bounded = edited(&[(
+        "tool_schema_overhead = \"context_window\"",
+        "tool_schema_overhead = \"context_window\"\nserver_tools = \"none\"\nfile_input = \"context_window\"",
+    )]);
+    let max_in = catalog_entry().capabilities.max_input_tokens.unwrap();
+    for body in stored {
+        let bound = bound_body(&bounded, responses_body(body)).unwrap();
+        assert_eq!(input_of(&bound), Quantity::from_u64(max_in), "{body}");
+    }
+    assert!(bound_body(BASE, responses_body(r#"{"model":"m","input":"hi"}"#)).is_ok());
+}
+
+#[test]
+fn renaming_the_cap_away_is_rejected() {
+    let chat = SpecProtocol::Chat;
+    rejects(
+        &edited(&[(
+            "renames = { max_completion_tokens = \"max_tokens\" }",
+            "renames = { max_tokens = \"max_output\" }",
+        )]),
+        SpecError::CapRemoved {
+            protocol: chat,
+            name: "max_tokens".to_owned(),
+        },
+    );
+    rejects(
+        &edited(&[(
+            "renames = { max_completion_tokens = \"max_tokens\" }",
+            "renames = { max_completion_tokens = \"max_output\" }",
+        )]),
+        SpecError::CapRemoved {
+            protocol: chat,
+            name: "max_completion_tokens".to_owned(),
+        },
+    );
+    rejects(
+        &appended(
+            "[protocols.messages]\nstream = true\n\n[params.messages]\nsupported = [\"temperature\"]\nrenames = { max_tokens = \"max_output\" }",
+        ),
+        SpecError::CapRemoved {
+            protocol: SpecProtocol::Messages,
+            name: "max_tokens".to_owned(),
+        },
+    );
+}
+
+#[test]
+fn responses_reasoning_and_server_tools_are_unboundable() {
+    let effort = |e: &str| {
+        responses_body(&format!(
+            r#"{{"model":"m","input":"hi","reasoning":{{"effort":"{e}"}}}}"#
+        ))
+    };
+    assert_eq!(bound_body(BASE, effort("high")), Err(REASONING));
+    assert!(bound_body(BASE, effort("none")).is_ok());
+    let web = responses_body(r#"{"model":"m","input":"hi","tools":[{"type":"web_search"}]}"#);
+    assert_eq!(bound_body(BASE, web), Err(SERVER_TOOL));
+    let function =
+        responses_body(r#"{"model":"m","input":"hi","tools":[{"type":"function","name":"f"}]}"#);
+    assert!(bound_body(BASE, function).is_ok());
+    let mcp = messages_body(
+        r#"{"model":"m","max_tokens":100,"messages":[],"mcp_servers":[{"type":"url","url":"https://mcp.example.test","name":"x"}]}"#,
+    );
+    assert_eq!(bound_body(BASE, mcp), Err(SERVER_TOOL));
+}
+
+#[test]
+fn function_call_output_files_and_unreadable_content_fail_closed() {
+    let output_file = responses_body(
+        r#"{"model":"m","input":[{"type":"function_call_output","call_id":"c","output":[{"type":"input_file","file_id":"f"}]}]}"#,
+    );
+    assert_eq!(bound_body(BASE, output_file), Err(FILE));
+    let output_text = responses_body(
+        r#"{"model":"m","input":[{"type":"function_call_output","call_id":"c","output":"done"}]}"#,
+    );
+    assert!(bound_body(BASE, output_text).is_ok());
+    let unreadable =
+        chat_body(r#"{"model":"m","messages":[{"role":"user","content":[{"type":5}]}]}"#);
+    assert_eq!(
+        bound_body(BASE, unreadable),
+        Err(Unboundable {
+            unit: "file_in",
+            reason: "unreadable_content",
+        })
+    );
+}

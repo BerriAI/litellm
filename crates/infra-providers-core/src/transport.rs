@@ -12,7 +12,7 @@ use litellm_infra_http::{
     ClientTimeouts, Egress, HttpClients, HttpError, OutboundClient, OutboundResponse,
     PolicyViolation, PoolKey, TlsProfile, UrlPolicy,
 };
-use litellm_ports::provider::{DeploymentView, UpstreamError};
+use litellm_ports::provider::{Call, DeploymentView, UpstreamError};
 
 use crate::error::transport_error;
 
@@ -24,6 +24,17 @@ const PURPOSE: &str = "provider";
 pub struct PodRoute<'a> {
     pub session: Option<&'a str>,
     pub attempt_index: u16,
+}
+
+impl<'a> PodRoute<'a> {
+    /// The route of one attempt, shared by every adapter (E-T20-1 ④). `Call` carries no caller
+    /// session id yet (Task 16/21), so session affinity falls back to rotation, as §8.14.1 allows.
+    pub fn of<Req>(call: &Call<'a, Req>) -> PodRoute<'a> {
+        PodRoute {
+            session: None,
+            attempt_index: call.attempt_index,
+        }
+    }
 }
 
 /// The pod a K8s Service attempt went to and how many pods DNS offered (§8.14.1

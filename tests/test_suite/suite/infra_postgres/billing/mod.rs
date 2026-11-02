@@ -56,7 +56,7 @@ pub(crate) async fn activate_embedded_catalog(db: &TestDb) -> Uuid {
         .unwrap();
     let doc = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
     let outcome = PgCatalogStore::new(&pools, Arc::new(UlidGen))
-        .upsert_embedded(DocKind::PriceCatalog, EMBEDDED_PRICE_CATALOG, &doc)
+        .upsert_embedded(DocKind::PriceCatalog, EMBEDDED_PRICE_CATALOG, &doc, &[])
         .await
         .unwrap();
     pools.close().await.unwrap();

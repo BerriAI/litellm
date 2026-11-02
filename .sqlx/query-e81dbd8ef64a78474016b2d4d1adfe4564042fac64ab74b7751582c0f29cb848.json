@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT spec_hash FROM catalog_provider_specs WHERE catalog_version_id = $1 ORDER BY spec_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "spec_hash",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e81dbd8ef64a78474016b2d4d1adfe4564042fac64ab74b7751582c0f29cb848"
+}

@@ -7,7 +7,8 @@ use litellm_domain::cost::catalog::{
 };
 use litellm_domain::ids::CatalogVersionId;
 use litellm_ports::catalog::{
-    CatalogOrigin, CatalogStore, CatalogStoreError, CatalogVersionMeta, DocKind, UpsertOutcome,
+    CatalogOrigin, CatalogStore, CatalogStoreError, CatalogVersionMeta, DocKind, StoredSpec,
+    UpsertOutcome,
 };
 use litellm_ports::clock::IdGen;
 use litellm_ports::config::ConfigScope;
@@ -73,6 +74,7 @@ impl CatalogStore for PgCatalogStore {
         kind: DocKind,
         raw: &[u8],
         doc: &CatalogDocument,
+        specs: &[StoredSpec],
     ) -> Result<UpsertOutcome, CatalogStoreError> {
         let encoded = EncodedVersion::new(raw, doc)?;
         let mut tx = self.pool.begin().await.map_err(db)?;
@@ -88,6 +90,7 @@ impl CatalogStore for PgCatalogStore {
         .map_err(db)?;
         if !has_active {
             mark_active(&mut tx, id).await?;
+            pin_specs(&mut tx, id, specs).await?;
             bump(&mut tx, &ConfigScope::Global)
                 .await
                 .map_err(|e| CatalogStoreError::Db(e.to_string()))?;
@@ -111,6 +114,7 @@ impl CatalogStore for PgCatalogStore {
         raw: &[u8],
         doc: &CatalogDocument,
         url: &str,
+        specs: &[StoredSpec],
     ) -> Result<CatalogVersionId, CatalogStoreError> {
         let encoded = EncodedVersion::new(raw, doc)?;
         let mut tx = self.pool.begin().await.map_err(db)?;
@@ -139,9 +143,60 @@ impl CatalogStore for PgCatalogStore {
                 .await
                 .map_err(|e| CatalogStoreError::Db(e.to_string()))?;
         }
+        pin_specs(&mut tx, id, specs).await?;
         tx.commit().await.map_err(db)?;
         Ok(CatalogVersionId::new(from_uuid(id)))
     }
+
+    async fn specs_of(
+        &self,
+        version: CatalogVersionId,
+    ) -> Result<Vec<StoredSpec>, CatalogStoreError> {
+        let rows = sqlx::query!(
+            "SELECT spec_id, spec_hash, content FROM catalog_provider_specs \
+             WHERE catalog_version_id = $1 ORDER BY spec_id",
+            to_uuid(version.ulid())
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.into_iter()
+            .map(|r| {
+                let mut spec_hash = [0u8; 32];
+                hex::decode_to_slice(&r.spec_hash, &mut spec_hash).map_err(|e| {
+                    CatalogStoreError::Corrupt(format!("{version}: spec `{}` hash: {e}", r.spec_id))
+                })?;
+                Ok(StoredSpec {
+                    spec_id: r.spec_id,
+                    spec_hash,
+                    content: r.content,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Pins `specs` to version `id`; a spec already pinned to it keeps its row (D28: a version's spec
+/// contract never changes).
+async fn pin_specs(
+    conn: &mut PgConnection,
+    id: uuid::Uuid,
+    specs: &[StoredSpec],
+) -> Result<(), CatalogStoreError> {
+    for spec in specs {
+        sqlx::query!(
+            "INSERT INTO catalog_provider_specs (catalog_version_id, spec_id, spec_hash, content) \
+             VALUES ($1, $2, $3, $4) ON CONFLICT (catalog_version_id, spec_id) DO NOTHING",
+            id,
+            spec.spec_id,
+            hex::encode(spec.spec_hash),
+            spec.content
+        )
+        .execute(&mut *conn)
+        .await
+        .map_err(db)?;
+    }
+    Ok(())
 }
 
 /// Makes version `id` active, stamping the app-side time as epoch microseconds.

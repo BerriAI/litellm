@@ -1,0 +1,1278 @@
+//! Task 11b: the compat adapter's request direction, the six built-in specs and their hooks. Every
+//! upstream is local: a `FaultProxy` that records the request and resets (D2), a closed port, or the
+//! HTTP fixture. Client requests are written here; no provider response is fabricated.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use ipnet::IpNet;
+use litellm_domain::cost::catalog::{CatalogDocument, CatalogEntry, parse_document};
+use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
+use litellm_domain::ids::{CatalogVersionId, DeploymentId, ModelGroupId};
+use litellm_domain::router::policy::{DeploymentParams, Endpoint, UnsupportedPolicy};
+use litellm_domain::router::{Timeouts, UpstreamErrorClass};
+use litellm_infra_http::{HttpClients, HttpConfig, UrlPolicy};
+use litellm_infra_providers_compat::BUILTIN_SPECS;
+use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps};
+use litellm_infra_providers_compat::params::{apply, to_upstream_json};
+use litellm_infra_providers_compat::quirks::{
+    CompatQuirks, MAGISTRAL_REASONING_PROMPT, QuirkCx, QuirkError, QuirkRegistry, QuirkReport,
+    UpstreamRequest, builtin_registry,
+};
+use litellm_infra_providers_compat::spec::{
+    Family, KnownIds, ProviderSpec, ServerTools, SpecProtocol, StreamUsage, ValidatedSpec,
+    spec_hash,
+};
+use litellm_infra_providers_compat::validate::{SpecSet, validate};
+use litellm_ports::clock::Clock;
+use litellm_ports::config::DeploymentRow;
+use litellm_ports::provider::{
+    Call, ChatProvider, CompletionProvider, CostBoundProvider, DeploymentView, EmbeddingsProvider,
+    FrozenBody, FrozenRequest, MessagesProvider, ModelListingProvider, PriceLookup, Protocol,
+    ProtocolSet, ProviderId, ResolvedCredentials, ResponsesProvider, UpstreamError,
+};
+use litellm_protocol::{chat, completions, embeddings, messages, responses};
+use litellm_test_suite::faults::{Fault, FaultProxy};
+use litellm_test_suite::http_fixture::HttpFixture;
+use litellm_util::secret::SecretValue;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+use ulid::Ulid;
+use url::Url;
+
+const KEY: &str = "test-key";
+const IDS: [&str; 6] = [
+    "mistral",
+    "deepseek",
+    "xai",
+    "groq",
+    "fireworks_ai",
+    "together_ai",
+];
+
+fn catalog() -> &'static CatalogDocument {
+    static DOC: OnceLock<CatalogDocument> = OnceLock::new();
+    DOC.get_or_init(|| {
+        let bytes = std::fs::read(litellm_test_suite::catalog_path()).unwrap();
+        parse_document(&bytes).unwrap()
+    })
+}
+
+/// Prices from the real catalog JSON (the production `PriceLookup` is Task 21's).
+struct RealCatalog;
+
+impl PriceLookup for RealCatalog {
+    fn model(&self, _: &PriceVersion, _: &ProviderId, model: &str) -> Option<Arc<CatalogEntry>> {
+        catalog().entry(model).cloned().map(Arc::new)
+    }
+}
+
+struct FixedClock;
+
+impl Clock for FixedClock {
+    fn now(&self) -> jiff::Timestamp {
+        "2026-11-03T02:00:00Z".parse().unwrap()
+    }
+}
+
+fn loopback() -> UrlPolicy {
+    let net: IpNet = "127.0.0.0/8".parse().unwrap();
+    UrlPolicy::with_allowed(vec![net])
+}
+
+fn deps(quirks: &'static QuirkRegistry) -> CompatDeps {
+    CompatDeps {
+        http: HttpClients::new(HttpConfig::default()).unwrap(),
+        global_policy: loopback(),
+        quirks,
+        prices: Arc::new(RealCatalog),
+        clock: Arc::new(FixedClock),
+        estimate_margin_permille: 100,
+    }
+}
+
+fn builtins() -> &'static SpecSet {
+    static SET: OnceLock<SpecSet> = OnceLock::new();
+    SET.get_or_init(|| SpecSet::builtin(&[]).unwrap())
+}
+
+fn builtin(id: &str) -> Arc<ValidatedSpec> {
+    Arc::clone(builtins().get(id).unwrap())
+}
+
+fn adapter(id: &str) -> CompatAdapter {
+    CompatAdapter::new(deps(builtin_registry()), builtin(id)).unwrap()
+}
+
+fn row(provider: &str, base_url: &str, model: &str, params: DeploymentParams) -> DeploymentRow {
+    DeploymentRow {
+        id: DeploymentId::new(Ulid::new()),
+        model_group_id: ModelGroupId::new(Ulid::new()),
+        owner_org: None,
+        provider: provider.to_owned(),
+        endpoint: Endpoint::Url {
+            base_url: Url::parse(base_url).unwrap(),
+        },
+        upstream_model: model.to_owned(),
+        protocol: None,
+        weight: 1,
+        region: None,
+        tags: Vec::new(),
+        params,
+        credential_id: None,
+        enabled: true,
+        version: 1,
+        rpm: None,
+        tpm: None,
+        ptu_count: None,
+        cost_per_ptu_per_hour: None,
+    }
+}
+
+fn base_of(row: &DeploymentRow) -> Url {
+    match &row.endpoint {
+        Endpoint::Url { base_url } => base_url.clone(),
+        Endpoint::K8sService(_) => panic!("url endpoints only"),
+    }
+}
+
+enum Body {
+    Chat(chat::Request),
+    Completions(completions::Request),
+    Responses(responses::Request),
+    Messages(messages::Request),
+    Embeddings(embeddings::Request),
+}
+
+fn chat_req(body: Value) -> Body {
+    Body::Chat(serde_json::from_str(&body.to_string()).unwrap())
+}
+
+fn completions_req(body: Value) -> Body {
+    Body::Completions(serde_json::from_str(&body.to_string()).unwrap())
+}
+
+fn responses_req(body: Value) -> Body {
+    Body::Responses(serde_json::from_str(&body.to_string()).unwrap())
+}
+
+fn messages_req(body: Value) -> Body {
+    Body::Messages(serde_json::from_str(&body.to_string()).unwrap())
+}
+
+fn embeddings_req(body: Value) -> Body {
+    Body::Embeddings(serde_json::from_str(&body.to_string()).unwrap())
+}
+
+fn call<'a, R>(
+    request: R,
+    deployment: &'a DeploymentView<'a>,
+    credentials: &'a ResolvedCredentials,
+    span: &'a tracing::Span,
+) -> Call<'a, R> {
+    Call {
+        request,
+        deployment,
+        credentials,
+        timeouts: Timeouts::default(),
+        request_budget: Instant::now() + Duration::from_secs(60),
+        cancel: CancellationToken::new(),
+        span,
+        attempt_index: 0,
+    }
+}
+
+async fn send(
+    adapter: &CompatAdapter,
+    row: &DeploymentRow,
+    body: Body,
+) -> Result<(), UpstreamError> {
+    let base = base_of(row);
+    let view = DeploymentView {
+        row,
+        captured_model: None,
+        base_url: &base,
+        provider_params: &row.params.provider,
+    };
+    let creds = adapter.credentials_for(&SecretValue::new(KEY)).unwrap();
+    let span = tracing::Span::none();
+    match body {
+        Body::Chat(req) => adapter
+            .chat(call(req, &view, &creds, &span))
+            .await
+            .map(|_| ()),
+        Body::Completions(req) => adapter
+            .complete(call(req, &view, &creds, &span))
+            .await
+            .map(|_| ()),
+        Body::Responses(req) => adapter
+            .responses(call(req, &view, &creds, &span))
+            .await
+            .map(|_| ()),
+        Body::Messages(req) => adapter
+            .messages(call(req, &view, &creds, &span))
+            .await
+            .map(|_| ()),
+        Body::Embeddings(req) => adapter
+            .embed(call(req, &view, &creds, &span))
+            .await
+            .map(|_| ()),
+    }
+}
+
+/// One request as it reached the wire.
+struct Sent {
+    head: String,
+    body: Value,
+}
+
+fn parsed(raw: &Bytes) -> Sent {
+    let text = std::str::from_utf8(raw).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    Sent {
+        head: head.to_owned(),
+        body: serde_json::from_str(body).unwrap(),
+    }
+}
+
+fn unused_target() -> SocketAddr {
+    "127.0.0.1:9".parse().unwrap()
+}
+
+/// Sends `body` through the adapter of `id` to a proxy that records it and resets.
+async fn capture_with(
+    adapter: &CompatAdapter,
+    id: &str,
+    model: &str,
+    params: DeploymentParams,
+    body: Body,
+) -> (Result<(), UpstreamError>, Vec<Sent>) {
+    let proxy = FaultProxy::start(unused_target(), Fault::CaptureThenReset)
+        .await
+        .unwrap();
+    let row = row(id, &format!("http://{}/v1", proxy.addr()), model, params);
+    let result = send(adapter, &row, body).await;
+    (
+        result,
+        proxy.captured_requests().iter().map(parsed).collect(),
+    )
+}
+
+async fn capture(id: &str, model: &str, body: Body) -> (Result<(), UpstreamError>, Vec<Sent>) {
+    capture_with(&adapter(id), id, model, DeploymentParams::default(), body).await
+}
+
+/// The one upstream request of a call that the proxy then reset.
+async fn sent(id: &str, model: &str, body: Body) -> Sent {
+    let (result, mut requests) = capture(id, model, body).await;
+    let err = result.unwrap_err();
+    assert_eq!(
+        (err.class, err.sent),
+        (UpstreamErrorClass::Connection, true),
+        "{err:?}"
+    );
+    assert_eq!(requests.len(), 1);
+    requests.remove(0)
+}
+
+/// A call refused before anything was sent.
+async fn refused(id: &str, model: &str, body: Body) -> UpstreamError {
+    let (result, requests) = capture(id, model, body).await;
+    assert!(requests.is_empty(), "nothing may reach the upstream");
+    let err = result.unwrap_err();
+    assert!(!err.sent, "{err:?}");
+    err
+}
+
+#[test]
+fn builtin_specs_validate() {
+    let set = SpecSet::builtin(&[]).unwrap();
+    let ids: BTreeSet<&str> = set.iter().map(|s| s.spec().id.as_str()).collect();
+    assert_eq!(ids, BTreeSet::from(IDS));
+    assert_eq!(builtin_registry().len(), IDS.len());
+    for (id, text) in BUILTIN_SPECS {
+        let spec = set.get(id).unwrap();
+        assert_eq!(spec.spec().family, Family::CompatQuirks);
+        assert_eq!(spec.spec().quirks.as_deref(), Some(*id));
+        let canonical = spec.spec().canonical_toml().unwrap();
+        assert_eq!(spec.hash(), spec_hash(&canonical), "{id}");
+        let again = validate(
+            ProviderSpec::from_toml(text).unwrap(),
+            &KnownIds::default(),
+            &[],
+            builtin_registry(),
+        )
+        .unwrap();
+        assert_eq!(again.hash(), spec.hash(), "{id}: the hash is stable");
+        let reparsed = validate(
+            ProviderSpec::from_toml(&canonical).unwrap(),
+            &KnownIds::default(),
+            &[],
+            builtin_registry(),
+        )
+        .unwrap();
+        assert_eq!(
+            reparsed.hash(),
+            spec.hash(),
+            "{id}: the canonical text hashes the same"
+        );
+        assert!(!spec.unboundable(), "{id}");
+    }
+    let stored = set.stored();
+    assert_eq!(stored.len(), IDS.len());
+    for row in &stored {
+        assert_eq!(row.spec_hash, set.get(&row.spec_id).unwrap().hash());
+    }
+}
+
+#[test]
+fn builtin_cost_bounds_follow_the_matrix() {
+    let cap = |id: &str, p: SpecProtocol| builtin(id).output_cap_param(p).map(str::to_owned);
+    assert_eq!(
+        cap("xai", SpecProtocol::Chat).as_deref(),
+        Some("max_completion_tokens")
+    );
+    assert_eq!(
+        cap("xai", SpecProtocol::Responses).as_deref(),
+        Some("max_output_tokens")
+    );
+    assert_eq!(
+        cap("groq", SpecProtocol::Chat).as_deref(),
+        Some("max_completion_tokens")
+    );
+    for id in ["mistral", "deepseek", "fireworks_ai", "together_ai"] {
+        assert_eq!(
+            cap(id, SpecProtocol::Chat).as_deref(),
+            Some("max_tokens"),
+            "{id}"
+        );
+    }
+    for id in ["fireworks_ai", "together_ai"] {
+        assert_eq!(
+            cap(id, SpecProtocol::TextCompletion).as_deref(),
+            Some("max_tokens"),
+            "{id}"
+        );
+    }
+    let reasoning_counted: BTreeSet<&str> = IDS
+        .into_iter()
+        .filter(|id| builtin(id).spec().cost_bound.reasoning_in_cap)
+        .collect();
+    assert_eq!(reasoning_counted, BTreeSet::from(["together_ai"]));
+    let no_server_tools: BTreeSet<&str> = IDS
+        .into_iter()
+        .filter(|id| builtin(id).spec().cost_bound.server_tools == ServerTools::None)
+        .collect();
+    assert_eq!(
+        no_server_tools,
+        BTreeSet::from(["deepseek", "fireworks_ai", "together_ai"])
+    );
+    let declared = |id: &str| builtin(id).declared();
+    assert!(declared("fireworks_ai").contains(Protocol::TextCompletion));
+    assert!(declared("together_ai").contains(Protocol::TextCompletion));
+    assert!(declared("xai").contains(Protocol::Responses));
+    assert!(declared("deepseek").contains(Protocol::Messages));
+}
+
+fn price_version() -> PriceVersion {
+    PriceVersion {
+        catalog: CatalogVersionId::new(Ulid::new()),
+        overrides: OverridesRevision(1),
+    }
+}
+
+fn frozen(body: FrozenBody) -> FrozenRequest {
+    FrozenRequest {
+        body,
+        raw: Bytes::new(),
+        input_tokens: None,
+        n: 1,
+        has_images: false,
+        image_count: 0,
+        tool_schema_bytes: 0,
+        streaming: false,
+    }
+}
+
+#[test]
+fn deepseek_messages_cap_is_unboundable_while_chat_is_bounded() {
+    let adapter = adapter("deepseek");
+    let row = row(
+        "deepseek",
+        "https://api.deepseek.com",
+        "deepseek/deepseek-chat",
+        DeploymentParams::default(),
+    );
+    let base = base_of(&row);
+    let view = DeploymentView {
+        row: &row,
+        captured_model: None,
+        base_url: &base,
+        provider_params: &row.params.provider,
+    };
+    let chat: chat::Request =
+        serde_json::from_str(r#"{"model":"m","messages":[],"max_tokens":40}"#).unwrap();
+    assert!(
+        adapter
+            .bound(&view, &frozen(FrozenBody::Chat(chat)), &price_version())
+            .is_ok()
+    );
+    let msg: messages::Request =
+        serde_json::from_str(r#"{"model":"m","max_tokens":40,"messages":[]}"#).unwrap();
+    let err = adapter
+        .bound(&view, &frozen(FrozenBody::Messages(msg)), &price_version())
+        .unwrap_err();
+    assert_eq!(
+        (err.unit, err.reason),
+        ("output_text", "output_cap_not_enforced")
+    );
+}
+
+#[tokio::test]
+async fn spec_matrix_parameterized() {
+    for id in IDS {
+        let spec = builtin(id);
+        let cap = spec
+            .output_cap_param(SpecProtocol::Chat)
+            .unwrap()
+            .to_owned();
+        let body = chat_req(json!({
+            "model": "client-name",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 50,
+            "temperature": 0.5,
+            "stream": true,
+        }));
+        let request = sent(id, "upstream-model", body).await;
+        let wire = &request.body;
+        let model = if id == "fireworks_ai" {
+            "accounts/fireworks/models/upstream-model"
+        } else {
+            "upstream-model"
+        };
+        assert_eq!(wire["model"], model, "{id}");
+        assert_eq!(wire[cap.as_str()], 50, "{id}: the cap goes out as {cap}");
+        let other = if cap == "max_tokens" {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        assert!(wire.get(other).is_none(), "{id}: only one cap field");
+        assert_eq!(wire["temperature"], 0.5, "{id}");
+        assert_eq!(wire["stream"], true, "{id}");
+        let injects = spec.spec().protocols.stream_usage(SpecProtocol::Chat)
+            == Some(StreamUsage::StreamOptions);
+        assert_eq!(
+            wire.pointer("/stream_options/include_usage") == Some(&json!(true)),
+            injects,
+            "{id}: include_usage only where the spec reads streamed usage"
+        );
+        let head = request.head.to_ascii_lowercase();
+        let path = spec.spec().endpoint.paths.path(SpecProtocol::Chat);
+        assert!(
+            head.starts_with(&format!("post /v1{path} http/1.1")),
+            "{id}: {head}"
+        );
+        assert!(
+            head.contains(&format!("authorization: bearer {KEY}")),
+            "{id}"
+        );
+        assert!(head.contains("content-type: application/json"), "{id}");
+    }
+}
+
+#[tokio::test]
+async fn unsupported_params_follow_the_deployment_policy() {
+    let body = || chat_req(json!({"model": "m", "messages": [], "logit_bias": {"1": 1}}));
+    let err = refused("mistral", "mistral-small-latest", body()).await;
+    assert_eq!(err.class, UpstreamErrorClass::BadRequest);
+    let drop = DeploymentParams {
+        unsupported_params: UnsupportedPolicy::Drop,
+        ..DeploymentParams::default()
+    };
+    let (_, requests) = capture_with(
+        &adapter("mistral"),
+        "mistral",
+        "mistral-small-latest",
+        drop,
+        body(),
+    )
+    .await;
+    assert!(requests[0].body.get("logit_bias").is_none());
+    let seeded = sent(
+        "mistral",
+        "mistral-small-latest",
+        chat_req(json!({"model": "m", "messages": [], "seed": 7})),
+    )
+    .await;
+    assert_eq!(seeded.body["random_seed"], 7, "spec rename");
+    assert!(seeded.body.get("seed").is_none());
+}
+
+#[tokio::test]
+async fn deployment_removing_the_cap_is_refused() {
+    let params = DeploymentParams {
+        params_remove: BTreeSet::from(["max_completion_tokens".to_owned()]),
+        ..DeploymentParams::default()
+    };
+    let body = chat_req(json!({"model": "m", "messages": [], "max_tokens": 5}));
+    let (result, requests) = capture_with(
+        &adapter("mistral"),
+        "mistral",
+        "mistral-small-latest",
+        params,
+        body,
+    )
+    .await;
+    assert!(requests.is_empty());
+    let err = result.unwrap_err();
+    assert_eq!((err.class, err.sent), (UpstreamErrorClass::Server, false));
+}
+
+#[tokio::test]
+async fn connection_refused_through_adapter() {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let row = row(
+        "groq",
+        &format!("http://127.0.0.1:{port}/v1"),
+        "llama-3.3-70b-versatile",
+        DeploymentParams::default(),
+    );
+    let body = chat_req(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}));
+    let err = send(&adapter("groq"), &row, body).await.unwrap_err();
+    assert_eq!(err.class, UpstreamErrorClass::Connection);
+    assert!(!err.sent);
+    assert_eq!(err.status, None);
+}
+
+#[tokio::test]
+async fn outbound_body_via_fault_proxy() {
+    let text = json!({
+        "model": "client-name",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+        "max_tokens": 64,
+        "top_p": 0.9,
+        "user": "u-1",
+    })
+    .to_string();
+    let request = sent(
+        "xai",
+        "grok-3",
+        chat_req(serde_json::from_str(&text).unwrap()),
+    )
+    .await;
+    let spec = builtin("xai");
+    let mut expected: chat::Request = serde_json::from_str(&text).unwrap();
+    expected.model = "grok-3".to_owned();
+    let d = DeploymentParams::default();
+    let matrix = spec.param_matrix(SpecProtocol::Chat, "grok-3", &d);
+    let report = apply(
+        &spec,
+        "grok-3",
+        &mut expected,
+        &d,
+        &matrix,
+        UnsupportedPolicy::Reject,
+    )
+    .unwrap();
+    let expected: Value =
+        serde_json::from_slice(&to_upstream_json(&expected, &report).unwrap()).unwrap();
+    assert_eq!(request.body, expected);
+    assert_eq!(request.body["max_completion_tokens"], 64);
+}
+
+#[tokio::test]
+async fn responses_are_never_stored_upstream() {
+    let request = sent(
+        "xai",
+        "grok-4",
+        responses_req(json!({"model": "m", "input": "hi", "store": true, "max_output_tokens": 9})),
+    )
+    .await;
+    assert_eq!(request.body["store"], false);
+    assert_eq!(request.body["max_output_tokens"], 9);
+    assert!(request.head.starts_with("POST /v1/responses "));
+}
+
+#[tokio::test]
+async fn other_protocols_reach_their_paths() {
+    let tc = sent(
+        "fireworks_ai",
+        "llama-v3p1-8b-instruct",
+        completions_req(json!({"model": "m", "prompt": "a", "max_tokens": 3})),
+    )
+    .await;
+    assert!(tc.head.starts_with("POST /v1/completions "));
+    let emb = sent(
+        "together_ai",
+        "BAAI/bge-large-en-v1.5",
+        embeddings_req(json!({"model": "m", "input": "a"})),
+    )
+    .await;
+    assert!(emb.head.starts_with("POST /v1/embeddings "));
+    assert_eq!(emb.body["model"], "BAAI/bge-large-en-v1.5");
+    let msg = sent(
+        "deepseek",
+        "deepseek-chat",
+        messages_req(
+            json!({"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+    )
+    .await;
+    assert!(msg.head.starts_with("POST /v1/anthropic/v1/messages "));
+    assert_eq!(msg.body["max_tokens"], 8);
+    let err = refused(
+        "groq",
+        "llama-3.3-70b-versatile",
+        embeddings_req(json!({"model": "m", "input": "a"})),
+    )
+    .await;
+    assert_eq!(
+        err.class,
+        UpstreamErrorClass::BadRequest,
+        "groq declares no embeddings"
+    );
+}
+
+#[tokio::test]
+async fn upstream_status_is_classified() {
+    let fixture = HttpFixture::start(None).await.unwrap();
+    let base = format!("http://127.0.0.1:{}/v1", fixture.port());
+    let row = row(
+        "mistral",
+        &base,
+        "mistral-small-latest",
+        DeploymentParams::default(),
+    );
+    let body = chat_req(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}));
+    let err = send(&adapter("mistral"), &row, body).await.unwrap_err();
+    assert_eq!(
+        (err.class, err.status, err.sent),
+        (UpstreamErrorClass::NotFound, Some(404), true)
+    );
+    let view_base = base_of(&row);
+    let view = DeploymentView {
+        row: &row,
+        captured_model: None,
+        base_url: &view_base,
+        provider_params: &row.params.provider,
+    };
+    let adapter = adapter("mistral");
+    let creds = adapter.credentials_for(&SecretValue::new(KEY)).unwrap();
+    let err = adapter.list_models(&view, &creds).await.unwrap_err();
+    assert_eq!(
+        (err.class, err.status),
+        (UpstreamErrorClass::NotFound, Some(404))
+    );
+}
+
+const LISTING_SPEC: &str = r#"
+schema_version = 1
+id = "acme_ai"
+family = "compat_config"
+trust = "unverified"
+
+[endpoint]
+base_url = "https://api.acme.test"
+base_url_override = "deployment"
+paths = { models = "/big" }
+
+[auth]
+kind = "none"
+
+[protocols.chat]
+
+[params.chat]
+output_cap = "max_tokens"
+supported = ["max_tokens"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = true
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+
+[model_listing]
+kind = "openai_models"
+"#;
+
+#[tokio::test]
+async fn a_body_that_is_not_the_protocol_shape_is_a_sent_server_error() {
+    let fixture = HttpFixture::start(None).await.unwrap();
+    let spec = validate(
+        ProviderSpec::from_toml(LISTING_SPEC).unwrap(),
+        &KnownIds::default(),
+        &[],
+        builtin_registry(),
+    )
+    .unwrap();
+    let adapter = CompatAdapter::new(deps(builtin_registry()), Arc::new(spec)).unwrap();
+    let ports = adapter.ports();
+    assert!(ports.chat.is_some() && ports.models.is_some() && ports.embeddings.is_none());
+    let row = row(
+        "acme_ai",
+        &format!("http://127.0.0.1:{}", fixture.port()),
+        "m",
+        DeploymentParams::default(),
+    );
+    let base = base_of(&row);
+    let view = DeploymentView {
+        row: &row,
+        captured_model: None,
+        base_url: &base,
+        provider_params: &row.params.provider,
+    };
+    let err = ports
+        .models
+        .unwrap()
+        .list_models(&view, &ResolvedCredentials::None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.class, err.status, err.sent),
+        (UpstreamErrorClass::Server, None, true)
+    );
+}
+
+#[tokio::test]
+async fn mistral_quirk_reasoning_prompt() {
+    let body = |messages: Value| {
+        chat_req(json!({"model": "m", "messages": messages, "reasoning_effort": "high"}))
+    };
+    let with_system = sent(
+        "mistral",
+        "magistral-medium-latest",
+        body(
+            json!([{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}]),
+        ),
+    )
+    .await;
+    let messages = with_system.body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(
+        messages[0]["content"],
+        format!("{MAGISTRAL_REASONING_PROMPT}\n\nBe brief.")
+    );
+    assert!(
+        with_system.body.get("reasoning_effort").is_none(),
+        "Magistral takes no effort"
+    );
+
+    let without = sent(
+        "mistral",
+        "magistral-small-latest",
+        body(json!([{"role": "user", "content": "hi"}])),
+    )
+    .await;
+    let messages = without.body["messages"].as_array().unwrap();
+    assert_eq!(
+        messages[0],
+        json!({"role": "system", "content": MAGISTRAL_REASONING_PROMPT})
+    );
+    assert_eq!(messages[1]["role"], "user");
+
+    let other = sent(
+        "mistral",
+        "mistral-medium-latest",
+        body(json!([{"role": "user", "content": "hi"}])),
+    )
+    .await;
+    assert_eq!(other.body["reasoning_effort"], "high");
+    assert_eq!(other.body["messages"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn mistral_quirk_tool_schema_cleanup() {
+    let schema = json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$id": "urn:weather",
+        "type": "object",
+        "properties": {"city": {"$id": "urn:city", "type": "string"}},
+        "required": ["city"],
+    });
+    let body = chat_req(json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "weather?"}],
+        "tools": [{"type": "function", "function": {"name": "weather", "parameters": schema}}],
+    }));
+    let request = sent("mistral", "mistral-small-latest", body).await;
+    assert_eq!(
+        request.body["tools"][0]["function"]["parameters"],
+        json!({
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        })
+    );
+}
+
+#[tokio::test]
+async fn mistral_quirk_empty_content() {
+    let call =
+        json!([{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]);
+    let body = chat_req(json!({
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": "again"},
+            {"role": "assistant", "content": null, "tool_calls": call},
+            {"role": "tool", "tool_call_id": "c1"},
+            {"role": "tool", "tool_call_id": "c1", "content": ""},
+        ],
+    }));
+    let request = sent("mistral", "mistral-small-latest", body).await;
+    let messages = request.body["messages"].as_array().unwrap();
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["user", "user", "assistant", "tool"]);
+    assert_eq!(
+        messages[3],
+        json!({"role": "tool", "tool_call_id": "c1", "content": ""})
+    );
+}
+
+#[tokio::test]
+async fn deepseek_quirk_reasoning_content_backfill() {
+    let history = json!([
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "content": "a1"},
+        {"role": "user", "content": "q2"},
+        {"role": "assistant", "content": "a2", "provider_specific_fields": {"reasoning_content": "kept", "other": 1}},
+        {"role": "user", "content": "q3"},
+    ]);
+    let request = sent(
+        "deepseek",
+        "deepseek-reasoner",
+        chat_req(json!({"model": "m", "messages": history.clone(), "reasoning_effort": "high"})),
+    )
+    .await;
+    assert_eq!(request.body["thinking"], json!({"type": "enabled"}));
+    assert_eq!(request.body["reasoning_effort"], "high");
+    let messages = request.body["messages"].as_array().unwrap();
+    assert_eq!(messages[1]["reasoning_content"], " ");
+    assert_eq!(messages[3]["reasoning_content"], "kept");
+    assert_eq!(messages[3]["provider_specific_fields"], json!({"other": 1}));
+
+    let off = sent(
+        "deepseek",
+        "deepseek-chat",
+        chat_req(json!({"model": "m", "messages": history, "reasoning_effort": "none"})),
+    )
+    .await;
+    assert_eq!(off.body["thinking"], json!({"type": "disabled"}));
+    assert!(off.body.get("reasoning_effort").is_none());
+    assert!(off.body["messages"][1].get("reasoning_content").is_none());
+}
+
+#[tokio::test]
+async fn deepseek_quirk_vision_trimming() {
+    let image = json!({"type": "image_url", "image_url": {"url": "https://example.test/cat.png"}});
+    let body = chat_req(json!({
+        "model": "m",
+        "messages": [
+            {"role": "system", "content": [{"type": "text", "text": "Be "}, {"type": "text", "text": "brief."}]},
+            {"role": "user", "content": [{"type": "text", "text": "what is this?"}, image]},
+        ],
+    }));
+    let request = sent("deepseek", "deepseek-chat", body).await;
+    let messages = request.body["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["content"], "Be brief.");
+    assert_eq!(
+        messages[1]["content"],
+        json!([{"type": "text", "text": "what is this?"}, image])
+    );
+
+    let dropped_image = chat_req(json!({
+        "model": "m",
+        "messages": [{"role": "assistant", "content": [{"type": "text", "text": "x"}, image]}],
+    }));
+    let err = refused("deepseek", "deepseek-chat", dropped_image).await;
+    assert_eq!(
+        err.class,
+        UpstreamErrorClass::BadRequest,
+        "an image is never silently dropped"
+    );
+    let unknown_part = chat_req(json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": [{"type": "x_custom", "data": 1}]}],
+    }));
+    assert_eq!(
+        refused("deepseek", "deepseek-chat", unknown_part)
+            .await
+            .class,
+        UpstreamErrorClass::BadRequest
+    );
+    let server_tool =
+        chat_req(json!({"model": "m", "messages": [], "tools": [{"type": "web_search"}]}));
+    assert_eq!(
+        refused("deepseek", "deepseek-chat", server_tool)
+            .await
+            .class,
+        UpstreamErrorClass::BadRequest
+    );
+}
+
+#[tokio::test]
+async fn xai_quirk_tools_and_names() {
+    let body = chat_req(json!({
+        "model": "m",
+        "messages": [{"role": "user", "name": "alice", "content": "hi"}],
+        "tools": [{"type": "function", "strict": true, "function": {"name": "f", "strict": true, "parameters": {"type": "object"}}}],
+    }));
+    let request = sent("xai", "grok-4", body).await;
+    assert_eq!(
+        request.body["tools"],
+        json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}])
+    );
+    assert_eq!(
+        request.body["messages"][0],
+        json!({"role": "user", "content": "hi"})
+    );
+}
+
+#[tokio::test]
+async fn groq_quirk_response_format_tool() {
+    let schema = json!({"type": "object", "properties": {"a": {"type": "integer"}}});
+    let format = json!({"type": "json_schema", "json_schema": {"name": "out", "schema": schema}});
+    let body = || {
+        chat_req(
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "response_format": format}),
+        )
+    };
+    let request = sent("groq", "llama-3.3-70b-versatile", body()).await;
+    assert!(request.body.get("response_format").is_none());
+    assert_eq!(
+        request.body["tools"],
+        json!([{"type": "function", "function": {"name": "json_tool_call", "parameters": schema}}])
+    );
+    assert_eq!(
+        request.body["tool_choice"],
+        json!({"type": "function", "function": {"name": "json_tool_call"}})
+    );
+    let native = sent("groq", "openai/gpt-oss-120b", body()).await;
+    assert_eq!(native.body["response_format"], format);
+    assert!(native.body.get("tools").is_none());
+
+    let with_tools = chat_req(json!({
+        "model": "m",
+        "messages": [],
+        "response_format": format,
+        "tools": [{"type": "function", "function": {"name": "f"}}],
+    }));
+    assert_eq!(
+        refused("groq", "llama-3.3-70b-versatile", with_tools)
+            .await
+            .class,
+        UpstreamErrorClass::BadRequest
+    );
+}
+
+#[tokio::test]
+async fn groq_quirk_fake_stream() {
+    let request = sent(
+        "groq",
+        "openai/gpt-oss-20b",
+        chat_req(json!({
+            "model": "m",
+            "messages": [],
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "response_format": {"type": "json_object"},
+        })),
+    )
+    .await;
+    assert_eq!(
+        request.body["stream"], false,
+        "structured output cannot stream"
+    );
+    assert!(request.body.get("stream_options").is_none());
+    let head = request.head.to_ascii_lowercase();
+    assert!(head.contains("accept: application/json"), "{head}");
+
+    let plain = sent(
+        "groq",
+        "openai/gpt-oss-20b",
+        chat_req(json!({"model": "m", "messages": [], "stream": true})),
+    )
+    .await;
+    assert_eq!(plain.body["stream"], true);
+    assert!(
+        plain
+            .head
+            .to_ascii_lowercase()
+            .contains("accept: text/event-stream")
+    );
+}
+
+#[tokio::test]
+async fn fireworks_quirk_model_id() {
+    let chat = |model: &'static str| async move {
+        sent(
+            "fireworks_ai",
+            model,
+            chat_req(json!({"model": "m", "messages": []})),
+        )
+        .await
+        .body["model"]
+            .clone()
+    };
+    assert_eq!(
+        chat("llama-v3p1-8b-instruct").await,
+        "accounts/fireworks/models/llama-v3p1-8b-instruct"
+    );
+    assert_eq!(
+        chat("models/llama-v3p1-8b-instruct").await,
+        "accounts/fireworks/models/llama-v3p1-8b-instruct"
+    );
+    assert_eq!(
+        chat("glm-4p6-fast").await,
+        "accounts/fireworks/routers/glm-4p6-fast"
+    );
+    assert_eq!(
+        chat("accounts/acme/models/custom").await,
+        "accounts/acme/models/custom"
+    );
+    assert_eq!(
+        chat("accounts/fireworks/models/qwen3#accounts/acme/deployments/d1").await,
+        "accounts/fireworks/models/qwen3#accounts/acme/deployments/d1"
+    );
+    assert_eq!(
+        chat("qwen3#acme/d1").await,
+        "qwen3#acme/d1",
+        "an id with `#` names a deployment"
+    );
+    let tc = sent(
+        "fireworks_ai",
+        "llama-v3p1-8b-instruct",
+        completions_req(json!({"model": "m", "prompt": "a"})),
+    )
+    .await;
+    assert_eq!(
+        tc.body["model"],
+        "accounts/fireworks/models/llama-v3p1-8b-instruct"
+    );
+    let emb = sent(
+        "fireworks_ai",
+        "nomic-ai/nomic-embed-text-v1.5",
+        embeddings_req(json!({"model": "m", "input": "a", "dimensions": 64})),
+    )
+    .await;
+    assert_eq!(
+        emb.body["model"], "nomic-ai/nomic-embed-text-v1.5",
+        "embedding ids are sent as they are"
+    );
+    assert_eq!(emb.body["dimensions"], 64);
+}
+
+#[tokio::test]
+async fn fireworks_quirk_tools() {
+    let body = chat_req(json!({
+        "model": "m",
+        "messages": [],
+        "tools": [{"type": "function", "function": {"name": "f", "strict": true}}],
+        "tool_choice": "required",
+    }));
+    let request = sent("fireworks_ai", "llama-v3p1-8b-instruct", body).await;
+    assert_eq!(
+        request.body["tools"],
+        json!([{"type": "function", "function": {"name": "f"}}])
+    );
+    assert_eq!(request.body["tool_choice"], "any");
+}
+
+#[tokio::test]
+async fn together_quirk_reasoning_switch() {
+    let effort = |model: &'static str, effort: &'static str| async move {
+        sent(
+            "together_ai",
+            model,
+            chat_req(json!({"model": "m", "messages": [], "reasoning_effort": effort})),
+        )
+        .await
+        .body
+    };
+    let hybrid_off = effort("zai-org/GLM-5.2", "none").await;
+    assert_eq!(hybrid_off["reasoning"], json!({"enabled": false}));
+    assert!(hybrid_off.get("reasoning_effort").is_none());
+    assert_eq!(
+        effort("openai/gpt-oss-120b", "none").await["reasoning_effort"],
+        "low"
+    );
+    assert_eq!(
+        effort("openai/gpt-oss-120b", "xhigh").await["reasoning_effort"],
+        "high"
+    );
+    assert_eq!(
+        effort("deepseek-ai/DeepSeek-V4-Pro", "medium").await["reasoning_effort"],
+        "high"
+    );
+    assert_eq!(
+        effort("deepseek-ai/DeepSeek-V4-Pro", "high").await["reasoning_effort"],
+        "max"
+    );
+    assert_eq!(
+        effort("moonshotai/Kimi-K3", "minimal").await["reasoning_effort"],
+        "low"
+    );
+    let default = effort("moonshotai/Kimi-K3", "default").await;
+    assert!(default.get("reasoning_effort").is_none() && default.get("reasoning").is_none());
+}
+
+#[tokio::test]
+async fn together_quirk_overflow_behavior_is_pinned() {
+    let request = sent(
+        "together_ai",
+        "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        chat_req(json!({"model": "m", "messages": [], "max_tokens": 10})),
+    )
+    .await;
+    assert_eq!(request.body["context_length_exceeded_behavior"], "error");
+    let drop = DeploymentParams {
+        unsupported_params: UnsupportedPolicy::Drop,
+        ..DeploymentParams::default()
+    };
+    let truncate = completions_req(
+        json!({"model": "m", "prompt": "a", "max_tokens": 10, "context_length_exceeded_behavior": "truncate"}),
+    );
+    let (_, requests) = capture_with(
+        &adapter("together_ai"),
+        "together_ai",
+        "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        drop,
+        truncate,
+    )
+    .await;
+    assert_eq!(
+        requests[0].body["context_length_exceeded_behavior"], "error",
+        "truncate would replace max_tokens"
+    );
+    assert_eq!(requests[0].body["max_tokens"], 10);
+}
+
+#[tokio::test]
+async fn together_quirk_structured_output() {
+    let format = json!({"type": "json_schema", "json_schema": {"name": "voice_note", "schema": {"type": "object"}, "strict": true}});
+    let request = sent(
+        "together_ai",
+        "deepseek-ai/DeepSeek-V4-Pro",
+        chat_req(json!({"model": "m", "messages": [], "response_format": format})),
+    )
+    .await;
+    assert_eq!(
+        request.body["response_format"], format,
+        "the upstream takes the OpenAI shape"
+    );
+}
+
+/// A hook that breaks the §7.4.4 rules, to prove the adapter checks them after any hook.
+struct Rogue;
+
+impl CompatQuirks for Rogue {
+    fn id(&self) -> &'static str {
+        "rogue"
+    }
+
+    fn protocols(&self) -> ProtocolSet {
+        ProtocolSet::EMPTY.with(Protocol::Chat)
+    }
+
+    fn rewrite_request(
+        &self,
+        cx: &QuirkCx<'_>,
+        req: &mut UpstreamRequest,
+    ) -> Result<QuirkReport, QuirkError> {
+        let FrozenBody::Chat(body) = &mut req.body else {
+            return Ok(QuirkReport::NONE);
+        };
+        match cx.model {
+            "widen" => body.logit_bias = Some(BTreeMap::new()),
+            "raise" => body.max_tokens = body.max_tokens.map(|cap| cap * 2),
+            "native" => {
+                body.extra.insert("upstream_only".to_owned(), json!(true));
+            }
+            _ => {}
+        }
+        Ok(QuirkReport::NONE)
+    }
+}
+
+static ROGUE: Rogue = Rogue;
+
+static ROGUE_QUIRKS: QuirkRegistry = phf::phf_map! { "rogue" => &ROGUE };
+
+#[tokio::test]
+async fn quirk_cannot_widen_params_or_touch_the_cap() {
+    let text = LISTING_SPEC.replace(
+        "family = \"compat_config\"",
+        "family = \"compat_quirks\"\nquirks = \"rogue\"",
+    );
+    let spec = validate(
+        ProviderSpec::from_toml(&text).unwrap(),
+        &KnownIds::default(),
+        &[],
+        &ROGUE_QUIRKS,
+    )
+    .unwrap();
+    let adapter = CompatAdapter::new(deps(&ROGUE_QUIRKS), Arc::new(spec)).unwrap();
+    for model in ["widen", "raise"] {
+        let body = chat_req(json!({"model": "m", "messages": [], "max_tokens": 10}));
+        let (result, requests) = capture_with(
+            &adapter,
+            "acme_ai",
+            model,
+            DeploymentParams::default(),
+            body,
+        )
+        .await;
+        assert!(requests.is_empty(), "{model}");
+        let err = result.unwrap_err();
+        assert_eq!(
+            (err.class, err.sent),
+            (UpstreamErrorClass::Server, false),
+            "{model}"
+        );
+    }
+    let body = chat_req(json!({"model": "m", "messages": [], "max_tokens": 10}));
+    let (_, requests) = capture_with(
+        &adapter,
+        "acme_ai",
+        "native",
+        DeploymentParams::default(),
+        body,
+    )
+    .await;
+    assert_eq!(
+        requests[0].body["upstream_only"], true,
+        "an upstream-only field is not a parameter"
+    );
+
+    assert!(
+        CompatAdapter::new(
+            deps(builtin_registry()),
+            Arc::new(
+                validate(
+                    ProviderSpec::from_toml(&text).unwrap(),
+                    &KnownIds::default(),
+                    &[],
+                    &ROGUE_QUIRKS
+                )
+                .unwrap()
+            )
+        )
+        .is_err()
+    );
+}

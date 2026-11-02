@@ -1,0 +1,82 @@
+# DeepSeek (design §7.3.8 row 10, cost-bound matrix rows "deepseek · chat" and "deepseek · msg",
+# evidence D1 = https://api-docs.deepseek.com/api/create-chat-completion,
+# D2 = https://api-docs.deepseek.com/quick_start/error_codes, checked 2026-11-02).
+schema_version = 1
+id = "deepseek"
+display_name = "DeepSeek"
+family = "compat_quirks"
+quirks = "deepseek"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.deepseek.com"
+base_url_override = "deployment"
+
+# The Anthropic-shaped endpoint lives under `/anthropic` (D14 `messages`).
+[endpoint.paths]
+chat = "/chat/completions"
+messages = "/anthropic/v1/messages"
+models = "/models"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+# D1: the last chunk carries the whole request's usage when `include_usage` is set.
+[protocols.chat]
+stream = true
+stream_usage = "stream_options"
+
+# Streamed usage of the Anthropic-shaped endpoint is not verified: estimated.
+[protocols.messages]
+stream = true
+stream_usage = "none"
+
+# D1 has no `n`.
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "stop", "stream", "stream_options", "tools", "tool_choice",
+  "response_format", "presence_penalty", "frequency_penalty", "logprobs", "top_logprobs",
+  "reasoning_effort",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.messages]
+supported = [
+  "stop_sequences", "stream", "temperature", "top_p", "thinking", "tools", "tool_choice", "metadata",
+]
+
+[usage]
+source = "upstream"
+mapping = "deepseek"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# D2: 400, 401, 402, 422 and 429 reject the request before it runs.
+[settlement]
+proven_zero = [400, 401, 402, 422, 429]
+
+# Matrix: chat max_tokens enforced [D1], thinking not declared to count toward it [D1][D3]; the
+# `/anthropic` endpoint's cap has no source text, so it is not enforced; no server tools.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = true
+output_cap_unenforced = ["messages"]
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "none"
+file_input = "unbounded"
+
+# DeepSeek forwards `image_url` parts to its vision models (https://api-docs.deepseek.com/guides/vision).
+[capabilities]
+vision = true
+tools = true
+reasoning = true
+
+[model_listing]
+kind = "openai_models"

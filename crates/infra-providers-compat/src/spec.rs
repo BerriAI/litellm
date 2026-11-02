@@ -135,6 +135,18 @@ pub struct EndpointPaths {
 }
 
 impl EndpointPaths {
+    /// The path of `protocol`, else its OpenAI default.
+    pub fn path(&self, protocol: SpecProtocol) -> &str {
+        let (declared, default) = match protocol {
+            SpecProtocol::Chat => (&self.chat, "/chat/completions"),
+            SpecProtocol::Responses => (&self.responses, "/responses"),
+            SpecProtocol::Messages => (&self.messages, "/messages"),
+            SpecProtocol::Embeddings => (&self.embeddings, "/embeddings"),
+            SpecProtocol::TextCompletion => (&self.text_completion, "/completions"),
+        };
+        declared.as_deref().unwrap_or(default)
+    }
+
     pub fn declared(&self) -> impl Iterator<Item = (&'static str, &str)> {
         [
             ("chat", &self.chat),
@@ -217,7 +229,7 @@ impl SpecProtocol {
         }
     }
 
-    fn of(protocol: Protocol) -> Option<SpecProtocol> {
+    pub(crate) fn of(protocol: Protocol) -> Option<SpecProtocol> {
         SpecProtocol::ALL
             .into_iter()
             .find(|p| p.protocol() == protocol)
@@ -614,6 +626,10 @@ pub struct CostBoundSpec {
     pub server_tools: ServerTools,
     #[serde(default)]
     pub file_input: FileInput,
+    /// Declared protocols whose upstream does not enforce the cap although the others do; their
+    /// requests are unboundable like `output_cap_enforced = false` (matrix: deepseek messages).
+    #[serde(default)]
+    pub output_cap_unenforced: BTreeSet<SpecProtocol>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

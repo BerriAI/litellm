@@ -2538,18 +2538,23 @@ dependencies = [
 name = "litellm-infra-providers-compat"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "futures-util",
  "globset",
  "http",
  "litellm-domain",
+ "litellm-infra-http",
  "litellm-infra-providers-core",
  "litellm-ports",
  "litellm-protocol",
+ "litellm-util",
  "phf",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
  "toml",
+ "tracing",
  "url",
 ]
 
@@ -2704,6 +2709,7 @@ dependencies = [
  "litellm-infra-catalog",
  "litellm-infra-http",
  "litellm-infra-postgres",
+ "litellm-infra-providers-compat",
  "litellm-infra-redis",
  "litellm-infra-secrets",
  "litellm-infra-telemetry",
