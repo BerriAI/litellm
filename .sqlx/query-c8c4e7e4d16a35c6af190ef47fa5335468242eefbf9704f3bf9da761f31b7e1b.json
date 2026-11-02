@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO event_outbox (event_id, kind, metadata, dedup_key)\n           VALUES ($1, 'license', $2,\n                   $3::text || ':' || to_char(transaction_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD'))\n           ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING\n           RETURNING event_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "event_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c8c4e7e4d16a35c6af190ef47fa5335468242eefbf9704f3bf9da761f31b7e1b"
+}

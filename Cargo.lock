@@ -2624,6 +2624,7 @@ dependencies = [
  "tracing",
  "ulid",
  "url",
+ "uuid",
  "zeroize",
 ]
 

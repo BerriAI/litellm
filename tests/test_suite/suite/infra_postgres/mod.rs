@@ -6,6 +6,7 @@ mod credentials;
 mod ids;
 mod instances;
 mod jobs;
+mod license;
 mod models;
 mod partitions;
 mod pools;

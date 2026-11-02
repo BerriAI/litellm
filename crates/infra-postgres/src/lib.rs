@@ -15,6 +15,7 @@ pub mod instances;
 pub mod jobs;
 pub mod kek;
 pub mod keys;
+pub mod license;
 pub mod listener;
 pub mod models;
 pub mod partitions;
