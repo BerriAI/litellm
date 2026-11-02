@@ -7,7 +7,7 @@ use litellm_test_suite::live;
 use litellm_test_suite::redis::TestRedis;
 use litellm_util::secret::SecretValue;
 
-use super::{entry, key, store_contract, team};
+use super::{assert_aged, entry, key, remaining_ttl_contract, store_contract, team};
 use crate::infra_redis::limiter::connect;
 
 async fn cache(t: &TestRedis) -> RedisCache {
@@ -21,13 +21,19 @@ async fn contract() {
 }
 
 #[tokio::test]
+async fn get_reports_the_remaining_ttl() {
+    let t = TestRedis::new("infra_cache_remaining").unwrap();
+    remaining_ttl_contract(&cache(&t).await).await;
+}
+
+#[tokio::test]
 async fn payload_roundtrip_and_ttl() {
     let t = TestRedis::new("infra_cache_ttl").unwrap();
     let cache = cache(&t).await;
     let k = key(team(), 3);
     let stored = entry(&[0, 159, 146, 150, 255, 0], 1);
     cache.put(&k, stored.clone()).await.unwrap();
-    assert_eq!(cache.get(&k).await, Ok(Some(stored)));
+    assert_aged(cache.get(&k).await.unwrap(), &stored);
 
     let raw_key = KeySpace::new(t.prefix()).cache(&k.team.to_string(), &k.digest_hex());
     let mut conn = t.connection().await.unwrap();
@@ -36,26 +42,10 @@ async fn payload_roundtrip_and_ttl() {
         .query_async(&mut conn)
         .await
         .unwrap();
-    assert!((1..=1000).contains(&pttl), "PX lifetime was {pttl}");
+    assert!((901..=1000).contains(&pttl), "PX lifetime was {pttl}");
 
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(cache.get(&k).await, Ok(None));
-}
-
-#[tokio::test]
-async fn zero_ttl_writes_nothing() {
-    let t = TestRedis::new("infra_cache_zero_ttl").unwrap();
-    let cache = cache(&t).await;
-    let k = key(team(), 4);
-    cache.put(&k, entry(b"x", 0)).await.unwrap();
-    let raw_key = KeySpace::new(t.prefix()).cache(&k.team.to_string(), &k.digest_hex());
-    let mut conn = t.connection().await.unwrap();
-    let exists: i64 = redis::cmd("EXISTS")
-        .arg(&raw_key)
-        .query_async(&mut conn)
-        .await
-        .unwrap();
-    assert_eq!(exists, 0);
 }
 
 #[tokio::test]

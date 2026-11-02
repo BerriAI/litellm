@@ -4,6 +4,7 @@
 //! lifetime.
 
 use std::mem::size_of;
+use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use litellm_ports::cache::{CacheEntry, CacheError, CacheKey, CacheStore};
@@ -11,38 +12,60 @@ use moka::Expiry;
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 
+#[derive(Clone)]
+struct Stored {
+    entry: CacheEntry,
+    stored_at: Instant,
+}
+
+impl Stored {
+    fn lifetime(&self) -> Duration {
+        Duration::from_secs(u64::from(self.entry.ttl_s.get()))
+    }
+
+    /// The entry with the whole seconds of lifetime left, rounded up; `None` once none is left.
+    fn remaining(self) -> Option<CacheEntry> {
+        let left = self.lifetime().checked_sub(self.stored_at.elapsed())?;
+        let ttl_s = NonZeroU32::new(u32::try_from(left.as_millis().div_ceil(1000)).ok()?)?;
+        Some(CacheEntry {
+            ttl_s,
+            ..self.entry
+        })
+    }
+}
+
 struct EntryTtl;
 
-impl Expiry<CacheKey, CacheEntry> for EntryTtl {
+impl Expiry<CacheKey, Stored> for EntryTtl {
     fn expire_after_create(
         &self,
         _key: &CacheKey,
-        value: &CacheEntry,
+        value: &Stored,
         _created_at: Instant,
     ) -> Option<Duration> {
-        Some(Duration::from_secs(u64::from(value.ttl_s)))
+        Some(value.lifetime())
     }
 
     fn expire_after_update(
         &self,
         _key: &CacheKey,
-        value: &CacheEntry,
+        value: &Stored,
         _updated_at: Instant,
         _duration_until_expiry: Option<Duration>,
     ) -> Option<Duration> {
-        Some(Duration::from_secs(u64::from(value.ttl_s)))
+        Some(value.lifetime())
     }
 }
 
 /// Bytes an entry occupies: its payload plus the key and entry structs.
-fn weight(entry: &CacheEntry) -> u32 {
-    let bytes = entry.payload.len() + size_of::<CacheKey>() + size_of::<CacheEntry>();
+fn weight(stored: &Stored) -> u32 {
+    let bytes = stored.entry.payload.len() + size_of::<CacheKey>() + size_of::<Stored>();
     u32::try_from(bytes).unwrap_or(u32::MAX)
 }
 
 /// [`CacheStore`] in process memory, bounded by the bytes its entries occupy.
 pub struct MemoryCache {
-    entries: Cache<CacheKey, CacheEntry>,
+    entries: Cache<CacheKey, Stored>,
 }
 
 impl MemoryCache {
@@ -50,29 +73,27 @@ impl MemoryCache {
         MemoryCache {
             entries: Cache::builder()
                 .max_capacity(capacity_bytes)
-                .weigher(|_, entry: &CacheEntry| weight(entry))
+                .weigher(|_, stored: &Stored| weight(stored))
                 .eviction_policy(EvictionPolicy::lru())
                 .expire_after(EntryTtl)
                 .build(),
         }
     }
-
-    /// Bytes currently held, after applying pending evictions.
-    pub fn weighted_bytes(&self) -> u64 {
-        self.entries.run_pending_tasks();
-        self.entries.weighted_size()
-    }
 }
 
 impl CacheStore for MemoryCache {
     async fn get(&self, k: &CacheKey) -> Result<Option<CacheEntry>, CacheError> {
-        Ok(self.entries.get(k))
+        Ok(self.entries.get(k).and_then(Stored::remaining))
     }
 
     async fn put(&self, k: &CacheKey, e: CacheEntry) -> Result<(), CacheError> {
-        if e.ttl_s > 0 {
-            self.entries.insert(*k, e);
-        }
+        self.entries.insert(
+            *k,
+            Stored {
+                entry: e,
+                stored_at: Instant::now(),
+            },
+        );
         Ok(())
     }
 

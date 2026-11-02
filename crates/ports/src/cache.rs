@@ -4,6 +4,7 @@
 //! never sees plaintext it must protect.
 
 use std::future::Future;
+use std::num::NonZeroU32;
 
 use bytes::Bytes;
 use litellm_domain::ids::TeamId;
@@ -18,10 +19,7 @@ pub struct CacheKey {
 impl CacheKey {
     /// Lowercase hex of [`CacheKey::digest`].
     pub fn digest_hex(&self) -> String {
-        self.digest
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        hex::encode(self.digest)
     }
 }
 
@@ -31,8 +29,8 @@ pub struct CacheEntry {
     /// Opaque bytes: plaintext in L1, ciphertext in L2.
     pub payload: Bytes,
     pub stored_at_ms: u64,
-    /// Lifetime from the moment of `put`; an entry with `ttl_s == 0` is never stored.
-    pub ttl_s: u32,
+    /// Lifetime from the moment of `put`; on `get`, the whole seconds still left (rounded up).
+    pub ttl_s: NonZeroU32,
 }
 
 /// Why a store operation failed.
@@ -50,7 +48,7 @@ pub enum CacheError {
 }
 
 pub trait CacheStore: Send + Sync {
-    /// The live entry at `k`; an expired or absent entry is `None`.
+    /// The live entry at `k` with its remaining `ttl_s`; an expired or absent entry is `None`.
     fn get(
         &self,
         k: &CacheKey,
