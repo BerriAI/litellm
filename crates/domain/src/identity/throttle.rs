@@ -12,6 +12,7 @@ pub const SLOW_ALERT_AT: u32 = 20;
 
 const SLOW_DELAY_BASE_MS: u64 = 250;
 const SLOW_DELAY_CAP_MS: u64 = 5_000;
+const MAX_PERIOD_S: u32 = 86_400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -31,11 +32,11 @@ impl Default for ThrottleParams {
     }
 }
 
-/// Adjustable but never off.
+/// Adjustable but never off: at most 100 failures per window, periods of at most a day.
 pub fn validate_throttle(p: &ThrottleParams) -> Result<(), PolicyError> {
-    within(p.max_failures >= 1, "max_failures")?;
-    within(p.window_s >= 10, "window_s")?;
-    within(p.ban_s >= 1, "ban_s")
+    within((1..=100).contains(&p.max_failures), "max_failures")?;
+    within((10..=MAX_PERIOD_S).contains(&p.window_s), "window_s")?;
+    within((1..=MAX_PERIOD_S).contains(&p.ban_s), "ban_s")
 }
 
 /// The counting source: an IPv4 address (IPv4-mapped IPv6 included) as is, an IPv6 address as its
