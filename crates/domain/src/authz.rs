@@ -171,7 +171,20 @@ pub enum OwnerReach {
 
 /// Where a user holds roles relative to `org`. `held` is every grant row of the user (for a
 /// ServiceAccount key, its bound grants) with the organization of its membership row, `None` for
-/// a platform grant. Targets that set `owner_reach` take it from here only.
+/// a platform grant, loaded from the DB, never from the request.
+///
+/// Target construction for identity resources (Tasks 16, 18, 22, 27, 29):
+/// - provider sub-resources: `provider_scope` and `org` from the provider row's `owner_org`;
+///   `scim-group-links` authorize as `RoleMappings`
+/// - `JwtKeyMappings`: `org` = the mapped key's org, `owner_user` = its owner user (None for a
+///   ServiceAccount key), `owner_reach` = `owner_reach(owner or ServiceAccount grants, org)`
+/// - `UserIdentities`: `owner_user` = linked user, `provider_scope` = linking provider,
+///   `org` = that provider's org, `owner_reach` = `owner_reach(user grants, org)`
+/// - `Sessions`: `owner_user` = session user, `org` = the acting org admin's org,
+///   `owner_reach` = `owner_reach(user grants, org)`
+/// - email-domain revoke uses `ApproveEmailDomain`; merges only go through `authorize_merge`
+///
+/// A Target without `owner_reach` is denied for org admins on these resources.
 pub fn owner_reach(held: &[(RoleGrant, Option<OrgId>)], org: OrgId) -> OwnerReach {
     let org_of = |(grant, row_org): &(RoleGrant, Option<OrgId>)| match grant.scope {
         RoleScope::Org(o) => Some(o),
@@ -224,6 +237,8 @@ pub fn authorize(subject: &Subject, action: &Action, target: &Target) -> Decisio
 
 /// Merging two users (§8.21.12, ruling E-T4-1 ②): platform_admin, or an org admin of the
 /// organization both `from` and `into` are in when both users hold roles only there.
+/// Each party is a Target with `org` = the org the merge happens in, `owner_user` = that user and
+/// `owner_reach` = `owner_reach(user grants, org)`; `from` and `into` must be different users.
 pub fn authorize_merge(subject: &Subject, from: &Target, into: &Target) -> Decision {
     if let Some(decision) = caller_gate(&subject.caller, &Action::MergeUsers, from) {
         return decision;
@@ -447,16 +462,21 @@ fn org_manages(resource: AdminResource) -> bool {
     }
 }
 
-/// Role ceiling for writes on another user's sessions, identity links or mapped key (ruling E-T4-1 ①):
-/// the owner must hold roles in the target organization and no platform role.
+/// Role ceiling on another user's sessions, identity links or mapped key (rulings E-T4-1 ①, E-T4-2):
+/// reads need an owner with roles in the target org and no platform role; writes need an owner
+/// with roles only in the target org, since these records are user-level and span orgs.
+/// Reading jwt-key mappings is bounded only when the mapped key has an owner user.
 fn within_owner_ceiling(action: &Action, target: &Target) -> bool {
+    let owner_within = matches!(
+        target.owner_reach,
+        Some(OwnerReach::OrgOnly | OwnerReach::AlsoOtherOrgs)
+    );
     match action {
+        Action::Read(AdminResource::Sessions | AdminResource::UserIdentities) => owner_within,
         Action::Write(
             AdminResource::Sessions | AdminResource::UserIdentities | AdminResource::JwtKeyMappings,
-        ) => matches!(
-            target.owner_reach,
-            Some(OwnerReach::OrgOnly | OwnerReach::AlsoOtherOrgs)
-        ),
+        ) => target.owner_reach == Some(OwnerReach::OrgOnly),
+        Action::Read(AdminResource::JwtKeyMappings) => target.owner_user.is_none() || owner_within,
         Action::Inference
         | Action::Mcp
         | Action::Read(_)

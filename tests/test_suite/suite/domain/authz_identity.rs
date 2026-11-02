@@ -603,10 +603,13 @@ fn reach(r: Option<OwnerReach>) -> Target {
     }
 }
 
-const BEYOND_ORG: [Option<OwnerReach>; 3] =
-    [Some(OwnerReach::Platform), Some(OwnerReach::NotInOrg), None];
-const WITHIN_ORG: [Option<OwnerReach>; 2] =
-    [Some(OwnerReach::OrgOnly), Some(OwnerReach::AlsoOtherOrgs)];
+const ORG_ADMIN_WRITE: [(Option<OwnerReach>, Decision); 5] = [
+    (Some(OwnerReach::OrgOnly), ALLOW),
+    (Some(OwnerReach::AlsoOtherOrgs), NOT_PERMITTED),
+    (Some(OwnerReach::Platform), NOT_PERMITTED),
+    (Some(OwnerReach::NotInOrg), NOT_PERMITTED),
+    (None, NOT_PERMITTED),
+];
 
 #[test]
 fn org_admin_cannot_act_on_users_beyond_its_org() {
@@ -618,23 +621,12 @@ fn org_admin_cannot_act_on_users_beyond_its_org() {
         Action::Write(R::JwtKeyMappings),
     ];
     for action in writes {
-        for r in BEYOND_ORG {
-            assert_eq!(
-                authorize(&oa, &action, &reach(r)),
-                NOT_PERMITTED,
-                "{action:?} {r:?}"
-            );
+        for (r, want) in ORG_ADMIN_WRITE {
+            assert_eq!(authorize(&oa, &action, &reach(r)), want, "{action:?} {r:?}");
             assert_eq!(
                 authorize(&pa, &action, &reach(r)),
                 ALLOW,
                 "platform admin {action:?} {r:?}"
-            );
-        }
-        for r in WITHIN_ORG {
-            assert_eq!(
-                authorize(&oa, &action, &reach(r)),
-                ALLOW,
-                "{action:?} {r:?}"
             );
         }
     }
@@ -821,4 +813,59 @@ fn email_domain_revoke_is_platform_admin_only() {
         ),
         ALLOW
     );
+}
+
+#[test]
+fn org_admin_reads_of_other_users_respect_the_ceiling() {
+    let expected = [
+        (Some(OwnerReach::OrgOnly), ALLOW),
+        (Some(OwnerReach::AlsoOtherOrgs), ALLOW),
+        (Some(OwnerReach::Platform), NOT_PERMITTED),
+        (Some(OwnerReach::NotInOrg), NOT_PERMITTED),
+        (None, NOT_PERMITTED),
+    ];
+    let oa = as_role(Who::OrgAdmin);
+    let reads = [
+        Action::Read(R::Sessions),
+        Action::Read(R::UserIdentities),
+        Action::Read(R::JwtKeyMappings),
+    ];
+    for action in reads {
+        for (r, want) in expected {
+            assert_eq!(authorize(&oa, &action, &reach(r)), want, "{action:?} {r:?}");
+            for who in [Who::PlatformAdmin, Who::PlatformViewer] {
+                let got = authorize(&as_role(who), &action, &reach(r));
+                let platform_want =
+                    if who == Who::PlatformViewer && action == Action::Read(R::Sessions) {
+                        NOT_PERMITTED
+                    } else {
+                        ALLOW
+                    };
+                assert_eq!(got, platform_want, "{who:?} {action:?} {r:?}");
+            }
+        }
+    }
+    let service_account_key_mapping = Target {
+        owner_user: None,
+        ..reach(None)
+    };
+    assert_eq!(
+        authorize(
+            &oa,
+            &Action::Read(R::JwtKeyMappings),
+            &service_account_key_mapping
+        ),
+        ALLOW
+    );
+    let own = Target {
+        owner_user: Some(user(ME)),
+        ..reach(None)
+    };
+    for subject in [session(vec![]), oa] {
+        assert_eq!(authorize(&subject, &Action::Read(R::Sessions), &own), ALLOW);
+        assert_eq!(
+            authorize(&subject, &Action::Read(R::UserIdentities), &own),
+            ALLOW
+        );
+    }
 }
