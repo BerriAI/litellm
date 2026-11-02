@@ -2214,6 +2214,7 @@ name = "litellm-domain"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "ipnet",
  "jiff",
  "litellm-util",
  "rust_decimal",
