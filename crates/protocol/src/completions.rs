@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 
 use crate::{
-    Extra,
+    Extra, Nullable,
     chat::{Stop, StreamOptions, Usage},
 };
 
@@ -93,8 +93,8 @@ pub struct Response {
     pub choices: Vec<Choice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub system_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub system_fingerprint: Nullable<String>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -106,10 +106,10 @@ pub type Chunk = Response;
 pub struct Choice {
     pub text: String,
     pub index: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub finish_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub logprobs: Nullable<Value>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub finish_reason: Nullable<String>,
     #[serde(flatten)]
     pub extra: Extra,
 }

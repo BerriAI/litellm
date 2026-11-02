@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value, value::RawValue};
 
-use crate::Extra;
+use crate::{CitationsConfig, ContentSource, Extra, Nullable};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -197,8 +197,8 @@ pub struct JsonSchema {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {
     pub role: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<Box<RawValue>>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub content: Nullable<Box<RawValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -217,7 +217,7 @@ impl Message {
     pub fn new(role: impl Into<String>, content: &Content) -> Result<Self, serde_json::Error> {
         Ok(Self {
             role: role.into(),
-            content: Some(RawValue::from_string(serde_json::to_string(content)?)?),
+            content: Nullable::Value(RawValue::from_string(serde_json::to_string(content)?)?),
             name: None,
             tool_calls: None,
             tool_call_id: None,
@@ -229,7 +229,7 @@ impl Message {
 
     pub fn parsed_content(&self) -> Result<Option<Content>, serde_json::Error> {
         self.content
-            .as_deref()
+            .value()
             .map(|raw| serde_json::from_str(raw.get()))
             .transpose()
     }
@@ -269,6 +269,17 @@ pub enum ContentPart {
     },
     File {
         file: FileRef,
+        #[serde(flatten)]
+        extra: Extra,
+    },
+    Document {
+        source: Box<ContentSource>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        context: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        citations: Option<CitationsConfig>,
         #[serde(flatten)]
         extra: Extra,
     },
@@ -369,10 +380,10 @@ pub struct Response {
     pub choices: Vec<Choice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub system_fingerprint: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub system_fingerprint: Nullable<String>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub service_tier: Nullable<String>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -381,10 +392,10 @@ pub struct Response {
 pub struct Choice {
     pub index: u32,
     pub message: AssistantMessage,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub finish_reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<Value>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub finish_reason: Nullable<String>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub logprobs: Nullable<Value>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -392,10 +403,10 @@ pub struct Choice {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AssistantMessage {
     pub role: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub refusal: Option<String>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub content: Nullable<String>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub refusal: Nullable<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -419,12 +430,12 @@ pub struct Chunk {
     pub model: Option<String>,
     #[serde(default)]
     pub choices: Vec<ChunkChoice>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage: Option<Usage>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub system_fingerprint: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub usage: Nullable<Usage>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub system_fingerprint: Nullable<String>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub service_tier: Nullable<String>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -434,22 +445,22 @@ pub struct ChunkChoice {
     pub index: u32,
     #[serde(default)]
     pub delta: Delta,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub finish_reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<Value>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub finish_reason: Nullable<String>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub logprobs: Nullable<Value>,
     #[serde(flatten)]
     pub extra: Extra,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Delta {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub refusal: Option<String>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub role: Nullable<String>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub content: Nullable<String>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub refusal: Nullable<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCallDelta>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -483,15 +494,15 @@ pub struct FunctionCallDelta {
     pub extra: Extra,
 }
 
-/// Compatible hosts report token counts with differing completeness, so the counts default to 0.
+/// Compatible hosts report counts with differing completeness; an absent count stays `None` and is never invented.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Usage {
-    #[serde(default)]
-    pub prompt_tokens: u64,
-    #[serde(default)]
-    pub completion_tokens: u64,
-    #[serde(default)]
-    pub total_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
     #[serde(skip_serializing_if = "Option::is_none")]
