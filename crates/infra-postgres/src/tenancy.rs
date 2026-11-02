@@ -1654,6 +1654,7 @@ async fn load_target(
             project: k.project_id.map(project_id),
             owner_user: k.owner_user_id.map(|u| UserId::new(from_uuid(u))),
             key: Some(id),
+            provider_scope: None,
         }),
         LimitTarget::Membership(id) => sqlx::query!(
             "SELECT org_id, team_id, project_id FROM memberships WHERE id = $1",

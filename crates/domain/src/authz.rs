@@ -101,6 +101,22 @@ pub enum AdminResource {
     BillingOperations,
     AuditLogs,
     RequestLogs,
+    IdentityProviders,
+    RoleMappings,
+    ScimTokens,
+    ScimGuard,
+    EmailDomains,
+    JwtKeyMappings,
+    UserIdentities,
+    /// The authentication part of `platform_settings`.
+    AuthSettings,
+    /// `organizations.auth_policy`.
+    AuthPolicy,
+    Sessions,
+    Invitations,
+    /// Licenses and the signed revocation list.
+    License,
+    DeploymentIdentity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -113,6 +129,11 @@ pub enum Action {
     ClaimKey,
     ResolveBilling,
     ReadRequestLogBody,
+    ApproveEmailDomain,
+    ApproveScimGuard,
+    MergeUsers,
+    ConfirmPlatformRoleMapping,
+    ReadEntitlements,
 }
 
 /// `org = None` denotes a global resource.
@@ -123,6 +144,14 @@ pub struct Target {
     pub project: Option<ProjectId>,
     pub owner_user: Option<UserId>,
     pub key: Option<ApiKeyId>,
+    /// Set only for identity resources, from the owning provider row (P10 carry (1)).
+    pub provider_scope: Option<ProviderScope>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProviderScope {
+    Platform,
+    Org(OrgId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,10 +175,11 @@ pub fn authorize(subject: &Subject, action: &Action, target: &Target) -> Decisio
         return decision;
     }
     let me = caller_user(&subject.caller);
-    if subject
-        .grants
-        .iter()
-        .any(|grant| grant_allows(grant, me, action, target))
+    if self_service_allows(&subject.caller, me, action, target)
+        || subject
+            .grants
+            .iter()
+            .any(|grant| grant_allows(grant, me, action, target))
     {
         Decision::Allow
     } else {
@@ -165,17 +195,49 @@ fn caller_user(caller: &Caller) -> Option<UserId> {
     }
 }
 
+/// What a caller may do without any role (§8.21.12, §8.17.15): read the entitlement summary in
+/// a console session, and view its own identity links and view or revoke its own sessions.
+fn self_service_allows(
+    caller: &Caller,
+    me: Option<UserId>,
+    action: &Action,
+    target: &Target,
+) -> bool {
+    let own = matches!((me, target.owner_user), (Some(a), Some(b)) if a == b);
+    match action {
+        Action::ReadEntitlements => matches!(caller, Caller::Session { .. }),
+        Action::Read(AdminResource::UserIdentities | AdminResource::Sessions)
+        | Action::Write(AdminResource::Sessions) => own,
+        Action::Inference
+        | Action::Mcp
+        | Action::Read(_)
+        | Action::Write(_)
+        | Action::RotateKey
+        | Action::ClaimKey
+        | Action::ResolveBilling
+        | Action::ReadRequestLogBody
+        | Action::ApproveEmailDomain
+        | Action::ApproveScimGuard
+        | Action::MergeUsers
+        | Action::ConfirmPlatformRoleMapping => false,
+    }
+}
+
 /// The scope an API key must carry for `action` (`ClaimKey` is handled before this by `key_gate`).
 fn required_scope(action: &Action) -> KeyScope {
     match action {
         Action::Inference => KeyScope::Inference,
         Action::Mcp => KeyScope::Mcp,
-        Action::Read(_) => KeyScope::AdminRead,
+        Action::Read(_) | Action::ReadEntitlements => KeyScope::AdminRead,
         Action::Write(_)
         | Action::RotateKey
         | Action::ClaimKey
         | Action::ResolveBilling
-        | Action::ReadRequestLogBody => KeyScope::AdminWrite,
+        | Action::ReadRequestLogBody
+        | Action::ApproveEmailDomain
+        | Action::ApproveScimGuard
+        | Action::MergeUsers
+        | Action::ConfirmPlatformRoleMapping => KeyScope::AdminWrite,
     }
 }
 
@@ -194,11 +256,17 @@ fn key_gate(
         });
     }
     let needed = required_scope(action);
-    if !scopes.contains(&needed) {
+    let any_admin_scope =
+        matches!(action, Action::ReadEntitlements) && scopes.contains(&KeyScope::AdminWrite);
+    if !scopes.contains(&needed) && !any_admin_scope {
         return Some(Decision::Deny(DenyReason::MissingKeyScope(needed)));
     }
-    // Inference and MCP are authorised by the scope itself; no role grants them.
-    matches!(action, Action::Inference | Action::Mcp).then_some(Decision::Allow)
+    // Inference, MCP and the entitlement summary are authorised by the scope itself.
+    matches!(
+        action,
+        Action::Inference | Action::Mcp | Action::ReadEntitlements
+    )
+    .then_some(Decision::Allow)
 }
 
 fn grant_allows(grant: &RoleGrant, me: Option<UserId>, action: &Action, target: &Target) -> bool {
@@ -233,13 +301,16 @@ fn grant_reaches(grant: &RoleGrant, target: &Target) -> bool {
 fn role_allows(role: Role, me: Option<UserId>, action: &Action, target: &Target) -> bool {
     match role {
         Role::PlatformAdmin => !matches!(action, Action::Inference | Action::Mcp),
-        Role::PlatformViewer => matches!(action, Action::Read(_)),
+        Role::PlatformViewer => matches!(
+            action,
+            Action::Read(r) if !matches!(r, AdminResource::Sessions | AdminResource::DeploymentIdentity)
+        ),
         Role::BillingAdmin => matches!(
             action,
             Action::ResolveBilling
                 | Action::Read(AdminResource::BillingOperations | AdminResource::Spend)
         ),
-        Role::OrgAdmin => org_admin_allows(action),
+        Role::OrgAdmin => org_admin_allows(action) || org_admin_provider_allows(action, target),
         Role::TeamAdmin => team_admin_allows(action),
         Role::ProjectAdmin => project_admin_allows(action),
         Role::Member => {
@@ -262,12 +333,58 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::Credentials
         | AdminResource::McpServers
         | AdminResource::Plugins => true,
+        AdminResource::EmailDomains
+        | AdminResource::AuthPolicy
+        | AdminResource::Sessions
+        | AdminResource::Invitations => true,
         AdminResource::Organizations
         | AdminResource::Spend
         | AdminResource::BillingOperations
         | AdminResource::AuditLogs
-        | AdminResource::RequestLogs => false,
+        | AdminResource::RequestLogs
+        | AdminResource::AuthSettings
+        | AdminResource::License
+        | AdminResource::DeploymentIdentity => false,
+        // Provider-bound: decided by `org_admin_provider_allows`.
+        AdminResource::IdentityProviders
+        | AdminResource::RoleMappings
+        | AdminResource::ScimTokens
+        | AdminResource::ScimGuard
+        | AdminResource::JwtKeyMappings
+        | AdminResource::UserIdentities => false,
     }
+}
+
+/// An org admin reaches a provider-bound target only through a provider of the target's own
+/// organization; for a jwt-key mapping `target.org` is the mapped key's organization.
+fn org_admin_provider_allows(action: &Action, target: &Target) -> bool {
+    let own_provider = matches!(
+        (target.provider_scope, target.org),
+        (Some(ProviderScope::Org(p)), Some(o)) if p == o
+    );
+    own_provider
+        && match action {
+            Action::Read(r) | Action::Write(r) => matches!(
+                r,
+                AdminResource::IdentityProviders
+                    | AdminResource::RoleMappings
+                    | AdminResource::ScimTokens
+                    | AdminResource::ScimGuard
+                    | AdminResource::JwtKeyMappings
+                    | AdminResource::UserIdentities
+            ),
+            Action::ApproveScimGuard => true,
+            Action::Inference
+            | Action::Mcp
+            | Action::RotateKey
+            | Action::ClaimKey
+            | Action::ResolveBilling
+            | Action::ReadRequestLogBody
+            | Action::ApproveEmailDomain
+            | Action::MergeUsers
+            | Action::ConfirmPlatformRoleMapping
+            | Action::ReadEntitlements => false,
+        }
 }
 
 fn org_admin_allows(action: &Action) -> bool {
@@ -286,9 +403,16 @@ fn org_admin_allows(action: &Action) -> bool {
         // Claiming issues a key, so it follows `keys:write` (ruling D27-a).
         Action::ClaimKey => org_manages(AdminResource::Keys),
         Action::RotateKey => true,
-        Action::Inference | Action::Mcp | Action::ResolveBilling | Action::ReadRequestLogBody => {
-            false
-        }
+        // The app also requires both users to be in the org without a platform role (§8.21.12).
+        Action::MergeUsers => true,
+        Action::Inference
+        | Action::Mcp
+        | Action::ResolveBilling
+        | Action::ReadRequestLogBody
+        | Action::ApproveEmailDomain
+        | Action::ApproveScimGuard
+        | Action::ConfirmPlatformRoleMapping
+        | Action::ReadEntitlements => false,
     }
 }
 
@@ -301,12 +425,22 @@ fn team_admin_allows(action: &Action) -> bool {
                 | AdminResource::Teams
                 | AdminResource::Spend
                 | AdminResource::Limits
+                | AdminResource::Invitations
         ),
-        Action::Write(r) => matches!(r, AdminResource::Memberships | AdminResource::Keys),
+        Action::Write(r) => matches!(
+            r,
+            AdminResource::Memberships | AdminResource::Keys | AdminResource::Invitations
+        ),
         Action::RotateKey | Action::ClaimKey => true,
-        Action::Inference | Action::Mcp | Action::ResolveBilling | Action::ReadRequestLogBody => {
-            false
-        }
+        Action::Inference
+        | Action::Mcp
+        | Action::ResolveBilling
+        | Action::ReadRequestLogBody
+        | Action::ApproveEmailDomain
+        | Action::ApproveScimGuard
+        | Action::MergeUsers
+        | Action::ConfirmPlatformRoleMapping
+        | Action::ReadEntitlements => false,
     }
 }
 
@@ -316,9 +450,15 @@ fn project_admin_allows(action: &Action) -> bool {
             matches!(r, AdminResource::Keys | AdminResource::Limits)
         }
         Action::RotateKey | Action::ClaimKey => true,
-        Action::Inference | Action::Mcp | Action::ResolveBilling | Action::ReadRequestLogBody => {
-            false
-        }
+        Action::Inference
+        | Action::Mcp
+        | Action::ResolveBilling
+        | Action::ReadRequestLogBody
+        | Action::ApproveEmailDomain
+        | Action::ApproveScimGuard
+        | Action::MergeUsers
+        | Action::ConfirmPlatformRoleMapping
+        | Action::ReadEntitlements => false,
     }
 }
 
@@ -328,9 +468,15 @@ fn member_allows(action: &Action) -> bool {
         Action::Write(r) => matches!(r, AdminResource::Keys),
         // Only on the member's own keys (`role_allows` checks the owner): the owner claims (D27-a).
         Action::RotateKey | Action::ClaimKey => true,
-        Action::Inference | Action::Mcp | Action::ResolveBilling | Action::ReadRequestLogBody => {
-            false
-        }
+        Action::Inference
+        | Action::Mcp
+        | Action::ResolveBilling
+        | Action::ReadRequestLogBody
+        | Action::ApproveEmailDomain
+        | Action::ApproveScimGuard
+        | Action::MergeUsers
+        | Action::ConfirmPlatformRoleMapping
+        | Action::ReadEntitlements => false,
     }
 }
 
@@ -350,7 +496,12 @@ fn viewer_allows(action: &Action) -> bool {
         | Action::RotateKey
         | Action::ClaimKey
         | Action::ResolveBilling
-        | Action::ReadRequestLogBody => false,
+        | Action::ReadRequestLogBody
+        | Action::ApproveEmailDomain
+        | Action::ApproveScimGuard
+        | Action::MergeUsers
+        | Action::ConfirmPlatformRoleMapping
+        | Action::ReadEntitlements => false,
     }
 }
 

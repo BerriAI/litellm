@@ -1,5 +1,6 @@
 mod admission;
 mod authz;
+mod authz_identity;
 mod billing;
 mod billing_p2;
 mod bound;
