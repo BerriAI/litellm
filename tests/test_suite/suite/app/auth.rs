@@ -96,7 +96,7 @@ impl PrincipalRepo for CountingRepo {
 type TestAuth = Authenticator<CountingRepo, RedisLimiter, TestClock, UlidGen>;
 
 /// A running reloader and authenticator over the fixture's database.
-struct Running {
+pub(super) struct Running {
     auth: Arc<TestAuth>,
     lookups: Arc<AtomicUsize>,
     events: broadcast::Receiver<ReloaderEvent>,
@@ -107,7 +107,7 @@ struct Running {
     _redis: TestRedis,
 }
 
-async fn start(fx: &Fx, case: &str, cfg: AuthConfig) -> Running {
+pub(super) async fn start(fx: &Fx, case: &str, cfg: AuthConfig) -> Running {
     start_with(fx, case, cfg, false).await
 }
 
@@ -186,14 +186,14 @@ impl Running {
         self.lookups.load(Ordering::SeqCst)
     }
 
-    async fn auth(&self, secret: &SecretValue) -> Result<Arc<Principal>, AuthError> {
+    pub(super) async fn auth(&self, secret: &SecretValue) -> Result<Arc<Principal>, AuthError> {
         self.auth
             .authenticate(&Credentials::Bearer(secret.clone()), ip(1))
             .await
     }
 
     /// Retries until `done` holds for the result or `within` passes; returns the last result.
-    async fn auth_until(
+    pub(super) async fn auth_until(
         &self,
         secret: &SecretValue,
         within: Duration,
@@ -221,7 +221,7 @@ impl Running {
         }
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.shutdown.cancel();
         for task in self.tasks {
             task.await.unwrap();

@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT settled FROM budget_accounts\n                  WHERE scope_kind = 'team' AND scope_id = $1 AND resource_id IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "settled",
+        "type_info": "Numeric"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "fc1817beb00912621492b8c95f40f35cfbe2a8d9da1fba6b4996f4cd755f0d68"
+}

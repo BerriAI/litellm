@@ -347,3 +347,69 @@ pub trait BillingRepo: Send + Sync {
         op: OperationId,
     ) -> impl Future<Output = Result<OperationScope, BillingError>> + Send;
 }
+
+/// The organization and team a system charge is attributed to (D30), with the limit policies
+/// and versions its budget scopes are built from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemTeam {
+    pub org: OrgId,
+    pub org_policy: Option<litellm_domain::limits::LimitPolicy>,
+    pub org_version: u64,
+    pub team: TeamId,
+    pub team_policy: Option<litellm_domain::limits::LimitPolicy>,
+    pub team_version: u64,
+}
+
+/// A live deployment with a fixed PTU cost (D30), as stored now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtuDeployment {
+    pub id: DeploymentId,
+    pub model_group: litellm_domain::ids::ModelGroupId,
+    pub owner_org: Option<OrgId>,
+    pub provider: String,
+    pub created_at: jiff::Timestamp,
+    /// `admin_state = enabled` now (the admin-state history is not replayed, D30).
+    pub enabled: bool,
+    pub ptu_count: u32,
+    pub cost_per_ptu_per_hour: rust_decimal::Decimal,
+    /// The owner's live system team: `org-system` of a private deployment's organization,
+    /// `platform-system` for a gateway-wide one; `None` when it is missing or deleted.
+    pub system_team: Option<SystemTeam>,
+}
+
+/// What one PTU accrual run reads: the price version the accruals are recorded under and the
+/// fixed-cost deployments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtuInventory {
+    /// The active price catalog and the latest override revision; `None` without an active
+    /// catalog.
+    pub price_version: Option<litellm_domain::cost::version::PriceVersion>,
+    pub deployments: Vec<PtuDeployment>,
+}
+
+/// A deployment whose daily PTU charge could not be accrued, and why (no secrets).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedPtuAccrual {
+    pub deployment: DeploymentId,
+    pub reason: String,
+}
+
+/// Reads and alerts of the PTU fixed-cost accrual job (§8.16, A.3.10 #8, D30).
+pub trait PtuRepo: Send + Sync {
+    /// Live deployments with both `ptu_count` and `cost_per_ptu_per_hour`, created before
+    /// `created_before`, in id order.
+    fn ptu_inventory(
+        &self,
+        created_before: jiff::Timestamp,
+    ) -> impl Future<Output = Result<PtuInventory, crate::jobs::JobError>> + Send;
+
+    /// One `failed_tracking_spend` outbox event listing the deployments of `day` that were not
+    /// accrued; deduplicated per day (a rerun of the day writes nothing). Fenced by `lease`.
+    fn report_failed_ptu(
+        &self,
+        lease: &crate::jobs::LeaderLease,
+        event: litellm_domain::ids::EventId,
+        day: jiff::civil::Date,
+        failed: &[FailedPtuAccrual],
+    ) -> impl Future<Output = Result<(), crate::jobs::JobError>> + Send;
+}
