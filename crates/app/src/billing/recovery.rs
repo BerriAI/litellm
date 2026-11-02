@@ -1,9 +1,10 @@
 //! Billing recovery (design §8.7, §8.16; plan D8): a local loop on every data-plane instance (not
 //! leader-elected) that takes over expired leases. A reserved operation is cancelled (it was
 //! never sent upstream), a dispatched metered one becomes uncertain with its reservation kept
-//! (it is never replayed), a dispatched price contract is settled at its price (§8.7.1). For one
-//! lease TTL after this instance starts and after it sees PostgreSQL recover, dispatched
-//! operations are left alone so in-flight workers can renew and settle first.
+//! (it is never replayed), a dispatched price contract is settled at its price (§8.7.1). While
+//! this instance sees PostgreSQL as unavailable, and for one lease TTL after it starts and after
+//! it sees PostgreSQL recover, dispatched operations are left alone so in-flight workers can
+//! renew and settle first.
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -61,14 +62,15 @@ impl RecoveryLoop {
                 seen_recovery = recovered;
                 tracing::info!(event = "billing_recovery_grace_started", %instance, lease_ttl = ?cfg.lease_ttl);
             }
-            let grace = in_grace(started, recovered, cfg.lease_ttl);
+            let grace = !pg_health.is_healthy() || in_grace(started, recovered, cfg.lease_ttl);
             pass(&repo, instance, cfg.batch, grace).await;
         }
     }
 }
 
-/// Whether dispatched operations are held off: within one TTL of `started` or of the last
-/// PostgreSQL recovery.
+/// Whether dispatched operations are held off after a start or a recovery: within one TTL of
+/// `started` or of the last PostgreSQL recovery. While the latest probe is not `Ok` they are held
+/// off as well (the caller checks that first).
 fn in_grace(started: Instant, recovered: Option<Instant>, ttl: Duration) -> bool {
     started.elapsed() < ttl || recovered.is_some_and(|at| at.elapsed() < ttl)
 }

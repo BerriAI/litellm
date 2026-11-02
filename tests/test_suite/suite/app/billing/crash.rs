@@ -88,11 +88,12 @@ async fn kill_after_reserved_commit_cancels_safely() {
     bounded(async {
         let l = Ledger::open("app_crash_reserved", 2).await;
         let deployment = l.deployment().await;
-        let (_feed, health) = PgHealthFeed::channel();
-        let recovery = Recovery::start(repo_with(&l, TTL), health, TTL, 100, INTERVAL);
         let (op, _) = Probe::run(&l, deployment, StopAfter::Reserved).await.kill();
         assert_eq!(l.state(op).await, "reserved");
         assert_eq!(team_account(&l).await, (dec("0.50"), dec("0")));
+        // Recovery starts after the crash, so the checks above cannot race it.
+        let (_feed, health) = PgHealthFeed::channel();
+        let recovery = Recovery::start(repo_with(&l, TTL), health, TTL, 100, INTERVAL);
         // The grace holds back only dispatched operations: the expired reservation is cancelled.
         wait_state(&l, op, "cancelled", Duration::from_secs(8)).await;
         recovery.stop().await;
