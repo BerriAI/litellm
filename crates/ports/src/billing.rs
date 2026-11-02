@@ -289,7 +289,7 @@ pub struct Accrual {
 
 /// An operational alert of admission, written as one `event_outbox` row per subject and UTC hour
 /// of the database clock (a repeat within the hour writes nothing).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AdmissionAlert {
     /// D9: admissions to `deployment` are blocked by the uncertain backlog of `org` on it, or by
     /// the deployment's backlog over all organizations (`org = None`); kind `uncertain_backlog`.

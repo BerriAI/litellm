@@ -5,14 +5,17 @@
 //! 1. [`gate`](AdmissionService::gate) (step 1a): the key's and team's rpm and concurrency,
 //!    judged without writing (`precheck_only`), before any expensive step.
 //! 2. [`admit`](AdmissionService::admit) (steps 3 + 5) in a fixed order: snapshot freshness →
-//!    `authorize(Inference)` → blocked/expired entities and model permission of every scope that
-//!    does not involve the end user → the end user (`EndUserCache::resolve`; a rejected request
+//!    `authorize(Inference)` → the tag rules (§6.1: allowed and registered tags, default tags
+//!    attached) → blocked/expired entities and model permission of every scope that does not
+//!    involve the end user → the end user (`EndUserCache::resolve`; a rejected request
 //!    never creates one, no Redis permit is held yet) → the end user's blocked flag and scopes →
 //!    `BacklogGuard` → the PTU share → Redis (or, when Redis is unavailable, `LocalLimiter` for a
 //!    `fail_open` configuration; a permit is always fail-closed) → the PostgreSQL admission of
-//!    every operation in one transaction, whose failure compensates the limiter exactly.
+//!    every operation in one transaction, whose failure, or the admission future being dropped,
+//!    compensates the limiter exactly.
 //! 3. [`dispatch`](AdmissionService::dispatch) (step 6): operations to dispatched under a lease
-//!    renewed by a `LeaseKeeper`, permits renewed every TTL / 3; a lost lease never dispatches.
+//!    renewed by a `LeaseKeeper` (permits are renewed every TTL / 3 from the Redis admission on);
+//!    a lost lease never dispatches.
 //! 4. [`settle`](AdmissionService::settle) (steps 8 + 10): the ledger first, then the limiter
 //!    settlement and permit release asynchronously (failures only logged; TTLs bound them).
 //! 5. [`abandon`](AdmissionService::abandon): the exit before dispatch (cancels the reservations,
@@ -40,6 +43,7 @@ use litellm_domain::admission::priority::{
 use litellm_domain::admission::scopes::{
     AllowedModels, EffectiveScope, EntityFacts, PrincipalFacts, ScopeRejection, admission_scopes,
 };
+use litellm_domain::admission::tags::{TagCheck, check_request_tags};
 use litellm_domain::authz::{Action, Decision, Target, authorize};
 use litellm_domain::billing::{
     BillingOpState, ChargePolicy, OperationRole, SettlementContract, UsageOrigin,
@@ -62,7 +66,7 @@ use litellm_ports::limits::{
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::auth::Principal;
+use crate::auth::{KeyAdmission, Principal};
 use crate::billing::{LeaseKeeper, LeaseKeeperHandle, to_port_batch};
 use crate::config::{Snapshot, SnapshotHandle};
 use crate::end_users::{EndUserCache, EndUserResolution, effective_policy};
@@ -120,7 +124,7 @@ pub struct PlannedOp {
 }
 
 /// What step 2 froze for one call (§4.2): the served model group and deployment, the request's
-/// tags (already accepted by the tag rules) and end-user identities, the token estimate the
+/// tags and requested priority class as sent, its end-user identities, the token estimate the
 /// limits reserve (input, `max_output` from [`AdmissionService::max_output`], `n`) and the
 /// operations to admit together.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,7 +132,12 @@ pub struct CallPlan {
     pub served_group: ModelGroupId,
     pub deployment: Option<DeploymentId>,
     pub provider: Option<String>,
+    /// The request's tags as sent (`&tag`, `!tag` forms included); admission applies the tag
+    /// rules (§6.1) against the key's and team's `allowed_tags` and adds their default tags.
     pub tags: Vec<String>,
+    /// The priority class the request asks for (P3 fills it from the header, E-T21-6); it can
+    /// only lower the class (domain `effective_class`).
+    pub requested_class: Option<String>,
     /// The request's end-user candidates; admission resolves them after every check that does
     /// not involve the end user (re-review #4).
     pub end_user: RequestIdentities,
@@ -165,9 +174,16 @@ pub enum AdmissionFailure {
     BudgetExceeded { scope: LimitScope },
     #[error("model not allowed")]
     ModelNotAllowed,
-    /// A blocked or expired entity of the principal's chain, or a team deleted meanwhile.
-    #[error("{0} is not usable")]
+    /// A blocked entity of the principal's chain, or a team deleted meanwhile.
+    #[error("{0} is blocked")]
     Blocked(LimitScope),
+    /// An expired entity of the principal's chain (403 like `Blocked`, its own code).
+    #[error("{0} has expired")]
+    Expired(LimitScope),
+    /// 400 `tag_not_allowed`: a requested or default tag outside the key's and team's
+    /// `allowed_tags`, or not a registered tag of the organization (§6.1 tag trust).
+    #[error("tag_not_allowed: {tag}")]
+    TagNotAllowed { tag: String },
     /// The principal may not call models, or its organization no longer exists.
     #[error("forbidden")]
     Forbidden,
@@ -218,11 +234,15 @@ impl AdmissionFailure {
             }),
             AdmissionFailure::ModelNotAllowed => Some(DomainError::ModelNotAllowed),
             AdmissionFailure::Blocked(_)
+            | AdmissionFailure::Expired(_)
             | AdmissionFailure::Forbidden
             | AdmissionFailure::EndUserAutoCreateDisabled => Some(DomainError::Forbidden),
             AdmissionFailure::EndUserCapacityExceeded => Some(DomainError::EndUserCapacityExceeded),
             AdmissionFailure::PtuShareExceeded(e) => Some(DomainError::InvalidRequest {
                 reason: e.to_string(),
+            }),
+            AdmissionFailure::TagNotAllowed { .. } => Some(DomainError::InvalidRequest {
+                reason: self.to_string(),
             }),
             AdmissionFailure::Unboundable(_) => Some(DomainError::Unboundable),
             AdmissionFailure::BacklogBlocked(_)
@@ -257,6 +277,8 @@ impl AdmissionFailure {
             AdmissionFailure::BudgetExceeded { .. } => "budget_exceeded",
             AdmissionFailure::ModelNotAllowed => "model_not_allowed",
             AdmissionFailure::Blocked(_) => "blocked",
+            AdmissionFailure::Expired(_) => "expired",
+            AdmissionFailure::TagNotAllowed { .. } => "tag_not_allowed",
             AdmissionFailure::Forbidden => "forbidden",
             AdmissionFailure::EndUserCapacityExceeded => "end_user_capacity_exceeded",
             AdmissionFailure::EndUserAutoCreateDisabled => "end_user_auto_create_disabled",
@@ -333,9 +355,8 @@ impl From<EndUserError> for AdmissionFailure {
 
 fn rejected(r: ScopeRejection) -> AdmissionFailure {
     match r {
-        ScopeRejection::Blocked(scope) | ScopeRejection::Expired(scope) => {
-            AdmissionFailure::Blocked(scope)
-        }
+        ScopeRejection::Blocked(scope) => AdmissionFailure::Blocked(scope),
+        ScopeRejection::Expired(scope) => AdmissionFailure::Expired(scope),
         ScopeRejection::ModelNotAllowed => AdmissionFailure::ModelNotAllowed,
     }
 }
@@ -540,6 +561,38 @@ impl Ticket {
     }
 }
 
+/// The limiter side of an admission between its Redis grants and its ticket (review M3): if the
+/// admission future is dropped there (a client gone during the PostgreSQL step), the drop runs
+/// the same cleanup a ticket would (compensation, no ledger write) and stops the renewal.
+struct Armed {
+    cleanup: Option<Cleanup>,
+    renewal: Option<DropGuard>,
+}
+
+impl Armed {
+    /// The caller undoes the limiter writes itself.
+    fn disarm(&mut self) {
+        self.cleanup = None;
+    }
+
+    /// The cleanup and the renewal, for the ticket.
+    fn hand_over(mut self) -> (Option<Cleanup>, Option<DropGuard>) {
+        (self.cleanup.take(), self.renewal.take())
+    }
+}
+
+impl Drop for Armed {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            tracing::warn!(
+                event = "admission_cancelled",
+                "admission dropped before its ticket"
+            );
+            cleanup(false);
+        }
+    }
+}
+
 impl Drop for Ticket {
     fn drop(&mut self) {
         if let Some(cleanup) = self.cleanup.take() {
@@ -597,20 +650,40 @@ fn end_user_facts(row: &EndUserRow, org: &OrgRow) -> EntityFacts {
     }
 }
 
-/// The principal's facts with the request's tags that the organization defines (their scopes and
-/// the attribution); a tag without a row carries no limit and is not attributed.
+/// The principal's facts with the request's effective tags (design §6.1 tag trust, domain
+/// `check_request_tags`): every requested tag (`&tag` included, `!tag` exempt and never charged)
+/// must be in the key's or the team's `allowed_tags`, and the key's and team's default tags are
+/// always attached, so leaving a tag out never escapes its budget. Every effective tag must be a
+/// registered tag of the organization; its scope joins the facts and the attribution.
 fn with_tags(
     facts: &PrincipalFacts,
     org: &OrgConfig,
-    names: &[String],
-) -> (PrincipalFacts, Vec<(TagId, String)>) {
+    team: &TeamRow,
+    key: &KeyAdmission,
+    requested: &[String],
+) -> Result<(PrincipalFacts, Vec<(TagId, String)>), AdmissionFailure> {
+    let allowed: BTreeSet<String> = key
+        .allowed_tags
+        .iter()
+        .chain(&team.allowed_tags)
+        .cloned()
+        .collect();
+    let defaults: Vec<String> = key
+        .default_tags
+        .iter()
+        .chain(&team.default_tags)
+        .cloned()
+        .collect();
+    let effective = match check_request_tags(requested, &allowed, &defaults) {
+        TagCheck::Accept(effective) => effective,
+        TagCheck::Reject { tag } => return Err(AdmissionFailure::TagNotAllowed { tag }),
+    };
     let mut facts = facts.clone();
-    let mut tags = Vec::new();
-    let unique: BTreeSet<&String> = names.iter().collect();
-    for tag in unique
-        .into_iter()
-        .filter_map(|n| org.tags.iter().find(|t| t.name == *n))
-    {
+    let mut tags = Vec::with_capacity(effective.len());
+    for name in effective {
+        let Some(tag) = org.tags.iter().find(|t| t.name == name) else {
+            return Err(AdmissionFailure::TagNotAllowed { tag: name });
+        };
         facts.tags.push(EntityFacts {
             scope: LimitScope::owner(ScopeKind::Tag, tag.id.to_string()),
             policy: tag.limit_policy.clone(),
@@ -619,9 +692,9 @@ fn with_tags(
             expired: false,
             allowed_models: AllowedModels::Inherit,
         });
-        tags.push((tag.id, tag.name.clone()));
+        tags.push((tag.id, name));
     }
-    (facts, tags)
+    Ok((facts, tags))
 }
 
 /// Orchestrates admission, dispatch, settlement and cleanup of calls (module docs).
@@ -698,18 +771,21 @@ where
         plan: CallPlan,
     ) -> Result<Ticket, AdmissionFailure> {
         let snap = self.ready(p)?;
-        let org = snap.orgs.get(&p.org).ok_or(AdmissionFailure::NotReady)?;
+        // The principal was assembled from a snapshot that had both rows; a newer snapshot
+        // without them means they were deleted since (S4).
+        let org = snap.orgs.get(&p.org).ok_or(AdmissionFailure::Forbidden)?;
         let team = org
             .teams
             .iter()
             .find(|t| t.id == p.team)
             .ok_or(AdmissionFailure::Forbidden)?;
         let team_scope = p.facts.team.scope.clone();
-        let (mut facts, tags) = with_tags(&p.facts, org, &plan.tags);
+        let (mut facts, tags) = with_tags(&p.facts, org, team, &p.key_admission, &plan.tags)?;
         admission_scopes(&facts, plan.served_group).map_err(rejected)?;
+        let key_sources = Some(p.key_admission.end_user_sources.as_slice());
         let end_user = match self
             .end_users
-            .resolve(org, team, None, &plan.end_user)
+            .resolve(org, team, key_sources, &plan.end_user)
             .await?
         {
             EndUserResolution::Known(row) => {
@@ -732,10 +808,21 @@ where
             check_ptu(team, &group.deployments, &plan)?;
         }
         let token = self.ids.ulid().to_string();
+        let priority = if shape.billable {
+            priority_scope(&plan, team, &p.key_admission, &group)?
+        } else {
+            None
+        };
         let request = self
-            .limit_request(&scopes, shape, &plan, team, &group, token.clone())
+            .limit_request(&scopes, shape, &plan, priority, token.clone())
             .await?;
         let limited = self.limit(&request).await?;
+        // From here on the limiter holds counts and permits: renew the permits at once (E-T21-8)
+        // and undo everything if this future is dropped before the ticket exists (M3).
+        let mut armed = Armed {
+            cleanup: Some(self.cleanup(&limited, &token)),
+            renewal: self.renewal(&limited, &token),
+        };
         let ops = if shape.billable {
             plan.ops.iter().map(|op| spec(op, &plan)).collect()
         } else {
@@ -746,6 +833,7 @@ where
             Some(batch) => match self.repo.admit(batch).await {
                 Ok(admitted) => admitted.ops,
                 Err(e) => {
+                    armed.disarm();
                     release_limits(&*self.limiter, &self.local, &limited, &token, false).await;
                     let failure = AdmissionFailure::from_admit(e, &team_scope);
                     tracing::info!(event = "admission_refused", code = failure.code());
@@ -754,7 +842,7 @@ where
             },
         };
         let usages: Vec<ScopeUsage> = limited.grants.iter().map(|g| g.usage.clone()).collect();
-        let cleanup = self.cleanup(&limited, &token);
+        let (cleanup, renewal) = armed.hand_over();
         Ok(Ticket {
             token,
             shape,
@@ -764,14 +852,14 @@ where
             dispatched: BTreeSet::new(),
             lease: None,
             keeper: None,
-            renewal: None,
-            cleanup: Some(cleanup),
+            renewal,
+            cleanup,
         })
     }
 
     /// Step 6: moves the operations of `keys` to dispatched; the upstream call may start only
     /// after `Ok`. The lease of the request's operations is renewed from now on (attached ones
-    /// still reserved included) and its permits every TTL / 3. Once the lease is lost nothing
+    /// still reserved included; the permits are renewed since admission). Once the lease is lost nothing
     /// more is dispatched (`LeaseLost`, E-T11-1).
     pub async fn dispatch(
         &self,
@@ -805,15 +893,6 @@ where
             dispatched.lease,
             self.cfg.lease_renewal,
         ));
-        let permits = t.limited.permit_scopes();
-        if t.renewal.is_none() && t.limited.via == Via::Redis && !permits.is_empty() {
-            t.renewal = Some(spawn_renewal(
-                Arc::clone(&self.limiter),
-                permits,
-                t.token.clone(),
-                self.cfg.permit_ttl,
-            ));
-        }
         Ok(())
     }
 
@@ -868,6 +947,7 @@ where
     /// cancelled and their reservations released; a request that never dispatched counts nowhere
     /// (compensation), one that did keeps its counts and gives back its permits.
     pub async fn abandon(&self, mut t: Ticket) {
+        let lease_lost = t.lease_lost();
         t.finish().await;
         let reserved: Vec<OperationId> = t
             .ops
@@ -881,7 +961,10 @@ where
             tracing::warn!(event = "admission_abort_failed", %error, operations = reserved.len());
         }
         let counted = !t.dispatched.is_empty();
-        if counted {
+        if counted && lease_lost {
+            // E-T11-1: recovery owns the dispatched operations; giving up is the expected path.
+            tracing::warn!(event = "ticket_abandoned_after_lease_lost", token = %t.token);
+        } else if counted {
             tracing::error!(
                 event = "ticket_abandoned_after_dispatch",
                 token = %t.token,
@@ -920,8 +1003,7 @@ where
         scopes: &[EffectiveScope],
         shape: AdmissionShape,
         plan: &CallPlan,
-        team: &TeamRow,
-        group: &Group<'_>,
+        priority: Option<ScopeRequest>,
         token: String,
     ) -> Result<litellm_ports::limits::AdmitRequest, AdmissionFailure> {
         let mut requests = Vec::new();
@@ -948,11 +1030,7 @@ where
                 priority: None,
             });
         }
-        if shape.billable
-            && let Some(priority) = priority_scope(plan, team, group)?
-        {
-            requests.push(priority);
-        }
+        requests.extend(priority);
         let upstream_pressure = self.upstream_pressure(&requests, plan.deployment).await;
         Ok(litellm_ports::limits::AdmitRequest {
             request_token: token,
@@ -981,6 +1059,20 @@ where
             (true, None) => true,
             (false, _) => false,
         }
+    }
+
+    /// The renewal of `limited`'s permits from the Redis admission on (E-T21-8): every TTL / 3,
+    /// so a permit never expires during the steps before dispatch.
+    fn renewal(&self, limited: &Limited, token: &str) -> Option<DropGuard> {
+        let permits = limited.permit_scopes();
+        (limited.via == Via::Redis && !permits.is_empty()).then(|| {
+            spawn_renewal(
+                Arc::clone(&self.limiter),
+                permits,
+                token.to_owned(),
+                self.cfg.permit_ttl,
+            )
+        })
     }
 
     /// The drop cleanup of a ticket over `limited` (module docs).
@@ -1092,12 +1184,14 @@ fn check_ptu(
     ptu_share_check(estimate, capacity, share).map_err(AdmissionFailure::PtuShareExceeded)
 }
 
-/// The group's priority-share scope (D14): counted under the team's class (a class without a
-/// share is the default class), enforced once the group is saturated; `None` when the group's
-/// capacity is unknown in both dimensions.
+/// The group's priority-share scope (D14): counted under the effective class — the team's class,
+/// else the key's, lowered (never raised) by the requested class among the group's classes; a
+/// class without a share is the default class — and enforced once the group is saturated;
+/// `None` when the group's capacity is unknown in both dimensions.
 fn priority_scope(
     plan: &CallPlan,
     team: &TeamRow,
+    key: &KeyAdmission,
     group: &Group<'_>,
 ) -> Result<Option<ScopeRequest>, AdmissionFailure> {
     let capacity_rpm = group_capacity(&group.deployments, CapacityDim::Rpm);
@@ -1107,11 +1201,13 @@ fn priority_scope(
     }
     let admission = group.admission.cloned().unwrap_or_default();
     let shares = normalize_shares(&admission.priority_reservation, admission.default_priority);
+    // The classes a request may ask for: the group's own (the domain only ever lowers to one).
+    let requestable: BTreeSet<String> = shares.keys().cloned().collect();
     let class = effective_class(
         team.priority_class.as_deref(),
-        None,
-        None,
-        &BTreeSet::new(),
+        key.priority_class.as_deref(),
+        plan.requested_class.as_deref(),
+        &requestable,
         &shares,
     )
     .filter(|class| shares.contains_key(class))

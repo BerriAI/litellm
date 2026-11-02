@@ -5,11 +5,11 @@
 //! deployments every `refresh` and decides in memory, so a block takes effect within one refresh.
 //! It is a safety valve, not a financial constraint. Until the first refresh, and while a refresh
 //! fails, the last loaded sets apply. Every refresh that finds a blocked pair or deployment
-//! records an `uncertain_backlog` alert for it (D9; the outbox keeps one per subject and UTC
-//! hour), off the request path.
+//! records an `uncertain_backlog` alert for it (D9), once per subject and UTC hour per instance
+//! (the outbox also deduplicates across instances), written off the refresh and the request path.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Smallest refresh period; `tokio::time::interval` rejects a zero period.
 const MIN_REFRESH: Duration = Duration::from_millis(1);
+const SECONDS_PER_HOUR: i64 = 3_600;
 
 /// `[billing.backlog]` settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +69,12 @@ impl BacklogGuard {
         R: BillingRepo + 'static,
     {
         let blocked = Arc::new(ArcSwap::from_pointee(Blocked::default()));
-        tokio::spawn(refresh_loop(repo, cfg, Arc::clone(&blocked), shutdown));
+        tokio::spawn(refresh_loop(
+            Arc::new(repo),
+            cfg,
+            Arc::clone(&blocked),
+            shutdown,
+        ));
         BacklogGuard { blocked }
     }
 
@@ -94,30 +100,72 @@ impl BacklogGuard {
     }
 }
 
-async fn refresh_loop<R: BillingRepo>(
-    repo: R,
+async fn refresh_loop<R: BillingRepo + 'static>(
+    repo: Arc<R>,
     cfg: BacklogConfig,
     blocked: Arc<ArcSwap<Blocked>>,
     shutdown: CancellationToken,
 ) {
     let mut ticker = tokio::time::interval(cfg.refresh.max(MIN_REFRESH));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let alerted = Arc::new(Mutex::new(Alerted::default()));
     loop {
         tokio::select! {
             () = shutdown.cancelled() => return,
             _ = ticker.tick() => {}
         }
-        match load(&repo, &cfg).await {
+        match load(&*repo, &cfg).await {
             Ok(fresh) => {
-                let alerts = alerts(&fresh.backlog);
+                let new = lock(&alerted).new_subjects(alerts(&fresh.backlog));
                 blocked.store(Arc::new(fresh));
-                for alert in alerts {
-                    if let Err(error) = repo.alert(alert).await {
-                        tracing::warn!(event = "uncertain_backlog_alert_failed", %error);
-                    }
+                if !new.is_empty() {
+                    tokio::spawn(write_alerts(Arc::clone(&repo), Arc::clone(&alerted), new));
                 }
             }
             Err(error) => tracing::warn!(event = "billing_backlog_refresh_failed", %error),
+        }
+    }
+}
+
+/// The subjects alerted by this instance in the current UTC hour (S3): each is written once per
+/// hour, off the refresh (the outbox dedup still holds across instances).
+#[derive(Debug, Default)]
+struct Alerted {
+    hour: i64,
+    subjects: BTreeSet<AdmissionAlert>,
+}
+
+impl Alerted {
+    /// The alerts of `alerts` not yet written this hour, now recorded as written.
+    fn new_subjects(&mut self, alerts: Vec<AdmissionAlert>) -> Vec<AdmissionAlert> {
+        let hour = jiff::Timestamp::now()
+            .as_second()
+            .div_euclid(SECONDS_PER_HOUR);
+        if self.hour != hour {
+            self.hour = hour;
+            self.subjects.clear();
+        }
+        alerts
+            .into_iter()
+            .filter(|alert| self.subjects.insert(*alert))
+            .collect()
+    }
+}
+
+fn lock(alerted: &Mutex<Alerted>) -> MutexGuard<'_, Alerted> {
+    alerted.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Writes `alerts`; a failed one is forgotten so the next refresh retries it.
+async fn write_alerts<R: BillingRepo>(
+    repo: Arc<R>,
+    alerted: Arc<Mutex<Alerted>>,
+    alerts: Vec<AdmissionAlert>,
+) {
+    for alert in alerts {
+        if let Err(error) = repo.alert(alert).await {
+            tracing::warn!(event = "uncertain_backlog_alert_failed", %error);
+            lock(&alerted).subjects.remove(&alert);
         }
     }
 }
