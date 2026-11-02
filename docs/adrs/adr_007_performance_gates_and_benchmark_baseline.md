@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amended by: `adr_022_g3_early_transaction_level_measurement.md` (§6 G3 measurement method and timing, and the "blocks P2's exit" sentence of §7). Read it together with §5, §6 G3 and §7 below; the body of this ADR is unchanged.
+
 ## Context
 
 Design §14 has no ADR number for this decision. It freezes what design §10 (non-functional targets and the critical-path round-trip tables), §11 (压力验收), §15 (hot budget accounts, three synchronous commits per billed request, outbox single writer), and §17 leave to the plan stage, as roadmap item R3, which gates the entry to P2 (before the first PostgreSQL billing transaction is written). It builds on design §4.1 (deployment and durability preconditions), §8.2 (admission and lock order), §8.18.5 (Session turns), §8.18.6.3 (AsyncJob polling), §8.19.3 (outbox sequencer, 5000-row batch), §13.1 (PG durability through synchronous replication), and design ADR-013 and ADR-035. No code implements it yet; the benchmark harness is built in P2.
