@@ -11,6 +11,7 @@ mod credential;
 mod ids;
 mod keys;
 mod limits;
+mod models;
 mod money;
 mod net;
 mod persist;

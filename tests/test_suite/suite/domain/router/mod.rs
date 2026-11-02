@@ -1,5 +1,7 @@
 mod affinity;
+mod commit;
 mod continuity;
+mod retry;
 mod select;
 mod strategy;
 
