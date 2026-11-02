@@ -108,7 +108,8 @@ mod providers_mapping_login {
     };
     use litellm_domain::identity::provider::{
         ConfigError, EmailTrust, OidcTemplate, ProviderConfig, ProviderKind, ProviderScope,
-        Unregistered, WebhookMode, allowed_scope, required_features, validate_config,
+        Unregistered, WebhookMode, allowed_scope, check_team_refs, required_features,
+        validate_config,
     };
     use litellm_domain::ids::{IdentityProviderId, OrgId, RoleMappingId, TeamId, UserId};
     use litellm_domain::license::feature::FeatureId;
@@ -377,15 +378,34 @@ mod providers_mapping_login {
                 "{ms}"
             );
         }
-        let leaky = with(
+        for header in [
+            "Authorization",
+            "proxy-authorization",
+            "Cookie",
+            "x-litellm-api-key",
+            "x-api-key",
+            "api-key",
+            "x-goog-api-key",
+            "anthropic-api-key",
+            "X-Forwarded-For",
+        ] {
+            let leaky = with(
+                auth_webhook(),
+                "header_allowlist",
+                json!(["X-Tenant", header]),
+            );
+            assert_eq!(
+                validate_config(ProviderKind::CustomAuthWebhook, PLATFORM, &leaky),
+                Err(invalid("header_allowlist", "never_forwarded")),
+                "{header}"
+            );
+        }
+        let safe = with(
             auth_webhook(),
             "header_allowlist",
-            json!(["X-Tenant", "Authorization"]),
+            json!(["X-Tenant", "User-Agent"]),
         );
-        assert_eq!(
-            validate_config(ProviderKind::CustomAuthWebhook, PLATFORM, &leaky),
-            Err(invalid("header_allowlist", "credential_header"))
-        );
+        assert!(validate_config(ProviderKind::CustomAuthWebhook, PLATFORM, &safe).is_ok());
 
         let sha1 = "http://www.w3.org/2000/09/xmldsig#rsa-sha1";
         let sha256 = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
@@ -809,6 +829,18 @@ mod providers_mapping_login {
         );
         let unmapped = effective_grants(&mappings, &assertion(&[], &[]), scope, Role::OrgAdmin);
         assert!(unmapped.grants.is_empty() && unmapped.dropped.is_empty());
+        let moved = [mapping(
+            7,
+            MappingMatch::Group("devs".into()),
+            MappingTarget::Team(org(2), team(12), Role::Member),
+            false,
+        )];
+        let reloaded = effective_grants(&moved, &a, scope, Role::OrgAdmin);
+        assert!(reloaded.grants.is_empty());
+        assert_eq!(
+            reloaded.dropped,
+            vec![(RoleMappingId::new(u(7)), MappingError::OrgProviderOtherOrg)]
+        );
     }
 
     #[test]
@@ -863,6 +895,7 @@ mod providers_mapping_login {
     }
 
     const NONE: &[String] = &[];
+    static NO_POLICIES: BTreeMap<OrgId, OrgAuthPolicy> = BTreeMap::new();
 
     fn facts(method: LoginMethod) -> LoginFacts<'static> {
         LoginFacts {
@@ -871,12 +904,12 @@ mod providers_mapping_login {
             jit_enabled: false,
             email: Some("dev@acme.example"),
             email_trusted: true,
-            email_domain_verified_for_org: false,
+            verified_domain_org: None,
             invitation: None,
             allowed_email_domains: NONE,
             required_groups: NONE,
             groups: NONE,
-            org_policy: None,
+            org_policies: &NO_POLICIES,
             user_is_platform_admin: false,
         }
     }
@@ -885,7 +918,7 @@ mod providers_mapping_login {
     fn decide_login_steps() {
         use LoginDenied as D;
         use LoginPlan as P;
-        let o1 = org(1);
+        let (o1, o2) = (org(1), org(2));
         let platform = LoginMethod::Sso {
             provider: provider(1),
             scope: ProviderScope::Platform,
@@ -894,14 +927,21 @@ mod providers_mapping_login {
             provider: provider(2),
             scope: ProviderScope::Org(o1),
         };
-        let linked = |status| {
+        let linked = |status, home_org| {
             Some(LinkedUser {
                 id: user(7),
                 status,
-                home_org: Some(o1),
+                home_org,
             })
         };
-        let invited = Some(InvitationMatch { user: user(8) });
+        let active = linked(UserStatus::Active, Some(o1));
+        let invite = |org, user_home_org| {
+            Some(InvitationMatch {
+                user: user(8),
+                org,
+                user_home_org,
+            })
+        };
         let untrusted = email_trusted(
             EmailTrust::VerifiedClaim,
             &VerifiedAssertion {
@@ -922,12 +962,20 @@ mod providers_mapping_login {
             sso_enforced: false,
             allowed_providers: vec![provider(3)],
         };
+        let enforced_any = OrgAuthPolicy {
+            sso_enforced: true,
+            allowed_providers: vec![],
+        };
+        let o1_enforced_p3 = BTreeMap::from([(o1, enforced_p3.clone())]);
+        let o1_listed_p3 = BTreeMap::from([(o1, listed_p3)]);
+        let o1_enforced_any = BTreeMap::from([(o1, enforced_any)]);
+        let o2_enforced_p3 = BTreeMap::from([(o2, enforced_p3)]);
 
         let cases: Vec<(&str, LoginFacts<'_>, Result<LoginPlan, LoginDenied>)> = vec![
             (
                 "existing",
                 LoginFacts {
-                    linked_user: linked(UserStatus::Active),
+                    linked_user: active,
                     ..facts(platform)
                 },
                 Ok(P::Existing(user(7))),
@@ -935,7 +983,7 @@ mod providers_mapping_login {
             (
                 "existing ignores jit and email",
                 LoginFacts {
-                    linked_user: linked(UserStatus::Active),
+                    linked_user: active,
                     email_trusted: false,
                     email: None,
                     ..facts(org_sso)
@@ -945,7 +993,7 @@ mod providers_mapping_login {
             (
                 "disabled",
                 LoginFacts {
-                    linked_user: linked(UserStatus::Disabled),
+                    linked_user: linked(UserStatus::Disabled, Some(o1)),
                     ..facts(platform)
                 },
                 Err(D::Disabled),
@@ -953,25 +1001,89 @@ mod providers_mapping_login {
             (
                 "scim deactivated",
                 LoginFacts {
-                    linked_user: linked(UserStatus::ScimDeactivated),
+                    linked_user: linked(UserStatus::ScimDeactivated, Some(o1)),
                     ..facts(org_sso)
                 },
                 Err(D::Disabled),
             ),
+            // Invitation linking on an organization IdP (§8.21.2 ③, E-T5-1 ③).
             (
-                "invited",
+                "org invite all bound to the provider org",
                 LoginFacts {
-                    invitation: invited,
+                    invitation: invite(o1, Some(o1)),
+                    verified_domain_org: Some(o1),
                     ..facts(org_sso)
                 },
                 Ok(P::LinkInvited(user(8))),
             ),
             (
-                "invited needs trusted email",
+                "org invite issued by another org",
                 LoginFacts {
-                    invitation: invited,
+                    invitation: invite(o2, Some(o1)),
+                    verified_domain_org: Some(o1),
+                    ..facts(org_sso)
+                },
+                Err(D::NotProvisioned),
+            ),
+            (
+                "org invite with unverified domain",
+                LoginFacts {
+                    invitation: invite(o1, Some(o1)),
+                    ..facts(org_sso)
+                },
+                Err(D::NotProvisioned),
+            ),
+            (
+                "org invite with domain verified for another org",
+                LoginFacts {
+                    invitation: invite(o1, Some(o1)),
+                    verified_domain_org: Some(o2),
+                    ..facts(org_sso)
+                },
+                Err(D::NotProvisioned),
+            ),
+            (
+                "org invite of a user homed in another org",
+                LoginFacts {
+                    invitation: invite(o1, Some(o2)),
+                    verified_domain_org: Some(o1),
+                    ..facts(org_sso)
+                },
+                Err(D::NotProvisioned),
+            ),
+            (
+                "org invite of a user without home org",
+                LoginFacts {
+                    invitation: invite(o1, None),
+                    verified_domain_org: Some(o1),
+                    ..facts(org_sso)
+                },
+                Err(D::NotProvisioned),
+            ),
+            (
+                "org invite needs trusted email",
+                LoginFacts {
+                    invitation: invite(o1, Some(o1)),
+                    verified_domain_org: Some(o1),
                     email_trusted: false,
                     ..facts(org_sso)
+                },
+                Err(D::NotProvisioned),
+            ),
+            (
+                "platform invite of any org with trusted email",
+                LoginFacts {
+                    invitation: invite(o2, Some(o2)),
+                    ..facts(platform)
+                },
+                Ok(P::LinkInvited(user(8))),
+            ),
+            (
+                "platform invite needs trusted email",
+                LoginFacts {
+                    invitation: invite(o2, Some(o2)),
+                    email_trusted: false,
+                    ..facts(platform)
                 },
                 Err(D::NotProvisioned),
             ),
@@ -993,7 +1105,7 @@ mod providers_mapping_login {
                 "org jit",
                 LoginFacts {
                     jit_enabled: true,
-                    email_domain_verified_for_org: true,
+                    verified_domain_org: Some(o1),
                     ..facts(org_sso)
                 },
                 Ok(P::JitOrg(o1)),
@@ -1003,7 +1115,7 @@ mod providers_mapping_login {
                 LoginFacts {
                     jit_enabled: true,
                     email_trusted: untrusted,
-                    email_domain_verified_for_org: true,
+                    verified_domain_org: Some(o1),
                     ..facts(org_sso)
                 },
                 Err(D::EmailUntrusted),
@@ -1017,9 +1129,18 @@ mod providers_mapping_login {
                 Err(D::NotProvisioned),
             ),
             (
+                "org jit with domain verified for another org",
+                LoginFacts {
+                    jit_enabled: true,
+                    verified_domain_org: Some(o2),
+                    ..facts(org_sso)
+                },
+                Err(D::NotProvisioned),
+            ),
+            (
                 "org without jit",
                 LoginFacts {
-                    email_domain_verified_for_org: true,
+                    verified_domain_org: Some(o1),
                     ..facts(org_sso)
                 },
                 Err(D::NotProvisioned),
@@ -1067,7 +1188,7 @@ mod providers_mapping_login {
             (
                 "domain gate needs an email",
                 LoginFacts {
-                    linked_user: linked(UserStatus::Active),
+                    linked_user: active,
                     allowed_email_domains: &acme,
                     email: None,
                     ..facts(platform)
@@ -1077,7 +1198,7 @@ mod providers_mapping_login {
             (
                 "missing required group",
                 LoginFacts {
-                    linked_user: linked(UserStatus::Active),
+                    linked_user: active,
                     required_groups: &staff,
                     groups: &only_eng,
                     ..facts(platform)
@@ -1087,27 +1208,77 @@ mod providers_mapping_login {
             (
                 "required groups present",
                 LoginFacts {
-                    linked_user: linked(UserStatus::Active),
+                    linked_user: active,
                     required_groups: &only_eng,
                     groups: &staff,
                     ..facts(platform)
                 },
                 Ok(P::Existing(user(7))),
             ),
+            // The platform_admin exemption covers the organization policy only, not provider gates.
             (
-                "policy requires other provider",
+                "platform admin still needs required groups",
                 LoginFacts {
-                    linked_user: linked(UserStatus::Active),
-                    org_policy: Some(&enforced_p3),
+                    linked_user: active,
+                    required_groups: &staff,
+                    groups: &only_eng,
+                    user_is_platform_admin: true,
+                    ..facts(platform)
+                },
+                Err(D::MissingRequiredGroup),
+            ),
+            (
+                "platform admin still needs an allowed domain",
+                LoginFacts {
+                    linked_user: active,
+                    allowed_email_domains: &acme,
+                    email: Some("root@evil.example"),
+                    user_is_platform_admin: true,
+                    ..facts(platform)
+                },
+                Err(D::DomainNotAllowed),
+            ),
+            (
+                "home org policy requires other provider",
+                LoginFacts {
+                    linked_user: active,
+                    org_policies: &o1_enforced_p3,
                     ..facts(org_sso)
                 },
                 Err(D::PolicyRequiresOtherProvider),
             ),
             (
+                "home org policy applies on a platform provider too",
+                LoginFacts {
+                    linked_user: active,
+                    org_policies: &o1_enforced_p3,
+                    ..facts(platform)
+                },
+                Err(D::PolicyRequiresOtherProvider),
+            ),
+            (
+                "another org's policy does not apply",
+                LoginFacts {
+                    linked_user: active,
+                    org_policies: &o2_enforced_p3,
+                    ..facts(platform)
+                },
+                Ok(P::Existing(user(7))),
+            ),
+            (
+                "user without home org has no org policy",
+                LoginFacts {
+                    linked_user: linked(UserStatus::Active, None),
+                    org_policies: &o1_enforced_p3,
+                    ..facts(platform)
+                },
+                Ok(P::Existing(user(7))),
+            ),
+            (
                 "policy provider listed",
                 LoginFacts {
-                    linked_user: linked(UserStatus::Active),
-                    org_policy: Some(&enforced_p3),
+                    linked_user: active,
+                    org_policies: &o1_enforced_p3,
                     method: LoginMethod::Sso {
                         provider: provider(3),
                         scope: ProviderScope::Org(o1),
@@ -1117,10 +1288,65 @@ mod providers_mapping_login {
                 Ok(P::Existing(user(7))),
             ),
             (
+                "enforced policy with empty provider list allows any sso",
+                LoginFacts {
+                    linked_user: active,
+                    org_policies: &o1_enforced_any,
+                    ..facts(org_sso)
+                },
+                Ok(P::Existing(user(7))),
+            ),
+            (
+                "enforced policy with empty provider list still blocks local password",
+                LoginFacts {
+                    linked_user: active,
+                    org_policies: &o1_enforced_any,
+                    ..facts(LoginMethod::LocalPassword)
+                },
+                Err(D::LocalLoginDisabledByPolicy),
+            ),
+            (
+                "org jit takes the provider org's policy",
+                LoginFacts {
+                    jit_enabled: true,
+                    verified_domain_org: Some(o1),
+                    org_policies: &o1_enforced_p3,
+                    ..facts(org_sso)
+                },
+                Err(D::PolicyRequiresOtherProvider),
+            ),
+            (
+                "platform jit has no org policy",
+                LoginFacts {
+                    jit_enabled: true,
+                    org_policies: &o1_enforced_p3,
+                    ..facts(platform)
+                },
+                Ok(P::JitPlatform),
+            ),
+            (
+                "invited user without home org takes the invitation org's policy",
+                LoginFacts {
+                    invitation: invite(o1, None),
+                    org_policies: &o1_enforced_p3,
+                    ..facts(platform)
+                },
+                Err(D::PolicyRequiresOtherProvider),
+            ),
+            (
+                "invited user takes the home org's policy",
+                LoginFacts {
+                    invitation: invite(o1, Some(o2)),
+                    org_policies: &o2_enforced_p3,
+                    ..facts(platform)
+                },
+                Err(D::PolicyRequiresOtherProvider),
+            ),
+            (
                 "platform admin ignores org policy on sso",
                 LoginFacts {
-                    linked_user: linked(UserStatus::Active),
-                    org_policy: Some(&enforced_p3),
+                    linked_user: active,
+                    org_policies: &o1_enforced_p3,
                     user_is_platform_admin: true,
                     ..facts(org_sso)
                 },
@@ -1129,8 +1355,8 @@ mod providers_mapping_login {
             (
                 "local password disabled by policy",
                 LoginFacts {
-                    linked_user: linked(UserStatus::Active),
-                    org_policy: Some(&enforced_p3),
+                    linked_user: active,
+                    org_policies: &o1_enforced_p3,
                     ..facts(LoginMethod::LocalPassword)
                 },
                 Err(D::LocalLoginDisabledByPolicy),
@@ -1138,8 +1364,8 @@ mod providers_mapping_login {
             (
                 "local password for platform admin",
                 LoginFacts {
-                    linked_user: linked(UserStatus::Active),
-                    org_policy: Some(&enforced_p3),
+                    linked_user: active,
+                    org_policies: &o1_enforced_p3,
                     user_is_platform_admin: true,
                     ..facts(LoginMethod::LocalPassword)
                 },
@@ -1148,8 +1374,8 @@ mod providers_mapping_login {
             (
                 "local password without enforcement",
                 LoginFacts {
-                    linked_user: linked(UserStatus::Active),
-                    org_policy: Some(&listed_p3),
+                    linked_user: active,
+                    org_policies: &o1_listed_p3,
                     ..facts(LoginMethod::LocalPassword)
                 },
                 Ok(P::Existing(user(7))),
@@ -1158,7 +1384,7 @@ mod providers_mapping_login {
                 "local password never provisions",
                 LoginFacts {
                     jit_enabled: true,
-                    invitation: invited,
+                    invitation: invite(o1, Some(o1)),
                     ..facts(LoginMethod::LocalPassword)
                 },
                 Err(D::NotProvisioned),
@@ -1166,7 +1392,7 @@ mod providers_mapping_login {
             (
                 "disabled local user",
                 LoginFacts {
-                    linked_user: linked(UserStatus::Disabled),
+                    linked_user: linked(UserStatus::Disabled, Some(o1)),
                     ..facts(LoginMethod::LocalPassword)
                 },
                 Err(D::Disabled),
@@ -1174,6 +1400,302 @@ mod providers_mapping_login {
         ];
         for (name, f, want) in cases {
             assert_eq!(decide_login(&f), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn jwt_default_team_must_be_in_provider_org() {
+        let (t_own, t_other, t_missing) = (team(11), team(12), team(13));
+        let loaded = BTreeMap::from([(t_own, org(1)), (t_other, org(2))]);
+        let config = |scope, t: TeamId| {
+            let json = with(
+                jwt(),
+                "unregistered_behavior",
+                json!({"default_team": t.to_string()}),
+            );
+            validate_config(ProviderKind::Jwt, scope, &json).unwrap()
+        };
+        assert_eq!(config(org_scope(), t_other).team_refs(), vec![t_other]);
+        let reject = validate_config(ProviderKind::Jwt, org_scope(), &jwt()).unwrap();
+        assert!(reject.team_refs().is_empty());
+        assert_eq!(
+            check_team_refs(&reject, org_scope(), &BTreeMap::new()),
+            Ok(())
+        );
+        for (scope, t, want) in [
+            (org_scope(), t_own, Ok(())),
+            (
+                org_scope(),
+                t_other,
+                Err(invalid("unregistered_behavior", "other_org")),
+            ),
+            (
+                org_scope(),
+                t_missing,
+                Err(invalid("unregistered_behavior", "not_found")),
+            ),
+            (PLATFORM, t_own, Ok(())),
+            (PLATFORM, t_other, Ok(())),
+            (
+                PLATFORM,
+                t_missing,
+                Err(invalid("unregistered_behavior", "not_found")),
+            ),
+        ] {
+            assert_eq!(
+                check_team_refs(&config(scope, t), scope, &loaded),
+                want,
+                "{scope:?} {t}"
+            );
+        }
+        for (kind, json) in [
+            (ProviderKind::Oidc, oidc()),
+            (
+                ProviderKind::Scim,
+                json!({"auto_create_team_org_id": org(2).to_string()}),
+            ),
+        ] {
+            assert!(
+                validate_config(kind, PLATFORM, &json)
+                    .unwrap()
+                    .team_refs()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn plain_http_only_to_loopback_on_platform() {
+        let oidc_at = |issuer: &str| with(oidc(), "issuer", json!(issuer));
+        for (url, ok) in [
+            ("http://127.0.0.1:8080/realms/acme", true),
+            ("http://127.5.6.7/realms/acme", true),
+            ("http://[::1]:8080/realms/acme", true),
+            ("http://localhost:8080/realms/acme", true),
+            ("http://LOCALHOST/realms/acme", true),
+            ("http://idp.example/realms/acme", false),
+            ("http://localhost.evil.example/realms/acme", false),
+            ("http://10.0.0.5/realms/acme", false),
+            ("http://[::ffff:8.8.8.8]/realms/acme", false),
+        ] {
+            let want = if ok {
+                Ok(())
+            } else {
+                Err(invalid("issuer", "https_required"))
+            };
+            assert_eq!(
+                validate_config(ProviderKind::Oidc, PLATFORM, &oidc_at(url)).map(|_| ()),
+                want,
+                "{url}"
+            );
+            assert_eq!(
+                validate_config(ProviderKind::Oidc, org_scope(), &oidc_at(url)).map(|_| ()),
+                Err(invalid("issuer", "https_required")),
+                "{url}"
+            );
+        }
+        let ftp = oidc_at("ftp://idp.example/realms/acme");
+        assert_eq!(
+            validate_config(ProviderKind::Oidc, PLATFORM, &ftp).map(|_| ()),
+            Err(invalid("issuer", "https_required"))
+        );
+        for (kind, json, field) in [
+            (
+                ProviderKind::Oauth2Introspection,
+                with(
+                    introspection(),
+                    "endpoint",
+                    json!("http://idp.example/introspect"),
+                ),
+                "endpoint",
+            ),
+            (
+                ProviderKind::Jwt,
+                with(jwt(), "jwks_uri", json!("http://idp.example/jwks")),
+                "jwks_uri",
+            ),
+            (
+                ProviderKind::Jwt,
+                with(jwt(), "userinfo", json!("http://idp.example/userinfo")),
+                "userinfo",
+            ),
+            (
+                ProviderKind::Oidc,
+                with(
+                    oidc(),
+                    "end_session_endpoint",
+                    json!("http://idp.example/logout"),
+                ),
+                "end_session_endpoint",
+            ),
+        ] {
+            assert_eq!(
+                validate_config(kind, PLATFORM, &json).map(|_| ()),
+                Err(invalid(field, "https_required")),
+                "{field}"
+            );
+        }
+        let local_introspection = with(
+            introspection(),
+            "endpoint",
+            json!("http://127.0.0.1:8080/introspect"),
+        );
+        assert!(
+            validate_config(
+                ProviderKind::Oauth2Introspection,
+                PLATFORM,
+                &local_introspection
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn config_value_boundaries() {
+        let scim = |guard: Value| json!({ "guard": guard });
+        for (guard, ok) in [
+            (json!({"threshold_min": 0}), false),
+            (json!({"threshold_min": 1}), true),
+            (json!({"threshold_min": 100}), true),
+            (json!({"threshold_min": 101}), false),
+            (json!({"threshold_min": u32::MAX}), false),
+        ] {
+            let want = if ok {
+                Ok(())
+            } else {
+                Err(invalid("guard.threshold_min", "out_of_range"))
+            };
+            assert_eq!(
+                validate_config(ProviderKind::Scim, PLATFORM, &scim(guard.clone())).map(|_| ()),
+                want,
+                "{guard}"
+            );
+        }
+        for (window, ok) in [
+            (0, false),
+            (59, false),
+            (60, true),
+            (61, false),
+            (120, true),
+            (900, true),
+            (901, false),
+            (960, false),
+        ] {
+            let want = if ok {
+                Ok(())
+            } else {
+                Err(invalid("guard.window_s", "out_of_range"))
+            };
+            assert_eq!(
+                validate_config(
+                    ProviderKind::Scim,
+                    PLATFORM,
+                    &scim(json!({"window_s": window}))
+                )
+                .map(|_| ()),
+                want,
+                "{window}"
+            );
+        }
+        for (pct, ok) in [
+            (json!(0), false),
+            (json!(0.01), true),
+            (json!(1), true),
+            (json!(1.01), false),
+        ] {
+            assert_eq!(
+                validate_config(
+                    ProviderKind::Scim,
+                    PLATFORM,
+                    &scim(json!({"threshold_pct": pct.clone()}))
+                )
+                .is_ok(),
+                ok,
+                "{pct}"
+            );
+        }
+        for (lifetime, ok) in [(0, false), (1, true), (86_400, true), (86_401, false)] {
+            let want = if ok {
+                Ok(())
+            } else {
+                Err(invalid("max_token_lifetime_s", "out_of_range"))
+            };
+            assert_eq!(
+                validate_config(
+                    ProviderKind::Jwt,
+                    PLATFORM,
+                    &with(jwt(), "max_token_lifetime_s", json!(lifetime))
+                )
+                .map(|_| ()),
+                want,
+                "{lifetime}"
+            );
+        }
+        for (domain, ok) in [
+            ("acme.example", true),
+            ("", false),
+            ("dev@acme.example", false),
+            ("acme .example", false),
+            ("acme.example\t", false),
+        ] {
+            let want = if ok {
+                Ok(())
+            } else {
+                Err(invalid("allowed_email_domains", "invalid_domain"))
+            };
+            assert_eq!(
+                validate_config(
+                    ProviderKind::Oidc,
+                    PLATFORM,
+                    &with(oidc(), "allowed_email_domains", json!([domain]))
+                )
+                .map(|_| ()),
+                want,
+                "{domain:?}"
+            );
+            assert_eq!(
+                validate_config(
+                    ProviderKind::Saml,
+                    PLATFORM,
+                    &with(saml(), "allowed_email_domains", json!([domain]))
+                )
+                .map(|_| ()),
+                want,
+                "saml {domain:?}"
+            );
+        }
+        for (issuer, multi) in [
+            ("https://sts.windows.net/common/", true),
+            ("https://sts.windows.net/{tenantid}/", true),
+            ("https://login.microsoftonline.com/{tenantid}/v2.0", true),
+            ("https://login.microsoftonline.com/organizations/v2.0", true),
+            ("https://login.microsoftonline.com/consumers/v2.0", true),
+            ("https://accounts.google.com", true),
+            (
+                "https://sts.windows.net/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d/",
+                false,
+            ),
+            (
+                "https://login.microsoftonline.com/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d/v2.0",
+                false,
+            ),
+            ("https://idp.example/common/", false),
+        ] {
+            let want = if multi {
+                Err(invalid("tenant_claim", "required_for_multi_tenant_issuer"))
+            } else {
+                Ok(())
+            };
+            assert_eq!(
+                validate_config(
+                    ProviderKind::Jwt,
+                    org_scope(),
+                    &with(jwt(), "issuer", json!(issuer))
+                )
+                .map(|_| ()),
+                want,
+                "{issuer}"
+            );
         }
     }
 

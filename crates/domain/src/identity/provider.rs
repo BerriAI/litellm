@@ -2,12 +2,15 @@
 //! (§8.21.2, §8.21.4, §8.21.8). Secrets never live in a config: they are referenced through the
 //! provider row's `credential_id`, so `validate_config` refuses any inline secret key.
 
+use std::{collections::BTreeMap, net::IpAddr};
+
 use rust_decimal::Decimal;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
-use url::Url;
+use url::{Host, Url};
 
 use crate::{
+    controls::is_never_forwarded,
     ids::{OrgId, TeamId},
     license::feature::FeatureId,
 };
@@ -88,17 +91,10 @@ const MULTI_TENANT_SEGMENTS: [&str; 5] = [
     "%7btenantid%7d",
 ];
 
-/// Headers that carry the caller's credential and so never go to a webhook by allowlist.
-const CREDENTIAL_HEADERS: [&str; 6] = [
-    "authorization",
-    "proxy-authorization",
-    "cookie",
-    "x-litellm-api-key",
-    "x-api-key",
-    "api-key",
-];
-
 const MAX_WEBHOOK_TIMEOUT_MS: u32 = 5000;
+
+/// The SCIM guard can be tuned but never switched off (§8.21.7, E-T5-1 ⑥).
+const MAX_GUARD_THRESHOLD_MIN: u32 = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -351,6 +347,46 @@ pub enum ProviderConfig {
     SsoWebhook(SsoWebhookConfig),
 }
 
+impl ProviderConfig {
+    /// Teams the config names by id; the caller loads their organizations for `check_team_refs`.
+    pub fn team_refs(&self) -> Vec<TeamId> {
+        team_fields(self).map(|(_, team)| team).collect()
+    }
+}
+
+fn team_fields(config: &ProviderConfig) -> impl Iterator<Item = (&'static str, TeamId)> {
+    let default_team = match config {
+        ProviderConfig::Jwt(JwtConfig {
+            unregistered_behavior: Unregistered::DefaultTeam(team),
+            ..
+        }) => Some(("unregistered_behavior", *team)),
+        _ => None,
+    };
+    default_team.into_iter()
+}
+
+/// Binds the config's team references to their organizations (E-T5-1 ②). `loaded_orgs` maps each
+/// id of `team_refs()` to the `teams.org_id` the repository loaded by that id, never to an org
+/// from the request or the config; a missing entry means no such live team. An organization
+/// provider may only name teams of its own organization.
+pub fn check_team_refs(
+    config: &ProviderConfig,
+    scope: ProviderScope,
+    loaded_orgs: &BTreeMap<TeamId, OrgId>,
+) -> Result<(), ConfigError> {
+    team_fields(config).try_for_each(|(field, team)| match (loaded_orgs.get(&team), scope) {
+        (None, _) => Err(ConfigError::Invalid {
+            field,
+            reason: "not_found",
+        }),
+        (Some(org), ProviderScope::Org(own)) if *org != own => Err(ConfigError::Invalid {
+            field,
+            reason: "other_org",
+        }),
+        (Some(_), ProviderScope::Platform | ProviderScope::Org(_)) => Ok(()),
+    })
+}
+
 /// Why a provider config was refused. No variant carries a value from the config, so an error
 /// can never echo a secret pasted into the wrong field.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -494,7 +530,11 @@ fn check_scim(c: &ScimConfig, scope: ProviderScope) -> Result<(), ConfigError> {
         ensure(target == own, "auto_create_team_org_id", "other_org")?;
     }
     let g = &c.guard;
-    ensure(g.threshold_min >= 1, "guard.threshold_min", "out_of_range")?;
+    ensure(
+        (1..=MAX_GUARD_THRESHOLD_MIN).contains(&g.threshold_min),
+        "guard.threshold_min",
+        "out_of_range",
+    )?;
     ensure(
         g.threshold_pct > Decimal::ZERO && g.threshold_pct <= Decimal::ONE,
         "guard.threshold_pct",
@@ -557,9 +597,9 @@ fn check_auth_webhook(c: &AuthWebhookConfig) -> Result<(), ConfigError> {
     c.header_allowlist.iter().try_for_each(|h| {
         ensure(header_name(h), "header_allowlist", "invalid_header_name")?;
         ensure(
-            !CREDENTIAL_HEADERS.iter().any(|c| h.eq_ignore_ascii_case(c)),
+            !is_never_forwarded(h),
             "header_allowlist",
-            "credential_header",
+            "never_forwarded",
         )
     })
 }
@@ -611,16 +651,23 @@ fn claim_map(m: &ClaimMap, field: &'static str) -> Result<(), ConfigError> {
     )
 }
 
-/// Organization providers reach the IdP only over https (§8.21.2 ④); which hosts are reachable
-/// is `UrlPolicy`'s decision at call time.
+/// Outbound IdP URLs are https (§8.21.2 ④). Plain http is allowed only for a platform provider on
+/// a loopback host (the local IdP of D18); which hosts are reachable is `UrlPolicy`'s decision.
 fn outbound_url(url: &Url, scope: ProviderScope, field: &'static str) -> Result<(), ConfigError> {
-    match scope {
-        ProviderScope::Org(_) => https_url(url, field),
-        ProviderScope::Platform => ensure(
-            matches!(url.scheme(), "https" | "http"),
-            field,
-            "http_or_https_required",
-        ),
+    let local_http = url.scheme() == "http" && scope == ProviderScope::Platform && loopback(url);
+    if local_http {
+        Ok(())
+    } else {
+        https_url(url, field)
+    }
+}
+
+fn loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(ip)) => IpAddr::V4(ip).is_loopback(),
+        Some(Host::Ipv6(ip)) => IpAddr::V6(ip).is_loopback(),
+        Some(Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        None => false,
     }
 }
 
