@@ -176,21 +176,31 @@ fn mg(n: u128) -> ModelGroupId {
 fn fallback_classified_before_generic() {
     let p = FallbackPolicy {
         generic: vec![mg(1), mg(2), mg(1)],
-        context_window: vec![mg(10), mg(2)],
+        context_window: vec![mg(10), mg(2), mg(10)],
         content_policy: vec![mg(20)],
     };
     use FallbackKind::*;
+    // a non-empty classified chain replaces the generic one: no fall-through to generic
     assert_eq!(
         fallback_chain(UpstreamErrorClass::ContextWindow, &p),
-        [
-            (ContextWindow, mg(10)),
-            (ContextWindow, mg(2)),
-            (Generic, mg(1))
-        ]
+        [(ContextWindow, mg(10)), (ContextWindow, mg(2))]
     );
     assert_eq!(
         fallback_chain(UpstreamErrorClass::ContentPolicy, &p),
-        [(ContentPolicy, mg(20)), (Generic, mg(1)), (Generic, mg(2))]
+        [(ContentPolicy, mg(20))]
+    );
+    // an empty classified chain leaves the generic one
+    let empty_classified = FallbackPolicy {
+        context_window: Vec::new(),
+        ..p.clone()
+    };
+    assert_eq!(
+        fallback_chain(UpstreamErrorClass::ContextWindow, &empty_classified),
+        [(Generic, mg(1)), (Generic, mg(2))]
+    );
+    assert_eq!(
+        fallback_chain(UpstreamErrorClass::ContentPolicy, &empty_classified),
+        [(ContentPolicy, mg(20))]
     );
     for class in [
         UpstreamErrorClass::RateLimited,

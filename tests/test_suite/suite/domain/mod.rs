@@ -5,6 +5,7 @@ mod billing;
 mod billing_p2;
 mod bound;
 mod catalog_doc;
+mod controls;
 mod cost_apply;
 mod cost_lower;
 mod cost_rate;
