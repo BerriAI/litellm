@@ -17,8 +17,8 @@ struct IssuedAt {
     issued_at: Timestamp,
 }
 
-/// Plan D32 order: envelope, format and key purpose, key lookup, `verify_strict`, then the
-/// signing window. Nothing in the payload is read before the signature verifies.
+/// Plan D32 order: envelope, format and key purpose, key lookup (keys were validated at
+/// construction), `verify_strict`, then the signing window. Nothing in the payload is read before the signature verifies.
 pub(crate) fn open(
     keys: &TrustedKeys,
     bytes: &[u8],
@@ -28,15 +28,12 @@ pub(crate) fn open(
     if KeyPurpose::from_format(&envelope.format) != Some(expected) {
         return Err(LicenseRejection::WrongPurpose);
     }
-    let key = keys.lookup(&envelope.key_id)?;
-    if key.purpose != expected {
+    let trusted = keys.lookup(&envelope.key_id)?;
+    if trusted.key.purpose != expected {
         return Err(LicenseRejection::WrongPurpose);
     }
-    let Some(verifying_key) = key.verifying_key() else {
-        tracing::error!(key_id = %envelope.key_id, "trusted license key is not a valid prime-order point");
-        return Err(LicenseRejection::UnknownKey);
-    };
-    verifying_key
+    trusted
+        .verifying_key
         .verify_strict(
             &signing_input(expected.format(), &envelope.payload),
             &Signature::from_bytes(&envelope.signature),
@@ -44,7 +41,7 @@ pub(crate) fn open(
         .map_err(|_| LicenseRejection::BadSignature)?;
     let issued: IssuedAt = serde_json::from_slice(&envelope.payload)
         .map_err(|e| LicenseRejection::Payload(DocError::Json(e.to_string())))?;
-    if !key.window_contains(issued.issued_at) {
+    if !trusted.key.window_contains(issued.issued_at) {
         return Err(LicenseRejection::OutsideSigningWindow);
     }
     Ok(SignedPayload {

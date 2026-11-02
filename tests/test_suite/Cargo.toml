@@ -81,10 +81,8 @@ proptest.workspace = true
 tokio-util.workspace = true
 aws-smithy-eventstream.workspace = true
 aws-smithy-types.workspace = true
-hex.workspace = true
 http.workspace = true
 ipnet.workspace = true
-base64.workspace = true
 zeroize.workspace = true
 hyper = { workspace = true, features = ["client", "http2"] }
 hyper-util.workspace = true

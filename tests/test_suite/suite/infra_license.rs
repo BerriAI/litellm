@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::str::FromStr;
 
-use ed25519_dalek::Signer;
+use ed25519_dalek::{Signer, VerifyingKey};
 use jiff::Timestamp;
 use litellm_domain::ids::LicenseId;
 use litellm_domain::license::document::{
@@ -233,29 +233,6 @@ fn unknown_or_revoked_key_rejected() {
         ),
         Err(LicenseRejection::RevokedKey)
     );
-
-    let mut identity_point = [0u8; 32];
-    identity_point[0] = 1;
-    let weak = TrustedKeys::new(
-        vec![TrustedKey {
-            key_id: Cow::Borrowed("weak"),
-            purpose: KeyPurpose::License,
-            public_key: identity_point,
-            window_from: at("2020-01-01T00:00:00Z"),
-            window_until: None,
-        }],
-        vec![],
-    )
-    .unwrap();
-    assert_eq!(
-        Ed25519Verifier::new(weak).verify_license(&envelope_json(
-            LICENSE_FORMAT,
-            "weak",
-            &payload,
-            &by_a
-        )),
-        Err(LicenseRejection::UnknownKey)
-    );
 }
 
 #[test]
@@ -430,36 +407,18 @@ fn cross_purpose_signatures_rejected() {
         Err(LicenseRejection::WrongPurpose)
     );
 
-    let shared = keys.key("lic-test-a").unwrap().trusted_key();
-    let dual = Ed25519Verifier::new(
-        TrustedKeys::new(
-            vec![
-                TrustedKey {
-                    key_id: Cow::Borrowed("dual-lic"),
-                    ..shared.clone()
-                },
-                TrustedKey {
-                    key_id: Cow::Borrowed("dual-srl"),
-                    purpose: KeyPurpose::Srl,
-                    ..shared
-                },
-            ],
-            vec![],
-        )
-        .unwrap(),
-    );
-    let srl_signed = raw_signed(&keys, "lic-test-a", &signing_input(SRL_FORMAT, &srl));
+    let srl_signed = raw_signed(&keys, "srl-test-a", &signing_input(SRL_FORMAT, &srl));
     assert!(
-        dual.verify_srl(&envelope_json(SRL_FORMAT, "dual-srl", &srl, &srl_signed))
+        v.verify_srl(&envelope_json(SRL_FORMAT, "srl-test-a", &srl, &srl_signed))
             .is_ok()
     );
-    let license_signed = raw_signed(&keys, "lic-test-a", &signing_input(LICENSE_FORMAT, &srl));
+    let license_prefixed = raw_signed(&keys, "srl-test-a", &signing_input(LICENSE_FORMAT, &srl));
     assert_eq!(
-        dual.verify_srl(&envelope_json(
+        v.verify_srl(&envelope_json(
             SRL_FORMAT,
-            "dual-srl",
+            "srl-test-a",
             &srl,
-            &license_signed
+            &license_prefixed
         )),
         Err(LicenseRejection::BadSignature)
     );
@@ -524,6 +483,7 @@ fn key_set_rejects_duplicates_and_empty_windows() {
                 a.clone(),
                 TrustedKey {
                     purpose: KeyPurpose::Srl,
+                    public_key: keys.key("srl-test-a").unwrap().trusted_key().public_key,
                     ..a.clone()
                 }
             ],
@@ -552,4 +512,101 @@ fn key_set_rejects_duplicates_and_empty_windows() {
             .collect();
     assert_eq!(expected.len(), 4);
     assert_eq!(keys.trusted().unwrap().fingerprints(), expected);
+}
+
+fn key_with(key_id: &'static str, purpose: KeyPurpose, public_key: [u8; 32]) -> TrustedKey {
+    TrustedKey {
+        key_id: Cow::Borrowed(key_id),
+        purpose,
+        public_key,
+        window_from: at("2020-01-01T00:00:00Z"),
+        window_until: None,
+    }
+}
+
+fn identity_point() -> [u8; 32] {
+    let mut point = [0u8; 32];
+    point[0] = 1;
+    point
+}
+
+fn undecodable_point() -> [u8; 32] {
+    (2u8..=u8::MAX)
+        .map(|b| {
+            let mut bytes = [0u8; 32];
+            bytes[0] = b;
+            bytes
+        })
+        .find(|bytes| VerifyingKey::from_bytes(bytes).is_err())
+        .unwrap()
+}
+
+#[test]
+fn key_set_rejects_shared_public_keys() {
+    let keys = keys();
+    let lic = keys.key("lic-test-a").unwrap().trusted_key().public_key;
+    for purpose in [KeyPurpose::License, KeyPurpose::Srl] {
+        assert_eq!(
+            TrustedKeys::new(
+                vec![
+                    key_with("first", KeyPurpose::License, lic),
+                    key_with("second", purpose, lic),
+                ],
+                vec![]
+            ),
+            Err(KeySetError::DuplicatePublicKey("second".to_owned())),
+            "{purpose:?}"
+        );
+    }
+}
+
+#[test]
+fn key_set_rejects_invalid_and_small_order_public_keys() {
+    for (name, public_key) in [("weak", identity_point()), ("garbage", undecodable_point())] {
+        assert_eq!(
+            TrustedKeys::new(
+                vec![key_with(name, KeyPurpose::License, public_key)],
+                vec![]
+            ),
+            Err(KeySetError::InvalidPublicKey(name.to_owned())),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn bad_embedded_table_fails_closed_to_empty_set() {
+    let keys = keys();
+    let lic = keys.key("lic-test-a").unwrap().trusted_key();
+    let srl = keys.key("srl-test-a").unwrap().trusted_key();
+    let good = TrustedKeys::from_table(&[lic.clone(), srl.clone()], &[]);
+    assert_eq!(good.fingerprints().len(), 2);
+
+    let bad_tables: [Vec<TrustedKey>; 3] = [
+        vec![
+            lic.clone(),
+            key_with("weak", KeyPurpose::Srl, identity_point()),
+        ],
+        vec![
+            lic.clone(),
+            key_with("dup", KeyPurpose::Srl, lic.public_key),
+        ],
+        vec![lic.clone(), srl.clone(), lic.clone()],
+    ];
+    let envelope = keys
+        .sign_envelope(
+            LICENSE_FORMAT,
+            "lic-test-a",
+            &license_payload("2026-01-01T00:00:00Z", json!({})),
+        )
+        .unwrap();
+    for (i, table) in bad_tables.iter().enumerate() {
+        let set = TrustedKeys::from_table(table, &[]);
+        assert!(set.fingerprints().is_empty(), "table {i}");
+        assert_eq!(
+            Ed25519Verifier::new(set).verify_license(&envelope),
+            Err(LicenseRejection::UnknownKey),
+            "table {i}"
+        );
+    }
 }
