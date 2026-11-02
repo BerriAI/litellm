@@ -13,6 +13,19 @@ impl Ed25519Verifier {
     pub fn new(keys: TrustedKeys) -> Ed25519Verifier {
         Ed25519Verifier { keys }
     }
+
+    /// Runs the full `verify_license` or `verify_srl` check for `purpose`, for callers outside
+    /// the ports layer (the license signer's self-check).
+    pub fn verify_document(
+        &self,
+        envelope: &[u8],
+        purpose: KeyPurpose,
+    ) -> Result<(), LicenseRejection> {
+        match purpose {
+            KeyPurpose::License => self.verify_license(envelope).map(drop),
+            KeyPurpose::Srl => self.verify_srl(envelope).map(drop),
+        }
+    }
 }
 
 impl LicenseVerifier for Ed25519Verifier {

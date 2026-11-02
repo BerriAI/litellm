@@ -27,6 +27,10 @@ entry point: `cargo test --profile release-fast --test test_suite`.
 | `LITELLM_TEST_PG_FAILOVER_CMD` | P2 live: command that triggers the PostgreSQL failover/restart for that disposable instance. |
 | `LITELLM_TEST_REDIS_FAILOVER_CMD` | P2 live: command that triggers the Redis primary switch of a disposable Redis (never the shared one). |
 | `LITELLM_BENCH_*` | P2 live (Task 9, 11): benchmark driver parameters (`billing_probe`, `bench_hot_account`); see each task. |
+| `LITELLM_TEST_PKCS11_MODULE` | P6 live (Task 11): path of the PKCS#11 module (for example `libsofthsm2.so`). |
+| `LITELLM_TEST_PKCS11_TOKEN_LABEL` | P6 live: label of the token holding the Ed25519 test key. |
+| `LITELLM_TEST_PKCS11_PIN` | P6 live: user PIN of that token. |
+| `LITELLM_TEST_PKCS11_KEY_LABEL` | P6 live: `CKA_LABEL` of the Ed25519 key pair (non-extractable, sensitive private key). |
 
 Missing PG or Redis variables fail the test. Missing live (cloud credential) variables skip the
 test in `local` mode and fail it in `release`/`record` mode.
