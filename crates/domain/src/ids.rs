@@ -145,6 +145,12 @@ define_ulid_id!(
     GrantId,
     LicenseId,
     IdentityProviderId,
+    RoleMappingId,
+    UserIdentityId,
+    ScimTokenId,
+    InvitationId,
+    ScimGroupId,
+    EmailDomainClaimId,
 );
 
 /// External end-user identifier supplied by the caller (spec §6.1).

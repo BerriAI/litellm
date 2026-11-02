@@ -1,0 +1,29 @@
+# Test-only Ed25519 signing keys (plan D8). NOT production keys: these seeds are public and
+# must never appear in crates/ or xtask/ (checked by `xtask license-keys --check`).
+# Seeds were generated once with `openssl rand -hex 32`.
+
+[[key]]
+key_id = "lic-test-a"
+purpose = "license"
+seed = "7cdde376d86cf982fac64ae203008c49e2ecee6d8b45aad8aee9912282a93e42"
+window_from = "2020-01-01T00:00:00Z"
+
+[[key]]
+key_id = "lic-test-b"
+purpose = "license"
+seed = "f584ae167238eaa1b09157575555239e2078b4e68b5af8aa3873433b5cf5273b"
+window_from = "2026-01-01T00:00:00Z"
+window_until = "2027-01-01T00:00:00Z"
+
+[[key]]
+key_id = "srl-test-a"
+purpose = "srl"
+seed = "0e2ddb7531f3d54d3f07ed846925066557dc1429f07e368938d99e2a0362eec3"
+window_from = "2020-01-01T00:00:00Z"
+
+[[key]]
+key_id = "lic-test-revoked"
+purpose = "license"
+seed = "6a474e8a4d1848bc65ea552d62eff3238a2480868ad0cfce6d565a0a460d75c7"
+window_from = "2020-01-01T00:00:00Z"
+revoked = true
