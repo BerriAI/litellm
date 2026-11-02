@@ -137,6 +137,7 @@ fn signer_refuses_a_document_of_the_other_purpose_without_signing() {
         sign_license(&payload, &srl, &srl_key),
         Err(SignError::WrongPurpose {
             signer: KeyPurpose::Srl,
+            declared: KeyPurpose::Srl,
             document: KeyPurpose::License
         })
     ));
@@ -147,6 +148,7 @@ fn signer_refuses_a_document_of_the_other_purpose_without_signing() {
         sign_srl(&srl_payload("2026-01-02T00:00:00Z"), &lic, &lic_key),
         Err(SignError::WrongPurpose {
             signer: KeyPurpose::License,
+            declared: KeyPurpose::License,
             document: KeyPurpose::Srl
         })
     ));
@@ -165,7 +167,8 @@ fn declared_key_of_the_other_purpose_is_refused_before_signing() {
     assert!(matches!(
         sign_license(&payload, &lying, &srl_key),
         Err(SignError::WrongPurpose {
-            signer: KeyPurpose::Srl,
+            signer: KeyPurpose::License,
+            declared: KeyPurpose::Srl,
             document: KeyPurpose::License
         })
     ));
@@ -446,15 +449,15 @@ fn toml_entry(key: &TrustedKey) -> String {
     )
 }
 
-fn embedded(keys: &[TrustedKey]) -> TrustedKeys {
-    TrustedKeys::new(keys.to_vec(), vec![]).unwrap()
+fn embedded(keys: &[TrustedKey]) -> Result<TrustedKeys, KeySetError> {
+    TrustedKeys::try_from_table(keys, &[])
 }
 
 #[test]
 fn check_fails_when_manifest_entries_differ_from_embedded_keys() {
     let shipped = release_key("lic-prod-1", KeyPurpose::License);
     let root = minimal_tree("license_entries_equal", &toml_entry(&shipped));
-    check_key_tables(&root, &embedded(std::slice::from_ref(&shipped))).unwrap();
+    check_key_tables(&root, embedded(std::slice::from_ref(&shipped))).unwrap();
     match check(&root) {
         Err(LicenseKeysError::EntryMismatch {
             embedded_only,
@@ -464,6 +467,37 @@ fn check_fails_when_manifest_entries_differ_from_embedded_keys() {
             assert_eq!(manifest_only, vec!["lic-prod-1".to_owned()]);
         }
         other => panic!("expected EntryMismatch, got {other:?}"),
+    }
+}
+
+#[rstest::rstest]
+#[case::test_key_next_to_its_duplicate("duplicate")]
+#[case::empty_window("window")]
+fn invalid_embedded_table_fails_the_check_instead_of_degrading_to_empty(#[case] kind: &str) {
+    let keys = keys();
+    let test_key = keys.key("lic-test-a").unwrap().trusted_key();
+    let table = match kind {
+        "duplicate" => vec![
+            test_key.clone(),
+            TrustedKey {
+                key_id: Cow::Borrowed("lic-prod-1"),
+                ..test_key
+            },
+        ],
+        _ => {
+            let shipped = release_key("lic-prod-1", KeyPurpose::License);
+            vec![TrustedKey {
+                window_until: Some(shipped.window_from),
+                ..shipped
+            }]
+        }
+    };
+    assert_eq!(TrustedKeys::from_table(&table, &[]).entries().count(), 0);
+    let root = minimal_tree(&format!("license_invalid_table_{kind}"), &real_manifest());
+    let expected = TrustedKeys::try_from_table(&table, &[]).unwrap_err();
+    match check_key_tables(&root, embedded(&table)) {
+        Err(LicenseKeysError::EmbeddedTable(found)) => assert_eq!(found, expected),
+        other => panic!("expected EmbeddedTable, got {other:?}"),
     }
 }
 
@@ -493,7 +527,7 @@ fn same_public_key_with_a_different_entry_fails_the_check(#[case] field: &str) {
         },
     };
     let root = minimal_tree(&format!("license_entry_{field}"), &toml_entry(&listed));
-    match check_key_tables(&root, &embedded(&[shipped])) {
+    match check_key_tables(&root, embedded(&[shipped])) {
         Err(LicenseKeysError::EntryMismatch {
             embedded_only,
             manifest_only,
@@ -519,6 +553,7 @@ fn test_key_written_as_a_byte_array_into_a_key_table_fails_the_check() {
     )
     .unwrap();
     let fingerprint = embedded(std::slice::from_ref(&test_key))
+        .unwrap()
         .fingerprints()
         .into_iter()
         .next()
@@ -530,7 +565,7 @@ fn test_key_written_as_a_byte_array_into_a_key_table_fails_the_check() {
         ("manifest", vec![], toml_entry(&test_key)),
     ] {
         std::fs::write(root.join("config/license/production-keys.toml"), &manifest).unwrap();
-        match check_key_tables(&root, &embedded(&embedded_keys)) {
+        match check_key_tables(&root, embedded(&embedded_keys)) {
             Err(LicenseKeysError::TestKeyInKeySet {
                 table: found,
                 fingerprint: hit,
