@@ -51,6 +51,9 @@ pub(super) fn at(role: Role, scope: RoleScope) -> Vec<RoleGrant> {
     vec![RoleGrant { role, scope }]
 }
 
+/// The `application_name` of the harness pools (the backends a case may terminate).
+pub(super) const TENANCY_APP: &str = "litellm-test-tenancy";
+
 pub(super) async fn harness(case: &str) -> Harness {
     let db = TestDb::fresh(case).unwrap();
     let pool = db.pool().await.unwrap();
@@ -60,7 +63,7 @@ pub(super) async fn harness(case: &str) -> Harness {
         sizes: test_pool_sizes(),
         acquire_timeout: Duration::from_secs(5),
         analytics_statement_timeout: Duration::from_secs(30),
-        application_name: "litellm-test-tenancy".to_owned(),
+        application_name: TENANCY_APP.to_owned(),
         close_timeout: Duration::from_secs(30),
     };
     let pools = PgPools::connect(&cfg).await.unwrap();

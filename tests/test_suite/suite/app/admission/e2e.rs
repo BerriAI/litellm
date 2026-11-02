@@ -34,7 +34,7 @@ use litellm_domain::ids::{
     RequestId,
 };
 use litellm_domain::limits::{
-    Budget, BudgetPeriod, LimitPolicy, LimitScope, RateLimits, ScopeKind,
+    Budget, BudgetPeriod, Enforce, LimitPolicy, LimitScope, RATE_LIMIT_MAX, RateLimits, ScopeKind,
 };
 use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::ResourceRef;
@@ -56,7 +56,7 @@ use litellm_ports::limits::LimitKind;
 use litellm_test_suite::env::TestEnv;
 use litellm_test_suite::pg::{terminate_own_backends, test_pool_sizes};
 use litellm_test_suite::redis::{TestRedis, kill_client, unlink_case_keys};
-use litellm_test_suite::spans::{SpanCapture, set_thread_default};
+use litellm_test_suite::spans::SpanCapture;
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
 use tokio::sync::watch;
@@ -68,7 +68,7 @@ use super::super::keys::{Fx, body, fixture, request};
 use crate::infra_postgres::billing::{
     activate_embedded_catalog, counted, money, monthly, statement_counts,
 };
-use crate::support::{LogBuf, bounded, wait_for_lock_waiters};
+use crate::support::{LogBuf, bounded, capture_logs, logged_times, wait_for_lock_waiters};
 
 /// Upper bound of one test operation.
 const BOUND: &str = "0.05";
@@ -179,6 +179,18 @@ async fn case_client(t: &TestRedis) -> RedisClient {
     let client = RedisClient::connect_lazy(cfg);
     wait_up(&client).await;
     client
+}
+
+/// A client of a closed port: every limiter call over it fails `Unavailable`.
+fn unreachable_client() -> RedisClient {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    RedisClient::connect_lazy(RedisConfig::new(RedisMode::Single {
+        url: SecretValue::new(format!("redis://127.0.0.1:{port}")),
+    }))
 }
 
 pub(super) async fn wait_up(client: &RedisClient) {
@@ -317,16 +329,7 @@ impl Stack {
         let redis = TestRedis::new(case).unwrap();
         let client = match &s.redis {
             RedisChoice::Case => case_client(&redis).await,
-            RedisChoice::Unreachable => {
-                let port = std::net::TcpListener::bind("127.0.0.1:0")
-                    .unwrap()
-                    .local_addr()
-                    .unwrap()
-                    .port();
-                RedisClient::connect_lazy(RedisConfig::new(RedisMode::Single {
-                    url: SecretValue::new(format!("redis://127.0.0.1:{port}")),
-                }))
-            }
+            RedisChoice::Unreachable => unreachable_client(),
             RedisChoice::Cluster(urls) => {
                 let mut cfg = RedisConfig::new(RedisMode::Cluster {
                     urls: urls.iter().cloned().map(SecretValue::new).collect(),
@@ -418,6 +421,28 @@ impl Stack {
             &self.running,
             &self.fx,
             cfg,
+        )
+    }
+
+    /// Another service over `repo` whose limiter talks to a closed port (Redis gone for this
+    /// instance only), with `fail_open`.
+    pub(super) fn service_without_redis(&self, repo: &PgBillingRepo, fail_open: bool) -> Service {
+        let limiter = Arc::new(RedisLimiter::new(
+            unreachable_client(),
+            KeySpace::new(self.redis.prefix()),
+            self.cfg.permit_ttl,
+        ));
+        service_over(
+            repo,
+            &limiter,
+            &self.end_users,
+            &self.backlog,
+            &self.running,
+            &self.fx,
+            AdmissionConfig {
+                fail_open,
+                ..self.cfg
+            },
         )
     }
 
@@ -697,17 +722,6 @@ fn team_limits() -> LimitPolicy {
         Some(monthly("10.00")),
         Some(rates(Some(100), Some(1_000_000), Some(5))),
     )
-}
-
-/// The thread's log lines while the guard lives.
-fn capture_logs() -> (LogBuf, tracing::subscriber::DefaultGuard) {
-    let logs = LogBuf::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(logs.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
-        .finish();
-    (logs.clone(), set_thread_default(subscriber))
 }
 
 fn logged(logs: &LogBuf) -> String {
@@ -2122,6 +2136,539 @@ async fn ticket_drop_after_dispatch_releases_permits_only() {
         drop(t);
         s.counters_become(&s.team_scope(), (1, 1_200, 0)).await;
         assert_eq!(s.state(op).await, "dispatched");
+        s.close().await;
+    })
+    .await;
+}
+
+/// D-H1/D-H2: a 429 names the dimension that rejected it — tokens, the UTC day's tokens, or the
+/// concurrency limit — with the limit of that dimension in its message.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn rate_limits_name_the_rejecting_dimension() {
+    bounded(async {
+        let s = Stack::open("adm_rate_dimensions", Setup::default()).await;
+        let p = s.principal().await;
+        let with_rates = |rate: RateLimits| {
+            altered(&p, |p| {
+                p.facts.key.policy = Some(policy(None, Some(rate)));
+            })
+        };
+        let tokens = with_rates(rates(None, Some(100), None));
+        let daily = with_rates(RateLimits {
+            tpd: Some(100),
+            ..RateLimits::default()
+        });
+        for (principal, kind, needle) in [
+            (&tokens, LimitKind::Tokens, "Current limit: 100"),
+            (&daily, LimitKind::DailyTokens, "Current limit: 100"),
+        ] {
+            let failure = s
+                .service
+                .admit(principal, AdmissionShape::CALL, s.plan(None))
+                .await
+                .unwrap_err();
+            let AdmissionFailure::RateLimited(r) = &failure else {
+                panic!("{failure:?}");
+            };
+            assert_eq!((&r.scope, r.kind), (&s.key_scope(), kind), "{failure:?}");
+            assert!(r.message.contains(needle), "{}", r.message);
+            assert_eq!(failure.code(), "rate_limited");
+        }
+        let one_at_a_time = with_rates(rates(None, None, Some(1)));
+        let held = s
+            .service
+            .admit(&one_at_a_time, AdmissionShape::CALL, s.plan(None))
+            .await
+            .unwrap();
+        let failure = s
+            .service
+            .admit(&one_at_a_time, AdmissionShape::CALL, s.plan(None))
+            .await
+            .unwrap_err();
+        let AdmissionFailure::RateLimited(r) = &failure else {
+            panic!("{failure:?}");
+        };
+        assert_eq!((&r.scope, r.kind), (&s.key_scope(), LimitKind::Concurrency));
+        s.service.abandon(held).await;
+        assert_eq!(s.counters(&s.key_scope()).await, (0, 0, 0));
+        s.close().await;
+    })
+    .await;
+}
+
+/// The limiter refuses a token cost it cannot count exactly (above `RATE_LIMIT_MAX`, D12): a
+/// caller defect, never a 429 or a silent admission.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn token_cost_beyond_the_limiter_range_is_an_invalid_plan() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_token_range",
+            Setup {
+                key_policy: Some(policy(None, Some(rates(None, Some(1_000), None)))),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let plan = s.plan_tokens(None, RATE_LIMIT_MAX + 1, 0);
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&failure, AdmissionFailure::InvalidPlan(reason) if reason.contains("token cost")),
+            "{failure:?}"
+        );
+        assert_eq!(s.counters(&s.key_scope()).await, (0, 0, 0));
+        assert_eq!(s.operations().await, 0);
+        s.close().await;
+    })
+    .await;
+}
+
+/// A Redis command error (here a counter key of the wrong type) is not an outage: the request is
+/// refused 503 `ratelimit_unavailable` even with `fail_open`, never judged by local counters.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn redis_command_error_refuses_the_request() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_redis_command_error",
+            Setup {
+                key_policy: Some(policy(None, Some(rates(Some(10), None, None)))),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let mut conn = s.redis.connection().await.unwrap();
+        let () = redis::cmd("SET")
+            .arg(s.keys(&s.key_scope()).rpm)
+            .arg("not-a-hash")
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let p = s.principal().await;
+        for service in [
+            &s.service,
+            &s.service_with(AdmissionConfig {
+                fail_open: true,
+                ..s.cfg
+            }),
+        ] {
+            assert_eq!(
+                service
+                    .admit(&p, AdmissionShape::CALL, s.plan(None))
+                    .await
+                    .unwrap_err(),
+                AdmissionFailure::RateLimiterUnavailable
+            );
+        }
+        assert_eq!(s.operations().await, 0);
+        s.close().await;
+    })
+    .await;
+}
+
+/// D39: an `OnUpstreamPressure` limit asks the deployment's pressure only when a scope enforces
+/// on it; without pressure it is not enforced, and an unanswered question (no deployment, or
+/// Redis gone with `fail_open`) enforces it.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn upstream_pressure_limits_fail_closed_when_unknown() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_upstream_pressure",
+            Setup {
+                key_policy: Some(policy(
+                    None,
+                    Some(RateLimits {
+                        rpm: Some(1),
+                        enforce: Enforce::OnUpstreamPressure,
+                        ..RateLimits::default()
+                    }),
+                )),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        // No failures recorded for the deployment: no pressure, the rpm of 1 is not enforced.
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            held.push(
+                s.service
+                    .admit(&p, AdmissionShape::CALL, s.plan(None))
+                    .await
+                    .unwrap(),
+            );
+        }
+        for t in held.drain(..) {
+            s.service.abandon(t).await;
+        }
+        // No deployment to ask about: enforced.
+        let without_deployment = || CallPlan {
+            deployment: None,
+            ..s.plan(None)
+        };
+        held.push(
+            s.service
+                .admit(&p, AdmissionShape::CALL, without_deployment())
+                .await
+                .unwrap(),
+        );
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::CALL, without_deployment())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&failure, AdmissionFailure::RateLimited(r) if r.kind == LimitKind::Requests),
+            "{failure:?}"
+        );
+        for t in held.drain(..) {
+            s.service.abandon(t).await;
+        }
+        // Redis gone, `fail_open`: the pressure is unknown, so the local counters enforce it.
+        let degraded = s.service_without_redis(&s.repo, true);
+        held.push(
+            degraded
+                .admit(&p, AdmissionShape::CALL, s.plan(None))
+                .await
+                .unwrap(),
+        );
+        let failure = degraded
+            .admit(&p, AdmissionShape::CALL, s.plan(None))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&failure, AdmissionFailure::RateLimited(r) if r.kind == LimitKind::Requests),
+            "{failure:?}"
+        );
+        for t in held {
+            degraded.abandon(t).await;
+        }
+        s.close().await;
+    })
+    .await;
+}
+
+/// §8.2 step 10: once a request is admitted on Redis, failures of the limiter side afterwards —
+/// compensation, token settlement, permit release — are logged and never change the outcome;
+/// what they leave behind is bounded by the windows and the permit TTL.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn limiter_failures_after_admission_are_logged_not_returned() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_limiter_after",
+            Setup {
+                key_policy: Some(policy(None, Some(rates(Some(10), Some(100_000), Some(5))))),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let (logs, _guard) = capture_logs();
+        let p = s.principal().await;
+        let gone = s.service_without_redis(&s.repo, false);
+        // Never dispatched: the compensation fails, the counts and the permit stay.
+        let t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan(None))
+            .await
+            .unwrap();
+        gone.abandon(t).await;
+        logged_times(&logs, "ratelimit_compensation_failed", 1).await;
+        // Dispatched, then abandoned: an ERROR names the ticket; the permit release fails.
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        s.service.dispatch(&mut t, &[key]).await.unwrap();
+        let abandoned = t.operation(&key).unwrap();
+        gone.abandon(t).await;
+        logged_times(&logs, "ticket_abandoned_after_dispatch", 1).await;
+        logged_times(&logs, "concurrency_release_failed", 1).await;
+        assert_eq!(s.state(abandoned).await, "dispatched");
+        // Settled: the ledger outcome stands; the token settlement and the release fail.
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        s.service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        let settled = gone.settle(t, vec![s.item(op, "0.01")], 700).await.unwrap();
+        assert!(matches!(
+            settled.items[0].outcome,
+            SettleOutcome::Applied { .. }
+        ));
+        logged_times(&logs, "ratelimit_settle_failed", 1).await;
+        logged_times(&logs, "concurrency_release_failed", 2).await;
+        assert_eq!(s.state(op).await, "settled");
+        // Every count and permit is still held on Redis.
+        assert_eq!(s.counters(&s.key_scope()).await, (3, 3_600, 3));
+        s.close().await;
+    })
+    .await;
+}
+
+/// The ticket's accessors and the dispatch contract: nothing to dispatch is a no-op, a key that
+/// was not admitted is a caller defect, and a second dispatch of the same request (a later
+/// fan-out part) replaces the lease keeper.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn ticket_accessors_and_dispatch_contract() {
+    bounded(async {
+        let s = Stack::open("adm_ticket_contract", Setup::default()).await;
+        let p = s.principal().await;
+        let mut plan = s.plan(None);
+        let first = plan.ops[0].key;
+        plan.ops.push(s.op(first.request_id, 1, 0, BOUND));
+        let second = plan.ops[1].key;
+        let mut t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        assert_eq!(
+            t.operations().iter().map(|op| op.key).collect::<Vec<_>>(),
+            vec![first, second]
+        );
+        assert!(format!("{t:?}").starts_with("Ticket"), "{t:?}");
+        assert_eq!(t.lease(), None);
+        s.service.dispatch(&mut t, &[]).await.unwrap();
+        assert_eq!(t.lease(), None);
+        let stranger = OperationKey {
+            part_index: 7,
+            ..first
+        };
+        assert!(matches!(
+            s.service.dispatch(&mut t, &[stranger]).await.unwrap_err(),
+            AdmissionFailure::InvalidPlan(_)
+        ));
+        s.service.dispatch(&mut t, &[first]).await.unwrap();
+        let lease = t.lease().unwrap();
+        s.service.dispatch(&mut t, &[second]).await.unwrap();
+        assert!(t.lease().unwrap().generation >= lease.generation);
+        assert!(!t.lease_lost());
+        let items = [first, second]
+            .iter()
+            .map(|key| s.item(t.operation(key).unwrap(), "0.01"))
+            .collect();
+        s.service.settle(t, items, 0).await.unwrap();
+        assert_eq!(s.in_state("settled").await, 2);
+        s.close().await;
+    })
+    .await;
+}
+
+/// A snapshot not confirmed within `config_sync.deadline` admits nothing (503 `not_ready`).
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn stale_snapshot_is_not_ready() {
+    bounded(async {
+        let s = Stack::open("adm_stale_snapshot", Setup::default()).await;
+        let p = s.principal().await;
+        s.fx.clock
+            .advance(jiff::SignedDuration::try_from(DEADLINE + Duration::from_secs(60)).unwrap());
+        assert_eq!(
+            s.service
+                .admit(&p, AdmissionShape::CALL, s.plan(None))
+                .await
+                .unwrap_err(),
+            AdmissionFailure::NotReady
+        );
+        assert_eq!(
+            s.service.gate(&p, AdmissionShape::CALL).await.unwrap_err(),
+            AdmissionFailure::NotReady
+        );
+        assert_eq!(s.operations().await, 0);
+        s.close().await;
+    })
+    .await;
+}
+
+/// D6: a later attempt of a request (no attempt 0 in its batch) is admitted under its root's
+/// period anchor, so a retry never moves the budget period.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn retry_attempt_takes_the_root_period_anchor() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_retry_anchor",
+            Setup {
+                team_policy: Some(policy(Some(monthly("10.00")), None)),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let first = s.plan(None);
+        let root = first.ops[0].key;
+        let t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, first)
+            .await
+            .unwrap();
+        s.service.abandon(t).await;
+        let mut retry = s.op(root.request_id, 0, 0, BOUND);
+        retry.key.attempt_index = 1;
+        let t = s
+            .service
+            .admit(
+                &p,
+                AdmissionShape::CALL,
+                CallPlan {
+                    ops: vec![retry],
+                    ..s.plan(None)
+                },
+            )
+            .await
+            .unwrap();
+        let anchors = sqlx::query!(
+            r#"SELECT count(*) AS "ops!", count(DISTINCT period_anchor) AS "anchors!",
+                      max(attempt_index) AS "last_attempt!"
+                 FROM billing_operations WHERE request_id = $1"#,
+            to_uuid(root.request_id.ulid())
+        )
+        .fetch_one(&s.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (anchors.ops, anchors.anchors, anchors.last_attempt),
+            (2, 1, 1)
+        );
+        s.service.abandon(t).await;
+        s.close().await;
+    })
+    .await;
+}
+
+/// E-T21-8: a permit that disappeared from Redis before its renewal (expired or flushed) is
+/// reported by the renewal, which keeps running; it never cancels the call.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn renewal_reports_a_vanished_permit() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_permit_vanished",
+            Setup {
+                key_policy: Some(policy(None, Some(rates(None, None, Some(2))))),
+                permit_ttl: Duration::from_millis(900),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let (logs, _guard) = capture_logs();
+        let p = s.principal().await;
+        let t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan(None))
+            .await
+            .unwrap();
+        let mut conn = s.redis.connection().await.unwrap();
+        let removed: u64 = redis::cmd("DEL")
+            .arg(s.keys(&s.key_scope()).conc)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+        logged_times(&logs, "concurrency_permit_expired", 1).await;
+        s.service.abandon(t).await;
+        s.close().await;
+    })
+    .await;
+}
+
+/// A ticket dropped where no runtime can run its cleanup (a defect of the caller) is logged as
+/// an ERROR with its token; its counts and permit are then bounded by the window and the TTL.
+#[test]
+#[serial_test::serial(pg_heavy)]
+fn ticket_dropped_outside_a_runtime_is_logged() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (s, t) = rt.block_on(bounded(async {
+        let s = Stack::open(
+            "adm_drop_no_runtime",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan(None))
+            .await
+            .unwrap();
+        (s, t)
+    }));
+    let (logs, guard) = capture_logs();
+    drop(t);
+    drop(guard);
+    let text = logged(&logs);
+    assert!(text.contains("ticket_dropped_without_finish"), "{text}");
+    assert!(text.contains("ticket_cleanup_without_runtime"), "{text}");
+    rt.block_on(bounded(async {
+        assert_eq!(s.counters(&s.team_scope()).await, (1, 1_200, 1));
+        s.close().await;
+    }));
+}
+
+/// D34: the degraded alert's `ops` outbox write runs off the request path; when PostgreSQL is
+/// unreachable it is logged and the gate's answer does not change.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn degraded_alert_write_failure_is_logged() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_degraded_alert_fail",
+            Setup {
+                key_policy: Some(policy(None, Some(rates(Some(10), None, None)))),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let (logs, _guard) = capture_logs();
+        let p = s.principal().await;
+        // A ledger whose pools give up acquiring after one second, so the failed write shows
+        // within the case.
+        let quick = PgPools::connect(&PoolsConfig {
+            url: SecretValue::new(s.fx.h.db.url()),
+            read_replica_url: None,
+            sizes: test_pool_sizes(),
+            acquire_timeout: Duration::from_secs(1),
+            analytics_statement_timeout: Duration::from_secs(30),
+            application_name: s.app_name.clone(),
+            close_timeout: Duration::from_secs(30),
+        })
+        .await
+        .unwrap();
+        let repo = PgBillingRepo::new(
+            &quick,
+            BillingConfig {
+                lease_ttl: Duration::from_secs(600),
+                accrual_lookback_days: 7,
+            },
+        );
+        let degraded = s.service_without_redis(&repo, true);
+        let (closed, _) = s.fx.h.db.close_to_new_connections().await.unwrap();
+        degraded.gate(&p, AdmissionShape::CALL).await.unwrap();
+        logged_times(&logs, "ops_alert_failed", 1).await;
+        closed.reopen().await.unwrap();
+        assert_eq!(s.outbox("ops").await, 0);
+        quick.close().await.unwrap();
         s.close().await;
     })
     .await;

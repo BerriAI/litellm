@@ -6,21 +6,29 @@ pub(crate) mod crash;
 mod live;
 mod recovery;
 
+use std::collections::BTreeSet;
+use std::time::Duration;
+
 use jiff::Timestamp;
 use litellm_app::billing::{Billing, Pricing, settlement_basis_for};
-use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
+use litellm_domain::authz::{Caller, KeyScope, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::billing::{
     BillingOpState, CallEnd, PartialEvidence, PartialReason, SafetyFactor, SettlementBasis,
 };
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::catalog::CatalogEntry;
 use litellm_domain::cost::version::OverridesRevision;
-use litellm_domain::ids::{DeploymentId, InstanceId, OperationId, OrgId, TeamId, UserId};
+use litellm_domain::ids::{
+    ApiKeyId, ContainerId, DeploymentId, InstanceId, McpServerId, McpToolId, OperationId, OrgId,
+    TeamId, UserId,
+};
 use litellm_domain::limits::account::AccountKey;
 use litellm_domain::limits::{BudgetPeriod, ScopeKind};
 use litellm_domain::money::Money;
+use litellm_domain::resource::TargetRef;
 use litellm_domain::usage::Usage;
-use litellm_infra_postgres::billing::PgBillingRepo;
+use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
+use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::billing::{AdmitError, BillingError, BillingRepo, Lease, SettleOutcome};
 use ulid::Ulid;
@@ -623,6 +631,253 @@ async fn budget_adjustment_raises_available() {
                 .unwrap_err(),
             BillingError::AccountNotFound(_)
         ));
+        l.close().await;
+    })
+    .await;
+}
+
+/// §8.7.1: `settle_end` refuses a partial end (it settles with its evidence through
+/// `settle_partial`), and a call never sent upstream (`NotInvoked`) settles at zero as
+/// `proven_zero`.
+#[tokio::test]
+async fn settle_end_routes_partial_and_not_invoked_ends() {
+    bounded(async {
+        let l = Ledger::open("app_billing_end_routes", 2).await;
+        let b = billing(&l);
+        let entry = gpt4o();
+        let deployment = l.deployment().await;
+        let (op, at, lease) = dispatched(&l, &b, "0.50", deployment).await;
+        let partial = CallEnd::Partial {
+            reason: PartialReason::ClientCancelled,
+        };
+        assert_eq!(
+            b.settle_end(
+                Some(lease),
+                op,
+                partial,
+                llm_detail(&l, deployment, Usage::default()),
+                &pricing(&l, &entry, at),
+            )
+            .await
+            .unwrap_err(),
+            BillingError::InvalidBatch("a partial call end settles with its evidence")
+        );
+        assert_eq!(l.state(op).await, "dispatched");
+        let outcome = b
+            .settle_end(
+                Some(lease),
+                op,
+                CallEnd::NotInvoked,
+                llm_detail(&l, deployment, Usage::default()),
+                &pricing(&l, &entry, at),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, applied(BillingOpState::Settled, Money::ZERO));
+        assert_eq!(basis(&l, op).await.as_deref(), Some("proven_zero"));
+        l.close().await;
+    })
+    .await;
+}
+
+/// M1 for every metered detail kind: partial evidence replaces the usage of a service call and
+/// of a storage accrual as it does for a model call, and is priced; a tool call has no metered
+/// usage, so neither its partial end nor a metered settlement can price it.
+#[tokio::test]
+async fn partial_evidence_and_pricing_by_detail_kind() {
+    bounded(async {
+        let l = Ledger::open("app_billing_detail_kinds", 2).await;
+        let b = billing(&l);
+        let entry = gpt4o();
+        let deployment = l.deployment().await;
+        let evidence = || PartialEvidence {
+            observed_input: Some(1200),
+            forwarded_output: 300,
+            safety_factor: SafetyFactor::DEFAULT,
+            reason: PartialReason::StreamInterrupted,
+        };
+        let service = UsageDetail::Service {
+            family: EndpointFamily::Responses,
+            target: TargetRef::ModelGroup(l.group),
+            deployment: Some(deployment),
+            provider: "openai".to_owned(),
+            usage: Usage::default(),
+        };
+        let storage = UsageDetail::Storage {
+            resource: ContainerId::new(Ulid::new()),
+            day: jiff::civil::date(2026, 11, 2),
+            usage: Usage::default(),
+        };
+        for (detail, kind) in [(service, "service"), (storage, "storage")] {
+            let (op, at, lease) = dispatched(&l, &b, "0.50", deployment).await;
+            let outcome = b
+                .settle_partial(
+                    Some(lease),
+                    op,
+                    evidence(),
+                    900,
+                    detail,
+                    &pricing(&l, &entry, at),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    SettleOutcome::Applied { state: BillingOpState::Settled, amount }
+                        if amount > Money::ZERO
+                ),
+                "{kind}: {outcome:?}"
+            );
+            let (saved, _) = spend_event(&l, op).await;
+            assert_eq!(saved[kind]["usage"]["input_uncached"], 1200, "{kind}");
+            assert_eq!(saved[kind]["usage"]["output_text"], 360, "{kind}");
+        }
+        let tool = UsageDetail::Tool {
+            mcp_server: McpServerId::new(Ulid::new()),
+            tool: McpToolId::new(Ulid::new()),
+            calls: 1,
+        };
+        let (op, at, lease) = dispatched(&l, &b, "0.50", deployment).await;
+        assert_eq!(
+            b.settle_partial(
+                Some(lease),
+                op,
+                evidence(),
+                900,
+                tool.clone(),
+                &pricing(&l, &entry, at),
+            )
+            .await
+            .unwrap_err(),
+            BillingError::InvalidBatch("a tool call has no metered usage")
+        );
+        assert_eq!(
+            b.settle_end(
+                Some(lease),
+                op,
+                CallEnd::CompletedWithUsage,
+                tool,
+                &pricing(&l, &entry, at),
+            )
+            .await
+            .unwrap_err(),
+            BillingError::InvalidBatch("a tool call is priced by its price contract")
+        );
+        assert_eq!(l.state(op).await, "dispatched");
+        l.close().await;
+    })
+    .await;
+}
+
+/// R10: a resolution names the user who made it. A key acting for its owner resolves as that
+/// user; an ownerless key and the master key are refused even with a platform grant, and nothing
+/// is written.
+#[tokio::test]
+async fn resolution_requires_a_user_behind_the_caller() {
+    bounded(async {
+        let l = Ledger::open("app_billing_resolve_callers", 2).await;
+        let b = billing(&l);
+        let entry = gpt4o();
+        let deployment = l.deployment().await;
+        let user = UserId::new(l.tenant.user);
+        let platform = |role| RoleGrant {
+            role,
+            scope: RoleScope::Platform,
+        };
+        let key = |owner_user| Caller::Key {
+            key: ApiKeyId::new(Ulid::new()),
+            owner_user,
+            scopes: BTreeSet::from([KeyScope::AdminWrite]),
+        };
+        let cases = [
+            (key(Some(user)), platform(Role::BillingAdmin), true),
+            (key(None), platform(Role::BillingAdmin), false),
+            (Caller::MasterKey, platform(Role::PlatformAdmin), false),
+        ];
+        for (caller, grant, allowed) in cases {
+            let actor = Subject {
+                caller,
+                grants: vec![grant],
+            };
+            let (op, at, lease) = dispatched(&l, &b, "0.50", deployment).await;
+            b.settle_end(
+                Some(lease),
+                op,
+                CallEnd::NoEvidence,
+                llm_detail(&l, deployment, Usage::default()),
+                &pricing(&l, &entry, at),
+            )
+            .await
+            .unwrap();
+            let result = b
+                .resolve_as(
+                    &actor,
+                    op,
+                    money("0.20"),
+                    serde_json::json!({"ticket": "BILL-2"}),
+                )
+                .await;
+            let resolvers = sqlx::query_scalar!(
+                "SELECT actor_user_id FROM billing_resolutions WHERE operation_id = $1",
+                to_uuid(op.ulid())
+            )
+            .fetch_all(&l.pool)
+            .await
+            .unwrap();
+            if allowed {
+                assert_eq!(
+                    result.unwrap(),
+                    applied(BillingOpState::Settled, money("0.20")),
+                    "{actor:?}"
+                );
+                assert_eq!(resolvers, vec![to_uuid(user.ulid())]);
+            } else {
+                assert_eq!(result.unwrap_err(), BillingError::Forbidden, "{actor:?}");
+                assert_eq!(l.state(op).await, "uncertain");
+                assert!(resolvers.is_empty());
+            }
+        }
+        l.close().await;
+    })
+    .await;
+}
+
+/// A resolution while PostgreSQL is unreachable fails as a persistence error before any
+/// authorization decision is taken on a guessed target.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn resolution_reports_unreachable_storage() {
+    bounded(async {
+        let l = Ledger::open("app_billing_resolve_down", 2).await;
+        let quick = l.quick_pools().await;
+        let b = Billing::new(
+            PgBillingRepo::new(
+                &quick,
+                BillingConfig {
+                    lease_ttl: Duration::from_secs(600),
+                    accrual_lookback_days: 7,
+                },
+            ),
+            InstanceId::new(Ulid::new()),
+        );
+        let user = UserId::new(l.tenant.user);
+        let admin = subject(user, Role::BillingAdmin, RoleScope::Platform);
+        let (closed, _) = l.db.close_to_new_connections().await.unwrap();
+        let result = b
+            .resolve_as(
+                &admin,
+                OperationId::new(Ulid::new()),
+                money("0.20"),
+                serde_json::json!({}),
+            )
+            .await;
+        closed.reopen().await.unwrap();
+        assert!(
+            matches!(result, Err(BillingError::Persistence(_))),
+            "{result:?}"
+        );
+        quick.close().await.unwrap();
         l.close().await;
     })
     .await;

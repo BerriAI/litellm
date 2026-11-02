@@ -11,29 +11,38 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
-use litellm_app::admission::AdmissionFailure;
 use litellm_app::admission::backlog::{BacklogBlocked, BacklogConfig, BacklogGuard};
+use litellm_app::admission::degrade::LocalLimiter;
+use litellm_app::admission::{AdmissionFailure, RateLimitRejection};
+use litellm_domain::admission::headers::RateLimitHeaders;
 use litellm_domain::admission::priority::PtuShareExceeded;
 use litellm_domain::billing::{BillingEvent, SettlementBasis};
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::meter::{Meter, OutputUnit, TokenKind};
 use litellm_domain::error::DomainError;
 use litellm_domain::ids::{DeploymentId, InstanceId, OperationId, OrgId, UserId};
-use litellm_domain::limits::{LimitScope, ScopeKind};
+use litellm_domain::limits::{Enforce, LimitScope, RateLimits, ScopeKind};
 use litellm_domain::money::{Money, Quantity};
 use litellm_domain::usage::Usage;
+use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::billing::{AdmitError, BillingError, BillingRepo, SettleItem, SettlementBatch};
 use litellm_ports::end_users::EndUserError;
 use litellm_ports::jobs::JobError;
+use litellm_ports::limits::{AdmitOutcome, AdmitRequest, LimitKind, PriorityCheck, ScopeRequest};
+use litellm_test_suite::pg::terminate_own_backends;
 use litellm_test_suite::tenant::{FixtureIds, TenantFixture};
+use rust_decimal::Decimal;
 use sqlx::PgPool;
 use sqlx::types::Uuid;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
-use crate::infra_postgres::billing::{Ledger, gpt4o_cost, llm_detail, monthly, settlement};
-use crate::support::bounded;
+use crate::infra_postgres::billing::{
+    LEDGER_APP, Ledger, gpt4o_cost, llm_detail, monthly, settlement,
+};
+use crate::support::{bounded, capture_logs, logged_times, wait_for_lock_waiters};
 
 /// `(org_id, dedup_key)` of every `uncertain_backlog` outbox row.
 async fn backlog_alerts(pool: &PgPool) -> Vec<(Option<Uuid>, Option<String>)> {
@@ -439,4 +448,276 @@ fn failure_categories_for_p3() {
         AdmissionFailure::ModelNotAllowed.to_domain(),
         Some(DomainError::ModelNotAllowed)
     );
+}
+
+/// `code()` is the single source of P3's error codes (E-T21-1 ②): every variant has its own,
+/// a zero limit is `limit_is_zero` and a contract pause is told apart from a backlog block.
+#[test]
+fn every_failure_has_its_p3_code() {
+    let scope = LimitScope::owner(ScopeKind::Key, Ulid::new().to_string());
+    let rate_limited = |limit_is_zero| {
+        AdmissionFailure::RateLimited(Box::new(RateLimitRejection {
+            scope: scope.clone(),
+            kind: LimitKind::Requests,
+            retry_after: None,
+            reset_at: None,
+            limit_is_zero,
+            headers: RateLimitHeaders::default(),
+            message: "rate limited".to_owned(),
+        }))
+    };
+    let cases = [
+        (rate_limited(true), "limit_is_zero"),
+        (rate_limited(false), "rate_limited"),
+        (
+            AdmissionFailure::BudgetExceeded {
+                scope: scope.clone(),
+            },
+            "budget_exceeded",
+        ),
+        (AdmissionFailure::ModelNotAllowed, "model_not_allowed"),
+        (AdmissionFailure::Blocked(scope.clone()), "blocked"),
+        (AdmissionFailure::Expired(scope.clone()), "expired"),
+        (
+            AdmissionFailure::TagNotAllowed {
+                tag: "t".to_owned(),
+            },
+            "tag_not_allowed",
+        ),
+        (AdmissionFailure::Forbidden, "forbidden"),
+        (
+            AdmissionFailure::EndUserCapacityExceeded,
+            "end_user_capacity_exceeded",
+        ),
+        (
+            AdmissionFailure::EndUserAutoCreateDisabled,
+            "end_user_auto_create_disabled",
+        ),
+        (
+            AdmissionFailure::PtuShareExceeded(PtuShareExceeded {
+                estimate: 300,
+                allowed: 250,
+            }),
+            "request_exceeds_ptu_share",
+        ),
+        (
+            AdmissionFailure::BacklogBlocked(BacklogBlocked::ContractPaused),
+            "deployment_contract_paused",
+        ),
+        (
+            AdmissionFailure::BacklogBlocked(BacklogBlocked::Org),
+            "billing_backlog_exceeded",
+        ),
+        (
+            AdmissionFailure::BacklogBlocked(BacklogBlocked::Platform),
+            "billing_backlog_exceeded",
+        ),
+        (
+            AdmissionFailure::ConcurrencyUnavailable,
+            "concurrency_unavailable",
+        ),
+        (
+            AdmissionFailure::RateLimiterUnavailable,
+            "ratelimit_unavailable",
+        ),
+        (
+            AdmissionFailure::PersistenceUnavailable,
+            "persistence_unavailable",
+        ),
+        (AdmissionFailure::NotReady, "not_ready"),
+        (AdmissionFailure::LeaseLost, "lease_lost"),
+        (
+            AdmissionFailure::Unboundable(Unboundable {
+                unit: "output_text",
+                reason: "missing_input",
+            }),
+            "unboundable",
+        ),
+        (
+            AdmissionFailure::InvalidPlan("x".to_owned()),
+            "invalid_plan",
+        ),
+    ];
+    for (failure, code) in cases {
+        assert_eq!(failure.code(), code, "{failure:?}");
+    }
+}
+
+/// One model-group scope of the degraded limiter (D34): a `low` class of half the group's
+/// capacity, enforced from the first request (threshold 0), and an rpm limit that applies only
+/// under upstream pressure.
+fn degraded_group_request(group: &LimitScope, precheck_only: bool) -> AdmitRequest {
+    AdmitRequest {
+        request_token: Ulid::new().to_string(),
+        scopes: vec![ScopeRequest {
+            scope: group.clone(),
+            limits: RateLimits {
+                rpm: Some(1),
+                enforce: Enforce::OnUpstreamPressure,
+                ..RateLimits::default()
+            },
+            rpm_cost: 1,
+            tpm_cost: 10,
+            take_permit: false,
+            priority: Some(PriorityCheck {
+                class: "low".to_owned(),
+                share: Decimal::new(5, 1),
+                saturation_threshold: Decimal::ZERO,
+                capacity_rpm: Some(2),
+                capacity_tpm: Some(1_000),
+            }),
+        }],
+        precheck_only,
+        upstream_pressure: false,
+    }
+}
+
+/// The degraded per-instance limiter (D34) judges the priority share of a saturated group like
+/// Redis does: a precheck writes nothing, an `OnUpstreamPressure` limit is not enforced without
+/// pressure, the class takes `floor(capacity × share)` requests, and compensating a grant gives
+/// its class counts back.
+#[test]
+fn degraded_limiter_enforces_and_compensates_priority_classes() {
+    let (_live_tx, live) = watch::channel(1_u32);
+    let local = LocalLimiter::new(live);
+    let group = LimitScope::owner(ScopeKind::ModelGroup, Ulid::new().to_string());
+    // A precheck admits and writes nothing: the class still has its one request left after it.
+    assert!(matches!(
+        local.admit(&degraded_group_request(&group, true)),
+        AdmitOutcome::Admitted(_)
+    ));
+    let grants = match local.admit(&degraded_group_request(&group, false)) {
+        AdmitOutcome::Admitted(grants) => grants,
+        other => panic!("{other:?}"),
+    };
+    let class = grants[0].priority.clone().unwrap();
+    assert_eq!(class.class, "low");
+    assert_eq!(class.rpm_window, grants[0].rpm_window);
+    assert_eq!(class.tpm_window, grants[0].window_index);
+    // The class share of 2 rpm at 0.5 is 1 request; the scope's own rpm of 1 is not enforced
+    // (no upstream pressure), so the second request is refused by the class share alone.
+    match local.admit(&degraded_group_request(&group, false)) {
+        AdmitOutcome::Rejected {
+            scope,
+            kind,
+            limit_is_zero,
+            compensated,
+            ..
+        } => {
+            assert_eq!(scope, group);
+            assert_eq!(kind, LimitKind::PriorityShare);
+            assert!(!limit_is_zero);
+            assert!(compensated);
+        }
+        other => panic!("{other:?}"),
+    }
+    // Rolling the grant back frees the class request again.
+    local.compensate(&grants);
+    assert!(matches!(
+        local.admit(&degraded_group_request(&group, false)),
+        AdmitOutcome::Admitted(_)
+    ));
+    // Below its saturation threshold a group enforces no share, and a dimension without a
+    // known capacity is never checked: the class counts but every request is admitted.
+    let calm = LimitScope::owner(ScopeKind::ModelGroup, Ulid::new().to_string());
+    for _ in 0..3 {
+        let mut request = degraded_group_request(&calm, false);
+        if let Some(priority) = request.scopes[0].priority.as_mut() {
+            priority.saturation_threshold = Decimal::ONE;
+            priority.capacity_rpm = None;
+        }
+        match local.admit(&request) {
+            AdmitOutcome::Admitted(grants) => {
+                assert_eq!(grants[0].priority.as_ref().unwrap().class, "low");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// D9 under failures: an alert write that fails (its connection cut while it waited on the
+/// outbox) is logged and forgotten, so a later refresh writes it; a refresh while PostgreSQL is
+/// unreachable is logged and keeps the last snapshot; at shutdown the alert writes still in
+/// flight are completed.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn backlog_failures_are_logged_and_alerts_retried() {
+    bounded(async {
+        let l = Ledger::open("app_admission_backlog_failures", 2).await;
+        let d = l.deployment().await;
+        let org = OrgId::new(l.tenant.org);
+        uncertain(&l, l.tenant, d, 2).await;
+        let (logs, _guard) = capture_logs();
+        let mut holder = l.pool.begin().await.unwrap();
+        sqlx::query!("LOCK TABLE event_outbox IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        // The guard's ledger gives up acquiring after one second, so a refresh while
+        // PostgreSQL is closed fails within the case.
+        let quick = l.quick_pools().await;
+        let repo = PgBillingRepo::new(
+            &quick,
+            BillingConfig {
+                lease_ttl: Duration::from_secs(600),
+                accrual_lookback_days: 7,
+            },
+        );
+        let stop = CancellationToken::new();
+        let (guard, refresh) = BacklogGuard::new(repo, config(1, 1000), stop.clone());
+        let refresh = tokio::spawn(refresh);
+        eventually(&guard, org, d, false, Err(BacklogBlocked::Org)).await;
+        wait_for_lock_waiters(&l.pool, 1).await;
+        terminate_own_backends(&l.db, LEDGER_APP).await.unwrap();
+        logged_times(&logs, "uncertain_backlog_alert_failed", 1).await;
+        holder.rollback().await.unwrap();
+        let start = Instant::now();
+        while backlog_alerts(&l.pool).await.len() != 1 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the alert was not retried"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let (closed, _) = l.db.close_to_new_connections().await.unwrap();
+        logged_times(&logs, "billing_backlog_refresh_failed", 1).await;
+        assert_eq!(guard.check(org, d, false), Err(BacklogBlocked::Org));
+        closed.reopen().await.unwrap();
+        stop.cancel();
+        refresh.await.unwrap();
+
+        // One refresh (the first tick), then shutdown before the next one: the alert written
+        // by it is joined by the shutdown drain.
+        let other = TenantFixture::insert_org_team_key(&l.pool).await.unwrap();
+        uncertain(&l, other, d, 2).await;
+        let stop = CancellationToken::new();
+        let slow = BacklogConfig {
+            refresh: Duration::from_secs(60),
+            ..config(1, 1000)
+        };
+        let (guard, refresh) = BacklogGuard::new(l.repo.clone(), slow, stop.clone());
+        let refresh = tokio::spawn(refresh);
+        eventually(
+            &guard,
+            OrgId::new(other.org),
+            d,
+            false,
+            Err(BacklogBlocked::Org),
+        )
+        .await;
+        let start = Instant::now();
+        while backlog_alerts(&l.pool).await.len() != 2 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "no alert for the second org"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stop.cancel();
+        refresh.await.unwrap();
+        quick.close().await.unwrap();
+        l.close().await;
+    })
+    .await;
 }

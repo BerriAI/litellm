@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use litellm_app::SystemClock;
 use litellm_app::config::{
-    InvalidationScope, ReloadConfig, ReloadOutcome, Reloader, ReloaderEvent, SnapshotHandle,
-    StaleReason, SyncState,
+    InvalidationScope, ReloadConfig, ReloadError, ReloadOutcome, Reloader, ReloaderEvent,
+    SnapshotHandle, StaleReason, SyncState,
 };
 use litellm_app::end_users::{EndUserCache, EndUserResolution};
 use litellm_domain::admission::end_user::RequestIdentities;
@@ -23,7 +23,7 @@ use litellm_ports::config::{
     ConfigNotification, ConfigScope, NOTIFY_CHANNEL, SnapshotSource, SubscriptionEvent,
 };
 use litellm_ports::end_users::{self, EndUserRow};
-use litellm_test_suite::pg::{TestDb, test_pool_sizes};
+use litellm_test_suite::pg::{TestDb, terminate_own_backends, test_pool_sizes};
 use litellm_test_suite::spans::SpanCapture;
 use litellm_util::secret::SecretValue;
 use sqlx::PgPool;
@@ -32,11 +32,13 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
-use crate::support::{bounded, catalog_without};
+use crate::support::{bounded, capture_logs, catalog_without, wait_for_lock_waiters};
 
 type TestReloader = Reloader<PgSnapshotSource, PgCatalogStore, SystemClock>;
 
 const DEADLINE: Duration = Duration::from_secs(120);
+/// The `application_name` of the reload pools (the backends a case may terminate).
+const RELOAD_POOLS: &str = "litellm-test-reload-pools";
 
 struct Env {
     db: TestDb,
@@ -56,7 +58,7 @@ async fn env(case: &str) -> Env {
         sizes: test_pool_sizes(),
         acquire_timeout: Duration::from_secs(5),
         analytics_statement_timeout: Duration::from_secs(30),
-        application_name: "litellm-test-reload-pools".to_owned(),
+        application_name: RELOAD_POOLS.to_owned(),
         close_timeout: Duration::from_secs(30),
     };
     let pools = PgPools::connect(&cfg).await.unwrap();
@@ -475,11 +477,17 @@ async fn consecutive_org_notification_reloads_only_that_org() {
         let global_before = Arc::clone(&handle.load().global);
         let generation_before = handle.load().generation;
 
+        let (logs, _guard) = capture_logs();
         e.rename_org(a, "a-changed").await;
         let n = feed.next().await;
         assert_eq!(
             reloader.handle(n).await.unwrap(),
             ReloadOutcome::Partial(BTreeSet::from([a]))
+        );
+        assert!(
+            logs.text().contains("organization configuration reloaded"),
+            "{}",
+            logs.text()
         );
 
         let snap = handle.load();
@@ -608,14 +616,27 @@ async fn periodic_check_recovers_a_lost_notification() {
         let e = env("reload_periodic").await;
         let a = e.insert_org("a").await;
         let (mut reloader, handle) = e.reloader_without_check();
+        // Before the subscription exists there is nothing to compare against; the state is
+        // not marked stale for it.
+        assert_eq!(
+            reloader.periodic_check().await.unwrap_err(),
+            ReloadError::NotSubscribed
+        );
+        assert_eq!(handle.sync_state(), SyncState::Starting);
         reloader.start().await.unwrap();
 
+        let (logs, _guard) = capture_logs();
         e.rename_org(a, "unannounced").await;
         assert_eq!(
             reloader.periodic_check().await.unwrap(),
             ReloadOutcome::Full
         );
         assert_eq!(org_name(&handle, a).as_deref(), Some("unannounced"));
+        assert!(
+            logs.text().contains("configuration fully reloaded"),
+            "{}",
+            logs.text()
+        );
 
         let SyncState::Synced {
             confirmed_at: first,
@@ -922,6 +943,64 @@ async fn end_user_notify_does_not_reload() {
         token.cancel();
         task.await.unwrap();
         follower.await.unwrap();
+        e.close().await;
+    })
+    .await;
+}
+
+/// The run loop's recovery (§8.12): a reload cut by a lost database connection marks the
+/// snapshot stale and is retried after the initial backoff with a full reload (the
+/// subscription is kept), which applies the change the failed reload missed.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn run_loop_retries_a_failed_reload_with_a_full_reload() {
+    bounded(async {
+        let e = env("reload_run_retries").await;
+        let a = e.insert_org("a").await;
+        let (mut reloader, handle) = e.reloader_without_check();
+        reloader.start().await.unwrap();
+        let mut rx = reloader.events();
+        let token = CancellationToken::new();
+        let task = tokio::spawn(reloader.run(token.clone()));
+
+        // The organization reload reads `teams`; the rename does not write it.
+        let mut holder = e.pool.begin().await.unwrap();
+        sqlx::query!("LOCK TABLE teams IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        e.rename_org(a, "after-retry").await;
+        wait_for_lock_waiters(&e.pool, 1).await;
+        terminate_own_backends(&e.db, RELOAD_POOLS).await.unwrap();
+        holder.rollback().await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !matches!(
+            handle.sync_state(),
+            SyncState::Stale {
+                reason: StaleReason::ReloadFailed(_),
+                ..
+            }
+        ) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{:?}",
+                handle.sync_state()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let ReloaderEvent::FullLoaded(_) = event {
+                break;
+            }
+        }
+        wait_for_name(&handle, a, "after-retry").await;
+        assert!(matches!(handle.sync_state(), SyncState::Synced { .. }));
+        token.cancel();
+        task.await.unwrap();
         e.close().await;
     })
     .await;

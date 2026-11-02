@@ -154,3 +154,34 @@ impl LogBuf {
         String::from_utf8_lossy(&self.0.lock().unwrap_or_else(PoisonError::into_inner)).into_owned()
     }
 }
+
+/// The thread's log lines (DEBUG and above) while the guard lives; the tasks a current-thread
+/// runtime spawns log on this thread too.
+pub fn capture_logs() -> (LogBuf, tracing::subscriber::DefaultGuard) {
+    let logs = LogBuf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    (
+        logs,
+        litellm_test_suite::spans::set_thread_default(subscriber),
+    )
+}
+
+/// Waits (up to 5 s) until `needle` was logged `count` times (background work logs late).
+pub async fn logged_times(logs: &LogBuf, needle: &str, count: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let text = logs.text();
+        if text.matches(needle).count() >= count {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "`{needle}` not logged {count}x: {text}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}

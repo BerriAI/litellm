@@ -60,6 +60,9 @@ pub(crate) async fn activate_embedded_catalog(db: &TestDb) -> Uuid {
     to_uuid(outcome.id.ulid())
 }
 
+/// The `application_name` of the ledger's pools (the backends a case may terminate).
+pub(crate) const LEDGER_APP: &str = "litellm-test-billing";
+
 fn pools_config(db: &TestDb, sizes: PoolSizes) -> PoolsConfig {
     PoolsConfig {
         url: SecretValue::new(db.url()),
@@ -67,7 +70,7 @@ fn pools_config(db: &TestDb, sizes: PoolSizes) -> PoolsConfig {
         sizes,
         acquire_timeout: Duration::from_secs(30),
         analytics_statement_timeout: Duration::from_secs(30),
-        application_name: "litellm-test-billing".to_owned(),
+        application_name: LEDGER_APP.to_owned(),
         close_timeout: Duration::from_secs(30),
     }
 }
@@ -140,6 +143,18 @@ impl Ledger {
         self.pools.close().await.unwrap();
         self.pool.close().await;
         drop(self.db);
+    }
+
+    /// Further pools on the ledger's database (same `application_name`) that give up acquiring
+    /// a connection after one second: the cases that close PostgreSQL see the failure within
+    /// the case instead of after the default thirty-second wait. The caller closes them.
+    pub(crate) async fn quick_pools(&self) -> PgPools {
+        PgPools::connect(&PoolsConfig {
+            acquire_timeout: Duration::from_secs(1),
+            ..pools_config(&self.db, test_pool_sizes())
+        })
+        .await
+        .unwrap()
     }
 
     pub(crate) fn attribution(&self, tenant: FixtureIds) -> Attribution {
