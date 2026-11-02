@@ -2,10 +2,12 @@
 #![forbid(unsafe_code)]
 //! Workspace automation tasks (subcommands are added by later tasks).
 
+pub mod bench_upstream;
 pub mod catalog_sync;
 pub mod db;
 pub mod deps;
 pub mod repo;
+pub mod ttfb_probe;
 pub mod zero_python;
 
 /// Errors raised by xtask subcommands.
@@ -53,4 +55,7 @@ pub enum XtaskError {
     /// A catalog refresh failed (fetch, parse or integrity).
     #[error("catalog sync failed: {0}")]
     Catalog(#[from] catalog_sync::CatalogSyncError),
+    /// A benchmark tool received invalid input or its measurement failed.
+    #[error("benchmark tool error: {0}")]
+    Bench(String),
 }
