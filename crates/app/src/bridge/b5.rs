@@ -6,8 +6,8 @@ use serde_json::value::RawValue;
 
 use super::{
     BridgeCx, BridgeError, LossyReport, OUTPUT_TEXT_ARTIFACTS, Recorder, ResponsesContent,
-    ResponsesPart, ResponsesText, SchemaFormat, b3::usage_in_stream, effort_request, from_raw,
-    from_value, malformed, to_raw, type_name,
+    ResponsesPart, ResponsesText, SchemaFormat, b3::usage_in_stream, from_raw, from_value,
+    gated_effort, malformed, to_raw, type_name,
 };
 
 pub fn request(
@@ -30,7 +30,7 @@ pub fn request(
         }
         Some(responses::Input::Items(items)) => {
             for item in items {
-                item_message(item, &mut rec, &mut messages)?;
+                item_message(item, cx, &mut rec, &mut messages)?;
             }
         }
         None => {}
@@ -57,7 +57,7 @@ pub fn request(
         response_format,
         seed: None,
         user: src.user.clone(),
-        reasoning_effort: reasoning_effort(src.reasoning.as_ref(), &mut rec)?,
+        reasoning_effort: reasoning_effort(src.reasoning.as_ref(), cx, &mut rec)?,
         logprobs: None,
         top_logprobs: None,
         logit_bias: None,
@@ -80,7 +80,7 @@ pub(super) fn common_fields(
     src: &responses::Request,
     rec: &mut Recorder,
 ) -> Result<(), BridgeError> {
-    rec.unknown(&src.extra, &[])?;
+    rec.unknown("", &src.extra, &[])?;
     // Expanded into `input` before routing (§4.2 step 2, §8.18.4.6); still present means unexpanded.
     rec.unsupported_if(src.previous_response_id.is_some(), "previous_response_id")?;
     rec.unsupported_if(src.conversation.is_some(), "conversation")?;
@@ -130,7 +130,7 @@ pub(super) fn message_content(
     message: &responses::Message,
     rec: &mut Recorder,
 ) -> Result<ResponsesContent, BridgeError> {
-    rec.unknown(&message.extra, &[])?;
+    rec.unknown("input", &message.extra, &[])?;
     if message.phase.is_some() {
         rec.lossy("phase");
     }
@@ -161,6 +161,7 @@ pub(super) fn part_field(part: &ResponsesPart) -> String {
 
 fn item_message(
     item: &responses::Item,
+    cx: &BridgeCx<'_>,
     rec: &mut Recorder,
     out: &mut Vec<chat::Message>,
 ) -> Result<(), BridgeError> {
@@ -169,7 +170,7 @@ fn item_message(
             let content = match message_content(message, rec)? {
                 ResponsesContent::Text(text) => chat::Content::Text(text),
                 ResponsesContent::Parts(parts) => {
-                    chat::Content::Parts(chat_parts(&parts, message.role == "assistant", rec)?)
+                    chat::Content::Parts(chat_parts(&parts, message.role == "assistant", cx, rec)?)
                 }
             };
             match message.role.as_str() {
@@ -180,7 +181,7 @@ fn item_message(
             }
         }
         responses::Item::FunctionCall(call) => {
-            rec.unknown(&call.extra, &[])?;
+            rec.unknown("tool_calls", &call.extra, &[])?;
             let tool_call = chat::ToolCall {
                 id: call.call_id.clone(),
                 kind: "function".to_owned(),
@@ -194,14 +195,14 @@ fn item_message(
             push_tool_call(out, tool_call);
         }
         responses::Item::FunctionCallOutput(output) => {
-            rec.unknown(&output.extra, &[])?;
+            rec.unknown("input", &output.extra, &[])?;
             let content = match from_raw::<ResponsesContent>(
                 &output.output,
                 "function_call_output.output",
             )? {
                 ResponsesContent::Text(text) => chat::Content::Text(text),
                 ResponsesContent::Parts(parts) => {
-                    chat::Content::Parts(chat_parts(&parts, false, rec)?)
+                    chat::Content::Parts(chat_parts(&parts, false, cx, rec)?)
                 }
             };
             let mut message = chat_message("tool", &content)?;
@@ -235,21 +236,22 @@ fn push_tool_call(out: &mut Vec<chat::Message>, call: chat::ToolCall) {
 fn chat_parts(
     parts: &[ResponsesPart],
     assistant: bool,
+    cx: &BridgeCx<'_>,
     rec: &mut Recorder,
 ) -> Result<Vec<chat::ContentPart>, BridgeError> {
     let mut converted = Vec::new();
     for part in parts {
         match part {
             ResponsesPart::InputText { text, extra } if !assistant => {
-                rec.unknown(extra, &[])?;
+                rec.unknown("content", extra, &[])?;
                 converted.push(text_part(text));
             }
             ResponsesPart::OutputText { text, extra } if assistant => {
-                rec.unknown(extra, OUTPUT_TEXT_ARTIFACTS)?;
+                rec.unknown("content", extra, OUTPUT_TEXT_ARTIFACTS)?;
                 converted.push(text_part(text));
             }
             ResponsesPart::Refusal { refusal, extra } if assistant => {
-                rec.unknown(extra, &[])?;
+                rec.unknown("content", extra, &[])?;
                 converted.push(chat::ContentPart::Refusal {
                     refusal: refusal.clone(),
                     extra: Extra::new(),
@@ -261,7 +263,7 @@ fn chat_parts(
                 detail,
                 extra,
             } if !assistant => {
-                rec.unknown(extra, &[])?;
+                rec.unknown("content", extra, &[])?;
                 converted.push(chat::ContentPart::ImageUrl {
                     image_url: chat::MediaUrl::Params(chat::MediaUrlParams {
                         url: url.clone(),
@@ -279,7 +281,11 @@ fn chat_parts(
                 filename,
                 extra,
             } if !assistant && (file_id.is_some() || file_data.is_some()) => {
-                rec.unknown(extra, &[])?;
+                rec.unknown("content", extra, &[])?;
+                if file_id.is_some() && !cx.same_provider_family {
+                    rec.unsupported("input_file.file_id")?;
+                    continue;
+                }
                 converted.push(chat::ContentPart::File {
                     file: chat::FileRef {
                         file_data: file_data.clone(),
@@ -317,7 +323,7 @@ fn tools(
             rec.unsupported(&format!("tools.{}", tool.kind))?;
             continue;
         }
-        rec.unknown(&tool.extra, &[])?;
+        rec.unknown("tools", &tool.extra, &[])?;
         tools.push(chat::Tool {
             kind: "function".to_owned(),
             function: Some(chat::FunctionDef {
@@ -392,7 +398,7 @@ pub(super) fn read_reasoning<'a>(
     let Some(reasoning) = reasoning else {
         return Ok(None);
     };
-    rec.unknown(&reasoning.extra, &[])?;
+    rec.unknown("reasoning", &reasoning.extra, &[])?;
     if reasoning.summary.is_some() {
         rec.lossy("reasoning.summary");
     }
@@ -401,17 +407,13 @@ pub(super) fn read_reasoning<'a>(
 
 fn reasoning_effort(
     reasoning: Option<&responses::ReasoningConfig>,
+    cx: &BridgeCx<'_>,
     rec: &mut Recorder,
 ) -> Result<Option<String>, BridgeError> {
-    let Some(effort) = read_reasoning(reasoning, rec)? else {
-        return Ok(None);
-    };
-    if effort_request(effort).is_none() {
-        rec.unsupported("reasoning.effort")?;
-        return Ok(None);
+    match read_reasoning(reasoning, rec)? {
+        Some(effort) => gated_effort(effort, "reasoning.effort", cx, rec),
+        None => Ok(None),
     }
-    rec.mapped("reasoning.effort");
-    Ok(Some(effort.to_owned()))
 }
 
 /// The `text` object: its `format` (typed) and `verbosity`.
@@ -423,7 +425,7 @@ pub(super) fn read_text(
         return Ok(None);
     };
     let text: ResponsesText = from_value(text, "text")?;
-    rec.unknown(&text.extra, &[])?;
+    rec.unknown("text", &text.extra, &[])?;
     Ok(Some(text))
 }
 
@@ -450,7 +452,7 @@ pub(super) fn read_format(
         extra: Extra,
     }
     let flat: Flat = from_value(format, "text.format")?;
-    rec.unknown(&flat.extra, &[])?;
+    rec.unknown("text.format", &flat.extra, &[])?;
     match (flat.kind.as_str(), flat.name) {
         ("text", _) => Ok(Some(FormatIn::Text)),
         ("json_object", _) => Ok(Some(FormatIn::JsonObject)),

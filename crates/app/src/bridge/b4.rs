@@ -20,7 +20,7 @@ pub fn request(
     cx: &BridgeCx<'_>,
 ) -> Result<(responses::Request, LossyReport), BridgeError> {
     let mut rec = Recorder::new(cx.unsupported);
-    rec.unknown(&src.extra, &[])?;
+    rec.unknown("", &src.extra, &[])?;
     unsupported_params(src, &mut rec)?;
     rec.unsupported_if(src.top_k.is_some(), "top_k")?;
     rec.unsupported_if(src.stop_sequences.is_some(), "stop_sequences")?;
@@ -29,7 +29,7 @@ pub fn request(
     }
     let mut items = system(src.system.as_deref(), &mut rec)?;
     for message in &src.messages {
-        turn(message, &mut rec, &mut items)?;
+        turn(message, cx, &mut rec, &mut items)?;
     }
     let (tool_choice, parallel_tool_calls) = tool_choice(src.tool_choice.as_ref(), &mut rec)?;
     let request = responses::Request {
@@ -37,7 +37,7 @@ pub fn request(
         input: Some(responses::Input::Items(items)),
         instructions: None,
         previous_response_id: None,
-        tools: tools(src.tools.as_deref(), &mut rec)?,
+        tools: tools(src.tools.as_deref(), cx, &mut rec)?,
         tool_choice,
         parallel_tool_calls,
         temperature: src.temperature,
@@ -112,10 +112,11 @@ fn system(
 
 fn turn(
     message: &messages::Message,
+    cx: &BridgeCx<'_>,
     rec: &mut Recorder,
     items: &mut Vec<responses::Item>,
 ) -> Result<(), BridgeError> {
-    rec.unknown(&message.extra, &[])?;
+    rec.unknown("messages", &message.extra, &[])?;
     let content = message
         .parsed_content()
         .map_err(|_| malformed("messages.content"))?;
@@ -123,7 +124,7 @@ fn turn(
         ("user", messages::Content::Text(text)) => {
             items.push(message_item("user", vec![input_text(&text)])?)
         }
-        ("user", messages::Content::Blocks(blocks)) => user_turn(blocks, rec, items)?,
+        ("user", messages::Content::Blocks(blocks)) => user_turn(blocks, cx, rec, items)?,
         ("assistant", messages::Content::Text(text)) => {
             items.push(message_item("assistant", vec![output_text(&text)])?);
         }
@@ -139,6 +140,7 @@ fn output_text(text: &str) -> Value {
 
 fn user_turn(
     blocks: Vec<messages::ContentBlock>,
+    cx: &BridgeCx<'_>,
     rec: &mut Recorder,
     items: &mut Vec<responses::Item>,
 ) -> Result<(), BridgeError> {
@@ -146,9 +148,9 @@ fn user_turn(
     for block in blocks {
         match block {
             messages::ContentBlock::ToolResult(result) => {
-                items.push(function_call_output(&result, rec)?)
+                items.push(function_call_output(&result, cx, rec)?)
             }
-            other => parts.extend(input_part(other, rec)?),
+            other => parts.extend(input_part(other, cx, rec)?),
         }
     }
     if !parts.is_empty() {
@@ -159,6 +161,7 @@ fn user_turn(
 
 fn input_part(
     block: messages::ContentBlock,
+    cx: &BridgeCx<'_>,
     rec: &mut Recorder,
 ) -> Result<Option<Value>, BridgeError> {
     match block {
@@ -168,11 +171,11 @@ fn input_part(
             Ok(Some(input_text(&text.text)))
         }
         messages::ContentBlock::Image(image) => {
-            rec.unknown(&image.extra, &[])?;
+            rec.unknown("content", &image.extra, &[])?;
             cache_breakpoint(image.cache_control.as_ref(), rec);
-            image_part(&image.source, rec)
+            image_part(&image.source, cx, rec)
         }
-        messages::ContentBlock::Document(document) => document_part(&document, rec),
+        messages::ContentBlock::Document(document) => document_part(&document, cx, rec),
         messages::ContentBlock::SearchResult(result) => {
             cache_breakpoint(result.cache_control.as_ref(), rec);
             Ok(Some(input_text(&search_result_text(&result, rec)?)))
@@ -184,7 +187,11 @@ fn input_part(
     }
 }
 
-fn image_part(source: &ContentSource, rec: &mut Recorder) -> Result<Option<Value>, BridgeError> {
+fn image_part(
+    source: &ContentSource,
+    cx: &BridgeCx<'_>,
+    rec: &mut Recorder,
+) -> Result<Option<Value>, BridgeError> {
     let part = match source {
         ContentSource::Base64 {
             media_type, data, ..
@@ -193,6 +200,10 @@ fn image_part(source: &ContentSource, rec: &mut Recorder) -> Result<Option<Value
         }
         ContentSource::Url { url, .. } => {
             json!({"type": "input_image", "image_url": url, "detail": "auto"})
+        }
+        ContentSource::File { .. } if !cx.same_provider_family => {
+            rec.unsupported("image.file_id")?;
+            return Ok(None);
         }
         ContentSource::File { file_id, .. } => {
             json!({"type": "input_image", "file_id": file_id, "detail": "auto"})
@@ -207,9 +218,10 @@ fn image_part(source: &ContentSource, rec: &mut Recorder) -> Result<Option<Value
 
 fn document_part(
     document: &messages::DocumentBlock,
+    cx: &BridgeCx<'_>,
     rec: &mut Recorder,
 ) -> Result<Option<Value>, BridgeError> {
-    rec.unknown(&document.extra, &[])?;
+    rec.unknown("content", &document.extra, &[])?;
     cache_breakpoint(document.cache_control.as_ref(), rec);
     if document.citations.is_some() {
         rec.lossy("citations");
@@ -221,6 +233,10 @@ fn document_part(
         ContentSource::Base64 {
             media_type, data, ..
         } => json!({"type": "input_file", "file_data": data_url_of(media_type, data)}),
+        ContentSource::File { .. } if !cx.same_provider_family => {
+            rec.unsupported("document.file_id")?;
+            return Ok(None);
+        }
         ContentSource::File { file_id, .. } => json!({"type": "input_file", "file_id": file_id}),
         ContentSource::Url { url, .. } => json!({"type": "input_file", "file_url": url}),
         ContentSource::Text { data, .. } => {
@@ -241,9 +257,10 @@ fn document_part(
 
 fn function_call_output(
     result: &messages::ToolResultBlock,
+    cx: &BridgeCx<'_>,
     rec: &mut Recorder,
 ) -> Result<responses::Item, BridgeError> {
-    rec.unknown(&result.extra, &[])?;
+    rec.unknown("tool_result", &result.extra, &[])?;
     cache_breakpoint(result.cache_control.as_ref(), rec);
     if result.is_error == Some(true) {
         rec.lossy("tool_result.is_error");
@@ -262,9 +279,9 @@ fn function_call_output(
                             parts.push(input_text(&text.text));
                         }
                         messages::ContentBlock::Image(image) => {
-                            rec.unknown(&image.extra, &[])?;
+                            rec.unknown("content", &image.extra, &[])?;
                             cache_breakpoint(image.cache_control.as_ref(), rec);
-                            parts.extend(image_part(&image.source, rec)?);
+                            parts.extend(image_part(&image.source, cx, rec)?);
                         }
                         other => rec.unsupported(&block_field(&other))?,
                     }
@@ -301,7 +318,7 @@ fn assistant_turn(
                 parts.push(output_text(&text.text));
             }
             messages::ContentBlock::ToolUse(call) => {
-                rec.unknown(&call.extra, &[])?;
+                rec.unknown("tool_calls", &call.extra, &[])?;
                 cache_breakpoint(call.cache_control.as_ref(), rec);
                 rec.mapped("tool_use.id");
                 calls.push(responses::Item::FunctionCall(responses::FunctionCall {
@@ -328,6 +345,7 @@ fn assistant_turn(
 
 fn tools(
     source: Option<&[messages::Tool]>,
+    cx: &BridgeCx<'_>,
     rec: &mut Recorder,
 ) -> Result<Option<Vec<responses::Tool>>, BridgeError> {
     let Some(source) = source else {
@@ -348,22 +366,42 @@ fn tools(
                     extra: Extra::new(),
                 });
             }
-            Some(kind) if kind.starts_with(WEB_SEARCH_TOOL_PREFIX) => {
-                rec.unknown(&tool.extra, &[])?;
-                rec.mapped("tools.web_search");
-                tools.push(responses::Tool {
-                    kind: "web_search".to_owned(),
-                    name: None,
-                    description: None,
-                    parameters: None,
-                    strict: None,
-                    extra: Extra::new(),
-                });
+            Some(kind)
+                if kind.starts_with(WEB_SEARCH_TOOL_PREFIX) && cx.target_model_caps.web_search =>
+            {
+                tools.push(web_search(tool, rec)?);
             }
             Some(kind) => rec.unsupported(kind)?,
         }
     }
     Ok(Some(tools))
+}
+
+/// Anthropic's web search server tool as Responses' `web_search`: `allowed_domains` becomes
+/// `filters.allowed_domains` and `user_location` keeps its shape; `max_uses` and
+/// `blocked_domains` have no counterpart.
+fn web_search(tool: &messages::Tool, rec: &mut Recorder) -> Result<responses::Tool, BridgeError> {
+    rec.unknown(
+        "tools.web_search",
+        &tool.extra,
+        &["allowed_domains", "user_location"],
+    )?;
+    rec.mapped("tools.web_search");
+    let mut extra = Extra::new();
+    if let Some(domains) = tool.extra.get("allowed_domains") {
+        extra.insert("filters".to_owned(), json!({"allowed_domains": domains}));
+    }
+    if let Some(location) = tool.extra.get("user_location") {
+        extra.insert("user_location".to_owned(), location.clone());
+    }
+    Ok(responses::Tool {
+        kind: "web_search".to_owned(),
+        name: None,
+        description: None,
+        parameters: None,
+        strict: None,
+        extra,
+    })
 }
 
 fn tool_choice(
@@ -373,7 +411,7 @@ fn tool_choice(
     let Some(choice) = source else {
         return Ok((None, None));
     };
-    rec.unknown(&choice.extra, &[])?;
+    rec.unknown("tool_choice", &choice.extra, &[])?;
     let parallel = parallel_tool_calls(choice, rec);
     let converted = match (choice.kind.as_str(), &choice.name) {
         ("auto" | "none", _) => Some(Value::from(choice.kind.as_str())),

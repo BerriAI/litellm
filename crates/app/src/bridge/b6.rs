@@ -6,8 +6,8 @@ use super::{
     BridgeCx, BridgeError, LossyReport, OUTPUT_TEXT_ARTIFACTS, Recorder, ResponsesContent,
     ResponsesPart,
     b1::{
-        Choice, Turn, Turns, custom_tool, image_source, metadata, mid_conversation_system,
-        structured_output, system_raw, text_block, thinking, tool_input,
+        Choice, Turn, Turns, custom_tool, image_source, messages_tool_id, metadata, provider_file,
+        sendable_thinking, structured_output, system_raw, text_block, thinking, tool_input,
     },
     b5::{
         FormatIn, ToolChoiceIn, common_fields, message_content, other_item_field, part_field,
@@ -29,7 +29,7 @@ pub fn request(
     if src.metadata.is_some() {
         rec.lossy("metadata");
     }
-    let (system, messages) = conversation(src, cx, &mut rec)?;
+    let (system, turns) = conversation(src, cx, &mut rec)?;
     if src.max_output_tokens.is_some() {
         rec.mapped("max_output_tokens");
     }
@@ -42,9 +42,18 @@ pub fn request(
     }
     let (tools, tool_choice) = choice.finish(tools);
     let effort = read_reasoning(src.reasoning.as_ref(), &mut rec)?;
+    let requested = thinking(effort, "reasoning.effort", cx, &mut rec)?;
+    let thinking = sendable_thinking(
+        requested,
+        "reasoning.effort",
+        max_tokens,
+        tool_choice.as_ref(),
+        &turns,
+        &mut rec,
+    );
     let request = messages::Request {
         model: src.model.clone(),
-        messages,
+        messages: turns.finish(cx, &mut rec)?,
         max_tokens,
         system,
         metadata: metadata(src.user.as_deref(), &mut rec),
@@ -55,7 +64,7 @@ pub fn request(
         top_p: src.top_p,
         tool_choice,
         tools,
-        thinking: thinking(effort, "reasoning.effort", cx, &mut rec)?,
+        thinking,
         output_config,
         service_tier: None,
         container: None,
@@ -75,13 +84,7 @@ fn conversation(
     src: &responses::Request,
     cx: &BridgeCx<'_>,
     rec: &mut Recorder,
-) -> Result<
-    (
-        Option<Box<serde_json::value::RawValue>>,
-        Vec<messages::Message>,
-    ),
-    BridgeError,
-> {
+) -> Result<(Option<Box<serde_json::value::RawValue>>, Turns), BridgeError> {
     let mut system = Vec::new();
     if let Some(instructions) = &src.instructions {
         rec.mapped("instructions");
@@ -109,7 +112,7 @@ fn conversation(
         }
         None => {}
     }
-    Ok((system_raw(system)?, turns.finish()?))
+    Ok((system_raw(system)?, turns))
 }
 
 fn is_system(message: &responses::Message) -> bool {
@@ -125,7 +128,7 @@ fn system_blocks(
         ResponsesContent::Parts(parts) => parts.iter().try_fold(Vec::new(), |mut blocks, part| {
             match part {
                 ResponsesPart::InputText { text, extra } => {
-                    rec.unknown(extra, &[])?;
+                    rec.unknown("content", extra, &[])?;
                     blocks.push(text_block(text.clone(), None));
                 }
                 other => rec.unsupported(&part_field(other))?,
@@ -143,8 +146,7 @@ fn item_turn(
 ) -> Result<(), BridgeError> {
     match item {
         responses::Item::Message(message) if is_system(message) => {
-            let blocks = system_blocks(message, rec)?;
-            turns.push(mid_conversation_system(blocks, cx, rec));
+            turns.push_system(system_blocks(message, rec)?);
         }
         responses::Item::Message(message) if message.role == "user" => {
             let content = match message_content(message, rec)? {
@@ -162,9 +164,9 @@ fn item_turn(
         }
         responses::Item::Message(_) => rec.unsupported("input.role")?,
         responses::Item::FunctionCall(call) => {
-            rec.unknown(&call.extra, &[])?;
+            rec.unknown("tool_calls", &call.extra, &[])?;
             turns.push_assistant_block(messages::ContentBlock::ToolUse(messages::ToolUseBlock {
-                id: call.call_id.clone(),
+                id: messages_tool_id(&call.call_id, rec),
                 name: call.name.clone(),
                 input: tool_input(&call.arguments)?,
                 cache_control: None,
@@ -172,7 +174,7 @@ fn item_turn(
             }));
         }
         responses::Item::FunctionCallOutput(output) => {
-            rec.unknown(&output.extra, &[])?;
+            rec.unknown("input", &output.extra, &[])?;
             let content = match from_raw::<ResponsesContent>(
                 &output.output,
                 "function_call_output.output",
@@ -185,7 +187,7 @@ fn item_turn(
             };
             turns.push_tool_result(messages::ContentBlock::ToolResult(
                 messages::ToolResultBlock {
-                    tool_use_id: output.call_id.clone(),
+                    tool_use_id: messages_tool_id(&output.call_id, rec),
                     content: Some(content),
                     is_error: None,
                     cache_control: None,
@@ -213,11 +215,11 @@ fn assistant_blocks(
                     text: content,
                     extra,
                 } => {
-                    rec.unknown(extra, OUTPUT_TEXT_ARTIFACTS)?;
+                    rec.unknown("content", extra, OUTPUT_TEXT_ARTIFACTS)?;
                     blocks.push(text(content));
                 }
                 ResponsesPart::Refusal { refusal, extra } => {
-                    rec.unknown(extra, &[])?;
+                    rec.unknown("content", extra, &[])?;
                     rec.lossy("refusal");
                     blocks.push(text(refusal));
                 }
@@ -237,7 +239,7 @@ fn user_blocks(
     for part in parts {
         match part {
             ResponsesPart::InputText { text, extra } => {
-                rec.unknown(extra, &[])?;
+                rec.unknown("content", extra, &[])?;
                 blocks.push(messages::ContentBlock::Text(text_block(text.clone(), None)));
             }
             ResponsesPart::InputImage {
@@ -246,16 +248,15 @@ fn user_blocks(
                 detail,
                 extra,
             } => {
-                rec.unknown(extra, &[])?;
+                rec.unknown("content", extra, &[])?;
                 if detail.as_deref().is_some_and(|detail| detail != "auto") {
                     rec.lossy("input_image.detail");
                 }
                 let source = match (image_url, file_id) {
                     (Some(url), None) => image_source(url, "input_image", cx, rec)?,
-                    (None, Some(file_id)) => Some(ContentSource::File {
-                        file_id: file_id.clone(),
-                        extra: Extra::new(),
-                    }),
+                    (None, Some(file_id)) => {
+                        provider_file(file_id, "input_image.file_id", cx, rec)?
+                    }
                     _ => return Err(malformed("input_image")),
                 };
                 blocks.extend(source.map(|source| {
@@ -273,16 +274,33 @@ fn user_blocks(
                 filename,
                 extra,
             } => {
-                rec.unknown(extra, &[])?;
+                rec.unknown("content", extra, &[])?;
                 if !cx.target_model_caps.file_input {
                     rec.unsupported("input_file")?;
                     continue;
                 }
-                let source = file_source(
-                    file_id.as_deref(),
-                    file_data.as_deref(),
-                    file_url.as_deref(),
-                )?;
+                let source = match (file_id, file_data, file_url) {
+                    (Some(file_id), None, None) => {
+                        match provider_file(file_id, "input_file.file_id", cx, rec)? {
+                            Some(source) => source,
+                            None => continue,
+                        }
+                    }
+                    (None, Some(data), None) => {
+                        let (media_type, data) =
+                            data_url(data).ok_or_else(|| malformed("input_file.file_data"))?;
+                        ContentSource::Base64 {
+                            media_type: media_type.to_owned(),
+                            data: data.to_owned(),
+                            extra: Extra::new(),
+                        }
+                    }
+                    (None, None, Some(url)) => ContentSource::Url {
+                        url: url.clone(),
+                        extra: Extra::new(),
+                    },
+                    _ => return Err(malformed("input_file")),
+                };
                 rec.mapped("input_file");
                 blocks.push(messages::ContentBlock::Document(messages::DocumentBlock {
                     source,
@@ -297,33 +315,6 @@ fn user_blocks(
         }
     }
     Ok(blocks)
-}
-
-fn file_source(
-    file_id: Option<&str>,
-    file_data: Option<&str>,
-    file_url: Option<&str>,
-) -> Result<ContentSource, BridgeError> {
-    match (file_id, file_data, file_url) {
-        (Some(file_id), None, None) => Ok(ContentSource::File {
-            file_id: file_id.to_owned(),
-            extra: Extra::new(),
-        }),
-        (None, Some(data), None) => {
-            let (media_type, data) =
-                data_url(data).ok_or_else(|| malformed("input_file.file_data"))?;
-            Ok(ContentSource::Base64 {
-                media_type: media_type.to_owned(),
-                data: data.to_owned(),
-                extra: Extra::new(),
-            })
-        }
-        (None, None, Some(url)) => Ok(ContentSource::Url {
-            url: url.to_owned(),
-            extra: Extra::new(),
-        }),
-        _ => Err(malformed("input_file")),
-    }
 }
 
 fn tools(
@@ -350,7 +341,7 @@ fn tools(
                 )?);
             }
             "web_search" | "web_search_preview" if cx.target_model_caps.web_search => {
-                rec.unknown(&tool.extra, &[])?;
+                rec.unknown("tools", &tool.extra, &[])?;
                 rec.mapped("tools.web_search");
                 tools.push(messages::Tool {
                     kind: Some(WEB_SEARCH_TOOL.to_owned()),

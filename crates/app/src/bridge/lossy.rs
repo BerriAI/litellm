@@ -1,11 +1,19 @@
 //! R5 (§7.5.1): every source field a bridge does not carry over unchanged is classified, and
 //! `Unsupported` fields follow the deployment's `unsupported_params` policy.
 
+use std::collections::HashSet;
+
 use litellm_domain::router::policy::UnsupportedPolicy;
 use litellm_protocol::Extra;
 
-/// How one source field crossed a bridge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Field names are client-controlled (unknown keys), so the report is bounded (E-T12-1 ⑥).
+const MAX_RECORDED_FIELDS: usize = 64;
+const MAX_FIELD_NAME_LEN: usize = 64;
+const OVERFLOW_FIELD: &str = "extra.*";
+const INVALID_FIELD: &str = "extra.invalid_name";
+
+/// How one source field crossed a bridge, from best to worst.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Fidelity {
     Exact,
     Mapped,
@@ -14,10 +22,12 @@ pub enum Fidelity {
     Unsupported,
 }
 
-/// The non-`Exact` fields of one bridged request, each named once.
+/// The non-`Exact` fields of one bridged request, each named once. Past the first 64 names the
+/// rest are counted in `omitted` and summarized by one `extra.*` entry with the worst fidelity.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LossyReport {
     pub fields: Vec<(String, Fidelity)>,
+    pub omitted: usize,
 }
 
 impl LossyReport {
@@ -62,9 +72,22 @@ pub enum BridgeError {
     Malformed { field: String },
 }
 
+/// The name as reported in headers, metrics and errors: short ASCII or a fixed placeholder.
+pub(crate) fn reportable(field: &str) -> &str {
+    let valid = !field.is_empty()
+        && field.len() <= MAX_FIELD_NAME_LEN
+        && field
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    if valid { field } else { INVALID_FIELD }
+}
+
 pub(crate) struct Recorder {
     policy: UnsupportedPolicy,
     fields: Vec<(String, Fidelity)>,
+    seen: HashSet<(String, Fidelity)>,
+    omitted: usize,
+    omitted_worst: Option<Fidelity>,
 }
 
 impl Recorder {
@@ -72,6 +95,9 @@ impl Recorder {
         Recorder {
             policy,
             fields: Vec::new(),
+            seen: HashSet::new(),
+            omitted: 0,
+            omitted_worst: None,
         }
     }
 
@@ -87,7 +113,7 @@ impl Recorder {
     pub(crate) fn unsupported(&mut self, field: &str) -> Result<(), BridgeError> {
         match self.policy {
             UnsupportedPolicy::Reject => Err(BridgeError::Unsupported {
-                field: field.to_owned(),
+                field: reportable(field).to_owned(),
             }),
             UnsupportedPolicy::Drop => {
                 self.record(field, Fidelity::Unsupported);
@@ -103,27 +129,44 @@ impl Recorder {
         Ok(())
     }
 
-    /// Fields the source type does not name have no known mapping.
-    pub(crate) fn unknown(&mut self, extra: &Extra, allowed: &[&str]) -> Result<(), BridgeError> {
+    /// Fields the source type does not name have no known mapping; each is reported under
+    /// `prefix` so a nested key is told apart from a top-level one.
+    pub(crate) fn unknown(
+        &mut self,
+        prefix: &str,
+        extra: &Extra,
+        allowed: &[&str],
+    ) -> Result<(), BridgeError> {
         extra
             .keys()
             .filter(|key| !allowed.contains(&key.as_str()))
-            .try_for_each(|key| self.unsupported(key))
+            .try_for_each(|key| match prefix {
+                "" => self.unsupported(key),
+                _ => self.unsupported(&format!("{prefix}.{key}")),
+            })
     }
 
-    pub(crate) fn finish(self) -> LossyReport {
+    pub(crate) fn finish(mut self) -> LossyReport {
+        if let Some(worst) = self.omitted_worst {
+            self.fields.push((OVERFLOW_FIELD.to_owned(), worst));
+        }
         LossyReport {
             fields: self.fields,
+            omitted: self.omitted,
         }
     }
 
     fn record(&mut self, field: &str, fidelity: Fidelity) {
-        if !self
-            .fields
-            .iter()
-            .any(|(name, seen)| name == field && *seen == fidelity)
-        {
-            self.fields.push((field.to_owned(), fidelity));
+        let key = (reportable(field).to_owned(), fidelity);
+        if self.seen.contains(&key) {
+            return;
         }
+        if self.fields.len() >= MAX_RECORDED_FIELDS {
+            self.omitted += 1;
+            self.omitted_worst = self.omitted_worst.max(Some(fidelity));
+            return;
+        }
+        self.seen.insert(key.clone());
+        self.fields.push(key);
     }
 }

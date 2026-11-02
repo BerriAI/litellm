@@ -14,7 +14,7 @@ pub fn request(
     cx: &BridgeCx<'_>,
 ) -> Result<(chat::Request, LossyReport), BridgeError> {
     let mut rec = Recorder::new(cx.unsupported);
-    rec.unknown(&src.extra, &[])?;
+    rec.unknown("", &src.extra, &[])?;
     unsupported_params(src, &mut rec)?;
     if src.cache_control.is_some() {
         rec.lossy("cache_control");
@@ -109,7 +109,7 @@ pub(super) fn system_texts(
             blocks.into_iter().try_fold(Vec::new(), |mut texts, block| {
                 match block {
                     messages::ContentBlock::Text(text) => {
-                        rec.unknown(&text.extra, &[])?;
+                        rec.unknown("content", &text.extra, &[])?;
                         texts.push(text);
                     }
                     other => rec.unsupported(&block_field(&other))?,
@@ -221,7 +221,7 @@ pub(super) fn block_field(block: &messages::ContentBlock) -> String {
 /// Response text blocks replayed in history may carry `citations`; they describe the earlier
 /// response and are dropped (Lossy).
 pub(super) fn text_extra(extra: &Extra, rec: &mut Recorder) -> Result<(), BridgeError> {
-    rec.unknown(extra, &["citations"])?;
+    rec.unknown("content", extra, &["citations"])?;
     if extra.contains_key("citations") {
         rec.lossy("citations");
     }
@@ -261,7 +261,7 @@ fn turn(
     rec: &mut Recorder,
     out: &mut Vec<chat::Message>,
 ) -> Result<(), BridgeError> {
-    rec.unknown(&message.extra, &[])?;
+    rec.unknown("messages", &message.extra, &[])?;
     let content = message
         .parsed_content()
         .map_err(|_| malformed("messages.content"))?;
@@ -340,7 +340,7 @@ fn image_part(
     cx: &BridgeCx<'_>,
     rec: &mut Recorder,
 ) -> Result<Option<chat::ContentPart>, BridgeError> {
-    rec.unknown(&image.extra, &[])?;
+    rec.unknown("content", &image.extra, &[])?;
     let url = match &image.source {
         ContentSource::Base64 {
             media_type, data, ..
@@ -362,7 +362,7 @@ fn document_part(
     cx: &BridgeCx<'_>,
     rec: &mut Recorder,
 ) -> Result<Option<chat::ContentPart>, BridgeError> {
-    rec.unknown(&document.extra, &[])?;
+    rec.unknown("content", &document.extra, &[])?;
     if document.citations.is_some() {
         rec.lossy("citations");
     }
@@ -382,6 +382,10 @@ fn document_part(
             filename: document.title.clone(),
             extra: Extra::new(),
         },
+        ContentSource::File { .. } if !cx.same_provider_family => {
+            rec.unsupported("document.file_id")?;
+            return Ok(None);
+        }
         ContentSource::File { file_id, .. } if cx.target_model_caps.file_input => chat::FileRef {
             file_data: None,
             file_id: Some(file_id.clone()),
@@ -408,7 +412,7 @@ fn tool_message(
     rec: &mut Recorder,
     images: &mut Vec<chat::ContentPart>,
 ) -> Result<chat::Message, BridgeError> {
-    rec.unknown(&result.extra, &[])?;
+    rec.unknown("tool_result", &result.extra, &[])?;
     if result.is_error == Some(true) {
         rec.lossy("tool_result.is_error");
     }
@@ -457,7 +461,7 @@ fn assistant(
                 parts.push(text_part(text.text, text.cache_control.as_ref(), cx, rec)?);
             }
             messages::ContentBlock::ToolUse(call) => {
-                rec.unknown(&call.extra, &[])?;
+                rec.unknown("tool_calls", &call.extra, &[])?;
                 if call.cache_control.is_some() {
                     rec.lossy("cache_control");
                 }
@@ -473,7 +477,7 @@ fn assistant(
                 });
             }
             messages::ContentBlock::Thinking(block) if cx.same_provider_family => {
-                rec.unknown(&block.extra, &[])?;
+                rec.unknown("content", &block.extra, &[])?;
                 rec.mapped("thinking");
                 thinking.push(chat::ThinkingBlock::Thinking {
                     thinking: Some(block.thinking),
@@ -483,7 +487,7 @@ fn assistant(
                 });
             }
             messages::ContentBlock::RedactedThinking(block) if cx.same_provider_family => {
-                rec.unknown(&block.extra, &[])?;
+                rec.unknown("content", &block.extra, &[])?;
                 rec.mapped("thinking");
                 thinking.push(chat::ThinkingBlock::RedactedThinking {
                     data: Some(block.data),
@@ -539,7 +543,7 @@ pub(super) fn custom_tool_parts(
     tool: &messages::Tool,
     rec: &mut Recorder,
 ) -> Result<(String, Option<bool>), BridgeError> {
-    rec.unknown(&tool.extra, &["strict"])?;
+    rec.unknown("tools", &tool.extra, &["strict"])?;
     let name = tool.name.clone().ok_or_else(|| malformed("tools.name"))?;
     let strict = tool.extra.get("strict").map(Value::as_bool);
     match strict {
@@ -556,7 +560,7 @@ fn tool_choice(
     let Some(choice) = source else {
         return Ok((None, None));
     };
-    rec.unknown(&choice.extra, &[])?;
+    rec.unknown("tool_choice", &choice.extra, &[])?;
     let parallel = parallel_tool_calls(choice, rec);
     let mode = |mode: &str| Some(chat::ToolChoice::Mode(mode.to_owned()));
     let converted = match (choice.kind.as_str(), &choice.name) {
@@ -608,7 +612,7 @@ pub(super) fn user_id(
     let Some(metadata) = metadata else {
         return Ok(None);
     };
-    rec.unknown(&metadata.extra, &[])?;
+    rec.unknown("metadata", &metadata.extra, &[])?;
     let user = metadata.user_id.clone();
     if user.is_some() {
         rec.mapped("metadata.user_id");
@@ -625,7 +629,7 @@ pub(super) fn thinking_effort(
     let Some(thinking) = thinking else {
         return Ok(None);
     };
-    rec.unknown(&thinking.extra, &["display"])?;
+    rec.unknown("thinking", &thinking.extra, &["display"])?;
     let effort = match (thinking.kind.as_str(), thinking.budget_tokens) {
         ("disabled", _) => return Ok(None),
         ("enabled", Some(budget)) if cx.target_model_caps.reasoning => cx

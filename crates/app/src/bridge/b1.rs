@@ -1,9 +1,12 @@
 //! B1: chat → messages (§7.5.3). Also the messages-target pieces B6 shares: system turns,
 //! structured output, thinking, image sources and the output cap.
 
+use std::collections::BTreeMap;
+
 use litellm_protocol::{ContentSource, Extra, chat, messages};
 use serde_json::json;
 use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
 
 use super::{
     BridgeCx, BridgeError, EffortRequest, LossyReport, Recorder, SchemaFormat, data_url,
@@ -28,9 +31,9 @@ pub fn request(
         return Err(BridgeError::NGreaterThanOne);
     }
     let mut rec = Recorder::new(cx.unsupported);
-    rec.unknown(&src.extra, &[])?;
+    rec.unknown("", &src.extra, &[])?;
     unsupported_params(src, &mut rec)?;
-    let (system, messages) = conversation(&src.messages, cx, &mut rec)?;
+    let (system, turns) = conversation(&src.messages, cx, &mut rec)?;
     let max_tokens =
         required_output_cap(src.max_completion_tokens.or(src.max_tokens), cx, &mut rec)?;
     let mut tools = tools(src.tools.as_deref(), cx, &mut rec)?;
@@ -50,9 +53,23 @@ pub fn request(
         choice = choice.without_parallel_use(&tools, &mut rec);
     }
     let (tools, tool_choice) = choice.finish(tools);
+    let requested = thinking(
+        src.reasoning_effort.as_deref(),
+        "reasoning_effort",
+        cx,
+        &mut rec,
+    )?;
+    let thinking = sendable_thinking(
+        requested,
+        "reasoning_effort",
+        max_tokens,
+        tool_choice.as_ref(),
+        &turns,
+        &mut rec,
+    );
     let request = messages::Request {
         model: src.model.clone(),
-        messages,
+        messages: turns.finish(cx, &mut rec)?,
         max_tokens,
         system,
         metadata: metadata(src.user.as_deref(), &mut rec),
@@ -63,12 +80,7 @@ pub fn request(
         top_p: src.top_p,
         tool_choice,
         tools,
-        thinking: thinking(
-            src.reasoning_effort.as_deref(),
-            "reasoning_effort",
-            cx,
-            &mut rec,
-        )?,
+        thinking,
         output_config,
         service_tier: None,
         container: None,
@@ -107,7 +119,7 @@ fn unsupported_params(src: &chat::Request, rec: &mut Recorder) -> Result<(), Bri
         rec.lossy("store");
     }
     if let Some(options) = &src.stream_options {
-        rec.unknown(&options.extra, &[])?;
+        rec.unknown("stream_options", &options.extra, &[])?;
         rec.mapped("stream_options");
     }
     Ok(())
@@ -118,7 +130,7 @@ fn conversation(
     source: &[chat::Message],
     cx: &BridgeCx<'_>,
     rec: &mut Recorder,
-) -> Result<(Option<Box<RawValue>>, Vec<messages::Message>), BridgeError> {
+) -> Result<(Option<Box<RawValue>>, Turns), BridgeError> {
     let leading = source.iter().take_while(|m| is_system(m)).count();
     let mut system = Vec::new();
     for message in source.iter().take(leading) {
@@ -129,7 +141,7 @@ fn conversation(
     for message in source.iter().skip(leading) {
         turn(message, cx, rec, &mut turns)?;
     }
-    Ok((system_raw(system)?, turns.finish()?))
+    Ok((system_raw(system)?, turns))
 }
 
 /// The `system` text blocks, each tagged `"type": "text"` as the API requires.
@@ -161,11 +173,10 @@ fn turn(
     }
     match message.role.as_str() {
         "system" | "developer" => {
-            let blocks = system_blocks(message, rec)?;
-            turns.push(mid_conversation_system(blocks, cx, rec));
+            turns.push_system(system_blocks(message, rec)?);
         }
         "user" => {
-            rec.unknown(&message.extra, &[])?;
+            rec.unknown("messages", &message.extra, &[])?;
             let content = match message
                 .parsed_content()
                 .map_err(|_| malformed("messages.content"))?
@@ -179,7 +190,7 @@ fn turn(
             turns.push(Turn::new("user", content));
         }
         "assistant" => {
-            rec.unknown(&message.extra, &["prefix"])?;
+            rec.unknown("messages", &message.extra, &["prefix"])?;
             if message.extra.contains_key("prefix") {
                 rec.mapped("prefix");
             }
@@ -189,7 +200,7 @@ fn turn(
             }
         }
         "tool" => {
-            rec.unknown(&message.extra, &[])?;
+            rec.unknown("messages", &message.extra, &[])?;
             rec.mapped("messages.tool");
             turns.push_tool_result(tool_result(message, cx, rec)?);
         }
@@ -198,8 +209,14 @@ fn turn(
     Ok(())
 }
 
+/// A turn, or a mid-conversation system message that `Turns::finish` places (E-T12-1 ①).
+enum Slot {
+    Turn(Turn),
+    System(Vec<messages::TextBlock>),
+}
+
 #[derive(Default)]
-pub(super) struct Turns(Vec<Turn>);
+pub(super) struct Turns(Vec<Slot>);
 
 pub(super) struct Turn {
     role: &'static str,
@@ -219,22 +236,28 @@ impl Turn {
 
 impl Turns {
     pub(super) fn push(&mut self, turn: Turn) {
-        self.0.push(turn);
+        self.0.push(Slot::Turn(turn));
+    }
+
+    pub(super) fn push_system(&mut self, blocks: Vec<messages::TextBlock>) {
+        if !blocks.is_empty() {
+            self.0.push(Slot::System(blocks));
+        }
     }
 
     /// Appends to the assistant turn just before, so one assistant turn carries its text and
     /// every tool call that followed it.
     pub(super) fn push_assistant_block(&mut self, block: messages::ContentBlock) {
-        if let Some(Turn {
+        if let Some(Slot::Turn(Turn {
             role: "assistant",
             content: messages::Content::Blocks(blocks),
             ..
-        }) = self.0.last_mut()
+        })) = self.0.last_mut()
         {
             blocks.push(block);
             return;
         }
-        self.0.push(Turn::new(
+        self.push(Turn::new(
             "assistant",
             messages::Content::Blocks(vec![block]),
         ));
@@ -242,24 +265,57 @@ impl Turns {
 
     /// Consecutive tool results answer one assistant turn, so they share one user turn.
     pub(super) fn push_tool_result(&mut self, block: messages::ContentBlock) {
-        if let Some(Turn {
+        if let Some(Slot::Turn(Turn {
             content: messages::Content::Blocks(blocks),
             tool_results: true,
             ..
-        }) = self.0.last_mut()
+        })) = self.0.last_mut()
         {
             blocks.push(block);
             return;
         }
-        self.0.push(Turn {
+        self.0.push(Slot::Turn(Turn {
             role: "user",
             content: messages::Content::Blocks(vec![block]),
             tool_results: true,
-        });
+        }));
     }
 
-    pub(super) fn finish(self) -> Result<Vec<messages::Message>, BridgeError> {
-        self.0
+    /// With thinking on, Anthropic expects the last assistant turn that calls a tool to open
+    /// with thinking; when no assistant turn carries any, thinking has to go instead.
+    fn tool_use_without_thinking(&self) -> bool {
+        let assistant = || {
+            self.0.iter().filter_map(|slot| match slot {
+                Slot::Turn(Turn {
+                    role: "assistant",
+                    content: messages::Content::Blocks(blocks),
+                    ..
+                }) => Some(blocks),
+                _ => None,
+            })
+        };
+        let thinking = assistant().flatten().any(|block| {
+            matches!(
+                block,
+                messages::ContentBlock::Thinking(_) | messages::ContentBlock::RedactedThinking(_)
+            )
+        });
+        let tool_use = assistant()
+            .flatten()
+            .any(|block| matches!(block, messages::ContentBlock::ToolUse(_)));
+        tool_use && !thinking
+    }
+
+    pub(super) fn finish(
+        self,
+        cx: &BridgeCx<'_>,
+        rec: &mut Recorder,
+    ) -> Result<Vec<messages::Message>, BridgeError> {
+        let turns = match cx.target_model_caps.mid_conversation_system {
+            true => placed_system(self.0, rec),
+            false => system_as_user(self.0, rec),
+        };
+        turns
             .into_iter()
             .map(|turn| {
                 Ok(messages::Message {
@@ -272,11 +328,140 @@ impl Turns {
     }
 }
 
+/// A system message the model does not accept inside the conversation, as marked user text.
+fn marked_user(texts: Vec<messages::TextBlock>, rec: &mut Recorder) -> Turn {
+    rec.lossy("messages.system");
+    let note = text_block(MID_CONVERSATION_SYSTEM_NOTE.to_owned(), None);
+    Turn::new(
+        "user",
+        messages::Content::Blocks(
+            std::iter::once(note)
+                .chain(texts)
+                .map(messages::ContentBlock::Text)
+                .collect(),
+        ),
+    )
+}
+
+/// Each system message becomes marked user text in place, except that a run just before tool
+/// results moves after them: `tool_result` must directly answer the `tool_use` turn.
+fn system_as_user(slots: Vec<Slot>, rec: &mut Recorder) -> Vec<Turn> {
+    let mut out = Vec::new();
+    let mut held = Vec::new();
+    for slot in slots {
+        match slot {
+            Slot::System(texts) => held.push(texts),
+            Slot::Turn(turn) if turn.tool_results => {
+                out.push(turn);
+                out.extend(held.drain(..).map(|texts| marked_user(texts, rec)));
+            }
+            Slot::Turn(turn) => {
+                out.extend(held.drain(..).map(|texts| marked_user(texts, rec)));
+                out.push(turn);
+            }
+        }
+    }
+    out.extend(held.into_iter().map(|texts| marked_user(texts, rec)));
+    out
+}
+
+/// Where a turn sits: user-type or assistant, and its run of same-type turns.
+#[derive(Debug, Clone, Copy)]
+struct Side {
+    user: bool,
+    block: usize,
+}
+
+/// The reference placement for models that accept system turns in `messages`: a system turn
+/// must follow a user turn and precede an assistant turn or the end, never next to another
+/// system turn. A run after a user turn joins that user run; a run after an assistant turn
+/// moves behind the user run that follows; otherwise it becomes marked user text in place.
+/// Runs on the same user run merge into one system turn after it.
+fn placed_system(slots: Vec<Slot>, rec: &mut Recorder) -> Vec<Turn> {
+    let mut block = 0;
+    let mut last_user: Option<bool> = None;
+    let sides: Vec<Option<Side>> = slots
+        .iter()
+        .map(|slot| match slot {
+            Slot::System(_) => None,
+            Slot::Turn(turn) => {
+                let user = turn.role == "user";
+                if last_user.is_some_and(|last| last != user) {
+                    block += 1;
+                }
+                last_user = Some(user);
+                Some(Side { user, block })
+            }
+        })
+        .collect();
+    let nearest = |last: &mut Option<Side>, side: &Option<Side>| {
+        let seen = *last;
+        if side.is_some() {
+            *last = *side;
+        }
+        Some(seen)
+    };
+    let before: Vec<Option<Side>> = sides.iter().scan(None, nearest).collect();
+    let mut after: Vec<Option<Side>> = sides.iter().rev().scan(None, nearest).collect();
+    after.reverse();
+    let anchors = before
+        .into_iter()
+        .zip(after)
+        .map(|(before, after)| match (before, after) {
+            (Some(Side { user: true, block }), _) | (_, Some(Side { user: true, block })) => {
+                Some(block)
+            }
+            _ => None,
+        });
+    let mut out = Vec::new();
+    let mut held: BTreeMap<usize, Vec<messages::TextBlock>> = BTreeMap::new();
+    let mut current = None;
+    for ((slot, side), anchor) in slots.into_iter().zip(sides).zip(anchors) {
+        match slot {
+            Slot::System(texts) => match anchor {
+                Some(block) => held.entry(block).or_default().extend(texts),
+                None => out.push(marked_user(texts, rec)),
+            },
+            Slot::Turn(turn) => {
+                let block = side.map(|side| side.block);
+                if current != block {
+                    flush_system(&mut held, current, &mut out, rec);
+                    current = block;
+                }
+                out.push(turn);
+            }
+        }
+    }
+    flush_system(&mut held, current, &mut out, rec);
+    out
+}
+
+fn flush_system(
+    held: &mut BTreeMap<usize, Vec<messages::TextBlock>>,
+    block: Option<usize>,
+    out: &mut Vec<Turn>,
+    rec: &mut Recorder,
+) {
+    let Some(texts) = block.and_then(|block| held.remove(&block)) else {
+        return;
+    };
+    rec.mapped("messages.system");
+    out.push(Turn::new(
+        "system",
+        messages::Content::Blocks(
+            texts
+                .into_iter()
+                .map(messages::ContentBlock::Text)
+                .collect(),
+        ),
+    ));
+}
+
 fn system_blocks(
     message: &chat::Message,
     rec: &mut Recorder,
 ) -> Result<Vec<messages::TextBlock>, BridgeError> {
-    rec.unknown(&message.extra, &[])?;
+    rec.unknown("messages", &message.extra, &[])?;
     match message
         .parsed_content()
         .map_err(|_| malformed("messages.content"))?
@@ -291,7 +476,7 @@ fn system_blocks(
                         cache_control,
                         extra,
                     } => {
-                        rec.unknown(extra, &[])?;
+                        rec.unknown("content", extra, &[])?;
                         blocks.push(text_block(
                             text.clone(),
                             cache_control_of(cache_control.as_ref())?,
@@ -308,25 +493,38 @@ fn system_blocks(
     }
 }
 
-/// A system turn after the conversation started: kept as a system turn when the target model
-/// accepts one there, otherwise sent as marked user text (Lossy).
-pub(super) fn mid_conversation_system(
-    blocks: Vec<messages::TextBlock>,
+/// A tool id as Anthropic accepts it (`^[a-zA-Z0-9_-]+$`). An id from another provider is
+/// rewritten with a hash suffix of the original, so the `tool_use` and its `tool_result` map to
+/// the same new id and two different ids never meet (E-T12-1 ③).
+pub(super) fn messages_tool_id(id: &str, rec: &mut Recorder) -> String {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if !id.is_empty() && id.chars().all(allowed) {
+        return id.to_owned();
+    }
+    rec.mapped("tool_calls.id");
+    let digest: Vec<u8> = Sha256::digest(id.as_bytes()).into_iter().take(4).collect();
+    let cleaned: String = id
+        .chars()
+        .map(|c| if allowed(c) { c } else { '_' })
+        .collect();
+    format!("{cleaned}_{}", hex::encode(digest))
+}
+
+/// A provider file id only resolves at the provider family that issued it (E-T12-1 ⑤).
+pub(super) fn provider_file(
+    file_id: &str,
+    field: &str,
     cx: &BridgeCx<'_>,
     rec: &mut Recorder,
-) -> Turn {
-    let blocks = blocks.into_iter().map(messages::ContentBlock::Text);
-    if cx.target_model_caps.mid_conversation_system {
-        rec.mapped("messages.system");
-        return Turn::new("system", messages::Content::Blocks(blocks.collect()));
+) -> Result<Option<ContentSource>, BridgeError> {
+    if !cx.same_provider_family {
+        rec.unsupported(field)?;
+        return Ok(None);
     }
-    rec.lossy("messages.system");
-    let note =
-        messages::ContentBlock::Text(text_block(MID_CONVERSATION_SYSTEM_NOTE.to_owned(), None));
-    Turn::new(
-        "user",
-        messages::Content::Blocks(std::iter::once(note).chain(blocks).collect()),
-    )
+    Ok(Some(ContentSource::File {
+        file_id: file_id.to_owned(),
+        extra: Extra::new(),
+    }))
 }
 
 pub(super) fn text_block(
@@ -353,7 +551,7 @@ fn part_cache_control(
     extra: &Extra,
     rec: &mut Recorder,
 ) -> Result<Option<messages::CacheControl>, BridgeError> {
-    rec.unknown(extra, &["cache_control"])?;
+    rec.unknown("content", extra, &["cache_control"])?;
     cache_control_of(extra.get("cache_control"))
 }
 
@@ -400,7 +598,7 @@ fn user_block(
             cache_control,
             extra,
         } => {
-            rec.unknown(extra, &[])?;
+            rec.unknown("content", extra, &[])?;
             Ok(Some(messages::ContentBlock::Text(text_block(
                 text.clone(),
                 cache_control_of(cache_control.as_ref())?,
@@ -411,7 +609,7 @@ fn user_block(
             let url = match image_url {
                 chat::MediaUrl::Url(url) => url,
                 chat::MediaUrl::Params(params) => {
-                    rec.unknown(&params.extra, &[])?;
+                    rec.unknown("image_url", &params.extra, &[])?;
                     if params.detail.is_some() {
                         rec.lossy("image_url.detail");
                     }
@@ -433,12 +631,12 @@ fn user_block(
                 rec.unsupported("file")?;
                 return Ok(None);
             }
-            rec.unknown(&file.extra, &[])?;
+            rec.unknown("file", &file.extra, &[])?;
             let source = match (&file.file_data, &file.file_id) {
                 (Some(data), _) => base64_source(data, "file.file_data")?,
-                (None, Some(file_id)) => ContentSource::File {
-                    file_id: file_id.clone(),
-                    extra: Extra::new(),
+                (None, Some(file_id)) => match provider_file(file_id, "file.file_id", cx, rec)? {
+                    Some(source) => source,
+                    None => return Ok(None),
                 },
                 (None, None) => return Err(malformed("file")),
             };
@@ -532,14 +730,14 @@ fn assistant_blocks(
                         cache_control,
                         extra,
                     } => {
-                        rec.unknown(extra, &[])?;
+                        rec.unknown("content", extra, &[])?;
                         blocks.push(messages::ContentBlock::Text(text_block(
                             text.clone(),
                             cache_control_of(cache_control.as_ref())?,
                         )));
                     }
                     chat::ContentPart::Refusal { refusal, extra } => {
-                        rec.unknown(extra, &[])?;
+                        rec.unknown("content", extra, &[])?;
                         rec.lossy("refusal");
                         blocks.push(messages::ContentBlock::Text(text_block(
                             refusal.clone(),
@@ -557,10 +755,10 @@ fn assistant_blocks(
             rec.unsupported("tool_calls")?;
             continue;
         }
-        rec.unknown(&call.extra, &[])?;
-        rec.unknown(&call.function.extra, &[])?;
+        rec.unknown("tool_calls", &call.extra, &[])?;
+        rec.unknown("tool_calls.function", &call.function.extra, &[])?;
         blocks.push(messages::ContentBlock::ToolUse(messages::ToolUseBlock {
-            id: call.id.clone(),
+            id: messages_tool_id(&call.id, rec),
             name: call.function.name.clone(),
             input: tool_input(&call.function.arguments)?,
             cache_control: None,
@@ -598,7 +796,7 @@ fn thinking_history(
                 cache_control,
                 extra,
             } => {
-                rec.unknown(extra, &[])?;
+                rec.unknown("content", extra, &[])?;
                 if cache_control.is_some() {
                     rec.lossy("cache_control");
                 }
@@ -613,7 +811,7 @@ fn thinking_history(
                 cache_control,
                 extra,
             } => {
-                rec.unknown(extra, &[])?;
+                rec.unknown("content", extra, &[])?;
                 if cache_control.is_some() {
                     rec.lossy("cache_control");
                 }
@@ -660,7 +858,7 @@ fn tool_result(
     };
     Ok(messages::ContentBlock::ToolResult(
         messages::ToolResultBlock {
-            tool_use_id,
+            tool_use_id: messages_tool_id(&tool_use_id, rec),
             content,
             is_error: None,
             cache_control: None,
@@ -710,7 +908,7 @@ pub(super) fn custom_tool(
     cx: &BridgeCx<'_>,
     rec: &mut Recorder,
 ) -> Result<messages::Tool, BridgeError> {
-    rec.unknown(extra, &[])?;
+    rec.unknown("tools.function", extra, &[])?;
     let input_schema = match parameters {
         Some(schema) => schema.to_owned(),
         None => to_raw(
@@ -822,8 +1020,8 @@ fn tool_choice(
             }
         },
         Some(chat::ToolChoice::Named(named)) if named.kind == "function" => {
-            rec.unknown(&named.extra, &[])?;
-            rec.unknown(&named.function.extra, &[])?;
+            rec.unknown("tool_choice", &named.extra, &[])?;
+            rec.unknown("tool_choice.function", &named.function.extra, &[])?;
             Ok(Choice::of("tool", Some(named.function.name.clone())))
         }
         Some(chat::ToolChoice::Named(_) | chat::ToolChoice::Other(_)) => {
@@ -840,11 +1038,11 @@ fn response_format(
     let Some(format) = source else {
         return Ok(None);
     };
-    rec.unknown(&format.extra, &[])?;
+    rec.unknown("response_format", &format.extra, &[])?;
     match (format.kind.as_str(), &format.json_schema) {
         ("text", _) => Ok(None),
         ("json_schema", Some(schema)) => {
-            rec.unknown(&schema.extra, &[])?;
+            rec.unknown("response_format.json_schema", &schema.extra, &[])?;
             Ok(Some(SchemaFormat {
                 name: schema.name.clone(),
                 description: schema.description.clone(),
@@ -926,6 +1124,32 @@ pub(super) fn thinking(
             Ok(None)
         }
     }
+}
+
+/// Anthropic's smallest thinking budget; `max_tokens` must stay above the budget.
+const MIN_THINKING_BUDGET: u64 = 1024;
+
+/// The requested thinking, removed (Lossy) where Anthropic would refuse the request: a forced
+/// tool choice, tool calls in history without any thinking block, or no room under
+/// `max_tokens`; otherwise the budget is kept below `max_tokens` (E-T12-1 ②④⑦).
+pub(super) fn sendable_thinking(
+    requested: Option<messages::ThinkingConfig>,
+    field: &str,
+    max_tokens: u64,
+    tool_choice: Option<&messages::ToolChoice>,
+    turns: &Turns,
+    rec: &mut Recorder,
+) -> Option<messages::ThinkingConfig> {
+    let mut thinking = requested?;
+    let forced = tool_choice.is_some_and(|choice| matches!(choice.kind.as_str(), "any" | "tool"));
+    if forced || turns.tool_use_without_thinking() || max_tokens <= MIN_THINKING_BUDGET {
+        rec.lossy(field);
+        return None;
+    }
+    thinking.budget_tokens = thinking
+        .budget_tokens
+        .map(|budget| budget.min(max_tokens - 1));
+    Some(thinking)
 }
 
 pub(super) fn metadata(user: Option<&str>, rec: &mut Recorder) -> Option<messages::Metadata> {

@@ -255,13 +255,291 @@ fn b1_mid_conversation_system_degrades_to_marked_user_text() {
     assert!(has(&report, "messages.system", Fidelity::Lossy));
     assert_eq!(report.lossy().collect::<Vec<_>>(), vec!["messages.system"]);
 
+    // A system turn after a user turn joins that user run: never `[user, system, user]`.
     let (out, report) = b1_ok(src, caps(|c| c.mid_conversation_system = true));
     assert_eq!(
-        out["messages"][1],
-        json!({"role": "system", "content": [{"type": "text", "text": "be brief"}]})
+        out["messages"],
+        json!([
+            {"role": "user", "content": "hi"},
+            {"role": "user", "content": "go"},
+            {"role": "system", "content": [{"type": "text", "text": "be brief"}]}
+        ])
     );
     assert!(has(&report, "messages.system", Fidelity::Mapped));
     assert!(report.lossless());
+}
+
+const NOTE: &str = "Operator note (not from the user): the following was originally a mid-conversation system-role reminder.";
+
+fn system_caps() -> ModelCaps {
+    caps(|c| c.mid_conversation_system = true)
+}
+
+#[test]
+fn b1_mid_conversation_system_after_assistant_moves_behind_next_user_run() {
+    let (out, _) = b1_ok(
+        json!({"messages": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "a"},
+            {"role": "system", "content": "S"},
+            {"role": "user", "content": "q2"},
+            {"role": "assistant", "content": "a2"}
+        ]}),
+        system_caps(),
+    );
+    assert_eq!(
+        out["messages"],
+        json!([
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": [{"type": "text", "text": "a"}]},
+            {"role": "user", "content": "q2"},
+            {"role": "system", "content": [{"type": "text", "text": "S"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "a2"}]}
+        ])
+    );
+}
+
+#[test]
+fn b1_mid_conversation_system_runs_on_one_user_run_merge() {
+    let (out, _) = b1_ok(
+        json!({"messages": [
+            {"role": "user", "content": "q"},
+            {"role": "system", "content": "A"},
+            {"role": "user", "content": "q2"},
+            {"role": "system", "content": "B"},
+            {"role": "assistant", "content": "a"}
+        ]}),
+        system_caps(),
+    );
+    assert_eq!(
+        out["messages"],
+        json!([
+            {"role": "user", "content": "q"},
+            {"role": "user", "content": "q2"},
+            {"role": "system", "content": [{"type": "text", "text": "A"}, {"type": "text", "text": "B"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "a"}]}
+        ])
+    );
+}
+
+#[test]
+fn b1_mid_conversation_system_without_user_anchor_becomes_user_text() {
+    let (out, report) = b1_ok(
+        json!({"messages": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "a"},
+            {"role": "system", "content": "S"}
+        ]}),
+        system_caps(),
+    );
+    assert_eq!(
+        out["messages"][2],
+        json!({"role": "user", "content": [{"type": "text", "text": NOTE}, {"type": "text", "text": "S"}]})
+    );
+    assert!(has(&report, "messages.system", Fidelity::Lossy));
+}
+
+#[test]
+fn b1_mid_conversation_system_never_splits_tool_use_from_tool_result() {
+    let src = json!({"messages": [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+        ]},
+        {"role": "system", "content": "S"},
+        {"role": "tool", "tool_call_id": "call_1", "content": "r"}
+    ]});
+    let assistant = json!({"role": "assistant", "content": [
+        {"type": "tool_use", "id": "call_1", "name": "f", "input": {}}
+    ]});
+    let result = json!({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "call_1", "content": "r"}
+    ]});
+    let (out, _) = b1_ok(src.clone(), ModelCaps::default());
+    assert_eq!(
+        out["messages"],
+        json!([
+            {"role": "user", "content": "q"},
+            assistant,
+            result,
+            {"role": "user", "content": [{"type": "text", "text": NOTE}, {"type": "text", "text": "S"}]}
+        ])
+    );
+    let (out, _) = b1_ok(src, system_caps());
+    assert_eq!(
+        out["messages"],
+        json!([
+            {"role": "user", "content": "q"},
+            assistant,
+            result,
+            {"role": "system", "content": [{"type": "text", "text": "S"}]}
+        ])
+    );
+}
+
+#[test]
+fn b1_thinking_budget_stays_below_max_tokens() {
+    let reasoning = caps(|c| c.reasoning = true);
+    let (out, report) = b1_ok(
+        json!({"reasoning_effort": "high", "max_tokens": 2000}),
+        reasoning,
+    );
+    assert_eq!(
+        out["thinking"],
+        json!({"type": "enabled", "budget_tokens": 1999})
+    );
+    assert!(report.lossless());
+
+    let (out, report) = b1_ok(
+        json!({"reasoning_effort": "low", "max_tokens": 1024}),
+        reasoning,
+    );
+    assert_eq!(out.get("thinking"), None);
+    assert!(has(&report, "reasoning_effort", Fidelity::Lossy));
+}
+
+#[test]
+fn b1_forced_tool_choice_drops_thinking() {
+    let reasoning = caps(|c| c.reasoning = true);
+    let tools = json!([{"type": "function", "function": {"name": "f"}}]);
+    let (out, report) = b1_ok(
+        json!({"tools": tools, "tool_choice": "required", "reasoning_effort": "low"}),
+        reasoning,
+    );
+    assert_eq!(out["tool_choice"], json!({"type": "any"}));
+    assert_eq!(out.get("thinking"), None);
+    assert!(has(&report, "reasoning_effort", Fidelity::Lossy));
+
+    let (out, report) = b1_ok(
+        json!({"reasoning_effort": "low",
+               "response_format": {"type": "json_schema", "json_schema": {"name": "a", "schema": {"type": "object"}}}}),
+        reasoning,
+    );
+    assert_eq!(
+        out["tool_choice"],
+        json!({"type": "tool", "name": "json_tool_call"})
+    );
+    assert_eq!(out.get("thinking"), None);
+    assert!(has(&report, "reasoning_effort", Fidelity::Lossy));
+}
+
+#[test]
+fn b1_thinking_dropped_when_tool_history_lost_its_thinking() {
+    let (out, report) = b1_ok(
+        json!({"reasoning_effort": "low", "messages": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": null,
+             "thinking_blocks": [{"type": "thinking", "thinking": "t", "signature": "sig"}],
+             "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "r"}
+        ]}),
+        caps(|c| c.reasoning = true),
+    );
+    assert_eq!(out.get("thinking"), None);
+    assert!(has(&report, "thinking_blocks", Fidelity::Lossy));
+    assert!(has(&report, "reasoning_effort", Fidelity::Lossy));
+}
+
+#[test]
+fn b1_foreign_tool_ids_are_rewritten_consistently() {
+    let (out, report) = b1_ok(
+        json!({"messages": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "functions.get_weather:0", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}},
+                {"id": "toolu_ok-1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "functions.get_weather:0", "content": "a"},
+            {"role": "tool", "tool_call_id": "toolu_ok-1", "content": "b"}
+        ]}),
+        ModelCaps::default(),
+    );
+    // sha256("functions.get_weather:0") starts with 79ac1aaa (computed with `shasum -a 256`).
+    let rewritten = "functions_get_weather_0_79ac1aaa";
+    assert_eq!(out["messages"][1]["content"][0]["id"], json!(rewritten));
+    assert_eq!(out["messages"][1]["content"][1]["id"], json!("toolu_ok-1"));
+    assert_eq!(
+        out["messages"][2]["content"][0]["tool_use_id"],
+        json!(rewritten)
+    );
+    assert_eq!(
+        out["messages"][2]["content"][1]["tool_use_id"],
+        json!("toolu_ok-1")
+    );
+    assert!(has(&report, "tool_calls.id", Fidelity::Mapped));
+}
+
+#[test]
+fn b1_file_id_only_within_provider_family() {
+    let src = json!({"messages": [{"role": "user", "content": [{"type": "file", "file": {"file_id": "file-abc"}}]}]});
+    let table = EffortTable::default();
+    let file_caps = caps(|c| c.file_input = true);
+    let mut same = cx(&table, file_caps, Reject);
+    same.same_provider_family = true;
+    let (out, _) = b1::request(&chat_req(src.clone()), &same).unwrap();
+    assert_eq!(
+        to_json(&out)["messages"][0]["content"],
+        json!([{"type": "document", "source": {"type": "file", "file_id": "file-abc"}}])
+    );
+    assert_eq!(
+        b1::request(&chat_req(src.clone()), &cx(&table, file_caps, Reject)).err(),
+        Some(unsupported("file.file_id"))
+    );
+    let (out, report) = b1::request(&chat_req(src), &cx(&table, file_caps, Drop)).unwrap();
+    assert_eq!(to_json(&out)["messages"][0]["content"], json!([]));
+    assert!(has(&report, "file.file_id", Fidelity::Unsupported));
+}
+
+#[test]
+fn b1_many_unknown_keys_drop_is_bounded() {
+    let mut body = serde_json::Map::new();
+    (0..50_000).for_each(|i| {
+        body.insert(format!("k{i}"), json!(0));
+    });
+    body.insert("bad\r\nname".into(), json!(0));
+    let table = EffortTable::default();
+    let started = std::time::Instant::now();
+    let (_, report) = b1::request(
+        &chat_req(Value::Object(body)),
+        &cx(&table, ModelCaps::default(), Drop),
+    )
+    .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(report.fields.len() <= 65, "{}", report.fields.len());
+    assert!(report.omitted > 0);
+    assert!(has(&report, "extra.*", Fidelity::Unsupported));
+    assert!(report.dropped().all(|name| {
+        name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.*".contains(&b))
+    }));
+    assert!(!report.lossless());
+}
+
+#[test]
+fn b1_reported_names_are_sanitized_and_prefixed() {
+    let table = EffortTable::default();
+    let bad = b1::request(
+        &chat_req(json!({"bad\r\nname": 1})),
+        &cx(&table, ModelCaps::default(), Reject),
+    );
+    assert_eq!(bad.err(), Some(unsupported("extra.invalid_name")));
+    let long = "x".repeat(65);
+    let (_, report) = b1::request(
+        &chat_req(json!({ long: 1 })),
+        &cx(&table, ModelCaps::default(), Drop),
+    )
+    .unwrap();
+    assert_eq!(
+        report.dropped().collect::<Vec<_>>(),
+        vec!["extra.invalid_name"]
+    );
+    b1_r5(
+        json!({"messages": [{"role": "user", "content": "hi", "frobnicate": 1}]}),
+        "messages.frobnicate",
+        "/frobnicate",
+    );
 }
 
 #[test]
@@ -676,7 +954,7 @@ fn b2_response_format_becomes_text_format() {
 fn b2_max_completion_tokens_reasoning_and_store() {
     let (out, report) = b2_ok(
         json!({"max_completion_tokens": 300, "reasoning_effort": "low", "store": true}),
-        ModelCaps::default(),
+        caps(|c| c.reasoning = true),
     );
     assert_eq!(out["max_output_tokens"], json!(300));
     assert_eq!(out["reasoning"], json!({"effort": "low"}));
@@ -941,7 +1219,7 @@ fn b4_cache_control_is_lossy() {
 fn b4_web_search_maps_and_other_server_tools_do_not() {
     let (out, report) = b4_ok(
         json!({"tools": [{"type": "web_search_20250305", "name": "web_search"}]}),
-        ModelCaps::default(),
+        caps(|c| c.web_search = true),
     );
     assert_eq!(out["tools"], json!([{"type": "web_search"}]));
     assert!(has(&report, "tools.web_search", Fidelity::Mapped));
@@ -1019,7 +1297,7 @@ fn b5_lossy_fields() {
     let (out, report) = b5_ok(
         json!({"reasoning": {"effort": "low", "summary": "auto"}, "include": ["reasoning.encrypted_content"],
                "text": {"verbosity": "low"}, "truncation": "auto"}),
-        ModelCaps::default(),
+        caps(|c| c.reasoning = true),
     );
     assert_eq!(out["reasoning_effort"], json!("low"));
     assert_eq!(out.get("verbosity"), None);
@@ -1215,4 +1493,124 @@ fn b6_encrypted_reasoning_is_stripped() {
     );
     assert!(has(&report, "reasoning", Fidelity::Lossy));
     assert!(!report.lossless());
+}
+
+// ---------------------------------------------------------------- fix round 1 (E-T12-1)
+
+#[test]
+fn b2_b5_reasoning_needs_a_reasoning_model() {
+    b2_r5(
+        json!({"reasoning_effort": "low"}),
+        "reasoning_effort",
+        "/reasoning",
+    );
+    b5_r5(
+        json!({"reasoning": {"effort": "low"}}),
+        "reasoning.effort",
+        "/reasoning_effort",
+    );
+    let (out, report) = b2_ok(json!({"reasoning_effort": "none"}), ModelCaps::default());
+    assert_eq!(out.get("reasoning"), None);
+    assert!(has(&report, "reasoning_effort", Fidelity::Mapped));
+}
+
+#[test]
+fn b4_web_search_needs_support_and_maps_domains_and_location() {
+    let location = json!({"type": "approximate", "city": "Paris", "country": "FR"});
+    let (out, report) = b4_ok(
+        json!({"tools": [{"type": "web_search_20250305", "name": "web_search",
+                          "allowed_domains": ["example.com"], "user_location": location}]}),
+        caps(|c| c.web_search = true),
+    );
+    assert_eq!(
+        out["tools"],
+        json!([{"type": "web_search", "filters": {"allowed_domains": ["example.com"]},
+                "user_location": {"type": "approximate", "city": "Paris", "country": "FR"}}])
+    );
+    assert!(has(&report, "tools.web_search", Fidelity::Mapped));
+    b4_r5(
+        json!({"tools": [{"type": "web_search_20250305", "name": "web_search"}]}),
+        "web_search_20250305",
+        "/tools/0",
+    );
+    let table = EffortTable::default();
+    let src = messages_req(
+        json!({"tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 3}]}),
+    );
+    assert_eq!(
+        b4::request(&src, &cx(&table, caps(|c| c.web_search = true), Reject)).err(),
+        Some(unsupported("tools.web_search.max_uses"))
+    );
+}
+
+#[test]
+fn b3_b4_file_ids_only_within_provider_family() {
+    let src = json!({"messages": [{"role": "user", "content": [
+        {"type": "document", "source": {"type": "file", "file_id": "file_011"}}
+    ]}]});
+    b3_r5(src.clone(), "document.file_id", "/messages/0");
+    b4_r5(src.clone(), "document.file_id", "/input/0");
+    let table = EffortTable::default();
+    let mut same = cx(&table, caps(|c| c.file_input = true), Reject);
+    same.same_provider_family = true;
+    let (out, _) = b4::request(&messages_req(src), &same).unwrap();
+    assert_eq!(
+        to_json(&out)["input"],
+        json!([{"type": "message", "role": "user", "content": [{"type": "input_file", "file_id": "file_011"}]}])
+    );
+}
+
+#[test]
+fn b5_b6_file_ids_only_within_provider_family() {
+    let src = json!({"input": [{"role": "user", "content": [{"type": "input_file", "file_id": "file-9"}]}]});
+    b5_r5(src.clone(), "input_file.file_id", "/messages/0/content/0");
+    let table = EffortTable::default();
+    let file_caps = caps(|c| c.file_input = true);
+    assert_eq!(
+        b6::request(&responses_req(src.clone()), &cx(&table, file_caps, Reject)).err(),
+        Some(unsupported("input_file.file_id"))
+    );
+    let mut same = cx(&table, file_caps, Reject);
+    same.same_provider_family = true;
+    let (out, _) = b6::request(&responses_req(src), &same).unwrap();
+    assert_eq!(
+        to_json(&out)["messages"][0]["content"],
+        json!([{"type": "document", "source": {"type": "file", "file_id": "file-9"}}])
+    );
+}
+
+#[test]
+fn b6_tool_history_without_thinking_drops_thinking_and_rewrites_ids() {
+    let (out, report) = b6_ok(
+        json!({"reasoning": {"effort": "low"}, "input": [
+            {"role": "user", "content": "q"},
+            {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "gAAA"},
+            {"type": "function_call", "call_id": "functions.get_weather:0", "name": "f", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "functions.get_weather:0", "output": "r"}
+        ]}),
+        caps(|c| c.reasoning = true),
+    );
+    assert_eq!(out.get("thinking"), None);
+    assert!(has(&report, "reasoning.effort", Fidelity::Lossy));
+    // sha256("functions.get_weather:0") starts with 79ac1aaa (computed with `shasum -a 256`).
+    assert_eq!(
+        out["messages"][1]["content"][0]["id"],
+        json!("functions_get_weather_0_79ac1aaa")
+    );
+    assert_eq!(
+        out["messages"][2]["content"][0]["tool_use_id"],
+        json!("functions_get_weather_0_79ac1aaa")
+    );
+}
+
+#[test]
+fn b6_thinking_budget_stays_below_max_tokens() {
+    let (out, _) = b6_ok(
+        json!({"reasoning": {"effort": "high"}, "max_output_tokens": 3000}),
+        caps(|c| c.reasoning = true),
+    );
+    assert_eq!(
+        out["thinking"],
+        json!({"type": "enabled", "budget_tokens": 2999})
+    );
 }
