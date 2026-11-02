@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.relname::text AS \"name!\"\n             FROM pg_inherits inh JOIN pg_class c ON c.oid = inh.inhrelid\n            WHERE inh.inhparent = $1::text::regclass\n            ORDER BY 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "0ede1bbcc4e2be04dcd30832bc509a23beb401f1b38efa8d6f57078287f33834"
+}

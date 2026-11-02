@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT tableoid::regclass::text AS \"part!\", request_month::text AS \"month!\",\n                      final_state\n                 FROM billing_operations_archive WHERE operation_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "part!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "month!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "final_state",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "a602d7513bd6ccdb053e2701dd085985ccf4b6804ba85e2ed2be54f0a556b9c3"
+}

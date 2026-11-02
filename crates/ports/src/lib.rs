@@ -14,6 +14,7 @@ pub mod jobs;
 pub mod keys;
 pub mod limits;
 pub mod ops;
+pub mod partitions;
 pub mod secrets;
 pub mod tenancy;
 pub mod tokenizer;
