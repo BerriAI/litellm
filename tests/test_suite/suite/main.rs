@@ -35,5 +35,7 @@ mod infra_redis;
 
 mod server;
 
+mod protocol;
+
 #[path = "../support/mod.rs"]
 mod support;

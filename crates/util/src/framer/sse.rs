@@ -279,36 +279,55 @@ impl Encoder<SseEvent> for SseCodec {
     type Error = SseError;
 
     fn encode(&mut self, event: SseEvent, dst: &mut BytesMut) -> Result<(), SseError> {
-        if event.event.as_deref().is_some_and(has_line_break) {
-            return Err(SseError::ForbiddenCharacter("event"));
-        }
-        if event
-            .id
-            .as_deref()
-            .is_some_and(|id| has_line_break(id) || id.contains('\0'))
-        {
-            return Err(SseError::ForbiddenCharacter("id"));
-        }
-        if let Some(name) = event.event {
-            dst.put_slice(format!("event: {name}\n").as_bytes());
-        }
-        for line in event
-            .data
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .split('\n')
-        {
-            dst.put_slice(format!("data: {line}\n").as_bytes());
-        }
-        if let Some(id) = event.id {
-            dst.put_slice(format!("id: {id}\n").as_bytes());
-        }
-        if let Some(retry) = event.retry {
-            dst.put_slice(format!("retry: {retry}\n").as_bytes());
-        }
-        dst.put_u8(b'\n');
-        Ok(())
+        encode_event(event, dst)
     }
+}
+
+/// Appends one event to `dst`. The single SSE writer: a line break in `event` or `id` is
+/// rejected, and line breaks in `data` start a new `data:` line each.
+pub fn encode_event(event: SseEvent, dst: &mut BytesMut) -> Result<(), SseError> {
+    if event.event.as_deref().is_some_and(has_line_break) {
+        return Err(SseError::ForbiddenCharacter("event"));
+    }
+    if event
+        .id
+        .as_deref()
+        .is_some_and(|id| has_line_break(id) || id.contains('\0'))
+    {
+        return Err(SseError::ForbiddenCharacter("id"));
+    }
+    if let Some(name) = event.event {
+        dst.put_slice(format!("event: {name}\n").as_bytes());
+    }
+    put_data_lines(dst, &event.data);
+    if let Some(id) = event.id {
+        dst.put_slice(format!("id: {id}\n").as_bytes());
+    }
+    if let Some(retry) = event.retry {
+        dst.put_slice(format!("retry: {retry}\n").as_bytes());
+    }
+    dst.put_u8(b'\n');
+    Ok(())
+}
+
+/// One `data:` line per line of `data`; CRLF, CR and LF each end a line.
+fn put_data_lines(dst: &mut BytesMut, data: &str) {
+    let mut rest = data;
+    while let Some(end) = rest.find(['\r', '\n']) {
+        let (line, tail) = rest.split_at(end);
+        put_data_line(dst, line);
+        rest = tail
+            .strip_prefix("\r\n")
+            .or_else(|| tail.strip_prefix(['\r', '\n']))
+            .unwrap_or_default();
+    }
+    put_data_line(dst, rest);
+}
+
+fn put_data_line(dst: &mut BytesMut, line: &str) {
+    dst.put_slice(b"data: ");
+    dst.put_slice(line.as_bytes());
+    dst.put_u8(b'\n');
 }
 
 fn has_line_break(text: &str) -> bool {
