@@ -13,6 +13,8 @@ pub enum JwtRejection {
     AlgNotAllowed,
     #[error("token header has no kid")]
     MissingKid,
+    #[error("token lacks a required iat or exp claim")]
+    MissingClaim,
     #[error("token is expired")]
     Expired,
     #[error("token is not valid yet")]
@@ -44,16 +46,20 @@ pub fn header_acceptable(alg: &str, kid: Option<&str>) -> Result<(), JwtRejectio
     Ok(())
 }
 
-/// NumericDate claims in Unix seconds, each allowed `skew_s` of clock difference: valid while
-/// `now < exp + skew`, from `max(nbf, iat) - skew` on, and only if `exp - iat ≤ max_lifetime_s`.
+/// NumericDate claims in Unix seconds, each allowed `skew_s` of clock difference: `iat` and `exp`
+/// are required; valid while `now < exp + skew`, from `max(nbf, iat) - skew` on, and only if
+/// `0 < exp - iat ≤ max_lifetime_s`.
 pub fn claims_acceptable(
-    iat: i64,
-    exp: i64,
+    iat: Option<i64>,
+    exp: Option<i64>,
     nbf: Option<i64>,
     now: i64,
     max_lifetime_s: u32,
     skew_s: u32,
 ) -> Result<(), JwtRejection> {
+    let (Some(iat), Some(exp)) = (iat, exp) else {
+        return Err(JwtRejection::MissingClaim);
+    };
     let (iat, exp, now) = (i128::from(iat), i128::from(exp), i128::from(now));
     let skew = i128::from(skew_s);
     if now >= exp + skew {
@@ -63,7 +69,8 @@ pub fn claims_acceptable(
     if latest_start > now + skew {
         return Err(JwtRejection::NotYetValid);
     }
-    if exp - iat > i128::from(max_lifetime_s) {
+    let lifetime = exp - iat;
+    if lifetime <= 0 || lifetime > i128::from(max_lifetime_s) {
         return Err(JwtRejection::LifetimeTooLong);
     }
     Ok(())

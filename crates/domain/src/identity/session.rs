@@ -10,6 +10,7 @@ use super::{PolicyError, within};
 const MIN_IDLE_S: u32 = 300;
 const MAX_ABSOLUTE_S: u32 = 30 * 86_400;
 const MAX_DECODE_ROUNDS: u8 = 4;
+const MAX_RETURN_TO_LEN: usize = 2_048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -46,7 +47,8 @@ pub fn session_alive(
     !ttl_for(created_at, last_seen_at, now, p).is_zero()
 }
 
-/// Time left until the nearer of the idle and the absolute deadline; zero once either passed.
+/// Time left until the nearer of the idle and the absolute deadline; zero once either passed. A
+/// timestamp in the future (clock skew between instances) never extends either limit.
 pub fn ttl_for(
     created_at: Timestamp,
     last_seen_at: Timestamp,
@@ -57,15 +59,17 @@ pub fn ttl_for(
 }
 
 fn remaining(since: Timestamp, limit_s: u32, now: Timestamp) -> Duration {
-    match SignedDuration::from_secs(i64::from(limit_s)).checked_sub(now.duration_since(since)) {
-        Some(left) if left.is_positive() => left.unsigned_abs(),
+    let limit = SignedDuration::from_secs(i64::from(limit_s));
+    match limit.checked_sub(now.duration_since(since)) {
+        Some(left) if left.is_positive() => left.min(limit).unsigned_abs(),
         _ => Duration::ZERO,
     }
 }
 
-/// `raw` when it is a same-origin relative path, else `/`. The value must be printable ASCII and
-/// its path part, percent-decoded until stable (at most four rounds), must start with a single `/`
-/// not followed by `/` or `\`, and carry no backslash, control character or `.`/`..` segment.
+/// `raw` when it is a same-origin relative path, else `/`. The value must be at most 2048 bytes of
+/// printable ASCII and its path part, percent-decoded until stable (at most four rounds), must
+/// start with a single `/` not followed by `/` or `\`, and carry no backslash, control character or
+/// `.`/`..` segment.
 pub fn return_to(raw: Option<&str>) -> String {
     raw.filter(|raw| same_origin_path(raw))
         .unwrap_or("/")
@@ -73,7 +77,8 @@ pub fn return_to(raw: Option<&str>) -> String {
 }
 
 fn same_origin_path(raw: &str) -> bool {
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_graphic()) {
+    if raw.is_empty() || raw.len() > MAX_RETURN_TO_LEN || !raw.bytes().all(|b| b.is_ascii_graphic())
+    {
         return false;
     }
     let path = raw.split(['?', '#']).next().unwrap_or_default();

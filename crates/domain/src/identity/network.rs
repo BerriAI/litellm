@@ -51,13 +51,35 @@ pub fn route_allowed(route: &str, acl: Option<&[String]>) -> bool {
 
 /// Whether the caller may use `route`: a route listed in `admin_only_routes` needs a key with an
 /// `admin:*` scope. While the list is non-empty a non-canonical route counts as listed.
-pub fn admin_only(route: &str, admin_only_routes: &[String], key_has_admin_scope: bool) -> bool {
+pub fn admin_route_permitted(
+    route: &str,
+    admin_only_routes: &[String],
+    key_has_admin_scope: bool,
+) -> bool {
     key_has_admin_scope
         || admin_only_routes.is_empty()
         || (canonical(route)
             && !admin_only_routes
                 .iter()
                 .any(|pattern| matches(route, pattern)))
+}
+
+/// Write-time check for every allowlist entry: a network inside the IPv4-mapped block
+/// `::ffff:0:0/96` could never match, because client addresses are judged in their IPv4 form.
+pub fn allowlist_entry_valid(net: &IpNet) -> bool {
+    match net {
+        IpNet::V4(_) => true,
+        IpNet::V6(v6) => v6.prefix_len() < 96 || v6.network().to_ipv4_mapped().is_none(),
+    }
+}
+
+/// Write-time check for route ACL and admin-only entries: a canonical path, optionally followed by
+/// `/*`, or just `/*`. Anything else (`/v1/chat*`, `/a/../b`, a trailing slash) matches no route.
+pub fn route_pattern_valid(pattern: &str) -> bool {
+    match pattern.strip_suffix("/*") {
+        Some(prefix) => prefix.is_empty() || (prefix != "/" && canonical(prefix)),
+        None => canonical(pattern),
+    }
 }
 
 fn matches(route: &str, pattern: &str) -> bool {

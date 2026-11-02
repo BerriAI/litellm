@@ -102,7 +102,8 @@ mod network_session_tokens {
         ALLOWED_ALGS, CLOCK_SKEW_S, JwtRejection, claims_acceptable, header_acceptable,
     };
     use litellm_domain::identity::network::{
-        CidrLayers, DeniedLayer, admin_only, allowed, route_allowed,
+        CidrLayers, DeniedLayer, admin_route_permitted, allowed, allowlist_entry_valid,
+        route_allowed, route_pattern_valid,
     };
     use litellm_domain::identity::password::{
         PasswordPolicy, PasswordRejection, check_password, validate_policy,
@@ -236,13 +237,49 @@ mod network_session_tokens {
             ("/v1/chat/../fine_tuning/jobs", false),
         ] {
             assert_eq!(
-                admin_only(route, &admin, false),
+                admin_route_permitted(route, &admin, false),
                 permitted_without_admin,
                 "{route}"
             );
-            assert!(admin_only(route, &admin, true), "{route}");
+            assert!(admin_route_permitted(route, &admin, true), "{route}");
         }
-        assert!(admin_only("/v1/x/../y", &[], false));
+        assert!(admin_route_permitted("/v1/x/../y", &[], false));
+    }
+
+    #[test]
+    fn allowlist_entries_and_route_patterns_are_validated_on_write() {
+        for (net, valid) in [
+            ("10.0.0.0/8", true),
+            ("203.0.113.9/32", true),
+            ("2001:db8::/32", true),
+            ("::/0", true),
+            ("::/95", true),
+            ("::fffe:0:0/96", true),
+            ("::ffff:0:0/96", false),
+            ("::ffff:10.0.0.0/104", false),
+            ("::ffff:203.0.113.9/128", false),
+        ] {
+            assert_eq!(allowlist_entry_valid(&nets(&[net])[0]), valid, "{net}");
+        }
+        for (pattern, valid) in [
+            ("/v1/embeddings", true),
+            ("/v1/chat/*", true),
+            ("/*", true),
+            ("/", true),
+            ("/v1/chat*", false),
+            ("", false),
+            ("/a/../b", false),
+            ("/v1/chat/", false),
+            ("v1/chat", false),
+            ("/v1/%63hat", false),
+            ("/v1/*/x", false),
+            ("/v1/chat/**", false),
+            ("/*/*", false),
+            ("//*", false),
+            ("*", false),
+        ] {
+            assert_eq!(route_pattern_valid(pattern), valid, "{pattern:?}");
+        }
     }
 
     #[test]
@@ -373,6 +410,48 @@ mod network_session_tokens {
         for (p, field) in [
             (
                 ThrottleParams {
+                    max_failures: 100,
+                    ..default
+                },
+                None,
+            ),
+            (
+                ThrottleParams {
+                    max_failures: 101,
+                    ..default
+                },
+                Some("max_failures"),
+            ),
+            (
+                ThrottleParams {
+                    window_s: 86_400,
+                    ..default
+                },
+                None,
+            ),
+            (
+                ThrottleParams {
+                    window_s: 86_401,
+                    ..default
+                },
+                Some("window_s"),
+            ),
+            (
+                ThrottleParams {
+                    ban_s: 86_400,
+                    ..default
+                },
+                None,
+            ),
+            (
+                ThrottleParams {
+                    ban_s: 86_401,
+                    ..default
+                },
+                Some("ban_s"),
+            ),
+            (
+                ThrottleParams {
                     window_s: 9,
                     ..default
                 },
@@ -458,6 +537,11 @@ mod network_session_tokens {
             ttl_for(t0, at(H), at(2 * H), &p),
             Duration::from_secs(7 * 3_600)
         );
+        assert_eq!(ttl_for(t0, at(H), t0, &p), Duration::from_secs(8 * 3_600));
+        assert_eq!(
+            ttl_for(at(30 * H), at(30 * H), t0, &p),
+            Duration::from_secs(8 * 3_600)
+        );
 
         assert_eq!(validate_session_policy(&p), Ok(()));
         for (idle_s, absolute_s, field) in [
@@ -525,6 +609,9 @@ mod network_session_tokens {
             assert_eq!(return_to(Some(rejected)), "/", "{rejected:?}");
         }
         assert_eq!(return_to(None), "/");
+        let longest = format!("/{}", "a".repeat(2_047));
+        assert_eq!(return_to(Some(&longest)), longest);
+        assert_eq!(return_to(Some(&format!("{longest}a"))), "/");
     }
 
     #[test]
@@ -561,10 +648,25 @@ mod network_session_tokens {
         let now: i64 = 1_800_000_000;
         let day: u32 = 86_400;
         let check = |iat: i64, exp: i64, nbf: Option<i64>, max: u32| {
-            claims_acceptable(iat, exp, nbf, now, max, CLOCK_SKEW_S)
+            claims_acceptable(Some(iat), Some(exp), nbf, now, max, CLOCK_SKEW_S)
         };
+        for (iat, exp) in [(None, Some(now + 60)), (Some(now), None), (None, None)] {
+            assert_eq!(
+                claims_acceptable(iat, exp, None, now, day, CLOCK_SKEW_S),
+                Err(JwtRejection::MissingClaim),
+                "{iat:?} {exp:?}"
+            );
+        }
         for (iat, exp, nbf, max, expected) in [
             (now - 10, now + 3_600, None, day, Ok(())),
+            (
+                now + 30,
+                now + 10,
+                None,
+                day,
+                Err(JwtRejection::LifetimeTooLong),
+            ),
+            (now, now, None, day, Err(JwtRejection::LifetimeTooLong)),
             (now - 1_000, now - 59, None, day, Ok(())),
             (now - 1_000, now - 60, None, day, Err(JwtRejection::Expired)),
             (now - 10, now + 3_600, Some(now + 60), day, Ok(())),
@@ -827,6 +929,17 @@ mod network_session_tokens {
             Err(WebhookError::ForbiddenField("role".to_owned()))
         );
 
+        for (field, shown) in [
+            ("ro\nle".to_owned(), "ro\\nle".to_owned()),
+            ("r\u{f4}le".to_owned(), "r\\u{f4}le".to_owned()),
+            ("x".repeat(200), "x".repeat(64)),
+        ] {
+            assert_eq!(
+                parse(json!({"decision": "deny", "ttl_seconds": 1, field.as_str(): 1})),
+                Err(WebhookError::ForbiddenField(shown)),
+                "{field:?}"
+            );
+        }
         for shape in [
             json!({"decision": "allow", "ttl_seconds": 30}),
             json!({"decision": "allow", "principal": null, "ttl_seconds": 30}),

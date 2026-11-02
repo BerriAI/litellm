@@ -15,6 +15,7 @@ pub const SIGNATURE_TOLERANCE_S: i64 = 300;
 const AUTH_FIELDS: [&str; 3] = ["decision", "principal", "ttl_seconds"];
 const PRINCIPAL_FIELDS: [&str; 4] = ["key_id", "user_id", "team_id", "service_account_id"];
 const SSO_FIELDS: [&str; 2] = ["display_name", "groups"];
+const MAX_SHOWN_FIELD_CHARS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum WebhookSigError {
@@ -26,6 +27,8 @@ pub enum WebhookSigError {
     Stale,
     #[error("webhook signature does not match")]
     Mismatch,
+    #[error("webhook signer rejected the secret")]
+    KeyRejected,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, thiserror::Error)]
@@ -109,7 +112,7 @@ struct SsoWire {
 
 /// `t=<t>, v1=<hex HMAC-SHA256(secret, "<t>.<body>")>`.
 pub fn signature_header(secret: &[u8], t: i64, body: &[u8]) -> Result<String, WebhookSigError> {
-    let tag = signed(secret, t, body)?.finalize().into_bytes();
+    let tag = signed(keyed(secret)?, t, body).finalize().into_bytes();
     Ok(format!("t={t}, v1={}", hex::encode(tag)))
 }
 
@@ -123,28 +126,28 @@ pub fn verify_signature(
     now: i64,
     tolerance_s: i64,
 ) -> Result<(), WebhookSigError> {
-    if secret.is_empty() {
-        return Err(WebhookSigError::EmptySecret);
-    }
+    let mac = keyed(secret)?;
     let (t, tag) = parse_header(header)?;
     if (i128::from(now) - i128::from(t)).abs() > i128::from(tolerance_s) {
         return Err(WebhookSigError::Stale);
     }
-    signed(secret, t, body)?
+    signed(mac, t, body)
         .verify_slice(&tag)
         .map_err(|_| WebhookSigError::Mismatch)
 }
 
-fn signed(secret: &[u8], t: i64, body: &[u8]) -> Result<Hmac<Sha256>, WebhookSigError> {
+fn keyed(secret: &[u8]) -> Result<Hmac<Sha256>, WebhookSigError> {
     if secret.is_empty() {
         return Err(WebhookSigError::EmptySecret);
     }
-    let mut mac =
-        <Hmac<Sha256> as Mac>::new_from_slice(secret).map_err(|_| WebhookSigError::EmptySecret)?;
+    <Hmac<Sha256> as Mac>::new_from_slice(secret).map_err(|_| WebhookSigError::KeyRejected)
+}
+
+fn signed(mut mac: Hmac<Sha256>, t: i64, body: &[u8]) -> Hmac<Sha256> {
     mac.update(t.to_string().as_bytes());
     mac.update(b".");
     mac.update(body);
-    Ok(mac)
+    mac
 }
 
 /// Exactly one canonical decimal `t` and one 32-byte hex `v1`, separated by commas.
@@ -218,7 +221,17 @@ fn only_fields(object: &Map<String, Value>, allowed: &[&str]) -> Result<(), Webh
     object
         .keys()
         .find(|key| !allowed.contains(&key.as_str()))
-        .map_or(Ok(()), |key| Err(WebhookError::ForbiddenField(key.clone())))
+        .map_or(Ok(()), |key| {
+            Err(WebhookError::ForbiddenField(shown_field(key)))
+        })
+}
+
+/// The field name comes from the webhook and may reach logs: at most 64 characters, escaped.
+fn shown_field(key: &str) -> String {
+    key.chars()
+        .take(MAX_SHOWN_FIELD_CHARS)
+        .flat_map(char::escape_default)
+        .collect()
 }
 
 fn principal_of(p: PrincipalWire) -> Result<WebhookPrincipal, WebhookError> {
