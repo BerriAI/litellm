@@ -5,9 +5,11 @@
 //! and priority-share checks), an approximation of the shared limit. Concurrency permits never
 //! degrade: they stay fail-closed and only gate admission, so this limiter never grants one and
 //! rejects every scope that asks for one (`LimitKind::Concurrency`; the caller answers 503
-//! `concurrency_unavailable`).
+//! `concurrency_unavailable`). The limiter itself never logs: the admission service raises the
+//! `ratelimit_degraded` alert when it falls back to it, paced by [`DegradedAlarm`].
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use jiff::civil::Date;
@@ -317,5 +319,33 @@ impl LocalLimiter {
         for grant in grants {
             counters.compensate(grant);
         }
+    }
+}
+
+/// The shortest time between two `ratelimit_degraded` alerts of one admission service (D34); the
+/// outbox further keeps one `ops` event per instance and UTC hour.
+const DEGRADED_ALERT_EVERY_MS: u64 = 60_000;
+
+/// Paces the `ratelimit_degraded` alert: the first degraded admission raises it, then at most one
+/// per [`DEGRADED_ALERT_EVERY_MS`].
+#[derive(Debug, Default)]
+pub(crate) struct DegradedAlarm {
+    next_ms: AtomicU64,
+}
+
+impl DegradedAlarm {
+    /// Whether an alert is due at `now_ms` (business-clock milliseconds); claims it when it is.
+    pub(crate) fn due(&self, now_ms: u64) -> bool {
+        let next = self.next_ms.load(Ordering::Acquire);
+        now_ms >= next
+            && self
+                .next_ms
+                .compare_exchange(
+                    next,
+                    now_ms.saturating_add(DEGRADED_ALERT_EVERY_MS),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
     }
 }

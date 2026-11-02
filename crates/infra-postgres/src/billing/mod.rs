@@ -33,9 +33,9 @@ use litellm_domain::limits::account::{AccountKey, account_id};
 use litellm_domain::money::Money;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::{
-    Accrual, AdmissionBatch, AdmitError, Admitted, BacklogSnapshot, BillingError, BillingRepo,
-    Dispatched, ExpireOutcome, ExpiredOp, Lease, OperationScope, SettleOutcome, Settled,
-    SettlementBatch,
+    Accrual, AdmissionAlert, AdmissionBatch, AdmitError, Admitted, BacklogSnapshot, BillingError,
+    BillingRepo, Dispatched, ExpireOutcome, ExpiredOp, Lease, OperationScope, SettleOutcome,
+    Settled, SettlementBatch,
 };
 use litellm_ports::jobs::LeaderLease;
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
@@ -416,6 +416,61 @@ impl BillingRepo for PgBillingRepo {
             .await;
         n.record(&span);
         result
+    }
+
+    async fn alert(&self, alert: AdmissionAlert) -> Result<(), BillingError> {
+        let (kind, org, subject, metadata) = match alert {
+            AdmissionAlert::UncertainBacklog {
+                org: Some(org),
+                deployment,
+            } => (
+                "uncertain_backlog",
+                Some(org),
+                format!("org:{org}:{deployment}"),
+                serde_json::json!({
+                    "scope": "org",
+                    "org_id": org.to_string(),
+                    "deployment_id": deployment.to_string(),
+                }),
+            ),
+            AdmissionAlert::UncertainBacklog {
+                org: None,
+                deployment,
+            } => (
+                "uncertain_backlog",
+                None,
+                format!("platform:{deployment}"),
+                serde_json::json!({
+                    "scope": "platform",
+                    "deployment_id": deployment.to_string(),
+                }),
+            ),
+            AdmissionAlert::RateLimitDegraded { instance } => (
+                "ops",
+                None,
+                format!("ratelimit_degraded:{instance}"),
+                serde_json::json!({
+                    "event": "ratelimit_degraded",
+                    "instance_id": instance.to_string(),
+                }),
+            ),
+        };
+        sqlx::query!(
+            r#"INSERT INTO event_outbox (event_id, kind, org_id, metadata, dedup_key)
+               VALUES ($1, $2, $3, $4,
+                       $2 || ':' || $5 || ':'
+                         || to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24'))
+               ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING"#,
+            to_uuid(ulid::Ulid::new()),
+            kind,
+            org.map(|org| to_uuid(org.ulid())),
+            metadata,
+            subject
+        )
+        .execute(&self.pool)
+        .await
+        .map(drop)
+        .map_err(persistence)
     }
 
     async fn archive_batch(

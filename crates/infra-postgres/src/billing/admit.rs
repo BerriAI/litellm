@@ -286,7 +286,10 @@ async fn rollback<T>(tx: Transaction<'static, Postgres>, e: AdmitError) -> Resul
 /// (pruned to the request's ULID month), the root anchor (`PeriodAnchor::Root`), parent lookup
 /// and the insert in operation-key order (concurrent identical batches lock rows in one order).
 /// A new operation's lease runs `ttl_us` from PostgreSQL's clock (D7): a reserved operation
-/// whose gateway stops renewing it is cancelled by recovery (D8).
+/// whose gateway stops renewing it is cancelled by recovery (D8). The attributed team is taken
+/// `FOR KEY SHARE` and must still be live (the insert's foreign key takes the same lock): under
+/// READ COMMITTED an admission that waited on a cascade's `FOR UPDATE` re-reads the row and
+/// inserts nothing for a team the cascade deleted (ruling C2, Task 15/19 carry).
 async fn s1(
     tx: &mut Transaction<'static, Postgres>,
     b: &AdmissionBatch,
@@ -322,6 +325,10 @@ async fn s1(
            anchor AS (
              SELECT CASE WHEN $24::bool THEN (SELECT period_anchor FROM root)
                          ELSE transaction_timestamp() END AS at),
+           team_live AS (
+             SELECT t.id FROM teams t
+              WHERE t.id = $27 AND t.org_id = $26 AND t.deleted_at IS NULL
+                FOR KEY SHARE),
            fenced AS (
              SELECT 1 AS hit
                FROM billing_operations_archive x
@@ -358,6 +365,7 @@ async fn s1(
                     clock_timestamp() + $35::bigint * interval '1 microsecond'
                FROM want w JOIN parents p ON p.ord = w.ord CROSS JOIN anchor
               WHERE anchor.at IS NOT NULL
+                AND EXISTS (SELECT 1 FROM team_live)
                 AND NOT EXISTS (SELECT 1 FROM fenced)
                 AND NOT EXISTS (SELECT 1 FROM parents WHERE orphan)
               ORDER BY w.attempt_index, w.part_index, w.slot
@@ -368,6 +376,7 @@ async fn s1(
                     AS event_at_us,
                   (SELECT count(*) FROM fenced) AS "fenced!",
                   (SELECT count(*) FROM parents WHERE orphan) AS "orphans!",
+                  (SELECT count(*) FROM team_live) AS "team_live!",
                   (extract(epoch FROM (SELECT at FROM anchor)) * 1000000)::bigint AS anchor_us
              FROM want w
              LEFT JOIN ins i ON (i.attempt_index, i.part_index, i.slot)
@@ -427,6 +436,11 @@ async fn s1(
     };
     if first.orphans > 0 {
         return Err(AdmitError::InvalidBatch("parent operation not admitted"));
+    }
+    // A batch already admitted reads back whatever happened to the team since; a new one needs
+    // the team live.
+    if first.team_live == 0 && rows.iter().any(|row| row.id.is_none()) {
+        return Err(AdmitError::TeamDeleted);
     }
     let inserted = rows.iter().filter(|row| row.inserted).count();
     let mut admitted = Vec::with_capacity(rows.len());

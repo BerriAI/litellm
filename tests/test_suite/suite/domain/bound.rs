@@ -1028,6 +1028,13 @@ fn output_cap_falls_back_from_max_tokens_to_group_default_to_context_capacity() 
     assert_eq!(output_cap(Some(64), Some(300), Some(16_384)), Ok(64));
     assert_eq!(output_cap(None, Some(300), Some(16_384)), Ok(300));
     assert_eq!(output_cap(None, None, Some(16_384)), Ok(16_384));
+    // N2: a known context capacity caps the request's max_tokens and the group default alike.
+    assert_eq!(
+        output_cap(Some(100_000), Some(300), Some(16_384)),
+        Ok(16_384)
+    );
+    assert_eq!(output_cap(None, Some(20_000), Some(16_384)), Ok(16_384));
+    assert_eq!(output_cap(Some(100_000), None, None), Ok(100_000));
     assert_eq!(
         output_cap(None, None, None),
         Err(Unboundable {

@@ -1037,3 +1037,61 @@ async fn org_default_reaches_inheriting_users() {
     })
     .await;
 }
+
+/// E-T20-5: once the organization is full, further unknown identities are refused from the
+/// at-capacity cache without the resolve transaction; known identities still resolve, and a
+/// changed organization row (a raised cap bumps its version) is judged afresh.
+#[tokio::test]
+async fn full_org_skips_the_resolve_transaction() {
+    bounded(async {
+        let e = env("end_users_full_cache", 2).await;
+        e.set_org(1, true, None).await;
+        let (org, team) = e.config().await;
+        let cache = e.cache();
+        let first = known(
+            cache
+                .resolve(&org, &team, None, &body_user("u1"))
+                .await
+                .unwrap(),
+        );
+        let cap = SpanCapture::install();
+        for (user, resolves) in [("u2", 1), ("u3", 1)] {
+            let refused = cache
+                .resolve(&org, &team, None, &body_user(user))
+                .await
+                .unwrap_err();
+            assert_eq!(refused, EndUserError::CapacityExceeded, "{user}");
+            assert_eq!(
+                cap.closed("end_users.resolve_txn").len(),
+                resolves,
+                "{user}"
+            );
+        }
+        let again = known(
+            cache
+                .resolve(&org, &team, None, &body_user("u1"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(again, first);
+        sqlx::query!(
+            "UPDATE organizations SET end_user_cap = 2, version = version + 1 WHERE id = $1",
+            to_uuid(e.tenant.org)
+        )
+        .execute(&e.pool)
+        .await
+        .unwrap();
+        let (org, team) = e.config().await;
+        known(
+            cache
+                .resolve(&org, &team, None, &body_user("u3"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(cap.closed("end_users.resolve_txn").len(), 2);
+        assert_eq!(e.used().await, 2);
+        drop(cap);
+        e.close().await;
+    })
+    .await;
+}

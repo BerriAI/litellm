@@ -30,7 +30,9 @@ use jiff::Timestamp;
 use litellm_domain::admission::models::{ModelCandidate, resolve_model_group};
 use litellm_domain::admission::scopes::{AllowedModels, EntityFacts, PrincipalFacts};
 use litellm_domain::authz::{Caller, KeyScope, Role, RoleGrant, RoleScope, Subject};
-use litellm_domain::ids::{ApiKeyId, EventId, ModelGroupId, OrgId, ProjectId, TeamId, UserId};
+use litellm_domain::ids::{
+    ApiKeyId, EventId, MembershipId, ModelGroupId, OrgId, ProjectId, TeamId, UserId,
+};
 use litellm_domain::keys::{KeyHash, KeyPrefix, ParsedKey, hash_matches, hash_token, parse_key};
 use litellm_domain::limits::{LimitPolicy, LimitScope, ScopeKind};
 use litellm_domain::ratelimit::{LimitCheck, RetryAfter};
@@ -67,6 +69,9 @@ pub struct Principal {
     pub project: Option<ProjectId>,
     /// The owner user; `None` for a ServiceAccount key.
     pub user: Option<UserId>,
+    /// The owner's most specific membership covering the key (its limits are the membership
+    /// scope); `None` for a ServiceAccount key.
+    pub membership: Option<MembershipId>,
     pub scopes: BTreeSet<KeyScope>,
     pub facts: PrincipalFacts,
     pub subject: Subject,
@@ -644,6 +649,7 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
         team: key.team,
         project: key.project,
         user,
+        membership: membership.map(|m| m.id),
         scopes: key.scopes.clone(),
         facts,
         subject: admin_subject(record),

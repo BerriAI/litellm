@@ -100,7 +100,7 @@ pub(super) struct Running {
     auth: Arc<TestAuth>,
     lookups: Arc<AtomicUsize>,
     events: broadcast::Receiver<ReloaderEvent>,
-    handle: SnapshotHandle,
+    pub(super) handle: SnapshotHandle,
     config_deadline: Duration,
     listen: String,
     shutdown: CancellationToken,
@@ -228,7 +228,7 @@ impl Running {
     /// admissible at the fixture clock's now. Events only wake the check: the feed still holds
     /// reloads published earlier (the startup `FullLoaded` first), so a matching event alone does
     /// not prove that a later write was applied.
-    async fn caught_up(&mut self, fx: &Fx) {
+    pub(super) async fn caught_up(&mut self, fx: &Fx) {
         let mut conn = fx.h.pool.acquire().await.unwrap();
         let target = read_all(&mut conn).await.unwrap();
         drop(conn);

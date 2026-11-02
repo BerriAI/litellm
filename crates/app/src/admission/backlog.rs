@@ -4,7 +4,9 @@
 //! the blocked `(org, deployment)` pairs, the blocked deployments and the contract-paused
 //! deployments every `refresh` and decides in memory, so a block takes effect within one refresh.
 //! It is a safety valve, not a financial constraint. Until the first refresh, and while a refresh
-//! fails, the last loaded sets apply.
+//! fails, the last loaded sets apply. Every refresh that finds a blocked pair or deployment
+//! records an `uncertain_backlog` alert for it (D9; the outbox keeps one per subject and UTC
+//! hour), off the request path.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -12,7 +14,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use litellm_domain::ids::{DeploymentId, OrgId};
-use litellm_ports::billing::{BacklogSnapshot, BillingError, BillingRepo};
+use litellm_ports::billing::{AdmissionAlert, BacklogSnapshot, BillingError, BillingRepo};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
@@ -106,10 +108,39 @@ async fn refresh_loop<R: BillingRepo>(
             _ = ticker.tick() => {}
         }
         match load(&repo, &cfg).await {
-            Ok(fresh) => blocked.store(Arc::new(fresh)),
+            Ok(fresh) => {
+                let alerts = alerts(&fresh.backlog);
+                blocked.store(Arc::new(fresh));
+                for alert in alerts {
+                    if let Err(error) = repo.alert(alert).await {
+                        tracing::warn!(event = "uncertain_backlog_alert_failed", %error);
+                    }
+                }
+            }
             Err(error) => tracing::warn!(event = "billing_backlog_refresh_failed", %error),
         }
     }
+}
+
+/// One `uncertain_backlog` alert per blocked deployment and per blocked `(org, deployment)`.
+fn alerts(backlog: &BacklogSnapshot) -> Vec<AdmissionAlert> {
+    let platform =
+        backlog
+            .blocked_deployments
+            .iter()
+            .map(|deployment| AdmissionAlert::UncertainBacklog {
+                org: None,
+                deployment: *deployment,
+            });
+    let pairs =
+        backlog
+            .blocked_pairs
+            .iter()
+            .map(|(org, deployment)| AdmissionAlert::UncertainBacklog {
+                org: Some(*org),
+                deployment: *deployment,
+            });
+    platform.chain(pairs).collect()
 }
 
 async fn load<R: BillingRepo>(repo: &R, cfg: &BacklogConfig) -> Result<Blocked, BillingError> {
