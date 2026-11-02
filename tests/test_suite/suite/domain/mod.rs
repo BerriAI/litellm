@@ -10,6 +10,7 @@ mod cost_rate;
 mod credential;
 mod ids;
 mod keys;
+mod license;
 mod limits;
 mod money;
 mod net;
