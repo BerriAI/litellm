@@ -788,6 +788,22 @@ fn owner_reach_from_grants() {
     assert_eq!(owner_reach(&[team_b], a), OwnerReach::NotInOrg);
     assert_eq!(owner_reach(&[], a), OwnerReach::NotInOrg);
     assert_eq!(owner_reach(&[org_a, team_a], a), OwnerReach::OrgOnly);
+    let service_account = (
+        RoleGrant {
+            role: Role::TeamAdmin,
+            scope: RoleScope::Team(team(TEAM_A)),
+        },
+        Some(a),
+    );
+    assert_eq!(owner_reach(&[service_account], a), OwnerReach::OrgOnly);
+    let malformed_platform = (
+        RoleGrant {
+            role: Role::PlatformAdmin,
+            scope: RoleScope::Team(team(TEAM_A)),
+        },
+        Some(a),
+    );
+    assert_eq!(owner_reach(&[malformed_platform], a), OwnerReach::Platform);
 }
 
 #[test]
@@ -845,18 +861,25 @@ fn org_admin_reads_of_other_users_respect_the_ceiling() {
             }
         }
     }
-    let service_account_key_mapping = Target {
-        owner_user: None,
-        ..reach(None)
-    };
-    assert_eq!(
-        authorize(
-            &oa,
-            &Action::Read(R::JwtKeyMappings),
-            &service_account_key_mapping
-        ),
-        ALLOW
-    );
+    for (r, want) in [
+        (None, NOT_PERMITTED),
+        (Some(OwnerReach::OrgOnly), ALLOW),
+        (Some(OwnerReach::Platform), NOT_PERMITTED),
+    ] {
+        let service_account_key_mapping = Target {
+            owner_user: None,
+            ..reach(r)
+        };
+        assert_eq!(
+            authorize(
+                &oa,
+                &Action::Read(R::JwtKeyMappings),
+                &service_account_key_mapping
+            ),
+            want,
+            "{r:?}"
+        );
+    }
     let own = Target {
         owner_user: Some(user(ME)),
         ..reach(None)
