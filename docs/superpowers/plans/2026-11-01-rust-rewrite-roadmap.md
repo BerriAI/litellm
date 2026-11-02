@@ -186,6 +186,7 @@
 - **入口**：P7 退出（harness 依赖 sandbox-runner）、P8 退出（策略挂载 guardrail）。
 - **退出**：A.2 平台能力域（含按 §16.1 记"不适用"的 Telemetry、Lens、Moyai）、A.3.9 验收；智能路由准入上界与附属计费用例通过。
 - **依赖**：P7、P8。
+- **P2 转来的承接项（执行期回写，P2 计划 E-T18-1、Task 24 第二部分）**：D-S1 的 402 `session_budget_exceeded` 错误码与会话作用域来源（P2 的 `AdmissionFailure::code()` 对全部预算拒绝返回 `budget_exceeded`，会话预算的区分在此实现）；`max_iterations_limiter` 的首个准入调用方（`incr_iterations` 在 P2 无准入调用方）。
 
 ### P10 管理 API、控制台与请求日志
 
