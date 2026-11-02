@@ -105,6 +105,8 @@ CREATE TABLE api_keys (
   kind text NOT NULL DEFAULT 'standard' CHECK (kind IN ('standard','sandbox_session','oauth_session')),
   origin text NOT NULL DEFAULT 'manual' CHECK (origin IN ('manual','cli_login','jwt_mapping')),
   expires_at timestamptz, predecessor_key_id uuid REFERENCES api_keys (id), claim_expires_at timestamptz, grace_until timestamptz,
+  -- 轮换谱系根（P2 终审 E-FR-1 ②）：首个 key 为自身 id，successor 继承前任的根；key 级预算账户与限流作用域按根归属
+  lineage_root_id uuid NOT NULL,
   rotation_interval_s bigint CHECK (rotation_interval_s > 0), next_rotation_at timestamptz, deleted_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
@@ -114,6 +116,8 @@ CREATE TABLE api_keys (
   -- 两个 owner 列均可空（二选一），MATCH SIMPLE 复合外键遇 NULL 不检查，无法在 DDL 中约束
   UNIQUE (id, team_id, org_id),
   FOREIGN KEY (predecessor_key_id, team_id, org_id) REFERENCES api_keys (id, team_id, org_id),
+  FOREIGN KEY (lineage_root_id, team_id, org_id) REFERENCES api_keys (id, team_id, org_id),
+  CHECK ((predecessor_key_id IS NULL) = (lineage_root_id = id)),
   -- key 所属 project 必须在该 key 的 team 内（Task 13 M2）
   FOREIGN KEY (project_id, team_id) REFERENCES projects (id, team_id),
   CHECK (num_nonnulls(owner_user_id, owner_service_account_id) = 1),
@@ -125,6 +129,7 @@ CREATE TABLE api_keys (
 );
 CREATE UNIQUE INDEX api_keys_one_pending_per_predecessor ON api_keys (predecessor_key_id) WHERE state = 'pending_claim';
 CREATE INDEX api_keys_team ON api_keys (team_id) WHERE deleted_at IS NULL;
+CREATE INDEX api_keys_lineage ON api_keys (lineage_root_id);
 -- key 生命周期任务的到期扫描（Task 22，D27）：每个到期时刻列一个部分索引，谓词与 domain `lifecycle_due` 的状态一致
 CREATE INDEX api_keys_expiry_due ON api_keys (expires_at) WHERE state IN ('active','blocked') AND deleted_at IS NULL;
 CREATE INDEX api_keys_grace_due ON api_keys (grace_until) WHERE state = 'rotating' AND deleted_at IS NULL;
@@ -247,6 +252,8 @@ CREATE TABLE billing_operations (
   upper_bound numeric NOT NULL CHECK (upper_bound >= 0), bound_units jsonb NOT NULL,
   period_anchor timestamptz NOT NULL, event_id uuid NOT NULL UNIQUE, event_at timestamptz NOT NULL,
   lease_owner uuid, lease_generation bigint NOT NULL DEFAULT 0 CHECK (lease_generation >= 0), lease_until timestamptz,
+  -- 恢复领取时写入的下次尝试时刻（E-FR-1 ⑥）：处理失败的行在此之前不再被领取，不阻塞其他行
+  recovery_retry_at timestamptz,
   dispatched_at timestamptz, terminal_at timestamptz,
   settled_amount numeric CHECK (settled_amount >= 0), evidence jsonb, response_saved boolean NOT NULL DEFAULT false,
   async_job_id uuid, session_id text,
@@ -315,9 +322,10 @@ CREATE TABLE budget_adjustments (
   reason text NOT NULL CHECK (length(reason) BETWEEN 1 AND 1000), actor_user_id uuid NOT NULL,
   created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+-- deployment_id 为 NULL 的行是组织级积压：无 deployment 的计量操作进入 uncertain 时计入（E-FR-1 ⑥）
 CREATE TABLE billing_backlog (
-  org_id uuid NOT NULL, deployment_id uuid NOT NULL, uncertain_count bigint NOT NULL DEFAULT 0 CHECK (uncertain_count >= 0),
-  PRIMARY KEY (org_id, deployment_id)
+  org_id uuid NOT NULL, deployment_id uuid, uncertain_count bigint NOT NULL DEFAULT 0 CHECK (uncertain_count >= 0),
+  UNIQUE NULLS NOT DISTINCT (org_id, deployment_id)
 );
 -- 超出目录/契约上界的上游用量（§8.2，R8）：暂停该 deployment 的硬预算准入，直至管理员清除（P2 用例层，HTTP 在 P10）
 CREATE TABLE deployment_contract_pauses (
