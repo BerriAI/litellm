@@ -63,6 +63,26 @@ pub enum PtuConfigError {
     BeyondArchive { lookback_days: u32 },
 }
 
+/// Checks a PTU lookback of `lookback_days` UTC days against the billing archive's age threshold
+/// `archive_older_than` (the rule of [`PtuAccrual::new`], for configuration checks): at least
+/// one day, and `lookback_days + 1` days shorter than `archive_older_than` (E-T12-1).
+pub fn check_lookback(
+    lookback_days: u32,
+    archive_older_than: std::time::Duration,
+) -> Result<(), PtuConfigError> {
+    if lookback_days == 0 {
+        return Err(PtuConfigError::NoDays);
+    }
+    let reach = u64::from(lookback_days)
+        .checked_add(1)
+        .and_then(|days| days.checked_mul(86_400))
+        .ok_or(PtuConfigError::BeyondArchive { lookback_days })?;
+    if reach >= archive_older_than.as_secs() {
+        return Err(PtuConfigError::BeyondArchive { lookback_days });
+    }
+    Ok(())
+}
+
 /// Accrues the PTU fixed cost of the last `lookback_days` UTC days (leader-elected, admin only).
 #[derive(Debug, Clone)]
 pub struct PtuAccrual<B, C, G> {
@@ -84,16 +104,7 @@ impl<B, C, G> PtuAccrual<B, C, G> {
         lookback_days: u32,
         archive_older_than: std::time::Duration,
     ) -> Result<Self, PtuConfigError> {
-        if lookback_days == 0 {
-            return Err(PtuConfigError::NoDays);
-        }
-        let reach = u64::from(lookback_days)
-            .checked_add(1)
-            .and_then(|days| days.checked_mul(86_400))
-            .ok_or(PtuConfigError::BeyondArchive { lookback_days })?;
-        if reach >= archive_older_than.as_secs() {
-            return Err(PtuConfigError::BeyondArchive { lookback_days });
-        }
+        check_lookback(lookback_days, archive_older_than)?;
         Ok(PtuAccrual {
             repo,
             clock,

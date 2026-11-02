@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(pg_terminate_backend(pid)) AS \"n!\"\n               FROM pg_stat_activity\n               WHERE datname = current_database()\n                 AND usename = current_user\n                 AND pid <> pg_backend_pid()",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "7b326db0c15d693403d24f6908ad0f43ee4434f11fce5117d3eefc9b61d8832c"
+}

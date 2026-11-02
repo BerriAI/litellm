@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT current_database() AS \"database!\", rolsuper AS \"superuser!\"\n                 FROM pg_roles WHERE rolname = current_user",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "database!",
+        "type_info": "Name"
+      },
+      {
+        "ordinal": 1,
+        "name": "superuser!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      true
+    ]
+  },
+  "hash": "093edb59f6af1fa7feb7ebcefdd4576ea06feff0a2de272c34a33535612c2055"
+}

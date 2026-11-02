@@ -20,6 +20,13 @@ pub enum PartitionedTable {
 }
 
 impl PartitionedTable {
+    /// Every partitioned ledger table; partitions of each are created ahead (only
+    /// `spend_events` is ever dropped: the archive carries the tombstone fence, §8.7.1).
+    pub const ALL: [PartitionedTable; 2] = [
+        PartitionedTable::SpendEvents,
+        PartitionedTable::BillingArchive,
+    ];
+
     /// The parent table name; partitions are named `<name>_pYYYYMM`.
     pub fn name(&self) -> &'static str {
         match self {

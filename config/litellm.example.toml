@@ -204,6 +204,49 @@ break_glass = false
 # at startup (a shorter key exits 2 without echoing it). Optional; unset disables bootstrap.
 # master_key = "secret://env/LITELLM_MASTER_KEY"
 
+[billing]
+# Lease of a dispatched billing operation; renewed every lease_ttl / 5 by its gateway. It must
+# exceed pg_failover_rto (else check-config and startup exit 2, `lease_ttl_not_above_rto`) and
+# should far exceed the time from admission to dispatch: until dispatch nothing renews it, and an
+# expired reservation is cancelled by recovery (the request then fails closed).
+lease_ttl = "600s"
+# Upper bound of a PostgreSQL failover.
+pg_failover_rto = "120s"
+# Billing recovery (data-plane and all roles): how often expired leases are taken over, and how
+# many operations one statement claims.
+recovery_interval = "60s"
+recovery_batch = 100
+# UTC days a fixed-cost (PTU) accrual reaches back, for the daily job's retries and the ledger's
+# accrual window alike. One more day than this must stay shorter than the archive fence age,
+# 2 × lease_ttl + retention.reconciliation_sla.
+accrual_lookback_days = 7
+# lock_timeout of the partition create/drop transactions (they lock the parent table).
+partition_lock_timeout = "500ms"
+
+[billing.backlog]
+# Uncertain operations above which admissions stop: of one organization on one deployment, and
+# of every organization on one deployment. Each instance reloads the blocked sets every refresh.
+org_deployment_threshold = 100
+platform_deployment_threshold = 1000
+refresh = "10s"
+
+[billing.retention]
+# spend_events detail retention, in whole months.
+spend_events = "13 months"
+# Reconciliation SLA; final operations are archived 2 × lease_ttl + reconciliation_sla after
+# they end (the tombstone fence).
+reconciliation_sla = "30d"
+# Optional size cap of spend_events: the oldest months are dropped while it is exceeded, never
+# the current month, a month with open operations, or the previous month within month_margin of
+# a month start.
+# spend_events_max_bytes = 1099511627776
+month_margin = "1h"
+
+[keys]
+# A rotated key keeps working this long; a pending key must be claimed within claim_window.
+rotation_grace = "24h"
+claim_window = "7d"
+
 [http]
 # Outbound HTTP (secret backends, catalog refresh).
 connect_timeout = "10s"

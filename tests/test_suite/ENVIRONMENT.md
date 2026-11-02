@@ -93,6 +93,10 @@ test's Redis key prefix and a free loopback port; it is killed and reaped when i
 - `pg::terminate_own_backends(db, application_name)` terminates only backends of `db` itself
   (`datname = current_database()`, `usename = current_user`, matching `application_name`,
   never its own session) and refuses unless the connected database is the owned `db`.
+- `TestDb::close_to_new_connections()` sets `CONNECTION LIMIT 0` on the owned case database over
+  one held connection and terminates every other backend of the current role in it (same
+  filters); `ClosedDb::reopen()` lifts the limit. Refuses for any other database and for a
+  superuser role (the limit would not bind it).
 - `redis::kill_client(redis, id)` issues `CLIENT KILL ID <id>` for a connection the test opened
   (id from `CLIENT ID`); `redis::unlink_case_keys(redis)` deletes only keys under the case's own
   `lgwtest:<wstag>:...` prefix via `SCAN MATCH` + `UNLINK`. Never `KEYS`, `FLUSHDB`, `FLUSHALL`,

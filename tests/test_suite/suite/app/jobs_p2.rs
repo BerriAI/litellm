@@ -93,7 +93,7 @@ use litellm_domain::limits::ScopeKind;
 use litellm_domain::money::Money;
 use litellm_domain::usage::Usage;
 use litellm_infra_postgres::ids::{to_uuid, ts_to_micros};
-use litellm_infra_postgres::partitions::PgPartitionMaintenance;
+use litellm_infra_postgres::partitions::{DEFAULT_LOCK_TIMEOUT, PgPartitionMaintenance};
 use litellm_ports::billing::{
     AdmissionBatch, AdmitError, BillingError, BillingRepo, SettleOutcome, SettlementBatch,
 };
@@ -215,7 +215,7 @@ fn maintenance_at<C: Clock>(
     clock: C,
 ) -> PartitionMaintenance<PgPartitionMaintenance, C> {
     PartitionMaintenance {
-        repo: PgPartitionMaintenance::new(&l.pools),
+        repo: PgPartitionMaintenance::new(&l.pools, DEFAULT_LOCK_TIMEOUT),
         clock,
         ahead_months: DEFAULT_AHEAD_MONTHS,
         retention_months,
@@ -829,7 +829,7 @@ async fn fenced_job_writes_nothing() {
         assert!(matches!(fenced, Err(JobError::Fenced { .. })), "{fenced:?}");
         assert_eq!(operation_ids(&l).await, [to_uuid(old.ulid())]);
 
-        let repo = PgPartitionMaintenance::new(&l.pools);
+        let repo = PgPartitionMaintenance::new(&l.pools, DEFAULT_LOCK_TIMEOUT);
         let parts = attached(&l, PartitionedTable::SpendEvents).await;
         let far = utc(this_month() + 10.years());
         let dropped = repo
@@ -956,7 +956,7 @@ mod lifecycle_and_ptu {
             clock: fx.clock.clone(),
             ids: UlidGen,
             policy: RotationPolicy::default(),
-            batch,
+            batch: std::num::NonZeroU32::new(batch).unwrap(),
         }
     }
 

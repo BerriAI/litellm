@@ -3,6 +3,8 @@
 //! `litellm_ensure_partitions` and `litellm_drop_partitions_before` of `scripts/schema.sql`;
 //! this module calls them with one static statement per table. Ranges are UTC months.
 
+use std::time::Duration;
+
 use jiff::Timestamp;
 use litellm_ports::jobs::{JobError, LeaderLease};
 pub use litellm_ports::partitions::PartitionedTable;
@@ -96,11 +98,11 @@ pub async fn default_rows(conn: &mut PgConnection, t: PartitionedTable) -> Resul
     Ok(rows)
 }
 
-/// `lock_timeout` of the maintenance transactions: `CREATE … PARTITION OF` and `DETACH
-/// PARTITION` lock the parent table, so they must not queue behind (and then block) settlement
-/// writes for long; a timeout fails this run and the next run retries (D23). Interim constant
-/// until Task 23b makes it configurable (E-T12-1).
-const MAINTENANCE_LOCK_TIMEOUT: &str = "500ms";
+/// Default `lock_timeout` of the maintenance transactions (`billing.partition_lock_timeout`,
+/// E-T12-1): `CREATE … PARTITION OF` and `DETACH PARTITION` lock the parent table, so they must
+/// not queue behind (and then block) settlement writes for long; a timeout fails the run and the
+/// next run retries (D23).
+pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// [`PartitionMaintenanceRepo`] over the jobs pool. Each write is one transaction that starts
 /// with the lease's fence; its span (`partitions.ensure_txn`, `partitions.drop_txn`,
@@ -110,14 +112,42 @@ const MAINTENANCE_LOCK_TIMEOUT: &str = "500ms";
 #[derive(Debug, Clone)]
 pub struct PgPartitionMaintenance {
     pool: PgPool,
+    /// `lock_timeout` setting of the DDL transactions (whole milliseconds, at least 1).
+    lock_timeout: String,
 }
 
 impl PgPartitionMaintenance {
-    pub fn new(pools: &PgPools) -> PgPartitionMaintenance {
+    pub fn new(pools: &PgPools, lock_timeout: Duration) -> PgPartitionMaintenance {
         PgPartitionMaintenance {
             pool: pools.jobs().clone(),
+            lock_timeout: format!("{}ms", lock_timeout.as_millis().max(1)),
         }
     }
+
+    /// Creates the partitions of the current UTC month and the `ahead_months` months after it
+    /// for `t`, without a lease: the start-up `ensure` that runs before an instance takes traffic
+    /// (E-T12-1). It only creates, and `litellm_ensure_partitions` serializes it with a leader's
+    /// run on the table's advisory lock, so it needs no fence. `BEGIN` + `lock_timeout` + the
+    /// partition function. Returns how many were created.
+    pub async fn ensure_unfenced(
+        &self,
+        t: PartitionedTable,
+        ahead_months: i32,
+    ) -> Result<i32, DbError> {
+        let mut tx = self.pool.begin().await?;
+        set_lock_timeout(&mut tx, &self.lock_timeout).await?;
+        let created = ensure(&mut tx, t, ahead_months).await?;
+        tx.commit().await?;
+        Ok(created)
+    }
+}
+
+/// Sets `lock_timeout` for the rest of the transaction.
+async fn set_lock_timeout(conn: &mut PgConnection, lock_timeout: &str) -> Result<(), DbError> {
+    sqlx::query_scalar!("SELECT set_config('lock_timeout', $1, true)", lock_timeout)
+        .fetch_one(conn)
+        .await?;
+    Ok(())
 }
 
 fn job_db(e: impl std::fmt::Display) -> JobError {
@@ -145,13 +175,9 @@ impl PgPartitionMaintenance {
         n.sent();
         fence(&mut tx, lease).await?;
         n.sent();
-        sqlx::query_scalar!(
-            "SELECT set_config('lock_timeout', $1, true)",
-            MAINTENANCE_LOCK_TIMEOUT
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(job_db)?;
+        set_lock_timeout(&mut tx, &self.lock_timeout)
+            .await
+            .map_err(job_db)?;
         n.sent_lock();
         let changed = match ddl {
             Ddl::Ensure(ahead_months) => ensure(&mut tx, t, ahead_months).await,

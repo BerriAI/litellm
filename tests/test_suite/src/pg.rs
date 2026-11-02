@@ -4,7 +4,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use litellm_infra_postgres::pools::PoolSizes;
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{Connection, PgConnection, PgPool, postgres::PgPoolOptions};
 use xtask::db::{DbKind, DbTarget, owned_db_name};
 
 use crate::{SupportError, check_case, env::TestEnv, workspace_root};
@@ -80,6 +80,71 @@ impl TestDb {
     /// Database name.
     pub fn name(&self) -> &str {
         &self.target.name
+    }
+
+    /// Closes this database to new connections (`CONNECTION LIMIT 0`) over one held
+    /// connection, then terminates every other backend of the current role in it, so each
+    /// client sees its connections fail until [`ClosedDb::reopen`]. Refuses (and changes
+    /// nothing) unless the connection is to this owned database and the role is not a
+    /// superuser (the limit does not bind one). Returns the number of backends signalled.
+    pub async fn close_to_new_connections(&self) -> Result<(ClosedDb, u64), SupportError> {
+        xtask::db::assert_owned_name(self.name())?;
+        let mut conn = PgConnection::connect(self.target.url().as_str()).await?;
+        let role = sqlx::query!(
+            r#"SELECT current_database() AS "database!", rolsuper AS "superuser!"
+                 FROM pg_roles WHERE rolname = current_user"#
+        )
+        .fetch_one(&mut conn)
+        .await?;
+        if role.database != self.name() || role.superuser {
+            return Err(SupportError::Command(format!(
+                "refusing to close `{}`: connected to `{}`, superuser {}",
+                self.name(),
+                role.database,
+                role.superuser
+            )));
+        }
+        sqlx::query!(
+            "DO $$ BEGIN
+               EXECUTE format('ALTER DATABASE %I CONNECTION LIMIT 0', current_database());
+             END $$"
+        )
+        .execute(&mut conn)
+        .await?;
+        let killed = sqlx::query_scalar!(
+            r#"SELECT count(pg_terminate_backend(pid)) AS "n!"
+               FROM pg_stat_activity
+               WHERE datname = current_database()
+                 AND usename = current_user
+                 AND pid <> pg_backend_pid()"#
+        )
+        .fetch_one(&mut conn)
+        .await?;
+        let killed = u64::try_from(killed)
+            .map_err(|_| SupportError::Command(format!("negative count {killed}")))?;
+        Ok((ClosedDb { conn }, killed))
+    }
+}
+
+/// A database closed by [`TestDb::close_to_new_connections`]; dropping it without
+/// [`ClosedDb::reopen`] leaves the limit, which the database's drop does not need lifted.
+#[derive(Debug)]
+pub struct ClosedDb {
+    conn: PgConnection,
+}
+
+impl ClosedDb {
+    /// Lifts the connection limit and closes the held connection.
+    pub async fn reopen(mut self) -> Result<(), SupportError> {
+        sqlx::query!(
+            "DO $$ BEGIN
+               EXECUTE format('ALTER DATABASE %I CONNECTION LIMIT -1', current_database());
+             END $$"
+        )
+        .execute(&mut self.conn)
+        .await?;
+        self.conn.close().await?;
+        Ok(())
     }
 }
 

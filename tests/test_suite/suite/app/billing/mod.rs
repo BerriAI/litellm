@@ -2,7 +2,7 @@
 //! evidence (M1, M7), the price version fixed at admission (roadmap Review Focus 3), manual
 //! resolution and its permission (§8.7.1, R10), and budget adjustments (§8.11.3).
 
-mod crash;
+pub(crate) mod crash;
 mod live;
 mod recovery;
 
