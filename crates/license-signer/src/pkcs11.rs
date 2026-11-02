@@ -42,7 +42,8 @@ fn device(e: CkError) -> SignError {
 
 impl Pkcs11Signer {
     /// Logs into the token labelled `token_label` and locates the key pair labelled
-    /// `key_label`, refusing a private key that is extractable or not sensitive (§8.17.11).
+    /// `key_label`, refusing a private key unless it is sensitive and non-extractable and always was
+    /// (`CKA_ALWAYS_SENSITIVE`, `CKA_NEVER_EXTRACTABLE`) (§8.17.11).
     pub fn open(
         module: &Path,
         token_label: &str,
@@ -130,10 +131,24 @@ fn require_non_exportable(
     label: &str,
 ) -> Result<(), SignError> {
     let attributes = session
-        .get_attributes(key, &[AttributeType::Extractable, AttributeType::Sensitive])
+        .get_attributes(
+            key,
+            &[
+                AttributeType::Extractable,
+                AttributeType::NeverExtractable,
+                AttributeType::Sensitive,
+                AttributeType::AlwaysSensitive,
+            ],
+        )
         .map_err(device)?;
-    let protected = attributes.contains(&Attribute::Extractable(false))
-        && attributes.contains(&Attribute::Sensitive(true));
+    let protected = [
+        Attribute::Extractable(false),
+        Attribute::NeverExtractable(true),
+        Attribute::Sensitive(true),
+        Attribute::AlwaysSensitive(true),
+    ]
+    .iter()
+    .all(|required| attributes.contains(required));
     if protected {
         Ok(())
     } else {

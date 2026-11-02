@@ -42,7 +42,7 @@ pub enum SignError {
         label: String,
         found: usize,
     },
-    #[error("private key `{0}` is extractable or not sensitive")]
+    #[error("private key `{0}` is or was extractable, or is or was not sensitive")]
     ExportableKey(String),
     #[error("public key `{0}` is not a 32-byte Ed25519 point")]
     BadPublicKey(String),
@@ -77,9 +77,12 @@ fn sign_document(
     key: &TrustedKey,
     document: KeyPurpose,
 ) -> Result<Vec<u8>, SignError> {
-    if signer.purpose() != document {
+    if let Some(wrong) = [signer.purpose(), key.purpose]
+        .into_iter()
+        .find(|purpose| *purpose != document)
+    {
         return Err(SignError::WrongPurpose {
-            signer: signer.purpose(),
+            signer: wrong,
             document,
         });
     }

@@ -5,7 +5,8 @@ use std::str::FromStr;
 
 use ::xtask::deps::{CrateGraph, Violation, cargo_metadata, check as check_deps};
 use ::xtask::license_keys::{
-    LicenseKeysError, SignArgs, Verified, check, check_server_closure, verify,
+    LicenseKeysError, SignArgs, Verified, check, check_key_tables, check_server_closure, sign,
+    verify,
 };
 use jiff::Timestamp;
 use litellm_domain::license::document::{KeyPurpose, LICENSE_FORMAT};
@@ -153,18 +154,22 @@ fn signer_refuses_a_document_of_the_other_purpose_without_signing() {
 }
 
 #[test]
-fn self_check_rejects_a_signer_whose_purpose_mismatches_its_key() {
+fn declared_key_of_the_other_purpose_is_refused_before_signing() {
     let keys = keys();
     let (srl_key_signer, srl_key) = signer(&keys, "srl-test-a");
-    let lying = TestSigner {
+    let lying = Counting::new(TestSigner {
         purpose: KeyPurpose::License,
         ..srl_key_signer
-    };
+    });
     let payload = license_payload("2026-01-02T00:00:00Z", json!({}));
     assert!(matches!(
         sign_license(&payload, &lying, &srl_key),
-        Err(SignError::SelfCheck(_))
+        Err(SignError::WrongPurpose {
+            signer: KeyPurpose::Srl,
+            document: KeyPurpose::License
+        })
     ));
+    assert_eq!(lying.calls.get(), 0);
 }
 
 #[test]
@@ -224,12 +229,9 @@ fn null_limits_and_invalid_payloads_are_refused_before_signing() {
         sign_license(b"{\"license_id\": 1}", &lic, &lic_key),
         Err(SignError::Payload(_))
     ));
+    let (srl, srl_key) = signer(&keys, "srl-test-a");
     assert!(matches!(
-        sign_srl(
-            b"[]",
-            &Counting::new(signer(&keys, "srl-test-a").0),
-            &lic_key
-        ),
+        sign_srl(b"[]", &Counting::new(srl), &srl_key),
         Err(SignError::Payload(_))
     ));
     assert_eq!(lic.calls.get(), 0);
@@ -414,27 +416,165 @@ fn check_fails_when_test_key_leaks_into_crates(#[case] file: &str, #[case] what:
     }
 }
 
+/// A key that is not in the test fixture, standing in for a production key.
+fn release_key(key_id: &'static str, purpose: KeyPurpose) -> TrustedKey {
+    TrustedKey {
+        key_id: Cow::Borrowed(key_id),
+        purpose,
+        public_key: ed25519_dalek::SigningKey::from_bytes(&[0x5a; 32])
+            .verifying_key()
+            .to_bytes(),
+        window_from: Timestamp::from_str("2027-01-01T00:00:00Z").unwrap(),
+        window_until: Some(Timestamp::from_str("2028-01-01T00:00:00Z").unwrap()),
+    }
+}
+
+fn toml_entry(key: &TrustedKey) -> String {
+    let purpose = match key.purpose {
+        KeyPurpose::License => "license",
+        KeyPurpose::Srl => "srl",
+    };
+    let until = key
+        .window_until
+        .map(|until| format!("window_until = \"{until}\"\n"))
+        .unwrap_or_default();
+    format!(
+        "[[key]]\nkey_id = \"{}\"\npurpose = \"{purpose}\"\npublic_key = \"{}\"\nwindow_from = \"{}\"\n{until}",
+        key.key_id,
+        hex::encode(key.public_key),
+        key.window_from
+    )
+}
+
+fn embedded(keys: &[TrustedKey]) -> TrustedKeys {
+    TrustedKeys::new(keys.to_vec(), vec![]).unwrap()
+}
+
 #[test]
-fn check_fails_when_manifest_fingerprints_differ_from_embedded_keys() {
-    let keys = keys();
-    let key = keys.key("lic-test-a").unwrap();
-    let root = minimal_tree(
-        "license_fingerprints",
-        &manifest_entry("lic-prod-1", "license", key),
-    );
-    let fingerprint = TrustedKeys::new(vec![key.trusted_key()], vec![])
-        .unwrap()
-        .fingerprints();
+fn check_fails_when_manifest_entries_differ_from_embedded_keys() {
+    let shipped = release_key("lic-prod-1", KeyPurpose::License);
+    let root = minimal_tree("license_entries_equal", &toml_entry(&shipped));
+    check_key_tables(&root, &embedded(std::slice::from_ref(&shipped))).unwrap();
     match check(&root) {
-        Err(LicenseKeysError::FingerprintMismatch {
+        Err(LicenseKeysError::EntryMismatch {
             embedded_only,
             manifest_only,
         }) => {
             assert!(embedded_only.is_empty());
-            assert_eq!(manifest_only, fingerprint);
+            assert_eq!(manifest_only, vec!["lic-prod-1".to_owned()]);
         }
-        other => panic!("expected FingerprintMismatch, got {other:?}"),
+        other => panic!("expected EntryMismatch, got {other:?}"),
     }
+}
+
+#[rstest::rstest]
+#[case::key_id("id")]
+#[case::purpose("purpose")]
+#[case::window_from("from")]
+#[case::window_until("until")]
+fn same_public_key_with_a_different_entry_fails_the_check(#[case] field: &str) {
+    let shipped = release_key("lic-prod-1", KeyPurpose::License);
+    let listed = match field {
+        "id" => TrustedKey {
+            key_id: Cow::Borrowed("lic-prod-9"),
+            ..shipped.clone()
+        },
+        "purpose" => TrustedKey {
+            purpose: KeyPurpose::Srl,
+            ..shipped.clone()
+        },
+        "from" => TrustedKey {
+            window_from: Timestamp::from_str("2026-12-31T00:00:00Z").unwrap(),
+            ..shipped.clone()
+        },
+        _ => TrustedKey {
+            window_until: None,
+            ..shipped.clone()
+        },
+    };
+    let root = minimal_tree(&format!("license_entry_{field}"), &toml_entry(&listed));
+    match check_key_tables(&root, &embedded(&[shipped])) {
+        Err(LicenseKeysError::EntryMismatch {
+            embedded_only,
+            manifest_only,
+        }) => {
+            assert_eq!(embedded_only, vec!["lic-prod-1".to_owned()]);
+            assert_eq!(manifest_only, vec![listed.key_id.into_owned()]);
+        }
+        other => panic!("expected EntryMismatch, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_key_written_as_a_byte_array_into_a_key_table_fails_the_check() {
+    let keys = keys();
+    let test_key = keys.key("lic-test-a").unwrap().trusted_key();
+    let root = minimal_tree("license_byte_array", &toml_entry(&test_key));
+    std::fs::write(
+        root.join("crates/x/src/keys.rs"),
+        format!(
+            "const EMBEDDED: &[[u8; 32]] = &[{:?}];\n",
+            test_key.public_key
+        ),
+    )
+    .unwrap();
+    let fingerprint = embedded(std::slice::from_ref(&test_key))
+        .fingerprints()
+        .into_iter()
+        .next()
+        .unwrap();
+
+    for (table, embedded_keys, manifest) in [
+        ("embedded", vec![test_key.clone()], toml_entry(&test_key)),
+        ("embedded", vec![test_key.clone()], String::new()),
+        ("manifest", vec![], toml_entry(&test_key)),
+    ] {
+        std::fs::write(root.join("config/license/production-keys.toml"), &manifest).unwrap();
+        match check_key_tables(&root, &embedded(&embedded_keys)) {
+            Err(LicenseKeysError::TestKeyInKeySet {
+                table: found,
+                fingerprint: hit,
+            }) => assert_eq!((found, hit.as_str()), (table, fingerprint.as_str())),
+            other => panic!("expected TestKeyInKeySet in {table}, got {other:?}"),
+        }
+    }
+    assert!(matches!(
+        check(&root),
+        Err(LicenseKeysError::TestKeyInKeySet {
+            table: "manifest",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn sign_refuses_a_key_the_release_does_not_embed_before_opening_the_token() {
+    let dir = dist_dir("license_sign_not_embedded").unwrap();
+    let manifest = dir.join("keys.toml");
+    std::fs::write(
+        &manifest,
+        toml_entry(&release_key("lic-prod-1", KeyPurpose::License)),
+    )
+    .unwrap();
+    let args = |key_id: &str| SignArgs {
+        payload: dir.join("missing-payload.json"),
+        module: dir.join("missing-module.so"),
+        token: "tok".to_owned(),
+        key_label: "kl".to_owned(),
+        key_id: key_id.to_owned(),
+        out: dir.join("out.json"),
+        keys: Some(manifest.clone()),
+    };
+    let pin = || SecretValue::new("pin-unused");
+    assert!(matches!(
+        sign(&workspace_root(), &args("lic-prod-1"), KeyPurpose::License, pin()),
+        Err(LicenseKeysError::NotEmbedded(id)) if id == "lic-prod-1"
+    ));
+    assert!(matches!(
+        sign(&workspace_root(), &args("lic-prod-2"), KeyPurpose::License, pin()),
+        Err(LicenseKeysError::UnknownKey(id)) if id == "lic-prod-2"
+    ));
+    assert!(!dir.join("out.json").exists());
 }
 
 #[rstest::rstest]

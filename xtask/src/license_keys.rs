@@ -12,6 +12,7 @@ use litellm_infra_license::{Ed25519Verifier, KeySetError, TrustedKey, TrustedKey
 use litellm_license_signer::{Pkcs11Signer, SignError, sign_license, sign_srl};
 use litellm_util::secret::SecretValue;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::XtaskError;
 use crate::deps::{CrateGraph, cargo_metadata};
@@ -55,13 +56,18 @@ pub enum LicenseKeysError {
     Manifest { path: PathBuf, message: String },
     #[error("key manifest: {0}")]
     KeySet(#[from] KeySetError),
+    #[error("the {table} key table contains test key {fingerprint}")]
+    TestKeyInKeySet {
+        table: &'static str,
+        fingerprint: String,
+    },
     #[error(
-        "embedded key fingerprints differ from {MANIFEST} \
+        "embedded key entries differ from {MANIFEST} \
          (embedded only: {embedded_only:?}, manifest only: {manifest_only:?})"
     )]
-    FingerprintMismatch {
-        embedded_only: BTreeSet<String>,
-        manifest_only: BTreeSet<String>,
+    EntryMismatch {
+        embedded_only: Vec<String>,
+        manifest_only: Vec<String>,
     },
     #[error("test license key material is referenced in {}", path.display())]
     TestKeyInProductionTree { path: PathBuf },
@@ -69,6 +75,8 @@ pub enum LicenseKeysError {
     SignerInServerClosure,
     #[error("key `{0}` is not in the key manifest")]
     UnknownKey(String),
+    #[error("key `{0}` is not identical to a key the release embeds")]
+    NotEmbedded(String),
     #[error("{PIN_ENV} is not set")]
     MissingPin,
     #[error("signing failed: {0}")]
@@ -199,9 +207,9 @@ struct ManifestFile {
     key: Vec<ManifestEntry>,
 }
 
-/// Parses a key manifest and validates it as a trusted key set (duplicate ids or public keys,
+/// Parses a key manifest into a validated trusted key set (duplicate ids or public keys,
 /// weak keys and empty windows are refused).
-pub fn load_manifest(path: &Path) -> Result<Vec<TrustedKey>, LicenseKeysError> {
+pub fn load_manifest(path: &Path) -> Result<TrustedKeys, LicenseKeysError> {
     let text = std::fs::read_to_string(path).map_err(io(path))?;
     let manifest_error = |message: String| LicenseKeysError::Manifest {
         path: path.to_path_buf(),
@@ -230,13 +238,12 @@ pub fn load_manifest(path: &Path) -> Result<Vec<TrustedKey>, LicenseKeysError> {
             })
         })
         .collect::<Result<Vec<_>, LicenseKeysError>>()?;
-    TrustedKeys::new(keys.clone(), Vec::new())?;
-    Ok(keys)
+    Ok(TrustedKeys::new(keys, Vec::new())?)
 }
 
-/// Signs the payload with the HSM key `args.key_id` of the manifest. The token key is opened
-/// with the purpose the manifest declares, so a key of the other purpose is refused before
-/// the token signs anything.
+/// Signs the payload with the HSM key `args.key_id`. The manifest entry must equal an entry
+/// the release embeds (E-T11-1 ②), so the self-check runs with the exact key id, purpose and
+/// window the shipped server verifies against; everything is refused before the token opens.
 pub fn sign(
     root: &Path,
     args: &SignArgs,
@@ -245,9 +252,16 @@ pub fn sign(
 ) -> Result<(), LicenseKeysError> {
     let manifest = args.keys.clone().unwrap_or_else(|| root.join(MANIFEST));
     let key = load_manifest(&manifest)?
-        .into_iter()
+        .entries()
         .find(|key| key.key_id == args.key_id)
+        .cloned()
         .ok_or_else(|| LicenseKeysError::UnknownKey(args.key_id.clone()))?;
+    if !TrustedKeys::embedded()
+        .entries()
+        .any(|embedded| *embedded == key)
+    {
+        return Err(LicenseKeysError::NotEmbedded(args.key_id.clone()));
+    }
     let payload = std::fs::read(&args.payload).map_err(io(&args.payload))?;
     let signer = Pkcs11Signer::open(
         &args.module,
@@ -277,7 +291,7 @@ pub struct Verified {
 
 /// Verifies an envelope against a key manifest with the server's verifier.
 pub fn verify(envelope: &Path, manifest: &Path) -> Result<Verified, LicenseKeysError> {
-    let verifier = Ed25519Verifier::new(TrustedKeys::new(load_manifest(manifest)?, Vec::new())?);
+    let verifier = Ed25519Verifier::new(load_manifest(manifest)?);
     let bytes = std::fs::read(envelope).map_err(io(envelope))?;
     let rejected = |e: DocError| LicenseKeysError::Rejected(e.to_string());
     let parsed = parse_envelope(&bytes).map_err(rejected)?;
@@ -292,24 +306,46 @@ pub fn verify(envelope: &Path, manifest: &Path) -> Result<Verified, LicenseKeysE
     })
 }
 
-/// The three CI gates of §8.17.11: embedded keys equal the manifest, no test key material in
-/// `crates/` or `xtask/`, and the signer outside the server's dependency closure.
+/// The CI gates of §8.17.11 against the embedded key table: see [`check_key_tables`], no test
+/// key material in `crates/` or `xtask/`, and the signer outside the server's closure.
 pub fn check(root: &Path) -> Result<(), LicenseKeysError> {
-    check_fingerprints(root)?;
+    check_key_tables(root, &TrustedKeys::embedded())?;
     scan_test_keys(root)?;
     check_server_closure(&CrateGraph::from_metadata(&cargo_metadata(root)?)?)
 }
 
-fn check_fingerprints(root: &Path) -> Result<(), LicenseKeysError> {
-    let manifest =
-        TrustedKeys::new(load_manifest(&root.join(MANIFEST))?, Vec::new())?.fingerprints();
-    let embedded = TrustedKeys::embedded().fingerprints();
-    if manifest == embedded {
+/// No test-fixture key in `embedded` or the manifest, compared by fingerprint so any spelling
+/// of the key in source is caught (E-T11-1 ①); then both tables hold exactly the same entries
+/// (key id, purpose, public key, window; E-T11-1 ②).
+pub fn check_key_tables(root: &Path, embedded: &TrustedKeys) -> Result<(), LicenseKeysError> {
+    let manifest = load_manifest(&root.join(MANIFEST))?;
+    let fixture = fixture_seeds(root)?
+        .iter()
+        .map(|seed| SigningKey::from_bytes(seed).verifying_key().to_bytes())
+        .map(|public_key| hex::encode(Sha256::digest(public_key)))
+        .collect::<BTreeSet<_>>();
+    for (table, keys) in [("embedded", embedded), ("manifest", &manifest)] {
+        if let Some(fingerprint) = keys.fingerprints().intersection(&fixture).next() {
+            return Err(LicenseKeysError::TestKeyInKeySet {
+                table,
+                fingerprint: fingerprint.clone(),
+            });
+        }
+    }
+    let only_in = |a: &TrustedKeys, b: &TrustedKeys| -> Vec<String> {
+        a.entries()
+            .filter(|entry| !b.entries().any(|other| other == *entry))
+            .map(|entry| entry.key_id.clone().into_owned())
+            .collect()
+    };
+    let embedded_only = only_in(embedded, &manifest);
+    let manifest_only = only_in(&manifest, embedded);
+    if embedded_only.is_empty() && manifest_only.is_empty() {
         return Ok(());
     }
-    Err(LicenseKeysError::FingerprintMismatch {
-        embedded_only: embedded.difference(&manifest).cloned().collect(),
-        manifest_only: manifest.difference(&embedded).cloned().collect(),
+    Err(LicenseKeysError::EntryMismatch {
+        embedded_only,
+        manifest_only,
     })
 }
 
@@ -323,33 +359,44 @@ struct FixtureFile {
     key: Vec<FixtureKey>,
 }
 
+fn fixture_path(root: &Path) -> PathBuf {
+    FIXTURE_DIR
+        .iter()
+        .fold(root.to_path_buf(), |path, part| path.join(part))
+        .join(FIXTURE_FILE)
+}
+
+/// The seeds of the test-key fixture; a missing or malformed fixture fails the gate.
+fn fixture_seeds(root: &Path) -> Result<Vec<[u8; 32]>, LicenseKeysError> {
+    let fixture = fixture_path(root);
+    let fixture_error = |message: String| LicenseKeysError::Manifest {
+        path: fixture.clone(),
+        message,
+    };
+    let text = std::fs::read_to_string(&fixture).map_err(io(&fixture))?;
+    let file: FixtureFile = toml::from_str(&text).map_err(|e| fixture_error(e.to_string()))?;
+    file.key
+        .iter()
+        .map(|key| {
+            hex::decode(&key.seed)
+                .ok()
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                .ok_or_else(|| fixture_error("seed is not 32 hex bytes".to_owned()))
+        })
+        .collect()
+}
+
 /// Lowercase needles: every fixture seed, its public key, and the fixture's path. The path is
 /// assembled at runtime so this file does not match its own scan.
 fn test_key_needles(root: &Path) -> Result<Vec<String>, LicenseKeysError> {
-    let fixture = FIXTURE_DIR
-        .iter()
-        .fold(root.to_path_buf(), |path, part| path.join(part))
-        .join(FIXTURE_FILE);
-    let text = std::fs::read_to_string(&fixture).map_err(io(&fixture))?;
-    let file: FixtureFile = toml::from_str(&text).map_err(|e| LicenseKeysError::Manifest {
-        path: fixture.clone(),
-        message: e.to_string(),
-    })?;
-    let mut needles = vec![[FIXTURE_DIR.join("/"), FIXTURE_FILE.to_owned()].join("/")];
-    for key in file.key {
-        let seed = hex::decode(&key.seed)
-            .ok()
-            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-            .ok_or_else(|| LicenseKeysError::Manifest {
-                path: fixture.clone(),
-                message: "seed is not 32 hex bytes".to_owned(),
-            })?;
-        needles.push(hex::encode(seed));
-        needles.push(hex::encode(
-            SigningKey::from_bytes(&seed).verifying_key().to_bytes(),
-        ));
-    }
-    Ok(needles)
+    let path = [FIXTURE_DIR.join("/"), FIXTURE_FILE.to_owned()].join("/");
+    let keys = fixture_seeds(root)?.into_iter().flat_map(|seed| {
+        [
+            hex::encode(seed),
+            hex::encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes()),
+        ]
+    });
+    Ok(std::iter::once(path).chain(keys).collect())
 }
 
 fn scan_test_keys(root: &Path) -> Result<(), LicenseKeysError> {
