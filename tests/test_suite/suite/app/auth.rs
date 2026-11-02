@@ -27,7 +27,7 @@ use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
-use litellm_infra_postgres::revision::bump;
+use litellm_infra_postgres::revision::{bump, read_all};
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_redis::{KeySpace, RedisClient, RedisConfig, RedisLimiter, RedisMode};
 use litellm_ports::auth::{AuthRepoError, PrincipalRecord, PrincipalRepo};
@@ -101,6 +101,7 @@ struct Running {
     lookups: Arc<AtomicUsize>,
     events: broadcast::Receiver<ReloaderEvent>,
     handle: SnapshotHandle,
+    config_deadline: Duration,
     listen: String,
     shutdown: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
@@ -145,6 +146,7 @@ async fn start_with(fx: &Fx, case: &str, cfg: AuthConfig, unreachable_redis: boo
         Duration::from_secs(30),
     );
     let lookups = Arc::new(AtomicUsize::new(0));
+    let config_deadline = cfg.config_deadline;
     let repo = CountingRepo {
         inner: PgPrincipalRepo::new(&fx.h.pools),
         lookups: Arc::clone(&lookups),
@@ -174,6 +176,7 @@ async fn start_with(fx: &Fx, case: &str, cfg: AuthConfig, unreachable_redis: boo
         lookups,
         events,
         handle,
+        config_deadline,
         listen,
         shutdown,
         tasks: vec![follower, reload],
@@ -218,6 +221,26 @@ impl Running {
             if wanted(&ev) {
                 return;
             }
+        }
+    }
+
+    /// Waits until the applied snapshot carries every revision the database holds now and is
+    /// admissible at the fixture clock's now. Events only wake the check: the feed still holds
+    /// reloads published earlier (the startup `FullLoaded` first), so a matching event alone does
+    /// not prove that a later write was applied.
+    async fn caught_up(&mut self, fx: &Fx) {
+        let mut conn = fx.h.pool.acquire().await.unwrap();
+        let target = read_all(&mut conn).await.unwrap();
+        drop(conn);
+        while !(self.handle.load().revisions == target
+            && self
+                .handle
+                .is_admissible(fx.clock.now(), self.config_deadline))
+        {
+            tokio::time::timeout(Duration::from_secs(10), self.events.recv())
+                .await
+                .unwrap()
+                .unwrap();
         }
     }
 
@@ -531,9 +554,19 @@ async fn rotating_key_authenticates_until_grace_elapses() {
             .unwrap();
         assert_eq!(run.auth(&old.secret).await.unwrap().key, old.key);
         assert_eq!(run.auth(&new.secret).await.unwrap().key, new.key);
+        // The rotation's reload is applied, so the reloader holds no connection below.
+        run.caught_up(&fx).await;
 
         fx.clock
             .advance(SignedDuration::from_hours(24) + SignedDuration::from_secs(1));
+        // Last confirmed a day ago: not admissible until the next reload confirms it.
+        assert_eq!(run.auth(&old.secret).await, Err(AuthError::NotReady));
+        // Hold the reload that follows the lifecycle change: it reads `model_groups`.
+        let mut blocker = fx.h.pool.begin().await.unwrap();
+        sqlx::query!("LOCK TABLE model_groups IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
         let (lock, lease) = fx.lease().await;
         let applied = fx
             .repo
@@ -548,13 +581,9 @@ async fn rotating_key_authenticates_until_grace_elapses() {
             .unwrap();
         lock.close().await;
         assert!(applied);
-        run.next_event(|e| {
-            matches!(
-                e,
-                ReloaderEvent::PartialLoaded(_) | ReloaderEvent::FullLoaded(_)
-            )
-        })
-        .await;
+        assert_eq!(run.auth(&old.secret).await, Err(AuthError::NotReady));
+        blocker.rollback().await.unwrap();
+        run.caught_up(&fx).await;
         assert_eq!(run.auth(&old.secret).await, Err(AuthError::Unauthenticated));
         assert_eq!(run.auth(&new.secret).await.unwrap().key, new.key);
         run.stop().await;
