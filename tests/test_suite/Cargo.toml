@@ -77,6 +77,7 @@ base64.workspace = true
 zeroize.workspace = true
 hyper = { workspace = true, features = ["client", "http2"] }
 hyper-util.workspace = true
+http-body-util.workspace = true
 
 [lints]
 workspace = true

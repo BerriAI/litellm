@@ -22,3 +22,10 @@ litellm-domain.workspace = true
 litellm-ports.workspace = true
 litellm-infra-catalog.workspace = true
 litellm-infra-http.workspace = true
+hdrhistogram.workspace = true
+hyper = { workspace = true, features = ["client"] }
+hyper-util.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+humantime.workspace = true
