@@ -24,7 +24,8 @@ const MAX_JITTER_PERMILLE: u16 = 2 * NO_JITTER_PERMILLE;
 ///
 /// The backoff `min(base × 2^attempt, max)` is scaled by `(1000 ± d) / 1000`, where the caller's
 /// uniform draw `jitter_permille ∈ [0, 2000]` encodes `d = jitter_permille − 1000` (larger draws
-/// clamp to 2000). A `retry_after` from the upstream is a floor on the result.
+/// clamp to 2000). Jitter applies after the cap, so the result ranges over `[0, 2 × max_ms]` and
+/// can exceed `max_ms`. A `retry_after` from the upstream is a floor on the result.
 pub fn next_delay(
     policy: &RetryPolicy,
     class: UpstreamErrorClass,
