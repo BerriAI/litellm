@@ -16,7 +16,8 @@ use crate::jobs::fence;
 
 /// `BEGIN` + the fence + one statement. The statement locks, oldest end first and skipping rows
 /// locked elsewhere (`SKIP LOCKED`), up to `limit` operations that are final, ended before both
-/// `clock_timestamp() − older_than` and the first attached monthly `spend_events` partition (so
+/// `now() − older_than` (the transaction timestamp, stable, so the bound is an index condition)
+/// and the first attached monthly `spend_events` partition (so
 /// `event_at ≤ terminal_at` also precedes it: its month was dropped past retention; checked
 /// too, and no partition at all archives nothing) and whose spend event is gone. Ordering by
 /// `terminal_at` follows the partial index `billing_operations_terminal`, so `LIMIT` stops at
@@ -50,7 +51,7 @@ pub(super) async fn archive_batch(
              SELECT o.id
                FROM billing_operations o
               WHERE o.state IN ('settled', 'cancelled')
-                AND o.terminal_at < LEAST(clock_timestamp() - $1::bigint * interval '1 microsecond',
+                AND o.terminal_at < LEAST(now() - $1::bigint * interval '1 microsecond',
                                           (SELECT from_at FROM kept))
                 AND o.event_at < (SELECT from_at FROM kept)
                 AND NOT EXISTS (SELECT 1 FROM spend_events s
