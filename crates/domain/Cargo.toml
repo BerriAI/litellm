@@ -21,5 +21,7 @@ sha2.workspace = true
 hex.workspace = true
 ipnet.workspace = true
 subtle.workspace = true
+uuid.workspace = true
+base64.workspace = true
 zeroize.workspace = true
 litellm-util.workspace = true
