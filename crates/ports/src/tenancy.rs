@@ -282,7 +282,8 @@ pub trait TenancyRepo: Send + Sync {
     ) -> impl Future<Output = Result<(), TenancyError>> + Send;
 
     /// Replaces the policy if the entity is still at `expected_version` (else `Conflict`) and
-    /// returns the new version.
+    /// returns the new version. A key's policy is its lineage's: it is written on the lineage
+    /// root row, versioned by the root's `limit_version` (E-FR-2).
     fn set_limit_policy(
         &self,
         audit: &AuditEntry,

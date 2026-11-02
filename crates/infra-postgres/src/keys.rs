@@ -432,9 +432,9 @@ async fn audit_and_bump(
 }
 
 /// Copies `predecessor` into the successor `new_id`: same organization, team, project, owner,
-/// bound role and settings, the same lineage root (the key-level budget accounts and rate-limit
-/// counters stay the lineage's, E-FR-1 ②) and the same version (so the copied policy is not older
-/// than the copies it already wrote). `secret` and `issued_at` are set for a rotation (state
+/// bound role and settings, and the same lineage root (the key-level budget accounts and
+/// rate-limit counters stay the lineage's, E-FR-1 ②). The limit policy is not copied: it lives on
+/// the lineage root row only (E-FR-2). `secret` and `issued_at` are set for a rotation (state
 /// `active`, `next_rotation_at` restarts) and absent for a pending claim (`claim_expires_at`); a
 /// predecessor that already has a pending claim keeps it (`false`).
 async fn insert_successor(
@@ -453,18 +453,18 @@ async fn insert_successor(
         None => (None, None, None),
     };
     let inserted = sqlx::query_scalar!(
-        "INSERT INTO api_keys (id, lineage_root_id, version, org_id, team_id, project_id, state,
+        "INSERT INTO api_keys (id, lineage_root_id, org_id, team_id, project_id, state,
                                owner_user_id, owner_service_account_id, bound_role, name,
                                key_hash, key_prefix, issued_at, scopes, allowed_models,
-                               allowed_tags, default_tags, end_user_sources, limit_policy,
-                               priority_class, kind, origin, expires_at, predecessor_key_id,
-                               claim_expires_at, rotation_interval_s, next_rotation_at)
-         SELECT $1, lineage_root_id, version, org_id, team_id, project_id,
+                               allowed_tags, default_tags, end_user_sources, priority_class, kind,
+                               origin, expires_at, predecessor_key_id, claim_expires_at,
+                               rotation_interval_s, next_rotation_at)
+         SELECT $1, lineage_root_id, org_id, team_id, project_id,
                 CASE WHEN $4::bigint IS NULL THEN 'pending_claim' ELSE 'active' END,
                 owner_user_id, owner_service_account_id, bound_role, name, $2, $3,
                 timestamptz 'epoch' + $4::bigint * interval '1 microsecond',
                 scopes, allowed_models, allowed_tags, default_tags, end_user_sources,
-                limit_policy, priority_class, kind, origin, expires_at, id,
+                priority_class, kind, origin, expires_at, id,
                 timestamptz 'epoch' + $5::bigint * interval '1 microsecond', rotation_interval_s,
                 timestamptz 'epoch' + $4::bigint * interval '1 microsecond'
                   + rotation_interval_s * interval '1 second'

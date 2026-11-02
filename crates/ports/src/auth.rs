@@ -44,8 +44,10 @@ pub struct KeyRecord {
     pub end_user_sources: Vec<EndUserSource>,
     /// The key's priority class (D14; the team's class wins).
     pub priority_class: Option<String>,
+    /// The lineage's key limit, read from the lineage root row (E-FR-2): every key of a lineage
+    /// presents the same policy and `limit_version` for the shared key-scope accounts.
     pub limit_policy: Option<LimitPolicy>,
-    pub version: u64,
+    pub limit_version: u64,
     pub expires_at: Option<Timestamp>,
     /// Set while `rotating`: the predecessor authenticates until then (D27).
     pub grace_until: Option<Timestamp>,

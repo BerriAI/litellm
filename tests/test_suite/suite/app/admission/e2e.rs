@@ -53,6 +53,7 @@ use litellm_ports::billing::{BillingError, BillingRepo, OperationKey, SettleItem
 use litellm_ports::config::ConfigScope;
 use litellm_ports::keys::Issued;
 use litellm_ports::limits::{ConcurrencyLimiter, LimitKind};
+use litellm_ports::tenancy::LimitTarget;
 use litellm_test_suite::env::TestEnv;
 use litellm_test_suite::pg::{terminate_own_backends, test_pool_sizes};
 use litellm_test_suite::redis::{TestRedis, kill_client, unlink_case_keys};
@@ -2994,6 +2995,95 @@ async fn settlement_after_a_lost_lease_goes_through_evidence() {
         }
         assert_eq!(s.state(ops[1]).await, "uncertain");
         permits_become(&s, &s.team_scope(), 0).await;
+        s.close().await;
+    })
+    .await;
+}
+
+/// E-FR-2 (review R1): the key limit is the lineage's, stored on the root row. With a pending
+/// successor, a limit edit through the successor, then a block and unblock of the predecessor
+/// (which bump only its row `version`), an admission through the predecessor presents the
+/// edited limit at the lineage's `limit_version`: the shared account keeps the edited copy and
+/// refuses what it cannot hold.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn state_changes_never_revert_a_lineage_limit_edit() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_lineage_limit",
+            Setup {
+                team_policy: Some(team_limits()),
+                key_policy: Some(policy(Some(monthly("10.00")), None)),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        s.service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        s.service
+            .settle(t, vec![s.item(op, "0.01")], 700)
+            .await
+            .unwrap();
+
+        let (lock, lease) = s.fx.lease().await;
+        let successor = s.fx.pending(&lease, s.key.key).await;
+        lock.close().await;
+        let edited =
+            s.fx.h
+                .tenancy
+                .set_limit_policy(
+                    &s.fx.h.root,
+                    LimitTarget::Key(successor),
+                    Some(policy(Some(monthly("0.03")), None)),
+                    1,
+                )
+                .await;
+        assert_eq!(edited, Ok(2));
+        s.fx.keys.block(&s.fx.admin, s.key.key).await.unwrap();
+        s.fx.keys.unblock(&s.fx.admin, s.key.key).await.unwrap();
+
+        let predecessor = s
+            .running
+            .auth_until(&s.key.secret, Duration::from_secs(5), |r| {
+                r.as_ref().is_ok_and(|p| p.facts.key.policy_version == 2)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            predecessor.facts.key.policy,
+            Some(policy(Some(monthly("0.03")), None))
+        );
+        let failure = s
+            .service
+            .admit(&predecessor, AdmissionShape::CALL, s.plan(None))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failure,
+            AdmissionFailure::BudgetExceeded {
+                scope: s.key_scope()
+            }
+        );
+        let copy = sqlx::query!(
+            "SELECT hard_limit, policy_version FROM budget_accounts
+              WHERE scope_kind = 'key' AND scope_id = $1 AND resource_kind IS NULL",
+            s.key.key.to_string()
+        )
+        .fetch_one(&s.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (copy.hard_limit, copy.policy_version),
+            (Some(Decimal::new(3, 2)), 2)
+        );
         s.close().await;
     })
     .await;

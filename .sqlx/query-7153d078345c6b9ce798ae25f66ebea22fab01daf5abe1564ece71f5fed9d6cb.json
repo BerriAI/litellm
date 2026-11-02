@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT k.id, k.lineage_root_id, k.org_id, k.team_id, k.project_id,\n                  k.key_hash AS \"key_hash!\", k.state,\n                  k.block_reasons, k.scopes, k.allowed_models, k.allowed_tags, k.default_tags,\n                  k.end_user_sources, k.priority_class, k.limit_policy, k.version,\n                  k.bound_role, k.owner_user_id, k.owner_service_account_id,\n                  (extract(epoch from k.expires_at) * 1000000)::bigint AS \"expires_us\",\n                  (extract(epoch from k.grace_until) * 1000000)::bigint AS \"grace_us\",\n                  (o.deleted_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL)\n                      AS \"scope_live!\",\n                  t.blocked AS \"team_blocked!\",\n                  u.status AS \"user_status?\", u.platform_role AS \"user_role?\",\n                  sa.status AS \"sa_status?\"\n             FROM api_keys k\n             JOIN organizations o ON o.id = k.org_id\n             JOIN teams t ON t.id = k.team_id\n             LEFT JOIN projects p ON p.id = k.project_id\n             LEFT JOIN users u ON u.id = k.owner_user_id AND u.deleted_at IS NULL\n             LEFT JOIN service_accounts sa\n                    ON sa.id = k.owner_service_account_id AND sa.deleted_at IS NULL\n            WHERE k.key_hash = $1 AND k.deleted_at IS NULL",
+  "query": "SELECT k.id, k.lineage_root_id, k.org_id, k.team_id, k.project_id,\n                  k.key_hash AS \"key_hash!\", k.state,\n                  k.block_reasons, k.scopes, k.allowed_models, k.allowed_tags, k.default_tags,\n                  k.end_user_sources, k.priority_class, r.limit_policy, r.limit_version,\n                  k.bound_role, k.owner_user_id, k.owner_service_account_id,\n                  (extract(epoch from k.expires_at) * 1000000)::bigint AS \"expires_us\",\n                  (extract(epoch from k.grace_until) * 1000000)::bigint AS \"grace_us\",\n                  (o.deleted_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL)\n                      AS \"scope_live!\",\n                  t.blocked AS \"team_blocked!\",\n                  u.status AS \"user_status?\", u.platform_role AS \"user_role?\",\n                  sa.status AS \"sa_status?\"\n             FROM api_keys k\n             JOIN api_keys r ON r.id = k.lineage_root_id\n             JOIN organizations o ON o.id = k.org_id\n             JOIN teams t ON t.id = k.team_id\n             LEFT JOIN projects p ON p.id = k.project_id\n             LEFT JOIN users u ON u.id = k.owner_user_id AND u.deleted_at IS NULL\n             LEFT JOIN service_accounts sa\n                    ON sa.id = k.owner_service_account_id AND sa.deleted_at IS NULL\n            WHERE k.key_hash = $1 AND k.deleted_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -80,7 +80,7 @@
       },
       {
         "ordinal": 15,
-        "name": "version",
+        "name": "limit_version",
         "type_info": "Int8"
       },
       {
@@ -168,5 +168,5 @@
       false
     ]
   },
-  "hash": "9902aacd07138178833c4e933f3a7c7b8d6c06ef7c439a9cbb8dcfe78ced109e"
+  "hash": "7153d078345c6b9ce798ae25f66ebea22fab01daf5abe1564ece71f5fed9d6cb"
 }

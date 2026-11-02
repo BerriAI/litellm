@@ -610,7 +610,7 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
             ScopeKind::Key,
             key.lineage_root.to_string(),
             &key.limit_policy,
-            key.version,
+            key.limit_version,
             false,
             models.resolve(&key.allowed_models),
         ),

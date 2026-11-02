@@ -136,7 +136,7 @@ async fn lookup(
         r#"SELECT k.id, k.lineage_root_id, k.org_id, k.team_id, k.project_id,
                   k.key_hash AS "key_hash!", k.state,
                   k.block_reasons, k.scopes, k.allowed_models, k.allowed_tags, k.default_tags,
-                  k.end_user_sources, k.priority_class, k.limit_policy, k.version,
+                  k.end_user_sources, k.priority_class, r.limit_policy, r.limit_version,
                   k.bound_role, k.owner_user_id, k.owner_service_account_id,
                   (extract(epoch from k.expires_at) * 1000000)::bigint AS "expires_us",
                   (extract(epoch from k.grace_until) * 1000000)::bigint AS "grace_us",
@@ -146,6 +146,7 @@ async fn lookup(
                   u.status AS "user_status?", u.platform_role AS "user_role?",
                   sa.status AS "sa_status?"
              FROM api_keys k
+             JOIN api_keys r ON r.id = k.lineage_root_id
              JOIN organizations o ON o.id = k.org_id
              JOIN teams t ON t.id = k.team_id
              LEFT JOIN projects p ON p.id = k.project_id
@@ -206,7 +207,7 @@ async fn lookup(
             end_user_sources: end_user_sources(r.end_user_sources.as_deref())?,
             priority_class: r.priority_class,
             limit_policy: policy(r.limit_policy)?,
-            version: unsigned("api_keys.version", r.version)?,
+            limit_version: unsigned("api_keys.limit_version", r.limit_version)?,
             expires_at: ts(r.expires_us)?,
             grace_until: ts(r.grace_us)?,
         },

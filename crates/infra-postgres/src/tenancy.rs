@@ -1553,18 +1553,18 @@ async fn limit_cas(
                SELECT cur.org_id AS "org!", cur.id AS "owner!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
             id
         ),
-        // A key's accounts belong to its lineage (E-FR-1 ②): its new version is above every
-        // version of the lineage, so the account copies adopt the newest write of any of its keys.
+        // A key's limit is its lineage's (E-FR-2): the write goes to the lineage root row under
+        // `FOR UPDATE` (writes through any key of one lineage serialize) and bumps its
+        // `limit_version`, which state changes never touch; `expected` is that version.
         LimitTarget::Key(id) => cas!(
-            r#"WITH cur AS (SELECT id, org_id, lineage_root_id, version, limit_policy FROM api_keys
-                             WHERE id = $1 AND deleted_at IS NULL FOR UPDATE),
+            r#"WITH cur AS (SELECT r.id, r.org_id, r.limit_version, r.limit_policy
+                              FROM api_keys k JOIN api_keys r ON r.id = k.lineage_root_id
+                             WHERE k.id = $1 AND k.deleted_at IS NULL FOR UPDATE OF r),
                     upd AS (UPDATE api_keys e SET limit_policy = $2,
-                                   version = (SELECT max(l.version) FROM api_keys l
-                                               WHERE l.lineage_root_id = cur.lineage_root_id) + 1,
-                                   updated_at = now()
-                              FROM cur WHERE e.id = cur.id AND cur.version = $3
-                            RETURNING e.version)
-               SELECT cur.org_id AS "org!", cur.lineage_root_id AS "owner!", cur.limit_policy AS old, (SELECT version FROM upd) AS updated FROM cur"#,
+                                   limit_version = e.limit_version + 1, updated_at = now()
+                              FROM cur WHERE e.id = cur.id AND cur.limit_version = $3
+                            RETURNING e.limit_version)
+               SELECT cur.org_id AS "org!", cur.id AS "owner!", cur.limit_policy AS old, (SELECT limit_version FROM upd) AS updated FROM cur"#,
             id
         ),
         LimitTarget::Membership(id) => cas!(
