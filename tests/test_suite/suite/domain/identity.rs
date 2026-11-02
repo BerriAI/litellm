@@ -96,6 +96,7 @@ fn ipv4_mapped_addresses_match_ipv4_proxies() {
 
 mod providers_mapping_login {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::LazyLock;
 
     use litellm_domain::authz::{Role, RoleGrant, RoleScope};
     use litellm_domain::identity::login::{
@@ -896,6 +897,13 @@ mod providers_mapping_login {
 
     const NONE: &[String] = &[];
     static NO_POLICIES: BTreeMap<OrgId, OrgAuthPolicy> = BTreeMap::new();
+    static OPEN_POLICIES: LazyLock<BTreeMap<OrgId, OrgAuthPolicy>> = LazyLock::new(|| {
+        let open = OrgAuthPolicy {
+            sso_enforced: false,
+            allowed_providers: vec![],
+        };
+        BTreeMap::from([(org(1), open.clone()), (org(2), open)])
+    });
 
     fn facts(method: LoginMethod) -> LoginFacts<'static> {
         LoginFacts {
@@ -909,7 +917,7 @@ mod providers_mapping_login {
             allowed_email_domains: NONE,
             required_groups: NONE,
             groups: NONE,
-            org_policies: &NO_POLICIES,
+            org_policies: &OPEN_POLICIES,
             user_is_platform_admin: false,
         }
     }
@@ -969,6 +977,8 @@ mod providers_mapping_login {
         let o1_enforced_p3 = BTreeMap::from([(o1, enforced_p3.clone())]);
         let o1_listed_p3 = BTreeMap::from([(o1, listed_p3)]);
         let o1_enforced_any = BTreeMap::from([(o1, enforced_any)]);
+        let o1_open_o2_enforced_p3 =
+            BTreeMap::from([(o1, OPEN_POLICIES[&o1].clone()), (o2, enforced_p3.clone())]);
         let o2_enforced_p3 = BTreeMap::from([(o2, enforced_p3)]);
 
         let cases: Vec<(&str, LoginFacts<'_>, Result<LoginPlan, LoginDenied>)> = vec![
@@ -1260,7 +1270,82 @@ mod providers_mapping_login {
                 "another org's policy does not apply",
                 LoginFacts {
                     linked_user: active,
-                    org_policies: &o2_enforced_p3,
+                    org_policies: &o1_open_o2_enforced_p3,
+                    ..facts(platform)
+                },
+                Ok(P::Existing(user(7))),
+            ),
+            // A policy the caller did not load fails closed (E-T5-2 ①).
+            (
+                "existing user with no loaded policy",
+                LoginFacts {
+                    linked_user: active,
+                    org_policies: &NO_POLICIES,
+                    ..facts(org_sso)
+                },
+                Err(D::PolicyUnavailable),
+            ),
+            (
+                "existing user on a platform provider with no loaded policy",
+                LoginFacts {
+                    linked_user: active,
+                    org_policies: &NO_POLICIES,
+                    ..facts(platform)
+                },
+                Err(D::PolicyUnavailable),
+            ),
+            (
+                "local password with no loaded policy",
+                LoginFacts {
+                    linked_user: active,
+                    org_policies: &NO_POLICIES,
+                    ..facts(LoginMethod::LocalPassword)
+                },
+                Err(D::PolicyUnavailable),
+            ),
+            (
+                "invitation link with no loaded policy",
+                LoginFacts {
+                    invitation: invite(o2, Some(o2)),
+                    org_policies: &NO_POLICIES,
+                    ..facts(platform)
+                },
+                Err(D::PolicyUnavailable),
+            ),
+            (
+                "org invitation link with no loaded policy",
+                LoginFacts {
+                    invitation: invite(o1, Some(o1)),
+                    verified_domain_org: Some(o1),
+                    org_policies: &NO_POLICIES,
+                    ..facts(org_sso)
+                },
+                Err(D::PolicyUnavailable),
+            ),
+            (
+                "org jit with no loaded policy",
+                LoginFacts {
+                    jit_enabled: true,
+                    verified_domain_org: Some(o1),
+                    org_policies: &NO_POLICIES,
+                    ..facts(org_sso)
+                },
+                Err(D::PolicyUnavailable),
+            ),
+            (
+                "platform jit needs no org policy",
+                LoginFacts {
+                    jit_enabled: true,
+                    org_policies: &NO_POLICIES,
+                    ..facts(platform)
+                },
+                Ok(P::JitPlatform),
+            ),
+            (
+                "user without home org needs no org policy",
+                LoginFacts {
+                    linked_user: linked(UserStatus::Active, None),
+                    org_policies: &NO_POLICIES,
                     ..facts(platform)
                 },
                 Ok(P::Existing(user(7))),
@@ -1401,6 +1486,32 @@ mod providers_mapping_login {
         for (name, f, want) in cases {
             assert_eq!(decide_login(&f), want, "{name}");
         }
+    }
+
+    #[test]
+    fn org_auth_policy_reads_the_database_default() {
+        let parse = |v: Value| serde_json::from_value::<OrgAuthPolicy>(v);
+        let open = OrgAuthPolicy {
+            sso_enforced: false,
+            allowed_providers: vec![],
+        };
+        assert_eq!(parse(json!({})).unwrap(), open);
+        assert_eq!(
+            parse(json!({"sso_enforced": true})).unwrap(),
+            OrgAuthPolicy {
+                sso_enforced: true,
+                ..open.clone()
+            }
+        );
+        let p = provider(3);
+        assert_eq!(
+            parse(json!({"allowed_providers": [p.to_string()]})).unwrap(),
+            OrgAuthPolicy {
+                allowed_providers: vec![p],
+                ..open
+            }
+        );
+        assert!(parse(json!({"sso_enforced": true, "local_login": false})).is_err());
     }
 
     #[test]

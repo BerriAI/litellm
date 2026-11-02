@@ -78,9 +78,9 @@ pub struct InvitationMatch {
     pub user_home_org: Option<OrgId>,
 }
 
-/// `organizations.auth_policy` (§8.21.10).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// `organizations.auth_policy` (§8.21.10); the column default `{}` is the open policy.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct OrgAuthPolicy {
     pub sso_enforced: bool,
     pub allowed_providers: Vec<IdentityProviderId>,
@@ -110,9 +110,10 @@ pub struct LoginFacts<'a> {
     pub allowed_email_domains: &'a [String],
     pub required_groups: &'a [String],
     pub groups: &'a [String],
-    /// `organizations.auth_policy` of every organization that has one among the user's home
-    /// organization, the invitation's organization and the provider's organization; the domain
-    /// picks the one that applies.
+    /// `organizations.auth_policy` of the user's home organization, the invitation's organization
+    /// and the provider's organization, all of which the caller must load (the column is never
+    /// NULL); the domain picks the one that applies, and a missing one denies the login
+    /// (`PolicyUnavailable`, E-T5-2).
     pub org_policies: &'a BTreeMap<OrgId, OrgAuthPolicy>,
     pub user_is_platform_admin: bool,
 }
@@ -141,6 +142,8 @@ pub enum LoginDenied {
     PolicyRequiresOtherProvider,
     #[error("organization policy disables local login")]
     LocalLoginDisabledByPolicy,
+    #[error("organization auth policy was not loaded")]
+    PolicyUnavailable,
 }
 
 /// Link (step 1), else invitation or JIT (step 2), then the provider and organization gates
@@ -222,18 +225,24 @@ fn admitted(f: &LoginFacts<'_>, plan: &LoginPlan) -> Result<(), LoginDenied> {
     if f.user_is_platform_admin {
         return Ok(());
     }
-    let policy = policy_org(f, plan).and_then(|org| f.org_policies.get(&org));
-    match (policy, f.method) {
-        (Some(policy), LoginMethod::LocalPassword) if policy.sso_enforced => {
+    let Some(org) = policy_org(f, plan) else {
+        return Ok(());
+    };
+    let policy = f
+        .org_policies
+        .get(&org)
+        .ok_or(LoginDenied::PolicyUnavailable)?;
+    match f.method {
+        LoginMethod::LocalPassword if policy.sso_enforced => {
             Err(LoginDenied::LocalLoginDisabledByPolicy)
         }
-        (Some(policy), LoginMethod::Sso { provider, .. })
+        LoginMethod::Sso { provider, .. }
             if !policy.allowed_providers.is_empty()
                 && !policy.allowed_providers.contains(&provider) =>
         {
             Err(LoginDenied::PolicyRequiresOtherProvider)
         }
-        (Some(_) | None, LoginMethod::LocalPassword | LoginMethod::Sso { .. }) => Ok(()),
+        LoginMethod::LocalPassword | LoginMethod::Sso { .. } => Ok(()),
     }
 }
 
