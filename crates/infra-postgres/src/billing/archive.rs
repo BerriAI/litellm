@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use litellm_ports::billing::BillingError;
-use litellm_ports::jobs::LeaderLease;
+use litellm_ports::jobs::{JobError, LeaderLease};
 use sqlx::PgPool;
 
 use super::{Statements, persistence};
@@ -14,10 +14,13 @@ use crate::error::DbError;
 use crate::ids::duration_to_micros;
 use crate::jobs::fence;
 
-/// `BEGIN` + the fence + one statement. The statement locks, in id order and skipping rows
-/// locked elsewhere (`SKIP LOCKED`), up to `limit` operations that are final, ended before
-/// `clock_timestamp() − older_than`, whose `event_at` precedes every attached monthly
-/// `spend_events` partition (its month was dropped past retention) and whose spend event is gone;
+/// `BEGIN` + the fence + one statement. The statement locks, oldest end first and skipping rows
+/// locked elsewhere (`SKIP LOCKED`), up to `limit` operations that are final, ended before both
+/// `clock_timestamp() − older_than` and the first attached monthly `spend_events` partition (so
+/// `event_at ≤ terminal_at` also precedes it: its month was dropped past retention; checked
+/// too, and no partition at all archives nothing) and whose spend event is gone. Ordering by
+/// `terminal_at` follows the partial index `billing_operations_terminal`, so `LIMIT` stops at
+/// the last eligible row instead of sorting every final operation (E-T12-1);
 /// it deletes their reservations and rows and writes one archive row (`request_month` = the
 /// request ULID's UTC month, D23) and one tombstone each. Returns how many moved.
 pub(super) async fn archive_batch(
@@ -31,7 +34,10 @@ pub(super) async fn archive_batch(
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;
     n.sent();
-    fence(&mut tx, lease).await.map_err(BillingError::Fenced)?;
+    fence(&mut tx, lease).await.map_err(|e| match e {
+        fenced @ JobError::Fenced { .. } => BillingError::Fenced(fenced),
+        other => persistence(other),
+    })?;
     n.sent_lock();
     let archived = sqlx::query_scalar!(
         r#"WITH kept AS (
@@ -44,11 +50,12 @@ pub(super) async fn archive_batch(
              SELECT o.id
                FROM billing_operations o
               WHERE o.state IN ('settled', 'cancelled')
-                AND o.terminal_at < clock_timestamp() - $1::bigint * interval '1 microsecond'
+                AND o.terminal_at < LEAST(clock_timestamp() - $1::bigint * interval '1 microsecond',
+                                          (SELECT from_at FROM kept))
                 AND o.event_at < (SELECT from_at FROM kept)
                 AND NOT EXISTS (SELECT 1 FROM spend_events s
                                  WHERE s.event_at = o.event_at AND s.event_id = o.event_id)
-              ORDER BY o.id
+              ORDER BY o.terminal_at
               LIMIT $2
                 FOR UPDATE OF o SKIP LOCKED),
            released AS (

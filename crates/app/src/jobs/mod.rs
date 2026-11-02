@@ -170,4 +170,6 @@ mod archive;
 mod partitions;
 
 pub use archive::{BillingArchive, DEFAULT_ARCHIVE_AGE, DEFAULT_ARCHIVE_BATCH};
-pub use partitions::{DEFAULT_AHEAD_MONTHS, DEFAULT_RETENTION_MONTHS, PartitionMaintenance};
+pub use partitions::{
+    DEFAULT_AHEAD_MONTHS, DEFAULT_MONTH_MARGIN, DEFAULT_RETENTION_MONTHS, PartitionMaintenance,
+};

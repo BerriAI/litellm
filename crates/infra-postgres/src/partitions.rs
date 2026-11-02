@@ -98,8 +98,9 @@ pub async fn default_rows(conn: &mut PgConnection, t: PartitionedTable) -> Resul
 
 /// `lock_timeout` of the maintenance transactions: `CREATE … PARTITION OF` and `DETACH
 /// PARTITION` lock the parent table, so they must not queue behind (and then block) settlement
-/// writes for long; a timeout fails this run and the next run retries (D23).
-const MAINTENANCE_LOCK_TIMEOUT: &str = "5s";
+/// writes for long; a timeout fails this run and the next run retries (D23). Interim constant
+/// until Task 23b makes it configurable (E-T12-1).
+const MAINTENANCE_LOCK_TIMEOUT: &str = "500ms";
 
 /// [`PartitionMaintenanceRepo`] over the jobs pool. Each write is one transaction that starts
 /// with the lease's fence; its span (`partitions.ensure_txn`, `partitions.drop_txn`,

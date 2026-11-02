@@ -61,10 +61,12 @@ pub struct BillingConfig {
     pub lease_ttl: Duration,
 }
 
-/// [`BillingRepo`] over the admission pool.
+/// [`BillingRepo`] over the admission pool; the archive job runs on the jobs pool so it never
+/// holds admission connections (E-T12-1).
 #[derive(Debug, Clone)]
 pub struct PgBillingRepo {
     pool: PgPool,
+    jobs: PgPool,
     cfg: BillingConfig,
 }
 
@@ -72,6 +74,7 @@ impl PgBillingRepo {
     pub fn new(pools: &PgPools, cfg: BillingConfig) -> PgBillingRepo {
         PgBillingRepo {
             pool: pools.admission().clone(),
+            jobs: pools.jobs().clone(),
             cfg,
         }
     }
@@ -419,7 +422,7 @@ impl BillingRepo for PgBillingRepo {
     ) -> Result<u64, BillingError> {
         let span = txn_span!("billing.archive_txn");
         let mut n = Statements::default();
-        let result = archive::archive_batch(&self.pool, lease, older_than, limit, &mut n)
+        let result = archive::archive_batch(&self.jobs, lease, older_than, limit, &mut n)
             .instrument(span.clone())
             .await;
         n.record(&span);

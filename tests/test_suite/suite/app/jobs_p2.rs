@@ -85,7 +85,7 @@ use jiff::{Timestamp, ToSpan};
 use litellm_app::SystemClock;
 use litellm_app::jobs::{
     BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_AGE, DEFAULT_ARCHIVE_BATCH,
-    DEFAULT_RETENTION_MONTHS, PartitionMaintenance,
+    DEFAULT_MONTH_MARGIN, DEFAULT_RETENTION_MONTHS, PartitionMaintenance,
 };
 use litellm_domain::billing::{BillingOpState, SettlementBasis};
 use litellm_domain::ids::{OperationId, UserId};
@@ -97,6 +97,7 @@ use litellm_infra_postgres::partitions::PgPartitionMaintenance;
 use litellm_ports::billing::{
     AdmissionBatch, AdmitError, BillingError, BillingRepo, SettleOutcome, SettlementBatch,
 };
+use litellm_ports::clock::Clock;
 use litellm_ports::jobs::{JobName, LeaderLease};
 use litellm_ports::partitions::{PartitionMaintenanceRepo, PartitionedTable};
 use litellm_test_suite::billing::backdate_admitted_operation;
@@ -195,12 +196,31 @@ fn maintenance(
     l: &Ledger,
     retention_months: u32,
 ) -> PartitionMaintenance<PgPartitionMaintenance, SystemClock> {
+    maintenance_at(l, retention_months, SystemClock)
+}
+
+/// A clock standing still at one instant (the job reads `now` only through its `Clock`).
+#[derive(Debug, Clone, Copy)]
+struct FixedClock(Timestamp);
+
+impl Clock for FixedClock {
+    fn now(&self) -> Timestamp {
+        self.0
+    }
+}
+
+fn maintenance_at<C: Clock>(
+    l: &Ledger,
+    retention_months: u32,
+    clock: C,
+) -> PartitionMaintenance<PgPartitionMaintenance, C> {
     PartitionMaintenance {
         repo: PgPartitionMaintenance::new(&l.pools),
-        clock: SystemClock,
+        clock,
         ahead_months: DEFAULT_AHEAD_MONTHS,
         retention_months,
         max_bytes: None,
+        month_margin: DEFAULT_MONTH_MARGIN,
     }
 }
 
@@ -347,12 +367,21 @@ async fn default_rows(l: &Ledger) -> i64 {
         .unwrap()
 }
 
-/// An operation settled in January 2020 whose spend-event partition the maintenance job has
-/// since dropped (13-month retention), plus the current partitions of both tables.
-async fn expired_detail_op(l: &Ledger, lease: &LeaderLease) -> (AdmissionBatch, OperationId) {
+/// `count` operations settled in January 2020 whose spend-event partition the maintenance job
+/// has since dropped (13-month retention), plus the current partitions of both tables. They
+/// ended now; [`end_at`] moves an end into the past.
+async fn expired_detail_ops(
+    l: &Ledger,
+    lease: &LeaderLease,
+    count: usize,
+) -> Vec<(AdmissionBatch, OperationId)> {
     attach_past_month(l).await;
-    let b = batch(l, "0.30");
-    let op = settled_op(l, b.clone(), Some(ts("2020-01-15T00:00:00Z")), "0.30").await;
+    let mut ops = Vec::new();
+    for _ in 0..count {
+        let b = batch(l, "0.30");
+        let op = settled_op(l, b.clone(), Some(ts("2020-01-15T00:00:00Z")), "0.30").await;
+        ops.push((b, op));
+    }
     maintenance(l, DEFAULT_RETENTION_MONTHS)
         .run_once(lease)
         .await
@@ -362,6 +391,29 @@ async fn expired_detail_op(l: &Ledger, lease: &LeaderLease) -> (AdmissionBatch, 
             .await
             .contains(&PAST_MONTH.to_owned())
     );
+    ops
+}
+
+/// Moves a final operation's `terminal_at` to `at` (PostgreSQL time cannot be set in a test).
+async fn end_at(l: &Ledger, op: OperationId, at: Timestamp) {
+    let moved = sqlx::query!(
+        "UPDATE billing_operations
+            SET terminal_at = timestamptz 'epoch' + $2::bigint * interval '1 microsecond'
+          WHERE id = $1 AND terminal_at IS NOT NULL",
+        to_uuid(op.ulid()),
+        ts_to_micros(at)
+    )
+    .execute(&l.pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(moved, 1);
+}
+
+/// One expired-detail operation that also ended in January 2020: eligible for the archive.
+async fn archivable_op(l: &Ledger, lease: &LeaderLease) -> (AdmissionBatch, OperationId) {
+    let (b, op) = expired_detail_ops(l, lease, 1).await.remove(0);
+    end_at(l, op, ts("2020-01-16T00:00:00Z")).await;
     (b, op)
 }
 
@@ -582,11 +634,17 @@ async fn archive_moves_old_final_operations() {
         let cap = SpanCapture::install();
         let l = Ledger::open("jobs_p2_archive", 2).await;
         let (lock, pm_lease, _) = leases(&l, "partition_maintenance").await;
-        let (_, old) = expired_detail_op(&l, &pm_lease).await;
+        // Three operations whose January 2020 detail was dropped: two ended in January 2020
+        // (eligible, the older first), one ended now, after the first kept partition starts
+        // (not eligible until that month's detail is dropped too).
+        let expired = expired_detail_ops(&l, &pm_lease, 3).await;
+        let (old, second, late) = (expired[0].1, expired[1].1, expired[2].1);
+        end_at(&l, old, ts("2020-01-16T00:00:00Z")).await;
+        end_at(&l, second, ts("2020-01-17T00:00:00Z")).await;
         let open = uncertain_at(&l, ts("2020-01-20T00:00:00Z")).await;
         let recent = settled_op(&l, batch(&l, "0.10"), None, "0.10").await;
         let before = operation_ids(&l).await;
-        assert_eq!(before.len(), 3);
+        assert_eq!(before.len(), 5);
         let lease = lock
             .try_acquire(JobName("billing_archive"))
             .await
@@ -594,7 +652,7 @@ async fn archive_moves_old_final_operations() {
             .unwrap();
 
         // Not yet past the fence age: nothing moves.
-        let young = archive(&l, DAY);
+        let young = archive(&l, 36_500 * DAY);
         assert_eq!(young.name().0, "billing_archive");
         assert_eq!(young.schedule(), Schedule::Every(DAY));
         assert!(young.admin_only());
@@ -603,13 +661,37 @@ async fn archive_moves_old_final_operations() {
         young.run_once(&lease).await.unwrap();
         assert_eq!(operation_ids(&l).await, before);
 
+        // One per batch, oldest end first; the later-ended, open and recent ones never move.
+        let ids_without = |gone: &[OperationId]| {
+            let gone: Vec<_> = gone.iter().map(|op| to_uuid(op.ulid())).collect();
+            before
+                .iter()
+                .copied()
+                .filter(|id| !gone.contains(id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            l.repo
+                .archive_batch(&lease, Duration::ZERO, 1)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(operation_ids(&l).await, ids_without(&[old]));
+        assert_eq!(
+            l.repo
+                .archive_batch(&lease, Duration::ZERO, 1)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(operation_ids(&l).await, ids_without(&[old, second]));
         archive(&l, Duration::ZERO).run_once(&lease).await.unwrap();
         let remaining = operation_ids(&l).await;
-        assert_eq!(remaining, {
-            let mut ids = vec![to_uuid(open.ulid()), to_uuid(recent.ulid())];
-            ids.sort();
-            ids
-        });
+        assert_eq!(remaining, ids_without(&[old, second]));
+        for kept in [late, open, recent] {
+            assert!(remaining.contains(&to_uuid(kept.ulid())));
+        }
         let old_id = to_uuid(old.ulid());
         let reservations = sqlx::query_scalar!(
             r#"SELECT count(*) AS "n!" FROM budget_reservations WHERE operation_id = $1"#,
@@ -654,10 +736,10 @@ async fn archive_moves_old_final_operations() {
             tombstones[0].settled_amount,
             Some(crate::infra_postgres::billing::dec("0.30"))
         );
-        // BEGIN + fence + the archive statement, one batch per run.
+        // BEGIN + fence + the archive statement per batch.
         assert_eq!(
             statement_counts(&cap, "billing.archive_txn"),
-            vec![counted(3, 0), counted(3, 0)]
+            vec![counted(3, 0); 4]
         );
         lock.release(&lease).await.unwrap();
         lock.release(&pm_lease).await.unwrap();
@@ -674,7 +756,7 @@ async fn replay_after_archive_is_rejected_by_tombstone() {
         let cap = SpanCapture::install();
         let l = Ledger::open("jobs_p2_archive_replay", 2).await;
         let (lock, pm_lease, _) = leases(&l, "partition_maintenance").await;
-        let (admitted, old) = expired_detail_op(&l, &pm_lease).await;
+        let (admitted, old) = archivable_op(&l, &pm_lease).await;
         let lease = lock
             .try_acquire(JobName("billing_archive"))
             .await
@@ -731,7 +813,7 @@ async fn fenced_job_writes_nothing() {
     bounded(async {
         let l = Ledger::open("jobs_p2_fenced", 2).await;
         let (lock, pm_lease, pm_stale) = leases(&l, "partition_maintenance").await;
-        let (_, old) = expired_detail_op(&l, &pm_lease).await;
+        let (_, old) = archivable_op(&l, &pm_lease).await;
         let (archive_lock, archive_lease, archive_stale) = leases(&l, "billing_archive").await;
 
         let fenced = l
@@ -772,6 +854,46 @@ async fn fenced_job_writes_nothing() {
         archive_lock.release(&archive_lease).await.unwrap();
         archive_lock.close().await;
         lock.release(&pm_lease).await.unwrap();
+        lock.close().await;
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn size_cap_keeps_the_previous_month_just_after_month_start() {
+    bounded(async {
+        let l = Ledger::open("jobs_p2_size_cap_margin", 2).await;
+        let (lock, lease, _) = leases(&l, "partition_maintenance").await;
+        attach_past_month(&l).await;
+        attach_past_month_2(&l).await;
+        raw_spend_event(&l, ts("2020-01-10T00:00:00Z")).await;
+        raw_spend_event(&l, ts("2020-02-10T00:00:00Z")).await;
+
+        // Half an hour into March 2020 an admission begun in February may still be committing:
+        // February stays, only January goes.
+        let mut job = maintenance_at(&l, 1200, FixedClock(ts("2020-03-01T00:30:00Z")));
+        job.max_bytes = Some(1);
+        job.run_once(&lease).await.unwrap();
+        let parts = attached(&l, PartitionedTable::SpendEvents).await;
+        assert!(!parts.contains(&PAST_MONTH.to_owned()), "{parts:?}");
+        assert!(
+            parts.contains(&"spend_events_p202002".to_owned()),
+            "{parts:?}"
+        );
+
+        // Past the margin, February is due as well.
+        let mut job = maintenance_at(&l, 1200, FixedClock(ts("2020-03-01T01:30:00Z")));
+        job.max_bytes = Some(1);
+        job.run_once(&lease).await.unwrap();
+        let parts = attached(&l, PartitionedTable::SpendEvents).await;
+        assert!(
+            !parts.contains(&"spend_events_p202002".to_owned()),
+            "{parts:?}"
+        );
+        assert_eq!(parts, months_ahead(PartitionedTable::SpendEvents));
+        lock.release(&lease).await.unwrap();
         lock.close().await;
         l.close().await;
     })
