@@ -268,6 +268,18 @@ pub fn unit_upper_bound(unit: BoundUnit, inp: &BoundInputs) -> Result<Quantity, 
     }
 }
 
+/// The output cap a request reserves and sends upstream (appendix A.3.3.1 D-T3): the request's
+/// `max_tokens`, else the model group's `default_max_output_tokens`, else the served model's
+/// context (output) capacity; with none of them the output is unboundable, so a hard-budget
+/// scope rejects the call.
+pub fn output_cap(
+    max_tokens: Option<u64>,
+    group_default: Option<u64>,
+    context_capacity: Option<u64>,
+) -> Result<u64, Unboundable> {
+    BoundUnit::OutputText.need(max_tokens.or(group_default).or(context_capacity))
+}
+
 /// `output_cap x n`, the output the request can produce.
 fn output_tokens(unit: BoundUnit, inp: &BoundInputs) -> Result<u64, Unboundable> {
     let cap = unit.need(inp.output_cap)?;
