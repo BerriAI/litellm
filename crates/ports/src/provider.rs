@@ -55,6 +55,11 @@ impl Protocol {
     }
 }
 
+const _: () = assert!(
+    Protocol::ALL.len() <= u8::BITS as usize,
+    "ProtocolSet is one bit per protocol"
+);
+
 /// A set of protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct ProtocolSet(u8);
@@ -161,7 +166,7 @@ impl fmt::Debug for ResolvedCredentials {
 
 /// The upstream request body after freezing: the `litellm` object is removed and the tightened
 /// output cap is written. Large fields stay raw JSON (§5.3), so no `serde_json::Value` tree.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum FrozenBody {
     Chat(chat::Request),
     Messages(messages::Request),
@@ -170,10 +175,28 @@ pub enum FrozenBody {
     Responses(responses::Request),
 }
 
+impl FrozenBody {
+    pub fn protocol(&self) -> Protocol {
+        match self {
+            FrozenBody::Chat(_) => Protocol::Chat,
+            FrozenBody::Messages(_) => Protocol::Messages,
+            FrozenBody::Completions(_) => Protocol::TextCompletion,
+            FrozenBody::Embeddings(_) => Protocol::Embeddings,
+            FrozenBody::Responses(_) => Protocol::Responses,
+        }
+    }
+}
+
+// Manual: the body may carry request-level credentials and prompt content.
+impl fmt::Debug for FrozenBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FrozenBody::{:?}(..)", self.protocol())
+    }
+}
+
 /// The only input of `CostBoundProvider::bound`; rebuilt after a bridge or a fallback.
 #[derive(Clone)]
 pub struct FrozenRequest {
-    pub protocol: Protocol,
     pub body: FrozenBody,
     /// The client's request bytes, reused by retries and recording comparison.
     pub raw: Bytes,
@@ -186,11 +209,17 @@ pub struct FrozenRequest {
     pub streaming: bool,
 }
 
+impl FrozenRequest {
+    pub fn protocol(&self) -> Protocol {
+        self.body.protocol()
+    }
+}
+
 // Manual: the client's bytes and the body may carry request-level credentials.
 impl fmt::Debug for FrozenRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FrozenRequest")
-            .field("protocol", &self.protocol)
+            .field("protocol", &self.protocol())
             .field("raw_len", &self.raw.len())
             .field("input_tokens", &self.input_tokens)
             .field("n", &self.n)
@@ -380,12 +409,35 @@ impl ProviderPorts {
     pub fn provider(&self) -> &dyn Provider {
         &*self.bound
     }
+
+    /// The id of every present port; one adapter reports one id.
+    fn port_ids(&self) -> impl Iterator<Item = ProviderId> {
+        [
+            self.chat.as_ref().map(|p| p.id()),
+            self.messages.as_ref().map(|p| p.id()),
+            self.responses.as_ref().map(|p| p.id()),
+            self.completions.as_ref().map(|p| p.id()),
+            self.embeddings.as_ref().map(|p| p.id()),
+            self.count_tokens.as_ref().map(|p| p.id()),
+            self.models.as_ref().map(|p| p.id()),
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
 
-/// Two adapters claim the same id.
+/// Why a set of adapters cannot form a registry.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("provider `{0}` is registered twice")]
-pub struct DuplicateProvider(pub ProviderId);
+pub enum RegistryError {
+    #[error("provider `{0}` is registered twice")]
+    Duplicate(ProviderId),
+    /// One entry mixes ports of different adapters.
+    #[error("provider `{expected}` has a port reporting `{found}`")]
+    MixedPorts {
+        expected: ProviderId,
+        found: ProviderId,
+    },
+}
 
 /// Adapters by `ProviderId`.
 #[derive(Clone, Default)]
@@ -394,17 +446,23 @@ pub struct ProviderRegistry {
 }
 
 impl ProviderRegistry {
-    /// Keys each entry by its own `Provider::id`.
+    /// Keys each entry by its own `Provider::id`, which every port of the entry must report.
     pub fn new(
         entries: impl IntoIterator<Item = ProviderPorts>,
-    ) -> Result<ProviderRegistry, DuplicateProvider> {
+    ) -> Result<ProviderRegistry, RegistryError> {
         entries
             .into_iter()
             .try_fold(BTreeMap::new(), |mut ports, entry| {
                 let id = entry.provider().id();
+                if let Some(found) = entry.port_ids().find(|other| *other != id) {
+                    return Err(RegistryError::MixedPorts {
+                        expected: id,
+                        found,
+                    });
+                }
                 match ports.insert(id.clone(), entry) {
                     None => Ok(ports),
-                    Some(_) => Err(DuplicateProvider(id)),
+                    Some(_) => Err(RegistryError::Duplicate(id)),
                 }
             })
             .map(|ports| ProviderRegistry { ports })
