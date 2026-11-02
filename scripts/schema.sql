@@ -9,6 +9,7 @@ CREATE TABLE organizations (
   allowed_models text[] NOT NULL DEFAULT '{}', is_system boolean NOT NULL DEFAULT false,
   end_user_auto_create boolean NOT NULL DEFAULT true, end_user_cap integer NOT NULL DEFAULT 100000 CHECK (end_user_cap >= 0),
   end_user_default_policy jsonb,
+  allowed_cidrs cidr[], auth_policy jsonb NOT NULL DEFAULT '{}',   -- P6：allowed_cidrs 为 NULL = 未配置该层
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
 );
@@ -19,6 +20,7 @@ CREATE TABLE teams (
   allowed_tags text[] NOT NULL DEFAULT '{}', default_tags text[] NOT NULL DEFAULT '{}',
   end_user_sources text[] NOT NULL DEFAULT '{header,body_user}', priority_class text, is_system boolean NOT NULL DEFAULT false,
   ptu_share numeric CHECK (ptu_share > 0 AND ptu_share <= 1),
+  managed_by_provider_id uuid, scim_detached_at timestamptz,   -- P6；外键在身份块（identity_providers 晚于本表创建）
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
   UNIQUE (id, org_id) -- 复合外键目标（PF10）：账本行的 team 必须属于其 org
@@ -27,10 +29,11 @@ CREATE UNIQUE INDEX teams_org_name_live ON teams (org_id, name) WHERE deleted_at
 
 -- 租户与身份（§6.1、§9；P2 Task 13）
 CREATE TABLE users (
-  id uuid PRIMARY KEY, email text NOT NULL, idp_subject text,
+  id uuid PRIMARY KEY, email text NOT NULL,
   status text NOT NULL DEFAULT 'active' CHECK (status IN ('active','disabled','scim_deactivated')),
   platform_role text CHECK (platform_role IN ('platform_admin','platform_viewer','billing_admin')),
   home_org_id uuid REFERENCES organizations (id), session_epoch bigint NOT NULL DEFAULT 0,
+  password_hash text, password_changed_at timestamptz, managed_by_provider_id uuid,   -- P6；外键在身份块
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
 );
@@ -45,7 +48,7 @@ CREATE TABLE projects (
 CREATE TABLE memberships (
   id uuid PRIMARY KEY, user_id uuid NOT NULL REFERENCES users (id), org_id uuid NOT NULL REFERENCES organizations (id),
   team_id uuid, role text NOT NULL CHECK (role IN ('org_admin','team_admin','project_admin','member','viewer')),
-  project_id uuid, limit_policy jsonb,
+  project_id uuid, limit_policy jsonb, granted_by_provider_id uuid,   -- P6；外键在身份块
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
   FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id),
@@ -111,6 +114,7 @@ CREATE TABLE api_keys (
   -- 只由限额写入递增，与状态变更递增的 version 分离
   limit_version bigint NOT NULL DEFAULT 1 CHECK (limit_version >= 1),
   rotation_interval_s bigint CHECK (rotation_interval_s > 0), next_rotation_at timestamptz, deleted_at timestamptz,
+  allowed_cidrs cidr[], allowed_routes text[],   -- P6 D44
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
   CHECK ((state = 'blocked') = (cardinality(block_reasons) > 0)),
@@ -143,7 +147,7 @@ CREATE TABLE credentials (
   id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), owner_user_id uuid REFERENCES users (id), name text NOT NULL,
   credential_kind text NOT NULL CHECK (credential_kind IN ('api_key','aws','gcp_service_account','azure_client_secret',
     'azure_api_key','oauth_device','oauth_client_credentials','ibm_iam','oci_api_key','gdch_service_account',
-    'workload_identity','integration_secret','tls_client','databricks_oauth')),
+    'workload_identity','integration_secret','tls_client','databricks_oauth','identity_secret','saml_sp_keypair')),
   allowed_provider text, allowed_origins text[] NOT NULL DEFAULT '{}',
   ciphertext bytea NOT NULL, wrapped_dek bytea NOT NULL, kek_id text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
@@ -534,5 +538,92 @@ CREATE TABLE license_state (
 INSERT INTO license_state (id, state) VALUES (1, 'community');
 CREATE TABLE license_usage (name text PRIMARY KEY CHECK (name ~ '^(users|orgs|teams|idp_users|auto_router:[a-z0-9_]+)$'), value bigint NOT NULL DEFAULT 0 CHECK (value >= 0));
 INSERT INTO license_usage (name) VALUES ('users'), ('orgs'), ('teams'), ('idp_users');
+
+-- 身份（§8.21、§8.23.23；P6）
+CREATE TABLE identity_providers (
+  id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL,
+  kind text NOT NULL CHECK (kind IN ('oidc','saml','scim','jwt','oauth2_introspection','oauth2_proxy','custom_auth_webhook','custom_sso_webhook')),
+  enabled boolean NOT NULL DEFAULT true, mode text NOT NULL DEFAULT 'active' CHECK (mode IN ('active','shadow')),
+  config jsonb NOT NULL, credential_id uuid REFERENCES credentials (id), aux_credential_id uuid REFERENCES credentials (id),   -- D34
+  max_role text NOT NULL CHECK (max_role IN ('platform_admin','platform_viewer','org_admin','team_admin','project_admin','member','viewer')),
+  role_sync text NOT NULL DEFAULT 'sync' CHECK (role_sync IN ('sync','jit_only')), jit_enabled boolean NOT NULL DEFAULT false,
+  jwt_issuer text, jwt_audience text, created_by_user_id uuid REFERENCES users (id), created_by_role text,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
+  CHECK (owner_org IS NULL OR kind IN ('oidc','saml','scim','jwt')),
+  CHECK (owner_org IS NULL OR max_role IN ('org_admin','team_admin','project_admin','member','viewer')),
+  CHECK ((kind = 'jwt') = (jwt_issuer IS NOT NULL AND jwt_audience IS NOT NULL))
+);
+CREATE UNIQUE INDEX identity_providers_owner_name ON identity_providers (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX identity_providers_jwt_iss_aud ON identity_providers (jwt_issuer, jwt_audience) WHERE kind = 'jwt' AND enabled AND deleted_at IS NULL;
+-- users ↔ identity_providers 互相引用，三个 provider 列的外键只能在此补加
+ALTER TABLE users ADD FOREIGN KEY (managed_by_provider_id) REFERENCES identity_providers (id);
+ALTER TABLE teams ADD FOREIGN KEY (managed_by_provider_id) REFERENCES identity_providers (id);
+ALTER TABLE memberships ADD FOREIGN KEY (granted_by_provider_id) REFERENCES identity_providers (id);
+CREATE TABLE idp_role_mappings (
+  id uuid PRIMARY KEY, provider_id uuid NOT NULL REFERENCES identity_providers (id),
+  match_kind text NOT NULL CHECK (match_kind IN ('group','claim_value','scim_group')), match_claim text, match_value text NOT NULL,
+  target_platform_role text CHECK (target_platform_role IN ('platform_admin','platform_viewer')),
+  target_org_id uuid REFERENCES organizations (id), target_team_id uuid REFERENCES teams (id),
+  target_role text CHECK (target_role IN ('org_admin','team_admin','member','viewer')),
+  confirm_platform_role boolean NOT NULL DEFAULT false, created_by_user_id uuid REFERENCES users (id), created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (num_nonnulls(target_platform_role, target_org_id, target_team_id) = 1),
+  CHECK ((target_platform_role IS NULL) = (target_role IS NOT NULL)),
+  CHECK ((match_kind = 'claim_value') = (match_claim IS NOT NULL)),
+  CHECK (target_platform_role IS NULL OR confirm_platform_role)
+);
+CREATE INDEX idp_role_mappings_provider ON idp_role_mappings (provider_id);
+CREATE TABLE user_identities (
+  id uuid PRIMARY KEY, user_id uuid NOT NULL REFERENCES users (id), provider_id uuid NOT NULL REFERENCES identity_providers (id),
+  subject text NOT NULL, channel text NOT NULL CHECK (channel IN ('platform_oidc','org_idp','saml','scim','jwt','custom_sso','agent_enrollment')),
+  linked_at timestamptz NOT NULL DEFAULT now(), linked_by text NOT NULL, last_login_at timestamptz,
+  UNIQUE (provider_id, subject)
+);
+CREATE INDEX user_identities_user ON user_identities (user_id);
+CREATE TABLE org_email_domains (
+  id uuid PRIMARY KEY, domain text NOT NULL CHECK (domain = lower(domain) AND domain ~ '^[a-z0-9.-]+\.[a-z]{2,}$'),
+  org_id uuid NOT NULL REFERENCES organizations (id), status text NOT NULL CHECK (status IN ('pending','verified','revoked')),
+  challenge_token text NOT NULL, requested_by_user_id uuid REFERENCES users (id), verified_at timestamptz, verified_by text,
+  last_checked_at timestamptz, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX org_email_domains_live ON org_email_domains (domain) WHERE status <> 'revoked';   -- 全局只能被一个组织认领
+CREATE TABLE scim_tokens (
+  id uuid PRIMARY KEY, provider_id uuid NOT NULL REFERENCES identity_providers (id),
+  token_hash bytea NOT NULL UNIQUE CHECK (octet_length(token_hash) = 32), token_prefix text NOT NULL CHECK (token_prefix ~ '^[0-9A-Za-z]{8}$'),
+  expires_at timestamptz NOT NULL, allowed_cidrs cidr[], revoked_at timestamptz, last_used_at timestamptz,
+  created_by text NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE scim_external_ids (
+  provider_id uuid NOT NULL REFERENCES identity_providers (id), resource_type text NOT NULL CHECK (resource_type IN ('User','Group')),
+  external_id text NOT NULL, resource_id uuid NOT NULL, PRIMARY KEY (provider_id, resource_type, external_id)
+);
+CREATE TABLE scim_groups (                                                  -- D43
+  id uuid PRIMARY KEY, provider_id uuid NOT NULL REFERENCES identity_providers (id), display_name text NOT NULL,
+  team_id uuid REFERENCES teams (id), created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+);
+CREATE TABLE scim_group_members (group_id uuid NOT NULL REFERENCES scim_groups (id), user_id uuid NOT NULL REFERENCES users (id), PRIMARY KEY (group_id, user_id));
+CREATE TABLE scim_group_links (
+  provider_id uuid NOT NULL REFERENCES identity_providers (id), external_group text NOT NULL, team_id uuid NOT NULL REFERENCES teams (id),
+  created_by text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (provider_id, external_group)
+);
+CREATE TABLE scim_change_guard (                                            -- D42
+  provider_id uuid PRIMARY KEY REFERENCES identity_providers (id), buckets jsonb NOT NULL DEFAULT '{}',
+  threshold_min integer NOT NULL DEFAULT 50 CHECK (threshold_min >= 1), threshold_pct numeric NOT NULL DEFAULT 0.10 CHECK (threshold_pct > 0 AND threshold_pct <= 1),
+  window_s integer NOT NULL DEFAULT 900 CHECK (window_s BETWEEN 60 AND 86400), tripped_at timestamptz, approved_until timestamptz
+);
+CREATE TABLE jwt_key_mappings (
+  id uuid PRIMARY KEY, provider_id uuid NOT NULL REFERENCES identity_providers (id), claim_name text NOT NULL, claim_value text NOT NULL,
+  key_id uuid NOT NULL REFERENCES api_keys (id), created_by text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), UNIQUE (provider_id, claim_name, claim_value)
+);
+CREATE TABLE platform_settings (id smallint PRIMARY KEY CHECK (id = 1), auth jsonb NOT NULL DEFAULT '{}', version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), updated_at timestamptz NOT NULL DEFAULT now());
+INSERT INTO platform_settings (id) VALUES (1);
+CREATE TABLE invitations (
+  id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations (id), team_id uuid REFERENCES teams (id), user_id uuid NOT NULL REFERENCES users (id),
+  role text NOT NULL CHECK (role IN ('org_admin','team_admin','member','viewer')), token_sha256 bytea NOT NULL UNIQUE CHECK (octet_length(token_sha256) = 32),
+  expires_at timestamptz NOT NULL, accepted_at timestamptz, revoked_at timestamptz, created_by text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id), CHECK ((role = 'org_admin') = (team_id IS NULL))
+);
 
 INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');
