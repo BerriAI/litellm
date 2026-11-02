@@ -645,3 +645,222 @@ async fn daily_job_runs_at_its_slot_across_leaders() {
     })
     .await;
 }
+
+/// Plays a newer leader in the database while it runs (moves `job_runs.leader_epoch` past its
+/// own lease), so its run's bookkeeping is fenced. Odd runs succeed, even runs fail; each run
+/// reports its lease epoch.
+struct UsurpedJob {
+    pool: PgPool,
+    runs: AtomicU32,
+    started: mpsc::UnboundedSender<LeaderEpoch>,
+}
+
+impl Job for UsurpedJob {
+    fn name(&self) -> JobName {
+        JobName("usurped_job")
+    }
+
+    fn schedule(&self) -> Schedule {
+        EVERY_200MS
+    }
+
+    fn admin_only(&self) -> bool {
+        false
+    }
+
+    async fn run_once(&self, lease: &LeaderLease) -> Result<(), JobError> {
+        let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+        sqlx::query!(
+            "UPDATE job_runs SET leader_epoch = leader_epoch + 1 WHERE job_name = $1",
+            lease.job.0
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| JobError::Db(e.to_string()))?;
+        self.started.send(lease.epoch).unwrap();
+        if run % 2 == 1 {
+            Ok(())
+        } else {
+            Err(JobError::Job(
+                "failed after a newer leader appeared".to_owned(),
+            ))
+        }
+    }
+}
+
+/// A run whose success or failure can no longer be recorded because a newer leader holds the
+/// job is fenced: the instance gives the lease up and only a new election runs the job again,
+/// under a higher epoch; nothing of the fenced runs is recorded.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn fenced_bookkeeping_gives_the_lease_up() {
+    bounded(async {
+        let db = TestDb::fresh("scheduler_fenced_bookkeeping").unwrap();
+        let pool = db.pool().await.unwrap();
+        let (started_tx, mut started) = mpsc::unbounded_channel();
+        let job = UsurpedJob {
+            pool: pool.clone(),
+            runs: AtomicU32::new(0),
+            started: started_tx,
+        };
+        let instance = start_instance(&db, Role::All, job).await;
+        let mut epochs = Vec::new();
+        for _ in 0..3 {
+            epochs.push(
+                tokio::time::timeout(Duration::from_secs(5), started.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        instance.stop().await;
+        assert!(epochs.windows(2).all(|w| w[0] < w[1]), "{epochs:?}");
+        let row = sqlx::query!(
+            "SELECT total_failures, \
+             (extract(epoch from last_success_at) * 1000000)::bigint AS \"success_us?\" \
+             FROM job_runs WHERE job_name = 'usurped_job'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.total_failures, 0);
+        assert_eq!(row.success_us, None);
+        pool.close().await;
+    })
+    .await;
+}
+
+/// A continuous job that succeeds, then fails, then succeeds; reports each start.
+struct FlakyContinuousJob {
+    runs: AtomicU32,
+    started: mpsc::UnboundedSender<(u32, std::time::Instant)>,
+}
+
+impl Job for FlakyContinuousJob {
+    fn name(&self) -> JobName {
+        JobName("flaky_continuous_job")
+    }
+
+    fn schedule(&self) -> Schedule {
+        Schedule::Continuous
+    }
+
+    fn admin_only(&self) -> bool {
+        false
+    }
+
+    async fn run_once(&self, _lease: &LeaderLease) -> Result<(), JobError> {
+        let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+        self.started.send((run, std::time::Instant::now())).unwrap();
+        if run == 2 {
+            Err(JobError::Job("transient".to_owned()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// A continuous job runs again as soon as a run ends well, and one election interval after a
+/// failed run.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn continuous_job_backs_off_only_after_a_failure() {
+    bounded(async {
+        let db = TestDb::fresh("scheduler_continuous_backoff").unwrap();
+        let (started_tx, mut started) = mpsc::unbounded_channel();
+        let job = FlakyContinuousJob {
+            runs: AtomicU32::new(0),
+            started: started_tx,
+        };
+        let instance = start_instance(&db, Role::All, job).await;
+        let mut starts = Vec::new();
+        for _ in 0..3 {
+            starts.push(
+                tokio::time::timeout(Duration::from_secs(5), started.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        instance.stop().await;
+        assert_eq!(
+            starts.iter().map(|(run, _)| *run).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        let after_failure = starts[2].1.duration_since(starts[1].1);
+        assert!(after_failure >= ELECTION_INTERVAL, "{after_failure:?}");
+    })
+    .await;
+}
+
+/// Panics in its first run (a job defect); later runs succeed.
+struct PanickingJob {
+    runs: AtomicU32,
+    started: mpsc::UnboundedSender<u32>,
+}
+
+impl Job for PanickingJob {
+    fn name(&self) -> JobName {
+        JobName("panicking_job")
+    }
+
+    fn schedule(&self) -> Schedule {
+        HOURLY
+    }
+
+    fn admin_only(&self) -> bool {
+        false
+    }
+
+    async fn run_once(&self, _lease: &LeaderLease) -> Result<(), JobError> {
+        let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+        self.started.send(run).unwrap();
+        assert!(run > 1, "a defect in the job's first run");
+        Ok(())
+    }
+}
+
+/// A job task that panics does not take the scheduler down: the slot keeps its lease and the
+/// job runs again one election interval later (not a full period), and that run is recorded.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn panicking_job_is_retried_after_the_election_interval() {
+    bounded(async {
+        let db = TestDb::fresh("scheduler_panicking_job").unwrap();
+        let pool = db.pool().await.unwrap();
+        let (started_tx, mut started) = mpsc::unbounded_channel();
+        let job = PanickingJob {
+            runs: AtomicU32::new(0),
+            started: started_tx,
+        };
+        let instance = start_instance(&db, Role::All, job).await;
+        for expected in 1..=2 {
+            let run = tokio::time::timeout(Duration::from_secs(5), started.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(run, expected);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let success = sqlx::query_scalar!(
+                "SELECT last_success_at IS NOT NULL AS \"done!\" FROM job_runs \
+                 WHERE job_name = 'panicking_job'"
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if success {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the retry was not recorded"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        instance.stop().await;
+        pool.close().await;
+    })
+    .await;
+}

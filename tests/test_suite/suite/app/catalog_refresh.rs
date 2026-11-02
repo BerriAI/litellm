@@ -617,3 +617,38 @@ async fn repeated_activation_of_the_same_document_changes_nothing() {
     })
     .await;
 }
+
+/// A refresh whose catalog store fails leaves the active version as it was: a deposed leader's
+/// activation is fenced (the run ends fenced), and a store unreachable while PostgreSQL is closed
+/// fails the run.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn store_failures_keep_the_active_version() {
+    bounded(async {
+        let e = env("refresh_store_failures").await;
+        let changed = catalog_with_changed_price().unwrap();
+        let server = Server::start(&changed, 0).await.unwrap();
+        let embedded_sha = content_sha256(EMBEDDED_PRICE_CATALOG);
+        let job = e.job(remote(&server, |_| {}));
+
+        let stale = e.lease().await;
+        e.lock.release(&stale).await.unwrap();
+        let current = e.lease().await;
+        let fenced = Job::run_once(&job, &stale).await;
+        assert!(matches!(fenced, Err(JobError::Fenced { .. })), "{fenced:?}");
+        assert_eq!(e.active_sha().await, embedded_sha);
+        e.lock.release(&current).await.unwrap();
+
+        let (closed, _) = e._db.close_to_new_connections().await.unwrap();
+        let failed = Job::run_once(&job, &current).await;
+        closed.reopen().await.unwrap();
+        assert!(
+            matches!(&failed, Err(JobError::Job(reason)) if reason.starts_with("catalog_refresh_failed")),
+            "{failed:?}"
+        );
+        assert_eq!(e.active_sha().await, embedded_sha);
+        assert_eq!(e.version_count().await, 1);
+        e.close().await;
+    })
+    .await;
+}

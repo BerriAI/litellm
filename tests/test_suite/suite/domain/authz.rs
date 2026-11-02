@@ -274,7 +274,14 @@ fn missing(s: KeyScope) -> Decision {
 #[case::pja_teams(session(vec![grant(Role::ProjectAdmin, RoleScope::Project(project(7)))]), Action::Write(R::Teams), in_project(1, 7), NOT_PERMITTED)]
 #[case::pja_other_project(session(vec![grant(Role::ProjectAdmin, RoleScope::Project(project(7)))]), Action::Write(R::Limits), in_project(1, 8), NOT_PERMITTED)]
 #[case::pja_claim(session(vec![grant(Role::ProjectAdmin, RoleScope::Project(project(7)))]), Action::ClaimKey, in_project(1, 7), ALLOW)]
+#[case::pja_resolve_billing(session(vec![grant(Role::ProjectAdmin, RoleScope::Project(project(7)))]), Action::ResolveBilling, in_project(1, 7), NOT_PERMITTED)]
 // member
+#[case::m_resolve_billing_own(
+    team_role(Role::Member, 5),
+    Action::ResolveBilling,
+    owned(1, 5, ME),
+    NOT_PERMITTED
+)]
 #[case::m_write_own_key(
     team_role(Role::Member, 5),
     Action::Write(R::Keys),

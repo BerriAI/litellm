@@ -195,6 +195,13 @@ fn at(o: u128, t: u128, p: u128) -> Target {
 )]
 #[case::team_admin_other_team(Role::TeamAdmin, team(1), Role::TeamAdmin, at(9, 2, 0), false)]
 #[case::team_admin_other_team_member(Role::TeamAdmin, team(1), Role::Member, at(9, 2, 0), false)]
+#[case::platform_admin_cannot_grant_team_role_globally(
+    Role::PlatformAdmin,
+    PLATFORM,
+    Role::Member,
+    at(0, 0, 0),
+    false
+)]
 #[case::team_admin_cannot_grant_platform(
     Role::TeamAdmin,
     team(1),

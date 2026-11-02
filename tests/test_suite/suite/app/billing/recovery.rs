@@ -36,16 +36,15 @@ use ulid::Ulid;
 
 use super::subject;
 use crate::infra_postgres::billing::{
-    Ledger, counted, dec, gpt4o_cost, llm_detail, money, monthly, settlement, statement_counts,
+    LEDGER_APP, Ledger, counted, dec, gpt4o_cost, llm_detail, money, monthly, settlement,
+    statement_counts,
 };
-use crate::support::bounded;
+use crate::support::{bounded, capture_logs, logged_times, wait_for_lock_waiters};
 
 /// The lease TTL of the recovery cases (plan Task 11: 3 s, failover RTO 1 s).
 pub(super) const TTL: Duration = Duration::from_secs(3);
 /// The recovery interval of the recovery cases.
 pub(super) const INTERVAL: Duration = Duration::from_millis(200);
-/// The `application_name` of the ledger's pools.
-const LEDGER_APP: &str = "litellm-test-billing";
 
 /// A repository over the ledger's pools granting leases of `ttl`.
 pub(super) fn repo_with(l: &Ledger, ttl: Duration) -> PgBillingRepo {
@@ -889,6 +888,7 @@ async fn lease_keeper_reports_a_lost_lease() {
             repo.renew(&[op], lease).await.unwrap_err(),
             BillingError::LeaseLost
         );
+        let (logs, _guard) = capture_logs();
         let keeper = LeaseKeeper::spawn(repo.clone(), vec![op], lease, Duration::from_millis(20));
         let mut lost = keeper.lost();
         tokio::time::timeout(Duration::from_secs(5), lost.wait_for(|lost| *lost))
@@ -896,6 +896,111 @@ async fn lease_keeper_reports_a_lost_lease() {
             .unwrap()
             .unwrap();
         keeper.stop().await;
+        let text = logs.text();
+        assert!(
+            text.contains("billing_lease_lost") && text.contains("ops=1"),
+            "{text}"
+        );
+        l.close().await;
+    })
+    .await;
+}
+
+/// D7: a renewal that fails while PostgreSQL is unreachable is logged and retried; the lease is
+/// not reported lost, and renewals resume once PostgreSQL is back.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn lease_keeper_rides_out_unreachable_storage() {
+    bounded(async {
+        let l = Ledger::open("app_recovery_keeper_down", 2).await;
+        let quick = l.quick_pools().await;
+        let repo = PgBillingRepo::new(
+            &quick,
+            BillingConfig {
+                lease_ttl: TTL,
+                accrual_lookback_days: 7,
+            },
+        );
+        let deployment = l.deployment().await;
+        let (op, _, lease) = dispatched_on(&repo, &l, "0.50", deployment).await;
+        let (logs, _guard) = capture_logs();
+        let keeper = LeaseKeeper::spawn(repo.clone(), vec![op], lease, Duration::from_millis(50));
+        let (closed, _) = l.db.close_to_new_connections().await.unwrap();
+        logged_times(&logs, "billing_lease_renew_failed", 1).await;
+        assert!(!*keeper.lost().borrow());
+        closed.reopen().await.unwrap();
+        let renewed = logs.text().matches("billing_lease_renewed").count();
+        logged_times(&logs, "billing_lease_renewed", renewed + 1).await;
+        assert!(!*keeper.lost().borrow());
+        keeper.stop().await;
+        assert_eq!(l.state(op).await, "dispatched");
+        assert_eq!(lease_row(&l, op).await.0, 1);
+        quick.close().await.unwrap();
+        l.close().await;
+    })
+    .await;
+}
+
+/// §8.7 recovery under failures: an expired reservation is cancelled (and logged with where it
+/// came from); an expiry whose transaction is cut is logged and retried on the next pass; a
+/// claim while PostgreSQL is unreachable is logged and the loop keeps running.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn recovery_logs_and_retries_failed_passes() {
+    bounded(async {
+        let l = Ledger::open("app_recovery_failed_passes", 2).await;
+        let ttl = Duration::from_millis(500);
+        let quick = l.quick_pools().await;
+        let repo = PgBillingRepo::new(
+            &quick,
+            BillingConfig {
+                lease_ttl: ttl,
+                accrual_lookback_days: 7,
+            },
+        );
+        let (feed, health) = PgHealthFeed::channel();
+        feed.send(PostgresHealth::Ok);
+        let (logs, _guard) = capture_logs();
+        let recovery = Recovery::start(repo.clone(), health, ttl, 100, INTERVAL);
+        let deployment = l.deployment().await;
+        let reserved = repo
+            .admit(batch_on(&l, "0.20", deployment))
+            .await
+            .unwrap()
+            .ops[0]
+            .id;
+        wait_state(&l, reserved, "cancelled", Duration::from_secs(5)).await;
+        logged_times(&logs, "billing_lease_expired", 1).await;
+
+        // The cancellation releases the team reservation; holding the team account blocks it
+        // until the gateway's connections are cut under it.
+        let blocked = repo
+            .admit(batch_on(&l, "0.20", deployment))
+            .await
+            .unwrap()
+            .ops[0]
+            .id;
+        let team = l.scope(ScopeKind::Team);
+        let mut holder = l.pool.begin().await.unwrap();
+        sqlx::query!(
+            "SELECT reserved FROM budget_accounts WHERE scope_kind = 'team' AND scope_id = $1
+                FOR UPDATE",
+            team.id
+        )
+        .fetch_all(&mut *holder)
+        .await
+        .unwrap();
+        wait_for_lock_waiters(&l.pool, 1).await;
+        terminate_own_backends(&l.db, LEDGER_APP).await.unwrap();
+        logged_times(&logs, "billing_recovery_failed", 1).await;
+        holder.rollback().await.unwrap();
+        wait_state(&l, blocked, "cancelled", Duration::from_secs(5)).await;
+
+        let (closed, _) = l.db.close_to_new_connections().await.unwrap();
+        logged_times(&logs, "billing_recovery_claim_failed", 1).await;
+        closed.reopen().await.unwrap();
+        recovery.stop().await;
+        quick.close().await.unwrap();
         l.close().await;
     })
     .await;

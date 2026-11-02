@@ -405,6 +405,21 @@ fn every_undeclared_unit_names_itself() {
         bound(BoundUnit::OutputReasoning, &BoundInputs::default()),
         unbound("output_reasoning", "missing_input")
     );
+    // An allowed output modality without an output cap is unboundable under its own unit name.
+    let modal_without_cap = BoundInputs {
+        n: 1,
+        audio_output: true,
+        image_output: true,
+        ..BoundInputs::default()
+    };
+    assert_eq!(
+        bound(BoundUnit::AudioOut, &modal_without_cap),
+        unbound("audio_out", "missing_input")
+    );
+    assert_eq!(
+        bound(BoundUnit::ImageOut, &modal_without_cap),
+        unbound("image_out", "missing_input")
+    );
 }
 
 #[test]

@@ -43,7 +43,7 @@ use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 use zeroize::Zeroizing;
 
-use crate::support::{LogBuf, backdate_heartbeat, bounded, wait_for_lock_waiters};
+use crate::support::{LogBuf, backdate_heartbeat, bounded, capture_logs, wait_for_lock_waiters};
 
 const REWRAP: JobName = JobName("kek_rewrap");
 const TTL: Duration = Duration::from_secs(60);
@@ -891,12 +891,28 @@ async fn heartbeat_cleanup_job_deletes_expired_heartbeats() {
             .map(|hb| hb.instance)
             .collect();
         assert_eq!(left, vec![live]);
+        // Nothing expired: a quiet success. A deposed leader deletes nothing.
+        job.run_once(&lease).await.unwrap();
+        e.lock.release(&lease).await.unwrap();
+        let current = e.lock.try_acquire(job.name()).await.unwrap().unwrap();
+        e.heartbeat(&[k1()], true, TTL + Duration::from_secs(1))
+            .await;
+        let fenced = job.run_once(&lease).await;
+        assert!(matches!(fenced, Err(JobError::Fenced { .. })), "{fenced:?}");
+        assert_eq!(
+            e.registry
+                .live_instances(Duration::from_secs(3600))
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
 
         let rewrap = e.job(500);
         assert_eq!(rewrap.name(), REWRAP);
         assert_eq!(rewrap.schedule(), Schedule::Every(Duration::from_secs(30)));
         assert!(rewrap.admin_only());
-        e.lock.release(&lease).await.unwrap();
+        e.lock.release(&current).await.unwrap();
         e.close().await;
     })
     .await;
@@ -1339,4 +1355,102 @@ fn readiness_pair(
         snapshot.clone(),
     );
     (Arc::new(writer), handle)
+}
+
+/// The rewrap job's edge paths (§8.13, D16): nothing to do while idle; a waiting gate names the
+/// instances that lack the target; a row this instance cannot unwrap fails the run naming only
+/// the KEK; a row written under the old KEK while the finish waits for the state lock keeps the
+/// rotation open, and the next run completes it.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn rewrap_job_edge_paths() {
+    bounded(async {
+        let e = env("kek_rotation_edges").await;
+        e.seed().await;
+        let lease = e.lease().await;
+        e.job(500).run_once(&lease).await.unwrap();
+        assert_eq!(e.store.state().await.unwrap(), idle_at(&k1()));
+
+        let (logs, _guard) = capture_logs();
+        let lagging = e.heartbeat(&[k1()], true, Duration::ZERO).await;
+        e.store.request_rotation(&k2()).await.unwrap();
+        e.job(500).run_once(&lease).await.unwrap();
+        let text = logs.text();
+        assert!(
+            text.contains("kek_rotation_waiting") && text.contains(&lagging.to_string()),
+            "{text}"
+        );
+        assert_eq!(e.store.state().await.unwrap(), waiting_for(&k1(), &k2()));
+
+        // A leader whose ring lacks k1 activates k2, then cannot unwrap the first k1 row.
+        e.beat(lagging, &[k1(), k2()], true).await;
+        let blind = KekRewrapJob {
+            envelope: e.material.ring(&[k2()]),
+            ..e.job(500)
+        };
+        let failed = blind.run_once(&lease).await;
+        assert!(
+            matches!(&failed, Err(JobError::Job(reason))
+                if reason.starts_with("kek_rewrap_failed: rewrap from kek `k1`")),
+            "{failed:?}"
+        );
+        assert_eq!(
+            e.store.state().await.unwrap().phase,
+            RewrapPhase::Rewrapping
+        );
+
+        // A team data key wrapped by k1 commits while the finish waits on the state lock.
+        let mut holder = e.pool.begin().await.unwrap();
+        sqlx::query!("SELECT phase FROM kek_state WHERE id = 1 FOR UPDATE")
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+        let job = e.job(500);
+        let (finished, ()) = tokio::join!(job.run_once(&lease), async {
+            wait_for_lock_waiters(&e.pool, 1).await;
+            let (org, team) = (Ulid::new(), Ulid::new());
+            sqlx::query!(
+                "INSERT INTO organizations (id, name) VALUES ($1, 'kek-late-org')",
+                to_uuid(org)
+            )
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+            sqlx::query!(
+                "INSERT INTO teams (id, org_id, name) VALUES ($1, $2, 'kek-late-team')",
+                to_uuid(team),
+                to_uuid(org)
+            )
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+            let wrapped = e
+                .material
+                .ring(&[k1()])
+                .seal(&k1(), b"late-dek", b"")
+                .unwrap()
+                .wrapped_dek;
+            sqlx::query!(
+                "INSERT INTO team_deks (team_id, wrapped_dek, kek_id) VALUES ($1, $2, 'k1')",
+                to_uuid(team),
+                wrapped
+            )
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+            holder.commit().await.unwrap();
+        });
+        finished.unwrap();
+        assert!(logs.text().contains("kek_rotation_rows_remaining"));
+        assert_eq!(
+            e.store.state().await.unwrap().phase,
+            RewrapPhase::Rewrapping
+        );
+        e.job(500).run_once(&lease).await.unwrap();
+        assert_eq!(e.store.state().await.unwrap(), idle_at(&k2()));
+        assert!(e.kek_ids().await.iter().all(|id| *id == k2().0));
+        e.lock.release(&lease).await.unwrap();
+        e.close().await;
+    })
+    .await;
 }

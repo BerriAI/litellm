@@ -70,7 +70,19 @@ async fn idempotency_records_expire() {
 
         job.run_once(&lease).await.unwrap();
         assert_eq!(keys(pool.clone()).await, ["live"]);
+        // Nothing left to delete: a quiet success.
+        job.run_once(&lease).await.unwrap();
+        assert_eq!(keys(pool.clone()).await, ["live"]);
         lock.release(&lease).await.unwrap();
+        // PostgreSQL unreachable: the run fails (and is retried by the scheduler).
+        let (closed, _) = db.close_to_new_connections().await.unwrap();
+        let failed = job.run_once(&lease).await;
+        closed.reopen().await.unwrap();
+        assert!(
+            matches!(&failed, Err(JobError::Job(reason)) if reason.starts_with("idempotency_cleanup_failed")),
+            "{failed:?}"
+        );
+        assert_eq!(keys(pool.clone()).await, ["live"]);
         lock.close().await;
         pools.close().await.unwrap();
     })
@@ -934,6 +946,7 @@ mod lifecycle_and_ptu {
     use litellm_ports::clock::Clock;
     use litellm_ports::jobs::{JobError, JobLock, JobName, LeaderLease};
     use litellm_ports::keys::KeyRepo;
+    use litellm_test_suite::pg::terminate_own_backends;
     use litellm_test_suite::spans::SpanCapture;
     use litellm_util::secret::SecretValue;
     use rust_decimal::Decimal;
@@ -943,9 +956,9 @@ mod lifecycle_and_ptu {
 
     use crate::app::auth::start;
     use crate::app::keys::{Fx, TestClock, body, fixture, request};
-    use crate::app::tenancy::{Harness, harness};
+    use crate::app::tenancy::{Harness, TENANCY_APP, harness};
     use crate::infra_postgres::billing::{activate_embedded_catalog, counted, statement_counts};
-    use crate::support::{LogBuf, bounded};
+    use crate::support::{LogBuf, bounded, capture_logs, wait_for_lock_waiters};
 
     type Lifecycle = KeyLifecycle<PgKeyRepo, TestClock, UlidGen>;
     type Ptu = PtuAccrual<PgBillingRepo, TestClock, UlidGen>;
@@ -1887,6 +1900,66 @@ mod lifecycle_and_ptu {
             let fenced = job.run_once(&lease).await;
             assert!(matches!(fenced, Err(JobError::Fenced { .. })), "{fenced:?}");
             lock.release(&current).await.unwrap();
+            lock.close().await;
+        })
+        .await;
+    }
+
+    /// A due key whose write fails for a reason outside the key (its connection cut while it
+    /// waited on the key's row) is logged, and the run fails once every due key was tried; the
+    /// next run applies it. A listing that cannot be read fails the run at once.
+    #[tokio::test]
+    #[serial_test::serial(pg_heavy)]
+    async fn lifecycle_write_failures_fail_the_run() {
+        bounded(async {
+            let fx = fixture("jobs_p2_lifecycle_failures").await;
+            let mut req = request(fx.team, OwnerRef::User(fx.owner));
+            req.expires_at = Some(
+                fx.clock
+                    .now()
+                    .checked_add(SignedDuration::from_hours(1))
+                    .unwrap(),
+            );
+            let k = fx
+                .keys
+                .create(&fx.member, req, "fail-k", &body("fail-k"))
+                .await
+                .unwrap();
+            let job = lifecycle(&fx);
+            let lock = lock(&fx.h).await;
+            let lease = lease_of(&lock, job.name()).await;
+            fx.clock.advance(SignedDuration::from_hours(2));
+            let (logs, _guard) = capture_logs();
+            let mut holder = fx.h.pool.begin().await.unwrap();
+            sqlx::query!(
+                "SELECT state FROM api_keys WHERE id = $1 FOR UPDATE",
+                to_uuid(k.key.ulid())
+            )
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+            let (failed, ()) = tokio::join!(job.run_once(&lease), async {
+                wait_for_lock_waiters(&fx.h.pool, 1).await;
+                terminate_own_backends(&fx.h.db, TENANCY_APP).await.unwrap();
+            });
+            holder.rollback().await.unwrap();
+            assert!(
+                matches!(&failed, Err(JobError::Job(reason)) if reason.contains("1 of 1 due keys failed")),
+                "{failed:?}"
+            );
+            assert!(logs.text().contains("key_lifecycle_key_failed"));
+            assert_eq!(state_of(&fx.h.pool, k.key).await, "active");
+            job.run_once(&lease).await.unwrap();
+            assert_eq!(state_of(&fx.h.pool, k.key).await, "expired");
+            lock.release(&lease).await.unwrap();
+
+            let (closed, _) = fx.h.db.close_to_new_connections().await.unwrap();
+            let failed = job.run_once(&lease).await;
+            closed.reopen().await.unwrap();
+            assert!(
+                matches!(&failed, Err(JobError::Job(reason)) if reason.starts_with("key_lifecycle_failed")),
+                "{failed:?}"
+            );
             lock.close().await;
         })
         .await;
