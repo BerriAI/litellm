@@ -404,7 +404,7 @@ CREATE TABLE spend_rollups (
 CREATE TABLE event_outbox (
   created_seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, event_id uuid NOT NULL UNIQUE,
   kind text NOT NULL CHECK (kind IN ('usage','usage_failed','budget_alert','key_lifecycle','admin_audit','uncertain_backlog',
-    'failed_tracking_spend','contract_overage','end_user_capacity','ops')),   -- 与 D21 的清单逐项一致（R10）
+    'failed_tracking_spend','contract_overage','end_user_capacity','ops','license','identity')),   -- 与 D21 的清单逐项一致（R10）；license、identity 见 P6 D33
   org_id uuid, team_id uuid, metadata jsonb NOT NULL, payload_ref uuid, dedup_key text,
   created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
@@ -510,5 +510,29 @@ BEGIN
   RETURN dropped;
 END
 $$;
+
+-- 授权（§8.17；P6）
+CREATE TABLE deployment_identity (id smallint PRIMARY KEY CHECK (id = 1), install_id uuid NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
+INSERT INTO deployment_identity (id, install_id) VALUES (1, gen_random_uuid());
+CREATE TABLE licenses (
+  id uuid PRIMARY KEY, envelope bytea NOT NULL, envelope_sha256 bytea NOT NULL UNIQUE CHECK (octet_length(envelope_sha256) = 32),
+  key_id text NOT NULL, licensee_name text NOT NULL, issued_at timestamptz NOT NULL, not_before timestamptz NOT NULL,
+  expires_at timestamptz NOT NULL, features text[] NOT NULL, imported_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  imported_by text NOT NULL, removed_at timestamptz, removed_by text
+);  -- 展示列只用于查询；每个实例自行从 envelope 验签（§8.17.6）
+CREATE TABLE license_revocations (
+  id smallint PRIMARY KEY CHECK (id = 1), envelope bytea NOT NULL, srl_id text NOT NULL,
+  sequence bigint NOT NULL CHECK (sequence >= 0), issued_at timestamptz NOT NULL, imported_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE license_clock (id smallint PRIMARY KEY CHECK (id = 1), high_water_at timestamptz NOT NULL, rollback_detected_at timestamptz);
+INSERT INTO license_clock (id, high_water_at) VALUES (1, now());
+CREATE TABLE license_state (
+  id smallint PRIMARY KEY CHECK (id = 1),
+  state text NOT NULL CHECK (state IN ('community','pending','valid','expiring','grace','over_limit_grace','lapsed')),
+  effective_license_id uuid, t_eval timestamptz, over_limit_since timestamptz, updated_at timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO license_state (id, state) VALUES (1, 'community');
+CREATE TABLE license_usage (name text PRIMARY KEY CHECK (name ~ '^(users|orgs|teams|idp_users|auto_router:[a-z0-9_]+)$'), value bigint NOT NULL DEFAULT 0 CHECK (value >= 0));
+INSERT INTO license_usage (name) VALUES ('users'), ('orgs'), ('teams'), ('idp_users');
 
 INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');
