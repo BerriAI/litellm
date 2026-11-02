@@ -195,7 +195,7 @@ impl Running {
 
     pub(super) async fn auth(&self, secret: &SecretValue) -> Result<Arc<Principal>, AuthError> {
         self.auth
-            .authenticate(&Credentials::Bearer(secret.clone()), ip(1))
+            .authenticate_key(&Credentials::Bearer(secret.clone()), ip(1))
             .await
     }
 
@@ -383,7 +383,7 @@ async fn header_variants_are_equivalent() {
             Credentials::XApiKey(s.clone()),
             Credentials::XLitellmApiKey(s.clone()),
         ] {
-            seen.push(run.auth.authenticate(&creds, ip(1)).await.unwrap());
+            seen.push(run.auth.authenticate_key(&creds, ip(1)).await.unwrap());
         }
         assert!(seen.iter().all(|p| **p == *seen[0]));
         assert_eq!(seen[0].key, Some(issued.key));
@@ -476,7 +476,7 @@ async fn failure_flood_from_one_ip_is_throttled() {
         // Another source is not affected.
         let other = run
             .auth
-            .authenticate(&Credentials::Bearer(issued.secret.clone()), ip(2))
+            .authenticate_key(&Credentials::Bearer(issued.secret.clone()), ip(2))
             .await
             .unwrap();
         assert_eq!(other.key, Some(issued.key));
@@ -659,7 +659,11 @@ async fn admin_role_follows_current_user_role() {
         let run = start(&fx, "auth_admin_role", AuthConfig::default()).await;
         let creds = Credentials::XApiKey(key.secret.clone());
 
-        let actor = run.auth.authenticate_admin(&creds, ip(1)).await.unwrap();
+        let actor = run
+            .auth
+            .authenticate_key_admin(&creds, ip(1))
+            .await
+            .unwrap();
         assert_eq!(actor.audit_id, key.key.to_string());
         assert!(actor.subject.grants.contains(&RoleGrant {
             role: Role::OrgAdmin,
@@ -678,7 +682,11 @@ async fn admin_role_follows_current_user_role() {
             .remove_member(&fx.h.root, org_level)
             .await
             .unwrap();
-        let actor = run.auth.authenticate_admin(&creds, ip(1)).await.unwrap();
+        let actor = run
+            .auth
+            .authenticate_key_admin(&creds, ip(1))
+            .await
+            .unwrap();
         assert_eq!(
             actor.subject.grants,
             vec![RoleGrant {
@@ -713,7 +721,7 @@ async fn admin_role_follows_current_user_role() {
             .unwrap();
         let actor = run
             .auth
-            .authenticate_admin(&Credentials::Bearer(sa_key.secret.clone()), ip(1))
+            .authenticate_key_admin(&Credentials::Bearer(sa_key.secret.clone()), ip(1))
             .await
             .unwrap();
         assert_eq!(
@@ -750,7 +758,7 @@ async fn bootstrap_once_then_master_key_is_break_glass_only() {
         );
         // Before bootstrap the master key administers nothing.
         assert_eq!(
-            run.auth.authenticate_admin(&as_master, ip(1)).await,
+            run.auth.authenticate_key_admin(&as_master, ip(1)).await,
             Err(AuthError::Forbidden)
         );
         assert_eq!(
@@ -793,7 +801,7 @@ async fn bootstrap_once_then_master_key_is_break_glass_only() {
         // Break-glass enabled: a platform admin for administration, audited every time.
         let actor = run
             .auth
-            .authenticate_admin(&as_master, ip(1))
+            .authenticate_key_admin(&as_master, ip(1))
             .await
             .unwrap();
         assert_eq!(actor.subject.caller, Caller::MasterKey);
@@ -817,7 +825,7 @@ async fn bootstrap_once_then_master_key_is_break_glass_only() {
         // Break-glass disabled.
         let run = start(&fx, "auth_bootstrap_off", master_cfg(false)).await;
         assert_eq!(
-            run.auth.authenticate_admin(&as_master, ip(1)).await,
+            run.auth.authenticate_key_admin(&as_master, ip(1)).await,
             Err(AuthError::Forbidden)
         );
         assert_eq!(run.auth(&master).await, Err(AuthError::Unauthenticated));
@@ -918,7 +926,7 @@ async fn master_key_guessing_is_throttled_and_not_an_oracle() {
         for n in 1..=20 {
             let r = run
                 .auth
-                .authenticate_admin(&Credentials::Bearer(guess(n)), ip(7))
+                .authenticate_key_admin(&Credentials::Bearer(guess(n)), ip(7))
                 .await;
             assert_eq!(r.map(|_| ()), Err(AuthError::Unauthenticated), "guess {n}");
         }
@@ -927,7 +935,7 @@ async fn master_key_guessing_is_throttled_and_not_an_oracle() {
             Credentials::Bearer(master.clone()),
         ] {
             assert!(matches!(
-                run.auth.authenticate_admin(&creds, ip(7)).await,
+                run.auth.authenticate_key_admin(&creds, ip(7)).await,
                 Err(AuthError::Throttled { .. })
             ));
         }
@@ -981,7 +989,7 @@ async fn key_without_inference_scope_is_forbidden_for_inference() {
         // The same key still administers.
         let actor = run
             .auth
-            .authenticate_admin(&Credentials::Bearer(admin_only.secret.clone()), ip(1))
+            .authenticate_key_admin(&Credentials::Bearer(admin_only.secret.clone()), ip(1))
             .await
             .unwrap();
         assert_eq!(actor.audit_id, admin_only.key.to_string());
@@ -1013,7 +1021,7 @@ async fn cached_key_survives_an_attack_on_its_prefix() {
         for (n, key) in same_prefix_failures(&prefix, 21).iter().enumerate() {
             let r = run
                 .auth
-                .authenticate(
+                .authenticate_key(
                     &Credentials::Bearer(key.clone()),
                     ip(100 + u8::try_from(n).unwrap()),
                 )
@@ -1028,7 +1036,7 @@ async fn cached_key_survives_an_attack_on_its_prefix() {
         // The cached key with that prefix keeps working from a fresh source.
         let p = run
             .auth
-            .authenticate(&Credentials::Bearer(issued.secret.clone()), ip(200))
+            .authenticate_key(&Credentials::Bearer(issued.secret.clone()), ip(200))
             .await
             .unwrap();
         assert_eq!(p.key, Some(issued.key));

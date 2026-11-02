@@ -1,14 +1,14 @@
 //! Authentication of virtual keys into principals (design §8.1; plan Task 19, D17, D18, D29,
 //! D35).
 //!
-//! [`Authenticator::authenticate`] (inference) runs a fixed order: the source IP's throttle
+//! [`Authenticator::authenticate_key`] (inference) runs a fixed order: the source IP's throttle
 //! mark (429) → format (`sk-<prefix8>-<secret32>`, else 401 without touching PostgreSQL) →
 //! snapshot freshness (503) → negative cache → principal cache → the key prefix's throttle mark
 //! (429, only on the path that reaches PostgreSQL) → one indexed lookup by hash, re-compared in
 //! constant time → state checks → the `inference` scope (403) → assembly from the key row and
 //! the snapshot's organization, team and project rows. It never compares against the master
 //! key: a master key presented for inference is an unknown credential like any other (401).
-//! [`Authenticator::authenticate_admin`] checks the IP mark first, then the master key
+//! [`Authenticator::authenticate_key_admin`] checks the IP mark first, then the master key
 //! (break-glass), and otherwise always reads the key and its owner's current roles from the
 //! database (§8.1 "管理操作按当前角色授权，不依赖过期的 Principal 角色").
 //!
@@ -278,7 +278,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
 
     /// The principal of an inference request; a key without the `inference` scope is
     /// `Forbidden` and never cached.
-    pub async fn authenticate(
+    pub async fn authenticate_key(
         &self,
         creds: &Credentials,
         source_ip: IpAddr,
@@ -313,7 +313,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
 
     /// The actor of an administrative call, with the key owner's current roles read now; the
     /// master key only in break-glass use after bootstrap (D29).
-    pub async fn authenticate_admin(
+    pub async fn authenticate_key_admin(
         &self,
         creds: &Credentials,
         source_ip: IpAddr,

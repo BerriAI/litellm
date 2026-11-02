@@ -52,7 +52,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> ApiAuthentication
         ctx: &RequestContext,
     ) -> Result<Arc<Principal>, AuthError> {
         let creds = creds.ok_or(AuthError::Unauthenticated)?;
-        self.keys.authenticate(creds, ctx.client_ip).await
+        self.keys.authenticate_key(creds, ctx.client_ip).await
     }
 
     async fn authenticate_admin(
@@ -61,6 +61,6 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> ApiAuthentication
         ctx: &RequestContext,
     ) -> Result<Actor, AuthError> {
         let creds = creds.ok_or(AuthError::Unauthenticated)?;
-        self.keys.authenticate_admin(creds, ctx.client_ip).await
+        self.keys.authenticate_key_admin(creds, ctx.client_ip).await
     }
 }
