@@ -218,7 +218,7 @@ impl ModelFixture {
         params: &DeploymentParams,
     ) -> Result<DeploymentId, SupportError> {
         let id = Ulid::new();
-        sqlx::query!(
+        let inserted = sqlx::query!(
             "INSERT INTO deployments (id, model_group_id, owner_org, provider, endpoint, \
              upstream_model, params) \
              SELECT $1, mg.id, mg.owner_org, $3, $4, $5, $6 FROM model_groups mg WHERE mg.id = $2",
@@ -230,7 +230,13 @@ impl ModelFixture {
             serde_json::to_value(params)?
         )
         .execute(pool)
-        .await?;
+        .await?
+        .rows_affected();
+        if inserted != 1 {
+            return Err(SupportError::Fixture(format!(
+                "model group {group} does not exist"
+            )));
+        }
         Ok(DeploymentId::new(id))
     }
 }

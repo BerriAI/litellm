@@ -167,8 +167,16 @@ pub struct ModelGroupRow {
     pub version: u64,
     /// Further names the group answers to (§6.3 resolution steps 2 and 3).
     pub aliases: Vec<String>,
-    pub admission: GroupAdmission,
     pub kind: ModelGroupKind,
+    /// `None`: the stored settings do not decode, and the group is an unavailable placeholder
+    /// that still owns its name, so resolution answers 503 instead of falling through (E-T9-1).
+    pub settings: Option<GroupSettings>,
+}
+
+/// The decoded settings of an available model group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupSettings {
+    pub admission: GroupAdmission,
     pub routing: RoutingPolicy,
     pub cache: CachePolicy,
     /// `Some` exactly for a wildcard group.

@@ -8,3 +8,15 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+bytes.workspace = true
+futures-util.workspace = true
+http.workspace = true
+jiff.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+litellm-domain.workspace = true
+litellm-infra-http.workspace = true
+litellm-ports.workspace = true
+litellm-util.workspace = true

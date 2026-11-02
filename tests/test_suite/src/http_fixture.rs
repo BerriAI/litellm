@@ -2,6 +2,7 @@
 //! prove whether a connection arrived; it never imitates a provider response.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -10,24 +11,38 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
+use axum::body::Body;
 use axum::http::{StatusCode, header};
 use axum::routing::get;
 use axum::serve::ListenerExt;
+use bytes::Bytes;
+use futures_util::stream;
 use litellm_infra_http::{Lookup, NameResolver};
+use tokio::sync::Semaphore;
 
 use crate::SupportError;
 
 /// Length of the `/big` response body.
 pub const BIG_BODY_LEN: usize = 2048;
 
+/// Number of chunks the `/chunks` response carries.
+pub const CHUNK_COUNT: usize = 4;
+
+/// The `i`-th chunk of `/chunks`.
+pub fn chunk(i: usize) -> Bytes {
+    Bytes::from(format!("chunk-{i}\n"))
+}
+
 /// A loopback HTTP/1 server counting accepted TCP connections.
 ///
 /// Routes: `/` → `200 ok`; `/big` → `BIG_BODY_LEN` bytes; `/redirect` → `302` to the
-/// location given at start.
+/// location given at start; `/chunks` → a chunked body of `CHUNK_COUNT` chunks, each sent only
+/// after `release_chunks` allowed it.
 #[derive(Debug)]
 pub struct HttpFixture {
     addr: SocketAddr,
     connections: Arc<AtomicUsize>,
+    chunk_gate: Arc<Semaphore>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -39,12 +54,21 @@ impl HttpFixture {
         let connections = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&connections);
         let location = redirect_to.unwrap_or_else(|| "/".to_owned());
+        let chunk_gate = Arc::new(Semaphore::new(0));
+        let gate = Arc::clone(&chunk_gate);
         let app = Router::new()
             .route("/", get(|| async { "ok" }))
             .route("/big", get(|| async { vec![b'x'; BIG_BODY_LEN] }))
             .route(
                 "/redirect",
                 get(move || async move { (StatusCode::FOUND, [(header::LOCATION, location)]) }),
+            )
+            .route(
+                "/chunks",
+                get(move || {
+                    let gate = Arc::clone(&gate);
+                    async move { chunked(gate) }
+                }),
             );
         let listener = listener.tap_io(move |_| {
             counter.fetch_add(1, Ordering::SeqCst);
@@ -57,6 +81,7 @@ impl HttpFixture {
         Ok(Self {
             addr,
             connections,
+            chunk_gate,
             task,
         })
     }
@@ -70,6 +95,25 @@ impl HttpFixture {
     pub fn connections(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
     }
+
+    /// Lets `/chunks` send `n` more chunks.
+    pub fn release_chunks(&self, n: usize) {
+        self.chunk_gate.add_permits(n);
+    }
+}
+
+/// Each chunk waits for one permit of `gate`.
+fn chunked(gate: Arc<Semaphore>) -> Body {
+    Body::from_stream(stream::unfold(0, move |i| {
+        let gate = Arc::clone(&gate);
+        async move {
+            if i >= CHUNK_COUNT {
+                return None;
+            }
+            gate.acquire().await.ok()?.forget();
+            Some((Ok::<_, Infallible>(chunk(i)), i + 1))
+        }
+    }))
 }
 
 impl Drop for HttpFixture {

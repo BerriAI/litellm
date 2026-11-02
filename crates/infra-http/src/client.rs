@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
+use futures_util::Stream;
 use litellm_util::secret::SecretValue;
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -177,7 +178,7 @@ fn proxy_error(err: reqwest::Error) -> HttpError {
     HttpError::Build(chain_message(&err.without_url()))
 }
 
-type CacheKey = (PoolKey, UrlPolicy);
+type CacheKey = (PoolKey, UrlPolicy, Duration);
 
 /// Factory and LRU cache of outbound clients; the only place reqwest clients are built.
 #[derive(Clone)]
@@ -226,14 +227,28 @@ impl HttpClients {
 
     /// The cached client for `(key, policy)`, built on first use.
     pub fn client(&self, key: PoolKey, policy: UrlPolicy) -> Result<OutboundClient, HttpError> {
+        self.client_with_connect_timeout(key, policy, self.cfg.connect_timeout)
+    }
+
+    /// Like `client`, but connecting within `connect_timeout` instead of the configured one
+    /// (a deployment's own connect timeout, §8.3).
+    pub fn client_with_connect_timeout(
+        &self,
+        key: PoolKey,
+        policy: UrlPolicy,
+        connect_timeout: Duration,
+    ) -> Result<OutboundClient, HttpError> {
         check_origin(&key.origin)?;
-        let cache_key = (key, policy);
+        let cache_key = (key, policy, connect_timeout);
         self.cache
-            .try_get_with_by_ref(&cache_key, || self.build(&cache_key.0, &cache_key.1))
+            .try_get_with_by_ref(&cache_key, || self.build(&cache_key))
             .map_err(|e| (*e).clone())
     }
 
-    fn build(&self, key: &PoolKey, policy: &UrlPolicy) -> Result<OutboundClient, HttpError> {
+    fn build(
+        &self,
+        (key, policy, connect_timeout): &CacheKey,
+    ) -> Result<OutboundClient, HttpError> {
         let cfg = &self.cfg;
         let proxy_host = cfg
             .proxy
@@ -246,7 +261,7 @@ impl HttpClients {
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(cfg.connect_timeout)
+            .connect_timeout(*connect_timeout)
             .timeout(cfg.request_timeout)
             .pool_idle_timeout(cfg.pool_idle_timeout)
             .user_agent(cfg.user_agent.as_str())
@@ -329,6 +344,11 @@ impl fmt::Debug for OutboundResponse {
 }
 
 impl OutboundResponse {
+    /// The body as chunks in arrival order; a transport failure mid-body is the last item.
+    pub fn into_stream(self) -> impl Stream<Item = Result<Bytes, HttpError>> + Send {
+        crate::stream::body_chunks(self.body)
+    }
+
     /// Reads the whole body, failing once it exceeds `max` bytes.
     pub async fn bytes_limited(mut self, max: usize) -> Result<Bytes, HttpError> {
         let too_large = HttpError::BodyTooLarge { max };

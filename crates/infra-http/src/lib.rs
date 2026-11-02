@@ -9,6 +9,7 @@ mod client;
 mod error;
 mod policy;
 mod resolver;
+mod stream;
 
 pub use client::{
     ClientIdentity, HttpClients, HttpConfig, OutboundClient, OutboundResponse, PoolKey, TlsProfile,

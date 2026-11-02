@@ -34,7 +34,9 @@ pub trait DiscoveryRepo: Send + Sync {
     ) -> impl Future<Output = Result<Vec<DiscoveredModel>, DiscoveryError>> + Send;
 
     /// Fenced by `lease`: inserts each new model of `deployment` and refreshes `last_seen_at` of
-    /// the ones already known (`first_seen_at` is kept). Models no longer listed stay.
+    /// the ones already known (`first_seen_at` is kept). Models no longer listed stay. When a
+    /// model is new, the deployment owner's configuration revision is bumped in the same
+    /// transaction (§8.4.2.4 via §8.12).
     fn record(
         &self,
         lease: &LeaderLease,

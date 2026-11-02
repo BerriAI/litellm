@@ -1,10 +1,12 @@
 use std::time::Duration;
 
 use litellm_domain::admission::models::ModelGroupKind;
-use litellm_domain::ids::{DeploymentId, InstanceId};
+use litellm_domain::ids::{DeploymentId, InstanceId, ModelGroupId, OrgId};
 use litellm_domain::router::policy::{DeploymentParams, Endpoint};
+use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
+use litellm_infra_postgres::revision::{ensure_org_scope, read_all};
 use litellm_ports::jobs::{JobName, LeaderEpoch, LeaderLease};
 use litellm_ports::models::{DiscoveryError, DiscoveryRepo};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
@@ -101,7 +103,7 @@ impl Harness {
             r#"SELECT (extract(epoch from first_seen_at) * 1000000)::bigint AS "first!",
                       (extract(epoch from last_seen_at) * 1000000)::bigint AS "last!"
                FROM discovered_models WHERE deployment_id = $1 AND model_id = $2"#,
-            litellm_infra_postgres::ids::to_uuid(d.ulid()),
+            to_uuid(d.ulid()),
             model
         )
         .fetch_one(&self.pool)
@@ -187,6 +189,105 @@ async fn record_with_a_stale_epoch_is_fenced() {
             }
         );
         assert!(h.repo.discovered(&[d]).await.unwrap().is_empty());
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn new_models_bump_the_owner_revision() {
+    bounded(async {
+        let h = harness("discovery_revision").await;
+        let global = h.deployment("openai/*").await;
+        let org = OrgId::new(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO organizations (id, name) VALUES ($1, 'disco')",
+            to_uuid(org.ulid())
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        {
+            let mut conn = h.pool.acquire().await.unwrap();
+            ensure_org_scope(&mut conn, org).await.unwrap();
+        }
+        let group = ModelFixture::group(
+            &h.pool,
+            Some(org),
+            "private/*",
+            ModelGroupKind::Wildcard,
+            &GroupPolicy {
+                wildcard: Some(Default::default()),
+                ..GroupPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+        let private = ModelFixture::deployment(
+            &h.pool,
+            group,
+            "openai",
+            &Endpoint::Url {
+                base_url: Url::parse("https://api.example.com").unwrap(),
+            },
+            "{capture}",
+            &DeploymentParams::default(),
+        )
+        .await
+        .unwrap();
+        let leader = h.elect(1).await;
+        let revisions = || async {
+            let mut conn = h.pool.acquire().await.unwrap();
+            read_all(&mut conn).await.unwrap()
+        };
+        let before = revisions().await;
+
+        h.repo
+            .record(&leader, global, &names(&["a"]))
+            .await
+            .unwrap();
+        let after_new = revisions().await;
+        assert_eq!(after_new.global, before.global + 1);
+        assert_eq!(after_new.orgs, before.orgs);
+
+        h.repo
+            .record(&leader, global, &names(&["a"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            revisions().await,
+            after_new,
+            "a re-seen model changes no revision"
+        );
+
+        h.repo
+            .record(&leader, private, &names(&["x", "y"]))
+            .await
+            .unwrap();
+        let after_org = revisions().await;
+        assert_eq!(after_org.global, after_new.global);
+        assert_eq!(after_org.orgs[&org], after_new.orgs[&org] + 1);
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fixture_deployment_of_a_missing_group_fails() {
+    bounded(async {
+        let h = harness("discovery_fixture_missing_group").await;
+        let missing = ModelFixture::deployment(
+            &h.pool,
+            ModelGroupId::new(Ulid::new()),
+            "openai",
+            &Endpoint::Url {
+                base_url: Url::parse("https://api.example.com").unwrap(),
+            },
+            "m",
+            &DeploymentParams::default(),
+        )
+        .await;
+        assert!(missing.is_err());
         h.close().await;
     })
     .await;

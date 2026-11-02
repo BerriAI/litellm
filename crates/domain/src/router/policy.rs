@@ -4,16 +4,19 @@
 //! checks what the types cannot express.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
 
 use ipnet::IpNet;
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 use url::{Host, Url};
 
 use crate::admission::models::ModelGroupKind;
 use crate::admission::tags::{TagNameError, validate_tag_name};
 use crate::controls::rules::GroupFlag;
 use crate::controls::{is_never_forwarded, is_token};
+use crate::net::is_internal_ip;
 use crate::usage::detail::EndpointFamily;
 
 use super::affinity::AffinityMode;
@@ -32,6 +35,8 @@ const DEFAULT_REFRESH_SECS: NonZeroU32 = nz32(5);
 const DEFAULT_IDLE_EVICT_SECS: NonZeroU32 = nz32(300);
 const DEFAULT_DNS_TIMEOUT_MS: NonZeroU32 = nz32(2000);
 const MIN_HEDGE_PARALLEL: u32 = 2;
+/// Every parallel attempt is a billed upstream call; the design sets no limit, so a conservative one.
+const MAX_HEDGE_PARALLEL: u32 = 5;
 /// The upstream model of a wildcard deployment is a template around the captured name (§8.4.2.2).
 pub const CAPTURE_PLACEHOLDER: &str = "{capture}";
 
@@ -57,9 +62,6 @@ pub struct RoutingPolicy {
     pub flags: BTreeSet<GroupFlag>,
     pub fastest_response: Option<Hedge>,
     pub probe_interval_s: Option<NonZeroU32>,
-    /// `None` leaves request tags to the key and team `allowed_tags`; `Some` further narrows the
-    /// tags a request to this group may carry (A.3.13 `tags`, E-T8-1; enforced at admission).
-    pub allowed_request_tags: Option<BTreeSet<String>>,
 }
 
 /// `cooldown_ms` is how long a tripped deployment stays cooling down (§8.3). `allowed_fails`
@@ -135,7 +137,9 @@ pub enum PolicyError {
     RetryBackoff { base_ms: u64, max_ms: u64 },
     #[error("every timeout must be positive")]
     ZeroTimeout,
-    #[error("fastest_response.max_parallel must be at least {MIN_HEDGE_PARALLEL}, got {0}")]
+    #[error(
+        "fastest_response.max_parallel must be in {MIN_HEDGE_PARALLEL}..={MAX_HEDGE_PARALLEL}, got {0}"
+    )]
     HedgeParallel(u32),
     #[error("{field} `{tag}`: {error}")]
     Tag {
@@ -155,6 +159,8 @@ pub enum PolicyError {
     K8sNoCidrs,
     #[error("a k8s service endpoint is only allowed on a global deployment")]
     K8sPrivate,
+    #[error("an organization deployment must not target an internal address or localhost")]
+    InternalAddress,
     #[error("forward_headers entry `{0}` is not a lowercase header name")]
     HeaderName(String),
     #[error("forward_headers entry `{0}` is never forwarded upstream")]
@@ -185,14 +191,11 @@ impl RoutingPolicy {
             return Err(PolicyError::ZeroTimeout);
         }
         if let Some(hedge) = self.fastest_response
-            && hedge.max_parallel < MIN_HEDGE_PARALLEL
+            && !(MIN_HEDGE_PARALLEL..=MAX_HEDGE_PARALLEL).contains(&hedge.max_parallel)
         {
             return Err(PolicyError::HedgeParallel(hedge.max_parallel));
         }
-        self.allowed_request_tags
-            .iter()
-            .flatten()
-            .try_for_each(|tag| tag_name("allowed_request_tags", tag))
+        Ok(())
     }
 }
 
@@ -233,19 +236,46 @@ pub fn validate_upstream_model(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Endpoint {
-    Url { base_url: Url },
+    Url {
+        #[serde(deserialize_with = "base_url")]
+        base_url: Url,
+    },
     K8sService(K8sEndpoint),
 }
 
+/// The `url` crate's own error quotes the input, which may carry userinfo (E-T9-1 ⑤).
+fn base_url<'de, D: Deserializer<'de>>(d: D) -> Result<Url, D::Error> {
+    let raw = String::deserialize(d)?;
+    Url::parse(&raw).map_err(|e| D::Error::custom(format!("invalid base_url: {e}")))
+}
+
 impl Endpoint {
-    /// `global` is false for an organization's private deployment, which may not use a
-    /// `K8sService` endpoint (§8.14.1).
+    /// `global` is false for an organization's private deployment: it may not use a
+    /// `K8sService` endpoint (§8.14.1) nor a `Url` naming an internal address literal or
+    /// `localhost` (E-T9-1 ⑦). Names that resolve to internal addresses are refused after DNS,
+    /// at connect time.
     pub fn validate(&self, global: bool) -> Result<(), PolicyError> {
         match self {
-            Endpoint::Url { base_url } => validate_base_url(base_url),
+            Endpoint::Url { base_url } => {
+                validate_base_url(base_url)?;
+                if global || !names_internal_host(base_url) {
+                    Ok(())
+                } else {
+                    Err(PolicyError::InternalAddress)
+                }
+            }
             Endpoint::K8sService(_) if !global => Err(PolicyError::K8sPrivate),
             Endpoint::K8sService(k8s) => k8s.validate(),
         }
+    }
+}
+
+fn names_internal_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(ip)) => is_internal_ip(IpAddr::V4(ip)),
+        Some(Host::Ipv6(ip)) => is_internal_ip(IpAddr::V6(ip)),
+        Some(Host::Domain(name)) => name.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+        None => true,
     }
 }
 

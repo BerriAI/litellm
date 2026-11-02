@@ -24,10 +24,11 @@ use litellm_domain::router::policy::{
 use litellm_ports::catalog::DocKind;
 use litellm_ports::config::{
     ConfigScope, ConfigSnapshotData, CredentialRow, DeploymentRow, GlobalConfig, GrantRow, Grantee,
-    ModelGroupRow, OrgConfig, OrgRow, PartialSnapshotData, ProjectRow, RevisionVector,
-    SnapshotError, SnapshotSource, TagRow, TeamRow,
+    GroupSettings, ModelGroupRow, OrgConfig, OrgRow, PartialSnapshotData, ProjectRow,
+    RevisionVector, SnapshotError, SnapshotSource, TagRow, TeamRow,
 };
 use litellm_ports::secrets::{KekId, KekState, SealedRecord};
+use litellm_util::error::value_free_de_message;
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
@@ -161,6 +162,20 @@ fn json<T: DeserializeOwned>(
     value: serde_json::Value,
 ) -> Result<T, SnapshotError> {
     serde_json::from_value(value).map_err(|e| decode(table, from_uuid(id), format!("{field}: {e}")))
+}
+
+/// Like [`json`], but the reason never quotes the stored value: a malformed `base_url` may carry
+/// userinfo, and deployment params are free text.
+fn json_value_free<T: DeserializeOwned>(
+    table: &'static str,
+    id: Uuid,
+    field: &str,
+    value: serde_json::Value,
+) -> Result<T, SnapshotError> {
+    serde_json::from_value(value).map_err(|e| {
+        let reason = value_free_de_message(&e.to_string());
+        decode(table, from_uuid(id), format!("{field}: {reason}"))
+    })
 }
 
 fn policy(
@@ -508,10 +523,7 @@ async fn fetch_groups(
     .fetch_all(conn)
     .await
     .map_err(db)?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|r| isolate_failed(group_row(r)))
-        .collect())
+    rows.into_iter().map(group_row).collect()
 }
 
 struct GroupRecord {
@@ -527,32 +539,50 @@ struct GroupRecord {
     wildcard: Option<serde_json::Value>,
 }
 
+const GROUPS: &str = "model_groups";
+
+/// A group whose settings do not decode stays as an unavailable placeholder under its name
+/// (E-T9-1); the table's CHECK keeps `kind` valid, the name decides it otherwise.
 fn group_row(r: GroupRecord) -> Result<ModelGroupRow, SnapshotError> {
-    const TABLE: &str = "model_groups";
+    let settings = isolate_failed("model_group", group_settings(&r));
+    let kind = r.kind.parse::<ModelGroupKind>().unwrap_or_else(|_| {
+        if names_wildcard_group(&r.name) {
+            ModelGroupKind::Wildcard
+        } else {
+            ModelGroupKind::Exact
+        }
+    });
+    Ok(ModelGroupRow {
+        id: ModelGroupId::new(from_uuid(r.id)),
+        owner_org: r.owner_org.map(org_id),
+        version: version(GROUPS, r.id, r.version)?,
+        name: r.name,
+        aliases: r.aliases,
+        kind,
+        settings,
+    })
+}
+
+fn group_settings(r: &GroupRecord) -> Result<GroupSettings, SnapshotError> {
     let invalid =
-        |field: &str, e: &dyn Display| decode(TABLE, from_uuid(r.id), format!("{field}: {e}"));
-    let kind = group_kind(TABLE, r.id, &r.kind)?;
+        |field: &str, e: &dyn Display| decode(GROUPS, from_uuid(r.id), format!("{field}: {e}"));
+    let kind = group_kind(GROUPS, r.id, &r.kind)?;
     validate_group_name(kind, &r.name).map_err(|e| invalid("name", &e))?;
-    let routing = json::<RoutingPolicy>(TABLE, r.id, "routing_policy", r.routing_policy)?;
+    let routing = json::<RoutingPolicy>(GROUPS, r.id, "routing_policy", r.routing_policy.clone())?;
     routing
         .validate()
         .map_err(|e| invalid("routing_policy", &e))?;
     let wildcard = r
         .wildcard
-        .map(|w| json::<WildcardPolicy>(TABLE, r.id, "wildcard", w))
+        .clone()
+        .map(|w| json::<WildcardPolicy>(GROUPS, r.id, "wildcard", w))
         .transpose()?;
     if let Some(policy) = &wildcard {
         policy.validate().map_err(|e| invalid("wildcard", &e))?;
     }
-    Ok(ModelGroupRow {
-        id: ModelGroupId::new(from_uuid(r.id)),
-        owner_org: r.owner_org.map(org_id),
-        version: version(TABLE, r.id, r.version)?,
-        admission: json::<GroupAdmission>(TABLE, r.id, "admission", r.admission)?,
-        cache: json::<CachePolicy>(TABLE, r.id, "cache_policy", r.cache_policy)?,
-        name: r.name,
-        aliases: r.aliases,
-        kind,
+    Ok(GroupSettings {
+        admission: json::<GroupAdmission>(GROUPS, r.id, "admission", r.admission.clone())?,
+        cache: json::<CachePolicy>(GROUPS, r.id, "cache_policy", r.cache_policy.clone())?,
         routing,
         wildcard,
     })
@@ -563,11 +593,12 @@ fn group_kind(table: &'static str, id: Uuid, kind: &str) -> Result<ModelGroupKin
         .map_err(|e| decode(table, from_uuid(id), format!("kind: {e}")))
 }
 
-/// Entry failure isolation: a group or deployment that does not decode is left out of the
-/// snapshot with an ERROR, and every other entry still loads.
-fn isolate_failed<T>(entry: Result<T, SnapshotError>) -> Option<T> {
+/// Entry failure isolation (E-T9-1): ERROR `config_entry_isolated` with the entry `kind`. A
+/// deployment is left out; a group keeps an unavailable placeholder. P3 has no metrics facility
+/// yet, so `config_entry_isolated_total{kind}` is not emitted.
+fn isolate_failed<T>(kind: &'static str, entry: Result<T, SnapshotError>) -> Option<T> {
     entry
-        .inspect_err(|error| tracing::error!(%error, "config_entry_isolated"))
+        .inspect_err(|error| tracing::error!(%error, kind, "config_entry_isolated"))
         .ok()
 }
 
@@ -597,7 +628,7 @@ async fn fetch_deployments(
     .map_err(db)?;
     Ok(rows
         .into_iter()
-        .filter_map(|r| isolate_failed(deployment_row(r)))
+        .filter_map(|r| isolate_failed("deployment", deployment_row(r)))
         .collect())
 }
 
@@ -632,11 +663,11 @@ fn deployment_row(r: DeploymentRecord) -> Result<DeploymentRow, SnapshotError> {
         "disabled" => false,
         other => return Err(invalid("admin_state", &other)),
     };
-    let endpoint = json::<Endpoint>(TABLE, r.id, "endpoint", r.endpoint)?;
+    let endpoint = json_value_free::<Endpoint>(TABLE, r.id, "endpoint", r.endpoint)?;
     endpoint
         .validate(r.owner_org.is_none())
         .map_err(|e| invalid("endpoint", &e))?;
-    let params = json::<DeploymentParams>(TABLE, r.id, "params", r.params)?;
+    let params = json_value_free::<DeploymentParams>(TABLE, r.id, "params", r.params)?;
     params.validate().map_err(|e| invalid("params", &e))?;
     let kind = group_kind(TABLE, r.id, &r.group_kind)?;
     validate_upstream_model(kind, &r.upstream_model).map_err(|e| invalid("upstream_model", &e))?;

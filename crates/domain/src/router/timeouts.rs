@@ -21,12 +21,12 @@ pub struct Timeouts {
     pub total_non_stream: Duration,
 }
 
-/// The design fixes no values (§8.3): `connect` is a TCP+TLS handshake budget, the other three
-/// follow the 600 s request timeout of the official OpenAI SDKs. Task 45 writes them back.
+/// Reference defaults (`litellm/constants.py`): `HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS` (5 s) for
+/// `connect`, `COMPLETION_HTTP_FALLBACK_SECONDS` (600 s) for the other three (E-T9-1 ④).
 impl Default for Timeouts {
     fn default() -> Timeouts {
         Timeouts {
-            connect: Duration::from_secs(10),
+            connect: Duration::from_secs(5),
             ttft: Duration::from_secs(600),
             idle: Duration::from_secs(600),
             total_non_stream: Duration::from_secs(600),
