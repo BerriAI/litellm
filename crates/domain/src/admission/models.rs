@@ -1,8 +1,11 @@
-//! Model-group name resolution (design §6.3; plan D20). Steps ① team alias, ② the caller
-//! organization's private name or alias, ③ a granted global name or alias; wildcard groups and
-//! access-group names extend this function in P3/P10.
+//! Model-group name resolution (design §6.3, §8.4.2.2; plan D20). Steps ① team alias, ② the
+//! caller organization's private name or alias, ③ a granted global name or alias, ④ the
+//! organization's private wildcard groups, ⑤ granted global wildcard groups; access-group names
+//! extend this function in P10.
 
 use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
 
 use crate::ids::{ModelGroupId, OrgId};
 
@@ -18,25 +21,126 @@ pub struct ModelCandidate {
     pub granted: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnknownModelPolicy {
+    #[default]
+    CatalogOnly,
+    AllowUnpriced,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Discover {
+    #[default]
+    Catalog,
+    ProviderApi,
+    Both,
+}
+
+/// `allow`/`deny` match the captured model: a trailing `*` matches by prefix, an entry without
+/// one names a single model. An empty `allow` admits every model.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WildcardPolicy {
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+    pub unknown_model_policy: UnknownModelPolicy,
+    pub discover: Discover,
+}
+
+/// A wildcard model group visible to name resolution; `pattern` is its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WildcardCandidate {
+    pub id: ModelGroupId,
+    pub owner_org: Option<OrgId>,
+    pub pattern: String,
+    pub granted: bool,
+    pub policy: WildcardPolicy,
+}
+
+/// `captured` is the part of the requested name matched by a wildcard group's `*`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedModel {
+    pub group: ModelGroupId,
+    pub captured: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PatternError {
+    #[error("a wildcard pattern must end with `*`")]
+    MissingTrailingStar,
+    #[error("`*` is only allowed once, at the end of the pattern")]
+    InteriorStar,
+}
+
+pub fn validate_pattern(p: &str) -> Result<(), PatternError> {
+    match p.strip_suffix('*') {
+        Some(prefix) if !prefix.contains('*') => Ok(()),
+        _ if p.contains('*') => Err(PatternError::InteriorStar),
+        _ => Err(PatternError::MissingTrailingStar),
+    }
+}
+
+/// Two patterns of one tier with the same literal prefix would tie on every name they match,
+/// so configuration writes reject the pair.
+pub fn conflicting_patterns(a: &str, b: &str) -> bool {
+    literal_prefix(a) == literal_prefix(b)
+}
+
+fn literal_prefix(p: &str) -> &str {
+    p.strip_suffix('*').unwrap_or(p)
+}
+
+/// Steps ②/④ see the caller organization's private groups, ③/⑤ the granted global ones.
+#[derive(Clone, Copy)]
+enum Tier {
+    Private,
+    GrantedGlobal,
+}
+
+impl Tier {
+    fn admits(self, caller_org: OrgId, owner_org: Option<OrgId>, granted: bool) -> bool {
+        match self {
+            Tier::Private => owner_org == Some(caller_org),
+            Tier::GrantedGlobal => owner_org.is_none() && granted,
+        }
+    }
+}
+
 pub fn resolve_model_group(
     requested: &str,
     team_aliases: &BTreeMap<String, ModelGroupId>,
     caller_org: OrgId,
     candidates: &[ModelCandidate],
-) -> Option<ModelGroupId> {
-    let private = |c: &ModelCandidate| c.owner_org == Some(caller_org);
-    let granted_global = |c: &ModelCandidate| c.owner_org.is_none() && c.granted;
+    wildcards: &[WildcardCandidate],
+) -> Option<ResolvedModel> {
+    let visible = |tier: Tier, c: &ModelCandidate| tier.admits(caller_org, c.owner_org, c.granted);
+    let exact = |group| ResolvedModel {
+        group,
+        captured: None,
+    };
     if let Some(id) = team_aliases.get(requested) {
         // An alias is team configuration, but its target may be stale or foreign: it counts only
         // when the caller can see it (same predicates as ② and ③), and a miss does not fall
         // through to them.
         return candidates
             .iter()
-            .any(|c| c.id == *id && (private(c) || granted_global(c)))
-            .then_some(*id);
+            .any(|c| c.id == *id && (visible(Tier::Private, c) || visible(Tier::GrantedGlobal, c)))
+            .then(|| exact(*id));
     }
-    match_tier(requested, candidates, private)
-        .or_else(|| match_tier(requested, candidates, granted_global))
+    let exact_tier = |tier| match_tier(requested, candidates, |c| visible(tier, c)).map(exact);
+    let wildcard_tier = |tier: Tier| {
+        match_wildcard_tier(requested, wildcards, |w| {
+            tier.admits(caller_org, w.owner_org, w.granted)
+        })
+    };
+    exact_tier(Tier::Private)
+        .or_else(|| exact_tier(Tier::GrantedGlobal))
+        .map(Some)
+        .or_else(|| wildcard_tier(Tier::Private))
+        .or_else(|| wildcard_tier(Tier::GrantedGlobal))
+        .flatten()
 }
 
 /// Within one tier an exact name beats an alias; ties go to the earlier candidate.
@@ -49,4 +153,44 @@ fn match_tier(
     let by_name = tier.clone().find(|c| c.name == requested);
     let by_alias = || tier.find(|c| c.aliases.iter().any(|a| a == requested));
     by_name.or_else(by_alias).map(|c| c.id)
+}
+
+/// `None`: no pattern of the tier matches. `Some(None)`: the longest-prefix match (the earlier
+/// one on a tie) excludes the captured model; resolution stops there, as at any first hit.
+fn match_wildcard_tier(
+    requested: &str,
+    wildcards: &[WildcardCandidate],
+    in_tier: impl Fn(&WildcardCandidate) -> bool,
+) -> Option<Option<ResolvedModel>> {
+    let (winner, captured) = wildcards
+        .iter()
+        .filter(|w| in_tier(w))
+        .filter_map(|w| capture(&w.pattern, requested).map(|captured| (w, captured)))
+        .min_by_key(|(w, _)| std::cmp::Reverse(w.pattern.len()))?;
+    Some(winner.policy.admits(captured).then(|| ResolvedModel {
+        group: winner.id,
+        captured: Some(captured.to_owned()),
+    }))
+}
+
+/// The non-empty remainder after a pattern's literal prefix; a pattern without its trailing `*`
+/// matches nothing.
+fn capture<'a>(pattern: &str, requested: &'a str) -> Option<&'a str> {
+    let prefix = pattern.strip_suffix('*')?;
+    requested
+        .strip_prefix(prefix)
+        .filter(|captured| !captured.is_empty())
+}
+
+impl WildcardPolicy {
+    fn admits(&self, model: &str) -> bool {
+        let listed = |list: &[String]| list.iter().any(|p| entry_matches(p, model));
+        (self.allow.is_empty() || listed(&self.allow)) && !listed(&self.deny)
+    }
+}
+
+fn entry_matches(entry: &str, model: &str) -> bool {
+    entry
+        .strip_suffix('*')
+        .map_or(entry == model, |prefix| model.starts_with(prefix))
 }
