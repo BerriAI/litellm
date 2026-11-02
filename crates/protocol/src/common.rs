@@ -79,6 +79,14 @@ pub(crate) struct Tagged<'a, T: Serialize> {
     pub(crate) body: &'a T,
 }
 
+/// Serializes a body under its `kind` discriminator (A2A).
+#[derive(Serialize)]
+pub(crate) struct KindTagged<'a, T: Serialize> {
+    pub(crate) kind: &'static str,
+    #[serde(flatten)]
+    pub(crate) body: &'a T,
+}
+
 #[derive(Deserialize)]
 struct TypeTag<'a> {
     #[serde(borrow, rename = "type")]

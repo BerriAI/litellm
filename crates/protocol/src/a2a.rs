@@ -6,7 +6,7 @@ use serde_json::{Value, value::RawValue};
 
 use crate::{
     Extra,
-    common::{kind_tag, parse_body, tagged_body},
+    common::{KindTagged, kind_tag, parse_body, tagged_body},
 };
 
 /// The `params` of `message/send` and `message/stream`.
@@ -136,13 +136,6 @@ pub struct FileWithUri {
     pub name: Option<String>,
     #[serde(flatten)]
     pub extra: Extra,
-}
-
-#[derive(Serialize)]
-struct KindTagged<'a, T: Serialize> {
-    kind: &'static str,
-    #[serde(flatten)]
-    body: &'a T,
 }
 
 impl Serialize for Part {

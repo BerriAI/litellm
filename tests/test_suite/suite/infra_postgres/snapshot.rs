@@ -186,8 +186,11 @@ async fn full_load_is_consistent_with_revision_vector() {
         assert_eq!(full.global.model_groups[0].owner_org, None);
         assert!(full.global.model_groups[0].aliases.is_empty());
         assert_eq!(
-            full.global.model_groups[0].admission,
-            GroupAdmission::default()
+            full.global.model_groups[0]
+                .settings
+                .as_ref()
+                .map(|s| &s.admission),
+            Some(&GroupAdmission::default())
         );
         assert_eq!(full.global.deployments.len(), 1);
         let d = &full.global.deployments[0];
@@ -562,13 +565,14 @@ async fn org_config_carries_projects_tags_and_grants() {
         let full = h.source.load_full().await.unwrap();
         let g = &full.global.model_groups[0];
         assert_eq!(g.aliases, vec!["gpt4".to_owned()]);
+        let admission = &g.settings.as_ref().unwrap().admission;
         assert_eq!(
-            g.admission.priority_reservation,
+            admission.priority_reservation,
             BTreeMap::from([("high".to_owned(), Decimal::new(9, 1))])
         );
-        assert_eq!(g.admission.default_priority, Decimal::new(25, 2));
-        assert_eq!(g.admission.saturation_threshold, Decimal::new(50, 2));
-        assert_eq!(g.admission.default_max_output_tokens, Some(512));
+        assert_eq!(admission.default_priority, Decimal::new(25, 2));
+        assert_eq!(admission.saturation_threshold, Decimal::new(50, 2));
+        assert_eq!(admission.default_max_output_tokens, Some(512));
         let d = &full.global.deployments[0];
         assert_eq!(
             (d.rpm, d.tpm, d.ptu_count, d.cost_per_ptu_per_hour),

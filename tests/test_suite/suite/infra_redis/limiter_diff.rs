@@ -419,7 +419,8 @@ fn admission_of(snapshot: &ConfigSnapshotData, group: ModelGroupId) -> GroupAdmi
         .model_groups
         .iter()
         .find(|g| g.id == group)
-        .map(|g| g.admission.clone())
+        .and_then(|g| g.settings.as_ref())
+        .map(|s| s.admission.clone())
         .unwrap()
 }
 

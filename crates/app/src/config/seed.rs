@@ -20,7 +20,8 @@ use litellm_domain::router::policy::{
     DeploymentParams, Endpoint, PolicyError, RoutingPolicy, validate_upstream_model,
 };
 use litellm_ports::config::{
-    ConfigScope, DeploymentRow, ModelGroupRow, SeedOutcome, SeedRepo, SeedRepoError, SeedRows,
+    ConfigScope, DeploymentRow, GroupSettings, ModelGroupRow, SeedOutcome, SeedRepo, SeedRepoError,
+    SeedRows,
 };
 use litellm_ports::credentials::NewCredential;
 use litellm_ports::secrets::{Envelope, EnvelopeError, KekId};
@@ -291,11 +292,13 @@ impl<R: SeedRepo, E: Envelope> SeedImporter<R, E> {
                 name: g.name.clone(),
                 version: 1,
                 aliases: Vec::new(),
-                admission: GroupAdmission::default(),
                 kind: ModelGroupKind::Exact,
-                routing: RoutingPolicy::default(),
-                cache: CachePolicy::default(),
-                wildcard: None,
+                settings: Some(GroupSettings {
+                    admission: GroupAdmission::default(),
+                    routing: RoutingPolicy::default(),
+                    cache: CachePolicy::default(),
+                    wildcard: None,
+                }),
             })
             .collect();
         let mut deployments = Vec::with_capacity(doc.deployments.len());

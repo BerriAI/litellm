@@ -9,6 +9,8 @@ mod harness;
 
 mod bench;
 
+mod bench_g3;
+
 mod workspace;
 
 mod xtask;
@@ -23,6 +25,7 @@ mod api_http;
 mod app;
 mod http_identity;
 mod infra_http;
+mod infra_providers;
 
 mod infra_cloud_auth;
 

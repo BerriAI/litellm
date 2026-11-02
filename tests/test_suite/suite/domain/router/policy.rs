@@ -78,7 +78,6 @@ pub(crate) fn full_routing_policy() -> RoutingPolicy {
             hedge_delay_ms: 250,
         }),
         probe_interval_s: Some(nz(30)),
-        allowed_request_tags: Some(BTreeSet::from(["batch".to_owned()])),
     }
 }
 
@@ -138,6 +137,19 @@ fn empty_stored_objects_decode_to_the_defaults() {
     assert_eq!(routing.continuity_unavailable, ContinuityPolicy::Fail);
     assert_eq!(routing.cooldown.cooldown_ms.get(), 5_000);
     assert_eq!(routing.timeouts.max_retries, 2);
+    assert_eq!(routing.timeouts.timeouts.connect, Duration::from_secs(5));
+    assert_eq!(
+        routing.retry.per_class.keys().copied().collect::<Vec<_>>(),
+        [
+            UpstreamErrorClass::RateLimited,
+            UpstreamErrorClass::Auth,
+            UpstreamErrorClass::Timeout,
+            UpstreamErrorClass::Server,
+            UpstreamErrorClass::Overloaded,
+            UpstreamErrorClass::Connection,
+        ]
+    );
+    assert!(routing.retry.per_class.values().all(|n| *n == 2));
     assert!(routing.timeouts.timeouts.all_positive());
     assert!(routing.validate().is_ok());
     let params: DeploymentParams = serde_json::from_value(json!({})).unwrap();
@@ -320,14 +332,23 @@ fn routing_policy_validation() {
         Err(PolicyError::HedgeParallel(1))
     );
     assert_eq!(
-        with(|p| p.allowed_request_tags = Some(BTreeSet::from(["a|b".to_owned()]))),
-        Err(PolicyError::Tag {
-            field: "allowed_request_tags",
-            tag: "a|b".to_owned(),
-            error: TagNameError::ContainsPipe
-        })
+        with(|p| {
+            p.fastest_response = Some(Hedge {
+                max_parallel: 6,
+                hedge_delay_ms: 0,
+            })
+        }),
+        Err(PolicyError::HedgeParallel(6))
     );
-    assert!(with(|p| p.allowed_request_tags = Some(BTreeSet::new())).is_ok());
+    assert!(
+        with(|p| {
+            p.fastest_response = Some(Hedge {
+                max_parallel: 5,
+                hedge_delay_ms: 0,
+            })
+        })
+        .is_ok()
+    );
 }
 
 #[test]
@@ -336,7 +357,7 @@ fn endpoint_validation() {
         base_url: Url::parse(s).unwrap(),
     };
     assert!(url("https://api.openai.com/v1").validate(false).is_ok());
-    assert!(url("http://10.0.0.5:8000").validate(false).is_ok());
+    assert!(url("http://10.0.0.5:8000").validate(true).is_ok());
     for bad in [
         "ftp://files.example",
         "https://user:pw@api.example.com",
@@ -536,4 +557,67 @@ fn cache_policy_ttl_is_never_zero() {
     let off: CachePolicy = serde_json::from_value(json!({"ttl_s": 30})).unwrap();
     assert_eq!(off.ttl(), None);
     assert!(serde_json::from_value::<CachePolicy>(json!({"ttl": 30})).is_err());
+}
+
+#[test]
+fn organization_url_endpoints_refuse_internal_hosts() {
+    let at = |host: &str| Endpoint::Url {
+        base_url: Url::parse(&format!("http://{host}:8000/v1")).unwrap(),
+    };
+    for host in [
+        "127.0.0.1",
+        "127.9.8.7",
+        "[::1]",
+        "0.0.0.0",
+        "[::]",
+        "10.1.2.3",
+        "172.16.0.1",
+        "172.31.255.255",
+        "192.168.1.1",
+        "[fc00::1]",
+        "[fd12:3456::1]",
+        "169.254.169.254",
+        "169.254.0.1",
+        "[fe80::1]",
+        "100.64.0.1",
+        "100.127.255.254",
+        "[::ffff:127.0.0.1]",
+        "[::ffff:10.0.0.1]",
+        "[::ffff:169.254.169.254]",
+        "localhost",
+        "LOCALHOST",
+        "localhost.",
+        "2130706433",
+        "0x7f.1",
+    ] {
+        assert_eq!(
+            at(host).validate(false),
+            Err(PolicyError::InternalAddress),
+            "{host}"
+        );
+        assert_eq!(at(host).validate(true), Ok(()), "global may use {host}");
+    }
+    for host in [
+        "api.openai.com",
+        "8.8.8.8",
+        "172.32.0.1",
+        "100.128.0.1",
+        "[2606:4700::1111]",
+        "localhost.example.com",
+        "mylocalhost",
+    ] {
+        assert_eq!(at(host).validate(false), Ok(()), "{host}");
+    }
+}
+
+#[test]
+fn url_errors_never_quote_the_base_url() {
+    let err = serde_json::from_value::<Endpoint>(json!({
+        "kind": "url",
+        "base_url": "https://user:hunter2@exa mple.com"
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(!err.contains("hunter2"), "{err}");
+    assert!(err.contains("invalid base_url"), "{err}");
 }

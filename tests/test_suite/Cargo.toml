@@ -20,6 +20,11 @@ harness = true
 name = "bench_hot_account"
 path = "bin/bench_hot_account.rs"
 
+# The G3 outbox ingress injector (plan E-T31-3; adr_007 §4).
+[[bin]]
+name = "bench_outbox"
+path = "bin/bench_outbox.rs"
+
 # The billing crash-point driver (plan D10).
 [[bin]]
 name = "billing_probe"
@@ -40,6 +45,7 @@ litellm-infra-catalog.workspace = true
 litellm-ports.workspace = true
 litellm-app.workspace = true
 litellm-infra-http.workspace = true
+litellm-infra-providers-core.workspace = true
 litellm-infra-cloud-auth.workspace = true
 litellm-infra-secrets.workspace = true
 litellm-infra-telemetry.workspace = true
@@ -78,6 +84,7 @@ base64.workspace = true
 zeroize.workspace = true
 hyper = { workspace = true, features = ["client", "http2"] }
 hyper-util.workspace = true
+http-body-util.workspace = true
 
 [lints]
 workspace = true
