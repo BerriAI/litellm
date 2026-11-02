@@ -109,7 +109,8 @@
   - **执行期回写（P2 计划 D2，正式记录见 `adr_022`，修订 adr_007 §6 G3 与 §7）** **[设计方决定]**：P2 没有推理端点，G3 的吞吐部分（150 req/s 完成率与错误率、`Θ_hot`、效率）以 test-suite 的事务级驱动 `bench_hot_account` 按 adr_007 §5 的协议测量，判定公式与数值不变；G3 含 HTTP 往返项的两个延迟上限在 P3 首个端到端路径可运行时由 k6 正式测量（见 P3 节），失败阻塞 P3 退出与切换。
   - **[用户决定]（P2 计划 E-G3-1，2026-11-01、2026-11-02）**：2026-11-01 用户选择"先跑冒烟，正式环境以后补"，Task 9 只做本地不符合 adr_007 §2 环境的冒烟（`non_conforming`，不构成判定）；2026-11-02 用户临时解除 G3 门禁对 P2 后续任务的暂停，P2 工作继续。adr_007 §2 环境上的 G3 事务级正式测量**仍是 P2 退出的前提**（用户提供环境后按 P2 计划 Task 9 记录的流程运行）；失败时按 adr_007 §7 处理（效率 < 0.7 修实现，≥ 0.7 发起 §15 账户分片评审），可能返工解除暂停后完成的热点账户路径工作。
 - **两层退出（P2 计划 D31，同 P1 D31）**：**核心退出**（P3 入口）= 除 live 组外全部测试通过 + G3 事务级正式测量有符合 adr_007 环境的结论；**live 验收**（PG 真实同步副本故障切换、Redis 主从切换/Cluster）在凭证与环境到位后以 `LITELLM_TEST_MODE=release` 通过才记"已验收"，此前不阻塞 P3，阻塞 P12 对等门禁 **[用户决定：凭证与环境由用户提供]**。
-- **A.3.3.1 中不在 P2 的行（P2 计划 Task 18、E-T18-1）**：D-P4（未授权的 `priority_reservation`）→ **P6**（授权机制）；D-BT1、D-BT2（batch 的 tpd 预占与 enqueued tokens 释放）→ **P4**（P2 交付 `enqueued_tokens` 作用域与 tpd 原语）。错误码与 HTTP 映射相关的 D-* 行由 P2 准入编排（Task 21）的具名用例覆盖后才记"已验收"，响应头的 HTTP 写出在 P3。
+- **A.3.3.1 中不在 P2 的行（P2 计划 Task 18、E-T18-1）**：D-P4（未授权的 `priority_reservation`）→ **P6**（授权机制）；D-BT1、D-BT2（batch 的 tpd 预占与 enqueued tokens 释放）→ **P4**（P2 交付 `enqueued_tokens` 作用域与 tpd 原语）。执行期回写（P2 Task 21、24）：P2 决定的错误码（`AdmissionFailure::code()`）已由准入编排的具名用例覆盖；仍含 HTTP 状态码或响应头写出的 D-* 行（D-W1、D-T1、D-R1、D-H1、D-H2、D-B2、D-PTU1）记"实现中"，在 P3 推理端点上验收；D-S1 的 `session_budget_exceeded` 错误码随 agent session 在 P9（见设计附录 A.3.3.1）。
+- **P2 退出的本地用例（执行期回写，P2 Task 21）**：Redis 主从切换长流 = `app::admission::e2e::long_stream_survives_redis_connection_loss`（live：`app::admission::live::redis_replica_switch_long_stream`），EndUser 上限并发的 Redis 许可释放 = `app::admission::e2e::failed_admission_releases_redis_permits`，被拒调用方不建 EndUser = `app::admission::e2e::rejected_principal_creates_no_end_user`，embeddings 2048 的 2+1 次事务 = `app::admission::e2e::attached_and_fan_out_ops_share_transactions`。
 - **退出**：§11 表中计费相关行全部通过（并发竞争最后一份预算、三个时点 kill -9、ACK 丢失重放、跨月、EndUser 上限并发、自动轮换领取、结算依据矩阵四种结局、PG 故障切换在途长流、uncertain 积压隔离、Redis 主从切换长流）；A.3.3.1 的 D-* 行为差异用例在真实 Redis 上通过；A.3.7 virtual key 行验收。
 - **Phase 0 终审转来（P2）**：(M1) PartialEvidence 在上游未报告 input 时按 0 计——流在最终 usage 块前中断的 OpenAI/Gemini 调用会少计 input：结算改用准入时的 prompt 计数作为已观测 input，并定义 `PartialTokens` → `Usage` 的转换后再进入 `apply`；(M2) 重复终态事件的约定：billing 返回 `AlreadyFinal`，其他状态机返回 `InvalidTransition`，P2 handler 统一按"终态重复 = 幂等成功、返回已有结果"处理并有用例；(M7) `Usage::default()` 的 `usage_source = Upstream`，估算器必须显式设置 `Estimated`，加断言用例。
 - **依赖**：P1。
@@ -126,6 +127,12 @@
 - **入口**：P2 退出；15 个样板 provider 凭证到位并完成真实响应录制（§11）；样板 provider 的费用上界能力矩阵已确认（§17）。
 - **G3 正式测量（adr_007，k6）**（执行期回写，P2 计划 D2，`adr_022`）：G3 含 HTTP 往返项的两个延迟上限（`Q50 ≤ Ceil_call,50 + 2·(H_adm + H_set)`、`Q99 ≤ Ceil_call,99 + 8·(H_adm + H_set)`）在本阶段首个端到端推理路径可运行时，按 adr_007 §5 的原方法（k6 `constant-arrival-rate`、§2 环境）正式测量，数值与公式不变；失败阻塞 P3 退出与切换，处理规则按 adr_007 §7。G3 的吞吐部分已在 P2 以事务级驱动测量（P2 退出前提），本项不替代它。
 - **PTU 计提的统计族（P2 计划 E-T24-1，[设计方决定]）**：P2 的 PTU 固定成本计提沿用 `EndpointFamily::Chat`（按端点族的统计会把它计入 chat）；是否引入 Provisioned 族在本阶段的定价工作中决定，并回写设计 §8.16。
+- **P2 转来的准入接线（执行期回写，P2 计划 E-T21-1、E-T21-2、E-T21-4、E-T21-5、E-T21-6、E-T23-2）**：
+  - `[ratelimit] fail_open`（网关级，默认 false）随请求路径接线，连同 `LocalLimiter` 所需的存活实例数来源（E-T23-2 修订 E-T21-2 的"23b 接线"）；
+  - 发往上游的 `max_tokens` 用收紧后的输出上界还是客户端原值，由本阶段的 parity 用例决定（E-T21-5）；
+  - 请求头 `x-litellm-priority` 解析后填入 `CallPlan.requested_class`，只能降级（E-T21-4）；
+  - `AdmissionFailure` 到 HTTP 的映射：`code()` 是错误码唯一来源，503 类别取 `unavailable()`，`invalid_plan` 映射 500 并记 ERROR；429 的 `retry-after`/`reset_at` 与 `x-ratelimit-*` 头的写出；附录 A.3.3.1 的 D-W1、D-T1、D-R1、D-H1、D-H2、D-B2、D-PTU1 在本阶段验收后改记"已验收"（E-T21-1）；
+  - 请求路径出现 dispatch 前时延的上界时（请求路径、P5 guardrail 超时），加 `billing.lease_ttl` 远大于该上界的配置校验（E-T21-6、E-T23-2）。
 - **退出**：§11 表中路由/流式/缓存/桥接相关行通过（提交点前后失败、全组熔断、连续性域、亲和、缓存授权、`n>1` 桥接 400、18 个桥接器录制用例、请求级控制参数、通配 group）；官方 Node SDK 契约测试（chat/messages 流式与错误）通过；附录 A.1 中 15 个样板 provider × 原生端点、A.2 Chat/Messages 能力域、A.3.4（内存与 Redis）、A.3.6（基础路由）、A.3.13（除 13.5）验收。
 - **依赖**：P2。
 
@@ -179,12 +186,19 @@
 - **入口**：P7 退出（harness 依赖 sandbox-runner）、P8 退出（策略挂载 guardrail）。
 - **退出**：A.2 平台能力域（含按 §16.1 记"不适用"的 Telemetry、Lens、Moyai）、A.3.9 验收；智能路由准入上界与附属计费用例通过。
 - **依赖**：P7、P8。
+- **P2 转来的承接项（执行期回写，P2 计划 E-T18-1、Task 24 第二部分）**：D-S1 的 402 `session_budget_exceeded` 错误码与会话作用域来源（P2 的 `AdmissionFailure::code()` 对全部预算拒绝返回 `budget_exceeded`，会话预算的区分在此实现）；`max_iterations_limiter` 的首个准入调用方（`incr_iterations` 在 P2 无准入调用方）。
 
 ### P10 管理 API、控制台与请求日志
 
 - **覆盖**：§8.11（全部约定与资源，§8.11.1 身份部分除外）、§8.23.18、§8.25、§8.26（含把请求日志入队接入 P3 管道的第 10 步）、§6.2 完整权限表、§8.7.1 人工核对 API、设计 ADR-040。
 - **Aria 管理助手（P0-R R1-c N4，设计 §8.25.2 D）**：console 内置聊天助手，纯前端，管理调用以 console 会话走现有 `/admin/v1` 资源；数据面 chat 使用 `POST /admin/v1/me/playground-keys` 取得的短期 key（与 playground 同一机制），不以会话 cookie 调用推理（设计 §8.1、§8.25.1）；只读用量问答对所有 console 角色开放（核心）；管理（变更）模式由 FeatureId `console_admin_assistant` 门控、每次变更先确认卡，未授权退回只读。退出用例：Playwright 覆盖只读问答、确认卡拒绝/确认两条路径、未授权降级、无写权限角色的变更被 RBAC 拒绝、助手的推理请求携带短期 key（会话 cookie 调推理被拒）。
 - **Phase 0 Task 19 转来的安全约束**：(1) `authz::authorize` 信任调用方构造的 `Target`（team ∈ org、project ∈ team），app 层必须一律从 DB 读出的行构造 `Target`，不得取自请求输入，并有跨 org 构造的负向用例；(2) 角色上限（§6.1"role 不高于创建者"）不在 domain 判定中：成员关系写入与用户编辑必须校验被授予/被修改的角色不高于操作者（TeamAdmin 不能授予 org_admin，OrgAdmin 不能修改平台管理员或跨 org 用户），列入 §8.11 验收用例。P2 构造推理请求的 `Target` 同样适用 (1)。
+- **P2 转来的承接项（执行期回写，P2 计划 E-T19-7、E-T20-2、E-T20-5、E-T21-4、E-T23-2，task-21 review S-F2）**：
+  - tag 删除用例必须检查引用或级联清理 key/team 的 `allowed_tags`、`default_tags`：否则 default_tags 含已删除 tag 的 key/team 的每个请求都会得到 400 `tag_not_allowed`（失败关闭，方向正确但不可用）；
+  - deployment 管理写入必须校验 `ptu_count > 0`、`tpm > 0`（或把 schema `CHECK` 违反映射为 400），P2 的配置文件不承载这些字段；
+  - key 编辑用例（修改 `allowed_tags`、`default_tags`、`end_user_sources`、`priority_class` 等）必须同事务 bump 组织 revision，使 Principal 缓存失效；
+  - 来源 IP（经 §8.21.9 可信代理解析）接入 `bootstrap`、`authenticate`、`authenticate_admin`；
+  - 组织默认 EndUser 策略的写入必须同事务递增 `organizations.version`，EndUser 删除必须同事务递减 `org_end_user_quota.used`。
 - **入口**：P2–P9 用例层就绪。
 - **退出**：控制台 Playwright 端到端用例、请求日志洪泛/队列满/正文读取权限行通过；A.2 管理能力域、A.3.11 验收。
 - **依赖**：P2–P9。
