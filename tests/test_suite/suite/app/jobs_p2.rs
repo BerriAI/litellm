@@ -1034,7 +1034,7 @@ mod lifecycle_and_ptu {
                 .rotate(&fx.member, old.key, "rot-1", &json!({}))
                 .await
                 .unwrap();
-            assert_eq!(run.auth(&old.secret).await.unwrap().key, old.key);
+            assert_eq!(run.auth(&old.secret).await.unwrap().key, Some(old.key));
             let job = lifecycle(&fx);
             assert_eq!(job.name().0, "key_lifecycle");
             assert_eq!(job.schedule(), Schedule::Every(Duration::from_secs(60)));
@@ -1065,7 +1065,7 @@ mod lifecycle_and_ptu {
                 })
                 .await;
             assert_eq!(r, Err(AuthError::Unauthenticated));
-            assert_eq!(run.auth(&new.secret).await.unwrap().key, new.key);
+            assert_eq!(run.auth(&new.secret).await.unwrap().key, Some(new.key));
             lock.release(&lease).await.unwrap();
             lock.close().await;
             run.stop().await;

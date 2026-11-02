@@ -25,8 +25,11 @@ where
     /// steps. Snapshot freshness and `authorize(Inference)` are checked first.
     pub async fn gate(&self, p: &Principal, shape: AdmissionShape) -> Result<(), AdmissionFailure> {
         self.ready(p)?;
-        let scopes: Vec<ScopeRequest> = [&p.facts.key, &p.facts.team]
-            .into_iter()
+        let scopes: Vec<ScopeRequest> = p
+            .facts
+            .key
+            .iter()
+            .chain(std::iter::once(&p.facts.team))
             .filter_map(|entity| {
                 let rate = entity.policy.as_ref()?.rate?;
                 let take_permit = shape.counts_concurrency && rate.max_concurrency.is_some();

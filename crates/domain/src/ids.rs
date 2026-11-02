@@ -143,6 +143,8 @@ define_ulid_id!(
     EndUserId,
     MembershipId,
     GrantId,
+    LicenseId,
+    IdentityProviderId,
 );
 
 /// External end-user identifier supplied by the caller (spec §6.1).

@@ -502,6 +502,8 @@ impl KeyRepo for PgKeyRepo {
                     KeyOwner::ServiceAccount(..) => None,
                 },
                 key: Some(id),
+                provider_scope: None,
+                owner_reach: None,
             },
             owner,
             predecessor: row.predecessor.map(key_id),

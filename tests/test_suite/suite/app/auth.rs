@@ -57,7 +57,7 @@ const MASTER: &str = "master-break-glass-test-key-000000001";
 
 /// The real repository, counting `by_hash` round trips (the lookups that reach PostgreSQL).
 #[derive(Clone)]
-struct CountingRepo {
+pub(super) struct CountingRepo {
     inner: PgPrincipalRepo,
     lookups: Arc<AtomicUsize>,
 }
@@ -93,7 +93,7 @@ impl PrincipalRepo for CountingRepo {
     }
 }
 
-type TestAuth = Authenticator<CountingRepo, RedisLimiter, TestClock, UlidGen>;
+pub(super) type TestAuth = Authenticator<CountingRepo, RedisLimiter, TestClock, UlidGen>;
 
 /// A running reloader and authenticator over the fixture's database.
 pub(super) struct Running {
@@ -189,9 +189,13 @@ impl Running {
         self.lookups.load(Ordering::SeqCst)
     }
 
+    pub(super) fn authenticator(&self) -> Arc<TestAuth> {
+        Arc::clone(&self.auth)
+    }
+
     pub(super) async fn auth(&self, secret: &SecretValue) -> Result<Arc<Principal>, AuthError> {
         self.auth
-            .authenticate(&Credentials::Bearer(secret.clone()), ip(1))
+            .authenticate_key(&Credentials::Bearer(secret.clone()), ip(1))
             .await
     }
 
@@ -257,7 +261,7 @@ fn ip(n: u8) -> IpAddr {
 }
 
 /// A well-formed key that was never issued.
-fn random_key() -> SecretValue {
+pub(super) fn random_key() -> SecretValue {
     let a = Ulid::new().to_string();
     let b = Ulid::new().to_string();
     SecretValue::new(format!("sk-{}-{}{}", &a[18..], &b[..26], &a[..6]))
@@ -329,7 +333,7 @@ async fn valid_key_yields_principal_with_effective_limits() {
         let run = start(&fx, "auth_valid_key", AuthConfig::default()).await;
 
         let p = run.auth(&issued.secret).await.unwrap();
-        assert_eq!(p.key, issued.key);
+        assert_eq!(p.key, Some(issued.key));
         assert_eq!(p.team, fx.team);
         assert_eq!(p.org, fx.org);
         assert_eq!(p.user, Some(fx.owner));
@@ -340,8 +344,8 @@ async fn valid_key_yields_principal_with_effective_limits() {
             LimitScope::owner(ScopeKind::Team, fx.team.to_string())
         );
         assert_eq!(
-            p.facts.key.scope,
-            LimitScope::owner(ScopeKind::Key, issued.key.to_string())
+            p.facts.key.as_ref().map(|k| k.scope.clone()),
+            Some(LimitScope::owner(ScopeKind::Key, issued.key.to_string()))
         );
         assert_eq!(p.facts.org.scope.kind, ScopeKind::Org);
         assert_eq!(
@@ -379,10 +383,10 @@ async fn header_variants_are_equivalent() {
             Credentials::XApiKey(s.clone()),
             Credentials::XLitellmApiKey(s.clone()),
         ] {
-            seen.push(run.auth.authenticate(&creds, ip(1)).await.unwrap());
+            seen.push(run.auth.authenticate_key(&creds, ip(1)).await.unwrap());
         }
         assert!(seen.iter().all(|p| **p == *seen[0]));
-        assert_eq!(seen[0].key, issued.key);
+        assert_eq!(seen[0].key, Some(issued.key));
         assert_eq!(run.lookups(), 1);
         run.stop().await;
     })
@@ -472,10 +476,10 @@ async fn failure_flood_from_one_ip_is_throttled() {
         // Another source is not affected.
         let other = run
             .auth
-            .authenticate(&Credentials::Bearer(issued.secret.clone()), ip(2))
+            .authenticate_key(&Credentials::Bearer(issued.secret.clone()), ip(2))
             .await
             .unwrap();
-        assert_eq!(other.key, issued.key);
+        assert_eq!(other.key, Some(issued.key));
         run.stop().await;
     })
     .await;
@@ -552,8 +556,8 @@ async fn rotating_key_authenticates_until_grace_elapses() {
             .rotate(&fx.member, old.key, "rot-1", &json!({}))
             .await
             .unwrap();
-        assert_eq!(run.auth(&old.secret).await.unwrap().key, old.key);
-        assert_eq!(run.auth(&new.secret).await.unwrap().key, new.key);
+        assert_eq!(run.auth(&old.secret).await.unwrap().key, Some(old.key));
+        assert_eq!(run.auth(&new.secret).await.unwrap().key, Some(new.key));
         // The rotation's reload is applied, so the reloader holds no connection below.
         run.caught_up(&fx).await;
 
@@ -585,7 +589,7 @@ async fn rotating_key_authenticates_until_grace_elapses() {
         blocker.rollback().await.unwrap();
         run.caught_up(&fx).await;
         assert_eq!(run.auth(&old.secret).await, Err(AuthError::Unauthenticated));
-        assert_eq!(run.auth(&new.secret).await.unwrap().key, new.key);
+        assert_eq!(run.auth(&new.secret).await.unwrap().key, Some(new.key));
         run.stop().await;
     })
     .await;
@@ -609,7 +613,7 @@ async fn blocked_team_or_disabled_owner_rejects() {
         let r = run
             .auth_until(&issued.secret, Duration::from_secs(2), |r| r.is_ok())
             .await;
-        assert_eq!(r.unwrap().key, issued.key);
+        assert_eq!(r.unwrap().key, Some(issued.key));
 
         fx.h.tenancy
             .disable_user(&fx.h.root, fx.owner)
@@ -655,7 +659,11 @@ async fn admin_role_follows_current_user_role() {
         let run = start(&fx, "auth_admin_role", AuthConfig::default()).await;
         let creds = Credentials::XApiKey(key.secret.clone());
 
-        let actor = run.auth.authenticate_admin(&creds, ip(1)).await.unwrap();
+        let actor = run
+            .auth
+            .authenticate_key_admin(&creds, ip(1))
+            .await
+            .unwrap();
         assert_eq!(actor.audit_id, key.key.to_string());
         assert!(actor.subject.grants.contains(&RoleGrant {
             role: Role::OrgAdmin,
@@ -674,7 +682,11 @@ async fn admin_role_follows_current_user_role() {
             .remove_member(&fx.h.root, org_level)
             .await
             .unwrap();
-        let actor = run.auth.authenticate_admin(&creds, ip(1)).await.unwrap();
+        let actor = run
+            .auth
+            .authenticate_key_admin(&creds, ip(1))
+            .await
+            .unwrap();
         assert_eq!(
             actor.subject.grants,
             vec![RoleGrant {
@@ -709,7 +721,7 @@ async fn admin_role_follows_current_user_role() {
             .unwrap();
         let actor = run
             .auth
-            .authenticate_admin(&Credentials::Bearer(sa_key.secret.clone()), ip(1))
+            .authenticate_key_admin(&Credentials::Bearer(sa_key.secret.clone()), ip(1))
             .await
             .unwrap();
         assert_eq!(
@@ -746,7 +758,7 @@ async fn bootstrap_once_then_master_key_is_break_glass_only() {
         );
         // Before bootstrap the master key administers nothing.
         assert_eq!(
-            run.auth.authenticate_admin(&as_master, ip(1)).await,
+            run.auth.authenticate_key_admin(&as_master, ip(1)).await,
             Err(AuthError::Forbidden)
         );
         assert_eq!(
@@ -789,7 +801,7 @@ async fn bootstrap_once_then_master_key_is_break_glass_only() {
         // Break-glass enabled: a platform admin for administration, audited every time.
         let actor = run
             .auth
-            .authenticate_admin(&as_master, ip(1))
+            .authenticate_key_admin(&as_master, ip(1))
             .await
             .unwrap();
         assert_eq!(actor.subject.caller, Caller::MasterKey);
@@ -813,7 +825,7 @@ async fn bootstrap_once_then_master_key_is_break_glass_only() {
         // Break-glass disabled.
         let run = start(&fx, "auth_bootstrap_off", master_cfg(false)).await;
         assert_eq!(
-            run.auth.authenticate_admin(&as_master, ip(1)).await,
+            run.auth.authenticate_key_admin(&as_master, ip(1)).await,
             Err(AuthError::Forbidden)
         );
         assert_eq!(run.auth(&master).await, Err(AuthError::Unauthenticated));
@@ -847,7 +859,7 @@ async fn pending_claim_never_authenticates() {
         .await
         .unwrap();
         assert!(!hashed);
-        assert_eq!(run.auth(&old.secret).await.unwrap().key, old.key);
+        assert_eq!(run.auth(&old.secret).await.unwrap().key, Some(old.key));
 
         // Once claimed it authenticates as itself, and only with the newly issued secret.
         let claimed = fx
@@ -859,7 +871,7 @@ async fn pending_claim_never_authenticates() {
             .auth_until(&claimed.secret, Duration::from_secs(2), |r| r.is_ok())
             .await
             .unwrap();
-        assert_eq!(p.key, pending);
+        assert_eq!(p.key, Some(pending));
         run.stop().await;
     })
     .await;
@@ -914,7 +926,7 @@ async fn master_key_guessing_is_throttled_and_not_an_oracle() {
         for n in 1..=20 {
             let r = run
                 .auth
-                .authenticate_admin(&Credentials::Bearer(guess(n)), ip(7))
+                .authenticate_key_admin(&Credentials::Bearer(guess(n)), ip(7))
                 .await;
             assert_eq!(r.map(|_| ()), Err(AuthError::Unauthenticated), "guess {n}");
         }
@@ -923,7 +935,7 @@ async fn master_key_guessing_is_throttled_and_not_an_oracle() {
             Credentials::Bearer(master.clone()),
         ] {
             assert!(matches!(
-                run.auth.authenticate_admin(&creds, ip(7)).await,
+                run.auth.authenticate_key_admin(&creds, ip(7)).await,
                 Err(AuthError::Throttled { .. })
             ));
         }
@@ -977,7 +989,7 @@ async fn key_without_inference_scope_is_forbidden_for_inference() {
         // The same key still administers.
         let actor = run
             .auth
-            .authenticate_admin(&Credentials::Bearer(admin_only.secret.clone()), ip(1))
+            .authenticate_key_admin(&Credentials::Bearer(admin_only.secret.clone()), ip(1))
             .await
             .unwrap();
         assert_eq!(actor.audit_id, admin_only.key.to_string());
@@ -1009,7 +1021,7 @@ async fn cached_key_survives_an_attack_on_its_prefix() {
         for (n, key) in same_prefix_failures(&prefix, 21).iter().enumerate() {
             let r = run
                 .auth
-                .authenticate(
+                .authenticate_key(
                     &Credentials::Bearer(key.clone()),
                     ip(100 + u8::try_from(n).unwrap()),
                 )
@@ -1024,10 +1036,10 @@ async fn cached_key_survives_an_attack_on_its_prefix() {
         // The cached key with that prefix keeps working from a fresh source.
         let p = run
             .auth
-            .authenticate(&Credentials::Bearer(issued.secret.clone()), ip(200))
+            .authenticate_key(&Credentials::Bearer(issued.secret.clone()), ip(200))
             .await
             .unwrap();
-        assert_eq!(p.key, issued.key);
+        assert_eq!(p.key, Some(issued.key));
         assert_eq!(run.lookups(), 21);
         run.stop().await;
     })

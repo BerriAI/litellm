@@ -31,7 +31,8 @@ pub enum AllowedModels {
 /// The entity chain of one request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrincipalFacts {
-    pub key: EntityFacts,
+    /// `None` for a caller without a virtual key (D2): no key-level limits or budgets apply.
+    pub key: Option<EntityFacts>,
     pub project: Option<EntityFacts>,
     pub team: EntityFacts,
     pub membership: Option<EntityFacts>,
@@ -41,9 +42,10 @@ pub struct PrincipalFacts {
 }
 
 impl PrincipalFacts {
-    /// Fixed admission order: `key, project?, team, membership?, org, end_user?, tag*`.
+    /// Fixed admission order: `key?, project?, team, membership?, org, end_user?, tag*`.
     fn entities(&self) -> impl Iterator<Item = &EntityFacts> {
-        std::iter::once(&self.key)
+        self.key
+            .iter()
             .chain(self.project.as_ref())
             .chain(std::iter::once(&self.team))
             .chain(self.membership.as_ref())
