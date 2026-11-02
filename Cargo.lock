@@ -2228,6 +2228,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-infra-cache-memory"
+version = "0.1.0"
+
+[[package]]
 name = "litellm-infra-catalog"
 version = "0.1.0"
 dependencies = [
@@ -2299,6 +2303,59 @@ dependencies = [
  "tracing",
  "ulid",
  "uuid",
+]
+
+[[package]]
+name = "litellm-infra-providers-anthropic"
+version = "0.1.0"
+dependencies = [
+ "litellm-infra-providers-core",
+]
+
+[[package]]
+name = "litellm-infra-providers-aws"
+version = "0.1.0"
+dependencies = [
+ "litellm-infra-providers-core",
+]
+
+[[package]]
+name = "litellm-infra-providers-azure-ai"
+version = "0.1.0"
+dependencies = [
+ "litellm-infra-providers-core",
+]
+
+[[package]]
+name = "litellm-infra-providers-compat"
+version = "0.1.0"
+dependencies = [
+ "litellm-infra-providers-core",
+]
+
+[[package]]
+name = "litellm-infra-providers-core"
+version = "0.1.0"
+
+[[package]]
+name = "litellm-infra-providers-google"
+version = "0.1.0"
+dependencies = [
+ "litellm-infra-providers-core",
+]
+
+[[package]]
+name = "litellm-infra-providers-native"
+version = "0.1.0"
+dependencies = [
+ "litellm-infra-providers-core",
+]
+
+[[package]]
+name = "litellm-infra-providers-openai"
+version = "0.1.0"
+dependencies = [
+ "litellm-infra-providers-core",
 ]
 
 [[package]]
@@ -2379,6 +2436,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-protocol"
+version = "0.1.0"
+
+[[package]]
 name = "litellm-server"
 version = "0.1.0"
 dependencies = [
@@ -2444,6 +2505,8 @@ dependencies = [
  "litellm-infra-telemetry",
  "litellm-infra-tokenizer",
  "litellm-ports",
+ "litellm-protocol",
+ "litellm-test-support",
  "litellm-util",
  "proptest",
  "rand 0.8.8",
@@ -2467,6 +2530,10 @@ dependencies = [
  "xtask",
  "zeroize",
 ]
+
+[[package]]
+name = "litellm-test-support"
+version = "0.1.0"
 
 [[package]]
 name = "litellm-util"
