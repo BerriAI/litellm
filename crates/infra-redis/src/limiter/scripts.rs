@@ -39,6 +39,8 @@ const ITERATIONS_LUA: &str = concat!(
     include_str!("../lua/window.lua"),
     include_str!("../lua/iterations.lua")
 );
+/// Redis `TIME` in Unix milliseconds, by the same `now_ms` every other script judges with.
+const NOW_LUA: &str = concat!(include_str!("../lua/window.lua"), "return now_ms()\n");
 
 const MINUTE: WindowSpec = WindowSpec::MINUTE;
 /// Integers from here on are not all exact Lua doubles.
@@ -54,6 +56,7 @@ pub(crate) struct Scripts {
     pub(crate) settle: Script,
     pub(crate) permit: Script,
     pub(crate) iterations: Script,
+    pub(crate) now: Script,
 }
 
 impl Scripts {
@@ -64,6 +67,7 @@ impl Scripts {
             settle: Script::new(SCOPE_SETTLE_LUA),
             permit: Script::new(PERMIT_LUA),
             iterations: Script::new(ITERATIONS_LUA),
+            now: Script::new(NOW_LUA),
         }
     }
 }

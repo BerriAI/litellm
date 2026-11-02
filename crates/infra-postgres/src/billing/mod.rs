@@ -14,6 +14,7 @@
 mod admit;
 mod archive;
 mod lease;
+mod ptu;
 mod settle;
 
 use std::collections::BTreeSet;
@@ -59,6 +60,9 @@ const REASON_MAX_CHARS: usize = 1000;
 pub struct BillingConfig {
     /// Lease length granted by `dispatch` and `take_over` (D7, `billing.lease_ttl`).
     pub lease_ttl: Duration,
+    /// How many UTC days before the current one an accrual's period anchor may lie (E-T22-1);
+    /// the PTU job's lookback must not exceed it.
+    pub accrual_lookback_days: u32,
 }
 
 /// [`BillingRepo`] over the admission pool; the archive job runs on the jobs pool so it never
@@ -202,7 +206,7 @@ impl BillingRepo for PgBillingRepo {
     async fn accrue(&self, a: Accrual) -> Result<Settled, BillingError> {
         let span = txn_span!("billing.accrue_txn");
         let mut n = Statements::default();
-        let result = settle::accrue(&self.pool, a, &mut n)
+        let result = settle::accrue(&self.pool, a, self.cfg.accrual_lookback_days, &mut n)
             .instrument(span.clone())
             .await;
         n.record(&span);

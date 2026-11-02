@@ -90,29 +90,47 @@ pub fn admission_scopes(
     let resource = ResourceRef::ModelGroup(served);
     let mut scopes = Vec::new();
     for entity in p.entities() {
-        let Some(policy) = &entity.policy else {
-            continue;
-        };
-        if policy.budget.is_some() || policy.rate.is_some() {
-            scopes.push(EffectiveScope {
-                scope: entity.scope.clone(),
-                budget: policy.budget,
-                rate: policy.rate,
-                policy_version: entity.policy_version,
-            });
-        }
-        let budget = policy.resource_budgets.get(&resource).copied();
-        let rate = policy.resource_rates.get(&resource).copied();
-        if budget.is_some() || rate.is_some() {
-            scopes.push(EffectiveScope {
-                scope: entity.scope.clone().with_resource(resource),
-                budget,
-                rate,
-                policy_version: entity.policy_version,
-            });
+        if let Some(policy) = &entity.policy {
+            scopes.extend(entity_scopes(
+                &entity.scope,
+                policy,
+                entity.policy_version,
+                resource,
+            ));
         }
     }
     Ok(scopes)
+}
+
+/// The scopes one entity's `policy` contributes for `resource`: its own scope when the policy
+/// has a budget or a rate, followed by its scope on `resource` when the policy carries a budget
+/// or rate for it.
+pub fn entity_scopes(
+    scope: &LimitScope,
+    policy: &LimitPolicy,
+    policy_version: u64,
+    resource: ResourceRef,
+) -> Vec<EffectiveScope> {
+    let mut scopes = Vec::new();
+    if policy.budget.is_some() || policy.rate.is_some() {
+        scopes.push(EffectiveScope {
+            scope: scope.clone(),
+            budget: policy.budget,
+            rate: policy.rate,
+            policy_version,
+        });
+    }
+    let budget = policy.resource_budgets.get(&resource).copied();
+    let rate = policy.resource_rates.get(&resource).copied();
+    if budget.is_some() || rate.is_some() {
+        scopes.push(EffectiveScope {
+            scope: scope.clone().with_resource(resource),
+            budget,
+            rate,
+            policy_version,
+        });
+    }
+    scopes
 }
 
 /// Intersection of every restricting layer's set; `None` = unrestricted.

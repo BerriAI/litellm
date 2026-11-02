@@ -18,7 +18,7 @@ use tokio::task::{Id, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
-use super::{DynJob, Schedule};
+use super::{DynJob, Schedule, align_daily};
 
 /// Runs registered jobs on this instance while it leads them.
 pub struct JobScheduler<L: JobLock, R: JobRunRepo, C: Clock> {
@@ -157,6 +157,10 @@ impl<L: JobLock, R: JobRunRepo + 'static, C: Clock> JobScheduler<L, R, C> {
                     // shortest period); a skew beyond one period advances or delays one run.
                     slot.next_due = Some(match (slot.job.schedule(), lease.last_started) {
                         (Schedule::Every(period), Some(started)) => after(started, period),
+                        (Schedule::DailyAt(at), Some(started)) => {
+                            after(started, align_daily(started, at))
+                        }
+                        (Schedule::DailyAt(at), None) => after(now, align_daily(now, at)),
                         _ => now,
                     });
                     slot.lease = Some(lease);
@@ -205,6 +209,7 @@ impl<L: JobLock, R: JobRunRepo + 'static, C: Clock> JobScheduler<L, R, C> {
             slot.running = Some(token);
             slot.next_due = match slot.job.schedule() {
                 Schedule::Every(period) => Some(after(now, period)),
+                Schedule::DailyAt(at) => Some(after(now, align_daily(now, at))),
                 Schedule::Continuous => None,
             };
         }
@@ -259,7 +264,7 @@ impl<L: JobLock, R: JobRunRepo + 'static, C: Clock> JobScheduler<L, R, C> {
             (RunOutcome::Failed, Schedule::Continuous) => {
                 slot.next_due = Some(after(now, self.election_interval));
             }
-            (_, Schedule::Every(_)) => {}
+            (_, Schedule::Every(_) | Schedule::DailyAt(_)) => {}
         }
     }
 

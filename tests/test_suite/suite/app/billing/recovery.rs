@@ -49,7 +49,13 @@ const LEDGER_APP: &str = "litellm-test-billing";
 
 /// A repository over the ledger's pools granting leases of `ttl`.
 pub(super) fn repo_with(l: &Ledger, ttl: Duration) -> PgBillingRepo {
-    PgBillingRepo::new(&l.pools, BillingConfig { lease_ttl: ttl })
+    PgBillingRepo::new(
+        &l.pools,
+        BillingConfig {
+            lease_ttl: ttl,
+            accrual_lookback_days: 7,
+        },
+    )
 }
 
 /// A running recovery loop and how to stop it.

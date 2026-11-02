@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"n!\",\n                          bool_and(issued_at IS NULL AND key_hash IS NULL) AS \"secretless!\",\n                          min((extract(epoch from claim_expires_at) * 1000000)::bigint)\n                            AS \"claim_us!\"\n                     FROM api_keys WHERE predecessor_key_id = $1 AND state = 'pending_claim'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "n!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "secretless!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 2,
+        "name": "claim_us!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "5b6fb7b83dd390da1fa65e9b5471163177607c489d7a754bb8c7f29e6be7b870"
+}

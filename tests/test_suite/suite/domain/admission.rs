@@ -11,8 +11,9 @@ use litellm_domain::admission::headers::{
 };
 use litellm_domain::admission::models::{ModelCandidate, resolve_model_group};
 use litellm_domain::admission::priority::{
-    DEFAULT_CLASS, GroupAdmission, PtuShareExceeded, class_limit, effective_class,
-    normalize_shares, ptu_share_check, saturation, saturation_reached_at,
+    CapacityDim, DEFAULT_CLASS, DeploymentCapacity, GroupAdmission, PtuShareExceeded, class_limit,
+    effective_class, group_capacity, normalize_shares, ptu_capacity, ptu_share_check, saturation,
+    saturation_reached_at,
 };
 use litellm_domain::admission::scopes::{
     AllowedModels, EntityFacts, PrincipalFacts, ScopeRejection, admission_scopes, allowed_models,
@@ -894,4 +895,67 @@ fn end_user_policy_version_grows_with_either_row() {
     assert!(policy_version(2, 3) > policy_version(1, 3));
     assert!(policy_version(1, 4) > policy_version(1, 3));
     assert_eq!(policy_version(u64::MAX, 1), u64::MAX);
+}
+
+fn deployment(
+    enabled: bool,
+    rpm: Option<u64>,
+    tpm: Option<u64>,
+    ptu: Option<u32>,
+) -> DeploymentCapacity {
+    DeploymentCapacity {
+        enabled,
+        rpm,
+        tpm,
+        ptu_count: ptu,
+    }
+}
+
+#[test]
+fn group_capacity_sums_enabled_deployments_and_is_unknown_when_any_is_undeclared() {
+    let d = deployment;
+    let group = [
+        d(true, Some(100), Some(400), None),
+        d(true, Some(50), Some(600), Some(1)),
+        // A disabled deployment counts for nothing, declared or not.
+        d(false, None, Some(9_000), None),
+    ];
+    assert_eq!(group_capacity(&group, CapacityDim::Rpm), Some(150));
+    assert_eq!(group_capacity(&group, CapacityDim::Tpm), Some(1_000));
+
+    // One enabled deployment without rpm makes rpm unknown; tpm stays known.
+    let partial = [
+        d(true, Some(100), Some(400), None),
+        d(true, None, Some(600), None),
+    ];
+    assert_eq!(group_capacity(&partial, CapacityDim::Rpm), None);
+    assert_eq!(group_capacity(&partial, CapacityDim::Tpm), Some(1_000));
+
+    // No enabled deployment, no deployment at all, or an overflowing sum: unknown.
+    assert_eq!(
+        group_capacity(&[d(false, Some(1), Some(1), None)], CapacityDim::Tpm),
+        None
+    );
+    assert_eq!(group_capacity(&[], CapacityDim::Rpm), None);
+    let huge = [
+        d(true, None, Some(u64::MAX), None),
+        d(true, None, Some(1), None),
+    ];
+    assert_eq!(group_capacity(&huge, CapacityDim::Tpm), None);
+}
+
+#[test]
+fn ptu_capacity_sums_enabled_ptu_deployments_only() {
+    let d = deployment;
+    let group = [
+        d(true, None, Some(600), Some(1)),
+        d(true, None, Some(400), Some(2)),
+        d(true, None, Some(5_000), None),
+        d(false, None, Some(700), Some(1)),
+    ];
+    assert_eq!(ptu_capacity(&group), Some(1_000));
+    // A PTU deployment without tpm: unknown; a group without PTU: no PTU capacity.
+    assert_eq!(ptu_capacity(&[d(true, None, None, Some(1))]), None);
+    assert_eq!(ptu_capacity(&[d(true, None, Some(5_000), None)]), None);
+    assert_eq!(ptu_capacity(&[]), None);
 }
