@@ -9,9 +9,9 @@ use bytes::{Bytes, BytesMut};
 use futures_util::Stream;
 use litellm_util::secret::SecretValue;
 use sha2::{Digest, Sha256};
-use url::Url;
+use url::{Host, Url};
 
-use crate::error::{HttpError, chain_message, from_reqwest};
+use crate::error::{HttpError, PolicyViolation, chain_message, from_reqwest};
 use crate::policy::UrlPolicy;
 use crate::resolver::{NameResolver, PolicyResolver, SystemResolver};
 
@@ -178,7 +178,15 @@ fn proxy_error(err: reqwest::Error) -> HttpError {
     HttpError::Build(chain_message(&err.without_url()))
 }
 
-type CacheKey = (PoolKey, UrlPolicy, Duration);
+/// Connect and whole-request limits of a pooled client. `total = None` leaves the request
+/// unbounded, for streams the caller times itself (§8.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClientTimeouts {
+    pub connect: Duration,
+    pub total: Option<Duration>,
+}
+
+type CacheKey = (PoolKey, UrlPolicy, ClientTimeouts);
 
 /// Factory and LRU cache of outbound clients; the only place reqwest clients are built.
 #[derive(Clone)]
@@ -227,28 +235,50 @@ impl HttpClients {
 
     /// The cached client for `(key, policy)`, built on first use.
     pub fn client(&self, key: PoolKey, policy: UrlPolicy) -> Result<OutboundClient, HttpError> {
-        self.client_with_connect_timeout(key, policy, self.cfg.connect_timeout)
+        let timeouts = ClientTimeouts {
+            connect: self.cfg.connect_timeout,
+            total: Some(self.cfg.request_timeout),
+        };
+        self.client_with_timeouts(key, policy, timeouts)
     }
 
-    /// Like `client`, but connecting within `connect_timeout` instead of the configured one
-    /// (a deployment's own connect timeout, §8.3).
-    pub fn client_with_connect_timeout(
+    /// Like `client`, with `timeouts` instead of the configured ones.
+    pub fn client_with_timeouts(
         &self,
         key: PoolKey,
         policy: UrlPolicy,
-        connect_timeout: Duration,
+        timeouts: ClientTimeouts,
     ) -> Result<OutboundClient, HttpError> {
         check_origin(&key.origin)?;
-        let cache_key = (key, policy, connect_timeout);
+        let cache_key = (key, policy, timeouts);
         self.cache
             .try_get_with_by_ref(&cache_key, || self.build(&cache_key))
             .map_err(|e| (*e).clone())
     }
 
-    fn build(
-        &self,
-        (key, policy, connect_timeout): &CacheKey,
-    ) -> Result<OutboundClient, HttpError> {
+    /// Checks `url` before a request when an outbound proxy is configured: the proxy resolves
+    /// request targets (D19), so the connector checks no target address. The host is resolved
+    /// with this factory's resolver and every answer must pass `policy`; a failed or empty lookup
+    /// is refused. Without a proxy only the URL is checked here, the connector checks each address.
+    pub async fn check_target(&self, url: &Url, policy: &UrlPolicy) -> Result<(), HttpError> {
+        policy.check_url(url)?;
+        let (Some(_), Some(Host::Domain(name))) = (&self.cfg.proxy, url.host()) else {
+            return Ok(());
+        };
+        let ips = self
+            .resolver
+            .lookup(name)
+            .await
+            .map_err(|e| HttpError::Connect(format!("target resolution failed: {e}")))?;
+        if ips.is_empty() {
+            return Err(PolicyViolation::NoAddresses.into());
+        }
+        ips.into_iter()
+            .try_for_each(|ip| policy.check_ip(ip))
+            .map_err(HttpError::from)
+    }
+
+    fn build(&self, (key, policy, timeouts): &CacheKey) -> Result<OutboundClient, HttpError> {
         let cfg = &self.cfg;
         let proxy_host = cfg
             .proxy
@@ -261,11 +291,13 @@ impl HttpClients {
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(*connect_timeout)
-            .timeout(cfg.request_timeout)
+            .connect_timeout(timeouts.connect)
             .pool_idle_timeout(cfg.pool_idle_timeout)
             .user_agent(cfg.user_agent.as_str())
             .dns_resolver(Arc::new(resolver));
+        if let Some(total) = timeouts.total {
+            builder = builder.timeout(total);
+        }
         if let Some(proxy) = &cfg.proxy {
             let proxy = reqwest::Proxy::all(proxy.as_str()).map_err(proxy_error)?;
             builder = builder.proxy(proxy);

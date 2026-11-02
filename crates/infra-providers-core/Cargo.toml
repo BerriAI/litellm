@@ -16,6 +16,7 @@ http.workspace = true
 jiff.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+url.workspace = true
 litellm-domain.workspace = true
 litellm-infra-http.workspace = true
 litellm-ports.workspace = true

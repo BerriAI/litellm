@@ -43,15 +43,15 @@ fn default_class(status: u16) -> UpstreamErrorClass {
 }
 
 /// An outbound-client failure. Failures before a connection exists were not sent; any later
-/// failure may have delivered the request.
+/// failure may have delivered the request. A request the gateway itself could not build is
+/// `Server`, never the tenant's `BadRequest`.
 pub fn transport_error(err: &HttpError) -> UpstreamError {
     let (class, sent) = match err {
         HttpError::Policy(_)
         | HttpError::OriginMismatch { .. }
         | HttpError::Connect(_)
-        | HttpError::Tls(_)
-        | HttpError::Build(_) => (UpstreamErrorClass::Connection, false),
-        HttpError::Request(_) => (UpstreamErrorClass::BadRequest, false),
+        | HttpError::Tls(_) => (UpstreamErrorClass::Connection, false),
+        HttpError::Build(_) | HttpError::Request(_) => (UpstreamErrorClass::Server, false),
         HttpError::Timeout => (UpstreamErrorClass::Timeout, true),
         HttpError::Transport(_) => (UpstreamErrorClass::Connection, true),
         HttpError::BodyTooLarge { .. } => (UpstreamErrorClass::Server, true),
@@ -62,5 +62,16 @@ pub fn transport_error(err: &HttpError) -> UpstreamError {
         provider_code: None,
         retry_after: None,
         sent,
+    }
+}
+
+/// A failure after the request was sent.
+pub(crate) fn sent_error(class: UpstreamErrorClass) -> UpstreamError {
+    UpstreamError {
+        class,
+        status: None,
+        provider_code: None,
+        retry_after: None,
+        sent: true,
     }
 }

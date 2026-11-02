@@ -2372,6 +2372,7 @@ dependencies = [
  "litellm-util",
  "tokio",
  "tokio-util",
+ "url",
 ]
 
 [[package]]

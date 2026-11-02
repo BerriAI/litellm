@@ -6,8 +6,11 @@ use http::HeaderMap;
 use jiff::Timestamp;
 use jiff::fmt::rfc2822::DateTimeParser;
 
-/// The delay of the first header in `names` order whose value parses; a negative delay or a
-/// past date is zero.
+/// Longest delay reported; a larger value (or a far-future date) is clamped to it.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
+
+/// The delay of the first header in `names` order whose value parses, within
+/// `0..=MAX_RETRY_AFTER`: a negative delay or a past date is zero.
 pub fn retry_after(headers: &HeaderMap, names: &[&str], now: Timestamp) -> Option<Duration> {
     names
         .iter()
@@ -17,11 +20,17 @@ pub fn retry_after(headers: &HeaderMap, names: &[&str], now: Timestamp) -> Optio
 
 fn parse(value: &str, now: Timestamp) -> Option<Duration> {
     match value.parse::<f64>() {
-        Ok(secs) if secs.is_finite() => Duration::try_from_secs_f64(secs.max(0.0)).ok(),
+        Ok(secs) if !secs.is_nan() => {
+            Duration::try_from_secs_f64(secs.clamp(0.0, MAX_RETRY_AFTER.as_secs_f64())).ok()
+        }
         Ok(_) => None,
         Err(_) => {
             let at = DateTimeParser::new().parse_timestamp(value).ok()?;
-            Some(Duration::try_from(at.duration_since(now)).unwrap_or(Duration::ZERO))
+            Some(
+                Duration::try_from(at.duration_since(now))
+                    .unwrap_or(Duration::ZERO)
+                    .min(MAX_RETRY_AFTER),
+            )
         }
     }
 }
