@@ -19,6 +19,7 @@ hex.workspace = true
 jiff.workspace = true
 rust_decimal.workspace = true
 ulid.workspace = true
+uuid.workspace = true
 zeroize.workspace = true
 futures-util.workspace = true
 http.workspace = true

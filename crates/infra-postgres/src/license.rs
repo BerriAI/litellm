@@ -1,0 +1,643 @@
+//! License, revocation-list, clock, state and usage persistence (design §8.17.6–§8.17.9, plan
+//! Task 12). Administrative writes run on the admin pool and bump the global configuration
+//! revision; leader-only writes run on the jobs pool and start with [`fence`].
+//!
+//! `licenses.id` is the 128 bits of the signed ULID `LicenseId` (`ids::to_uuid`/`from_uuid`),
+//! unique across live and removed rows.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use jiff::Timestamp;
+use litellm_domain::ids::{EventId, LicenseId};
+use litellm_domain::state::license::LicenseState;
+use litellm_ports::clock::IdGen;
+use litellm_ports::config::ConfigScope;
+use litellm_ports::jobs::{JobError, LeaderLease};
+use litellm_ports::license::{
+    ClockReading, LicenseImport, LicenseInputs, LicenseRepo, LicenseRepoError, NewLicenseRow,
+    NewSrlRow, StateRecord, StoredLicense, UsageDrift,
+};
+use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
+use serde_json::{Value, json};
+use sqlx::{PgConnection, PgPool};
+
+use crate::error::DbError;
+use crate::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
+use crate::jobs::fence;
+use crate::pools::PgPools;
+use crate::revision::bump;
+use crate::tenancy::{Audited, write_audit_details};
+
+/// The core `license_usage` counters recounted by [`LicenseRepo::reconcile_usage`], in the
+/// order their rows are locked.
+const CORE_COUNTERS: [&str; 4] = ["idp_users", "orgs", "teams", "users"];
+
+#[derive(Clone)]
+pub struct PgLicenseRepo {
+    admin: PgPool,
+    jobs: PgPool,
+    ids: Arc<dyn IdGen>,
+}
+
+impl PgLicenseRepo {
+    pub fn new(pools: &PgPools, ids: Arc<dyn IdGen>) -> PgLicenseRepo {
+        PgLicenseRepo {
+            admin: pools.admin().clone(),
+            jobs: pools.jobs().clone(),
+            ids,
+        }
+    }
+
+    fn system_audit(&self, lease: &LeaderLease) -> AuditEntry {
+        AuditEntry {
+            id: EventId::new(self.ids.ulid()),
+            actor_kind: AuditActorKind::System,
+            actor_id: lease.job.0.to_owned(),
+        }
+    }
+
+    /// Audits a rejected import in its own transaction (the import itself rolled back).
+    async fn audit_rejection(
+        &self,
+        audit: &AuditEntry,
+        target_id: String,
+        details: &Value,
+    ) -> Result<(), LicenseRepoError> {
+        let mut tx = self.admin.begin().await.map_err(db)?;
+        let what = license_target("license.rejected", target_id);
+        write_audit_details(&mut tx, audit, what, details)
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)
+    }
+}
+
+fn db(e: impl std::fmt::Display) -> LicenseRepoError {
+    LicenseRepoError::Persistence(e.to_string())
+}
+
+fn fenced(e: JobError) -> LicenseRepoError {
+    match e {
+        JobError::Fenced { mine, current } => LicenseRepoError::Fenced { mine, current },
+        other => db(other),
+    }
+}
+
+fn license_target(action: &str, target_id: String) -> Audited<'_> {
+    Audited {
+        action,
+        target_kind: "license",
+        target_id,
+        org: None,
+        team: None,
+    }
+}
+
+fn ts(us: i64) -> Result<Timestamp, LicenseRepoError> {
+    ts_from_micros(us).map_err(db)
+}
+
+fn opt_ts(us: Option<i64>) -> Result<Option<Timestamp>, LicenseRepoError> {
+    us.map(ts).transpose()
+}
+
+fn to_u64(v: i64, column: &'static str) -> Result<u64, LicenseRepoError> {
+    u64::try_from(v).map_err(|_| db(DbError::IntegerOutOfRange(column)))
+}
+
+fn parse_state(s: &str) -> Result<LicenseState, LicenseRepoError> {
+    match s {
+        "community" => Ok(LicenseState::Community),
+        "pending" => Ok(LicenseState::Pending),
+        "valid" => Ok(LicenseState::Valid),
+        "expiring" => Ok(LicenseState::Expiring),
+        "grace" => Ok(LicenseState::Grace),
+        "over_limit_grace" => Ok(LicenseState::OverLimitGrace),
+        "lapsed" => Ok(LicenseState::Lapsed),
+        other => Err(db(DbError::Unreadable {
+            column: "license_state.state",
+            value: other.to_owned(),
+        })),
+    }
+}
+
+async fn bump_global(conn: &mut PgConnection) -> Result<(), LicenseRepoError> {
+    bump(conn, &ConfigScope::Global)
+        .await
+        .map(|_| ())
+        .map_err(db)
+}
+
+/// Writes one `license` outbox alert, deduplicated by `<dedup_prefix>:<UTC date>`; `true` when
+/// the row is new.
+async fn alert(
+    conn: &mut PgConnection,
+    ids: &dyn IdGen,
+    dedup_prefix: &str,
+    metadata: &Value,
+) -> Result<bool, LicenseRepoError> {
+    let inserted = sqlx::query_scalar!(
+        r#"INSERT INTO event_outbox (event_id, kind, metadata, dedup_key)
+           VALUES ($1, 'license', $2,
+                   $3::text || ':' || to_char(transaction_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD'))
+           ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
+           RETURNING event_id"#,
+        to_uuid(ids.ulid()),
+        metadata,
+        dedup_prefix
+    )
+    .fetch_optional(conn)
+    .await
+    .map_err(db)?;
+    Ok(inserted.is_some())
+}
+
+/// Recounts the core counters by the D41 rules, as `(counter, value)` in [`CORE_COUNTERS`]
+/// order.
+async fn count_usage(
+    conn: &mut PgConnection,
+) -> Result<[(&'static str, u64); 4], LicenseRepoError> {
+    let r = sqlx::query!(
+        r#"SELECT
+             (SELECT count(*) FROM users u
+               WHERE u.deleted_at IS NULL AND u.status = 'active'
+                 AND EXISTS (SELECT 1 FROM user_identities i
+                              WHERE i.user_id = u.id
+                                AND i.channel IN ('saml','org_idp','scim','jwt','custom_sso'))) AS "idp_users!",
+             (SELECT count(*) FROM organizations WHERE deleted_at IS NULL AND NOT is_system) AS "orgs!",
+             (SELECT count(*) FROM teams WHERE deleted_at IS NULL AND NOT is_system) AS "teams!",
+             (SELECT count(*) FROM users WHERE deleted_at IS NULL AND status = 'active') AS "users!""#
+    )
+    .fetch_one(conn)
+    .await
+    .map_err(db)?;
+    Ok([
+        ("idp_users", to_u64(r.idp_users, "count")?),
+        ("orgs", to_u64(r.orgs, "count")?),
+        ("teams", to_u64(r.teams, "count")?),
+        ("users", to_u64(r.users, "count")?),
+    ])
+}
+
+impl LicenseRepo for PgLicenseRepo {
+    async fn load_inputs(&self) -> Result<LicenseInputs, LicenseRepoError> {
+        let mut tx = self.admin.begin().await.map_err(db)?;
+        sqlx::query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        let install_id =
+            sqlx::query_scalar!("SELECT install_id FROM deployment_identity WHERE id = 1")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db)?;
+        let licenses =
+            sqlx::query!("SELECT id, envelope FROM licenses WHERE removed_at IS NULL ORDER BY id")
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(db)?
+                .into_iter()
+                .map(|r| StoredLicense {
+                    id: LicenseId::new(from_uuid(r.id)),
+                    envelope: r.envelope,
+                })
+                .collect();
+        let srl = sqlx::query_scalar!("SELECT envelope FROM license_revocations WHERE id = 1")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+        let clock = read_clock(&mut tx).await?;
+        let state = sqlx::query!(
+            r#"SELECT state, (extract(epoch from over_limit_since) * 1000000)::bigint AS over_limit_since_us
+               FROM license_state WHERE id = 1"#
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        let usage = sqlx::query!("SELECT name, value FROM license_usage ORDER BY name")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(|r| Ok((r.name, to_u64(r.value, "license_usage.value")?)))
+            .collect::<Result<BTreeMap<_, _>, LicenseRepoError>>()?;
+        tx.commit().await.map_err(db)?;
+        Ok(LicenseInputs {
+            install_id,
+            licenses,
+            srl,
+            clock,
+            over_limit_since: opt_ts(state.over_limit_since_us)?,
+            usage,
+            recorded_state: parse_state(&state.state)?,
+        })
+    }
+
+    async fn import_license(
+        &self,
+        audit: &AuditEntry,
+        row: &NewLicenseRow,
+    ) -> Result<LicenseImport, LicenseRepoError> {
+        let id = to_uuid(row.id.ulid());
+        let sha_hex = hex::encode(row.envelope_sha256);
+        let mut tx = self.admin.begin().await.map_err(db)?;
+        let existing = sqlx::query!(
+            r#"SELECT envelope_sha256, removed_at IS NOT NULL AS "removed!"
+               FROM licenses WHERE id = $1 FOR UPDATE"#,
+            id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        let outcome = match existing {
+            None => {
+                sqlx::query!(
+                    "INSERT INTO licenses (id, envelope, envelope_sha256, key_id, licensee_name, issued_at,
+                                           not_before, expires_at, features, imported_by)
+                     VALUES ($1, $2, $3, $4, $5,
+                             timestamptz 'epoch' + $6::bigint * interval '1 microsecond',
+                             timestamptz 'epoch' + $7::bigint * interval '1 microsecond',
+                             timestamptz 'epoch' + $8::bigint * interval '1 microsecond',
+                             $9, $10)",
+                    id,
+                    row.envelope,
+                    row.envelope_sha256.as_slice(),
+                    row.key_id,
+                    row.licensee_name,
+                    ts_to_micros(row.issued_at),
+                    ts_to_micros(row.not_before),
+                    ts_to_micros(row.expires_at),
+                    &row.features,
+                    audit.actor_id
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| match e.as_database_error().and_then(|d| d.code()).as_deref() {
+                    Some("23505") => LicenseRepoError::Duplicate,
+                    _ => db(e),
+                })?;
+                LicenseImport::Inserted
+            }
+            Some(r) if r.envelope_sha256 == row.envelope_sha256.as_slice() => {
+                if !r.removed {
+                    return Err(LicenseRepoError::Duplicate);
+                }
+                sqlx::query!(
+                    "UPDATE licenses SET removed_at = NULL, removed_by = NULL WHERE id = $1",
+                    id
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+                LicenseImport::Restored
+            }
+            Some(_) => {
+                tx.rollback().await.map_err(db)?;
+                tracing::warn!(license_id = %row.id, "license id already belongs to another envelope");
+                let details = json!({
+                    "reason": "license_id_conflict",
+                    "license_id": row.id.to_string(),
+                    "envelope_sha256": sha_hex,
+                });
+                self.audit_rejection(audit, row.id.to_string(), &details)
+                    .await?;
+                return Err(LicenseRepoError::Duplicate);
+            }
+        };
+        bump_global(&mut tx).await?;
+        let details = json!({
+            "license_id": row.id.to_string(),
+            "key_id": row.key_id,
+            "envelope_sha256": sha_hex,
+            "restored": outcome == LicenseImport::Restored,
+        });
+        let what = license_target("license.imported", row.id.to_string());
+        write_audit_details(&mut tx, audit, what, &details)
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(outcome)
+    }
+
+    async fn remove_license(
+        &self,
+        audit: &AuditEntry,
+        id: LicenseId,
+    ) -> Result<(), LicenseRepoError> {
+        let mut tx = self.admin.begin().await.map_err(db)?;
+        let removed = sqlx::query_scalar!(
+            "UPDATE licenses SET removed_at = clock_timestamp(), removed_by = $2
+             WHERE id = $1 AND removed_at IS NULL RETURNING id",
+            to_uuid(id.ulid()),
+            audit.actor_id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        if removed.is_none() {
+            return Err(LicenseRepoError::NotFound);
+        }
+        bump_global(&mut tx).await?;
+        let what = license_target("license.removed", id.to_string());
+        write_audit_details(&mut tx, audit, what, &json!({"license_id": id.to_string()}))
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)
+    }
+
+    async fn import_srl(
+        &self,
+        audit: &AuditEntry,
+        row: &NewSrlRow,
+    ) -> Result<(), LicenseRepoError> {
+        let offered = i64::try_from(row.sequence)
+            .map_err(|_| db(DbError::IntegerOutOfRange("license_revocations.sequence")))?;
+        let mut tx = self.admin.begin().await.map_err(db)?;
+        let replaced = sqlx::query_scalar!(
+            "INSERT INTO license_revocations (id, envelope, srl_id, sequence, issued_at)
+             VALUES (1, $1, $2, $3, timestamptz 'epoch' + $4::bigint * interval '1 microsecond')
+             ON CONFLICT (id) DO UPDATE
+               SET envelope = EXCLUDED.envelope, srl_id = EXCLUDED.srl_id, sequence = EXCLUDED.sequence,
+                   issued_at = EXCLUDED.issued_at, imported_at = clock_timestamp()
+               WHERE license_revocations.sequence < EXCLUDED.sequence
+             RETURNING sequence",
+            row.envelope,
+            row.srl_id,
+            offered,
+            ts_to_micros(row.issued_at)
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        if replaced.is_none() {
+            let stored =
+                sqlx::query_scalar!("SELECT sequence FROM license_revocations WHERE id = 1")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db)?;
+            return Err(LicenseRepoError::SrlRollback {
+                stored: to_u64(stored, "license_revocations.sequence")?,
+                offered: row.sequence,
+            });
+        }
+        bump_global(&mut tx).await?;
+        let what = Audited {
+            action: "srl.imported",
+            target_kind: "srl",
+            target_id: row.srl_id.clone(),
+            org: None,
+            team: None,
+        };
+        let details = json!({"srl_id": row.srl_id, "sequence": row.sequence});
+        write_audit_details(&mut tx, audit, what, &details)
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)
+    }
+
+    async fn record_rejection(
+        &self,
+        audit: &AuditEntry,
+        reason: &str,
+        envelope_sha256: [u8; 32],
+    ) -> Result<(), LicenseRepoError> {
+        let sha_hex = hex::encode(envelope_sha256);
+        let details = json!({"reason": reason, "envelope_sha256": sha_hex});
+        self.audit_rejection(audit, sha_hex, &details).await
+    }
+
+    async fn clock_reading(&self) -> Result<ClockReading, LicenseRepoError> {
+        let mut conn = self.admin.acquire().await.map_err(db)?;
+        read_clock(&mut conn).await
+    }
+
+    async fn tick_clock(&self, lease: &LeaderLease) -> Result<ClockReading, LicenseRepoError> {
+        let mut tx = self.jobs.begin().await.map_err(db)?;
+        fence(&mut tx, lease).await.map_err(fenced)?;
+        let r = sqlx::query!(
+            r#"UPDATE license_clock
+                  SET high_water_at = GREATEST(high_water_at, transaction_timestamp()),
+                      rollback_detected_at = CASE
+                        WHEN transaction_timestamp() < high_water_at - interval '10 minutes'
+                         AND (rollback_detected_at IS NULL OR rollback_detected_at < transaction_timestamp())
+                        THEN transaction_timestamp() ELSE rollback_detected_at END
+                WHERE id = 1
+            RETURNING (extract(epoch from transaction_timestamp()) * 1000000)::bigint AS "pg_now!",
+                      (extract(epoch from high_water_at) * 1000000)::bigint AS "high_water!",
+                      (extract(epoch from rollback_detected_at) * 1000000)::bigint AS detected,
+                      transaction_timestamp() < high_water_at - interval '10 minutes' AS "rolled_back!""#
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        let reading = ClockReading {
+            pg_now: ts(r.pg_now)?,
+            high_water_at: ts(r.high_water)?,
+            rollback_detected_at: opt_ts(r.detected)?,
+        };
+        if r.rolled_back {
+            tracing::warn!(
+                pg_now = %reading.pg_now,
+                high_water_at = %reading.high_water_at,
+                "license clock rollback detected"
+            );
+            let metadata = json!({
+                "alert_type": "license_clock_rollback",
+                "pg_now": reading.pg_now.to_string(),
+                "high_water_at": reading.high_water_at.to_string(),
+            });
+            if alert(
+                &mut tx,
+                self.ids.as_ref(),
+                "license_clock_rollback",
+                &metadata,
+            )
+            .await?
+            {
+                let what = Audited {
+                    action: "license.clock_rollback",
+                    target_kind: "license_clock",
+                    target_id: "license_clock".to_owned(),
+                    org: None,
+                    team: None,
+                };
+                write_audit_details(&mut tx, &self.system_audit(lease), what, &metadata)
+                    .await
+                    .map_err(db)?;
+            }
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(reading)
+    }
+
+    async fn startup_high_water(&self) -> Result<Timestamp, LicenseRepoError> {
+        let high = sqlx::query_scalar!(
+            r#"UPDATE license_clock
+                  SET high_water_at = GREATEST(high_water_at,
+                                               (SELECT max(at) FROM audit_log),
+                                               (SELECT max(event_at) FROM spend_events))
+                WHERE id = 1
+            RETURNING (extract(epoch from high_water_at) * 1000000)::bigint AS "high_water!""#
+        )
+        .fetch_one(&self.admin)
+        .await
+        .map_err(db)?;
+        ts(high)
+    }
+
+    async fn record_state(
+        &self,
+        lease: &LeaderLease,
+        rec: &StateRecord,
+    ) -> Result<bool, LicenseRepoError> {
+        let mut tx = self.jobs.begin().await.map_err(db)?;
+        fence(&mut tx, lease).await.map_err(fenced)?;
+        let stored = sqlx::query_scalar!("SELECT state FROM license_state WHERE id = 1 FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+        let stored = parse_state(&stored)?;
+        let transition = stored == rec.from && stored != rec.to;
+        let effective = rec.effective.map(|id| id.to_string());
+        if transition {
+            sqlx::query!(
+                "UPDATE license_state
+                    SET state = $1, effective_license_id = $2,
+                        t_eval = timestamptz 'epoch' + $3::bigint * interval '1 microsecond', updated_at = now()
+                  WHERE id = 1",
+                rec.to.name(),
+                rec.effective.map(|id| to_uuid(id.ulid())),
+                ts_to_micros(rec.t_eval)
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+            let details = json!({
+                "from": stored.name(),
+                "to": rec.to.name(),
+                "t_eval": rec.t_eval.to_string(),
+                "license_id": effective,
+            });
+            let what = Audited {
+                action: "license.state_changed",
+                target_kind: "license_state",
+                target_id: "license_state".to_owned(),
+                org: None,
+                team: None,
+            };
+            write_audit_details(&mut tx, &self.system_audit(lease), what, &details)
+                .await
+                .map_err(db)?;
+            tracing::info!(
+                from = stored.name(),
+                to = rec.to.name(),
+                "license state changed"
+            );
+        }
+        let alerted = match rec.daily_alert {
+            Some(a) => {
+                let metadata = json!({
+                    "alert_type": a.alert_type(),
+                    "state": rec.to.name(),
+                    "t_eval": rec.t_eval.to_string(),
+                    "license_id": effective,
+                });
+                alert(&mut tx, self.ids.as_ref(), a.alert_type(), &metadata).await?
+            }
+            None => false,
+        };
+        tx.commit().await.map_err(db)?;
+        Ok(transition || alerted)
+    }
+
+    async fn reconcile_usage(
+        &self,
+        lease: &LeaderLease,
+    ) -> Result<Vec<UsageDrift>, LicenseRepoError> {
+        let mut tx = self.jobs.begin().await.map_err(db)?;
+        fence(&mut tx, lease).await.map_err(fenced)?;
+        let names = CORE_COUNTERS.map(str::to_owned);
+        let stored = sqlx::query!(
+            "SELECT name, value FROM license_usage WHERE name = ANY($1) ORDER BY name FOR UPDATE",
+            names.as_slice()
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?
+        .into_iter()
+        .map(|r| Ok((r.name, to_u64(r.value, "license_usage.value")?)))
+        .collect::<Result<BTreeMap<String, u64>, LicenseRepoError>>()?;
+        let recounted = count_usage(&mut tx)
+            .await?
+            .into_iter()
+            .map(|(counter, actual)| {
+                let stored = stored
+                    .get(counter)
+                    .copied()
+                    .ok_or_else(|| db(format!("license_usage row `{counter}` is missing")))?;
+                Ok(UsageDrift {
+                    counter: counter.to_owned(),
+                    stored,
+                    actual,
+                })
+            })
+            .collect::<Result<Vec<_>, LicenseRepoError>>()?;
+        let drifts: Vec<UsageDrift> = recounted
+            .into_iter()
+            .filter(|d| d.stored != d.actual)
+            .collect();
+        let counters: Vec<String> = drifts.iter().map(|d| d.counter.clone()).collect();
+        let values = drifts
+            .iter()
+            .map(|d| {
+                i64::try_from(d.actual)
+                    .map_err(|_| db(DbError::IntegerOutOfRange("license_usage.value")))
+            })
+            .collect::<Result<Vec<i64>, LicenseRepoError>>()?;
+        sqlx::query!(
+            "UPDATE license_usage u SET value = d.value
+               FROM unnest($1::text[], $2::bigint[]) AS d(name, value) WHERE u.name = d.name",
+            &counters,
+            &values
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        for d in &drifts {
+            tracing::warn!(counter = %d.counter, stored = d.stored, actual = d.actual, "license usage counter drifted");
+            let metadata = json!({
+                "alert_type": "license_usage_drift",
+                "counter": d.counter,
+                "stored": d.stored,
+                "actual": d.actual,
+            });
+            alert(
+                &mut tx,
+                self.ids.as_ref(),
+                &format!("license_usage_drift:{}", d.counter),
+                &metadata,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(drifts)
+    }
+}
+
+async fn read_clock(conn: &mut PgConnection) -> Result<ClockReading, LicenseRepoError> {
+    let r = sqlx::query!(
+        r#"SELECT (extract(epoch from transaction_timestamp()) * 1000000)::bigint AS "pg_now!",
+                  (extract(epoch from high_water_at) * 1000000)::bigint AS "high_water!",
+                  (extract(epoch from rollback_detected_at) * 1000000)::bigint AS detected
+             FROM license_clock WHERE id = 1"#
+    )
+    .fetch_one(conn)
+    .await
+    .map_err(db)?;
+    Ok(ClockReading {
+        pg_now: ts(r.pg_now)?,
+        high_water_at: ts(r.high_water)?,
+        rollback_detected_at: opt_ts(r.detected)?,
+    })
+}
