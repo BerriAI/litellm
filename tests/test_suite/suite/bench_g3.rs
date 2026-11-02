@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use ::xtask::bench_outbox::{self, OutboxArgs, TargetPolicy, check_target};
 use ::xtask::bench_upstream;
+use ::xtask::k6_quantiles;
 use ::xtask::ttfb_probe::{ProbeArgs, ProbeConfig, run, samples_path, write_report};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -16,6 +18,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use litellm_test_suite::dist_dir;
+use litellm_test_suite::pg::TestDb;
 use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -431,4 +434,136 @@ async fn ttfb_probe_rejects_an_out_of_range_rate_without_panicking() {
         ..probe_config(addr, addr)
     };
     assert!(run(&config).await.is_err());
+}
+
+fn outbox_url(name: &str) -> url::Url {
+    url::Url::parse(&format!("postgres://bench:s3cret-pw@127.0.0.1:5432/{name}")).unwrap()
+}
+
+#[test]
+fn bench_outbox_refuses_every_database_outside_its_policy() {
+    let case_db = "litellm_rust_0123abcd_t_01jbz8x0000000000000000000";
+    let refused = [
+        ("litellm_rust_test", TargetPolicy::BenchDatabase),
+        ("litellm_rust_test", TargetPolicy::OwnedTestCase),
+        ("litellm_rust_0123abcd_dev", TargetPolicy::BenchDatabase),
+        ("litellm_rust_0123abcd_dev", TargetPolicy::OwnedTestCase),
+        ("litellm_rust_0123abcd_tpl", TargetPolicy::OwnedTestCase),
+        (case_db, TargetPolicy::BenchDatabase),
+        ("postgres", TargetPolicy::BenchDatabase),
+        ("litellm_bench_", TargetPolicy::BenchDatabase),
+        ("litellm_bench_G3", TargetPolicy::BenchDatabase),
+        ("litellm_bench_g3", TargetPolicy::OwnedTestCase),
+    ];
+    for (name, policy) in refused {
+        let err = check_target(&outbox_url(name), policy).unwrap_err();
+        assert!(!err.to_string().contains("s3cret-pw"), "{err}");
+    }
+    assert_eq!(
+        check_target(
+            &outbox_url("litellm_bench_g3_run1"),
+            TargetPolicy::BenchDatabase
+        )
+        .unwrap(),
+        "litellm_bench_g3_run1"
+    );
+    assert_eq!(
+        check_target(&outbox_url(case_db), TargetPolicy::OwnedTestCase).unwrap(),
+        case_db
+    );
+    assert!(OutboxArgs::parse(&args(&["--rate", "5000", "--duration", "1s"])).is_err());
+    let no_secret = OutboxArgs::parse(&args(&["--db-url", "not a url s3cret-pw"]))
+        .err()
+        .unwrap();
+    assert!(!no_secret.to_string().contains("s3cret-pw"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bench_outbox_inserts_at_the_target_rate() {
+    let db = TestDb::fresh("bench_g3_outbox").unwrap();
+    let outbox = OutboxArgs {
+        db_url: url::Url::parse(&db.url()).unwrap(),
+        rate: 500,
+        duration: Duration::from_secs(1),
+    };
+    assert!(
+        bench_outbox::run(&outbox, TargetPolicy::BenchDatabase)
+            .await
+            .is_err(),
+        "the command-line policy must refuse a test database"
+    );
+
+    let report = bench_outbox::run(&outbox, TargetPolicy::OwnedTestCase)
+        .await
+        .unwrap();
+    assert_eq!(report.database, db.name());
+    assert_eq!(report.inserted, 500);
+    assert!(
+        report.elapsed >= Duration::from_millis(980) && report.elapsed < Duration::from_secs(3),
+        "{:?}",
+        report.elapsed
+    );
+    let pool = db.pool().await.unwrap();
+    let rows = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM event_outbox
+            WHERE kind = 'usage' AND metadata->>'bench' = 'outbox_injector'"#
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    assert_eq!(rows, 500);
+}
+
+fn k6_point(metric: &str, scenario: &str, value: f64) -> String {
+    serde_json::json!({
+        "type": "Point",
+        "metric": metric,
+        "data": {"time": "2026-11-03T00:00:00Z", "value": value, "tags": {"scenario": scenario}},
+    })
+    .to_string()
+}
+
+#[test]
+fn k6_quantiles_keep_only_the_sampling_window_and_the_direct_baseline() {
+    let lines: Vec<String> = std::iter::once(
+        r#"{"type":"Metric","metric":"e2e_stream_ms","data":{"type":"trend"}}"#.to_owned(),
+    )
+    .chain((0..500).map(|_| k6_point("overhead_nonstream_ms", "warmup", 900.0)))
+    .chain((0..500).map(|_| k6_point("e2e_stream_ms", "warmup", 900.0)))
+    .chain((1..=100).map(|v| k6_point("overhead_nonstream_ms", "sample", f64::from(v))))
+    .chain((1..=98).map(|v| k6_point("e2e_stream_ms", "sample", 200.0 + f64::from(v))))
+    .chain((0..2).map(|_| k6_point("e2e_stream_ms", "sample", k6_quantiles::FAILURE_MS)))
+    .chain((1..=100).map(|v| {
+        k6_point(
+            "e2e_stream_direct_ms",
+            "direct_stream",
+            180.0 + f64::from(v),
+        )
+    }))
+    .chain((0..100).map(|_| k6_point("e2e_stream_direct_ms", "warmup", 5000.0)))
+    .collect();
+    let quantiles = k6_quantiles::compute(std::io::Cursor::new(lines.join("\n"))).unwrap();
+    let summary = quantiles.to_json();
+
+    assert_eq!(summary["non_stream_overhead"]["count"], 100);
+    assert_eq!(summary["non_stream_overhead"]["p50_ms"], 50.0);
+    assert_eq!(summary["non_stream_overhead"]["p99_ms"], 99.0);
+    assert_eq!(summary["stream_gateway_e2e"]["count"], 100);
+    assert_eq!(summary["stream_gateway_e2e"]["failures"], 2);
+    assert_eq!(summary["stream_gateway_e2e"]["p50_ms"], 250.0);
+    assert_eq!(summary["stream_gateway_e2e"]["p99_ms"], "inf");
+    assert_eq!(summary["stream_direct_e2e"]["p50_ms"], 230.0);
+    assert_eq!(summary["stream_overhead_p50_ms"], 20.0);
+    assert_eq!(summary["stream_overhead_p99_ms"], "inf");
+}
+
+#[test]
+fn k6_quantiles_refuse_a_run_without_sampling_window_points() {
+    let lines = [
+        k6_point("overhead_nonstream_ms", "warmup", 1.0),
+        k6_point("e2e_stream_ms", "sample", 1.0),
+        k6_point("e2e_stream_direct_ms", "direct_stream", 1.0),
+    ];
+    assert!(k6_quantiles::compute(std::io::Cursor::new(lines.join("\n"))).is_err());
 }

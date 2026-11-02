@@ -2,10 +2,12 @@
 #![forbid(unsafe_code)]
 //! Workspace automation tasks (subcommands are added by later tasks).
 
+pub mod bench_outbox;
 pub mod bench_upstream;
 pub mod catalog_sync;
 pub mod db;
 pub mod deps;
+pub mod k6_quantiles;
 pub mod repo;
 pub mod ttfb_probe;
 pub mod zero_python;
