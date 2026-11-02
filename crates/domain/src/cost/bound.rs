@@ -282,6 +282,20 @@ pub fn output_cap(
     Ok(context_capacity.map_or(cap, |context| cap.min(context)))
 }
 
+/// An estimated input count (an estimating count_tokens, design §7.3.8 note 1) widened by
+/// `permille`/1000 and rounded up, so the bound stays an upper bound (E-T10-1 ①).
+pub fn apply_estimate_margin(tokens: u64, permille: u32) -> Result<u64, Unboundable> {
+    let unit = BoundUnit::InputUncached;
+    let margin = u128::from(tokens)
+        .checked_mul(u128::from(permille))
+        .map(|scaled| scaled.div_ceil(1000))
+        .and_then(|margin| u64::try_from(margin).ok())
+        .ok_or_else(|| unit.fail(OVERFLOW))?;
+    tokens
+        .checked_add(margin)
+        .ok_or_else(|| unit.fail(OVERFLOW))
+}
+
 /// `output_cap x n`, the output the request can produce.
 fn output_tokens(unit: BoundUnit, inp: &BoundInputs) -> Result<u64, Unboundable> {
     let cap = unit.need(inp.output_cap)?;

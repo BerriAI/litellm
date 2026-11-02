@@ -63,6 +63,8 @@ flate2 = "1"
 redis = { version = "1.8", features = ["tokio-comp", "cluster-async", "connection-manager", "script"] }
 serial_test = "3"
 toml = "0.8"
+phf = { version = "0.13", features = ["macros"] }
+globset = "0.4"
 rstest = "0.26.1"
 proptest = "1.7.0"
 arc-swap = "1"
