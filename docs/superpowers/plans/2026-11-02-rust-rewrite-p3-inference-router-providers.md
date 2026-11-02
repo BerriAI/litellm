@@ -24,11 +24,11 @@
 - **检查点 CP（每任务一次，用户指令"不要频繁编译，可以阶段性编译验证"）**：迭代期只用 `lockf -k … cargo check --profile release-fast -p <crate>`；红灯以 `cargo check --profile release-fast -p litellm-test-suite --tests` 的编译失败（引用了尚不存在的符号）确认，不跑测试。任务完成时依次：`cargo fmt --all -- --check` → `cargo clippy …` → `xtask sqlx-prepare --check`（仅含 `query!` 的任务）→ `xtask zero-python` → `xtask deps` → （需要 `ServerProcess` 的任务）`cargo build --profile release-fast -p litellm-server` 放在最后一个构建 → **一次**过滤测试 `cargo test --profile release-fast --test test_suite <filter>`；测试运行前若 `sysctl -n vm.loadavg` 的 1 分钟负载 ≥ 30 则等待（E-T25-1：高负载丢请求）。报错一次读完、统一修复后只重跑一次。控制方每个合并检查点跑一次全量门禁，不按任务跑。
 - **提交**：`<type>(<scope>): <subject>` + 空行 + 正文 + 空行 + `Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>`；subject 小写开头；只在本地 `feature/rust-rewrite` 提交，不 push。
 
-**编译次数预算**：Part A 代码任务（Task 1–9、11、11b、12–31）每个 1 次 CP 测试运行（约 31 次增量编译 + 每任务若干 `cargo check`）；含 `query!` 的任务（2、9、11b、19、27）各加 1 次 `sqlx-prepare`；需要 server 子进程的任务（25、26、29）各加 1 次 `cargo build -p litellm-server`；Part B 每任务 1 次 CP（record 模式另跑 1 次，只在录制批次中）；Task 46 全量 clippy 1 + build 1 + test 1 + llvm-cov 1。超出时在该任务提交正文写明原因。
+**编译次数预算**：Part A 代码任务（Task 1–9、11、11b、12–22、22b、23–31）每个 1 次 CP 测试运行（约 32 次增量编译 + 每任务若干 `cargo check`）；含 `query!` 的任务（2、9、11b、19、27）各加 1 次 `sqlx-prepare`；需要 server 子进程的任务（25、26、29）各加 1 次 `cargo build -p litellm-server`；Part B 每任务 1 次 CP（record 模式另跑 1 次，只在录制批次中）；Task 46 全量 clippy 1 + build 1 + test 1 + llvm-cov 1。超出时在该任务提交正文写明原因。
 
 **执行顺序与双轨（P-9、P-10 修订）**：
 
-- **轨 A（主工作树）**：1（已完成）→ 2 → 6 → 7 → 8 → 9（先 `chore(db)` 提交）→ 5 → 11 → 11b → 12 → 13 → 15 → 16 → 17 → 18 → 19 → 21 → 22 → 23 → 24 → 25 → 26 → 27 → 28 → 29 → 30。
+- **轨 A（主工作树）**：1（已完成）→ 2 → 6 → 7 → 8 → 9（先 `chore(db)` 提交）→ 5 → 11 → 11b → 12 → 13 → 15 → 16 → 17 → 18 → 19 → 21 → 22 → 22b → 23 → 24 → 25 → 26 → 27 → 28 → 29 → 30。
 - **轨 B（`.worktrees/rust-rewrite-trackb`）**：3（进行中，范围不变）→ 4 → 10 → 14 → 20 → 31。
 - **跨轨依赖（门）**：3、4、14、20 → 1；20 → 9 且 20 → 5 合入（共用 `infra-http/src/client.rs`）；5 → 3、4 合入；11 → 10 合入；15 → 14 合入（共用 `ports/src/lib.rs`、`infra-redis/src/lib.rs`）；19 → 14；30 → 20、31 合入（共用 `infra-http/src/client.rs`、`xtask/src/{main.rs, lib.rs}`）；16 → 20 合入。6、7、8、10、17 不依赖 Task 1；7 → 6，8 → 7（`Timeouts` 定义在 7）；17 → 15 合入（P-8）。
 - **Part B** 按凭证到位顺序：32（ollama）最先，33 是录制流程，34–39 各 provider，40–43 依赖其录制，44 依赖基准环境与 11b；45、46 收尾。
@@ -38,7 +38,7 @@
 
 设计隐含、主路径测试不会自然覆盖、最可能伤到使用者的五类情况，已作为测试加入所属任务：
 
-1. **提交点之后的 OpenAI chat 流失败**：客户端已收到内容，上游断开。期望写一行 `data: {"error":{…}}` 后关闭连接，**不发** `[DONE]`、不重试、不 fallback；提交点之前缓冲的 `role`/空 delta 元事件在发生重试时不泄漏。→ Task 22 `post_commit_failure_never_sends_done`、`pre_commit_meta_events_are_dropped_on_retry`；Task 43 用官方 SDK 复核。
+1. **提交点之后的 OpenAI chat 流失败**：客户端已收到内容，上游断开。期望（group 未开启 `mid_stream_continuation` 或续写不合资格时）写一行 `data: {"error":{…}}` 后关闭连接，**不发** `[DONE]`、不重试、不 fallback；开启且合资格时续写的拼接不重复、不丢字（Task 22b、42，P-18）；提交点之前缓冲的 `role`/空 delta 元事件在发生重试时不泄漏。→ Task 22 `post_commit_failure_never_sends_done`、`pre_commit_meta_events_are_dropped_on_retry`；Task 43 用官方 SDK 复核。
 2. **fallback 到调用方无权使用的组，以及该结果进入缓存**：同 team 两把 key（X/Y 与仅 X），第一把 fallback 到 Y 并写缓存。期望第二把 key 不命中该条目、Router 跳过未授权 fallback 目标、撤销 grant 后同一 key 也不再命中。→ Task 16 `fallback_target_without_grant_is_skipped`、Task 19 `cache_entry_from_unauthorized_fallback_is_a_miss`。
 3. **旧散落控制字段与 `litellm` 对象的混用**：请求体顶层带 `num_retries`/`mock_response`/`api_base`，或头 `x-litellm-num-retries: 2` 与体 `litellm.num_retries: 3` 冲突。期望 400 并指出新参数名，`litellm` 对象永不进入上游请求体。→ Task 8 `legacy_root_fields_name_their_replacement`、`header_body_conflict_is_400`；Task 21 `litellm_object_never_reaches_upstream`。
 4. **客户端中途断开**：非流式请求不取消上游、结算 `Authoritative`；流式请求取消上游并按 `PartialEvidence` 结算、不进入 uncertain。→ Task 21 `client_disconnect_does_not_cancel_non_stream`；Task 22 `stream_disconnect_settles_partial_evidence`（录制版在 Task 42）。
@@ -52,6 +52,7 @@
 |---|---|---|
 | 提交点前失败可重试/fallback | `app::inference::stream::pre_commit_failure_retries`（Task 22，FaultProxy 在首个内容事件前断流）；录制版 `e2e::recorded::pre_commit_overload_falls_back`（Task 42） | A / B |
 | 提交点后失败按协议结束（chat/messages/responses） | `app::inference::stream::post_commit_failure_*`（Task 22）；SDK `sdk::stream_post_commit_error_*`（Task 43） | A / B |
+| 提交点后中途续写（A.3.6 continuation_prefill，P-18） | `domain::router::continuation::*`、`app::inference::continuation::*`（Task 22b）；`e2e::recorded::streaming::mid_stream_continuation_*`（Task 42） | A / B |
 | 全组熔断有/无 fallback | `app::router::all_cooling_without_fallback_is_429_or_503`、`all_cooling_with_fallback_switches`（Task 16）；HTTP 头 `api_http::inference::retry_after_is_earliest_recovery`（Task 25） | A |
 | 连续性域（Codex 加密 reasoning、Claude thinking） | `app::router::continuity_*`（Task 16）、`domain::continuity::forged_provenance_is_ignored`（Task 17）；录制版 `e2e::recorded::claude_thinking_continues_on_bedrock`（Task 41） | A / B |
 | 亲和 | `app::router::affinity_*`（Task 16）；录制版 `e2e::recorded::affinity_keeps_cache_read`（Task 41） | A / B |
@@ -115,7 +116,7 @@
 │   │                 messages.rs, generate_content.rs, interactions.rs, a2a.rs, sse.rs}          # Task 3、4
 │   ├── domain/src/
 │   │   ├── router/{select.rs, strategy.rs, continuity.rs, affinity.rs}                     # Task 6（ContinuityDomain 唯一定义）
-│   │   ├── router/{retry.rs, commit.rs, unavailable.rs, error_class.rs, timeouts.rs, fallback.rs}  # Task 7（UpstreamErrorClass、Timeouts、FallbackPolicy 唯一定义）
+│   │   ├── router/{retry.rs, commit.rs, unavailable.rs, error_class.rs, timeouts.rs, fallback.rs}、router/continuation.rs（22b）  # Task 7（UpstreamErrorClass、Timeouts、FallbackPolicy 唯一定义）
 │   │   ├── router/policy.rs、cache.rs        # Task 9（RoutingPolicy、Endpoint/K8sEndpoint、DeploymentParams、CachePolicy）
 │   │   ├── admission/models.rs*              # 通配 ④⑤ 与 WildcardPolicy（Task 7）
 │   │   ├── controls/{mod.rs, rules.rs, legacy.rs}   # A.3.13（Task 8）
@@ -131,7 +132,7 @@
 │   │   ├── cache/{mod.rs, key.rs}            # Task 19
 │   │   ├── plugins/mod.rs                    # Task 18
 │   │   ├── inference/{mod.rs, services.rs, pipeline.rs, stream.rs, chat.rs, completions.rs, messages.rs,
-│   │   │              embeddings.rs, count_tokens.rs, models.rs, controls.rs}   # Task 21–23、25
+│   │   │              embeddings.rs, count_tokens.rs, models.rs, controls.rs}   # Task 21–23、25；continuation.rs（22b）
 │   │   ├── error.rs                          # AppError（Task 24）
 │   │   ├── pricing/backfill.rs               # Task 27
 │   │   ├── secrets/team_sealer.rs            # D41（Task 19）
@@ -185,7 +186,7 @@
 | D13 | **家族以附录 A.1 为准**（§7.3.2"A.1 是唯一权威表"），修正 §7.3.8 表：xai、groq、fireworks_ai、together_ai、mistral、deepseek 为"OpenAI 兼容·有差异"（spec + quirks 钩子）；**ollama 为原生协议**（`infra-providers-native`，`/api/chat`、`/api/generate`、`/api/embed` NDJSON，usage 来自 `prompt_eval_count`/`eval_count`，模型列表 `/api/tags`），不走 `/v1` 兼容端点 | §7.3.8 与 A.1 矛盾，A.1 是声明的权威（控制方已接受，P-14） | 11b、32、39、45 |
 | D14 | A.1 样板行的 P3 验收范围 = **A.1"原生端点"列 ∩ Call 端点 {chat, msg, tc, emb, ct}**，另加 resp（openai、azure、xai 的原生 resp 在 P3 作为 B2/B4 桥接目标验收；`/v1/responses` 端点在 P4）（P-14）。由此新增归属：fireworks_ai、together_ai 的 tc（Task 11b 请求方向、Task 39 录制）、xai 的 resp（同上）、ollama 的 tc（Task 32）、openai/azure 的 tc（Task 34）；其余原生端点（img、stt、batch、files…）随 P4 端点族验收，行状态在全部端点验收前保持"实现中"并在备注列出已验收端点 | 路线图 P4"provider 覆盖由 P5 补全" | 32–39、45 |
 | D15 | A.2-g01/g03 路由：`/v1/chat/completions`、`/v1/completions`、`/v1/embeddings`、`/v1/messages`、`/v1/messages/count_tokens`、`/api/event_logging/batch`（§8.23.13）在 P3；`/openai/deployments/{model}/{chat/completions,completions,embeddings}` 与 `/engines/{model}/…` 作为 SDK 形态别名支持（模型取自路径，体中 `model` 不同则 400）；`/queue/chat/completions` 记"不适用（由 `/v1/chat/completions` + `litellm.priority` 取代，排队在 P9 §8.24.8）"；moderations、rerank 归 P4 | §2.1 不要求同路径；别名不是"无 `/v1` 前缀别名" | 25、45 |
-| D16 | A.3.6 归属：P3 = 6 个命名策略（simple-shuffle、least-busy、latency、cost、usage v1/v2）、tag 过滤、deployment_affinity、encrypted_content_affinity、prompt_caching_deployment（`prompt_prefix` 亲和）、endpoint_eligibility（协议过滤）、io_token/model_rate_limit（P2 已交付）、kubernetes_pod_discovery、fallback 事件、health state、response headers、deployment metrics；provider-budget-routing、budget_limiter、savings_baseline、lar1、request_priority 排队、search_api_router → P9；responses_api_deployment → P4；**continuation_prefill（提交点后换 deployment 以 assistant prefill 续写）：待用户裁定**（P-15）。它与 §8.3"提交点之后上游失败按协议写错误后结束"冲突，但附录 A 对等是用户决定，设计方不能单独记"不适用"；推荐"不适用（由 §8.3 提交点语义取代）"，备选为 P9 的 group 选项。裁定前该行归属不定，本计划不为它安排任务，也不改该行状态 | §8.3；附录 A 为用户决定 | 16、45 |
+| D16 | A.3.6 归属：P3 = 6 个命名策略（simple-shuffle、least-busy、latency、cost、usage v1/v2）、tag 过滤、deployment_affinity、encrypted_content_affinity、prompt_caching_deployment（`prompt_prefix` 亲和）、endpoint_eligibility（协议过滤）、io_token/model_rate_limit（P2 已交付）、kubernetes_pod_discovery、fallback 事件、health state、response headers、deployment metrics；provider-budget-routing、budget_limiter、savings_baseline、lar1、request_priority 排队、search_api_router → P9；responses_api_deployment → P4；**continuation_prefill（提交点后换 deployment 以 assistant prefill 续写）→ P3，Task 22b**（[用户决定] "P3 就实现"，P-18；修订 §8.3 提交点规则，细节见 D46）；其 Responses 客户端协议部分随 `/v1/responses` 在 P4 | §8.3 经用户决定修订 | 16、22b、45 |
 | D17 | A.3.13：P3 对 13.1–13.4、13.6–13.9 的**每一行**实现解析、放行规则与拒绝；效果的消费方在后续阶段的行（`x-litellm-agent-id` → P9、语义过滤头 → P7、`search_tool` → P9、`x-litellm-disable-callbacks`/trace 命名/脱敏 → P8、`fastest_response` 并发对冲 → 本阶段 Task 22（Committer 层）与 Task 32/42（真实流式上游））在 P3 记"实现中（解析已验收，效果归 Pn）" | 解析与权限必须在入口一次做对 | 8、21 |
 | D18 | **桥接测试拆分**：请求方向（客户端请求 → 目标请求 + 有损报告 + R5 reject/drop）用本项目编写的客户端请求在 Part A 测试；响应与流方向以真实录制在 Task 40 测试 | §7.5.5 的"真实录制"约束只能约束上游字节 | 12、13、40 |
 | D19 | `litellm-protocol` 对 generateContent、interactions、a2a 只定义桥接器 B8–B10 需要的请求/响应子集（未知字段进 `extra`），完整端点类型随 P4/P9 扩展同一模块 | 不预建无消费方的类型 | 4 |
@@ -214,6 +215,7 @@
 | D43 | `ports::clock::RandomDraw { fn draw(&self) -> u64 }`，生产实现 `app::OsRandom`（`rand::rngs::OsRng`），Router 的 `weighted_random` 取样经它；测试可替换（非事务 port，与 D20 同一 §11 例外条款） | domain 无 RNG；确定性测试需要可控抽样 | 16、45 |
 | D44 | 共享 SSOT 类型（P-3）：`domain::router::UpstreamErrorClass`、`domain::router::Timeouts { connect, ttft, idle, total_non_stream }`、`domain::router::FallbackPolicy`（Task 7）、`domain::router::ContinuityDomain { Credential(CredentialId), ProviderFamily(String) }`（Task 6）、`domain::admission::models::WildcardPolicy`（Task 7）各只定义一次；ports（`UpstreamError.class`、`Call.timeouts`）、Task 8 的 `ControlContext`、Task 9 的 `RoutingPolicy`、Task 17 的 `Provenance` 都引用它们 | domain 不能依赖 ports；避免两套映射 | 5–9、17 |
 | D45 | embeddings 的 deployment 级收窄：`DeploymentParams.embeddings_max_batch: Option<u32>`，只能 ≤ 适配器 `Capabilities.max_batch`（§7.4.7 只允许收窄） | Task 42 需要可配置的 `max_batch = 1`；不放宽契约 | 9、23、42 |
+| D46 | 提交点后中途续写（[用户决定] P3 实现 + [设计方决定] 细节，P-18）：group 级 `RoutingPolicy.mid_stream_continuation`（默认 false，对等参考）；资格、候选顺序（同组其余 → fallback 链，只取 `Capabilities.assistant_prefill`）、预填编码、输出上界扣减、拼接规则、协议范围（P3：chat、messages；P4：responses）、桥接（目标协议须支持预填、单跳、无 Lossy）、计费（切断 attempt `PartialEvidence` + 续写新 operation 独立准入，账本规则与语句数不变）、缓存（续写响应不写缓存）全文见 Task 22b | §8.3 原规则对开启的 group 放宽；参考行为见 Task 22b 调研 | 22b、42、45 |
 | D40 | 指标与 span 名：`request` → `admission` / `router.attempt` (`attempt_index`) → `provider.call`；GenAI semconv 字段 §8.9；本阶段指标见 Task 28 | §8.9 | 28 |
 
 ### 控制方裁定（计划审核时）
@@ -252,9 +254,10 @@
 | P-12 | (a) 本阶段不建 `litellm-test-support`；控制方以 Task 1 修正轮删除该 crate；本计划从文件结构、Task 1、各 Interfaces 删除；Task 45 回写 §5.1/§11 | 空壳门面，app 模块已 pub | 以后需要时增量新建 | 1、12、16、45、D12 |
 | P-13 | (b) D20 有条件接受：§11"post_call/on_stream_chunk 拒绝"行保持"实现中"到 P8；Task 45 把窄例外写回 §11 | §11 规则针对财务 port | P8 需重跑该行 | 18、45、D20 |
 | P-14 | (c) D13 接受；D14 范围改为"A.1 原生端点 ∩ Call 端点"，fireworks/together 的 tc、xai 的 resp、openai/azure/ollama 的 tc 有了归属 | D13 已判 §7.3.8 非权威 | Task 11b、34、39 范围增加 | 11b、32、34、39、D14 |
-| P-15 | (d) D16 的 continuation_prefill：**待用户裁定**；A.3.6 该行归属不定，计划不为其安排任务 | 附录 A 对等是用户决定 | 若用户要求实现，需新增任务（P9 group 选项） | D16、45 |
+| P-15 | (d) D16 的 continuation_prefill：待用户裁定 → **已由 P-18 结案** | 附录 A 对等是用户决定 | — | D16、45 |
 | P-16 | (e) D1 接受（以 Part A 自足为前提）；Task 45 同时修订路线图 P4 入口 | 路线图、设计、计划三者一致 | 无 | D1、45 |
 | P-17 | 其他：`bench-upstream` 只用于基准，永不作为功能测试 provider；Task 22 的对冲用例与 Task 26 的 SIGTERM 用例需要真实流式上游，移到 Task 32（ollama live）/Task 42（录制），Part A 只保留 Committer/domain 层断言；Task 35 的机会样本用例缺样本时写入 `skipped.tsv`（原因 `no opportunistic sample (adr_010 §2)`），从不静默通过；另补 scan 第 2 节列出的 Files 遗漏（T2、T5、T7、T9、T11、T24、T27），Task 44 依赖补 11b，Task 42 的 `max_batch` 来源为 D45 | D2；adr_010；Files 完整性 | 无 | 2、5、7、9、11、22、24、26、27、32、35、42、44、D31、D45 |
+| P-18 | **continuation_prefill 在 P3 实现**（[用户决定] 2026-11-02"P3 就实现"；细节 [设计方决定]，D46）：新增 Task 22b（紧随 Task 22，轨 A）；§8.3 提交点规则对开启 `mid_stream_continuation` 的 group 修订为"可在另一个可用 deployment 上以已写出文本作 assistant 预填继续，客户端看到一条不中断的流"，其余情况原规则不变；参考行为调研写入 Task 22b；Part A 测 domain/Committer 与经 compat 的续写出站请求，真实中途断流的端到端在 Task 42（录制流 + FaultProxy）；A.3.6 该行归 P3；Task 45 回写 §8.3 修订、§8.5（续写响应不缓存）、§7.2 `Capabilities.assistant_prefill`、附录 A.3.6 行 | 附录 A 对等是用户决定；用户选择实现而非"不适用" | P3 增加一个任务；§8.3 多一条分支；客户端协议 responses 的续写随 P4 | 16、22b、42、45、D16、D46 |
 
 ## 执行期裁定（回写）
 
@@ -378,7 +381,7 @@
 **前置**：Task 6（同轨，共用 `domain/src/router/mod.rs`、`suite/domain/router/`）。
 
 **Files:**
-- Create: `crates/domain/src/router/{retry.rs, commit.rs, unavailable.rs, error_class.rs, timeouts.rs, fallback.rs}`；Modify: `crates/domain/src/router/mod.rs`、`crates/domain/src/admission/models.rs`、调用点 `crates/app/src/auth/mod.rs`（`resolve_model_group` 唯一生产调用者；`app::admission` 不调用它）
+- Create: `crates/domain/src/router/{retry.rs, commit.rs, unavailable.rs, error_class.rs, timeouts.rs, fallback.rs}、router/continuation.rs（22b）`；Modify: `crates/domain/src/router/mod.rs`、`crates/domain/src/admission/models.rs`、调用点 `crates/app/src/auth/mod.rs`（`resolve_model_group` 唯一生产调用者；`app::admission` 不调用它）
 - Test: `tests/test_suite/suite/domain/router/{retry.rs, commit.rs}`、`suite/domain/models.rs`；迁移 `suite/domain/admission.rs`（10 处调用）、`suite/app/tenancy.rs`（`resolve_model_group` 调用）
 
 **Interfaces:**
@@ -637,6 +640,47 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 - [ ] **Step 1: 写失败测试**（只在 Committer/domain 层：以本项目协议类型事件序列驱动，D2；需要真实流式上游的端到端用例——对冲落败者结算、FaultProxy 截断真实流——放 Task 32（ollama live）与 Task 42（录制），P-17）：`stream::post_commit_failure_never_sends_done`（chat）；`post_commit_failure_messages_writes_error_event`；`post_commit_failure_responses_writes_response_failed`；`pre_commit_meta_events_are_dropped_on_retry`；`pre_commit_failure_retries`（Committer 未提交时报告可重试）；`stream_disconnect_settles_partial_evidence`（取消 token → `ClientCancelled` 证据含已转发输出 tokens 与 `safety_factor`，`settle_item_partial` 结算、非 uncertain）；`include_usage_injected_and_stripped`（客户端未请求 → 注入、转发前剥离；请求了 → 保留）；`hedge_first_past_commit_wins`（D39：两个 attempt 的 Committer 状态序列 → 先提交者胜出、另一个列入取消；结算落到 Task 32 的 `hedge_loser_cancelled_and_settled_partial_live`）。
 - [ ] **Step 2–4**：确认失败 → 实现 → CP（过滤 `app::inference::stream`）。 - [ ] **Step 5: Commit**：`feat(inference): stream through the commit point with protocol error endings`。
 
+### Task 22b: 提交点后的中途续写（continuation_prefill，A.3.6，§8.3 修订，P-18、D46）
+
+**前置**：Task 22（`Committer`、`post_commit_error_frames`）、Task 16（`Router::route` 与候选流水线）、Task 11b（compat 的 `prefix` 预填编码）。
+
+**参考行为（只读非企业代码，P-18 调研结论）**：`REF/litellm/router.py:1606、4210-4250、3900-3995`、`REF/litellm/router_utils/pre_call_checks/continuation_prefill_check.py`、`REF/litellm/litellm_core_utils/streaming_handler.py:2568-2609`、`REF/litellm/litellm_core_utils/litellm_logging.py:2642-2665`、`REF/litellm/responses/streaming_iterator.py:367`：
+- 开关：Router 级 `enable_mid_stream_fallback_continuation`，**默认 false**，只在异步路径生效。
+- 触发：流在已向客户端写出纯文本之后中断（`committed` 且 `generated_content` 非空）；以下情况不续写、照旧抛出原错误：已写出取消资格的 delta 字段（`tool_calls`、`function_call`、`reasoning_content`、`thinking_blocks`、`reasoning_items`、`audio`、`images`、`annotations`）；错误是 content policy；请求或被切断 deployment 的参数约束输出（`n > 1`、`response_format`/`text.format` 非 `{"type":"text"}`、`text_format`、强制 tool_choice（`required` 或指定函数）、`merge_reasoning_content_in_choices`）；fallback 目标覆盖请求参数或其 deployment 不能续写；注册了 post_call guardrail；输出上限减去已写出 tokens 后 ≤ 0。Responses 族另限上游错误为 429、≥ 500 或无状态码。
+- 候选：经 Router 的 fallback 路径（`async_function_with_fallbacks_common_utils`），并由 `ContinuationPrefillDeploymentCheck` 只保留"模型支持 assistant prefill（`model_info.supports_assistant_prefill` 优先，否则目录同名字段）且自身参数不约束输出"的 deployment；无候选 → 原错误。
+- 预填：chat 请求末尾追加 `{"role":"assistant","content":<已写出文本>,"prefix":true}`；若请求本就以 `prefix:true` 的 assistant 轮结尾，则把新文本接到该轮（不出现两个 assistant 轮），以普通 assistant 轮结尾则不续写。Responses：Claude 以末尾 assistant 轮作预填；其他模型追加 assistant 部分输出 + 一条"从中断处无缝继续"的 user 指令（非预填）。
+- 输出上限：`max_tokens`/`max_completion_tokens`/`max_output_tokens`（含 `extra_body` 内）各减去已写出的 completion tokens。
+- 拼接：丢弃续写开头对预填的回显（Mistral 会回显）、丢弃预填末尾空白被重发的部分（Anthropic 会剥离再补写）；沿用首个流的 chunk `id`、`created` 与唯一的 role delta；`post_call_rules` 对拼接后的全文执行。
+- 计费：被切断流的部分用量单独定价，与续写的用量合并（`combine_usage_objects`）、费用相加后记到续写的成功日志，响应 id 用客户端已见的 id。
+
+**本项目的决定（D46，[用户决定：P3 实现] + [设计方决定] 细节）**：
+- **配置**：model group 级 `RoutingPolicy.mid_stream_continuation: bool`，默认 `false`（对等参考默认）；请求级不可开启（不在 A.3.13 中新增参数）。
+- **§8.3 修订**：提交点之后上游失败时，若所在 group 开启该选项且下列资格全部满足，则在**另一个可用 deployment** 上以已写出文本作预填继续，客户端看到一条不中断的流；否则仍按原提交点规则以协议错误结束。候选 = 按 §8.3 顺序：同组其余 deployment（排除失败者）→ group 的 fallback 链（重新授权、连续性域规则不变），只保留 `Capabilities.assistant_prefill = true` 的 deployment；耗时计入剩余 `request_budget`，计为一次 fallback attempt。与参考的差异：参考只走跨组 fallback 路径，本项目先试同组其余 deployment（与本项目 retry→fallback 单一 attempt 循环一致），写入 A.3.6 行备注。
+- **资格**（全部满足，domain 纯函数 `continuation::eligible`）：已写出纯文本且非空；未写出取消资格的内容（tool call、reasoning/thinking、音频、图片、annotations/citations、server tool 块）；上游错误类别不是 `ContentPolicy`，且为 `RateLimited`、`Overloaded`、`Server`、`Timeout`、`Connection` 之一（对齐参考 Responses 的 429/5xx/无状态码）；请求不约束输出（`n > 1`、结构化输出、强制工具、`litellm.response.merge_reasoning`）；插件链中没有 blocking `post_call` 或 `requires_full_response` 的插件（`on_stream_chunk` 照常作用于续写的 chunk）；收紧后输出上界减去已写出 tokens > 0。
+- **支持的协议**：客户端协议 chat（对等）与 messages（预填是 Anthropic 原生语义，扩展）在 P3；客户端协议 responses 随 `/v1/responses` 在 P4（含参考对非 Claude 模型的"继续"指令方式）。目标协议必须支持 assistant 预填：chat 目标经 spec/适配器的 `prefix` 编码（mistral、deepseek 等）、messages 目标以末尾 assistant 轮（anthropic、bedrock、vertex Claude）；responses 目标不支持 → 不可作续写目标。经桥接的续写只在桥接后的目标协议支持预填时可行，仍单跳（§7.5 R3），且已写出文本不含任何 Lossy 字段。
+- **`Capabilities.assistant_prefill`** = 目录 `supports_assistant_prefill`（§8.8）且适配器为该目标协议实现了预填编码；deployment 不能放宽（§7.4.7）。
+- **计费（不改账本规则，P2 语句数不变）**：被切断的 attempt 以 `PartialEvidence` 结算（§8.7.1：已转发输出 × safety_factor）；续写是新 attempt、新 operation id，独立 `admit`（上界用"收紧后输出上界 − 已写出 tokens"）、`dispatch`、结算。续写的准入被预算或限流拒绝 → 以现有协议错误结束流（chat 不发 `[DONE]`）。
+- **对客户端**：沿用首个流的 `id`、`created`、单一 role delta；丢弃预填回显与重发的末尾空白；客户端请求了 usage 时，最终 usage chunk = 两个 attempt 账本用量之和（输入按两次计，与账本一致）；`x-litellm-response-cost` 头已在流开始时发出，不更新。
+- **缓存**：续写拼接的响应**不写缓存**（来源跨两个 deployment，不满足 §8.5 的单一来源授权记录）。
+
+**Files:** Create: `crates/domain/src/router/continuation.rs`、`crates/app/src/inference/continuation.rs`；Modify: `crates/domain/src/router/{mod.rs, policy.rs}`（`RoutingPolicy.mid_stream_continuation`）、`crates/ports/src/provider.rs`（`Capabilities.assistant_prefill`）、`crates/infra-providers-compat/src/adapter.rs`（chat `prefix: true` 编码，按 spec 声明）、`crates/app/src/inference/{stream.rs, pipeline.rs, chat.rs, messages.rs}`；Test: `tests/test_suite/suite/domain/router/continuation.rs`、`suite/app/inference/continuation.rs`
+
+**Interfaces:**
+- Produces: `domain::router::continuation::{Emitted { text: String, output_tokens: u64, disqualified: bool }, ContinuationContext { enabled: bool, error_class: UpstreamErrorClass, constrained: bool, blocking_post_call: bool, remaining_output_cap: Option<u64> }, eligible(e: &Emitted, cx: &ContinuationContext) -> Result<(), NotContinued { reason: &'static str }>, disqualifying(delta: &DeltaFacts) -> bool, prefill_plan(last: Option<&LastTurn { assistant: bool, prefix: bool, text: Option<String> }>, emitted: &str) -> Option<PrefillPlan { Append, ExtendTrailingPrefix(String) }>, continued_text(prefill: &str, generated: &str) -> Option<String>, resendable_whitespace(prefill: &str) -> &str, reduced_cap(cap: u64, emitted_tokens: u64) -> Option<u64>}`（domain 只处理文本与事实，不依赖 protocol）
+- Produces: `app::inference::continuation::{Seam::new(prefill: &str) -> Seam, Seam::accept(&mut self, delta_text: &str) -> SeamOutput { Hold, Emit(String) }, Seam::flush(&mut self) -> String, continue_stream(…)}`（回显与空白处理、chunk id/created/role 统一、usage 聚合）
+
+- [ ] **Step 1: 写失败测试**（Part A：domain 纯函数与 Committer 层；续写的出站请求以 compat deployment 指向 `FaultProxy::CaptureThenReset` 捕获，D2）：
+  - `domain::router::continuation::disabled_by_default`（`RoutingPolicy::default().mid_stream_continuation == false`）。
+  - `not_continued_after_tool_call_or_reasoning`（每个取消资格字段各一行）、`not_continued_on_content_policy`、`not_continued_when_constrained`（`n=2`、`response_format=json_schema`、`tool_choice=required`、merge_reasoning 各一行）、`not_continued_when_no_output_left`（`reduced_cap(100, 100) == None`）。
+  - `prefill_appends_assistant_prefix_turn`、`prefill_extends_trailing_prefix_turn`、`plain_trailing_assistant_turn_is_not_continued`、`cut_mid_echo_is_not_continued`（`continued_text("Hello wor", "Hello") == None`）。
+  - `app::inference::continuation::seam_drops_prefill_echo`（续写以 `"Hello world"` 开头而预填为 `"Hello world"` → 只放出之后的文本）、`seam_drops_resent_trailing_whitespace`（预填 `"Hi "`，续写 `" there"` → `"there"`）、`stitched_stream_keeps_first_id_created_and_single_role`、`usage_chunk_sums_both_attempts`（include_usage）。
+  - `continuation_request_carries_prefill`（Committer 已提交后注入上游断流 → 续写 attempt 的出站体经 FaultProxy 捕获：末尾 `{"role":"assistant","content":<已写出>,"prefix":true}`、`max_tokens` = 收紧值 − 已写出 tokens；该 attempt 随后被复位 → 以 chat 协议错误结束且无 `[DONE]`）。
+  - `continuation_is_a_new_operation`（两个 operation：首个 `PartialEvidence`、续写有独立预占；本例续写以 `Connection`/`sent=false` → `SettleNotInvoked`）。
+  - `continuation_admission_rejected_ends_in_protocol_error`（续写准入预算不足 → 402 映射为流内错误、无 `[DONE]`）。
+  - `continuation_skips_targets_without_prefill`（同组只剩 `assistant_prefill=false` 的 deployment → 原错误结束）、`bridged_target_must_support_prefill`（responses-only 目标不可选）。
+  - `continued_response_is_not_cached`。
+- [ ] **Step 2–4**：确认失败 → 实现 → CP（过滤 `domain::router::continuation app::inference::continuation`）。 - [ ] **Step 5: Commit**：`feat(inference): continue a broken stream on another deployment via assistant prefill`。
+
 ### Task 23: embeddings 分批与 count_tokens（§7.2、§8.4，D32、D33）
 
 **Files:** Create: `crates/app/src/inference/{embeddings.rs, count_tokens.rs}`；Modify: `crates/infra-providers-core/src/params.rs`（provider → tokenizer 名映射，由适配器写入 `Capabilities.tokenizer`；app 只读 `Capabilities`，不依赖 infra-providers-core，P-6）、`crates/infra-providers-compat/src/adapter.rs`（填 `Capabilities.tokenizer`）；Test: `tests/test_suite/suite/app/inference/{embeddings.rs, count_tokens.rs}`
@@ -825,10 +869,10 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 
 ### Task 42: 录制端到端：流式、缓存与批次（§11 对应行）
 
-**依赖：Task 34–39 的流式与 embeddings 录制。**
+**依赖：Task 34–39 的流式与 embeddings 录制；续写用例另需支持预填的目标（anthropic、bedrock Claude、mistral 或 deepseek）的续写交换录制（录制批次中以同一已写出文本作预填录下，Task 33 流程）。**
 
 **Files:** Test: `tests/test_suite/suite/e2e/recorded/{streaming.rs, cache.rs, embeddings.rs}`
-- [ ] **Step 1: 写失败测试**：`pre_commit_overload_falls_back`（机会样本存在时）；`pre_commit_cut_retries`（FaultProxy 在录制流首个内容帧前断）；`post_commit_cut_ends_per_protocol`（三协议）；`hedge_loser_settles_partial_recorded`（D39，录制版）；`stream_usage_not_requested_is_stripped_but_billed`（§11：账本有上游真实 usage，客户端无 usage chunk）；`stream_truncation_samples_partial_evidence`（adr_010 §2 两种截断）；`two_requests_same_cache_entry_settle_zero`；`embeddings_max_batch_1_is_2_plus_1_txns`（deployment 配置 `params.embeddings_max_batch = 1`（D45）、3 条输入、3 个不同的录制子批 → PG 事务恰为准入 1 + dispatch 1 + 结算 1，结果按输入顺序；2048 规模的事务结构由 Task 23 `fan_out_plan_2048_parts_one_admission` 证明，录制不重复使用同一样本凑数，adr_010 §2）；`embeddings_sub_batch_failure_fails_whole_and_bills_successes`（第二子批以 FaultProxy 复位）。
+- [ ] **Step 1: 写失败测试**：`pre_commit_overload_falls_back`（机会样本存在时）；`pre_commit_cut_retries`（FaultProxy 在录制流首个内容帧前断）；`post_commit_cut_ends_per_protocol`（三协议）；`hedge_loser_settles_partial_recorded`（D39，录制版）；`mid_stream_continuation_chat_is_seamless`（P-18：group 开启续写，FaultProxy 在录制的 chat 流第 k 个内容帧后断开 → 续写在支持预填的 deployment（anthropic/bedrock Claude 或 mistral/deepseek `prefix`）上以录制的续写交换完成；客户端拼接文本 = 首段 + 续写去回显/去重发空白、只有一个 role delta、一个 `[DONE]`；账本两个 operation：首个 `PartialEvidence`、续写 `Authoritative`；include_usage 时最终 usage = 两者之和）、`mid_stream_continuation_messages_is_seamless`（messages 客户端协议同上，单一 `message_stop`）、`mid_stream_continuation_disabled_ends_with_error`（group 未开启 → 原提交点规则）；`stream_usage_not_requested_is_stripped_but_billed`（§11：账本有上游真实 usage，客户端无 usage chunk）；`stream_truncation_samples_partial_evidence`（adr_010 §2 两种截断）；`two_requests_same_cache_entry_settle_zero`；`embeddings_max_batch_1_is_2_plus_1_txns`（deployment 配置 `params.embeddings_max_batch = 1`（D45）、3 条输入、3 个不同的录制子批 → PG 事务恰为准入 1 + dispatch 1 + 结算 1，结果按输入顺序；2048 规模的事务结构由 Task 23 `fan_out_plan_2048_parts_one_admission` 证明，录制不重复使用同一样本凑数，adr_010 §2）；`embeddings_sub_batch_failure_fails_whole_and_bills_successes`（第二子批以 FaultProxy 复位）。
 - [ ] **Step 2–5**：确认失败 → 修复 → CP（过滤 `e2e::recorded::streaming e2e::recorded::cache e2e::recorded::embeddings`）→ Commit `test(e2e): verify streaming, cache and batching on recordings`。
 
 ### Task 43: SDK 流式契约（§11，D24）
@@ -856,7 +900,7 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 
 **Files:**
 - Create: `docs/adrs/adr_023_direct_async_provider_traits.md`（ADR-001）、`adr_024_protocol_families_and_explicit_bridges.md`（002）、`adr_025_compile_time_plugins.md`（008）、`adr_026_cache_separate_from_responses.md`（015）、`adr_027_single_hop_bridges.md`（016）、`adr_028_candidate_selection_order.md`（017）、`adr_029_streaming_commit_point.md`（018）、`adr_030_continuity_domains_and_sealed_provenance.md`（024）、`adr_031_request_controls_namespace.md`（036）、`adr_032_declarative_provider_specs.md`（037）
-- Modify: 设计文档：§14 两套编号映射补 10 条；§5.2 ports 表加 `provider`、`cache`、`health`、`plugin`、`continuity`、`telemetry`、`PricingRepo`、`DiscoveryRepo`；§7.3.8 家族修正（D13）与能力矩阵（D30，Task 10 已写）；§8.3 亲和并发读取（D21）；continuation_prefill 按用户裁定结果回写（D16、P-15；未裁定时不写）；§8.16 PTU 族（D6）、`price_backfill`、`model_discovery`、`active_probe`、上游模型信息刷新推迟 P5（D35）；§8.18.1 `PipelineServices.billing` 由 `AdmissionService` 承担（D4）；§9 新表与列（D26）；§5.1/§11 不建 `test-support`（"router/bridge 的纯入口是 `app` 的 pub API；确有非 pub 访问需求时再建"，P-12）；§11 D2、D22–D24，以及 D20 的窄例外（"没有事务语义、且本阶段没有生产实现的 port 可在 test-suite 中实现"，含 `RandomDraw`，P-13、D43）；§7.4.7 `embeddings_max_batch` 收窄项（D45）；§8.13/§8.15 来源编码使用 `SubkeyPurpose::SourceEncoding`（D38 与设计一致，只补交叉引用）；§6.4 `EndpointFamily::Provisioned`；附录 A.1 15 行按"原生端点 ∩ Call 端点"的状态与凭证就绪（D14）、A.2 g01/g03/g49 三行（D15、D34）、A.3.3.1 七行改"已验收"与 D-T4（D7）、A.3.4、A.3.6（D16；continuation_prefill 行除外）、A.3.13（D17）；§11"post_call/on_stream_chunk 拒绝"行保持"实现中"至 P8
+- Modify: 设计文档：§14 两套编号映射补 10 条；§5.2 ports 表加 `provider`、`cache`、`health`、`plugin`、`continuity`、`telemetry`、`PricingRepo`、`DiscoveryRepo`；§7.3.8 家族修正（D13）与能力矩阵（D30，Task 10 已写）；§8.3 亲和并发读取（D21）与**提交点规则修订**（P-18、D46：开启 `mid_stream_continuation` 的 group 在提交点后上游失败时可以 assistant 预填在另一 deployment 续写，资格、候选、计费、协议范围与拼接规则按 D46；标 [用户决定]）；§8.5 续写拼接的响应不写缓存；§7.2 `Capabilities.assistant_prefill`；§6.3 `RoutingPolicy.mid_stream_continuation`；§8.16 PTU 族（D6）、`price_backfill`、`model_discovery`、`active_probe`、上游模型信息刷新推迟 P5（D35）；§8.18.1 `PipelineServices.billing` 由 `AdmissionService` 承担（D4）；§9 新表与列（D26）；§5.1/§11 不建 `test-support`（"router/bridge 的纯入口是 `app` 的 pub API；确有非 pub 访问需求时再建"，P-12）；§11 D2、D22–D24，以及 D20 的窄例外（"没有事务语义、且本阶段没有生产实现的 port 可在 test-suite 中实现"，含 `RandomDraw`，P-13、D43）；§7.4.7 `embeddings_max_batch` 收窄项（D45）；§8.13/§8.15 来源编码使用 `SubkeyPurpose::SourceEncoding`（D38 与设计一致，只补交叉引用）；§6.4 `EndpointFamily::Provisioned`；附录 A.1 15 行按"原生端点 ∩ Call 端点"的状态与凭证就绪（D14）、A.2 g01/g03/g49 三行（D15、D34）、A.3.3.1 七行改"已验收"与 D-T4（D7）、A.3.4、A.3.6（D16；continuation_prefill 行归 P3、Task 22b/42 用例 id，备注"先试同组其余 deployment 再走 fallback 链，与参考仅走 fallback 的差异"；Responses 客户端协议部分归 P4）、A.3.13（D17）；§11"post_call/on_stream_chunk 拒绝"行保持"实现中"至 P8
 - Modify: 路线图：P3 节（D1 两层退出、执行期裁定摘要、P3 入口改为 Part B 入口、P3 退出中 A.1 范围按 D14 收窄）、**P4 节入口**（"P3 退出"改为"P3 核心退出；依赖录制的 P4 验收另需 P3 退出"，P-16）、后台任务归属 P3 行（D35）；本计划"执行期裁定"
 - [ ] **Step 1**：写 10 篇 ADR（格式按 `docs/adrs/AGENTS.md`）与回写。
 - [ ] **Step 2**：`ls docs/adrs` 列出 adr_023–adr_032；`xtask zero-python` 退出码 0。
@@ -902,7 +946,7 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 | §7.4.1–§7.4.5、§7.4.7 | spec schema、校验、hash、钩子、结算契约与上界、deployment 覆盖（含 D45 收窄） | 11、11b、39 | §7.4.6 P5 |
 | §7.5.1–§7.5.3、§7.5.5 | R1–R5、18 个桥接器、有损表、测试 | 12、13、40 | §7.5.4 P4 |
 | §8.2（P3 部分） | `fail_open` 接线、存活实例数、优先级头、准入失败 HTTP 化、lease_ttl 校验 | 21、24、26 | — |
-| §8.3 | 策略、过滤器、候选顺序、连续性域、亲和、重试、cooldown 共享、全组不可用、K8s、通配熔断键、主动探活、fallback、截止时间、流式提交点 | 6、7、15、16、20、22、32 | 优先级排队与预算路由 P9 |
+| §8.3 | 策略、过滤器、候选顺序、连续性域、亲和、重试、cooldown 共享、全组不可用、K8s、通配熔断键、主动探活、fallback、截止时间、流式提交点；提交点后中途续写（§8.3 修订，P-18） | 6、7、15、16、20、22、22b、32、42 | 优先级排队与预算路由 P9 |
 | §8.4 | CallPipeline、客户端断开、流式 usage、取图上限、Codex 加密 reasoning、embeddings/count_tokens | 21、22、23、34 | 其余端点族 P4 |
 | §8.4.1 | 独立命名空间、强类型、放行规则、冻结点、审计、BYOK | 8、21 | 13.5 P8/P9 |
 | §8.4.2 | 通配模型、允许范围、未知模型上界、补价、发现、`/v1/models` | 7、9、21、25、27、32 | 管理 API P10 |
@@ -926,13 +970,13 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 | A.2-g49 | `/health/backlog`、`/health/drain`、`/health/shared-status` | 25 | 其余 P8/P10 |
 | A.3.3.1 | D-W1、D-T1、D-R1、D-H1、D-H2、D-B2、D-PTU1 HTTP 验收；D-T4 新增 | 24、45 | D-P4 P6；D-BT1/2 P4；D-S1 P9 |
 | A.3.4 | local、redis（含 cluster、batch） | 14 | 语义/对象 P9 |
-| A.3.6 | 基础路由（D16） | 6、7、16、20 | 智能路由与预算路由 P9；responses_api_deployment P4；continuation_prefill **待用户裁定**（P-15） |
+| A.3.6 | 基础路由（D16）；continuation_prefill（P-18、D46） | 6、7、16、20、22b、42 | 智能路由与预算路由 P9；responses_api_deployment 与 Responses 续写 P4 |
 | A.3.13 | 13.1–13.4、13.6–13.9（D17） | 8、21 | 13.5 P8/P9 |
 | 路线图"P2 转来的准入接线" | fail_open + 存活实例数、max_tokens、priority 头、AdmissionFailure→HTTP、lease_ttl 校验 | 26、21、24、26 | — |
 | 路线图 PTU 统计族（E-T24-1） | `Provisioned` | 2、45 | — |
 | P2 E-FR-1 ⑩ S2、N2 | 唯一账本入口、infra IdGen | 2 | S3 P10、S4 已接受 |
 | 路线图 Review Focus（Lua 对照） | HealthStore Lua 与 domain 表驱动对照；压力键复用 P2 `pressure_key` | 15 | — |
-| 预检扫描裁定 P-1–P-17 | 见"预检裁定（执行前）" | 各 P 行所列任务 | — |
+| 预检扫描裁定 P-1–P-18 | 见"预检裁定（执行前）" | 各 P 行所列任务 | — |
 
 反向（任务 → 设计条目）：
 
@@ -957,6 +1001,7 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 | 19 | §8.5、ADR-015、§11 |
 | 20 | §8.14.1 |
 | 21–23 | §4.2、§8.4、§8.4.1、§7.2、§8.9（`Metrics` port）、ADR-018 |
+| 22b | §8.3（经用户决定修订）、§8.5（续写不缓存）、§8.7.1（`PartialEvidence`）、A.3.6 continuation_prefill、P-18 |
 | 24 | §6.5、§4.3、A.3.3.1、E-T21-1 |
 | 25 | A.2-g01/g03/g49、§4.3、§8.4.2.4、§8.23.13 |
 | 26 | §4.1、§8.12、§8.16、E-T21-2/E-T21-6/E-T23-2 |
@@ -989,7 +1034,7 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
 **发现的不匹配及处理**（均为 [设计方决定]，用户常设授权）：
 
 1. `[不匹配] §7.3.8 把 xai/groq/fireworks_ai/together_ai 记为"openai_compat 配置"、ollama 记为"/v1 兼容端点" ↔ 附录 A.1（声明的唯一权威表）记为"有差异"与"原生协议（NDJSON）" → 建议修复：以 A.1 为准。` 已处理（D13），列入设计回写。
-2. `[不匹配] A.3.6 continuation_prefill（提交点后续写） ↔ §8.3 提交点之后按协议写错误后结束 → 建议修复：推荐记"不适用"，但附录 A 对等是用户决定。` **未处理：待用户裁定**（D16、P-15），该行在计划中无任务、状态不改。
+2. `[不匹配] A.3.6 continuation_prefill（提交点后续写） ↔ §8.3 提交点之后按协议写错误后结束 → 建议修复：推荐记"不适用"，但附录 A 对等是用户决定。` 已处理：**[用户决定] P3 实现**（P-18、D46、Task 22b、42），§8.3 由 Task 45 修订。
 3. `[不匹配] §11"只有 Clock/IdGen 可替换" ↔ §8.6 PluginChain 在 P8 驱动前无法测试 → 建议修复：无财务语义的 Plugin port 允许测试实现，P8 用真实驱动重跑。` 已处理（D20，控制方有条件接受，P-13）：§11 拒绝行保持"实现中"至 P8，Task 45 写回窄例外。
 4. `[不匹配] §8.3"亲和读取与限流脚本放在同一 Redis pipeline" ↔ 两者是不同 port → 建议修复：并发发出，串行往返仍 1 轮。` 已处理（D21）。
 5. `[不匹配] 路线图 P3 入口"凭证与录制到位" ↔ 现无凭证 → 建议修复：两层退出，Part A 先行。` 已处理（D1），**修订路线图入口语义**。
@@ -1023,5 +1068,15 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
   15. `[不匹配] §7.4.7 deployment 覆盖清单无批大小 ↔ Task 42 需要 max_batch = 1 → 建议修复：增加只能收窄的 embeddings_max_batch。` 已处理（D45），Task 45 回写 §7.4.7。
   16. `[不匹配] §5.1/§11 列出 litellm-test-support ↔ P3 不建（P-12） → 建议修复：回写"确有非 pub 访问需求时再建"。` 已处理（P-12、Task 45）。
   17. `[不匹配] 路线图 P4 入口"P3 退出" ↔ D1 核心退出 → 建议修复：改为"P3 核心退出；依赖录制的 P4 验收另需 P3 退出"。` 已处理（P-16、Task 45）。
-- **未处理项**：第 2 条 continuation_prefill **待用户裁定**（P-15）——裁定前 A.3.6 该行无归属任务，Task 45 不回写该行。
-- **结论（复审）**：除待用户裁定的 continuation_prefill 一行外，P3 范围内设计条目与计划任务双向一一可追溯；Part A 自足，D1 的前提成立。
+- **未处理项**：无（第 2 条已由 P-18 结案）。
+- **结论（复审）**：P3 范围内设计条目与计划任务双向一一可追溯；Part A 自足，D1 的前提成立。
+
+### P-18 后的匹配性复审（受影响行）
+
+- **核对范围**：设计 §8.3（提交点、候选顺序、fallback、截止时间）、§8.5（缓存来源授权）、§8.7.1（`PartialEvidence`）、§7.2（适配器能力）、§7.5 R3/R5（单跳、有损）、§6.3（`RoutingPolicy`）、A.3.6、A.3.13.1（请求级不新增参数）；计划 D16、D46、P-15、P-18、Task 22、22b、42、45，正向表 §8.3、A.3.6、"预检扫描裁定"行，反向表 22b 行；参考源 `REF/litellm/router.py`、`router_utils/pre_call_checks/continuation_prefill_check.py`、`litellm_core_utils/streaming_handler.py`、`litellm_core_utils/litellm_logging.py`、`responses/streaming_iterator.py`（非企业代码）。
+- **正向**：A.3.6 continuation_prefill → 22b（domain/Committer、出站预填）+ 42（录制端到端）；§8.3 修订 → 22b + 45；§8.5 不缓存 → 22b `continued_response_is_not_cached` + 45；§7.2 `assistant_prefill` → 22b + 45。**反向**：22b 每个用例可追溯到 D46 的一条规则或参考行为；无超范围项（Responses 客户端协议续写明确归 P4）。
+- **新增不匹配及处理**：
+  18. `[不匹配] 参考只经跨组 fallback 路径续写 ↔ 本项目 retry→fallback 为单一 attempt 循环 → 建议修复：先同组其余 deployment 再 fallback 链，作为有记录的差异写入 A.3.6 备注。` 已处理（D46、Task 45）。
+  19. `[不匹配] 参考把切断部分的用量并入续写的成功日志 ↔ 本项目每个 attempt 独立 operation（ADR-005/adr_018） → 建议修复：两个 operation 分别结算；客户端可见 usage 为两者之和。` 已处理（D46），账本规则与语句数不变。
+  20. `[不匹配] 参考 Responses 对非 Claude 模型用"继续"user 指令（非预填） ↔ /v1/responses 在 P4 → 建议修复：归 P4，按同一 D46 规则另议。` 已处理（D46、P-18）。
+- **结论**：受影响行双向可追溯，无未处理项。
