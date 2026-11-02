@@ -1,7 +1,6 @@
 //! Admission, dispatch and settlement transactions (§8.2, §8.7, D3–D6, D22; adr_007 §1).
 
 use jiff::Timestamp;
-use litellm_app::billing::Billing;
 use litellm_domain::billing::{
     AttachedRole, BillingEvent, BillingOpState, ChargePolicy, OperationRole, SettlementBasis, Slot,
 };
@@ -27,7 +26,7 @@ use rust_decimal::Decimal;
 use ulid::Ulid;
 
 use super::{
-    LEASE_TTL, Ledger, Table, bounded, dec, gpt4o_cost, money, monthly, settlement,
+    LEASE_TTL, Ledger, Table, bounded, dec, gpt4o_cost, money, monthly, settle_item, settlement,
     statement_counts,
 };
 
@@ -302,7 +301,6 @@ async fn dispatch_then_settle_authoritative() {
     bounded(async {
         let l = Ledger::open("billing_dispatch_settle", 2).await;
         let owner = InstanceId::new(Ulid::new());
-        let billing = Billing::new(l.repo.clone(), owner);
         let mut batch = l.batch(
             vec![
                 l.budget(ScopeKind::Key, monthly("10.00")),
@@ -314,9 +312,9 @@ async fn dispatch_then_settle_authoritative() {
         let membership = MembershipId::new(Ulid::new());
         batch.attribution.tags = vec![(tag, "prod".to_owned())];
         batch.attribution.membership = Some(membership);
-        let admitted = billing.admit(batch).await.unwrap();
+        let admitted = l.repo.admit(batch).await.unwrap();
         let op = &admitted.ops[0];
-        let dispatched = billing.dispatch(&[op.id]).await.unwrap();
+        let dispatched = l.repo.dispatch(&[op.id], owner).await.unwrap();
         assert_eq!(
             dispatched.lease,
             Lease {
@@ -346,8 +344,7 @@ async fn dispatch_then_settle_authoritative() {
 
         let item = gpt4o_settlement(&l, op.id, op.event_at);
         let a = item.cost.total;
-        let outcome = billing
-            .settle_one(Some(dispatched.lease), item)
+        let outcome = settle_item(&l, Some(dispatched.lease), item)
             .await
             .unwrap();
         assert_eq!(
@@ -441,22 +438,27 @@ async fn dispatch_then_settle_authoritative() {
 async fn duplicate_settle_is_existing() {
     bounded(async {
         let l = Ledger::open("billing_duplicate_settle", 2).await;
-        let billing = Billing::new(l.repo.clone(), InstanceId::new(Ulid::new()));
-        let admitted = billing
+        let admitted = l
+            .repo
             .admit(l.batch(vec![l.budget(ScopeKind::Team, monthly("10.00"))], "0.50"))
             .await
             .unwrap();
         let op = &admitted.ops[0];
-        let lease = billing.dispatch(&[op.id]).await.unwrap().lease;
+        let lease = l
+            .repo
+            .dispatch(&[op.id], InstanceId::new(Ulid::new()))
+            .await
+            .unwrap()
+            .lease;
         let item = gpt4o_settlement(&l, op.id, op.event_at);
         let a = item.cost.total;
-        billing.settle_one(Some(lease), item.clone()).await.unwrap();
+        settle_item(&l, Some(lease), item.clone()).await.unwrap();
         let counts = [
             l.count(Table::SpendEvents).await,
             l.count(Table::Rollups).await,
             l.count(Table::Outbox).await,
         ];
-        let again = billing.settle_one(Some(lease), item).await.unwrap();
+        let again = settle_item(&l, Some(lease), item).await.unwrap();
         assert_eq!(
             again,
             SettleOutcome::Existing {

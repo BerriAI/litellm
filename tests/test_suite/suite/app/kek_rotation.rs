@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use litellm_app::SystemClock;
+use litellm_app::UlidGen;
 use litellm_app::config::{ReloadConfig, Reloader, SnapshotHandle};
 use litellm_app::jobs::{Job, Schedule};
 use litellm_app::ops::{
@@ -782,7 +783,7 @@ async fn heartbeat_loop_publishes_ready_from_watch() {
         );
         let (mut reloader, snapshot) = Reloader::new(
             source,
-            PgCatalogStore::new(&e.pools),
+            PgCatalogStore::new(&e.pools, Arc::new(UlidGen)),
             SystemClock,
             ReloadConfig::default(),
         );
@@ -1261,7 +1262,7 @@ async fn heartbeat_loop_refused_reregistration_is_not_ready_until_it_succeeds() 
         );
         let (mut reloader, snapshot) = Reloader::new(
             source,
-            PgCatalogStore::new(&e.pools),
+            PgCatalogStore::new(&e.pools, Arc::new(UlidGen)),
             SystemClock,
             ReloadConfig::default(),
         );

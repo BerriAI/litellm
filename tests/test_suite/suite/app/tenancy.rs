@@ -168,7 +168,7 @@ impl Harness {
                     .any(|r| r.model_group_id == g.id && r.grantee == Grantee::Org(org)),
             })
             .collect();
-        resolve_model_group(requested, &BTreeMap::new(), org, &candidates)
+        resolve_model_group(requested, &BTreeMap::new(), org, &candidates, &[]).map(|r| r.group)
     }
 
     pub(super) async fn insert_group(&self, owner: Option<OrgId>, name: &str) -> ModelGroupId {

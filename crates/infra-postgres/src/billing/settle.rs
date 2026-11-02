@@ -33,6 +33,7 @@ use litellm_ports::billing::{
     Accrual, BillingError, ExpireOutcome, Lease, SettleItem, SettleOutcome, Settled, SettledItem,
     SettlementBatch,
 };
+use litellm_ports::clock::IdGen;
 use rust_decimal::Decimal;
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -188,6 +189,7 @@ impl Applied {
 /// `AbortBeforeDispatch` of every `release` operation in the same transaction (E-FR-1 ④).
 pub(super) async fn settle(
     pool: &PgPool,
+    idgen: &dyn IdGen,
     b: SettlementBatch,
     n: &mut Statements,
 ) -> Result<Settled, BillingError> {
@@ -208,7 +210,7 @@ pub(super) async fn settle(
         event: BillingEvent::AbortBeforeDispatch,
         payload: Payload::Bare,
     }));
-    transact(pool, b.lease, items, n).await
+    transact(pool, idgen, b.lease, items, n).await
 }
 
 fn metered(item: SettleItem) -> Item {
@@ -227,6 +229,7 @@ fn metered(item: SettleItem) -> Item {
 /// generation 0).
 pub(super) async fn transact(
     pool: &PgPool,
+    idgen: &dyn IdGen,
     lease: Option<Lease>,
     items: Vec<Item>,
     n: &mut Statements,
@@ -241,7 +244,7 @@ pub(super) async fn transact(
     let presented = lease.map_or(0, |lease| lease.generation);
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;
-    match decide_and_write(&mut tx, presented, items, &ids, n).await {
+    match decide_and_write(&mut tx, idgen, presented, items, &ids, n).await {
         Ok(settled) => {
             tx.commit().await.map_err(persistence)?;
             Ok(settled)
@@ -262,6 +265,7 @@ pub(super) async fn transact(
 /// settled at its price (6/2).
 pub(super) async fn expire(
     pool: &PgPool,
+    idgen: &dyn IdGen,
     cfg: BillingConfig,
     op: OperationId,
     observed: u64,
@@ -271,7 +275,7 @@ pub(super) async fn expire(
     let ttl_us = duration_to_micros(cfg.lease_ttl).map_err(persistence)?;
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;
-    match expire_in(&mut tx, ttl_us, op, observed, owner, n).await {
+    match expire_in(&mut tx, idgen, ttl_us, op, observed, owner, n).await {
         Ok(outcome) => {
             tx.commit().await.map_err(persistence)?;
             Ok(outcome)
@@ -285,6 +289,7 @@ pub(super) async fn expire(
 
 async fn expire_in(
     tx: &mut Transaction<'static, Postgres>,
+    idgen: &dyn IdGen,
     ttl_us: i64,
     op: OperationId,
     observed: u64,
@@ -345,12 +350,13 @@ async fn expire_in(
             )));
         }
     };
-    write(tx, &[applied], n).await?;
+    write(tx, &[applied], idgen, n).await?;
     Ok(outcome)
 }
 
 async fn decide_and_write(
     tx: &mut Transaction<'static, Postgres>,
+    idgen: &dyn IdGen,
     presented: u64,
     items: Vec<Item>,
     ids: &[Uuid],
@@ -404,7 +410,7 @@ async fn decide_and_write(
             }
         }
     }
-    write(tx, &applied, n).await?;
+    write(tx, &applied, idgen, n).await?;
     Ok(Settled { items: outcomes })
 }
 
@@ -417,6 +423,7 @@ fn item_op(a: &Applied) -> OperationId {
 async fn write(
     tx: &mut Transaction<'static, Postgres>,
     applied: &[Applied],
+    idgen: &dyn IdGen,
     n: &mut Statements,
 ) -> Result<(), BillingError> {
     if applied.is_empty() {
@@ -433,7 +440,7 @@ async fn write(
         held = lock_accounts(tx, &billable).await?;
         n.lock_acquired();
     }
-    finish(tx, applied, &held, n).await
+    finish(tx, applied, &held, idgen, n).await
 }
 
 /// S3 and S4 over the locked accounts.
@@ -441,11 +448,12 @@ async fn finish(
     tx: &mut Transaction<'static, Postgres>,
     applied: &[Applied],
     held: &[HeldRow],
+    idgen: &dyn IdGen,
     n: &mut Statements,
 ) -> Result<(), BillingError> {
-    let plan = Plan::of(applied, held)?;
+    let plan = Plan::of(applied, held, idgen)?;
     n.sent();
-    write_transitions(tx, applied, &plan).await?;
+    write_transitions(tx, applied, &plan, idgen).await?;
     if !plan.outbox.is_empty() || !plan.pauses.is_empty() {
         n.sent();
         write_outbox(tx, applied, &plan).await?;
@@ -844,7 +852,7 @@ struct Plan {
 }
 
 impl Plan {
-    fn of(applied: &[Applied], held: &[HeldRow]) -> Result<Plan, BillingError> {
+    fn of(applied: &[Applied], held: &[HeldRow], idgen: &dyn IdGen) -> Result<Plan, BillingError> {
         let by_id: HashMap<Uuid, &Applied> = applied.iter().map(|a| (a.row.id, a)).collect();
         let mut accounts: BTreeMap<Uuid, AccountDelta> = BTreeMap::new();
         for row in held {
@@ -876,7 +884,7 @@ impl Plan {
                 });
                 add_rollups(&mut rollups, a, s)?;
                 if let (Some(deployment), false) = (a.row.deployment_id, s.overage.is_empty()) {
-                    let (row, pause) = overage(a, deployment, &s.overage)?;
+                    let (row, pause) = overage(a, deployment, &s.overage, idgen)?;
                     outbox.push(row);
                     if paused.insert(deployment) {
                         pauses.push(pause);
@@ -893,7 +901,7 @@ impl Plan {
                     .or_default() += into - out;
             }
         }
-        outbox.extend(alerts(&by_id, held, &accounts)?);
+        outbox.extend(alerts(&by_id, held, &accounts, idgen)?);
         Ok(Plan {
             accounts,
             rollups,
@@ -910,13 +918,14 @@ fn overage(
     a: &Applied,
     deployment: Uuid,
     meters: &[Meter],
+    idgen: &dyn IdGen,
 ) -> Result<(OutboxRow, PauseRow), BillingError> {
     let meters = serde_json::to_value(meters).map_err(persistence)?;
     let deployment_id = DeploymentId::new(from_uuid(deployment));
     let op = OperationId::new(from_uuid(a.row.id));
     Ok((
         OutboxRow {
-            event_id: to_uuid(ulid::Ulid::new()),
+            event_id: to_uuid(idgen.ulid()),
             kind: "contract_overage",
             org_id: a.row.org_id,
             team_id: a.row.team_id,
@@ -943,6 +952,7 @@ fn alerts(
     applied: &HashMap<Uuid, &Applied>,
     held: &[HeldRow],
     accounts: &BTreeMap<Uuid, AccountDelta>,
+    idgen: &dyn IdGen,
 ) -> Result<Vec<OutboxRow>, BillingError> {
     let mut rows = Vec::new();
     let mut seen = BTreeSet::new();
@@ -972,7 +982,7 @@ fn alerts(
         for threshold in crossed_thresholds(&balance, before, after) {
             let name = threshold_name(threshold);
             rows.push(OutboxRow {
-                event_id: to_uuid(ulid::Ulid::new()),
+                event_id: to_uuid(idgen.ulid()),
                 kind: "budget_alert",
                 org_id: a.row.org_id,
                 team_id: a.row.team_id,
@@ -1184,7 +1194,7 @@ struct TransitionColumns {
 }
 
 impl TransitionColumns {
-    fn of(applied: &[Applied]) -> Result<TransitionColumns, BillingError> {
+    fn of(applied: &[Applied], idgen: &dyn IdGen) -> Result<TransitionColumns, BillingError> {
         let mut c = TransitionColumns::default();
         for a in applied {
             let settlement = a.settlement();
@@ -1227,7 +1237,7 @@ impl TransitionColumns {
                 c.statuses.push(status_name(s.status).to_owned());
             }
             if let Some(r) = &a.resolution {
-                c.rz_ids.push(to_uuid(ulid::Ulid::new()));
+                c.rz_ids.push(to_uuid(idgen.ulid()));
                 c.rz_ops.push(a.row.id);
                 c.rz_decisions.push(
                     if r.verified.is_some() {
@@ -1255,11 +1265,12 @@ async fn write_transitions(
     tx: &mut Transaction<'static, Postgres>,
     applied: &[Applied],
     plan: &Plan,
+    idgen: &dyn IdGen,
 ) -> Result<(), BillingError> {
     let acc_ids: Vec<Uuid> = plan.accounts.keys().copied().collect();
     let acc_held: Vec<Decimal> = plan.accounts.values().map(|d| d.held).collect();
     let acc_actual: Vec<Decimal> = plan.accounts.values().map(|d| d.actual).collect();
-    let c = TransitionColumns::of(applied)?;
+    let c = TransitionColumns::of(applied, idgen)?;
     let r = RollupColumns::of(&plan.rollups);
     let (mut inc_orgs, mut inc_deps, mut inc_n) = (Vec::new(), Vec::new(), Vec::new());
     let (mut dec_orgs, mut dec_deps, mut dec_n) = (Vec::new(), Vec::new(), Vec::new());
@@ -1573,6 +1584,7 @@ async fn write_outbox(
 /// accounts take the amount without a hard-budget check.
 pub(super) async fn accrue(
     pool: &PgPool,
+    idgen: &dyn IdGen,
     a: Accrual,
     lookback_days: u32,
     n: &mut Statements,
@@ -1599,7 +1611,7 @@ pub(super) async fn accrue(
     }
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;
-    match accrue_in(&mut tx, a, step, lookback_days, n).await {
+    match accrue_in(&mut tx, idgen, a, step, lookback_days, n).await {
         Ok(settled) => {
             tx.commit().await.map_err(persistence)?;
             Ok(settled)
@@ -1613,14 +1625,16 @@ pub(super) async fn accrue(
 
 async fn accrue_in(
     tx: &mut Transaction<'static, Postgres>,
+    idgen: &dyn IdGen,
     a: Accrual,
     step: BillingStep,
     lookback_days: u32,
     n: &mut Statements,
 ) -> Result<Settled, BillingError> {
-    let id = to_uuid(ulid::Ulid::new());
+    let id = to_uuid(idgen.ulid());
+    let event_id = to_uuid(idgen.ulid());
     n.sent();
-    let row = match create_accrual(tx, &a, id, lookback_days).await? {
+    let row = match create_accrual(tx, &a, id, event_id, lookback_days).await? {
         Created::Existing(item) => return Ok(Settled { items: vec![item] }),
         Created::Inserted(row) => *row,
     };
@@ -1666,7 +1680,7 @@ async fn accrue_in(
         held = lock_accrual_accounts(tx, &ids, id).await?;
         n.lock_acquired();
     }
-    finish(tx, &applied, &held, n).await?;
+    finish(tx, &applied, &held, idgen, n).await?;
     Ok(Settled {
         items: vec![SettledItem {
             op: OperationId::new(from_uuid(id)),
@@ -1691,6 +1705,7 @@ async fn create_accrual(
     tx: &mut Transaction<'static, Postgres>,
     a: &Accrual,
     id: Uuid,
+    event_id: Uuid,
     lookback_days: u32,
 ) -> Result<Created, BillingError> {
     let s = &a.spec;
@@ -1703,7 +1718,6 @@ async fn create_accrual(
     let tags: Vec<String> = at.tags.iter().map(|(_, name)| name.clone()).collect();
     let tag_ids: Vec<Uuid> = at.tags.iter().map(|(id, _)| to_uuid(id.ulid())).collect();
     let bound_units = serde_json::to_value(&s.bound).map_err(persistence)?;
-    let event_id = to_uuid(ulid::Ulid::new());
     let found = sqlx::query!(
         r#"WITH anchor AS (
              SELECT timestamptz 'epoch' + $30::bigint * interval '1 microsecond' AS at),

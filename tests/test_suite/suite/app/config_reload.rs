@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use litellm_app::SystemClock;
+use litellm_app::UlidGen;
 use litellm_app::config::{
     InvalidationScope, ReloadConfig, ReloadError, ReloadOutcome, Reloader, ReloaderEvent,
     SnapshotHandle, StaleReason, SyncState,
@@ -64,7 +65,7 @@ async fn env(case: &str) -> Env {
     let pools = PgPools::connect(&cfg).await.unwrap();
     let listen_name = format!("litellm-test-reload-listen-{}", Ulid::new());
     let source = PgSnapshotSource::new(&pools, SecretValue::new(db.url()), listen_name.clone());
-    let catalog = PgCatalogStore::new(&pools);
+    let catalog = PgCatalogStore::new(&pools, Arc::new(UlidGen));
     Env {
         db,
         pool,
@@ -890,7 +891,7 @@ async fn end_user_notify_does_not_reload() {
         reloader.start().await.unwrap();
         let mut rx = reloader.events();
         let cache = Arc::new(EndUserCache::new(
-            PgEndUserRepo::new(&e.pools),
+            PgEndUserRepo::new(&e.pools, Arc::new(UlidGen)),
             Duration::from_secs(60),
             1_000,
         ));

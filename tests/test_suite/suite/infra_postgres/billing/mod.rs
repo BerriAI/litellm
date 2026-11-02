@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
+use litellm_app::UlidGen;
 use litellm_domain::billing::{
     BillingEvent, ChargePolicy, OperationRole, SettlementBasis, SettlementContract, Slot,
     UsageOrigin,
@@ -24,7 +26,8 @@ use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::ids::{from_uuid, to_uuid};
 use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
 use litellm_ports::billing::{
-    AdmissionBatch, Attribution, BudgetScope, OperationKey, OperationSpec, PeriodAnchor, SettleItem,
+    AdmissionBatch, Attribution, BillingError, BillingRepo, BudgetScope, Lease, OperationKey,
+    OperationSpec, PeriodAnchor, SettleItem, SettleOutcome, SettlementBatch,
 };
 use litellm_ports::catalog::{CatalogStore, DocKind};
 use litellm_test_suite::pg::{TestDb, sqlstate, test_pool_sizes};
@@ -52,7 +55,7 @@ pub(crate) async fn activate_embedded_catalog(db: &TestDb) -> Uuid {
         .await
         .unwrap();
     let doc = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
-    let outcome = PgCatalogStore::new(&pools)
+    let outcome = PgCatalogStore::new(&pools, Arc::new(UlidGen))
         .upsert_embedded(DocKind::PriceCatalog, EMBEDDED_PRICE_CATALOG, &doc)
         .await
         .unwrap();
@@ -124,6 +127,7 @@ impl Ledger {
                 lease_ttl: LEASE_TTL,
                 accrual_lookback_days: 7,
             },
+            Arc::new(UlidGen),
         );
         Ledger {
             db,
@@ -332,6 +336,29 @@ pub(crate) fn scope_of(tenant: FixtureIds, kind: ScopeKind) -> LimitScope {
         other => panic!("no fixture entity for {other}"),
     };
     LimitScope::owner(kind, id.to_string())
+}
+
+/// Settles `item` alone in one ledger transaction; the outcome of its operation.
+pub(crate) async fn settle_item(
+    l: &Ledger,
+    lease: Option<Lease>,
+    item: SettleItem,
+) -> Result<SettleOutcome, BillingError> {
+    let op = item.op;
+    let settled = l
+        .repo
+        .settle(SettlementBatch {
+            release: Vec::new(),
+            lease,
+            items: vec![item],
+        })
+        .await?;
+    Ok(settled
+        .items
+        .into_iter()
+        .find(|settled| settled.op == op)
+        .unwrap()
+        .outcome)
 }
 
 /// A settlement of `op` with zero usage whose priced cost is `total` under the admission's
