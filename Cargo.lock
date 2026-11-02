@@ -2213,6 +2213,7 @@ dependencies = [
 name = "litellm-domain"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "hex",
  "ipnet",
  "jiff",
@@ -2225,6 +2226,7 @@ dependencies = [
  "thiserror",
  "ulid",
  "url",
+ "uuid",
  "zeroize",
 ]
 
@@ -2527,6 +2529,7 @@ dependencies = [
  "tracing-subscriber",
  "ulid",
  "url",
+ "uuid",
  "xtask",
  "zeroize",
 ]
