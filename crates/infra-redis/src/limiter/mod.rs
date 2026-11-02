@@ -85,6 +85,16 @@ impl RedisLimiter {
             .try_for_each(|reply| reply.map(drop))
     }
 
+    /// Redis `TIME` in Unix milliseconds.
+    async fn redis_now_ms(&self) -> Result<u64, LimiterError> {
+        let call = ScriptCall {
+            keys: Vec::new(),
+            args: Vec::new(),
+        };
+        let reply = self.eval(&self.scripts.now, &call).await?;
+        scripts::int(&reply)
+    }
+
     async fn permits(
         &self,
         scopes: &[LimitScope],
@@ -117,7 +127,8 @@ fn limiter_error(error: RedisError) -> LimiterError {
     }
 }
 
-/// This instance's clock in Unix milliseconds; it only picks key names around Redis' own time.
+/// This instance's clock in Unix milliseconds; it only picks the candidate `tpd` keys of an
+/// admission, whose script then chooses among them by Redis `TIME`. Nothing is judged by it.
 fn local_now_ms() -> Result<u64, LimiterError> {
     u64::try_from(jiff::Timestamp::now().as_millisecond())
         .map_err(|_| LimiterError::Command("the local clock is before 1970".to_owned()))
@@ -183,7 +194,12 @@ impl RateLimiter for RedisLimiter {
     }
 
     async fn settle(&self, grants: &[ScopeGrant], actual_tokens: u64) -> Result<(), LimiterError> {
-        let now = local_now_ms()?;
+        if grants.is_empty() {
+            return Ok(());
+        }
+        // The window and day a reservation is settled against are judged by Redis `TIME`, as at
+        // admission (D-W2), never by this instance's clock.
+        let now = self.redis_now_ms().await?;
         let now_window = now / WindowSpec::MINUTE.length_ms;
         let today = scripts::day_of(now / WindowSpec::DAY.length_ms)?;
         let mut calls = Vec::with_capacity(grants.len());

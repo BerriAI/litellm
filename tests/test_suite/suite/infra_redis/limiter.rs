@@ -477,6 +477,60 @@ async fn settle_adjusts_reservation_window() {
     assert_eq!(window(&mut raw, &keys.tpm).await, (w, 1_200, prev));
 }
 
+/// Settlement judges the reservation's window and day by Redis `TIME` (D-W2), like admission.
+/// `RedisLimiter` has no clock seam (it must not take one), so an instance clock cannot be
+/// skewed here; the case pins that the settled keys are those of the Redis-TIME window and day:
+/// a reservation dated the previous UTC day charges its under-estimate to the Redis day's key
+/// and leaves its own day's key alone.
+#[tokio::test]
+async fn settle_takes_window_and_day_from_redis_time() {
+    let t = TestRedis::new("limiter_settle_time").unwrap();
+    let limiter = limiter(&t, PERMIT_TTL).await;
+    let mut raw = t.connection().await.unwrap();
+    let keys = ScopeKeys::new(&KeySpace::new(t.prefix()), &key_scope("k1"));
+    let limits = rates(None, Some(100_000), Some(1_000_000), None);
+    away_from_window_end(&mut raw).await;
+    let grants = granted(
+        limiter
+            .admit(&request(vec![scope_req(
+                key_scope("k1"),
+                limits,
+                100,
+                false,
+            )]))
+            .await
+            .unwrap(),
+    );
+    let now = redis_now_ms(&mut raw).await;
+    let (redis_window, redis_day) = (now / WINDOW_MS, utc_day(now));
+    assert_eq!(
+        (grants[0].window_index, grants[0].day),
+        (redis_window, redis_day)
+    );
+    let yesterday = redis_day.yesterday().unwrap();
+    let stale_day = ScopeGrant {
+        day: yesterday,
+        ..grants[0].clone()
+    };
+    assert_eq!(
+        ratelimit::settle_daily(yesterday, redis_day, 100, 250),
+        Ok(SettleTarget::CurrentWindow { add: 150 })
+    );
+
+    limiter.settle(&[stale_day], 250).await.unwrap();
+
+    assert_eq!(
+        window(&mut raw, &keys.tpm).await.1,
+        250,
+        "the Redis-TIME window was not the reservation window"
+    );
+    assert_eq!(
+        get_u64(&mut raw, &keys.tpd(redis_day)).await,
+        Some(100 + 150)
+    );
+    assert!(!exists(&mut raw, &keys.tpd(yesterday)).await);
+}
+
 #[tokio::test]
 async fn tpd_uses_utc_day_key() {
     let t = TestRedis::new("limiter_tpd").unwrap();
