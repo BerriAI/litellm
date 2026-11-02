@@ -503,6 +503,7 @@ impl KeyRepo for PgKeyRepo {
                 },
                 key: Some(id),
                 provider_scope: None,
+                owner_reach: None,
             },
             owner,
             predecessor: row.predecessor.map(key_id),

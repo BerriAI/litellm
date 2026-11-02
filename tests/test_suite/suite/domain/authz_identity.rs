@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use litellm_domain::authz::{
-    Action, AdminResource, Caller, Decision, DenyReason, KeyScope, ProviderScope, Role, RoleGrant,
-    RoleScope, Subject, Target, authorize,
+    Action, AdminResource, Caller, Decision, DenyReason, KeyScope, OwnerReach, ProviderScope, Role,
+    RoleGrant, RoleScope, Subject, Target, authorize, authorize_merge, owner_reach,
 };
 use litellm_domain::ids::{ApiKeyId, OrgId, ProjectId, TeamId, UserId};
 use ulid::Ulid;
@@ -115,6 +115,7 @@ fn target(at: At, provider_bound: bool) -> Target {
     let scoped = |o: u128| provider_bound.then_some(ProviderScope::Org(org(o)));
     let base = Target {
         owner_user: Some(user(OTHER)),
+        owner_reach: Some(OwnerReach::OrgOnly),
         ..Target::default()
     };
     match at {
@@ -200,7 +201,15 @@ fn expected(action: Action, at: At) -> BTreeSet<Who> {
         | Action::Write(R::DeploymentIdentity)
         | Action::ApproveEmailDomain
         | Action::ConfirmPlatformRoleMapping => &[PA],
-        Action::Read(R::Sessions) | Action::Write(R::Sessions) | Action::MergeUsers => {
+        Action::Read(R::GatedConfigs) => {
+            if own {
+                &[PA, PV, OA]
+            } else {
+                &[PA, PV]
+            }
+        }
+        Action::MergeUsers | Action::DebugLogin => &[PA],
+        Action::Read(R::Sessions) | Action::Write(R::Sessions) => {
             if own {
                 &[PA, OA]
             } else {
@@ -235,6 +244,7 @@ fn table_actions() -> Vec<(Action, bool)> {
         R::Invitations,
         R::License,
         R::DeploymentIdentity,
+        R::GatedConfigs,
     ]
     .iter()
     .flat_map(|r| [(Action::Read(*r), false), (Action::Write(*r), false)])
@@ -244,6 +254,7 @@ fn table_actions() -> Vec<(Action, bool)> {
         (Action::ConfirmPlatformRoleMapping, true),
         (Action::ApproveEmailDomain, false),
         (Action::MergeUsers, false),
+        (Action::DebugLogin, true),
     ];
     provider
         .into_iter()
@@ -281,6 +292,7 @@ fn org_admin_cannot_touch_other_org_provider() {
     let mismatched = |scope: Option<ProviderScope>| Target {
         org: Some(org(ORG_A)),
         provider_scope: scope,
+        owner_reach: Some(OwnerReach::OrgOnly),
         ..Target::default()
     };
     for r in PROVIDER_BOUND {
@@ -578,5 +590,235 @@ fn keys_need_admin_write_scope_for_identity_writes_and_approvals() {
             &Target::default()
         ),
         NOT_PERMITTED
+    );
+}
+
+fn reach(r: Option<OwnerReach>) -> Target {
+    Target {
+        org: Some(org(ORG_A)),
+        owner_user: Some(user(OTHER)),
+        provider_scope: Some(ProviderScope::Org(org(ORG_A))),
+        owner_reach: r,
+        ..Target::default()
+    }
+}
+
+const BEYOND_ORG: [Option<OwnerReach>; 3] =
+    [Some(OwnerReach::Platform), Some(OwnerReach::NotInOrg), None];
+const WITHIN_ORG: [Option<OwnerReach>; 2] =
+    [Some(OwnerReach::OrgOnly), Some(OwnerReach::AlsoOtherOrgs)];
+
+#[test]
+fn org_admin_cannot_act_on_users_beyond_its_org() {
+    let oa = as_role(Who::OrgAdmin);
+    let pa = as_role(Who::PlatformAdmin);
+    let writes = [
+        Action::Write(R::Sessions),
+        Action::Write(R::UserIdentities),
+        Action::Write(R::JwtKeyMappings),
+    ];
+    for action in writes {
+        for r in BEYOND_ORG {
+            assert_eq!(
+                authorize(&oa, &action, &reach(r)),
+                NOT_PERMITTED,
+                "{action:?} {r:?}"
+            );
+            assert_eq!(
+                authorize(&pa, &action, &reach(r)),
+                ALLOW,
+                "platform admin {action:?} {r:?}"
+            );
+        }
+        for r in WITHIN_ORG {
+            assert_eq!(
+                authorize(&oa, &action, &reach(r)),
+                ALLOW,
+                "{action:?} {r:?}"
+            );
+        }
+    }
+    let platform_admin_self = Target {
+        owner_user: Some(user(ME)),
+        ..reach(Some(OwnerReach::Platform))
+    };
+    for action in [
+        Action::Read(R::Sessions),
+        Action::Write(R::Sessions),
+        Action::Read(R::UserIdentities),
+    ] {
+        assert_eq!(
+            authorize(&pa, &action, &platform_admin_self),
+            ALLOW,
+            "{action:?}"
+        );
+        assert_eq!(
+            authorize(
+                &session(vec![]),
+                &action,
+                &Target {
+                    owner_reach: None,
+                    ..platform_admin_self
+                }
+            ),
+            ALLOW
+        );
+    }
+}
+
+#[test]
+fn org_admin_cannot_map_claim_to_platform_admin_key() {
+    let platform_owned_key = reach(Some(OwnerReach::Platform));
+    let oa = as_role(Who::OrgAdmin);
+    assert_eq!(
+        authorize(&oa, &Action::Write(R::JwtKeyMappings), &platform_owned_key),
+        NOT_PERMITTED
+    );
+    let oa_key = api_key(
+        &[KeyScope::AdminWrite],
+        Some(user(ME)),
+        vec![grant_of(Who::OrgAdmin)],
+    );
+    assert_eq!(
+        authorize(
+            &oa_key,
+            &Action::Write(R::JwtKeyMappings),
+            &platform_owned_key
+        ),
+        NOT_PERMITTED
+    );
+    assert_eq!(
+        authorize(
+            &oa_key,
+            &Action::Write(R::JwtKeyMappings),
+            &reach(Some(OwnerReach::OrgOnly))
+        ),
+        ALLOW
+    );
+}
+
+fn merge_party(n: u128, o: u128, r: Option<OwnerReach>) -> Target {
+    Target {
+        org: Some(org(o)),
+        owner_user: Some(user(n)),
+        owner_reach: r,
+        ..Target::default()
+    }
+}
+
+#[test]
+fn merge_requires_both_users_wholly_in_org() {
+    let oa = as_role(Who::OrgAdmin);
+    let inside = Some(OwnerReach::OrgOnly);
+    let ok = |n: u128| merge_party(n, ORG_A, inside);
+    assert_eq!(authorize_merge(&oa, &ok(1), &ok(2)), ALLOW);
+    assert_eq!(authorize(&oa, &Action::MergeUsers, &ok(1)), NOT_PERMITTED);
+    for bad in [
+        Some(OwnerReach::Platform),
+        Some(OwnerReach::AlsoOtherOrgs),
+        Some(OwnerReach::NotInOrg),
+        None,
+    ] {
+        let other = merge_party(2, ORG_A, bad);
+        assert_eq!(
+            authorize_merge(&oa, &other, &ok(1)),
+            NOT_PERMITTED,
+            "source {bad:?}"
+        );
+        assert_eq!(
+            authorize_merge(&oa, &ok(1), &other),
+            NOT_PERMITTED,
+            "destination {bad:?}"
+        );
+    }
+    let in_b = merge_party(2, ORG_B, inside);
+    assert_eq!(authorize_merge(&oa, &ok(1), &in_b), NOT_PERMITTED);
+    assert_eq!(authorize_merge(&oa, &in_b, &ok(1)), NOT_PERMITTED);
+    assert_eq!(authorize_merge(&oa, &ok(1), &ok(1)), NOT_PERMITTED);
+    let pa = as_role(Who::PlatformAdmin);
+    let platform = |n: u128| merge_party(n, ORG_A, Some(OwnerReach::Platform));
+    assert_eq!(authorize_merge(&pa, &platform(1), &platform(2)), ALLOW);
+    assert_eq!(authorize_merge(&pa, &ok(1), &in_b), ALLOW);
+    assert_eq!(authorize_merge(&pa, &ok(1), &ok(1)), NOT_PERMITTED);
+    for who in [
+        Who::PlatformViewer,
+        Who::TeamAdmin,
+        Who::Member,
+        Who::BillingAdmin,
+    ] {
+        assert_eq!(
+            authorize_merge(&as_role(who), &ok(1), &ok(2)),
+            NOT_PERMITTED,
+            "{who:?}"
+        );
+    }
+    let read_only = api_key(
+        &[KeyScope::AdminRead],
+        None,
+        vec![grant_of(Who::PlatformAdmin)],
+    );
+    assert_eq!(
+        authorize_merge(&read_only, &ok(1), &ok(2)),
+        missing(KeyScope::AdminWrite)
+    );
+}
+
+#[test]
+fn owner_reach_from_grants() {
+    let a = org(ORG_A);
+    let platform = (
+        RoleGrant {
+            role: Role::PlatformViewer,
+            scope: RoleScope::Platform,
+        },
+        None,
+    );
+    let org_a = (grant_of(Who::OrgAdmin), Some(a));
+    let team_a = (grant_of(Who::Member), Some(a));
+    let team_b = (
+        RoleGrant {
+            role: Role::Member,
+            scope: RoleScope::Team(team(TEAM_B)),
+        },
+        Some(org(ORG_B)),
+    );
+    let org_b = (
+        RoleGrant {
+            role: Role::OrgAdmin,
+            scope: RoleScope::Org(org(ORG_B)),
+        },
+        None,
+    );
+    assert_eq!(owner_reach(&[org_a, platform], a), OwnerReach::Platform);
+    assert_eq!(owner_reach(&[platform], a), OwnerReach::Platform);
+    assert_eq!(owner_reach(&[team_a, team_b], a), OwnerReach::AlsoOtherOrgs);
+    assert_eq!(owner_reach(&[org_a, org_b], a), OwnerReach::AlsoOtherOrgs);
+    assert_eq!(owner_reach(&[team_b], a), OwnerReach::NotInOrg);
+    assert_eq!(owner_reach(&[], a), OwnerReach::NotInOrg);
+    assert_eq!(owner_reach(&[org_a, team_a], a), OwnerReach::OrgOnly);
+}
+
+#[test]
+fn email_domain_revoke_is_platform_admin_only() {
+    let claim = target(At::OwnOrg, false);
+    assert_eq!(
+        authorize(
+            &as_role(Who::OrgAdmin),
+            &Action::Write(R::EmailDomains),
+            &claim
+        ),
+        ALLOW
+    );
+    assert_eq!(
+        authorize(&as_role(Who::OrgAdmin), &Action::ApproveEmailDomain, &claim),
+        NOT_PERMITTED
+    );
+    assert_eq!(
+        authorize(
+            &as_role(Who::PlatformAdmin),
+            &Action::ApproveEmailDomain,
+            &claim
+        ),
+        ALLOW
     );
 }
