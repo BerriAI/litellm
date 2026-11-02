@@ -1,8 +1,10 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::StatusCode;
 use ipnet::IpNet;
 use litellm_app::SystemClock;
+use litellm_app::UlidGen;
 use litellm_app::catalog::CatalogRefreshJob;
 use litellm_app::config::{ReloadConfig, Reloader, SnapshotHandle};
 use litellm_app::jobs::{DynJob, Job, JobScheduler};
@@ -104,7 +106,7 @@ async fn env(case: &str) -> Env {
         SecretValue::new(db.url()),
         format!("litellm-test-catalog-refresh-listen-{}", Ulid::new()),
     );
-    let store = PgCatalogStore::new(&pools);
+    let store = PgCatalogStore::new(&pools, Arc::new(UlidGen));
     let lock = PgJobLock::connect(
         &SecretValue::new(db.url()),
         InstanceId::new(Ulid::new()),

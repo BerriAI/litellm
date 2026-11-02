@@ -18,6 +18,7 @@ mod ptu;
 mod settle;
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use litellm_domain::billing::{
@@ -37,6 +38,7 @@ use litellm_ports::billing::{
     BillingRepo, Dispatched, ExpireOutcome, ExpiredOp, Lease, OperationScope, SettleOutcome,
     Settled, SettlementBatch,
 };
+use litellm_ports::clock::IdGen;
 use litellm_ports::jobs::LeaderLease;
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use sqlx::PgPool;
@@ -66,20 +68,31 @@ pub struct BillingConfig {
 }
 
 /// [`BillingRepo`] over the admission pool; the archive job runs on the jobs pool so it never
-/// holds admission connections (E-T12-1).
-#[derive(Debug, Clone)]
+/// holds admission connections (E-T12-1). Every id it writes (operations and their
+/// events, outbox rows, resolutions, adjustments, audit records) comes from `ids` (D5).
+#[derive(Clone)]
 pub struct PgBillingRepo {
     pool: PgPool,
     jobs: PgPool,
     cfg: BillingConfig,
+    ids: Arc<dyn IdGen>,
+}
+
+impl std::fmt::Debug for PgBillingRepo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgBillingRepo")
+            .field("cfg", &self.cfg)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PgBillingRepo {
-    pub fn new(pools: &PgPools, cfg: BillingConfig) -> PgBillingRepo {
+    pub fn new(pools: &PgPools, cfg: BillingConfig, ids: Arc<dyn IdGen>) -> PgBillingRepo {
         PgBillingRepo {
             pool: pools.admission().clone(),
             jobs: pools.jobs().clone(),
             cfg,
+            ids,
         }
     }
 }
@@ -148,7 +161,7 @@ impl BillingRepo for PgBillingRepo {
     async fn admit(&self, b: AdmissionBatch) -> Result<Admitted, AdmitError> {
         let span = txn_span!("billing.admit_txn");
         let mut n = Statements::default();
-        let result = admit::admit(&self.pool, self.cfg, b, &mut n)
+        let result = admit::admit(&self.pool, &*self.ids, self.cfg, b, &mut n)
             .instrument(span.clone())
             .await;
         n.record(&span);
@@ -172,7 +185,7 @@ impl BillingRepo for PgBillingRepo {
     async fn settle(&self, b: SettlementBatch) -> Result<Settled, BillingError> {
         let span = txn_span!("billing.settle_txn");
         let mut n = Statements::default();
-        let result = settle::settle(&self.pool, b, &mut n)
+        let result = settle::settle(&self.pool, &*self.ids, b, &mut n)
             .instrument(span.clone())
             .await;
         n.record(&span);
@@ -210,9 +223,15 @@ impl BillingRepo for PgBillingRepo {
     async fn accrue(&self, a: Accrual) -> Result<Settled, BillingError> {
         let span = txn_span!("billing.accrue_txn");
         let mut n = Statements::default();
-        let result = settle::accrue(&self.pool, a, self.cfg.accrual_lookback_days, &mut n)
-            .instrument(span.clone())
-            .await;
+        let result = settle::accrue(
+            &self.pool,
+            &*self.ids,
+            a,
+            self.cfg.accrual_lookback_days,
+            &mut n,
+        )
+        .instrument(span.clone())
+        .await;
         n.record(&span);
         result
     }
@@ -298,9 +317,11 @@ impl BillingRepo for PgBillingRepo {
     ) -> Result<(), BillingError> {
         let span = txn_span!("billing.adjust_txn");
         let mut n = Statements::default();
-        let result = adjust_budget(&self.pool, &account, amount, &reason, actor, &mut n)
-            .instrument(span.clone())
-            .await;
+        let result = adjust_budget(
+            &self.pool, &*self.ids, &account, amount, &reason, actor, &mut n,
+        )
+        .instrument(span.clone())
+        .await;
         n.record(&span);
         result
     }
@@ -334,7 +355,7 @@ impl BillingRepo for PgBillingRepo {
         if cleared.is_some() {
             write_audit(
                 &mut tx,
-                &user_audit(actor),
+                &user_audit(&*self.ids, actor),
                 Audited {
                     action: "contract_pause.clear",
                     target_kind: "deployment",
@@ -402,9 +423,17 @@ impl BillingRepo for PgBillingRepo {
     ) -> Result<ExpireOutcome, BillingError> {
         let span = txn_span!("billing.expire_txn");
         let mut n = Statements::default();
-        let result = settle::expire(&self.pool, self.cfg, op, observed_generation, owner, &mut n)
-            .instrument(span.clone())
-            .await;
+        let result = settle::expire(
+            &self.pool,
+            &*self.ids,
+            self.cfg,
+            op,
+            observed_generation,
+            owner,
+            &mut n,
+        )
+        .instrument(span.clone())
+        .await;
         n.record(&span);
         result
     }
@@ -475,7 +504,7 @@ impl BillingRepo for PgBillingRepo {
                        $2 || ':' || $5 || ':'
                          || to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24'))
                ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING"#,
-            to_uuid(ulid::Ulid::new()),
+            to_uuid(self.ids.ulid()),
             kind,
             org.map(|org| to_uuid(org.ulid())),
             metadata,
@@ -512,7 +541,7 @@ impl PgBillingRepo {
         items: Vec<Item>,
     ) -> Result<Settled, BillingError> {
         let mut n = Statements::default();
-        let result = settle::transact(&self.pool, lease, items, &mut n)
+        let result = settle::transact(&self.pool, &*self.ids, lease, items, &mut n)
             .instrument(span.clone())
             .await;
         n.record(&span);
@@ -538,9 +567,9 @@ impl PgBillingRepo {
 }
 
 /// The audit record of a billing write by `actor`.
-fn user_audit(actor: UserId) -> AuditEntry {
+fn user_audit(ids: &dyn IdGen, actor: UserId) -> AuditEntry {
     AuditEntry {
-        id: EventId::new(ulid::Ulid::new()),
+        id: EventId::new(ids.ulid()),
         actor_kind: AuditActorKind::User,
         actor_id: actor.to_string(),
     }
@@ -700,6 +729,7 @@ pub(super) async fn bump_lease(
 /// adjustment never creates an account (its limit copies would be unknown).
 async fn adjust_budget(
     pool: &PgPool,
+    ids: &dyn IdGen,
     account: &AccountKey,
     amount: Money,
     reason: &str,
@@ -756,7 +786,7 @@ async fn adjust_budget(
                   END AS "team_id?""#,
         id,
         amount.amount(),
-        to_uuid(ulid::Ulid::new()),
+        to_uuid(ids.ulid()),
         reason,
         to_uuid(actor.ulid()),
         account.scope.kind.as_str(),
@@ -775,7 +805,7 @@ async fn adjust_budget(
     n.sent();
     write_audit_details(
         &mut tx,
-        &user_audit(actor),
+        &user_audit(ids, actor),
         Audited {
             action: "budget.adjust",
             target_kind: "budget_account",
