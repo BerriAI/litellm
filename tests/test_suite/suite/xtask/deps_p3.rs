@@ -1,0 +1,119 @@
+use ::xtask::deps::{CrateGraph, Layer, Violation, check, layer_of};
+
+const P3_CRATES: [&str; 11] = [
+    "litellm-protocol",
+    "litellm-infra-providers-core",
+    "litellm-infra-providers-openai",
+    "litellm-infra-providers-compat",
+    "litellm-infra-providers-anthropic",
+    "litellm-infra-providers-aws",
+    "litellm-infra-providers-google",
+    "litellm-infra-providers-azure-ai",
+    "litellm-infra-providers-native",
+    "litellm-infra-cache-memory",
+    "litellm-test-support",
+];
+
+const FAMILIES: [&str; 6] = ["openai", "compat", "anthropic", "aws", "google", "azure-ai"];
+
+fn forbidden(from: &str, to: &str) -> Violation {
+    Violation::Forbidden {
+        from: from.into(),
+        to: to.into(),
+    }
+}
+
+fn workspace_metadata() -> serde_json::Value {
+    ::xtask::deps::cargo_metadata(&litellm_test_suite::workspace_root()).unwrap()
+}
+
+#[test]
+fn p3_crates_are_classified_and_clean() {
+    let metadata = workspace_metadata();
+    let names: Vec<&str> = metadata["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    for krate in P3_CRATES {
+        assert!(names.contains(&krate), "{krate} is not a workspace member");
+        assert!(layer_of(krate).is_some(), "{krate} is not classified");
+    }
+    assert_eq!(layer_of("litellm-test-support"), Some(Layer::TestSupport));
+    let graph = CrateGraph::from_metadata(&metadata).unwrap();
+    assert_eq!(check(&graph), vec![]);
+}
+
+#[test]
+fn every_provider_family_depends_on_providers_core() {
+    let metadata = workspace_metadata();
+    for family in FAMILIES.into_iter().chain(["native"]) {
+        let name = format!("litellm-infra-providers-{family}");
+        let package = metadata["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name.as_str())
+            .unwrap();
+        let depends_on_core = package["dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["name"] == "litellm-infra-providers-core");
+        assert!(depends_on_core, "{name} must depend on providers-core");
+    }
+}
+
+#[test]
+fn family_crates_do_not_depend_on_each_other() {
+    let g = CrateGraph::from_edges(
+        &[
+            "litellm-infra-providers-openai",
+            "litellm-infra-providers-compat",
+        ],
+        &[(
+            "litellm-infra-providers-openai",
+            "litellm-infra-providers-compat",
+        )],
+    );
+    assert_eq!(
+        check(&g),
+        vec![forbidden(
+            "litellm-infra-providers-openai",
+            "litellm-infra-providers-compat"
+        )]
+    );
+}
+
+#[test]
+fn no_production_crate_may_depend_on_test_support() {
+    let production = [
+        "litellm-util",
+        "litellm-protocol",
+        "litellm-domain",
+        "litellm-ports",
+        "litellm-app",
+        "litellm-infra-postgres",
+        "litellm-infra-cache-memory",
+        "litellm-infra-providers-core",
+        "litellm-infra-providers-openai",
+        "litellm-api-http",
+        "litellm-server",
+        "litellm-sandbox-runner",
+        "litellm-client",
+        "litellm-cli",
+        "litellm-license-signer",
+    ];
+    for prod in production {
+        let g = CrateGraph::from_edges(
+            &[prod, "litellm-test-support"],
+            &[(prod, "litellm-test-support")],
+        );
+        assert_eq!(
+            check(&g),
+            vec![forbidden(prod, "litellm-test-support")],
+            "{prod} -> litellm-test-support"
+        );
+    }
+}
