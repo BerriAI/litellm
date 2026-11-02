@@ -10,11 +10,15 @@
 //! here keep it in plain struct fields. Types holding one deserialize from text or from a
 //! `serde_json::Value` alike.
 
+pub mod a2a;
 pub mod chat;
 mod common;
 pub mod completions;
 pub mod embeddings;
 mod extra;
+pub mod generate_content;
+pub mod interactions;
+pub mod messages;
 pub mod models;
 mod nullable;
 pub mod responses;
