@@ -114,6 +114,11 @@ impl TrustedKeys {
         })
     }
 
+    /// The validated keys, ordered by key id.
+    pub fn entries(&self) -> impl Iterator<Item = &TrustedKey> {
+        self.keys.values().map(|valid| &valid.key)
+    }
+
     /// `hex(sha256(public_key))` of every key in the set.
     pub fn fingerprints(&self) -> BTreeSet<String> {
         self.keys
