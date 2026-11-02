@@ -436,6 +436,9 @@ owner 通过受审计的 `POST /admin/v1/keys/{id}/claim` 领取；有权为该 
 - revoke/block/unblock 同样经对 owner 的角色上限检查；unblock 不走 owner 本人路径（owner 不能解除管理员对自己 key 的封禁，须由高于 owner 的管理员解除）。ServiceAccount 绑定角色为 project_admin 时，角色上限按 key 所在 project 判定，无 project 的 key 拒绝。
 - 生命周期任务的写入（`create_pending`、`apply_lifecycle`）只记 `key_lifecycle` outbox 事件，不写 `audit_log`；状态变化时 bump 组织 revision。
 - key 签发、轮换、领取的事务遵循下文级联矩阵的全局加锁顺序（C2）。
+- **key 谱系根（实现期回写（P2，E-FR-1 ②））** **[设计方决定]**：`api_keys.lineage_root_id`（NOT NULL，自引用外键；首个 key 取自身 id，successor 继承 predecessor 的值）。key 级预算账户（D4 `AccountKey`）与限流作用域 `rl:{key:<root>}` 都按谱系根归属，轮换与领取不会重置 key 级 spend 与计数；key 作用域的拒绝（blocked、expired、budget exceeded）报出谱系根 id。successor 复制 predecessor 的限额策略版本；对 key 限额的写入把版本设为该谱系的最大版本 + 1（同一谱系在宽限期内对不同 key 并发改限额时可能得到相同版本，P10 开放 key 限额编辑时须处理）。
+- **key 标签受 team 约束（实现期回写（P2，E-FR-1 ③））** **[设计方决定]**：签发、轮换、领取（领取会为 successor 签发带复制标签的密钥）时，key 的 `allowed_tags` 与 `default_tags` 必须是所属 team `allowed_tags` 的子集，且每个标签都已在组织注册；否则拒绝。
+- **成员关系覆盖 key（实现期回写（P2，E-FR-1 ⑧））**：规则只在 domain 中定义一处，SQL 实现与之以测试对照。
 
 **生命周期级联矩阵 [设计方决定]**：
 
@@ -1349,6 +1352,7 @@ Redis 故障时只有限流可显式配置 `fail_open`，此时降级为进程�
 - **超出契约上界的上游用量（R8、E-T10-1 ⑪）**：结算照实记账；domain `cost::bound::exceeds` 按上游上限族比较（不比较 requests 与 server-tool 次数），仅在 `Authoritative` + `metered` 契约 + 有 deployment 时判超额；超额时结算 S4 同语句写 `contract_overage` outbox 与 `deployment_contract_pauses`（语句数不变）；每实例 `BacklogGuard` 加载暂停集合，只拒绝带硬预算作用域的准入，直至 `clear_contract_pause`（无暂停时为无审计的 no-op；HTTP 在 P10）。
 - **rebound（E-T10-1 ⑧）**：按账户 id 序逐账户核对限额副本，只追加上界的增量；拒绝降低上界、换价格版本或作用于已终态 operation。价格版本：账本拒绝标注为其他价格版本的成本，但 P2 没有覆盖价格簿，不校验调用方传入的 `Prices` 与入场版本一致，引入价格簿的阶段改为账本按 `PriceVersion` 自行解析（E-T10-3）。
 - **软预算告警的真实语义（D21，修订上文"同一作用域、周期和阈值仅创建一次"）**：每次结算按 `crossed_thresholds(settled_before, settled_after, 当时生效的限额)` 判定，只要该次结算使 settled 从阈值线下方跨到上方就产生一条；阈值线随降额与 `adjustments` 移动，因此同一 `(scope, period, threshold)` 可在降额或调整后再次被跨越时**再次**告警。`dedup_key = budget_alert:<scope>:<period>:<threshold>` 只在行仍在 `event_outbox` 时抑制并发重复，排序器搬走后不再约束。P8 必须把去重迁到 `event_log` 并决定"限额变更后再次跨越"是否告警（§8.19.3）。
+- **终审修复（实现期回写（P2，E-FR-1 ①④⑤⑦））** **[设计方决定]**：① 限额策略写入在一条语句内对 owner 与 resource 账户按账户 id 统一排序加锁，与准入、结算的锁顺序一致。④ 同一结算批次按每个操作自身的世代做 fencing，未 dispatch 的 reserved 操作按世代 0 判定（只在批次结算路径上，恢复接管仍按租约世代取消 reserved 操作）；结算时一并释放批次内未 dispatch 的预占。⑤ `AdmissionService::settle` 返回 `SettleError`：PG 未确认时为 `Retry`（保留 ticket、LeaseKeeper 与许可，可重试）；租约丢失后转为提交证据，仍无权威或部分证据的项以 `Uncertain` 报出；其他错误为 `Failed`。LeaseKeeper 在结算成功后才停止。⑦ 续约周期只从单一来源推导：并发许可续约取 `ConcurrencyLimiter::permit_ttl()`，PG 租约续约 = `BillingRepo::lease_ttl() / 5`；`AdmissionConfig` 不再单独配置 `permit_ttl` 与 `lease_renewal`，续约周期不可能长于 TTL。
 
 ### 8.3 Router（app::router）
 
@@ -1566,6 +1570,7 @@ pub trait Plugin: Send + Sync {
 - **人工释放的前置判定（D8）**：原 worker 已终止 = generation 已被接管且接管后超过一个完整 TTL 未见旧 generation 写入，或旧 `lease_owner` 不在未过期的 `instance_heartbeats` 中；该判定的 DB 输入（前任属主、接管时刻）在 P10 的核对端点中提供。
 - **积压计数表与 10 s 内存阻断（D9、E-T10-4）**：`billing_backlog(org_id, deployment_id, uncertain_count)` 在进入/离开 uncertain 的同一事务中增减（结算 S3、恢复迁移经同一结算引擎），减量要求对应增量行存在；阈值 `billing.backlog.org_deployment_threshold` 默认 100、`billing.backlog.platform_deployment_threshold` 默认 1000。准入不在 PG 事务中读取它：每实例 `BacklogGuard` 每 10 s 加载被阻断的 `(org, deployment)` 与 deployment 集合（同时加载契约暂停集合，§8.2），准入前在内存判定，越线返回 503 `billing_backlog_exceeded`（契约暂停为 503 `deployment_contract_paused`）。`uncertain_backlog` 告警由 `BacklogGuard` 的刷新写入（不在请求路径上，E-T21-3）：对本 UTC 小时内新出现的被阻断主体经 `BillingRepo::alert` 各写一行 outbox，写入失败下次刷新重试（P8 投递）。阻断生效延迟 ≤ 10 s，是安全阀而非财务约束。`BacklogGuard` 与 `RecoveryLoop` 只在 data-plane/all 角色启动，由后台任务集持有（§8.12）。
 - **后续尝试的期间与 rollup（实现期回写（P2，E-FR-1 ⑨））** **[设计方决定]**：同一 `request_id` 的后续 attempt/part/slot 的预算账户取根请求的期间锚点（`period_anchor`），而其 `event_at` 取自身准入事务的 `transaction_timestamp()`，rollup 期间与 spend_events 分区按 `event_at` 归属；跨日/跨月的 fallback 因此可能把预算记入上一期间、rollup 记入下一期间，这一差异是有意接受的。
+- **通用恢复与组织级积压（实现期回写（P2，E-FR-1 ⑥），取代 E-T11-1 中"饥饿问题归 MCP 阶段之前"）** **[设计方决定]**：恢复与人工结案按操作行通用地重建明细：带 deployment 的模型组操作（含价格契约）沿用 `Llm` 明细，其余操作（MCP 工具等无 deployment 的操作）用 `UsageDetail::Operation`。`billing_operations.recovery_retry_at` 记录处理失败行的下次尝试时刻，`claim_expired` 按 `COALESCE(recovery_retry_at, lease_until)` 排序，失败行不挡其他行。`billing_backlog.deployment_id` 可空（`UNIQUE NULLS NOT DISTINCT`），NULL 行即组织级积压：无 deployment 的计量操作进入 uncertain 时计入该行；越过同一组织阈值后，该组织无 deployment 的操作准入返回 503（`BacklogBlocked::OrgUnplaced`），并写 `UncertainBacklogOrg` 告警。`BacklogGuard::check` 的 deployment 参数为 `Option<DeploymentId>`。
 
 #### 8.7.1 结算依据矩阵与**取值补充（实现期回写 2026-11-01，经用户授权）**：精确缓存命中的零费用 operation 按 `ProvenZero` 结算；`PartialEvidence` 的 `safety_factor` 只乘已转发的 output token 数，结果向上取整到整 token，已观测的 input 不乘系数；`fail_closed` 插件自身故障（非业务拒绝）一律按 503 拒绝请求，与 §8.20 的 guardrail 失败处理一致。
 
