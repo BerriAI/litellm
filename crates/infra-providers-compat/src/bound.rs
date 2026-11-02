@@ -23,7 +23,7 @@ use serde_json::value::RawValue;
 use crate::params::ParamTarget;
 use crate::spec::{
     CatalogCap, CostBoundSpec, DefaultOutputCap, FileInput, ImageInput, InputSource, ServerTools,
-    ToolSchemaOverhead, ValidatedSpec, model_of,
+    SpecProtocol, ToolSchemaOverhead, ValidatedSpec, model_of,
 };
 
 const fn fail(unit: &'static str, reason: &'static str) -> Unboundable {
@@ -35,6 +35,9 @@ const REASONING: Unboundable = fail("output_reasoning", "reasoning_not_in_cap");
 const SERVER_TOOL: Unboundable = fail("server_tool_calls", "unbounded");
 const FILE: Unboundable = fail("file_in", "unbounded");
 const UNREADABLE: Unboundable = fail("file_in", "unreadable_content");
+/// Responses input the upstream stores (a prompt template, an earlier response, a conversation):
+/// its files and tool calls are invisible to the gateway (E-T11-2).
+const STORED: Unboundable = fail("input_uncached", "server_stored_content");
 
 /// The catalog capability (`supports_reasoning`) of a reasoning model.
 const REASONING_CAPABILITY: &str = "reasoning";
@@ -81,7 +84,10 @@ impl SpecCostBound {
                 .checked_mul(u64::from(req.image_count))
                 .ok_or(OVERFLOW)?,
         };
-        let files_uncounted = match (has_files(&req.body)?, cb.file_input) {
+        let files_uncounted = match (
+            has_files(&req.body)? || stored_content(&req.body),
+            cb.file_input,
+        ) {
             (false, _) => false,
             (true, FileInput::Unbounded) => return Err(FILE),
             (true, FileInput::ContextWindow) => true,
@@ -120,7 +126,9 @@ impl SpecCostBound {
             FrozenBody::Completions(body) => self.requested_cap(body),
             FrozenBody::Responses(body) => self.requested_cap(body),
         };
-        if !cb.output_cap_enforced {
+        let unenforced = SpecProtocol::of(req.body.protocol())
+            .is_some_and(|p| cb.output_cap_unenforced.contains(&p));
+        if !cb.output_cap_enforced || unenforced {
             return Err(fail("output_text", "output_cap_not_enforced"));
         }
         let reasoning = caps.supports.contains(REASONING_CAPABILITY) || reasoning_on(&req.body);
@@ -160,6 +168,21 @@ fn reasoning_on(body: &FrozenBody) -> bool {
             .as_ref()
             .is_some_and(|thinking| thinking.kind != "disabled"),
         FrozenBody::Completions(_) | FrozenBody::Embeddings(_) => false,
+    }
+}
+
+/// A Responses request that refers to input the upstream stored.
+fn stored_content(body: &FrozenBody) -> bool {
+    match body {
+        FrozenBody::Responses(r) => {
+            r.previous_response_id.is_some()
+                || r.conversation.is_some()
+                || r.extra.contains_key("prompt")
+        }
+        FrozenBody::Chat(_)
+        | FrozenBody::Messages(_)
+        | FrozenBody::Completions(_)
+        | FrozenBody::Embeddings(_) => false,
     }
 }
 
@@ -290,6 +313,12 @@ impl CostBoundProvider for SpecCostBound {
         let output = self.output(cb, req, caps)?;
         if cb.server_tools == ServerTools::Unbounded && server_tool(&req.body) {
             return Err(SERVER_TOOL);
+        }
+        let stored = stored_content(&req.body);
+        if stored
+            && (cb.server_tools == ServerTools::Unbounded || cb.file_input == FileInput::Unbounded)
+        {
+            return Err(STORED);
         }
         let input = self.input(cb, req, caps)?;
         let inputs = BoundInputs {

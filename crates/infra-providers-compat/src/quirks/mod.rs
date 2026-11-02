@@ -1,8 +1,8 @@
 //! Difference hooks of the "OpenAI compatible, with differences" providers (§7.4.4). A hook only
 //! rewrites the protocol layer; it never touches billing, limits or routing, never adds a
 //! parameter outside the support table (the parameter check runs again after it), never changes
-//! the meaning of normalized usage and never bypasses `UrlPolicy`. The hooks themselves are in
-//! Task 11b and Task 39.
+//! the meaning of normalized usage and never bypasses `UrlPolicy`. Request rewrites are Task 11b,
+//! response rewrites Task 39.
 
 use std::collections::BTreeMap;
 
@@ -10,11 +10,20 @@ use http::HeaderMap;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::policy::Endpoint;
 use litellm_ports::provider::{FrozenBody, Protocol, ProtocolSet};
-use litellm_protocol::{chat, completions, embeddings, messages, responses};
+use litellm_protocol::{Nullable, chat, completions, embeddings, messages, responses};
 use serde_json::value::RawValue;
 use url::Url;
 
 use crate::spec::ValidatedSpec;
+
+mod deepseek;
+mod fireworks_ai;
+mod groq;
+mod mistral;
+mod together_ai;
+mod xai;
+
+pub use mistral::MAGISTRAL_REASONING_PROMPT;
 
 /// The compile-time hook table, keyed by the id a spec's `quirks` names.
 pub type QuirkRegistry = phf::Map<&'static str, &'static dyn CompatQuirks>;
@@ -128,4 +137,82 @@ pub trait CompatQuirks: Send + Sync {
     fn resolve_url(&self, _cx: &QuirkCx<'_>, _endpoint: &Endpoint) -> Option<Url> {
         None
     }
+}
+
+/// The hooks of the built-in `compat_quirks` specs (§7.3.8 #8, #10–14).
+pub static BUILTIN_QUIRKS: QuirkRegistry = phf::phf_map! {
+    "mistral" => &mistral::MISTRAL,
+    "deepseek" => &deepseek::DEEPSEEK,
+    "xai" => &xai::XAI,
+    "groq" => &groq::GROQ,
+    "fireworks_ai" => &fireworks_ai::FIREWORKS_AI,
+    "together_ai" => &together_ai::TOGETHER_AI,
+};
+
+pub fn builtin_registry() -> &'static QuirkRegistry {
+    &BUILTIN_QUIRKS
+}
+
+fn chat_mut(req: &mut UpstreamRequest) -> Option<&mut chat::Request> {
+    match &mut req.body {
+        FrozenBody::Chat(body) => Some(body),
+        _ => None,
+    }
+}
+
+fn content_of(quirk: &'static str, m: &chat::Message) -> Result<Option<chat::Content>, QuirkError> {
+    m.parsed_content().map_err(|e| QuirkError {
+        quirk,
+        reason: format!("a {} message has unreadable content: {e}", m.role),
+    })
+}
+
+fn set_content(
+    quirk: &'static str,
+    m: &mut chat::Message,
+    content: &chat::Content,
+) -> Result<(), QuirkError> {
+    let raw = serde_json::value::to_raw_value(content).map_err(|e| QuirkError {
+        quirk,
+        reason: format!("cannot encode a {} message: {e}", m.role),
+    })?;
+    m.content = Nullable::Value(raw);
+    Ok(())
+}
+
+/// Absent, `null`, `""` or `[]`.
+fn is_falsy_content(m: &chat::Message) -> bool {
+    match &m.content {
+        Nullable::Absent | Nullable::Null => true,
+        Nullable::Value(raw) => matches!(raw.get().trim(), "\"\"" | "[]"),
+    }
+}
+
+/// The wire `type` of a content part.
+fn part_type(part: &chat::ContentPart) -> &str {
+    match part {
+        chat::ContentPart::Text { .. } => "text",
+        chat::ContentPart::ImageUrl { .. } => "image_url",
+        chat::ContentPart::VideoUrl { .. } => "video_url",
+        chat::ContentPart::InputAudio { .. } => "input_audio",
+        chat::ContentPart::File { .. } => "file",
+        chat::ContentPart::Document { .. } => "document",
+        chat::ContentPart::Refusal { .. } => "refusal",
+        chat::ContentPart::Other(value) => value
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown"),
+    }
+}
+
+/// Drops `strict` from every tool and its function; whether any was set.
+fn without_strict(tools: Option<&mut [chat::Tool]>) -> bool {
+    tools.into_iter().flatten().fold(false, |found, tool| {
+        let on_tool = tool.extra.remove("strict").is_some();
+        let on_function = tool
+            .function
+            .as_mut()
+            .is_some_and(|function| function.strict.take().is_some());
+        on_tool || on_function || found
+    })
 }

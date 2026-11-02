@@ -61,6 +61,15 @@ pub enum CatalogStoreError {
     Fenced(JobError),
 }
 
+/// A provider spec pinned with a price catalog version (D28): its id, the sha256 of its canonical
+/// TOML (`spec_hash`, §7.4.3) and the text it was loaded from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSpec {
+    pub spec_id: String,
+    pub spec_hash: [u8; 32],
+    pub content: String,
+}
+
 /// Stored catalog versions.
 pub trait CatalogStore: Send + Sync {
     /// Loads and verifies one stored catalog document.
@@ -70,13 +79,14 @@ pub trait CatalogStore: Send + Sync {
     ) -> impl Future<Output = Result<Arc<CatalogDocument>, CatalogStoreError>> + Send;
 
     /// Stores `raw` (already parsed into `doc`) as an embedded version, keyed by content digest,
-    /// and activates it when `kind` has no active version. An existing active version is never
-    /// replaced. `doc` must be the parse of `raw`.
+    /// and activates it when `kind` has no active version, pinning `specs` to it in the same
+    /// transaction. An existing active version is never replaced. `doc` must be the parse of `raw`.
     fn upsert_embedded(
         &self,
         kind: DocKind,
         raw: &[u8],
         doc: &CatalogDocument,
+        specs: &[StoredSpec],
     ) -> impl Future<Output = Result<UpsertOutcome, CatalogStoreError>> + Send;
 
     /// The active version of `kind`, if any.
@@ -88,7 +98,9 @@ pub trait CatalogStore: Send + Sync {
     /// Stores `raw` (the parse of which is `doc`) as a remote version fetched from `url` and
     /// makes it the active version of `kind`, in one transaction that starts with the lease's
     /// fence. A version with the same digest is reused; the previously active one is
-    /// deactivated and the global config revision is bumped. A stale lease writes nothing.
+    /// deactivated and the global config revision is bumped. `specs` are pinned to the version in
+    /// the same transaction; rows already pinned to it are kept (D28). A stale lease writes
+    /// nothing.
     fn insert_and_activate(
         &self,
         lease: &LeaderLease,
@@ -96,7 +108,14 @@ pub trait CatalogStore: Send + Sync {
         raw: &[u8],
         doc: &CatalogDocument,
         url: &str,
+        specs: &[StoredSpec],
     ) -> impl Future<Output = Result<CatalogVersionId, CatalogStoreError>> + Send;
+
+    /// The specs pinned to `version`, by `spec_id`.
+    fn specs_of(
+        &self,
+        version: CatalogVersionId,
+    ) -> impl Future<Output = Result<Vec<StoredSpec>, CatalogStoreError>> + Send;
 }
 
 /// A catalog document as fetched from a remote source.

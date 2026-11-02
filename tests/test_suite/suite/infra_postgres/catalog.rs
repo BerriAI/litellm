@@ -4,18 +4,25 @@ use std::time::Duration;
 use litellm_app::UlidGen;
 use litellm_domain::cost::catalog::parse_document;
 use litellm_domain::ids::CatalogVersionId;
+use litellm_domain::ids::InstanceId;
 use litellm_infra_catalog::embedded::{EMBEDDED_PRICE_CATALOG, document};
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::jobs::PgJobLock;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::revision::read_all;
+use litellm_infra_providers_compat::quirks::builtin_registry;
+use litellm_infra_providers_compat::spec::{KnownIds, ProviderSpec};
+use litellm_infra_providers_compat::validate::{SpecSet, validate};
 use litellm_ports::catalog::{
-    CatalogOrigin, CatalogStore, CatalogStoreError, DocKind, UpsertOutcome,
+    CatalogOrigin, CatalogStore, CatalogStoreError, DocKind, StoredSpec, UpsertOutcome,
 };
+use litellm_ports::jobs::{JobLock, JobName};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::compress::gzip;
 use litellm_util::secret::SecretValue;
 use sqlx::PgPool;
+use ulid::Ulid;
 
 use super::bounded;
 use crate::support::catalog_without;
@@ -61,6 +68,14 @@ impl Harness {
         upsert(&self.store, raw).await
     }
 
+    async fn upsert_pinned(&self, raw: &[u8], specs: &[StoredSpec]) -> UpsertOutcome {
+        let doc = parse_document(raw).unwrap();
+        self.store
+            .upsert_embedded(DocKind::PriceCatalog, raw, &doc, specs)
+            .await
+            .unwrap()
+    }
+
     async fn global_revision(&self) -> u64 {
         let mut conn = self.pool.acquire().await.unwrap();
         read_all(&mut conn).await.unwrap().global
@@ -84,7 +99,7 @@ impl Harness {
 async fn upsert(store: &PgCatalogStore, raw: &[u8]) -> UpsertOutcome {
     let doc = parse_document(raw).unwrap();
     store
-        .upsert_embedded(DocKind::PriceCatalog, raw, &doc)
+        .upsert_embedded(DocKind::PriceCatalog, raw, &doc, &[])
         .await
         .unwrap()
 }
@@ -290,12 +305,123 @@ async fn upsert_rejects_raw_bytes_that_do_not_match_the_document() {
         let raw_b = catalog_without("gpt-4o");
         let err = h
             .store
-            .upsert_embedded(DocKind::PriceCatalog, &raw_b, &doc_a)
+            .upsert_embedded(DocKind::PriceCatalog, &raw_b, &doc_a, &[])
             .await
             .unwrap_err();
         assert_eq!(err, CatalogStoreError::Mismatch);
         assert_eq!(h.rows().await, 0);
         assert_eq!(h.global_revision().await, 0);
+        h.close().await;
+    })
+    .await;
+}
+
+const SPEC_LEASE_JOB: JobName = JobName("catalog_refresh");
+
+/// `specs` with `id`'s text edited by `from -> to`, its hash recomputed by the validator.
+fn with_edited_spec(specs: &[StoredSpec], id: &str, from: &str, to: &str) -> Vec<StoredSpec> {
+    specs
+        .iter()
+        .map(|spec| {
+            if spec.spec_id != id {
+                return spec.clone();
+            }
+            assert!(spec.content.contains(from), "{id} lacks {from:?}");
+            let content = spec.content.replacen(from, to, 1);
+            let parsed = ProviderSpec::from_toml(&content).unwrap();
+            let valid = validate(parsed, &KnownIds::default(), &[], builtin_registry()).unwrap();
+            StoredSpec {
+                spec_id: spec.spec_id.clone(),
+                spec_hash: valid.hash(),
+                content,
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn catalog_activation_pins_specs() {
+    bounded(async {
+        let h = harness("catalog_pins_specs", 2).await;
+        let builtin = SpecSet::builtin(&[]).unwrap();
+        let specs = builtin.stored();
+        assert_eq!(specs.len(), 6);
+
+        let first = h.upsert_pinned(EMBEDDED_PRICE_CATALOG, &specs).await;
+        assert!(first.activated);
+        let pinned = h.store.specs_of(first.id).await.unwrap();
+        assert_eq!(pinned, specs);
+        for spec in &pinned {
+            let parsed = ProviderSpec::from_toml(&spec.content).unwrap();
+            let valid = validate(parsed, &KnownIds::default(), &[], builtin_registry()).unwrap();
+            assert_eq!(spec.spec_hash, valid.hash(), "{}", spec.spec_id);
+            assert_eq!(spec.spec_hash, builtin.get(&spec.spec_id).unwrap().hash());
+        }
+        let stored_hashes = sqlx::query_scalar!(
+            "SELECT spec_hash FROM catalog_provider_specs WHERE catalog_version_id = $1 ORDER BY spec_id",
+            to_uuid(first.id.ulid())
+        )
+        .fetch_all(&h.pool)
+        .await
+        .unwrap();
+        let expected: Vec<String> = specs.iter().map(|s| hex::encode(s.spec_hash)).collect();
+        assert_eq!(stored_hashes, expected, "hashes are stored as lowercase hex");
+
+        let other_raw = catalog_without("gpt-4o");
+        let other = h.upsert_pinned(&other_raw, &specs).await;
+        assert!(!other.activated);
+        assert!(
+            h.store.specs_of(other.id).await.unwrap().is_empty(),
+            "a version that is not activated pins nothing"
+        );
+
+        let changed = with_edited_spec(
+            &specs,
+            "deepseek",
+            "proven_zero = [400, 401, 402, 422, 429]",
+            "proven_zero = [400, 401, 402, 429]",
+        );
+        let lock = PgJobLock::connect(
+            &SecretValue::new(h._db.url()),
+            InstanceId::new(Ulid::new()),
+            &h.pools,
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap();
+        let lease = lock.try_acquire(SPEC_LEASE_JOB).await.unwrap().unwrap();
+        let doc = parse_document(&other_raw).unwrap();
+        let url = "http://127.0.0.1/catalog.json";
+        let activated = h
+            .store
+            .insert_and_activate(&lease, DocKind::PriceCatalog, &other_raw, &doc, url, &changed)
+            .await
+            .unwrap();
+        assert_eq!(activated, other.id, "the stored version is reused");
+        let repinned = h.store.specs_of(activated).await.unwrap();
+        assert_eq!(repinned, changed);
+        let hash_of = |rows: &[StoredSpec], id: &str| {
+            rows.iter().find(|s| s.spec_id == id).unwrap().spec_hash
+        };
+        assert_ne!(hash_of(&repinned, "deepseek"), hash_of(&pinned, "deepseek"));
+        assert_eq!(hash_of(&repinned, "groq"), hash_of(&pinned, "groq"));
+        assert_eq!(
+            h.store.specs_of(first.id).await.unwrap(),
+            pinned,
+            "the earlier version keeps its specs"
+        );
+
+        h.store
+            .insert_and_activate(&lease, DocKind::PriceCatalog, &other_raw, &doc, url, &specs)
+            .await
+            .unwrap();
+        assert_eq!(
+            h.store.specs_of(activated).await.unwrap(),
+            changed,
+            "a version's pinned specs never change"
+        );
+        lock.close().await;
         h.close().await;
     })
     .await;

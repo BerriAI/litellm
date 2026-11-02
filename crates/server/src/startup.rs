@@ -57,10 +57,11 @@ use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
 use litellm_infra_postgres::seed::PgSeedRepo;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
+use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_redis::{KeySpace, RedisClient, RedisLimiter, RedisMode, RedisStatus};
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
-use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind};
+use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind, StoredSpec};
 use litellm_ports::clock::Clock;
 use litellm_ports::config::{SeedRepoError, SnapshotError};
 use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Role};
@@ -291,6 +292,8 @@ struct Bootstrap {
     seed: Option<String>,
     http: HttpClients,
     catalog_source: Option<RemoteCatalogSource>,
+    /// The built-in provider specs pinned with each activated price catalog version (D28).
+    specs: Arc<[StoredSpec]>,
 }
 
 async fn start(
@@ -325,7 +328,7 @@ async fn start(
         started_at: SystemClock.now(),
         last_seen_at: SystemClock.now(),
     };
-    let pools = postgres(cfg, &secrets, &heartbeat, boot.seed.as_deref()).await?;
+    let pools = postgres(cfg, &secrets, &heartbeat, boot.seed.as_deref(), &boot.specs).await?;
     life.pools = Some(pools.clone());
     life.completed(POSTGRES);
     let redis_config = cfg.redis.redis_config(secrets.redis.clone());
@@ -416,11 +419,16 @@ fn bootstrap(path: &Path, log: &LogHandle) -> Result<Bootstrap, StartupError> {
         .map(config::load_seed)
         .transpose()
         .map_err(fail(BOOTSTRAP_CONFIG, Exit::Config, "config_invalid"))?;
+    let specs = SpecSet::builtin(&[])
+        .map_err(fail(BOOTSTRAP_CONFIG, Exit::Other, "builtin_specs_invalid"))?
+        .stored()
+        .into();
     Ok(Bootstrap {
         loaded,
         seed,
         http,
         catalog_source,
+        specs,
     })
 }
 
@@ -520,6 +528,7 @@ async fn postgres(
     secrets: &Secrets,
     heartbeat: &InstanceHeartbeat,
     seed: Option<&str>,
+    specs: &[StoredSpec],
 ) -> Result<PgPools, StartupError> {
     let pools = PgPools::connect(&cfg.postgres.pools_config(
         secrets.pg_url.clone(),
@@ -540,7 +549,12 @@ async fn postgres(
     ensure_partitions(&pools, cfg.billing.partition_lock_timeout).await?;
     let document = embedded::document().map_err(fail(POSTGRES, Exit::Other, "catalog_invalid"))?;
     let catalog = PgCatalogStore::new(&pools, Arc::new(UlidGen))
-        .upsert_embedded(DocKind::PriceCatalog, EMBEDDED_PRICE_CATALOG, &document)
+        .upsert_embedded(
+            DocKind::PriceCatalog,
+            EMBEDDED_PRICE_CATALOG,
+            &document,
+            specs,
+        )
         .await
         .map_err(|error| catalog_failure(POSTGRES, error))?;
     tracing::info!(version = %catalog.id, activated = catalog.activated, "embedded_catalog_stored");
@@ -767,6 +781,7 @@ fn scheduler(
             store: PgCatalogStore::new(pools, Arc::new(UlidGen)),
             limits: IntegrityLimits::default(),
             interval: refresh.interval,
+            specs: Arc::clone(&boot.specs),
         }));
     }
     let retention = &cfg.billing.retention;
