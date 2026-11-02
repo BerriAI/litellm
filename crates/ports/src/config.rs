@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
 use litellm_domain::admission::end_user::EndUserSource;
-use litellm_domain::admission::priority::GroupAdmission;
+use litellm_domain::admission::priority::{DeploymentCapacity, GroupAdmission};
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{
     CredentialId, DeploymentId, GrantId, InstanceId, ModelGroupId, OrgId, ProjectId, TagId, TeamId,
@@ -185,6 +185,18 @@ pub struct DeploymentRow {
     /// Provisioned throughput units of a fixed-cost deployment (D30).
     pub ptu_count: Option<u32>,
     pub cost_per_ptu_per_hour: Option<Decimal>,
+}
+
+impl DeploymentRow {
+    /// The capacity facts the admission rules read (D14).
+    pub fn capacity(&self) -> DeploymentCapacity {
+        DeploymentCapacity {
+            enabled: self.enabled,
+            rpm: self.rpm,
+            tpm: self.tpm,
+            ptu_count: self.ptu_count,
+        }
+    }
 }
 
 /// A stored credential with its sealed payload.

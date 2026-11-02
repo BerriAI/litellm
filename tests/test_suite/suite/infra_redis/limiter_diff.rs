@@ -12,13 +12,16 @@ use litellm_app::admission::degrade::LocalLimiter;
 use litellm_app::billing::{Billing, Pricing};
 use litellm_domain::admission::headers::{RateLimitHeaders, render};
 use litellm_domain::admission::priority::{
-    DEFAULT_CLASS, GroupAdmission, class_limit, effective_class, normalize_shares, ptu_share_check,
+    CapacityDim, DEFAULT_CLASS, DeploymentCapacity, GroupAdmission, class_limit, effective_class,
+    group_capacity, normalize_shares, ptu_capacity, ptu_share_check,
 };
 use litellm_domain::billing::{
     BillingOpState, PartialEvidence, PartialReason, SafetyFactor, partial_usage,
 };
 use litellm_domain::cost::apply::PricingContext;
-use litellm_domain::cost::bound::{BoundInputs, BoundUnit, Unboundable, unit_upper_bound};
+use litellm_domain::cost::bound::{
+    BoundInputs, BoundUnit, Unboundable, output_cap, unit_upper_bound,
+};
 use litellm_domain::ids::{InstanceId, ModelGroupId, OrgId, TeamId};
 use litellm_domain::limits::{
     Budget, BudgetPeriod, LimitScope, RateLimits, ScopeKind, TpmBasis, period_start,
@@ -33,7 +36,7 @@ use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_redis::limiter::keys::{ScopeKeys, iterations_key};
 use litellm_infra_redis::{KeySpace, RedisLimiter};
 use litellm_ports::billing::{AdmitError, BillingRepo, BudgetScope, SettleOutcome};
-use litellm_ports::config::{ConfigSnapshotData, SnapshotSource};
+use litellm_ports::config::{ConfigSnapshotData, DeploymentRow, SnapshotSource, TeamRow};
 use litellm_ports::limits::{
     AdmitOutcome, AdmitRequest, ConcurrencyLimiter, LimitKind, LimiterError, PriorityCheck,
     RateLimiter, ScopeRequest,
@@ -70,58 +73,65 @@ fn group_scope(group: ModelGroupId) -> LimitScope {
 /// D-W1: rpm 10, ten requests at second 59 of window 0, ten more at second 1 of window 1.
 /// v1 resets at the minute boundary and admits all of them; the sliding estimate still holds
 /// about `10 x (1 - 1/60)`, so the first of the second batch is already rejected.
+///
+/// Bounded like the PG cases, but by 90 s rather than `bounded`'s 45 s: reaching second 59 of
+/// a real Redis window can itself take up to a minute.
 #[tokio::test]
 async fn d_w1() {
-    let t = TestRedis::new("diff_d_w1").unwrap();
-    let limiter = limiter(&t, PERMIT_TTL).await;
-    let mut raw = t.connection().await.unwrap();
-    let keys = ScopeKeys::new(&KeySpace::new(t.prefix()), &key_scope("k1"));
-    let one = || {
-        request(vec![scope_req(
-            key_scope("k1"),
-            rates(Some(10), None, None, None),
-            0,
-            false,
-        )])
-    };
-
-    wait_until_elapsed(&mut raw, 59_000, 59_400).await;
-    let first = redis_now_ms(&mut raw).await / WINDOW_MS;
-    for _ in 0..10 {
-        granted(limiter.admit(&one()).await.unwrap());
-    }
-    wait_until_elapsed(&mut raw, 1_000, 1_400).await;
-    let mut second = Vec::new();
-    for _ in 0..10 {
-        second.push(limiter.admit(&one()).await.unwrap());
-    }
-    let after = redis_now_ms(&mut raw).await;
-    assert_eq!(
-        after / WINDOW_MS,
-        first + 1,
-        "the second batch left window 1"
-    );
-    assert!(
-        after % WINDOW_MS < 2_000,
-        "the second batch outlived second 2"
-    );
-
-    for outcome in second {
-        // previous 10 at second 1..2: admissible from second 6, so the integer wait is 5 s.
-        let AdmitOutcome::Rejected {
-            kind: LimitKind::Requests,
-            retry_after: Some(retry),
-            limit_is_zero: false,
-            compensated: true,
-            ..
-        } = outcome
-        else {
-            panic!("D-W1 admitted or rejected otherwise: {outcome:?}");
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let t = TestRedis::new("diff_d_w1").unwrap();
+        let limiter = limiter(&t, PERMIT_TTL).await;
+        let mut raw = t.connection().await.unwrap();
+        let keys = ScopeKeys::new(&KeySpace::new(t.prefix()), &key_scope("k1"));
+        let one = || {
+            request(vec![scope_req(
+                key_scope("k1"),
+                rates(Some(10), None, None, None),
+                0,
+                false,
+            )])
         };
-        assert_eq!(retry.secs, 5);
-    }
-    // The rejected batch counts nowhere: the stored window is still the first one.
-    assert_eq!(window(&mut raw, &keys.rpm).await, (Some(first), 10, 0));
+
+        wait_until_elapsed(&mut raw, 59_000, 59_400).await;
+        let first = redis_now_ms(&mut raw).await / WINDOW_MS;
+        for _ in 0..10 {
+            granted(limiter.admit(&one()).await.unwrap());
+        }
+        wait_until_elapsed(&mut raw, 1_000, 1_400).await;
+        let mut second = Vec::new();
+        for _ in 0..10 {
+            second.push(limiter.admit(&one()).await.unwrap());
+        }
+        let after = redis_now_ms(&mut raw).await;
+        assert_eq!(
+            after / WINDOW_MS,
+            first + 1,
+            "the second batch left window 1"
+        );
+        assert!(
+            after % WINDOW_MS < 2_000,
+            "the second batch outlived second 2"
+        );
+
+        for outcome in second {
+            // previous 10 at second 1..2: admissible from second 6, so the integer wait is 5 s.
+            let AdmitOutcome::Rejected {
+                kind: LimitKind::Requests,
+                retry_after: Some(retry),
+                limit_is_zero: false,
+                compensated: true,
+                ..
+            } = outcome
+            else {
+                panic!("D-W1 admitted or rejected otherwise: {outcome:?}");
+            };
+            assert_eq!(retry.secs, 5);
+        }
+        // The rejected batch counts nowhere: the stored window is still the first one.
+        assert_eq!(window(&mut raw, &keys.rpm).await, (Some(first), 10, 0));
+    })
+    .await
+    .expect("D-W1 exceeded 90 s");
 }
 
 /// D-W2: window indices and key names come from Redis `TIME` alone (`RedisLimiter::new` takes
@@ -413,19 +423,18 @@ fn admission_of(snapshot: &ConfigSnapshotData, group: ModelGroupId) -> GroupAdmi
         .unwrap()
 }
 
-/// The group's tpm capacity: the sum over its enabled deployments, unknown when any is unknown
-/// (D14).
-fn capacity_tpm(snapshot: &ConfigSnapshotData, group: ModelGroupId) -> Option<u64> {
+/// The capacity facts of `group`'s deployments, as admission reads them from the snapshot.
+fn capacities(snapshot: &ConfigSnapshotData, group: ModelGroupId) -> Vec<DeploymentCapacity> {
     snapshot
         .global
         .deployments
         .iter()
-        .filter(|d| d.model_group_id == group && d.enabled)
-        .map(|d| d.tpm)
-        .sum()
+        .filter(|d| d.model_group_id == group)
+        .map(DeploymentRow::capacity)
+        .collect()
 }
 
-fn team_row(snapshot: &ConfigSnapshotData, tenant: FixtureIds) -> &litellm_ports::config::TeamRow {
+fn team_row(snapshot: &ConfigSnapshotData, tenant: FixtureIds) -> &TeamRow {
     snapshot.orgs[&OrgId::new(tenant.org)]
         .teams
         .iter()
@@ -437,7 +446,7 @@ fn team_row(snapshot: &ConfigSnapshotData, tenant: FixtureIds) -> &litellm_ports
 /// request; the output reserved is the group's configured `default_max_output_tokens` (300).
 /// Without it, the bound is the model's context capacity (the catalog's `max_output_tokens`);
 /// without that either, the output is unboundable and a hard-budget scope rejects (Task 4).
-/// Composing the chain into `CallPlan.max_output` is Task 21 / the P3 adapters.
+/// The chain is domain `output_cap`; Task 21 puts its result into `CallPlan.max_output`.
 #[tokio::test]
 async fn d_t3() {
     bounded(async {
@@ -452,22 +461,22 @@ async fn d_t3() {
             uncached: 1_000,
             cache_read: 0,
         };
-        let requested_max_tokens: Option<u64> = None;
+        let context = gpt4o().capabilities.max_output_tokens;
+        let context_capacity = context.unwrap();
         away_from_window_end(&mut raw).await;
 
-        let default = admission_of(&snapshot, configured).default_max_output_tokens;
-        assert_eq!(default, Some(300));
-        let max_output = requested_max_tokens.or(default).unwrap();
+        let group_default = |group| admission_of(&snapshot, group).default_max_output_tokens;
+        let max_output = output_cap(None, group_default(configured), context).unwrap();
+        assert_eq!(max_output, 300);
         let limits = rates(None, Some(100_000), None, None);
-        let reserve = |max_output: u64| {
-            ratelimit::reserved_tokens(limits.tpm_basis, false, input, max_output, 1).unwrap()
-        };
+        let reserved =
+            ratelimit::reserved_tokens(limits.tpm_basis, false, input, max_output, 1).unwrap();
         let grants = granted(
             limiter
                 .admit(&request(vec![scope_req(
                     group_scope(configured),
                     limits,
-                    reserve(max_output),
+                    reserved,
                     false,
                 )]))
                 .await
@@ -476,34 +485,28 @@ async fn d_t3() {
         assert_eq!(grants[0].reserved_tokens, 1_000 + 300);
         let keys = ScopeKeys::new(&KeySpace::new(t.prefix()), &group_scope(configured));
         assert_eq!(window(&mut raw, &keys.tpm).await.1, 1_300);
-        let bound = |output_cap: Option<u64>| {
+        let bound = |output_cap: u64| {
             unit_upper_bound(
                 BoundUnit::OutputText,
                 &BoundInputs {
                     input_tokens: Some(1_000),
-                    output_cap,
+                    output_cap: Some(output_cap),
                     n: 1,
                     ..BoundInputs::default()
                 },
             )
         };
-        assert_eq!(bound(Some(max_output)), Ok(Quantity::from_u64(300)));
+        assert_eq!(bound(max_output), Ok(Quantity::from_u64(300)));
 
         // Unset: the context capacity of the served model bounds the output.
-        assert_eq!(
-            admission_of(&snapshot, unset).default_max_output_tokens,
-            None
-        );
-        let capacity = gpt4o().capabilities.max_output_tokens;
-        assert!(capacity.is_some(), "gpt-4o declares no output capacity");
-        let fallback = requested_max_tokens
-            .or(admission_of(&snapshot, unset).default_max_output_tokens)
-            .or(capacity);
-        assert_eq!(fallback, capacity);
-        assert_eq!(bound(fallback), Ok(Quantity::from_u64(capacity.unwrap())));
+        assert_eq!(group_default(unset), None);
+        let unset_cap = output_cap(None, group_default(unset), context).unwrap();
+        assert_eq!(unset_cap, context_capacity);
+        assert_ne!(unset_cap, 300);
+        assert_eq!(bound(unset_cap), Ok(Quantity::from_u64(context_capacity)));
         // No capacity either: unboundable, so a hard-budget scope cannot admit the call.
         assert_eq!(
-            bound(None),
+            output_cap(None, group_default(unset), None),
             Err(Unboundable {
                 unit: "output_text",
                 reason: "missing_input",
@@ -771,7 +774,7 @@ async fn d_c3() {
         "the permit vanished before its TTL"
     );
 
-    tokio::time::sleep(ttl + Duration::from_millis(300) - taken.elapsed()).await;
+    tokio::time::sleep((ttl + Duration::from_millis(300)).saturating_sub(taken.elapsed())).await;
     assert!(
         !exists(&mut raw, &keys.conc).await,
         "the abandoned permit outlived its TTL"
@@ -1060,7 +1063,7 @@ async fn d_p1() {
         }
         let snapshot = s.snapshot().await;
         let admission = admission_of(&snapshot, group);
-        let capacity = capacity_tpm(&snapshot, group).unwrap();
+        let capacity = group_capacity(&capacities(&snapshot, group), CapacityDim::Tpm).unwrap();
         assert_eq!(capacity, 1_000);
         let shares = normalize_shares(&admission.priority_reservation, admission.default_priority);
         let class = effective_class(None, None, None, &BTreeSet::new(), &shares)
@@ -1113,7 +1116,7 @@ async fn d_p2() {
         s.deployment(group, Some(1_000), None).await;
         let snapshot = s.snapshot().await;
         let admission = admission_of(&snapshot, group);
-        let capacity = capacity_tpm(&snapshot, group).unwrap();
+        let capacity = group_capacity(&capacities(&snapshot, group), CapacityDim::Tpm).unwrap();
         let shares = normalize_shares(&admission.priority_reservation, admission.default_priority);
         let rounded: BTreeMap<&str, Decimal> = shares
             .iter()
@@ -1188,7 +1191,7 @@ async fn d_p3() {
         s.team(Some("high"), None).await;
         let snapshot = s.snapshot().await;
         let admission = admission_of(&snapshot, group);
-        let capacity = capacity_tpm(&snapshot, group).unwrap();
+        let capacity = group_capacity(&capacities(&snapshot, group), CapacityDim::Tpm).unwrap();
         let shares = normalize_shares(&admission.priority_reservation, admission.default_priority);
         let team = team_row(&snapshot, s.tenant).priority_class.clone();
         assert_eq!(team.as_deref(), Some("high"));
@@ -1404,22 +1407,16 @@ async fn d_ptu1() {
         s.team(None, Some(Decimal::new(25, 2))).await;
         let snapshot = s.snapshot().await;
         let share = team_row(&snapshot, s.tenant).ptu_share.unwrap();
-        let ptu_capacity: u64 = snapshot
-            .global
-            .deployments
-            .iter()
-            .filter(|d| d.model_group_id == group && d.enabled && d.ptu_count.is_some())
-            .map(|d| d.tpm.unwrap())
-            .sum();
-        assert_eq!(ptu_capacity, 1_000);
+        let capacity = ptu_capacity(&capacities(&snapshot, group)).unwrap();
+        assert_eq!(capacity, 1_000);
 
-        let refused = ptu_share_check(300, ptu_capacity, share).unwrap_err();
+        let refused = ptu_share_check(300, capacity, share).unwrap_err();
         assert_eq!((refused.estimate, refused.allowed), (300, 250));
         assert!(
             refused.to_string().starts_with("request_exceeds_ptu_share"),
             "{refused}"
         );
-        assert_eq!(ptu_share_check(250, ptu_capacity, share), Ok(()));
+        assert_eq!(ptu_share_check(250, capacity, share), Ok(()));
         s.close().await;
     })
     .await;

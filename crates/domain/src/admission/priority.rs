@@ -183,3 +183,57 @@ pub fn ptu_share_check(
     }
     Ok(())
 }
+
+/// The capacity one deployment declares (D14): `rpm`/`tpm` `None` = not declared; `ptu_count`
+/// set = a provisioned-throughput (fixed-cost) deployment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeploymentCapacity {
+    pub enabled: bool,
+    pub rpm: Option<u64>,
+    pub tpm: Option<u64>,
+    pub ptu_count: Option<u32>,
+}
+
+/// One dimension of a group's capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapacityDim {
+    Rpm,
+    Tpm,
+}
+
+impl DeploymentCapacity {
+    fn of(&self, dim: CapacityDim) -> Option<u64> {
+        match dim {
+            CapacityDim::Rpm => self.rpm,
+            CapacityDim::Tpm => self.tpm,
+        }
+    }
+}
+
+/// The sum of `values`; `None` when there is none, any is unknown or the sum overflows.
+fn known_sum(values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
+    let mut total: Option<u64> = None;
+    for value in values {
+        total = Some(total.unwrap_or(0).checked_add(value?)?);
+    }
+    total
+}
+
+/// A model group's capacity in `dim` (D14): the sum over its enabled deployments. Unknown
+/// (`None`, the priority share is then not enforced in that dimension) when any enabled
+/// deployment does not declare it, when no deployment is enabled, or on overflow.
+pub fn group_capacity(deployments: &[DeploymentCapacity], dim: CapacityDim) -> Option<u64> {
+    known_sum(deployments.iter().filter(|d| d.enabled).map(|d| d.of(dim)))
+}
+
+/// A model group's PTU capacity (appendix A.3.3.1 PTU row): the tpm of its enabled PTU
+/// deployments (`ptu_count` set). Unknown (`None`, no PTU share applies) when the group has no
+/// enabled PTU deployment, when one of them declares no tpm, or on overflow.
+pub fn ptu_capacity(deployments: &[DeploymentCapacity]) -> Option<u64> {
+    known_sum(
+        deployments
+            .iter()
+            .filter(|d| d.enabled && d.ptu_count.is_some())
+            .map(|d| d.tpm),
+    )
+}
