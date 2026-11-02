@@ -1,0 +1,111 @@
+//! Client IP allowlist layers and route ACLs (§8.21.9, §8.17.4 `key_route_acl`).
+
+use std::net::IpAddr;
+
+use ipnet::IpNet;
+
+/// The allowlist of each layer; `None` is an unconfigured layer, `Some(vec![])` denies everything.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CidrLayers {
+    pub platform: Option<Vec<IpNet>>,
+    pub org: Option<Vec<IpNet>>,
+    pub key: Option<Vec<IpNet>>,
+    pub scim_token: Option<Vec<IpNet>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum DeniedLayer {
+    #[error("client ip is outside the platform allowlist")]
+    Platform,
+    #[error("client ip is outside the organization allowlist")]
+    Org,
+    #[error("client ip is outside the key allowlist")]
+    Key,
+    #[error("client ip is outside the scim token allowlist")]
+    ScimToken,
+}
+
+/// Every configured layer must contain `ip` (the layers intersect); the first failing layer in
+/// platform, org, key, SCIM token order is reported. An IPv4-mapped IPv6 address is judged as its
+/// IPv4 address, the form `net::client_ip` resolves to.
+pub fn allowed(ip: IpAddr, layers: &CidrLayers) -> Result<(), DeniedLayer> {
+    let ip = ip.to_canonical();
+    [
+        (&layers.platform, DeniedLayer::Platform),
+        (&layers.org, DeniedLayer::Org),
+        (&layers.key, DeniedLayer::Key),
+        (&layers.scim_token, DeniedLayer::ScimToken),
+    ]
+    .into_iter()
+    .try_for_each(|(nets, layer)| match nets {
+        Some(nets) if !nets.iter().any(|net| net.contains(&ip)) => Err(layer),
+        _ => Ok(()),
+    })
+}
+
+/// No ACL allows every route. Otherwise a canonical `route` must equal an entry or fall under an
+/// entry `P/*` (`P` itself or anything below `P/`); an empty ACL allows nothing.
+pub fn route_allowed(route: &str, acl: Option<&[String]>) -> bool {
+    acl.is_none_or(|acl| canonical(route) && acl.iter().any(|pattern| matches(route, pattern)))
+}
+
+/// Whether the caller may use `route`: a route listed in `admin_only_routes` needs a key with an
+/// `admin:*` scope. While the list is non-empty a non-canonical route counts as listed.
+pub fn admin_route_permitted(
+    route: &str,
+    admin_only_routes: &[String],
+    key_has_admin_scope: bool,
+) -> bool {
+    key_has_admin_scope
+        || admin_only_routes.is_empty()
+        || (canonical(route)
+            && !admin_only_routes
+                .iter()
+                .any(|pattern| matches(route, pattern)))
+}
+
+/// Write-time check for every allowlist entry: a network inside the IPv4-mapped block
+/// `::ffff:0:0/96` could never match, because client addresses are judged in their IPv4 form.
+pub fn allowlist_entry_valid(net: &IpNet) -> bool {
+    match net {
+        IpNet::V4(_) => true,
+        IpNet::V6(v6) => v6.prefix_len() < 96 || v6.network().to_ipv4_mapped().is_none(),
+    }
+}
+
+/// Write-time check for route ACL and admin-only entries: a canonical path, optionally followed by
+/// `/*`, or just `/*`. Anything else (`/v1/chat*`, `/a/../b`, a trailing slash) matches no route.
+pub fn route_pattern_valid(pattern: &str) -> bool {
+    match pattern.strip_suffix("/*") {
+        Some(prefix) => prefix.is_empty() || (prefix != "/" && canonical(prefix)),
+        None => canonical(pattern),
+    }
+}
+
+fn matches(route: &str, pattern: &str) -> bool {
+    match pattern.strip_suffix("/*") {
+        Some(prefix) => {
+            route == prefix
+                || route
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }
+        None => route == pattern,
+    }
+}
+
+/// A request path that names exactly one route: `/` or `/`-separated non-empty segments that are
+/// not `.`/`..` and carry no percent escape, backslash, query, fragment, wildcard or non-graphic
+/// byte, so no decoding or normalization downstream can make it name another route.
+fn canonical(route: &str) -> bool {
+    route
+        .strip_prefix('/')
+        .is_some_and(|rest| rest.is_empty() || rest.split('/').all(plain_segment))
+}
+
+fn plain_segment(segment: &str) -> bool {
+    !matches!(segment, "" | "." | "..")
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'%' | b'\\' | b'?' | b'#' | b'*'))
+}

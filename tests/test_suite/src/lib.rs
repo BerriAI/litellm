@@ -7,6 +7,7 @@ pub mod catalog_fixture;
 pub mod env;
 pub mod faults;
 pub mod http_fixture;
+pub mod license_keys;
 pub mod live;
 pub mod outbox_injector;
 pub mod pg;
