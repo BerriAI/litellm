@@ -15,6 +15,8 @@ use litellm_domain::ids::{
     ApiKeyId, EventId, InstanceId, MembershipId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
 };
 use litellm_domain::keys::{RotationPolicy, parse_key};
+use litellm_domain::limits::{Budget, BudgetPeriod, LimitPolicy};
+use litellm_domain::money::Money;
 use litellm_domain::state::api_key::ApiKeyEvent;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::ids::to_uuid;
@@ -26,11 +28,12 @@ use litellm_ports::clock::Clock;
 use litellm_ports::jobs::{JobError, JobLock, JobName, LeaderLease};
 use litellm_ports::keys::{Issued, KeyError, KeyRepo};
 use litellm_ports::tenancy::{
-    Actor, CascadeMode, NewMembership, NewProject, NewServiceAccount, TenancyError,
+    Actor, CascadeMode, LimitTarget, NewMembership, NewProject, NewServiceAccount, TenancyError,
 };
 use litellm_test_suite::pg::test_pool_sizes;
 use litellm_test_suite::tenant::{fixture_key_hash, fixture_key_prefix};
 use litellm_util::secret::SecretValue;
+use rust_decimal::Decimal;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -1623,6 +1626,104 @@ async fn membership_coverage_sql_agrees_with_the_domain_rule() {
                 }
             }
         }
+    })
+    .await;
+}
+
+/// A monthly hard budget of `hard`.
+fn key_budget(hard: &str) -> LimitPolicy {
+    LimitPolicy {
+        budget: Some(Budget {
+            hard_limit: Some(Money::new(Decimal::from_str_exact(hard).unwrap())),
+            soft_limit: None,
+            period: BudgetPeriod::Month,
+        }),
+        ..LimitPolicy::default()
+    }
+}
+
+/// E-FR-2: limit writes through two keys of one lineage both land on the root row, serialized
+/// by its lock: they get different `limit_version`s and the account copy is the later commit's.
+#[tokio::test]
+async fn lineage_limit_writes_serialize_on_the_root() {
+    bounded(async {
+        let fx = fixture("keys_lineage_limit_race").await;
+        let k0 = fx.issue("l0").await.key;
+        let k1 = fx
+            .keys
+            .rotate(&fx.member, k0, "l1", &json!({}))
+            .await
+            .unwrap()
+            .key;
+        // The lineage's current-period key account, as an earlier admission left it.
+        sqlx::query!(
+            "INSERT INTO budget_accounts (id, scope_kind, scope_id, period_type, period_start,
+                                          hard_limit, policy_version)
+             VALUES ($1, 'key', $2, 'month',
+                     date_trunc('month', transaction_timestamp() AT TIME ZONE 'UTC')::date,
+                     1.00, 1)",
+            to_uuid(Ulid::new()),
+            k0.to_string()
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+
+        let mut holder = fx.h.pool.begin().await.unwrap();
+        sqlx::query!(
+            "SELECT id FROM api_keys WHERE id = $1 FOR UPDATE",
+            to_uuid(k0.ulid())
+        )
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+        let pools = own_pools(&fx, 2, false).await;
+        let tenancy = Tenancy::new(PgTenancyRepo::new(&pools), UlidGen);
+        let root = &fx.h.root;
+        let first =
+            tenancy.set_limit_policy(root, LimitTarget::Key(k0), Some(key_budget("0.50")), 1);
+        let second = async {
+            wait_for_lock_waiters(&fx.h.pool, 1).await;
+            tenancy
+                .set_limit_policy(root, LimitTarget::Key(k1), Some(key_budget("0.40")), 2)
+                .await
+        };
+        let release = async {
+            wait_for_lock_waiters(&fx.h.pool, 2).await;
+            holder.commit().await.unwrap();
+        };
+        let (first, second, ()) = tokio::join!(first, second, release);
+        pools.close().await.unwrap();
+        assert_eq!((first, second), (Ok(2), Ok(3)));
+        let root_row = sqlx::query!(
+            "SELECT limit_policy, limit_version FROM api_keys WHERE id = $1",
+            to_uuid(k0.ulid())
+        )
+        .fetch_one(&fx.h.pool)
+        .await
+        .unwrap();
+        let stored: LimitPolicy = serde_json::from_value(root_row.limit_policy.unwrap()).unwrap();
+        assert_eq!((stored, root_row.limit_version), (key_budget("0.40"), 3));
+        let successor_policy = sqlx::query_scalar!(
+            "SELECT limit_policy FROM api_keys WHERE id = $1",
+            to_uuid(k1.ulid())
+        )
+        .fetch_one(&fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(successor_policy, None);
+        let copy = sqlx::query!(
+            "SELECT hard_limit, policy_version FROM budget_accounts
+              WHERE scope_kind = 'key' AND scope_id = $1",
+            k0.to_string()
+        )
+        .fetch_one(&fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (copy.hard_limit, copy.policy_version),
+            (Some(Decimal::new(40, 2)), 3)
+        );
     })
     .await;
 }
