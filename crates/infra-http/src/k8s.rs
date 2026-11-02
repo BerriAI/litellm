@@ -4,51 +4,79 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use blake2::digest::consts::U8;
 use blake2::{Blake2b, Digest};
 use hickory_resolver::TokioResolver;
+use hickory_resolver::config::LookupIpStrategy;
+use hickory_resolver::name_server::TokioConnectionProvider;
+use hickory_resolver::system_conf::parse_resolv_conf;
 use litellm_domain::ids::DeploymentId;
+use litellm_domain::net::is_never_reachable;
 use litellm_domain::router::policy::K8sEndpoint;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use tokio::sync::OnceCell;
 
 use crate::error::{HttpError, PolicyViolation};
 use crate::resolver::{Lookup, NameResolver};
 
-/// Cloud metadata endpoints outside link-local (link-local is refused whole): AWS IMDS over
-/// IPv6 and Alibaba Cloud.
-const METADATA: [IpAddr; 2] = [
-    IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
-    IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
-];
+const SYSTEM_RESOLV_CONF: &str = "/etc/resolv.conf";
 
 /// The DNS resolver of K8s discovery. NXDOMAIN and NODATA answer `Ok` with no addresses: an
-/// authoritative "no pods", unlike a failure.
+/// authoritative "no pods", unlike a failure. Built from `resolv.conf` on the first lookup, so
+/// an unusable configuration only fails K8s lookups (each retries the build), never startup.
+/// Both address families are asked for and nothing is cached: `refresh_secs`, not the DNS TTL,
+/// decides freshness.
 #[derive(Clone)]
 pub struct HickoryResolver {
-    inner: TokioResolver,
+    conf: Arc<PathBuf>,
+    inner: Arc<OnceCell<TokioResolver>>,
 }
 
 impl HickoryResolver {
-    /// Reads the system resolver configuration (`/etc/resolv.conf`).
-    pub fn from_system_conf() -> Result<Self, HttpError> {
-        let builder = TokioResolver::builder_tokio()
-            .map_err(|e| HttpError::Build(format!("k8s dns resolver: {e}")))?;
-        Ok(Self {
-            inner: builder.build(),
-        })
+    /// Reads the system configuration, `/etc/resolv.conf`.
+    pub fn system() -> Self {
+        Self::from_resolv_conf(SYSTEM_RESOLV_CONF)
     }
+
+    /// Reads the `resolv.conf`-format file at `path`.
+    pub fn from_resolv_conf(path: impl Into<PathBuf>) -> Self {
+        Self {
+            conf: Arc::new(path.into()),
+            inner: Arc::new(OnceCell::new()),
+        }
+    }
+
+    async fn resolver(&self) -> io::Result<&TokioResolver> {
+        self.inner
+            .get_or_try_init(|| build_resolver(&self.conf))
+            .await
+            .inspect_err(|err| tracing::error!(conf = %self.conf.display(), "k8s dns resolver unavailable: {err}"))
+    }
+}
+
+async fn build_resolver(conf: &Path) -> io::Result<TokioResolver> {
+    let data = tokio::fs::read(conf).await?;
+    let (config, mut opts) = parse_resolv_conf(data).map_err(io::Error::other)?;
+    opts.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
+    opts.cache_size = 0;
+    Ok(
+        TokioResolver::builder_with_config(config, TokioConnectionProvider::default())
+            .with_options(opts)
+            .build(),
+    )
 }
 
 impl NameResolver for HickoryResolver {
     fn lookup(&self, host: &str) -> Lookup {
-        let inner = self.inner.clone();
+        let this = self.clone();
         let host = host.to_owned();
         Box::pin(async move {
-            match inner.lookup_ip(host.as_str()).await {
+            match this.resolver().await?.lookup_ip(host.as_str()).await {
                 Ok(found) => Ok(found.iter().collect()),
                 Err(e) if e.is_nx_domain() || e.is_no_records_found() => Ok(Vec::new()),
                 Err(e) => Err(io::Error::other(e.to_string())),
@@ -272,20 +300,16 @@ pub fn rendezvous_rank(session: &str, ips: &[IpAddr]) -> Vec<IpAddr> {
     scored.into_iter().map(|(_, ip)| ip).collect()
 }
 
-/// The K8s exception to `UrlPolicy`: a pod address is reachable only when it is none of
-/// loopback, unspecified, link-local or a cloud metadata address, lies in the endpoint's
-/// `allowed_cidrs`, and is in the set DNS returned for the Service.
+/// The K8s exception to `UrlPolicy`: a pod address is reachable only when it is above the
+/// `litellm_domain::net::is_never_reachable` floor, lies in the endpoint's `allowed_cidrs`, and
+/// is in the set DNS returned for the Service.
 pub fn check_pinned(
     ip: IpAddr,
     ep: &K8sEndpoint,
     resolved: &[IpAddr],
 ) -> Result<(), PolicyViolation> {
     let ip = ip.to_canonical();
-    let link_local = match ip {
-        IpAddr::V4(v4) => v4.is_link_local(),
-        IpAddr::V6(v6) => v6.is_unicast_link_local(),
-    };
-    if ip.is_loopback() || ip.is_unspecified() || link_local || METADATA.contains(&ip) {
+    if is_never_reachable(ip) {
         return Err(PolicyViolation::PodDenied(ip));
     }
     if !ep.allowed_cidrs.iter().any(|net| net.contains(&ip)) {

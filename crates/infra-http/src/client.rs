@@ -250,10 +250,13 @@ impl fmt::Debug for HttpClients {
 
 impl HttpClients {
     /// Clients resolving names with the operating system resolver, and K8s Services with the
-    /// system's DNS servers.
+    /// DNS servers of `/etc/resolv.conf` (read on the first K8s lookup, never here).
     pub fn new(cfg: HttpConfig) -> Result<Self, HttpError> {
-        let k8s = K8sDiscovery::new(Arc::new(HickoryResolver::from_system_conf()?));
-        Self::assemble(cfg, Arc::new(SystemResolver), k8s)
+        Self::with_resolvers(
+            cfg,
+            Arc::new(SystemResolver),
+            Arc::new(HickoryResolver::system()),
+        )
     }
 
     /// Clients resolving every name, K8s Services included, with `resolver`; every answer
@@ -262,14 +265,14 @@ impl HttpClients {
         cfg: HttpConfig,
         resolver: Arc<dyn NameResolver>,
     ) -> Result<Self, HttpError> {
-        let k8s = K8sDiscovery::new(Arc::clone(&resolver));
-        Self::assemble(cfg, resolver, k8s)
+        Self::with_resolvers(cfg, Arc::clone(&resolver), resolver)
     }
 
-    fn assemble(
+    /// Clients resolving names with `resolver` and K8s Services with `k8s_resolver`.
+    pub fn with_resolvers(
         cfg: HttpConfig,
         resolver: Arc<dyn NameResolver>,
-        k8s: K8sDiscovery,
+        k8s_resolver: Arc<dyn NameResolver>,
     ) -> Result<Self, HttpError> {
         if let Some(proxy) = &cfg.proxy {
             // Proxy credentials must come from a secret reference, never from the config URL.
@@ -293,7 +296,7 @@ impl HttpClients {
             cfg: Arc::new(cfg),
             resolver,
             cache: moka::sync::Cache::new(capacity),
-            k8s,
+            k8s: K8sDiscovery::new(k8s_resolver),
             k8s_pools,
         })
     }

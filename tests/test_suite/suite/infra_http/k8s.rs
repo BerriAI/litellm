@@ -13,16 +13,16 @@ use litellm_domain::router::policy::{
     DeploymentParams, Endpoint, K8sEndpoint, K8sScheme, PodSelection,
 };
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
-use litellm_infra_http::k8s::{K8sDiscovery, check_pinned, rendezvous_rank};
+use litellm_infra_http::k8s::{HickoryResolver, K8sDiscovery, check_pinned, rendezvous_rank};
 use litellm_infra_http::{
     ClientTimeouts, HttpClients, HttpConfig, HttpError, Lookup, NameResolver, PolicyViolation,
-    UrlPolicy,
+    SystemResolver, UrlPolicy,
 };
-use litellm_infra_providers_core::transport::{PodRoute, Transport};
+use litellm_infra_providers_core::transport::{PodPick, PodRoute, Transport};
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::DeploymentView;
 use litellm_test_suite::http_fixture::HttpFixture;
-use litellm_test_suite::live;
+use litellm_test_suite::{dist_dir, live};
 use ulid::Ulid;
 use url::Url;
 
@@ -303,7 +303,19 @@ fn metadata_and_loopback_always_refused() {
         "fd00:ec2::254",
         "100.100.100.200",
         "0.0.0.0",
+        "0.1.2.3",
         "::",
+        "fd00:ec2::23",
+        "::7f00:1",
+        "::a9fe:a9fe",
+        "::ffff:0:7f00:1",
+        "::ffff:0:a9fe:a9fe",
+        "64:ff9b::7f00:1",
+        "64:ff9b::a9fe:a9fe",
+        "64:ff9b:1::7f00:1",
+        "64:ff9b:1::a9fe:a9fe",
+        "2002:7f00:1::",
+        "2002:a9fe:a9fe::",
     ];
     for addr in denied.map(ip) {
         assert_eq!(
@@ -378,7 +390,11 @@ fn interface_ip() -> Option<IpAddr> {
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("192.0.2.1:9").ok()?;
     let addr = socket.local_addr().ok()?.ip();
-    (!addr.is_loopback() && !addr.is_unspecified()).then_some(addr)
+    let link_local = match addr {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    };
+    (!addr.is_loopback() && !addr.is_unspecified() && !link_local).then_some(addr)
 }
 
 fn k8s_row(owner_org: Option<OrgId>, ep: K8sEndpoint) -> DeploymentRow {
@@ -449,7 +465,9 @@ async fn connects_to_pinned_pod_with_service_host() {
         let req = http::Request::get(base.join("host").unwrap().as_str())
             .body(Bytes::new())
             .unwrap();
-        let resp = transport.send(req, &Timeouts::default()).await.unwrap();
+        let sent = transport.send(req, &Timeouts::default()).await.unwrap();
+        assert_eq!(sent.k8s, Some(PodPick { pod, pod_count: 1 }));
+        let resp = sent.response;
         assert_eq!(resp.status, 200);
         let body = resp.bytes_limited(1024).await.unwrap();
         assert_eq!(body, format!("{SERVICE}:{}", server.port()).as_bytes());
@@ -477,7 +495,7 @@ async fn k8s_endpoint_is_global_only() {
         provider_params: &row.params.provider,
     };
     let err = Transport::new(http, UrlPolicy::public_only(), &view, NO_SESSION).unwrap_err();
-    assert_eq!(err.class, UpstreamErrorClass::Connection);
+    assert_eq!(err.class, UpstreamErrorClass::NotFound);
     assert!(!err.sent);
     assert_eq!(resolver.lookups(), 0);
 }
@@ -502,4 +520,32 @@ async fn no_pods_is_not_sent() {
     let err = transport.send(req, &Timeouts::default()).await.unwrap_err();
     assert_eq!(err.class, UpstreamErrorClass::Connection);
     assert!(!err.sent);
+}
+
+#[tokio::test]
+async fn unusable_k8s_dns_config_fails_only_k8s_calls() {
+    let dir = dist_dir("infra_http_k8s_lazy_resolver").unwrap();
+    let missing = dir.join("no-such-resolv.conf");
+    let k8s_dns = Arc::new(HickoryResolver::from_resolv_conf(missing));
+    let http =
+        HttpClients::with_resolvers(HttpConfig::default(), Arc::new(SystemResolver), k8s_dns)
+            .unwrap();
+    let row = k8s_row(None, endpoint(8000, &["10.0.0.0/8"]));
+    let base = service_url(8000);
+    let view = DeploymentView {
+        row: &row,
+        captured_model: None,
+        base_url: &base,
+        provider_params: &row.params.provider,
+    };
+    let transport = Transport::new(http, UrlPolicy::public_only(), &view, NO_SESSION).unwrap();
+    // Not cached: every call retries building the resolver and fails the same way.
+    for _ in 0..2 {
+        let req = http::Request::get(base.as_str())
+            .body(Bytes::new())
+            .unwrap();
+        let err = transport.send(req, &Timeouts::default()).await.unwrap_err();
+        assert_eq!(err.class, UpstreamErrorClass::Connection);
+        assert!(!err.sent);
+    }
 }

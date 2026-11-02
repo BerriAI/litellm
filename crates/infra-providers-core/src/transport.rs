@@ -2,6 +2,8 @@
 //! pooled client is bound to the deployment's origin, and failures become `UpstreamError`.
 //! A K8s Service endpoint (§8.14.1) sends each attempt to one pod picked from DNS.
 
+use std::net::IpAddr;
+
 use bytes::Bytes;
 use litellm_domain::ids::DeploymentId;
 use litellm_domain::router::policy::{Endpoint, K8sEndpoint, PodSelection};
@@ -22,6 +24,21 @@ const PURPOSE: &str = "provider";
 pub struct PodRoute<'a> {
     pub session: Option<&'a str>,
     pub attempt_index: u16,
+}
+
+/// The pod a K8s Service attempt went to and how many pods DNS offered (§8.14.1
+/// `routing_decision.k8s`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PodPick {
+    pub pod: IpAddr,
+    pub pod_count: usize,
+}
+
+/// A response and, for a K8s Service endpoint, the pod that served it.
+#[derive(Debug)]
+pub struct Sent {
+    pub response: OutboundResponse,
+    pub k8s: Option<PodPick>,
 }
 
 #[derive(Debug, Clone)]
@@ -112,27 +129,37 @@ impl Transport {
         &self,
         req: http::Request<Bytes>,
         timeouts: &Timeouts,
-    ) -> Result<OutboundResponse, UpstreamError> {
+    ) -> Result<Sent, UpstreamError> {
         let limits = ClientTimeouts {
             connect: timeouts.connect,
             total: None,
         };
-        let client = self
+        let (client, k8s) = self
             .client(limits)
             .await
             .map_err(|err| transport_error(&err))?;
-        client.send(req).await.map_err(|err| transport_error(&err))
+        let response = client
+            .send(req)
+            .await
+            .map_err(|err| transport_error(&err))?;
+        Ok(Sent { response, k8s })
     }
 
-    async fn client(&self, limits: ClientTimeouts) -> Result<OutboundClient, HttpError> {
+    async fn client(
+        &self,
+        limits: ClientTimeouts,
+    ) -> Result<(OutboundClient, Option<PodPick>), HttpError> {
         match &self.route {
             Route::Url {
                 key,
                 policy,
                 egress,
-            } => self
-                .http
-                .client_with(key.clone(), policy.clone(), limits, *egress),
+            } => {
+                let client = self
+                    .http
+                    .client_with(key.clone(), policy.clone(), limits, *egress)?;
+                Ok((client, None))
+            }
             Route::K8s {
                 ep,
                 deployment,
@@ -144,7 +171,12 @@ impl Transport {
                 let pod = discovery
                     .select(*deployment, &pods, session.as_deref(), *attempt_index)
                     .ok_or(PolicyViolation::NoAddresses)?;
-                self.http.k8s_client(ep, *deployment, pod, limits)
+                let client = self.http.k8s_client(ep, *deployment, pod, limits)?;
+                let pick = PodPick {
+                    pod,
+                    pod_count: pods.len(),
+                };
+                Ok((client, Some(pick)))
             }
         }
     }
