@@ -23,6 +23,8 @@ use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::usage::detail::UsageDetail;
 
+use crate::jobs::{JobError, LeaderLease};
+
 /// The idempotency key of one operation: `(request_id, attempt_index, part_index, slot)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OperationKey {
@@ -176,6 +178,10 @@ pub enum BillingError {
     /// `submit_evidence`.
     #[error("the lease was lost")]
     LeaseLost,
+    /// A job write (the billing archive) whose leader lease is no longer current; nothing was
+    /// written and the run must stop.
+    #[error("billing job write fenced: {0}")]
+    Fenced(JobError),
     #[error("persistence error: {0}")]
     Persistence(String),
 }
@@ -422,4 +428,16 @@ pub trait BillingRepo: Send + Sync {
         org_threshold: u64,
         platform_threshold: u64,
     ) -> impl Future<Output = Result<BacklogSnapshot, BillingError>> + Send;
+
+    /// Moves up to `limit` final operations that ended more than `older_than` ago and whose
+    /// spend-event detail has expired (their `spend_events` month was dropped past retention)
+    /// into `billing_operations_archive` with a tombstone each, deleting their rows and
+    /// reservations; open operations and rows locked elsewhere are never touched (§8.7.1). One
+    /// transaction fenced by `lease` (`Fenced`); returns how many moved.
+    fn archive_batch(
+        &self,
+        lease: &LeaderLease,
+        older_than: std::time::Duration,
+        limit: u32,
+    ) -> impl Future<Output = Result<u64, BillingError>> + Send;
 }

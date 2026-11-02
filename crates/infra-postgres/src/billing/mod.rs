@@ -5,12 +5,14 @@
 //! transaction (`billing.admit_txn`, `billing.dispatch_txn`, `billing.settle_txn`,
 //! `billing.rebound_txn`, `billing.abort_txn`, `billing.accrue_txn`, `billing.evidence_txn`,
 //! `billing.take_over_txn`, `billing.resolve_txn`, `billing.adjust_txn`, `billing.renew_txn`,
-//! `billing.claim_txn`, `billing.expire_txn`, `billing.backlog_txn`) records
+//! `billing.claim_txn`, `billing.expire_txn`, `billing.backlog_txn`, `billing.archive_txn`) records
 //! `db.statements`, `db.statements_after_lock` (statements after the `budget_accounts` lock) and
 //! `db.lock_held_us` (from the return of the locking statement to the end of the transaction;
-//! absent when no account was locked).
+//! absent when no account was locked). The archive locks no account; its locking statement is the
+//! one that locks and moves the operation rows.
 
 mod admit;
+mod archive;
 mod lease;
 mod settle;
 
@@ -34,6 +36,7 @@ use litellm_ports::billing::{
     Dispatched, ExpireOutcome, ExpiredOp, Lease, OperationScope, SettleOutcome, Settled,
     SettlementBatch,
 };
+use litellm_ports::jobs::LeaderLease;
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use sqlx::PgPool;
 use tracing::Instrument;
@@ -85,11 +88,12 @@ macro_rules! txn_span {
         )
     };
 }
+pub(crate) use txn_span;
 
-/// Statements sent by one transaction, and how many of them came after the `budget_accounts`
-/// lock (the locking statement itself excluded).
+/// Statements sent by one transaction, and how many of them came after its locking statement
+/// (the `budget_accounts` lock in the ledger transactions; itself excluded).
 #[derive(Debug, Default)]
-struct Statements {
+pub(crate) struct Statements {
     total: u64,
     after_lock: u64,
     locked: bool,
@@ -98,7 +102,7 @@ struct Statements {
 }
 
 impl Statements {
-    fn sent(&mut self) {
+    pub(crate) fn sent(&mut self) {
         self.total += 1;
         if self.locked {
             self.after_lock += 1;
@@ -106,20 +110,20 @@ impl Statements {
     }
 
     /// The statement that locks the `budget_accounts` rows.
-    fn sent_lock(&mut self) {
+    pub(crate) fn sent_lock(&mut self) {
         self.total += 1;
         self.locked = true;
     }
 
     /// The locking statement returned: the `budget_accounts` rows are held from here until the
     /// transaction ends.
-    fn lock_acquired(&mut self) {
+    pub(crate) fn lock_acquired(&mut self) {
         self.lock_acquired = Some(Instant::now());
     }
 
     /// Records the counts, and how long the account lock was held, on the transaction's span,
     /// on success and on failure alike. Called after the transaction ended.
-    fn record(&self, span: &tracing::Span) {
+    pub(crate) fn record(&self, span: &tracing::Span) {
         span.record("db.statements", self.total);
         span.record("db.statements_after_lock", self.after_lock);
         if let Some(at) = self.lock_acquired {
@@ -401,6 +405,21 @@ impl BillingRepo for PgBillingRepo {
         let span = txn_span!("billing.backlog_txn");
         let mut n = Statements::default();
         let result = lease::backlog(&self.pool, org_threshold, platform_threshold, &mut n)
+            .instrument(span.clone())
+            .await;
+        n.record(&span);
+        result
+    }
+
+    async fn archive_batch(
+        &self,
+        lease: &LeaderLease,
+        older_than: Duration,
+        limit: u32,
+    ) -> Result<u64, BillingError> {
+        let span = txn_span!("billing.archive_txn");
+        let mut n = Statements::default();
+        let result = archive::archive_batch(&self.pool, lease, older_than, limit, &mut n)
             .instrument(span.clone())
             .await;
         n.record(&span);
