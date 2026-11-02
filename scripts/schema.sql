@@ -156,8 +156,12 @@ CREATE INDEX credentials_kek ON credentials (kek_id);
 CREATE TABLE model_groups (
   id uuid PRIMARY KEY, owner_org uuid REFERENCES organizations (id), name text NOT NULL,
   aliases text[] NOT NULL DEFAULT '{}', admission jsonb NOT NULL DEFAULT '{}',   -- D14：domain GroupAdmission
+  -- P3 D26、D27：通配 group（§8.4.2.2）；三个 jsonb 只经 domain RoutingPolicy、CachePolicy、WildcardPolicy 读写
+  kind text NOT NULL DEFAULT 'exact' CHECK (kind IN ('exact','wildcard')),
+  routing_policy jsonb NOT NULL DEFAULT '{}', cache_policy jsonb NOT NULL DEFAULT '{}', wildcard jsonb,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
-  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
+  CHECK ((kind = 'wildcard') = (wildcard IS NOT NULL))
 );
 -- 软删除（R4）：名称只在未删除的行中唯一
 CREATE UNIQUE INDEX model_groups_owner_name ON model_groups (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
@@ -167,8 +171,17 @@ CREATE TABLE deployments (
   admin_state text NOT NULL DEFAULT 'enabled' CHECK (admin_state IN ('enabled','disabled')),
   rpm bigint CHECK (rpm > 0), tpm bigint CHECK (tpm > 0), ptu_count integer CHECK (ptu_count > 0),
   cost_per_ptu_per_hour numeric CHECK (cost_per_ptu_per_hour >= 0),
+  -- P3 D26、D27：endpoint 只经 domain Endpoint、params 只经 DeploymentParams 读写；通配 group 下 upstream_model 含 {capture}
+  upstream_model text NOT NULL, protocol text, weight integer NOT NULL DEFAULT 1 CHECK (weight >= 0),
+  region text, tags text[] NOT NULL DEFAULT '{}', params jsonb NOT NULL DEFAULT '{}',
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+);
+-- 模型发现结果（§8.4.2.4，P3 D26）：由选主任务写入，/v1/models 读取
+CREATE TABLE discovered_models (
+  deployment_id uuid NOT NULL REFERENCES deployments (id), model_id text NOT NULL,
+  first_seen_at timestamptz NOT NULL DEFAULT now(), last_seen_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (deployment_id, model_id)
 );
 -- 授权（D19）：P2 只有 model_group 资源列；后续阶段随资源表扩展资源列与 CHECK
 CREATE TABLE grants (
@@ -207,10 +220,22 @@ CREATE TABLE catalog_versions (
   UNIQUE (doc_kind, content_sha256), CHECK ((source = 'remote') = (source_url IS NOT NULL))
 );
 CREATE UNIQUE INDEX catalog_versions_one_active ON catalog_versions (doc_kind) WHERE is_active;
+-- 价格版本固定的 provider spec 契约（§7.4.3，P3 D26）
+CREATE TABLE catalog_provider_specs (
+  catalog_version_id uuid NOT NULL REFERENCES catalog_versions (id), spec_id text NOT NULL,
+  spec_hash text NOT NULL CHECK (spec_hash ~ '^[0-9a-f]{64}$'), content text NOT NULL,
+  PRIMARY KEY (catalog_version_id, spec_id)
+);
 CREATE TABLE price_override_versions (
   revision bigint PRIMARY KEY CHECK (revision >= 0), content jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
 );
 INSERT INTO price_override_versions (revision, content) VALUES (0, '{}');
+-- 补价重算进度（§8.4.2.3，P3 D26）：已处理到的覆盖价版本
+CREATE TABLE price_backfill_state (
+  id smallint PRIMARY KEY CHECK (id = 1), overrides_revision bigint NOT NULL DEFAULT 0,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO price_backfill_state (id, overrides_revision, updated_at) VALUES (1, 0, now());
 CREATE TABLE job_runs (
   job_name text PRIMARY KEY, leader_epoch bigint NOT NULL DEFAULT 0 CHECK (leader_epoch >= 0),
   leader_instance_id uuid, elected_at timestamptz, last_started_at timestamptz, last_success_at timestamptz,
@@ -349,11 +374,22 @@ CREATE TABLE spend_events (
   cost numeric NOT NULL CHECK (cost >= 0), price_missing boolean NOT NULL,
   detail jsonb NOT NULL, cost_breakdown jsonb NOT NULL, evidence jsonb,
   credential_source text, controls_used jsonb NOT NULL DEFAULT '[]',
+  -- P3 D26：补价事件（§8.4.2.3）、requested/served group（§6.3）、缓存命中与 mock（§8.5、A.3.13.6）、路由决策（§8.14.1）
+  kind text NOT NULL DEFAULT 'usage' CHECK (kind IN ('usage','spend_adjustment')), adjusts_event_id uuid,
+  requested_group_id uuid, served_group_id uuid, cache_hit boolean NOT NULL DEFAULT false,
+  mock boolean NOT NULL DEFAULT false, routing_decision jsonb,
+  CHECK ((kind = 'spend_adjustment') = (adjusts_event_id IS NOT NULL)),
   PRIMARY KEY (event_at, event_id)
 ) PARTITION BY RANGE (event_at);
 CREATE TABLE spend_events_default PARTITION OF spend_events DEFAULT;
 CREATE INDEX spend_events_request ON spend_events (request_id);
 CREATE INDEX spend_events_tags ON spend_events USING gin (tags);
+-- 补价幂等键（D37）：spend_events 分区表的唯一索引必须含分区键，"每个原事件每个覆盖版本一次"只能放在不分区的表中，与调整事件同事务 ON CONFLICT DO NOTHING
+CREATE TABLE price_backfill_applied (
+  adjusts_event_id uuid NOT NULL, overrides_revision bigint NOT NULL,
+  adjustment_event_id uuid NOT NULL, applied_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (adjusts_event_id, overrides_revision)
+);
 
 CREATE TABLE spend_rollups (
   scope_type text NOT NULL CHECK (scope_type IN ('key','team','org','project','membership','end_user','tag')),
