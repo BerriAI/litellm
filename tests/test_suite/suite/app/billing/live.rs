@@ -35,7 +35,9 @@ fn endpoint(url: &str) -> (String, Option<u16>) {
     (url.host_str().unwrap_or_default().to_owned(), url.port())
 }
 
-#[tokio::test]
+// Multi-threaded, and the hook runs on a blocking thread: the keeper and the recovery loop keep
+// running on the runtime while the failover happens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(pg_heavy)]
 async fn pg_failover_long_stream() {
     let Some(vars) = require(
@@ -98,25 +100,31 @@ async fn pg_failover_long_stream() {
         let keeper = LeaseKeeper::spawn(repo.clone(), vec![stream.id], lease, TTL / 5);
         let (_feed, health) = PgHealthFeed::channel();
         let recovery = Recovery::start(repo.clone(), health, TTL, 100, Duration::from_secs(1));
-        let status = Command::new("sh")
-            .args(["-c", &vars[CMD_VAR]])
-            .env(ADMIN_VAR, &vars[ADMIN_VAR])
-            .status()
-            .unwrap();
+        let (hook, admin) = (vars[CMD_VAR].clone(), vars[ADMIN_VAR].clone());
+        let status = tokio::task::spawn_blocking(move || {
+            Command::new("sh")
+                .args(["-c", &hook])
+                .env(ADMIN_VAR, &admin)
+                .status()
+        })
+        .await
+        .unwrap()
+        .unwrap();
         assert!(status.success(), "failover hook: {status}");
         tokio::time::sleep(TTL).await;
-        let lost = *keeper.lost().borrow();
-        keeper.stop().await;
         recovery.stop().await;
         let generation = lease_row(&l, stream.id).await.0;
-        assert_eq!(
-            (generation, lost),
-            if generation == 1 {
-                (1, false)
-            } else {
-                (2, true)
-            },
-            "a taken-over lease (generation 2) is exactly a lost keeper"
+        // A take-over is seen by the keeper at its next renewal, at most one interval later.
+        let mut lost = keeper.lost();
+        let seen_lost =
+            tokio::time::timeout(TTL / 5 + Duration::from_secs(5), lost.wait_for(|l| *l))
+                .await
+                .is_ok_and(|seen| seen.is_ok());
+        keeper.stop().await;
+        assert!(
+            matches!((generation, seen_lost), (1, false) | (2, true)),
+            "a taken-over lease (generation 2) is exactly a lost keeper: \
+             generation {generation}, lost {seen_lost}"
         );
         // The stream settles with its original generation, or, if its lease was taken over,
         // through evidence; either way exactly once.
