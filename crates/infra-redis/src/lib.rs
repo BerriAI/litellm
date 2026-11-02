@@ -4,6 +4,7 @@
 //! cluster-safe Lua script execution; the per-scope rate limiter and concurrency permits
 //! (`limiter`).
 
+pub mod cache;
 pub mod client;
 pub mod config;
 pub mod error;
@@ -11,6 +12,7 @@ pub mod keys;
 pub mod limiter;
 pub mod script;
 
+pub use cache::RedisCache;
 pub use client::{RedisClient, RedisStatus};
 pub use config::{RedisConfig, RedisMode, check_url};
 pub use error::RedisError;

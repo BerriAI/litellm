@@ -4,6 +4,7 @@
 
 pub mod auth;
 pub mod billing;
+pub mod cache;
 pub mod catalog;
 pub mod clock;
 pub mod config;

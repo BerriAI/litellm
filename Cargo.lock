@@ -2230,6 +2230,10 @@ dependencies = [
 [[package]]
 name = "litellm-infra-cache-memory"
 version = "0.1.0"
+dependencies = [
+ "litellm-ports",
+ "moka",
+]
 
 [[package]]
 name = "litellm-infra-catalog"
@@ -2362,6 +2366,7 @@ dependencies = [
 name = "litellm-infra-redis"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "futures-util",
  "jiff",
  "litellm-domain",
@@ -2502,6 +2507,7 @@ dependencies = [
  "litellm-api-http",
  "litellm-app",
  "litellm-domain",
+ "litellm-infra-cache-memory",
  "litellm-infra-catalog",
  "litellm-infra-cloud-auth",
  "litellm-infra-http",
