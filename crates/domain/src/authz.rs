@@ -117,6 +117,8 @@ pub enum AdminResource {
     /// Licenses and the signed revocation list.
     License,
     DeploymentIdentity,
+    /// Configurations that use an unlicensed feature (§8.17.15); read-only.
+    GatedConfigs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -134,6 +136,8 @@ pub enum Action {
     MergeUsers,
     ConfirmPlatformRoleMapping,
     ReadEntitlements,
+    /// `identity-providers/{id}/debug-login` (§8.21.14).
+    DebugLogin,
 }
 
 /// `org = None` denotes a global resource.
@@ -146,12 +150,45 @@ pub struct Target {
     pub key: Option<ApiKeyId>,
     /// Set only for identity resources, from the owning provider row (P10 carry (1)).
     pub provider_scope: Option<ProviderScope>,
+    /// Where the user the action touches (the session or identity owner, the owner of a mapped
+    /// key, a merge party) holds roles, from `owner_reach`; `None` fails closed.
+    pub owner_reach: Option<OwnerReach>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProviderScope {
     Platform,
     Org(OrgId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OwnerReach {
+    OrgOnly,
+    AlsoOtherOrgs,
+    NotInOrg,
+    Platform,
+}
+
+/// Where a user holds roles relative to `org`. `held` is every grant row of the user (for a
+/// ServiceAccount key, its bound grants) with the organization of its membership row, `None` for
+/// a platform grant. Targets that set `owner_reach` take it from here only.
+pub fn owner_reach(held: &[(RoleGrant, Option<OrgId>)], org: OrgId) -> OwnerReach {
+    let org_of = |(grant, row_org): &(RoleGrant, Option<OrgId>)| match grant.scope {
+        RoleScope::Org(o) => Some(o),
+        RoleScope::Platform | RoleScope::Team(_) | RoleScope::Project(_) => *row_org,
+    };
+    if held
+        .iter()
+        .any(|(grant, _)| grant.scope == RoleScope::Platform)
+    {
+        OwnerReach::Platform
+    } else if !held.iter().any(|h| org_of(h) == Some(org)) {
+        OwnerReach::NotInOrg
+    } else if held.iter().any(|h| org_of(h) != Some(org)) {
+        OwnerReach::AlsoOtherOrgs
+    } else {
+        OwnerReach::OrgOnly
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,9 +206,7 @@ pub enum Decision {
 
 /// Spec §6.2. Key scopes gate first; then any allowing role grant wins; everything else is denied.
 pub fn authorize(subject: &Subject, action: &Action, target: &Target) -> Decision {
-    if let Caller::Key { key, scopes, .. } = &subject.caller
-        && let Some(decision) = key_gate(*key, scopes, action, target)
-    {
+    if let Some(decision) = caller_gate(&subject.caller, action, target) {
         return decision;
     }
     let me = caller_user(&subject.caller);
@@ -184,6 +219,51 @@ pub fn authorize(subject: &Subject, action: &Action, target: &Target) -> Decisio
         Decision::Allow
     } else {
         Decision::Deny(DenyReason::NotPermitted)
+    }
+}
+
+/// Merging two users (§8.21.12, ruling E-T4-1 ②): platform_admin, or an org admin of the
+/// organization both `from` and `into` are in when both users hold roles only there.
+pub fn authorize_merge(subject: &Subject, from: &Target, into: &Target) -> Decision {
+    if let Some(decision) = caller_gate(&subject.caller, &Action::MergeUsers, from) {
+        return decision;
+    }
+    let distinct = matches!((from.owner_user, into.owner_user), (Some(a), Some(b)) if a != b);
+    if distinct
+        && subject
+            .grants
+            .iter()
+            .any(|grant| grant_merges(grant, from, into))
+    {
+        Decision::Allow
+    } else {
+        Decision::Deny(DenyReason::NotPermitted)
+    }
+}
+
+fn grant_merges(grant: &RoleGrant, from: &Target, into: &Target) -> bool {
+    match grant.role {
+        Role::PlatformAdmin => grant.scope == RoleScope::Platform,
+        Role::OrgAdmin => matches!(
+            grant.scope,
+            RoleScope::Org(o) if [from, into]
+                .iter()
+                .all(|t| t.org == Some(o) && t.owner_reach == Some(OwnerReach::OrgOnly))
+        ),
+        Role::PlatformViewer
+        | Role::TeamAdmin
+        | Role::ProjectAdmin
+        | Role::Member
+        | Role::Viewer
+        | Role::BillingAdmin => false,
+    }
+}
+
+/// `Some(decision)` is final; every caller kind must be listed so none skips the key gate.
+fn caller_gate(caller: &Caller, action: &Action, target: &Target) -> Option<Decision> {
+    match caller {
+        Caller::Key { key, scopes, .. } => key_gate(*key, scopes, action, target),
+        Caller::Session { .. } | Caller::MasterKey => None,
     }
 }
 
@@ -205,7 +285,10 @@ fn self_service_allows(
 ) -> bool {
     let own = matches!((me, target.owner_user), (Some(a), Some(b)) if a == b);
     match action {
-        Action::ReadEntitlements => matches!(caller, Caller::Session { .. }),
+        Action::ReadEntitlements => match caller {
+            Caller::Session { .. } => true,
+            Caller::Key { .. } | Caller::MasterKey => false,
+        },
         Action::Read(AdminResource::UserIdentities | AdminResource::Sessions)
         | Action::Write(AdminResource::Sessions) => own,
         Action::Inference
@@ -219,7 +302,8 @@ fn self_service_allows(
         | Action::ApproveEmailDomain
         | Action::ApproveScimGuard
         | Action::MergeUsers
-        | Action::ConfirmPlatformRoleMapping => false,
+        | Action::ConfirmPlatformRoleMapping
+        | Action::DebugLogin => false,
     }
 }
 
@@ -237,7 +321,8 @@ fn required_scope(action: &Action) -> KeyScope {
         | Action::ApproveEmailDomain
         | Action::ApproveScimGuard
         | Action::MergeUsers
-        | Action::ConfirmPlatformRoleMapping => KeyScope::AdminWrite,
+        | Action::ConfirmPlatformRoleMapping
+        | Action::DebugLogin => KeyScope::AdminWrite,
     }
 }
 
@@ -300,7 +385,10 @@ fn grant_reaches(grant: &RoleGrant, target: &Target) -> bool {
 
 fn role_allows(role: Role, me: Option<UserId>, action: &Action, target: &Target) -> bool {
     match role {
-        Role::PlatformAdmin => !matches!(action, Action::Inference | Action::Mcp),
+        Role::PlatformAdmin => !matches!(
+            action,
+            Action::Inference | Action::Mcp | Action::Write(AdminResource::GatedConfigs)
+        ),
         Role::PlatformViewer => matches!(
             action,
             Action::Read(r) if !matches!(r, AdminResource::Sessions | AdminResource::DeploymentIdentity)
@@ -310,7 +398,10 @@ fn role_allows(role: Role, me: Option<UserId>, action: &Action, target: &Target)
             Action::ResolveBilling
                 | Action::Read(AdminResource::BillingOperations | AdminResource::Spend)
         ),
-        Role::OrgAdmin => org_admin_allows(action) || org_admin_provider_allows(action, target),
+        Role::OrgAdmin => {
+            (org_admin_allows(action) || org_admin_provider_allows(action, target))
+                && within_owner_ceiling(action, target)
+        }
         Role::TeamAdmin => team_admin_allows(action),
         Role::ProjectAdmin => project_admin_allows(action),
         Role::Member => {
@@ -344,7 +435,8 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::RequestLogs
         | AdminResource::AuthSettings
         | AdminResource::License
-        | AdminResource::DeploymentIdentity => false,
+        | AdminResource::DeploymentIdentity
+        | AdminResource::GatedConfigs => false,
         // Provider-bound: decided by `org_admin_provider_allows`.
         AdminResource::IdentityProviders
         | AdminResource::RoleMappings
@@ -352,6 +444,33 @@ fn org_manages(resource: AdminResource) -> bool {
         | AdminResource::ScimGuard
         | AdminResource::JwtKeyMappings
         | AdminResource::UserIdentities => false,
+    }
+}
+
+/// Role ceiling for writes on another user's sessions, identity links or mapped key (ruling E-T4-1 ①):
+/// the owner must hold roles in the target organization and no platform role.
+fn within_owner_ceiling(action: &Action, target: &Target) -> bool {
+    match action {
+        Action::Write(
+            AdminResource::Sessions | AdminResource::UserIdentities | AdminResource::JwtKeyMappings,
+        ) => matches!(
+            target.owner_reach,
+            Some(OwnerReach::OrgOnly | OwnerReach::AlsoOtherOrgs)
+        ),
+        Action::Inference
+        | Action::Mcp
+        | Action::Read(_)
+        | Action::Write(_)
+        | Action::RotateKey
+        | Action::ClaimKey
+        | Action::ResolveBilling
+        | Action::ReadRequestLogBody
+        | Action::ApproveEmailDomain
+        | Action::ApproveScimGuard
+        | Action::MergeUsers
+        | Action::ConfirmPlatformRoleMapping
+        | Action::ReadEntitlements
+        | Action::DebugLogin => true,
     }
 }
 
@@ -383,7 +502,8 @@ fn org_admin_provider_allows(action: &Action, target: &Target) -> bool {
             | Action::ApproveEmailDomain
             | Action::MergeUsers
             | Action::ConfirmPlatformRoleMapping
-            | Action::ReadEntitlements => false,
+            | Action::ReadEntitlements
+            | Action::DebugLogin => false,
         }
 }
 
@@ -397,22 +517,23 @@ fn org_admin_allows(action: &Action) -> bool {
                         | AdminResource::AuditLogs
                         | AdminResource::RequestLogs
                         | AdminResource::Organizations
+                        | AdminResource::GatedConfigs
                 )
         }
         Action::Write(r) => org_manages(*r),
         // Claiming issues a key, so it follows `keys:write` (ruling D27-a).
         Action::ClaimKey => org_manages(AdminResource::Keys),
         Action::RotateKey => true,
-        // The app also requires both users to be in the org without a platform role (§8.21.12).
-        Action::MergeUsers => true,
         Action::Inference
         | Action::Mcp
         | Action::ResolveBilling
         | Action::ReadRequestLogBody
         | Action::ApproveEmailDomain
         | Action::ApproveScimGuard
+        | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
-        | Action::ReadEntitlements => false,
+        | Action::ReadEntitlements
+        | Action::DebugLogin => false,
     }
 }
 
@@ -440,7 +561,8 @@ fn team_admin_allows(action: &Action) -> bool {
         | Action::ApproveScimGuard
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
-        | Action::ReadEntitlements => false,
+        | Action::ReadEntitlements
+        | Action::DebugLogin => false,
     }
 }
 
@@ -458,7 +580,8 @@ fn project_admin_allows(action: &Action) -> bool {
         | Action::ApproveScimGuard
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
-        | Action::ReadEntitlements => false,
+        | Action::ReadEntitlements
+        | Action::DebugLogin => false,
     }
 }
 
@@ -476,7 +599,8 @@ fn member_allows(action: &Action) -> bool {
         | Action::ApproveScimGuard
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
-        | Action::ReadEntitlements => false,
+        | Action::ReadEntitlements
+        | Action::DebugLogin => false,
     }
 }
 
@@ -501,7 +625,8 @@ fn viewer_allows(action: &Action) -> bool {
         | Action::ApproveScimGuard
         | Action::MergeUsers
         | Action::ConfirmPlatformRoleMapping
-        | Action::ReadEntitlements => false,
+        | Action::ReadEntitlements
+        | Action::DebugLogin => false,
     }
 }
 
