@@ -1,6 +1,6 @@
 //! OpenAI Responses (`POST /v1/responses`), served over HTTP and, for the stream events, WebSocket.
 
-use std::{borrow::Cow, fmt};
+use std::fmt;
 
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -8,7 +8,10 @@ use serde::{
 };
 use serde_json::{Number, Value, value::RawValue};
 
-use crate::{Extra, Nullable};
+use crate::{
+    Extra, Nullable,
+    common::{Tagged, parse_body, parse_raw, tagged_body, type_tag},
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -242,14 +245,6 @@ pub struct Reasoning {
     pub extra: Extra,
 }
 
-#[derive(Serialize)]
-struct Tagged<'a, T: Serialize> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    #[serde(flatten)]
-    body: &'a T,
-}
-
 impl Serialize for Item {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -274,43 +269,20 @@ impl Serialize for Item {
     }
 }
 
-#[derive(Deserialize)]
-struct Peek<'a> {
-    #[serde(borrow, rename = "type")]
-    kind: Option<Cow<'a, str>>,
-}
-
 impl<'de> Deserialize<'de> for Item {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = Box::<RawValue>::deserialize(deserializer)?;
-        let kind = serde_json::from_str::<Peek<'_>>(raw.get())
-            .map_err(de::Error::custom)?
-            .kind;
-        match kind.as_deref() {
-            None | Some("message") => parse(&raw).map(Self::Message),
-            Some("function_call") => {
-                let mut call: FunctionCall = parse(&raw)?;
-                call.extra.remove("type");
-                Ok(Self::FunctionCall(call))
-            }
-            Some("function_call_output") => {
-                let mut output: FunctionCallOutput = parse(&raw)?;
-                output.extra.remove("type");
-                Ok(Self::FunctionCallOutput(output))
-            }
-            Some("reasoning") => {
-                let mut reasoning: Reasoning = parse(&raw)?;
-                reasoning.extra.remove("type");
-                Ok(Self::Reasoning(reasoning))
-            }
+        match type_tag::<D::Error>(&raw)?.as_deref() {
+            None | Some("message") => parse_raw(&raw).map(Self::Message),
+            Some("function_call") => parse_body(&raw, "type").map(Self::FunctionCall),
+            Some("function_call_output") => parse_body(&raw, "type").map(Self::FunctionCallOutput),
+            Some("reasoning") => parse_body(&raw, "type").map(Self::Reasoning),
             Some(_) => Ok(Self::Other(raw)),
         }
     }
 }
 
-fn parse<'a, T: Deserialize<'a>, E: de::Error>(raw: &'a RawValue) -> Result<T, E> {
-    serde_json::from_str(raw.get()).map_err(E::custom)
-}
+tagged_body!(FunctionCall, FunctionCallOutput, Reasoning);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Response {
@@ -323,8 +295,8 @@ pub struct Response {
     pub created_at: Option<Number>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub usage: Nullable<Usage>,
     #[serde(default, skip_serializing_if = "Nullable::is_absent")]
     pub error: Nullable<Value>,
     #[serde(default, skip_serializing_if = "Nullable::is_absent")]

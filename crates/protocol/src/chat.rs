@@ -288,6 +288,9 @@ pub enum ContentPart {
         #[serde(flatten)]
         extra: Extra,
     },
+    /// A part this gateway does not name, kept verbatim for the upstream.
+    #[serde(untagged)]
+    Other(Value),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -378,8 +381,8 @@ pub struct Response {
     pub created: u64,
     pub model: String,
     pub choices: Vec<Choice>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub usage: Nullable<Usage>,
     #[serde(default, skip_serializing_if = "Nullable::is_absent")]
     pub system_fingerprint: Nullable<String>,
     #[serde(default, skip_serializing_if = "Nullable::is_absent")]

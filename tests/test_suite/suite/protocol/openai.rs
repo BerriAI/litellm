@@ -1,31 +1,9 @@
+use super::{assert_round_trip, keys, names, parse};
 use litellm_protocol::{
     Extra, chat, completions, embeddings, models, responses,
     sse::{self, DONE},
 };
-use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
-
-/// Parses through the text path; `from_value` is covered by `chat_request_from_value`.
-fn parse<T: DeserializeOwned>(wire: Value) -> T {
-    serde_json::from_str(&wire.to_string()).unwrap()
-}
-
-fn keys(value: &Value) -> BTreeSet<String> {
-    value
-        .as_object()
-        .map(|map| map.keys().cloned().collect())
-        .unwrap_or_default()
-}
-
-fn names(known: &[&str]) -> BTreeSet<String> {
-    known.iter().map(|field| (*field).to_owned()).collect()
-}
-
-fn assert_round_trip<T: DeserializeOwned + Serialize>(wire: Value) {
-    let parsed: T = parse(wire.clone());
-    assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
-}
 
 #[test]
 fn chat_request_keeps_unknown_fields_in_extra() {
@@ -455,7 +433,7 @@ fn responses_response_keeps_unknown_output_items_and_usage_details() {
         responses::OutputItem::Other(_)
     ));
     assert_eq!(
-        response.usage.as_ref().and_then(|u| u.total_tokens),
+        response.usage.value().and_then(|u| u.total_tokens),
         Some(15)
     );
     assert_eq!(serde_json::to_value(&response).unwrap(), wire);
@@ -673,6 +651,13 @@ fn explicit_nulls_round_trip_on_response_fields() {
     assert_round_trip::<responses::Response>(json!({
         "id": "r", "model": "m", "output": [], "error": null, "incomplete_details": null
     }));
+    assert_round_trip::<chat::Response>(json!({
+        "id": "c", "object": "chat.completion", "created": 1, "model": "m",
+        "choices": [], "usage": null
+    }));
+    assert_round_trip::<responses::Response>(json!({
+        "id": "r", "model": "m", "output": [], "usage": null
+    }));
     let request: chat::Request = parse(json!({
         "model": "m",
         "messages": [{"role": "assistant", "content": null,
@@ -729,4 +714,25 @@ fn responses_items_keep_large_payloads_raw() {
     let again: responses::Request =
         serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
     assert!(matches!(again.input, Some(responses::Input::Items(ref v)) if v.len() == 4));
+}
+
+#[test]
+fn chat_unknown_content_part_is_kept_verbatim() {
+    let content = json!([
+        {"type": "text", "text": "describe"},
+        {"type": "input_video", "video": {"id": "v1"}, "detail": "low"}
+    ]);
+    let request: chat::Request = parse(json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": content.clone()}]
+    }));
+    let Some(chat::Content::Parts(parts)) = request.messages[0].parsed_content().unwrap() else {
+        panic!("parts");
+    };
+    assert!(matches!(parts[0], chat::ContentPart::Text { ref text, .. } if text == "describe"));
+    let chat::ContentPart::Other(ref other) = parts[1] else {
+        panic!("unknown part falls back to Other");
+    };
+    assert_eq!(other, &content[1]);
+    assert_eq!(serde_json::to_value(&parts).unwrap(), content);
 }
