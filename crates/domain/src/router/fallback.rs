@@ -1,5 +1,5 @@
-//! Fallback chains (§8.3): after retries are spent, the classified chain for the error comes
-//! before the group's generic chain. Targets are model group ids (§6.3).
+//! Fallback chains (§8.3): after retries are spent, the classified chain for the error takes
+//! precedence over (replaces) the group's generic chain. Targets are model group ids (§6.3).
 
 use serde::{Deserialize, Serialize};
 
@@ -23,9 +23,11 @@ pub enum FallbackKind {
     Generic,
 }
 
-/// Targets in the order to try them, each group once (at its first position). A `BadRequest`
-/// would fail the same way on every target, so it has no fallback
-/// (`litellm/router_utils/fallback_event_handlers.py` `is_bad_request_without_fallback`).
+/// Targets in the order to try them, each group once (at its first position). A non-empty
+/// classified chain replaces the generic one; an empty or absent one leaves the generic chain
+/// (`litellm/router.py:9159-9230`). A `BadRequest` would fail the same way on every target, so it
+/// has no fallback (`litellm/router_utils/fallback_event_handlers.py`
+/// `is_bad_request_without_fallback`).
 pub fn fallback_chain(
     class: UpstreamErrorClass,
     policy: &FallbackPolicy,
@@ -47,13 +49,12 @@ pub fn fallback_chain(
         | UpstreamErrorClass::Overloaded
         | UpstreamErrorClass::Connection => None,
     };
-    let ordered = classified
-        .into_iter()
-        .chain([(FallbackKind::Generic, &policy.generic)])
-        .flat_map(|(kind, groups)| groups.iter().map(move |g| (kind, *g)));
-    ordered.fold(Vec::new(), |mut chain, (kind, group)| {
-        if !chain.iter().any(|(_, seen)| *seen == group) {
-            chain.push((kind, group));
+    let (kind, groups) = classified
+        .filter(|(_, groups)| !groups.is_empty())
+        .unwrap_or((FallbackKind::Generic, &policy.generic));
+    groups.iter().fold(Vec::new(), |mut chain, group| {
+        if !chain.iter().any(|(_, seen)| seen == group) {
+            chain.push((kind, *group));
         }
         chain
     })
