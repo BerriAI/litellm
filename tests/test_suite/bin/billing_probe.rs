@@ -8,9 +8,11 @@
 
 use std::process::ExitCode;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
+use litellm_app::UlidGen;
 use litellm_domain::billing::{ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin};
 use litellm_domain::cost::bound::UpperBound;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
@@ -85,6 +87,7 @@ async fn run(args: Args) -> Result<(), SupportError> {
             lease_ttl: Duration::from_millis(fx.lease_ttl_ms),
             accrual_lookback_days: 7,
         },
+        Arc::new(UlidGen),
     );
     let op = repo.admit(batch(&fx)?).await.map_err(failed)?;
     let id =

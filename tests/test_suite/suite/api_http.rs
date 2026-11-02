@@ -13,6 +13,7 @@ use futures_util::stream;
 use litellm_api_http::inbound::{InboundConfig, Plane, apply};
 use litellm_api_http::ops::router;
 use litellm_app::SystemClock;
+use litellm_app::UlidGen;
 use litellm_app::config::{ReloadConfig, Reloader, SnapshotHandle};
 use litellm_app::ops::readiness::run_publisher;
 use litellm_app::ops::{
@@ -88,7 +89,7 @@ async fn env(case: &str) -> Env {
     let source = PgSnapshotSource::new(&pools, SecretValue::new(db.url()), listen_name.clone());
     let (reloader, snapshot) = Reloader::new(
         source,
-        PgCatalogStore::new(&pools),
+        PgCatalogStore::new(&pools, Arc::new(UlidGen)),
         SystemClock,
         ReloadConfig {
             check_interval: Duration::from_secs(3600),

@@ -4,13 +4,15 @@
 //! failure mappings of the admission service (E-T10-1, E-T20-1). The orchestration itself is
 //! covered end to end in [`e2e`]; the live Redis failover in [`live`].
 
-mod e2e;
+pub(in crate::app) mod e2e;
 mod live;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
+use litellm_app::UlidGen;
 use litellm_app::admission::backlog::{BacklogBlocked, BacklogConfig, BacklogGuard};
 use litellm_app::admission::degrade::LocalLimiter;
 use litellm_app::admission::{AdmissionFailure, RateLimitRejection};
@@ -671,6 +673,7 @@ async fn backlog_failures_are_logged_and_alerts_retried() {
                 lease_ttl: Duration::from_secs(600),
                 accrual_lookback_days: 7,
             },
+            Arc::new(UlidGen),
         );
         let stop = CancellationToken::new();
         let (guard, refresh) = BacklogGuard::new(repo, config(1, 1000), stop.clone());

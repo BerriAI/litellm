@@ -1,5 +1,7 @@
+use std::sync::Arc;
 use std::time::Duration;
 
+use litellm_app::UlidGen;
 use litellm_domain::cost::catalog::parse_document;
 use litellm_domain::ids::CatalogVersionId;
 use litellm_infra_catalog::embedded::{EMBEDDED_PRICE_CATALOG, document};
@@ -40,7 +42,7 @@ async fn harness(case: &str, admin_connections: u32) -> Harness {
         close_timeout: Duration::from_secs(30),
     };
     let pools = PgPools::connect(&cfg).await.unwrap();
-    let store = PgCatalogStore::new(&pools);
+    let store = PgCatalogStore::new(&pools, Arc::new(UlidGen));
     Harness {
         _db: db,
         pool,
