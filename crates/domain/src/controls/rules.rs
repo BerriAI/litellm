@@ -24,12 +24,14 @@ pub enum GroupFlag {
     RequestFallbacks,
     ClientKeepalive,
     ClientDropParams,
+    SmartRoutingHints,
 }
 
 persisted_names!(GroupFlag, name, {
     RequestFallbacks => "request_fallbacks",
     ClientKeepalive => "client_keepalive",
     ClientDropParams => "client_drop_params",
+    SmartRoutingHints => "smart_routing_hints",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +110,11 @@ pub enum ControlField {
     LoggingRedact,
     LoggingRedactOptOut,
     SearchTool,
+    MinQualityTier,
+    AdaptiveRouterModel,
+    AgentId,
+    SemanticFilter,
+    SemanticFilterTools,
 }
 
 /// One row of the static table: dotted path in the `litellm` object, rule, header form.
@@ -118,7 +125,7 @@ struct Row(
 );
 
 impl ControlField {
-    pub const ALL: [ControlField; 41] = [
+    pub const ALL: [ControlField; 46] = [
         ControlField::Fallbacks,
         ControlField::ContextWindowFallbacks,
         ControlField::ContentPolicyFallbacks,
@@ -160,6 +167,11 @@ impl ControlField {
         ControlField::LoggingRedact,
         ControlField::LoggingRedactOptOut,
         ControlField::SearchTool,
+        ControlField::MinQualityTier,
+        ControlField::AdaptiveRouterModel,
+        ControlField::AgentId,
+        ControlField::SemanticFilter,
+        ControlField::SemanticFilterTools,
     ];
 
     fn row(self) -> Row {
@@ -251,17 +263,46 @@ impl ControlField {
                 None,
             ),
             ControlField::SearchTool => Row("search_tool", Open, Some(("search-tool", Text))),
+            ControlField::MinQualityTier => Row(
+                "x-litellm-min-quality-tier",
+                GroupOpt(G::SmartRoutingHints),
+                Some(("min-quality-tier", Text)),
+            ),
+            ControlField::AdaptiveRouterModel => Row(
+                "x-litellm-adaptive-router-model",
+                GroupOpt(G::SmartRoutingHints),
+                Some(("adaptive-router-model", Text)),
+            ),
+            ControlField::AgentId => Row("x-litellm-agent-id", Open, Some(("agent-id", Text))),
+            ControlField::SemanticFilter => Row(
+                "x-litellm-semantic-filter",
+                Open,
+                Some(("semantic-filter", Text)),
+            ),
+            ControlField::SemanticFilterTools => Row(
+                "x-litellm-semantic-filter-tools",
+                Open,
+                Some(("semantic-filter-tools", List)),
+            ),
         }
     }
 
-    /// Dotted path in the `litellm` object; also the name every `ControlError` reports.
+    /// Dotted path in the `litellm` object, or the header name of a header-only control; also
+    /// the name every `ControlError` reports.
     pub fn path(self) -> &'static str {
         self.row().0
     }
 
     /// The first field at `path`; for `logging.redact` that is the `Narrow` one.
     pub fn from_path(path: &str) -> Option<ControlField> {
-        ControlField::ALL.into_iter().find(|f| f.path() == path)
+        ControlField::ALL
+            .into_iter()
+            .find(|f| !f.header_only() && f.path() == path)
+    }
+
+    /// Read only from its `x-litellm-*` header; the `litellm` object has no such key.
+    pub fn header_only(self) -> bool {
+        self.path().starts_with(super::HEADER_PREFIX)
     }
 
     /// The field behind `x-litellm-<suffix>`; only scalar and list controls have one.
