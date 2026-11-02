@@ -1,6 +1,7 @@
 mod admission;
 mod auth;
 pub(crate) mod billing;
+mod bridge;
 mod cascade;
 mod catalog_refresh;
 mod config_reload;
