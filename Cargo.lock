@@ -2506,7 +2506,6 @@ dependencies = [
  "litellm-infra-tokenizer",
  "litellm-ports",
  "litellm-protocol",
- "litellm-test-support",
  "litellm-util",
  "proptest",
  "rand 0.8.8",
@@ -2530,10 +2529,6 @@ dependencies = [
  "xtask",
  "zeroize",
 ]
-
-[[package]]
-name = "litellm-test-support"
-version = "0.1.0"
 
 [[package]]
 name = "litellm-util"
