@@ -1,7 +1,8 @@
 //! `discovered_models` (design §8.4.2.4, plan P-7): fenced writes of the discovery job on the
 //! jobs pool, reads for `/v1/models` on the admin pool.
 
-use litellm_domain::ids::DeploymentId;
+use litellm_domain::ids::{DeploymentId, OrgId};
+use litellm_ports::config::ConfigScope;
 use litellm_ports::jobs::{JobError, LeaderLease};
 use litellm_ports::models::{DiscoveredModel, DiscoveryError, DiscoveryRepo};
 use sqlx::PgPool;
@@ -10,6 +11,7 @@ use uuid::Uuid;
 use crate::ids::{from_uuid, to_uuid, ts_from_micros};
 use crate::jobs::fence;
 use crate::pools::PgPools;
+use crate::revision::bump;
 
 #[derive(Debug, Clone)]
 pub struct PgDiscoveryRepo {
@@ -72,16 +74,39 @@ impl DiscoveryRepo for PgDiscoveryRepo {
     ) -> Result<(), DiscoveryError> {
         let mut tx = self.jobs.begin().await.map_err(db)?;
         fence(&mut tx, lease).await.map_err(fenced)?;
-        sqlx::query!(
+        let deployment_id = to_uuid(deployment.ulid());
+        let inserted = sqlx::query_scalar!(
             "INSERT INTO discovered_models (deployment_id, model_id) \
              SELECT DISTINCT $1::uuid, m FROM unnest($2::text[]) AS m \
-             ON CONFLICT (deployment_id, model_id) DO UPDATE SET last_seen_at = now()",
-            to_uuid(deployment.ulid()),
+             ON CONFLICT (deployment_id, model_id) DO NOTHING RETURNING model_id",
+            deployment_id,
+            models
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        sqlx::query!(
+            "UPDATE discovered_models SET last_seen_at = now() \
+             WHERE deployment_id = $1 AND model_id = ANY($2)",
+            deployment_id,
             models
         )
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+        if !inserted.is_empty() {
+            let owner = sqlx::query_scalar!(
+                "SELECT owner_org FROM deployments WHERE id = $1",
+                deployment_id
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+            let scope = owner.map_or(ConfigScope::Global, |o| {
+                ConfigScope::Org(OrgId::new(from_uuid(o)))
+            });
+            bump(&mut tx, &scope).await.map_err(db)?;
+        }
         tx.commit().await.map_err(db)
     }
 }

@@ -19,6 +19,8 @@ pub struct ModelCandidate {
     pub aliases: Vec<String>,
     /// A global group is visible only when granted to the caller (§6.3).
     pub granted: bool,
+    /// `false` for a group whose stored settings do not load (E-T9-1).
+    pub available: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -56,6 +58,8 @@ pub struct WildcardCandidate {
     pub owner_org: Option<OrgId>,
     pub pattern: String,
     pub granted: bool,
+    /// `false` for a group whose stored settings do not load (E-T9-1); `policy` is then unused.
+    pub available: bool,
     pub policy: WildcardPolicy,
 }
 
@@ -140,17 +144,44 @@ impl Tier {
     }
 }
 
+/// The outcome of name resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolution {
+    Resolved(ResolvedModel),
+    /// The first hit is a group whose stored settings do not load (E-T9-1): resolution stops
+    /// there and the request fails with 503, never falling through to another group of the name.
+    Unavailable(ModelGroupId),
+    NotFound,
+}
+
+impl Resolution {
+    /// The group the name refers to, available or not.
+    pub fn group(&self) -> Option<ModelGroupId> {
+        match self {
+            Resolution::Resolved(r) => Some(r.group),
+            Resolution::Unavailable(id) => Some(*id),
+            Resolution::NotFound => None,
+        }
+    }
+}
+
 pub fn resolve_model_group(
     requested: &str,
     team_aliases: &BTreeMap<String, ModelGroupId>,
     caller_org: OrgId,
     candidates: &[ModelCandidate],
     wildcards: &[WildcardCandidate],
-) -> Option<ResolvedModel> {
+) -> Resolution {
     let visible = |tier: Tier, c: &ModelCandidate| tier.admits(caller_org, c.owner_org, c.granted);
-    let exact = |group| ResolvedModel {
-        group,
-        captured: None,
+    let exact = |c: &ModelCandidate| {
+        if c.available {
+            Resolution::Resolved(ResolvedModel {
+                group: c.id,
+                captured: None,
+            })
+        } else {
+            Resolution::Unavailable(c.id)
+        }
     };
     if let Some(id) = team_aliases.get(requested) {
         // An alias is team configuration, but its target may be stale or foreign: it counts only
@@ -158,8 +189,8 @@ pub fn resolve_model_group(
         // through to them.
         return candidates
             .iter()
-            .any(|c| c.id == *id && (visible(Tier::Private, c) || visible(Tier::GrantedGlobal, c)))
-            .then(|| exact(*id));
+            .find(|c| c.id == *id && (visible(Tier::Private, c) || visible(Tier::GrantedGlobal, c)))
+            .map_or(Resolution::NotFound, exact);
     }
     let exact_tier = |tier| match_tier(requested, candidates, |c| visible(tier, c)).map(exact);
     let wildcard_tier = |tier: Tier| {
@@ -169,40 +200,45 @@ pub fn resolve_model_group(
     };
     exact_tier(Tier::Private)
         .or_else(|| exact_tier(Tier::GrantedGlobal))
-        .map(Some)
         .or_else(|| wildcard_tier(Tier::Private))
         .or_else(|| wildcard_tier(Tier::GrantedGlobal))
-        .flatten()
+        .unwrap_or(Resolution::NotFound)
 }
 
 /// Within one tier an exact name beats an alias; ties go to the earlier candidate.
-fn match_tier(
+fn match_tier<'a>(
     requested: &str,
-    candidates: &[ModelCandidate],
+    candidates: &'a [ModelCandidate],
     in_tier: impl Fn(&ModelCandidate) -> bool,
-) -> Option<ModelGroupId> {
+) -> Option<&'a ModelCandidate> {
     let mut tier = candidates.iter().filter(|c| in_tier(c));
     let by_name = tier.clone().find(|c| c.name == requested);
     let by_alias = || tier.find(|c| c.aliases.iter().any(|a| a == requested));
-    by_name.or_else(by_alias).map(|c| c.id)
+    by_name.or_else(by_alias)
 }
 
-/// `None`: no pattern of the tier matches. `Some(None)`: the longest-prefix match (the earlier
-/// one on a tie) excludes the captured model; resolution stops there, as at any first hit.
+/// `None`: no pattern of the tier matches. Otherwise resolution stops at the longest-prefix
+/// match (the earlier one on a tie), even when it is unavailable or excludes the captured model.
 fn match_wildcard_tier(
     requested: &str,
     wildcards: &[WildcardCandidate],
     in_tier: impl Fn(&WildcardCandidate) -> bool,
-) -> Option<Option<ResolvedModel>> {
+) -> Option<Resolution> {
     let (winner, captured) = wildcards
         .iter()
         .filter(|w| in_tier(w))
         .filter_map(|w| capture(&w.pattern, requested).map(|captured| (w, captured)))
         .min_by_key(|(w, _)| std::cmp::Reverse(w.pattern.len()))?;
-    Some(winner.policy.admits(captured).then(|| ResolvedModel {
-        group: winner.id,
-        captured: Some(captured.to_owned()),
-    }))
+    Some(if !winner.available {
+        Resolution::Unavailable(winner.id)
+    } else if winner.policy.admits(captured) {
+        Resolution::Resolved(ResolvedModel {
+            group: winner.id,
+            captured: Some(captured.to_owned()),
+        })
+    } else {
+        Resolution::NotFound
+    })
 }
 
 /// The non-empty remainder after a pattern's literal prefix; a pattern without its trailing `*`

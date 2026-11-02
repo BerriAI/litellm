@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use litellm_domain::admission::models::{
-    Discover, ModelGroupKind, UnknownModelPolicy, WildcardPolicy,
+    Discover, ModelCandidate, ModelGroupKind, Resolution, UnknownModelPolicy, WildcardCandidate,
+    WildcardPolicy, resolve_model_group,
 };
 use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::cache::CachePolicy;
@@ -11,7 +12,7 @@ use litellm_domain::router::policy::{DeploymentParams, Endpoint, RoutingPolicy};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
-use litellm_ports::config::{ModelGroupRow, SnapshotError, SnapshotSource};
+use litellm_ports::config::{GroupSettings, ModelGroupRow, SnapshotError, SnapshotSource};
 use litellm_test_suite::pg::{TestDb, sqlstate, test_pool_sizes};
 use litellm_test_suite::tenant::{GroupPolicy, ModelFixture};
 use litellm_util::secret::SecretValue;
@@ -214,11 +215,13 @@ async fn group_and_deployment_policies_roundtrip() {
                 name: "ollama/*".to_owned(),
                 version: 1,
                 aliases: Vec::new(),
-                admission: GroupAdmission::default(),
                 kind: ModelGroupKind::Wildcard,
-                routing: policy.routing.clone(),
-                cache: policy.cache,
-                wildcard: Some(wildcard_policy()),
+                settings: Some(GroupSettings {
+                    admission: GroupAdmission::default(),
+                    routing: policy.routing.clone(),
+                    cache: policy.cache,
+                    wildcard: Some(wildcard_policy()),
+                }),
             }]
         );
         let [d] = full.global.deployments.as_slice() else {
@@ -241,13 +244,16 @@ async fn group_and_deployment_policies_roundtrip() {
             panic!("one org group expected")
         };
         assert_eq!(
-            (g.id, g.kind, &g.routing, g.cache, &g.wildcard),
+            (g.id, g.kind, &g.settings),
             (
                 private,
                 ModelGroupKind::Exact,
-                &RoutingPolicy::default(),
-                CachePolicy::default(),
-                &None
+                &Some(GroupSettings {
+                    admission: GroupAdmission::default(),
+                    routing: RoutingPolicy::default(),
+                    cache: CachePolicy::default(),
+                    wildcard: None,
+                })
             )
         );
         let [od] = oc.deployments.as_slice() else {
@@ -353,8 +359,44 @@ async fn invalid_policy_json_isolates_entry() {
         ];
 
         let full = h.source.load_full().await.unwrap();
-        let groups: Vec<ModelGroupId> = full.global.model_groups.iter().map(|g| g.id).collect();
-        assert_eq!(groups, [good]);
+        let available: Vec<ModelGroupId> = full
+            .global
+            .model_groups
+            .iter()
+            .filter(|g| g.settings.is_some())
+            .map(|g| g.id)
+            .collect();
+        assert_eq!(available, [good]);
+        let mut placeholders: Vec<(ModelGroupId, &str, ModelGroupKind)> = full
+            .global
+            .model_groups
+            .iter()
+            .filter(|g| g.settings.is_none())
+            .map(|g| (g.id, g.name.as_str(), g.kind))
+            .collect();
+        placeholders.sort_by_key(|p| p.0);
+        let mut expected: Vec<(ModelGroupId, &str, ModelGroupKind)> = bad_groups
+            .iter()
+            .zip([
+                "typo",
+                "zero-ttl",
+                "hedge",
+                "gpt-*",
+                "star*",
+                "openai/gpt-*-x*",
+            ])
+            .zip([
+                ModelGroupKind::Exact,
+                ModelGroupKind::Exact,
+                ModelGroupKind::Exact,
+                ModelGroupKind::Wildcard,
+                ModelGroupKind::Exact,
+                ModelGroupKind::Wildcard,
+            ])
+            .map(|((id, name), kind)| (*id, name, kind))
+            .collect();
+        expected.sort_by_key(|p| p.0);
+        assert_eq!(placeholders, expected);
         let deployments: Vec<DeploymentId> = full.global.deployments.iter().map(|d| d.id).collect();
         assert_eq!(deployments, [good_dep]);
         assert!(full.orgs[&org].deployments.is_empty());
@@ -382,7 +424,7 @@ async fn invalid_policy_json_isolates_entry() {
             .await
             .unwrap();
         let global = partial.global.unwrap();
-        assert_eq!(global.model_groups.len(), 1);
+        assert_eq!(global.model_groups, full.global.model_groups);
         assert_eq!(global.deployments.len(), 1);
         h.close().await;
     })
@@ -514,6 +556,95 @@ async fn team_alias_to_wildcard_group_fails_decode() {
         assert_eq!(
             full.orgs[&org].teams[0].model_aliases,
             BTreeMap::from([("fast".to_owned(), "gpt-4o".to_owned())])
+        );
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn isolated_group_keeps_its_name_in_resolution() {
+    bounded(async {
+        let h = harness("snapshot_p3_isolated_name").await;
+        let org = h.org("shadow").await;
+        h.exact(None, "gpt-4o").await;
+        let wildcard = ModelFixture::group(
+            &h.pool,
+            None,
+            "*",
+            ModelGroupKind::Wildcard,
+            &GroupPolicy {
+                wildcard: Some(WildcardPolicy::default()),
+                ..GroupPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+        let broken_private = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO model_groups (id, owner_org, name, cache_policy) \
+             VALUES ($1, $2, 'gpt-4o', '{\"ttl_s\": 0}')",
+            to_uuid(broken_private),
+            to_uuid(org.ulid())
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let broken_global = h
+            .raw_group(
+                "claude",
+                "exact",
+                json!({"retry": {"base": 1}}),
+                json!({}),
+                None,
+            )
+            .await;
+
+        let full = h.source.load_full().await.unwrap();
+        let groups = || {
+            full.global
+                .model_groups
+                .iter()
+                .chain(&full.orgs[&org].model_groups)
+        };
+        let exacts: Vec<ModelCandidate> = groups()
+            .filter(|g| g.kind == ModelGroupKind::Exact)
+            .map(|g| ModelCandidate {
+                id: g.id,
+                owner_org: g.owner_org,
+                name: g.name.clone(),
+                aliases: g.aliases.clone(),
+                granted: true,
+                available: g.settings.is_some(),
+            })
+            .collect();
+        let wildcards: Vec<WildcardCandidate> = groups()
+            .filter(|g| g.kind == ModelGroupKind::Wildcard)
+            .map(|g| WildcardCandidate {
+                id: g.id,
+                owner_org: g.owner_org,
+                pattern: g.name.clone(),
+                granted: true,
+                available: g.settings.is_some(),
+                policy: g
+                    .settings
+                    .as_ref()
+                    .and_then(|s| s.wildcard.clone())
+                    .unwrap_or_default(),
+            })
+            .collect();
+        let resolve =
+            |name: &str| resolve_model_group(name, &BTreeMap::new(), org, &exacts, &wildcards);
+        assert_eq!(
+            resolve("gpt-4o"),
+            Resolution::Unavailable(ModelGroupId::new(broken_private)),
+            "the org's isolated group must not fall through to the global one"
+        );
+        assert_eq!(resolve("claude"), Resolution::Unavailable(broken_global));
+        assert_eq!(
+            resolve("mistral").group(),
+            Some(wildcard),
+            "an unrelated name still reaches the wildcard group"
         );
         h.close().await;
     })

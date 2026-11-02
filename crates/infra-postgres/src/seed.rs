@@ -51,10 +51,14 @@ async fn insert_model_group(
     conn: &mut PgConnection,
     row: &ModelGroupRow,
 ) -> Result<(), SeedRepoError> {
-    let admission = serde_json::to_value(&row.admission).map_err(db)?;
-    let routing = serde_json::to_value(&row.routing).map_err(db)?;
-    let cache = serde_json::to_value(row.cache).map_err(db)?;
-    let wildcard = row
+    let settings = row
+        .settings
+        .as_ref()
+        .ok_or_else(|| db(format!("seed model group `{}` has no settings", row.name)))?;
+    let admission = serde_json::to_value(&settings.admission).map_err(db)?;
+    let routing = serde_json::to_value(&settings.routing).map_err(db)?;
+    let cache = serde_json::to_value(settings.cache).map_err(db)?;
+    let wildcard = settings
         .wildcard
         .as_ref()
         .map(serde_json::to_value)

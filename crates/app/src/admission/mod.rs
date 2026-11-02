@@ -657,7 +657,8 @@ impl<'a> Group<'a> {
             .iter()
             .chain(&org.model_groups)
             .find(|g| g.id == id)
-            .map(|g| &g.admission);
+            .and_then(|g| g.settings.as_ref())
+            .map(|s| &s.admission);
         let deployments = snap
             .global
             .deployments
