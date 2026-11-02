@@ -1,0 +1,124 @@
+//! Uncertain-backlog isolation and contract pauses at admission (design §8.7, §8.2; plan D9, R8).
+//!
+//! Admission never reads the backlog inside its PostgreSQL transaction: each instance refreshes
+//! the blocked `(org, deployment)` pairs, the blocked deployments and the contract-paused
+//! deployments every `refresh` and decides in memory, so a block takes effect within one refresh.
+//! It is a safety valve, not a financial constraint. Until the first refresh, and while a refresh
+//! fails, the last loaded sets apply.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
+use litellm_domain::ids::{DeploymentId, OrgId};
+use litellm_ports::billing::{BacklogSnapshot, BillingError, BillingRepo};
+use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
+
+/// Smallest refresh period; `tokio::time::interval` rejects a zero period.
+const MIN_REFRESH: Duration = Duration::from_millis(1);
+
+/// `[billing.backlog]` settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BacklogConfig {
+    /// Uncertain operations of one organization on one deployment above which that
+    /// organization's admissions to the deployment stop (100 by default).
+    pub org_deployment_threshold: u64,
+    /// Uncertain operations on one deployment over all organizations above which every
+    /// admission to it stops (1000 by default).
+    pub platform_deployment_threshold: u64,
+    /// How often the sets are reloaded (10 s by default).
+    pub refresh: Duration,
+}
+
+/// Why an admission was blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum BacklogBlocked {
+    /// The organization's uncertain backlog on the deployment is over its threshold.
+    #[error("billing_backlog_exceeded: the organization's uncertain backlog on this deployment")]
+    Org,
+    /// The deployment's uncertain backlog over all organizations is over the platform threshold.
+    #[error("billing_backlog_exceeded: the deployment's uncertain backlog")]
+    Platform,
+    /// The deployment's hard-budget admissions are paused by a contract overage (R8).
+    #[error("deployment_contract_paused")]
+    ContractPaused,
+}
+
+/// The sets admission decides on.
+#[derive(Debug, Default)]
+struct Blocked {
+    backlog: BacklogSnapshot,
+    paused: BTreeSet<DeploymentId>,
+}
+
+/// The in-memory admission check, refreshed in the background until `shutdown`.
+#[derive(Debug, Clone)]
+pub struct BacklogGuard {
+    blocked: Arc<ArcSwap<Blocked>>,
+}
+
+impl BacklogGuard {
+    /// Starts the refresh task (its first refresh runs at once) and returns the guard.
+    pub fn spawn<R>(repo: R, cfg: BacklogConfig, shutdown: CancellationToken) -> BacklogGuard
+    where
+        R: BillingRepo + 'static,
+    {
+        let blocked = Arc::new(ArcSwap::from_pointee(Blocked::default()));
+        tokio::spawn(refresh_loop(repo, cfg, Arc::clone(&blocked), shutdown));
+        BacklogGuard { blocked }
+    }
+
+    /// Whether an admission of `org` to `deployment` may proceed. `hard_budget`: the admission
+    /// has a scope with a hard budget, the only kind a contract pause stops (R8).
+    pub fn check(
+        &self,
+        org: OrgId,
+        deployment: DeploymentId,
+        hard_budget: bool,
+    ) -> Result<(), BacklogBlocked> {
+        let blocked = self.blocked.load();
+        if blocked.backlog.blocked_deployments.contains(&deployment) {
+            return Err(BacklogBlocked::Platform);
+        }
+        if blocked.backlog.blocked_pairs.contains(&(org, deployment)) {
+            return Err(BacklogBlocked::Org);
+        }
+        if hard_budget && blocked.paused.contains(&deployment) {
+            return Err(BacklogBlocked::ContractPaused);
+        }
+        Ok(())
+    }
+}
+
+async fn refresh_loop<R: BillingRepo>(
+    repo: R,
+    cfg: BacklogConfig,
+    blocked: Arc<ArcSwap<Blocked>>,
+    shutdown: CancellationToken,
+) {
+    let mut ticker = tokio::time::interval(cfg.refresh.max(MIN_REFRESH));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            _ = ticker.tick() => {}
+        }
+        match load(&repo, &cfg).await {
+            Ok(fresh) => blocked.store(Arc::new(fresh)),
+            Err(error) => tracing::warn!(event = "billing_backlog_refresh_failed", %error),
+        }
+    }
+}
+
+async fn load<R: BillingRepo>(repo: &R, cfg: &BacklogConfig) -> Result<Blocked, BillingError> {
+    let backlog = repo
+        .backlog(
+            cfg.org_deployment_threshold,
+            cfg.platform_deployment_threshold,
+        )
+        .await?;
+    let paused = repo.contract_pauses().await?;
+    Ok(Blocked { backlog, paused })
+}

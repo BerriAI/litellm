@@ -10,16 +10,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use litellm_domain::billing::{
     BillingEvent, BillingOpState, BillingOutcome, BillingStep, ChargePolicy, Fencing,
-    OperationRole, ReservationEffect, SettlementBasis, SettlementContract, Slot, UsageOrigin,
-    fencing, transition,
+    OperationRole, ReservationEffect, SettlementBasis, SettlementContract, Slot, TakeOver,
+    UsageOrigin, fencing, take_over, transition,
 };
 use litellm_domain::cost::apply::CostBreakdown;
 use litellm_domain::cost::bound::{UpperBound, exceeds};
 use litellm_domain::cost::meter::Meter;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{
-    ApiKeyId, CatalogVersionId, DeploymentId, EndUserId, EventId, ModelGroupId, OperationId, OrgId,
-    ProjectId, RequestId, TeamId, UserId,
+    ApiKeyId, CatalogVersionId, DeploymentId, EndUserId, EventId, InstanceId, ModelGroupId,
+    OperationId, OrgId, ProjectId, RequestId, TeamId, UserId,
 };
 use litellm_domain::limits::{
     AccountBalance, AlertThreshold, BudgetPeriod, crossed_thresholds, period_start,
@@ -30,7 +30,8 @@ use litellm_domain::usage::detail::UsageDetail;
 use litellm_domain::usage::event::{UsageEvent, UsageEventStatus};
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::billing::{
-    Accrual, BillingError, Lease, SettleItem, SettleOutcome, Settled, SettledItem, SettlementBatch,
+    Accrual, BillingError, ExpireOutcome, Lease, SettleItem, SettleOutcome, Settled, SettledItem,
+    SettlementBatch,
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -38,9 +39,9 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::admit::{Account, Load, covers, insert_accounts};
-use super::{Statements, parse_state, persistence};
+use super::{BillingConfig, Statements, bump_lease, parse_state, persistence};
 use crate::error::DbError;
-use crate::ids::{from_uuid, to_uuid, ts_from_micros};
+use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros};
 
 /// What a transition carries besides its event.
 pub(super) enum Payload {
@@ -48,6 +49,8 @@ pub(super) enum Payload {
     Resolution(Resolution),
     /// Nothing: an abort before dispatch.
     Bare,
+    /// A lease expiry applied by recovery: the effect follows from the operation row alone.
+    Expiry,
 }
 
 /// A metered outcome: the usage, its cost priced under the admission's price version, and the
@@ -110,6 +113,8 @@ struct OpRow {
     event_id: Uuid,
     event_at_us: i64,
     session_id: Option<String>,
+    /// `lease_until < clock_timestamp()` under the lock (false without a lease).
+    lease_expired: bool,
 }
 
 /// A held reservation of an applied operation with its account, locked by S2 (an accrual's
@@ -242,6 +247,102 @@ pub(super) async fn transact(
     }
 }
 
+/// Recovery of one expired lease (§8.7, D8): `BEGIN` + S1 (the operation locked, with whether
+/// its lease has expired by PostgreSQL's clock) + the take-over (generation + 1 for `owner`) [+
+/// S2] + S3 [+ S4] of the `LeaseExpired` transition. The writer must still see
+/// `observed_generation` (CAS) and the domain must let recovery take the lease over
+/// (`billing::take_over`); otherwise nothing is written. Reserved → cancelled (5/1), dispatched
+/// metered → uncertain with the backlog counted by S3 (4/0), dispatched price contract →
+/// settled at its price (6/2).
+pub(super) async fn expire(
+    pool: &PgPool,
+    cfg: BillingConfig,
+    op: OperationId,
+    observed: u64,
+    owner: InstanceId,
+    n: &mut Statements,
+) -> Result<ExpireOutcome, BillingError> {
+    let ttl_us = duration_to_micros(cfg.lease_ttl).map_err(persistence)?;
+    n.sent();
+    let mut tx = pool.begin().await.map_err(persistence)?;
+    match expire_in(&mut tx, ttl_us, op, observed, owner, n).await {
+        Ok(outcome) => {
+            tx.commit().await.map_err(persistence)?;
+            Ok(outcome)
+        }
+        Err(e) => {
+            tx.rollback().await.map_err(persistence)?;
+            Err(e)
+        }
+    }
+}
+
+async fn expire_in(
+    tx: &mut Transaction<'static, Postgres>,
+    ttl_us: i64,
+    op: OperationId,
+    observed: u64,
+    owner: InstanceId,
+    n: &mut Statements,
+) -> Result<ExpireOutcome, BillingError> {
+    let id = to_uuid(op.ulid());
+    n.sent();
+    let mut row = lock_operations(tx, &[id])
+        .await?
+        .pop()
+        .ok_or(BillingError::NotFound(op))?;
+    let current = u64::try_from(row.lease_generation)
+        .map_err(|_| persistence(DbError::IntegerOutOfRange("lease_generation")))?;
+    if current != observed {
+        return Err(BillingError::StaleGeneration {
+            presented: observed,
+            current,
+        });
+    }
+    let from = parse_state(&row.state).map_err(persistence)?;
+    take_over(
+        from,
+        TakeOver::Recovery {
+            lease_expired: row.lease_expired,
+        },
+    )
+    .map_err(|e| BillingError::InvalidTransition {
+        from: e.from,
+        event: e.event,
+    })?;
+    n.sent();
+    let generation = bump_lease(tx, ttl_us, id, owner).await?;
+    row.lease_generation = i64::try_from(generation)
+        .map_err(|_| persistence(DbError::IntegerOutOfRange("lease_generation")))?;
+    let item = Item {
+        op,
+        event: BillingEvent::LeaseExpired,
+        payload: Payload::Expiry,
+    };
+    let applied = match decide(row, item, generation)? {
+        Decision::Apply(a) => *a,
+        Decision::Existing(_) => {
+            return Err(BillingError::InvalidTransition {
+                from: from.name(),
+                event: BillingEvent::LeaseExpired.name(),
+            });
+        }
+    };
+    let outcome = match applied.step.to {
+        BillingOpState::Cancelled => ExpireOutcome::Cancelled,
+        BillingOpState::Uncertain => ExpireOutcome::Uncertain,
+        BillingOpState::Settled => ExpireOutcome::SettledByContract,
+        BillingOpState::Reserved | BillingOpState::Dispatched | BillingOpState::AsyncPending => {
+            return Err(persistence(format!(
+                "a lease expiry moved {op} to {}",
+                applied.step.to.name()
+            )));
+        }
+    };
+    write(tx, &[applied], n).await?;
+    Ok(outcome)
+}
+
 async fn decide_and_write(
     tx: &mut Transaction<'static, Postgres>,
     presented: u64,
@@ -363,12 +464,6 @@ fn decide(row: OpRow, item: Item, presented: u64) -> Result<Decision, BillingErr
         event: item.event.name(),
     };
     let step = match transition(Some(from), &item.event, contract) {
-        Err(e) => {
-            return Err(BillingError::InvalidTransition {
-                from: e.from,
-                event: e.event,
-            });
-        }
         Ok(BillingOutcome::AlreadyFinal(state)) => {
             return Ok(Decision::Existing(SettledItem {
                 op: item.op,
@@ -378,17 +473,25 @@ fn decide(row: OpRow, item: Item, presented: u64) -> Result<Decision, BillingErr
                 },
             }));
         }
-        Ok(BillingOutcome::Applied(step)) => step,
+        Ok(BillingOutcome::Applied(step)) => Ok(step),
+        Err(e) => Err(BillingError::InvalidTransition {
+            from: e.from,
+            event: e.event,
+        }),
     };
+    // A writer whose lease was taken over is fenced whatever it attempts (§8.7.1): a worker
+    // settling an operation recovery made uncertain learns that its generation is stale. A
+    // writer presenting no lease (generation 0) gets the transition's verdict first.
     let current = u64::try_from(row.lease_generation)
         .map_err(|_| persistence(DbError::IntegerOutOfRange("lease_generation")))?;
     match fencing(Some(from), &item.event) {
-        Fencing::LeaseGeneration if presented != current => {
+        Fencing::LeaseGeneration if presented != current && (step.is_ok() || presented != 0) => {
             return Err(BillingError::StaleGeneration { presented, current });
         }
         Fencing::LeaseGeneration | Fencing::None | Fencing::EvidenceOnly => {}
         Fencing::PollGeneration => return Err(invalid()),
     }
+    let step = step?;
     let (effect, resolution) = match (step.to, step.effect, item.payload) {
         (BillingOpState::Settled, ReservationEffect::ConvertToSettled, Payload::Usage(m)) => (
             Effect::Settle(Box::new(settlement(&row, step.basis, contract, *m)?)),
@@ -409,9 +512,18 @@ fn decide(row: OpRow, item: Item, presented: u64) -> Result<Decision, BillingErr
             },
             None,
         ),
-        (BillingOpState::Cancelled, ReservationEffect::Release, Payload::Bare) => {
-            (Effect::Release, None)
+        (
+            BillingOpState::Cancelled,
+            ReservationEffect::Release,
+            Payload::Bare | Payload::Expiry,
+        ) => (Effect::Release, None),
+        (BillingOpState::Uncertain, ReservationEffect::Keep, Payload::Expiry) => {
+            (Effect::Uncertain { evidence: None }, None)
         }
+        (BillingOpState::Settled, ReservationEffect::ConvertToSettled, Payload::Expiry) => (
+            Effect::Settle(Box::new(contract_settlement(&row, step.basis, contract)?)),
+            None,
+        ),
         (BillingOpState::Cancelled, ReservationEffect::Release, Payload::Resolution(r))
             if r.verified.is_none() =>
         {
@@ -506,32 +618,76 @@ fn settlement(
 /// A manual resolution at `verified`: no basis, a `resolved` event of the operation's model group
 /// and deployment with no metered usage. Only such an operation can be resolved to an amount.
 fn resolved(row: &OpRow, verified: Money) -> Result<Settlement, BillingError> {
-    let kind: ResourceKind = parse(&row.resource_kind, "billing_operations.resource_kind")?;
-    let (ResourceKind::ModelGroup, Some(deployment)) = (kind, row.deployment_id) else {
-        return Err(BillingError::InvalidBatch(
-            "only a model-group operation with a deployment resolves to an amount",
-        ));
-    };
-    let group = ModelGroupId::new(from_uuid(row.resource_id));
     Ok(Settlement {
-        detail: UsageDetail::Llm {
-            requested_group: group,
-            served_group: group,
-            deployment: DeploymentId::new(from_uuid(deployment)),
-            provider: row.provider.clone().unwrap_or_default(),
-            usage: Usage::default(),
-            cache_hit: false,
-        },
-        cost: CostBreakdown {
-            total: verified,
-            lines: Vec::new(),
-            price_missing: BTreeSet::new(),
-            price_tier_fallback: BTreeSet::new(),
-            price_version: admitted_version(row)?,
-        },
+        detail: row_detail(
+            row,
+            "only a model-group operation with a deployment resolves to an amount",
+        )?,
+        cost: row_cost(row, verified)?,
         evidence: None,
         status: UsageEventStatus::Resolved,
         overage: Vec::new(),
+    })
+}
+
+/// A price contract whose lease expired after dispatch (§8.7.1 write-back): settled by recovery
+/// at the price-table amount the operation was admitted with (its `upper_bound`), on the basis
+/// the domain transition records (`Authoritative`), never re-derived. The spend event carries
+/// the operation's model group and deployment with no metered usage.
+fn contract_settlement(
+    row: &OpRow,
+    basis: Option<SettlementBasis>,
+    contract: SettlementContract,
+) -> Result<Settlement, BillingError> {
+    if contract != SettlementContract::PriceContract {
+        return Err(BillingError::InvalidTransition {
+            from: BillingOpState::Dispatched.name(),
+            event: BillingEvent::LeaseExpired.name(),
+        });
+    }
+    let detail = row_detail(
+        row,
+        "only a model-group operation with a deployment settles its price contract on expiry",
+    )?;
+    let evidence = serde_json::json!({ "settled_by": "lease_expired" });
+    settlement(
+        row,
+        basis,
+        contract,
+        Metered {
+            detail,
+            cost: row_cost(row, Money::new(row.upper_bound))?,
+            evidence: Some(evidence),
+        },
+    )
+}
+
+/// The usage detail of a model-group operation with a deployment, built from its row with no
+/// metered usage; other operations cannot be described from the row (`InvalidBatch(why)`).
+fn row_detail(row: &OpRow, why: &'static str) -> Result<UsageDetail, BillingError> {
+    let kind: ResourceKind = parse(&row.resource_kind, "billing_operations.resource_kind")?;
+    let (ResourceKind::ModelGroup, Some(deployment)) = (kind, row.deployment_id) else {
+        return Err(BillingError::InvalidBatch(why));
+    };
+    let group = ModelGroupId::new(from_uuid(row.resource_id));
+    Ok(UsageDetail::Llm {
+        requested_group: group,
+        served_group: group,
+        deployment: DeploymentId::new(from_uuid(deployment)),
+        provider: row.provider.clone().unwrap_or_default(),
+        usage: Usage::default(),
+        cache_hit: false,
+    })
+}
+
+/// A cost of `total` without price lines under the operation's admission price version.
+fn row_cost(row: &OpRow, total: Money) -> Result<CostBreakdown, BillingError> {
+    Ok(CostBreakdown {
+        total,
+        lines: Vec::new(),
+        price_missing: BTreeSet::new(),
+        price_tier_fallback: BTreeSet::new(),
+        price_version: admitted_version(row)?,
     })
 }
 
@@ -550,7 +706,8 @@ async fn lock_operations(
                   o.resource_kind, o.resource_id, o.deployment_id, o.provider,
                   o.catalog_version_id, o.overrides_revision, o.upper_bound, o.bound_units,
                   o.event_id, (extract(epoch FROM o.event_at) * 1000000)::bigint AS "event_at_us!",
-                  o.session_id
+                  o.session_id,
+                  COALESCE(o.lease_until < clock_timestamp(), false) AS "lease_expired!"
              FROM billing_operations o
              LEFT JOIN billing_operations p ON p.id = o.parent_operation_id
             WHERE o.id = ANY($1)
@@ -1628,6 +1785,7 @@ async fn create_accrual(
             event_id,
             event_at_us,
             session_id: None,
+            lease_expired: false,
         })));
     }
     let (state, amount, op) = match (

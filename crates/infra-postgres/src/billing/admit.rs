@@ -24,9 +24,9 @@ use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use super::Statements;
+use super::{BillingConfig, Statements};
 use crate::error::DbError;
-use crate::ids::{from_uuid, to_uuid, ts_from_micros};
+use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros};
 
 /// Column arrays of the batch's operations for S1, in batch order.
 #[derive(Default)]
@@ -225,6 +225,7 @@ enum S1Outcome {
 
 pub(super) async fn admit(
     pool: &PgPool,
+    cfg: BillingConfig,
     b: AdmissionBatch,
     n: &mut Statements,
 ) -> Result<Admitted, AdmitError> {
@@ -233,10 +234,11 @@ pub(super) async fn admit(
     }
     let coverage = validate(&b)?;
     let cols = OpColumns::of(&b)?;
+    let ttl_us = duration_to_micros(cfg.lease_ttl).map_err(persistence)?;
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;
     n.sent();
-    let (outcome, admitted) = match s1(&mut tx, &b, &cols).await {
+    let (outcome, admitted) = match s1(&mut tx, &b, &cols, ttl_us).await {
         Ok(found) => found,
         Err(e) => return rollback(tx, e).await,
     };
@@ -283,10 +285,13 @@ async fn rollback<T>(tx: Transaction<'static, Postgres>, e: AdmitError) -> Resul
 /// S1: creates every operation of the batch, or reads it back. One statement: the archive fence
 /// (pruned to the request's ULID month), the root anchor (`PeriodAnchor::Root`), parent lookup
 /// and the insert in operation-key order (concurrent identical batches lock rows in one order).
+/// A new operation's lease runs `ttl_us` from PostgreSQL's clock (D7): a reserved operation
+/// whose gateway stops renewing it is cancelled by recovery (D8).
 async fn s1(
     tx: &mut Transaction<'static, Postgres>,
     b: &AdmissionBatch,
     c: &OpColumns,
+    ttl_us: i64,
 ) -> Result<(S1Outcome, Vec<AdmittedOp>), AdmitError> {
     let a = &b.attribution;
     let request = to_uuid(b.request_id.ulid());
@@ -343,12 +348,14 @@ async fn s1(
                 parent_operation_id, charge_policy, origin, settlement_contract, state,
                 org_id, team_id, project_id, key_id, user_id, end_user_id, membership_id, tags,
                 tag_ids, resource_kind, resource_id, deployment_id, provider, catalog_version_id,
-                overrides_revision, upper_bound, bound_units, period_anchor, event_id, event_at)
+                overrides_revision, upper_bound, bound_units, period_anchor, event_id, event_at,
+                lease_until)
              SELECT w.id, $1, w.attempt_index, w.part_index, w.slot, w.role, w.attached_role,
                     p.parent_id, w.charge_policy, w.origin, w.settlement_contract, 'reserved',
                     $26, $27, $28, $29, $30, $31, $32, $33, $34, w.resource_kind, w.resource_id,
                     w.deployment_id, w.provider, w.catalog_version_id, w.overrides_revision,
-                    w.upper_bound, w.bound_units, anchor.at, w.event_id, transaction_timestamp()
+                    w.upper_bound, w.bound_units, anchor.at, w.event_id, transaction_timestamp(),
+                    clock_timestamp() + $35::bigint * interval '1 microsecond'
                FROM want w JOIN parents p ON p.ord = w.ord CROSS JOIN anchor
               WHERE anchor.at IS NOT NULL
                 AND NOT EXISTS (SELECT 1 FROM fenced)
@@ -403,7 +410,8 @@ async fn s1(
         a.end_user.map(|id| to_uuid(id.ulid())),
         a.membership.map(|id| to_uuid(id.ulid())),
         &tags,
-        &tag_ids
+        &tag_ids,
+        ttl_us
     )
     .fetch_all(&mut **tx)
     .await

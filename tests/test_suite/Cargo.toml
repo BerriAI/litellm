@@ -20,6 +20,11 @@ harness = true
 name = "bench_hot_account"
 path = "bin/bench_hot_account.rs"
 
+# The billing crash-point driver (plan D10).
+[[bin]]
+name = "billing_probe"
+path = "bin/billing_probe.rs"
+
 [dependencies]
 serde_json.workspace = true
 thiserror.workspace = true

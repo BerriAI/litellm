@@ -1,6 +1,13 @@
 //! The billing service of the call pipeline (design §8.7, §8.7.1, §8.18.1; plan D25, D33):
 //! admission, dispatch, settlement by call end (the settlement-basis matrix), partial evidence
-//! (M1) and manual resolution behind `billing:resolve` (R10) over one [`BillingRepo`].
+//! (M1) and manual resolution behind `billing:resolve` (R10) over one [`BillingRepo`]; leases
+//! ([`lease`]) and the recovery of expired ones ([`recovery`], D7, D8).
+
+pub mod lease;
+pub mod recovery;
+
+pub use lease::{ConfigError, LeaseKeeper, LeaseKeeperHandle, LeaseSettings, validate};
+pub use recovery::{RecoveryConfig, RecoveryLoop, worker_is_gone};
 
 use std::collections::BTreeSet;
 

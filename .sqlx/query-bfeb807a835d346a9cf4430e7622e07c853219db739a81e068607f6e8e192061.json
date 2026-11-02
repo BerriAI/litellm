@@ -1,0 +1,59 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, state, settlement_contract, lease_generation, lease_owner, org_id,\n                deployment_id\n           FROM billing_operations\n          WHERE state = ANY($1) AND lease_until < clock_timestamp()\n          ORDER BY lease_until\n          LIMIT $2\n            FOR UPDATE SKIP LOCKED",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "state",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "settlement_contract",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "lease_generation",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "lease_owner",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 5,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 6,
+        "name": "deployment_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "bfeb807a835d346a9cf4430e7622e07c853219db739a81e068607f6e8e192061"
+}

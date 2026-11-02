@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT o.id, o.state, o.settlement_contract, o.lease_generation, o.settled_amount,\n                  o.request_id, o.attempt_index, o.part_index, o.slot, o.role, o.attached_role,\n                  o.origin, o.charge_policy, o.parent_operation_id,\n                  p.request_id AS \"parent_request_id?\", o.org_id, o.team_id, o.project_id,\n                  o.key_id, o.user_id, o.end_user_id, o.membership_id, o.tags, o.tag_ids,\n                  o.resource_kind, o.resource_id, o.deployment_id, o.provider,\n                  o.catalog_version_id, o.overrides_revision, o.upper_bound, o.bound_units,\n                  o.event_id, (extract(epoch FROM o.event_at) * 1000000)::bigint AS \"event_at_us!\",\n                  o.session_id\n             FROM billing_operations o\n             LEFT JOIN billing_operations p ON p.id = o.parent_operation_id\n            WHERE o.id = ANY($1)\n            ORDER BY o.id\n              FOR UPDATE OF o",
+  "query": "SELECT o.id, o.state, o.settlement_contract, o.lease_generation, o.settled_amount,\n                  o.request_id, o.attempt_index, o.part_index, o.slot, o.role, o.attached_role,\n                  o.origin, o.charge_policy, o.parent_operation_id,\n                  p.request_id AS \"parent_request_id?\", o.org_id, o.team_id, o.project_id,\n                  o.key_id, o.user_id, o.end_user_id, o.membership_id, o.tags, o.tag_ids,\n                  o.resource_kind, o.resource_id, o.deployment_id, o.provider,\n                  o.catalog_version_id, o.overrides_revision, o.upper_bound, o.bound_units,\n                  o.event_id, (extract(epoch FROM o.event_at) * 1000000)::bigint AS \"event_at_us!\",\n                  o.session_id,\n                  COALESCE(o.lease_until < clock_timestamp(), false) AS \"lease_expired!\"\n             FROM billing_operations o\n             LEFT JOIN billing_operations p ON p.id = o.parent_operation_id\n            WHERE o.id = ANY($1)\n            ORDER BY o.id\n              FOR UPDATE OF o",
   "describe": {
     "columns": [
       {
@@ -177,6 +177,11 @@
         "ordinal": 34,
         "name": "session_id",
         "type_info": "Text"
+      },
+      {
+        "ordinal": 35,
+        "name": "lease_expired!",
+        "type_info": "Bool"
       }
     ],
     "parameters": {
@@ -219,8 +224,9 @@
       false,
       false,
       null,
-      true
+      true,
+      null
     ]
   },
-  "hash": "91a711c6b1875af13dbd891fb3be8c5a05431cf9b0b0a49621ff93914ef56ff8"
+  "hash": "72b658aeb4bd7ed4ceebe894172ef837b654fffaf433064f4cd41ec2571f954a"
 }
