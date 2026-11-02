@@ -17,6 +17,7 @@ pub mod limits;
 pub mod models;
 pub mod ops;
 pub mod partitions;
+pub mod provider;
 pub mod secrets;
 pub mod tenancy;
 pub mod tokenizer;

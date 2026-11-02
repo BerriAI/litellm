@@ -2285,6 +2285,7 @@ name = "litellm-infra-http"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "futures-util",
  "hex",
  "http",
  "ipnet",
@@ -2350,6 +2351,18 @@ dependencies = [
 [[package]]
 name = "litellm-infra-providers-core"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http",
+ "jiff",
+ "litellm-domain",
+ "litellm-infra-http",
+ "litellm-ports",
+ "litellm-util",
+ "tokio",
+ "tokio-util",
+]
 
 [[package]]
 name = "litellm-infra-providers-google"
@@ -2438,16 +2451,22 @@ name = "litellm-ports"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "futures-util",
  "hex",
+ "http",
  "jiff",
  "litellm-domain",
+ "litellm-protocol",
  "litellm-util",
  "rust_decimal",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-util",
+ "tracing",
  "ulid",
+ "url",
  "zeroize",
 ]
 
@@ -2523,6 +2542,7 @@ dependencies = [
  "litellm-infra-cloud-auth",
  "litellm-infra-http",
  "litellm-infra-postgres",
+ "litellm-infra-providers-core",
  "litellm-infra-redis",
  "litellm-infra-secrets",
  "litellm-infra-telemetry",

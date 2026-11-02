@@ -5,6 +5,7 @@
 pub mod billing;
 pub mod catalog_fixture;
 pub mod env;
+pub mod faults;
 pub mod http_fixture;
 pub mod live;
 pub mod pg;
