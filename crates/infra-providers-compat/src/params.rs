@@ -34,6 +34,8 @@ pub trait ParamTarget: Serialize {
     const NUMERIC: &'static [&'static str];
     /// Documented parameters the type keeps in `extra` rather than naming a field.
     const DOCUMENTED_EXTRA: &'static [&'static str];
+    /// The integer fields that can carry an output cap.
+    const CAP_FIELDS: &'static [&'static str];
 
     /// Whether `value` fits parameter `name`; an `extra` parameter takes any value.
     fn accepts(name: &str, value: &toml::Value) -> bool;
@@ -42,6 +44,8 @@ pub trait ParamTarget: Serialize {
     fn remove(&mut self, name: &str) -> bool;
     fn number(&self, name: &str) -> Option<f64>;
     fn set(&mut self, name: &str, value: &toml::Value) -> bool;
+    /// The value of cap field `name`, read as the integer it is.
+    fn cap(&self, name: &str) -> Option<u64>;
 }
 
 macro_rules! param_target {
@@ -49,7 +53,8 @@ macro_rules! param_target {
         $req:ty, $protocol:expr,
         params { $($field:ident: $ty:ty),* $(,)? },
         numeric [$($num:literal),* $(,)?],
-        extra [$($extra:literal),* $(,)?] $(,)?
+        extra [$($extra:literal),* $(,)?],
+        cap [$($cap:ident),* $(,)?] $(,)?
     ) => {
         impl ParamTarget for $req {
             const PROTOCOL: SpecProtocol = $protocol;
@@ -57,6 +62,14 @@ macro_rules! param_target {
             const PARAMS: &'static [&'static str] = &[$(stringify!($field)),*];
             const NUMERIC: &'static [&'static str] = &[$($num),*];
             const DOCUMENTED_EXTRA: &'static [&'static str] = &[$($extra),*];
+            const CAP_FIELDS: &'static [&'static str] = &[$(stringify!($cap)),*];
+
+            fn cap(&self, name: &str) -> Option<u64> {
+                match name {
+                    $(stringify!($cap) => self.$cap,)*
+                    _ => None,
+                }
+            }
 
             fn accepts(name: &str, value: &toml::Value) -> bool {
                 match name {
@@ -130,6 +143,7 @@ param_target!(
         "top_logprobs", "presence_penalty", "frequency_penalty",
     ],
     extra ["verbosity", "prompt_cache_key", "safety_identifier", "functions", "function_call"],
+    cap [max_tokens, max_completion_tokens],
 );
 
 param_target!(
@@ -145,6 +159,7 @@ param_target!(
         "frequency_penalty", "best_of", "seed",
     ],
     extra [],
+    cap [max_tokens],
 );
 
 param_target!(
@@ -152,6 +167,7 @@ param_target!(
     params { encoding_format: embeddings::EncodingFormat, dimensions: u32, user: String },
     numeric ["dimensions"],
     extra [],
+    cap [],
 );
 
 param_target!(
@@ -167,6 +183,7 @@ param_target!(
     },
     numeric ["temperature", "top_p", "max_output_tokens", "max_tool_calls"],
     extra ["top_logprobs", "prompt"],
+    cap [max_output_tokens],
 );
 
 param_target!(
@@ -181,6 +198,7 @@ param_target!(
     },
     numeric ["temperature", "top_k", "top_p"],
     extra [],
+    cap [],
 );
 
 /// The static parameter facts of one protocol, for the validator.
@@ -189,6 +207,7 @@ pub(crate) struct ParamShape {
     pub(crate) params: &'static [&'static str],
     pub(crate) numeric: &'static [&'static str],
     pub(crate) extra: &'static [&'static str],
+    pub(crate) cap: &'static [&'static str],
     pub(crate) accepts: fn(&str, &toml::Value) -> bool,
 }
 
@@ -199,6 +218,7 @@ impl ParamShape {
             params: R::PARAMS,
             numeric: R::NUMERIC,
             extra: R::DOCUMENTED_EXTRA,
+            cap: R::CAP_FIELDS,
             accepts: R::accepts,
         }
     }
@@ -233,7 +253,9 @@ impl ParamShape {
 /// table, rename sources and model rules) intersected with `matrix`, less the deployment's
 /// `params_remove`, so neither the caller's matrix nor the deployment can widen the spec.
 /// Unsupported parameters go through `ParamMatrix::check` under `policy` (`n` is never
-/// dropped). When a rename source and its target are both present, the target is dropped.
+/// dropped). The output cap and its rename sources are refused like `n` under every policy:
+/// dropping one would let the upstream generate past the bounded cap (E-T11-1 ①). When a
+/// rename source and its target are both present, the target is dropped.
 pub fn apply<R: ParamTarget>(
     spec: &ValidatedSpec,
     model: &str,
@@ -253,6 +275,10 @@ pub fn apply<R: ParamTarget>(
     let present = req.present();
     let names: Vec<&str> = present.iter().map(String::as_str).collect();
     let mut dropped = effective.check(&names, policy)?;
+    let aliases = spec.cap_aliases(R::PROTOCOL);
+    if let Some(cap) = dropped.iter().find(|name| aliases.contains(&name.as_str())) {
+        return Err(UnsupportedParam { name: cap.clone() });
+    }
     dropped.iter().for_each(|name| {
         req.remove(name);
     });
