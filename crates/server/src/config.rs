@@ -915,6 +915,11 @@ impl AuthSection {
 const BILLING_LEASE_TTL: &str = "billing.lease_ttl";
 const BILLING_ACCRUAL_LOOKBACK_DAYS: &str = "billing.accrual_lookback_days";
 const BILLING_RECONCILIATION_SLA: &str = "billing.retention.reconciliation_sla";
+const BILLING_PARTITION_LOCK_TIMEOUT: &str = "billing.partition_lock_timeout";
+/// Largest `lock_timeout` PostgreSQL accepts, in milliseconds (`INT_MAX`).
+const PG_MAX_LOCK_TIMEOUT_MS: u128 = 2_147_483_647;
+/// Largest `billing.retention.spend_events`: 100 years.
+const MAX_RETENTION_MONTHS: u32 = 1200;
 
 /// `[billing]` (design §8.7, §8.7.1, §8.16; plan D7–D9, D23, E-T12-1, E-T22-1).
 ///
@@ -936,7 +941,8 @@ pub(crate) struct BillingSection {
     /// UTC days a fixed-cost accrual may reach back: the PTU job's lookback and the ledger's
     /// accrual window are this one value (E-T22-1).
     pub(crate) accrual_lookback_days: u32,
-    /// `lock_timeout` of the partition DDL transactions (E-T12-1).
+    /// `lock_timeout` of the partition DDL transactions (E-T12-1): whole milliseconds, 1 ms to
+    /// 2147483647 ms (the PostgreSQL limit).
     #[serde(deserialize_with = "de_duration")]
     pub(crate) partition_lock_timeout: Duration,
     backlog: BacklogSection,
@@ -959,9 +965,20 @@ impl Default for BillingSection {
 }
 
 impl BillingSection {
-    /// The cross-key rules: `lease_ttl > pg_failover_rto` (D7) and an accrual lookback that
-    /// stays younger than the archive fence age (E-T12-1). Errors name the key, never a value.
+    /// The cross-key rules: `lease_ttl > pg_failover_rto` (D7), an accrual lookback that stays
+    /// younger than the archive fence age (E-T12-1) and a partition `lock_timeout` PostgreSQL
+    /// takes as given (whole milliseconds, 1 ms to `INT_MAX` ms). Errors name the key, never a
+    /// value.
     fn check(&self) -> Result<(), ConfigError> {
+        let lock_timeout = self.partition_lock_timeout;
+        if !lock_timeout.subsec_nanos().is_multiple_of(1_000_000)
+            || !(1..=PG_MAX_LOCK_TIMEOUT_MS).contains(&lock_timeout.as_millis())
+        {
+            return Err(invalid(
+                BILLING_PARTITION_LOCK_TIMEOUT,
+                "must be a whole number of milliseconds from 1ms to 2147483647ms",
+            ));
+        }
         validate_lease(&self.lease_settings()).map_err(|error| match error {
             LeaseConfigError::LeaseTtlNotAboveRto { .. } => invalid(
                 BILLING_LEASE_TTL,
@@ -1320,17 +1337,18 @@ fn de_signed_duration<'de, D: Deserializer<'de>>(d: D) -> Result<SignedDuration,
         .map_err(|_| de::Error::custom("duration is too large"))
 }
 
-/// A whole number of months, at least one: `"13 months"` (or `"1 month"`).
+/// A whole number of months from 1 to [`MAX_RETENTION_MONTHS`]: `"13 months"` (or `"1 month"`).
 fn de_months<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     let raw = String::deserialize(d)?;
-    let invalid = || de::Error::custom("invalid month count (a form such as \"13 months\")");
+    let invalid =
+        || de::Error::custom("invalid month count (1 to 1200, a form such as \"13 months\")");
     let count = raw
         .trim()
         .strip_suffix("months")
         .or_else(|| raw.trim().strip_suffix("month"))
         .ok_or_else(invalid)?;
     match count.trim().parse::<u32>() {
-        Ok(months) if months > 0 => Ok(months),
+        Ok(months) if (1..=MAX_RETENTION_MONTHS).contains(&months) => Ok(months),
         _ => Err(invalid()),
     }
 }

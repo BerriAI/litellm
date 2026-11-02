@@ -9,12 +9,14 @@
 //! (the outbox also deduplicates across instances), written off the refresh and the request path.
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use litellm_domain::ids::{DeploymentId, OrgId};
 use litellm_ports::billing::{AdmissionAlert, BacklogSnapshot, BillingError, BillingRepo};
+use tokio::task::{JoinError, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
@@ -63,19 +65,20 @@ pub struct BacklogGuard {
 }
 
 impl BacklogGuard {
-    /// Starts the refresh task (its first refresh runs at once) and returns the guard.
-    pub fn spawn<R>(repo: R, cfg: BacklogConfig, shutdown: CancellationToken) -> BacklogGuard
+    /// The guard and its refresh task, which the caller runs (and owns) until `shutdown`: its
+    /// first refresh runs at once. The task owns the alert writes it starts: on `shutdown` it
+    /// waits for them before it returns, and dropping (aborting) it aborts them.
+    pub fn new<R>(
+        repo: R,
+        cfg: BacklogConfig,
+        shutdown: CancellationToken,
+    ) -> (BacklogGuard, impl Future<Output = ()> + Send + 'static)
     where
         R: BillingRepo + 'static,
     {
         let blocked = Arc::new(ArcSwap::from_pointee(Blocked::default()));
-        tokio::spawn(refresh_loop(
-            Arc::new(repo),
-            cfg,
-            Arc::clone(&blocked),
-            shutdown,
-        ));
-        BacklogGuard { blocked }
+        let refresh = refresh_loop(Arc::new(repo), cfg, Arc::clone(&blocked), shutdown);
+        (BacklogGuard { blocked }, refresh)
     }
 
     /// Whether an admission of `org` to `deployment` may proceed. `hard_budget`: the admission
@@ -109,21 +112,36 @@ async fn refresh_loop<R: BillingRepo + 'static>(
     let mut ticker = tokio::time::interval(cfg.refresh.max(MIN_REFRESH));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let alerted = Arc::new(Mutex::new(Alerted::default()));
+    // Alert writes run off the refresh; dropping the set aborts the ones still running.
+    let mut writes = JoinSet::new();
     loop {
         tokio::select! {
-            () = shutdown.cancelled() => return,
+            () = shutdown.cancelled() => break,
             _ = ticker.tick() => {}
+        }
+        while let Some(done) = writes.try_join_next() {
+            report_write(done);
         }
         match load(&*repo, &cfg).await {
             Ok(fresh) => {
                 let new = lock(&alerted).new_subjects(alerts(&fresh.backlog));
                 blocked.store(Arc::new(fresh));
                 if !new.is_empty() {
-                    tokio::spawn(write_alerts(Arc::clone(&repo), Arc::clone(&alerted), new));
+                    writes.spawn(write_alerts(Arc::clone(&repo), Arc::clone(&alerted), new));
                 }
             }
             Err(error) => tracing::warn!(event = "billing_backlog_refresh_failed", %error),
         }
+    }
+    while let Some(done) = writes.join_next().await {
+        report_write(done);
+    }
+}
+
+/// Logs an alert write task that panicked.
+fn report_write(done: Result<(), JoinError>) {
+    if let Err(error) = done {
+        tracing::error!(event = "uncertain_backlog_alert_task_failed", %error);
     }
 }
 

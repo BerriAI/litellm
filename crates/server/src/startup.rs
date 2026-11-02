@@ -105,7 +105,10 @@ const END_USER_CACHE_TTL: Duration = Duration::from_secs(60);
 /// End users cached per instance.
 const END_USER_CACHE_CAPACITY: u64 = 100_000;
 /// Due keys the key lifecycle job reads per page.
-const KEY_LIFECYCLE_BATCH: u32 = 500;
+const KEY_LIFECYCLE_BATCH: NonZeroU32 = match NonZeroU32::new(500) {
+    Some(batch) => batch,
+    None => NonZeroU32::MIN,
+};
 
 /// Process exit codes (plan D30).
 #[derive(Debug, Clone, Copy)]
@@ -770,6 +773,8 @@ fn scheduler(
         max_bytes: retention.spend_events_max_bytes.map(NonZeroU64::get),
         month_margin: retention.month_margin,
     }));
+    // `archive_age` and `PtuAccrual::new` repeat checks `bootstrap_config` already passed; their
+    // errors cannot occur here and are mapped only because the types are fallible.
     let older_than =
         cfg.billing
             .archive_age()
@@ -784,7 +789,7 @@ fn scheduler(
         clock: SystemClock,
         ids: UlidGen,
         policy: cfg.keys.rotation_policy(),
-        batch: NonZeroU32::new(KEY_LIFECYCLE_BATCH).unwrap_or(NonZeroU32::MIN),
+        batch: KEY_LIFECYCLE_BATCH,
     }));
     let ptu = PtuAccrual::new(
         billing.clone(),
@@ -800,7 +805,9 @@ fn scheduler(
 
 /// Billing recovery (a local loop, D8) and the uncertain-backlog guard (D9) on the roles that
 /// admit requests. The guard's admission check is consumed by the P3 request path; until then
-/// its refresh still records the `uncertain_backlog` alerts. Both stop with the background tasks.
+/// the guard handle is dropped and only its refresh runs, recording the `uncertain_backlog`
+/// alerts. The recovery loop and the refresh (which owns its alert writes) are background tasks:
+/// joined on shutdown within the grace period, aborted after it.
 fn billing_loops(
     cfg: &BootstrapConfig,
     billing: PgBillingRepo,
@@ -813,7 +820,9 @@ fn billing_loops(
         return;
     }
     let Tasks { stop, set } = tasks;
-    BacklogGuard::spawn(billing.clone(), cfg.billing.backlog_config(), stop.clone());
+    let (_guard, refresh) =
+        BacklogGuard::new(billing.clone(), cfg.billing.backlog_config(), stop.clone());
+    set.spawn(refresh);
     set.spawn(RecoveryLoop::run(
         billing,
         instance,

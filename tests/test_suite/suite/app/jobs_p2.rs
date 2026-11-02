@@ -84,8 +84,8 @@ use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 use litellm_app::SystemClock;
 use litellm_app::jobs::{
-    BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_AGE, DEFAULT_ARCHIVE_BATCH,
-    DEFAULT_MONTH_MARGIN, DEFAULT_RETENTION_MONTHS, PartitionMaintenance,
+    BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, DEFAULT_MONTH_MARGIN,
+    DEFAULT_RETENTION_MONTHS, PartitionMaintenance, fence_age,
 };
 use litellm_domain::billing::{BillingOpState, SettlementBasis};
 use litellm_domain::ids::{OperationId, UserId};
@@ -656,7 +656,11 @@ async fn archive_moves_old_final_operations() {
         assert_eq!(young.name().0, "billing_archive");
         assert_eq!(young.schedule(), Schedule::Every(DAY));
         assert!(young.admin_only());
-        assert_eq!(DEFAULT_ARCHIVE_AGE, 30 * DAY);
+        // The fence age at the `[billing]` defaults: 2 × 600 s + 30 d.
+        assert_eq!(
+            fence_age(Duration::from_secs(600), 30 * DAY),
+            Some(30 * DAY + Duration::from_secs(1200))
+        );
         assert_eq!(DEFAULT_ARCHIVE_BATCH, 1000);
         young.run_once(&lease).await.unwrap();
         assert_eq!(operation_ids(&l).await, before);
