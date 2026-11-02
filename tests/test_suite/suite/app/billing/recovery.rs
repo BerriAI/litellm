@@ -1065,3 +1065,59 @@ async fn settling_a_still_reserved_attached_op_is_an_invalid_transition() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_lost_lease_renews_nothing_even_through_a_cancelled_sibling() {
+    bounded(async {
+        let l = Ledger::open("app_recovery_renew_lost_sibling", 2).await;
+        let repo = repo_with(&l, Duration::from_millis(1));
+        let deployment = l.deployment().await;
+        let gateway = InstanceId::new(Ulid::new());
+        // A primary call and two attached operations still reserved.
+        let mut batch = batch_on(&l, "0.30", deployment);
+        for slot in [1u16, 2] {
+            let mut attached = l.op(batch.request_id, 0, "0.05", ChargePolicy::Billable);
+            attached.key.slot = Slot(slot);
+            attached.role = OperationRole::Attached(AttachedRole::GuardrailPost);
+            attached.resource = ResourceRef::Guardrail(GuardrailId::new(Ulid::new()));
+            batch.ops.push(attached);
+        }
+        let admitted = repo.admit(batch).await.unwrap();
+        let (primary, a, b) = (admitted.ops[0].id, admitted.ops[1].id, admitted.ops[2].id);
+        let lease = repo.dispatch(&[primary], gateway).await.unwrap().lease;
+        assert_eq!(lease.generation, 1);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        // The gateway's own recovery cancels `a` (now owner = gateway, generation 1, the lease's
+        // pair) and another instance takes the primary over (generation 2).
+        assert_eq!(
+            repo.expire(a, 0, gateway).await.unwrap(),
+            ExpireOutcome::Cancelled
+        );
+        assert_eq!(
+            repo.expire(primary, 1, InstanceId::new(Ulid::new()))
+                .await
+                .unwrap(),
+            ExpireOutcome::Uncertain
+        );
+        let until = || async {
+            sqlx::query_scalar!(
+                r#"SELECT (extract(epoch FROM lease_until) * 1000000)::bigint AS "us!"
+                     FROM billing_operations WHERE id = $1"#,
+                to_uuid(b.ulid())
+            )
+            .fetch_one(&l.pool)
+            .await
+            .unwrap()
+        };
+        let before = until().await;
+        assert_eq!(
+            repo.renew(&[primary, a, b], lease).await.unwrap_err(),
+            BillingError::LeaseLost
+        );
+        // `b` was not extended through the cancelled `a`.
+        assert_eq!(until().await, before);
+        assert_eq!(l.state(b).await, "reserved");
+        l.close().await;
+    })
+    .await;
+}
