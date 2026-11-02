@@ -21,6 +21,8 @@ pub enum JwtRejection {
     NotYetValid,
     #[error("token lifetime exceeds the provider maximum")]
     LifetimeTooLong,
+    #[error("token expires at or before it was issued")]
+    NonPositiveLifetime,
     #[error("token issuer does not match")]
     IssuerMismatch,
     #[error("token audience does not match")]
@@ -70,7 +72,10 @@ pub fn claims_acceptable(
         return Err(JwtRejection::NotYetValid);
     }
     let lifetime = exp - iat;
-    if lifetime <= 0 || lifetime > i128::from(max_lifetime_s) {
+    if lifetime <= 0 {
+        return Err(JwtRejection::NonPositiveLifetime);
+    }
+    if lifetime > i128::from(max_lifetime_s) {
         return Err(JwtRejection::LifetimeTooLong);
     }
     Ok(())
