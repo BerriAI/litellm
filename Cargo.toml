@@ -90,6 +90,8 @@ humantime = "2.3"
 serde_path_to_error = "0.1.20"
 hyper = { version = "1.12", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server", "server-auto", "server-graceful", "service", "http1", "http2"] }
+hdrhistogram = { version = "7", default-features = false }
+http-body-util = "0.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

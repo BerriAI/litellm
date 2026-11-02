@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO event_outbox (event_id, kind, org_id, team_id, metadata)\n           SELECT e.event_id, 'usage', $2, $3, e.metadata\n             FROM unnest($1::uuid[], $4::jsonb[]) AS e(event_id, metadata)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Uuid",
+        "Uuid",
+        "JsonbArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "31a258fead9ca6c1eb47c3d0abf3572cc797616c1bcb2b96bef0e8c783eca3c9"
+}

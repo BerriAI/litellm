@@ -8,6 +8,7 @@ pub mod env;
 pub mod faults;
 pub mod http_fixture;
 pub mod live;
+pub mod outbox_injector;
 pub mod pg;
 pub mod process;
 pub mod redis;

@@ -9,6 +9,8 @@ mod harness;
 
 mod bench;
 
+mod bench_g3;
+
 mod workspace;
 
 mod xtask;

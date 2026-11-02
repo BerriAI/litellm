@@ -20,6 +20,11 @@ harness = true
 name = "bench_hot_account"
 path = "bin/bench_hot_account.rs"
 
+# The G3 outbox ingress injector (plan E-T31-3; adr_007 §4).
+[[bin]]
+name = "bench_outbox"
+path = "bin/bench_outbox.rs"
+
 # The billing crash-point driver (plan D10).
 [[bin]]
 name = "billing_probe"
@@ -79,6 +84,7 @@ base64.workspace = true
 zeroize.workspace = true
 hyper = { workspace = true, features = ["client", "http2"] }
 hyper-util.workspace = true
+http-body-util.workspace = true
 
 [lints]
 workspace = true
