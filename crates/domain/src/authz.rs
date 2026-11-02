@@ -177,23 +177,35 @@ pub enum OwnerReach {
 /// - provider sub-resources: `provider_scope` and `org` from the provider row's `owner_org`;
 ///   `scim-group-links` authorize as `RoleMappings`
 /// - `JwtKeyMappings`: `org` = the mapped key's org, `owner_user` = its owner user (None for a
-///   ServiceAccount key), `owner_reach` = `owner_reach(owner or ServiceAccount grants, org)`
+///   ServiceAccount key), `owner_reach` = `owner_reach(owner grants, org)`; a ServiceAccount key
+///   passes its bound role row `(RoleGrant { role, Team(key.team) | Project(..) }, Some(key.org))`
 /// - `UserIdentities`: `owner_user` = linked user, `provider_scope` = linking provider,
 ///   `org` = that provider's org, `owner_reach` = `owner_reach(user grants, org)`
 /// - `Sessions`: `owner_user` = session user, `org` = the acting org admin's org,
 ///   `owner_reach` = `owner_reach(user grants, org)`
+/// - list endpoints judge each row with its own `owner_reach` and drop denied rows; a list-level
+///   Target without an owner is denied
+/// - `GatedConfigs`: `org` = the row's `owner_org`, `None` for global rows (org admins cannot see
+///   them)
+/// - `DebugLogin`: platform_admin only, independent of the Target
 /// - email-domain revoke uses `ApproveEmailDomain`; merges only go through `authorize_merge`
+/// - `OwnerReach::` literals appear only in `crates/domain` and tests; app code always calls this
 ///
-/// A Target without `owner_reach` is denied for org admins on these resources.
+/// A Target without `owner_reach` is denied for org admins on these resources, for reads and
+/// writes. Any platform-class role yields `Platform` whatever its scope, so malformed rows fail
+/// closed.
 pub fn owner_reach(held: &[(RoleGrant, Option<OrgId>)], org: OrgId) -> OwnerReach {
     let org_of = |(grant, row_org): &(RoleGrant, Option<OrgId>)| match grant.scope {
         RoleScope::Org(o) => Some(o),
         RoleScope::Platform | RoleScope::Team(_) | RoleScope::Project(_) => *row_org,
     };
-    if held
-        .iter()
-        .any(|(grant, _)| grant.scope == RoleScope::Platform)
-    {
+    let platform_class = |(grant, _): &(RoleGrant, Option<OrgId>)| {
+        matches!(
+            grant.role,
+            Role::PlatformAdmin | Role::PlatformViewer | Role::BillingAdmin
+        ) || grant.scope == RoleScope::Platform
+    };
+    if held.iter().any(platform_class) {
         OwnerReach::Platform
     } else if !held.iter().any(|h| org_of(h) == Some(org)) {
         OwnerReach::NotInOrg
@@ -465,18 +477,18 @@ fn org_manages(resource: AdminResource) -> bool {
 /// Role ceiling on another user's sessions, identity links or mapped key (rulings E-T4-1 ①, E-T4-2):
 /// reads need an owner with roles in the target org and no platform role; writes need an owner
 /// with roles only in the target org, since these records are user-level and span orgs.
-/// Reading jwt-key mappings is bounded only when the mapped key has an owner user.
 fn within_owner_ceiling(action: &Action, target: &Target) -> bool {
     let owner_within = matches!(
         target.owner_reach,
         Some(OwnerReach::OrgOnly | OwnerReach::AlsoOtherOrgs)
     );
     match action {
-        Action::Read(AdminResource::Sessions | AdminResource::UserIdentities) => owner_within,
+        Action::Read(
+            AdminResource::Sessions | AdminResource::UserIdentities | AdminResource::JwtKeyMappings,
+        ) => owner_within,
         Action::Write(
             AdminResource::Sessions | AdminResource::UserIdentities | AdminResource::JwtKeyMappings,
         ) => target.owner_reach == Some(OwnerReach::OrgOnly),
-        Action::Read(AdminResource::JwtKeyMappings) => target.owner_user.is_none() || owner_within,
         Action::Inference
         | Action::Mcp
         | Action::Read(_)
