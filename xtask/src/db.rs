@@ -52,6 +52,11 @@ pub fn assert_owned_name(name: &str) -> Result<(), XtaskError> {
     }
 }
 
+/// Whether `name` is an owned per-test case database (`litellm_rust_<tag>_t_<ulid>`).
+pub fn is_case_name(name: &str) -> bool {
+    is_owned_name(name) && name.contains("_t_")
+}
+
 fn is_owned_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix(PREFIX) else {
         return false;
