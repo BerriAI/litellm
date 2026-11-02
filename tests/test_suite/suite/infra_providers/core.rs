@@ -11,7 +11,10 @@ use jiff::{SignedDuration, Timestamp};
 use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId};
 use litellm_domain::router::policy::{DeploymentParams, Endpoint, UnsupportedPolicy};
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
-use litellm_infra_http::{HttpClients, HttpConfig, HttpError, PoolKey, TlsProfile, UrlPolicy};
+use litellm_infra_http::{
+    Egress, HttpClients, HttpConfig, HttpError, OrgHostnameTargets, PolicyViolation, PoolKey,
+    TlsProfile, UrlPolicy,
+};
 use litellm_infra_providers_core::deadline::{attempt_deadline, complete_by, stream_by};
 use litellm_infra_providers_core::error::{ErrorRule, classify};
 use litellm_infra_providers_core::retry_after::{MAX_RETRY_AFTER, retry_after};
@@ -269,13 +272,13 @@ async fn org_deployment_private_address_refused() {
 }
 
 #[tokio::test]
-async fn org_deployment_redirect_not_followed() {
+async fn deployment_redirect_not_followed_through_the_proxy() {
     let fixture = HttpFixture::start(Some("http://127.0.0.1:9/".to_owned()))
         .await
         .unwrap();
     let (proxy, http) = behind_proxy(&fixture).await;
-    let org = row(Some(OrgId::new(Ulid::new())), "http://upstream.example/");
-    let resp = send(http, loopback(), &org, "redirect").await.unwrap();
+    let global = row(None, "http://upstream.example/");
+    let resp = send(http, loopback(), &global, "redirect").await.unwrap();
     assert_eq!(resp.status, http::StatusCode::FOUND);
     assert_eq!(fixture.connections(), 1);
     drop(proxy);
@@ -291,6 +294,10 @@ async fn idle_timeout_fires() {
         .collect()
         .await;
     assert!(started.elapsed() >= Duration::from_millis(200));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "idle limit, not ttft, must apply"
+    );
     assert_eq!(items.len(), 2, "{items:?}");
     assert_eq!(items[0].as_ref().unwrap(), &1);
     let err = items[1].as_ref().unwrap_err();
@@ -513,6 +520,10 @@ async fn ttft_deadline_bounds_the_first_item_only() {
         UpstreamErrorClass::Timeout
     );
     assert!(Instant::now() >= first_by);
+    assert!(
+        Instant::now() < first_by + Duration::from_secs(2),
+        "ttft, not the idle limit, must apply to the first item"
+    );
 
     let spaced = stream::iter([1u8, 2, 3]).then(|i| async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -735,4 +746,106 @@ fn registry_rejects_duplicates_and_mixed_ports() {
             found: id("openai"),
         })
     );
+}
+
+/// Answers `PUBLIC_UNREACHABLE` on the first lookup and `127.0.0.1` on every later one (a DNS
+/// rebinding attacker), counting lookups.
+#[derive(Default)]
+struct RebindingResolver {
+    lookups: std::sync::atomic::AtomicUsize,
+}
+
+/// A public address with nothing listening on the discard port.
+const PUBLIC_UNREACHABLE: &str = "1.2.3.4";
+
+impl litellm_infra_http::NameResolver for RebindingResolver {
+    fn lookup(&self, _host: &str) -> litellm_infra_http::Lookup {
+        let previous = self
+            .lookups
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let ip: IpAddr = if previous == 0 {
+            PUBLIC_UNREACHABLE.parse().unwrap()
+        } else {
+            "127.0.0.1".parse().unwrap()
+        };
+        Box::pin(async move { Ok(vec![ip]) })
+    }
+}
+
+#[tokio::test]
+async fn org_deployment_connects_directly_with_the_checked_answer() {
+    let fixture = HttpFixture::start(None).await.unwrap();
+    let target = format!("127.0.0.1:{}", fixture.port()).parse().unwrap();
+    let proxy = FaultProxy::start(target, Fault::Passthrough).await.unwrap();
+    let resolver = Arc::new(RebindingResolver::default());
+    let cfg = HttpConfig {
+        proxy: Some(Url::parse(&format!("http://{}", proxy.addr())).unwrap()),
+        ..HttpConfig::default()
+    };
+    let http = HttpClients::with_resolver(cfg, resolver.clone()).unwrap();
+    let org = row(Some(OrgId::new(Ulid::new())), "http://rebind.example:9/");
+    let base = base_url(&org);
+    let view = DeploymentView {
+        row: &org,
+        captured_model: None,
+        base_url: &base,
+        provider_params: &org.params.provider,
+    };
+    let transport = Transport::new(http, loopback(), &view).unwrap();
+    let timeouts = Timeouts {
+        connect: Duration::from_millis(200),
+        ..Timeouts::default()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let err = complete_by(transport.send(get(base.as_str()), &timeouts), deadline)
+        .await
+        .unwrap_err();
+    assert_refused(&err);
+    assert_eq!(fixture.connections(), 0);
+    assert_eq!(
+        resolver.lookups.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
+#[tokio::test]
+async fn org_hostname_targets_refused_behind_a_required_proxy() {
+    let fixture = HttpFixture::start(None).await.unwrap();
+    let target = format!("127.0.0.1:{}", fixture.port()).parse().unwrap();
+    let proxy = FaultProxy::start(target, Fault::Passthrough).await.unwrap();
+    let proxy_url = Url::parse(&format!("http://{}", proxy.addr())).unwrap();
+    let resolver = Arc::new(RebindingResolver::default());
+    let required = HttpClients::with_resolver(
+        HttpConfig {
+            proxy: Some(proxy_url.clone()),
+            org_hostname_targets: OrgHostnameTargets::Refuse,
+            ..HttpConfig::default()
+        },
+        resolver.clone(),
+    )
+    .unwrap();
+
+    let ip_literal = Url::parse(&format!("http://{PUBLIC_UNREACHABLE}:9/")).unwrap();
+    assert_eq!(required.org_egress(&ip_literal).unwrap(), Egress::Direct);
+    let hostname = Url::parse("http://Rebind.Example/").unwrap();
+    assert!(matches!(
+        required.org_egress(&hostname),
+        Err(HttpError::Policy(PolicyViolation::HostnameBehindProxy(host))) if host == "rebind.example"
+    ));
+
+    let org = row(Some(OrgId::new(Ulid::new())), "http://rebind.example/");
+    let err = send(required, loopback(), &org, "").await.unwrap_err();
+    assert_refused(&err);
+    assert_eq!(
+        resolver.lookups.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert_eq!(fixture.connections(), 0);
+
+    let default = HttpClients::new(HttpConfig {
+        proxy: Some(proxy_url),
+        ..HttpConfig::default()
+    })
+    .unwrap();
+    assert_eq!(default.org_egress(&hostname).unwrap(), Egress::Direct);
 }

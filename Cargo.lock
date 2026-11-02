@@ -2303,9 +2303,11 @@ dependencies = [
  "litellm-util",
  "moka",
  "reqwest 0.12.28",
+ "serde",
  "sha2 0.10.9",
  "thiserror",
  "tokio",
+ "tracing",
  "url",
 ]
 
@@ -2372,7 +2374,6 @@ dependencies = [
  "litellm-util",
  "tokio",
  "tokio-util",
- "url",
 ]
 
 [[package]]
