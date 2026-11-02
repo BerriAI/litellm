@@ -23,6 +23,11 @@ pub enum Schedule {
     Every(Duration),
     /// Again as soon as the previous run finished.
     Continuous,
+    /// Once a day at this UTC time: a newly elected leader runs at the first occurrence after the
+    /// previous start recorded by any leader (at once when that has passed) or, with none
+    /// recorded, at the next occurrence ([`align_daily`]); each run schedules the next one at
+    /// the next occurrence after it starts.
+    DailyAt(jiff::civil::Time),
 }
 
 /// A background job that runs only on the instance leading it.
@@ -173,3 +178,29 @@ pub use archive::{BillingArchive, DEFAULT_ARCHIVE_AGE, DEFAULT_ARCHIVE_BATCH};
 pub use partitions::{
     DEFAULT_AHEAD_MONTHS, DEFAULT_MONTH_MARGIN, DEFAULT_RETENTION_MONTHS, PartitionMaintenance,
 };
+
+// Key lifecycle and PTU fixed-cost accrual (design §8.16; plan Task 22).
+mod key_lifecycle;
+mod ptu;
+
+pub use key_lifecycle::KeyLifecycle;
+pub use ptu::{DEFAULT_PTU_LOOKBACK_DAYS, PtuAccrual, PtuConfigError};
+
+const DAY_NANOS: i128 = 86_400 * 1_000_000_000;
+
+/// Time from `now` until the next `at` (UTC) strictly after it: `now` exactly at `at` waits a
+/// whole day. A [`Schedule::DailyAt`] job's first run waits this long; `job_runs.last_started`
+/// keeps later leaders on the same daily slot.
+pub fn align_daily(now: jiff::Timestamp, at: jiff::civil::Time) -> Duration {
+    let target =
+        (i128::from(at.hour()) * 3600 + i128::from(at.minute()) * 60 + i128::from(at.second()))
+            * 1_000_000_000
+            + i128::from(at.subsec_nanosecond());
+    let into_day = now.as_nanosecond().rem_euclid(DAY_NANOS);
+    let wait = match (target - into_day).rem_euclid(DAY_NANOS) {
+        0 => DAY_NANOS,
+        wait => wait,
+    };
+    // `wait` is in (0, DAY_NANOS], so the conversion never saturates.
+    Duration::from_nanos(u64::try_from(wait).unwrap_or(u64::MAX))
+}

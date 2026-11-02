@@ -34,8 +34,8 @@ use tokio::sync::watch;
 use ulid::Ulid;
 
 const MINUTE: WindowSpec = WindowSpec::MINUTE;
-const WINDOW_MS: u64 = 60_000;
-const PERMIT_TTL: Duration = Duration::from_secs(30);
+pub(super) const WINDOW_MS: u64 = 60_000;
+pub(super) const PERMIT_TTL: Duration = Duration::from_secs(30);
 
 /// A client whose production key prefix is the case prefix, once it is up.
 pub(crate) async fn connect(t: &TestRedis) -> RedisClient {
@@ -53,7 +53,7 @@ pub(crate) async fn connect(t: &TestRedis) -> RedisClient {
     client
 }
 
-async fn limiter(t: &TestRedis, permit_ttl: Duration) -> RedisLimiter {
+pub(super) async fn limiter(t: &TestRedis, permit_ttl: Duration) -> RedisLimiter {
     RedisLimiter::new(connect(t).await, KeySpace::new(t.prefix()), permit_ttl)
 }
 
@@ -64,7 +64,7 @@ pub(super) async fn redis_now_ms(conn: &mut MultiplexedConnection) -> u64 {
 }
 
 /// Sleeps until the Redis clock is `from..until` ms into a minute window.
-async fn wait_until_elapsed(conn: &mut MultiplexedConnection, from: u64, until: u64) {
+pub(super) async fn wait_until_elapsed(conn: &mut MultiplexedConnection, from: u64, until: u64) {
     loop {
         let elapsed = redis_now_ms(conn).await % WINDOW_MS;
         if (from..until).contains(&elapsed) {
@@ -76,15 +76,20 @@ async fn wait_until_elapsed(conn: &mut MultiplexedConnection, from: u64, until: 
 }
 
 /// Keeps a case that compares Redis state before and after from straddling a window boundary.
-async fn away_from_window_end(conn: &mut MultiplexedConnection) {
+pub(super) async fn away_from_window_end(conn: &mut MultiplexedConnection) {
     wait_until_elapsed(conn, 0, 50_000).await;
 }
 
-fn key_scope(id: &str) -> LimitScope {
+pub(super) fn key_scope(id: &str) -> LimitScope {
     LimitScope::owner(ScopeKind::Key, id)
 }
 
-fn rates(rpm: Option<u64>, tpm: Option<u64>, tpd: Option<u64>, conc: Option<u32>) -> RateLimits {
+pub(super) fn rates(
+    rpm: Option<u64>,
+    tpm: Option<u64>,
+    tpd: Option<u64>,
+    conc: Option<u32>,
+) -> RateLimits {
     RateLimits {
         rpm,
         tpm,
@@ -94,7 +99,7 @@ fn rates(rpm: Option<u64>, tpm: Option<u64>, tpd: Option<u64>, conc: Option<u32>
     }
 }
 
-fn scope_req(
+pub(super) fn scope_req(
     scope: LimitScope,
     limits: RateLimits,
     tpm_cost: u64,
@@ -110,7 +115,7 @@ fn scope_req(
     }
 }
 
-fn request(scopes: Vec<ScopeRequest>) -> AdmitRequest {
+pub(super) fn request(scopes: Vec<ScopeRequest>) -> AdmitRequest {
     AdmitRequest {
         request_token: Ulid::new().to_string(),
         scopes,
@@ -119,7 +124,7 @@ fn request(scopes: Vec<ScopeRequest>) -> AdmitRequest {
     }
 }
 
-fn granted(outcome: AdmitOutcome) -> Vec<ScopeGrant> {
+pub(super) fn granted(outcome: AdmitOutcome) -> Vec<ScopeGrant> {
     match outcome {
         AdmitOutcome::Admitted(grants) => grants,
         other => panic!("expected an admission, got {other:?}"),
@@ -127,7 +132,7 @@ fn granted(outcome: AdmitOutcome) -> Vec<ScopeGrant> {
 }
 
 /// `(w, cur, prev)` of a windowed counter hash.
-async fn window(conn: &mut MultiplexedConnection, key: &str) -> (Option<u64>, u64, u64) {
+pub(super) async fn window(conn: &mut MultiplexedConnection, key: &str) -> (Option<u64>, u64, u64) {
     let fields: Vec<Option<u64>> = redis::cmd("HMGET")
         .arg(key)
         .arg("w")
@@ -139,7 +144,7 @@ async fn window(conn: &mut MultiplexedConnection, key: &str) -> (Option<u64>, u6
     (fields[0], fields[1].unwrap_or(0), fields[2].unwrap_or(0))
 }
 
-async fn exists(conn: &mut MultiplexedConnection, key: &str) -> bool {
+pub(super) async fn exists(conn: &mut MultiplexedConnection, key: &str) -> bool {
     redis::cmd("EXISTS")
         .arg(key)
         .query_async::<i64>(conn)
@@ -156,11 +161,11 @@ async fn hash_all(conn: &mut MultiplexedConnection, key: &str) -> BTreeMap<Strin
         .unwrap()
 }
 
-async fn get_u64(conn: &mut MultiplexedConnection, key: &str) -> Option<u64> {
+pub(super) async fn get_u64(conn: &mut MultiplexedConnection, key: &str) -> Option<u64> {
     redis::cmd("GET").arg(key).query_async(conn).await.unwrap()
 }
 
-async fn permits(conn: &mut MultiplexedConnection, key: &str) -> Vec<(String, f64)> {
+pub(super) async fn permits(conn: &mut MultiplexedConnection, key: &str) -> Vec<(String, f64)> {
     redis::cmd("ZRANGE")
         .arg(key)
         .arg(0)
@@ -171,7 +176,7 @@ async fn permits(conn: &mut MultiplexedConnection, key: &str) -> Vec<(String, f6
         .unwrap()
 }
 
-fn utc_day(ms: u64) -> jiff::civil::Date {
+pub(super) fn utc_day(ms: u64) -> jiff::civil::Date {
     jiff::Timestamp::from_millisecond(i64::try_from(ms).unwrap())
         .unwrap()
         .to_zoned(jiff::tz::TimeZone::UTC)
@@ -470,6 +475,60 @@ async fn settle_adjusts_reservation_window() {
     );
     limiter.settle(&[stale], 2_000).await.unwrap();
     assert_eq!(window(&mut raw, &keys.tpm).await, (w, 1_200, prev));
+}
+
+/// Settlement judges the reservation's window and day by Redis `TIME` (D-W2), like admission.
+/// `RedisLimiter` has no clock seam (it must not take one), so an instance clock cannot be
+/// skewed here; the case pins that the settled keys are those of the Redis-TIME window and day:
+/// a reservation dated the previous UTC day charges its under-estimate to the Redis day's key
+/// and leaves its own day's key alone.
+#[tokio::test]
+async fn settle_takes_window_and_day_from_redis_time() {
+    let t = TestRedis::new("limiter_settle_time").unwrap();
+    let limiter = limiter(&t, PERMIT_TTL).await;
+    let mut raw = t.connection().await.unwrap();
+    let keys = ScopeKeys::new(&KeySpace::new(t.prefix()), &key_scope("k1"));
+    let limits = rates(None, Some(100_000), Some(1_000_000), None);
+    away_from_window_end(&mut raw).await;
+    let grants = granted(
+        limiter
+            .admit(&request(vec![scope_req(
+                key_scope("k1"),
+                limits,
+                100,
+                false,
+            )]))
+            .await
+            .unwrap(),
+    );
+    let now = redis_now_ms(&mut raw).await;
+    let (redis_window, redis_day) = (now / WINDOW_MS, utc_day(now));
+    assert_eq!(
+        (grants[0].window_index, grants[0].day),
+        (redis_window, redis_day)
+    );
+    let yesterday = redis_day.yesterday().unwrap();
+    let stale_day = ScopeGrant {
+        day: yesterday,
+        ..grants[0].clone()
+    };
+    assert_eq!(
+        ratelimit::settle_daily(yesterday, redis_day, 100, 250),
+        Ok(SettleTarget::CurrentWindow { add: 150 })
+    );
+
+    limiter.settle(&[stale_day], 250).await.unwrap();
+
+    assert_eq!(
+        window(&mut raw, &keys.tpm).await.1,
+        250,
+        "the Redis-TIME window was not the reservation window"
+    );
+    assert_eq!(
+        get_u64(&mut raw, &keys.tpd(redis_day)).await,
+        Some(100 + 150)
+    );
+    assert!(!exists(&mut raw, &keys.tpd(yesterday)).await);
 }
 
 #[tokio::test]
@@ -830,7 +889,7 @@ async fn auth_failures_and_iterations_use_their_own_counters() {
 
 /// Every counter and permit of one scope (`class`: its priority class counters too).
 #[derive(Debug, PartialEq)]
-struct ScopeState {
+pub(super) struct ScopeState {
     rpm: BTreeMap<String, String>,
     tpm: BTreeMap<String, String>,
     tpd: Option<u64>,
@@ -839,7 +898,7 @@ struct ScopeState {
     class_tpm: BTreeMap<String, String>,
 }
 
-async fn scope_state(
+pub(super) async fn scope_state(
     conn: &mut MultiplexedConnection,
     keys: &ScopeKeys,
     day: jiff::civil::Date,

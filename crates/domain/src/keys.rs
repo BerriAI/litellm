@@ -179,3 +179,10 @@ pub fn lifecycle_due(state: &ApiKeyState, facts: &KeyTimes, now: Timestamp) -> O
         ApiKeyState::Expired | ApiKeyState::Revoked => None,
     }
 }
+
+/// Whether periodic rotation (D27) should spawn a pending claim for a key at `now`: an `active`
+/// key whose `next_rotation_at` has passed. A time-based transition due at the same instant
+/// ([`lifecycle_due`]) takes precedence.
+pub fn rotation_due(state: &ApiKeyState, facts: &KeyTimes, now: Timestamp) -> bool {
+    matches!(state, ApiKeyState::Active) && facts.next_rotation_at.is_some_and(|at| at <= now)
+}

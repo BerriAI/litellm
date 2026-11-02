@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use litellm_domain::cost::apply::{CostError, apply};
 use litellm_domain::cost::bound::{
     BoundInputs, BoundUnit, ImageTierBound, Unboundable, UpperBound, exceeds, image_service_unit,
-    meter_label, price_upper_bound, server_tool_calls_bound, token_bound_usage, unit_upper_bound,
+    meter_label, output_cap, price_upper_bound, server_tool_calls_bound, token_bound_usage,
+    unit_upper_bound,
 };
 use litellm_domain::cost::lower::LoweredEntry;
 use litellm_domain::cost::meter::{
@@ -1018,5 +1019,20 @@ fn exceeds_sums_image_and_video_output_across_labels() {
     assert_eq!(
         exceeds(&bound, &over),
         vec![image("1024x1024"), image("512x512")]
+    );
+}
+
+#[test]
+fn output_cap_falls_back_from_max_tokens_to_group_default_to_context_capacity() {
+    // D-T3: the request's max_tokens wins, then the group default, then the context capacity.
+    assert_eq!(output_cap(Some(64), Some(300), Some(16_384)), Ok(64));
+    assert_eq!(output_cap(None, Some(300), Some(16_384)), Ok(300));
+    assert_eq!(output_cap(None, None, Some(16_384)), Ok(16_384));
+    assert_eq!(
+        output_cap(None, None, None),
+        Err(Unboundable {
+            unit: "output_text",
+            reason: "missing_input",
+        })
     );
 }

@@ -119,6 +119,7 @@ impl Ledger {
             &pools,
             BillingConfig {
                 lease_ttl: LEASE_TTL,
+                accrual_lookback_days: 7,
             },
         );
         Ledger {

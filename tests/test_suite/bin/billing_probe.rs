@@ -83,6 +83,7 @@ async fn run(args: Args) -> Result<(), SupportError> {
         &pools,
         BillingConfig {
             lease_ttl: Duration::from_millis(fx.lease_ttl_ms),
+            accrual_lookback_days: 7,
         },
     );
     let op = repo.admit(batch(&fx)?).await.map_err(failed)?;
