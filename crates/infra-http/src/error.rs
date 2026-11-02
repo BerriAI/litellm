@@ -37,7 +37,7 @@ pub enum HttpError {
         /// Origin of the refused request.
         actual: String,
     },
-    /// Connect or request timeout.
+    /// Request timeout after the connection was established (a connect timeout is `Connect`).
     #[error("request timed out")]
     Timeout,
     /// Connection could not be established.
@@ -87,10 +87,11 @@ pub(crate) fn from_reqwest(err: reqwest::Error) -> HttpError {
         }
         cur = e.source();
     }
-    if err.is_timeout() {
-        HttpError::Timeout
-    } else if err.is_connect() {
+    // A connect timeout is also a timeout; it is reported as `Connect` because nothing was sent.
+    if err.is_connect() {
         HttpError::Connect(chain_message(&err))
+    } else if err.is_timeout() {
+        HttpError::Timeout
     } else if err.is_builder() {
         HttpError::Request(chain_message(&err))
     } else {
