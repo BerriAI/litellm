@@ -9,7 +9,7 @@ use litellm_domain::admission::end_user::{
 use litellm_domain::admission::headers::{
     LimitKind, ScopeUsage, rate_limit_message, render, v3_scope_name,
 };
-use litellm_domain::admission::models::{ModelCandidate, resolve_model_group};
+use litellm_domain::admission::models::{ModelCandidate, ResolvedModel, resolve_model_group};
 use litellm_domain::admission::priority::{
     CapacityDim, DEFAULT_CLASS, DeploymentCapacity, GroupAdmission, PtuShareExceeded, class_limit,
     effective_class, group_capacity, normalize_shares, ptu_capacity, ptu_share_check, saturation,
@@ -344,6 +344,13 @@ fn candidate(
     }
 }
 
+fn resolved(id: u128) -> Option<ResolvedModel> {
+    Some(ResolvedModel {
+        group: mg(id),
+        captured: None,
+    })
+}
+
 #[test]
 fn resolution_order() {
     let caller = org(1);
@@ -357,8 +364,8 @@ fn resolution_order() {
         candidate(10, Some(caller), "azure-gpt", &[], false),
     ];
     assert_eq!(
-        resolve_model_group("gpt-4o", &team_aliases, caller, &c),
-        Some(mg(10))
+        resolve_model_group("gpt-4o", &team_aliases, caller, &c, &[]),
+        resolved(10)
     );
     // the alias target must be visible to the caller: another org's private group, an
     // ungranted global group and an unknown group all resolve to nothing (no fall-through)
@@ -369,14 +376,14 @@ fn resolution_order() {
     ] {
         let c = [candidate(20, Some(caller), "gpt-4o", &[], true), target];
         assert_eq!(
-            resolve_model_group("gpt-4o", &team_aliases, caller, &c),
+            resolve_model_group("gpt-4o", &team_aliases, caller, &c, &[]),
             None
         );
     }
     let c = [candidate(10, None, "azure-gpt", &[], true)];
     assert_eq!(
-        resolve_model_group("gpt-4o", &team_aliases, caller, &c),
-        Some(mg(10))
+        resolve_model_group("gpt-4o", &team_aliases, caller, &c, &[]),
+        resolved(10)
     );
     // private beats global of the same name
     let c = [
@@ -384,30 +391,30 @@ fn resolution_order() {
         candidate(31, Some(caller), "gpt-4o", &[], false),
     ];
     assert_eq!(
-        resolve_model_group("gpt-4o", &none, caller, &c),
-        Some(mg(31))
+        resolve_model_group("gpt-4o", &none, caller, &c, &[]),
+        resolved(31)
     );
     // another org's private group is never visible
     let c = [candidate(32, Some(other), "gpt-4o", &[], true)];
-    assert_eq!(resolve_model_group("gpt-4o", &none, caller, &c), None);
+    assert_eq!(resolve_model_group("gpt-4o", &none, caller, &c, &[]), None);
     // ungranted global is invisible, granted global resolves
     let c = [candidate(33, None, "gpt-4o", &[], false)];
-    assert_eq!(resolve_model_group("gpt-4o", &none, caller, &c), None);
+    assert_eq!(resolve_model_group("gpt-4o", &none, caller, &c, &[]), None);
     let c = [candidate(34, None, "gpt-4o", &[], true)];
     assert_eq!(
-        resolve_model_group("gpt-4o", &none, caller, &c),
-        Some(mg(34))
+        resolve_model_group("gpt-4o", &none, caller, &c, &[]),
+        resolved(34)
     );
     // alias of a granted global, alias of a private group
     let c = [candidate(35, None, "gpt-4o-2024", &["gpt-4o"], true)];
     assert_eq!(
-        resolve_model_group("gpt-4o", &none, caller, &c),
-        Some(mg(35))
+        resolve_model_group("gpt-4o", &none, caller, &c, &[]),
+        resolved(35)
     );
     let c = [candidate(36, Some(caller), "internal", &["gpt-4o"], false)];
     assert_eq!(
-        resolve_model_group("gpt-4o", &none, caller, &c),
-        Some(mg(36))
+        resolve_model_group("gpt-4o", &none, caller, &c, &[]),
+        resolved(36)
     );
     // within a tier an exact name beats an alias
     let c = [
@@ -415,12 +422,12 @@ fn resolution_order() {
         candidate(38, None, "gpt-4o", &[], true),
     ];
     assert_eq!(
-        resolve_model_group("gpt-4o", &none, caller, &c),
-        Some(mg(38))
+        resolve_model_group("gpt-4o", &none, caller, &c, &[]),
+        resolved(38)
     );
     // nothing matches
     assert_eq!(
-        resolve_model_group("other", &team_aliases, caller, &c),
+        resolve_model_group("other", &team_aliases, caller, &c, &[]),
         None
     );
 }

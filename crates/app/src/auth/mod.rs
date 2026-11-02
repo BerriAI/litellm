@@ -740,7 +740,8 @@ impl ModelNames {
             names
                 .iter()
                 .filter_map(|name| {
-                    resolve_model_group(name, &BTreeMap::new(), self.org, &self.candidates)
+                    resolve_model_group(name, &BTreeMap::new(), self.org, &self.candidates, &[])
+                        .map(|r| r.group)
                 })
                 .collect(),
         )

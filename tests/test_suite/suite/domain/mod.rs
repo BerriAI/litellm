@@ -12,6 +12,7 @@ mod ids;
 mod keys;
 mod license;
 mod limits;
+mod models;
 mod money;
 mod net;
 mod persist;

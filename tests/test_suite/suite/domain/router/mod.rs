@@ -1,3 +1,10 @@
+mod affinity;
+mod commit;
+mod continuity;
+mod retry;
+mod select;
+mod strategy;
+
 use litellm_domain::router::cooldown::*;
 use litellm_domain::router::health::*;
 use litellm_domain::state::InvalidTransition;
