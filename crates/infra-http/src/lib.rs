@@ -12,7 +12,8 @@ mod resolver;
 mod stream;
 
 pub use client::{
-    ClientIdentity, HttpClients, HttpConfig, OutboundClient, OutboundResponse, PoolKey, TlsProfile,
+    ClientIdentity, ClientTimeouts, Egress, HttpClients, HttpConfig, OrgHostnameTargets,
+    OutboundClient, OutboundResponse, PoolKey, TlsProfile,
 };
 pub use error::{HttpError, PolicyViolation};
 pub use policy::UrlPolicy;

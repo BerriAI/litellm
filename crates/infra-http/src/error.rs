@@ -21,6 +21,9 @@ pub enum PolicyViolation {
     /// The host resolved to no addresses.
     #[error("host resolved to no addresses")]
     NoAddresses,
+    /// An organization host-name target while `OrgHostnameTargets::Refuse` and a proxy are set.
+    #[error("host `{0}` must not be reached directly while an outbound proxy is required")]
+    HostnameBehindProxy(String),
 }
 
 /// Errors of `HttpClients` and `OutboundClient`.

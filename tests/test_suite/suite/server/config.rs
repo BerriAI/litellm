@@ -472,3 +472,37 @@ async fn trusted_proxies_bounds() {
     assert_eq!(code, Some(2), "{stderr}");
     assert!(stderr.contains("server.trusted_proxies.cidrs"), "{stderr}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn check_config_validates_the_org_egress_switch() {
+    let fx = Fixture::new("server_config_egress");
+    let key = "http.egress.org_hostname_targets_behind_proxy";
+    let refuse = toml::Value::String("refuse".to_owned());
+
+    let (code, stderr) = check_config(
+        "server_config_egress_no_proxy",
+        &with(&fx, key, refuse.clone()),
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains(key), "{stderr}");
+    assert!(stderr.contains("requires http.proxy"), "{stderr}");
+
+    let mut proxied = fx.config();
+    set(&mut proxied, key, refuse);
+    set(
+        &mut proxied,
+        "http.proxy",
+        toml::Value::String("http://127.0.0.1:3128".to_owned()),
+    );
+    let (code, stderr) = check_config(
+        "server_config_egress_proxy",
+        &toml::to_string(&proxied).unwrap(),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+
+    let unknown = with(&fx, key, toml::Value::String("allow".to_owned()));
+    let (code, stderr) = check_config("server_config_egress_unknown", &unknown);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains(key), "{stderr}");
+}

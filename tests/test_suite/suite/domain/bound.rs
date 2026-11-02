@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 
 use litellm_domain::cost::apply::{CostError, apply};
 use litellm_domain::cost::bound::{
-    BoundInputs, BoundUnit, ImageTierBound, Unboundable, UpperBound, exceeds, image_service_unit,
-    meter_label, output_cap, price_upper_bound, server_tool_calls_bound, token_bound_usage,
-    unit_upper_bound,
+    BoundInputs, BoundUnit, ImageTierBound, Unboundable, UpperBound, apply_estimate_margin,
+    exceeds, image_service_unit, meter_label, output_cap, price_upper_bound,
+    server_tool_calls_bound, token_bound_usage, unit_upper_bound,
 };
 use litellm_domain::cost::lower::LoweredEntry;
 use litellm_domain::cost::meter::{
@@ -1055,6 +1055,22 @@ fn output_cap_falls_back_from_max_tokens_to_group_default_to_context_capacity() 
         Err(Unboundable {
             unit: "output_text",
             reason: "missing_input",
+        })
+    );
+}
+
+#[test]
+fn estimate_margin_rounds_up_and_rejects_overflow() {
+    assert_eq!(apply_estimate_margin(1000, 100), Ok(1100));
+    assert_eq!(apply_estimate_margin(1001, 100), Ok(1102));
+    assert_eq!(apply_estimate_margin(7, 1), Ok(8));
+    assert_eq!(apply_estimate_margin(0, 100), Ok(0));
+    assert_eq!(apply_estimate_margin(500, 0), Ok(500));
+    assert_eq!(
+        apply_estimate_margin(u64::MAX, 1),
+        Err(Unboundable {
+            unit: "input_uncached",
+            reason: "overflow"
         })
     );
 }

@@ -1,0 +1,942 @@
+//! The provider spec schema (§7.4.2), its validated form and its canonical hash (§7.4.3).
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use globset::GlobMatcher;
+use litellm_domain::router::policy::DeploymentParams;
+use litellm_domain::usage::UsageSource;
+use litellm_infra_providers_core::error::ErrorRule;
+use litellm_ports::provider::{Capabilities, DeploymentView, ParamMatrix, Protocol, ProtocolSet};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use url::Url;
+
+pub const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderSpec {
+    pub schema_version: u32,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub aliases: BTreeSet<String>,
+    pub family: Family,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quirks: Option<String>,
+    pub trust: Trust,
+    pub endpoint: EndpointSpec,
+    pub auth: AuthSpec,
+    #[serde(default)]
+    pub protocols: ProtocolsSpec,
+    #[serde(default)]
+    pub params: ParamsSpec,
+    pub usage: UsageSpec,
+    #[serde(default)]
+    pub errors: ErrorsSpec,
+    #[serde(default)]
+    pub settlement: SettlementSpec,
+    pub cost_bound: CostBoundSpec,
+    #[serde(default)]
+    pub streaming: StreamingSpec,
+    #[serde(default)]
+    pub capabilities: CapabilitiesSpec,
+    #[serde(default)]
+    pub model_listing: ModelListingSpec,
+}
+
+impl ProviderSpec {
+    /// Parses one spec; an unknown field anywhere is rejected (§7.4.3 rule 1). The error keeps
+    /// only the parser's message, never a snippet of the input.
+    pub fn from_toml(text: &str) -> Result<ProviderSpec, SpecError> {
+        toml::from_str(text).map_err(|e| SpecError::Parse(e.message().to_owned()))
+    }
+
+    /// Every field in schema order with defaults spelled out and maps sorted, so formatting,
+    /// key order, comments and omitted defaults do not change the hash.
+    pub fn canonical_toml(&self) -> Result<String, SpecError> {
+        toml::to_string(self).map_err(|e| SpecError::Canonical(e.to_string()))
+    }
+}
+
+/// `sha256` of the canonical TOML (§7.4.3), pinned with the catalog version (D28).
+pub fn spec_hash(canonical_toml: &str) -> [u8; 32] {
+    Sha256::digest(canonical_toml.as_bytes()).into()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Family {
+    CompatConfig,
+    CompatQuirks,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trust {
+    Builtin,
+    Unverified,
+    Attested,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BaseUrlOverride {
+    Deployment,
+    #[default]
+    Never,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointSpec {
+    pub base_url: String,
+    #[serde(default)]
+    pub base_url_override: BaseUrlOverride,
+    #[serde(default)]
+    pub allow_private_network: bool,
+    #[serde(default)]
+    pub query: BTreeMap<String, String>,
+    #[serde(default)]
+    pub paths: EndpointPaths,
+}
+
+/// Paths relative to `base_url`; an undeclared protocol uses the OpenAI default path.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointPaths {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responses: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embeddings: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_completion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_transcriptions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_speech: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_generations: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_tokens: Option<String>,
+}
+
+impl EndpointPaths {
+    pub fn declared(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("chat", &self.chat),
+            ("responses", &self.responses),
+            ("messages", &self.messages),
+            ("embeddings", &self.embeddings),
+            ("text_completion", &self.text_completion),
+            ("audio_transcriptions", &self.audio_transcriptions),
+            ("audio_speech", &self.audio_speech),
+            ("image_generations", &self.image_generations),
+            ("rerank", &self.rerank),
+            ("models", &self.models),
+            ("count_tokens", &self.count_tokens),
+        ]
+        .into_iter()
+        .filter_map(|(name, path)| path.as_deref().map(|path| (name, path)))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthKind {
+    Header,
+    Query,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthSpec {
+    pub kind: AuthKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    /// `{key}` is the only placeholder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub optional: bool,
+    #[serde(default)]
+    pub static_headers: BTreeMap<String, String>,
+}
+
+/// A protocol a spec can declare in `[protocols.*]` and `[params.*]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecProtocol {
+    Chat,
+    Responses,
+    Messages,
+    Embeddings,
+    TextCompletion,
+}
+
+impl SpecProtocol {
+    pub const ALL: [SpecProtocol; 5] = [
+        SpecProtocol::Chat,
+        SpecProtocol::Responses,
+        SpecProtocol::Messages,
+        SpecProtocol::Embeddings,
+        SpecProtocol::TextCompletion,
+    ];
+
+    pub fn protocol(self) -> Protocol {
+        match self {
+            SpecProtocol::Chat => Protocol::Chat,
+            SpecProtocol::Responses => Protocol::Responses,
+            SpecProtocol::Messages => Protocol::Messages,
+            SpecProtocol::Embeddings => Protocol::Embeddings,
+            SpecProtocol::TextCompletion => Protocol::TextCompletion,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SpecProtocol::Chat => "chat",
+            SpecProtocol::Responses => "responses",
+            SpecProtocol::Messages => "messages",
+            SpecProtocol::Embeddings => "embeddings",
+            SpecProtocol::TextCompletion => "text_completion",
+        }
+    }
+
+    fn of(protocol: Protocol) -> Option<SpecProtocol> {
+        SpecProtocol::ALL
+            .into_iter()
+            .find(|p| p.protocol() == protocol)
+    }
+}
+
+impl fmt::Display for SpecProtocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamUsage {
+    /// The gateway injects `stream_options.include_usage` (§8.4).
+    StreamOptions,
+    Always,
+    /// The upstream reports no streamed usage: `ContractEstimated`.
+    #[default]
+    None,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenerativeProtocol {
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub stream_usage: StreamUsage,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreMode {
+    /// The gateway always calls with `store = false` (§8.15).
+    #[default]
+    ForceFalse,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponsesProtocol {
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub store: StoreMode,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddingsProtocol {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_batch: Option<u32>,
+    #[serde(default)]
+    pub encoding_formats: BTreeSet<String>,
+    #[serde(default)]
+    pub dimensions: bool,
+}
+
+/// Model-level endpoints (`providers.json` `model_supported_endpoints`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointRule {
+    #[serde(rename = "match")]
+    pub pattern: String,
+    pub endpoints: BTreeSet<SpecProtocol>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtocolsSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<GenerativeProtocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responses: Option<ResponsesProtocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<GenerativeProtocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embeddings: Option<EmbeddingsProtocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_completion: Option<GenerativeProtocol>,
+    #[serde(default)]
+    pub model_rules: Vec<EndpointRule>,
+}
+
+impl ProtocolsSpec {
+    pub fn declared(&self) -> impl Iterator<Item = SpecProtocol> {
+        [
+            (SpecProtocol::Chat, self.chat.is_some()),
+            (SpecProtocol::Responses, self.responses.is_some()),
+            (SpecProtocol::Messages, self.messages.is_some()),
+            (SpecProtocol::Embeddings, self.embeddings.is_some()),
+            (SpecProtocol::TextCompletion, self.text_completion.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(protocol, declared)| declared.then_some(protocol))
+    }
+
+    /// The streamed-usage mode of a protocol that has one.
+    pub fn stream_usage(&self, protocol: SpecProtocol) -> Option<StreamUsage> {
+        match protocol {
+            SpecProtocol::Chat => self.chat.as_ref(),
+            SpecProtocol::Messages => self.messages.as_ref(),
+            SpecProtocol::TextCompletion => self.text_completion.as_ref(),
+            SpecProtocol::Responses | SpecProtocol::Embeddings => None,
+        }
+        .map(|p| p.stream_usage)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClampWhen {
+    #[serde(rename = "n > 1")]
+    NAboveOne,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Clamp {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<ClampWhen>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheControlMode {
+    #[default]
+    Strip,
+    Preserve,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContentSpec {
+    #[serde(default)]
+    pub list_to_string: bool,
+    #[serde(default)]
+    pub cache_control: CacheControlMode,
+}
+
+/// Narrows or widens a protocol's support table for matching models.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParamRule {
+    #[serde(rename = "match")]
+    pub pattern: String,
+    #[serde(default)]
+    pub remove: BTreeSet<String>,
+    #[serde(default)]
+    pub add: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParamTable {
+    #[serde(default)]
+    pub supported: BTreeSet<String>,
+    /// Client name -> upstream name, applied when the request is serialized.
+    #[serde(default)]
+    pub renames: BTreeMap<String, String>,
+    #[serde(default)]
+    pub clamps: BTreeMap<String, Clamp>,
+    /// Forced values that override the client's.
+    #[serde(default)]
+    pub fixed: BTreeMap<String, toml::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<ContentSpec>,
+    #[serde(default)]
+    pub model_rules: Vec<ParamRule>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParamsSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<ParamTable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responses: Option<ParamTable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<ParamTable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embeddings: Option<ParamTable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_completion: Option<ParamTable>,
+}
+
+impl ParamsSpec {
+    pub fn table(&self, protocol: SpecProtocol) -> Option<&ParamTable> {
+        match protocol {
+            SpecProtocol::Chat => self.chat.as_ref(),
+            SpecProtocol::Responses => self.responses.as_ref(),
+            SpecProtocol::Messages => self.messages.as_ref(),
+            SpecProtocol::Embeddings => self.embeddings.as_ref(),
+            SpecProtocol::TextCompletion => self.text_completion.as_ref(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageSourceSpec {
+    Upstream,
+    Estimated,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageSpec {
+    pub source: UsageSourceSpec,
+    /// A `domain::usage::normalize::UsageMapping` id.
+    pub mapping: String,
+    #[serde(default)]
+    pub extras: Vec<String>,
+    #[serde(default)]
+    pub server_tool_counts: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorRuleSpec {
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_contains: Option<String>,
+    /// An `UpstreamErrorClass` variant name, e.g. `ContextWindow`.
+    pub class: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorsSpec {
+    #[serde(default)]
+    pub retry_after_headers: Vec<String>,
+    #[serde(default)]
+    pub rules: Vec<ErrorRuleSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Evidence {
+    pub url: String,
+    pub checked_on: String,
+    pub quote: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettlementSpec {
+    /// Statuses that settle at 0 when received before the commit point (§8.7.1 `ProvenZero`).
+    #[serde(default)]
+    pub proven_zero: BTreeSet<u16>,
+    #[serde(default)]
+    pub proven_zero_5xx: BTreeSet<u16>,
+    #[serde(default)]
+    pub contract_evidence: Vec<Evidence>,
+}
+
+/// `tokenizer:<name> | count_tokens | context_window`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum InputSource {
+    Tokenizer(String),
+    CountTokens,
+    ContextWindow,
+}
+
+const TOKENIZER_PREFIX: &str = "tokenizer:";
+const PER_IMAGE_PREFIX: &str = "per_image_tokens:";
+
+impl TryFrom<String> for InputSource {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<InputSource, String> {
+        match text.as_str() {
+            "count_tokens" => Ok(InputSource::CountTokens),
+            "context_window" => Ok(InputSource::ContextWindow),
+            other => other
+                .strip_prefix(TOKENIZER_PREFIX)
+                .filter(|name| !name.is_empty())
+                .map(|name| InputSource::Tokenizer(name.to_owned()))
+                .ok_or_else(|| format!("unknown cost_bound.input `{other}`")),
+        }
+    }
+}
+
+impl From<InputSource> for String {
+    fn from(source: InputSource) -> String {
+        match source {
+            InputSource::Tokenizer(name) => format!("{TOKENIZER_PREFIX}{name}"),
+            InputSource::CountTokens => "count_tokens".to_owned(),
+            InputSource::ContextWindow => "context_window".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogCap {
+    /// The catalog's `max_output_tokens`.
+    Catalog,
+}
+
+/// The output cap injected when the client gives none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DefaultOutputCap {
+    Tokens(u64),
+    Named(CatalogCap),
+}
+
+/// `unbounded | per_image_tokens:<n>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum ImageInput {
+    Unbounded,
+    PerImageTokens(u64),
+}
+
+impl TryFrom<String> for ImageInput {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<ImageInput, String> {
+        if text == "unbounded" {
+            return Ok(ImageInput::Unbounded);
+        }
+        text.strip_prefix(PER_IMAGE_PREFIX)
+            .and_then(|n| n.parse().ok())
+            .map(ImageInput::PerImageTokens)
+            .ok_or_else(|| format!("unknown cost_bound.image_input `{text}`"))
+    }
+}
+
+impl From<ImageInput> for String {
+    fn from(input: ImageInput) -> String {
+        match input {
+            ImageInput::Unbounded => "unbounded".to_owned(),
+            ImageInput::PerImageTokens(n) => format!("{PER_IMAGE_PREFIX}{n}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSchemaOverhead {
+    /// The counted input already includes the tool schemas.
+    Tokenizer,
+    /// A request with tool schemas is bounded by the context window.
+    ContextWindow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CostBoundSpec {
+    pub input: InputSource,
+    /// The upstream name of the output cap the gateway sends.
+    pub output_cap_param: String,
+    pub output_cap_enforced: bool,
+    pub default_output_cap: DefaultOutputCap,
+    pub image_input: ImageInput,
+    pub tool_schema_overhead: ToolSchemaOverhead,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamFormat {
+    #[default]
+    SseOpenai,
+    Ndjson,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorEvent {
+    #[default]
+    DataErrorObject,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommentLines {
+    #[default]
+    Ignore,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamingSpec {
+    #[serde(default)]
+    pub format: StreamFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_marker: Option<String>,
+    #[serde(default)]
+    pub error_event: ErrorEvent,
+    #[serde(default)]
+    pub comment_lines: CommentLines,
+}
+
+/// Provider-level defaults; the catalog wins where it has a value (§8.8).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilitiesSpec {
+    #[serde(default)]
+    pub vision: bool,
+    #[serde(default)]
+    pub tools: bool,
+    #[serde(default)]
+    pub reasoning: bool,
+    #[serde(default)]
+    pub prompt_caching: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelListingKind {
+    OpenaiModels,
+    #[default]
+    None,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelListingSpec {
+    #[serde(default)]
+    pub kind: ModelListingKind,
+}
+
+/// Every id and alias of the built-in and already loaded specs; a new spec may not reuse one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KnownIds(BTreeSet<String>);
+
+impl KnownIds {
+    pub fn new(names: impl IntoIterator<Item = String>) -> KnownIds {
+        KnownIds(names.into_iter().collect())
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.0.contains(name)
+    }
+}
+
+/// Two model rules of one section that can match the same model; the later one wins (rule 10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleOverlap {
+    pub section: String,
+    pub earlier: String,
+    pub later: String,
+}
+
+/// The deployment names another base URL while the spec pins its own (§7.4.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the spec does not let a deployment override its base_url")]
+pub struct OverrideRefused;
+
+/// A spec that passed every §7.4.3 rule; only `validate` builds one.
+#[derive(Debug, Clone)]
+pub struct ValidatedSpec {
+    pub(crate) spec: ProviderSpec,
+    pub(crate) hash: [u8; 32],
+    pub(crate) base_url: Url,
+    pub(crate) overlaps: Vec<RuleOverlap>,
+    pub(crate) endpoint_rules: Vec<(GlobMatcher, ProtocolSet)>,
+    /// Aligned with each table's `model_rules`.
+    pub(crate) param_rules: BTreeMap<SpecProtocol, Vec<GlobMatcher>>,
+    pub(crate) error_rules: Vec<ErrorRule>,
+    pub(crate) tokenizer: Option<&'static str>,
+}
+
+impl ValidatedSpec {
+    pub fn spec(&self) -> &ProviderSpec {
+        &self.spec
+    }
+
+    pub fn hash(&self) -> [u8; 32] {
+        self.hash
+    }
+
+    pub fn overlaps(&self) -> &[RuleOverlap] {
+        &self.overlaps
+    }
+
+    pub fn error_rules(&self) -> &[ErrorRule] {
+        &self.error_rules
+    }
+
+    /// The upstream does not enforce the output cap: a hard-budget scope rejects its calls.
+    pub fn unboundable(&self) -> bool {
+        !self.spec.cost_bound.output_cap_enforced
+    }
+
+    pub fn declared(&self) -> ProtocolSet {
+        self.spec
+            .protocols
+            .declared()
+            .map(SpecProtocol::protocol)
+            .collect()
+    }
+
+    /// The endpoints of the last model rule matching `model`, else every declared protocol.
+    pub fn endpoints_for(&self, model: &str) -> ProtocolSet {
+        self.endpoint_rules
+            .iter()
+            .rev()
+            .find(|(glob, _)| glob.is_match(model))
+            .map_or_else(|| self.declared(), |(_, endpoints)| *endpoints)
+    }
+
+    /// The client-facing parameters `model` accepts on `protocol`: the support table plus the
+    /// rename sources and the fixed parameters (the spec overrides their values), then every matching model rule in order, less the deployment's
+    /// `params_remove` (a deployment can only narrow, §7.4.7).
+    pub fn param_matrix(
+        &self,
+        protocol: SpecProtocol,
+        model: &str,
+        d: &DeploymentParams,
+    ) -> ParamMatrix {
+        let Some(table) = self.spec.params.table(protocol) else {
+            return ParamMatrix::default();
+        };
+        let base: BTreeSet<String> = table
+            .supported
+            .iter()
+            .chain(table.renames.keys())
+            .chain(table.fixed.keys())
+            .cloned()
+            .collect();
+        let globs = self
+            .param_rules
+            .get(&protocol)
+            .map_or(&[][..], Vec::as_slice);
+        let ruled = table
+            .model_rules
+            .iter()
+            .zip(globs)
+            .filter(|(_, glob)| glob.is_match(model))
+            .fold(base, |set, (rule, _)| {
+                set.difference(&rule.remove)
+                    .chain(rule.add.iter())
+                    .cloned()
+                    .collect()
+            });
+        ParamMatrix {
+            supported: ruled.difference(&d.params_remove).cloned().collect(),
+        }
+    }
+
+    /// The base URL a deployment's calls use (§7.4.7).
+    pub fn base_url<'a>(&'a self, deployment: &'a Url) -> Result<&'a Url, OverrideRefused> {
+        match self.spec.endpoint.base_url_override {
+            BaseUrlOverride::Deployment => Ok(deployment),
+            BaseUrlOverride::Never if *deployment == self.base_url => Ok(&self.base_url),
+            BaseUrlOverride::Never => Err(OverrideRefused),
+        }
+    }
+
+    /// The adapter capabilities of one deployment (§7.2). `params` is the matrix of the
+    /// deployment's `protocol` when it names a served one, else of the first served protocol.
+    pub fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities {
+        let model = model_of(d);
+        let native = self.endpoints_for(&model);
+        let named = d
+            .row
+            .protocol
+            .as_deref()
+            .and_then(|name| SpecProtocol::ALL.into_iter().find(|p| p.name() == name));
+        let primary = named
+            .filter(|p| native.contains(p.protocol()))
+            .or_else(|| native.iter().find_map(SpecProtocol::of));
+        let params = primary.map_or_else(ParamMatrix::default, |p| {
+            self.param_matrix(p, &model, &d.row.params)
+        });
+        let source = match self.spec.usage.source {
+            UsageSourceSpec::Upstream => UsageSource::Upstream,
+            UsageSourceSpec::Estimated => UsageSource::Estimated,
+        };
+        let max_batch = self
+            .spec
+            .protocols
+            .embeddings
+            .as_ref()
+            .and_then(|e| e.max_batch);
+        let narrowed = d.row.params.embeddings_max_batch.map(|n| n.get());
+        Capabilities {
+            native,
+            params,
+            usage_source: native.iter().map(|p| (p, source)).collect(),
+            max_batch: match (max_batch, narrowed) {
+                (Some(spec), Some(deployment)) => Some(spec.min(deployment)),
+                (spec, deployment) => spec.or(deployment),
+            },
+            tokenizer: self.tokenizer,
+            count_tokens_native: self.spec.cost_bound.input == InputSource::CountTokens,
+        }
+    }
+}
+
+/// The upstream model of a deployment, with a wildcard group's capture substituted (§8.4.2.2).
+pub(crate) fn model_of<'a>(d: &DeploymentView<'a>) -> Cow<'a, str> {
+    match d.captured_model {
+        Some(capture) => Cow::Owned(d.row.upstream_model.replace("{capture}", capture)),
+        None => Cow::Borrowed(d.row.upstream_model.as_str()),
+    }
+}
+
+/// One rule violation (§7.4.3); `validate` reports all of them.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, thiserror::Error)]
+pub enum SpecError {
+    // Rule 1: structure.
+    #[error("spec does not parse: {0}")]
+    Parse(String),
+    #[error("spec cannot be written as canonical TOML: {0}")]
+    Canonical(String),
+    #[error("unsupported schema_version {0}")]
+    UnsupportedSchemaVersion(u32),
+    #[error("invalid id `{0}`")]
+    InvalidId(String),
+    #[error("invalid alias `{0}`")]
+    InvalidAlias(String),
+    #[error("`{0}` is already a provider id or alias")]
+    IdConflict(String),
+    // Rule 2: URL.
+    #[error("`{0}` is not a valid URL")]
+    InvalidUrl(String),
+    #[error("base_url must be https")]
+    InsecureBaseUrl,
+    #[error("allow_private_network is only for built-in local providers")]
+    PrivateNetworkNotAllowed,
+    #[error("`{0}` has a placeholder other than `{{key}}` in auth.format")]
+    Placeholder(String),
+    // Rule 3: auth.
+    #[error("header `{0}` is set twice")]
+    DuplicateHeader(String),
+    #[error("static header `{0}` is an auth header")]
+    ForbiddenStaticHeader(String),
+    #[error("`{0}` looks like a secret")]
+    SecretLikeValue(String),
+    // Rule 4: parameters.
+    #[error("`{name}` is not a {protocol} parameter")]
+    UnknownParam {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("`{name}` is a {protocol} field the gateway always forwards, not a parameter")]
+    NotAParameter {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("params.{0} is set but the protocol is not declared")]
+    ParamsWithoutProtocol(SpecProtocol),
+    #[error("{protocol} rename target `{name}` collides with another parameter")]
+    RenameConflict {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} `n` in {position} could silently drop choices")]
+    NWouldBeDropped {
+        protocol: SpecProtocol,
+        position: &'static str,
+    },
+    #[error("{protocol} clamp on `{name}`, which is not numeric")]
+    ClampNotNumeric {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} clamp on `{name}` has no valid bounds")]
+    InvalidClamp {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} fixed value of `{name}` has the wrong type")]
+    InvalidFixedValue {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} does not support the output cap parameter, so it cannot be enforced")]
+    OutputCapUnsupported { protocol: SpecProtocol },
+    // Rule 5: usage.
+    #[error("unknown usage mapping `{0}`")]
+    UnknownUsageMapping(String),
+    #[error("estimated usage requires {protocol} stream_usage = none")]
+    EstimatedWithStreamUsage { protocol: SpecProtocol },
+    // Rule 6: errors.
+    #[error("unknown error class `{0}`")]
+    UnknownErrorClass(String),
+    #[error("error rule ({status}, {body_contains:?}) appears twice")]
+    DuplicateErrorRule {
+        status: u16,
+        body_contains: Option<String>,
+    },
+    // Rule 7: settlement.
+    #[error("proven_zero status {0} is not 4xx")]
+    ProvenZeroNot4xx(u16),
+    #[error("status {0} may follow an executed request")]
+    ProvenZeroMayHaveRun(u16),
+    #[error("proven_zero_5xx status {0} is not 5xx")]
+    ProvenZero5xxNot5xx(u16),
+    #[error("proven_zero_5xx needs contract_evidence")]
+    ProvenZero5xxWithoutEvidence,
+    #[error("proven_zero_5xx needs trust builtin or attested")]
+    ProvenZero5xxUntrusted,
+    // Rule 8: cost bound.
+    #[error("cost_bound.input = count_tokens needs endpoint.paths.count_tokens")]
+    CountTokensPathMissing,
+    #[error("unknown tokenizer `{0}`")]
+    UnknownTokenizer(String),
+    // Rule 9: quirks.
+    #[error("family compat_quirks needs `quirks`")]
+    QuirksMissing,
+    #[error("family compat_config may not name `quirks`")]
+    QuirksForbidden,
+    #[error("quirk hook `{0}` is not registered")]
+    UnregisteredQuirk(String),
+    #[error("quirk hook `{quirk}` does not cover {protocol}")]
+    QuirkProtocolsUncovered {
+        quirk: String,
+        protocol: SpecProtocol,
+    },
+    // Rule 10: model rules.
+    #[error("model rule glob `{0}` does not compile")]
+    InvalidGlob(String),
+}
