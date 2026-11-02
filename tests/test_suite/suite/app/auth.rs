@@ -119,7 +119,7 @@ async fn start_with(fx: &Fx, case: &str, cfg: AuthConfig, unreachable_redis: boo
         PgSnapshotSource::new(&fx.h.pools, SecretValue::new(fx.h.db.url()), listen.clone());
     let (mut reloader, handle) = Reloader::new(
         source,
-        PgCatalogStore::new(&fx.h.pools),
+        PgCatalogStore::new(&fx.h.pools, Arc::new(UlidGen)),
         fx.clock.clone(),
         ReloadConfig {
             check_interval: Duration::from_secs(3600),
@@ -881,7 +881,7 @@ async fn master_key_guessing_is_throttled_and_not_an_oracle() {
         );
         let (_reloader, handle) = Reloader::new(
             source,
-            PgCatalogStore::new(&fx.h.pools),
+            PgCatalogStore::new(&fx.h.pools, Arc::new(UlidGen)),
             fx.clock.clone(),
             ReloadConfig::default(),
         );

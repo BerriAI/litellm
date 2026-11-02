@@ -9,27 +9,35 @@ use litellm_domain::ids::CatalogVersionId;
 use litellm_ports::catalog::{
     CatalogOrigin, CatalogStore, CatalogStoreError, CatalogVersionMeta, DocKind, UpsertOutcome,
 };
+use litellm_ports::clock::IdGen;
 use litellm_ports::config::ConfigScope;
 use litellm_ports::jobs::LeaderLease;
 use litellm_util::compress::{gunzip_limited, gzip};
 use sqlx::{PgConnection, PgPool};
-use ulid::Ulid;
 
 use crate::ids::{from_uuid, to_uuid, ts_to_micros};
 use crate::jobs::fence;
 use crate::pools::PgPools;
 use crate::revision::bump;
 
-/// Reads catalog versions through the admin pool.
-#[derive(Debug, Clone)]
+/// Reads catalog versions through the admin pool; new version ids come from `ids` (D5).
+#[derive(Clone)]
 pub struct PgCatalogStore {
     pool: PgPool,
+    ids: Arc<dyn IdGen>,
+}
+
+impl std::fmt::Debug for PgCatalogStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgCatalogStore").finish_non_exhaustive()
+    }
 }
 
 impl PgCatalogStore {
-    pub fn new(pools: &PgPools) -> PgCatalogStore {
+    pub fn new(pools: &PgPools, ids: Arc<dyn IdGen>) -> PgCatalogStore {
         PgCatalogStore {
             pool: pools.admin().clone(),
+            ids,
         }
     }
 }
@@ -69,7 +77,7 @@ impl CatalogStore for PgCatalogStore {
         let encoded = EncodedVersion::new(raw, doc)?;
         let mut tx = self.pool.begin().await.map_err(db)?;
         lock_global_revision(&mut tx).await?;
-        let id = insert_version(&mut tx, kind, &encoded, doc, None).await?;
+        let id = insert_version(&mut tx, &*self.ids, kind, &encoded, doc, None).await?;
         let has_active = sqlx::query_scalar!(
             "SELECT EXISTS (SELECT 1 FROM catalog_versions \
              WHERE doc_kind = $1 AND is_active) AS \"present!\"",
@@ -110,7 +118,7 @@ impl CatalogStore for PgCatalogStore {
             .await
             .map_err(CatalogStoreError::Fenced)?;
         lock_global_revision(&mut tx).await?;
-        let id = insert_version(&mut tx, kind, &encoded, doc, Some(url)).await?;
+        let id = insert_version(&mut tx, &*self.ids, kind, &encoded, doc, Some(url)).await?;
         let active = sqlx::query_scalar!(
             "SELECT id FROM catalog_versions WHERE doc_kind = $1 AND is_active",
             kind_name(kind)
@@ -192,6 +200,7 @@ async fn lock_global_revision(conn: &mut PgConnection) -> Result<(), CatalogStor
 /// `url` is the remote source; `None` stores an embedded version.
 async fn insert_version(
     conn: &mut PgConnection,
+    ids: &dyn IdGen,
     kind: DocKind,
     encoded: &EncodedVersion,
     doc: &CatalogDocument,
@@ -203,7 +212,7 @@ async fn insert_version(
          (id, doc_kind, content_sha256, content_gz, entry_count, load_report, source, source_url) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
          ON CONFLICT (doc_kind, content_sha256) DO NOTHING",
-        to_uuid(Ulid::new()),
+        to_uuid(ids.ulid()),
         kind_name(kind),
         doc.content_sha256,
         encoded.content_gz,

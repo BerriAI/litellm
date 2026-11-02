@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use clap::Parser;
+use litellm_app::UlidGen;
 use litellm_domain::billing::{
     BillingEvent, ChargePolicy, OperationRole, SettlementBasis, SettlementContract, Slot,
     UsageOrigin,
@@ -651,7 +652,7 @@ async fn activate_catalog(direct_url: &str) -> Result<PriceVersion, BenchError> 
         PgPools::connect(&pools_config(direct_url, sizes, "bench_hot_account-seed")).await?;
     let doc =
         parse_document(EMBEDDED_PRICE_CATALOG).map_err(|e| BenchError::Catalog(e.to_string()))?;
-    let outcome = PgCatalogStore::new(&pools)
+    let outcome = PgCatalogStore::new(&pools, Arc::new(UlidGen))
         .upsert_embedded(DocKind::PriceCatalog, EMBEDDED_PRICE_CATALOG, &doc)
         .await
         .map_err(|e| BenchError::Catalog(e.to_string()));
@@ -893,6 +894,7 @@ async fn open_instances(url: &str, s: &Settings) -> Result<Vec<Instance>, BenchE
                 lease_ttl: LEASE_TTL,
                 accrual_lookback_days: 7,
             },
+            Arc::new(UlidGen),
         );
         instances.push(Instance {
             pools: Arc::new(pools),

@@ -1,7 +1,9 @@
 //! P2 background jobs (plan Task 16 Step 4b, R3; D28).
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use litellm_app::UlidGen;
 use litellm_app::jobs::{IdempotencyCleanup, Job, Schedule};
 use litellm_domain::ids::InstanceId;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
@@ -227,7 +229,7 @@ fn maintenance_at<C: Clock>(
     clock: C,
 ) -> PartitionMaintenance<PgPartitionMaintenance, C> {
     PartitionMaintenance {
-        repo: PgPartitionMaintenance::new(&l.pools, DEFAULT_LOCK_TIMEOUT),
+        repo: PgPartitionMaintenance::new(&l.pools, DEFAULT_LOCK_TIMEOUT, Arc::new(UlidGen)),
         clock,
         ahead_months: DEFAULT_AHEAD_MONTHS,
         retention_months,
@@ -848,7 +850,7 @@ async fn fenced_job_writes_nothing() {
         assert!(matches!(fenced, Err(JobError::Fenced { .. })), "{fenced:?}");
         assert_eq!(operation_ids(&l).await, [to_uuid(old.ulid())]);
 
-        let repo = PgPartitionMaintenance::new(&l.pools, DEFAULT_LOCK_TIMEOUT);
+        let repo = PgPartitionMaintenance::new(&l.pools, DEFAULT_LOCK_TIMEOUT, Arc::new(UlidGen));
         let parts = attached(&l, PartitionedTable::SpendEvents).await;
         let far = utc(this_month() + 10.years());
         let dropped = repo
@@ -923,6 +925,7 @@ async fn size_cap_keeps_the_previous_month_just_after_month_start() {
 // D30, D36; ruling E-T16-1).
 mod lifecycle_and_ptu {
     use std::str::FromStr;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use jiff::civil::time;
@@ -941,7 +944,7 @@ mod lifecycle_and_ptu {
     use litellm_domain::limits::{Budget, BudgetPeriod, LimitPolicy};
     use litellm_domain::money::Money;
     use litellm_domain::usage::ServiceUnit;
-    use litellm_domain::usage::detail::UsageDetail;
+    use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
     use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
     use litellm_infra_postgres::ids::{to_uuid, ts_to_micros};
     use litellm_infra_postgres::jobs::PgJobLock;
@@ -1451,6 +1454,7 @@ mod lifecycle_and_ptu {
                     lease_ttl: Duration::from_secs(600),
                     accrual_lookback_days: self.repo_lookback_days,
                 },
+                Arc::new(UlidGen),
             )
         }
 
@@ -1652,6 +1656,19 @@ mod lifecycle_and_ptu {
                 assert_eq!(op.settlement_basis.as_deref(), Some("contract_estimated"));
                 assert_eq!(op.settled_amount, Some(dec("72.00")));
                 assert_eq!(provisioned_seconds(op), Decimal::from(86_400));
+                // A PTU accrual is its own family, never chat usage (D6).
+                let detail: UsageDetail =
+                    serde_json::from_value(op.detail.clone().unwrap()).unwrap();
+                assert!(
+                    matches!(
+                        detail,
+                        UsageDetail::Service {
+                            family: EndpointFamily::Provisioned,
+                            ..
+                        }
+                    ),
+                    "{detail:?}"
+                );
                 // The request id's time part and the period anchor are the settled day (D30,
                 // E-T22-1).
                 let request = Ulid::from_bytes(op.request_id.into_bytes());

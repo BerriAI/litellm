@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use litellm_app::SystemClock;
+use litellm_app::UlidGen;
 use litellm_app::config::{ReloadConfig, Reloader};
 use litellm_app::end_users::{
     EndUserCache, EndUserInvalidation, EndUserResolution, effective_policy,
@@ -83,7 +84,7 @@ async fn env(case: &str, admission: u32) -> Env {
     .await
     .unwrap();
     let tenant = TenantFixture::insert_org_team_key(&pool).await.unwrap();
-    let repo = PgEndUserRepo::new(&pools);
+    let repo = PgEndUserRepo::new(&pools, Arc::new(UlidGen));
     Env {
         db,
         pool,
@@ -277,6 +278,7 @@ fn billing(e: &Env) -> PgBillingRepo {
             lease_ttl: Duration::from_secs(600),
             accrual_lookback_days: 7,
         },
+        Arc::new(UlidGen),
     )
 }
 
@@ -648,7 +650,7 @@ async fn policy_change_evicts_cache() {
         );
         let (mut reloader, _handle) = Reloader::new(
             source,
-            PgCatalogStore::new(&e.pools),
+            PgCatalogStore::new(&e.pools, Arc::new(UlidGen)),
             SystemClock,
             ReloadConfig {
                 check_interval: Duration::from_secs(3600),

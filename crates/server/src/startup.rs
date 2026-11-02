@@ -341,7 +341,7 @@ async fn start(
         .await
         .map_err(fail(SCHEDULER, Exit::Dependency, "postgres_error"))?;
     life.lock = Some(lock.clone());
-    let billing = PgBillingRepo::new(&pools, cfg.billing.billing_config());
+    let billing = PgBillingRepo::new(&pools, cfg.billing.billing_config(), Arc::new(UlidGen));
     let jobs = scheduler(&boot, &pools, &billing, lock, secrets.keyring, role)?;
     let (pg_health, pg_health_feed) = PgHealthFeed::channel();
     billing_loops(cfg, billing, instance, role, pg_health_feed, life.tasks());
@@ -536,7 +536,7 @@ async fn postgres(
     check_durability(&pools, cfg.postgres.durability).await?;
     ensure_partitions(&pools, cfg.billing.partition_lock_timeout).await?;
     let document = embedded::document().map_err(fail(POSTGRES, Exit::Other, "catalog_invalid"))?;
-    let catalog = PgCatalogStore::new(&pools)
+    let catalog = PgCatalogStore::new(&pools, Arc::new(UlidGen))
         .upsert_embedded(DocKind::PriceCatalog, EMBEDDED_PRICE_CATALOG, &document)
         .await
         .map_err(|error| catalog_failure(POSTGRES, error))?;
@@ -570,7 +570,7 @@ async fn postgres(
 /// traffic (E-T12-1): until an admin instance's `partition_maintenance` runs, a settlement would
 /// otherwise land in a DEFAULT partition, which makes that month's creation fail for good.
 async fn ensure_partitions(pools: &PgPools, lock_timeout: Duration) -> Result<(), StartupError> {
-    let partitions = PgPartitionMaintenance::new(pools, lock_timeout);
+    let partitions = PgPartitionMaintenance::new(pools, lock_timeout, Arc::new(UlidGen));
     for t in PartitionedTable::ALL {
         let created = partitions
             .ensure_unfenced(t, DEFAULT_AHEAD_MONTHS)
@@ -652,7 +652,7 @@ async fn load_config(
     );
     let (mut reloader, snapshot) = Reloader::new(
         source,
-        PgCatalogStore::new(pools),
+        PgCatalogStore::new(pools, Arc::new(UlidGen)),
         SystemClock,
         cfg.config_sync.reload_config(),
     );
@@ -709,7 +709,7 @@ fn follow_invalidations(
     let auth_stop = stop.clone();
     set.spawn(async move { auth.run_invalidation(auth_stop).await });
     let end_users = EndUserCache::new(
-        PgEndUserRepo::new(pools),
+        PgEndUserRepo::new(pools, Arc::new(UlidGen)),
         END_USER_CACHE_TTL,
         END_USER_CACHE_CAPACITY,
     );
@@ -761,14 +761,18 @@ fn scheduler(
     if let (Some(source), Some(refresh)) = (boot.catalog_source.clone(), &cfg.catalog.refresh) {
         jobs.register(Box::new(CatalogRefreshJob {
             source,
-            store: PgCatalogStore::new(pools),
+            store: PgCatalogStore::new(pools, Arc::new(UlidGen)),
             limits: IntegrityLimits::default(),
             interval: refresh.interval,
         }));
     }
     let retention = &cfg.billing.retention;
     jobs.register(Box::new(PartitionMaintenance {
-        repo: PgPartitionMaintenance::new(pools, cfg.billing.partition_lock_timeout),
+        repo: PgPartitionMaintenance::new(
+            pools,
+            cfg.billing.partition_lock_timeout,
+            Arc::new(UlidGen),
+        ),
         clock: SystemClock,
         ahead_months: DEFAULT_AHEAD_MONTHS,
         retention_months: retention.spend_events,

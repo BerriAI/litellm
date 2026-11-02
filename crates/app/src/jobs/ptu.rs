@@ -241,7 +241,7 @@ fn accrual(
             },
         },
         detail: UsageDetail::Service {
-            family: EndpointFamily::Chat,
+            family: EndpointFamily::Provisioned,
             target: TargetRef::ModelGroup(d.model_group),
             deployment: Some(d.id),
             provider: d.provider.clone(),

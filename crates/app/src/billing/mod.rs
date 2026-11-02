@@ -1,6 +1,7 @@
-//! The billing service of the call pipeline (design §8.7, §8.7.1, §8.18.1; plan D25, D33):
-//! admission, dispatch, settlement by call end (the settlement-basis matrix), partial evidence
-//! (M1) and manual resolution behind `billing:resolve` (R10) over one [`BillingRepo`]; leases
+//! Billing of the call pipeline (design §8.7, §8.7.1, §8.18.1; P2 plan D25, D33; P3 plan D4): the
+//! settlement items of a call end (the settlement-basis matrix) and of partial evidence (M1),
+//! which the pipeline hands to `AdmissionService::settle`, the one entry of call-path ledger
+//! orchestration; manual resolution behind `billing:resolve` (R10, [`ManualResolution`]); leases
 //! ([`lease`]) and the recovery of expired ones ([`recovery`], D7, D8).
 
 pub mod lease;
@@ -25,8 +26,8 @@ use litellm_domain::money::Money;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::{
-    AdmissionBatch, AdmitError, Admitted, Attribution, BillingError, BillingRepo, BudgetScope,
-    Dispatched, Lease, OperationSpec, PeriodAnchor, SettleItem, SettleOutcome, SettlementBatch,
+    AdmissionBatch, Attribution, BillingError, BillingRepo, BudgetScope, OperationSpec,
+    PeriodAnchor, SettleItem, SettleOutcome,
 };
 
 use crate::auth::Principal;
@@ -94,135 +95,87 @@ pub struct Pricing<'a> {
     pub ctx: PricingContext,
 }
 
-/// Billing use cases over a repository, acting as gateway instance `instance` (the owner of the
-/// leases it takes).
+/// The settlement item of a dispatched operation by how its call ended (§8.7.1): `ProvenZero` at
+/// amount 0 (`NotInvoked` as `SettleNotInvoked`), any other basis at the price of `detail`'s
+/// usage. `Unknown` makes a metered operation uncertain (its reservation kept) and settles a price
+/// contract at the priced amount. A partial end is refused: it settles through
+/// [`settle_item_partial`], which carries its evidence. The pipeline settles the item through
+/// `AdmissionService::settle` (D4).
+pub fn settle_item_for_end(
+    op: OperationId,
+    end: CallEnd,
+    detail: UsageDetail,
+    pricing: &Pricing<'_>,
+) -> Result<SettleItem, BillingError> {
+    let basis = settlement_basis_for(end);
+    let (event, cost) = match basis {
+        SettlementBasis::PartialEvidence => {
+            return Err(BillingError::InvalidBatch(
+                "a partial call end settles with its evidence",
+            ));
+        }
+        SettlementBasis::ProvenZero if end == CallEnd::NotInvoked => {
+            (BillingEvent::SettleNotInvoked, zero_cost(pricing))
+        }
+        SettlementBasis::ProvenZero => (BillingEvent::Settle { basis }, zero_cost(pricing)),
+        SettlementBasis::Authoritative
+        | SettlementBasis::ContractEstimated
+        | SettlementBasis::Unknown => (BillingEvent::Settle { basis }, price(&detail, pricing)?),
+    };
+    Ok(SettleItem {
+        op,
+        event,
+        usage_detail: detail,
+        cost,
+        evidence: None,
+    })
+}
+
+/// The settlement item of a cut stream on its evidence (M1): the usage of `partial_usage` (input
+/// reported by the upstream, else `admitted_prompt`; forwarded output times the safety factor)
+/// replaces `detail`'s usage and is priced; the evidence is saved with the settlement.
+pub fn settle_item_partial(
+    op: OperationId,
+    e: PartialEvidence,
+    admitted_prompt: u64,
+    detail: UsageDetail,
+    pricing: &Pricing<'_>,
+) -> Result<SettleItem, BillingError> {
+    let usage = partial_usage(&e, admitted_prompt)
+        .map_err(|_| BillingError::InvalidBatch("the partial evidence overflows"))?;
+    let detail = with_usage(detail, usage)?;
+    let cost = price(&detail, pricing)?;
+    let evidence =
+        serde_json::to_value(e).map_err(|err| BillingError::Persistence(err.to_string()))?;
+    Ok(SettleItem {
+        op,
+        event: BillingEvent::Settle {
+            basis: SettlementBasis::PartialEvidence,
+        },
+        usage_detail: detail,
+        cost,
+        evidence: Some(evidence),
+    })
+}
+
+/// Manual resolution of uncertain operations (§8.7.1, R10) over a repository, acting as gateway
+/// instance `instance` (the owner of the lease it takes over). Not call orchestration: that is
+/// `AdmissionService` alone (D4).
 #[derive(Debug, Clone)]
-pub struct Billing<R: BillingRepo> {
+pub struct ManualResolution<R: BillingRepo> {
     repo: R,
     instance: InstanceId,
 }
 
-impl<R: BillingRepo> Billing<R> {
-    pub fn new(repo: R, instance: InstanceId) -> Billing<R> {
-        Billing { repo, instance }
-    }
-
-    /// Creates the request's operations and reserves their bounds (one transaction).
-    pub async fn admit(&self, batch: AdmissionBatch) -> Result<Admitted, AdmitError> {
-        self.repo.admit(batch).await
-    }
-
-    /// Moves reserved operations to dispatched under a lease of this instance; the upstream call
-    /// may start only after this returns `Ok`.
-    pub async fn dispatch(&self, ops: &[OperationId]) -> Result<Dispatched, BillingError> {
-        self.repo.dispatch(ops, self.instance).await
-    }
-
-    /// Settles one operation. A repeated settlement of a final operation is an idempotent
-    /// success that returns the existing result (`SettleOutcome::Existing`, M2).
-    pub async fn settle_one(
-        &self,
-        lease: Option<Lease>,
-        item: SettleItem,
-    ) -> Result<SettleOutcome, BillingError> {
-        let op = item.op;
-        let settled = self
-            .repo
-            .settle(SettlementBatch {
-                release: Vec::new(),
-                lease,
-                items: vec![item],
-            })
-            .await?;
-        settled
-            .items
-            .into_iter()
-            .find(|settled| settled.op == op)
-            .map(|settled| settled.outcome)
-            .ok_or_else(|| BillingError::Persistence(format!("no settlement outcome for {op}")))
-    }
-
-    /// Settles a dispatched operation by how its call ended (§8.7.1): `ProvenZero` at amount 0
-    /// (`NotInvoked` as `SettleNotInvoked`), any other basis at the price of `detail`'s usage.
-    /// `Unknown` makes a metered operation uncertain (its reservation kept) and settles a price
-    /// contract at the priced amount. A partial end settles through
-    /// [`settle_partial`](Self::settle_partial), which carries its evidence.
-    pub async fn settle_end(
-        &self,
-        lease: Option<Lease>,
-        op: OperationId,
-        end: CallEnd,
-        detail: UsageDetail,
-        pricing: &Pricing<'_>,
-    ) -> Result<SettleOutcome, BillingError> {
-        let basis = settlement_basis_for(end);
-        let (event, cost) = match basis {
-            SettlementBasis::PartialEvidence => {
-                return Err(BillingError::InvalidBatch(
-                    "a partial call end settles with its evidence",
-                ));
-            }
-            SettlementBasis::ProvenZero if end == CallEnd::NotInvoked => {
-                (BillingEvent::SettleNotInvoked, zero_cost(pricing))
-            }
-            SettlementBasis::ProvenZero => (BillingEvent::Settle { basis }, zero_cost(pricing)),
-            SettlementBasis::Authoritative
-            | SettlementBasis::ContractEstimated
-            | SettlementBasis::Unknown => {
-                (BillingEvent::Settle { basis }, price(&detail, pricing)?)
-            }
-        };
-        self.settle_one(
-            lease,
-            SettleItem {
-                op,
-                event,
-                usage_detail: detail,
-                cost,
-                evidence: None,
-            },
-        )
-        .await
-    }
-
-    /// Settles a cut stream on its evidence (M1): the usage of `partial_usage` (input reported
-    /// by the upstream, else `admitted_prompt`; forwarded output times the safety factor)
-    /// replaces `detail`'s usage and is priced; the evidence is saved with the settlement.
-    pub async fn settle_partial(
-        &self,
-        lease: Option<Lease>,
-        op: OperationId,
-        e: PartialEvidence,
-        admitted_prompt: u64,
-        detail: UsageDetail,
-        pricing: &Pricing<'_>,
-    ) -> Result<SettleOutcome, BillingError> {
-        let usage = partial_usage(&e, admitted_prompt)
-            .map_err(|_| BillingError::InvalidBatch("the partial evidence overflows"))?;
-        let detail = with_usage(detail, usage)?;
-        let cost = price(&detail, pricing)?;
-        let evidence =
-            serde_json::to_value(e).map_err(|err| BillingError::Persistence(err.to_string()))?;
-        self.settle_one(
-            lease,
-            SettleItem {
-                op,
-                event: BillingEvent::Settle {
-                    basis: SettlementBasis::PartialEvidence,
-                },
-                usage_detail: detail,
-                cost,
-                evidence: Some(evidence),
-            },
-        )
-        .await
+impl<R: BillingRepo> ManualResolution<R> {
+    pub fn new(repo: R, instance: InstanceId) -> ManualResolution<R> {
+        ManualResolution { repo, instance }
     }
 
     /// Resolves an uncertain operation at the verified amount, for an actor holding
-    /// `billing:resolve` on it (§8.7.1, R10): authorization against the operation's stored
-    /// org/team/project, then a take-over of its lease by this instance (only an uncertain
-    /// operation can be taken over; a dispatched one is refused before any write), then the
-    /// resolution.
+    /// `billing:resolve` on it: authorization against the operation's stored org/team/project,
+    /// then a take-over of its lease by this instance (only an uncertain operation can be taken
+    /// over; a dispatched one is refused before any write), then the resolution.
     pub async fn resolve_as(
         &self,
         actor: &Subject,
