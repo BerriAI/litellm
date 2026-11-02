@@ -107,6 +107,9 @@ CREATE TABLE api_keys (
   expires_at timestamptz, predecessor_key_id uuid REFERENCES api_keys (id), claim_expires_at timestamptz, grace_until timestamptz,
   -- 轮换谱系根（P2 终审 E-FR-1 ②）：首个 key 为自身 id，successor 继承前任的根；key 级预算账户与限流作用域按根归属
   lineage_root_id uuid NOT NULL,
+  -- key 限额是谱系属性（P2 终审复审 E-FR-2）：limit_policy 只在根行；limit_version 为根行的限额版本，
+  -- 只由限额写入递增，与状态变更递增的 version 分离
+  limit_version bigint NOT NULL DEFAULT 1 CHECK (limit_version >= 1),
   rotation_interval_s bigint CHECK (rotation_interval_s > 0), next_rotation_at timestamptz, deleted_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
@@ -118,6 +121,7 @@ CREATE TABLE api_keys (
   FOREIGN KEY (predecessor_key_id, team_id, org_id) REFERENCES api_keys (id, team_id, org_id),
   FOREIGN KEY (lineage_root_id, team_id, org_id) REFERENCES api_keys (id, team_id, org_id),
   CHECK ((predecessor_key_id IS NULL) = (lineage_root_id = id)),
+  CHECK (lineage_root_id = id OR limit_policy IS NULL),
   -- key 所属 project 必须在该 key 的 team 内（Task 13 M2）
   FOREIGN KEY (project_id, team_id) REFERENCES projects (id, team_id),
   CHECK (num_nonnulls(owner_user_id, owner_service_account_id) = 1),
