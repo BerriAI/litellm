@@ -19,9 +19,13 @@ pub trait Ed25519Signer {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SignError {
-    #[error("a {signer:?} signing key cannot sign a {document:?} document")]
+    #[error(
+        "a {document:?} document needs a {document:?} key \
+         (signer purpose {signer:?}, declared key purpose {declared:?})"
+    )]
     WrongPurpose {
         signer: KeyPurpose,
+        declared: KeyPurpose,
         document: KeyPurpose,
     },
     #[error("the signer's key id or public key differs from the declared trusted key")]
@@ -77,12 +81,10 @@ fn sign_document(
     key: &TrustedKey,
     document: KeyPurpose,
 ) -> Result<Vec<u8>, SignError> {
-    if let Some(wrong) = [signer.purpose(), key.purpose]
-        .into_iter()
-        .find(|purpose| *purpose != document)
-    {
+    if signer.purpose() != document || key.purpose != document {
         return Err(SignError::WrongPurpose {
-            signer: wrong,
+            signer: signer.purpose(),
+            declared: key.purpose,
             document,
         });
     }

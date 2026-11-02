@@ -56,6 +56,8 @@ pub enum LicenseKeysError {
     Manifest { path: PathBuf, message: String },
     #[error("key manifest: {0}")]
     KeySet(#[from] KeySetError),
+    #[error("embedded key table: {0}")]
+    EmbeddedTable(KeySetError),
     #[error("the {table} key table contains test key {fingerprint}")]
     TestKeyInKeySet {
         table: &'static str,
@@ -256,7 +258,8 @@ pub fn sign(
         .find(|key| key.key_id == args.key_id)
         .cloned()
         .ok_or_else(|| LicenseKeysError::UnknownKey(args.key_id.clone()))?;
-    if !TrustedKeys::embedded()
+    if !TrustedKeys::try_embedded()
+        .map_err(LicenseKeysError::EmbeddedTable)?
         .entries()
         .any(|embedded| *embedded == key)
     {
@@ -309,7 +312,7 @@ pub fn verify(envelope: &Path, manifest: &Path) -> Result<Verified, LicenseKeysE
 /// The CI gates of §8.17.11 against the embedded key table: see [`check_key_tables`], no test
 /// key material in `crates/` or `xtask/`, and the signer outside the server's closure.
 pub fn check(root: &Path) -> Result<(), LicenseKeysError> {
-    check_key_tables(root, &TrustedKeys::embedded())?;
+    check_key_tables(root, TrustedKeys::try_embedded())?;
     scan_test_keys(root)?;
     check_server_closure(&CrateGraph::from_metadata(&cargo_metadata(root)?)?)
 }
@@ -317,7 +320,13 @@ pub fn check(root: &Path) -> Result<(), LicenseKeysError> {
 /// No test-fixture key in `embedded` or the manifest, compared by fingerprint so any spelling
 /// of the key in source is caught (E-T11-1 ①); then both tables hold exactly the same entries
 /// (key id, purpose, public key, window; E-T11-1 ②).
-pub fn check_key_tables(root: &Path, embedded: &TrustedKeys) -> Result<(), LicenseKeysError> {
+/// An invalid embedded table fails the gate (E-T10-1 ②) instead of degrading to the empty set
+/// the server falls back to.
+pub fn check_key_tables(
+    root: &Path,
+    embedded: Result<TrustedKeys, KeySetError>,
+) -> Result<(), LicenseKeysError> {
+    let embedded = &embedded.map_err(LicenseKeysError::EmbeddedTable)?;
     let manifest = load_manifest(&root.join(MANIFEST))?;
     let fixture = fixture_seeds(root)?
         .iter()

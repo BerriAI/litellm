@@ -80,11 +80,23 @@ impl TrustedKeys {
         Self::from_table(EMBEDDED, REVOKED_KEY_IDS)
     }
 
+    /// The key set compiled into the binary, or why its table is invalid (the CI key gate).
+    pub fn try_embedded() -> Result<TrustedKeys, KeySetError> {
+        Self::try_from_table(EMBEDDED, REVOKED_KEY_IDS)
+    }
+
+    pub fn try_from_table(
+        keys: &[TrustedKey],
+        revoked: &[&str],
+    ) -> Result<TrustedKeys, KeySetError> {
+        let revoked = revoked.iter().map(|id| (*id).to_owned()).collect();
+        Self::new(keys.to_vec(), revoked)
+    }
+
     /// Builds a set from a static table, failing closed to the empty set (and logging ERROR)
     /// when the table is invalid: no trusted key means no license verifies (L-1).
     pub fn from_table(keys: &[TrustedKey], revoked: &[&str]) -> TrustedKeys {
-        let revoked = revoked.iter().map(|id| (*id).to_owned()).collect();
-        Self::new(keys.to_vec(), revoked).unwrap_or_else(|e| {
+        Self::try_from_table(keys, revoked).unwrap_or_else(|e| {
             tracing::error!(error = %e, "license key table is invalid; trusting no keys");
             TrustedKeys {
                 keys: BTreeMap::new(),
