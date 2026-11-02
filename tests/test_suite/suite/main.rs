@@ -21,6 +21,7 @@ mod infra_postgres;
 
 mod api_http;
 mod app;
+mod http_identity;
 mod infra_http;
 
 mod infra_cloud_auth;

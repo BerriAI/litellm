@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
 
 use litellm_domain::authz::{
-    Action, AdminResource, Caller, Decision, DenyReason, KeyScope, OwnerReach, ProviderScope, Role,
-    RoleGrant, RoleScope, Subject, Target, authorize, authorize_merge, owner_reach,
+    Action, AdminResource, AuthMethod, Caller, Decision, DenyReason, KeyScope, OwnerReach,
+    ProviderScope, Role, RoleGrant, RoleScope, Subject, Target, authorize, authorize_merge,
+    owner_reach,
 };
-use litellm_domain::ids::{ApiKeyId, OrgId, ProjectId, TeamId, UserId};
+use litellm_domain::ids::{ApiKeyId, IdentityProviderId, OrgId, ProjectId, TeamId, UserId};
 use ulid::Ulid;
 
 use AdminResource as R;
@@ -891,4 +892,92 @@ fn org_admin_reads_of_other_users_respect_the_ceiling() {
             ALLOW
         );
     }
+}
+
+fn external(scopes: &[KeyScope], grants: Vec<RoleGrant>) -> Subject {
+    Subject {
+        caller: Caller::External {
+            user: Some(user(ME)),
+            method: AuthMethod::Jwt {
+                provider: IdentityProviderId::new(u(31)),
+            },
+            scopes: scopes.iter().copied().collect::<BTreeSet<_>>(),
+        },
+        grants,
+    }
+}
+
+#[test]
+fn external_caller_needs_admin_scope_for_admin_actions() {
+    let own = target(At::OwnOrg, true);
+    let inference_only = external(&[KeyScope::Inference], vec![grant_of(Who::PlatformAdmin)]);
+    assert_eq!(authorize(&inference_only, &Action::Inference, &own), ALLOW);
+    for (action, needed) in [
+        (Action::Read(R::Users), KeyScope::AdminRead),
+        (Action::ReadEntitlements, KeyScope::AdminRead),
+        (Action::Write(R::IdentityProviders), KeyScope::AdminWrite),
+        (Action::ApproveEmailDomain, KeyScope::AdminWrite),
+        (Action::Mcp, KeyScope::Mcp),
+    ] {
+        assert_eq!(
+            authorize(&inference_only, &action, &own),
+            missing(needed),
+            "{action:?}"
+        );
+    }
+
+    let platform_writer = external(&[KeyScope::AdminWrite], vec![grant_of(Who::PlatformAdmin)]);
+    assert_eq!(
+        authorize(&platform_writer, &Action::Write(R::IdentityProviders), &own),
+        ALLOW
+    );
+    assert_eq!(
+        authorize(&platform_writer, &Action::ReadEntitlements, &own),
+        ALLOW
+    );
+    let org_writer = external(&[KeyScope::AdminWrite], vec![grant_of(Who::OrgAdmin)]);
+    assert_eq!(
+        authorize(&org_writer, &Action::Write(R::IdentityProviders), &own),
+        ALLOW
+    );
+    assert_eq!(
+        authorize(
+            &org_writer,
+            &Action::ApproveEmailDomain,
+            &target(At::OwnOrg, false)
+        ),
+        NOT_PERMITTED
+    );
+    assert_eq!(
+        authorize(
+            &org_writer,
+            &Action::Write(R::IdentityProviders),
+            &target(At::OtherOrg, true)
+        ),
+        NOT_PERMITTED
+    );
+    let scoped_without_roles = external(&[KeyScope::AdminRead, KeyScope::AdminWrite], vec![]);
+    assert_eq!(
+        authorize(&scoped_without_roles, &Action::Read(R::Users), &own),
+        NOT_PERMITTED
+    );
+    // Self-service reads still follow the external caller's user.
+    let mine = Target {
+        owner_user: Some(user(ME)),
+        ..Target::default()
+    };
+    assert_eq!(
+        authorize(&scoped_without_roles, &Action::Read(R::Sessions), &mine),
+        ALLOW
+    );
+    // Without a key of its own an external caller can never claim one as itself.
+    let claimer = external(&[KeyScope::KeyClaimSelf], vec![]);
+    let any_key = Target {
+        key: Some(ApiKeyId::new(u(7))),
+        ..Target::default()
+    };
+    assert_eq!(
+        authorize(&claimer, &Action::ClaimKey, &any_key),
+        Decision::Deny(DenyReason::ClaimNotSelf)
+    );
 }

@@ -10,6 +10,7 @@ mod cost_apply;
 mod cost_lower;
 mod cost_rate;
 mod credential;
+mod identity;
 mod ids;
 mod keys;
 mod license;

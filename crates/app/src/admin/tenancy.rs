@@ -280,6 +280,8 @@ pub(super) fn audit_entry(actor: &Actor, id: EventId) -> AuditEntry {
         actor_kind: match actor.subject.caller {
             Caller::Session { .. } => AuditActorKind::User,
             Caller::Key { .. } => AuditActorKind::Key,
+            Caller::External { user: Some(_), .. } => AuditActorKind::User,
+            Caller::External { user: None, .. } => AuditActorKind::System,
             Caller::MasterKey => AuditActorKind::MasterKey,
         },
         actor_id: actor.audit_id.clone(),
@@ -338,14 +340,18 @@ fn ceiling(actor: &Actor, role: Role, target: &Target) -> Result<(), TenancyErro
 /// cannot create user-attributed rows.
 fn acting_user(actor: &Actor) -> Result<UserId, TenancyError> {
     match actor.subject.caller {
-        Caller::Session { user } => Ok(user),
-        Caller::Key {
+        Caller::Session { user }
+        | Caller::Key {
             owner_user: Some(user),
             ..
+        }
+        | Caller::External {
+            user: Some(user), ..
         } => Ok(user),
         Caller::Key {
             owner_user: None, ..
         }
+        | Caller::External { user: None, .. }
         | Caller::MasterKey => Err(TenancyError::Forbidden),
     }
 }

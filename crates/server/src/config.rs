@@ -14,6 +14,7 @@ use std::time::Duration;
 use http::HeaderValue;
 use ipnet::IpNet;
 use jiff::SignedDuration;
+use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::inbound::InboundConfig;
 use litellm_app::admission::backlog::BacklogConfig;
 use litellm_app::auth::{AuthConfig, MASTER_KEY_MIN_CHARS};
@@ -333,6 +334,7 @@ pub(crate) struct ServerSection {
     pub(crate) inbound: InboundSection,
     pub(crate) http1: Http1Section,
     pub(crate) http2: Http2Section,
+    trusted_proxies: TrustedProxiesSection,
 }
 
 impl Default for ServerSection {
@@ -345,6 +347,7 @@ impl Default for ServerSection {
             inbound: InboundSection::default(),
             http1: Http1Section::default(),
             http2: Http2Section::default(),
+            trusted_proxies: TrustedProxiesSection::default(),
         }
     }
 }
@@ -354,6 +357,44 @@ impl ServerSection {
     pub(crate) fn public_base_url(&self) -> Option<&Url> {
         self.public_base_url.as_ref()
     }
+
+    /// The proxies whose `X-Forwarded-For` entries and identity headers are believed (D4).
+    pub(crate) fn trusted_proxies(&self) -> TrustedProxies {
+        TrustedProxies {
+            cidrs: self.trusted_proxies.cidrs.iter().map(|c| c.0).collect(),
+            xff_hops: self.trusted_proxies.xff_hops,
+        }
+    }
+}
+
+/// `[server.trusted_proxies]`: none by default, so the TCP peer is the client.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct TrustedProxiesSection {
+    cidrs: Vec<Cidr>,
+    #[serde(deserialize_with = "de_xff_hops")]
+    xff_hops: u8,
+}
+
+impl Default for TrustedProxiesSection {
+    fn default() -> Self {
+        TrustedProxiesSection {
+            cidrs: Vec::new(),
+            xff_hops: 1,
+        }
+    }
+}
+
+const MAX_XFF_HOPS: u8 = 8;
+
+fn de_xff_hops<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    let hops = u8::deserialize(d)?;
+    if !(1..=MAX_XFF_HOPS).contains(&hops) {
+        return Err(de::Error::custom(format!(
+            "must be between 1 and {MAX_XFF_HOPS}"
+        )));
+    }
+    Ok(hops)
 }
 
 /// Smallest read buffer hyper accepts for HTTP/1 (it panics below it).

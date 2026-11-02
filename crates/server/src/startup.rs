@@ -303,9 +303,12 @@ async fn start(
     let boot = bootstrap(path, &log)?;
     let cfg = &boot.loaded.config;
     life.grace = cfg.server.shutdown_grace;
+    let proxies = cfg.server.trusted_proxies();
     tracing::info!(
         role = role.name(),
         public_base_url = cfg.server.public_base_url().map(|url| url.as_str()),
+        trusted_proxy_cidrs = proxies.cidrs.len(),
+        xff_hops = proxies.xff_hops,
         "bootstrap configuration loaded"
     );
     life.completed(BOOTSTRAP_CONFIG);
