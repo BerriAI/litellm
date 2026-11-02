@@ -23,7 +23,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 use litellm_domain::authz::{KeyScope, Role, Target};
 use litellm_domain::ids::{ApiKeyId, EventId, ProjectId, ServiceAccountId, TeamId, UserId};
-use litellm_domain::keys::{KeyHash, KeyPrefix};
+use litellm_domain::keys::{KeyHash, KeyPrefix, KeyTimes};
 use litellm_domain::limits::LimitPolicy;
 use litellm_domain::state::InvalidTransition;
 use litellm_domain::state::api_key::{ApiKeyEvent, ApiKeyState, BlockReason};
@@ -95,6 +95,16 @@ pub struct StoredKey {
 pub struct ServiceAccountInfo {
     pub team: TeamId,
     pub role: Role,
+}
+
+/// A live key with a deadline at or before the scan time: its state, the instants that drive its
+/// time-based transitions and whether it already has a pending claim (D27).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueKey {
+    pub id: ApiKeyId,
+    pub state: ApiKeyState,
+    pub times: KeyTimes,
+    pub has_pending: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -172,8 +182,18 @@ pub trait KeyRepo: Send + Sync {
         idem: &IdempotencyKey,
     ) -> impl Future<Output = Result<(), KeyError>> + Send;
 
-    /// Periodic rotation (D27): a `pending_claim` successor without secret. A predecessor with
-    /// a pending claim already keeps it (`false`, nothing written).
+    /// Live keys due at `now` (`now` is the business clock, D36), at most `limit`, in id order:
+    /// `active`/`blocked` past `expires_at`, `rotating` past `grace_until`, `pending_claim` past
+    /// `claim_expires_at` and `active` past `next_rotation_at` (one index range scan each).
+    fn due_keys(
+        &self,
+        now: Timestamp,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<DueKey>, KeyError>> + Send;
+
+    /// Periodic rotation (D27): a `pending_claim` successor without secret, and the
+    /// predecessor's `next_rotation_at` advanced by one rotation interval. A predecessor with a
+    /// pending claim already keeps it (`false`, nothing written).
     fn create_pending(
         &self,
         event: EventId,

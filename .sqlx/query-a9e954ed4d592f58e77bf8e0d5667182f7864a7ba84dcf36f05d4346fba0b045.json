@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO event_outbox (event_id, kind, metadata, dedup_key)\n         VALUES ($1, 'failed_tracking_spend',\n                 jsonb_build_object('reason', 'ptu_accrual', 'day', $2::text,\n                                    'affected', cardinality($3::text[]),\n                                    'deployments', to_jsonb($3::text[]),\n                                    'errors', to_jsonb($4::text[])),\n                 'failed_tracking_spend:ptu_accrual:' || $2::text)\n         ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a9e954ed4d592f58e77bf8e0d5667182f7864a7ba84dcf36f05d4346fba0b045"
+}

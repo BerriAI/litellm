@@ -23,6 +23,10 @@ pub enum Schedule {
     Every(Duration),
     /// Again as soon as the previous run finished.
     Continuous,
+    /// Once a day at this UTC time: a newly elected leader runs 24 h after the previous start
+    /// recorded by any leader or, with none recorded, at the next occurrence ([`align_daily`]);
+    /// each run schedules the next one at the next occurrence after it starts.
+    DailyAt(jiff::civil::Time),
 }
 
 /// A background job that runs only on the instance leading it.
@@ -164,4 +168,29 @@ impl<I: IdempotencyRepo> Job for IdempotencyCleanup<I> {
             }
         }
     }
+}
+
+// Key lifecycle and PTU fixed-cost accrual (design §8.16; plan Task 22).
+mod key_lifecycle;
+mod ptu;
+
+pub use key_lifecycle::KeyLifecycle;
+pub use ptu::PtuAccrual;
+
+const DAY_NANOS: i128 = 86_400 * 1_000_000_000;
+
+/// Time from `now` until the next `at` (UTC) strictly after it: `now` exactly at `at` waits a
+/// whole day. A [`Schedule::DailyAt`] job's first run waits this long; `job_runs.last_started`
+/// keeps later leaders on the same daily slot.
+pub fn align_daily(now: jiff::Timestamp, at: jiff::civil::Time) -> Duration {
+    let target =
+        (i128::from(at.hour()) * 3600 + i128::from(at.minute()) * 60 + i128::from(at.second()))
+            * 1_000_000_000
+            + i128::from(at.subsec_nanosecond());
+    let into_day = now.as_nanosecond().rem_euclid(DAY_NANOS);
+    let wait = match (target - into_day).rem_euclid(DAY_NANOS) {
+        0 => DAY_NANOS,
+        wait => wait,
+    };
+    Duration::from_nanos(u64::try_from(wait).unwrap_or(u64::MAX))
 }

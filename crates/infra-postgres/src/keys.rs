@@ -18,7 +18,8 @@ use litellm_domain::state::api_key::{
 use litellm_ports::idempotency::{IdempotencyKey, RETENTION};
 use litellm_ports::jobs::LeaderLease;
 use litellm_ports::keys::{
-    IssuedSecret, KeyError, KeyOwner, KeyRepo, KeyWrite, NewKey, ServiceAccountInfo, StoredKey,
+    DueKey, IssuedSecret, KeyError, KeyOwner, KeyRepo, KeyWrite, NewKey, ServiceAccountInfo,
+    StoredKey,
 };
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -517,6 +518,63 @@ impl KeyRepo for PgKeyRepo {
         })
     }
 
+    async fn due_keys(&self, now: Timestamp, limit: u32) -> Result<Vec<DueKey>, KeyError> {
+        sqlx::query!(
+            r#"WITH due AS (
+                 (SELECT id FROM api_keys
+                   WHERE state IN ('active', 'blocked') AND deleted_at IS NULL
+                     AND expires_at <= timestamptz 'epoch' + $1::bigint * interval '1 microsecond'
+                   ORDER BY expires_at LIMIT $2)
+                 UNION
+                 (SELECT id FROM api_keys
+                   WHERE state = 'rotating' AND deleted_at IS NULL
+                     AND grace_until <= timestamptz 'epoch' + $1::bigint * interval '1 microsecond'
+                   ORDER BY grace_until LIMIT $2)
+                 UNION
+                 (SELECT id FROM api_keys
+                   WHERE state = 'pending_claim' AND deleted_at IS NULL
+                     AND claim_expires_at
+                         <= timestamptz 'epoch' + $1::bigint * interval '1 microsecond'
+                   ORDER BY claim_expires_at LIMIT $2)
+                 UNION
+                 (SELECT id FROM api_keys
+                   WHERE state = 'active' AND deleted_at IS NULL
+                     AND next_rotation_at
+                         <= timestamptz 'epoch' + $1::bigint * interval '1 microsecond'
+                   ORDER BY next_rotation_at LIMIT $2))
+               SELECT k.id, k.state, k.block_reasons,
+                      (extract(epoch from k.expires_at) * 1000000)::bigint AS "expires_us",
+                      (extract(epoch from k.grace_until) * 1000000)::bigint AS "grace_us",
+                      (extract(epoch from k.claim_expires_at) * 1000000)::bigint AS "claim_us",
+                      (extract(epoch from k.next_rotation_at) * 1000000)::bigint AS "rotation_us",
+                      EXISTS (SELECT 1 FROM api_keys p
+                               WHERE p.predecessor_key_id = k.id AND p.state = 'pending_claim')
+                        AS "has_pending!"
+                 FROM api_keys k JOIN due ON due.id = k.id
+                ORDER BY k.id LIMIT $2"#,
+            ts_to_micros(now),
+            i64::from(limit)
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(persistence)?
+        .into_iter()
+        .map(|r| {
+            Ok(DueKey {
+                id: key_id(r.id),
+                state: key_state(&r.state, &r.block_reasons)?,
+                times: KeyTimes {
+                    expires_at: ts(r.expires_us)?,
+                    grace_until: ts(r.grace_us)?,
+                    claim_expires_at: ts(r.claim_us)?,
+                    next_rotation_at: ts(r.rotation_us)?,
+                },
+                has_pending: r.has_pending,
+            })
+        })
+        .collect()
+    }
+
     async fn create(
         &self,
         w: &KeyWrite,
@@ -688,6 +746,17 @@ impl KeyRepo for PgKeyRepo {
         if !insert_successor(&mut tx, pred, new_id, None, Some(claim_expires_at)).await? {
             return Ok(false);
         }
+        // The rotation that spawned this claim is done: the next one is one interval later.
+        sqlx::query!(
+            "UPDATE api_keys
+                SET next_rotation_at = next_rotation_at + rotation_interval_s * interval '1 second',
+                    updated_at = now()
+              WHERE id = $1",
+            pred
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(write_error)?;
         let e = Lifecycle {
             id: event,
             org: row.parents.org,
