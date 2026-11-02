@@ -145,19 +145,24 @@ struct LicensePayload {
     limits: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     min_srl_sequence: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct CriticalExtensions {
     #[serde(default)]
     crit: Vec<String>,
 }
 
 pub fn parse_license_payload(bytes: &[u8]) -> Result<ParsedLicense, DocError> {
-    let raw: LicensePayload = serde_json::from_slice(bytes).map_err(|e| json_error(&e))?;
-    if let Some(unknown) = raw
+    let critical: CriticalExtensions = serde_json::from_slice(bytes).map_err(|e| json_error(&e))?;
+    if let Some(unknown) = critical
         .crit
         .iter()
         .find(|c| !KNOWN_CRITICAL.contains(&c.as_str()))
     {
         return Err(DocError::UnknownCritical(unknown.clone()));
     }
+    let raw: LicensePayload = serde_json::from_slice(bytes).map_err(|e| json_error(&e))?;
     if raw.not_before > raw.expires_at || raw.expires_at.duration_since(raw.not_before) > MAX_WINDOW
     {
         return Err(DocError::Window);

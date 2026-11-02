@@ -17,10 +17,11 @@ use litellm_domain::license::gate::{
     write_allowed,
 };
 use litellm_domain::license::limits::{
-    LimitCounter, LimitOutcome, LimitPoint, Limits, counters_for, limit_outcome, over_limit,
+    LimitCounter, LimitOutcome, LimitPoint, Limits, UsageAfter, counters_for, limit_outcome,
+    over_limit,
 };
 use litellm_domain::license::select::{
-    Candidate, CandidateStatus, license_input, select_effective,
+    Candidate, CandidateStatus, Selection, license_input, select_effective,
 };
 use litellm_domain::state::license::{
     LicenseInput, LicenseInvalidity, LicenseState, evaluate_state,
@@ -791,6 +792,11 @@ fn payload_validation_bounds() {
         Err(DocError::UnknownCritical("x".into()))
     );
     assert!(parsed(json!({"crit": []})).is_ok());
+    assert_eq!(
+        parsed(json!({"crit": ["x"], "features": "not-a-list", "expires_at": 1})),
+        Err(DocError::UnknownCritical("x".into())),
+        "crit is checked before the rest of the payload is interpreted"
+    );
 
     let mixed = parsed(json!({"features": ["scim", "future_x"]})).unwrap();
     assert_eq!(
@@ -897,7 +903,6 @@ fn cand(id: &str, edits: Value) -> Candidate {
     };
     map.insert("license_id".into(), json!(id));
     Candidate {
-        id: LicenseId::from_str(id).unwrap(),
         parsed: parsed(Value::Object(map)).unwrap(),
         signature_ok: true,
     }
@@ -905,6 +910,10 @@ fn cand(id: &str, edits: Value) -> Candidate {
 
 fn lid(id: &str) -> LicenseId {
     LicenseId::from_str(id).unwrap()
+}
+
+fn effective_id(sel: &Selection) -> Option<LicenseId> {
+    sel.effective.as_ref().map(|p| p.license_id)
 }
 
 fn srl_seq(sequence: u64, revoked: Vec<Revocation>) -> ParsedSrl {
@@ -920,7 +929,7 @@ const T_EVAL: &str = "2026-03-01T00:00:00Z";
 
 fn state_of(cands: &[Candidate], srl: Option<&ParsedSrl>) -> (LicenseInput, LicenseState) {
     let sel = select_effective(cands, srl, install(), at(T_EVAL));
-    let input = license_input(&sel, cands, None);
+    let input = license_input(&sel, None);
     let state = evaluate_state(&input, at(T_EVAL));
     (input, state)
 }
@@ -937,7 +946,7 @@ fn selection_picks_latest_valid_without_merging() {
     );
     for cands in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
         let sel = select_effective(&cands, None, install(), at(T_EVAL));
-        assert_eq!(sel.effective, Some(lid(LICENSE_B)));
+        assert_eq!(effective_id(&sel), Some(lid(LICENSE_B)));
         assert_eq!(
             sel.statuses,
             BTreeMap::from([
@@ -945,13 +954,13 @@ fn selection_picks_latest_valid_without_merging() {
                 (lid(LICENSE_B), CandidateStatus::Effective),
             ])
         );
-        let effective = cands.iter().find(|c| Some(c.id) == sel.effective).unwrap();
+        let effective = sel.effective.clone().unwrap();
         assert_eq!(
-            effective.parsed.features.iter().collect::<Vec<_>>(),
+            effective.features.iter().collect::<Vec<_>>(),
             vec![FeatureId::SamlSso]
         );
         assert_eq!(
-            license_input(&sel, &cands, None),
+            license_input(&sel, None),
             LicenseInput::Present(litellm_domain::state::license::LicenseFacts {
                 not_before: b.parsed.not_before,
                 expires_at: b.parsed.expires_at,
@@ -964,7 +973,7 @@ fn selection_picks_latest_valid_without_merging() {
 
     let only_a = vec![a.clone()];
     let sel = select_effective(&only_a, None, install(), at(T_EVAL));
-    assert_eq!(sel.effective, Some(lid(LICENSE_A)));
+    assert_eq!(effective_id(&sel), Some(lid(LICENSE_A)));
     assert_eq!(state_of(&only_a, None).1, LicenseState::Valid);
 
     let tied_b = cand(LICENSE_B, json!({"issued_at": "2026-01-01T00:00:00Z"}));
@@ -974,7 +983,7 @@ fn selection_picks_latest_valid_without_merging() {
     ] {
         let sel = select_effective(&cands, None, install(), at(T_EVAL));
         assert_eq!(
-            sel.effective,
+            effective_id(&sel),
             Some(lid(LICENSE_B)),
             "tie goes to the larger id"
         );
@@ -986,7 +995,7 @@ fn selection_picks_latest_valid_without_merging() {
 
     let since = at("2026-02-15T00:00:00Z");
     let sel = select_effective(&only_a, None, install(), at(T_EVAL));
-    let LicenseInput::Present(facts) = license_input(&sel, &only_a, Some(since)) else {
+    let LicenseInput::Present(facts) = license_input(&sel, Some(since)) else {
         panic!("expected present");
     };
     assert_eq!(facts.over_limit_since, Some(since));
@@ -1029,7 +1038,7 @@ fn selection_excludes_revoked_mismatched_and_pending() {
         at(T_EVAL),
     );
     assert_eq!(
-        sel.effective,
+        effective_id(&sel),
         Some(lid(LICENSE_B)),
         "older valid license resurfaces"
     );
@@ -1073,7 +1082,7 @@ fn selection_excludes_revoked_mismatched_and_pending() {
         install(),
         at(T_EVAL),
     );
-    assert_eq!(sel.effective, Some(lid(LICENSE_B)));
+    assert_eq!(effective_id(&sel), Some(lid(LICENSE_B)));
     assert_eq!(
         state_of(&[needs5, b.clone()], Some(&srl_seq(4, vec![]))).1,
         LicenseState::Valid
@@ -1099,6 +1108,140 @@ fn selection_excludes_revoked_mismatched_and_pending() {
             LicenseState::Community
         )
     );
+}
+
+#[test]
+fn selection_ignores_forged_duplicate_ids() {
+    let good = cand(
+        LICENSE_A,
+        json!({"issued_at": "2026-01-01T00:00:00Z", "features": ["scim"]}),
+    );
+    let forged = Candidate {
+        signature_ok: false,
+        ..cand(
+            LICENSE_A,
+            json!({
+                "issued_at": "2026-02-15T00:00:00Z",
+                "not_before": "2026-02-15T00:00:00Z",
+                "expires_at": "2027-01-01T00:00:00Z",
+                "features": ["*"],
+            }),
+        )
+    };
+    for cands in [
+        vec![good.clone(), forged.clone()],
+        vec![forged.clone(), good.clone()],
+    ] {
+        let sel = select_effective(&cands, None, install(), at(T_EVAL));
+        assert_eq!(sel.effective.as_ref(), Some(&good.parsed));
+        assert_eq!(
+            sel.statuses,
+            BTreeMap::from([(lid(LICENSE_A), CandidateStatus::Effective)])
+        );
+        let LicenseInput::Present(facts) = license_input(&sel, None) else {
+            panic!("expected present");
+        };
+        assert_eq!(facts.expires_at, good.parsed.expires_at);
+    }
+
+    let early = cand(
+        LICENSE_A,
+        json!({"issued_at": "2026-01-01T00:00:00Z", "not_before": "2026-03-01T00:00:01Z"}),
+    );
+    for cands in [
+        vec![early.clone(), forged.clone()],
+        vec![forged.clone(), early.clone()],
+    ] {
+        let sel = select_effective(&cands, None, install(), at(T_EVAL));
+        assert_eq!(sel.effective, None);
+        assert_eq!(
+            sel.statuses,
+            BTreeMap::from([(lid(LICENSE_A), CandidateStatus::NotYetValid)])
+        );
+        let LicenseInput::Present(facts) = license_input(&sel, None) else {
+            panic!("expected present");
+        };
+        assert_eq!(facts.not_before, early.parsed.not_before);
+        assert_eq!(
+            evaluate_state(&license_input(&sel, None), at(T_EVAL)),
+            LicenseState::Pending
+        );
+    }
+}
+
+const LICENSE_C: &str = "01JGZ0000000000000000000CC";
+const LICENSE_D: &str = "01JGZ0000000000000000000DD";
+
+#[test]
+fn fallback_precedence_with_mixed_candidates() {
+    let revoked = cand(LICENSE_A, json!({}));
+    let srl = srl_seq(
+        1,
+        vec![Revocation {
+            license_id: lid(LICENSE_A),
+            revoked_at: at("2026-02-01T00:00:00Z"),
+            reason: "test".into(),
+        }],
+    );
+    let mismatch = cand(
+        LICENSE_B,
+        json!({"install_id": "00000000-0000-4000-8000-000000000001", "issued_at": "2026-02-01T00:00:00Z"}),
+    );
+    let forged = Candidate {
+        signature_ok: false,
+        ..cand(LICENSE_C, json!({"issued_at": "2026-02-10T00:00:00Z"}))
+    };
+    let input = |cands: &[Candidate]| {
+        license_input(
+            &select_effective(cands, Some(&srl), install(), at(T_EVAL)),
+            None,
+        )
+    };
+    let all = [revoked.clone(), mismatch.clone(), forged.clone()];
+    for rotation in 0..all.len() {
+        let mut cands = all.to_vec();
+        cands.rotate_left(rotation);
+        assert_eq!(
+            input(&cands),
+            LicenseInput::Invalid(LicenseInvalidity::Revoked)
+        );
+    }
+    for cands in [
+        [mismatch.clone(), forged.clone()],
+        [forged.clone(), mismatch.clone()],
+    ] {
+        assert_eq!(
+            input(&cands),
+            LicenseInput::Invalid(LicenseInvalidity::InstallIdMismatch)
+        );
+    }
+
+    let pending_srl = cand(
+        LICENSE_D,
+        json!({"min_srl_sequence": 2, "issued_at": "2026-01-20T00:00:00Z"}),
+    );
+    let (_, state) = state_of(
+        &[revoked.clone(), forged.clone(), pending_srl.clone()],
+        Some(&srl),
+    );
+    assert_eq!(state, LicenseState::Pending);
+
+    let newer_not_yet = cand(
+        LICENSE_B,
+        json!({"issued_at": "2026-02-20T00:00:00Z", "not_before": "2026-03-02T00:00:00Z"}),
+    );
+    let older_not_yet = cand(
+        LICENSE_B,
+        json!({"issued_at": "2026-01-05T00:00:00Z", "not_before": "2026-03-02T00:00:00Z"}),
+    );
+    let srl_flag = |cands: &[Candidate]| match input(cands) {
+        LicenseInput::Present(f) => f.srl_pending,
+        other => panic!("expected present, got {other:?}"),
+    };
+    assert!(!srl_flag(&[pending_srl.clone(), newer_not_yet.clone()]));
+    assert!(!srl_flag(&[newer_not_yet, pending_srl.clone()]));
+    assert!(srl_flag(&[pending_srl.clone(), older_not_yet.clone()]));
+    assert!(srl_flag(&[older_not_yet, pending_srl]));
 }
 
 const HARD: [LimitPoint; 7] = [
@@ -1137,6 +1280,28 @@ fn expected_counters(point: &LimitPoint) -> Vec<LimitCounter> {
     }
 }
 
+fn usage(base: u64, overrides: &[(&LimitCounter, u64)]) -> UsageAfter {
+    let get = |c: LimitCounter| {
+        overrides
+            .iter()
+            .find(|(o, _)| **o == c)
+            .map_or(base, |(_, v)| *v)
+    };
+    UsageAfter {
+        users: get(LimitCounter::Users),
+        orgs: get(LimitCounter::Orgs),
+        teams: get(LimitCounter::Teams),
+        idp_users: get(LimitCounter::IdpUsers),
+        auto_router: overrides
+            .iter()
+            .filter_map(|(c, v)| match c {
+                LimitCounter::AutoRouter(cap) => Some((cap.clone(), *v)),
+                _ => None,
+            })
+            .collect(),
+    }
+}
+
 #[test]
 fn limit_points_follow_design_table() {
     let limit = 10u64;
@@ -1152,7 +1317,7 @@ fn limit_points_follow_design_table() {
         LimitCounter::Teams,
         LimitCounter::IdpUsers,
     ];
-    let at_limit: BTreeMap<LimitCounter, u64> = core.iter().map(|c| (c.clone(), limit)).collect();
+    let at_limit = usage(limit, &[]);
     for (points, hard) in [(HARD.as_slice(), true), (SOFT.as_slice(), false)] {
         for point in points {
             let counters = counters_for(point);
@@ -1163,8 +1328,7 @@ fn limit_points_follow_design_table() {
                 "{point:?}"
             );
             for counter in &counters {
-                let mut over = at_limit.clone();
-                over.insert(counter.clone(), limit + 1);
+                let over = usage(limit, &[(counter, limit + 1)]);
                 let expected = if hard {
                     LimitOutcome::Reject {
                         counter: counter.clone(),
@@ -1190,13 +1354,13 @@ fn limit_points_follow_design_table() {
                     "unlimited {point:?}"
                 );
             }
-            let untouched: BTreeMap<LimitCounter, u64> = core
+            let others: Vec<(&LimitCounter, u64)> = core
                 .iter()
                 .filter(|c| !counters.contains(c))
-                .map(|c| (c.clone(), limit + 1))
+                .map(|c| (c, limit + 1))
                 .collect();
             assert_eq!(
-                limit_outcome(point, &untouched, Some(&limits), false),
+                limit_outcome(point, &usage(limit, &others), Some(&limits), false),
                 LimitOutcome::Allow,
                 "other counters do not apply to {point:?}"
             );
@@ -1208,7 +1372,7 @@ fn limit_points_follow_design_table() {
     };
     let counter = LimitCounter::AutoRouter("chat".into());
     assert_eq!(counters_for(&router), vec![counter.clone()]);
-    let routers = |n: u64| BTreeMap::from([(counter.clone(), n)]);
+    let routers = |n: u64| usage(0, &[(&counter, n)]);
     for limits in [None, Some(&limits)] {
         assert_eq!(
             limit_outcome(&router, &routers(1), limits, false),
@@ -1225,9 +1389,17 @@ fn limit_points_follow_design_table() {
             LimitOutcome::Allow
         );
     }
-    let other_cap = BTreeMap::from([(LimitCounter::AutoRouter("embed".into()), 5)]);
+    let embed = LimitCounter::AutoRouter("embed".into());
+    let missing_chat = usage(0, &[(&embed, 0)]);
     assert_eq!(
-        limit_outcome(&router, &other_cap, None, false),
+        limit_outcome(&router, &missing_chat, None, false),
+        LimitOutcome::Reject {
+            counter: counter.clone()
+        },
+        "a missing capability counter fails closed"
+    );
+    assert_eq!(
+        limit_outcome(&router, &missing_chat, None, true),
         LimitOutcome::Allow
     );
 
@@ -1245,13 +1417,11 @@ fn limit_points_follow_design_table() {
 
     assert!(!over_limit(&at_limit, &limits));
     for c in [LimitCounter::Users, LimitCounter::Orgs, LimitCounter::Teams] {
-        let mut over = at_limit.clone();
-        over.insert(c.clone(), limit + 1);
+        let over = usage(limit, &[(&c, limit + 1)]);
         assert!(over_limit(&over, &limits), "{c:?}");
         assert!(!over_limit(&over, &Limits::default()), "{c:?}");
     }
-    let mut idp_only = at_limit.clone();
-    idp_only.insert(LimitCounter::IdpUsers, limit + 1);
+    let idp_only = usage(limit, &[(&LimitCounter::IdpUsers, limit + 1)]);
     assert!(!over_limit(&idp_only, &limits));
 }
 
