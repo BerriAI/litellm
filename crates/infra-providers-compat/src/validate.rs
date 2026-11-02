@@ -14,8 +14,9 @@ use url::Url;
 use crate::params::ParamShape;
 use crate::quirks::QuirkRegistry;
 use crate::spec::{
-    Family, InputSource, KnownIds, ParamTable, ProviderSpec, RuleOverlap, SCHEMA_VERSION,
-    SpecError, SpecProtocol, StreamUsage, Trust, UsageSourceSpec, ValidatedSpec, spec_hash,
+    Family, InputSource, KnownIds, MESSAGES_CAP, ParamTable, ProviderSpec, RuleOverlap,
+    SCHEMA_VERSION, SpecError, SpecProtocol, StreamUsage, Trust, UsageSourceSpec, ValidatedSpec,
+    spec_hash,
 };
 
 /// The built-in local-class specs that may reach a private network (§7.4.2, §8.14).
@@ -236,17 +237,94 @@ fn params(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
         if let Some(table) = table {
             param_table(protocol, table, errors);
         }
-        let generative = GENERATIVE.contains(&protocol) && declared.contains(&protocol);
-        if generative && spec.cost_bound.output_cap_enforced {
-            let cap = spec.cost_bound.output_cap_param.as_str();
-            let supported = table.is_some_and(|t| {
-                t.supported.contains(cap) || t.renames.values().any(|to| to == cap)
-            });
-            if !supported {
-                errors.push(SpecError::OutputCapUnsupported { protocol });
-            }
+        if GENERATIVE.contains(&protocol) && declared.contains(&protocol) {
+            output_cap(protocol, table, spec.cost_bound.output_cap_enforced, errors);
         }
     }
+}
+
+/// The cap field of a generative protocol must be one of its integer cap fields and supported;
+/// nothing in the spec may remove it or send a cap above the requested one (E-T11-1 ①, ③).
+fn output_cap(
+    protocol: SpecProtocol,
+    table: Option<&ParamTable>,
+    enforced: bool,
+    errors: &mut Vec<SpecError>,
+) {
+    let shape = ParamShape::for_protocol(protocol);
+    let named = table.and_then(|t| t.output_cap.as_deref());
+    let (cap, valid) = if protocol == SpecProtocol::Messages {
+        (Some(MESSAGES_CAP), named.is_none_or(|c| c == MESSAGES_CAP))
+    } else {
+        let valid = named.is_some_and(|c| {
+            shape.cap.contains(&c) && table.is_some_and(|t| t.supported.contains(c))
+        });
+        (named, valid)
+    };
+    if !valid && (enforced || named.is_some()) {
+        errors.push(SpecError::OutputCapUnsupported { protocol });
+    }
+    let (Some(table), Some(cap)) = (table, cap) else {
+        return;
+    };
+    let aliases: BTreeSet<&str> = table
+        .renames
+        .iter()
+        .filter(|(_, to)| *to == cap)
+        .map(|(from, _)| from.as_str())
+        .chain(std::iter::once(cap))
+        .collect();
+    let guarded = |name: &str| aliases.contains(name) || shape.cap.contains(&name);
+    let mut found = BTreeSet::new();
+    for (from, to) in &table.renames {
+        if to == cap && !shape.cap.contains(&from.as_str()) {
+            found.insert(SpecError::CapRaised {
+                protocol,
+                name: from.clone(),
+                position: "renames",
+            });
+        }
+    }
+    let offered = table
+        .supported
+        .iter()
+        .chain(table.renames.keys())
+        .chain(table.model_rules.iter().flat_map(|rule| rule.add.iter()));
+    for name in offered {
+        if shape.cap.contains(&name.as_str()) && !aliases.contains(name.as_str()) {
+            found.insert(SpecError::UnrenamedCapAlias {
+                protocol,
+                name: name.clone(),
+            });
+        }
+    }
+    for name in table.model_rules.iter().flat_map(|rule| rule.remove.iter()) {
+        if aliases.contains(name.as_str()) {
+            found.insert(SpecError::CapRemoved {
+                protocol,
+                name: name.clone(),
+            });
+        }
+    }
+    for name in table.fixed.keys().filter(|name| guarded(name)) {
+        found.insert(SpecError::CapRaised {
+            protocol,
+            name: name.clone(),
+            position: "fixed",
+        });
+    }
+    for (name, _) in table
+        .clamps
+        .iter()
+        .filter(|(name, clamp)| clamp.min.is_some() && guarded(name))
+    {
+        found.insert(SpecError::CapRaised {
+            protocol,
+            name: name.clone(),
+            position: "clamps",
+        });
+    }
+    errors.extend(found);
 }
 
 fn param_table(protocol: SpecProtocol, table: &ParamTable, errors: &mut Vec<SpecError>) {
