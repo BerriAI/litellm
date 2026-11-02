@@ -97,11 +97,13 @@ pub struct ServiceAccountInfo {
     pub role: Role,
 }
 
-/// A live key with a deadline at or before the scan time: its state, the instants that drive its
-/// time-based transitions and whether it already has a pending claim (D27).
+/// A live key with a deadline at or before the scan time: its earliest such deadline, its state,
+/// the instants that drive its time-based transitions and whether it already has a pending claim
+/// (D27).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DueKey {
     pub id: ApiKeyId,
+    pub due_at: Timestamp,
     pub state: ApiKeyState,
     pub times: KeyTimes,
     pub has_pending: bool,
@@ -182,12 +184,15 @@ pub trait KeyRepo: Send + Sync {
         idem: &IdempotencyKey,
     ) -> impl Future<Output = Result<(), KeyError>> + Send;
 
-    /// Live keys due at `now` (`now` is the business clock, D36), at most `limit`, in id order:
-    /// `active`/`blocked` past `expires_at`, `rotating` past `grace_until`, `pending_claim` past
-    /// `claim_expires_at` and `active` past `next_rotation_at` (one index range scan each).
+    /// Live keys due at `now` (`now` is the business clock, D36), at most `limit`, ordered by
+    /// `(due_at, id)` and strictly after `after` (a keyset cursor, so a caller pages through every
+    /// due key even when some are skipped): `active`/`blocked` past `expires_at`, `rotating` past
+    /// `grace_until`, `pending_claim` past `claim_expires_at`, and `active` past
+    /// `next_rotation_at` without a pending claim already (one index range scan each).
     fn due_keys(
         &self,
         now: Timestamp,
+        after: Option<(Timestamp, ApiKeyId)>,
         limit: u32,
     ) -> impl Future<Output = Result<Vec<DueKey>, KeyError>> + Send;
 

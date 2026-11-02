@@ -15,9 +15,6 @@ use super::{Job, RunFailure, Schedule};
 
 const KEY_LIFECYCLE: JobName = JobName("key_lifecycle");
 const KEY_LIFECYCLE_PERIOD: Duration = Duration::from_secs(60);
-/// Due keys handled per run; a larger backlog continues on the next run.
-const BATCH: u32 = 1000;
-
 /// What the job did with one due key.
 enum Handled {
     Changed,
@@ -32,6 +29,8 @@ pub struct KeyLifecycle<K, C, G> {
     pub clock: C,
     pub ids: G,
     pub policy: RotationPolicy,
+    /// Due keys read per page; a run pages through every due key.
+    pub batch: u32,
 }
 
 impl<K: KeyRepo, C: Clock, G: IdGen> KeyLifecycle<K, C, G> {
@@ -84,37 +83,48 @@ impl<K: KeyRepo, C: Clock, G: IdGen> Job for KeyLifecycle<K, C, G> {
     /// key was tried; a fenced write ends the run at once.
     async fn run_once(&self, lease: &LeaderLease) -> Result<(), JobError> {
         let now = self.clock.now();
-        let due = match self.repo.due_keys(now, BATCH).await {
-            Ok(due) => due,
-            Err(error) => {
-                return Err(RunFailure::failed(error).into_job_error("key_lifecycle_failed"));
-            }
-        };
-        let (mut changed, mut skipped, mut failed) = (0usize, 0usize, 0usize);
-        for key in &due {
-            match self.handle(key, lease, now).await {
-                Ok(Handled::Changed) => changed += 1,
-                Ok(Handled::Unchanged) => {}
-                Err(KeyError::Fenced(fenced)) => return Err(fenced),
-                Err(
-                    error @ (KeyError::InvalidTransition(_)
-                    | KeyError::OwnerUnavailable
-                    | KeyError::NotFound),
-                ) => {
-                    skipped += 1;
-                    tracing::warn!(event = "key_lifecycle_skipped", key = %key.id, %error);
-                }
+        let (mut due, mut changed, mut skipped, mut failed) = (0usize, 0usize, 0usize, 0usize);
+        let mut after = None;
+        loop {
+            // Pages by `(due_at, id)`, so keys skipped below never hide the ones after them.
+            let page = match self.repo.due_keys(now, after, self.batch).await {
+                Ok(page) => page,
                 Err(error) => {
-                    failed += 1;
-                    tracing::error!(event = "key_lifecycle_key_failed", key = %key.id, %error);
+                    return Err(RunFailure::failed(error).into_job_error("key_lifecycle_failed"));
                 }
+            };
+            for key in &page {
+                match self.handle(key, lease, now).await {
+                    Ok(Handled::Changed) => changed += 1,
+                    Ok(Handled::Unchanged) => {}
+                    Err(KeyError::Fenced(fenced)) => return Err(fenced),
+                    Err(
+                        error @ (KeyError::InvalidTransition(_)
+                        | KeyError::OwnerUnavailable
+                        | KeyError::NotFound),
+                    ) => {
+                        skipped += 1;
+                        tracing::warn!(event = "key_lifecycle_skipped", key = %key.id, %error);
+                    }
+                    Err(error) => {
+                        failed += 1;
+                        tracing::error!(event = "key_lifecycle_key_failed", key = %key.id, %error);
+                    }
+                }
+            }
+            due += page.len();
+            match page.last() {
+                Some(last) if page.len() >= usize::try_from(self.batch).unwrap_or(usize::MAX) => {
+                    after = Some((last.due_at, last.id));
+                }
+                _ => break,
             }
         }
         if changed > 0 || skipped > 0 {
-            tracing::info!(event = "key_lifecycle", due = due.len(), changed, skipped);
+            tracing::info!(event = "key_lifecycle", due, changed, skipped);
         }
         if failed > 0 {
-            let reason = format!("{failed} of {} due keys failed", due.len());
+            let reason = format!("{failed} of {due} due keys failed");
             return Err(RunFailure::failed(reason).into_job_error("key_lifecycle_failed"));
         }
         Ok(())

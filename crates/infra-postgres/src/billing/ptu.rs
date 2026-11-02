@@ -1,7 +1,6 @@
 //! Reads and the failure alert of the PTU fixed-cost accrual job (design §8.16, A.3.10 #8; D30).
 //! The accrual itself is `BillingRepo::accrue`.
 
-use jiff::civil::Date;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{CatalogVersionId, DeploymentId, EventId, ModelGroupId, OrgId, TeamId};
 use litellm_domain::limits::LimitPolicy;
@@ -49,7 +48,7 @@ impl PtuRepo for PgBillingRepo {
         // The system team of the owner: `org-system` of a private deployment's organization,
         // `platform-system` of the system organization for a gateway-wide one (both live).
         let rows = sqlx::query!(
-            r#"SELECT d.id, d.model_group_id, d.owner_org, d.provider,
+            r#"SELECT d.id, d.model_group_id, d.provider,
                       (extract(epoch from d.created_at) * 1000000)::bigint AS "created_us!",
                       d.admin_state = 'enabled' AS "enabled!",
                       d.ptu_count AS "ptu_count!", d.cost_per_ptu_per_hour AS "cost!",
@@ -92,7 +91,6 @@ impl PtuRepo for PgBillingRepo {
             deployments.push(PtuDeployment {
                 id: DeploymentId::new(from_uuid(r.id)),
                 model_group: ModelGroupId::new(from_uuid(r.model_group_id)),
-                owner_org: r.owner_org.map(|o| OrgId::new(from_uuid(o))),
                 provider: r.provider,
                 created_at: ts_from_micros(r.created_us).map_err(db)?,
                 enabled: r.enabled,
@@ -113,7 +111,6 @@ impl PtuRepo for PgBillingRepo {
         &self,
         lease: &LeaderLease,
         event: EventId,
-        day: Date,
         failed: &[FailedPtuAccrual],
     ) -> Result<(), JobError> {
         let span = tracing::info_span!(
@@ -123,7 +120,7 @@ impl PtuRepo for PgBillingRepo {
             db.lock_held_us = Empty
         );
         let mut n = Statements::default();
-        let result = report(&self.pool, lease, event, day, failed, &mut n)
+        let result = report(&self.pool, lease, event, failed, &mut n)
             .instrument(span.clone())
             .await;
         n.record(&span);
@@ -135,29 +132,45 @@ async fn report(
     pool: &sqlx::PgPool,
     lease: &LeaderLease,
     event: EventId,
-    day: Date,
     failed: &[FailedPtuAccrual],
     n: &mut Statements,
 ) -> Result<(), JobError> {
     let deployments: Vec<String> = failed.iter().map(|f| f.deployment.to_string()).collect();
+    let providers: Vec<String> = failed.iter().map(|f| f.provider.clone()).collect();
+    let days: Vec<String> = failed.iter().map(|f| f.day.to_string()).collect();
     let reasons: Vec<String> = failed.iter().map(|f| f.reason.clone()).collect();
     n.sent();
     let mut tx = pool.begin().await.map_err(db)?;
     n.sent();
     fence(&mut tx, lease).await?;
     n.sent();
+    // One alert per reason and UTC hour (design alert table, failed_tracking_spend): the oldest
+    // failed day's age is measured from its UTC start to the database clock.
     sqlx::query!(
-        "INSERT INTO event_outbox (event_id, kind, metadata, dedup_key)
-         VALUES ($1, 'failed_tracking_spend',
-                 jsonb_build_object('reason', 'ptu_accrual', 'day', $2::text,
-                                    'affected', cardinality($3::text[]),
-                                    'deployments', to_jsonb($3::text[]),
-                                    'errors', to_jsonb($4::text[])),
-                 'failed_tracking_spend:ptu_accrual:' || $2::text)
-         ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING",
+        r#"INSERT INTO event_outbox (event_id, kind, metadata, dedup_key)
+           SELECT $1, 'failed_tracking_spend',
+                  jsonb_build_object(
+                    'reason', 'ptu_accrual',
+                    'affected', cardinality($2::text[]),
+                    'oldest_age_s',
+                    floor(extract(epoch FROM now()
+                      - (SELECT min(d::date) FROM unnest($4::text[]) AS d)::timestamp
+                        AT TIME ZONE 'UTC'))::bigint,
+                    'providers',
+                    (SELECT to_jsonb(array_agg(DISTINCT p ORDER BY p)) FROM unnest($3::text[]) AS p),
+                    'failures',
+                    (SELECT jsonb_agg(jsonb_build_object('deployment', f.deployment,
+                                                         'provider', f.provider, 'day', f.day,
+                                                         'error', f.error) ORDER BY f.ord)
+                       FROM unnest($2::text[], $3::text[], $4::text[], $5::text[])
+                            WITH ORDINALITY AS f(deployment, provider, day, error, ord))),
+                  'failed_tracking_spend:ptu_accrual:'
+                    || to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24')
+           ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING"#,
         to_uuid(event.ulid()),
-        day.to_string(),
         &deployments,
+        &providers,
+        &days,
         &reasons
     )
     .execute(&mut *tx)

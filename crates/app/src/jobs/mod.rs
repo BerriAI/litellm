@@ -23,9 +23,10 @@ pub enum Schedule {
     Every(Duration),
     /// Again as soon as the previous run finished.
     Continuous,
-    /// Once a day at this UTC time: a newly elected leader runs 24 h after the previous start
-    /// recorded by any leader or, with none recorded, at the next occurrence ([`align_daily`]);
-    /// each run schedules the next one at the next occurrence after it starts.
+    /// Once a day at this UTC time: a newly elected leader runs at the first occurrence after the
+    /// previous start recorded by any leader (at once when that has passed) or, with none
+    /// recorded, at the next occurrence ([`align_daily`]); each run schedules the next one at
+    /// the next occurrence after it starts.
     DailyAt(jiff::civil::Time),
 }
 
@@ -175,7 +176,7 @@ mod key_lifecycle;
 mod ptu;
 
 pub use key_lifecycle::KeyLifecycle;
-pub use ptu::PtuAccrual;
+pub use ptu::{DEFAULT_PTU_LOOKBACK_DAYS, PtuAccrual, PtuConfigError};
 
 const DAY_NANOS: i128 = 86_400 * 1_000_000_000;
 
@@ -192,5 +193,6 @@ pub fn align_daily(now: jiff::Timestamp, at: jiff::civil::Time) -> Duration {
         0 => DAY_NANOS,
         wait => wait,
     };
+    // `wait` is in (0, DAY_NANOS], so the conversion never saturates.
     Duration::from_nanos(u64::try_from(wait).unwrap_or(u64::MAX))
 }

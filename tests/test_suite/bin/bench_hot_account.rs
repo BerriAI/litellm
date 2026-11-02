@@ -890,6 +890,7 @@ async fn open_instances(url: &str, s: &Settings) -> Result<Vec<Instance>, BenchE
             &pools,
             BillingConfig {
                 lease_ttl: LEASE_TTL,
+                accrual_lookback_days: 7,
             },
         );
         instances.push(Instance {

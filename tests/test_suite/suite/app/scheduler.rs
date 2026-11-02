@@ -8,6 +8,7 @@ use litellm_domain::ids::InstanceId;
 use litellm_infra_postgres::ids::{to_uuid, ts_from_micros, ts_to_micros};
 use litellm_infra_postgres::jobs::{PgJobLock, PgJobRunRepo, fence};
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
+use litellm_ports::clock::Clock;
 use litellm_ports::jobs::{JobError, JobLock, JobName, LeaderEpoch, LeaderLease};
 use litellm_ports::ops::Role;
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
@@ -52,6 +53,15 @@ fn pools_config(db: &TestDb, application_name: &str) -> PoolsConfig {
 }
 
 async fn start_instance_with(db: &TestDb, role: Role, jobs: Vec<Box<dyn DynJob>>) -> Instance {
+    start_instance_on(db, role, jobs, SystemClock).await
+}
+
+async fn start_instance_on(
+    db: &TestDb,
+    role: Role,
+    jobs: Vec<Box<dyn DynJob>>,
+    clock: impl Clock + 'static,
+) -> Instance {
     let pools = PgPools::connect(&pools_config(db, SCHEDULER_POOLS))
         .await
         .unwrap();
@@ -62,7 +72,7 @@ async fn start_instance_with(db: &TestDb, role: Role, jobs: Vec<Box<dyn DynJob>>
     let mut scheduler = JobScheduler::new(
         lock.clone(),
         PgJobRunRepo::new(&pools),
-        SystemClock,
+        clock,
         role,
         ELECTION_INTERVAL,
     );
@@ -501,6 +511,137 @@ async fn new_leader_keeps_the_period_of_the_previous_one() {
         .unwrap();
         assert_eq!(epochs, vec![8, 8]);
         pool.close().await;
+    })
+    .await;
+}
+
+/// Business time a fixed offset away from the wall clock (the scheduler sleeps the real time
+/// between business instants, so a slot a few hundred milliseconds ahead is reached quickly).
+#[derive(Debug, Clone, Copy)]
+struct OffsetClock(jiff::SignedDuration);
+
+impl OffsetClock {
+    /// A clock whose current time is `at` now.
+    fn reading(at: jiff::Timestamp) -> OffsetClock {
+        OffsetClock(jiff::Timestamp::now().duration_until(at))
+    }
+}
+
+impl Clock for OffsetClock {
+    fn now(&self) -> jiff::Timestamp {
+        jiff::Timestamp::now().checked_add(self.0).unwrap()
+    }
+}
+
+/// A `DailyAt` job recording the business time of each start.
+struct DailyJob {
+    name: JobName,
+    clock: OffsetClock,
+    starts: Arc<std::sync::Mutex<Vec<jiff::Timestamp>>>,
+}
+
+impl Job for DailyJob {
+    fn name(&self) -> JobName {
+        self.name
+    }
+
+    fn schedule(&self) -> Schedule {
+        Schedule::DailyAt(jiff::civil::time(0, 15, 0, 0))
+    }
+
+    fn admin_only(&self) -> bool {
+        true
+    }
+
+    async fn run_once(&self, _lease: &LeaderLease) -> Result<(), JobError> {
+        self.starts.lock().unwrap().push(self.clock.now());
+        Ok(())
+    }
+}
+
+/// Runs a `DailyAt(00:15)` job named `name` on a fresh instance whose clock reads `now`, after
+/// recording `last_started` as a previous leader's start; returns its starts after `watch`.
+async fn daily_starts(
+    db: &TestDb,
+    name: &'static str,
+    last_started: Option<jiff::Timestamp>,
+    now: jiff::Timestamp,
+    watch: Duration,
+) -> Vec<jiff::Timestamp> {
+    if let Some(started) = last_started {
+        sqlx::query!(
+            "INSERT INTO job_runs (job_name, leader_epoch, last_started_at) \
+             VALUES ($1, 1, timestamptz 'epoch' + $2::bigint * interval '1 microsecond')",
+            name,
+            ts_to_micros(started)
+        )
+        .execute(&db.pool().await.unwrap())
+        .await
+        .unwrap();
+    }
+    let clock = OffsetClock::reading(now);
+    let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let job = DailyJob {
+        name: JobName(name),
+        clock,
+        starts: Arc::clone(&starts),
+    };
+    let instance = start_instance_on(db, Role::All, vec![Box::new(job)], clock).await;
+    tokio::time::sleep(watch).await;
+    instance.stop().await;
+    starts.lock().unwrap().clone()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn daily_job_runs_at_its_slot_across_leaders() {
+    bounded(async {
+        let db = TestDb::fresh("scheduler_daily_at").unwrap();
+        let slot = jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .date()
+            .at(0, 15, 0, 0)
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp();
+        let ms = jiff::SignedDuration::from_millis;
+        let hours = jiff::SignedDuration::from_hours;
+        let before_slot = slot.checked_sub(ms(600)).unwrap();
+        let watch = Duration::from_millis(2500);
+
+        // No previous start: the first run waits for the slot; the next one is tomorrow.
+        let first = daily_starts(&db, "daily_first", None, before_slot, watch).await;
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0] >= slot, "{first:?}");
+
+        // A new leader after an off-slot start (yesterday 14:00) runs at the first slot after
+        // it, not 24 h after it.
+        let off_slot = slot.checked_sub(hours(10) + ms(15 * 60 * 1000)).unwrap();
+        let resumed = daily_starts(&db, "daily_resumed", Some(off_slot), before_slot, watch).await;
+        assert_eq!(resumed.len(), 1, "{resumed:?}");
+        assert!(resumed[0] >= slot, "{resumed:?}");
+
+        // A new leader after today's run waits for tomorrow.
+        let done = daily_starts(
+            &db,
+            "daily_done",
+            Some(slot.checked_add(ms(100)).unwrap()),
+            slot.checked_add(ms(600)).unwrap(),
+            Duration::from_millis(1500),
+        )
+        .await;
+        assert!(done.is_empty(), "{done:?}");
+
+        // A missed slot (the previous start was two days ago) runs at once.
+        let missed = daily_starts(
+            &db,
+            "daily_missed",
+            Some(slot.checked_sub(hours(48)).unwrap()),
+            slot.checked_add(hours(3)).unwrap(),
+            Duration::from_millis(1500),
+        )
+        .await;
+        assert_eq!(missed.len(), 1, "{missed:?}");
     })
     .await;
 }

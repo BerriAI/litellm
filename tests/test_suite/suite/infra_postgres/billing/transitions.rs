@@ -659,6 +659,7 @@ async fn accrue_is_idempotent_and_skips_hard_budget() {
                 price_tier_fallback: BTreeSet::new(),
                 price_version: l.price,
             },
+            period_anchor: today_start(),
         };
         let first = l.repo.accrue(accrual.clone()).await.unwrap();
         assert_eq!(
@@ -1284,6 +1285,7 @@ async fn racing_accrual_of_one_key_is_a_retryable_conflict() {
                 price_tier_fallback: BTreeSet::new(),
                 price_version: l.price,
             },
+            period_anchor: today_start(),
         };
         // Another transaction holds an uncommitted operation of the same key.
         let mut rival = l.pool.begin().await.unwrap();
@@ -1318,4 +1320,13 @@ async fn racing_accrual_of_one_key_is_a_retryable_conflict() {
         l.close().await;
     })
     .await;
+}
+
+/// Start of the current UTC day: an accrual anchor inside every test repository's window.
+fn today_start() -> jiff::Timestamp {
+    jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .start_of_day()
+        .unwrap()
+        .timestamp()
 }

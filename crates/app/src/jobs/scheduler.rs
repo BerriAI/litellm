@@ -20,8 +20,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::{DynJob, Schedule, align_daily};
 
-const DAY: Duration = Duration::from_secs(86_400);
-
 /// Runs registered jobs on this instance while it leads them.
 pub struct JobScheduler<L: JobLock, R: JobRunRepo, C: Clock> {
     lock: L,
@@ -159,7 +157,9 @@ impl<L: JobLock, R: JobRunRepo + 'static, C: Clock> JobScheduler<L, R, C> {
                     // shortest period); a skew beyond one period advances or delays one run.
                     slot.next_due = Some(match (slot.job.schedule(), lease.last_started) {
                         (Schedule::Every(period), Some(started)) => after(started, period),
-                        (Schedule::DailyAt(_), Some(started)) => after(started, DAY),
+                        (Schedule::DailyAt(at), Some(started)) => {
+                            after(started, align_daily(started, at))
+                        }
                         (Schedule::DailyAt(at), None) => after(now, align_daily(now, at)),
                         _ => now,
                     });

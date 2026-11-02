@@ -27,7 +27,6 @@ toml.workspace = true
 sha2.workspace = true
 hex.workspace = true
 rand.workspace = true
-rust_decimal.workspace = true
 litellm-util.workspace = true
 litellm-domain.workspace = true
 litellm-ports.workspace = true
