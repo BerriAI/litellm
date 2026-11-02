@@ -6,9 +6,6 @@ use std::process::ExitCode;
 
 use litellm_infra_catalog::remote::DEFAULT_CATALOG_URL;
 use xtask::XtaskError;
-use xtask::bench_outbox::{
-    OutboxArgs, TargetPolicy, USAGE as OUTBOX_USAGE, run as run_bench_outbox,
-};
 use xtask::bench_upstream::serve as serve_bench_upstream;
 use xtask::catalog_sync::{SyncOptions, SyncOutcome, run as run_catalog_sync};
 use xtask::db::{DbKind, reset, sqlx_prepare, target_from_env};
@@ -30,7 +27,6 @@ fn main() -> ExitCode {
         Some("catalog-sync") => catalog_sync_command(args.get(1..).unwrap_or_default()),
         Some("bench-upstream") => bench_upstream_command(args.get(1..).unwrap_or_default()),
         Some("ttfb-probe") => ttfb_probe_command(args.get(1..).unwrap_or_default()),
-        Some("bench-outbox") => bench_outbox_command(args.get(1..).unwrap_or_default()),
         Some("k6-quantiles") => k6_quantiles_command(args.get(1..).unwrap_or_default()),
         Some(name) => {
             eprintln!("xtask: unknown subcommand `{name}`");
@@ -253,34 +249,6 @@ fn run_ttfb_probe_args(args: ProbeArgs) -> Result<(), XtaskError> {
     };
     let report = tokio::runtime::Runtime::new()?.block_on(run_ttfb_probe(&config))?;
     write_report(&args.out, &config, &report)
-}
-
-fn bench_outbox_command(flags: &[String]) -> ExitCode {
-    let args = match OutboxArgs::parse(flags) {
-        Ok(args) => args,
-        Err(err) => {
-            eprintln!("xtask bench-outbox: {err}\n{OUTBOX_USAGE}");
-            return ExitCode::from(2);
-        }
-    };
-    finish("bench-outbox", run_bench_outbox_args(&args))
-}
-
-fn run_bench_outbox_args(args: &OutboxArgs) -> Result<(), XtaskError> {
-    let report = tokio::runtime::Runtime::new()?
-        .block_on(run_bench_outbox(args, TargetPolicy::BenchDatabase))?;
-    let seconds = report.elapsed.as_secs_f64();
-    println!(
-        "bench-outbox: {} events into `{}` in {seconds:.3} s",
-        report.inserted, report.database
-    );
-    if report.kept_rate(args.rate, args.duration) {
-        return Ok(());
-    }
-    Err(XtaskError::Bench(format!(
-        "the injector fell below 99% of {} events/s",
-        args.rate
-    )))
 }
 
 fn k6_quantiles_command(flags: &[String]) -> ExitCode {
