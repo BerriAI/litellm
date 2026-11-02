@@ -6,7 +6,7 @@ use super::{
     BridgeCx, BridgeError, LossyReport, OUTPUT_TEXT_ARTIFACTS, Recorder, ResponsesContent,
     ResponsesPart,
     b1::{
-        Choice, Turn, Turns, custom_tool, image_source, messages_tool_id, metadata, provider_file,
+        Choice, ToolIds, Turn, Turns, custom_tool, image_source, metadata, provider_file,
         sendable_thinking, structured_output, system_raw, text_block, thinking, tool_input,
     },
     b5::{
@@ -90,7 +90,17 @@ fn conversation(
         rec.mapped("instructions");
         system.push(text_block(instructions.clone(), None));
     }
-    let mut turns = Turns::default();
+    let ids = match &src.input {
+        Some(responses::Input::Items(items)) => {
+            ToolIds::new(items.iter().filter_map(|item| match item {
+                responses::Item::FunctionCall(call) => Some(call.call_id.as_str()),
+                responses::Item::FunctionCallOutput(output) => Some(output.call_id.as_str()),
+                _ => None,
+            }))?
+        }
+        _ => ToolIds::default(),
+    };
+    let mut turns = Turns::new(ids);
     match &src.input {
         Some(responses::Input::Text(text)) => {
             turns.push(Turn::new("user", messages::Content::Text(text.clone())));
@@ -166,7 +176,7 @@ fn item_turn(
         responses::Item::FunctionCall(call) => {
             rec.unknown("tool_calls", &call.extra, &[])?;
             turns.push_assistant_block(messages::ContentBlock::ToolUse(messages::ToolUseBlock {
-                id: messages_tool_id(&call.call_id, rec),
+                id: turns.tool_id(&call.call_id, rec),
                 name: call.name.clone(),
                 input: tool_input(&call.arguments)?,
                 cache_control: None,
@@ -187,7 +197,7 @@ fn item_turn(
             };
             turns.push_tool_result(messages::ContentBlock::ToolResult(
                 messages::ToolResultBlock {
-                    tool_use_id: messages_tool_id(&output.call_id, rec),
+                    tool_use_id: turns.tool_id(&output.call_id, rec),
                     content: Some(content),
                     is_error: None,
                     cache_control: None,
