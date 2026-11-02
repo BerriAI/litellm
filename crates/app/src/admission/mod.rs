@@ -1,5 +1,1139 @@
-//! Admission (design §8.2): rate limits, concurrency permits and their degraded mode, and the
-//! uncertain-backlog / contract-pause guard (D9, R8).
+//! Admission (design §4.2 steps 1a, 3, 5, 6, 8, 10, §8.2, §8.18.1, §8.18.8; plan D1, D9, D11,
+//! D32, D34): rate limits, concurrency permits and their degraded mode, the uncertain-backlog /
+//! contract-pause guard (D9, R8), and [`AdmissionService`], which orchestrates one call:
+//!
+//! 1. [`gate`](AdmissionService::gate) (step 1a): the key's and team's rpm and concurrency,
+//!    judged without writing (`precheck_only`), before any expensive step.
+//! 2. [`admit`](AdmissionService::admit) (steps 3 + 5) in a fixed order: snapshot freshness →
+//!    `authorize(Inference)` → blocked/expired entities and model permission of every scope that
+//!    does not involve the end user → the end user (`EndUserCache::resolve`; a rejected request
+//!    never creates one, no Redis permit is held yet) → the end user's blocked flag and scopes →
+//!    `BacklogGuard` → the PTU share → Redis (or, when Redis is unavailable, `LocalLimiter` for a
+//!    `fail_open` configuration; a permit is always fail-closed) → the PostgreSQL admission of
+//!    every operation in one transaction, whose failure compensates the limiter exactly.
+//! 3. [`dispatch`](AdmissionService::dispatch) (step 6): operations to dispatched under a lease
+//!    renewed by a `LeaseKeeper`, permits renewed every TTL / 3; a lost lease never dispatches.
+//! 4. [`settle`](AdmissionService::settle) (steps 8 + 10): the ledger first, then the limiter
+//!    settlement and permit release asynchronously (failures only logged; TTLs bound them).
+//! 5. [`abandon`](AdmissionService::abandon): the exit before dispatch (cancels the reservations,
+//!    compensates the limiter). A [`Ticket`] dropped unfinished releases its permits and
+//!    compensates its counts in the background and logs `ticket_dropped_without_finish`; it never
+//!    changes the ledger (recovery handles what was left reserved or dispatched).
 
 pub mod backlog;
 pub mod degrade;
+mod gate;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use jiff::{SignedDuration, Timestamp};
+use litellm_domain::admission::end_user::RequestIdentities;
+use litellm_domain::admission::headers::{
+    LimitKind as MessageKind, RateLimitHeaders, ScopeUsage, rate_limit_message, render,
+};
+use litellm_domain::admission::priority::{
+    CapacityDim, DEFAULT_CLASS, DeploymentCapacity, GroupAdmission, PtuShareExceeded, class_limit,
+    effective_class, group_capacity, normalize_shares, ptu_capacity, ptu_share_check,
+};
+use litellm_domain::admission::scopes::{
+    AllowedModels, EffectiveScope, EntityFacts, PrincipalFacts, ScopeRejection, admission_scopes,
+};
+use litellm_domain::authz::{Action, Decision, Target, authorize};
+use litellm_domain::billing::{
+    BillingOpState, ChargePolicy, OperationRole, SettlementContract, UsageOrigin,
+};
+use litellm_domain::cost::bound::{Unboundable, UpperBound, output_cap};
+use litellm_domain::error::DomainError;
+use litellm_domain::ids::{DeploymentId, InstanceId, ModelGroupId, OperationId, TagId};
+use litellm_domain::limits::{LimitScope, RateLimits, ScopeKind, TpmBasis};
+use litellm_domain::ratelimit::{InputTokens, RetryAfter, reserved_tokens};
+use litellm_domain::resource::ResourceRef;
+use litellm_ports::billing::{
+    AdmitError, AdmittedOp, BillingError, BillingRepo, Lease, OperationKey, OperationSpec,
+    SettleItem, Settled, SettlementBatch,
+};
+use litellm_ports::clock::{Clock, IdGen};
+use litellm_ports::config::{DeploymentRow, OrgConfig, OrgRow, TeamRow};
+use litellm_ports::end_users::{EndUserError, EndUserRepo, EndUserRow};
+use litellm_ports::limits::{
+    ConcurrencyLimiter, LimitKind, PriorityCheck, RateLimiter, ScopeGrant, ScopeRequest,
+};
+use tokio_util::sync::{CancellationToken, DropGuard};
+
+use crate::auth::Principal;
+use crate::billing::{LeaseKeeper, LeaseKeeperHandle, to_port_batch};
+use crate::config::{Snapshot, SnapshotHandle};
+use crate::end_users::{EndUserCache, EndUserResolution, effective_policy};
+use backlog::{BacklogBlocked, BacklogGuard};
+use degrade::{DegradedAlarm, LocalLimiter};
+
+/// Smallest permit renewal period; `tokio::time::interval` rejects a zero period.
+const MIN_RENEWAL: Duration = Duration::from_millis(1);
+
+/// The tokens of an estimate that overflows `u64` cannot be reserved or bounded.
+const TOKEN_OVERFLOW: Unboundable = Unboundable {
+    unit: "tokens",
+    reason: "overflow",
+};
+
+/// Which limits a request shape counts (§8.2, §8.18.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmissionShape {
+    pub counts_rpm: bool,
+    pub counts_tpm: bool,
+    pub counts_concurrency: bool,
+    /// Creates billing operations (and so passes the backlog guard and the PTU share).
+    pub billable: bool,
+}
+
+impl AdmissionShape {
+    /// `/v1/messages/count_tokens` and its peers (§8.2): rpm only; no tokens, no permit, no
+    /// billing operation.
+    pub const COUNT_TOKENS: AdmissionShape = AdmissionShape {
+        counts_rpm: true,
+        counts_tpm: false,
+        counts_concurrency: false,
+        billable: false,
+    };
+    /// A model call (§4.2): every limit, a concurrency permit and its billing operations.
+    pub const CALL: AdmissionShape = AdmissionShape {
+        counts_rpm: true,
+        counts_tpm: true,
+        counts_concurrency: true,
+        billable: true,
+    };
+}
+
+/// One operation of a call plan (§8.18.8: the main call, its attached operations, fan-out parts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedOp {
+    pub key: OperationKey,
+    pub role: OperationRole,
+    pub parent: Option<OperationKey>,
+    pub origin: UsageOrigin,
+    pub resource: ResourceRef,
+    pub contract: SettlementContract,
+    pub charge: ChargePolicy,
+    pub bound: UpperBound,
+}
+
+/// What step 2 froze for one call (§4.2): the served model group and deployment, the request's
+/// tags (already accepted by the tag rules) and end-user identities, the token estimate the
+/// limits reserve (input, `max_output` from [`AdmissionService::max_output`], `n`) and the
+/// operations to admit together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallPlan {
+    pub served_group: ModelGroupId,
+    pub deployment: Option<DeploymentId>,
+    pub provider: Option<String>,
+    pub tags: Vec<String>,
+    /// The request's end-user candidates; admission resolves them after every check that does
+    /// not involve the end user (re-review #4).
+    pub end_user: RequestIdentities,
+    pub input: InputTokens,
+    pub max_output: u64,
+    pub n: u32,
+    pub ops: Vec<PlannedOp>,
+}
+
+/// A 429: the first rejecting scope, which limit, when to retry (`reset_at` = rejection time +
+/// `retry_after`; a limit configured as 0 has neither: `limit_is_zero`, D-Z1), the headers of
+/// the rejecting scope (D-H1) and the v3 message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitRejection {
+    pub scope: LimitScope,
+    pub kind: LimitKind,
+    pub retry_after: Option<RetryAfter>,
+    pub reset_at: Option<Timestamp>,
+    pub limit_is_zero: bool,
+    pub headers: RateLimitHeaders,
+    pub message: String,
+}
+
+/// Why a call was not admitted, dispatched or kept. P2 gives the category and the fields; the
+/// HTTP mapping is P3's (`to_domain` for the domain errors, [`unavailable`](Self::unavailable)
+/// for the 503 class).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AdmissionFailure {
+    /// 429 (D-H1/D-H2, D-Z1); boxed: the rejection is far larger than every other failure.
+    #[error("{}", .0.message)]
+    RateLimited(Box<RateLimitRejection>),
+    /// 402: the first scope (in expansion order) whose hard budget cannot hold the bound.
+    #[error("budget exceeded for {scope}")]
+    BudgetExceeded { scope: LimitScope },
+    #[error("model not allowed")]
+    ModelNotAllowed,
+    /// A blocked or expired entity of the principal's chain, or a team deleted meanwhile.
+    #[error("{0} is not usable")]
+    Blocked(LimitScope),
+    /// The principal may not call models, or its organization no longer exists.
+    #[error("forbidden")]
+    Forbidden,
+    #[error("end_user_capacity_exceeded")]
+    EndUserCapacityExceeded,
+    #[error("end-user auto-creation is disabled")]
+    EndUserAutoCreateDisabled,
+    /// 400 `request_exceeds_ptu_share`.
+    #[error(transparent)]
+    PtuShareExceeded(PtuShareExceeded),
+    /// 503 `billing_backlog_exceeded` / `deployment_contract_paused` (D9, R8).
+    #[error(transparent)]
+    BacklogBlocked(BacklogBlocked),
+    /// 503: a permit is needed and Redis is unavailable (concurrency is always fail-closed).
+    #[error("concurrency_unavailable")]
+    ConcurrencyUnavailable,
+    /// 503: Redis is unavailable and rate limits are `fail_closed`.
+    #[error("rate limiter unavailable")]
+    RateLimiterUnavailable,
+    /// 503: PostgreSQL is unreachable or did not confirm.
+    #[error("persistence unavailable")]
+    PersistenceUnavailable,
+    /// 503: the configuration snapshot is not confirmed current.
+    #[error("configuration not ready")]
+    NotReady,
+    /// 503: the request's billing lease was lost (taken over, or its reservations cancelled by
+    /// recovery): nothing more may be dispatched (E-T11-1).
+    #[error("the billing lease was lost")]
+    LeaseLost,
+    /// The cost or token reservation cannot be bounded (a hard-budget call is refused).
+    #[error(transparent)]
+    Unboundable(Unboundable),
+    /// The plan contradicts what was admitted (a caller defect).
+    #[error("invalid call plan: {0}")]
+    InvalidPlan(String),
+}
+
+impl AdmissionFailure {
+    /// The domain error P3 maps to its HTTP response; `None` for the 503 class and caller defects.
+    pub fn to_domain(&self) -> Option<DomainError> {
+        match self {
+            AdmissionFailure::RateLimited(r) => Some(DomainError::RateLimited {
+                scope: r.scope.clone(),
+                retry_after: r.retry_after.unwrap_or(RetryAfter { secs: 0 }),
+            }),
+            AdmissionFailure::BudgetExceeded { scope } => Some(DomainError::BudgetExceeded {
+                scope: scope.clone(),
+            }),
+            AdmissionFailure::ModelNotAllowed => Some(DomainError::ModelNotAllowed),
+            AdmissionFailure::Blocked(_)
+            | AdmissionFailure::Forbidden
+            | AdmissionFailure::EndUserAutoCreateDisabled => Some(DomainError::Forbidden),
+            AdmissionFailure::EndUserCapacityExceeded => Some(DomainError::EndUserCapacityExceeded),
+            AdmissionFailure::PtuShareExceeded(e) => Some(DomainError::InvalidRequest {
+                reason: e.to_string(),
+            }),
+            AdmissionFailure::Unboundable(_) => Some(DomainError::Unboundable),
+            AdmissionFailure::BacklogBlocked(_)
+            | AdmissionFailure::ConcurrencyUnavailable
+            | AdmissionFailure::RateLimiterUnavailable
+            | AdmissionFailure::PersistenceUnavailable
+            | AdmissionFailure::NotReady
+            | AdmissionFailure::LeaseLost
+            | AdmissionFailure::InvalidPlan(_) => None,
+        }
+    }
+
+    /// The 503 class: a dependency (PostgreSQL, Redis, the snapshot, the lease) is unavailable
+    /// or a safety valve is closed; retrying later may succeed.
+    pub fn unavailable(&self) -> bool {
+        matches!(
+            self,
+            AdmissionFailure::BacklogBlocked(_)
+                | AdmissionFailure::ConcurrencyUnavailable
+                | AdmissionFailure::RateLimiterUnavailable
+                | AdmissionFailure::PersistenceUnavailable
+                | AdmissionFailure::NotReady
+                | AdmissionFailure::LeaseLost
+        )
+    }
+
+    /// The error code P3 writes.
+    pub fn code(&self) -> &'static str {
+        match self {
+            AdmissionFailure::RateLimited(r) if r.limit_is_zero => "limit_is_zero",
+            AdmissionFailure::RateLimited(_) => "rate_limited",
+            AdmissionFailure::BudgetExceeded { .. } => "budget_exceeded",
+            AdmissionFailure::ModelNotAllowed => "model_not_allowed",
+            AdmissionFailure::Blocked(_) => "blocked",
+            AdmissionFailure::Forbidden => "forbidden",
+            AdmissionFailure::EndUserCapacityExceeded => "end_user_capacity_exceeded",
+            AdmissionFailure::EndUserAutoCreateDisabled => "end_user_auto_create_disabled",
+            AdmissionFailure::PtuShareExceeded(_) => "request_exceeds_ptu_share",
+            AdmissionFailure::BacklogBlocked(BacklogBlocked::ContractPaused) => {
+                "deployment_contract_paused"
+            }
+            AdmissionFailure::BacklogBlocked(_) => "billing_backlog_exceeded",
+            AdmissionFailure::ConcurrencyUnavailable => "concurrency_unavailable",
+            AdmissionFailure::RateLimiterUnavailable => "ratelimit_unavailable",
+            AdmissionFailure::PersistenceUnavailable => "persistence_unavailable",
+            AdmissionFailure::NotReady => "not_ready",
+            AdmissionFailure::LeaseLost => "lease_lost",
+            AdmissionFailure::Unboundable(_) => "unboundable",
+            AdmissionFailure::InvalidPlan(_) => "invalid_plan",
+        }
+    }
+
+    /// The failure of a PostgreSQL admission of `team`'s request (E-T10-1: every variant named).
+    pub fn from_admit(e: AdmitError, team: &LimitScope) -> AdmissionFailure {
+        match e {
+            AdmitError::BudgetExceeded { scope, .. } => AdmissionFailure::BudgetExceeded { scope },
+            AdmitError::Conflict | AdmitError::Persistence(_) => {
+                AdmissionFailure::PersistenceUnavailable
+            }
+            AdmitError::TeamDeleted => AdmissionFailure::Blocked(team.clone()),
+            AdmitError::Fenced | AdmitError::RootMissing | AdmitError::InvalidBatch(_) => {
+                AdmissionFailure::InvalidPlan(e.to_string())
+            }
+            AdmitError::Billing(e) => AdmissionFailure::from(e),
+        }
+    }
+}
+
+/// A ledger write's failure (E-T10-1, E-T11-1): a lost or taken-over lease, or a reserved
+/// operation recovery already cancelled, is `LeaseLost`; storage trouble is 503; anything else
+/// is a caller defect.
+impl From<BillingError> for AdmissionFailure {
+    fn from(e: BillingError) -> AdmissionFailure {
+        let defect = AdmissionFailure::InvalidPlan(e.to_string());
+        match e {
+            BillingError::InvalidTransition { from, .. }
+                if from == BillingOpState::Cancelled.name() =>
+            {
+                AdmissionFailure::LeaseLost
+            }
+            BillingError::StaleGeneration { .. } | BillingError::LeaseLost => {
+                AdmissionFailure::LeaseLost
+            }
+            BillingError::NotFound(_)
+            | BillingError::InvalidTransition { .. }
+            | BillingError::InvalidBatch(_)
+            | BillingError::AccountNotFound(_)
+            | BillingError::Fenced(_) => defect,
+            BillingError::Forbidden => AdmissionFailure::Forbidden,
+            BillingError::Conflict | BillingError::Persistence(_) => {
+                AdmissionFailure::PersistenceUnavailable
+            }
+        }
+    }
+}
+
+/// E-T20-1: an organization that no longer exists is `Forbidden`.
+impl From<EndUserError> for AdmissionFailure {
+    fn from(e: EndUserError) -> AdmissionFailure {
+        match e {
+            EndUserError::NotFound => AdmissionFailure::Forbidden,
+            EndUserError::AutoCreateDisabled => AdmissionFailure::EndUserAutoCreateDisabled,
+            EndUserError::CapacityExceeded => AdmissionFailure::EndUserCapacityExceeded,
+            EndUserError::Persistence(_) => AdmissionFailure::PersistenceUnavailable,
+        }
+    }
+}
+
+fn rejected(r: ScopeRejection) -> AdmissionFailure {
+    match r {
+        ScopeRejection::Blocked(scope) | ScopeRejection::Expired(scope) => {
+            AdmissionFailure::Blocked(scope)
+        }
+        ScopeRejection::ModelNotAllowed => AdmissionFailure::ModelNotAllowed,
+    }
+}
+
+/// Settings of the admission service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmissionConfig {
+    /// How long a snapshot stays admissible after its last confirmation (`config_sync.deadline`).
+    pub config_deadline: Duration,
+    /// Rate limits keep being judged by this instance's counters while Redis is unavailable
+    /// (D34; default `false`, fail-closed). Concurrency is fail-closed regardless.
+    pub fail_open: bool,
+    /// Lifetime of a concurrency permit (the limiter's); renewed every third of it.
+    pub permit_ttl: Duration,
+    /// Billing lease renewal period (`lease_ttl / 5`, D7).
+    pub lease_renewal: Duration,
+    /// Also produce the per-scope `x-ratelimit-<scope>-*` headers (D-H1).
+    pub per_scope_headers: bool,
+}
+
+/// What an [`AdmissionService`] runs on.
+pub struct AdmissionParts<B, L, E: EndUserRepo, C, G> {
+    pub repo: B,
+    /// This gateway instance: the owner of the leases it takes.
+    pub instance: InstanceId,
+    pub limiter: Arc<L>,
+    pub local: Arc<LocalLimiter>,
+    pub end_users: Arc<EndUserCache<E>>,
+    pub backlog: BacklogGuard,
+    pub snapshot: SnapshotHandle,
+    pub clock: C,
+    pub ids: G,
+}
+
+/// Where a request's limits were counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Via {
+    /// No scope had a limit.
+    Nowhere,
+    Redis,
+    /// `LocalLimiter`, while Redis was unavailable (`fail_open`).
+    Local,
+}
+
+/// The limiter grants of one request.
+#[derive(Debug, Clone)]
+struct Limited {
+    via: Via,
+    grants: Vec<ScopeGrant>,
+}
+
+impl Limited {
+    fn nowhere() -> Limited {
+        Limited {
+            via: Via::Nowhere,
+            grants: Vec::new(),
+        }
+    }
+
+    fn permit_scopes(&self) -> Vec<LimitScope> {
+        self.grants
+            .iter()
+            .filter(|g| g.permit)
+            .map(|g| g.scope.clone())
+            .collect()
+    }
+}
+
+/// Undoes a ticket's limiter writes: a request that never reached the upstream (`counted =
+/// false`) counts nowhere (compensation, which also removes its permits, D-C2); one that did
+/// keeps its counts and only gives its permits back. Failures are logged; windows and permit
+/// TTLs bound what is left.
+async fn release_limits<L: RateLimiter + ConcurrencyLimiter>(
+    limiter: &L,
+    local: &LocalLimiter,
+    limited: &Limited,
+    token: &str,
+    counted: bool,
+) {
+    match (limited.via, counted) {
+        (Via::Nowhere, _) | (Via::Local, true) => {}
+        (Via::Local, false) => local.compensate(&limited.grants),
+        (Via::Redis, false) => {
+            if let Err(error) = limiter.compensate(&limited.grants, token).await {
+                tracing::warn!(event = "ratelimit_compensation_failed", %error);
+            }
+        }
+        (Via::Redis, true) => {
+            let scopes = limited.permit_scopes();
+            if !scopes.is_empty()
+                && let Err(error) = limiter.release(&scopes, token).await
+            {
+                tracing::warn!(event = "concurrency_release_failed", %error);
+            }
+        }
+    }
+}
+
+/// Renews `token`'s permits on `scopes` every `ttl / 3` until dropped. A failed renewal is
+/// logged and retried; it never cancels the call (§8.2: a permit outlives a short Redis outage).
+fn spawn_renewal<L>(
+    limiter: Arc<L>,
+    scopes: Vec<LimitScope>,
+    token: String,
+    ttl: Duration,
+) -> DropGuard
+where
+    L: ConcurrencyLimiter + 'static,
+{
+    let stop = CancellationToken::new();
+    let cancelled = stop.clone();
+    tokio::spawn(async move {
+        let period = (ttl / 3).max(MIN_RENEWAL);
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = cancelled.cancelled() => return,
+                _ = ticker.tick() => {}
+            }
+            match limiter.renew(&scopes, &token, ttl).await {
+                Ok(renewed) if usize::try_from(renewed).is_ok_and(|n| n >= scopes.len()) => {
+                    tracing::debug!(event = "concurrency_renewed", renewed);
+                }
+                Ok(renewed) => {
+                    tracing::warn!(
+                        event = "concurrency_permit_expired",
+                        renewed,
+                        held = scopes.len()
+                    );
+                }
+                Err(error) => tracing::warn!(event = "concurrency_renew_failed", %error),
+            }
+        }
+    });
+    stop.drop_guard()
+}
+
+type Cleanup = Box<dyn FnOnce(bool) + Send>;
+
+/// One admitted request: its limiter grants, permits and operations. Finish it with
+/// [`AdmissionService::settle`] or [`AdmissionService::abandon`]; dropping it unfinished releases
+/// the limiter side in the background (logged as an ERROR) and leaves the ledger to recovery.
+pub struct Ticket {
+    token: String,
+    shape: AdmissionShape,
+    limited: Limited,
+    ops: Vec<AdmittedOp>,
+    dispatched: BTreeSet<OperationId>,
+    lease: Option<Lease>,
+    keeper: Option<LeaseKeeperHandle>,
+    renewal: Option<DropGuard>,
+    headers: RateLimitHeaders,
+    /// `Some` until the ticket is finished.
+    cleanup: Option<Cleanup>,
+}
+
+impl std::fmt::Debug for Ticket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ticket")
+            .field("token", &self.token)
+            .field("operations", &self.ops.len())
+            .field("dispatched", &self.dispatched.len())
+            .field("lease", &self.lease)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Ticket {
+    /// Every admitted operation, in plan order.
+    pub fn operations(&self) -> &[AdmittedOp] {
+        &self.ops
+    }
+
+    /// The id of the operation admitted for `key`.
+    pub fn operation(&self, key: &OperationKey) -> Option<OperationId> {
+        self.ops.iter().find(|op| op.key == *key).map(|op| op.id)
+    }
+
+    /// The rate-limit headers of the success response (D-H1).
+    pub fn headers(&self) -> &RateLimitHeaders {
+        &self.headers
+    }
+
+    /// The lease of the dispatched operations.
+    pub fn lease(&self) -> Option<Lease> {
+        self.lease
+    }
+
+    /// Whether the lease keeper found the lease lost (E-T11-1).
+    pub fn lease_lost(&self) -> bool {
+        self.keeper.as_ref().is_some_and(|k| *k.lost().borrow())
+    }
+
+    /// Disarms the drop cleanup and stops the background work; the finishing call takes over.
+    async fn finish(&mut self) {
+        self.cleanup = None;
+        drop(self.renewal.take());
+        if let Some(keeper) = self.keeper.take() {
+            keeper.stop().await;
+        }
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            tracing::error!(
+                event = "ticket_dropped_without_finish",
+                token = %self.token,
+                operations = self.ops.len(),
+                dispatched = self.dispatched.len()
+            );
+            cleanup(!self.dispatched.is_empty());
+        }
+    }
+}
+
+/// The model group a call is served by, as the snapshot holds it.
+struct Group<'a> {
+    admission: Option<&'a GroupAdmission>,
+    deployments: Vec<DeploymentCapacity>,
+}
+
+impl<'a> Group<'a> {
+    fn of(snap: &'a Snapshot, org: &'a OrgConfig, id: ModelGroupId) -> Group<'a> {
+        let admission = snap
+            .global
+            .model_groups
+            .iter()
+            .chain(&org.model_groups)
+            .find(|g| g.id == id)
+            .map(|g| &g.admission);
+        let deployments = snap
+            .global
+            .deployments
+            .iter()
+            .chain(&org.deployments)
+            .filter(|d| d.model_group_id == id)
+            .map(DeploymentRow::capacity)
+            .collect();
+        Group {
+            admission,
+            deployments,
+        }
+    }
+}
+
+/// The facts of the end user `row` of `org` (D15-a: the effective policy and its version).
+fn end_user_facts(row: &EndUserRow, org: &OrgRow) -> EntityFacts {
+    let effective = effective_policy(row, org);
+    EntityFacts {
+        scope: LimitScope::owner(ScopeKind::EndUser, row.id.to_string()),
+        policy: effective.policy.cloned(),
+        policy_version: effective.version,
+        blocked: row.blocked,
+        expired: false,
+        allowed_models: AllowedModels::Inherit,
+    }
+}
+
+/// The principal's facts with the request's tags that the organization defines (their scopes and
+/// the attribution); a tag without a row carries no limit and is not attributed.
+fn with_tags(
+    facts: &PrincipalFacts,
+    org: &OrgConfig,
+    names: &[String],
+) -> (PrincipalFacts, Vec<(TagId, String)>) {
+    let mut facts = facts.clone();
+    let mut tags = Vec::new();
+    let unique: BTreeSet<&String> = names.iter().collect();
+    for tag in unique
+        .into_iter()
+        .filter_map(|n| org.tags.iter().find(|t| t.name == *n))
+    {
+        facts.tags.push(EntityFacts {
+            scope: LimitScope::owner(ScopeKind::Tag, tag.id.to_string()),
+            policy: tag.limit_policy.clone(),
+            policy_version: tag.version,
+            blocked: false,
+            expired: false,
+            allowed_models: AllowedModels::Inherit,
+        });
+        tags.push((tag.id, tag.name.clone()));
+    }
+    (facts, tags)
+}
+
+/// Orchestrates admission, dispatch, settlement and cleanup of calls (module docs).
+pub struct AdmissionService<
+    B: BillingRepo,
+    L: RateLimiter + ConcurrencyLimiter,
+    E: EndUserRepo,
+    C: Clock,
+    G: IdGen,
+> {
+    repo: B,
+    instance: InstanceId,
+    limiter: Arc<L>,
+    local: Arc<LocalLimiter>,
+    end_users: Arc<EndUserCache<E>>,
+    backlog: BacklogGuard,
+    snapshot: SnapshotHandle,
+    clock: C,
+    ids: G,
+    cfg: AdmissionConfig,
+    alarm: DegradedAlarm,
+}
+
+impl<B, L, E, C, G> AdmissionService<B, L, E, C, G>
+where
+    B: BillingRepo + Clone + 'static,
+    L: RateLimiter + ConcurrencyLimiter + 'static,
+    E: EndUserRepo,
+    C: Clock,
+    G: IdGen,
+{
+    pub fn new(parts: AdmissionParts<B, L, E, C, G>, cfg: AdmissionConfig) -> Self {
+        AdmissionService {
+            repo: parts.repo,
+            instance: parts.instance,
+            limiter: parts.limiter,
+            local: parts.local,
+            end_users: parts.end_users,
+            backlog: parts.backlog,
+            snapshot: parts.snapshot,
+            clock: parts.clock,
+            ids: parts.ids,
+            cfg,
+            alarm: DegradedAlarm::default(),
+        }
+    }
+
+    /// The output cap of a call to `served` (appendix A.3.3.1 D-T3, domain `output_cap`): the
+    /// request's `max_tokens`, else the group's `default_max_output_tokens`, else the model's
+    /// context capacity, each capped by a known context capacity (N2); `Unboundable` with none.
+    /// Its result is the plan's `max_output` and the cap sent upstream.
+    pub fn max_output(
+        &self,
+        p: &Principal,
+        served: ModelGroupId,
+        max_tokens: Option<u64>,
+        context_capacity: Option<u64>,
+    ) -> Result<u64, AdmissionFailure> {
+        let snap = self.snapshot.load();
+        let default = snap.orgs.get(&p.org).and_then(|org| {
+            Group::of(&snap, org, served)
+                .admission
+                .and_then(|a| a.default_max_output_tokens)
+        });
+        output_cap(max_tokens, default, context_capacity).map_err(AdmissionFailure::Unboundable)
+    }
+
+    /// Step 3 + 5: every limit of the plan's scopes, then every billing operation in one
+    /// transaction (module docs for the order).
+    pub async fn admit(
+        &self,
+        p: &Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+    ) -> Result<Ticket, AdmissionFailure> {
+        let snap = self.ready(p)?;
+        let org = snap.orgs.get(&p.org).ok_or(AdmissionFailure::NotReady)?;
+        let team = org
+            .teams
+            .iter()
+            .find(|t| t.id == p.team)
+            .ok_or(AdmissionFailure::Forbidden)?;
+        let team_scope = p.facts.team.scope.clone();
+        let (mut facts, tags) = with_tags(&p.facts, org, &plan.tags);
+        admission_scopes(&facts, plan.served_group).map_err(rejected)?;
+        let end_user = match self
+            .end_users
+            .resolve(org, team, None, &plan.end_user)
+            .await?
+        {
+            EndUserResolution::Known(row) => {
+                facts.end_user = Some(end_user_facts(&row, &org.org));
+                Some(row.id)
+            }
+            EndUserResolution::None => None,
+        };
+        let scopes = admission_scopes(&facts, plan.served_group).map_err(rejected)?;
+        let group = Group::of(&snap, org, plan.served_group);
+        if shape.billable {
+            if let Some(deployment) = plan.deployment {
+                let hard_budget = scopes
+                    .iter()
+                    .any(|s| s.budget.is_some_and(|b| b.hard_limit.is_some()));
+                self.backlog
+                    .check(p.org, deployment, hard_budget)
+                    .map_err(AdmissionFailure::BacklogBlocked)?;
+            }
+            check_ptu(team, &group.deployments, &plan)?;
+        }
+        let token = self.ids.ulid().to_string();
+        let request = self
+            .limit_request(&scopes, shape, &plan, team, &group, token.clone())
+            .await?;
+        let limited = self.limit(&request).await?;
+        let ops = if shape.billable {
+            plan.ops.iter().map(|op| spec(op, &plan)).collect()
+        } else {
+            Vec::new()
+        };
+        let admitted = match to_port_batch(p, end_user, tags, &scopes, ops) {
+            None => Vec::new(),
+            Some(batch) => match self.repo.admit(batch).await {
+                Ok(admitted) => admitted.ops,
+                Err(e) => {
+                    release_limits(&*self.limiter, &self.local, &limited, &token, false).await;
+                    let failure = AdmissionFailure::from_admit(e, &team_scope);
+                    tracing::info!(event = "admission_refused", code = failure.code());
+                    return Err(failure);
+                }
+            },
+        };
+        let usages: Vec<ScopeUsage> = limited.grants.iter().map(|g| g.usage.clone()).collect();
+        let cleanup = self.cleanup(&limited, &token);
+        Ok(Ticket {
+            token,
+            shape,
+            headers: render(&usages, self.cfg.per_scope_headers),
+            limited,
+            ops: admitted,
+            dispatched: BTreeSet::new(),
+            lease: None,
+            keeper: None,
+            renewal: None,
+            cleanup: Some(cleanup),
+        })
+    }
+
+    /// Step 6: moves the operations of `keys` to dispatched; the upstream call may start only
+    /// after `Ok`. The lease of the request's operations is renewed from now on (attached ones
+    /// still reserved included) and its permits every TTL / 3. Once the lease is lost nothing
+    /// more is dispatched (`LeaseLost`, E-T11-1).
+    pub async fn dispatch(
+        &self,
+        t: &mut Ticket,
+        keys: &[OperationKey],
+    ) -> Result<(), AdmissionFailure> {
+        if t.lease_lost() {
+            tracing::warn!(event = "dispatch_refused_lease_lost", token = %t.token);
+            return Err(AdmissionFailure::LeaseLost);
+        }
+        let ids = keys
+            .iter()
+            .map(|key| {
+                t.operation(key).ok_or_else(|| {
+                    AdmissionFailure::InvalidPlan(format!("operation {key:?} was not admitted"))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let dispatched = self.repo.dispatch(&ids, self.instance).await?;
+        t.dispatched.extend(ids);
+        t.lease = Some(dispatched.lease);
+        if let Some(previous) = t.keeper.take() {
+            previous.stop().await;
+        }
+        t.keeper = Some(LeaseKeeper::spawn(
+            self.repo.clone(),
+            t.ops.iter().map(|op| op.id).collect(),
+            dispatched.lease,
+            self.cfg.lease_renewal,
+        ));
+        let permits = t.limited.permit_scopes();
+        if t.renewal.is_none() && t.limited.via == Via::Redis && !permits.is_empty() {
+            t.renewal = Some(spawn_renewal(
+                Arc::clone(&self.limiter),
+                permits,
+                t.token.clone(),
+                self.cfg.permit_ttl,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Steps 8 + 10: settles `items` in one ledger transaction (its commit is what lets P3 send
+    /// the final success, step 9), then settles the token reservation to `actual_tokens` and
+    /// releases the permits in the background (failures logged; windows and TTLs bound them).
+    pub async fn settle(
+        &self,
+        mut t: Ticket,
+        items: Vec<SettleItem>,
+        actual_tokens: u64,
+    ) -> Result<Settled, BillingError> {
+        t.finish().await;
+        let settled = if items.is_empty() {
+            Ok(Settled { items: Vec::new() })
+        } else {
+            self.repo
+                .settle(SettlementBatch {
+                    lease: t.lease,
+                    items,
+                })
+                .await
+        };
+        let limiter = Arc::clone(&self.limiter);
+        let limited = t.limited.clone();
+        let token = t.token.clone();
+        let settle_tokens = t.shape.counts_tpm && limited.via == Via::Redis;
+        tokio::spawn(async move {
+            let settle = async {
+                if settle_tokens
+                    && !limited.grants.is_empty()
+                    && let Err(error) = limiter.settle(&limited.grants, actual_tokens).await
+                {
+                    tracing::warn!(event = "ratelimit_settle_failed", %error);
+                }
+            };
+            let release = async {
+                let scopes = limited.permit_scopes();
+                if limited.via == Via::Redis
+                    && !scopes.is_empty()
+                    && let Err(error) = limiter.release(&scopes, &token).await
+                {
+                    tracing::warn!(event = "concurrency_release_failed", %error);
+                }
+            };
+            tokio::join!(settle, release);
+        });
+        settled
+    }
+
+    /// The exit of a request that will not be (further) dispatched: its reserved operations are
+    /// cancelled and their reservations released; a request that never dispatched counts nowhere
+    /// (compensation), one that did keeps its counts and gives back its permits.
+    pub async fn abandon(&self, mut t: Ticket) {
+        t.finish().await;
+        let reserved: Vec<OperationId> = t
+            .ops
+            .iter()
+            .map(|op| op.id)
+            .filter(|id| !t.dispatched.contains(id))
+            .collect();
+        if !reserved.is_empty()
+            && let Err(error) = self.repo.abort_before_dispatch(&reserved).await
+        {
+            tracing::warn!(event = "admission_abort_failed", %error, operations = reserved.len());
+        }
+        let counted = !t.dispatched.is_empty();
+        if counted {
+            tracing::error!(
+                event = "ticket_abandoned_after_dispatch",
+                token = %t.token,
+                dispatched = t.dispatched.len()
+            );
+        }
+        release_limits(&*self.limiter, &self.local, &t.limited, &t.token, counted).await;
+    }
+
+    /// The snapshot, once it is admissible and `p` may call models (`authorize(Inference)`, the
+    /// second layer behind authentication's scope check, E-T19-2).
+    fn ready(&self, p: &Principal) -> Result<Arc<Snapshot>, AdmissionFailure> {
+        if !self
+            .snapshot
+            .is_admissible(self.clock.now(), self.cfg.config_deadline)
+        {
+            return Err(AdmissionFailure::NotReady);
+        }
+        let target = Target {
+            org: Some(p.org),
+            team: Some(p.team),
+            project: p.project,
+            ..Target::default()
+        };
+        if let Decision::Deny(reason) = authorize(&p.subject, &Action::Inference, &target) {
+            tracing::info!(event = "admission_forbidden", key = %p.key, reason = ?reason);
+            return Err(AdmissionFailure::Forbidden);
+        }
+        Ok(self.snapshot.load())
+    }
+
+    /// The limiter request of `scopes` (those with rates) and, for a model call to a group with a
+    /// known capacity, the group's priority-share scope (D14, D-P1/D-P2).
+    async fn limit_request(
+        &self,
+        scopes: &[EffectiveScope],
+        shape: AdmissionShape,
+        plan: &CallPlan,
+        team: &TeamRow,
+        group: &Group<'_>,
+        token: String,
+    ) -> Result<litellm_ports::limits::AdmitRequest, AdmissionFailure> {
+        let mut requests = Vec::new();
+        for s in scopes {
+            let Some(limits) = s.rate else { continue };
+            let tpm_cost = if shape.counts_tpm {
+                reserved_tokens(
+                    limits.tpm_basis,
+                    limits.count_cache_read,
+                    plan.input,
+                    plan.max_output,
+                    plan.n,
+                )
+                .ok_or(AdmissionFailure::Unboundable(TOKEN_OVERFLOW))?
+            } else {
+                0
+            };
+            requests.push(ScopeRequest {
+                scope: s.scope.clone(),
+                limits,
+                rpm_cost: u64::from(shape.counts_rpm),
+                tpm_cost,
+                take_permit: shape.counts_concurrency && limits.max_concurrency.is_some(),
+                priority: None,
+            });
+        }
+        if shape.billable
+            && let Some(priority) = priority_scope(plan, team, group)?
+        {
+            requests.push(priority);
+        }
+        let upstream_pressure = self.upstream_pressure(&requests, plan.deployment).await;
+        Ok(litellm_ports::limits::AdmitRequest {
+            request_token: token,
+            scopes: requests,
+            precheck_only: false,
+            upstream_pressure,
+        })
+    }
+
+    /// The deployment's upstream pressure (D39), asked only when a scope enforces on it; an
+    /// unanswered question enforces (fail closed).
+    async fn upstream_pressure(
+        &self,
+        requests: &[ScopeRequest],
+        deployment: Option<DeploymentId>,
+    ) -> bool {
+        let wanted = requests.iter().any(|s| !s.limits.enforce.applies(false));
+        match (wanted, deployment) {
+            (true, Some(deployment)) => match self.limiter.upstream_pressure(deployment).await {
+                Ok(pressure) => pressure,
+                Err(error) => {
+                    tracing::warn!(event = "upstream_pressure_unknown", %error);
+                    true
+                }
+            },
+            (true, None) => true,
+            (false, _) => false,
+        }
+    }
+
+    /// The drop cleanup of a ticket over `limited` (module docs).
+    fn cleanup(&self, limited: &Limited, token: &str) -> Cleanup {
+        let limiter = Arc::clone(&self.limiter);
+        let local = Arc::clone(&self.local);
+        let limited = limited.clone();
+        let token = token.to_owned();
+        Box::new(move |counted| match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    release_limits(&*limiter, &local, &limited, &token, counted).await;
+                });
+            }
+            Err(_) => tracing::error!(event = "ticket_cleanup_without_runtime", token = %token),
+        })
+    }
+
+    /// The 429 of `scope`'s rejection (D-H1/D-H2, D-Z1): `reset_at` = now + `retry_after`, the
+    /// headers of the rejecting scope and the v3 message.
+    fn rate_limited(
+        &self,
+        req: &litellm_ports::limits::AdmitRequest,
+        scope: LimitScope,
+        kind: LimitKind,
+        retry_after: Option<RetryAfter>,
+        limit_is_zero: bool,
+    ) -> AdmissionFailure {
+        let now = self.clock.now();
+        let reset_at = retry_after.and_then(|r| {
+            let secs = i64::try_from(r.secs).ok()?;
+            now.checked_add(SignedDuration::from_secs(secs)).ok()
+        });
+        let request = req.scopes.iter().find(|s| s.scope == scope);
+        let limits = request.map(|s| s.limits).unwrap_or_default();
+        let limit = match kind {
+            LimitKind::Requests | LimitKind::IterationCap => limits.rpm,
+            LimitKind::Tokens => limits.tpm,
+            LimitKind::DailyTokens => limits.tpd,
+            LimitKind::Concurrency => limits.max_concurrency.map(u64::from),
+            LimitKind::PriorityShare => request
+                .and_then(|s| s.priority.as_ref())
+                .and_then(|p| Some(class_limit(p.capacity_tpm.or(p.capacity_rpm)?, p.share))),
+        };
+        let message_kind = match kind {
+            LimitKind::Requests | LimitKind::IterationCap => MessageKind::Requests,
+            LimitKind::Tokens | LimitKind::DailyTokens | LimitKind::PriorityShare => {
+                MessageKind::Tokens
+            }
+            LimitKind::Concurrency => MessageKind::Concurrency,
+        };
+        let usage = ScopeUsage {
+            scope: scope.clone(),
+            limit_requests: limits.rpm,
+            remaining_requests: (message_kind == MessageKind::Requests).then_some(0),
+            limit_tokens: limits.tpm,
+            remaining_tokens: (message_kind == MessageKind::Tokens).then_some(0),
+            reset_ms: retry_after.map(|r| r.secs.saturating_mul(1_000)),
+        };
+        let message = rate_limit_message(
+            &scope,
+            message_kind,
+            limit.unwrap_or(0),
+            0,
+            reset_at.unwrap_or(now),
+        );
+        AdmissionFailure::RateLimited(Box::new(RateLimitRejection {
+            headers: render(std::slice::from_ref(&usage), self.cfg.per_scope_headers),
+            scope,
+            kind,
+            retry_after,
+            reset_at,
+            limit_is_zero,
+            message,
+        }))
+    }
+}
+
+/// The ports operation of `op` in `plan`: the plan's deployment and provider apply to the
+/// operations on the served group.
+fn spec(op: &PlannedOp, plan: &CallPlan) -> OperationSpec {
+    let served = op.resource == ResourceRef::ModelGroup(plan.served_group);
+    OperationSpec {
+        key: op.key,
+        role: op.role,
+        parent: op.parent,
+        origin: op.origin,
+        resource: op.resource,
+        deployment: plan.deployment.filter(|_| served),
+        provider: plan.provider.clone().filter(|_| served),
+        contract: op.contract,
+        charge: op.charge,
+        bound: op.bound.clone(),
+    }
+}
+
+/// 400 `request_exceeds_ptu_share`: the call's token estimate against the team's share of the
+/// group's PTU capacity (appendix A.3.3.1 PTU row); no share or no PTU capacity checks nothing.
+fn check_ptu(
+    team: &TeamRow,
+    deployments: &[DeploymentCapacity],
+    plan: &CallPlan,
+) -> Result<(), AdmissionFailure> {
+    let (Some(share), Some(capacity)) = (team.ptu_share, ptu_capacity(deployments)) else {
+        return Ok(());
+    };
+    let estimate = reserved_tokens(TpmBasis::Total, true, plan.input, plan.max_output, plan.n)
+        .ok_or(AdmissionFailure::Unboundable(TOKEN_OVERFLOW))?;
+    ptu_share_check(estimate, capacity, share).map_err(AdmissionFailure::PtuShareExceeded)
+}
+
+/// The group's priority-share scope (D14): counted under the team's class (a class without a
+/// share is the default class), enforced once the group is saturated; `None` when the group's
+/// capacity is unknown in both dimensions.
+fn priority_scope(
+    plan: &CallPlan,
+    team: &TeamRow,
+    group: &Group<'_>,
+) -> Result<Option<ScopeRequest>, AdmissionFailure> {
+    let capacity_rpm = group_capacity(&group.deployments, CapacityDim::Rpm);
+    let capacity_tpm = group_capacity(&group.deployments, CapacityDim::Tpm);
+    if capacity_rpm.is_none() && capacity_tpm.is_none() {
+        return Ok(None);
+    }
+    let admission = group.admission.cloned().unwrap_or_default();
+    let shares = normalize_shares(&admission.priority_reservation, admission.default_priority);
+    let class = effective_class(
+        team.priority_class.as_deref(),
+        None,
+        None,
+        &BTreeSet::new(),
+        &shares,
+    )
+    .filter(|class| shares.contains_key(class))
+    .unwrap_or_else(|| DEFAULT_CLASS.to_owned());
+    let share = shares
+        .get(&class)
+        .copied()
+        .unwrap_or(admission.default_priority);
+    let tokens = reserved_tokens(TpmBasis::Total, false, plan.input, plan.max_output, plan.n)
+        .ok_or(AdmissionFailure::Unboundable(TOKEN_OVERFLOW))?;
+    Ok(Some(ScopeRequest {
+        scope: LimitScope::owner(ScopeKind::ModelGroup, plan.served_group.to_string()),
+        limits: RateLimits::default(),
+        rpm_cost: 1,
+        tpm_cost: tokens,
+        take_permit: false,
+        priority: Some(PriorityCheck {
+            class,
+            share,
+            saturation_threshold: admission.saturation_threshold,
+            capacity_rpm,
+            capacity_tpm,
+        }),
+    }))
+}

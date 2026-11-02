@@ -11,24 +11,75 @@ pub use recovery::{RecoveryConfig, RecoveryLoop, worker_is_gone};
 
 use std::collections::BTreeSet;
 
+use litellm_domain::admission::scopes::EffectiveScope;
 use litellm_domain::authz::{Action, Caller, Decision, Subject, Target, authorize};
 use litellm_domain::billing::{
     BillingEvent, CallEnd, PartialEvidence, SettlementBasis, classify, partial_usage,
 };
 use litellm_domain::cost::apply::{CostBreakdown, PricingContext, apply};
 use litellm_domain::cost::price::{Adjustments, Prices};
-use litellm_domain::ids::{InstanceId, OperationId, UserId};
+use litellm_domain::ids::{EndUserId, InstanceId, OperationId, TagId, UserId};
 use litellm_domain::money::Money;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::{
-    AdmissionBatch, AdmitError, Admitted, BillingError, BillingRepo, Dispatched, Lease, SettleItem,
-    SettleOutcome, SettlementBatch,
+    AdmissionBatch, AdmitError, Admitted, Attribution, BillingError, BillingRepo, BudgetScope,
+    Dispatched, Lease, OperationSpec, PeriodAnchor, SettleItem, SettleOutcome, SettlementBatch,
 };
+
+use crate::auth::Principal;
 
 /// The settlement basis of a call end (§8.7.1 matrix; the domain `classify`).
 pub fn settlement_basis_for(end: CallEnd) -> SettlementBasis {
     classify(&end)
+}
+
+/// The ports admission batch of one admission (D32: the design's app-level
+/// `AdmissionBatch { principal, period, ops }` turned into what the repository needs): the
+/// attribution from `p` and the resolved end user and tags, a budget scope for every effective
+/// scope with a budget (with its policy version, D5), and `ops`. All operations of a request are
+/// admitted together at its first admission (§4.2 step 5), whose transaction time anchors the
+/// budget period; a batch of later attempts only (`attempt_index > 0`) takes the root's anchor
+/// (D6). `None` for no operations.
+pub fn to_port_batch(
+    p: &Principal,
+    end_user: Option<EndUserId>,
+    tags: Vec<(TagId, String)>,
+    scopes: &[EffectiveScope],
+    ops: Vec<OperationSpec>,
+) -> Option<AdmissionBatch> {
+    let request_id = ops.first()?.key.request_id;
+    let anchor = if ops.iter().any(|op| op.key.attempt_index == 0) {
+        PeriodAnchor::Transaction
+    } else {
+        PeriodAnchor::Root
+    };
+    let budgets = scopes
+        .iter()
+        .filter_map(|s| {
+            s.budget.map(|budget| BudgetScope {
+                scope: s.scope.clone(),
+                budget,
+                policy_version: s.policy_version,
+            })
+        })
+        .collect();
+    Some(AdmissionBatch {
+        request_id,
+        anchor,
+        attribution: Attribution {
+            org: p.org,
+            team: p.team,
+            project: p.project,
+            key: Some(p.key),
+            user: p.user,
+            membership: p.membership,
+            end_user,
+            tags,
+        },
+        budgets,
+        ops,
+    })
 }
 
 /// How a settlement is priced: the operation's catalog entry prices and the pricing context of

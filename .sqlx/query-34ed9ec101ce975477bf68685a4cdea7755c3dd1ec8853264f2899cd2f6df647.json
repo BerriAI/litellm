@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT org_id, dedup_key FROM event_outbox WHERE kind = 'uncertain_backlog'\n          ORDER BY created_seq",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "dedup_key",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "34ed9ec101ce975477bf68685a4cdea7755c3dd1ec8853264f2899cd2f6df647"
+}

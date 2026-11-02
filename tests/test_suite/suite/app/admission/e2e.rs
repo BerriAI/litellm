@@ -1,0 +1,1783 @@
+//! The call-shape admission pipeline end to end on real PostgreSQL and Redis (plan Task 21;
+//! design §4.2 steps 1a, 3, 5, 6, 8, 10, §8.2, §8.18.1, §11 Redis/PG rows; D3, D9, D11, D32,
+//! D34): a key issued by the key use cases, authenticated by the authenticator, gated, admitted,
+//! dispatched and settled by `AdmissionService`, with the Redis counters and the ledger read
+//! back after each step.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use litellm_app::UlidGen;
+use litellm_app::admin::keys::OwnerRef;
+use litellm_app::admission::backlog::{BacklogBlocked, BacklogConfig, BacklogGuard};
+use litellm_app::admission::degrade::LocalLimiter;
+use litellm_app::admission::{
+    AdmissionConfig, AdmissionFailure, AdmissionParts, AdmissionService, AdmissionShape, CallPlan,
+    PlannedOp,
+};
+use litellm_app::auth::{AuthConfig, Principal};
+use litellm_app::end_users::EndUserCache;
+use litellm_domain::admission::end_user::RequestIdentities;
+use litellm_domain::admission::scopes::AllowedModels;
+use litellm_domain::authz::{Caller, KeyScope};
+use litellm_domain::billing::{
+    AttachedRole, BillingEvent, ChargePolicy, OperationRole, SettlementBasis, SettlementContract,
+    Slot, UsageOrigin,
+};
+use litellm_domain::cost::apply::CostBreakdown;
+use litellm_domain::cost::bound::UpperBound;
+use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
+use litellm_domain::error::DomainError;
+use litellm_domain::ids::{
+    CatalogVersionId, DeploymentId, GuardrailId, InstanceId, ModelGroupId, OperationId, OrgId,
+    RequestId,
+};
+use litellm_domain::limits::{
+    Budget, BudgetPeriod, LimitPolicy, LimitScope, RateLimits, ScopeKind,
+};
+use litellm_domain::ratelimit::InputTokens;
+use litellm_domain::resource::ResourceRef;
+use litellm_domain::usage::Usage;
+use litellm_domain::usage::detail::UsageDetail;
+use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
+use litellm_infra_postgres::end_users::PgEndUserRepo;
+use litellm_infra_postgres::ids::{from_uuid, to_uuid};
+use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
+use litellm_infra_postgres::revision::bump;
+use litellm_infra_redis::limiter::keys::ScopeKeys;
+use litellm_infra_redis::{
+    KeySpace, RedisClient, RedisConfig, RedisLimiter, RedisMode, RedisStatus,
+};
+use litellm_ports::billing::{BillingRepo, OperationKey, SettleItem, SettleOutcome};
+use litellm_ports::config::ConfigScope;
+use litellm_ports::keys::Issued;
+use litellm_ports::limits::LimitKind;
+use litellm_test_suite::env::TestEnv;
+use litellm_test_suite::pg::{terminate_own_backends, test_pool_sizes};
+use litellm_test_suite::redis::{TestRedis, kill_client, unlink_case_keys};
+use litellm_test_suite::spans::{SpanCapture, set_thread_default};
+use litellm_util::secret::SecretValue;
+use rust_decimal::Decimal;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+use ulid::Ulid;
+
+use super::super::auth::{Running, start};
+use super::super::keys::{Fx, body, fixture, request};
+use crate::infra_postgres::billing::{
+    activate_embedded_catalog, counted, money, monthly, statement_counts,
+};
+use crate::support::{LogBuf, bounded, wait_for_lock_waiters};
+
+/// Upper bound of one test operation.
+const BOUND: &str = "0.05";
+/// The configuration deadline of the test authenticator (`AuthConfig::default`).
+const DEADLINE: Duration = Duration::from_secs(120);
+
+type Service = AdmissionService<
+    PgBillingRepo,
+    RedisLimiter,
+    PgEndUserRepo,
+    super::super::keys::TestClock,
+    UlidGen,
+>;
+
+/// Which Redis the admission limiter talks to.
+#[derive(Clone)]
+pub(super) enum RedisChoice {
+    /// The shared test server under the case prefix.
+    Case,
+    /// A closed port: every limiter call fails `Unavailable`.
+    Unreachable,
+    /// Redis Cluster seed nodes (the live failover case).
+    Cluster(Vec<String>),
+}
+
+/// What one stack is configured with before the reloader starts.
+#[derive(Clone)]
+pub(super) struct Setup {
+    pub(super) team_policy: Option<LimitPolicy>,
+    pub(super) key_policy: Option<LimitPolicy>,
+    pub(super) key_models: Vec<String>,
+    pub(super) admission: &'static str,
+    /// `(tpm, ptu_count)` of each deployment of the group; the first is the plan's.
+    pub(super) deployments: Vec<(Option<i64>, Option<i32>)>,
+    pub(super) ptu_share: Option<Decimal>,
+    pub(super) end_user_cap: i32,
+    pub(super) auto_create: bool,
+    pub(super) end_user_default: Option<LimitPolicy>,
+    pub(super) permit_ttl: Duration,
+    pub(super) lease_ttl: Duration,
+    pub(super) lease_renewal: Duration,
+    pub(super) fail_open: bool,
+    pub(super) redis: RedisChoice,
+    pub(super) backlog_org_threshold: u64,
+}
+
+impl Default for Setup {
+    fn default() -> Setup {
+        Setup {
+            team_policy: None,
+            key_policy: None,
+            key_models: Vec::new(),
+            admission: "{}",
+            deployments: vec![(None, None)],
+            ptu_share: None,
+            end_user_cap: 100,
+            auto_create: true,
+            end_user_default: None,
+            permit_ttl: Duration::from_secs(30),
+            lease_ttl: Duration::from_secs(600),
+            lease_renewal: Duration::from_secs(120),
+            fail_open: false,
+            redis: RedisChoice::Case,
+            backlog_org_threshold: 100,
+        }
+    }
+}
+
+pub(super) fn rates(rpm: Option<u64>, tpm: Option<u64>, conc: Option<u32>) -> RateLimits {
+    RateLimits {
+        rpm,
+        tpm,
+        max_concurrency: conc,
+        ..RateLimits::default()
+    }
+}
+
+pub(super) fn policy(budget: Option<Budget>, rate: Option<RateLimits>) -> LimitPolicy {
+    LimitPolicy {
+        budget,
+        rate,
+        ..LimitPolicy::default()
+    }
+}
+
+/// A client of the shared Redis whose health ping never fires during a case: a killed connection
+/// is found only by the next command sent on it.
+async fn case_client(t: &TestRedis) -> RedisClient {
+    let mut cfg = RedisConfig::new(RedisMode::Single {
+        url: SecretValue::new(TestEnv::get().unwrap().redis_url.clone()),
+    });
+    cfg.key_prefix = t.prefix().to_owned();
+    cfg.health_interval = Duration::from_secs(600);
+    let client = RedisClient::connect_lazy(cfg);
+    wait_up(&client).await;
+    client
+}
+
+pub(super) async fn wait_up(client: &RedisClient) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while client.status() != RedisStatus::Up {
+        assert!(Instant::now() < deadline, "redis did not come up");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Everything one admission case runs on.
+pub(super) struct Stack {
+    pub(super) fx: Fx,
+    pub(super) running: Running,
+    pub(super) redis: TestRedis,
+    pub(super) client: RedisClient,
+    pub(super) limiter: Arc<RedisLimiter>,
+    pub(super) pools: PgPools,
+    pub(super) app_name: String,
+    pub(super) repo: PgBillingRepo,
+    pub(super) end_users: Arc<EndUserCache<PgEndUserRepo>>,
+    pub(super) backlog: BacklogGuard,
+    pub(super) service: Service,
+    pub(super) cfg: AdmissionConfig,
+    pub(super) price: PriceVersion,
+    pub(super) group: ModelGroupId,
+    pub(super) deployment: DeploymentId,
+    pub(super) key: Issued,
+    pub(super) shutdown: CancellationToken,
+}
+
+impl Stack {
+    pub(super) async fn open(case: &str, s: Setup) -> Stack {
+        let fx = fixture(case).await;
+        let catalog = activate_embedded_catalog(&fx.h.db).await;
+        let price = PriceVersion {
+            catalog: CatalogVersionId::new(from_uuid(catalog)),
+            overrides: OverridesRevision(0),
+        };
+        let group = ModelGroupId::new(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO model_groups (id, name, admission) VALUES ($1, $2, $3::text::jsonb)",
+            to_uuid(group.ulid()),
+            format!("e2e-group-{group}"),
+            s.admission
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        let mut deployments = Vec::new();
+        for (tpm, ptu) in &s.deployments {
+            let id = Ulid::new();
+            sqlx::query!(
+                "INSERT INTO deployments (id, model_group_id, provider, endpoint, tpm, ptu_count)
+                 VALUES ($1, $2, 'openai', '{\"base_url\":\"https://api.openai.com\"}'::jsonb,
+                         $3, $4)",
+                to_uuid(id),
+                to_uuid(group.ulid()),
+                *tpm,
+                *ptu
+            )
+            .execute(&fx.h.pool)
+            .await
+            .unwrap();
+            deployments.push(DeploymentId::new(id));
+        }
+        sqlx::query!(
+            "UPDATE teams SET limit_policy = $2, ptu_share = $3, version = version + 1
+              WHERE id = $1",
+            to_uuid(fx.team.ulid()),
+            s.team_policy
+                .as_ref()
+                .map(|p| serde_json::to_value(p).unwrap()),
+            s.ptu_share
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "UPDATE organizations
+                SET end_user_cap = $2, end_user_auto_create = $3, end_user_default_policy = $4,
+                    version = version + 1
+              WHERE id = $1",
+            to_uuid(fx.org.ulid()),
+            s.end_user_cap,
+            s.auto_create,
+            s.end_user_default
+                .as_ref()
+                .map(|p| serde_json::to_value(p).unwrap())
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        let key = fx
+            .keys
+            .create(
+                &fx.member,
+                request(fx.team, OwnerRef::User(fx.owner)),
+                "k-1",
+                &body("k-1"),
+            )
+            .await
+            .unwrap();
+        sqlx::query!(
+            "UPDATE api_keys SET limit_policy = $2, allowed_models = $3 WHERE id = $1",
+            to_uuid(key.key.ulid()),
+            s.key_policy
+                .as_ref()
+                .map(|p| serde_json::to_value(p).unwrap()),
+            &s.key_models
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        let running = start(&fx, case, AuthConfig::default()).await;
+        let redis = TestRedis::new(case).unwrap();
+        let client = match &s.redis {
+            RedisChoice::Case => case_client(&redis).await,
+            RedisChoice::Unreachable => {
+                let port = std::net::TcpListener::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port();
+                RedisClient::connect_lazy(RedisConfig::new(RedisMode::Single {
+                    url: SecretValue::new(format!("redis://127.0.0.1:{port}")),
+                }))
+            }
+            RedisChoice::Cluster(urls) => {
+                let mut cfg = RedisConfig::new(RedisMode::Cluster {
+                    urls: urls.iter().cloned().map(SecretValue::new).collect(),
+                });
+                cfg.key_prefix = redis.prefix().to_owned();
+                let client = RedisClient::connect_lazy(cfg);
+                wait_up(&client).await;
+                client
+            }
+        };
+        let limiter = Arc::new(RedisLimiter::new(
+            client.clone(),
+            KeySpace::new(redis.prefix()),
+            s.permit_ttl,
+        ));
+        let app_name = format!("litellm-test-admission-{}", Ulid::new());
+        let pools = PgPools::connect(&PoolsConfig {
+            url: SecretValue::new(fx.h.db.url()),
+            read_replica_url: None,
+            sizes: PoolSizes {
+                admission: 4,
+                ..test_pool_sizes()
+            },
+            acquire_timeout: Duration::from_secs(30),
+            analytics_statement_timeout: Duration::from_secs(30),
+            application_name: app_name.clone(),
+            close_timeout: Duration::from_secs(30),
+        })
+        .await
+        .unwrap();
+        let repo = PgBillingRepo::new(
+            &pools,
+            BillingConfig {
+                lease_ttl: s.lease_ttl,
+                accrual_lookback_days: 7,
+            },
+        );
+        let shutdown = CancellationToken::new();
+        let backlog = BacklogGuard::spawn(
+            repo.clone(),
+            BacklogConfig {
+                org_deployment_threshold: s.backlog_org_threshold,
+                platform_deployment_threshold: 1_000,
+                refresh: Duration::from_millis(100),
+            },
+            shutdown.clone(),
+        );
+        let end_users = Arc::new(EndUserCache::new(
+            PgEndUserRepo::new(&fx.h.pools),
+            Duration::from_secs(60),
+            1_000,
+        ));
+        let cfg = AdmissionConfig {
+            config_deadline: DEADLINE,
+            fail_open: s.fail_open,
+            permit_ttl: s.permit_ttl,
+            lease_renewal: s.lease_renewal,
+            per_scope_headers: true,
+        };
+        Stack {
+            service: service_over(&repo, &limiter, &end_users, &backlog, &running, &fx, cfg),
+            fx,
+            running,
+            redis,
+            client,
+            limiter,
+            pools,
+            app_name,
+            repo,
+            end_users,
+            backlog,
+            cfg,
+            price,
+            group,
+            deployment: deployments[0],
+            key,
+            shutdown,
+        }
+    }
+
+    /// Another service over the same parts with `cfg`.
+    pub(super) fn service_with(&self, cfg: AdmissionConfig) -> Service {
+        service_over(
+            &self.repo,
+            &self.limiter,
+            &self.end_users,
+            &self.backlog,
+            &self.running,
+            &self.fx,
+            cfg,
+        )
+    }
+
+    pub(super) async fn principal(&self) -> Arc<Principal> {
+        self.running.auth(&self.key.secret).await.unwrap()
+    }
+
+    pub(super) fn org(&self) -> OrgId {
+        self.fx.org
+    }
+
+    pub(super) fn key_scope(&self) -> LimitScope {
+        LimitScope::owner(ScopeKind::Key, self.key.key.to_string())
+    }
+
+    pub(super) fn team_scope(&self) -> LimitScope {
+        LimitScope::owner(ScopeKind::Team, self.fx.team.to_string())
+    }
+
+    pub(super) fn op(&self, request: RequestId, part: u32, slot: u16, bound: &str) -> PlannedOp {
+        PlannedOp {
+            key: OperationKey {
+                request_id: request,
+                attempt_index: 0,
+                part_index: part,
+                slot: Slot(slot),
+            },
+            role: OperationRole::Primary,
+            parent: None,
+            origin: UsageOrigin::User,
+            resource: ResourceRef::ModelGroup(self.group),
+            contract: SettlementContract::Metered,
+            charge: ChargePolicy::Billable,
+            bound: UpperBound {
+                amount: money(bound),
+                units: BTreeMap::new(),
+                price_version: self.price,
+            },
+        }
+    }
+
+    /// A one-operation call of a new request: 1000 input tokens, 200 output tokens, `n = 1`.
+    pub(super) fn plan(&self, user: Option<&str>) -> CallPlan {
+        self.plan_tokens(user, 1_000, 200)
+    }
+
+    pub(super) fn plan_tokens(&self, user: Option<&str>, input: u64, output: u64) -> CallPlan {
+        let request = RequestId::from_ulid(Ulid::new());
+        CallPlan {
+            served_group: self.group,
+            deployment: Some(self.deployment),
+            provider: Some("openai".to_owned()),
+            tags: Vec::new(),
+            end_user: RequestIdentities {
+                header: None,
+                body_user: user.map(str::to_owned),
+                anthropic_user_id: None,
+                safety_identifier: None,
+            },
+            input: InputTokens {
+                uncached: input,
+                cache_read: 0,
+            },
+            max_output: output,
+            n: 1,
+            ops: vec![self.op(request, 0, 0, BOUND)],
+        }
+    }
+
+    /// An `Authoritative` settlement of `op` at `total` (zero metered usage: no contract overage).
+    pub(super) fn item(&self, op: OperationId, total: &str) -> SettleItem {
+        SettleItem {
+            op,
+            event: BillingEvent::Settle {
+                basis: SettlementBasis::Authoritative,
+            },
+            usage_detail: UsageDetail::Llm {
+                requested_group: self.group,
+                served_group: self.group,
+                deployment: self.deployment,
+                provider: "openai".to_owned(),
+                usage: Usage::default(),
+                cache_hit: false,
+            },
+            cost: CostBreakdown {
+                total: money(total),
+                lines: Vec::new(),
+                price_missing: BTreeSet::new(),
+                price_tier_fallback: BTreeSet::new(),
+                price_version: self.price,
+            },
+            evidence: None,
+        }
+    }
+
+    fn keys(&self, scope: &LimitScope) -> ScopeKeys {
+        ScopeKeys::new(&KeySpace::new(self.redis.prefix()), scope)
+    }
+
+    /// The current-window count of a windowed counter (`cur`; 0 when absent).
+    async fn current(&self, key: &str) -> u64 {
+        let mut conn = self.redis.connection().await.unwrap();
+        let cur: Option<u64> = redis::cmd("HGET")
+            .arg(key)
+            .arg("cur")
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        cur.unwrap_or(0)
+    }
+
+    pub(super) async fn rpm(&self, scope: &LimitScope) -> u64 {
+        self.current(&self.keys(scope).rpm).await
+    }
+
+    pub(super) async fn tpm(&self, scope: &LimitScope) -> u64 {
+        self.current(&self.keys(scope).tpm).await
+    }
+
+    /// `(member, expiry ms)` of every permit of `scope`.
+    pub(super) async fn permits(&self, scope: &LimitScope) -> Vec<(String, f64)> {
+        let mut conn = self.redis.connection().await.unwrap();
+        redis::cmd("ZRANGE")
+            .arg(self.keys(scope).conc)
+            .arg(0)
+            .arg(-1)
+            .arg("WITHSCORES")
+            .query_async(&mut conn)
+            .await
+            .unwrap()
+    }
+
+    /// `(rpm, tpm, permits)` of `scope`.
+    pub(super) async fn counters(&self, scope: &LimitScope) -> (u64, u64, usize) {
+        (
+            self.rpm(scope).await,
+            self.tpm(scope).await,
+            self.permits(scope).await.len(),
+        )
+    }
+
+    /// Polls until `scope`'s counters equal `want` (the release after settlement is asynchronous).
+    pub(super) async fn counters_become(&self, scope: &LimitScope, want: (u64, u64, usize)) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let now = self.counters(scope).await;
+            if now == want {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{scope}: {now:?}, want {want:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub(super) async fn operations(&self) -> i64 {
+        sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM billing_operations"#)
+            .fetch_one(&self.fx.h.pool)
+            .await
+            .unwrap()
+    }
+
+    pub(super) async fn in_state(&self, state: &str) -> i64 {
+        sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM billing_operations WHERE state = $1"#,
+            state
+        )
+        .fetch_one(&self.fx.h.pool)
+        .await
+        .unwrap()
+    }
+
+    pub(super) async fn state(&self, op: OperationId) -> String {
+        sqlx::query_scalar!(
+            "SELECT state FROM billing_operations WHERE id = $1",
+            to_uuid(op.ulid())
+        )
+        .fetch_one(&self.fx.h.pool)
+        .await
+        .unwrap()
+    }
+
+    pub(super) async fn end_users(&self) -> (i64, i32, i64) {
+        let rows = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM end_users WHERE org_id = $1"#,
+            to_uuid(self.org().ulid())
+        )
+        .fetch_one(&self.fx.h.pool)
+        .await
+        .unwrap();
+        let used = sqlx::query_scalar!(
+            "SELECT used FROM org_end_user_quota WHERE org_id = $1",
+            to_uuid(self.org().ulid())
+        )
+        .fetch_optional(&self.fx.h.pool)
+        .await
+        .unwrap()
+        .unwrap_or(0);
+        let alerts = self.outbox("end_user_capacity").await;
+        (rows, used, alerts)
+    }
+
+    pub(super) async fn outbox(&self, kind: &str) -> i64 {
+        sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM event_outbox WHERE kind = $1"#,
+            kind
+        )
+        .fetch_one(&self.fx.h.pool)
+        .await
+        .unwrap()
+    }
+
+    /// Updates the organization's end-user settings, bumps its revision and waits until the
+    /// snapshot carries the change.
+    pub(super) async fn update_org(&mut self, cap: i32, auto_create: bool) {
+        let mut tx = self.fx.h.pool.begin().await.unwrap();
+        sqlx::query!(
+            "UPDATE organizations SET end_user_cap = $2, end_user_auto_create = $3,
+                    version = version + 1
+              WHERE id = $1",
+            to_uuid(self.org().ulid()),
+            cap,
+            auto_create
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        bump(&mut tx, &ConfigScope::Org(self.org())).await.unwrap();
+        tx.commit().await.unwrap();
+        self.running.caught_up(&self.fx).await;
+    }
+
+    pub(super) async fn close(self) {
+        self.shutdown.cancel();
+        self.running.stop().await;
+        self.pools.close().await.unwrap();
+        drop(self.redis);
+    }
+}
+
+fn service_over(
+    repo: &PgBillingRepo,
+    limiter: &Arc<RedisLimiter>,
+    end_users: &Arc<EndUserCache<PgEndUserRepo>>,
+    backlog: &BacklogGuard,
+    running: &Running,
+    fx: &Fx,
+    cfg: AdmissionConfig,
+) -> Service {
+    let (_, live) = watch::channel(1_u32);
+    AdmissionService::new(
+        AdmissionParts {
+            repo: repo.clone(),
+            instance: InstanceId::new(Ulid::new()),
+            limiter: Arc::clone(limiter),
+            local: Arc::new(LocalLimiter::new(live)),
+            end_users: Arc::clone(end_users),
+            backlog: backlog.clone(),
+            snapshot: running.handle.clone(),
+            clock: fx.clock.clone(),
+            ids: UlidGen,
+        },
+        cfg,
+    )
+}
+
+/// A principal whose own facts were changed by `change` (a cached principal that has gone stale,
+/// or one whose key lost a permission).
+fn altered(p: &Principal, change: impl FnOnce(&mut Principal)) -> Principal {
+    let mut p = p.clone();
+    change(&mut p);
+    p
+}
+
+fn team_limits() -> LimitPolicy {
+    policy(
+        Some(monthly("10.00")),
+        Some(rates(Some(100), Some(1_000_000), Some(5))),
+    )
+}
+
+/// The thread's log lines while the guard lives.
+fn capture_logs() -> (LogBuf, tracing::subscriber::DefaultGuard) {
+    let logs = LogBuf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    (logs.clone(), set_thread_default(subscriber))
+}
+
+fn logged(logs: &LogBuf) -> String {
+    logs.text()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn call_shape_happy_path() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_happy",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let cap = SpanCapture::install();
+        let p = s.principal().await;
+        s.service.gate(&p, AdmissionShape::CALL).await.unwrap();
+        assert_eq!(s.counters(&s.team_scope()).await, (0, 0, 0), "the gate writes nothing");
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = s.service.admit(&p, AdmissionShape::CALL, plan).await.unwrap();
+        assert_eq!(s.counters(&s.team_scope()).await, (1, 1_200, 1));
+        assert!(
+            t.headers()
+                .generic
+                .contains(&("x-ratelimit-limit-requests".to_owned(), "100".to_owned())),
+            "{:?}",
+            t.headers()
+        );
+        s.service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        assert_eq!(s.state(op).await, "dispatched");
+        let settled = s
+            .service
+            .settle(t, vec![s.item(op, "0.01")], 700)
+            .await
+            .unwrap();
+        assert!(matches!(
+            settled.items[0].outcome,
+            SettleOutcome::Applied { .. }
+        ));
+        assert_eq!(statement_counts(&cap, "billing.admit_txn"), vec![counted(5, 1)]);
+        assert_eq!(
+            statement_counts(&cap, "billing.dispatch_txn"),
+            vec![counted(2, 0)]
+        );
+        assert_eq!(statement_counts(&cap, "billing.settle_txn"), vec![counted(5, 2)]);
+        let pool = &s.fx.h.pool;
+        let account = sqlx::query!(
+            "SELECT settled, reserved FROM budget_accounts WHERE scope_kind = 'team' AND scope_id = $1",
+            s.fx.team.to_string()
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(account.len(), 1);
+        assert_eq!(account[0].settled, Decimal::new(1, 2));
+        assert_eq!(account[0].reserved, Decimal::ZERO);
+        let events = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM spend_events WHERE operation_id = $1"#,
+            to_uuid(op.ulid())
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(events, 1);
+        let rollup = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM spend_rollups
+                WHERE scope_type = 'team' AND scope_id = $1 AND period_type = 'day'
+                  AND cost = 0.01"#,
+            s.fx.team.to_string()
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(rollup, 1);
+        assert_eq!(s.outbox("usage").await, 1);
+        // Step 10: the permit is released and the token reservation settled to the actual count.
+        s.counters_become(&s.team_scope(), (1, 700, 0)).await;
+        s.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn budget_rejection_compensates_redis() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_budget",
+            Setup {
+                team_policy: Some(policy(
+                    Some(monthly("0.01")),
+                    Some(rates(Some(100), Some(1_000_000), Some(5))),
+                )),
+                key_policy: Some(policy(None, Some(rates(Some(100), None, Some(5))))),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan(None))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failure,
+            AdmissionFailure::BudgetExceeded {
+                scope: s.team_scope()
+            }
+        );
+        assert_eq!(
+            failure.to_domain(),
+            Some(DomainError::BudgetExceeded {
+                scope: s.team_scope()
+            })
+        );
+        assert!(!failure.unavailable(), "402, not 503");
+        for scope in [s.key_scope(), s.team_scope()] {
+            assert_eq!(s.counters(&scope).await, (0, 0, 0), "{scope}");
+        }
+        assert_eq!(s.operations().await, 0);
+        s.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn failed_admission_releases_redis_permits() {
+    bounded(async {
+        let mut s = Stack::open(
+            "adm_end_user_redis",
+            Setup {
+                team_policy: Some(policy(
+                    None,
+                    Some(rates(Some(100), Some(1_000_000), Some(5))),
+                )),
+                end_user_cap: 0,
+                end_user_default: Some(policy(
+                    Some(Budget {
+                        hard_limit: Some(money("0")),
+                        soft_limit: None,
+                        period: BudgetPeriod::Month,
+                    }),
+                    Some(rates(Some(100), None, Some(5))),
+                )),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        // The cap is hit before any Redis step: nothing was counted anywhere.
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan(Some("u-1")))
+            .await
+            .unwrap_err();
+        assert_eq!(failure, AdmissionFailure::EndUserCapacityExceeded);
+        assert_eq!(
+            failure.to_domain(),
+            Some(DomainError::EndUserCapacityExceeded)
+        );
+        assert_eq!(s.counters(&s.team_scope()).await, (0, 0, 0));
+        // With room, the end user is created; its hard-0 budget rejects in PG after Redis
+        // admitted every scope: the permits are released and the counts rolled back.
+        s.update_org(10, true).await;
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan(Some("u-1")))
+            .await
+            .unwrap_err();
+        let AdmissionFailure::BudgetExceeded { scope } = failure else {
+            panic!("{failure:?}");
+        };
+        assert_eq!(scope.kind, ScopeKind::EndUser);
+        assert_eq!(s.counters(&s.team_scope()).await, (0, 0, 0));
+        assert_eq!(s.counters(&scope).await, (0, 0, 0));
+        assert_eq!(s.operations().await, 0);
+        s.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn persistence_unavailable_never_dispatches() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_pg_down",
+            Setup {
+                team_policy: Some(policy(None, Some(rates(Some(10_000), None, Some(100))))),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let stop = CancellationToken::new();
+        // Every 50 ms, the admission pool's own backends (and nothing else) are terminated.
+        let killer = async {
+            while !stop.is_cancelled() {
+                terminate_own_backends(&s.fx.h.db, &s.app_name)
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let admits = async {
+            let mut unavailable = 0;
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(2) {
+                match s
+                    .service
+                    .admit(&p, AdmissionShape::CALL, s.plan(None))
+                    .await
+                {
+                    Ok(t) => s.service.abandon(t).await,
+                    Err(AdmissionFailure::PersistenceUnavailable) => unavailable += 1,
+                    Err(other) => panic!("{other:?}"),
+                }
+            }
+            stop.cancel();
+            unavailable
+        };
+        let ((), unavailable) = tokio::join!(killer, admits);
+        assert!(unavailable > 0, "no admission met the outage");
+        assert_eq!(s.in_state("dispatched").await, 0);
+        assert_eq!(s.counters(&s.team_scope()).await, (0, 0, 0));
+        s.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn redis_flush_does_not_change_financial_truth() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_flush",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = s.service.admit(&p, AdmissionShape::CALL, plan).await.unwrap();
+        s.service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        assert!(unlink_case_keys(&s.redis).await.unwrap() > 0);
+        s.service
+            .settle(t, vec![s.item(op, "0.02")], 900)
+            .await
+            .unwrap();
+        assert_eq!(s.state(op).await, "settled");
+        let account = sqlx::query!(
+            "SELECT settled, reserved FROM budget_accounts WHERE scope_kind = 'team' AND scope_id = $1",
+            s.fx.team.to_string()
+        )
+        .fetch_one(&s.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!((account.settled, account.reserved), (Decimal::new(2, 2), Decimal::ZERO));
+        s.counters_become(&s.team_scope(), (0, 0, 0)).await;
+        // New requests count from zero.
+        let next = s.service.admit(&p, AdmissionShape::CALL, s.plan(None)).await.unwrap();
+        assert_eq!(s.rpm(&s.team_scope()).await, 1);
+        s.service.abandon(next).await;
+        s.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn long_stream_survives_redis_connection_loss() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_long_stream",
+            Setup {
+                team_policy: Some(policy(None, Some(rates(None, None, Some(5))))),
+                permit_ttl: Duration::from_secs(3),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let (logs, _guard) = capture_logs();
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut stream = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        s.service.dispatch(&mut stream, &[key]).await.unwrap();
+        // Renewals run every TTL / 3 = 1 s after dispatch.
+        let started = tokio::time::Instant::now();
+        tokio::time::sleep_until(started + Duration::from_millis(1_500)).await;
+        // The connection drops: a new request is refused (concurrency is fail-closed)...
+        kill_client(&s.redis, s.client.connection_id().await.unwrap())
+            .await
+            .unwrap();
+        let refused = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan(None))
+            .await
+            .unwrap_err();
+        assert_eq!(refused, AdmissionFailure::ConcurrencyUnavailable);
+        assert!(refused.unavailable());
+        wait_up(&s.client).await;
+        // ...and a renewal meets a dropped connection: logged, the stream goes on.
+        tokio::time::sleep_until(started + Duration::from_millis(2_500)).await;
+        kill_client(&s.redis, s.client.connection_id().await.unwrap())
+            .await
+            .unwrap();
+        tokio::time::sleep_until(started + Duration::from_millis(6_000)).await;
+        assert!(
+            logged(&logs).contains("concurrency_renew_failed"),
+            "{}",
+            logged(&logs)
+        );
+        // The permit outlived its TTL from the last renewal before the drop: renewal resumed.
+        let permits = s.permits(&s.team_scope()).await;
+        assert_eq!(permits.len(), 1, "{permits:?}");
+        let now_ms = jiff::Timestamp::now().as_millisecond() as f64;
+        assert!(permits[0].1 > now_ms, "{permits:?}");
+        let op = stream.operation(&key).unwrap();
+        s.service
+            .settle(stream, vec![s.item(op, "0.01")], 1_000)
+            .await
+            .unwrap();
+        assert_eq!(s.state(op).await, "settled");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !s.permits(&s.team_scope()).await.is_empty() {
+            assert!(Instant::now() < deadline, "permit not released");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        s.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn count_tokens_counts_rpm_only() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_count_tokens",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        s.service
+            .gate(&p, AdmissionShape::COUNT_TOKENS)
+            .await
+            .unwrap();
+        let t = s
+            .service
+            .admit(&p, AdmissionShape::COUNT_TOKENS, s.plan(None))
+            .await
+            .unwrap();
+        assert_eq!(s.counters(&s.team_scope()).await, (1, 0, 0));
+        assert_eq!(s.operations().await, 0);
+        let settled = s.service.settle(t, Vec::new(), 1_200).await.unwrap();
+        assert!(settled.items.is_empty());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(s.counters(&s.team_scope()).await, (1, 0, 0));
+        assert_eq!(s.operations().await, 0);
+        s.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn attached_and_fan_out_ops_share_transactions() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_fan_out",
+            Setup {
+                team_policy: Some(policy(Some(monthly("1000.00")), None)),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let mut plan = s.plan(None);
+        let main = plan.ops[0].key;
+        let request = main.request_id;
+        let attached = |slot: u16, role: AttachedRole, resource: ResourceRef| PlannedOp {
+            role: OperationRole::Attached(role),
+            parent: Some(main),
+            resource,
+            ..s.op(request, 0, slot, "0.0001")
+        };
+        plan.ops.push(attached(
+            1,
+            AttachedRole::GuardrailPre,
+            ResourceRef::Guardrail(GuardrailId::new(Ulid::new())),
+        ));
+        plan.ops.push(attached(
+            2,
+            AttachedRole::RouterEmbedding,
+            ResourceRef::ModelGroup(s.group),
+        ));
+        for part in 1..=2048 {
+            plan.ops.push(s.op(request, part, 0, "0.0001"));
+        }
+        let keys: Vec<OperationKey> = plan.ops.iter().map(|op| op.key).collect();
+        let cap = SpanCapture::install();
+        let mut t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        s.service.dispatch(&mut t, &keys).await.unwrap();
+        let items: Vec<SettleItem> = keys
+            .iter()
+            .map(|key| s.item(t.operation(key).unwrap(), "0.0001"))
+            .collect();
+        let main_op = t.operation(&main).unwrap();
+        s.service.settle(t, items, 0).await.unwrap();
+        assert_eq!(
+            statement_counts(&cap, "billing.admit_txn"),
+            vec![counted(5, 1)]
+        );
+        assert_eq!(
+            statement_counts(&cap, "billing.dispatch_txn"),
+            vec![counted(2, 0)]
+        );
+        assert_eq!(
+            statement_counts(&cap, "billing.settle_txn"),
+            vec![counted(5, 2)]
+        );
+        let pool = &s.fx.h.pool;
+        let events = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM spend_events"#)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(events, 2_051);
+        let children = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM spend_events
+                WHERE attached_role IS NOT NULL AND parent_operation_id = $1"#,
+            to_uuid(main_op.ulid())
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(children, 2);
+        s.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn model_not_allowed_and_blocked_are_rejected_before_redis() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_model_blocked",
+            Setup {
+                team_policy: Some(team_limits()),
+                key_policy: Some(policy(None, Some(rates(Some(100), None, Some(5))))),
+                key_models: vec!["no-such-group".to_owned()],
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan(None))
+            .await
+            .unwrap_err();
+        assert_eq!(failure, AdmissionFailure::ModelNotAllowed);
+        let blocked = altered(&p, |p| {
+            p.facts.key.allowed_models = AllowedModels::Inherit;
+            p.facts.team.blocked = true;
+        });
+        let failure = s
+            .service
+            .admit(&blocked, AdmissionShape::CALL, s.plan(None))
+            .await
+            .unwrap_err();
+        assert_eq!(failure, AdmissionFailure::Blocked(s.team_scope()));
+        assert_eq!(failure.to_domain(), Some(DomainError::Forbidden));
+        for scope in [s.key_scope(), s.team_scope()] {
+            assert_eq!(s.counters(&scope).await, (0, 0, 0), "{scope}");
+        }
+        assert_eq!(s.operations().await, 0);
+        s.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn rejected_principal_creates_no_end_user() {
+    bounded(async {
+        let s = Stack::open("adm_rejected_end_user", Setup::default()).await;
+        let p = s.principal().await;
+        let rejected = [
+            (
+                altered(&p, |p| p.facts.key.blocked = true),
+                AdmissionFailure::Blocked(s.key_scope()),
+            ),
+            (
+                altered(&p, |p| p.facts.key.expired = true),
+                AdmissionFailure::Blocked(s.key_scope()),
+            ),
+            (
+                altered(&p, |p| {
+                    p.facts.key.allowed_models = AllowedModels::Only(BTreeSet::new());
+                }),
+                AdmissionFailure::ModelNotAllowed,
+            ),
+        ];
+        for (principal, want) in rejected {
+            let failure = s
+                .service
+                .admit(&principal, AdmissionShape::CALL, s.plan(Some("stranger")))
+                .await
+                .unwrap_err();
+            assert_eq!(failure, want);
+        }
+        assert_eq!(s.end_users().await, (0, 0, 0));
+        let t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan(Some("stranger")))
+            .await
+            .unwrap();
+        assert_eq!(s.end_users().await, (1, 1, 0));
+        s.service.abandon(t).await;
+        s.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn backlog_blocked_is_503_before_pg() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_backlog",
+            Setup {
+                team_policy: Some(team_limits()),
+                backlog_org_threshold: 0,
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        // One uncertain operation of the organization on the deployment crosses threshold 0.
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        s.service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        let mut unknown = s.item(op, "0");
+        unknown.event = BillingEvent::Settle {
+            basis: SettlementBasis::Unknown,
+        };
+        s.service.settle(t, vec![unknown], 0).await.unwrap();
+        assert_eq!(s.state(op).await, "uncertain");
+        s.counters_become(&s.team_scope(), (1, 0, 0)).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let failure = loop {
+            match s
+                .service
+                .admit(&p, AdmissionShape::CALL, s.plan(None))
+                .await
+            {
+                Err(failure) => break failure,
+                Ok(t) => {
+                    s.service.abandon(t).await;
+                    assert!(Instant::now() < deadline, "the backlog never blocked");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        };
+        assert_eq!(
+            failure,
+            AdmissionFailure::BacklogBlocked(BacklogBlocked::Org)
+        );
+        assert!(failure.unavailable());
+        assert_eq!(failure.to_domain(), None);
+        assert_eq!(s.operations().await, 1 + s.in_state("cancelled").await);
+        assert_eq!(
+            s.counters(&s.team_scope()).await,
+            (1, 0, 0),
+            "nothing counted"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.outbox("uncertain_backlog").await == 0 {
+            assert!(Instant::now() < deadline, "no uncertain_backlog alert");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(s.outbox("uncertain_backlog").await, 1, "one per hour");
+        s.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn ticket_drop_cleans_permits() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_ticket_drop",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let (logs, _guard) = capture_logs();
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        let op = t.operation(&key).unwrap();
+        assert_eq!(s.counters(&s.team_scope()).await, (1, 1_200, 1));
+        drop(t);
+        assert!(
+            logged(&logs).contains("ticket_dropped_without_finish"),
+            "{}",
+            logged(&logs)
+        );
+        let started = Instant::now();
+        s.counters_become(&s.team_scope(), (0, 0, 0)).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // No financial change: the reservation stays for recovery.
+        assert_eq!(s.state(op).await, "reserved");
+        s.close().await;
+    })
+    .await;
+}
+
+/// Task 19 carry: `authorize(Inference)` on the principal is a second layer behind the scope
+/// check of `authenticate`.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn inference_scope_is_authorized_again() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_inference_scope",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let stripped = altered(&p, |p| {
+            if let Caller::Key { scopes, .. } = &mut p.subject.caller {
+                scopes.remove(&KeyScope::Inference);
+            }
+        });
+        let gate = s
+            .service
+            .gate(&stripped, AdmissionShape::CALL)
+            .await
+            .unwrap_err();
+        assert_eq!(gate, AdmissionFailure::Forbidden);
+        let admit = s
+            .service
+            .admit(&stripped, AdmissionShape::CALL, s.plan(None))
+            .await
+            .unwrap_err();
+        assert_eq!(admit, AdmissionFailure::Forbidden);
+        assert_eq!(admit.to_domain(), Some(DomainError::Forbidden));
+        assert_eq!(s.counters(&s.team_scope()).await, (0, 0, 0));
+        s.close().await;
+    })
+    .await;
+}
+
+/// E-T20-1 through the pipeline: the cap, auto-creation disabled and a deleted organization
+/// reach their own failures; none of them counts anything in Redis.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn end_user_failures_map_explicitly_through_admission() {
+    bounded(async {
+        let mut s = Stack::open(
+            "adm_end_user_errors",
+            Setup {
+                team_policy: Some(team_limits()),
+                end_user_cap: 0,
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan(Some("u-1")))
+            .await
+            .unwrap_err();
+        assert_eq!(failure, AdmissionFailure::EndUserCapacityExceeded);
+        s.update_org(10, false).await;
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan(Some("u-2")))
+            .await
+            .unwrap_err();
+        assert_eq!(failure, AdmissionFailure::EndUserAutoCreateDisabled);
+        assert_eq!(failure.to_domain(), Some(DomainError::Forbidden));
+        s.update_org(10, true).await;
+        // The organization is deleted after the snapshot was taken: no end user can be created.
+        sqlx::query!(
+            "UPDATE organizations SET deleted_at = now() WHERE id = $1",
+            to_uuid(s.org().ulid())
+        )
+        .execute(&s.fx.h.pool)
+        .await
+        .unwrap();
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan(Some("u-3")))
+            .await
+            .unwrap_err();
+        assert_eq!(failure, AdmissionFailure::Forbidden);
+        assert_eq!(s.counters(&s.team_scope()).await, (0, 0, 0));
+        assert_eq!(s.operations().await, 0);
+        s.close().await;
+    })
+    .await;
+}
+
+/// D34: with Redis unreachable a `fail_open` limiter counts in this instance and alerts once
+/// (WARN `ratelimit_degraded` + one `ops` outbox event per hour); `fail_closed` refuses; a
+/// concurrency permit is refused either way.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn redis_outage_fails_closed_or_degrades_with_an_alert() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_redis_outage",
+            Setup {
+                key_policy: Some(policy(None, Some(rates(Some(2), None, None)))),
+                redis: RedisChoice::Unreachable,
+                ..Setup::default()
+            },
+        )
+        .await;
+        let (logs, _guard) = capture_logs();
+        let p = s.principal().await;
+        let with_permit = altered(&p, |p| {
+            p.facts.team.policy = Some(policy(None, Some(rates(None, None, Some(5)))));
+        });
+        let closed = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan(None))
+            .await
+            .unwrap_err();
+        assert_eq!(closed, AdmissionFailure::RateLimiterUnavailable);
+        assert!(closed.unavailable());
+        assert_eq!(
+            s.service.gate(&p, AdmissionShape::CALL).await.unwrap_err(),
+            AdmissionFailure::RateLimiterUnavailable
+        );
+        let open = s.service_with(AdmissionConfig {
+            fail_open: true,
+            ..s.cfg
+        });
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            held.push(
+                open.admit(&p, AdmissionShape::CALL, s.plan(None))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let third = open
+            .admit(&p, AdmissionShape::CALL, s.plan(None))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &third,
+                AdmissionFailure::RateLimited(r) if r.kind == LimitKind::Requests
+            ),
+            "{third:?}"
+        );
+        for permit in [&s.service, &open] {
+            assert_eq!(
+                permit
+                    .admit(&with_permit, AdmissionShape::CALL, s.plan(None))
+                    .await
+                    .unwrap_err(),
+                AdmissionFailure::ConcurrencyUnavailable
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.outbox("ops").await == 0 {
+            assert!(Instant::now() < deadline, "no ops alert");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(s.outbox("ops").await, 1);
+        let text = logged(&logs);
+        assert_eq!(text.matches("ratelimit_degraded").count(), 1, "{text}");
+        for t in held {
+            open.abandon(t).await;
+        }
+        s.close().await;
+    })
+    .await;
+}
+
+/// Task 15/19 carry: the admission re-checks the team inside its first statement, so a request
+/// that waited on a cascade's team lock never attaches an operation to the deleted team.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn admission_rechecks_team_liveness() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_team_liveness",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let mut cascade = s.fx.h.pool.begin().await.unwrap();
+        sqlx::query!(
+            "SELECT id FROM teams WHERE id = $1 FOR UPDATE",
+            to_uuid(s.fx.team.ulid())
+        )
+        .fetch_one(&mut *cascade)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "UPDATE teams SET deleted_at = now() WHERE id = $1",
+            to_uuid(s.fx.team.ulid())
+        )
+        .execute(&mut *cascade)
+        .await
+        .unwrap();
+        let cap = SpanCapture::install();
+        let admit = s.service.admit(&p, AdmissionShape::CALL, s.plan(None));
+        let commit = async {
+            wait_for_lock_waiters(&s.fx.h.pool, 1).await;
+            cascade.commit().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(admit, commit);
+        assert_eq!(
+            result.unwrap_err(),
+            AdmissionFailure::Blocked(s.team_scope())
+        );
+        assert_eq!(
+            statement_counts(&cap, "billing.admit_txn"),
+            vec![counted(2, 0)]
+        );
+        assert_eq!(s.operations().await, 0);
+        assert_eq!(s.counters(&s.team_scope()).await, (0, 0, 0));
+        s.close().await;
+    })
+    .await;
+}
+
+/// E-T18-1: the 429 fields P3 writes (`limit_is_zero`, `retry_after`, `reset_at` = rejection
+/// time + `retry_after`, the headers and the v3 message).
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn zero_limit_and_reset_at_are_reported() {
+    bounded(async {
+        let s = Stack::open("adm_rate_fields", Setup::default()).await;
+        let p = s.principal().await;
+        let zero = altered(&p, |p| {
+            p.facts.key.policy = Some(policy(None, Some(rates(Some(0), None, None))));
+        });
+        let failure = s
+            .service
+            .admit(&zero, AdmissionShape::COUNT_TOKENS, s.plan(None))
+            .await
+            .unwrap_err();
+        let AdmissionFailure::RateLimited(r) = &failure else {
+            panic!("{failure:?}");
+        };
+        assert_eq!(
+            (&r.scope, r.kind, r.retry_after, r.reset_at, r.limit_is_zero),
+            (&s.key_scope(), LimitKind::Requests, None, None, true)
+        );
+        assert_eq!(failure.code(), "limit_is_zero");
+        let one = altered(&p, |p| {
+            p.facts.key.policy = Some(policy(None, Some(rates(Some(1), None, None))));
+        });
+        let t = s
+            .service
+            .admit(&one, AdmissionShape::COUNT_TOKENS, s.plan(None))
+            .await
+            .unwrap();
+        s.service.settle(t, Vec::new(), 0).await.unwrap();
+        let failure = s
+            .service
+            .admit(&one, AdmissionShape::COUNT_TOKENS, s.plan(None))
+            .await
+            .unwrap_err();
+        let AdmissionFailure::RateLimited(r) = &failure else {
+            panic!("{failure:?}");
+        };
+        let (Some(retry_after), Some(reset_at), false) =
+            (r.retry_after, r.reset_at, r.limit_is_zero)
+        else {
+            panic!("{failure:?}");
+        };
+        let (headers, message) = (&r.headers, &r.message);
+        let now = litellm_ports::clock::Clock::now(&s.fx.clock);
+        assert_eq!(
+            reset_at,
+            now.checked_add(jiff::SignedDuration::from_secs(
+                i64::try_from(retry_after.secs).unwrap()
+            ))
+            .unwrap()
+        );
+        assert!(retry_after.secs >= 1);
+        assert!(
+            headers
+                .generic
+                .contains(&("x-ratelimit-limit-requests".to_owned(), "1".to_owned())),
+            "{headers:?}"
+        );
+        assert!(
+            message.starts_with("Rate limit exceeded for api_key"),
+            "{message}"
+        );
+        assert!(
+            matches!(failure.to_domain(), Some(DomainError::RateLimited { .. })),
+            "{failure:?}"
+        );
+        s.close().await;
+    })
+    .await;
+}
+
+/// E-T18-1: the group and PTU capacities of the snapshot drive the PTU share (400) and the
+/// priority share (D-P1) through `AdmissionService`.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn ptu_and_priority_shares_are_enforced_by_admission() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_shares",
+            Setup {
+                deployments: vec![(Some(600), Some(1)), (Some(400), Some(2))],
+                ptu_share: Some(Decimal::new(25, 2)),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan_tokens(None, 200, 100))
+            .await
+            .unwrap_err();
+        let AdmissionFailure::PtuShareExceeded(refused) = failure else {
+            panic!("{failure:?}");
+        };
+        assert_eq!((refused.estimate, refused.allowed), (300, 250));
+        // Below the saturation threshold (50 %) one class may use the whole group; above it the
+        // default class is held to its 25 % share.
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(
+                s.service
+                    .admit(&p, AdmissionShape::CALL, s.plan_tokens(None, 150, 50))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::CALL, s.plan_tokens(None, 150, 50))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &failure,
+                AdmissionFailure::RateLimited(r) if r.kind == LimitKind::PriorityShare
+            ),
+            "{failure:?}"
+        );
+        for t in held {
+            s.service.abandon(t).await;
+        }
+        s.close().await;
+    })
+    .await;
+}
+
+/// D-T3 through the service: the request's `max_tokens` clamped to the context capacity (N2),
+/// else the group default, else the context capacity, else unboundable.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn output_cap_follows_the_d_t3_chain() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_output_cap",
+            Setup {
+                admission: "{\"default_max_output_tokens\": 300}",
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let cap = |max_tokens, context| s.service.max_output(&p, s.group, max_tokens, context);
+        assert_eq!(cap(None, Some(4_096)), Ok(300));
+        assert_eq!(cap(Some(10_000), Some(4_096)), Ok(4_096));
+        assert_eq!(cap(Some(1_000), Some(4_096)), Ok(1_000));
+        let other = ModelGroupId::new(Ulid::new());
+        assert_eq!(
+            s.service.max_output(&p, other, None, Some(2_048)),
+            Ok(2_048)
+        );
+        let failure = s.service.max_output(&p, other, None, None).unwrap_err();
+        assert!(
+            matches!(failure, AdmissionFailure::Unboundable(_)),
+            "{failure:?}"
+        );
+        assert_eq!(failure.to_domain(), Some(DomainError::Unboundable));
+        s.close().await;
+    })
+    .await;
+}
+
+/// E-T11-1: once the lease keeper reports the lease lost, a reserved attached operation of the
+/// request is never dispatched (fail closed, no dispatch transaction).
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn lost_lease_never_dispatches_reserved_attached_op() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_lease_lost",
+            Setup {
+                team_policy: Some(team_limits()),
+                lease_ttl: Duration::from_secs(1),
+                lease_renewal: Duration::from_millis(1_500),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let mut plan = s.plan(None);
+        let main = plan.ops[0].key;
+        let guard = PlannedOp {
+            role: OperationRole::Attached(AttachedRole::GuardrailPost),
+            parent: Some(main),
+            resource: ResourceRef::Guardrail(GuardrailId::new(Ulid::new())),
+            ..s.op(main.request_id, 0, 1, "0.001")
+        };
+        let guard_key = guard.key;
+        plan.ops.push(guard);
+        let mut t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        s.service.dispatch(&mut t, &[main]).await.unwrap();
+        // The keeper renews too late: recovery expires the request's operations first.
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        let other = InstanceId::new(Ulid::new());
+        for expired in s.repo.claim_expired(10, false).await.unwrap() {
+            s.repo
+                .expire(expired.id, expired.generation, other)
+                .await
+                .unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !t.lease_lost() {
+            assert!(
+                Instant::now() < deadline,
+                "the keeper never saw the lost lease"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let cap = SpanCapture::install();
+        let failure = s.service.dispatch(&mut t, &[guard_key]).await.unwrap_err();
+        assert_eq!(failure, AdmissionFailure::LeaseLost);
+        assert!(failure.unavailable());
+        assert!(statement_counts(&cap, "billing.dispatch_txn").is_empty());
+        let guard_op = t.operation(&guard_key).unwrap();
+        assert_eq!(s.state(guard_op).await, "cancelled");
+        s.service.abandon(t).await;
+        s.close().await;
+    })
+    .await;
+}

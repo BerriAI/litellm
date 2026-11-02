@@ -56,10 +56,20 @@ pub fn effective_policy<'a>(row: &'a EndUserRow, org: &'a OrgRow) -> EffectivePo
     }
 }
 
+/// How long an organization found at its end-user cap is refused new identities without the
+/// `resolve_end_user` transaction (E-T20-5). Raising the cap bumps the organization's version,
+/// which ends the entry at once; a cap freed by deletions is seen within this bound.
+const AT_CAPACITY_TTL: Duration = Duration::from_secs(10);
+/// Organizations remembered at their cap.
+const AT_CAPACITY_ENTRIES: u64 = 10_000;
+
 /// Instance cache of end users keyed by `(org, external_id)` (D16).
 pub struct EndUserCache<R: EndUserRepo> {
     repo: R,
     cache: Cache<(OrgId, EndUserRef), Arc<EndUserRow>>,
+    /// Organizations (at the row version that was judged) whose last `resolve_end_user` hit the
+    /// cap: further unknown identities are refused without the transaction (E-T20-5).
+    at_capacity: Cache<(OrgId, u64), ()>,
     /// Incremented by every eviction before it invalidates; a lookup that raced an eviction
     /// drops the entry it inserted.
     epoch: AtomicU64,
@@ -74,14 +84,34 @@ impl<R: EndUserRepo> EndUserCache<R> {
                 .time_to_live(ttl)
                 .max_capacity(capacity)
                 .build(),
+            at_capacity: Cache::builder()
+                .time_to_live(AT_CAPACITY_TTL)
+                .max_capacity(AT_CAPACITY_ENTRIES)
+                .build(),
             epoch: AtomicU64::new(0),
         }
+    }
+
+    /// `resolve_end_user` for an unknown identity, unless the organization was found at its cap
+    /// at this row version within `AT_CAPACITY_TTL`.
+    async fn create(&self, org: &OrgConfig, ext: &EndUserRef) -> Result<EndUserRow, EndUserError> {
+        let full = (org.org.id, org.org.version);
+        if self.at_capacity.contains_key(&full) {
+            return Err(EndUserError::CapacityExceeded);
+        }
+        let created = self.repo.resolve_end_user(org.org.id, ext).await;
+        if created == Err(EndUserError::CapacityExceeded) {
+            self.at_capacity.insert(full, ()).await;
+        }
+        created
     }
 
     /// The end user of a request of `team` in `org`. Sources: the key's when it configures any,
     /// else the team's, else the defaults (header, body `user`). An unknown identity is created
     /// by `resolve_end_user` when the organization auto-creates end users, else
-    /// `AutoCreateDisabled` (403); at the organization's cap `CapacityExceeded` (403).
+    /// `AutoCreateDisabled` (403); at the organization's cap `CapacityExceeded` (403), after
+    /// which further unknown identities of that organization are refused for a short while
+    /// without the transaction (E-T20-5).
     ///
     /// Precondition (plan Task 21, re-review #4): the caller has already passed every check that
     /// does not involve the end user (blocked/expired entities, model permission), so a
@@ -108,9 +138,7 @@ impl<R: EndUserRepo> EndUserCache<R> {
         let epoch = self.epoch.load(Ordering::Acquire);
         let row = Arc::new(match self.repo.get(key.0, &key.1).await? {
             Some(row) => row,
-            None if org.org.end_user_auto_create => {
-                self.repo.resolve_end_user(key.0, &key.1).await?
-            }
+            None if org.org.end_user_auto_create => self.create(org, &key.1).await?,
             None => return Err(EndUserError::AutoCreateDisabled),
         });
         // Insert first, then re-check: `evict` and `clear` bump the epoch before they invalidate,

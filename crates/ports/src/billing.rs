@@ -121,6 +121,11 @@ pub enum AdmitError {
     /// `PeriodAnchor::Root` for a request without an admitted operation.
     #[error("the request has no root operation")]
     RootMissing,
+    /// The attributed team is deleted (re-checked under its row lock in the first statement, so
+    /// an admission that waited on a cascade never attaches an operation to the deleted team);
+    /// nothing was written.
+    #[error("the attributed team was deleted")]
+    TeamDeleted,
     /// The batch itself is malformed (duplicate keys, a parent that was never admitted, an
     /// overflowing bound sum); nothing was written.
     #[error("invalid admission batch: {0}")]
@@ -282,6 +287,21 @@ pub struct Accrual {
     pub period_anchor: jiff::Timestamp,
 }
 
+/// An operational alert of admission, written as one `event_outbox` row per subject and UTC hour
+/// of the database clock (a repeat within the hour writes nothing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionAlert {
+    /// D9: admissions to `deployment` are blocked by the uncertain backlog of `org` on it, or by
+    /// the deployment's backlog over all organizations (`org = None`); kind `uncertain_backlog`.
+    UncertainBacklog {
+        org: Option<OrgId>,
+        deployment: DeploymentId,
+    },
+    /// D34: `instance` judges `fail_open` rate limits with its own counters while Redis is
+    /// unavailable; kind `ops`.
+    RateLimitDegraded { instance: InstanceId },
+}
+
 /// Who an operation is billed to, as stored on its row: the target of an authorization on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OperationScope {
@@ -433,6 +453,10 @@ pub trait BillingRepo: Send + Sync {
         org_threshold: u64,
         platform_threshold: u64,
     ) -> impl Future<Output = Result<BacklogSnapshot, BillingError>> + Send;
+
+    /// Records `alert` in `event_outbox` (one statement), at most once per subject and UTC hour.
+    fn alert(&self, alert: AdmissionAlert)
+    -> impl Future<Output = Result<(), BillingError>> + Send;
 
     /// Moves up to `limit` final operations that ended more than `older_than` ago and whose
     /// spend-event detail has expired (their `spend_events` month was dropped past retention)

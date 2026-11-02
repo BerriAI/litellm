@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE teams SET limit_policy = $2, ptu_share = $3, version = version + 1\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb",
+        "Numeric"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "946399ce34ef2c682d4d40bb3674f887128f84c36631bb37ce83a3abb229c023"
+}
