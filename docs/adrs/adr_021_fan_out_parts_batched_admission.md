@@ -39,4 +39,4 @@ Costs:
 
 - 单个准入事务的预占金额是全部 part 上界之和，大批量请求更容易在硬预算作用域被整体拒绝（402），而不是部分执行
 - 单条批量语句的执行时间随批量大小增长，计入锁持有时间；超大批次可能拉长热点账户的锁持有
-- fan-out 编排（子批拆分、整体失败映射）的端到端验收（§11 embeddings 2048 行的计费部分）由 P2 Task 21 交付，端点与 provider 在 P3
+- §11 embeddings 2048 行的计费部分由 P2 Task 21 验收：`app::admission::e2e::attached_and_fan_out_ops_share_transactions` 在一个请求中准入、派发、结算 2051 个 operation（主调用、附属与 fan-out part），事务数为 2+1，语句数为准入 5/1、dispatch 2、结算 5/2；子批拆分与整体失败的映射随端点与 provider 在 P3
