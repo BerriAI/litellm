@@ -1,5 +1,5 @@
 use litellm_domain::ids::{CredentialId, DeploymentId};
-use litellm_domain::router::continuity::ContinuityDomain;
+use litellm_domain::router::ContinuityDomain;
 use litellm_domain::router::health::Admission;
 use litellm_domain::router::select::*;
 use litellm_domain::router::strategy::Strategy;
@@ -54,7 +54,7 @@ pub(super) fn chosen(selection: &Selection) -> Option<DeploymentId> {
     }
 }
 
-fn cooling(n: u128, retry_at_ms: u64) -> CandidateFacts {
+pub(super) fn cooling(n: u128, retry_at_ms: u64) -> CandidateFacts {
     CandidateFacts {
         health: Admission::Reject { retry_at_ms },
         ..cand(n)
@@ -137,7 +137,7 @@ fn continuity_filters_before_health() {
                 (dep(2), FilterReason::OutsideContinuityDomain),
             ],
             earliest_recovery_ms: Some(5_000),
-            all_rate_limited: false,
+            all_rate_limited: true,
         }
     );
 
@@ -172,6 +172,27 @@ fn continuity_filters_before_health() {
             deployment: dep(5),
             affinity_hit: false,
             filtered: vec![(dep(6), FilterReason::OutsideContinuityDomain)],
+        }
+    );
+}
+
+#[test]
+fn authorization_precedes_continuity() {
+    let unauthorized_foreign = CandidateFacts {
+        authorized: false,
+        credential: Some(cred(99)),
+        ..cand(1)
+    };
+    let request = SelectionInput {
+        continuity: Some(ContinuityDomain::Credential(cred(2))),
+        ..input(vec![unauthorized_foreign, cand(2)], Strategy::LeastBusy)
+    };
+    assert_eq!(
+        select(&request, 0),
+        Selection::Chosen {
+            deployment: dep(2),
+            affinity_hit: false,
+            filtered: vec![(dep(1), FilterReason::Unauthorized)],
         }
     );
 }
@@ -357,10 +378,16 @@ fn exhausted(n: u128) -> CandidateFacts {
 #[case::nothing(vec![], Strategy::LeastBusy, None, false)]
 #[case::all_capacity(vec![full(1), full(2)], Strategy::LeastBusy, None, true)]
 #[case::capacity_and_usage(vec![full(1), exhausted(2)], Strategy::UsageBasedV2, None, true)]
-#[case::earliest_of_two(vec![cooling(1, 7_000), cooling(2, 3_000)], Strategy::LeastBusy, Some(3_000), false)]
-#[case::capacity_and_cooling(vec![full(1), cooling(2, 3_000)], Strategy::LeastBusy, Some(3_000), false)]
-#[case::unauthorized_full_ignored(
-    vec![CandidateFacts { authorized: false, ..full(1) }, cooling(2, 8_000)],
+#[case::earliest_of_two(vec![cooling(1, 7_000), cooling(2, 3_000)], Strategy::LeastBusy, Some(3_000), true)]
+#[case::capacity_and_cooling(vec![full(1), cooling(2, 3_000)], Strategy::LeastBusy, Some(3_000), true)]
+#[case::unauthorized_disabled_ignored(
+    vec![CandidateFacts { authorized: false, enabled: false, ..cand(1) }, cooling(2, 8_000)],
+    Strategy::LeastBusy,
+    Some(8_000),
+    true
+)]
+#[case::disabled_and_cooling(
+    vec![CandidateFacts { enabled: false, ..cand(1) }, cooling(2, 8_000)],
     Strategy::LeastBusy,
     Some(8_000),
     false

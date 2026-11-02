@@ -7,3 +7,5 @@ pub mod cooldown;
 pub mod health;
 pub mod select;
 pub mod strategy;
+
+pub use continuity::ContinuityDomain;

@@ -70,7 +70,9 @@ impl FilterReason {
     fn is_rate_limit(self) -> bool {
         matches!(
             self,
-            FilterReason::CapacityExhausted | FilterReason::UsageExhausted
+            FilterReason::CoolingDown { .. }
+                | FilterReason::CapacityExhausted
+                | FilterReason::UsageExhausted
         )
     }
 }
@@ -84,7 +86,8 @@ pub enum Selection {
         filtered: Vec<(DeploymentId, FilterReason)>,
     },
     /// `earliest_recovery_ms`: the soonest cooldown end of a candidate that only its cooldown
-    /// keeps out. `all_rate_limited`: every candidate that passed ① and ② was rejected for capacity.
+    /// keeps out. `all_rate_limited`: every candidate that passed ① and ② was rejected for cooldown or capacity
+    /// (§8.3: any all-cooldown group is rate limited, whatever tripped the breakers, E-T6-1).
     Empty {
         reasons: Vec<(DeploymentId, FilterReason)>,
         earliest_recovery_ms: Option<u64>,
