@@ -13,15 +13,27 @@ use std::time::Duration;
 
 use http::HeaderValue;
 use ipnet::IpNet;
+use jiff::SignedDuration;
 use litellm_api_http::inbound::InboundConfig;
+use litellm_app::admission::backlog::BacklogConfig;
 use litellm_app::auth::{AuthConfig, MASTER_KEY_MIN_CHARS};
+use litellm_app::billing::{
+    ConfigError as LeaseConfigError, LeaseSettings, RecoveryConfig, validate as validate_lease,
+};
 use litellm_app::config::ReloadConfig;
 use litellm_app::config::seed::{parse_seed, validate};
+use litellm_app::jobs::{
+    DEFAULT_MONTH_MARGIN, DEFAULT_PTU_LOOKBACK_DAYS, DEFAULT_RETENTION_MONTHS, PtuConfigError,
+    check_lookback, fence_age,
+};
 use litellm_domain::cost::catalog::MAX_CATALOG_BYTES;
+use litellm_domain::keys::RotationPolicy;
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_infra_catalog::remote::{RefreshSourceConfig, RemoteCatalogSource, RetryPolicy};
 use litellm_infra_http::{HttpClients, HttpConfig};
+use litellm_infra_postgres::billing::BillingConfig;
 use litellm_infra_postgres::durability::Durability;
+use litellm_infra_postgres::partitions::DEFAULT_LOCK_TIMEOUT;
 use litellm_infra_postgres::pools::{self, PoolSizes, PoolsConfig};
 use litellm_infra_redis::{RedisConfig, RedisMode, check_url as check_redis_url};
 use litellm_infra_secrets::{
@@ -168,6 +180,10 @@ pub(crate) struct BootstrapConfig {
     http: HttpSection,
     #[serde(default)]
     pub(crate) auth: AuthSection,
+    #[serde(default)]
+    pub(crate) billing: BillingSection,
+    #[serde(default)]
+    pub(crate) keys: KeysSection,
 }
 
 impl BootstrapConfig {
@@ -235,6 +251,7 @@ impl BootstrapConfig {
         if let Some(SecretField::Inline(master_key)) = &self.auth.master_key {
             check_master_key(master_key)?;
         }
+        self.billing.check()?;
         Ok(())
     }
 
@@ -895,6 +912,192 @@ impl AuthSection {
     }
 }
 
+const BILLING_LEASE_TTL: &str = "billing.lease_ttl";
+const BILLING_ACCRUAL_LOOKBACK_DAYS: &str = "billing.accrual_lookback_days";
+const BILLING_RECONCILIATION_SLA: &str = "billing.retention.reconciliation_sla";
+
+/// `[billing]` (design §8.7, §8.7.1, §8.16; plan D7–D9, D23, E-T12-1, E-T22-1).
+///
+/// `lease_ttl` must exceed `pg_failover_rto` (D7). It must also far exceed the time from an
+/// admission to its dispatch (E-T21-6): until dispatch nothing renews the lease, and an expired
+/// one is cancelled by recovery (the request then fails closed). P2 configures no bound on that
+/// window (its steps arrive with the P3 request path and the P5 guardrails), so that rule is
+/// documented, not checked.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct BillingSection {
+    #[serde(deserialize_with = "de_duration")]
+    lease_ttl: Duration,
+    #[serde(deserialize_with = "de_duration")]
+    pg_failover_rto: Duration,
+    #[serde(deserialize_with = "de_duration")]
+    recovery_interval: Duration,
+    recovery_batch: NonZeroU32,
+    /// UTC days a fixed-cost accrual may reach back: the PTU job's lookback and the ledger's
+    /// accrual window are this one value (E-T22-1).
+    pub(crate) accrual_lookback_days: u32,
+    /// `lock_timeout` of the partition DDL transactions (E-T12-1).
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) partition_lock_timeout: Duration,
+    backlog: BacklogSection,
+    pub(crate) retention: RetentionSection,
+}
+
+impl Default for BillingSection {
+    fn default() -> Self {
+        BillingSection {
+            lease_ttl: Duration::from_secs(600),
+            pg_failover_rto: Duration::from_secs(120),
+            recovery_interval: Duration::from_secs(60),
+            recovery_batch: NonZeroU32::new(100).unwrap_or(NonZeroU32::MIN),
+            accrual_lookback_days: DEFAULT_PTU_LOOKBACK_DAYS,
+            partition_lock_timeout: DEFAULT_LOCK_TIMEOUT,
+            backlog: BacklogSection::default(),
+            retention: RetentionSection::default(),
+        }
+    }
+}
+
+impl BillingSection {
+    /// The cross-key rules: `lease_ttl > pg_failover_rto` (D7) and an accrual lookback that
+    /// stays younger than the archive fence age (E-T12-1). Errors name the key, never a value.
+    fn check(&self) -> Result<(), ConfigError> {
+        validate_lease(&self.lease_settings()).map_err(|error| match error {
+            LeaseConfigError::LeaseTtlNotAboveRto { .. } => invalid(
+                BILLING_LEASE_TTL,
+                "lease_ttl_not_above_rto: must exceed billing.pg_failover_rto",
+            ),
+        })?;
+        check_lookback(self.accrual_lookback_days, self.archive_age()?).map_err(|error| {
+            let reason = match error {
+                PtuConfigError::NoDays => "must be at least 1",
+                PtuConfigError::BeyondArchive { .. } => {
+                    "one more day than this must stay shorter than the archive fence age \
+                     (2 × billing.lease_ttl + billing.retention.reconciliation_sla)"
+                }
+            };
+            invalid(BILLING_ACCRUAL_LOOKBACK_DAYS, reason)
+        })
+    }
+
+    pub(crate) fn lease_settings(&self) -> LeaseSettings {
+        LeaseSettings {
+            lease_ttl: self.lease_ttl,
+            pg_failover_rto: self.pg_failover_rto,
+        }
+    }
+
+    /// The ledger's settings: the lease TTL and the accrual window.
+    pub(crate) fn billing_config(&self) -> BillingConfig {
+        BillingConfig {
+            lease_ttl: self.lease_ttl,
+            accrual_lookback_days: self.accrual_lookback_days,
+        }
+    }
+
+    pub(crate) fn recovery_config(&self) -> RecoveryConfig {
+        RecoveryConfig {
+            interval: self.recovery_interval,
+            batch: self.recovery_batch.get(),
+            lease_ttl: self.lease_ttl,
+        }
+    }
+
+    pub(crate) fn backlog_config(&self) -> BacklogConfig {
+        let backlog = &self.backlog;
+        BacklogConfig {
+            org_deployment_threshold: backlog.org_deployment_threshold.get(),
+            platform_deployment_threshold: backlog.platform_deployment_threshold.get(),
+            refresh: backlog.refresh,
+        }
+    }
+
+    /// The billing archive's `older_than`: the tombstone fence age
+    /// `2 × lease_ttl + reconciliation_sla` (§8.7.1).
+    pub(crate) fn archive_age(&self) -> Result<Duration, ConfigError> {
+        fence_age(self.lease_ttl, self.retention.reconciliation_sla).ok_or_else(|| {
+            invalid(
+                BILLING_RECONCILIATION_SLA,
+                "the archive fence age overflows",
+            )
+        })
+    }
+}
+
+/// `[billing.backlog]` (D9): uncertain-backlog thresholds and the refresh of the in-memory sets.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct BacklogSection {
+    org_deployment_threshold: NonZeroU64,
+    platform_deployment_threshold: NonZeroU64,
+    #[serde(deserialize_with = "de_duration")]
+    refresh: Duration,
+}
+
+impl Default for BacklogSection {
+    fn default() -> Self {
+        BacklogSection {
+            org_deployment_threshold: NonZeroU64::new(100).unwrap_or(NonZeroU64::MIN),
+            platform_deployment_threshold: NonZeroU64::new(1000).unwrap_or(NonZeroU64::MIN),
+            refresh: Duration::from_secs(10),
+        }
+    }
+}
+
+/// `[billing.retention]` (D23, E-T12-1): `spend_events` detail retention in whole months, the
+/// reconciliation SLA of the archive fence, the optional size cap and its cross-month margin.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct RetentionSection {
+    #[serde(deserialize_with = "de_months")]
+    pub(crate) spend_events: u32,
+    #[serde(deserialize_with = "de_duration")]
+    reconciliation_sla: Duration,
+    pub(crate) spend_events_max_bytes: Option<NonZeroU64>,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) month_margin: Duration,
+}
+
+impl Default for RetentionSection {
+    fn default() -> Self {
+        RetentionSection {
+            spend_events: DEFAULT_RETENTION_MONTHS,
+            reconciliation_sla: Duration::from_secs(30 * 86_400),
+            spend_events_max_bytes: None,
+            month_margin: DEFAULT_MONTH_MARGIN,
+        }
+    }
+}
+
+/// `[keys]` (D27): the rotation grace and the claim window of a pending key.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct KeysSection {
+    #[serde(deserialize_with = "de_signed_duration")]
+    rotation_grace: SignedDuration,
+    #[serde(deserialize_with = "de_signed_duration")]
+    claim_window: SignedDuration,
+}
+
+impl Default for KeysSection {
+    fn default() -> Self {
+        let defaults = RotationPolicy::default();
+        KeysSection {
+            rotation_grace: defaults.grace,
+            claim_window: defaults.claim_window,
+        }
+    }
+}
+
+impl KeysSection {
+    pub(crate) fn rotation_policy(&self) -> RotationPolicy {
+        RotationPolicy {
+            grace: self.rotation_grace,
+            claim_window: self.claim_window,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct ConfigSyncSection {
@@ -1109,6 +1312,27 @@ fn de_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
 
 fn de_opt_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
     de_duration(d).map(Some)
+}
+
+/// A non-zero humantime duration that fits a signed duration.
+fn de_signed_duration<'de, D: Deserializer<'de>>(d: D) -> Result<SignedDuration, D::Error> {
+    SignedDuration::try_from(de_duration(d)?)
+        .map_err(|_| de::Error::custom("duration is too large"))
+}
+
+/// A whole number of months, at least one: `"13 months"` (or `"1 month"`).
+fn de_months<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let raw = String::deserialize(d)?;
+    let invalid = || de::Error::custom("invalid month count (a form such as \"13 months\")");
+    let count = raw
+        .trim()
+        .strip_suffix("months")
+        .or_else(|| raw.trim().strip_suffix("month"))
+        .ok_or_else(invalid)?;
+    match count.trim().parse::<u32>() {
+        Ok(months) if months > 0 => Ok(months),
+        _ => Err(invalid()),
+    }
 }
 
 /// A URL; a malformed one is reported without echoing it (it may embed credentials).

@@ -21,13 +21,6 @@ pub const DEFAULT_RETENTION_MONTHS: u32 = 13;
 /// that began in it may not have committed yet when the open-operation floor is read (E-T12-1).
 pub const DEFAULT_MONTH_MARGIN: Duration = Duration::from_secs(3600);
 
-/// Tables whose partitions are created ahead; only `spend_events` is ever dropped (the archive
-/// carries the tombstone fence, §8.7.1).
-const TABLES: [PartitionedTable; 2] = [
-    PartitionedTable::SpendEvents,
-    PartitionedTable::BillingArchive,
-];
-
 /// Daily partition maintenance (leader-elected, admin only): reports rows in a DEFAULT
 /// partition, creates the current and `ahead_months` next monthly partitions of both tables,
 /// then drops the `spend_events` months before `min(now − retention, month_start(earliest open
@@ -60,14 +53,14 @@ impl<P: PartitionMaintenanceRepo, C: Clock> Job for PartitionMaintenance<P, C> {
     async fn run_once(&self, lease: &LeaderLease) -> Result<(), JobError> {
         // The alert comes before `ensure`: rows of a month in DEFAULT make that month's
         // creation fail, and the failure must not hide its cause.
-        for t in TABLES {
+        for t in PartitionedTable::ALL {
             let rows = self.repo.default_rows(t).await?;
             if rows > 0 {
                 tracing::error!(event = "partition_default_has_rows", table = t.name(), rows);
                 self.repo.report_default_rows(lease, t, rows).await?;
             }
         }
-        for t in TABLES {
+        for t in PartitionedTable::ALL {
             let created = self.repo.ensure(lease, t, self.ahead_months).await?;
             if created > 0 {
                 tracing::info!(event = "partitions_created", table = t.name(), created);

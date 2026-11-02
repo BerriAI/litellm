@@ -174,7 +174,7 @@ impl<I: IdempotencyRepo> Job for IdempotencyCleanup<I> {
 mod archive;
 mod partitions;
 
-pub use archive::{BillingArchive, DEFAULT_ARCHIVE_AGE, DEFAULT_ARCHIVE_BATCH};
+pub use archive::{BillingArchive, DEFAULT_ARCHIVE_AGE, DEFAULT_ARCHIVE_BATCH, fence_age};
 pub use partitions::{
     DEFAULT_AHEAD_MONTHS, DEFAULT_MONTH_MARGIN, DEFAULT_RETENTION_MONTHS, PartitionMaintenance,
 };
@@ -184,7 +184,7 @@ mod key_lifecycle;
 mod ptu;
 
 pub use key_lifecycle::KeyLifecycle;
-pub use ptu::{DEFAULT_PTU_LOOKBACK_DAYS, PtuAccrual, PtuConfigError};
+pub use ptu::{DEFAULT_PTU_LOOKBACK_DAYS, PtuAccrual, PtuConfigError, check_lookback};
 
 const DAY_NANOS: i128 = 86_400 * 1_000_000_000;
 

@@ -3,6 +3,7 @@
 //! active or blocked keys past `expires_at` expire, and keys due for periodic rotation get one
 //! pending claim. The writes are job writes: a `key_lifecycle` outbox event each, no audit row.
 
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use litellm_domain::ids::{ApiKeyId, EventId};
@@ -30,7 +31,7 @@ pub struct KeyLifecycle<K, C, G> {
     pub ids: G,
     pub policy: RotationPolicy,
     /// Due keys read per page; a run pages through every due key.
-    pub batch: u32,
+    pub batch: NonZeroU32,
 }
 
 impl<K: KeyRepo, C: Clock, G: IdGen> KeyLifecycle<K, C, G> {
@@ -87,7 +88,7 @@ impl<K: KeyRepo, C: Clock, G: IdGen> Job for KeyLifecycle<K, C, G> {
         let mut after = None;
         loop {
             // Pages by `(due_at, id)`, so keys skipped below never hide the ones after them.
-            let page = match self.repo.due_keys(now, after, self.batch).await {
+            let page = match self.repo.due_keys(now, after, self.batch.get()).await {
                 Ok(page) => page,
                 Err(error) => {
                     return Err(RunFailure::failed(error).into_job_error("key_lifecycle_failed"));
@@ -114,7 +115,9 @@ impl<K: KeyRepo, C: Clock, G: IdGen> Job for KeyLifecycle<K, C, G> {
             }
             due += page.len();
             match page.last() {
-                Some(last) if page.len() >= usize::try_from(self.batch).unwrap_or(usize::MAX) => {
+                Some(last)
+                    if page.len() >= usize::try_from(self.batch.get()).unwrap_or(usize::MAX) =>
+                {
                     after = Some((last.due_at, last.id));
                 }
                 _ => break,

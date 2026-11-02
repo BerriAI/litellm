@@ -27,6 +27,7 @@ litellm-infra-redis.workspace = true
 litellm-infra-telemetry.workspace = true
 clap.workspace = true
 humantime.workspace = true
+jiff.workspace = true
 toml.workspace = true
 serde.workspace = true
 serde_path_to_error.workspace = true

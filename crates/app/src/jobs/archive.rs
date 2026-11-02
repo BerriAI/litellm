@@ -16,6 +16,14 @@ pub const DEFAULT_ARCHIVE_AGE: Duration = Duration::from_secs(30 * 86_400);
 /// Operations moved per transaction.
 pub const DEFAULT_ARCHIVE_BATCH: u32 = 1000;
 
+/// The tombstone fence age `max_lease_ttl × 2 + reconciliation_sla` (§8.7.1), the archive's
+/// `older_than`; `None` when it overflows.
+pub fn fence_age(max_lease_ttl: Duration, reconciliation_sla: Duration) -> Option<Duration> {
+    max_lease_ttl
+        .checked_mul(2)
+        .and_then(|leases| leases.checked_add(reconciliation_sla))
+}
+
 /// Daily archive (leader-elected, admin only): moves final operations that ended more than
 /// `older_than` ago and whose spend-event detail has expired into `billing_operations_archive`
 /// with a tombstone, `batch` per transaction until a batch comes back short. `older_than` must

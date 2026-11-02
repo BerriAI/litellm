@@ -26,7 +26,7 @@ use crate::infra_postgres::billing::{Ledger, Table, dec, gpt4o_cost, llm_detail}
 use crate::support::bounded;
 
 /// A started probe that announced its stop point.
-struct Probe {
+pub(crate) struct Probe {
     child: Child,
     op: OperationId,
     /// Lines printed before `READY`.
@@ -34,7 +34,7 @@ struct Probe {
 }
 
 impl Probe {
-    async fn run(l: &Ledger, deployment: DeploymentId, stop: StopAfter) -> Probe {
+    pub(crate) async fn run(l: &Ledger, deployment: DeploymentId, stop: StopAfter) -> Probe {
         let fixture = ProbeFixture {
             org: l.tenant.org.to_string(),
             team: l.tenant.team.to_string(),
@@ -74,7 +74,7 @@ impl Probe {
     }
 
     /// SIGKILL, and reap the process.
-    fn kill(mut self) -> (OperationId, Vec<String>) {
+    pub(crate) fn kill(mut self) -> (OperationId, Vec<String>) {
         self.child.kill().unwrap();
         let status = self.child.wait().unwrap();
         assert!(!status.success(), "{status}");

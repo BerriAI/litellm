@@ -4,6 +4,7 @@
 //! Each completed step logs INFO `startup_step = <name>`; a failed one logs ERROR
 //! `startup_failed` with `step` and `error_kind` and maps to the exit code of D30.
 
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -17,16 +18,21 @@ use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use litellm_api_http::inbound::{self, Plane};
 use litellm_api_http::ops;
+use litellm_app::admission::backlog::BacklogGuard;
 use litellm_app::auth::Authenticator;
+use litellm_app::billing::RecoveryLoop;
 use litellm_app::catalog::CatalogRefreshJob;
 use litellm_app::config::seed::{SeedError, SeedImporter};
 use litellm_app::config::{ReloadError, Reloader, SnapshotHandle};
 use litellm_app::end_users::EndUserCache;
-use litellm_app::jobs::{IdempotencyCleanup, JobScheduler};
+use litellm_app::jobs::{
+    BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, IdempotencyCleanup, JobScheduler,
+    KeyLifecycle, PartitionMaintenance, PtuAccrual,
+};
 use litellm_app::ops::readiness::run_publisher;
 use litellm_app::ops::{
-    HeartbeatCleanupJob, HeartbeatLoop, PostgresHealth, Readiness, ReadinessConfig,
-    ReadinessHandle, ReadinessWriter, RedisHealth,
+    HeartbeatCleanupJob, HeartbeatLoop, PgHealthFeed, PgHealthReceiver, PgHealthSender,
+    PostgresHealth, Readiness, ReadinessConfig, ReadinessHandle, ReadinessWriter, RedisHealth,
 };
 use litellm_app::secrets::kek::KekRewrapJob;
 use litellm_app::{SystemClock, UlidGen};
@@ -37,6 +43,7 @@ use litellm_infra_catalog::embedded::{self, EMBEDDED_PRICE_CATALOG};
 use litellm_infra_catalog::remote::RemoteCatalogSource;
 use litellm_infra_http::HttpClients;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
+use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::durability::{self, Durability, DurabilityStatus};
 use litellm_infra_postgres::end_users::PgEndUserRepo;
@@ -44,6 +51,8 @@ use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
 use litellm_infra_postgres::instances::PgInstanceRegistry;
 use litellm_infra_postgres::jobs::{PgJobLock, PgJobRunRepo};
 use litellm_infra_postgres::kek::{PgKekStore, PgWrappedDekRepo};
+use litellm_infra_postgres::keys::PgKeyRepo;
+use litellm_infra_postgres::partitions::{PartitionedTable, PgPartitionMaintenance};
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
 use litellm_infra_postgres::seed::PgSeedRepo;
@@ -95,6 +104,8 @@ const PERMIT_TTL: Duration = Duration::from_secs(30);
 const END_USER_CACHE_TTL: Duration = Duration::from_secs(60);
 /// End users cached per instance.
 const END_USER_CACHE_CAPACITY: u64 = 100_000;
+/// Due keys the key lifecycle job reads per page.
+const KEY_LIFECYCLE_BATCH: u32 = 500;
 
 /// Process exit codes (plan D30).
 #[derive(Debug, Clone, Copy)]
@@ -327,11 +338,15 @@ async fn start(
         .await
         .map_err(fail(SCHEDULER, Exit::Dependency, "postgres_error"))?;
     life.lock = Some(lock.clone());
-    let jobs = scheduler(&boot, &pools, lock, secrets.keyring, heartbeat.role);
+    let billing = PgBillingRepo::new(&pools, cfg.billing.billing_config());
+    let jobs = scheduler(&boot, &pools, &billing, lock, secrets.keyring, role)?;
+    let (pg_health, pg_health_feed) = PgHealthFeed::channel();
+    billing_loops(cfg, billing, instance, role, pg_health_feed, life.tasks());
     let loops = Loops {
         heartbeat,
         snapshot,
         redis,
+        pg_health,
         log,
         path,
     };
@@ -516,6 +531,7 @@ async fn postgres(
         fail(POSTGRES, exit, kind)(error)
     })?;
     check_durability(&pools, cfg.postgres.durability).await?;
+    ensure_partitions(&pools, cfg.billing.partition_lock_timeout).await?;
     let document = embedded::document().map_err(fail(POSTGRES, Exit::Other, "catalog_invalid"))?;
     let catalog = PgCatalogStore::new(&pools)
         .upsert_embedded(DocKind::PriceCatalog, EMBEDDED_PRICE_CATALOG, &document)
@@ -545,6 +561,21 @@ async fn postgres(
             .map_err(seed_failure)?;
     }
     Ok(pools)
+}
+
+/// Creates the ledger partitions of this UTC month and the months ahead before the instance takes
+/// traffic (E-T12-1): until an admin instance's `partition_maintenance` runs, a settlement would
+/// otherwise land in a DEFAULT partition, which makes that month's creation fail for good.
+async fn ensure_partitions(pools: &PgPools, lock_timeout: Duration) -> Result<(), StartupError> {
+    let partitions = PgPartitionMaintenance::new(pools, lock_timeout);
+    for t in PartitionedTable::ALL {
+        let created = partitions
+            .ensure_unfenced(t, DEFAULT_AHEAD_MONTHS)
+            .await
+            .map_err(fail(POSTGRES, Exit::Dependency, "partition_ensure_failed"))?;
+        tracing::info!(event = "partitions_ensured", table = t.name(), created);
+    }
+    Ok(())
 }
 
 fn seed_failure(error: SeedError) -> StartupError {
@@ -688,15 +719,16 @@ struct Tasks<'a> {
     set: &'a mut JoinSet<()>,
 }
 
-/// The leader-elected jobs; the scheduler elects only those `role` runs (admin jobs are admin
-/// only).
+/// The leader-elected jobs, registered on every role; the scheduler elects only those `role`
+/// runs (admin jobs are admin only).
 fn scheduler(
     boot: &Bootstrap,
     pools: &PgPools,
+    billing: &PgBillingRepo,
     lock: PgJobLock,
     keyring: KeyRing,
     role: Role,
-) -> JobScheduler<PgJobLock, PgJobRunRepo, SystemClock> {
+) -> Result<JobScheduler<PgJobLock, PgJobRunRepo, SystemClock>, StartupError> {
     let cfg = &boot.loaded.config;
     let registry = PgInstanceRegistry::new(pools);
     let mut jobs = JobScheduler::new(
@@ -729,7 +761,66 @@ fn scheduler(
             interval: refresh.interval,
         }));
     }
-    jobs
+    let retention = &cfg.billing.retention;
+    jobs.register(Box::new(PartitionMaintenance {
+        repo: PgPartitionMaintenance::new(pools, cfg.billing.partition_lock_timeout),
+        clock: SystemClock,
+        ahead_months: DEFAULT_AHEAD_MONTHS,
+        retention_months: retention.spend_events,
+        max_bytes: retention.spend_events_max_bytes.map(NonZeroU64::get),
+        month_margin: retention.month_margin,
+    }));
+    let older_than =
+        cfg.billing
+            .archive_age()
+            .map_err(fail(SCHEDULER, Exit::Config, "config_invalid"))?;
+    jobs.register(Box::new(BillingArchive {
+        repo: billing.clone(),
+        older_than,
+        batch: DEFAULT_ARCHIVE_BATCH,
+    }));
+    jobs.register(Box::new(KeyLifecycle {
+        repo: PgKeyRepo::new(pools),
+        clock: SystemClock,
+        ids: UlidGen,
+        policy: cfg.keys.rotation_policy(),
+        batch: NonZeroU32::new(KEY_LIFECYCLE_BATCH).unwrap_or(NonZeroU32::MIN),
+    }));
+    let ptu = PtuAccrual::new(
+        billing.clone(),
+        SystemClock,
+        UlidGen,
+        cfg.billing.accrual_lookback_days,
+        older_than,
+    )
+    .map_err(fail(SCHEDULER, Exit::Config, "config_invalid"))?;
+    jobs.register(Box::new(ptu));
+    Ok(jobs)
+}
+
+/// Billing recovery (a local loop, D8) and the uncertain-backlog guard (D9) on the roles that
+/// admit requests. The guard's admission check is consumed by the P3 request path; until then
+/// its refresh still records the `uncertain_backlog` alerts. Both stop with the background tasks.
+fn billing_loops(
+    cfg: &BootstrapConfig,
+    billing: PgBillingRepo,
+    instance: InstanceId,
+    role: Role,
+    pg_health: PgHealthReceiver,
+    tasks: Tasks<'_>,
+) {
+    if !matches!(role, Role::All | Role::DataPlane) {
+        return;
+    }
+    let Tasks { stop, set } = tasks;
+    BacklogGuard::spawn(billing.clone(), cfg.billing.backlog_config(), stop.clone());
+    set.spawn(RecoveryLoop::run(
+        billing,
+        instance,
+        pg_health,
+        cfg.billing.recovery_config(),
+        stop.clone(),
+    ));
 }
 
 /// Inputs of the per-instance loops.
@@ -737,6 +828,8 @@ struct Loops<'a> {
     heartbeat: InstanceHeartbeat,
     snapshot: SnapshotHandle,
     redis: RedisClient,
+    /// Where every PostgreSQL probe result also goes (billing recovery, R6).
+    pg_health: PgHealthSender,
     log: LogHandle,
     path: &'a Path,
 }
@@ -764,12 +857,15 @@ fn spawn_tasks(
         stop.clone(),
     ));
     set.spawn(probe_loop(
-        Arc::clone(&readiness.writer),
-        pools.clone(),
-        cfg.postgres.durability,
-        loops.redis,
-        cfg.readiness.probe_interval,
-        cfg.readiness.probe_timeout,
+        Probes {
+            writer: Arc::clone(&readiness.writer),
+            pg_health: loops.pg_health,
+            pools: pools.clone(),
+            required: cfg.postgres.durability,
+            redis: loops.redis,
+            interval: cfg.readiness.probe_interval,
+            timeout: cfg.readiness.probe_timeout,
+        },
         stop.clone(),
     ));
     set.spawn(run_publisher(
@@ -781,17 +877,29 @@ fn spawn_tasks(
     set.spawn(watcher.run(stop.clone()));
 }
 
-/// Feeds readiness: the durability check and persistence probe of PostgreSQL, and the Redis
-/// connection state.
-async fn probe_loop(
+/// What the readiness probe loop probes and where it reports.
+struct Probes {
     writer: Arc<ReadinessWriter>,
+    pg_health: PgHealthSender,
     pools: PgPools,
     required: Durability,
     redis: RedisClient,
     interval: Duration,
     timeout: Duration,
-    stop: CancellationToken,
-) {
+}
+
+/// Feeds readiness: the durability check and persistence probe of PostgreSQL, and the Redis
+/// connection state. Each PostgreSQL result is also sent to the billing recovery feed (R6).
+async fn probe_loop(probes: Probes, stop: CancellationToken) {
+    let Probes {
+        writer,
+        pg_health,
+        pools,
+        required,
+        redis,
+        interval,
+        timeout,
+    } = probes;
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -805,6 +913,7 @@ async fn probe_loop(
             RedisStatus::Down { .. } => RedisHealth::Down,
         };
         tracing::debug!(?postgres, ?redis_health, "readiness_probe");
+        pg_health.send(postgres.clone());
         writer.set_postgres(postgres, SystemClock.now());
         writer.set_redis(redis_health);
     }

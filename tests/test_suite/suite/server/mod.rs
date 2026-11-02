@@ -48,10 +48,15 @@ struct Fixture {
 
 impl Fixture {
     fn new(case: &str) -> Fixture {
+        Fixture::with_db(case, TestDb::fresh(case).unwrap())
+    }
+
+    /// A fixture whose servers run on `db`, a database prepared by the caller.
+    fn with_db(case: &str, db: TestDb) -> Fixture {
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);
         Fixture {
-            db: TestDb::fresh(case).unwrap(),
+            db,
             redis: TestRedis::new(case).unwrap(),
             kek: STANDARD.encode(key),
             pg_password: format!("pw{}", ulid::Ulid::new()).to_lowercase(),
