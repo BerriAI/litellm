@@ -263,7 +263,7 @@
 
 | 编号 | 裁定 | 影响的任务 / 章节 |
 |---|---|---|
-| （执行中填写） | | |
+| E-T3-1（Task 3 复审，**[设计方决定]**） | ① `RawValue` 字段经 `serde_json::from_value` 可反序列化（`raw_value` 特性），删除相反的文档说法并加 `from_value` 用例；② SSE 编码只有 util 一处实现：util 提供不出错的 data 行写入函数，`SseCodec::encode` 与 protocol 共用，事件名含换行一律报错；③ `chat::ContentPart::Document` 在 Task 3 补回，其来源类型 `ContentSource` 在 protocol 的共享模块定义，Task 4 复用不重定义；④ Responses 的大字段（`Message.content`、`FunctionCallOutput.output` 等）按 §5.3 只解析一次：每个 item 先解析为 `RawValue`，读取 `type` 后构造类型化结构，大字段保持 `Box<RawValue>`；⑤ 上游缺失的 usage 计数为 `Option<u64>`，不补 0，网关不对客户端编造计数；⑥ 可选字段的显式 `null` 在响应方向原样保留（SDK 契约测试依赖）；⑦ Task 5 的 `FrozenRequest.body` 不用 `Arc<Value>`：持有类型化协议请求（大字段为 `RawValue`）与原始请求字节，不建 `Value` 树 | Task 3、4、5、12、13、21、22、29 |
 
 ---
 
