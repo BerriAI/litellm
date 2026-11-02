@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.id, d.model_group_id, d.owner_org, d.provider, d.endpoint, d.credential_id, d.admin_state, d.version, d.rpm, d.tpm, d.ptu_count, d.cost_per_ptu_per_hour FROM deployments d JOIN model_groups mg ON mg.id = d.model_group_id AND mg.deleted_at IS NULL WHERE d.deleted_at IS NULL AND ((d.owner_org IS NULL AND $1::boolean) OR d.owner_org = ANY($2)) ORDER BY d.id",
+  "query": "SELECT d.id, d.model_group_id, d.owner_org, d.provider, d.endpoint, d.credential_id, d.admin_state, d.version, d.rpm, d.tpm, d.ptu_count, d.cost_per_ptu_per_hour, d.upstream_model, d.protocol, d.weight, d.region, d.tags, d.params, mg.kind AS group_kind FROM deployments d JOIN model_groups mg ON mg.id = d.model_group_id AND mg.deleted_at IS NULL WHERE d.deleted_at IS NULL AND ((d.owner_org IS NULL AND $1::boolean) OR d.owner_org = ANY($2)) ORDER BY d.id",
   "describe": {
     "columns": [
       {
@@ -62,6 +62,41 @@
         "ordinal": 11,
         "name": "cost_per_ptu_per_hour",
         "type_info": "Numeric"
+      },
+      {
+        "ordinal": 12,
+        "name": "upstream_model",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 13,
+        "name": "protocol",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 14,
+        "name": "weight",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 15,
+        "name": "region",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 16,
+        "name": "tags",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 17,
+        "name": "params",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 18,
+        "name": "group_kind",
+        "type_info": "Text"
       }
     ],
     "parameters": {
@@ -82,8 +117,15 @@
       true,
       true,
       true,
-      true
+      true,
+      false,
+      true,
+      false,
+      true,
+      false,
+      false,
+      false
     ]
   },
-  "hash": "9bebd7bf280a1448f6af05acffea3910b0cf64b2234bbd9003ae9759c6c8e414"
+  "hash": "52a2b6ba7c7bd27a9a23b0570831d49ee4132a31bc96a86172091176e91642c6"
 }

@@ -18,7 +18,7 @@ mod net;
 mod persist;
 mod ratelimit;
 mod resource;
-mod router;
+pub(crate) mod router;
 mod state_key;
 mod state_lifecycle;
 mod usage;

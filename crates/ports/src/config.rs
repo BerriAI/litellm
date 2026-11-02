@@ -4,13 +4,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
 use litellm_domain::admission::end_user::EndUserSource;
+use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
 use litellm_domain::admission::priority::{DeploymentCapacity, GroupAdmission};
+use litellm_domain::cache::CachePolicy;
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{
     CredentialId, DeploymentId, GrantId, InstanceId, ModelGroupId, OrgId, ProjectId, TagId, TeamId,
     UserId,
 };
 use litellm_domain::limits::LimitPolicy;
+use litellm_domain::router::policy::{DeploymentParams, Endpoint, RoutingPolicy};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -165,6 +168,11 @@ pub struct ModelGroupRow {
     /// Further names the group answers to (§6.3 resolution steps 2 and 3).
     pub aliases: Vec<String>,
     pub admission: GroupAdmission,
+    pub kind: ModelGroupKind,
+    pub routing: RoutingPolicy,
+    pub cache: CachePolicy,
+    /// `Some` exactly for a wildcard group.
+    pub wildcard: Option<WildcardPolicy>,
 }
 
 /// A stored, non-deleted deployment of a model group.
@@ -174,7 +182,15 @@ pub struct DeploymentRow {
     pub model_group_id: ModelGroupId,
     pub owner_org: Option<OrgId>,
     pub provider: String,
-    pub endpoint: serde_json::Value,
+    pub endpoint: Endpoint,
+    /// The upstream model id; in a wildcard group a template around `{capture}` (§8.4.2.2).
+    pub upstream_model: String,
+    /// The adapter's native protocol or variant to use (§7.3.4); `None` = the adapter default.
+    pub protocol: Option<String>,
+    pub weight: u32,
+    pub region: Option<String>,
+    pub tags: Vec<String>,
+    pub params: DeploymentParams,
     pub credential_id: Option<CredentialId>,
     pub enabled: bool,
     pub version: u64,

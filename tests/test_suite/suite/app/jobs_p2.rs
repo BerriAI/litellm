@@ -1472,10 +1472,10 @@ mod lifecycle_and_ptu {
                 .await;
             let id = DeploymentId::new(Ulid::new());
             sqlx::query!(
-                "INSERT INTO deployments (id, model_group_id, owner_org, provider, endpoint,
+                "INSERT INTO deployments (id, model_group_id, owner_org, provider, endpoint, upstream_model,
                                           admin_state, ptu_count, cost_per_ptu_per_hour,
                                           created_at)
-                 VALUES ($1, $2, $3, 'azure', '{}', $4, 2, 1.50,
+                 VALUES ($1, $2, $3, 'azure', '{\"kind\":\"url\",\"base_url\":\"https://example.openai.azure.com\"}', 'gpt-4o', $4, 2, 1.50,
                          timestamptz 'epoch' + $5::bigint * interval '1 microsecond')",
                 to_uuid(id.ulid()),
                 to_uuid(group.ulid()),

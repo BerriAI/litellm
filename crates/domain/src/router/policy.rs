@@ -1,0 +1,446 @@
+//! Stored routing settings (§6.3, §7.4.7, §8.3, §8.4.1, §8.14.1; D27): `RoutingPolicy` is the only
+//! shape of `model_groups.routing_policy`, `Endpoint` of `deployments.endpoint` and
+//! `DeploymentParams` of `deployments.params`. Unknown fields fail to deserialize; `validate`
+//! checks what the types cannot express.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
+
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
+use url::{Host, Url};
+
+use crate::admission::models::ModelGroupKind;
+use crate::admission::tags::{TagNameError, validate_tag_name};
+use crate::controls::rules::GroupFlag;
+use crate::controls::{is_never_forwarded, is_token};
+use crate::usage::detail::EndpointFamily;
+
+use super::affinity::AffinityMode;
+use super::continuity::ContinuityPolicy;
+use super::error_class::UpstreamErrorClass;
+use super::fallback::FallbackPolicy;
+use super::health::DEFAULT_COOLDOWN_MS;
+use super::retry::RetryPolicy;
+use super::strategy::Strategy;
+use super::timeouts::Timeouts;
+
+/// `litellm/constants.py` `DEFAULT_MAX_RETRIES`.
+const DEFAULT_MAX_RETRIES: u32 = 2;
+const DEFAULT_AFFINITY_TTL_S: NonZeroU32 = nz32(300);
+const DEFAULT_REFRESH_SECS: NonZeroU32 = nz32(5);
+const DEFAULT_IDLE_EVICT_SECS: NonZeroU32 = nz32(300);
+const DEFAULT_DNS_TIMEOUT_MS: NonZeroU32 = nz32(2000);
+const MIN_HEDGE_PARALLEL: u32 = 2;
+/// The upstream model of a wildcard deployment is a template around the captured name (§8.4.2.2).
+pub const CAPTURE_PLACEHOLDER: &str = "{capture}";
+
+const fn nz32(v: u32) -> NonZeroU32 {
+    match NonZeroU32::new(v) {
+        Some(n) => n,
+        None => NonZeroU32::MIN,
+    }
+}
+
+/// Router settings of one model group; a missing field takes its default.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoutingPolicy {
+    pub strategy: Strategy,
+    pub retry: RetryPolicy,
+    pub fallbacks: FallbackPolicy,
+    pub cooldown: CooldownPolicy,
+    pub affinity: Option<AffinityPolicy>,
+    pub timeouts: TimeoutPolicy,
+    pub continuity_unavailable: ContinuityPolicy,
+    pub allow_lossy_fallback: bool,
+    pub flags: BTreeSet<GroupFlag>,
+    pub fastest_response: Option<Hedge>,
+    pub probe_interval_s: Option<NonZeroU32>,
+    /// `None` leaves request tags to the key and team `allowed_tags`; `Some` further narrows the
+    /// tags a request to this group may carry (A.3.13 `tags`, E-T8-1; enforced at admission).
+    pub allowed_request_tags: Option<BTreeSet<String>>,
+}
+
+/// `cooldown_ms` is how long a tripped deployment stays cooling down (§8.3). `allowed_fails`
+/// and `allowed_fails_per_class` are the group-level `allowed_fails` policy; both absent means
+/// none is configured.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CooldownPolicy {
+    pub cooldown_ms: NonZeroU64,
+    pub allowed_fails: Option<u32>,
+    pub allowed_fails_per_class: BTreeMap<UpstreamErrorClass, u32>,
+}
+
+impl Default for CooldownPolicy {
+    fn default() -> CooldownPolicy {
+        CooldownPolicy {
+            cooldown_ms: NonZeroU64::new(DEFAULT_COOLDOWN_MS).unwrap_or(NonZeroU64::MIN),
+            allowed_fails: None,
+            allowed_fails_per_class: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AffinityPolicy {
+    pub mode: AffinityMode,
+    #[serde(default = "default_affinity_ttl")]
+    pub ttl_s: NonZeroU32,
+    /// Messages hashed by `AffinityMode::PromptPrefix`.
+    #[serde(default = "default_prefix_messages")]
+    pub prefix_messages: NonZeroUsize,
+}
+
+fn default_affinity_ttl() -> NonZeroU32 {
+    DEFAULT_AFFINITY_TTL_S
+}
+
+fn default_prefix_messages() -> NonZeroUsize {
+    NonZeroUsize::MIN
+}
+
+/// `max_retries` sets the request budget `ttft × (1 + max_retries)` (§8.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TimeoutPolicy {
+    pub timeouts: Timeouts,
+    pub max_retries: u32,
+}
+
+impl Default for TimeoutPolicy {
+    fn default() -> TimeoutPolicy {
+        TimeoutPolicy {
+            timeouts: Timeouts::default(),
+            max_retries: DEFAULT_MAX_RETRIES,
+        }
+    }
+}
+
+/// `fastest_response`: up to `max_parallel` attempts, each started `hedge_delay_ms` after the
+/// previous one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hedge {
+    pub max_parallel: u32,
+    pub hedge_delay_ms: u64,
+}
+
+/// A stored setting the types accept but the rules do not.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PolicyError {
+    #[error("retry base_ms {base_ms} exceeds max_ms {max_ms}")]
+    RetryBackoff { base_ms: u64, max_ms: u64 },
+    #[error("every timeout must be positive")]
+    ZeroTimeout,
+    #[error("fastest_response.max_parallel must be at least {MIN_HEDGE_PARALLEL}, got {0}")]
+    HedgeParallel(u32),
+    #[error("{field} `{tag}`: {error}")]
+    Tag {
+        field: &'static str,
+        tag: String,
+        error: TagNameError,
+    },
+    #[error(
+        "endpoint base_url must be http(s) with a host and without userinfo, query or fragment"
+    )]
+    EndpointUrl,
+    #[error("k8s service_host must be a lowercase DNS name")]
+    K8sHost,
+    #[error("k8s path_prefix must be empty or an absolute path")]
+    K8sPathPrefix,
+    #[error("k8s allowed_cidrs must not be empty")]
+    K8sNoCidrs,
+    #[error("a k8s service endpoint is only allowed on a global deployment")]
+    K8sPrivate,
+    #[error("forward_headers entry `{0}` is not a lowercase header name")]
+    HeaderName(String),
+    #[error("forward_headers entry `{0}` is never forwarded upstream")]
+    NeverForwarded(String),
+    #[error("clientside_credentials origin `{0}` is neither an http(s) origin nor a `.suffix`")]
+    Origin(String),
+    #[error("clientside_credentials mode api_key_and_base needs allowed_origins")]
+    NoOrigins,
+    #[error("`provisioned` is not an endpoint")]
+    ExtraEndpoint,
+    #[error("params_remove entries must not be empty")]
+    EmptyParam,
+    #[error(
+        "upstream_model must contain `{CAPTURE_PLACEHOLDER}` exactly once in a wildcard group and never in an exact one"
+    )]
+    UpstreamModel,
+}
+
+impl RoutingPolicy {
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        if self.retry.base_ms > self.retry.max_ms {
+            return Err(PolicyError::RetryBackoff {
+                base_ms: self.retry.base_ms,
+                max_ms: self.retry.max_ms,
+            });
+        }
+        if !self.timeouts.timeouts.all_positive() {
+            return Err(PolicyError::ZeroTimeout);
+        }
+        if let Some(hedge) = self.fastest_response
+            && hedge.max_parallel < MIN_HEDGE_PARALLEL
+        {
+            return Err(PolicyError::HedgeParallel(hedge.max_parallel));
+        }
+        self.allowed_request_tags
+            .iter()
+            .flatten()
+            .try_for_each(|tag| tag_name("allowed_request_tags", tag))
+    }
+}
+
+fn tag_name(field: &'static str, tag: &str) -> Result<(), PolicyError> {
+    validate_tag_name(tag).map_err(|error| PolicyError::Tag {
+        field,
+        tag: tag.to_owned(),
+        error,
+    })
+}
+
+/// Deployment tags take part in tag routing, so they obey the tag name rules.
+pub fn validate_deployment_tags(tags: &[String]) -> Result<(), PolicyError> {
+    tags.iter().try_for_each(|tag| tag_name("tags", tag))
+}
+
+/// The upstream model of a wildcard group's deployment is a template with one
+/// [`CAPTURE_PLACEHOLDER`]; an exact group's names one model.
+pub fn validate_upstream_model(
+    kind: ModelGroupKind,
+    upstream_model: &str,
+) -> Result<(), PolicyError> {
+    let placeholders = upstream_model.matches(CAPTURE_PLACEHOLDER).count();
+    let valid = !upstream_model.is_empty()
+        && match kind {
+            ModelGroupKind::Wildcard => placeholders == 1,
+            ModelGroupKind::Exact => placeholders == 0,
+        };
+    if valid {
+        Ok(())
+    } else {
+        Err(PolicyError::UpstreamModel)
+    }
+}
+
+/// Where a deployment's requests go (§8.14.1). Persisted with a `kind` tag: `url` or
+/// `k8s_service`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Endpoint {
+    Url { base_url: Url },
+    K8sService(K8sEndpoint),
+}
+
+impl Endpoint {
+    /// `global` is false for an organization's private deployment, which may not use a
+    /// `K8sService` endpoint (§8.14.1).
+    pub fn validate(&self, global: bool) -> Result<(), PolicyError> {
+        match self {
+            Endpoint::Url { base_url } => validate_base_url(base_url),
+            Endpoint::K8sService(_) if !global => Err(PolicyError::K8sPrivate),
+            Endpoint::K8sService(k8s) => k8s.validate(),
+        }
+    }
+}
+
+fn validate_base_url(url: &Url) -> Result<(), PolicyError> {
+    let well_formed = matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some_and(|h| !h.is_empty())
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    if well_formed {
+        Ok(())
+    } else {
+        Err(PolicyError::EndpointUrl)
+    }
+}
+
+/// A Kubernetes Service whose pods are balanced client-side (§8.14.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct K8sEndpoint {
+    pub scheme: K8sScheme,
+    pub service_host: String,
+    pub port: NonZeroU16,
+    #[serde(default)]
+    pub path_prefix: String,
+    #[serde(default)]
+    pub selection: PodSelection,
+    #[serde(default = "default_refresh_secs")]
+    pub refresh_secs: NonZeroU32,
+    #[serde(default = "default_idle_evict_secs")]
+    pub idle_evict_secs: NonZeroU32,
+    #[serde(default = "default_dns_timeout_ms")]
+    pub dns_timeout_ms: NonZeroU32,
+    pub allowed_cidrs: Vec<IpNet>,
+}
+
+fn default_refresh_secs() -> NonZeroU32 {
+    DEFAULT_REFRESH_SECS
+}
+
+fn default_idle_evict_secs() -> NonZeroU32 {
+    DEFAULT_IDLE_EVICT_SECS
+}
+
+fn default_dns_timeout_ms() -> NonZeroU32 {
+    DEFAULT_DNS_TIMEOUT_MS
+}
+
+impl K8sEndpoint {
+    fn validate(&self) -> Result<(), PolicyError> {
+        let is_dns_name = matches!(
+            Host::parse(&self.service_host),
+            Ok(Host::Domain(ref d)) if *d == self.service_host
+        );
+        if !is_dns_name {
+            return Err(PolicyError::K8sHost);
+        }
+        let path_ok = self.path_prefix.is_empty()
+            || (self.path_prefix.starts_with('/')
+                && !self.path_prefix.contains(['?', '#', '\\'])
+                && !self.path_prefix.chars().any(char::is_whitespace));
+        if !path_ok {
+            return Err(PolicyError::K8sPathPrefix);
+        }
+        if self.allowed_cidrs.is_empty() {
+            return Err(PolicyError::K8sNoCidrs);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum K8sScheme {
+    Http,
+    Https,
+}
+
+/// `SessionAffinity` falls back to round robin for a request without a session id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PodSelection {
+    #[default]
+    RoundRobin,
+    SessionAffinity,
+}
+
+/// Per-deployment settings (§6.3, §7.3.3, §7.4.7, §8.4.1): every one can only narrow what the
+/// provider spec allows.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeploymentParams {
+    pub unsupported_params: UnsupportedPolicy,
+    pub params_remove: BTreeSet<String>,
+    /// Endpoints the spec does not declare but the upstream serves (§7.3.3).
+    pub extra_endpoints: BTreeSet<EndpointFamily>,
+    /// Lowercase names of request headers forwarded upstream (§8.4.1).
+    pub forward_headers: BTreeSet<String>,
+    pub clientside_credentials: Option<ClientCredentials>,
+    pub prompt_template: Option<PromptTemplate>,
+    /// Azure `api-version` values a client may choose (A.3.13).
+    pub client_api_versions: BTreeSet<String>,
+    pub forward_end_user_as_user: bool,
+    /// May only lower the adapter's `max_batch` (D45).
+    pub embeddings_max_batch: Option<NonZeroU32>,
+    /// Deployment location such as region, project or location; identity lives in the credential.
+    pub provider: BTreeMap<String, String>,
+}
+
+impl DeploymentParams {
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        if self.params_remove.iter().any(String::is_empty) {
+            return Err(PolicyError::EmptyParam);
+        }
+        if self.extra_endpoints.contains(&EndpointFamily::Provisioned) {
+            return Err(PolicyError::ExtraEndpoint);
+        }
+        self.forward_headers.iter().try_for_each(|name| {
+            if !is_token(name) || name.bytes().any(|b| b.is_ascii_uppercase()) {
+                Err(PolicyError::HeaderName(name.clone()))
+            } else if is_never_forwarded(name) {
+                Err(PolicyError::NeverForwarded(name.clone()))
+            } else {
+                Ok(())
+            }
+        })?;
+        self.clientside_credentials
+            .as_ref()
+            .map_or(Ok(()), ClientCredentials::validate)
+    }
+}
+
+/// What happens to a request parameter the deployment does not support (§7.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnsupportedPolicy {
+    #[default]
+    Reject,
+    Drop,
+}
+
+/// BYOK per request (§8.4.1.3). `allowed_origins` entries are exact `scheme://host[:port]`
+/// origins or `.suffix` host suffixes; they bound a request's `api_base`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientCredentials {
+    pub mode: ClientCredentialsMode,
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+}
+
+impl ClientCredentials {
+    fn validate(&self) -> Result<(), PolicyError> {
+        if self.mode == ClientCredentialsMode::ApiKeyAndBase && self.allowed_origins.is_empty() {
+            return Err(PolicyError::NoOrigins);
+        }
+        match self.allowed_origins.iter().find(|o| !is_origin_entry(o)) {
+            Some(bad) => Err(PolicyError::Origin(bad.clone())),
+            None => Ok(()),
+        }
+    }
+}
+
+fn is_origin_entry(entry: &str) -> bool {
+    if let Some(suffix) = entry.strip_prefix('.') {
+        return matches!(Host::parse(suffix), Ok(Host::Domain(ref d)) if d == suffix);
+    }
+    Url::parse(entry).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https") && url.origin().ascii_serialization() == entry
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientCredentialsMode {
+    ApiKey,
+    ApiKeyAndBase,
+}
+
+/// Renders chat messages into one prompt for prompt-only upstreams (§7.5.1 R2), as
+/// `litellm/litellm_core_utils/prompt_templates/factory.py` `custom_prompt`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PromptTemplate {
+    pub roles: BTreeMap<String, RoleAffixes>,
+    pub initial_prompt_value: String,
+    pub final_prompt_value: String,
+    pub bos_token: String,
+    pub eos_token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoleAffixes {
+    pub pre_message: String,
+    pub post_message: String,
+}

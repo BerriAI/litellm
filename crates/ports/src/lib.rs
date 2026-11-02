@@ -14,6 +14,7 @@ pub mod idempotency;
 pub mod jobs;
 pub mod keys;
 pub mod limits;
+pub mod models;
 pub mod ops;
 pub mod partitions;
 pub mod secrets;

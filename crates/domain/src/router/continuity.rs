@@ -2,6 +2,8 @@
 //! signatures) narrows routing to the deployments that can accept it. The single definition of
 //! [`ContinuityDomain`] (P-3); routing constraints and provenance encoding both use it.
 
+use serde::{Deserialize, Serialize};
+
 use crate::ids::CredentialId;
 
 use super::select::{CandidateFacts, Selection, SelectionInput, recovers_at, select};
@@ -25,11 +27,18 @@ impl ContinuityDomain {
 
 /// Group policy once waiting cannot help: drop the bound items and route normally (lossy), or
 /// fail with 409 `PinnedTargetUnavailable` (the default).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ContinuityPolicy {
     Strip,
+    #[default]
     Fail,
 }
+
+persisted_names!(ContinuityPolicy, name, {
+    Strip => "strip",
+    Fail => "fail",
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContinuityOutcome {

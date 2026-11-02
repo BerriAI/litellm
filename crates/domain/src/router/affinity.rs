@@ -1,15 +1,23 @@
 //! Affinity keys (§8.3): keep a caller on one deployment to raise upstream prompt-cache hits.
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::ids::ApiKeyId;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AffinityMode {
     Key,
     Session,
     PromptPrefix,
 }
+
+persisted_names!(AffinityMode, name, {
+    Key => "key",
+    Session => "session",
+    PromptPrefix => "prompt_prefix",
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AffinityKey {

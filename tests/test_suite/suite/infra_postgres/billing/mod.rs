@@ -425,8 +425,8 @@ impl Ledger {
         .unwrap();
         let id = Ulid::new();
         sqlx::query!(
-            "INSERT INTO deployments (id, model_group_id, provider, endpoint)
-             VALUES ($1, $2, 'openai', '{\"base_url\":\"https://api.openai.com\"}'::jsonb)",
+            "INSERT INTO deployments (id, model_group_id, provider, endpoint, upstream_model)
+             VALUES ($1, $2, 'openai', '{\"kind\":\"url\",\"base_url\":\"https://api.openai.com\"}'::jsonb, 'gpt-4o')",
             to_uuid(id),
             to_uuid(self.group.ulid())
         )

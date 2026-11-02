@@ -371,8 +371,8 @@ impl GroupSettings {
 
     async fn deployment(&self, group: ModelGroupId, tpm: Option<i64>, ptu_count: Option<i32>) {
         sqlx::query!(
-            "INSERT INTO deployments (id, model_group_id, provider, endpoint, tpm, ptu_count)
-             VALUES ($1, $2, 'openai', '{\"base_url\":\"https://api.openai.com\"}'::jsonb, $3, $4)",
+            "INSERT INTO deployments (id, model_group_id, provider, endpoint, upstream_model, tpm, ptu_count)
+             VALUES ($1, $2, 'openai', '{\"kind\":\"url\",\"base_url\":\"https://api.openai.com\"}'::jsonb, 'gpt-4o', $3, $4)",
             to_uuid(Ulid::new()),
             to_uuid(group.ulid()),
             tpm,

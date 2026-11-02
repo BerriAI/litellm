@@ -9,11 +9,16 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
+use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::admission::priority::GroupAdmission;
+use litellm_domain::cache::CachePolicy;
 use litellm_domain::credential::{
     CredentialError, CredentialKind, credential_aad, parse_payload, validate_scope,
 };
 use litellm_domain::ids::{CredentialId, DeploymentId, InstanceId, ModelGroupId};
+use litellm_domain::router::policy::{
+    DeploymentParams, Endpoint, PolicyError, RoutingPolicy, validate_upstream_model,
+};
 use litellm_ports::config::{
     ConfigScope, DeploymentRow, ModelGroupRow, SeedOutcome, SeedRepo, SeedRepoError, SeedRows,
 };
@@ -62,13 +67,15 @@ pub struct SeedModelGroup {
     pub name: String,
 }
 
-/// A `[[deployments]]` entry; `credential` refers to a seed credential by name.
+/// A `[[deployments]]` entry of an exact model group; `credential` refers to a seed credential
+/// by name.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeedDeployment {
     pub model_group: String,
     pub provider: String,
-    pub endpoint: toml::Table,
+    pub endpoint: Endpoint,
+    pub upstream_model: String,
     #[serde(default)]
     pub credential: Option<String>,
     #[serde(default = "enabled_by_default")]
@@ -95,6 +102,11 @@ pub enum SeedError {
     DuplicateName { kind: &'static str, name: String },
     #[error("seed deployment refers to an unknown {kind} `{name}`")]
     UnknownReference { kind: &'static str, name: String },
+    #[error("seed deployment of model group `{model_group}`: {error}")]
+    InvalidDeployment {
+        model_group: String,
+        error: PolicyError,
+    },
     #[error("seed credential encryption failed: {0}")]
     Envelope(#[from] EnvelopeError),
     #[error("seed import failed: {0}")]
@@ -187,6 +199,16 @@ pub fn validate(doc: &SeedDocument) -> Result<(), SeedError> {
         if !groups.contains(deployment.model_group.as_str()) {
             return Err(unknown("model_group", &deployment.model_group));
         }
+        deployment
+            .endpoint
+            .validate(true)
+            .and_then(|()| {
+                validate_upstream_model(ModelGroupKind::Exact, &deployment.upstream_model)
+            })
+            .map_err(|error| SeedError::InvalidDeployment {
+                model_group: deployment.model_group.clone(),
+                error,
+            })?;
         if let Some(name) = &deployment.credential
             && !credentials.contains(name.as_str())
         {
@@ -270,6 +292,10 @@ impl<R: SeedRepo, E: Envelope> SeedImporter<R, E> {
                 version: 1,
                 aliases: Vec::new(),
                 admission: GroupAdmission::default(),
+                kind: ModelGroupKind::Exact,
+                routing: RoutingPolicy::default(),
+                cache: CachePolicy::default(),
+                wildcard: None,
             })
             .collect();
         let mut deployments = Vec::with_capacity(doc.deployments.len());
@@ -293,9 +319,13 @@ impl<R: SeedRepo, E: Envelope> SeedImporter<R, E> {
                 model_group_id: group.id,
                 owner_org: None,
                 provider: seed.provider.clone(),
-                endpoint: serde_json::to_value(&seed.endpoint).map_err(|e| {
-                    SeedError::Toml(format!("deployment endpoint: {:?}", e.classify()))
-                })?,
+                endpoint: seed.endpoint.clone(),
+                upstream_model: seed.upstream_model.clone(),
+                protocol: None,
+                weight: 1,
+                region: None,
+                tags: Vec::new(),
+                params: DeploymentParams::default(),
                 credential_id,
                 enabled: seed.enabled,
                 version: 1,

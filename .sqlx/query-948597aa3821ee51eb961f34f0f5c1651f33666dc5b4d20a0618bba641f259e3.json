@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO deployments (id, model_group_id, owner_org, provider, endpoint, upstream_model, params) SELECT $1, mg.id, mg.owner_org, $3, $4, $5, $6 FROM model_groups mg WHERE mg.id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Jsonb",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "948597aa3821ee51eb961f34f0f5c1651f33666dc5b4d20a0618bba641f259e3"
+}

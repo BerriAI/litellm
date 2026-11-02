@@ -33,13 +33,15 @@ name = "gpt-4o"
 [[deployments]]
 model_group = "gpt-4o"
 provider = "openai"
-endpoint = {{ base_url = "https://api.openai.com/v1" }}
+endpoint = {{ kind = "url", base_url = "https://api.openai.com/v1" }}
+upstream_model = "gpt-4o"
 credential = "openai-main"
 
 [[deployments]]
 model_group = "gpt-4o"
 provider = "azure"
-endpoint = {{ base_url = "https://example.openai.azure.com", deployment = "gpt4o" }}
+endpoint = {{ kind = "url", base_url = "https://example.openai.azure.com" }}
+upstream_model = "gpt4o"
 enabled = false
 "#
     )
@@ -251,8 +253,7 @@ async fn check_config_validates_seed_offline() {
     assert!(stderr.contains("broken-key"), "{stderr}");
     assert!(!stderr.contains(API_KEY), "{stderr}");
 
-    let unknown_group =
-        "[[deployments]]\nmodel_group = \"ghost-group\"\nprovider = \"openai\"\nendpoint = {}\n";
+    let unknown_group = "[[deployments]]\nmodel_group = \"ghost-group\"\nprovider = \"openai\"\nendpoint = { kind = \"url\", base_url = \"https://a.example\" }\nupstream_model = \"m\"\n";
     let (code, _, stderr) = check_seed("server_seed_check_group", &config, unknown_group);
     assert_eq!(code, Some(2), "{stderr}");
     assert!(stderr.contains("ghost-group"), "{stderr}");
