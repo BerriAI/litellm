@@ -1,18 +1,10 @@
 use litellm_domain::router::continuity::*;
-use litellm_domain::router::health::Admission;
 use litellm_domain::router::select::{CandidateFacts, SelectionInput};
 use litellm_domain::router::strategy::Strategy;
 
-use super::select::{cand, cred, input};
+use super::select::{cand, cooling, cred, input};
 
 const NOW: u64 = 10_000;
-
-fn cooling(n: u128, retry_at_ms: u64) -> CandidateFacts {
-    CandidateFacts {
-        health: Admission::Reject { retry_at_ms },
-        ..cand(n)
-    }
-}
 
 fn foreign(n: u128) -> CandidateFacts {
     CandidateFacts {
