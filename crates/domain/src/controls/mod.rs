@@ -6,14 +6,17 @@ pub mod legacy;
 pub mod rules;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
 use litellm_util::secret::SecretValue;
+use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use url::Url;
 
+use crate::admission::priority::effective_class;
 use crate::ids::DeploymentId;
 use crate::router::Timeouts;
 
@@ -22,6 +25,10 @@ use rules::{ControlField, ControlRule, HeaderKind, rule_of};
 pub const MAX_FALLBACKS: usize = 5;
 pub const MAX_METADATA_BYTES: usize = 16 * 1024;
 pub const MAX_SPEND_METADATA_BYTES: usize = 4 * 1024;
+pub const MAX_TRACE_METADATA_BYTES: usize = 4 * 1024;
+pub const MAX_TAGS: usize = 32;
+/// Byte cap of one tag, `end_user` and `session_id`; they become scope and affinity keys.
+pub const MAX_ID_BYTES: usize = 256;
 
 /// Empty lists and `None` mean "not requested". Durations are written as seconds.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -58,6 +65,18 @@ pub struct RequestControls {
     pub credentials: Option<RequestCredentials>,
     pub logging: LoggingControls,
     pub search_tool: Option<String>,
+    #[serde(skip)]
+    pub headers: HeaderControls,
+}
+
+/// Controls that exist only as `x-litellm-*` headers (A.3.13.1).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HeaderControls {
+    pub min_quality_tier: Option<String>,
+    pub adaptive_router_model: Option<String>,
+    pub agent_id: Option<String>,
+    pub semantic_filter: Option<String>,
+    pub semantic_filter_tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -116,12 +135,26 @@ pub struct FaultInjection {
 }
 
 /// BYOK per request (§8.4.1.3): `api_key` is required, so an `api_base` never reaches the
-/// platform credential. `Debug` redacts the key and there is no `Serialize`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// platform credential. `Debug` redacts the key, prints `api_base` without userinfo, query or
+/// fragment, and there is no `Serialize`.
+#[derive(Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestCredentials {
     pub api_key: SecretValue,
     pub api_base: Option<Url>,
+}
+
+impl fmt::Debug for RequestCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let base = self
+            .api_base
+            .as_ref()
+            .map(|u| format!("{}{}", u.origin().ascii_serialization(), u.path()));
+        f.debug_struct("RequestCredentials")
+            .field("api_key", &self.api_key)
+            .field("api_base", &base)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -139,9 +172,20 @@ pub struct ControlContext {
     pub group_max_retries: u32,
     pub group_timeouts: Timeouts,
     pub group_cache_ttl: Option<Duration>,
-    pub key_max_priority: Option<String>,
+    pub priority: PriorityInputs,
     pub key_regions: Option<BTreeSet<String>>,
     pub platform_allow_fault_injection: bool,
+}
+
+/// The inputs of `admission::priority::effective_class` for this principal and group; `shares`
+/// are the group's normalized shares. A requested class is accepted iff it is what that
+/// function applies (D9).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PriorityInputs {
+    pub team: Option<String>,
+    pub key: Option<String>,
+    pub key_allowed: BTreeSet<String>,
+    pub shares: BTreeMap<String, Decimal>,
 }
 
 /// A control the request set and the rule it passed; `Capability` uses feed `controls_used`.
@@ -154,8 +198,12 @@ pub struct UsedControl {
 /// Every variant names the offending control and never its value (values may be secrets).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ControlError {
-    #[error("unknown control parameter `{name}`")]
-    Unknown { name: String },
+    /// `replacement` is the successor of a legacy name (A.3.13).
+    #[error("unknown control parameter `{name}`{}", hint(.replacement))]
+    Unknown {
+        name: String,
+        replacement: Option<&'static str>,
+    },
     #[error("control parameter `{name}` has different values in the header and the body")]
     Conflict { name: String },
     #[error("control parameter `{name}` may only narrow the configured value")]
@@ -172,18 +220,9 @@ pub enum ControlError {
 
 const HEADER_PREFIX: &str = "x-litellm-";
 
-/// `x-litellm-*` headers other components own (auth, tracing, agents, MCP filters, smart
-/// routing hints, callbacks); they are not request controls.
-const FOREIGN_HEADERS: &[&str] = &[
-    "api-key",
-    "trace-id",
-    "agent-id",
-    "semantic-filter",
-    "semantic-filter-tools",
-    "min-quality-tier",
-    "adaptive-router-model",
-    "disable-callbacks",
-];
+/// `x-litellm-*` headers other components own (authentication, span attributes, the P8
+/// `client_may_disable` callback check); they are not request controls.
+const FOREIGN_HEADERS: &[&str] = &["api-key", "trace-id", "disable-callbacks"];
 
 /// Paths inside the typed objects that are not separate controls.
 const NESTED_PATHS: &[&str] = &[
@@ -208,22 +247,49 @@ const FREE_FORM: &[&str] = &[
     "upstream_headers",
 ];
 
-/// Auth, routing and framing headers `upstream_headers` can never set (A.3.13.4).
+/// Auth, signing, identity, billing, forwarding and framing headers no request and no admin
+/// `forward_headers` allowlist can forward upstream (A.3.13.3/4, E-T8-1).
 const NEVER_FORWARDED: &[&str] = &[
     "authorization",
-    "proxy-authorization",
     "x-api-key",
     "api-key",
-    "x-goog-api-key",
+    "anthropic-api-key",
+    "ocp-apim-subscription-key",
     "cookie",
+    "cookie2",
     "host",
     "content-length",
+    "content-type",
+    "content-encoding",
     "transfer-encoding",
     "connection",
     "keep-alive",
     "te",
+    "trailer",
     "upgrade",
+    "expect",
+    "forwarded",
+    "via",
+    "x-real-ip",
+    "openai-organization",
+    "openai-project",
 ];
+
+const NEVER_FORWARDED_PREFIXES: &[&str] = &[
+    "proxy-",
+    "x-forwarded-",
+    "x-goog-",
+    "x-amz-",
+    "x-ms-",
+    HEADER_PREFIX,
+];
+
+/// The floor under every upstream header allowlist; case-insensitive.
+pub fn is_never_forwarded(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    NEVER_FORWARDED.contains(&name.as_str())
+        || NEVER_FORWARDED_PREFIXES.iter().any(|p| name.starts_with(p))
+}
 
 /// `n` changes the response shape; the output limits bound the cost (A.3.13.4).
 const NOT_DROPPABLE: &[&str] = &[
@@ -244,8 +310,12 @@ pub fn parse_controls(
         Some(Value::Object(map)) => map.clone(),
         Some(_) => return Err(invalid("litellm")),
     };
-    let merged = merge(from_body, header_controls(headers)?)?;
-    let controls = decode(&Value::Object(merged))?;
+    let (from_headers, header_only) = header_controls(headers)?;
+    let merged = merge(from_body, from_headers)?;
+    let controls = RequestControls {
+        headers: header_only_controls(&header_only),
+        ..decode(&Value::Object(merged))?
+    };
     validate(&controls)?;
     Ok(controls)
 }
@@ -278,8 +348,16 @@ fn seconds<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error
         .transpose()
 }
 
-fn header_controls(headers: &[(String, String)]) -> Result<Map<String, Value>, ControlError> {
-    let mut controls = Map::new();
+fn hint(replacement: &Option<&'static str>) -> String {
+    replacement.map_or_else(String::new, |r| format!(", use `{r}` instead"))
+}
+
+/// Header control values by path: those the body may also set, and the header-only ones.
+type SharedAndHeaderOnly = (Map<String, Value>, Map<String, Value>);
+
+fn header_controls(headers: &[(String, String)]) -> Result<SharedAndHeaderOnly, ControlError> {
+    let mut shared = Map::new();
+    let mut header_only = Map::new();
     for (name, raw) in headers {
         let name = name.to_ascii_lowercase();
         let Some(suffix) = name.strip_prefix(HEADER_PREFIX) else {
@@ -289,20 +367,58 @@ fn header_controls(headers: &[(String, String)]) -> Result<Map<String, Value>, C
             continue;
         }
         let Some((field, kind)) = ControlField::from_header(suffix) else {
-            return Err(ControlError::Unknown { name });
+            let replacement = legacy::header_replacement_of(&name);
+            return Err(ControlError::Unknown { name, replacement });
         };
         let path = field.path();
         let value = header_value(kind, raw.trim()).ok_or_else(|| invalid(path))?;
-        if let Some(seen) = controls.get(path)
-            && !same_value(path, seen, &value)?
-        {
+        let target = if field.header_only() {
+            &mut header_only
+        } else {
+            &mut shared
+        };
+        let conflicts = match target.get(path) {
+            Some(seen) if field.header_only() => seen != &value,
+            Some(seen) => !same_value(path, seen, &value)?,
+            None => false,
+        };
+        if conflicts {
             return Err(ControlError::Conflict {
                 name: path.to_owned(),
             });
         }
-        controls.insert(path.to_owned(), value);
+        target.insert(path.to_owned(), value);
     }
-    Ok(controls)
+    Ok((shared, header_only))
+}
+
+fn header_only_controls(values: &Map<String, Value>) -> HeaderControls {
+    let text = |f: ControlField| {
+        values
+            .get(f.path())
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let list = |f: ControlField| {
+        values
+            .get(f.path())
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    HeaderControls {
+        min_quality_tier: text(ControlField::MinQualityTier),
+        adaptive_router_model: text(ControlField::AdaptiveRouterModel),
+        agent_id: text(ControlField::AgentId),
+        semantic_filter: text(ControlField::SemanticFilter),
+        semantic_filter_tools: list(ControlField::SemanticFilterTools),
+    }
 }
 
 fn header_value(kind: HeaderKind, raw: &str) -> Option<Value> {
@@ -388,10 +504,14 @@ fn classify(path: &str) -> ControlError {
         return ControlError::Invalid { name: name() };
     }
     let leaf = path.rsplit('.').next().unwrap_or(path);
-    if legacy::replacement_of(leaf) == Some(legacy::REJECTED) {
+    let successor = legacy::replacement_of(leaf);
+    if successor == Some(legacy::REJECTED) {
         return ControlError::Rejected { name: name() };
     }
-    ControlError::Unknown { name: name() }
+    ControlError::Unknown {
+        name: name(),
+        replacement: successor.filter(|_| !path.contains('.')),
+    }
 }
 
 fn validate(c: &RequestControls) -> Result<(), ControlError> {
@@ -429,13 +549,83 @@ fn validate(c: &RequestControls) -> Result<(), ControlError> {
             MAX_SPEND_METADATA_BYTES,
         ));
     }
-    if let Some(header) = c.upstream_headers.keys().find(|h| never_forwarded(h)) {
-        return Err(rejected_entry(ControlField::UpstreamHeaders, header));
-    }
     if let Some(param) = c.drop.iter().find(|p| NOT_DROPPABLE.contains(&p.as_str())) {
         return Err(rejected_entry(ControlField::Drop, param));
     }
+    validate_ids(c)?;
+    validate_upstream_headers(&c.upstream_headers)?;
+    c.credentials
+        .as_ref()
+        .and_then(|cr| cr.api_base.as_ref())
+        .map_or(Ok(()), validate_api_base)
+}
+
+fn validate_ids(c: &RequestControls) -> Result<(), ControlError> {
+    if c.trace
+        .metadata
+        .as_ref()
+        .is_some_and(|m| json_len(m) > MAX_TRACE_METADATA_BYTES)
+    {
+        return Err(too_large(
+            ControlField::TraceMetadata,
+            MAX_TRACE_METADATA_BYTES,
+        ));
+    }
+    if c.tags.len() > MAX_TAGS {
+        return Err(too_large(ControlField::Tags, MAX_TAGS));
+    }
+    let ids = c
+        .tags
+        .iter()
+        .map(|t| (ControlField::Tags, t))
+        .chain(c.end_user.iter().map(|e| (ControlField::EndUser, e)))
+        .chain(c.session_id.iter().map(|s| (ControlField::SessionId, s)));
+    for (field, id) in ids {
+        if id.len() > MAX_ID_BYTES {
+            return Err(too_large(field, MAX_ID_BYTES));
+        }
+    }
     Ok(())
+}
+
+/// RFC 9110 `token`.
+fn is_token(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn validate_upstream_headers(headers: &BTreeMap<String, String>) -> Result<(), ControlError> {
+    let path = ControlField::UpstreamHeaders.path();
+    for (name, value) in headers {
+        if !is_token(name) {
+            return Err(invalid(path));
+        }
+        if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+            return Err(invalid(&format!("{path}.{name}")));
+        }
+        if is_never_forwarded(name) {
+            return Err(rejected_entry(ControlField::UpstreamHeaders, name));
+        }
+    }
+    Ok(())
+}
+
+/// The phase-1 format check of a BYOK base (§8.4.1.4); origin allowlists and address
+/// policy apply at connect time (`UrlPolicy`).
+fn validate_api_base(url: &Url) -> Result<(), ControlError> {
+    let well_formed = matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some_and(|h| !h.is_empty())
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    if well_formed {
+        Ok(())
+    } else {
+        Err(invalid("credentials.api_base"))
+    }
 }
 
 fn too_large(field: ControlField, max: usize) -> ControlError {
@@ -454,11 +644,6 @@ fn rejected_entry(field: ControlField, entry: &str) -> ControlError {
 /// Compact JSON length; an unserializable map counts as over every limit (fail closed).
 fn json_len(map: &Map<String, Value>) -> usize {
     serde_json::to_vec(map).map_or(usize::MAX, |bytes| bytes.len())
-}
-
-fn never_forwarded(header: &str) -> bool {
-    let header = header.to_ascii_lowercase();
-    header.starts_with(HEADER_PREFIX) || NEVER_FORWARDED.contains(&header.as_str())
 }
 
 fn is_set(field: ControlField, c: &RequestControls) -> bool {
@@ -506,6 +691,11 @@ fn is_set(field: ControlField, c: &RequestControls) -> bool {
         ControlField::LoggingRedact => c.logging.redact == Some(true),
         ControlField::LoggingRedactOptOut => c.logging.redact == Some(false),
         ControlField::SearchTool => c.search_tool.is_some(),
+        ControlField::MinQualityTier => c.headers.min_quality_tier.is_some(),
+        ControlField::AdaptiveRouterModel => c.headers.adaptive_router_model.is_some(),
+        ControlField::AgentId => c.headers.agent_id.is_some(),
+        ControlField::SemanticFilter => c.headers.semantic_filter.is_some(),
+        ControlField::SemanticFilterTools => !c.headers.semantic_filter_tools.is_empty(),
     }
 }
 
@@ -538,15 +728,25 @@ fn permit(
     }
 }
 
-/// Whether a `Narrow` control loosens what the group or key configures. Without a key maximum a
-/// priority cannot be verified as a downgrade; the class order itself is `effective_class` (D9).
+/// Whether a `Narrow` control loosens what the group or key configures. A priority widens
+/// unless `effective_class` would apply exactly that class (D9: downgrades only).
 fn widens(field: ControlField, c: &RequestControls, ctx: &ControlContext) -> bool {
     let t = &ctx.group_timeouts;
+    let p = &ctx.priority;
     match field {
         ControlField::NumRetries => c.num_retries.is_some_and(|n| n > ctx.group_max_retries),
         ControlField::Timeout => c.timeout.is_some_and(|d| d > t.total_non_stream),
         ControlField::StreamTimeout => c.stream_timeout.is_some_and(|d| d > t.ttft || d > t.idle),
-        ControlField::Priority => c.priority.is_some() && ctx.key_max_priority.is_none(),
+        ControlField::Priority => c.priority.as_deref().is_some_and(|requested| {
+            let applied = effective_class(
+                p.team.as_deref(),
+                p.key.as_deref(),
+                Some(requested),
+                &p.key_allowed,
+                &p.shares,
+            );
+            applied.as_deref() != Some(requested)
+        }),
         ControlField::FastestResponse => c.fastest_response == Some(true),
         ControlField::Region => match (&c.region, &ctx.key_regions) {
             (Some(region), Some(allowed)) => !allowed.contains(region),

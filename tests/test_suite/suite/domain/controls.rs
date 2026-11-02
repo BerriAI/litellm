@@ -5,13 +5,15 @@ use std::time::Duration;
 use litellm_domain::controls::legacy::{self, REJECTED};
 use litellm_domain::controls::rules::{Capability, ControlField, ControlRule, GroupFlag, rule_of};
 use litellm_domain::controls::{
-    CacheControls, ControlContext, ControlError, FaultInjection, FaultKind, LoggingControls,
-    MockControls, RequestControls, RequestCredentials, ResponseControls, TraceControls,
-    UsedControl, check_controls, parse_controls,
+    CacheControls, ControlContext, ControlError, FaultInjection, FaultKind, HeaderControls,
+    LoggingControls, MockControls, PriorityInputs, RequestControls, RequestCredentials,
+    ResponseControls, TraceControls, UsedControl, check_controls, is_never_forwarded,
+    parse_controls,
 };
 use litellm_domain::ids::DeploymentId;
 use litellm_domain::router::Timeouts;
 use litellm_util::secret::SecretValue;
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use ulid::Ulid;
 
@@ -44,9 +46,23 @@ fn ctx() -> ControlContext {
             total_non_stream: Duration::from_secs(60),
         },
         group_cache_ttl: Some(Duration::from_secs(600)),
-        key_max_priority: Some("high".to_owned()),
+        priority: key_class("high"),
         key_regions: Some(BTreeSet::from(["eu".to_owned()])),
         platform_allow_fault_injection: false,
+    }
+}
+
+/// Normalized shares: high 0.5 > default 0.25 > low 0.1; the key may request high and low.
+fn key_class(key: &str) -> PriorityInputs {
+    PriorityInputs {
+        team: None,
+        key: Some(key.to_owned()),
+        key_allowed: BTreeSet::from([name("high"), name("low")]),
+        shares: BTreeMap::from([
+            (name("high"), Decimal::new(5, 1)),
+            (name("default"), Decimal::new(25, 2)),
+            (name("low"), Decimal::new(1, 1)),
+        ]),
     }
 }
 
@@ -62,6 +78,7 @@ fn permissive() -> ControlContext {
             GroupFlag::RequestFallbacks,
             GroupFlag::ClientKeepalive,
             GroupFlag::ClientDropParams,
+            GroupFlag::SmartRoutingHints,
         ]),
         platform_allow_fault_injection: true,
         ..ctx()
@@ -173,6 +190,23 @@ fn rule_table_is_static_per_field() {
             ControlRule::Capability(C::RedactionOptOut),
         ),
         (F::SearchTool, "search_tool", Open),
+        (
+            F::MinQualityTier,
+            "x-litellm-min-quality-tier",
+            ControlRule::GroupOpt(G::SmartRoutingHints),
+        ),
+        (
+            F::AdaptiveRouterModel,
+            "x-litellm-adaptive-router-model",
+            ControlRule::GroupOpt(G::SmartRoutingHints),
+        ),
+        (F::AgentId, "x-litellm-agent-id", Open),
+        (F::SemanticFilter, "x-litellm-semantic-filter", Open),
+        (
+            F::SemanticFilterTools,
+            "x-litellm-semantic-filter-tools",
+            Open,
+        ),
     ];
     assert_eq!(
         ControlField::ALL.to_vec(),
@@ -499,7 +533,14 @@ fn legacy_root_fields_name_their_replacement() {
 
 #[test]
 fn parse_accepts_every_field() {
-    let parsed = body(json!({
+    let header_only = headers(&[
+        ("x-litellm-min-quality-tier", "2"),
+        ("x-litellm-adaptive-router-model", "m"),
+        ("x-litellm-agent-id", "a"),
+        ("x-litellm-semantic-filter", "on"),
+        ("x-litellm-semantic-filter-tools", "t1, t2"),
+    ]);
+    let every = json!({
         "fallbacks": ["a"],
         "context_window_fallbacks": ["b"],
         "content_policy_fallbacks": ["c"],
@@ -531,8 +572,8 @@ fn parse_accepts_every_field() {
         "credentials": { "api_key": "k", "api_base": "https://api.example.com" },
         "logging": { "redact": true },
         "search_tool": "web"
-    }))
-    .unwrap();
+    });
+    let parsed = parse_controls(&header_only, Some(&every)).unwrap();
     let obj = |v: Value| match v {
         Value::Object(m) => m,
         other => panic!("not an object: {other}"),
@@ -593,6 +634,13 @@ fn parse_accepts_every_field() {
         }),
         logging: LoggingControls { redact: Some(true) },
         search_tool: Some(name("web")),
+        headers: HeaderControls {
+            min_quality_tier: Some(name("2")),
+            adaptive_router_model: Some(name("m")),
+            agent_id: Some(name("a")),
+            semantic_filter: Some(name("on")),
+            semantic_filter_tools: vec![name("t1"), name("t2")],
+        },
     };
     assert_eq!(parsed, expected);
 
@@ -673,6 +721,13 @@ fn headers_carry_scalars_and_comma_lists() {
         drop_params: Some(false),
         drop: vec![name("logprobs"), name("top_logprobs")],
         search_tool: Some(name("web")),
+        headers: HeaderControls {
+            min_quality_tier: Some(name("1")),
+            adaptive_router_model: Some(name("m")),
+            agent_id: Some(name("a")),
+            semantic_filter: Some(name("on")),
+            semantic_filter_tools: vec![name("x")],
+        },
         ..RequestControls::default()
     };
     assert_eq!(parsed, expected);
@@ -686,14 +741,52 @@ fn headers_carry_scalars_and_comma_lists() {
         "x-litellm-mock",
         "x-litellm-end-user",
         "x-litellm-num_retries",
-        "x-litellm-customer-id",
     ] {
         assert_eq!(
             from_headers(&[(header, "1")]),
-            Err(ControlError::Unknown { name: name(header) }),
+            Err(ControlError::Unknown {
+                name: name(header),
+                replacement: None
+            }),
             "{header}"
         );
     }
+    for (header, successor) in [
+        ("x-litellm-customer-id", "x-litellm-end-user-id"),
+        ("X-LiteLLM-Spend-Logs-Metadata", "litellm.spend_metadata"),
+        (
+            "x-litellm-enable-message-redaction",
+            "litellm.logging.redact",
+        ),
+    ] {
+        let err = from_headers(&[(header, "1")]).unwrap_err();
+        assert_eq!(
+            err,
+            ControlError::Unknown {
+                name: header.to_ascii_lowercase(),
+                replacement: Some(successor)
+            }
+        );
+        assert!(err.to_string().contains(successor), "{err}");
+    }
+    assert_eq!(legacy::HEADERS.len(), 3);
+    // header-only controls take no body key
+    for key in ["x-litellm-agent-id", "agent_id", "min_quality_tier"] {
+        assert_eq!(
+            body(json!({ key: "a" })),
+            Err(ControlError::Unknown {
+                name: name(key),
+                replacement: None
+            }),
+            "{key}"
+        );
+    }
+    assert_eq!(
+        from_headers(&[("x-litellm-agent-id", "a"), ("x-litellm-agent-id", "b")]),
+        Err(ControlError::Conflict {
+            name: name("x-litellm-agent-id")
+        })
+    );
     for (header, value, field) in [
         ("x-litellm-num-retries", "two", "num_retries"),
         ("x-litellm-num-retries", "-1", "num_retries"),
@@ -770,22 +863,49 @@ fn header_body_conflict_is_400() {
 
 #[test]
 fn unknown_litellm_field_is_400() {
-    for (v, field) in [
-        (json!({ "foo": 1 }), "foo"),
-        (json!({ "api_base": "https://x.example" }), "api_base"),
-        (json!({ "cache": { "foo": true } }), "cache.foo"),
-        (json!({ "mock": { "respons": "x" } }), "mock.respons"),
+    for (v, field, replacement) in [
+        (json!({ "foo": 1 }), "foo", None),
+        (json!({ "cache": { "foo": true } }), "cache.foo", None),
+        (json!({ "mock": { "respons": "x" } }), "mock.respons", None),
         (
-            json!({ "trace": { "metadata": {}, "tag": "x" } }),
-            "trace.tag",
+            json!({ "trace": { "metadata": {}, "tags": "x" } }),
+            "trace.tags",
+            None,
         ),
-        (json!({ "guardrails": ["g"] }), "guardrails"),
+        (json!({ "guardrails": ["g"] }), "guardrails", None),
+        (
+            json!({ "api_base": "https://x.example" }),
+            "api_base",
+            Some("litellm.credentials.api_base"),
+        ),
+        (
+            json!({ "mock_response": "x" }),
+            "mock_response",
+            Some("litellm.mock"),
+        ),
+        (
+            json!({ "request_timeout": 1 }),
+            "request_timeout",
+            Some("litellm.timeout"),
+        ),
+        (
+            json!({ "headers": {} }),
+            "headers",
+            Some("litellm.upstream_headers"),
+        ),
     ] {
+        let err = body(v).unwrap_err();
         assert_eq!(
-            body(v),
-            Err(ControlError::Unknown { name: name(field) }),
+            err,
+            ControlError::Unknown {
+                name: name(field),
+                replacement
+            },
             "{field}"
         );
+        if let Some(successor) = replacement {
+            assert!(err.to_string().contains(successor), "{err}");
+        }
     }
     for (v, field) in [
         (json!({ "_router_weights": {} }), "_router_weights"),
@@ -1039,6 +1159,34 @@ fn group_opt_requires_flag() {
     }
     // an empty list is no request
     assert_eq!(check(json!({ "fallbacks": [] }), &ctx()), Ok(vec![]));
+
+    let hints = ControlRule::GroupOpt(GroupFlag::SmartRoutingHints);
+    let opted = ControlContext {
+        group_flags: BTreeSet::from([GroupFlag::SmartRoutingHints]),
+        ..ctx()
+    };
+    for (header, field) in [
+        ("x-litellm-min-quality-tier", ControlField::MinQualityTier),
+        (
+            "x-litellm-adaptive-router-model",
+            ControlField::AdaptiveRouterModel,
+        ),
+    ] {
+        let parsed = from_headers(&[(header, "v")]).unwrap();
+        assert_eq!(
+            check_controls(&parsed, &ctx()),
+            Err(ControlError::NotPermitted {
+                name: name(header),
+                rule: hints
+            }),
+            "{header}"
+        );
+        assert_eq!(
+            check_controls(&parsed, &opted),
+            Ok(vec![UsedControl { field, rule: hints }]),
+            "{header}"
+        );
+    }
 }
 
 #[test]
@@ -1110,33 +1258,57 @@ fn fault_injection_needs_platform_switch() {
 }
 
 #[test]
-fn priority_narrow_against_key_max() {
-    let no_max = ControlContext {
-        key_max_priority: None,
-        ..ctx()
-    };
-    assert_eq!(
-        check(json!({ "priority": "low" }), &no_max),
-        Err(ControlError::Widening {
-            name: name("priority")
-        })
-    );
-    assert_eq!(
-        parse_controls(&headers(&[("x-litellm-priority", "low")]), None)
-            .and_then(|c| check_controls(&c, &no_max)),
-        Err(ControlError::Widening {
-            name: name("priority")
-        })
-    );
-    // the label is kept for `effective_class`, which only ever downgrades (D9)
-    assert_eq!(
-        check(json!({ "priority": "low" }), &ctx()),
-        Ok(vec![UsedControl {
-            field: ControlField::Priority,
-            rule: ControlRule::Narrow
-        }])
-    );
-    assert_eq!(check(json!({}), &no_max), Ok(vec![]));
+fn priority_accepted_iff_effective_class_applies_it() {
+    let widening = Err(ControlError::Widening {
+        name: name("priority"),
+    });
+    let accepted = Ok(vec![UsedControl {
+        field: ControlField::Priority,
+        rule: ControlRule::Narrow,
+    }]);
+    let with = |priority: PriorityInputs| ControlContext { priority, ..ctx() };
+    let no_class = with(PriorityInputs {
+        key: None,
+        ..key_class("high")
+    });
+    let team_low = with(PriorityInputs {
+        team: Some(name("low")),
+        ..key_class("high")
+    });
+    // shares: high 0.5, default 0.25, low 0.1; key may request high and low;
+    // base = team, else key, else `default` (D9)
+    let cases = [
+        (ctx(), "low", true),
+        (ctx(), "high", true),
+        (ctx(), "default", false),
+        (ctx(), "gold", false),
+        (no_class.clone(), "low", true),
+        (no_class.clone(), "high", false),
+        (team_low.clone(), "low", true),
+        (team_low, "high", false),
+        (with(key_class("gold")), "low", false),
+    ];
+    for (c, requested, ok) in cases {
+        let expected = if ok {
+            accepted.clone()
+        } else {
+            widening.clone()
+        };
+        assert_eq!(
+            check(json!({ "priority": requested }), &c),
+            expected,
+            "{requested} {:?}",
+            c.priority
+        );
+        assert_eq!(
+            parse_controls(&headers(&[("x-litellm-priority", requested)]), None)
+                .and_then(|r| check_controls(&r, &c)),
+            expected,
+            "header {requested} {:?}",
+            c.priority
+        );
+    }
+    assert_eq!(check(json!({}), &no_class), Ok(vec![]));
 }
 
 #[test]
@@ -1160,6 +1332,51 @@ fn metadata_size_limits() {
     // the two budgets are independent
     assert!(
         body(json!({ "metadata": padded(16 * 1024), "spend_metadata": padded(4 * 1024) })).is_ok()
+    );
+}
+
+#[test]
+fn trace_metadata_tags_and_ids_are_capped() {
+    let too_large = |field: &str, max: usize| {
+        Err(ControlError::TooLarge {
+            name: name(field),
+            max,
+        })
+    };
+    assert!(body(json!({ "trace": { "metadata": padded(4 * 1024) } })).is_ok());
+    assert_eq!(
+        body(json!({ "trace": { "metadata": padded(4 * 1024 + 1) } })),
+        too_large("trace.metadata", 4 * 1024)
+    );
+    let tags = |n: usize| (0..n).map(|i| format!("t{i}")).collect::<Vec<_>>();
+    assert_eq!(
+        body(json!({ "tags": tags(32) })).map(|c| c.tags.len()),
+        Ok(32)
+    );
+    assert_eq!(body(json!({ "tags": tags(33) })), too_large("tags", 32));
+    let id = |len: usize| "a".repeat(len);
+    for (key, field) in [("end_user", "end_user"), ("session_id", "session_id")] {
+        assert!(body(json!({ key: id(256) })).is_ok(), "{key}");
+        assert_eq!(
+            body(json!({ key: id(257) })),
+            too_large(field, 256),
+            "{key}"
+        );
+    }
+    assert!(body(json!({ "tags": ["t", id(256)] })).is_ok());
+    assert_eq!(
+        body(json!({ "tags": ["t", id(257)] })),
+        too_large("tags", 256)
+    );
+    // bytes, not chars: 128 two-byte chars fit, 129 do not
+    assert!(body(json!({ "end_user": "é".repeat(128) })).is_ok());
+    assert_eq!(
+        body(json!({ "end_user": "é".repeat(129) })),
+        too_large("end_user", 256)
+    );
+    assert_eq!(
+        from_headers(&[("x-litellm-end-user-id", &id(257))]),
+        too_large("end_user", 256)
     );
 }
 
@@ -1219,20 +1436,52 @@ fn cloud_credential_fields_rejected() {
 
 #[test]
 fn upstream_headers_never_carry_auth_or_framing() {
-    for header in [
+    let never = [
+        // auth and keys
         "authorization",
         "Authorization",
-        "proxy-authorization",
         "x-api-key",
         "api-key",
-        "x-goog-api-key",
+        "anthropic-api-key",
+        "ocp-apim-subscription-key",
         "cookie",
+        "cookie2",
+        // proxy-* prefix
+        "proxy-authorization",
+        "proxy-connection",
+        "Proxy-Authenticate-Extra",
+        // framing and hop-by-hop
         "host",
         "content-length",
+        "content-type",
+        "content-encoding",
         "transfer-encoding",
         "connection",
+        "keep-alive",
+        "te",
+        "trailer",
+        "upgrade",
+        "expect",
+        // forwarding and spoofing
+        "forwarded",
+        "via",
+        "x-real-ip",
+        "x-forwarded-for",
+        "X-Forwarded-Host",
+        // billing and identity
+        "openai-organization",
+        "openai-project",
+        "x-goog-user-project",
+        // cloud signing prefixes
+        "x-goog-api-key",
+        "x-amz-security-token",
+        "x-amz-date",
+        "x-amz-content-sha256",
+        "x-ms-client-request-id",
         "x-litellm-tags",
-    ] {
+    ];
+    for header in never {
+        assert!(is_never_forwarded(header), "{header}");
         assert_eq!(
             body(json!({ "upstream_headers": { header: "v" } })),
             Err(ControlError::Rejected {
@@ -1241,9 +1490,98 @@ fn upstream_headers_never_carry_auth_or_framing() {
             "{header}"
         );
     }
-    assert!(
-        body(json!({ "upstream_headers": { "anthropic-beta": "a", "OpenAI-Beta": "b" } })).is_ok()
-    );
+    // prefixes match at the start only, exact names exactly
+    for header in [
+        "anthropic-beta",
+        "OpenAI-Beta",
+        "x-proxy-id",
+        "my-x-amz-tag",
+        "x-msg-id",
+        "x-goo",
+        "hosts",
+        "content-language",
+        "openai-organization-hint",
+        "x-request-id",
+    ] {
+        assert!(!is_never_forwarded(header), "{header}");
+        assert!(
+            body(json!({ "upstream_headers": { header: "v" } })).is_ok(),
+            "{header}"
+        );
+    }
+    let invalid = |field: &str| Err(ControlError::Invalid { name: name(field) });
+    for bad_name in ["", "a b", "a:b", "a\r\nb", "x(y)", "é", "a\"b", "a/b"] {
+        assert_eq!(
+            body(json!({ "upstream_headers": { bad_name: "v" } })),
+            invalid("upstream_headers"),
+            "{bad_name:?}"
+        );
+    }
+    assert!(body(json!({ "upstream_headers": { "a!#$%&'*+-.^_`|~9": "v" } })).is_ok());
+    for bad_value in ["a\rb", "a\nb", "a\0b", "v\r\nx-api-key: k"] {
+        assert_eq!(
+            body(json!({ "upstream_headers": { "anthropic-beta": bad_value } })),
+            invalid("upstream_headers.anthropic-beta"),
+            "{bad_value:?}"
+        );
+    }
+    assert!(body(json!({ "upstream_headers": { "anthropic-beta": "a\tb c" } })).is_ok());
+}
+
+#[test]
+fn byok_api_base_format_is_checked() {
+    let base = |url: &str| body(json!({ "credentials": { "api_key": "k", "api_base": url } }));
+    for url in [
+        "https://api.example.com",
+        "http://10.0.0.1:8080/v1",
+        "https://[::1]/v1/",
+        "HTTPS://API.example.com/openai",
+    ] {
+        assert!(base(url).is_ok(), "{url}");
+    }
+    for url in [
+        "ftp://api.example.com",
+        "file:///etc/passwd",
+        "unix:/var/run/x.sock",
+        "data:text/plain,x",
+        "https://user@api.example.com",
+        "https://user:pw@api.example.com",
+        "https://:pw@api.example.com",
+        "https://api.example.com/v1?key=k",
+        "https://api.example.com/v1?",
+        "https://api.example.com/v1#frag",
+        "https://api.example.com/v1#",
+    ] {
+        assert_eq!(
+            base(url),
+            Err(ControlError::Invalid {
+                name: name("credentials.api_base")
+            }),
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn byok_debug_hides_userinfo_and_query() {
+    let creds = RequestCredentials {
+        api_key: SecretValue::new("sk-SECRET"),
+        api_base: Some(
+            "https://alice:pw-SECRET@api.example.com:8443/v1?key=q-SECRET#f-SECRET"
+                .parse()
+                .unwrap(),
+        ),
+    };
+    let shown = format!("{creds:?}");
+    for secret in ["SECRET", "alice", "key=", "#f"] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
+    assert!(shown.contains("https://api.example.com:8443/v1"), "{shown}");
+    let controls = RequestControls {
+        credentials: Some(creds),
+        ..RequestControls::default()
+    };
+    assert!(!format!("{controls:?}").contains("SECRET"));
 }
 
 #[test]
@@ -1292,8 +1630,14 @@ fn request_credentials_never_leak() {
 
 #[test]
 fn open_fields_need_no_grant() {
-    let used = check(
-        json!({
+    let header_only = headers(&[
+        ("x-litellm-agent-id", "a"),
+        ("x-litellm-semantic-filter", "on"),
+        ("x-litellm-semantic-filter-tools", "t"),
+    ]);
+    let parsed = parse_controls(
+        &header_only,
+        Some(&json!({
             "disable_fallbacks": true, "tags": ["t"], "session_id": "s",
             "cache": { "no_cache": true, "no_store": true, "max_age": 5 },
             "metadata": { "a": 1 }, "spend_metadata": { "b": 1 },
@@ -1301,9 +1645,13 @@ fn open_fields_need_no_grant() {
             "end_user": "e", "drop": ["logprobs"], "upstream_headers": { "anthropic-beta": "x" },
             "response": { "merge_reasoning": true, "signature_in_tool_call_id": true, "validate_json_schema": true },
             "search_tool": "web"
-        }),
+        })),
+    )
+    .unwrap();
+    let used = check_controls(
+        &parsed,
         &ControlContext {
-            key_max_priority: None,
+            priority: PriorityInputs::default(),
             key_regions: None,
             group_cache_ttl: None,
             ..ctx()
@@ -1311,5 +1659,5 @@ fn open_fields_need_no_grant() {
     )
     .unwrap();
     assert!(used.iter().all(|u| u.rule == ControlRule::Open));
-    assert_eq!(used.len(), 20);
+    assert_eq!(used.len(), 23);
 }

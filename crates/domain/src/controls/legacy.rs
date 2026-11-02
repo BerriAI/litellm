@@ -345,3 +345,18 @@ const RESERVED_METADATA_KEYS: &[&str] = &[
 pub fn is_reserved_metadata_key(key: &str) -> bool {
     key.starts_with("user_api_key_") || RESERVED_METADATA_KEYS.contains(&key)
 }
+
+/// Legacy `x-litellm-*` request headers (A.3.13.3, A.3.13.8) and their successors.
+pub const HEADERS: &[(&str, &str)] = &[
+    ("x-litellm-customer-id", "x-litellm-end-user-id"),
+    ("x-litellm-spend-logs-metadata", "litellm.spend_metadata"),
+    ("x-litellm-enable-message-redaction", REDACT),
+];
+
+/// `header` is lowercase.
+pub fn header_replacement_of(header: &str) -> Option<&'static str> {
+    HEADERS
+        .iter()
+        .find(|(old, _)| *old == header)
+        .map(|(_, new)| *new)
+}
