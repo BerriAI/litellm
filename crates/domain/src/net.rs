@@ -22,6 +22,40 @@ pub fn is_internal_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Cloud metadata endpoints outside link-local (169.254.169.254 and its neighbours fall in the
+/// link-local range): AWS IMDS over IPv6, EC2 IPv6 DNS, Alibaba Cloud.
+const METADATA_V6: [Ipv6Addr; 2] = [
+    Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254),
+    Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x23),
+];
+const METADATA_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
+
+/// The floor no allow-list can lift (§8.14.1, E-T20-1): loopback, "this network" 0.0.0.0/8 and
+/// `::`, link-local 169.254.0.0/16 and fe80::/10, cloud metadata addresses, multicast and
+/// broadcast. An IPv6 form embedding an IPv4 address is judged by that address.
+pub fn is_never_reachable(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_never_reachable_v4(v4),
+        IpAddr::V6(v6) => match embedded_v4(v6) {
+            Some((_, v4)) => is_never_reachable_v4(v4),
+            None => {
+                let s = v6.segments();
+                (s[0] & 0xffc0) == 0xfe80 || v6.is_multicast() || METADATA_V6.contains(&v6)
+            }
+        },
+    }
+}
+
+fn is_never_reachable_v4(ip: Ipv4Addr) -> bool {
+    let [a, ..] = ip.octets();
+    a == 0
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip == METADATA_V4
+}
+
 fn is_internal_v4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
     a == 0
@@ -39,36 +73,69 @@ fn is_internal_v4(ip: Ipv4Addr) -> bool {
         || a >= 224
 }
 
-fn is_internal_v6(ip: Ipv6Addr) -> bool {
+/// IPv6 forms that carry an IPv4 address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Embedding {
+    /// `::ffff:0:0/96`.
+    Mapped,
+    /// IPv4-compatible `::/96` (deprecated, includes `::` and `::1`).
+    Compatible,
+    /// SIIT IPv4-translated `::ffff:0:0:0/96`.
+    Translated,
+    /// NAT64 `64:ff9b::/96`.
+    Nat64,
+    /// Local-use NAT64 `64:ff9b:1::/48` (IPv4 in the low 32 bits).
+    LocalNat64,
+    /// 6to4 `2002::/16`.
+    SixToFour,
+}
+
+fn v4_of(hi: u16, lo: u16) -> Ipv4Addr {
+    let [a, b] = hi.to_be_bytes();
+    let [c, d] = lo.to_be_bytes();
+    Ipv4Addr::new(a, b, c, d)
+}
+
+/// The IPv4 address an IPv6 address embeds, and how. The single decoder of both
+/// `is_internal_ip` and `is_never_reachable`.
+fn embedded_v4(ip: Ipv6Addr) -> Option<(Embedding, Ipv4Addr)> {
     if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_internal_v4(v4);
+        return Some((Embedding::Mapped, v4));
     }
     let s = ip.segments();
+    let low = v4_of(s[6], s[7]);
     if s[..6] == [0; 6] {
-        // IPv4-compatible ::/96 (deprecated, includes :: and ::1): denied whole (D20).
-        return true;
+        Some((Embedding::Compatible, low))
+    } else if s[..6] == [0, 0, 0, 0, 0xffff, 0] {
+        Some((Embedding::Translated, low))
+    } else if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        Some((Embedding::Nat64, low))
+    } else if s[..3] == [0x64, 0xff9b, 1] {
+        Some((Embedding::LocalNat64, low))
+    } else if s[0] == 0x2002 {
+        Some((Embedding::SixToFour, v4_of(s[1], s[2])))
+    } else {
+        None
     }
-    if s[..6] == [0, 0, 0, 0, 0xffff, 0] {
-        // SIIT IPv4-translated ::ffff:0:0:0/96: denied whole.
-        return true;
+}
+
+fn is_internal_v6(ip: Ipv6Addr) -> bool {
+    match embedded_v4(ip) {
+        // Denied whole (D20): no public address is ever written in these forms.
+        Some((Embedding::Compatible | Embedding::Translated | Embedding::LocalNat64, _)) => {
+            return true;
+        }
+        // The embedded IPv4 is what the packet reaches.
+        Some((Embedding::Mapped | Embedding::Nat64 | Embedding::SixToFour, v4)) => {
+            return is_internal_v4(v4);
+        }
+        None => {}
     }
-    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-        let [a, b] = s[6].to_be_bytes();
-        let [c, d] = s[7].to_be_bytes();
-        return is_internal_v4(Ipv4Addr::new(a, b, c, d));
-    }
-    if s[0] == 0x2002 {
-        // 6to4: the embedded IPv4 is what the packet reaches.
-        let [a, b] = s[1].to_be_bytes();
-        let [c, d] = s[2].to_be_bytes();
-        return is_internal_v4(Ipv4Addr::new(a, b, c, d));
-    }
-    let local_use_nat64 = s[..3] == [0x64, 0xff9b, 1];
+    let s = ip.segments();
     let teredo = s[..2] == [0x2001, 0];
     let documentation = s[..2] == [0x2001, 0x0db8];
     let discard_only = s[..4] == [0x100, 0, 0, 0];
-    local_use_nat64
-        || teredo
+    teredo
         || documentation
         || discard_only
         || (s[0] & 0xffc0) == 0xfec0

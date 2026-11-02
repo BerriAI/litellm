@@ -2,7 +2,7 @@
 //! `UpstreamErrorClass`, an outbound-client failure becomes an `UpstreamError`.
 
 use litellm_domain::router::UpstreamErrorClass;
-use litellm_infra_http::HttpError;
+use litellm_infra_http::{HttpError, PolicyViolation};
 use litellm_ports::provider::UpstreamError;
 
 /// An adapter override: a status (any status when `None`) whose body contains `body_contains`.
@@ -47,6 +47,7 @@ fn default_class(status: u16) -> UpstreamErrorClass {
 /// `Server`, never the tenant's `BadRequest`.
 pub fn transport_error(err: &HttpError) -> UpstreamError {
     let (class, sent) = match err {
+        HttpError::Policy(PolicyViolation::K8sNotGlobal) => (UpstreamErrorClass::Server, false),
         HttpError::Policy(_)
         | HttpError::OriginMismatch { .. }
         | HttpError::Connect(_)
