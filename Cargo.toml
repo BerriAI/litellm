@@ -36,7 +36,7 @@ litellm-infra-cache-memory = { path = "crates/infra-cache-memory" }
 litellm-test-support = { path = "crates/test-support" }
 xtask = { path = "xtask" }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["float_roundtrip", "arbitrary_precision"] }
+serde_json = { version = "1.0", features = ["float_roundtrip", "arbitrary_precision", "raw_value"] }
 thiserror = "2.0"
 rust_decimal = { version = "1.41", features = ["serde", "serde-arbitrary-precision"] }
 jiff = { version = "0.2.37", default-features = false, features = ["std", "serde", "tzdb-bundle-always"] }
