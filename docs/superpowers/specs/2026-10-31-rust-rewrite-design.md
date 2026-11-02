@@ -436,7 +436,7 @@ owner 通过受审计的 `POST /admin/v1/keys/{id}/claim` 领取；有权为该 
 - revoke/block/unblock 同样经对 owner 的角色上限检查；unblock 不走 owner 本人路径（owner 不能解除管理员对自己 key 的封禁，须由高于 owner 的管理员解除）。ServiceAccount 绑定角色为 project_admin 时，角色上限按 key 所在 project 判定，无 project 的 key 拒绝。
 - 生命周期任务的写入（`create_pending`、`apply_lifecycle`）只记 `key_lifecycle` outbox 事件，不写 `audit_log`；状态变化时 bump 组织 revision。
 - key 签发、轮换、领取的事务遵循下文级联矩阵的全局加锁顺序（C2）。
-- **key 谱系根（实现期回写（P2，E-FR-1 ②））** **[设计方决定]**：`api_keys.lineage_root_id`（NOT NULL，自引用外键；首个 key 取自身 id，successor 继承 predecessor 的值）。key 级预算账户（D4 `AccountKey`）与限流作用域 `rl:{key:<root>}` 都按谱系根归属，轮换与领取不会重置 key 级 spend 与计数；key 作用域的拒绝（blocked、expired、budget exceeded）报出谱系根 id。successor 复制 predecessor 的限额策略版本；对 key 限额的写入把版本设为该谱系的最大版本 + 1（同一谱系在宽限期内对不同 key 并发改限额时可能得到相同版本，P10 开放 key 限额编辑时须处理）。
+- **key 谱系根（实现期回写（P2，E-FR-1 ②））** **[设计方决定]**：`api_keys.lineage_root_id`（NOT NULL，自引用外键；首个 key 取自身 id，successor 继承 predecessor 的值）。key 级预算账户（D4 `AccountKey`）与限流作用域 `rl:{key:<root>}` 都按谱系根归属，轮换与领取不会重置 key 级 spend 与计数；key 作用域的拒绝（blocked、expired、budget exceeded）报出谱系根 id。key 限额是谱系属性（E-FR-2）：`limit_policy` 与独立的 `limit_version` 只存在谱系根行，认证按 `lineage_root_id` 读取；轮换、领取不复制限额，状态变更不递增 `limit_version`，限额写入锁根行并递增 `limit_version`。
 - **key 标签受 team 约束（实现期回写（P2，E-FR-1 ③））** **[设计方决定]**：签发、轮换、领取（领取会为 successor 签发带复制标签的密钥）时，key 的 `allowed_tags` 与 `default_tags` 必须是所属 team `allowed_tags` 的子集，且每个标签都已在组织注册；否则拒绝。
 - **成员关系覆盖 key（实现期回写（P2，E-FR-1 ⑧））**：规则只在 domain 中定义一处，SQL 实现与之以测试对照。
 
