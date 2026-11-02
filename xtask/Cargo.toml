@@ -29,4 +29,3 @@ http-body-util.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 humantime.workspace = true
-sqlx.workspace = true

@@ -1,6 +1,8 @@
-//! Outbox ingress injector for the G3 k6 run (adr_007 §4, plan ruling E-T31-2 ②). It inserts
-//! `usage` rows into `event_outbox` at a constant open-loop rate so the total outbox ingress
-//! reaches the benchmark's 5,000 events/s. The rows are benchmark load, never test data.
+//! Pure logic of the G3 outbox ingress injector (adr_007 §4, plan rulings E-T31-2 ②, E-T31-3):
+//! argument parsing, the target database check and the batch schedule. The injector itself is the
+//! test-suite binary `bench_outbox`, so xtask stays free of compile-checked SQL. It tops the outbox
+//! ingress up to the benchmark's 5,000 events/s total, so its default rate is 5,000 minus the
+//! settlement rows of the G3 traffic itself (150 hot + 2 x 500 background billed req/s = 1,150).
 //!
 //! It only writes to a benchmark database named `litellm_bench_<suffix>` (suffix of lowercase
 //! letters, digits and `_`, at most 49 characters), given explicitly with `--db-url`. It never
@@ -11,26 +13,24 @@
 
 use std::time::Duration;
 
-use serde_json::{Value, json};
-use sqlx::postgres::PgPoolOptions;
-use sqlx::{PgPool, types::Uuid};
-use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use url::Url;
 
 use crate::XtaskError;
 use crate::db::is_case_name;
 
-/// Usage line of `xtask bench-outbox`.
-pub const USAGE: &str = "usage: xtask bench-outbox --db-url URL --rate N --duration DUR (database must be named litellm_bench_<suffix>)";
+/// Usage line of `bench_outbox`.
+pub const USAGE: &str = "usage: bench_outbox --db-url URL [--rate N] --duration DUR (database must be named litellm_bench_<suffix>, default rate 3850)";
+
+/// Default events per second: 5,000 total ingress minus the G3 traffic's own 1,150 settlement rows.
+pub const DEFAULT_RATE: u32 = 3850;
 
 /// Highest accepted `--rate` (events per second).
 pub const MAX_RATE: u32 = 100_000;
 
-const TICKS_PER_SECOND: u32 = 100;
+const TICKS_PER_SECOND: u64 = 100;
 const MAINTENANCE_DB: &str = "litellm_rust_test";
 const BENCH_PREFIX: &str = "litellm_bench_";
 const BENCH_SUFFIX_MAX: usize = 49;
-const METADATA_TAG: &str = "outbox_injector";
 
 fn bench_error(message: impl std::fmt::Display) -> XtaskError {
     XtaskError::Bench(message.to_string())
@@ -45,7 +45,7 @@ pub enum TargetPolicy {
     OwnedTestCase,
 }
 
-/// Input of `xtask bench-outbox`. Holds a secret, so it has no `Debug`.
+/// Input of `bench_outbox`. Holds a secret, so it has no `Debug`.
 #[derive(Clone)]
 pub struct OutboxArgs {
     /// Connection URL of the benchmark database.
@@ -82,7 +82,7 @@ impl OutboxArgs {
         let missing = |name: &str| bench_error(format!("missing `{name}`"));
         Ok(Self {
             db_url: db_url.ok_or_else(|| missing("--db-url"))?,
-            rate: rate.ok_or_else(|| missing("--rate"))?,
+            rate: rate.unwrap_or(DEFAULT_RATE),
             duration: duration.ok_or_else(|| missing("--duration"))?,
         })
     }
@@ -95,7 +95,8 @@ fn parse_rate(value: &str) -> Result<u32, XtaskError> {
         .and_then(validate_rate)
 }
 
-fn validate_rate(rate: u32) -> Result<u32, XtaskError> {
+/// Accepts 1..=[`MAX_RATE`] events per second.
+pub fn validate_rate(rate: u32) -> Result<u32, XtaskError> {
     if (1..=MAX_RATE).contains(&rate) {
         return Ok(rate);
     }
@@ -161,72 +162,16 @@ impl OutboxReport {
     }
 }
 
-/// Inserts `rate` events per second for `duration`, in one batch every 10 ms. A batch that
-/// commits late does not delay the schedule: the next batches catch up.
-pub async fn run(args: &OutboxArgs, policy: TargetPolicy) -> Result<OutboxReport, XtaskError> {
-    let rate = u64::from(validate_rate(args.rate)?);
-    let database = check_target(&args.db_url, policy)?;
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(args.db_url.as_str())
-        .await
-        .map_err(|err| bench_error(format!("connecting to `{database}` failed: {err}")))?;
-    let result = inject(&pool, rate, args.duration).await;
-    pool.close().await;
-    let (inserted, elapsed) = result?;
-    Ok(OutboxReport {
-        database,
-        inserted,
-        elapsed,
-    })
+/// Time between two injected batches.
+pub const TICK_PERIOD: Duration = Duration::from_millis(1000 / TICKS_PER_SECOND);
+
+/// Number of batches in `duration`.
+pub fn tick_count(duration: Duration) -> Result<u64, XtaskError> {
+    u64::try_from(duration.as_nanos() / TICK_PERIOD.as_nanos()).map_err(bench_error)
 }
 
-async fn inject(
-    pool: &PgPool,
-    rate: u64,
-    duration: Duration,
-) -> Result<(u64, Duration), XtaskError> {
-    let period = Duration::from_secs(1) / TICKS_PER_SECOND;
-    let ticks = u64::try_from(duration.as_nanos() / period.as_nanos()).map_err(bench_error)?;
-    let org_id = Uuid::from(ulid::Ulid::new());
-    let team_id = Uuid::from(ulid::Ulid::new());
-    let start = Instant::now();
-    let mut ticker = interval_at(start, period);
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Burst);
-    let mut inserted = 0u64;
-    for tick in 1..=ticks {
-        ticker.tick().await;
-        let due = tick * rate / u64::from(TICKS_PER_SECOND);
-        if due > inserted {
-            insert_batch(pool, due - inserted, org_id, team_id).await?;
-            inserted = due;
-        }
-    }
-    Ok((inserted, start.elapsed()))
-}
-
-async fn insert_batch(
-    pool: &PgPool,
-    size: u64,
-    org_id: Uuid,
-    team_id: Uuid,
-) -> Result<(), XtaskError> {
-    let event_ids: Vec<Uuid> = (0..size).map(|_| Uuid::from(ulid::Ulid::new())).collect();
-    let metadata: Vec<Value> = event_ids
-        .iter()
-        .map(|event_id| json!({"bench": METADATA_TAG, "event_id": event_id.to_string()}))
-        .collect();
-    sqlx::query!(
-        r#"INSERT INTO event_outbox (event_id, kind, org_id, team_id, metadata)
-           SELECT e.event_id, 'usage', $2, $3, e.metadata
-             FROM unnest($1::uuid[], $4::jsonb[]) AS e(event_id, metadata)"#,
-        &event_ids,
-        org_id,
-        team_id,
-        &metadata,
-    )
-    .execute(pool)
-    .await
-    .map_err(|err| bench_error(format!("outbox insert failed: {err}")))?;
-    Ok(())
+/// Events that must have been inserted once batch `tick` (1-based) is done. Cumulative, so a
+/// late batch is caught up by the next ones instead of shifting the schedule.
+pub fn due_after(tick: u64, rate: u32) -> u64 {
+    tick * u64::from(rate) / TICKS_PER_SECOND
 }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ::xtask::bench_outbox::{self, OutboxArgs, TargetPolicy, check_target};
+use ::xtask::bench_outbox::{DEFAULT_RATE, OutboxArgs, TargetPolicy, check_target};
 use ::xtask::bench_upstream;
 use ::xtask::k6_quantiles;
 use ::xtask::ttfb_probe::{ProbeArgs, ProbeConfig, run, samples_path, write_report};
@@ -18,6 +18,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use litellm_test_suite::dist_dir;
+use litellm_test_suite::outbox_injector;
 use litellm_test_suite::pg::TestDb;
 use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
@@ -472,6 +473,14 @@ fn bench_outbox_refuses_every_database_outside_its_policy() {
         case_db
     );
     assert!(OutboxArgs::parse(&args(&["--rate", "5000", "--duration", "1s"])).is_err());
+    let defaulted = OutboxArgs::parse(&args(&[
+        "--db-url",
+        "postgres://h/litellm_bench_g3",
+        "--duration",
+        "1s",
+    ]))
+    .unwrap();
+    assert_eq!(defaulted.rate, DEFAULT_RATE);
     let no_secret = OutboxArgs::parse(&args(&["--db-url", "not a url s3cret-pw"]))
         .err()
         .unwrap();
@@ -487,13 +496,25 @@ async fn bench_outbox_inserts_at_the_target_rate() {
         duration: Duration::from_secs(1),
     };
     assert!(
-        bench_outbox::run(&outbox, TargetPolicy::BenchDatabase)
+        outbox_injector::run(&outbox, TargetPolicy::BenchDatabase)
             .await
             .is_err(),
         "the command-line policy must refuse a test database"
     );
+    let refused = tokio::process::Command::new(env!("CARGO_BIN_EXE_bench_outbox"))
+        .args(["--db-url", &db.url(), "--rate", "500", "--duration", "1s"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !refused.status.success(),
+        "the binary must refuse a test database"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains(db.name()), "{stderr}");
+    assert!(!stderr.contains(&db.url()), "{stderr}");
 
-    let report = bench_outbox::run(&outbox, TargetPolicy::OwnedTestCase)
+    let report = outbox_injector::run(&outbox, TargetPolicy::OwnedTestCase)
         .await
         .unwrap();
     assert_eq!(report.database, db.name());
