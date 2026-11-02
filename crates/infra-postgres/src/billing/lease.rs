@@ -17,7 +17,8 @@ use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros};
 /// One statement: the request's operations still held under `lease` (dispatched, same owner and
 /// generation) and its reserved operations not yet dispatched (no owner: attached operations
 /// admitted with the request) are locked in id order and get `lease_until = clock_timestamp() +
-/// ttl` (D7). `LeaseLost` when nothing was renewed or any of the operations carries a later
+/// ttl` (D7). A reserved operation is renewed only when one of `ops` of the same request carries
+/// the lease, so a gateway can never keep another request's reservation alive. `LeaseLost` when nothing was renewed or any of the operations carries a later
 /// generation (taken over by recovery or a resolution).
 pub(super) async fn renew(
     pool: &PgPool,
@@ -36,7 +37,10 @@ pub(super) async fn renew(
              SELECT id FROM billing_operations
               WHERE id = ANY($1)
                 AND ((state = 'dispatched' AND lease_generation = $2 AND lease_owner = $3)
-                     OR (state = 'reserved' AND lease_owner IS NULL))
+                     OR (state = 'reserved' AND lease_owner IS NULL
+                         AND request_id IN (SELECT request_id FROM billing_operations
+                                             WHERE id = ANY($1) AND lease_owner = $3
+                                               AND lease_generation = $2)))
               ORDER BY id
                 FOR UPDATE),
            up AS (

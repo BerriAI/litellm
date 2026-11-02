@@ -56,4 +56,9 @@ impl PgHealthReceiver {
     pub fn last_recovery(&self) -> Option<Instant> {
         self.0.borrow().last_recovery
     }
+
+    /// Whether the latest probe result is `Ok`.
+    pub fn is_healthy(&self) -> bool {
+        self.0.borrow().health == PostgresHealth::Ok
+    }
 }

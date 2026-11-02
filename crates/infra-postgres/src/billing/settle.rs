@@ -480,12 +480,16 @@ fn decide(row: OpRow, item: Item, presented: u64) -> Result<Decision, BillingErr
         }),
     };
     // A writer whose lease was taken over is fenced whatever it attempts (§8.7.1): a worker
-    // settling an operation recovery made uncertain learns that its generation is stale. A
-    // writer presenting no lease (generation 0) gets the transition's verdict first.
+    // settling an operation recovery made uncertain learns that its generation is stale. Any
+    // other mismatch (no lease presented, or a lease newer than the operation's, such as a
+    // batch lease over an attached operation still reserved) gets the transition's verdict first.
     let current = u64::try_from(row.lease_generation)
         .map_err(|_| persistence(DbError::IntegerOutOfRange("lease_generation")))?;
     match fencing(Some(from), &item.event) {
-        Fencing::LeaseGeneration if presented != current && (step.is_ok() || presented != 0) => {
+        Fencing::LeaseGeneration
+            if presented != current
+                && (step.is_ok() || (presented != 0 && presented < current)) =>
+        {
             return Err(BillingError::StaleGeneration { presented, current });
         }
         Fencing::LeaseGeneration | Fencing::None | Fencing::EvidenceOnly => {}

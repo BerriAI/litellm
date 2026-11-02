@@ -233,14 +233,14 @@ async fn ack_loss_replay_and_recovery_race_settle_once() {
         let usage = gpt4o_usage();
         let cost = gpt4o_cost(&l, &usage, at);
         // 8 retries of the original worker race 8 recovery submissions of the same evidence.
-        let submissions = (0..16).map(|i| {
-            let source = if i % 2 == 0 { "worker" } else { "recovery" };
+        let evidence = serde_json::json!({ "upstream_usage": usage.clone() });
+        let submissions = (0..16).map(|_| {
             l.repo.submit_evidence(
                 op,
                 SettlementBasis::Authoritative,
                 llm_detail(&l, deployment, usage.clone()),
                 cost.clone(),
-                serde_json::json!({ "source": source }),
+                evidence.clone(),
             )
         });
         let outcomes: Vec<SettleOutcome> = join_all(submissions)
@@ -936,6 +936,131 @@ async fn resolution_refuses_a_dispatched_operation_even_with_an_expired_lease() 
         );
         assert_eq!(lease_row(&l, op).await.0, 1);
         assert_eq!(l.state(op).await, "dispatched");
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn no_takeover_while_pg_unhealthy() {
+    bounded(async {
+        let l = Ledger::open("app_recovery_pg_unhealthy", 2).await;
+        let repo = repo_with(&l, TTL);
+        let (feed, health) = PgHealthFeed::channel();
+        // The probe fails before anything is dispatched and never reports `Ok` meanwhile.
+        feed.send(PostgresHealth::ProbeFailed("timeout".to_owned()));
+        assert!(!health.is_healthy());
+        let recovery = Recovery::start(repo.clone(), health, TTL, 100, INTERVAL);
+        let deployment = l.deployment().await;
+        let (dispatched, _, _) = dispatched_on(&repo, &l, "0.50", deployment).await;
+        let reserved = repo
+            .admit(batch_on(&l, "0.20", deployment))
+            .await
+            .unwrap()
+            .ops[0]
+            .id;
+        // Past the startup grace and one full TTL past the lease's expiry: the reserved one is
+        // cancelled, the dispatched one is left to its worker while PostgreSQL looks unavailable.
+        wait_state(&l, reserved, "cancelled", Duration::from_secs(6)).await;
+        tokio::time::sleep(TTL * 2).await;
+        assert_eq!(l.state(dispatched).await, "dispatched");
+        assert_eq!(lease_row(&l, dispatched).await.0, 1);
+        // The recovery is observed: one more TTL of grace, then the take-over.
+        feed.send(PostgresHealth::Ok);
+        let recovered = Instant::now();
+        wait_state(&l, dispatched, "uncertain", Duration::from_secs(6)).await;
+        assert!(recovered.elapsed() >= TTL, "{:?}", recovered.elapsed());
+        recovery.stop().await;
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn renew_is_scoped_to_the_leases_request() {
+    bounded(async {
+        let l = Ledger::open("app_recovery_renew_scope", 2).await;
+        let repo = repo_with(&l, Duration::from_secs(600));
+        let deployment = l.deployment().await;
+        let (mine, _, lease) = dispatched_on(&repo, &l, "0.50", deployment).await;
+        // A reserved operation of another request.
+        let foreign = repo
+            .admit(batch_on(&l, "0.20", deployment))
+            .await
+            .unwrap()
+            .ops[0]
+            .id;
+        let until = |op: OperationId| {
+            let pool = l.pool.clone();
+            async move {
+                sqlx::query_scalar!(
+                    r#"SELECT (extract(epoch FROM lease_until) * 1000000)::bigint AS "us!"
+                         FROM billing_operations WHERE id = $1"#,
+                    to_uuid(op.ulid())
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let foreign_before = until(foreign).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let renewed = repo.renew(&[mine, foreign], lease).await.unwrap();
+        assert_eq!(renewed.as_microsecond(), until(mine).await);
+        assert_eq!(until(foreign).await, foreign_before);
+        // Alone, another request's reservation renews nothing.
+        assert_eq!(
+            repo.renew(&[foreign], lease).await.unwrap_err(),
+            BillingError::LeaseLost
+        );
+        assert_eq!(until(foreign).await, foreign_before);
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn settling_a_still_reserved_attached_op_is_an_invalid_transition() {
+    bounded(async {
+        let l = Ledger::open("app_recovery_reserved_attached_settle", 2).await;
+        let deployment = l.deployment().await;
+        let mut batch = batch_on(&l, "0.30", deployment);
+        let mut post = l.op(batch.request_id, 0, "0.05", ChargePolicy::Billable);
+        post.key.slot = Slot(1);
+        post.role = OperationRole::Attached(AttachedRole::GuardrailPost);
+        post.resource = ResourceRef::Guardrail(GuardrailId::new(Ulid::new()));
+        batch.ops.push(post);
+        let admitted = l.repo.admit(batch).await.unwrap();
+        let (primary, attached) = (admitted.ops[0].id, admitted.ops[1].id);
+        let lease = l
+            .repo
+            .dispatch(&[primary], InstanceId::new(Ulid::new()))
+            .await
+            .unwrap()
+            .lease;
+        // The batch lease (generation 1) is newer than the reserved op's (0): not a take-over.
+        let err = l
+            .repo
+            .settle(SettlementBatch {
+                lease: Some(lease),
+                items: vec![settlement(
+                    &l,
+                    attached,
+                    Money::ZERO,
+                    SettlementBasis::Authoritative,
+                )],
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BillingError::InvalidTransition {
+                from: "reserved",
+                event: "settle"
+            }
+        );
+        assert_eq!(l.state(attached).await, "reserved");
         l.close().await;
     })
     .await;
