@@ -29,10 +29,12 @@ pub enum CredentialKind {
     IntegrationSecret,
     TlsClient,
     DatabricksOauth,
+    IdentitySecret,
+    SamlSpKeypair,
 }
 
 impl CredentialKind {
-    pub const ALL: [CredentialKind; 14] = [
+    pub const ALL: [CredentialKind; 16] = [
         Self::ApiKey,
         Self::Aws,
         Self::GcpServiceAccount,
@@ -47,6 +49,8 @@ impl CredentialKind {
         Self::IntegrationSecret,
         Self::TlsClient,
         Self::DatabricksOauth,
+        Self::IdentitySecret,
+        Self::SamlSpKeypair,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -65,6 +69,8 @@ impl CredentialKind {
             Self::IntegrationSecret => "integration_secret",
             Self::TlsClient => "tls_client",
             Self::DatabricksOauth => "databricks_oauth",
+            Self::IdentitySecret => "identity_secret",
+            Self::SamlSpKeypair => "saml_sp_keypair",
         }
     }
 }
@@ -200,6 +206,19 @@ pub struct DatabricksOauthPayload {
     pub client_secret: SecretField,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentitySecretPayload {
+    pub secret: SecretField,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SamlSpKeypairPayload {
+    pub private_key_pem: SecretField,
+    pub certificate_chain_pem: String,
+}
+
 /// Decrypted credential content; one variant per [`CredentialKind`]. Deserialize-only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialPayload {
@@ -217,6 +236,8 @@ pub enum CredentialPayload {
     IntegrationSecret(IntegrationSecretPayload),
     TlsClient(TlsClientPayload),
     DatabricksOauth(DatabricksOauthPayload),
+    IdentitySecret(IdentitySecretPayload),
+    SamlSpKeypair(SamlSpKeypairPayload),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -330,6 +351,8 @@ pub fn parse_payload(
             require_https(&p.host, "host")?;
             CredentialPayload::DatabricksOauth(p)
         }
+        CredentialKind::IdentitySecret => CredentialPayload::IdentitySecret(from_json(json)?),
+        CredentialKind::SamlSpKeypair => CredentialPayload::SamlSpKeypair(from_json(json)?),
     };
     Ok(payload)
 }
@@ -354,6 +377,8 @@ impl CredentialPayload {
             Self::IntegrationSecret(p) => p.values.values().collect(),
             Self::TlsClient(p) => vec![&p.private_key_pem],
             Self::DatabricksOauth(p) => vec![&p.client_secret],
+            Self::IdentitySecret(p) => vec![&p.secret],
+            Self::SamlSpKeypair(p) => vec![&p.private_key_pem],
         }
     }
 
