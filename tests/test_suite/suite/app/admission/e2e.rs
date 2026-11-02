@@ -16,11 +16,11 @@ use litellm_app::admission::{
     AdmissionConfig, AdmissionFailure, AdmissionParts, AdmissionService, AdmissionShape, CallPlan,
     PlannedOp, SettleError, SettleRetry,
 };
-use litellm_app::auth::{AuthConfig, Principal};
+use litellm_app::auth::{AuthConfig, KeyAdmission, Principal};
 use litellm_app::end_users::EndUserCache;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::scopes::AllowedModels;
-use litellm_domain::authz::{Caller, KeyScope};
+use litellm_domain::authz::{AuthMethod, Caller, KeyScope};
 use litellm_domain::billing::{
     AttachedRole, BillingEvent, ChargePolicy, OperationRole, SettlementBasis, SettlementContract,
     Slot, UsageOrigin,
@@ -1246,7 +1246,7 @@ async fn model_not_allowed_and_blocked_are_rejected_before_redis() {
             .unwrap_err();
         assert_eq!(failure, AdmissionFailure::ModelNotAllowed);
         let blocked = altered(&p, |p| {
-            p.facts.key.allowed_models = AllowedModels::Inherit;
+            p.facts.key.as_mut().unwrap().allowed_models = AllowedModels::Inherit;
             p.facts.team.blocked = true;
         });
         let failure = s
@@ -1273,16 +1273,17 @@ async fn rejected_principal_creates_no_end_user() {
         let p = s.principal().await;
         let rejected = [
             (
-                altered(&p, |p| p.facts.key.blocked = true),
+                altered(&p, |p| p.facts.key.as_mut().unwrap().blocked = true),
                 AdmissionFailure::Blocked(s.key_scope()),
             ),
             (
-                altered(&p, |p| p.facts.key.expired = true),
+                altered(&p, |p| p.facts.key.as_mut().unwrap().expired = true),
                 AdmissionFailure::Expired(s.key_scope()),
             ),
             (
                 altered(&p, |p| {
-                    p.facts.key.allowed_models = AllowedModels::Only(BTreeSet::new());
+                    p.facts.key.as_mut().unwrap().allowed_models =
+                        AllowedModels::Only(BTreeSet::new());
                 }),
                 AdmissionFailure::ModelNotAllowed,
             ),
@@ -1418,7 +1419,7 @@ async fn ticket_drop_cleans_permits() {
 }
 
 /// Task 19 carry: `authorize(Inference)` on the principal is a second layer behind the scope
-/// check of `authenticate`.
+/// check of `authenticate_key`.
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn inference_scope_is_authorized_again() {
@@ -1640,6 +1641,51 @@ async fn admission_rechecks_team_liveness() {
     .await;
 }
 
+/// E-T9p-1 ②, R-7: a principal without a key (`key` and `facts.key` absent, an external caller)
+/// is still held to its team's limits, at the gate precheck and at admission.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn keyless_principal_is_held_to_team_rate_limit() {
+    bounded(async {
+        let s = Stack::open("adm_keyless_team_rpm", Setup::default()).await;
+        let p = s.principal().await;
+        let keyless = altered(&p, |p| {
+            p.key = None;
+            p.facts.key = None;
+            p.key_admission = KeyAdmission::default();
+            p.via = AuthMethod::Jwt {
+                provider: litellm_domain::ids::IdentityProviderId::new(ulid::Ulid::new()),
+            };
+            p.subject.caller = Caller::External {
+                user: p.user,
+                method: p.via,
+                scopes: BTreeSet::from([KeyScope::Inference]),
+            };
+            p.facts.team.policy = Some(policy(None, Some(rates(Some(0), None, None))));
+        });
+        for shape in [AdmissionShape::CALL, AdmissionShape::COUNT_TOKENS] {
+            let gate = s.service.gate(&keyless, shape).await.unwrap_err();
+            let AdmissionFailure::RateLimited(r) = &gate else {
+                panic!("{gate:?}");
+            };
+            assert_eq!((&r.scope, r.limit_is_zero), (&s.team_scope(), true));
+        }
+        let admit = s
+            .service
+            .admit(&keyless, AdmissionShape::CALL, s.plan(None))
+            .await
+            .unwrap_err();
+        let AdmissionFailure::RateLimited(r) = &admit else {
+            panic!("{admit:?}");
+        };
+        assert_eq!(r.scope, s.team_scope());
+        assert_eq!(s.counters(&s.team_scope()).await, (0, 0, 0));
+        assert_eq!(s.operations().await, 0);
+        s.close().await;
+    })
+    .await;
+}
+
 /// E-T18-1: the 429 fields P3 writes (`limit_is_zero`, `retry_after`, `reset_at` = rejection
 /// time + `retry_after`, the headers and the v3 message).
 #[tokio::test]
@@ -1649,7 +1695,8 @@ async fn zero_limit_and_reset_at_are_reported() {
         let s = Stack::open("adm_rate_fields", Setup::default()).await;
         let p = s.principal().await;
         let zero = altered(&p, |p| {
-            p.facts.key.policy = Some(policy(None, Some(rates(Some(0), None, None))));
+            p.facts.key.as_mut().unwrap().policy =
+                Some(policy(None, Some(rates(Some(0), None, None))));
         });
         let failure = s
             .service
@@ -1665,7 +1712,8 @@ async fn zero_limit_and_reset_at_are_reported() {
         );
         assert_eq!(failure.code(), "limit_is_zero");
         let one = altered(&p, |p| {
-            p.facts.key.policy = Some(policy(None, Some(rates(Some(1), None, None))));
+            p.facts.key.as_mut().unwrap().policy =
+                Some(policy(None, Some(rates(Some(1), None, None))));
         });
         let t = s
             .service
@@ -2180,7 +2228,7 @@ async fn rate_limits_name_the_rejecting_dimension() {
         let p = s.principal().await;
         let with_rates = |rate: RateLimits| {
             altered(&p, |p| {
-                p.facts.key.policy = Some(policy(None, Some(rate)));
+                p.facts.key.as_mut().unwrap().policy = Some(policy(None, Some(rate)));
             })
         };
         let tokens = with_rates(rates(None, Some(100), None));
@@ -2757,8 +2805,8 @@ async fn rotation_keeps_the_key_budget_and_counters_of_its_lineage() {
                 .await
                 .unwrap();
         let successor = s.running.auth(&next.secret).await.unwrap();
-        assert_eq!(successor.key, next.key);
-        assert_eq!(successor.facts.key.scope, s.key_scope());
+        assert_eq!(successor.key, Some(next.key));
+        assert_eq!(successor.facts.key.as_ref().unwrap().scope, s.key_scope());
         let failure = s
             .service
             .admit(&successor, AdmissionShape::CALL, s.plan(None))
@@ -3056,12 +3104,13 @@ async fn state_changes_never_revert_a_lineage_limit_edit() {
         let predecessor = s
             .running
             .auth_until(&s.key.secret, Duration::from_secs(5), |r| {
-                r.as_ref().is_ok_and(|p| p.facts.key.policy_version == 2)
+                r.as_ref()
+                    .is_ok_and(|p| p.facts.key.as_ref().unwrap().policy_version == 2)
             })
             .await
             .unwrap();
         assert_eq!(
-            predecessor.facts.key.policy,
+            predecessor.facts.key.as_ref().unwrap().policy,
             Some(policy(Some(monthly("0.03")), None))
         );
         let failure = s

@@ -132,7 +132,7 @@ fn set(ids: &[ModelGroupId]) -> Option<BTreeSet<ModelGroupId>> {
 
 fn principal() -> PrincipalFacts {
     PrincipalFacts {
-        key: facts(ScopeKind::Key, "k1", Some(rpm_policy(10))),
+        key: Some(facts(ScopeKind::Key, "k1", Some(rpm_policy(10)))),
         project: None,
         team: facts(ScopeKind::Team, "t1", Some(rpm_policy(100))),
         membership: None,
@@ -194,7 +194,7 @@ fn scopes_are_ordered_and_model_scopes_added() {
 fn model_scope_is_added_for_a_rate_only_entry() {
     let g = mg(1);
     let mut p = principal();
-    p.key.policy = Some(LimitPolicy {
+    p.key.as_mut().unwrap().policy = Some(LimitPolicy {
         resource_rates: BTreeMap::from([(ResourceRef::ModelGroup(g), RateLimits::default())]),
         ..LimitPolicy::default()
     });
@@ -246,7 +246,7 @@ fn blocked_team_rejects() {
 #[test]
 fn expired_key_rejects() {
     let mut p = principal();
-    p.key.expired = true;
+    p.key.as_mut().unwrap().expired = true;
     p.team.blocked = true;
     assert_eq!(
         admission_scopes(&p, mg(1)),
@@ -294,11 +294,11 @@ fn allowed_models_intersect_and_inherit() {
     assert_eq!(allowed_models(&p), set(&[b]));
 
     // `Inherit` adds no restriction; `Only` of an empty set allows nothing.
-    p.key.allowed_models = AllowedModels::Inherit;
+    p.key.as_mut().unwrap().allowed_models = AllowedModels::Inherit;
     assert_eq!(allowed_models(&p), set(&[b]));
-    p.key.allowed_models = models(&[]);
+    p.key.as_mut().unwrap().allowed_models = models(&[]);
     assert_eq!(allowed_models(&p), set(&[]));
-    p.key.allowed_models = AllowedModels::Inherit;
+    p.key.as_mut().unwrap().allowed_models = AllowedModels::Inherit;
 
     p.tags = vec![facts(ScopeKind::Tag, "a", None)];
     p.tags[0].allowed_models = models(&[a, b]);
@@ -766,9 +766,9 @@ fn rate_limit_message_matches_v3_text() {
 #[test]
 fn owner_without_budget_or_rate_adds_no_scope() {
     let mut p = principal();
-    p.key.policy = Some(LimitPolicy::default());
+    p.key.as_mut().unwrap().policy = Some(LimitPolicy::default());
     assert_eq!(scope_names(&p, mg(1)), ["team t1", "org o1"]);
-    p.key.policy = None;
+    p.key.as_mut().unwrap().policy = None;
     assert_eq!(scope_names(&p, mg(1)), ["team t1", "org o1"]);
 }
 
@@ -990,5 +990,36 @@ fn key_tags_must_be_team_allowed_and_registered() {
     assert_eq!(
         check_key_tags(&unregistered, &[], &team, &registered),
         Err("unregistered")
+    );
+}
+
+#[test]
+fn keyless_facts_expand_scopes_from_team() {
+    let mut p = principal();
+    p.key = None;
+    p.project = Some(facts(ScopeKind::Project, "p1", Some(rpm_policy(1))));
+    p.membership = Some(facts(ScopeKind::Membership, "m1", Some(rpm_policy(1))));
+    p.end_user = Some(facts(ScopeKind::EndUser, "e1", Some(rpm_policy(1))));
+    p.tags = vec![facts(ScopeKind::Tag, "a", Some(rpm_policy(1)))];
+    assert_eq!(
+        scope_names(&p, mg(1)),
+        [
+            "project p1",
+            "team t1",
+            "membership m1",
+            "org o1",
+            "end_user e1",
+            "tag a"
+        ]
+    );
+    p.project = None;
+    p.membership = None;
+    p.end_user = None;
+    p.tags = Vec::new();
+    assert_eq!(scope_names(&p, mg(1)), ["team t1", "org o1"]);
+    p.team.allowed_models = models(&[mg(2)]);
+    assert_eq!(
+        admission_scopes(&p, mg(1)),
+        Err(ScopeRejection::ModelNotAllowed)
     );
 }

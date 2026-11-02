@@ -311,7 +311,10 @@ where
     async fn actor_owns(&self, actor: &Actor, owner: &KeyOwner) -> Result<bool, KeyError> {
         match (owner, &actor.subject.caller) {
             (KeyOwner::User(user), _) => Ok(caller_user(actor) == Some(*user)),
-            (KeyOwner::ServiceAccount(..), Caller::Session { .. } | Caller::MasterKey) => Ok(false),
+            (
+                KeyOwner::ServiceAccount(..),
+                Caller::Session { .. } | Caller::External { .. } | Caller::MasterKey,
+            ) => Ok(false),
             (KeyOwner::ServiceAccount(sa, _), Caller::Key { key, .. }) => {
                 match self.repo.load(*key).await {
                     Ok(caller) => {
@@ -479,6 +482,7 @@ fn caller_user(actor: &Actor) -> Option<UserId> {
     match actor.subject.caller {
         Caller::Session { user } => Some(user),
         Caller::Key { owner_user, .. } => owner_user,
+        Caller::External { user, .. } => user,
         Caller::MasterKey => None,
     }
 }
@@ -526,6 +530,10 @@ fn idempotency_key(
     let principal_id = match &actor.subject.caller {
         Caller::Session { user } => format!("user:{user}"),
         Caller::Key { key, .. } => format!("key:{key}"),
+        Caller::External {
+            user: Some(user), ..
+        } => format!("user:{user}"),
+        Caller::External { user: None, .. } => format!("external:{}", actor.audit_id),
         Caller::MasterKey => "master_key".to_owned(),
     };
     // The digest covers the operation and its target key, so one idempotency key reused for

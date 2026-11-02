@@ -1133,7 +1133,7 @@ where
             ..Target::default()
         };
         if let Decision::Deny(reason) = authorize(&p.subject, &Action::Inference, &target) {
-            tracing::info!(event = "admission_forbidden", key = %p.key, reason = ?reason);
+            tracing::info!(event = "admission_forbidden", key = p.key.as_ref().map(tracing::field::display), reason = ?reason);
             return Err(AdmissionFailure::Forbidden);
         }
         Ok(self.snapshot.load())

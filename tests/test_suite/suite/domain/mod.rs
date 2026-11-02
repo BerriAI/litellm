@@ -1,5 +1,6 @@
 mod admission;
 mod authz;
+mod authz_identity;
 mod billing;
 mod billing_p2;
 mod bound;
@@ -9,8 +10,10 @@ mod cost_apply;
 mod cost_lower;
 mod cost_rate;
 mod credential;
+mod identity;
 mod ids;
 mod keys;
+mod license;
 mod limits;
 mod models;
 mod money;

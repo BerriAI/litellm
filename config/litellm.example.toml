@@ -45,6 +45,13 @@ max_concurrent_streams = 256
 # Largest decoded header list of one request, in bytes.
 max_header_list_size = 65536
 
+[server.trusted_proxies]
+# Reverse proxies whose X-Forwarded-For entries and identity headers are believed. Empty: the
+# TCP peer is the client.
+cidrs = []
+# How many X-Forwarded-For entries are read from the right (1-8).
+xff_hops = 1
+
 [log]
 # tracing filter directive, e.g. "info" or "litellm=debug,warn". Hot-reloadable.
 level = "info"

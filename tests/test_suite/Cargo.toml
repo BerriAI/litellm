@@ -63,6 +63,7 @@ clap.workspace = true
 rand.workspace = true
 litellm-util.workspace = true
 litellm-protocol.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true

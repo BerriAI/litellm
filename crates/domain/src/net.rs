@@ -1,6 +1,9 @@
-//! Pure network address classification shared by credential validation and outbound URL policy.
+//! Pure network address rules: classification shared by credential validation and outbound URL
+//! policy, and client IP resolution through trusted proxies.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use ipnet::IpNet;
 
 /// True for addresses an outbound request must never reach on a tenant's behalf: unspecified and
 /// "this network" (0.0.0.0/8), loopback, RFC1918 private, link-local (incl. the 169.254.169.254
@@ -72,4 +75,47 @@ fn is_internal_v6(ip: Ipv6Addr) -> bool {
         || (s[0] & 0xfe00) == 0xfc00
         || (s[0] & 0xffc0) == 0xfe80
         || (s[0] & 0xff00) == 0xff00
+}
+
+/// Whether `ip` (IPv4-mapped IPv6 judged as its IPv4 address) is inside a trusted proxy range.
+pub fn is_trusted_proxy(ip: IpAddr, trusted: &[IpNet]) -> bool {
+    let ip = ip.to_canonical();
+    trusted.iter().any(|net| net.contains(&ip))
+}
+
+/// The client address behind `peer` (design §8.21.9, D4). An untrusted peer is the client.
+/// Otherwise the `X-Forwarded-For` headers, in order of appearance, form one comma-separated list
+/// read from the right: a trusted entry becomes the current hop, the first untrusted entry is the
+/// client; reaching `max_hops` entries, an unparsable or empty entry, or the end of the list
+/// returns the current hop, so nothing left of it is ever believed. Entries take the forms
+/// `1.2.3.4`, `1.2.3.4:443`, `2001:db8::1` and `[2001:db8::1]:443`.
+pub fn client_ip(peer: IpAddr, xff: &[&str], trusted: &[IpNet], max_hops: u8) -> IpAddr {
+    let peer = peer.to_canonical();
+    if !is_trusted_proxy(peer, trusted) {
+        return peer;
+    }
+    let mut current = peer;
+    let mut hops: u8 = 0;
+    for entry in xff.iter().flat_map(|header| header.split(',')).rev() {
+        if hops >= max_hops {
+            return current;
+        }
+        let Some(ip) = forwarded_entry(entry.trim()) else {
+            return current;
+        };
+        if !is_trusted_proxy(ip, trusted) {
+            return ip;
+        }
+        current = ip;
+        hops = hops.saturating_add(1);
+    }
+    current
+}
+
+fn forwarded_entry(entry: &str) -> Option<IpAddr> {
+    entry
+        .parse::<IpAddr>()
+        .or_else(|_| entry.parse::<SocketAddr>().map(|addr| addr.ip()))
+        .ok()
+        .map(|ip| ip.to_canonical())
 }

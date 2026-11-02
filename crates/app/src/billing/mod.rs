@@ -74,7 +74,7 @@ pub fn to_port_batch(
             org: p.org,
             team: p.team,
             project: p.project,
-            key: Some(p.key),
+            key: p.key,
             user: p.user,
             membership: p.membership,
             end_user,
@@ -238,10 +238,14 @@ impl<R: BillingRepo> ManualResolution<R> {
             | Caller::Key {
                 owner_user: Some(user),
                 ..
+            }
+            | Caller::External {
+                user: Some(user), ..
             } => Ok(*user),
             Caller::Key {
                 owner_user: None, ..
             }
+            | Caller::External { user: None, .. }
             | Caller::MasterKey => Err(BillingError::Forbidden),
         }
     }

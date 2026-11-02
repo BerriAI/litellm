@@ -1,14 +1,14 @@
 //! Authentication of virtual keys into principals (design §8.1; plan Task 19, D17, D18, D29,
 //! D35).
 //!
-//! [`Authenticator::authenticate`] (inference) runs a fixed order: the source IP's throttle
+//! [`Authenticator::authenticate_key`] (inference) runs a fixed order: the source IP's throttle
 //! mark (429) → format (`sk-<prefix8>-<secret32>`, else 401 without touching PostgreSQL) →
 //! snapshot freshness (503) → negative cache → principal cache → the key prefix's throttle mark
 //! (429, only on the path that reaches PostgreSQL) → one indexed lookup by hash, re-compared in
 //! constant time → state checks → the `inference` scope (403) → assembly from the key row and
 //! the snapshot's organization, team and project rows. It never compares against the master
 //! key: a master key presented for inference is an unknown credential like any other (401).
-//! [`Authenticator::authenticate_admin`] checks the IP mark first, then the master key
+//! [`Authenticator::authenticate_key_admin`] checks the IP mark first, then the master key
 //! (break-glass), and otherwise always reads the key and its owner's current roles from the
 //! database (§8.1 "管理操作按当前角色授权，不依赖过期的 Principal 角色").
 //!
@@ -22,6 +22,7 @@ pub mod bootstrap;
 mod cache;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,12 +32,13 @@ use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::admission::models::{ModelCandidate, resolve_model_group};
 use litellm_domain::admission::scopes::{AllowedModels, EntityFacts, PrincipalFacts};
 use litellm_domain::authz::{
-    Caller, KeyScope, Role, RoleGrant, RoleScope, Subject, membership_coverage,
+    AuthMethod, Caller, KeyScope, Role, RoleGrant, RoleScope, Subject, membership_coverage,
 };
 use litellm_domain::ids::{
     ApiKeyId, EventId, MembershipId, ModelGroupId, OrgId, ProjectId, TeamId, UserId,
 };
 use litellm_domain::keys::{KeyHash, KeyPrefix, ParsedKey, hash_matches, hash_token, parse_key};
+use litellm_domain::license::feature::FeatureId;
 use litellm_domain::limits::{LimitPolicy, LimitScope, ScopeKind};
 use litellm_domain::ratelimit::{LimitCheck, RetryAfter};
 use litellm_domain::state::api_key::ApiKeyState;
@@ -64,9 +66,16 @@ const MASTER_KEY_ACTOR: &str = "master_key";
 pub const MASTER_KEY_MIN_CHARS: usize = 32;
 
 /// The authenticated caller of an inference request.
+///
+/// A caller without a virtual key (JWT, introspection, webhook, trusted header; D2, R-7) has
+/// `key = None`, `facts.key = None` (no key-level limits or budgets), the default
+/// `key_admission` (the team's settings apply), `scopes = {Inference}` until the method maps
+/// its own, `subject.caller = Caller::External`, and the membership covering its user (`None`
+/// for a ServiceAccount). Such principals are cached by their method, not in the key cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Principal {
-    pub key: ApiKeyId,
+    pub key: Option<ApiKeyId>,
+    pub via: AuthMethod,
     pub org: OrgId,
     pub team: TeamId,
     pub project: Option<ProjectId>,
@@ -85,8 +94,9 @@ pub struct Principal {
 }
 
 /// A key's admission settings, read with the key (design §6.1 tag trust and end-user sources,
-/// D14 priority class) and cached and invalidated with the principal.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// D14 priority class) and cached and invalidated with the principal. The default (no key)
+/// leaves every setting to the team.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeyAdmission {
     pub allowed_tags: Vec<String>,
     pub default_tags: Vec<String>,
@@ -135,10 +145,38 @@ pub enum Credentials {
 }
 
 impl Credentials {
-    fn token(&self) -> &SecretValue {
+    pub fn token(&self) -> &SecretValue {
         match self {
             Credentials::Bearer(t) | Credentials::XApiKey(t) | Credentials::XLitellmApiKey(t) => t,
         }
+    }
+}
+
+/// Where a request came from, resolved once at the HTTP edge (D4, R-5).
+#[derive(Clone, PartialEq, Eq)]
+pub struct RequestContext {
+    /// The TCP peer.
+    pub peer: IpAddr,
+    /// The client behind the trusted proxies (`domain::net::client_ip`); the peer otherwise.
+    pub client_ip: IpAddr,
+    /// The matched route template.
+    pub route: String,
+    /// Whether the peer is a configured trusted proxy.
+    pub trusted_peer: bool,
+    /// The configured identity headers, lowercase names; empty unless `trusted_peer`.
+    pub identity_headers: BTreeMap<String, String>,
+}
+
+/// Identity header values may carry tokens, so only their names are shown.
+impl fmt::Debug for RequestContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestContext")
+            .field("peer", &self.peer)
+            .field("client_ip", &self.client_ip)
+            .field("route", &self.route)
+            .field("trusted_peer", &self.trusted_peer)
+            .field("identity_headers", &self.identity_headers.keys())
+            .finish()
     }
 }
 
@@ -164,6 +202,15 @@ pub enum AuthError {
     Validation(String),
     #[error("persistence failed: {0}")]
     Persistence(String),
+    /// 403 `license_required`: the authentication method needs an unlicensed feature.
+    #[error("license required")]
+    LicenseRequired { feature: FeatureId },
+    /// 503: an external authentication dependency failed; the request is refused (fail closed).
+    #[error("authentication unavailable")]
+    Unavailable,
+    /// 403 `csrf_failed`: a cookie-authenticated unsafe request without a matching CSRF token.
+    #[error("csrf check failed")]
+    CsrfFailed,
 }
 
 impl From<AuthRepoError> for AuthError {
@@ -231,7 +278,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
 
     /// The principal of an inference request; a key without the `inference` scope is
     /// `Forbidden` and never cached.
-    pub async fn authenticate(
+    pub async fn authenticate_key(
         &self,
         creds: &Credentials,
         source_ip: IpAddr,
@@ -266,7 +313,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
 
     /// The actor of an administrative call, with the key owner's current roles read now; the
     /// master key only in break-glass use after bootstrap (D29).
-    pub async fn authenticate_admin(
+    pub async fn authenticate_key_admin(
         &self,
         creds: &Credentials,
         source_ip: IpAddr,
@@ -606,14 +653,14 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
     let facts = PrincipalFacts {
         // The key-level budget accounts and rate-limit counters belong to the key's lineage, so
         // a rotation never starts them afresh (E-FR-1 ②).
-        key: entity(
+        key: Some(entity(
             ScopeKind::Key,
             key.lineage_root.to_string(),
             &key.limit_policy,
             key.limit_version,
             false,
             models.resolve(&key.allowed_models),
-        ),
+        )),
         project: project.map(|p| {
             entity(
                 ScopeKind::Project,
@@ -654,7 +701,8 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
         tags: Vec::new(),
     };
     Ok(Principal {
-        key: key.id,
+        key: Some(key.id),
+        via: AuthMethod::VirtualKey,
         org: key.org,
         team: key.team,
         project: key.project,
