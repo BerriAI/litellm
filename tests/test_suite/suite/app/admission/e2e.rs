@@ -16,11 +16,11 @@ use litellm_app::admission::{
     AdmissionConfig, AdmissionFailure, AdmissionParts, AdmissionService, AdmissionShape, CallPlan,
     PlannedOp, SettleError, SettleRetry,
 };
-use litellm_app::auth::{AuthConfig, Principal};
+use litellm_app::auth::{AuthConfig, KeyAdmission, Principal};
 use litellm_app::end_users::EndUserCache;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::scopes::AllowedModels;
-use litellm_domain::authz::{Caller, KeyScope};
+use litellm_domain::authz::{AuthMethod, Caller, KeyScope};
 use litellm_domain::billing::{
     AttachedRole, BillingEvent, ChargePolicy, OperationRole, SettlementBasis, SettlementContract,
     Slot, UsageOrigin,
@@ -1419,7 +1419,7 @@ async fn ticket_drop_cleans_permits() {
 }
 
 /// Task 19 carry: `authorize(Inference)` on the principal is a second layer behind the scope
-/// check of `authenticate`.
+/// check of `authenticate_key`.
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn inference_scope_is_authorized_again() {
@@ -1636,6 +1636,51 @@ async fn admission_rechecks_team_liveness() {
         );
         assert_eq!(s.operations().await, 0);
         s.counters_become(&s.team_scope(), (0, 0, 0)).await;
+        s.close().await;
+    })
+    .await;
+}
+
+/// E-T9p-1 ②, R-7: a principal without a key (`key` and `facts.key` absent, an external caller)
+/// is still held to its team's limits, at the gate precheck and at admission.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn keyless_principal_is_held_to_team_rate_limit() {
+    bounded(async {
+        let s = Stack::open("adm_keyless_team_rpm", Setup::default()).await;
+        let p = s.principal().await;
+        let keyless = altered(&p, |p| {
+            p.key = None;
+            p.facts.key = None;
+            p.key_admission = KeyAdmission::default();
+            p.via = AuthMethod::Jwt {
+                provider: litellm_domain::ids::IdentityProviderId::new(ulid::Ulid::new()),
+            };
+            p.subject.caller = Caller::External {
+                user: p.user,
+                method: p.via,
+                scopes: BTreeSet::from([KeyScope::Inference]),
+            };
+            p.facts.team.policy = Some(policy(None, Some(rates(Some(0), None, None))));
+        });
+        for shape in [AdmissionShape::CALL, AdmissionShape::COUNT_TOKENS] {
+            let gate = s.service.gate(&keyless, shape).await.unwrap_err();
+            let AdmissionFailure::RateLimited(r) = &gate else {
+                panic!("{gate:?}");
+            };
+            assert_eq!((&r.scope, r.limit_is_zero), (&s.team_scope(), true));
+        }
+        let admit = s
+            .service
+            .admit(&keyless, AdmissionShape::CALL, s.plan(None))
+            .await
+            .unwrap_err();
+        let AdmissionFailure::RateLimited(r) = &admit else {
+            panic!("{admit:?}");
+        };
+        assert_eq!(r.scope, s.team_scope());
+        assert_eq!(s.counters(&s.team_scope()).await, (0, 0, 0));
+        assert_eq!(s.operations().await, 0);
         s.close().await;
     })
     .await;

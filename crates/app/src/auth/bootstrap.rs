@@ -1,6 +1,6 @@
 //! The management bootstrap state machine (design §8.1; plan D29, D30): `uninitialized` → (the
 //! master key creates the first `platform_admin`) → `initialized`, after which the master key is
-//! break-glass only ([`Authenticator::authenticate_admin`](super::Authenticator)).
+//! break-glass only ([`Authenticator::authenticate_key_admin`](super::Authenticator)).
 
 use std::net::IpAddr;
 
