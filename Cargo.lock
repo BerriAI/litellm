@@ -1166,6 +1166,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "cryptoki"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "625cf4599c43d69a16996ce2573fc80745a0b0300c962f0bfa11d55b6cab2b2d"
+dependencies = [
+ "bitflags 2.13.2",
+ "cryptoki-sys",
+ "libloading",
+ "log",
+ "secrecy",
+]
+
+[[package]]
+name = "cryptoki-sys"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1fd850498411e4057f1cba79e6e2bc7cbe960544c1046ab46d4685c403a1121"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "ctr"
 version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2219,6 +2241,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2558,6 +2590,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-license-signer"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "cryptoki",
+ "litellm-domain",
+ "litellm-infra-license",
+ "litellm-util",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "litellm-ports"
 version = "0.1.0"
 dependencies = [
@@ -2662,6 +2708,7 @@ dependencies = [
  "litellm-infra-secrets",
  "litellm-infra-telemetry",
  "litellm-infra-tokenizer",
+ "litellm-license-signer",
  "litellm-ports",
  "litellm-protocol",
  "litellm-util",
@@ -3725,6 +3772,15 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "secrecy"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e891af845473308773346dc847b2c23ee78fe442e0472ac50e22a18a93d3ae5a"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "security-framework"
@@ -5255,6 +5311,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "ed25519-dalek",
  "futures-util",
  "hdrhistogram",
  "hex",
@@ -5263,14 +5320,20 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ipnet",
+ "jiff",
  "litellm-domain",
  "litellm-infra-catalog",
  "litellm-infra-http",
+ "litellm-infra-license",
+ "litellm-license-signer",
  "litellm-ports",
+ "litellm-util",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
  "tokio",
+ "toml",
  "ulid",
  "url",
 ]

@@ -4,6 +4,7 @@
 
 use std::process::ExitCode;
 
+use litellm_domain::license::document::KeyPurpose;
 use litellm_infra_catalog::remote::DEFAULT_CATALOG_URL;
 use xtask::XtaskError;
 use xtask::bench_upstream::serve as serve_bench_upstream;
@@ -11,6 +12,10 @@ use xtask::catalog_sync::{SyncOptions, SyncOutcome, run as run_catalog_sync};
 use xtask::db::{DbKind, reset, sqlx_prepare, target_from_env};
 use xtask::deps::{CrateGraph, cargo_metadata, check};
 use xtask::k6_quantiles::compute as compute_k6_quantiles;
+use xtask::license_keys::{
+    LicenseKeysError, SIGN_USAGE, SignArgs, VERIFY_USAGE, VerifyArgs, check as check_license_keys,
+    pin_from_env, sign as sign_license_file, verify as verify_license_file,
+};
 use xtask::repo::{FileSet, list_files, workspace_root};
 use xtask::ttfb_probe::{
     ProbeArgs, ProbeConfig, USAGE as TTFB_USAGE, run as run_ttfb_probe, write_report,
@@ -28,6 +33,8 @@ fn main() -> ExitCode {
         Some("bench-upstream") => bench_upstream_command(args.get(1..).unwrap_or_default()),
         Some("ttfb-probe") => ttfb_probe_command(args.get(1..).unwrap_or_default()),
         Some("k6-quantiles") => k6_quantiles_command(args.get(1..).unwrap_or_default()),
+        Some("license") => license_command(args.get(1..).unwrap_or_default()),
+        Some("license-keys") => license_keys_command(args.get(1..).unwrap_or_default()),
         Some(name) => {
             eprintln!("xtask: unknown subcommand `{name}`");
             ExitCode::from(2)
@@ -265,6 +272,64 @@ fn print_k6_quantiles(raw: &str) -> Result<(), XtaskError> {
     let file = std::io::BufReader::new(std::fs::File::open(raw)?);
     println!("{:#}", compute_k6_quantiles(file)?.to_json());
     Ok(())
+}
+
+fn license_command(args: &[String]) -> ExitCode {
+    let (sub, rest) = args
+        .split_first()
+        .map_or(("", args), |(sub, rest)| (sub.as_str(), rest));
+    let result = match sub {
+        "sign" => license_sign(rest, KeyPurpose::License),
+        "srl-sign" => license_sign(rest, KeyPurpose::Srl),
+        "verify" => license_verify(rest),
+        _ => Err(LicenseKeysError::Usage(format!(
+            "{SIGN_USAGE}\n{VERIFY_USAGE}"
+        ))),
+    };
+    license_finish("license", result)
+}
+
+fn license_sign(args: &[String], document: KeyPurpose) -> Result<(), LicenseKeysError> {
+    let args = SignArgs::parse(args)?;
+    let pin = pin_from_env()?;
+    sign_license_file(&workspace_root()?, &args, document, pin)?;
+    println!("wrote {}", args.out.display());
+    Ok(())
+}
+
+fn license_verify(args: &[String]) -> Result<(), LicenseKeysError> {
+    let args = VerifyArgs::parse(args)?;
+    let verified = verify_license_file(&args.envelope, &args.keys)?;
+    println!(
+        "verified {:?} envelope signed by `{}`",
+        verified.purpose, verified.key_id
+    );
+    Ok(())
+}
+
+fn license_keys_command(flags: &[String]) -> ExitCode {
+    if !matches!(flags, [flag] if flag == "--check") {
+        eprintln!("usage: xtask license-keys --check");
+        return ExitCode::from(2);
+    }
+    let result = workspace_root()
+        .map_err(LicenseKeysError::from)
+        .and_then(|root| check_license_keys(&root));
+    license_finish("license-keys", result)
+}
+
+fn license_finish(command: &str, result: Result<(), LicenseKeysError>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(LicenseKeysError::Usage(text)) => {
+            eprintln!("xtask {command}: {text}");
+            ExitCode::from(2)
+        }
+        Err(err) => {
+            eprintln!("xtask {command}: {err}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn finish(command: &str, result: Result<(), XtaskError>) -> ExitCode {

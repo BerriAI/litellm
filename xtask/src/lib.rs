@@ -8,6 +8,7 @@ pub mod catalog_sync;
 pub mod db;
 pub mod deps;
 pub mod k6_quantiles;
+pub mod license_keys;
 pub mod repo;
 pub mod ttfb_probe;
 pub mod zero_python;

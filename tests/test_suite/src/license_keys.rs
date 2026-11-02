@@ -9,6 +9,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use jiff::Timestamp;
 use litellm_domain::license::document::{KeyPurpose, signing_input};
 use litellm_infra_license::{TrustedKey, TrustedKeys};
+use litellm_license_signer::{Ed25519Signer, SignError};
 use serde::Deserialize;
 
 use crate::{SupportError, fixture_path};
@@ -105,6 +106,15 @@ impl TestKeys {
 }
 
 impl TestKey {
+    /// A signer over this key, claiming the key's fixture purpose.
+    pub fn signer(&self) -> TestSigner {
+        TestSigner {
+            key_id: self.key_id.clone(),
+            purpose: self.purpose,
+            signing_key: self.signing_key.clone(),
+        }
+    }
+
     pub fn trusted_key(&self) -> TrustedKey {
         TrustedKey {
             key_id: Cow::Owned(self.key_id.clone()),
@@ -150,4 +160,31 @@ pub fn envelope_json(format: &str, key_id: &str, payload: &[u8], signature: &[u8
     })
     .to_string()
     .into_bytes()
+}
+
+/// The test-suite implementation of the signer trait over a fixture seed (plan D9): test code
+/// only, production signs through `Pkcs11Signer`. Fields are public so a test can make the
+/// signer claim a purpose its key does not have.
+pub struct TestSigner {
+    pub key_id: String,
+    pub purpose: KeyPurpose,
+    pub signing_key: SigningKey,
+}
+
+impl Ed25519Signer for TestSigner {
+    fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    fn purpose(&self) -> KeyPurpose {
+        self.purpose
+    }
+
+    fn public_key(&self) -> [u8; 32] {
+        self.signing_key.verifying_key().to_bytes()
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<[u8; 64], SignError> {
+        Ok(self.signing_key.sign(message).to_bytes())
+    }
 }
