@@ -223,3 +223,63 @@ async fn timestamptz_round_trips_via_epoch_micros() {
     let err = ts_from_micros(i64::MAX).unwrap_err();
     assert!(err.to_string().contains(&i64::MAX.to_string()));
 }
+
+#[tokio::test]
+async fn p6_license_singletons_exist() {
+    let db = TestDb::fresh("schema_p6_license").unwrap();
+    let pool = db.pool().await.unwrap();
+    let singletons = sqlx::query!(
+        r#"SELECT (SELECT count(*) FROM deployment_identity) AS "identity!",
+                  (SELECT count(*) FROM license_clock) AS "clock!",
+                  (SELECT state FROM license_state) AS "state!",
+                  (SELECT count(*) FROM license_state) AS "states!""#
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (singletons.identity, singletons.clock, singletons.states),
+        (1, 1, 1)
+    );
+    assert_eq!(singletons.state, "community");
+
+    let usage = sqlx::query!(
+        r#"SELECT name AS "name!", value AS "value!" FROM license_usage ORDER BY name"#
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let usage: Vec<(String, i64)> = usage.into_iter().map(|r| (r.name, r.value)).collect();
+    let core: Vec<(String, i64)> = ["idp_users", "orgs", "teams", "users"]
+        .into_iter()
+        .map(|n| (n.to_owned(), 0))
+        .collect();
+    assert_eq!(usage, core);
+
+    let upserted = sqlx::query_scalar!(
+        r#"INSERT INTO license_usage (name, value) VALUES ($1, 1)
+           ON CONFLICT (name) DO UPDATE SET value = license_usage.value + 1 RETURNING value AS "value!""#,
+        "auto_router:semantic_v2"
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(upserted, 1);
+    for bad in ["auto_router:", "auto_router:Upper", "seats"] {
+        let err = sqlx::query!("INSERT INTO license_usage (name) VALUES ($1)", bad)
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert_eq!(sqlstate(err).as_deref(), Some("23514"), "{bad}");
+    }
+
+    for kind in ["license", "identity"] {
+        sqlx::query!(
+            "INSERT INTO event_outbox (event_id, kind, metadata) VALUES (gen_random_uuid(), $1, '{}')",
+            kind
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+}

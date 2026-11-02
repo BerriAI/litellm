@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (SELECT count(*) FROM deployment_identity) AS \"identity!\",\n                  (SELECT count(*) FROM license_clock) AS \"clock!\",\n                  (SELECT state FROM license_state) AS \"state!\",\n                  (SELECT count(*) FROM license_state) AS \"states!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "identity!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "clock!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "state!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "states!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "5369efccfb5f9695b49e0d495e1bdb37c921a55a37ada55869cf1db361261170"
+}
