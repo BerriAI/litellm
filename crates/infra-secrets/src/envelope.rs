@@ -21,7 +21,11 @@ fn dek_aad(kek: &KekId) -> Vec<u8> {
 }
 
 /// `nonce || AES-256-GCM(key, nonce, msg, aad)` with a fresh random nonce.
-fn seal_with(key: &[u8; KEY_LEN], aad: &[u8], msg: &[u8]) -> Result<Vec<u8>, EnvelopeError> {
+pub(crate) fn seal_with(
+    key: &[u8; KEY_LEN],
+    aad: &[u8],
+    msg: &[u8],
+) -> Result<Vec<u8>, EnvelopeError> {
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
     let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
     let sealed = cipher
@@ -34,7 +38,7 @@ fn seal_with(key: &[u8; KEY_LEN], aad: &[u8], msg: &[u8]) -> Result<Vec<u8>, Env
 }
 
 /// Inverse of [`seal_with`]; any authentication failure or truncated input is `Decrypt`.
-fn open_with(
+pub(crate) fn open_with(
     key: &[u8; KEY_LEN],
     aad: &[u8],
     sealed: &[u8],

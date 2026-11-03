@@ -30,6 +30,7 @@ pub mod admission;
 pub mod authz;
 pub mod billing;
 pub mod cache;
+pub mod continuity;
 pub mod controls;
 pub mod cost;
 pub mod credential;
