@@ -43,7 +43,9 @@ use tower::ServiceExt;
 
 use super::send;
 use crate::app::admission::e2e::Setup;
-use crate::app::inference::rig::{Rig, STUB, chat, closed_base, closed_port, public_base};
+use crate::app::inference::rig::{
+    Rig, STUB, STUB_COUNT, STUB_EMBED, TOKENIZING, chat, closed_base, closed_port, public_base,
+};
 use crate::support::bounded;
 
 const PRICED_MODEL: &str = "gpt-4o";
@@ -887,6 +889,131 @@ async fn models_list_only_accessible_and_get_hides_existence() {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert!(json_of(&body)["model_info"]["provider"].is_string());
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn embeddings_and_count_tokens_routes_answer() {
+    bounded(async {
+        let mut site = Site::open("http_embeddings", Setup::default(), 100).await;
+        let embedder = site
+            .rig
+            .group("embedder", ModelGroupKind::Exact, GroupPolicy::default())
+            .await;
+        site.rig
+            .deployment(
+                embedder,
+                STUB_EMBED,
+                closed_base(),
+                "text-embedding-3-small",
+            )
+            .await;
+        let native = site
+            .rig
+            .group("native", ModelGroupKind::Exact, GroupPolicy::default())
+            .await;
+        site.rig
+            .deployment(native, STUB_COUNT, closed_base(), "claude-x")
+            .await;
+        let estimated = site
+            .rig
+            .group("estimated", ModelGroupKind::Exact, GroupPolicy::default())
+            .await;
+        site.rig
+            .deployment(estimated, TOKENIZING, closed_base(), "mistral-small-latest")
+            .await;
+        site.rig.publish().await;
+        let key = site.key();
+        let embed = json!({ "model": "embedder", "input": ["1", "2"] });
+        for path in ["/v1/embeddings", "/embeddings"] {
+            let (status, headers, body) = send(&site.app, post_json(path, Some(key), &embed)).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(header_of(&headers, "x-litellm-model-group"), "embedder");
+            assert!(header_of(&headers, "x-request-id").starts_with("req_"));
+            let body = json_of(&body);
+            assert_eq!(body["object"], "list");
+            assert_eq!(body["data"].as_array().unwrap().len(), 2);
+            assert_eq!(body["data"][1]["index"], 1);
+        }
+        for path in [
+            "/openai/deployments/embedder/embeddings",
+            "/engines/embedder/embeddings",
+        ] {
+            let (status, _, _) = send(
+                &site.app,
+                post_json(path, Some(key), &json!({ "input": ["1"] })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            let (status, _, body) = send(
+                &site.app,
+                post_json(
+                    path,
+                    Some(key),
+                    &json!({ "model": "other", "input": ["1"] }),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(json_of(&body)["error"]["type"], "invalid_request_error");
+        }
+        let (status, _, _) = send(&site.app, post_json("/v1/embeddings", None, &embed)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, body) = send(
+            &site.app,
+            post_json(
+                "/v1/embeddings",
+                Some(key),
+                &json!({ "model": "embedder", "input": [] }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_of(&body)["error"]["type"], "invalid_request_error");
+
+        let count = |model: &str| {
+            post_json(
+                "/v1/messages/count_tokens",
+                Some(key),
+                &json!({ "model": model, "messages": [{ "role": "user", "content": "hello" }] }),
+            )
+        };
+        let (status, headers, body) = send(&site.app, count("native")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&body)["input_tokens"], 42);
+        assert!(
+            headers.get("x-litellm-token-count").is_none(),
+            "an exact count is not marked"
+        );
+        let (status, headers, body) = send(&site.app, count("estimated")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_of(&headers, "x-litellm-token-count"), "estimated");
+        assert!(json_of(&body)["input_tokens"].as_u64().unwrap() > 0);
+        let (status, _, body) = send(&site.app, count("nobody")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            json_of(&body)["type"],
+            "error",
+            "count_tokens speaks the Anthropic error shape"
+        );
+        let (status, _, _) = send(
+            &site.app,
+            post_json(
+                "/v1/messages/count_tokens",
+                None,
+                &json!({ "model": "native" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            site.rig.stack.operations().await,
+            4,
+            "only the embeddings were billed"
+        );
         site.close().await;
     })
     .await;

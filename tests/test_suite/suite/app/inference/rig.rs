@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -111,7 +111,9 @@ impl CredentialResolver for Keys {
         request_key: Option<&'a SecretValue>,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, AppError>> {
         let key = request_key.map_or_else(|| SecretValue::new(PROVIDER_KEY), Clone::clone);
-        let credentials = if deployment.provider == STUB || deployment.provider == STUB_MESSAGES {
+        let credentials = if [STUB, STUB_MESSAGES, STUB_EMBED, STUB_COUNT]
+            .contains(&deployment.provider.as_str())
+        {
             Some(ResolvedCredentials::None)
         } else {
             self.0
@@ -380,6 +382,8 @@ pub(crate) struct Rig {
     pub(in crate::app) svc: Arc<PipelineServices<Api>>,
     pub(crate) stub: Arc<StubChat>,
     pub(in crate::app) stub_messages: Arc<StubMessages>,
+    pub(in crate::app) stub_embed: Arc<StubEmbeddings>,
+    pub(in crate::app) stub_count: Arc<StubCount>,
     pub(in crate::app) cache_slot: Arc<Mutex<Option<CachedResponse>>>,
     pub(in crate::app) cache_reuse: Arc<AtomicBool>,
     pub(in crate::app) settle_retries: Arc<AtomicU64>,
@@ -452,6 +456,26 @@ impl Rig {
         plugins: Vec<PluginBinding>,
         stream_write_timeout: Duration,
     ) -> Rig {
+        Rig::open_tuned(
+            case,
+            setup,
+            allow_fault_injection,
+            plugins,
+            stream_write_timeout,
+            |_| {},
+        )
+        .await
+    }
+
+    /// As [`Rig::open_timed`], with `tune` applied to the pipeline's settings.
+    pub(in crate::app) async fn open_tuned(
+        case: &str,
+        setup: Setup,
+        allow_fault_injection: bool,
+        plugins: Vec<PluginBinding>,
+        stream_write_timeout: Duration,
+        tune: impl FnOnce(&mut InferenceConfig),
+    ) -> Rig {
         let mut stack = Stack::open(case, setup).await;
         stack.running.caught_up(&stack.fx).await;
         let handle = stack.running.handle.clone();
@@ -469,11 +493,19 @@ impl Rig {
         let clock = Arc::new(SystemClock);
         let stub = Arc::new(StubChat::default());
         let stub_messages = Arc::new(StubMessages::default());
+        let stub_embed = Arc::new(StubEmbeddings::default());
+        let stub_count = Arc::new(StubCount::default());
         let providers = Arc::new(
             ProviderRegistry::new(
                 IDS.map(|id| adapter(id, &handle).ports())
                     .into_iter()
-                    .chain([stub.ports(), stub_messages.ports()]),
+                    .chain([
+                        stub.ports(),
+                        stub_messages.ports(),
+                        stub_embed.ports(),
+                        stub_count.ports(),
+                        tokenizing_adapter(&handle).ports(),
+                    ]),
             )
             .unwrap(),
         );
@@ -515,6 +547,15 @@ impl Rig {
             "o200k_base",
             Arc::new(TiktokenTokenizer::new(Encoding::O200kBase).unwrap()) as Arc<_>,
         )]);
+        let mut cfg = InferenceConfig {
+            allow_fault_injection,
+            estimate_tokenizer: "o200k_base",
+            plugin_policy_version: 1,
+            stream_write_timeout,
+            embeddings_max_inputs: 2048,
+            part_concurrency: std::num::NonZeroUsize::new(8).unwrap_or(std::num::NonZeroUsize::MIN),
+        };
+        tune(&mut cfg);
         let svc = PipelineServices {
             auth: ApiAuthenticator::new(stack.running.authenticator()),
             admission: Arc::new(Admission {
@@ -548,12 +589,7 @@ impl Rig {
                     .map(|id| ((*id).to_owned(), adapter(id, &stack.running.handle)))
                     .collect(),
             )),
-            cfg: InferenceConfig {
-                allow_fault_injection,
-                estimate_tokenizer: "o200k_base",
-                plugin_policy_version: 1,
-                stream_write_timeout,
-            },
+            cfg,
         };
         let svc = Arc::new(svc);
         Rig {
@@ -562,6 +598,8 @@ impl Rig {
             sealer,
             stub,
             stub_messages,
+            stub_embed,
+            stub_count,
             cache_slot,
             cache_reuse,
             settle_retries,
@@ -1494,5 +1532,360 @@ impl Rig {
     /// The limiter the authenticator and admission count on.
     pub(crate) fn limiter(&self) -> Arc<RedisLimiter> {
         Arc::clone(&self.stack.limiter)
+    }
+}
+
+/// A Mistral-shaped compat adapter whose input is counted with a public tokenizer, so that its
+/// deployments report `Capabilities::tokenizer`.
+fn tokenizing_adapter(snapshot: &SnapshotHandle) -> CompatAdapter {
+    let text = litellm_infra_providers_compat::BUILTIN_SPECS
+        .iter()
+        .find(|(id, _)| *id == "mistral")
+        .map(|(_, text)| {
+            text.replace("id = \"mistral\"", "id = \"tokmistral\"")
+                .replace(
+                    "input = \"context_window\"",
+                    "input = \"tokenizer:o200k_base\"",
+                )
+        })
+        .unwrap();
+    let spec = litellm_infra_providers_compat::validate::validate(
+        litellm_infra_providers_compat::spec::ProviderSpec::from_toml(&text).unwrap(),
+        &litellm_infra_providers_compat::spec::KnownIds::default(),
+        &["o200k_base"],
+        builtin_registry(),
+    )
+    .unwrap();
+    CompatAdapter::new(
+        CompatDeps {
+            http: HttpClients::new(HttpConfig::default()).unwrap(),
+            global_policy: UrlPolicy::with_allowed(vec!["127.0.0.0/8".parse().unwrap()]),
+            quirks: builtin_registry(),
+            prices: Arc::new(SnapshotPrices::new(snapshot.clone())),
+            clock: Arc::new(SystemClock),
+            estimate_margin_permille: 100,
+        },
+        Arc::new(spec),
+    )
+    .unwrap()
+}
+
+/// The provider id of [`tokenizing_adapter`].
+pub(crate) const TOKENIZING: &str = "tokmistral";
+
+/// The provider id of [`StubEmbeddings`].
+pub(crate) const STUB_EMBED: &str = "stubembed";
+
+/// A typed `EmbeddingsProvider` injected through the port (same D2 exception as [`StubChat`]):
+/// it answers one vector per input, `[n]` for an input that reads as the number `n`, with a
+/// usage of three tokens per input, only to drive the repository's batching, settlement and
+/// merge arithmetic. It imitates no provider's bytes.
+#[derive(Default)]
+pub(in crate::app) struct StubEmbeddings {
+    pub(in crate::app) calls: AtomicUsize,
+    /// What the adapter declares as `max_batch`; zero declares none.
+    pub(in crate::app) max_batch: AtomicU32,
+    /// The inputs of every call it received.
+    pub(in crate::app) seen: Mutex<Vec<Vec<String>>>,
+    /// A call that carries this input fails with the given error.
+    pub(in crate::app) fail_on: Mutex<Option<(String, litellm_ports::provider::UpstreamError)>>,
+    /// Answer every vector as base64 whatever the client asked for.
+    pub(in crate::app) base64: AtomicBool,
+    /// Answer one embedding too few.
+    pub(in crate::app) short: AtomicBool,
+    /// Report a usage whose prompt total overflows, which cannot be priced.
+    pub(in crate::app) overflow: AtomicBool,
+    /// How long each call takes; a call whose token is cancelled meanwhile fails.
+    pub(in crate::app) delay_ms: AtomicU64,
+    /// Runs when the next call arrives.
+    pub(in crate::app) on_call: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl StubEmbeddings {
+    fn ports(self: &Arc<StubEmbeddings>) -> litellm_ports::provider::ProviderPorts {
+        litellm_ports::provider::ProviderPorts {
+            chat: None,
+            messages: None,
+            responses: None,
+            completions: None,
+            embeddings: Some(
+                Arc::clone(self) as Arc<dyn litellm_ports::provider::EmbeddingsProvider>
+            ),
+            count_tokens: None,
+            models: None,
+            bound: Arc::clone(self) as Arc<dyn litellm_ports::provider::CostBoundProvider>,
+        }
+    }
+}
+
+impl litellm_ports::provider::Provider for StubEmbeddings {
+    fn id(&self) -> litellm_ports::provider::ProviderId {
+        litellm_ports::provider::ProviderId(STUB_EMBED.to_owned())
+    }
+
+    /// The stub declares 422 as a status it does not bill, which is what a call it was told to
+    /// abandon answers.
+    fn proven_zero_statuses(
+        &self,
+        _: &litellm_ports::provider::DeploymentView<'_>,
+    ) -> std::collections::BTreeSet<u16> {
+        [422].into_iter().collect()
+    }
+
+    fn capabilities(
+        &self,
+        _: &litellm_ports::provider::DeploymentView<'_>,
+    ) -> litellm_ports::provider::Capabilities {
+        litellm_ports::provider::Capabilities {
+            native: [litellm_ports::provider::Protocol::Embeddings]
+                .into_iter()
+                .collect(),
+            params: litellm_ports::provider::ParamMatrix::default(),
+            usage_source: BTreeMap::new(),
+            max_batch: Some(self.max_batch.load(Ordering::SeqCst)).filter(|batch| *batch > 0),
+            tokenizer: None,
+            count_tokens_native: false,
+            assistant_prefill: false,
+        }
+    }
+}
+
+impl litellm_ports::provider::CostBoundProvider for StubEmbeddings {
+    fn bound(
+        &self,
+        _: &litellm_ports::provider::DeploymentView<'_>,
+        _: &litellm_ports::provider::FrozenRequest,
+        price: &litellm_domain::cost::version::PriceVersion,
+    ) -> Result<litellm_domain::cost::bound::UpperBound, litellm_domain::cost::bound::Unboundable>
+    {
+        Ok(litellm_domain::cost::bound::UpperBound {
+            amount: litellm_domain::money::Money::new(rust_decimal::Decimal::new(1, 4)),
+            units: BTreeMap::new(),
+            price_version: *price,
+        })
+    }
+}
+
+/// The tokens the stub reports for each input.
+pub(in crate::app) const TOKENS_PER_INPUT: u64 = 3;
+
+impl litellm_ports::provider::EmbeddingsProvider for StubEmbeddings {
+    fn embed<'a>(
+        &'a self,
+        call: litellm_ports::provider::Call<'a, litellm_protocol::embeddings::Request>,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            (
+                litellm_protocol::embeddings::Response,
+                litellm_domain::usage::Usage,
+            ),
+            litellm_ports::provider::UpstreamError,
+        >,
+    > {
+        use litellm_protocol::embeddings::{Input, Vector};
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let inputs: Vec<String> = match &call.request.input {
+            Input::Text(text) => vec![text.clone()],
+            Input::Texts(texts) => texts.clone(),
+            Input::Tokens(tokens) => vec![format!("{tokens:?}")],
+            Input::TokenArrays(arrays) => {
+                arrays.iter().map(|tokens| format!("{tokens:?}")).collect()
+            }
+        };
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(inputs.clone());
+        let failure = self
+            .fail_on
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .filter(|(marker, _)| inputs.contains(marker))
+            .map(|(_, error)| error);
+        let base64 = self.base64.load(Ordering::SeqCst);
+        let short = self.short.load(Ordering::SeqCst);
+        let overflow = self.overflow.load(Ordering::SeqCst);
+        let delay = Duration::from_millis(self.delay_ms.load(Ordering::SeqCst));
+        let cancel = call.cancel.clone();
+        let hook = self
+            .on_call
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        let model = call.request.model.clone();
+        Box::pin(async move {
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            if !delay.is_zero() {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        return Err(litellm_ports::provider::UpstreamError {
+                            class: litellm_domain::router::UpstreamErrorClass::BadRequest,
+                            status: Some(422),
+                            provider_code: None,
+                            retry_after: None,
+                            sent: true,
+                        });
+                    }
+                    () = tokio::time::sleep(delay) => {}
+                }
+            }
+            let answered = inputs.len().saturating_sub(usize::from(short));
+            let data = inputs
+                .iter()
+                .take(answered)
+                .zip(0u32..)
+                .map(|(text, index)| {
+                    let floats = vec![text.parse::<f64>().unwrap_or(-1.0)];
+                    let vector = if base64 {
+                        Vector::Base64(base64::Engine::encode(
+                            &base64::engine::general_purpose::STANDARD,
+                            floats
+                                .iter()
+                                .flat_map(|f| (*f as f32).to_le_bytes())
+                                .collect::<Vec<u8>>(),
+                        ))
+                    } else {
+                        Vector::Floats(floats)
+                    };
+                    litellm_protocol::embeddings::Embedding {
+                        object: "embedding".to_owned(),
+                        index,
+                        embedding: vector,
+                        extra: Default::default(),
+                    }
+                })
+                .collect();
+            let tokens = TOKENS_PER_INPUT * u64::try_from(inputs.len()).unwrap_or(0);
+            Ok((
+                litellm_protocol::embeddings::Response {
+                    object: "list".to_owned(),
+                    data,
+                    model,
+                    usage: litellm_protocol::embeddings::Usage {
+                        prompt_tokens: Some(tokens),
+                        total_tokens: Some(tokens),
+                        extra: Default::default(),
+                    },
+                    extra: Default::default(),
+                },
+                litellm_domain::usage::Usage {
+                    input_uncached: if overflow { u64::MAX } else { tokens },
+                    cache_read: u64::from(overflow),
+                    requests: 1,
+                    ..litellm_domain::usage::Usage::default()
+                },
+            ))
+        })
+    }
+}
+
+/// The provider id of [`StubCount`].
+pub(crate) const STUB_COUNT: &str = "stubcount";
+
+/// A typed `CountTokensProvider` injected through the port (same D2 exception as [`StubChat`]):
+/// it answers a count the test chooses, only to check that the pipeline asks it once, without
+/// retry or fallback, and returns its answer unmarked. It imitates no provider's bytes.
+#[derive(Default)]
+pub(in crate::app) struct StubCount {
+    pub(in crate::app) calls: AtomicUsize,
+    pub(in crate::app) seen: Mutex<Vec<litellm_protocol::messages::CountTokensRequest>>,
+    pub(in crate::app) fail: Mutex<Option<litellm_ports::provider::UpstreamError>>,
+}
+
+/// The input tokens [`StubCount`] answers.
+pub(in crate::app) const COUNTED: u64 = 42;
+
+impl StubCount {
+    fn ports(self: &Arc<StubCount>) -> litellm_ports::provider::ProviderPorts {
+        litellm_ports::provider::ProviderPorts {
+            chat: None,
+            messages: None,
+            responses: None,
+            completions: None,
+            embeddings: None,
+            count_tokens: Some(
+                Arc::clone(self) as Arc<dyn litellm_ports::provider::CountTokensProvider>
+            ),
+            models: None,
+            bound: Arc::clone(self) as Arc<dyn litellm_ports::provider::CostBoundProvider>,
+        }
+    }
+}
+
+impl litellm_ports::provider::Provider for StubCount {
+    fn id(&self) -> litellm_ports::provider::ProviderId {
+        litellm_ports::provider::ProviderId(STUB_COUNT.to_owned())
+    }
+
+    fn capabilities(
+        &self,
+        _: &litellm_ports::provider::DeploymentView<'_>,
+    ) -> litellm_ports::provider::Capabilities {
+        litellm_ports::provider::Capabilities {
+            native: [litellm_ports::provider::Protocol::Messages]
+                .into_iter()
+                .collect(),
+            params: litellm_ports::provider::ParamMatrix::default(),
+            usage_source: BTreeMap::new(),
+            max_batch: None,
+            tokenizer: None,
+            count_tokens_native: true,
+            assistant_prefill: true,
+        }
+    }
+}
+
+impl litellm_ports::provider::CostBoundProvider for StubCount {
+    fn bound(
+        &self,
+        _: &litellm_ports::provider::DeploymentView<'_>,
+        _: &litellm_ports::provider::FrozenRequest,
+        price: &litellm_domain::cost::version::PriceVersion,
+    ) -> Result<litellm_domain::cost::bound::UpperBound, litellm_domain::cost::bound::Unboundable>
+    {
+        Ok(litellm_domain::cost::bound::UpperBound {
+            amount: litellm_domain::money::Money::ZERO,
+            units: BTreeMap::new(),
+            price_version: *price,
+        })
+    }
+}
+
+impl litellm_ports::provider::CountTokensProvider for StubCount {
+    fn count_tokens<'a>(
+        &'a self,
+        call: litellm_ports::provider::Call<'a, litellm_protocol::messages::CountTokensRequest>,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            litellm_protocol::messages::CountTokensResponse,
+            litellm_ports::provider::UpstreamError,
+        >,
+    > {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(call.request);
+        let failure = self
+            .fail
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        Box::pin(std::future::ready(match failure {
+            Some(error) => Err(error),
+            None => Ok(litellm_protocol::messages::CountTokensResponse {
+                input_tokens: COUNTED,
+                extra: Default::default(),
+            }),
+        }))
     }
 }

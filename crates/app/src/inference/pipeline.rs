@@ -276,6 +276,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let snapshot = svc.snapshot.load();
         let mut req: E::Req = serde_json::from_value(body)
             .map_err(|_| invalid("the request does not match the endpoint's schema"))?;
+        E::check(&req, &svc.cfg).map_err(|reason| AppError::InvalidRequest { reason })?;
         let requested = match resolve_requested_model(&snapshot, &principal, E::model(&req)) {
             Resolution::Resolved(resolved) => resolved,
             Resolution::Unavailable(group) => return Err(AppError::ModelUnavailable { group }),
@@ -297,14 +298,19 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let dropped = drop_params(&mut req, &controls)?;
         let price = price_version(&snapshot)?;
         let rows = group_deployments(&snapshot, &principal, row.id);
-        let max_output = svc.admission.max_output(
-            &principal,
-            row.id,
-            E::max_tokens(&req),
-            context_capacity(&snapshot, &rows, requested.captured.as_deref()),
-        )?;
-        let param = E::output_cap_param(&req);
-        E::set_output_cap(&mut req, max_output, param);
+        let max_output = if E::GENERATES {
+            let cap = svc.admission.max_output(
+                &principal,
+                row.id,
+                E::max_tokens(&req),
+                context_capacity(&snapshot, &rows, requested.captured.as_deref()),
+            )?;
+            let param = E::output_cap_param(&req);
+            E::set_output_cap(&mut req, cap, param);
+            cap
+        } else {
+            0
+        };
         let input = self.estimate_input(&req).await;
         let value =
             serde_json::to_value(&req).map_err(|_| AppError::Internal("request encoding"))?;
@@ -470,14 +476,38 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
 
     /// The tokens of `text` under the configured public tokenizer, its byte length without one.
     pub(super) async fn count_text(&self, text: String) -> u64 {
-        let fallback = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        self.count_each(vec![text])
+            .await
+            .first()
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The tokens of each of `texts`, counted on one blocking thread; a text that cannot be
+    /// counted counts its byte length.
+    pub(super) async fn count_each(&self, texts: Vec<String>) -> Vec<u64> {
+        let lengths: Vec<u64> = texts
+            .iter()
+            .map(|text| u64::try_from(text.len()).unwrap_or(u64::MAX))
+            .collect();
         let Some(tokenizer) = self.svc.tokenizers.get(self.svc.cfg.estimate_tokenizer) else {
-            return fallback;
+            return lengths;
         };
         let tokenizer = Arc::clone(tokenizer);
-        match tokio::task::spawn_blocking(move || tokenizer.count(&text)).await {
-            Ok(Ok(count)) => count,
-            _ => fallback,
+        let counted = tokio::task::spawn_blocking(move || {
+            texts
+                .iter()
+                .map(|text| tokenizer.count(text).ok())
+                .collect::<Vec<_>>()
+        })
+        .await;
+        match counted {
+            Ok(counts) => counts
+                .into_iter()
+                .zip(lengths)
+                .map(|(count, length)| count.unwrap_or(length))
+                .collect(),
+            Err(_) => lengths,
         }
     }
 
@@ -559,7 +589,7 @@ pub(super) struct Bound {
     pub(super) unboundable: Option<Unboundable>,
 }
 
-fn zero_bound(price: PriceVersion) -> UpperBound {
+pub(super) fn zero_bound(price: PriceVersion) -> UpperBound {
     UpperBound {
         amount: Money::ZERO,
         units: BTreeMap::new(),
@@ -582,7 +612,7 @@ fn price_version(snapshot: &Snapshot) -> Result<PriceVersion, AppError> {
 }
 
 /// A wildcard group with `catalog_only` serves a model only when the catalog prices it (§8.4.2.2).
-fn check_wildcard(
+pub(super) fn check_wildcard(
     snapshot: &Snapshot,
     p: &Principal,
     row: &ModelGroupRow,
@@ -719,6 +749,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             first,
             (f.bound.clone(), f.unboundable),
         );
+        let plan = self.with_parts(&f, &f.requested, None, plan).await?;
         let excluded = BTreeSet::new();
         let route_request = self.route_request(&f, &f.requested, &excluded);
         let (ticket, affinity) = tokio::join!(

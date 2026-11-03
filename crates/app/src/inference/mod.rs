@@ -8,6 +8,8 @@ mod completions;
 mod continuation;
 mod continuity;
 pub mod controls;
+pub mod count_tokens;
+mod embeddings;
 mod hedge;
 mod messages;
 mod mock_stream;
@@ -16,6 +18,9 @@ mod pipeline;
 mod services;
 mod settle;
 mod stream;
+
+use std::num::NonZeroU32;
+use std::ops::Range;
 
 use bytes::Bytes;
 use litellm_domain::admission::end_user::RequestIdentities;
@@ -26,7 +31,10 @@ use litellm_domain::money::Money;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::commit::EventKind;
 use litellm_domain::router::continuation::DeltaFacts;
-use litellm_ports::provider::{Call, CallResult, FrozenBody, Protocol, ProviderPorts};
+use litellm_domain::router::policy::DeploymentParams;
+use litellm_ports::provider::{
+    Call, CallResult, Capabilities, FrozenBody, Protocol, ProviderPorts,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
@@ -36,6 +44,10 @@ use crate::auth::{Credentials, RequestContext};
 pub use chat::ChatEndpoint;
 pub use completions::CompletionsEndpoint;
 pub use continuation::{Carried, Identity, Join, Seam, SeamOutput};
+pub use embeddings::{
+    EmbeddingsEndpoint, Never, convert_encoding, effective_batch, merge as merge_embeddings,
+    split as split_embeddings,
+};
 pub use messages::MessagesEndpoint;
 pub use pipeline::CallPipeline;
 pub use services::{
@@ -57,6 +69,11 @@ pub struct InferenceConfig {
     pub plugin_policy_version: u64,
     /// How long a write to a client stream may stay blocked before the client counts as gone.
     pub stream_write_timeout: std::time::Duration,
+    /// Most inputs one embeddings request may carry; each input beyond a deployment's batch is
+    /// one more operation in the admission transaction.
+    pub embeddings_max_inputs: u32,
+    /// How many parts of one fanned-out call run at once.
+    pub part_concurrency: std::num::NonZeroUsize,
 }
 
 /// The wire shapes and accessors of one endpoint family (chat, completions, messages).
@@ -67,6 +84,11 @@ pub trait CallEndpoint: Send + Sync + 'static {
     const PROTOCOL: Protocol;
     /// The marker that ends a successful stream, where the protocol has one.
     const DONE: Option<&'static [u8]>;
+    /// Whether the request divides into parts that a deployment takes one call each (embeddings
+    /// batches, §7.2). Such a call is admitted with one operation per part.
+    const BATCHED: bool = false;
+    /// Whether a call generates output tokens, so that an output cap bounds it and is sent with it.
+    const GENERATES: bool = true;
 
     fn model(req: &Self::Req) -> &str;
     fn max_tokens(req: &Self::Req) -> Option<u64>;
@@ -102,6 +124,34 @@ pub trait CallEndpoint: Send + Sync + 'static {
     fn inject_usage(req: &mut Self::Req);
     /// The chunk without the usage the client did not ask for; `None` when nothing is left of it.
     fn strip_usage(chunk: Self::Chunk) -> Option<Self::Chunk>;
+
+    /// Why the request may not be served, judged before anything is spent on it.
+    fn check(_req: &Self::Req, _cfg: &InferenceConfig) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// The most inputs of a request one call to a deployment takes.
+    fn capacity(_caps: &Capabilities, _params: &DeploymentParams) -> Option<NonZeroU32> {
+        None
+    }
+
+    /// The ranges of the request's inputs that its parts take when no deployment takes more than
+    /// `capacity` at once; empty when one call serves the request.
+    fn parts(_req: &Self::Req, _capacity: Option<NonZeroU32>) -> Vec<Range<usize>> {
+        Vec::new()
+    }
+
+    /// The request of one part: the inputs `range` selects, or the whole request for an endpoint
+    /// that does not divide.
+    fn part(req: &Self::Req, _range: Range<usize>) -> Self::Req {
+        req.clone()
+    }
+
+    /// The response of the whole request from the responses of its parts, in order; `None` when
+    /// they do not line up with their ranges.
+    fn merge(_parts: Vec<(Range<usize>, Self::Resp)>) -> Option<Self::Resp> {
+        None
+    }
 
     /// The class of the failure an in-band error event stands for; chunks that are not errors do
     /// not matter.
