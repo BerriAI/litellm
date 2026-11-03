@@ -35,6 +35,7 @@ CREATE TABLE users (
   home_org_id uuid REFERENCES organizations (id), session_epoch bigint NOT NULL DEFAULT 0,
   password_hash text, password_changed_at timestamptz, managed_by_provider_id uuid,   -- P6；外键在身份块
   platform_role_granted_by_provider_id uuid,   -- P6；外键在身份块；仅 IdP 角色同步授予的平台角色有值
+  display_name text CHECK (display_name IS NULL OR char_length(display_name) BETWEEN 1 AND 128),   -- P6 Task 24；SSO webhook 返回的显示名
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
   CHECK (platform_role_granted_by_provider_id IS NULL OR platform_role IS NOT NULL)
