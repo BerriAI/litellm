@@ -12,10 +12,15 @@ use futures_util::future::join_all;
 use jiff::SignedDuration;
 use litellm_api_http::client_ip::{TrustedProxies, request_context};
 use litellm_app::UlidGen;
+use litellm_app::admin::keys::OwnerRef;
 use litellm_app::auth::{AuthConfig, AuthError, Credentials, Principal, RequestContext};
 use litellm_app::identity::api_auth::{ApiAuthentication, ApiAuthenticator, IdentityAuth};
 use litellm_app::identity::directory::IdentityDirectory;
-use litellm_domain::authz::{AuthMethod, Caller, KeyScope, Role, RoleGrant, RoleScope};
+use litellm_domain::authz::{
+    Action, AdminResource, AuthMethod, Caller, Decision, DenyReason, KeyScope, Role, RoleGrant,
+    RoleScope, Target, authorize,
+};
+use litellm_domain::identity::AuthSettings;
 use litellm_domain::identity::mapping::RoleSync;
 use litellm_domain::identity::provider::ProviderKind;
 use litellm_domain::ids::{
@@ -26,7 +31,9 @@ use litellm_infra_identity::HttpWebhookClient;
 use litellm_infra_postgres::identity::PgIdentityRepo;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_redis::RedisLimiter;
-use litellm_ports::identity::{IdentityRepo, NewProvider, ProviderDraft, ProviderMode};
+use litellm_ports::identity::{
+    DirectoryRows, IdentityRepo, NewProvider, ProviderDraft, ProviderMode,
+};
 use litellm_ports::tenancy::{Actor, AuditActorKind, AuditEntry, NewServiceAccount};
 use litellm_test_suite::webhook_peer::{Reply, WebhookPeer};
 use litellm_util::secret::SecretValue;
@@ -35,8 +42,10 @@ use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
 use crate::app::auth::{CountingRepo, Running, random_key, start};
-use crate::app::keys::{Fx, TestClock, fixture};
-use crate::infra_identity::webhook::{Redirected, SECRET, StaticSecrets, loopback_policy};
+use crate::app::keys::{Fx, TestClock, body, fixture, request};
+use crate::infra_identity::webhook::{
+    Redirected, SECRET, StaticSecrets, loopback_policy, provider_row,
+};
 use crate::support::bounded;
 
 const PROXY: [u8; 4] = [10, 0, 0, 2];
@@ -190,6 +199,7 @@ struct Rig {
     run: Running,
     directory: IdentityDirectory<PgIdentityRepo>,
     webhook: IdentityProviderId,
+    proxy: IdentityProviderId,
     peer: WebhookPeer,
     api: Api,
 }
@@ -220,7 +230,7 @@ impl Rig {
             webhook_config(&config),
         )
         .await;
-        add_provider(
+        let proxy = add_provider(
             &repo,
             ProviderKind::Oauth2Proxy,
             json!({"user_id_header": "X-Forwarded-User", "email_header": "X-Forwarded-Email", "team_header": "X-Forwarded-Team"}),
@@ -243,6 +253,7 @@ impl Rig {
             run,
             directory,
             webhook,
+            proxy,
             peer,
             api,
         }
@@ -281,6 +292,18 @@ impl Rig {
             "UPDATE identity_providers SET config = $2 WHERE id = $1",
             to_uuid(self.webhook.ulid()),
             config
+        )
+        .execute(&self.fx.h.pool)
+        .await
+        .unwrap();
+        self.directory.reload().await.unwrap();
+    }
+
+    async fn set_mode(&self, provider: IdentityProviderId, mode: &str) {
+        sqlx::query!(
+            "UPDATE identity_providers SET mode = $2 WHERE id = $1",
+            to_uuid(provider.ulid()),
+            mode
         )
         .execute(&self.fx.h.pool)
         .await
@@ -468,6 +491,11 @@ async fn webhook_selects_existing_entities_only() {
 async fn webhook_cannot_escalate() {
     bounded(async {
         let fx = fixture("api_auth_wh_escalate").await;
+        let padmin = fx
+            .h
+            .user("root2@example.test", Some(Role::PlatformAdmin))
+            .await;
+        fx.h.member(padmin, fx.org, Some(fx.team), Role::Member).await;
         let (owner, team) = (fx.owner, fx.team);
         let with_role: Value = json!({"decision": "allow", "ttl_seconds": 30, "role": "platform_admin",
             "principal": {"user_id": owner.to_string(), "team_id": team.to_string()}});
@@ -481,6 +509,7 @@ async fn webhook_cannot_escalate() {
                 ("cred-role", Reply::Signed(with_role.to_string())),
                 ("cred-scopes", Reply::Signed(with_scopes.to_string())),
                 ("cred-ok", Reply::Signed(allow_user(owner, team, 30))),
+                ("cred-padmin", Reply::Signed(allow_user(padmin, team, 30))),
             ],
         )
         .await;
@@ -506,6 +535,19 @@ async fn webhook_cannot_escalate() {
         ));
         let principal = rig.inference("cred-ok").await.unwrap();
         assert_eq!(principal.subject.grants, member_grant(team));
+
+        // A platform admin selected this way holds its platform grants but only the inference
+        // scope, so administrative actions stop at the key-scope gate.
+        let root = rig.admin("cred-padmin").await.unwrap();
+        assert!(root.subject.grants.iter().any(|g| g.scope == RoleScope::Platform));
+        assert_eq!(
+            authorize(&root.subject, &Action::Write(AdminResource::Organizations), &Target::default()),
+            Decision::Deny(DenyReason::MissingKeyScope(KeyScope::AdminWrite))
+        );
+        assert_eq!(
+            authorize(&root.subject, &Action::Read(AdminResource::Keys), &Target::default()),
+            Decision::Deny(DenyReason::MissingKeyScope(KeyScope::AdminRead))
+        );
         rig.stop().await;
     })
     .await;
@@ -727,7 +769,10 @@ async fn trusted_headers_from_untrusted_peer_are_stripped() {
         let rig = Rig::new(fx, "api_auth_th_strip", json!({}), Vec::new()).await;
         let user = owner.to_string();
         let names = ["x-forwarded-user", "x-forwarded-email", "x-forwarded-team"];
-        let headers = [("x-forwarded-user", user.as_str())];
+        let headers = [
+            ("x-forwarded-user", user.as_str()),
+            ("x-forwarded-email", "dev@example.test"),
+        ];
 
         let untrusted = http_context([198, 51, 100, 7], &headers, &names);
         assert!(untrusted.identity_headers.is_empty());
@@ -790,6 +835,7 @@ async fn trusted_headers_from_untrusted_peer_are_stripped() {
         for refused in [
             with_email("someone-else@example.test"),
             http_context(PROXY, &[("x-forwarded-user", "not-an-id")], &names),
+            http_context(PROXY, &[("x-forwarded-user", user.as_str())], &names),
         ] {
             assert_eq!(
                 rig.api
@@ -816,18 +862,20 @@ async fn trusted_header_role_is_never_read() {
             PROXY,
             &[
                 ("x-forwarded-user", user.as_str()),
+                ("x-forwarded-email", "dev@example.test"),
                 ("x-forwarded-groups", "platform_admin"),
                 ("x-forwarded-role", "platform_admin"),
                 ("x-forwarded-scopes", "admin:*"),
             ],
             &[
                 "x-forwarded-user",
+                "x-forwarded-email",
                 "x-forwarded-groups",
                 "x-forwarded-role",
                 "x-forwarded-scopes",
             ],
         );
-        assert_eq!(context.identity_headers.len(), 4);
+        assert_eq!(context.identity_headers.len(), 5);
 
         let principal = rig
             .api
@@ -839,6 +887,339 @@ async fn trusted_header_role_is_never_read() {
         let actor = rig.api.authenticate_admin(None, &context).await.unwrap();
         assert_eq!(actor.subject.grants, member_grant(team));
         rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn shadow_providers_never_authenticate() {
+    bounded(async {
+        let fx = fixture("api_auth_shadow").await;
+        let (owner, team) = (fx.owner, fx.team);
+        let rig = Rig::new(
+            fx,
+            "api_auth_shadow",
+            json!({}),
+            vec![("cred-user", Reply::Signed(allow_user(owner, team, 30)))],
+        )
+        .await;
+        let user = owner.to_string();
+        let trusted = http_context(
+            PROXY,
+            &[
+                ("x-forwarded-user", user.as_str()),
+                ("x-forwarded-email", "dev@example.test"),
+            ],
+            &["x-forwarded-user", "x-forwarded-email"],
+        );
+
+        rig.set_mode(rig.proxy, "shadow").await;
+        assert_eq!(
+            rig.api
+                .authenticate_inference(None, &trusted)
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated),
+            "a shadow oauth2-proxy provider admits nobody"
+        );
+        rig.set_mode(rig.proxy, "active").await;
+        assert!(rig.api.authenticate_inference(None, &trusted).await.is_ok());
+
+        rig.set_mode(rig.webhook, "shadow").await;
+        assert_eq!(
+            rig.inference("cred-user").await.map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        assert_eq!(rig.peer_calls(), 0, "a shadow auth webhook is not called");
+        rig.set_mode(rig.webhook, "active").await;
+        assert!(rig.inference("cred-user").await.is_ok());
+        assert_eq!(rig.peer_calls(), 1);
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn directory_serves_only_active_providers_by_kind() {
+    bounded(async {
+        let fx = fixture("api_auth_dir_shadow").await;
+        let repo = PgIdentityRepo::new(&fx.h.pools);
+        let jwt = json!({"issuer": "https://jwt.example.test", "audience": "gateway", "jwks_uri": "https://jwt.example.test/jwks"});
+        let introspection = json!({"endpoint": "https://idp.example.test/introspect", "client_id": "gateway", "user_field": "sub", "team_field": "team"});
+        let jwt_id = add_provider(&repo, ProviderKind::Jwt, jwt).await;
+        let intro_id =
+            add_provider(&repo, ProviderKind::Oauth2Introspection, introspection).await;
+        let sso_id = add_provider(
+            &repo,
+            ProviderKind::CustomSsoWebhook,
+            json!({"url": "https://hook.example.test/sso"}),
+        )
+        .await;
+        for id in [jwt_id, intro_id, sso_id] {
+            sqlx::query!(
+                "UPDATE identity_providers SET mode = 'shadow' WHERE id = $1",
+                to_uuid(id.ulid())
+            )
+            .execute(&fx.h.pool)
+            .await
+            .unwrap();
+        }
+        let directory = IdentityDirectory::load(repo).await.unwrap();
+
+        assert!(directory.jwt_provider_for("https://jwt.example.test", "gateway").is_none());
+        assert!(directory.introspection().is_none());
+        assert!(directory.sso_webhook().is_none());
+        for id in [jwt_id, intro_id, sso_id] {
+            assert!(directory.provider(id).is_some(), "lookup by id still sees the row");
+        }
+
+        for id in [jwt_id, intro_id, sso_id] {
+            sqlx::query!(
+                "UPDATE identity_providers SET mode = 'active' WHERE id = $1",
+                to_uuid(id.ulid())
+            )
+            .execute(&fx.h.pool)
+            .await
+            .unwrap();
+        }
+        directory.reload().await.unwrap();
+        assert!(directory.jwt_provider_for("https://jwt.example.test", "gateway").is_some());
+        assert!(directory.introspection().is_some());
+        assert!(directory.sso_webhook().is_some());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn webhook_denials_count_against_the_source_ip() {
+    bounded(async {
+        let fx = fixture("api_auth_wh_throttle").await;
+        let rig = Rig::new(fx, "api_auth_wh_throttle", json!({}), Vec::new()).await;
+        let threshold = AuthConfig::default().fail_threshold;
+        for n in 1..=threshold {
+            assert_eq!(
+                rig.inference(&format!("guess-{n}")).await.map(|_| ()),
+                Err(AuthError::Unauthenticated),
+                "denial {n}"
+            );
+        }
+        let calls = rig.peer_calls();
+        assert_eq!(calls, usize::try_from(threshold).unwrap());
+        let banned = rig.inference("one-more-guess").await;
+        assert!(
+            matches!(banned, Err(AuthError::Throttled { .. })),
+            "{banned:?}"
+        );
+        assert_eq!(
+            rig.peer_calls(),
+            calls,
+            "a banned IP costs no outbound call"
+        );
+        let neighbour = rig
+            .api
+            .authenticate_inference(Some(&bearer("guess-elsewhere")), &ctx([203, 0, 113, 77]))
+            .await;
+        assert_eq!(neighbour.map(|_| ()), Err(AuthError::Unauthenticated));
+        assert_eq!(rig.peer_calls(), calls + 1, "another IP is still served");
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn unavailable_entities_are_refused_on_both_paths() {
+    bounded(async {
+        let fx = fixture("api_auth_unavailable").await;
+        let root = fx.h.root.clone();
+        let other_org = fx.h.org("other-org").await;
+        let foreign_team = fx.h.team(other_org, "foreign").await;
+        let blocked_team = fx.h.team(fx.org, "blocked").await;
+        let deleted_user = fx.h.user("deleted@example.test", None).await;
+        fx.h.member(deleted_user, fx.org, Some(fx.team), Role::Member)
+            .await;
+        let blocked_user = fx.h.user("blocked@example.test", None).await;
+        fx.h.member(blocked_user, fx.org, Some(blocked_team), Role::Member)
+            .await;
+        let deleted_key = fx.issue("k-deleted").await;
+        let blocked_key = fx
+            .keys
+            .create(
+                &root,
+                request(blocked_team, OwnerRef::User(blocked_user)),
+                "k-blocked",
+                &body("blocked"),
+            )
+            .await
+            .unwrap();
+        sqlx::query!(
+            "UPDATE users SET deleted_at = now() WHERE id = $1",
+            to_uuid(deleted_user.ulid())
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "UPDATE api_keys SET deleted_at = now() WHERE id = $1",
+            to_uuid(deleted_key.key.ulid())
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "UPDATE teams SET blocked = true WHERE id = $1",
+            to_uuid(blocked_team.ulid())
+        )
+        .execute(&fx.h.pool)
+        .await
+        .unwrap();
+        let (owner, team) = (fx.owner, fx.team);
+        let rig = Rig::new(
+            fx,
+            "api_auth_unavailable",
+            json!({}),
+            vec![
+                ("cred-ok", Reply::Signed(allow_user(owner, team, 30))),
+                (
+                    "cred-foreign-team",
+                    Reply::Signed(allow_user(owner, foreign_team, 30)),
+                ),
+                (
+                    "cred-deleted-user",
+                    Reply::Signed(allow_user(deleted_user, team, 30)),
+                ),
+                (
+                    "cred-deleted-key",
+                    Reply::Signed(allow_key(deleted_key.key)),
+                ),
+                (
+                    "cred-blocked-team",
+                    Reply::Signed(allow_user(blocked_user, blocked_team, 30)),
+                ),
+                (
+                    "cred-blocked-key",
+                    Reply::Signed(allow_key(blocked_key.key)),
+                ),
+            ],
+        )
+        .await;
+
+        assert!(rig.inference("cred-ok").await.is_ok());
+        for refused in [
+            "cred-foreign-team",
+            "cred-deleted-user",
+            "cred-deleted-key",
+            "cred-blocked-team",
+            "cred-blocked-key",
+        ] {
+            assert_eq!(
+                rig.inference(refused).await.map(|_| ()),
+                Err(AuthError::Unauthenticated),
+                "{refused}"
+            );
+            assert_eq!(
+                rig.admin(refused).await.map(|_| ()),
+                Err(AuthError::Unauthenticated),
+                "{refused}"
+            );
+        }
+
+        let names = ["x-forwarded-user", "x-forwarded-email", "x-forwarded-team"];
+        let via_header = |user: UserId, email: &str, team: TeamId| {
+            let (user, team) = (user.to_string(), team.to_string());
+            http_context(
+                PROXY,
+                &[
+                    ("x-forwarded-user", user.as_str()),
+                    ("x-forwarded-email", email),
+                    ("x-forwarded-team", team.as_str()),
+                ],
+                &names,
+            )
+        };
+        let allowed = via_header(owner, "dev@example.test", team);
+        assert!(rig.api.authenticate_inference(None, &allowed).await.is_ok());
+        for refused in [
+            via_header(owner, "dev@example.test", foreign_team),
+            via_header(deleted_user, "deleted@example.test", team),
+            via_header(blocked_user, "blocked@example.test", blocked_team),
+        ] {
+            assert_eq!(
+                rig.api
+                    .authenticate_inference(None, &refused)
+                    .await
+                    .map(|_| ()),
+                Err(AuthError::Unauthenticated)
+            );
+        }
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn directory_serves_no_disabled_provider() {
+    bounded(async {
+        let fx = fixture("api_auth_dir_disabled").await;
+        let repo = PgIdentityRepo::new(&fx.h.pools);
+        let rows = |enabled: bool| {
+            let provider = |kind: ProviderKind, config: Value| {
+                let mut row = provider_row(kind);
+                row.enabled = enabled;
+                row.config = config;
+                row
+            };
+            DirectoryRows {
+                providers: vec![
+                    provider(ProviderKind::Oauth2Proxy, json!({"user_id_header": "X-Forwarded-User"})),
+                    provider(ProviderKind::CustomSsoWebhook, json!({"url": "https://hook.example.test/sso"})),
+                    provider(ProviderKind::CustomAuthWebhook, webhook_config(&json!({}))),
+                    provider(
+                        ProviderKind::Oauth2Introspection,
+                        json!({"endpoint": "https://idp.example.test/introspect", "client_id": "gateway", "user_field": "sub", "team_field": "team"}),
+                    ),
+                    provider(
+                        ProviderKind::Jwt,
+                        json!({"issuer": "https://jwt.example.test", "audience": "gateway", "jwks_uri": "https://jwt.example.test/jwks"}),
+                    ),
+                ],
+                mappings: Vec::new(),
+                settings: AuthSettings::default(),
+                orgs: Vec::new(),
+            }
+        };
+        let jwt_of = |d: &IdentityDirectory<PgIdentityRepo>| {
+            d.jwt_provider_for("https://jwt.example.test", "gateway")
+        };
+
+        let disabled_rows = rows(false);
+        let ids: Vec<IdentityProviderId> = disabled_rows.providers.iter().map(|p| p.id).collect();
+        let disabled = IdentityDirectory::from_rows(repo.clone(), disabled_rows);
+        assert!(disabled.trusted_header().is_none());
+        assert!(disabled.sso_webhook().is_none());
+        assert!(disabled.webhook().is_none());
+        assert!(disabled.introspection().is_none());
+        assert!(jwt_of(&disabled).is_none());
+        for id in &ids {
+            assert!(disabled.provider(*id).is_some(), "the full table keeps the row");
+            assert!(disabled.active_provider(*id).is_none());
+        }
+
+        let enabled_rows = rows(true);
+        let ids: Vec<IdentityProviderId> = enabled_rows.providers.iter().map(|p| p.id).collect();
+        let enabled = IdentityDirectory::from_rows(repo, enabled_rows);
+        assert!(enabled.trusted_header().is_some());
+        assert!(enabled.sso_webhook().is_some());
+        assert!(enabled.webhook().is_some());
+        assert!(enabled.introspection().is_some());
+        assert!(jwt_of(&enabled).is_some());
+        for id in ids {
+            assert!(enabled.active_provider(id).is_some());
+        }
     })
     .await;
 }

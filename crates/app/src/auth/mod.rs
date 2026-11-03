@@ -539,6 +539,16 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         }
     }
 
+    /// `Throttled` while the source IP is marked by the failure throttle.
+    pub(crate) async fn check_ip_refused(&self, ip: IpAddr) -> Result<(), AuthError> {
+        self.check_refused(AuthFailureScope::Ip(ip)).await
+    }
+
+    /// Counts one failed authentication against the source IP.
+    pub(crate) async fn count_ip_failure(&self, ip: IpAddr, reason: &'static str) {
+        self.fail(ip, None, reason).await;
+    }
+
     pub(crate) fn is_master(&self, token: &SecretValue) -> bool {
         self.master
             .as_ref()

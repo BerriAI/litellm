@@ -16,7 +16,7 @@ use litellm_domain::identity::provider::{ProviderConfig, ProviderKind, validate_
 use litellm_domain::ids::{IdentityProviderId, OrgId};
 use litellm_ports::identity::scope_of;
 use litellm_ports::identity::{
-    DirectoryRows, IdentityRepo, IdentityRepoError, OrgIdentityRow, ProviderRow,
+    DirectoryRows, IdentityRepo, IdentityRepoError, OrgIdentityRow, ProviderMode, ProviderRow,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -60,13 +60,18 @@ impl<R> Clone for IdentityDirectory<R> {
 impl<R: IdentityRepo> IdentityDirectory<R> {
     /// Reads the directory once; startup fails if the database cannot be read.
     pub async fn load(repo: R) -> Result<Self, IdentityRepoError> {
-        let directory = build(repo.load_directory().await?);
-        Ok(IdentityDirectory {
+        let rows = repo.load_directory().await?;
+        Ok(IdentityDirectory::from_rows(repo, rows))
+    }
+
+    /// A directory over `rows` already read; `reload` reads `repo` again.
+    pub fn from_rows(repo: R, rows: DirectoryRows) -> Self {
+        IdentityDirectory {
             inner: Arc::new(Inner {
                 repo,
-                current: ArcSwap::from_pointee(directory),
+                current: ArcSwap::from_pointee(build(rows)),
             }),
-        })
+        }
     }
 
     pub async fn reload(&self) -> Result<(), IdentityRepoError> {
@@ -113,6 +118,13 @@ impl<R: IdentityRepo> IdentityDirectory<R> {
 
     pub fn provider(&self, id: IdentityProviderId) -> Option<Arc<LoadedProvider>> {
         self.inner.current.load().providers.get(&id).cloned()
+    }
+
+    /// Like [`IdentityDirectory::provider`], but only a provider that may authenticate or
+    /// enrich: enabled and `Active`. Every authentication entry of the directory applies this
+    /// one rule; `provider` also returns shadow rows for SCIM and by-id administration.
+    pub fn active_provider(&self, id: IdentityProviderId) -> Option<Arc<LoadedProvider>> {
+        self.provider(id).filter(|p| admits(p))
     }
 
     /// The enabled JWT provider that accepts tokens of `issuer` for `audience`.
@@ -170,6 +182,11 @@ impl<R: IdentityRepo> IdentityDirectory<R> {
     }
 }
 
+/// Whether a provider may authenticate, enrich a login or be selected by kind.
+fn admits(p: &LoadedProvider) -> bool {
+    p.row.enabled && p.row.mode == ProviderMode::Active
+}
+
 const SINGLETON_KINDS: [ProviderKind; 4] = [
     ProviderKind::Oauth2Introspection,
     ProviderKind::Oauth2Proxy,
@@ -207,6 +224,7 @@ fn build(rows: DirectoryRows) -> Directory {
         .collect();
     let jwt = providers
         .values()
+        .filter(|p| admits(p))
         .filter_map(|p| match &p.config {
             ProviderConfig::Jwt(c) => Some(((c.issuer.clone(), c.audience.clone()), p.row.id)),
             _ => None,
@@ -215,7 +233,7 @@ fn build(rows: DirectoryRows) -> Directory {
     let mut singletons = BTreeMap::new();
     for p in providers
         .values()
-        .filter(|p| p.row.owner_org.is_none() && SINGLETON_KINDS.contains(&p.row.kind))
+        .filter(|p| admits(p) && p.row.owner_org.is_none() && SINGLETON_KINDS.contains(&p.row.kind))
     {
         if singletons.insert(p.row.kind, Arc::clone(p)).is_some() {
             tracing::warn!(kind = p.row.kind.name(), provider = %p.row.id, "more than one enabled platform provider of a single-instance kind; the last one by id wins");

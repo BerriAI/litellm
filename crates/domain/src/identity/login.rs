@@ -302,6 +302,22 @@ pub fn normalize_login_name(raw: &str) -> String {
         .collect()
 }
 
+/// Longest display name stored, in characters.
+pub const MAX_DISPLAY_NAME_CHARS: usize = 128;
+
+/// A display name as stored: control characters removed, trimmed and cut to
+/// [`MAX_DISPLAY_NAME_CHARS`]; `None` when nothing is left.
+pub fn sanitize_display_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let name: String = cleaned
+        .trim()
+        .chars()
+        .take(MAX_DISPLAY_NAME_CHARS)
+        .collect();
+    let name = name.trim_end().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
 /// Where an organization e-mail domain claim stands (`org_email_domains.status`). A domain is
 /// held by one organization while its claim is `Pending` or `Verified`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

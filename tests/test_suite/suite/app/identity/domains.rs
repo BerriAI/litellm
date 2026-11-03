@@ -1878,6 +1878,7 @@ async fn unlinking_the_only_login_method_keeps_the_account_but_blocks_jit() {
             subject: "returning-subject".to_owned(),
             channel: IdentityChannel::PlatformOidc,
             email: Some("only-link@example.test".to_owned()),
+            display_name: None,
             invitation: None,
             diff: RoleDiff::default(),
             limit: None,
