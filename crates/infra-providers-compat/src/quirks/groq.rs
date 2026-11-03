@@ -5,13 +5,13 @@
 
 use litellm_ports::provider::{Protocol, ProtocolSet};
 use litellm_protocol::Extra;
-use litellm_protocol::chat::{self, FunctionDef, NamedToolChoice, ToolChoice, ToolChoiceFunction};
+use litellm_protocol::chat::{self, NamedToolChoice, ToolChoice, ToolChoiceFunction};
 
-use super::{CompatQuirks, QuirkCx, QuirkError, QuirkReport, UpstreamRequest, chat_mut};
+use super::{
+    CompatQuirks, JSON_TOOL, QuirkCx, QuirkError, QuirkReport, UpstreamRequest, chat_mut, json_tool,
+};
 
 const ID: &str = "groq";
-/// The tool a non-native model returns its structured output through.
-const JSON_TOOL: &str = "json_tool_call";
 const NATIVE_JSON_SCHEMA: [&str; 5] = [
     "openai/gpt-oss-20b",
     "openai/gpt-oss-120b",
@@ -78,17 +78,7 @@ fn schema_as_tool(body: &mut chat::Request) -> Result<bool, QuirkError> {
         });
     }
     body.response_format = None;
-    body.tools = Some(vec![chat::Tool {
-        kind: "function".to_owned(),
-        function: Some(FunctionDef {
-            name: JSON_TOOL.to_owned(),
-            description: None,
-            parameters: Some(schema),
-            strict: None,
-            extra: Extra::new(),
-        }),
-        extra: Extra::new(),
-    }]);
+    body.tools = Some(vec![json_tool(schema)]);
     body.tool_choice = Some(ToolChoice::Named(NamedToolChoice {
         kind: "function".to_owned(),
         function: ToolChoiceFunction {

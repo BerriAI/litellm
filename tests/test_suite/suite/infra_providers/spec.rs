@@ -1437,3 +1437,28 @@ fn function_call_output_files_and_unreadable_content_fail_closed() {
         })
     );
 }
+
+#[test]
+fn content_options_are_refused_until_applied() {
+    rejects(
+        &appended("[params.chat.content]\nlist_to_string = true"),
+        SpecError::ContentUnsupported(SpecProtocol::Chat),
+    );
+}
+
+#[test]
+fn protocol_auth_is_checked_like_the_spec_auth() {
+    rejects(
+        &appended("[auth.messages]\nheader = \"x-api-key\""),
+        SpecError::AuthWithoutProtocol(SpecProtocol::Messages),
+    );
+    rejects(
+        &appended("[auth.chat]\nheader = \"x-api-key\"\nstatic_headers = { cookie = \"a\" }"),
+        SpecError::ForbiddenStaticHeader("cookie".to_owned()),
+    );
+    rejects(
+        &appended("[auth.chat]\nheader = \"x-{region}-key\""),
+        SpecError::Placeholder("auth.chat.header".to_owned()),
+    );
+    assert!(check(&appended("[auth.chat]\nheader = \"x-api-key\"\nstatic_headers = { \"anthropic-version\" = \"2023-06-01\" }")).is_ok());
+}

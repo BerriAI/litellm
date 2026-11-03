@@ -7,6 +7,7 @@ use crate::jobs::{JobError, LeaderLease};
 use bytes::Bytes;
 use litellm_domain::cost::catalog::CatalogDocument;
 use litellm_domain::ids::CatalogVersionId;
+use sha2::{Digest, Sha256};
 
 /// Kind of document a catalog version holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,8 @@ pub struct CatalogVersionMeta {
     pub id: CatalogVersionId,
     pub doc_kind: DocKind,
     pub content_sha256: String,
+    /// [`specs_sha256`] of the specs pinned to the version; with `content_sha256` it identifies it.
+    pub specs_sha256: String,
     pub entry_count: u32,
     pub source: CatalogOrigin,
 }
@@ -70,6 +73,17 @@ pub struct StoredSpec {
     pub content: String,
 }
 
+/// The digest a version's pinned specs contribute to its identity (D28, E-T11b-1 ③): sha256 over
+/// the sorted `spec_id:spec_hash_hex\n` lines; no specs digest to sha256 of the empty string.
+pub fn specs_sha256(specs: &[StoredSpec]) -> String {
+    let mut lines: Vec<String> = specs
+        .iter()
+        .map(|s| format!("{}:{}\n", s.spec_id, hex::encode(s.spec_hash)))
+        .collect();
+    lines.sort();
+    hex::encode(Sha256::digest(lines.concat().as_bytes()))
+}
+
 /// Stored catalog versions.
 pub trait CatalogStore: Send + Sync {
     /// Loads and verifies one stored catalog document.
@@ -78,9 +92,11 @@ pub trait CatalogStore: Send + Sync {
         id: CatalogVersionId,
     ) -> impl Future<Output = Result<Arc<CatalogDocument>, CatalogStoreError>> + Send;
 
-    /// Stores `raw` (already parsed into `doc`) as an embedded version, keyed by content digest,
-    /// and activates it when `kind` has no active version, pinning `specs` to it in the same
-    /// transaction. An existing active version is never replaced. `doc` must be the parse of `raw`.
+    /// Stores `raw` (already parsed into `doc`) as an embedded version with `specs` pinned, keyed
+    /// by its document and spec digests, and activates it when `kind` has no active version. An
+    /// active version keeps its document; when its pinned specs differ from `specs`, the version of
+    /// that document with `specs` is activated instead (D28). The outcome names the activated
+    /// version, else the embedded one. `doc` must be the parse of `raw`.
     fn upsert_embedded(
         &self,
         kind: DocKind,
@@ -98,9 +114,9 @@ pub trait CatalogStore: Send + Sync {
     /// Stores `raw` (the parse of which is `doc`) as a remote version fetched from `url` and
     /// makes it the active version of `kind`, in one transaction that starts with the lease's
     /// fence. A version with the same digest is reused; the previously active one is
-    /// deactivated and the global config revision is bumped. `specs` are pinned to the version in
-    /// the same transaction; rows already pinned to it are kept (D28). A stale lease writes
-    /// nothing.
+    /// deactivated and the global config revision is bumped. The version is keyed by the document
+    /// and `specs` digests and `specs` are pinned to it in the same transaction (D28). A stale
+    /// lease writes nothing.
     fn insert_and_activate(
         &self,
         lease: &LeaderLease,

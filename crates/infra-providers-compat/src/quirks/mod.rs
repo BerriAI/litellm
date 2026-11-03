@@ -10,7 +10,7 @@ use http::HeaderMap;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::policy::Endpoint;
 use litellm_ports::provider::{FrozenBody, Protocol, ProtocolSet};
-use litellm_protocol::{Nullable, chat, completions, embeddings, messages, responses};
+use litellm_protocol::{Extra, Nullable, chat, completions, embeddings, messages, responses};
 use serde_json::value::RawValue;
 use url::Url;
 
@@ -215,4 +215,22 @@ fn without_strict(tools: Option<&mut [chat::Tool]>) -> bool {
             .is_some_and(|function| function.strict.take().is_some());
         on_tool || on_function || found
     })
+}
+
+/// The tool a response format is sent as to an upstream that cannot take one (`json_tool_call`,
+/// the reference's `RESPONSE_FORMAT_TOOL_NAME`).
+const JSON_TOOL: &str = "json_tool_call";
+
+fn json_tool(schema: Box<RawValue>) -> chat::Tool {
+    chat::Tool {
+        kind: "function".to_owned(),
+        function: Some(chat::FunctionDef {
+            name: JSON_TOOL.to_owned(),
+            description: None,
+            parameters: Some(schema),
+            strict: None,
+            extra: Extra::new(),
+        }),
+        extra: Extra::new(),
+    }
 }

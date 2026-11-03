@@ -1,6 +1,6 @@
 //! Mistral AI (https://docs.mistral.ai/api/endpoint/chat): Magistral takes its reasoning
 //! instructions as a system prompt rather than a parameter, tool schemas must not carry `$id` or
-//! `$schema`, and a turn with nothing in it is refused.
+//! `$schema`, `name` is taken on tool messages only, and a turn with nothing in it is refused.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -54,22 +54,39 @@ impl CompatQuirks for Mistral {
             return Ok(QuirkReport::NONE);
         };
         let mut report = QuirkReport::default();
-        if cx.model.to_ascii_lowercase().contains(MAGISTRAL) {
-            let effort = body.reasoning_effort.take().is_some();
-            let thinking = body.extra.remove("thinking").is_some();
-            if effort || thinking {
-                inject_reasoning_prompt(&mut body.messages)?;
-                report.rewritten.extend(["reasoning_effort", "messages"]);
-            }
+        if cx.model.to_ascii_lowercase().contains(MAGISTRAL)
+            && body.reasoning_effort.take().is_some()
+        {
+            inject_reasoning_prompt(&mut body.messages)?;
+            report.rewritten.extend(["reasoning_effort", "messages"]);
         }
         if clean_tool_schemas(body.tools.as_deref_mut())? {
             report.rewritten.push("tools");
+        }
+        if drop_names(&mut body.messages) {
+            report.rewritten.push("messages.name");
+            report.lossy.push("messages.name");
         }
         if drop_empty_messages(&mut body.messages)? {
             report.rewritten.push("messages");
         }
         Ok(report)
     }
+}
+
+/// The API takes `name` only on tool messages, and there only when it is not blank.
+fn drop_names(messages: &mut [chat::Message]) -> bool {
+    messages
+        .iter_mut()
+        .filter(|m| {
+            m.name
+                .as_deref()
+                .is_some_and(|name| m.role != "tool" || name.trim().is_empty())
+        })
+        .map(|m| m.name.take().is_some())
+        .filter(|dropped| *dropped)
+        .count()
+        > 0
 }
 
 /// Prepends the prompt to the first system message, or adds one in front.

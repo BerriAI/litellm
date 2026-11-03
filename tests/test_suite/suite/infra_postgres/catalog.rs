@@ -16,6 +16,7 @@ use litellm_infra_providers_compat::spec::{KnownIds, ProviderSpec};
 use litellm_infra_providers_compat::validate::{SpecSet, validate};
 use litellm_ports::catalog::{
     CatalogOrigin, CatalogStore, CatalogStoreError, DocKind, StoredSpec, UpsertOutcome,
+    specs_sha256,
 };
 use litellm_ports::jobs::{JobLock, JobName};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
@@ -367,14 +368,12 @@ async fn catalog_activation_pins_specs() {
         .unwrap();
         let expected: Vec<String> = specs.iter().map(|s| hex::encode(s.spec_hash)).collect();
         assert_eq!(stored_hashes, expected, "hashes are stored as lowercase hex");
+        let active = h.store.active(DocKind::PriceCatalog).await.unwrap().unwrap();
+        assert_eq!(active.specs_sha256, specs_sha256(&specs));
 
-        let other_raw = catalog_without("gpt-4o");
-        let other = h.upsert_pinned(&other_raw, &specs).await;
-        assert!(!other.activated);
-        assert!(
-            h.store.specs_of(other.id).await.unwrap().is_empty(),
-            "a version that is not activated pins nothing"
-        );
+        let again = h.upsert_pinned(EMBEDDED_PRICE_CATALOG, &specs).await;
+        assert_eq!((again.id, again.activated), (first.id, false), "same document and specs");
+        assert_eq!(h.global_revision().await, 1);
 
         let changed = with_edited_spec(
             &specs,
@@ -382,6 +381,24 @@ async fn catalog_activation_pins_specs() {
             "proven_zero = [400, 401, 402, 422, 429]",
             "proven_zero = [400, 401, 402, 429]",
         );
+        let other_raw = catalog_without("gpt-4o");
+        let other = h.upsert_pinned(&other_raw, &changed).await;
+        assert!(other.activated, "a spec change re-pins the active version");
+        assert_ne!(other.id, first.id);
+        let active = h.store.active(DocKind::PriceCatalog).await.unwrap().unwrap();
+        assert_eq!(active.id, other.id);
+        assert_eq!(
+            active.content_sha256,
+            document().unwrap().content_sha256,
+            "the active document is kept; only its specs change"
+        );
+        assert_eq!(active.specs_sha256, specs_sha256(&changed));
+        assert_eq!(h.store.specs_of(other.id).await.unwrap(), changed);
+        assert_eq!(h.store.specs_of(first.id).await.unwrap(), pinned, "the earlier version keeps its specs");
+        assert_eq!(h.global_revision().await, 2);
+        assert_eq!(h.active_rows().await, 1);
+        assert_eq!(h.rows().await, 3, "first, the other document, and the re-pinned first document");
+
         let lock = PgJobLock::connect(
             &SecretValue::new(h._db.url()),
             InstanceId::new(Ulid::new()),
@@ -393,34 +410,20 @@ async fn catalog_activation_pins_specs() {
         let lease = lock.try_acquire(SPEC_LEASE_JOB).await.unwrap().unwrap();
         let doc = parse_document(&other_raw).unwrap();
         let url = "http://127.0.0.1/catalog.json";
-        let activated = h
+        let remote = h
             .store
-            .insert_and_activate(&lease, DocKind::PriceCatalog, &other_raw, &doc, url, &changed)
-            .await
-            .unwrap();
-        assert_eq!(activated, other.id, "the stored version is reused");
-        let repinned = h.store.specs_of(activated).await.unwrap();
-        assert_eq!(repinned, changed);
-        let hash_of = |rows: &[StoredSpec], id: &str| {
-            rows.iter().find(|s| s.spec_id == id).unwrap().spec_hash
-        };
-        assert_ne!(hash_of(&repinned, "deepseek"), hash_of(&pinned, "deepseek"));
-        assert_eq!(hash_of(&repinned, "groq"), hash_of(&pinned, "groq"));
-        assert_eq!(
-            h.store.specs_of(first.id).await.unwrap(),
-            pinned,
-            "the earlier version keeps its specs"
-        );
-
-        h.store
             .insert_and_activate(&lease, DocKind::PriceCatalog, &other_raw, &doc, url, &specs)
             .await
             .unwrap();
-        assert_eq!(
-            h.store.specs_of(activated).await.unwrap(),
-            changed,
-            "a version's pinned specs never change"
-        );
+        assert_ne!(remote, other.id);
+        assert_eq!(h.store.specs_of(remote).await.unwrap(), specs);
+        let same = h
+            .store
+            .insert_and_activate(&lease, DocKind::PriceCatalog, &other_raw, &doc, url, &specs)
+            .await
+            .unwrap();
+        assert_eq!(same, remote, "the same document and specs reuse the version");
+        assert_eq!(h.global_revision().await, 3);
         lock.close().await;
         h.close().await;
     })

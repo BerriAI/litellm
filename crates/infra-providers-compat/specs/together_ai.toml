@@ -51,7 +51,10 @@ supported = [
   "frequency_penalty", "seed",
 ]
 
+# The OpenAI SDKs send `encoding_format` by default; the reference forwards every OpenAI
+# embeddings parameter to Together.
 [params.embeddings]
+supported = ["encoding_format"]
 
 [usage]
 source = "upstream"

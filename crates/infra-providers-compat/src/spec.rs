@@ -187,7 +187,74 @@ pub struct AuthSpec {
     pub optional: bool,
     #[serde(default)]
     pub static_headers: BTreeMap<String, String>,
+    /// A protocol whose endpoint takes the key under another header (deepseek `/anthropic`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<ProtocolAuth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responses: Option<ProtocolAuth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<ProtocolAuth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embeddings: Option<ProtocolAuth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_completion: Option<ProtocolAuth>,
 }
+
+/// The header auth of one protocol; its static headers are sent besides the spec-wide ones.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtocolAuth {
+    pub header: String,
+    /// `{key}` is the only placeholder; absent sends the key as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub static_headers: BTreeMap<String, String>,
+}
+
+/// The auth a request of one protocol is sent with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveAuth<'a> {
+    pub kind: AuthKind,
+    pub header: Option<&'a str>,
+    pub format: &'a str,
+    pub optional: bool,
+    pub static_headers: [Option<&'a BTreeMap<String, String>>; 2],
+}
+
+impl AuthSpec {
+    pub fn protocol(&self, protocol: SpecProtocol) -> Option<&ProtocolAuth> {
+        match protocol {
+            SpecProtocol::Chat => self.chat.as_ref(),
+            SpecProtocol::Responses => self.responses.as_ref(),
+            SpecProtocol::Messages => self.messages.as_ref(),
+            SpecProtocol::Embeddings => self.embeddings.as_ref(),
+            SpecProtocol::TextCompletion => self.text_completion.as_ref(),
+        }
+    }
+
+    /// The auth of `protocol` (`None`: a request of no protocol, such as the model list).
+    pub fn effective(&self, protocol: Option<SpecProtocol>) -> EffectiveAuth<'_> {
+        match protocol.and_then(|p| self.protocol(p)) {
+            Some(own) => EffectiveAuth {
+                kind: self.kind,
+                header: Some(own.header.as_str()),
+                format: own.format.as_deref().unwrap_or(KEY_PLACEHOLDER),
+                optional: self.optional,
+                static_headers: [Some(&self.static_headers), Some(&own.static_headers)],
+            },
+            None => EffectiveAuth {
+                kind: self.kind,
+                header: self.header.as_deref(),
+                format: self.format.as_deref().unwrap_or(KEY_PLACEHOLDER),
+                optional: self.optional,
+                static_headers: [Some(&self.static_headers), None],
+            },
+        }
+    }
+}
+
+pub const KEY_PLACEHOLDER: &str = "{key}";
 
 /// A protocol a spec can declare in `[protocols.*]` and `[params.*]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -953,6 +1020,10 @@ pub enum SpecError {
     ForbiddenStaticHeader(String),
     #[error("`{0}` looks like a secret")]
     SecretLikeValue(String),
+    #[error("auth.{0} is set but the protocol is not declared")]
+    AuthWithoutProtocol(SpecProtocol),
+    #[error("auth.{0} needs auth.kind = header")]
+    ProtocolAuthNotHeader(SpecProtocol),
     // Rule 4: parameters.
     #[error("`{name}` is not a {protocol} parameter")]
     UnknownParam {
@@ -966,6 +1037,8 @@ pub enum SpecError {
     },
     #[error("params.{0} is set but the protocol is not declared")]
     ParamsWithoutProtocol(SpecProtocol),
+    #[error("params.{0}.content is not applied by the adapter")]
+    ContentUnsupported(SpecProtocol),
     #[error("{protocol} rename target `{name}` collides with another parameter")]
     RenameConflict {
         protocol: SpecProtocol,

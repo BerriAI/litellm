@@ -152,13 +152,81 @@ impl SpecCostBound {
     }
 }
 
+/// The upstream-only switches hooks write: `thinking.type` other than `disabled` (DeepSeek) and
+/// `reasoning.enabled = true` (Together).
+fn upstream_reasoning_on(extra: &litellm_protocol::Extra) -> bool {
+    let thinking = extra
+        .get("thinking")
+        .and_then(|t| t.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| kind != "disabled");
+    let reasoning = extra
+        .get("reasoning")
+        .and_then(|r| r.get("enabled"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    thinking || reasoning
+}
+
+/// What a request exposes to the bound, as far as a quirk hook can change it (E-T11b-1 ②).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Exposure {
+    choices: u32,
+    reasoning: bool,
+    server_tool: bool,
+    stored: bool,
+    files: bool,
+}
+
+impl Exposure {
+    /// Unreadable content counts as files (fail closed).
+    pub(crate) fn of(body: &FrozenBody) -> Exposure {
+        let choices = match body {
+            FrozenBody::Chat(r) => r.n.unwrap_or(1),
+            FrozenBody::Completions(r) => r.n.unwrap_or(1).max(r.best_of.unwrap_or(1)),
+            FrozenBody::Messages(_) | FrozenBody::Responses(_) | FrozenBody::Embeddings(_) => 1,
+        };
+        Exposure {
+            choices,
+            reasoning: reasoning_on(body),
+            server_tool: server_tool(body),
+            stored: stored_content(body),
+            files: has_files(body).unwrap_or(true),
+        }
+    }
+
+    /// The first input `after` adds that the bound computed on `self` did not see and that costs
+    /// under `cb`: more choices, reasoning outside the cap, a billed server tool, or input (stored
+    /// content, files) no count covered.
+    pub(crate) fn widened(&self, after: &Exposure, cb: &CostBoundSpec) -> Option<&'static str> {
+        let unbounded_tools = cb.server_tools == ServerTools::Unbounded;
+        [
+            ("n", after.choices > self.choices),
+            (
+                "reasoning",
+                !cb.reasoning_in_cap && after.reasoning && !self.reasoning,
+            ),
+            (
+                "server_tools",
+                unbounded_tools && after.server_tool && !self.server_tool,
+            ),
+            ("stored_content", after.stored && !self.stored),
+            ("files", after.files && !self.files),
+        ]
+        .into_iter()
+        .find_map(|(input, widened)| widened.then_some(input))
+    }
+}
+
 /// The request turns reasoning on (a reasoning model is read from the catalog).
 fn reasoning_on(body: &FrozenBody) -> bool {
     match body {
-        FrozenBody::Chat(r) => r
-            .reasoning_effort
-            .as_deref()
-            .is_some_and(|effort| effort != REASONING_OFF),
+        FrozenBody::Chat(r) => {
+            r.reasoning_effort
+                .as_deref()
+                .is_some_and(|effort| effort != REASONING_OFF)
+                || upstream_reasoning_on(&r.extra)
+        }
         FrozenBody::Responses(r) => r
             .reasoning
             .as_ref()

@@ -17,7 +17,7 @@ use crate::BUILTIN_SPECS;
 use crate::params::ParamShape;
 use crate::quirks::{QuirkRegistry, builtin_registry};
 use crate::spec::{
-    Family, InputSource, KnownIds, MESSAGES_CAP, ParamTable, ProviderSpec, RuleOverlap,
+    AuthKind, Family, InputSource, KnownIds, MESSAGES_CAP, ParamTable, ProviderSpec, RuleOverlap,
     SCHEMA_VERSION, SpecError, SpecProtocol, StreamUsage, Trust, UsageSourceSpec, ValidatedSpec,
     spec_hash,
 };
@@ -209,11 +209,60 @@ fn secret_like(value: &str) -> bool {
     entropy >= SECRET_MIN_ENTROPY
 }
 
-/// Rule 3.
+/// Rule 3, for the spec-wide auth and each protocol's own.
 fn auth(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
     let auth = &spec.auth;
-    let mut seen: BTreeSet<String> = auth.header.iter().map(|h| h.to_ascii_lowercase()).collect();
-    for (name, value) in &auth.static_headers {
+    static_headers(auth.header.as_deref(), &auth.static_headers, "auth", errors);
+    let declared: BTreeSet<SpecProtocol> = spec.protocols.declared().collect();
+    for protocol in SpecProtocol::ALL {
+        let Some(own) = auth.protocol(protocol) else {
+            continue;
+        };
+        if !declared.contains(&protocol) {
+            errors.push(SpecError::AuthWithoutProtocol(protocol));
+        }
+        if auth.kind != AuthKind::Header {
+            errors.push(SpecError::ProtocolAuthNotHeader(protocol));
+        }
+        let field = format!("auth.{protocol}");
+        if has_placeholder(&own.header) {
+            errors.push(SpecError::Placeholder(format!("{field}.header")));
+        }
+        if own
+            .format
+            .as_deref()
+            .is_some_and(|format| has_placeholder(&format.replace("{key}", "")))
+        {
+            errors.push(SpecError::Placeholder(format!("{field}.format")));
+        }
+        let merged: BTreeMap<String, String> = auth
+            .static_headers
+            .iter()
+            .chain(&own.static_headers)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let overlap = auth
+            .static_headers
+            .keys()
+            .filter(|name| {
+                own.static_headers
+                    .keys()
+                    .any(|other| other.eq_ignore_ascii_case(name))
+            })
+            .map(|name| SpecError::DuplicateHeader(name.clone()));
+        errors.extend(overlap);
+        static_headers(Some(&own.header), &merged, &field, errors);
+    }
+}
+
+fn static_headers(
+    auth_header: Option<&str>,
+    headers: &BTreeMap<String, String>,
+    field: &str,
+    errors: &mut Vec<SpecError>,
+) {
+    let mut seen: BTreeSet<String> = auth_header.iter().map(|h| h.to_ascii_lowercase()).collect();
+    for (name, value) in headers {
         let lower = name.to_ascii_lowercase();
         if FORBIDDEN_STATIC_HEADERS.contains(&lower.as_str()) || lower.starts_with("x-litellm-") {
             errors.push(SpecError::ForbiddenStaticHeader(name.clone()));
@@ -223,7 +272,7 @@ fn auth(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
         }
         if secret_like(value) {
             errors.push(SpecError::SecretLikeValue(format!(
-                "auth.static_headers.{name}"
+                "{field}.static_headers.{name}"
             )));
         }
     }
@@ -239,6 +288,9 @@ fn params(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
         }
         if let Some(table) = table {
             param_table(protocol, table, errors);
+            if table.content.is_some() {
+                errors.push(SpecError::ContentUnsupported(protocol));
+            }
         }
         if GENERATIVE.contains(&protocol) && declared.contains(&protocol) {
             output_cap(protocol, table, spec.cost_bound.output_cap_enforced, errors);

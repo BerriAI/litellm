@@ -23,6 +23,12 @@ kind = "header"
 header = "Authorization"
 format = "Bearer {key}"
 
+# The Anthropic-shaped endpoint takes the key as `x-api-key` with `anthropic-version`, like
+# Anthropic's API (reference `deepseek/messages/transformation.py`).
+[auth.messages]
+header = "x-api-key"
+static_headers = { "anthropic-version" = "2023-06-01" }
+
 # D1: the last chunk carries the whole request's usage when `include_usage` is set.
 [protocols.chat]
 stream = true

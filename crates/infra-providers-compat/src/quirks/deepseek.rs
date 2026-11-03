@@ -1,15 +1,17 @@
 //! DeepSeek (https://api-docs.deepseek.com/guides/thinking_mode, .../guides/vision): thinking is
 //! switched with `thinking.type`, thinking mode needs every assistant turn's `reasoning_content`
 //! back, and only user turns of a vision model may carry images; other content lists are sent as
-//! text. The Anthropic-shaped endpoint takes the request as it is.
+//! text. Chat takes function tools only (others are dropped). The Anthropic-shaped endpoint refuses
+//! the explicit custom-tool discriminator `type: "custom"`.
 
-use litellm_ports::provider::{Protocol, ProtocolSet};
-use litellm_protocol::chat::{self, Content, ContentPart, MediaUrl};
+use litellm_ports::provider::{FrozenBody, Protocol, ProtocolSet};
+use litellm_protocol::chat::{self, Content, ContentPart, MediaUrl, ToolChoice};
+use litellm_protocol::messages;
 use serde_json::{Value, json};
 
 use super::{
-    CompatQuirks, QuirkCx, QuirkError, QuirkReport, UpstreamRequest, chat_mut, content_of,
-    part_type, set_content,
+    CompatQuirks, QuirkCx, QuirkError, QuirkReport, UpstreamRequest, content_of, part_type,
+    set_content,
 };
 
 const ID: &str = "deepseek";
@@ -38,23 +40,15 @@ impl CompatQuirks for DeepSeek {
         cx: &QuirkCx<'_>,
         req: &mut UpstreamRequest,
     ) -> Result<QuirkReport, QuirkError> {
-        let Some(body) = chat_mut(req) else {
-            return Ok(QuirkReport::NONE);
+        let body = match &mut req.body {
+            FrozenBody::Chat(body) => body,
+            FrozenBody::Messages(body) => return Ok(untyped_custom_tools(body)),
+            _ => return Ok(QuirkReport::NONE),
         };
         let mut report = QuirkReport::default();
-        if let Some(tool) = body
-            .tools
-            .iter()
-            .flatten()
-            .find(|tool| tool.kind != "function")
-        {
-            return Err(QuirkError {
-                quirk: ID,
-                reason: format!(
-                    "tool type `{}` is not supported; only function tools are",
-                    tool.kind
-                ),
-            });
+        if drop_non_function_tools(body) {
+            report.rewritten.push("tools");
+            report.lossy.push("tools");
         }
         let thinking = switch_thinking(body);
         if thinking.is_some() {
@@ -156,4 +150,59 @@ fn fit_content(messages: &mut [chat::Message], vision: bool) -> Result<bool, Qui
         changed = true;
     }
     Ok(changed)
+}
+
+/// Drops tools other than functions (requests bridged from Responses can carry them); a
+/// `tool_choice` naming a dropped tool goes too, and with no tool left so do the tool settings.
+fn drop_non_function_tools(body: &mut chat::Request) -> bool {
+    let Some(tools) = body.tools.as_mut() else {
+        return false;
+    };
+    let before = tools.len();
+    tools.retain(|tool| tool.kind == "function");
+    if tools.len() == before {
+        return false;
+    }
+    let empty = tools.is_empty();
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|tool| tool.function.as_ref().map(|f| f.name.as_str()))
+        .collect();
+    let choice_kept = match &body.tool_choice {
+        Some(ToolChoice::Named(named)) => {
+            named.kind == "function" && names.contains(&named.function.name.as_str())
+        }
+        Some(ToolChoice::Other(_)) => false,
+        Some(ToolChoice::Mode(_)) | None => true,
+    };
+    if empty {
+        body.tools = None;
+        body.tool_choice = None;
+        body.parallel_tool_calls = None;
+    } else if !choice_kept {
+        body.tool_choice = None;
+    }
+    true
+}
+
+/// Custom tools are sent without their `type`.
+fn untyped_custom_tools(body: &mut messages::Request) -> QuirkReport {
+    let stripped = body
+        .tools
+        .iter_mut()
+        .flatten()
+        .map(|tool| {
+            let custom = tool.kind.as_deref() == Some("custom");
+            if custom {
+                tool.kind = None;
+            }
+            custom
+        })
+        .filter(|custom| *custom)
+        .count();
+    let mut report = QuirkReport::default();
+    if stripped > 0 {
+        report.rewritten.push("tools");
+    }
+    report
 }

@@ -44,15 +44,15 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use url::Url;
 
-use crate::bound::SpecCostBound;
+use crate::bound::{Exposure, SpecCostBound};
 use crate::params::{self, ParamShape, ParamTarget};
 use crate::quirks::{
     ChunkAction, CompatQuirks, QuirkCx, QuirkRegistry, UpstreamChunk, UpstreamRequest,
     UpstreamResponse,
 };
 use crate::spec::{
-    AuthKind, ModelListingKind, ProtocolsSpec, SpecProtocol, StreamFormat, StreamUsage,
-    UsageSourceSpec, ValidatedSpec, model_of,
+    AuthKind, KEY_PLACEHOLDER, ModelListingKind, ProtocolsSpec, SpecProtocol, StreamFormat,
+    StreamUsage, UsageSourceSpec, ValidatedSpec, model_of,
 };
 
 /// Largest successful non-streaming response body read.
@@ -211,7 +211,7 @@ impl CompatAdapter {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
         let accept = if streaming { EVENT_STREAM } else { JSON };
         headers.insert(ACCEPT, HeaderValue::from_static(accept));
-        self.authorize(&mut headers, &mut url, credentials)?;
+        self.authorize(&mut headers, &mut url, credentials, Some(W::PROTOCOL))?;
         let request = build(Method::POST, &url, headers, Bytes::from(body))?;
         let transport = Transport::new(self.http.clone(), self.global_policy.clone(), d, route)?;
         Ok(Outbound {
@@ -222,42 +222,39 @@ impl CompatAdapter {
         })
     }
 
-    /// The credentials of `key` as the spec sends them (`[auth]`: header or query name, `{key}`
-    /// format); `None` when the spec names no valid header.
-    pub fn credentials_for(&self, key: &SecretValue) -> Option<ResolvedCredentials> {
-        let auth = &self.upstream.spec.spec().auth;
-        let field = auth.header.as_deref();
-        let value = || {
-            SecretValue::new(
-                auth.format
-                    .as_deref()
-                    .unwrap_or("{key}")
-                    .replace("{key}", key.expose()),
-            )
-        };
+    /// The credentials of `key` as the spec sends them on `protocol` (`[auth]` or `[auth.<protocol>]`:
+    /// header or query name, `{key}` format); `None` when the spec names no valid header.
+    pub fn credentials_for(
+        &self,
+        protocol: Option<SpecProtocol>,
+        key: &SecretValue,
+    ) -> Option<ResolvedCredentials> {
+        let auth = self.upstream.spec.spec().auth.effective(protocol);
+        let value = || SecretValue::new(auth.format.replace(KEY_PLACEHOLDER, key.expose()));
         match auth.kind {
             AuthKind::None => Some(ResolvedCredentials::None),
             AuthKind::Header => Some(ResolvedCredentials::Header {
-                name: HeaderName::from_bytes(field?.as_bytes()).ok()?,
+                name: HeaderName::from_bytes(auth.header?.as_bytes()).ok()?,
                 value: value(),
             }),
             AuthKind::Query => Some(ResolvedCredentials::Query {
-                name: field?.to_owned(),
+                name: auth.header?.to_owned(),
                 value: value(),
             }),
         }
     }
 
-    /// The spec's static headers and the call's credentials; a spec with auth refuses a call
+    /// The protocol's static headers and the call's credentials; a spec with auth refuses a call
     /// without them unless its auth is optional.
     fn authorize(
         &self,
         headers: &mut HeaderMap,
         url: &mut Url,
         credentials: &ResolvedCredentials,
+        protocol: Option<SpecProtocol>,
     ) -> Result<(), UpstreamError> {
-        let auth = &self.upstream.spec.spec().auth;
-        for (name, value) in &auth.static_headers {
+        let auth = self.upstream.spec.spec().auth.effective(protocol);
+        for (name, value) in auth.static_headers.into_iter().flatten().flatten() {
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| refused(UpstreamErrorClass::Server))?;
             let value =
@@ -436,7 +433,7 @@ impl CompatAdapter {
         let mut url = self.upstream.url(&cx, path, base, &d.row.endpoint);
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static(JSON));
-        self.authorize(&mut headers, &mut url, credentials)?;
+        self.authorize(&mut headers, &mut url, credentials, None)?;
         let request = build(Method::GET, &url, headers, Bytes::new())?;
         let route = PodRoute {
             session: None,
@@ -478,8 +475,9 @@ struct Outbound {
 }
 
 impl Upstream {
-    /// Runs the hook, then refuses a result that names a parameter the matrix does not offer or
-    /// changes the output cap (§7.4.4: hooks never widen the support table or touch billing).
+    /// Runs the hook, then refuses a result that names a parameter the matrix does not offer,
+    /// changes the output cap, or exposes the bound to an input it did not see (§7.4.4, §7.4.5:
+    /// hooks never widen the support table or change the bound).
     fn rewrite<W: Wire>(
         &self,
         cx: &QuirkCx<'_>,
@@ -491,8 +489,10 @@ impl Upstream {
         };
         let before: BTreeSet<String> = req.present().into_iter().collect();
         let cap = req.output_cap(&self.spec);
+        let body = req.into_body();
+        let exposed = Exposure::of(&body);
         let mut upstream = UpstreamRequest {
-            body: req.into_body(),
+            body,
             headers: HeaderMap::new(),
         };
         let report = hook.rewrite_request(cx, &mut upstream).map_err(|err| {
@@ -501,6 +501,15 @@ impl Upstream {
         })?;
         if !report.rewritten.is_empty() {
             tracing::debug!(quirk = hook.id(), rewritten = ?report.rewritten, lossy = ?report.lossy, "compat_quirk_rewrote_request");
+        }
+        let cost_bound = &self.spec.spec().cost_bound;
+        if let Some(input) = exposed.widened(&Exposure::of(&upstream.body), cost_bound) {
+            tracing::error!(
+                quirk = hook.id(),
+                input,
+                "compat_quirk_widened_the_cost_bound"
+            );
+            return Err(hook_bug(hook, "widened the cost bound"));
         }
         let req =
             W::from_body(upstream.body).ok_or_else(|| hook_bug(hook, "changed the protocol"))?;

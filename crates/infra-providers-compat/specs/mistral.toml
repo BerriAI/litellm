@@ -36,7 +36,10 @@ supported = [
 ]
 renames = { max_completion_tokens = "max_tokens", seed = "random_seed" }
 
+# The OpenAI SDKs send `encoding_format` by default; the reference forwards it
+# (`MistralEmbeddingConfig`, `llms/openai/openai.py`).
 [params.embeddings]
+supported = ["encoding_format"]
 
 [usage]
 source = "upstream"
