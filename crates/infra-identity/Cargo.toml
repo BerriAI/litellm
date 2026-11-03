@@ -20,4 +20,5 @@ tokio.workspace = true
 tracing.workspace = true
 bytes.workspace = true
 http.workspace = true
+url.workspace = true
 hex.workspace = true

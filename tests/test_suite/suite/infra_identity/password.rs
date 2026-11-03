@@ -1,6 +1,6 @@
 //! argon2id parameters, verification and rehash detection (plan Task 18, D14).
 
-use argon2::password_hash::{PasswordHasher as _, SaltString};
+use argon2::password_hash::{PasswordHash, PasswordHasher as _, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 use futures_util::future::join_all;
 use litellm_domain::identity::password::DUMMY_PHC;
@@ -82,6 +82,19 @@ async fn argon2id_parameters_and_rehash() {
 async fn dummy_hash_has_current_parameters_and_never_matches() {
     let hasher = Argon2Hasher::new();
     assert!(DUMMY_PHC.starts_with(CURRENT_PREFIX));
+    let real = hasher.hash(&secret("any password at all")).await.unwrap();
+    let dummy = PasswordHash::new(DUMMY_PHC).expect("the dummy hash parses");
+    let current = PasswordHash::new(&real).unwrap();
+    assert_eq!(dummy.algorithm, current.algorithm);
+    assert_eq!(dummy.version, current.version);
+    let (dummy_params, current_params) = (
+        Params::try_from(&dummy).unwrap(),
+        Params::try_from(&current).unwrap(),
+    );
+    assert_eq!(dummy_params.m_cost(), current_params.m_cost());
+    assert_eq!(dummy_params.t_cost(), current_params.t_cost());
+    assert_eq!(dummy_params.p_cost(), current_params.p_cost());
+    assert_eq!(dummy.hash.map(|h| h.len()), current.hash.map(|h| h.len()));
     for attempt in [
         "",
         "password",
