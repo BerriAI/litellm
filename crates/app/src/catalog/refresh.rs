@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use litellm_domain::cost::catalog::{IntegrityLimits, check_integrity, parse_document};
-use litellm_ports::catalog::{CatalogSource, CatalogStore, DocKind, StoredSpec};
+use litellm_ports::catalog::{CatalogSource, CatalogStore, DocKind, StoredSpec, specs_sha256};
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
 
 use crate::jobs::{Job, RunFailure, Schedule};
@@ -37,7 +37,10 @@ impl<S: CatalogSource, K: CatalogStore> CatalogRefreshJob<S, K> {
             .transpose()
             .map_err(RunFailure::failed)?;
         check_integrity(&doc, previous, &self.limits).map_err(RunFailure::failed)?;
-        if active.is_some_and(|meta| meta.content_sha256 == doc.content_sha256) {
+        let specs = specs_sha256(&self.specs);
+        if active.is_some_and(|meta| {
+            meta.content_sha256 == doc.content_sha256 && meta.specs_sha256 == specs
+        }) {
             tracing::debug!(sha256 = %doc.content_sha256, "catalog_refresh_unchanged");
             return Ok(());
         }

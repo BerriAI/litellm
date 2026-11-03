@@ -8,7 +8,7 @@ use litellm_domain::cost::catalog::{
 use litellm_domain::ids::CatalogVersionId;
 use litellm_ports::catalog::{
     CatalogOrigin, CatalogStore, CatalogStoreError, CatalogVersionMeta, DocKind, StoredSpec,
-    UpsertOutcome,
+    UpsertOutcome, specs_sha256,
 };
 use litellm_ports::clock::IdGen;
 use litellm_ports::config::ConfigScope;
@@ -79,26 +79,27 @@ impl CatalogStore for PgCatalogStore {
         let encoded = EncodedVersion::new(raw, doc)?;
         let mut tx = self.pool.begin().await.map_err(db)?;
         lock_global_revision(&mut tx).await?;
-        let id = insert_version(&mut tx, &*self.ids, kind, &encoded, doc, None).await?;
-        let has_active = sqlx::query_scalar!(
-            "SELECT EXISTS (SELECT 1 FROM catalog_versions \
-             WHERE doc_kind = $1 AND is_active) AS \"present!\"",
-            kind_name(kind)
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db)?;
-        if !has_active {
-            mark_active(&mut tx, id).await?;
-            pin_specs(&mut tx, id, specs).await?;
-            bump(&mut tx, &ConfigScope::Global)
-                .await
-                .map_err(|e| CatalogStoreError::Db(e.to_string()))?;
-        }
+        let new = NewVersion {
+            kind,
+            encoded: &encoded,
+            doc,
+            url: None,
+            specs,
+        };
+        let embedded = insert_version(&mut tx, &*self.ids, new).await?;
+        let active = fetch_active_meta(&mut tx, kind).await?;
+        let target = match &active {
+            None => embedded,
+            Some(meta) if meta.specs_sha256 == specs_sha256(specs) => to_uuid(meta.id.ulid()),
+            Some(meta) => repinned_version(&mut tx, &*self.ids, meta, specs).await?,
+        };
+        let current = active.map(|meta| to_uuid(meta.id.ulid()));
+        let activated = switch_active(&mut tx, kind, current, target).await?;
         tx.commit().await.map_err(db)?;
+        let id = if activated { target } else { embedded };
         Ok(UpsertOutcome {
             id: CatalogVersionId::new(from_uuid(id)),
-            activated: !has_active,
+            activated,
         })
     }
 
@@ -122,28 +123,18 @@ impl CatalogStore for PgCatalogStore {
             .await
             .map_err(CatalogStoreError::Fenced)?;
         lock_global_revision(&mut tx).await?;
-        let id = insert_version(&mut tx, &*self.ids, kind, &encoded, doc, Some(url)).await?;
-        let active = sqlx::query_scalar!(
-            "SELECT id FROM catalog_versions WHERE doc_kind = $1 AND is_active",
-            kind_name(kind)
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db)?;
-        if active != Some(id) {
-            sqlx::query!(
-                "UPDATE catalog_versions SET is_active = false WHERE doc_kind = $1 AND is_active",
-                kind_name(kind)
-            )
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
-            mark_active(&mut tx, id).await?;
-            bump(&mut tx, &ConfigScope::Global)
-                .await
-                .map_err(|e| CatalogStoreError::Db(e.to_string()))?;
-        }
-        pin_specs(&mut tx, id, specs).await?;
+        let new = NewVersion {
+            kind,
+            encoded: &encoded,
+            doc,
+            url: Some(url),
+            specs,
+        };
+        let id = insert_version(&mut tx, &*self.ids, new).await?;
+        let current = fetch_active_meta(&mut tx, kind)
+            .await?
+            .map(|meta| to_uuid(meta.id.ulid()));
+        switch_active(&mut tx, kind, current, id).await?;
         tx.commit().await.map_err(db)?;
         Ok(CatalogVersionId::new(from_uuid(id)))
     }
@@ -176,8 +167,8 @@ impl CatalogStore for PgCatalogStore {
     }
 }
 
-/// Pins `specs` to version `id`; a spec already pinned to it keeps its row (D28: a version's spec
-/// contract never changes).
+/// Pins `specs` to version `id`. The version is keyed by their digest, so a row already there is
+/// the same spec (D28: a version's spec contract never changes).
 async fn pin_specs(
     conn: &mut PgConnection,
     id: uuid::Uuid,
@@ -251,42 +242,121 @@ async fn lock_global_revision(conn: &mut PgConnection) -> Result<(), CatalogStor
     Ok(())
 }
 
-/// Inserts the version keyed by its digest (an existing row is kept as is) and returns its id.
-/// `url` is the remote source; `None` stores an embedded version.
+/// Inserts the version keyed by its document and spec digests (an existing row is kept as is),
+/// pins `specs` to it and returns its id. `url` is the remote source; `None` stores an embedded
+/// version.
 async fn insert_version(
     conn: &mut PgConnection,
     ids: &dyn IdGen,
-    kind: DocKind,
-    encoded: &EncodedVersion,
-    doc: &CatalogDocument,
-    url: Option<&str>,
+    new: NewVersion<'_>,
 ) -> Result<uuid::Uuid, CatalogStoreError> {
-    let source = if url.is_some() { "remote" } else { "embedded" };
+    let source = if new.url.is_some() {
+        "remote"
+    } else {
+        "embedded"
+    };
+    let specs_digest = specs_sha256(new.specs);
     sqlx::query!(
         "INSERT INTO catalog_versions \
-         (id, doc_kind, content_sha256, content_gz, entry_count, load_report, source, source_url) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-         ON CONFLICT (doc_kind, content_sha256) DO NOTHING",
+         (id, doc_kind, content_sha256, specs_sha256, content_gz, entry_count, load_report, source, \
+         source_url) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+         ON CONFLICT (doc_kind, content_sha256, specs_sha256) DO NOTHING",
         to_uuid(ids.ulid()),
-        kind_name(kind),
-        doc.content_sha256,
-        encoded.content_gz,
-        encoded.entry_count,
-        encoded.load_report,
+        kind_name(new.kind),
+        new.doc.content_sha256,
+        specs_digest,
+        new.encoded.content_gz,
+        new.encoded.entry_count,
+        new.encoded.load_report,
         source,
-        url
+        new.url
     )
     .execute(&mut *conn)
     .await
     .map_err(db)?;
+    let id = version_id(conn, new.kind, &new.doc.content_sha256, &specs_digest).await?;
+    pin_specs(conn, id, new.specs).await?;
+    Ok(id)
+}
+
+struct NewVersion<'a> {
+    kind: DocKind,
+    encoded: &'a EncodedVersion,
+    doc: &'a CatalogDocument,
+    url: Option<&'a str>,
+    specs: &'a [StoredSpec],
+}
+
+async fn version_id(
+    conn: &mut PgConnection,
+    kind: DocKind,
+    content_sha256: &str,
+    specs_digest: &str,
+) -> Result<uuid::Uuid, CatalogStoreError> {
     sqlx::query_scalar!(
-        "SELECT id FROM catalog_versions WHERE doc_kind = $1 AND content_sha256 = $2",
+        "SELECT id FROM catalog_versions \
+         WHERE doc_kind = $1 AND content_sha256 = $2 AND specs_sha256 = $3",
         kind_name(kind),
-        doc.content_sha256
+        content_sha256,
+        specs_digest
     )
     .fetch_one(conn)
     .await
     .map_err(db)
+}
+
+/// The version with `active`'s document and `specs` pinned (stored once), for a spec change
+/// that leaves the catalog document as it is.
+async fn repinned_version(
+    conn: &mut PgConnection,
+    ids: &dyn IdGen,
+    active: &CatalogVersionMeta,
+    specs: &[StoredSpec],
+) -> Result<uuid::Uuid, CatalogStoreError> {
+    let specs_digest = specs_sha256(specs);
+    sqlx::query!(
+        "INSERT INTO catalog_versions \
+         (id, doc_kind, content_sha256, specs_sha256, content_gz, entry_count, load_report, source, \
+         source_url) \
+         SELECT $1, doc_kind, content_sha256, $2, content_gz, entry_count, load_report, source, \
+         source_url FROM catalog_versions WHERE id = $3 \
+         ON CONFLICT (doc_kind, content_sha256, specs_sha256) DO NOTHING",
+        to_uuid(ids.ulid()),
+        specs_digest,
+        to_uuid(active.id.ulid())
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
+    let id = version_id(conn, active.doc_kind, &active.content_sha256, &specs_digest).await?;
+    pin_specs(conn, id, specs).await?;
+    Ok(id)
+}
+
+/// Makes `id` the only active version of `kind` and bumps the global revision; a no-op when it
+/// already is. Returns whether it changed.
+async fn switch_active(
+    conn: &mut PgConnection,
+    kind: DocKind,
+    current: Option<uuid::Uuid>,
+    id: uuid::Uuid,
+) -> Result<bool, CatalogStoreError> {
+    if current == Some(id) {
+        return Ok(false);
+    }
+    sqlx::query!(
+        "UPDATE catalog_versions SET is_active = false WHERE doc_kind = $1 AND is_active",
+        kind_name(kind)
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
+    mark_active(conn, id).await?;
+    bump(conn, &ConfigScope::Global)
+        .await
+        .map_err(|e| CatalogStoreError::Db(e.to_string()))?;
+    Ok(true)
 }
 
 /// The active version of `kind` on `conn`; shared by [`CatalogStore::active`] and the snapshot
@@ -296,8 +366,8 @@ pub(crate) async fn fetch_active_meta(
     kind: DocKind,
 ) -> Result<Option<CatalogVersionMeta>, CatalogStoreError> {
     let row = sqlx::query!(
-        "SELECT id, content_sha256, entry_count, source, source_url FROM catalog_versions \
-         WHERE doc_kind = $1 AND is_active",
+        "SELECT id, content_sha256, specs_sha256, entry_count, source, source_url \
+         FROM catalog_versions WHERE doc_kind = $1 AND is_active",
         kind_name(kind)
     )
     .fetch_optional(conn)
@@ -321,6 +391,7 @@ pub(crate) async fn fetch_active_meta(
             id,
             doc_kind: kind,
             content_sha256: r.content_sha256,
+            specs_sha256: r.specs_sha256,
             entry_count,
             source,
         })

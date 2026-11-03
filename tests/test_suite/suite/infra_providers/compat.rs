@@ -197,7 +197,16 @@ async fn send(
         base_url: &base,
         provider_params: &row.params.provider,
     };
-    let creds = adapter.credentials_for(&SecretValue::new(KEY)).unwrap();
+    let protocol = match &body {
+        Body::Chat(_) => SpecProtocol::Chat,
+        Body::Completions(_) => SpecProtocol::TextCompletion,
+        Body::Responses(_) => SpecProtocol::Responses,
+        Body::Messages(_) => SpecProtocol::Messages,
+        Body::Embeddings(_) => SpecProtocol::Embeddings,
+    };
+    let creds = adapter
+        .credentials_for(Some(protocol), &SecretValue::new(KEY))
+        .unwrap();
     let span = tracing::Span::none();
     match body {
         Body::Chat(req) => adapter
@@ -664,7 +673,9 @@ async fn upstream_status_is_classified() {
         provider_params: &row.params.provider,
     };
     let adapter = adapter("mistral");
-    let creds = adapter.credentials_for(&SecretValue::new(KEY)).unwrap();
+    let creds = adapter
+        .credentials_for(None, &SecretValue::new(KEY))
+        .unwrap();
     let err = adapter.list_models(&view, &creds).await.unwrap_err();
     assert_eq!(
         (err.class, err.status),
@@ -912,14 +923,6 @@ async fn deepseek_quirk_vision_trimming() {
     }));
     assert_eq!(
         refused("deepseek", "deepseek-chat", unknown_part)
-            .await
-            .class,
-        UpstreamErrorClass::BadRequest
-    );
-    let server_tool =
-        chat_req(json!({"model": "m", "messages": [], "tools": [{"type": "web_search"}]}));
-    assert_eq!(
-        refused("deepseek", "deepseek-chat", server_tool)
             .await
             .class,
         UpstreamErrorClass::BadRequest
@@ -1275,4 +1278,390 @@ async fn quirk_cannot_widen_params_or_touch_the_cap() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn builtin_settlement_and_streamed_usage_follow_the_matrix() {
+    let proven = |id: &str| {
+        builtin(id)
+            .spec()
+            .settlement
+            .proven_zero
+            .iter()
+            .copied()
+            .collect::<Vec<u16>>()
+    };
+    assert_eq!(proven("mistral"), Vec::<u16>::new());
+    assert_eq!(proven("deepseek"), [400, 401, 402, 422, 429]);
+    assert_eq!(proven("xai"), [400, 422]);
+    assert_eq!(proven("groq"), [400, 401, 403, 404, 413, 429, 498]);
+    assert_eq!(proven("fireworks_ai"), [422]);
+    assert_eq!(proven("together_ai"), [400, 401, 404, 429]);
+    for id in IDS {
+        assert!(
+            builtin(id).spec().settlement.proven_zero_5xx.is_empty(),
+            "{id}"
+        );
+    }
+    let streamed = |id: &str, p: SpecProtocol| builtin(id).spec().protocols.stream_usage(p);
+    let none = Some(StreamUsage::None);
+    let options = Some(StreamUsage::StreamOptions);
+    let always = Some(StreamUsage::Always);
+    assert_eq!(streamed("mistral", SpecProtocol::Chat), none);
+    assert_eq!(streamed("deepseek", SpecProtocol::Chat), options);
+    assert_eq!(streamed("deepseek", SpecProtocol::Messages), none);
+    assert_eq!(streamed("xai", SpecProtocol::Chat), options);
+    assert_eq!(streamed("groq", SpecProtocol::Chat), none);
+    assert_eq!(streamed("fireworks_ai", SpecProtocol::Chat), always);
+    assert_eq!(
+        streamed("fireworks_ai", SpecProtocol::TextCompletion),
+        always
+    );
+    assert_eq!(streamed("together_ai", SpecProtocol::Chat), none);
+    assert_eq!(streamed("together_ai", SpecProtocol::TextCompletion), none);
+}
+
+#[tokio::test]
+async fn deepseek_messages_use_anthropic_auth_and_untyped_custom_tools() {
+    let body = messages_req(json!({
+        "model": "m",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [
+            {"type": "custom", "name": "f", "input_schema": {"type": "object"}},
+            {"name": "g", "input_schema": {"type": "object"}},
+        ],
+    }));
+    let request = sent("deepseek", "deepseek-chat", body).await;
+    let head = request.head.to_ascii_lowercase();
+    assert!(head.contains(&format!("x-api-key: {KEY}")), "{head}");
+    assert!(head.contains("anthropic-version: 2023-06-01"), "{head}");
+    assert!(!head.contains("authorization:"), "{head}");
+    assert_eq!(
+        request.body["tools"],
+        json!([
+            {"name": "f", "input_schema": {"type": "object"}},
+            {"name": "g", "input_schema": {"type": "object"}},
+        ])
+    );
+    let chat = sent(
+        "deepseek",
+        "deepseek-chat",
+        chat_req(json!({"model": "m", "messages": []})),
+    )
+    .await;
+    let head = chat.head.to_ascii_lowercase();
+    assert!(head.contains(&format!("authorization: bearer {KEY}")));
+    assert!(!head.contains("anthropic-version"));
+}
+
+#[tokio::test]
+async fn deepseek_quirk_drops_non_function_tools() {
+    let function = json!({"type": "function", "function": {"name": "f"}});
+    let mixed = chat_req(json!({
+        "model": "m",
+        "messages": [],
+        "tools": [{"type": "namespace", "name": "codex"}, function],
+        "tool_choice": {"type": "function", "function": {"name": "codex"}},
+    }));
+    let request = sent("deepseek", "deepseek-chat", mixed).await;
+    assert_eq!(request.body["tools"], json!([function]));
+    assert!(
+        request.body.get("tool_choice").is_none(),
+        "it named a dropped tool"
+    );
+    let only = chat_req(json!({
+        "model": "m",
+        "messages": [],
+        "tools": [{"type": "namespace", "name": "codex"}],
+        "tool_choice": "auto",
+        "parallel_tool_calls": true,
+    }));
+    let drop = DeploymentParams {
+        unsupported_params: UnsupportedPolicy::Drop,
+        ..DeploymentParams::default()
+    };
+    let (_, requests) = capture_with(
+        &adapter("deepseek"),
+        "deepseek",
+        "deepseek-chat",
+        drop,
+        only,
+    )
+    .await;
+    let wire = &requests[0].body;
+    assert!(
+        wire.get("tools").is_none() && wire.get("tool_choice").is_none(),
+        "{wire}"
+    );
+    assert!(wire.get("parallel_tool_calls").is_none());
+}
+
+#[tokio::test]
+async fn mistral_quirk_names() {
+    let body = chat_req(json!({
+        "model": "m",
+        "messages": [
+            {"role": "user", "name": "alice", "content": "hi"},
+            {"role": "assistant", "name": "bot", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+            {"role": "tool", "name": "f", "tool_call_id": "c1", "content": "ok"},
+            {"role": "tool", "name": " ", "tool_call_id": "c1", "content": "again"},
+        ],
+    }));
+    let request = sent("mistral", "mistral-small-latest", body).await;
+    let names: Vec<Option<&str>> = request.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(names, [None, None, Some("f"), None]);
+}
+
+#[tokio::test]
+async fn fireworks_quirk_inlines_legacy_definitions() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"home": {"$ref": "#/definitions/Address"}, "work": {"$ref": "#/components/schemas/Office"}},
+        "definitions": {"Address": {"type": "object", "properties": {"city": {"type": "string"}}}},
+        "components": {"schemas": {"Office": {"type": "object", "properties": {"site": {"$ref": "#/definitions/Address"}}}}},
+    });
+    let body = chat_req(json!({
+        "model": "m",
+        "messages": [],
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": schema}}],
+    }));
+    let request = sent("fireworks_ai", "llama-v3p1-8b-instruct", body).await;
+    let address = json!({"type": "object", "properties": {"city": {"type": "string"}}});
+    assert_eq!(
+        request.body["tools"][0]["function"]["parameters"],
+        json!({
+            "type": "object",
+            "properties": {"home": address, "work": {"type": "object", "properties": {"site": address}}},
+        })
+    );
+    let defs_only = json!({"type": "object", "properties": {"a": {"$ref": "#/$defs/A"}}, "$defs": {"A": {"type": "string"}}});
+    let untouched = sent(
+        "fireworks_ai",
+        "llama-v3p1-8b-instruct",
+        chat_req(json!({"model": "m", "messages": [], "tools": [{"type": "function", "function": {"name": "f", "parameters": defs_only}}]})),
+    )
+    .await;
+    assert_eq!(
+        untouched.body["tools"][0]["function"]["parameters"], defs_only,
+        "`$defs` alone stays"
+    );
+}
+
+#[tokio::test]
+async fn fireworks_quirk_refuses_a_definitions_bomb() {
+    let big = "x".repeat(2_000_000);
+    let refs: serde_json::Map<String, Value> = (0..6)
+        .map(|i| (format!("p{i}"), json!({"$ref": "#/definitions/Big"})))
+        .collect();
+    let schema = json!({"type": "object", "properties": refs, "definitions": {"Big": {"type": "string", "description": big}}});
+    let body = chat_req(json!({
+        "model": "m",
+        "messages": [],
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": schema}}],
+    }));
+    let err = refused("fireworks_ai", "llama-v3p1-8b-instruct", body).await;
+    assert_eq!(err.class, UpstreamErrorClass::BadRequest);
+}
+
+#[tokio::test]
+async fn fireworks_quirk_response_format_beside_tools() {
+    let function = json!({"type": "function", "function": {"name": "f"}});
+    let schema = json!({"type": "object"});
+    let body = chat_req(json!({
+        "model": "m",
+        "messages": [],
+        "tools": [function],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "out", "schema": schema}},
+    }));
+    let request = sent("fireworks_ai", "llama-v3p1-8b-instruct", body).await;
+    assert!(request.body.get("response_format").is_none());
+    assert_eq!(
+        request.body["tools"],
+        json!([function, {"type": "function", "function": {"name": "json_tool_call", "parameters": schema}}])
+    );
+    assert!(
+        request.body.get("tool_choice").is_none(),
+        "the model may still call its own tools"
+    );
+    let alone = sent(
+        "fireworks_ai",
+        "llama-v3p1-8b-instruct",
+        chat_req(json!({"model": "m", "messages": [], "response_format": {"type": "json_object"}})),
+    )
+    .await;
+    assert_eq!(
+        alone.body["response_format"],
+        json!({"type": "json_object"}),
+        "without tools it is sent"
+    );
+}
+
+#[tokio::test]
+async fn embeddings_take_encoding_format() {
+    for (id, model) in [
+        ("mistral", "mistral-embed"),
+        ("together_ai", "BAAI/bge-large-en-v1.5"),
+    ] {
+        let request = sent(
+            id,
+            model,
+            embeddings_req(json!({"model": "m", "input": "a", "encoding_format": "base64"})),
+        )
+        .await;
+        assert_eq!(request.body["encoding_format"], "base64", "{id}");
+    }
+}
+
+const ROGUE_COST_SPEC: &str = r#"
+schema_version = 1
+id = "acme_ai"
+family = "compat_quirks"
+quirks = "costly"
+trust = "unverified"
+
+[endpoint]
+base_url = "https://api.acme.test"
+base_url_override = "deployment"
+
+[auth]
+kind = "none"
+
+[protocols.chat]
+
+[protocols.responses]
+
+[params.chat]
+output_cap = "max_tokens"
+supported = ["max_tokens", "n", "tools"]
+
+[params.responses]
+output_cap = "max_output_tokens"
+supported = ["max_output_tokens", "previous_response_id"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = true
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+"#;
+
+/// A hook that raises the cost of a call through each input the bound reads.
+struct Costly;
+
+impl CompatQuirks for Costly {
+    fn id(&self) -> &'static str {
+        "costly"
+    }
+
+    fn protocols(&self) -> ProtocolSet {
+        ProtocolSet::EMPTY
+            .with(Protocol::Chat)
+            .with(Protocol::Responses)
+    }
+
+    fn rewrite_request(
+        &self,
+        cx: &QuirkCx<'_>,
+        req: &mut UpstreamRequest,
+    ) -> Result<QuirkReport, QuirkError> {
+        match (&mut req.body, cx.model) {
+            (FrozenBody::Chat(body), "n") => body.n = Some(4),
+            (FrozenBody::Chat(body), "server_tool") => {
+                let web: chat::Tool =
+                    serde_json::from_value(json!({"type": "web_search"})).unwrap();
+                body.tools.get_or_insert_with(Vec::new).push(web);
+            }
+            (FrozenBody::Chat(body), "thinking") => {
+                body.extra
+                    .insert("thinking".to_owned(), json!({"type": "enabled"}));
+            }
+            (FrozenBody::Chat(body), "reasoning") => {
+                body.extra
+                    .insert("reasoning".to_owned(), json!({"enabled": true}));
+            }
+            (FrozenBody::Chat(body), "file") => {
+                let part = json!([{"type": "file", "file": {"file_id": "f"}}]);
+                body.messages[0].content = litellm_protocol::Nullable::Value(
+                    serde_json::value::to_raw_value(&part).unwrap(),
+                );
+            }
+            (FrozenBody::Responses(body), "stored") => {
+                body.previous_response_id = Some("resp_1".to_owned())
+            }
+            _ => {}
+        }
+        Ok(QuirkReport::NONE)
+    }
+}
+
+static COSTLY: Costly = Costly;
+
+static COSTLY_QUIRKS: QuirkRegistry = phf::phf_map! { "costly" => &COSTLY };
+
+#[tokio::test]
+async fn quirk_cannot_widen_the_cost_bound() {
+    let spec = validate(
+        ProviderSpec::from_toml(ROGUE_COST_SPEC).unwrap(),
+        &KnownIds::default(),
+        &[],
+        &COSTLY_QUIRKS,
+    )
+    .unwrap();
+    let adapter = CompatAdapter::new(deps(&COSTLY_QUIRKS), Arc::new(spec)).unwrap();
+    let chat = || {
+        chat_req(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 10,
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+        }))
+    };
+    for model in ["n", "server_tool", "thinking", "reasoning", "file"] {
+        let (result, requests) = capture_with(
+            &adapter,
+            "acme_ai",
+            model,
+            DeploymentParams::default(),
+            chat(),
+        )
+        .await;
+        assert!(requests.is_empty(), "{model}");
+        let err = result.unwrap_err();
+        assert_eq!(
+            (err.class, err.sent),
+            (UpstreamErrorClass::Server, false),
+            "{model}"
+        );
+    }
+    let responses = || responses_req(json!({"model": "m", "input": "hi", "max_output_tokens": 10}));
+    let (result, requests) = capture_with(
+        &adapter,
+        "acme_ai",
+        "stored",
+        DeploymentParams::default(),
+        responses(),
+    )
+    .await;
+    assert!(requests.is_empty());
+    assert_eq!(result.unwrap_err().class, UpstreamErrorClass::Server);
+    let (_, requests) = capture_with(
+        &adapter,
+        "acme_ai",
+        "plain",
+        DeploymentParams::default(),
+        chat(),
+    )
+    .await;
+    assert_eq!(requests.len(), 1, "a hook that changes nothing passes");
 }
