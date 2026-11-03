@@ -30,8 +30,8 @@ use litellm_domain::usage::detail::UsageDetail;
 use litellm_domain::usage::event::{UsageEvent, UsageEventStatus};
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::billing::{
-    Accrual, BillingError, ExpireOutcome, Lease, SettleItem, SettleOutcome, Settled, SettledItem,
-    SettlementBatch,
+    Accrual, BillingError, EventMeta, ExpireOutcome, Lease, SettleItem, SettleOutcome, Settled,
+    SettledItem, SettlementBatch,
 };
 use litellm_ports::clock::IdGen;
 use rust_decimal::Decimal;
@@ -60,6 +60,7 @@ pub(super) struct Metered {
     pub(super) detail: UsageDetail,
     pub(super) cost: CostBreakdown,
     pub(super) evidence: Option<Value>,
+    pub(super) meta: EventMeta,
 }
 
 /// A manual resolution (§8.7.1): the verified amount (`None`: not executed), its evidence and
@@ -142,6 +143,7 @@ struct Settlement {
     detail: UsageDetail,
     cost: CostBreakdown,
     evidence: Option<Value>,
+    meta: EventMeta,
     status: UsageEventStatus,
     /// Meters beyond the operation's bound (R8).
     overage: Vec<Meter>,
@@ -221,6 +223,7 @@ fn metered(item: SettleItem) -> Item {
             detail: item.usage_detail,
             cost: item.cost,
             evidence: item.evidence,
+            meta: item.meta,
         })),
     }
 }
@@ -631,6 +634,7 @@ fn settlement(
         detail: m.detail,
         cost: m.cost,
         evidence: m.evidence,
+        meta: m.meta,
         status: UsageEventStatus::Settled,
         overage,
     })
@@ -643,6 +647,7 @@ fn resolved(row: &OpRow, verified: Money) -> Result<Settlement, BillingError> {
         detail: row_detail(row)?,
         cost: row_cost(row, verified)?,
         evidence: None,
+        meta: EventMeta::default(),
         status: UsageEventStatus::Resolved,
         overage: Vec::new(),
     })
@@ -673,6 +678,7 @@ fn contract_settlement(
             detail,
             cost: row_cost(row, Money::new(row.upper_bound))?,
             evidence: Some(evidence),
+            meta: EventMeta::default(),
         },
     )
 }
@@ -1207,6 +1213,10 @@ struct TransitionColumns {
     requested_groups: Vec<Option<Uuid>>,
     served_groups: Vec<Option<Uuid>>,
     cache_hits: Vec<bool>,
+    mocks: Vec<bool>,
+    controls_used: Vec<Value>,
+    credential_sources: Vec<Option<String>>,
+    routing_decisions: Vec<Option<Value>>,
     rz_ids: Vec<Uuid>,
     rz_ops: Vec<Uuid>,
     rz_decisions: Vec<String>,
@@ -1263,6 +1273,11 @@ impl TransitionColumns {
                 c.requested_groups.push(requested);
                 c.served_groups.push(served);
                 c.cache_hits.push(cache_hit);
+                c.mocks.push(s.meta.mock);
+                c.controls_used
+                    .push(serde_json::to_value(&s.meta.controls_used).map_err(persistence)?);
+                c.credential_sources.push(s.meta.credential_source.clone());
+                c.routing_decisions.push(s.meta.routing_decision.clone());
             }
             if let Some(r) = &a.resolution {
                 c.rz_ids.push(to_uuid(idgen.ulid()));
@@ -1350,7 +1365,8 @@ async fn write_transitions(
                 team_id, project_id, key_id, user_id, end_user_id, tags, resource_kind,
                 resource_id, deployment_id, provider, charge_policy, settlement_basis, status,
                 catalog_version_id, overrides_revision, cost, price_missing, detail,
-                cost_breakdown, evidence, requested_group_id, served_group_id, cache_hit)
+                cost_breakdown, evidence, requested_group_id, served_group_id, cache_hit,
+                mock, controls_used, credential_source, routing_decision)
              SELECT u.event_at, u.event_id, u.id, u.request_id, u.attempt_index, u.part_index,
                     u.slot, u.role, u.attached_role, u.origin, u.parent_operation_id,
                     e.parent_request_id, u.org_id, u.team_id, u.project_id, u.key_id, u.user_id,
@@ -1358,12 +1374,15 @@ async fn write_transitions(
                     u.provider, u.charge_policy, u.settlement_basis, e.status,
                     u.catalog_version_id, u.overrides_revision, u.settled_amount,
                     e.price_missing, e.detail, e.cost_breakdown, u.evidence, e.requested_group,
-                    e.served_group, e.cache_hit
+                    e.served_group, e.cache_hit, e.mock, e.controls_used,
+                    e.credential_source, e.routing_decision
                FROM upd u
                JOIN unnest($14::uuid[], $15::uuid[], $16::bool[], $17::jsonb[], $18::jsonb[],
-                           $19::text[], $48::uuid[], $49::uuid[], $50::bool[])
+                           $19::text[], $48::uuid[], $49::uuid[], $50::bool[], $51::bool[], $52::jsonb[],
+                           $53::text[], $54::jsonb[])
                     AS e(id, parent_request_id, price_missing, detail, cost_breakdown, status,
-                         requested_group, served_group, cache_hit)
+                         requested_group, served_group, cache_hit, mock, controls_used,
+                         credential_source, routing_decision)
                  ON e.id = u.id
              RETURNING event_id),
            ru AS (
@@ -1476,7 +1495,11 @@ async fn write_transitions(
         &c.rz_after,
         &c.requested_groups as &[Option<Uuid>],
         &c.served_groups as &[Option<Uuid>],
-        &c.cache_hits
+        &c.cache_hits,
+        &c.mocks,
+        &c.controls_used,
+        &c.credential_sources as &[Option<String>],
+        &c.routing_decisions as &[Option<Value>]
     )
     .fetch_one(&mut **tx)
     .await
@@ -1679,6 +1702,7 @@ async fn accrue_in(
             detail: a.detail,
             cost: a.cost,
             evidence: None,
+            meta: EventMeta::default(),
         },
     )?;
     let amount = settlement.cost.total;

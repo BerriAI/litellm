@@ -783,7 +783,7 @@ async fn pre_call_plugins_edit_and_reject_before_admission() {
                               "messages": [{"role": "user", "content": "hi"}]});
             let outcome = rig.call(body, &[]).await;
             match edit {
-                Edit::RewriteAnswer => {}
+                Edit::RewriteAnswer | Edit::RejectAnswer => {}
                 Edit::SetTemperature => {
                     assert!(matches!(outcome, Err(AppError::Upstream(_))), "{outcome:?}");
                     assert_eq!(body_of(&proxy.captured_requests()[0])["temperature"], 0.25);

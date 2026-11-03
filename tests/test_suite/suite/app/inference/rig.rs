@@ -368,6 +368,7 @@ pub(in crate::app) struct Rig {
     pub(in crate::app) cache_slot: Arc<Mutex<Option<CachedResponse>>>,
     pub(in crate::app) cache_reuse: Arc<AtomicBool>,
     pub(in crate::app) settle_retries: Arc<AtomicU64>,
+    pub(in crate::app) health: Arc<HealthView>,
     pub(in crate::app) sealer: Arc<KeyRingSealer>,
     pub(in crate::app) plans: Arc<Mutex<Vec<CallPlan>>>,
     pub(in crate::app) cache_seen: Arc<Mutex<Vec<CacheSeen>>>,
@@ -440,10 +441,11 @@ impl Rig {
             )
             .unwrap(),
         );
+        let health = Arc::new(HealthView::new(store.clone(), clock.clone()));
         let router = Arc::new(Router::new(
             handle.clone(),
             Arc::clone(&providers),
-            Arc::new(HealthView::new(store.clone(), clock.clone())),
+            Arc::clone(&health),
             store,
             clock.clone(),
             Arc::new(Zero),
@@ -520,6 +522,7 @@ impl Rig {
             cache_slot,
             cache_reuse,
             settle_retries,
+            health,
             stack,
             plans,
             cache_seen,
@@ -700,6 +703,7 @@ impl Rig {
 #[derive(Clone, Copy)]
 pub(in crate::app) enum Edit {
     RewriteAnswer,
+    RejectAnswer,
     SetTemperature,
     Reject,
     ChangeModel,
@@ -715,7 +719,7 @@ impl litellm_ports::plugin::Plugin for Editor {
     fn hooks(&self) -> litellm_ports::plugin::HookSet {
         litellm_ports::plugin::HookSet {
             pre_call: true,
-            post_call: matches!(self.0, Edit::RewriteAnswer),
+            post_call: matches!(self.0, Edit::RewriteAnswer | Edit::RejectAnswer),
             ..litellm_ports::plugin::HookSet::default()
         }
     }
@@ -725,6 +729,15 @@ impl litellm_ports::plugin::Plugin for Editor {
         _: &'a litellm_ports::plugin::CallContextView,
         out: &'a mut litellm_ports::plugin::ResponseView,
     ) -> BoxFuture<'a, litellm_ports::plugin::PluginResult> {
+        if matches!(self.0, Edit::RejectAnswer) {
+            return Box::pin(std::future::ready(Ok(
+                litellm_ports::plugin::PluginOutcome::Reject {
+                    status: 451,
+                    code: "answer_blocked".to_owned(),
+                    message: "no".to_owned(),
+                },
+            )));
+        }
         out.body["choices"][0]["message"]["content"] = json!("rewritten");
         Box::pin(std::future::ready(Ok(
             litellm_ports::plugin::PluginOutcome::Modify,
@@ -745,7 +758,7 @@ impl litellm_ports::plugin::Plugin for Editor {
                 ctx.request["model"] = json!("somewhere-else");
                 PluginOutcome::Modify
             }
-            Edit::RewriteAnswer => PluginOutcome::Continue,
+            Edit::RewriteAnswer | Edit::RejectAnswer => PluginOutcome::Continue,
             Edit::Reject => PluginOutcome::Reject {
                 status: 451,
                 code: "blocked_by_policy".to_owned(),
@@ -777,6 +790,10 @@ pub(in crate::app) const STUB: &str = "stubchat";
 pub(in crate::app) struct StubChat {
     pub(in crate::app) calls: AtomicUsize,
     pub(in crate::app) usage: litellm_domain::usage::Usage,
+    /// The failure the next calls return instead of a response.
+    pub(in crate::app) fail: Mutex<Option<litellm_ports::provider::UpstreamError>>,
+    /// The requests the provider received.
+    pub(in crate::app) seen: Mutex<Vec<litellm_protocol::chat::Request>>,
 }
 
 impl Default for StubChat {
@@ -788,6 +805,8 @@ impl Default for StubChat {
                 output_text: 20,
                 ..litellm_domain::usage::Usage::default()
             },
+            fail: Mutex::new(None),
+            seen: Mutex::new(Vec::new()),
         }
     }
 }
@@ -810,6 +829,14 @@ impl StubChat {
 impl litellm_ports::provider::Provider for StubChat {
     fn id(&self) -> litellm_ports::provider::ProviderId {
         litellm_ports::provider::ProviderId(STUB.to_owned())
+    }
+
+    /// The stub declares 422 as a status it does not bill.
+    fn proven_zero_statuses(
+        &self,
+        _: &litellm_ports::provider::DeploymentView<'_>,
+    ) -> std::collections::BTreeSet<u16> {
+        [422].into_iter().collect()
     }
 
     fn capabilities(
@@ -855,6 +882,18 @@ impl litellm_ports::provider::ChatProvider for StubChat {
         litellm_protocol::chat::Chunk,
     > {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(call.request.clone());
+        let failure = self
+            .fail
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(failure) = failure {
+            return Box::pin(std::future::ready(Err(failure)));
+        }
         let response = serde_json::from_value(json!({
             "id": "stub-1", "object": "chat.completion", "created": 1, "model": call.request.model,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "original"},
@@ -871,5 +910,53 @@ impl litellm_ports::provider::ChatProvider for StubChat {
                 sent: false,
             }),
         }))
+    }
+}
+
+/// One usage event's recorded columns.
+#[derive(Debug)]
+pub(in crate::app) struct EventRow {
+    pub(in crate::app) mock: bool,
+    pub(in crate::app) controls_used: Value,
+    pub(in crate::app) credential_source: Option<String>,
+    pub(in crate::app) routing_decision: Option<Value>,
+}
+
+impl Rig {
+    /// The mock, controls, credential source and routing decision of every usage event.
+    pub(in crate::app) async fn events(&self) -> Vec<EventRow> {
+        sqlx::query!(
+            r#"SELECT mock AS "mock!", controls_used AS "controls_used!", credential_source,
+                      routing_decision
+                 FROM spend_events ORDER BY event_at"#
+        )
+        .fetch_all(&self.stack.fx.h.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| EventRow {
+            mock: row.mock,
+            controls_used: row.controls_used,
+            credential_source: row.credential_source,
+            routing_decision: row.routing_decision,
+        })
+        .collect()
+    }
+}
+
+impl Rig {
+    /// Adds the price-override revision `revision` and publishes it.
+    pub(in crate::app) async fn add_overrides_revision(&mut self, revision: i64) {
+        sqlx::query!(
+            "INSERT INTO price_override_versions (revision, content) VALUES ($1, '{}'::jsonb)",
+            revision
+        )
+        .execute(&self.stack.fx.h.pool)
+        .await
+        .unwrap();
+        let mut tx = self.stack.fx.h.pool.begin().await.unwrap();
+        bump(&mut tx, &ConfigScope::Global).await.unwrap();
+        tx.commit().await.unwrap();
+        self.stack.running.caught_up(&self.stack.fx).await;
     }
 }

@@ -7,6 +7,7 @@
 //! no provider's bytes. Real-byte success replays arrive with Task 33.
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use litellm_app::error::AppError;
 use litellm_app::inference::ResponseBody;
@@ -256,6 +257,232 @@ async fn an_unauthorized_fallback_target_is_skipped() {
                 .all(|plan| plan.served_group != forbidden),
             "the caller may not use that group, so no attempt was admitted on it"
         );
+        rig.close().await;
+    })
+    .await;
+}
+
+fn upstream_failure(status: u16) -> litellm_ports::provider::UpstreamError {
+    litellm_ports::provider::UpstreamError {
+        class: litellm_domain::router::UpstreamErrorClass::BadRequest,
+        status: Some(status),
+        provider_code: None,
+        retry_after: None,
+        sent: true,
+    }
+}
+
+fn opt_in() -> litellm_domain::router::policy::DeploymentParams {
+    litellm_domain::router::policy::DeploymentParams {
+        clientside_credentials: Some(litellm_domain::router::policy::ClientCredentials {
+            mode: litellm_domain::router::policy::ClientCredentialsMode::ApiKey,
+            allowed_origins: Vec::new(),
+        }),
+        ..Default::default()
+    }
+}
+
+fn byok_capability(rig: &Rig) {
+    rig.caps
+        .0
+        .lock()
+        .unwrap()
+        .insert(litellm_domain::controls::rules::Capability::ByokRequest);
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn usage_events_record_mock_controls_credential_source_and_routing() {
+    bounded(async {
+        let mut rig = Rig::open("inf_events", Setup::default()).await;
+        byok_capability(&rig);
+        let group = rig
+            .group("evented", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        let deployment = rig
+            .deployment_with(group, STUB, closed_base(), PRICED_MODEL, &opt_in())
+            .await;
+        rig.publish().await;
+        rig.call(chat("evented"), &[]).await.unwrap();
+        rig.call(
+            serde_json::json!({"model": "evented", "messages": [{"role": "user", "content": "hi"}],
+                               "litellm": {"credentials": {"api_key": "caller-key"}}}),
+            &[],
+        )
+        .await
+        .unwrap();
+        let events = rig.events().await;
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| !e.mock));
+        assert_eq!(events[0].credential_source.as_deref(), Some("deployment"));
+        assert_eq!(events[1].credential_source.as_deref(), Some("request"));
+        assert_eq!(events[1].controls_used, serde_json::json!(["credentials"]));
+        let routing = events[0].routing_decision.clone().unwrap();
+        assert_eq!(routing["deployment"], deployment.to_string());
+        assert_eq!(routing["served_group"], group.to_string());
+        assert_eq!(routing["fallback"], false);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn only_statuses_the_adapter_declares_settle_as_proven_zero() {
+    bounded(async {
+        let mut rig = Rig::open("inf_proven", Setup::default()).await;
+        stubbed(&mut rig, "declared").await;
+        *rig.stub.fail.lock().unwrap() = Some(upstream_failure(422));
+        let declared = rig.call(chat("declared"), &[]).await;
+        assert!(
+            matches!(declared, Err(AppError::Upstream(_))),
+            "{declared:?}"
+        );
+        assert_eq!(
+            rig.stack.in_state("settled").await,
+            1,
+            "422 is declared unbilled"
+        );
+        assert_eq!(rig.stack.in_state("uncertain").await, 0);
+        *rig.stub.fail.lock().unwrap() = Some(upstream_failure(500));
+        let undeclared = rig.call(chat("declared"), &[]).await;
+        assert!(matches!(undeclared, Err(AppError::Upstream(_))));
+        assert_eq!(
+            rig.stack.in_state("uncertain").await,
+            1,
+            "a 500 cannot prove zero"
+        );
+        assert_eq!(rig.stack.in_state("settled").await, 1);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn request_credential_failures_do_not_cool_down_the_shared_deployment() {
+    bounded(async {
+        use litellm_domain::router::health::HealthState;
+        use litellm_ports::health::HealthKey;
+        let mut rig = Rig::open("inf_byok_health", Setup::default()).await;
+        byok_capability(&rig);
+        let own = rig.group("own", ModelGroupKind::Exact, quick(|_| {})).await;
+        let byok_deployment = rig
+            .deployment_with(own, STUB, closed_base(), PRICED_MODEL, &opt_in())
+            .await;
+        let plain = rig.group("plain", ModelGroupKind::Exact, quick(|_| {})).await;
+        let plain_deployment = rig
+            .deployment(plain, STUB, closed_base(), PRICED_MODEL)
+            .await;
+        rig.publish().await;
+        let mut limited = upstream_failure(429);
+        limited.class = litellm_domain::router::UpstreamErrorClass::RateLimited;
+        *rig.stub.fail.lock().unwrap() = Some(limited);
+        let byok = serde_json::json!({"model": "own", "messages": [{"role": "user", "content": "hi"}],
+                                      "litellm": {"credentials": {"api_key": "theirs"}, "num_retries": 0}});
+        assert!(matches!(rig.call(byok, &[]).await, Err(AppError::Upstream(_))));
+        let plain_call = serde_json::json!({"model": "plain", "messages": [{"role": "user", "content": "hi"}],
+                                            "litellm": {"num_retries": 0}});
+        assert!(matches!(rig.call(plain_call, &[]).await, Err(AppError::Upstream(_))));
+        rig.health.flush().await;
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        let state = |deployment| HealthKey {
+            deployment,
+            captured: None,
+            org: Some(rig.stack.fx.org),
+        };
+        assert!(
+            matches!(rig.health.state(&state(plain_deployment)).await, HealthState::CoolingDown { .. }),
+            "the control: a failure with the platform credential cools the deployment down"
+        );
+        assert_eq!(
+            rig.health.state(&state(byok_deployment)).await,
+            HealthState::Healthy,
+            "the caller's own key must not cool the shared deployment"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn both_output_caps_are_tightened() {
+    bounded(async {
+        let mut rig = Rig::open("inf_both_caps", Setup::default()).await;
+        stubbed(&mut rig, "capped").await;
+        let capacity = rig
+            .stack
+            .running
+            .handle
+            .load()
+            .catalog
+            .as_deref()
+            .and_then(|catalog| catalog.entry(PRICED_MODEL))
+            .and_then(|entry| entry.capabilities.max_output_tokens)
+            .unwrap();
+        rig.call(
+            serde_json::json!({"model": "capped", "max_tokens": 100_000_000u64,
+                               "max_completion_tokens": 90_000_000u64,
+                               "messages": [{"role": "user", "content": "hi"}]}),
+            &[],
+        )
+        .await
+        .unwrap();
+        let (plain, completion) = {
+            let seen = rig.stub.seen.lock().unwrap();
+            (seen[0].max_tokens, seen[0].max_completion_tokens)
+        };
+        assert_eq!(plain, Some(capacity));
+        assert_eq!(completion, Some(capacity));
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_rejected_answer_is_still_settled() {
+    bounded(async {
+        let mut rig = Rig::open_full(
+            "inf_ok_reject",
+            Setup::default(),
+            false,
+            vec![binding(Edit::RejectAnswer)],
+        )
+        .await;
+        stubbed(&mut rig, "judged").await;
+        let outcome = rig.call(chat("judged"), &[]).await;
+        assert!(matches!(outcome, Err(AppError::Plugin(_))), "{outcome:?}");
+        assert_eq!(
+            rig.stack.in_state("settled").await,
+            1,
+            "the provider answered and is paid"
+        );
+        assert_eq!(rig.stack.in_state("dispatched").await, 0);
+        assert!(
+            rig.cache_slot.lock().unwrap().is_none(),
+            "a rejected answer is not cached"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_price_version_carries_the_snapshots_override_revision() {
+    bounded(async {
+        let mut rig = Rig::open("inf_overrides", Setup::default()).await;
+        rig.add_overrides_revision(5).await;
+        stubbed(&mut rig, "versioned").await;
+        rig.call(chat("versioned"), &[]).await.unwrap();
+        let overrides = rig.plans.lock().unwrap()[0].ops[0]
+            .bound
+            .price_version
+            .overrides
+            .0;
+        assert_eq!(overrides, 5);
         rig.close().await;
     })
     .await;

@@ -583,6 +583,7 @@ impl World {
                 credentials: Vec::new(),
                 active_catalog,
                 kek: self.kek.clone(),
+                overrides_revision: 0,
             },
             orgs: BTreeMap::from([(self.org, org)]),
         };

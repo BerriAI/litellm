@@ -41,6 +41,7 @@ use crate::router::group_deployments;
 use crate::router::{
     AttemptFailure, AttemptOutcome, RouteDecision, RouteRequest, RouterError, group_row,
 };
+use litellm_ports::billing::EventMeta;
 
 /// A completed upstream call, not yet settled.
 pub(super) struct Success<E: CallEndpoint> {
@@ -655,7 +656,15 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let settled = async {
             let pricing = self.pricing(f, &ticket, &key, deployment, target.captured.as_deref())?;
             let proven_zero = self.proven_zero(deployment, target.captured.as_deref());
-            let item = failed_item(&ticket, &key, error, &proven_zero, detail, &pricing.view())?;
+            let mut item =
+                failed_item(&ticket, &key, error, &proven_zero, detail, &pricing.view())?;
+            item.meta = self.event_meta(
+                f,
+                deployment,
+                target.group,
+                key.attempt_index,
+                f.requested.group != target.group,
+            );
             settle_with_retries(&*self.svc.admission, ticket, vec![item], 0).await
         }
         .await;
@@ -686,8 +695,15 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             let op = ticket.operation(&key).ok_or(AppError::Internal(
                 "the attempt's operation was not admitted",
             ))?;
-            let item = settle_item_for_end(op, CallEnd::NoEvidence, detail, &pricing.view())
+            let mut item = settle_item_for_end(op, CallEnd::NoEvidence, detail, &pricing.view())
                 .map_err(|_| AppError::Internal("the cancelled attempt cannot be settled"))?;
+            item.meta = self.event_meta(
+                f,
+                deployment,
+                target.group,
+                key.attempt_index,
+                f.requested.group != target.group,
+            );
             settle_with_retries(&*self.svc.admission, ticket, vec![item], 0).await
         }
         .await;
@@ -736,31 +752,30 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             path,
             fallback,
         } = success;
-        let pricing = self.pricing(
-            &f,
-            &ticket,
-            &key,
-            &deployment,
-            f.requested.captured.as_deref(),
-        )?;
-        let detail = llm_detail(
-            f.requested.group,
-            served,
-            deployment.id,
-            &deployment.provider,
-            usage.clone(),
-        );
-        let op = ticket.operation(&key).ok_or(AppError::Internal(
-            "the attempt's operation was not admitted",
-        ))?;
-        let item = settle_item_for_end(op, completed(&usage), detail, &pricing.view())
-            .map_err(|_| AppError::Internal("the completed call cannot be settled"))?;
+        let Some(op) = ticket.operation(&key) else {
+            svc.admission.abandon(ticket).await;
+            return Err(AppError::Internal(
+                "the attempt's operation was not admitted",
+            ));
+        };
+        let item =
+            match self.completion_item(&f, &ticket, &key, &deployment, served, &usage, fallback) {
+                Ok(item) => item,
+                Err(error) => {
+                    let target = ResolvedModel {
+                        group: served,
+                        captured: f.requested.captured.clone(),
+                    };
+                    self.settle_cancelled(&f, &target, ticket, key, &deployment)
+                        .await;
+                    return Err(error);
+                }
+            };
         let cost = item.cost.total;
         let mut headers = self.headers(&f, served, Some(deployment.id), fallback, &ticket, row);
         headers.response_cost = cost;
         let tokens = tokens_of(&usage);
-        let reusable =
-            serde_json::to_value(&resp).map_err(|_| AppError::Internal("response encoding"))?;
+        let reusable = serde_json::to_value(&resp).ok();
         let final_resp = match self.after_upstream(&f, resp, &ticket).await {
             Ok(response) => response,
             Err(rejection) => {
@@ -791,7 +806,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             &f,
             &request,
             &controls,
-            &reusable,
+            reusable.as_ref(),
             &usage,
             &deployment,
             &path,
@@ -819,16 +834,16 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         f: &Frozen<E>,
         request: &crate::cache::CacheRequest<'_>,
         controls: &crate::cache::CacheControls,
-        reusable: &serde_json::Value,
+        reusable: Option<&serde_json::Value>,
         usage: &Usage,
         deployment: &DeploymentRow,
         path: &[ModelGroupId],
         served: ModelGroupId,
         commit: futures_util::future::BoxFuture<'_, Result<SettleOutcome, AppError>>,
     ) -> Result<SettleOutcome, AppError> {
-        if carries_opaque(reusable) {
+        let Some(reusable) = reusable.filter(|value| !carries_opaque(value)) else {
             return commit.await;
-        }
+        };
         let entry = CachedResponse {
             provenance: CacheProvenance {
                 requested_group: f.requested.group,
@@ -933,5 +948,65 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             capacity,
         )?;
         Ok(own.min(f.max_output))
+    }
+}
+
+impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
+    /// The usage-event columns of an attempt on `deployment` (§8.4.1.4 row 8).
+    pub(super) fn event_meta(
+        &self,
+        f: &Frozen<E>,
+        deployment: &DeploymentRow,
+        served: ModelGroupId,
+        attempt: u16,
+        fallback: bool,
+    ) -> EventMeta {
+        EventMeta {
+            mock: false,
+            controls_used: f.controls_used.clone(),
+            credential_source: Some(
+                if f.controls.credentials.is_some() {
+                    "request"
+                } else {
+                    "deployment"
+                }
+                .to_owned(),
+            ),
+            routing_decision: Some(serde_json::json!({
+                "served_group": served.to_string(),
+                "deployment": deployment.id.to_string(),
+                "attempt": attempt,
+                "fallback": fallback,
+            })),
+        }
+    }
+
+    /// The settlement item of a completed call, priced under the call's frozen snapshot.
+    #[allow(clippy::too_many_arguments)] // one completed attempt's facts, kept apart rather than boxed
+    fn completion_item(
+        &self,
+        f: &Frozen<E>,
+        ticket: &Ticket,
+        key: &OperationKey,
+        deployment: &DeploymentRow,
+        served: ModelGroupId,
+        usage: &Usage,
+        fallback: bool,
+    ) -> Result<litellm_ports::billing::SettleItem, AppError> {
+        let pricing = self.pricing(f, ticket, key, deployment, f.requested.captured.as_deref())?;
+        let detail = llm_detail(
+            f.requested.group,
+            served,
+            deployment.id,
+            &deployment.provider,
+            usage.clone(),
+        );
+        let op = ticket.operation(key).ok_or(AppError::Internal(
+            "the attempt's operation was not admitted",
+        ))?;
+        let mut item = settle_item_for_end(op, completed(usage), detail, &pricing.view())
+            .map_err(|_| AppError::Internal("the completed call cannot be settled"))?;
+        item.meta = self.event_meta(f, deployment, served, key.attempt_index, fallback);
+        Ok(item)
     }
 }

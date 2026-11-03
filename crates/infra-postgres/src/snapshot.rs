@@ -260,6 +260,7 @@ async fn load_entities(
             credentials: g_creds,
             active_catalog: fetch_active_meta(conn, DocKind::PriceCatalog).await?,
             kek: fetch_kek(conn).await?,
+            overrides_revision: fetch_overrides_revision(conn).await?,
         })
     } else {
         None
@@ -745,4 +746,16 @@ async fn fetch_kek(conn: &mut PgConnection) -> Result<Option<KekState>, Snapshot
             .map_err(|reason| decode("kek_state", 1, reason))
     })
     .transpose()
+}
+
+/// The newest price-override revision (the one the pricing of a new operation uses).
+async fn fetch_overrides_revision(conn: &mut PgConnection) -> Result<u64, SnapshotError> {
+    let revision = sqlx::query_scalar!(
+        r#"SELECT COALESCE(max(revision), 0) AS "revision!" FROM price_override_versions"#
+    )
+    .fetch_one(conn)
+    .await
+    .map_err(db)?;
+    u64::try_from(revision)
+        .map_err(|_| decode("price_override_versions", 0, "negative revision".to_owned()))
 }

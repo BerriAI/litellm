@@ -69,6 +69,11 @@ async fn mock_response_settles_zero_without_upstream() {
         assert_eq!(rig.stack.in_state("settled").await, 1);
         assert_eq!(rig.stack.in_state("dispatched").await, 0);
         assert!(rig.cache_seen.lock().unwrap().is_empty(), "a mock never reads the cache");
+        let events = rig.events().await;
+        assert_eq!(events.len(), 1);
+        assert!(events[0].mock, "the usage event is marked as a mock");
+        assert_eq!(events[0].controls_used, json!(["mock"]));
+        assert_eq!(events[0].credential_source, None);
         let refused = rig.call(with("mocked", json!({"mock": {"timeout": true}})), &[]).await;
         assert!(
             matches!(&refused, Err(AppError::Upstream(e)) if e.class == UpstreamErrorClass::Timeout),

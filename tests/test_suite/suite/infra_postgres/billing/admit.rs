@@ -55,6 +55,7 @@ fn gpt4o_settlement(l: &Ledger, op: OperationId, event_at: Timestamp) -> SettleI
         },
         cost,
         evidence: None,
+        meta: Default::default(),
     }
 }
 

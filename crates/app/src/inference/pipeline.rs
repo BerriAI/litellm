@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::models::{Resolution, ResolvedModel, UnknownModelPolicy};
 use litellm_domain::billing::{ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin};
-use litellm_domain::controls::rules::ControlField;
+use litellm_domain::controls::rules::{ControlField, ControlRule};
 use litellm_domain::controls::{ControlError, RequestControls, check_controls, parse_controls};
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
@@ -48,6 +48,7 @@ use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::plugins::PluginChain;
 use crate::router::{RoutingControls, group_deployments, group_row};
+use litellm_ports::billing::EventMeta;
 
 /// The request-level fallback lists, resolved to group ids.
 #[derive(Debug, Clone, Default)]
@@ -80,6 +81,8 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) dropped: Vec<String>,
     pub(super) bound: UpperBound,
     pub(super) unboundable: Option<Unboundable>,
+    /// The `Capability` controls the request used, for the usage event (§8.4.1.4).
+    pub(super) controls_used: Vec<String>,
     pub(super) cancel: CancellationToken,
     pub(super) deadline: Instant,
     pub(super) chain: Arc<PluginChain>,
@@ -276,7 +279,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .clone()
             .ok_or(AppError::ModelUnavailable { group: row.id })?;
         check_wildcard(&snapshot, &principal, &row, &settings, &requested)?;
-        let fallbacks = self.judge_controls(&snapshot, &principal, &row, &controls)?;
+        let (fallbacks, controls_used) =
+            self.judge_controls(&snapshot, &principal, &row, &controls)?;
         let (chain, view) = self
             .run_pre_call(&principal, &row, &mut req, &controls)
             .await?;
@@ -331,6 +335,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             dropped,
             bound,
             unboundable,
+            controls_used,
             deadline,
             chain: Arc::new(chain),
             view: Arc::new(view),
@@ -346,7 +351,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         principal: &Principal,
         row: &ModelGroupRow,
         controls: &RequestControls,
-    ) -> Result<RequestFallbacks, AppError> {
+    ) -> Result<(RequestFallbacks, Vec<String>), AppError> {
         let svc = &*self.svc;
         let ctx = control_context(
             snapshot,
@@ -356,9 +361,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             svc.cfg.allow_fault_injection,
         )
         .ok_or(AppError::ModelUnavailable { group: row.id })?;
-        check_controls(controls, &ctx)
-            .map(drop)
-            .map_err(|error| self.control_refused(error))?;
+        let used = check_controls(controls, &ctx).map_err(|error| self.control_refused(error))?;
+        let controls_used = used
+            .iter()
+            .filter(|control| matches!(control.rule, ControlRule::Capability(_)))
+            .map(|control| control.field.path().to_owned())
+            .collect();
         let resolve = |names: &[String]| -> Result<Vec<ModelGroupId>, AppError> {
             names
                 .iter()
@@ -372,11 +380,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 )
                 .collect()
         };
-        Ok(RequestFallbacks {
+        let fallbacks = RequestFallbacks {
             generic: resolve(&controls.fallbacks)?,
             context_window: resolve(&controls.context_window_fallbacks)?,
             content_policy: resolve(&controls.content_policy_fallbacks)?,
-        })
+        };
+        Ok((fallbacks, controls_used))
     }
 
     /// The `pre_call` plugins. A changed request is taken over (its bound is computed after
@@ -539,7 +548,7 @@ fn price_version(snapshot: &Snapshot) -> Result<PriceVersion, AppError> {
         .ok_or(AppError::Admission(AdmissionFailure::NotReady))?;
     Ok(PriceVersion {
         catalog: catalog.id,
-        overrides: OverridesRevision(0),
+        overrides: OverridesRevision(snapshot.global.overrides_revision),
     })
 }
 
@@ -1016,7 +1025,19 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             &deployment.provider,
             Usage::default(),
         );
-        settle_item_mock(op, detail, &pricing.view())
-            .map_err(|_| AppError::Internal("the mock cannot be settled"))
+        let mut item = settle_item_mock(op, detail, &pricing.view())
+            .map_err(|_| AppError::Internal("the mock cannot be settled"))?;
+        item.meta = EventMeta {
+            mock: true,
+            controls_used: f.controls_used.clone(),
+            credential_source: None,
+            routing_decision: Some(serde_json::json!({
+                "served_group": f.requested.group.to_string(),
+                "deployment": deployment.id.to_string(),
+                "attempt": 0,
+                "fallback": false,
+            })),
+        };
+        Ok(item)
     }
 }

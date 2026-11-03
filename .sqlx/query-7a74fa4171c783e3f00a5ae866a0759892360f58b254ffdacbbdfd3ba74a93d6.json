@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT mock AS \"mock!\", controls_used AS \"controls_used!\", credential_source,\n                      routing_decision\n                 FROM spend_events ORDER BY event_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "mock!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 1,
+        "name": "controls_used!",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 2,
+        "name": "credential_source",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "routing_decision",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "7a74fa4171c783e3f00a5ae866a0759892360f58b254ffdacbbdfd3ba74a93d6"
+}
