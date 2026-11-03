@@ -4,6 +4,7 @@
 //! `SecretRedactor` before it is formatted, so no log line carries a secret value.
 
 mod logging;
+pub mod metrics;
 mod redact_layer;
 
 pub use logging::{LogConfig, LogHandle, TelemetryError, build_subscriber, init_global};
