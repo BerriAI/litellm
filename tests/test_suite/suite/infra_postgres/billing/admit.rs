@@ -50,6 +50,7 @@ fn gpt4o_settlement(l: &Ledger, op: OperationId, event_at: Timestamp) -> SettleI
             served_group: l.group,
             deployment: DeploymentId::new(Ulid::new()),
             provider: "openai".to_owned(),
+            captured_model: None,
             usage,
             cache_hit: false,
         },

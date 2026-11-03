@@ -632,6 +632,7 @@ impl Upstream {
             done,
             usage: Map::new(),
             finished: false,
+            terminated: false,
         };
         stream::unfold(Some(state), |state| async move {
             let mut state = state?;
@@ -641,7 +642,8 @@ impl Upstream {
                     return Some((usage.map(StreamItem::Usage), None));
                 }
                 match state.frames.next().await {
-                    None => state.finished = true,
+                    None if state.terminated => state.finished = true,
+                    None => return Some((Err(truncated()), None)),
                     Some(Err(err)) => return Some((Err(err), None)),
                     Some(Ok(frame)) => match state.event::<W>(frame) {
                         Ok(Some(chunk)) => {
@@ -682,6 +684,8 @@ struct StreamState {
     /// Usage fields seen so far; later non-null values replace earlier ones.
     usage: Map<String, Value>,
     finished: bool,
+    /// Whether the upstream ended the stream itself: a terminal chunk or the done marker.
+    terminated: bool,
 }
 
 impl StreamState {
@@ -698,6 +702,7 @@ impl StreamState {
         }
         if data.trim() == self.done {
             self.finished = true;
+            self.terminated = true;
             return Ok(None);
         }
         let peek: Peek<'_> = serde_json::from_str(&data).map_err(|_| malformed())?;
@@ -709,6 +714,7 @@ impl StreamState {
             merge(&mut self.usage, usage);
         }
         let chunk: W::Chunk = serde_json::from_str(&data).map_err(|_| malformed())?;
+        self.terminated |= W::is_terminal(&chunk);
         let Some(hook) = self.upstream.hook else {
             return Ok(Some(chunk));
         };
@@ -849,6 +855,11 @@ fn sent_failure(class: UpstreamErrorClass) -> UpstreamError {
     }
 }
 
+/// The upstream closed the connection cleanly in the middle of a stream.
+fn truncated() -> UpstreamError {
+    sent_failure(UpstreamErrorClass::Connection)
+}
+
 /// The upstream answered with bytes that are not the protocol's shape.
 fn malformed() -> UpstreamError {
     sent_failure(UpstreamErrorClass::Server)
@@ -897,6 +908,10 @@ trait Streamed: Wire {
     fn unwrap_chunk(chunk: UpstreamChunk) -> Option<Self::Chunk>;
     /// Whether the chunk carries generated output, which is what the ttft limit waits for.
     fn carries_content(chunk: &Self::Chunk) -> bool;
+    /// Whether the chunk is the protocol's own end of the stream (a finish reason, `message_stop`,
+    /// a terminal response event); a stream that closes without one and without the done marker
+    /// was cut.
+    fn is_terminal(chunk: &Self::Chunk) -> bool;
     /// A complete response as stream chunks, for a call a hook sent unstreamed.
     fn as_chunks(_resp: Self::Resp) -> Option<Vec<Self::Chunk>> {
         None
@@ -953,6 +968,13 @@ impl Streamed for chat::Request {
 
     fn carries_content(chunk: &chat::Chunk) -> bool {
         chunk.carries_content()
+    }
+
+    fn is_terminal(chunk: &chat::Chunk) -> bool {
+        chunk
+            .choices
+            .iter()
+            .any(|choice| choice.finish_reason.value().is_some())
     }
 
     fn wrap_chunk(chunk: chat::Chunk) -> UpstreamChunk {
@@ -1067,6 +1089,13 @@ impl Streamed for completions::Request {
         chunk.chunk_carries_content()
     }
 
+    fn is_terminal(chunk: &completions::Chunk) -> bool {
+        chunk
+            .choices
+            .iter()
+            .any(|choice| choice.finish_reason.value().is_some())
+    }
+
     fn wrap_chunk(chunk: completions::Chunk) -> UpstreamChunk {
         UpstreamChunk::Completions(chunk)
     }
@@ -1118,6 +1147,10 @@ impl Streamed for responses::Request {
         chunk.carries_content()
     }
 
+    fn is_terminal(chunk: &responses::StreamEvent) -> bool {
+        chunk.is_terminal()
+    }
+
     fn wrap_chunk(chunk: responses::StreamEvent) -> UpstreamChunk {
         UpstreamChunk::Responses(chunk)
     }
@@ -1167,6 +1200,10 @@ impl Streamed for messages::Request {
 
     fn carries_content(chunk: &messages::StreamEvent) -> bool {
         chunk.carries_content()
+    }
+
+    fn is_terminal(chunk: &messages::StreamEvent) -> bool {
+        matches!(chunk, messages::StreamEvent::MessageStop(_))
     }
 
     fn wrap_chunk(chunk: messages::StreamEvent) -> UpstreamChunk {

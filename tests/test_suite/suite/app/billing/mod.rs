@@ -979,6 +979,7 @@ fn stack_detail(s: &Stack, usage: Usage) -> UsageDetail {
         served_group: s.group,
         deployment: s.deployment,
         provider: "openai".to_owned(),
+        captured_model: None,
         usage,
         cache_hit: false,
     }

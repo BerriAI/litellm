@@ -10,6 +10,7 @@ use serde_json::value::RawValue;
 
 use litellm_domain::router::commit::EventKind;
 
+use super::mock_stream::pieces;
 use super::stream::{inject_include_usage, strip_usage_chunk};
 use super::{CallEndpoint, Identity, Join, MOCK_TEXT, SeamOutput};
 
@@ -306,6 +307,50 @@ impl CallEndpoint for ChatEndpoint {
             "choices": [{ "index": 0, "message": message, "finish_reason": "stop" }],
             "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 },
         }))
+    }
+
+    fn mock_chunks(
+        model: &str,
+        mock: &MockControls,
+        id: &str,
+        created: u64,
+    ) -> Result<Vec<chat::Chunk>, serde_json::Error> {
+        let text = mock.response.as_deref().unwrap_or(MOCK_TEXT);
+        let chunk = |delta: serde_json::Value, finish: Option<&str>| {
+            json!({
+                "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+                "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }],
+            })
+        };
+        let tool_calls: Vec<serde_json::Value> = mock
+            .tool_calls
+            .iter()
+            .flatten()
+            .zip(0u32..)
+            .map(|(call, index)| {
+                let mut call = call.clone();
+                if let Some(object) = call.as_object_mut() {
+                    object.insert("index".to_owned(), json!(index));
+                }
+                call
+            })
+            .collect();
+        let mut values = vec![chunk(json!({ "role": "assistant", "content": "" }), None)];
+        values.extend(
+            pieces(text)
+                .into_iter()
+                .map(|piece| chunk(json!({ "content": piece }), None)),
+        );
+        if !tool_calls.is_empty() {
+            values.push(chunk(json!({ "tool_calls": tool_calls }), None));
+        }
+        values.push(chunk(json!({}), Some("stop")));
+        values.push(json!({
+            "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+            "choices": [],
+            "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 },
+        }));
+        values.into_iter().map(serde_json::from_value).collect()
     }
 }
 

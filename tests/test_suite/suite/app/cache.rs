@@ -1057,6 +1057,7 @@ fn cache_hit_settlement_accepts_only_cache_hit_model_calls() {
         served_group: group,
         deployment: DeploymentId::new(Ulid::new()),
         provider: "openai".to_owned(),
+        captured_model: None,
         usage: Usage::default(),
         cache_hit,
     };

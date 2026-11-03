@@ -735,9 +735,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         );
         let ticket = ticket?;
         if f.streaming {
-            if f.controls.mock.is_some() {
-                svc.admission.abandon(ticket).await;
-                return Err(invalid("a mock response cannot be streamed"));
+            if let Some(mock) = f.controls.mock.clone() {
+                return self.serve_mock_stream(f, row, ticket, mock, seen).await;
             }
             return self.serve_upstream(f, row, ticket, affinity, seen).await;
         }
@@ -918,18 +917,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         seen: &mut Observed,
     ) -> Result<CallResponse<E>, AppError> {
         let svc = &*self.svc;
-        if let Some(error) = super::controls::mock_timeout(&f.controls) {
-            svc.admission.abandon(ticket).await;
-            return Err(AppError::Upstream(error));
-        }
-        let Some(deployment) = svc.router.any_deployment(&f.principal, f.requested.group) else {
-            svc.admission.abandon(ticket).await;
-            return Err(AppError::Routing(
-                crate::router::RouterError::NoAuthorizedCandidate,
-            ));
+        let (deployment, id, created) = match self.mock_target(&f) {
+            Ok(target) => target,
+            Err(error) => {
+                svc.admission.abandon(ticket).await;
+                return Err(error);
+            }
         };
-        let created = u64::try_from(svc.clock.now().as_second()).unwrap_or(0);
-        let id = format!("chatcmpl-mock-{}", svc.ids.ulid());
         let response = E::mock_response(E::model(&f.req), &mock, &id, created)
             .map_err(|_| AppError::Internal("mock response"))?;
         let response = match self.after_upstream(&f, response, &ticket).await {
@@ -961,6 +955,27 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             headers,
             body: ResponseBody::Complete(response),
         })
+    }
+
+    /// What a mock is served as: the deployment its usage event names, the response id and the
+    /// creation time. A `timeout` mock fails as an upstream timeout would.
+    pub(super) fn mock_target(
+        &self,
+        f: &Frozen<E>,
+    ) -> Result<(DeploymentRow, String, u64), AppError> {
+        let svc = &*self.svc;
+        if let Some(error) = super::controls::mock_timeout(&f.controls) {
+            return Err(AppError::Upstream(error));
+        }
+        let deployment = svc
+            .router
+            .any_deployment(&f.principal, f.requested.group)
+            .ok_or(AppError::Routing(
+                crate::router::RouterError::NoAuthorizedCandidate,
+            ))?;
+        let created = u64::try_from(svc.clock.now().as_second()).unwrap_or(0);
+        let id = format!("chatcmpl-mock-{}", svc.ids.ulid());
+        Ok((deployment, id, created))
     }
 
     /// Step 7: the checks of the `during_call` plugins, then the `post_call` plugins on the
@@ -1063,21 +1078,31 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             f.requested.group,
             deployment.id,
             &deployment.provider,
+            f.requested.captured.as_deref(),
             Usage::default(),
         );
         let mut item = settle_item_mock(op, detail, &pricing.view())
             .map_err(|_| AppError::Internal("the mock cannot be settled"))?;
-        item.meta = EventMeta {
+        item.meta = Self::mock_meta(f, deployment, f.requested.group);
+        Ok(item)
+    }
+
+    /// The usage-event columns of a mock (A.3.13.6): no credential, attempt 0 on any deployment.
+    pub(super) fn mock_meta(
+        f: &Frozen<E>,
+        deployment: &DeploymentRow,
+        served: ModelGroupId,
+    ) -> EventMeta {
+        EventMeta {
             mock: true,
             controls_used: f.controls_used.clone(),
             credential_source: None,
             routing_decision: Some(serde_json::json!({
-                "served_group": f.requested.group.to_string(),
+                "served_group": served.to_string(),
                 "deployment": deployment.id.to_string(),
                 "attempt": 0,
                 "fallback": false,
             })),
-        };
-        Ok(item)
+        }
     }
 }

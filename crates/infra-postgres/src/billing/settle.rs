@@ -698,6 +698,7 @@ fn row_detail(row: &OpRow) -> Result<UsageDetail, BillingError> {
                 served_group: group,
                 deployment,
                 provider: row.provider.clone().unwrap_or_default(),
+                captured_model: None,
                 usage: Usage::default(),
                 cache_hit: false,
             }

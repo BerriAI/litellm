@@ -80,6 +80,7 @@ impl CachedResponse {
                 served_group: self.provenance.served_group,
                 deployment: self.provenance.deployment,
                 provider: provider.to_owned(),
+                captured_model: None,
                 usage: Usage::default(),
                 cache_hit: true,
             },

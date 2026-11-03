@@ -459,6 +459,7 @@ fn usage_event() -> UsageEvent {
             served_group: ModelGroupId::new(u(6)),
             deployment: DeploymentId::new(u(8)),
             provider: "openai".to_owned(),
+            captured_model: None,
             usage: Usage::default(),
             cache_hit: false,
         },

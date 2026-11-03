@@ -37,7 +37,7 @@ use super::pipeline::{CallPipeline, Frozen, Observed, plugin_error};
 use super::settle::{Admitted, failed_item, llm_detail, settle_with_retries, tokens_of};
 use super::{CallEndpoint, CallResponse, ResponseBody};
 use crate::admission::Ticket;
-use crate::billing::settle_item_partial;
+use crate::billing::{settle_item_mock, settle_item_partial};
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::plugins::PluginChain;
@@ -495,7 +495,9 @@ const CLIENT_BACKLOG: usize = 32;
 pub(super) struct LiveAttempt {
     pub(super) ticket: Ticket,
     pub(super) admitted: Admitted,
-    pub(super) in_flight: InFlight,
+    /// Absent for a mock, which never reached a deployment.
+    pub(super) in_flight: Option<InFlight>,
+    pub(super) mock: bool,
     pub(super) probe: bool,
     pub(super) deployment: DeploymentRow,
     pub(super) family: String,
@@ -518,6 +520,8 @@ pub(super) struct StreamSuccess<E: CallEndpoint> {
 
 /// How the settlement of a stream's attempt is decided.
 enum Ending {
+    /// A mock stream: whatever its end, it settles at zero (A.3.13.6).
+    Mock,
     Completed(Usage),
     Partial(PartialEvidence),
     Failed(UpstreamError),
@@ -547,7 +551,10 @@ struct Ended {
 }
 
 impl StreamOutcome {
-    fn ending(&self) -> Ending {
+    fn ending(&self, mock: bool) -> Ending {
+        if mock {
+            return Ending::Mock;
+        }
         match self {
             StreamOutcome::Completed { usage } => Ending::Completed(usage.clone()),
             StreamOutcome::ClientCancelled { evidence }
@@ -644,10 +651,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         target: &ResolvedModel,
         upstream: UpstreamStream<E::Chunk>,
         live: LiveAttempt,
+        cancel: &CancellationToken,
     ) -> Result<AttemptEnd<E>, AppError> {
         let mut feed = Feed::<E>::new(upstream, f.client_usage);
         let reached = feed
-            .until_commit(&f.cancel, &live.upstream_cancel, &f.chain)
+            .until_commit(cancel, &live.upstream_cancel, &f.chain)
             .await;
         let ttft = live.started.elapsed();
         let outcome = match reached {
@@ -665,7 +673,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             Err(outcome) => *outcome,
         };
         drop(feed);
-        let ending = outcome.ending();
+        let ending = outcome.ending(live.mock);
         let LiveAttempt {
             ticket,
             admitted,
@@ -793,7 +801,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 () = run.live.upstream_cancel.cancelled() => {
                     return End::Cut(Cut::Stopped(stopped_by_plugin(&run.f.chain).await));
                 }
-                () = keepalive_wait(due) => {
+                () = wait_until(due) => {
                     if !deliver(&run.tx, &run.f.cancel, stall, Bytes::from_static(KEEPALIVE_FRAME)).await {
                         return End::Cut(Cut::Client);
                     }
@@ -973,7 +981,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         run: Run<E>,
         outcome: StreamOutcome,
     ) -> Option<(Run<E>, Vec<E::Chunk>)> {
-        let ending = outcome.ending();
+        let ending = outcome.ending(run.live.mock);
         let (failure, cut) = match &outcome {
             StreamOutcome::UpstreamFailedAfterCommit { error, .. } => (
                 Some(AttemptFailure {
@@ -1095,6 +1103,22 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         }
     }
 
+    /// Settles a stream that opened but is not served (a hedged call's loser): its upstream is
+    /// dropped first, and nothing of it reached the client.
+    pub(super) async fn settle_unused_stream(&self, f: &Frozen<E>, success: StreamSuccess<E>) {
+        let StreamSuccess {
+            live, target, feed, ..
+        } = success;
+        let evidence = feed.evidence(0, PartialReason::ClientCancelled);
+        drop(feed);
+        let spent = self
+            .settle_attempt(f, &target, live, Ending::Partial(evidence), None)
+            .await;
+        if let Err(error) = spent.billed {
+            tracing::error!(event = "unused_attempt_settlement_failed", %error);
+        }
+    }
+
     /// Writes the closing frames of a stream and records the request.
     async fn end_stream(
         &self,
@@ -1160,7 +1184,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             };
         let cost = item.cost.total.amount();
         let tokens = match ending {
-            Ending::Failed(_) => 0,
+            Ending::Failed(_) | Ending::Mock => 0,
             Ending::Completed(_) | Ending::Partial(_) => tokens_of(&usage),
         };
         settle_with_retries(&*self.svc.admission, ticket, vec![item], tokens).await?;
@@ -1184,10 +1208,16 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 target.group,
                 deployment.id,
                 &deployment.provider,
+                captured,
                 usage,
             )
         };
         let (mut item, usage) = match ending {
+            Ending::Mock => {
+                let item = settle_item_mock(admitted.op, detail(Usage::default()), &pricing.view())
+                    .map_err(|_| AppError::Internal("the mock stream cannot be settled"))?;
+                (item, Usage::default())
+            }
             Ending::Completed(usage) => (
                 self.completion_item(f, admitted, deployment, target.group, usage, fallback)?,
                 usage.clone(),
@@ -1217,19 +1247,23 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 (item, Usage::default())
             }
         };
-        item.meta = self.event_meta(
-            f,
-            deployment,
-            target.group,
-            admitted.key.attempt_index,
-            fallback,
-        );
+        item.meta = if matches!(ending, Ending::Mock) {
+            Self::mock_meta(f, deployment, target.group)
+        } else {
+            self.event_meta(
+                f,
+                deployment,
+                target.group,
+                admitted.key.attempt_index,
+                fallback,
+            )
+        };
         Ok((item, usage))
     }
 }
 
-/// Resolves when the next keepalive is due; never when the client asked for none.
-async fn keepalive_wait(due: Option<tokio::time::Instant>) {
+/// Resolves at `due`; never when there is none.
+pub(super) async fn wait_until(due: Option<tokio::time::Instant>) {
     match due {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,

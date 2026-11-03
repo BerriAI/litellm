@@ -539,6 +539,7 @@ impl Stack {
                 served_group: self.group,
                 deployment: self.deployment,
                 provider: "openai".to_owned(),
+                captured_model: None,
                 usage: Usage::default(),
                 cache_hit: false,
             },
