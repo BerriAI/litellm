@@ -26,7 +26,7 @@ use litellm_domain::money::Money;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::{
-    AdmissionBatch, Attribution, BillingError, BillingRepo, BudgetScope, OperationSpec,
+    AdmissionBatch, Attribution, BillingError, BillingRepo, BudgetScope, EventMeta, OperationSpec,
     PeriodAnchor, SettleItem, SettleOutcome,
 };
 
@@ -128,6 +128,7 @@ pub fn settle_item_for_end(
         usage_detail: detail,
         cost,
         evidence: None,
+        meta: EventMeta::default(),
     })
 }
 
@@ -156,6 +157,7 @@ pub fn settle_item_cache_hit(
         usage_detail: detail,
         cost: zero_cost(pricing),
         evidence: None,
+        meta: EventMeta::default(),
     })
 }
 
@@ -184,6 +186,7 @@ pub fn settle_item_mock(
         usage_detail: detail,
         cost: zero_cost(pricing),
         evidence: None,
+        meta: EventMeta::default(),
     })
 }
 
@@ -211,6 +214,7 @@ pub fn settle_item_partial(
         usage_detail: detail,
         cost,
         evidence: Some(evidence),
+        meta: EventMeta::default(),
     })
 }
 

@@ -550,6 +550,7 @@ impl Stack {
                 price_version: self.price,
             },
             evidence: None,
+            meta: Default::default(),
         }
     }
 

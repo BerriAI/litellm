@@ -229,6 +229,17 @@ pub struct BacklogSnapshot {
     pub blocked_orgs: BTreeSet<OrgId>,
 }
 
+/// The usage-event columns a settlement records beyond its usage (design §8.4.1.4 row 8): a mock
+/// response, the `Capability` controls used, where the upstream credential came from and the
+/// routing decision. The default is a plain call with none of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventMeta {
+    pub mock: bool,
+    pub controls_used: Vec<String>,
+    pub credential_source: Option<String>,
+    pub routing_decision: Option<serde_json::Value>,
+}
+
 /// One operation's settlement event with the metered usage and its priced cost.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettleItem {
@@ -237,6 +248,7 @@ pub struct SettleItem {
     pub usage_detail: UsageDetail,
     pub cost: CostBreakdown,
     pub evidence: Option<serde_json::Value>,
+    pub meta: EventMeta,
 }
 
 /// Operations settled in one transaction; `lease` is the dispatching worker's lease (`None`

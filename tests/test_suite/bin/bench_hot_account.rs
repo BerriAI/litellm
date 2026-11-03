@@ -828,6 +828,7 @@ fn settlement(data: &Dataset, p: &Plan, op: OperationId) -> Result<SettleItem, S
             price_version: data.price,
         },
         evidence: None,
+        meta: Default::default(),
     })
 }
 

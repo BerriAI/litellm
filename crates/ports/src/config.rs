@@ -283,6 +283,8 @@ pub struct GlobalConfig {
     pub credentials: Vec<CredentialRow>,
     pub active_catalog: Option<CatalogVersionMeta>,
     pub kek: Option<KekState>,
+    /// The newest price-override revision; an operation is priced under it (§8.8).
+    pub overrides_revision: u64,
 }
 
 /// Configuration of one organization.

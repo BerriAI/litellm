@@ -388,6 +388,7 @@ pub(crate) fn settlement(
             price_version: l.price,
         },
         evidence: None,
+        meta: Default::default(),
     }
 }
 
