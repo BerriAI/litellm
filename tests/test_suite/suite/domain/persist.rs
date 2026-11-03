@@ -106,6 +106,7 @@ fn usage_detail_round_trips_under_arbitrary_precision() {
             served_group: ModelGroupId::new(id()),
             deployment: DeploymentId::new(id()),
             provider: "anthropic".into(),
+            captured_model: None,
             usage: usage(),
             cache_hit: true,
         },

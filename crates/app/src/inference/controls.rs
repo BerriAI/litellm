@@ -11,7 +11,7 @@ use litellm_domain::controls::{
     ControlContext, FaultInjection, FaultKind, PriorityInputs, RequestControls,
 };
 use litellm_domain::ids::ModelGroupId;
-use litellm_domain::router::policy::{ClientCredentialsMode, UnsupportedPolicy};
+use litellm_domain::router::policy::{ClientCredentialsMode, Hedge, UnsupportedPolicy};
 use litellm_domain::router::retry::RetryPolicy;
 use litellm_domain::router::timeouts::request_budget;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
@@ -74,6 +74,8 @@ pub struct CallPolicy {
     pub budget_ms: u64,
     /// The group's `mid_stream_continuation`.
     pub mid_stream_continuation: bool,
+    /// The group's `fastest_response`, unless the request turned it off.
+    pub hedge: Option<Hedge>,
 }
 
 pub fn call_policy(settings: &GroupSettings, c: &RequestControls) -> CallPolicy {
@@ -97,6 +99,10 @@ pub fn call_policy(settings: &GroupSettings, c: &RequestControls) -> CallPolicy 
         retry,
         budget_ms: request_budget(ttft_ms, max_retries),
         mid_stream_continuation: settings.routing.mid_stream_continuation,
+        hedge: settings
+            .routing
+            .fastest_response
+            .filter(|_| c.fastest_response != Some(false)),
     }
 }
 

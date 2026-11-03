@@ -814,6 +814,7 @@ fn settlement(data: &Dataset, p: &Plan, op: OperationId) -> Result<SettleItem, S
             served_group: *group,
             deployment: *deployment,
             provider: "openai".to_owned(),
+            captured_model: None,
             usage: Usage {
                 output_text: OUTPUT_TOKENS,
                 ..Usage::default()

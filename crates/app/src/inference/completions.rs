@@ -10,6 +10,7 @@ use litellm_domain::router::commit::EventKind;
 use litellm_protocol::Extra;
 use litellm_protocol::chat::StreamOptions;
 
+use super::mock_stream::pieces;
 use super::{CallEndpoint, MOCK_TEXT};
 
 pub struct CompletionsEndpoint;
@@ -140,5 +141,31 @@ impl CallEndpoint for CompletionsEndpoint {
             "choices": [{ "index": 0, "text": text, "finish_reason": "stop" }],
             "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 },
         }))
+    }
+
+    fn mock_chunks(
+        model: &str,
+        mock: &MockControls,
+        id: &str,
+        created: u64,
+    ) -> Result<Vec<completions::Chunk>, serde_json::Error> {
+        let text = mock.response.as_deref().unwrap_or(MOCK_TEXT);
+        let chunk = |text: &str, finish: Option<&str>| {
+            json!({
+                "id": id, "object": "text_completion", "created": created, "model": model,
+                "choices": [{ "index": 0, "text": text, "finish_reason": finish }],
+            })
+        };
+        let mut values: Vec<serde_json::Value> = pieces(text)
+            .iter()
+            .map(|piece| chunk(piece, None))
+            .collect();
+        values.push(chunk("", Some("stop")));
+        values.push(json!({
+            "id": id, "object": "text_completion", "created": created, "model": model,
+            "choices": [],
+            "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 },
+        }));
+        values.into_iter().map(serde_json::from_value).collect()
     }
 }

@@ -1894,3 +1894,190 @@ fn proven_zero_statuses_are_exactly_the_specs_declared_sets() {
         "fireworks_ai declares 422 as unbilled"
     );
 }
+
+/// A local server that answers every request with `wire` as an SSE body and closes cleanly. The
+/// events are written here from this repository's protocol types: the cases below check only
+/// what the adapter makes of the end of a stream, not a provider's bytes.
+async fn serve_sse(wire: Vec<u8>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().fallback(move || {
+        let wire = wire.clone();
+        async move {
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                Bytes::from(wire),
+            )
+        }
+    });
+    let server = tokio::spawn(async move {
+        if let Err(err) = axum::serve(listener, app).await {
+            eprintln!("sse server stopped: {err}");
+        }
+    });
+    (addr, server)
+}
+
+fn sse_event(name: Option<&str>, data: Value) -> Vec<u8> {
+    litellm_protocol::sse::encode_event(name, &data.to_string())
+        .unwrap()
+        .to_vec()
+}
+
+fn chat_event(delta: Value, finish: Option<&str>) -> Vec<u8> {
+    sse_event(
+        None,
+        json!({"id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m",
+               "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}),
+    )
+}
+
+type Items<C> = Vec<Result<litellm_ports::provider::StreamItem<C>, UpstreamError>>;
+
+async fn chat_stream(wire: Vec<u8>) -> Items<chat::Chunk> {
+    let (addr, server) = serve_sse(wire).await;
+    let adapter = adapter("mistral");
+    let row = row(
+        "mistral",
+        &format!("http://{addr}/v1"),
+        "m",
+        DeploymentParams::default(),
+    );
+    let base = base_of(&row);
+    let view = DeploymentView {
+        row: &row,
+        captured_model: None,
+        base_url: &base,
+        provider_params: &row.params.provider,
+    };
+    let creds = adapter
+        .credentials_for(Some(SpecProtocol::Chat), &SecretValue::new(KEY))
+        .unwrap();
+    let span = tracing::Span::none();
+    let request = serde_json::from_value(
+        json!({"model": "m", "stream": true, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .unwrap();
+    let outcome = adapter
+        .chat(call(request, &view, &creds, &span))
+        .await
+        .unwrap();
+    let litellm_ports::provider::Outcome::Stream(stream) = outcome else {
+        panic!("a stream was expected");
+    };
+    let items = futures_util::StreamExt::collect(stream).await;
+    server.abort();
+    items
+}
+
+async fn messages_stream(wire: Vec<u8>) -> Items<messages::StreamEvent> {
+    let (addr, server) = serve_sse(wire).await;
+    let adapter = adapter("deepseek");
+    let row = row(
+        "deepseek",
+        &format!("http://{addr}/v1"),
+        "deepseek-chat",
+        DeploymentParams::default(),
+    );
+    let base = base_of(&row);
+    let view = DeploymentView {
+        row: &row,
+        captured_model: None,
+        base_url: &base,
+        provider_params: &row.params.provider,
+    };
+    let creds = adapter
+        .credentials_for(Some(SpecProtocol::Messages), &SecretValue::new(KEY))
+        .unwrap();
+    let span = tracing::Span::none();
+    let request = serde_json::from_value(json!({
+        "model": "deepseek-chat", "max_tokens": 5, "stream": true,
+        "messages": [{"role": "user", "content": "hi"}],
+    }))
+    .unwrap();
+    let outcome = adapter
+        .messages(call(request, &view, &creds, &span))
+        .await
+        .unwrap();
+    let litellm_ports::provider::Outcome::Stream(stream) = outcome else {
+        panic!("a stream was expected");
+    };
+    let items = futures_util::StreamExt::collect(stream).await;
+    server.abort();
+    items
+}
+
+fn cut_error<C>(items: &Items<C>) -> Option<&UpstreamError> {
+    items.iter().find_map(|item| item.as_ref().err())
+}
+
+#[tokio::test]
+async fn a_chat_stream_closed_without_a_finish_or_done_marker_is_a_connection_error() {
+    let mut wire = chat_event(json!({"role": "assistant", "content": ""}), None);
+    wire.extend(chat_event(json!({"content": "partial"}), None));
+    let items = chat_stream(wire).await;
+    let error = cut_error(&items).expect("the cut is an error");
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Connection, true)
+    );
+    assert_eq!(
+        items.iter().filter(|item| item.is_ok()).count(),
+        2,
+        "what arrived is kept"
+    );
+    assert!(
+        items.last().is_some_and(Result::is_err),
+        "the error ends the stream"
+    );
+}
+
+#[tokio::test]
+async fn a_chat_stream_that_shows_its_finish_is_complete_with_or_without_done() {
+    let mut finished = chat_event(json!({"content": "whole"}), None);
+    finished.extend(chat_event(json!({}), Some("stop")));
+    let items = chat_stream(finished.clone()).await;
+    assert!(cut_error(&items).is_none(), "{items:?}");
+    assert!(
+        matches!(
+            items.last(),
+            Some(Ok(litellm_ports::provider::StreamItem::Usage(_)))
+        ),
+        "the stream ends with its usage"
+    );
+    finished.extend(litellm_protocol::sse::DONE.iter().copied());
+    assert!(cut_error(&chat_stream(finished).await).is_none());
+    let mut done_only = chat_event(json!({"content": "whole"}), None);
+    done_only.extend(litellm_protocol::sse::DONE.iter().copied());
+    assert!(
+        cut_error(&chat_stream(done_only).await).is_none(),
+        "the done marker alone also ends the stream"
+    );
+}
+
+#[tokio::test]
+async fn a_messages_stream_needs_message_stop() {
+    let start = sse_event(
+        Some("message_start"),
+        json!({"type": "message_start", "message": {"id": "m", "type": "message",
+               "role": "assistant", "model": "deepseek-chat", "content": [],
+               "stop_reason": null, "usage": {"input_tokens": 3, "output_tokens": 1}}}),
+    );
+    let delta = sse_event(
+        Some("content_block_delta"),
+        json!({"type": "content_block_delta", "index": 0,
+               "delta": {"type": "text_delta", "text": "hi"}}),
+    );
+    let mut cut = start.clone();
+    cut.extend(delta.clone());
+    let items = messages_stream(cut.clone()).await;
+    assert_eq!(
+        cut_error(&items).map(|e| e.class),
+        Some(UpstreamErrorClass::Connection)
+    );
+    cut.extend(sse_event(
+        Some("message_stop"),
+        json!({"type": "message_stop"}),
+    ));
+    assert!(cut_error(&messages_stream(cut).await).is_none());
+}

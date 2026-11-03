@@ -708,3 +708,36 @@ async fn a_blocking_plugin_that_stops_the_upstream_settles_the_attempt_uncertain
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_wildcard_deployment_event_records_the_model_it_served() {
+    bounded(async {
+        use litellm_domain::admission::models::WildcardPolicy;
+        use litellm_domain::usage::detail::UsageDetail;
+        let mut rig = Rig::open("inf_captured", Setup::default()).await;
+        let wild = rig.wildcard("wild/*", WildcardPolicy::default()).await;
+        rig.deployment(wild, STUB, closed_base(), "{capture}").await;
+        stubbed(&mut rig, "exact").await;
+        rig.publish().await;
+        let served = rig
+            .call(chat(&format!("wild/{PRICED_MODEL}")), &[])
+            .await
+            .unwrap();
+        assert_eq!(served.status, 200);
+        rig.call(chat("exact"), &[]).await.unwrap();
+        let captured: Vec<Option<String>> = rig
+            .settled
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|item| match &item.usage_detail {
+                UsageDetail::Llm { captured_model, .. } => captured_model.clone(),
+                other => panic!("not a model call: {other:?}"),
+            })
+            .collect();
+        assert_eq!(captured, [Some(PRICED_MODEL.to_owned()), None]);
+        rig.close().await;
+    })
+    .await;
+}

@@ -883,7 +883,7 @@ async fn signatures_in_a_stream_carry_the_provenance_of_the_family_that_issued_t
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn streams_neither_read_nor_write_the_cache_and_refuse_a_mock() {
+async fn streams_neither_read_nor_write_the_cache_and_serve_a_mock_without_upstream() {
     bounded(async {
         let mut rig = Rig::open("stream_cache", Setup::default()).await;
         stubbed(&mut rig, "cached").await;
@@ -919,10 +919,15 @@ async fn streams_neither_read_nor_write_the_cache_and_refuse_a_mock() {
             .lock()
             .unwrap()
             .insert(litellm_domain::controls::rules::Capability::Mock);
-        let refused = rig.call(mocked, &[]).await;
+        let frames = all_frames(body_of(rig.call(mocked, &[]).await.unwrap())).await;
         assert!(
-            matches!(refused, Err(AppError::InvalidRequest { .. })),
-            "{refused:?}"
+            frames.iter().any(|frame| frame.contains("\"hi\"")),
+            "{frames:?}"
+        );
+        assert_eq!(
+            rig.stub.calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a mock never reaches the upstream"
         );
         rig.close().await;
     })

@@ -99,6 +99,7 @@ pub(super) fn llm_detail(
     served: ModelGroupId,
     deployment: DeploymentId,
     provider: &str,
+    captured: Option<&str>,
     usage: Usage,
 ) -> UsageDetail {
     UsageDetail::Llm {
@@ -106,6 +107,7 @@ pub(super) fn llm_detail(
         served_group: served,
         deployment,
         provider: provider.to_owned(),
+        captured_model: captured.map(str::to_owned),
         usage,
         cache_hit: false,
     }

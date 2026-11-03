@@ -377,6 +377,7 @@ pub(crate) fn settlement(
             served_group: l.group,
             deployment: DeploymentId::new(Ulid::new()),
             provider: "openai".to_owned(),
+            captured_model: None,
             usage: Usage::default(),
             cache_hit: false,
         },
@@ -505,6 +506,7 @@ pub(crate) fn llm_detail(l: &Ledger, deployment: DeploymentId, usage: Usage) -> 
         served_group: l.group,
         deployment,
         provider: "openai".to_owned(),
+        captured_model: None,
         usage,
         cache_hit: false,
     }

@@ -54,6 +54,10 @@ pub enum UsageDetail {
         served_group: ModelGroupId,
         deployment: DeploymentId,
         provider: String,
+        /// The upstream model a wildcard deployment actually served (`None` for an exact group),
+        /// which is what a later price backfill resolves the event's model from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        captured_model: Option<String>,
         #[serde(default)]
         usage: Usage,
         #[serde(default)]

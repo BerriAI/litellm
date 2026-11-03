@@ -8,7 +8,9 @@ mod completions;
 mod continuation;
 mod continuity;
 pub mod controls;
+mod hedge;
 mod messages;
+mod mock_stream;
 mod pipeline;
 mod services;
 mod settle;
@@ -159,6 +161,16 @@ pub trait CallEndpoint: Send + Sync + 'static {
         id: &str,
         created: u64,
     ) -> Result<Self::Resp, serde_json::Error>;
+
+    /// The chunks of a `mock` control served as a stream (A.3.13.6): the answer in fixed-size
+    /// content chunks, the finish and the usage a stream reports; the commit point strips the
+    /// usage the client did not ask for.
+    fn mock_chunks(
+        model: &str,
+        mock: &MockControls,
+        id: &str,
+        created: u64,
+    ) -> Result<Vec<Self::Chunk>, serde_json::Error>;
 }
 
 /// What the HTTP edge hands the pipeline.

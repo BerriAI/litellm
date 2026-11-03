@@ -12,6 +12,7 @@ use serde_json::value::RawValue;
 
 use litellm_domain::router::commit::EventKind;
 
+use super::mock_stream::pieces;
 use super::{CallEndpoint, Identity, Join, MOCK_TEXT, SeamOutput};
 
 pub struct MessagesEndpoint;
@@ -314,6 +315,43 @@ impl CallEndpoint for MessagesEndpoint {
             "stop_reason": "end_turn",
             "usage": { "input_tokens": 0, "output_tokens": 0 },
         }))
+    }
+
+    fn mock_chunks(
+        model: &str,
+        mock: &MockControls,
+        id: &str,
+        _: u64,
+    ) -> Result<Vec<StreamEvent>, serde_json::Error> {
+        let text = mock.response.as_deref().unwrap_or(MOCK_TEXT);
+        let mut values = vec![
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": id, "type": "message", "role": "assistant", "model": model,
+                    "content": [], "stop_reason": null,
+                    "usage": { "input_tokens": 0, "output_tokens": 0 },
+                },
+            }),
+            json!({
+                "type": "content_block_start", "index": 0,
+                "content_block": { "type": "text", "text": "" },
+            }),
+        ];
+        values.extend(pieces(text).into_iter().map(|piece| {
+            json!({
+                "type": "content_block_delta", "index": 0,
+                "delta": { "type": "text_delta", "text": piece },
+            })
+        }));
+        values.push(json!({ "type": "content_block_stop", "index": 0 }));
+        values.push(json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "end_turn", "stop_sequence": null },
+            "usage": { "output_tokens": 0 },
+        }));
+        values.push(json!({ "type": "message_stop" }));
+        values.into_iter().map(serde_json::from_value).collect()
     }
 }
 

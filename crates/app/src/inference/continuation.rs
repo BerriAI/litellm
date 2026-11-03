@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::CallEndpoint;
-use super::attempt::{AttemptEnd, Served};
+use super::attempt::{AttemptEnd, Served, Stop};
 use super::pipeline::{CallPipeline, Frozen, deployment_url, frozen_request};
 use super::stream::StreamSuccess;
 use crate::catalog::lookup;
@@ -296,6 +296,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     scope.path,
                     true,
                     Some(resume),
+                    Stop {
+                        token: &f.cancel,
+                        abort_open: false,
+                    },
                 )
                 .await;
             match ended {

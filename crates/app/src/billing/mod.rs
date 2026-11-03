@@ -319,6 +319,7 @@ fn with_usage(detail: UsageDetail, usage: Usage) -> Result<UsageDetail, BillingE
             served_group,
             deployment,
             provider,
+            captured_model,
             cache_hit,
             ..
         } => Ok(UsageDetail::Llm {
@@ -326,6 +327,7 @@ fn with_usage(detail: UsageDetail, usage: Usage) -> Result<UsageDetail, BillingE
             served_group,
             deployment,
             provider,
+            captured_model,
             usage,
             cache_hit,
         }),

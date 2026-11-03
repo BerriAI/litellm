@@ -396,6 +396,7 @@ fn usage_detail_variants_hold_their_payloads() {
         served_group: group,
         deployment: dep,
         provider: "anthropic".to_owned(),
+        captured_model: None,
         usage: Usage::default(),
         cache_hit: false,
     };

@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use super::continuation::Resume;
 use super::continuity::{carries_opaque, strip_opaque, wrap_response};
 use super::controls::{byok, injected_fault, unsupported_policy};
+use super::hedge::Launch;
 use super::pipeline::{
     CallPipeline, Frozen, Observed, context_capacity, deployment_url, plugin_error,
 };
@@ -80,6 +81,15 @@ pub(super) enum AttemptEnd<E: CallEndpoint> {
     },
 }
 
+/// What stops an attempt: the token that ends it before its stream commits (the client leaving, or
+/// a hedged call choosing another attempt), and whether that also abandons an upstream call still
+/// being opened (a dispatched plain call otherwise runs to its settlement, §8.4).
+#[derive(Clone, Copy)]
+pub(super) struct Stop<'a> {
+    pub(super) token: &'a CancellationToken,
+    pub(super) abort_open: bool,
+}
+
 /// How one group (the requested one or a fallback) ended.
 enum TargetEnd<E: CallEndpoint> {
     Served(Served<E>),
@@ -89,12 +99,12 @@ enum TargetEnd<E: CallEndpoint> {
 }
 
 /// What changes while the attempts of a call go on.
-struct DriveState {
+pub(super) struct DriveState {
     /// The ticket admitted before routing: attempt 0 of the requested group.
     pre: Option<Ticket>,
     next_attempt: u16,
     affinity: Option<DeploymentId>,
-    path: Vec<ModelGroupId>,
+    pub(super) path: Vec<ModelGroupId>,
     last: Option<litellm_ports::provider::UpstreamError>,
     last_route: Option<RouterError>,
     /// The protocol of the last deployment left out because it needs a bridge response direction.
@@ -213,42 +223,51 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         target: &ResolvedModel,
         st: &mut DriveState,
     ) -> Result<TargetEnd<E>, AppError> {
-        let svc = &*self.svc;
         let mut excluded = BTreeSet::new();
         let mut retries: BTreeMap<UpstreamErrorClass, u32> = BTreeMap::new();
         loop {
             if f.cancel.is_cancelled() {
                 return Err(AppError::Cancelled);
             }
-            let request = self.route_request(f, target, &excluded);
-            let decision = match svc
-                .router
-                .route_with_affinity(&request, st.affinity.take())
+            let affinity = st.affinity.take();
+            let decision = match self
+                .route_open(f, target, st, &mut excluded, affinity)
                 .await
             {
                 Ok(decision) => decision,
                 Err(error) => return Ok(TargetEnd::Exhausted(self.unroutable(st, error))),
             };
-            if decision.bridge.is_some() {
-                st.bridged = Some(decision.target_protocol);
-                excluded.insert(decision.deployment.id);
-                continue;
-            }
             self.affinity_metric(f, &decision);
             let (ticket, attempt) = self.ticket_for(f, target, &decision, st).await?;
-            match self
-                .run_attempt(
-                    f,
-                    target,
-                    decision,
-                    ticket,
-                    attempt,
-                    &st.path,
-                    st.path.len() > 1,
-                    None,
-                )
-                .await?
-            {
+            let ended = match f.policy.hedge {
+                Some(hedge) => {
+                    let first = Launch {
+                        decision,
+                        ticket,
+                        attempt,
+                    };
+                    self.run_hedged(f, target, st, &mut excluded, hedge, first)
+                        .await?
+                }
+                None => {
+                    self.run_attempt(
+                        f,
+                        target,
+                        decision,
+                        ticket,
+                        attempt,
+                        &st.path,
+                        st.path.len() > 1,
+                        None,
+                        Stop {
+                            token: &f.cancel,
+                            abort_open: false,
+                        },
+                    )
+                    .await?
+                }
+            };
+            match ended {
                 AttemptEnd::Served(served) => return Ok(TargetEnd::Served(served)),
                 AttemptEnd::Failed { error, deployment } => {
                     excluded.insert(deployment);
@@ -261,6 +280,33 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     }
                 }
             }
+        }
+    }
+
+    /// The next deployment of `target` that can serve the call as it is; one that needs a bridge
+    /// is left out and remembered.
+    pub(super) async fn route_open(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        st: &mut DriveState,
+        excluded: &mut BTreeSet<DeploymentId>,
+        affinity: Option<DeploymentId>,
+    ) -> Result<RouteDecision, RouterError> {
+        let mut affinity = affinity;
+        loop {
+            let decision = {
+                let request = self.route_request(f, target, excluded);
+                self.svc
+                    .router
+                    .route_with_affinity(&request, affinity.take())
+                    .await?
+            };
+            if decision.bridge.is_none() {
+                return Ok(decision);
+            }
+            st.bridged = Some(decision.target_protocol);
+            excluded.insert(decision.deployment.id);
         }
     }
 
@@ -385,7 +431,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// The ticket and attempt index of the next attempt: the ticket admitted before routing for
     /// attempt 0 of the requested group, a fresh admission (new operation, new reservation,
     /// §8.3) for every other attempt.
-    async fn ticket_for(
+    pub(super) async fn ticket_for(
         &self,
         f: &Frozen<E>,
         target: &ResolvedModel,
@@ -473,6 +519,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         path: &[ModelGroupId],
         fallback: bool,
         resume: Option<&Resume<E>>,
+        stop: Stop<'_>,
     ) -> Result<AttemptEnd<E>, AppError> {
         let svc = &*self.svc;
         let key = OperationKey {
@@ -505,7 +552,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 return Err(error);
             }
         };
-        if f.cancel.is_cancelled() {
+        if stop.token.is_cancelled() {
             svc.admission.abandon(ticket).await;
             return Err(AppError::Cancelled);
         }
@@ -526,15 +573,23 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             f.chain
                 .during_call(std::sync::Arc::clone(&f.view), upstream_cancel.clone());
         }
-        let result = self
-            .call_upstream(f, target, &prepared, attempt, &upstream_cancel)
-            .await;
+        let Some(result) = self
+            .open_upstream(f, target, &prepared, attempt, &upstream_cancel, stop)
+            .await
+        else {
+            upstream_cancel.cancel();
+            drop(in_flight);
+            self.settle_cancelled(f, target, ticket, admitted, &deployment, fallback)
+                .await;
+            return Err(AppError::Cancelled);
+        };
         let result = match result {
             Ok(Opened::Stream(upstream)) => {
                 let live = LiveAttempt {
                     ticket,
                     admitted,
-                    in_flight,
+                    in_flight: Some(in_flight),
+                    mock: false,
                     probe,
                     deployment,
                     family: prepared.family,
@@ -543,7 +598,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     started,
                     upstream_cancel,
                 };
-                return self.stream_attempt(f, target, upstream, live).await;
+                return self
+                    .stream_attempt(f, target, upstream, live, stop.token)
+                    .await;
             }
             Ok(Opened::Complete(resp, usage)) => Ok((resp, usage)),
             Err(error) => Err(error),
@@ -554,7 +611,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             class: error.class,
         });
         let tokens = result.as_ref().map_or(0, |(_, usage)| tokens_of(usage));
-        self.report_attempt(f, target, in_flight, probe, latency, tokens, failure);
+        self.report_attempt(f, target, Some(in_flight), probe, latency, tokens, failure);
         match result {
             Ok((resp, usage)) => {
                 let family = prepared.family;
@@ -642,6 +699,27 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         })
     }
 
+    /// Opens the upstream call; `None` when `stop` abandoned it first.
+    async fn open_upstream(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        prepared: &Prepared<E>,
+        attempt: u16,
+        cancel: &CancellationToken,
+        stop: Stop<'_>,
+    ) -> Option<Result<Opened<E>, litellm_ports::provider::UpstreamError>> {
+        let call = self.call_upstream(f, target, prepared, attempt, cancel);
+        if !stop.abort_open {
+            return Some(call.await);
+        }
+        tokio::select! {
+            biased;
+            () = stop.token.cancelled() => None,
+            result = call => Some(result),
+        }
+    }
+
     async fn call_upstream(
         &self,
         f: &Frozen<E>,
@@ -702,6 +780,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             target.group,
             deployment.id,
             &deployment.provider,
+            target.captured.as_deref(),
             Usage::default(),
         );
         let settled = async {
@@ -735,6 +814,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             target.group,
             deployment.id,
             &deployment.provider,
+            target.captured.as_deref(),
             Usage::default(),
         );
         let settled = async {
@@ -858,6 +938,38 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         })
     }
 
+    /// Settles a completed attempt whose response is not served (a hedged call's loser): the
+    /// upstream ran it to the end, so it settles on its own usage.
+    pub(super) async fn settle_unused(&self, f: &Frozen<E>, success: Success<E>) {
+        let Success {
+            usage,
+            ticket,
+            admitted,
+            served,
+            deployment,
+            fallback,
+            ..
+        } = success;
+        let item = match self.completion_item(f, admitted, &deployment, served, &usage, fallback) {
+            Ok(item) => item,
+            Err(error) => {
+                tracing::error!(event = "unused_attempt_settlement_failed", %error);
+                let target = ResolvedModel {
+                    group: served,
+                    captured: f.requested.captured.clone(),
+                };
+                self.settle_cancelled(f, &target, ticket, admitted, &deployment, fallback)
+                    .await;
+                return;
+            }
+        };
+        if let Err(error) =
+            settle_with_retries(&*self.svc.admission, ticket, vec![item], tokens_of(&usage)).await
+        {
+            tracing::error!(event = "unused_attempt_settlement_failed", %error);
+        }
+    }
+
     /// Commits the settlement and, when the result is reusable, writes it to the cache after
     /// the commit (§8.5): complete, no replayable provider state, not a bypassed request.
     #[allow(clippy::too_many_arguments)] // the cache entry's inputs, kept apart rather than boxed
@@ -954,12 +1066,15 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         &self,
         f: &Frozen<E>,
         target: &ResolvedModel,
-        in_flight: InFlight,
+        in_flight: Option<InFlight>,
         probe: bool,
         latency: Duration,
         tokens: u64,
         failure: Option<AttemptFailure>,
     ) {
+        let Some(in_flight) = in_flight else {
+            return;
+        };
         if f.controls.credentials.is_some() {
             drop(in_flight);
             return;
@@ -1103,6 +1218,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             served,
             deployment.id,
             &deployment.provider,
+            f.requested.captured.as_deref(),
             usage.clone(),
         );
         let mut item = settle_item_for_end(admitted.op, completed(usage), detail, &pricing.view())
