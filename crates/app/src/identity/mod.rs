@@ -1,3 +1,6 @@
-//! Identity: the API authentication chain (design §8.21.8, D3).
+//! Identity: the API authentication chain (design §8.21.8, D3), the identity directory and
+//! provider administration (§8.21.2, §8.21.3, D5).
 
 pub mod api_auth;
+pub mod directory;
+pub mod providers;

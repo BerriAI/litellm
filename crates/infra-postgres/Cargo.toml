@@ -22,6 +22,7 @@ serde_json.workspace = true
 rust_decimal.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+ipnet.workspace = true
 sha2.workspace = true
 litellm-domain.workspace = true
 litellm-ports.workspace = true

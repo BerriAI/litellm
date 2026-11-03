@@ -2402,6 +2402,7 @@ dependencies = [
  "futures-util",
  "hex",
  "im",
+ "ipnet",
  "jiff",
  "litellm-domain",
  "litellm-ports",
@@ -2534,6 +2535,7 @@ name = "litellm-infra-postgres"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "ipnet",
  "jiff",
  "litellm-domain",
  "litellm-ports",
@@ -2716,6 +2718,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http",
+ "ipnet",
  "jiff",
  "litellm-domain",
  "litellm-protocol",

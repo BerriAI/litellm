@@ -1,0 +1,319 @@
+//! Identity configuration persistence (design §8.21.2, §8.21.3, §8.21.6, §8.21.14; plan Task 16).
+//!
+//! Every write method is one transaction that writes the entity, bumps the configuration
+//! revision of the affected scope (platform-level rows bump the global scope, organization-level
+//! rows that organization's) and records one `audit_log` row plus one `admin_audit` outbox event.
+//! A create method that takes an [`IdempotencyKey`] writes the record in that same transaction; a
+//! retry of the same request returns the id the first attempt created.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+
+use ipnet::IpNet;
+use litellm_domain::authz::{Role, RoleGrant};
+use litellm_domain::credential::CredentialKind;
+use litellm_domain::identity::AuthSettings;
+use litellm_domain::identity::login::OrgAuthPolicy;
+use litellm_domain::identity::mapping::{MappingMatch, MappingTarget, RoleMapping, RoleSync};
+use litellm_domain::identity::provider::{ProviderKind, ProviderScope};
+use litellm_domain::ids::{
+    ApiKeyId, CredentialId, IdentityProviderId, JwtKeyMappingId, OrgId, RoleMappingId, TeamId,
+    UserId,
+};
+
+pub use litellm_domain::identity::provider::ProviderMode;
+
+use crate::idempotency::IdempotencyKey;
+use crate::tenancy::AuditEntry;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum IdentityRepoError {
+    #[error("not found")]
+    NotFound,
+    #[error("version conflict")]
+    VersionConflict,
+    #[error("duplicate: {0}")]
+    Duplicate(String),
+    /// The write breaks a rule the database enforces (a check or foreign key, or the scope rule
+    /// of a jwt-key mapping).
+    #[error("invalid: {0}")]
+    Invalid(String),
+    #[error("idempotency key reused with a different request")]
+    IdempotencyMismatch,
+    #[error("persistence failed: {0}")]
+    Persistence(String),
+}
+
+/// A stored, non-deleted provider.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderRow {
+    pub id: IdentityProviderId,
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub kind: ProviderKind,
+    pub enabled: bool,
+    pub mode: ProviderMode,
+    pub config: serde_json::Value,
+    pub credential_id: Option<CredentialId>,
+    pub aux_credential_id: Option<CredentialId>,
+    pub max_role: Role,
+    pub role_sync: RoleSync,
+    pub jit_enabled: bool,
+    pub created_by_role: Option<Role>,
+    pub version: u64,
+}
+
+impl ProviderRow {
+    pub fn scope(&self) -> ProviderScope {
+        scope_of(self.owner_org)
+    }
+}
+
+/// The scope of a provider owned by `owner_org`.
+pub fn scope_of(owner_org: Option<OrgId>) -> ProviderScope {
+    owner_org.map_or(ProviderScope::Platform, ProviderScope::Org)
+}
+
+/// What a caller chooses when creating a provider.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderDraft {
+    pub owner_org: Option<OrgId>,
+    pub name: String,
+    pub kind: ProviderKind,
+    pub enabled: bool,
+    pub mode: ProviderMode,
+    pub config: serde_json::Value,
+    pub credential_id: Option<CredentialId>,
+    pub aux_credential_id: Option<CredentialId>,
+    pub max_role: Role,
+    pub role_sync: RoleSync,
+    pub jit_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewProvider {
+    pub id: IdentityProviderId,
+    pub draft: ProviderDraft,
+    pub created_by_user: Option<UserId>,
+    pub created_by_role: Option<Role>,
+}
+
+/// Fields to change; `None` leaves a field as is. `kind` and `owner_org` never change.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProviderPatch {
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+    pub mode: Option<ProviderMode>,
+    pub config: Option<serde_json::Value>,
+    pub credential_id: Option<Option<CredentialId>>,
+    pub aux_credential_id: Option<Option<CredentialId>>,
+    pub max_role: Option<Role>,
+    pub role_sync: Option<RoleSync>,
+    pub jit_enabled: Option<bool>,
+}
+
+/// A stored `idp_role_mappings` row. The organization inside a `MappingTarget::Team` is the
+/// `teams.org_id` the repository joined, never a stored copy (E-T5-1 ①).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappingRow {
+    pub id: RoleMappingId,
+    pub provider_id: IdentityProviderId,
+    pub match_: MappingMatch,
+    pub target: MappingTarget,
+    pub confirm_platform_role: bool,
+    pub created_by_user: Option<UserId>,
+}
+
+impl MappingRow {
+    pub fn role_mapping(&self) -> RoleMapping {
+        RoleMapping {
+            id: self.id,
+            match_: self.match_.clone(),
+            target: self.target,
+            confirm_platform_role: self.confirm_platform_role,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JwtKeyMappingRow {
+    pub id: JwtKeyMappingId,
+    pub provider_id: IdentityProviderId,
+    pub claim_name: String,
+    pub claim_value: String,
+    pub key_id: ApiKeyId,
+    pub created_by: String,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JwtKeyMappingPatch {
+    pub claim_name: Option<String>,
+    pub claim_value: Option<String>,
+    pub key_id: Option<ApiKeyId>,
+}
+
+/// A credential's owner and kind, the facts a provider reference is checked against (D34).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CredentialRef {
+    pub owner_org: Option<OrgId>,
+    pub kind: CredentialKind,
+}
+
+/// The key a jwt-key mapping points at, with what `authz::owner_reach` needs: the owner user's
+/// platform and membership roles, or a ServiceAccount's bound role row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappedKey {
+    pub org: OrgId,
+    pub owner_user: Option<UserId>,
+    pub held: Vec<(RoleGrant, Option<OrgId>)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrgIdentityRow {
+    pub org: OrgId,
+    pub auth_policy: OrgAuthPolicy,
+    pub allowed_cidrs: Option<Vec<IpNet>>,
+}
+
+/// Everything an `IdentityDirectory` serves, read in one read-only transaction: enabled providers
+/// with their mappings, the platform settings and the organizations' policies and allowlists.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirectoryRows {
+    pub providers: Vec<ProviderRow>,
+    pub mappings: Vec<MappingRow>,
+    pub settings: AuthSettings,
+    pub orgs: Vec<OrgIdentityRow>,
+}
+
+pub trait IdentityRepo: Send + Sync {
+    fn create_provider(
+        &self,
+        audit: &AuditEntry,
+        p: &NewProvider,
+        idem: Option<&IdempotencyKey>,
+    ) -> impl Future<Output = Result<IdentityProviderId, IdentityRepoError>> + Send;
+
+    /// Returns the new version; `VersionConflict` when the row moved on.
+    fn update_provider(
+        &self,
+        audit: &AuditEntry,
+        id: IdentityProviderId,
+        expected_version: u64,
+        patch: &ProviderPatch,
+    ) -> impl Future<Output = Result<u64, IdentityRepoError>> + Send;
+
+    /// Soft-deletes the provider; its SCIM tokens and jwt-key mappings go with it, and the
+    /// `user_identities` it linked stay for the audit trail.
+    fn delete_provider(
+        &self,
+        audit: &AuditEntry,
+        id: IdentityProviderId,
+    ) -> impl Future<Output = Result<(), IdentityRepoError>> + Send;
+
+    /// The providers of `owner`, or of every scope for `None`.
+    fn list_providers(
+        &self,
+        owner: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<ProviderRow>, IdentityRepoError>> + Send;
+
+    fn get_provider(
+        &self,
+        id: IdentityProviderId,
+    ) -> impl Future<Output = Result<ProviderRow, IdentityRepoError>> + Send;
+
+    fn create_mapping(
+        &self,
+        audit: &AuditEntry,
+        m: &MappingRow,
+        idem: Option<&IdempotencyKey>,
+    ) -> impl Future<Output = Result<RoleMappingId, IdentityRepoError>> + Send;
+
+    fn delete_mapping(
+        &self,
+        audit: &AuditEntry,
+        provider: IdentityProviderId,
+        id: RoleMappingId,
+    ) -> impl Future<Output = Result<(), IdentityRepoError>> + Send;
+
+    fn list_mappings(
+        &self,
+        provider: IdentityProviderId,
+    ) -> impl Future<Output = Result<Vec<MappingRow>, IdentityRepoError>> + Send;
+
+    /// `Invalid` when the key is not in the provider's scope: an organization provider maps only
+    /// keys of its own organization.
+    fn create_jwt_key_mapping(
+        &self,
+        audit: &AuditEntry,
+        m: &JwtKeyMappingRow,
+        idem: Option<&IdempotencyKey>,
+    ) -> impl Future<Output = Result<JwtKeyMappingId, IdentityRepoError>> + Send;
+
+    fn update_jwt_key_mapping(
+        &self,
+        audit: &AuditEntry,
+        id: JwtKeyMappingId,
+        expected_version: u64,
+        patch: &JwtKeyMappingPatch,
+    ) -> impl Future<Output = Result<u64, IdentityRepoError>> + Send;
+
+    fn delete_jwt_key_mapping(
+        &self,
+        audit: &AuditEntry,
+        id: JwtKeyMappingId,
+    ) -> impl Future<Output = Result<(), IdentityRepoError>> + Send;
+
+    fn list_jwt_key_mappings(
+        &self,
+        provider: IdentityProviderId,
+    ) -> impl Future<Output = Result<Vec<JwtKeyMappingRow>, IdentityRepoError>> + Send;
+
+    fn get_jwt_key_mapping(
+        &self,
+        id: JwtKeyMappingId,
+    ) -> impl Future<Output = Result<JwtKeyMappingRow, IdentityRepoError>> + Send;
+
+    fn get_auth_settings(
+        &self,
+    ) -> impl Future<Output = Result<(AuthSettings, u64), IdentityRepoError>> + Send;
+
+    fn update_auth_settings(
+        &self,
+        audit: &AuditEntry,
+        expected_version: u64,
+        settings: &AuthSettings,
+    ) -> impl Future<Output = Result<u64, IdentityRepoError>> + Send;
+
+    fn get_auth_policy(
+        &self,
+        org: OrgId,
+    ) -> impl Future<Output = Result<OrgAuthPolicy, IdentityRepoError>> + Send;
+
+    fn put_auth_policy(
+        &self,
+        audit: &AuditEntry,
+        org: OrgId,
+        policy: &OrgAuthPolicy,
+    ) -> impl Future<Output = Result<(), IdentityRepoError>> + Send;
+
+    fn load_directory(
+        &self,
+    ) -> impl Future<Output = Result<DirectoryRows, IdentityRepoError>> + Send;
+
+    /// The `teams.org_id` of each live team among `teams`; missing teams are absent.
+    fn team_orgs(
+        &self,
+        teams: &[TeamId],
+    ) -> impl Future<Output = Result<BTreeMap<TeamId, OrgId>, IdentityRepoError>> + Send;
+
+    fn credential_ref(
+        &self,
+        id: CredentialId,
+    ) -> impl Future<Output = Result<CredentialRef, IdentityRepoError>> + Send;
+
+    fn mapped_key(
+        &self,
+        key: ApiKeyId,
+    ) -> impl Future<Output = Result<MappedKey, IdentityRepoError>> + Send;
+}

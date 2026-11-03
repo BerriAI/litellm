@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE organizations SET allowed_cidrs = ARRAY['10.1.0.0/16']::cidr[] WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8e64edeec253e2a6b7fd27eb328103b0529da7764a37848046d4fa34fc587a68"
+}
