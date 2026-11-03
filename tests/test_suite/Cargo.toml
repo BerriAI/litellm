@@ -87,6 +87,10 @@ aws-smithy-eventstream.workspace = true
 aws-smithy-types.workspace = true
 http.workspace = true
 ipnet.workspace = true
+rsa.workspace = true
+p256.workspace = true
+p384.workspace = true
+p521.workspace = true
 zeroize.workspace = true
 hyper = { workspace = true, features = ["client", "http2"] }
 hyper-util.workspace = true

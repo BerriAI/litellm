@@ -872,17 +872,31 @@ impl IdentityRepo for PgIdentityRepo {
         &self,
         audit: &AuditEntry,
         id: JwtKeyMappingId,
+        key: ApiKeyId,
     ) -> Result<(), IdentityRepoError> {
         let mut tx = begin(&self.pool).await?;
-        let provider = sqlx::query_scalar!(
-            "DELETE FROM jwt_key_mappings WHERE id = $1 RETURNING provider_id",
-            to_uuid(id.ulid())
+        let deleted = sqlx::query_scalar!(
+            "DELETE FROM jwt_key_mappings WHERE id = $1 AND key_id = $2 RETURNING provider_id",
+            to_uuid(id.ulid()),
+            to_uuid(key.ulid())
         )
         .fetch_optional(&mut *tx)
         .await
-        .map_err(persistence)?
-        .map(provider_id)
-        .ok_or(IdentityRepoError::NotFound)?;
+        .map_err(persistence)?;
+        let Some(provider) = deleted.map(provider_id) else {
+            let exists = sqlx::query_scalar!(
+                "SELECT true AS \"exists!\" FROM jwt_key_mappings WHERE id = $1",
+                to_uuid(id.ulid())
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(persistence)?;
+            return Err(if exists.is_some() {
+                IdentityRepoError::VersionConflict
+            } else {
+                IdentityRepoError::NotFound
+            });
+        };
         let owner = sqlx::query_scalar!(
             "SELECT owner_org FROM identity_providers WHERE id = $1",
             to_uuid(provider.ulid())

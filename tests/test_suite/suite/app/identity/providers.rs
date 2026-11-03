@@ -1231,3 +1231,188 @@ async fn gated_configs_list_unlicensed_providers_and_org_allowlists() {
     })
     .await;
 }
+
+fn claim_mapping(name: &str, value: &str, key: Ulid) -> JwtKeyMappingDraft {
+    JwtKeyMappingDraft {
+        claim_name: name.to_owned(),
+        claim_value: value.to_owned(),
+        key_id: ApiKeyId::new(key),
+    }
+}
+
+#[tokio::test]
+async fn lookalike_claim_mappings_are_distinct_gated_destinations() {
+    bounded(async {
+        let env = setup("identity_providers_destination_encoding").await;
+        let license = env.grant(&["jwt_auth", "jwt_key_mapping"]).await;
+        let provider = create(&env, jwt(None, "platform-jwt", "api")).await;
+        env.admin
+            .create_jwt_key_mapping(
+                &env.root,
+                provider,
+                claim_mapping("a=b", "c", env.a.key),
+                &idem(),
+            )
+            .await
+            .unwrap();
+        env.revoke(license).await;
+
+        let lookalike = env
+            .admin
+            .create_jwt_key_mapping(
+                &env.root,
+                provider,
+                claim_mapping("a", "b=c", env.a.key),
+                &idem(),
+            )
+            .await;
+
+        assert_eq!(
+            lookalike,
+            Err(IdentityError::LicenseRequired {
+                feature: FeatureId::JwtKeyMapping
+            })
+        );
+        assert_eq!(
+            env.admin
+                .list_jwt_key_mappings(&env.root, provider)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stale_versions_are_refused_before_the_change_is_examined() {
+    bounded(async {
+        let env = setup("identity_providers_stale_versions").await;
+        env.grant(&["jwt_auth", "jwt_key_mapping"]).await;
+        let provider = create(&env, jwt(None, "platform-jwt", "api")).await;
+        let mapping = env
+            .admin
+            .create_jwt_key_mapping(
+                &env.root,
+                provider,
+                claim_mapping("team", "eng", env.a.key),
+                &idem(),
+            )
+            .await
+            .unwrap();
+
+        let stale_key_update = env
+            .admin
+            .update_jwt_key_mapping(
+                &env.root,
+                mapping,
+                9,
+                JwtKeyMappingPatch {
+                    key_id: Some(ApiKeyId::new(Ulid::new())),
+                    ..JwtKeyMappingPatch::default()
+                },
+            )
+            .await;
+        assert_eq!(stale_key_update, Err(IdentityError::VersionConflict));
+
+        let stale_settings = env
+            .admin
+            .patch_auth_settings(
+                &env.root,
+                9,
+                &json!({"login_throttle": {"max_failures": 0}}),
+            )
+            .await;
+        assert_eq!(stale_settings, Err(IdentityError::VersionConflict));
+
+        let org_admin = env.org_admin_a();
+        let denied = env
+            .admin
+            .update_jwt_key_mapping(&org_admin, mapping, 9, JwtKeyMappingPatch::default())
+            .await;
+        assert_eq!(denied, Err(IdentityError::Forbidden));
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn jwt_key_mapping_entry_points_hide_other_orgs_providers() {
+    bounded(async {
+        let env = setup("identity_providers_provider_probe").await;
+        env.grant(&["jwt_auth", "org_idp"]).await;
+        let org_admin = env.org_admin_a();
+        let foreign_oidc = create(&env, oidc(Some(env.org_b()), "b-oidc")).await;
+        let foreign_jwt = create(&env, jwt(Some(env.org_b()), "b-jwt", "api")).await;
+        let own_oidc = create(&env, oidc(Some(env.org_a()), "a-oidc")).await;
+        let missing = IdentityProviderId::new(Ulid::new());
+        let draft = claim_mapping("team", "eng", env.a.key);
+
+        for provider in [foreign_oidc, foreign_jwt, missing] {
+            assert_eq!(
+                env.admin
+                    .create_jwt_key_mapping(&org_admin, provider, draft.clone(), &idem())
+                    .await,
+                Err(IdentityError::Forbidden)
+            );
+            assert_eq!(
+                env.admin.list_jwt_key_mappings(&org_admin, provider).await,
+                Err(IdentityError::Forbidden)
+            );
+        }
+        assert!(matches!(
+            env.admin
+                .create_jwt_key_mapping(&org_admin, own_oidc, draft, &idem())
+                .await,
+            Err(IdentityError::Validation(_))
+        ));
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn enabling_a_provider_revalidates_its_stored_config() {
+    bounded(async {
+        let env = setup("identity_providers_enable_revalidates").await;
+        let provider = create(&env, oidc(None, "drifted")).await;
+        let disable = ProviderPatch {
+            enabled: Some(false),
+            ..ProviderPatch::default()
+        };
+        assert_eq!(
+            env.admin.update(&env.root, provider, 1, disable).await,
+            Ok(2)
+        );
+        sqlx::query!(
+            "UPDATE identity_providers SET config = $2 WHERE id = $1",
+            to_uuid(provider.ulid()),
+            json!({"issuer": "http://not-https.example.test"})
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+        let enable = ProviderPatch {
+            enabled: Some(true),
+            ..ProviderPatch::default()
+        };
+        assert!(matches!(
+            env.admin.update(&env.root, provider, 2, enable).await,
+            Err(IdentityError::Config(_))
+        ));
+        let rename = ProviderPatch {
+            name: Some("renamed".to_owned()),
+            ..ProviderPatch::default()
+        };
+        assert_eq!(
+            env.admin.update(&env.root, provider, 2, rename).await,
+            Ok(3)
+        );
+        assert!(!env.admin.get(&env.root, provider).await.unwrap().enabled);
+        env.close().await;
+    })
+    .await;
+}

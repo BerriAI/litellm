@@ -3,7 +3,7 @@ use std::str::FromStr;
 use litellm_domain::UnknownVariant;
 use litellm_domain::credential::{
     CredentialError, CredentialKind, CredentialPayload, WorkloadProvider, credential_aad,
-    parse_payload, validate_scope,
+    parse_payload, validate_keypair_pem, validate_scope,
 };
 use litellm_domain::ids::{CredentialId, OrgId, UserId};
 use litellm_domain::scope::ConfigScope;
@@ -246,7 +246,7 @@ fn credential_kind_names_round_trip_and_serde() {
     assert!(serde_json::from_str::<CredentialKind>("\"nope\"").is_err());
 }
 
-const MINIMAL: [(CredentialKind, &str); 16] = [
+const MINIMAL: [(CredentialKind, &str); 15] = [
     (CredentialKind::ApiKey, r#"{"api_key":"sk-inline-1"}"#),
     (
         CredentialKind::Aws,
@@ -295,10 +295,6 @@ const MINIMAL: [(CredentialKind, &str); 16] = [
         r#"{"host":"https://dbc.example","client_id":"c","client_secret":"cs-1"}"#,
     ),
     (CredentialKind::IdentitySecret, r#"{"secret":"ids-1"}"#),
-    (
-        CredentialKind::SamlSpKeypair,
-        r#"{"private_key_pem":"sp-key-1","certificate_chain_pem":"-----BEGIN CERTIFICATE-----"}"#,
-    ),
 ];
 
 #[test]
@@ -702,7 +698,6 @@ fn payload_debug_never_contains_planted_secrets() {
         "key-1",
         "tok-1",
         "ids-1",
-        "sp-key-1",
     ];
     for (kind, json) in MINIMAL {
         let debug = format!("{:?}", parse(kind, json).unwrap());
@@ -819,4 +814,95 @@ fn org_scope_rejects_localhost_names_only() {
 fn known_backend_with_bad_path_still_names_the_backend() {
     let err = SecretRef::from_str("secret://vault/kv/path").unwrap_err();
     assert!(err.to_string().contains("vault"), "{err}");
+}
+
+const CHAIN: &str = "-----BEGIN CERTIFICATE-----\nMAMCAQA=\n-----END CERTIFICATE-----\n";
+
+fn rsa_pem(bits: usize) -> String {
+    use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+    let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, bits).unwrap();
+    key.to_pkcs8_pem(LineEnding::LF).unwrap().to_string()
+}
+
+fn p256_key() -> p256::SecretKey {
+    p256::SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng)
+}
+
+fn pkcs8_pem(key: &impl p256::pkcs8::EncodePrivateKey) -> String {
+    key.to_pkcs8_pem(p256::pkcs8::LineEnding::LF)
+        .unwrap()
+        .to_string()
+}
+
+fn keypair_json(key: &str, chain: &str) -> String {
+    serde_json::json!({"private_key_pem": key, "certificate_chain_pem": chain}).to_string()
+}
+
+fn invalid(reason: &'static str) -> Result<(), CredentialError> {
+    Err(CredentialError::InvalidKeypair { reason })
+}
+
+#[test]
+fn sp_keypair_accepts_rsa_2048_and_nist_p256_p384() {
+    let p384 = p384::SecretKey::random(&mut p384::elliptic_curve::rand_core::OsRng);
+    for pem in [rsa_pem(2048), pkcs8_pem(&p256_key()), pkcs8_pem(&p384)] {
+        assert_eq!(validate_keypair_pem(&pem, CHAIN), Ok(()));
+        let payload = parse(CredentialKind::SamlSpKeypair, &keypair_json(&pem, CHAIN)).unwrap();
+        assert_eq!(validate_scope(&payload, &org(), None), Ok(()));
+        assert!(!format!("{payload:?}").contains("PRIVATE"));
+    }
+}
+
+#[test]
+fn sp_keypair_rejects_weak_and_malformed_keys_through_parse_payload() {
+    let p521 = p521::SecretKey::random(&mut p521::elliptic_curve::rand_core::OsRng);
+    let public = {
+        use p256::pkcs8::EncodePublicKey;
+        p256_key()
+            .public_key()
+            .to_public_key_pem(p256::pkcs8::LineEnding::LF)
+            .unwrap()
+    };
+    let strong = pkcs8_pem(&p256_key());
+    let cases = [
+        (rsa_pem(1024), CHAIN, "rsa_too_small"),
+        (pkcs8_pem(&p521), CHAIN, "curve_not_allowed"),
+        (public, CHAIN, "not_a_private_key"),
+        ("not a pem document".to_owned(), CHAIN, "not_pem"),
+        (strong.clone(), "", "empty_chain"),
+        (strong.clone(), "just text", "empty_chain"),
+        (
+            strong.clone(),
+            "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
+            "bad_certificate",
+        ),
+        (strong.clone(), &strong, "empty_chain"),
+    ];
+    for (key, chain, reason) in cases {
+        assert_eq!(
+            validate_keypair_pem(&key, chain),
+            invalid(reason),
+            "{reason}"
+        );
+        let parsed = parse(CredentialKind::SamlSpKeypair, &keypair_json(&key, chain));
+        assert_eq!(parsed.map(|_| ()), invalid(reason), "{reason}");
+        let shown = format!("{}", validate_keypair_pem(&key, chain).unwrap_err());
+        assert!(!shown.contains("MIG") && !shown.contains(&key), "{shown}");
+    }
+}
+
+#[test]
+fn sp_keypair_reference_key_still_needs_a_certificate_chain() {
+    let reference = "secret://env/SP_KEY";
+    assert!(
+        parse(
+            CredentialKind::SamlSpKeypair,
+            &keypair_json(reference, CHAIN)
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        parse(CredentialKind::SamlSpKeypair, &keypair_json(reference, "")).map(|_| ()),
+        invalid("empty_chain")
+    );
 }

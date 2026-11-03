@@ -258,10 +258,13 @@ pub trait IdentityRepo: Send + Sync {
         patch: &JwtKeyMappingPatch,
     ) -> impl Future<Output = Result<u64, IdentityRepoError>> + Send;
 
+    /// Deletes the mapping only while it still points at `key`, the key the caller was
+    /// authorized against; otherwise `VersionConflict`.
     fn delete_jwt_key_mapping(
         &self,
         audit: &AuditEntry,
         id: JwtKeyMappingId,
+        key: ApiKeyId,
     ) -> impl Future<Output = Result<(), IdentityRepoError>> + Send;
 
     fn list_jwt_key_mappings(
