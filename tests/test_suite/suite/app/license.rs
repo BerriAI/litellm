@@ -7,15 +7,18 @@ use std::time::{Duration, Instant};
 
 use jiff::{SignedDuration, Timestamp};
 use litellm_app::config::{ReloadConfig, Reloader};
+use litellm_app::jobs::Job;
 use litellm_app::license::{
-    Gate, GateCounters, GatedObject, ImportStatus, LicenseError, LicenseEvaluator, LicenseHandle,
-    LicenseService, RuntimeDecision,
+    Gate, GateCounters, GatedObject, ImportStatus, LicenseClockTick, LicenseError,
+    LicenseEvaluator, LicenseHandle, LicenseService, LicenseStateRecord, LicenseUsageReconcile,
+    RuntimeDecision,
 };
 use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::authz::{Role, RoleScope};
-use litellm_domain::ids::{LicenseId, OrgId, UserId};
+use litellm_domain::ids::{InstanceId, LicenseId, OrgId, UserId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::{GatedConfig, WriteClass};
+use litellm_domain::license::limits::Limits;
 use litellm_domain::license::select::CandidateStatus;
 use litellm_domain::state::license::LicenseState;
 use litellm_infra_license::Ed25519Verifier;
@@ -26,7 +29,7 @@ use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_license_signer::{sign_license, sign_srl};
 use litellm_ports::idempotency::IdempotencyKey;
-use litellm_ports::jobs::LeaderLease;
+use litellm_ports::jobs::{JobError, JobName, LeaderEpoch, LeaderLease};
 use litellm_ports::license::{
     ClockReading, FeatureAlert, GatedWrite, LicenseImport, LicenseInputs, LicenseRejection,
     LicenseRepo, LicenseRepoError, NewLicenseRow, NewSrlRow, RecordOutcome, SrlImport, StateRecord,
@@ -925,6 +928,14 @@ impl LicenseRepo for ScriptedRepo {
         self.inner.record_state(lease, rec).await
     }
 
+    async fn clear_over_limit(
+        &self,
+        lease: &LeaderLease,
+        limits: &Limits,
+    ) -> Result<bool, LicenseRepoError> {
+        self.inner.clear_over_limit(lease, limits).await
+    }
+
     async fn reconcile_usage(
         &self,
         lease: &LeaderLease,
@@ -1098,6 +1109,267 @@ async fn a_batch_that_failed_midway_replays_its_committed_writes_and_runs_the_re
             ]
         );
         assert_eq!(env.license_rows().await, 2);
+        env.close().await;
+    })
+    .await;
+}
+
+const CLOCK_JOB: &str = "license_clock_tick";
+const STATE_JOB: &str = "license_state_record";
+const USAGE_JOB: &str = "license_usage_reconcile";
+
+fn lease(job: &'static str, epoch: u64) -> LeaderLease {
+    LeaderLease {
+        job: JobName(job),
+        epoch: LeaderEpoch(epoch),
+        instance: InstanceId::new(Ulid::new()),
+        last_started: None,
+    }
+}
+
+impl Env {
+    async fn elect(&self, job: &'static str, epoch: u64) -> LeaderLease {
+        sqlx::query!(
+            "INSERT INTO job_runs (job_name, leader_epoch) VALUES ($1, $2)
+             ON CONFLICT (job_name) DO UPDATE SET leader_epoch = EXCLUDED.leader_epoch",
+            job,
+            i64::try_from(epoch).unwrap()
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        lease(job, epoch)
+    }
+
+    fn state_job(&self) -> LicenseStateRecord<PgLicenseRepo> {
+        LicenseStateRecord {
+            repo: self.repo.clone(),
+            handle: self.handle.clone(),
+        }
+    }
+
+    fn usage_job(&self) -> LicenseUsageReconcile<PgLicenseRepo> {
+        LicenseUsageReconcile {
+            repo: self.repo.clone(),
+            handle: self.handle.clone(),
+        }
+    }
+
+    async fn stored_state(&self) -> String {
+        sqlx::query_scalar!("SELECT state FROM license_state")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn over_limit_set(&self) -> bool {
+        sqlx::query_scalar!(r#"SELECT over_limit_since IS NOT NULL AS "set!" FROM license_state"#)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn active_users(&self) -> i64 {
+        sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM users WHERE deleted_at IS NULL AND status = 'active'"#
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn clock_rollback_keeps_t_eval_and_alerts() {
+    bounded(async {
+        let env = setup("license_job_clock_rollback").await;
+        let spec = env.spec(env.pg_now().await + SignedDuration::from_hours(12)).await;
+        env.import(env.license(&spec)).await;
+        let leader = env.elect(CLOCK_JOB, 1).await;
+        let tick = LicenseClockTick {
+            repo: env.repo.clone(),
+        };
+        sqlx::query!("UPDATE license_clock SET high_water_at = transaction_timestamp() + interval '1 day'")
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        let high_water = sqlx::query_scalar!(
+            r#"SELECT (extract(epoch from high_water_at) * 1000000)::bigint AS "us!" FROM license_clock"#
+        )
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        let high_water = ts_from_micros(high_water).unwrap();
+
+        tick.run_once(&leader).await.unwrap();
+        let evaluation = env.evaluator.evaluate_once().await.unwrap();
+
+        assert_eq!(evaluation.t_eval, high_water);
+        assert!(evaluation.t_eval > env.pg_now().await);
+        assert_eq!(evaluation.state, LicenseState::Grace);
+        assert!(evaluation.rollback_detected_at.is_some());
+        assert_eq!(env.audit_count("license.clock_rollback").await, 1);
+        assert_eq!(env.license_alerts("license_clock_rollback").await.len(), 1);
+
+        tick.run_once(&leader).await.unwrap();
+        assert_eq!(env.audit_count("license.clock_rollback").await, 1);
+        assert_eq!(env.license_alerts("license_clock_rollback").await.len(), 1);
+
+        let stale = lease(CLOCK_JOB, 0);
+        let fenced = tick.run_once(&stale).await;
+        assert!(matches!(fenced, Err(JobError::Fenced { .. })), "{fenced:?}");
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn state_record_writes_transitions_once_with_fencing() {
+    bounded(async {
+        let env = setup("license_job_state_record").await;
+        let spec = env.spec(env.pg_now().await + DAY * 100).await;
+        env.import(env.license(&spec)).await;
+        env.evaluator.evaluate_once().await.unwrap();
+        let leader = env.elect(STATE_JOB, 2).await;
+        let deposed = lease(STATE_JOB, 1);
+        let (first, second) = (env.state_job(), env.state_job());
+
+        let fenced = first.run_once(&deposed).await;
+        assert!(matches!(fenced, Err(JobError::Fenced { .. })), "{fenced:?}");
+        assert_eq!(env.stored_state().await, "community");
+        assert_eq!(env.audit_count("license.state_changed").await, 0);
+
+        let (a, b) = tokio::join!(first.run_once(&leader), second.run_once(&leader));
+        a.unwrap();
+        b.unwrap();
+
+        assert_eq!(env.stored_state().await, "valid");
+        assert_eq!(env.audit_count("license.state_changed").await, 1);
+        env.evaluator.evaluate_once().await.unwrap();
+        first.run_once(&leader).await.unwrap();
+        assert_eq!(env.audit_count("license.state_changed").await, 1);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn daily_alerts_are_deduplicated_per_day() {
+    bounded(async {
+        let env = setup("license_job_daily_alerts").await;
+        let spec = env.spec(env.pg_now().await + DAY * 10).await;
+        env.import(env.license(&spec)).await;
+        let leader = env.elect(STATE_JOB, 1).await;
+        let job = env.state_job();
+        let mut t_eval = None;
+
+        for _ in 0..3 {
+            let evaluation = env.evaluator.evaluate_once().await.unwrap();
+            assert_eq!(evaluation.state, LicenseState::Expiring);
+            t_eval = Some(evaluation.t_eval);
+            job.run_once(&leader).await.unwrap();
+        }
+
+        let day = t_eval.unwrap().strftime("%Y-%m-%d").to_string();
+        assert_eq!(
+            env.license_alerts("license_expiring").await,
+            vec![Some(format!("license_expiring:{day}"))]
+        );
+        assert_eq!(env.audit_count("license.state_changed").await, 1);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn entering_lapsed_alerts_once() {
+    bounded(async {
+        let env = setup("license_job_lapsed").await;
+        let spec = env.spec(env.pg_now().await - DAY * 14 - MARGIN).await;
+        env.import(env.license(&spec)).await;
+        let leader = env.elect(STATE_JOB, 1).await;
+        let job = env.state_job();
+
+        for _ in 0..2 {
+            let evaluation = env.evaluator.evaluate_once().await.unwrap();
+            assert_eq!(evaluation.state, LicenseState::Lapsed);
+            job.run_once(&leader).await.unwrap();
+        }
+
+        assert_eq!(env.license_alerts("license_lapsed").await.len(), 1);
+        assert_eq!(env.stored_state().await, "lapsed");
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn usage_reconcile_alerts_on_drift() {
+    bounded(async {
+        let env = setup("license_job_usage_drift").await;
+        let leader = env.elect(USAGE_JOB, 1).await;
+        let job = env.usage_job();
+        let users = env.active_users().await;
+        assert!(users > 0);
+
+        job.run_once(&leader).await.unwrap();
+
+        let value = sqlx::query_scalar!("SELECT value FROM license_usage WHERE name = 'users'")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+        assert_eq!(value, users);
+        let alerts = env.license_alerts("license_usage_drift").await;
+        let drifted: Vec<_> = alerts
+            .iter()
+            .flatten()
+            .filter(|key| key.starts_with("license_usage_drift:users:"))
+            .collect();
+        assert_eq!(drifted.len(), 1, "{alerts:?}");
+
+        job.run_once(&leader).await.unwrap();
+        assert_eq!(env.license_alerts("license_usage_drift").await, alerts);
+
+        let stale = lease(USAGE_JOB, 0);
+        let fenced = job.run_once(&stale).await;
+        assert!(matches!(fenced, Err(JobError::Fenced { .. })), "{fenced:?}");
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn usage_reconcile_clears_over_limit_only_within_the_limits() {
+    bounded(async {
+        let env = setup("license_job_over_limit_clear").await;
+        let users = env.active_users().await;
+        let mut spec = env.spec(env.pg_now().await + DAY * 100).await;
+        spec.limits = json!({"max_users": users});
+        env.import(env.license(&spec)).await;
+        env.evaluator.evaluate_once().await.unwrap();
+        let leader = env.elect(USAGE_JOB, 1).await;
+        let job = env.usage_job();
+
+        sqlx::query!("UPDATE license_state SET over_limit_since = now()")
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        sqlx::query!(
+            "INSERT INTO users (id, email, platform_role) VALUES ($1, 'extra@example.test', 'platform_viewer')",
+            to_uuid(Ulid::new())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        job.run_once(&leader).await.unwrap();
+        assert!(env.over_limit_set().await);
+
+        sqlx::query!("DELETE FROM users WHERE email = 'extra@example.test'")
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        job.run_once(&leader).await.unwrap();
+        assert!(!env.over_limit_set().await);
         env.close().await;
     })
     .await;
