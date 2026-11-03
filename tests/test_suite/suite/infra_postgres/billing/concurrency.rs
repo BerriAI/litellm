@@ -5,6 +5,7 @@ use futures_util::future::join_all;
 use jiff::Timestamp;
 use litellm_app::UlidGen;
 use litellm_app::admin::tenancy::Tenancy;
+use litellm_app::license::LicenseHandle;
 use litellm_domain::authz::{Caller, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::billing::{ChargePolicy, SettlementBasis};
 use litellm_domain::ids::{InstanceId, ModelGroupId, OrgId, UserId};
@@ -402,7 +403,11 @@ async fn limit_write_locks_owner_and_resource_accounts_in_id_order() {
         .fetch_one(&mut *holder)
         .await
         .unwrap();
-        let tenancy = Tenancy::new(PgTenancyRepo::new(&l.pools), UlidGen);
+        let tenancy = Tenancy::new(
+            PgTenancyRepo::new(&l.pools),
+            UlidGen,
+            LicenseHandle::new().0,
+        );
         let actor = platform_admin(&l);
         let target = LimitTarget::Org(OrgId::new(l.tenant.org));
         let write =
@@ -452,7 +457,11 @@ async fn limit_writes_and_admissions_never_deadlock() {
     bounded(async {
         let mut l = Ledger::open("billing_limit_write_vs_admission", POOL).await;
         l.group = group_below_owner(&l).await;
-        let tenancy = Tenancy::new(PgTenancyRepo::new(&l.pools), UlidGen);
+        let tenancy = Tenancy::new(
+            PgTenancyRepo::new(&l.pools),
+            UlidGen,
+            LicenseHandle::new().0,
+        );
         let actor = platform_admin(&l);
         let target = LimitTarget::Org(OrgId::new(l.tenant.org));
         for round in 1..=ROUNDS {

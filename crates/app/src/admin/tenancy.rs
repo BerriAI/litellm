@@ -13,23 +13,48 @@ use litellm_domain::authz::{
 use litellm_domain::ids::{
     EventId, GrantId, MembershipId, OrgId, ProjectId, ServiceAccountId, TagId, TeamId, UserId,
 };
+use litellm_domain::license::feature::FeatureId;
+use litellm_domain::license::gate::{Entitlement, entitled};
+use litellm_domain::license::limits::{LimitPoint, Limits};
 use litellm_domain::limits::LimitPolicy;
 use litellm_ports::clock::IdGen;
+use litellm_ports::license::LimitContext;
 use litellm_ports::tenancy::{
     Actor, AuditActorKind, AuditEntry, LimitTarget, NewGrant, NewMembership, NewOrg, NewProject,
     NewServiceAccount, NewTag, NewTeam, NewUser, TenancyError, TenancyRepo,
 };
+
+use crate::license::LicenseHandle;
 
 /// Organization, team, project, user, membership, ServiceAccount, tag, grant and limit
 /// writes.
 pub struct Tenancy<R: TenancyRepo, G: IdGen> {
     pub(super) repo: R,
     ids: G,
+    license: LicenseHandle,
 }
 
 impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
-    pub fn new(repo: R, ids: G) -> Self {
-        Self { repo, ids }
+    pub fn new(repo: R, ids: G, license: LicenseHandle) -> Self {
+        Self { repo, ids, license }
+    }
+
+    /// The limits of the effective license; `None` in community, which has none (§8.17.9).
+    pub(super) fn limits(&self) -> Option<Limits> {
+        let evaluation = self.license.load();
+        evaluation.effective_license.map(|_| evaluation.limits)
+    }
+
+    fn limit_context(&self, point: LimitPoint) -> LimitContext {
+        let evaluation = self.license.load();
+        LimitContext {
+            point,
+            limits: evaluation.effective_license.map(|_| evaluation.limits),
+            auto_router_entitled: matches!(
+                entitled(&evaluation, FeatureId::AutoRouter),
+                Entitlement::Entitled
+            ),
+        }
     }
 
     /// Platform only; the organization gets its `org-system` team in the same transaction.
@@ -39,7 +64,13 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
         let id = OrgId::new(self.ids.ulid());
         let system_team = TeamId::new(self.ids.ulid());
         self.repo
-            .create_org(&self.audit(actor), &o, id, system_team)
+            .create_org(
+                &self.audit(actor),
+                &o,
+                id,
+                system_team,
+                &self.limit_context(LimitPoint::CreateOrg),
+            )
             .await?;
         Ok(id)
     }
@@ -49,7 +80,14 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
         self.authorized_target(actor, AdminResource::Teams, LimitTarget::Org(t.org))
             .await?;
         let id = TeamId::new(self.ids.ulid());
-        self.repo.create_team(&self.audit(actor), &t, id).await?;
+        self.repo
+            .create_team(
+                &self.audit(actor),
+                &t,
+                id,
+                &self.limit_context(LimitPoint::CreateTeamAdmin),
+            )
+            .await?;
         Ok(id)
     }
 
@@ -92,7 +130,14 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
             ceiling(actor, role, &target)?;
         }
         let id = UserId::new(self.ids.ulid());
-        self.repo.create_user(&self.audit(actor), &u, id).await?;
+        self.repo
+            .create_user(
+                &self.audit(actor),
+                &u,
+                id,
+                &self.limit_context(LimitPoint::AdminCreateUser),
+            )
+            .await?;
         Ok(id)
     }
 

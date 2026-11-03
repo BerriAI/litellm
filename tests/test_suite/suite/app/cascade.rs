@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use litellm_app::UlidGen;
 use litellm_app::admin::tenancy::Tenancy;
+use litellm_app::license::LicenseHandle;
 use litellm_domain::authz::Role;
 use litellm_domain::ids::{
     ApiKeyId, CredentialId, DeploymentId, EventId, GrantId, MembershipId, ModelGroupId, OrgId,
@@ -327,7 +328,7 @@ async fn own_tenancy(
         close_timeout: Duration::from_secs(30),
     };
     let pools = PgPools::connect(&cfg).await.unwrap();
-    let tenancy = Tenancy::new(PgTenancyRepo::new(&pools), UlidGen);
+    let tenancy = Tenancy::new(PgTenancyRepo::new(&pools), UlidGen, LicenseHandle::new().0);
     (pools, tenancy)
 }
 
@@ -1442,7 +1443,8 @@ async fn disable_user_refuses_a_stale_authorized_org_set() {
             actor_id: h.root.audit_id.clone(),
         };
         assert_eq!(
-            repo.disable_user(&audit, user, Some(&authorized)).await,
+            repo.disable_user(&audit, user, Some(&authorized), None)
+                .await,
             Err(TenancyError::Forbidden)
         );
         let status = sqlx::query_scalar!(
@@ -1456,7 +1458,7 @@ async fn disable_user_refuses_a_stale_authorized_org_set() {
         assert_eq!((h.revision(a).await, h.revision(b).await), (rev_a, rev_b));
         let current = BTreeSet::from([a, b]);
         assert!(
-            repo.disable_user(&audit, user, Some(&current))
+            repo.disable_user(&audit, user, Some(&current), None)
                 .await
                 .unwrap()
                 .is_some()

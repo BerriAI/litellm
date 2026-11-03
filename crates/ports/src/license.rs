@@ -10,13 +10,30 @@ use litellm_domain::license::clock;
 use litellm_domain::license::document::{DocError, ParsedLicense, ParsedSrl};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::WriteClass;
-use litellm_domain::license::limits::Limits;
+use litellm_domain::license::limits::{LimitPoint, Limits};
 use litellm_domain::state::license::LicenseState;
 use uuid::Uuid;
 
 use crate::idempotency::IdempotencyKey;
 use crate::jobs::{LeaderEpoch, LeaderLease};
 use crate::tenancy::AuditEntry;
+
+/// What a write transaction needs to count and judge a usage change (§8.17.9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitContext {
+    pub point: LimitPoint,
+    /// The effective license's limits; `None` is community, which has no limits.
+    pub limits: Option<Limits>,
+    pub auto_router_entitled: bool,
+}
+
+/// A write refused because it would push `counter` above its limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitRejected {
+    pub counter: String,
+    pub value: u64,
+    pub limit: u64,
+}
 
 /// A license whose envelope verified against a trusted license key.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -13,9 +13,11 @@ use litellm_domain::ids::{
     ApiKeyId, CredentialId, EndUserId, EventId, GrantId, MembershipId, ModelGroupId, OrgId,
     ProjectId, ServiceAccountId, TagId, TeamId, UserId,
 };
+use litellm_domain::license::limits::Limits;
 use litellm_domain::limits::LimitPolicy;
 
 use crate::config::Grantee;
+use crate::license::{LimitContext, LimitRejected};
 
 /// The caller of a tenancy use case: its authorization subject and the identity recorded in
 /// the audit log.
@@ -210,6 +212,9 @@ pub enum TenancyError {
     CascadeConflict { kind: ConflictKind, count: u64 },
     #[error("invalid input: {0}")]
     Validation(String),
+    /// A hard-limit write that would exceed a license limit (§8.17.9); nothing was written.
+    #[error("license limit exceeded: {} would be {}, the limit is {}", .0.counter, .0.value, .0.limit)]
+    LicenseLimit(LimitRejected),
     #[error("persistence failed: {0}")]
     Persistence(String),
 }
@@ -218,12 +223,16 @@ pub enum TenancyError {
 pub trait TenancyRepo: Send + Sync {
     /// The organization and, in the same transaction, its `org-system` team (D30). Its
     /// revision row comes from the `organizations` insert trigger and is bumped once.
+    /// The creating transactions of organizations, teams and users also count `limit.point`'s
+    /// usage counters (§8.17.9): a hard point past its limit is `LicenseLimit`, a core point past
+    /// it succeeds and sets `over_limit_since`. System organizations and teams are not counted.
     fn create_org(
         &self,
         audit: &AuditEntry,
         o: &NewOrg,
         id: OrgId,
         system_team: TeamId,
+        limit: &LimitContext,
     ) -> impl Future<Output = Result<(), TenancyError>> + Send;
 
     fn create_team(
@@ -231,6 +240,7 @@ pub trait TenancyRepo: Send + Sync {
         audit: &AuditEntry,
         t: &NewTeam,
         id: TeamId,
+        limit: &LimitContext,
     ) -> impl Future<Output = Result<(), TenancyError>> + Send;
 
     fn create_project(
@@ -246,6 +256,7 @@ pub trait TenancyRepo: Send + Sync {
         audit: &AuditEntry,
         u: &NewUser,
         id: UserId,
+        limit: &LimitContext,
     ) -> impl Future<Output = Result<(), TenancyError>> + Send;
 
     fn add_membership(
@@ -334,6 +345,9 @@ pub trait TenancyRepo: Send + Sync {
     // cascades and child writes never deadlock. Key
     // states move by `domain::state::api_key::transition`. The cascade writes, the revision
     // bumps, the audit row and its outbox event share one transaction.
+    // A deleted team or organization and a disabled active user release their usage counters in
+    // that transaction (§8.17.9); `limits` (the effective license's, `None` in community) lets it
+    // clear `over_limit_since` once every core counter is within them.
 
     /// Refuses (`PendingOperations`) while the team has unfinished billing operations, and in
     /// `Reject` mode while it has live keys (`ActiveKeys`). Otherwise revokes its keys,
@@ -345,6 +359,7 @@ pub trait TenancyRepo: Send + Sync {
         audit: &AuditEntry,
         team: TeamId,
         mode: CascadeMode,
+        limits: Option<&Limits>,
     ) -> impl Future<Output = Result<CascadeEffects, TenancyError>> + Send;
 
     /// Refuses while the organization has unfinished billing operations (`PendingOperations`)
@@ -357,6 +372,7 @@ pub trait TenancyRepo: Send + Sync {
         &self,
         audit: &AuditEntry,
         org: OrgId,
+        limits: Option<&Limits>,
     ) -> impl Future<Output = Result<CascadeEffects, TenancyError>> + Send;
 
     /// Deletes the membership (after `FOR KEY SHARE` on its live team, or organization for an
@@ -380,6 +396,7 @@ pub trait TenancyRepo: Send + Sync {
         audit: &AuditEntry,
         user: UserId,
         authorized_orgs: Option<&BTreeSet<OrgId>>,
+        limits: Option<&Limits>,
     ) -> impl Future<Output = Result<Option<CascadeEffects>, TenancyError>> + Send;
 
     /// A global group with grants is refused (`Grants`); a private group's grants are deleted.

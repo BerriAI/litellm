@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use jiff::{SignedDuration, Timestamp};
+use litellm_app::admin::tenancy::Tenancy;
 use litellm_app::config::{ReloadConfig, Reloader};
 use litellm_app::jobs::Job;
 use litellm_app::license::{
@@ -15,27 +16,33 @@ use litellm_app::license::{
 };
 use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::authz::{Role, RoleScope};
-use litellm_domain::ids::{InstanceId, LicenseId, OrgId, UserId};
+use litellm_domain::ids::{EventId, InstanceId, LicenseId, OrgId, TeamId, UserId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::{GatedConfig, WriteClass};
-use litellm_domain::license::limits::Limits;
+use litellm_domain::license::limits::{LimitPoint, Limits};
 use litellm_domain::license::select::CandidateStatus;
 use litellm_domain::state::license::LicenseState;
 use litellm_infra_license::Ed25519Verifier;
+use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::ids::{to_uuid, ts_from_micros};
 use litellm_infra_postgres::license::PgLicenseRepo;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
+use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_license_signer::{sign_license, sign_srl};
+use litellm_ports::auth::PrincipalRepo;
 use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::jobs::{JobError, JobName, LeaderEpoch, LeaderLease};
 use litellm_ports::license::{
     ClockReading, FeatureAlert, GatedWrite, LicenseImport, LicenseInputs, LicenseRejection,
-    LicenseRepo, LicenseRepoError, NewLicenseRow, NewSrlRow, RecordOutcome, SrlImport, StateRecord,
-    UsageDrift,
+    LicenseRepo, LicenseRepoError, LimitContext, LimitRejected, NewLicenseRow, NewSrlRow,
+    RecordOutcome, SrlImport, StateRecord, UsageDrift,
 };
-use litellm_ports::tenancy::{Actor, AuditEntry};
+use litellm_ports::tenancy::{
+    Actor, AuditActorKind, AuditEntry, CascadeMode, NewOrg, NewServiceAccount, NewTeam, NewUser,
+    TenancyError, TenancyRepo,
+};
 use litellm_test_suite::license_keys::TestKeys;
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
@@ -65,6 +72,7 @@ struct Env {
     evaluator: Evaluator,
     service: Service,
     gate: TestGate,
+    tenancy: Tenancy<PgTenancyRepo, UlidGen>,
     counters: Arc<GateCounters>,
     root: Actor,
 }
@@ -109,6 +117,7 @@ async fn setup(case: &str) -> Env {
         UlidGen,
     );
     let gate = Gate::new(handle.clone(), repo.clone(), UlidGen, Arc::clone(&counters));
+    let tenancy = Tenancy::new(PgTenancyRepo::new(&pools), UlidGen, handle.clone());
     Env {
         db,
         pool,
@@ -119,6 +128,7 @@ async fn setup(case: &str) -> Env {
         evaluator,
         service,
         gate,
+        tenancy,
         counters,
         root: session(root_user, at(Role::PlatformAdmin, RoleScope::Platform)),
     }
@@ -1424,6 +1434,422 @@ async fn clear_over_limit_is_fenced_and_skipped_without_an_effective_license() {
         env.usage_job().run_once(&leader).await.unwrap();
 
         assert!(env.over_limit_set().await);
+        env.close().await;
+    })
+    .await;
+}
+
+impl Env {
+    async fn count_root_user(&self) {
+        sqlx::query!("UPDATE license_usage SET value = 1 WHERE name = 'users'")
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    async fn install_limits(&self, limits: Value) {
+        let mut spec = self.spec(self.pg_now().await + DAY * 100).await;
+        spec.limits = limits;
+        self.import(self.license(&spec)).await;
+        self.evaluator.evaluate_once().await.unwrap();
+    }
+
+    async fn usage(&self, name: &str) -> i64 {
+        sqlx::query_scalar!("SELECT value FROM license_usage WHERE name = $1", name)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn set_usage(&self, name: &str, value: i64) {
+        sqlx::query!(
+            "UPDATE license_usage SET value = $2 WHERE name = $1",
+            name,
+            value
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn over_limit_since(&self) -> Option<i64> {
+        sqlx::query_scalar!(
+            "SELECT (extract(epoch from over_limit_since) * 1000000)::bigint FROM license_state"
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn over_limit_alerts(&self, counter: &str) -> Vec<(String, Value)> {
+        sqlx::query!(
+            r#"SELECT dedup_key AS "dedup_key!", metadata FROM event_outbox
+                WHERE kind = 'license' AND starts_with(dedup_key, $1) ORDER BY created_seq"#,
+            format!("license_over_limit:{counter}:")
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.dedup_key, r.metadata))
+        .collect()
+    }
+
+    async fn user(&self, email: &str) -> UserId {
+        let u = NewUser {
+            email: email.to_owned(),
+            platform_role: None,
+        };
+        self.tenancy.create_user(&self.root, u).await.unwrap()
+    }
+
+    async fn org(&self, name: &str) -> OrgId {
+        let o = NewOrg {
+            name: name.to_owned(),
+        };
+        self.tenancy.create_org(&self.root, o).await.unwrap()
+    }
+
+    async fn team(&self, org: OrgId, name: &str) -> TeamId {
+        let t = NewTeam {
+            org,
+            name: name.to_owned(),
+        };
+        self.tenancy.create_team(&self.root, t).await.unwrap()
+    }
+
+    async fn assert_usage_matches_rows(&self) {
+        let leader = self.elect(USAGE_JOB, 1).await;
+        let drifts = self.repo.reconcile_usage(&leader).await.unwrap();
+        assert_eq!(drifts, Vec::<UsageDrift>::new());
+    }
+}
+
+#[tokio::test]
+async fn admin_create_over_limit_succeeds_and_enters_grace() {
+    bounded(async {
+        let env = setup("license_limit_admin_user").await;
+        env.count_root_user().await;
+        env.install_limits(json!({"max_users": 2})).await;
+        env.user("a@example.test").await;
+        assert_eq!(env.usage("users").await, 2);
+        assert_eq!(env.over_limit_since().await, None);
+        assert!(env.over_limit_alerts("users").await.is_empty());
+
+        env.user("b@example.test").await;
+
+        assert_eq!(env.usage("users").await, 3);
+        let since = env.over_limit_since().await;
+        assert!(since.is_some());
+        let alerts = env.over_limit_alerts("users").await;
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].1["alert_type"], "license_over_limit");
+        assert_eq!(alerts[0].1["counter"], "users");
+        assert_eq!(alerts[0].1["value"], 3);
+        assert_eq!(alerts[0].1["limit"], 2);
+        assert_eq!(env.active_users().await, 3);
+        let evaluation = env.evaluator.evaluate_once().await.unwrap();
+        assert_eq!(evaluation.state, LicenseState::OverLimitGrace);
+
+        env.user("c@example.test").await;
+        assert_eq!(env.usage("users").await, 4);
+        assert_eq!(env.over_limit_since().await, since);
+        assert_eq!(env.over_limit_alerts("users").await.len(), 1);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn dropping_back_under_limit_clears_over_limit() {
+    bounded(async {
+        let env = setup("license_limit_clear").await;
+        env.count_root_user().await;
+        env.install_limits(json!({"max_users": 2})).await;
+        env.user("a@example.test").await;
+        let b = env.user("b@example.test").await;
+        let c = env.user("c@example.test").await;
+        assert!(env.over_limit_since().await.is_some());
+
+        env.tenancy.disable_user(&env.root, c).await.unwrap();
+        assert_eq!(env.usage("users").await, 3);
+        assert!(env.over_limit_since().await.is_some());
+
+        env.tenancy.disable_user(&env.root, b).await.unwrap();
+        assert_eq!(env.usage("users").await, 2);
+        assert_eq!(env.over_limit_since().await, None);
+        let evaluation = env.evaluator.evaluate_once().await.unwrap();
+        assert_eq!(evaluation.state, LicenseState::Valid);
+        env.assert_usage_matches_rows().await;
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn org_and_team_creation_cross_their_limits_and_clear_together() {
+    bounded(async {
+        let env = setup("license_limit_org_team").await;
+        env.count_root_user().await;
+        env.install_limits(json!({"max_orgs": 1, "max_teams": 1}))
+            .await;
+        let first = env.org("first").await;
+        env.team(first, "t1").await;
+        assert_eq!(env.over_limit_since().await, None);
+
+        let second = env.org("second").await;
+        assert!(env.over_limit_since().await.is_some());
+        assert_eq!(env.over_limit_alerts("orgs").await.len(), 1);
+        assert!(env.over_limit_alerts("teams").await.is_empty());
+
+        let t2 = env.team(first, "t2").await;
+        assert_eq!(env.over_limit_alerts("teams").await.len(), 1);
+        assert_eq!(env.usage("teams").await, 2);
+
+        env.tenancy
+            .delete_team(&env.root, t2, CascadeMode::Revoke)
+            .await
+            .unwrap();
+        assert!(env.over_limit_since().await.is_some());
+
+        env.tenancy.delete_org(&env.root, second).await.unwrap();
+        assert_eq!(env.usage("orgs").await, 1);
+        assert_eq!(env.usage("teams").await, 1);
+        assert_eq!(env.over_limit_since().await, None);
+        env.assert_usage_matches_rows().await;
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn community_has_no_limits() {
+    bounded(async {
+        let env = setup("license_limit_community").await;
+        env.count_root_user().await;
+        assert!(env.handle.load().effective_license.is_none());
+
+        for n in 0..100 {
+            env.org(&format!("org-{n}")).await;
+        }
+
+        assert_eq!(env.usage("orgs").await, 100);
+        assert_eq!(env.usage("teams").await, 0);
+        assert_eq!(env.over_limit_since().await, None);
+        assert!(env.license_alerts("license_over_limit").await.is_empty());
+        env.assert_usage_matches_rows().await;
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn hard_points_reject_past_the_limit_and_roll_back() {
+    bounded(async {
+        let env = setup("license_limit_hard").await;
+        env.count_root_user().await;
+        let repo = PgTenancyRepo::new(&env.pools);
+        let create = |email: &'static str, max_users: u64, max_idp_users: u64| {
+            let repo = repo.clone();
+            let ctx = LimitContext {
+                point: LimitPoint::ScimProvision,
+                limits: Some(Limits {
+                    max_users: Some(max_users),
+                    max_idp_users: Some(max_idp_users),
+                    ..Limits::default()
+                }),
+                auto_router_entitled: false,
+            };
+            async move {
+                let audit = AuditEntry {
+                    id: EventId::new(Ulid::new()),
+                    actor_kind: AuditActorKind::System,
+                    actor_id: "scim".to_owned(),
+                };
+                let u = NewUser {
+                    email: email.to_owned(),
+                    platform_role: None,
+                };
+                repo.create_user(&audit, &u, UserId::new(Ulid::new()), &ctx)
+                    .await
+            }
+        };
+
+        let refused = create("a@example.test", 1, 5).await;
+
+        assert_eq!(
+            refused,
+            Err(TenancyError::LicenseLimit(LimitRejected {
+                counter: "users".to_owned(),
+                value: 2,
+                limit: 1,
+            }))
+        );
+        assert_eq!(env.active_users().await, 1);
+        assert_eq!(env.usage("users").await, 1);
+        assert_eq!(env.usage("idp_users").await, 0);
+        assert_eq!(env.over_limit_since().await, None);
+
+        create("b@example.test", 5, 1).await.unwrap();
+        assert_eq!(env.usage("users").await, 2);
+        assert_eq!(env.usage("idp_users").await, 1);
+
+        let refused = create("c@example.test", 5, 1).await;
+        assert_eq!(
+            refused,
+            Err(TenancyError::LicenseLimit(LimitRejected {
+                counter: "idp_users".to_owned(),
+                value: 2,
+                limit: 1,
+            }))
+        );
+        assert_eq!(env.active_users().await, 2);
+        assert_eq!(env.usage("users").await, 2);
+        assert_eq!(env.usage("idp_users").await, 1);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn counters_exclude_system_rows_and_service_accounts() {
+    bounded(async {
+        let env = setup("license_limit_scope").await;
+        env.count_root_user().await;
+        let org = env.org("acme").await;
+        assert_eq!(env.usage("orgs").await, 1);
+        assert_eq!(env.usage("teams").await, 0);
+        let team = env.team(org, "core").await;
+        assert_eq!(env.usage("teams").await, 1);
+        let bot = NewServiceAccount {
+            team,
+            name: "bot".to_owned(),
+            role: Role::Member,
+        };
+        env.tenancy
+            .create_service_account(&env.root, bot)
+            .await
+            .unwrap();
+        assert_eq!(env.usage("users").await, 1);
+
+        let audit = AuditEntry {
+            id: EventId::new(Ulid::new()),
+            actor_kind: AuditActorKind::MasterKey,
+            actor_id: "master".to_owned(),
+        };
+        PgPrincipalRepo::new(&env.pools)
+            .bootstrap(
+                &audit,
+                UserId::new(Ulid::new()),
+                "admin@example.test",
+                OrgId::new(Ulid::new()),
+                TeamId::new(Ulid::new()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(env.usage("users").await, 2);
+        assert_eq!(env.usage("orgs").await, 1);
+        assert_eq!(env.usage("teams").await, 1);
+        env.assert_usage_matches_rows().await;
+
+        env.tenancy
+            .delete_team(&env.root, team, CascadeMode::Revoke)
+            .await
+            .unwrap();
+        assert_eq!(env.usage("teams").await, 0);
+        env.tenancy.delete_org(&env.root, org).await.unwrap();
+        assert_eq!(env.usage("orgs").await, 0);
+        assert_eq!(env.usage("users").await, 2);
+        env.assert_usage_matches_rows().await;
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn releasing_a_zero_counter_stays_at_zero() {
+    bounded(async {
+        let env = setup("license_limit_underflow").await;
+        let org = env.org("acme").await;
+        let team = env.team(org, "core").await;
+        env.set_usage("teams", 0).await;
+
+        env.tenancy
+            .delete_team(&env.root, team, CascadeMode::Revoke)
+            .await
+            .unwrap();
+
+        assert_eq!(env.usage("teams").await, 0);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn disabling_releases_only_what_the_user_was_counted_for() {
+    bounded(async {
+        let env = setup("license_limit_disable").await;
+        env.count_root_user().await;
+        let provider = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO identity_providers (id, name, kind, config, max_role)
+             VALUES ($1, 'scim-provider', 'scim', '{}'::jsonb, 'member')",
+            to_uuid(provider)
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        let link = |user: UserId, channel: &'static str| {
+            let pool = env.pool.clone();
+            async move {
+                sqlx::query!(
+                    "INSERT INTO user_identities (id, user_id, provider_id, subject, channel, linked_by)
+                     VALUES ($1, $2, $3, $4, $5, 'test')",
+                    to_uuid(Ulid::new()),
+                    to_uuid(user.ulid()),
+                    to_uuid(provider),
+                    Ulid::new().to_string(),
+                    channel
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+
+        let deactivated = env.user("deactivated@example.test").await;
+        sqlx::query!(
+            "UPDATE users SET status = 'scim_deactivated' WHERE id = $1",
+            to_uuid(deactivated.ulid())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        env.set_usage("users", 1).await;
+        env.tenancy
+            .disable_user(&env.root, deactivated)
+            .await
+            .unwrap();
+        assert_eq!(env.usage("users").await, 1);
+
+        let oidc = env.user("oidc@example.test").await;
+        link(oidc, "platform_oidc").await;
+        let scim = env.user("scim@example.test").await;
+        link(scim, "scim").await;
+        env.set_usage("idp_users", 2).await;
+        assert_eq!(env.usage("users").await, 3);
+
+        env.tenancy.disable_user(&env.root, oidc).await.unwrap();
+        assert_eq!(env.usage("users").await, 2);
+        assert_eq!(env.usage("idp_users").await, 2);
+
+        env.tenancy.disable_user(&env.root, scim).await.unwrap();
+        assert_eq!(env.usage("users").await, 1);
+        assert_eq!(env.usage("idp_users").await, 1);
+
+        env.tenancy.disable_user(&env.root, scim).await.unwrap();
+        assert_eq!(env.usage("users").await, 1);
+        assert_eq!(env.usage("idp_users").await, 1);
         env.close().await;
     })
     .await;
