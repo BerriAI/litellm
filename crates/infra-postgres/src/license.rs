@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use jiff::Timestamp;
 use litellm_domain::ids::{EventId, LicenseId};
+use litellm_domain::license::clock::{is_rollback, startup_high_water, t_eval};
 use litellm_domain::state::license::LicenseState;
 use litellm_ports::clock::IdGen;
 use litellm_ports::config::ConfigScope;
@@ -456,28 +457,40 @@ impl LicenseRepo for PgLicenseRepo {
     async fn tick_clock(&self, lease: &LeaderLease) -> Result<ClockReading, LicenseRepoError> {
         let mut tx = self.jobs.begin().await.map_err(db)?;
         fence(&mut tx, lease).await.map_err(fenced)?;
-        let r = sqlx::query!(
-            r#"UPDATE license_clock
-                  SET high_water_at = GREATEST(high_water_at, transaction_timestamp()),
-                      rollback_detected_at = CASE
-                        WHEN transaction_timestamp() < high_water_at - interval '10 minutes'
-                         AND (rollback_detected_at IS NULL OR rollback_detected_at < transaction_timestamp())
-                        THEN transaction_timestamp() ELSE rollback_detected_at END
-                WHERE id = 1
-            RETURNING (extract(epoch from transaction_timestamp()) * 1000000)::bigint AS "pg_now!",
+        let stored = sqlx::query!(
+            r#"SELECT (extract(epoch from transaction_timestamp()) * 1000000)::bigint AS "pg_now!",
                       (extract(epoch from high_water_at) * 1000000)::bigint AS "high_water!",
-                      (extract(epoch from rollback_detected_at) * 1000000)::bigint AS detected,
-                      transaction_timestamp() < high_water_at - interval '10 minutes' AS "rolled_back!""#
+                      (extract(epoch from rollback_detected_at) * 1000000)::bigint AS detected
+                 FROM license_clock WHERE id = 1 FOR UPDATE"#
         )
         .fetch_one(&mut *tx)
         .await
         .map_err(db)?;
+        let pg_now = ts(stored.pg_now)?;
+        let stored_high_water = ts(stored.high_water)?;
+        let stored_detected = opt_ts(stored.detected)?;
+        let rolled_back = is_rollback(pg_now, stored_high_water);
         let reading = ClockReading {
-            pg_now: ts(r.pg_now)?,
-            high_water_at: ts(r.high_water)?,
-            rollback_detected_at: opt_ts(r.detected)?,
+            pg_now,
+            high_water_at: t_eval(pg_now, stored_high_water),
+            rollback_detected_at: if rolled_back && stored_detected.is_none_or(|at| at < pg_now) {
+                Some(pg_now)
+            } else {
+                stored_detected
+            },
         };
-        if r.rolled_back {
+        sqlx::query!(
+            "UPDATE license_clock
+                SET high_water_at = timestamptz 'epoch' + $1::bigint * interval '1 microsecond',
+                    rollback_detected_at = timestamptz 'epoch' + $2::bigint * interval '1 microsecond'
+              WHERE id = 1",
+            ts_to_micros(reading.high_water_at),
+            reading.rollback_detected_at.map(ts_to_micros)
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        if rolled_back {
             tracing::warn!(
                 pg_now = %reading.pg_now,
                 high_water_at = %reading.high_water_at,
@@ -514,18 +527,28 @@ impl LicenseRepo for PgLicenseRepo {
     }
 
     async fn startup_high_water(&self) -> Result<Timestamp, LicenseRepoError> {
-        let high = sqlx::query_scalar!(
-            r#"UPDATE license_clock
-                  SET high_water_at = GREATEST(high_water_at,
-                                               (SELECT max(at) FROM audit_log),
-                                               (SELECT max(event_at) FROM spend_events))
-                WHERE id = 1
-            RETURNING (extract(epoch from high_water_at) * 1000000)::bigint AS "high_water!""#
+        let mut tx = self.admin.begin().await.map_err(db)?;
+        let r = sqlx::query!(
+            r#"SELECT (extract(epoch from high_water_at) * 1000000)::bigint AS "stored!",
+                      (extract(epoch from (SELECT max(at) FROM audit_log)) * 1000000)::bigint AS max_audit,
+                      (extract(epoch from (SELECT max(event_at) FROM spend_events)) * 1000000)::bigint AS max_spend
+                 FROM license_clock WHERE id = 1 FOR UPDATE"#
         )
-        .fetch_one(&self.admin)
+        .fetch_one(&mut *tx)
         .await
         .map_err(db)?;
-        ts(high)
+        let high = startup_high_water(ts(r.stored)?, opt_ts(r.max_audit)?, opt_ts(r.max_spend)?);
+        sqlx::query!(
+            "UPDATE license_clock
+                SET high_water_at = timestamptz 'epoch' + $1::bigint * interval '1 microsecond'
+              WHERE id = 1",
+            ts_to_micros(high)
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(high)
     }
 
     async fn record_state(
