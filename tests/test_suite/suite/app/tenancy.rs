@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use litellm_app::UlidGen;
 use litellm_app::admin::tenancy::Tenancy;
+use litellm_app::license::LicenseHandle;
 use litellm_domain::admission::models::{ModelCandidate, resolve_model_group};
 use litellm_domain::authz::{Caller, KeyScope, Role, RoleGrant, RoleScope, Subject};
 use litellm_domain::ids::{ApiKeyId, ModelGroupId, OrgId, ProjectId, TeamId, UserId};
@@ -75,7 +76,7 @@ pub(super) async fn harness(case: &str) -> Harness {
     .execute(&pool)
     .await
     .unwrap();
-    let tenancy = Tenancy::new(PgTenancyRepo::new(&pools), UlidGen);
+    let tenancy = Tenancy::new(PgTenancyRepo::new(&pools), UlidGen, LicenseHandle::new().0);
     Harness {
         db,
         pool,

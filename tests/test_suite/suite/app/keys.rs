@@ -9,6 +9,7 @@ use futures_util::future::join_all;
 use jiff::{SignedDuration, Timestamp};
 use litellm_app::admin::keys::{KeyRequest, Keys, OwnerRef};
 use litellm_app::admin::tenancy::Tenancy;
+use litellm_app::license::LicenseHandle;
 use litellm_app::{OsSecretRng, UlidGen};
 use litellm_domain::authz::{Caller, KeyScope, Role, RoleScope, Subject, membership_coverage};
 use litellm_domain::ids::{
@@ -1164,7 +1165,7 @@ async fn issuing_racing_a_team_deletion_never_leaves_a_live_key() {
         let fx = fixture("keys_race_team_delete").await;
         let pools = own_pools(&fx, 2, false).await;
         let keys = keys_over(&pools, &fx.clock);
-        let tenancy = Tenancy::new(PgTenancyRepo::new(&pools), UlidGen);
+        let tenancy = Tenancy::new(PgTenancyRepo::new(&pools), UlidGen, LicenseHandle::new().0);
 
         // Pin the interleaving: the issue holds the team `FOR KEY SHARE` and waits on the owner
         // row; the deletion then waits on the team; only then does the owner row come free.
@@ -1678,7 +1679,7 @@ async fn lineage_limit_writes_serialize_on_the_root() {
         .await
         .unwrap();
         let pools = own_pools(&fx, 2, false).await;
-        let tenancy = Tenancy::new(PgTenancyRepo::new(&pools), UlidGen);
+        let tenancy = Tenancy::new(PgTenancyRepo::new(&pools), UlidGen, LicenseHandle::new().0);
         let root = &fx.h.root;
         let first =
             tenancy.set_limit_policy(root, LimitTarget::Key(k0), Some(key_budget("0.50")), 1);

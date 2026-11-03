@@ -5,33 +5,38 @@
 //! `licenses.id` is the 128 bits of the signed ULID `LicenseId` (`ids::to_uuid`/`from_uuid`),
 //! unique across live and removed rows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use jiff::Timestamp;
 use litellm_domain::ids::{EventId, LicenseId};
 use litellm_domain::license::clock::{is_rollback, startup_high_water, t_eval};
-use litellm_domain::license::limits::{Limits, UsageAfter, over_limit};
+use litellm_domain::license::limits::{
+    LimitCounter, LimitOutcome, Limits, UsageAfter, counter_cap, counters_for, limit_outcome,
+    over_limit,
+};
 use litellm_domain::state::license::LicenseState;
 use litellm_ports::clock::IdGen;
 use litellm_ports::config::ConfigScope;
 use litellm_ports::idempotency::{IdempotencyKey, RETENTION};
 use litellm_ports::jobs::{JobError, LeaderLease};
 use litellm_ports::license::{
-    ClockReading, FeatureAlert, GatedWrite, LicenseImport, LicenseInputs, LicenseRepo,
-    LicenseRepoError, NewLicenseRow, NewSrlRow, RecordOutcome, SrlImport, StateRecord,
-    StoredLicense, UsageDrift,
+    ClockReading, FeatureAlert, GatedWrite, LicenseAlert, LicenseImport, LicenseInputs,
+    LicenseRepo, LicenseRepoError, LimitContext, LimitRejected, NewLicenseRow, NewSrlRow,
+    RecordOutcome, SrlImport, StateRecord, StoredLicense, UsageDrift,
 };
-use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
+use litellm_ports::tenancy::{AuditActorKind, AuditEntry, TenancyError};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
+use ulid::Ulid;
+use uuid::Uuid;
 
 use crate::error::DbError;
 use crate::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::jobs::fence;
 use crate::pools::PgPools;
 use crate::revision::bump;
-use crate::tenancy::{Audited, write_audit_details};
+use crate::tenancy::{Audited, persistence, write_audit_details};
 
 /// The core `license_usage` counters recounted by [`LicenseRepo::reconcile_usage`], in the
 /// order their rows are locked.
@@ -262,12 +267,22 @@ async fn alert(
     dedup_key: &str,
     metadata: &Value,
 ) -> Result<bool, LicenseRepoError> {
+    insert_alert(conn, to_uuid(ids.ulid()), dedup_key, metadata).await
+}
+
+/// [`alert`] under a caller-chosen event id.
+async fn insert_alert(
+    conn: &mut PgConnection,
+    event_id: Uuid,
+    dedup_key: &str,
+    metadata: &Value,
+) -> Result<bool, LicenseRepoError> {
     let inserted = sqlx::query_scalar!(
         r#"INSERT INTO event_outbox (event_id, kind, metadata, dedup_key)
            VALUES ($1, 'license', $2, $3)
            ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
            RETURNING event_id"#,
-        to_uuid(ids.ulid()),
+        event_id,
         metadata,
         dedup_key
     )
@@ -302,6 +317,216 @@ async fn count_usage(
         ("teams", to_u64(r.teams, "count")?),
         ("users", to_u64(r.users, "count")?),
     ])
+}
+
+/// How one entity write moves the usage counters (§8.17.9).
+pub(crate) enum UsageChange<'a> {
+    /// The entity is created: every counter of the point grows by one.
+    Add(&'a LimitContext),
+    /// The entity goes away: each counter shrinks by one, never below zero.
+    Release {
+        counters: &'a [LimitCounter],
+        limits: Option<&'a Limits>,
+    },
+}
+
+/// Applies `change` inside an entity write transaction, after its entity rows. The core usage
+/// rows (and those of the point) are locked in name order, then `license_state` is written: the
+/// order of `clear_over_limit` and `reconcile_usage`. A hard point past its limit is
+/// `LicenseLimit` and writes nothing; a core point past it sets `over_limit_since` and alerts;
+/// whenever the counters are within `limits`, a set `over_limit_since` is cleared.
+pub(crate) async fn adjust_usage(
+    conn: &mut PgConnection,
+    change: UsageChange<'_>,
+) -> Result<(), TenancyError> {
+    let (counters, grows, limits, auto_router_entitled) = match &change {
+        UsageChange::Add(ctx) => (
+            counters_for(&ctx.point),
+            true,
+            ctx.limits.as_ref(),
+            ctx.auto_router_entitled,
+        ),
+        UsageChange::Release { counters, limits } => (counters.to_vec(), false, *limits, false),
+    };
+    let names: Vec<String> = CORE_COUNTERS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .chain(counters.iter().map(LimitCounter::name))
+        .collect::<BTreeSet<String>>()
+        .into_iter()
+        .collect();
+    let stored = lock_usage(conn, &names).await?;
+    let usage = moved(&stored, &counters, grows)?;
+    let after = usage_after(&usage)?;
+    let outcome = match &change {
+        UsageChange::Add(ctx) => {
+            limit_outcome(&ctx.point, &after, limits, ctx.auto_router_entitled)
+        }
+        UsageChange::Release { .. } => LimitOutcome::Allow,
+    };
+    let exceeded = match outcome {
+        LimitOutcome::Reject { counter } => {
+            let (value, limit) = value_and_cap(&usage, &counter, limits, auto_router_entitled)?;
+            return Err(TenancyError::LicenseLimit(LimitRejected {
+                counter: counter.name(),
+                value,
+                limit,
+            }));
+        }
+        LimitOutcome::AllowOverLimit { counter } => Some(counter),
+        LimitOutcome::Allow => None,
+    };
+    store_usage(conn, &usage, &counters).await?;
+    match (exceeded, limits) {
+        (Some(counter), _) => {
+            let (value, limit) = value_and_cap(&usage, &counter, limits, auto_router_entitled)?;
+            enter_over_limit(conn, &counter, value, limit).await
+        }
+        (None, Some(limits)) if !over_limit(&after, limits) => leave_over_limit(conn).await,
+        (None, _) => Ok(()),
+    }
+}
+
+async fn lock_usage(
+    conn: &mut PgConnection,
+    names: &[String],
+) -> Result<BTreeMap<String, u64>, TenancyError> {
+    sqlx::query!(
+        "SELECT name, value FROM license_usage WHERE name = ANY($1) ORDER BY name FOR UPDATE",
+        names
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(persistence)?
+    .into_iter()
+    .map(|r| Ok((r.name, u64::try_from(r.value).map_err(persistence)?)))
+    .collect()
+}
+
+fn usage_value(usage: &BTreeMap<String, u64>, name: &str) -> Result<u64, TenancyError> {
+    usage
+        .get(name)
+        .copied()
+        .ok_or_else(|| persistence(format!("license_usage row `{name}` is missing")))
+}
+
+/// `stored` with each of `counters` one higher, or one lower and clamped at zero.
+fn moved(
+    stored: &BTreeMap<String, u64>,
+    counters: &[LimitCounter],
+    grows: bool,
+) -> Result<BTreeMap<String, u64>, TenancyError> {
+    let mut usage = stored.clone();
+    for counter in counters {
+        let name = counter.name();
+        let before = usage_value(stored, &name)?;
+        let after = if grows {
+            before
+                .checked_add(1)
+                .ok_or_else(|| persistence(format!("license usage counter `{name}` overflows")))?
+        } else {
+            before.checked_sub(1).unwrap_or_else(|| {
+                tracing::warn!(counter = %name, "license usage counter released below zero; kept at zero");
+                0
+            })
+        };
+        usage.insert(name, after);
+    }
+    Ok(usage)
+}
+
+fn usage_after(usage: &BTreeMap<String, u64>) -> Result<UsageAfter, TenancyError> {
+    Ok(UsageAfter {
+        users: usage_value(usage, "users")?,
+        orgs: usage_value(usage, "orgs")?,
+        teams: usage_value(usage, "teams")?,
+        idp_users: usage_value(usage, "idp_users")?,
+        auto_router: usage
+            .iter()
+            .filter_map(|(name, value)| {
+                name.strip_prefix("auto_router:")
+                    .map(|capability| (capability.to_owned(), *value))
+            })
+            .collect(),
+    })
+}
+
+fn value_and_cap(
+    usage: &BTreeMap<String, u64>,
+    counter: &LimitCounter,
+    limits: Option<&Limits>,
+    auto_router_entitled: bool,
+) -> Result<(u64, u64), TenancyError> {
+    let name = counter.name();
+    let cap = counter_cap(counter, limits, auto_router_entitled)
+        .ok_or_else(|| persistence(format!("license counter `{name}` has no limit")))?;
+    Ok((usage_value(usage, &name)?, cap))
+}
+
+async fn store_usage(
+    conn: &mut PgConnection,
+    usage: &BTreeMap<String, u64>,
+    counters: &[LimitCounter],
+) -> Result<(), TenancyError> {
+    let names: Vec<String> = counters.iter().map(LimitCounter::name).collect();
+    let values = names
+        .iter()
+        .map(|name| i64::try_from(usage_value(usage, name)?).map_err(persistence))
+        .collect::<Result<Vec<i64>, TenancyError>>()?;
+    sqlx::query!(
+        "UPDATE license_usage u SET value = d.value
+           FROM unnest($1::text[], $2::bigint[]) AS d(name, value) WHERE u.name = d.name",
+        &names,
+        &values
+    )
+    .execute(conn)
+    .await
+    .map(drop)
+    .map_err(persistence)
+}
+
+async fn enter_over_limit(
+    conn: &mut PgConnection,
+    counter: &LimitCounter,
+    value: u64,
+    limit: u64,
+) -> Result<(), TenancyError> {
+    let name = counter.name();
+    let clock = read_clock(conn).await.map_err(persistence)?;
+    let metadata = json!({
+        "alert_type": LicenseAlert::OverLimit.alert_type(),
+        "counter": name,
+        "value": value,
+        "limit": limit,
+    });
+    let dedup_key = daily_key(&format!("license_over_limit:{name}"), clock.t_eval());
+    insert_alert(conn, to_uuid(Ulid::new()), &dedup_key, &metadata)
+        .await
+        .map_err(persistence)?;
+    sqlx::query!(
+        "UPDATE license_state SET over_limit_since = transaction_timestamp(), updated_at = now()
+          WHERE id = 1 AND over_limit_since IS NULL"
+    )
+    .execute(conn)
+    .await
+    .map_err(persistence)?;
+    tracing::warn!(counter = %name, value, limit, "license usage is over its limit");
+    Ok(())
+}
+
+async fn leave_over_limit(conn: &mut PgConnection) -> Result<(), TenancyError> {
+    let cleared = sqlx::query!(
+        "UPDATE license_state SET over_limit_since = NULL, updated_at = now()
+          WHERE id = 1 AND over_limit_since IS NOT NULL"
+    )
+    .execute(conn)
+    .await
+    .map_err(persistence)?
+    .rows_affected();
+    if cleared > 0 {
+        tracing::info!("license usage is back within its limits");
+    }
+    Ok(())
 }
 
 impl LicenseRepo for PgLicenseRepo {

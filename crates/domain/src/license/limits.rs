@@ -147,6 +147,20 @@ impl UsageAfter {
     }
 }
 
+/// The most `counter` may reach; `None` is unlimited.
+pub fn counter_cap(
+    counter: &LimitCounter,
+    limits: Option<&Limits>,
+    auto_router_entitled: bool,
+) -> Option<u64> {
+    match counter {
+        LimitCounter::AutoRouter(_) => {
+            (!auto_router_entitled).then_some(UNLICENSED_AUTO_ROUTER_CAP)
+        }
+        _ => limits.and_then(|l| l.cap(counter)),
+    }
+}
+
 /// `limits = None` is community: no limits apply except the unlicensed auto-router cap.
 pub fn limit_outcome(
     point: &LimitPoint,
@@ -154,15 +168,10 @@ pub fn limit_outcome(
     limits: Option<&Limits>,
     auto_router_entitled: bool,
 ) -> LimitOutcome {
-    let cap_of = |c: &LimitCounter| match c {
-        LimitCounter::AutoRouter(_) => {
-            (!auto_router_entitled).then_some(UNLICENSED_AUTO_ROUTER_CAP)
-        }
-        _ => limits.and_then(|l| l.cap(c)),
-    };
-    let exceeded = counters_for(point)
-        .into_iter()
-        .find(|c| cap_of(c).is_some_and(|cap| after.value(c).is_none_or(|v| v > cap)));
+    let exceeded = counters_for(point).into_iter().find(|c| {
+        counter_cap(c, limits, auto_router_entitled)
+            .is_some_and(|cap| after.value(c).is_none_or(|v| v > cap))
+    });
     match exceeded {
         None => LimitOutcome::Allow,
         Some(counter) if point.hard() => LimitOutcome::Reject { counter },

@@ -15,12 +15,14 @@ use litellm_domain::ids::{
     ApiKeyId, MembershipId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
 };
 use litellm_domain::keys::KeyHash;
+use litellm_domain::license::limits::LimitPoint;
 use litellm_domain::limits::LimitPolicy;
 use litellm_ports::auth::{
     AuthRepoError, BootstrapState, KeyRecord, MembershipRecord, OwnerRecord, PrincipalRecord,
     PrincipalRepo,
 };
 use litellm_ports::config::ConfigScope;
+use litellm_ports::license::LimitContext;
 use litellm_ports::tenancy::AuditEntry;
 use sqlx::{PgConnection, PgPool};
 use tracing::Instrument;
@@ -28,6 +30,7 @@ use uuid::Uuid;
 
 use crate::ids::{from_uuid, to_uuid, ts_from_micros};
 use crate::jobs::job_lock_key;
+use crate::license::{UsageChange, adjust_usage};
 use crate::pools::PgPools;
 use crate::revision::bump;
 use crate::tenancy::{Audited, key_state, write_audit};
@@ -312,6 +315,14 @@ impl PrincipalRepo for PgPrincipalRepo {
             team: None,
         };
         write_audit(&mut tx, audit, what)
+            .await
+            .map_err(persistence)?;
+        let platform_admin = LimitContext {
+            point: LimitPoint::AdminCreateUser,
+            limits: None,
+            auto_router_entitled: false,
+        };
+        adjust_usage(&mut tx, UsageChange::Add(&platform_admin))
             .await
             .map_err(persistence)?;
         tx.commit().await.map_err(persistence)

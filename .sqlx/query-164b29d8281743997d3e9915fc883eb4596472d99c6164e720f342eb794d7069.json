@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (extract(epoch from over_limit_since) * 1000000)::bigint FROM license_state",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "int8",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "164b29d8281743997d3e9915fc883eb4596472d99c6164e720f342eb794d7069"
+}
