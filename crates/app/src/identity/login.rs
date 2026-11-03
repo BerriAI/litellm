@@ -130,6 +130,27 @@ fn sso_settings(p: &LoadedProvider) -> Option<SsoSettings<'_>> {
     }
 }
 
+/// The e-mail a login stores. An untrusted e-mail never reaches `users.email`, which is unique and
+/// keys invitations: a just-in-time user then gets a placeholder nobody can be invited under.
+fn stored_email(
+    creates: bool,
+    trusted: bool,
+    assertion: &VerifiedAssertion,
+    new_user: UserId,
+) -> Option<String> {
+    let asserted = assertion
+        .email
+        .clone()
+        .filter(|e| trusted && usable_email(e));
+    match (creates, asserted) {
+        (true, None) => Some(format!(
+            "{}@jit.invalid",
+            new_user.ulid().to_string().to_lowercase()
+        )),
+        (_, asserted) => asserted,
+    }
+}
+
 fn usable_email(email: &str) -> bool {
     email
         .rsplit_once('@')
@@ -263,6 +284,7 @@ where
             })?;
         let org_policies = self.org_policies(p, &lookup);
         let scope = p.row.scope();
+        let trusted = email_trusted(settings.trust, assertion, settings.pinned_tenant);
         let facts = LoginFacts {
             method: LoginMethod::Sso {
                 provider: p.row.id,
@@ -271,7 +293,7 @@ where
             linked_user: lookup.linked,
             jit_enabled: p.row.jit_enabled,
             email: assertion.email.as_deref(),
-            email_trusted: email_trusted(settings.trust, assertion, settings.pinned_tenant),
+            email_trusted: trusted,
             verified_domain_org: lookup.verified_domain_org,
             invitation: lookup.invitation,
             allowed_email_domains: settings.allowed_email_domains,
@@ -285,9 +307,6 @@ where
             LoginFailure::Denied(denied)
         })?;
         let creates = matches!(plan, LoginPlan::JitPlatform | LoginPlan::JitOrg(_));
-        if creates && !assertion.email.as_deref().is_some_and(usable_email) {
-            return Err(LoginFailure::Denied(LoginDenied::EmailUntrusted).into());
-        }
         let enriched = self.enrich(p, assertion).await?;
         let desired = effective_grants(&p.mappings, &enriched, scope, p.row.max_role);
         for (mapping, reason) in &desired.dropped {
@@ -300,14 +319,16 @@ where
             p.row.role_sync,
             first_login,
         );
+        let ids = self.login_ids(diff.add.len());
+        let stored_email = stored_email(creates, trusted, assertion, ids.user);
         let applied = AppliedPlan {
             limit: limit_point(&plan, settings.channel).map(|point| self.limit_context(point)),
-            ids: self.login_ids(diff.add.len()),
+            ids,
             plan,
             provider: p.row.id,
             subject: assertion.subject.clone(),
             channel: settings.channel,
-            email: assertion.email.clone(),
+            email: stored_email,
             invitation: lookup.invitation_id,
             diff,
         };
