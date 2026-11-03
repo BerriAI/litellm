@@ -765,14 +765,19 @@ async fn delete_for_user_interrupted_midway_can_be_retried() {
 }
 
 #[tokio::test]
-async fn far_future_assertion_end_is_capped_not_rejected() {
+async fn assertion_end_beyond_the_replay_window_is_refused() {
     let t = TestRedis::new("sessions_replay_cap").unwrap();
     let (guard, _) = flows(&t).await;
     let far = Timestamp::from_second(253_402_207_200).unwrap();
 
-    assert!(guard.first_use("forever", far).await.unwrap());
-    assert!(!guard.first_use("forever", far).await.unwrap());
+    assert!(matches!(
+        guard.first_use("forever", far).await,
+        Err(SessionStoreError::InvalidParams)
+    ));
+    assert!(case_keys(&t).await.is_empty());
 
+    let edge = ms(now_ms() + 7 * 24 * 3_600_000 - 60_000);
+    assert!(guard.first_use("edge", edge).await.unwrap());
     let ttl = case_keys(&t).await[0].1;
     assert!((1..=7 * 24 * 3_600_000).contains(&ttl), "pttl {ttl}");
 }
