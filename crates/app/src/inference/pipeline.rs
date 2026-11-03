@@ -423,7 +423,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 "a configured plugin needs the complete response, which a stream does not have",
             ));
         }
-        let chain = PluginChain::new(self.svc.plugins.to_vec(), E::stream(req))
+        let chain = PluginChain::new(self.svc.plugins.to_vec(), false)
             .map_err(|_| AppError::Internal("plugin chain"))?;
         let mut view = CallContextView {
             principal: PrincipalSummary {
@@ -1001,7 +1001,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             deployment,
             fallback,
             dropped_params: f.dropped.clone(),
-            response_cost: Money::ZERO,
+            response_cost: Some(Money::ZERO),
             ratelimit: ticket.headers().clone(),
         }
     }

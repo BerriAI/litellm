@@ -175,6 +175,11 @@ impl Router {
         }
     }
 
+    /// The attempts of this instance in flight on `deployment`.
+    pub fn in_flight(&self, deployment: DeploymentId) -> u64 {
+        self.load.stats(deployment).in_flight
+    }
+
     /// Chooses the deployment for one attempt (§8.3, ADR-017). The decision holds the attempt's
     /// in-flight count until it is dropped or passed to [`Router::observe`].
     pub async fn route(&self, req: &RouteRequest<'_>) -> Result<RouteDecision, RouterError> {

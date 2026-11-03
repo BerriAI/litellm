@@ -169,6 +169,10 @@ async fn stream_completes_and_settles_before_the_terminator() {
         let deployment = stubbed(&mut rig, "streamed").await;
         let response = rig.call(streamed("streamed"), &[]).await.unwrap();
         assert_eq!(response.status, 200);
+        assert_eq!(
+            response.headers.response_cost, None,
+            "the cost of a stream is not known at its start"
+        );
         assert_eq!(response.headers.model_group, "streamed");
         assert_eq!(response.headers.deployment, Some(deployment));
         let mut body = body_of(response);
@@ -313,13 +317,10 @@ fn pre_commit_failure_retries() {
         Release::Held
     ));
     assert!(!committer.committed());
-    let error = message_event(json!({
-        "type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"},
-    }));
-    assert!(matches!(
-        committer.push(error),
-        Release::Failed { committed: false }
-    ));
+    assert!(
+        !committer.fail(),
+        "the client has seen nothing, the attempt can be retried"
+    );
     assert!(
         !committer.committed(),
         "a failure before the commit point can be retried"
@@ -1346,6 +1347,221 @@ async fn a_blocking_check_that_rejects_before_the_commit_point_is_the_error_of_t
         assert_eq!(basis_of(&items[0]), SettlementBasis::PartialEvidence);
         assert_eq!(evidence_of(&items[0]).reason, PartialReason::PluginAborted);
         assert_eq!(evidence_of(&items[0]).forwarded_output, 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+async fn idle_in_flight(rig: &Rig, deployment: DeploymentId) {
+    for _ in 0..500 {
+        if rig.svc.router.in_flight(deployment) == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the attempt is still counted in flight");
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_upstream_is_dropped_before_the_settlement_begins() {
+    bounded(async {
+        let mut rig = Rig::open("stream_drop_order", Setup::default()).await;
+        stubbed(&mut rig, "ordered").await;
+        rig.stub.scripts.lock().unwrap().push_back(vec![
+            delta(json!({"content": "Hello world"})),
+            Scripted::Stall,
+        ]);
+        let inbound = rig.inbound(streamed("ordered"), &[]);
+        let cancel = inbound.cancel.clone();
+        let mut body = body_of(rig.pipe.run(inbound).await.unwrap());
+        frame(&mut body).await.unwrap();
+        cancel.cancel();
+        assert_eq!(frame(&mut body).await, None);
+        rig.stub.scripts.lock().unwrap().push_back(vec![
+            delta(json!({"content": "x"})),
+            Scripted::Fail(overloaded()),
+        ]);
+        all_frames(body_of(rig.call(streamed("ordered"), &[]).await.unwrap())).await;
+        all_frames(body_of(rig.call(streamed("ordered"), &[]).await.unwrap())).await;
+        rig.stub.scripts.lock().unwrap().push_back(vec![
+            delta(json!({"role": "assistant", "content": ""})),
+            Scripted::Stall,
+        ]);
+        let inbound = rig.inbound(streamed("ordered"), &[]);
+        let cancel = inbound.cancel.clone();
+        let stub = std::sync::Arc::clone(&rig.stub);
+        let leaver = async move {
+            while stub.calls.load(std::sync::atomic::Ordering::SeqCst) < 4 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel.cancel();
+        };
+        let (left, ()) = tokio::join!(rig.pipe.run(inbound), leaver);
+        assert!(matches!(left, Err(AppError::Cancelled)));
+        settled_operations(&rig, 4).await;
+        let at_settle = rig.dropped_at_settle.lock().unwrap().clone();
+        assert_eq!(
+            at_settle,
+            vec![1, 2, 3, 4],
+            "cut by the client, cut by the upstream, completed, left before the commit point: \
+             the upstream stream is dropped before each settlement starts"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_client_that_stops_reading_does_not_hold_the_call() {
+    bounded(async {
+        let mut rig = Rig::open_timed(
+            "stream_write_stall",
+            Setup::default(),
+            false,
+            Vec::new(),
+            Duration::from_millis(300),
+        )
+        .await;
+        stubbed(&mut rig, "stalled").await;
+        let mut script: Vec<Scripted> = (0..100)
+            .map(|n| delta(json!({"content": format!("t{n} ")})))
+            .collect();
+        script.push(Scripted::Stall);
+        rig.stub.scripts.lock().unwrap().push_back(script);
+        let response = rig.call(streamed("stalled"), &[]).await.unwrap();
+        let held_open = body_of(response);
+        settled_operations(&rig, 1).await;
+        let items = written(&rig);
+        assert_eq!(basis_of(&items[0]), SettlementBasis::PartialEvidence);
+        assert_eq!(
+            evidence_of(&items[0]).reason,
+            PartialReason::ClientCancelled
+        );
+        assert_eq!(
+            rig.stub.dropped.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        drop(held_open);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn keepalive_below_the_floor_is_refused() {
+    bounded(async {
+        let mut rig = Rig::open("stream_keepalive_floor", Setup::default()).await;
+        stubbed_with(
+            &mut rig,
+            "floor",
+            quick(|r| {
+                r.flags.insert(GroupFlag::ClientKeepalive);
+            }),
+            1,
+        )
+        .await;
+        for value in ["0", "0.001", "0.5"] {
+            let refused = rig
+                .call(streamed("floor"), &[("x-litellm-keepalive-seconds", value)])
+                .await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(AppError::Control(
+                        litellm_domain::controls::ControlError::Invalid { .. }
+                    ))
+                ),
+                "{value}: {refused:?}"
+            );
+        }
+        let mut in_body = streamed("floor");
+        in_body["litellm"] = json!({"keepalive_seconds": 0});
+        assert!(matches!(
+            rig.call(in_body, &[]).await,
+            Err(AppError::Control(
+                litellm_domain::controls::ControlError::Invalid { .. }
+            ))
+        ));
+        assert_eq!(rig.stack.operations().await, 0, "refused before admission");
+        let accepted = rig
+            .call(streamed("floor"), &[("x-litellm-keepalive-seconds", "1")])
+            .await;
+        all_frames(body_of(accepted.unwrap())).await;
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn in_flight_is_released_when_a_stream_ends_is_cut_or_dropped() {
+    bounded(async {
+        let mut rig = Rig::open("stream_in_flight", Setup::default()).await;
+        let deployment = stubbed(&mut rig, "counted").await;
+        let router = std::sync::Arc::clone(&rig.svc.router);
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(vec![delta(json!({"content": "a"})), Scripted::Stall]);
+        let inbound = rig.inbound(streamed("counted"), &[]);
+        let cancel = inbound.cancel.clone();
+        let mut body = body_of(rig.pipe.run(inbound).await.unwrap());
+        frame(&mut body).await.unwrap();
+        assert_eq!(
+            router.in_flight(deployment),
+            1,
+            "counted while the stream runs"
+        );
+        cancel.cancel();
+        idle_in_flight(&rig, deployment).await;
+
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(vec![delta(json!({"content": "a"})), Scripted::Stall]);
+        let body = body_of(rig.call(streamed("counted"), &[]).await.unwrap());
+        drop(body);
+        idle_in_flight(&rig, deployment).await;
+
+        all_frames(body_of(rig.call(streamed("counted"), &[]).await.unwrap())).await;
+        idle_in_flight(&rig, deployment).await;
+
+        rig.stub.scripts.lock().unwrap().push_back(vec![
+            delta(json!({"content": "a"})),
+            Scripted::Fail(overloaded()),
+        ]);
+        all_frames(body_of(rig.call(streamed("counted"), &[]).await.unwrap())).await;
+        idle_in_flight(&rig, deployment).await;
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_blocking_check_still_running_at_the_end_of_the_stream_is_awaited_before_done() {
+    bounded(async {
+        let mut rig = Rig::open_full(
+            "stream_during_end",
+            Setup::default(),
+            false,
+            vec![slow_gate()],
+        )
+        .await;
+        stubbed(&mut rig, "checked").await;
+        let frames = all_frames(body_of(rig.call(streamed("checked"), &[]).await.unwrap())).await;
+        assert!(frames.iter().any(|frame| frame.contains("hello")));
+        assert!(!frames.iter().any(|frame| frame == DONE), "{frames:?}");
+        assert!(frames.last().unwrap().contains("during_blocked"));
+        let items = written(&rig);
+        assert_eq!(basis_of(&items[0]), SettlementBasis::PartialEvidence);
+        assert_eq!(evidence_of(&items[0]).reason, PartialReason::PluginAborted);
         rig.close().await;
     })
     .await;

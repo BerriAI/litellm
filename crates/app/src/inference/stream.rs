@@ -54,8 +54,6 @@ pub enum Release<C> {
     Held,
     /// To send now: the held chunks followed by this one, or this one alone.
     Emit(Vec<C>),
-    /// The upstream failed; `committed` says whether the client has already seen the stream.
-    Failed { committed: bool },
     /// The stream is over; nothing more is sent.
     Closed,
 }
@@ -75,13 +73,7 @@ impl<E: CallEndpoint> Committer<E> {
     }
 
     pub fn push(&mut self, chunk: E::Chunk) -> Release<E::Chunk> {
-        let kind = E::kind(&chunk);
-        if kind == EventKind::Error {
-            return Release::Failed {
-                committed: self.fail(),
-            };
-        }
-        match self.buffer.push(kind) {
+        match self.buffer.push(E::kind(&chunk)) {
             CommitAction::Buffer => {
                 self.held.push(chunk);
                 Release::Held
@@ -263,7 +255,18 @@ impl ErrorFields {
             AppError::SettlementUncertain => {
                 ErrorFields::server("settlement_uncertain", &e.to_string())
             }
-            _ => ErrorFields::server("internal_error", "the gateway could not finish the stream"),
+            AppError::Auth(_)
+            | AppError::Control(_)
+            | AppError::InvalidRequest { .. }
+            | AppError::Admission(_)
+            | AppError::ModelNotFound
+            | AppError::ModelUnavailable { .. }
+            | AppError::Routing(_)
+            | AppError::Cancelled
+            | AppError::BridgeUnavailable { .. }
+            | AppError::Internal(_) => {
+                ErrorFields::server("internal_error", "the gateway could not finish the stream")
+            }
         }
     }
 
@@ -316,17 +319,6 @@ pub(super) struct Feed<E: CallEndpoint> {
     pub(super) text: String,
     pub(super) observed_input: Option<u64>,
     ended: bool,
-}
-
-/// The failure of an upstream that put an error event into the stream itself.
-fn in_band_error() -> UpstreamError {
-    UpstreamError {
-        class: UpstreamErrorClass::Server,
-        status: None,
-        provider_code: None,
-        retry_after: None,
-        sent: true,
-    }
 }
 
 impl<E: CallEndpoint> Feed<E> {
@@ -386,10 +378,6 @@ impl<E: CallEndpoint> Feed<E> {
             Release::Emit(chunks) => {
                 self.account(&chunks);
                 Some(Step::Chunks(chunks))
-            }
-            Release::Failed { .. } => {
-                self.ended = true;
-                Some(Step::Failed(in_band_error()))
             }
         }
     }
@@ -559,10 +547,16 @@ struct Run<E: CallEndpoint> {
 }
 
 /// Sends `frame`, unless the client is gone; whether it was sent.
-async fn deliver(tx: &mpsc::Sender<Bytes>, cancel: &CancellationToken, frame: Bytes) -> bool {
+async fn deliver(
+    tx: &mpsc::Sender<Bytes>,
+    cancel: &CancellationToken,
+    stall: Duration,
+    frame: Bytes,
+) -> bool {
     tokio::select! {
         sent = tx.send(frame) => sent.is_ok(),
         () = cancel.cancelled() => false,
+        () = tokio::time::sleep(stall) => false,
     }
 }
 
@@ -597,6 +591,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             }
             Err(outcome) => *outcome,
         };
+        drop(feed);
         let ending = outcome.ending();
         let LiveAttempt {
             ticket,
@@ -652,7 +647,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             opening,
             ttft,
         } = success;
-        let headers = self.headers(
+        let mut headers = self.headers(
             &f,
             target.group,
             Some(live.deployment.id),
@@ -660,6 +655,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             &live.ticket,
             row,
         );
+        headers.response_cost = None;
         let labels = self.labels(row, &live.deployment.provider);
         seen.labels = Some(labels.clone());
         let provenance = Provenance {
@@ -699,6 +695,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
 
     async fn pump(&self, run: &mut Run<E>, opening: Vec<E::Chunk>) -> End {
         let every = run.f.keepalive;
+        let stall = self.svc.cfg.stream_write_timeout;
         let mut due = every.map(|every| tokio::time::Instant::now() + every);
         if !opening.is_empty()
             && let Some(end) = self.forward(run, opening, &mut due).await
@@ -714,7 +711,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     return End::Cut(Cut::Stopped(stopped_by_plugin(&run.f.chain).await));
                 }
                 () = keepalive_wait(due) => {
-                    if !deliver(&run.tx, &run.f.cancel, Bytes::from_static(KEEPALIVE_FRAME)).await {
+                    if !deliver(&run.tx, &run.f.cancel, stall, Bytes::from_static(KEEPALIVE_FRAME)).await {
                         return End::Cut(Cut::Client);
                     }
                     due = every.map(|every| tokio::time::Instant::now() + every);
@@ -752,7 +749,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             Err(error) => return Some(End::Cut(Cut::Stopped(error))),
         };
         for frame in frames {
-            if !deliver(&run.tx, &run.f.cancel, frame).await {
+            if !deliver(
+                &run.tx,
+                &run.f.cancel,
+                self.svc.cfg.stream_write_timeout,
+                frame,
+            )
+            .await
+            {
                 return Some(End::Cut(Cut::Client));
             }
         }
@@ -865,8 +869,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             tx,
             labels,
             ttft,
+            feed,
             ..
         } = run;
+        drop(feed);
         let LiveAttempt {
             ticket,
             admitted,
@@ -878,13 +884,6 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             ..
         } = live;
         upstream_cancel.cancel();
-        if let Some(error) = &error {
-            for frame in post_commit_error_frames(E::PROTOCOL, error) {
-                if !deliver(&tx, &f.cancel, frame).await {
-                    break;
-                }
-            }
-        }
         let billed = self
             .settle_ending(
                 &f,
@@ -894,13 +893,15 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             )
             .await;
         let settled = billed.is_ok();
-        if completed {
-            let closing = match &billed {
-                Ok(_) => done_frames::<E>(),
-                Err(error) => post_commit_error_frames(E::PROTOCOL, error),
-            };
-            for frame in closing {
-                deliver(&tx, &f.cancel, frame).await;
+        let closing = match (&error, &billed) {
+            (Some(error), _) => post_commit_error_frames(E::PROTOCOL, error),
+            (None, Ok(_)) if completed => done_frames::<E>(),
+            (None, Err(error)) if completed => post_commit_error_frames(E::PROTOCOL, error),
+            (None, _) => Vec::new(),
+        };
+        for frame in closing {
+            if !deliver(&tx, &f.cancel, self.svc.cfg.stream_write_timeout, frame).await {
+                break;
             }
         }
         let (tokens, cost) = billed.as_ref().map_or((0, Decimal::ZERO), |billed| {
