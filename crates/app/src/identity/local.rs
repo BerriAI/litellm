@@ -30,7 +30,9 @@ use litellm_ports::identity::{
     BreachedPasswords, IdentityRepo, IdentityRepoError, LocalCredential, LoginRepo, PasswordCheck,
     PasswordHasher,
 };
-use litellm_ports::sessions::{FlowKind, FlowStore, LoginThrottle, SessionStore, ThrottleState};
+use litellm_ports::sessions::{
+    FailureOutcome, FlowKind, FlowStore, LoginThrottle, SessionStore, ThrottleState,
+};
 use litellm_ports::tenancy::{Actor, AuditActorKind, AuditEntry};
 use litellm_util::secret::SecretValue;
 
@@ -147,12 +149,13 @@ where
             key: None,
             scim_token: None,
         };
+        let src = ThrottleSource::of(ctx.client_ip);
         if allowed(ctx.client_ip, &layers).is_err() {
-            tracing::warn!(event = "login_refused", reason = "ip_not_allowed", ip = %ctx.client_ip);
-            return Err(LoginError::IpNotAllowed);
+            return Err(self
+                .refuse_address(&src, &settings.login_throttle, ctx)
+                .await);
         }
         let name = normalize_login_name(email);
-        let src = ThrottleSource::of(ctx.client_ip);
         self.refuse_if_banned(&src, &name).await?;
         let credential = self
             .sessions
@@ -257,6 +260,30 @@ where
         }
         tracing::info!(event = "password_changed", user = %user);
         self.sessions.issue(user, None, ctx).await
+    }
+
+    /// A login from outside `login_ip_allowlist` counts as a failure of its source (§8.21.9), under
+    /// a name of its own so it never adds to a username's cross-source slow-down; a source that
+    /// reaches the limit is banned like any other.
+    async fn refuse_address(
+        &self,
+        src: &ThrottleSource,
+        params: &ThrottleParams,
+        ctx: &RequestContext,
+    ) -> LoginError {
+        tracing::warn!(event = "login_refused", reason = "ip_not_allowed", ip = %ctx.client_ip);
+        let name = format!("ip-not-allowed:{}", src.as_str());
+        match self.throttle.record_failure(src, &name, params).await {
+            Ok(FailureOutcome {
+                state: ThrottleState::Banned { retry_after },
+                ..
+            }) => LoginError::Throttled { retry_after },
+            Ok(_) => LoginError::IpNotAllowed,
+            Err(error) => {
+                tracing::error!(%error, "counting a refused login address failed");
+                LoginError::IpNotAllowed
+            }
+        }
     }
 
     async fn refuse_if_banned(&self, src: &ThrottleSource, name: &str) -> Result<(), LoginError> {

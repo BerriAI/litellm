@@ -163,6 +163,11 @@ where
         }
     }
 
+    /// Whether the license does not grant `f` at this moment.
+    pub fn is_unlicensed(&self, f: FeatureId) -> bool {
+        entitled(&self.inner.handle.load(), f) != Entitlement::Entitled
+    }
+
     /// Classifies a management write to feature `f`'s configuration. Without the entitlement a
     /// `Create` or `Expand` is refused (and audited); narrowing writes pass and are audited.
     pub async fn check_write(

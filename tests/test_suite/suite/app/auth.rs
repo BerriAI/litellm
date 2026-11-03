@@ -697,7 +697,8 @@ async fn admin_role_follows_current_user_role() {
             .auth
             .authenticate_key_admin(&creds, ip(1))
             .await
-            .unwrap();
+            .unwrap()
+            .actor;
         assert_eq!(actor.audit_id, key.key.to_string());
         assert!(actor.subject.grants.contains(&RoleGrant {
             role: Role::OrgAdmin,
@@ -720,7 +721,8 @@ async fn admin_role_follows_current_user_role() {
             .auth
             .authenticate_key_admin(&creds, ip(1))
             .await
-            .unwrap();
+            .unwrap()
+            .actor;
         assert_eq!(
             actor.subject.grants,
             vec![RoleGrant {
@@ -757,7 +759,8 @@ async fn admin_role_follows_current_user_role() {
             .auth
             .authenticate_key_admin(&Credentials::Bearer(sa_key.secret.clone()), ip(1))
             .await
-            .unwrap();
+            .unwrap()
+            .actor;
         assert_eq!(
             actor.subject.grants,
             vec![RoleGrant {
@@ -885,7 +888,8 @@ async fn bootstrap_once_then_master_key_is_break_glass_only() {
             .auth
             .authenticate_key_admin(&as_master, ip(1))
             .await
-            .unwrap();
+            .unwrap()
+            .actor;
         assert_eq!(actor.subject.caller, Caller::MasterKey);
         assert_eq!(
             authorize(
@@ -1087,7 +1091,8 @@ async fn key_without_inference_scope_is_forbidden_for_inference() {
             .auth
             .authenticate_key_admin(&Credentials::Bearer(admin_only.secret.clone()), ip(1))
             .await
-            .unwrap();
+            .unwrap()
+            .actor;
         assert_eq!(actor.audit_id, admin_only.key.to_string());
         run.stop().await;
     })

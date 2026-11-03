@@ -167,14 +167,15 @@ impl<R: IdentityRepo> IdentityDirectory<R> {
             .map(|o| o.auth_policy.clone())
     }
 
-    /// The organization's IP allowlist; `None` is an unconfigured layer.
-    pub fn org_cidrs(&self, org: OrgId) -> Option<Vec<IpNet>> {
+    /// The organization's IP allowlist: the outer `None` is an organization the directory does not
+    /// know (callers fail closed), `Some(None)` an unconfigured layer.
+    pub fn org_cidrs(&self, org: OrgId) -> Option<Option<Vec<IpNet>>> {
         self.inner
             .current
             .load()
             .orgs
             .get(&org)
-            .and_then(|o| o.allowed_cidrs.clone())
+            .map(|o| o.allowed_cidrs.clone())
     }
 
     fn singleton(&self, kind: ProviderKind) -> Option<Arc<LoadedProvider>> {

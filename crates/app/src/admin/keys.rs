@@ -14,27 +14,33 @@ use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::time::Duration;
 
+use ipnet::IpNet;
 use jiff::Timestamp;
 use litellm_domain::admission::tags::{check_key_tags, validate_tag_name};
 use litellm_domain::authz::{
     Action, AdminResource, Caller, Decision, KeyScope, Role, Target, authorize, may_manage_member,
     role_ceiling_allows,
 };
-use litellm_domain::ids::{ApiKeyId, EventId, ProjectId, ServiceAccountId, TeamId, UserId};
+use litellm_domain::identity::network::{allowlist_entry_valid, route_pattern_valid};
+use litellm_domain::ids::{ApiKeyId, EventId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId};
 use litellm_domain::keys::{KeyFormatError, RotationPolicy, parse_key, render_key};
+use litellm_domain::license::feature::FeatureId;
+use litellm_domain::license::gate::GatedConfig;
 use litellm_domain::limits::LimitPolicy;
 use litellm_domain::state::api_key::BlockReason;
 use litellm_ports::clock::{Clock, IdGen, SecretRng};
 use litellm_ports::idempotency::{IdemState, IdempotencyKey, IdempotencyRepo, principal_id};
 use litellm_ports::keys::{
-    Issued, IssuedSecret, KeyError, KeyOwner, KeyRepo, KeyWrite, NewKey, StoredKey,
+    Issued, IssuedSecret, KeyError, KeyNetworkUse, KeyOwner, KeyRepo, KeyWrite, NewKey, StoredKey,
 };
+use litellm_ports::license::LicenseRepo;
 use litellm_ports::tenancy::{Actor, LimitTarget, TenancyError, TenancyRepo};
 use litellm_util::secret::SecretValue;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::tenancy::{audit_entry, hide_missing};
+use crate::license::{Gate, GatedConfigEntry, GatedConfigSource, GatedObject, LicenseError};
 
 /// Request members never part of the idempotency digest (D28: secrets are not digested).
 const SECRET_FIELDS: [&str; 5] = ["key", "api_key", "secret", "token", "password"];
@@ -68,10 +74,21 @@ pub struct KeyRequest {
     pub limit_policy: Option<LimitPolicy>,
     pub expires_at: Option<Timestamp>,
     pub rotation_interval: Option<Duration>,
+    /// The client IPs the key may be used from (`scoped_ip_allowlist`); `None` is unconfigured.
+    pub allowed_cidrs: Option<Vec<IpNet>>,
+    /// The routes the key may call (`key_route_acl`); `None` allows every route.
+    pub allowed_routes: Option<Vec<String>>,
+}
+
+/// The persistence a [`Keys`] works over.
+pub struct KeyStores<R, I, T> {
+    pub repo: R,
+    pub idempotency: I,
+    pub tenancy: T,
 }
 
 /// Key management over its repositories, the key-material source, time and ids.
-pub struct Keys<R, I, T, S, C, G> {
+pub struct Keys<R, I, T, S, C, G, L> {
     repo: R,
     idempotency: I,
     tenancy: T,
@@ -79,26 +96,32 @@ pub struct Keys<R, I, T, S, C, G> {
     clock: C,
     ids: G,
     policy: RotationPolicy,
+    gate: Gate<L, G>,
 }
 
-impl<R, I, T, S, C, G> Keys<R, I, T, S, C, G>
+impl<R, I, T, S, C, G, L> Keys<R, I, T, S, C, G, L>
 where
     R: KeyRepo,
     I: IdempotencyRepo,
     T: TenancyRepo,
     S: SecretRng,
     C: Clock,
-    G: IdGen,
+    G: IdGen + 'static,
+    L: LicenseRepo + 'static,
 {
     pub fn new(
-        repo: R,
-        idempotency: I,
-        tenancy: T,
+        stores: KeyStores<R, I, T>,
         rng: S,
         clock: C,
         ids: G,
         policy: RotationPolicy,
+        gate: Gate<L, G>,
     ) -> Self {
+        let KeyStores {
+            repo,
+            idempotency,
+            tenancy,
+        } = stores;
         Self {
             repo,
             idempotency,
@@ -107,6 +130,7 @@ where
             clock,
             ids,
             policy,
+            gate,
         }
     }
 
@@ -168,6 +192,14 @@ where
             .await?;
         self.check_replay(&idem).await?;
         let id = ApiKeyId::new(self.ids.ulid());
+        self.gate_network(
+            actor,
+            target.org,
+            id,
+            req.allowed_cidrs.as_deref(),
+            req.allowed_routes.as_deref(),
+        )
+        .await?;
         let k = NewKey {
             id,
             team: req.team,
@@ -181,6 +213,8 @@ where
             limit_policy: req.limit_policy,
             expires_at: req.expires_at,
             rotation_interval: req.rotation_interval,
+            allowed_cidrs: req.allowed_cidrs,
+            allowed_routes: req.allowed_routes,
         };
         let (secret, s) = self.render()?;
         self.repo
@@ -397,6 +431,45 @@ where
             .await
     }
 
+    /// Runs the license gate for the allowlist and route ACL a new key carries; a key without
+    /// either is core and never asks. A rotation or claim copies both from its predecessor and is
+    /// not a new configuration, so it never asks either (L-3).
+    async fn gate_network(
+        &self,
+        actor: &Actor,
+        org: Option<OrgId>,
+        key: ApiKeyId,
+        cidrs: Option<&[IpNet]>,
+        routes: Option<&[String]>,
+    ) -> Result<(), KeyError> {
+        let object = GatedObject {
+            kind: "api_key",
+            id: key.to_string(),
+            org,
+        };
+        if let Some(nets) = cidrs {
+            let after = GatedConfig::Cidrs(nets.iter().map(IpNet::trunc).collect());
+            self.gate
+                .check_write(
+                    actor,
+                    FeatureId::ScopedIpAllowlist,
+                    None,
+                    Some(&after),
+                    &object,
+                )
+                .await
+                .map_err(gate_error)?;
+        }
+        if let Some(patterns) = routes {
+            let after = GatedConfig::Routes(patterns.iter().cloned().collect());
+            self.gate
+                .check_write(actor, FeatureId::KeyRouteAcl, None, Some(&after), &object)
+                .await
+                .map_err(gate_error)?;
+        }
+        Ok(())
+    }
+
     /// A live record of the same request means the issue already committed (409); one of a
     /// different request is a 422.
     async fn check_replay(&self, idem: &IdempotencyKey) -> Result<(), KeyError> {
@@ -454,6 +527,13 @@ where
     }
 }
 
+fn gate_error(e: LicenseError) -> KeyError {
+    match e {
+        LicenseError::LicenseRequired { feature } => KeyError::LicenseRequired { feature },
+        other => KeyError::Persistence(other.to_string()),
+    }
+}
+
 fn permit_key(actor: &Actor, action: Action, target: &Target) -> Result<(), KeyError> {
     match authorize(&actor.subject, &action, target) {
         Decision::Allow => Ok(()),
@@ -502,6 +582,25 @@ fn validate_request(req: &KeyRequest, now: Timestamp) -> Result<(), KeyError> {
     }
     if req.rotation_interval.is_some_and(|d| d.as_secs() == 0) {
         return invalid("`rotation_interval` is shorter than a second".to_owned());
+    }
+    if req
+        .allowed_cidrs
+        .iter()
+        .flatten()
+        .any(|net| !allowlist_entry_valid(net))
+    {
+        return invalid(
+            "an allowlist entry inside the IPv4-mapped block `::ffff:0:0/96` can never match"
+                .to_owned(),
+        );
+    }
+    if let Some(bad) = req
+        .allowed_routes
+        .iter()
+        .flatten()
+        .find(|route| !route_pattern_valid(route))
+    {
+        return invalid(format!("route pattern `{bad}` matches no route"));
     }
     for tag in req.allowed_tags.iter().chain(&req.default_tags) {
         validate_tag_name(tag).map_err(|e| KeyError::Validation(e.to_string()))?;
@@ -577,4 +676,53 @@ fn canonical_json(v: &serde_json::Value, out: &mut String) -> Result<(), serde_j
         scalar => out.push_str(&serde_json::to_string(scalar)?),
     }
     Ok(())
+}
+
+impl<R, I, T, S, C, G, L> GatedConfigSource for Keys<R, I, T, S, C, G, L>
+where
+    R: KeyRepo,
+    I: IdempotencyRepo,
+    T: TenancyRepo,
+    S: SecretRng,
+    C: Clock,
+    G: IdGen + 'static,
+    L: LicenseRepo + 'static,
+{
+    /// Keys whose allowlist or route ACL needs a feature the license does not grant.
+    async fn gated_configs(
+        &self,
+        org: Option<OrgId>,
+    ) -> Result<Vec<GatedConfigEntry>, LicenseError> {
+        let cidrs = self.gate.is_unlicensed(FeatureId::ScopedIpAllowlist);
+        let routes = self.gate.is_unlicensed(FeatureId::KeyRouteAcl);
+        if !cidrs && !routes {
+            return Ok(Vec::new());
+        }
+        let uses = self
+            .repo
+            .gated_networks(org)
+            .await
+            .map_err(|e| LicenseError::Persistence(e.to_string()))?;
+        Ok(uses
+            .iter()
+            .flat_map(|u| {
+                [
+                    (u.cidrs && cidrs)
+                        .then(|| entry(u, FeatureId::ScopedIpAllowlist, "key IP allowlist")),
+                    (u.routes && routes).then(|| entry(u, FeatureId::KeyRouteAcl, "key route ACL")),
+                ]
+            })
+            .flatten()
+            .collect())
+    }
+}
+
+fn entry(u: &KeyNetworkUse, feature: FeatureId, summary: &str) -> GatedConfigEntry {
+    GatedConfigEntry {
+        feature,
+        owner_org: Some(u.org),
+        object_kind: "api_key",
+        object_id: u.key.to_string(),
+        summary: summary.to_owned(),
+    }
 }

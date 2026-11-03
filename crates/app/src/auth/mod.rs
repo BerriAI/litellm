@@ -27,6 +27,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ipnet::IpNet;
 use jiff::Timestamp;
 use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::admission::models::{ModelCandidate, resolve_model_group};
@@ -45,7 +46,8 @@ use litellm_domain::limits::{LimitPolicy, LimitScope, ScopeKind};
 use litellm_domain::ratelimit::{LimitCheck, RetryAfter};
 use litellm_domain::state::api_key::ApiKeyState;
 use litellm_ports::auth::{
-    AuthRepoError, BootstrapState, MembershipRecord, OwnerRecord, PrincipalRecord, PrincipalRepo,
+    AuthRepoError, BootstrapState, KeyRecord, MembershipRecord, OwnerRecord, PrincipalRecord,
+    PrincipalRepo,
 };
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::{Grantee, OrgConfig, ProjectRow, TeamRow};
@@ -89,10 +91,28 @@ pub struct Principal {
     pub scopes: BTreeSet<KeyScope>,
     /// The key's own admission settings (tags, end-user sources, priority class).
     pub key_admission: KeyAdmission,
+    /// The key's own network controls; none for a caller without a key.
+    pub network: KeyNetwork,
     pub facts: PrincipalFacts,
     pub subject: Subject,
     /// The configuration snapshot the facts were taken from.
     pub snapshot_generation: u64,
+}
+
+/// A key's own network controls (§8.21.9, §8.17.4): `None` is an unconfigured layer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyNetwork {
+    pub cidrs: Option<Vec<IpNet>>,
+    pub routes: Option<Vec<String>>,
+}
+
+/// The caller of an administrative call, with what the network controls judge it by: its
+/// organization (`None` for the master key) and its key's own controls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminCaller {
+    pub actor: Actor,
+    pub org: Option<OrgId>,
+    pub network: KeyNetwork,
 }
 
 /// An entity an external authentication method (auth webhook, trusted proxy headers) chose
@@ -358,7 +378,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         &self,
         creds: &Credentials,
         source_ip: IpAddr,
-    ) -> Result<Actor, AuthError> {
+    ) -> Result<AdminCaller, AuthError> {
         self.check_refused(AuthFailureScope::Ip(source_ip)).await?;
         let token = creds.token();
         if self.is_master(token) {
@@ -373,10 +393,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         let record = self.lookup(&parsed, source_ip).await?;
         self.check_usable(&record, self.clock.now(), &parsed, source_ip)
             .await?;
-        Ok(Actor {
-            subject: admin_subject(&record),
-            audit_id: record.key.id.to_string(),
-        })
+        Ok(key_caller(&record))
     }
 
     /// The principal of an inference request whose entity an external method selected. An entity
@@ -411,20 +428,24 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
 
     /// The actor of an administrative call whose entity an external method selected, with the
     /// entity's current roles.
-    pub(crate) async fn select_admin(&self, selection: &Selection) -> Result<Actor, AuthError> {
+    pub(crate) async fn select_admin(
+        &self,
+        selection: &Selection,
+    ) -> Result<AdminCaller, AuthError> {
         let now = self.clock.now();
         if !self.snapshot.is_admissible(now, self.cfg.config_deadline) {
             return Err(AuthError::NotReady);
         }
         let snap = self.snapshot.load();
         Ok(match self.resolve(selection, &snap, now).await? {
-            Resolved::Key(record) => Actor {
-                subject: admin_subject(&record),
-                audit_id: record.key.id.to_string(),
-            },
-            Resolved::Keyless { org, team, owner } => Actor {
-                subject: keyless_subject(selection.method, org, team, &owner),
-                audit_id: owner_audit_id(&owner),
+            Resolved::Key(record) => key_caller(&record),
+            Resolved::Keyless { org, team, owner } => AdminCaller {
+                actor: Actor {
+                    subject: keyless_subject(selection.method, org, team, &owner),
+                    audit_id: owner_audit_id(&owner),
+                },
+                org: Some(org),
+                network: KeyNetwork::default(),
             },
         })
     }
@@ -657,7 +678,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         }
     }
 
-    async fn break_glass(&self, ip: IpAddr) -> Result<Actor, AuthError> {
+    async fn break_glass(&self, ip: IpAddr) -> Result<AdminCaller, AuthError> {
         if !self.cfg.break_glass {
             tracing::warn!(event = "master_key_refused", reason = "break_glass_disabled", ip = %ip);
             return Err(AuthError::Forbidden);
@@ -670,15 +691,19 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
             }
             BootstrapState::Initialized => {
                 tracing::warn!(event = "master_key_break_glass", audit = %audit.id, ip = %ip);
-                Ok(Actor {
-                    subject: Subject {
-                        caller: Caller::MasterKey,
-                        grants: vec![RoleGrant {
-                            role: Role::PlatformAdmin,
-                            scope: RoleScope::Platform,
-                        }],
+                Ok(AdminCaller {
+                    actor: Actor {
+                        subject: Subject {
+                            caller: Caller::MasterKey,
+                            grants: vec![RoleGrant {
+                                role: Role::PlatformAdmin,
+                                scope: RoleScope::Platform,
+                            }],
+                        },
+                        audit_id: MASTER_KEY_ACTOR.to_owned(),
                     },
-                    audit_id: MASTER_KEY_ACTOR.to_owned(),
+                    org: None,
+                    network: KeyNetwork::default(),
                 })
             }
         }
@@ -764,6 +789,25 @@ fn covering(
         .filter_map(|m| membership_coverage(m.team, m.project, team, project).map(|c| (c, m)))
         .max_by_key(|(coverage, _)| *coverage)
         .map(|(_, m)| m)
+}
+
+/// The administrative caller a usable key stands for.
+fn key_caller(record: &PrincipalRecord) -> AdminCaller {
+    AdminCaller {
+        actor: Actor {
+            subject: admin_subject(record),
+            audit_id: record.key.id.to_string(),
+        },
+        org: Some(record.key.org),
+        network: key_network(&record.key),
+    }
+}
+
+fn key_network(key: &KeyRecord) -> KeyNetwork {
+    KeyNetwork {
+        cidrs: key.allowed_cidrs.clone(),
+        routes: key.allowed_routes.clone(),
+    }
 }
 
 /// The authorization subject of a key (§8.1 管理调用的角色来源): a user-owned key acts with its
@@ -906,6 +950,7 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
             end_user_sources: key.end_user_sources.clone(),
             priority_class: key.priority_class.clone(),
         },
+        network: key_network(key),
         facts,
         subject: admin_subject(record),
         snapshot_generation: snap.generation,
@@ -951,6 +996,7 @@ fn assemble_keyless(
         membership: membership.map(|m| m.id),
         scopes: BTreeSet::from([KeyScope::Inference]),
         key_admission: KeyAdmission::default(),
+        network: KeyNetwork::default(),
         facts,
         subject,
         snapshot_generation: snap.generation,
