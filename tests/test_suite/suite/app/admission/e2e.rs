@@ -3161,3 +3161,48 @@ async fn state_changes_never_revert_a_lineage_limit_edit() {
     })
     .await;
 }
+
+impl Stack {
+    /// Replaces the caller's team policy and PTU share (after the groups it names exist) and
+    /// waits until the snapshot has the change.
+    pub(crate) async fn set_team(
+        &mut self,
+        policy: &litellm_domain::limits::LimitPolicy,
+        ptu_share: Option<Decimal>,
+    ) {
+        let allowed_tags: &[String] = &[];
+        sqlx::query!(
+            "UPDATE teams SET limit_policy = $2, ptu_share = $3, allowed_tags = $4,
+                              version = version + 1
+              WHERE id = $1",
+            to_uuid(self.fx.team.ulid()),
+            serde_json::to_value(policy).unwrap(),
+            ptu_share,
+            allowed_tags
+        )
+        .execute(&self.fx.h.pool)
+        .await
+        .unwrap();
+        self.publish().await;
+    }
+
+    /// Declares `deployment` a provisioned-throughput deployment of 90 000 tpm and publishes it.
+    pub(crate) async fn make_ptu(&mut self, deployment: DeploymentId) {
+        sqlx::query!(
+            "UPDATE deployments SET rpm = 600, tpm = 90000, ptu_count = 2, \
+             cost_per_ptu_per_hour = 1.25 WHERE id = $1",
+            to_uuid(deployment.ulid())
+        )
+        .execute(&self.fx.h.pool)
+        .await
+        .unwrap();
+        self.publish().await;
+    }
+
+    async fn publish(&mut self) {
+        let mut tx = self.fx.h.pool.begin().await.unwrap();
+        bump(&mut tx, &ConfigScope::Global).await.unwrap();
+        tx.commit().await.unwrap();
+        self.running.caught_up(&self.fx).await;
+    }
+}

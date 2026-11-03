@@ -29,6 +29,72 @@ const CLIENT_CLOSED_REQUEST: StatusCode = match StatusCode::from_u16(499) {
 };
 const INTERNAL_MESSAGE: &str = "internal error";
 const UNAVAILABLE_MESSAGE: &str = "the service is temporarily unavailable";
+const BACKLOG_MESSAGE: &str = "the service is temporarily unable to accept this request";
+const PLUGIN_CODE_MAX: usize = 64;
+const PLUGIN_MESSAGE_MAX: usize = 512;
+const PLUGIN_FALLBACK_CODE: &str = "plugin_rejected";
+const PLUGIN_FALLBACK_MESSAGE: &str = "the request was rejected by a plugin";
+
+/// Every code [`status_and_code`] can return. A plugin verdict that uses one of them is shown
+/// as `plugin_rejected`, so a plugin cannot pose as the gateway.
+pub const RESERVED_CODES: &[&str] = &[
+    "invalid_control",
+    "invalid_request",
+    "model_not_found",
+    "model_unavailable",
+    "plugin_aborted",
+    "settlement_unavailable",
+    "settlement_uncertain",
+    "client_closed_request",
+    "bridge_unavailable",
+    "internal_error",
+    "unauthenticated",
+    "auth_throttled",
+    "forbidden",
+    "not_ready",
+    "already_initialized",
+    "persistence_unavailable",
+    "license_required",
+    "auth_unavailable",
+    "csrf_failed",
+    "no_deployment_available",
+    "pinned_target_unavailable",
+    "no_authorized_deployment",
+    "upstream_rate_limited",
+    "upstream_auth",
+    "upstream_payment_required",
+    "upstream_not_found",
+    "upstream_timeout",
+    "context_window_exceeded",
+    "content_policy_violation",
+    "upstream_bad_request",
+    "upstream_server",
+    "upstream_overloaded",
+    "upstream_connection",
+    "plugin_rejected",
+    "plugin_reauthorization_required",
+    "unsupported_parameter",
+    "n_not_supported",
+    "max_tokens_required",
+    "malformed_parameter",
+    "rate_limited",
+    "limit_is_zero",
+    "budget_exceeded",
+    "cost_unbounded",
+    "model_not_allowed",
+    "blocked",
+    "expired",
+    "tag_not_allowed",
+    "end_user_capacity_exceeded",
+    "end_user_auto_create_disabled",
+    "request_exceeds_ptu_share",
+    "billing_backlog_exceeded",
+    "deployment_contract_paused",
+    "concurrency_unavailable",
+    "ratelimit_unavailable",
+    "lease_lost",
+    "invalid_plan",
+];
 
 /// The error dialect of the endpoint that was called.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,9 +333,10 @@ fn message(error: &AppError) -> String {
         AppError::Admission(AdmissionFailure::InvalidPlan(_)) | AppError::Internal(_) => {
             INTERNAL_MESSAGE.to_owned()
         }
+        AppError::Admission(AdmissionFailure::BacklogBlocked(_)) => BACKLOG_MESSAGE.to_owned(),
         AppError::ModelUnavailable { .. } => "the model is temporarily unavailable".to_owned(),
         AppError::Upstream(e) => upstream_message(e.class).to_owned(),
-        AppError::Plugin(PluginRejection::Rejected { message, .. }) => message.clone(),
+        AppError::Plugin(PluginRejection::Rejected { message, .. }) => plugin_message(message),
         AppError::Plugin(PluginRejection::RequiresReauthorization { .. }) => {
             "a plugin changed fields that require a new authorization".to_owned()
         }
@@ -284,6 +351,29 @@ fn message(error: &AppError) -> String {
         | AppError::Cancelled
         | AppError::Bridge(_)
         | AppError::BridgeUnavailable { .. } => error.to_string(),
+    }
+}
+
+/// Plugin text is the plugin's own, so it is bounded and stripped of control characters.
+fn plugin_text(text: &str, max: usize) -> String {
+    text.chars().filter(|c| !c.is_control()).take(max).collect()
+}
+
+fn plugin_code(code: &str) -> String {
+    let code = plugin_text(code, PLUGIN_CODE_MAX);
+    if code.is_empty() || RESERVED_CODES.contains(&code.as_str()) {
+        PLUGIN_FALLBACK_CODE.to_owned()
+    } else {
+        code
+    }
+}
+
+fn plugin_message(message: &str) -> String {
+    let message = plugin_text(message, PLUGIN_MESSAGE_MAX);
+    if message.trim().is_empty() {
+        PLUGIN_FALLBACK_MESSAGE.to_owned()
+    } else {
+        message
     }
 }
 
@@ -328,8 +418,8 @@ fn body(error: &AppError, protocol: ErrorProtocol, status: StatusCode, code: &st
     match protocol {
         ErrorProtocol::OpenAi => {
             let code = match error {
-                AppError::Plugin(PluginRejection::Rejected { code, .. }) => code.as_str(),
-                _ => code,
+                AppError::Plugin(PluginRejection::Rejected { code, .. }) => plugin_code(code),
+                _ => code.to_owned(),
             };
             let mut detail = Map::from_iter([
                 ("message".to_owned(), json!(message(error))),
@@ -398,6 +488,9 @@ fn log_internal(error: &AppError) {
         AppError::Admission(AdmissionFailure::InvalidPlan(detail)) => {
             tracing::error!(code = "invalid_plan", detail = %detail, "the call plan contradicts what was admitted");
         }
+        AppError::Admission(AdmissionFailure::BacklogBlocked(blocked)) => {
+            tracing::warn!(detail = %blocked, "admission blocked by the billing backlog");
+        }
         AppError::Internal(detail) => {
             tracing::error!(detail = %detail, "internal error");
         }
@@ -419,6 +512,15 @@ pub fn render(error: &AppError, protocol: ErrorProtocol) -> (StatusCode, HeaderM
     );
     if let AppError::Admission(AdmissionFailure::RateLimited(r)) = error {
         headers.extend(ratelimit_headers(&r.headers));
+        headers.insert(
+            HeaderName::from_static("rate_limit_type"),
+            HeaderValue::from_static(r.limit_type()),
+        );
+        if let Some(at) = r.reset_at
+            && let Ok(at) = HeaderValue::from_str(&at.to_string())
+        {
+            headers.insert(HeaderName::from_static("reset_at"), at);
+        }
     }
     if let Some(wait) = retry_wait(error, status) {
         let millis = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);

@@ -113,6 +113,16 @@ async fn d_w1_the_sliding_window_refuses_across_the_boundary() {
         assert_eq!(header(&headers, "retry-after-ms"), Some("5000"));
         assert_eq!(header(&headers, "x-ratelimit-limit-requests"), Some("10"));
         assert_eq!(
+            header(&headers, "x-ratelimit-remaining-requests"),
+            Some("0")
+        );
+        assert!(header(&headers, "x-ratelimit-reset-requests").is_some_and(|v| v.ends_with("ms")));
+        assert_eq!(header(&headers, "rate_limit_type"), Some("requests"));
+        assert!(
+            header(&headers, "reset_at").is_some_and(|v| v.ends_with('Z')),
+            "{headers:?}"
+        );
+        assert_eq!(
             rig.stub.calls.load(Ordering::SeqCst),
             10,
             "the refused call was dispatched"
@@ -246,7 +256,8 @@ async fn d_h1_success_headers_carry_the_tightest_scope_and_every_scope() {
             "adm_http_h1",
             Setup {
                 key_policy: Some(policy(None, Some(rates(Some(10), None, None)))),
-                ..team_rpm(6)
+                team_policy: Some(policy(None, Some(rates(Some(6), Some(100_000), None)))),
+                ..Setup::default()
             },
         )
         .await;
@@ -283,6 +294,30 @@ async fn d_h1_success_headers_carry_the_tightest_scope_and_every_scope() {
         assert_eq!(
             header(&headers, "x-ratelimit-team-remaining-requests"),
             Some("1")
+        );
+        assert_eq!(header(&headers, "x-ratelimit-limit-tokens"), Some("100000"));
+        let left: u64 = header(&headers, "x-ratelimit-remaining-tokens")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(left < 100_000, "{left}");
+
+        assert_eq!(rig.call(chat("h1"), &[]).await.unwrap().status, 200);
+        let (status, headers, body) = refused(rig.call(chat("h1"), &[]).await);
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body["error"]["scope"]["type"], "team");
+        assert_eq!(header(&headers, "x-ratelimit-limit-requests"), Some("6"));
+        assert_eq!(
+            header(&headers, "x-ratelimit-remaining-requests"),
+            Some("0")
+        );
+        assert_eq!(
+            header(&headers, "x-ratelimit-team-limit-requests"),
+            Some("6")
+        );
+        assert_eq!(
+            header(&headers, "x-ratelimit-team-remaining-requests"),
+            Some("0")
         );
         rig.close().await;
     })
@@ -333,6 +368,12 @@ async fn d_h2_retry_after_is_the_real_earliest_second() {
             "whole seconds, rounded up from ~2.5 s"
         );
         assert_eq!(header(&headers, "retry-after-ms"), Some("3000"));
+        assert!(header(&headers, "x-ratelimit-reset-requests").is_some_and(|v| v.ends_with("ms")));
+        assert_eq!(header(&headers, "rate_limit_type"), Some("requests"));
+        assert!(
+            header(&headers, "reset_at").is_some_and(|v| v.ends_with('Z')),
+            "{headers:?}"
+        );
         let reset_at = rejected_at + 3_000;
         assert!(reset_at >= recovery);
         while redis_now_ms(&mut raw).await < reset_at {
@@ -357,7 +398,7 @@ async fn d_b2_a_bound_above_the_remaining_budget_is_a_402() {
             resource_budgets: [(ResourceRef::ModelGroup(group), monthly(hard))].into(),
             ..LimitPolicy::default()
         };
-        rig.set_team(&model_budget("0.005"), None).await;
+        rig.stack.set_team(&model_budget("0.005"), None).await;
 
         let (status, headers, body) = refused(rig.call(chat("b2"), &[]).await);
 
@@ -372,7 +413,7 @@ async fn d_b2_a_bound_above_the_remaining_budget_is_a_402() {
             "the refused bound was reserved"
         );
 
-        rig.set_team(&model_budget("1.00"), None).await;
+        rig.stack.set_team(&model_budget("1.00"), None).await;
         assert_eq!(rig.call(chat("b2"), &[]).await.unwrap().status, 200);
         rig.close().await;
     })
@@ -387,9 +428,11 @@ async fn d_ptu1_an_estimate_above_the_ptu_share_is_a_400() {
     bounded(async {
         let mut rig = Rig::open("adm_http_ptu1", Setup::default()).await;
         let (_, deployment) = stubbed(&mut rig, "ptu1").await;
-        rig.make_ptu(deployment).await;
+        rig.stack.make_ptu(deployment).await;
         let share = Decimal::new(1, 3);
-        rig.set_team(&LimitPolicy::default(), Some(share)).await;
+        rig.stack
+            .set_team(&LimitPolicy::default(), Some(share))
+            .await;
         let allowed = class_limit(90_000, share);
         assert!((50..250).contains(&allowed), "{allowed}");
         let asking = |max_tokens: u64| {

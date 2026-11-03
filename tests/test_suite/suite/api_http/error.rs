@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode};
-use litellm_api_http::error::{ErrorProtocol, render, status_and_code};
+use litellm_api_http::error::{ErrorProtocol, RESERVED_CODES, render, status_and_code};
 use litellm_app::admission::backlog::BacklogBlocked;
 use litellm_app::admission::{AdmissionFailure, RateLimitRejection};
 use litellm_app::auth::AuthError;
@@ -41,7 +41,7 @@ fn rejection(retry: Option<u64>, limit_is_zero: bool) -> AdmissionFailure {
         scope: scope(),
         kind: LimitKind::Requests,
         retry_after: retry.map(|secs| RetryAfter { secs }),
-        reset_at: None,
+        reset_at: retry.map(|_| "2026-11-03T12:00:05Z".parse().unwrap()),
         limit_is_zero,
         headers: RateLimitHeaders {
             generic: vec![
@@ -723,6 +723,8 @@ fn retry_after_headers_on_429_and_503() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(header(&headers, "retry-after"), Some("5"));
     assert_eq!(header(&headers, "retry-after-ms"), Some("5000"));
+    assert_eq!(header(&headers, "rate_limit_type"), Some("requests"));
+    assert_eq!(header(&headers, "reset_at"), Some("2026-11-03T12:00:05Z"));
     assert_eq!(header(&headers, "x-ratelimit-limit-requests"), Some("10"));
     assert_eq!(
         header(&headers, "x-ratelimit-remaining-requests"),
@@ -775,6 +777,7 @@ fn only_429_and_503_carry_retry_after_and_a_zero_limit_has_none() {
     let (status, headers, body) = render(&rejection(None, true).into(), ErrorProtocol::OpenAi);
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert!(!headers.contains_key("retry-after") && !headers.contains_key("retry-after-ms"));
+    assert!(!headers.contains_key("reset_at"));
     assert_eq!(json(&body)["error"]["code"], "limit_is_zero");
 }
 
@@ -875,6 +878,25 @@ fn bridge_unavailable_is_a_server_error_and_an_unbridgeable_request_is_a_client_
     assert_eq!(body["error"]["type"], "invalid_request_error");
     assert_eq!(body["error"]["param"], "n");
     assert!(unbridgeable.is_client_fault());
+
+    for (error, param) in [
+        (
+            BridgeError::Unsupported {
+                field: "top_k".to_owned(),
+            },
+            "top_k",
+        ),
+        (
+            BridgeError::Malformed {
+                field: "tools".to_owned(),
+            },
+            "tools",
+        ),
+        (BridgeError::OutputCapRequired, "max_tokens"),
+    ] {
+        let body = json(&render(&AppError::Bridge(error), ErrorProtocol::OpenAi).2);
+        assert_eq!(body["error"]["param"], param);
+    }
 }
 
 #[test]
@@ -909,4 +931,89 @@ fn bodies_name_the_scope_the_feature_and_the_parameter() {
 
     let anthropic = json(&render(&rejection(Some(5), false).into(), ErrorProtocol::Anthropic).2);
     assert!(anthropic["error"].get("scope").is_none(), "{anthropic}");
+}
+
+#[test]
+fn a_plugin_cannot_pose_as_the_gateway_or_flood_the_body() {
+    let verdict = |code: &str, message: &str| {
+        AppError::Plugin(PluginRejection::Rejected {
+            plugin_id: "guard".to_owned(),
+            status: 451,
+            code: code.to_owned(),
+            message: message.to_owned(),
+        })
+    };
+    let body_of = |e: AppError| json(&render(&e, ErrorProtocol::OpenAi).2);
+
+    let spoofed = body_of(verdict("rate_limited", "no"));
+    assert_eq!(spoofed["error"]["code"], "plugin_rejected");
+
+    let long = body_of(verdict(
+        &"c".repeat(100),
+        &format!("line one\n\u{7}{}", "m".repeat(1_000)),
+    ));
+    assert_eq!(long["error"]["code"], "c".repeat(64));
+    let message = long["error"]["message"].as_str().unwrap();
+    assert_eq!(message.chars().count(), 512);
+    assert!(message.starts_with("line one") && !message.chars().any(char::is_control));
+
+    let blank = body_of(verdict("\n", "\t "));
+    assert_eq!(blank["error"]["code"], "plugin_rejected");
+    assert!(
+        !blank["error"]["message"]
+            .as_str()
+            .unwrap()
+            .trim()
+            .is_empty()
+    );
+
+    let own = body_of(verdict("plugin_timeout", "plugin did not respond in time"));
+    assert_eq!(own["error"]["code"], "plugin_timeout");
+}
+
+#[test]
+fn every_gateway_code_is_reserved_against_plugins() {
+    for r in all_rows() {
+        let code = status_and_code(&r.error).1;
+        assert!(RESERVED_CODES.contains(&code), "{code} is not reserved");
+    }
+}
+
+#[test]
+fn the_client_fault_classification_agrees_with_the_status() {
+    for r in all_rows() {
+        let upstream_not_caller = matches!(
+            &r.error,
+            AppError::Upstream(u) if matches!(
+                u.class,
+                UpstreamErrorClass::RateLimited | UpstreamErrorClass::NotFound
+            )
+        );
+        let (status, _) = status_and_code(&r.error);
+        assert_eq!(
+            r.error.is_client_fault(),
+            status.is_client_error() && !upstream_not_caller,
+            "{:?} answers {status}",
+            r.error
+        );
+    }
+}
+
+#[test]
+fn a_backlog_block_does_not_describe_the_billing_state() {
+    for blocked in [
+        BacklogBlocked::Org,
+        BacklogBlocked::OrgUnplaced,
+        BacklogBlocked::Platform,
+        BacklogBlocked::ContractPaused,
+    ] {
+        let error = AppError::from(AdmissionFailure::BacklogBlocked(blocked));
+        for protocol in [ErrorProtocol::OpenAi, ErrorProtocol::Anthropic] {
+            let text = String::from_utf8_lossy(&render(&error, protocol).2).to_lowercase();
+            assert!(
+                !text.contains("uncertain") && !text.contains("organization"),
+                "{text}"
+            );
+        }
+    }
 }
