@@ -143,14 +143,17 @@ where
         want_code: bool,
     ) -> Result<LoginResult, LoginError> {
         let settings = self.sessions.directory().auth_settings();
-        let layers = CidrLayers {
-            platform: settings.login_ip_allowlist.clone(),
-            org: None,
-            key: None,
-            scim_token: None,
-        };
         let src = ThrottleSource::of(ctx.client_ip);
-        if allowed(ctx.client_ip, &layers).is_err() {
+        let permitted = [&settings.ip_allowlist, &settings.login_ip_allowlist]
+            .into_iter()
+            .all(|list| {
+                let layers = CidrLayers {
+                    platform: list.clone(),
+                    ..CidrLayers::default()
+                };
+                allowed(ctx.client_ip, &layers).is_ok()
+            });
+        if !permitted {
             return Err(self
                 .refuse_address(&src, &settings.login_throttle, ctx)
                 .await);
