@@ -3,4 +3,6 @@
 
 pub mod api_auth;
 pub mod directory;
+pub mod local;
 pub mod providers;
+pub mod sessions;

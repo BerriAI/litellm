@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO users (id, email, platform_role) VALUES ($1, $2, 'platform_admin')",
+  "query": "UPDATE users SET password_hash = $2 WHERE id = $1",
   "describe": {
     "columns": [],
     "parameters": {
@@ -11,5 +11,5 @@
     },
     "nullable": []
   },
-  "hash": "451d9e2172c84d03be16353b60f57ac6ade68df826a546c34b4dd279c19fe0ea"
+  "hash": "4d4d46a946f0083e2dd5037ffba55c3ea33db13d224b3cf1f8bc8cefb26cc283"
 }

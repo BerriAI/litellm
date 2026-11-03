@@ -1,0 +1,23 @@
+[package]
+name = "litellm-infra-identity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+litellm-util.workspace = true
+litellm-ports.workspace = true
+litellm-infra-http.workspace = true
+argon2.workspace = true
+sha1.workspace = true
+rand.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+bytes.workspace = true
+http.workspace = true
+hex.workspace = true
