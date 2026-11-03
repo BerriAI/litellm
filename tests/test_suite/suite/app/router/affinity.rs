@@ -128,3 +128,39 @@ fn the_os_random_source_draws_fresh_values() {
 
     assert!(draws.len() > 1);
 }
+
+#[tokio::test]
+async fn an_affinity_hit_refreshes_the_mapping_ttl() {
+    bounded(async {
+        let mut w = World::new();
+        let g = w.group("gpt", routing(|r| r.affinity = Some(session_affinity())));
+        w.deployment(g, "openai");
+        let fx = w.start("router_affinity_refresh").await;
+        let mut request = ask(g);
+        request.affinity = session("s1");
+        fx.route(&request).await.unwrap();
+        let mapping = format!(
+            "{}aff:{{group:{g}}}:{}",
+            fx.redis.prefix(),
+            litellm_ports::health::affinity_digest_hex(request.affinity.as_ref().unwrap())
+        );
+        let mut conn = fx.redis.connection().await.unwrap();
+        redis::cmd("PEXPIRE")
+            .arg(&mapping)
+            .arg(5_000)
+            .query_async::<()>(&mut conn)
+            .await
+            .unwrap();
+
+        let hit = fx.route(&request).await.unwrap();
+
+        assert!(hit.affinity_hit);
+        let left: i64 = redis::cmd("PTTL")
+            .arg(&mapping)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert!(left > 30_000, "{left}");
+    })
+    .await;
+}

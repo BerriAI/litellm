@@ -11,15 +11,18 @@ use litellm_domain::cost::price::{Price, When};
 use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId};
 use litellm_domain::money::UnitPrice;
 use litellm_domain::router::health::Admission;
-use litellm_domain::router::policy::{CAPTURE_PLACEHOLDER, Endpoint, K8sEndpoint, K8sScheme};
+use litellm_domain::router::policy::{CAPTURE_PLACEHOLDER, Endpoint};
 use litellm_domain::router::select::CandidateFacts;
 use litellm_ports::config::{DeploymentRow, Grantee, ModelGroupRow};
 use litellm_ports::health::HealthKey;
-use litellm_ports::provider::{DeploymentView, Protocol, ProviderId, ProviderRegistry};
+use litellm_ports::provider::{
+    DeploymentView, Protocol, ProviderId, ProviderRegistry, signature_family,
+};
 use rust_decimal::Decimal;
 use url::Url;
 
 use super::RouteRequest;
+use super::load::LocalStats;
 use crate::auth::Principal;
 use crate::bridge::{Bridge, select_target};
 use crate::config::Snapshot;
@@ -38,13 +41,6 @@ impl GroupView<'_> {
             .filter(|row| row.model_group_id == self.row.id && row.enabled)
             .count()
     }
-}
-
-/// The local load figures of one deployment.
-#[derive(Debug, Default, Clone, Copy)]
-pub(super) struct LocalStats {
-    pub(super) in_flight: u64,
-    pub(super) ewma_latency_ms: Option<u64>,
 }
 
 /// One deployment of the group with everything selection needs except its current health.
@@ -138,12 +134,14 @@ fn candidate<'a>(
         .catalog
         .as_deref()
         .and_then(|catalog| catalog.entry(&model));
-    let target =
-        service_url(row).and_then(|url| reachable(providers, row, captured, &url, req.protocol));
+    let (target, family) = match service_url(row) {
+        Some(url) => reachable(providers, row, captured, &url, req.protocol),
+        None => (None, row.provider.clone()),
+    };
     let facts = CandidateFacts {
         deployment: row.id,
         credential: row.credential_id,
-        provider_family: row.provider.clone(),
+        provider_family: family,
         authorized: row.owner_org.is_none_or(|owner| owner == req.principal.org)
             && req
                 .controls
@@ -188,43 +186,36 @@ fn upstream_model(row: &DeploymentRow, captured: Option<&str>) -> String {
 fn service_url(row: &DeploymentRow) -> Option<Cow<'_, Url>> {
     match &row.endpoint {
         Endpoint::Url { base_url } => Some(Cow::Borrowed(base_url)),
-        Endpoint::K8sService(service) => k8s_url(service).map(Cow::Owned),
+        Endpoint::K8sService(service) => service
+            .service_url()
+            .inspect_err(|error| {
+                tracing::error!(%error, service_host = %service.service_host, "k8s service address is not a url");
+            })
+            .ok()
+            .map(Cow::Owned),
     }
 }
 
-fn k8s_url(service: &K8sEndpoint) -> Option<Url> {
-    let scheme = match service.scheme {
-        K8sScheme::Http => "http",
-        K8sScheme::Https => "https",
-    };
-    let raw = format!(
-        "{scheme}://{}:{}{}",
-        service.service_host, service.port, service.path_prefix
-    );
-    Url::parse(&raw)
-        .inspect_err(|error| {
-            tracing::error!(%error, service_host = %service.service_host, "k8s service address is not a url");
-        })
-        .ok()
-}
-
-/// The protocol to call the deployment with and the bridge that gets there, `None` when its
-/// adapter is not registered or neither serves nor bridges the request's protocol.
+/// The protocol to call the deployment with and the bridge that gets there (`None` when its
+/// adapter is not registered or neither serves nor bridges the request's protocol), and the
+/// signature family of the deployment.
 fn reachable(
     providers: &ProviderRegistry,
     row: &DeploymentRow,
     captured: Option<&str>,
     base_url: &Url,
     protocol: Protocol,
-) -> Option<(Protocol, Option<Bridge>)> {
-    let ports = providers.get(&ProviderId(row.provider.clone()))?;
+) -> (Option<(Protocol, Option<Bridge>)>, String) {
     let view = DeploymentView {
         row,
         captured_model: captured,
         base_url,
         provider_params: &row.params.provider,
     };
-    select_target(protocol, ports.provider().capabilities(&view).native)
+    let target = providers
+        .get(&ProviderId(row.provider.clone()))
+        .and_then(|ports| select_target(protocol, ports.provider().capabilities(&view).native));
+    (target, signature_family(&view))
 }
 
 /// Input plus output price of one token, for the `lowest_cost` strategy.

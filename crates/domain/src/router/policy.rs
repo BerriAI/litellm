@@ -326,6 +326,19 @@ fn default_dns_timeout_ms() -> NonZeroU32 {
 }
 
 impl K8sEndpoint {
+    /// The Service address, `scheme://host:port` followed by `path_prefix`: the one place that
+    /// spells it. Pods are chosen behind it by the connection layer.
+    pub fn service_url(&self) -> Result<Url, url::ParseError> {
+        let scheme = match self.scheme {
+            K8sScheme::Http => "http",
+            K8sScheme::Https => "https",
+        };
+        Url::parse(&format!(
+            "{scheme}://{}:{}{}",
+            self.service_host, self.port, self.path_prefix
+        ))
+    }
+
     fn validate(&self) -> Result<(), PolicyError> {
         let is_dns_name = matches!(
             Host::parse(&self.service_host),

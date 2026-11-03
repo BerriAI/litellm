@@ -113,6 +113,36 @@ pub struct DeploymentView<'a> {
     pub provider_params: &'a BTreeMap<String, String>,
 }
 
+/// Providers that serve Anthropic's Claude models beside Anthropic itself.
+const CLAUDE_HOSTS: [&str; 3] = ["bedrock", "bedrock_converse", "vertex_ai"];
+const ANTHROPIC: &str = "anthropic";
+
+/// The family whose thinking signatures a deployment accepts, the one derivation of it (§8.3):
+/// Anthropic's own API and Claude on Bedrock or Vertex AI (a `claude` model or an `anthropic`
+/// publisher parameter) are one family, every other deployment is its provider's own.
+pub fn signature_family(d: &DeploymentView<'_>) -> String {
+    let model = d.captured_model.map_or_else(
+        || d.row.upstream_model.clone(),
+        |captured| {
+            d.row.upstream_model.replace(
+                litellm_domain::router::policy::CAPTURE_PLACEHOLDER,
+                captured,
+            )
+        },
+    );
+    let publisher_is_anthropic = d
+        .provider_params
+        .get("publisher")
+        .is_some_and(|publisher| publisher.eq_ignore_ascii_case(ANTHROPIC));
+    let claude_on_shared_host = CLAUDE_HOSTS.contains(&d.row.provider.as_str())
+        && (publisher_is_anthropic || model.to_ascii_lowercase().contains("claude"));
+    if claude_on_shared_host {
+        ANTHROPIC.to_owned()
+    } else {
+        d.row.provider.clone()
+    }
+}
+
 /// Signs a request with AWS SigV4 (Bedrock, SageMaker).
 pub trait AwsCredentials: Send + Sync {
     fn sign<'a>(
