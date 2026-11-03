@@ -131,6 +131,34 @@ pub fn settle_item_for_end(
     })
 }
 
+/// The settlement item of a response-cache hit on a still reserved operation (§8.5): `ProvenZero`
+/// at amount 0 whose usage event keeps the groups and deployment the cached result came from.
+/// `detail` must be a model-group call marked `cache_hit`.
+pub fn settle_item_cache_hit(
+    op: OperationId,
+    detail: UsageDetail,
+    pricing: &Pricing<'_>,
+) -> Result<SettleItem, BillingError> {
+    if !matches!(
+        detail,
+        UsageDetail::Llm {
+            cache_hit: true,
+            ..
+        }
+    ) {
+        return Err(BillingError::InvalidBatch(
+            "a cache hit settles as a cache-hit model call",
+        ));
+    }
+    Ok(SettleItem {
+        op,
+        event: BillingEvent::CacheHitSettle,
+        usage_detail: detail,
+        cost: zero_cost(pricing),
+        evidence: None,
+    })
+}
+
 /// The settlement item of a cut stream on its evidence (M1): the usage of `partial_usage` (input
 /// reported by the upstream, else `admitted_prompt`; forwarded output times the safety factor)
 /// replaces `detail`'s usage and is priced; the evidence is saved with the settlement.

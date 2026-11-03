@@ -2366,6 +2366,7 @@ name = "litellm-app"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "bytes",
  "futures-util",
  "hex",
  "im",

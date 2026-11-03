@@ -41,6 +41,13 @@ impl GroupView<'_> {
             .filter(|row| row.model_group_id == self.row.id && row.enabled)
             .count()
     }
+
+    /// The deployment `id` if it belongs to the group.
+    pub(super) fn deployment(&self, id: DeploymentId) -> Option<&DeploymentRow> {
+        self.deployments
+            .iter()
+            .find(|row| row.id == id && row.model_group_id == self.row.id)
+    }
 }
 
 /// One deployment of the group with everything selection needs except its current health.

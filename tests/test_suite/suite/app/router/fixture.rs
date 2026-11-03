@@ -49,22 +49,23 @@ use litellm_ports::provider::{
     Capabilities, CostBoundProvider, DeploymentView, FrozenRequest, ParamMatrix, Protocol,
     ProtocolSet, Provider, ProviderId, ProviderPorts, ProviderRegistry,
 };
+use litellm_ports::secrets::KekState;
 use litellm_test_suite::redis::TestRedis;
 use ulid::Ulid;
 use url::Url;
 
 use crate::infra_redis::limiter::connect;
 
-pub(super) fn gid() -> ModelGroupId {
+pub(crate) fn gid() -> ModelGroupId {
     ModelGroupId::new(Ulid::new())
 }
 
-pub(super) fn url(raw: &str) -> Url {
+pub(crate) fn url(raw: &str) -> Url {
     Url::parse(raw).unwrap()
 }
 
 /// A model group's routing settings.
-pub(super) fn settings(routing: RoutingPolicy) -> GroupSettings {
+pub(crate) fn settings(routing: RoutingPolicy) -> GroupSettings {
     GroupSettings {
         admission: GroupAdmission::default(),
         routing,
@@ -73,13 +74,13 @@ pub(super) fn settings(routing: RoutingPolicy) -> GroupSettings {
     }
 }
 
-pub(super) fn routing(edit: impl FnOnce(&mut RoutingPolicy)) -> RoutingPolicy {
+pub(crate) fn routing(edit: impl FnOnce(&mut RoutingPolicy)) -> RoutingPolicy {
     let mut routing = RoutingPolicy::default();
     edit(&mut routing);
     routing
 }
 
-pub(super) fn k8s(scheme: K8sScheme, host: &str) -> Endpoint {
+pub(crate) fn k8s(scheme: K8sScheme, host: &str) -> Endpoint {
     Endpoint::K8sService(K8sEndpoint {
         scheme,
         service_host: host.to_owned(),
@@ -136,7 +137,7 @@ impl CostBoundProvider for Declared {
 }
 
 /// A fixed sequence of draws, cycled.
-pub(super) struct Draws {
+pub(crate) struct Draws {
     values: Vec<u64>,
     next: AtomicUsize,
 }
@@ -158,10 +159,10 @@ impl RandomDraw for Draws {
 }
 
 /// A clock the test sets.
-pub(super) struct FixedClock(Mutex<Timestamp>);
+pub(crate) struct FixedClock(Mutex<Timestamp>);
 
 impl FixedClock {
-    pub(super) fn at_ms(ms: i64) -> Arc<FixedClock> {
+    pub(crate) fn at_ms(ms: i64) -> Arc<FixedClock> {
         Arc::new(FixedClock(Mutex::new(
             Timestamp::from_millisecond(ms).unwrap(),
         )))
@@ -169,7 +170,7 @@ impl FixedClock {
 }
 
 impl FixedClock {
-    pub(super) fn set_ms(&self, ms: i64) {
+    pub(crate) fn set_ms(&self, ms: i64) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) =
             Timestamp::from_millisecond(ms).unwrap();
     }
@@ -182,13 +183,13 @@ impl Clock for FixedClock {
 }
 
 /// The real health store; the flags make single calls fail.
-pub(super) struct FlakyStore {
+pub(crate) struct FlakyStore {
     inner: RedisHealthStore,
-    pub(super) fail_probe: AtomicBool,
-    pub(super) fail_affinity_get: AtomicBool,
-    pub(super) fail_affinity_set: AtomicBool,
-    pub(super) probes: AtomicUsize,
-    pub(super) affinity_reads: AtomicUsize,
+    pub(crate) fail_probe: AtomicBool,
+    pub(crate) fail_affinity_get: AtomicBool,
+    pub(crate) fail_affinity_set: AtomicBool,
+    pub(crate) probes: AtomicUsize,
+    pub(crate) affinity_reads: AtomicUsize,
 }
 
 fn refused<'a, T: Send + 'a>() -> BoxFuture<'a, Result<T, HealthError>> {
@@ -333,25 +334,26 @@ impl CatalogStore for OneCatalog {
 }
 
 /// The rows, adapters and caller of one test, before they are published.
-pub(super) struct World {
-    pub(super) org: OrgId,
-    pub(super) team: TeamId,
-    pub(super) project: Option<ProjectId>,
-    pub(super) allowed: AllowedModels,
-    pub(super) groups: Vec<ModelGroupRow>,
-    pub(super) deployments: Vec<DeploymentRow>,
-    pub(super) org_groups: Vec<ModelGroupRow>,
-    pub(super) org_deployments: Vec<DeploymentRow>,
-    pub(super) grants: Vec<GrantRow>,
-    pub(super) catalog: Option<Vec<u8>>,
-    pub(super) providers: Vec<(&'static str, Vec<Protocol>)>,
-    pub(super) draws: Vec<u64>,
-    pub(super) clock: Arc<dyn Clock>,
+pub(crate) struct World {
+    pub(crate) org: OrgId,
+    pub(crate) team: TeamId,
+    pub(crate) project: Option<ProjectId>,
+    pub(crate) allowed: AllowedModels,
+    pub(crate) groups: Vec<ModelGroupRow>,
+    pub(crate) deployments: Vec<DeploymentRow>,
+    pub(crate) org_groups: Vec<ModelGroupRow>,
+    pub(crate) org_deployments: Vec<DeploymentRow>,
+    pub(crate) grants: Vec<GrantRow>,
+    pub(crate) catalog: Option<Vec<u8>>,
+    pub(crate) providers: Vec<(&'static str, Vec<Protocol>)>,
+    pub(crate) draws: Vec<u64>,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) kek: Option<KekState>,
 }
 
 impl World {
     /// Providers `openai` (chat) and `anthropic` (messages) are registered.
-    pub(super) fn new() -> World {
+    pub(crate) fn new() -> World {
         World {
             org: OrgId::new(Ulid::new()),
             team: TeamId::new(Ulid::new()),
@@ -369,6 +371,7 @@ impl World {
             ],
             draws: vec![0],
             clock: Arc::new(SystemClock),
+            kek: None,
         }
     }
 
@@ -390,13 +393,13 @@ impl World {
     }
 
     /// A global group granted to the caller's organization.
-    pub(super) fn group(&mut self, name: &str, routing: RoutingPolicy) -> ModelGroupId {
+    pub(crate) fn group(&mut self, name: &str, routing: RoutingPolicy) -> ModelGroupId {
         let id = self.ungranted_group(name, routing);
         self.grant(id, Grantee::Org(self.org));
         id
     }
 
-    pub(super) fn ungranted_group(&mut self, name: &str, routing: RoutingPolicy) -> ModelGroupId {
+    pub(crate) fn ungranted_group(&mut self, name: &str, routing: RoutingPolicy) -> ModelGroupId {
         let row = World::row(None, name, ModelGroupKind::Exact, Some(settings(routing)));
         let id = row.id;
         self.groups.push(row);
@@ -404,7 +407,7 @@ impl World {
     }
 
     /// A global wildcard group granted to the caller's organization.
-    pub(super) fn wildcard_group(&mut self, name: &str, wildcard: WildcardPolicy) -> ModelGroupId {
+    pub(crate) fn wildcard_group(&mut self, name: &str, wildcard: WildcardPolicy) -> ModelGroupId {
         let mut group_settings = settings(RoutingPolicy::default());
         group_settings.wildcard = Some(wildcard);
         let row = World::row(None, name, ModelGroupKind::Wildcard, Some(group_settings));
@@ -415,7 +418,7 @@ impl World {
     }
 
     /// A global group whose stored settings do not decode.
-    pub(super) fn unavailable_group(&mut self, name: &str) -> ModelGroupId {
+    pub(crate) fn unavailable_group(&mut self, name: &str) -> ModelGroupId {
         let row = World::row(None, name, ModelGroupKind::Exact, None);
         let id = row.id;
         self.groups.push(row);
@@ -424,7 +427,7 @@ impl World {
     }
 
     /// A private group of the caller's organization (`org = None`) or of another one.
-    pub(super) fn private_group(&mut self, owner: Option<OrgId>, name: &str) -> ModelGroupId {
+    pub(crate) fn private_group(&mut self, owner: Option<OrgId>, name: &str) -> ModelGroupId {
         let owner = owner.unwrap_or(self.org);
         let row = World::row(
             Some(owner),
@@ -437,7 +440,7 @@ impl World {
         id
     }
 
-    pub(super) fn grant(&mut self, group: ModelGroupId, grantee: Grantee) {
+    pub(crate) fn grant(&mut self, group: ModelGroupId, grantee: Grantee) {
         self.grants.push(GrantRow {
             id: GrantId::new(Ulid::new()),
             model_group_id: group,
@@ -446,11 +449,11 @@ impl World {
     }
 
     /// An enabled deployment of a global group at `https://{provider}.example/v1`.
-    pub(super) fn deployment(&mut self, group: ModelGroupId, provider: &str) -> DeploymentId {
+    pub(crate) fn deployment(&mut self, group: ModelGroupId, provider: &str) -> DeploymentId {
         self.deployment_with(group, provider, |_| {})
     }
 
-    pub(super) fn deployment_with(
+    pub(crate) fn deployment_with(
         &mut self,
         group: ModelGroupId,
         provider: &str,
@@ -490,7 +493,7 @@ impl World {
     }
 
     /// Publishes the rows and builds the router over a fresh Redis prefix.
-    pub(super) async fn start(self, case: &str) -> Fx {
+    pub(crate) async fn start(self, case: &str) -> Fx {
         let redis = TestRedis::new(case).unwrap();
         let store = Arc::new(FlakyStore {
             inner: RedisHealthStore::new(connect(&redis).await, KeySpace::new(redis.prefix())),
@@ -539,7 +542,7 @@ impl World {
         }
     }
 
-    async fn publish(&self) -> SnapshotHandle {
+    pub(crate) async fn publish(&self) -> SnapshotHandle {
         let catalog = self
             .catalog
             .as_deref()
@@ -579,7 +582,7 @@ impl World {
                 deployments: self.deployments.clone(),
                 credentials: Vec::new(),
                 active_catalog,
-                kek: None,
+                kek: self.kek.clone(),
             },
             orgs: BTreeMap::from([(self.org, org)]),
         };
@@ -594,7 +597,7 @@ impl World {
         handle
     }
 
-    fn principal(&self) -> Principal {
+    pub(crate) fn principal(&self) -> Principal {
         let facts = |kind: ScopeKind, id: &str, allowed_models: AllowedModels| EntityFacts {
             scope: LimitScope::owner(kind, id),
             policy: None,
@@ -632,32 +635,32 @@ impl World {
 }
 
 /// A started router with its health store and caller.
-pub(super) struct Fx {
-    pub(super) router: Router,
-    pub(super) view: Arc<HealthView>,
-    pub(super) store: Arc<FlakyStore>,
-    pub(super) principal: Principal,
-    pub(super) org: OrgId,
-    pub(super) seen: Arc<Mutex<Vec<String>>>,
-    pub(super) redis: TestRedis,
+pub(crate) struct Fx {
+    pub(crate) router: Router,
+    pub(crate) view: Arc<HealthView>,
+    pub(crate) store: Arc<FlakyStore>,
+    pub(crate) principal: Principal,
+    pub(crate) org: OrgId,
+    pub(crate) seen: Arc<Mutex<Vec<String>>>,
+    pub(crate) redis: TestRedis,
 }
 
 /// What a test asks the router, with the defaults of an unconstrained chat request.
 #[derive(Clone)]
-pub(super) struct Ask {
-    pub(super) group: ResolvedModel,
-    pub(super) protocol: Protocol,
-    pub(super) controls: RoutingControls,
-    pub(super) continuity: Option<litellm_domain::router::ContinuityDomain>,
-    pub(super) affinity: Option<AffinityKey>,
-    pub(super) estimated_tokens: u64,
-    pub(super) budget: RequestBudget,
-    pub(super) tags: Vec<String>,
-    pub(super) region: Option<String>,
-    pub(super) excluded: BTreeSet<DeploymentId>,
+pub(crate) struct Ask {
+    pub(crate) group: ResolvedModel,
+    pub(crate) protocol: Protocol,
+    pub(crate) controls: RoutingControls,
+    pub(crate) continuity: Option<litellm_domain::router::ContinuityDomain>,
+    pub(crate) affinity: Option<AffinityKey>,
+    pub(crate) estimated_tokens: u64,
+    pub(crate) budget: RequestBudget,
+    pub(crate) tags: Vec<String>,
+    pub(crate) region: Option<String>,
+    pub(crate) excluded: BTreeSet<DeploymentId>,
 }
 
-pub(super) fn ask(group: ModelGroupId) -> Ask {
+pub(crate) fn ask(group: ModelGroupId) -> Ask {
     Ask {
         group: ResolvedModel {
             group,
@@ -678,7 +681,7 @@ pub(super) fn ask(group: ModelGroupId) -> Ask {
 }
 
 impl Fx {
-    pub(super) async fn route(
+    pub(crate) async fn route(
         &self,
         ask: &Ask,
     ) -> Result<litellm_app::router::RouteDecision, litellm_app::router::RouterError> {
@@ -700,7 +703,7 @@ impl Fx {
     }
 
     /// An attempt in flight on exactly `deployment`, for the captured model `captured`.
-    pub(super) async fn flight_captured(
+    pub(crate) async fn flight_captured(
         &self,
         group: ModelGroupId,
         deployment: DeploymentId,
@@ -713,18 +716,18 @@ impl Fx {
     }
 
     /// An attempt in flight on exactly `deployment`.
-    pub(super) async fn flight(&self, group: ModelGroupId, deployment: DeploymentId) -> InFlight {
+    pub(crate) async fn flight(&self, group: ModelGroupId, deployment: DeploymentId) -> InFlight {
         let mut pinned = ask(group);
         pinned.controls.deployment_id = Some(deployment);
         self.route(&pinned).await.unwrap().in_flight
     }
 
     /// The deployment a request for `group` is routed to.
-    pub(super) async fn chosen(&self, group: ModelGroupId) -> DeploymentId {
+    pub(crate) async fn chosen(&self, group: ModelGroupId) -> DeploymentId {
         self.route(&ask(group)).await.unwrap().deployment.id
     }
 
-    pub(super) fn key(&self, deployment: DeploymentId) -> HealthKey {
+    pub(crate) fn key(&self, deployment: DeploymentId) -> HealthKey {
         HealthKey {
             deployment,
             captured: None,
@@ -733,7 +736,7 @@ impl Fx {
     }
 
     /// Cools `deployment` down for `cooldown_ms` through the store, the way a 429 does.
-    pub(super) async fn cool(&self, deployment: DeploymentId, cooldown_ms: u64) {
+    pub(crate) async fn cool(&self, deployment: DeploymentId, cooldown_ms: u64) {
         use litellm_domain::router::cooldown::{FailureClass, MinuteStats};
         use litellm_ports::health::FailureSample;
         self.store
@@ -758,11 +761,11 @@ impl Fx {
             .unwrap();
     }
 
-    pub(super) async fn state(&self, deployment: DeploymentId) -> HealthState {
+    pub(crate) async fn state(&self, deployment: DeploymentId) -> HealthState {
         self.store.snapshot(&[self.key(deployment)]).await.unwrap()[0]
     }
 
-    pub(super) fn outcome(
+    pub(crate) fn outcome(
         &self,
         group: ModelGroupId,
         failure: Option<(Option<u16>, UpstreamErrorClass)>,
@@ -781,24 +784,24 @@ impl Fx {
     }
 }
 
-pub(super) fn credential() -> CredentialId {
+pub(crate) fn credential() -> CredentialId {
     CredentialId::new(Ulid::new())
 }
 
 /// A request budget that ends `ms` from now on the system clock.
-pub(super) fn within(ms: u64) -> RequestBudget {
+pub(crate) fn within(ms: u64) -> RequestBudget {
     RequestBudget {
         deadline_ms: now_ms().saturating_add(ms),
     }
 }
 
-pub(super) fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     u64::try_from(Timestamp::now().as_millisecond()).unwrap()
 }
 
 /// Waits until the current UTC minute has at least `left_ms` left, so a test that counts a
 /// minute's usage does not straddle the reset.
-pub(super) async fn away_from_minute_end(left_ms: u64) {
+pub(crate) async fn away_from_minute_end(left_ms: u64) {
     while 60_000 - now_ms() % 60_000 < left_ms {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

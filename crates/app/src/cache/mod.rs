@@ -1,0 +1,359 @@
+//! The authorized exact response cache (design §8.5, ADR-015): entries are shared per team and
+//! canonical request, but every hit is re-authorized for the asking principal against the
+//! current configuration before any content leaves the cache. L1 holds plaintext entries in
+//! process memory, L2 holds ciphertext sealed under the team data key.
+
+pub mod key;
+
+use std::fmt;
+use std::future::Future;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use litellm_domain::ids::{DeploymentId, ModelGroupId, OperationId, TeamId};
+use litellm_domain::usage::Usage;
+use litellm_domain::usage::detail::UsageDetail;
+use litellm_ports::billing::{BillingError, SettleItem};
+use litellm_ports::cache::{CacheEntry, CacheError, CacheKey, CacheStore};
+use litellm_ports::clock::Clock;
+use litellm_ports::provider::Protocol;
+use litellm_ports::secrets::{Envelope, TeamDekRepo};
+use serde::{Deserialize, Serialize};
+
+use crate::auth::Principal;
+use crate::billing::{Pricing, settle_item_cache_hit};
+use crate::config::SnapshotHandle;
+use crate::router::{group_cache_ttl, origin_authorized};
+use crate::secrets::TeamSealer;
+use key::cache_key;
+
+/// Where a cached result came from: the group asked for, the group that served it, the
+/// deployment that produced it, and every group the path from the first to the last needed
+/// authorization for (the requested group, each fallback tried and the serving group).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheProvenance {
+    pub requested_group: ModelGroupId,
+    pub served_group: ModelGroupId,
+    pub deployment: DeploymentId,
+    pub provider: String,
+    pub authorized_groups: Vec<ModelGroupId>,
+}
+
+/// A reusable inference result before output plugins: the body, the usage of the call that
+/// produced it (for rate-limit token settlement) and its provenance. `Debug` omits the body.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedResponse {
+    pub provenance: CacheProvenance,
+    pub usage: Usage,
+    pub body: serde_json::Value,
+}
+
+impl fmt::Debug for CachedResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedResponse")
+            .field("provenance", &self.provenance)
+            .field("usage", &self.usage)
+            .field("body", &"<redacted>")
+            .finish()
+    }
+}
+
+impl CachedResponse {
+    /// The settlement of a hit on a reserved operation: zero cost, `cache_hit`, with the groups
+    /// and deployment the result was produced by (§8.5). The metered usage is zero; the tokens
+    /// of [`CachedResponse::usage`] go to the rate limiter, not to the ledger.
+    pub fn settle_item(
+        &self,
+        op: OperationId,
+        pricing: &Pricing<'_>,
+    ) -> Result<SettleItem, BillingError> {
+        settle_item_cache_hit(
+            op,
+            UsageDetail::Llm {
+                requested_group: self.provenance.requested_group,
+                served_group: self.provenance.served_group,
+                deployment: self.provenance.deployment,
+                provider: self.provenance.provider.clone(),
+                usage: Usage::default(),
+                cache_hit: true,
+            },
+            pricing,
+        )
+    }
+}
+
+/// The cache-relevant view of one request.
+#[derive(Debug, Clone, Copy)]
+pub struct CacheRequest<'a> {
+    pub protocol: Protocol,
+    pub group: ModelGroupId,
+    pub captured: Option<&'a str>,
+    pub routing_version: u64,
+    pub plugin_policy_version: u64,
+    pub normalized: &'a serde_json::Value,
+    /// The request carries its own upstream credentials (BYOK): such a request neither reads
+    /// nor writes the cache.
+    pub byok: bool,
+}
+
+/// Request-level cache controls (A.3.13.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheControls {
+    /// Do not read the cache.
+    pub no_cache: bool,
+    /// Do not write the cache.
+    pub no_store: bool,
+    /// Lifetime of the written entry; never longer than the group's.
+    pub ttl: Option<NonZeroU32>,
+    /// Accept only an entry written at most this many seconds ago.
+    pub max_age: Option<NonZeroU32>,
+}
+
+/// Why a lookup did not produce a hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissReason {
+    /// The request carries its own credentials.
+    Byok,
+    /// The request asked not to read the cache.
+    NoCache,
+    /// The group does not cache, or the principal may not use it.
+    NotEnabled,
+    NotFound,
+    /// The entry is older than the request accepts.
+    TooOld,
+    /// The entry has no usable provenance, or it is not the one of the requested group.
+    NoProvenance,
+    /// The principal or the current configuration no longer authorizes the entry's origin.
+    Unauthorized,
+    /// The L2 value cannot be opened with the team key.
+    Undecryptable,
+    /// The stored bytes do not decode to a cached response.
+    Corrupt,
+    StoreUnavailable,
+}
+
+/// The outcome of a lookup.
+#[derive(Debug)]
+pub enum CacheDecision {
+    Hit {
+        entry: Box<CachedResponse>,
+        served_group: ModelGroupId,
+        deployment: DeploymentId,
+    },
+    Miss(MissReason),
+}
+
+/// The response cache over an L1 and an L2 store.
+pub struct ResponseCache<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> {
+    l1: Arc<L1>,
+    l2: Arc<L2>,
+    sealer: Arc<TeamSealer<E, R>>,
+    snapshot: SnapshotHandle,
+    clock: Arc<dyn Clock>,
+}
+
+impl<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> ResponseCache<L1, L2, E, R> {
+    pub fn new(
+        l1: Arc<L1>,
+        l2: Arc<L2>,
+        sealer: Arc<TeamSealer<E, R>>,
+        snapshot: SnapshotHandle,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        ResponseCache {
+            l1,
+            l2,
+            sealer,
+            snapshot,
+            clock,
+        }
+    }
+
+    /// The entry for `req` if `p` may be served it: the group caches, the request does not opt
+    /// out, the entry is young enough, and every group on the entry's path and its deployment
+    /// are authorized for `p` by the current snapshot. Anything else is a miss that returns no
+    /// content.
+    pub async fn lookup(
+        &self,
+        p: &Principal,
+        req: &CacheRequest<'_>,
+        controls: &CacheControls,
+    ) -> CacheDecision {
+        if req.byok {
+            return CacheDecision::Miss(MissReason::Byok);
+        }
+        if controls.no_cache {
+            return CacheDecision::Miss(MissReason::NoCache);
+        }
+        if group_cache_ttl(&self.snapshot.load(), p, req.group).is_none() {
+            return CacheDecision::Miss(MissReason::NotEnabled);
+        }
+        let key = request_key(p.team, req);
+        let stored = match self.read(&key).await {
+            Ok(Some(stored)) => stored,
+            Ok(None) => return CacheDecision::Miss(MissReason::NotFound),
+            Err(reason) => return CacheDecision::Miss(reason),
+        };
+        if self.older_than(&stored, controls.max_age) {
+            return CacheDecision::Miss(MissReason::TooOld);
+        }
+        let entry: CachedResponse = match serde_json::from_slice(&stored.payload) {
+            Ok(entry) => entry,
+            Err(_) => {
+                tracing::warn!(team = %p.team, group = %req.group, "cache entry does not decode");
+                return CacheDecision::Miss(MissReason::Corrupt);
+            }
+        };
+        self.authorize(p, req, entry)
+    }
+
+    /// Runs `commit` (the ledger settlement of the call) and, only when it succeeds, writes
+    /// `response` to the cache; a failed commit leaves no entry. A failed cache write is logged
+    /// and does not change the committed result (§8.5).
+    pub async fn store_after_commit<T, F, Err>(
+        &self,
+        p: &Principal,
+        req: &CacheRequest<'_>,
+        controls: &CacheControls,
+        response: &CachedResponse,
+        commit: F,
+    ) -> Result<T, Err>
+    where
+        F: Future<Output = Result<T, Err>>,
+    {
+        let committed = commit.await?;
+        self.store(p, req, controls, response).await;
+        Ok(committed)
+    }
+
+    fn authorize(
+        &self,
+        p: &Principal,
+        req: &CacheRequest<'_>,
+        entry: CachedResponse,
+    ) -> CacheDecision {
+        let origin = &entry.provenance;
+        let complete = origin.requested_group == req.group
+            && origin.authorized_groups.contains(&origin.requested_group)
+            && origin.authorized_groups.contains(&origin.served_group);
+        if !complete {
+            return CacheDecision::Miss(MissReason::NoProvenance);
+        }
+        let allowed = origin_authorized(
+            &self.snapshot.load(),
+            p,
+            &origin.authorized_groups,
+            origin.served_group,
+            origin.deployment,
+        );
+        if !allowed {
+            tracing::info!(team = %p.team, group = %req.group, served = %origin.served_group, "cache entry is not authorized for the caller");
+            return CacheDecision::Miss(MissReason::Unauthorized);
+        }
+        CacheDecision::Hit {
+            served_group: origin.served_group,
+            deployment: origin.deployment,
+            entry: Box::new(entry),
+        }
+    }
+
+    fn older_than(&self, stored: &CacheEntry, max_age: Option<NonZeroU32>) -> bool {
+        let Some(max_age) = max_age else {
+            return false;
+        };
+        let now_ms = u64::try_from(self.clock.now().as_millisecond()).unwrap_or(0);
+        now_ms.saturating_sub(stored.stored_at_ms) > u64::from(max_age.get()) * 1000
+    }
+
+    /// The plaintext entry at `key`: L1 first, then L2, whose hit is opened with the team key
+    /// and copied into L1 for the lifetime it has left.
+    async fn read(&self, key: &CacheKey) -> Result<Option<CacheEntry>, MissReason> {
+        if let Some(entry) = self.l1.get(key).await.map_err(|e| store_miss(&e))? {
+            return Ok(Some(entry));
+        }
+        let Some(sealed) = self.l2.get(key).await.map_err(|e| store_miss(&e))? else {
+            return Ok(None);
+        };
+        let plain = match self
+            .sealer
+            .open(key.team, &key.digest, &sealed.payload)
+            .await
+        {
+            Ok(plain) => plain,
+            Err(error) => {
+                tracing::warn!(team = %key.team, %error, "cache entry cannot be opened with the team key");
+                return Err(MissReason::Undecryptable);
+            }
+        };
+        let entry = CacheEntry {
+            payload: Bytes::copy_from_slice(&plain),
+            ..sealed
+        };
+        if let Err(error) = self.l1.put(key, entry.clone()).await {
+            tracing::warn!(%error, "cache entry not copied to L1");
+        }
+        Ok(Some(entry))
+    }
+
+    async fn store(
+        &self,
+        p: &Principal,
+        req: &CacheRequest<'_>,
+        controls: &CacheControls,
+        response: &CachedResponse,
+    ) {
+        if req.byok || controls.no_store {
+            return;
+        }
+        let Some(group_ttl) = group_cache_ttl(&self.snapshot.load(), p, req.group) else {
+            return;
+        };
+        let payload = match serde_json::to_vec(response) {
+            Ok(payload) => payload,
+            Err(error) => {
+                tracing::error!(%error, "cache entry does not encode");
+                return;
+            }
+        };
+        let key = request_key(p.team, req);
+        let entry = |payload: Vec<u8>| CacheEntry {
+            payload: Bytes::from(payload),
+            stored_at_ms: u64::try_from(self.clock.now().as_millisecond()).unwrap_or(0),
+            ttl_s: controls.ttl.map_or(group_ttl, |ttl| ttl.min(group_ttl)),
+        };
+        match self.sealer.seal(p.team, &key.digest, &payload).await {
+            Ok(sealed) => {
+                if let Err(error) = self.l2.put(&key, entry(sealed)).await {
+                    tracing::warn!(team = %p.team, %error, "cache entry not written to L2");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(team = %p.team, %error, "cache entry cannot be sealed, not written to L2");
+            }
+        }
+        if let Err(error) = self.l1.put(&key, entry(payload)).await {
+            tracing::warn!(team = %p.team, %error, "cache entry not written to L1");
+        }
+    }
+}
+
+fn request_key(team: TeamId, req: &CacheRequest<'_>) -> CacheKey {
+    cache_key(
+        team,
+        req.protocol,
+        req.group,
+        req.captured,
+        req.routing_version,
+        req.plugin_policy_version,
+        req.normalized,
+    )
+}
+
+fn store_miss(error: &CacheError) -> MissReason {
+    tracing::warn!(%error, "cache store read failed");
+    match error {
+        CacheError::Corrupt => MissReason::Corrupt,
+        CacheError::Unavailable | CacheError::Backend(_) => MissReason::StoreUnavailable,
+    }
+}
