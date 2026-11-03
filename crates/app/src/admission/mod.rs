@@ -541,7 +541,7 @@ where
     stop.drop_guard()
 }
 
-type Cleanup = Box<dyn FnOnce(bool) + Send>;
+type Cleanup = Box<dyn FnOnce(bool) + Send + Sync>;
 
 /// One admitted request: its limiter grants, permits and operations. Finish it with
 /// [`AdmissionService::settle`] or [`AdmissionService::abandon`]; dropping it unfinished releases
