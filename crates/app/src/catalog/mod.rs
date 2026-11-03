@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use litellm_domain::cost::catalog::{CatalogDocument, CatalogEntry};
 use litellm_domain::cost::version::PriceVersion;
-use litellm_ports::provider::{PriceLookup, ProviderId};
+use litellm_ports::config::DeploymentRow;
+use litellm_ports::provider::{PriceLookup, ProviderId, upstream_model_of};
 
 use crate::config::SnapshotHandle;
 
@@ -56,4 +57,22 @@ impl PriceLookup for SnapshotPrices {
             .cloned()
             .map(Arc::new)
     }
+}
+
+/// Whether the catalog prices `captured` as served by `deployment`, the one test behind
+/// `catalog_only` (§8.4.2.2): the request path refuses a model it fails and `/v1/models` lists
+/// only models it holds.
+pub fn prices_capture(
+    catalog: Option<&CatalogDocument>,
+    deployment: &DeploymentRow,
+    captured: &str,
+) -> bool {
+    catalog.is_some_and(|catalog| {
+        lookup(
+            catalog,
+            &deployment.provider,
+            &upstream_model_of(deployment, Some(captured)),
+        )
+        .is_some()
+    })
 }

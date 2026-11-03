@@ -179,6 +179,10 @@ pub use partitions::{
     DEFAULT_AHEAD_MONTHS, DEFAULT_MONTH_MARGIN, DEFAULT_RETENTION_MONTHS, PartitionMaintenance,
 };
 
+mod backfill;
+
+pub use backfill::PriceBackfill;
+
 // Key lifecycle and PTU fixed-cost accrual (design §8.16; plan Task 22).
 mod key_lifecycle;
 mod ptu;

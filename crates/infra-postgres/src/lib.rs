@@ -19,6 +19,7 @@ pub mod listener;
 pub mod models;
 pub mod partitions;
 pub mod pools;
+pub mod pricing;
 pub mod revision;
 pub mod schema;
 pub mod seed;

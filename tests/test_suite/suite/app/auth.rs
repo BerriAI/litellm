@@ -57,7 +57,7 @@ const MASTER: &str = "master-break-glass-test-key-000000001";
 
 /// The real repository, counting `by_hash` round trips (the lookups that reach PostgreSQL).
 #[derive(Clone)]
-pub(super) struct CountingRepo {
+pub(crate) struct CountingRepo {
     inner: PgPrincipalRepo,
     lookups: Arc<AtomicUsize>,
 }

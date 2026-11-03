@@ -42,7 +42,7 @@ use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp, Ti
 use crate::auth::{Principal, resolve_requested_model};
 use crate::billing::settle_item_mock;
 use crate::cache::{CacheDecision, CacheRequest, MissReason};
-use crate::catalog::lookup;
+use crate::catalog::{lookup, prices_capture};
 use crate::config::Snapshot;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
@@ -602,13 +602,7 @@ fn check_wildcard(
     }
     let priced = group_deployments(snapshot, p, row.id)
         .iter()
-        .any(|deployment| {
-            snapshot.catalog.as_deref().is_some_and(|catalog| {
-                catalog
-                    .entry(&upstream_model_of(deployment, Some(captured)))
-                    .is_some()
-            })
-        });
+        .any(|deployment| prices_capture(snapshot.catalog.as_deref(), deployment, captured));
     if priced {
         Ok(())
     } else {

@@ -7,6 +7,7 @@ use litellm_ports::provider::{Protocol, UpstreamError};
 
 use crate::admission::AdmissionFailure;
 use crate::auth::AuthError;
+use crate::bridge::BridgeError;
 use crate::plugins::PluginRejection;
 use crate::router::RouterError;
 
@@ -32,6 +33,9 @@ pub enum AppError {
     Upstream(#[from] UpstreamError),
     #[error(transparent)]
     Plugin(#[from] PluginRejection),
+    /// The request cannot be bridged to the target protocol (a client error).
+    #[error(transparent)]
+    Bridge(#[from] BridgeError),
     /// A blocking `during_call` plugin was stopped before its verdict, so the verdict cannot be
     /// attributed to one plugin (E-T18-1).
     #[error("a plugin check did not complete")]
@@ -57,12 +61,25 @@ impl AppError {
     /// request metrics use it; the HTTP mapping of plan Task 24 must agree.
     pub fn is_client_fault(&self) -> bool {
         match self {
-            AppError::Auth(_)
-            | AppError::Control(_)
+            AppError::Control(_)
             | AppError::InvalidRequest { .. }
             | AppError::ModelNotFound
-            | AppError::Plugin(_)
+            | AppError::Bridge(_)
             | AppError::Cancelled => true,
+            AppError::Auth(error) => match error {
+                AuthError::Unauthenticated
+                | AuthError::Throttled { .. }
+                | AuthError::Forbidden
+                | AuthError::Conflict
+                | AuthError::Validation(_)
+                | AuthError::LicenseRequired { .. }
+                | AuthError::CsrfFailed => true,
+                AuthError::NotReady | AuthError::Persistence(_) | AuthError::Unavailable => false,
+            },
+            AppError::Plugin(PluginRejection::Rejected { status, .. }) => {
+                (400..500).contains(status)
+            }
+            AppError::Plugin(PluginRejection::RequiresReauthorization { .. }) => true,
             AppError::Admission(failure) => failure.to_domain().is_some(),
             AppError::Routing(error) => {
                 matches!(
