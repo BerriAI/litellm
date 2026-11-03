@@ -19,12 +19,12 @@ use litellm_domain::identity::provider::{
 use litellm_domain::identity::scim::{
     GROUP_SCHEMA, ScimChange, ScimError, ScimFilter, ScimGroup, USER_SCHEMA, apply_group_patch,
     apply_user_patch, destructive_count, diff_group, diff_user, parse_filter, parse_group,
-    parse_patch, parse_token, parse_user, render_token, token_expires_at,
+    parse_patch, parse_token, parse_user, parse_user_with, render_token, token_expires_at,
 };
 use litellm_domain::ids::{
     EventId, IdentityProviderId, ScimGroupId, ScimTokenId, TeamId, UserId, UserIdentityId,
 };
-use litellm_domain::keys::{KeyFormatError, KeyHash, hash_matches, hash_token};
+use litellm_domain::keys::{KeyFormatError, hash_token};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::limits::LimitPoint;
 use litellm_ports::clock::{Clock, IdGen, SecretRng};
@@ -320,10 +320,7 @@ where
             .token_lookup(&parsed.hash.0)
             .await?
             .ok_or_else(ScimHttpError::unauthorized)?;
-        if !hash_matches(&KeyHash(row.token_hash), &parsed.hash)
-            || row.revoked
-            || row.expires_at <= self.clock.now()
-        {
+        if row.revoked || row.expires_at <= self.clock.now() {
             return Err(ScimHttpError::unauthorized());
         }
         let loaded = self
@@ -580,8 +577,8 @@ where
         id: &str,
         body: &Value,
     ) -> Result<ScimReply, ScimHttpError> {
-        let new = parse_user(body)?;
         let current = self.repo.get_user(&caller.ctx, parse_user_id(id)?).await?;
+        let new = parse_user_with(body, current.active())?;
         let change = diff_user(&current.scim_user(), &new);
         self.apply_user_change(caller, current, change).await
     }

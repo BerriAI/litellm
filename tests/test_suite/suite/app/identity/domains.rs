@@ -1510,6 +1510,14 @@ impl Rig {
             accepted: Ulid::new(),
         };
         sqlx::query!(
+            "UPDATE users SET managed_by_provider_id = $2 WHERE id = ANY($1)",
+            &[to_uuid(from.ulid()), to_uuid(into.ulid())][..],
+            to_uuid(provider.ulid())
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query!(
             "INSERT INTO scim_external_ids (provider_id, resource_type, external_id, resource_id)
              VALUES ($1, 'User', $2, $3)",
             to_uuid(provider.ulid()),

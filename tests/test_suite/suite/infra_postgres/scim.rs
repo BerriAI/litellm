@@ -10,16 +10,18 @@ use litellm_app::UlidGen;
 use litellm_domain::authz::Role;
 use litellm_domain::identity::mapping::RoleSync;
 use litellm_domain::identity::provider::{GuardConfig, ProviderKind};
-use litellm_domain::identity::scim::ScimUser;
-use litellm_domain::ids::{EventId, IdentityProviderId, ScimTokenId, UserId, UserIdentityId};
+use litellm_domain::identity::scim::{GroupChange, ScimGroup, ScimUser};
+use litellm_domain::ids::{
+    EventId, IdentityProviderId, ScimGroupId, ScimTokenId, TeamId, UserId, UserIdentityId,
+};
 use litellm_domain::license::limits::LimitPoint;
 use litellm_infra_postgres::identity::PgIdentityRepo;
 use litellm_infra_postgres::ids::to_uuid;
-use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
+use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
 use litellm_infra_postgres::scim::PgScimRepo;
 use litellm_ports::identity::{
-    GuardRequest, IdentityRepo, NewProvider, NewScimToken, NewScimUser, ProviderDraft,
-    ProviderMode, ScimContext, ScimRepo, ScimRepoError, ScimTokenError,
+    GuardRequest, IdentityRepo, NewProvider, NewScimGroup, NewScimToken, NewScimUser,
+    ProviderDraft, ProviderMode, ScimContext, ScimRepo, ScimRepoError, ScimTokenError,
 };
 use litellm_ports::license::LimitContext;
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
@@ -58,12 +60,19 @@ fn limit(point: LimitPoint) -> LimitContext {
 }
 
 async fn harness(case: &str) -> Harness {
+    harness_with(case, test_pool_sizes().admin).await
+}
+
+async fn harness_with(case: &str, admin: u32) -> Harness {
     let db = TestDb::fresh(case).unwrap();
     let pool = db.pool().await.unwrap();
     let pools = PgPools::connect(&PoolsConfig {
         url: SecretValue::new(db.url()),
         read_replica_url: None,
-        sizes: test_pool_sizes(),
+        sizes: PoolSizes {
+            admin,
+            ..test_pool_sizes()
+        },
         acquire_timeout: Duration::from_secs(30),
         analytics_statement_timeout: Duration::from_secs(30),
         application_name: "litellm-test-scim-repo".to_owned(),
@@ -212,11 +221,6 @@ async fn token_lookup_stamps_last_used_at_once_a_minute() {
             (found.id, found.provider, found.revoked),
             (row.id, h.provider, false)
         );
-        assert_eq!(found.token_hash, [7; 32]);
-        assert!(
-            !format!("{found:?}").contains("token_hash"),
-            "the hash stays out of Debug"
-        );
         let first = h.last_used_us(row.id).await.unwrap();
 
         h.repo.token_lookup(&[7; 32]).await.unwrap().unwrap();
@@ -313,6 +317,102 @@ async fn concurrent_deactivations_stop_at_the_guard_threshold() {
         let state = h.repo.guard_state(h.provider, &ctx.guard, now).await.unwrap();
         assert_eq!(state.in_window, 5);
         assert!(state.tripped_at.is_some());
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn guard_user_and_group_writes_do_not_deadlock() {
+    bounded(async {
+        let h = harness_with("scim_repo_lock_order", 8).await;
+        let ctx = h.ctx(100);
+        let mut users = Vec::new();
+        for i in 0..6 {
+            let new = NewScimUser {
+                id: UserId::new(Ulid::new()),
+                identity: UserIdentityId::new(Ulid::new()),
+                user: ScimUser {
+                    user_name: format!("d{i}@example.test"),
+                    external_id: None,
+                    display_name: None,
+                    active: true,
+                },
+            };
+            h.repo
+                .create_user(&audit(), &ctx, &new, &limit(LimitPoint::ScimProvision))
+                .await
+                .unwrap();
+            users.push(new.id);
+        }
+        let new = NewScimGroup {
+            id: ScimGroupId::new(Ulid::new()),
+            team: TeamId::new(Ulid::new()),
+            group: ScimGroup {
+                display_name: "g".to_owned(),
+                external_id: None,
+                members: users.iter().copied().collect(),
+            },
+        };
+        let group = h
+            .repo
+            .create_group(&audit(), &ctx, &new, &limit(LimitPoint::CreateTeamScim))
+            .await
+            .unwrap()
+            .id;
+
+        let now = Timestamp::now();
+        let guard = || GuardRequest {
+            now,
+            alert: EventId::new(Ulid::new()),
+        };
+        let all = users
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        let deactivations = users.iter().rev().map(|user| {
+            let (repo, ctx) = (&h.repo, &ctx);
+            let request = guard();
+            async move {
+                repo.deactivate_user(
+                    &audit(),
+                    ctx,
+                    *user,
+                    &limit(LimitPoint::ScimReactivate),
+                    &request,
+                )
+                .await
+                .map(drop)
+            }
+        });
+        let group_writes = (0..12).map(|i| {
+            let (repo, ctx, all) = (&h.repo, &ctx, &all);
+            let request = guard();
+            async move {
+                let change = if i % 2 == 0 {
+                    GroupChange {
+                        remove: all.clone(),
+                        ..GroupChange::default()
+                    }
+                } else {
+                    GroupChange {
+                        add: all.clone(),
+                        ..GroupChange::default()
+                    }
+                };
+                repo.update_group(&audit(), ctx, group, &change, &request)
+                    .await
+                    .map(drop)
+            }
+        });
+        let results = join_all(
+            deactivations
+                .map(futures_util::FutureExt::boxed)
+                .chain(group_writes.map(futures_util::FutureExt::boxed)),
+        )
+        .await;
+        let failed: Vec<_> = results.iter().filter(|r| r.is_err()).collect();
+        assert!(failed.is_empty(), "{failed:?}");
         h.close().await;
     })
     .await;

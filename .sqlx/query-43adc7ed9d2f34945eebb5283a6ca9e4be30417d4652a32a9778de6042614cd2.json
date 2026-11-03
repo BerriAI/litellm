@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM scim_external_ids WHERE resource_type = 'User' AND resource_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "43adc7ed9d2f34945eebb5283a6ca9e4be30417d4652a32a9778de6042614cd2"
+}

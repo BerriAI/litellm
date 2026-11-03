@@ -2967,8 +2967,8 @@ mod scim {
         DEFAULT_TOKEN_TTL, GroupChange, GroupFacts, GuardDecision, GuardWindow, MAX_TOKEN_TTL,
         PatchKind, ScimChange, ScimError, ScimFilter, ScimUser, ScimUserChange, apply_group_patch,
         apply_user_patch, destructive_count, diff_group, diff_user, guard_admit, guard_threshold,
-        parse_filter, parse_group, parse_patch, parse_token, parse_user, render_token,
-        scim_desired_grants, token_expires_at, validate_user_name,
+        parse_filter, parse_group, parse_patch, parse_token, parse_user, parse_user_with,
+        render_token, scim_desired_grants, token_expires_at, validate_user_name,
     };
     use litellm_domain::ids::{IdentityProviderId, OrgId, RoleMappingId, TeamId, UserId};
     use litellm_domain::keys::{parse_key, render_key};
@@ -3268,6 +3268,12 @@ mod scim {
             "externalId": "ext-1"
         });
         let user = parse_user(&body).unwrap();
+        assert!(
+            !parse_user_with(&body, false).unwrap().active,
+            "an absent active keeps the default"
+        );
+        let explicit = json!({"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"], "userName": "a@example.com", "active": true});
+        assert!(parse_user_with(&explicit, false).unwrap().active);
         assert_eq!(user.user_name, "isaac.brock@example.com");
         assert_eq!(user.display_name.as_deref(), Some("Isaac Brock"));
         assert!(user.active, "active defaults to true");
