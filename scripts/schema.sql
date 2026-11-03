@@ -36,7 +36,8 @@ CREATE TABLE users (
   password_hash text, password_changed_at timestamptz, managed_by_provider_id uuid,   -- P6；外键在身份块
   platform_role_granted_by_provider_id uuid,   -- P6；外键在身份块；仅 IdP 角色同步授予的平台角色有值
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
-  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
+  CHECK (platform_role_granted_by_provider_id IS NULL OR platform_role IS NOT NULL)
 );
 CREATE UNIQUE INDEX users_email_live ON users (lower(email)) WHERE deleted_at IS NULL;
 CREATE TABLE projects (
