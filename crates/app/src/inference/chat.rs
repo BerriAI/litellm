@@ -3,9 +3,12 @@
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::controls::MockControls;
 use litellm_ports::provider::{Call, CallResult, FrozenBody, Protocol, ProviderPorts};
-use litellm_protocol::chat;
+use litellm_protocol::{chat, sse};
 use serde_json::json;
 
+use litellm_domain::router::commit::EventKind;
+
+use super::stream::{inject_include_usage, strip_usage_chunk};
 use super::{CallEndpoint, MOCK_TEXT};
 
 pub struct ChatEndpoint;
@@ -15,6 +18,7 @@ impl CallEndpoint for ChatEndpoint {
     type Resp = chat::Response;
     type Chunk = chat::Chunk;
     const PROTOCOL: Protocol = Protocol::Chat;
+    const DONE: Option<&'static [u8]> = Some(sse::DONE);
 
     fn model(req: &chat::Request) -> &str {
         &req.model
@@ -87,6 +91,61 @@ impl CallEndpoint for ChatEndpoint {
         call: Call<'a, chat::Request>,
     ) -> Option<CallResult<'a, chat::Response, chat::Chunk>> {
         ports.chat.as_ref().map(|port| port.chat(call))
+    }
+
+    fn kind(chunk: &chat::Chunk) -> EventKind {
+        if chunk.carries_content() {
+            EventKind::Content
+        } else if chunk.choices.is_empty() {
+            if chunk.usage.value().is_some() {
+                EventKind::Usage
+            } else {
+                EventKind::Meta
+            }
+        } else {
+            EventKind::Meta
+        }
+    }
+
+    fn event_name(_: &chat::Chunk) -> Option<String> {
+        None
+    }
+
+    fn generated_text(chunk: &chat::Chunk, out: &mut String) {
+        chunk.choices.iter().for_each(|choice| {
+            let delta = &choice.delta;
+            [delta.content.value(), delta.refusal.value()]
+                .into_iter()
+                .flatten()
+                .chain(delta.reasoning_content.as_ref())
+                .for_each(|text| out.push_str(text));
+            delta.tool_calls.iter().flatten().for_each(|call| {
+                call.function.iter().for_each(|function| {
+                    [function.name.as_ref(), function.arguments.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .for_each(|text| out.push_str(text));
+                });
+            });
+        });
+    }
+
+    fn observed_input(_: &chat::Chunk) -> Option<u64> {
+        None
+    }
+
+    fn requested_usage(req: &chat::Request) -> bool {
+        req.stream_options
+            .as_ref()
+            .is_some_and(|options| options.include_usage == Some(true))
+    }
+
+    fn inject_usage(req: &mut chat::Request) {
+        inject_include_usage(req);
+    }
+
+    fn strip_usage(chunk: chat::Chunk) -> Option<chat::Chunk> {
+        strip_usage_chunk(chunk)
     }
 
     fn mock_response(

@@ -3,7 +3,7 @@
 //! the model fixtures and published through the real reloader, the router over the real Redis
 //! health store, and compat adapters whose upstream is always a closed port or a `FaultProxy`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -221,6 +221,8 @@ struct Admission {
     window: Window,
     /// How many settlements are answered with `Retry` before the real one runs.
     retries: Arc<AtomicU64>,
+    /// The items every settlement was asked to write.
+    settled: Arc<Mutex<Vec<SettleItem>>>,
 }
 
 impl CallAdmission for Admission {
@@ -292,6 +294,10 @@ impl CallAdmission for Admission {
                 },
             )))));
         }
+        self.settled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(items.iter().cloned());
         self.inner.settle(t, items, actual_tokens)
     }
 
@@ -369,6 +375,7 @@ pub(in crate::app) struct Rig {
     pub(in crate::app) cache_slot: Arc<Mutex<Option<CachedResponse>>>,
     pub(in crate::app) cache_reuse: Arc<AtomicBool>,
     pub(in crate::app) settle_retries: Arc<AtomicU64>,
+    pub(in crate::app) settled: Arc<Mutex<Vec<SettleItem>>>,
     pub(in crate::app) health: Arc<HealthView>,
     pub(in crate::app) sealer: Arc<KeyRingSealer>,
     pub(in crate::app) plans: Arc<Mutex<Vec<CallPlan>>>,
@@ -460,6 +467,7 @@ impl Rig {
         let cache_slot = Arc::new(Mutex::new(None));
         let cache_reuse = Arc::new(AtomicBool::new(false));
         let settle_retries = Arc::new(AtomicU64::new(0));
+        let settled = Arc::new(Mutex::new(Vec::new()));
         let sealer = {
             let mut material = [0u8; 32];
             rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut material);
@@ -486,6 +494,7 @@ impl Rig {
                 delay: Arc::clone(&admit_delay),
                 window: Arc::clone(&admit_window),
                 retries: Arc::clone(&settle_retries),
+                settled: Arc::clone(&settled),
             }),
             router,
             cache: Arc::new(SeenCache {
@@ -523,6 +532,7 @@ impl Rig {
             cache_slot,
             cache_reuse,
             settle_retries,
+            settled,
             health,
             stack,
             plans,
@@ -824,6 +834,69 @@ pub(in crate::app) struct StubChat {
     pub(in crate::app) pause: AtomicBool,
     pub(in crate::app) entered: tokio::sync::Notify,
     pub(in crate::app) release: tokio::sync::Notify,
+    /// The streams the next streaming calls return, one script per call; a call with no script
+    /// left gets [`default_script`]. The items are typed chunks the test chooses, only to drive
+    /// the repository's commit point, settlement and ending (same D2 exception as above).
+    pub(in crate::app) scripts: Mutex<VecDeque<Vec<Scripted>>>,
+    /// How many upstream streams were dropped, which is what cancelling the upstream amounts to.
+    pub(in crate::app) dropped: Arc<AtomicUsize>,
+    /// Whether the deployment declares `stream_options` among its parameters.
+    pub(in crate::app) stream_options: AtomicBool,
+}
+
+/// One step of a scripted upstream stream.
+pub(in crate::app) enum Scripted {
+    Chunk(Value),
+    Usage(litellm_domain::usage::Usage),
+    Fail(litellm_ports::provider::UpstreamError),
+    /// The upstream goes silent here and stays open.
+    Stall,
+}
+
+/// Counts the stream it lives in once that is dropped.
+struct DropCount(Arc<AtomicUsize>);
+
+impl Drop for DropCount {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A chat chunk of the given choice delta.
+pub(in crate::app) fn delta(delta: Value) -> Scripted {
+    Scripted::Chunk(json!({
+        "id": "stub-1", "object": "chat.completion.chunk", "created": 1, "model": "stub",
+        "choices": [{"index": 0, "delta": delta}],
+    }))
+}
+
+pub(in crate::app) fn finish() -> Scripted {
+    Scripted::Chunk(json!({
+        "id": "stub-1", "object": "chat.completion.chunk", "created": 1, "model": "stub",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+    }))
+}
+
+/// The usage-only chunk an OpenAI-shaped upstream sends when it was asked for usage.
+pub(in crate::app) fn usage_chunk(prompt: u64, completion: u64) -> Scripted {
+    Scripted::Chunk(json!({
+        "id": "stub-1", "object": "chat.completion.chunk", "created": 1, "model": "stub",
+        "choices": [],
+        "usage": {"prompt_tokens": prompt, "completion_tokens": completion,
+                  "total_tokens": prompt + completion},
+    }))
+}
+
+/// A whole answer: the role chunk, one text chunk, the finish chunk, the usage chunk and the
+/// usage the adapter reports at the end.
+pub(in crate::app) fn default_script(usage: &litellm_domain::usage::Usage) -> Vec<Scripted> {
+    vec![
+        delta(json!({"role": "assistant", "content": ""})),
+        delta(json!({"content": "hello"})),
+        finish(),
+        usage_chunk(usage.input_uncached, usage.output_text),
+        Scripted::Usage(usage.clone()),
+    ]
 }
 
 impl Default for StubChat {
@@ -842,6 +915,9 @@ impl Default for StubChat {
             pause: AtomicBool::new(false),
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
+            scripts: Mutex::new(VecDeque::new()),
+            dropped: Arc::new(AtomicUsize::new(0)),
+            stream_options: AtomicBool::new(true),
         }
     }
 }
@@ -882,7 +958,14 @@ impl litellm_ports::provider::Provider for StubChat {
             native: [litellm_ports::provider::Protocol::Chat]
                 .into_iter()
                 .collect(),
-            params: litellm_ports::provider::ParamMatrix::default(),
+            params: litellm_ports::provider::ParamMatrix {
+                supported: self
+                    .stream_options
+                    .load(Ordering::SeqCst)
+                    .then(|| "stream_options".to_owned())
+                    .into_iter()
+                    .collect(),
+            },
             usage_source: BTreeMap::new(),
             max_batch: None,
             tokenizer: None,
@@ -911,6 +994,60 @@ impl litellm_ports::provider::CostBoundProvider for StubChat {
     }
 }
 
+impl StubChat {
+    /// The next scripted stream.
+    fn stream(
+        &self,
+    ) -> litellm_ports::provider::Outcome<
+        litellm_protocol::chat::Response,
+        litellm_protocol::chat::Chunk,
+    > {
+        use futures_util::StreamExt;
+        let script = self
+            .scripts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or_else(|| default_script(&self.usage));
+        let stalls = script.iter().any(|step| matches!(step, Scripted::Stall));
+        let items: Vec<_> = script
+            .into_iter()
+            .take_while(|step| !matches!(step, Scripted::Stall))
+            .map(|step| match step {
+                Scripted::Chunk(value) => serde_json::from_value(value)
+                    .map(litellm_ports::provider::StreamItem::Event)
+                    .map_err(|_| stub_failure()),
+                Scripted::Usage(usage) => Ok(litellm_ports::provider::StreamItem::Usage(usage)),
+                Scripted::Fail(error) => Err(error),
+                Scripted::Stall => Err(stub_failure()),
+            })
+            .collect();
+        let guard = DropCount(Arc::clone(&self.dropped));
+        let tail = if stalls {
+            futures_util::stream::pending().boxed()
+        } else {
+            futures_util::stream::empty().boxed()
+        };
+        let stream = futures_util::stream::iter(items)
+            .chain(tail)
+            .map(move |item| {
+                let _alive = &guard;
+                item
+            });
+        litellm_ports::provider::Outcome::Stream(stream.boxed())
+    }
+}
+
+fn stub_failure() -> litellm_ports::provider::UpstreamError {
+    litellm_ports::provider::UpstreamError {
+        class: litellm_domain::router::UpstreamErrorClass::Server,
+        status: None,
+        provider_code: None,
+        retry_after: None,
+        sent: false,
+    }
+}
+
 impl litellm_ports::provider::ChatProvider for StubChat {
     fn chat<'a>(
         &'a self,
@@ -932,6 +1069,9 @@ impl litellm_ports::provider::ChatProvider for StubChat {
             .clone();
         if let Some(failure) = failure {
             return Box::pin(std::future::ready(Err(failure)));
+        }
+        if call.request.stream == Some(true) {
+            return Box::pin(std::future::ready(Ok(self.stream())));
         }
         let response = serde_json::from_value(json!({
             "id": "stub-1", "object": "chat.completion", "created": 1, "model": call.request.model,

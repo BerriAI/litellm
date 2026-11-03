@@ -23,7 +23,7 @@ use super::rig::{Edit, Rig, STUB, base_of, binding, chat, closed_base};
 use crate::app::admission::e2e::Setup;
 use crate::support::bounded;
 
-const PRICED_MODEL: &str = "gpt-4o";
+pub(super) const PRICED_MODEL: &str = "gpt-4o";
 
 fn quick(edit: impl FnOnce(&mut RoutingPolicy)) -> GroupPolicy {
     let mut routing = RoutingPolicy::default();
@@ -37,7 +37,7 @@ fn quick(edit: impl FnOnce(&mut RoutingPolicy)) -> GroupPolicy {
 }
 
 /// What the stub's usage costs under the catalog row of the priced model.
-fn expected_cost(rig: &Rig) -> Money {
+pub(super) fn expected_cost(rig: &Rig) -> Money {
     let snapshot = rig.stack.running.handle.load();
     let entry = snapshot
         .catalog
@@ -64,7 +64,9 @@ fn expected_cost(rig: &Rig) -> Money {
 }
 
 fn answer(body: &ResponseBody<litellm_app::inference::ChatEndpoint>) -> Value {
-    let ResponseBody::Complete(response) = body;
+    let ResponseBody::Complete(response) = body else {
+        panic!("a complete response was expected");
+    };
     serde_json::to_value(response).unwrap()["choices"][0]["message"]["content"].clone()
 }
 
@@ -374,8 +376,11 @@ async fn request_credential_failures_do_not_cool_down_the_shared_deployment() {
         let plain_deployment = rig
             .deployment(plain, STUB, closed_base(), PRICED_MODEL)
             .await;
-        rig.deployment(plain, STUB, closed_base(), PRICED_MODEL).await;
-        rig.deployment_with(own, STUB, closed_base(), PRICED_MODEL, &opt_in())
+        let other_plain = rig
+            .deployment(plain, STUB, closed_base(), PRICED_MODEL)
+            .await;
+        let other_byok = rig
+            .deployment_with(own, STUB, closed_base(), PRICED_MODEL, &opt_in())
             .await;
         rig.publish().await;
         let mut limited = upstream_failure(429);
@@ -394,15 +399,25 @@ async fn request_credential_failures_do_not_cool_down_the_shared_deployment() {
             captured: None,
             org: Some(rig.stack.fx.org),
         };
-        assert!(
-            matches!(rig.health.state(&state(plain_deployment)).await, HealthState::CoolingDown { .. }),
-            "the control: a failure with the platform credential cools the deployment down"
-        );
+        let mut cooling = 0;
+        for deployment in [plain_deployment, other_plain] {
+            let cools = matches!(
+                rig.health.state(&state(deployment)).await,
+                HealthState::CoolingDown { .. }
+            );
+            cooling += usize::from(cools);
+        }
         assert_eq!(
-            rig.health.state(&state(byok_deployment)).await,
-            HealthState::Healthy,
-            "the caller's own key must not cool the shared deployment"
+            cooling, 1,
+            "the control: a failure with the platform credential cools the deployment that served it"
         );
+        for deployment in [byok_deployment, other_byok] {
+            assert_eq!(
+                rig.health.state(&state(deployment)).await,
+                HealthState::Healthy,
+                "the caller's own key must not cool the shared deployment"
+            );
+        }
         rig.close().await;
     })
     .await;
