@@ -14,10 +14,12 @@ use litellm_app::auth::AuthError;
 use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::ops::{ReadinessHandle, ReadyStatus};
+use litellm_domain::authz::{Role, RoleScope};
 use litellm_util::secret::SecretValue;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 
+use crate::auth::credentials;
 use crate::error::ErrorProtocol;
 use crate::inference::{Http, fail, traced};
 
@@ -191,13 +193,54 @@ impl DrainState {
     }
 }
 
+/// The `X-Drain-Token` of the request is the configured token, compared in constant time.
+fn token_matches(headers: &http::HeaderMap, expected: &SecretValue) -> bool {
+    headers
+        .get(DRAIN_TOKEN_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|token| SecretValue::new(token) == *expected)
+}
+
+/// Who may read the operational counters: the holder of the drain token, or a caller with
+/// platform administrative scope. An ordinary tenant key may not: the counters are the instance's, not
+/// the tenant's.
+async fn operator<A: ApiAuthentication + 'static>(
+    http: &Http<A>,
+    parts: &http::request::Parts,
+    route: &str,
+) -> Result<(), AppError> {
+    if http
+        .edge
+        .drain_token
+        .as_ref()
+        .is_some_and(|expected| token_matches(&parts.headers, expected))
+    {
+        return Ok(());
+    }
+    let creds = credentials(&parts.headers)?;
+    let ctx = http.context(parts, route)?;
+    let actor = http
+        .svc
+        .auth
+        .authenticate_admin(creds.as_ref(), &ctx)
+        .await?;
+    let platform_admin = actor.subject.grants.iter().any(|grant| {
+        grant.role == Role::PlatformAdmin && matches!(grant.scope, RoleScope::Platform)
+    });
+    if platform_admin {
+        Ok(())
+    } else {
+        Err(AppError::Auth(AuthError::Forbidden))
+    }
+}
+
 async fn backlog<A: ApiAuthentication + 'static>(
     State(http): State<Arc<Http<A>>>,
     req: Request,
 ) -> Response {
     let (parts, _) = req.into_parts();
-    traced(&http, &parts.headers, BACKLOG_PATH, async {
-        if let Err(error) = http.authenticate(&parts, BACKLOG_PATH).await {
+    traced(&http, &parts.headers, BACKLOG_PATH, |_| async {
+        if let Err(error) = operator(&http, &parts, BACKLOG_PATH).await {
             return fail(&error, ErrorProtocol::OpenAi);
         }
         let counts = http.edge.drain.backlog();
@@ -218,8 +261,8 @@ async fn shared_status<A: ApiAuthentication + 'static>(
     req: Request,
 ) -> Response {
     let (parts, _) = req.into_parts();
-    traced(&http, &parts.headers, SHARED_STATUS_PATH, async {
-        if let Err(error) = http.authenticate(&parts, SHARED_STATUS_PATH).await {
+    traced(&http, &parts.headers, SHARED_STATUS_PATH, |_| async {
+        if let Err(error) = operator(&http, &parts, SHARED_STATUS_PATH).await {
             return fail(&error, ErrorProtocol::OpenAi);
         }
         let report = http.edge.shared_status.report().await;
@@ -243,15 +286,11 @@ async fn drain<A: ApiAuthentication + 'static>(
     req: Request,
 ) -> Response {
     let (parts, _) = req.into_parts();
-    traced(&http, &parts.headers, DRAIN_PATH, async {
+    traced(&http, &parts.headers, DRAIN_PATH, |_| async {
         let Some(expected) = &http.edge.drain_token else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        let presented = parts
-            .headers
-            .get(DRAIN_TOKEN_HEADER)
-            .and_then(|value| value.to_str().ok());
-        if !presented.is_some_and(|token| SecretValue::new(token) == *expected) {
+        if !token_matches(&parts.headers, expected) {
             return fail(
                 &AppError::Auth(AuthError::Unauthenticated),
                 ErrorProtocol::OpenAi,
@@ -275,7 +314,7 @@ async fn drain<A: ApiAuthentication + 'static>(
 }
 
 /// `GET /health/backlog`, `/health/drain` and `/health/shared-status` (D34), mounted by the
-/// inference router.
+/// inference router. `backlog` and `shared-status` need the drain token or administrative scope.
 pub(crate) fn inference_health<A: ApiAuthentication + 'static>() -> Router<Arc<Http<A>>> {
     Router::new()
         .route(BACKLOG_PATH, get(backlog::<A>))

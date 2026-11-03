@@ -169,9 +169,13 @@ async fn backlog_counts() {
         .await;
         site.stub_group("alpha").await;
         let key = site.key().to_owned();
+        let ops = site.app_with(Arc::clone(&site.drain), Some(TOKEN), Duration::from_secs(1));
         let backlog = || {
-            let req = request("GET", "/health/backlog", Some(&key), Body::empty());
-            send(&site.app, req)
+            let req = with_headers(
+                request("GET", "/health/backlog", None, Body::empty()),
+                &[("x-drain-token", TOKEN)],
+            );
+            send(&ops, req)
         };
 
         let (status, headers, _) = send(
@@ -179,12 +183,17 @@ async fn backlog_counts() {
             request("GET", "/health/backlog", None, Body::empty()),
         )
         .await;
-        assert_eq!(
-            status,
-            StatusCode::UNAUTHORIZED,
-            "the route needs an inference key"
-        );
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert!(header_of(&headers, "x-request-id").starts_with("req_"));
+        let (status, _, _) = send(
+            &site.app,
+            request("GET", "/health/backlog", Some(&key), Body::empty()),
+        )
+        .await;
+        assert!(
+            [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN].contains(&status),
+            "an ordinary tenant key does not read the instance's counters: {status}"
+        );
         assert_eq!(
             json_of(&backlog().await.2),
             json!({"in_flight_requests": 0, "admitted_requests": 0, "rejected_requests": 0})
@@ -237,9 +246,13 @@ async fn shared_status_reports_redis() {
             .await;
         site.rig.publish().await;
         let key = site.key().to_owned();
+        let ops = site.app_with(Arc::clone(&site.drain), Some(TOKEN), Duration::from_secs(1));
         let status_of = || {
-            let req = request("GET", "/health/shared-status", Some(&key), Body::empty());
-            send(&site.app, req)
+            let req = with_headers(
+                request("GET", "/health/shared-status", None, Body::empty()),
+                &[("x-drain-token", TOKEN)],
+            );
+            send(&ops, req)
         };
 
         let (status, _, _) = send(
@@ -248,6 +261,15 @@ async fn shared_status_reports_redis() {
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = send(
+            &site.app,
+            request("GET", "/health/shared-status", Some(&key), Body::empty()),
+        )
+        .await;
+        assert!(
+            [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN].contains(&status),
+            "an ordinary tenant key does not read the instance's status: {status}"
+        );
 
         site.readiness_writer.set_redis(RedisHealth::Up);
         trip(&site, cooling, 60_000).await;
