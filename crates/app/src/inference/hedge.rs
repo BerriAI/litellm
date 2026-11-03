@@ -12,7 +12,6 @@ use litellm_domain::admission::models::ResolvedModel;
 use litellm_domain::ids::{DeploymentId, ModelGroupId};
 use litellm_domain::router::commit::AttemptState;
 use litellm_domain::router::policy::Hedge;
-use litellm_ports::provider::UpstreamError;
 use tokio_util::sync::CancellationToken;
 
 use super::CallEndpoint;
@@ -36,8 +35,10 @@ type Finished<E> = (usize, Result<AttemptEnd<E>, AppError>);
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// Runs one round of hedged attempts of `target`, `first` being the attempt already routed
     /// and admitted. Returns the attempt that committed first; when none did, the failure of the
-    /// first attempt that failed (every deployment tried is left in `excluded`), or the error
-    /// that ended an attempt for good.
+    /// last attempt that failed (every deployment tried is left in `excluded`), or the error that
+    /// ended an attempt for good. A loser is cancelled through its own token and awaited, and a
+    /// token that is already cancelled wins the race against anything the loser had ready, so
+    /// a loser never comes back open.
     pub(super) async fn run_hedged(
         &self,
         f: &Frozen<E>,
@@ -50,13 +51,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let path = st.path.clone();
         let max = usize::try_from(hedge.max_parallel).unwrap_or(usize::MAX);
         let delay = Duration::from_millis(hedge.hedge_delay_ms);
+        let round = CancellationToken::new();
         let mut running = FuturesUnordered::new();
         let mut tokens: BTreeMap<usize, CancellationToken> = BTreeMap::new();
         let mut states: BTreeMap<usize, AttemptState> = BTreeMap::new();
-        let mut served: BTreeMap<usize, Served<E>> = BTreeMap::new();
-        let mut failures: Vec<(usize, UpstreamError, DeploymentId)> = Vec::new();
-        let mut fatal: Option<AppError> = None;
-        let mut order = 0u64;
+        let mut result: Result<AttemptEnd<E>, AppError> =
+            Err(AppError::Internal("no hedged attempt ran"));
+        let mut ended_for_good = false;
+        let mut won: Option<Served<E>> = None;
         let mut ready = Some(first);
         let mut next_at: Option<tokio::time::Instant> = None;
         loop {
@@ -67,7 +69,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 tokens.insert(index, token.clone());
                 states.insert(index, AttemptState::Buffering);
                 running.push(
-                    self.hedged_attempt(f, target, &path, index, token, launch)
+                    self.hedged_attempt(f, target, &path, index, (token, round.clone()), launch)
                         .boxed(),
                 );
                 next_at = (tokens.len() < max).then(|| tokio::time::Instant::now() + delay);
@@ -77,61 +79,42 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             }
             tokio::select! {
                 biased;
-                Some((index, ended)) = running.next() => {
-                    match ended {
-                        Ok(AttemptEnd::Served(attempt)) => {
-                            states.insert(index, AttemptState::Committed { order });
-                            order += 1;
-                            served.insert(index, attempt);
-                        }
-                        Ok(AttemptEnd::Failed { error, deployment }) => {
-                            states.insert(index, AttemptState::Failed);
-                            failures.push((index, error, deployment));
-                        }
-                        Err(error) => {
-                            states.insert(index, AttemptState::Failed);
-                            fatal.get_or_insert(error);
-                        }
-                    }
-                    if Hedge::winner(&Self::slice(&states)).is_some() {
+                Some((index, ended)) = running.next() => match ended {
+                    Ok(AttemptEnd::Served(attempt)) => {
+                        states.insert(index, AttemptState::Committed { order: 0 });
+                        won = Some(attempt);
                         break;
                     }
-                }
+                    Ok(AttemptEnd::Failed { error, deployment }) => {
+                        states.insert(index, AttemptState::Failed);
+                        if !ended_for_good {
+                            result = Ok(AttemptEnd::Failed { error, deployment });
+                        }
+                    }
+                    Err(error) => {
+                        states.insert(index, AttemptState::Failed);
+                        if !ended_for_good {
+                            result = Err(error);
+                            ended_for_good = true;
+                        }
+                    }
+                },
                 () = wait_until(next_at) => {
                     next_at = None;
                     ready = self.hedge_launch(f, target, st, excluded).await;
                 }
             }
         }
-        let states = Self::slice(&states);
-        if let Some(winner) = Hedge::winner(&states) {
-            let losers = Hedge::losers_to_cancel(&states);
-            tokens
-                .iter()
-                .filter(|(index, _)| losers.contains(index))
-                .for_each(|(_, token)| token.cancel());
-            while let Some((index, ended)) = running.next().await {
-                if let Ok(AttemptEnd::Served(attempt)) = ended {
-                    served.insert(index, attempt);
-                }
-            }
-            let won = served.remove(&winner);
-            for (_, unused) in served {
-                self.settle_unused_served(f, unused).await;
-            }
-            return won
-                .map(AttemptEnd::Served)
-                .ok_or(AppError::Internal("the winning attempt is missing"));
-        }
-        if let Some(error) = fatal {
-            return Err(error);
-        }
-        failures.sort_by_key(|(index, ..)| *index);
-        failures
-            .into_iter()
-            .next()
-            .map(|(_, error, deployment)| AttemptEnd::Failed { error, deployment })
-            .ok_or(AppError::Internal("a hedged round ended without a result"))
+        let Some(won) = won else {
+            return result;
+        };
+        let losers = Hedge::losers_to_cancel(&Self::slice(&states));
+        tokens
+            .iter()
+            .filter(|(index, _)| losers.contains(index))
+            .for_each(|(_, token)| token.cancel());
+        while running.next().await.is_some() {}
+        Ok(AttemptEnd::Served(won))
     }
 
     /// The states of the attempts in the order they started, which is what `Hedge` indexes.
@@ -139,13 +122,16 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         states.values().copied().collect()
     }
 
+    /// One attempt of the round. `tokens` are its own stop token and the round's token: a
+    /// blocking `during_call` plugin that rejects cancels the round's, and with it the upstream
+    /// of every attempt in flight.
     async fn hedged_attempt(
         &self,
         f: &Frozen<E>,
         target: &ResolvedModel,
         path: &[ModelGroupId],
         index: usize,
-        token: CancellationToken,
+        (token, round): (CancellationToken, CancellationToken),
         launch: Launch,
     ) -> Finished<E> {
         let Launch {
@@ -156,6 +142,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let stop = Stop {
             token: &token,
             abort_open: true,
+            upstream: Some(&round),
         };
         let ended = self
             .run_attempt(
@@ -174,8 +161,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     }
 
     /// The next hedged attempt: routed to a deployment not tried yet and admitted on its own. A
-    /// request budget that is spent, a client that left, no deployment left or an admission that
-    /// refuses (budget, rate limit) means no further attempt, not a failed call.
+    /// request budget that is spent, no deployment left or an admission that refuses (budget,
+    /// rate limit) means no further attempt, not a failed call.
     async fn hedge_launch(
         &self,
         f: &Frozen<E>,
@@ -183,7 +170,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         st: &mut DriveState,
         excluded: &mut BTreeSet<DeploymentId>,
     ) -> Option<Launch> {
-        if Instant::now() >= f.deadline || f.cancel.is_cancelled() {
+        if Instant::now() >= f.deadline {
             return None;
         }
         let decision = match self.route_open(f, target, st, excluded, None).await {
@@ -203,13 +190,6 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 tracing::debug!(event = "hedge_attempt_not_admitted", %error);
                 None
             }
-        }
-    }
-
-    async fn settle_unused_served(&self, f: &Frozen<E>, unused: Served<E>) {
-        match unused {
-            Served::Stream(success) => self.settle_unused_stream(f, *success).await,
-            Served::Complete(success) => self.settle_unused(f, *success).await,
         }
     }
 }

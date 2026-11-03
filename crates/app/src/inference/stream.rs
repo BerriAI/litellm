@@ -1103,22 +1103,6 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         }
     }
 
-    /// Settles a stream that opened but is not served (a hedged call's loser): its upstream is
-    /// dropped first, and nothing of it reached the client.
-    pub(super) async fn settle_unused_stream(&self, f: &Frozen<E>, success: StreamSuccess<E>) {
-        let StreamSuccess {
-            live, target, feed, ..
-        } = success;
-        let evidence = feed.evidence(0, PartialReason::ClientCancelled);
-        drop(feed);
-        let spent = self
-            .settle_attempt(f, &target, live, Ending::Partial(evidence), None)
-            .await;
-        if let Err(error) = spent.billed {
-            tracing::error!(event = "unused_attempt_settlement_failed", %error);
-        }
-    }
-
     /// Writes the closing frames of a stream and records the request.
     async fn end_stream(
         &self,

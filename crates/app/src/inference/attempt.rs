@@ -88,6 +88,10 @@ pub(super) enum AttemptEnd<E: CallEndpoint> {
 pub(super) struct Stop<'a> {
     pub(super) token: &'a CancellationToken,
     pub(super) abort_open: bool,
+    /// The token a blocking `during_call` plugin cancels, shared by the attempts of a hedged round
+    /// (the plugin chain follows only the latest attempt); each attempt's upstream token is its
+    /// child. `None`: the attempt's own.
+    pub(super) upstream: Option<&'a CancellationToken>,
 }
 
 /// How one group (the requested one or a fallback) ended.
@@ -262,6 +266,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                         Stop {
                             token: &f.cancel,
                             abort_open: false,
+                            upstream: None,
                         },
                     )
                     .await?
@@ -568,10 +573,15 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             return Err(error.into());
         }
         let started = Instant::now();
-        let upstream_cancel = CancellationToken::new();
+        let upstream_cancel = stop
+            .upstream
+            .map_or_else(CancellationToken::new, CancellationToken::child_token);
         if !svc.plugins.is_empty() {
+            let plugin_stop = stop
+                .upstream
+                .map_or_else(|| upstream_cancel.clone(), Clone::clone);
             f.chain
-                .during_call(std::sync::Arc::clone(&f.view), upstream_cancel.clone());
+                .during_call(std::sync::Arc::clone(&f.view), plugin_stop);
         }
         let Some(result) = self
             .open_upstream(f, target, &prepared, attempt, &upstream_cancel, stop)
@@ -936,38 +946,6 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             headers,
             body: ResponseBody::Complete(body),
         })
-    }
-
-    /// Settles a completed attempt whose response is not served (a hedged call's loser): the
-    /// upstream ran it to the end, so it settles on its own usage.
-    pub(super) async fn settle_unused(&self, f: &Frozen<E>, success: Success<E>) {
-        let Success {
-            usage,
-            ticket,
-            admitted,
-            served,
-            deployment,
-            fallback,
-            ..
-        } = success;
-        let item = match self.completion_item(f, admitted, &deployment, served, &usage, fallback) {
-            Ok(item) => item,
-            Err(error) => {
-                tracing::error!(event = "unused_attempt_settlement_failed", %error);
-                let target = ResolvedModel {
-                    group: served,
-                    captured: f.requested.captured.clone(),
-                };
-                self.settle_cancelled(f, &target, ticket, admitted, &deployment, fallback)
-                    .await;
-                return;
-            }
-        };
-        if let Err(error) =
-            settle_with_retries(&*self.svc.admission, ticket, vec![item], tokens_of(&usage)).await
-        {
-            tracing::error!(event = "unused_attempt_settlement_failed", %error);
-        }
     }
 
     /// Commits the settlement and, when the result is reusable, writes it to the cache after

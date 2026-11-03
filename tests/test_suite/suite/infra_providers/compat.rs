@@ -2081,3 +2081,111 @@ async fn a_messages_stream_needs_message_stop() {
     ));
     assert!(cut_error(&messages_stream(cut).await).is_none());
 }
+
+async fn completions_stream(wire: Vec<u8>) -> Items<completions::Chunk> {
+    let (addr, server) = serve_sse(wire).await;
+    let adapter = adapter("fireworks_ai");
+    let row = row(
+        "fireworks_ai",
+        &format!("http://{addr}/v1"),
+        "m",
+        DeploymentParams::default(),
+    );
+    let base = base_of(&row);
+    let view = DeploymentView {
+        row: &row,
+        captured_model: None,
+        base_url: &base,
+        provider_params: &row.params.provider,
+    };
+    let creds = adapter
+        .credentials_for(Some(SpecProtocol::TextCompletion), &SecretValue::new(KEY))
+        .unwrap();
+    let span = tracing::Span::none();
+    let request =
+        serde_json::from_value(json!({"model": "m", "prompt": "hi", "stream": true})).unwrap();
+    let outcome = adapter
+        .complete(call(request, &view, &creds, &span))
+        .await
+        .unwrap();
+    let litellm_ports::provider::Outcome::Stream(stream) = outcome else {
+        panic!("a stream was expected");
+    };
+    let items = futures_util::StreamExt::collect(stream).await;
+    server.abort();
+    items
+}
+
+async fn responses_stream(wire: Vec<u8>) -> Items<responses::StreamEvent> {
+    let (addr, server) = serve_sse(wire).await;
+    let adapter = adapter("xai");
+    let row = row(
+        "xai",
+        &format!("http://{addr}/v1"),
+        "m",
+        DeploymentParams::default(),
+    );
+    let base = base_of(&row);
+    let view = DeploymentView {
+        row: &row,
+        captured_model: None,
+        base_url: &base,
+        provider_params: &row.params.provider,
+    };
+    let creds = adapter
+        .credentials_for(Some(SpecProtocol::Responses), &SecretValue::new(KEY))
+        .unwrap();
+    let span = tracing::Span::none();
+    let request =
+        serde_json::from_value(json!({"model": "m", "input": "hi", "stream": true})).unwrap();
+    let outcome = adapter
+        .responses(call(request, &view, &creds, &span))
+        .await
+        .unwrap();
+    let litellm_ports::provider::Outcome::Stream(stream) = outcome else {
+        panic!("a stream was expected");
+    };
+    let items = futures_util::StreamExt::collect(stream).await;
+    server.abort();
+    items
+}
+
+fn completion_event(text: &str, finish: Option<&str>) -> Vec<u8> {
+    sse_event(
+        None,
+        json!({"id": "c", "object": "text_completion", "created": 1, "model": "m",
+               "choices": [{"index": 0, "text": text, "finish_reason": finish}]}),
+    )
+}
+
+#[tokio::test]
+async fn a_completions_stream_needs_its_finish_reason() {
+    let cut = completion_event("par", None);
+    let items = completions_stream(cut.clone()).await;
+    assert_eq!(
+        cut_error(&items).map(|e| e.class),
+        Some(UpstreamErrorClass::Connection)
+    );
+    let mut finished = cut;
+    finished.extend(completion_event("", Some("stop")));
+    assert!(cut_error(&completions_stream(finished).await).is_none());
+}
+
+#[tokio::test]
+async fn a_responses_stream_needs_a_terminal_event() {
+    let delta = sse_event(
+        Some("response.output_text.delta"),
+        json!({"type": "response.output_text.delta", "delta": "hi"}),
+    );
+    let items = responses_stream(delta.clone()).await;
+    assert_eq!(
+        cut_error(&items).map(|e| e.class),
+        Some(UpstreamErrorClass::Connection)
+    );
+    let mut completed = delta;
+    completed.extend(sse_event(
+        Some("response.completed"),
+        json!({"type": "response.completed", "response": {"id": "r", "status": "completed"}}),
+    ));
+    assert!(cut_error(&responses_stream(completed).await).is_none());
+}

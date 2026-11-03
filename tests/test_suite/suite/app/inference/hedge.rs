@@ -18,7 +18,7 @@ use litellm_domain::router::policy::Hedge;
 use litellm_test_suite::tenant::GroupPolicy;
 use serde_json::json;
 
-use super::rig::{Rig, STUB, Scripted, closed_base, default_script, delta, finish};
+use super::rig::{Edit, Rig, STUB, Scripted, binding, closed_base, default_script, delta, finish};
 use super::stream::{
     DONE, all_frames, basis_of, body_of, evidence_of, overloaded, quick, settled_operations,
     streamed, written,
@@ -142,7 +142,7 @@ async fn later_attempt_that_commits_first_wins_and_the_loser_is_dropped_then_set
 async fn a_loser_that_fails_first_does_not_fail_the_call() {
     bounded(async {
         let mut rig = Rig::open("hedge_loser_fails", Setup::default()).await;
-        stub_group(&mut rig, "steady", hedged(2, 50), 2).await;
+        stub_group(&mut rig, "steady", hedged(3, 50), 2).await;
         rig.stub.scripts.lock().unwrap().extend([
             failing_after(Duration::from_millis(300)),
             silent_for(Duration::from_millis(900)),
@@ -258,6 +258,11 @@ async fn a_request_that_turns_hedging_off_runs_one_attempt() {
         let response = rig.call(body, &[]).await.unwrap();
         all_frames(body_of(response)).await;
         assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            rig.plans.lock().unwrap().len(),
+            1,
+            "no second admission was asked"
+        );
         rig.close().await;
     })
     .await;
@@ -313,6 +318,61 @@ async fn plain_hedged_call_serves_the_first_response_and_abandons_the_other() {
             1,
             "the abandoned attempt is settled without evidence"
         );
+        assert_eq!(open_state(&rig).await, (0, 0));
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn no_attempt_starts_after_the_request_budget_is_spent() {
+    bounded(async {
+        let mut rig = Rig::open("hedge_deadline", Setup::default()).await;
+        stub_group(&mut rig, "late", hedged(2, 1_500), 2).await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(silent_for(Duration::from_millis(2_000)));
+        let mut body = streamed("late");
+        body["litellm"] = json!({"timeout": 1, "num_retries": 0});
+        let response = rig.call(body, &[]).await.unwrap();
+        let frames = all_frames(body_of(response)).await;
+        assert!(
+            frames.iter().any(|frame| frame.contains("hello")),
+            "{frames:?}"
+        );
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(rig.plans.lock().unwrap().len(), 1, "no admission was asked");
+        settled_operations(&rig, 1).await;
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_blocking_during_call_rejection_cancels_every_attempt_in_flight() {
+    bounded(async {
+        let mut rig = Rig::open_full(
+            "hedge_during",
+            Setup::default(),
+            false,
+            vec![binding(Edit::RejectDuringLate)],
+        )
+        .await;
+        stub_group(&mut rig, "guarded", hedged(2, 50), 2).await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .extend([slow_then_cut(), slow_then_cut()]);
+        let outcome = rig.call(streamed("guarded"), &[]).await;
+        assert!(matches!(outcome, Err(AppError::Plugin(_))), "{outcome:?}");
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(rig.stub.dropped.load(Ordering::SeqCst), 2);
+        assert_eq!(rig.stack.in_state("settled").await, 2);
         assert_eq!(open_state(&rig).await, (0, 0));
         rig.close().await;
     })
