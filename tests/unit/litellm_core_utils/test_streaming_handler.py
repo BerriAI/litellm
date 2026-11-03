@@ -13339,3 +13339,62 @@ async def test_a_bridged_chat_follow_up_round_that_fails_drops_the_fixed_margin_
 
     (logged_prompt, logged_completion, logged_cost), = recorder.billed
     assert row == pytest.approx((logged_prompt, logged_completion, logged_cost - fixed_margin))
+
+
+def test_reasoning_only_prefix_keeps_fallback_eligible(logging_obj: Logging):
+    """Regression (#49795): a stream that emitted reasoning deltas only —
+    nothing the client can use — must stay pre-first-chunk for the restart
+    decision, so a mid-stream failure still triggers the Router fallback."""
+    from litellm.exceptions import MidStreamFallbackError
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    def _raise_rate_limit(**kwargs):
+        raise VertexAIError(status_code=429, message="Resource exhausted.", headers=None)
+
+    response = CustomStreamWrapper(
+        completion_stream=None,
+        model="gemini-3-flash-preview",
+        logging_obj=logging_obj,
+        custom_llm_provider="vertex_ai_beta",
+        make_call=_raise_rate_limit,
+    )
+    # Simulate what the iteration sites do: a reasoning-only delta flips the
+    # coarse flag but not the new visible-answer flag.
+    response.sent_first_chunk = True
+    response._accumulate_streamed_delta({"reasoning_content": "thinking hard"})
+    assert response.sent_visible_chunk is False
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        response._handle_stream_fallback_error(
+            VertexAIError(status_code=429, message="Resource exhausted.", headers=None)
+        )
+
+    assert excinfo.value.is_pre_first_chunk is True
+    assert excinfo.value.emitted_disqualifying_content is True
+
+
+def test_visible_answer_delta_still_blocks_fallback_restart(logging_obj: Logging):
+    """A client that already received answer text must not get a duplicated
+    replacement response: the restart stays gated on visible content."""
+    from litellm.exceptions import MidStreamFallbackError
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    def _raise_rate_limit(**kwargs):
+        raise VertexAIError(status_code=429, message="Resource exhausted.", headers=None)
+
+    response = CustomStreamWrapper(
+        completion_stream=None,
+        model="gemini-3-flash-preview",
+        logging_obj=logging_obj,
+        custom_llm_provider="vertex_ai_beta",
+        make_call=_raise_rate_limit,
+    )
+    response.sent_first_chunk = True
+    response._accumulate_streamed_delta({"content": "partial answer"})
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        response._handle_stream_fallback_error(
+            VertexAIError(status_code=429, message="Resource exhausted.", headers=None)
+        )
+
+    assert excinfo.value.is_pre_first_chunk is False
