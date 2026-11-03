@@ -256,7 +256,11 @@ impl Router {
                 };
                 let remaining =
                     |capacity: Option<u64>, used: u64| capacity.map(|c| c.saturating_sub(used));
-                let remaining_rpm = remaining(candidate.row.rpm, read.usage.requests);
+                let in_flight = candidate.facts.in_flight;
+                let remaining_rpm = remaining(
+                    candidate.row.rpm,
+                    read.usage.requests.saturating_add(in_flight),
+                );
                 let remaining_tpm = remaining(candidate.row.tpm, read.usage.tokens);
                 CandidateFacts {
                     health,
@@ -315,7 +319,7 @@ impl Router {
                     .flatten()
                     .map(|target| (facts, c, target))
             })
-            .ok_or(RouterError::Unavailable(all_unavailable(None, false, 0)))?;
+            .ok_or_else(|| invariant_broken(deployment))?;
         let probe = facts.health == Admission::Probe;
         if probe && !self.take_probe(candidate, ctx.settings).await {
             attempt.lost_probe.insert(deployment);
@@ -567,4 +571,11 @@ fn allowed_fails(policy: &RoutingPolicy, class: UpstreamErrorClass) -> Option<Al
         }),
         (None, None) => None,
     }
+}
+
+/// The chosen deployment is always among the candidates and reachable; if that ever fails the
+/// request is unavailable and the broken invariant is logged.
+fn invariant_broken(deployment: DeploymentId) -> RouterError {
+    tracing::error!(%deployment, "selection chose a deployment that is not a reachable candidate");
+    RouterError::Unavailable(all_unavailable(None, false, 0))
 }

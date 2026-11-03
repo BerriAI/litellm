@@ -4,6 +4,7 @@
 //! Methods return `BoxFuture` so the traits stay object safe: the registry holds adapters as
 //! `Arc<dyn …>` keyed by `ProviderId` (D42).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
@@ -113,6 +114,24 @@ pub struct DeploymentView<'a> {
     pub provider_params: &'a BTreeMap<String, String>,
 }
 
+/// The model a deployment calls: the template of a wildcard group with the captured model put
+/// in (§8.4.2.2); borrowed when there is nothing to put in.
+pub fn upstream_model_of<'a>(row: &'a DeploymentRow, captured: Option<&str>) -> Cow<'a, str> {
+    captured.map_or(Cow::Borrowed(row.upstream_model.as_str()), |model| {
+        Cow::Owned(
+            row.upstream_model
+                .replace(litellm_domain::router::policy::CAPTURE_PLACEHOLDER, model),
+        )
+    })
+}
+
+fn names_claude(model: &str) -> bool {
+    model
+        .as_bytes()
+        .windows(6)
+        .any(|window| window.eq_ignore_ascii_case(b"claude"))
+}
+
 /// Providers that serve Anthropic's Claude models beside Anthropic itself.
 const CLAUDE_HOSTS: [&str; 3] = ["bedrock", "bedrock_converse", "vertex_ai"];
 const ANTHROPIC: &str = "anthropic";
@@ -121,21 +140,13 @@ const ANTHROPIC: &str = "anthropic";
 /// Anthropic's own API and Claude on Bedrock or Vertex AI (a `claude` model or an `anthropic`
 /// publisher parameter) are one family, every other deployment is its provider's own.
 pub fn signature_family(d: &DeploymentView<'_>) -> String {
-    let model = d.captured_model.map_or_else(
-        || d.row.upstream_model.clone(),
-        |captured| {
-            d.row.upstream_model.replace(
-                litellm_domain::router::policy::CAPTURE_PLACEHOLDER,
-                captured,
-            )
-        },
-    );
+    let model = upstream_model_of(d.row, d.captured_model);
     let publisher_is_anthropic = d
         .provider_params
         .get("publisher")
         .is_some_and(|publisher| publisher.eq_ignore_ascii_case(ANTHROPIC));
     let claude_on_shared_host = CLAUDE_HOSTS.contains(&d.row.provider.as_str())
-        && (publisher_is_anthropic || model.to_ascii_lowercase().contains("claude"));
+        && (publisher_is_anthropic || names_claude(&model));
     if claude_on_shared_host {
         ANTHROPIC.to_owned()
     } else {

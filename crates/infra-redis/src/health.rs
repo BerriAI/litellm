@@ -227,11 +227,10 @@ impl RedisHealthStore {
         Err(HealthError::Contended)
     }
 
-    /// The current minute's counts of the deployment scope of `key`; one script per key, as the
-    /// keys of two deployments do not share a slot.
+    /// The current minute's counts of the whole deployment of `key` (every captured model and
+    /// organization); one script per key, as the keys of two deployments do not share a slot.
     async fn usage_of(&self, key: &HealthKey) -> Result<MinuteUsage, HealthError> {
-        let digest = key.captured_digest();
-        let stats = [self.scope(key.deployment, digest.as_deref(), None).stats];
+        let stats = [self.scope(key.deployment, None, None).stats];
         match ints(&self.eval(&self.usage, &stats, &[]).await?)?.as_slice() {
             [requests, tokens] => Ok(MinuteUsage {
                 requests: count(*requests)?,
@@ -325,8 +324,17 @@ impl RedisHealthStore {
             .key
             .org
             .map(|org| self.scope(report.key.deployment, digest.as_deref(), Some(org)));
+        let deployment = digest
+            .is_some()
+            .then(|| self.scope(report.key.deployment, None, None));
         let (counts, ()) = try_join(
-            self.add_counts(&total, org.as_ref(), report.delta, report.tokens),
+            self.add_counts(
+                &total,
+                org.as_ref(),
+                deployment.as_ref(),
+                report.delta,
+                report.tokens,
+            ),
             self.write_pressure(report.key.deployment, report.delta.failures),
         )
         .await?;
@@ -368,11 +376,13 @@ impl RedisHealthStore {
         &self,
         total: &Scope,
         org: Option<&Scope>,
+        deployment: Option<&Scope>,
         delta: MinuteStats,
         tokens: u64,
     ) -> Result<Counts, HealthError> {
         let keys: Vec<String> = std::iter::once(total)
             .chain(org)
+            .chain(deployment)
             .map(|scope| scope.stats.clone())
             .collect();
         let args = [arg(delta.requests), arg(delta.failures), arg(tokens)];
