@@ -1238,7 +1238,8 @@ async fn custom_sso_webhook_only_selects_mapped_groups() {
     bounded(async {
         let peer = WebhookPeer::start(SECRET, |_| {
             Reply::Signed(
-                json!({"display_name": "Omar O", "groups": ["admins", "unmapped"]}).to_string(),
+                json!({"display_name": "  Omar\u{0007} O  ", "groups": ["admins", "unmapped"]})
+                    .to_string(),
             )
         })
         .await
@@ -1294,6 +1295,18 @@ async fn custom_sso_webhook_only_selects_mapped_groups() {
             rig.memberships(omar).await,
             vec![("org_admin".to_owned(), None, true)],
             "the mapped group took effect and the unmapped one did not"
+        );
+        let stored = sqlx::query_scalar!(
+            "SELECT display_name FROM users WHERE id = $1",
+            to_uuid(omar.ulid())
+        )
+        .fetch_one(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            stored.as_deref(),
+            Some("Omar O"),
+            "control characters and padding are removed"
         );
         let calls = peer.calls();
         assert_eq!(calls.len(), 1);
@@ -1442,6 +1455,60 @@ async fn soft_limit_login_succeeds_and_records_the_overage() {
 
         assert_eq!(rig.audits("license.limit_exceeded").await, audits + 1);
         assert_eq!(rig.license_events().await, alerts + 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn shadow_sso_webhook_is_not_called_and_enriches_nothing() {
+    bounded(async {
+        let peer = WebhookPeer::start(SECRET, |_| {
+            Reply::Signed(json!({"display_name": "Shadow Name", "groups": ["admins"]}).to_string())
+        })
+        .await
+        .unwrap();
+        let client = Redirected::new(
+            HttpWebhookClient::with_policy(
+                &HttpClients::new(HttpConfig::default()).unwrap(),
+                loopback_policy(),
+                StaticSecrets(SECRET),
+            ),
+            peer.url(),
+        );
+        let rig = Rig::new("login_webhook_shadow", client).await;
+        let hook = rig
+            .provider(
+                None,
+                ProviderKind::CustomSsoWebhook,
+                json!({"url": "https://hook.example.test/sso"}),
+                Role::Member,
+            )
+            .await;
+        sqlx::query!(
+            "UPDATE identity_providers SET mode = 'shadow' WHERE id = $1",
+            to_uuid(hook.ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        rig.directory.reload().await.unwrap();
+        let provider = rig.platform_oidc().await;
+        rig.map(
+            provider,
+            "admins",
+            MappingTarget::Org(rig.org(), Role::OrgAdmin),
+            false,
+        )
+        .await;
+        rig.grant(&["custom_sso_webhook"], json!({})).await;
+
+        rig.ok(assertion(provider, "s1", "sam@example.test", true, &[]))
+            .await;
+
+        let sam = rig.user_id("sam@example.test").await;
+        assert!(rig.memberships(sam).await.is_empty(), "no group was added");
+        assert!(peer.calls().is_empty(), "a shadow webhook is not called");
     })
     .await;
 }

@@ -85,7 +85,7 @@ struct Harness {
     pools: PgPools,
     source: PgSnapshotSource,
     cache: Arc<PlaintextCache>,
-    service: Service,
+    service: Arc<Service>,
 }
 
 fn kek() -> KekId {
@@ -120,7 +120,11 @@ async fn harness(case: &str) -> Harness {
     // Writes are accepted only under the active KEK (D42).
     PgKekStore::new(&pools).initialize(&kek()).await.unwrap();
     let cache = Arc::new(PlaintextCache::new(Duration::from_secs(300), 1_000));
-    let service = CredentialService::new(PgCredentialRepo::new(&pools), key_ring(), cache.clone());
+    let service = Arc::new(CredentialService::new(
+        PgCredentialRepo::new(&pools),
+        key_ring(),
+        cache.clone(),
+    ));
     Harness {
         _db: db,
         pool,
@@ -544,4 +548,123 @@ fn service_errors_render_without_payload_bytes() {
         parse_payload(CredentialKind::ApiKey, json.as_bytes()).unwrap_err(),
     );
     assert!(!format!("{err} {err:?}").contains(secret));
+}
+
+struct NoReferences;
+
+impl litellm_ports::secrets::SecretResolver for NoReferences {
+    async fn resolve(
+        &self,
+        _r: &litellm_domain::secret_ref::SecretRef,
+    ) -> Result<SecretValue, litellm_ports::secrets::SecretError> {
+        Err(litellm_ports::secrets::SecretError::NotFound)
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn webhook_credentials_open_the_signing_secret_and_the_client_certificate() {
+    use litellm_app::identity::api_auth::CredentialWebhookSecrets;
+    use litellm_ports::identity::{IdpError, WebhookCredentials};
+
+    bounded(async {
+        let h = harness("cred_webhook_secrets").await;
+        let create = |name: &'static str, kind: CredentialKind, json: String| {
+            let service = Arc::clone(&h.service);
+            async move {
+                service
+                    .create(
+                        ConfigScope::Global,
+                        None,
+                        name,
+                        kind,
+                        json.as_bytes(),
+                        &kek(),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let secret = create(
+            "hook-secret",
+            CredentialKind::IdentitySecret,
+            r#"{"secret":"signing-secret-1"}"#.to_owned(),
+        )
+        .await;
+        let dir = litellm_test_suite::dist_dir("cred_webhook_secrets").unwrap();
+        let (cert, key) =
+            litellm_test_suite::http_fixture::generate_identity(&dir, "hook").unwrap();
+        let cert = String::from_utf8(cert).unwrap();
+        let tls = create(
+            "hook-client",
+            CredentialKind::TlsClient,
+            serde_json::json!({"certificate_pem": cert, "private_key_pem": key}).to_string(),
+        )
+        .await;
+        let api = create("plain", CredentialKind::ApiKey, api_key_json(&random_key())).await;
+
+        let (mut reloader, handle) = litellm_app::config::Reloader::new(
+            PgSnapshotSource::new(
+                &h.pools,
+                SecretValue::new(h._db.url()),
+                format!("litellm-test-webhook-secrets-{}", Ulid::new()),
+            ),
+            litellm_infra_postgres::catalog::PgCatalogStore::new(
+                &h.pools,
+                Arc::new(litellm_app::UlidGen),
+            ),
+            litellm_app::SystemClock,
+            litellm_app::config::ReloadConfig {
+                check_interval: Duration::from_secs(3600),
+                deadline: Duration::from_secs(120),
+            },
+        );
+        reloader.start().await.unwrap();
+        let secrets = CredentialWebhookSecrets::new(Arc::clone(&h.service), NoReferences, handle);
+        let row = |primary: Option<CredentialId>, aux: Option<CredentialId>| {
+            let mut row = crate::infra_identity::webhook::provider_row(
+                litellm_domain::identity::provider::ProviderKind::CustomAuthWebhook,
+            );
+            row.credential_id = primary;
+            row.aux_credential_id = aux;
+            row
+        };
+
+        let plain = row(Some(secret), None);
+        assert_eq!(
+            secrets.hmac_key(&plain).await.unwrap().expose(),
+            "signing-secret-1"
+        );
+        assert!(secrets.client_certificate(&plain).await.unwrap().is_none());
+        let mtls = secrets
+            .client_certificate(&row(Some(secret), Some(tls)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mtls.chain_pem, cert);
+        assert_eq!(mtls.key_pem.expose(), key);
+
+        assert_eq!(
+            secrets.hmac_key(&row(Some(api), None)).await,
+            Err(IdpError::Unavailable)
+        );
+        assert_eq!(
+            secrets.hmac_key(&row(None, None)).await,
+            Err(IdpError::Unavailable)
+        );
+        assert_eq!(
+            secrets
+                .hmac_key(&row(Some(CredentialId::new(Ulid::new())), None))
+                .await,
+            Err(IdpError::Unavailable)
+        );
+        assert!(matches!(
+            secrets
+                .client_certificate(&row(Some(secret), Some(secret)))
+                .await,
+            Err(IdpError::Unavailable)
+        ));
+        h.close().await;
+    })
+    .await;
 }

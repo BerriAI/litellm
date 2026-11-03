@@ -2869,3 +2869,18 @@ mod providers_mapping_login {
         }
     }
 }
+
+#[test]
+fn display_names_are_sanitized() {
+    use litellm_domain::identity::login::{MAX_DISPLAY_NAME_CHARS, sanitize_display_name};
+
+    assert_eq!(
+        sanitize_display_name("  Omar\u{7} O\n"),
+        Some("Omar O".to_owned())
+    );
+    assert_eq!(sanitize_display_name("\u{0}\u{1b}  \t"), None);
+    assert_eq!(sanitize_display_name(""), None);
+    let long = "é".repeat(MAX_DISPLAY_NAME_CHARS + 40);
+    let cut = sanitize_display_name(&long).unwrap();
+    assert_eq!(cut.chars().count(), MAX_DISPLAY_NAME_CHARS);
+}

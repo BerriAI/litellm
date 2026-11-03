@@ -28,8 +28,8 @@ use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::CredentialRow;
 use litellm_ports::credentials::CredentialRepo;
 use litellm_ports::identity::{
-    AuthWebhookClient, ClientCertificate, IdentityAlerts, IdentityRepo, IdpError, ProviderMode,
-    ProviderRow, WebhookCredentials,
+    AuthWebhookClient, ClientCertificate, IdentityAlerts, IdentityRepo, IdpError, ProviderRow,
+    WebhookCredentials,
 };
 use litellm_ports::limits::RateLimiter;
 use litellm_ports::secrets::{Envelope, SecretResolver};
@@ -163,7 +163,24 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen, X: ExternalAuthentica
         if key_shaped || self.external.webhook_mode().is_none() {
             return Ok(Route::Keys(creds));
         }
-        self.external.webhook(creds, ctx).await.map(Route::Selected)
+        self.ask_webhook(creds, ctx).await.map(Route::Selected)
+    }
+
+    /// The webhook call behind the source IP's failure throttle: a banned IP is refused before
+    /// any outbound call, and a denial or refused reply counts as one failure of the IP.
+    async fn ask_webhook(
+        &self,
+        creds: &Credentials,
+        ctx: &RequestContext,
+    ) -> Result<Selection, AuthError> {
+        self.keys.check_ip_refused(ctx.client_ip).await?;
+        let answer = self.external.webhook(creds, ctx).await;
+        if matches!(answer, Err(AuthError::Unauthenticated)) {
+            self.keys
+                .count_ip_failure(ctx.client_ip, "webhook_denied")
+                .await;
+        }
+        answer
     }
 
     fn falls_back(&self, failure: &AuthError) -> bool {
@@ -189,7 +206,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen, X: ExternalAuthentica
             Route::Selected(selection) => self.keys.select_inference(&selection).await,
             Route::Keys(creds) => match self.keys.authenticate_key(creds, ctx.client_ip).await {
                 Err(failure) if self.falls_back(&failure) => {
-                    let selection = self.external.webhook(creds, ctx).await?;
+                    let selection = self.ask_webhook(creds, ctx).await?;
                     self.keys.select_inference(&selection).await
                 }
                 other => other,
@@ -207,7 +224,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen, X: ExternalAuthentica
             Route::Keys(creds) => {
                 match self.keys.authenticate_key_admin(creds, ctx.client_ip).await {
                     Err(failure) if self.falls_back(&failure) => {
-                        let selection = self.external.webhook(creds, ctx).await?;
+                        let selection = self.ask_webhook(creds, ctx).await?;
                         self.keys.select_admin(&selection).await
                     }
                     other => other,
@@ -305,13 +322,6 @@ impl<R: IdentityRepo, W: AuthWebhookClient, A: IdentityAlerts, C: Clock, G: IdGe
                 .build(),
             breaker: Breaker::default(),
         }
-    }
-
-    /// The enabled, active custom auth webhook provider.
-    fn provider(&self) -> Option<Arc<LoadedProvider>> {
-        self.directory
-            .webhook()
-            .filter(|provider| provider.row.mode == ProviderMode::Active)
     }
 
     async fn cached(&self, digest: &[u8; 32], now: Timestamp) -> Option<Decision> {
@@ -451,7 +461,10 @@ impl<R: IdentityRepo, W: AuthWebhookClient, A: IdentityAlerts, C: Clock, G: IdGe
             .and_then(header)
             .map(|team| team.trim().parse().map_err(|_| AuthError::Unauthenticated))
             .transpose()?;
-        let email = cfg.email_header.as_deref().and_then(header).cloned();
+        let email = match cfg.email_header.as_deref() {
+            None => None,
+            Some(name) => Some(header(name).cloned().ok_or(AuthError::Unauthenticated)?),
+        };
         Ok(Some(Selection {
             method: AuthMethod::TrustedHeader {
                 provider: provider.row.id,
@@ -461,7 +474,7 @@ impl<R: IdentityRepo, W: AuthWebhookClient, A: IdentityAlerts, C: Clock, G: IdGe
     }
 
     fn webhook_mode(&self) -> Option<WebhookMode> {
-        let provider = self.provider()?;
+        let provider = self.directory.webhook()?;
         match &provider.config {
             ProviderConfig::AuthWebhook(cfg) => Some(cfg.mode),
             _ => None,
@@ -473,7 +486,7 @@ impl<R: IdentityRepo, W: AuthWebhookClient, A: IdentityAlerts, C: Clock, G: IdGe
         creds: &Credentials,
         ctx: &RequestContext,
     ) -> Result<Selection, AuthError> {
-        let provider = self.provider().ok_or(AuthError::Unauthenticated)?;
+        let provider = self.directory.webhook().ok_or(AuthError::Unauthenticated)?;
         let digest: [u8; 32] = Sha256::digest(creds.token().expose().as_bytes()).into();
         let decision = match self.cached(&digest, self.clock.now()).await {
             Some(decision) => decision,

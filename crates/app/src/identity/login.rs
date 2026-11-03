@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use litellm_domain::identity::login::{
     IdentityChannel, LoginDenied, LoginFacts, LoginMethod, LoginPlan, OrgAuthPolicy,
-    VerifiedAssertion, decide_login, email_trusted, normalize_login_name,
+    VerifiedAssertion, decide_login, email_trusted, normalize_login_name, sanitize_display_name,
 };
 use litellm_domain::identity::mapping::{MappingMatch, effective_grants, sync_diff};
 use litellm_domain::identity::provider::{
@@ -27,7 +27,7 @@ use litellm_domain::license::limits::LimitPoint;
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::identity::{
     AppliedPlan, IdentityRepo, IdpError, LoginIds, LoginLookup, LoginRepo, LoginRepoError,
-    ProviderMode, ProviderRow, SsoWebhookClient,
+    ProviderRow, SsoWebhookClient,
 };
 use litellm_ports::license::LimitContext;
 use litellm_ports::sessions::SessionStore;
@@ -237,8 +237,7 @@ where
         let provider = self
             .sessions
             .directory()
-            .provider(assertion.provider)
-            .filter(|p| p.row.enabled && p.row.mode == ProviderMode::Active)
+            .active_provider(assertion.provider)
             .ok_or(LoginFailure::Denied(LoginDenied::NotProvisioned))?;
         let assertion = normalized(assertion);
         for _ in 0..ATTEMPTS {
@@ -329,6 +328,10 @@ where
             subject: assertion.subject.clone(),
             channel: settings.channel,
             email: stored_email,
+            display_name: enriched
+                .display_name
+                .as_deref()
+                .and_then(sanitize_display_name),
             invitation: lookup.invitation_id,
             diff,
         };
@@ -431,6 +434,8 @@ where
             groups: assertion.groups.iter().cloned().chain(extra).collect(),
             display_name: response
                 .display_name
+                .as_deref()
+                .and_then(sanitize_display_name)
                 .or_else(|| assertion.display_name.clone()),
             ..assertion.clone()
         })

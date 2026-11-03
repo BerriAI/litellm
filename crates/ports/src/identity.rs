@@ -447,6 +447,8 @@ pub struct AppliedPlan {
     pub subject: String,
     pub channel: IdentityChannel,
     pub email: Option<String>,
+    /// The sanitized display name of the verified assertion; written to the user when present.
+    pub display_name: Option<String>,
     pub invitation: Option<InvitationId>,
     pub diff: RoleDiff,
     pub limit: Option<LimitContext>,

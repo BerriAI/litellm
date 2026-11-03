@@ -412,6 +412,16 @@ impl PgLoginRepo {
                 (plan.ids.user, true)
             }
         };
+        if let Some(name) = &plan.display_name {
+            sqlx::query!(
+                "UPDATE users SET display_name = $2, updated_at = now() WHERE id = $1",
+                to_uuid(user.ulid()),
+                name
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        }
         sync_roles(&mut tx, plan, user, created, &mut touched).await?;
         for org in touched {
             bump(&mut tx, &ConfigScope::Org(org)).await.map_err(db)?;
