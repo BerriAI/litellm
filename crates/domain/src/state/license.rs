@@ -7,6 +7,16 @@ use serde::{Deserialize, Serialize};
 const EXPIRING_WINDOW_HOURS: i64 = 30 * 24;
 const OVER_LIMIT_GRACE_HOURS: i64 = 30 * 24;
 
+/// How long a license stays usable after `expires_at`.
+pub fn grace_period(grace_days: u32) -> SignedDuration {
+    SignedDuration::from_hours(i64::from(grace_days) * 24)
+}
+
+/// The end of the grace period; an error when it is beyond the representable time range.
+pub fn grace_end(expires_at: Timestamp, grace_days: u32) -> Result<Timestamp, jiff::Error> {
+    expires_at.checked_add(grace_period(grace_days))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LicenseState {
@@ -73,7 +83,7 @@ pub fn evaluate_state(input: &LicenseInput, t_eval: Timestamp) -> LicenseState {
     }
     // Signed offset of t_eval from expiry; duration arithmetic cannot overflow.
     let since_expiry = t_eval.duration_since(facts.expires_at);
-    let grace = SignedDuration::from_hours(i64::from(facts.grace_days) * 24);
+    let grace = grace_period(facts.grace_days);
     let by_expiry = if since_expiry >= grace {
         LicenseState::Lapsed
     } else if since_expiry >= SignedDuration::ZERO {

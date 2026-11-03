@@ -13,6 +13,7 @@ use litellm_domain::license::gate::WriteClass;
 use litellm_domain::state::license::LicenseState;
 use uuid::Uuid;
 
+use crate::idempotency::IdempotencyKey;
 use crate::jobs::{LeaderEpoch, LeaderLease};
 use crate::tenancy::AuditEntry;
 
@@ -86,6 +87,46 @@ pub enum LicenseImport {
     Inserted,
     /// The same envelope had been removed; its row is live again.
     Restored,
+}
+
+impl LicenseImport {
+    /// The outcome as stored in the idempotency record.
+    pub fn name(self) -> &'static str {
+        match self {
+            LicenseImport::Inserted => "inserted",
+            LicenseImport::Restored => "restored",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<LicenseImport> {
+        [LicenseImport::Inserted, LicenseImport::Restored]
+            .into_iter()
+            .find(|o| o.name() == name)
+    }
+}
+
+/// What [`LicenseRepo::import_srl`] did with a verified revocation list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SrlImport {
+    Imported,
+    /// The stored list has the same sequence and the same envelope; nothing changed.
+    AlreadyImported,
+}
+
+impl SrlImport {
+    /// The outcome as stored in the idempotency record.
+    pub fn name(self) -> &'static str {
+        match self {
+            SrlImport::Imported => "imported",
+            SrlImport::AlreadyImported => "already_imported",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<SrlImport> {
+        [SrlImport::Imported, SrlImport::AlreadyImported]
+            .into_iter()
+            .find(|o| o.name() == name)
+    }
 }
 
 /// A license row that is not removed. Every instance verifies `envelope` itself (§8.17.6).
@@ -182,7 +223,7 @@ pub enum GatedWriteVerdict {
 }
 
 impl GatedWriteVerdict {
-    pub fn action(&self) -> &'static str {
+    pub fn action(self) -> &'static str {
         match self {
             GatedWriteVerdict::Denied => "license.gated_write_denied",
             GatedWriteVerdict::Narrowed => "license.gated_config_narrowed",
@@ -208,7 +249,7 @@ pub enum FeatureAlertKind {
 }
 
 impl FeatureAlertKind {
-    pub fn alert_type(&self) -> &'static str {
+    pub fn alert_type(self) -> &'static str {
         match self {
             FeatureAlertKind::Blocked => "license_feature_blocked",
             FeatureAlertKind::Skipped => "license_feature_skipped",
@@ -238,6 +279,9 @@ pub enum LicenseRepoError {
     SrlRollback { stored: u64, offered: u64 },
     #[error("license not found")]
     NotFound,
+    /// The idempotency key was used with a different request.
+    #[error("idempotency key reused with a different request")]
+    IdempotencyMismatch,
     /// A newer leader was elected; nothing was written.
     #[error("leader epoch {mine} is stale, the current epoch is {current}")]
     Fenced {
@@ -258,9 +302,12 @@ pub trait LicenseRepo: Send + Sync {
     /// Stores a verified license and audits `license.imported`. The same envelope again is
     /// `Duplicate`, unless it was removed: then its row is restored. A known id with a
     /// different envelope is `IdConflict`, audited as rejected (`license_id_conflict`).
+    /// With `idem`, the record is taken in the same transaction: the same request returns
+    /// the stored outcome, another request is `IdempotencyMismatch`.
     fn import_license(
         &self,
         audit: &AuditEntry,
+        idem: Option<&IdempotencyKey>,
         row: &NewLicenseRow,
     ) -> impl Future<Output = Result<LicenseImport, LicenseRepoError>> + Send;
 
@@ -271,13 +318,15 @@ pub trait LicenseRepo: Send + Sync {
         id: LicenseId,
     ) -> impl Future<Output = Result<(), LicenseRepoError>> + Send;
 
-    /// Replaces the stored SRL when `row.sequence` is above the stored one; audits
-    /// `srl.imported`.
+    /// Replaces the stored SRL when `row.sequence` is above the stored one and audits
+    /// `srl.imported`. The same sequence with the same envelope is `AlreadyImported`; the same
+    /// or a lower sequence otherwise is `SrlRollback`. `idem` as for [`Self::import_license`].
     fn import_srl(
         &self,
         audit: &AuditEntry,
+        idem: Option<&IdempotencyKey>,
         row: &NewSrlRow,
-    ) -> impl Future<Output = Result<(), LicenseRepoError>> + Send;
+    ) -> impl Future<Output = Result<SrlImport, LicenseRepoError>> + Send;
 
     /// Audits `license.rejected` with `reason` and the envelope hash, never the envelope.
     fn record_rejection(

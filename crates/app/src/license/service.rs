@@ -13,7 +13,7 @@ use litellm_domain::license::gate::{Entitlement, entitled};
 use litellm_domain::license::limits::Limits;
 use litellm_domain::state::license::LicenseState;
 use litellm_ports::clock::IdGen;
-use litellm_ports::idempotency::{IdemState, IdempotencyKey, IdempotencyRepo};
+use litellm_ports::idempotency::{IdempotencyKey, principal_id};
 use litellm_ports::license::{
     LicenseImport, LicenseRejection, LicenseRepo, LicenseRepoError, LicenseVerifier, NewLicenseRow,
     NewSrlRow, VerifiedLicense, VerifiedSrl,
@@ -23,8 +23,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{GateCounters, LicenseError, LicenseHandle, LicenseSummary};
-use crate::admin::keys::principal_id;
 use crate::admin::tenancy::audit_entry;
+
+const IDEMPOTENCY_KEY_MAX: usize = 255;
 
 /// What an import did with one license envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,26 +65,23 @@ enum Verified {
     Srl(VerifiedSrl),
 }
 
-pub struct LicenseService<R, V, I, G> {
+pub struct LicenseService<R, V, G> {
     repo: R,
     verifier: V,
-    idempotency: I,
     handle: LicenseHandle,
     counters: Arc<GateCounters>,
     ids: G,
 }
 
-impl<R, V, I, G> LicenseService<R, V, I, G>
+impl<R, V, G> LicenseService<R, V, G>
 where
     R: LicenseRepo,
     V: LicenseVerifier,
-    I: IdempotencyRepo,
     G: IdGen,
 {
     pub fn new(
         repo: R,
         verifier: V,
-        idempotency: I,
         handle: LicenseHandle,
         counters: Arc<GateCounters>,
         ids: G,
@@ -91,7 +89,6 @@ where
         Self {
             repo,
             verifier,
-            idempotency,
             handle,
             counters,
             ids,
@@ -100,7 +97,9 @@ where
 
     /// Imports licenses and revocation lists (`license:write`). All envelopes are verified
     /// first, a failure is audited as `license.rejected` and nothing is written. The revocation
-    /// lists then go in, the licenses after them. Importing an envelope again is not an error.
+    /// lists then go in, the licenses after them, each in its own transaction that also takes its
+    /// slot of `idem_key`: a retry of the same request returns the stored statuses, another
+    /// request under the key is `IdempotencyMismatch`. Importing an envelope again is not an error.
     pub async fn import(
         &self,
         actor: &Actor,
@@ -108,20 +107,27 @@ where
         idem_key: &str,
     ) -> Result<ImportReport, LicenseError> {
         permit(actor, Action::Write(AdminResource::License))?;
-        self.check_replay(actor, envelopes, idem_key).await?;
+        if idem_key.is_empty() || idem_key.len() > IDEMPOTENCY_KEY_MAX {
+            return Err(LicenseError::Validation(format!(
+                "`Idempotency-Key` must be 1 to {IDEMPOTENCY_KEY_MAX} bytes"
+            )));
+        }
         let verified = self.verify_all(actor, envelopes).await?;
+        let slots = Slots::new(actor, idem_key, envelopes);
         let mut report = ImportReport {
             licenses: Vec::new(),
             srl: None,
         };
-        for (item, envelope) in verified.iter().zip(envelopes) {
+        for (index, (item, envelope)) in verified.iter().zip(envelopes).enumerate() {
             if let Verified::Srl(srl) = item {
-                report.srl = Some(self.write_srl(actor, srl, envelope).await?);
+                let idem = slots.key(index);
+                report.srl = Some(self.write_srl(actor, Some(&idem), srl, envelope).await?);
             }
         }
-        for (item, envelope) in verified.iter().zip(envelopes) {
+        for (index, (item, envelope)) in verified.iter().zip(envelopes).enumerate() {
             if let Verified::License(license) = item {
-                let status = self.write_license(actor, license, envelope).await?;
+                let idem = slots.key(index);
+                let status = self.write_license(actor, &idem, license, envelope).await?;
                 report.licenses.push((license.parsed.license_id, status));
             }
         }
@@ -132,7 +138,7 @@ where
     pub async fn import_srl(&self, actor: &Actor, envelope: &[u8]) -> Result<u64, LicenseError> {
         permit(actor, Action::Write(AdminResource::License))?;
         let srl = self.verify_srl(actor, envelope).await?;
-        self.write_srl(actor, &srl, envelope).await
+        self.write_srl(actor, None, &srl, envelope).await
     }
 
     /// Soft-deletes a license (`license:write`); an older one may become effective again.
@@ -190,36 +196,6 @@ where
 
     fn audit(&self, actor: &Actor) -> AuditEntry {
         audit_entry(actor, EventId::new(self.ids.ulid()))
-    }
-
-    async fn check_replay(
-        &self,
-        actor: &Actor,
-        envelopes: &[Vec<u8>],
-        idem_key: &str,
-    ) -> Result<(), LicenseError> {
-        let request_sha256 = envelopes
-            .iter()
-            .fold(
-                Sha256::new().chain_update(b"license.import"),
-                |hasher, e| hasher.chain_update(Sha256::digest(e)),
-            )
-            .finalize()
-            .into();
-        let key = IdempotencyKey {
-            principal_id: principal_id(actor),
-            key: idem_key.to_owned(),
-            request_sha256,
-        };
-        match self
-            .idempotency
-            .lookup(&key)
-            .await
-            .map_err(|e| LicenseError::Persistence(e.to_string()))?
-        {
-            IdemState::Mismatch => Err(LicenseError::IdempotencyMismatch),
-            IdemState::New | IdemState::InFlightOrCompleted { .. } => Ok(()),
-        }
     }
 
     async fn verify_all(
@@ -281,6 +257,7 @@ where
     async fn write_srl(
         &self,
         actor: &Actor,
+        idem: Option<&IdempotencyKey>,
         srl: &VerifiedSrl,
         envelope: &[u8],
     ) -> Result<u64, LicenseError> {
@@ -290,13 +267,14 @@ where
             sequence: srl.parsed.sequence,
             issued_at: srl.parsed.issued_at,
         };
-        self.repo.import_srl(&self.audit(actor), &row).await?;
+        self.repo.import_srl(&self.audit(actor), idem, &row).await?;
         Ok(row.sequence)
     }
 
     async fn write_license(
         &self,
         actor: &Actor,
+        idem: &IdempotencyKey,
         license: &VerifiedLicense,
         envelope: &[u8],
     ) -> Result<ImportStatus, LicenseError> {
@@ -312,7 +290,11 @@ where
             expires_at: parsed.expires_at,
             features: parsed.features.iter().map(|f| f.id().to_owned()).collect(),
         };
-        match self.repo.import_license(&self.audit(actor), &row).await {
+        match self
+            .repo
+            .import_license(&self.audit(actor), Some(idem), &row)
+            .await
+        {
             Ok(LicenseImport::Inserted) => Ok(ImportStatus::Inserted),
             Ok(LicenseImport::Restored) => Ok(ImportStatus::Restored),
             Err(LicenseRepoError::Duplicate) => Ok(ImportStatus::AlreadyImported),
@@ -325,5 +307,45 @@ fn permit(actor: &Actor, action: Action) -> Result<(), LicenseError> {
     match authorize(&actor.subject, &action, &Target::default()) {
         Decision::Allow => Ok(()),
         Decision::Deny(_) => Err(LicenseError::Forbidden),
+    }
+}
+
+/// The idempotency slots of one import: every write takes its own record, all of them stating the
+/// digest of the whole request, so any change to the request under one key is a mismatch.
+struct Slots {
+    principal_id: String,
+    key: String,
+    request_sha256: [u8; 32],
+}
+
+impl Slots {
+    fn new(actor: &Actor, key: &str, envelopes: &[Vec<u8>]) -> Slots {
+        let request_sha256 = envelopes
+            .iter()
+            .fold(
+                Sha256::new().chain_update(b"license.import"),
+                |hasher, e| hasher.chain_update(Sha256::digest(e)),
+            )
+            .finalize()
+            .into();
+        Slots {
+            principal_id: principal_id(actor),
+            key: key.to_owned(),
+            request_sha256,
+        }
+    }
+
+    fn key(&self, index: usize) -> IdempotencyKey {
+        let slot = Sha256::new()
+            .chain_update(b"license.import\0")
+            .chain_update(self.key.as_bytes())
+            .chain_update(b"\0")
+            .chain_update(index.to_be_bytes())
+            .finalize();
+        IdempotencyKey {
+            principal_id: self.principal_id.clone(),
+            key: hex::encode(slot),
+            request_sha256: self.request_sha256,
+        }
     }
 }

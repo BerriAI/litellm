@@ -14,11 +14,12 @@ use litellm_domain::license::clock::{is_rollback, startup_high_water, t_eval};
 use litellm_domain::state::license::LicenseState;
 use litellm_ports::clock::IdGen;
 use litellm_ports::config::ConfigScope;
+use litellm_ports::idempotency::{IdempotencyKey, RETENTION};
 use litellm_ports::jobs::{JobError, LeaderLease};
 use litellm_ports::license::{
     ClockReading, FeatureAlert, GatedWrite, LicenseImport, LicenseInputs, LicenseRepo,
-    LicenseRepoError, NewLicenseRow, NewSrlRow, RecordOutcome, StateRecord, StoredLicense,
-    UsageDrift,
+    LicenseRepoError, NewLicenseRow, NewSrlRow, RecordOutcome, SrlImport, StateRecord,
+    StoredLicense, UsageDrift,
 };
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use serde_json::{Value, json};
@@ -176,6 +177,78 @@ async fn bump_global(conn: &mut PgConnection) -> Result<(), LicenseRepoError> {
         .map_err(db)
 }
 
+/// Whether the caller's idempotency record was taken or already answers the request.
+enum Slot {
+    Taken,
+    /// The stored outcome of the same request.
+    Replay(String),
+}
+
+/// Takes the idempotency slot as the transaction's first write (the P2 `take_slot` pattern):
+/// a live record of another request is `IdempotencyMismatch`, an expired one is replaced, and a
+/// concurrent request under the same key waits here until the first one ends.
+async fn take_slot(
+    conn: &mut PgConnection,
+    idem: &IdempotencyKey,
+) -> Result<Slot, LicenseRepoError> {
+    let retention = i64::try_from(RETENTION.as_micros()).map_err(db)?;
+    let taken = sqlx::query_scalar!(
+        r#"INSERT INTO idempotency_keys (principal_id, key, request_sha256, completed, expires_at)
+           VALUES ($1, $2, encode($3, 'hex'), true,
+                   clock_timestamp() + $4::bigint * interval '1 microsecond')
+           ON CONFLICT (principal_id, key) DO UPDATE
+              SET request_sha256 = EXCLUDED.request_sha256, completed = true, resource_id = NULL,
+                  response = NULL, created_at = clock_timestamp(), expires_at = EXCLUDED.expires_at
+            WHERE idempotency_keys.expires_at <= clock_timestamp()
+           RETURNING true AS "taken!""#,
+        idem.principal_id,
+        idem.key,
+        &idem.request_sha256[..],
+        retention
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db)?;
+    if taken.is_some() {
+        return Ok(Slot::Taken);
+    }
+    let live = sqlx::query!(
+        r#"SELECT request_sha256 = encode($3, 'hex') AS "same!", resource_id
+             FROM idempotency_keys WHERE principal_id = $1 AND key = $2"#,
+        idem.principal_id,
+        idem.key,
+        &idem.request_sha256[..]
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db)?
+    .ok_or_else(|| db("idempotency record vanished while held"))?;
+    if !live.same {
+        return Err(LicenseRepoError::IdempotencyMismatch);
+    }
+    live.resource_id
+        .map(Slot::Replay)
+        .ok_or_else(|| db("idempotency record without an outcome"))
+}
+
+/// Records what the write did, so a retry of the same request gets the same answer.
+async fn set_outcome(
+    conn: &mut PgConnection,
+    idem: &IdempotencyKey,
+    outcome: &str,
+) -> Result<(), LicenseRepoError> {
+    sqlx::query!(
+        "UPDATE idempotency_keys SET resource_id = $3 WHERE principal_id = $1 AND key = $2",
+        idem.principal_id,
+        idem.key,
+        outcome
+    )
+    .execute(conn)
+    .await
+    .map(drop)
+    .map_err(db)
+}
+
 /// `<prefix>:<UTC date of t_eval>` (t_eval does not move back with a rolled-back clock).
 fn daily_key(prefix: &str, t_eval: Timestamp) -> String {
     format!("{prefix}:{}", t_eval.strftime("%Y-%m-%d"))
@@ -287,11 +360,21 @@ impl LicenseRepo for PgLicenseRepo {
     async fn import_license(
         &self,
         audit: &AuditEntry,
+        idem: Option<&IdempotencyKey>,
         row: &NewLicenseRow,
     ) -> Result<LicenseImport, LicenseRepoError> {
         let id = to_uuid(row.id.ulid());
         let sha_hex = hex::encode(row.envelope_sha256);
         let mut tx = self.admin.begin().await.map_err(db)?;
+        if let Some(idem) = idem
+            && let Slot::Replay(stored) = take_slot(&mut tx, idem).await?
+        {
+            return LicenseImport::from_name(&stored).ok_or_else(|| {
+                db(format!(
+                    "idempotency outcome `{stored}` is not a license import"
+                ))
+            });
+        }
         let existing = sqlx::query!(
             r#"SELECT envelope_sha256, removed_at IS NOT NULL AS "removed!"
                FROM licenses WHERE id = $1 FOR UPDATE"#,
@@ -361,6 +444,9 @@ impl LicenseRepo for PgLicenseRepo {
         write_audit_details(&mut tx, audit, what, &details)
             .await
             .map_err(db)?;
+        if let Some(idem) = idem {
+            set_outcome(&mut tx, idem, outcome.name()).await?;
+        }
         tx.commit().await.map_err(db)?;
         Ok(outcome)
     }
@@ -394,11 +480,21 @@ impl LicenseRepo for PgLicenseRepo {
     async fn import_srl(
         &self,
         audit: &AuditEntry,
+        idem: Option<&IdempotencyKey>,
         row: &NewSrlRow,
-    ) -> Result<(), LicenseRepoError> {
+    ) -> Result<SrlImport, LicenseRepoError> {
         let offered = i64::try_from(row.sequence)
             .map_err(|_| db(DbError::IntegerOutOfRange("license_revocations.sequence")))?;
         let mut tx = self.admin.begin().await.map_err(db)?;
+        if let Some(idem) = idem
+            && let Slot::Replay(stored) = take_slot(&mut tx, idem).await?
+        {
+            return SrlImport::from_name(&stored).ok_or_else(|| {
+                db(format!(
+                    "idempotency outcome `{stored}` is not an SRL import"
+                ))
+            });
+        }
         let replaced = sqlx::query_scalar!(
             "INSERT INTO license_revocations (id, envelope, srl_id, sequence, issued_at)
              VALUES (1, $1, $2, $3, timestamptz 'epoch' + $4::bigint * interval '1 microsecond')
@@ -417,14 +513,21 @@ impl LicenseRepo for PgLicenseRepo {
         .map_err(db)?;
         if replaced.is_none() {
             let stored =
-                sqlx::query_scalar!("SELECT sequence FROM license_revocations WHERE id = 1")
+                sqlx::query!("SELECT sequence, envelope FROM license_revocations WHERE id = 1")
                     .fetch_one(&mut *tx)
                     .await
                     .map_err(db)?;
-            return Err(LicenseRepoError::SrlRollback {
-                stored: to_u64(stored, "license_revocations.sequence")?,
-                offered: row.sequence,
-            });
+            if stored.sequence != offered || stored.envelope != row.envelope {
+                return Err(LicenseRepoError::SrlRollback {
+                    stored: to_u64(stored.sequence, "license_revocations.sequence")?,
+                    offered: row.sequence,
+                });
+            }
+            if let Some(idem) = idem {
+                set_outcome(&mut tx, idem, SrlImport::AlreadyImported.name()).await?;
+            }
+            tx.commit().await.map_err(db)?;
+            return Ok(SrlImport::AlreadyImported);
         }
         bump_global(&mut tx).await?;
         let what = Audited {
@@ -438,7 +541,11 @@ impl LicenseRepo for PgLicenseRepo {
         write_audit_details(&mut tx, audit, what, &details)
             .await
             .map_err(db)?;
-        tx.commit().await.map_err(db)
+        if let Some(idem) = idem {
+            set_outcome(&mut tx, idem, SrlImport::Imported.name()).await?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(SrlImport::Imported)
     }
 
     async fn record_rejection(
@@ -466,7 +573,7 @@ impl LicenseRepo for PgLicenseRepo {
         };
         let details = json!({
             "feature": write.feature.id(),
-            "write_class": format!("{:?}", write.class).to_lowercase(),
+            "write_class": write.class.as_str(),
         });
         let mut conn = self.admin.acquire().await.map_err(db)?;
         write_audit_details(&mut conn, audit, what, &details)

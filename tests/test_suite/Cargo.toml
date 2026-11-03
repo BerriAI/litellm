@@ -82,6 +82,7 @@ hex.workspace = true
 rstest.workspace = true
 proptest.workspace = true
 tokio-util.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 aws-smithy-eventstream.workspace = true
 aws-smithy-types.workspace = true
 http.workspace = true

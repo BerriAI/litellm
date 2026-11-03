@@ -8,9 +8,11 @@
 use std::future::Future;
 
 use jiff::SignedDuration;
+use litellm_domain::authz::Caller;
 
 use crate::jobs::LeaderLease;
 use crate::keys::KeyError;
+use crate::tenancy::Actor;
 
 /// How long a record answers retries (D28); the cleanup job deletes it afterwards.
 pub const RETENTION: SignedDuration = SignedDuration::from_hours(24);
@@ -52,4 +54,18 @@ pub trait IdempotencyRepo: Send + Sync {
         &self,
         lease: &LeaderLease,
     ) -> impl Future<Output = Result<u64, KeyError>> + Send;
+}
+
+/// The idempotency principal of `actor`: `user:<ulid>`, `key:<ulid>`, `external:<audit id>` or
+/// `master_key`.
+pub fn principal_id(actor: &Actor) -> String {
+    match &actor.subject.caller {
+        Caller::Session { user } => format!("user:{user}"),
+        Caller::Key { key, .. } => format!("key:{key}"),
+        Caller::External {
+            user: Some(user), ..
+        } => format!("user:{user}"),
+        Caller::External { user: None, .. } => format!("external:{}", actor.audit_id),
+        Caller::MasterKey => "master_key".to_owned(),
+    }
 }
