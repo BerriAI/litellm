@@ -1,6 +1,6 @@
 # ADR 009: SAML 2.0 library is `samael` with the `xmlsec` feature, wrapped by gateway-owned defenses
 
-Status: Accepted
+Status: Superseded by ADR 023
 
 ## Context
 
