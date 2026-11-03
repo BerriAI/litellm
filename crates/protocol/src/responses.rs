@@ -348,6 +348,14 @@ pub struct StreamEvent {
 }
 
 impl StreamEvent {
+    /// Whether the event is an output delta (text, arguments, reasoning), the event that commits
+    /// a stream (design §8.3).
+    pub fn carries_content(&self) -> bool {
+        self.kind.starts_with("response.") && self.kind.ends_with(".delta")
+    }
+}
+
+impl StreamEvent {
     /// The last event of a response: `response.completed`, `response.incomplete` and
     /// `response.failed` carry the final body; `error` aborts it.
     pub fn is_terminal(&self) -> bool {

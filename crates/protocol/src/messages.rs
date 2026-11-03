@@ -487,6 +487,13 @@ pub struct PingEvent {
     pub extra: Extra,
 }
 
+impl StreamEvent {
+    /// Whether the event carries generated output: any block delta (design §8.3).
+    pub fn carries_content(&self) -> bool {
+        matches!(self, Self::ContentBlockDelta(_))
+    }
+}
+
 /// A streamed `error` event, and the body of a non-streamed error response.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ErrorEvent {
