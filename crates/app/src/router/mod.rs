@@ -4,6 +4,7 @@
 
 mod candidates;
 pub mod health;
+pub mod provenance;
 mod load;
 
 use std::collections::BTreeSet;

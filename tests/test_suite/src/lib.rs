@@ -13,6 +13,7 @@ pub mod outbox_injector;
 pub mod pg;
 pub mod process;
 pub mod redis;
+pub mod replay;
 pub mod server;
 pub mod spans;
 pub mod tenant;
