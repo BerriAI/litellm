@@ -261,11 +261,8 @@ fn warn_unknown(parsed: &ParsedLicense) {
 }
 
 fn grace_until(parsed: &ParsedLicense) -> Result<Timestamp, LicenseError> {
-    grace_end(parsed.expires_at, parsed.grace_days).map_err(|e| {
-        LicenseError::Persistence(format!(
-            "the grace period of license {} ends beyond the time range: {e}",
-            parsed.license_id
-        ))
+    grace_end(parsed.expires_at, parsed.grace_days).map_err(|_| LicenseError::GraceOverflow {
+        license: parsed.license_id,
     })
 }
 

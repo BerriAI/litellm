@@ -24,7 +24,7 @@ use super::{LicenseError, LicenseHandle};
 use crate::admin::tenancy::audit_entry;
 
 const ALERT_DEDUP_TTL: Duration = Duration::from_secs(3600);
-const ALERT_DEDUP_CAPACITY: u64 = 1_000;
+const ALERT_DEDUP_CAPACITY: u64 = 10_000;
 
 /// What a runtime use of a feature may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,6 +257,7 @@ where
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             tracing::warn!(feature = f.id(), "no runtime to write a license alert");
+            seen.invalidate(scope_key);
             return;
         };
         let alert = FeatureAlert {
