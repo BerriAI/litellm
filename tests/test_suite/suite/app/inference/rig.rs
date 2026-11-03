@@ -750,6 +750,8 @@ pub(in crate::app) enum Edit {
     RewriteAnswer,
     RejectAnswer,
     RejectDuring,
+    /// Rejects from `during_call` only after a pause, so that it lands while several attempts run.
+    RejectDuringLate,
     SetTemperature,
     Reject,
     ChangeModel,
@@ -766,7 +768,7 @@ impl litellm_ports::plugin::Plugin for Editor {
         litellm_ports::plugin::HookSet {
             pre_call: true,
             post_call: matches!(self.0, Edit::RewriteAnswer | Edit::RejectAnswer),
-            during_call: matches!(self.0, Edit::RejectDuring),
+            during_call: matches!(self.0, Edit::RejectDuring | Edit::RejectDuringLate),
             ..litellm_ports::plugin::HookSet::default()
         }
     }
@@ -775,8 +777,13 @@ impl litellm_ports::plugin::Plugin for Editor {
         &'a self,
         _: &'a litellm_ports::plugin::CallContextView,
     ) -> BoxFuture<'a, litellm_ports::plugin::PluginResult> {
-        Box::pin(std::future::ready(Ok(
-            if matches!(self.0, Edit::RejectDuring) {
+        let rejects = matches!(self.0, Edit::RejectDuring | Edit::RejectDuringLate);
+        let late = matches!(self.0, Edit::RejectDuringLate);
+        Box::pin(async move {
+            if late {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            Ok(if rejects {
                 litellm_ports::plugin::PluginOutcome::Reject {
                     status: 451,
                     code: "during_blocked".to_owned(),
@@ -784,8 +791,8 @@ impl litellm_ports::plugin::Plugin for Editor {
                 }
             } else {
                 litellm_ports::plugin::PluginOutcome::Continue
-            },
-        )))
+            })
+        })
     }
 
     fn post_call<'a>(
@@ -822,9 +829,10 @@ impl litellm_ports::plugin::Plugin for Editor {
                 ctx.request["model"] = json!("somewhere-else");
                 PluginOutcome::Modify
             }
-            Edit::RewriteAnswer | Edit::RejectAnswer | Edit::RejectDuring => {
-                PluginOutcome::Continue
-            }
+            Edit::RewriteAnswer
+            | Edit::RejectAnswer
+            | Edit::RejectDuring
+            | Edit::RejectDuringLate => PluginOutcome::Continue,
             Edit::Reject => PluginOutcome::Reject {
                 status: 451,
                 code: "blocked_by_policy".to_owned(),

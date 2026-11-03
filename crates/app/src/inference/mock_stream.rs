@@ -20,6 +20,12 @@ use crate::admission::Ticket;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 
+/// What a mock stream's attempt can only end in if the synthesized chunks held an error event or
+/// the attempt were a plain call, neither of which a mock has.
+fn not_open() -> AppError {
+    AppError::Internal("a mock stream did not open")
+}
+
 /// How many characters of the answer one synthesized content chunk carries.
 const MOCK_CHUNK_CHARS: usize = 8;
 
@@ -65,14 +71,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let ended = self
             .stream_attempt(&f, &f.requested, upstream, live, &f.cancel)
             .await?;
-        match ended {
-            AttemptEnd::Served(Served::Stream(success)) => {
-                self.begin_stream(f, row, *success, seen).await
-            }
-            AttemptEnd::Served(Served::Complete(_)) | AttemptEnd::Failed { .. } => {
-                Err(AppError::Internal("a mock stream did not open"))
-            }
-        }
+        #[rustfmt::skip]
+        let AttemptEnd::Served(Served::Stream(success)) = ended else { return Err(not_open()) };
+        self.begin_stream(f, row, *success, seen).await
     }
 
     /// The deployment a mock names, its reserved operation and the synthesized stream.

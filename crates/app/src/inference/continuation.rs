@@ -299,6 +299,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     Stop {
                         token: &f.cancel,
                         abort_open: false,
+                        upstream: None,
                     },
                 )
                 .await;
