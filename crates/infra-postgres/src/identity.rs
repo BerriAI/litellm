@@ -1758,6 +1758,7 @@ impl UserIdentityRepo for PgUserIdentityRepo {
         }
         let mut tx = self.pool.begin().await.map_err(merge_db)?;
         let (from, into) = (to_uuid(req.from.ulid()), to_uuid(req.into.ulid()));
+        lock_scim_groups(&mut tx, from).await?;
         let home = lock_parties(&mut tx, from, into, req.org, req.foreign_links_allowed).await?;
         let from_counted = has_controlled_link(&mut tx, from).await.map_err(merge_db)?;
         let into_counted = has_controlled_link(&mut tx, into).await.map_err(merge_db)?;
@@ -1820,6 +1821,48 @@ impl UserIdentityRepo for PgUserIdentityRepo {
         tx.commit().await.map_err(merge_db)?;
         Ok(report)
     }
+}
+
+/// Takes, in the order every SCIM write uses (change guard, groups in id order; the users follow
+/// in `lock_parties`), the locks of the SCIM groups the absorbed user is a member of, so the
+/// merge cannot cross a concurrent group update.
+async fn lock_scim_groups(conn: &mut PgConnection, from: Uuid) -> Result<(), MergeError> {
+    let groups = sqlx::query!(
+        "SELECT g.id, g.provider_id FROM scim_group_members m
+           JOIN scim_groups g ON g.id = m.group_id
+          WHERE m.user_id = $1 ORDER BY g.provider_id, g.id",
+        from
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(merge_db)?;
+    let mut providers: Vec<Uuid> = groups.iter().map(|g| g.provider_id).collect();
+    providers.dedup();
+    for provider in providers {
+        sqlx::query!(
+            "INSERT INTO scim_change_guard (provider_id) VALUES ($1) ON CONFLICT DO NOTHING",
+            provider
+        )
+        .execute(&mut *conn)
+        .await
+        .map_err(merge_db)?;
+        sqlx::query_scalar!(
+            "SELECT provider_id FROM scim_change_guard WHERE provider_id = $1 FOR UPDATE",
+            provider
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(merge_db)?;
+    }
+    let ids: Vec<Uuid> = groups.iter().map(|g| g.id).collect();
+    sqlx::query_scalar!(
+        "SELECT id FROM scim_groups WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+        &ids
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(merge_db)?;
+    Ok(())
 }
 
 /// Locks both users in id order and re-checks the merge rules on the locked rows. Returns the
