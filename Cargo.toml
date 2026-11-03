@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/util", "crates/domain", "crates/ports", "crates/infra-postgres", "crates/infra-catalog", "crates/app", "crates/infra-http", "crates/infra-cloud-auth", "crates/infra-secrets", "crates/infra-telemetry", "crates/infra-tokenizer", "crates/infra-redis", "crates/api-http", "crates/protocol", "crates/infra-providers-core", "crates/infra-providers-openai", "crates/infra-providers-compat", "crates/infra-providers-anthropic", "crates/infra-providers-aws", "crates/infra-providers-google", "crates/infra-providers-azure-ai", "crates/infra-providers-native", "crates/infra-cache-memory", "crates/server", "xtask", "tests/test_suite"]
+members = ["crates/util", "crates/domain", "crates/ports", "crates/infra-postgres", "crates/infra-catalog", "crates/app", "crates/infra-http", "crates/infra-cloud-auth", "crates/infra-secrets", "crates/infra-telemetry", "crates/infra-tokenizer", "crates/infra-redis", "crates/api-http", "crates/protocol", "crates/infra-providers-core", "crates/infra-providers-openai", "crates/infra-providers-compat", "crates/infra-providers-anthropic", "crates/infra-providers-aws", "crates/infra-providers-google", "crates/infra-providers-azure-ai", "crates/infra-providers-native", "crates/infra-cache-memory", "crates/infra-license", "crates/server", "xtask", "tests/test_suite"]
 
 [workspace.package]
 version = "0.1.0"
@@ -33,6 +33,7 @@ litellm-infra-providers-google = { path = "crates/infra-providers-google" }
 litellm-infra-providers-azure-ai = { path = "crates/infra-providers-azure-ai" }
 litellm-infra-providers-native = { path = "crates/infra-providers-native" }
 litellm-infra-cache-memory = { path = "crates/infra-cache-memory" }
+litellm-infra-license = { path = "crates/infra-license" }
 xtask = { path = "xtask" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip", "arbitrary_precision", "raw_value"] }
@@ -54,6 +55,7 @@ tracing = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "signal", "sync", "process", "fs"] }
 url = { version = "2.5.8", features = ["serde"] }
 sha2 = "0.10"
+hmac = "0.12"
 hex = "0.4"
 base64 = "0.22"
 crc32c = "0.6.8"
@@ -61,6 +63,8 @@ flate2 = "1"
 redis = { version = "1.8", features = ["tokio-comp", "cluster-async", "connection-manager", "script"] }
 serial_test = "3"
 toml = "0.8"
+phf = { version = "0.13", features = ["macros"] }
+globset = "0.4"
 rstest = "0.26.1"
 proptest = "1.7.0"
 arc-swap = "1"
@@ -94,6 +98,7 @@ hyper = { version = "1.12", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server", "server-auto", "server-graceful", "service", "http1", "http2"] }
 hdrhistogram = { version = "7", default-features = false }
 http-body-util = "0.1"
+ed25519-dalek = "2.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

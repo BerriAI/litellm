@@ -14,6 +14,7 @@ use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use http::HeaderName;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
+use litellm_domain::cost::catalog::CatalogEntry;
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::policy::UnsupportedPolicy;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
@@ -389,6 +390,17 @@ pub trait CostBoundProvider: Provider {
         req: &FrozenRequest,
         price: &PriceVersion,
     ) -> Result<UpperBound, Unboundable>;
+}
+
+/// The catalog entry a cost bound prices a model with: the version's catalog row with that
+/// version's price overrides applied (§8.8). `None` when the version does not price the model.
+pub trait PriceLookup: Send + Sync {
+    fn model(
+        &self,
+        version: &PriceVersion,
+        provider: &ProviderId,
+        model: &str,
+    ) -> Option<Arc<CatalogEntry>>;
 }
 
 /// Every port one adapter implements; `bound` is mandatory.

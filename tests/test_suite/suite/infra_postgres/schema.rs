@@ -1,3 +1,4 @@
+use litellm_domain::identity::login::OrgAuthPolicy;
 use litellm_domain::state::api_key::{ApiKeyState, ApiKeyStatus, BlockReason, BlockReasons};
 use litellm_infra_postgres::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
@@ -222,4 +223,302 @@ async fn timestamptz_round_trips_via_epoch_micros() {
     }
     let err = ts_from_micros(i64::MAX).unwrap_err();
     assert!(err.to_string().contains(&i64::MAX.to_string()));
+}
+
+#[tokio::test]
+async fn p6_license_singletons_exist() {
+    let db = TestDb::fresh("schema_p6_license").unwrap();
+    let pool = db.pool().await.unwrap();
+    let singletons = sqlx::query!(
+        r#"SELECT (SELECT count(*) FROM deployment_identity) AS "identity!",
+                  (SELECT count(*) FROM license_clock) AS "clock!",
+                  (SELECT state FROM license_state) AS "state!",
+                  (SELECT count(*) FROM license_state) AS "states!""#
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (singletons.identity, singletons.clock, singletons.states),
+        (1, 1, 1)
+    );
+    assert_eq!(singletons.state, "community");
+
+    let usage = sqlx::query!(
+        r#"SELECT name AS "name!", value AS "value!" FROM license_usage ORDER BY name"#
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let usage: Vec<(String, i64)> = usage.into_iter().map(|r| (r.name, r.value)).collect();
+    let core: Vec<(String, i64)> = ["idp_users", "orgs", "teams", "users"]
+        .into_iter()
+        .map(|n| (n.to_owned(), 0))
+        .collect();
+    assert_eq!(usage, core);
+
+    let upserted = sqlx::query_scalar!(
+        r#"INSERT INTO license_usage (name, value) VALUES ($1, 1)
+           ON CONFLICT (name) DO UPDATE SET value = license_usage.value + 1 RETURNING value AS "value!""#,
+        "auto_router:semantic_v2"
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(upserted, 1);
+    for bad in ["auto_router:", "auto_router:Upper", "seats"] {
+        let err = sqlx::query!("INSERT INTO license_usage (name) VALUES ($1)", bad)
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert_eq!(sqlstate(err).as_deref(), Some("23514"), "{bad}");
+    }
+
+    for kind in ["license", "identity"] {
+        sqlx::query!(
+            "INSERT INTO event_outbox (event_id, kind, metadata) VALUES (gen_random_uuid(), $1, '{}')",
+            kind
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+}
+
+async fn insert_provider(
+    pool: &PgPool,
+    owner_org: Option<Ulid>,
+    kind: &str,
+    max_role: &str,
+    jwt: Option<(&str, &str)>,
+) -> Result<Ulid, sqlx::Error> {
+    let id = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO identity_providers (id, owner_org, name, kind, config, max_role, jwt_issuer, jwt_audience) \
+         VALUES ($1, $2, $3, $4, '{}', $5, $6, $7)",
+        to_uuid(id),
+        owner_org.map(to_uuid),
+        format!("idp-{id}"),
+        kind,
+        max_role,
+        jwt.map(|(iss, _)| iss),
+        jwt.map(|(_, aud)| aud)
+    )
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+async fn claim_domain(pool: &PgPool, org: Ulid, domain: &str) -> Result<Ulid, sqlx::Error> {
+    let id = Ulid::new();
+    sqlx::query!(
+        "INSERT INTO org_email_domains (id, domain, org_id, status, challenge_token) \
+         VALUES ($1, $2, $3, 'pending', 'challenge')",
+        to_uuid(id),
+        domain,
+        to_uuid(org)
+    )
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+async fn insert_mapping(
+    pool: &PgPool,
+    provider: Ulid,
+    platform_role: Option<&str>,
+    org: Option<Ulid>,
+    team: Option<Ulid>,
+    role: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query!(
+        "INSERT INTO idp_role_mappings (id, provider_id, match_kind, match_value, target_platform_role, \
+         target_org_id, target_team_id, target_role, confirm_platform_role) \
+         VALUES ($1, $2, 'group', 'admins', $3, $4, $5, $6, $3::text IS NOT NULL)",
+        to_uuid(Ulid::new()),
+        to_uuid(provider),
+        platform_role,
+        org.map(to_uuid),
+        team.map(to_uuid),
+        role
+    )
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+async fn insert_invitation(
+    pool: &PgPool,
+    t: FixtureIds,
+    team: Option<Ulid>,
+    role: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query!(
+        "INSERT INTO invitations (id, org_id, team_id, user_id, role, token_sha256, expires_at, created_by) \
+         VALUES ($1, $2, $3, $4, $5, sha256(gen_random_uuid()::text::bytea), now() + interval '7 days', 'test')",
+        to_uuid(Ulid::new()),
+        to_uuid(t.org),
+        team.map(to_uuid),
+        to_uuid(t.user),
+        role
+    )
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+fn assert_sqlstate(result: Result<impl std::fmt::Debug, sqlx::Error>, code: &str, case: &str) {
+    let err = result.expect_err(case);
+    assert_eq!(sqlstate(err).as_deref(), Some(code), "{case}");
+}
+
+#[tokio::test]
+async fn p6_identity_constraints() {
+    let db = TestDb::fresh("schema_p6_identity").unwrap();
+    let pool = db.pool().await.unwrap();
+    let t = TenantFixture::insert_org_team_key(&pool).await.unwrap();
+
+    for kind in ["identity_secret", "saml_sp_keypair"] {
+        sqlx::query!(
+            "INSERT INTO credentials (id, owner_org, name, credential_kind, ciphertext, wrapped_dek, kek_id) \
+             VALUES ($1, $2, $3, $3, '\\x00', '\\x00', 'kek-1')",
+            to_uuid(Ulid::new()),
+            to_uuid(t.org),
+            kind
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let platform_hook = insert_provider(&pool, None, "custom_auth_webhook", "platform_admin", None);
+    platform_hook.await.unwrap();
+    let org_hook = insert_provider(&pool, Some(t.org), "custom_auth_webhook", "member", None);
+    assert_sqlstate(org_hook.await, "23514", "org-scoped custom_auth_webhook");
+    let org_admin_cap = insert_provider(&pool, Some(t.org), "oidc", "platform_admin", None);
+    assert_sqlstate(
+        org_admin_cap.await,
+        "23514",
+        "org-scoped platform_admin cap",
+    );
+    let jwt_without_audience = insert_provider(&pool, None, "jwt", "member", None);
+    assert_sqlstate(
+        jwt_without_audience.await,
+        "23514",
+        "jwt without issuer and audience",
+    );
+
+    let jwt = Some(("https://iss.example", "aud-1"));
+    let first_jwt = insert_provider(&pool, None, "jwt", "member", jwt)
+        .await
+        .unwrap();
+    let second_jwt = insert_provider(&pool, Some(t.org), "jwt", "member", jwt);
+    assert_sqlstate(
+        second_jwt.await,
+        "23505",
+        "enabled jwt providers share (iss, aud)",
+    );
+    sqlx::query!(
+        "UPDATE identity_providers SET enabled = false WHERE id = $1",
+        to_uuid(first_jwt)
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    insert_provider(&pool, Some(t.org), "jwt", "member", jwt)
+        .await
+        .unwrap();
+
+    let other_org = insert_org(&pool, "schema-p6-other-org").await;
+    let claim = claim_domain(&pool, t.org, "corp.example").await.unwrap();
+    let rival = claim_domain(&pool, other_org, "corp.example");
+    assert_sqlstate(rival.await, "23505", "second live claim of a domain");
+    assert_sqlstate(
+        claim_domain(&pool, other_org, "Corp.example").await,
+        "23514",
+        "upper-case domain",
+    );
+    sqlx::query!(
+        "UPDATE org_email_domains SET status = 'revoked' WHERE id = $1",
+        to_uuid(claim)
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    claim_domain(&pool, other_org, "corp.example")
+        .await
+        .unwrap();
+
+    let oidc = insert_provider(&pool, None, "oidc", "platform_admin", None)
+        .await
+        .unwrap();
+    let both_targets = insert_mapping(&pool, oidc, None, Some(t.org), Some(t.team), Some("member"));
+    assert_sqlstate(
+        both_targets.await,
+        "23514",
+        "mapping with org and team targets",
+    );
+    let platform_with_role = insert_mapping(
+        &pool,
+        oidc,
+        Some("platform_admin"),
+        None,
+        None,
+        Some("member"),
+    );
+    assert_sqlstate(
+        platform_with_role.await,
+        "23514",
+        "platform mapping with a tenant role",
+    );
+    insert_mapping(&pool, oidc, Some("platform_admin"), None, None, None)
+        .await
+        .unwrap();
+    insert_mapping(&pool, oidc, None, None, Some(t.team), Some("team_admin"))
+        .await
+        .unwrap();
+
+    let dangling = sqlx::query!(
+        "UPDATE users SET managed_by_provider_id = $1 WHERE id = $2",
+        to_uuid(Ulid::new()),
+        to_uuid(t.user)
+    )
+    .execute(&pool)
+    .await;
+    assert_sqlstate(dangling, "23503", "user managed by a missing provider");
+
+    let foreign_team = TenantFixture::insert_org_team_key(&pool)
+        .await
+        .unwrap()
+        .team;
+    assert_sqlstate(
+        insert_invitation(&pool, t, Some(foreign_team), "member").await,
+        "23503",
+        "invitation team outside its org",
+    );
+    assert_sqlstate(
+        insert_invitation(&pool, t, Some(t.team), "org_admin").await,
+        "23514",
+        "org_admin invitation bound to a team",
+    );
+    insert_invitation(&pool, t, Some(t.team), "member")
+        .await
+        .unwrap();
+    insert_invitation(&pool, t, None, "org_admin")
+        .await
+        .unwrap();
+
+    let shape = sqlx::query!(
+        r#"SELECT (SELECT count(*) FROM information_schema.columns
+                   WHERE table_name = 'users' AND column_name = 'idp_subject') AS "idp_subject!",
+                  (SELECT count(*) FROM platform_settings) AS "settings!",
+                  (SELECT auth_policy FROM organizations WHERE id = $1) AS "auth_policy!""#,
+        to_uuid(t.org)
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((shape.idp_subject, shape.settings), (0, 1));
+    let policy: OrgAuthPolicy = serde_json::from_value(shape.auth_policy).unwrap();
+    assert_eq!(policy, OrgAuthPolicy::default());
 }

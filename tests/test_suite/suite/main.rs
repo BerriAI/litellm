@@ -39,6 +39,8 @@ mod infra_redis;
 
 mod infra_cache;
 
+mod infra_license;
+
 mod server;
 
 mod protocol;
