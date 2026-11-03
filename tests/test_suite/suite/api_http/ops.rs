@@ -1,0 +1,266 @@
+//! `/health/backlog`, `/health/drain` and `/health/shared-status` (plan Task 25, D34) over the
+//! real router and pipeline rig. Success paths use the `StubChat` of the D2 exception (plan
+//! E-T21-1): its usage only drives this repository's settlement arithmetic.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::StatusCode;
+use litellm_api_http::ops::DrainState;
+use litellm_app::ops::RedisHealth;
+use litellm_domain::admission::models::ModelGroupKind;
+use litellm_test_suite::tenant::GroupPolicy;
+use serde_json::{Value, json};
+
+use super::inference::{Site, header_of, json_of, request, trip, with_headers};
+use super::send;
+use crate::app::admission::e2e::{Setup, policy, rates};
+use crate::app::inference::rig::{STUB, chat, closed_base};
+use crate::support::bounded;
+
+const DRAIN: &str = "/health/drain";
+const TOKEN: &str = "s3cret-drain-token";
+
+fn chat_request(key: &str, stream: bool) -> axum::http::Request<Body> {
+    let mut body = chat("alpha");
+    body["stream"] = Value::Bool(stream);
+    let mut req = request(
+        "POST",
+        "/v1/chat/completions",
+        Some(key),
+        Body::from(body.to_string()),
+    );
+    req.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    req
+}
+
+fn drain_request(token: Option<&str>) -> axum::http::Request<Body> {
+    let req = request("GET", DRAIN, None, Body::empty());
+    match token {
+        Some(token) => with_headers(req, &[("x-drain-token", token)]),
+        None => req,
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn drain_disabled_404_wrong_token_401_drains_inflight() {
+    bounded(async {
+        let mut site = Site::open("http_drain", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
+        let key = site.key().to_owned();
+
+        let (status, _, _) = send(&site.app, drain_request(Some(TOKEN))).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "without a configured token the route does not exist"
+        );
+
+        let state = DrainState::new();
+        let app = site.app_with(Arc::clone(&state), Some(TOKEN), Duration::from_millis(400));
+        for wrong in [
+            None,
+            Some("wrong"),
+            Some("s3cret-drain-toke"),
+            Some("s3cret-drain-token "),
+        ] {
+            let (status, _, body) = send(&app, drain_request(wrong)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "token {wrong:?}");
+            assert_eq!(json_of(&body)["error"]["code"], "unauthenticated");
+        }
+        assert!(
+            !state.is_draining(),
+            "a refused drain request drains nothing"
+        );
+        assert_eq!(
+            send(&app, chat_request(&key, false)).await.0,
+            StatusCode::OK
+        );
+
+        site.rig.stall_next_stream();
+        let response = tower::ServiceExt::oneshot(app.clone(), chat_request(&key, true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let held = response.into_body();
+        let (status, _, body) = send(&app, drain_request(Some(TOKEN))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            json_of(&body),
+            json!({"status": "timeout", "drained_requests": 0, "remaining_requests": 1}),
+            "a stream still open outlasts the grace period"
+        );
+        assert!(state.is_draining());
+        let (status, headers, body) = send(&app, chat_request(&key, false)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(json_of(&body)["error"]["code"], "shutting_down");
+        assert!(headers.contains_key("retry-after"));
+        drop(held);
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn drain_waits_for_the_call_in_flight() {
+    bounded(async {
+        let mut site = Site::open("http_drain_wait", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
+        let key = site.key().to_owned();
+        let state = DrainState::new();
+        let app = site.app_with(Arc::clone(&state), Some(TOKEN), Duration::from_secs(30));
+
+        site.rig.pause_next_call();
+        let call = tokio::spawn({
+            let app = app.clone();
+            let req = chat_request(&key, false);
+            async move { send(&app, req).await }
+        });
+        site.rig.call_entered().await;
+        assert_eq!(state.in_flight(), 1);
+
+        let drain = tokio::spawn({
+            let app = app.clone();
+            async move { send(&app, drain_request(Some(TOKEN))).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !drain.is_finished(),
+            "the drain waits while a call is in flight"
+        );
+        assert!(state.is_draining());
+
+        site.rig.release_call();
+        let (status, _, body) = drain.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            json_of(&body),
+            json!({"status": "drained", "drained_requests": 1})
+        );
+        assert_eq!(
+            call.await.unwrap().0,
+            StatusCode::OK,
+            "the call in flight is served to its end"
+        );
+        assert_eq!(state.in_flight(), 0);
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn backlog_counts() {
+    bounded(async {
+        let mut site = Site::open(
+            "http_backlog",
+            Setup {
+                team_policy: Some(policy(None, Some(rates(Some(1), None, None)))),
+                ..Setup::default()
+            },
+            100,
+        )
+        .await;
+        site.stub_group("alpha").await;
+        let key = site.key().to_owned();
+        let backlog = || {
+            let req = request("GET", "/health/backlog", Some(&key), Body::empty());
+            send(&site.app, req)
+        };
+
+        let (status, headers, _) = send(
+            &site.app,
+            request("GET", "/health/backlog", None, Body::empty()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "the route needs an inference key"
+        );
+        assert!(header_of(&headers, "x-request-id").starts_with("req_"));
+        assert_eq!(
+            json_of(&backlog().await.2),
+            json!({"in_flight_requests": 0, "admitted_requests": 0, "rejected_requests": 0})
+        );
+
+        site.rig.pause_next_call();
+        let first = tokio::spawn({
+            let app = site.app.clone();
+            let req = chat_request(&key, false);
+            async move { send(&app, req).await }
+        });
+        site.rig.call_entered().await;
+        assert_eq!(
+            json_of(&backlog().await.2),
+            json!({"in_flight_requests": 1, "admitted_requests": 0, "rejected_requests": 0})
+        );
+
+        let (status, _, _) = send(&site.app, chat_request(&key, false)).await;
+        assert_eq!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "rpm 1 is used up by the first call"
+        );
+        site.rig.release_call();
+        assert_eq!(first.await.unwrap().0, StatusCode::OK);
+        assert_eq!(
+            json_of(&backlog().await.2),
+            json!({"in_flight_requests": 0, "admitted_requests": 1, "rejected_requests": 1})
+        );
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn shared_status_reports_redis() {
+    bounded(async {
+        let mut site = Site::open("http_shared_status", Setup::default(), 100).await;
+        let group = site
+            .rig
+            .group("alpha", ModelGroupKind::Exact, GroupPolicy::default())
+            .await;
+        let cooling = site
+            .rig
+            .deployment(group, STUB, closed_base(), "gpt-4o")
+            .await;
+        site.rig
+            .deployment(group, STUB, closed_base(), "gpt-4o")
+            .await;
+        site.rig.publish().await;
+        let key = site.key().to_owned();
+        let status_of = || {
+            let req = request("GET", "/health/shared-status", Some(&key), Body::empty());
+            send(&site.app, req)
+        };
+
+        let (status, _, _) = send(
+            &site.app,
+            request("GET", "/health/shared-status", None, Body::empty()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        site.readiness_writer.set_redis(RedisHealth::Up);
+        trip(&site, cooling, 60_000).await;
+        let (status, _, body) = status_of().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            json_of(&body),
+            json!({"shared_health_enabled": true, "redis_available": true, "cooling_deployments": 1})
+        );
+
+        site.readiness_writer.set_redis(RedisHealth::Down);
+        assert_eq!(json_of(&status_of().await.2)["redis_available"], false);
+        site.close().await;
+    })
+    .await;
+}

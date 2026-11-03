@@ -48,7 +48,7 @@ const LIFECYCLE_JOB: JobName = JobName("key_lifecycle");
 /// Business time the tests move by hand (`Clock` is a replaceable seam, §11), whole
 /// microseconds like `timestamptz`.
 #[derive(Clone)]
-pub(super) struct TestClock(Arc<Mutex<Timestamp>>);
+pub(crate) struct TestClock(Arc<Mutex<Timestamp>>);
 
 impl TestClock {
     pub(super) fn new() -> TestClock {

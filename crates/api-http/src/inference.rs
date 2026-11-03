@@ -1,0 +1,695 @@
+//! The inference surface over HTTP (design §4.3, §8.4.2.4, §8.11, appendix A.2; plan Task 25):
+//! the call routes, `/v1/models`, the Azure-style aliases, the unauthenticated `event_logging`
+//! route and the health routes of [`crate::ops`].
+//!
+//! The edge generates the request id, reads the body under its size limit as it arrives, turns
+//! the pipeline's answer into a response, and renders every refusal through [`crate::error`].
+
+use std::convert::Infallible;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::http::request::Parts;
+use axum::response::Response;
+use axum::routing::{MethodRouter, get, post};
+use bytes::BytesMut;
+use futures_util::StreamExt;
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use litellm_app::auth::{AuthError, Principal};
+use litellm_app::error::AppError;
+use litellm_app::identity::api_auth::ApiAuthentication;
+use litellm_app::inference::models::ModelListing;
+use litellm_app::inference::{
+    CallEndpoint, CallPipeline, CallResponse, ChatEndpoint, CompletionsEndpoint, Inbound,
+    MessagesEndpoint, PipelineServices, ResponseBody, ResponseHeaders,
+};
+use litellm_app::ops::edge::{EventLogGate, EventLogVerdict, SharedStatus};
+use litellm_domain::ids::RequestId;
+use litellm_util::secret::SecretValue;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
+
+use crate::auth::credentials;
+use crate::client_ip::{TrustedProxies, request_context};
+use crate::error::{EdgeRefusal, ErrorProtocol, ratelimit_headers, render, render_refusal};
+use crate::ops::{DrainState, InFlightGuard, inference_health, json_response};
+
+/// The body `event_logging` accepts, 1 MiB (design §8.23.13).
+pub const EVENT_LOGGING_MAX_BYTES: usize = 1_048_576;
+const MAX_CLIENT_REQUEST_ID: usize = 128;
+const MAX_TRACESTATE_BYTES: usize = 512;
+const MAX_TRACESTATE_MEMBERS: usize = 32;
+const X_REQUEST_ID: &str = "x-request-id";
+const TRACEPARENT: &str = "traceparent";
+const TRACESTATE: &str = "tracestate";
+const EVENT_LOGGING_PATH: &str = "/api/event_logging/batch";
+const MODELS_PATH: &str = "/v1/models";
+const MODEL_PATH: &str = "/v1/models/{id}";
+/// Headers the pipeline never receives: credentials, and the ids this module owns.
+const WITHHELD: [&str; 8] = [
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "x-litellm-api-key",
+    "cookie",
+    X_REQUEST_ID,
+    TRACEPARENT,
+    TRACESTATE,
+];
+
+/// What the HTTP edge needs besides the pipeline's services.
+pub struct Edge {
+    pub models: Arc<dyn ModelListing>,
+    pub event_log: Arc<dyn EventLogGate>,
+    pub shared_status: Arc<SharedStatus>,
+    pub drain: Arc<DrainState>,
+    pub trusted_proxies: TrustedProxies,
+    /// Headers a trusted proxy may set to identify the caller (`[server.trusted_proxies]`).
+    pub identity_header_names: Vec<String>,
+    /// Largest accepted request body (32 MiB by default).
+    pub max_body_bytes: usize,
+    /// `[server] drain_token`; without one `/health/drain` does not exist.
+    pub drain_token: Option<SecretValue>,
+    pub shutdown_grace: Duration,
+}
+
+pub(crate) struct Http<A: ApiAuthentication> {
+    pub(crate) svc: Arc<PipelineServices<A>>,
+    pub(crate) edge: Edge,
+}
+
+impl<A: ApiAuthentication + 'static> Http<A> {
+    /// The principal of an inference request. Credentials come from the one extraction in
+    /// [`crate::auth`], the source IP from the request context's `client_ip`.
+    pub(crate) async fn authenticate(
+        &self,
+        parts: &Parts,
+        route: &str,
+    ) -> Result<Arc<Principal>, AppError> {
+        let creds = credentials(&parts.headers)?;
+        let ctx = self.context(parts, route)?;
+        Ok(self
+            .svc
+            .auth
+            .authenticate_inference(creds.as_ref(), &ctx)
+            .await?)
+    }
+
+    fn context(
+        &self,
+        parts: &Parts,
+        route: &str,
+    ) -> Result<litellm_app::auth::RequestContext, AppError> {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|connected| connected.0)
+            .ok_or(AppError::Internal("the peer address is not available"))?;
+        Ok(request_context(
+            parts,
+            peer,
+            &self.edge.trusted_proxies,
+            route,
+            &self.edge.identity_header_names,
+        ))
+    }
+}
+
+/// The routes of the inference surface over `services`, with the pieces of `edge`.
+pub fn router<A: ApiAuthentication + 'static>(
+    services: Arc<PipelineServices<A>>,
+    edge: Edge,
+) -> Router {
+    let http = Arc::new(Http {
+        svc: services,
+        edge,
+    });
+    Router::new()
+        .route(
+            "/v1/chat/completions",
+            call_route::<ChatEndpoint, A>(ErrorProtocol::OpenAi, "/v1/chat/completions"),
+        )
+        .route(
+            "/v1/completions",
+            call_route::<CompletionsEndpoint, A>(ErrorProtocol::OpenAi, "/v1/completions"),
+        )
+        .route(
+            "/v1/messages",
+            call_route::<MessagesEndpoint, A>(ErrorProtocol::Anthropic, "/v1/messages"),
+        )
+        .route(
+            "/openai/deployments/{model}/chat/completions",
+            alias_route::<ChatEndpoint, A>(
+                ErrorProtocol::OpenAi,
+                "/openai/deployments/{model}/chat/completions",
+            ),
+        )
+        .route(
+            "/openai/deployments/{model}/completions",
+            alias_route::<CompletionsEndpoint, A>(
+                ErrorProtocol::OpenAi,
+                "/openai/deployments/{model}/completions",
+            ),
+        )
+        .route(
+            "/engines/{model}/chat/completions",
+            alias_route::<ChatEndpoint, A>(
+                ErrorProtocol::OpenAi,
+                "/engines/{model}/chat/completions",
+            ),
+        )
+        .route(
+            "/engines/{model}/completions",
+            alias_route::<CompletionsEndpoint, A>(
+                ErrorProtocol::OpenAi,
+                "/engines/{model}/completions",
+            ),
+        )
+        .route(MODELS_PATH, get(list_models::<A>))
+        .route("/v1/models/{*id}", get(get_model::<A>))
+        .route(EVENT_LOGGING_PATH, post(event_logging::<A>))
+        .merge(inference_health::<A>())
+        .with_state(http)
+}
+
+#[derive(Clone, Copy)]
+struct Route {
+    pattern: &'static str,
+    protocol: ErrorProtocol,
+}
+
+fn call_route<E: CallEndpoint, A: ApiAuthentication + 'static>(
+    protocol: ErrorProtocol,
+    pattern: &'static str,
+) -> MethodRouter<Arc<Http<A>>> {
+    let route = Route { pattern, protocol };
+    post(move |State(http): State<Arc<Http<A>>>, req: Request| {
+        serve::<E, A>(http, req, route, None)
+    })
+}
+
+fn alias_route<E: CallEndpoint, A: ApiAuthentication + 'static>(
+    protocol: ErrorProtocol,
+    pattern: &'static str,
+) -> MethodRouter<Arc<Http<A>>> {
+    let route = Route { pattern, protocol };
+    post(
+        move |State(http): State<Arc<Http<A>>>, Path(model): Path<String>, req: Request| {
+            serve::<E, A>(http, req, route, Some(model))
+        },
+    )
+}
+
+/// The ids a client may send: its own request id (kept as a correlation field only) and the
+/// W3C trace context. A value that is not valid is ignored, never an error.
+struct ClientIds {
+    client_request_id: Option<String>,
+    traceparent: Option<String>,
+    tracestate: Option<String>,
+}
+
+impl ClientIds {
+    fn of(headers: &HeaderMap) -> ClientIds {
+        let traceparent = single(headers, TRACEPARENT).filter(|value| valid_traceparent(value));
+        let tracestate = traceparent
+            .as_ref()
+            .and_then(|_| joined_tracestate(headers));
+        ClientIds {
+            client_request_id: single(headers, X_REQUEST_ID)
+                .filter(|value| value.bytes().all(|byte| byte.is_ascii_graphic()))
+                .map(|value| value.chars().take(MAX_CLIENT_REQUEST_ID).collect()),
+            traceparent,
+            tracestate,
+        }
+    }
+}
+
+/// The value of `name` when it is sent exactly once, as visible ASCII.
+fn single(headers: &HeaderMap, name: &str) -> Option<String> {
+    let mut values = headers.get_all(name).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value.to_str().ok().map(str::to_owned),
+        _ => None,
+    }
+}
+
+fn is_lower_hex(text: &str, len: usize) -> bool {
+    text.len() == len
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn is_nonzero(text: &str) -> bool {
+    text.bytes().any(|byte| byte != b'0')
+}
+
+/// W3C Trace Context `traceparent`: `version-traceid-parentid-flags`, lowercase hex, `ff` is
+/// not a version, ids are not all zero, and version `00` has no further field.
+fn valid_traceparent(value: &str) -> bool {
+    let mut fields = value.split('-');
+    let (Some(version), Some(trace), Some(parent), Some(flags)) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    is_lower_hex(version, 2)
+        && version != "ff"
+        && is_lower_hex(trace, 32)
+        && is_nonzero(trace)
+        && is_lower_hex(parent, 16)
+        && is_nonzero(parent)
+        && is_lower_hex(flags, 2)
+        && (version != "00" || fields.next().is_none())
+}
+
+fn joined_tracestate(headers: &HeaderMap) -> Option<String> {
+    let values: Option<Vec<&str>> = headers
+        .get_all(TRACESTATE)
+        .iter()
+        .map(|value| value.to_str().ok())
+        .collect();
+    let joined = values?.join(",");
+    let visible = joined.chars().all(|c| matches!(c, ' '..='~'));
+    (!joined.trim().is_empty()
+        && visible
+        && joined.len() <= MAX_TRACESTATE_BYTES
+        && joined.split(',').count() <= MAX_TRACESTATE_MEMBERS)
+        .then_some(joined)
+}
+
+/// One request's identity at the edge: the id the service generated and what the client sent.
+struct Entry {
+    request_id: RequestId,
+    ids: ClientIds,
+}
+
+impl Entry {
+    fn begin<A: ApiAuthentication>(http: &Http<A>, headers: &HeaderMap) -> Entry {
+        Entry {
+            request_id: RequestId::from_ulid(http.svc.ids.ulid()),
+            ids: ClientIds::of(headers),
+        }
+    }
+
+    fn span(&self, route: &str) -> tracing::Span {
+        tracing::info_span!(
+            "http.request",
+            route,
+            request_id = %self.request_id,
+            client_request_id = self.ids.client_request_id.as_deref(),
+            traceparent = self.ids.traceparent.as_deref(),
+            tracestate = self.ids.tracestate.as_deref(),
+        )
+    }
+
+    fn stamp(&self, mut response: Response) -> Response {
+        if let Ok(value) = HeaderValue::from_str(&self.request_id.to_string()) {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static(X_REQUEST_ID), value);
+        }
+        response
+    }
+}
+
+/// Runs `work` under the span of a new request and stamps its response with the id the service
+/// generated for it.
+pub(crate) async fn traced<A: ApiAuthentication>(
+    http: &Http<A>,
+    headers: &HeaderMap,
+    route: &str,
+    work: impl Future<Output = Response>,
+) -> Response {
+    let entry = Entry::begin(http, headers);
+    let response = work.instrument(entry.span(route)).await;
+    entry.stamp(response)
+}
+
+fn answer((status, headers, body): (StatusCode, HeaderMap, Bytes)) -> Response {
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    response
+}
+
+pub(crate) fn fail(error: &AppError, protocol: ErrorProtocol) -> Response {
+    answer(render(error, protocol))
+}
+
+fn refuse(refusal: EdgeRefusal, protocol: ErrorProtocol) -> Response {
+    answer(render_refusal(refusal, protocol))
+}
+
+enum BodyError {
+    TooLarge,
+    Unreadable,
+}
+
+fn is_length_limit(error: &axum::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = source {
+        if current.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        source = current.source();
+    }
+    false
+}
+
+/// Reads `body` chunk by chunk and stops at the first byte past `limit`; nothing beyond the
+/// limit is ever held. With `keep` false the bytes are counted and dropped.
+async fn read_body(
+    body: Body,
+    headers: &HeaderMap,
+    limit: usize,
+    keep: bool,
+) -> Result<Bytes, BodyError> {
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok());
+    if declared.is_some_and(|length| length > limit) {
+        return Err(BodyError::TooLarge);
+    }
+    let mut stream = body.into_data_stream();
+    let mut seen = 0usize;
+    let mut kept = BytesMut::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| {
+            if is_length_limit(&error) {
+                BodyError::TooLarge
+            } else {
+                BodyError::Unreadable
+            }
+        })?;
+        seen = seen.saturating_add(chunk.len());
+        if seen > limit {
+            return Err(BodyError::TooLarge);
+        }
+        if keep {
+            kept.extend_from_slice(&chunk);
+        }
+    }
+    Ok(kept.freeze())
+}
+
+fn body_failure(error: &BodyError, limit: usize, protocol: ErrorProtocol) -> Response {
+    match error {
+        BodyError::TooLarge => refuse(
+            EdgeRefusal::PayloadTooLarge { limit_bytes: limit },
+            protocol,
+        ),
+        BodyError::Unreadable => fail(
+            &AppError::InvalidRequest {
+                reason: "the request body could not be read".to_owned(),
+            },
+            protocol,
+        ),
+    }
+}
+
+/// The body of an alias route with the model of its path: absent from the body it is added, a
+/// different one is a conflict. A body that is not a JSON object is left for the pipeline to
+/// refuse.
+fn with_path_model(raw: Bytes, model: &str) -> Result<Bytes, AppError> {
+    let Ok(Value::Object(mut object)) = serde_json::from_slice::<Value>(&raw) else {
+        return Ok(raw);
+    };
+    match object.get("model") {
+        Some(Value::String(named)) if named == model => Ok(raw),
+        Some(_) => Err(AppError::InvalidRequest {
+            reason: "the model in the request body differs from the model in the path".to_owned(),
+        }),
+        None => {
+            object.insert("model".to_owned(), Value::String(model.to_owned()));
+            serde_json::to_vec(&object)
+                .map(Bytes::from)
+                .map_err(|_| AppError::Internal("request encoding"))
+        }
+    }
+}
+
+fn forwarded(headers: &HeaderMap, ids: &ClientIds) -> Vec<(String, String)> {
+    let trace = [
+        (TRACEPARENT, ids.traceparent.as_ref()),
+        (TRACESTATE, ids.tracestate.as_ref()),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((name.to_owned(), value?.clone())));
+    headers
+        .iter()
+        .filter(|(name, _)| !WITHHELD.contains(&name.as_str()))
+        .filter_map(|(name, value)| {
+            Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+        })
+        .chain(trace)
+        .collect()
+}
+
+async fn serve<E: CallEndpoint, A: ApiAuthentication + 'static>(
+    http: Arc<Http<A>>,
+    req: Request,
+    route: Route,
+    path_model: Option<String>,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let entry = Entry::begin(&http, &parts.headers);
+    let span = entry.span(route.pattern);
+    let response = call::<E, A>(&http, &entry, route, path_model, parts, body)
+        .instrument(span)
+        .await;
+    entry.stamp(response)
+}
+
+async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
+    http: &Http<A>,
+    entry: &Entry,
+    route: Route,
+    path_model: Option<String>,
+    parts: Parts,
+    body: Body,
+) -> Response {
+    let Some(in_flight) = http.edge.drain.enter() else {
+        return refuse(EdgeRefusal::ShuttingDown, route.protocol);
+    };
+    let creds = match credentials(&parts.headers) {
+        Ok(Some(creds)) => creds,
+        Ok(None) => return fail(&AppError::Auth(AuthError::Unauthenticated), route.protocol),
+        Err(error) => return fail(&AppError::Auth(error), route.protocol),
+    };
+    let ctx = match http.context(&parts, route.pattern) {
+        Ok(ctx) => ctx,
+        Err(error) => return fail(&error, route.protocol),
+    };
+    let limit = http.edge.max_body_bytes;
+    let raw = match read_body(body, &parts.headers, limit, true).await {
+        Ok(raw) => raw,
+        Err(error) => return body_failure(&error, limit, route.protocol),
+    };
+    let raw = match path_model
+        .as_deref()
+        .map(|model| with_path_model(raw.clone(), model))
+    {
+        None => raw,
+        Some(Ok(merged)) => merged,
+        Some(Err(error)) => return fail(&error, route.protocol),
+    };
+    let cancel = CancellationToken::new();
+    let client_gone = cancel.clone().drop_guard();
+    let result = CallPipeline::<E, A>::new(Arc::clone(&http.svc))
+        .run(Inbound {
+            creds: Some(creds),
+            ctx,
+            headers: forwarded(&parts.headers, &entry.ids),
+            body: raw,
+            request_id: entry.request_id,
+            cancel,
+        })
+        .await;
+    drop(client_gone.disarm());
+    http.edge.drain.tally(result.as_ref().err());
+    match result {
+        Ok(response) => success::<E>(response, route.protocol, in_flight),
+        Err(error) => fail(&error, route.protocol),
+    }
+}
+
+fn set(headers: &mut HeaderMap, name: &'static str, value: &str) {
+    if let Ok(value) = HeaderValue::from_str(value) {
+        headers.insert(HeaderName::from_static(name), value);
+    }
+}
+
+fn gateway_headers(source: &ResponseHeaders) -> HeaderMap {
+    let mut headers = ratelimit_headers(&source.ratelimit);
+    set(&mut headers, "x-litellm-model-group", &source.model_group);
+    if let Some(deployment) = source.deployment {
+        set(
+            &mut headers,
+            "x-litellm-deployment",
+            &deployment.to_string(),
+        );
+    }
+    set(
+        &mut headers,
+        "x-litellm-fallback",
+        if source.fallback { "true" } else { "false" },
+    );
+    if !source.dropped_params.is_empty() {
+        set(
+            &mut headers,
+            "x-litellm-dropped-params",
+            &source.dropped_params.join(","),
+        );
+    }
+    if let Some(cost) = &source.response_cost {
+        set(
+            &mut headers,
+            "x-litellm-response-cost",
+            &cost.amount().to_string(),
+        );
+    }
+    headers
+}
+
+/// The response of a served call. A stream carries `in_flight` with it, so the instance counts
+/// the call as in flight until the client has the last frame or goes away. The handler does not
+/// cancel the call's token on return: the stream's settlement runs behind the response.
+fn success<E: CallEndpoint>(
+    response: CallResponse<E>,
+    protocol: ErrorProtocol,
+    in_flight: InFlightGuard,
+) -> Response {
+    let Ok(status) = StatusCode::from_u16(response.status) else {
+        return fail(
+            &AppError::Internal("the pipeline answered with an invalid status"),
+            protocol,
+        );
+    };
+    let mut headers = gateway_headers(&response.headers);
+    let body = match response.body {
+        ResponseBody::Complete(complete) => match serde_json::to_vec(&complete) {
+            Ok(bytes) => {
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+                Body::from(bytes)
+            }
+            Err(_) => return fail(&AppError::Internal("response encoding"), protocol),
+        },
+        ResponseBody::Stream(frames) => {
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            );
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            Body::from_stream(frames.map(move |frame| {
+                let _held = &in_flight;
+                Ok::<Bytes, Infallible>(frame)
+            }))
+        }
+    };
+    let mut out = Response::new(body);
+    *out.status_mut() = status;
+    *out.headers_mut() = headers;
+    out
+}
+
+/// Whether `?expand=` names `model_info`.
+fn expands_model_info(query: Option<&str>) -> bool {
+    query.is_some_and(|query| {
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .filter(|(name, _)| *name == "expand")
+            .any(|(_, value)| value.split(',').any(|item| item == "model_info"))
+    })
+}
+
+async fn list_models<A: ApiAuthentication + 'static>(
+    State(http): State<Arc<Http<A>>>,
+    req: Request,
+) -> Response {
+    let (parts, _) = req.into_parts();
+    traced(&http, &parts.headers, MODELS_PATH, async {
+        let principal = match http.authenticate(&parts, MODELS_PATH).await {
+            Ok(principal) => principal,
+            Err(error) => return fail(&error, ErrorProtocol::OpenAi),
+        };
+        let expand = expands_model_info(parts.uri.query());
+        match http.edge.models.list(&principal, expand).await {
+            Ok(list) => json_of(&list),
+            Err(error) => fail(&error, ErrorProtocol::OpenAi),
+        }
+    })
+    .await
+}
+
+async fn get_model<A: ApiAuthentication + 'static>(
+    State(http): State<Arc<Http<A>>>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let (parts, _) = req.into_parts();
+    traced(&http, &parts.headers, MODEL_PATH, async {
+        let principal = match http.authenticate(&parts, MODEL_PATH).await {
+            Ok(principal) => principal,
+            Err(error) => return fail(&error, ErrorProtocol::OpenAi),
+        };
+        let expand = expands_model_info(parts.uri.query());
+        match http.edge.models.get(&principal, &id, expand).await {
+            Ok(model) => json_of(&model),
+            Err(error) => fail(&error, ErrorProtocol::OpenAi),
+        }
+    })
+    .await
+}
+
+fn json_of<T: serde::Serialize>(value: &T) -> Response {
+    match serde_json::to_value(value) {
+        Ok(body) => json_response(StatusCode::OK, &body),
+        Err(_) => fail(
+            &AppError::Internal("response encoding"),
+            ErrorProtocol::OpenAi,
+        ),
+    }
+}
+
+/// `POST /api/event_logging/batch`: no authentication, body of at most 1 MiB that is counted
+/// and never parsed, and a per-IP throttle on the real client IP. When the throttle cannot be
+/// read the request is refused (503): the route is open to anyone, so it fails closed.
+async fn event_logging<A: ApiAuthentication + 'static>(
+    State(http): State<Arc<Http<A>>>,
+    req: Request,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let protocol = ErrorProtocol::Anthropic;
+    traced(&http, &parts.headers, EVENT_LOGGING_PATH, async {
+        let ctx = match http.context(&parts, EVENT_LOGGING_PATH) {
+            Ok(ctx) => ctx,
+            Err(error) => return fail(&error, protocol),
+        };
+        match http.edge.event_log.check(ctx.client_ip).await {
+            EventLogVerdict::Admit => {}
+            EventLogVerdict::Limited { retry_after } => {
+                return refuse(EdgeRefusal::RateLimited { retry_after }, protocol);
+            }
+            EventLogVerdict::Unavailable => {
+                return refuse(EdgeRefusal::LimiterUnavailable, protocol);
+            }
+        }
+        match read_body(body, &parts.headers, EVENT_LOGGING_MAX_BYTES, false).await {
+            Ok(_) => json_response(StatusCode::OK, &json!({"status": "ok"})),
+            Err(error) => body_failure(&error, EVENT_LOGGING_MAX_BYTES, protocol),
+        }
+    })
+    .await
+}

@@ -112,6 +112,7 @@ enum Kind {
     Conflict,
     Billing,
     InvalidRequest,
+    TooLarge,
     RateLimit,
     Server,
     Unavailable,
@@ -124,12 +125,17 @@ impl Kind {
         if matches!(error, AppError::Upstream(u) if u.class == UpstreamErrorClass::Overloaded) {
             return Kind::Overloaded;
         }
+        Kind::of_status(status)
+    }
+
+    fn of_status(status: StatusCode) -> Kind {
         match status.as_u16() {
             401 => Kind::Authentication,
             402 => Kind::Billing,
             403 => Kind::Permission,
             404 => Kind::NotFound,
             409 => Kind::Conflict,
+            413 => Kind::TooLarge,
             429 => Kind::RateLimit,
             503 => Kind::Unavailable,
             504 => Kind::Timeout,
@@ -145,7 +151,7 @@ impl Kind {
             Kind::NotFound => "not_found_error",
             Kind::Conflict => "conflict",
             Kind::Billing => "insufficient_quota",
-            Kind::InvalidRequest => "invalid_request_error",
+            Kind::InvalidRequest | Kind::TooLarge => "invalid_request_error",
             Kind::RateLimit => "rate_limit_error",
             Kind::Server | Kind::Unavailable | Kind::Timeout | Kind::Overloaded => "server_error",
         }
@@ -158,6 +164,7 @@ impl Kind {
             Kind::NotFound => "not_found_error",
             Kind::Conflict | Kind::InvalidRequest => "invalid_request_error",
             Kind::Billing => "billing_error",
+            Kind::TooLarge => "request_too_large",
             Kind::RateLimit => "rate_limit_error",
             Kind::Server | Kind::Unavailable => "api_error",
             Kind::Timeout => "timeout_error",
@@ -414,27 +421,135 @@ fn extras(error: &AppError) -> Map<String, Value> {
 }
 
 fn body(error: &AppError, protocol: ErrorProtocol, status: StatusCode, code: &str) -> Value {
-    let kind = Kind::of(error, status);
+    let code = match error {
+        AppError::Plugin(PluginRejection::Rejected { code, .. }) => plugin_code(code),
+        _ => code.to_owned(),
+    };
+    envelope(
+        protocol,
+        Kind::of(error, status),
+        &Fields {
+            code: &code,
+            message: &message(error),
+            param: param(error),
+            extras: extras(error),
+        },
+    )
+}
+
+struct Fields<'a> {
+    code: &'a str,
+    message: &'a str,
+    param: Option<&'a str>,
+    extras: Map<String, Value>,
+}
+
+/// The JSON error body of `protocol`: OpenAI's `error` object with `code`, Anthropic's typed
+/// envelope without it.
+fn envelope(protocol: ErrorProtocol, kind: Kind, fields: &Fields<'_>) -> Value {
     match protocol {
         ErrorProtocol::OpenAi => {
-            let code = match error {
-                AppError::Plugin(PluginRejection::Rejected { code, .. }) => plugin_code(code),
-                _ => code.to_owned(),
-            };
             let mut detail = Map::from_iter([
-                ("message".to_owned(), json!(message(error))),
+                ("message".to_owned(), json!(fields.message)),
                 ("type".to_owned(), json!(kind.openai())),
-                ("param".to_owned(), json!(param(error))),
-                ("code".to_owned(), json!(code)),
+                ("param".to_owned(), json!(fields.param)),
+                ("code".to_owned(), json!(fields.code)),
             ]);
-            detail.extend(extras(error));
+            detail.extend(fields.extras.clone());
             json!({ "error": detail })
         }
         ErrorProtocol::Anthropic => json!({
             "type": "error",
-            "error": {"type": kind.anthropic(), "message": message(error)},
+            "error": {"type": kind.anthropic(), "message": fields.message},
         }),
     }
+}
+
+fn retry_headers(headers: &mut HeaderMap, wait: Duration) {
+    let millis = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+    headers.insert(
+        header::RETRY_AFTER,
+        HeaderValue::from(millis.div_ceil(1_000)),
+    );
+    headers.insert(
+        HeaderName::from_static("retry-after-ms"),
+        HeaderValue::from(millis),
+    );
+}
+
+/// A refusal of the HTTP edge before the pipeline runs, which no [`AppError`] names: the request
+/// is too large, the unauthenticated route is over its limit, or the instance is draining.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeRefusal {
+    PayloadTooLarge {
+        limit_bytes: usize,
+    },
+    /// 429; `retry_after` is when the limit frees a slot, `None` when waiting does not help.
+    RateLimited {
+        retry_after: Option<Duration>,
+    },
+    LimiterUnavailable,
+    ShuttingDown,
+}
+
+impl EdgeRefusal {
+    fn status_code_message(self) -> (StatusCode, &'static str, String) {
+        match self {
+            EdgeRefusal::PayloadTooLarge { limit_bytes } => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                format!("the request body exceeds the limit of {limit_bytes} bytes"),
+            ),
+            EdgeRefusal::RateLimited { .. } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "too many requests from this address".to_owned(),
+            ),
+            EdgeRefusal::LimiterUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "rate_limiter_unavailable",
+                UNAVAILABLE_MESSAGE.to_owned(),
+            ),
+            EdgeRefusal::ShuttingDown => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shutting_down",
+                "the instance is shutting down".to_owned(),
+            ),
+        }
+    }
+}
+
+/// The status, headers and JSON body of `refusal` in the dialect of `protocol`.
+pub fn render_refusal(
+    refusal: EdgeRefusal,
+    protocol: ErrorProtocol,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let (status, code, text) = refusal.status_code_message();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    match refusal {
+        EdgeRefusal::RateLimited { retry_after } => {
+            if let Some(wait) = retry_after {
+                retry_headers(&mut headers, wait);
+            }
+        }
+        EdgeRefusal::LimiterUnavailable | EdgeRefusal::ShuttingDown => {
+            retry_headers(&mut headers, DEFAULT_RETRY_AFTER);
+        }
+        EdgeRefusal::PayloadTooLarge { .. } => {}
+    }
+    let kind = Kind::of_status(status);
+    let fields = Fields {
+        code,
+        message: &text,
+        param: None,
+        extras: Map::new(),
+    };
+    let body = Bytes::from(envelope(protocol, kind, &fields).to_string());
+    (status, headers, body)
 }
 
 /// The wait a response asks for: the error's own when it knows one, otherwise the default. A
@@ -523,15 +638,7 @@ pub fn render(error: &AppError, protocol: ErrorProtocol) -> (StatusCode, HeaderM
         }
     }
     if let Some(wait) = retry_wait(error, status) {
-        let millis = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
-        headers.insert(
-            header::RETRY_AFTER,
-            HeaderValue::from(millis.div_ceil(1_000)),
-        );
-        headers.insert(
-            HeaderName::from_static("retry-after-ms"),
-            HeaderValue::from(millis),
-        );
+        retry_headers(&mut headers, wait);
     }
     let body = Bytes::from(body(error, protocol, status, code).to_string());
     (status, headers, body)
