@@ -32,6 +32,8 @@ pub enum LicenseError {
     IdempotencyMismatch,
     #[error("license not found")]
     NotFound,
+    #[error("invalid input: {0}")]
+    Validation(String),
     #[error("persistence failed: {0}")]
     Persistence(String),
 }
@@ -39,16 +41,15 @@ pub enum LicenseError {
 impl From<LicenseRepoError> for LicenseError {
     fn from(e: LicenseRepoError) -> LicenseError {
         match e {
-            LicenseRepoError::Duplicate | LicenseRepoError::IdConflict { .. } => {
-                LicenseError::Duplicate
-            }
+            LicenseRepoError::IdConflict { .. } => LicenseError::Duplicate,
+            LicenseRepoError::IdempotencyMismatch => LicenseError::IdempotencyMismatch,
             LicenseRepoError::SrlRollback { stored, offered } => {
                 LicenseError::SrlRollback { stored, offered }
             }
             LicenseRepoError::NotFound => LicenseError::NotFound,
-            other @ (LicenseRepoError::Fenced { .. } | LicenseRepoError::Persistence(_)) => {
-                LicenseError::Persistence(other.to_string())
-            }
+            other @ (LicenseRepoError::Duplicate
+            | LicenseRepoError::Fenced { .. }
+            | LicenseRepoError::Persistence(_)) => LicenseError::Persistence(other.to_string()),
         }
     }
 }

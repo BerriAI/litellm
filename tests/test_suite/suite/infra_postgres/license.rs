@@ -15,7 +15,7 @@ use litellm_ports::config::{ConfigNotification, ConfigScope, NOTIFY_CHANNEL};
 use litellm_ports::jobs::{JobName, LeaderEpoch, LeaderLease};
 use litellm_ports::license::{
     LicenseAlert, LicenseImport, LicenseRepo, LicenseRepoError, LicenseVerifier, NewLicenseRow,
-    NewSrlRow, RecordOutcome, StateRecord, UsageDrift,
+    NewSrlRow, RecordOutcome, SrlImport, StateRecord, UsageDrift,
 };
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use litellm_test_suite::license_keys::TestKeys;
@@ -327,11 +327,11 @@ async fn import_is_idempotent_by_hash_and_bumps_global_revision() {
         let row = h.license(LicenseId::new(Ulid::new()), h.pg_now().await);
 
         assert_eq!(
-            h.repo.import_license(&admin(), &row).await.unwrap(),
+            h.repo.import_license(&admin(), None, &row).await.unwrap(),
             LicenseImport::Inserted
         );
         assert_eq!(
-            h.repo.import_license(&admin(), &row).await,
+            h.repo.import_license(&admin(), None, &row).await,
             Err(LicenseRepoError::Duplicate)
         );
 
@@ -385,13 +385,13 @@ async fn reimport_restores_removed_envelope_and_rejects_id_conflict() {
         let id = LicenseId::new(Ulid::new());
         let now = h.pg_now().await;
         let row = h.license(id, now);
-        h.repo.import_license(&admin(), &row).await.unwrap();
+        h.repo.import_license(&admin(), None, &row).await.unwrap();
         h.repo.remove_license(&admin(), id).await.unwrap();
         assert!(h.repo.load_inputs().await.unwrap().licenses.is_empty());
         let before_restore = h.global_revision().await;
 
         assert_eq!(
-            h.repo.import_license(&admin(), &row).await.unwrap(),
+            h.repo.import_license(&admin(), None, &row).await.unwrap(),
             LicenseImport::Restored
         );
         assert_eq!(h.global_revision().await, before_restore + 1);
@@ -416,7 +416,7 @@ async fn reimport_restores_removed_envelope_and_rejects_id_conflict() {
         assert_ne!(forged.envelope_sha256, row.envelope_sha256);
         let before_conflict = h.global_revision().await;
         assert_eq!(
-            h.repo.import_license(&admin(), &forged).await,
+            h.repo.import_license(&admin(), None, &forged).await,
             Err(LicenseRepoError::IdConflict { id })
         );
         assert_eq!(h.global_revision().await, before_conflict);
@@ -461,7 +461,8 @@ impl Harness {
         .unwrap();
         let repo = self.repo.clone();
         let offered = offered.clone();
-        let import = tokio::spawn(async move { repo.import_license(&admin(), &offered).await });
+        let import =
+            tokio::spawn(async move { repo.import_license(&admin(), None, &offered).await });
         wait_for_lock_waiters(&self.pool, 1).await;
         tx.commit().await.unwrap();
         import.await.unwrap()
@@ -508,24 +509,34 @@ async fn srl_sequence_only_increases() {
     bounded(async {
         let h = harness("license_srl_sequence").await;
         let before = h.global_revision().await;
-        h.repo.import_srl(&admin(), &h.srl(5)).await.unwrap();
         assert_eq!(
-            h.repo.import_srl(&admin(), &h.srl(5)).await,
+            h.repo.import_srl(&admin(), None, &h.srl(5)).await,
+            Ok(SrlImport::Imported)
+        );
+        assert_eq!(
+            h.repo.import_srl(&admin(), None, &h.srl(5)).await,
+            Ok(SrlImport::AlreadyImported)
+        );
+        let mut other = h.srl(5);
+        other.envelope = h.srl(6).envelope;
+        assert_eq!(
+            h.repo.import_srl(&admin(), None, &other).await,
             Err(LicenseRepoError::SrlRollback {
                 stored: 5,
                 offered: 5
             })
         );
         assert_eq!(
-            h.repo.import_srl(&admin(), &h.srl(4)).await,
+            h.repo.import_srl(&admin(), None, &h.srl(4)).await,
             Err(LicenseRepoError::SrlRollback {
                 stored: 5,
                 offered: 4
             })
         );
         assert_eq!(h.global_revision().await, before + 1);
+        assert_eq!(h.audits("srl.imported").await.len(), 1);
         let six = h.srl(6);
-        h.repo.import_srl(&admin(), &six).await.unwrap();
+        h.repo.import_srl(&admin(), None, &six).await.unwrap();
 
         assert_eq!(h.global_revision().await, before + 2);
         let stored = sqlx::query!("SELECT sequence, srl_id FROM license_revocations")
@@ -548,7 +559,7 @@ async fn remove_is_soft_and_keeps_envelope() {
     bounded(async {
         let h = harness("license_remove_soft").await;
         let row = h.license(LicenseId::new(Ulid::new()), h.pg_now().await);
-        h.repo.import_license(&admin(), &row).await.unwrap();
+        h.repo.import_license(&admin(), None, &row).await.unwrap();
         let before = h.global_revision().await;
 
         h.repo.remove_license(&admin(), row.id).await.unwrap();
@@ -613,14 +624,14 @@ async fn load_inputs_orders_licenses_by_id_and_reads_every_row() {
         let low = LicenseId::new(Ulid::from_parts(1, 1));
         let high = LicenseId::new(Ulid::from_parts(2, 1));
         h.repo
-            .import_license(&admin(), &h.license(high, now))
+            .import_license(&admin(), None, &h.license(high, now))
             .await
             .unwrap();
         h.repo
-            .import_license(&admin(), &h.license(low, now))
+            .import_license(&admin(), None, &h.license(low, now))
             .await
             .unwrap();
-        h.repo.import_srl(&admin(), &h.srl(1)).await.unwrap();
+        h.repo.import_srl(&admin(), None, &h.srl(1)).await.unwrap();
         sqlx::query!(
             "UPDATE license_state SET over_limit_since = transaction_timestamp(), state = 'grace'"
         )

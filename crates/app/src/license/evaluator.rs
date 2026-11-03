@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use litellm_domain::ids::LicenseId;
 use litellm_domain::license::document::{
     ParsedLicense, ParsedSrl, parse_envelope, parse_license_payload,
@@ -19,7 +19,7 @@ use litellm_domain::license::limits::Limits;
 use litellm_domain::license::select::{
     Candidate, CandidateStatus, license_input, select_effective,
 };
-use litellm_domain::state::license::{LicenseState, evaluate_state};
+use litellm_domain::state::license::{LicenseState, evaluate_state, grace_end};
 use litellm_ports::license::{LicenseInputs, LicenseRepo, LicenseVerifier};
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
@@ -136,7 +136,7 @@ impl<R: LicenseRepo, V: LicenseVerifier> LicenseEvaluator<R, V> {
     /// One evaluation of one `load_inputs` snapshot, published on success.
     pub async fn evaluate_once(&self) -> Result<Arc<LicenseEvaluation>, LicenseError> {
         let inputs = self.repo.load_inputs().await?;
-        let published = evaluate(&self.verifier, &inputs);
+        let published = evaluate(&self.verifier, &inputs)?;
         let evaluation = Arc::clone(&published.evaluation);
         self.writer.publish(published);
         Ok(evaluation)
@@ -147,10 +147,7 @@ impl<R: LicenseRepo, V: LicenseVerifier> LicenseEvaluator<R, V> {
     pub async fn run(&self, snapshot: SnapshotHandle, shutdown: CancellationToken) {
         let mut invalidations = snapshot.subscribe_invalidations();
         let mut listening = true;
-        let mut tick = tokio::time::interval_at(
-            tokio::time::Instant::now() + EVALUATION_PERIOD,
-            EVALUATION_PERIOD,
-        );
+        let mut tick = tokio::time::interval(EVALUATION_PERIOD);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
@@ -174,7 +171,10 @@ impl<R: LicenseRepo, V: LicenseVerifier> LicenseEvaluator<R, V> {
     }
 }
 
-fn evaluate<V: LicenseVerifier>(verifier: &V, inputs: &LicenseInputs) -> Published {
+fn evaluate<V: LicenseVerifier>(
+    verifier: &V,
+    inputs: &LicenseInputs,
+) -> Result<Published, LicenseError> {
     let candidates: Vec<Candidate> = inputs
         .licenses
         .iter()
@@ -193,6 +193,7 @@ fn evaluate<V: LicenseVerifier>(verifier: &V, inputs: &LicenseInputs) -> Publish
         warn_unknown(parsed);
     }
     let expires_at = effective.map(|p| p.expires_at);
+    let grace_until = effective.map(grace_until).transpose()?;
     let evaluation = LicenseEvaluation {
         state,
         features: effective.map_or_else(FeatureSet::empty, |p| p.features),
@@ -200,7 +201,7 @@ fn evaluate<V: LicenseVerifier>(verifier: &V, inputs: &LicenseInputs) -> Publish
         effective_license: effective.map(|p| p.license_id),
         t_eval,
         expires_at,
-        grace_until: effective.and_then(grace_until),
+        grace_until,
         over_limit_since: inputs.over_limit_since,
         rollback_detected_at: inputs.clock.rollback_detected_at,
     };
@@ -208,12 +209,12 @@ fn evaluate<V: LicenseVerifier>(verifier: &V, inputs: &LicenseInputs) -> Publish
         .iter()
         .map(|c| summary(c, &selection.statuses))
         .collect();
-    Published {
+    Ok(Published {
         evaluation: Arc::new(evaluation),
         recorded_state: inputs.recorded_state,
         usage: inputs.usage.clone(),
         licenses,
-    }
+    })
 }
 
 /// A verified license, or a parsed but unverified one that is kept for display only: an
@@ -259,9 +260,13 @@ fn warn_unknown(parsed: &ParsedLicense) {
     );
 }
 
-fn grace_until(parsed: &ParsedLicense) -> Option<Timestamp> {
-    let grace = SignedDuration::from_hours(i64::from(parsed.grace_days) * 24);
-    parsed.expires_at.checked_add(grace).ok()
+fn grace_until(parsed: &ParsedLicense) -> Result<Timestamp, LicenseError> {
+    grace_end(parsed.expires_at, parsed.grace_days).map_err(|e| {
+        LicenseError::Persistence(format!(
+            "the grace period of license {} ends beyond the time range: {e}",
+            parsed.license_id
+        ))
+    })
 }
 
 fn summary(c: &Candidate, statuses: &BTreeMap<LicenseId, CandidateStatus>) -> LicenseSummary {

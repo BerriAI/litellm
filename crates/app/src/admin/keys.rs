@@ -25,7 +25,7 @@ use litellm_domain::keys::{KeyFormatError, RotationPolicy, parse_key, render_key
 use litellm_domain::limits::LimitPolicy;
 use litellm_domain::state::api_key::BlockReason;
 use litellm_ports::clock::{Clock, IdGen, SecretRng};
-use litellm_ports::idempotency::{IdemState, IdempotencyKey, IdempotencyRepo};
+use litellm_ports::idempotency::{IdemState, IdempotencyKey, IdempotencyRepo, principal_id};
 use litellm_ports::keys::{
     Issued, IssuedSecret, KeyError, KeyOwner, KeyRepo, KeyWrite, NewKey, StoredKey,
 };
@@ -512,19 +512,6 @@ fn validate_request(req: &KeyRequest, now: Timestamp) -> Result<(), KeyError> {
         .transpose()
         .map(|_| ())
         .map_err(|e| KeyError::Validation(e.to_string()))
-}
-
-/// The idempotency principal of `actor`: `user:<ulid>`, `key:<ulid>`, `external:<audit id>` or `master_key`.
-pub(crate) fn principal_id(actor: &Actor) -> String {
-    match &actor.subject.caller {
-        Caller::Session { user } => format!("user:{user}"),
-        Caller::Key { key, .. } => format!("key:{key}"),
-        Caller::External {
-            user: Some(user), ..
-        } => format!("user:{user}"),
-        Caller::External { user: None, .. } => format!("external:{}", actor.audit_id),
-        Caller::MasterKey => "master_key".to_owned(),
-    }
 }
 
 /// The record key of `actor`'s write: `user:<ulid>` or `key:<ulid>` and the request digest.

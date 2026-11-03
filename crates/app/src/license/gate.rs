@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use jiff::Timestamp;
 use litellm_domain::ids::{EventId, OrgId};
 use litellm_domain::license::feature::{FeatureId, UnlicensedBehavior};
 use litellm_domain::license::gate::{
@@ -23,7 +24,7 @@ use super::{LicenseError, LicenseHandle};
 use crate::admin::tenancy::audit_entry;
 
 const ALERT_DEDUP_TTL: Duration = Duration::from_secs(3600);
-const ALERT_DEDUP_CAPACITY: u64 = 10_000;
+const ALERT_DEDUP_CAPACITY: u64 = 1_000;
 
 /// What a runtime use of a feature may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,7 +123,7 @@ struct Inner<R, G> {
     repo: R,
     ids: G,
     counters: Arc<GateCounters>,
-    alerted: Cache<(FeatureId, String), ()>,
+    alerted: Vec<Cache<String, ()>>,
 }
 
 pub struct Gate<R, G> {
@@ -143,10 +144,14 @@ where
     G: IdGen + 'static,
 {
     pub fn new(handle: LicenseHandle, repo: R, ids: G, counters: Arc<GateCounters>) -> Self {
-        let alerted = Cache::builder()
-            .time_to_live(ALERT_DEDUP_TTL)
-            .max_capacity(ALERT_DEDUP_CAPACITY)
-            .build();
+        let alerted = (0..FeatureId::COUNT)
+            .map(|_| {
+                Cache::builder()
+                    .time_to_live(ALERT_DEDUP_TTL)
+                    .max_capacity(ALERT_DEDUP_CAPACITY)
+                    .build()
+            })
+            .collect();
         Gate {
             inner: Arc::new(Inner {
                 handle,
@@ -208,14 +213,11 @@ where
             ),
         };
         GateCounters::add(counters, f);
-        let hour = evaluation.t_eval.strftime("%Y-%m-%dT%H");
-        let alert = FeatureAlert {
-            kind,
-            feature: f,
-            scope_key: scope_key.to_owned(),
-            dedup_key: format!("{}:{}:{scope_key}:{hour}", kind.alert_type(), f.id()),
-        };
-        self.alert_once(alert);
+        if let Some(seen) = self.inner.alerted.get(f as usize)
+            && !seen.contains_key(scope_key)
+        {
+            self.alert_once(seen, kind, f, scope_key, evaluation.t_eval);
+        }
         decision
     }
 
@@ -240,30 +242,38 @@ where
         Ok(())
     }
 
-    fn alert_once(&self, alert: FeatureAlert) {
-        let key = (alert.feature, alert.scope_key.clone());
-        if !self
-            .inner
-            .alerted
-            .entry(key.clone())
-            .or_insert(())
-            .is_fresh()
-        {
+    /// Writes the alert unless this scope already raised one this hour. A failed write is not
+    /// retried before the entry expires, so a failing database is not hit once per request.
+    fn alert_once(
+        &self,
+        seen: &Cache<String, ()>,
+        kind: FeatureAlertKind,
+        f: FeatureId,
+        scope_key: &str,
+        t_eval: Timestamp,
+    ) {
+        if !seen.entry(scope_key.to_owned()).or_insert(()).is_fresh() {
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            tracing::warn!(
-                feature = alert.feature.id(),
-                "no runtime to write a license alert"
-            );
-            self.inner.alerted.invalidate(&key);
+            tracing::warn!(feature = f.id(), "no runtime to write a license alert");
             return;
+        };
+        let alert = FeatureAlert {
+            kind,
+            feature: f,
+            scope_key: scope_key.to_owned(),
+            dedup_key: format!(
+                "{}:{}:{scope_key}:{}",
+                kind.alert_type(),
+                f.id(),
+                t_eval.strftime("%Y-%m-%dT%H")
+            ),
         };
         let inner = Arc::clone(&self.inner);
         runtime.spawn(async move {
             if let Err(error) = inner.repo.record_feature_alert(&alert).await {
                 tracing::warn!(%error, feature = alert.feature.id(), "failed to write a license alert");
-                inner.alerted.invalidate(&key);
             }
         });
     }
