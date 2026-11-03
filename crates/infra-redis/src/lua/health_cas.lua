@@ -1,7 +1,7 @@
 -- health_cas: moves breaker scopes to the states domain `transition` chose, all or none, only
 -- while each still holds the state domain started from. Leaving probing releases the scope's
--- probe right. With a probe ttl it also takes the probe right of every scope (`SET NX` in effect:
--- nothing moves while a right is held), so the right and the move to probing are one step. The
+-- probe right. With a probe ttl it also takes the probe right of every scope; the compare on the state (cooling down -> probing) is what makes
+-- the right unique, so the right and the move to probing are one step. The
 -- script decides nothing: the target states come from the caller.
 --
 -- KEYS: state_1..state_n, probe_1..probe_n.
@@ -26,9 +26,6 @@ for i = 1, scopes do
   local s, u, cd = tonumber(h[1]) or 0, tonumber(h[2]) or 0, tonumber(h[3]) or 0
   local base = 3 + (i - 1) * 5
   if s ~= tonumber(ARGV[base]) or u ~= tonumber(ARGV[base + 1]) then
-    matches = false
-  end
-  if probe_ttl > 0 and redis.call('EXISTS', KEYS[scopes + i]) == 1 then
     matches = false
   end
   current[#current + 1] = s

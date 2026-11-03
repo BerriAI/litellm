@@ -1,7 +1,7 @@
 //! `HealthView` (plan Task 15): the one-second state cache and the per-second batched report,
 //! over the real Redis store. Only the clock is replaced.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,7 @@ struct CountingStore {
     inner: RedisHealthStore,
     snapshots: AtomicUsize,
     reports: AtomicUsize,
+    fail_snapshots: AtomicBool,
 }
 
 impl CountingStore {
@@ -64,6 +65,7 @@ impl CountingStore {
             inner: RedisHealthStore::new(client, KeySpace::new(t.prefix())),
             snapshots: AtomicUsize::new(0),
             reports: AtomicUsize::new(0),
+            fail_snapshots: AtomicBool::new(false),
         })
     }
 
@@ -82,6 +84,9 @@ impl HealthStore for CountingStore {
         keys: &'a [HealthKey],
     ) -> BoxFuture<'a, Result<Vec<HealthState>, HealthError>> {
         self.snapshots.fetch_add(1, Ordering::SeqCst);
+        if self.fail_snapshots.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(HealthError::Unavailable) });
+        }
         self.inner.snapshot(keys)
     }
 
@@ -323,4 +328,104 @@ async fn an_unreachable_store_leaves_the_deployment_routable_and_drops_the_batch
     view.flush().await;
 
     assert_eq!(store.reports(), 1);
+}
+
+#[tokio::test]
+async fn a_probe_answered_with_a_request_error_closes_the_breaker() {
+    let t = TestRedis::new("view_probe_request_error").unwrap();
+    let store = CountingStore::new(&t).await;
+    let clock = TestClock::new();
+    let view = HealthView::new(store.clone(), clock.clone());
+    let k = key();
+    let server = failure(500, UpstreamErrorClass::Overloaded, 1);
+
+    for _ in 0..6 {
+        view.record(
+            &k,
+            Outcome::Failure {
+                failure: server,
+                probe: false,
+            },
+        );
+    }
+    view.flush().await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !store.try_probe(&k, Duration::from_secs(30)).await.unwrap() {
+        assert!(Instant::now() < deadline, "the cooldown never ended");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for class in [
+        UpstreamErrorClass::BadRequest,
+        UpstreamErrorClass::ContextWindow,
+        UpstreamErrorClass::ContentPolicy,
+    ] {
+        view.record(
+            &k,
+            Outcome::Failure {
+                failure: failure(400, class, 5_000),
+                probe: true,
+            },
+        );
+        view.flush().await;
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(view.state(&k).await, HealthState::Healthy, "{class:?}");
+        view.record(
+            &k,
+            Outcome::Failure {
+                failure: server,
+                probe: false,
+            },
+        );
+        view.flush().await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !store.try_probe(&k, Duration::from_secs(30)).await.unwrap() {
+            assert!(Instant::now() < deadline, "the cooldown never ended");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_store_error_keeps_the_last_known_state() {
+    let t = TestRedis::new("view_fallback").unwrap();
+    let store = CountingStore::new(&t).await;
+    let clock = TestClock::new();
+    let view = HealthView::new(store.clone(), clock.clone());
+    let mut conn = t.connection().await.unwrap();
+    let k = key();
+    redis::cmd("HSET")
+        .arg(format!(
+            "{}hs:{{deployment:{}}}:state",
+            t.prefix(),
+            k.deployment
+        ))
+        .arg("s")
+        .arg(1)
+        .arg("until")
+        .arg(4_000_000_000_000_000_u64)
+        .arg("cd")
+        .arg(5_000)
+        .query_async::<()>(&mut conn)
+        .await
+        .unwrap();
+    assert!(matches!(
+        view.state(&k).await,
+        HealthState::CoolingDown { .. }
+    ));
+
+    store.fail_snapshots.store(true, Ordering::SeqCst);
+    clock.advance(Duration::from_secs(1));
+    assert!(matches!(
+        view.state(&k).await,
+        HealthState::CoolingDown { .. }
+    ));
+    assert_eq!(store.snapshots(), 2);
+
+    store.fail_snapshots.store(false, Ordering::SeqCst);
+    clock.advance(Duration::from_secs(1));
+    assert!(matches!(
+        view.state(&k).await,
+        HealthState::CoolingDown { .. }
+    ));
+    assert_eq!(store.snapshots(), 3);
 }
