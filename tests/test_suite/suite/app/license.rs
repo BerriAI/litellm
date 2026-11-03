@@ -1555,6 +1555,21 @@ async fn admin_create_over_limit_succeeds_and_enters_grace() {
         assert_eq!(env.usage("users").await, 4);
         assert_eq!(env.over_limit_since().await, since);
         assert_eq!(env.over_limit_alerts("users").await.len(), 1);
+        let audits = sqlx::query!(
+            "SELECT target_kind, target_id, details FROM audit_log
+              WHERE action = 'license.limit_exceeded' ORDER BY id"
+        )
+        .fetch_all(&env.pool)
+        .await
+        .unwrap();
+        assert_eq!(audits.len(), 2);
+        assert_eq!(audits[0].target_kind, "license_usage");
+        assert_eq!(audits[0].target_id, "users");
+        assert_eq!(
+            audits[0].details,
+            json!({"counter": "users", "value": 3, "limit": 2, "point": "AdminCreateUser"})
+        );
+        assert_eq!(audits[1].details["value"], 4);
         env.close().await;
     })
     .await;
@@ -1659,6 +1674,8 @@ async fn hard_points_reject_past_the_limit_and_roll_back() {
                     ..Limits::default()
                 }),
                 auto_router_entitled: false,
+                audit_id: EventId::new(Ulid::new()),
+                alert_id: EventId::new(Ulid::new()),
             };
             async move {
                 let audit = AuditEntry {
@@ -1850,6 +1867,92 @@ async fn disabling_releases_only_what_the_user_was_counted_for() {
         env.tenancy.disable_user(&env.root, scim).await.unwrap();
         assert_eq!(env.usage("users").await, 1);
         assert_eq!(env.usage("idp_users").await, 1);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn concurrent_creates_at_the_limit_admit_exactly_one() {
+    bounded(async {
+        let env = setup("license_limit_race").await;
+        env.count_root_user().await;
+        let repo = PgTenancyRepo::new(&env.pools);
+        let mut set = tokio::task::JoinSet::new();
+        for n in 0..8 {
+            let repo = repo.clone();
+            set.spawn(async move {
+                let ctx = LimitContext {
+                    point: LimitPoint::ScimProvision,
+                    limits: Some(Limits {
+                        max_users: Some(2),
+                        ..Limits::default()
+                    }),
+                    auto_router_entitled: false,
+                    audit_id: EventId::new(Ulid::new()),
+                    alert_id: EventId::new(Ulid::new()),
+                };
+                let audit = AuditEntry {
+                    id: EventId::new(Ulid::new()),
+                    actor_kind: AuditActorKind::System,
+                    actor_id: "scim".to_owned(),
+                };
+                let u = NewUser {
+                    email: format!("racer-{n}@example.test"),
+                    platform_role: None,
+                };
+                repo.create_user(&audit, &u, UserId::new(Ulid::new()), &ctx)
+                    .await
+            });
+        }
+        let mut admitted = 0;
+        while let Some(result) = set.join_next().await {
+            match result.unwrap() {
+                Ok(()) => admitted += 1,
+                Err(TenancyError::LicenseLimit(_)) => {}
+                Err(other) => panic!("unexpected {other:?}"),
+            }
+        }
+
+        assert_eq!(admitted, 1);
+        assert_eq!(env.active_users().await, 2);
+        assert_eq!(env.usage("users").await, 2);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_second_bootstrap_does_not_count_again() {
+    bounded(async {
+        let env = setup("license_limit_bootstrap_twice").await;
+        env.count_root_user().await;
+        let repo = PgPrincipalRepo::new(&env.pools);
+        let attempt = |email: &'static str| {
+            let repo = repo.clone();
+            async move {
+                let audit = AuditEntry {
+                    id: EventId::new(Ulid::new()),
+                    actor_kind: AuditActorKind::MasterKey,
+                    actor_id: "master".to_owned(),
+                };
+                repo.bootstrap(
+                    &audit,
+                    UserId::new(Ulid::new()),
+                    email,
+                    OrgId::new(Ulid::new()),
+                    TeamId::new(Ulid::new()),
+                )
+                .await
+            }
+        };
+
+        attempt("first@example.test").await.unwrap();
+        assert_eq!(env.usage("users").await, 2);
+
+        assert!(attempt("second@example.test").await.is_err());
+        assert_eq!(env.usage("users").await, 2);
+        env.assert_usage_matches_rows().await;
         env.close().await;
     })
     .await;

@@ -321,8 +321,10 @@ impl PrincipalRepo for PgPrincipalRepo {
             point: LimitPoint::AdminCreateUser,
             limits: None,
             auto_router_entitled: false,
+            audit_id: audit.id,
+            alert_id: audit.id,
         };
-        adjust_usage(&mut tx, UsageChange::Add(&platform_admin))
+        adjust_usage(&mut tx, UsageChange::Add(&platform_admin, audit))
             .await
             .map_err(persistence)?;
         tx.commit().await.map_err(persistence)
