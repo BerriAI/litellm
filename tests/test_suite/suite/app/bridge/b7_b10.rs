@@ -1186,3 +1186,39 @@ fn b10_kindless_part_with_non_string_text_is_malformed() {
         );
     }
 }
+
+#[test]
+fn messages_target_reports_the_empty_text_it_skips() {
+    let table = EffortTable::default();
+    let cx = cx(&table, caps(), Reject);
+    let b8_src = gcr(json!({
+        "systemInstruction": {"parts": [{"text": ""}]},
+        "contents": [{"role": "user", "parts": [{"text": ""}, {"text": "hi"}]}]
+    }));
+    let (_, report) = b8::to_messages(&b8_src, false, &cx).unwrap();
+    assert!(has(&report, "messages.content", Fidelity::Lossy));
+    assert!(has(&report, "system", Fidelity::Lossy));
+}
+
+#[test]
+fn b8_thinking_keeps_top_p_only_inside_the_allowed_band() {
+    let table = EffortTable::default();
+    let reasoning = ModelCaps {
+        reasoning: true,
+        ..caps()
+    };
+    for (top_p, kept) in [(0.5, false), (0.97, true)] {
+        let src = gcr(with(
+            gc_text(),
+            json!({"generationConfig": {
+                "topP": top_p, "maxOutputTokens": 9000,
+                "thinkingConfig": {"thinkingBudget": 3000}
+            }}),
+        ));
+        let (msgs, report) = b8::to_messages(&src, false, &cx(&table, reasoning, Reject)).unwrap();
+        let msgs = to_json(&msgs);
+        assert!(msgs.get("thinking").is_some());
+        assert_eq!(msgs.get("top_p").is_some(), kept, "top_p {top_p}");
+        assert_eq!(has(&report, "top_p", Fidelity::Lossy), !kept);
+    }
+}

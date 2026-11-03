@@ -1716,3 +1716,62 @@ fn b6_thinking_drops_temperature_other_than_one() {
     assert_eq!(out.get("temperature"), None);
     assert!(has(&report, "temperature", Fidelity::Lossy));
 }
+
+fn malformed_messages() -> Option<BridgeError> {
+    Some(BridgeError::Malformed {
+        field: "messages".to_owned(),
+    })
+}
+
+#[test]
+fn b1_b6_nothing_but_system_leaves_no_messages_to_send() {
+    let table = EffortTable::default();
+    let src = chat_req(json!({"messages": [{"role": "system", "content": "rules"}]}));
+    assert_eq!(
+        b1::request(&src, &cx(&table, ModelCaps::default(), Reject)).err(),
+        malformed_messages()
+    );
+    let src = responses_req(json!({"instructions": "rules", "input": []}));
+    assert_eq!(
+        b6::request(&src, &cx(&table, ModelCaps::default(), Reject)).err(),
+        malformed_messages()
+    );
+}
+
+#[test]
+fn b1_empty_assistant_text_is_reported_lossy() {
+    let (out, report) = b1_ok(
+        json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": "again"}
+        ]}),
+        ModelCaps::default(),
+    );
+    assert_eq!(out["messages"].as_array().map(Vec::len), Some(2));
+    assert!(has(&report, "messages.content", Fidelity::Lossy));
+}
+
+#[test]
+fn b1_b6_thinking_keeps_top_p_only_inside_the_allowed_band() {
+    let reasoning = caps(|c| c.reasoning = true);
+    for (top_p, kept) in [(0.5, false), (0.97, true), (0.95, true), (1.0, true)] {
+        let (out, report) = b1_ok(
+            json!({"reasoning_effort": "low", "max_tokens": 4000, "top_p": top_p}),
+            reasoning,
+        );
+        assert!(out.get("thinking").is_some());
+        assert_eq!(out.get("top_p").is_some(), kept, "b1 top_p {top_p}");
+        assert_eq!(has(&report, "top_p", Fidelity::Lossy), !kept);
+        let (out, report) = b6_ok(
+            json!({"reasoning": {"effort": "low"}, "max_output_tokens": 4000, "top_p": top_p}),
+            reasoning,
+        );
+        assert!(out.get("thinking").is_some());
+        assert_eq!(out.get("top_p").is_some(), kept, "b6 top_p {top_p}");
+        assert_eq!(has(&report, "top_p", Fidelity::Lossy), !kept);
+    }
+    let (out, report) = b1_ok(json!({"top_p": 0.5}), reasoning);
+    assert_eq!(out["top_p"], json!(0.5));
+    assert!(report.lossless());
+}

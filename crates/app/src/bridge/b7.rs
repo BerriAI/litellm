@@ -460,11 +460,16 @@ pub(super) fn messages_request(
     for turn in dialog.turns {
         messages_turn(turn, cx, rec, &mut turns)?;
     }
+    let (system, blank): (Vec<_>, Vec<_>) = dialog
+        .system
+        .into_iter()
+        .partition(|text| !text.trim().is_empty());
+    if !blank.is_empty() {
+        rec.lossy("system");
+    }
     let system = system_raw(
-        dialog
-            .system
+        system
             .into_iter()
-            .filter(|text| !text.trim().is_empty())
             .map(|text| text_block(text, None))
             .collect(),
     )?;
@@ -530,6 +535,7 @@ pub(super) fn messages_request(
             thinking: requested,
             temperature: dialog.temperature,
             top_k,
+            top_p: dialog.top_p,
         },
         reasoning_field,
         max_tokens,
@@ -539,9 +545,6 @@ pub(super) fn messages_request(
     );
     let top_k = renamed(sampling.top_k, "top_k", rec);
     let messages = turns.finish(cx, rec)?;
-    if messages.is_empty() {
-        return Err(malformed("messages"));
-    }
     refuse(dialog.seed.as_ref(), rec)?;
     refuse(dialog.presence_penalty.as_ref(), rec)?;
     refuse(dialog.frequency_penalty.as_ref(), rec)?;
@@ -558,7 +561,7 @@ pub(super) fn messages_request(
         stream: dialog.stream,
         temperature: sampling.temperature,
         top_k,
-        top_p: dialog.top_p,
+        top_p: sampling.top_p,
         tool_choice,
         tools,
         thinking: sampling.thinking,
@@ -639,7 +642,7 @@ fn messages_turn(
                     },
                 ));
             }
-            Piece::Text(text) if text.trim().is_empty() => {}
+            Piece::Text(text) if text.trim().is_empty() => rec.lossy("messages.content"),
             Piece::Text(text) if turn.role == Role::Assistant => {
                 turns.push_assistant_block(messages::ContentBlock::Text(text_block(text, None)));
             }
