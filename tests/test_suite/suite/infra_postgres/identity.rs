@@ -573,3 +573,48 @@ async fn directory_rows_hold_enabled_providers_mappings_settings_and_org_state()
     })
     .await;
 }
+
+#[tokio::test]
+async fn delete_jwt_key_mapping_requires_the_authorized_key() {
+    bounded(async {
+        let h = harness("identity_repo_delete_mapping_key").await;
+        let provider = create(&h, jwt_draft(None, "platform-jwt", "api")).await;
+        let mapping = key_mapping(provider, h.a.key, "x");
+        h.repo
+            .create_jwt_key_mapping(&audit(), &mapping, None)
+            .await
+            .unwrap();
+        let before = h.revisions().await;
+
+        let wrong = h
+            .repo
+            .delete_jwt_key_mapping(&audit(), mapping.id, ApiKeyId::new(h.b.key))
+            .await;
+
+        assert_eq!(wrong, Err(IdentityRepoError::VersionConflict));
+        assert_eq!(
+            h.repo.list_jwt_key_mappings(provider).await.unwrap().len(),
+            1
+        );
+        assert_eq!(h.revisions().await, before);
+        h.repo
+            .delete_jwt_key_mapping(&audit(), mapping.id, ApiKeyId::new(h.a.key))
+            .await
+            .unwrap();
+        assert!(
+            h.repo
+                .list_jwt_key_mappings(provider)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            h.repo
+                .delete_jwt_key_mapping(&audit(), mapping.id, ApiKeyId::new(h.a.key))
+                .await,
+            Err(IdentityRepoError::NotFound)
+        );
+        h.close().await;
+    })
+    .await;
+}

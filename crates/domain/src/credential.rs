@@ -260,6 +260,8 @@ pub enum CredentialError {
     UrlHasCredentials { field: &'static str },
     #[error("`{field}` points at an internal address")]
     InternalAddress { field: &'static str },
+    #[error("invalid SAML SP keypair: {reason}")]
+    InvalidKeypair { reason: &'static str },
     #[error("owner_user requires an organization scope")]
     OwnerUserRequiresOrg,
 }
@@ -352,7 +354,18 @@ pub fn parse_payload(
             CredentialPayload::DatabricksOauth(p)
         }
         CredentialKind::IdentitySecret => CredentialPayload::IdentitySecret(from_json(json)?),
-        CredentialKind::SamlSpKeypair => CredentialPayload::SamlSpKeypair(from_json(json)?),
+        CredentialKind::SamlSpKeypair => {
+            let p: SamlSpKeypairPayload = from_json(json)?;
+            match &p.private_key_pem {
+                SecretField::Inline(key) => {
+                    validate_keypair_pem(key.expose(), &p.certificate_chain_pem)?;
+                }
+                SecretField::Reference(_) => {
+                    validate_certificate_chain_pem(&p.certificate_chain_pem)?
+                }
+            }
+            CredentialPayload::SamlSpKeypair(p)
+        }
     };
     Ok(payload)
 }
@@ -447,4 +460,92 @@ pub fn validate_scope(
 /// Associated data binding an encrypted credential record to its id.
 pub fn credential_aad(id: CredentialId) -> Vec<u8> {
     format!("credential:{id}").into_bytes()
+}
+
+const CERTIFICATE_END: &str = "-----END CERTIFICATE-----";
+const OID_RSA: &str = "1.2.840.113549.1.1.1";
+const OID_EC: &str = "1.2.840.10045.2.1";
+const OID_P256: &str = "1.2.840.10045.3.1.7";
+const OID_P384: &str = "1.3.132.0.34";
+const MIN_RSA_BITS: usize = 2048;
+
+fn bad_keypair(reason: &'static str) -> CredentialError {
+    CredentialError::InvalidKeypair { reason }
+}
+
+/// Structure check of an SP keypair (§8.21.4, D34): `private_key_pem` is a PKCS#8 `PRIVATE KEY`
+/// of RSA with at least 2048 bits or of EC on P-256 or P-384, and `certificate_chain_pem` holds
+/// at least one well-formed `CERTIFICATE`. A `secret://` key cannot be inspected at write time, so
+/// whoever resolves it must call this on the resolved value. Errors never carry key material.
+pub fn validate_keypair_pem(
+    private_key_pem: &str,
+    certificate_chain_pem: &str,
+) -> Result<(), CredentialError> {
+    validate_private_key_pem(private_key_pem)?;
+    validate_certificate_chain_pem(certificate_chain_pem)
+}
+
+fn validate_private_key_pem(pem: &str) -> Result<(), CredentialError> {
+    let (label, der) =
+        pem_rfc7468::decode_vec(pem.trim().as_bytes()).map_err(|_| bad_keypair("not_pem"))?;
+    let der = zeroize::Zeroizing::new(der);
+    if label != "PRIVATE KEY" {
+        return Err(bad_keypair("not_a_private_key"));
+    }
+    let info = pkcs8::PrivateKeyInfo::try_from(der.as_slice())
+        .map_err(|_| bad_keypair("not_a_private_key"))?;
+    match info.algorithm.oid.to_string().as_str() {
+        OID_RSA => {
+            let rsa = pkcs1::RsaPrivateKey::try_from(info.private_key)
+                .map_err(|_| bad_keypair("not_a_private_key"))?;
+            if modulus_bits(rsa.modulus.as_bytes()) < MIN_RSA_BITS {
+                return Err(bad_keypair("rsa_too_small"));
+            }
+            Ok(())
+        }
+        OID_EC => {
+            let curve = info
+                .algorithm
+                .parameters_oid()
+                .map_err(|_| bad_keypair("curve_not_allowed"))?;
+            match curve.to_string().as_str() {
+                OID_P256 | OID_P384 => Ok(()),
+                _ => Err(bad_keypair("curve_not_allowed")),
+            }
+        }
+        _ => Err(bad_keypair("unsupported_algorithm")),
+    }
+}
+
+/// The significant bits of a big-endian integer.
+fn modulus_bits(bytes: &[u8]) -> usize {
+    let significant: Vec<u8> = bytes.iter().copied().skip_while(|b| *b == 0).collect();
+    match significant.first() {
+        Some(first) => significant.len() * 8 - first.leading_zeros() as usize,
+        None => 0,
+    }
+}
+
+fn validate_certificate_chain_pem(chain: &str) -> Result<(), CredentialError> {
+    let mut blocks = 0_usize;
+    let mut rest = chain.trim();
+    while let Some(end) = rest.find(CERTIFICATE_END) {
+        let (block, tail) = rest.split_at(end + CERTIFICATE_END.len());
+        let (label, der) = pem_rfc7468::decode_vec(block.trim().as_bytes())
+            .map_err(|_| bad_keypair("bad_certificate"))?;
+        // A certificate is a DER SEQUENCE.
+        if label != "CERTIFICATE" || der.first() != Some(&0x30) {
+            return Err(bad_keypair("bad_certificate"));
+        }
+        blocks += 1;
+        rest = tail.trim_start();
+    }
+    if blocks == 0 || !rest.is_empty() {
+        return Err(bad_keypair(if blocks == 0 {
+            "empty_chain"
+        } else {
+            "bad_certificate"
+        }));
+    }
+    Ok(())
 }

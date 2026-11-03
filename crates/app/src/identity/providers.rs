@@ -222,7 +222,8 @@ where
         if let Some(name) = &patch.name {
             require_name(name)?;
         }
-        if let Some(json) = &patch.config {
+        let enabling = (patch.enabled == Some(true)).then_some(&row.config);
+        if let Some(json) = patch.config.as_ref().or(enabling) {
             let config = validate_config(row.kind, scope, json)?;
             self.check_teams(&config, scope).await?;
         }
@@ -490,12 +491,22 @@ where
             .await
             .map_err(|e| hide_missing(actor, e.into()))?;
         let row = self.jwt_provider(actor, current.provider_id).await?;
+        let scope = row.scope();
+        let current_target = self.key_target(actor, scope, current.key_id).await?;
+        permit(
+            actor,
+            Action::Write(AdminResource::JwtKeyMappings),
+            &current_target,
+        )?;
+        if current.version != expected_version {
+            return Err(IdentityError::VersionConflict);
+        }
         require_claim(
             patch.claim_name.as_deref().unwrap_or(&current.claim_name),
             patch.claim_value.as_deref().unwrap_or(&current.claim_value),
         )?;
-        for key in std::iter::once(current.key_id).chain(patch.key_id) {
-            let target = self.key_target(actor, row.scope(), key).await?;
+        if let Some(key) = patch.key_id {
+            let target = self.key_target(actor, scope, key).await?;
             permit(actor, Action::Write(AdminResource::JwtKeyMappings), &target)?;
         }
         let before = self.destinations(current.provider_id).await?;
@@ -558,7 +569,7 @@ where
         .await?;
         Ok(self
             .repo
-            .delete_jwt_key_mapping(&self.audit(actor), id)
+            .delete_jwt_key_mapping(&self.audit(actor), id, current.key_id)
             .await?)
     }
 
@@ -570,6 +581,11 @@ where
         provider: IdentityProviderId,
     ) -> Result<Vec<JwtKeyMappingRow>, IdentityError> {
         let row = self.provider(actor, provider).await?;
+        permit(
+            actor,
+            Action::Read(AdminResource::IdentityProviders),
+            &provider_target(row.owner_org),
+        )?;
         let mut readable = Vec::new();
         for mapping in self.repo.list_jwt_key_mappings(provider).await? {
             let target = self.key_target(actor, row.scope(), mapping.key_id).await?;
@@ -602,7 +618,10 @@ where
             Action::Write(AdminResource::AuthSettings),
             &Target::default(),
         )?;
-        let (current, _) = self.repo.get_auth_settings().await?;
+        let (current, version) = self.repo.get_auth_settings().await?;
+        if version != expected_version {
+            return Err(IdentityError::VersionConflict);
+        }
         let current = serde_json::to_value(&current)
             .map_err(|_| IdentityError::Persistence("auth settings do not encode".to_owned()))?;
         let merged = validate_auth_settings(&merge_patch(current, patch))?;
@@ -673,6 +692,11 @@ where
         id: IdentityProviderId,
     ) -> Result<ProviderRow, IdentityError> {
         let row = self.provider(actor, id).await?;
+        permit(
+            actor,
+            Action::Read(AdminResource::IdentityProviders),
+            &provider_target(row.owner_org),
+        )?;
         if row.kind == ProviderKind::Jwt {
             Ok(row)
         } else {
@@ -1004,7 +1028,7 @@ fn validate_match(m: &MappingMatch) -> Result<(), IdentityError> {
 }
 
 fn destination(claim_name: &str, claim_value: &str, key: ApiKeyId) -> String {
-    format!("{claim_name}={claim_value}->{key}")
+    json!([claim_name, claim_value, key.to_string()]).to_string()
 }
 
 /// The idempotency slot of `request`: the digest covers the canonical JSON of the request, which
