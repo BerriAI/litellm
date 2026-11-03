@@ -1092,6 +1092,40 @@ async fn login_endpoint_allowlist() {
             attempt("::ffff:198.51.100.5").await,
             Ok(LoginResult::Session(_))
         ));
+
+        let (mut settings, version) = identity.get_auth_settings().await.unwrap();
+        settings.ip_allowlist = Some(nets(&["192.0.2.0/24"]));
+        identity
+            .update_auth_settings(&audit(), version, &settings)
+            .await
+            .unwrap();
+        directory.reload().await.unwrap();
+        assert_eq!(
+            attempt("198.51.100.4").await.map(|_| ()),
+            Err(LoginError::IpNotAllowed),
+            "the login allowlist alone is not enough while the platform allowlist excludes the address"
+        );
+        assert_eq!(
+            attempt("192.0.2.5").await.map(|_| ()),
+            Err(LoginError::IpNotAllowed),
+            "the platform allowlist alone is not enough while the login allowlist excludes the address"
+        );
+        let (mut settings, version) = identity.get_auth_settings().await.unwrap();
+        settings.login_ip_allowlist = None;
+        identity
+            .update_auth_settings(&audit(), version, &settings)
+            .await
+            .unwrap();
+        directory.reload().await.unwrap();
+        assert!(matches!(
+            attempt("192.0.2.5").await,
+            Ok(LoginResult::Session(_))
+        ));
+        assert_eq!(
+            attempt("198.51.100.6").await.map(|_| ()),
+            Err(LoginError::IpNotAllowed),
+            "a platform-only allowlist refuses logins from outside it"
+        );
     })
     .await;
 }
@@ -1185,6 +1219,30 @@ async fn restricted_keys_issue_only_keys_within_their_own_controls() {
         assert_eq!(
             rig.stored(successor.key).await,
             rig.stored(narrower.key).await
+        );
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn empty_key_allowlist_denies_everything() {
+    bounded(async {
+        let rig = Rig::new("net_empty_key_list").await;
+        rig.grant(&LICENSED).await;
+        let key = rig.create("deny-all", Some(&[]), None).await.unwrap();
+        for client in ["10.1.2.9", "192.0.2.1", "::ffff:10.1.2.9", "2001:db8::1"] {
+            assert_eq!(
+                rig.inference(&key, &from(client)).await,
+                Err(AuthError::Forbidden),
+                "{client}"
+            );
+        }
+        let routes = rig.create("no-routes", None, Some(&[])).await.unwrap();
+        assert_eq!(
+            rig.inference(&routes, &from("10.1.2.9")).await,
+            Err(AuthError::Forbidden)
         );
         rig.stop().await;
     })
