@@ -377,3 +377,25 @@ pub fn domain_challenge_met(txt_values: &[String], token: &str) -> bool {
     let expected = domain_challenge_value(token);
     !token.is_empty() && txt_values.contains(&expected)
 }
+
+/// Pending claims one organization may hold at once.
+pub const MAX_PENDING_CLAIMS_PER_ORG: u32 = 20;
+/// How long a claim may stay pending before the verification task revokes it.
+pub const PENDING_CLAIM_TTL: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+/// The shortest time between two DNS checks of one claim requested by an administrator.
+pub const VERIFY_NOW_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether an organization holding `pending` pending claims may open another.
+pub fn may_open_claim(pending: u32) -> bool {
+    pending < MAX_PENDING_CLAIMS_PER_ORG
+}
+
+/// Whether a claim pending for `age` is past its time to live.
+pub fn claim_expired(age: std::time::Duration) -> bool {
+    age >= PENDING_CLAIM_TTL
+}
+
+/// Whether a claim last checked `since_last_check` ago (`None`: never) may be checked on request.
+pub fn verify_now_due(since_last_check: Option<std::time::Duration>) -> bool {
+    since_last_check.is_none_or(|since| since >= VERIFY_NOW_MIN_INTERVAL)
+}

@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use futures_util::future::join_all;
 use litellm_app::UlidGen;
@@ -21,10 +22,15 @@ use litellm_app::identity::domains::{
 use litellm_app::identity::sessions::{IssuedSession, Sessions};
 use litellm_app::jobs::Job;
 use litellm_app::license::LicenseHandle;
-use litellm_domain::authz::{Role, RoleScope};
-use litellm_domain::identity::login::{email_domain_of, normalize_domain};
+use litellm_domain::authz::{Role, RoleScope, role_rank};
+use litellm_domain::identity::login::{
+    IdentityChannel, LoginPlan, MAX_PENDING_CLAIMS_PER_ORG, PENDING_CLAIM_TTL,
+    VERIFY_NOW_MIN_INTERVAL, claim_expired, email_domain_of, may_open_claim, normalize_domain,
+    verify_now_due,
+};
+use litellm_domain::identity::mapping::RoleDiff;
 use litellm_domain::ids::{
-    ApiKeyId, EmailDomainClaimId, IdentityProviderId, InstanceId, OrgId, TeamId, UserId,
+    ApiKeyId, EmailDomainClaimId, EventId, IdentityProviderId, InstanceId, OrgId, TeamId, UserId,
     UserIdentityId,
 };
 use litellm_infra_http::TxtResolver;
@@ -32,12 +38,15 @@ use litellm_infra_postgres::identity::{PgDomainRepo, PgIdentityRepo, PgUserIdent
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::logins::PgLoginRepo;
 use litellm_infra_redis::{KeySpace, RedisSessionStore};
-use litellm_ports::identity::{DnsTxtResolver, IdpError, LoginRepo, MergeError};
+use litellm_ports::identity::{
+    AppliedPlan, DnsTxtResolver, IdpError, LoginIds, LoginRepo, LoginRepoError, MergeError,
+};
 use litellm_ports::jobs::{JobError, JobName, LeaderEpoch, LeaderLease};
-use litellm_ports::tenancy::Actor;
+use litellm_ports::tenancy::{Actor, AuditActorKind, AuditEntry};
 use litellm_test_suite::redis::TestRedis;
 use litellm_test_suite::tenant::{fixture_key_hash, fixture_key_prefix};
 use serde_json::json;
+use tokio::sync::Notify;
 use ulid::Ulid;
 
 use crate::app::keys::{Fx, TestClock, fixture};
@@ -54,6 +63,12 @@ enum Answer {
     Records(Vec<String>),
     Fail,
     Hang,
+    /// Signals `entered`, waits for `release`, then answers with the records.
+    Gate {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        records: Vec<String>,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -80,6 +95,15 @@ impl DnsTxtResolver for FakeDns {
             Some(Answer::Records(records)) => Ok(records),
             Some(Answer::Fail) => Err(IdpError::Unavailable),
             Some(Answer::Hang) => std::future::pending().await,
+            Some(Answer::Gate {
+                entered,
+                release,
+                records,
+            }) => {
+                entered.notify_one();
+                release.notified().await;
+                Ok(records)
+            }
             None => Ok(Vec::new()),
         }
     }
@@ -804,6 +828,8 @@ async fn verify_now_checks_dns_for_the_claims_own_org() {
             rig.domains.verify_now(&admin_a, info.id).await.unwrap(),
             VerifyOutcome::Unverified
         );
+        rig.age_claim(info.id, 60, Some(VERIFY_NOW_MIN_INTERVAL.as_secs() + 1))
+            .await;
         rig.dns.set(
             "now.example",
             Answer::Records(vec![format!("{}x", info.txt_value.expose())]),
@@ -812,6 +838,8 @@ async fn verify_now_checks_dns_for_the_claims_own_org() {
             rig.domains.verify_now(&admin_a, info.id).await.unwrap(),
             VerifyOutcome::Unverified
         );
+        rig.age_claim(info.id, 60, Some(VERIFY_NOW_MIN_INTERVAL.as_secs() + 1))
+            .await;
         rig.dns.set(
             "now.example",
             Answer::Records(vec![info.txt_value.expose().to_owned()]),
@@ -968,7 +996,7 @@ async fn merge_moves_links_memberships_and_keys_in_one_step() {
     bounded(async {
         let rig = Rig::new("domains_merge_move").await;
         let (a, team) = (rig.fx.org, rig.fx.team);
-        let (admin_user, admin) = rig.org_admin(a).await;
+        let (admin_user, _) = rig.org_admin(a).await;
         let s_admin = rig.issue(admin_user).await;
         let team2 = rig.fx.h.team(a, "second").await;
         let team3 = rig.fx.h.team(a, "third").await;
@@ -990,7 +1018,9 @@ async fn merge_moves_links_memberships_and_keys_in_one_step() {
         let (e_from, e_into) = (rig.epoch(from).await, rig.epoch(into).await);
         let revision = rig.fx.h.revision(a).await;
 
-        let report = rig.links.merge(&admin, from, into).await.unwrap();
+        let scim = rig.scim_setup(pa, from, into).await;
+        let report = rig.links.merge(rig.root(), from, into).await.unwrap();
+        rig.assert_scim_moved(&scim, into).await;
 
         assert_eq!(
             (
@@ -1453,6 +1483,480 @@ async fn identity_list_is_judged_per_row() {
             ids(rig.links.list(rig.root(), None, None).await.unwrap()),
             sorted(vec![l_plain, l_platform, l_viewer, l_spread, l_other])
         );
+    })
+    .await;
+}
+
+struct Scim {
+    provider: IdentityProviderId,
+    external: String,
+    groups: [Ulid; 2],
+    pending: Ulid,
+    accepted: Ulid,
+}
+
+impl Rig {
+    /// SCIM state of `from`: an external id, membership of two groups (`into` is in the second)
+    /// and two invitations, one pending and one already accepted.
+    async fn scim_setup(&self, provider: IdentityProviderId, from: UserId, into: UserId) -> Scim {
+        let pool = &self.fx.h.pool;
+        let scim = Scim {
+            provider,
+            external: format!("ext-{}", Ulid::new()),
+            groups: [Ulid::new(), Ulid::new()],
+            pending: Ulid::new(),
+            accepted: Ulid::new(),
+        };
+        sqlx::query!(
+            "INSERT INTO scim_external_ids (provider_id, resource_type, external_id, resource_id)
+             VALUES ($1, 'User', $2, $3)",
+            to_uuid(provider.ulid()),
+            scim.external,
+            to_uuid(from.ulid())
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        for group in scim.groups {
+            sqlx::query!(
+                "INSERT INTO scim_groups (id, provider_id, display_name) VALUES ($1, $2, $3)",
+                to_uuid(group),
+                to_uuid(provider.ulid()),
+                format!("group-{group}")
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        for (group, user) in [
+            (scim.groups[0], from),
+            (scim.groups[1], from),
+            (scim.groups[1], into),
+        ] {
+            sqlx::query!(
+                "INSERT INTO scim_group_members (group_id, user_id) VALUES ($1, $2)",
+                to_uuid(group),
+                to_uuid(user.ulid())
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        for (id, accepted) in [(scim.pending, false), (scim.accepted, true)] {
+            let token = id.to_string();
+            sqlx::query!(
+                "INSERT INTO invitations (id, org_id, team_id, user_id, role, token_sha256,
+                                          expires_at, accepted_at, created_by)
+                 VALUES ($1, $2, $3, $4, 'member', sha256($5), now() + interval '1 day',
+                         CASE WHEN $6 THEN now() END, 'test')",
+                to_uuid(id),
+                to_uuid(self.fx.org.ulid()),
+                to_uuid(self.fx.team.ulid()),
+                to_uuid(from.ulid()),
+                token.as_bytes(),
+                accepted
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        scim
+    }
+
+    async fn assert_scim_moved(&self, scim: &Scim, into: UserId) {
+        let pool = &self.fx.h.pool;
+        let owner = sqlx::query_scalar!(
+            "SELECT resource_id FROM scim_external_ids
+              WHERE provider_id = $1 AND resource_type = 'User' AND external_id = $2",
+            to_uuid(scim.provider.ulid()),
+            scim.external
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            Ulid::from(owner),
+            into.ulid(),
+            "external id follows the survivor"
+        );
+        let groups: Vec<_> = scim.groups.iter().map(|g| to_uuid(*g)).collect();
+        let members = sqlx::query!(
+            "SELECT user_id FROM scim_group_members WHERE group_id = ANY($1)",
+            &groups
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            members.len(),
+            2,
+            "one row per group, none left on the source"
+        );
+        assert!(members.iter().all(|m| Ulid::from(m.user_id) == into.ulid()));
+        let invitations = sqlx::query!(
+            r#"SELECT id, user_id, (revoked_at IS NOT NULL) AS "revoked!" FROM invitations
+                WHERE id = ANY($1) ORDER BY id"#,
+            &[to_uuid(scim.pending), to_uuid(scim.accepted)][..]
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        for row in invitations {
+            let pending = Ulid::from(row.id) == scim.pending;
+            assert_eq!(
+                row.revoked, pending,
+                "only the pending invitation is voided"
+            );
+            assert_ne!(
+                Ulid::from(row.user_id),
+                into.ulid(),
+                "never re-pointed to the survivor"
+            );
+        }
+    }
+
+    /// Moves the claim's `created_at` and `last_checked_at` back by the given seconds.
+    async fn age_claim(&self, id: EmailDomainClaimId, created: u64, checked: Option<u64>) {
+        sqlx::query!(
+            "UPDATE org_email_domains
+                SET created_at = now() - $2::bigint * interval '1 second',
+                    last_checked_at = now() - $3::bigint * interval '1 second'
+              WHERE id = $1",
+            to_uuid(id.ulid()),
+            i64::try_from(created).unwrap(),
+            checked.map(|c| i64::try_from(c).unwrap())
+        )
+        .execute(&self.fx.h.pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[test]
+fn role_rank_orders_every_role_pair_explicitly() {
+    let by_privilege = [
+        Role::PlatformAdmin,
+        Role::PlatformViewer,
+        Role::OrgAdmin,
+        Role::BillingAdmin,
+        Role::TeamAdmin,
+        Role::ProjectAdmin,
+        Role::Member,
+        Role::Viewer,
+    ];
+    for (i, higher) in by_privilege.iter().enumerate() {
+        for (j, lower) in by_privilege.iter().enumerate() {
+            assert_eq!(
+                role_rank(*higher) < role_rank(*lower),
+                i < j,
+                "{higher:?} against {lower:?}"
+            );
+            assert_eq!(role_rank(*higher) == role_rank(*lower), i == j);
+        }
+    }
+}
+
+#[test]
+fn claim_limits_table() {
+    let ttl = PENDING_CLAIM_TTL;
+    let interval = VERIFY_NOW_MIN_INTERVAL;
+    for (pending, open) in [
+        (0, true),
+        (MAX_PENDING_CLAIMS_PER_ORG - 1, true),
+        (MAX_PENDING_CLAIMS_PER_ORG, false),
+        (MAX_PENDING_CLAIMS_PER_ORG + 1, false),
+    ] {
+        assert_eq!(may_open_claim(pending), open, "{pending} pending");
+    }
+    for (age, expired) in [
+        (Duration::ZERO, false),
+        (ttl - Duration::from_secs(1), false),
+        (ttl, true),
+        (ttl + Duration::from_secs(1), true),
+    ] {
+        assert_eq!(claim_expired(age), expired, "{age:?}");
+    }
+    for (since, due) in [
+        (None, true),
+        (Some(Duration::ZERO), false),
+        (Some(interval - Duration::from_millis(1)), false),
+        (Some(interval), true),
+        (Some(interval * 2), true),
+    ] {
+        assert_eq!(verify_now_due(since), due, "{since:?}");
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn pending_claims_are_capped_per_org() {
+    bounded(async {
+        let rig = Rig::new("domains_cap").await;
+        let (a, b) = (rig.fx.org, rig.org("beta").await);
+        let (_, admin_a) = rig.org_admin(a).await;
+        let (_, admin_b) = rig.org_admin(b).await;
+        let mut first = None;
+        for i in 0..MAX_PENDING_CLAIMS_PER_ORG {
+            let info = rig
+                .domains
+                .claim(&admin_a, a, &format!("cap-{i}.example"))
+                .await
+                .unwrap();
+            first.get_or_insert(info.id);
+        }
+        assert_eq!(
+            rig.domains
+                .claim(&admin_a, a, "one-too-many.example")
+                .await
+                .unwrap_err(),
+            DomainsError::TooManyPending
+        );
+        rig.domains
+            .claim(&admin_b, b, "other-org.example")
+            .await
+            .unwrap();
+
+        let first = first.unwrap();
+        rig.domains.approve(rig.root(), first).await.unwrap();
+        rig.domains
+            .claim(&admin_a, a, "after-approval.example")
+            .await
+            .unwrap();
+        assert_eq!(
+            rig.domains
+                .claim(&admin_a, a, "full-again.example")
+                .await
+                .unwrap_err(),
+            DomainsError::TooManyPending,
+            "a verified claim stops counting, a new pending one counts"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn stale_pending_claims_expire_in_the_verify_task() {
+    bounded(async {
+        let rig = Rig::new("domains_expiry").await;
+        let b = rig.org("beta").await;
+        let (stale, stale_value) = rig.claim("stale.example").await;
+        let (fresh, _) = rig.claim("fresh.example").await;
+        let (old_verified, _) = rig.claim("old-verified.example").await;
+        rig.domains.approve(rig.root(), old_verified).await.unwrap();
+        let past_ttl = PENDING_CLAIM_TTL.as_secs() + 3600;
+        rig.age_claim(stale, past_ttl, None).await;
+        rig.age_claim(old_verified, past_ttl, None).await;
+        rig.dns
+            .set("stale.example", Answer::Records(vec![stale_value]));
+
+        let lease = rig.elect(1, 1).await;
+        rig.job.run_once(&lease).await.unwrap();
+
+        assert_eq!(
+            rig.claim_state(stale).await.0,
+            "revoked",
+            "expired before it was checked"
+        );
+        assert_eq!(rig.claim_state(fresh).await.0, "pending");
+        assert_eq!(rig.claim_state(old_verified).await.0, "verified");
+        assert_eq!(rig.audits("email_domain.expire").await, 1);
+        let (_, admin_b) = rig.org_admin(b).await;
+        rig.domains
+            .claim(&admin_b, b, "stale.example")
+            .await
+            .unwrap();
+
+        let deposed = rig.elect(1, 2).await;
+        rig.age_claim(fresh, past_ttl, None).await;
+        assert!(matches!(
+            rig.job.run_once(&deposed).await.unwrap_err(),
+            JobError::Fenced { .. }
+        ));
+        assert_eq!(
+            rig.claim_state(fresh).await.0,
+            "pending",
+            "a deposed leader expires nothing"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn verify_now_has_a_minimum_interval() {
+    bounded(async {
+        let rig = Rig::new("domains_interval").await;
+        let a = rig.fx.org;
+        let (_, admin_a) = rig.org_admin(a).await;
+        let info = rig
+            .domains
+            .claim(&admin_a, a, "interval.example")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            rig.domains.verify_now(&admin_a, info.id).await.unwrap(),
+            VerifyOutcome::Unverified
+        );
+        assert_eq!(
+            rig.domains.verify_now(&admin_a, info.id).await.unwrap_err(),
+            DomainsError::TooSoon
+        );
+        let wait = VERIFY_NOW_MIN_INTERVAL.as_secs();
+        rig.age_claim(info.id, 60, Some(wait - 5)).await;
+        assert_eq!(
+            rig.domains.verify_now(&admin_a, info.id).await.unwrap_err(),
+            DomainsError::TooSoon
+        );
+        rig.age_claim(info.id, 60, Some(wait + 1)).await;
+        rig.dns.set(
+            "interval.example",
+            Answer::Records(vec![info.txt_value.expose().to_owned()]),
+        );
+        assert_eq!(
+            rig.domains.verify_now(&admin_a, info.id).await.unwrap(),
+            VerifyOutcome::Verified
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn verify_now_reports_verified_when_a_concurrent_check_won() {
+    bounded(async {
+        let rig = Rig::new("domains_verify_race").await;
+        let a = rig.fx.org;
+        let (_, admin_a) = rig.org_admin(a).await;
+        let info = rig
+            .domains
+            .claim(&admin_a, a, "race-verify.example")
+            .await
+            .unwrap();
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        rig.dns.set(
+            "race-verify.example",
+            Answer::Gate {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                records: vec![info.txt_value.expose().to_owned()],
+            },
+        );
+
+        let (outcome, ()) = tokio::join!(rig.domains.verify_now(&admin_a, info.id), async {
+            entered.notified().await;
+            rig.domains.approve(rig.root(), info.id).await.unwrap();
+            release.notify_one();
+        });
+
+        assert_eq!(outcome.unwrap(), VerifyOutcome::Verified);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn unlinking_the_only_login_method_keeps_the_account_but_blocks_jit() {
+    bounded(async {
+        let rig = Rig::new("domains_only_link").await;
+        let (a, team) = (rig.fx.org, rig.fx.team);
+        let provider = rig.provider(None).await;
+        let user = rig.user("only-link@example.test", Some(a)).await;
+        rig.member(user, a, Some(team), "member").await;
+        let link = rig.link(user, provider, "platform_oidc").await;
+
+        rig.links.unlink(rig.root(), link).await.unwrap();
+
+        assert_eq!(rig.status(user).await, "active");
+        assert_eq!(rig.identities_of(user).await, 0);
+        let plan = AppliedPlan {
+            plan: LoginPlan::JitPlatform,
+            provider,
+            subject: "returning-subject".to_owned(),
+            channel: IdentityChannel::PlatformOidc,
+            email: Some("only-link@example.test".to_owned()),
+            invitation: None,
+            diff: RoleDiff::default(),
+            limit: None,
+            ids: LoginIds {
+                user: UserId::new(Ulid::new()),
+                identity: UserIdentityId::new(Ulid::new()),
+                memberships: Vec::new(),
+                sync_audit: EventId::new(Ulid::new()),
+                alert: EventId::new(Ulid::new()),
+            },
+        };
+        let audit = AuditEntry {
+            id: EventId::new(Ulid::new()),
+            actor_kind: AuditActorKind::System,
+            actor_id: "test".to_owned(),
+        };
+        assert_eq!(
+            rig.logins.apply_login(&audit, &plan).await.unwrap_err(),
+            LoginRepoError::EmailInUse
+        );
+        assert_eq!(rig.identities_of(user).await, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn merge_moves_foreign_idp_links_only_for_a_platform_admin() {
+    bounded(async {
+        let rig = Rig::new("domains_merge_foreign").await;
+        let (a, team) = (rig.fx.org, rig.fx.team);
+        let b = rig.org("beta").await;
+        let team_b = rig.fx.h.team(b, "core").await;
+        let (_, admin_a) = rig.org_admin(a).await;
+        let (own, platform, foreign) = (
+            rig.provider(Some(a)).await,
+            rig.provider(None).await,
+            rig.provider(Some(b)).await,
+        );
+
+        for (name, provider) in [("platform", platform), ("other org", foreign)] {
+            let pair = rig.pair(a, team).await;
+            rig.link(pair.from, own, "org_idp").await;
+            rig.link(pair.from, provider, "scim").await;
+            assert_eq!(
+                rig.links
+                    .merge(&admin_a, pair.from, pair.into)
+                    .await
+                    .unwrap_err(),
+                DomainsError::Forbidden,
+                "a link on the {name} IdP"
+            );
+            assert_eq!(rig.identities_of(pair.from).await, 2);
+            assert_eq!(rig.status(pair.from).await, "active");
+            let report = rig
+                .links
+                .merge(rig.root(), pair.from, pair.into)
+                .await
+                .unwrap();
+            assert_eq!(report.identities, 2);
+        }
+
+        let clean = rig.pair(a, team).await;
+        rig.link(clean.from, own, "org_idp").await;
+        rig.links
+            .merge(&admin_a, clean.from, clean.into)
+            .await
+            .unwrap();
+        assert_eq!(rig.identities_of(clean.into).await, 1);
+
+        let keyed = rig.pair(a, team).await;
+        rig.key(b, team_b, keyed.from).await;
+        assert_eq!(
+            rig.links
+                .merge(&admin_a, keyed.from, keyed.into)
+                .await
+                .unwrap_err(),
+            DomainsError::Merge(MergeError::CrossOrg),
+            "a key of another organization stops the merge"
+        );
+        assert_eq!(rig.status(keyed.from).await, "active");
     })
     .await;
 }

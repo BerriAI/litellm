@@ -567,6 +567,9 @@ pub enum DomainError {
     /// Another organization holds the domain (a pending or verified claim).
     #[error("domain is already claimed")]
     AlreadyClaimed,
+    /// The organization already holds the most pending claims it may (`MAX_PENDING_CLAIMS_PER_ORG`).
+    #[error("too many pending claims")]
+    TooManyPending,
     #[error("invalid domain")]
     Invalid,
     #[error("not found")]
@@ -664,6 +667,21 @@ pub trait DomainRepo: Send + Sync {
         id: EmailDomainClaimId,
     ) -> impl Future<Output = Result<(), DomainError>> + Send;
 
+    /// Revokes the pending claims older than `PENDING_CLAIM_TTL`, fenced by `lease`; returns how
+    /// many.
+    fn expire_pending(
+        &self,
+        lease: &LeaderLease,
+    ) -> impl Future<Output = Result<u64, DomainError>> + Send;
+
+    /// Takes the right to check a pending claim on request: stamps `last_checked_at` and returns
+    /// `true` unless the last check is younger than `VERIFY_NOW_MIN_INTERVAL` (or the claim is
+    /// no longer pending).
+    fn reserve_check(
+        &self,
+        id: EmailDomainClaimId,
+    ) -> impl Future<Output = Result<bool, DomainError>> + Send;
+
     /// `NotFound` for a claim that is already revoked.
     fn revoke(
         &self,
@@ -707,6 +725,9 @@ pub struct MergeRequest {
     pub org: Option<OrgId>,
     pub limits: Option<Limits>,
     pub source_audit: EventId,
+    /// Whether the initiator may move links of providers other than the merge organization's
+    /// (platform administrators only, like unlinking them).
+    pub foreign_links_allowed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

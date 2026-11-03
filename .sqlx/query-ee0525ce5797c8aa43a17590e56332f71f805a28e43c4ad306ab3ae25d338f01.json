@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE scim_external_ids SET resource_id = $2\n          WHERE resource_type = 'User' AND resource_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ee0525ce5797c8aa43a17590e56332f71f805a28e43c4ad306ab3ae25d338f01"
+}
