@@ -3,7 +3,7 @@
 -- earlier minute are replaced, so a stored minute is always "this minute" (domain
 -- `MinuteStats`). Every value stays below 2^53, so Lua doubles are exact.
 --
--- KEYS: total [, org]. ARGV: requests, failures.
+-- KEYS: total [, org]. ARGV: requests, failures, tokens.
 -- Reply: {now ms, total requests, total failures [, org requests, org failures]}.
 local MINUTE_MS = 60000
 local TTL_MS = 120000
@@ -16,14 +16,15 @@ local function int(x)
 end
 
 local function add(key)
-  local h = redis.call('HMGET', key, 'm', 'req', 'fail')
-  local req, fail = 0, 0
+  local h = redis.call('HMGET', key, 'm', 'req', 'fail', 'tok')
+  local req, fail, tok = 0, 0, 0
   if tonumber(h[1]) == minute then
-    req, fail = tonumber(h[2]) or 0, tonumber(h[3]) or 0
+    req, fail, tok = tonumber(h[2]) or 0, tonumber(h[3]) or 0, tonumber(h[4]) or 0
   end
   req = req + tonumber(ARGV[1])
   fail = fail + tonumber(ARGV[2])
-  redis.call('HSET', key, 'm', int(minute), 'req', int(req), 'fail', int(fail))
+  tok = tok + tonumber(ARGV[3])
+  redis.call('HSET', key, 'm', int(minute), 'req', int(req), 'fail', int(fail), 'tok', int(tok))
   redis.call('PEXPIRE', key, TTL_MS)
   return req, fail
 end

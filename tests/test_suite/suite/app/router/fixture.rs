@@ -15,7 +15,7 @@ use litellm_app::SystemClock;
 use litellm_app::auth::{KeyAdmission, Principal};
 use litellm_app::config::{ReloadConfig, Reloader, SnapshotHandle};
 use litellm_app::router::health::HealthView;
-use litellm_app::router::{AttemptOutcome, RouteRequest, Router, RoutingControls};
+use litellm_app::router::{AttemptOutcome, InFlight, RouteRequest, Router, RoutingControls};
 use litellm_domain::admission::models::{ModelGroupKind, ResolvedModel, WildcardPolicy};
 use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::admission::scopes::{AllowedModels, EntityFacts, PrincipalFacts};
@@ -32,6 +32,7 @@ use litellm_domain::router::health::HealthState;
 use litellm_domain::router::policy::{
     DeploymentParams, Endpoint, K8sEndpoint, K8sScheme, PodSelection, RoutingPolicy,
 };
+use litellm_domain::router::timeouts::RequestBudget;
 use litellm_infra_redis::{KeySpace, RedisHealthStore};
 use litellm_ports::catalog::{
     CatalogOrigin, CatalogStore, CatalogStoreError, CatalogVersionMeta, DocKind, StoredSpec,
@@ -43,7 +44,7 @@ use litellm_ports::config::{
     Grantee, GroupSettings, ModelGroupRow, OrgConfig, OrgRow, PartialSnapshotData, RevisionVector,
     SnapshotError, SnapshotSource, SubscriptionEvent,
 };
-use litellm_ports::health::{HealthError, HealthKey, HealthReport, HealthStore};
+use litellm_ports::health::{HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage};
 use litellm_ports::provider::{
     Capabilities, CostBoundProvider, DeploymentView, FrozenRequest, ParamMatrix, Protocol,
     ProtocolSet, Provider, ProviderId, ProviderPorts, ProviderRegistry,
@@ -204,6 +205,13 @@ impl HealthStore for FlakyStore {
 
     fn report<'a>(&'a self, batch: &'a [HealthReport]) -> BoxFuture<'a, Result<(), HealthError>> {
         self.inner.report(batch)
+    }
+
+    fn usage<'a>(
+        &'a self,
+        keys: &'a [HealthKey],
+    ) -> BoxFuture<'a, Result<Vec<MinuteUsage>, HealthError>> {
+        self.inner.usage(keys)
     }
 
     fn try_probe<'a>(
@@ -527,7 +535,7 @@ impl World {
             principal: self.principal(),
             org: self.org,
             seen,
-            _redis: redis,
+            redis,
         }
     }
 
@@ -631,7 +639,7 @@ pub(super) struct Fx {
     pub(super) principal: Principal,
     pub(super) org: OrgId,
     pub(super) seen: Arc<Mutex<Vec<String>>>,
-    _redis: TestRedis,
+    pub(super) redis: TestRedis,
 }
 
 /// What a test asks the router, with the defaults of an unconstrained chat request.
@@ -643,6 +651,7 @@ pub(super) struct Ask {
     pub(super) continuity: Option<litellm_domain::router::ContinuityDomain>,
     pub(super) affinity: Option<AffinityKey>,
     pub(super) estimated_tokens: u64,
+    pub(super) budget: RequestBudget,
     pub(super) tags: Vec<String>,
     pub(super) region: Option<String>,
     pub(super) excluded: BTreeSet<DeploymentId>,
@@ -659,6 +668,9 @@ pub(super) fn ask(group: ModelGroupId) -> Ask {
         continuity: None,
         affinity: None,
         estimated_tokens: 1,
+        budget: RequestBudget {
+            deadline_ms: u64::MAX,
+        },
         tags: Vec::new(),
         region: None,
         excluded: BTreeSet::new(),
@@ -679,11 +691,19 @@ impl Fx {
                 continuity: ask.continuity.clone(),
                 affinity: ask.affinity.clone(),
                 estimated_tokens: ask.estimated_tokens,
+                budget: ask.budget,
                 tags: ask.tags.clone(),
                 region: ask.region.clone(),
                 excluded: &ask.excluded,
             })
             .await
+    }
+
+    /// An attempt in flight on exactly `deployment`.
+    pub(super) async fn flight(&self, group: ModelGroupId, deployment: DeploymentId) -> InFlight {
+        let mut pinned = ask(group);
+        pinned.controls.deployment_id = Some(deployment);
+        self.route(&pinned).await.unwrap().in_flight
     }
 
     /// The deployment a request for `group` is routed to.
@@ -710,6 +730,7 @@ impl Fx {
                     requests: 1,
                     failures: 1,
                 },
+                tokens: 0,
                 failures: vec![FailureSample {
                     status: 429,
                     class: FailureClass::RateLimited,
@@ -740,6 +761,7 @@ impl Fx {
             org: self.org,
             probe: false,
             latency: Duration::from_millis(latency_ms),
+            tokens: 0,
             failure: failure
                 .map(|(status, class)| litellm_app::router::AttemptFailure { status, class }),
         }
@@ -748,4 +770,23 @@ impl Fx {
 
 pub(super) fn credential() -> CredentialId {
     CredentialId::new(Ulid::new())
+}
+
+/// A request budget that ends `ms` from now on the system clock.
+pub(super) fn within(ms: u64) -> RequestBudget {
+    RequestBudget {
+        deadline_ms: now_ms().saturating_add(ms),
+    }
+}
+
+pub(super) fn now_ms() -> u64 {
+    u64::try_from(Timestamp::now().as_millisecond()).unwrap()
+}
+
+/// Waits until the current UTC minute has at least `left_ms` left, so a test that counts a
+/// minute's usage does not straddle the reset.
+pub(super) async fn away_from_minute_end(left_ms: u64) {
+    while 60_000 - now_ms() % 60_000 < left_ms {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }

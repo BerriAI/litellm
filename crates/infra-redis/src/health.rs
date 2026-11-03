@@ -23,7 +23,7 @@ use litellm_domain::router::cooldown::{
 };
 use litellm_domain::router::health::{HealthEvent, HealthState, transition};
 use litellm_ports::health::{
-    FailureSample, HealthError, HealthKey, HealthReport, HealthStore, ProbeResult,
+    FailureSample, HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage, ProbeResult,
     affinity_digest_hex,
 };
 use redis::Value;
@@ -50,6 +50,7 @@ pub struct RedisHealthStore {
     keys: KeySpace,
     counts: Script,
     read: Script,
+    usage: Script,
     cas: Script,
     pressure: Script,
     affinity_get: Script,
@@ -63,6 +64,7 @@ impl RedisHealthStore {
             keys,
             counts: Script::new(include_str!("lua/health_report.lua")),
             read: Script::new(include_str!("lua/health_read.lua")),
+            usage: Script::new(include_str!("lua/health_usage.lua")),
             cas: Script::new(include_str!("lua/health_cas.lua")),
             pressure: Script::new(SCOPE_ADMIT_LUA),
             affinity_get: Script::new(include_str!("lua/health_aff_get.lua")),
@@ -225,6 +227,20 @@ impl RedisHealthStore {
         Err(HealthError::Contended)
     }
 
+    /// The current minute's counts of the deployment scope of `key`; one script per key, as the
+    /// keys of two deployments do not share a slot.
+    async fn usage_of(&self, key: &HealthKey) -> Result<MinuteUsage, HealthError> {
+        let digest = key.captured_digest();
+        let stats = [self.scope(key.deployment, digest.as_deref(), None).stats];
+        match ints(&self.eval(&self.usage, &stats, &[]).await?)?.as_slice() {
+            [requests, tokens] => Ok(MinuteUsage {
+                requests: count(*requests)?,
+                tokens: count(*tokens)?,
+            }),
+            _ => Err(HealthError::Corrupt),
+        }
+    }
+
     async fn state_of(&self, key: &HealthKey) -> Result<HealthState, HealthError> {
         let scopes = self.scopes(key);
         let refs: Vec<&Scope> = scopes.iter().collect();
@@ -302,6 +318,7 @@ impl RedisHealthStore {
     async fn report_one(&self, report: &HealthReport) -> Result<(), HealthError> {
         check_count(report.delta.requests)?;
         check_count(report.delta.failures)?;
+        check_count(report.tokens)?;
         let digest = report.key.captured_digest();
         let total = self.scope(report.key.deployment, digest.as_deref(), None);
         let org = report
@@ -309,7 +326,7 @@ impl RedisHealthStore {
             .org
             .map(|org| self.scope(report.key.deployment, digest.as_deref(), Some(org)));
         let (counts, ()) = try_join(
-            self.add_counts(&total, org.as_ref(), report.delta),
+            self.add_counts(&total, org.as_ref(), report.delta, report.tokens),
             self.write_pressure(report.key.deployment, report.delta.failures),
         )
         .await?;
@@ -352,12 +369,13 @@ impl RedisHealthStore {
         total: &Scope,
         org: Option<&Scope>,
         delta: MinuteStats,
+        tokens: u64,
     ) -> Result<Counts, HealthError> {
         let keys: Vec<String> = std::iter::once(total)
             .chain(org)
             .map(|scope| scope.stats.clone())
             .collect();
-        let args = [arg(delta.requests), arg(delta.failures)];
+        let args = [arg(delta.requests), arg(delta.failures), arg(tokens)];
         let reply = ints(&self.eval(&self.counts, &keys, &args).await?)?;
         let (now, rest) = reply.split_first().ok_or(HealthError::Corrupt)?;
         let stats = |at: usize| -> Result<MinuteStats, HealthError> {
@@ -425,6 +443,18 @@ impl HealthStore for RedisHealthStore {
     fn report<'a>(&'a self, batch: &'a [HealthReport]) -> BoxFuture<'a, Result<(), HealthError>> {
         Box::pin(async move {
             join_all(batch.iter().map(|report| self.report_one(report)))
+                .await
+                .into_iter()
+                .collect()
+        })
+    }
+
+    fn usage<'a>(
+        &'a self,
+        keys: &'a [HealthKey],
+    ) -> BoxFuture<'a, Result<Vec<MinuteUsage>, HealthError>> {
+        Box::pin(async move {
+            join_all(keys.iter().map(|key| self.usage_of(key)))
                 .await
                 .into_iter()
                 .collect()

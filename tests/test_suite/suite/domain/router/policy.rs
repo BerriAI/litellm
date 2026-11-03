@@ -621,3 +621,22 @@ fn url_errors_never_quote_the_base_url() {
     assert!(!err.contains("hunter2"), "{err}");
     assert!(err.contains("invalid base_url"), "{err}");
 }
+
+#[test]
+fn k8s_service_url_spells_scheme_host_port_and_prefix() {
+    let mut endpoint = k8s_endpoint();
+    endpoint.path_prefix = "/v1".to_owned();
+    for (scheme, expected) in [(K8sScheme::Http, "http"), (K8sScheme::Https, "https")] {
+        endpoint.scheme = scheme;
+        let url = endpoint.service_url().unwrap();
+        assert_eq!(
+            url.as_str(),
+            format!(
+                "{expected}://{}:{}/v1",
+                endpoint.service_host, endpoint.port
+            )
+        );
+    }
+    endpoint.service_host = "bad host".to_owned();
+    assert!(endpoint.service_url().is_err());
+}

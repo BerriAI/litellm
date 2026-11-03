@@ -62,8 +62,17 @@ pub enum ProbeResult {
 pub struct HealthReport {
     pub key: HealthKey,
     pub delta: MinuteStats,
+    /// Tokens the reported requests used, for tpm capacity.
+    pub tokens: u64,
     pub failures: Vec<FailureSample>,
     pub probe: Option<ProbeResult>,
+}
+
+/// What the current UTC minute used of one deployment, summed over every instance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MinuteUsage {
+    pub requests: u64,
+    pub tokens: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -93,6 +102,13 @@ pub trait HealthStore: Send + Sync {
     /// Adds counters, applies probe results and trips breakers whose `should_cooldown` holds.
     /// Every item is attempted; the first failure is returned.
     fn report<'a>(&'a self, batch: &'a [HealthReport]) -> BoxFuture<'a, Result<(), HealthError>>;
+
+    /// The current minute's usage of every key's deployment scope (its captured-model scope for a
+    /// wildcard deployment), in order and whatever the key's organization.
+    fn usage<'a>(
+        &'a self,
+        keys: &'a [HealthKey],
+    ) -> BoxFuture<'a, Result<Vec<MinuteUsage>, HealthError>>;
 
     /// Takes the one probe right of every scope of `k` whose cooldown has ended. `true` only for
     /// the single caller that got it; the scopes are then probing.

@@ -4,9 +4,10 @@
 
 mod candidates;
 pub mod health;
+mod load;
 
-use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::join_all;
@@ -23,25 +24,24 @@ use litellm_domain::router::policy::{AffinityPolicy, RoutingPolicy};
 use litellm_domain::router::select::{
     CandidateFacts, FilterReason, Selection, SelectionInput, select,
 };
+use litellm_domain::router::timeouts::RequestBudget;
 use litellm_domain::router::unavailable::{Unavailable, all_unavailable};
 use litellm_ports::clock::{Clock, RandomDraw};
 use litellm_ports::config::{DeploymentRow, GroupSettings};
 use litellm_ports::health::{HealthKey, HealthStore};
 use litellm_ports::provider::{Protocol, ProviderRegistry};
-use tokio::time::Instant;
 
 use crate::auth::Principal;
 use crate::bridge::Bridge;
 use crate::config::{Snapshot, SnapshotHandle};
-use candidates::{Candidate, LocalStats, authorized, build, find_group};
+use candidates::{Candidate, authorized, build, find_group};
 use health::{Failure, HealthView, Outcome};
+pub use load::InFlight;
+use load::Load;
 
 /// The shortest sleep of a continuity wait, so that a deployment whose probe right another
 /// caller holds (recovery "now") is polled instead of spun on (E-T6-1).
 const MIN_WAIT_MS: u64 = 50;
-/// Weight of the newest latency sample in the moving average, in percent.
-const EWMA_NEW_PERCENT: u64 = 20;
-const EWMA_OLD_PERCENT: u64 = 100 - EWMA_NEW_PERCENT;
 
 /// Controls of the request that narrow routing beyond the group's own policy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -60,6 +60,8 @@ pub struct RouteRequest<'a> {
     pub continuity: Option<ContinuityDomain>,
     pub affinity: Option<AffinityKey>,
     pub estimated_tokens: u64,
+    /// The request-wide budget that retries, fallbacks and continuity waits share.
+    pub budget: RequestBudget,
     pub tags: Vec<String>,
     pub region: Option<String>,
     /// Deployments this request already failed on.
@@ -69,7 +71,7 @@ pub struct RouteRequest<'a> {
 /// The deployment to call. `probe` marks the attempt that holds the probe right of a deployment
 /// whose cooldown ended; `continuity_stripped` that the continuity constraint was dropped under
 /// the group's `strip` policy, so the caller must remove the state bound to it (lossy).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct RouteDecision {
     pub deployment: DeploymentRow,
     pub target_protocol: Protocol,
@@ -77,6 +79,9 @@ pub struct RouteDecision {
     pub affinity_hit: bool,
     pub probe: bool,
     pub continuity_stripped: bool,
+    /// The attempt in flight; pass it to [`Router::observe`] when the attempt ends. Dropping it
+    /// releases the count.
+    pub in_flight: InFlight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -105,6 +110,8 @@ pub struct AttemptOutcome {
     pub org: OrgId,
     pub probe: bool,
     pub latency: Duration,
+    /// Tokens the attempt used, for tpm capacity.
+    pub tokens: u64,
     pub failure: Option<AttemptFailure>,
 }
 
@@ -121,19 +128,11 @@ struct Context<'a> {
     settings: &'a GroupSettings,
     candidates: &'a [Candidate<'a>],
     affinity_target: Option<DeploymentId>,
-    started: Instant,
 }
 
 impl Context<'_> {
-    fn remaining_ms(&self) -> u64 {
-        let left = self
-            .settings
-            .routing
-            .timeouts
-            .timeouts
-            .ttft
-            .saturating_sub(self.started.elapsed());
-        u64::try_from(left.as_millis()).unwrap_or(u64::MAX)
+    fn remaining_ms(&self, now_ms: u64) -> u64 {
+        self.req.budget.deadline_ms.saturating_sub(now_ms)
     }
 }
 
@@ -151,7 +150,7 @@ pub struct Router {
     store: Arc<dyn HealthStore>,
     clock: Arc<dyn Clock>,
     rng: Arc<dyn RandomDraw>,
-    local: Mutex<HashMap<DeploymentId, LocalStats>>,
+    load: Load,
 }
 
 impl Router {
@@ -170,12 +169,12 @@ impl Router {
             store,
             clock,
             rng,
-            local: Mutex::new(HashMap::new()),
+            load: Load::default(),
         }
     }
 
-    /// Chooses the deployment for one attempt (§8.3, ADR-017). Every decision must be settled
-    /// with [`Router::observe`], which releases the in-flight count it took.
+    /// Chooses the deployment for one attempt (§8.3, ADR-017). The decision holds the attempt's
+    /// in-flight count until it is dropped or passed to [`Router::observe`].
     pub async fn route(&self, req: &RouteRequest<'_>) -> Result<RouteDecision, RouterError> {
         let snapshot = self.snapshot.load();
         let group = find_group(&snapshot, req.principal.org, req.group.group)
@@ -187,14 +186,13 @@ impl Router {
             .as_ref()
             .ok_or_else(|| RouterError::Unavailable(all_unavailable(None, false, 0)))?;
         let candidates = build(&snapshot, req, &group, &self.providers, |deployment| {
-            self.local_stats(deployment)
+            self.load.stats(deployment)
         });
         let ctx = Context {
             req,
             settings,
             candidates: &candidates,
             affinity_target: self.affinity_target(req, settings).await,
-            started: Instant::now(),
         };
         let mut attempt = Attempt {
             continuity: req.continuity.clone(),
@@ -215,7 +213,7 @@ impl Router {
     ) -> Result<Option<RouteDecision>, RouterError> {
         let now_ms = self.now_ms();
         let input = self.selection_input(ctx, attempt, now_ms).await;
-        let remaining_ms = ctx.remaining_ms();
+        let remaining_ms = ctx.remaining_ms(now_ms);
         let policy = ctx.settings.routing.continuity_unavailable;
         match continuity_outcome(&input, now_ms, remaining_ms, policy) {
             ContinuityOutcome::Proceed => self.pick(ctx, attempt, &input, now_ms).await,
@@ -242,22 +240,30 @@ impl Router {
         attempt: &Attempt,
         now_ms: u64,
     ) -> SelectionInput {
-        let states = join_all(ctx.candidates.iter().map(|c| self.health.state(&c.key))).await;
+        let reads = join_all(ctx.candidates.iter().map(|c| self.health.read(&c.key))).await;
         let candidates = ctx
             .candidates
             .iter()
-            .zip(states)
-            .map(|(candidate, state)| {
+            .zip(reads)
+            .map(|(candidate, read)| {
                 let lost = attempt.lost_probe.contains(&candidate.facts.deployment);
                 let health = if lost {
                     Admission::Reject {
                         retry_at_ms: now_ms,
                     }
                 } else {
-                    admission(&state, now_ms, true)
+                    admission(&read.state, now_ms, true)
                 };
+                let remaining =
+                    |capacity: Option<u64>, used: u64| capacity.map(|c| c.saturating_sub(used));
+                let remaining_rpm = remaining(candidate.row.rpm, read.usage.requests);
+                let remaining_tpm = remaining(candidate.row.tpm, read.usage.tokens);
                 CandidateFacts {
                     health,
+                    capacity_ok: remaining_rpm.is_none_or(|left| left > 0)
+                        && remaining_tpm.is_none_or(|left| left > 0),
+                    remaining_rpm,
+                    remaining_tpm,
                     ..candidate.facts.clone()
                 }
             })
@@ -299,23 +305,23 @@ impl Router {
                 ));
             }
         };
-        let (facts, candidate) = input
+        let (facts, candidate, (target_protocol, bridge)) = input
             .candidates
             .iter()
             .zip(ctx.candidates)
-            .find(|(facts, _)| facts.deployment == deployment)
-            .ok_or(RouterError::NoAuthorizedCandidate)?;
+            .find_map(|(facts, c)| {
+                (facts.deployment == deployment)
+                    .then_some(c.target)
+                    .flatten()
+                    .map(|target| (facts, c, target))
+            })
+            .ok_or(RouterError::Unavailable(all_unavailable(None, false, 0)))?;
         let probe = facts.health == Admission::Probe;
         if probe && !self.take_probe(candidate, ctx.settings).await {
             attempt.lost_probe.insert(deployment);
             return Ok(None);
         }
-        let (target_protocol, bridge) =
-            candidate.target.ok_or(RouterError::NoAuthorizedCandidate)?;
-        if !affinity_hit {
-            self.remember_affinity(ctx, deployment).await;
-        }
-        self.begin(deployment);
+        self.remember_affinity(ctx, deployment).await;
         Ok(Some(RouteDecision {
             deployment: candidate.row.clone(),
             target_protocol,
@@ -323,6 +329,7 @@ impl Router {
             affinity_hit,
             probe,
             continuity_stripped: attempt.stripped,
+            in_flight: self.load.begin(deployment),
         }))
     }
 
@@ -407,18 +414,18 @@ impl Router {
     }
 
     /// Settles one attempt: releases its in-flight count, folds a success's latency into the
-    /// deployment's average and reports the outcome to the shared health state.
-    pub fn observe(&self, d: DeploymentId, outcome: AttemptOutcome) {
+    /// deployment's average and reports the outcome and its tokens to the shared health state.
+    pub fn observe(&self, in_flight: InFlight, outcome: AttemptOutcome) {
+        let key = HealthKey {
+            deployment: in_flight.deployment(),
+            captured: outcome.captured.clone(),
+            org: Some(outcome.org),
+        };
         let latency_ms = outcome
             .failure
             .is_none()
             .then(|| u64::try_from(outcome.latency.as_millis()).unwrap_or(u64::MAX));
-        self.settle(d, latency_ms);
-        let key = HealthKey {
-            deployment: d,
-            captured: outcome.captured.clone(),
-            org: Some(outcome.org),
-        };
+        in_flight.settle(latency_ms);
         let health = match outcome.failure {
             None => Outcome::Success {
                 probe: outcome.probe,
@@ -429,6 +436,7 @@ impl Router {
             },
         };
         self.health.record(&key, health);
+        self.health.add_tokens(&key, outcome.tokens);
     }
 
     /// The failure with the group's cooldown rules: `single` when the group has one enabled
@@ -456,35 +464,6 @@ impl Router {
 
     fn now_ms(&self) -> u64 {
         u64::try_from(self.clock.now().as_millisecond()).unwrap_or(0)
-    }
-
-    fn local_stats(&self, d: DeploymentId) -> LocalStats {
-        self.local
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&d)
-            .copied()
-            .unwrap_or_default()
-    }
-
-    fn begin(&self, d: DeploymentId) {
-        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
-        let stats = local.entry(d).or_default();
-        stats.in_flight = stats.in_flight.saturating_add(1);
-    }
-
-    fn settle(&self, d: DeploymentId, latency_ms: Option<u64>) {
-        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
-        let stats = local.entry(d).or_default();
-        stats.in_flight = stats.in_flight.saturating_sub(1);
-        if let Some(sample) = latency_ms {
-            stats.ewma_latency_ms = Some(stats.ewma_latency_ms.map_or(sample, |average| {
-                average
-                    .saturating_mul(EWMA_OLD_PERCENT)
-                    .saturating_add(sample.saturating_mul(EWMA_NEW_PERCENT))
-                    / 100
-            }));
-        }
     }
 }
 
