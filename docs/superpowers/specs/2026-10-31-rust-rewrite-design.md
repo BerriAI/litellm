@@ -4208,7 +4208,7 @@ pub struct GuardrailBlocked {
   - 默认要求 `WantAssertionsSigned=true`。
   - 只使用**被已验证签名的 Reference 实际覆盖的那个 Assertion 节点**（按节点身份取用，不按 ID 重新查找）；拒绝含多个 Assertion、重复 ID、任何加密 Assertion（V1 不支持，adr_034）、签名覆盖 Response 但 Assertion 在其外部等结构；Assertion 必须是根 Response 的直接子节点。
   - 校验 `Destination`、`Recipient`（等于本 provider 的 ACS）、`Audience`（等于 SP entityID）、`NotBefore`/`NotOnOrAfter`（允许 60s 偏差）、`SubjectConfirmationData`；断言有效期不得超过 7 天，超过即拒绝（重放缓存窗口上限为 7 天，窗口必须不短于断言可被接受的时间）。
-  - SAML 邮箱信任：`email_verified` 必须为 `Some(true)` 才视为可信，IdP 没有声明时按不可信处理。
+  - SAML 邮箱信任：`email_verified` 必须为 `Some(true)` 才视为可信。SAML 协议没有 `email_verified` 概念，验证器只有当邮箱是从被已验证签名所覆盖的 Assertion 节点读出时才设为 `Some(true)`，邮箱不在签名覆盖的节点里则为 `None`（不可信）；SAML IdP 由管理员配置且证书被预置并固定，故签名覆盖的断言邮箱视为 IdP 声明的已验证邮箱（P6 计划 E-T21-0b）。组织级 JIT 仍要求邮箱域名属于该组织已验证的域名，`EmailInUse` 规则不变，邮箱规范化沿用 domain 的统一函数。
   - SP 发起时校验 `InResponseTo`，与 Redis 中 `saml_req:{id}` 绑定。IdP 发起默认关闭。重放缓存适用于**全部** SAML 流程（SP 发起与 IdP 发起）：Assertion ID 以 SET NX 写入 Redis `saml_replay:{assertion_id}`，保留到 NotOnOrAfter + 允许的时钟偏差（60s），重复使用即拒绝；Redis 不可用时 fail closed（adr_009 第 7 项）。
   - NameID 与属性值都从**规范化后的文本节点**读取，防止注释注入，对应 CVE-2017-11427 这一类问题。
 - SP metadata 通过 `GET /auth/v1/saml/{provider_id}/metadata` 提供。SP 签名证书来自该 provider 的 credential，支持请求签名（AuthnRequestsSigned）与双证书轮换。
