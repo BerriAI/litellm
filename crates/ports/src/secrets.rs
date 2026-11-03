@@ -162,6 +162,10 @@ pub enum EnvelopeError {
 /// Envelope encryption: each record is sealed under its own random data key (DEK), which is
 /// wrapped by a key-encryption key (KEK).
 pub trait Envelope: Send + Sync {
+    /// A plaintext data key of this envelope; the implementation keeps the key material to
+    /// itself (zeroized on drop, never rendered).
+    type DataKey: Send + Sync + 'static;
+
     /// Seals `plaintext` under a fresh DEK bound to `aad`, the DEK wrapped by `kek`.
     fn seal(
         &self,
@@ -185,11 +189,15 @@ pub trait Envelope: Send + Sync {
     /// A fresh random data key wrapped by `kek`; the plaintext key is not returned.
     fn new_wrapped_data_key(&self, kek: &KekId) -> Result<SealedDek, EnvelopeError>;
     /// The data key wrapped by `kek` in `wrapped_dek`.
-    fn unwrap_data_key(&self, kek: &KekId, wrapped_dek: &[u8]) -> Result<DataKey, EnvelopeError>;
+    fn unwrap_data_key(
+        &self,
+        kek: &KekId,
+        wrapped_dek: &[u8],
+    ) -> Result<Self::DataKey, EnvelopeError>;
     /// Seals `plaintext` under `dek`, bound to `aad`, with a fresh random nonce.
     fn seal_with_data_key(
         &self,
-        dek: &DataKey,
+        dek: &Self::DataKey,
         aad: &[u8],
         plaintext: &[u8],
     ) -> Result<Vec<u8>, EnvelopeError>;
@@ -197,29 +205,10 @@ pub trait Envelope: Send + Sync {
     /// `Decrypt`.
     fn open_with_data_key(
         &self,
-        dek: &DataKey,
+        dek: &Self::DataKey,
         aad: &[u8],
         sealed: &[u8],
     ) -> Result<zeroize::Zeroizing<Vec<u8>>, EnvelopeError>;
-}
-
-/// A plaintext AES-256 data key, zeroized on drop and never rendered.
-pub struct DataKey(zeroize::Zeroizing<[u8; 32]>);
-
-impl DataKey {
-    pub fn new(material: zeroize::Zeroizing<[u8; 32]>) -> DataKey {
-        DataKey(material)
-    }
-
-    pub fn expose(&self) -> &[u8; 32] {
-        &self.0
-    }
-}
-
-impl fmt::Debug for DataKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("DataKey(<redacted>)")
-    }
 }
 
 /// A data key as stored: wrapped by the KEK `kek_id`.
@@ -252,6 +241,12 @@ pub enum TeamDekError {
 
 /// The `team_deks` rows (design §5.3, §8.13): one data key per team, wrapped by a KEK.
 pub trait TeamDekRepo: Send + Sync {
+    /// The stored data key of `team`, `None` when it has none.
+    fn get(
+        &self,
+        team: TeamId,
+    ) -> impl Future<Output = Result<Option<StoredTeamDek>, TeamDekError>> + Send;
+
     /// The data key of `team`. When the team has none, `wrap` creates one wrapped by `kek`,
     /// which must be the active KEK (checked under the `FOR SHARE` lock on `kek_state`, D42);
     /// a key a concurrent caller stored first wins and is the one returned.
@@ -267,6 +262,8 @@ pub trait TeamDekRepo: Send + Sync {
 
 /// A borrowed envelope is an envelope, so one key ring can serve several users.
 impl<T: Envelope + ?Sized> Envelope for &T {
+    type DataKey = T::DataKey;
+
     fn seal(
         &self,
         kek: &KekId,
@@ -297,13 +294,17 @@ impl<T: Envelope + ?Sized> Envelope for &T {
         (**self).new_wrapped_data_key(kek)
     }
 
-    fn unwrap_data_key(&self, kek: &KekId, wrapped_dek: &[u8]) -> Result<DataKey, EnvelopeError> {
+    fn unwrap_data_key(
+        &self,
+        kek: &KekId,
+        wrapped_dek: &[u8],
+    ) -> Result<Self::DataKey, EnvelopeError> {
         (**self).unwrap_data_key(kek, wrapped_dek)
     }
 
     fn seal_with_data_key(
         &self,
-        dek: &DataKey,
+        dek: &Self::DataKey,
         aad: &[u8],
         plaintext: &[u8],
     ) -> Result<Vec<u8>, EnvelopeError> {
@@ -312,7 +313,7 @@ impl<T: Envelope + ?Sized> Envelope for &T {
 
     fn open_with_data_key(
         &self,
-        dek: &DataKey,
+        dek: &Self::DataKey,
         aad: &[u8],
         sealed: &[u8],
     ) -> Result<zeroize::Zeroizing<Vec<u8>>, EnvelopeError> {

@@ -484,27 +484,49 @@ pub fn group_cache_ttl(
         .and_then(|view| view.row.settings.as_ref()?.cache.ttl())
 }
 
-/// Whether `p` may still be served a result produced through `groups` and finally by
-/// `deployment` of `served`: every group is present and authorized for `p` by the rule the
-/// router uses, and the deployment still exists in `served`, is enabled and is visible to `p`
-/// (§8.5).
-pub fn origin_authorized(
+/// Where a cached result came from: the groups its path needed, the group that served it and
+/// the deployment that produced it.
+#[derive(Debug, Clone, Copy)]
+pub struct Origin<'a> {
+    pub groups: &'a [ModelGroupId],
+    pub served: ModelGroupId,
+    pub deployment: DeploymentId,
+}
+
+/// The routing narrowing of the request a cached result is served to.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OriginPins<'a> {
+    pub deployment: Option<DeploymentId>,
+    pub region: Option<&'a str>,
+    pub tags: &'a [String],
+}
+
+/// The provider of the origin deployment when `p` may still be served a result from `origin`
+/// (§8.5): every group is present and authorized for `p` by the rule the router uses, and the
+/// deployment still exists in the serving group, is enabled, is visible to `p` and satisfies the
+/// request's pinned deployment, region and tags as the router's candidate filter does.
+pub fn origin_provider(
     snapshot: &Snapshot,
     p: &Principal,
-    groups: &[ModelGroupId],
-    served: ModelGroupId,
-    deployment: DeploymentId,
-) -> bool {
-    let groups_ok = groups.iter().all(|id| {
+    origin: &Origin<'_>,
+    pins: &OriginPins<'_>,
+) -> Option<String> {
+    let groups_ok = origin.groups.iter().all(|id| {
         find_group(snapshot, p.org, *id).is_some_and(|view| authorized(snapshot, p, view.row))
     });
-    groups_ok
-        && find_group(snapshot, p.org, served)
-            .and_then(|view| {
-                view.deployment(deployment)
-                    .map(|row| row.enabled && row.owner_org.is_none_or(|owner| owner == p.org))
-            })
-            .unwrap_or(false)
+    if !groups_ok {
+        return None;
+    }
+    let view = find_group(snapshot, p.org, origin.served)?;
+    let row = view.deployment(origin.deployment)?;
+    let usable = row.enabled
+        && row.owner_org.is_none_or(|owner| owner == p.org)
+        && pins.deployment.is_none_or(|pinned| pinned == row.id)
+        && pins
+            .region
+            .is_none_or(|region| row.region.as_deref() == Some(region))
+        && (pins.tags.is_empty() || pins.tags.iter().any(|tag| row.tags.contains(tag)));
+    usable.then(|| row.provider.clone())
 }
 
 fn affinity_of<'a>(

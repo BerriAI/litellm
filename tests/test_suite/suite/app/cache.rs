@@ -2,6 +2,7 @@
 //! data keys and the ledger, a real key ring, and configuration published through the real
 //! reloader (design §8.5, §11, A.3.13.2).
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,21 +11,23 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use litellm_app::auth::Principal;
 use litellm_app::billing::Pricing;
+use litellm_app::billing::settle_item_cache_hit;
 use litellm_app::cache::key::cache_key;
 use litellm_app::cache::{
-    CacheControls, CacheDecision, CacheProvenance, CacheRequest, CachedResponse, MissReason,
-    ResponseCache,
+    Bypass, CacheControls, CacheDecision, CacheProvenance, CacheRequest, CachedResponse,
+    KeyedControls, MissReason, ResponseCache,
 };
 use litellm_app::secrets::TeamSealer;
 use litellm_domain::admission::scopes::AllowedModels;
-use litellm_domain::billing::BillingOpState;
+use litellm_domain::billing::{BillingOpState, SettlementBasis};
 use litellm_domain::cache::CachePolicy;
 use litellm_domain::cost::apply::PricingContext;
-use litellm_domain::ids::{DeploymentId, ModelGroupId, TeamId};
+use litellm_domain::ids::{DeploymentId, InstanceId, ModelGroupId, TeamId};
 use litellm_domain::limits::ScopeKind;
 use litellm_domain::money::Money;
 use litellm_domain::router::policy::RoutingPolicy;
 use litellm_domain::usage::Usage;
+use litellm_domain::usage::detail::UsageDetail;
 use litellm_infra_cache_memory::MemoryCache;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::kek::PgKekStore;
@@ -32,8 +35,8 @@ use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
 use litellm_infra_redis::{KeySpace, RedisCache};
 use litellm_infra_secrets::KeyRing;
-use litellm_ports::billing::{BillingRepo, SettleOutcome};
-use litellm_ports::cache::{CacheKey, CacheStore};
+use litellm_ports::billing::{BillingError, BillingRepo, SettleOutcome};
+use litellm_ports::cache::{CacheEntry, CacheKey, CacheStore};
 use litellm_ports::provider::Protocol;
 use litellm_ports::secrets::{KekId, KekState, KekStore, RewrapPhase};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
@@ -46,7 +49,7 @@ use serde_json::{Value, json};
 use ulid::Ulid;
 
 use crate::app::router::fixture::{FixedClock, World};
-use crate::infra_postgres::billing::{Ledger, gpt4o, money, monthly, settle_item};
+use crate::infra_postgres::billing::{Ledger, gpt4o, money, monthly, settle_item, settlement};
 use crate::infra_redis::limiter::connect;
 use crate::support::{bounded, capture_logs};
 
@@ -131,7 +134,12 @@ impl Rig {
 
     /// A cache with the same L2 and an empty L1, as another instance would have.
     async fn cold_cache(&self, world: &World) -> TestCache {
-        self.build(world, Arc::new(MemoryCache::new(1 << 20))).await
+        self.cold_cache_with_l1(world).await.0
+    }
+
+    async fn cold_cache_with_l1(&self, world: &World) -> (TestCache, Arc<MemoryCache>) {
+        let l1 = Arc::new(MemoryCache::new(1 << 20));
+        (self.build(world, Arc::clone(&l1)).await, l1)
     }
 
     async fn build(&self, world: &World, l1: Arc<MemoryCache>) -> TestCache {
@@ -206,7 +214,33 @@ fn prompt(text: &str) -> Value {
     json!({"model": "m", "messages": [{"role": "user", "content": text}]})
 }
 
+static NO_CONTROLS: KeyedControls = KeyedControls {
+    drop_params: None,
+    drop: Vec::new(),
+    upstream_headers: BTreeMap::new(),
+    response: BTreeMap::new(),
+    search_tool: None,
+    deployment_id: None,
+    region: None,
+    tags: Vec::new(),
+    fallbacks: BTreeMap::new(),
+    semantic_filter: BTreeMap::new(),
+    min_quality_tier: None,
+};
+
+type ControlEdit = Box<dyn Fn(&mut KeyedControls)>;
+
+static NO_INFLUENCE: BTreeMap<String, String> = BTreeMap::new();
+
 fn request(group: ModelGroupId, normalized: &Value) -> CacheRequest<'_> {
+    with_controls(group, normalized, &NO_CONTROLS)
+}
+
+fn with_controls<'a>(
+    group: ModelGroupId,
+    normalized: &'a Value,
+    controls: &'a KeyedControls,
+) -> CacheRequest<'a> {
     CacheRequest {
         protocol: Protocol::Chat,
         group,
@@ -214,7 +248,9 @@ fn request(group: ModelGroupId, normalized: &Value) -> CacheRequest<'_> {
         routing_version: 1,
         plugin_policy_version: 1,
         normalized,
-        byok: false,
+        controls,
+        plugin_influence: &NO_INFLUENCE,
+        bypass: Bypass::default(),
     }
 }
 
@@ -229,11 +265,18 @@ fn answer(
             requested_group: requested,
             served_group: served,
             deployment,
-            provider: "openai".to_owned(),
             authorized_groups: path.to_vec(),
         },
         usage: Usage::default(),
         body: json!({"choices": [{"message": {"content": SECRET_ANSWER}}]}),
+        complete: true,
+    }
+}
+
+fn applied() -> SettleOutcome {
+    SettleOutcome::Applied {
+        state: BillingOpState::Settled,
+        amount: Money::ZERO,
     }
 }
 
@@ -245,21 +288,13 @@ async fn put(
     response: &CachedResponse,
 ) {
     cache
-        .store_after_commit(p, req, controls, response, async { Ok::<(), ()>(()) })
+        .store_after_commit(p, req, controls, response, async { Ok::<_, ()>(applied()) })
         .await
         .unwrap();
 }
 
 fn key_of(team: TeamId, req: &CacheRequest<'_>) -> CacheKey {
-    cache_key(
-        team,
-        req.protocol,
-        req.group,
-        req.captured,
-        req.routing_version,
-        req.plugin_policy_version,
-        req.normalized,
-    )
+    cache_key(team, req)
 }
 
 fn miss(decision: &CacheDecision) -> Option<MissReason> {
@@ -273,8 +308,7 @@ fn miss(decision: &CacheDecision) -> Option<MissReason> {
 fn key_ignores_stream_options_and_litellm() {
     let team = TeamId::new(Ulid::new());
     let group = ModelGroupId::new(Ulid::new());
-    let key =
-        |normalized: &Value| cache_key(team, Protocol::Chat, group, None, 1, 1, normalized).digest;
+    let key = |body: &Value| cache_key(team, &request(group, body)).digest;
     let base = json!({
         "model": "m",
         "temperature": 0.2,
@@ -287,30 +321,87 @@ fn key_ignores_stream_options_and_litellm() {
     });
     assert_eq!(key(&base), key(&reordered));
 
-    let delivery = json!({
-        "model": "m",
-        "temperature": 0.2,
-        "messages": [{"role": "user", "content": "hi", "name": "n"}],
-        "stream": true,
-        "stream_options": {"include_usage": true},
-        "litellm": {"cache": {"ttl": 5}},
-        "user": "end-user-7",
+    let mut delivery_only = base.clone();
+    delivery_only["stream"] = json!(true);
+    delivery_only["stream_options"] = json!({"include_usage": true});
+    delivery_only["user"] = json!("end-user-7");
+    delivery_only["litellm"] = json!({
+        "cache": {"ttl": 5},
+        "trace": {"name": "t"},
+        "metadata": {"k": "v"},
+        "spend_metadata": {"k": "v"},
+        "logging": {"level": "debug"},
+        "end_user": "e",
+        "session_id": "s",
+        "timeout": 30,
+        "stream_timeout": 5,
+        "keepalive_seconds": 10,
+        "priority": "high",
+        "num_retries": 2,
     });
-    assert_eq!(key(&base), key(&delivery));
+    assert_eq!(key(&base), key(&delivery_only));
 
-    let changed = [
+    for different in [
         json!({"model": "m", "temperature": 0.3, "messages": base["messages"]}),
         json!({"model": "m", "temperature": 0.2, "messages": [{"role": "user", "content": "hi!"}]}),
-        json!({"model": "m", "temperature": 0.2, "messages": base["messages"], "plugin_user": "end-user-7"}),
-    ];
-    for other in &changed {
-        assert_ne!(key(&base), key(other), "{other}");
+    ] {
+        assert_ne!(key(&base), key(&different), "{different}");
     }
+}
+
+#[test]
+fn result_affecting_controls_and_context_are_part_of_the_key() {
+    let team = TeamId::new(Ulid::new());
+    let group = ModelGroupId::new(Ulid::new());
+    let body = prompt("same body");
+    let reference = cache_key(team, &request(group, &body)).digest;
+    let with = |edit: &dyn Fn(&mut KeyedControls)| {
+        let mut controls = KeyedControls::default();
+        edit(&mut controls);
+        cache_key(team, &with_controls(group, &body, &controls)).digest
+    };
+    let fallback = ModelGroupId::new(Ulid::new());
+    let edits: Vec<ControlEdit> = vec![
+        Box::new(|c| c.drop_params = Some(true)),
+        Box::new(|c| c.drop = vec!["tools".to_owned()]),
+        Box::new(|c| {
+            c.upstream_headers
+                .insert("x-route".to_owned(), "a".to_owned());
+        }),
+        Box::new(|c| {
+            c.response.insert("merge_reasoning".to_owned(), json!(true));
+        }),
+        Box::new(|c| c.search_tool = Some("web".to_owned())),
+        Box::new(|c| c.deployment_id = Some(DeploymentId::new(Ulid::new()))),
+        Box::new(|c| c.region = Some("eu".to_owned())),
+        Box::new(|c| c.tags = vec!["gold".to_owned()]),
+        Box::new(move |c| {
+            c.fallbacks.insert("fallbacks".to_owned(), vec![fallback]);
+        }),
+        Box::new(|c| {
+            c.semantic_filter
+                .insert("x-litellm-semantic-filter".to_owned(), "on".to_owned());
+        }),
+        Box::new(|c| c.min_quality_tier = Some("high".to_owned())),
+    ];
+    for edit in &edits {
+        assert_ne!(reference, with(edit.as_ref()));
+    }
+    assert_eq!(
+        with(&|c| c.drop = vec!["b".to_owned(), "a".to_owned(), "a".to_owned()]),
+        with(&|c| c.drop = vec!["a".to_owned(), "b".to_owned()])
+    );
 
     let digest = |team, protocol, group, captured: Option<&str>, routing, plugins| {
-        cache_key(team, protocol, group, captured, routing, plugins, &base).digest
+        let req = CacheRequest {
+            protocol,
+            captured,
+            routing_version: routing,
+            plugin_policy_version: plugins,
+            ..request(group, &body)
+        };
+        cache_key(team, &req).digest
     };
-    let reference = digest(team, Protocol::Chat, group, None, 1, 1);
     let other_group = ModelGroupId::new(Ulid::new());
     let other_team = TeamId::new(Ulid::new());
     for different in [
@@ -323,6 +414,37 @@ fn key_ignores_stream_options_and_litellm() {
     ] {
         assert_ne!(reference, different);
     }
+}
+
+#[test]
+fn plugin_influence_has_its_own_slot_in_the_key() {
+    let team = TeamId::new(Ulid::new());
+    let group = ModelGroupId::new(Ulid::new());
+    let plain = prompt("same body");
+    let influence = BTreeMap::from([("tenant_prefix".to_owned(), "u7".to_owned())]);
+    let influenced = cache_key(
+        team,
+        &CacheRequest {
+            plugin_influence: &influence,
+            ..request(group, &plain)
+        },
+    )
+    .digest;
+    assert_ne!(influenced, cache_key(team, &request(group, &plain)).digest);
+
+    let mut forged = plain.clone();
+    forged["plugin_influence"] = json!({"tenant_prefix": "u7"});
+    assert_ne!(influenced, cache_key(team, &request(group, &forged)).digest);
+    let other = BTreeMap::from([("tenant_prefix".to_owned(), "u8".to_owned())]);
+    let other_influence = cache_key(
+        team,
+        &CacheRequest {
+            plugin_influence: &other,
+            ..request(group, &plain)
+        },
+    )
+    .digest;
+    assert_ne!(influenced, other_influence);
 }
 
 #[tokio::test]
@@ -429,6 +551,7 @@ async fn cache_entry_from_unauthorized_fallback_is_a_miss() {
                 served_group,
                 deployment,
                 entry,
+                ..
             } => {
                 assert_eq!((served_group, deployment), (group_b, deployment_b));
                 assert_eq!(entry.provenance.requested_group, group_a);
@@ -473,45 +596,46 @@ async fn byok_disables_cache() {
         let p = world.principal();
         let cache = rig.cache(&world).await;
         let controls = CacheControls::default();
+        let stored = answer(group, group, deployment, &[group]);
 
         let first = prompt("stored normally");
         let plain = request(group, &first);
-        put(
-            &cache,
-            &p,
-            &plain,
-            &controls,
-            &answer(group, group, deployment, &[group]),
-        )
-        .await;
-        let own_credentials = CacheRequest {
-            byok: true,
-            ..plain
-        };
-        let read = cache.lookup(&p, &own_credentials, &controls).await;
-        assert_eq!(miss(&read), Some(MissReason::Byok));
+        put(&cache, &p, &plain, &controls, &stored).await;
+        let bypasses = [
+            Bypass {
+                credentials: true,
+                ..Bypass::default()
+            },
+            Bypass {
+                mock: true,
+                ..Bypass::default()
+            },
+            Bypass {
+                fault_injection: true,
+                ..Bypass::default()
+            },
+        ];
+        for bypass in bypasses {
+            let read = cache
+                .lookup(&p, &CacheRequest { bypass, ..plain }, &controls)
+                .await;
+            assert_eq!(miss(&read), Some(MissReason::Bypass), "{bypass:?}");
+        }
 
-        let second = prompt("byok only");
-        let byok = CacheRequest {
-            byok: true,
-            ..request(group, &second)
-        };
-        put(
-            &cache,
-            &p,
-            &byok,
-            &controls,
-            &answer(group, group, deployment, &[group]),
-        )
-        .await;
-        let not_byok = request(group, &second);
-        let seen = cache.lookup(&p, &not_byok, &controls).await;
-        assert_eq!(miss(&seen), Some(MissReason::NotFound));
-        assert!(
-            rig.raw_value(&key_of(rig.team_a, &not_byok))
-                .await
-                .is_none()
-        );
+        for (i, bypass) in bypasses.into_iter().enumerate() {
+            let body = prompt(&format!("bypassing request {i}"));
+            let skipped = CacheRequest {
+                bypass,
+                ..request(group, &body)
+            };
+            put(&cache, &p, &skipped, &controls, &stored).await;
+            let ordinary = request(group, &body);
+            let seen = cache.lookup(&p, &ordinary, &controls).await;
+            assert_eq!(miss(&seen), Some(MissReason::NotFound), "{bypass:?}");
+            let key = key_of(rig.team_a, &ordinary);
+            assert!(rig.raw_value(&key).await.is_none(), "{bypass:?}");
+            assert!(rig.l1.get(&key).await.unwrap().is_none(), "{bypass:?}");
+        }
 
         let third = prompt("group without cache");
         let uncached = request(silent, &third);
@@ -525,18 +649,9 @@ async fn byok_disables_cache() {
         .await;
         let read = cache.lookup(&p, &uncached, &controls).await;
         assert_eq!(miss(&read), Some(MissReason::NotEnabled));
-        assert!(
-            rig.raw_value(&key_of(rig.team_a, &uncached))
-                .await
-                .is_none()
-        );
-        assert!(
-            rig.l1
-                .get(&key_of(rig.team_a, &uncached))
-                .await
-                .unwrap()
-                .is_none()
-        );
+        let key = key_of(rig.team_a, &uncached);
+        assert!(rig.raw_value(&key).await.is_none());
+        assert!(rig.l1.get(&key).await.unwrap().is_none());
     })
     .await;
 }
@@ -639,10 +754,11 @@ async fn store_only_after_commit() {
         let normalized = prompt("settlement fails");
         let req = request(group, &normalized);
         let stored = answer(group, group, deployment, &[group]);
+        let key = key_of(rig.team_a, &req);
 
         let failed = cache
             .store_after_commit(&p, &req, &controls, &stored, async {
-                Err::<(), &str>("ledger unavailable")
+                Err::<SettleOutcome, &str>("ledger unavailable")
             })
             .await;
         assert_eq!(failed, Err("ledger unavailable"));
@@ -650,16 +766,352 @@ async fn store_only_after_commit() {
             miss(&cache.lookup(&p, &req, &controls).await),
             Some(MissReason::NotFound)
         );
-        assert!(rig.raw_value(&key_of(rig.team_a, &req)).await.is_none());
+        assert!(rig.raw_value(&key).await.is_none());
+
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(50),
+            cache.store_after_commit(
+                &p,
+                &req,
+                &controls,
+                &stored,
+                std::future::pending::<Result<SettleOutcome, ()>>(),
+            ),
+        )
+        .await;
+        assert!(dropped.is_err());
+        assert!(rig.raw_value(&key).await.is_none());
+        assert!(rig.l1.get(&key).await.unwrap().is_none());
+
+        let already_final = SettleOutcome::Existing {
+            state: BillingOpState::Settled,
+            amount: Some(Money::ZERO),
+        };
+        let existing = cache
+            .store_after_commit(&p, &req, &controls, &stored, async {
+                Ok::<_, ()>(already_final)
+            })
+            .await;
+        assert_eq!(existing, Ok(already_final));
+        assert!(rig.raw_value(&key).await.is_none());
+        assert!(rig.l1.get(&key).await.unwrap().is_none());
+
+        let unfinished = CachedResponse {
+            complete: false,
+            ..stored.clone()
+        };
+        put(&cache, &p, &req, &controls, &unfinished).await;
+        assert!(rig.raw_value(&key).await.is_none());
+        assert!(rig.l1.get(&key).await.unwrap().is_none());
 
         let committed = cache
-            .store_after_commit(&p, &req, &controls, &stored, async { Ok::<u8, &str>(7) })
+            .store_after_commit(&p, &req, &controls, &stored, async {
+                Ok::<_, &str>(applied())
+            })
             .await;
-        assert_eq!(committed, Ok(7));
+        assert_eq!(committed, Ok(applied()));
         assert!(matches!(
             cache.lookup(&p, &req, &controls).await,
             CacheDecision::Hit { .. }
         ));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn result_affecting_controls_do_not_share_entries() {
+    bounded(async {
+        let rig = Rig::open("cache_controls_keyed").await;
+        let mut world = rig.world();
+        let (group, deployment) = caching_group(&mut world, "gpt");
+        let p = world.principal();
+        let cache = rig.cache(&world).await;
+        let controls = CacheControls::default();
+        let body = prompt("same body");
+        let plain = request(group, &body);
+        let plain_answer = answer(group, group, deployment, &[group]);
+        put(&cache, &p, &plain, &controls, &plain_answer).await;
+
+        let dropping = KeyedControls {
+            drop: vec!["tools".to_owned()],
+            ..KeyedControls::default()
+        };
+        let variant = with_controls(group, &body, &dropping);
+        assert_eq!(
+            miss(&cache.lookup(&p, &variant, &controls).await),
+            Some(MissReason::NotFound)
+        );
+        let variant_answer = CachedResponse {
+            body: json!("variant"),
+            ..plain_answer.clone()
+        };
+        put(&cache, &p, &variant, &controls, &variant_answer).await;
+
+        for (req, expected) in [(&plain, &plain_answer), (&variant, &variant_answer)] {
+            match cache.lookup(&p, req, &controls).await {
+                CacheDecision::Hit { entry, .. } => assert_eq!(*entry, *expected),
+                other => panic!("expected a hit, got {other:?}"),
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pinned_deployment_region_and_tags_are_rechecked_on_hit() {
+    bounded(async {
+        let rig = Rig::open("cache_pins").await;
+        let mut world = rig.world();
+        let group = world.group("gpt", RoutingPolicy::default());
+        set_cache(&mut world, group, true);
+        let d1 = world.deployment_with(group, "openai", |row| {
+            row.region = Some("us".to_owned());
+            row.tags = vec!["a".to_owned()];
+        });
+        let d2 = world.deployment_with(group, "openai", |row| {
+            row.region = Some("eu".to_owned());
+            row.tags = vec!["b".to_owned()];
+        });
+        let p = world.principal();
+        let cache = rig.cache(&world).await;
+        let controls = CacheControls::default();
+        let from_d1 = answer(group, group, d1, &[group]);
+
+        let pinned = |edit: &dyn Fn(&mut KeyedControls)| {
+            let mut pins = KeyedControls::default();
+            edit(&mut pins);
+            pins
+        };
+        let cases = [
+            (pinned(&|c| c.deployment_id = Some(d2)), false),
+            (pinned(&|c| c.region = Some("eu".to_owned())), false),
+            (pinned(&|c| c.tags = vec!["b".to_owned()]), false),
+            (pinned(&|c| c.deployment_id = Some(d1)), true),
+            (pinned(&|c| c.region = Some("us".to_owned())), true),
+            (
+                pinned(&|c| c.tags = vec!["x".to_owned(), "a".to_owned()]),
+                true,
+            ),
+        ];
+        for (i, (pins, serves)) in cases.iter().enumerate() {
+            let body = prompt(&format!("pinned {i}"));
+            let req = with_controls(group, &body, pins);
+            put(&cache, &p, &req, &controls, &from_d1).await;
+            match cache.lookup(&p, &req, &controls).await {
+                CacheDecision::Hit { provider, .. } => {
+                    assert!(*serves, "case {i} was served from the wrong deployment");
+                    assert_eq!(provider, "openai");
+                }
+                CacheDecision::Miss(reason) => {
+                    assert!(!*serves, "case {i}: {reason:?}");
+                    assert_eq!(reason, MissReason::Unauthorized, "case {i}");
+                }
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unusable_stored_entries_are_misses() {
+    bounded(async {
+        let rig = Rig::open("cache_unusable").await;
+        let mut world = rig.world();
+        let (group, deployment) = caching_group(&mut world, "gpt");
+        let (other, _) = caching_group(&mut world, "other");
+        let p = world.principal();
+        let cache = rig.cache(&world).await;
+        let controls = CacheControls::default();
+
+        let wrong_group = prompt("entry of another group");
+        let req = request(group, &wrong_group);
+        put(
+            &cache,
+            &p,
+            &req,
+            &controls,
+            &answer(other, group, deployment, &[other, group]),
+        )
+        .await;
+        assert_eq!(
+            miss(&cache.lookup(&p, &req, &controls).await),
+            Some(MissReason::NoProvenance)
+        );
+
+        let no_served = prompt("served group missing from the path");
+        let req = request(group, &no_served);
+        put(
+            &cache,
+            &p,
+            &req,
+            &controls,
+            &answer(group, other, deployment, &[group]),
+        )
+        .await;
+        assert_eq!(
+            miss(&cache.lookup(&p, &req, &controls).await),
+            Some(MissReason::NoProvenance)
+        );
+
+        let garbage_l1 = prompt("garbage in L1");
+        let req = request(group, &garbage_l1);
+        rig.l1
+            .put(
+                &key_of(rig.team_a, &req),
+                CacheEntry {
+                    payload: bytes::Bytes::from_static(b"not json"),
+                    stored_at_ms: u64::try_from(T0_MS).unwrap(),
+                    ttl_s: NonZeroU32::new(60).unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            miss(&cache.lookup(&p, &req, &controls).await),
+            Some(MissReason::Corrupt)
+        );
+
+        let garbage_l2 = prompt("garbage in L2");
+        let req = request(group, &garbage_l2);
+        let mut conn = rig.redis.connection().await.unwrap();
+        redis::cmd("SET")
+            .arg(rig.raw_key(&key_of(rig.team_a, &req)))
+            .arg(&b"abc"[..])
+            .query_async::<()>(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            miss(
+                &rig.cold_cache(&world)
+                    .await
+                    .lookup(&p, &req, &controls)
+                    .await
+            ),
+            Some(MissReason::Corrupt)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn l2_hit_is_promoted_with_the_lifetime_it_has_left() {
+    bounded(async {
+        let rig = Rig::open("cache_promotion").await;
+        let mut world = rig.world();
+        let (group, deployment) = caching_group(&mut world, "gpt");
+        let p = world.principal();
+        let cache = rig.cache(&world).await;
+        let body = prompt("promoted");
+        let req = request(group, &body);
+        let short = CacheControls {
+            ttl: NonZeroU32::new(3),
+            ..CacheControls::default()
+        };
+        put(
+            &cache,
+            &p,
+            &req,
+            &short,
+            &answer(group, group, deployment, &[group]),
+        )
+        .await;
+
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        let (cold, l1) = rig.cold_cache_with_l1(&world).await;
+        let read = cold.lookup(&p, &req, &CacheControls::default()).await;
+        assert!(matches!(read, CacheDecision::Hit { .. }));
+        let promoted = l1.get(&key_of(rig.team_a, &req)).await.unwrap().unwrap();
+        assert!(promoted.ttl_s.get() <= 2, "{}", promoted.ttl_s);
+        assert_eq!(promoted.stored_at_ms, u64::try_from(T0_MS).unwrap());
+    })
+    .await;
+}
+
+fn pricing_for<'a>(
+    entry: &'a litellm_domain::cost::catalog::CatalogEntry,
+    price_version: litellm_domain::cost::version::PriceVersion,
+) -> Pricing<'a> {
+    Pricing {
+        prices: &entry.lowered.prices,
+        adjustments: &entry.lowered.adjustments,
+        ctx: PricingContext {
+            at: jiff::Timestamp::now(),
+            explicit_cache: false,
+            price_version,
+        },
+    }
+}
+
+#[test]
+fn cache_hit_settlement_accepts_only_cache_hit_model_calls() {
+    let entry = gpt4o();
+    let version = litellm_domain::cost::version::PriceVersion {
+        catalog: litellm_domain::ids::CatalogVersionId::new(Ulid::new()),
+        overrides: litellm_domain::cost::version::OverridesRevision(0),
+    };
+    let pricing = pricing_for(&entry, version);
+    let op = litellm_domain::ids::OperationId::new(Ulid::new());
+    let group = ModelGroupId::new(Ulid::new());
+    let llm = |cache_hit| UsageDetail::Llm {
+        requested_group: group,
+        served_group: group,
+        deployment: DeploymentId::new(Ulid::new()),
+        provider: "openai".to_owned(),
+        usage: Usage::default(),
+        cache_hit,
+    };
+    assert!(settle_item_cache_hit(op, llm(true), &pricing).is_ok());
+    assert!(matches!(
+        settle_item_cache_hit(op, llm(false), &pricing),
+        Err(BillingError::InvalidBatch(_))
+    ));
+    let operation = UsageDetail::Operation {
+        resource: litellm_domain::resource::ResourceRef::ModelGroup(group),
+        deployment: None,
+        provider: None,
+    };
+    assert!(matches!(
+        settle_item_cache_hit(op, operation, &pricing),
+        Err(BillingError::InvalidBatch(_))
+    ));
+}
+
+#[tokio::test]
+async fn ordinary_llm_settlement_records_groups_without_cache_hit() {
+    bounded(async {
+        let l = Ledger::open("cache_ordinary_settle", 2).await;
+        let admitted = l
+            .repo
+            .admit(l.batch(vec![l.budget(ScopeKind::Team, monthly("1.00"))], "0.40"))
+            .await
+            .unwrap()
+            .ops[0]
+            .clone();
+        let lease = l
+            .repo
+            .dispatch(&[admitted.id], InstanceId::new(Ulid::new()))
+            .await
+            .unwrap()
+            .lease;
+        let item = settlement(
+            &l,
+            admitted.id,
+            money("0.10"),
+            SettlementBasis::Authoritative,
+        );
+        settle_item(&l, Some(lease), item).await.unwrap();
+        let event = sqlx::query!(
+            "SELECT cache_hit, requested_group_id, served_group_id
+               FROM spend_events WHERE operation_id = $1",
+            to_uuid(admitted.id.ulid())
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert!(!event.cache_hit);
+        assert_eq!(event.requested_group_id, Some(to_uuid(l.group.ulid())));
+        assert_eq!(event.served_group_id, Some(to_uuid(l.group.ulid())));
+        l.close().await;
     })
     .await;
 }
@@ -682,29 +1134,12 @@ async fn hit_settles_zero_cost_operation() {
         let origin = DeploymentId::new(Ulid::new());
         let hit = answer(requested, served, origin, &[requested, served]);
         let entry = gpt4o();
-        let item = hit
-            .settle_item(
-                admitted.id,
-                &Pricing {
-                    prices: &entry.lowered.prices,
-                    adjustments: &entry.lowered.adjustments,
-                    ctx: PricingContext {
-                        at: admitted.event_at,
-                        explicit_cache: false,
-                        price_version: l.price,
-                    },
-                },
-            )
-            .unwrap();
+        let mut pricing = pricing_for(&entry, l.price);
+        pricing.ctx.at = admitted.event_at;
+        let item = hit.settle_item(admitted.id, "openai", &pricing).unwrap();
 
         let outcome = settle_item(&l, None, item).await.unwrap();
-        assert_eq!(
-            outcome,
-            SettleOutcome::Applied {
-                state: BillingOpState::Settled,
-                amount: Money::ZERO
-            }
-        );
+        assert_eq!(outcome, applied());
         let event = sqlx::query!(
             "SELECT cache_hit, cost, settlement_basis, requested_group_id, served_group_id
                FROM spend_events WHERE operation_id = $1",
@@ -722,4 +1157,40 @@ async fn hit_settles_zero_cost_operation() {
         l.close().await;
     })
     .await;
+}
+
+#[test]
+fn debug_of_a_cached_response_hides_the_body() {
+    let group = ModelGroupId::new(Ulid::new());
+    let shown = format!(
+        "{:?}",
+        answer(group, group, DeploymentId::new(Ulid::new()), &[group])
+    );
+    assert!(shown.contains("complete"));
+    assert!(!shown.contains(SECRET_ANSWER));
+}
+
+#[test]
+fn every_protocol_and_body_shape_has_its_own_key() {
+    let team = TeamId::new(Ulid::new());
+    let group = ModelGroupId::new(Ulid::new());
+    let body = prompt("one body");
+    let digests: std::collections::BTreeSet<[u8; 32]> = Protocol::ALL
+        .into_iter()
+        .map(|protocol| {
+            let req = CacheRequest {
+                protocol,
+                ..request(group, &body)
+            };
+            cache_key(team, &req).digest
+        })
+        .collect();
+    assert_eq!(digests.len(), Protocol::ALL.len());
+
+    let shapes = [json!(["a", "b"]), json!("a"), json!(7), json!(null)];
+    let keyed: std::collections::BTreeSet<[u8; 32]> = shapes
+        .iter()
+        .map(|shape| cache_key(team, &request(group, shape)).digest)
+        .collect();
+    assert_eq!(keyed.len(), shapes.len());
 }

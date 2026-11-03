@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use litellm_domain::ids::TeamId;
-use litellm_ports::secrets::{DataKey, Envelope, EnvelopeError, TeamDekError, TeamDekRepo};
+use litellm_ports::secrets::{Envelope, EnvelopeError, StoredTeamDek, TeamDekError, TeamDekRepo};
 use moka::future::Cache;
 use zeroize::Zeroizing;
 
@@ -29,7 +29,7 @@ pub struct TeamSealer<E: Envelope, R: TeamDekRepo> {
     envelope: E,
     repo: R,
     snapshot: SnapshotHandle,
-    deks: Cache<TeamId, Arc<DataKey>>,
+    deks: Cache<TeamId, Arc<E::DataKey>>,
 }
 
 impl<E: Envelope, R: TeamDekRepo> TeamSealer<E, R> {
@@ -68,14 +68,27 @@ impl<E: Envelope, R: TeamDekRepo> TeamSealer<E, R> {
         Ok(self.envelope.open_with_data_key(&dek, aad, sealed)?)
     }
 
-    async fn dek(&self, team: TeamId) -> Result<Arc<DataKey>, SealError> {
+    async fn dek(&self, team: TeamId) -> Result<Arc<E::DataKey>, SealError> {
         self.deks
             .try_get_with(team, self.load(team))
             .await
             .map_err(|e| SealError::clone(&e))
     }
 
-    async fn load(&self, team: TeamId) -> Result<Arc<DataKey>, SealError> {
+    /// The stored key of `team` when there is one, otherwise a new one under the active KEK; an
+    /// unknown active KEK only matters for the second case.
+    async fn load(&self, team: TeamId) -> Result<Arc<E::DataKey>, SealError> {
+        let stored = match self.repo.get(team).await? {
+            Some(stored) => stored,
+            None => self.create(team).await?,
+        };
+        let dek = self
+            .envelope
+            .unwrap_data_key(&stored.kek_id, &stored.wrapped_dek)?;
+        Ok(Arc::new(dek))
+    }
+
+    async fn create(&self, team: TeamId) -> Result<StoredTeamDek, SealError> {
         let kek = self
             .snapshot
             .load()
@@ -84,13 +97,9 @@ impl<E: Envelope, R: TeamDekRepo> TeamSealer<E, R> {
             .as_ref()
             .map(|state| state.active.clone())
             .ok_or(SealError::NoActiveKek)?;
-        let stored = self
+        Ok(self
             .repo
             .get_or_create(team, &kek, || self.envelope.new_wrapped_data_key(&kek))
-            .await?;
-        let dek = self
-            .envelope
-            .unwrap_data_key(&stored.kek_id, &stored.wrapped_dek)?;
-        Ok(Arc::new(dek))
+            .await?)
     }
 }

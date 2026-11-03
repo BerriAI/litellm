@@ -52,6 +52,10 @@ async fn read_row<'e>(
 }
 
 impl TeamDekRepo for PgTeamDekRepo {
+    async fn get(&self, team: TeamId) -> Result<Option<StoredTeamDek>, TeamDekError> {
+        read_row(&self.pool, to_uuid(team.ulid())).await
+    }
+
     async fn get_or_create<W>(
         &self,
         team: TeamId,
