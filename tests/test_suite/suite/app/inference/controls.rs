@@ -421,3 +421,70 @@ async fn legacy_root_fields_are_refused_with_their_replacement() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn mock_responses_have_each_endpoints_shape() {
+    bounded(async {
+        use litellm_app::inference::{CompletionsEndpoint, MessagesEndpoint};
+        let mut rig = Rig::open("inf_mock_shapes", Setup::default()).await;
+        rig.caps.0.lock().unwrap().insert(Capability::Mock);
+        let msgs = rig
+            .group("msgs", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        rig.deployment(
+            msgs,
+            "deepseek",
+            base_of(recorder().await.addr()),
+            "deepseek-chat",
+        )
+        .await;
+        let text = rig
+            .group("text", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        rig.deployment(
+            text,
+            "fireworks_ai",
+            base_of(recorder().await.addr()),
+            "any-model",
+        )
+        .await;
+        rig.publish().await;
+        let mock = json!({"mock": {"response": "canned"}});
+        let message = rig
+            .pipeline::<MessagesEndpoint>()
+            .run(rig.inbound(
+                json!({"model": "msgs", "max_tokens": 5, "litellm": mock,
+                       "messages": [{"role": "user", "content": "hi"}]}),
+                &[],
+            ))
+            .await
+            .unwrap();
+        let ResponseBody::Complete(body) = &message.body;
+        assert_eq!(
+            serde_json::to_value(body).unwrap()["content"][0]["text"],
+            "canned"
+        );
+        let completion = rig
+            .pipeline::<CompletionsEndpoint>()
+            .run(rig.inbound(
+                json!({"model": "text", "prompt": "hi", "max_tokens": 5, "litellm": mock}),
+                &[],
+            ))
+            .await
+            .unwrap();
+        let ResponseBody::Complete(body) = &completion.body;
+        assert_eq!(
+            serde_json::to_value(body).unwrap()["choices"][0]["text"],
+            "canned"
+        );
+        let shown = format!("{completion:?}");
+        assert!(
+            shown.contains("CallResponse") && !shown.contains("canned"),
+            "{shown}"
+        );
+        assert_eq!(rig.stack.in_state("settled").await, 2);
+        rig.close().await;
+    })
+    .await;
+}
