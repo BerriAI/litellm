@@ -34,8 +34,10 @@ use litellm_domain::admission::scopes::{AllowedModels, EntityFacts, PrincipalFac
 use litellm_domain::authz::{
     AuthMethod, Caller, KeyScope, Role, RoleGrant, RoleScope, Subject, membership_coverage,
 };
+use litellm_domain::identity::login::normalize_login_name;
 use litellm_domain::ids::{
-    ApiKeyId, EventId, MembershipId, ModelGroupId, OrgId, ProjectId, TeamId, UserId,
+    ApiKeyId, EventId, MembershipId, ModelGroupId, OrgId, ProjectId, ServiceAccountId, TeamId,
+    UserId,
 };
 use litellm_domain::keys::{KeyHash, KeyPrefix, ParsedKey, hash_matches, hash_token, parse_key};
 use litellm_domain::license::feature::FeatureId;
@@ -46,7 +48,7 @@ use litellm_ports::auth::{
     AuthRepoError, BootstrapState, MembershipRecord, OwnerRecord, PrincipalRecord, PrincipalRepo,
 };
 use litellm_ports::clock::{Clock, IdGen};
-use litellm_ports::config::{Grantee, OrgConfig};
+use litellm_ports::config::{Grantee, OrgConfig, ProjectRow, TeamRow};
 use litellm_ports::limits::{AuthFailureScope, RateLimiter};
 use litellm_ports::tenancy::{Actor, AuditActorKind, AuditEntry};
 use litellm_util::secret::SecretValue;
@@ -91,6 +93,38 @@ pub struct Principal {
     pub subject: Subject,
     /// The configuration snapshot the facts were taken from.
     pub snapshot_generation: u64,
+}
+
+/// An entity an external authentication method (auth webhook, trusted proxy headers) chose
+/// to act as. The method names an entity only; every role, scope, limit and model comes from
+/// the entity's own rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection {
+    pub method: AuthMethod,
+    pub entity: Selected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selected {
+    Key(ApiKeyId),
+    /// `team = None`: the single team the user's memberships name. `email`, when the method
+    /// carried one, must equal the user's stored e-mail.
+    User {
+        user: UserId,
+        team: Option<TeamId>,
+        email: Option<String>,
+    },
+    ServiceAccount(ServiceAccountId),
+}
+
+/// What a [`Selection`] resolved to now.
+enum Resolved {
+    Key(Box<PrincipalRecord>),
+    Keyless {
+        org: OrgId,
+        team: TeamId,
+        owner: OwnerRecord,
+    },
 }
 
 /// A key's admission settings, read with the key (design §6.1 tag trust and end-user sources,
@@ -159,23 +193,30 @@ pub struct RequestContext {
     pub peer: IpAddr,
     /// The client behind the trusted proxies (`domain::net::client_ip`); the peer otherwise.
     pub client_ip: IpAddr,
+    /// The HTTP method.
+    pub method: String,
     /// The matched route template.
     pub route: String,
     /// Whether the peer is a configured trusted proxy.
     pub trusted_peer: bool,
     /// The configured identity headers, lowercase names; empty unless `trusted_peer`.
     pub identity_headers: BTreeMap<String, String>,
+    /// The request headers the auth webhook's `header_allowlist` names, lowercase names; any
+    /// peer may have set them, so the webhook only ever sees them as claims to check.
+    pub webhook_headers: BTreeMap<String, String>,
 }
 
-/// Identity header values may carry tokens, so only their names are shown.
+/// Header values may carry tokens, so only their names are shown.
 impl fmt::Debug for RequestContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RequestContext")
             .field("peer", &self.peer)
             .field("client_ip", &self.client_ip)
+            .field("method", &self.method)
             .field("route", &self.route)
             .field("trusted_peer", &self.trusted_peer)
             .field("identity_headers", &self.identity_headers.keys())
+            .field("webhook_headers", &self.webhook_headers.keys())
             .finish()
     }
 }
@@ -338,6 +379,143 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         })
     }
 
+    /// The principal of an inference request whose entity an external method selected. An entity
+    /// that is gone, inactive, expired, blocked or without a membership covering its team is
+    /// `Unauthenticated`: the method named it, but it cannot act.
+    pub(crate) async fn select_inference(
+        &self,
+        selection: &Selection,
+    ) -> Result<Arc<Principal>, AuthError> {
+        let now = self.clock.now();
+        if !self.snapshot.is_admissible(now, self.cfg.config_deadline) {
+            return Err(AuthError::NotReady);
+        }
+        let snap = self.snapshot.load();
+        let principal = match self.resolve(selection, &snap, now).await? {
+            Resolved::Key(record) => {
+                if !record.key.scopes.contains(&KeyScope::Inference) {
+                    tracing::info!(event = "auth_rejected", reason = "no_inference_scope", method = ?selection.method);
+                    return Err(AuthError::Forbidden);
+                }
+                Principal {
+                    via: selection.method,
+                    ..assemble(&record, &snap)?
+                }
+            }
+            Resolved::Keyless { org, team, owner } => {
+                assemble_keyless(selection.method, org, team, &owner, &snap)?
+            }
+        };
+        Ok(Arc::new(principal))
+    }
+
+    /// The actor of an administrative call whose entity an external method selected, with the
+    /// entity's current roles.
+    pub(crate) async fn select_admin(&self, selection: &Selection) -> Result<Actor, AuthError> {
+        let now = self.clock.now();
+        if !self.snapshot.is_admissible(now, self.cfg.config_deadline) {
+            return Err(AuthError::NotReady);
+        }
+        let snap = self.snapshot.load();
+        Ok(match self.resolve(selection, &snap, now).await? {
+            Resolved::Key(record) => Actor {
+                subject: admin_subject(&record),
+                audit_id: record.key.id.to_string(),
+            },
+            Resolved::Keyless { org, team, owner } => Actor {
+                subject: keyless_subject(selection.method, org, team, &owner),
+                audit_id: owner_audit_id(&owner),
+            },
+        })
+    }
+
+    async fn resolve(
+        &self,
+        selection: &Selection,
+        snap: &Snapshot,
+        now: Timestamp,
+    ) -> Result<Resolved, AuthError> {
+        match &selection.entity {
+            Selected::Key(id) => {
+                let record = self
+                    .repo
+                    .by_key_id(*id)
+                    .await?
+                    .ok_or(AuthError::Unauthenticated)?;
+                match unusable(&record, now) {
+                    None => Ok(Resolved::Key(Box::new(record))),
+                    Some((reason, _)) => {
+                        tracing::info!(event = "auth_rejected", reason, method = ?selection.method);
+                        Err(AuthError::Unauthenticated)
+                    }
+                }
+            }
+            Selected::User { user, team, email } => {
+                let found = self
+                    .repo
+                    .external_user(*user)
+                    .await?
+                    .filter(|u| u.active)
+                    .ok_or(AuthError::Unauthenticated)?;
+                let email_matches = email.as_deref().is_none_or(|presented| {
+                    normalize_login_name(presented) == normalize_login_name(&found.email)
+                });
+                if !email_matches {
+                    tracing::info!(event = "auth_rejected", reason = "email_mismatch", method = ?selection.method);
+                    return Err(AuthError::Unauthenticated);
+                }
+                let team = team
+                    .or_else(|| sole_team(&found.memberships))
+                    .ok_or(AuthError::Unauthenticated)?;
+                let (org, row) = find_team(snap, team).ok_or(AuthError::Unauthenticated)?;
+                if row.blocked {
+                    return Err(AuthError::Unauthenticated);
+                }
+                let memberships: Vec<MembershipRecord> = found
+                    .memberships
+                    .into_iter()
+                    .filter(|(member_org, _)| *member_org == org.org.id)
+                    .map(|(_, m)| m)
+                    .collect();
+                if covering(&memberships, team, None).is_none() {
+                    tracing::info!(event = "auth_rejected", reason = "owner_unavailable", method = ?selection.method);
+                    return Err(AuthError::Unauthenticated);
+                }
+                Ok(Resolved::Keyless {
+                    org: org.org.id,
+                    team,
+                    owner: OwnerRecord::User {
+                        id: found.id,
+                        active: true,
+                        platform_role: found.platform_role,
+                        memberships,
+                    },
+                })
+            }
+            Selected::ServiceAccount(id) => {
+                let found = self
+                    .repo
+                    .external_service_account(*id)
+                    .await?
+                    .filter(|sa| sa.active)
+                    .ok_or(AuthError::Unauthenticated)?;
+                let (org, row) = find_team(snap, found.team).ok_or(AuthError::Unauthenticated)?;
+                if row.blocked || org.org.id != found.org {
+                    return Err(AuthError::Unauthenticated);
+                }
+                Ok(Resolved::Keyless {
+                    org: found.org,
+                    team: found.team,
+                    owner: OwnerRecord::ServiceAccount {
+                        id: found.id,
+                        active: true,
+                        role: found.role,
+                    },
+                })
+            }
+        }
+    }
+
     /// Applies the snapshot's invalidations to the principal cache until `shutdown` (D17).
     /// Anything cached before this starts may have missed an invalidation, so it starts empty.
     pub async fn run_invalidation(&self, shutdown: CancellationToken) {
@@ -361,7 +539,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
         }
     }
 
-    fn is_master(&self, token: &SecretValue) -> bool {
+    pub(crate) fn is_master(&self, token: &SecretValue) -> bool {
         self.master
             .as_ref()
             .is_some_and(|master| hash_matches(master, &hash_token(token.expose())))
@@ -584,7 +762,26 @@ fn covering(
 /// project, none without one, ruling D27-a).
 pub fn admin_subject(record: &PrincipalRecord) -> Subject {
     let key = &record.key;
-    let (owner_user, grants) = match &record.owner {
+    let (owner_user, grants) = owner_grants(&record.owner, key.org, key.team, key.project);
+    Subject {
+        caller: Caller::Key {
+            key: key.id,
+            owner_user,
+            scopes: key.scopes.clone(),
+        },
+        grants,
+    }
+}
+
+/// The owner user, if any, and the role grants the owner's rows give at `org`, `team` and
+/// `project` (the one rule for keys and for callers that name no key).
+fn owner_grants(
+    owner: &OwnerRecord,
+    org: OrgId,
+    team: TeamId,
+    project: Option<ProjectId>,
+) -> (Option<UserId>, Vec<RoleGrant>) {
+    match owner {
         OwnerRecord::User {
             id,
             platform_role,
@@ -600,15 +797,15 @@ pub fn admin_subject(record: &PrincipalRecord) -> Subject {
                 scope: match (m.project, m.team) {
                     (Some(p), _) => RoleScope::Project(p),
                     (None, Some(t)) => RoleScope::Team(t),
-                    (None, None) => RoleScope::Org(key.org),
+                    (None, None) => RoleScope::Org(org),
                 },
             });
             (Some(*id), platform.into_iter().chain(held).collect())
         }
         OwnerRecord::ServiceAccount { role, .. } => {
             let scope = match role {
-                Role::ProjectAdmin => key.project.map(RoleScope::Project),
-                _ => Some(RoleScope::Team(key.team)),
+                Role::ProjectAdmin => project.map(RoleScope::Project),
+                _ => Some(RoleScope::Team(team)),
             };
             let grants = scope
                 .map(|scope| RoleGrant { role: *role, scope })
@@ -616,14 +813,28 @@ pub fn admin_subject(record: &PrincipalRecord) -> Subject {
                 .collect();
             (None, grants)
         }
-    };
+    }
+}
+
+/// The subject of a caller that names no key (§8.21.8, D2): it holds only the `inference`
+/// scope, and its grants are its owner's rows.
+fn keyless_subject(method: AuthMethod, org: OrgId, team: TeamId, owner: &OwnerRecord) -> Subject {
+    let (user, grants) = owner_grants(owner, org, team, None);
     Subject {
-        caller: Caller::Key {
-            key: key.id,
-            owner_user,
-            scopes: key.scopes.clone(),
+        caller: Caller::External {
+            user,
+            method,
+            scopes: BTreeSet::from([KeyScope::Inference]),
         },
         grants,
+    }
+}
+
+/// The audit identity of a keyless caller: its owner user or ServiceAccount.
+fn owner_audit_id(owner: &OwnerRecord) -> String {
+    match owner {
+        OwnerRecord::User { id, .. } => id.to_string(),
+        OwnerRecord::ServiceAccount { id, .. } => id.to_string(),
     }
 }
 
@@ -650,17 +861,120 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
         } => (Some(*id), covering(memberships, key.team, key.project)),
         OwnerRecord::ServiceAccount { .. } => (None, None),
     };
-    let facts = PrincipalFacts {
-        // The key-level budget accounts and rate-limit counters belong to the key's lineage, so
-        // a rotation never starts them afresh (E-FR-1 ②).
-        key: Some(entity(
-            ScopeKind::Key,
-            key.lineage_root.to_string(),
-            &key.limit_policy,
-            key.limit_version,
-            false,
-            models.resolve(&key.allowed_models),
-        )),
+    // The key-level budget accounts and rate-limit counters belong to the key's lineage, so a
+    // rotation never starts them afresh (E-FR-1 ②).
+    let key_facts = entity(
+        ScopeKind::Key,
+        key.lineage_root.to_string(),
+        &key.limit_policy,
+        key.limit_version,
+        false,
+        models.resolve(&key.allowed_models),
+    );
+    let facts = principal_facts(
+        Some(key_facts),
+        &PrincipalScope {
+            org,
+            team,
+            project,
+            membership,
+        },
+        &models,
+    );
+    Ok(Principal {
+        key: Some(key.id),
+        via: AuthMethod::VirtualKey,
+        org: key.org,
+        team: key.team,
+        project: key.project,
+        user,
+        membership: membership.map(|m| m.id),
+        scopes: key.scopes.clone(),
+        key_admission: KeyAdmission {
+            allowed_tags: key.allowed_tags.clone(),
+            default_tags: key.default_tags.clone(),
+            end_user_sources: key.end_user_sources.clone(),
+            priority_class: key.priority_class.clone(),
+        },
+        facts,
+        subject: admin_subject(record),
+        snapshot_generation: snap.generation,
+    })
+}
+
+/// The principal of a caller that names no key (D2, R-7): no key-level limits, the team's
+/// admission settings, the `inference` scope, and the owner's rows as its grants.
+fn assemble_keyless(
+    method: AuthMethod,
+    org_id: OrgId,
+    team_id: TeamId,
+    owner: &OwnerRecord,
+    snap: &Snapshot,
+) -> Result<Principal, AuthError> {
+    let (org, team) = find_team(snap, team_id).ok_or(AuthError::NotReady)?;
+    let models = ModelNames::new(snap, org, team_id, None);
+    let membership = match owner {
+        OwnerRecord::User { memberships, .. } => covering(memberships, team_id, None),
+        OwnerRecord::ServiceAccount { .. } => None,
+    };
+    let facts = principal_facts(
+        None,
+        &PrincipalScope {
+            org,
+            team,
+            project: None,
+            membership,
+        },
+        &models,
+    );
+    let subject = keyless_subject(method, org_id, team_id, owner);
+    Ok(Principal {
+        key: None,
+        via: method,
+        org: org_id,
+        team: team_id,
+        project: None,
+        user: match owner {
+            OwnerRecord::User { id, .. } => Some(*id),
+            OwnerRecord::ServiceAccount { .. } => None,
+        },
+        membership: membership.map(|m| m.id),
+        scopes: BTreeSet::from([KeyScope::Inference]),
+        key_admission: KeyAdmission::default(),
+        facts,
+        subject,
+        snapshot_generation: snap.generation,
+    })
+}
+
+/// The organization and team rows of `team`, if the snapshot has them.
+fn find_team(snap: &Snapshot, team: TeamId) -> Option<(&OrgConfig, &TeamRow)> {
+    snap.orgs
+        .values()
+        .find_map(|org| org.teams.iter().find(|t| t.id == team).map(|t| (&**org, t)))
+}
+
+/// The rows a principal's limits come from, other than its key.
+struct PrincipalScope<'a> {
+    org: &'a OrgConfig,
+    team: &'a TeamRow,
+    project: Option<&'a ProjectRow>,
+    membership: Option<&'a MembershipRecord>,
+}
+
+fn principal_facts(
+    key: Option<EntityFacts>,
+    scope: &PrincipalScope<'_>,
+    models: &ModelNames,
+) -> PrincipalFacts {
+    let PrincipalScope {
+        org,
+        team,
+        project,
+        membership,
+    } = scope;
+    PrincipalFacts {
+        key,
         project: project.map(|p| {
             entity(
                 ScopeKind::Project,
@@ -699,26 +1013,7 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
         ),
         end_user: None,
         tags: Vec::new(),
-    };
-    Ok(Principal {
-        key: Some(key.id),
-        via: AuthMethod::VirtualKey,
-        org: key.org,
-        team: key.team,
-        project: key.project,
-        user,
-        membership: membership.map(|m| m.id),
-        scopes: key.scopes.clone(),
-        key_admission: KeyAdmission {
-            allowed_tags: key.allowed_tags.clone(),
-            default_tags: key.default_tags.clone(),
-            end_user_sources: key.end_user_sources.clone(),
-            priority_class: key.priority_class.clone(),
-        },
-        facts,
-        subject: admin_subject(record),
-        snapshot_generation: snap.generation,
-    })
+    }
 }
 
 fn entity(
@@ -794,5 +1089,16 @@ impl ModelNames {
                 })
                 .collect(),
         )
+    }
+}
+
+/// The one team the user's team- or project-level memberships name; none when there are none
+/// or several (the caller must then name the team).
+fn sole_team(memberships: &[(OrgId, MembershipRecord)]) -> Option<TeamId> {
+    let teams: BTreeSet<TeamId> = memberships.iter().filter_map(|(_, m)| m.team).collect();
+    let mut all = teams.into_iter();
+    match (all.next(), all.next()) {
+        (Some(team), None) => Some(team),
+        _ => None,
     }
 }

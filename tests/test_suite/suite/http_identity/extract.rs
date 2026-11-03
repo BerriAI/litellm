@@ -108,6 +108,7 @@ fn untrusted_peer_gets_no_identity_headers() {
         &proxies(),
         "/v1/chat/completions",
         &names(),
+        &[],
     );
     assert!(ctx.identity_headers.is_empty());
     assert!(!ctx.trusted_peer);
@@ -131,6 +132,7 @@ fn trusted_peer_forwards_client_ip_and_identity_headers() {
         &proxies(),
         "/v1/models",
         &names(),
+        &[],
     );
     assert!(ctx.trusted_peer);
     assert_eq!(ctx.client_ip, IpAddr::from([203, 0, 113, 9]));
@@ -146,6 +148,7 @@ fn trusted_peer_forwards_client_ip_and_identity_headers() {
         &proxies(),
         "/v1/models",
         &names(),
+        &[],
     );
     assert!(ctx.trusted_peer);
     assert_eq!(ctx.peer, IpAddr::from([10, 0, 0, 2]));
@@ -163,9 +166,39 @@ fn secrets_never_reach_debug_output() {
         &proxies(),
         "/v1/models",
         &["x-forwarded-access-token".to_owned()],
+        &[],
     );
     assert_eq!(ctx.identity_headers.len(), 1);
     let shown = format!("{ctx:?}");
     assert!(shown.contains("x-forwarded-access-token"), "{shown}");
     assert!(!shown.contains(token), "{shown}");
+}
+
+#[test]
+fn webhook_headers_and_method_are_collected_from_any_peer() {
+    let mut builder = Request::builder()
+        .method("PUT")
+        .uri("/v1/models")
+        .header("x-tenant", "acme")
+        .header("x-other", "once")
+        .header("x-other", "twice")
+        .header("x-unlisted", "no");
+    builder = builder.header("x-forwarded-user", "alice");
+    let request_parts = builder.body(()).unwrap().into_parts().0;
+    let ctx = request_context(
+        &request_parts,
+        SocketAddr::from(([198, 51, 100, 7], 51_000)),
+        &proxies(),
+        "/v1/models",
+        &names(),
+        &["X-Tenant".to_owned(), "x-other".to_owned()],
+    );
+    assert!(!ctx.trusted_peer);
+    assert!(ctx.identity_headers.is_empty());
+    assert_eq!(ctx.method, "PUT");
+    assert_eq!(
+        ctx.webhook_headers.into_iter().collect::<Vec<_>>(),
+        vec![("x-tenant".to_owned(), "acme".to_owned())],
+        "an unlisted header is not collected and a header sent twice is ambiguous"
+    );
 }

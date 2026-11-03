@@ -21,8 +21,12 @@ use litellm_domain::identity::login::{
 use litellm_domain::identity::mapping::{
     GrantTarget, MappingMatch, MappingTarget, RoleDiff, RoleMapping, RoleSync,
 };
-use litellm_domain::identity::provider::{ProviderKind, ProviderScope, SsoWebhookConfig};
-use litellm_domain::identity::webhook::SsoWebhookResponse;
+use litellm_domain::identity::provider::{
+    AuthWebhookConfig, ProviderKind, ProviderScope, SsoWebhookConfig,
+};
+use litellm_domain::identity::webhook::{
+    AuthWebhookRequest, AuthWebhookResponse, SsoWebhookResponse,
+};
 use litellm_domain::ids::{
     ApiKeyId, CredentialId, EmailDomainClaimId, EventId, IdentityProviderId, InvitationId,
     JwtKeyMappingId, MembershipId, OrgId, RoleMappingId, TeamId, UserId, UserIdentityId,
@@ -489,6 +493,62 @@ pub trait SsoWebhookClient: Send + Sync {
         hmac: &SecretValue,
         assertion: &VerifiedAssertion,
     ) -> impl Future<Output = Result<SsoWebhookResponse, IdpError>> + Send;
+}
+
+/// Calls the platform's `custom_auth_webhook` provider (§8.21.8). The reply can only select an
+/// existing entity; it never carries a role, scope, limit or model.
+pub trait AuthWebhookClient: Send + Sync {
+    /// The signing secret of the provider's credential.
+    fn hmac_key(
+        &self,
+        p: &ProviderRow,
+    ) -> impl Future<Output = Result<SecretValue, IdpError>> + Send;
+
+    /// `raw_credential` is forwarded as the `Authorization` header only when the provider's
+    /// config sets `forward_credential`; the caller passes `None` otherwise.
+    /// `IdpError::Unavailable`: transport failure, timeout or a non-success status.
+    /// `IdpError::Token`: the reply's signature, shape or fields are refused.
+    fn decide(
+        &self,
+        p: &ProviderRow,
+        cfg: &AuthWebhookConfig,
+        hmac: &SecretValue,
+        req: &AuthWebhookRequest,
+        raw_credential: Option<&SecretValue>,
+    ) -> impl Future<Output = Result<AuthWebhookResponse, IdpError>> + Send;
+}
+
+/// A client certificate and key for mutual TLS.
+#[derive(Debug, Clone)]
+pub struct ClientCertificate {
+    pub chain_pem: String,
+    pub key_pem: SecretValue,
+}
+
+/// The plaintext of a webhook provider's credentials, opened through the credential service:
+/// the signing secret in `credential_id` and the optional mTLS identity in `aux_credential_id`.
+pub trait WebhookCredentials: Send + Sync {
+    fn hmac_key(
+        &self,
+        p: &ProviderRow,
+    ) -> impl Future<Output = Result<SecretValue, IdpError>> + Send;
+
+    fn client_certificate(
+        &self,
+        p: &ProviderRow,
+    ) -> impl Future<Output = Result<Option<ClientCertificate>, IdpError>> + Send;
+}
+
+/// Queues `identity` alerts raised by API authentication.
+pub trait IdentityAlerts: Send + Sync {
+    /// The auth webhook's circuit breaker opened after `failures` consecutive failures. One
+    /// alert per provider and UTC hour is kept; `event` identifies the row written.
+    fn auth_webhook_circuit_opened(
+        &self,
+        event: EventId,
+        provider: IdentityProviderId,
+        failures: u32,
+    ) -> impl Future<Output = Result<(), IdentityRepoError>> + Send;
 }
 
 pub trait LoginRepo: Send + Sync {

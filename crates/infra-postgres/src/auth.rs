@@ -18,8 +18,8 @@ use litellm_domain::keys::KeyHash;
 use litellm_domain::license::limits::LimitPoint;
 use litellm_domain::limits::LimitPolicy;
 use litellm_ports::auth::{
-    AuthRepoError, BootstrapState, KeyRecord, MembershipRecord, OwnerRecord, PrincipalRecord,
-    PrincipalRepo,
+    AuthRepoError, BootstrapState, ExternalServiceAccount, ExternalUser, KeyRecord,
+    MembershipRecord, OwnerRecord, PrincipalRecord, PrincipalRepo,
 };
 use litellm_ports::config::ConfigScope;
 use litellm_ports::license::LimitContext;
@@ -131,11 +131,80 @@ async fn memberships(
     .collect()
 }
 
+/// Fetches one key row with `$sql` bound to `$bind` and assembles its record. The two lookups
+/// (by hash, by id) select the same columns and differ only in the `WHERE` clause.
+macro_rules! key_record {
+    ($conn:expr, $sql:literal, $bind:expr) => {{
+        let conn: &mut PgConnection = $conn;
+        let Some(r) = sqlx::query!($sql, $bind)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(persistence)?
+        else {
+            return Ok(None);
+        };
+        let hash: [u8; 32] = r
+            .key_hash
+            .as_slice()
+            .try_into()
+            .map_err(|_| persistence("stored key hash is not 32 bytes"))?;
+        let scopes = r
+            .scopes
+            .iter()
+            .map(|s| KeyScope::from_str(s))
+            .collect::<Result<BTreeSet<_>, _>>()
+            .map_err(persistence)?;
+        let owner = match (r.owner_user_id, r.owner_service_account_id) {
+            (Some(user), None) => OwnerRecord::User {
+                id: UserId::new(from_uuid(user)),
+                active: r.user_status.as_deref() == Some("active"),
+                platform_role: r.user_role.as_deref().map(role).transpose()?,
+                memberships: memberships(conn, user, r.org_id).await?,
+            },
+            (None, Some(sa)) => OwnerRecord::ServiceAccount {
+                id: ServiceAccountId::new(from_uuid(sa)),
+                active: r.sa_status.as_deref() == Some("active"),
+                role: r
+                    .bound_role
+                    .as_deref()
+                    .ok_or_else(|| persistence("ServiceAccount key without bound role"))
+                    .and_then(role)?,
+            },
+            _ => return Err(persistence("key row without exactly one owner")),
+        };
+        Ok(Some(PrincipalRecord {
+            key: KeyRecord {
+                id: ApiKeyId::new(from_uuid(r.id)),
+                lineage_root: ApiKeyId::new(from_uuid(r.lineage_root_id)),
+                org: OrgId::new(from_uuid(r.org_id)),
+                team: TeamId::new(from_uuid(r.team_id)),
+                project: r.project_id.map(|p| ProjectId::new(from_uuid(p))),
+                hash: KeyHash(hash),
+                state: key_state(&r.state, &r.block_reasons).map_err(persistence)?,
+                scopes,
+                allowed_models: r.allowed_models,
+                allowed_tags: r.allowed_tags,
+                default_tags: r.default_tags,
+                end_user_sources: end_user_sources(r.end_user_sources.as_deref())?,
+                priority_class: r.priority_class,
+                limit_policy: policy(r.limit_policy)?,
+                limit_version: unsigned("api_keys.limit_version", r.limit_version)?,
+                expires_at: ts(r.expires_us)?,
+                grace_until: ts(r.grace_us)?,
+            },
+            scope_live: r.scope_live,
+            team_blocked: r.team_blocked,
+            owner,
+        }))
+    }};
+}
+
 async fn lookup(
     conn: &mut PgConnection,
     h: &KeyHash,
 ) -> Result<Option<PrincipalRecord>, AuthRepoError> {
-    let Some(r) = sqlx::query!(
+    key_record!(
+        conn,
         r#"SELECT k.id, k.lineage_root_id, k.org_id, k.team_id, k.project_id,
                   k.key_hash AS "key_hash!", k.state,
                   k.block_reasons, k.scopes, k.allowed_models, k.allowed_tags, k.default_tags,
@@ -159,64 +228,107 @@ async fn lookup(
             WHERE k.key_hash = $1 AND k.deleted_at IS NULL"#,
         &h.0[..]
     )
+}
+
+async fn lookup_id(
+    conn: &mut PgConnection,
+    id: ApiKeyId,
+) -> Result<Option<PrincipalRecord>, AuthRepoError> {
+    key_record!(
+        conn,
+        r#"SELECT k.id, k.lineage_root_id, k.org_id, k.team_id, k.project_id,
+                  k.key_hash AS "key_hash!", k.state,
+                  k.block_reasons, k.scopes, k.allowed_models, k.allowed_tags, k.default_tags,
+                  k.end_user_sources, k.priority_class, r.limit_policy, r.limit_version,
+                  k.bound_role, k.owner_user_id, k.owner_service_account_id,
+                  (extract(epoch from k.expires_at) * 1000000)::bigint AS "expires_us",
+                  (extract(epoch from k.grace_until) * 1000000)::bigint AS "grace_us",
+                  (o.deleted_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL)
+                      AS "scope_live!",
+                  t.blocked AS "team_blocked!",
+                  u.status AS "user_status?", u.platform_role AS "user_role?",
+                  sa.status AS "sa_status?"
+             FROM api_keys k
+             JOIN api_keys r ON r.id = k.lineage_root_id
+             JOIN organizations o ON o.id = k.org_id
+             JOIN teams t ON t.id = k.team_id
+             LEFT JOIN projects p ON p.id = k.project_id
+             LEFT JOIN users u ON u.id = k.owner_user_id AND u.deleted_at IS NULL
+             LEFT JOIN service_accounts sa
+                    ON sa.id = k.owner_service_account_id AND sa.deleted_at IS NULL
+            WHERE k.id = $1 AND k.key_hash IS NOT NULL AND k.deleted_at IS NULL"#,
+        to_uuid(id.ulid())
+    )
+}
+
+async fn external_user(
+    conn: &mut PgConnection,
+    id: UserId,
+) -> Result<Option<ExternalUser>, AuthRepoError> {
+    let user = to_uuid(id.ulid());
+    let Some(u) = sqlx::query!(
+        "SELECT email, status, platform_role FROM users WHERE id = $1 AND deleted_at IS NULL",
+        user
+    )
     .fetch_optional(&mut *conn)
     .await
     .map_err(persistence)?
     else {
         return Ok(None);
     };
-    let hash: [u8; 32] = r
-        .key_hash
-        .as_slice()
-        .try_into()
-        .map_err(|_| persistence("stored key hash is not 32 bytes"))?;
-    let scopes = r
-        .scopes
-        .iter()
-        .map(|s| KeyScope::from_str(s))
-        .collect::<Result<BTreeSet<_>, _>>()
-        .map_err(persistence)?;
-    let owner = match (r.owner_user_id, r.owner_service_account_id) {
-        (Some(user), None) => OwnerRecord::User {
-            id: UserId::new(from_uuid(user)),
-            active: r.user_status.as_deref() == Some("active"),
-            platform_role: r.user_role.as_deref().map(role).transpose()?,
-            memberships: memberships(conn, user, r.org_id).await?,
-        },
-        (None, Some(sa)) => OwnerRecord::ServiceAccount {
-            id: ServiceAccountId::new(from_uuid(sa)),
-            active: r.sa_status.as_deref() == Some("active"),
-            role: r
-                .bound_role
-                .as_deref()
-                .ok_or_else(|| persistence("ServiceAccount key without bound role"))
-                .and_then(role)?,
-        },
-        _ => return Err(persistence("key row without exactly one owner")),
+    let memberships = sqlx::query!(
+        "SELECT id, org_id, team_id, project_id, role, limit_policy, version
+           FROM memberships WHERE user_id = $1 ORDER BY id",
+        user
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(persistence)?
+    .into_iter()
+    .map(|r| {
+        Ok((
+            OrgId::new(from_uuid(r.org_id)),
+            MembershipRecord {
+                id: MembershipId::new(from_uuid(r.id)),
+                team: r.team_id.map(|t| TeamId::new(from_uuid(t))),
+                project: r.project_id.map(|p| ProjectId::new(from_uuid(p))),
+                role: role(&r.role)?,
+                limit_policy: policy(r.limit_policy)?,
+                version: unsigned("memberships.version", r.version)?,
+            },
+        ))
+    })
+    .collect::<Result<Vec<_>, AuthRepoError>>()?;
+    Ok(Some(ExternalUser {
+        id,
+        email: u.email,
+        active: u.status == "active",
+        platform_role: u.platform_role.as_deref().map(role).transpose()?,
+        memberships,
+    }))
+}
+
+async fn external_service_account(
+    conn: &mut PgConnection,
+    id: ServiceAccountId,
+) -> Result<Option<ExternalServiceAccount>, AuthRepoError> {
+    let Some(r) = sqlx::query!(
+        "SELECT org_id, team_id, role, status
+           FROM service_accounts WHERE id = $1 AND deleted_at IS NULL",
+        to_uuid(id.ulid())
+    )
+    .fetch_optional(conn)
+    .await
+    .map_err(persistence)?
+    else {
+        return Ok(None);
     };
-    Ok(Some(PrincipalRecord {
-        key: KeyRecord {
-            id: ApiKeyId::new(from_uuid(r.id)),
-            lineage_root: ApiKeyId::new(from_uuid(r.lineage_root_id)),
-            org: OrgId::new(from_uuid(r.org_id)),
-            team: TeamId::new(from_uuid(r.team_id)),
-            project: r.project_id.map(|p| ProjectId::new(from_uuid(p))),
-            hash: KeyHash(hash),
-            state: key_state(&r.state, &r.block_reasons).map_err(persistence)?,
-            scopes,
-            allowed_models: r.allowed_models,
-            allowed_tags: r.allowed_tags,
-            default_tags: r.default_tags,
-            end_user_sources: end_user_sources(r.end_user_sources.as_deref())?,
-            priority_class: r.priority_class,
-            limit_policy: policy(r.limit_policy)?,
-            limit_version: unsigned("api_keys.limit_version", r.limit_version)?,
-            expires_at: ts(r.expires_us)?,
-            grace_until: ts(r.grace_us)?,
-        },
-        scope_live: r.scope_live,
-        team_blocked: r.team_blocked,
-        owner,
+    Ok(Some(ExternalServiceAccount {
+        id,
+        org: OrgId::new(from_uuid(r.org_id)),
+        team: TeamId::new(from_uuid(r.team_id)),
+        active: r.status == "active",
+        role: role(&r.role)?,
     }))
 }
 
@@ -243,6 +355,29 @@ impl PrincipalRepo for PgPrincipalRepo {
         }
         .instrument(span)
         .await
+    }
+
+    async fn by_key_id(&self, id: ApiKeyId) -> Result<Option<PrincipalRecord>, AuthRepoError> {
+        let span = tracing::info_span!("auth.by_key_id");
+        async {
+            let mut conn = self.auth.acquire().await.map_err(persistence)?;
+            lookup_id(&mut conn, id).await
+        }
+        .instrument(span)
+        .await
+    }
+
+    async fn external_user(&self, id: UserId) -> Result<Option<ExternalUser>, AuthRepoError> {
+        let mut conn = self.auth.acquire().await.map_err(persistence)?;
+        external_user(&mut conn, id).await
+    }
+
+    async fn external_service_account(
+        &self,
+        id: ServiceAccountId,
+    ) -> Result<Option<ExternalServiceAccount>, AuthRepoError> {
+        let mut conn = self.auth.acquire().await.map_err(persistence)?;
+        external_service_account(&mut conn, id).await
     }
 
     async fn bootstrap_state(&self) -> Result<BootstrapState, AuthRepoError> {

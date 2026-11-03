@@ -116,6 +116,8 @@ fn ctx() -> RequestContext {
         route: "/admin/v1/user-identities".to_owned(),
         trusted_peer: false,
         identity_headers: BTreeMap::new(),
+        method: "POST".to_owned(),
+        webhook_headers: BTreeMap::new(),
     }
 }
 

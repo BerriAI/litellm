@@ -23,6 +23,8 @@ use litellm_domain::identity::webhook::SsoWebhookResponse;
 use litellm_domain::ids::{
     EventId, IdentityProviderId, LicenseId, OrgId, RoleMappingId, TeamId, UserId,
 };
+use litellm_infra_http::{HttpClients, HttpConfig};
+use litellm_infra_identity::HttpWebhookClient;
 use litellm_infra_license::Ed25519Verifier;
 use litellm_infra_postgres::identity::PgIdentityRepo;
 use litellm_infra_postgres::ids::{to_uuid, ts_from_micros};
@@ -37,11 +39,13 @@ use litellm_ports::identity::{
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use litellm_test_suite::license_keys::TestKeys;
 use litellm_test_suite::redis::TestRedis;
+use litellm_test_suite::webhook_peer::{Reply, WebhookPeer};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use ulid::Ulid;
 
 use crate::app::keys::{Fx, TestClock, fixture};
+use crate::infra_identity::webhook::{Redirected, SECRET, StaticSecrets, loopback_policy};
 use crate::infra_redis::limiter::connect;
 use crate::support::bounded;
 
@@ -59,6 +63,8 @@ fn ctx() -> RequestContext {
         route: "/auth/v1/oidc/callback".to_owned(),
         trusted_peer: false,
         identity_headers: BTreeMap::new(),
+        method: "POST".to_owned(),
+        webhook_headers: BTreeMap::new(),
     }
 }
 
@@ -1222,6 +1228,78 @@ async fn sso_webhook_selects_groups_only_through_mappings() {
             rig.memberships(omar).await,
             vec![("org_admin".to_owned(), None, true)]
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn custom_sso_webhook_only_selects_mapped_groups() {
+    bounded(async {
+        let peer = WebhookPeer::start(SECRET, |_| {
+            Reply::Signed(
+                json!({"display_name": "Omar O", "groups": ["admins", "unmapped"]}).to_string(),
+            )
+        })
+        .await
+        .unwrap();
+        let client = Redirected::new(
+            HttpWebhookClient::with_policy(
+                &HttpClients::new(HttpConfig::default()).unwrap(),
+                loopback_policy(),
+                StaticSecrets(SECRET),
+            ),
+            peer.url(),
+        );
+        let rig = Rig::new("login_webhook_http", client).await;
+        rig.provider(
+            None,
+            ProviderKind::CustomSsoWebhook,
+            json!({"url": "https://hook.example.test/sso"}),
+            Role::Member,
+        )
+        .await;
+        let provider = rig.platform_oidc().await;
+        rig.map(
+            provider,
+            "admins",
+            MappingTarget::Org(rig.org(), Role::OrgAdmin),
+            false,
+        )
+        .await;
+        let users = rig.users().await;
+
+        let unlicensed = rig
+            .complete(assertion(provider, "s1", "omar@example.test", true, &[]))
+            .await;
+        assert_eq!(unlicensed, Err(LoginFailure::WebhookFailed));
+        assert_eq!(rig.users().await, users, "a blocked login creates nobody");
+        assert!(
+            peer.calls().is_empty(),
+            "an unlicensed webhook is not called"
+        );
+
+        rig.grant(&["custom_sso_webhook"], json!({})).await;
+        rig.ok(assertion(
+            provider,
+            "s1",
+            "omar@example.test",
+            true,
+            &["staff"],
+        ))
+        .await;
+
+        let omar = rig.user_id("omar@example.test").await;
+        assert_eq!(
+            rig.memberships(omar).await,
+            vec![("org_admin".to_owned(), None, true)],
+            "the mapped group took effect and the unmapped one did not"
+        );
+        let calls = peer.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].signature_valid);
+        assert_eq!(calls[0].json["subject"], "s1");
+        assert_eq!(calls[0].json["groups"], json!(["staff"]));
     })
     .await;
 }
