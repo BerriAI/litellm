@@ -12,10 +12,12 @@ use redis::Value;
 use crate::client::RedisClient;
 use crate::keys::KeySpace;
 use crate::script::Script;
-use crate::sessions::{digest_hex, millis, store_error};
+use crate::sessions::{digest_hex, millis};
 
 const PUT_LUA: &str = "return redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])";
 const TAKE_LUA: &str = "return redis.call('GETDEL', KEYS[1])";
+/// Longest an assertion is remembered, so a far-future `until` cannot overflow Redis' limits.
+const MAX_REPLAY_MS: u64 = 7 * 24 * 3_600_000;
 const FIRST_USE_LUA: &str = "return redis.call('SET', KEYS[1], '1', 'NX', 'PX', ARGV[1])";
 
 /// [`FlowStore`] and [`ReplayGuard`] on Redis.
@@ -67,7 +69,7 @@ impl FlowStore for RedisFlowStore {
             )
             .await
             .map(drop)
-            .map_err(store_error)
+            .map_err(SessionStoreError::from)
     }
 
     async fn take(&self, kind: FlowKind, id: &str) -> Result<Option<Vec<u8>>, SessionStoreError> {
@@ -75,7 +77,7 @@ impl FlowStore for RedisFlowStore {
             .client
             .eval(&self.take, &self.key(family(kind), id), &[])
             .await
-            .map_err(store_error)?;
+            .map_err(SessionStoreError::from)?;
         match reply {
             Value::Nil => Ok(None),
             Value::BulkString(value) => Ok(Some(value)),
@@ -98,7 +100,7 @@ impl ReplayGuard for RedisFlowStore {
                 &[remaining_ms(until).to_string().into_bytes()],
             )
             .await
-            .map_err(store_error)?;
+            .map_err(SessionStoreError::from)?;
         match reply {
             Value::Nil => Ok(false),
             Value::Okay | Value::SimpleString(_) => Ok(true),
@@ -116,5 +118,5 @@ fn remaining_ms(until: Timestamp) -> u64 {
             .saturating_sub(Timestamp::now().as_millisecond()),
     )
     .unwrap_or(0)
-    .max(1)
+    .clamp(1, MAX_REPLAY_MS)
 }

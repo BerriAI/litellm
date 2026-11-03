@@ -7,14 +7,17 @@
 
 use std::time::Duration;
 
-use litellm_domain::identity::throttle::{SLOW_ALERT_AT, ThrottleParams, slow_delay};
+use litellm_domain::identity::login::normalize_login_name;
+use litellm_domain::identity::throttle::{
+    SLOW_ALERT_AT, ThrottleParams, ThrottleSource, slow_delay, validate_throttle,
+};
 use litellm_ports::sessions::{FailureOutcome, LoginThrottle, SessionStoreError, ThrottleState};
 use redis::Value;
 
 use crate::client::RedisClient;
 use crate::keys::KeySpace;
 use crate::script::Script;
-use crate::sessions::{digest_hex, store_error};
+use crate::sessions::digest_hex;
 
 /// [`LoginThrottle`] on Redis.
 pub struct RedisLoginThrottle {
@@ -32,9 +35,9 @@ impl RedisLoginThrottle {
         }
     }
 
-    fn source_key(&self, src: &str, part: &str, rest: &[&str]) -> String {
+    fn source_key(&self, src: &ThrottleSource, part: &str, rest: &[&str]) -> String {
         let parts: Vec<&str> = std::iter::once(part).chain(rest.iter().copied()).collect();
-        self.keys.scoped("loginfail", "src", src, &parts)
+        self.keys.scoped("loginfail", "src", src.as_str(), &parts)
     }
 
     fn user_key(&self, username: &str) -> String {
@@ -48,7 +51,7 @@ impl RedisLoginThrottle {
             .client
             .eval(&self.script, keys, &args)
             .await
-            .map_err(store_error)?;
+            .map_err(SessionStoreError::from)?;
         let Value::Array(items) = reply else {
             return Err(SessionStoreError::Corrupt);
         };
@@ -61,7 +64,7 @@ impl RedisLoginThrottle {
             .collect()
     }
 
-    async fn banned(&self, src: &str) -> Result<Option<Duration>, SessionStoreError> {
+    async fn banned(&self, src: &ThrottleSource) -> Result<Option<Duration>, SessionStoreError> {
         let reply = self
             .run(&[self.source_key(src, "ban", &[])], &[b"ban"])
             .await?;
@@ -83,7 +86,11 @@ impl RedisLoginThrottle {
 }
 
 impl LoginThrottle for RedisLoginThrottle {
-    async fn check(&self, src: &str, username: &str) -> Result<ThrottleState, SessionStoreError> {
+    async fn check(
+        &self,
+        src: &ThrottleSource,
+        username: &str,
+    ) -> Result<ThrottleState, SessionStoreError> {
         if let Some(retry_after) = self.banned(src).await? {
             return Ok(ThrottleState::Banned { retry_after });
         }
@@ -93,10 +100,11 @@ impl LoginThrottle for RedisLoginThrottle {
 
     async fn record_failure(
         &self,
-        src: &str,
+        src: &ThrottleSource,
         username: &str,
         p: &ThrottleParams,
     ) -> Result<FailureOutcome, SessionStoreError> {
+        validate_throttle(p).map_err(|_| SessionStoreError::InvalidParams)?;
         let window_ms = u64::from(p.window_s) * 1000;
         let ban_ms = u64::from(p.ban_s) * 1000;
         let source = self
@@ -143,7 +151,11 @@ impl LoginThrottle for RedisLoginThrottle {
         }
     }
 
-    async fn record_success(&self, src: &str, username: &str) -> Result<(), SessionStoreError> {
+    async fn record_success(
+        &self,
+        src: &ThrottleSource,
+        username: &str,
+    ) -> Result<(), SessionStoreError> {
         let pair = self.source_key(src, "pair", &[&user_digest(username)]);
         self.run(&[pair], &[b"clear"]).await?;
         self.run(&[self.user_key(username)], &[b"clear"])
@@ -153,7 +165,7 @@ impl LoginThrottle for RedisLoginThrottle {
 }
 
 fn user_digest(username: &str) -> String {
-    digest_hex(&username.trim().to_lowercase())
+    digest_hex(&normalize_login_name(username))
 }
 
 fn delay_base() -> Vec<u8> {

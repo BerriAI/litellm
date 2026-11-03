@@ -288,3 +288,16 @@ impl IdentityChannel {
         }
     }
 }
+
+/// Longest login name considered, in characters: an e-mail address is at most 254.
+pub const MAX_LOGIN_NAME_CHARS: usize = 320;
+
+/// The form of a login name used to look up an account and to count failed logins: trimmed,
+/// lowercased and cut to [`MAX_LOGIN_NAME_CHARS`].
+pub fn normalize_login_name(raw: &str) -> String {
+    raw.trim()
+        .to_lowercase()
+        .chars()
+        .take(MAX_LOGIN_NAME_CHARS)
+        .collect()
+}
