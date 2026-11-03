@@ -45,10 +45,10 @@ use super::success::{PRICED_MODEL, expected_cost};
 use crate::app::admission::e2e::Setup;
 use crate::support::bounded;
 
-const DONE: &str = "data: [DONE]\n\n";
+pub(super) const DONE: &str = "data: [DONE]\n\n";
 const KEEPALIVE: &str = ": keepalive\n\n";
 
-fn quick(edit: impl FnOnce(&mut RoutingPolicy)) -> GroupPolicy {
+pub(super) fn quick(edit: impl FnOnce(&mut RoutingPolicy)) -> GroupPolicy {
     let mut routing = RoutingPolicy::default();
     routing.retry.base_ms = 1;
     routing.retry.max_ms = 1;
@@ -81,7 +81,7 @@ async fn stubbed_with(
     first.expect("at least one deployment")
 }
 
-fn streamed(model: &str) -> Value {
+pub(super) fn streamed(model: &str) -> Value {
     json!({ "model": model, "stream": true, "messages": [{ "role": "user", "content": "hi" }] })
 }
 
@@ -89,7 +89,7 @@ fn text(frame: &Bytes) -> String {
     String::from_utf8_lossy(frame).into_owned()
 }
 
-fn overloaded() -> UpstreamError {
+pub(super) fn overloaded() -> UpstreamError {
     UpstreamError {
         class: UpstreamErrorClass::Overloaded,
         status: Some(529),
@@ -106,7 +106,7 @@ async fn frame(body: &mut ClientStream) -> Option<String> {
         .map(|frame| text(&frame))
 }
 
-async fn all_frames(mut body: ClientStream) -> Vec<String> {
+pub(super) async fn all_frames(mut body: ClientStream) -> Vec<String> {
     let mut frames = Vec::new();
     while let Some(next) = frame(&mut body).await {
         frames.push(next);
@@ -114,7 +114,9 @@ async fn all_frames(mut body: ClientStream) -> Vec<String> {
     frames
 }
 
-fn body_of(response: litellm_app::inference::CallResponse<ChatEndpoint>) -> ClientStream {
+pub(super) fn body_of(
+    response: litellm_app::inference::CallResponse<ChatEndpoint>,
+) -> ClientStream {
     match response.body {
         ResponseBody::Stream(body) => body,
         ResponseBody::Complete(_) => panic!("a stream was expected"),
@@ -132,29 +134,29 @@ async fn settled_operations(rig: &Rig, n: i64) {
     panic!("{n} operations were not settled in time");
 }
 
-fn written(rig: &Rig) -> Vec<litellm_ports::billing::SettleItem> {
+pub(super) fn written(rig: &Rig) -> Vec<litellm_ports::billing::SettleItem> {
     rig.settled.lock().unwrap().clone()
 }
 
-fn basis_of(item: &litellm_ports::billing::SettleItem) -> SettlementBasis {
+pub(super) fn basis_of(item: &litellm_ports::billing::SettleItem) -> SettlementBasis {
     match item.event {
         BillingEvent::Settle { basis } => basis,
         other => panic!("not a settlement: {other:?}"),
     }
 }
 
-fn evidence_of(item: &litellm_ports::billing::SettleItem) -> PartialEvidence {
+pub(super) fn evidence_of(item: &litellm_ports::billing::SettleItem) -> PartialEvidence {
     serde_json::from_value(item.evidence.clone().expect("evidence is saved")).unwrap()
 }
 
-fn usage_of(item: &litellm_ports::billing::SettleItem) -> Usage {
+pub(super) fn usage_of(item: &litellm_ports::billing::SettleItem) -> Usage {
     match &item.usage_detail {
         UsageDetail::Llm { usage, .. } => usage.clone(),
         other => panic!("not a model call: {other:?}"),
     }
 }
 
-fn tokens(text: &str) -> u64 {
+pub(super) fn tokens(text: &str) -> u64 {
     TiktokenTokenizer::new(Encoding::O200kBase)
         .unwrap()
         .count(text)
@@ -1567,14 +1569,14 @@ async fn a_blocking_check_still_running_at_the_end_of_the_stream_is_awaited_befo
     .await;
 }
 
-fn error_event() -> Scripted {
+pub(super) fn error_event() -> Scripted {
     Scripted::Chunk(json!({
         "type": "error",
         "error": {"type": "overloaded_error", "message": "Overloaded"},
     }))
 }
 
-fn start_event(id: &str) -> Scripted {
+pub(super) fn start_event(id: &str) -> Scripted {
     Scripted::Chunk(json!({
         "type": "message_start",
         "message": {"id": id, "type": "message", "role": "assistant", "model": "claude",
@@ -1583,7 +1585,7 @@ fn start_event(id: &str) -> Scripted {
     }))
 }
 
-fn delta_event(text: &str) -> Scripted {
+pub(super) fn delta_event(text: &str) -> Scripted {
     Scripted::Chunk(json!({
         "type": "content_block_delta", "index": 0,
         "delta": {"type": "text_delta", "text": text},
@@ -1599,7 +1601,7 @@ async fn messages_group(rig: &mut Rig, name: &str, count: usize) {
     rig.publish().await;
 }
 
-async fn messages_stream(rig: &Rig, model: &str) -> ClientStream {
+pub(super) async fn messages_stream(rig: &Rig, model: &str) -> ClientStream {
     let body = json!({
         "model": model, "max_tokens": 64, "stream": true,
         "messages": [{"role": "user", "content": "hi"}],
@@ -1634,7 +1636,6 @@ fn an_in_band_error_event_fails_the_committer_before_and_after_the_commit() {
         Release::Failed { committed: true }
     ));
 }
-
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]

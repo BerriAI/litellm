@@ -2,14 +2,16 @@
 
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::controls::MockControls;
+use litellm_domain::router::continuation::{DeltaFacts, LastTurn, PrefillPlan, prefill_plan};
 use litellm_ports::provider::{Call, CallResult, FrozenBody, Protocol, ProviderPorts};
-use litellm_protocol::{chat, sse};
+use litellm_protocol::{Nullable, chat, sse};
 use serde_json::json;
+use serde_json::value::RawValue;
 
 use litellm_domain::router::commit::EventKind;
 
 use super::stream::{inject_include_usage, strip_usage_chunk};
-use super::{CallEndpoint, MOCK_TEXT};
+use super::{CallEndpoint, Identity, Join, MOCK_TEXT, SeamOutput};
 
 pub struct ChatEndpoint;
 
@@ -148,6 +150,136 @@ impl CallEndpoint for ChatEndpoint {
         strip_usage_chunk(chunk)
     }
 
+    fn delta_facts(chunk: &chat::Chunk) -> DeltaFacts {
+        chunk
+            .choices
+            .iter()
+            .fold(DeltaFacts::default(), |facts, choice| {
+                let delta = &choice.delta;
+                let has = |key: &str| delta.extra.get(key).is_some_and(|value| !value.is_null());
+                DeltaFacts {
+                    tool_call: facts.tool_call
+                        || delta
+                            .tool_calls
+                            .as_ref()
+                            .is_some_and(|calls| !calls.is_empty())
+                        || has("function_call"),
+                    reasoning: facts.reasoning
+                        || delta
+                            .reasoning_content
+                            .as_deref()
+                            .is_some_and(|text| !text.is_empty())
+                        || delta
+                            .thinking_blocks
+                            .as_ref()
+                            .is_some_and(|blocks| !blocks.is_empty())
+                        || has("reasoning_items"),
+                    audio: facts.audio || has("audio"),
+                    image: facts.image || has("images"),
+                    annotation: facts.annotation || has("annotations"),
+                    refusal: facts.refusal
+                        || delta.refusal.value().is_some_and(|text| !text.is_empty()),
+                    other_block: false,
+                }
+            })
+    }
+
+    fn answer_text(chunk: &chat::Chunk) -> Option<&str> {
+        chunk
+            .choices
+            .first()
+            .and_then(|choice| choice.delta.content.value())
+            .map(String::as_str)
+    }
+
+    fn identity(chunk: &chat::Chunk) -> Option<Identity> {
+        Some(Identity {
+            id: chunk.id.clone()?,
+            created: chunk.created?,
+        })
+    }
+
+    fn constrains_output(req: &chat::Request) -> bool {
+        req.n.unwrap_or(1) > 1
+            || req
+                .response_format
+                .as_ref()
+                .is_some_and(|format| format.kind != "text")
+            || match &req.tool_choice {
+                None => false,
+                Some(chat::ToolChoice::Mode(mode)) => mode != "auto" && mode != "none",
+                Some(chat::ToolChoice::Named(_) | chat::ToolChoice::Other(_)) => true,
+            }
+    }
+
+    fn with_prefill(req: &chat::Request, written: &str) -> Option<(chat::Request, String)> {
+        let last = req.messages.last().map(last_turn);
+        let mut next = req.clone();
+        let prefill = match prefill_plan(last.as_ref(), written)? {
+            PrefillPlan::Append => {
+                let mut turn =
+                    chat::Message::new("assistant", &chat::Content::Text(written.to_owned()))
+                        .ok()?;
+                turn.extra.insert("prefix".to_owned(), json!(true));
+                next.messages.push(turn);
+                written.to_owned()
+            }
+            PrefillPlan::ExtendTrailingPrefix(text) => {
+                let raw = RawValue::from_string(serde_json::to_string(&text).ok()?).ok()?;
+                next.messages.last_mut()?.content = Nullable::Value(raw);
+                text
+            }
+        };
+        Some((next, prefill))
+    }
+
+    fn join(mut chunk: chat::Chunk, join: &mut Join) -> Option<chat::Chunk> {
+        if let Some(identity) = &join.identity {
+            chunk.id = Some(identity.id.clone());
+            chunk.created = Some(identity.created);
+        }
+        for choice in &mut chunk.choices {
+            let delta = &mut choice.delta;
+            delta.role = Nullable::Absent;
+            if let Some(text) = delta.content.value() {
+                delta.content = match join.seam.accept(text) {
+                    SeamOutput::Emit(text) if !text.is_empty() => Nullable::Value(text),
+                    SeamOutput::Emit(_) | SeamOutput::Hold => Nullable::Absent,
+                };
+            }
+        }
+        if let Nullable::Value(usage) = &mut chunk.usage {
+            usage.prompt_tokens = usage
+                .prompt_tokens
+                .map(|n| n.saturating_add(join.prior.prompt));
+            usage.completion_tokens = usage
+                .completion_tokens
+                .map(|n| n.saturating_add(join.prior.output));
+            usage.total_tokens = usage.total_tokens.map(|n| {
+                n.saturating_add(join.prior.prompt)
+                    .saturating_add(join.prior.output)
+            });
+        }
+        let speaks = chunk.usage.value().is_some()
+            || chunk.choices.iter().any(|choice| {
+                choice.finish_reason.value().is_some()
+                    || serde_json::to_value(&choice.delta).map_or(true, |delta| {
+                        delta.as_object().is_none_or(|map| !map.is_empty())
+                    })
+            });
+        speaks.then_some(chunk)
+    }
+
+    fn text_chunk(identity: Option<&Identity>, text: &str) -> Option<chat::Chunk> {
+        serde_json::from_value(json!({
+            "id": identity.map(|identity| identity.id.as_str()),
+            "object": "chat.completion.chunk",
+            "created": identity.map(|identity| identity.created),
+            "choices": [{ "index": 0, "delta": { "content": text } }],
+        }))
+        .ok()
+    }
+
     fn mock_response(
         model: &str,
         mock: &MockControls,
@@ -167,5 +299,17 @@ impl CallEndpoint for ChatEndpoint {
             "choices": [{ "index": 0, "message": message, "finish_reason": "stop" }],
             "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 },
         }))
+    }
+}
+
+/// The last turn of a chat request, as the continuation rules read it.
+fn last_turn(message: &chat::Message) -> LastTurn {
+    LastTurn {
+        assistant: message.role == "assistant",
+        prefix: message.extra.get("prefix").and_then(|v| v.as_bool()) == Some(true),
+        text: match message.parsed_content() {
+            Ok(Some(chat::Content::Text(text))) => Some(text),
+            Ok(Some(chat::Content::Parts(_)) | None) | Err(_) => None,
+        },
     }
 }

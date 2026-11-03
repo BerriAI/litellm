@@ -22,6 +22,7 @@ use litellm_ports::provider::{
 use litellm_ports::telemetry::RoutingEvent;
 use tokio_util::sync::CancellationToken;
 
+use super::continuation::Resume;
 use super::continuity::{carries_opaque, strip_opaque, wrap_response};
 use super::controls::{byok, injected_fault, unsupported_policy};
 use super::pipeline::{
@@ -55,6 +56,13 @@ pub(super) struct Success<E: CallEndpoint> {
     family: String,
     path: Vec<ModelGroupId>,
     fallback: bool,
+}
+
+impl<E: CallEndpoint> Success<E> {
+    /// The ticket of a call that is not carried on.
+    pub(super) fn into_ticket(self) -> Ticket {
+        self.ticket
+    }
 }
 
 /// A call served by an attempt: its complete response, or a stream past its commit point.
@@ -131,7 +139,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 TargetEnd::Served(served) => return Ok(served),
                 TargetEnd::Exhausted(class) => class,
             };
-            let next = class.and_then(|class| self.next_target(f, st, class));
+            let next = class.and_then(|class| self.next_target(f, &st.path, class));
             let Some(next) = next else {
                 return Err(match (st.last.take(), st.last_route.take()) {
                     (Some(upstream), ..) => AppError::Upstream(upstream),
@@ -151,7 +159,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         }
     }
 
-    fn labels_for(&self, f: &Frozen<E>, provider: &str) -> litellm_ports::telemetry::RequestLabels {
+    pub(super) fn labels_for(
+        &self,
+        f: &Frozen<E>,
+        provider: &str,
+    ) -> litellm_ports::telemetry::RequestLabels {
         let snapshot = self.svc.snapshot.load();
         let owner =
             group_row(&snapshot, &f.principal, f.requested.group).and_then(|row| row.owner_org);
@@ -164,10 +176,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     }
 
     /// The first group of the fallback chain for `class` that was not tried yet (§6.3).
-    fn next_target(
+    pub(super) fn next_target(
         &self,
         f: &Frozen<E>,
-        st: &DriveState,
+        path: &[ModelGroupId],
         class: UpstreamErrorClass,
     ) -> Option<ResolvedModel> {
         if f.controls.disable_fallbacks == Some(true) {
@@ -192,7 +204,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 request_list,
             )
             .into_iter()
-            .find(|target| !st.path.contains(&target.group))
+            .find(|target| !path.contains(&target.group))
     }
 
     async fn drive_target(
@@ -233,6 +245,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     attempt,
                     &st.path,
                     st.path.len() > 1,
+                    None,
                 )
                 .await?
             {
@@ -393,25 +406,26 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 let attempt = st.next_attempt;
                 st.next_attempt = attempt.saturating_add(1);
                 let ticket = self
-                    .admit_attempt(f, target, &decision.deployment, attempt)
+                    .admit_attempt(f, target, &decision.deployment, attempt, None)
                     .await?;
                 Ok((ticket, attempt))
             }
         }
     }
 
-    async fn admit_attempt(
+    pub(super) async fn admit_attempt(
         &self,
         f: &Frozen<E>,
         target: &ResolvedModel,
         deployment: &DeploymentRow,
         attempt: u16,
+        resume: Option<&Resume<E>>,
     ) -> Result<Ticket, AppError> {
         let svc = &*self.svc;
         let snapshot = &f.snapshot;
         let bound = self.bound_over(
             snapshot,
-            &f.frozen,
+            resume.map_or(&f.frozen, |resume| &resume.frozen),
             f.price,
             std::slice::from_ref(deployment),
             target.captured.as_deref(),
@@ -429,7 +443,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             key,
             (bound.bound, bound.unboundable),
         );
-        plan.max_output = self.output_cap_for(f, target)?;
+        plan.max_output = match resume {
+            Some(resume) => {
+                plan.input.uncached = resume.input;
+                resume.cap
+            }
+            None => self.output_cap_for(f, target)?,
+        };
         svc.admission
             .admit(&f.principal, AdmissionShape::CALL, plan)
             .await
@@ -443,7 +463,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// success is returned open so that the post-call plugins and the cache write come before
     /// its settlement.
     #[allow(clippy::too_many_arguments)] // one attempt's routed facts, kept apart rather than boxed
-    async fn run_attempt(
+    pub(super) async fn run_attempt(
         &self,
         f: &Frozen<E>,
         target: &ResolvedModel,
@@ -452,6 +472,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         attempt: u16,
         path: &[ModelGroupId],
         fallback: bool,
+        resume: Option<&Resume<E>>,
     ) -> Result<AttemptEnd<E>, AppError> {
         let svc = &*self.svc;
         let key = OperationKey {
@@ -475,7 +496,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             });
         }
         let prepared = match self
-            .prepare(f, target, &deployment, continuity_stripped)
+            .prepare(f, target, &deployment, continuity_stripped, resume)
             .await
         {
             Ok(prepared) => prepared,
@@ -517,6 +538,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     probe,
                     deployment,
                     family: prepared.family,
+                    path: path.to_vec(),
                     fallback,
                     started,
                     upstream_cancel,
@@ -550,14 +572,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             }
             Err(error) => {
                 if upstream_cancel.is_cancelled() {
-                    self.settle_cancelled(f, target, ticket, admitted, &deployment)
+                    self.settle_cancelled(f, target, ticket, admitted, &deployment, fallback)
                         .await;
                     return f.chain.await_during().await.map_or_else(
                         |rejection| Err(plugin_error(rejection)),
                         |()| Err(AppError::PluginAborted),
                     );
                 }
-                self.settle_failed(f, target, ticket, admitted, &deployment, &error)
+                self.settle_failed(f, target, ticket, admitted, &deployment, &error, fallback)
                     .await;
                 Ok(AttemptEnd::Failed {
                     error,
@@ -576,6 +598,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         target: &ResolvedModel,
         deployment: &DeploymentRow,
         stripped: bool,
+        resume: Option<&Resume<E>>,
     ) -> Result<Prepared<E>, AppError> {
         let svc = &*self.svc;
         let byok = byok(&f.controls, deployment)?;
@@ -592,16 +615,20 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .await?;
         let mut request = if stripped {
             svc.metrics.bridge_lossy("continuity_strip", "opaque_state");
-            let mut body = f.body.clone();
+            let mut body = match resume {
+                Some(resume) => serde_json::to_value(&resume.req)
+                    .map_err(|_| AppError::Internal("request encoding"))?,
+                None => f.body.clone(),
+            };
             strip_opaque(&mut body);
             serde_json::from_value(body).map_err(|_| AppError::Internal("request encoding"))?
         } else {
-            f.req.clone()
+            resume.map_or_else(|| f.req.clone(), |resume| resume.req.clone())
         };
         if f.streaming && !f.client_usage && self.takes_stream_options(&row, &base, target) {
             E::inject_usage(&mut request);
         }
-        if target.group != f.requested.group {
+        if resume.is_none() && target.group != f.requested.group {
             let param = E::output_cap_param(&request);
             E::set_output_cap(&mut request, self.output_cap_for(f, target)?, param);
         }
@@ -659,6 +686,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// Settles an attempt that ended in an upstream failure on the ledger. The ticket is
     /// finished either way: a settlement that cannot be confirmed is logged and left to lease
     /// recovery, since the caller's failure handling must go on.
+    #[allow(clippy::too_many_arguments)] // one failed attempt's facts, kept apart rather than boxed
     async fn settle_failed(
         &self,
         f: &Frozen<E>,
@@ -667,6 +695,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         admitted: Admitted,
         deployment: &DeploymentRow,
         error: &litellm_ports::provider::UpstreamError,
+        fallback: bool,
     ) {
         let detail = llm_detail(
             f.requested.group,
@@ -681,13 +710,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 self.pricing(f, admitted.event_at, deployment, target.captured.as_deref());
             let proven_zero = self.proven_zero(deployment, target.captured.as_deref());
             let mut item = failed_item(admitted.op, error, &proven_zero, detail, &pricing.view())?;
-            item.meta = self.event_meta(
-                f,
-                deployment,
-                target.group,
-                key.attempt_index,
-                f.requested.group != target.group,
-            );
+            item.meta = self.event_meta(f, deployment, target.group, key.attempt_index, fallback);
             settle_with_retries(&*self.svc.admission, ticket, vec![item], 0).await
         }
         .await;
@@ -705,6 +728,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         ticket: Ticket,
         admitted: Admitted,
         deployment: &DeploymentRow,
+        fallback: bool,
     ) {
         let detail = llm_detail(
             f.requested.group,
@@ -720,13 +744,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             let mut item =
                 settle_item_for_end(admitted.op, CallEnd::NoEvidence, detail, &pricing.view())
                     .map_err(|_| AppError::Internal("the cancelled attempt cannot be settled"))?;
-            item.meta = self.event_meta(
-                f,
-                deployment,
-                target.group,
-                key.attempt_index,
-                f.requested.group != target.group,
-            );
+            item.meta = self.event_meta(f, deployment, target.group, key.attempt_index, fallback);
             settle_with_retries(&*self.svc.admission, ticket, vec![item], 0).await
         }
         .await;
@@ -780,7 +798,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     group: served,
                     captured: f.requested.captured.clone(),
                 };
-                self.settle_cancelled(&f, &target, ticket, admitted, &deployment)
+                self.settle_cancelled(&f, &target, ticket, admitted, &deployment, fallback)
                     .await;
                 return Err(error);
             }
@@ -1013,7 +1031,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// The output cap of a call to `target`: the frozen cap for the requested group, and for a
     /// fallback group that cap tightened again by the group's own capacity and default (§8.2).
-    fn output_cap_for(&self, f: &Frozen<E>, target: &ResolvedModel) -> Result<u64, AppError> {
+    pub(super) fn output_cap_for(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+    ) -> Result<u64, AppError> {
         if target.group == f.requested.group {
             return Ok(f.max_output);
         }

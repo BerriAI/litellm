@@ -72,6 +72,8 @@ pub struct CallPolicy {
     pub timeouts: Timeouts,
     pub retry: RetryPolicy,
     pub budget_ms: u64,
+    /// The group's `mid_stream_continuation`.
+    pub mid_stream_continuation: bool,
 }
 
 pub fn call_policy(settings: &GroupSettings, c: &RequestControls) -> CallPolicy {
@@ -94,6 +96,7 @@ pub fn call_policy(settings: &GroupSettings, c: &RequestControls) -> CallPolicy 
         timeouts,
         retry,
         budget_ms: request_budget(ttft_ms, max_retries),
+        mid_stream_continuation: settings.routing.mid_stream_continuation,
     }
 }
 

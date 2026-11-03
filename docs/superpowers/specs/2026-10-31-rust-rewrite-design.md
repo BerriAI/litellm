@@ -1536,6 +1536,7 @@ Redis 故障时只有限流可显式配置 `fail_open`，此时降级为进程�
   - Anthropic messages：`event: error`；
   - Responses：`response.failed`；
   - OpenAI chat（协议没有流内错误事件）：写一个 `data: {"error":{...}}` 后关闭连接，**不发** `[DONE]`。该行为由官方 SDK 契约测试验证（§11）。
+  - **提交点之后的中途续写 [设计方决定，D46，用户决定：P3 实现]**：model group 级选项 `RoutingPolicy.mid_stream_continuation`（默认 `false`，请求级不可开启）。开启且 `continuation::eligible` 全部满足时（已写出纯文本且非空、未写出 tool call / reasoning / 音频 / 图片 / annotations / server tool 块、错误类别为 `RateLimited` / `Overloaded` / `Server` / `Timeout` / `Connection`、请求不约束输出、没有 blocking `post_call` 或 `requires_full_response` 插件、收紧后输出上界减去已写出 tokens > 0），上游失败不以协议错误结束，而在另一个 deployment 上以已写出文本作 assistant 预填继续：候选按"同组其余 deployment（排除失败者）→ group 的 fallback 链（经 `Router::fallback_targets` 重新授权，连续性域规则不变）"的顺序，只保留 `Capabilities.assistant_prefill`（适配器为该协议实现预填编码）且目录 `supports_assistant_prefill` 的 deployment，经桥接的目标不可用（单跳，§7.5 R3）；耗时计入剩余 `request_budget`，计为一次 fallback attempt。被切断的 attempt 以 `PartialEvidence` 结算后，续写是新 attempt、新 operation、独立 `admit` / `dispatch` / 结算（上界用收紧后输出上界减去已写出 tokens）。续写的 chunk 沿用首个流的 `id`、`created` 与唯一的 role delta，丢弃预填回显与重发的末尾空白，客户端要求 usage 时末尾 usage 为各 attempt 账本用量之和；续写拼接的响应不写缓存。没有候选、续写准入被预算或限流拒绝、或续写 attempt 在写出内容前失败时，仍按原错误以协议错误结束。支持的客户端协议：chat、messages（P3），responses 随 `/v1/responses` 在 P4。
 
 ### 8.4 推理管道（app::inference）
 
@@ -8408,6 +8409,8 @@ google_kms、azure_key_vault、aws_secret_manager（v1/v2）、google_secret_man
 | 其他 | request_priority（§8.24.8）、kubernetes_pod_discovery（§8.14.1）、search_api_router、endpoint_eligibility、fallback 事件、health state、response headers、deployment metrics |
 
 Rust 归属 `app::router`（§8.3）与 `app::router::smart`（§8.24）。
+
+**continuation_prefill（实现期回写，P3 Task 22b，D46）**：参考系统只在 Router 级 `enable_mid_stream_fallback_continuation`（默认关）下走跨组 fallback 路径续写；本系统改为 group 级 `mid_stream_continuation`（默认关），先试同组其余 deployment、再走 fallback 链，与本系统 retry → fallback 的单一 attempt 循环一致。资格规则在 domain `router::continuation::eligible`，拼接在 `app::inference::continuation`（`Seam`、`Join`）。续写拼接的响应不写缓存（来源跨两个 deployment，不满足 §8.5 的单一来源授权记录）。
 
 #### A.3.7 鉴权与身份
 

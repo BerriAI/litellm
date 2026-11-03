@@ -746,6 +746,10 @@ pub struct CapabilitiesSpec {
     pub reasoning: bool,
     #[serde(default)]
     pub prompt_caching: bool,
+    /// The endpoint takes the answer written so far as an assistant prefill (chat `prefix: true`,
+    /// a trailing assistant turn on messages).
+    #[serde(default)]
+    pub assistant_prefill: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -976,6 +980,7 @@ impl ValidatedSpec {
             },
             tokenizer: self.tokenizer,
             count_tokens_native: self.spec.cost_bound.input == InputSource::CountTokens,
+            assistant_prefill: self.spec.capabilities.assistant_prefill,
         }
     }
 }

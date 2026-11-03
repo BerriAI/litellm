@@ -13,7 +13,9 @@ use futures_util::stream::{self, BoxStream};
 use litellm_domain::admission::models::ResolvedModel;
 use litellm_domain::billing::{PartialEvidence, PartialReason, SafetyFactor, partial_usage};
 use litellm_domain::continuity::Provenance;
+use litellm_domain::ids::ModelGroupId;
 use litellm_domain::router::commit::{CommitAction, CommitBuffer, EventKind};
+use litellm_domain::router::continuation::{Emitted, disqualifying};
 use litellm_domain::router::{ContinuityDomain, UpstreamErrorClass};
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::billing::SettleItem;
@@ -29,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use super::attempt::{AttemptEnd, Served};
+use super::continuation::{Carried, Continued, Cutoff, Identity, Join, Seam};
 use super::pipeline::{CallPipeline, Frozen, Observed, plugin_error};
 use super::settle::{Admitted, failed_item, llm_detail, settle_with_retries, tokens_of};
 use super::{CallEndpoint, CallResponse, ResponseBody};
@@ -497,16 +500,18 @@ pub(super) struct LiveAttempt {
     pub(super) fallback: bool,
     pub(super) started: Instant,
     pub(super) upstream_cancel: CancellationToken,
+    /// The groups this call has been to, the attempt's own last.
+    pub(super) path: Vec<ModelGroupId>,
 }
 
 /// An attempt whose stream has passed its commit point: the chunks that open the client's
 /// stream and the rest of the upstream behind them.
 pub(super) struct StreamSuccess<E: CallEndpoint> {
-    live: LiveAttempt,
-    target: ResolvedModel,
-    feed: Feed<E>,
-    opening: Vec<E::Chunk>,
-    ttft: Duration,
+    pub(super) live: LiveAttempt,
+    pub(super) target: ResolvedModel,
+    pub(super) feed: Feed<E>,
+    pub(super) opening: Vec<E::Chunk>,
+    pub(super) ttft: Duration,
 }
 
 /// How the settlement of a stream's attempt is decided.
@@ -519,6 +524,15 @@ enum Ending {
 /// What an attempt cost, as settled.
 struct Billed {
     usage: Usage,
+    cost: Decimal,
+}
+
+/// How the last attempt of a stream came out, for its closing frames and the request metrics.
+struct Ended {
+    completed: bool,
+    client_left: bool,
+    error: Option<AppError>,
+    ttft: Duration,
     cost: Decimal,
 }
 
@@ -568,6 +582,27 @@ struct Run<E: CallEndpoint> {
     tx: mpsc::Sender<Bytes>,
     labels: RequestLabels,
     ttft: Duration,
+    /// What the client has been sent of the answer, across continuations.
+    emitted: Emitted,
+    /// The id and creation time the client's stream opened with.
+    identity: Option<Identity>,
+    /// How this attempt's chunks join the client's stream; none for the first attempt.
+    join: Option<Join>,
+    /// What the attempts before this one were settled at.
+    carried: Carried,
+}
+
+impl<E: CallEndpoint> Run<E> {
+    /// Takes note of a chunk that goes to the client.
+    fn record(&mut self, chunk: &E::Chunk) {
+        if self.identity.is_none() {
+            self.identity = E::identity(chunk);
+        }
+        if let Some(text) = E::answer_text(chunk) {
+            self.emitted.text.push_str(text);
+        }
+        self.emitted.disqualified |= disqualifying(&E::delta_facts(chunk));
+    }
 }
 
 /// Sends `frame`, unless the client is gone; whether it was sent.
@@ -698,6 +733,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             tx,
             labels,
             ttft,
+            emitted: Emitted::default(),
+            identity: None,
+            join: None,
+            carried: Carried::default(),
         };
         let pipeline = CallPipeline::<E, A>::new(Arc::clone(&self.svc));
         tokio::spawn(
@@ -711,16 +750,20 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     }
 
     /// Runs a committed stream to its end and settles it.
-    async fn carry(self, mut run: Run<E>, opening: Vec<E::Chunk>) {
-        let end = self.pump(&mut run, opening).await;
-        let outcome = self.outcome_of(&mut run, end).await;
-        self.close_stream(run, outcome).await;
+    async fn carry(self, run: Run<E>, opening: Vec<E::Chunk>) {
+        let mut next = Some((run, opening));
+        while let Some((mut run, opening)) = next.take() {
+            let end = self.pump(&mut run, opening).await;
+            let outcome = self.outcome_of(&mut run, end).await;
+            next = self.close_stream(run, outcome).await;
+        }
     }
 
     async fn pump(&self, run: &mut Run<E>, opening: Vec<E::Chunk>) -> End {
         let every = run.f.keepalive;
         let stall = self.svc.cfg.stream_write_timeout;
         let mut due = every.map(|every| tokio::time::Instant::now() + every);
+        let opening = self.stitched(run, opening);
         if !opening.is_empty()
             && let Some(end) = self.forward(run, opening, &mut due).await
         {
@@ -745,11 +788,15 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             };
             match step {
                 Step::Chunks(chunks) => {
+                    let chunks = self.stitched(run, chunks);
                     if let Some(end) = self.forward(run, chunks, &mut due).await {
                         return end;
                     }
                 }
                 Step::Ended => {
+                    if let Some(end) = self.drain_seam(run, &mut due).await {
+                        return end;
+                    }
                     return match run.f.chain.await_during().await {
                         Ok(()) => End::Upstream,
                         Err(rejection) => End::Cut(Cut::Stopped(plugin_error(rejection))),
@@ -760,6 +807,28 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         }
     }
 
+    /// The chunks of a continuation as the client's stream continues them (D46).
+    fn stitched(&self, run: &mut Run<E>, chunks: Vec<E::Chunk>) -> Vec<E::Chunk> {
+        let Some(join) = run.join.as_mut() else {
+            return chunks;
+        };
+        chunks
+            .into_iter()
+            .filter_map(|chunk| E::join(chunk, join))
+            .collect()
+    }
+
+    /// Sends the text a finished continuation still held; `Some` when the stream can go no further.
+    async fn drain_seam(
+        &self,
+        run: &mut Run<E>,
+        due: &mut Option<tokio::time::Instant>,
+    ) -> Option<End> {
+        let held = run.join.as_mut().map(|join| join.seam.flush())?;
+        let chunk = E::text_chunk(run.identity.as_ref(), &held).filter(|_| !held.is_empty())?;
+        self.forward(run, vec![chunk], due).await
+    }
+
     /// Frames `chunks`, passes them through the plugins and sends them; `Some` when the stream
     /// can go no further.
     async fn forward(
@@ -768,6 +837,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         chunks: Vec<E::Chunk>,
         due: &mut Option<tokio::time::Instant>,
     ) -> Option<End> {
+        chunks.iter().for_each(|chunk| run.record(chunk));
         let frames = match self.encode(run, chunks).await {
             Ok(frames) => frames,
             Err(error) => return Some(End::Cut(Cut::Stopped(error))),
@@ -871,17 +941,26 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         usage
     }
 
-    /// Ends the stream towards the client and settles the attempt: the error ending first when
-    /// the stream failed, the settlement, and for a finished stream its terminator only once the
-    /// settlement is confirmed (ADR-020).
-    async fn close_stream(&self, run: Run<E>, outcome: StreamOutcome) {
+    /// Settles the attempt a stream ended on and ends the stream towards the client: the error
+    /// ending first when the stream failed, the settlement, and for a finished stream its
+    /// terminator only once the settlement is confirmed (ADR-020). A stream cut after plain text
+    /// may go on at another deployment (D46): the cut attempt is settled first, then the next
+    /// one is returned with the chunks that open it.
+    async fn close_stream(
+        &self,
+        run: Run<E>,
+        outcome: StreamOutcome,
+    ) -> Option<(Run<E>, Vec<E::Chunk>)> {
         let ending = outcome.ending();
-        let failure = match &outcome {
-            StreamOutcome::UpstreamFailedAfterCommit { error, .. } => Some(AttemptFailure {
-                status: error.status,
-                class: error.class,
-            }),
-            _ => None,
+        let (failure, cut) = match &outcome {
+            StreamOutcome::UpstreamFailedAfterCommit { error, .. } => (
+                Some(AttemptFailure {
+                    status: error.status,
+                    class: error.class,
+                }),
+                Some(error.class),
+            ),
+            _ => (None, None),
         };
         let completed = matches!(outcome, StreamOutcome::Completed { .. });
         let client_left = matches!(outcome, StreamOutcome::ClientCancelled { .. });
@@ -894,6 +973,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             labels,
             ttft,
             feed,
+            provenance,
+            index,
+            emitted,
+            identity,
+            carried,
             ..
         } = run;
         drop(feed);
@@ -905,9 +989,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             deployment,
             fallback,
             upstream_cancel,
+            path,
             ..
         } = live;
         upstream_cancel.cancel();
+        let attempt = admitted.key.attempt_index;
         let billed = self
             .settle_ending(
                 &f,
@@ -916,18 +1002,6 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 ending,
             )
             .await;
-        let settled = billed.is_ok();
-        let closing = match (&error, &billed) {
-            (Some(error), _) => post_commit_error_frames(E::PROTOCOL, error),
-            (None, Ok(_)) if completed => done_frames::<E>(),
-            (None, Err(error)) if completed => post_commit_error_frames(E::PROTOCOL, error),
-            (None, _) => Vec::new(),
-        };
-        for frame in closing {
-            if !deliver(&tx, &f.cancel, self.svc.cfg.stream_write_timeout, frame).await {
-                break;
-            }
-        }
         let (tokens, cost) = billed.as_ref().map_or((0, Decimal::ZERO), |billed| {
             (tokens_of(&billed.usage), billed.cost)
         });
@@ -936,25 +1010,98 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         } else {
             drop(in_flight);
         }
+        if let (Some(class), Ok(spent)) = (cut, &billed) {
+            let carried = carried.plus(&spent.usage);
+            let cutoff = Cutoff {
+                emitted: &emitted,
+                target: &target,
+                failed: deployment.id,
+                class,
+                path: &path,
+                next_attempt: attempt.saturating_add(1),
+            };
+            if let Some(Continued { success, prefill }) = self.continue_stream(&f, cutoff).await {
+                let StreamSuccess {
+                    live,
+                    target,
+                    feed,
+                    opening,
+                    ttft,
+                } = success;
+                let join = Join {
+                    seam: Seam::new(&prefill),
+                    identity: identity.clone(),
+                    prior: carried,
+                };
+                let next = Run {
+                    f,
+                    live,
+                    target,
+                    feed,
+                    provenance,
+                    index,
+                    tx,
+                    labels,
+                    ttft,
+                    emitted,
+                    identity,
+                    join: Some(join),
+                    carried,
+                };
+                return Some((next, opening));
+            }
+        }
+        let ended = Ended {
+            completed,
+            client_left,
+            error,
+            ttft,
+            cost,
+        };
+        self.end_stream(&f, &tx, &labels, ended, billed).await;
+        None
+    }
+
+    /// Writes the closing frames of a stream and records the request.
+    async fn end_stream(
+        &self,
+        f: &Frozen<E>,
+        tx: &mpsc::Sender<Bytes>,
+        labels: &RequestLabels,
+        ended: Ended,
+        billed: Result<Billed, AppError>,
+    ) {
+        let settled = billed.is_ok();
+        let closing = match (&ended.error, &billed) {
+            (Some(error), _) => post_commit_error_frames(E::PROTOCOL, error),
+            (None, Ok(_)) if ended.completed => done_frames::<E>(),
+            (None, Err(error)) if ended.completed => post_commit_error_frames(E::PROTOCOL, error),
+            (None, _) => Vec::new(),
+        };
+        for frame in closing {
+            if !deliver(tx, &f.cancel, self.svc.cfg.stream_write_timeout, frame).await {
+                break;
+            }
+        }
         let usage = billed.map(|billed| billed.usage).unwrap_or_default();
-        let status_class = if completed && settled {
+        let status_class = if ended.completed && settled {
             StatusClass::Success
-        } else if client_left {
+        } else if ended.client_left {
             StatusClass::ClientError
         } else {
             StatusClass::ServerError
         };
         self.svc.metrics.request(
-            &labels,
+            labels,
             &RequestOutcome {
                 status_class,
                 e2e: f.started.elapsed(),
                 upstream: None,
-                ttft: Some(ttft),
+                ttft: Some(ended.ttft),
                 overhead: Duration::ZERO,
                 tokens_in: usage.input_uncached.saturating_add(usage.cache_read),
                 tokens_out: usage.output_text.saturating_add(usage.output_reasoning),
-                cost,
+                cost: ended.cost,
             },
         );
     }
@@ -973,7 +1120,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             match self.ending_item(f, target, admitted, deployment, fallback, &ending) {
                 Ok(built) => built,
                 Err(error) => {
-                    self.settle_cancelled(f, target, ticket, admitted, deployment)
+                    self.settle_cancelled(f, target, ticket, admitted, deployment, fallback)
                         .await;
                     return Err(error);
                 }

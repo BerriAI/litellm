@@ -1,0 +1,720 @@
+//! Mid-stream continuation (plan Task 22b; design §8.3, D46): a stream cut after the client has
+//! seen plain text goes on at another deployment with the text already written as an assistant
+//! prefill. The cases check this repository's eligibility wiring, candidate choice, accounting
+//! and stitching.
+//!
+//! D2 exception (plan E-T21-1 ruling, extended to streams by the control side): where a case
+//! needs the first stream to be cut at a chosen point or the continuation to answer with chosen
+//! chunks, the upstream is the typed `StubChat` / `StubMessages` of `rig`. Their chunks serve
+//! only to drive this repository's stitching, settlement and control flow and imitate no
+//! provider's bytes. What the continuation request carries is read from a `FaultProxy` in front
+//! of a real compat adapter. Real-byte stream replays are Part B.
+
+use std::sync::atomic::Ordering;
+
+use litellm_app::inference::{Seam, SeamOutput};
+use litellm_domain::admission::models::ModelGroupKind;
+use litellm_domain::billing::{PartialReason, SettlementBasis};
+use litellm_domain::ids::ModelGroupId;
+use litellm_domain::router::policy::RoutingPolicy;
+use litellm_test_suite::faults::{Fault, FaultProxy};
+use litellm_test_suite::tenant::GroupPolicy;
+use serde_json::{Value, json};
+
+use super::rig::{
+    Edit, Rig, STUB, STUB_MESSAGES, Scripted, base_of, binding, closed_base, closed_port,
+    usage_chunk,
+};
+use super::stream::{
+    DONE, all_frames, basis_of, body_of, evidence_of, messages_stream, overloaded, quick, streamed,
+    tokens, usage_of, written,
+};
+use crate::app::admission::e2e::{Setup, policy, rates};
+use crate::support::bounded;
+
+const PREFILL_MODEL: &str = "anthropic.claude-3-5-haiku-20241022-v1:0";
+const NO_PREFILL_MODEL: &str = "gpt-4o";
+const MESSAGES_MODEL: &str = "anthropic.claude-3-5-haiku-20241022-v1:0";
+
+fn continuing(edit: impl FnOnce(&mut RoutingPolicy)) -> GroupPolicy {
+    quick(|routing| {
+        routing.mid_stream_continuation = true;
+        edit(routing);
+    })
+}
+
+async fn stub_group(
+    rig: &Rig,
+    name: &str,
+    policy: GroupPolicy,
+    count: usize,
+    model: &str,
+) -> ModelGroupId {
+    let group = rig.group(name, ModelGroupKind::Exact, policy).await;
+    for _ in 0..count {
+        rig.deployment(group, STUB, closed_base(), model).await;
+    }
+    group
+}
+
+fn piece(id: &str, created: u64, delta: Value) -> Scripted {
+    Scripted::Chunk(json!({
+        "id": id, "object": "chat.completion.chunk", "created": created, "model": "stub",
+        "choices": [{"index": 0, "delta": delta}],
+    }))
+}
+
+fn cut_after(text: &str) -> Vec<Scripted> {
+    vec![
+        piece("stub-1", 1, json!({"role": "assistant", "content": ""})),
+        piece("stub-1", 1, json!({"content": text})),
+        Scripted::Fail(overloaded()),
+    ]
+}
+
+fn answer(parts: &[&str], prompt: u64, completion: u64) -> Vec<Scripted> {
+    let mut script = vec![piece(
+        "cont-9",
+        99,
+        json!({"role": "assistant", "content": ""}),
+    )];
+    script.extend(
+        parts
+            .iter()
+            .map(|part| piece("cont-9", 99, json!({"content": part}))),
+    );
+    script.push(Scripted::Chunk(json!({
+        "id": "cont-9", "object": "chat.completion.chunk", "created": 99, "model": "stub",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+    })));
+    script.push(usage_chunk(prompt, completion));
+    script.push(Scripted::Usage(litellm_domain::usage::Usage {
+        input_uncached: prompt,
+        output_text: completion,
+        ..litellm_domain::usage::Usage::default()
+    }));
+    script
+}
+
+fn payloads(frames: &[String]) -> Vec<Value> {
+    frames
+        .iter()
+        .filter(|frame| frame.as_str() != DONE)
+        .filter_map(|frame| frame.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str(data.trim_end()).ok())
+        .collect()
+}
+
+fn text_of(payloads: &[Value]) -> String {
+    payloads
+        .iter()
+        .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
+        .collect()
+}
+
+fn ends_in_error(frames: &[String]) -> bool {
+    !frames.iter().any(|frame| frame == DONE)
+        && frames
+            .last()
+            .is_some_and(|last| last.contains("upstream_overloaded"))
+}
+
+#[test]
+fn seam_drops_prefill_echo() {
+    let mut seam = Seam::new("Hello world");
+    assert_eq!(seam.accept("Hel"), SeamOutput::Hold);
+    assert_eq!(seam.accept("lo wor"), SeamOutput::Hold);
+    assert_eq!(seam.accept("ld"), SeamOutput::Emit(String::new()));
+    assert_eq!(seam.accept("!"), SeamOutput::Emit("!".to_owned()));
+    assert_eq!(seam.accept(" Bye"), SeamOutput::Emit(" Bye".to_owned()));
+    assert_eq!(seam.flush(), "");
+}
+
+#[test]
+fn seam_keeps_a_continuation_that_does_not_echo() {
+    let mut seam = Seam::new("Hello wor");
+    assert_eq!(seam.accept("ld"), SeamOutput::Emit("ld".to_owned()));
+}
+
+#[test]
+fn seam_drops_resent_trailing_whitespace() {
+    let mut seam = Seam::new("Hi ");
+    assert_eq!(seam.accept(" there"), SeamOutput::Emit("there".to_owned()));
+    let mut split = Seam::new("Hi  ");
+    assert_eq!(split.accept(" "), SeamOutput::Hold);
+    assert_eq!(split.accept(" x"), SeamOutput::Emit("x".to_owned()));
+}
+
+#[test]
+fn seam_flush_returns_what_a_finished_stream_left_held() {
+    let mut seam = Seam::new("Hello wor");
+    assert_eq!(seam.accept("Hel"), SeamOutput::Hold);
+    assert_eq!(seam.flush(), "Hel");
+    assert_eq!(seam.flush(), "");
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn stitched_stream_keeps_first_id_created_and_single_role() {
+    bounded(async {
+        let mut rig = Rig::open("cont_stitch", Setup::default()).await;
+        stub_group(&rig, "stitched", continuing(|_| {}), 2, PREFILL_MODEL).await;
+        rig.publish().await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .extend([cut_after("Hello wor"), answer(&["Hello wor", "ld"], 30, 5)]);
+        let response = rig.call(streamed("stitched"), &[]).await.unwrap();
+        let frames = all_frames(body_of(response)).await;
+        let chunks = payloads(&frames);
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| chunk["id"] == "stub-1" && chunk["created"] == 1),
+            "{frames:?}"
+        );
+        let roles = chunks
+            .iter()
+            .filter(|chunk| chunk["choices"][0]["delta"]["role"] == "assistant")
+            .count();
+        assert_eq!(roles, 1, "{frames:?}");
+        assert_eq!(text_of(&chunks), "Hello world", "{frames:?}");
+        assert_eq!(frames.last().map(String::as_str), Some(DONE));
+        assert!(!frames.iter().any(|frame| frame.contains("\"error\"")));
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 2);
+        let items = written(&rig);
+        assert_eq!(items.len(), 2);
+        assert_eq!(basis_of(&items[0]), SettlementBasis::PartialEvidence);
+        assert_eq!(basis_of(&items[1]), SettlementBasis::Authoritative);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn usage_chunk_sums_both_attempts() {
+    bounded(async {
+        let mut rig = Rig::open("cont_usage", Setup::default()).await;
+        stub_group(&rig, "summed", continuing(|_| {}), 2, PREFILL_MODEL).await;
+        rig.publish().await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .extend([cut_after("Hello wor"), answer(&["Hello wor", "ld"], 30, 5)]);
+        let mut body = streamed("summed");
+        body["stream_options"] = json!({"include_usage": true});
+        let response = rig.call(body, &[]).await.unwrap();
+        let frames = all_frames(body_of(response)).await;
+        let items = written(&rig);
+        assert_eq!(items.len(), 2);
+        let first = usage_of(&items[0]);
+        let last = usage_of(&items[1]);
+        let prompt = first.prompt_total().unwrap() + last.prompt_total().unwrap();
+        let output = first.output_text + first.output_reasoning + last.output_text;
+        let chunks = payloads(&frames);
+        let usage: Vec<&Value> = chunks
+            .iter()
+            .map(|chunk| &chunk["usage"])
+            .filter(|usage| usage.is_object())
+            .collect();
+        assert_eq!(usage.len(), 1, "{frames:?}");
+        assert_eq!(usage[0]["prompt_tokens"], prompt);
+        assert_eq!(usage[0]["completion_tokens"], output);
+        assert_eq!(usage[0]["total_tokens"], prompt + output);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn continuation_request_carries_prefill() {
+    bounded(async {
+        let mut rig = Rig::open("cont_prefill", Setup::default()).await;
+        let proxy = FaultProxy::start(
+            format!("127.0.0.1:{}", closed_port()).parse().unwrap(),
+            Fault::CaptureThenReset,
+        )
+        .await
+        .unwrap();
+        let second = rig
+            .group("second", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        rig.deployment(
+            second,
+            "mistral",
+            base_of(proxy.addr()),
+            "mistral-code-latest",
+        )
+        .await;
+        stub_group(
+            &rig,
+            "first",
+            continuing(|routing| routing.fallbacks.generic = vec![second]),
+            1,
+            PREFILL_MODEL,
+        )
+        .await;
+        rig.publish().await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(cut_after("Hello wor"));
+        let response = rig.call(streamed("first"), &[]).await.unwrap();
+        let frames = all_frames(body_of(response)).await;
+        assert!(ends_in_error(&frames), "{frames:?}");
+        let captured = proxy.captured_requests();
+        assert_eq!(captured.len(), 1, "one continuation request");
+        let head_end = captured[0]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let sent: Value = serde_json::from_slice(&captured[0][head_end..]).unwrap();
+        let messages = sent["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[1],
+            json!({"role": "assistant", "content": "Hello wor", "prefix": true})
+        );
+        let plans = rig.plans.lock().unwrap().clone();
+        assert_eq!(plans.len(), 2, "the first admission and the continuation's");
+        assert_eq!(
+            plans[1].max_output,
+            plans[0].max_output - tokens("Hello wor"),
+            "the bound is the tightened cap less what was written"
+        );
+        assert_eq!(sent["max_tokens"], plans[1].max_output);
+        assert_eq!(sent["stream"], true);
+        assert!(sent.get("litellm").is_none(), "{sent}");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn continuation_is_a_new_operation() {
+    bounded(async {
+        let mut rig = Rig::open("cont_new_op", Setup::default()).await;
+        stub_group(&rig, "twice", continuing(|_| {}), 2, PREFILL_MODEL).await;
+        rig.publish().await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .extend([cut_after("Hello wor"), answer(&["Hello wor", "ld"], 30, 5)]);
+        let response = rig.call(streamed("twice"), &[]).await.unwrap();
+        let request = response.headers.request_id;
+        all_frames(body_of(response)).await;
+        let items = written(&rig);
+        assert_eq!(items.len(), 2);
+        assert_ne!(items[0].op, items[1].op);
+        assert_eq!(rig.attempts(request).await, (2, 1));
+        let evidence = evidence_of(&items[0]);
+        assert_eq!(evidence.reason, PartialReason::StreamInterrupted);
+        assert_eq!(evidence.forwarded_output, tokens("Hello wor"));
+        let plans = rig.plans.lock().unwrap().clone();
+        assert_eq!(plans[1].ops[0].key.attempt_index, 1);
+        let events = rig.events().await;
+        assert_eq!(events.len(), 2);
+        let decision = events[1].routing_decision.clone().unwrap();
+        assert_eq!(decision["fallback"], true);
+        assert_eq!(decision["attempt"], 1);
+        assert_eq!(rig.stack.in_state("dispatched").await, 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn continuation_admission_rejected_ends_in_protocol_error() {
+    bounded(async {
+        let mut rig = Rig::open(
+            "cont_admission",
+            Setup {
+                team_policy: Some(policy(None, Some(rates(Some(1), None, None)))),
+                ..Setup::default()
+            },
+        )
+        .await;
+        stub_group(&rig, "limited", continuing(|_| {}), 2, PREFILL_MODEL).await;
+        rig.publish().await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(cut_after("Hello wor"));
+        let response = rig.call(streamed("limited"), &[]).await.unwrap();
+        let frames = all_frames(body_of(response)).await;
+        assert!(ends_in_error(&frames), "{frames:?}");
+        assert_eq!(rig.plans.lock().unwrap().len(), 2, "the continuation asked");
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1);
+        let items = written(&rig);
+        assert_eq!(items.len(), 1);
+        assert_eq!(basis_of(&items[0]), SettlementBasis::PartialEvidence);
+        assert_eq!(rig.stack.in_state("dispatched").await, 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn continuation_skips_targets_without_prefill() {
+    bounded(async {
+        let mut rig = Rig::open("cont_no_prefill", Setup::default()).await;
+        let second = stub_group(&rig, "second", quick(|_| {}), 1, NO_PREFILL_MODEL).await;
+        stub_group(
+            &rig,
+            "first",
+            continuing(|routing| routing.fallbacks.generic = vec![second]),
+            1,
+            PREFILL_MODEL,
+        )
+        .await;
+        rig.publish().await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(cut_after("Hello wor"));
+        let response = rig.call(streamed("first"), &[]).await.unwrap();
+        let frames = all_frames(body_of(response)).await;
+        assert!(ends_in_error(&frames), "{frames:?}");
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            1,
+            "the target the catalog does not list for prefill is not called"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn bridged_target_must_support_prefill() {
+    bounded(async {
+        let mut rig = Rig::open("cont_bridged", Setup::default()).await;
+        let group = rig
+            .group("mixed", ModelGroupKind::Exact, continuing(|_| {}))
+            .await;
+        rig.deployment(group, STUB, closed_base(), PREFILL_MODEL)
+            .await;
+        rig.deployment(group, STUB_MESSAGES, closed_base(), MESSAGES_MODEL)
+            .await;
+        rig.publish().await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(cut_after("Hello wor"));
+        let response = rig.call(streamed("mixed"), &[]).await.unwrap();
+        let frames = all_frames(body_of(response)).await;
+        assert!(ends_in_error(&frames), "{frames:?}");
+        assert_eq!(
+            rig.stub_messages.calls.load(Ordering::SeqCst),
+            0,
+            "a chat stream is not continued through a bridge to a messages-only target"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn continuation_never_leaves_authorized_groups() {
+    bounded(async {
+        let mut rig = Rig::open("cont_unauthorized", Setup::default()).await;
+        let hidden = rig
+            .group_granted("hidden", ModelGroupKind::Exact, quick(|_| {}), false)
+            .await;
+        rig.deployment(hidden, STUB, closed_base(), PREFILL_MODEL)
+            .await;
+        stub_group(
+            &rig,
+            "visible",
+            continuing(|routing| routing.fallbacks.generic = vec![hidden]),
+            1,
+            PREFILL_MODEL,
+        )
+        .await;
+        rig.publish().await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .extend([cut_after("Hello wor"), answer(&["Hello wor", "ld"], 30, 5)]);
+        let response = rig.call(streamed("visible"), &[]).await.unwrap();
+        let frames = all_frames(body_of(response)).await;
+        assert!(ends_in_error(&frames), "{frames:?}");
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            1,
+            "the group the caller may not use never serves a continuation"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn continuation_is_off_unless_the_group_enables_it() {
+    bounded(async {
+        let mut rig = Rig::open("cont_off", Setup::default()).await;
+        stub_group(&rig, "plain", quick(|_| {}), 2, PREFILL_MODEL).await;
+        rig.publish().await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(cut_after("Hello wor"));
+        let response = rig.call(streamed("plain"), &[]).await.unwrap();
+        let frames = all_frames(body_of(response)).await;
+        assert!(ends_in_error(&frames), "{frames:?}");
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn content_other_than_plain_text_is_not_continued() {
+    bounded(async {
+        let mut rig = Rig::open("cont_tool", Setup::default()).await;
+        stub_group(&rig, "tooled", continuing(|_| {}), 2, PREFILL_MODEL).await;
+        rig.publish().await;
+        rig.stub.scripts.lock().unwrap().push_back(vec![
+            piece(
+                "stub-1",
+                1,
+                json!({"role": "assistant", "content": "Hello wor"}),
+            ),
+            piece(
+                "stub-1",
+                1,
+                json!({"tool_calls": [{"index": 0, "id": "c1", "type": "function",
+                                       "function": {"name": "f", "arguments": "{"}}]}),
+            ),
+            Scripted::Fail(overloaded()),
+        ]);
+        let response = rig.call(streamed("tooled"), &[]).await.unwrap();
+        let frames = all_frames(body_of(response)).await;
+        assert!(ends_in_error(&frames), "{frames:?}");
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_request_that_constrains_the_output_is_not_continued() {
+    bounded(async {
+        let mut rig = Rig::open("cont_constrained", Setup::default()).await;
+        stub_group(&rig, "strict", continuing(|_| {}), 2, PREFILL_MODEL).await;
+        rig.publish().await;
+        let bodies = [
+            json!({"response_format": {"type": "json_object"}}),
+            json!({"n": 2}),
+            json!({"tool_choice": "required",
+                   "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}]}),
+            json!({"litellm": {"response": {"merge_reasoning": true}}}),
+        ];
+        for extra in bodies {
+            let before = rig.stub.calls.load(Ordering::SeqCst);
+            rig.stub
+                .scripts
+                .lock()
+                .unwrap()
+                .push_back(cut_after("Hello wor"));
+            let mut body = streamed("strict");
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let response = rig.call(body, &[]).await.unwrap();
+            let frames = all_frames(body_of(response)).await;
+            assert!(ends_in_error(&frames), "{extra}: {frames:?}");
+            assert_eq!(rig.stub.calls.load(Ordering::SeqCst), before + 1, "{extra}");
+        }
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_blocking_post_call_plugin_disables_continuation() {
+    bounded(async {
+        let mut rig = Rig::open_full(
+            "cont_plugin",
+            Setup::default(),
+            false,
+            vec![binding(Edit::RewriteAnswer)],
+        )
+        .await;
+        stub_group(&rig, "guarded", continuing(|_| {}), 2, PREFILL_MODEL).await;
+        rig.publish().await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(cut_after("Hello wor"));
+        let response = rig.call(streamed("guarded"), &[]).await.unwrap();
+        let frames = all_frames(body_of(response)).await;
+        assert!(ends_in_error(&frames), "{frames:?}");
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_spent_output_cap_is_not_continued() {
+    bounded(async {
+        let mut rig = Rig::open("cont_cap", Setup::default()).await;
+        stub_group(&rig, "capped", continuing(|_| {}), 2, PREFILL_MODEL).await;
+        rig.publish().await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(cut_after("Hello wor"));
+        let mut body = streamed("capped");
+        body["max_tokens"] = json!(2);
+        let response = rig.call(body, &[]).await.unwrap();
+        let frames = all_frames(body_of(response)).await;
+        assert!(ends_in_error(&frames), "{frames:?}");
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn continued_response_is_not_cached() {
+    bounded(async {
+        let mut rig = Rig::open("cont_cache", Setup::default()).await;
+        stub_group(&rig, "uncached", continuing(|_| {}), 2, PREFILL_MODEL).await;
+        rig.publish().await;
+        rig.cache_reuse.store(true, Ordering::SeqCst);
+        rig.stub.scripts.lock().unwrap().extend([
+            cut_after("Hello wor"),
+            answer(&["Hello wor", "ld"], 30, 5),
+            answer(&["again"], 30, 2),
+        ]);
+        let first = rig.call(streamed("uncached"), &[]).await.unwrap();
+        all_frames(body_of(first)).await;
+        assert!(rig.cache_slot.lock().unwrap().is_none());
+        let second = rig.call(streamed("uncached"), &[]).await.unwrap();
+        let frames = all_frames(body_of(second)).await;
+        assert!(text_of(&payloads(&frames)).contains("again"), "{frames:?}");
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 3);
+        rig.close().await;
+    })
+    .await;
+}
+
+fn text_block_start() -> Scripted {
+    Scripted::Chunk(json!({
+        "type": "content_block_start", "index": 0,
+        "content_block": {"type": "text", "text": ""},
+    }))
+}
+
+fn messages_delta(text: &str) -> Scripted {
+    Scripted::Chunk(json!({
+        "type": "content_block_delta", "index": 0,
+        "delta": {"type": "text_delta", "text": text},
+    }))
+}
+
+fn message_start(id: &str) -> Scripted {
+    Scripted::Chunk(json!({
+        "type": "message_start",
+        "message": {"id": id, "type": "message", "role": "assistant", "model": "claude",
+                    "content": [], "stop_reason": null,
+                    "usage": {"input_tokens": 25, "output_tokens": 1}},
+    }))
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn messages_continuation_stitches_one_message() {
+    bounded(async {
+        let mut rig = Rig::open("cont_messages", Setup::default()).await;
+        let group = rig
+            .group("claude-ish", ModelGroupKind::Exact, continuing(|_| {}))
+            .await;
+        for _ in 0..2 {
+            rig.deployment(group, STUB_MESSAGES, closed_base(), MESSAGES_MODEL)
+                .await;
+        }
+        rig.publish().await;
+        rig.stub_messages.scripts.lock().unwrap().extend([
+            vec![
+                message_start("first"),
+                text_block_start(),
+                messages_delta("Hello "),
+                messages_delta("wor"),
+                super::stream::error_event(),
+            ],
+            vec![
+                message_start("second"),
+                text_block_start(),
+                messages_delta("Hello wor"),
+                messages_delta("ld"),
+                Scripted::Chunk(json!({"type": "content_block_stop", "index": 0})),
+                Scripted::Chunk(json!({
+                    "type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                    "usage": {"output_tokens": 5},
+                })),
+                Scripted::Chunk(json!({"type": "message_stop"})),
+            ],
+        ]);
+        let frames = all_frames(messages_stream(&rig, "claude-ish").await).await;
+        let joined = frames.join("");
+        assert_eq!(
+            joined.matches("event: message_start").count(),
+            1,
+            "{joined}"
+        );
+        assert!(!joined.contains("second"), "{joined}");
+        assert_eq!(joined.matches("event: content_block_start").count(), 1);
+        assert!(!joined.contains("event: error"), "{joined}");
+        assert!(
+            joined.trim_end().ends_with("\"type\":\"message_stop\"}"),
+            "{joined}"
+        );
+        let text: String = frames
+            .iter()
+            .filter(|frame| frame.contains("text_delta"))
+            .filter_map(|frame| frame.split("data: ").nth(1))
+            .filter_map(|data| serde_json::from_str::<Value>(data.trim_end()).ok())
+            .filter_map(|event| event["delta"]["text"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(text, "Hello world");
+        let seen = rig.stub_messages.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        let last = seen[1].messages.last().unwrap();
+        assert_eq!(last.role, "assistant");
+        assert_eq!(last.content.get(), "\"Hello wor\"");
+        assert!(seen[1].max_tokens < seen[0].max_tokens);
+        let items = written(&rig);
+        assert_eq!(items.len(), 2);
+        assert_eq!(basis_of(&items[0]), SettlementBasis::PartialEvidence);
+        rig.close().await;
+    })
+    .await;
+}

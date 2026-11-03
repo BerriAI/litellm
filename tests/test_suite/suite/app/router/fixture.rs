@@ -118,6 +118,7 @@ impl Provider for Declared {
             max_batch: None,
             tokenizer: None,
             count_tokens_native: false,
+            assistant_prefill: false,
         }
     }
 }

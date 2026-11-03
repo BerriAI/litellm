@@ -327,6 +327,10 @@ pub struct Capabilities {
     pub tokenizer: Option<&'static str>,
     /// The adapter implements `CountTokensProvider` for this deployment.
     pub count_tokens_native: bool,
+    /// The adapter encodes an assistant prefill for the protocols it serves, so that a stream cut
+    /// after some text can be continued on this deployment (D46); whether the model accepts one is
+    /// the catalog's `supports_assistant_prefill`.
+    pub assistant_prefill: bool,
 }
 
 /// A failed upstream attempt. `status` is kept beside `class` for the cooldown rules (§8.3).
