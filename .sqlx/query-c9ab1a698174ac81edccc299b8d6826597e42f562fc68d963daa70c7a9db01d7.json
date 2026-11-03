@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT org_id, team_id, project_id, owner_user_id, owner_service_account_id, bound_role,\n                predecessor_key_id, state, block_reasons, allowed_tags, default_tags\n           FROM api_keys WHERE id = $1 AND deleted_at IS NULL",
+  "query": "SELECT org_id, team_id, project_id, owner_user_id, owner_service_account_id, bound_role,\n                predecessor_key_id, state, block_reasons, allowed_tags, default_tags,\n                allowed_cidrs::text[] AS \"allowed_cidrs?\", allowed_routes AS \"allowed_routes?\"\n           FROM api_keys WHERE id = $1 AND deleted_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -57,6 +57,16 @@
         "ordinal": 10,
         "name": "default_tags",
         "type_info": "TextArray"
+      },
+      {
+        "ordinal": 11,
+        "name": "allowed_cidrs?",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 12,
+        "name": "allowed_routes?",
+        "type_info": "TextArray"
       }
     ],
     "parameters": {
@@ -75,8 +85,10 @@
       false,
       false,
       false,
-      false
+      false,
+      null,
+      true
     ]
   },
-  "hash": "8123fa9c91f525e1973175f82c4d2aa80571560ca29e5036c84ae86ce123a154"
+  "hash": "c9ab1a698174ac81edccc299b8d6826597e42f562fc68d963daa70c7a9db01d7"
 }
