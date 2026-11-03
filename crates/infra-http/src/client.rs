@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use futures_util::Stream;
 use litellm_domain::ids::DeploymentId;
-use litellm_domain::router::policy::{K8sEndpoint, K8sScheme};
+use litellm_domain::router::policy::K8sEndpoint;
 use litellm_util::secret::SecretValue;
 use reqwest::dns::Resolve;
 use sha2::{Digest, Sha256};
@@ -347,13 +347,14 @@ impl HttpClients {
         pod: IpAddr,
         timeouts: ClientTimeouts,
     ) -> Result<OutboundClient, HttpError> {
-        let scheme = match ep.scheme {
-            K8sScheme::Http => "http",
-            K8sScheme::Https => "https",
-        };
+        let service = ep
+            .service_url()
+            .map_err(|_| HttpError::Build("k8s service address is not a url".to_owned()))?;
         let key = PoolKey {
             purpose: K8S_PURPOSE.to_owned(),
-            origin: format!("{scheme}://{}:{}", ep.service_host, ep.port),
+            origin: PoolKey::origin_of(&service).ok_or_else(|| {
+                HttpError::Build("k8s service address has no host or port".to_owned())
+            })?,
             tls: TlsProfile::Default,
             credential: Some(deployment.to_string()),
         };
