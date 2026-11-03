@@ -30,7 +30,7 @@ use litellm_ports::clock::IdGen;
 use litellm_ports::config::ConfigScope;
 use litellm_ports::idempotency::{IdempotencyKey, RETENTION};
 use litellm_ports::identity::{
-    ClaimRow, CredentialRef, DirectoryRows, DomainError, DomainRepo, IdentityRepo,
+    ClaimRow, CredentialRef, DirectoryRows, DomainError, DomainRepo, IdentityAlerts, IdentityRepo,
     IdentityRepoError, JwtKeyMappingPatch, JwtKeyMappingRow, MappedKey, MappingRow, MergeError,
     MergeParty, MergeReport, MergeRequest, NewClaim, NewProvider, OrgIdentityRow, PendingClaim,
     ProviderMode, ProviderPatch, ProviderRow, UserIdentityRepo, UserIdentityRow, VerifyActor,
@@ -2034,4 +2034,33 @@ async fn move_scim_and_invitations(
     .await
     .map(drop)
     .map_err(merge_db)
+}
+
+impl IdentityAlerts for PgIdentityRepo {
+    async fn auth_webhook_circuit_opened(
+        &self,
+        event: EventId,
+        provider: IdentityProviderId,
+        failures: u32,
+    ) -> Result<(), IdentityRepoError> {
+        let metadata = json!({
+            "alert_type": "auth_webhook_circuit_open",
+            "provider": provider.to_string(),
+            "consecutive_failures": failures,
+        });
+        sqlx::query!(
+            "INSERT INTO event_outbox (event_id, kind, metadata, dedup_key)
+             VALUES ($1, 'identity', $2,
+                     'identity_auth_webhook_circuit:' || $3::text || ':'
+                       || to_char(now() AT TIME ZONE 'utc', 'YYYY-MM-DD-HH24'))
+             ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING",
+            to_uuid(event.ulid()),
+            metadata,
+            provider.to_string()
+        )
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(persistence)
+    }
 }

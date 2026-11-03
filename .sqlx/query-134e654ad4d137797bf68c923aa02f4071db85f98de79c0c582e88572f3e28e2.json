@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"count!\" FROM event_outbox\n                WHERE kind = 'identity' AND metadata->>'alert_type' = 'auth_webhook_circuit_open'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "134e654ad4d137797bf68c923aa02f4071db85f98de79c0c582e88572f3e28e2"
+}

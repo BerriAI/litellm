@@ -92,6 +92,27 @@ pub struct PrincipalRecord {
     pub owner: OwnerRecord,
 }
 
+/// A user selected by an external authentication method (webhook, trusted header), as its row
+/// says now. `memberships` span every organization of the user.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternalUser {
+    pub id: UserId,
+    pub email: String,
+    pub active: bool,
+    pub platform_role: Option<Role>,
+    pub memberships: Vec<(OrgId, MembershipRecord)>,
+}
+
+/// A ServiceAccount selected by an external authentication method, as its row says now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalServiceAccount {
+    pub id: ServiceAccountId,
+    pub org: OrgId,
+    pub team: TeamId,
+    pub active: bool,
+    pub role: Role,
+}
+
 /// D29: the `bootstrap_state` row exists or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootstrapState {
@@ -117,6 +138,25 @@ pub trait PrincipalRepo: Send + Sync {
         &self,
         h: &KeyHash,
     ) -> impl Future<Output = Result<Option<PrincipalRecord>, AuthRepoError>> + Send;
+
+    /// The key with this id and its owner, for an external method that selected a key by id;
+    /// `None` if no live key has it.
+    fn by_key_id(
+        &self,
+        id: ApiKeyId,
+    ) -> impl Future<Output = Result<Option<PrincipalRecord>, AuthRepoError>> + Send;
+
+    /// The live user with this id and all of its memberships; `None` if there is none.
+    fn external_user(
+        &self,
+        id: UserId,
+    ) -> impl Future<Output = Result<Option<ExternalUser>, AuthRepoError>> + Send;
+
+    /// The live ServiceAccount with this id; `None` if there is none.
+    fn external_service_account(
+        &self,
+        id: ServiceAccountId,
+    ) -> impl Future<Output = Result<Option<ExternalServiceAccount>, AuthRepoError>> + Send;
 
     fn bootstrap_state(&self)
     -> impl Future<Output = Result<BootstrapState, AuthRepoError>> + Send;

@@ -16,6 +16,7 @@ pub mod redis;
 pub mod server;
 pub mod spans;
 pub mod tenant;
+pub mod webhook_peer;
 
 use std::path::{Component, Path, PathBuf};
 

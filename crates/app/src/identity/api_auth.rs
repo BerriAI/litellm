@@ -1,20 +1,57 @@
 //! The single entry of API authentication (design §8.21.8, D3, R-8). Inference (P3),
 //! administration (P6/P10) and MCP (P7) authenticate only through [`ApiAuthentication`], whose
 //! one implementation is [`ApiAuthenticator`]; callers stay generic over the trait, so the
-//! methods added later (JWT, introspection, webhook, trusted header, network controls) change
-//! only its type parameters. This version carries the virtual-key path: the P2 key authenticator
-//! is its internal building block, and the failure throttle counts the request context's client
-//! IP.
+//! methods added later (JWT, introspection, network controls) change only its type parameters.
+//!
+//! The virtual-key path is the P2 key authenticator, the failure throttle counting the request
+//! context's client IP. Two methods that only *select* an existing entity sit in front of it
+//! through [`ExternalAuthentication`]: the identity headers of a trusted proxy (read only when
+//! `ctx.trusted_peer` holds) and the signed custom auth webhook ([`IdentityAuth`]). Neither can
+//! name a role, scope or limit: the selected user, key or ServiceAccount is loaded from the
+//! database and everything it may do comes from its own rows.
 
+use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
+use jiff::Timestamp;
+use litellm_domain::authz::AuthMethod;
+use litellm_domain::credential::CredentialPayload;
+use litellm_domain::identity::provider::{ProviderConfig, WebhookMode};
+use litellm_domain::identity::webhook::{AuthWebhookRequest, WebhookDecision, WebhookPrincipal};
+use litellm_domain::ids::{CredentialId, EventId, IdentityProviderId, TeamId, UserId};
+use litellm_domain::keys::parse_key;
+use litellm_domain::secret_ref::SecretField;
 use litellm_ports::auth::PrincipalRepo;
 use litellm_ports::clock::{Clock, IdGen};
+use litellm_ports::config::CredentialRow;
+use litellm_ports::credentials::CredentialRepo;
+use litellm_ports::identity::{
+    AuthWebhookClient, ClientCertificate, IdentityAlerts, IdentityRepo, IdpError, ProviderMode,
+    ProviderRow, WebhookCredentials,
+};
 use litellm_ports::limits::RateLimiter;
+use litellm_ports::secrets::{Envelope, SecretResolver};
 use litellm_ports::tenancy::Actor;
+use litellm_util::secret::SecretValue;
+use moka::future::Cache;
+use sha2::{Digest, Sha256};
 
-use crate::auth::{AuthError, Authenticator, Credentials, Principal, RequestContext};
+use super::directory::{IdentityDirectory, LoadedProvider};
+use crate::auth::{
+    AuthError, Authenticator, Credentials, Principal, RequestContext, Selected, Selection,
+};
+use crate::config::SnapshotHandle;
+use crate::secrets::CredentialService;
+
+/// The longest an allow is cached, whatever `ttl_seconds` says (§8.21.8).
+const MAX_ALLOW_CACHE: Duration = Duration::from_secs(60);
+const DENY_CACHE: Duration = Duration::from_secs(10);
+const CACHE_CAPACITY: u64 = 100_000;
+/// Consecutive webhook failures that open the circuit breaker.
+const BREAKER_THRESHOLD: u32 = 5;
+const BREAKER_OPEN: Duration = Duration::from_secs(30);
 
 pub trait ApiAuthentication: Send + Sync {
     /// The principal of an inference request; no credentials is `Unauthenticated`.
@@ -33,26 +70,131 @@ pub trait ApiAuthentication: Send + Sync {
     ) -> impl Future<Output = Result<Actor, AuthError>> + Send;
 }
 
-pub struct ApiAuthenticator<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> {
-    keys: Arc<Authenticator<P, L, C, G>>,
+/// Authentication methods that select an existing entity instead of presenting a virtual key.
+pub trait ExternalAuthentication: Send + Sync {
+    /// The user the trusted proxy's identity headers name. `Ok(None)` when the peer is not a
+    /// trusted proxy, no such provider is enabled, or the user header is absent; a header that
+    /// is present but not an id is `Unauthenticated`.
+    fn trusted_header(&self, ctx: &RequestContext) -> Result<Option<Selection>, AuthError>;
+
+    /// The mode of the enabled custom auth webhook, if there is one.
+    fn webhook_mode(&self) -> Option<WebhookMode>;
+
+    /// Asks the custom auth webhook which entity `creds` stands for. A denial or an error in
+    /// the entity is `Unauthenticated`; a webhook that cannot answer is `Unavailable`.
+    fn webhook(
+        &self,
+        creds: &Credentials,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<Selection, AuthError>> + Send;
 }
 
-impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> ApiAuthenticator<P, L, C, G> {
-    pub fn new(keys: Arc<Authenticator<P, L, C, G>>) -> ApiAuthenticator<P, L, C, G> {
-        ApiAuthenticator { keys }
+/// No external method: virtual keys only.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoExternalAuth;
+
+impl ExternalAuthentication for NoExternalAuth {
+    fn trusted_header(&self, _ctx: &RequestContext) -> Result<Option<Selection>, AuthError> {
+        Ok(None)
+    }
+
+    fn webhook_mode(&self) -> Option<WebhookMode> {
+        None
+    }
+
+    async fn webhook(
+        &self,
+        _creds: &Credentials,
+        _ctx: &RequestContext,
+    ) -> Result<Selection, AuthError> {
+        Err(AuthError::Unauthenticated)
     }
 }
 
-impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> ApiAuthentication
-    for ApiAuthenticator<P, L, C, G>
+pub struct ApiAuthenticator<
+    P: PrincipalRepo,
+    L: RateLimiter,
+    C: Clock,
+    G: IdGen,
+    X: ExternalAuthentication = NoExternalAuth,
+> {
+    keys: Arc<Authenticator<P, L, C, G>>,
+    external: X,
+}
+
+impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> ApiAuthenticator<P, L, C, G> {
+    /// Virtual keys only.
+    pub fn new(keys: Arc<Authenticator<P, L, C, G>>) -> ApiAuthenticator<P, L, C, G> {
+        ApiAuthenticator {
+            keys,
+            external: NoExternalAuth,
+        }
+    }
+}
+
+impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen, X: ExternalAuthentication>
+    ApiAuthenticator<P, L, C, G, X>
+{
+    /// Virtual keys plus the external methods of `external`.
+    pub fn with_external(
+        keys: Arc<Authenticator<P, L, C, G>>,
+        external: X,
+    ) -> ApiAuthenticator<P, L, C, G, X> {
+        ApiAuthenticator { keys, external }
+    }
+
+    /// The fixed order of §8.21.8: trusted proxy headers, then a virtual key, then the webhook.
+    /// A credential shaped like a key (or, for an administrative call, the master key) is
+    /// only ever tried as a key unless the webhook is `fallback_after_keys`; any other
+    /// credential goes to the webhook alone, so webhook credentials never count as key
+    /// failures.
+    async fn route<'a>(
+        &self,
+        creds: Option<&'a Credentials>,
+        ctx: &RequestContext,
+        admin: bool,
+    ) -> Result<Route<'a>, AuthError> {
+        if let Some(selection) = self.external.trusted_header(ctx)? {
+            return Ok(Route::Selected(selection));
+        }
+        let creds = creds.ok_or(AuthError::Unauthenticated)?;
+        let token = creds.token();
+        let key_shaped = parse_key(token.expose()).is_ok() || (admin && self.keys.is_master(token));
+        if key_shaped || self.external.webhook_mode().is_none() {
+            return Ok(Route::Keys(creds));
+        }
+        self.external.webhook(creds, ctx).await.map(Route::Selected)
+    }
+
+    fn falls_back(&self, failure: &AuthError) -> bool {
+        matches!(failure, AuthError::Unauthenticated)
+            && self.external.webhook_mode() == Some(WebhookMode::FallbackAfterKeys)
+    }
+}
+
+enum Route<'a> {
+    Selected(Selection),
+    Keys(&'a Credentials),
+}
+
+impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen, X: ExternalAuthentication>
+    ApiAuthentication for ApiAuthenticator<P, L, C, G, X>
 {
     async fn authenticate_inference(
         &self,
         creds: Option<&Credentials>,
         ctx: &RequestContext,
     ) -> Result<Arc<Principal>, AuthError> {
-        let creds = creds.ok_or(AuthError::Unauthenticated)?;
-        self.keys.authenticate_key(creds, ctx.client_ip).await
+        match self.route(creds, ctx, false).await? {
+            Route::Selected(selection) => self.keys.select_inference(&selection).await,
+            Route::Keys(creds) => match self.keys.authenticate_key(creds, ctx.client_ip).await {
+                Err(failure) if self.falls_back(&failure) => {
+                    let selection = self.external.webhook(creds, ctx).await?;
+                    self.keys.select_inference(&selection).await
+                }
+                other => other,
+            },
+        }
     }
 
     async fn authenticate_admin(
@@ -60,7 +202,376 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> ApiAuthentication
         creds: Option<&Credentials>,
         ctx: &RequestContext,
     ) -> Result<Actor, AuthError> {
-        let creds = creds.ok_or(AuthError::Unauthenticated)?;
-        self.keys.authenticate_key_admin(creds, ctx.client_ip).await
+        match self.route(creds, ctx, true).await? {
+            Route::Selected(selection) => self.keys.select_admin(&selection).await,
+            Route::Keys(creds) => {
+                match self.keys.authenticate_key_admin(creds, ctx.client_ip).await {
+                    Err(failure) if self.falls_back(&failure) => {
+                        let selection = self.external.webhook(creds, ctx).await?;
+                        self.keys.select_admin(&selection).await
+                    }
+                    other => other,
+                }
+            }
+        }
+    }
+}
+
+/// What the webhook decided, kept per credential digest.
+#[derive(Clone)]
+enum Decision {
+    Allow(Selected),
+    Deny,
+}
+
+#[derive(Clone)]
+struct Cached {
+    decision: Decision,
+    until: Timestamp,
+}
+
+#[derive(Default)]
+struct BreakerState {
+    failures: u32,
+    open_until: Option<Timestamp>,
+}
+
+/// Opens after [`BREAKER_THRESHOLD`] consecutive failures for [`BREAKER_OPEN`]; the first call
+/// after that is a probe whose failure opens it again at once.
+#[derive(Default)]
+struct Breaker {
+    state: Mutex<BreakerState>,
+}
+
+impl Breaker {
+    fn is_open(&self, now: Timestamp) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.open_until.is_some_and(|until| until > now)
+    }
+
+    fn succeeded(&self) {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = BreakerState::default();
+    }
+
+    /// The failure count when this failure opened a closed breaker.
+    fn failed(&self, now: Timestamp) -> Option<u32> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.failures = state.failures.saturating_add(1);
+        if state.failures < BREAKER_THRESHOLD {
+            return None;
+        }
+        let was_open = state.open_until.is_some_and(|until| until > now);
+        state.open_until = now.checked_add(BREAKER_OPEN).ok();
+        (!was_open).then_some(state.failures)
+    }
+}
+
+/// The trusted-header and custom-auth-webhook methods over the identity directory.
+pub struct IdentityAuth<
+    R: IdentityRepo,
+    W: AuthWebhookClient,
+    A: IdentityAlerts,
+    C: Clock,
+    G: IdGen,
+> {
+    directory: IdentityDirectory<R>,
+    client: W,
+    alerts: A,
+    clock: C,
+    ids: G,
+    cache: Cache<[u8; 32], Cached>,
+    breaker: Breaker,
+}
+
+impl<R: IdentityRepo, W: AuthWebhookClient, A: IdentityAlerts, C: Clock, G: IdGen>
+    IdentityAuth<R, W, A, C, G>
+{
+    pub fn new(
+        directory: IdentityDirectory<R>,
+        client: W,
+        alerts: A,
+        clock: C,
+        ids: G,
+    ) -> IdentityAuth<R, W, A, C, G> {
+        IdentityAuth {
+            directory,
+            client,
+            alerts,
+            clock,
+            ids,
+            cache: Cache::builder()
+                .time_to_live(MAX_ALLOW_CACHE)
+                .max_capacity(CACHE_CAPACITY)
+                .build(),
+            breaker: Breaker::default(),
+        }
+    }
+
+    /// The enabled, active custom auth webhook provider.
+    fn provider(&self) -> Option<Arc<LoadedProvider>> {
+        self.directory
+            .webhook()
+            .filter(|provider| provider.row.mode == ProviderMode::Active)
+    }
+
+    async fn cached(&self, digest: &[u8; 32], now: Timestamp) -> Option<Decision> {
+        let hit = self.cache.get(digest).await?;
+        (hit.until > now).then_some(hit.decision)
+    }
+
+    async fn remember(&self, digest: [u8; 32], decision: Decision, ttl: Duration, now: Timestamp) {
+        if ttl.is_zero() {
+            return;
+        }
+        if let Ok(until) = now.checked_add(ttl) {
+            self.cache.insert(digest, Cached { decision, until }).await;
+        }
+    }
+
+    async fn ask(
+        &self,
+        provider: &LoadedProvider,
+        creds: &Credentials,
+        ctx: &RequestContext,
+        digest: [u8; 32],
+    ) -> Result<Decision, AuthError> {
+        let ProviderConfig::AuthWebhook(cfg) = &provider.config else {
+            return Err(AuthError::Unauthenticated);
+        };
+        let now = self.clock.now();
+        if self.breaker.is_open(now) {
+            return Err(AuthError::Unavailable);
+        }
+        let token = creds.token();
+        let request = AuthWebhookRequest {
+            method: ctx.method.clone(),
+            path: ctx.route.clone(),
+            client_ip: ctx.client_ip,
+            headers: allowed_headers(&ctx.webhook_headers, &cfg.header_allowlist),
+            credential_sha256: hex::encode(digest),
+        };
+        let raw_credential = cfg.forward_credential.then_some(token);
+        let answer = match self.client.hmac_key(&provider.row).await {
+            Ok(hmac) => {
+                self.client
+                    .decide(&provider.row, cfg, &hmac, &request, raw_credential)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        let response = match answer {
+            Ok(response) => {
+                self.breaker.succeeded();
+                response
+            }
+            Err(error) => {
+                self.record_failure(provider.row.id).await;
+                tracing::warn!(event = "auth_webhook_failed", provider = %provider.row.id, %error);
+                return Err(match error {
+                    IdpError::Token => AuthError::Unauthenticated,
+                    _ => AuthError::Unavailable,
+                });
+            }
+        };
+        let (decision, ttl) = match (response.decision, response.principal) {
+            (WebhookDecision::Allow, Some(principal)) => (
+                Decision::Allow(selected(principal)),
+                Duration::from_secs(u64::from(response.ttl_seconds)).min(MAX_ALLOW_CACHE),
+            ),
+            _ => (Decision::Deny, DENY_CACHE),
+        };
+        self.remember(digest, decision.clone(), ttl, now).await;
+        Ok(decision)
+    }
+
+    async fn record_failure(&self, provider: IdentityProviderId) {
+        let Some(failures) = self.breaker.failed(self.clock.now()) else {
+            return;
+        };
+        tracing::error!(event = "auth_webhook_circuit_open", provider = %provider, failures);
+        let event = EventId::new(self.ids.ulid());
+        if let Err(error) = self
+            .alerts
+            .auth_webhook_circuit_opened(event, provider, failures)
+            .await
+        {
+            tracing::error!(%error, "the auth webhook circuit alert could not be queued");
+        }
+    }
+}
+
+/// The request headers the provider's allowlist names, whatever the HTTP edge collected.
+fn allowed_headers(
+    headers: &BTreeMap<String, String>,
+    allowlist: &[String],
+) -> BTreeMap<String, String> {
+    headers
+        .iter()
+        .filter(|(name, _)| allowlist.iter().any(|a| a.eq_ignore_ascii_case(name)))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+fn selected(principal: WebhookPrincipal) -> Selected {
+    match principal {
+        WebhookPrincipal::Key(key) => Selected::Key(key),
+        WebhookPrincipal::UserTeam(user, team) => Selected::User {
+            user,
+            team: Some(team),
+            email: None,
+        },
+        WebhookPrincipal::ServiceAccount(sa) => Selected::ServiceAccount(sa),
+    }
+}
+
+impl<R: IdentityRepo, W: AuthWebhookClient, A: IdentityAlerts, C: Clock, G: IdGen>
+    ExternalAuthentication for IdentityAuth<R, W, A, C, G>
+{
+    fn trusted_header(&self, ctx: &RequestContext) -> Result<Option<Selection>, AuthError> {
+        if !ctx.trusted_peer {
+            return Ok(None);
+        }
+        let Some(provider) = self.directory.trusted_header() else {
+            return Ok(None);
+        };
+        let ProviderConfig::Oauth2Proxy(cfg) = &provider.config else {
+            return Ok(None);
+        };
+        let header = |name: &str| ctx.identity_headers.get(&name.to_ascii_lowercase());
+        let Some(user) = header(&cfg.user_id_header) else {
+            return Ok(None);
+        };
+        let user: UserId = user
+            .trim()
+            .parse()
+            .map_err(|_| AuthError::Unauthenticated)?;
+        let team: Option<TeamId> = cfg
+            .team_header
+            .as_deref()
+            .and_then(header)
+            .map(|team| team.trim().parse().map_err(|_| AuthError::Unauthenticated))
+            .transpose()?;
+        let email = cfg.email_header.as_deref().and_then(header).cloned();
+        Ok(Some(Selection {
+            method: AuthMethod::TrustedHeader {
+                provider: provider.row.id,
+            },
+            entity: Selected::User { user, team, email },
+        }))
+    }
+
+    fn webhook_mode(&self) -> Option<WebhookMode> {
+        let provider = self.provider()?;
+        match &provider.config {
+            ProviderConfig::AuthWebhook(cfg) => Some(cfg.mode),
+            _ => None,
+        }
+    }
+
+    async fn webhook(
+        &self,
+        creds: &Credentials,
+        ctx: &RequestContext,
+    ) -> Result<Selection, AuthError> {
+        let provider = self.provider().ok_or(AuthError::Unauthenticated)?;
+        let digest: [u8; 32] = Sha256::digest(creds.token().expose().as_bytes()).into();
+        let decision = match self.cached(&digest, self.clock.now()).await {
+            Some(decision) => decision,
+            None => self.ask(&provider, creds, ctx, digest).await?,
+        };
+        match decision {
+            Decision::Allow(entity) => Ok(Selection {
+                method: AuthMethod::Webhook {
+                    provider: provider.row.id,
+                },
+                entity,
+            }),
+            Decision::Deny => Err(AuthError::Unauthenticated),
+        }
+    }
+}
+
+/// [`WebhookCredentials`] over the credential service: the provider's `credential_id` holds the
+/// signing secret and `aux_credential_id` the optional mTLS identity. Webhook providers are
+/// platform-level, so both credentials are read from the snapshot's global scope.
+pub struct CredentialWebhookSecrets<R: CredentialRepo, E: Envelope, S: SecretResolver> {
+    service: Arc<CredentialService<R, E>>,
+    resolver: S,
+    snapshot: SnapshotHandle,
+}
+
+impl<R: CredentialRepo, E: Envelope, S: SecretResolver> CredentialWebhookSecrets<R, E, S> {
+    pub fn new(
+        service: Arc<CredentialService<R, E>>,
+        resolver: S,
+        snapshot: SnapshotHandle,
+    ) -> CredentialWebhookSecrets<R, E, S> {
+        CredentialWebhookSecrets {
+            service,
+            resolver,
+            snapshot,
+        }
+    }
+
+    async fn open(
+        &self,
+        p: &ProviderRow,
+        id: Option<CredentialId>,
+    ) -> Result<Option<CredentialPayload>, IdpError> {
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        let snap = self.snapshot.load();
+        let row: &CredentialRow = snap
+            .global
+            .credentials
+            .iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| {
+                tracing::error!(provider = %p.id, credential = %id, "webhook credential is not in the configuration snapshot");
+                IdpError::Unavailable
+            })?;
+        let payload = self.service.open(row).await.map_err(|error| {
+            tracing::error!(provider = %p.id, credential = %id, %error, "webhook credential could not be opened");
+            IdpError::Unavailable
+        })?;
+        Ok(Some(payload))
+    }
+
+    async fn plain(&self, field: &SecretField) -> Result<SecretValue, IdpError> {
+        match field {
+            SecretField::Inline(value) => Ok(value.clone()),
+            SecretField::Reference(reference) => {
+                self.resolver.resolve(reference).await.map_err(|error| {
+                    tracing::error!(%error, "webhook secret reference could not be resolved");
+                    IdpError::Unavailable
+                })
+            }
+        }
+    }
+}
+
+impl<R: CredentialRepo, E: Envelope, S: SecretResolver> WebhookCredentials
+    for CredentialWebhookSecrets<R, E, S>
+{
+    async fn hmac_key(&self, p: &ProviderRow) -> Result<SecretValue, IdpError> {
+        match self.open(p, p.credential_id).await? {
+            Some(CredentialPayload::IdentitySecret(payload)) => self.plain(&payload.secret).await,
+            _ => Err(IdpError::Unavailable),
+        }
+    }
+
+    async fn client_certificate(
+        &self,
+        p: &ProviderRow,
+    ) -> Result<Option<ClientCertificate>, IdpError> {
+        match self.open(p, p.aux_credential_id).await? {
+            None => Ok(None),
+            Some(CredentialPayload::TlsClient(payload)) => Ok(Some(ClientCertificate {
+                chain_pem: payload.certificate_pem,
+                key_pem: self.plain(&payload.private_key_pem).await?,
+            })),
+            Some(_) => Err(IdpError::Unavailable),
+        }
     }
 }

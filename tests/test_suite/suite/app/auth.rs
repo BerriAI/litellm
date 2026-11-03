@@ -18,7 +18,7 @@ use litellm_domain::authz::{
     Action, AdminResource, Caller, Decision, KeyScope, Role, RoleGrant, RoleScope, Target,
     authorize,
 };
-use litellm_domain::ids::{EventId, OrgId, UserId};
+use litellm_domain::ids::{ApiKeyId, EventId, OrgId, ServiceAccountId, UserId};
 use litellm_domain::keys::KeyHash;
 use litellm_domain::limits::{Budget, BudgetPeriod, LimitPolicy, LimitScope, ScopeKind};
 use litellm_domain::money::Money;
@@ -31,7 +31,9 @@ use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
 use litellm_infra_postgres::revision::{bump, read_all};
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_redis::{KeySpace, RedisClient, RedisConfig, RedisLimiter, RedisMode};
-use litellm_ports::auth::{AuthRepoError, PrincipalRecord, PrincipalRepo};
+use litellm_ports::auth::{
+    AuthRepoError, ExternalServiceAccount, ExternalUser, PrincipalRecord, PrincipalRepo,
+};
 use litellm_ports::clock::Clock;
 use litellm_ports::config::ConfigScope;
 use litellm_ports::keys::{Issued, KeyRepo};
@@ -75,6 +77,21 @@ impl PrincipalRepo for CountingRepo {
     async fn by_hash(&self, h: &KeyHash) -> Result<Option<PrincipalRecord>, AuthRepoError> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
         self.inner.by_hash(h).await
+    }
+
+    async fn by_key_id(&self, id: ApiKeyId) -> Result<Option<PrincipalRecord>, AuthRepoError> {
+        self.inner.by_key_id(id).await
+    }
+
+    async fn external_user(&self, id: UserId) -> Result<Option<ExternalUser>, AuthRepoError> {
+        self.inner.external_user(id).await
+    }
+
+    async fn external_service_account(
+        &self,
+        id: ServiceAccountId,
+    ) -> Result<Option<ExternalServiceAccount>, AuthRepoError> {
+        self.inner.external_service_account(id).await
     }
 
     async fn bootstrap_state(&self) -> Result<BootstrapState, AuthRepoError> {

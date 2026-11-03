@@ -383,10 +383,10 @@ where
             .collect()
     }
 
-    /// Step 3: adds the groups the platform `custom_sso_webhook` returns, but only those the
-    /// provider's mapping table names, so the webhook can select among configured mappings and
-    /// never grant anything of its own. A configured webhook that is unlicensed, unregistered or
-    /// failing refuses the login (`block_request`, §8.17.4).
+    /// Step 3: takes the `display_name` and adds the groups the platform `custom_sso_webhook`
+    /// returns, but only those the provider's mapping table names, so the webhook can select
+    /// among configured mappings and never grant anything of its own. A configured webhook that
+    /// is unlicensed, unregistered or failing refuses the login (`block_request`, §8.17.4).
     async fn enrich(
         &self,
         p: &LoadedProvider,
@@ -429,6 +429,9 @@ where
             .filter(|g| mapped.contains(g.as_str()) && !assertion.groups.contains(g));
         Ok(VerifiedAssertion {
             groups: assertion.groups.iter().cloned().chain(extra).collect(),
+            display_name: response
+                .display_name
+                .or_else(|| assertion.display_name.clone()),
             ..assertion.clone()
         })
     }

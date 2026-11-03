@@ -22,3 +22,7 @@ bytes.workspace = true
 http.workspace = true
 url.workspace = true
 hex.workspace = true
+litellm-domain.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true

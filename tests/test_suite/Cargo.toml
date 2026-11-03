@@ -79,6 +79,7 @@ litellm-license-signer.workspace = true
 ed25519-dalek.workspace = true
 base64.workspace = true
 hex.workspace = true
+hmac.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true
