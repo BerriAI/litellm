@@ -353,19 +353,24 @@ fn tools(
             "web_search" | "web_search_preview" if cx.target_model_caps.web_search => {
                 rec.unknown("tools", &tool.extra, &[])?;
                 rec.mapped("tools.web_search");
-                tools.push(messages::Tool {
-                    kind: Some(WEB_SEARCH_TOOL.to_owned()),
-                    name: Some("web_search".to_owned()),
-                    description: None,
-                    input_schema: None,
-                    cache_control: None,
-                    extra: Extra::new(),
-                });
+                tools.push(web_search_tool());
             }
             kind => rec.unsupported(&format!("tools.{kind}"))?,
         }
     }
     Ok(tools)
+}
+
+/// Anthropic's web search server tool.
+pub(super) fn web_search_tool() -> messages::Tool {
+    messages::Tool {
+        kind: Some(WEB_SEARCH_TOOL.to_owned()),
+        name: Some("web_search".to_owned()),
+        description: None,
+        input_schema: None,
+        cache_control: None,
+        extra: Extra::new(),
+    }
 }
 
 fn tool_choice(

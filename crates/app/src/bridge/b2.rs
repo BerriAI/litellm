@@ -139,7 +139,7 @@ fn items(
     Ok(items)
 }
 
-fn message_item(role: &str, content: &Value) -> Result<responses::Item, BridgeError> {
+pub(super) fn message_item(role: &str, content: &Value) -> Result<responses::Item, BridgeError> {
     Ok(responses::Item::Message(responses::Message {
         kind: Some("message".to_owned()),
         role: role.to_owned(),
@@ -295,7 +295,7 @@ fn assistant(
     Ok(())
 }
 
-fn output_text(text: &str) -> Value {
+pub(super) fn output_text(text: &str) -> Value {
     json!({"type": "output_text", "text": text, "annotations": []})
 }
 
@@ -432,7 +432,7 @@ fn text(
 }
 
 /// A Responses `text.format` of type `json_schema`: the chat schema object, flattened.
-fn text_format(format: &SchemaFormat) -> Result<Value, BridgeError> {
+pub(super) fn text_format(format: &SchemaFormat) -> Result<Value, BridgeError> {
     let mut converted = serde_json::Map::new();
     converted.insert("type".to_owned(), Value::from("json_schema"));
     converted.insert("name".to_owned(), Value::from(format.name.as_str()));

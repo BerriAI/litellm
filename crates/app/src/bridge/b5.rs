@@ -112,7 +112,10 @@ pub(super) fn common_fields(
     Ok(())
 }
 
-fn chat_message(role: &str, content: &chat::Content) -> Result<chat::Message, BridgeError> {
+pub(super) fn chat_message(
+    role: &str,
+    content: &chat::Content,
+) -> Result<chat::Message, BridgeError> {
     Ok(chat::Message {
         role: role.to_owned(),
         content: Nullable::Value(to_raw(content, "input.content")?),

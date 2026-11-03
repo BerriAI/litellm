@@ -1179,7 +1179,7 @@ pub(super) fn thinking(
 }
 
 /// Anthropic's smallest thinking budget; `max_tokens` must stay above the budget.
-const MIN_THINKING_BUDGET: u64 = 1024;
+pub(super) const MIN_THINKING_BUDGET: u64 = 1024;
 
 /// The requested thinking, removed (Lossy) where Anthropic would refuse the request: a forced
 /// tool choice, tool calls in history without any thinking block, or no room under
@@ -1218,10 +1218,15 @@ fn stop_sequences(stop: Option<&chat::Stop>, rec: &mut Recorder) -> Option<Vec<S
         chat::Stop::One(one) => vec![one.clone()],
         chat::Stop::Many(many) => many.clone(),
     };
+    Some(capped_stop(sequences, "stop", rec))
+}
+
+/// Stop sequences as Anthropic accepts them: the first four, Lossy past that.
+pub(super) fn capped_stop(sequences: Vec<String>, field: &str, rec: &mut Recorder) -> Vec<String> {
     if sequences.len() > MAX_STOP_SEQUENCES {
-        rec.lossy("stop");
-        return Some(sequences.into_iter().take(MAX_STOP_SEQUENCES).collect());
+        rec.lossy(field);
+        return sequences.into_iter().take(MAX_STOP_SEQUENCES).collect();
     }
-    rec.mapped("stop");
-    Some(sequences)
+    rec.mapped(field);
+    sequences
 }

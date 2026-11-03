@@ -2,11 +2,15 @@
 //! selection, and per bridge a pure request-direction conversion with its lossy-field report.
 
 pub mod b1;
+pub mod b10;
 pub mod b2;
 pub mod b3;
 pub mod b4;
 pub mod b5;
 pub mod b6;
+pub mod b7;
+pub mod b8;
+pub mod b9;
 mod lossy;
 mod select;
 
