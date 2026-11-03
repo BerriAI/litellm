@@ -374,6 +374,9 @@ async fn request_credential_failures_do_not_cool_down_the_shared_deployment() {
         let plain_deployment = rig
             .deployment(plain, STUB, closed_base(), PRICED_MODEL)
             .await;
+        rig.deployment(plain, STUB, closed_base(), PRICED_MODEL).await;
+        rig.deployment_with(own, STUB, closed_base(), PRICED_MODEL, &opt_in())
+            .await;
         rig.publish().await;
         let mut limited = upstream_failure(429);
         limited.class = litellm_domain::router::UpstreamErrorClass::RateLimited;
@@ -483,6 +486,55 @@ async fn the_price_version_carries_the_snapshots_override_revision() {
             .overrides
             .0;
         assert_eq!(overrides, 5);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn byok_bases_are_held_to_the_allowed_origins_and_cache_controls_pass() {
+    bounded(async {
+        use litellm_domain::router::policy::{ClientCredentials, ClientCredentialsMode, DeploymentParams};
+        let mut rig = Rig::open("inf_byok_base", Setup::default()).await;
+        byok_capability(&rig);
+        let group = rig.group("based", ModelGroupKind::Exact, quick(|_| {})).await;
+        rig.deployment_with(
+            group,
+            STUB,
+            closed_base(),
+            PRICED_MODEL,
+            &DeploymentParams {
+                clientside_credentials: Some(ClientCredentials {
+                    mode: ClientCredentialsMode::ApiKeyAndBase,
+                    allowed_origins: vec!["http://127.0.0.1:9".to_owned(), ".allowed.test".to_owned()],
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+        let keyed = rig.group("keyed", ModelGroupKind::Exact, quick(|_| {})).await;
+        rig.deployment_with(keyed, STUB, closed_base(), PRICED_MODEL, &opt_in()).await;
+        rig.publish().await;
+        let with_base = |model: &str, base: &str| {
+            serde_json::json!({"model": model, "messages": [{"role": "user", "content": "hi"}],
+                "litellm": {"credentials": {"api_key": "k", "api_base": base}}})
+        };
+        for base in ["http://127.0.0.1:9/v1", "https://eu.allowed.test/v1"] {
+            assert!(rig.call(with_base("based", base), &[]).await.is_ok(), "{base}");
+        }
+        let elsewhere = rig.call(with_base("based", "https://evil.example/v1"), &[]).await;
+        assert!(matches!(elsewhere, Err(AppError::InvalidRequest { .. })), "{elsewhere:?}");
+        let key_only = rig.call(with_base("keyed", "http://127.0.0.1:9/v1"), &[]).await;
+        assert!(matches!(key_only, Err(AppError::InvalidRequest { .. })), "{key_only:?}");
+        let controlled = rig
+            .call(
+                serde_json::json!({"model": "based", "messages": [{"role": "user", "content": "hi"}],
+                    "litellm": {"timeout": 30, "cache": {"no_store": true, "ttl": 60, "max_age": 30}}}),
+                &[],
+            )
+            .await;
+        assert!(controlled.is_ok(), "{controlled:?}");
         rig.close().await;
     })
     .await;
