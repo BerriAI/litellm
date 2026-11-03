@@ -399,7 +399,7 @@ pub(crate) struct Rig {
 }
 
 /// A port nothing listens on.
-pub(in crate::app) fn closed_port() -> u16 {
+pub(crate) fn closed_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -711,7 +711,7 @@ impl Rig {
     }
 
     /// `(operations, last attempt index)` of a request.
-    pub(in crate::app) async fn attempts(&self, request: RequestId) -> (i64, i32) {
+    pub(crate) async fn attempts(&self, request: RequestId) -> (i64, i32) {
         let row = sqlx::query!(
             r#"SELECT count(*) AS "ops!", count(DISTINCT period_anchor) AS "anchors!",
                       max(attempt_index) AS "last_attempt!"
@@ -1326,4 +1326,104 @@ impl litellm_ports::provider::MessagesProvider for StubMessages {
             litellm_ports::provider::Outcome::Stream(stream),
         )))
     }
+}
+
+/// What the HTTP-edge and model-listing suites need of this test world, without widening its
+/// fields.
+impl Rig {
+    pub(crate) fn services(&self) -> Arc<PipelineServices<Api>> {
+        Arc::clone(&self.svc)
+    }
+
+    pub(crate) fn health_view(&self) -> Arc<HealthView> {
+        Arc::clone(&self.health)
+    }
+
+    pub(crate) fn key_secret(&self) -> &SecretValue {
+        &self.stack.key.secret
+    }
+
+    pub(crate) fn org(&self) -> litellm_domain::ids::OrgId {
+        self.stack.fx.org
+    }
+
+    pub(crate) fn pools(&self) -> &litellm_infra_postgres::pools::PgPools {
+        &self.stack.pools
+    }
+
+    /// A gateway-wide exact group the caller's organization is not granted.
+    pub(crate) async fn ungranted_group(&self, name: &str) -> ModelGroupId {
+        self.group_granted(name, ModelGroupKind::Exact, GroupPolicy::default(), false)
+            .await
+    }
+
+    /// A private group of `org`; its deployments are added with [`Rig::deployment`].
+    pub(crate) async fn private_group(
+        &self,
+        org: litellm_domain::ids::OrgId,
+        name: &str,
+    ) -> ModelGroupId {
+        ModelFixture::group(
+            &self.stack.fx.h.pool,
+            Some(org),
+            name,
+            ModelGroupKind::Exact,
+            &GroupPolicy::default(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A second organization, not the caller's.
+    pub(crate) async fn other_org(&self) -> litellm_domain::ids::OrgId {
+        let ids =
+            litellm_test_suite::tenant::TenantFixture::insert_org_team_key(&self.stack.fx.h.pool)
+                .await
+                .unwrap();
+        litellm_domain::ids::OrgId::new(ids.org)
+    }
+
+    /// Announces a change of `org`'s private configuration; [`Rig::publish`] then waits for it.
+    pub(crate) async fn bump_org(&self, org: litellm_domain::ids::OrgId) {
+        let mut tx = self.stack.fx.h.pool.begin().await.unwrap();
+        bump(&mut tx, &ConfigScope::Org(org)).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    /// The next streaming call answers two chunks and then goes silent with the stream open.
+    pub(crate) fn stall_next_stream(&self) {
+        self.stub
+            .scripts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(vec![
+                delta(json!({"role": "assistant", "content": ""})),
+                delta(json!({"content": "hello"})),
+                Scripted::Stall,
+            ]);
+    }
+
+    /// The next non-streaming call is held at the provider until [`Rig::release_call`].
+    pub(crate) fn pause_next_call(&self) {
+        self.stub.pause.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn call_entered(&self) {
+        self.stub.entered.notified().await;
+    }
+
+    pub(crate) fn release_call(&self) {
+        self.stub.release.notify_one();
+    }
+
+    /// How many upstream streams were dropped, which is what cancelling the upstream amounts to.
+    pub(crate) fn upstream_streams_dropped(&self) -> usize {
+        self.stub.dropped.load(Ordering::SeqCst)
+    }
+}
+
+/// The base URL of a deployment an organization owns: organization-owned endpoints are checked
+/// at load time and may not name a loopback or private address.
+pub(crate) fn public_base() -> Url {
+    Url::parse("https://private-upstream.example.test/v1").unwrap()
 }

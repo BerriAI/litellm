@@ -39,6 +39,8 @@ use crate::support::{LogBuf, bounded};
 
 mod admission_http;
 mod error;
+mod inference;
+mod ops;
 
 type TestReloader = Reloader<PgSnapshotSource, PgCatalogStore, SystemClock>;
 

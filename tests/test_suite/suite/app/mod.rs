@@ -13,6 +13,7 @@ pub(crate) mod inference;
 mod jobs_p2;
 mod kek_rotation;
 mod keys;
+mod models;
 mod plugins;
 mod pricing;
 pub(crate) mod router;

@@ -6,4 +6,5 @@ pub mod auth;
 pub mod client_ip;
 pub mod error;
 pub mod inbound;
+pub mod inference;
 pub mod ops;
