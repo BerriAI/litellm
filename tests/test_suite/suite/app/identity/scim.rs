@@ -792,8 +792,8 @@ async fn scim_never_reactivates_a_disabled_user() {
         assert_eq!(rig.rows("users").await, users);
         assert_eq!(
             rig.audits("scim.user.reactivate_denied").await,
-            audits + 3,
-            "every refusal is audited"
+            audits + 1,
+            "one refusal per user and window is audited"
         );
 
         let admin_disabled = rig.user(&caller, "gone@example.test").await;
@@ -885,6 +885,11 @@ async fn merged_in_foreign_accounts_are_beyond_scim_reach() {
         .unwrap();
         rig.merge(carried, manual).await;
         let merged = rig.memberships(manual).await;
+        assert_eq!(
+            merged,
+            vec![],
+            "no role the provider granted came along with the merge"
+        );
         let members = body_of(rig.scim.get_group(&caller, &admins.to_string()).await);
         assert_eq!(
             members["members"].as_array().unwrap().len(),
@@ -2244,15 +2249,17 @@ async fn error_bodies_name_no_internals() {
     .await;
 }
 
-async fn replay(vendor: &str, test: &str, vars: &[&str]) {
+async fn replay(vendor: &str, test: &str) {
     let dir = fixture_path(&format!("scim/{vendor}_recorded"));
     if !dir.exists() {
-        if live::require(test, vars).unwrap().is_some() {
-            panic!(
-                "{test}: no recorded fixtures in {}; record them from the live tenant first",
-                dir.display()
-            );
-        }
+        let missing = format!("fixtures/scim/{vendor}_recorded");
+        live::evaluate(
+            live::mode().unwrap(),
+            test,
+            &[&missing],
+            live::skip_log().unwrap(),
+        )
+        .unwrap();
         return;
     }
     let rig = Rig::new(test).await;
@@ -2263,12 +2270,42 @@ async fn replay(vendor: &str, test: &str, vars: &[&str]) {
         .map(|e| e.unwrap().path())
         .collect();
     files.sort();
+    let mut last = String::new();
     for file in files {
         let recorded = read_json(&file).unwrap();
-        let reply = match recorded["method"].as_str().unwrap() {
-            "POST" => rig.scim.create_user(&caller, &recorded["body"]).await,
-            other => panic!("unsupported recorded method {other}"),
+        let path = recorded["path"].as_str().unwrap().replace("{last}", &last);
+        let (collection, id) = match path.trim_start_matches('/').split_once('/') {
+            Some((collection, id)) => (collection.to_owned(), id.to_owned()),
+            None => (path.trim_start_matches('/').to_owned(), String::new()),
         };
+        let body = &recorded["body"];
+        let reply = match (recorded["method"].as_str().unwrap(), collection.as_str()) {
+            ("POST", "Users") => rig.scim.create_user(&caller, body).await,
+            ("POST", "Groups") => rig.scim.create_group(&caller, body).await,
+            ("GET", "Users") if id.is_empty() => {
+                rig.scim.list_users(&caller, ListQuery::default()).await
+            }
+            ("GET", "Users") => rig.scim.get_user(&caller, &id).await,
+            ("PUT", "Users") => rig.scim.replace_user(&caller, &id, body).await,
+            ("PATCH", "Users") => rig.scim.patch_user(&caller, &id, body).await,
+            ("DELETE", "Users") => rig.scim.delete_user(&caller, &id).await,
+            ("GET", "Groups") if id.is_empty() => {
+                rig.scim.list_groups(&caller, ListQuery::default()).await
+            }
+            ("GET", "Groups") => rig.scim.get_group(&caller, &id).await,
+            ("PUT", "Groups") => rig.scim.replace_group(&caller, &id, body).await,
+            ("PATCH", "Groups") => rig.scim.patch_group(&caller, &id, body).await,
+            ("DELETE", "Groups") => rig.scim.delete_group(&caller, &id).await,
+            (method, other) => panic!("unsupported recorded request {method} {other}"),
+        };
+        if let Some(created) = reply
+            .as_ref()
+            .ok()
+            .and_then(|r| r.body.as_ref())
+            .and_then(|b| b["id"].as_str())
+        {
+            last = created.to_owned();
+        }
         assert_eq!(
             reply.map(|r| r.status),
             Ok(u16::try_from(recorded["status"].as_u64().unwrap()).unwrap()),
@@ -2281,24 +2318,246 @@ async fn replay(vendor: &str, test: &str, vars: &[&str]) {
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn recorded_okta_requests_replay() {
-    bounded(replay(
-        "okta",
-        "recorded_okta_requests_replay",
-        &["LITELLM_TEST_OKTA_ORG_URL", "LITELLM_TEST_OKTA_API_TOKEN"],
-    ))
-    .await;
+    bounded(replay("okta", "recorded_okta_requests_replay")).await;
 }
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn recorded_entra_requests_replay() {
-    bounded(replay(
-        "entra",
-        "recorded_entra_requests_replay",
-        &[
-            "LITELLM_TEST_ENTRA_TENANT_ID",
-            "LITELLM_TEST_ENTRA_CLIENT_SECRET",
-        ],
-    ))
+    bounded(replay("entra", "recorded_entra_requests_replay")).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn merge_drops_provider_grants_and_scopes_scim_links() {
+    bounded(async {
+        let rig = Rig::new("scim_merge_scope").await;
+        rig.grant(&FEATURES, json!({})).await;
+        let provider = rig
+            .provider_with(
+                Some(rig.org()),
+                json!({}),
+                Role::OrgAdmin,
+                ProviderMode::Active,
+            )
+            .await;
+        rig.verify_domain("example.test", rig.org()).await;
+        rig.map_scim_group(
+            provider,
+            "admins",
+            MappingTarget::Org(rig.org(), Role::OrgAdmin),
+            false,
+        )
+        .await;
+        let caller = rig.caller(provider).await;
+        let mut ids = Vec::new();
+        for (name, external) in [("s1", "e-s1"), ("s2", "e-s2"), ("t1", "e-t1")] {
+            let reply = rig
+                .scim
+                .create_user(
+                    &caller,
+                    &user_body(&format!("{name}@example.test"), Some(external)),
+                )
+                .await;
+            ids.push(user_id_of(&reply));
+        }
+        let (s1, s2, t1) = (ids[0], ids[1], ids[2]);
+        let manual = rig.fx.h.user("manual2@example.test", None).await;
+        sqlx::query!(
+            "UPDATE users SET home_org_id = $2 WHERE id = $1",
+            to_uuid(manual.ulid()),
+            to_uuid(rig.org().ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        let admins = rig.group(&caller, "admins", &[s1, s2]).await;
+        assert!(!rig.memberships(s1).await.is_empty() && !rig.memberships(s2).await.is_empty());
+
+        rig.merge(s1, t1).await;
+        rig.merge(s2, manual).await;
+
+        assert_eq!(
+            rig.memberships(t1).await,
+            vec![],
+            "a managed target keeps no IdP-granted role"
+        );
+        assert_eq!(
+            rig.memberships(manual).await,
+            vec![],
+            "a foreign target keeps no IdP-granted role"
+        );
+        assert_eq!(
+            rig.ids_by_external(&caller, "e-s1").await,
+            vec![t1.to_string()]
+        );
+        assert_eq!(
+            rig.ids_by_external(&caller, "e-s2").await,
+            Vec::<String>::new()
+        );
+        let links = sqlx::query_scalar!(
+            r#"SELECT (SELECT count(*) FROM scim_external_ids WHERE resource_id = $1)
+                    + (SELECT count(*) FROM scim_group_members WHERE user_id = $1) AS "n!""#,
+            to_uuid(manual.ulid())
+        )
+        .fetch_one(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            links, 0,
+            "no SCIM link follows a merge into a user the provider does not manage"
+        );
+        let group = body_of(rig.scim.get_group(&caller, &admins.to_string()).await);
+        assert_eq!(group["members"][0]["value"], json!(t1.to_string()));
+        assert_eq!(group["members"].as_array().unwrap().len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn reactivation_keeps_other_key_blocks() {
+    bounded(async {
+        let rig = Rig::new("scim_key_blocks").await;
+        rig.grant(&FEATURES, json!({})).await;
+        let caller = rig.caller(rig.org_provider().await).await;
+        let user = rig.user(&caller, "k@example.test").await;
+        let (held, plain) = (
+            rig.insert_key(user, rig.fx.team).await,
+            rig.insert_key(user, rig.fx.team).await,
+        );
+        sqlx::query!(
+            "UPDATE api_keys SET state = 'blocked', block_reasons = '{admin}' WHERE id = $1",
+            to_uuid(held.ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+
+        rig.scim
+            .delete_user(&caller, &user.to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            rig.key_state(plain).await,
+            ("blocked".to_owned(), vec!["owner_disabled".to_owned()])
+        );
+        rig.scim
+            .patch_user(&caller, &user.to_string(), &set_active(true))
+            .await
+            .unwrap();
+
+        assert_eq!(rig.key_state(plain).await, ("active".to_owned(), vec![]));
+        assert_eq!(
+            rig.key_state(held).await,
+            ("blocked".to_owned(), vec!["admin".to_owned()]),
+            "a key an administrator blocked stays blocked"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn concurrent_reactivations_take_exactly_one_seat() {
+    bounded(async {
+        let rig = Rig::new("scim_reactivation_seat").await;
+        let provider = rig.org_provider().await;
+        let mut parked = Vec::new();
+        for i in 0..5 {
+            let id = UserId::new(Ulid::new());
+            sqlx::query!(
+                "INSERT INTO users (id, email, status, home_org_id, managed_by_provider_id)
+                 VALUES ($1, $2, 'scim_deactivated', $3, $4)",
+                to_uuid(id.ulid()),
+                format!("parked{i}@example.test"),
+                to_uuid(rig.org().ulid()),
+                to_uuid(provider.ulid())
+            )
+            .execute(&rig.fx.h.pool)
+            .await
+            .unwrap();
+            parked.push(id);
+        }
+        let seats = rig.usage("users").await;
+        rig.grant(&FEATURES, json!({"max_users": seats + 1})).await;
+        let caller = rig.caller(provider).await;
+
+        let results = join_all(parked.iter().map(|user| {
+            let (rig, caller) = (&rig, &caller);
+            async move {
+                rig.scim
+                    .patch_user(caller, &user.to_string(), &set_active(true))
+                    .await
+            }
+        }))
+        .await;
+
+        let ok = results.iter().filter(|r| r.is_ok()).count();
+        let refused: Vec<_> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+        assert_eq!((ok, refused.len()), (1, 4));
+        assert!(
+            refused
+                .iter()
+                .all(|e| e.status == 403 && e.detail == "license_limit_exceeded")
+        );
+        assert_eq!(rig.usage("users").await, seats + 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn put_without_active_keeps_the_current_state() {
+    bounded(async {
+        let rig = Rig::new("scim_put_active").await;
+        rig.grant(&FEATURES, json!({})).await;
+        let caller = rig.caller(rig.org_provider().await).await;
+        let without_active = |name: &str| json!({"schemas": [USER_SCHEMA], "userName": name});
+        let (active, parked, disabled) = (
+            rig.user(&caller, "a@example.test").await,
+            rig.user(&caller, "p@example.test").await,
+            rig.user(&caller, "d@example.test").await,
+        );
+        rig.scim
+            .delete_user(&caller, &parked.to_string())
+            .await
+            .unwrap();
+        sqlx::query!(
+            "UPDATE users SET status = 'disabled' WHERE id = $1",
+            to_uuid(disabled.ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        let seats = rig.usage("users").await;
+
+        for (user, name, expected) in [
+            (active, "a@example.test", "active"),
+            (parked, "p@example.test", "scim_deactivated"),
+            (disabled, "d@example.test", "disabled"),
+        ] {
+            let reply = rig
+                .scim
+                .replace_user(&caller, &user.to_string(), &without_active(name))
+                .await;
+            assert_eq!(reply.unwrap().status, 200, "{name}");
+            assert_eq!(rig.status(user).await, expected, "{name}");
+        }
+        assert_eq!(rig.usage("users").await, seats, "no seat moved");
+        let explicit = rig
+            .scim
+            .replace_user(
+                &caller,
+                &disabled.to_string(),
+                &user_body("d@example.test", None),
+            )
+            .await;
+        assert_eq!(
+            failure(explicit).status,
+            409,
+            "an explicit active = true is still refused"
+        );
+    })
     .await;
 }

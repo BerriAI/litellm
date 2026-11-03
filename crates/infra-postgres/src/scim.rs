@@ -349,6 +349,43 @@ async fn fetch_group(
     }))
 }
 
+/// Takes the provider's change-guard row `FOR UPDATE`, creating it first. Every write that can
+/// touch the guard takes it before any user or group row, and users in id order, so concurrent
+/// writes cannot deadlock.
+async fn lock_guard(conn: &mut PgConnection, provider: Uuid) -> Result<(), ScimRepoError> {
+    sqlx::query!(
+        "INSERT INTO scim_change_guard (provider_id) VALUES ($1) ON CONFLICT DO NOTHING",
+        provider
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
+    sqlx::query_scalar!(
+        "SELECT provider_id FROM scim_change_guard WHERE provider_id = $1 FOR UPDATE",
+        provider
+    )
+    .fetch_one(conn)
+    .await
+    .map_err(db)
+    .map(drop)
+}
+
+/// Locks the users in id order.
+async fn lock_users(
+    conn: &mut PgConnection,
+    users: &BTreeSet<UserId>,
+) -> Result<(), ScimRepoError> {
+    let ids: Vec<Uuid> = users.iter().map(|u| to_uuid(u.ulid())).collect();
+    sqlx::query_scalar!(
+        "SELECT id FROM users WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+        &ids
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(db)
+    .map(drop)
+}
+
 /// Admits `affected` destructive operations through the provider's change guard. A trip is
 /// recorded (`tripped_at`, one `identity` alert per provider and UTC hour) and returned as
 /// `GuardTripped`; the caller commits so the trip survives, having written nothing else yet.
@@ -362,13 +399,7 @@ async fn admit(
         return Ok(());
     }
     let provider = to_uuid(ctx.provider.ulid());
-    sqlx::query!(
-        "INSERT INTO scim_change_guard (provider_id) VALUES ($1) ON CONFLICT DO NOTHING",
-        provider
-    )
-    .execute(&mut *conn)
-    .await
-    .map_err(db)?;
+    lock_guard(conn, provider).await?;
     let row = sqlx::query!(
         r#"SELECT buckets,
                   (extract(epoch from approved_until) * 1000000)::bigint AS "approved_us?"
@@ -838,23 +869,38 @@ async fn update_user_in(
     guard: &GuardRequest,
 ) -> Result<ScimUserRow, ScimRepoError> {
     let uuid = to_uuid(id.ulid());
+    if change.active == Some(false) {
+        lock_guard(conn, to_uuid(ctx.provider.ulid())).await?;
+    }
     lock_user(conn, ctx, uuid).await?;
     let current = fetch_user(conn, ctx, uuid)
         .await?
         .ok_or(ScimRepoError::NotFound)?;
     if change.active == Some(true) && current.status == UserStatus::Disabled {
-        let details =
-            json!({"provider": ctx.provider.to_string(), "refused": "reactivate_disabled"});
-        audit_scim(
-            conn,
-            audit,
-            "scim.user.reactivate_denied",
-            "user",
+        let recent = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM audit_log
+                               WHERE action = 'scim.user.reactivate_denied' AND target_id = $1
+                                 AND at > now() - $2::bigint * interval '1 second') AS "recent!""#,
             id.to_string(),
-            ctx.owner_org,
-            &details,
+            i64::from(ctx.guard.window_s)
         )
-        .await?;
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db)?;
+        if !recent {
+            let details =
+                json!({"provider": ctx.provider.to_string(), "refused": "reactivate_disabled"});
+            audit_scim(
+                conn,
+                audit,
+                "scim.user.reactivate_denied",
+                "user",
+                id.to_string(),
+                ctx.owner_org,
+                &details,
+            )
+            .await?;
+        }
         return Err(ScimRepoError::Disabled);
     }
     let deactivating = change.active == Some(false) && current.status == UserStatus::Active;
@@ -951,6 +997,7 @@ async fn deactivate_user_in(
     guard: &GuardRequest,
 ) -> Result<(), ScimRepoError> {
     let uuid = to_uuid(id.ulid());
+    lock_guard(conn, to_uuid(ctx.provider.ulid())).await?;
     lock_user(conn, ctx, uuid).await?;
     let current = fetch_user(conn, ctx, uuid)
         .await?
@@ -986,6 +1033,7 @@ impl PgScimRepo {
     ) -> Result<ScimGroupRow, ScimRepoError> {
         let uuid = to_uuid(id.ulid());
         let provider = to_uuid(ctx.provider.ulid());
+        lock_guard(conn, provider).await?;
         lock_group(conn, ctx, uuid).await?;
         let current = fetch_group(conn, ctx, uuid)
             .await?
@@ -1003,6 +1051,13 @@ impl PgScimRepo {
                 .filter(|name| *name != current.display_name),
         };
         check_members(conn, ctx, &effective.add).await?;
+        let touched_users: BTreeSet<UserId> = effective
+            .add
+            .iter()
+            .chain(&effective.remove)
+            .copied()
+            .collect();
+        lock_users(conn, &touched_users).await?;
         admit(
             conn,
             ctx,
@@ -1097,10 +1152,12 @@ impl PgScimRepo {
         guard: &GuardRequest,
     ) -> Result<(), ScimRepoError> {
         let uuid = to_uuid(id.ulid());
+        lock_guard(conn, to_uuid(ctx.provider.ulid())).await?;
         lock_group(conn, ctx, uuid).await?;
         let current = fetch_group(conn, ctx, uuid)
             .await?
             .ok_or(ScimRepoError::NotFound)?;
+        lock_users(conn, &current.members).await?;
         let removed = GroupChange {
             remove: current.members.clone(),
             ..GroupChange::default()
@@ -1163,7 +1220,7 @@ impl PgScimRepo {
 impl ScimRepo for PgScimRepo {
     async fn token_lookup(&self, hash: &[u8; 32]) -> Result<Option<ScimTokenRow>, ScimRepoError> {
         let row = sqlx::query!(
-            r#"SELECT t.id, t.provider_id, t.token_hash,
+            r#"SELECT t.id, t.provider_id,
                       (extract(epoch from t.expires_at) * 1000000)::bigint AS "expires_us!",
                       t.revoked_at IS NOT NULL AS "revoked!",
                       t.allowed_cidrs::text[] AS "allowed_cidrs?"
@@ -1178,11 +1235,9 @@ impl ScimRepo for PgScimRepo {
         let Some(row) = row else {
             return Ok(None);
         };
-        let token_hash: [u8; 32] = row.token_hash.as_slice().try_into().map_err(db)?;
         let found = ScimTokenRow {
             id: ScimTokenId::new(from_uuid(row.id)),
             provider: IdentityProviderId::new(from_uuid(row.provider_id)),
-            token_hash,
             expires_at: micros(row.expires_us)?,
             revoked: row.revoked,
             allowed_cidrs: cidrs(row.allowed_cidrs).map_err(db)?,

@@ -868,7 +868,6 @@ pub trait UserIdentityRepo: Send + Sync {
 pub struct ScimTokenRow {
     pub id: ScimTokenId,
     pub provider: IdentityProviderId,
-    pub token_hash: [u8; 32],
     pub expires_at: Timestamp,
     pub revoked: bool,
     pub allowed_cidrs: Option<Vec<IpNet>>,

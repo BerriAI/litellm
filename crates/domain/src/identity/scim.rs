@@ -252,7 +252,14 @@ fn name_object_display(body: &Value) -> Option<String> {
 
 /// A User resource of a POST or PUT body. `displayName` falls back to the `name` object, and
 /// every attribute the gateway does not store is ignored.
+/// A User resource of a POST body: an absent `active` means `true`.
 pub fn parse_user(body: &Value) -> Result<ScimUser, ScimError> {
+    parse_user_with(body, true)
+}
+
+/// A User resource of a PUT body: an absent `active` keeps `default_active`, the current state,
+/// so a push that omits it neither reactivates nor deactivates.
+pub fn parse_user_with(body: &Value, default_active: bool) -> Result<ScimUser, ScimError> {
     if !has_schema(body, USER_SCHEMA) {
         return Err(ScimError::InvalidValue);
     }
@@ -275,7 +282,7 @@ pub fn parse_user(body: &Value) -> Result<ScimUser, ScimError> {
         .filter(|v| !v.is_null())
         .map(bool_of)
         .transpose()?
-        .unwrap_or(true);
+        .unwrap_or(default_active);
     Ok(ScimUser {
         user_name,
         external_id,

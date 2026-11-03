@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, user_id, org_id, team_id, project_id, role FROM memberships\n          WHERE user_id = ANY($1)",
+  "query": "SELECT id, user_id, org_id, team_id, project_id, role,\n                (granted_by_provider_id IS NOT NULL) AS \"by_provider!\" FROM memberships\n          WHERE user_id = ANY($1)",
   "describe": {
     "columns": [
       {
@@ -32,6 +32,11 @@
         "ordinal": 5,
         "name": "role",
         "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "by_provider!",
+        "type_info": "Bool"
       }
     ],
     "parameters": {
@@ -45,8 +50,9 @@
       false,
       true,
       true,
-      false
+      false,
+      null
     ]
   },
-  "hash": "998fd4b068250cfa63320132259f2f9e403448d31b108ca93f4b6cfbaeb212e2"
+  "hash": "8fac57483c50f7daa71af6fc22e92d3da02efe47526a6b1d00cf291b8702af8b"
 }

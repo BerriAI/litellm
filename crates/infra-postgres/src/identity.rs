@@ -1899,7 +1899,8 @@ async fn move_memberships(
     into: Uuid,
 ) -> Result<(u64, u64, BTreeSet<OrgId>), MergeError> {
     let rows = sqlx::query!(
-        "SELECT id, user_id, org_id, team_id, project_id, role FROM memberships
+        "SELECT id, user_id, org_id, team_id, project_id, role,
+                (granted_by_provider_id IS NOT NULL) AS \"by_provider!\" FROM memberships
           WHERE user_id = ANY($1)",
         &[from, into][..]
     )
@@ -1921,7 +1922,16 @@ async fn move_memberships(
     let (source, target) = (held_by(from)?, held_by(into)?);
     let mut keep = Vec::new();
     let mut drop_ids = Vec::new();
+    let provider_granted: BTreeSet<Uuid> = rows
+        .iter()
+        .filter(|r| r.by_provider)
+        .map(|r| r.id)
+        .collect();
     for (row, role) in &source {
+        if provider_granted.contains(&row.0) {
+            drop_ids.push(row.0);
+            continue;
+        }
         match target.iter().find(|(other, _)| key(other) == key(row)) {
             Some((other, other_role)) if role_rank(*role) < role_rank(*other_role) => {
                 drop_ids.push(other.0);
@@ -2003,8 +2013,10 @@ async fn move_scim_and_invitations(
     into: Uuid,
 ) -> Result<(), MergeError> {
     sqlx::query!(
-        "UPDATE scim_external_ids SET resource_id = $2
-          WHERE resource_type = 'User' AND resource_id = $1",
+        "UPDATE scim_external_ids e SET resource_id = $2
+          WHERE e.resource_type = 'User' AND e.resource_id = $1
+            AND EXISTS (SELECT 1 FROM users t
+                         WHERE t.id = $2 AND t.managed_by_provider_id = e.provider_id)",
         from,
         into
     )
@@ -2012,8 +2024,18 @@ async fn move_scim_and_invitations(
     .await
     .map_err(merge_db)?;
     sqlx::query!(
+        "DELETE FROM scim_external_ids WHERE resource_type = 'User' AND resource_id = $1",
+        from
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(merge_db)?;
+    sqlx::query!(
         "INSERT INTO scim_group_members (group_id, user_id)
-         SELECT group_id, $2 FROM scim_group_members WHERE user_id = $1
+         SELECT m.group_id, $2 FROM scim_group_members m
+           JOIN scim_groups g ON g.id = m.group_id
+           JOIN users t ON t.id = $2 AND t.managed_by_provider_id = g.provider_id
+          WHERE m.user_id = $1
          ON CONFLICT DO NOTHING",
         from,
         into
