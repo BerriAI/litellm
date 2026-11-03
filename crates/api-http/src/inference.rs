@@ -101,7 +101,7 @@ impl<A: ApiAuthentication + 'static> Http<A> {
             .await?)
     }
 
-    fn context(
+    pub(crate) fn context(
         &self,
         parts: &Parts,
         route: &str,
@@ -208,7 +208,7 @@ fn alias_route<E: CallEndpoint, A: ApiAuthentication + 'static>(
 
 /// The ids a client may send: its own request id (kept as a correlation field only) and the
 /// W3C trace context. A value that is not valid is ignored, never an error.
-struct ClientIds {
+pub(crate) struct ClientIds {
     client_request_id: Option<String>,
     traceparent: Option<String>,
     tracestate: Option<String>,
@@ -285,7 +285,7 @@ fn joined_tracestate(headers: &HeaderMap) -> Option<String> {
 }
 
 /// One request's identity at the edge: the id the service generated and what the client sent.
-struct Entry {
+pub(crate) struct Entry {
     request_id: RequestId,
     ids: ClientIds,
 }
@@ -321,14 +321,19 @@ impl Entry {
 
 /// Runs `work` under the span of a new request and stamps its response with the id the service
 /// generated for it.
-pub(crate) async fn traced<A: ApiAuthentication>(
+pub(crate) async fn traced<A, F, Fut>(
     http: &Http<A>,
     headers: &HeaderMap,
     route: &str,
-    work: impl Future<Output = Response>,
-) -> Response {
-    let entry = Entry::begin(http, headers);
-    let response = work.instrument(entry.span(route)).await;
+    work: F,
+) -> Response
+where
+    A: ApiAuthentication,
+    F: FnOnce(Arc<Entry>) -> Fut,
+    Fut: Future<Output = Response>,
+{
+    let entry = Arc::new(Entry::begin(http, headers));
+    let response = work(Arc::clone(&entry)).instrument(entry.span(route)).await;
     entry.stamp(response)
 }
 
@@ -460,20 +465,18 @@ async fn serve<E: CallEndpoint, A: ApiAuthentication + 'static>(
     path_model: Option<String>,
 ) -> Response {
     let (parts, body) = req.into_parts();
-    let entry = Entry::begin(&http, &parts.headers);
-    let span = entry.span(route.pattern);
-    let response = call::<E, A>(&http, &entry, route, path_model, parts, body)
-        .instrument(span)
-        .await;
-    entry.stamp(response)
+    traced(&http, &parts.headers, route.pattern, |entry| {
+        call::<E, A>(&http, entry, route, path_model, &parts, body)
+    })
+    .await
 }
 
 async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
     http: &Http<A>,
-    entry: &Entry,
+    entry: Arc<Entry>,
     route: Route,
     path_model: Option<String>,
-    parts: Parts,
+    parts: &Parts,
     body: Body,
 ) -> Response {
     let Some(in_flight) = http.edge.drain.enter() else {
@@ -484,7 +487,7 @@ async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
         Ok(None) => return fail(&AppError::Auth(AuthError::Unauthenticated), route.protocol),
         Err(error) => return fail(&AppError::Auth(error), route.protocol),
     };
-    let ctx = match http.context(&parts, route.pattern) {
+    let ctx = match http.context(parts, route.pattern) {
         Ok(ctx) => ctx,
         Err(error) => return fail(&error, route.protocol),
     };
@@ -619,7 +622,7 @@ async fn list_models<A: ApiAuthentication + 'static>(
     req: Request,
 ) -> Response {
     let (parts, _) = req.into_parts();
-    traced(&http, &parts.headers, MODELS_PATH, async {
+    traced(&http, &parts.headers, MODELS_PATH, |_| async {
         let principal = match http.authenticate(&parts, MODELS_PATH).await {
             Ok(principal) => principal,
             Err(error) => return fail(&error, ErrorProtocol::OpenAi),
@@ -639,7 +642,7 @@ async fn get_model<A: ApiAuthentication + 'static>(
     req: Request,
 ) -> Response {
     let (parts, _) = req.into_parts();
-    traced(&http, &parts.headers, MODEL_PATH, async {
+    traced(&http, &parts.headers, MODEL_PATH, |_| async {
         let principal = match http.authenticate(&parts, MODEL_PATH).await {
             Ok(principal) => principal,
             Err(error) => return fail(&error, ErrorProtocol::OpenAi),
@@ -672,7 +675,7 @@ async fn event_logging<A: ApiAuthentication + 'static>(
 ) -> Response {
     let (parts, body) = req.into_parts();
     let protocol = ErrorProtocol::Anthropic;
-    traced(&http, &parts.headers, EVENT_LOGGING_PATH, async {
+    traced(&http, &parts.headers, EVENT_LOGGING_PATH, |_| async {
         let ctx = match http.context(&parts, EVENT_LOGGING_PATH) {
             Ok(ctx) => ctx,
             Err(error) => return fail(&error, protocol),

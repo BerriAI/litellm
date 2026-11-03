@@ -341,3 +341,41 @@ async fn x_litellm_fields_from_catalog() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn listed_wildcard_models_are_requestable() {
+    bounded(async {
+        let mut rig = Rig::open("models_requestable", Setup::default()).await;
+        let group = rig
+            .wildcard(
+                "mx/*",
+                wildcard(Discover::Catalog, UnknownModelPolicy::CatalogOnly, &[]),
+            )
+            .await;
+        rig.deployment(group, "mistral", closed_base(), "{capture}")
+            .await;
+        rig.publish().await;
+        let p = principal(&rig).await;
+        let service = models(&rig);
+
+        let snapshot = rig.services().snapshot.load();
+        let catalog = snapshot.catalog.as_deref().unwrap();
+        assert!(
+            catalog.entry("mistral-small-latest").is_none()
+                && catalog.entry("mistral/mistral-small-latest").is_some(),
+            "the catalog spells this model only behind its provider"
+        );
+        let listed = service.list(&p, false).await.unwrap().data;
+        let id = "mx/mistral-small-latest";
+        assert!(ids(&listed).contains(id));
+        assert!(service.get(&p, id, false).await.is_ok());
+        let served = rig.call(crate::app::inference::rig::chat(id), &[]).await;
+        assert!(
+            !matches!(served, Err(AppError::ModelNotFound)),
+            "a listed model is a model the pipeline accepts: {served:?}"
+        );
+        rig.close().await;
+    })
+    .await;
+}

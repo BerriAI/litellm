@@ -29,9 +29,11 @@ use litellm_app::ops::edge::{EventLogGate, EventLogThrottle, SharedStatus};
 use litellm_app::ops::{Readiness, ReadinessConfig, ReadinessHandle, ReadinessWriter};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::ids::{DeploymentId, RequestId};
+use litellm_domain::ratelimit::LimitCheck;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_redis::{KeySpace, RedisClient, RedisConfig, RedisLimiter, RedisMode};
+use litellm_ports::limits::{AuthFailureScope, RateLimiter};
 use litellm_test_suite::redis::TestRedis;
 use litellm_test_suite::spans::SpanCapture;
 use litellm_test_suite::tenant::GroupPolicy;
@@ -42,7 +44,6 @@ use tower::ServiceExt;
 use super::send;
 use crate::app::admission::e2e::Setup;
 use crate::app::inference::rig::{Rig, STUB, chat, closed_base, closed_port, public_base};
-use crate::infra_redis::limiter::connect;
 use crate::support::bounded;
 
 const PRICED_MODEL: &str = "gpt-4o";
@@ -59,7 +60,6 @@ pub(super) struct Site {
     pub(super) readiness_writer: ReadinessWriter,
     gate: Arc<dyn EventLogGate>,
     shared: Arc<SharedStatus>,
-    _redis: TestRedis,
 }
 
 pub(super) fn edge(
@@ -104,8 +104,8 @@ fn throttle(redis: &TestRedis, client: RedisClient, per_minute: u64) -> Arc<dyn 
 impl Site {
     pub(super) async fn open(case: &str, setup: Setup, event_log_per_minute: u64) -> Site {
         let rig = Rig::open(case, setup).await;
-        let redis = TestRedis::new(&format!("{case}-evlog")).unwrap();
-        let gate = throttle(&redis, connect(&redis).await, event_log_per_minute);
+        let gate: Arc<dyn EventLogGate> =
+            Arc::new(EventLogThrottle::new(rig.limiter(), event_log_per_minute));
         let (readiness_writer, readiness) = Readiness::new(
             ReadinessConfig {
                 config_deadline: Duration::from_secs(120),
@@ -141,7 +141,6 @@ impl Site {
             readiness_writer,
             gate,
             shared,
-            _redis: redis,
         }
     }
 
@@ -499,6 +498,46 @@ async fn event_logging_is_limited_per_ip() {
         );
         assert_eq!(json_of(&body)["error"]["type"], "rate_limit_error");
         assert!(headers.contains_key(header::RETRY_AFTER));
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn event_logging_saturation_does_not_throttle_authentication() {
+    bounded(async {
+        let site = Site::open("http_event_auth", Setup::default(), 25).await;
+        for _ in 0..25 {
+            let req = request("POST", EVENT_LOGGING, None, Body::from("{}"));
+            assert_eq!(send(&site.app, req).await.0, StatusCode::OK);
+        }
+        let limited = request("POST", EVENT_LOGGING, None, Body::from("{}"));
+        assert_eq!(
+            send(&site.app, limited).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let auth_failures = AuthFailureScope::Ip(PEER.ip());
+        assert_eq!(
+            site.rig
+                .limiter()
+                .hit_counter(&auth_failures, 19)
+                .await
+                .unwrap(),
+            LimitCheck::Admit,
+            "event_logging requests are not counted as authentication failures of the IP"
+        );
+        let mut wrong = site.key().to_owned();
+        wrong.pop();
+        wrong.push(if site.key().ends_with('a') { 'b' } else { 'a' });
+        for _ in 0..3 {
+            let req = post_json(CHAT, Some(&wrong), &chat("alpha"));
+            assert_eq!(
+                send(&site.app, req).await.0,
+                StatusCode::UNAUTHORIZED,
+                "a wrong key is still a 401, never the throttle of event_logging"
+            );
+        }
         site.close().await;
     })
     .await;

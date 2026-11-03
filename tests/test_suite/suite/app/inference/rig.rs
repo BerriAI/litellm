@@ -1427,3 +1427,10 @@ impl Rig {
 pub(crate) fn public_base() -> Url {
     Url::parse("https://private-upstream.example.test/v1").unwrap()
 }
+
+impl Rig {
+    /// The limiter the authenticator and admission count on.
+    pub(crate) fn limiter(&self) -> Arc<RedisLimiter> {
+        Arc::clone(&self.stack.limiter)
+    }
+}

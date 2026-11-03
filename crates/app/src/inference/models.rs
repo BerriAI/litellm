@@ -24,7 +24,7 @@ use serde::Serialize;
 
 use crate::admission::AdmissionFailure;
 use crate::auth::{Principal, resolve_requested_model};
-use crate::catalog::lookup;
+use crate::catalog::{lookup, prices_capture};
 use crate::config::{Snapshot, SnapshotHandle};
 use crate::error::AppError;
 use crate::router::{group_deployments, group_row};
@@ -175,10 +175,7 @@ impl<D: DiscoveryRepo> Models<D> {
             .group()
             .and_then(|group| group_row(&snapshot, p, group))
             .ok_or(AppError::ModelNotFound)?;
-        let settings = group
-            .settings
-            .as_ref()
-            .ok_or(AppError::ModelUnavailable { group: group.id })?;
+        let settings = group.settings.as_ref().ok_or(AppError::ModelNotFound)?;
         let captured = match resolution {
             Resolution::Resolved(resolved) => resolved.captured,
             Resolution::Unavailable(_) | Resolution::NotFound => None,
@@ -352,7 +349,7 @@ fn servable(
     policy.unknown_model_policy == UnknownModelPolicy::AllowUnpriced
         || deployments
             .iter()
-            .any(|deployment| catalog_entry(snapshot, deployment, Some(model)).is_some())
+            .any(|deployment| prices_capture(snapshot.catalog.as_deref(), deployment, model))
 }
 
 /// The `{capture}` of `template` that yields `upstream`; `None` when it does not fit or the
@@ -414,7 +411,7 @@ fn expand_wildcard(
                 .flatten()
                 .filter(|model| {
                     policy.unknown_model_policy == UnknownModelPolicy::AllowUnpriced
-                        || catalog_entry(view.snapshot, deployment, Some(model)).is_some()
+                        || prices_capture(view.snapshot.catalog.as_deref(), deployment, model)
                 })
                 .cloned();
             listed
