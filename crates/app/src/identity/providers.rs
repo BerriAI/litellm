@@ -977,7 +977,7 @@ fn org_target(org: OrgId) -> Target {
     }
 }
 
-fn actor_user(actor: &Actor) -> Option<UserId> {
+pub(super) fn actor_user(actor: &Actor) -> Option<UserId> {
     match actor.subject.caller {
         Caller::Session { user }
         | Caller::Key {

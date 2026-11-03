@@ -301,3 +301,79 @@ pub fn normalize_login_name(raw: &str) -> String {
         .take(MAX_LOGIN_NAME_CHARS)
         .collect()
 }
+
+/// Where an organization e-mail domain claim stands (`org_email_domains.status`). A domain is
+/// held by one organization while its claim is `Pending` or `Verified`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClaimStatus {
+    Pending,
+    Verified,
+    Revoked,
+}
+
+persisted_names!(ClaimStatus, name, {
+    Pending => "pending",
+    Verified => "verified",
+    Revoked => "revoked",
+});
+
+const DOMAIN_MAX_LEN: usize = 253;
+const LABEL_MAX_LEN: usize = 63;
+
+/// The one form of an e-mail domain that claims, verification and JIT lookups compare: IDNA
+/// processed lowercase ASCII (punycode for Unicode labels) without a trailing dot, at least two
+/// labels, a letters-only top-level label (the `org_email_domains.domain` CHECK). Anything that
+/// is not a plain DNS name (IP literals, ports, percent escapes, empty labels) is `None`.
+pub fn normalize_domain(raw: &str) -> Option<String> {
+    let name = raw.strip_suffix('.').unwrap_or(raw);
+    if !name
+        .chars()
+        .all(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return None;
+    }
+    let url::Host::Domain(ascii) = url::Host::parse(name).ok()? else {
+        return None;
+    };
+    claimable(&ascii).then_some(ascii)
+}
+
+fn claimable(ascii: &str) -> bool {
+    let labels: Vec<&str> = ascii.split('.').collect();
+    let label_ok = |label: &&str| {
+        (1..=LABEL_MAX_LEN).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    let tld_ok = labels
+        .last()
+        .is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_lowercase()));
+    ascii.len() <= DOMAIN_MAX_LEN && labels.len() >= 2 && labels.iter().all(label_ok) && tld_ok
+}
+
+/// The [`normalize_domain`] form of the part after the last `@`; `None` without a local part.
+pub fn email_domain_of(email: &str) -> Option<String> {
+    email_domain(email).and_then(normalize_domain)
+}
+
+const CHALLENGE_LABEL: &str = "_litellm-verify";
+const CHALLENGE_PREFIX: &str = "litellm-verify=";
+
+/// The DNS name whose TXT record proves control of `domain` (a [`normalize_domain`] form).
+pub fn domain_challenge_name(domain: &str) -> String {
+    format!("{CHALLENGE_LABEL}.{domain}")
+}
+
+/// The TXT value that carries `token`.
+pub fn domain_challenge_value(token: &str) -> String {
+    format!("{CHALLENGE_PREFIX}{token}")
+}
+
+/// Whether one of the TXT values at the challenge name is exactly the challenge value of `token`.
+pub fn domain_challenge_met(txt_values: &[String], token: &str) -> bool {
+    let expected = domain_challenge_value(token);
+    !token.is_empty() && txt_values.contains(&expected)
+}

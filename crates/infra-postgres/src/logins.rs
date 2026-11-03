@@ -6,7 +6,9 @@ use std::collections::BTreeSet;
 use std::str::FromStr;
 
 use litellm_domain::authz::{Role, RoleGrant, RoleScope};
-use litellm_domain::identity::login::{InvitationMatch, LinkedUser, LoginPlan, UserStatus};
+use litellm_domain::identity::login::{
+    InvitationMatch, LinkedUser, LoginPlan, UserStatus, email_domain_of,
+};
 use litellm_domain::identity::mapping::{GrantTarget, RoleDiff};
 use litellm_domain::ids::{
     IdentityProviderId, InvitationId, MembershipId, OrgId, ProjectId, TeamId, UserId,
@@ -246,13 +248,6 @@ fn grant_label(target: &GrantTarget) -> String {
     }
 }
 
-fn email_domain(email: &str) -> Option<String> {
-    email
-        .rsplit_once('@')
-        .map(|(_, domain)| domain.to_lowercase())
-        .filter(|domain| !domain.is_empty())
-}
-
 fn role_of(name: &str) -> Result<Role, IdentityRepoError> {
     Role::from_str(name).map_err(persistence)
 }
@@ -277,7 +272,7 @@ impl PgLoginRepo {
         .fetch_optional(&self.auth)
         .await
         .map_err(persistence)?;
-        let verified_domain_org = match email.and_then(email_domain) {
+        let verified_domain_org = match email.and_then(email_domain_of) {
             Some(domain) => sqlx::query_scalar!(
                 "SELECT org_id FROM org_email_domains WHERE domain = $1 AND status = 'verified'",
                 domain
@@ -567,7 +562,7 @@ async fn create_jit_user(
         .as_deref()
         .ok_or_else(|| db("a just-in-time user needs an e-mail"))?;
     if let Some(org) = org {
-        let domain = email_domain(email).ok_or(LoginRepoError::Raced)?;
+        let domain = email_domain_of(email).ok_or(LoginRepoError::Raced)?;
         let verified = sqlx::query_scalar!(
             "SELECT id FROM org_email_domains
               WHERE domain = $1 AND org_id = $2 AND status = 'verified' FOR SHARE",

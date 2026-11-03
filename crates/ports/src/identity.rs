@@ -10,12 +10,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
 use ipnet::IpNet;
+use jiff::Timestamp;
 use litellm_domain::authz::{Role, RoleGrant};
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::identity::AuthSettings;
 use litellm_domain::identity::login::{
-    IdentityChannel, InvitationMatch, LinkedUser, LoginPlan, OrgAuthPolicy, UserStatus,
-    VerifiedAssertion,
+    ClaimStatus, IdentityChannel, InvitationMatch, LinkedUser, LoginPlan, OrgAuthPolicy,
+    UserStatus, VerifiedAssertion,
 };
 use litellm_domain::identity::mapping::{
     GrantTarget, MappingMatch, MappingTarget, RoleDiff, RoleMapping, RoleSync,
@@ -23,15 +24,17 @@ use litellm_domain::identity::mapping::{
 use litellm_domain::identity::provider::{ProviderKind, ProviderScope, SsoWebhookConfig};
 use litellm_domain::identity::webhook::SsoWebhookResponse;
 use litellm_domain::ids::{
-    ApiKeyId, CredentialId, EventId, IdentityProviderId, InvitationId, JwtKeyMappingId,
-    MembershipId, OrgId, RoleMappingId, TeamId, UserId, UserIdentityId,
+    ApiKeyId, CredentialId, EmailDomainClaimId, EventId, IdentityProviderId, InvitationId,
+    JwtKeyMappingId, MembershipId, OrgId, RoleMappingId, TeamId, UserId, UserIdentityId,
 };
 
+use litellm_domain::license::limits::Limits;
 use litellm_util::secret::SecretValue;
 
 pub use litellm_domain::identity::provider::ProviderMode;
 
 use crate::idempotency::IdempotencyKey;
+use crate::jobs::{JobError, LeaderLease};
 use crate::license::{LimitContext, LimitRejected};
 use crate::tenancy::AuditEntry;
 
@@ -549,4 +552,226 @@ pub trait LoginRepo: Send + Sync {
         audit: &AuditEntry,
         plan: &AppliedPlan,
     ) -> impl Future<Output = Result<LoginApplied, LoginRepoError>> + Send;
+}
+
+/// Reads the TXT records of a DNS name (§8.21.5).
+pub trait DnsTxtResolver: Send + Sync {
+    /// The TXT records at `name`, the character-strings of each record joined. A name without
+    /// records is `Ok` and empty. A failure, a timeout included, is an `Err`, which callers
+    /// treat as not verified.
+    fn txt(&self, name: &str) -> impl Future<Output = Result<Vec<String>, IdpError>> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DomainError {
+    /// Another organization holds the domain (a pending or verified claim).
+    #[error("domain is already claimed")]
+    AlreadyClaimed,
+    #[error("invalid domain")]
+    Invalid,
+    #[error("not found")]
+    NotFound,
+    #[error(transparent)]
+    Fenced(JobError),
+    #[error("persistence failed: {0}")]
+    Persistence(String),
+}
+
+/// A claim to record: `domain` is a `normalize_domain` form and `challenge_token` the secret
+/// the TXT record must carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewClaim {
+    pub id: EmailDomainClaimId,
+    pub org: OrgId,
+    pub domain: String,
+    pub challenge_token: SecretValue,
+    pub requested_by: Option<UserId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimRow {
+    pub id: EmailDomainClaimId,
+    pub org: OrgId,
+    pub domain: String,
+    pub status: ClaimStatus,
+    pub requested_by: Option<UserId>,
+    pub verified_at: Option<Timestamp>,
+    pub verified_by: Option<String>,
+    pub last_checked_at: Option<Timestamp>,
+    /// Set while the claim is pending, so its owner can read the challenge again.
+    pub challenge_token: Option<SecretValue>,
+}
+
+/// A claim the verification task still has to check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingClaim {
+    pub id: EmailDomainClaimId,
+    pub org: OrgId,
+    pub domain: String,
+    pub challenge_token: SecretValue,
+}
+
+/// Who turns a claim into `verified`, and on what ground.
+#[derive(Debug, Clone, Copy)]
+pub enum VerifyActor<'a> {
+    /// The verification task, on a DNS answer; the write is fenced by the lease.
+    Lease(&'a LeaderLease),
+    /// An administrator's own check, on a DNS answer.
+    Dns(&'a AuditEntry),
+    /// A platform administrator's approval without DNS.
+    Manual(&'a AuditEntry),
+}
+
+/// Organization e-mail domain claims (§8.21.5). Every status change is one transaction that
+/// bumps the organization's configuration revision and audits under the actor's id.
+pub trait DomainRepo: Send + Sync {
+    /// Records a pending claim. A domain held by any organization's pending or verified claim is
+    /// `AlreadyClaimed`, whatever the interleaving of concurrent claims.
+    fn claim(
+        &self,
+        audit: &AuditEntry,
+        claim: &NewClaim,
+    ) -> impl Future<Output = Result<EmailDomainClaimId, DomainError>> + Send;
+
+    fn get(
+        &self,
+        id: EmailDomainClaimId,
+    ) -> impl Future<Output = Result<ClaimRow, DomainError>> + Send;
+
+    /// The claims of `org`, or of every organization for `None`; revoked ones are listed too.
+    fn list(
+        &self,
+        org: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<ClaimRow>, DomainError>> + Send;
+
+    /// Up to `limit` pending claims, the longest unchecked first.
+    fn pending(
+        &self,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<PendingClaim>, DomainError>> + Send;
+
+    /// `NotFound` unless the claim is still pending.
+    fn mark_verified(
+        &self,
+        actor: VerifyActor<'_>,
+        id: EmailDomainClaimId,
+    ) -> impl Future<Output = Result<(), DomainError>> + Send;
+
+    /// Stamps `last_checked_at` of a pending claim whose check did not verify it.
+    fn mark_checked(
+        &self,
+        lease: &LeaderLease,
+        id: EmailDomainClaimId,
+    ) -> impl Future<Output = Result<(), DomainError>> + Send;
+
+    /// `NotFound` for a claim that is already revoked.
+    fn revoke(
+        &self,
+        audit: &AuditEntry,
+        id: EmailDomainClaimId,
+    ) -> impl Future<Output = Result<(), DomainError>> + Send;
+}
+
+/// A `user_identities` row with what the authorization of an action on it needs: the
+/// organization of the linking provider and the roles the linked user holds, from the database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserIdentityRow {
+    pub id: UserIdentityId,
+    pub user: UserId,
+    pub provider: IdentityProviderId,
+    pub provider_owner_org: Option<OrgId>,
+    pub subject: String,
+    pub channel: IdentityChannel,
+    pub linked_at: Timestamp,
+    pub linked_by: String,
+    pub last_login_at: Option<Timestamp>,
+    pub owner_grants: Vec<(RoleGrant, Option<OrgId>)>,
+}
+
+/// A user as a merge party.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeParty {
+    pub id: UserId,
+    pub status: UserStatus,
+    pub home_org: Option<OrgId>,
+    pub has_platform_role: bool,
+    pub held: Vec<(RoleGrant, Option<OrgId>)>,
+}
+
+/// A merge decided by the use case. `org` is the home organization both parties were authorized
+/// in; `source_audit` is the id of the audit row written for the absorbed user.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeRequest {
+    pub from: UserId,
+    pub into: UserId,
+    pub org: Option<OrgId>,
+    pub limits: Option<Limits>,
+    pub source_audit: EventId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergeReport {
+    pub identities: u64,
+    pub memberships_moved: u64,
+    pub memberships_dropped: u64,
+    pub keys: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MergeError {
+    #[error("cannot merge a user into itself")]
+    SameUser,
+    #[error("a party holds a platform role")]
+    PlatformRole,
+    #[error("the parties belong to different organizations")]
+    CrossOrg,
+    /// The facts the merge was authorized on changed before it ran.
+    #[error("merge facts changed concurrently")]
+    Conflict,
+    #[error("a party is not an active user")]
+    Inactive,
+    #[error("not found")]
+    NotFound,
+    #[error("persistence failed: {0}")]
+    Persistence(String),
+}
+
+pub trait UserIdentityRepo: Send + Sync {
+    /// Identities of `user`, and/or of providers owned by `org`; both `None` lists everything.
+    fn list(
+        &self,
+        user: Option<UserId>,
+        org: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<UserIdentityRow>, IdentityRepoError>> + Send;
+
+    fn get(
+        &self,
+        id: UserIdentityId,
+    ) -> impl Future<Output = Result<UserIdentityRow, IdentityRepoError>> + Send;
+
+    /// One transaction: deletes the link of `id` while it still belongs to `user`, raises the
+    /// user's `session_epoch` by one and, when it was the last controlled-channel link of an
+    /// active user, releases one `idp_users` unit under `limits`.
+    fn unlink(
+        &self,
+        audit: &AuditEntry,
+        id: UserIdentityId,
+        user: UserId,
+        limits: Option<&Limits>,
+    ) -> impl Future<Output = Result<(), IdentityRepoError>> + Send;
+
+    fn merge_party(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = Result<MergeParty, MergeError>> + Send;
+
+    /// One transaction: moves the links, the memberships (the higher role where both hold the
+    /// same one) and the keys of `req.from` to `req.into`, deactivates `req.from`, raises both
+    /// users' `session_epoch` by one, releases the license units the two accounts no longer
+    /// need and audits both users. Every rule is checked again inside the transaction.
+    fn merge(
+        &self,
+        audit: &AuditEntry,
+        req: &MergeRequest,
+    ) -> impl Future<Output = Result<MergeReport, MergeError>> + Send;
 }

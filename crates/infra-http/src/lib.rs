@@ -11,6 +11,7 @@ pub mod k8s;
 mod policy;
 mod resolver;
 mod stream;
+mod txt;
 
 pub use client::{
     ClientIdentity, ClientTimeouts, Egress, HttpClients, HttpConfig, OrgHostnameTargets,
@@ -19,3 +20,4 @@ pub use client::{
 pub use error::{HttpError, PolicyViolation};
 pub use policy::UrlPolicy;
 pub use resolver::{Lookup, NameResolver, SystemResolver};
+pub use txt::TxtResolver;
