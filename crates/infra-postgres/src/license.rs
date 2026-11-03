@@ -785,7 +785,7 @@ impl LicenseRepo for PgLicenseRepo {
     ) -> Result<bool, LicenseRepoError> {
         let mut tx = self.jobs.begin().await.map_err(db)?;
         fence(&mut tx, lease).await.map_err(fenced)?;
-        let names = CORE_COUNTERS.map(str::to_owned);
+        let names = ["orgs", "teams", "users"].map(str::to_owned);
         let usage = sqlx::query!(
             "SELECT name, value FROM license_usage WHERE name = ANY($1) ORDER BY name FOR UPDATE",
             names.as_slice()
@@ -815,7 +815,7 @@ impl LicenseRepo for PgLicenseRepo {
             users: value("users")?,
             orgs: value("orgs")?,
             teams: value("teams")?,
-            idp_users: value("idp_users")?,
+            idp_users: 0,
             auto_router: BTreeMap::new(),
         };
         if over_limit(&after, limits) {
