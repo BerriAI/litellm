@@ -8,6 +8,7 @@ mod completions;
 mod continuity;
 pub mod controls;
 mod messages;
+pub mod models;
 mod pipeline;
 mod services;
 mod settle;

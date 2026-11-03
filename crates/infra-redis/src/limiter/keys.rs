@@ -71,12 +71,16 @@ fn resource_tag(kind: ResourceKind) -> &'static str {
     }
 }
 
-/// `authfail:{ip:<ip>}` or `authfail_prefix:{prefix:<prefix8>}` (D35), a windowed counter hash.
+/// `authfail:{ip:<ip>}`, `authfail_prefix:{prefix:<prefix8>}` (D35) or `eventlog:{ip:<ip>}`, a
+/// windowed counter hash.
 pub fn auth_failure_key(space: &KeySpace, scope: &AuthFailureScope) -> String {
     match scope {
         AuthFailureScope::Ip(ip) => space.scoped("authfail", "ip", &ip.to_string(), &[]),
         AuthFailureScope::KeyPrefix(prefix) => {
             space.scoped("authfail_prefix", "prefix", &prefix.to_string(), &[])
+        }
+        AuthFailureScope::EventLoggingIp(ip) => {
+            space.scoped("eventlog", "ip", &ip.to_string(), &[])
         }
     }
 }

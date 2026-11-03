@@ -187,11 +187,14 @@ pub enum LimiterError {
     InvalidRequest(String),
 }
 
-/// Authentication-failure counters (D35); separate from limit scopes and accounts.
+/// Authentication-failure counters (D35); separate from limit scopes and accounts. The
+/// unauthenticated `event_logging` route counts its requests per source IP in a counter of its own
+/// (`EventLoggingIp`), so that its traffic never uses up the failure budget of that IP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthFailureScope {
     Ip(IpAddr),
     KeyPrefix(KeyPrefix),
+    EventLoggingIp(IpAddr),
 }
 
 pub trait RateLimiter: Send + Sync {
