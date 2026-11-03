@@ -99,6 +99,13 @@ pub struct Response {
     pub extra: Extra,
 }
 
+impl Response {
+    /// Whether a streamed chunk carries generated text (design §8.3).
+    pub fn chunk_carries_content(&self) -> bool {
+        self.choices.iter().any(|choice| !choice.text.is_empty())
+    }
+}
+
 /// A streamed chunk has the same shape as the full response (`object` is `text_completion`).
 pub type Chunk = Response;
 
