@@ -96,7 +96,7 @@ fn warn_allowed(reason: Rejection) -> bool {
 /// The value to return to the client. The sealer is built with a KEK id that fits the header,
 /// so sealing only fails on a cryptographic error; the bare `opaque` is then returned (the item
 /// loses its continuity binding) and the failure is logged.
-pub fn wrap(sealer: &impl ProvenanceSealer, p: &Provenance, opaque: &str) -> String {
+pub fn wrap(sealer: &(impl ProvenanceSealer + ?Sized), p: &Provenance, opaque: &str) -> String {
     let plain = Zeroizing::new(encode_plain(p));
     match sealer.seal(p.team, &plain) {
         Ok(sealed) => format!(
@@ -110,7 +110,11 @@ pub fn wrap(sealer: &impl ProvenanceSealer, p: &Provenance, opaque: &str) -> Str
     }
 }
 
-pub fn unwrap<'a>(sealer: &impl ProvenanceSealer, team: TeamId, wrapped: &'a str) -> Unwrapped<'a> {
+pub fn unwrap<'a>(
+    sealer: &(impl ProvenanceSealer + ?Sized),
+    team: TeamId,
+    wrapped: &'a str,
+) -> Unwrapped<'a> {
     let Some(rest) = wrapped.strip_prefix(WRAP_PREFIX) else {
         return Unwrapped::NoProvenance {
             opaque_or_raw: wrapped,
@@ -130,7 +134,7 @@ pub fn unwrap<'a>(sealer: &impl ProvenanceSealer, team: TeamId, wrapped: &'a str
 }
 
 fn open<'a>(
-    sealer: &impl ProvenanceSealer,
+    sealer: &(impl ProvenanceSealer + ?Sized),
     team: TeamId,
     rest: &'a str,
 ) -> Result<(Provenance, &'a str), Rejection> {

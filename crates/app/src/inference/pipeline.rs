@@ -1,0 +1,968 @@
+//! `CallPipeline`: one non-streaming call in the order of design §4.2 — authenticate, parse and
+//! check the controls, light gate, resolve the model, plugins, freeze, bound, admit (concurrently
+//! with the affinity read), cache, attempts (retries and fallbacks, `attempt.rs`), post-call
+//! plugins, settle, cache write, respond. The streaming variant is plan Task 22.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::marker::PhantomData;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use litellm_domain::admission::end_user::RequestIdentities;
+use litellm_domain::admission::models::{Resolution, ResolvedModel, UnknownModelPolicy};
+use litellm_domain::admission::scopes::admission_scopes;
+use litellm_domain::billing::{ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin};
+use litellm_domain::controls::{ControlError, RequestControls, check_controls, parse_controls};
+use litellm_domain::cost::bound::{Unboundable, UpperBound};
+use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
+use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
+use litellm_domain::money::Money;
+use litellm_domain::ratelimit::InputTokens;
+use litellm_domain::resource::ResourceRef;
+use litellm_domain::router::ContinuityDomain;
+use litellm_domain::usage::Usage;
+use litellm_ports::billing::OperationKey;
+use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
+use litellm_ports::plugin::{CallContextView, PrincipalSummary, ResponseView};
+use litellm_ports::provider::{DeploymentView, FrozenRequest, ProviderId, upstream_model_of};
+use litellm_ports::telemetry::{RequestLabels, RequestOutcome, RoutingEvent, StatusClass};
+use rust_decimal::Decimal;
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
+
+use super::continuity::unwrap_request;
+use super::controls::{
+    CallPolicy, bypass, cache_controls, call_policy, control_context, keyed_controls,
+};
+use super::services::PipelineServices;
+use super::settle::{OwnedPricing, llm_detail, settle_with_retries, tokens_of};
+use super::{CallEndpoint, CallResponse, Inbound, ResponseBody, ResponseHeaders};
+use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp, Ticket};
+use crate::auth::{Principal, resolve_requested_model};
+use crate::billing::settle_item_mock;
+use crate::cache::{CacheDecision, CacheRequest};
+use crate::config::Snapshot;
+use crate::error::AppError;
+use crate::identity::api_auth::ApiAuthentication;
+use crate::plugins::PluginChain;
+use crate::router::{RoutingControls, group_deployments, group_row};
+
+/// The request-level fallback lists, resolved to group ids.
+#[derive(Debug, Clone, Default)]
+pub(super) struct RequestFallbacks {
+    pub(super) generic: Vec<ModelGroupId>,
+    pub(super) context_window: Vec<ModelGroupId>,
+    pub(super) content_policy: Vec<ModelGroupId>,
+}
+
+/// Everything step 2 froze for one call.
+pub(super) struct Frozen<E: CallEndpoint> {
+    pub(super) principal: Arc<Principal>,
+    pub(super) request_id: RequestId,
+    pub(super) controls: RequestControls,
+    pub(super) policy: CallPolicy,
+    pub(super) requested: ResolvedModel,
+    pub(super) requested_name: String,
+    pub(super) req: E::Req,
+    pub(super) body: Value,
+    pub(super) frozen: FrozenRequest,
+    pub(super) max_output: u64,
+    pub(super) input: InputTokens,
+    pub(super) price: PriceVersion,
+    pub(super) fallbacks: RequestFallbacks,
+    pub(super) continuity: Option<ContinuityDomain>,
+    pub(super) identities: RequestIdentities,
+    pub(super) routing: RoutingControls,
+    pub(super) dropped: Vec<String>,
+    pub(super) bound: UpperBound,
+    pub(super) cancel: CancellationToken,
+    pub(super) deadline: Instant,
+    pub(super) chain: Arc<PluginChain>,
+    pub(super) view: Arc<CallContextView>,
+}
+
+/// What the request metrics need of a run.
+#[derive(Default)]
+pub(super) struct Observed {
+    pub(super) labels: Option<RequestLabels>,
+    pub(super) tokens_in: u64,
+    pub(super) tokens_out: u64,
+    pub(super) cost: Decimal,
+}
+
+pub struct CallPipeline<E: CallEndpoint, A: ApiAuthentication> {
+    pub(super) svc: Arc<PipelineServices<A>>,
+    marker: PhantomData<fn() -> E>,
+}
+
+fn control_name(error: &ControlError) -> &str {
+    match error {
+        ControlError::Unknown { name, .. }
+        | ControlError::Conflict { name }
+        | ControlError::Widening { name }
+        | ControlError::NotPermitted { name, .. }
+        | ControlError::Rejected { name }
+        | ControlError::TooLarge { name, .. }
+        | ControlError::Invalid { name } => name,
+    }
+}
+
+fn invalid(reason: &str) -> AppError {
+    AppError::InvalidRequest {
+        reason: reason.to_owned(),
+    }
+}
+
+pub(super) fn plugin_error(error: crate::plugins::PluginRejection) -> AppError {
+    match error {
+        crate::plugins::PluginRejection::Rejected { ref code, .. } if code == "plugin_aborted" => {
+            AppError::PluginAborted
+        }
+        other => AppError::Plugin(other),
+    }
+}
+
+impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
+    pub fn new(svc: Arc<PipelineServices<A>>) -> CallPipeline<E, A> {
+        CallPipeline {
+            svc,
+            marker: PhantomData,
+        }
+    }
+
+    /// Runs one non-streaming call (§4.2). A client disconnect (`inbound.cancel`) before the
+    /// upstream call starts abandons it; once dispatched, the call is carried to its settlement
+    /// whatever the client does (§8.4: the upstream bills the full generation).
+    pub async fn run(&self, inbound: Inbound) -> Result<CallResponse<E>, AppError> {
+        let started = Instant::now();
+        let span = tracing::info_span!("inference.call", request_id = %inbound.request_id);
+        let mut seen = Observed::default();
+        let result = self
+            .execute(inbound, started, &mut seen)
+            .instrument(span)
+            .await;
+        self.record(&seen, &result, started);
+        result
+    }
+
+    fn record(
+        &self,
+        seen: &Observed,
+        result: &Result<CallResponse<E>, AppError>,
+        started: Instant,
+    ) {
+        let Some(labels) = &seen.labels else {
+            return;
+        };
+        let status_class = match result {
+            Ok(_) => StatusClass::Success,
+            Err(error) if error.is_client_fault() => StatusClass::ClientError,
+            Err(_) => StatusClass::ServerError,
+        };
+        self.svc.metrics.request(
+            labels,
+            &RequestOutcome {
+                status_class,
+                e2e: started.elapsed(),
+                upstream: None,
+                ttft: None,
+                overhead: Duration::ZERO,
+                tokens_in: seen.tokens_in,
+                tokens_out: seen.tokens_out,
+                cost: seen.cost,
+            },
+        );
+    }
+
+    async fn execute(
+        &self,
+        inbound: Inbound,
+        started: Instant,
+        seen: &mut Observed,
+    ) -> Result<CallResponse<E>, AppError> {
+        let svc = &*self.svc;
+        let principal = svc
+            .auth
+            .authenticate_inference(inbound.creds.as_ref(), &inbound.ctx)
+            .await?;
+        let (mut body, controls) = self.parse_body(&inbound)?;
+        svc.admission.gate(&principal, AdmissionShape::CALL).await?;
+        let provenance = unwrap_request(&*svc.sealer, principal.team, &mut body);
+        let (frozen, row) = self
+            .freeze(
+                &inbound,
+                started,
+                principal,
+                body,
+                controls,
+                provenance.domain,
+            )
+            .await?;
+        seen.labels = Some(self.labels(&row, "none"));
+        (0..provenance.invalid).for_each(|_| {
+            svc.metrics
+                .routing(&self.labels(&row, "none"), RoutingEvent::ProvenanceInvalid);
+        });
+        self.serve(frozen, &row, seen).await
+    }
+
+    fn parse_body(&self, inbound: &Inbound) -> Result<(Value, RequestControls), AppError> {
+        let mut body: Value = serde_json::from_slice(&inbound.body)
+            .map_err(|_| invalid("the request body is not valid JSON"))?;
+        let object = body
+            .as_object_mut()
+            .ok_or_else(|| invalid("the request body must be a JSON object"))?;
+        let litellm = object.remove("litellm");
+        let controls = parse_controls(&inbound.headers, litellm.as_ref())
+            .map_err(|error| self.control_refused(error))?;
+        Ok((body, controls))
+    }
+
+    fn control_refused(&self, error: ControlError) -> AppError {
+        self.svc.metrics.control_rejected(control_name(&error));
+        AppError::Control(error)
+    }
+
+    pub(super) fn labels(&self, row: &ModelGroupRow, provider: &str) -> RequestLabels {
+        RequestLabels {
+            org: row.owner_org,
+            model_group: row.name.clone(),
+            provider: provider.to_owned(),
+            protocol: E::PROTOCOL,
+        }
+    }
+
+    /// Steps 2: resolve the model, judge the controls, run the `pre_call` plugins and freeze the
+    /// request and its bound (§4.2, §8.4).
+    async fn freeze(
+        &self,
+        inbound: &Inbound,
+        started: Instant,
+        principal: Arc<Principal>,
+        body: Value,
+        controls: RequestControls,
+        continuity: Option<ContinuityDomain>,
+    ) -> Result<(Frozen<E>, ModelGroupRow), AppError> {
+        let svc = &*self.svc;
+        let snapshot = svc.snapshot.load();
+        let mut req: E::Req = serde_json::from_value(body)
+            .map_err(|_| invalid("the request does not match the endpoint's schema"))?;
+        if E::stream(&req) {
+            return Err(invalid(
+                "streaming requests are served by the stream pipeline",
+            ));
+        }
+        let requested = match resolve_requested_model(&snapshot, &principal, E::model(&req)) {
+            Resolution::Resolved(resolved) => resolved,
+            Resolution::Unavailable(group) => return Err(AppError::ModelUnavailable { group }),
+            Resolution::NotFound => return Err(AppError::ModelNotFound),
+        };
+        let row = group_row(&snapshot, &principal, requested.group)
+            .cloned()
+            .ok_or(AppError::ModelNotFound)?;
+        let settings = row
+            .settings
+            .clone()
+            .ok_or(AppError::ModelUnavailable { group: row.id })?;
+        check_wildcard(&snapshot, &principal, &row, &settings, &requested)?;
+        let fallbacks = self.judge_controls(&snapshot, &principal, &row, &controls)?;
+        let (chain, view) = self
+            .run_pre_call(&principal, &row, &mut req, &controls)
+            .await?;
+        let dropped = drop_params(&mut req, &controls)?;
+        let price = price_version(&snapshot)?;
+        let rows = group_deployments(&snapshot, &principal, row.id);
+        let max_output = svc.admission.max_output(
+            &principal,
+            row.id,
+            E::max_tokens(&req),
+            context_capacity(&snapshot, &rows, requested.captured.as_deref()),
+        )?;
+        let param = E::output_cap_param(&req);
+        E::set_output_cap(&mut req, max_output, param);
+        let input = self.estimate_input(&req).await;
+        let value =
+            serde_json::to_value(&req).map_err(|_| AppError::Internal("request encoding"))?;
+        let frozen = frozen_request::<E>(&req, &value, &inbound.body, input);
+        let hard = hard_budget(&principal, row.id);
+        let bound = self.bound_over(
+            &snapshot,
+            &frozen,
+            price,
+            &rows,
+            requested.captured.as_deref(),
+            hard,
+        )?;
+        let policy = call_policy(&settings, &controls);
+        let deadline = started + Duration::from_millis(policy.budget_ms);
+        let frozen = Frozen {
+            request_id: inbound.request_id,
+            identities: identities::<E>(&req, &controls),
+            routing: RoutingControls {
+                deployment_id: controls.deployment_id,
+            },
+            requested_name: row.name.clone(),
+            input: InputTokens {
+                uncached: input,
+                cache_read: 0,
+            },
+            cancel: inbound.cancel.clone(),
+            principal,
+            controls,
+            policy,
+            requested,
+            req,
+            body: value,
+            frozen,
+            max_output,
+            price,
+            fallbacks,
+            continuity,
+            dropped,
+            bound,
+            deadline,
+            chain: Arc::new(chain),
+            view: Arc::new(view),
+        };
+        Ok((frozen, row))
+    }
+
+    /// Judges every set control against the caller and the group (step 1) and resolves the
+    /// request's fallback lists to group ids.
+    fn judge_controls(
+        &self,
+        snapshot: &Snapshot,
+        principal: &Principal,
+        row: &ModelGroupRow,
+        controls: &RequestControls,
+    ) -> Result<RequestFallbacks, AppError> {
+        let svc = &*self.svc;
+        let ctx = control_context(
+            snapshot,
+            principal,
+            row,
+            svc.capabilities.capabilities(principal),
+            svc.cfg.allow_fault_injection,
+        )
+        .ok_or(AppError::ModelUnavailable { group: row.id })?;
+        check_controls(controls, &ctx)
+            .map(drop)
+            .map_err(|error| self.control_refused(error))?;
+        let resolve = |names: &[String]| -> Result<Vec<ModelGroupId>, AppError> {
+            names
+                .iter()
+                .map(
+                    |name| match resolve_requested_model(snapshot, principal, name) {
+                        Resolution::Resolved(resolved) => Ok(resolved.group),
+                        Resolution::Unavailable(_) | Resolution::NotFound => {
+                            Err(invalid("a fallback names an unknown model"))
+                        }
+                    },
+                )
+                .collect()
+        };
+        Ok(RequestFallbacks {
+            generic: resolve(&controls.fallbacks)?,
+            context_window: resolve(&controls.context_window_fallbacks)?,
+            content_policy: resolve(&controls.content_policy_fallbacks)?,
+        })
+    }
+
+    /// The `pre_call` plugins. A changed request is taken over (its bound is computed after
+    /// this step, which is the recomputation E-T18-1 asks for); a changed model would need a new
+    /// authorization and is refused.
+    async fn run_pre_call(
+        &self,
+        principal: &Principal,
+        row: &ModelGroupRow,
+        req: &mut E::Req,
+        controls: &RequestControls,
+    ) -> Result<(PluginChain, CallContextView), AppError> {
+        let chain = PluginChain::new(self.svc.plugins.to_vec(), false)
+            .map_err(|_| AppError::Internal("plugin chain"))?;
+        let mut view = CallContextView {
+            principal: PrincipalSummary {
+                key_id: principal
+                    .key
+                    .unwrap_or_else(|| litellm_domain::ids::ApiKeyId::new(ulid::Ulid::nil())),
+                team_id: Some(principal.team),
+                org_id: Some(principal.org),
+            },
+            group: row.name.clone(),
+            model: E::model(req).to_owned(),
+            tags: controls.tags.clone(),
+            request: serde_json::to_value(&*req)
+                .map_err(|_| AppError::Internal("request encoding"))?,
+        };
+        let before = view.request.clone();
+        chain.pre_call(&mut view).await.map_err(plugin_error)?;
+        if view.request != before {
+            let changed: E::Req = serde_json::from_value(view.request.clone())
+                .map_err(|_| invalid("a plugin produced a request the endpoint cannot serve"))?;
+            if E::model(&changed) != E::model(req) {
+                return Err(AppError::Plugin(
+                    crate::plugins::PluginRejection::RequiresReauthorization {
+                        plugin_id: String::new(),
+                    },
+                ));
+            }
+            *req = changed;
+        }
+        Ok((chain, view))
+    }
+
+    /// The input tokens of the request, counted with the configured public tokenizer (an upper
+    /// bound for any deployment's own count); the request's byte length without one.
+    async fn estimate_input(&self, req: &E::Req) -> u64 {
+        let text = E::estimate_text(req);
+        let fallback = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        let Some(tokenizer) = self.svc.tokenizers.get(self.svc.cfg.estimate_tokenizer) else {
+            return fallback;
+        };
+        let tokenizer = Arc::clone(tokenizer);
+        match tokio::task::spawn_blocking(move || tokenizer.count(&text)).await {
+            Ok(Ok(count)) => count,
+            _ => fallback,
+        }
+    }
+
+    /// The largest bound over the group's deployments (the router picks one later). A
+    /// deployment that cannot be bounded makes the group unboundable: a hard-budget scope refuses
+    /// the call, any other proceeds with a zero bound (§8.4.2.3).
+    pub(super) fn bound_over(
+        &self,
+        snapshot: &Snapshot,
+        frozen: &FrozenRequest,
+        price: PriceVersion,
+        rows: &[DeploymentRow],
+        captured: Option<&str>,
+        hard_budget: bool,
+    ) -> Result<UpperBound, AppError> {
+        let bounds: Result<Vec<UpperBound>, Unboundable> = rows
+            .iter()
+            .map(|row| self.bound_of(snapshot, frozen, price, row, captured))
+            .collect();
+        let unbounded = |reason: Unboundable| {
+            if hard_budget {
+                Err(AppError::Admission(AdmissionFailure::Unboundable(reason)))
+            } else {
+                Ok(zero_bound(price))
+            }
+        };
+        match bounds {
+            Err(reason) => unbounded(reason),
+            Ok(bounds) => match bounds.into_iter().max_by(|a, b| a.amount.cmp(&b.amount)) {
+                Some(max) => Ok(max),
+                None => unbounded(Unboundable {
+                    unit: "requests",
+                    reason: "no_deployment",
+                }),
+            },
+        }
+    }
+
+    /// The bound of one call to exactly `row`.
+    pub(super) fn bound_of(
+        &self,
+        _snapshot: &Snapshot,
+        frozen: &FrozenRequest,
+        price: PriceVersion,
+        row: &DeploymentRow,
+        captured: Option<&str>,
+    ) -> Result<UpperBound, Unboundable> {
+        let unregistered = Unboundable {
+            unit: "requests",
+            reason: "unregistered_provider",
+        };
+        let ports = self
+            .svc
+            .providers
+            .get(&ProviderId(row.provider.clone()))
+            .ok_or(unregistered)?;
+        let base = deployment_url(row).ok_or(unregistered)?;
+        let view = DeploymentView {
+            row,
+            captured_model: captured,
+            base_url: &base,
+            provider_params: &row.params.provider,
+        };
+        ports.bound.bound(&view, frozen, &price)
+    }
+}
+
+/// The URL a call to `row` is made against: the base URL, or the Service URL of a K8s endpoint.
+pub(super) fn deployment_url(row: &DeploymentRow) -> Option<url::Url> {
+    match &row.endpoint {
+        litellm_domain::router::policy::Endpoint::Url { base_url } => Some(base_url.clone()),
+        litellm_domain::router::policy::Endpoint::K8sService(service) => service.service_url().ok(),
+    }
+}
+
+fn zero_bound(price: PriceVersion) -> UpperBound {
+    UpperBound {
+        amount: Money::ZERO,
+        units: BTreeMap::new(),
+        price_version: price,
+    }
+}
+
+/// Whether any scope of `p` that applies to `group` has a hard budget (such a scope refuses a
+/// call whose cost cannot be bounded).
+pub(super) fn hard_budget(p: &Principal, group: ModelGroupId) -> bool {
+    admission_scopes(&p.facts, group).is_ok_and(|scopes| {
+        scopes.iter().any(|scope| {
+            scope
+                .budget
+                .is_some_and(|budget| budget.hard_limit.is_some())
+        })
+    })
+}
+
+fn price_version(snapshot: &Snapshot) -> Result<PriceVersion, AppError> {
+    let catalog = snapshot
+        .global
+        .active_catalog
+        .as_ref()
+        .ok_or(AppError::Admission(AdmissionFailure::NotReady))?;
+    Ok(PriceVersion {
+        catalog: catalog.id,
+        overrides: OverridesRevision(0),
+    })
+}
+
+/// A wildcard group with `catalog_only` serves a model only when the catalog prices it (§8.4.2.2).
+fn check_wildcard(
+    snapshot: &Snapshot,
+    p: &Principal,
+    row: &ModelGroupRow,
+    settings: &GroupSettings,
+    resolved: &ResolvedModel,
+) -> Result<(), AppError> {
+    let Some(captured) = resolved.captured.as_deref() else {
+        return Ok(());
+    };
+    let policy = settings
+        .wildcard
+        .as_ref()
+        .map(|w| w.unknown_model_policy)
+        .unwrap_or_default();
+    if policy == UnknownModelPolicy::AllowUnpriced {
+        return Ok(());
+    }
+    let priced = group_deployments(snapshot, p, row.id)
+        .iter()
+        .any(|deployment| {
+            snapshot.catalog.as_deref().is_some_and(|catalog| {
+                catalog
+                    .entry(&upstream_model_of(deployment, Some(captured)))
+                    .is_some()
+            })
+        });
+    if priced {
+        Ok(())
+    } else {
+        Err(AppError::ModelNotFound)
+    }
+}
+
+/// The largest output the group's models can produce when the catalog knows all of them.
+fn context_capacity(
+    snapshot: &Snapshot,
+    rows: &[DeploymentRow],
+    captured: Option<&str>,
+) -> Option<u64> {
+    let catalog = snapshot.catalog.as_deref()?;
+    rows.iter()
+        .map(|row| {
+            catalog
+                .entry(&upstream_model_of(row, captured))
+                .and_then(|entry| entry.capabilities.max_output_tokens)
+        })
+        .try_fold(0u64, |max, capacity| capacity.map(|c| max.max(c)))
+        .filter(|max| *max > 0)
+}
+
+/// Removes the parameters the client asked to drop (`litellm.drop`, a `GroupOpt` control) from
+/// the request; the names that were present are reported in `x-litellm-dropped-params`.
+fn drop_params<R: serde::Serialize + serde::de::DeserializeOwned>(
+    req: &mut R,
+    controls: &RequestControls,
+) -> Result<Vec<String>, AppError> {
+    if controls.drop.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut value =
+        serde_json::to_value(&*req).map_err(|_| AppError::Internal("request encoding"))?;
+    let removed: Vec<String> = value
+        .as_object_mut()
+        .map(|object| {
+            controls
+                .drop
+                .iter()
+                .filter(|name| object.remove(name.as_str()).is_some())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    *req = serde_json::from_value(value)
+        .map_err(|_| invalid("the request cannot drop that parameter"))?;
+    Ok(removed)
+}
+
+fn identities<E: CallEndpoint>(req: &E::Req, controls: &RequestControls) -> RequestIdentities {
+    RequestIdentities {
+        header: controls.end_user.clone(),
+        ..E::identities(req)
+    }
+}
+
+/// The request as the cost bound reads it: input tokens, images and tool schemas counted from
+/// the request body.
+fn frozen_request<E: CallEndpoint>(
+    req: &E::Req,
+    value: &Value,
+    raw: &bytes::Bytes,
+    input: u64,
+) -> FrozenRequest {
+    let images = count_images(value);
+    FrozenRequest {
+        body: E::frozen_body(req),
+        raw: raw.clone(),
+        input_tokens: Some(input),
+        n: E::n(req),
+        has_images: images > 0,
+        image_count: images,
+        tool_schema_bytes: value
+            .get("tools")
+            .and_then(|tools| serde_json::to_vec(tools).ok())
+            .map_or(0, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+        streaming: false,
+    }
+}
+
+fn count_images(value: &Value) -> u32 {
+    match value {
+        Value::Array(items) => items.iter().map(count_images).sum(),
+        Value::Object(map) => {
+            let is_image = matches!(
+                map.get("type").and_then(Value::as_str),
+                Some("image_url" | "image" | "input_image")
+            );
+            u32::from(is_image) + map.values().map(count_images).sum::<u32>()
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => 0,
+    }
+}
+
+impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
+    /// Steps 3–10 of a frozen call.
+    async fn serve(
+        &self,
+        f: Frozen<E>,
+        row: &ModelGroupRow,
+        seen: &mut Observed,
+    ) -> Result<CallResponse<E>, AppError> {
+        let svc = &*self.svc;
+        let first = OperationKey {
+            request_id: f.request_id,
+            attempt_index: 0,
+            part_index: 0,
+            slot: Slot::PRIMARY,
+        };
+        let plan = self.plan(&f, f.requested.group, None, first, f.bound.clone());
+        let excluded = BTreeSet::new();
+        let route_request = self.route_request(&f, &f.requested, &excluded);
+        let (ticket, affinity) = tokio::join!(
+            svc.admission
+                .admit(&f.principal, AdmissionShape::CALL, plan)
+                .instrument(tracing::info_span!("admission")),
+            svc.router.affinity_lookup(&route_request)
+        );
+        let ticket = ticket?;
+        if let Some(mock) = f.controls.mock.clone() {
+            return self.serve_mock(f, row, ticket, mock, seen).await;
+        }
+        match self.serve_cached(&f, row, ticket, seen).await? {
+            Cached::Served(response) => Ok(response),
+            Cached::Miss(ticket) => self.serve_upstream(f, row, ticket, affinity, seen).await,
+        }
+    }
+
+    /// The `CallPlan` of one attempt on `group` against `deployment` (`None` before routing).
+    pub(super) fn plan(
+        &self,
+        f: &Frozen<E>,
+        group: ModelGroupId,
+        deployment: Option<&DeploymentRow>,
+        key: OperationKey,
+        bound: UpperBound,
+    ) -> CallPlan {
+        CallPlan {
+            served_group: group,
+            deployment: deployment.map(|d| d.id),
+            provider: deployment.map(|d| d.provider.clone()),
+            tags: f.controls.tags.clone(),
+            requested_class: f.controls.priority.clone(),
+            end_user: f.identities.clone(),
+            input: f.input,
+            max_output: f.max_output,
+            n: E::n(&f.req),
+            ops: vec![PlannedOp {
+                key,
+                role: OperationRole::Primary,
+                parent: None,
+                origin: UsageOrigin::User,
+                resource: ResourceRef::ModelGroup(group),
+                contract: SettlementContract::Metered,
+                charge: ChargePolicy::Billable,
+                bound,
+            }],
+        }
+    }
+
+    /// The cache's view of the request (E-T19-1): the typed controls, the bypass predicate and
+    /// the plugin influence are filled here, since the cache cannot derive them.
+    pub(super) fn cache_request<'a>(
+        &self,
+        f: &'a Frozen<E>,
+        keyed: &'a crate::cache::KeyedControls,
+        influence: &'a BTreeMap<String, String>,
+        row: &ModelGroupRow,
+    ) -> CacheRequest<'a> {
+        CacheRequest {
+            protocol: E::PROTOCOL,
+            group: f.requested.group,
+            captured: f.requested.captured.as_deref(),
+            routing_version: row.version,
+            plugin_policy_version: self.svc.cfg.plugin_policy_version,
+            normalized: &f.body,
+            controls: keyed,
+            plugin_influence: influence,
+            bypass: bypass(&f.controls),
+        }
+    }
+
+    pub(super) fn keyed(&self, f: &Frozen<E>) -> crate::cache::KeyedControls {
+        let fallbacks = [
+            ("fallbacks", &f.fallbacks.generic),
+            ("context_window_fallbacks", &f.fallbacks.context_window),
+            ("content_policy_fallbacks", &f.fallbacks.content_policy),
+        ]
+        .into_iter()
+        .filter(|(_, groups)| !groups.is_empty())
+        .map(|(name, groups)| (name.to_owned(), groups.clone()))
+        .collect();
+        keyed_controls(&f.controls, fallbacks)
+    }
+
+    /// The value of the request attributes a plugin may shape its result with (`user`,
+    /// `metadata`), by plugin id: part of the cache key, since a plugin cannot declare which it
+    /// reads (§8.5).
+    pub(super) fn plugin_influence(&self, f: &Frozen<E>) -> BTreeMap<String, String> {
+        let shaping = serde_json::json!({
+            "user": f.body.get("user"),
+            "metadata": f.body.get("metadata"),
+        })
+        .to_string();
+        self.svc
+            .plugins
+            .iter()
+            .map(|binding| (binding.plugin.id().to_owned(), shaping.clone()))
+            .collect()
+    }
+}
+
+/// The outcome of the cache step.
+enum Cached<E: CallEndpoint> {
+    Served(CallResponse<E>),
+    Miss(Ticket),
+}
+
+impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
+    /// Step 5b: the exact cache. A hit settles the reserved operation at zero (`cache_hit_settle`)
+    /// and answers without an upstream call.
+    async fn serve_cached(
+        &self,
+        f: &Frozen<E>,
+        row: &ModelGroupRow,
+        ticket: Ticket,
+        seen: &mut Observed,
+    ) -> Result<Cached<E>, AppError> {
+        let svc = &*self.svc;
+        let keyed = self.keyed(f);
+        let influence = self.plugin_influence(f);
+        let request = self.cache_request(f, &keyed, &influence, row);
+        let controls = cache_controls(&f.controls);
+        let decision = svc.cache.lookup(&f.principal, request, &controls).await;
+        let CacheDecision::Hit {
+            entry,
+            served_group,
+            provider,
+            ..
+        } = decision
+        else {
+            return Ok(Cached::Miss(ticket));
+        };
+        let labels = self.labels(row, &provider);
+        svc.metrics.cache(&labels, true);
+        let response: E::Resp = match serde_json::from_value(entry.body.clone()) {
+            Ok(response) => response,
+            Err(_) => return Ok(Cached::Miss(ticket)),
+        };
+        let response = self.after_upstream(f, response, &ticket).await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                svc.admission.abandon(ticket).await;
+                return Err(error);
+            }
+        };
+        let key = first_key(f);
+        let event_at = event_at(&ticket, &key)?;
+        let pricing = OwnedPricing::new(None, event_at, f.price);
+        let op = ticket.operation(&key).ok_or(AppError::Internal(
+            "the cache-hit operation was not admitted",
+        ))?;
+        let item = entry
+            .settle_item(op, &provider, &pricing.view())
+            .map_err(|_| AppError::Internal("the cache hit cannot be settled"))?;
+        let headers = self.headers(f, served_group, None, false, &ticket, row);
+        let tokens = tokens_of(&entry.usage);
+        settle_with_retries(&*svc.admission, ticket, vec![item], tokens).await?;
+        seen.tokens_in = entry.usage.input_uncached;
+        seen.tokens_out = entry.usage.output_text;
+        Ok(Cached::Served(CallResponse {
+            status: 200,
+            headers,
+            body: ResponseBody::Complete(response),
+        }))
+    }
+
+    /// A mock response (A.3.13.6): no upstream call, the reserved operation settles at zero.
+    async fn serve_mock(
+        &self,
+        f: Frozen<E>,
+        row: &ModelGroupRow,
+        ticket: Ticket,
+        mock: litellm_domain::controls::MockControls,
+        seen: &mut Observed,
+    ) -> Result<CallResponse<E>, AppError> {
+        let svc = &*self.svc;
+        if let Some(error) = super::controls::mock_timeout(&f.controls) {
+            svc.admission.abandon(ticket).await;
+            return Err(AppError::Upstream(error));
+        }
+        let Some(deployment) = svc.router.any_deployment(&f.principal, f.requested.group) else {
+            svc.admission.abandon(ticket).await;
+            return Err(AppError::Routing(
+                crate::router::RouterError::NoAuthorizedCandidate,
+            ));
+        };
+        let created = u64::try_from(svc.clock.now().as_second()).unwrap_or(0);
+        let id = format!("chatcmpl-mock-{}", svc.ids.ulid());
+        let response = E::mock_response(E::model(&f.req), &mock, &id, created)
+            .map_err(|_| AppError::Internal("mock response"))?;
+        let response = match self.after_upstream(&f, response, &ticket).await {
+            Ok(response) => response,
+            Err(error) => {
+                svc.admission.abandon(ticket).await;
+                return Err(error);
+            }
+        };
+        let key = first_key(&f);
+        let pricing = OwnedPricing::new(None, event_at(&ticket, &key)?, f.price);
+        let op = ticket
+            .operation(&key)
+            .ok_or(AppError::Internal("the mock operation was not admitted"))?;
+        let detail = llm_detail(
+            f.requested.group,
+            f.requested.group,
+            deployment.id,
+            &deployment.provider,
+            Usage::default(),
+        );
+        let item = settle_item_mock(op, detail, &pricing.view())
+            .map_err(|_| AppError::Internal("the mock cannot be settled"))?;
+        let headers = self.headers(
+            &f,
+            f.requested.group,
+            Some(deployment.id),
+            false,
+            &ticket,
+            row,
+        );
+        settle_with_retries(&*svc.admission, ticket, vec![item], 0).await?;
+        seen.labels = Some(self.labels(row, &deployment.provider));
+        Ok(CallResponse {
+            status: 200,
+            headers,
+            body: ResponseBody::Complete(response),
+        })
+    }
+
+    /// Step 7: the checks of the `during_call` plugins, then the `post_call` plugins on the
+    /// complete response.
+    pub(super) async fn after_upstream(
+        &self,
+        f: &Frozen<E>,
+        response: E::Resp,
+        _ticket: &Ticket,
+    ) -> Result<E::Resp, AppError> {
+        if self.svc.plugins.is_empty() {
+            return Ok(response);
+        }
+        f.chain.await_during().await.map_err(plugin_error)?;
+        let body =
+            serde_json::to_value(&response).map_err(|_| AppError::Internal("response encoding"))?;
+        let out = f
+            .chain
+            .post_call(&f.view, ResponseView { status: 200, body })
+            .await
+            .map_err(plugin_error)?;
+        serde_json::from_value(out.body)
+            .map_err(|_| AppError::Internal("a plugin produced an invalid response"))
+    }
+
+    /// The headers of a response (§4.3).
+    pub(super) fn headers(
+        &self,
+        f: &Frozen<E>,
+        served: ModelGroupId,
+        deployment: Option<DeploymentId>,
+        fallback: bool,
+        ticket: &Ticket,
+        requested_row: &ModelGroupRow,
+    ) -> ResponseHeaders {
+        let snapshot = self.svc.snapshot.load();
+        let model_group = group_row(&snapshot, &f.principal, served)
+            .map_or_else(|| requested_row.name.clone(), |row| row.name.clone());
+        ResponseHeaders {
+            request_id: f.request_id,
+            model_group,
+            deployment,
+            fallback,
+            dropped_params: f.dropped.clone(),
+            response_cost: Money::ZERO,
+            ratelimit: ticket.headers().clone(),
+        }
+    }
+}
+
+pub(super) fn first_key<E: CallEndpoint>(f: &Frozen<E>) -> OperationKey {
+    OperationKey {
+        request_id: f.request_id,
+        attempt_index: 0,
+        part_index: 0,
+        slot: Slot::PRIMARY,
+    }
+}
+
+pub(super) fn event_at(ticket: &Ticket, key: &OperationKey) -> Result<jiff::Timestamp, AppError> {
+    ticket
+        .operations()
+        .iter()
+        .find(|op| op.key == *key)
+        .map(|op| op.event_at)
+        .ok_or(AppError::Internal("the operation was not admitted"))
+}

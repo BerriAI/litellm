@@ -182,6 +182,7 @@ fn call<'a, R>(
         cancel: CancellationToken::new(),
         span,
         attempt_index: 0,
+        session_id: None,
     }
 }
 

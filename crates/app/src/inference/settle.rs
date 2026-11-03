@@ -1,0 +1,161 @@
+//! Settlement of a call's operations (design §4.2 steps 8–10, §8.7.1): the pricing of an
+//! operation, the items of each way a call ends, and the retries of a ledger write that
+//! PostgreSQL did not confirm.
+
+use std::time::Duration;
+
+use litellm_domain::billing::CallEnd;
+use litellm_domain::cost::apply::PricingContext;
+use litellm_domain::cost::catalog::CatalogEntry;
+use litellm_domain::cost::price::{Adjustments, Prices};
+use litellm_domain::cost::version::PriceVersion;
+use litellm_domain::ids::{DeploymentId, ModelGroupId};
+use litellm_domain::usage::detail::UsageDetail;
+use litellm_domain::usage::{Usage, UsageSource};
+use litellm_ports::billing::{OperationKey, SettleItem, Settled};
+use litellm_ports::provider::UpstreamError;
+
+use super::services::CallAdmission;
+use crate::admission::{SettleError, Ticket};
+use crate::billing::{Pricing, settle_item_for_end};
+use crate::error::AppError;
+
+/// Ledger writes that PostgreSQL did not confirm are retried this many times (plan Task 21).
+const SETTLE_RETRIES: u32 = 3;
+const SETTLE_BACKOFF: Duration = Duration::from_millis(100);
+
+/// The prices an operation settles under: its catalog entry (a model the catalog does not price
+/// settles with no rates, so its usage is reported as `price_missing`, §8.4.2.3) and the pricing
+/// context of its admission.
+pub(super) struct OwnedPricing {
+    prices: Prices,
+    adjustments: Adjustments,
+    ctx: PricingContext,
+}
+
+impl OwnedPricing {
+    pub(super) fn new(
+        entry: Option<&CatalogEntry>,
+        event_at: jiff::Timestamp,
+        version: PriceVersion,
+    ) -> OwnedPricing {
+        OwnedPricing {
+            prices: entry.map(|e| e.lowered.prices.clone()).unwrap_or_default(),
+            adjustments: entry
+                .map(|e| e.lowered.adjustments.clone())
+                .unwrap_or_default(),
+            ctx: PricingContext {
+                at: event_at,
+                explicit_cache: false,
+                price_version: version,
+            },
+        }
+    }
+
+    pub(super) fn view(&self) -> Pricing<'_> {
+        Pricing {
+            prices: &self.prices,
+            adjustments: &self.adjustments,
+            ctx: self.ctx,
+        }
+    }
+}
+
+/// What a call to a deployment served: the model call detail of its usage event.
+pub(super) fn llm_detail(
+    requested: ModelGroupId,
+    served: ModelGroupId,
+    deployment: DeploymentId,
+    provider: &str,
+    usage: Usage,
+) -> UsageDetail {
+    UsageDetail::Llm {
+        requested_group: requested,
+        served_group: served,
+        deployment,
+        provider: provider.to_owned(),
+        usage,
+        cache_hit: false,
+    }
+}
+
+/// How a successful call ends: on the upstream's own figures, or on the adapter's estimate.
+pub(super) fn completed(usage: &Usage) -> CallEnd {
+    match usage.usage_source {
+        UsageSource::Upstream => CallEnd::CompletedWithUsage,
+        UsageSource::Estimated => CallEnd::CompletedEstimated,
+    }
+}
+
+/// How a failed attempt ends (§8.7.1): a request that never left is not invoked; one the
+/// upstream answered with an error status was rejected before any generation; any other
+/// (a timeout or a reset after the request was sent) cannot prove that nothing was generated.
+pub(super) fn failed(error: &UpstreamError) -> CallEnd {
+    match (error.sent, error.status) {
+        (false, _) => CallEnd::NotInvoked,
+        (true, Some(_)) => CallEnd::ErrorBeforeCommit {
+            no_charge_declared: true,
+        },
+        (true, None) => CallEnd::ErrorBeforeCommit {
+            no_charge_declared: false,
+        },
+    }
+}
+
+/// The tokens a call used, as the rate limiter counts them.
+pub(super) fn tokens_of(usage: &Usage) -> u64 {
+    [
+        usage.input_uncached,
+        usage.cache_read,
+        usage.cache_write_5m,
+        usage.cache_write_1h,
+        usage.cache_write_12h,
+        usage.output_text,
+        usage.output_reasoning,
+    ]
+    .into_iter()
+    .fold(0, u64::saturating_add)
+}
+
+/// The settlement item of an attempt that did not complete.
+pub(super) fn failed_item(
+    ticket: &Ticket,
+    key: &OperationKey,
+    error: &UpstreamError,
+    detail: UsageDetail,
+    pricing: &Pricing<'_>,
+) -> Result<SettleItem, AppError> {
+    let op = ticket.operation(key).ok_or(AppError::Internal(
+        "the attempt's operation was not admitted",
+    ))?;
+    settle_item_for_end(op, failed(error), detail, pricing)
+        .map_err(|_| AppError::Internal("the failed attempt cannot be settled"))
+}
+
+/// Settles `items` and `ticket`'s remaining reservations, retrying a write PostgreSQL did not
+/// confirm (§4.2 step 8); `actual_tokens` is what the rate limiter settles to.
+pub(super) async fn settle_with_retries(
+    admission: &dyn CallAdmission,
+    ticket: Ticket,
+    items: Vec<SettleItem>,
+    actual_tokens: u64,
+) -> Result<Settled, AppError> {
+    let mut ticket = ticket;
+    let mut items = items;
+    for retry in 0..=SETTLE_RETRIES {
+        match admission.settle(ticket, items, actual_tokens).await {
+            Ok(settled) => return Ok(settled),
+            Err(SettleError::Uncertain { .. }) => return Err(AppError::SettlementUncertain),
+            Err(SettleError::Failed(error)) => return Err(AppError::Admission(error.into())),
+            Err(SettleError::Retry(again)) => {
+                tracing::warn!(event = "settlement_retry", retry, error = %again.error);
+                ticket = again.ticket;
+                items = again.items;
+                if retry < SETTLE_RETRIES {
+                    tokio::time::sleep(SETTLE_BACKOFF * (retry + 1)).await;
+                }
+            }
+        }
+    }
+    Err(AppError::SettlementUnavailable)
+}
