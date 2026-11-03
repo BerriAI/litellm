@@ -84,21 +84,23 @@ impl LoginRepo for PgLoginRepo {
         audit: &AuditEntry,
         user: UserId,
         phc: &str,
-    ) -> Result<u64, IdentityRepoError> {
+    ) -> Result<(), IdentityRepoError> {
         let mut tx = self.admin.begin().await.map_err(persistence)?;
-        let raw = sqlx::query_scalar!(
+        let changed = sqlx::query!(
             "UPDATE users
                 SET password_hash = $2, password_changed_at = now(),
                     session_epoch = session_epoch + 1, updated_at = now(), version = version + 1
-              WHERE id = $1 AND deleted_at IS NULL
-          RETURNING session_epoch",
+              WHERE id = $1 AND deleted_at IS NULL",
             to_uuid(user.ulid()),
             phc
         )
-        .fetch_optional(&mut *tx)
+        .execute(&mut *tx)
         .await
         .map_err(persistence)?
-        .ok_or(IdentityRepoError::NotFound)?;
+        .rows_affected();
+        if changed == 0 {
+            return Err(IdentityRepoError::NotFound);
+        }
         let what = Audited {
             action: "user.password_change",
             target_kind: "user",
@@ -109,8 +111,7 @@ impl LoginRepo for PgLoginRepo {
         write_audit(&mut tx, audit, what)
             .await
             .map_err(persistence)?;
-        tx.commit().await.map_err(persistence)?;
-        epoch(raw)
+        tx.commit().await.map_err(persistence)
     }
 
     async fn upgrade_password_hash(

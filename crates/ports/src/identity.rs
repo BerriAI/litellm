@@ -414,13 +414,13 @@ pub trait LoginRepo: Send + Sync {
 
     /// One transaction: stores `phc`, stamps `password_changed_at`, raises the user's
     /// `session_epoch` by one (every existing session stops being valid) and audits under
-    /// `audit`. Returns the new epoch.
+    /// `audit`.
     fn set_password(
         &self,
         audit: &AuditEntry,
         user: UserId,
         phc: &str,
-    ) -> impl Future<Output = Result<u64, IdentityRepoError>> + Send;
+    ) -> impl Future<Output = Result<(), IdentityRepoError>> + Send;
 
     /// Replaces `current_phc` by `new_phc` of the same password, only while the stored hash is
     /// still `current_phc`. Sessions stay valid. Returns whether a row changed.

@@ -6,8 +6,8 @@ use litellm_infra_http::{HttpClients, PoolKey, TlsProfile, UrlPolicy};
 use litellm_ports::identity::{BreachedPasswords, IdpError};
 use litellm_util::secret::SecretValue;
 use sha1::{Digest, Sha1};
+use url::Url;
 
-const ORIGIN: &str = "https://api.pwnedpasswords.com:443";
 const RANGE_URL: &str = "https://api.pwnedpasswords.com/range/";
 const PREFIX_LEN: usize = 5;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -16,29 +16,50 @@ const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Clone)]
 pub struct HibpClient {
     http: HttpClients,
+    range_url: String,
+    policy: UrlPolicy,
 }
 
 impl HibpClient {
     pub fn new(http: &HttpClients) -> HibpClient {
-        HibpClient { http: http.clone() }
+        HibpClient::with_endpoint(http, RANGE_URL, UrlPolicy::public_only())
+    }
+
+    /// A client for a range endpoint at `range_url` (the five-digit prefix is appended to it),
+    /// reaching only what `policy` allows.
+    pub fn with_endpoint(
+        http: &HttpClients,
+        range_url: impl Into<String>,
+        policy: UrlPolicy,
+    ) -> HibpClient {
+        HibpClient {
+            http: http.clone(),
+            range_url: range_url.into(),
+            policy,
+        }
     }
 
     async fn range(&self, prefix: &str) -> Result<Bytes, IdpError> {
+        let url = format!("{}{prefix}", self.range_url);
+        let origin = Url::parse(&url)
+            .ok()
+            .and_then(|parsed| PoolKey::origin_of(&parsed))
+            .ok_or(IdpError::Unavailable)?;
         let client = self
             .http
             .client(
                 PoolKey {
                     purpose: "hibp".to_owned(),
-                    origin: ORIGIN.to_owned(),
+                    origin,
                     tls: TlsProfile::Default,
                     credential: None,
                 },
-                UrlPolicy::public_only(),
+                self.policy.clone(),
             )
             .map_err(|_| IdpError::Unavailable)?;
         let request = http::Request::builder()
             .method(http::Method::GET)
-            .uri(format!("{RANGE_URL}{prefix}"))
+            .uri(url)
             .header("add-padding", "true")
             .body(Bytes::new())
             .map_err(|_| IdpError::Unavailable)?;

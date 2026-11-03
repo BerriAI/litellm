@@ -933,3 +933,88 @@ async fn session_material_never_logged() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn status_change_alone_invalidates_existing_sessions() {
+    bounded(async {
+        let rig = Rig::new("local_status_only").await;
+        let user = rig.user("nina@example.test", None, PASSWORD).await;
+        let s = rig.session("nina@example.test", PASSWORD).await;
+        let epoch = rig.epoch(user).await;
+        assert!(rig.post(&s).await.is_ok());
+
+        sqlx::query!(
+            "UPDATE users SET status = 'disabled' WHERE id = $1",
+            to_uuid(user.ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+
+        assert_eq!(rig.epoch(user).await, epoch, "the epoch did not move");
+        assert_eq!(rig.authenticate(&s).await, Err(AuthError::Unauthenticated));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn platform_admin_of_an_sso_enforced_org_is_still_allowlisted_and_throttled() {
+    bounded(async {
+        let rig = Rig::new("local_admin_controls").await;
+        let org = rig.fx.org;
+        let admin = rig
+            .user(
+                "root-three@example.test",
+                Some(Role::PlatformAdmin),
+                PASSWORD,
+            )
+            .await;
+        rig.home_org(admin, org).await;
+        let policy = OrgAuthPolicy {
+            sso_enforced: true,
+            allowed_providers: Vec::new(),
+        };
+        rig.identity
+            .put_auth_policy(&audit(), org, &policy)
+            .await
+            .unwrap();
+        rig.settings(|s| s.login_ip_allowlist = Some(vec!["198.51.100.0/24".parse().unwrap()]))
+            .await;
+        let inside = ctx([198, 51, 100, 4]);
+        assert!(
+            rig.attempt("root-three@example.test", PASSWORD, &inside)
+                .await
+                .is_ok(),
+            "the exception is only from the organization policy"
+        );
+
+        assert_eq!(
+            rig.attempt("root-three@example.test", PASSWORD, &here())
+                .await,
+            Err(LoginError::IpNotAllowed)
+        );
+
+        for n in 1..=9 {
+            assert_eq!(
+                rig.attempt(&format!("ghost{n}@example.test"), WRONG, &inside)
+                    .await,
+                Err(LoginError::InvalidCredentials)
+            );
+        }
+        assert!(matches!(
+            rig.attempt("ghost10@example.test", WRONG, &inside).await,
+            Err(LoginError::Throttled { .. })
+        ));
+        assert!(
+            matches!(
+                rig.attempt("root-three@example.test", PASSWORD, &inside)
+                    .await,
+                Err(LoginError::Throttled { .. })
+            ),
+            "a banned source cannot log in as the platform admin either"
+        );
+    })
+    .await;
+}
