@@ -1,0 +1,71 @@
+# Mistral AI (design §7.3.8 row 8, cost-bound matrix rows "mistral · chat" and "mistral · emb",
+# evidence M1 = https://docs.mistral.ai/api/endpoint/chat, checked 2026-11-02).
+schema_version = 1
+id = "mistral"
+display_name = "Mistral AI"
+family = "compat_quirks"
+quirks = "mistral"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.mistral.ai/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+embeddings = "/embeddings"
+models = "/models"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+# M1 documents no streamed usage and no `stream_options`: streamed calls settle as estimated.
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+[protocols.embeddings]
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "stream", "stop", "n", "tools", "tool_choice",
+  "parallel_tool_calls", "response_format", "seed", "reasoning_effort", "prompt_cache_key",
+]
+renames = { max_completion_tokens = "max_tokens", seed = "random_seed" }
+
+# The OpenAI SDKs send `encoding_format` by default; the reference forwards it
+# (`MistralEmbeddingConfig`, `llms/openai/openai.py`).
+[params.embeddings]
+supported = ["encoding_format"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# M1 lists only status 200, so no status is proven not executed (matrix: `[]`, Task 39 records).
+[settlement]
+proven_zero = []
+
+# Matrix: input context_window; max_tokens enforced [M1]; reasoning not declared to count toward
+# the cap; images unbounded; files unboundable; tool types with undocumented billing.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = true
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true
+
+[model_listing]
+kind = "openai_models"

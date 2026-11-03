@@ -219,10 +219,11 @@ CREATE TABLE kek_state (
 CREATE TABLE catalog_versions (
   id uuid PRIMARY KEY, doc_kind text NOT NULL CHECK (doc_kind IN ('price_catalog','beta_headers')),
   content_sha256 text NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'), content_gz bytea NOT NULL,
+  specs_sha256 text NOT NULL CHECK (specs_sha256 ~ '^[0-9a-f]{64}$'),
   entry_count integer NOT NULL CHECK (entry_count >= 0), load_report jsonb NOT NULL,
   source text NOT NULL CHECK (source IN ('embedded','remote')), source_url text,
   is_active boolean NOT NULL DEFAULT false, created_at timestamptz NOT NULL DEFAULT now(), activated_at timestamptz,
-  UNIQUE (doc_kind, content_sha256), CHECK ((source = 'remote') = (source_url IS NOT NULL))
+  UNIQUE (doc_kind, content_sha256, specs_sha256), CHECK ((source = 'remote') = (source_url IS NOT NULL))
 );
 CREATE UNIQUE INDEX catalog_versions_one_active ON catalog_versions (doc_kind) WHERE is_active;
 -- 价格版本固定的 provider spec 契约（§7.4.3，P3 D26）

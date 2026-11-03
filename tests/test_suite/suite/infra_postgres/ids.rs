@@ -191,7 +191,7 @@ async fn catalog_version_ids_come_from_idgen() {
         let raw = catalog_without("gpt-4o");
         let doc = parse_document(&raw).unwrap();
         let outcome = PgCatalogStore::new(&l.pools, Arc::new(SequentialIds::default()))
-            .upsert_embedded(DocKind::PriceCatalog, &raw, &doc)
+            .upsert_embedded(DocKind::PriceCatalog, &raw, &doc, &[])
             .await
             .unwrap();
         assert_eq!(to_uuid(outcome.id.ulid()), seq(1));

@@ -1,5 +1,5 @@
 //! `SpecCostBound`: the generic `CostBoundProvider` of a spec's `[cost_bound]` (§7.4.5). Hooks
-//! cannot change it.
+//! cannot change it. Every matrix cell the spec marks unbounded fails closed (E-T11-1 ②).
 
 use std::sync::Arc;
 
@@ -16,11 +16,14 @@ use litellm_ports::provider::{
     Capabilities, CostBoundProvider, DeploymentView, FrozenBody, FrozenRequest, PriceLookup,
     Provider, ProviderId,
 };
+use litellm_protocol::responses;
+use serde::Deserialize;
+use serde_json::value::RawValue;
 
 use crate::params::ParamTarget;
 use crate::spec::{
-    CatalogCap, CostBoundSpec, DefaultOutputCap, ImageInput, InputSource, ToolSchemaOverhead,
-    ValidatedSpec, model_of,
+    CatalogCap, CostBoundSpec, DefaultOutputCap, FileInput, ImageInput, InputSource, ServerTools,
+    SpecProtocol, ToolSchemaOverhead, ValidatedSpec, model_of,
 };
 
 const fn fail(unit: &'static str, reason: &'static str) -> Unboundable {
@@ -28,6 +31,19 @@ const fn fail(unit: &'static str, reason: &'static str) -> Unboundable {
 }
 
 const OVERFLOW: Unboundable = fail("input_uncached", "overflow");
+const REASONING: Unboundable = fail("output_reasoning", "reasoning_not_in_cap");
+const SERVER_TOOL: Unboundable = fail("server_tool_calls", "unbounded");
+const FILE: Unboundable = fail("file_in", "unbounded");
+const UNREADABLE: Unboundable = fail("file_in", "unreadable_content");
+/// Responses input the upstream stores (a prompt template, an earlier response, a conversation):
+/// its files and tool calls are invisible to the gateway (E-T11-2).
+const STORED: Unboundable = fail("input_uncached", "server_stored_content");
+
+/// The catalog capability (`supports_reasoning`) of a reasoning model.
+const REASONING_CAPABILITY: &str = "reasoning";
+/// Content part types that carry a file or PDF in any of the OpenAI and Anthropic shapes.
+const FILE_PARTS: [&str; 3] = ["file", "document", "input_file"];
+const REASONING_OFF: &str = "none";
 
 pub struct SpecCostBound {
     spec: Arc<ValidatedSpec>,
@@ -53,8 +69,8 @@ impl SpecCostBound {
     }
 
     /// Input: the counted tokens (an estimating `count_tokens` widened by the margin) plus the
-    /// per-image tokens, else the catalog context window. Tool schemas the count does not
-    /// cover also fall back to the context window.
+    /// per-image tokens, else the catalog context window. Tool schemas and files the count does
+    /// not cover also fall back to the context window.
     fn input(
         &self,
         cb: &CostBoundSpec,
@@ -68,11 +84,19 @@ impl SpecCostBound {
                 .checked_mul(u64::from(req.image_count))
                 .ok_or(OVERFLOW)?,
         };
+        let files_uncounted = match (
+            has_files(&req.body)? || stored_content(&req.body),
+            cb.file_input,
+        ) {
+            (false, _) => false,
+            (true, FileInput::Unbounded) => return Err(FILE),
+            (true, FileInput::ContextWindow) => true,
+        };
         let tools_uncounted = req.tool_schema_bytes > 0
             && cb.tool_schema_overhead == ToolSchemaOverhead::ContextWindow;
         let counted = match (&cb.input, req.input_tokens) {
             (InputSource::ContextWindow, _) | (_, None) => None,
-            _ if tools_uncounted => None,
+            _ if tools_uncounted || files_uncounted => None,
             (InputSource::Tokenizer(_), Some(tokens)) => Some(tokens),
             (InputSource::CountTokens, Some(tokens)) => Some(apply_estimate_margin(
                 tokens,
@@ -98,12 +122,18 @@ impl SpecCostBound {
         let requested = match &req.body {
             FrozenBody::Embeddings(_) => return Ok(0),
             FrozenBody::Messages(body) => Some(body.max_tokens),
-            FrozenBody::Chat(body) => self.requested_cap(body, cb),
-            FrozenBody::Completions(body) => self.requested_cap(body, cb),
-            FrozenBody::Responses(body) => self.requested_cap(body, cb),
+            FrozenBody::Chat(body) => self.requested_cap(body),
+            FrozenBody::Completions(body) => self.requested_cap(body),
+            FrozenBody::Responses(body) => self.requested_cap(body),
         };
-        if !cb.output_cap_enforced {
+        let unenforced = SpecProtocol::of(req.body.protocol())
+            .is_some_and(|p| cb.output_cap_unenforced.contains(&p));
+        if !cb.output_cap_enforced || unenforced {
             return Err(fail("output_text", "output_cap_not_enforced"));
+        }
+        let reasoning = caps.supports.contains(REASONING_CAPABILITY) || reasoning_on(&req.body);
+        if reasoning && !cb.reasoning_in_cap {
+            return Err(REASONING);
         }
         let default = match cb.default_output_cap {
             DefaultOutputCap::Tokens(tokens) => Some(tokens),
@@ -112,22 +142,214 @@ impl SpecCostBound {
         output_cap(requested, default, caps.max_output_tokens)
     }
 
-    /// `output_cap_param`, or a client name the spec renames to it (which wins: `apply` drops
-    /// the target when both are present).
-    fn requested_cap<R: ParamTarget>(&self, body: &R, cb: &CostBoundSpec) -> Option<u64> {
-        let renamed = self
-            .spec
-            .spec()
-            .params
-            .table(R::PROTOCOL)
+    /// The first cap alias the request sets: rename sources before the cap field, since
+    /// `apply` drops the target when both are present.
+    fn requested_cap<R: ParamTarget>(&self, body: &R) -> Option<u64> {
+        self.spec
+            .cap_aliases(R::PROTOCOL)
             .into_iter()
-            .flat_map(|t| t.renames.iter())
-            .filter(|(_, to)| **to == cb.output_cap_param)
-            .map(|(from, _)| from.as_str());
-        renamed
-            .chain(std::iter::once(cb.output_cap_param.as_str()))
-            .find_map(|name| body.number(name))
-            .map(|cap| cap.max(0.0) as u64)
+            .find_map(|name| body.cap(name))
+    }
+}
+
+/// The upstream-only switches hooks write: `thinking.type` other than `disabled` (DeepSeek) and
+/// `reasoning.enabled = true` (Together).
+fn upstream_reasoning_on(extra: &litellm_protocol::Extra) -> bool {
+    let thinking = extra
+        .get("thinking")
+        .and_then(|t| t.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| kind != "disabled");
+    let reasoning = extra
+        .get("reasoning")
+        .and_then(|r| r.get("enabled"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    thinking || reasoning
+}
+
+/// What a request exposes to the bound, as far as a quirk hook can change it (E-T11b-1 ②).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Exposure {
+    choices: u32,
+    reasoning: bool,
+    server_tool: bool,
+    stored: bool,
+    files: bool,
+}
+
+impl Exposure {
+    /// Unreadable content counts as files (fail closed).
+    pub(crate) fn of(body: &FrozenBody) -> Exposure {
+        let choices = match body {
+            FrozenBody::Chat(r) => r.n.unwrap_or(1),
+            FrozenBody::Completions(r) => r.n.unwrap_or(1).max(r.best_of.unwrap_or(1)),
+            FrozenBody::Messages(_) | FrozenBody::Responses(_) | FrozenBody::Embeddings(_) => 1,
+        };
+        Exposure {
+            choices,
+            reasoning: reasoning_on(body),
+            server_tool: server_tool(body),
+            stored: stored_content(body),
+            files: has_files(body).unwrap_or(true),
+        }
+    }
+
+    /// The first input `after` adds that the bound computed on `self` did not see and that costs
+    /// under `cb`: more choices, reasoning outside the cap, a billed server tool, or input (stored
+    /// content, files) no count covered.
+    pub(crate) fn widened(&self, after: &Exposure, cb: &CostBoundSpec) -> Option<&'static str> {
+        let unbounded_tools = cb.server_tools == ServerTools::Unbounded;
+        [
+            ("n", after.choices > self.choices),
+            (
+                "reasoning",
+                !cb.reasoning_in_cap && after.reasoning && !self.reasoning,
+            ),
+            (
+                "server_tools",
+                unbounded_tools && after.server_tool && !self.server_tool,
+            ),
+            ("stored_content", after.stored && !self.stored),
+            ("files", after.files && !self.files),
+        ]
+        .into_iter()
+        .find_map(|(input, widened)| widened.then_some(input))
+    }
+}
+
+/// The request turns reasoning on (a reasoning model is read from the catalog).
+fn reasoning_on(body: &FrozenBody) -> bool {
+    match body {
+        FrozenBody::Chat(r) => {
+            r.reasoning_effort
+                .as_deref()
+                .is_some_and(|effort| effort != REASONING_OFF)
+                || upstream_reasoning_on(&r.extra)
+        }
+        FrozenBody::Responses(r) => r
+            .reasoning
+            .as_ref()
+            .is_some_and(|cfg| cfg.effort.as_deref() != Some(REASONING_OFF)),
+        FrozenBody::Messages(r) => r
+            .thinking
+            .as_ref()
+            .is_some_and(|thinking| thinking.kind != "disabled"),
+        FrozenBody::Completions(_) | FrozenBody::Embeddings(_) => false,
+    }
+}
+
+/// A Responses request that refers to input the upstream stored.
+fn stored_content(body: &FrozenBody) -> bool {
+    match body {
+        FrozenBody::Responses(r) => {
+            r.previous_response_id.is_some()
+                || r.conversation.is_some()
+                || r.extra.contains_key("prompt")
+        }
+        FrozenBody::Chat(_)
+        | FrozenBody::Messages(_)
+        | FrozenBody::Completions(_)
+        | FrozenBody::Embeddings(_) => false,
+    }
+}
+
+/// The request declares a tool the upstream runs and bills by itself.
+fn server_tool(body: &FrozenBody) -> bool {
+    match body {
+        FrozenBody::Chat(r) => {
+            r.web_search_options.is_some()
+                || r.tools.iter().flatten().any(|tool| tool.kind != "function")
+        }
+        FrozenBody::Responses(r) => r
+            .tools
+            .iter()
+            .flatten()
+            .any(|tool| !matches!(tool.kind.as_str(), "function" | "custom")),
+        FrozenBody::Messages(r) => {
+            r.mcp_servers.is_some() || r.tools.iter().flatten().any(|tool| !tool.is_custom())
+        }
+        FrozenBody::Completions(_) | FrozenBody::Embeddings(_) => false,
+    }
+}
+
+/// Only the `type` of a content part and its nested content are read; everything else is
+/// skipped without being copied.
+#[derive(Deserialize)]
+struct Part {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    content: Option<Box<RawValue>>,
+    #[serde(default)]
+    output: Option<Box<RawValue>>,
+}
+
+fn part_has_file(part: &Part) -> Result<bool, serde_json::Error> {
+    if part
+        .kind
+        .as_deref()
+        .is_some_and(|kind| FILE_PARTS.contains(&kind))
+    {
+        return Ok(true);
+    }
+    for nested in [&part.content, &part.output].into_iter().flatten() {
+        if raw_has_file(nested)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A content value (a string, a part, or an array of parts) carries a file part at any depth.
+fn raw_has_file(raw: &RawValue) -> Result<bool, serde_json::Error> {
+    let text = raw.get().trim_start();
+    if text.starts_with('[') {
+        let parts: Vec<Part> = serde_json::from_str(text)?;
+        for part in &parts {
+            if part_has_file(part)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    } else if text.starts_with('{') {
+        part_has_file(&serde_json::from_str(text)?)
+    } else {
+        Ok(false)
+    }
+}
+
+fn any_file<'a>(
+    mut contents: impl Iterator<Item = &'a RawValue>,
+) -> Result<bool, serde_json::Error> {
+    contents.try_fold(false, |found, raw| Ok(found || raw_has_file(raw)?))
+}
+
+/// The request carries a file or PDF part; content that cannot be read fails closed.
+fn has_files(body: &FrozenBody) -> Result<bool, Unboundable> {
+    let found = match body {
+        FrozenBody::Chat(r) => any_file(
+            r.messages
+                .iter()
+                .filter_map(|m| m.content.value())
+                .map(|c| &**c),
+        ),
+        FrozenBody::Messages(r) => any_file(r.messages.iter().map(|m| &*m.content)),
+        FrozenBody::Responses(r) => match &r.input {
+            Some(responses::Input::Items(items)) => any_file(items.iter().filter_map(item_content)),
+            Some(responses::Input::Text(_)) | None => Ok(false),
+        },
+        FrozenBody::Completions(_) | FrozenBody::Embeddings(_) => Ok(false),
+    };
+    found.map_err(|_| UNREADABLE)
+}
+
+fn item_content(item: &responses::Item) -> Option<&RawValue> {
+    match item {
+        responses::Item::Message(m) => m.content.as_deref(),
+        responses::Item::FunctionCallOutput(o) => Some(&o.output),
+        responses::Item::Other(raw) => Some(raw),
+        responses::Item::FunctionCall(_) | responses::Item::Reasoning(_) => None,
     }
 }
 
@@ -157,6 +379,15 @@ impl CostBoundProvider for SpecCostBound {
             .ok_or(fail("cost", "price_missing"))?;
         let caps = &entry.capabilities;
         let output = self.output(cb, req, caps)?;
+        if cb.server_tools == ServerTools::Unbounded && server_tool(&req.body) {
+            return Err(SERVER_TOOL);
+        }
+        let stored = stored_content(&req.body);
+        if stored
+            && (cb.server_tools == ServerTools::Unbounded || cb.file_input == FileInput::Unbounded)
+        {
+            return Err(STORED);
+        }
         let input = self.input(cb, req, caps)?;
         let inputs = BoundInputs {
             input_tokens: Some(input),

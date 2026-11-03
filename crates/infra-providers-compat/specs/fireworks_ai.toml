@@ -1,0 +1,83 @@
+# Fireworks AI (design §7.3.8 row 13, cost-bound matrix rows "fireworks_ai · chat" and
+# "fireworks_ai · tc / emb", evidence F1 = https://docs.fireworks.ai/api-reference/post-chatcompletions,
+# F2 = https://docs.fireworks.ai/api-reference/post-completions, checked 2026-11-02).
+schema_version = 1
+id = "fireworks_ai"
+display_name = "Fireworks AI"
+family = "compat_quirks"
+quirks = "fireworks_ai"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.fireworks.ai/inference/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+text_completion = "/completions"
+embeddings = "/embeddings"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+# F1/F2: a final usage chunk is appended by default.
+[protocols.chat]
+stream = true
+stream_usage = "always"
+
+[protocols.text_completion]
+stream = true
+stream_usage = "always"
+
+[protocols.embeddings]
+
+[params.chat]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools",
+  "tool_choice", "parallel_tool_calls", "response_format", "seed", "user", "logprobs", "top_logprobs",
+  "presence_penalty", "frequency_penalty", "reasoning_effort",
+]
+renames = { max_completion_tokens = "max_tokens" }
+
+[params.text_completion]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "logprobs", "echo",
+  "presence_penalty", "frequency_penalty", "seed", "user",
+]
+
+# `dimensions` is only accepted by nomic-ai embedding models.
+[params.embeddings]
+
+[[params.embeddings.model_rules]]
+match = "*nomic-ai*"
+add = ["dimensions"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# F1/F2 list only 200 and 422.
+[settlement]
+proven_zero = [422]
+
+# Matrix: max_tokens enforced [F1][F2]; reasoning not declared to count toward it (an injected
+# integer `reasoning_effort` budget would bound it, not done yet); no server tools.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = true
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "none"
+file_input = "unbounded"
+
+[capabilities]
+tools = true

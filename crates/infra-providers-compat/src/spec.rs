@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 pub const SCHEMA_VERSION: u32 = 1;
+/// The Messages output cap: a required field, always sent.
+pub const MESSAGES_CAP: &str = "max_tokens";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,6 +135,18 @@ pub struct EndpointPaths {
 }
 
 impl EndpointPaths {
+    /// The path of `protocol`, else its OpenAI default.
+    pub fn path(&self, protocol: SpecProtocol) -> &str {
+        let (declared, default) = match protocol {
+            SpecProtocol::Chat => (&self.chat, "/chat/completions"),
+            SpecProtocol::Responses => (&self.responses, "/responses"),
+            SpecProtocol::Messages => (&self.messages, "/messages"),
+            SpecProtocol::Embeddings => (&self.embeddings, "/embeddings"),
+            SpecProtocol::TextCompletion => (&self.text_completion, "/completions"),
+        };
+        declared.as_deref().unwrap_or(default)
+    }
+
     pub fn declared(&self) -> impl Iterator<Item = (&'static str, &str)> {
         [
             ("chat", &self.chat),
@@ -173,7 +187,74 @@ pub struct AuthSpec {
     pub optional: bool,
     #[serde(default)]
     pub static_headers: BTreeMap<String, String>,
+    /// A protocol whose endpoint takes the key under another header (deepseek `/anthropic`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<ProtocolAuth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responses: Option<ProtocolAuth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<ProtocolAuth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embeddings: Option<ProtocolAuth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_completion: Option<ProtocolAuth>,
 }
+
+/// The header auth of one protocol; its static headers are sent besides the spec-wide ones.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtocolAuth {
+    pub header: String,
+    /// `{key}` is the only placeholder; absent sends the key as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub static_headers: BTreeMap<String, String>,
+}
+
+/// The auth a request of one protocol is sent with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveAuth<'a> {
+    pub kind: AuthKind,
+    pub header: Option<&'a str>,
+    pub format: &'a str,
+    pub optional: bool,
+    pub static_headers: [Option<&'a BTreeMap<String, String>>; 2],
+}
+
+impl AuthSpec {
+    pub fn protocol(&self, protocol: SpecProtocol) -> Option<&ProtocolAuth> {
+        match protocol {
+            SpecProtocol::Chat => self.chat.as_ref(),
+            SpecProtocol::Responses => self.responses.as_ref(),
+            SpecProtocol::Messages => self.messages.as_ref(),
+            SpecProtocol::Embeddings => self.embeddings.as_ref(),
+            SpecProtocol::TextCompletion => self.text_completion.as_ref(),
+        }
+    }
+
+    /// The auth of `protocol` (`None`: a request of no protocol, such as the model list).
+    pub fn effective(&self, protocol: Option<SpecProtocol>) -> EffectiveAuth<'_> {
+        match protocol.and_then(|p| self.protocol(p)) {
+            Some(own) => EffectiveAuth {
+                kind: self.kind,
+                header: Some(own.header.as_str()),
+                format: own.format.as_deref().unwrap_or(KEY_PLACEHOLDER),
+                optional: self.optional,
+                static_headers: [Some(&self.static_headers), Some(&own.static_headers)],
+            },
+            None => EffectiveAuth {
+                kind: self.kind,
+                header: self.header.as_deref(),
+                format: self.format.as_deref().unwrap_or(KEY_PLACEHOLDER),
+                optional: self.optional,
+                static_headers: [Some(&self.static_headers), None],
+            },
+        }
+    }
+}
+
+pub const KEY_PLACEHOLDER: &str = "{key}";
 
 /// A protocol a spec can declare in `[protocols.*]` and `[params.*]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -215,7 +296,7 @@ impl SpecProtocol {
         }
     }
 
-    fn of(protocol: Protocol) -> Option<SpecProtocol> {
+    pub(crate) fn of(protocol: Protocol) -> Option<SpecProtocol> {
         SpecProtocol::ALL
             .into_iter()
             .find(|p| p.protocol() == protocol)
@@ -376,6 +457,10 @@ pub struct ParamRule {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParamTable {
+    /// The request field that carries the output cap (§7.4.5); required for chat, responses
+    /// and text_completion when the cap is enforced. Messages always use `max_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_cap: Option<String>,
     #[serde(default)]
     pub supported: BTreeSet<String>,
     /// Client name -> upstream name, applied when the request is serialized.
@@ -570,16 +655,48 @@ pub enum ToolSchemaOverhead {
     ContextWindow,
 }
 
+/// Server-side tools the upstream bills by itself (web search, code execution, connectors).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerTools {
+    /// The upstream has no separately billed server tools.
+    None,
+    /// Any declared server tool makes the request unboundable.
+    #[default]
+    Unbounded,
+}
+
+/// File and PDF input, which no tokenizer counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileInput {
+    /// Any file or document part makes the request unboundable.
+    #[default]
+    Unbounded,
+    /// A request with files is bounded by the context window.
+    ContextWindow,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CostBoundSpec {
     pub input: InputSource,
-    /// The upstream name of the output cap the gateway sends.
-    pub output_cap_param: String,
     pub output_cap_enforced: bool,
     pub default_output_cap: DefaultOutputCap,
     pub image_input: ImageInput,
     pub tool_schema_overhead: ToolSchemaOverhead,
+    /// Reasoning tokens count toward the output cap; when false a reasoning model or a request
+    /// that turns reasoning on is unboundable (E-T10-1 ③).
+    #[serde(default)]
+    pub reasoning_in_cap: bool,
+    #[serde(default)]
+    pub server_tools: ServerTools,
+    #[serde(default)]
+    pub file_input: FileInput,
+    /// Declared protocols whose upstream does not enforce the cap although the others do; their
+    /// requests are unboundable like `output_cap_enforced = false` (matrix: deepseek messages).
+    #[serde(default)]
+    pub output_cap_unenforced: BTreeSet<SpecProtocol>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -765,6 +882,54 @@ impl ValidatedSpec {
         }
     }
 
+    /// The request field that carries the output cap of `protocol` (D7 writes the frozen cap
+    /// there); `None` for a protocol without output.
+    pub fn output_cap_param(&self, protocol: SpecProtocol) -> Option<&str> {
+        match protocol {
+            SpecProtocol::Messages => Some(MESSAGES_CAP),
+            SpecProtocol::Embeddings => None,
+            other => self
+                .spec
+                .params
+                .table(other)
+                .and_then(|t| t.output_cap.as_deref()),
+        }
+    }
+
+    /// The client names that set the output cap of `protocol`: the cap field and every rename
+    /// source onto it, sources first (`apply` drops the target when both are sent).
+    pub fn cap_aliases(&self, protocol: SpecProtocol) -> Vec<&str> {
+        let Some(cap) = self.output_cap_param(protocol) else {
+            return Vec::new();
+        };
+        self.spec
+            .params
+            .table(protocol)
+            .into_iter()
+            .flat_map(|t| t.renames.iter())
+            .filter(|(_, to)| *to == cap)
+            .map(|(from, _)| from.as_str())
+            .chain(std::iter::once(cap))
+            .collect()
+    }
+
+    /// A deployment may narrow the support table but never remove the output cap (E-T11-1 ①).
+    pub fn deployment_errors(&self, d: &DeploymentParams) -> Vec<SpecError> {
+        self.spec
+            .protocols
+            .declared()
+            .flat_map(|protocol| {
+                self.cap_aliases(protocol)
+                    .into_iter()
+                    .filter(|name| d.params_remove.contains(*name))
+                    .map(move |name| SpecError::CapRemoved {
+                        protocol,
+                        name: name.to_owned(),
+                    })
+            })
+            .collect()
+    }
+
     /// The base URL a deployment's calls use (§7.4.7).
     pub fn base_url<'a>(&'a self, deployment: &'a Url) -> Result<&'a Url, OverrideRefused> {
         match self.spec.endpoint.base_url_override {
@@ -855,6 +1020,10 @@ pub enum SpecError {
     ForbiddenStaticHeader(String),
     #[error("`{0}` looks like a secret")]
     SecretLikeValue(String),
+    #[error("auth.{0} is set but the protocol is not declared")]
+    AuthWithoutProtocol(SpecProtocol),
+    #[error("auth.{0} needs auth.kind = header")]
+    ProtocolAuthNotHeader(SpecProtocol),
     // Rule 4: parameters.
     #[error("`{name}` is not a {protocol} parameter")]
     UnknownParam {
@@ -868,6 +1037,8 @@ pub enum SpecError {
     },
     #[error("params.{0} is set but the protocol is not declared")]
     ParamsWithoutProtocol(SpecProtocol),
+    #[error("params.{0}.content is not applied by the adapter")]
+    ContentUnsupported(SpecProtocol),
     #[error("{protocol} rename target `{name}` collides with another parameter")]
     RenameConflict {
         protocol: SpecProtocol,
@@ -895,6 +1066,22 @@ pub enum SpecError {
     },
     #[error("{protocol} does not support the output cap parameter, so it cannot be enforced")]
     OutputCapUnsupported { protocol: SpecProtocol },
+    #[error("{protocol} output cap `{name}` may be removed")]
+    CapRemoved {
+        protocol: SpecProtocol,
+        name: String,
+    },
+    #[error("{protocol} {position} on `{name}` may send a cap above the bounded one")]
+    CapRaised {
+        protocol: SpecProtocol,
+        name: String,
+        position: &'static str,
+    },
+    #[error("{protocol} supports `{name}` as a second output cap that is not renamed onto it")]
+    UnrenamedCapAlias {
+        protocol: SpecProtocol,
+        name: String,
+    },
     // Rule 5: usage.
     #[error("unknown usage mapping `{0}`")]
     UnknownUsageMapping(String),
