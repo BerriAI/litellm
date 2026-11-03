@@ -1,5 +1,5 @@
 mod controls;
 mod pipeline;
 
-pub(in crate::app) mod rig;
+pub(crate) mod rig;
 mod success;

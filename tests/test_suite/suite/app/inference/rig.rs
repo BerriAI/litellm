@@ -361,17 +361,17 @@ impl HealthStore for Store {
     }
 }
 
-pub(in crate::app) struct Rig {
-    pub(in crate::app) stack: Stack,
+pub(crate) struct Rig {
+    pub(crate) stack: Stack,
     pub(in crate::app) pipe: Pipe,
     pub(in crate::app) svc: Arc<PipelineServices<Api>>,
-    pub(in crate::app) stub: Arc<StubChat>,
+    pub(crate) stub: Arc<StubChat>,
     pub(in crate::app) cache_slot: Arc<Mutex<Option<CachedResponse>>>,
     pub(in crate::app) cache_reuse: Arc<AtomicBool>,
     pub(in crate::app) settle_retries: Arc<AtomicU64>,
     pub(in crate::app) health: Arc<HealthView>,
     pub(in crate::app) sealer: Arc<KeyRingSealer>,
-    pub(in crate::app) plans: Arc<Mutex<Vec<CallPlan>>>,
+    pub(crate) plans: Arc<Mutex<Vec<CallPlan>>>,
     pub(in crate::app) cache_seen: Arc<Mutex<Vec<CacheSeen>>>,
     pub(in crate::app) metrics: Arc<MetricsRegistry>,
     pub(in crate::app) caps: Arc<Caps>,
@@ -391,7 +391,7 @@ pub(in crate::app) fn closed_port() -> u16 {
         .port()
 }
 
-pub(in crate::app) fn closed_base() -> Url {
+pub(crate) fn closed_base() -> Url {
     Url::parse(&format!("http://127.0.0.1:{}/v1", closed_port())).unwrap()
 }
 
@@ -400,7 +400,7 @@ pub(in crate::app) fn base_of(addr: SocketAddr) -> Url {
 }
 
 impl Rig {
-    pub(in crate::app) async fn open(case: &str, setup: Setup) -> Rig {
+    pub(crate) async fn open(case: &str, setup: Setup) -> Rig {
         Rig::open_with(case, setup, false).await
     }
 
@@ -538,7 +538,7 @@ impl Rig {
     }
 
     /// A gateway-wide group granted to the caller's organization.
-    pub(in crate::app) async fn group(
+    pub(crate) async fn group(
         &self,
         name: &str,
         kind: ModelGroupKind,
@@ -593,7 +593,7 @@ impl Rig {
         .await
     }
 
-    pub(in crate::app) async fn deployment(
+    pub(crate) async fn deployment(
         &self,
         group: ModelGroupId,
         provider: &str,
@@ -631,7 +631,7 @@ impl Rig {
     }
 
     /// Publishes the rows written since the last call and waits until the snapshot has them.
-    pub(in crate::app) async fn publish(&mut self) {
+    pub(crate) async fn publish(&mut self) {
         let mut tx = self.stack.fx.h.pool.begin().await.unwrap();
         bump(&mut tx, &ConfigScope::Global).await.unwrap();
         tx.commit().await.unwrap();
@@ -658,7 +658,7 @@ impl Rig {
         }
     }
 
-    pub(in crate::app) async fn call(
+    pub(crate) async fn call(
         &self,
         body: Value,
         headers: &[(&str, &str)],
@@ -681,12 +681,12 @@ impl Rig {
     }
 }
 
-pub(in crate::app) fn chat(model: &str) -> Value {
+pub(crate) fn chat(model: &str) -> Value {
     json!({ "model": model, "messages": [{ "role": "user", "content": "hi" }] })
 }
 
 impl Rig {
-    pub(in crate::app) async fn close(self) {
+    pub(crate) async fn close(self) {
         self.stack.close().await;
     }
 }
@@ -803,14 +803,14 @@ pub(in crate::app) fn binding(edit: Edit) -> PluginBinding {
 }
 
 /// The provider id of [`StubChat`].
-pub(in crate::app) const STUB: &str = "stubchat";
+pub(crate) const STUB: &str = "stubchat";
 
 /// A typed `ChatProvider` injected through the port (plan E-T21-1, the narrow exception to D2):
 /// it returns `Outcome::Complete` with a usage the test chooses, only so that the repository's
 /// settlement arithmetic, headers, cache write and plugin flow run. It imitates no provider's
 /// bytes; real-byte replays belong to Task 33.
-pub(in crate::app) struct StubChat {
-    pub(in crate::app) calls: AtomicUsize,
+pub(crate) struct StubChat {
+    pub(crate) calls: AtomicUsize,
     pub(in crate::app) usage: litellm_domain::usage::Usage,
     /// The failure the next calls return instead of a response.
     pub(in crate::app) fail: Mutex<Option<litellm_ports::provider::UpstreamError>>,
@@ -1052,5 +1052,42 @@ impl Rig {
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+}
+
+impl Rig {
+    /// Replaces the caller's team policy and PTU share (after the groups it names exist) and
+    /// publishes the change.
+    pub(crate) async fn set_team(
+        &mut self,
+        policy: &litellm_domain::limits::LimitPolicy,
+        ptu_share: Option<rust_decimal::Decimal>,
+    ) {
+        let allowed_tags: &[String] = &[];
+        sqlx::query!(
+            "UPDATE teams SET limit_policy = $2, ptu_share = $3, allowed_tags = $4,
+                              version = version + 1
+              WHERE id = $1",
+            to_uuid(self.stack.fx.team.ulid()),
+            serde_json::to_value(policy).unwrap(),
+            ptu_share,
+            allowed_tags
+        )
+        .execute(&self.stack.fx.h.pool)
+        .await
+        .unwrap();
+        self.publish().await;
+    }
+
+    /// Declares `deployment` a provisioned-throughput deployment of 90 000 tpm.
+    pub(crate) async fn make_ptu(&self, deployment: DeploymentId) {
+        sqlx::query!(
+            "UPDATE deployments SET rpm = 600, tpm = 90000, ptu_count = 2, \
+             cost_per_ptu_per_hour = 1.25 WHERE id = $1",
+            to_uuid(deployment.ulid())
+        )
+        .execute(&self.stack.fx.h.pool)
+        .await
+        .unwrap();
     }
 }

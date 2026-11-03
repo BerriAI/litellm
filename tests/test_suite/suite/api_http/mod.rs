@@ -37,6 +37,9 @@ use ulid::Ulid;
 
 use crate::support::{LogBuf, bounded};
 
+mod admission_http;
+mod error;
+
 type TestReloader = Reloader<PgSnapshotSource, PgCatalogStore, SystemClock>;
 
 const CONFIG_DEADLINE: Duration = Duration::from_secs(120);
