@@ -1004,6 +1004,7 @@ impl litellm_ports::provider::Provider for StubChat {
             max_batch: None,
             tokenizer: None,
             count_tokens_native: false,
+            assistant_prefill: true,
         }
     }
 }
@@ -1238,6 +1239,7 @@ pub(in crate::app) const STUB_MESSAGES: &str = "stubmessages";
 #[derive(Default)]
 pub(in crate::app) struct StubMessages {
     pub(in crate::app) calls: AtomicUsize,
+    pub(in crate::app) seen: Mutex<Vec<litellm_protocol::messages::Request>>,
     pub(in crate::app) scripts: Mutex<VecDeque<Vec<Scripted>>>,
 }
 
@@ -1274,6 +1276,7 @@ impl litellm_ports::provider::Provider for StubMessages {
             max_batch: None,
             tokenizer: None,
             count_tokens_native: false,
+            assistant_prefill: true,
         }
     }
 }
@@ -1297,13 +1300,17 @@ impl litellm_ports::provider::CostBoundProvider for StubMessages {
 impl litellm_ports::provider::MessagesProvider for StubMessages {
     fn messages<'a>(
         &'a self,
-        _: litellm_ports::provider::Call<'a, litellm_protocol::messages::Request>,
+        call: litellm_ports::provider::Call<'a, litellm_protocol::messages::Request>,
     ) -> litellm_ports::provider::CallResult<
         'a,
         litellm_protocol::messages::Response,
         litellm_protocol::messages::StreamEvent,
     > {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(call.request.clone());
         let script = self
             .scripts
             .lock()

@@ -2,13 +2,16 @@
 
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::controls::MockControls;
+use litellm_domain::router::continuation::{DeltaFacts, LastTurn, PrefillPlan, prefill_plan};
 use litellm_ports::provider::{Call, CallResult, FrozenBody, Protocol, ProviderPorts};
-use litellm_protocol::messages::{self, Delta, StreamEvent};
+use litellm_protocol::messages::{self, Content, ContentBlock, Delta, StreamEvent};
+use litellm_protocol::{Extra, Nullable};
 use serde_json::json;
+use serde_json::value::RawValue;
 
 use litellm_domain::router::commit::EventKind;
 
-use super::{CallEndpoint, MOCK_TEXT};
+use super::{CallEndpoint, Identity, Join, MOCK_TEXT, SeamOutput};
 
 pub struct MessagesEndpoint;
 
@@ -146,6 +149,134 @@ impl CallEndpoint for MessagesEndpoint {
         Some(chunk)
     }
 
+    fn delta_facts(chunk: &StreamEvent) -> DeltaFacts {
+        match chunk {
+            StreamEvent::ContentBlockStart(event) => match &event.content_block {
+                ContentBlock::Text(_) => DeltaFacts::default(),
+                ContentBlock::ToolUse(_) | ContentBlock::ServerToolUse(_) => DeltaFacts {
+                    tool_call: true,
+                    ..DeltaFacts::default()
+                },
+                ContentBlock::Thinking(_) | ContentBlock::RedactedThinking(_) => DeltaFacts {
+                    reasoning: true,
+                    ..DeltaFacts::default()
+                },
+                ContentBlock::Image(_)
+                | ContentBlock::Document(_)
+                | ContentBlock::SearchResult(_)
+                | ContentBlock::ToolResult(_)
+                | ContentBlock::Other(_) => DeltaFacts {
+                    other_block: true,
+                    ..DeltaFacts::default()
+                },
+            },
+            StreamEvent::ContentBlockDelta(event) => match &event.delta {
+                Delta::Text(_) => DeltaFacts::default(),
+                Delta::InputJson(_) => DeltaFacts {
+                    tool_call: true,
+                    ..DeltaFacts::default()
+                },
+                Delta::Thinking(_) | Delta::Signature(_) => DeltaFacts {
+                    reasoning: true,
+                    ..DeltaFacts::default()
+                },
+                Delta::Citations(_) => DeltaFacts {
+                    annotation: true,
+                    ..DeltaFacts::default()
+                },
+                Delta::Other(_) => DeltaFacts {
+                    other_block: true,
+                    ..DeltaFacts::default()
+                },
+            },
+            StreamEvent::MessageStart(_)
+            | StreamEvent::ContentBlockStop(_)
+            | StreamEvent::MessageDelta(_)
+            | StreamEvent::MessageStop(_)
+            | StreamEvent::Ping(_)
+            | StreamEvent::Error(_)
+            | StreamEvent::Other(_) => DeltaFacts::default(),
+        }
+    }
+
+    fn answer_text(chunk: &StreamEvent) -> Option<&str> {
+        match chunk {
+            StreamEvent::ContentBlockDelta(event) => match &event.delta {
+                Delta::Text(delta) => Some(delta.text.as_str()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn constrains_output(req: &messages::Request) -> bool {
+        req.tool_choice
+            .as_ref()
+            .is_some_and(|choice| choice.kind == "any" || choice.kind == "tool")
+            || req
+                .thinking
+                .as_ref()
+                .is_some_and(|thinking| thinking.kind != "disabled")
+            || req.output_config.is_some()
+    }
+
+    fn with_prefill(req: &messages::Request, written: &str) -> Option<(messages::Request, String)> {
+        let last = req.messages.last().map(last_turn);
+        let mut next = req.clone();
+        let prefill = match prefill_plan(last.as_ref(), written)? {
+            PrefillPlan::Append => {
+                next.messages.push(assistant_turn(written)?);
+                written.to_owned()
+            }
+            PrefillPlan::ExtendTrailingPrefix(text) => {
+                *next.messages.last_mut()? = assistant_turn(&text)?;
+                text
+            }
+        };
+        Some((next, prefill))
+    }
+
+    fn join(chunk: StreamEvent, join: &mut Join) -> Option<StreamEvent> {
+        match chunk {
+            StreamEvent::MessageStart(_) => None,
+            StreamEvent::ContentBlockStart(event)
+                if event.index == 0 && matches!(event.content_block, ContentBlock::Text(_)) =>
+            {
+                None
+            }
+            StreamEvent::ContentBlockDelta(mut event) => {
+                if let Delta::Text(delta) = &mut event.delta {
+                    match join.seam.accept(&delta.text) {
+                        SeamOutput::Emit(text) if !text.is_empty() => delta.text = text,
+                        SeamOutput::Emit(_) | SeamOutput::Hold => return None,
+                    }
+                }
+                Some(StreamEvent::ContentBlockDelta(event))
+            }
+            StreamEvent::MessageDelta(mut event) => {
+                if let Some(usage) = &mut event.usage {
+                    usage.output_tokens = usage
+                        .output_tokens
+                        .map(|n| n.saturating_add(join.prior.output));
+                    if let Nullable::Value(input) = &mut usage.input_tokens {
+                        *input = input.saturating_add(join.prior.prompt);
+                    }
+                }
+                Some(StreamEvent::MessageDelta(event))
+            }
+            other => Some(other),
+        }
+    }
+
+    fn text_chunk(_: Option<&Identity>, text: &str) -> Option<StreamEvent> {
+        serde_json::from_value(json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": { "type": "text_delta", "text": text },
+        }))
+        .ok()
+    }
+
     fn mock_response(
         model: &str,
         mock: &MockControls,
@@ -163,4 +294,36 @@ impl CallEndpoint for MessagesEndpoint {
             "usage": { "input_tokens": 0, "output_tokens": 0 },
         }))
     }
+}
+
+/// The last turn of a messages request, as the continuation rules read it: a trailing assistant
+/// turn is itself a prefill.
+fn last_turn(message: &messages::Message) -> LastTurn {
+    LastTurn {
+        assistant: message.role == "assistant",
+        prefix: true,
+        text: match message.parsed_content() {
+            Ok(Content::Text(text)) => Some(text),
+            Ok(Content::Blocks(blocks)) => match blocks.as_slice() {
+                [ContentBlock::Text(block)] => Some(block.text.clone()),
+                _ => None,
+            },
+            Err(_) => None,
+        },
+    }
+}
+
+/// An assistant turn that continues `text`; the upstream is given it without trailing whitespace,
+/// which Anthropic refuses and writes again itself.
+fn assistant_turn(text: &str) -> Option<messages::Message> {
+    let trimmed = text.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let content = RawValue::from_string(serde_json::to_string(trimmed).ok()?).ok()?;
+    Some(messages::Message {
+        role: "assistant".to_owned(),
+        content,
+        extra: Extra::new(),
+    })
 }

@@ -5,6 +5,7 @@
 mod attempt;
 mod chat;
 mod completions;
+mod continuation;
 mod continuity;
 pub mod controls;
 mod messages;
@@ -20,6 +21,7 @@ use litellm_domain::controls::MockControls;
 use litellm_domain::ids::{DeploymentId, RequestId};
 use litellm_domain::money::Money;
 use litellm_domain::router::commit::EventKind;
+use litellm_domain::router::continuation::DeltaFacts;
 use litellm_ports::provider::{Call, CallResult, FrozenBody, Protocol, ProviderPorts};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -29,6 +31,7 @@ use crate::auth::{Credentials, RequestContext};
 
 pub use chat::ChatEndpoint;
 pub use completions::CompletionsEndpoint;
+pub use continuation::{Carried, Identity, Join, Seam, SeamOutput};
 pub use messages::MessagesEndpoint;
 pub use pipeline::CallPipeline;
 pub use services::{
@@ -95,6 +98,46 @@ pub trait CallEndpoint: Send + Sync + 'static {
     fn inject_usage(req: &mut Self::Req);
     /// The chunk without the usage the client did not ask for; `None` when nothing is left of it.
     fn strip_usage(chunk: Self::Chunk) -> Option<Self::Chunk>;
+
+    /// What a chunk carries besides answer text (D46).
+    fn delta_facts(_chunk: &Self::Chunk) -> DeltaFacts {
+        DeltaFacts::default()
+    }
+
+    /// The answer text a chunk carries.
+    fn answer_text(_chunk: &Self::Chunk) -> Option<&str> {
+        None
+    }
+
+    /// The id and creation time a chunk stamps the stream with.
+    fn identity(_chunk: &Self::Chunk) -> Option<Identity> {
+        None
+    }
+
+    /// Whether the request shapes its output so that a continuation could not match it (several
+    /// choices, structured output, a forced tool call).
+    fn constrains_output(_req: &Self::Req) -> bool {
+        false
+    }
+
+    /// The request extended with the answer written so far as an assistant prefill, and the text
+    /// that prefill amounts to; `None` when the endpoint has no prefill or the request's last turn
+    /// forbids one (D46).
+    fn with_prefill(_req: &Self::Req, _written: &str) -> Option<(Self::Req, String)> {
+        None
+    }
+
+    /// A chunk of a continuation as the client's stream continues: stamped with the stream's
+    /// identity, without what the client has seen (opening, echoed prefill), its usage added to
+    /// the earlier attempts'. `None` when nothing is left of it.
+    fn join(chunk: Self::Chunk, _join: &mut Join) -> Option<Self::Chunk> {
+        Some(chunk)
+    }
+
+    /// A chunk carrying `text` into the stream, for text a finished continuation still held.
+    fn text_chunk(_identity: Option<&Identity>, _text: &str) -> Option<Self::Chunk> {
+        None
+    }
 
     /// The response of a `mock` control (A.3.13.6).
     fn mock_response(

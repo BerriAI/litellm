@@ -1,0 +1,325 @@
+//! Continuing a stream that broke after the client had seen plain text (design §8.3, D46): the
+//! seam that joins the new stream to the written text, and the choice of the deployment that
+//! takes over. The rules of whether to continue are the domain's `continuation::eligible`.
+
+use std::collections::BTreeSet;
+use std::time::Instant;
+
+use litellm_domain::admission::models::ResolvedModel;
+use litellm_domain::ids::{DeploymentId, ModelGroupId};
+use litellm_domain::router::UpstreamErrorClass;
+use litellm_domain::router::continuation::{
+    ContinuationContext, Emitted, NotContinued, continued_text, eligible, reduced_cap,
+};
+use litellm_domain::usage::Usage;
+use litellm_ports::provider::{DeploymentView, FrozenRequest, ProviderId, upstream_model_of};
+use litellm_ports::telemetry::RoutingEvent;
+
+use super::CallEndpoint;
+use super::attempt::{AttemptEnd, Served};
+use super::pipeline::{CallPipeline, Frozen, deployment_url, frozen_request};
+use super::stream::StreamSuccess;
+use crate::catalog::lookup;
+use crate::config::Snapshot;
+use crate::identity::api_auth::ApiAuthentication;
+use crate::plugins::PluginMode;
+use crate::router::group_deployments;
+
+/// What of a continuation's first text is the prefill coming back, held until it is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeamOutput {
+    Hold,
+    Emit(String),
+}
+
+/// Joins the text of a continuation to the text already written: the prefill some upstreams echo
+/// and the whitespace some write again are dropped (domain `continued_text`).
+#[derive(Debug, Clone)]
+pub struct Seam {
+    prefill: String,
+    held: String,
+    joined: bool,
+}
+
+impl Seam {
+    pub fn new(prefill: &str) -> Seam {
+        Seam {
+            prefill: prefill.to_owned(),
+            held: String::new(),
+            joined: false,
+        }
+    }
+
+    /// The text of the client's stream that `delta_text` adds.
+    pub fn accept(&mut self, delta_text: &str) -> SeamOutput {
+        if self.joined {
+            return SeamOutput::Emit(delta_text.to_owned());
+        }
+        self.held.push_str(delta_text);
+        match continued_text(&self.prefill, &self.held) {
+            None => SeamOutput::Hold,
+            Some(text) => {
+                self.joined = true;
+                self.held.clear();
+                SeamOutput::Emit(text)
+            }
+        }
+    }
+
+    /// What a stream that finished still holds: text that never became more than the start of an
+    /// echo, which a finished answer is taken to have meant.
+    pub fn flush(&mut self) -> String {
+        std::mem::take(&mut self.held)
+    }
+}
+
+/// The id and creation time the client's stream opened with; the continuation's chunks carry them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub id: String,
+    pub created: u64,
+}
+
+/// The tokens the attempts before a continuation were settled at, which its usage chunk adds up
+/// with its own (the ledger counts the prompt once per attempt).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Carried {
+    pub prompt: u64,
+    pub output: u64,
+}
+
+impl Carried {
+    pub fn plus(self, usage: &Usage) -> Carried {
+        Carried {
+            prompt: self
+                .prompt
+                .saturating_add(usage.prompt_total().unwrap_or(0)),
+            output: self
+                .output
+                .saturating_add(usage.output_text)
+                .saturating_add(usage.output_reasoning),
+        }
+    }
+}
+
+/// How a continuation's chunks are joined to the client's stream.
+#[derive(Debug, Clone)]
+pub struct Join {
+    pub seam: Seam,
+    pub identity: Option<Identity>,
+    pub prior: Carried,
+}
+
+/// The attempt that was cut and the text it had written.
+pub(super) struct Cutoff<'a> {
+    pub(super) emitted: &'a Emitted,
+    pub(super) target: &'a ResolvedModel,
+    pub(super) failed: DeploymentId,
+    pub(super) class: UpstreamErrorClass,
+    pub(super) path: &'a [ModelGroupId],
+    pub(super) next_attempt: u16,
+}
+
+/// The request of a continuation for one target: the prefilled request with the output cap less
+/// what was written, and the bound facts derived from it.
+pub(super) struct Resume<E: CallEndpoint> {
+    pub(super) req: E::Req,
+    pub(super) frozen: FrozenRequest,
+    pub(super) cap: u64,
+    pub(super) input: u64,
+}
+
+/// A continuation whose stream is open, with the prefill its seam drops.
+pub(super) struct Continued<E: CallEndpoint> {
+    pub(super) success: StreamSuccess<E>,
+    pub(super) prefill: String,
+}
+
+impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
+    /// Opens the continuation of a stream cut at `cut`, or `None` when it must end as it was cut:
+    /// the call is not eligible, or no deployment can take over. Candidates are the group's other
+    /// deployments, then its fallback chain re-authorized for the caller (§8.3); each continuation
+    /// attempt is a new operation admitted and settled on its own, counted as a fallback attempt.
+    pub(super) async fn continue_stream(
+        &self,
+        f: &Frozen<E>,
+        cut: Cutoff<'_>,
+    ) -> Option<Continued<E>> {
+        let emitted = Emitted {
+            output_tokens: self.count_text(cut.emitted.text.clone()).await,
+            ..cut.emitted.clone()
+        };
+        if let Err(NotContinued { reason }) = self.eligibility(f, &cut, &emitted) {
+            tracing::debug!(event = "continuation_not_attempted", reason);
+            return None;
+        }
+        let Some((prefilled, prefill)) = E::with_prefill(&f.req, &emitted.text) else {
+            tracing::debug!(
+                event = "continuation_not_attempted",
+                reason = "unsupported_request"
+            );
+            return None;
+        };
+        let mut excluded = BTreeSet::from([cut.failed]);
+        let mut path = cut.path.to_vec();
+        let mut target = cut.target.clone();
+        let mut attempt = cut.next_attempt;
+        let mut class = cut.class;
+        loop {
+            let snapshot = self.svc.snapshot.load();
+            excluded.extend(self.without_prefill(&snapshot, f, &target));
+            let resume = self.resume_for(f, &prefilled, &target, emitted.output_tokens)?;
+            while Instant::now() < f.deadline && !f.cancel.is_cancelled() {
+                let request = self.route_request(f, &target, &excluded);
+                let Ok(decision) = self.svc.router.route_with_affinity(&request, None).await else {
+                    break;
+                };
+                let deployment = decision.deployment.id;
+                if decision.bridge.is_some() {
+                    excluded.insert(deployment);
+                    continue;
+                }
+                let ticket = match self
+                    .admit_attempt(f, &target, &decision.deployment, attempt, Some(&resume))
+                    .await
+                {
+                    Ok(ticket) => ticket,
+                    Err(error) => {
+                        tracing::warn!(event = "continuation_not_admitted", %error);
+                        return None;
+                    }
+                };
+                self.svc
+                    .metrics
+                    .routing(&self.labels_for(f, "none"), RoutingEvent::Fallback);
+                let this = attempt;
+                attempt = attempt.saturating_add(1);
+                match self
+                    .run_attempt(
+                        f,
+                        &target,
+                        decision,
+                        ticket,
+                        this,
+                        &path,
+                        true,
+                        Some(&resume),
+                    )
+                    .await
+                {
+                    Ok(AttemptEnd::Served(Served::Stream(success))) => {
+                        return Some(Continued {
+                            success: *success,
+                            prefill,
+                        });
+                    }
+                    Ok(AttemptEnd::Served(Served::Complete(success))) => {
+                        self.svc.admission.abandon(success.into_ticket()).await;
+                        return None;
+                    }
+                    Ok(AttemptEnd::Failed { error, deployment }) => {
+                        excluded.insert(deployment);
+                        class = error.class;
+                    }
+                    Err(error) => {
+                        tracing::warn!(event = "continuation_attempt_failed", %error);
+                        return None;
+                    }
+                }
+            }
+            let next = self.next_target(f, &path, class)?;
+            path.push(next.group);
+            target = next;
+        }
+    }
+
+    fn eligibility(
+        &self,
+        f: &Frozen<E>,
+        cut: &Cutoff<'_>,
+        emitted: &Emitted,
+    ) -> Result<(), NotContinued> {
+        let blocking_post_call = self.svc.plugins.iter().any(|binding| {
+            binding.mode == PluginMode::Blocking
+                && (binding.requires_full_response || binding.plugin.hooks().post_call)
+        });
+        let cx = ContinuationContext {
+            enabled: f.policy.mid_stream_continuation,
+            error_class: cut.class,
+            constrained: E::constrains_output(&f.req)
+                || f.controls.response.merge_reasoning == Some(true),
+            blocking_post_call,
+            remaining_output_cap: self
+                .output_cap_for(f, cut.target)
+                .ok()
+                .and_then(|cap| reduced_cap(cap, emitted.output_tokens)),
+        };
+        eligible(emitted, &cx)
+    }
+
+    /// The deployments of `target`'s group that cannot take a prefill: the adapter does not
+    /// encode one for the protocol, or the catalog does not list the model as accepting one.
+    fn without_prefill(
+        &self,
+        snapshot: &Snapshot,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+    ) -> Vec<DeploymentId> {
+        group_deployments(snapshot, &f.principal, target.group)
+            .into_iter()
+            .filter(|row| !self.takes_prefill(snapshot, row, target.captured.as_deref()))
+            .map(|row| row.id)
+            .collect()
+    }
+
+    fn takes_prefill(
+        &self,
+        snapshot: &Snapshot,
+        row: &litellm_ports::config::DeploymentRow,
+        captured: Option<&str>,
+    ) -> bool {
+        let (Some(ports), Some(base)) = (
+            self.svc.providers.get(&ProviderId(row.provider.clone())),
+            deployment_url(row),
+        ) else {
+            return false;
+        };
+        let adapter = ports
+            .provider()
+            .capabilities(&DeploymentView {
+                row,
+                captured_model: captured,
+                base_url: &base,
+                provider_params: &row.params.provider,
+            })
+            .assistant_prefill;
+        adapter
+            && snapshot.catalog.as_deref().is_some_and(|catalog| {
+                lookup(catalog, &row.provider, &upstream_model_of(row, captured))
+                    .is_some_and(|entry| entry.capabilities.supports.contains("assistant_prefill"))
+            })
+    }
+
+    /// The prefilled request for `target`, its output cap the target's tightened cap less what
+    /// was written; `None` when none is left.
+    fn resume_for(
+        &self,
+        f: &Frozen<E>,
+        prefilled: &E::Req,
+        target: &ResolvedModel,
+        written_tokens: u64,
+    ) -> Option<Resume<E>> {
+        let cap = reduced_cap(self.output_cap_for(f, target).ok()?, written_tokens)?;
+        let mut req = prefilled.clone();
+        let param = E::output_cap_param(&req);
+        E::set_output_cap(&mut req, cap, param);
+        let value = serde_json::to_value(&req).ok()?;
+        let input = f.input.uncached.saturating_add(written_tokens);
+        Some(Resume {
+            frozen: frozen_request::<E>(&req, &value, input),
+            req,
+            cap,
+            input,
+        })
+    }
+}

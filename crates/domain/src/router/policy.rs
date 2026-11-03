@@ -62,6 +62,9 @@ pub struct RoutingPolicy {
     pub flags: BTreeSet<GroupFlag>,
     pub fastest_response: Option<Hedge>,
     pub probe_interval_s: Option<NonZeroU32>,
+    /// Continue a stream that broke after the client saw plain text on another deployment, with
+    /// the text as an assistant prefill (D46). Off unless the group asks; a request cannot.
+    pub mid_stream_continuation: bool,
 }
 
 /// `cooldown_ms` is how long a tripped deployment stays cooling down (§8.3). `allowed_fails`

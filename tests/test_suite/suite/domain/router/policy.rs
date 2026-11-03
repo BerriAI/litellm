@@ -78,6 +78,7 @@ pub(crate) fn full_routing_policy() -> RoutingPolicy {
             hedge_delay_ms: 250,
         }),
         probe_interval_s: Some(nz(30)),
+        mid_stream_continuation: true,
     }
 }
 
@@ -349,6 +350,7 @@ fn routing_policy_validation() {
         })
         .is_ok()
     );
+    assert!(with(|p| p.mid_stream_continuation = true).is_ok());
 }
 
 #[test]

@@ -4,6 +4,7 @@
 
 pub mod affinity;
 pub mod commit;
+pub mod continuation;
 pub mod continuity;
 pub mod cooldown;
 pub mod error_class;

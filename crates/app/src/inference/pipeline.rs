@@ -668,7 +668,11 @@ fn identities<E: CallEndpoint>(req: &E::Req, controls: &RequestControls) -> Requ
 
 /// The request as the cost bound reads it: input tokens, images and tool schemas counted from
 /// the request body.
-fn frozen_request<E: CallEndpoint>(req: &E::Req, value: &Value, input: u64) -> FrozenRequest {
+pub(super) fn frozen_request<E: CallEndpoint>(
+    req: &E::Req,
+    value: &Value,
+    input: u64,
+) -> FrozenRequest {
     let images = count_images(value);
     FrozenRequest {
         body: E::frozen_body(req),

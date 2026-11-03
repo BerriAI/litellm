@@ -715,6 +715,7 @@ impl litellm_ports::provider::Provider for Unreachable {
             max_batch: None,
             tokenizer: None,
             count_tokens_native: false,
+            assistant_prefill: false,
         }
     }
 }
