@@ -1143,3 +1143,28 @@ def test_ollama_drop_params_sends_the_text_without_the_audio(
 
     assert json.loads(route.calls.last.request.content)["prompt"] == "### User:\nWhat does the audio say?\n\n"
     assert response.choices[0].message.content == "Sunny"
+
+
+@pytest.mark.parametrize("keep_alive", (0, "0", "5m", -1))
+def test_generate_request_sends_keep_alive_outside_generation_options(keep_alive: int | str) -> None:
+    request: Final = OllamaConfig().transform_request(
+        model="test-model",
+        messages=[{"role": "user", "content": "hello"}],
+        optional_params={"keep_alive": keep_alive, "temperature": 0.25},
+        litellm_params={"text_completion": True},
+        headers={},
+    )
+    assert request["keep_alive"] == keep_alive
+    assert request["options"] == {"temperature": 0.25}
+
+
+def test_generate_request_omits_an_unset_keep_alive() -> None:
+    request: Final = OllamaConfig().transform_request(
+        model="test-model",
+        messages=[{"role": "user", "content": "hello"}],
+        optional_params={"keep_alive": None, "temperature": 0.25},
+        litellm_params={"text_completion": True},
+        headers={},
+    )
+    assert "keep_alive" not in request
+    assert request["options"] == {"temperature": 0.25}
