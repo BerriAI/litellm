@@ -842,14 +842,14 @@ async fn probe_rights_of_deployment_and_org_scope_are_all_or_none() {
 }
 
 #[tokio::test]
-async fn usage_reads_the_current_minute_of_the_deployment_scope() {
+async fn usage_reads_the_whole_deployment_across_captured_models() {
     let t = TestRedis::new("health_usage").unwrap();
     let store = store(&t).await;
     let mut conn = t.connection().await.unwrap();
     away_from_window_end(&mut conn).await;
     let (busy, idle) = (deployment(), deployment());
-    let report = |tokens| HealthReport {
-        key: key(busy),
+    let report = |tokens, key| HealthReport {
+        key,
         delta: MinuteStats {
             requests: 3,
             failures: 0,
@@ -858,12 +858,12 @@ async fn usage_reads_the_current_minute_of_the_deployment_scope() {
         failures: Vec::new(),
         probe: None,
     };
-    store.report(&[report(100)]).await.unwrap();
-    store.report(&[report(20)]).await.unwrap();
     let captured = HealthKey {
         captured: Some("gpt-4o".to_owned()),
         ..key(busy)
     };
+    store.report(&[report(100, key(busy))]).await.unwrap();
+    store.report(&[report(20, captured.clone())]).await.unwrap();
 
     let usage = store
         .usage(&[key(busy), key(idle), captured])
@@ -871,5 +871,5 @@ async fn usage_reads_the_current_minute_of_the_deployment_scope() {
         .unwrap();
 
     let pairs: Vec<(u64, u64)> = usage.iter().map(|u| (u.requests, u.tokens)).collect();
-    assert_eq!(pairs, vec![(6, 120), (0, 0), (0, 0)]);
+    assert_eq!(pairs, vec![(6, 120), (0, 0), (6, 120)]);
 }

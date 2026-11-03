@@ -807,3 +807,59 @@ async fn usage_reported_by_one_view_is_seen_by_another_over_the_same_store() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_wildcard_deployment_shares_its_capacity_across_captured_models() {
+    bounded(async {
+        away_from_minute_end(10_000).await;
+        let mut w = World::new();
+        let wild = w.wildcard_group("gpt/*", Default::default());
+        let only = w.deployment_with(wild, "openai", |row| {
+            row.upstream_model = "{capture}".to_owned();
+            row.rpm = Some(2);
+        });
+        let fx = w.start("router_wildcard_capacity").await;
+
+        for model in ["gpt-4o", "gpt-4o-mini"] {
+            let flight = fx.flight_captured(wild, only, model).await;
+            let outcome = AttemptOutcome {
+                captured: Some(model.to_owned()),
+                ..fx.outcome(wild, None, 1)
+            };
+            fx.router.observe(flight, outcome);
+        }
+        fx.view.flush().await;
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+
+        let mut third = ask(wild);
+        third.group.captured = Some("gpt-5".to_owned());
+        assert!(matches!(
+            fx.route(&third).await.unwrap_err(),
+            RouterError::Unavailable(Unavailable { status: 429, .. })
+        ));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn attempts_in_flight_count_against_the_rpm_capacity() {
+    bounded(async {
+        let mut w = World::new();
+        let g = w.group("capacity", Default::default());
+        let capped = w.deployment_with(g, "openai", |row| row.rpm = Some(1));
+        let open = w.deployment(g, "openai");
+        let fx = w.start("router_in_flight_capacity").await;
+
+        let held = fx.flight(g, capped).await;
+
+        for _ in 0..3 {
+            assert_eq!(fx.chosen(g).await, open);
+        }
+        drop(held);
+        assert!(
+            [capped, open].contains(&fx.chosen(g).await),
+            "capacity is free again"
+        );
+    })
+    .await;
+}

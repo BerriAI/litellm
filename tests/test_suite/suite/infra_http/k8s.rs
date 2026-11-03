@@ -549,3 +549,33 @@ async fn unusable_k8s_dns_config_fails_only_k8s_calls() {
         assert!(!err.sent);
     }
 }
+
+#[tokio::test]
+async fn services_on_default_ports_get_a_canonical_pool_origin() {
+    let resolver = ScriptedResolver::new(&[ip("10.0.0.1")]);
+    let http =
+        HttpClients::with_resolver(HttpConfig::default(), Arc::new(resolver.clone())).unwrap();
+    let timeouts = ClientTimeouts {
+        connect: Duration::from_secs(1),
+        total: Some(Duration::from_secs(2)),
+    };
+    for (scheme, port) in [(K8sScheme::Http, 80), (K8sScheme::Https, 443)] {
+        let mut ep = endpoint(port, &["10.0.0.0/8"]);
+        ep.scheme = scheme;
+        http.k8s().pods(&ep).await.unwrap();
+
+        let client = http
+            .k8s_client(&ep, deployment(), ip("10.0.0.7"), timeouts)
+            .unwrap();
+
+        let url = ep.service_url().unwrap();
+        let req = http::Request::get(url.to_string())
+            .body(Bytes::new())
+            .unwrap();
+        let err = client.send(req).await.unwrap_err();
+        assert!(
+            matches!(err, HttpError::Policy(PolicyViolation::PodNotResolved(_))),
+            "{err:?}"
+        );
+    }
+}

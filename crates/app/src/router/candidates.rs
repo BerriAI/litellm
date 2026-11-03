@@ -11,12 +11,12 @@ use litellm_domain::cost::price::{Price, When};
 use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId};
 use litellm_domain::money::UnitPrice;
 use litellm_domain::router::health::Admission;
-use litellm_domain::router::policy::{CAPTURE_PLACEHOLDER, Endpoint};
+use litellm_domain::router::policy::Endpoint;
 use litellm_domain::router::select::CandidateFacts;
 use litellm_ports::config::{DeploymentRow, Grantee, ModelGroupRow};
 use litellm_ports::health::HealthKey;
 use litellm_ports::provider::{
-    DeploymentView, Protocol, ProviderId, ProviderRegistry, signature_family,
+    DeploymentView, Protocol, ProviderId, ProviderRegistry, signature_family, upstream_model_of,
 };
 use rust_decimal::Decimal;
 use url::Url;
@@ -129,7 +129,7 @@ fn candidate<'a>(
     local: LocalStats,
 ) -> Candidate<'a> {
     let captured = req.group.captured.as_deref();
-    let model = upstream_model(row, captured);
+    let model = upstream_model_of(row, captured);
     let entry = snapshot
         .catalog
         .as_deref()
@@ -171,14 +171,6 @@ fn candidate<'a>(
         },
         target,
     }
-}
-
-/// The model the deployment calls: the template of a wildcard group with the captured name put in.
-fn upstream_model(row: &DeploymentRow, captured: Option<&str>) -> String {
-    captured.map_or_else(
-        || row.upstream_model.clone(),
-        |model| row.upstream_model.replace(CAPTURE_PLACEHOLDER, model),
-    )
 }
 
 /// The base URL of a URL endpoint, or the Service URL of a K8s endpoint (pods are chosen later,

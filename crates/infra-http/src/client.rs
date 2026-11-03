@@ -352,7 +352,9 @@ impl HttpClients {
             .map_err(|_| HttpError::Build("k8s service address is not a url".to_owned()))?;
         let key = PoolKey {
             purpose: K8S_PURPOSE.to_owned(),
-            origin: service.origin().ascii_serialization(),
+            origin: PoolKey::origin_of(&service).ok_or_else(|| {
+                HttpError::Build("k8s service address has no host or port".to_owned())
+            })?,
             tls: TlsProfile::Default,
             credential: Some(deployment.to_string()),
         };

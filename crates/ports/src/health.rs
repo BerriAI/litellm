@@ -103,8 +103,8 @@ pub trait HealthStore: Send + Sync {
     /// Every item is attempted; the first failure is returned.
     fn report<'a>(&'a self, batch: &'a [HealthReport]) -> BoxFuture<'a, Result<(), HealthError>>;
 
-    /// The current minute's usage of every key's deployment scope (its captured-model scope for a
-    /// wildcard deployment), in order and whatever the key's organization.
+    /// The current minute's usage of every key's whole deployment (all captured models of a
+    /// wildcard deployment included), in order and whatever the key's organization.
     fn usage<'a>(
         &'a self,
         keys: &'a [HealthKey],

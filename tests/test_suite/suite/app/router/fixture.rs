@@ -699,6 +699,19 @@ impl Fx {
             .await
     }
 
+    /// An attempt in flight on exactly `deployment`, for the captured model `captured`.
+    pub(super) async fn flight_captured(
+        &self,
+        group: ModelGroupId,
+        deployment: DeploymentId,
+        captured: &str,
+    ) -> InFlight {
+        let mut pinned = ask(group);
+        pinned.group.captured = Some(captured.to_owned());
+        pinned.controls.deployment_id = Some(deployment);
+        self.route(&pinned).await.unwrap().in_flight
+    }
+
     /// An attempt in flight on exactly `deployment`.
     pub(super) async fn flight(&self, group: ModelGroupId, deployment: DeploymentId) -> InFlight {
         let mut pinned = ask(group);

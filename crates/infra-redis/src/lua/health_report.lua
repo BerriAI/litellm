@@ -3,7 +3,9 @@
 -- earlier minute are replaced, so a stored minute is always "this minute" (domain
 -- `MinuteStats`). Every value stays below 2^53, so Lua doubles are exact.
 --
--- KEYS: total [, org]. ARGV: requests, failures, tokens.
+-- KEYS: scope [, org] [, deployment]: the breaker scope, its organization bucket, and the whole
+-- deployment when the scope is one captured model of it (capacity counts the deployment).
+-- ARGV: requests, failures, tokens.
 -- Reply: {now ms, total requests, total failures [, org requests, org failures]}.
 local MINUTE_MS = 60000
 local TTL_MS = 120000
