@@ -97,7 +97,7 @@ impl ReplayGuard for RedisFlowStore {
             .eval(
                 &self.first_use,
                 &self.key("saml_replay", assertion_id),
-                &[remaining_ms(until).to_string().into_bytes()],
+                &[remaining_ms(until)?.to_string().into_bytes()],
             )
             .await
             .map_err(SessionStoreError::from)?;
@@ -110,13 +110,18 @@ impl ReplayGuard for RedisFlowStore {
 }
 
 /// Milliseconds from now until `until`, at least 1: an assertion already past its end is still
-/// remembered for an instant rather than stored without a lifetime.
-fn remaining_ms(until: Timestamp) -> u64 {
-    u64::try_from(
+/// remembered for an instant rather than stored without a lifetime. An end further away than
+/// `MAX_REPLAY_MS` is refused: remembering it for less than the time it is acceptable would let it
+/// be replayed, so the caller must reject the assertion.
+fn remaining_ms(until: Timestamp) -> Result<u64, SessionStoreError> {
+    let remaining = u64::try_from(
         until
             .as_millisecond()
             .saturating_sub(Timestamp::now().as_millisecond()),
     )
-    .unwrap_or(0)
-    .clamp(1, MAX_REPLAY_MS)
+    .unwrap_or(0);
+    if remaining > MAX_REPLAY_MS {
+        return Err(SessionStoreError::InvalidParams);
+    }
+    Ok(remaining.max(1))
 }

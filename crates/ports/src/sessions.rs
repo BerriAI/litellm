@@ -135,7 +135,8 @@ pub trait FlowStore: Send + Sync {
 
 pub trait ReplayGuard: Send + Sync {
     /// `true` the first time `assertion_id` is seen, remembered until `until`. Any error means the
-    /// answer is unknown and the caller must reject the assertion.
+    /// answer is unknown and the caller must reject the assertion. An `until` more than seven days
+    /// away is `InvalidParams`: the assertion must be rejected, never remembered for a shorter time.
     fn first_use(
         &self,
         assertion_id: &str,
