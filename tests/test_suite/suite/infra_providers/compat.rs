@@ -1758,3 +1758,90 @@ async fn fireworks_quirk_refuses_a_scope_bomb() {
     .await;
     assert_eq!(err.class, UpstreamErrorClass::BadRequest);
 }
+
+#[tokio::test]
+async fn fireworks_quirk_unknown_ref_siblings_count_toward_the_budget() {
+    let props: serde_json::Map<String, Value> = (0..50)
+        .map(|i| (format!("p{i}"), json!({"$ref": "#/definitions/X"})))
+        .collect();
+    let schema = json!({
+        "type": "object",
+        "properties": props,
+        "definitions": {"X": {"$ref": "#/nope/Y", "description": "x".repeat(500_000)}},
+    });
+    let err = refused(
+        "fireworks_ai",
+        "llama-v3p1-8b-instruct",
+        fireworks_tool(schema),
+    )
+    .await;
+    assert_eq!(err.class, UpstreamErrorClass::BadRequest);
+
+    let unknown =
+        json!({"$ref": "#/nope/Z", "description": "kept", "items": {"$ref": "#/definitions/A"}});
+    let schema = json!({
+        "type": "object",
+        "properties": {"a": {"$ref": "#/definitions/A"}, "u": unknown},
+        "definitions": {"A": {"type": "string"}},
+    });
+    let request = sent(
+        "fireworks_ai",
+        "llama-v3p1-8b-instruct",
+        fireworks_tool(schema),
+    )
+    .await;
+    assert_eq!(
+        request.body["tools"][0]["function"]["parameters"],
+        json!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "string"},
+                "u": {"$ref": "#/nope/Z", "description": "kept", "items": {"type": "string"}},
+            },
+        }),
+        "an unknown ref keeps its node; refs among its siblings are inlined"
+    );
+    let plain = json!({"type": "object", "properties": {"u": {"$ref": "#/nope/Z", "description": "kept"}}, "definitions": {"A": {"type": "string"}}});
+    let request = sent(
+        "fireworks_ai",
+        "llama-v3p1-8b-instruct",
+        fireworks_tool(plain),
+    )
+    .await;
+    assert_eq!(
+        request.body["tools"][0]["function"]["parameters"]["properties"]["u"],
+        json!({"$ref": "#/nope/Z", "description": "kept"})
+    );
+}
+
+/// Nested scopes over a large unreferenced definitions map cost nothing to expand: no scope is
+/// copied (the round-1 code cloned the whole map at every nested `$defs`, about 50 × 200 000
+/// entries here, which takes many seconds).
+#[tokio::test]
+async fn fireworks_quirk_nested_scopes_are_not_copied() {
+    let definitions: serde_json::Map<String, Value> =
+        (0..200_000).map(|i| (format!("D{i}"), json!(i))).collect();
+    let nested = (0..50).fold(json!({"type": "integer"}), |inner, i| {
+        json!({"type": "object", "$defs": {format!("s{i}"): {"type": "integer"}}, "properties": {"next": inner}})
+    });
+    let schema =
+        json!({"type": "object", "properties": {"root": nested}, "definitions": definitions});
+    let started = Instant::now();
+    let request = sent(
+        "fireworks_ai",
+        "llama-v3p1-8b-instruct",
+        fireworks_tool(schema),
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    let parameters = &request.body["tools"][0]["function"]["parameters"];
+    assert!(parameters.get("definitions").is_none());
+    assert_eq!(
+        parameters["properties"]["root"]["$defs"],
+        json!({"s49": {"type": "integer"}})
+    );
+}
