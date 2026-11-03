@@ -303,6 +303,7 @@ impl CallEndpoint for MessagesEndpoint {
     }
 
     fn mock_response(
+        _: &messages::Request,
         model: &str,
         mock: &MockControls,
         id: &str,

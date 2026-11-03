@@ -127,6 +127,7 @@ impl CallEndpoint for CompletionsEndpoint {
     }
 
     fn mock_response(
+        _: &completions::Request,
         model: &str,
         mock: &MockControls,
         id: &str,

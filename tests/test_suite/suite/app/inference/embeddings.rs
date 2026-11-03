@@ -37,9 +37,10 @@ use litellm_test_suite::tenant::GroupPolicy;
 use serde_json::{Value, json};
 
 use super::rig::{
-    Edit, Rig, STUB_EMBED, TOKENS_PER_INPUT, base_of, binding, closed_base, closed_port,
+    Edit, Rig, STUB_COUNT, STUB_EMBED, TOKENS_PER_INPUT, base_of, binding, closed_base, closed_port,
 };
 use crate::app::admission::e2e::{Setup, policy, rates};
+use crate::infra_postgres::billing::monthly;
 use crate::support::bounded;
 
 const MODEL: &str = "text-embedding-3-small";
@@ -851,7 +852,13 @@ async fn a_mock_settles_the_root_and_releases_every_part() {
             json!({ "model": "embedder", "input": texts(3), "litellm": {"mock": {"response": "x"}} }),
         )
         .await;
-        let (response, _) = complete(outcome.unwrap());
+        let (response, mocked) = complete(outcome.unwrap());
+        assert_eq!(
+            mocked.data.iter().map(|e| e.index).collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "one zero vector for each input"
+        );
+        assert_eq!(floats(&mocked), vec![0.0; 3]);
         assert_eq!(response.headers.response_cost, Some(Money::ZERO));
         assert_eq!(rig.stub_embed.calls.load(Ordering::SeqCst), 0);
         assert_eq!(rig.attempts(request).await, (4, 0));
@@ -1062,6 +1069,155 @@ async fn fan_out_calls_are_never_hedged() {
             "one attempt, not two racing"
         );
         assert_eq!(rig.stub_embed.calls.load(Ordering::SeqCst), 2);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[test]
+fn merge_refuses_indexes_that_are_not_the_parts_positions() {
+    let numbered = |indexes: &[u32]| {
+        answer(
+            indexes.iter().map(|index| embedding(*index, 0.0)).collect(),
+            Some(1),
+            Some(1),
+        )
+    };
+    assert!(merge_embeddings(vec![(0..2, numbered(&[0, 1]))]).is_some());
+    for wrong in [&[1, 0][..], &[0, 0], &[0, 2], &[1, 2]] {
+        assert!(
+            merge_embeddings(vec![(0..2, numbered(wrong))]).is_none(),
+            "{wrong:?}"
+        );
+    }
+    let second = merge_embeddings(vec![(0..1, numbered(&[0])), (1..3, numbered(&[0, 1]))]).unwrap();
+    assert_eq!(
+        second.data.iter().map(|e| e.index).collect::<Vec<_>>(),
+        vec![0, 1, 2],
+        "a later part's own indexes start at zero and are moved to its position"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_part_that_numbers_its_embeddings_wrongly_fails_the_call_but_bills_its_usage() {
+    bounded(async {
+        let mut rig = open("emb_index", Setup::default(), 2048, 8).await;
+        rig.stub_embed.max_batch.store(3, Ordering::SeqCst);
+        stub_group(&mut rig, "embedder", &[DeploymentParams::default()]).await;
+        let (_, ok) = embed(&rig, body("embedder", &texts(6))).await;
+        assert!(ok.is_ok(), "{ok:?}");
+        for (mode, case) in [(1, "reversed"), (2, "repeated"), (3, "one missing and one repeated")] {
+            rig.stub_embed.index_mode.store(mode, Ordering::SeqCst);
+            rig.settled.lock().unwrap().clear();
+            let (request, outcome) = embed(&rig, body("embedder", &texts(6))).await;
+            assert!(
+                matches!(&outcome, Err(AppError::Upstream(e)) if e.class == UpstreamErrorClass::Server),
+                "{case}: {outcome:?}"
+            );
+            assert_eq!(
+                rig.attempts(request).await,
+                (3, 0),
+                "{case}: a malformed answer is not tried again"
+            );
+            let paid = rig
+                .settled
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|item| item.cost.total == priced(&rig, TOKENS_PER_INPUT * 3))
+                .count();
+            assert_eq!(paid, 2, "{case}: both parts are billed");
+        }
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_deployment_that_does_not_embed_does_not_set_the_batch() {
+    bounded(async {
+        let mut rig = open("emb_non_native", Setup::default(), 2048, 8).await;
+        rig.stub_count.max_batch.store(1, Ordering::SeqCst);
+        let group = rig.group("embedder", ModelGroupKind::Exact, quick()).await;
+        rig.deployment(group, STUB_EMBED, closed_base(), MODEL)
+            .await;
+        rig.deployment(group, STUB_COUNT, closed_base(), "claude-x")
+            .await;
+        rig.publish().await;
+        let (request, outcome) = embed(&rig, body("embedder", &texts(3))).await;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(rig.stub_embed.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(rig.attempts(request).await, (1, 0));
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_part_that_cannot_be_bounded_is_refused_under_a_hard_budget() {
+    bounded(async {
+        let mut rig = open(
+            "emb_unbounded",
+            Setup {
+                team_policy: Some(policy(Some(monthly("1000.00")), None)),
+                ..Setup::default()
+            },
+            2048,
+            8,
+        )
+        .await;
+        rig.stub_embed.max_batch.store(1, Ordering::SeqCst);
+        rig.stub_embed.unboundable.store(true, Ordering::SeqCst);
+        stub_group(&mut rig, "embedder", &[DeploymentParams::default()]).await;
+        let (_, outcome) = embed(&rig, body("embedder", &texts(2))).await;
+        assert!(
+            matches!(
+                outcome,
+                Err(AppError::Admission(
+                    litellm_app::admission::AdmissionFailure::Unboundable(_)
+                ))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(rig.stub_embed.calls.load(Ordering::SeqCst), 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_estimated_part_makes_the_calls_usage_estimated() {
+    bounded(async {
+        let mut rig = open("emb_estimated", Setup::default(), 2048, 8).await;
+        rig.stub_embed.max_batch.store(1, Ordering::SeqCst);
+        stub_group(&mut rig, "embedder", &[DeploymentParams::default()]).await;
+        let source = |rig: &Rig| {
+            rig.cache_slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|entry| entry.usage.usage_source)
+        };
+        let (_, outcome) = embed(&rig, body("embedder", &texts(3))).await;
+        assert!(outcome.is_ok());
+        assert_eq!(
+            source(&rig),
+            Some(litellm_domain::usage::UsageSource::Upstream)
+        );
+        for marker in ["0", "2"] {
+            *rig.stub_embed.estimated_on.lock().unwrap() = Some(marker.to_owned());
+            let (_, outcome) = embed(&rig, body("embedder", &texts(3))).await;
+            assert!(outcome.is_ok());
+            assert_eq!(
+                source(&rig),
+                Some(litellm_domain::usage::UsageSource::Estimated),
+                "part {marker}"
+            );
+        }
         rig.close().await;
     })
     .await;

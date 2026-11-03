@@ -290,6 +290,7 @@ impl CallEndpoint for ChatEndpoint {
     }
 
     fn mock_response(
+        _: &chat::Request,
         model: &str,
         mock: &MockControls,
         id: &str,

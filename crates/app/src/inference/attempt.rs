@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use super::continuation::Resume;
 use super::continuity::{carries_opaque, strip_opaque, wrap_response};
 use super::controls::{byok, injected_fault, unsupported_policy};
-use super::embeddings::Routed;
+use super::fanout::Routed;
 use super::hedge::Launch;
 use super::pipeline::{
     CallPipeline, Frozen, Observed, context_capacity, deployment_url, plugin_error,
@@ -727,7 +727,6 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         })
     }
 
-    /// Opens the upstream call; `None` when `stop` abandoned it first.
     /// Starts what runs beside an upstream call: the `during_call` plugins, which stop it through
     /// the returned token (the child of the hedged round's, when there is one).
     pub(super) fn start_upstream(&self, f: &Frozen<E>, stop: Stop<'_>) -> CancellationToken {
@@ -744,6 +743,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         upstream_cancel
     }
 
+    /// Opens the upstream call; `None` when `stop` abandoned it first.
     async fn open_upstream(
         &self,
         f: &Frozen<E>,

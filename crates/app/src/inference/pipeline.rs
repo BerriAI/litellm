@@ -949,7 +949,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 return Err(error);
             }
         };
-        let response = E::mock_response(E::model(&f.req), &mock, &id, created)
+        let response = E::mock_response(&f.req, E::model(&f.req), &mock, &id, created)
             .map_err(|_| AppError::Internal("mock response"))?;
         let response = match self.after_upstream(&f, response, &ticket).await {
             Ok(response) => response,
