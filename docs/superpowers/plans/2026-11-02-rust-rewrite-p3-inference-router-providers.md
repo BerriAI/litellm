@@ -732,6 +732,24 @@ CREATE TABLE price_backfill_applied (adjusts_event_id uuid NOT NULL, overrides_r
   - `continued_response_is_not_cached`。
 - [ ] **Step 2–4**：确认失败 → 实现 → CP（过滤 `domain::router::continuation app::inference::continuation`）。 - [ ] **Step 5: Commit**：`feat(inference): continue a broken stream on another deployment via assistant prefill`。
 
+### Task 22c: 对冲执行器、mock + 流式与适配器干净 EOF 判定（§8.3、A.3.13.6，E-T22-2 S-4/S-8、E-T22-3、E-T27-1）
+
+**前置**：Task 22、22b、Task 16（`Hedge::winner`）。
+
+**范围（全部来自 E-T22-2/E-T22-3/E-T27-1，不新增能力）**：
+- **对冲执行器**（`fastest_response`）：并发 attempt，每个有独立 ticket、子取消令牌与 `operation`；按 `hedge_delay_ms` 错开发起；`Hedge::winner` 选择首个满足提交条件者；败者取消（drop 上游流）并等待其 `PartialEvidence`/未调用结算完成后才结束请求，不得遗留预占或 `InFlight`；对冲的每个 attempt 独立 `admit`，预算或限流拒绝则不发起该 attempt；胜者之外的输出不得写给客户端。22c 完成前策略校验拒绝 `fastest_response`，22c 完成时撤销该拒绝并补"配置可通过"的测试。
+- **mock + 流式**（A.3.13.6）：`mock_response` 与 `stream=true` 合成 chunk 流（role delta、按固定切分的内容 chunk、finish chunk、可选 usage chunk、`[DONE]`），经同一 `Committer`；`mock` 不产生真实上游 attempt，沿用 E-T22-2 的 StubChat 窄例外。
+- **适配器干净 EOF**（`crates/infra-providers-compat/src/adapter.rs` 的 EOF 分支，Task 22 之前即存在）：上游在已见 finish 事件之前干净关闭连接（无终止事件）时必须判定为上游错误 `Connection`（可续写、可重试），已见 finish/`[DONE]` 才算完成；不得把截断当作成功完成。
+- **captured_model**（E-T27-1）：`UsageDetail::Llm` 记录通配部署实际命中的上游模型名（captured_model），供补价重算解析通配事件；账本 DDL 只在 schema.sql 原处改并单独 `chore(db)` 提交，若该列已存在则只补写入。
+
+**Files:** Create: `crates/app/src/inference/{hedge.rs, mock_stream.rs}`；Modify: `crates/app/src/inference/{pipeline.rs, stream.rs, mod.rs}`、`crates/infra-providers-compat/src/adapter.rs`、`crates/domain/src/router/policy.rs`（撤销 `fastest_response` 拒绝）、涉及 captured_model 的 domain usage 类型与 `crates/infra-postgres` 账本写入；Test: `tests/test_suite/suite/app/inference/{hedge.rs, mock_stream.rs}`、`suite/infra_providers/` 的 EOF 用例。
+
+**Interfaces:** Consumes: Task 22 `Committer`/`settle_ending`、22b 的续写与 `ClientWatch`、Task 16 `Hedge::winner`；Produces: `app::inference::hedge::run_hedged(…)`、`mock_stream::synthesize(…)`，形态由实现者定，遵守 SSOT（不复制 pipeline 的结算路径）。
+
+- [ ] **Step 1: 写失败测试**：对冲——两个 attempt，后发者先到首内容 → 胜者为先到者、败者上游被 drop 且账本无悬挂；败者先失败不影响胜者；全部失败 → 单一终态错误；`hedge_delay_ms` 内主 attempt 已提交则不发起第二个；预算只够一个 attempt 时只发一个；客户端离开时全部 attempt 取消并结算。mock 流——chunk 序列、usage 开关、`[DONE]`、拒绝与 `stream_options` 的组合；干净 EOF——无终止事件的流 → `Connection` 错误，有 `[DONE]` → 完成；captured_model——通配部署事件写入命中模型名。每条测试配改坏变体（删败者取消、删 EOF 判定、胜者选择反转）必须被杀。
+- [ ] **Step 2–4**：确认失败 → 实现 → CP（过滤 `app::inference infra_providers domain::router`，≤3 次，覆盖率：hedge 与 EOF 判定 100%）。
+- [ ] **Step 5: Commit**：`feat(inference): hedged execution, mock streaming and truncated-stream detection (E-T22-3)`。
+
 ### Task 23: embeddings 分批与 count_tokens（§7.2、§8.4，D32、D33）
 
 **Files:** Create: `crates/app/src/inference/{embeddings.rs, count_tokens.rs}`；Modify: `crates/infra-providers-core/src/params.rs`（provider → tokenizer 名映射，由适配器写入 `Capabilities.tokenizer`；app 只读 `Capabilities`，不依赖 infra-providers-core，P-6）、`crates/infra-providers-compat/src/adapter.rs`（填 `Capabilities.tokenizer`）；Test: `tests/test_suite/suite/app/inference/{embeddings.rs, count_tokens.rs}`
