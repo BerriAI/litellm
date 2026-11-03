@@ -182,6 +182,87 @@ pub trait Envelope: Send + Sync {
         wrapped_dek: &[u8],
         to: &KekId,
     ) -> Result<Vec<u8>, EnvelopeError>;
+    /// A fresh random data key wrapped by `kek`; the plaintext key is not returned.
+    fn new_wrapped_data_key(&self, kek: &KekId) -> Result<SealedDek, EnvelopeError>;
+    /// The data key wrapped by `kek` in `wrapped_dek`.
+    fn unwrap_data_key(&self, kek: &KekId, wrapped_dek: &[u8]) -> Result<DataKey, EnvelopeError>;
+    /// Seals `plaintext` under `dek`, bound to `aad`, with a fresh random nonce.
+    fn seal_with_data_key(
+        &self,
+        dek: &DataKey,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, EnvelopeError>;
+    /// Opens the output of [`Envelope::seal_with_data_key`]; any authentication failure is
+    /// `Decrypt`.
+    fn open_with_data_key(
+        &self,
+        dek: &DataKey,
+        aad: &[u8],
+        sealed: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, EnvelopeError>;
+}
+
+/// A plaintext AES-256 data key, zeroized on drop and never rendered.
+pub struct DataKey(zeroize::Zeroizing<[u8; 32]>);
+
+impl DataKey {
+    pub fn new(material: zeroize::Zeroizing<[u8; 32]>) -> DataKey {
+        DataKey(material)
+    }
+
+    pub fn expose(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for DataKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DataKey(<redacted>)")
+    }
+}
+
+/// A data key as stored: wrapped by the KEK `kek_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedDek {
+    pub kek_id: KekId,
+    pub wrapped_dek: Vec<u8>,
+}
+
+/// A team's stored data key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTeamDek {
+    pub kek_id: KekId,
+    pub wrapped_dek: Vec<u8>,
+    pub version: u64,
+}
+
+/// Why a team data key could not be read or created.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TeamDekError {
+    /// The key to create is not wrapped by the active KEK of `kek_state` (or `kek_state` is not
+    /// initialized); nothing was written (D42). The caller retries after its snapshot reloads.
+    #[error("team data key is not wrapped by the active kek")]
+    StaleKek,
+    #[error("team data key could not be created: {0}")]
+    Envelope(#[from] EnvelopeError),
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+/// The `team_deks` rows (design §5.3, §8.13): one data key per team, wrapped by a KEK.
+pub trait TeamDekRepo: Send + Sync {
+    /// The data key of `team`. When the team has none, `wrap` creates one wrapped by `kek`,
+    /// which must be the active KEK (checked under the `FOR SHARE` lock on `kek_state`, D42);
+    /// a key a concurrent caller stored first wins and is the one returned.
+    fn get_or_create<W>(
+        &self,
+        team: TeamId,
+        kek: &KekId,
+        wrap: W,
+    ) -> impl Future<Output = Result<StoredTeamDek, TeamDekError>> + Send
+    where
+        W: FnOnce() -> Result<SealedDek, EnvelopeError> + Send;
 }
 
 /// A borrowed envelope is an envelope, so one key ring can serve several users.
@@ -210,6 +291,32 @@ impl<T: Envelope + ?Sized> Envelope for &T {
         to: &KekId,
     ) -> Result<Vec<u8>, EnvelopeError> {
         (**self).rewrap(from, wrapped_dek, to)
+    }
+
+    fn new_wrapped_data_key(&self, kek: &KekId) -> Result<SealedDek, EnvelopeError> {
+        (**self).new_wrapped_data_key(kek)
+    }
+
+    fn unwrap_data_key(&self, kek: &KekId, wrapped_dek: &[u8]) -> Result<DataKey, EnvelopeError> {
+        (**self).unwrap_data_key(kek, wrapped_dek)
+    }
+
+    fn seal_with_data_key(
+        &self,
+        dek: &DataKey,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, EnvelopeError> {
+        (**self).seal_with_data_key(dek, aad, plaintext)
+    }
+
+    fn open_with_data_key(
+        &self,
+        dek: &DataKey,
+        aad: &[u8],
+        sealed: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, EnvelopeError> {
+        (**self).open_with_data_key(dek, aad, sealed)
     }
 }
 

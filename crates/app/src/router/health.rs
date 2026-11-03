@@ -8,13 +8,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use futures_util::future::try_join;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::cooldown::counts_toward_failure_rate;
 use litellm_domain::router::cooldown::{AllowedFails, FailureClass, MinuteStats};
 use litellm_domain::router::health::HealthState;
 use litellm_ports::clock::Clock;
 use litellm_ports::health::{
-    FailureSample, HealthError, HealthKey, HealthReport, HealthStore, ProbeResult,
+    FailureSample, HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage, ProbeResult,
 };
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
@@ -48,13 +49,22 @@ pub enum Outcome {
 #[derive(Debug, Clone, Copy)]
 struct Cached {
     state: HealthState,
+    usage: MinuteUsage,
     at_ms: i64,
+}
+
+/// A key's breaker state and the minute's usage of its deployment, read together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyHealth {
+    pub state: HealthState,
+    pub usage: MinuteUsage,
 }
 
 #[derive(Default)]
 struct Pending {
     requests: u64,
     failures: u64,
+    tokens: u64,
     samples: Vec<FailureSample>,
     probe: Option<ProbeResult>,
 }
@@ -83,31 +93,45 @@ impl HealthView {
     /// The state of `k`, at most one second old. When the store cannot answer, the last known
     /// state stands (healthy if there is none) and the next read tries again after a second.
     pub async fn state(&self, k: &HealthKey) -> HealthState {
+        self.read(k).await.state
+    }
+
+    /// The state of `k` and the shared usage of its deployment this minute, read in one round
+    /// and cached for one second together. The usage is the store's count with whatever this
+    /// instance has counted since its last report added.
+    pub async fn read(&self, k: &HealthKey) -> KeyHealth {
         let now_ms = self.now_ms();
         let previous = {
             let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
             match cache.get_mut(k) {
                 Some(cached) if now_ms.saturating_sub(cached.at_ms) < STATE_TTL_MS => {
-                    return cached.state;
+                    return self.with_unreported(k, cached.state, cached.usage);
                 }
                 Some(cached) => {
                     cached.at_ms = now_ms;
-                    Some(cached.state)
+                    Some((cached.state, cached.usage))
                 }
                 None => None,
             }
         };
-        let state = match self.store.snapshot(std::slice::from_ref(k)).await {
-            Ok(states) => {
+        let fetched = try_join(
+            self.store.snapshot(std::slice::from_ref(k)),
+            self.store.usage(std::slice::from_ref(k)),
+        )
+        .await;
+        let fresh = match fetched {
+            Ok((states, usages)) => {
                 self.mark_reachable(k);
-                states.first().copied()
+                states.first().copied().zip(usages.first().copied())
             }
             Err(error) => {
                 self.mark_unreachable(k, &error);
                 None
             }
         };
-        let state = state.or(previous).unwrap_or(HealthState::Healthy);
+        let (state, usage) = fresh
+            .or(previous)
+            .unwrap_or((HealthState::Healthy, MinuteUsage::default()));
         self.cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -115,10 +139,39 @@ impl HealthView {
                 k.clone(),
                 Cached {
                     state,
+                    usage,
                     at_ms: now_ms,
                 },
             );
-        state
+        self.with_unreported(k, state, usage)
+    }
+
+    fn with_unreported(&self, k: &HealthKey, state: HealthState, shared: MinuteUsage) -> KeyHealth {
+        let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let (requests, tokens) = pending
+            .iter()
+            .filter(|(key, _)| key.deployment == k.deployment && key.captured == k.captured)
+            .fold((0u64, 0u64), |(requests, tokens), (_, p)| {
+                (
+                    requests.saturating_add(p.requests),
+                    tokens.saturating_add(p.tokens),
+                )
+            });
+        KeyHealth {
+            state,
+            usage: MinuteUsage {
+                requests: shared.requests.saturating_add(requests),
+                tokens: shared.tokens.saturating_add(tokens),
+            },
+        }
+    }
+
+    /// Counts the tokens of an attempt recorded for `k`; they reach the store with the next
+    /// [`HealthView::flush`].
+    pub fn add_tokens(&self, k: &HealthKey, tokens: u64) {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = pending.entry(k.clone()).or_default();
+        entry.tokens = entry.tokens.saturating_add(tokens);
     }
 
     /// Counts one attempt; it reaches the store with the next [`HealthView::flush`].
@@ -180,6 +233,7 @@ impl HealthView {
                     requests: pending.requests,
                     failures: pending.failures,
                 },
+                tokens: pending.tokens,
                 failures: pending.samples,
                 probe: pending.probe,
             })
