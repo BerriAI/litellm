@@ -255,6 +255,7 @@ impl PrincipalRepo for PgPrincipalRepo {
         audit: &AuditEntry,
         user: UserId,
         email: &str,
+        password_hash: &str,
         platform_org: OrgId,
         platform_team: TeamId,
     ) -> Result<(), AuthRepoError> {
@@ -273,9 +274,11 @@ impl PrincipalRepo for PgPrincipalRepo {
         }
         let org = to_uuid(platform_org.ulid());
         sqlx::query!(
-            "INSERT INTO users (id, email, platform_role) VALUES ($1, $2, 'platform_admin')",
+            "INSERT INTO users (id, email, platform_role, password_hash, password_changed_at)
+             VALUES ($1, $2, 'platform_admin', $3, now())",
             to_uuid(user.ulid()),
-            email
+            email,
+            password_hash
         )
         .execute(&mut *tx)
         .await

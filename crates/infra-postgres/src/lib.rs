@@ -18,6 +18,7 @@ pub mod kek;
 pub mod keys;
 pub mod license;
 pub mod listener;
+pub mod logins;
 pub mod models;
 pub mod partitions;
 pub mod pools;

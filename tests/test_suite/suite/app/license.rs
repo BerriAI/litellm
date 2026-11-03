@@ -1759,6 +1759,7 @@ async fn counters_exclude_system_rows_and_service_accounts() {
                 &audit,
                 UserId::new(Ulid::new()),
                 "admin@example.test",
+                litellm_domain::identity::password::DUMMY_PHC,
                 OrgId::new(Ulid::new()),
                 TeamId::new(Ulid::new()),
             )
@@ -1940,6 +1941,7 @@ async fn a_second_bootstrap_does_not_count_again() {
                     &audit,
                     UserId::new(Ulid::new()),
                     email,
+                    litellm_domain::identity::password::DUMMY_PHC,
                     OrgId::new(Ulid::new()),
                     TeamId::new(Ulid::new()),
                 )

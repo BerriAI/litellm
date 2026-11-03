@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE users\n                SET password_hash = $2, password_changed_at = now(),\n                    session_epoch = session_epoch + 1, updated_at = now(), version = version + 1\n              WHERE id = $1 AND deleted_at IS NULL\n          RETURNING session_epoch",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "session_epoch",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "99b18bd44c6dca92040274a43009c5fd607f3d89fcbebe36ceb0c8963595dd77"
+}

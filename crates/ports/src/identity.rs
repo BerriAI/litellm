@@ -13,13 +13,15 @@ use ipnet::IpNet;
 use litellm_domain::authz::{Role, RoleGrant};
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::identity::AuthSettings;
-use litellm_domain::identity::login::OrgAuthPolicy;
+use litellm_domain::identity::login::{OrgAuthPolicy, UserStatus};
 use litellm_domain::identity::mapping::{MappingMatch, MappingTarget, RoleMapping, RoleSync};
 use litellm_domain::identity::provider::{ProviderKind, ProviderScope};
 use litellm_domain::ids::{
     ApiKeyId, CredentialId, IdentityProviderId, JwtKeyMappingId, OrgId, RoleMappingId, TeamId,
     UserId,
 };
+
+use litellm_util::secret::SecretValue;
 
 pub use litellm_domain::identity::provider::ProviderMode;
 
@@ -319,4 +321,119 @@ pub trait IdentityRepo: Send + Sync {
         &self,
         key: ApiKeyId,
     ) -> impl Future<Output = Result<MappedKey, IdentityRepoError>> + Send;
+}
+
+/// Why an identity-provider call or a password operation failed. Texts never carry a secret.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum IdpError {
+    #[error("provider discovery failed")]
+    Discovery,
+    #[error("provider key set unavailable")]
+    Jwks,
+    #[error("token request failed")]
+    Token,
+    /// The id token was refused; the payload names the reason (an enum variant name).
+    #[error("id token rejected: {0}")]
+    IdTokenRejected(String),
+    #[error("provider policy violated")]
+    PolicyViolation,
+    #[error("service unavailable")]
+    Unavailable,
+}
+
+/// The outcome of checking a password against a stored hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordCheck {
+    /// `needs_rehash` is set when the stored hash uses weaker parameters than the current ones.
+    Match {
+        needs_rehash: bool,
+    },
+    Mismatch,
+}
+
+pub trait PasswordHasher: Send + Sync {
+    /// A PHC string for `pw` with a fresh random salt.
+    fn hash(&self, pw: &SecretValue) -> impl Future<Output = Result<String, IdpError>> + Send;
+
+    /// Checks `pw` against `phc`; a stored hash that cannot be parsed is a `Mismatch`.
+    fn verify(
+        &self,
+        pw: &SecretValue,
+        phc: &str,
+    ) -> impl Future<Output = Result<PasswordCheck, IdpError>> + Send;
+}
+
+pub trait BreachedPasswords: Send + Sync {
+    /// Whether `pw` appears in a known breach corpus.
+    fn is_breached(&self, pw: &SecretValue) -> impl Future<Output = Result<bool, IdpError>> + Send;
+}
+
+/// The local account a login name resolves to.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocalCredential {
+    pub user: UserId,
+    /// `None` for an account without a local password.
+    pub phc: Option<String>,
+    pub status: UserStatus,
+    pub home_org: Option<OrgId>,
+    pub is_platform_admin: bool,
+}
+
+impl std::fmt::Debug for LocalCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalCredential")
+            .field("user", &self.user)
+            .field("status", &self.status)
+            .field("home_org", &self.home_org)
+            .field("is_platform_admin", &self.is_platform_admin)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a request authenticated by a session is checked against, read from the database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSubject {
+    pub status: UserStatus,
+    pub session_epoch: u64,
+    pub grants: Vec<RoleGrant>,
+}
+
+pub trait LoginRepo: Send + Sync {
+    /// The stored PHC string of a live user; `None` for an unknown user or one without a local
+    /// password.
+    fn password_hash(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = Result<Option<String>, IdentityRepoError>> + Send;
+
+    /// The live user whose e-mail equals `login_name` (already `normalize_login_name`d).
+    fn local_credentials(
+        &self,
+        login_name: &str,
+    ) -> impl Future<Output = Result<Option<LocalCredential>, IdentityRepoError>> + Send;
+
+    /// One transaction: stores `phc`, stamps `password_changed_at`, raises the user's
+    /// `session_epoch` by one (every existing session stops being valid) and audits under
+    /// `audit`. Returns the new epoch.
+    fn set_password(
+        &self,
+        audit: &AuditEntry,
+        user: UserId,
+        phc: &str,
+    ) -> impl Future<Output = Result<u64, IdentityRepoError>> + Send;
+
+    /// Replaces `current_phc` by `new_phc` of the same password, only while the stored hash is
+    /// still `current_phc`. Sessions stay valid. Returns whether a row changed.
+    fn upgrade_password_hash(
+        &self,
+        user: UserId,
+        current_phc: &str,
+        new_phc: &str,
+    ) -> impl Future<Output = Result<bool, IdentityRepoError>> + Send;
+
+    /// `None` when the user does not exist or was deleted.
+    fn session_subject(
+        &self,
+        user: UserId,
+    ) -> impl Future<Output = Result<Option<SessionSubject>, IdentityRepoError>> + Send;
 }

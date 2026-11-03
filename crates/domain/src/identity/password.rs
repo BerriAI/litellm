@@ -46,3 +46,8 @@ pub fn check_password(p: &PasswordPolicy, candidate: &str) -> Result<(), Passwor
     }
     Ok(())
 }
+
+/// The hash a login attempt for an unknown account is checked against, so that every attempt
+/// costs one argon2id verification at the current parameters. It is well formed, belongs to no
+/// password anyone knows, and its parameters must stay equal to the hasher's current ones.
+pub const DUMMY_PHC: &str = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";

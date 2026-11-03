@@ -122,13 +122,15 @@ pub trait PrincipalRepo: Send + Sync {
     -> impl Future<Output = Result<BootstrapState, AuthRepoError>> + Send;
 
     /// One transaction (D29, D30): the first `platform_admin` user, the `platform-system`
-    /// organization and its system team, and the `bootstrap_state` row, audited under `audit`.
+    /// organization and its system team, and the `bootstrap_state` row, audited under `audit`. The
+    /// user's `password_hash` is the PHC string of its initial password.
     /// `Conflict` (nothing written) when the row already exists.
     fn bootstrap(
         &self,
         audit: &AuditEntry,
         user: UserId,
         email: &str,
+        password_hash: &str,
         platform_org: OrgId,
         platform_team: TeamId,
     ) -> impl Future<Output = Result<(), AuthRepoError>> + Send;

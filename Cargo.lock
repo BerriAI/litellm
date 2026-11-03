@@ -140,6 +140,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03918c3dbd7701a85c6b9887732e2921175f26c350b4563841d0958c21d57e6d"
 
 [[package]]
+name = "argon2"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c3610892ee6e0cbce8ae2700349fcf8f98adb0dbfbee85aec3c9179d29cc072"
+dependencies = [
+ "base64ct",
+ "blake2",
+ "cpufeatures 0.2.17",
+ "password-hash",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2473,6 +2485,7 @@ name = "litellm-app"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "hex",
@@ -2590,6 +2603,23 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "litellm-infra-identity"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "bytes",
+ "hex",
+ "http",
+ "litellm-infra-http",
+ "litellm-ports",
+ "litellm-util",
+ "rand 0.8.8",
+ "sha1",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2869,6 +2899,7 @@ dependencies = [
 name = "litellm-test-suite"
 version = "0.1.0"
 dependencies = [
+ "argon2",
  "aws-smithy-eventstream",
  "aws-smithy-types",
  "axum",
@@ -2891,6 +2922,7 @@ dependencies = [
  "litellm-infra-catalog",
  "litellm-infra-cloud-auth",
  "litellm-infra-http",
+ "litellm-infra-identity",
  "litellm-infra-license",
  "litellm-infra-postgres",
  "litellm-infra-providers-compat",
@@ -3215,6 +3247,17 @@ dependencies = [
  "redox_syscall 0.5.18",
  "smallvec",
  "windows-link",
+]
+
+[[package]]
+name = "password-hash"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "346f04948ba92c43e8469c1ee6736c7563d71012b17d40745260fe106aac2166"
+dependencies = [
+ "base64ct",
+ "rand_core 0.6.4",
+ "subtle",
 ]
 
 [[package]]
