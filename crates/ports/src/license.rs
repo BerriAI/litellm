@@ -5,9 +5,11 @@ use std::collections::BTreeMap;
 use std::future::Future;
 
 use jiff::Timestamp;
-use litellm_domain::ids::LicenseId;
+use litellm_domain::ids::{LicenseId, OrgId};
 use litellm_domain::license::clock;
 use litellm_domain::license::document::{DocError, ParsedLicense, ParsedSrl};
+use litellm_domain::license::feature::FeatureId;
+use litellm_domain::license::gate::WriteClass;
 use litellm_domain::state::license::LicenseState;
 use uuid::Uuid;
 
@@ -170,6 +172,60 @@ pub struct UsageDrift {
     pub actual: u64,
 }
 
+/// How the feature gate treated a write to a configuration that uses an unlicensed feature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatedWriteVerdict {
+    /// A `Create` or `Expand` was refused (`license.gated_write_denied`).
+    Denied,
+    /// A `Narrow`, `Disable` or `Delete` was allowed (`license.gated_config_narrowed`).
+    Narrowed,
+}
+
+impl GatedWriteVerdict {
+    pub fn action(&self) -> &'static str {
+        match self {
+            GatedWriteVerdict::Denied => "license.gated_write_denied",
+            GatedWriteVerdict::Narrowed => "license.gated_config_narrowed",
+        }
+    }
+}
+
+/// A write the feature gate audits (§8.17.12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatedWrite {
+    pub verdict: GatedWriteVerdict,
+    pub feature: FeatureId,
+    pub class: WriteClass,
+    pub object_kind: &'static str,
+    pub object_id: String,
+    pub org: Option<OrgId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeatureAlertKind {
+    Blocked,
+    Skipped,
+}
+
+impl FeatureAlertKind {
+    pub fn alert_type(&self) -> &'static str {
+        match self {
+            FeatureAlertKind::Blocked => "license_feature_blocked",
+            FeatureAlertKind::Skipped => "license_feature_skipped",
+        }
+    }
+}
+
+/// A runtime block or skip of an unlicensed feature, written as one `license` outbox event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureAlert {
+    pub kind: FeatureAlertKind,
+    pub feature: FeatureId,
+    pub scope_key: String,
+    /// The outbox deduplication key; an alert whose key exists is not written again.
+    pub dedup_key: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LicenseRepoError {
     /// The same envelope is already imported.
@@ -229,6 +285,20 @@ pub trait LicenseRepo: Send + Sync {
         audit: &AuditEntry,
         reason: &str,
         envelope_sha256: [u8; 32],
+    ) -> impl Future<Output = Result<(), LicenseRepoError>> + Send;
+
+    /// Audits a gated write (`license.gated_write_denied` or `license.gated_config_narrowed`)
+    /// against the object it touched.
+    fn record_gated_write(
+        &self,
+        audit: &AuditEntry,
+        write: &GatedWrite,
+    ) -> impl Future<Output = Result<(), LicenseRepoError>> + Send;
+
+    /// Writes one `license` outbox alert unless `alert.dedup_key` already exists.
+    fn record_feature_alert(
+        &self,
+        alert: &FeatureAlert,
     ) -> impl Future<Output = Result<(), LicenseRepoError>> + Send;
 
     fn clock_reading(&self) -> impl Future<Output = Result<ClockReading, LicenseRepoError>> + Send;

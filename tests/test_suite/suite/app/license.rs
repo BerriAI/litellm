@@ -1,0 +1,794 @@
+//! License import, evaluation and gating (plan Task 13; design §8.17.4–§8.17.8, §8.17.15; D5, D45).
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use jiff::{SignedDuration, Timestamp};
+use litellm_app::config::{ReloadConfig, Reloader};
+use litellm_app::license::{
+    Gate, GateCounters, GatedObject, ImportStatus, LicenseError, LicenseEvaluator, LicenseHandle,
+    LicenseService, RuntimeDecision,
+};
+use litellm_app::{SystemClock, UlidGen};
+use litellm_domain::authz::{Role, RoleScope};
+use litellm_domain::ids::{LicenseId, OrgId, UserId};
+use litellm_domain::license::feature::FeatureId;
+use litellm_domain::license::gate::{GatedConfig, WriteClass};
+use litellm_domain::license::select::CandidateStatus;
+use litellm_domain::state::license::LicenseState;
+use litellm_infra_license::Ed25519Verifier;
+use litellm_infra_postgres::catalog::PgCatalogStore;
+use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
+use litellm_infra_postgres::ids::{to_uuid, ts_from_micros};
+use litellm_infra_postgres::license::PgLicenseRepo;
+use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
+use litellm_infra_postgres::snapshot::PgSnapshotSource;
+use litellm_license_signer::{sign_license, sign_srl};
+use litellm_ports::license::LicenseRejection;
+use litellm_ports::tenancy::Actor;
+use litellm_test_suite::license_keys::TestKeys;
+use litellm_test_suite::pg::{TestDb, test_pool_sizes};
+use litellm_util::secret::SecretValue;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tokio_util::sync::CancellationToken;
+use ulid::Ulid;
+
+use super::tenancy::{at, session};
+use crate::support::bounded;
+
+const DAY: SignedDuration = SignedDuration::from_hours(24);
+const MARGIN: SignedDuration = SignedDuration::from_mins(10);
+const POLL_DEADLINE: Duration = Duration::from_secs(20);
+
+type Service = LicenseService<PgLicenseRepo, Ed25519Verifier, PgIdempotencyRepo, UlidGen>;
+type Evaluator = LicenseEvaluator<PgLicenseRepo, Ed25519Verifier>;
+type TestGate = Gate<PgLicenseRepo, UlidGen>;
+
+struct Env {
+    db: TestDb,
+    pool: PgPool,
+    pools: PgPools,
+    keys: TestKeys,
+    repo: PgLicenseRepo,
+    handle: LicenseHandle,
+    evaluator: Evaluator,
+    service: Service,
+    gate: TestGate,
+    counters: Arc<GateCounters>,
+    root: Actor,
+}
+
+async fn connect(db: &TestDb) -> PgPools {
+    PgPools::connect(&PoolsConfig {
+        url: SecretValue::new(db.url()),
+        read_replica_url: None,
+        sizes: test_pool_sizes(),
+        acquire_timeout: Duration::from_secs(5),
+        analytics_statement_timeout: Duration::from_secs(30),
+        application_name: "litellm-test-app-license".to_owned(),
+        close_timeout: Duration::from_secs(30),
+    })
+    .await
+    .unwrap()
+}
+
+async fn setup(case: &str) -> Env {
+    let db = TestDb::fresh(case).unwrap();
+    let pool = db.pool().await.unwrap();
+    let pools = connect(&db).await;
+    let root_user = UserId::new(Ulid::new());
+    sqlx::query!(
+        "INSERT INTO users (id, email, platform_role) VALUES ($1, 'root@example.test', 'platform_admin')",
+        to_uuid(root_user.ulid())
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let keys = TestKeys::load().unwrap();
+    let repo = PgLicenseRepo::new(&pools, Arc::new(UlidGen));
+    let (handle, writer) = LicenseHandle::new();
+    let verifier = || Ed25519Verifier::new(keys.trusted().unwrap());
+    let evaluator = LicenseEvaluator::new(repo.clone(), verifier(), writer);
+    let counters = Arc::new(GateCounters::default());
+    let service = LicenseService::new(
+        repo.clone(),
+        verifier(),
+        PgIdempotencyRepo::new(&pools),
+        handle.clone(),
+        Arc::clone(&counters),
+        UlidGen,
+    );
+    let gate = Gate::new(handle.clone(), repo.clone(), UlidGen, Arc::clone(&counters));
+    Env {
+        db,
+        pool,
+        pools,
+        keys,
+        repo,
+        handle,
+        evaluator,
+        service,
+        gate,
+        counters,
+        root: session(root_user, at(Role::PlatformAdmin, RoleScope::Platform)),
+    }
+}
+
+struct Spec {
+    id: LicenseId,
+    issued_at: Timestamp,
+    not_before: Timestamp,
+    expires_at: Timestamp,
+    features: Vec<&'static str>,
+    min_srl_sequence: Option<u64>,
+    limits: Value,
+}
+
+impl Env {
+    async fn close(self) {
+        self.pool.close().await;
+        self.pools.close().await.unwrap();
+    }
+
+    async fn pg_now(&self) -> Timestamp {
+        let us = sqlx::query_scalar!(
+            r#"SELECT (extract(epoch from transaction_timestamp()) * 1000000)::bigint AS "us!""#
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        ts_from_micros(us).unwrap()
+    }
+
+    /// A license valid from 200 days before `now` until `expires_at`.
+    async fn spec(&self, expires_at: Timestamp) -> Spec {
+        let now = self.pg_now().await;
+        Spec {
+            id: LicenseId::new(Ulid::new()),
+            issued_at: now - DAY,
+            not_before: now - DAY * 200,
+            expires_at,
+            features: vec!["scim"],
+            min_srl_sequence: None,
+            limits: json!({}),
+        }
+    }
+
+    fn license(&self, spec: &Spec) -> Vec<u8> {
+        let key = self.keys.key("lic-test-a").unwrap();
+        let mut payload = json!({
+            "license_id": spec.id.to_string(),
+            "licensee": {"name": "Example Licensee", "contact": "ops@example.invalid"},
+            "issued_at": spec.issued_at.to_string(),
+            "not_before": spec.not_before.to_string(),
+            "expires_at": spec.expires_at.to_string(),
+            "grace_days": 14,
+            "features": spec.features,
+            "limits": spec.limits,
+        });
+        if let Some(min) = spec.min_srl_sequence {
+            payload["min_srl_sequence"] = json!(min);
+        }
+        let payload = serde_json::to_vec(&payload).unwrap();
+        sign_license(&payload, &key.signer(), &key.trusted_key()).unwrap()
+    }
+
+    fn srl(&self, sequence: u64, revoked: &[LicenseId]) -> Vec<u8> {
+        let key = self.keys.key("srl-test-a").unwrap();
+        let revoked: Vec<Value> = revoked
+            .iter()
+            .map(|id| {
+                json!({
+                    "license_id": id.to_string(),
+                    "revoked_at": "2026-01-01T00:00:00Z",
+                    "reason": "test",
+                })
+            })
+            .collect();
+        let payload = serde_json::to_vec(&json!({
+            "srl_id": format!("srl-{sequence}"),
+            "sequence": sequence,
+            "issued_at": "2026-01-01T00:00:00Z",
+            "revoked": revoked,
+        }))
+        .unwrap();
+        sign_srl(&payload, &key.signer(), &key.trusted_key()).unwrap()
+    }
+
+    async fn import(&self, envelope: Vec<u8>) {
+        self.service
+            .import(&self.root, &[envelope], &Ulid::new().to_string())
+            .await
+            .unwrap();
+    }
+
+    async fn audit_count(&self, action: &str) -> i64 {
+        sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = $1"#,
+            action
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn license_alerts(&self, alert_type: &str) -> Vec<Option<String>> {
+        sqlx::query_scalar!(
+            "SELECT dedup_key FROM event_outbox
+             WHERE kind = 'license' AND metadata->>'alert_type' = $1 ORDER BY created_seq",
+            alert_type
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn wait_for_alert(&self, alert_type: &str) -> Vec<Option<String>> {
+        let deadline = Instant::now() + POLL_DEADLINE;
+        loop {
+            let alerts = self.license_alerts(alert_type).await;
+            if !alerts.is_empty() {
+                return alerts;
+            }
+            assert!(Instant::now() < deadline, "no `{alert_type}` alert in time");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn stored_envelope(&self, id: LicenseId) -> (Vec<u8>, bool) {
+        let r = sqlx::query!(
+            r#"SELECT envelope, removed_at IS NOT NULL AS "removed!" FROM licenses WHERE id = $1"#,
+            to_uuid(id.ulid())
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        (r.envelope, r.removed)
+    }
+
+    async fn license_rows(&self) -> i64 {
+        sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM licenses"#)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    fn status_of(&self, id: LicenseId) -> CandidateStatus {
+        self.service
+            .list(&self.root)
+            .unwrap()
+            .into_iter()
+            .find(|l| l.id == id)
+            .unwrap()
+            .status
+    }
+}
+
+fn flip_signature_char(envelope: &[u8]) -> Vec<u8> {
+    let marker = b"\"signature\":\"";
+    let at = envelope
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .unwrap()
+        + marker.len()
+        + 10;
+    let mut tampered = envelope.to_vec();
+    tampered[at] = if tampered[at] == b'A' { b'B' } else { b'A' };
+    tampered
+}
+
+fn object(id: &str) -> GatedObject {
+    GatedObject {
+        kind: "team",
+        id: id.to_owned(),
+        org: None,
+    }
+}
+
+fn cidrs(items: &[&str]) -> GatedConfig {
+    GatedConfig::Cidrs(items.iter().map(|c| c.parse().unwrap()).collect())
+}
+
+#[tokio::test]
+async fn state_walks_valid_expiring_grace_lapsed() {
+    bounded(async {
+        let cases = [
+            ("license_state_valid", DAY * 31, LicenseState::Valid),
+            (
+                "license_state_expiring",
+                DAY * 30 - MARGIN,
+                LicenseState::Expiring,
+            ),
+            ("license_state_grace", -MARGIN, LicenseState::Grace),
+            (
+                "license_state_lapsed",
+                -(DAY * 14) - MARGIN,
+                LicenseState::Lapsed,
+            ),
+        ];
+        for (case, offset, want) in cases {
+            let env = setup(case).await;
+            let spec = env.spec(env.pg_now().await + offset).await;
+            env.import(env.license(&spec)).await;
+            let mut generation = env.handle.subscribe();
+            assert_eq!(*generation.borrow_and_update(), 0);
+
+            let evaluation = env.evaluator.evaluate_once().await.unwrap();
+
+            assert_eq!(evaluation.state, want, "{case}");
+            assert_eq!(evaluation.effective_license, Some(spec.id), "{case}");
+            assert_eq!(
+                evaluation.grace_until,
+                Some(spec.expires_at + DAY * 14),
+                "{case}"
+            );
+            assert_eq!(env.handle.load().state, want, "{case}");
+            assert_eq!(*generation.borrow(), 1, "{case}");
+            let published = env.handle.published();
+            assert_eq!(published.recorded_state, LicenseState::Community, "{case}");
+            assert_eq!(published.evaluation, evaluation, "{case}");
+            env.close().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pending_until_not_before_and_srl() {
+    bounded(async {
+        let env = setup("license_pending").await;
+        let now = env.pg_now().await;
+        let mut future = env.spec(now + DAY * 200).await;
+        future.not_before = now + MARGIN;
+        env.import(env.license(&future)).await;
+        let pending = env.evaluator.evaluate_once().await.unwrap();
+        assert_eq!(pending.state, LicenseState::Pending);
+        assert_eq!(pending.effective_license, None);
+        assert!(pending.features.iter().next().is_none());
+        env.close().await;
+
+        let env = setup("license_pending_srl").await;
+        let mut gated = env.spec(env.pg_now().await + DAY * 100).await;
+        gated.min_srl_sequence = Some(3);
+        env.import(env.license(&gated)).await;
+        assert_eq!(
+            env.evaluator.evaluate_once().await.unwrap().state,
+            LicenseState::Pending
+        );
+        env.import(env.srl(2, &[])).await;
+        assert_eq!(
+            env.evaluator.evaluate_once().await.unwrap().state,
+            LicenseState::Pending
+        );
+        env.import(env.srl(3, &[])).await;
+        let valid = env.evaluator.evaluate_once().await.unwrap();
+        assert_eq!(valid.state, LicenseState::Valid);
+        assert_eq!(valid.effective_license, Some(gated.id));
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn srl_import_revokes_without_grace() {
+    bounded(async {
+        let env = setup("license_srl_revokes").await;
+        let spec = env.spec(env.pg_now().await + DAY * 100).await;
+        let envelope = env.license(&spec);
+        env.import(envelope.clone()).await;
+        assert_eq!(
+            env.evaluator.evaluate_once().await.unwrap().state,
+            LicenseState::Valid
+        );
+
+        env.import(env.srl(1, &[spec.id])).await;
+        let revoked = env.evaluator.evaluate_once().await.unwrap();
+
+        assert_eq!(revoked.state, LicenseState::Community);
+        assert_eq!(revoked.effective_license, None);
+        assert_eq!(env.status_of(spec.id), CandidateStatus::Revoked);
+        assert_eq!(env.stored_envelope(spec.id).await, (envelope, false));
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn invalid_signature_never_blocks_core() {
+    bounded(async {
+        let env = setup("license_invalid_signature").await;
+        let spec = env.spec(env.pg_now().await + DAY * 100).await;
+        let envelope = env.license(&spec);
+        env.import(envelope.clone()).await;
+        assert_eq!(
+            env.evaluator.evaluate_once().await.unwrap().state,
+            LicenseState::Valid
+        );
+
+        let tampered = flip_signature_char(&envelope);
+        sqlx::query!(
+            "UPDATE licenses SET envelope = $2 WHERE id = $1",
+            to_uuid(spec.id.ulid()),
+            tampered
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        let evaluation = env.evaluator.evaluate_once().await.unwrap();
+
+        assert_eq!(evaluation.state, LicenseState::Community);
+        assert_eq!(evaluation.effective_license, None);
+        assert_eq!(env.status_of(spec.id), CandidateStatus::Invalid);
+        assert_eq!(env.stored_envelope(spec.id).await, (tampered, false));
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn newest_valid_license_wins_and_old_resurfaces() {
+    bounded(async {
+        let env = setup("license_newest_wins").await;
+        let mut older = env.spec(env.pg_now().await + DAY * 100).await;
+        older.issued_at -= DAY;
+        older.features = vec!["scim"];
+        let mut newer = env.spec(env.pg_now().await + DAY * 100).await;
+        newer.features = vec!["saml_sso"];
+        env.import(env.license(&older)).await;
+        env.import(env.license(&newer)).await;
+
+        let both = env.evaluator.evaluate_once().await.unwrap();
+        assert_eq!(both.effective_license, Some(newer.id));
+        assert_eq!(
+            both.features.iter().collect::<Vec<_>>(),
+            vec![FeatureId::SamlSso]
+        );
+        assert_eq!(env.status_of(older.id), CandidateStatus::Superseded);
+        assert_eq!(env.status_of(newer.id), CandidateStatus::Effective);
+
+        env.service.remove(&env.root, newer.id).await.unwrap();
+        let resurfaced = env.evaluator.evaluate_once().await.unwrap();
+        assert_eq!(resurfaced.effective_license, Some(older.id));
+        assert_eq!(
+            resurfaced.features.iter().collect::<Vec<_>>(),
+            vec![FeatureId::Scim]
+        );
+        assert_eq!(
+            env.service.remove(&env.root, newer.id).await,
+            Err(LicenseError::NotFound)
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn import_requires_platform_admin_and_idempotency_key() {
+    bounded(async {
+        let env = setup("license_import_authz").await;
+        let spec = env.spec(env.pg_now().await + DAY * 100).await;
+        let envelope = vec![env.license(&spec)];
+        let org_admin = session(
+            UserId::new(Ulid::new()),
+            at(Role::OrgAdmin, RoleScope::Org(OrgId::new(Ulid::new()))),
+        );
+        assert_eq!(
+            env.service.import(&org_admin, &envelope, "k0").await,
+            Err(LicenseError::Forbidden)
+        );
+        assert_eq!(
+            env.service.remove(&org_admin, spec.id).await,
+            Err(LicenseError::Forbidden)
+        );
+        assert_eq!(
+            env.service.import_srl(&org_admin, &env.srl(1, &[])).await,
+            Err(LicenseError::Forbidden)
+        );
+
+        let principal = format!("user:{}", env.root.audit_id);
+        sqlx::query!(
+            "INSERT INTO idempotency_keys (principal_id, key, request_sha256, completed, expires_at)
+             VALUES ($1, 'k1', repeat('a', 64), true, now() + interval '1 hour')",
+            principal
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            env.service.import(&env.root, &envelope, "k1").await,
+            Err(LicenseError::IdempotencyMismatch)
+        );
+        assert_eq!(env.license_rows().await, 0);
+
+        let first = env
+            .service
+            .import(&env.root, &envelope, "k2")
+            .await
+            .unwrap();
+        assert_eq!(first.licenses, vec![(spec.id, ImportStatus::Inserted)]);
+        let again = env
+            .service
+            .import(&env.root, &envelope, "k3")
+            .await
+            .unwrap();
+        assert_eq!(
+            again.licenses,
+            vec![(spec.id, ImportStatus::AlreadyImported)]
+        );
+        assert_eq!(env.license_rows().await, 1);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn import_rejects_before_writing_and_maps_repo_conflicts() {
+    bounded(async {
+        let env = setup("license_import_rejects").await;
+        let spec = env.spec(env.pg_now().await + DAY * 100).await;
+        let envelope = env.license(&spec);
+
+        let tampered = flip_signature_char(&envelope);
+        let rejected = env
+            .service
+            .import(&env.root, &[tampered, envelope.clone()], "r1")
+            .await;
+        assert_eq!(
+            rejected,
+            Err(LicenseError::Rejected(LicenseRejection::BadSignature))
+        );
+        assert_eq!(env.license_rows().await, 0);
+        assert_eq!(env.audit_count("license.rejected").await, 1);
+
+        let garbage = env
+            .service
+            .import(&env.root, &[b"{\"format\":\"nope\"}".to_vec()], "r2")
+            .await;
+        assert!(matches!(garbage, Err(LicenseError::Rejected(_))));
+
+        env.import(envelope).await;
+        let mut other = env.spec(spec.expires_at + DAY).await;
+        other.id = spec.id;
+        let conflict = env
+            .service
+            .import(&env.root, &[env.license(&other)], "r3")
+            .await;
+        assert_eq!(conflict, Err(LicenseError::Duplicate));
+
+        env.import(env.srl(5, &[])).await;
+        assert_eq!(
+            env.service.import_srl(&env.root, &env.srl(5, &[])).await,
+            Err(LicenseError::SrlRollback {
+                stored: 5,
+                offered: 5
+            })
+        );
+        assert_eq!(
+            env.service.import_srl(&env.root, &env.srl(6, &[])).await,
+            Ok(6)
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn import_batch_applies_srl_then_licenses() {
+    bounded(async {
+        let env = setup("license_import_batch").await;
+        let mut spec = env.spec(env.pg_now().await + DAY * 100).await;
+        spec.min_srl_sequence = Some(4);
+        let batch = [env.license(&spec), env.srl(4, &[])];
+
+        let report = env.service.import(&env.root, &batch, "b1").await.unwrap();
+
+        assert_eq!(report.srl, Some(4));
+        assert_eq!(report.licenses, vec![(spec.id, ImportStatus::Inserted)]);
+        assert_eq!(
+            env.evaluator.evaluate_once().await.unwrap().state,
+            LicenseState::Valid
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn view_entitlements_and_deployment_identity() {
+    bounded(async {
+        let env = setup("license_view").await;
+        let mut spec = env.spec(env.pg_now().await + DAY * 100).await;
+        spec.limits = json!({"max_users": 10});
+        env.import(env.license(&spec)).await;
+        env.evaluator.evaluate_once().await.unwrap();
+
+        let view = env.service.view(&env.root).unwrap();
+        assert_eq!(view.state, LicenseState::Valid);
+        assert_eq!(view.effective.map(|l| l.id), Some(spec.id));
+        assert_eq!(view.features, vec![FeatureId::Scim]);
+        assert_eq!(view.limits.max_users, Some(10));
+        assert!(
+            ["users", "orgs", "teams", "idp_users"]
+                .iter()
+                .all(|c| view.usage.contains_key(*c))
+        );
+        assert_eq!(view.grace_until, Some(spec.expires_at + DAY * 14));
+        assert_eq!(view.rollback_detected_at, None);
+
+        let entitlements = env.service.entitlements(&env.root).unwrap();
+        assert_eq!(entitlements.len(), FeatureId::COUNT);
+        assert_eq!(entitlements.get("scim"), Some(&true));
+        assert_eq!(entitlements.get("saml_sso"), Some(&false));
+
+        let install = sqlx::query_scalar!("SELECT install_id FROM deployment_identity")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+        assert_eq!(env.service.install_id(&env.root).await, Ok(install));
+
+        let viewer = session(
+            UserId::new(Ulid::new()),
+            at(Role::PlatformViewer, RoleScope::Platform),
+        );
+        assert!(env.service.view(&viewer).is_ok());
+        assert!(env.service.list(&viewer).is_ok());
+        assert!(env.service.entitlements(&viewer).is_ok());
+        assert_eq!(
+            env.service.install_id(&viewer).await,
+            Err(LicenseError::Forbidden)
+        );
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gate_write_and_runtime_semantics() {
+    bounded(async {
+        let env = setup("license_gate").await;
+        let ip = FeatureId::ScopedIpAllowlist;
+        let wide = cidrs(&["10.0.0.0/8", "192.168.0.0/16"]);
+        let narrow = cidrs(&["10.0.0.0/8"]);
+
+        let denied = env
+            .gate
+            .check_write(&env.root, ip, None, Some(&narrow), &object("t1"))
+            .await;
+        assert_eq!(denied, Err(LicenseError::LicenseRequired { feature: ip }));
+        let expand = env
+            .gate
+            .check_write(&env.root, ip, Some(&narrow), Some(&wide), &object("t1"))
+            .await;
+        assert_eq!(expand, Err(LicenseError::LicenseRequired { feature: ip }));
+        assert_eq!(env.audit_count("license.gated_write_denied").await, 2);
+        let target = sqlx::query!(
+            "SELECT target_kind, target_id, details FROM audit_log WHERE action = 'license.gated_write_denied' ORDER BY at LIMIT 1"
+        )
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (target.target_kind.as_str(), target.target_id.as_str()),
+            ("team", "t1")
+        );
+        assert_eq!(target.details["feature"], "scoped_ip_allowlist");
+
+        let narrowed = env
+            .gate
+            .check_write(&env.root, ip, Some(&wide), Some(&narrow), &object("t1"))
+            .await;
+        assert_eq!(narrowed, Ok(WriteClass::Narrow));
+        let deleted = env
+            .gate
+            .check_write(&env.root, ip, Some(&narrow), None, &object("t1"))
+            .await;
+        assert_eq!(deleted, Ok(WriteClass::Delete));
+        let neutral = env
+            .gate
+            .check_write(&env.root, ip, Some(&narrow), Some(&narrow), &object("t1"))
+            .await;
+        assert_eq!(neutral, Ok(WriteClass::Neutral));
+        assert_eq!(env.audit_count("license.gated_config_narrowed").await, 2);
+        assert_eq!(env.audit_count("license.gated_write_denied").await, 2);
+
+        let skip = FeatureId::UiCustomization;
+        assert_eq!(env.gate.runtime(skip, "console"), RuntimeDecision::Skip);
+        assert_eq!(env.gate.runtime(skip, "console"), RuntimeDecision::Skip);
+        assert_eq!(env.counters.skipped_total(skip), 2);
+        let alerts = env.wait_for_alert("license_feature_skipped").await;
+        assert_eq!(alerts.len(), 1);
+        let key = alerts[0].as_deref().unwrap();
+        assert!(
+            key.starts_with("license_feature_skipped:ui_customization:console:"),
+            "{key}"
+        );
+
+        let block = FeatureId::SamlSso;
+        assert_eq!(env.gate.runtime(block, "org-a"), RuntimeDecision::Block);
+        assert_eq!(env.counters.blocked_total(block), 1);
+        assert_eq!(env.wait_for_alert("license_feature_blocked").await.len(), 1);
+        assert_eq!(env.gate.runtime(ip, "team-1"), RuntimeDecision::Allowed);
+        assert_eq!(env.counters.blocked_total(ip) + env.counters.skipped_total(ip), 0);
+        let view = env.service.view(&env.root).unwrap();
+        assert_eq!(view.skipped_by_feature.get("ui_customization"), Some(&2));
+        assert_eq!(view.blocked_by_feature.get("saml_sso"), Some(&1));
+
+        let mut spec = env.spec(env.pg_now().await + DAY * 100).await;
+        spec.features = vec!["scoped_ip_allowlist", "ui_customization", "saml_sso"];
+        env.import(env.license(&spec)).await;
+        env.evaluator.evaluate_once().await.unwrap();
+        let created = env
+            .gate
+            .check_write(&env.root, ip, None, Some(&narrow), &object("t2"))
+            .await;
+        assert_eq!(created, Ok(WriteClass::Create));
+        assert_eq!(env.gate.runtime(skip, "console"), RuntimeDecision::Allowed);
+        assert_eq!(env.gate.runtime(block, "org-a"), RuntimeDecision::Allowed);
+        assert_eq!(env.audit_count("license.gated_write_denied").await, 2);
+        assert_eq!(env.counters.skipped_total(skip), 2);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn evaluator_reloads_on_global_revision() {
+    bounded(async {
+        let first = setup("license_reload").await;
+        let listen_name = format!("litellm-test-license-listen-{}", Ulid::new());
+        let source =
+            PgSnapshotSource::new(&first.pools, SecretValue::new(first.db.url()), listen_name);
+        let catalog = PgCatalogStore::new(&first.pools, Arc::new(UlidGen));
+        let (mut reloader, snapshot) = Reloader::new(
+            source,
+            catalog,
+            SystemClock,
+            ReloadConfig {
+                check_interval: Duration::from_secs(3600),
+                deadline: Duration::from_secs(120),
+            },
+        );
+        reloader.start().await.unwrap();
+        let shutdown = CancellationToken::new();
+        let reload = tokio::spawn(reloader.run(shutdown.clone()));
+
+        let (handle_b, writer_b) = LicenseHandle::new();
+        let second = Arc::new(LicenseEvaluator::new(
+            first.repo.clone(),
+            Ed25519Verifier::new(first.keys.trusted().unwrap()),
+            writer_b,
+        ));
+        let run = tokio::spawn({
+            let second = Arc::clone(&second);
+            let shutdown = shutdown.clone();
+            async move { second.run(snapshot, shutdown).await }
+        });
+        assert_eq!(handle_b.load().state, LicenseState::Community);
+
+        let spec = first.spec(first.pg_now().await + DAY * 100).await;
+        first.import(first.license(&spec)).await;
+
+        let mut generation = handle_b.subscribe();
+        let deadline = Instant::now() + POLL_DEADLINE;
+        while handle_b.load().state != LicenseState::Valid {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            tokio::time::timeout(wait, generation.changed())
+                .await
+                .expect("the second evaluator did not reload on the global revision")
+                .unwrap();
+        }
+        assert_eq!(handle_b.load().effective_license, Some(spec.id));
+        assert_eq!(
+            handle_b.load().features.iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from([FeatureId::Scim])
+        );
+
+        shutdown.cancel();
+        reload.await.unwrap();
+        run.await.unwrap();
+        first.close().await;
+    })
+    .await;
+}

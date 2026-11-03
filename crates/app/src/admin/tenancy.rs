@@ -274,7 +274,7 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
 }
 
 /// The audit record `id` of a write by `actor`.
-pub(super) fn audit_entry(actor: &Actor, id: EventId) -> AuditEntry {
+pub(crate) fn audit_entry(actor: &Actor, id: EventId) -> AuditEntry {
     AuditEntry {
         id,
         actor_kind: match actor.subject.caller {
