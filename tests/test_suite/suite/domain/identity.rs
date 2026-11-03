@@ -365,6 +365,34 @@ mod network_session_tokens {
     }
 
     #[test]
+    fn login_names_are_trimmed_lowercased_and_capped() {
+        use litellm_domain::identity::login::{MAX_LOGIN_NAME_CHARS, normalize_login_name};
+        assert_eq!(
+            normalize_login_name("  Alice@Example.COM\t"),
+            "alice@example.com"
+        );
+        assert_eq!(normalize_login_name(""), "");
+        let long = "A".repeat(MAX_LOGIN_NAME_CHARS + 50);
+        assert_eq!(
+            normalize_login_name(&long).chars().count(),
+            MAX_LOGIN_NAME_CHARS
+        );
+        assert_eq!(
+            normalize_login_name(&long),
+            normalize_login_name(&format!("{long}x"))
+        );
+    }
+
+    #[test]
+    fn throttle_source_is_built_from_an_address() {
+        use litellm_domain::identity::throttle::ThrottleSource;
+        assert_eq!(
+            ThrottleSource::of(ip("2001:db8:1:2:aaaa::1")).as_str(),
+            "2001:db8:1:2::/64"
+        );
+    }
+
+    #[test]
     fn throttle_aggregates_ipv6_per_64_and_delays() {
         let a = throttle_source(ip("2001:db8:1:2:aaaa::1"));
         assert_eq!(a, throttle_source(ip("2001:db8:1:2:bbbb::9")));

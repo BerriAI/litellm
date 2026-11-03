@@ -42,10 +42,6 @@ return 1";
 const DELETE_LUA: &str = "return redis.call('DEL', KEYS[1])";
 const MEMBERS_LUA: &str = "return redis.call('SMEMBERS', KEYS[1])";
 const REMOVE_MEMBER_LUA: &str = "return redis.call('SREM', KEYS[1], ARGV[1])";
-const DRAIN_LUA: &str = "\
-local members = redis.call('SMEMBERS', KEYS[1])
-redis.call('DEL', KEYS[1])
-return members";
 
 /// [`SessionStore`] on Redis.
 pub struct RedisSessionStore {
@@ -58,7 +54,6 @@ pub struct RedisSessionStore {
     delete: Script,
     members: Script,
     remove_member: Script,
-    drain: Script,
 }
 
 impl RedisSessionStore {
@@ -73,7 +68,6 @@ impl RedisSessionStore {
             delete: Script::new(DELETE_LUA),
             members: Script::new(MEMBERS_LUA),
             remove_member: Script::new(REMOVE_MEMBER_LUA),
-            drain: Script::new(DRAIN_LUA),
         }
     }
 
@@ -94,18 +88,14 @@ impl RedisSessionStore {
         self.client
             .eval(script, keys, args)
             .await
-            .map_err(store_error)
+            .map_err(SessionStoreError::from)
     }
 
-    async fn members_of(
-        &self,
-        script: &Script,
-        user: UserId,
-    ) -> Result<Vec<SessionHash>, SessionStoreError> {
-        let Value::Array(items) = self.run(script, &self.index_key(user), &[]).await? else {
+    async fn members_of(&self, user: UserId) -> Result<Vec<SessionHash>, SessionStoreError> {
+        let Value::Array(items) = self.run(&self.members, &self.index_key(user), &[]).await? else {
             return Err(SessionStoreError::Corrupt);
         };
-        items.into_iter().map(member_hash).collect()
+        Ok(items.into_iter().filter_map(member_hash).collect())
     }
 
     async fn remove_from_index(
@@ -127,12 +117,17 @@ impl RedisSessionStore {
         user: UserId,
         h: SessionHash,
     ) -> Result<Option<(SessionHash, SessionRecord)>, SessionStoreError> {
-        match self.get(&h).await? {
-            Some(rec) => Ok(Some((h, rec))),
-            None => {
+        match self.get(&h).await {
+            Ok(Some(rec)) => Ok(Some((h, rec))),
+            Ok(None) => {
                 self.remove_from_index(user, &h).await?;
                 Ok(None)
             }
+            Err(SessionStoreError::Corrupt) => {
+                tracing::warn!("skipping a corrupt session record");
+                Ok(None)
+            }
+            Err(error) => Err(error),
         }
     }
 }
@@ -200,19 +195,21 @@ impl SessionStore for RedisSessionStore {
         &self,
         user: UserId,
     ) -> Result<Vec<(SessionHash, SessionRecord)>, SessionStoreError> {
-        let members = self.members_of(&self.members, user).await?;
+        let members = self.members_of(user).await?;
         let lookups = join_all(members.into_iter().map(|h| self.live_session(user, h))).await;
         let live = lookups.into_iter().collect::<Result<Vec<_>, _>>()?;
         Ok(live.into_iter().flatten().collect())
     }
 
     async fn delete_for_user(&self, user: UserId) -> Result<u64, SessionStoreError> {
-        let members = self.members_of(&self.drain, user).await?;
+        let members = self.members_of(user).await?;
         let removed = try_join_all(members.iter().map(|h| async {
-            match self.run(&self.delete, &self.session_key(h), &[]).await? {
-                Value::Int(count) => Ok(u64::try_from(count).unwrap_or(0)),
-                _ => Err(SessionStoreError::Corrupt),
-            }
+            let deleted = match self.run(&self.delete, &self.session_key(h), &[]).await? {
+                Value::Int(count) => u64::try_from(count).unwrap_or(0),
+                _ => return Err(SessionStoreError::Corrupt),
+            };
+            self.remove_from_index(user, h).await?;
+            Ok(deleted)
         }))
         .await?;
         Ok(removed.into_iter().sum())
@@ -226,17 +223,19 @@ pub(crate) fn digest_hex(raw: &str) -> String {
 
 /// Maps a Redis failure to the kind a caller acts on; a rejected command fails closed as
 /// unavailable. No key or value is logged.
-pub(crate) fn store_error(error: RedisError) -> SessionStoreError {
-    match error {
-        RedisError::Down => SessionStoreError::Unavailable,
-        RedisError::Timeout => SessionStoreError::Timeout,
-        RedisError::CrossSlot { .. } => {
-            tracing::error!("session store script keys do not share a hash tag");
-            SessionStoreError::Unavailable
-        }
-        RedisError::InvalidUrl | RedisError::Command(_) => {
-            tracing::error!(%error, "session store command failed");
-            SessionStoreError::Unavailable
+impl From<RedisError> for SessionStoreError {
+    fn from(error: RedisError) -> SessionStoreError {
+        match error {
+            RedisError::Down => SessionStoreError::Unavailable,
+            RedisError::Timeout => SessionStoreError::Timeout,
+            RedisError::CrossSlot { .. } => {
+                tracing::error!("session store script keys do not share a hash tag");
+                SessionStoreError::Unavailable
+            }
+            RedisError::InvalidUrl | RedisError::Command(_) => {
+                tracing::error!(%error, "session store command failed");
+                SessionStoreError::Unavailable
+            }
         }
     }
 }
@@ -253,13 +252,16 @@ fn until_ms(at: Timestamp) -> u64 {
     .unwrap_or(0)
 }
 
-fn member_hash(member: Value) -> Result<SessionHash, SessionStoreError> {
-    let Value::BulkString(text) = member else {
-        return Err(SessionStoreError::Corrupt);
-    };
+fn member_hash(member: Value) -> Option<SessionHash> {
     let mut bytes = [0u8; 32];
-    hex::decode_to_slice(&text, &mut bytes).map_err(|_| SessionStoreError::Corrupt)?;
-    Ok(SessionHash(bytes))
+    let decoded = match member {
+        Value::BulkString(text) => hex::decode_to_slice(&text, &mut bytes).is_ok(),
+        _ => false,
+    };
+    if !decoded {
+        tracing::warn!("skipping a malformed session index member");
+    }
+    decoded.then_some(SessionHash(bytes))
 }
 
 /// `ARGV` of the create script: the lifetime, then field/value pairs.

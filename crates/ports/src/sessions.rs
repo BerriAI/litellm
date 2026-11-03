@@ -10,7 +10,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use jiff::Timestamp;
-use litellm_domain::identity::throttle::ThrottleParams;
+use litellm_domain::identity::throttle::{ThrottleParams, ThrottleSource};
 use litellm_domain::ids::{IdentityProviderId, UserId};
 
 /// Why a session-store operation failed.
@@ -25,6 +25,9 @@ pub enum SessionStoreError {
     /// Stored data does not decode.
     #[error("session store data is corrupt")]
     Corrupt,
+    /// The throttle parameters are outside the range `validate_throttle` allows.
+    #[error("throttle parameters out of range")]
+    InvalidParams,
 }
 
 /// sha256 of a session token.
@@ -143,7 +146,7 @@ pub trait ReplayGuard: Send + Sync {
 /// Where a login attempt stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThrottleState {
-    /// Attempts are answered after `delay` (zero unless the username is being sprayed).
+    /// Failed attempts are answered after `delay` (zero unless the username is being sprayed); a successful login is never delayed.
     Allowed { delay: Duration },
     /// The source is banned for `retry_after`.
     Banned { retry_after: Duration },
@@ -158,16 +161,17 @@ pub struct FailureOutcome {
 }
 
 pub trait LoginThrottle: Send + Sync {
-    /// The state for an attempt from `src` (a `throttle_source` value) for `username`.
+    /// The state for an attempt from `src` for `username` (any spelling; the store normalizes it with
+    /// `normalize_login_name`).
     fn check(
         &self,
-        src: &str,
+        src: &ThrottleSource,
         username: &str,
     ) -> impl Future<Output = Result<ThrottleState, SessionStoreError>> + Send;
 
     fn record_failure(
         &self,
-        src: &str,
+        src: &ThrottleSource,
         username: &str,
         p: &ThrottleParams,
     ) -> impl Future<Output = Result<FailureOutcome, SessionStoreError>> + Send;
@@ -175,7 +179,7 @@ pub trait LoginThrottle: Send + Sync {
     /// Clears the failure counts of this source and username pair and the username's slow-down.
     fn record_success(
         &self,
-        src: &str,
+        src: &ThrottleSource,
         username: &str,
     ) -> impl Future<Output = Result<(), SessionStoreError>> + Send;
 }
