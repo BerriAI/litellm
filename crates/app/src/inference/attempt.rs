@@ -30,6 +30,7 @@ use super::pipeline::{
 use super::settle::{
     Admitted, OwnedPricing, completed, failed_item, llm_detail, settle_with_retries, tokens_of,
 };
+use super::stream::{LiveAttempt, StreamSuccess, UpstreamStream};
 use super::{CallEndpoint, CallResponse, ResponseBody};
 use crate::admission::{AdmissionShape, Ticket};
 use crate::billing::settle_item_for_end;
@@ -39,7 +40,7 @@ use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::router::group_deployments;
 use crate::router::{
-    AttemptFailure, AttemptOutcome, RouteDecision, RouteRequest, RouterError, group_row,
+    AttemptFailure, AttemptOutcome, InFlight, RouteDecision, RouteRequest, RouterError, group_row,
 };
 use litellm_ports::billing::EventMeta;
 
@@ -56,9 +57,15 @@ pub(super) struct Success<E: CallEndpoint> {
     fallback: bool,
 }
 
+/// A call served by an attempt: its complete response, or a stream past its commit point.
+pub(super) enum Served<E: CallEndpoint> {
+    Complete(Box<Success<E>>),
+    Stream(Box<StreamSuccess<E>>),
+}
+
 /// How one attempt ended.
-enum AttemptEnd<E: CallEndpoint> {
-    Success(Box<Success<E>>),
+pub(super) enum AttemptEnd<E: CallEndpoint> {
+    Served(Served<E>),
     Failed {
         error: litellm_ports::provider::UpstreamError,
         deployment: DeploymentId,
@@ -67,7 +74,7 @@ enum AttemptEnd<E: CallEndpoint> {
 
 /// How one group (the requested one or a fallback) ended.
 enum TargetEnd<E: CallEndpoint> {
-    Success(Box<Success<E>>),
+    Served(Served<E>),
     /// The group has nothing more to try; the class selects the fallback chain, `None` when no
     /// fallback may help (the caller is not authorized, a continuity target is gone).
     Exhausted(Option<UpstreamErrorClass>),
@@ -106,7 +113,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             bridged: None,
         };
         match self.drive(&f, &mut state).await {
-            Ok(success) => self.finish(f, row, success, seen).await,
+            Ok(Served::Complete(success)) => self.finish(f, row, *success, seen).await,
+            Ok(Served::Stream(success)) => self.begin_stream(f, row, *success, seen).await,
             Err(error) => {
                 if let Some(ticket) = state.pre.take() {
                     self.svc.admission.abandon(ticket).await;
@@ -116,11 +124,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         }
     }
 
-    async fn drive(&self, f: &Frozen<E>, st: &mut DriveState) -> Result<Success<E>, AppError> {
+    async fn drive(&self, f: &Frozen<E>, st: &mut DriveState) -> Result<Served<E>, AppError> {
         let mut target = f.requested.clone();
         loop {
             let class = match self.drive_target(f, &target, st).await? {
-                TargetEnd::Success(success) => return Ok(*success),
+                TargetEnd::Served(served) => return Ok(served),
                 TargetEnd::Exhausted(class) => class,
             };
             let next = class.and_then(|class| self.next_target(f, st, class));
@@ -228,7 +236,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 )
                 .await?
             {
-                AttemptEnd::Success(success) => return Ok(TargetEnd::Success(success)),
+                AttemptEnd::Served(served) => return Ok(TargetEnd::Served(served)),
                 AttemptEnd::Failed { error, deployment } => {
                     excluded.insert(deployment);
                     let class = error.class;
@@ -500,32 +508,35 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let result = self
             .call_upstream(f, target, &prepared, attempt, &upstream_cancel)
             .await;
+        let result = match result {
+            Ok(Opened::Stream(upstream)) => {
+                let live = LiveAttempt {
+                    ticket,
+                    admitted,
+                    in_flight,
+                    probe,
+                    deployment,
+                    family: prepared.family,
+                    fallback,
+                    started,
+                    upstream_cancel,
+                };
+                return self.stream_attempt(f, target, upstream, live).await;
+            }
+            Ok(Opened::Complete(resp, usage)) => Ok((resp, usage)),
+            Err(error) => Err(error),
+        };
         let latency = started.elapsed();
         let failure = result.as_ref().err().map(|error| AttemptFailure {
             status: error.status,
             class: error.class,
         });
         let tokens = result.as_ref().map_or(0, |(_, usage)| tokens_of(usage));
-        if f.controls.credentials.is_some() {
-            drop(in_flight);
-        } else {
-            svc.router.observe(
-                in_flight,
-                AttemptOutcome {
-                    group: target.group,
-                    captured: target.captured.clone(),
-                    org: f.principal.org,
-                    probe,
-                    latency,
-                    tokens,
-                    failure,
-                },
-            );
-        }
+        self.report_attempt(f, target, in_flight, probe, latency, tokens, failure);
         match result {
             Ok((resp, usage)) => {
                 let family = prepared.family;
-                Ok(AttemptEnd::Success(Box::new(Success {
+                Ok(AttemptEnd::Served(Served::Complete(Box::new(Success {
                     resp,
                     usage,
                     ticket,
@@ -535,7 +546,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     family,
                     path: path.to_vec(),
                     fallback,
-                })))
+                }))))
             }
             Err(error) => {
                 if upstream_cancel.is_cancelled() {
@@ -587,6 +598,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         } else {
             f.req.clone()
         };
+        if f.streaming && !f.client_usage && self.takes_stream_options(&row, &base, target) {
+            E::inject_usage(&mut request);
+        }
         if target.group != f.requested.group {
             let param = E::output_cap_param(&request);
             E::set_output_cap(&mut request, self.output_cap_for(f, target)?, param);
@@ -608,7 +622,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         prepared: &Prepared<E>,
         attempt: u16,
         cancel: &CancellationToken,
-    ) -> Result<(E::Resp, Usage), litellm_ports::provider::UpstreamError> {
+    ) -> Result<Opened<E>, litellm_ports::provider::UpstreamError> {
         let svc = &*self.svc;
         let view = DeploymentView {
             row: &prepared.row,
@@ -634,8 +648,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .and_then(|ports| E::invoke(ports, call));
         match invoked {
             Some(future) => match future.await? {
-                Outcome::Complete(resp, usage) => Ok((resp, usage)),
-                Outcome::Stream(_) => Err(internal_failure()),
+                Outcome::Complete(resp, usage) if !f.streaming => Ok(Opened::Complete(resp, usage)),
+                Outcome::Stream(stream) if f.streaming => Ok(Opened::Stream(stream)),
+                Outcome::Complete(..) | Outcome::Stream(_) => Err(internal_failure()),
             },
             None => Err(internal_failure()),
         }
@@ -683,7 +698,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
 
     /// Settles an attempt whose upstream call a blocking plugin stopped: nothing proves that no
     /// generation happened, so the operation stays for the evidence rules (§8.7.1).
-    async fn settle_cancelled(
+    pub(super) async fn settle_cancelled(
         &self,
         f: &Frozen<E>,
         target: &ResolvedModel,
@@ -720,7 +735,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         }
     }
 
-    fn pricing(
+    pub(super) fn pricing(
         &self,
         f: &Frozen<E>,
         event_at: jiff::Timestamp,
@@ -772,7 +787,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         };
         let cost = item.cost.total;
         let mut headers = self.headers(&f, served, Some(deployment.id), fallback, &ticket, row);
-        headers.response_cost = cost;
+        headers.response_cost = Some(cost);
         let tokens = tokens_of(&usage);
         let reusable = serde_json::to_value(&resp).ok();
         let final_resp = match self.after_upstream(&f, resp, &ticket).await {
@@ -877,6 +892,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     }
 }
 
+/// What an upstream call opened: the complete response, or the stream of one.
+enum Opened<E: CallEndpoint> {
+    Complete(E::Resp, Usage),
+    Stream(UpstreamStream<E::Chunk>),
+}
+
 /// What one attempt sends: the adapter's view of the deployment, its URL and credentials, and the
 /// request.
 struct Prepared<E: CallEndpoint> {
@@ -908,8 +929,66 @@ fn internal_failure() -> litellm_ports::provider::UpstreamError {
 }
 
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
+    /// Reports how an attempt ended to the router, which releases its in-flight count; a call
+    /// on request credentials is not the shared deployment's health (E-T21-2).
+    #[allow(clippy::too_many_arguments)] // one attempt's outcome, kept apart rather than boxed
+    pub(super) fn report_attempt(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        in_flight: InFlight,
+        probe: bool,
+        latency: Duration,
+        tokens: u64,
+        failure: Option<AttemptFailure>,
+    ) {
+        if f.controls.credentials.is_some() {
+            drop(in_flight);
+            return;
+        }
+        self.svc.router.observe(
+            in_flight,
+            AttemptOutcome {
+                group: target.group,
+                captured: target.captured.clone(),
+                org: f.principal.org,
+                probe,
+                latency,
+                tokens,
+                failure,
+            },
+        );
+    }
+
+    /// Whether the deployment accepts `stream_options`, which is how the gateway asks an
+    /// OpenAI-shaped upstream for usage in the stream (§8.4); an upstream that does not takes the
+    /// call as it is and settles on the adapter's estimate.
+    fn takes_stream_options(
+        &self,
+        row: &DeploymentRow,
+        base: &url::Url,
+        target: &ResolvedModel,
+    ) -> bool {
+        self.svc
+            .providers
+            .get(&ProviderId(row.provider.clone()))
+            .is_some_and(|ports| {
+                ports
+                    .provider()
+                    .capabilities(&DeploymentView {
+                        row,
+                        captured_model: target.captured.as_deref(),
+                        base_url: base,
+                        provider_params: &row.params.provider,
+                    })
+                    .params
+                    .supported
+                    .contains("stream_options")
+            })
+    }
+
     /// The statuses the deployment's adapter declares as not billed (empty without an adapter).
-    fn proven_zero(
+    pub(super) fn proven_zero(
         &self,
         deployment: &DeploymentRow,
         captured: Option<&str>,
@@ -982,7 +1061,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
 
     /// The settlement item of a completed call, priced under the call's frozen snapshot.
     #[allow(clippy::too_many_arguments)] // one completed attempt's facts, kept apart rather than boxed
-    fn completion_item(
+    pub(super) fn completion_item(
         &self,
         f: &Frozen<E>,
         admitted: Admitted,

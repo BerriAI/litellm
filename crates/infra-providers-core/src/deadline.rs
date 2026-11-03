@@ -33,20 +33,23 @@ enum Limit {
     Within(Duration),
 }
 
-/// The first item must arrive by `first_by` (the ttft deadline), every later one within `idle`;
+/// Items up to and including the first one `is_content` accepts must arrive by `first_by` (the
+/// ttft deadline, so a ping or metadata event cannot satisfy it), every later one within `idle`;
 /// a missed limit ends the stream with `Timeout`.
-pub fn stream_by<S, T>(
+pub fn stream_by<S, T, F>(
     inner: S,
     first_by: Instant,
     idle: Duration,
+    is_content: F,
 ) -> impl Stream<Item = Result<T, UpstreamError>> + Send
 where
     S: Stream<Item = Result<T, UpstreamError>> + Send,
     T: Send,
+    F: Fn(&T) -> bool + Send,
 {
-    let start = (Box::pin(inner), Limit::By(first_by));
+    let start = (Box::pin(inner), Limit::By(first_by), is_content);
     stream::unfold(Some(start), move |state| async move {
-        let (mut inner, limit) = state?;
+        let (mut inner, limit, is_content) = state?;
         let next = match limit {
             Limit::By(at) => {
                 tokio::time::timeout_at(tokio::time::Instant::from_std(at), inner.next()).await
@@ -54,7 +57,13 @@ where
             Limit::Within(within) => tokio::time::timeout(within, inner.next()).await,
         };
         match next {
-            Ok(Some(item)) => Some((item, Some((inner, Limit::Within(idle))))),
+            Ok(Some(item)) => {
+                let limit = match (&item, limit) {
+                    (Ok(content), Limit::By(at)) if !is_content(content) => Limit::By(at),
+                    _ => Limit::Within(idle),
+                };
+                Some((item, Some((inner, limit, is_content))))
+            }
             Ok(None) => None,
             Err(_) => Some((Err(sent_error(UpstreamErrorClass::Timeout)), None)),
         }

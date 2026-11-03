@@ -20,6 +20,7 @@ fn opaque_field(kind: &str) -> Option<&'static str> {
     match kind {
         "thinking" => Some("signature"),
         "redacted_thinking" => Some("data"),
+        "signature_delta" => Some("signature"),
         _ => None,
     }
 }
