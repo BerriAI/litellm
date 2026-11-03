@@ -538,8 +538,8 @@ fn zero_bound(price: PriceVersion) -> UpperBound {
     }
 }
 
-/// Whether any scope of `p` that applies to `group` has a hard budget (such a scope refuses a
-/// call whose cost cannot be bounded).
+/// The price version the call is priced under: the snapshot's active catalog and its newest
+/// price-override revision.
 fn price_version(snapshot: &Snapshot) -> Result<PriceVersion, AppError> {
     let catalog = snapshot
         .global

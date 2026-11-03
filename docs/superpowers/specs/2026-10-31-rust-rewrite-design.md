@@ -170,7 +170,7 @@ HTTP 入口（multipart 路由先进入流式解析，文本字段读完后才�
  10  限流结算、并发释放、可选缓存写入；旁路通知由 PG outbox 经排序器投递（§8.19.3）；请求日志异步入队（§8.26.3）
 ```
 
-- 候选集在查缓存之前计算（第 4 步先于 5b），因为语义缓存需要在准入后的 5a 中执行付费 embedding，精确缓存也需要知道是否有附属计划。精确缓存命中仍不调用上游，主 operation 零费用；附属 operation 中未执行的以 `settle_not_invoked` 结算（§8.7.1）。
+- 候选集在查缓存之前计算（第 4 步先于 5b），因为语义缓存需要在准入后的 5a 中执行付费 embedding，精确缓存也需要知道是否有附属计划。**实现期回写（P3 Task 21，E-T21-3）**：当前没有前置附属计划，实现的顺序是第 3、5 步准入（Redis 限流与 PG 预占，第 3 步与亲和读取并发）→ 5b 精确缓存查找 → 第 4 步 Router 选定 → 第 6 步 dispatch。缓存命中发生在 PG 预占之后，所以主 operation 由已建立的预占经 `cache_hit_settle` 零费用结算，满足 5b 的语义；与上文不同的只是 Router 选定晚于缓存查找。原因：选定 deployment 时 Router 可能取得探测权，命中缓存后丢弃该决定会使探测权滞留到其 TTL。准入时尚未选定 deployment，第一个 attempt 的 operation 不带 deployment，之后每个 attempt（重试、fallback）选定后重新准入并建立带 deployment 的 operation。出现必须先选定 deployment 的附属计划（语义缓存 embedding、智能路由）时，查找回到第 4 步之后。精确缓存命中仍不调用上游，主 operation 零费用；附属 operation 中未执行的以 `settle_not_invoked` 结算（§8.7.1）。
 - **Session 形态**：建立时执行 1、1a、2（会话级解析）、3、4，然后执行"回合 0 的 5+6 合并事务"（准入并 dispatch 武装窗口）；每个回合结束执行"结算 N + 准入 N+1 + dispatch N+1"一个合并事务；关闭时执行一次结算事务（§8.18.5）。WebSocket `/v1/responses` 的每个回合执行完整的 2–9 步（无武装，因为回合由客户端帧发起）。
 - **AsyncJob 形态**：创建请求执行 1–6；第 6 步 provider 接受后执行 `accept_async`（替代第 8 步）；轮询者在作业终态执行结算事务（§8.18.6）。
 - **Resource 形态**：执行 1、1a、2（所有权校验）、3（只计 rpm）；需要 provider 调用的写操作在 PG 中先写资源/绑定状态（`creating`/`deleting`），再调用 provider，完成后更新状态；不经过第 5–9 步（container 创建等有价格的操作按 Call 形态处理，§8.18.7）。
