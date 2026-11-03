@@ -1846,3 +1846,51 @@ async fn fireworks_quirk_nested_scopes_are_not_copied() {
         json!({"s49": {"type": "integer"}})
     );
 }
+
+#[test]
+fn proven_zero_statuses_are_exactly_the_specs_declared_sets() {
+    use litellm_ports::provider::Provider;
+    for id in IDS {
+        let adapter = adapter(id);
+        let spec = builtin(id);
+        let declared: std::collections::BTreeSet<u16> = spec
+            .spec()
+            .settlement
+            .proven_zero
+            .union(&spec.spec().settlement.proven_zero_5xx)
+            .copied()
+            .collect();
+        let row = row(
+            id,
+            "http://127.0.0.1:9/v1",
+            "m",
+            DeploymentParams::default(),
+        );
+        let base = base_of(&row);
+        let view = DeploymentView {
+            row: &row,
+            captured_model: None,
+            base_url: &base,
+            provider_params: &row.params.provider,
+        };
+        assert_eq!(adapter.proven_zero_statuses(&view), declared, "{id}");
+    }
+    let fireworks = adapter("fireworks_ai");
+    let row = row(
+        "fireworks_ai",
+        "http://127.0.0.1:9/v1",
+        "m",
+        DeploymentParams::default(),
+    );
+    let base = base_of(&row);
+    let view = DeploymentView {
+        row: &row,
+        captured_model: None,
+        base_url: &base,
+        provider_params: &row.params.provider,
+    };
+    assert!(
+        fireworks.proven_zero_statuses(&view).contains(&422),
+        "fireworks_ai declares 422 as unbilled"
+    );
+}

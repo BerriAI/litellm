@@ -48,6 +48,7 @@ use litellm_infra_secrets::provenance::KeyRingSealer;
 use litellm_infra_telemetry::metrics::MetricsRegistry;
 use litellm_infra_tokenizer::{Encoding, TiktokenTokenizer};
 use litellm_ports::billing::{BillingError, OperationKey, SettleItem, SettleOutcome, Settled};
+use litellm_ports::catalog::CatalogStore;
 use litellm_ports::clock::RandomDraw;
 use litellm_ports::config::{ConfigScope, DeploymentRow};
 use litellm_ports::health::{HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage};
@@ -704,6 +705,7 @@ impl Rig {
 pub(in crate::app) enum Edit {
     RewriteAnswer,
     RejectAnswer,
+    RejectDuring,
     SetTemperature,
     Reject,
     ChangeModel,
@@ -720,8 +722,26 @@ impl litellm_ports::plugin::Plugin for Editor {
         litellm_ports::plugin::HookSet {
             pre_call: true,
             post_call: matches!(self.0, Edit::RewriteAnswer | Edit::RejectAnswer),
+            during_call: matches!(self.0, Edit::RejectDuring),
             ..litellm_ports::plugin::HookSet::default()
         }
+    }
+
+    fn during_call<'a>(
+        &'a self,
+        _: &'a litellm_ports::plugin::CallContextView,
+    ) -> BoxFuture<'a, litellm_ports::plugin::PluginResult> {
+        Box::pin(std::future::ready(Ok(
+            if matches!(self.0, Edit::RejectDuring) {
+                litellm_ports::plugin::PluginOutcome::Reject {
+                    status: 451,
+                    code: "during_blocked".to_owned(),
+                    message: "no".to_owned(),
+                }
+            } else {
+                litellm_ports::plugin::PluginOutcome::Continue
+            },
+        )))
     }
 
     fn post_call<'a>(
@@ -758,7 +778,9 @@ impl litellm_ports::plugin::Plugin for Editor {
                 ctx.request["model"] = json!("somewhere-else");
                 PluginOutcome::Modify
             }
-            Edit::RewriteAnswer | Edit::RejectAnswer => PluginOutcome::Continue,
+            Edit::RewriteAnswer | Edit::RejectAnswer | Edit::RejectDuring => {
+                PluginOutcome::Continue
+            }
             Edit::Reject => PluginOutcome::Reject {
                 status: 451,
                 code: "blocked_by_policy".to_owned(),
@@ -794,6 +816,14 @@ pub(in crate::app) struct StubChat {
     pub(in crate::app) fail: Mutex<Option<litellm_ports::provider::UpstreamError>>,
     /// The requests the provider received.
     pub(in crate::app) seen: Mutex<Vec<litellm_protocol::chat::Request>>,
+    /// The frozen request bytes the cost bound was asked about.
+    pub(in crate::app) raws: Mutex<Vec<bytes::Bytes>>,
+    /// Return a usage whose prompt total overflows (the call then cannot be priced).
+    pub(in crate::app) overflow: AtomicBool,
+    /// Hold the next call until `release` (after announcing itself on `entered`).
+    pub(in crate::app) pause: AtomicBool,
+    pub(in crate::app) entered: tokio::sync::Notify,
+    pub(in crate::app) release: tokio::sync::Notify,
 }
 
 impl Default for StubChat {
@@ -807,6 +837,11 @@ impl Default for StubChat {
             },
             fail: Mutex::new(None),
             seen: Mutex::new(Vec::new()),
+            raws: Mutex::new(Vec::new()),
+            overflow: AtomicBool::new(false),
+            pause: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
         }
     }
 }
@@ -860,10 +895,14 @@ impl litellm_ports::provider::CostBoundProvider for StubChat {
     fn bound(
         &self,
         _: &litellm_ports::provider::DeploymentView<'_>,
-        _: &litellm_ports::provider::FrozenRequest,
+        frozen: &litellm_ports::provider::FrozenRequest,
         price: &litellm_domain::cost::version::PriceVersion,
     ) -> Result<litellm_domain::cost::bound::UpperBound, litellm_domain::cost::bound::Unboundable>
     {
+        self.raws
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(frozen.raw.clone());
         Ok(litellm_domain::cost::bound::UpperBound {
             amount: litellm_domain::money::Money::new(rust_decimal::Decimal::new(1, 2)),
             units: BTreeMap::new(),
@@ -899,17 +938,28 @@ impl litellm_ports::provider::ChatProvider for StubChat {
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "original"},
                          "finish_reason": "stop"}],
         }));
-        let usage = self.usage.clone();
-        Box::pin(std::future::ready(match response {
-            Ok(response) => Ok(litellm_ports::provider::Outcome::Complete(response, usage)),
-            Err(_) => Err(litellm_ports::provider::UpstreamError {
-                class: litellm_domain::router::UpstreamErrorClass::Server,
-                status: None,
-                provider_code: None,
-                retry_after: None,
-                sent: false,
-            }),
-        }))
+        let mut usage = self.usage.clone();
+        if self.overflow.load(Ordering::SeqCst) {
+            usage.input_uncached = u64::MAX;
+            usage.cache_read = 1;
+        }
+        let paused = self.pause.swap(false, Ordering::SeqCst);
+        Box::pin(async move {
+            if paused {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            match response {
+                Ok(response) => Ok(litellm_ports::provider::Outcome::Complete(response, usage)),
+                Err(_) => Err(litellm_ports::provider::UpstreamError {
+                    class: litellm_domain::router::UpstreamErrorClass::Server,
+                    status: None,
+                    provider_code: None,
+                    retry_after: None,
+                    sent: false,
+                }),
+            }
+        })
     }
 }
 
@@ -958,5 +1008,49 @@ impl Rig {
         bump(&mut tx, &ConfigScope::Global).await.unwrap();
         tx.commit().await.unwrap();
         self.stack.running.caught_up(&self.stack.fx).await;
+    }
+}
+
+impl Rig {
+    /// Activates the embedded price catalog minus `model` and reloads the snapshot, the way a
+    /// catalog refresh does while calls are in flight.
+    pub(in crate::app) async fn swap_catalog_without(&self, model: &str) {
+        let bytes = crate::support::catalog_without(model);
+        let doc = litellm_domain::cost::catalog::parse_document(&bytes).unwrap();
+        let outcome = litellm_infra_postgres::catalog::PgCatalogStore::new(
+            &self.stack.fx.h.pools,
+            Arc::new(UlidGen),
+        )
+        .upsert_embedded(
+            litellm_ports::catalog::DocKind::PriceCatalog,
+            &bytes,
+            &doc,
+            &[],
+        )
+        .await
+        .unwrap();
+        let mut tx = self.stack.fx.h.pool.begin().await.unwrap();
+        sqlx::query!("UPDATE catalog_versions SET is_active = false WHERE is_active")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query!(
+            "UPDATE catalog_versions SET is_active = true WHERE id = $1",
+            to_uuid(outcome.id.ulid())
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        bump(&mut tx, &ConfigScope::Global).await.unwrap();
+        tx.commit().await.unwrap();
+        let handle = self.stack.running.handle.clone();
+        while handle
+            .load()
+            .catalog
+            .as_deref()
+            .is_some_and(|catalog| catalog.entry(model).is_some())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
