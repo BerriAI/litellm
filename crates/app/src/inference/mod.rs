@@ -11,6 +11,7 @@ pub mod controls;
 mod hedge;
 mod messages;
 mod mock_stream;
+pub mod models;
 mod pipeline;
 mod services;
 mod settle;

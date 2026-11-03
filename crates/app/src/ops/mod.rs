@@ -1,5 +1,6 @@
 //! Operational state of the instance.
 
+pub mod edge;
 pub mod heartbeat;
 pub mod pg_health;
 pub mod readiness;

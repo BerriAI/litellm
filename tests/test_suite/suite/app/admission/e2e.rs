@@ -86,7 +86,7 @@ type Service = AdmissionService<
 
 /// Which Redis the admission limiter talks to.
 #[derive(Clone)]
-pub(in crate::app) enum RedisChoice {
+pub(crate) enum RedisChoice {
     /// The shared test server under the case prefix.
     Case,
     /// A closed port: every limiter call fails `Unavailable`.
@@ -97,30 +97,30 @@ pub(in crate::app) enum RedisChoice {
 
 /// What one stack is configured with before the reloader starts.
 #[derive(Clone)]
-pub(in crate::app) struct Setup {
-    pub(in crate::app) team_policy: Option<LimitPolicy>,
-    pub(in crate::app) key_policy: Option<LimitPolicy>,
-    pub(in crate::app) key_models: Vec<String>,
-    pub(in crate::app) admission: &'static str,
+pub(crate) struct Setup {
+    pub(crate) team_policy: Option<LimitPolicy>,
+    pub(crate) key_policy: Option<LimitPolicy>,
+    pub(crate) key_models: Vec<String>,
+    pub(crate) admission: &'static str,
     /// `(tpm, ptu_count)` of each deployment of the group; the first is the plan's.
-    pub(in crate::app) deployments: Vec<(Option<i64>, Option<i32>)>,
-    pub(in crate::app) ptu_share: Option<Decimal>,
-    pub(in crate::app) end_user_cap: i32,
-    pub(in crate::app) auto_create: bool,
-    pub(in crate::app) end_user_default: Option<LimitPolicy>,
-    pub(in crate::app) permit_ttl: Duration,
-    pub(in crate::app) lease_ttl: Duration,
-    pub(in crate::app) fail_open: bool,
-    pub(in crate::app) redis: RedisChoice,
-    pub(in crate::app) backlog_org_threshold: u64,
-    pub(in crate::app) key_allowed_tags: Vec<String>,
-    pub(in crate::app) key_default_tags: Vec<String>,
+    pub(crate) deployments: Vec<(Option<i64>, Option<i32>)>,
+    pub(crate) ptu_share: Option<Decimal>,
+    pub(crate) end_user_cap: i32,
+    pub(crate) auto_create: bool,
+    pub(crate) end_user_default: Option<LimitPolicy>,
+    pub(crate) permit_ttl: Duration,
+    pub(crate) lease_ttl: Duration,
+    pub(crate) fail_open: bool,
+    pub(crate) redis: RedisChoice,
+    pub(crate) backlog_org_threshold: u64,
+    pub(crate) key_allowed_tags: Vec<String>,
+    pub(crate) key_default_tags: Vec<String>,
     /// The key's end-user sources (`None` = not configured).
-    pub(in crate::app) key_sources: Option<Vec<String>>,
-    pub(in crate::app) key_class: Option<String>,
-    pub(in crate::app) team_allowed_tags: Vec<String>,
+    pub(crate) key_sources: Option<Vec<String>>,
+    pub(crate) key_class: Option<String>,
+    pub(crate) team_allowed_tags: Vec<String>,
     /// Tags of the organization: `(name, policy)`.
-    pub(in crate::app) tags: Vec<(String, Option<LimitPolicy>)>,
+    pub(crate) tags: Vec<(String, Option<LimitPolicy>)>,
 }
 
 impl Default for Setup {
@@ -150,7 +150,7 @@ impl Default for Setup {
     }
 }
 
-pub(in crate::app) fn rates(rpm: Option<u64>, tpm: Option<u64>, conc: Option<u32>) -> RateLimits {
+pub(crate) fn rates(rpm: Option<u64>, tpm: Option<u64>, conc: Option<u32>) -> RateLimits {
     RateLimits {
         rpm,
         tpm,
@@ -159,7 +159,7 @@ pub(in crate::app) fn rates(rpm: Option<u64>, tpm: Option<u64>, conc: Option<u32
     }
 }
 
-pub(in crate::app) fn policy(budget: Option<Budget>, rate: Option<RateLimits>) -> LimitPolicy {
+pub(crate) fn policy(budget: Option<Budget>, rate: Option<RateLimits>) -> LimitPolicy {
     LimitPolicy {
         budget,
         rate,
@@ -201,10 +201,10 @@ pub(in crate::app) async fn wait_up(client: &RedisClient) {
 }
 
 /// Everything one admission case runs on.
-pub(in crate::app) struct Stack {
+pub(crate) struct Stack {
     pub(in crate::app) fx: Fx,
     pub(in crate::app) running: Running,
-    pub(in crate::app) redis: TestRedis,
+    pub(crate) redis: TestRedis,
     pub(in crate::app) client: RedisClient,
     pub(in crate::app) limiter: Arc<RedisLimiter>,
     pub(in crate::app) pools: PgPools,
@@ -217,7 +217,7 @@ pub(in crate::app) struct Stack {
     pub(in crate::app) price: PriceVersion,
     pub(in crate::app) group: ModelGroupId,
     pub(in crate::app) deployment: DeploymentId,
-    pub(in crate::app) key: Issued,
+    pub(crate) key: Issued,
     pub(in crate::app) shutdown: CancellationToken,
 }
 
@@ -460,7 +460,7 @@ impl Stack {
         LimitScope::owner(ScopeKind::Key, self.key.key.to_string())
     }
 
-    pub(in crate::app) fn team_scope(&self) -> LimitScope {
+    pub(crate) fn team_scope(&self) -> LimitScope {
         LimitScope::owner(ScopeKind::Team, self.fx.team.to_string())
     }
 
@@ -618,14 +618,14 @@ impl Stack {
         }
     }
 
-    pub(in crate::app) async fn operations(&self) -> i64 {
+    pub(crate) async fn operations(&self) -> i64 {
         sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM billing_operations"#)
             .fetch_one(&self.fx.h.pool)
             .await
             .unwrap()
     }
 
-    pub(in crate::app) async fn in_state(&self, state: &str) -> i64 {
+    pub(crate) async fn in_state(&self, state: &str) -> i64 {
         sqlx::query_scalar!(
             r#"SELECT count(*) AS "n!" FROM billing_operations WHERE state = $1"#,
             state
@@ -3161,4 +3161,49 @@ async fn state_changes_never_revert_a_lineage_limit_edit() {
         s.close().await;
     })
     .await;
+}
+
+impl Stack {
+    /// Replaces the caller's team policy and PTU share (after the groups it names exist) and
+    /// waits until the snapshot has the change.
+    pub(crate) async fn set_team(
+        &mut self,
+        policy: &litellm_domain::limits::LimitPolicy,
+        ptu_share: Option<Decimal>,
+    ) {
+        let allowed_tags: &[String] = &[];
+        sqlx::query!(
+            "UPDATE teams SET limit_policy = $2, ptu_share = $3, allowed_tags = $4,
+                              version = version + 1
+              WHERE id = $1",
+            to_uuid(self.fx.team.ulid()),
+            serde_json::to_value(policy).unwrap(),
+            ptu_share,
+            allowed_tags
+        )
+        .execute(&self.fx.h.pool)
+        .await
+        .unwrap();
+        self.publish().await;
+    }
+
+    /// Declares `deployment` a provisioned-throughput deployment of 90 000 tpm and publishes it.
+    pub(crate) async fn make_ptu(&mut self, deployment: DeploymentId) {
+        sqlx::query!(
+            "UPDATE deployments SET rpm = 600, tpm = 90000, ptu_count = 2, \
+             cost_per_ptu_per_hour = 1.25 WHERE id = $1",
+            to_uuid(deployment.ulid())
+        )
+        .execute(&self.fx.h.pool)
+        .await
+        .unwrap();
+        self.publish().await;
+    }
+
+    async fn publish(&mut self) {
+        let mut tx = self.fx.h.pool.begin().await.unwrap();
+        bump(&mut tx, &ConfigScope::Global).await.unwrap();
+        tx.commit().await.unwrap();
+        self.running.caught_up(&self.fx).await;
+    }
 }

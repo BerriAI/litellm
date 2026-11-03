@@ -166,6 +166,20 @@ pub struct RateLimitRejection {
     pub message: String,
 }
 
+impl RateLimitRejection {
+    /// The limit that rejected, as the `rate_limit_type` response header names it.
+    pub fn limit_type(&self) -> &'static str {
+        match self.kind {
+            LimitKind::Requests => "requests",
+            LimitKind::Tokens => "tokens",
+            LimitKind::Concurrency => "concurrency",
+            LimitKind::DailyTokens => "daily_tokens",
+            LimitKind::PriorityShare => "priority_share",
+            LimitKind::IterationCap => "iteration_cap",
+        }
+    }
+}
+
 /// Why a call was not admitted, dispatched or kept. P2 gives the category and the fields; the
 /// HTTP mapping is P3's (`to_domain` for the domain errors, [`unavailable`](Self::unavailable)
 /// for the 503 class).
@@ -297,7 +311,7 @@ impl AdmissionFailure {
             AdmissionFailure::PersistenceUnavailable => "persistence_unavailable",
             AdmissionFailure::NotReady => "not_ready",
             AdmissionFailure::LeaseLost => "lease_lost",
-            AdmissionFailure::Unboundable(_) => "unboundable",
+            AdmissionFailure::Unboundable(_) => "cost_unbounded",
             AdmissionFailure::InvalidPlan(_) => "invalid_plan",
         }
     }
@@ -527,7 +541,7 @@ where
     stop.drop_guard()
 }
 
-type Cleanup = Box<dyn FnOnce(bool) + Send>;
+type Cleanup = Box<dyn FnOnce(bool) + Send + Sync>;
 
 /// One admitted request: its limiter grants, permits and operations. Finish it with
 /// [`AdmissionService::settle`] or [`AdmissionService::abandon`]; dropping it unfinished releases

@@ -276,6 +276,7 @@ impl ErrorFields {
             | AppError::ModelUnavailable { .. }
             | AppError::Routing(_)
             | AppError::Cancelled
+            | AppError::Bridge(_)
             | AppError::BridgeUnavailable { .. }
             | AppError::Internal(_) => {
                 ErrorFields::server("internal_error", "the gateway could not finish the stream")

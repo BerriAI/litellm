@@ -374,11 +374,11 @@ impl HealthStore for Store {
     }
 }
 
-pub(in crate::app) struct Rig {
-    pub(in crate::app) stack: Stack,
+pub(crate) struct Rig {
+    pub(crate) stack: Stack,
     pub(in crate::app) pipe: Pipe,
     pub(in crate::app) svc: Arc<PipelineServices<Api>>,
-    pub(in crate::app) stub: Arc<StubChat>,
+    pub(crate) stub: Arc<StubChat>,
     pub(in crate::app) stub_messages: Arc<StubMessages>,
     pub(in crate::app) cache_slot: Arc<Mutex<Option<CachedResponse>>>,
     pub(in crate::app) cache_reuse: Arc<AtomicBool>,
@@ -387,7 +387,7 @@ pub(in crate::app) struct Rig {
     pub(in crate::app) dropped_at_settle: Arc<Mutex<Vec<usize>>>,
     pub(in crate::app) health: Arc<HealthView>,
     pub(in crate::app) sealer: Arc<KeyRingSealer>,
-    pub(in crate::app) plans: Arc<Mutex<Vec<CallPlan>>>,
+    pub(crate) plans: Arc<Mutex<Vec<CallPlan>>>,
     pub(in crate::app) cache_seen: Arc<Mutex<Vec<CacheSeen>>>,
     pub(in crate::app) metrics: Arc<MetricsRegistry>,
     pub(in crate::app) caps: Arc<Caps>,
@@ -399,7 +399,7 @@ pub(in crate::app) struct Rig {
 }
 
 /// A port nothing listens on.
-pub(in crate::app) fn closed_port() -> u16 {
+pub(crate) fn closed_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -407,7 +407,7 @@ pub(in crate::app) fn closed_port() -> u16 {
         .port()
 }
 
-pub(in crate::app) fn closed_base() -> Url {
+pub(crate) fn closed_base() -> Url {
     Url::parse(&format!("http://127.0.0.1:{}/v1", closed_port())).unwrap()
 }
 
@@ -416,7 +416,7 @@ pub(in crate::app) fn base_of(addr: SocketAddr) -> Url {
 }
 
 impl Rig {
-    pub(in crate::app) async fn open(case: &str, setup: Setup) -> Rig {
+    pub(crate) async fn open(case: &str, setup: Setup) -> Rig {
         Rig::open_with(case, setup, false).await
     }
 
@@ -582,7 +582,7 @@ impl Rig {
     }
 
     /// A gateway-wide group granted to the caller's organization.
-    pub(in crate::app) async fn group(
+    pub(crate) async fn group(
         &self,
         name: &str,
         kind: ModelGroupKind,
@@ -637,7 +637,7 @@ impl Rig {
         .await
     }
 
-    pub(in crate::app) async fn deployment(
+    pub(crate) async fn deployment(
         &self,
         group: ModelGroupId,
         provider: &str,
@@ -675,7 +675,7 @@ impl Rig {
     }
 
     /// Publishes the rows written since the last call and waits until the snapshot has them.
-    pub(in crate::app) async fn publish(&mut self) {
+    pub(crate) async fn publish(&mut self) {
         let mut tx = self.stack.fx.h.pool.begin().await.unwrap();
         bump(&mut tx, &ConfigScope::Global).await.unwrap();
         tx.commit().await.unwrap();
@@ -702,7 +702,7 @@ impl Rig {
         }
     }
 
-    pub(in crate::app) async fn call(
+    pub(crate) async fn call(
         &self,
         body: Value,
         headers: &[(&str, &str)],
@@ -711,7 +711,7 @@ impl Rig {
     }
 
     /// `(operations, last attempt index)` of a request.
-    pub(in crate::app) async fn attempts(&self, request: RequestId) -> (i64, i32) {
+    pub(crate) async fn attempts(&self, request: RequestId) -> (i64, i32) {
         let row = sqlx::query!(
             r#"SELECT count(*) AS "ops!", count(DISTINCT period_anchor) AS "anchors!",
                       max(attempt_index) AS "last_attempt!"
@@ -725,12 +725,12 @@ impl Rig {
     }
 }
 
-pub(in crate::app) fn chat(model: &str) -> Value {
+pub(crate) fn chat(model: &str) -> Value {
     json!({ "model": model, "messages": [{ "role": "user", "content": "hi" }] })
 }
 
 impl Rig {
-    pub(in crate::app) async fn close(self) {
+    pub(crate) async fn close(self) {
         self.stack.close().await;
     }
 }
@@ -855,14 +855,14 @@ pub(in crate::app) fn binding(edit: Edit) -> PluginBinding {
 }
 
 /// The provider id of [`StubChat`].
-pub(in crate::app) const STUB: &str = "stubchat";
+pub(crate) const STUB: &str = "stubchat";
 
 /// A typed `ChatProvider` injected through the port (plan E-T21-1, the narrow exception to D2):
 /// it returns `Outcome::Complete` with a usage the test chooses, only so that the repository's
 /// settlement arithmetic, headers, cache write and plugin flow run. It imitates no provider's
 /// bytes; real-byte replays belong to Task 33.
-pub(in crate::app) struct StubChat {
-    pub(in crate::app) calls: AtomicUsize,
+pub(crate) struct StubChat {
+    pub(crate) calls: AtomicUsize,
     pub(in crate::app) usage: litellm_domain::usage::Usage,
     /// The failure the next calls return instead of a response.
     pub(in crate::app) fail: Mutex<Option<litellm_ports::provider::UpstreamError>>,
@@ -1387,5 +1387,112 @@ impl litellm_ports::provider::MessagesProvider for StubMessages {
         Box::pin(std::future::ready(Ok(
             litellm_ports::provider::Outcome::Stream(stream),
         )))
+    }
+}
+
+/// What the HTTP-edge and model-listing suites need of this test world, without widening its
+/// fields.
+impl Rig {
+    pub(crate) fn services(&self) -> Arc<PipelineServices<Api>> {
+        Arc::clone(&self.svc)
+    }
+
+    pub(crate) fn health_view(&self) -> Arc<HealthView> {
+        Arc::clone(&self.health)
+    }
+
+    pub(crate) fn key_secret(&self) -> &SecretValue {
+        &self.stack.key.secret
+    }
+
+    pub(crate) fn org(&self) -> litellm_domain::ids::OrgId {
+        self.stack.fx.org
+    }
+
+    pub(crate) fn pools(&self) -> &litellm_infra_postgres::pools::PgPools {
+        &self.stack.pools
+    }
+
+    /// A gateway-wide exact group the caller's organization is not granted.
+    pub(crate) async fn ungranted_group(&self, name: &str) -> ModelGroupId {
+        self.group_granted(name, ModelGroupKind::Exact, GroupPolicy::default(), false)
+            .await
+    }
+
+    /// A private group of `org`; its deployments are added with [`Rig::deployment`].
+    pub(crate) async fn private_group(
+        &self,
+        org: litellm_domain::ids::OrgId,
+        name: &str,
+    ) -> ModelGroupId {
+        ModelFixture::group(
+            &self.stack.fx.h.pool,
+            Some(org),
+            name,
+            ModelGroupKind::Exact,
+            &GroupPolicy::default(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A second organization, not the caller's.
+    pub(crate) async fn other_org(&self) -> litellm_domain::ids::OrgId {
+        let ids =
+            litellm_test_suite::tenant::TenantFixture::insert_org_team_key(&self.stack.fx.h.pool)
+                .await
+                .unwrap();
+        litellm_domain::ids::OrgId::new(ids.org)
+    }
+
+    /// Announces a change of `org`'s private configuration; [`Rig::publish`] then waits for it.
+    pub(crate) async fn bump_org(&self, org: litellm_domain::ids::OrgId) {
+        let mut tx = self.stack.fx.h.pool.begin().await.unwrap();
+        bump(&mut tx, &ConfigScope::Org(org)).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    /// The next streaming call answers two chunks and then goes silent with the stream open.
+    pub(crate) fn stall_next_stream(&self) {
+        self.stub
+            .scripts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(vec![
+                delta(json!({"role": "assistant", "content": ""})),
+                delta(json!({"content": "hello"})),
+                Scripted::Stall,
+            ]);
+    }
+
+    /// The next non-streaming call is held at the provider until [`Rig::release_call`].
+    pub(crate) fn pause_next_call(&self) {
+        self.stub.pause.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn call_entered(&self) {
+        self.stub.entered.notified().await;
+    }
+
+    pub(crate) fn release_call(&self) {
+        self.stub.release.notify_one();
+    }
+
+    /// How many upstream streams were dropped, which is what cancelling the upstream amounts to.
+    pub(crate) fn upstream_streams_dropped(&self) -> usize {
+        self.stub.dropped.load(Ordering::SeqCst)
+    }
+}
+
+/// The base URL of a deployment an organization owns: organization-owned endpoints are checked
+/// at load time and may not name a loopback or private address.
+pub(crate) fn public_base() -> Url {
+    Url::parse("https://private-upstream.example.test/v1").unwrap()
+}
+
+impl Rig {
+    /// The limiter the authenticator and admission count on.
+    pub(crate) fn limiter(&self) -> Arc<RedisLimiter> {
+        Arc::clone(&self.stack.limiter)
     }
 }

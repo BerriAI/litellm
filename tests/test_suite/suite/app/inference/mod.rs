@@ -4,6 +4,6 @@ mod hedge;
 mod mock_stream;
 mod pipeline;
 
-pub(in crate::app) mod rig;
+pub(crate) mod rig;
 mod stream;
 mod success;

@@ -34,7 +34,7 @@ use tokio::sync::watch;
 use ulid::Ulid;
 
 const MINUTE: WindowSpec = WindowSpec::MINUTE;
-pub(super) const WINDOW_MS: u64 = 60_000;
+pub(crate) const WINDOW_MS: u64 = 60_000;
 pub(super) const PERMIT_TTL: Duration = Duration::from_secs(30);
 
 /// A client whose production key prefix is the case prefix, once it is up.
@@ -58,13 +58,13 @@ pub(super) async fn limiter(t: &TestRedis, permit_ttl: Duration) -> RedisLimiter
 }
 
 /// Redis `TIME` in milliseconds.
-pub(super) async fn redis_now_ms(conn: &mut MultiplexedConnection) -> u64 {
+pub(crate) async fn redis_now_ms(conn: &mut MultiplexedConnection) -> u64 {
     let (secs, micros): (u64, u64) = redis::cmd("TIME").query_async(conn).await.unwrap();
     secs * 1_000 + micros / 1_000
 }
 
 /// Sleeps until the Redis clock is `from..until` ms into a minute window.
-pub(super) async fn wait_until_elapsed(conn: &mut MultiplexedConnection, from: u64, until: u64) {
+pub(crate) async fn wait_until_elapsed(conn: &mut MultiplexedConnection, from: u64, until: u64) {
     loop {
         let elapsed = redis_now_ms(conn).await % WINDOW_MS;
         if (from..until).contains(&elapsed) {
