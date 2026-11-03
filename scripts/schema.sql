@@ -200,6 +200,7 @@ CREATE TABLE audit_log (
   actor_id text NOT NULL, action text NOT NULL, target_kind text NOT NULL, target_id text NOT NULL, org_id uuid, details jsonb NOT NULL DEFAULT '{}'
 );
 CREATE INDEX audit_log_org_at ON audit_log (org_id, at);
+CREATE INDEX audit_log_at ON audit_log (at);   -- 授权高水位启动校验 max(at)（§8.17.7）
 -- bootstrap 状态（D29）：行不存在 = uninitialized
 CREATE TABLE bootstrap_state (id smallint PRIMARY KEY CHECK (id = 1), initialized_at timestamptz NOT NULL DEFAULT now(), initialized_by_user_id uuid NOT NULL REFERENCES users (id));
 CREATE TABLE team_deks (
