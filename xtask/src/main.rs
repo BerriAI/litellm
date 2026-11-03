@@ -11,6 +11,10 @@ use xtask::catalog_sync::{SyncOptions, SyncOutcome, run as run_catalog_sync};
 use xtask::db::{DbKind, reset, sqlx_prepare, target_from_env};
 use xtask::deps::{CrateGraph, cargo_metadata, check};
 use xtask::k6_quantiles::compute as compute_k6_quantiles;
+use xtask::replay::{
+    DEFAULT_FIXTURES, ImportArgs, exit_code as scan_exit_code, import as replay_import,
+    parse_flags, scan as replay_scan,
+};
 use xtask::repo::{FileSet, list_files, workspace_root};
 use xtask::ttfb_probe::{
     ProbeArgs, ProbeConfig, USAGE as TTFB_USAGE, run as run_ttfb_probe, write_report,
@@ -20,6 +24,8 @@ use xtask::zero_python::{PythonHit, scan};
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("replay-import") => replay_import_command(args.get(1..).unwrap_or_default()),
+        Some("replay-scan") => replay_scan_command(args.get(1..).unwrap_or_default()),
         Some("zero-python") => zero_python_command(args.get(1..).unwrap_or_default()),
         Some("deps") => deps_command(args.get(1..).unwrap_or_default()),
         Some("db-reset") => db_reset_command(args.get(1..).unwrap_or_default()),
@@ -275,4 +281,86 @@ fn finish(command: &str, result: Result<(), XtaskError>) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+const REPLAY_IMPORT_USAGE: &str =
+    "usage: xtask replay-import --batch <dir> --provider <p> --family <f> --mode <m> [--out <dir>]";
+const REPLAY_SCAN_USAGE: &str = "usage: xtask replay-scan [--path <dir>]";
+
+fn replay_import_command(flags: &[String]) -> ExitCode {
+    let parsed = parse_flags(flags, &["batch", "provider", "family", "mode", "out"]);
+    let Ok(mut parsed) = parsed else {
+        eprintln!("{REPLAY_IMPORT_USAGE}");
+        return ExitCode::from(2);
+    };
+    let (Some(batch), Some(provider), Some(family), Some(mode)) = (
+        parsed.remove("batch"),
+        parsed.remove("provider"),
+        parsed.remove("family"),
+        parsed.remove("mode"),
+    ) else {
+        eprintln!("{REPLAY_IMPORT_USAGE}");
+        return ExitCode::from(2);
+    };
+    let out = parsed.remove("out");
+    finish(
+        "replay-import",
+        run_replay_import(batch, provider, family, mode, out),
+    )
+}
+
+fn run_replay_import(
+    batch: String,
+    provider: String,
+    family: String,
+    mode: String,
+    out: Option<String>,
+) -> Result<(), XtaskError> {
+    let out = match out {
+        Some(out) => out.into(),
+        None => workspace_root()?.join(DEFAULT_FIXTURES),
+    };
+    let report = replay_import(&ImportArgs {
+        batch: batch.into(),
+        provider,
+        family,
+        mode,
+        out,
+    })?;
+    println!(
+        "imported {} exchanges into {} samples",
+        report.exchanges, report.samples
+    );
+    Ok(())
+}
+
+fn replay_scan_command(flags: &[String]) -> ExitCode {
+    let Ok(mut parsed) = parse_flags(flags, &["path"]) else {
+        eprintln!("{REPLAY_SCAN_USAGE}");
+        return ExitCode::from(2);
+    };
+    match run_replay_scan(parsed.remove("path")) {
+        Ok(findings) => {
+            for finding in &findings {
+                println!("{finding}");
+            }
+            ExitCode::from(scan_exit_code(&findings))
+        }
+        Err(err) => {
+            eprintln!("xtask replay-scan: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_replay_scan(path: Option<String>) -> Result<Vec<xtask::replay::Finding>, XtaskError> {
+    let explicit = path.is_some();
+    let path = match path {
+        Some(path) => path.into(),
+        None => workspace_root()?.join(DEFAULT_FIXTURES),
+    };
+    if !explicit && !path.exists() {
+        return Ok(Vec::new());
+    }
+    replay_scan(&path)
 }
