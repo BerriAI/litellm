@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT external_id FROM scim_external_ids\n              WHERE provider_id = $1 AND resource_type = 'User' AND resource_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "external_id",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ec9bdd00083b4750e869910fcb142e24501e8f3ccb69d320a96a7fb3feb3f842"
+}

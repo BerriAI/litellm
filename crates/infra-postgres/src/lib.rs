@@ -13,6 +13,7 @@ pub mod idempotency;
 pub mod identity;
 pub mod ids;
 pub mod instances;
+pub mod invitations;
 pub mod jobs;
 pub mod kek;
 pub mod keys;

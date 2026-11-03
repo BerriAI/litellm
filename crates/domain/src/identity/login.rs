@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    authz::Role,
     identity::provider::{EmailTrust, ProviderScope},
     ids::{IdentityProviderId, OrgId, UserId},
 };
@@ -300,6 +301,47 @@ pub fn normalize_login_name(raw: &str) -> String {
         .chars()
         .take(MAX_LOGIN_NAME_CHARS)
         .collect()
+}
+
+/// Domain of the placeholder e-mail a just-in-time user gets when the asserted one is untrusted;
+/// no invitation may address it.
+pub const JIT_PLACEHOLDER_DOMAIN: &str = "jit.invalid";
+
+/// Roles an invitation can grant: organization and team roles, never a platform role or
+/// `billing_admin`.
+pub fn invitable_role(role: Role) -> bool {
+    matches!(
+        role,
+        Role::OrgAdmin | Role::TeamAdmin | Role::Member | Role::Viewer
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum InviteEmailRejection {
+    #[error("not a plausible e-mail address")]
+    Malformed,
+    #[error("the address belongs to the reserved placeholder domain")]
+    Placeholder,
+}
+
+/// The stored form of an invited address ([`normalize_login_name`]), refused when it is not a
+/// plain `local@domain` or when its domain is [`JIT_PLACEHOLDER_DOMAIN`].
+pub fn invite_email(raw: &str) -> Result<String, InviteEmailRejection> {
+    let trimmed = raw.trim();
+    let name = normalize_login_name(trimmed);
+    let local_ok = name.rsplit_once('@').is_some_and(|(local, _)| {
+        !local
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '@')
+    });
+    if trimmed.chars().count() > MAX_LOGIN_NAME_CHARS || name.ends_with('.') || !local_ok {
+        return Err(InviteEmailRejection::Malformed);
+    }
+    match email_domain_of(&name) {
+        None => Err(InviteEmailRejection::Malformed),
+        Some(domain) if domain == JIT_PLACEHOLDER_DOMAIN => Err(InviteEmailRejection::Placeholder),
+        Some(_) => Ok(name),
+    }
 }
 
 /// Longest display name stored, in characters.

@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
@@ -7,8 +8,12 @@ use litellm_domain::credential::credential_aad;
 use litellm_domain::ids::CredentialId;
 use litellm_domain::secret_ref::SecretRef;
 use litellm_infra_http::{HttpClients, HttpConfig};
-use litellm_infra_secrets::{KekConfig, KeyRing, Resolver, SecretsConfig, SubkeyPurpose};
-use litellm_ports::secrets::{Envelope, EnvelopeError, KekId, SecretError};
+use litellm_infra_secrets::{
+    KekConfig, KeyRing, KeyRingSubkeys, Resolver, SecretsConfig, SubkeyPurpose,
+};
+use litellm_ports::secrets::{
+    Envelope, EnvelopeError, KekId, KekState, RewrapPhase, SecretError, SubkeySource,
+};
 use litellm_util::secret::SecretValue;
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -238,6 +243,7 @@ fn subkeys_are_deterministic_and_purpose_separated() {
         SubkeyPurpose::McpCursor,
         SubkeyPurpose::BridgeEnvelope,
         SubkeyPurpose::UiPluginToken,
+        SubkeyPurpose::Onboarding,
     ];
     let derived: BTreeSet<[u8; 32]> = purposes
         .iter()
@@ -254,6 +260,11 @@ fn subkeys_are_deterministic_and_purpose_separated() {
     let ikm = STANDARD.decode(material.expose()).unwrap();
     let hk = hkdf_sha256_expand(&ikm, b"litellm-subkey-v1|source_encoding");
     assert_eq!(*a, hk);
+    let onboarding = hkdf_sha256_expand(&ikm, b"litellm-subkey-v1|onboarding");
+    assert_eq!(
+        *keys.derive_subkey(&k1, SubkeyPurpose::Onboarding).unwrap(),
+        onboarding
+    );
 }
 
 /// RFC 5869 with an all-zero salt and one output block, from `sha2` alone.
@@ -371,4 +382,56 @@ async fn keyring_load_resolves_kek_references() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "child failed: {stdout}");
     assert!(stdout.contains("1 passed"), "{stdout}");
+}
+
+fn kek_state(active: &str, target: Option<&str>, phase: RewrapPhase) -> KekState {
+    KekState {
+        active: kek_id(active),
+        target: target.map(kek_id),
+        phase,
+    }
+}
+
+#[test]
+fn rotation_subkeys_list_the_active_kek_first_then_a_held_target() {
+    let keys = Arc::new(ring_of(&["a", "b"]));
+    let derive = |id: &str| {
+        *keys
+            .derive_subkey(&kek_id(id), SubkeyPurpose::Onboarding)
+            .unwrap()
+    };
+    let list = |source: &KeyRingSubkeys| -> Vec<[u8; 32]> {
+        source
+            .subkeys(SubkeyPurpose::Onboarding)
+            .unwrap()
+            .iter()
+            .map(|key| **key)
+            .collect()
+    };
+    let source = KeyRingSubkeys::new(Arc::clone(&keys), &kek_state("a", None, RewrapPhase::Idle));
+    assert_eq!(list(&source), vec![derive("a")]);
+
+    source.follow(&kek_state("a", Some("b"), RewrapPhase::WaitingForInstances));
+    assert_eq!(list(&source), vec![derive("a"), derive("b")]);
+
+    source.follow(&kek_state("b", Some("b"), RewrapPhase::Rewrapping));
+    assert_eq!(
+        list(&source),
+        vec![derive("b")],
+        "an active target is listed once"
+    );
+
+    source.follow(&kek_state("a", Some("c"), RewrapPhase::WaitingForInstances));
+    assert_eq!(
+        list(&source),
+        vec![derive("a")],
+        "a target this instance does not hold is skipped"
+    );
+
+    source.follow(&kek_state("c", None, RewrapPhase::Idle));
+    assert_eq!(
+        source.subkeys(SubkeyPurpose::Onboarding).unwrap_err(),
+        EnvelopeError::KekMissing(kek_id("c")),
+        "tokens are never sealed under a KEK the instance lacks"
+    );
 }

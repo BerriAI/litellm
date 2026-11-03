@@ -12,8 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use litellm_domain::identity::login::{
-    IdentityChannel, LoginDenied, LoginFacts, LoginMethod, LoginPlan, OrgAuthPolicy,
-    VerifiedAssertion, decide_login, email_trusted, normalize_login_name, sanitize_display_name,
+    IdentityChannel, JIT_PLACEHOLDER_DOMAIN, LoginDenied, LoginFacts, LoginMethod, LoginPlan,
+    OrgAuthPolicy, VerifiedAssertion, decide_login, email_trusted, normalize_login_name,
+    sanitize_display_name,
 };
 use litellm_domain::identity::mapping::{MappingMatch, effective_grants, sync_diff};
 use litellm_domain::identity::provider::{
@@ -144,7 +145,7 @@ fn stored_email(
         .filter(|e| trusted && usable_email(e));
     match (creates, asserted) {
         (true, None) => Some(format!(
-            "{}@jit.invalid",
+            "{}@{JIT_PLACEHOLDER_DOMAIN}",
             new_user.ulid().to_string().to_lowercase()
         )),
         (_, asserted) => asserted,

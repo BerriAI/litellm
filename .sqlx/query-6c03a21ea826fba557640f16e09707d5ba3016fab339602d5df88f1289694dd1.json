@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT u.id,\n                  (u.status = 'active' AND u.password_hash IS NULL AND u.platform_role IS NULL\n                   AND u.managed_by_provider_id IS NULL AND u.home_org_id IS NOT DISTINCT FROM $2\n                   AND NOT EXISTS (SELECT 1 FROM user_identities x WHERE x.user_id = u.id)\n                  ) AS \"pending!\"\n             FROM users u\n            WHERE lower(u.email) = $1 AND u.deleted_at IS NULL FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "pending!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "6c03a21ea826fba557640f16e09707d5ba3016fab339602d5df88f1289694dd1"
+}

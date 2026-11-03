@@ -1191,3 +1191,117 @@ pub trait ScimRepo: Send + Sync {
         now: Timestamp,
     ) -> impl Future<Output = Result<GuardState, ScimRepoError>> + Send;
 }
+
+/// An invitation to create. `token_sha256` is the hash of the link token, never the token.
+/// `user` is the id given to the invited user when no pending invitee holds `email` yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewInvitation {
+    pub id: InvitationId,
+    pub user: UserId,
+    pub org: OrgId,
+    pub team: Option<TeamId>,
+    pub email: String,
+    pub role: Role,
+    pub token_sha256: [u8; 32],
+    pub expires_at: Timestamp,
+}
+
+/// A stored invitation with the e-mail of the user it addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvitationRow {
+    pub id: InvitationId,
+    pub org: OrgId,
+    pub team: Option<TeamId>,
+    pub user: UserId,
+    pub email: String,
+    pub role: Role,
+    pub expires_at: Timestamp,
+    pub accepted_at: Option<Timestamp>,
+    pub revoked_at: Option<Timestamp>,
+    pub created_by: String,
+    pub created_at: Timestamp,
+}
+
+/// What a claim consumes and creates: the invitation, its invited user and the id of the
+/// membership the claim grants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvitationClaim {
+    pub invitation: InvitationId,
+    pub user: UserId,
+    pub membership: MembershipId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClaimError {
+    #[error("the invitation was already accepted")]
+    AlreadyAccepted,
+    #[error("the invitation has expired")]
+    Expired,
+    #[error("the invitation was revoked")]
+    Revoked,
+    /// The invitation does not belong to the user, or the user is no longer a pending invitee
+    /// (it has a password, an identity link or a platform role, or is not active).
+    #[error("the invitation cannot be claimed")]
+    NotClaimable,
+    #[error("persistence failed: {0}")]
+    Persistence(String),
+}
+
+/// Invitations (design §8.23.23): every write is one transaction with its audit row.
+pub trait InvitationRepo: Send + Sync {
+    /// Creates the invitation and, unless a pending invitee of the organization already holds
+    /// `email`, the invited user (homed in the organization, no password, counted under
+    /// `limit`). An existing user that is anything but such a pending invitee is `Duplicate`.
+    /// Returns the invitation and the user it addresses.
+    fn create(
+        &self,
+        audit: &AuditEntry,
+        new: &NewInvitation,
+        limit: &LimitContext,
+    ) -> impl Future<Output = Result<(InvitationId, UserId), IdentityRepoError>> + Send;
+
+    fn get_by_token(
+        &self,
+        token_sha256: &[u8; 32],
+    ) -> impl Future<Output = Result<Option<InvitationRow>, IdentityRepoError>> + Send;
+
+    fn get(
+        &self,
+        id: InvitationId,
+    ) -> impl Future<Output = Result<Option<InvitationRow>, IdentityRepoError>> + Send;
+
+    /// Every invitation of `org`, newest first.
+    fn list(
+        &self,
+        org: OrgId,
+    ) -> impl Future<Output = Result<Vec<InvitationRow>, IdentityRepoError>> + Send;
+
+    /// Revokes a pending invitation; `NotFound` when it is not pending.
+    fn revoke(
+        &self,
+        audit: &AuditEntry,
+        id: InvitationId,
+    ) -> impl Future<Output = Result<(), IdentityRepoError>> + Send;
+
+    /// Changes expiry and role of a pending invitation; `NotFound` when it is not pending.
+    fn update(
+        &self,
+        audit: &AuditEntry,
+        id: InvitationId,
+        expires_at: Timestamp,
+        role: Role,
+    ) -> impl Future<Output = Result<(), IdentityRepoError>> + Send;
+
+    /// One transaction: while the user is still a pending invitee and the invitation neither
+    /// accepted, revoked nor expired at `now`, marks it accepted, stores `phc` as the user's
+    /// password with `session_epoch` raised by one, grants its membership, bumps the
+    /// organization's revision and audits `invitation.claim`. Of any number of concurrent
+    /// claims exactly one succeeds.
+    fn claim(
+        &self,
+        audit: &AuditEntry,
+        now: Timestamp,
+        claim: &InvitationClaim,
+        phc: &str,
+    ) -> impl Future<Output = Result<(), ClaimError>> + Send;
+}
