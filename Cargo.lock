@@ -2608,6 +2608,7 @@ dependencies = [
  "redis",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

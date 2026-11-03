@@ -12,6 +12,7 @@ pub mod end_users;
 pub mod identity;
 pub mod jobs;
 pub mod ops;
+pub mod router;
 pub mod secrets;
 
 use litellm_ports::clock::{Clock, IdGen, SecretRng};

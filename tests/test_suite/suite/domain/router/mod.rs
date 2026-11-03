@@ -500,3 +500,53 @@ fn breaker_admits_one_probe_after_cooldown() {
     );
     assert!(transition(&s, &HealthEvent::ProbeGranted { now_ms: 5_000 }).is_err());
 }
+
+#[test]
+fn upstream_error_classes_map_to_one_failure_class() {
+    use litellm_domain::router::UpstreamErrorClass as U;
+    let table = [
+        (U::RateLimited, FailureClass::RateLimited),
+        (U::Auth, FailureClass::Auth),
+        (U::PaymentRequired, FailureClass::PaymentRequired),
+        (U::NotFound, FailureClass::NotFound),
+        (U::Timeout, FailureClass::Timeout),
+        (U::ContextWindow, FailureClass::ContextWindow),
+        (U::ContentPolicy, FailureClass::ContentPolicy),
+        (U::BadRequest, FailureClass::BadRequest),
+        (U::Server, FailureClass::Server),
+        (U::Overloaded, FailureClass::Server),
+        (U::Connection, FailureClass::GatewayConnection),
+    ];
+    for (upstream, want) in table {
+        assert_eq!(FailureClass::from(upstream), want, "{upstream:?}");
+    }
+}
+
+#[test]
+fn most_restrictive_state_is_a_cooldown_then_a_probe() {
+    use HealthState::{CoolingDown, Healthy, Probing};
+    let cases = [
+        (Healthy, Healthy, Healthy),
+        (Healthy, Probing, Probing),
+        (Probing, Probing, Probing),
+        (
+            Healthy,
+            CoolingDown { until_ms: 7 },
+            CoolingDown { until_ms: 7 },
+        ),
+        (
+            Probing,
+            CoolingDown { until_ms: 7 },
+            CoolingDown { until_ms: 7 },
+        ),
+        (
+            CoolingDown { until_ms: 3 },
+            CoolingDown { until_ms: 7 },
+            CoolingDown { until_ms: 7 },
+        ),
+    ];
+    for (a, b, want) in cases {
+        assert_eq!(a.most_restrictive(b), want, "{a:?} {b:?}");
+        assert_eq!(b.most_restrictive(a), want, "{b:?} {a:?}");
+    }
+}
