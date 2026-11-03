@@ -574,11 +574,13 @@ pub trait PtuRepo: Send + Sync {
     ) -> impl Future<Output = Result<(), crate::jobs::JobError>> + Send;
 }
 
-/// The newest price-override version no backfill run has finished (design §8.4.2.3, D37).
+/// The newest price-override version (design §8.4.2.3, D37).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingOverrides {
+pub struct LatestOverrides {
     pub revision: u64,
     pub content: serde_json::Value,
+    /// A run already covered every event of the version and recorded it with `mark_revision`.
+    pub finished: bool,
 }
 
 /// A position in the `(event_at, event_id)` order of spend events.
@@ -601,6 +603,8 @@ pub struct BackfillCandidate {
     /// The `upstream_model` of the event's deployment (still holding `{capture}` for a wildcard
     /// deployment); `None` without a deployment.
     pub upstream_model: Option<String>,
+    /// The model a wildcard deployment captured for the call, when the event records it.
+    pub captured_model: Option<String>,
     /// What earlier adjustments of the event added.
     pub adjusted: Money,
 }
@@ -641,11 +645,11 @@ pub enum PricingError {
 
 /// Backfill of `price_missing` usage (design §8.4.2.3, D37).
 pub trait PricingRepo: Send + Sync {
-    /// The newest override version after the one the last finished run covered; `None` when
-    /// there is none.
-    fn pending_overrides(
+    /// The newest override version; `None` when there is none. A finished version is read again
+    /// on every run, so that events settled after its first pass are still backfilled.
+    fn latest_overrides(
         &self,
-    ) -> impl Future<Output = Result<Option<PendingOverrides>, PricingError>> + Send;
+    ) -> impl Future<Output = Result<Option<LatestOverrides>, PricingError>> + Send;
 
     /// Up to `limit` settled usage events with `price_missing` that are younger than `retention`
     /// and that no adjustment of `revision` covers, after `after` in `(event_at, event_id)` order.

@@ -13,7 +13,7 @@ use litellm_domain::ids::{CatalogVersionId, EventId};
 use litellm_domain::money::Money;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::{
-    AdjustmentItem, AppliedAdjustments, BackfillCandidate, EventCursor, PendingOverrides,
+    AdjustmentItem, AppliedAdjustments, BackfillCandidate, EventCursor, LatestOverrides,
     PricingError, PricingRepo,
 };
 use litellm_ports::jobs::{JobError, LeaderLease};
@@ -57,26 +57,37 @@ async fn fenced(conn: &mut PgConnection, lease: &LeaderLease) -> Result<(), Pric
     })
 }
 
+/// The model a wildcard deployment captured, when the event records it as `captured_model`, and
+/// the detail without it.
+fn split_captured(mut detail: Value) -> Result<(UsageDetail, Option<String>), PricingError> {
+    let captured = detail
+        .as_object_mut()
+        .and_then(|fields| fields.remove("captured_model"))
+        .and_then(|model| model.as_str().map(str::to_owned));
+    let detail = serde_json::from_value(detail).map_err(persistence)?;
+    Ok((detail, captured))
+}
+
 fn revision_to_db(revision: u64) -> Result<i64, PricingError> {
     i64::try_from(revision).map_err(|_| out_of_range("overrides_revision"))
 }
 
 impl PricingRepo for PgPricingRepo {
-    async fn pending_overrides(&self) -> Result<Option<PendingOverrides>, PricingError> {
+    async fn latest_overrides(&self) -> Result<Option<LatestOverrides>, PricingError> {
         let row = sqlx::query!(
-            r#"SELECT v.revision, v.content
-                 FROM price_override_versions v
-                WHERE v.revision = (SELECT max(revision) FROM price_override_versions)
-                  AND v.revision > (SELECT overrides_revision FROM price_backfill_state
-                                     WHERE id = 1)"#
+            r#"SELECT v.revision, v.content, v.revision <= s.overrides_revision AS "finished!"
+                 FROM price_override_versions v, price_backfill_state s
+                WHERE s.id = 1
+                  AND v.revision = (SELECT max(revision) FROM price_override_versions)"#
         )
         .fetch_optional(&self.pool)
         .await
         .map_err(persistence)?;
         row.map(|r| {
-            Ok(PendingOverrides {
+            Ok(LatestOverrides {
                 revision: u64::try_from(r.revision).map_err(|_| out_of_range("revision"))?,
                 content: r.content,
+                finished: r.finished,
             })
         })
         .transpose()
@@ -89,6 +100,7 @@ impl PricingRepo for PgPricingRepo {
         after: Option<EventCursor>,
         limit: u32,
     ) -> Result<Vec<BackfillCandidate>, PricingError> {
+        // A resolved event has no price lines (`row_cost`), so none of them is price_missing.
         let rows = sqlx::query!(
             r#"SELECT (extract(epoch FROM s.event_at) * 1000000)::bigint AS "event_at_us!",
                       s.event_id, s.detail, s.cost_breakdown, s.catalog_version_id,
@@ -98,7 +110,7 @@ impl PricingRepo for PgPricingRepo {
                                0) AS "adjusted!"
                  FROM spend_events s
                  LEFT JOIN deployments d ON d.id = s.deployment_id
-                WHERE s.kind = 'usage' AND s.status = 'settled' AND s.price_missing
+                WHERE s.kind = 'usage' AND s.price_missing
                   AND s.event_at >= now() - $1::bigint * interval '1 microsecond'
                   AND ($2::bigint IS NULL
                        OR (s.event_at, s.event_id)
@@ -121,7 +133,7 @@ impl PricingRepo for PgPricingRepo {
             .map(|r| {
                 let breakdown: CostBreakdown =
                     serde_json::from_value(r.cost_breakdown).map_err(persistence)?;
-                let detail: UsageDetail = serde_json::from_value(r.detail).map_err(persistence)?;
+                let (detail, captured_model) = split_captured(r.detail)?;
                 Ok(BackfillCandidate {
                     at: EventCursor {
                         event_at: ts_from_micros(r.event_at_us).map_err(persistence)?,
@@ -138,6 +150,7 @@ impl PricingRepo for PgPricingRepo {
                     },
                     provider: r.provider,
                     upstream_model: r.upstream_model,
+                    captured_model,
                     adjusted: Money::new(r.adjusted),
                 })
             })

@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT v.revision, v.content, v.revision <= s.overrides_revision AS \"finished!\"\n                 FROM price_override_versions v, price_backfill_state s\n                WHERE s.id = 1\n                  AND v.revision = (SELECT max(revision) FROM price_override_versions)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "revision",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "content",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 2,
+        "name": "finished!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "3d8728d62918c8c44107e6f64de82e8f0daf0699a34b81ee0c58475064baabec"
+}

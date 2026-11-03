@@ -2,7 +2,7 @@
 //! prices a model by catalog price fields, and the meters a call could not be priced for are
 //! priced again under it.
 //!
-//! An override version is a complete snapshot: `{"model_prices": {"<model>": {<catalog price
+//! An override version is a complete snapshot: `{"model_price_overrides": {"<model>": {<catalog price
 //! fields>}}}`, each entry lowered by the same rules as a catalog entry.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,13 +11,13 @@ use serde_json::Value;
 
 use crate::cost::apply::{CostBreakdown, CostError, CostLine, PricingContext, apply};
 use crate::cost::lower::{LoweredEntry, PriceError, lower_entry};
-use crate::cost::meter::Meter;
+use crate::cost::meter::{CacheReadMode, Meter, TokenKind};
 use crate::money::Money;
 use crate::usage::detail::UsageDetail;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OverrideError {
-    #[error("price override content is not an object whose `model_prices` is an object")]
+    #[error("price override content is not an object whose `model_price_overrides` is an object")]
     Shape,
 }
 
@@ -53,13 +53,13 @@ pub struct ParsedOverrides {
     pub rejected: BTreeMap<String, PriceError>,
 }
 
-/// Lowers the model prices of an override version. Content without `model_prices` prices no model
+/// Lowers the model prices of an override version. Content without `model_price_overrides` prices no model
 /// (the empty revision 0).
 pub fn parse_model_prices(content: &Value) -> Result<ParsedOverrides, OverrideError> {
     let Value::Object(root) = content else {
         return Err(OverrideError::Shape);
     };
-    let models = match root.get("model_prices") {
+    let models = match root.get("model_price_overrides") {
         None => return Ok(ParsedOverrides::default()),
         Some(Value::Object(models)) => models,
         Some(_) => return Err(OverrideError::Shape),
@@ -84,10 +84,27 @@ pub fn parse_model_prices(content: &Value) -> Result<ParsedOverrides, OverrideEr
     Ok(parsed)
 }
 
+/// Whether the call priced its text cache reads as explicit (Gemini `cachedContent`): a cache read
+/// the original could not price carries its mode in `missing`, so the context is restored from it.
+/// A call whose explicit cache read was priced is not repriced for it, so the mode is moot then.
+pub fn explicit_cache(missing: &BTreeSet<Meter>) -> bool {
+    missing.iter().any(|meter| {
+        matches!(
+            meter,
+            Meter::CacheRead {
+                kind: TokenKind::Text,
+                mode: CacheReadMode::Explicit
+            }
+        )
+    })
+}
+
 /// The amount the override `entry` adds for a call that settled with `missing` unpriced: the
 /// call's usage priced under `entry` at `ctx`, restricted to the meters in `missing`. Meters the
 /// original already billed stay as billed, and a meter `entry` still does not price stays in the
-/// result's `price_missing`. A detail without metered usage adds nothing.
+/// result's `price_missing`. A detail without metered usage adds nothing. The caller subtracts what earlier
+/// adjustments added, so the result is net: when a later version lowers one meter and prices
+/// another, the new meter's amount is first absorbed by what the lowered meter was over-billed.
 pub fn adjustment(
     original: &UsageDetail,
     missing: &BTreeSet<Meter>,
