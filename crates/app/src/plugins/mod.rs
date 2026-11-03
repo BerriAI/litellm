@@ -5,17 +5,19 @@
 //! `pre_call` instead of trusting the plugin's self-report, and hands out only values the whole
 //! chain accepted. Neither errors nor logs carry plugin detail or request content.
 
+use std::fmt;
 use std::future::Future;
-use std::sync::Arc;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt, StreamExt};
 use litellm_ports::plugin::{
     CallContextView, ChunkView, Plugin, PluginOutcome, PluginResult, ResponseView,
 };
-use tokio::sync::Mutex;
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::sync::watch;
+use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 
 /// How a plugin's own failure or timeout is folded into a verdict (§6.6).
@@ -43,8 +45,15 @@ pub struct PluginBinding {
     pub full_buffer_limit: Option<u64>,
 }
 
+/// What a successful `pre_call` did to the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreCallEffect {
+    Unchanged,
+    RequestModified,
+}
+
 /// Why the chain stopped the call.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PluginRejection {
     #[error("plugin `{plugin_id}` rejected the call")]
     Rejected {
@@ -55,6 +64,28 @@ pub enum PluginRejection {
     },
     #[error("plugin `{plugin_id}` changed fields that require a new authorization")]
     RequiresReauthorization { plugin_id: String },
+}
+
+impl fmt::Debug for PluginRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PluginRejection::Rejected {
+                plugin_id,
+                status,
+                code,
+                ..
+            } => f
+                .debug_struct("Rejected")
+                .field("plugin_id", plugin_id)
+                .field("status", status)
+                .field("code", code)
+                .finish_non_exhaustive(),
+            PluginRejection::RequiresReauthorization { plugin_id } => f
+                .debug_struct("RequiresReauthorization")
+                .field("plugin_id", plugin_id)
+                .finish(),
+        }
+    }
 }
 
 /// Chain configuration that cannot be served.
@@ -96,29 +127,22 @@ impl PluginBinding {
         }
     }
 
-    fn rejection(&self, status: u16, code: &str, message: &str) -> PluginRejection {
-        PluginRejection::Rejected {
-            plugin_id: self.plugin.id().to_owned(),
-            status,
-            code: code.to_owned(),
-            message: message.to_owned(),
-        }
-    }
-
-    /// Runs one hook call under the binding's timeout. `Ok(true)` means the plugin completed
-    /// and its changes may be applied, `Ok(false)` means a fail-open failure to skip it.
-    async fn settle(
-        &self,
-        hook: Hook,
-        call: impl Future<Output = PluginResult>,
-    ) -> Result<bool, PluginRejection> {
-        let (status, code, message, cause) = match tokio::time::timeout(self.timeout, call).await {
-            Ok(Ok(PluginOutcome::Continue | PluginOutcome::Modified)) => return Ok(true),
-            Ok(Ok(PluginOutcome::Reject {
+    /// Runs one hook call under the binding's timeout, catching panics. `Ok(true)` means the
+    /// plugin completed and its changes may be applied, `Ok(false)` means a fail-open failure
+    /// to skip it. A panic, a timeout, a `PluginError` and a `Reject` status outside 400..=599
+    /// all count as the plugin's failure and follow its `failure_mode`.
+    async fn settle<F>(&self, hook: Hook, call: impl FnOnce() -> F) -> Result<bool, PluginRejection>
+    where
+        F: Future<Output = PluginResult>,
+    {
+        let guarded = AssertUnwindSafe(async { call().await }).catch_unwind();
+        let failure = match tokio::time::timeout(self.timeout, guarded).await {
+            Ok(Ok(Ok(PluginOutcome::Continue | PluginOutcome::Modify))) => return Ok(true),
+            Ok(Ok(Ok(PluginOutcome::Reject {
                 status,
                 code,
                 message,
-            })) => {
+            }))) if (400..=599).contains(&status) => {
                 return Err(PluginRejection::Rejected {
                     plugin_id: self.plugin.id().to_owned(),
                     status,
@@ -126,52 +150,88 @@ impl PluginBinding {
                     message,
                 });
             }
-            Ok(Err(_)) => (503, "plugin_unavailable", "plugin unavailable", "error"),
-            Err(_) => (
-                504,
-                "plugin_timeout",
-                "plugin did not respond in time",
-                "timeout",
-            ),
+            Ok(Ok(Ok(PluginOutcome::Reject { .. }))) => Failure::InvalidStatus,
+            Ok(Ok(Err(_))) => Failure::Error,
+            Ok(Err(_)) => Failure::Panic,
+            Err(_) => Failure::Timeout,
         };
         match self.failure_mode {
             FailureMode::FailOpen => {
                 tracing::warn!(
                     plugin = self.plugin.id(),
                     hook = hook.name(),
-                    cause,
+                    cause = failure.cause(),
                     "plugin failed, continuing (fail_open)"
                 );
                 Ok(false)
             }
-            FailureMode::FailClosed => Err(self.rejection(status, code, message)),
+            FailureMode::FailClosed => Err(failure.rejection(self.plugin.id())),
         }
     }
 }
 
-enum DuringState {
-    Idle,
-    Running(JoinHandle<Result<(), PluginRejection>>),
-    Settled(Result<(), PluginRejection>),
+#[derive(Clone, Copy)]
+enum Failure {
+    Error,
+    Panic,
+    Timeout,
+    InvalidStatus,
+}
+
+impl Failure {
+    fn cause(self) -> &'static str {
+        match self {
+            Failure::Error => "error",
+            Failure::Panic => "panic",
+            Failure::Timeout => "timeout",
+            Failure::InvalidStatus => "invalid_status",
+        }
+    }
+
+    fn rejection(self, plugin_id: &str) -> PluginRejection {
+        let (status, code, message) = match self {
+            Failure::Error | Failure::Panic => (503, "plugin_unavailable", "plugin unavailable"),
+            Failure::Timeout => (504, "plugin_timeout", "plugin did not respond in time"),
+            Failure::InvalidStatus => (
+                500,
+                "plugin_invalid_status",
+                "plugin returned an invalid verdict",
+            ),
+        };
+        PluginRejection::Rejected {
+            plugin_id: plugin_id.to_owned(),
+            status,
+            code: code.to_owned(),
+            message: message.to_owned(),
+        }
+    }
+}
+
+type DuringResult = Result<(), PluginRejection>;
+
+struct DuringRun {
+    abort: AbortHandle,
+    result: watch::Receiver<Option<DuringResult>>,
+    blocking_plugins: Vec<String>,
 }
 
 /// Ordered plugins for one call.
 pub struct PluginChain {
     bindings: Vec<PluginBinding>,
-    during: Mutex<DuringState>,
+    during: Mutex<Option<DuringRun>>,
 }
 
 impl PluginChain {
     /// Fails when a plugin that needs the full response is combined with a stream and no
-    /// `full_buffer_limit` (§8.6).
+    /// usable `full_buffer_limit` (`None` or zero, §8.6).
     pub fn new(
         bindings: Vec<PluginBinding>,
         streaming: bool,
     ) -> Result<PluginChain, PluginChainError> {
         if streaming
-            && let Some(binding) = bindings
-                .iter()
-                .find(|b| b.requires_full_response && b.full_buffer_limit.is_none())
+            && let Some(binding) = bindings.iter().find(|b| {
+                b.requires_full_response && b.full_buffer_limit.is_none_or(|limit| limit == 0)
+            })
         {
             return Err(PluginChainError::FullBufferRequired {
                 plugin_id: binding.plugin.id().to_owned(),
@@ -179,7 +239,7 @@ impl PluginChain {
         }
         Ok(PluginChain {
             bindings,
-            during: Mutex::new(DuringState::Idle),
+            during: Mutex::new(None),
         })
     }
 
@@ -188,12 +248,19 @@ impl PluginChain {
     }
 
     /// Runs `pre_call` in order on a working copy per plugin. A change to the principal, group,
-    /// model or tags is refused whatever the plugin reports; other changes carry on.
-    pub async fn pre_call(&self, ctx: &mut CallContextView) -> Result<(), PluginRejection> {
+    /// model or tags is refused whatever the plugin reports. A change to the request (history,
+    /// parameters) is kept but reported as [`PreCallEffect::RequestModified`], so the caller
+    /// recomputes the admission bound before the call continues.
+    pub async fn pre_call(
+        &self,
+        ctx: &mut CallContextView,
+    ) -> Result<PreCallEffect, PluginRejection> {
+        let mut effect = PreCallEffect::Unchanged;
         for binding in self.subscribed(Hook::PreCall) {
             let mut working = ctx.clone();
+            let slot = &mut working;
             let applied = binding
-                .settle(Hook::PreCall, binding.plugin.pre_call(&mut working))
+                .settle(Hook::PreCall, move || binding.plugin.pre_call(slot))
                 .await?;
             if !applied {
                 continue;
@@ -203,48 +270,72 @@ impl PluginChain {
                     plugin_id: binding.plugin.id().to_owned(),
                 });
             }
+            if ctx.request != working.request {
+                effect = PreCallEffect::RequestModified;
+            }
             *ctx = working;
         }
-        Ok(())
+        Ok(effect)
     }
 
     /// Starts every `during_call` check concurrently with the upstream request. A blocking
     /// plugin's rejection cancels `upstream`; monitoring verdicts are only logged. The tasks
-    /// stop with the chain, and the returned handle can stop them earlier.
-    pub async fn during_call(
+    /// stop with the chain, and the returned handle can stop them earlier. Calling this again
+    /// aborts the checks started by the previous call.
+    pub fn during_call(
         &self,
         ctx: Arc<CallContextView>,
         upstream: CancellationToken,
     ) -> AbortHandle {
         let bindings: Vec<PluginBinding> = self.subscribed(Hook::DuringCall).cloned().collect();
-        let handle = tokio::spawn(run_during(bindings, ctx, upstream));
-        let abort = handle.abort_handle();
-        let mut state = self.during.lock().await;
-        if let DuringState::Running(previous) = &*state {
-            previous.abort();
+        let blocking_plugins = bindings
+            .iter()
+            .filter(|b| b.mode == PluginMode::Blocking)
+            .map(|b| b.plugin.id().to_owned())
+            .collect();
+        let (sender, result) = watch::channel(None);
+        let task = tokio::spawn(async move {
+            sender.send_replace(Some(run_during(bindings, ctx, upstream).await));
+        });
+        let abort = task.abort_handle();
+        let run = DuringRun {
+            abort: abort.clone(),
+            result,
+            blocking_plugins,
+        };
+        let previous = self
+            .during
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(run);
+        if let Some(previous) = previous {
+            previous.abort.abort();
         }
-        *state = DuringState::Running(handle);
         abort
     }
 
     /// Waits for the checks started by [`PluginChain::during_call`]; the first blocking
-    /// rejection ends the wait. Without a started check it succeeds.
+    /// rejection ends the wait. Without a started check it succeeds. Checks that were aborted
+    /// before finishing reject with the blocking plugins' ids, since their verdict is unknown.
     pub async fn await_during(&self) -> Result<(), PluginRejection> {
-        let mut state = self.during.lock().await;
-        if let DuringState::Running(handle) = &mut *state {
-            let result = handle.await.unwrap_or_else(|_| {
-                Err(PluginRejection::Rejected {
-                    plugin_id: Hook::DuringCall.name().to_owned(),
-                    status: 500,
-                    code: "plugin_task_failed".to_owned(),
-                    message: "plugin check did not complete".to_owned(),
-                })
-            });
-            *state = DuringState::Settled(result);
-        }
-        match &*state {
-            DuringState::Settled(result) => result.clone(),
-            DuringState::Idle | DuringState::Running(_) => Ok(()),
+        let started = self
+            .during
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|run| (run.result.clone(), run.blocking_plugins.clone()));
+        let Some((mut result, blocking_plugins)) = started else {
+            return Ok(());
+        };
+        match result.wait_for(Option::is_some).await {
+            Ok(settled) => (*settled).clone().unwrap_or(Ok(())),
+            Err(_) if blocking_plugins.is_empty() => Ok(()),
+            Err(_) => Err(PluginRejection::Rejected {
+                plugin_id: blocking_plugins.join(","),
+                status: 500,
+                code: "plugin_aborted".to_owned(),
+                message: "plugin check did not complete".to_owned(),
+            }),
         }
     }
 
@@ -258,7 +349,9 @@ impl PluginChain {
         for binding in self.subscribed(Hook::PostCall) {
             let mut working = out.clone();
             let applied = binding
-                .settle(Hook::PostCall, binding.plugin.post_call(ctx, &mut working))
+                .settle(Hook::PostCall, || {
+                    binding.plugin.post_call(ctx, &mut working)
+                })
                 .await?;
             if applied {
                 out = working;
@@ -277,10 +370,9 @@ impl PluginChain {
         for binding in self.subscribed(Hook::StreamChunk) {
             let mut working = chunk.clone();
             let applied = binding
-                .settle(
-                    Hook::StreamChunk,
-                    binding.plugin.on_stream_chunk(ctx, &mut working),
-                )
+                .settle(Hook::StreamChunk, || {
+                    binding.plugin.on_stream_chunk(ctx, &mut working)
+                })
                 .await?;
             if applied {
                 chunk = working;
@@ -292,8 +384,12 @@ impl PluginChain {
 
 impl Drop for PluginChain {
     fn drop(&mut self) {
-        if let DuringState::Running(handle) = self.during.get_mut() {
-            handle.abort();
+        let slot = self
+            .during
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(run) = slot.as_ref() {
+            run.abort.abort();
         }
     }
 }
@@ -307,7 +403,7 @@ async fn run_during(
         .iter()
         .map(|binding| async {
             let verdict = binding
-                .settle(Hook::DuringCall, binding.plugin.during_call(&ctx))
+                .settle(Hook::DuringCall, || binding.plugin.during_call(&ctx))
                 .await;
             match (binding.mode, verdict) {
                 (PluginMode::Blocking, Err(rejection)) => {

@@ -7,6 +7,7 @@
 use bytes::Bytes;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
+use litellm_domain::ids::{ApiKeyId, OrgId, TeamId};
 
 /// Which pipeline hooks a plugin subscribes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -20,14 +21,15 @@ pub struct HookSet {
 /// Authenticated caller as visible to plugins.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrincipalSummary {
-    pub key_id: String,
-    pub team_id: Option<String>,
-    pub org_id: Option<String>,
+    pub key_id: ApiKeyId,
+    pub team_id: Option<TeamId>,
+    pub org_id: Option<OrgId>,
 }
 
 /// The call as visible to plugins. `principal`, `group`, `model` and `tags` determine
-/// authorization and admission bounds, so a plugin cannot change them without a new
-/// authorization round. `request` is the frozen request body.
+/// authorization, so a plugin cannot change them without a new authorization round. A change
+/// to `request` (history, parameters) is reported to the caller, which recomputes the
+/// admission bound before the call continues.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallContextView {
     pub principal: PrincipalSummary,
@@ -71,7 +73,7 @@ pub enum PluginOutcome {
         message: String,
     },
     /// The plugin changed the view it was given.
-    Modified,
+    Modify,
 }
 
 /// A plugin's own failure. Carries no detail, so nothing from the request can leak through it.
