@@ -2,8 +2,9 @@
 //! the store are cached for one second, and what this instance observes is counted locally and
 //! reported in one batch per second.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -12,7 +13,9 @@ use litellm_domain::router::cooldown::counts_toward_failure_rate;
 use litellm_domain::router::cooldown::{AllowedFails, FailureClass, MinuteStats};
 use litellm_domain::router::health::HealthState;
 use litellm_ports::clock::Clock;
-use litellm_ports::health::{FailureSample, HealthKey, HealthReport, HealthStore, ProbeResult};
+use litellm_ports::health::{
+    FailureSample, HealthError, HealthKey, HealthReport, HealthStore, ProbeResult,
+};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
@@ -61,6 +64,8 @@ pub struct HealthView {
     clock: Arc<dyn Clock>,
     cache: Mutex<HashMap<HealthKey, Cached>>,
     pending: Mutex<HashMap<HealthKey, Pending>>,
+    unreachable: Mutex<HashSet<HealthKey>>,
+    report_down: AtomicBool,
 }
 
 impl HealthView {
@@ -70,6 +75,8 @@ impl HealthView {
             clock,
             cache: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
+            unreachable: Mutex::new(HashSet::new()),
+            report_down: AtomicBool::new(false),
         }
     }
 
@@ -91,9 +98,12 @@ impl HealthView {
             }
         };
         let state = match self.store.snapshot(std::slice::from_ref(k)).await {
-            Ok(states) => states.first().copied(),
+            Ok(states) => {
+                self.mark_reachable(k);
+                states.first().copied()
+            }
             Err(error) => {
-                tracing::warn!(%error, deployment = %k.deployment, "health snapshot failed");
+                self.mark_unreachable(k, &error);
                 None
             }
         };
@@ -124,12 +134,17 @@ impl HealthView {
             }
             Outcome::Failure { failure, probe } => {
                 let class = FailureClass::from(failure.class);
+                let counts = counts_toward_failure_rate(class);
                 if probe {
-                    entry.probe = Some(ProbeResult::Failed {
-                        cooldown_ms: failure.cooldown_ms.get(),
+                    entry.probe = Some(if counts {
+                        ProbeResult::Failed {
+                            cooldown_ms: failure.cooldown_ms.get(),
+                        }
+                    } else {
+                        ProbeResult::Succeeded
                     });
                 }
-                if counts_toward_failure_rate(class) {
+                if counts {
                     entry.failures = entry.failures.saturating_add(1);
                     let sample = FailureSample {
                         status: failure.status,
@@ -151,10 +166,7 @@ impl HealthView {
     /// refuses is dropped: counts of an earlier minute must not land in the current one.
     pub async fn flush(&self) {
         let now_ms = self.now_ms();
-        self.cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, cached| now_ms.saturating_sub(cached.at_ms) < CACHE_EVICT_MS);
+        self.evict_stale(now_ms);
         let drained =
             std::mem::take(&mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner));
         if drained.is_empty() {
@@ -173,8 +185,52 @@ impl HealthView {
             })
             .collect();
         let span = tracing::info_span!("health.report", items = batch.len());
-        if let Err(error) = self.store.report(&batch).instrument(span).await {
-            tracing::warn!(%error, items = batch.len(), "health report dropped");
+        match self.store.report(&batch).instrument(span).await {
+            Ok(()) => {
+                if self.report_down.swap(false, Ordering::Relaxed) {
+                    tracing::info!("health reports reach the store again");
+                }
+            }
+            Err(error) => {
+                if !self.report_down.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        %error,
+                        items = batch.len(),
+                        "health report failed; every item was attempted and earlier ones may be stored, the batch is not retried"
+                    );
+                }
+            }
+        }
+    }
+
+    fn evict_stale(&self, now_ms: i64) {
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.retain(|_, cached| now_ms.saturating_sub(cached.at_ms) < CACHE_EVICT_MS);
+        self.unreachable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|k| cache.contains_key(k));
+    }
+
+    fn mark_unreachable(&self, k: &HealthKey, error: &HealthError) {
+        let first = self
+            .unreachable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(k.clone());
+        if first {
+            tracing::warn!(%error, deployment = %k.deployment, "health snapshot failed, keeping the last known state");
+        }
+    }
+
+    fn mark_reachable(&self, k: &HealthKey) {
+        let was_down = self
+            .unreachable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(k);
+        if was_down {
+            tracing::info!(deployment = %k.deployment, "health snapshot answers again");
         }
     }
 
