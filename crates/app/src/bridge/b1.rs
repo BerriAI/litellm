@@ -64,6 +64,7 @@ pub fn request(
             thinking: requested,
             temperature: src.temperature,
             top_k: None,
+            top_p: src.top_p,
         },
         "reasoning_effort",
         max_tokens,
@@ -81,7 +82,7 @@ pub fn request(
         stream: src.stream,
         temperature: sampling.temperature,
         top_k: None,
-        top_p: src.top_p,
+        top_p: sampling.top_p,
         tool_choice,
         tools,
         thinking: sampling.thinking,
@@ -334,6 +335,9 @@ impl Turns {
             true => placed_system(self.0, rec),
             false => system_as_user(self.0, rec),
         };
+        if turns.is_empty() {
+            return Err(malformed("messages"));
+        }
         turns
             .into_iter()
             .map(|turn| {
@@ -774,7 +778,8 @@ fn assistant_blocks(
         .parsed_content()
         .map_err(|_| malformed("messages.content"))?
     {
-        Some(chat::Content::Text(text)) if !text.is_empty() => {
+        Some(chat::Content::Text(text)) if text.is_empty() => rec.lossy("messages.content"),
+        Some(chat::Content::Text(text)) => {
             blocks.push(messages::ContentBlock::Text(text_block(text, None)));
         }
         Some(chat::Content::Parts(parts)) => {
@@ -803,7 +808,7 @@ fn assistant_blocks(
                 }
             }
         }
-        Some(chat::Content::Text(_)) | None => {}
+        None => {}
     }
     for call in message.tool_calls.iter().flatten() {
         if call.kind != "function" {
@@ -1185,17 +1190,22 @@ pub(super) fn thinking(
 /// Anthropic's smallest thinking budget; `max_tokens` must stay above the budget.
 pub(super) const MIN_THINKING_BUDGET: u64 = 1024;
 
+/// Anthropic accepts `top_p` below this only while thinking is off.
+const MIN_THINKING_TOP_P: f64 = 0.95;
+
 /// Thinking with the sampling parameters Anthropic refuses beside it.
 pub(super) struct Sampling {
     pub(super) thinking: Option<messages::ThinkingConfig>,
     pub(super) temperature: Option<f64>,
     pub(super) top_k: Option<Named<u64>>,
+    pub(super) top_p: Option<f64>,
 }
 
 /// The requested thinking, removed (Lossy) where Anthropic would refuse the request: a forced
 /// tool choice, tool calls in history without any thinking block, or no room under
 /// `max_tokens`; otherwise the budget is kept below `max_tokens`. While thinking stays on,
-/// `temperature` other than 1 and `top_k` are removed (Lossy) as well (E-T12-1 ②④⑦, E-T13-1 ③).
+/// `temperature` other than 1, `top_k` and a `top_p` outside [0.95, 1] are removed (Lossy) as
+/// well (E-T12-1 ②④⑦, E-T13-1 ③, E-T13-2 ⑨).
 pub(super) fn sendable_thinking(
     requested: Sampling,
     field: &str,
@@ -1208,12 +1218,14 @@ pub(super) fn sendable_thinking(
         thinking,
         temperature,
         top_k,
+        top_p,
     } = requested;
     let Some(mut thinking) = thinking else {
         return Sampling {
             thinking: None,
             temperature,
             top_k,
+            top_p,
         };
     };
     let forced = tool_choice.is_some_and(|choice| matches!(choice.kind.as_str(), "any" | "tool"));
@@ -1223,6 +1235,7 @@ pub(super) fn sendable_thinking(
             thinking: None,
             temperature,
             top_k,
+            top_p,
         };
     }
     thinking.budget_tokens = thinking
@@ -1238,10 +1251,18 @@ pub(super) fn sendable_thinking(
     if let Some(dropped) = &top_k {
         rec.lossy(dropped.field);
     }
+    let top_p = match top_p {
+        Some(value) if !(MIN_THINKING_TOP_P..=1.0).contains(&value) => {
+            rec.lossy("top_p");
+            None
+        }
+        other => other,
+    };
     Sampling {
         thinking: Some(thinking),
         temperature,
         top_k: None,
+        top_p,
     }
 }
 
