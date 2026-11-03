@@ -10,6 +10,7 @@ use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::catalog::CatalogEntry;
 use litellm_domain::cost::price::{Adjustments, Prices};
 use litellm_domain::cost::version::PriceVersion;
+use litellm_domain::ids::OperationId;
 use litellm_domain::ids::{DeploymentId, ModelGroupId};
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_domain::usage::{Usage, UsageSource};
@@ -24,6 +25,36 @@ use crate::error::AppError;
 /// Ledger writes that PostgreSQL did not confirm are retried this many times (plan Task 21).
 const SETTLE_RETRIES: u32 = 3;
 const SETTLE_BACKOFF: Duration = Duration::from_millis(100);
+
+/// An attempt's admitted operation, resolved once before the dispatch so that nothing after it
+/// can fail to find the operation or its admission time.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Admitted {
+    pub(super) op: OperationId,
+    pub(super) key: OperationKey,
+    pub(super) event_at: jiff::Timestamp,
+}
+
+impl Admitted {
+    pub(super) fn of(ticket: &Ticket, key: &OperationKey) -> Result<Admitted, AppError> {
+        let op = ticket.operation(key).ok_or(AppError::Internal(
+            "the attempt's operation was not admitted",
+        ))?;
+        let event_at = ticket
+            .operations()
+            .iter()
+            .find(|admitted| admitted.key == *key)
+            .map(|admitted| admitted.event_at)
+            .ok_or(AppError::Internal(
+                "the attempt's operation was not admitted",
+            ))?;
+        Ok(Admitted {
+            op,
+            key: *key,
+            event_at,
+        })
+    }
+}
 
 /// The prices an operation settles under: its catalog entry (a model the catalog does not price
 /// settles with no rates, so its usage is reported as `price_missing`, §8.4.2.3) and the pricing
@@ -117,16 +148,12 @@ pub(super) fn tokens_of(usage: &Usage) -> u64 {
 
 /// The settlement item of an attempt that did not complete.
 pub(super) fn failed_item(
-    ticket: &Ticket,
-    key: &OperationKey,
+    op: OperationId,
     error: &UpstreamError,
     proven_zero: &BTreeSet<u16>,
     detail: UsageDetail,
     pricing: &Pricing<'_>,
 ) -> Result<SettleItem, AppError> {
-    let op = ticket.operation(key).ok_or(AppError::Internal(
-        "the attempt's operation was not admitted",
-    ))?;
     settle_item_for_end(op, failed(error, proven_zero), detail, pricing)
         .map_err(|_| AppError::Internal("the failed attempt cannot be settled"))
 }

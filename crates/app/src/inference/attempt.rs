@@ -25,10 +25,10 @@ use tokio_util::sync::CancellationToken;
 use super::continuity::{carries_opaque, strip_opaque, wrap_response};
 use super::controls::{byok, injected_fault, unsupported_policy};
 use super::pipeline::{
-    CallPipeline, Frozen, Observed, context_capacity, deployment_url, event_at, plugin_error,
+    CallPipeline, Frozen, Observed, context_capacity, deployment_url, plugin_error,
 };
 use super::settle::{
-    OwnedPricing, completed, failed_item, llm_detail, settle_with_retries, tokens_of,
+    Admitted, OwnedPricing, completed, failed_item, llm_detail, settle_with_retries, tokens_of,
 };
 use super::{CallEndpoint, CallResponse, ResponseBody};
 use crate::admission::{AdmissionShape, Ticket};
@@ -48,7 +48,7 @@ pub(super) struct Success<E: CallEndpoint> {
     resp: E::Resp,
     usage: Usage,
     ticket: Ticket,
-    key: OperationKey,
+    admitted: Admitted,
     served: ModelGroupId,
     deployment: DeploymentRow,
     family: String,
@@ -480,6 +480,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             svc.admission.abandon(ticket).await;
             return Err(AppError::Cancelled);
         }
+        let admitted = match Admitted::of(&ticket, &key) {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                svc.admission.abandon(ticket).await;
+                return Err(error);
+            }
+        };
         if let Err(error) = svc.admission.dispatch(&mut ticket, &[key]).await {
             svc.admission.abandon(ticket).await;
             return Err(error.into());
@@ -522,7 +529,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     resp,
                     usage,
                     ticket,
-                    key,
+                    admitted,
                     served: target.group,
                     deployment,
                     family,
@@ -532,14 +539,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             }
             Err(error) => {
                 if upstream_cancel.is_cancelled() {
-                    self.settle_cancelled(f, target, ticket, key, &deployment)
+                    self.settle_cancelled(f, target, ticket, admitted, &deployment)
                         .await;
                     return f.chain.await_during().await.map_or_else(
                         |rejection| Err(plugin_error(rejection)),
                         |()| Err(AppError::PluginAborted),
                     );
                 }
-                self.settle_failed(f, target, ticket, key, &deployment, &error)
+                self.settle_failed(f, target, ticket, admitted, &deployment, &error)
                     .await;
                 Ok(AttemptEnd::Failed {
                     error,
@@ -642,7 +649,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         f: &Frozen<E>,
         target: &ResolvedModel,
         ticket: Ticket,
-        key: OperationKey,
+        admitted: Admitted,
         deployment: &DeploymentRow,
         error: &litellm_ports::provider::UpstreamError,
     ) {
@@ -654,10 +661,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             Usage::default(),
         );
         let settled = async {
-            let pricing = self.pricing(f, &ticket, &key, deployment, target.captured.as_deref())?;
+            let key = admitted.key;
+            let pricing =
+                self.pricing(f, admitted.event_at, deployment, target.captured.as_deref());
             let proven_zero = self.proven_zero(deployment, target.captured.as_deref());
-            let mut item =
-                failed_item(&ticket, &key, error, &proven_zero, detail, &pricing.view())?;
+            let mut item = failed_item(admitted.op, error, &proven_zero, detail, &pricing.view())?;
             item.meta = self.event_meta(
                 f,
                 deployment,
@@ -680,7 +688,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         f: &Frozen<E>,
         target: &ResolvedModel,
         ticket: Ticket,
-        key: OperationKey,
+        admitted: Admitted,
         deployment: &DeploymentRow,
     ) {
         let detail = llm_detail(
@@ -691,12 +699,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             Usage::default(),
         );
         let settled = async {
-            let pricing = self.pricing(f, &ticket, &key, deployment, target.captured.as_deref())?;
-            let op = ticket.operation(&key).ok_or(AppError::Internal(
-                "the attempt's operation was not admitted",
-            ))?;
-            let mut item = settle_item_for_end(op, CallEnd::NoEvidence, detail, &pricing.view())
-                .map_err(|_| AppError::Internal("the cancelled attempt cannot be settled"))?;
+            let key = admitted.key;
+            let pricing =
+                self.pricing(f, admitted.event_at, deployment, target.captured.as_deref());
+            let mut item =
+                settle_item_for_end(admitted.op, CallEnd::NoEvidence, detail, &pricing.view())
+                    .map_err(|_| AppError::Internal("the cancelled attempt cannot be settled"))?;
             item.meta = self.event_meta(
                 f,
                 deployment,
@@ -715,20 +723,18 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     fn pricing(
         &self,
         f: &Frozen<E>,
-        ticket: &Ticket,
-        key: &OperationKey,
+        event_at: jiff::Timestamp,
         deployment: &DeploymentRow,
         captured: Option<&str>,
-    ) -> Result<OwnedPricing, AppError> {
-        let snapshot = self.svc.snapshot.load();
-        let entry = snapshot.catalog.as_deref().and_then(|catalog| {
+    ) -> OwnedPricing {
+        let entry = f.snapshot.catalog.as_deref().and_then(|catalog| {
             lookup(
                 catalog,
                 &deployment.provider,
                 &upstream_model_of(deployment, captured),
             )
         });
-        Ok(OwnedPricing::new(entry, event_at(ticket, key)?, f.price))
+        OwnedPricing::new(entry, event_at, f.price)
     }
 
     /// Steps 7–10 of a completed call: the plugin checks, the settlement (whose commit is what
@@ -745,32 +751,25 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             resp,
             usage,
             ticket,
-            key,
+            admitted,
             served,
             deployment,
             family,
             path,
             fallback,
         } = success;
-        let Some(op) = ticket.operation(&key) else {
-            svc.admission.abandon(ticket).await;
-            return Err(AppError::Internal(
-                "the attempt's operation was not admitted",
-            ));
+        let item = match self.completion_item(&f, admitted, &deployment, served, &usage, fallback) {
+            Ok(item) => item,
+            Err(error) => {
+                let target = ResolvedModel {
+                    group: served,
+                    captured: f.requested.captured.clone(),
+                };
+                self.settle_cancelled(&f, &target, ticket, admitted, &deployment)
+                    .await;
+                return Err(error);
+            }
         };
-        let item =
-            match self.completion_item(&f, &ticket, &key, &deployment, served, &usage, fallback) {
-                Ok(item) => item,
-                Err(error) => {
-                    let target = ResolvedModel {
-                        group: served,
-                        captured: f.requested.captured.clone(),
-                    };
-                    self.settle_cancelled(&f, &target, ticket, key, &deployment)
-                        .await;
-                    return Err(error);
-                }
-            };
         let cost = item.cost.total;
         let mut headers = self.headers(&f, served, Some(deployment.id), fallback, &ticket, row);
         headers.response_cost = cost;
@@ -796,7 +795,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             settled
                 .items
                 .iter()
-                .find(|settled| settled.op == op)
+                .find(|settled| settled.op == admitted.op)
                 .map(|settled| settled.outcome)
                 .ok_or(AppError::Internal(
                     "the settlement does not name the operation",
@@ -986,14 +985,18 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     fn completion_item(
         &self,
         f: &Frozen<E>,
-        ticket: &Ticket,
-        key: &OperationKey,
+        admitted: Admitted,
         deployment: &DeploymentRow,
         served: ModelGroupId,
         usage: &Usage,
         fallback: bool,
     ) -> Result<litellm_ports::billing::SettleItem, AppError> {
-        let pricing = self.pricing(f, ticket, key, deployment, f.requested.captured.as_deref())?;
+        let pricing = self.pricing(
+            f,
+            admitted.event_at,
+            deployment,
+            f.requested.captured.as_deref(),
+        );
         let detail = llm_detail(
             f.requested.group,
             served,
@@ -1001,12 +1004,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             &deployment.provider,
             usage.clone(),
         );
-        let op = ticket.operation(key).ok_or(AppError::Internal(
-            "the attempt's operation was not admitted",
-        ))?;
-        let mut item = settle_item_for_end(op, completed(usage), detail, &pricing.view())
+        let mut item = settle_item_for_end(admitted.op, completed(usage), detail, &pricing.view())
             .map_err(|_| AppError::Internal("the completed call cannot be settled"))?;
-        item.meta = self.event_meta(f, deployment, served, key.attempt_index, fallback);
+        item.meta = self.event_meta(f, deployment, served, admitted.key.attempt_index, fallback);
         Ok(item)
     }
 }
