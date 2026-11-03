@@ -59,7 +59,9 @@ async fn mock_response_settles_zero_without_upstream() {
             .call(with("mocked", json!({"mock": {"response": "canned"}})), &[])
             .await
             .unwrap();
-        let ResponseBody::Complete(body) = response.body;
+        let ResponseBody::Complete(body) = response.body else {
+            panic!("a complete response was expected");
+        };
         assert_eq!(
             serde_json::to_value(&body).unwrap()["choices"][0]["message"]["content"],
             "canned"
@@ -460,7 +462,9 @@ async fn mock_responses_have_each_endpoints_shape() {
             ))
             .await
             .unwrap();
-        let ResponseBody::Complete(body) = &message.body;
+        let ResponseBody::Complete(body) = &message.body else {
+            panic!("a complete response was expected");
+        };
         assert_eq!(
             serde_json::to_value(body).unwrap()["content"][0]["text"],
             "canned"
@@ -473,7 +477,9 @@ async fn mock_responses_have_each_endpoints_shape() {
             ))
             .await
             .unwrap();
-        let ResponseBody::Complete(body) = &completion.body;
+        let ResponseBody::Complete(body) = &completion.body else {
+            panic!("a complete response was expected");
+        };
         assert_eq!(
             serde_json::to_value(body).unwrap()["choices"][0]["text"],
             "canned"

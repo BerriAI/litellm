@@ -834,14 +834,6 @@ async fn malformed_requests_fail_before_admission() {
                 "{bytes:?}: {outcome:?}"
             );
         }
-        let streaming = rig
-            .call(
-                json!({"model": "served", "stream": true,
-                       "messages": [{"role": "user", "content": "hi"}]}),
-                &[],
-            )
-            .await;
-        assert!(matches!(streaming, Err(AppError::InvalidRequest { .. })));
         let mut anonymous = rig.inbound(chat("served"), &[]);
         anonymous.creds = None;
         let outcome = rig.pipe.run(anonymous).await;

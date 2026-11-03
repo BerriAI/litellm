@@ -3,8 +3,12 @@
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::controls::MockControls;
 use litellm_ports::provider::{Call, CallResult, FrozenBody, Protocol, ProviderPorts};
-use litellm_protocol::completions;
+use litellm_protocol::{completions, sse};
 use serde_json::json;
+
+use litellm_domain::router::commit::EventKind;
+use litellm_protocol::Extra;
+use litellm_protocol::chat::StreamOptions;
 
 use super::{CallEndpoint, MOCK_TEXT};
 
@@ -15,6 +19,7 @@ impl CallEndpoint for CompletionsEndpoint {
     type Resp = completions::Response;
     type Chunk = completions::Chunk;
     const PROTOCOL: Protocol = Protocol::TextCompletion;
+    const DONE: Option<&'static [u8]> = Some(sse::DONE);
 
     fn model(req: &completions::Request) -> &str {
         &req.model
@@ -66,6 +71,58 @@ impl CallEndpoint for CompletionsEndpoint {
         call: Call<'a, completions::Request>,
     ) -> Option<CallResult<'a, completions::Response, completions::Chunk>> {
         ports.completions.as_ref().map(|port| port.complete(call))
+    }
+
+    fn kind(chunk: &completions::Chunk) -> EventKind {
+        if chunk.chunk_carries_content() {
+            EventKind::Content
+        } else if chunk.choices.is_empty() {
+            if chunk.usage.is_some() {
+                EventKind::Usage
+            } else {
+                EventKind::Meta
+            }
+        } else {
+            EventKind::Meta
+        }
+    }
+
+    fn event_name(_: &completions::Chunk) -> Option<String> {
+        None
+    }
+
+    fn generated_text(chunk: &completions::Chunk, out: &mut String) {
+        chunk
+            .choices
+            .iter()
+            .for_each(|choice| out.push_str(&choice.text));
+    }
+
+    fn observed_input(_: &completions::Chunk) -> Option<u64> {
+        None
+    }
+
+    fn requested_usage(req: &completions::Request) -> bool {
+        req.stream_options
+            .as_ref()
+            .is_some_and(|options| options.include_usage == Some(true))
+    }
+
+    fn inject_usage(req: &mut completions::Request) {
+        req.stream_options
+            .get_or_insert_with(|| StreamOptions {
+                include_usage: None,
+                extra: Extra::new(),
+            })
+            .include_usage = Some(true);
+    }
+
+    fn strip_usage(mut chunk: completions::Chunk) -> Option<completions::Chunk> {
+        if chunk.choices.is_empty() && chunk.usage.is_some() {
+            return None;
+        }
+        chunk.usage = None;
+        Some(chunk)
     }
 
     fn mock_response(

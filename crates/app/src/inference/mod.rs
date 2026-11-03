@@ -11,6 +11,7 @@ mod messages;
 mod pipeline;
 mod services;
 mod settle;
+mod stream;
 
 use bytes::Bytes;
 use litellm_domain::admission::end_user::RequestIdentities;
@@ -18,6 +19,7 @@ use litellm_domain::admission::headers::RateLimitHeaders;
 use litellm_domain::controls::MockControls;
 use litellm_domain::ids::{DeploymentId, RequestId};
 use litellm_domain::money::Money;
+use litellm_domain::router::commit::EventKind;
 use litellm_ports::provider::{Call, CallResult, FrozenBody, Protocol, ProviderPorts};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -31,6 +33,10 @@ pub use messages::MessagesEndpoint;
 pub use pipeline::CallPipeline;
 pub use services::{
     CallAdmission, CallCache, CapabilitySource, CredentialResolver, PipelineServices, Tokenizers,
+};
+pub use stream::{
+    ClientStream, Committer, Release, StreamOutcome, inject_include_usage,
+    post_commit_error_frames, strip_usage_chunk,
 };
 
 /// Settings of the call pipeline.
@@ -48,8 +54,10 @@ pub struct InferenceConfig {
 pub trait CallEndpoint: Send + Sync + 'static {
     type Req: DeserializeOwned + Serialize + Clone + Send + Sync + 'static;
     type Resp: DeserializeOwned + Serialize + Clone + Send + Sync + 'static;
-    type Chunk: Send + 'static;
+    type Chunk: Serialize + Send + 'static;
     const PROTOCOL: Protocol;
+    /// The marker that ends a successful stream, where the protocol has one.
+    const DONE: Option<&'static [u8]>;
 
     fn model(req: &Self::Req) -> &str;
     fn max_tokens(req: &Self::Req) -> Option<u64>;
@@ -70,6 +78,22 @@ pub trait CallEndpoint: Send + Sync + 'static {
         ports: &'a ProviderPorts,
         call: Call<'a, Self::Req>,
     ) -> Option<CallResult<'a, Self::Resp, Self::Chunk>>;
+    /// Where a chunk stands for the commit point (§8.3).
+    fn kind(chunk: &Self::Chunk) -> EventKind;
+    /// The SSE event name of a chunk, for the protocols that name events.
+    fn event_name(chunk: &Self::Chunk) -> Option<String>;
+    /// Appends the output a chunk carries to `out` (what the client has been sent).
+    fn generated_text(chunk: &Self::Chunk, out: &mut String);
+    /// The input tokens a chunk reports, when the protocol reports them before the end.
+    fn observed_input(chunk: &Self::Chunk) -> Option<u64>;
+    /// Whether the client asked for usage in the stream (§8.4); a protocol that always sends it
+    /// counts as asked.
+    fn requested_usage(req: &Self::Req) -> bool;
+    /// Asks the upstream for usage in the stream (§8.4).
+    fn inject_usage(req: &mut Self::Req);
+    /// The chunk without the usage the client did not ask for; `None` when nothing is left of it.
+    fn strip_usage(chunk: Self::Chunk) -> Option<Self::Chunk>;
+
     /// The response of a `mock` control (A.3.13.6).
     fn mock_response(
         model: &str,
@@ -104,6 +128,9 @@ pub struct ResponseHeaders {
 
 pub enum ResponseBody<E: CallEndpoint> {
     Complete(E::Resp),
+    /// The SSE frames of a stream whose commit point has passed (§8.3). The settlement of the
+    /// call runs behind it; dropping the stream is a client disconnect.
+    Stream(ClientStream),
 }
 
 pub struct CallResponse<E: CallEndpoint> {
@@ -118,7 +145,10 @@ const MOCK_TEXT: &str = "This is a mock response";
 // Manual: the body is the model's answer, which must not reach a log.
 impl<E: CallEndpoint> std::fmt::Debug for ResponseBody<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ResponseBody::Complete(..)")
+        match self {
+            ResponseBody::Complete(_) => f.write_str("ResponseBody::Complete(..)"),
+            ResponseBody::Stream(_) => f.write_str("ResponseBody::Stream(..)"),
+        }
     }
 }
 

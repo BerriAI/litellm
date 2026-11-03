@@ -84,7 +84,13 @@ pub(super) struct Frozen<E: CallEndpoint> {
     /// The `Capability` controls the request used, for the usage event (§8.4.1.4).
     pub(super) controls_used: Vec<String>,
     pub(super) cancel: CancellationToken,
+    pub(super) started: Instant,
     pub(super) deadline: Instant,
+    pub(super) streaming: bool,
+    /// Whether the client asked for usage in the stream; when it did not, the usage the gateway
+    /// asked for is stripped before the chunks reach it (§8.4).
+    pub(super) client_usage: bool,
+    pub(super) keepalive: Option<Duration>,
     pub(super) chain: Arc<PluginChain>,
     pub(super) view: Arc<CallContextView>,
 }
@@ -168,6 +174,15 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let Some(labels) = &seen.labels else {
             return;
         };
+        if matches!(
+            result,
+            Ok(CallResponse {
+                body: ResponseBody::Stream(_),
+                ..
+            })
+        ) {
+            return;
+        }
         let status_class = match result {
             Ok(_) => StatusClass::Success,
             Err(error) if error.is_client_fault() => StatusClass::ClientError,
@@ -261,11 +276,6 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let snapshot = svc.snapshot.load();
         let mut req: E::Req = serde_json::from_value(body)
             .map_err(|_| invalid("the request does not match the endpoint's schema"))?;
-        if E::stream(&req) {
-            return Err(invalid(
-                "streaming requests are served by the stream pipeline",
-            ));
-        }
         let requested = match resolve_requested_model(&snapshot, &principal, E::model(&req)) {
             Resolution::Resolved(resolved) => resolved,
             Resolution::Unavailable(group) => return Err(AppError::ModelUnavailable { group }),
@@ -320,6 +330,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 cache_read: 0,
             },
             cancel: inbound.cancel.clone(),
+            started,
+            streaming: E::stream(&req),
+            client_usage: E::requested_usage(&req),
+            keepalive: controls.keepalive_seconds,
             principal,
             controls,
             policy,
@@ -398,7 +412,18 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         req: &mut E::Req,
         controls: &RequestControls,
     ) -> Result<(PluginChain, CallContextView), AppError> {
-        let chain = PluginChain::new(self.svc.plugins.to_vec(), false)
+        if E::stream(req)
+            && self
+                .svc
+                .plugins
+                .iter()
+                .any(|binding| binding.requires_full_response)
+        {
+            return Err(invalid(
+                "a configured plugin needs the complete response, which a stream does not have",
+            ));
+        }
+        let chain = PluginChain::new(self.svc.plugins.to_vec(), E::stream(req))
             .map_err(|_| AppError::Internal("plugin chain"))?;
         let mut view = CallContextView {
             principal: PrincipalSummary {
@@ -440,7 +465,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// The input tokens of the request, counted with the configured public tokenizer (an upper
     /// bound for any deployment's own count); the request's byte length without one.
     async fn estimate_input(&self, req: &E::Req) -> u64 {
-        let text = E::estimate_text(req);
+        self.count_text(E::estimate_text(req)).await
+    }
+
+    /// The tokens of `text` under the configured public tokenizer, its byte length without one.
+    pub(super) async fn count_text(&self, text: String) -> u64 {
         let fallback = u64::try_from(text.len()).unwrap_or(u64::MAX);
         let Some(tokenizer) = self.svc.tokenizers.get(self.svc.cfg.estimate_tokenizer) else {
             return fallback;
@@ -652,7 +681,7 @@ fn frozen_request<E: CallEndpoint>(req: &E::Req, value: &Value, input: u64) -> F
             .get("tools")
             .and_then(|tools| serde_json::to_vec(tools).ok())
             .map_or(0, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
-        streaming: false,
+        streaming: E::stream(req),
     }
 }
 
@@ -701,6 +730,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             svc.router.affinity_lookup(&route_request)
         );
         let ticket = ticket?;
+        if f.streaming {
+            if f.controls.mock.is_some() {
+                svc.admission.abandon(ticket).await;
+                return Err(invalid("a mock response cannot be streamed"));
+            }
+            return self.serve_upstream(f, row, ticket, affinity, seen).await;
+        }
         if let Some(mock) = f.controls.mock.clone() {
             return self.serve_mock(f, row, ticket, mock, seen).await;
         }
