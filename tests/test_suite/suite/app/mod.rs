@@ -1,6 +1,7 @@
 mod admission;
 mod auth;
 pub(crate) mod billing;
+mod bridge;
 mod cascade;
 mod catalog_refresh;
 mod config_reload;
@@ -11,6 +12,7 @@ mod jobs_p2;
 mod kek_rotation;
 mod keys;
 mod license;
+mod router;
 mod scheduler;
 mod seed;
 mod tenancy;

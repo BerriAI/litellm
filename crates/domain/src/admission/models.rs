@@ -265,7 +265,8 @@ impl WildcardPolicy {
         })
     }
 
-    fn admits(&self, model: &str) -> bool {
+    /// Whether `model` passes `allow` and is not in `deny`.
+    pub fn admits(&self, model: &str) -> bool {
         let listed = |list: &[String]| list.iter().any(|p| entry_matches(p, model));
         (self.allow.is_empty() || listed(&self.allow)) && !listed(&self.deny)
     }

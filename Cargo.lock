@@ -2404,9 +2404,11 @@ dependencies = [
  "jiff",
  "litellm-domain",
  "litellm-ports",
+ "litellm-protocol",
  "litellm-util",
  "moka",
  "rand 0.8.8",
+ "rust_decimal",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2416,6 +2418,7 @@ dependencies = [
  "toml",
  "tracing",
  "ulid",
+ "url",
  "uuid",
  "zeroize",
 ]
@@ -2641,6 +2644,7 @@ dependencies = [
  "redis",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

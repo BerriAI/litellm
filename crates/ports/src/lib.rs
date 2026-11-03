@@ -10,6 +10,7 @@ pub mod clock;
 pub mod config;
 pub mod credentials;
 pub mod end_users;
+pub mod health;
 pub mod idempotency;
 pub mod jobs;
 pub mod keys;
