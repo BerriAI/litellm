@@ -21,7 +21,9 @@ use litellm_domain::authz::{
     Action, AdminResource, Caller, Decision, KeyScope, Role, Target, authorize, may_manage_member,
     role_ceiling_allows,
 };
-use litellm_domain::identity::network::{allowlist_entry_valid, route_pattern_valid};
+use litellm_domain::identity::network::{
+    allowlist_entry_valid, route_pattern_valid, route_pattern_within,
+};
 use litellm_domain::ids::{ApiKeyId, EventId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId};
 use litellm_domain::keys::{KeyFormatError, RotationPolicy, parse_key, render_key};
 use litellm_domain::license::feature::FeatureId;
@@ -40,6 +42,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::tenancy::{audit_entry, hide_missing};
+use crate::auth::KeyNetwork;
 use crate::license::{Gate, GatedConfigEntry, GatedConfigSource, GatedObject, LicenseError};
 
 /// Request members never part of the idempotency digest (D28: secrets are not digested).
@@ -190,14 +193,20 @@ where
         self.check_owner(actor, &owner, &target).await?;
         self.check_tags(actor, req.team, &req.allowed_tags, &req.default_tags)
             .await?;
+        let caller = self.caller_network(actor).await?;
+        let (allowed_cidrs, allowed_routes) = confine(
+            &caller,
+            req.allowed_cidrs.clone(),
+            req.allowed_routes.clone(),
+        )?;
         self.check_replay(&idem).await?;
         let id = ApiKeyId::new(self.ids.ulid());
         self.gate_network(
             actor,
             target.org,
             id,
-            req.allowed_cidrs.as_deref(),
-            req.allowed_routes.as_deref(),
+            allowed_cidrs.as_deref(),
+            allowed_routes.as_deref(),
         )
         .await?;
         let k = NewKey {
@@ -213,8 +222,8 @@ where
             limit_policy: req.limit_policy,
             expires_at: req.expires_at,
             rotation_interval: req.rotation_interval,
-            allowed_cidrs: req.allowed_cidrs,
-            allowed_routes: req.allowed_routes,
+            allowed_cidrs,
+            allowed_routes,
         };
         let (secret, s) = self.render()?;
         self.repo
@@ -240,6 +249,7 @@ where
         self.check_owner(actor, &stored.owner, &stored.target)
             .await?;
         self.check_stored_tags(actor, &stored).await?;
+        self.check_stored_network(actor, &stored).await?;
         self.check_replay(&idem).await?;
         let id = ApiKeyId::new(self.ids.ulid());
         let (secret, s) = self.render()?;
@@ -279,6 +289,7 @@ where
         permit_key(actor, Action::ClaimKey, &target)?;
         self.check_owner(actor, &stored.owner, &target).await?;
         self.check_stored_tags(actor, &stored).await?;
+        self.check_stored_network(actor, &stored).await?;
         self.check_replay(&idem).await?;
         let (secret, s) = self.render()?;
         let grace_until = grace_until(now, &self.policy)?;
@@ -431,6 +442,38 @@ where
             .await
     }
 
+    /// The network controls of the key `actor` calls with; unrestricted for any other caller.
+    async fn caller_network(&self, actor: &Actor) -> Result<KeyNetwork, KeyError> {
+        let Caller::Key { key, .. } = &actor.subject.caller else {
+            return Ok(KeyNetwork::default());
+        };
+        let caller = self.load(actor, *key).await?;
+        Ok(KeyNetwork {
+            cidrs: caller.allowed_cidrs,
+            routes: caller.allowed_routes,
+        })
+    }
+
+    /// A successor copies the network controls of `stored`; a restricted issuing key may only copy
+    /// controls inside its own.
+    async fn check_stored_network(
+        &self,
+        actor: &Actor,
+        stored: &StoredKey,
+    ) -> Result<(), KeyError> {
+        let caller = self.caller_network(actor).await?;
+        let (cidrs, routes) = confine(
+            &caller,
+            stored.allowed_cidrs.clone(),
+            stored.allowed_routes.clone(),
+        )?;
+        if cidrs == stored.allowed_cidrs && routes == stored.allowed_routes {
+            Ok(())
+        } else {
+            Err(KeyError::NetworkExceedsCaller)
+        }
+    }
+
     /// Runs the license gate for the allowlist and route ACL a new key carries; a key without
     /// either is core and never asks. A rotation or claim copies both from its predecessor and is
     /// not a new configuration, so it never asks either (L-3).
@@ -525,6 +568,34 @@ where
             now,
         }
     }
+}
+
+/// The controls a key issued by a key with `caller` controls may carry: none requested inherits the
+/// caller's, anything requested must lie inside them.
+fn confine(
+    caller: &KeyNetwork,
+    cidrs: Option<Vec<IpNet>>,
+    routes: Option<Vec<String>>,
+) -> Result<(Option<Vec<IpNet>>, Option<Vec<String>>), KeyError> {
+    let cidrs = match (&caller.cidrs, cidrs) {
+        (None, requested) => requested,
+        (Some(own), None) => Some(own.clone()),
+        (Some(own), Some(requested))
+            if requested.iter().all(|n| own.iter().any(|o| o.contains(n))) =>
+        {
+            Some(requested)
+        }
+        (Some(_), Some(_)) => return Err(KeyError::NetworkExceedsCaller),
+    };
+    let routes = match (&caller.routes, routes) {
+        (None, requested) => requested,
+        (Some(own), None) => Some(own.clone()),
+        (Some(own), Some(requested)) if requested.iter().all(|p| route_pattern_within(p, own)) => {
+            Some(requested)
+        }
+        (Some(_), Some(_)) => return Err(KeyError::NetworkExceedsCaller),
+    };
+    Ok((cidrs, routes))
 }
 
 fn gate_error(e: LicenseError) -> KeyError {
