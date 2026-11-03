@@ -166,6 +166,20 @@ pub struct RateLimitRejection {
     pub message: String,
 }
 
+impl RateLimitRejection {
+    /// The limit that rejected, as the `rate_limit_type` response header names it.
+    pub fn limit_type(&self) -> &'static str {
+        match self.kind {
+            LimitKind::Requests => "requests",
+            LimitKind::Tokens => "tokens",
+            LimitKind::Concurrency => "concurrency",
+            LimitKind::DailyTokens => "daily_tokens",
+            LimitKind::PriorityShare => "priority_share",
+            LimitKind::IterationCap => "iteration_cap",
+        }
+    }
+}
+
 /// Why a call was not admitted, dispatched or kept. P2 gives the category and the fields; the
 /// HTTP mapping is P3's (`to_domain` for the domain errors, [`unavailable`](Self::unavailable)
 /// for the 503 class).
