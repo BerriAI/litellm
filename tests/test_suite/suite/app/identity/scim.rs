@@ -2561,3 +2561,80 @@ async fn put_without_active_keeps_the_current_state() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn shadow_group_delete_noop_replace_and_group_filter_rules() {
+    bounded(async {
+        let rig = Rig::new("scim_shadow_group_delete").await;
+        rig.grant(&FEATURES, json!({})).await;
+        let provider = rig.org_provider().await;
+        let secret = rig.token(provider).await;
+        let active = rig.scim.authenticate(&secret, &ctx()).await.unwrap();
+        let user = rig.user(&active, "member@example.test").await;
+        let group = rig.group(&active, "eng", &[user]).await;
+
+        let before = body_of(rig.scim.get_user(&active, &user.to_string()).await);
+        let same_name = patch_body(
+            json!([{"op": "replace", "path": "displayName", "value": "Name of member@example.test"}]),
+        );
+        let noop = body_of(rig.scim.patch_user(&active, &user.to_string(), &same_name).await);
+        assert_eq!(noop, before, "a patch that changes nothing writes nothing");
+        let by_user_name = ListQuery {
+            filter: Some("userName eq \"member@example.test\""),
+            ..ListQuery::default()
+        };
+        assert_eq!(
+            failure(rig.scim.list_groups(&active, by_user_name).await).status,
+            400,
+            "groups cannot be filtered by userName"
+        );
+
+        for external in ["ext-1", "ext-2"] {
+            let body = user_body("member@example.test", Some(external));
+            let reply = rig.scim.replace_user(&active, &user.to_string(), &body).await;
+            assert_eq!(reply.unwrap().status, 200);
+        }
+        let stored = sqlx::query_scalar!(
+            "SELECT external_id FROM scim_external_ids
+              WHERE provider_id = $1 AND resource_type = 'User' AND resource_id = $2",
+            to_uuid(provider.ulid()),
+            to_uuid(user.ulid())
+        )
+        .fetch_all(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, vec!["ext-2".to_owned()], "a changed external id replaces the old one");
+
+        let renamed = rig
+            .scim
+            .replace_group(&active, &group.to_string(), &group_body("engineering", &[user]))
+            .await;
+        assert_eq!(renamed.unwrap().status, 200);
+        let team = rig.team_of_group(group).await;
+        let team_name = sqlx::query_scalar!(
+            "SELECT name FROM teams WHERE id = $1",
+            to_uuid(team.ulid())
+        )
+        .fetch_one(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(team_name, "engineering", "the managed team follows the group name");
+
+        rig.set_mode(provider, ProviderMode::Shadow).await;
+        let shadow = rig.scim.authenticate(&secret, &ctx()).await.unwrap();
+        let (groups, audits) = (
+            rig.rows("scim_groups").await,
+            rig.audits("scim.shadow_diff").await,
+        );
+        let reply = rig
+            .scim
+            .delete_group(&shadow, &group.to_string())
+            .await
+            .unwrap();
+        assert_eq!((reply.status, reply.body), (204, None));
+        assert_eq!(rig.rows("scim_groups").await, groups, "the group stays");
+        assert_eq!(rig.audits("scim.shadow_diff").await, audits + 1);
+    })
+    .await;
+}
