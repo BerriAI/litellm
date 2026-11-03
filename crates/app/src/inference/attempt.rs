@@ -34,6 +34,7 @@ use super::{CallEndpoint, CallResponse, ResponseBody};
 use crate::admission::{AdmissionShape, Ticket};
 use crate::billing::settle_item_for_end;
 use crate::cache::{CacheProvenance, CachedResponse};
+use crate::catalog::lookup;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::router::{
@@ -55,7 +56,7 @@ pub(super) struct Success<E: CallEndpoint> {
 
 /// How one attempt ended.
 enum AttemptEnd<E: CallEndpoint> {
-    Success(Success<E>),
+    Success(Box<Success<E>>),
     Failed {
         error: litellm_ports::provider::UpstreamError,
         deployment: DeploymentId,
@@ -64,7 +65,7 @@ enum AttemptEnd<E: CallEndpoint> {
 
 /// How one group (the requested one or a fallback) ended.
 enum TargetEnd<E: CallEndpoint> {
-    Success(Success<E>),
+    Success(Box<Success<E>>),
     /// The group has nothing more to try; the class selects the fallback chain, `None` when no
     /// fallback may help (the caller is not authorized, a continuity target is gone).
     Exhausted(Option<UpstreamErrorClass>),
@@ -114,7 +115,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let mut target = f.requested.clone();
         loop {
             let class = match self.drive_target(f, &target, st).await? {
-                TargetEnd::Success(success) => return Ok(success),
+                TargetEnd::Success(success) => return Ok(*success),
                 TargetEnd::Exhausted(class) => class,
             };
             let next = class.and_then(|class| self.next_target(f, st, class));
@@ -468,8 +469,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         }
         let started = Instant::now();
         let upstream_cancel = CancellationToken::new();
-        f.chain
-            .during_call(std::sync::Arc::clone(&f.view), upstream_cancel.clone());
+        if !svc.plugins.is_empty() {
+            f.chain
+                .during_call(std::sync::Arc::clone(&f.view), upstream_cancel.clone());
+        }
         let result = self
             .call_upstream(f, target, &prepared, attempt, &upstream_cancel)
             .await;
@@ -494,7 +497,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         match result {
             Ok((resp, usage)) => {
                 let family = prepared.family;
-                Ok(AttemptEnd::Success(Success {
+                Ok(AttemptEnd::Success(Box::new(Success {
                     resp,
                     usage,
                     ticket,
@@ -504,7 +507,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     family,
                     path: path.to_vec(),
                     fallback,
-                }))
+                })))
             }
             Err(error) => {
                 if upstream_cancel.is_cancelled() {
@@ -676,10 +679,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         captured: Option<&str>,
     ) -> Result<OwnedPricing, AppError> {
         let snapshot = self.svc.snapshot.load();
-        let entry = snapshot
-            .catalog
-            .as_deref()
-            .and_then(|catalog| catalog.entry(&upstream_model_of(deployment, captured)));
+        let entry = snapshot.catalog.as_deref().and_then(|catalog| {
+            lookup(
+                catalog,
+                &deployment.provider,
+                &upstream_model_of(deployment, captured),
+            )
+        });
         Ok(OwnedPricing::new(entry, event_at(ticket, key)?, f.price))
     }
 

@@ -9,6 +9,7 @@ mod config_reload;
 mod credentials;
 mod end_users;
 mod identity;
+mod inference;
 mod jobs_p2;
 mod kek_rotation;
 mod keys;

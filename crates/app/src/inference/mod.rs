@@ -114,3 +114,19 @@ pub struct CallResponse<E: CallEndpoint> {
 
 /// The text of a `mock` control that names none.
 const MOCK_TEXT: &str = "This is a mock response";
+
+// Manual: the body is the model's answer, which must not reach a log.
+impl<E: CallEndpoint> std::fmt::Debug for ResponseBody<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ResponseBody::Complete(..)")
+    }
+}
+
+impl<E: CallEndpoint> std::fmt::Debug for CallResponse<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallResponse")
+            .field("status", &self.status)
+            .field("headers", &self.headers)
+            .finish_non_exhaustive()
+    }
+}

@@ -1,0 +1,670 @@
+//! The pipeline's test world: the admission stack of the end-to-end admission cases (real
+//! PostgreSQL and Redis, a key issued by the key use cases), groups and deployments written with
+//! the model fixtures and published through the real reloader, the router over the real Redis
+//! health store, and compat adapters whose upstream is always a closed port or a `FaultProxy`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use futures_util::future::BoxFuture;
+use litellm_app::admission::{AdmissionFailure, AdmissionShape, CallPlan, SettleError, Ticket};
+use litellm_app::auth::{Credentials, Principal, RequestContext};
+use litellm_app::cache::{
+    Bypass, CacheControls, CacheDecision, CacheRequest, CachedResponse, KeyedControls, MissReason,
+};
+use litellm_app::catalog::SnapshotPrices;
+use litellm_app::config::SnapshotHandle;
+use litellm_app::error::AppError;
+use litellm_app::identity::api_auth::ApiAuthenticator;
+use litellm_app::inference::{
+    CallAdmission, CallCache, CallPipeline, CapabilitySource, ChatEndpoint, CredentialResolver,
+    Inbound, InferenceConfig, PipelineServices, Tokenizers,
+};
+use litellm_app::plugins::PluginBinding;
+use litellm_app::router::Router;
+use litellm_app::router::health::HealthView;
+use litellm_app::{SystemClock, UlidGen};
+use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
+use litellm_domain::controls::rules::Capability;
+use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
+use litellm_domain::router::affinity::AffinityKey;
+use litellm_domain::router::health::HealthState;
+use litellm_domain::router::policy::{DeploymentParams, Endpoint};
+use litellm_infra_http::{HttpClients, HttpConfig, UrlPolicy};
+use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::revision::bump;
+use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps};
+use litellm_infra_providers_compat::quirks::builtin_registry;
+use litellm_infra_providers_compat::validate::SpecSet;
+use litellm_infra_redis::{KeySpace, RedisHealthStore, RedisLimiter};
+use litellm_infra_secrets::KeyRing;
+use litellm_infra_secrets::provenance::KeyRingSealer;
+use litellm_infra_telemetry::metrics::MetricsRegistry;
+use litellm_infra_tokenizer::{Encoding, TiktokenTokenizer};
+use litellm_ports::billing::{OperationKey, SettleItem, SettleOutcome, Settled};
+use litellm_ports::clock::RandomDraw;
+use litellm_ports::config::{ConfigScope, DeploymentRow};
+use litellm_ports::health::{HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage};
+use litellm_ports::provider::{ProviderRegistry, ResolvedCredentials};
+use litellm_ports::secrets::KekId;
+use litellm_test_suite::redis::TestRedis;
+use litellm_test_suite::tenant::{GroupPolicy, ModelFixture};
+use litellm_util::secret::SecretValue;
+use serde_json::{Value, json};
+use ulid::Ulid;
+use url::Url;
+
+use crate::app::admission::e2e::{Setup, Stack};
+use crate::app::auth::CountingRepo;
+use crate::app::keys::TestClock;
+use crate::infra_redis::limiter::connect;
+
+pub(in crate::app) type Api = ApiAuthenticator<CountingRepo, RedisLimiter, TestClock, UlidGen>;
+pub(in crate::app) type Pipe = CallPipeline<ChatEndpoint, Api>;
+
+const PROVIDER_KEY: &str = "upstream-test-key";
+const IDS: [&str; 6] = [
+    "mistral",
+    "deepseek",
+    "xai",
+    "groq",
+    "fireworks_ai",
+    "together_ai",
+];
+
+/// The interval a call spent inside one service call.
+type Window = Arc<Mutex<Option<(Instant, Instant)>>>;
+
+fn spec_set() -> &'static SpecSet {
+    static SET: std::sync::OnceLock<SpecSet> = std::sync::OnceLock::new();
+    SET.get_or_init(|| SpecSet::builtin(&[]).unwrap())
+}
+
+fn adapter(id: &str, snapshot: &SnapshotHandle) -> CompatAdapter {
+    CompatAdapter::new(
+        CompatDeps {
+            http: HttpClients::new(HttpConfig::default()).unwrap(),
+            global_policy: UrlPolicy::with_allowed(vec!["127.0.0.0/8".parse().unwrap()]),
+            quirks: builtin_registry(),
+            prices: Arc::new(SnapshotPrices::new(snapshot.clone())),
+            clock: Arc::new(SystemClock),
+            estimate_margin_permille: 100,
+        },
+        Arc::clone(spec_set().get(id).unwrap()),
+    )
+    .unwrap()
+}
+
+struct Keys(BTreeMap<String, CompatAdapter>);
+
+impl CredentialResolver for Keys {
+    fn resolve<'a>(
+        &'a self,
+        deployment: &'a DeploymentRow,
+        request_key: Option<&'a SecretValue>,
+    ) -> BoxFuture<'a, Result<ResolvedCredentials, AppError>> {
+        let key = request_key.map_or_else(|| SecretValue::new(PROVIDER_KEY), Clone::clone);
+        Box::pin(std::future::ready(
+            self.0
+                .get(&deployment.provider)
+                .and_then(|adapter| adapter.credentials_for(None, &key))
+                .ok_or(AppError::Internal("no test credentials")),
+        ))
+    }
+}
+
+/// The capabilities a test grants the caller.
+pub(in crate::app) struct Caps(pub(in crate::app) Mutex<BTreeSet<Capability>>);
+
+impl CapabilitySource for Caps {
+    fn capabilities(&self, _: &Principal) -> BTreeSet<Capability> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+struct Zero;
+
+impl RandomDraw for Zero {
+    fn draw(&self) -> u64 {
+        0
+    }
+}
+
+/// What the cache saw of the calls: the typed controls, the bypass and the plugin influence the
+/// pipeline filled (E-T19-1). The group never caches, so every lookup misses.
+#[derive(Debug, Clone)]
+pub(in crate::app) struct CacheSeen {
+    pub(in crate::app) bypass: Bypass,
+    pub(in crate::app) controls: KeyedControls,
+    pub(in crate::app) influence: BTreeMap<String, String>,
+}
+
+struct SeenCache(Arc<Mutex<Vec<CacheSeen>>>);
+
+impl CallCache for SeenCache {
+    fn lookup<'a>(
+        &'a self,
+        _: &'a Principal,
+        req: CacheRequest<'a>,
+        _: &'a CacheControls,
+    ) -> BoxFuture<'a, CacheDecision> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(CacheSeen {
+                bypass: req.bypass,
+                controls: req.controls.clone(),
+                influence: req.plugin_influence.clone(),
+            });
+        Box::pin(std::future::ready(CacheDecision::Miss(
+            MissReason::NotEnabled,
+        )))
+    }
+
+    fn store_after_commit<'a>(
+        &'a self,
+        _: &'a Principal,
+        _: CacheRequest<'a>,
+        _: &'a CacheControls,
+        _: &'a CachedResponse,
+        commit: BoxFuture<'a, Result<SettleOutcome, AppError>>,
+    ) -> BoxFuture<'a, Result<SettleOutcome, AppError>> {
+        commit
+    }
+}
+
+/// The real admission service, recording the plans it is asked to admit and how long `admit`
+/// took, with an optional delay in front of it.
+struct Admission {
+    inner: Arc<dyn CallAdmission>,
+    plans: Arc<Mutex<Vec<CallPlan>>>,
+    delay: Arc<AtomicU64>,
+    window: Window,
+}
+
+impl CallAdmission for Admission {
+    fn max_output(
+        &self,
+        p: &Principal,
+        served: ModelGroupId,
+        max_tokens: Option<u64>,
+        context_capacity: Option<u64>,
+    ) -> Result<u64, AdmissionFailure> {
+        self.inner
+            .max_output(p, served, max_tokens, context_capacity)
+    }
+
+    fn gate<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+    ) -> BoxFuture<'a, Result<(), AdmissionFailure>> {
+        self.inner.gate(p, shape)
+    }
+
+    fn admit<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+    ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>> {
+        self.plans
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(plan.clone());
+        Box::pin(async move {
+            let started = Instant::now();
+            tokio::time::sleep(Duration::from_millis(self.delay.load(Ordering::SeqCst))).await;
+            let admitted = self.inner.admit(p, shape, plan).await;
+            *self.window.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((started, Instant::now()));
+            admitted
+        })
+    }
+
+    fn dispatch<'a>(
+        &'a self,
+        t: &'a mut Ticket,
+        keys: &'a [OperationKey],
+    ) -> BoxFuture<'a, Result<(), AdmissionFailure>> {
+        self.inner.dispatch(t, keys)
+    }
+
+    fn settle(
+        &self,
+        t: Ticket,
+        items: Vec<SettleItem>,
+        actual_tokens: u64,
+    ) -> BoxFuture<'_, Result<Settled, SettleError>> {
+        self.inner.settle(t, items, actual_tokens)
+    }
+
+    fn abandon(&self, t: Ticket) -> BoxFuture<'_, ()> {
+        self.inner.abandon(t)
+    }
+}
+
+/// The real health store, holding `affinity_get` back for a settable time and recording how long
+/// it took.
+struct Store {
+    inner: RedisHealthStore,
+    delay: Arc<AtomicU64>,
+    window: Window,
+}
+
+impl HealthStore for Store {
+    fn snapshot<'a>(
+        &'a self,
+        keys: &'a [HealthKey],
+    ) -> BoxFuture<'a, Result<Vec<HealthState>, HealthError>> {
+        self.inner.snapshot(keys)
+    }
+
+    fn report<'a>(&'a self, batch: &'a [HealthReport]) -> BoxFuture<'a, Result<(), HealthError>> {
+        self.inner.report(batch)
+    }
+
+    fn usage<'a>(
+        &'a self,
+        keys: &'a [HealthKey],
+    ) -> BoxFuture<'a, Result<Vec<MinuteUsage>, HealthError>> {
+        self.inner.usage(keys)
+    }
+
+    fn try_probe<'a>(
+        &'a self,
+        k: &'a HealthKey,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<bool, HealthError>> {
+        self.inner.try_probe(k, ttl)
+    }
+
+    fn affinity_get<'a>(
+        &'a self,
+        key: &'a AffinityKey,
+        group: ModelGroupId,
+    ) -> BoxFuture<'a, Result<Option<DeploymentId>, HealthError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            tokio::time::sleep(Duration::from_millis(self.delay.load(Ordering::SeqCst))).await;
+            let found = self.inner.affinity_get(key, group).await;
+            *self.window.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((started, Instant::now()));
+            found
+        })
+    }
+
+    fn affinity_set<'a>(
+        &'a self,
+        key: &'a AffinityKey,
+        group: ModelGroupId,
+        deployment: DeploymentId,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<(), HealthError>> {
+        self.inner.affinity_set(key, group, deployment, ttl)
+    }
+}
+
+pub(in crate::app) struct Rig {
+    pub(in crate::app) stack: Stack,
+    pub(in crate::app) pipe: Pipe,
+    pub(in crate::app) svc: Arc<PipelineServices<Api>>,
+    pub(in crate::app) sealer: Arc<KeyRingSealer>,
+    pub(in crate::app) plans: Arc<Mutex<Vec<CallPlan>>>,
+    pub(in crate::app) cache_seen: Arc<Mutex<Vec<CacheSeen>>>,
+    pub(in crate::app) metrics: Arc<MetricsRegistry>,
+    pub(in crate::app) caps: Arc<Caps>,
+    pub(in crate::app) admit_delay: Arc<AtomicU64>,
+    pub(in crate::app) admit_window: Window,
+    pub(in crate::app) affinity_delay: Arc<AtomicU64>,
+    pub(in crate::app) affinity_window: Window,
+    pub(in crate::app) _health: TestRedis,
+}
+
+/// A port nothing listens on.
+pub(in crate::app) fn closed_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+pub(in crate::app) fn closed_base() -> Url {
+    Url::parse(&format!("http://127.0.0.1:{}/v1", closed_port())).unwrap()
+}
+
+pub(in crate::app) fn base_of(addr: SocketAddr) -> Url {
+    Url::parse(&format!("http://{addr}/v1")).unwrap()
+}
+
+impl Rig {
+    pub(in crate::app) async fn open(case: &str, setup: Setup) -> Rig {
+        Rig::open_with(case, setup, false).await
+    }
+
+    pub(in crate::app) async fn open_with(
+        case: &str,
+        setup: Setup,
+        allow_fault_injection: bool,
+    ) -> Rig {
+        Rig::open_full(case, setup, allow_fault_injection, Vec::new()).await
+    }
+
+    pub(in crate::app) async fn open_full(
+        case: &str,
+        setup: Setup,
+        allow_fault_injection: bool,
+        plugins: Vec<PluginBinding>,
+    ) -> Rig {
+        let mut stack = Stack::open(case, setup).await;
+        stack.running.caught_up(&stack.fx).await;
+        let handle = stack.running.handle.clone();
+        let health_redis = TestRedis::new(&format!("{case}-health")).unwrap();
+        let affinity_delay = Arc::new(AtomicU64::new(0));
+        let affinity_window = Window::default();
+        let store = Arc::new(Store {
+            inner: RedisHealthStore::new(
+                connect(&health_redis).await,
+                KeySpace::new(health_redis.prefix()),
+            ),
+            delay: Arc::clone(&affinity_delay),
+            window: Arc::clone(&affinity_window),
+        });
+        let clock = Arc::new(SystemClock);
+        let providers =
+            Arc::new(ProviderRegistry::new(IDS.map(|id| adapter(id, &handle).ports())).unwrap());
+        let router = Arc::new(Router::new(
+            handle.clone(),
+            Arc::clone(&providers),
+            Arc::new(HealthView::new(store.clone(), clock.clone())),
+            store,
+            clock.clone(),
+            Arc::new(Zero),
+        ));
+        let metrics = Arc::new(MetricsRegistry::new(BTreeSet::new()).unwrap());
+        let plans = Arc::new(Mutex::new(Vec::new()));
+        let admit_delay = Arc::new(AtomicU64::new(0));
+        let admit_window = Window::default();
+        let caps = Arc::new(Caps(Mutex::new(BTreeSet::new())));
+        let cache_seen = Arc::new(Mutex::new(Vec::new()));
+        let sealer = {
+            let mut material = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut material);
+            let id = KekId("inference-kek".to_owned());
+            let ring = KeyRing::from_material(
+                id.clone(),
+                SecretValue::new(base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    material,
+                )),
+            )
+            .unwrap();
+            Arc::new(KeyRingSealer::new(&ring, id).unwrap())
+        };
+        let tokenizers: Tokenizers = BTreeMap::from([(
+            "o200k_base",
+            Arc::new(TiktokenTokenizer::new(Encoding::O200kBase).unwrap()) as Arc<_>,
+        )]);
+        let svc = PipelineServices {
+            auth: ApiAuthenticator::new(stack.running.authenticator()),
+            admission: Arc::new(Admission {
+                inner: Arc::new(stack.service_with(stack.cfg)),
+                plans: Arc::clone(&plans),
+                delay: Arc::clone(&admit_delay),
+                window: Arc::clone(&admit_window),
+            }),
+            router,
+            cache: Arc::new(SeenCache(Arc::clone(&cache_seen))),
+            plugins: Arc::from(plugins),
+            providers,
+            snapshot: handle,
+            tokenizers: Arc::new(tokenizers),
+            sealer: Arc::clone(&sealer) as Arc<_>,
+            metrics: metrics.clone(),
+            clock,
+            ids: Arc::new(UlidGen),
+            rng: Arc::new(Zero),
+            capabilities: caps.clone(),
+            credentials: Arc::new(Keys(
+                IDS.iter()
+                    .map(|id| ((*id).to_owned(), adapter(id, &stack.running.handle)))
+                    .collect(),
+            )),
+            cfg: InferenceConfig {
+                allow_fault_injection,
+                estimate_tokenizer: "o200k_base",
+                plugin_policy_version: 1,
+            },
+        };
+        let svc = Arc::new(svc);
+        Rig {
+            pipe: CallPipeline::new(Arc::clone(&svc)),
+            svc,
+            sealer,
+            stack,
+            plans,
+            cache_seen,
+            metrics,
+            caps,
+            admit_delay,
+            admit_window,
+            affinity_delay,
+            affinity_window,
+            _health: health_redis,
+        }
+    }
+
+    /// A gateway-wide group granted to the caller's organization.
+    pub(in crate::app) async fn group(
+        &self,
+        name: &str,
+        kind: ModelGroupKind,
+        policy: GroupPolicy,
+    ) -> ModelGroupId {
+        let pool = &self.stack.fx.h.pool;
+        let id = ModelFixture::group(pool, None, name, kind, &policy)
+            .await
+            .unwrap();
+        sqlx::query!(
+            "INSERT INTO grants (id, model_group_id, org_id, team_id, project_id, created_by_user_id) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            to_uuid(Ulid::new()),
+            to_uuid(id.ulid()),
+            Some(to_uuid(self.stack.fx.org.ulid())),
+            None::<uuid::Uuid>,
+            None::<uuid::Uuid>,
+            to_uuid(self.stack.fx.owner.ulid())
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    pub(in crate::app) async fn wildcard(
+        &self,
+        pattern: &str,
+        wildcard: WildcardPolicy,
+    ) -> ModelGroupId {
+        self.group(
+            pattern,
+            ModelGroupKind::Wildcard,
+            GroupPolicy {
+                wildcard: Some(wildcard),
+                ..GroupPolicy::default()
+            },
+        )
+        .await
+    }
+
+    pub(in crate::app) async fn deployment(
+        &self,
+        group: ModelGroupId,
+        provider: &str,
+        base_url: Url,
+        upstream_model: &str,
+    ) -> DeploymentId {
+        self.deployment_with(
+            group,
+            provider,
+            base_url,
+            upstream_model,
+            &DeploymentParams::default(),
+        )
+        .await
+    }
+
+    pub(in crate::app) async fn deployment_with(
+        &self,
+        group: ModelGroupId,
+        provider: &str,
+        base_url: Url,
+        upstream_model: &str,
+        params: &DeploymentParams,
+    ) -> DeploymentId {
+        ModelFixture::deployment(
+            &self.stack.fx.h.pool,
+            group,
+            provider,
+            &Endpoint::Url { base_url },
+            upstream_model,
+            params,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Publishes the rows written since the last call and waits until the snapshot has them.
+    pub(in crate::app) async fn publish(&mut self) {
+        let mut tx = self.stack.fx.h.pool.begin().await.unwrap();
+        bump(&mut tx, &ConfigScope::Global).await.unwrap();
+        tx.commit().await.unwrap();
+        self.stack.running.caught_up(&self.stack.fx).await;
+    }
+
+    pub(in crate::app) fn inbound(&self, body: Value, headers: &[(&str, &str)]) -> Inbound {
+        Inbound {
+            creds: Some(Credentials::Bearer(self.stack.key.secret.clone())),
+            ctx: RequestContext {
+                peer: [127, 0, 0, 1].into(),
+                client_ip: [127, 0, 0, 1].into(),
+                route: "/v1/chat/completions".to_owned(),
+                trusted_peer: false,
+                identity_headers: BTreeMap::new(),
+            },
+            headers: headers
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+            body: Bytes::from(body.to_string()),
+            request_id: RequestId::from_ulid(Ulid::new()),
+            cancel: tokio_util::sync::CancellationToken::new(),
+        }
+    }
+
+    pub(in crate::app) async fn call(
+        &self,
+        body: Value,
+        headers: &[(&str, &str)],
+    ) -> Result<litellm_app::inference::CallResponse<ChatEndpoint>, AppError> {
+        self.pipe.run(self.inbound(body, headers)).await
+    }
+
+    /// `(operations, last attempt index)` of a request.
+    pub(in crate::app) async fn attempts(&self, request: RequestId) -> (i64, i32) {
+        let row = sqlx::query!(
+            r#"SELECT count(*) AS "ops!", count(DISTINCT period_anchor) AS "anchors!",
+                      max(attempt_index) AS "last_attempt!"
+                 FROM billing_operations WHERE request_id = $1"#,
+            to_uuid(request.ulid())
+        )
+        .fetch_one(&self.stack.fx.h.pool)
+        .await
+        .unwrap();
+        (row.ops, row.last_attempt)
+    }
+}
+
+pub(in crate::app) fn chat(model: &str) -> Value {
+    json!({ "model": model, "messages": [{ "role": "user", "content": "hi" }] })
+}
+
+impl Rig {
+    pub(in crate::app) async fn close(self) {
+        self.stack.close().await;
+    }
+}
+
+impl Rig {
+    /// A pipeline of another endpoint family over the same services.
+    pub(in crate::app) fn pipeline<E: litellm_app::inference::CallEndpoint>(
+        &self,
+    ) -> CallPipeline<E, Api> {
+        CallPipeline::new(Arc::clone(&self.svc))
+    }
+}
+
+/// What a test plugin does to the call.
+#[derive(Clone, Copy)]
+pub(in crate::app) enum Edit {
+    SetTemperature,
+    Reject,
+    ChangeModel,
+}
+
+pub(in crate::app) struct Editor(pub(in crate::app) Edit);
+
+impl litellm_ports::plugin::Plugin for Editor {
+    fn id(&self) -> &str {
+        "editor"
+    }
+
+    fn hooks(&self) -> litellm_ports::plugin::HookSet {
+        litellm_ports::plugin::HookSet {
+            pre_call: true,
+            ..litellm_ports::plugin::HookSet::default()
+        }
+    }
+
+    fn pre_call<'a>(
+        &'a self,
+        ctx: &'a mut litellm_ports::plugin::CallContextView,
+    ) -> BoxFuture<'a, litellm_ports::plugin::PluginResult> {
+        use litellm_ports::plugin::PluginOutcome;
+        let outcome = match self.0 {
+            Edit::SetTemperature => {
+                ctx.request["temperature"] = json!(0.25);
+                PluginOutcome::Modify
+            }
+            Edit::ChangeModel => {
+                ctx.request["model"] = json!("somewhere-else");
+                PluginOutcome::Modify
+            }
+            Edit::Reject => PluginOutcome::Reject {
+                status: 451,
+                code: "blocked_by_policy".to_owned(),
+                message: "no".to_owned(),
+            },
+        };
+        Box::pin(std::future::ready(Ok(outcome)))
+    }
+}
+
+pub(in crate::app) fn binding(edit: Edit) -> PluginBinding {
+    PluginBinding {
+        plugin: Arc::new(Editor(edit)),
+        failure_mode: litellm_app::plugins::FailureMode::FailClosed,
+        timeout: Duration::from_secs(5),
+        mode: litellm_app::plugins::PluginMode::Blocking,
+        requires_full_response: false,
+        full_buffer_limit: None,
+    }
+}

@@ -4,13 +4,25 @@ mod refresh;
 
 use std::sync::Arc;
 
-use litellm_domain::cost::catalog::CatalogEntry;
+use litellm_domain::cost::catalog::{CatalogDocument, CatalogEntry};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_ports::provider::{PriceLookup, ProviderId};
 
 use crate::config::SnapshotHandle;
 
 pub use refresh::CatalogRefreshJob;
+
+/// The catalog row of `model` served by `provider`: the model's own name, else the name the
+/// catalog gives it under its provider (`mistral/mistral-small-latest`).
+pub fn lookup<'a>(
+    catalog: &'a CatalogDocument,
+    provider: &str,
+    model: &str,
+) -> Option<&'a CatalogEntry> {
+    catalog
+        .entry(model)
+        .or_else(|| catalog.entry(&format!("{provider}/{model}")))
+}
 
 /// The catalog rows of the snapshot's active catalog version, for the adapters' cost bounds. A
 /// version other than the active one is not held, so its models are unpriced (fail closed).
@@ -29,7 +41,7 @@ impl PriceLookup for SnapshotPrices {
     fn model(
         &self,
         version: &PriceVersion,
-        _: &ProviderId,
+        provider: &ProviderId,
         model: &str,
     ) -> Option<Arc<CatalogEntry>> {
         let snapshot = self.snapshot.load();
@@ -39,8 +51,8 @@ impl PriceLookup for SnapshotPrices {
         }
         snapshot
             .catalog
-            .as_deref()?
-            .entry(model)
+            .as_deref()
+            .and_then(|catalog| lookup(catalog, provider.0.as_str(), model))
             .cloned()
             .map(Arc::new)
     }
