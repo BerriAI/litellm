@@ -11,8 +11,8 @@ use serde_json::{Number, Value, json};
 use super::{
     BridgeCx, BridgeError, Effort, LossyReport, Recorder, SchemaFormat,
     b1::{
-        self, Choice, MIN_THINKING_BUDGET, ToolIds, Turns, capped_stop, custom_tool, image_source,
-        metadata, sendable_thinking, system_raw, text_block, thinking, tool_input,
+        self, Choice, MIN_THINKING_BUDGET, Sampling, ToolIds, Turns, capped_stop, custom_tool,
+        image_source, metadata, sendable_thinking, system_raw, text_block, thinking, tool_input,
     },
     b2::{message_item, output_text, text_format},
     b3::usage_in_stream,
@@ -197,6 +197,32 @@ fn results_first(pieces: Vec<Piece>) -> impl Iterator<Item = Piece> {
     results.into_iter().chain(rest)
 }
 
+/// The tool choice a target can be sent: none when no tool remains (Lossy), and a named tool
+/// must be one of the declared functions (a built-in tool cannot be named).
+fn usable_choice(
+    choice: Option<Named<ToolMode>>,
+    functions: &[FunctionTool],
+    built_in_tool: bool,
+    rec: &mut Recorder,
+) -> Result<Option<ToolMode>, BridgeError> {
+    let Some(Named { field, value }) = choice else {
+        return Ok(None);
+    };
+    match &value {
+        ToolMode::Named(name) if !functions.iter().any(|tool| tool.name == *name) => {
+            Err(malformed(field))
+        }
+        _ if functions.is_empty() && !built_in_tool => {
+            rec.lossy(field);
+            Ok(None)
+        }
+        _ => {
+            rec.mapped(field);
+            Ok(Some(value))
+        }
+    }
+}
+
 /// The effort tier a chat or Responses target is sent.
 fn effort(
     reasoning: Named<Reasoning>,
@@ -232,6 +258,7 @@ pub(super) fn chat_request(
         rec.unsupported(field)?;
     }
     refuse(dialog.top_k.as_ref(), rec)?;
+    let mode = usable_choice(dialog.tool_choice, &dialog.tools, false, rec)?;
     let tools = (!dialog.tools.is_empty()).then(|| {
         dialog
             .tools
@@ -249,21 +276,18 @@ pub(super) fn chat_request(
             })
             .collect()
     });
-    let tool_choice = dialog.tool_choice.map(|choice| {
-        rec.mapped(choice.field);
-        match choice.value {
-            ToolMode::Auto => chat::ToolChoice::Mode("auto".to_owned()),
-            ToolMode::Required => chat::ToolChoice::Mode("required".to_owned()),
-            ToolMode::None => chat::ToolChoice::Mode("none".to_owned()),
-            ToolMode::Named(name) => chat::ToolChoice::Named(chat::NamedToolChoice {
-                kind: "function".to_owned(),
-                function: chat::ToolChoiceFunction {
-                    name,
-                    extra: Extra::new(),
-                },
+    let tool_choice = mode.map(|mode| match mode {
+        ToolMode::Auto => chat::ToolChoice::Mode("auto".to_owned()),
+        ToolMode::Required => chat::ToolChoice::Mode("required".to_owned()),
+        ToolMode::None => chat::ToolChoice::Mode("none".to_owned()),
+        ToolMode::Named(name) => chat::ToolChoice::Named(chat::NamedToolChoice {
+            kind: "function".to_owned(),
+            function: chat::ToolChoiceFunction {
+                name,
                 extra: Extra::new(),
-            }),
-        }
+            },
+            extra: Extra::new(),
+        }),
     });
     let response_format = dialog.format.map(|format| {
         rec.mapped(format.field);
@@ -440,10 +464,13 @@ pub(super) fn messages_request(
         dialog
             .system
             .into_iter()
+            .filter(|text| !text.trim().is_empty())
             .map(|text| text_block(text, None))
             .collect(),
     )?;
     let max_tokens = required_output_cap(renamed(dialog.max_tokens, "max_tokens", rec), cx, rec)?;
+    let built_in_tool = dialog.web_search.is_some() && cx.target_model_caps.web_search;
+    let mode = usable_choice(dialog.tool_choice, &dialog.tools, built_in_tool, rec)?;
     let mut tools = Vec::new();
     for tool in dialog.tools {
         tools.push(custom_tool(
@@ -457,24 +484,19 @@ pub(super) fn messages_request(
         )?);
     }
     if let Some(field) = dialog.web_search {
-        if cx.target_model_caps.web_search {
+        if built_in_tool {
             rec.mapped(field);
             tools.push(web_search_tool());
         } else {
             rec.unsupported(field)?;
         }
     }
-    let mut choice = match dialog.tool_choice {
+    let mut choice = match mode {
         None => Choice::Unset,
-        Some(choice) => {
-            rec.mapped(choice.field);
-            match choice.value {
-                ToolMode::Auto => Choice::of("auto", None),
-                ToolMode::Required => Choice::of("any", None),
-                ToolMode::None => Choice::NoTools,
-                ToolMode::Named(name) => Choice::of("tool", Some(name)),
-            }
-        }
+        Some(ToolMode::Auto) => Choice::of("auto", None),
+        Some(ToolMode::Required) => Choice::of("any", None),
+        Some(ToolMode::None) => Choice::NoTools,
+        Some(ToolMode::Named(name)) => Choice::of("tool", Some(name)),
     };
     let output_config = match dialog.format {
         None => None,
@@ -491,35 +513,42 @@ pub(super) fn messages_request(
         }) => b1::structured_output(schema, field, cx, rec, &mut tools, &mut choice)?,
     };
     let (tools, tool_choice) = choice.finish(tools);
-    let thinking = match dialog.reasoning {
-        Some(reasoning) => {
-            let field = reasoning.field;
-            let requested = messages_thinking(reasoning, cx, rec)?;
-            sendable_thinking(
-                requested,
-                field,
-                max_tokens,
-                tool_choice.as_ref(),
-                &turns,
-                rec,
-            )
-        }
-        None => None,
-    };
     let top_k = match dialog.top_k {
-        Some(top_k) if cx.target_model_caps.top_k => renamed(Some(top_k), "top_k", rec),
+        Some(top_k) if cx.target_model_caps.top_k => Some(top_k),
         other => {
             refuse(other.as_ref(), rec)?;
             None
         }
     };
+    let reasoning_field = dialog.reasoning.as_ref().map_or("reasoning", |r| r.field);
+    let requested = match dialog.reasoning {
+        Some(reasoning) => messages_thinking(reasoning, cx, rec)?,
+        None => None,
+    };
+    let sampling = sendable_thinking(
+        Sampling {
+            thinking: requested,
+            temperature: dialog.temperature,
+            top_k,
+        },
+        reasoning_field,
+        max_tokens,
+        tool_choice.as_ref(),
+        &turns,
+        rec,
+    );
+    let top_k = renamed(sampling.top_k, "top_k", rec);
+    let messages = turns.finish(cx, rec)?;
+    if messages.is_empty() {
+        return Err(malformed("messages"));
+    }
     refuse(dialog.seed.as_ref(), rec)?;
     refuse(dialog.presence_penalty.as_ref(), rec)?;
     refuse(dialog.frequency_penalty.as_ref(), rec)?;
     refuse(dialog.logit_bias.as_ref(), rec)?;
     Ok(messages::Request {
         model: dialog.model,
-        messages: turns.finish(cx, rec)?,
+        messages,
         max_tokens,
         system,
         metadata: metadata(dialog.user.as_deref(), rec),
@@ -527,12 +556,12 @@ pub(super) fn messages_request(
             .stop
             .map(|stop| capped_stop(stop.value, stop.field, rec)),
         stream: dialog.stream,
-        temperature: dialog.temperature,
+        temperature: sampling.temperature,
         top_k,
         top_p: dialog.top_p,
         tool_choice,
         tools,
-        thinking,
+        thinking: sampling.thinking,
         output_config,
         service_tier: None,
         container: None,
@@ -610,6 +639,7 @@ fn messages_turn(
                     },
                 ));
             }
+            Piece::Text(text) if text.trim().is_empty() => {}
             Piece::Text(text) if turn.role == Role::Assistant => {
                 turns.push_assistant_block(messages::ContentBlock::Text(text_block(text, None)));
             }
@@ -679,6 +709,8 @@ pub(super) fn responses_request(
     for turn in dialog.turns {
         responses_turn(turn, cx, rec, &mut items)?;
     }
+    let built_in_tool = dialog.web_search.is_some() && cx.target_model_caps.web_search;
+    let mode = usable_choice(dialog.tool_choice, &dialog.tools, built_in_tool, rec)?;
     let mut tools: Vec<responses::Tool> = dialog
         .tools
         .into_iter()
@@ -706,14 +738,11 @@ pub(super) fn responses_request(
             rec.unsupported(field)?;
         }
     }
-    let tool_choice = dialog.tool_choice.map(|choice| {
-        rec.mapped(choice.field);
-        match choice.value {
-            ToolMode::Auto => json!("auto"),
-            ToolMode::Required => json!("required"),
-            ToolMode::None => json!("none"),
-            ToolMode::Named(name) => json!({"type": "function", "name": name}),
-        }
+    let tool_choice = mode.map(|mode| match mode {
+        ToolMode::Auto => json!("auto"),
+        ToolMode::Required => json!("required"),
+        ToolMode::None => json!("none"),
+        ToolMode::Named(name) => json!({"type": "function", "name": name}),
     });
     let text = match dialog.format {
         None => None,

@@ -66,7 +66,7 @@ fn dialog(
         rec.lossy("labels");
     }
     if src.store.is_some() {
-        rec.mapped("store");
+        rec.lossy("store");
     }
     let (mut tools, web_search) = tools(src.tools.as_deref(), rec)?;
     let tool_choice = match &src.tool_config {
@@ -523,7 +523,7 @@ fn reasoning(
     const LEVEL: &str = "generationConfig.thinkingConfig.thinkingLevel";
     rec.unknown("generationConfig.thinkingConfig", &thinking.extra, &[])?;
     if thinking.include_thoughts.is_some() {
-        rec.mapped("generationConfig.thinkingConfig.includeThoughts");
+        rec.lossy("generationConfig.thinkingConfig.includeThoughts");
     }
     match (thinking.thinking_budget, thinking.thinking_level) {
         (Some(_), Some(_)) => Err(malformed("generationConfig.thinkingConfig")),

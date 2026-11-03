@@ -9,7 +9,7 @@ use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
 use super::{
-    BridgeCx, BridgeError, EffortRequest, LossyReport, Recorder, SchemaFormat, data_url,
+    BridgeCx, BridgeError, EffortRequest, LossyReport, Recorder, SchemaFormat, b7::Named, data_url,
     effort_request, from_value, is_http_url, malformed, required_output_cap, to_raw, type_name,
 };
 
@@ -59,8 +59,12 @@ pub fn request(
         cx,
         &mut rec,
     )?;
-    let thinking = sendable_thinking(
-        requested,
+    let sampling = sendable_thinking(
+        Sampling {
+            thinking: requested,
+            temperature: src.temperature,
+            top_k: None,
+        },
         "reasoning_effort",
         max_tokens,
         tool_choice.as_ref(),
@@ -75,12 +79,12 @@ pub fn request(
         metadata: metadata(src.user.as_deref(), &mut rec),
         stop_sequences: stop_sequences(src.stop.as_ref(), &mut rec),
         stream: src.stream,
-        temperature: src.temperature,
+        temperature: sampling.temperature,
         top_k: None,
         top_p: src.top_p,
         tool_choice,
         tools,
-        thinking,
+        thinking: sampling.thinking,
         output_config,
         service_tier: None,
         container: None,
@@ -1181,27 +1185,64 @@ pub(super) fn thinking(
 /// Anthropic's smallest thinking budget; `max_tokens` must stay above the budget.
 pub(super) const MIN_THINKING_BUDGET: u64 = 1024;
 
+/// Thinking with the sampling parameters Anthropic refuses beside it.
+pub(super) struct Sampling {
+    pub(super) thinking: Option<messages::ThinkingConfig>,
+    pub(super) temperature: Option<f64>,
+    pub(super) top_k: Option<Named<u64>>,
+}
+
 /// The requested thinking, removed (Lossy) where Anthropic would refuse the request: a forced
 /// tool choice, tool calls in history without any thinking block, or no room under
-/// `max_tokens`; otherwise the budget is kept below `max_tokens` (E-T12-1 ②④⑦).
+/// `max_tokens`; otherwise the budget is kept below `max_tokens`. While thinking stays on,
+/// `temperature` other than 1 and `top_k` are removed (Lossy) as well (E-T12-1 ②④⑦, E-T13-1 ③).
 pub(super) fn sendable_thinking(
-    requested: Option<messages::ThinkingConfig>,
+    requested: Sampling,
     field: &str,
     max_tokens: u64,
     tool_choice: Option<&messages::ToolChoice>,
     turns: &Turns,
     rec: &mut Recorder,
-) -> Option<messages::ThinkingConfig> {
-    let mut thinking = requested?;
+) -> Sampling {
+    let Sampling {
+        thinking,
+        temperature,
+        top_k,
+    } = requested;
+    let Some(mut thinking) = thinking else {
+        return Sampling {
+            thinking: None,
+            temperature,
+            top_k,
+        };
+    };
     let forced = tool_choice.is_some_and(|choice| matches!(choice.kind.as_str(), "any" | "tool"));
     if forced || turns.tool_use_without_thinking() || max_tokens <= MIN_THINKING_BUDGET {
         rec.lossy(field);
-        return None;
+        return Sampling {
+            thinking: None,
+            temperature,
+            top_k,
+        };
     }
     thinking.budget_tokens = thinking
         .budget_tokens
         .map(|budget| budget.min(max_tokens - 1));
-    Some(thinking)
+    let temperature = match temperature {
+        Some(value) if (value - 1.0).abs() > f64::EPSILON => {
+            rec.lossy("temperature");
+            None
+        }
+        other => other,
+    };
+    if let Some(dropped) = &top_k {
+        rec.lossy(dropped.field);
+    }
+    Sampling {
+        thinking: Some(thinking),
+        temperature,
+        top_k: None,
+    }
 }
 
 pub(super) fn metadata(user: Option<&str>, rec: &mut Recorder) -> Option<messages::Metadata> {
