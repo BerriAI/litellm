@@ -4,6 +4,7 @@ use std::time::Duration;
 use jiff::{SignedDuration, Timestamp};
 use litellm_app::UlidGen;
 use litellm_domain::ids::{EventId, InstanceId, LicenseId};
+use litellm_domain::license::clock::is_rollback;
 use litellm_domain::state::license::LicenseState;
 use litellm_infra_license::Ed25519Verifier;
 use litellm_infra_postgres::ids::{to_uuid, ts_from_micros, ts_to_micros};
@@ -718,6 +719,41 @@ async fn clock_tick_is_fenced_and_detects_rollback() {
         let again = h.repo.tick_clock(&current).await.unwrap();
         assert!(again.rollback_detected_at >= rolled.rollback_detected_at);
         assert_eq!(h.license_alerts("license_clock_rollback").await.len(), 1);
+        assert_eq!(h.audits("license.clock_rollback").await.len(), 1);
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn clock_tick_rollback_tolerance_is_the_domain_rule() {
+    bounded(async {
+        let h = harness("license_clock_tolerance").await;
+        let current = h.elect(CLOCK_JOB, 2).await;
+
+        sqlx::query!(
+            "UPDATE license_clock
+                SET high_water_at = transaction_timestamp() + interval '599 seconds'"
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let within = h.repo.tick_clock(&current).await.unwrap();
+        assert!(!is_rollback(within.pg_now, within.high_water_at));
+        assert_eq!(within.rollback_detected_at, None);
+        assert_eq!(h.clock_row().await.1, None);
+        assert!(h.audits("license.clock_rollback").await.is_empty());
+
+        sqlx::query!(
+            "UPDATE license_clock
+                SET high_water_at = transaction_timestamp() + interval '605 seconds'"
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let beyond = h.repo.tick_clock(&current).await.unwrap();
+        assert!(is_rollback(beyond.pg_now, beyond.high_water_at));
+        assert_eq!(beyond.rollback_detected_at, Some(beyond.pg_now));
         assert_eq!(h.audits("license.clock_rollback").await.len(), 1);
         h.close().await;
     })
