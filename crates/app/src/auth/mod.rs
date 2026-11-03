@@ -29,7 +29,10 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use litellm_domain::admission::end_user::EndUserSource;
-use litellm_domain::admission::models::{ModelCandidate, resolve_model_group};
+use litellm_domain::admission::models::{
+    ModelCandidate, ModelGroupKind, Resolution, WildcardCandidate, WildcardPolicy,
+    resolve_model_group,
+};
 use litellm_domain::admission::scopes::{AllowedModels, EntityFacts, PrincipalFacts};
 use litellm_domain::authz::{
     AuthMethod, Caller, KeyScope, Role, RoleGrant, RoleScope, Subject, membership_coverage,
@@ -745,6 +748,7 @@ fn entity(
 struct ModelNames {
     org: OrgId,
     candidates: Vec<ModelCandidate>,
+    wildcards: Vec<WildcardCandidate>,
 }
 
 impl ModelNames {
@@ -773,9 +777,29 @@ impl ModelNames {
                 available: g.settings.is_some(),
             })
             .collect();
+        let wildcards = snap
+            .global
+            .model_groups
+            .iter()
+            .chain(&org.model_groups)
+            .filter(|g| g.kind == ModelGroupKind::Wildcard)
+            .map(|g| WildcardCandidate {
+                id: g.id,
+                owner_org: g.owner_org,
+                pattern: g.name.clone(),
+                granted: granted(g.id),
+                available: g.settings.is_some(),
+                policy: g
+                    .settings
+                    .as_ref()
+                    .and_then(|s| s.wildcard.clone())
+                    .unwrap_or_else(WildcardPolicy::default),
+            })
+            .collect();
         ModelNames {
             org: org.org.id,
             candidates,
+            wildcards,
         }
     }
 
@@ -795,4 +819,41 @@ impl ModelNames {
                 .collect(),
         )
     }
+}
+
+impl ModelNames {
+    /// The group a request's `model` names (design §6.3, §8.4.2.2 ①–⑤): team aliases, then the
+    /// organization's private and the granted global exact groups, then the wildcard groups. A
+    /// wildcard group's own name is a pattern, never an exact name.
+    fn resolve_request(&self, aliases: &BTreeMap<String, String>, requested: &str) -> Resolution {
+        let exact: Vec<ModelCandidate> = self
+            .candidates
+            .iter()
+            .filter(|c| !self.wildcards.iter().any(|w| w.id == c.id))
+            .cloned()
+            .collect();
+        let team_aliases: BTreeMap<String, ModelGroupId> = aliases
+            .iter()
+            .filter_map(|(name, target)| {
+                resolve_model_group(target, &BTreeMap::new(), self.org, &exact, &[])
+                    .group()
+                    .map(|id| (name.clone(), id))
+            })
+            .collect();
+        resolve_model_group(requested, &team_aliases, self.org, &exact, &self.wildcards)
+    }
+}
+
+/// Resolves the `model` of a request for `p` against `snap`.
+pub fn resolve_requested_model(snap: &Snapshot, p: &Principal, requested: &str) -> Resolution {
+    let Some(org) = snap.orgs.get(&p.org) else {
+        return Resolution::NotFound;
+    };
+    let aliases = org
+        .teams
+        .iter()
+        .find(|t| t.id == p.team)
+        .map(|t| t.model_aliases.clone())
+        .unwrap_or_default();
+    ModelNames::new(snap, org, p.team, p.project).resolve_request(&aliases, requested)
 }

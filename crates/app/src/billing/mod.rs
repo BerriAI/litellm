@@ -159,6 +159,34 @@ pub fn settle_item_cache_hit(
     })
 }
 
+/// The settlement item of a mock response (A.3.13.6): no upstream call was made, so the reserved
+/// operation settles at amount 0 by the same transition as a cache hit (`CacheHitSettle`), and
+/// its usage event is not marked as a cache hit.
+pub fn settle_item_mock(
+    op: OperationId,
+    detail: UsageDetail,
+    pricing: &Pricing<'_>,
+) -> Result<SettleItem, BillingError> {
+    if !matches!(
+        detail,
+        UsageDetail::Llm {
+            cache_hit: false,
+            ..
+        }
+    ) {
+        return Err(BillingError::InvalidBatch(
+            "a mock settles as a model call that is not a cache hit",
+        ));
+    }
+    Ok(SettleItem {
+        op,
+        event: BillingEvent::CacheHitSettle,
+        usage_detail: detail,
+        cost: zero_cost(pricing),
+        evidence: None,
+    })
+}
+
 /// The settlement item of a cut stream on its evidence (M1): the usage of `partial_usage` (input
 /// reported by the upstream, else `admitted_prompt`; forwarded output times the safety factor)
 /// replaces `detail`'s usage and is priced; the evidence is saved with the settlement.

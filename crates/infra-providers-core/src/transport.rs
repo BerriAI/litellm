@@ -27,11 +27,11 @@ pub struct PodRoute<'a> {
 }
 
 impl<'a> PodRoute<'a> {
-    /// The route of one attempt, shared by every adapter (E-T20-1 ④). `Call` carries no caller
-    /// session id yet (Task 16/21), so session affinity falls back to rotation, as §8.14.1 allows.
+    /// The route of one attempt, shared by every adapter (E-T20-1 ④); a call without a session id
+    /// rotates over the pods, as §8.14.1 allows.
     pub fn of<Req>(call: &Call<'a, Req>) -> PodRoute<'a> {
         PodRoute {
-            session: None,
+            session: call.session_id,
             attempt_index: call.attempt_index,
         }
     }

@@ -364,6 +364,8 @@ pub struct Call<'a, Req> {
     pub cancel: CancellationToken,
     pub span: &'a tracing::Span,
     pub attempt_index: u16,
+    /// The caller's session id (never a generated one): it picks the pod of a K8s Service endpoint.
+    pub session_id: Option<&'a str>,
 }
 
 pub type CallResult<'a, R, C> = BoxFuture<'a, Result<Outcome<R, C>, UpstreamError>>;

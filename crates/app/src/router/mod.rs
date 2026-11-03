@@ -29,7 +29,7 @@ use litellm_domain::router::select::{
 use litellm_domain::router::timeouts::RequestBudget;
 use litellm_domain::router::unavailable::{Unavailable, all_unavailable};
 use litellm_ports::clock::{Clock, RandomDraw};
-use litellm_ports::config::{DeploymentRow, GroupSettings};
+use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
 use litellm_ports::health::{HealthKey, HealthStore};
 use litellm_ports::provider::{Protocol, ProviderRegistry};
 
@@ -178,6 +178,26 @@ impl Router {
     /// Chooses the deployment for one attempt (§8.3, ADR-017). The decision holds the attempt's
     /// in-flight count until it is dropped or passed to [`Router::observe`].
     pub async fn route(&self, req: &RouteRequest<'_>) -> Result<RouteDecision, RouterError> {
+        let affinity_target = self.affinity_lookup(req).await;
+        self.route_with_affinity(req, affinity_target).await
+    }
+
+    /// The deployment the request's affinity key maps to, if the group has an affinity policy.
+    /// The pipeline reads it while the admission runs (D21) and passes it to
+    /// [`Router::route_with_affinity`].
+    pub async fn affinity_lookup(&self, req: &RouteRequest<'_>) -> Option<DeploymentId> {
+        let snapshot = self.snapshot.load();
+        let group = find_group(&snapshot, req.principal.org, req.group.group)?;
+        let settings = group.row.settings.as_ref()?;
+        self.affinity_target(req, settings).await
+    }
+
+    /// [`Router::route`] with the affinity target already read by [`Router::affinity_lookup`].
+    pub async fn route_with_affinity(
+        &self,
+        req: &RouteRequest<'_>,
+        affinity_target: Option<DeploymentId>,
+    ) -> Result<RouteDecision, RouterError> {
         let snapshot = self.snapshot.load();
         let group = find_group(&snapshot, req.principal.org, req.group.group)
             .filter(|group| authorized(&snapshot, req.principal, group.row))
@@ -194,7 +214,7 @@ impl Router {
             req,
             settings,
             candidates: &candidates,
-            affinity_target: self.affinity_target(req, settings).await,
+            affinity_target,
         };
         let mut attempt = Attempt {
             continuity: req.continuity.clone(),
@@ -351,6 +371,7 @@ impl Router {
         }
     }
 
+    #[tracing::instrument(name = "router.affinity_get", skip_all)]
     async fn affinity_target(
         &self,
         req: &RouteRequest<'_>,
@@ -417,6 +438,15 @@ impl Router {
                 }
             })
             .collect()
+    }
+
+    /// The first enabled deployment of `group` that `p` may use, for an answer produced without
+    /// an upstream call (a mock response); health and load are not consulted.
+    pub fn any_deployment(&self, p: &Principal, group: ModelGroupId) -> Option<DeploymentRow> {
+        let snapshot = self.snapshot.load();
+        let view = find_group(&snapshot, p.org, group)
+            .filter(|view| authorized(&snapshot, p, view.row))?;
+        view.enabled(p.org).next().cloned()
     }
 
     /// Settles one attempt: releases its in-flight count, folds a success's latency into the
@@ -637,4 +667,29 @@ fn allowed_fails(policy: &RoutingPolicy, class: UpstreamErrorClass) -> Option<Al
 fn invariant_broken(deployment: DeploymentId) -> RouterError {
     tracing::error!(%deployment, "selection chose a deployment that is not a reachable candidate");
     RouterError::Unavailable(all_unavailable(None, false, 0))
+}
+
+/// The row of `group` when `p` may use it (own private group, or a granted global one that its
+/// `allowed_models` admit).
+pub fn group_row<'a>(
+    snapshot: &'a Snapshot,
+    p: &Principal,
+    group: ModelGroupId,
+) -> Option<&'a ModelGroupRow> {
+    find_group(snapshot, p.org, group)
+        .filter(|view| authorized(snapshot, p, view.row))
+        .map(|view| view.row)
+}
+
+/// The enabled deployments of `group` that `p` may use, in snapshot order; none when `p` may not
+/// use the group.
+pub fn group_deployments(
+    snapshot: &Snapshot,
+    p: &Principal,
+    group: ModelGroupId,
+) -> Vec<DeploymentRow> {
+    find_group(snapshot, p.org, group)
+        .filter(|view| authorized(snapshot, p, view.row))
+        .map(|view| view.enabled(p.org).cloned().collect())
+        .unwrap_or_default()
 }

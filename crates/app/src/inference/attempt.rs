@@ -1,0 +1,862 @@
+//! The attempts of a call (design §4.2 steps 4–7, §8.3): route, admit, dispatch and call one
+//! deployment, then retry within the group or fall back to another one. Every attempt is its
+//! own operation, admitted and settled on its own (§8.3 "每个目标新 attempt").
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+use litellm_domain::admission::models::ResolvedModel;
+use litellm_domain::billing::{CallEnd, Slot};
+use litellm_domain::continuity::Provenance;
+use litellm_domain::ids::{DeploymentId, ModelGroupId};
+use litellm_domain::router::affinity::{AffinityKey, affinity_key};
+use litellm_domain::router::retry::next_delay;
+use litellm_domain::router::timeouts::{RequestBudget, budget_allows};
+use litellm_domain::router::{ContinuityDomain, UpstreamErrorClass};
+use litellm_domain::usage::Usage;
+use litellm_ports::billing::{OperationKey, SettleOutcome};
+use litellm_ports::config::DeploymentRow;
+use litellm_ports::provider::{
+    Call, DeploymentView, Outcome, ProviderId, signature_family, upstream_model_of,
+};
+use litellm_ports::telemetry::RoutingEvent;
+use tokio_util::sync::CancellationToken;
+
+use super::continuity::{carries_opaque, strip_opaque, wrap_response};
+use super::controls::{byok, injected_fault, unsupported_policy};
+use super::pipeline::{
+    CallPipeline, Frozen, Observed, deployment_url, event_at, hard_budget, plugin_error,
+};
+use super::settle::{
+    OwnedPricing, completed, failed_item, llm_detail, settle_with_retries, tokens_of,
+};
+use super::{CallEndpoint, CallResponse, ResponseBody};
+use crate::admission::{AdmissionShape, Ticket};
+use crate::billing::settle_item_for_end;
+use crate::cache::{CacheProvenance, CachedResponse};
+use crate::error::AppError;
+use crate::identity::api_auth::ApiAuthentication;
+use crate::router::{
+    AttemptFailure, AttemptOutcome, RouteDecision, RouteRequest, RouterError, group_row,
+};
+
+/// A completed upstream call, not yet settled.
+pub(super) struct Success<E: CallEndpoint> {
+    resp: E::Resp,
+    usage: Usage,
+    ticket: Ticket,
+    key: OperationKey,
+    served: ModelGroupId,
+    deployment: DeploymentRow,
+    family: String,
+    path: Vec<ModelGroupId>,
+    fallback: bool,
+}
+
+/// How one attempt ended.
+enum AttemptEnd<E: CallEndpoint> {
+    Success(Success<E>),
+    Failed {
+        error: litellm_ports::provider::UpstreamError,
+        deployment: DeploymentId,
+    },
+}
+
+/// How one group (the requested one or a fallback) ended.
+enum TargetEnd<E: CallEndpoint> {
+    Success(Success<E>),
+    /// The group has nothing more to try; the class selects the fallback chain, `None` when no
+    /// fallback may help (the caller is not authorized, a continuity target is gone).
+    Exhausted(Option<UpstreamErrorClass>),
+}
+
+/// What changes while the attempts of a call go on.
+struct DriveState {
+    /// The ticket admitted before routing: attempt 0 of the requested group.
+    pre: Option<Ticket>,
+    next_attempt: u16,
+    affinity: Option<DeploymentId>,
+    path: Vec<ModelGroupId>,
+    last: Option<litellm_ports::provider::UpstreamError>,
+    last_route: Option<RouterError>,
+}
+
+impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
+    /// Steps 4–10 for a call whose cache lookup missed.
+    pub(super) async fn serve_upstream(
+        &self,
+        f: Frozen<E>,
+        row: &litellm_ports::config::ModelGroupRow,
+        ticket: Ticket,
+        affinity: Option<DeploymentId>,
+        seen: &mut Observed,
+    ) -> Result<CallResponse<E>, AppError> {
+        let mut state = DriveState {
+            pre: Some(ticket),
+            next_attempt: 0,
+            affinity,
+            path: vec![f.requested.group],
+            last: None,
+            last_route: None,
+        };
+        match self.drive(&f, &mut state).await {
+            Ok(success) => self.finish(f, row, success, seen).await,
+            Err(error) => {
+                if let Some(ticket) = state.pre.take() {
+                    self.svc.admission.abandon(ticket).await;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn drive(&self, f: &Frozen<E>, st: &mut DriveState) -> Result<Success<E>, AppError> {
+        let mut target = f.requested.clone();
+        loop {
+            let class = match self.drive_target(f, &target, st).await? {
+                TargetEnd::Success(success) => return Ok(success),
+                TargetEnd::Exhausted(class) => class,
+            };
+            let next = class.and_then(|class| self.next_target(f, st, class));
+            let Some(next) = next else {
+                return Err(match (st.last.take(), st.last_route.take()) {
+                    (Some(upstream), _) => AppError::Upstream(upstream),
+                    (None, Some(routing)) => AppError::Routing(routing),
+                    (None, None) => AppError::Internal("no attempt was made"),
+                });
+            };
+            self.svc
+                .metrics
+                .routing(&self.labels_for(f, "none"), RoutingEvent::Fallback);
+            st.path.push(next.group);
+            target = next;
+        }
+    }
+
+    fn labels_for(&self, f: &Frozen<E>, provider: &str) -> litellm_ports::telemetry::RequestLabels {
+        let snapshot = self.svc.snapshot.load();
+        let owner =
+            group_row(&snapshot, &f.principal, f.requested.group).and_then(|row| row.owner_org);
+        litellm_ports::telemetry::RequestLabels {
+            org: owner,
+            model_group: f.requested_name.clone(),
+            provider: provider.to_owned(),
+            protocol: E::PROTOCOL,
+        }
+    }
+
+    /// The first group of the fallback chain for `class` that was not tried yet (§6.3).
+    fn next_target(
+        &self,
+        f: &Frozen<E>,
+        st: &DriveState,
+        class: UpstreamErrorClass,
+    ) -> Option<ResolvedModel> {
+        if f.controls.disable_fallbacks == Some(true) {
+            return None;
+        }
+        let request_list = match class {
+            UpstreamErrorClass::ContextWindow if !f.fallbacks.context_window.is_empty() => {
+                &f.fallbacks.context_window
+            }
+            UpstreamErrorClass::ContentPolicy if !f.fallbacks.content_policy.is_empty() => {
+                &f.fallbacks.content_policy
+            }
+            _ => &f.fallbacks.generic,
+        };
+        self.svc
+            .router
+            .fallback_targets(
+                &f.principal,
+                f.requested.group,
+                class,
+                f.requested.captured.as_deref(),
+                request_list,
+            )
+            .into_iter()
+            .find(|target| !st.path.contains(&target.group))
+    }
+
+    async fn drive_target(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        st: &mut DriveState,
+    ) -> Result<TargetEnd<E>, AppError> {
+        let svc = &*self.svc;
+        let mut excluded = BTreeSet::new();
+        let mut retries: BTreeMap<UpstreamErrorClass, u32> = BTreeMap::new();
+        loop {
+            if f.cancel.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+            let request = self.route_request(f, target, &excluded);
+            let decision = match svc
+                .router
+                .route_with_affinity(&request, st.affinity.take())
+                .await
+            {
+                Ok(decision) => decision,
+                Err(error) => return Ok(TargetEnd::Exhausted(self.unroutable(st, error))),
+            };
+            if decision.bridge.is_some() {
+                return Err(AppError::BridgeUnavailable {
+                    from: E::PROTOCOL,
+                    to: decision.target_protocol,
+                });
+            }
+            self.affinity_metric(f, &decision);
+            let (ticket, attempt) = self.ticket_for(f, target, &decision, st).await?;
+            match self
+                .run_attempt(
+                    f,
+                    target,
+                    decision,
+                    ticket,
+                    attempt,
+                    &st.path,
+                    st.path.len() > 1,
+                )
+                .await?
+            {
+                AttemptEnd::Success(success) => return Ok(TargetEnd::Success(success)),
+                AttemptEnd::Failed { error, deployment } => {
+                    excluded.insert(deployment);
+                    let class = error.class;
+                    let delay = self.retry_delay(f, &error, &mut retries);
+                    st.last = Some(error);
+                    match delay {
+                        Some(delay) => self.pause(f, delay).await?,
+                        None => return Ok(TargetEnd::Exhausted(Some(class))),
+                    }
+                }
+            }
+        }
+    }
+
+    /// A group the router cannot route: only a group whose deployments are all out can be
+    /// replaced by a fallback.
+    fn unroutable(&self, st: &mut DriveState, error: RouterError) -> Option<UpstreamErrorClass> {
+        let class = match error {
+            RouterError::Unavailable(unavailable) if unavailable.status == 429 => {
+                Some(UpstreamErrorClass::RateLimited)
+            }
+            RouterError::Unavailable(_) => Some(UpstreamErrorClass::Server),
+            RouterError::PinnedTargetUnavailable | RouterError::NoAuthorizedCandidate => None,
+        };
+        st.last_route = Some(error);
+        class
+    }
+
+    fn affinity_metric(&self, f: &Frozen<E>, decision: &RouteDecision) {
+        let snapshot = self.svc.snapshot.load();
+        let has_policy = group_row(&snapshot, &f.principal, f.requested.group)
+            .and_then(|row| row.settings.as_ref())
+            .is_some_and(|settings| settings.routing.affinity.is_some());
+        if has_policy {
+            let event = if decision.affinity_hit {
+                RoutingEvent::AffinityHit
+            } else {
+                RoutingEvent::AffinityMiss
+            };
+            self.svc
+                .metrics
+                .routing(&self.labels_for(f, &decision.deployment.provider), event);
+        }
+    }
+
+    fn budget(&self, f: &Frozen<E>) -> RequestBudget {
+        let now_ms = u64::try_from(self.svc.clock.now().as_millisecond()).unwrap_or(0);
+        let left = f.deadline.saturating_duration_since(Instant::now());
+        RequestBudget {
+            deadline_ms: now_ms.saturating_add(u64::try_from(left.as_millis()).unwrap_or(u64::MAX)),
+        }
+    }
+
+    pub(super) fn route_request<'a>(
+        &self,
+        f: &'a Frozen<E>,
+        target: &ResolvedModel,
+        excluded: &'a BTreeSet<DeploymentId>,
+    ) -> RouteRequest<'a> {
+        RouteRequest {
+            principal: &f.principal,
+            group: target.clone(),
+            protocol: E::PROTOCOL,
+            controls: &f.routing,
+            continuity: f.continuity.clone(),
+            affinity: self.affinity_for(f, target.group),
+            estimated_tokens: f
+                .input
+                .uncached
+                .saturating_add(f.max_output.saturating_mul(u64::from(E::n(&f.req)))),
+            budget: self.budget(f),
+            tags: f.controls.tags.clone(),
+            region: f.controls.region.clone(),
+            excluded,
+        }
+    }
+
+    /// The affinity key the group's policy derives from the request (E-T20-1: the caller's
+    /// session id enters here).
+    fn affinity_for(&self, f: &Frozen<E>, group: ModelGroupId) -> Option<AffinityKey> {
+        let snapshot = self.svc.snapshot.load();
+        let policy = group_row(&snapshot, &f.principal, group)?
+            .settings
+            .as_ref()?
+            .routing
+            .affinity?;
+        let messages = E::prefix_messages(&f.req);
+        let slices: Vec<&[u8]> = messages.iter().map(Vec::as_slice).collect();
+        affinity_key(
+            policy.mode,
+            f.principal.key,
+            f.controls.session_id.as_deref(),
+            &slices,
+            policy.prefix_messages.get(),
+        )
+    }
+
+    /// The retry delay after a failure of `error.class`, or `None` when the class has no retry
+    /// left or the delay does not fit the request budget (§8.3). The random draw maps to a
+    /// jitter factor `permille / 1000` with `permille = draw mod 2001 ∈ [0, 2000]`, the full
+    /// range `next_delay` accepts.
+    fn retry_delay(
+        &self,
+        f: &Frozen<E>,
+        error: &litellm_ports::provider::UpstreamError,
+        retries: &mut BTreeMap<UpstreamErrorClass, u32>,
+    ) -> Option<Duration> {
+        let used = retries.entry(error.class).or_default();
+        let jitter = u16::try_from(self.svc.rng.draw() % 2001).unwrap_or(1000);
+        let delay = next_delay(
+            &f.policy.retry,
+            error.class,
+            *used,
+            error.retry_after,
+            jitter,
+        )?;
+        let now_ms = u64::try_from(self.svc.clock.now().as_millisecond()).unwrap_or(0);
+        if !budget_allows(now_ms, self.budget(f), delay) {
+            return None;
+        }
+        *used += 1;
+        Some(delay)
+    }
+
+    async fn pause(&self, f: &Frozen<E>, delay: Duration) -> Result<(), AppError> {
+        tokio::select! {
+            () = tokio::time::sleep(delay) => Ok(()),
+            () = f.cancel.cancelled() => Err(AppError::Cancelled),
+        }
+    }
+
+    /// The ticket and attempt index of the next attempt: the ticket admitted before routing for
+    /// attempt 0 of the requested group, a fresh admission (new operation, new reservation,
+    /// §8.3) for every other attempt.
+    async fn ticket_for(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        decision: &RouteDecision,
+        st: &mut DriveState,
+    ) -> Result<(Ticket, u16), AppError> {
+        let svc = &*self.svc;
+        match st.pre.take() {
+            Some(ticket) if target.group == f.requested.group => {
+                st.next_attempt = 1;
+                Ok((ticket, 0))
+            }
+            other => {
+                if let Some(unused) = other {
+                    svc.admission.abandon(unused).await;
+                    st.next_attempt = st.next_attempt.max(1);
+                }
+                let attempt = st.next_attempt;
+                st.next_attempt = attempt.saturating_add(1);
+                let ticket = self
+                    .admit_attempt(f, target, &decision.deployment, attempt)
+                    .await?;
+                Ok((ticket, attempt))
+            }
+        }
+    }
+
+    async fn admit_attempt(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        deployment: &DeploymentRow,
+        attempt: u16,
+    ) -> Result<Ticket, AppError> {
+        let svc = &*self.svc;
+        let snapshot = svc.snapshot.load();
+        let hard = hard_budget(&f.principal, target.group);
+        let bound = self.bound_over(
+            &snapshot,
+            &f.frozen,
+            f.price,
+            std::slice::from_ref(deployment),
+            target.captured.as_deref(),
+            hard,
+        )?;
+        let key = OperationKey {
+            request_id: f.request_id,
+            attempt_index: attempt,
+            part_index: 0,
+            slot: Slot::PRIMARY,
+        };
+        let plan = self.plan(f, target.group, Some(deployment), key, bound);
+        svc.admission
+            .admit(&f.principal, AdmissionShape::CALL, plan)
+            .await
+            .map_err(AppError::from)
+    }
+}
+
+impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
+    /// Dispatches and runs one attempt on the routed deployment. A failed upstream attempt is
+    /// settled here (§8.7.1) and reported as [`AttemptEnd::Failed`] for the retry rules; a
+    /// success is returned open so that the post-call plugins and the cache write come before
+    /// its settlement.
+    #[allow(clippy::too_many_arguments)] // one attempt's routed facts, kept apart rather than boxed
+    async fn run_attempt(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        decision: RouteDecision,
+        mut ticket: Ticket,
+        attempt: u16,
+        path: &[ModelGroupId],
+        fallback: bool,
+    ) -> Result<AttemptEnd<E>, AppError> {
+        let svc = &*self.svc;
+        let key = OperationKey {
+            request_id: f.request_id,
+            attempt_index: attempt,
+            part_index: 0,
+            slot: Slot::PRIMARY,
+        };
+        let RouteDecision {
+            deployment,
+            probe,
+            continuity_stripped,
+            in_flight,
+            ..
+        } = decision;
+        if let Some(error) = injected_fault(&f.controls, attempt) {
+            svc.admission.abandon(ticket).await;
+            return Ok(AttemptEnd::Failed {
+                error,
+                deployment: deployment.id,
+            });
+        }
+        let prepared = match self.prepare(f, &deployment, continuity_stripped).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                svc.admission.abandon(ticket).await;
+                return Err(error);
+            }
+        };
+        if f.cancel.is_cancelled() {
+            svc.admission.abandon(ticket).await;
+            return Err(AppError::Cancelled);
+        }
+        if let Err(error) = svc.admission.dispatch(&mut ticket, &[key]).await {
+            svc.admission.abandon(ticket).await;
+            return Err(error.into());
+        }
+        let started = Instant::now();
+        let upstream_cancel = CancellationToken::new();
+        f.chain
+            .during_call(std::sync::Arc::clone(&f.view), upstream_cancel.clone());
+        let result = self
+            .call_upstream(f, target, &prepared, attempt, &upstream_cancel)
+            .await;
+        let latency = started.elapsed();
+        let failure = result.as_ref().err().map(|error| AttemptFailure {
+            status: error.status,
+            class: error.class,
+        });
+        let tokens = result.as_ref().map_or(0, |(_, usage)| tokens_of(usage));
+        svc.router.observe(
+            in_flight,
+            AttemptOutcome {
+                group: target.group,
+                captured: target.captured.clone(),
+                org: f.principal.org,
+                probe,
+                latency,
+                tokens,
+                failure,
+            },
+        );
+        match result {
+            Ok((resp, usage)) => {
+                let family = prepared.family;
+                Ok(AttemptEnd::Success(Success {
+                    resp,
+                    usage,
+                    ticket,
+                    key,
+                    served: target.group,
+                    deployment,
+                    family,
+                    path: path.to_vec(),
+                    fallback,
+                }))
+            }
+            Err(error) => {
+                if upstream_cancel.is_cancelled() {
+                    self.settle_cancelled(f, target, ticket, key, &deployment)
+                        .await;
+                    return f.chain.await_during().await.map_or_else(
+                        |rejection| Err(plugin_error(rejection)),
+                        |()| Err(AppError::PluginAborted),
+                    );
+                }
+                self.settle_failed(f, target, ticket, key, &deployment, &error)
+                    .await;
+                Ok(AttemptEnd::Failed {
+                    error,
+                    deployment: deployment.id,
+                })
+            }
+        }
+    }
+
+    /// The deployment row the adapter sees (the client's `drop_params` applied), its URL and
+    /// credentials, and the request of this attempt (the opaque state a stripped continuity
+    /// constraint left behind removed, §8.3).
+    async fn prepare(
+        &self,
+        f: &Frozen<E>,
+        deployment: &DeploymentRow,
+        stripped: bool,
+    ) -> Result<Prepared<E>, AppError> {
+        let svc = &*self.svc;
+        let byok = byok(&f.controls, deployment)?;
+        let mut row = deployment.clone();
+        row.params.unsupported_params = unsupported_policy(&f.controls, deployment);
+        let base = byok
+            .as_ref()
+            .and_then(|b| b.base.clone())
+            .or_else(|| deployment_url(deployment))
+            .ok_or(AppError::Internal("the deployment has no usable url"))?;
+        let credentials = svc
+            .credentials
+            .resolve(deployment, byok.as_ref().map(|b| b.key))
+            .await?;
+        let request = if stripped {
+            svc.metrics.bridge_lossy("continuity_strip", "opaque_state");
+            let mut body = f.body.clone();
+            strip_opaque(&mut body);
+            serde_json::from_value(body).map_err(|_| AppError::Internal("request encoding"))?
+        } else {
+            f.req.clone()
+        };
+        let family = family_of(&row, &base, f.requested.captured.as_deref());
+        Ok(Prepared {
+            row,
+            base,
+            credentials,
+            request,
+            family,
+        })
+    }
+
+    async fn call_upstream(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        prepared: &Prepared<E>,
+        attempt: u16,
+        cancel: &CancellationToken,
+    ) -> Result<(E::Resp, Usage), litellm_ports::provider::UpstreamError> {
+        let svc = &*self.svc;
+        let view = DeploymentView {
+            row: &prepared.row,
+            captured_model: target.captured.as_deref(),
+            base_url: &prepared.base,
+            provider_params: &prepared.row.params.provider,
+        };
+        let span = tracing::info_span!("provider.call", attempt);
+        let call = Call {
+            request: prepared.request.clone(),
+            deployment: &view,
+            credentials: &prepared.credentials,
+            timeouts: f.policy.timeouts,
+            request_budget: f.deadline,
+            cancel: cancel.clone(),
+            span: &span,
+            attempt_index: attempt,
+            session_id: f.controls.session_id.as_deref(),
+        };
+        let invoked = svc
+            .providers
+            .get(&ProviderId(prepared.row.provider.clone()))
+            .and_then(|ports| E::invoke(ports, call));
+        match invoked {
+            Some(future) => match future.await? {
+                Outcome::Complete(resp, usage) => Ok((resp, usage)),
+                Outcome::Stream(_) => Err(internal_failure()),
+            },
+            None => Err(internal_failure()),
+        }
+    }
+
+    /// Settles an attempt that ended in an upstream failure on the ledger. The ticket is
+    /// finished either way: a settlement that cannot be confirmed is logged and left to lease
+    /// recovery, since the caller's failure handling must go on.
+    async fn settle_failed(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        ticket: Ticket,
+        key: OperationKey,
+        deployment: &DeploymentRow,
+        error: &litellm_ports::provider::UpstreamError,
+    ) {
+        let detail = llm_detail(
+            f.requested.group,
+            target.group,
+            deployment.id,
+            &deployment.provider,
+            Usage::default(),
+        );
+        let settled = async {
+            let pricing = self.pricing(f, &ticket, &key, deployment, target.captured.as_deref())?;
+            let item = failed_item(&ticket, &key, error, detail, &pricing.view())?;
+            settle_with_retries(&*self.svc.admission, ticket, vec![item], 0).await
+        }
+        .await;
+        if let Err(error) = settled {
+            tracing::error!(event = "attempt_settlement_failed", %error);
+        }
+    }
+
+    /// Settles an attempt whose upstream call a blocking plugin stopped: nothing proves that no
+    /// generation happened, so the operation stays for the evidence rules (§8.7.1).
+    async fn settle_cancelled(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        ticket: Ticket,
+        key: OperationKey,
+        deployment: &DeploymentRow,
+    ) {
+        let detail = llm_detail(
+            f.requested.group,
+            target.group,
+            deployment.id,
+            &deployment.provider,
+            Usage::default(),
+        );
+        let settled = async {
+            let pricing = self.pricing(f, &ticket, &key, deployment, target.captured.as_deref())?;
+            let op = ticket.operation(&key).ok_or(AppError::Internal(
+                "the attempt's operation was not admitted",
+            ))?;
+            let item = settle_item_for_end(op, CallEnd::NoEvidence, detail, &pricing.view())
+                .map_err(|_| AppError::Internal("the cancelled attempt cannot be settled"))?;
+            settle_with_retries(&*self.svc.admission, ticket, vec![item], 0).await
+        }
+        .await;
+        if let Err(error) = settled {
+            tracing::error!(event = "attempt_settlement_failed", %error);
+        }
+    }
+
+    fn pricing(
+        &self,
+        f: &Frozen<E>,
+        ticket: &Ticket,
+        key: &OperationKey,
+        deployment: &DeploymentRow,
+        captured: Option<&str>,
+    ) -> Result<OwnedPricing, AppError> {
+        let snapshot = self.svc.snapshot.load();
+        let entry = snapshot
+            .catalog
+            .as_deref()
+            .and_then(|catalog| catalog.entry(&upstream_model_of(deployment, captured)));
+        Ok(OwnedPricing::new(entry, event_at(ticket, key)?, f.price))
+    }
+
+    /// Steps 7–10 of a completed call: the plugin checks, the settlement (whose commit is what
+    /// lets the response go out, step 9), the cache write after the commit, and the response.
+    async fn finish(
+        &self,
+        f: Frozen<E>,
+        row: &litellm_ports::config::ModelGroupRow,
+        success: Success<E>,
+        seen: &mut Observed,
+    ) -> Result<CallResponse<E>, AppError> {
+        let svc = &*self.svc;
+        let Success {
+            resp,
+            usage,
+            ticket,
+            key,
+            served,
+            deployment,
+            family,
+            path,
+            fallback,
+        } = success;
+        let pricing = self.pricing(
+            &f,
+            &ticket,
+            &key,
+            &deployment,
+            f.requested.captured.as_deref(),
+        )?;
+        let detail = llm_detail(
+            f.requested.group,
+            served,
+            deployment.id,
+            &deployment.provider,
+            usage.clone(),
+        );
+        let op = ticket.operation(&key).ok_or(AppError::Internal(
+            "the attempt's operation was not admitted",
+        ))?;
+        let item = settle_item_for_end(op, completed(&usage), detail, &pricing.view())
+            .map_err(|_| AppError::Internal("the completed call cannot be settled"))?;
+        let cost = item.cost.total;
+        let mut headers = self.headers(&f, served, Some(deployment.id), fallback, &ticket, row);
+        headers.response_cost = cost;
+        let tokens = tokens_of(&usage);
+        let reusable =
+            serde_json::to_value(&resp).map_err(|_| AppError::Internal("response encoding"))?;
+        let final_resp = match self.after_upstream(&f, resp, &ticket).await {
+            Ok(response) => response,
+            Err(rejection) => {
+                if let Err(error) =
+                    settle_with_retries(&*svc.admission, ticket, vec![item], tokens).await
+                {
+                    tracing::error!(event = "rejected_call_settlement_failed", %error);
+                }
+                return Err(rejection);
+            }
+        };
+        let keyed = self.keyed(&f);
+        let influence = self.plugin_influence(&f);
+        let request = self.cache_request(&f, &keyed, &influence, row);
+        let controls = super::controls::cache_controls(&f.controls);
+        let commit = Box::pin(async {
+            let settled = settle_with_retries(&*svc.admission, ticket, vec![item], tokens).await?;
+            settled
+                .items
+                .iter()
+                .find(|settled| settled.op == op)
+                .map(|settled| settled.outcome)
+                .ok_or(AppError::Internal(
+                    "the settlement does not name the operation",
+                ))
+        });
+        self.store(
+            &f,
+            &request,
+            &controls,
+            &reusable,
+            &usage,
+            &deployment,
+            &path,
+            served,
+            commit,
+        )
+        .await?;
+        seen.labels = Some(self.labels(row, &deployment.provider));
+        seen.tokens_in = usage.input_uncached.saturating_add(usage.cache_read);
+        seen.tokens_out = usage.output_text.saturating_add(usage.output_reasoning);
+        seen.cost = cost.amount();
+        let body = self.wrap(&f, final_resp, &family)?;
+        Ok(CallResponse {
+            status: 200,
+            headers,
+            body: ResponseBody::Complete(body),
+        })
+    }
+
+    /// Commits the settlement and, when the result is reusable, writes it to the cache after
+    /// the commit (§8.5): complete, no replayable provider state, not a bypassed request.
+    #[allow(clippy::too_many_arguments)] // the cache entry's inputs, kept apart rather than boxed
+    async fn store(
+        &self,
+        f: &Frozen<E>,
+        request: &crate::cache::CacheRequest<'_>,
+        controls: &crate::cache::CacheControls,
+        reusable: &serde_json::Value,
+        usage: &Usage,
+        deployment: &DeploymentRow,
+        path: &[ModelGroupId],
+        served: ModelGroupId,
+        commit: futures_util::future::BoxFuture<'_, Result<SettleOutcome, AppError>>,
+    ) -> Result<SettleOutcome, AppError> {
+        if carries_opaque(reusable) {
+            return commit.await;
+        }
+        let entry = CachedResponse {
+            provenance: CacheProvenance {
+                requested_group: f.requested.group,
+                served_group: served,
+                deployment: deployment.id,
+                authorized_groups: path.to_vec(),
+            },
+            usage: usage.clone(),
+            body: reusable.clone(),
+            complete: true,
+        };
+        self.svc
+            .cache
+            .store_after_commit(&f.principal, *request, controls, &entry, commit)
+            .await
+    }
+
+    /// The response for the client: the opaque values it carries are wrapped with the sealed
+    /// provenance of the deployment family that issued them (§8.15).
+    fn wrap(&self, f: &Frozen<E>, resp: E::Resp, family: &str) -> Result<E::Resp, AppError> {
+        let mut value =
+            serde_json::to_value(&resp).map_err(|_| AppError::Internal("response encoding"))?;
+        let provenance = Provenance {
+            domain: ContinuityDomain::ProviderFamily(family.to_owned()),
+            team: f.principal.team,
+            issued_at_ms: u64::try_from(self.svc.clock.now().as_millisecond()).unwrap_or(0),
+        };
+        if !wrap_response(&*self.svc.sealer, &provenance, &mut value) {
+            return Ok(resp);
+        }
+        serde_json::from_value(value).map_err(|_| AppError::Internal("response encoding"))
+    }
+}
+
+/// What one attempt sends: the adapter's view of the deployment, its URL and credentials, and the
+/// request.
+struct Prepared<E: CallEndpoint> {
+    row: DeploymentRow,
+    base: url::Url,
+    credentials: litellm_ports::provider::ResolvedCredentials,
+    request: E::Req,
+    family: String,
+}
+
+fn family_of(row: &DeploymentRow, base: &url::Url, captured: Option<&str>) -> String {
+    signature_family(&DeploymentView {
+        row,
+        captured_model: captured,
+        base_url: base,
+        provider_params: &row.params.provider,
+    })
+}
+
+/// An adapter that has no port for the endpoint, or returned a stream for a non-streaming call.
+fn internal_failure() -> litellm_ports::provider::UpstreamError {
+    litellm_ports::provider::UpstreamError {
+        class: UpstreamErrorClass::Server,
+        status: None,
+        provider_code: None,
+        retry_after: None,
+        sent: false,
+    }
+}
