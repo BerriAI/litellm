@@ -7,6 +7,7 @@ use litellm_ports::provider::{Protocol, UpstreamError};
 
 use crate::admission::AdmissionFailure;
 use crate::auth::AuthError;
+use crate::bridge::BridgeError;
 use crate::plugins::PluginRejection;
 use crate::router::RouterError;
 
@@ -32,6 +33,9 @@ pub enum AppError {
     Upstream(#[from] UpstreamError),
     #[error(transparent)]
     Plugin(#[from] PluginRejection),
+    /// The request cannot be bridged to the target protocol (a client error).
+    #[error(transparent)]
+    Bridge(#[from] BridgeError),
     /// A blocking `during_call` plugin was stopped before its verdict, so the verdict cannot be
     /// attributed to one plugin (E-T18-1).
     #[error("a plugin check did not complete")]
@@ -62,6 +66,7 @@ impl AppError {
             | AppError::InvalidRequest { .. }
             | AppError::ModelNotFound
             | AppError::Plugin(_)
+            | AppError::Bridge(_)
             | AppError::Cancelled => true,
             AppError::Admission(failure) => failure.to_domain().is_some(),
             AppError::Routing(error) => {

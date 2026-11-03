@@ -297,7 +297,7 @@ impl AdmissionFailure {
             AdmissionFailure::PersistenceUnavailable => "persistence_unavailable",
             AdmissionFailure::NotReady => "not_ready",
             AdmissionFailure::LeaseLost => "lease_lost",
-            AdmissionFailure::Unboundable(_) => "unboundable",
+            AdmissionFailure::Unboundable(_) => "cost_unbounded",
             AdmissionFailure::InvalidPlan(_) => "invalid_plan",
         }
     }

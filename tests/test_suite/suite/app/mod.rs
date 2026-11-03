@@ -1,4 +1,4 @@
-mod admission;
+pub(crate) mod admission;
 mod auth;
 pub(crate) mod billing;
 mod bridge;
@@ -9,7 +9,7 @@ mod config_reload;
 mod credentials;
 mod end_users;
 mod identity;
-mod inference;
+pub(crate) mod inference;
 mod jobs_p2;
 mod kek_rotation;
 mod keys;

@@ -4,7 +4,7 @@
 //! failure mappings of the admission service (E-T10-1, E-T20-1). The orchestration itself is
 //! covered end to end in [`e2e`]; the live Redis failover in [`live`].
 
-pub(in crate::app) mod e2e;
+pub(crate) mod e2e;
 mod live;
 
 use std::collections::BTreeMap;
@@ -542,7 +542,7 @@ fn every_failure_has_its_p3_code() {
                 unit: "output_text",
                 reason: "missing_input",
             }),
-            "unboundable",
+            "cost_unbounded",
         ),
         (
             AdmissionFailure::InvalidPlan("x".to_owned()),
