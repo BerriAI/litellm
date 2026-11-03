@@ -3,6 +3,7 @@
 
 pub mod api_auth;
 pub mod directory;
+pub mod domains;
 pub mod local;
 pub mod login;
 pub mod providers;

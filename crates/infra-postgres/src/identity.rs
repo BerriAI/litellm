@@ -4,33 +4,43 @@
 //! `admin_audit` outbox event. Platform-level rows bump the global scope, organization-level rows
 //! that organization's. No secret passes through this module: credentials are referenced by id.
 
-use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use ipnet::IpNet;
+use jiff::Timestamp;
 use litellm_domain::authz::{Role, RoleGrant, RoleScope};
 use litellm_domain::credential::CredentialKind;
-use litellm_domain::identity::login::OrgAuthPolicy;
+use litellm_domain::identity::login::{ClaimStatus, IdentityChannel, OrgAuthPolicy};
 use litellm_domain::identity::mapping::{MappingMatch, MappingTarget, RoleSync};
 use litellm_domain::identity::provider::ProviderKind;
 use litellm_domain::identity::{AuthSettings, validate_auth_settings};
 use litellm_domain::ids::{
-    ApiKeyId, CredentialId, IdentityProviderId, JwtKeyMappingId, OrgId, ProjectId, RoleMappingId,
-    TeamId, UserId,
+    ApiKeyId, CredentialId, EmailDomainClaimId, EventId, IdentityProviderId, JwtKeyMappingId,
+    OrgId, ProjectId, RoleMappingId, TeamId, UserId, UserIdentityId,
 };
+use litellm_domain::license::limits::{LimitCounter, Limits};
+use litellm_ports::clock::IdGen;
 use litellm_ports::config::ConfigScope;
 use litellm_ports::idempotency::{IdempotencyKey, RETENTION};
 use litellm_ports::identity::{
-    CredentialRef, DirectoryRows, IdentityRepo, IdentityRepoError, JwtKeyMappingPatch,
-    JwtKeyMappingRow, MappedKey, MappingRow, NewProvider, OrgIdentityRow, ProviderMode,
-    ProviderPatch, ProviderRow,
+    ClaimRow, CredentialRef, DirectoryRows, DomainError, DomainRepo, IdentityRepo,
+    IdentityRepoError, JwtKeyMappingPatch, JwtKeyMappingRow, MappedKey, MappingRow, MergeError,
+    MergeParty, MergeReport, MergeRequest, NewClaim, NewProvider, OrgIdentityRow, PendingClaim,
+    ProviderMode, ProviderPatch, ProviderRow, UserIdentityRepo, UserIdentityRow, VerifyActor,
 };
-use litellm_ports::tenancy::AuditEntry;
+use litellm_ports::jobs::{JobError, LeaderLease};
+use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
+use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::ids::{from_uuid, to_uuid};
+use crate::ids::{from_uuid, to_uuid, ts_from_micros};
+use crate::jobs::fence;
+use crate::license::{UsageChange, adjust_usage};
 use crate::pools::PgPools;
 use crate::revision::bump;
 use crate::tenancy::{Audited, write_audit_details};
@@ -1176,4 +1186,694 @@ async fn service_account_grants(
         },
         Some(org),
     )])
+}
+
+fn domain_db(e: impl std::fmt::Display) -> DomainError {
+    DomainError::Persistence(e.to_string())
+}
+
+fn domain_fenced(e: JobError) -> DomainError {
+    match e {
+        fenced @ JobError::Fenced { .. } => DomainError::Fenced(fenced),
+        other => domain_db(other),
+    }
+}
+
+fn claim_status(name: &str) -> Result<ClaimStatus, DomainError> {
+    name.parse()
+        .map_err(|_| domain_db("unreadable org_email_domains status"))
+}
+
+fn claim_time(us: Option<i64>) -> Result<Option<Timestamp>, DomainError> {
+    us.map(ts_from_micros).transpose().map_err(domain_db)
+}
+
+async fn bump_claim_org(conn: &mut PgConnection, org: Uuid) -> Result<(), DomainError> {
+    bump(conn, &ConfigScope::Org(org_id(org)))
+        .await
+        .map(drop)
+        .map_err(domain_db)
+}
+
+async fn audit_claim(
+    conn: &mut PgConnection,
+    audit: &AuditEntry,
+    action: &str,
+    (id, org): (Uuid, Uuid),
+    details: &Value,
+) -> Result<(), DomainError> {
+    let what = Audited {
+        action,
+        target_kind: "org_email_domain",
+        target_id: EmailDomainClaimId::new(from_uuid(id)).to_string(),
+        org: Some(org_id(org)),
+        team: None,
+    };
+    write_audit_details(conn, audit, what, details)
+        .await
+        .map_err(domain_db)
+}
+
+/// Organization e-mail domain claims through the admin pool; the verification task's writes run
+/// on the jobs pool and start with [`fence`].
+#[derive(Clone)]
+pub struct PgDomainRepo {
+    admin: PgPool,
+    jobs: PgPool,
+    ids: Arc<dyn IdGen>,
+}
+
+impl PgDomainRepo {
+    pub fn new(pools: &PgPools, ids: Arc<dyn IdGen>) -> PgDomainRepo {
+        PgDomainRepo {
+            admin: pools.admin().clone(),
+            jobs: pools.jobs().clone(),
+            ids,
+        }
+    }
+
+    fn system_audit(&self, lease: &LeaderLease) -> AuditEntry {
+        AuditEntry {
+            id: EventId::new(self.ids.ulid()),
+            actor_kind: AuditActorKind::System,
+            actor_id: lease.job.0.to_owned(),
+        }
+    }
+
+    async fn select(
+        &self,
+        id: Option<Uuid>,
+        org: Option<Uuid>,
+    ) -> Result<Vec<ClaimRow>, DomainError> {
+        sqlx::query!(
+            r#"SELECT id, domain, org_id, status, requested_by_user_id, challenge_token, verified_by,
+                      (extract(epoch from verified_at) * 1000000)::bigint AS verified_us,
+                      (extract(epoch from last_checked_at) * 1000000)::bigint AS checked_us
+                 FROM org_email_domains
+                WHERE ($1::uuid IS NULL OR id = $1) AND ($2::uuid IS NULL OR org_id = $2)
+                ORDER BY created_at, id"#,
+            id,
+            org
+        )
+        .fetch_all(&self.admin)
+        .await
+        .map_err(domain_db)?
+        .into_iter()
+        .map(|r| {
+            let status = claim_status(&r.status)?;
+            Ok(ClaimRow {
+                id: EmailDomainClaimId::new(from_uuid(r.id)),
+                org: org_id(r.org_id),
+                domain: r.domain,
+                status,
+                requested_by: r
+                    .requested_by_user_id
+                    .map(|u| UserId::new(from_uuid(u))),
+                verified_at: claim_time(r.verified_us)?,
+                verified_by: r.verified_by,
+                last_checked_at: claim_time(r.checked_us)?,
+                challenge_token: (status == ClaimStatus::Pending)
+                    .then(|| SecretValue::new(r.challenge_token)),
+            })
+        })
+        .collect()
+    }
+}
+
+impl DomainRepo for PgDomainRepo {
+    async fn claim(
+        &self,
+        audit: &AuditEntry,
+        claim: &NewClaim,
+    ) -> Result<EmailDomainClaimId, DomainError> {
+        let mut tx = self.admin.begin().await.map_err(domain_db)?;
+        let inserted = sqlx::query!(
+            "INSERT INTO org_email_domains
+               (id, domain, org_id, status, challenge_token, requested_by_user_id)
+             SELECT $1, $2, o.id, 'pending', $4, $5
+               FROM organizations o WHERE o.id = $3 AND o.deleted_at IS NULL",
+            to_uuid(claim.id.ulid()),
+            claim.domain,
+            to_uuid(claim.org.ulid()),
+            claim.challenge_token.expose(),
+            opt_uuid(claim.requested_by, |u| u.ulid())
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| match e.as_database_error() {
+            Some(d) if d.code().as_deref() == Some("23505") => DomainError::AlreadyClaimed,
+            Some(d) if d.code().as_deref() == Some("23514") => DomainError::Invalid,
+            _ => domain_db(e),
+        })?;
+        if inserted.rows_affected() == 0 {
+            return Err(DomainError::NotFound);
+        }
+        let details = json!({ "domain": claim.domain, "org": claim.org.to_string() });
+        let ids = (to_uuid(claim.id.ulid()), to_uuid(claim.org.ulid()));
+        audit_claim(&mut tx, audit, "email_domain.claim", ids, &details).await?;
+        tx.commit().await.map_err(domain_db)?;
+        Ok(claim.id)
+    }
+
+    async fn get(&self, id: EmailDomainClaimId) -> Result<ClaimRow, DomainError> {
+        self.select(Some(to_uuid(id.ulid())), None)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(DomainError::NotFound)
+    }
+
+    async fn list(&self, org: Option<OrgId>) -> Result<Vec<ClaimRow>, DomainError> {
+        self.select(None, opt_uuid(org, |o| o.ulid())).await
+    }
+
+    async fn pending(&self, limit: u32) -> Result<Vec<PendingClaim>, DomainError> {
+        Ok(sqlx::query!(
+            "SELECT id, org_id, domain, challenge_token FROM org_email_domains
+              WHERE status = 'pending'
+              ORDER BY COALESCE(last_checked_at, created_at), id LIMIT $1",
+            i64::from(limit)
+        )
+        .fetch_all(&self.jobs)
+        .await
+        .map_err(domain_db)?
+        .into_iter()
+        .map(|r| PendingClaim {
+            id: EmailDomainClaimId::new(from_uuid(r.id)),
+            org: org_id(r.org_id),
+            domain: r.domain,
+            challenge_token: SecretValue::new(r.challenge_token),
+        })
+        .collect())
+    }
+
+    async fn mark_verified(
+        &self,
+        actor: VerifyActor<'_>,
+        id: EmailDomainClaimId,
+    ) -> Result<(), DomainError> {
+        let (pool, verified_by, audit) = match actor {
+            VerifyActor::Lease(lease) => (&self.jobs, "dns".to_owned(), self.system_audit(lease)),
+            VerifyActor::Dns(audit) => (&self.admin, "dns".to_owned(), audit.clone()),
+            VerifyActor::Manual(audit) => (
+                &self.admin,
+                format!("manual:{}", audit.actor_id),
+                audit.clone(),
+            ),
+        };
+        let mut tx = pool.begin().await.map_err(domain_db)?;
+        if let VerifyActor::Lease(lease) = actor {
+            fence(&mut tx, lease).await.map_err(domain_fenced)?;
+        }
+        let claim = to_uuid(id.ulid());
+        let row = sqlx::query!(
+            "UPDATE org_email_domains
+                SET status = 'verified', verified_at = now(), verified_by = $2,
+                    last_checked_at = now()
+              WHERE id = $1 AND status = 'pending'
+          RETURNING org_id, domain",
+            claim,
+            verified_by
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(domain_db)?
+        .ok_or(DomainError::NotFound)?;
+        bump_claim_org(&mut tx, row.org_id).await?;
+        let details = json!({ "domain": row.domain, "verified_by": verified_by });
+        audit_claim(
+            &mut tx,
+            &audit,
+            "email_domain.verify",
+            (claim, row.org_id),
+            &details,
+        )
+        .await?;
+        tx.commit().await.map_err(domain_db)
+    }
+
+    async fn mark_checked(
+        &self,
+        lease: &LeaderLease,
+        id: EmailDomainClaimId,
+    ) -> Result<(), DomainError> {
+        let mut tx = self.jobs.begin().await.map_err(domain_db)?;
+        fence(&mut tx, lease).await.map_err(domain_fenced)?;
+        sqlx::query!(
+            "UPDATE org_email_domains SET last_checked_at = now()
+              WHERE id = $1 AND status = 'pending'",
+            to_uuid(id.ulid())
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(domain_db)?;
+        tx.commit().await.map_err(domain_db)
+    }
+
+    async fn revoke(&self, audit: &AuditEntry, id: EmailDomainClaimId) -> Result<(), DomainError> {
+        let mut tx = self.admin.begin().await.map_err(domain_db)?;
+        let claim = to_uuid(id.ulid());
+        let row = sqlx::query!(
+            "UPDATE org_email_domains SET status = 'revoked'
+              WHERE id = $1 AND status <> 'revoked' RETURNING org_id, domain",
+            claim
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(domain_db)?
+        .ok_or(DomainError::NotFound)?;
+        bump_claim_org(&mut tx, row.org_id).await?;
+        let details = json!({ "domain": row.domain });
+        audit_claim(
+            &mut tx,
+            audit,
+            "email_domain.revoke",
+            (claim, row.org_id),
+            &details,
+        )
+        .await?;
+        tx.commit().await.map_err(domain_db)
+    }
+}
+
+fn merge_db(e: impl std::fmt::Display) -> MergeError {
+    MergeError::Persistence(e.to_string())
+}
+
+fn release_error(e: impl std::fmt::Display) -> IdentityRepoError {
+    IdentityRepoError::Persistence(e.to_string())
+}
+
+/// Identity links and account merges through the admin pool.
+#[derive(Debug, Clone)]
+pub struct PgUserIdentityRepo {
+    pool: PgPool,
+}
+
+impl PgUserIdentityRepo {
+    pub fn new(pools: &PgPools) -> PgUserIdentityRepo {
+        PgUserIdentityRepo {
+            pool: pools.admin().clone(),
+        }
+    }
+
+    async fn select(
+        &self,
+        id: Option<Uuid>,
+        user: Option<Uuid>,
+        org: Option<Uuid>,
+    ) -> Result<Vec<UserIdentityRow>, IdentityRepoError> {
+        let rows = sqlx::query!(
+            r#"SELECT i.id, i.user_id, i.provider_id, p.owner_org, i.subject, i.channel, i.linked_by,
+                      (extract(epoch from i.linked_at) * 1000000)::bigint AS "linked_us!",
+                      (extract(epoch from i.last_login_at) * 1000000)::bigint AS last_us
+                 FROM user_identities i JOIN identity_providers p ON p.id = i.provider_id
+                WHERE ($1::uuid IS NULL OR i.id = $1) AND ($2::uuid IS NULL OR i.user_id = $2)
+                  AND ($3::uuid IS NULL OR p.owner_org = $3)
+                ORDER BY i.linked_at, i.id"#,
+            id,
+            user,
+            org
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(persistence)?;
+        let mut conn = self.pool.acquire().await.map_err(persistence)?;
+        let mut grants = BTreeMap::new();
+        for owner in rows.iter().map(|r| r.user_id) {
+            if let Entry::Vacant(slot) = grants.entry(owner) {
+                slot.insert(user_grants(&mut conn, owner).await?);
+            }
+        }
+        rows.into_iter()
+            .map(|r| {
+                Ok(UserIdentityRow {
+                    id: UserIdentityId::new(from_uuid(r.id)),
+                    user: UserId::new(from_uuid(r.user_id)),
+                    provider: provider_id(r.provider_id),
+                    provider_owner_org: r.owner_org.map(org_id),
+                    subject: r.subject,
+                    channel: parse("channel", &r.channel)?,
+                    linked_at: ts_from_micros(r.linked_us).map_err(persistence)?,
+                    linked_by: r.linked_by,
+                    last_login_at: r
+                        .last_us
+                        .map(ts_from_micros)
+                        .transpose()
+                        .map_err(persistence)?,
+                    owner_grants: grants.get(&r.user_id).cloned().unwrap_or_default(),
+                })
+            })
+            .collect()
+    }
+}
+
+/// Whether `user` has a link on a controlled channel (they count as `idp_users`).
+async fn has_controlled_link(conn: &mut PgConnection, user: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM user_identities
+                           WHERE user_id = $1
+                             AND channel IN ('saml','org_idp','scim','jwt','custom_sso')) AS "controlled!""#,
+        user
+    )
+    .fetch_one(conn)
+    .await
+}
+
+impl UserIdentityRepo for PgUserIdentityRepo {
+    async fn list(
+        &self,
+        user: Option<UserId>,
+        org: Option<OrgId>,
+    ) -> Result<Vec<UserIdentityRow>, IdentityRepoError> {
+        self.select(
+            None,
+            opt_uuid(user, |u| u.ulid()),
+            opt_uuid(org, |o| o.ulid()),
+        )
+        .await
+    }
+
+    async fn get(&self, id: UserIdentityId) -> Result<UserIdentityRow, IdentityRepoError> {
+        self.select(Some(to_uuid(id.ulid())), None, None)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(IdentityRepoError::NotFound)
+    }
+
+    async fn unlink(
+        &self,
+        audit: &AuditEntry,
+        id: UserIdentityId,
+        user: UserId,
+        limits: Option<&Limits>,
+    ) -> Result<(), IdentityRepoError> {
+        let mut tx = begin(&self.pool).await?;
+        let owner = to_uuid(user.ulid());
+        let status = sqlx::query_scalar!(
+            "SELECT status FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+            owner
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(IdentityRepoError::NotFound)?;
+        let removed = sqlx::query!(
+            "DELETE FROM user_identities WHERE id = $1 AND user_id = $2
+         RETURNING provider_id, channel",
+            to_uuid(id.ulid()),
+            owner
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(IdentityRepoError::NotFound)?;
+        sqlx::query!(
+            "UPDATE users SET session_epoch = session_epoch + 1, version = version + 1,
+                              updated_at = now()
+              WHERE id = $1",
+            owner
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(persistence)?;
+        let channel: IdentityChannel = parse("channel", &removed.channel)?;
+        let counted = channel.controlled() && status == "active";
+        if counted
+            && !has_controlled_link(&mut tx, owner)
+                .await
+                .map_err(persistence)?
+        {
+            let change = UsageChange::Release {
+                counters: &[LimitCounter::IdpUsers],
+                limits,
+            };
+            adjust_usage(&mut tx, change).await.map_err(release_error)?;
+        }
+        let details = json!({
+            "user": user.to_string(),
+            "provider": provider_id(removed.provider_id).to_string(),
+            "channel": removed.channel,
+        });
+        record(
+            &mut tx,
+            audit,
+            "identity.unlink",
+            "user_identity",
+            id.to_string(),
+            None,
+            &details,
+        )
+        .await?;
+        commit(tx).await
+    }
+
+    async fn merge_party(&self, user: UserId) -> Result<MergeParty, MergeError> {
+        let id = to_uuid(user.ulid());
+        let row = sqlx::query!(
+            "SELECT status, home_org_id, platform_role FROM users
+              WHERE id = $1 AND deleted_at IS NULL",
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(merge_db)?
+        .ok_or(MergeError::NotFound)?;
+        let mut conn = self.pool.acquire().await.map_err(merge_db)?;
+        let held = user_grants(&mut conn, id).await.map_err(merge_db)?;
+        Ok(MergeParty {
+            id: user,
+            status: row.status.parse().map_err(merge_db)?,
+            home_org: row.home_org_id.map(org_id),
+            has_platform_role: row.platform_role.is_some(),
+            held,
+        })
+    }
+
+    async fn merge(
+        &self,
+        audit: &AuditEntry,
+        req: &MergeRequest,
+    ) -> Result<MergeReport, MergeError> {
+        if req.from == req.into {
+            return Err(MergeError::SameUser);
+        }
+        let mut tx = self.pool.begin().await.map_err(merge_db)?;
+        let (from, into) = (to_uuid(req.from.ulid()), to_uuid(req.into.ulid()));
+        let home = lock_parties(&mut tx, from, into, req.org).await?;
+        let from_counted = has_controlled_link(&mut tx, from).await.map_err(merge_db)?;
+        let into_counted = has_controlled_link(&mut tx, into).await.map_err(merge_db)?;
+        let identities = sqlx::query!(
+            "UPDATE user_identities SET user_id = $2 WHERE user_id = $1",
+            from,
+            into
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(merge_db)?
+        .rows_affected();
+        let (memberships_moved, memberships_dropped, mut touched) =
+            move_memberships(&mut tx, from, into).await?;
+        let key_orgs = sqlx::query_scalar!(
+            "UPDATE api_keys SET owner_user_id = $2, version = version + 1, updated_at = now()
+              WHERE owner_user_id = $1 RETURNING org_id",
+            from,
+            into
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(merge_db)?;
+        touched.extend(key_orgs.iter().copied().map(org_id));
+        touched.extend(home);
+        sqlx::query!(
+            "UPDATE users
+                SET status = CASE WHEN id = $1 THEN 'disabled' ELSE status END,
+                    session_epoch = session_epoch + 1, version = version + 1, updated_at = now()
+              WHERE id = ANY($2)",
+            from,
+            &[from, into][..]
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(merge_db)?;
+        let counters = if from_counted && into_counted {
+            vec![LimitCounter::Users, LimitCounter::IdpUsers]
+        } else {
+            vec![LimitCounter::Users]
+        };
+        let release = UsageChange::Release {
+            counters: &counters,
+            limits: req.limits.as_ref(),
+        };
+        adjust_usage(&mut tx, release).await.map_err(merge_db)?;
+        for org in &touched {
+            bump(&mut tx, &ConfigScope::Org(*org))
+                .await
+                .map_err(merge_db)?;
+        }
+        let report = MergeReport {
+            identities,
+            memberships_moved,
+            memberships_dropped,
+            keys: u64::try_from(key_orgs.len()).map_err(merge_db)?,
+        };
+        audit_merge(&mut tx, audit, req, home, &report).await?;
+        tx.commit().await.map_err(merge_db)?;
+        Ok(report)
+    }
+}
+
+/// Locks both users in id order and re-checks the merge rules on the locked rows. Returns the
+/// organization both are homed in.
+async fn lock_parties(
+    conn: &mut PgConnection,
+    from: Uuid,
+    into: Uuid,
+    authorized_org: Option<OrgId>,
+) -> Result<Option<OrgId>, MergeError> {
+    let rows = sqlx::query!(
+        "SELECT id, status, home_org_id, platform_role FROM users
+          WHERE id = ANY($1) AND deleted_at IS NULL ORDER BY id FOR UPDATE",
+        &[from, into][..]
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(merge_db)?;
+    let find = |id: Uuid| rows.iter().find(|r| r.id == id).ok_or(MergeError::NotFound);
+    let (source, target) = (find(from)?, find(into)?);
+    if source.platform_role.is_some() || target.platform_role.is_some() {
+        return Err(MergeError::PlatformRole);
+    }
+    if source.status != "active" || target.status != "active" {
+        return Err(MergeError::Inactive);
+    }
+    if source.home_org_id != target.home_org_id {
+        return Err(MergeError::CrossOrg);
+    }
+    let home = source.home_org_id.map(org_id);
+    if home != authorized_org {
+        return Err(MergeError::Conflict);
+    }
+    if let Some(org) = source.home_org_id {
+        let outside = sqlx::query_scalar!(
+            r#"SELECT (EXISTS (SELECT 1 FROM memberships
+                                WHERE user_id = ANY($1) AND org_id <> $2)
+                    OR EXISTS (SELECT 1 FROM api_keys
+                                WHERE owner_user_id = ANY($1) AND org_id <> $2)) AS "outside!""#,
+            &[from, into][..],
+            org
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(merge_db)?;
+        if outside {
+            return Err(MergeError::CrossOrg);
+        }
+    }
+    Ok(home)
+}
+
+/// Moves the memberships of `from` to `into`. Where both hold the same membership the higher
+/// role stays and the other row is deleted. Returns the rows moved, the rows dropped and the
+/// organizations touched.
+async fn move_memberships(
+    conn: &mut PgConnection,
+    from: Uuid,
+    into: Uuid,
+) -> Result<(u64, u64, BTreeSet<OrgId>), MergeError> {
+    let rows = sqlx::query!(
+        "SELECT id, user_id, org_id, team_id, project_id, role FROM memberships
+          WHERE user_id = ANY($1)",
+        &[from, into][..]
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(merge_db)?;
+    let key = |m: &(Uuid, Uuid, Option<Uuid>, Option<Uuid>)| (m.1, m.2, m.3);
+    let held_by = |user: Uuid| {
+        rows.iter()
+            .filter(move |r| r.user_id == user)
+            .map(|r| {
+                Ok((
+                    (r.id, r.org_id, r.team_id, r.project_id),
+                    Role::from_str(&r.role).map_err(merge_db)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, MergeError>>()
+    };
+    let (source, target) = (held_by(from)?, held_by(into)?);
+    let mut keep = Vec::new();
+    let mut drop_ids = Vec::new();
+    for (row, role) in &source {
+        match target.iter().find(|(other, _)| key(other) == key(row)) {
+            Some((other, other_role)) if role < other_role => {
+                drop_ids.push(other.0);
+                keep.push(row.0);
+            }
+            Some(_) => drop_ids.push(row.0),
+            None => keep.push(row.0),
+        }
+    }
+    sqlx::query!("DELETE FROM memberships WHERE id = ANY($1)", &drop_ids)
+        .execute(&mut *conn)
+        .await
+        .map_err(merge_db)?;
+    sqlx::query!(
+        "UPDATE memberships SET user_id = $2, version = version + 1, updated_at = now()
+          WHERE id = ANY($1)",
+        &keep,
+        into
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(merge_db)?;
+    let touched = rows.iter().map(|r| org_id(r.org_id)).collect();
+    Ok((
+        u64::try_from(keep.len()).map_err(merge_db)?,
+        u64::try_from(drop_ids.len()).map_err(merge_db)?,
+        touched,
+    ))
+}
+
+/// One audit row for the surviving user and one for the absorbed one, each naming both.
+async fn audit_merge(
+    conn: &mut PgConnection,
+    audit: &AuditEntry,
+    req: &MergeRequest,
+    org: Option<OrgId>,
+    report: &MergeReport,
+) -> Result<(), MergeError> {
+    let details = json!({
+        "from": req.from.to_string(),
+        "into": req.into.to_string(),
+        "identities": report.identities,
+        "memberships_moved": report.memberships_moved,
+        "memberships_dropped": report.memberships_dropped,
+        "keys": report.keys,
+    });
+    let survivor = Audited {
+        action: "identity.merge",
+        target_kind: "user",
+        target_id: req.into.to_string(),
+        org,
+        team: None,
+    };
+    write_audit_details(conn, audit, survivor, &details)
+        .await
+        .map_err(merge_db)?;
+    let absorbed = Audited {
+        action: "identity.merge_source",
+        target_kind: "user",
+        target_id: req.from.to_string(),
+        org,
+        team: None,
+    };
+    let source_audit = AuditEntry {
+        id: req.source_audit,
+        ..audit.clone()
+    };
+    write_audit_details(conn, &source_audit, absorbed, &details)
+        .await
+        .map_err(merge_db)
 }

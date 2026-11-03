@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE users SET session_epoch = session_epoch + 1, version = version + 1,\n                              updated_at = now()\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e04b18a5af29d219172e4b3901d498ff1dbe330429dacf35dcc965be0bfbd87c"
+}
