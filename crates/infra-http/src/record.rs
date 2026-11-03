@@ -647,10 +647,13 @@ fn parse_disposition(headers: &str) -> Disposition {
 
 /// One multipart part (`\r\n<headers>\r\n\r\n<content>\r\n`): content is replaced when a name is a
 /// credential, even on a file part. Otherwise file parts are kept, and text parts are kept only
-/// when the name is resolved (missing or `name*` redacts). A part without a header separator is
-/// redacted whole. The failure direction is always redaction.
+/// when the name is resolved (missing or `name*` redacts). A part without a header separator, and
+/// an epilogue after the closing `--`, is redacted whole. The failure direction is always redaction.
 fn redact_part(part: &[u8]) -> Vec<u8> {
-    if part.starts_with(b"--") {
+    if part
+        .strip_prefix(b"--")
+        .is_some_and(|rest| rest.iter().all(u8::is_ascii_whitespace))
+    {
         return part.to_vec();
     }
     let Some(split) = part.windows(4).position(|w| w == b"\r\n\r\n") else {

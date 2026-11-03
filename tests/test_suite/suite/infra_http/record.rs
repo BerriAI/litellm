@@ -374,3 +374,13 @@ async fn multipart_other_file_parts_are_kept() {
     let (text, _) = record_multipart(vec![part]).await;
     assert!(text.contains("RIFFwavbytes"));
 }
+
+#[tokio::test]
+async fn multipart_epilogue_after_the_closing_delimiter_is_redacted() {
+    let body = b"--BOUND\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nfine-tune\r\n\
+                 --BOUND--\r\nclient_secret=epilogue-secret-e8"
+        .to_vec();
+    let (text, _) = record_post("multipart/form-data; boundary=BOUND", body).await;
+    assert!(!text.contains("epilogue-secret-e8"));
+    assert!(text.contains("fine-tune"));
+}
