@@ -1,4 +1,4 @@
-# ADR 023: SAML 验签改走纯 Rust（`bergshamra` 加网关自有协议层），V1 不支持加密断言
+# ADR 034: SAML 验签改走纯 Rust（`bergshamra` 加网关自有协议层），V1 不支持加密断言
 
 Supersedes: adr_009（SAML 库选择：`samael` 加 `xmlsec` feature）
 
@@ -152,4 +152,4 @@ xmlsec1 只存在于该测试作业的容器里，不链接进任何构建产物
 - V1 不支持加密断言（已知缺口，附录 A 登记），部分企业 IdP 需要改配置
 - 依赖树里同时存在两版 `rsa` 与 `crypto-bigint`，由 `kryptering` 驱动，升级不由我们控制
 - Task 21 开始前有四项入口条件要补做，其中任何一项失败都可能触发回退
-- 本 ADR 取代 `adr_009`：`adr_009` 的 Status 改为 `Superseded by ADR 023`，其正文作为历史保留，其中的 10 项防御编号在本 ADR 中沿用
+- 本 ADR 取代 `adr_009`：`adr_009` 的 Status 改为 `Superseded by ADR 034`，其正文作为历史保留，其中的 10 项防御编号在本 ADR 中沿用
