@@ -11,6 +11,7 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use litellm_domain::ids::{EventId, LicenseId};
 use litellm_domain::license::clock::{is_rollback, startup_high_water, t_eval};
+use litellm_domain::license::limits::{Limits, UsageAfter, over_limit};
 use litellm_domain::state::license::LicenseState;
 use litellm_ports::clock::IdGen;
 use litellm_ports::config::ConfigScope;
@@ -775,6 +776,59 @@ impl LicenseRepo for PgLicenseRepo {
         } else {
             RecordOutcome::Unchanged
         })
+    }
+
+    async fn clear_over_limit(
+        &self,
+        lease: &LeaderLease,
+        limits: &Limits,
+    ) -> Result<bool, LicenseRepoError> {
+        let mut tx = self.jobs.begin().await.map_err(db)?;
+        fence(&mut tx, lease).await.map_err(fenced)?;
+        let names = CORE_COUNTERS.map(str::to_owned);
+        let usage = sqlx::query!(
+            "SELECT name, value FROM license_usage WHERE name = ANY($1) ORDER BY name FOR UPDATE",
+            names.as_slice()
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?
+        .into_iter()
+        .map(|r| Ok((r.name, to_u64(r.value, "license_usage.value")?)))
+        .collect::<Result<BTreeMap<String, u64>, LicenseRepoError>>()?;
+        let set = sqlx::query_scalar!(
+            r#"SELECT over_limit_since IS NOT NULL AS "set!" FROM license_state WHERE id = 1 FOR UPDATE"#
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        if !set {
+            return Ok(false);
+        }
+        let value = |counter: &str| {
+            usage
+                .get(counter)
+                .copied()
+                .ok_or_else(|| db(format!("license_usage row `{counter}` is missing")))
+        };
+        let after = UsageAfter {
+            users: value("users")?,
+            orgs: value("orgs")?,
+            teams: value("teams")?,
+            idp_users: value("idp_users")?,
+            auto_router: BTreeMap::new(),
+        };
+        if over_limit(&after, limits) {
+            return Ok(false);
+        }
+        sqlx::query!(
+            "UPDATE license_state SET over_limit_since = NULL, updated_at = now() WHERE id = 1"
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(true)
     }
 
     async fn reconcile_usage(

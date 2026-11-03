@@ -4,12 +4,14 @@
 
 mod evaluator;
 mod gate;
+mod jobs;
 mod service;
 
 pub use evaluator::{LicenseEvaluator, LicenseHandle, LicenseSummary, LicenseWriter, Published};
 pub use gate::{
     Gate, GateCounters, GatedConfigEntry, GatedConfigSource, GatedObject, RuntimeDecision,
 };
+pub use jobs::{LicenseClockTick, LicenseStateRecord, LicenseUsageReconcile};
 pub use service::{ImportReport, ImportStatus, LicenseService, LicenseView};
 
 use litellm_domain::ids::LicenseId;

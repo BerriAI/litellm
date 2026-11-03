@@ -10,6 +10,7 @@ use litellm_domain::license::clock;
 use litellm_domain::license::document::{DocError, ParsedLicense, ParsedSrl};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::WriteClass;
+use litellm_domain::license::limits::Limits;
 use litellm_domain::state::license::LicenseState;
 use uuid::Uuid;
 
@@ -374,6 +375,14 @@ pub trait LicenseRepo: Send + Sync {
         lease: &LeaderLease,
         rec: &StateRecord,
     ) -> impl Future<Output = Result<RecordOutcome, LicenseRepoError>> + Send;
+
+    /// Fenced: clears `over_limit_since` when it is set and no core counter is above `limits`
+    /// (§8.17.9), judged on the locked usage rows. `true` when it was cleared.
+    fn clear_over_limit(
+        &self,
+        lease: &LeaderLease,
+        limits: &Limits,
+    ) -> impl Future<Output = Result<bool, LicenseRepoError>> + Send;
 
     /// Fenced: recounts the core usage counters (D41), corrects the drifted ones and alerts
     /// `license_usage_drift` for each.
