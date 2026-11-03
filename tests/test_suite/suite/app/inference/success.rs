@@ -539,3 +539,156 @@ async fn byok_bases_are_held_to_the_allowed_origins_and_cache_controls_pass() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_reload_mid_call_does_not_change_the_pricing_snapshot() {
+    bounded(async {
+        let mut rig = Rig::open("inf_reload_price", Setup::default()).await;
+        stubbed(&mut rig, "frozen").await;
+        let cost = expected_cost(&rig);
+        assert!(cost > Money::ZERO);
+        rig.stub.pause.store(true, Ordering::SeqCst);
+        let call = rig.call(chat("frozen"), &[]);
+        let reload = async {
+            rig.stub.entered.notified().await;
+            // the live snapshot no longer prices the model at all
+            rig.swap_catalog_without(PRICED_MODEL).await;
+            rig.stub.release.notify_one();
+        };
+        let (response, ()) = tokio::join!(call, reload);
+        let response = response.unwrap();
+        assert_eq!(
+            response.headers.response_cost, cost,
+            "priced under the snapshot the call froze, not the one loaded since"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_call_that_cannot_be_priced_is_settled_uncertain_not_left_dispatched() {
+    bounded(async {
+        let mut rig = Rig::open("inf_unpriceable", Setup::default()).await;
+        stubbed(&mut rig, "extreme").await;
+        rig.stub.overflow.store(true, Ordering::SeqCst);
+        let outcome = rig.call(chat("extreme"), &[]).await;
+        assert!(matches!(outcome, Err(AppError::Internal(_))), "{outcome:?}");
+        assert_eq!(
+            rig.stack.in_state("dispatched").await,
+            0,
+            "not left to lease recovery"
+        );
+        assert_eq!(
+            rig.stack.in_state("uncertain").await,
+            1,
+            "paid for, amount unknown"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_frozen_request_keeps_no_litellm_object_or_request_key() {
+    bounded(async {
+        let mut rig = Rig::open("inf_raw", Setup::default()).await;
+        byok_capability(&rig);
+        let group = rig
+            .group("clean", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        rig.deployment_with(group, STUB, closed_base(), PRICED_MODEL, &opt_in())
+            .await;
+        rig.publish().await;
+        rig.call(
+            serde_json::json!({"model": "clean", "max_tokens": 77_000_000u64,
+                               "messages": [{"role": "user", "content": "hi"}],
+                               "litellm": {"credentials": {"api_key": "caller-secret-key"},
+                                           "spend_metadata": {"a": 1}}}),
+            &[],
+        )
+        .await
+        .unwrap();
+        let raws = rig.stub.raws.lock().unwrap().clone();
+        assert!(!raws.is_empty());
+        for raw in raws {
+            let text = String::from_utf8_lossy(&raw).to_string();
+            assert!(
+                !text.contains("litellm") && !text.contains("caller-secret-key"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("77000000"),
+                "the loose cap must not survive: {text}"
+            );
+        }
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_blocking_plugin_that_stops_the_upstream_settles_the_attempt_uncertain() {
+    bounded(async {
+        use litellm_test_suite::faults::{Fault, FaultProxy};
+        use litellm_test_suite::http_fixture::HttpFixture;
+        let mut rig = Rig::open_full(
+            "inf_cancelled",
+            Setup::default(),
+            false,
+            vec![binding(Edit::RejectDuring)],
+        )
+        .await;
+        let group = rig
+            .group("halted", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        let upstream = HttpFixture::start(None).await.unwrap();
+        let slow = FaultProxy::start(
+            format!("127.0.0.1:{}", upstream.port()).parse().unwrap(),
+            Fault::DelayFirstByte(Duration::from_millis(1_500)),
+        )
+        .await
+        .unwrap();
+        rig.deployment(
+            group,
+            "mistral",
+            base_of(slow.addr()),
+            "mistral-small-latest",
+        )
+        .await;
+        rig.publish().await;
+        let outcome = rig
+            .call(
+                serde_json::json!({"model": "halted", "max_tokens": 5,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "litellm": {"num_retries": 0, "disable_fallbacks": true}}),
+                &[],
+            )
+            .await;
+        assert!(
+            matches!(
+                &outcome,
+                Err(AppError::Plugin(
+                    litellm_app::plugins::PluginRejection::Rejected { status: 451, .. }
+                ))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(rig.stack.in_state("dispatched").await, 0);
+        assert_eq!(
+            rig.stack.in_state("uncertain").await,
+            1,
+            "a stopped call proves nothing"
+        );
+        assert!(
+            rig.events().await.is_empty(),
+            "an uncertain operation has no usage event yet"
+        );
+        rig.close().await;
+    })
+    .await;
+}
