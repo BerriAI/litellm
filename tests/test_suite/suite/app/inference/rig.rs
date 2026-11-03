@@ -111,7 +111,7 @@ impl CredentialResolver for Keys {
         request_key: Option<&'a SecretValue>,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, AppError>> {
         let key = request_key.map_or_else(|| SecretValue::new(PROVIDER_KEY), Clone::clone);
-        let credentials = if deployment.provider == STUB {
+        let credentials = if deployment.provider == STUB || deployment.provider == STUB_MESSAGES {
             Some(ResolvedCredentials::None)
         } else {
             self.0
@@ -379,6 +379,7 @@ pub(in crate::app) struct Rig {
     pub(in crate::app) pipe: Pipe,
     pub(in crate::app) svc: Arc<PipelineServices<Api>>,
     pub(in crate::app) stub: Arc<StubChat>,
+    pub(in crate::app) stub_messages: Arc<StubMessages>,
     pub(in crate::app) cache_slot: Arc<Mutex<Option<CachedResponse>>>,
     pub(in crate::app) cache_reuse: Arc<AtomicBool>,
     pub(in crate::app) settle_retries: Arc<AtomicU64>,
@@ -467,11 +468,12 @@ impl Rig {
         });
         let clock = Arc::new(SystemClock);
         let stub = Arc::new(StubChat::default());
+        let stub_messages = Arc::new(StubMessages::default());
         let providers = Arc::new(
             ProviderRegistry::new(
                 IDS.map(|id| adapter(id, &handle).ports())
                     .into_iter()
-                    .chain([stub.ports()]),
+                    .chain([stub.ports(), stub_messages.ports()]),
             )
             .unwrap(),
         );
@@ -559,6 +561,7 @@ impl Rig {
             svc,
             sealer,
             stub,
+            stub_messages,
             cache_slot,
             cache_reuse,
             settle_retries,
@@ -1223,5 +1226,104 @@ impl Rig {
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+}
+
+/// The provider id of [`StubMessages`].
+pub(in crate::app) const STUB_MESSAGES: &str = "stubmessages";
+
+/// A typed `MessagesProvider` injected through the port (same D2 exception as [`StubChat`]): it
+/// yields the stream events a test scripts, only to drive the repository's commit point,
+/// settlement and ending for the Messages protocol. It imitates no provider's bytes.
+#[derive(Default)]
+pub(in crate::app) struct StubMessages {
+    pub(in crate::app) calls: AtomicUsize,
+    pub(in crate::app) scripts: Mutex<VecDeque<Vec<Scripted>>>,
+}
+
+impl StubMessages {
+    fn ports(self: &Arc<StubMessages>) -> litellm_ports::provider::ProviderPorts {
+        litellm_ports::provider::ProviderPorts {
+            chat: None,
+            messages: Some(Arc::clone(self) as Arc<dyn litellm_ports::provider::MessagesProvider>),
+            responses: None,
+            completions: None,
+            embeddings: None,
+            count_tokens: None,
+            models: None,
+            bound: Arc::clone(self) as Arc<dyn litellm_ports::provider::CostBoundProvider>,
+        }
+    }
+}
+
+impl litellm_ports::provider::Provider for StubMessages {
+    fn id(&self) -> litellm_ports::provider::ProviderId {
+        litellm_ports::provider::ProviderId(STUB_MESSAGES.to_owned())
+    }
+
+    fn capabilities(
+        &self,
+        _: &litellm_ports::provider::DeploymentView<'_>,
+    ) -> litellm_ports::provider::Capabilities {
+        litellm_ports::provider::Capabilities {
+            native: [litellm_ports::provider::Protocol::Messages]
+                .into_iter()
+                .collect(),
+            params: litellm_ports::provider::ParamMatrix::default(),
+            usage_source: BTreeMap::new(),
+            max_batch: None,
+            tokenizer: None,
+            count_tokens_native: false,
+        }
+    }
+}
+
+impl litellm_ports::provider::CostBoundProvider for StubMessages {
+    fn bound(
+        &self,
+        _: &litellm_ports::provider::DeploymentView<'_>,
+        _: &litellm_ports::provider::FrozenRequest,
+        price: &litellm_domain::cost::version::PriceVersion,
+    ) -> Result<litellm_domain::cost::bound::UpperBound, litellm_domain::cost::bound::Unboundable>
+    {
+        Ok(litellm_domain::cost::bound::UpperBound {
+            amount: litellm_domain::money::Money::new(rust_decimal::Decimal::new(1, 2)),
+            units: BTreeMap::new(),
+            price_version: *price,
+        })
+    }
+}
+
+impl litellm_ports::provider::MessagesProvider for StubMessages {
+    fn messages<'a>(
+        &'a self,
+        _: litellm_ports::provider::Call<'a, litellm_protocol::messages::Request>,
+    ) -> litellm_ports::provider::CallResult<
+        'a,
+        litellm_protocol::messages::Response,
+        litellm_protocol::messages::StreamEvent,
+    > {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let script = self
+            .scripts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or_default();
+        let items: Vec<_> = script
+            .into_iter()
+            .map(|step| match step {
+                Scripted::Chunk(value) => serde_json::from_value(value)
+                    .map(litellm_ports::provider::StreamItem::Event)
+                    .map_err(|_| stub_failure()),
+                Scripted::Usage(usage) => Ok(litellm_ports::provider::StreamItem::Usage(usage)),
+                Scripted::Fail(error) => Err(error),
+                Scripted::Stall => Err(stub_failure()),
+            })
+            .collect();
+        let stream = futures_util::StreamExt::boxed(futures_util::stream::iter(items));
+        Box::pin(std::future::ready(Ok(
+            litellm_ports::provider::Outcome::Stream(stream),
+        )))
     }
 }

@@ -40,7 +40,7 @@ use litellm_protocol::{chat, completions, messages};
 use litellm_test_suite::tenant::GroupPolicy;
 use serde_json::{Value, json};
 
-use super::rig::{Rig, STUB, Scripted, closed_base, delta, finish, usage_chunk};
+use super::rig::{Rig, STUB, STUB_MESSAGES, Scripted, closed_base, delta, finish, usage_chunk};
 use super::success::{PRICED_MODEL, expected_cost};
 use crate::app::admission::e2e::Setup;
 use crate::support::bounded;
@@ -1562,6 +1562,144 @@ async fn a_blocking_check_still_running_at_the_end_of_the_stream_is_awaited_befo
         let items = written(&rig);
         assert_eq!(basis_of(&items[0]), SettlementBasis::PartialEvidence);
         assert_eq!(evidence_of(&items[0]).reason, PartialReason::PluginAborted);
+        rig.close().await;
+    })
+    .await;
+}
+
+fn error_event() -> Scripted {
+    Scripted::Chunk(json!({
+        "type": "error",
+        "error": {"type": "overloaded_error", "message": "Overloaded"},
+    }))
+}
+
+fn start_event(id: &str) -> Scripted {
+    Scripted::Chunk(json!({
+        "type": "message_start",
+        "message": {"id": id, "type": "message", "role": "assistant", "model": "claude",
+                    "content": [], "stop_reason": null,
+                    "usage": {"input_tokens": 25, "output_tokens": 1}},
+    }))
+}
+
+fn delta_event(text: &str) -> Scripted {
+    Scripted::Chunk(json!({
+        "type": "content_block_delta", "index": 0,
+        "delta": {"type": "text_delta", "text": text},
+    }))
+}
+
+async fn messages_group(rig: &mut Rig, name: &str, count: usize) {
+    let group = rig.group(name, ModelGroupKind::Exact, quick(|_| {})).await;
+    for _ in 0..count {
+        rig.deployment(group, STUB_MESSAGES, closed_base(), PRICED_MODEL)
+            .await;
+    }
+    rig.publish().await;
+}
+
+async fn messages_stream(rig: &Rig, model: &str) -> ClientStream {
+    let body = json!({
+        "model": model, "max_tokens": 64, "stream": true,
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let response = rig
+        .pipeline::<MessagesEndpoint>()
+        .run(rig.inbound(body, &[]))
+        .await
+        .unwrap();
+    match response.body {
+        ResponseBody::Stream(body) => body,
+        ResponseBody::Complete(_) => panic!("a stream was expected"),
+    }
+}
+
+#[test]
+fn an_in_band_error_event_fails_the_committer_before_and_after_the_commit() {
+    let mut early = Committer::<MessagesEndpoint>::new(CommitBuffer::default());
+    assert!(matches!(early.push(message_start()), Release::Held));
+    assert!(matches!(
+        early.push(message_event(json!({
+            "type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"},
+        }))),
+        Release::Failed { committed: false }
+    ));
+    let mut late = Committer::<MessagesEndpoint>::new(CommitBuffer::default());
+    assert!(matches!(late.push(text_delta("hi")), Release::Emit(_)));
+    assert!(matches!(
+        late.push(message_event(json!({
+            "type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"},
+        }))),
+        Release::Failed { committed: true }
+    ));
+}
+
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_in_band_error_before_the_commit_point_is_a_retryable_failure() {
+    bounded(async {
+        let mut rig = Rig::open("stream_inband_early", Setup::default()).await;
+        messages_group(&mut rig, "claude-ish", 2).await;
+        rig.stub_messages.scripts.lock().unwrap().extend([
+            vec![start_event("first-attempt"), error_event()],
+            vec![
+                start_event("second-attempt"),
+                delta_event("second"),
+                Scripted::Chunk(json!({"type": "message_stop"})),
+            ],
+        ]);
+        let frames = all_frames(messages_stream(&rig, "claude-ish").await).await;
+        assert!(
+            !frames.iter().any(|frame| frame.contains("first-attempt")),
+            "{frames:?}"
+        );
+        assert!(frames.iter().any(|frame| frame.contains("second")));
+        assert!(!frames.iter().any(|frame| frame.contains("event: error")));
+        assert_eq!(
+            rig.stub_messages
+                .calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        let items = written(&rig);
+        assert_eq!(items.len(), 2, "the failed attempt and the served one");
+        assert_eq!(
+            basis_of(&items[0]),
+            SettlementBasis::Unknown,
+            "the failed attempt is a failure, not a stream that ended"
+        );
+        assert_ne!(basis_of(&items[1]), SettlementBasis::PartialEvidence);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_in_band_error_after_the_commit_point_ends_the_stream_in_an_error() {
+    bounded(async {
+        let mut rig = Rig::open("stream_inband_late", Setup::default()).await;
+        messages_group(&mut rig, "claude-ish", 1).await;
+        rig.stub_messages.scripts.lock().unwrap().push_back(vec![
+            start_event("only-attempt"),
+            delta_event("Hello world"),
+            error_event(),
+            delta_event("never sent"),
+        ]);
+        let frames = all_frames(messages_stream(&rig, "claude-ish").await).await;
+        assert!(frames.iter().any(|frame| frame.contains("Hello world")));
+        assert!(!frames.iter().any(|frame| frame.contains("never sent")));
+        let last = frames.last().unwrap();
+        assert!(last.starts_with("event: error\n"), "{frames:?}");
+        assert!(last.contains("api_error"), "{last}");
+        let items = written(&rig);
+        assert_eq!(items.len(), 1);
+        assert_eq!(basis_of(&items[0]), SettlementBasis::PartialEvidence);
+        let evidence = evidence_of(&items[0]);
+        assert_eq!(evidence.reason, PartialReason::StreamInterrupted);
+        assert_eq!(evidence.forwarded_output, tokens("Hello world"));
         rig.close().await;
     })
     .await;

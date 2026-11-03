@@ -54,6 +54,9 @@ pub enum Release<C> {
     Held,
     /// To send now: the held chunks followed by this one, or this one alone.
     Emit(Vec<C>),
+    /// The upstream put an error event into the stream itself; `committed` says whether the client
+    /// has already seen the stream.
+    Failed { committed: bool },
     /// The stream is over; nothing more is sent.
     Closed,
 }
@@ -73,7 +76,13 @@ impl<E: CallEndpoint> Committer<E> {
     }
 
     pub fn push(&mut self, chunk: E::Chunk) -> Release<E::Chunk> {
-        match self.buffer.push(E::kind(&chunk)) {
+        let kind = E::kind(&chunk);
+        if kind == EventKind::Error {
+            return Release::Failed {
+                committed: self.fail(),
+            };
+        }
+        match self.buffer.push(kind) {
             CommitAction::Buffer => {
                 self.held.push(chunk);
                 Release::Held
@@ -321,6 +330,17 @@ pub(super) struct Feed<E: CallEndpoint> {
     ended: bool,
 }
 
+/// The failure of an upstream that put an error event into the stream itself.
+fn in_band_error() -> UpstreamError {
+    UpstreamError {
+        class: UpstreamErrorClass::Server,
+        status: None,
+        provider_code: None,
+        retry_after: None,
+        sent: true,
+    }
+}
+
 impl<E: CallEndpoint> Feed<E> {
     pub(super) fn new(upstream: UpstreamStream<E::Chunk>, client_usage: bool) -> Feed<E> {
         Feed {
@@ -378,6 +398,10 @@ impl<E: CallEndpoint> Feed<E> {
             Release::Emit(chunks) => {
                 self.account(&chunks);
                 Some(Step::Chunks(chunks))
+            }
+            Release::Failed { .. } => {
+                self.ended = true;
+                Some(Step::Failed(in_band_error()))
             }
         }
     }
