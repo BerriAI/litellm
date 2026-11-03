@@ -16,7 +16,7 @@ use litellm_ports::config::ConfigScope;
 use litellm_ports::jobs::{JobError, LeaderLease};
 use litellm_ports::license::{
     ClockReading, LicenseImport, LicenseInputs, LicenseRepo, LicenseRepoError, NewLicenseRow,
-    NewSrlRow, StateRecord, StoredLicense, UsageDrift,
+    NewSrlRow, RecordOutcome, StateRecord, StoredLicense, UsageDrift,
 };
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use serde_json::{Value, json};
@@ -71,6 +71,51 @@ impl PgLicenseRepo {
             .map_err(db)?;
         tx.commit().await.map_err(db)
     }
+
+    /// Audits that `row.id` already belongs to another envelope; the error to return.
+    async fn reject_id_conflict(
+        &self,
+        audit: &AuditEntry,
+        row: &NewLicenseRow,
+    ) -> LicenseRepoError {
+        tracing::warn!(license_id = %row.id, "license id already belongs to another envelope");
+        let details = json!({
+            "reason": "license_id_conflict",
+            "license_id": row.id.to_string(),
+            "envelope_sha256": hex::encode(row.envelope_sha256),
+        });
+        match self
+            .audit_rejection(audit, row.id.to_string(), &details)
+            .await
+        {
+            Ok(()) => LicenseRepoError::IdConflict { id: row.id },
+            Err(e) => e,
+        }
+    }
+
+    /// The INSERT of a new license hit a unique constraint: a concurrent import committed the
+    /// same id or the same envelope first.
+    async fn lost_insert_race(&self, audit: &AuditEntry, row: &NewLicenseRow) -> LicenseRepoError {
+        let stored = sqlx::query_scalar!(
+            "SELECT envelope_sha256 FROM licenses WHERE id = $1",
+            to_uuid(row.id.ulid())
+        )
+        .fetch_optional(&self.admin)
+        .await;
+        match stored {
+            Ok(Some(sha)) if sha != row.envelope_sha256.as_slice() => {
+                self.reject_id_conflict(audit, row).await
+            }
+            Ok(_) => LicenseRepoError::Duplicate,
+            Err(e) => db(e),
+        }
+    }
+}
+
+fn is_unique_violation(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|d| d.code())
+        .is_some_and(|code| code == "23505")
 }
 
 fn db(e: impl std::fmt::Display) -> LicenseRepoError {
@@ -129,23 +174,24 @@ async fn bump_global(conn: &mut PgConnection) -> Result<(), LicenseRepoError> {
         .map_err(db)
 }
 
-/// Writes one `license` outbox alert, deduplicated by `<dedup_prefix>:<UTC date>`; `true` when
-/// the row is new.
+/// Writes one `license` outbox alert, deduplicated by `<dedup_prefix>:<UTC date of t_eval>`
+/// (t_eval does not move back with a rolled-back clock); `true` when the row is new.
 async fn alert(
     conn: &mut PgConnection,
     ids: &dyn IdGen,
     dedup_prefix: &str,
+    t_eval: Timestamp,
     metadata: &Value,
 ) -> Result<bool, LicenseRepoError> {
+    let dedup_key = format!("{dedup_prefix}:{}", t_eval.strftime("%Y-%m-%d"));
     let inserted = sqlx::query_scalar!(
         r#"INSERT INTO event_outbox (event_id, kind, metadata, dedup_key)
-           VALUES ($1, 'license', $2,
-                   $3::text || ':' || to_char(transaction_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD'))
+           VALUES ($1, 'license', $2, $3)
            ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
            RETURNING event_id"#,
         to_uuid(ids.ulid()),
         metadata,
-        dedup_prefix
+        dedup_key
     )
     .fetch_optional(conn)
     .await
@@ -252,7 +298,7 @@ impl LicenseRepo for PgLicenseRepo {
         .map_err(db)?;
         let outcome = match existing {
             None => {
-                sqlx::query!(
+                let inserted = sqlx::query!(
                     "INSERT INTO licenses (id, envelope, envelope_sha256, key_id, licensee_name, issued_at,
                                            not_before, expires_at, features, imported_by)
                      VALUES ($1, $2, $3, $4, $5,
@@ -272,12 +318,15 @@ impl LicenseRepo for PgLicenseRepo {
                     audit.actor_id
                 )
                 .execute(&mut *tx)
-                .await
-                .map_err(|e| match e.as_database_error().and_then(|d| d.code()).as_deref() {
-                    Some("23505") => LicenseRepoError::Duplicate,
-                    _ => db(e),
-                })?;
-                LicenseImport::Inserted
+                .await;
+                match inserted {
+                    Ok(_) => LicenseImport::Inserted,
+                    Err(e) if is_unique_violation(&e) => {
+                        tx.rollback().await.map_err(db)?;
+                        return Err(self.lost_insert_race(audit, row).await);
+                    }
+                    Err(e) => return Err(db(e)),
+                }
             }
             Some(r) if r.envelope_sha256 == row.envelope_sha256.as_slice() => {
                 if !r.removed {
@@ -294,15 +343,7 @@ impl LicenseRepo for PgLicenseRepo {
             }
             Some(_) => {
                 tx.rollback().await.map_err(db)?;
-                tracing::warn!(license_id = %row.id, "license id already belongs to another envelope");
-                let details = json!({
-                    "reason": "license_id_conflict",
-                    "license_id": row.id.to_string(),
-                    "envelope_sha256": sha_hex,
-                });
-                self.audit_rejection(audit, row.id.to_string(), &details)
-                    .await?;
-                return Err(LicenseRepoError::Duplicate);
+                return Err(self.reject_id_conflict(audit, row).await);
             }
         };
         bump_global(&mut tx).await?;
@@ -451,6 +492,7 @@ impl LicenseRepo for PgLicenseRepo {
                 &mut tx,
                 self.ids.as_ref(),
                 "license_clock_rollback",
+                reading.t_eval(),
                 &metadata,
             )
             .await?
@@ -490,7 +532,7 @@ impl LicenseRepo for PgLicenseRepo {
         &self,
         lease: &LeaderLease,
         rec: &StateRecord,
-    ) -> Result<bool, LicenseRepoError> {
+    ) -> Result<RecordOutcome, LicenseRepoError> {
         let mut tx = self.jobs.begin().await.map_err(db)?;
         fence(&mut tx, lease).await.map_err(fenced)?;
         let stored = sqlx::query_scalar!("SELECT state FROM license_state WHERE id = 1 FOR UPDATE")
@@ -498,7 +540,15 @@ impl LicenseRepo for PgLicenseRepo {
             .await
             .map_err(db)?;
         let stored = parse_state(&stored)?;
-        let transition = stored == rec.from && stored != rec.to;
+        if stored != rec.from {
+            tracing::debug!(
+                stored = stored.name(),
+                from = rec.from.name(),
+                "license state record is stale"
+            );
+            return Ok(RecordOutcome::Stale);
+        }
+        let transition = stored != rec.to;
         let effective = rec.effective.map(|id| id.to_string());
         if transition {
             sqlx::query!(
@@ -543,12 +593,23 @@ impl LicenseRepo for PgLicenseRepo {
                     "t_eval": rec.t_eval.to_string(),
                     "license_id": effective,
                 });
-                alert(&mut tx, self.ids.as_ref(), a.alert_type(), &metadata).await?
+                alert(
+                    &mut tx,
+                    self.ids.as_ref(),
+                    a.alert_type(),
+                    rec.t_eval,
+                    &metadata,
+                )
+                .await?
             }
             None => false,
         };
         tx.commit().await.map_err(db)?;
-        Ok(transition || alerted)
+        Ok(if transition || alerted {
+            RecordOutcome::Written
+        } else {
+            RecordOutcome::Unchanged
+        })
     }
 
     async fn reconcile_usage(
@@ -557,6 +618,7 @@ impl LicenseRepo for PgLicenseRepo {
     ) -> Result<Vec<UsageDrift>, LicenseRepoError> {
         let mut tx = self.jobs.begin().await.map_err(db)?;
         fence(&mut tx, lease).await.map_err(fenced)?;
+        let clock = read_clock(&mut tx).await?;
         let names = CORE_COUNTERS.map(str::to_owned);
         let stored = sqlx::query!(
             "SELECT name, value FROM license_usage WHERE name = ANY($1) ORDER BY name FOR UPDATE",
@@ -616,6 +678,7 @@ impl LicenseRepo for PgLicenseRepo {
                 &mut tx,
                 self.ids.as_ref(),
                 &format!("license_usage_drift:{}", d.counter),
+                clock.t_eval(),
                 &metadata,
             )
             .await?;

@@ -14,7 +14,7 @@ use litellm_ports::config::{ConfigNotification, ConfigScope, NOTIFY_CHANNEL};
 use litellm_ports::jobs::{JobName, LeaderEpoch, LeaderLease};
 use litellm_ports::license::{
     LicenseAlert, LicenseImport, LicenseRepo, LicenseRepoError, LicenseVerifier, NewLicenseRow,
-    NewSrlRow, StateRecord, UsageDrift,
+    NewSrlRow, RecordOutcome, StateRecord, UsageDrift,
 };
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use litellm_test_suite::license_keys::TestKeys;
@@ -26,6 +26,7 @@ use sqlx::postgres::PgListener;
 use ulid::Ulid;
 
 use super::bounded;
+use crate::support::wait_for_lock_waiters;
 
 const CLOCK_JOB: JobName = JobName("license_clock_tick");
 const STATE_JOB: JobName = JobName("license_state_record");
@@ -239,14 +240,73 @@ impl Harness {
             .unwrap()
     }
 
-    async fn insert_user(&self, status: &str, deleted: bool) {
+    async fn insert_user(&self, status: &str, deleted: bool) -> uuid::Uuid {
+        let id = to_uuid(Ulid::new());
         sqlx::query!(
             "INSERT INTO users (id, email, status, deleted_at)
              VALUES ($1, $2, $3, CASE WHEN $4 THEN now() END)",
-            to_uuid(Ulid::new()),
+            id,
             format!("{}@example.invalid", Ulid::new()),
             status,
             deleted
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn link_identity(&self, user: uuid::Uuid, provider: uuid::Uuid, channel: &str) {
+        sqlx::query!(
+            "INSERT INTO user_identities (id, user_id, provider_id, subject, channel, linked_by)
+             VALUES ($1, $2, $3, $4, $5, 'test')",
+            to_uuid(Ulid::new()),
+            user,
+            provider,
+            Ulid::new().to_string(),
+            channel
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn insert_provider(&self) -> uuid::Uuid {
+        let id = to_uuid(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO identity_providers (id, name, kind, config, max_role)
+             VALUES ($1, 'idp', 'oidc', '{}', 'member')",
+            id
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn insert_org(&self, is_system: bool, deleted: bool) -> uuid::Uuid {
+        let id = to_uuid(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO organizations (id, name, is_system, deleted_at)
+             VALUES ($1, $2, $3, CASE WHEN $4 THEN now() END)",
+            id,
+            Ulid::new().to_string(),
+            is_system,
+            deleted
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn insert_team(&self, org: uuid::Uuid, is_system: bool) {
+        sqlx::query!(
+            "INSERT INTO teams (id, org_id, name, is_system) VALUES ($1, $2, $3, $4)",
+            to_uuid(Ulid::new()),
+            org,
+            Ulid::new().to_string(),
+            is_system
         )
         .execute(&self.pool)
         .await
@@ -354,7 +414,7 @@ async fn reimport_restores_removed_envelope_and_rejects_id_conflict() {
         let before_conflict = h.global_revision().await;
         assert_eq!(
             h.repo.import_license(&admin(), &forged).await,
-            Err(LicenseRepoError::Duplicate)
+            Err(LicenseRepoError::IdConflict { id })
         );
         assert_eq!(h.global_revision().await, before_conflict);
         let rejected = h.audits("license.rejected").await;
@@ -368,6 +428,73 @@ async fn reimport_restores_removed_envelope_and_rejects_id_conflict() {
         let live = h.repo.load_inputs().await.unwrap().licenses;
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].envelope, row.envelope);
+        h.close().await;
+    })
+    .await;
+}
+
+impl Harness {
+    /// Imports `offered` while a concurrent transaction that inserted `committed` is still
+    /// open, so the import misses it, blocks on the unique index and loses the race.
+    async fn import_racing(
+        &self,
+        committed: &NewLicenseRow,
+        offered: &NewLicenseRow,
+    ) -> Result<LicenseImport, LicenseRepoError> {
+        let mut tx = self.pool.begin().await.unwrap();
+        sqlx::query!(
+            "INSERT INTO licenses (id, envelope, envelope_sha256, key_id, licensee_name, issued_at,
+                                   not_before, expires_at, features, imported_by)
+             VALUES ($1, $2, $3, $4, $5, now(), now(), now() + interval '1 year', $6, 'racer')",
+            to_uuid(committed.id.ulid()),
+            committed.envelope,
+            committed.envelope_sha256.as_slice(),
+            committed.key_id,
+            committed.licensee_name,
+            &committed.features
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let repo = self.repo.clone();
+        let offered = offered.clone();
+        let import = tokio::spawn(async move { repo.import_license(&admin(), &offered).await });
+        wait_for_lock_waiters(&self.pool, 1).await;
+        tx.commit().await.unwrap();
+        import.await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn import_losing_an_insert_race_is_a_conflict_or_duplicate() {
+    bounded(async {
+        let h = harness("license_import_race").await;
+        let id = LicenseId::new(Ulid::new());
+        let now = h.pg_now().await;
+        let committed = h.license(id, now);
+        let forged = h.license(id, now + SignedDuration::from_secs(1));
+        let before = h.global_revision().await;
+
+        assert_eq!(
+            h.import_racing(&committed, &forged).await,
+            Err(LicenseRepoError::IdConflict { id })
+        );
+        let rejected = h.audits("license.rejected").await;
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].1["reason"], "license_id_conflict");
+        assert_eq!(
+            rejected[0].1["envelope_sha256"],
+            hex::encode(forged.envelope_sha256)
+        );
+
+        let other = h.license(LicenseId::new(Ulid::new()), now);
+        assert_eq!(
+            h.import_racing(&other, &other).await,
+            Err(LicenseRepoError::Duplicate)
+        );
+        assert_eq!(h.audits("license.rejected").await.len(), 1);
+        assert!(h.audits("license.imported").await.is_empty());
+        assert_eq!(h.global_revision().await, before);
         h.close().await;
     })
     .await;
@@ -559,6 +686,16 @@ async fn clock_tick_is_fenced_and_detects_rollback() {
         ));
         assert_eq!(h.clock_row().await, ahead);
         assert!(h.license_alerts("license_clock_rollback").await.is_empty());
+        let pg_day = h.pg_now().await.strftime("%Y-%m-%d").to_string();
+        sqlx::query!(
+            "INSERT INTO event_outbox (event_id, kind, metadata, dedup_key)
+             VALUES ($1, 'license', '{}', $2)",
+            to_uuid(Ulid::new()),
+            format!("license_clock_rollback:{pg_day}")
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
 
         let rolled = h.repo.tick_clock(&current).await.unwrap();
         assert_eq!(ts_to_micros(rolled.high_water_at), ahead.0);
@@ -568,7 +705,9 @@ async fn clock_tick_is_fenced_and_detects_rollback() {
         assert_eq!(audits.len(), 1);
         let alerts = h.license_alerts("license_clock_rollback").await;
         assert_eq!(alerts.len(), 1);
-        let day = rolled.pg_now.strftime("%Y-%m-%d").to_string();
+        assert_eq!(rolled.t_eval(), rolled.high_water_at);
+        let day = rolled.high_water_at.strftime("%Y-%m-%d").to_string();
+        assert_ne!(day, pg_day);
         assert_eq!(
             alerts[0].1.as_deref(),
             Some(format!("license_clock_rollback:{day}").as_str())
@@ -619,6 +758,7 @@ async fn record_state_writes_only_on_change() {
         let current = h.elect(STATE_JOB, 3).await;
         let effective = LicenseId::new(Ulid::new());
         let t_eval = h.pg_now().await;
+        let later = t_eval + SignedDuration::from_hours(48);
         let to_valid = StateRecord {
             from: LicenseState::Community,
             to: LicenseState::Valid,
@@ -633,7 +773,10 @@ async fn record_state_writes_only_on_change() {
         assert_eq!(h.state_row().await.0, "community");
         assert!(h.audits("license.state_changed").await.is_empty());
 
-        assert!(h.repo.record_state(&current, &to_valid).await.unwrap());
+        assert_eq!(
+            h.repo.record_state(&current, &to_valid).await,
+            Ok(RecordOutcome::Written)
+        );
         assert_eq!(
             h.state_row().await,
             (
@@ -652,34 +795,55 @@ async fn record_state_writes_only_on_change() {
             from: LicenseState::Valid,
             ..to_valid.clone()
         };
-        assert!(!h.repo.record_state(&current, &unchanged).await.unwrap());
+        assert_eq!(
+            h.repo.record_state(&current, &unchanged).await,
+            Ok(RecordOutcome::Unchanged)
+        );
         assert_eq!(h.audits("license.state_changed").await.len(), 1);
 
         let stale_view = StateRecord {
             from: LicenseState::Community,
             to: LicenseState::Grace,
+            daily_alert: Some(LicenseAlert::Grace),
             ..to_valid.clone()
         };
-        assert!(!h.repo.record_state(&current, &stale_view).await.unwrap());
+        assert_eq!(
+            h.repo.record_state(&current, &stale_view).await,
+            Ok(RecordOutcome::Stale)
+        );
         assert_eq!(h.state_row().await.0, "valid");
+        assert!(h.license_alerts("license_grace").await.is_empty());
+        assert_eq!(h.audits("license.state_changed").await.len(), 1);
 
         let expiring = StateRecord {
             from: LicenseState::Valid,
             to: LicenseState::Expiring,
             daily_alert: Some(LicenseAlert::Expiring),
+            t_eval: later,
             ..to_valid.clone()
         };
-        assert!(h.repo.record_state(&current, &expiring).await.unwrap());
+        assert_eq!(
+            h.repo.record_state(&current, &expiring).await,
+            Ok(RecordOutcome::Written)
+        );
         let same_day = StateRecord {
             from: LicenseState::Expiring,
             ..expiring.clone()
         };
-        assert!(!h.repo.record_state(&current, &same_day).await.unwrap());
+        assert_eq!(
+            h.repo.record_state(&current, &same_day).await,
+            Ok(RecordOutcome::Unchanged)
+        );
         assert_eq!(h.state_row().await.0, "expiring");
         assert_eq!(h.audits("license.state_changed").await.len(), 2);
         let alerts = h.license_alerts("license_expiring").await;
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].0["state"], "expiring");
+        let later_day = later.strftime("%Y-%m-%d").to_string();
+        assert_eq!(
+            alerts[0].1.as_deref(),
+            Some(format!("license_expiring:{later_day}").as_str())
+        );
         h.close().await;
     })
     .await;
@@ -690,14 +854,31 @@ async fn reconcile_fixes_drift() {
     bounded(async {
         let h = harness("license_reconcile_usage").await;
         let current = h.elect(USAGE_JOB, 1).await;
+        let idp = h.insert_provider().await;
         h.insert_user("active", false).await;
-        h.insert_user("disabled", false).await;
-        h.insert_user("scim_deactivated", false).await;
-        h.insert_user("active", true).await;
-        sqlx::query!("UPDATE license_usage SET value = 99 WHERE name = 'users'")
-            .execute(&h.pool)
-            .await
-            .unwrap();
+        let scim = h.insert_user("active", false).await;
+        h.link_identity(scim, idp, "scim").await;
+        let platform = h.insert_user("active", false).await;
+        h.link_identity(platform, idp, "platform_oidc").await;
+        let disabled_saml = h.insert_user("disabled", false).await;
+        h.link_identity(disabled_saml, idp, "saml").await;
+        let deactivated_scim = h.insert_user("scim_deactivated", false).await;
+        h.link_identity(deactivated_scim, idp, "scim").await;
+        let deleted_jwt = h.insert_user("active", true).await;
+        h.link_identity(deleted_jwt, idp, "jwt").await;
+        let org = h.insert_org(false, false).await;
+        let system_org = h.insert_org(true, false).await;
+        h.insert_org(false, true).await;
+        h.insert_team(org, false).await;
+        h.insert_team(org, true).await;
+        h.insert_team(system_org, true).await;
+        sqlx::query!(
+            "UPDATE license_usage SET value = CASE name WHEN 'idp_users' THEN 50 WHEN 'orgs' THEN 40
+                                                         WHEN 'teams' THEN 30 ELSE 99 END"
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
         assert!(matches!(
             h.repo.reconcile_usage(&lease(USAGE_JOB, 0)).await,
             Err(LicenseRepoError::Fenced { .. })
@@ -706,20 +887,31 @@ async fn reconcile_fixes_drift() {
 
         let drift = h.repo.reconcile_usage(&current).await.unwrap();
 
+        let expected = [
+            ("idp_users", 50, 1),
+            ("orgs", 40, 1),
+            ("teams", 30, 1),
+            ("users", 99, 3),
+        ];
         assert_eq!(
             drift,
-            vec![UsageDrift {
-                counter: "users".to_owned(),
-                stored: 99,
-                actual: 1
-            }]
+            expected
+                .iter()
+                .map(|&(counter, stored, actual)| UsageDrift {
+                    counter: counter.to_owned(),
+                    stored,
+                    actual
+                })
+                .collect::<Vec<_>>()
         );
-        assert_eq!(h.usage("users").await, 1);
+        for (counter, _, actual) in expected {
+            assert_eq!(h.usage(counter).await, i64::try_from(actual).unwrap());
+        }
         let alerts = h.license_alerts("license_usage_drift").await;
-        assert_eq!(alerts.len(), 1);
-        assert_eq!(alerts[0].0["counter"], "users");
-        assert_eq!(alerts[0].0["stored"], json!(99));
-        assert_eq!(alerts[0].0["actual"], json!(1));
+        assert_eq!(alerts.len(), 4);
+        assert_eq!(alerts[3].0["counter"], "users");
+        assert_eq!(alerts[3].0["stored"], json!(99));
+        assert_eq!(alerts[3].0["actual"], json!(3));
         assert!(h.repo.reconcile_usage(&current).await.unwrap().is_empty());
         h.close().await;
     })
