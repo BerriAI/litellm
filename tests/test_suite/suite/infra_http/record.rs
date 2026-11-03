@@ -343,3 +343,34 @@ async fn form_field_names_are_matched_case_insensitively_and_percent_decoded() {
     assert!(!text.contains("form-secret-u1") && !text.contains("form-secret-p2"));
     assert!(text.contains("keep-me"));
 }
+
+#[tokio::test]
+async fn multipart_sensitive_name_is_redacted_even_with_a_filename() {
+    let part = disposition_part(
+        "Content-Disposition: form-data; name=\"client_secret\"; filename=\"k.json\"",
+        b"file-secret-k3",
+    );
+    let (text, _) = record_multipart(vec![part]).await;
+    assert!(!text.contains("file-secret-k3"));
+}
+
+#[tokio::test]
+async fn multipart_part_without_a_header_separator_is_redacted() {
+    let (text, _) = record_multipart(vec![
+        b"--BOUND\r\nContent-Disposition: form-data; name=\"purpose\"\r\nmalformed-secret-m5\r\n"
+            .to_vec(),
+    ])
+    .await;
+    assert!(!text.contains("malformed-secret-m5"));
+    assert!(text.ends_with("--BOUND--\r\n"));
+}
+
+#[tokio::test]
+async fn multipart_other_file_parts_are_kept() {
+    let part = disposition_part(
+        "Content-Disposition: form-data; name=\"audio\"; filename=\"a.wav\"",
+        b"RIFFwavbytes",
+    );
+    let (text, _) = record_multipart(vec![part]).await;
+    assert!(text.contains("RIFFwavbytes"));
+}

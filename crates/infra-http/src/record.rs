@@ -645,29 +645,34 @@ fn parse_disposition(headers: &str) -> Disposition {
     parsed
 }
 
-/// One multipart part (`\r\n<headers>\r\n\r\n<content>\r\n`): a text part gets its content
-/// replaced unless its field name is resolved and not a credential. Failing to resolve the name
-/// (missing, extended `name*`) redacts, so the failure direction is safe.
+/// One multipart part (`\r\n<headers>\r\n\r\n<content>\r\n`): content is replaced when a name is a
+/// credential, even on a file part. Otherwise file parts are kept, and text parts are kept only
+/// when the name is resolved (missing or `name*` redacts). A part without a header separator is
+/// redacted whole. The failure direction is always redaction.
 fn redact_part(part: &[u8]) -> Vec<u8> {
-    let Some(split) = part.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return part.to_vec();
-    };
-    let (Some(headers), Some(content)) = (part.get(..split), part.get(split + 4..)) else {
-        return part.to_vec();
-    };
-    let disposition = parse_disposition(&String::from_utf8_lossy(headers));
-    let keep = disposition.file
-        || (!disposition.extended_name
-            && !disposition.names.is_empty()
-            && !disposition
-                .names
-                .iter()
-                .any(|name| is_sensitive_field(name)));
-    if keep {
+    if part.starts_with(b"--") {
         return part.to_vec();
     }
-    let mut out = headers.to_vec();
-    out.extend_from_slice(b"\r\n\r\n");
+    let Some(split) = part.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return redacted_part(&[], part);
+    };
+    let (Some(headers), Some(content)) = (part.get(..split), part.get(split + 4..)) else {
+        return redacted_part(&[], part);
+    };
+    let disposition = parse_disposition(&String::from_utf8_lossy(headers));
+    let sensitive = disposition
+        .names
+        .iter()
+        .any(|name| is_sensitive_field(name));
+    let resolved = !disposition.extended_name && !disposition.names.is_empty();
+    if !sensitive && (disposition.file || resolved) {
+        return part.to_vec();
+    }
+    redacted_part(&[headers, b"\r\n\r\n"].concat(), content)
+}
+
+fn redacted_part(head: &[u8], content: &[u8]) -> Vec<u8> {
+    let mut out = head.to_vec();
     out.extend_from_slice(REDACTED.as_bytes());
     if content.ends_with(b"\r\n") {
         out.extend_from_slice(b"\r\n");
