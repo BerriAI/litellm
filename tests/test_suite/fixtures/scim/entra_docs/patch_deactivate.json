@@ -1,0 +1,10 @@
+{
+  "source": "Microsoft Entra provisioning documentation, active as a string",
+  "resource": "user",
+  "current": {"userName": "test@testuser.com", "externalId": "x1", "displayName": "Test User", "active": true},
+  "patch": {
+    "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+    "Operations": [{"op": "Replace", "path": "active", "value": "False"}]
+  },
+  "expect": {"active": false}
+}

@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT buckets,\n                  (extract(epoch from approved_until) * 1000000)::bigint AS \"approved_us?\"\n             FROM scim_change_guard WHERE provider_id = $1 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "buckets",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 1,
+        "name": "approved_us?",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "5493745dfe4fe52df2791773956d9475cabd7e09f1151e01a4fdc2d9b176c6e4"
+}

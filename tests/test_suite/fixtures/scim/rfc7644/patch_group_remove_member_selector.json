@@ -1,0 +1,10 @@
+{
+  "source": "RFC 7644 3.5.2.2 remove one member by selector",
+  "resource": "group",
+  "current_members": ["01HZX3K9M2N4P5Q6R7S8T9V0W1", "01HZX3K9M2N4P5Q6R7S8T9V0W2"],
+  "patch": {
+    "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+    "Operations": [{"op": "remove", "path": "members[value eq \"01HZX3K9M2N4P5Q6R7S8T9V0W2\"]"}]
+  },
+  "expect": {"add": [], "remove": ["01HZX3K9M2N4P5Q6R7S8T9V0W2"]}
+}

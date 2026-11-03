@@ -7,4 +7,5 @@ pub mod domains;
 pub mod local;
 pub mod login;
 pub mod providers;
+pub mod scim;
 pub mod sessions;

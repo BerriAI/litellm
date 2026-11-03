@@ -1,0 +1,11 @@
+{
+  "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User", "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"],
+  "externalId": "a1b2c3d4-5678-4abc-9def-0123456789ab",
+  "userName": "Test_User_dfeef4c5-5681-4387-b016-bdf221e82081@testuser.com",
+  "active": true,
+  "displayName": "Test User",
+  "name": {"formatted": "Test User", "familyName": "User", "givenName": "Test"},
+  "emails": [{"type": "work", "value": "Test_User_dfeef4c5-5681-4387-b016-bdf221e82081@testuser.com", "primary": true}],
+  "meta": {"resourceType": "User"},
+  "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User": {"employeeNumber": "701984", "department": "Sales"}
+}

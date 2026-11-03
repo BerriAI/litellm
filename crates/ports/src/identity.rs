@@ -22,14 +22,18 @@ use litellm_domain::identity::mapping::{
     GrantTarget, MappingMatch, MappingTarget, RoleDiff, RoleMapping, RoleSync,
 };
 use litellm_domain::identity::provider::{
-    AuthWebhookConfig, ProviderKind, ProviderScope, SsoWebhookConfig,
+    AuthWebhookConfig, GuardConfig, ProviderKind, ProviderScope, SsoWebhookConfig,
+};
+use litellm_domain::identity::scim::{
+    GroupChange, ScimFilter, ScimGroup, ScimUser, ScimUserChange,
 };
 use litellm_domain::identity::webhook::{
     AuthWebhookRequest, AuthWebhookResponse, SsoWebhookResponse,
 };
 use litellm_domain::ids::{
     ApiKeyId, CredentialId, EmailDomainClaimId, EventId, IdentityProviderId, InvitationId,
-    JwtKeyMappingId, MembershipId, OrgId, RoleMappingId, TeamId, UserId, UserIdentityId,
+    JwtKeyMappingId, MembershipId, OrgId, RoleMappingId, ScimGroupId, ScimTokenId, TeamId, UserId,
+    UserIdentityId,
 };
 
 use litellm_domain::license::limits::Limits;
@@ -857,4 +861,334 @@ pub trait UserIdentityRepo: Send + Sync {
         audit: &AuditEntry,
         req: &MergeRequest,
     ) -> impl Future<Output = Result<MergeReport, MergeError>> + Send;
+}
+
+/// A stored SCIM token, found by the hash of its secret. The hash never appears in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ScimTokenRow {
+    pub id: ScimTokenId,
+    pub provider: IdentityProviderId,
+    pub token_hash: [u8; 32],
+    pub expires_at: Timestamp,
+    pub revoked: bool,
+    pub allowed_cidrs: Option<Vec<IpNet>>,
+}
+
+impl std::fmt::Debug for ScimTokenRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScimTokenRow")
+            .field("id", &self.id)
+            .field("provider", &self.provider)
+            .field("expires_at", &self.expires_at)
+            .field("revoked", &self.revoked)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A token to store; the plaintext exists only in the creation response.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewScimToken {
+    pub id: ScimTokenId,
+    pub token_hash: [u8; 32],
+    pub prefix: String,
+    pub expires_at: Timestamp,
+    pub allowed_cidrs: Option<Vec<IpNet>>,
+}
+
+impl std::fmt::Debug for NewScimToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewScimToken")
+            .field("id", &self.id)
+            .field("prefix", &self.prefix)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a token listing shows: no secret and no hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimTokenMeta {
+    pub id: ScimTokenId,
+    pub prefix: String,
+    pub expires_at: Timestamp,
+    pub allowed_cidrs: Option<Vec<IpNet>>,
+    pub revoked_at: Option<Timestamp>,
+    pub last_used_at: Option<Timestamp>,
+    pub created_by: String,
+    pub created_at: Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ScimTokenError {
+    /// The provider already holds the most valid tokens it may (`MAX_ACTIVE_TOKENS`).
+    #[error("too many valid tokens")]
+    TooMany,
+    #[error("not found")]
+    NotFound,
+    #[error("persistence failed: {0}")]
+    Persistence(String),
+}
+
+/// What a SCIM write needs to know about the calling provider; every row it touches is filtered
+/// by `provider` (and `owner_org` for an organization provider).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScimContext {
+    pub provider: IdentityProviderId,
+    pub owner_org: Option<OrgId>,
+    pub auto_create_team_org: Option<OrgId>,
+    pub max_role: Role,
+    pub role_sync: RoleSync,
+    pub mappings: Vec<RoleMapping>,
+    pub guard: GuardConfig,
+}
+
+/// The time and alert id a destructive write brings to the change guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardRequest {
+    pub now: Timestamp,
+    pub alert: EventId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimUserRow {
+    pub id: UserId,
+    pub user_name: String,
+    pub external_id: Option<String>,
+    pub display_name: Option<String>,
+    pub status: UserStatus,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl ScimUserRow {
+    pub fn active(&self) -> bool {
+        self.status == UserStatus::Active
+    }
+
+    pub fn scim_user(&self) -> ScimUser {
+        ScimUser {
+            user_name: self.user_name.clone(),
+            external_id: self.external_id.clone(),
+            display_name: self.display_name.clone(),
+            active: self.active(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewScimUser {
+    pub id: UserId,
+    pub identity: UserIdentityId,
+    pub user: ScimUser,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimGroupRow {
+    pub id: ScimGroupId,
+    pub display_name: String,
+    pub external_id: Option<String>,
+    /// Members this provider manages, in id order.
+    pub members: BTreeSet<UserId>,
+    pub team: Option<TeamId>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+/// A group to create; `team` is the id of the team created for it when none is linked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewScimGroup {
+    pub id: ScimGroupId,
+    pub team: TeamId,
+    pub group: ScimGroup,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ScimRepoError {
+    /// The resource does not exist for the calling provider.
+    #[error("not found")]
+    NotFound,
+    /// An e-mail, external id, group name or team name is already in use.
+    #[error("already in use")]
+    Uniqueness,
+    /// A member to add is not a user the provider manages.
+    #[error("unknown member")]
+    UnknownMember,
+    /// The e-mail's domain is not verified by the provider's organization.
+    #[error("e-mail domain not verified")]
+    DomainNotVerified,
+    /// SCIM never reactivates a user an administrator disabled or a merge absorbed.
+    #[error("user is disabled")]
+    Disabled,
+    #[error("license limit reached")]
+    LicenseLimit(LimitRejected),
+    #[error("change guard tripped")]
+    GuardTripped { retry_after_s: u64 },
+    #[error("the last platform admin cannot be removed by a role sync")]
+    LastPlatformAdmin,
+    #[error("persistence failed: {0}")]
+    Persistence(String),
+}
+
+/// The change guard of a provider (§8.21.7, D42).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardState {
+    pub tripped_at: Option<Timestamp>,
+    pub approved_until: Option<Timestamp>,
+    /// Destructive operations currently inside the window.
+    pub in_window: u64,
+}
+
+/// SCIM provisioning persistence. Every write is one transaction that also audits; a write that
+/// removes people first takes the provider's change-guard row `FOR UPDATE` and asks
+/// `guard_admit`. All reads and writes address only rows of the context's provider.
+pub trait ScimRepo: Send + Sync {
+    /// The token whose secret hashes to `hash`; stamps `last_used_at` at most once a minute.
+    fn token_lookup(
+        &self,
+        hash: &[u8; 32],
+    ) -> impl Future<Output = Result<Option<ScimTokenRow>, ScimRepoError>> + Send;
+
+    /// Under the provider's row lock, refuses a third valid token.
+    fn create_token(
+        &self,
+        audit: &AuditEntry,
+        provider: IdentityProviderId,
+        row: &NewScimToken,
+    ) -> impl Future<Output = Result<(), ScimTokenError>> + Send;
+
+    fn revoke_token(
+        &self,
+        audit: &AuditEntry,
+        provider: IdentityProviderId,
+        id: ScimTokenId,
+    ) -> impl Future<Output = Result<(), ScimTokenError>> + Send;
+
+    fn list_tokens(
+        &self,
+        provider: IdentityProviderId,
+    ) -> impl Future<Output = Result<Vec<ScimTokenMeta>, ScimRepoError>> + Send;
+
+    /// Creates a user managed by the provider. `limit` is counted only for an active user.
+    fn create_user(
+        &self,
+        audit: &AuditEntry,
+        ctx: &ScimContext,
+        new: &NewScimUser,
+        limit: &LimitContext,
+    ) -> impl Future<Output = Result<ScimUserRow, ScimRepoError>> + Send;
+
+    fn get_user(
+        &self,
+        ctx: &ScimContext,
+        id: UserId,
+    ) -> impl Future<Output = Result<ScimUserRow, ScimRepoError>> + Send;
+
+    /// The users matching `filter` in id order from `offset`, with the total.
+    fn list_users(
+        &self,
+        ctx: &ScimContext,
+        filter: Option<&ScimFilter>,
+        offset: u64,
+        count: u64,
+    ) -> impl Future<Output = Result<(Vec<ScimUserRow>, u64), ScimRepoError>> + Send;
+
+    /// Applies `change`. Deactivating (`active = false`) sets `scim_deactivated`, blocks the
+    /// user's keys (`owner_disabled`), raises `session_epoch` and releases the license units; it
+    /// is guarded. `active = true` reactivates only a `scim_deactivated` user, counting `limit`;
+    /// a `disabled` user is `Disabled` and the refusal is audited.
+    fn update_user(
+        &self,
+        audit: &AuditEntry,
+        ctx: &ScimContext,
+        id: UserId,
+        change: &ScimUserChange,
+        limit: &LimitContext,
+        guard: &GuardRequest,
+    ) -> impl Future<Output = Result<ScimUserRow, ScimRepoError>> + Send;
+
+    /// `DELETE /Users/{id}`: deactivates like `active = false`; a user already deactivated or
+    /// disabled stays as it is.
+    fn deactivate_user(
+        &self,
+        audit: &AuditEntry,
+        ctx: &ScimContext,
+        id: UserId,
+        limit: &LimitContext,
+        guard: &GuardRequest,
+    ) -> impl Future<Output = Result<(), ScimRepoError>> + Send;
+
+    /// Creates the group and, per the context, its team: the linked team, a new team managed
+    /// by the provider (`limit` counts it), or none.
+    fn create_group(
+        &self,
+        audit: &AuditEntry,
+        ctx: &ScimContext,
+        new: &NewScimGroup,
+        limit: &LimitContext,
+    ) -> impl Future<Output = Result<ScimGroupRow, ScimRepoError>> + Send;
+
+    fn get_group(
+        &self,
+        ctx: &ScimContext,
+        id: ScimGroupId,
+    ) -> impl Future<Output = Result<ScimGroupRow, ScimRepoError>> + Send;
+
+    fn list_groups(
+        &self,
+        ctx: &ScimContext,
+        filter: Option<&ScimFilter>,
+        offset: u64,
+        count: u64,
+    ) -> impl Future<Output = Result<(Vec<ScimGroupRow>, u64), ScimRepoError>> + Send;
+
+    /// Applies `change` to the members and name, then syncs the grants of every user whose
+    /// membership moved (only users the provider manages are ever granted anything). Removed
+    /// members count against the guard.
+    fn update_group(
+        &self,
+        audit: &AuditEntry,
+        ctx: &ScimContext,
+        id: ScimGroupId,
+        change: &GroupChange,
+        guard: &GuardRequest,
+    ) -> impl Future<Output = Result<ScimGroupRow, ScimRepoError>> + Send;
+
+    /// Removes the memberships the provider granted through the group and marks its team
+    /// `scim_detached_at`; the team, its keys and every other member stay. Guarded by the
+    /// number of members.
+    fn delete_group(
+        &self,
+        audit: &AuditEntry,
+        ctx: &ScimContext,
+        id: ScimGroupId,
+        guard: &GuardRequest,
+    ) -> impl Future<Output = Result<(), ScimRepoError>> + Send;
+
+    /// Audits what a shadow-mode provider's request would have changed (`scim.shadow_diff`).
+    fn record_shadow(
+        &self,
+        audit: &AuditEntry,
+        ctx: &ScimContext,
+        details: &serde_json::Value,
+    ) -> impl Future<Output = Result<(), ScimRepoError>> + Send;
+
+    fn approve_guard(
+        &self,
+        audit: &AuditEntry,
+        provider: IdentityProviderId,
+        until: Timestamp,
+    ) -> impl Future<Output = Result<(), ScimRepoError>> + Send;
+
+    fn reset_guard(
+        &self,
+        audit: &AuditEntry,
+        provider: IdentityProviderId,
+    ) -> impl Future<Output = Result<(), ScimRepoError>> + Send;
+
+    fn guard_state(
+        &self,
+        provider: IdentityProviderId,
+        guard: &GuardConfig,
+        now: Timestamp,
+    ) -> impl Future<Output = Result<GuardState, ScimRepoError>> + Send;
 }

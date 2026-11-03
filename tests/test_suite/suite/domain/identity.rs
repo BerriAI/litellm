@@ -2955,3 +2955,600 @@ fn display_names_are_sanitized() {
     let cut = sanitize_display_name(&long).unwrap();
     assert_eq!(cut.chars().count(), MAX_DISPLAY_NAME_CHARS);
 }
+
+mod scim {
+    use std::collections::BTreeSet;
+
+    use jiff::{SignedDuration, Timestamp};
+    use litellm_domain::authz::Role;
+    use litellm_domain::identity::mapping::{MappingMatch, MappingTarget, RoleMapping};
+    use litellm_domain::identity::provider::{GuardConfig, ProviderScope};
+    use litellm_domain::identity::scim::{
+        DEFAULT_TOKEN_TTL, GroupChange, GroupFacts, GuardDecision, GuardWindow, MAX_TOKEN_TTL,
+        PatchKind, ScimChange, ScimError, ScimFilter, ScimUser, ScimUserChange, apply_group_patch,
+        apply_user_patch, destructive_count, diff_group, diff_user, guard_admit, guard_threshold,
+        parse_filter, parse_group, parse_patch, parse_token, parse_user, render_token,
+        scim_desired_grants, token_expires_at, validate_user_name,
+    };
+    use litellm_domain::ids::{IdentityProviderId, OrgId, RoleMappingId, TeamId, UserId};
+    use litellm_domain::keys::{parse_key, render_key};
+    use litellm_test_suite::{fixture_path, read_json};
+    use rust_decimal::Decimal;
+    use serde_json::{Value, json};
+    use ulid::Ulid;
+
+    fn fixtures(dir: &str) -> Vec<(String, Value)> {
+        let mut files: Vec<_> = std::fs::read_dir(fixture_path(dir))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+        files.sort();
+        files
+            .into_iter()
+            .map(|p| (p.display().to_string(), read_json(&p).unwrap()))
+            .collect()
+    }
+
+    fn user_of(v: &Value) -> ScimUser {
+        ScimUser {
+            user_name: v["userName"].as_str().unwrap().to_owned(),
+            external_id: v["externalId"].as_str().map(str::to_owned),
+            display_name: v["displayName"].as_str().map(str::to_owned),
+            active: v["active"].as_bool().unwrap(),
+        }
+    }
+
+    fn change_json(c: &ScimUserChange) -> Value {
+        let mut out = serde_json::Map::new();
+        if let Some(v) = &c.user_name {
+            out.insert("userName".into(), json!(v));
+        }
+        if let Some(v) = &c.external_id {
+            out.insert("externalId".into(), json!(v));
+        }
+        if let Some(v) = &c.display_name {
+            out.insert("displayName".into(), json!(v));
+        }
+        if let Some(v) = c.active {
+            out.insert("active".into(), json!(v));
+        }
+        Value::Object(out)
+    }
+
+    fn ids(list: &Value) -> BTreeSet<UserId> {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().parse().unwrap())
+            .collect()
+    }
+
+    fn id_strings(set: &BTreeSet<UserId>) -> Value {
+        json!(set.iter().map(ToString::to_string).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn scim_filter_and_patch() {
+        for dir in ["scim/rfc7644", "scim/okta_docs", "scim/entra_docs"] {
+            for (name, fx) in fixtures(dir) {
+                let Some(resource) = fx.get("resource").and_then(Value::as_str) else {
+                    continue;
+                };
+                let ops = parse_patch(&fx["patch"]).unwrap();
+                match resource {
+                    "user" => {
+                        let change = apply_user_patch(&user_of(&fx["current"]), &ops).unwrap();
+                        assert_eq!(change_json(&change), fx["expect"], "{name}");
+                    }
+                    _ => {
+                        let current = ids(&fx["current_members"]);
+                        let change = apply_group_patch(&current, &ops).unwrap();
+                        assert_eq!(id_strings(&change.add), fx["expect"]["add"], "{name}");
+                        assert_eq!(id_strings(&change.remove), fx["expect"]["remove"], "{name}");
+                    }
+                }
+            }
+        }
+
+        assert_eq!(
+            parse_filter(r#"userName eq "bjensen@example.com""#),
+            Ok(ScimFilter::UserNameEq("bjensen@example.com".to_owned()))
+        );
+        assert_eq!(
+            parse_filter(r#"  EXTERNALID   EQ   "a\"b" "#),
+            Ok(ScimFilter::ExternalIdEq("a\"b".to_owned()))
+        );
+        assert_eq!(
+            parse_filter(r#"displayName eq "Eng""#),
+            Ok(ScimFilter::DisplayNameEq("Eng".to_owned()))
+        );
+        for unsupported in [
+            r#"emails co "x""#,
+            r#"userName ne "x""#,
+            r#"userName eq x"#,
+            r#"userName eq "x" and active eq true"#,
+            r#"active eq true"#,
+            r#"userName eq"#,
+            "",
+        ] {
+            assert_eq!(
+                parse_filter(unsupported),
+                Err(ScimError::InvalidFilter),
+                "{unsupported}"
+            );
+        }
+        assert_eq!(ScimError::InvalidFilter.scim_type(), "invalidFilter");
+        assert_eq!(ScimError::Uniqueness.scim_type(), "uniqueness");
+        assert_eq!(ScimError::Mutability.scim_type(), "mutability");
+        assert_eq!(ScimError::NoTarget.scim_type(), "noTarget");
+        assert_eq!(ScimError::InvalidPath.scim_type(), "invalidPath");
+        assert_eq!(ScimError::InvalidValue.scim_type(), "invalidValue");
+        assert_eq!(ScimError::TooMany.scim_type(), "tooMany");
+    }
+
+    #[test]
+    fn scim_patch_rejects_malformed_operations() {
+        let patch = |ops: Value| {
+            parse_patch(&json!({
+                "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                "Operations": ops
+            }))
+        };
+        assert_eq!(
+            parse_patch(&json!({"Operations": [{"op": "add"}]})),
+            Err(ScimError::InvalidValue)
+        );
+        assert_eq!(patch(json!([])), Err(ScimError::InvalidValue));
+        assert_eq!(
+            patch(json!([{"op": "move", "path": "a"}])),
+            Err(ScimError::InvalidValue)
+        );
+        assert_eq!(
+            patch(json!([{"op": "add", "path": "a;b"}])),
+            Err(ScimError::InvalidPath)
+        );
+        assert_eq!(
+            patch(json!(vec![
+                json!({"op": "remove", "path": "displayName"});
+                1001
+            ])),
+            Err(ScimError::TooMany)
+        );
+        let ok = patch(json!([{"op": "ADD", "path": "displayName", "value": "x"}])).unwrap();
+        assert_eq!(ok[0].op, PatchKind::Add);
+
+        let user = ScimUser {
+            user_name: "a@example.com".to_owned(),
+            external_id: None,
+            display_name: None,
+            active: true,
+        };
+        let apply = |ops: Value| apply_user_patch(&user, &patch(ops).unwrap());
+        assert_eq!(apply(json!([{"op": "remove"}])), Err(ScimError::NoTarget));
+        assert_eq!(
+            apply(json!([{"op": "remove", "path": "userName"}])),
+            Err(ScimError::Mutability)
+        );
+        assert_eq!(
+            apply(json!([{"op": "replace", "path": "id", "value": "x"}])),
+            Err(ScimError::Mutability)
+        );
+        assert_eq!(
+            apply(json!([{"op": "replace", "path": "groups", "value": []}])),
+            Err(ScimError::Mutability)
+        );
+        assert_eq!(
+            apply(json!([{"op": "replace", "path": "active", "value": "maybe"}])),
+            Err(ScimError::InvalidValue)
+        );
+        assert_eq!(
+            apply(json!([{"op": "replace", "path": "active"}])),
+            Err(ScimError::InvalidValue)
+        );
+        assert_eq!(
+            apply(json!([{"op": "replace", "path": "userName", "value": "not-an-email"}])),
+            Err(ScimError::InvalidValue)
+        );
+        assert_eq!(
+            apply(json!([{"op": "replace", "value": "x"}])),
+            Err(ScimError::InvalidValue)
+        );
+        assert_eq!(
+            apply(json!([{"op": "replace", "path": "active", "value": "TRUE"}])),
+            Ok(ScimUserChange::default())
+        );
+        assert_eq!(
+            apply(json!([{"op": "replace", "path": "active", "value": "false"}]))
+                .unwrap()
+                .active,
+            Some(false)
+        );
+        assert_eq!(
+            apply(json!([{"op": "add", "path": "externalId", "value": "e-1"}]))
+                .unwrap()
+                .external_id,
+            Some(Some("e-1".to_owned()))
+        );
+        assert_eq!(
+            apply(json!([{"op": "add", "path": "externalId", "value": ""}])),
+            Err(ScimError::InvalidValue)
+        );
+    }
+
+    #[test]
+    fn scim_group_patch_forms_and_member_replacement() {
+        let a: UserId = "01HZX3K9M2N4P5Q6R7S8T9V0W1".parse().unwrap();
+        let b: UserId = "01HZX3K9M2N4P5Q6R7S8T9V0W2".parse().unwrap();
+        let current = BTreeSet::from([a, b]);
+        let patch = |ops: Value| {
+            parse_patch(&json!({
+                "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                "Operations": ops
+            }))
+            .unwrap()
+        };
+        let none = apply_group_patch(
+            &current,
+            &patch(json!([{"op": "replace", "path": "members", "value": []}])),
+        )
+        .unwrap();
+        assert_eq!(none.remove, current);
+        assert_eq!(destructive_count(ScimChange::Group(&none)), 2);
+
+        let rename = apply_group_patch(
+            &current,
+            &patch(json!([{"op": "replace", "path": "displayName", "value": " Platform "}])),
+        )
+        .unwrap();
+        assert_eq!(rename.display_name.as_deref(), Some("Platform"));
+        assert_eq!(destructive_count(ScimChange::Group(&rename)), 0);
+
+        let object_form = apply_group_patch(
+            &current,
+            &patch(json!([{"op": "replace", "value": {"displayName": "Ops", "members": [{"value": a.to_string()}]}}])),
+        )
+        .unwrap();
+        assert_eq!(object_form.display_name.as_deref(), Some("Ops"));
+        assert_eq!(object_form.remove, BTreeSet::from([b]));
+
+        let bad_id = apply_group_patch(
+            &current,
+            &patch(json!([{"op": "add", "path": "members", "value": [{"value": "not-an-id"}]}])),
+        );
+        assert_eq!(bad_id, Err(ScimError::InvalidValue));
+        let bad_selector = apply_group_patch(
+            &current,
+            &patch(json!([{"op": "remove", "path": "members[display eq \"x\"]"}])),
+        );
+        assert_eq!(bad_selector, Err(ScimError::InvalidPath));
+        let add_selector = apply_group_patch(
+            &current,
+            &patch(
+                json!([{"op": "add", "path": format!("members[value eq \"{a}\"]"), "value": []}]),
+            ),
+        );
+        assert_eq!(add_selector, Err(ScimError::InvalidPath));
+
+        assert_eq!(
+            diff_group(&current, &BTreeSet::from([b]), None),
+            GroupChange {
+                add: BTreeSet::new(),
+                remove: BTreeSet::from([a]),
+                display_name: None
+            }
+        );
+        let group = parse_group(&json!({
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+            "displayName": "Eng", "externalId": "g-1", "members": [{"value": a.to_string()}]
+        }))
+        .unwrap();
+        assert_eq!(
+            (group.display_name.as_str(), group.members),
+            ("Eng", BTreeSet::from([a]))
+        );
+        assert_eq!(
+            parse_group(&json!({"displayName": "Eng"})),
+            Err(ScimError::InvalidValue)
+        );
+        assert_eq!(
+            parse_group(
+                &json!({"schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"], "displayName": ""})
+            ),
+            Err(ScimError::InvalidValue)
+        );
+    }
+
+    #[test]
+    fn scim_user_resources_and_destructive_counts() {
+        let body = json!({
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+            "userName": "  Isaac.Brock@Example.com ",
+            "name": {"givenName": "Isaac", "familyName": "Brock"},
+            "externalId": "ext-1"
+        });
+        let user = parse_user(&body).unwrap();
+        assert_eq!(user.user_name, "isaac.brock@example.com");
+        assert_eq!(user.display_name.as_deref(), Some("Isaac Brock"));
+        assert!(user.active, "active defaults to true");
+        assert_eq!(
+            parse_user(&json!({"userName": "a@example.com"})),
+            Err(ScimError::InvalidValue)
+        );
+
+        for bad in [
+            "plain",
+            "a@b",
+            "a b@example.com",
+            "@example.com",
+            "x@jit.invalid",
+            "x@a.b.INVALID",
+            "01J8Z6Y2T4N5Q7R9S1V3W5X7Z9@jit.invalid",
+        ] {
+            assert_eq!(
+                validate_user_name(bad),
+                Err(ScimError::InvalidValue),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            validate_user_name("Ok@Example.Com").as_deref(),
+            Ok("ok@example.com")
+        );
+
+        let deactivate = ScimUserChange {
+            active: Some(false),
+            ..ScimUserChange::default()
+        };
+        let reactivate = ScimUserChange {
+            active: Some(true),
+            ..ScimUserChange::default()
+        };
+        let rename = ScimUserChange {
+            display_name: Some(None),
+            ..ScimUserChange::default()
+        };
+        assert_eq!(destructive_count(ScimChange::User(&deactivate)), 1);
+        assert_eq!(destructive_count(ScimChange::User(&reactivate)), 0);
+        assert_eq!(destructive_count(ScimChange::User(&rename)), 0);
+
+        let new = ScimUser {
+            active: false,
+            ..user.clone()
+        };
+        assert_eq!(diff_user(&user, &new), deactivate);
+        assert!(diff_user(&user, &user).is_empty());
+    }
+
+    fn cfg() -> GuardConfig {
+        GuardConfig::default()
+    }
+
+    #[test]
+    fn guard_threshold_and_window() {
+        assert_eq!(guard_threshold(&cfg(), 300), 50);
+        assert_eq!(guard_threshold(&cfg(), 1000), 100);
+        assert_eq!(
+            guard_threshold(&cfg(), 1001),
+            101,
+            "the proportional part rounds up"
+        );
+        assert_eq!(guard_threshold(&cfg(), 0), 50);
+        let custom = GuardConfig {
+            threshold_min: 5,
+            threshold_pct: Decimal::new(50, 2),
+            window_s: 300,
+        };
+        assert_eq!(guard_threshold(&custom, 20), 10);
+
+        let now = Timestamp::from_second(1_800_000_000).unwrap();
+        let minute = now.as_second() / 60;
+        let mut window = GuardWindow::default();
+        assert_eq!(
+            guard_admit(&mut window, minute, 50, 300, &cfg(), None, now),
+            GuardDecision::Proceed
+        );
+        let tripped = guard_admit(&mut window, minute, 1, 300, &cfg(), None, now);
+        assert!(
+            matches!(tripped, GuardDecision::Trip { retry_after_s } if (1..=900).contains(&retry_after_s)),
+            "{tripped:?}"
+        );
+        assert_eq!(
+            window.buckets.values().sum::<u64>(),
+            50,
+            "a tripped request is not counted"
+        );
+
+        let GuardDecision::Trip { retry_after_s } = tripped else {
+            return;
+        };
+        assert_eq!(
+            retry_after_s, 900,
+            "the oldest bucket leaves the window 15 minutes after its minute"
+        );
+
+        let mut later = window.clone();
+        assert_eq!(
+            guard_admit(
+                &mut later,
+                minute + 14,
+                1,
+                300,
+                &cfg(),
+                None,
+                now.checked_add(SignedDuration::from_mins(14)).unwrap()
+            ),
+            GuardDecision::Trip { retry_after_s: 60 },
+            "still inside the window"
+        );
+        let mut slid = window.clone();
+        let after = now.checked_add(SignedDuration::from_mins(15)).unwrap();
+        assert_eq!(
+            guard_admit(&mut slid, minute + 15, 1, 300, &cfg(), None, after),
+            GuardDecision::Proceed
+        );
+        assert_eq!(slid.buckets.len(), 1, "the old bucket slid out");
+
+        let approved = now.checked_add(SignedDuration::from_mins(5)).unwrap();
+        let mut under_approval = window.clone();
+        assert_eq!(
+            guard_admit(
+                &mut under_approval,
+                minute,
+                500,
+                300,
+                &cfg(),
+                Some(approved),
+                now
+            ),
+            GuardDecision::Proceed
+        );
+        assert_eq!(
+            under_approval.buckets.values().sum::<u64>(),
+            550,
+            "an approved change still counts"
+        );
+        let mut expired = window.clone();
+        assert!(
+            matches!(
+                guard_admit(&mut expired, minute, 1, 300, &cfg(), Some(now), now),
+                GuardDecision::Trip { .. }
+            ),
+            "approved_until is exclusive"
+        );
+
+        let mut big = GuardWindow::default();
+        assert_eq!(
+            guard_admit(&mut big, minute, 51, 300, &cfg(), None, now),
+            GuardDecision::Trip { retry_after_s: 900 },
+            "a request larger than the threshold waits a whole window"
+        );
+        let mut idle = GuardWindow::default();
+        assert_eq!(
+            guard_admit(&mut idle, minute, 0, 300, &cfg(), None, now),
+            GuardDecision::Proceed
+        );
+        assert!(idle.buckets.is_empty());
+
+        let stored: GuardWindow =
+            serde_json::from_value(serde_json::to_value(&window).unwrap()).unwrap();
+        assert_eq!(stored, window, "the jsonb form round-trips");
+    }
+
+    #[test]
+    fn scim_token_format_and_lifetime() {
+        let (token, prefix) = render_token(&[7u8; 64], &[9u8; 96]).unwrap();
+        let text = token.expose();
+        assert!(text.starts_with("scim-"));
+        assert_eq!(text.len(), "scim-".len() + 8 + 1 + 32);
+        assert_eq!(prefix.to_string(), &text[5..13]);
+        let parsed = parse_token(text).unwrap();
+        assert_eq!(parsed.prefix, prefix);
+        assert!(
+            parse_key(text).is_err(),
+            "a SCIM token is never a virtual key"
+        );
+        let (key, _) = render_key(&[7u8; 64], &[9u8; 96]).unwrap();
+        assert!(
+            parse_token(key.expose()).is_err(),
+            "a virtual key is never a SCIM token"
+        );
+        for bad in [
+            "scim-short",
+            "scim-12345678-tooshort",
+            &format!("{text}x"),
+            &text.replace("scim-", "sk-"),
+        ] {
+            assert!(parse_token(bad).is_err(), "{bad}");
+        }
+
+        let now = Timestamp::from_second(1_800_000_000).unwrap();
+        assert_eq!(
+            token_expires_at(now, None),
+            now.checked_add(DEFAULT_TOKEN_TTL).ok()
+        );
+        assert_eq!(
+            token_expires_at(now, Some(MAX_TOKEN_TTL)),
+            now.checked_add(MAX_TOKEN_TTL).ok()
+        );
+        assert_eq!(
+            token_expires_at(now, Some(MAX_TOKEN_TTL + SignedDuration::from_secs(1))),
+            None
+        );
+        assert_eq!(token_expires_at(now, Some(SignedDuration::ZERO)), None);
+        assert_eq!(
+            token_expires_at(now, Some(SignedDuration::from_secs(-5))),
+            None
+        );
+    }
+
+    fn mapping(group: &str, target: MappingTarget, confirm: bool) -> RoleMapping {
+        RoleMapping {
+            id: RoleMappingId::new(Ulid::new()),
+            match_: MappingMatch::ScimGroup(group.to_owned()),
+            target,
+            confirm_platform_role: confirm,
+        }
+    }
+
+    #[test]
+    fn scim_desired_grants_follow_the_provider_ceiling() {
+        let (org, other) = (OrgId::new(Ulid::new()), OrgId::new(Ulid::new()));
+        let team = TeamId::new(Ulid::new());
+        let provider = IdentityProviderId::new(Ulid::new());
+        let groups = [
+            GroupFacts {
+                name: "eng".to_owned(),
+                team: Some((org, team)),
+            },
+            GroupFacts {
+                name: "admins".to_owned(),
+                team: None,
+            },
+        ];
+        let maps = [
+            mapping("admins", MappingTarget::Org(org, Role::OrgAdmin), false),
+            mapping(
+                "eng",
+                MappingTarget::Team(org, team, Role::TeamAdmin),
+                false,
+            ),
+            mapping("admins", MappingTarget::Platform(Role::PlatformAdmin), true),
+            mapping("admins", MappingTarget::Org(other, Role::OrgAdmin), false),
+        ];
+        let granted = |scope, max| scim_desired_grants(provider, scope, max, &maps, &groups);
+
+        assert_eq!(
+            granted(ProviderScope::Org(org), Role::OrgAdmin),
+            BTreeSet::from([
+                MappingTarget::Org(org, Role::OrgAdmin),
+                MappingTarget::Team(org, team, Role::TeamAdmin),
+            ]),
+            "an org provider drops platform and foreign-org targets; the higher team role wins over member"
+        );
+        assert_eq!(
+            granted(ProviderScope::Org(org), Role::Member),
+            BTreeSet::from([MappingTarget::Team(org, team, Role::Member)]),
+            "max_role member lets only the default member grant through"
+        );
+        assert_eq!(
+            granted(ProviderScope::Org(org), Role::Viewer),
+            BTreeSet::new(),
+            "a viewer provider cannot grant member"
+        );
+        let platform = granted(ProviderScope::Platform, Role::PlatformAdmin);
+        assert!(platform.contains(&MappingTarget::Platform(Role::PlatformAdmin)));
+        assert!(platform.contains(&MappingTarget::Org(org, Role::OrgAdmin)));
+        assert_eq!(
+            scim_desired_grants(
+                provider,
+                ProviderScope::Platform,
+                Role::PlatformAdmin,
+                &[],
+                &[groups[1].clone()]
+            ),
+            BTreeSet::new(),
+            "a group without team or mapping grants nothing"
+        );
+    }
+}

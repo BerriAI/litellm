@@ -1,0 +1,10 @@
+{
+  "source": "RFC 7644 3.5.2.3 replace members",
+  "resource": "group",
+  "current_members": ["01HZX3K9M2N4P5Q6R7S8T9V0W1", "01HZX3K9M2N4P5Q6R7S8T9V0W2"],
+  "patch": {
+    "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+    "Operations": [{"op": "replace", "path": "members", "value": [{"value": "01HZX3K9M2N4P5Q6R7S8T9V0W2"}, {"value": "01HZX3K9M2N4P5Q6R7S8T9V0W3"}]}]
+  },
+  "expect": {"add": ["01HZX3K9M2N4P5Q6R7S8T9V0W3"], "remove": ["01HZX3K9M2N4P5Q6R7S8T9V0W1"]}
+}

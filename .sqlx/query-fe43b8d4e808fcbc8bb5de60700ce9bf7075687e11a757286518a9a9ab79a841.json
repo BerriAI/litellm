@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE users SET status = 'scim_deactivated', session_epoch = session_epoch + 1,\n                          version = version + 1, updated_at = now()\n          WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fe43b8d4e808fcbc8bb5de60700ce9bf7075687e11a757286518a9a9ab79a841"
+}
