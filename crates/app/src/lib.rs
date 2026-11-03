@@ -13,6 +13,7 @@ pub mod end_users;
 pub mod identity;
 pub mod jobs;
 pub mod ops;
+pub mod plugins;
 pub mod router;
 pub mod secrets;
 

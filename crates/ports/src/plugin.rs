@@ -1,0 +1,122 @@
+//! Pipeline plugin contract (design §8.6, §6.6).
+//!
+//! Plugins only see the views defined here and never the live call state. `pre_call` receives a
+//! working copy of the context, so the chain, not the plugin, decides whether a change is
+//! acceptable.
+
+use bytes::Bytes;
+use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
+
+/// Which pipeline hooks a plugin subscribes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HookSet {
+    pub pre_call: bool,
+    pub during_call: bool,
+    pub post_call: bool,
+    pub on_stream_chunk: bool,
+}
+
+/// Authenticated caller as visible to plugins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrincipalSummary {
+    pub key_id: String,
+    pub team_id: Option<String>,
+    pub org_id: Option<String>,
+}
+
+/// The call as visible to plugins. `principal`, `group`, `model` and `tags` determine
+/// authorization and admission bounds, so a plugin cannot change them without a new
+/// authorization round. `request` is the frozen request body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallContextView {
+    pub principal: PrincipalSummary,
+    pub group: String,
+    pub model: String,
+    pub tags: Vec<String>,
+    pub request: serde_json::Value,
+}
+
+impl CallContextView {
+    /// Whether `other` differs in any field that authorization or admission depends on.
+    pub fn authorization_differs(&self, other: &CallContextView) -> bool {
+        self.principal != other.principal
+            || self.group != other.group
+            || self.model != other.model
+            || self.tags != other.tags
+    }
+}
+
+/// A complete (non-streaming) response about to be sent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResponseView {
+    pub status: u16,
+    pub body: serde_json::Value,
+}
+
+/// One stream chunk about to be sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkView {
+    pub index: u64,
+    pub data: Bytes,
+}
+
+/// What a plugin decided about the call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginOutcome {
+    Continue,
+    Reject {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    /// The plugin changed the view it was given.
+    Modified,
+}
+
+/// A plugin's own failure. Carries no detail, so nothing from the request can leak through it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PluginError {
+    #[error("plugin dependency unavailable")]
+    Unavailable,
+    #[error("plugin failed")]
+    Internal,
+}
+
+pub type PluginResult = Result<PluginOutcome, PluginError>;
+
+fn proceed<'a>() -> BoxFuture<'a, PluginResult> {
+    std::future::ready(Ok(PluginOutcome::Continue)).boxed()
+}
+
+/// A pipeline plugin. Every hook defaults to `Continue`; `hooks` declares which ones run.
+pub trait Plugin: Send + Sync {
+    fn id(&self) -> &str;
+
+    fn hooks(&self) -> HookSet;
+
+    fn pre_call<'a>(&'a self, _ctx: &'a mut CallContextView) -> BoxFuture<'a, PluginResult> {
+        proceed()
+    }
+
+    /// Runs concurrently with the upstream request.
+    fn during_call<'a>(&'a self, _ctx: &'a CallContextView) -> BoxFuture<'a, PluginResult> {
+        proceed()
+    }
+
+    fn post_call<'a>(
+        &'a self,
+        _ctx: &'a CallContextView,
+        _out: &'a mut ResponseView,
+    ) -> BoxFuture<'a, PluginResult> {
+        proceed()
+    }
+
+    fn on_stream_chunk<'a>(
+        &'a self,
+        _ctx: &'a CallContextView,
+        _chunk: &'a mut ChunkView,
+    ) -> BoxFuture<'a, PluginResult> {
+        proceed()
+    }
+}
