@@ -66,7 +66,7 @@ async fn mock_response_settles_zero_without_upstream() {
             serde_json::to_value(&body).unwrap()["choices"][0]["message"]["content"],
             "canned"
         );
-        assert_eq!(response.headers.response_cost, litellm_domain::money::Money::ZERO);
+        assert_eq!(response.headers.response_cost, Some(litellm_domain::money::Money::ZERO));
         assert!(proxy.captured_requests().is_empty(), "no outbound connection");
         assert_eq!(rig.stack.in_state("settled").await, 1);
         assert_eq!(rig.stack.in_state("dispatched").await, 0);

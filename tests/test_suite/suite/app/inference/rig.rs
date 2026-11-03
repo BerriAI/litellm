@@ -223,6 +223,9 @@ struct Admission {
     retries: Arc<AtomicU64>,
     /// The items every settlement was asked to write.
     settled: Arc<Mutex<Vec<SettleItem>>>,
+    /// How many upstream streams were already dropped when each settlement began.
+    dropped: Arc<AtomicUsize>,
+    dropped_at_settle: Arc<Mutex<Vec<usize>>>,
 }
 
 impl CallAdmission for Admission {
@@ -294,6 +297,10 @@ impl CallAdmission for Admission {
                 },
             )))));
         }
+        self.dropped_at_settle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(self.dropped.load(Ordering::SeqCst));
         self.settled
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -376,6 +383,7 @@ pub(in crate::app) struct Rig {
     pub(in crate::app) cache_reuse: Arc<AtomicBool>,
     pub(in crate::app) settle_retries: Arc<AtomicU64>,
     pub(in crate::app) settled: Arc<Mutex<Vec<SettleItem>>>,
+    pub(in crate::app) dropped_at_settle: Arc<Mutex<Vec<usize>>>,
     pub(in crate::app) health: Arc<HealthView>,
     pub(in crate::app) sealer: Arc<KeyRingSealer>,
     pub(in crate::app) plans: Arc<Mutex<Vec<CallPlan>>>,
@@ -425,6 +433,24 @@ impl Rig {
         allow_fault_injection: bool,
         plugins: Vec<PluginBinding>,
     ) -> Rig {
+        Rig::open_timed(
+            case,
+            setup,
+            allow_fault_injection,
+            plugins,
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    /// As [`Rig::open_full`], with the time a blocked write to a client stream may take.
+    pub(in crate::app) async fn open_timed(
+        case: &str,
+        setup: Setup,
+        allow_fault_injection: bool,
+        plugins: Vec<PluginBinding>,
+        stream_write_timeout: Duration,
+    ) -> Rig {
         let mut stack = Stack::open(case, setup).await;
         stack.running.caught_up(&stack.fx).await;
         let handle = stack.running.handle.clone();
@@ -468,6 +494,7 @@ impl Rig {
         let cache_reuse = Arc::new(AtomicBool::new(false));
         let settle_retries = Arc::new(AtomicU64::new(0));
         let settled = Arc::new(Mutex::new(Vec::new()));
+        let dropped_at_settle = Arc::new(Mutex::new(Vec::new()));
         let sealer = {
             let mut material = [0u8; 32];
             rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut material);
@@ -495,6 +522,8 @@ impl Rig {
                 window: Arc::clone(&admit_window),
                 retries: Arc::clone(&settle_retries),
                 settled: Arc::clone(&settled),
+                dropped: Arc::clone(&stub.dropped),
+                dropped_at_settle: Arc::clone(&dropped_at_settle),
             }),
             router,
             cache: Arc::new(SeenCache {
@@ -521,6 +550,7 @@ impl Rig {
                 allow_fault_injection,
                 estimate_tokenizer: "o200k_base",
                 plugin_policy_version: 1,
+                stream_write_timeout,
             },
         };
         let svc = Arc::new(svc);
@@ -533,6 +563,7 @@ impl Rig {
             cache_reuse,
             settle_retries,
             settled,
+            dropped_at_settle,
             health,
             stack,
             plans,

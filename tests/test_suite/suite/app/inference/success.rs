@@ -89,7 +89,7 @@ async fn success_settles_at_the_priced_amount_and_sets_the_headers() {
         let cost = expected_cost(&rig);
         assert!(cost > Money::ZERO);
         assert_eq!(response.status, 200);
-        assert_eq!(response.headers.response_cost, cost);
+        assert_eq!(response.headers.response_cost, Some(cost));
         assert_eq!(response.headers.model_group, "stubbed");
         assert_eq!(response.headers.deployment, Some(deployment));
         assert!(!response.headers.fallback);
@@ -135,7 +135,7 @@ async fn a_fallback_success_is_marked_and_names_the_serving_group() {
         let response = rig.call(chat("primary"), &[]).await.unwrap();
         assert!(response.headers.fallback);
         assert_eq!(response.headers.model_group, "backup");
-        assert_eq!(response.headers.response_cost, expected_cost(&rig));
+        assert_eq!(response.headers.response_cost, Some(expected_cost(&rig)));
         assert_eq!(
             rig.stack.in_state("settled").await,
             2,
@@ -160,7 +160,7 @@ async fn a_cache_hit_settles_at_zero_without_calling_the_provider() {
         rig.cache_reuse.store(true, Ordering::SeqCst);
         let hit = rig.call(chat("cached"), &[]).await.unwrap();
         assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(hit.headers.response_cost, Money::ZERO);
+        assert_eq!(hit.headers.response_cost, Some(Money::ZERO));
         assert_eq!(answer(&hit.body), "original");
         assert_eq!(rig.stack.in_state("settled").await, 2);
         let events = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM spend_events"#)
@@ -574,7 +574,8 @@ async fn a_reload_mid_call_does_not_change_the_pricing_snapshot() {
         let (response, ()) = tokio::join!(call, reload);
         let response = response.unwrap();
         assert_eq!(
-            response.headers.response_cost, cost,
+            response.headers.response_cost,
+            Some(cost),
             "priced under the snapshot the call froze, not the one loaded since"
         );
         rig.close().await;

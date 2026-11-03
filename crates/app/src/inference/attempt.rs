@@ -787,7 +787,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         };
         let cost = item.cost.total;
         let mut headers = self.headers(&f, served, Some(deployment.id), fallback, &ticket, row);
-        headers.response_cost = cost;
+        headers.response_cost = Some(cost);
         let tokens = tokens_of(&usage);
         let reusable = serde_json::to_value(&resp).ok();
         let final_resp = match self.after_upstream(&f, resp, &ticket).await {

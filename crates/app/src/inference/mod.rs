@@ -48,6 +48,8 @@ pub struct InferenceConfig {
     pub estimate_tokenizer: &'static str,
     /// Version of the plugin policy; part of every cache key (§8.5).
     pub plugin_policy_version: u64,
+    /// How long a write to a client stream may stay blocked before the client counts as gone.
+    pub stream_write_timeout: std::time::Duration,
 }
 
 /// The wire shapes and accessors of one endpoint family (chat, completions, messages).
@@ -122,7 +124,8 @@ pub struct ResponseHeaders {
     pub deployment: Option<DeploymentId>,
     pub fallback: bool,
     pub dropped_params: Vec<String>,
-    pub response_cost: Money,
+    /// The spend of the call; absent for a stream, whose cost is only known at its end.
+    pub response_cost: Option<Money>,
     pub ratelimit: RateLimitHeaders,
 }
 
