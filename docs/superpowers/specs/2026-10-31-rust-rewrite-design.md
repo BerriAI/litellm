@@ -4198,15 +4198,17 @@ pub struct GuardrailBlocked {
 
 **SAML 2.0**（需 `saml_sso` 授权）：
 
-- **库选择**：`samael` crate，启用其 `xmlsec` feature 做 XML-DSig 验签。该 feature 依赖 C 库 **libxml2、xmlsec1、OpenSSL**，构建镜像需要安装这些开发包。运行镜像改为静态链接，或使用带这几个库的 distroless-cc 基础镜像。这是 V1 唯一引入的 XML C 依赖，不违反"零 Python"，但要纳入 CVE 监控（重点是 libxml2）。纯 Rust 的 XML-DSig 实现不够成熟，自研排他规范化（exc-c14n）的风险高于引入这些 C 依赖。P0-R 已完成评估（`docs/adrs/adr_009_saml_library_choice.md`，**[设计方决定]**）：`samael` 钉为 `=0.0.22`（`default-features = false, features = ["xmlsec"]`）并 `cargo vendor`，xmlsec1 与 libxml2 版本在构建镜像中钉死；`infra-identity` 暴露网关自有的 `SamlVerifier` 包装，`samael` 的类型与默认值不进入 `app`/`domain`，与本设计不同的默认值全部显式设置（算法白名单、`max_clock_skew = 60s`、`max_issue_delay`）。xmlsec1 薄 FFI 封装保留为备选（不并行实现），触发条件见 adr_009（`samael` 出现签名包装或验签绕过且 30 天未修、12 个月无维护而 C 库公告未关闭、或 P6 攻击套件仅靠包装层改动无法通过）；P6 开始时重跑该评估。
-- **adr_009 的 10 项防线**（P6 必须实现并以真实样本先写失败测试，与库选择无关）：① XML 库之前的预解析守卫（256 KiB、拒绝 `<!DOCTYPE`/`<!ENTITY`、限深度与属性数）；② 签名包装（XSW）攻击测试，至少 8 种经典变体加重复 ID、多 Assertion、签名覆盖元素与消费元素不一致；③ 默认拒绝的算法表（只允许 RSA/ECDSA-SHA256/384/512、SHA-256/384/512 摘要、exc-c14n；无条件拒绝 SHA-1、MD5、HMAC、DSA、< 2048 位 RSA、`rsa-1_5`，拒绝表不可配置）；④ 只用预配置证书，忽略 `KeyInfo`；⑤ 时钟界限（60s 偏差，Conditions 与 SubjectConfirmationData 两端都校验）；⑥ Audience、Recipient、Destination、InResponseTo（`saml_req:{id}` GETDEL）；⑦ 重放缓存（全部 SAML 流程）`saml_replay:{assertion_id}` SET NX 至 NotOnOrAfter+偏差，Redis 不可用时 fail closed；⑧ Assertion 结构（默认 `WantAssertionsSigned`、未配置解密时拒绝加密 Assertion、拒绝非 success `StatusCode`）；⑨ 身份字段只读规范化文本节点；⑩ 库版本门（钉死的 xmlsec1/libxml2 跑全套件，`cargo audit` 与镜像扫描覆盖 C 库）。下列加固条目是这 10 项的设计侧摘要。
+- **库选择**（**[用户决定]**，2026-11-03，正式记录 `docs/adrs/adr_023_saml_pure_rust_xml_signature.md`；原方案见 adr_009，已被 adr_023 取代）：验签走纯 Rust，不依赖 libxml2、xmlsec1、OpenSSL 等任何系统 C 库，Linux 部署不携带这些库。XML-DSig 验签引擎用 `bergshamra-dsig`、`-keys`、`-xml`、`-c14n`（均 `=0.11.1`）加 `uppsala =0.12.0`，只启用 `rustcrypto`，关闭 `legacy-algorithms`、`post-quantum`、`pkcs11`，精确版本钉死并 `cargo vendor`（排除出 workspace members）；SAML 协议层（Response/Assertion/Conditions 校验、重放、元数据、AuthnRequest 签名）在 `infra-identity` 自写；不依赖 `saml-rs`、`risaml`、`ribergshamra`、`saml`、`nornir-auth-saml`。该库的默认值不安全，必须由包装层全部收紧（逐条见 adr_023）：XSW 变体库返回 VALID 且没有 reduce 机制，必须按节点身份取用、按固定路径读字段；SHA-1 无法通过特性关闭，只能验签前预检；默认特性接受 MD5 与 1024 位 RSA；`verify(&str)` 允许 DOCTYPE；Reference 相对路径 URI 在验签前读 cwd 文件；XSLT/XPath 变换在验签前执行；属性数无上限；`element_text()` 只返回第一个文本节点（注释注入）。`infra-identity` 暴露网关自有的 `SamlVerifier` 包装，`bergshamra`/`uppsala` 的类型与默认值不进入 `app`/`domain`（这是可替换边界）。项目健康风险（单维护者、创建于 2026-02、加固 PR 未合并、无披露流程）由钉死、vendor、季度复审与攻击套件进 CI 缓解；CI 另设仅测试用的 xmlsec1 交叉验证作业，同一批攻击样本同时喂给 xmlsec1 与本验证器、结果必须一致，xmlsec1 只存在于该作业容器，不进生产镜像。触发条件（`bergshamra` 出现签名绕过且 30 天未修、12 个月无活动、攻击套件无法全部通过）与回退路径（xmlsec1 薄 FFI 封装或回到 `samael`，均需新 ADR）见 adr_023。未验证项（musl 与 aarch64-linux 构建、xmlsec1 交叉对比、ADFS SHA-384/512 样本、其余候选库的攻击样本）是 P6 Task 21 的入口条件。
+- **加密断言（EncryptedAssertion）：V1 不支持，见 adr_023**（**已知缺口**，附录 A.3.7 登记）：解密需要用 SP 私钥做 RSA-OAEP，受无补丁的 RUSTSEC-2023-0071（Marvin）影响。收到加密断言时明确拒绝、返回清晰错误、不尝试解密；使用加密断言的 IdP 需在 IdP 侧改为只签名不加密，SAML provider 配置页提示这一点。重新启用的条件：Marvin 有补丁，或有经测试的常量时间 RSA-OAEP 解密实现，并需要新 ADR。
+- **adr_009 的 10 项防线**（沿用，adr_023 逐项标注"库自带 / 包装层补 / 库层无法实现"；P6 必须实现并以真实样本先写失败测试，与库选择无关）：① XML 库之前的预解析守卫（256 KiB、拒绝 `<!DOCTYPE`/`<!ENTITY`、限深度与属性数）；② 签名包装（XSW）攻击测试，至少 8 种经典变体加重复 ID、多 Assertion、签名覆盖元素与消费元素不一致；③ 默认拒绝的算法表（只允许 RSA/ECDSA-SHA256/384/512、SHA-256/384/512 摘要、exc-c14n；无条件拒绝 SHA-1、MD5、HMAC、DSA、< 2048 位 RSA、`rsa-1_5`，拒绝表不可配置）；④ 只用预配置证书，忽略 `KeyInfo`；⑤ 时钟界限（60s 偏差，Conditions 与 SubjectConfirmationData 两端都校验）；⑥ Audience、Recipient、Destination、InResponseTo（`saml_req:{id}` GETDEL）；⑦ 重放缓存（全部 SAML 流程）`saml_replay:{assertion_id}` SET NX 至 NotOnOrAfter+偏差，Redis 不可用时 fail closed；⑧ Assertion 结构（默认 `WantAssertionsSigned`、任何加密 Assertion 一律明确拒绝且不尝试解密（V1 不支持，adr_023）、拒绝非 success `StatusCode`）；⑨ 身份字段只读规范化文本节点；⑩ 库版本门（`Cargo.lock` 钉死与 vendor、`cargo audit`、`cargo deny`，全套攻击样本进 CI，外加仅测试用的 xmlsec1 交叉验证作业；无系统 C 库，adr_023）。下列加固条目是这 10 项的设计侧摘要。
 - **加固**：
   - SAMLResponse 解码后不超过 256 KiB；禁用 DTD 与外部实体（XXE），限制节点深度。
   - 签名算法白名单为 RSA-SHA256 及以上与 ECDSA-SHA256 及以上；SHA-1（签名与摘要）、MD5、HMAC、DSA **无条件拒绝**：拒绝表固定在代码中、不可配置，配置只能收窄允许表（adr_009 第 3 项）。
   - 验签只使用 IdP metadata 中**预先配置的证书**，忽略消息自带的 KeyInfo 证书。
   - 默认要求 `WantAssertionsSigned=true`。
-  - 只使用**被已验证签名的 Reference 实际覆盖的那个 Assertion 节点**（按节点身份取用，不按 ID 重新查找）；拒绝含多个 Assertion、重复 ID、存在加密 Assertion 但未配置解密、签名覆盖 Response 但 Assertion 在其外部等结构。
-  - 校验 `Destination`、`Recipient`（等于本 provider 的 ACS）、`Audience`（等于 SP entityID）、`NotBefore`/`NotOnOrAfter`（允许 60s 偏差）、`SubjectConfirmationData`。
+  - 只使用**被已验证签名的 Reference 实际覆盖的那个 Assertion 节点**（按节点身份取用，不按 ID 重新查找）；拒绝含多个 Assertion、重复 ID、任何加密 Assertion（V1 不支持，adr_023）、签名覆盖 Response 但 Assertion 在其外部等结构；Assertion 必须是根 Response 的直接子节点。
+  - 校验 `Destination`、`Recipient`（等于本 provider 的 ACS）、`Audience`（等于 SP entityID）、`NotBefore`/`NotOnOrAfter`（允许 60s 偏差）、`SubjectConfirmationData`；断言有效期不得超过 7 天，超过即拒绝（重放缓存窗口上限为 7 天，窗口必须不短于断言可被接受的时间）。
+  - SAML 邮箱信任：`email_verified` 必须为 `Some(true)` 才视为可信，IdP 没有声明时按不可信处理。
   - SP 发起时校验 `InResponseTo`，与 Redis 中 `saml_req:{id}` 绑定。IdP 发起默认关闭。重放缓存适用于**全部** SAML 流程（SP 发起与 IdP 发起）：Assertion ID 以 SET NX 写入 Redis `saml_replay:{assertion_id}`，保留到 NotOnOrAfter + 允许的时钟偏差（60s），重复使用即拒绝；Redis 不可用时 fail closed（adr_009 第 7 项）。
   - NameID 与属性值都从**规范化后的文本节点**读取，防止注释注入，对应 CVE-2017-11427 这一类问题。
 - SP metadata 通过 `GET /auth/v1/saml/{provider_id}/metadata` 提供。SP 签名证书来自该 provider 的 credential，支持请求签名（AuthnRequestsSigned）与双证书轮换。
@@ -4321,7 +4323,7 @@ MCP 入站认证复用本节的解析链：virtual key、JWT、OAuth2，均受�
 #### 8.21.13 测试要点（`test_suite`）
 
 - **OIDC**：用容器化的真实 Keycloak 实例录制交互（遵守"不用模拟数据"），覆盖 PKCE、state 或 nonce 重放、`aud` 错误、`email_verified=false`、`hd`/`tid` 不符、组超额回退。
-- **SAML**：用 Keycloak 作为 IdP 生成真实断言，在其基础上构造攻击样本：XSW 1–8 变体（Somorovsky 等，"On Breaking SAML"，2012）、未签名的 Assertion 包在已签名的 Response 中、重复 ID、NameID 注释注入（CVE-2017-11427 类）、XXE 与实体膨胀、SHA-1 签名、使用 KeyInfo 中自带证书、Audience/Destination/Recipient 错误、过期、重放、IdP 发起开关。
+- **SAML**：用 Keycloak 作为 IdP 生成真实断言，在其基础上构造攻击样本：XSW 1–8 变体（Somorovsky 等，"On Breaking SAML"，2012）、未签名的 Assertion 包在已签名的 Response 中、重复 ID、NameID 注释注入（CVE-2017-11427 类）、XXE 与实体膨胀、SHA-1 签名、使用 KeyInfo 中自带证书、Audience/Destination/Recipient 错误、过期、重放、IdP 发起开关、加密 Assertion（V1 不支持，必须被明确拒绝且不尝试解密，adr_023）。
 - **SCIM**：Okta 与 Entra 的真实请求录制回放；熔断阈值边界；`DELETE /Groups` 后 team 与 key 都保持不变；未授权时返回 403 且数据不变；并发开户与席位竞争。
 - **JWT**：算法混淆（RS256 公钥被当作 HS256 密钥）、`kid` 不存在、JWKS 不可用时的过期副本窗口、多租户 issuer 缺少租户固定、组织级 provider 试图映射到其他组织的 team 或 key。
 - **提权回归**：webhook、introspection、可信头、SCIM、custom SSO 返回或携带角色时，都不得产生超出映射上限的权限；从不可信对端伪造可信头时，该头被剥离。
@@ -6345,7 +6347,7 @@ Redis 键空间统一前缀 `lgw:`，同一限流作用域使用 hash tag `{scop
 | 托管文件放置到 3 个 deployment，其中 1 个上传失败；删除时 1 个 provider 返回 5xx | `min_bindings` 未满足时整体转 `deleting` 并补偿删除已建绑定；删除对客户端立即 404，失败绑定由补偿任务重试，超限转 `orphaned` 并告警；推理只路由到有 active 绑定的 deployment（§8.18.7） |
 | MCP 有状态会话：POST 落到不同实例、GET 流持有实例 kill -9 后以 `Last-Event-ID` 重连、elicitation 应答落到非等待实例 | 会话在任一实例恢复；回放窗口内事件补发，超窗时先发警告通知；应答经实例频道转交给等待方；不同所有者访问返回 404（§8.10.5） |
 | 授权：到期前 30 天、到期、宽限期结束、吊销列表导入、时钟回拨 1 天、50 个 SCIM 开户争抢最后 1 个席位 | 依次进入 expiring、grace、lapsed，吊销即刻进入 community；回拨不使 `t_eval` 倒退并告警；恰好 1 个开户成功；任何状态下推理、key 认证、OIDC 登录、预算、审计、secret 解密均可用（§8.17.14） |
-| SAML 攻击样本（XSW、未签名 Assertion、注释注入、XXE、SHA-1、KeyInfo 自带证书、重放）与 SCIM 批量停用超过阈值、`DELETE /Groups` | 全部断言被拒绝；SCIM 熔断返回 503 并告警，未批准前不再执行破坏性操作；删组只解除 provider 授予的成员关系，team 与 key 不变（§8.21.4、§8.21.7） |
+| SAML 攻击样本（XSW、未签名 Assertion、注释注入、XXE、SHA-1、KeyInfo 自带证书、重放、加密 Assertion）与 SCIM 批量停用超过阈值、`DELETE /Groups` | 全部断言被拒绝；SCIM 熔断返回 503 并告警，未批准前不再执行破坏性操作；删组只解除 provider 授予的成员关系，team 与 key 不变（§8.21.4、§8.21.7） |
 | guardrail 8 种模式：pre 改写、during 在提交点前后阻断、post 流式 holdback、logging_only、MCP 三模式、realtime 转写阻断、fail_open/fail_closed、有价格驱动 | 每种模式在 §8.20.2 规定的挂点执行；提交点前阻断取消上游并返回错误，提交点后按协议错误结束流；fail_closed 返回 503；有价格驱动作为附属 operation 与主调用同事务准入与结算 |
 | outbox 排序器 leader 切换、目的地持续 5xx、毒事件、目的地落后超过保留期 | 切换期间事件只在 outbox 堆积、seq 区间无空洞；故障目的地熔断不影响结算与其他目的地；毒事件二分定位入 DLQ；落后目的地标 `stalled` 并记录 `integration_gaps`（§8.19.3） |
 | 请求日志：认证失败洪泛、写入队列满、PG 写入失败、读取正文 | 认证失败明细按实例与 IP 限速、rollup 计数精确；丢弃计入 `litellm_request_log_dropped_total` 并告警，不影响请求与财务；无 `request_logs:read_body` 权限读取正文被拒绝，读取写审计（§8.26） |
@@ -6438,13 +6440,13 @@ V1 为单区域部署；跨区域主备不在 V1 范围，扩展点为 PG 跨区
 
 下表编号仅用于本设计引用，正式 ADR 编号接续已有目录，不覆盖既有 usage ADR
 
-P0-R 已写入的正式 ADR：`adr_007`（性能门槛与基准基线，§10、§11、§15）、`adr_008`（MCP 会话恢复，对应下表 ADR-019 的实现方案，§8.10.3、§8.10.5）、`adr_009`（SAML 库选择，§8.21.4）、`adr_010`（离线回放验收，§11、§13）。
+P0-R 已写入的正式 ADR：`adr_007`（性能门槛与基准基线，§10、§11、§15）、`adr_008`（MCP 会话恢复，对应下表 ADR-019 的实现方案，§8.10.3、§8.10.5）、`adr_009`（SAML 库选择，§8.21.4；已被 `adr_023` 取代）、`adr_010`（离线回放验收，§11、§13）。
 
 P1 已写入的正式 ADR：`adr_011`（DB 配置与 LISTEN/NOTIFY 快照，§8.12，设计 ADR-006）、`adr_012`（凭证信封加密，§8.13，设计 ADR-007）、`adr_013`（运行环境前提，§4.1、§13.1，设计 ADR-013）、`adr_014`（后台任务选主与围栏，§8.16，设计 ADR-020）、`adr_015`（价格版本与目录完整内容，§8.8，设计 ADR-025）、`adr_016`（范围化 config_revision，§8.12，设计 ADR-026）。
 
 P2 已写入的正式 ADR（实现期回写（P2））：`adr_017`（PG 是预算与账本的唯一权威，§8.2、§8.7，设计 ADR-004）、`adr_018`（每 attempt 独立 operation 与不分区幂等记录，§8.7、§8.7.1、§8.16，设计 ADR-005）、`adr_019`（全局 + 组织私有资源归属，§6.1、§6.3，设计 ADR-010）、`adr_020`（调用前持久化意图、提交结算后返回成功，§8.7、§8.7.1，设计 ADR-012）、`adr_021`（fan-out part 批量准入与结算，§8.7、§8.18.1，设计 ADR-027）、`adr_022`（G3 先以事务级驱动测量，含 HTTP 项的延迟门槛在 P3 以 k6 测量；修订 `adr_007` §6 G3 与 §7，§10、§11、§15，无设计编号）。
 
-**两套编号的对应**：正文中 `ADR-0xx` 一律指下表的设计编号；`adr_0xx` 一律指 `docs/adrs/` 下的正式文件。已有文件的设计编号：ADR-003 → `adr_002_calendar_aligned_budget_periods.md`；ADR-009 → `adr_003_delete_old_implementation_on_branch.md`；ADR-019 → `adr_008_mcp_session_resumption_with_rmcp.md`（实现方案）；ADR-021 → `adr_004_disjoint_usage_fields.md`；ADR-023 → `adr_005_settlement_basis_matrix.md`；ADR-028 → `adr_006_full_replacement_zero_python.md`；**P1 写入**：ADR-006 → `adr_011_db_config_listen_notify_snapshots.md`，ADR-007 → `adr_012_credential_envelope_encryption.md`，ADR-013 → `adr_013_runtime_environment_assumptions.md`，ADR-020 → `adr_014_job_scheduler_advisory_lock_leader_epoch.md`，ADR-025 → `adr_015_price_version_catalog_content.md`，ADR-026 → `adr_016_scoped_config_revision.md`；**P2 写入**（实现期回写（P2），计划 Task 24）：ADR-004 → `adr_017_pg_sole_budget_and_ledger_authority.md`，ADR-005 → `adr_018_per_attempt_operation_and_unpartitioned_idempotency.md`，ADR-010 → `adr_019_global_and_org_private_resource_ownership.md`，ADR-012 → `adr_020_intent_before_call_and_settle_before_success.md`，ADR-027 → `adr_021_fan_out_parts_batched_admission.md`。`adr_001`（provider 专有 usage 字段作为 usage extras，参考仓库既有）、`adr_007`、`adr_009`、`adr_010`、`adr_022`（G3 先以事务级驱动测量，修订 `adr_007` §6 G3 与 §7，计划 D2）没有对应的设计编号。其余设计编号尚无文件，按路线图"ADR 归属"表在所属阶段写入，届时在本段补充对应。
+**两套编号的对应**：正文中 `ADR-0xx` 一律指下表的设计编号；`adr_0xx` 一律指 `docs/adrs/` 下的正式文件。已有文件的设计编号：ADR-003 → `adr_002_calendar_aligned_budget_periods.md`；ADR-009 → `adr_003_delete_old_implementation_on_branch.md`；ADR-019 → `adr_008_mcp_session_resumption_with_rmcp.md`（实现方案）；ADR-021 → `adr_004_disjoint_usage_fields.md`；ADR-023 → `adr_005_settlement_basis_matrix.md`；ADR-028 → `adr_006_full_replacement_zero_python.md`；**P1 写入**：ADR-006 → `adr_011_db_config_listen_notify_snapshots.md`，ADR-007 → `adr_012_credential_envelope_encryption.md`，ADR-013 → `adr_013_runtime_environment_assumptions.md`，ADR-020 → `adr_014_job_scheduler_advisory_lock_leader_epoch.md`，ADR-025 → `adr_015_price_version_catalog_content.md`，ADR-026 → `adr_016_scoped_config_revision.md`；**P2 写入**（实现期回写（P2），计划 Task 24）：ADR-004 → `adr_017_pg_sole_budget_and_ledger_authority.md`，ADR-005 → `adr_018_per_attempt_operation_and_unpartitioned_idempotency.md`，ADR-010 → `adr_019_global_and_org_private_resource_ownership.md`，ADR-012 → `adr_020_intent_before_call_and_settle_before_success.md`，ADR-027 → `adr_021_fan_out_parts_batched_admission.md`。`adr_001`（provider 专有 usage 字段作为 usage extras，参考仓库既有）、`adr_007`、`adr_009`、`adr_010`、`adr_022`（G3 先以事务级驱动测量，修订 `adr_007` §6 G3 与 §7，计划 D2）、`adr_023`（SAML 验签改走纯 Rust，取代 `adr_009`）没有对应的设计编号。其余设计编号尚无文件，按路线图"ADR 归属"表在所属阶段写入，届时在本段补充对应。
 
 | ADR | 决定 |
 |---|---|
@@ -6515,7 +6517,7 @@ P2 已写入的正式 ADR（实现期回写（P2））：`adr_017`（PG 是预�
 | 删除 Python 代码后参考不便 | 低 | 主 checkout 保持 `main`；移植矩阵逐项注明来源路径 |
 | `rmcp` 对 Redis 会话恢复的接口支持不足 | 中 | P0-R 已原型验证（rmcp 3.8.0，adr_008）：rmcp 自带扩展点不足以防止跨会话回放（S7）与双持有者（S8），在 `infra-mcp` 内实现包装 `LocalSessionManager` 的 `GatewaySessionManager` 加 Redis 存储与 axum 所有权层（§8.10.5）；真实 Redis 与实例 kill 场景为 P7 后续测试 |
 | stdio 包模式（npm/pypi/deno）的供应链风险 | 中 | 精确版本 + integrity + runner 的镜像代理 + egress 默认拒绝（§8.10.13） |
-| SAML 依赖 libxml2、xmlsec1、OpenSSL 等 C 库 | 中 | 纳入 CVE 监控；P0-R 已评估并选定 `samael =0.0.22`（adr_009），以网关自有 `SamlVerifier` 包装与 10 项防线兜底，xmlsec1 薄 FFI 封装为有明确触发条件的备选，P6 开始时复评（§8.21.4） |
+| SAML 验签依赖年轻、单维护者的纯 Rust 引擎（`bergshamra`），默认值不安全，且 V1 不支持加密断言（原方案 `samael` 加 libxml2、xmlsec1、OpenSSL 系统库，见 ADR 009，已被 ADR 023 取代） | 中 | 无系统 C 库；`bergshamra`/`uppsala` 精确版本钉死并 vendor，网关自有 `SamlVerifier` 包装收紧全部不安全默认值并实现 10 项防线，库类型不进入 `app`/`domain`（可替换边界）；攻击套件进 CI，另设仅测试用的 xmlsec1 交叉验证作业；季度复审；触发条件与回退路径见 adr_023（§8.21.4）。加密断言缺口见附录 A.3.7 |
 | outbox 排序器单写者成为事件吞吐瓶颈 | 中 | 单批 5000 行、预计单事务 < 50 ms；目标 5,000 events/s，门槛已冻结为 adr_007 G6a–G6c；leader 切换期间事件只在 outbox 堆积（§8.19.3） |
 | 异步作业与托管资源的 provider 侧状态与网关不一致（作业丢失、资源残留） | 中 | 轮询 fencing、deadline 转 uncertain、补偿任务与 `orphaned` 告警，人工核对可定位 provider 作业（§8.18.6、§8.18.7） |
 | 离线授权无法对抗有 DB 超级用户权限、有意篡改全部追加表的运营者 | 低 | 只保证意外或随意的回拨可被发现，用短有效期授权限制滥用时长（§8.17.7） |
@@ -6700,7 +6702,7 @@ P2 已写入的正式 ADR（实现期回写（P2））：`adr_017`（PG 是预�
 - **已于 P0-R 完成**：附录 A 与正文中原需读源码确认的事实（§8.18.0 旧行为、§8.19.2 callback 端点、`conduct` guardrail 的底层 API、§8.23.22 合规规则、§8.23.21 UI 插件安全模型、附录 A.2 运行时注册路由与多处定义路由的生效者）已逐项确认并回写（§8.18、§8.19.2、§8.20.10、§8.23.21、§8.23.22、§8.24.7、附录 A.2/A.3；ROI calculator 记不适用，§8.23.15）
 - **已于 P0-R 完成**：§8.17.4 表 B 四项 `enterprise/` 能力到 `FeatureId` 的归类（只按文件名、MIT 侧调用点与公开文档，未读代码；§8.17.4 表 B 与有意差异说明）
 - **已于 P0-R 完成**：离线回放验收的覆盖范围、偏差阈值与对比字段已冻结（`docs/adrs/adr_010_offline_replay_acceptance.md`，§11、§13）
-- **已于 P0-R 完成**：rmcp 跨实例会话恢复原型与结论（`docs/adrs/adr_008_mcp_session_resumption_with_rmcp.md`，§8.10.3、§8.10.5）；SAML 库评估（`docs/adrs/adr_009_saml_library_choice.md`，§8.21.4）
+- **已于 P0-R 完成**：rmcp 跨实例会话恢复原型与结论（`docs/adrs/adr_008_mcp_session_resumption_with_rmcp.md`，§8.10.3、§8.10.5）；SAML 库评估（`docs/adrs/adr_009_saml_library_choice.md`，§8.21.4；2026-11-03 已被 `docs/adrs/adr_023_saml_pure_rust_xml_signature.md` 取代，改走纯 Rust）
 
 ## 附录 A. 能力对等矩阵
 
@@ -8419,6 +8421,7 @@ master key、virtual key、JWT（含 JWT→key 映射）、OAuth2（introspectio
 |---|---|---|---|
 | virtual key | `app::auth`（`Authenticator`：key 格式与 hash、唯一索引查找与常量时间比较、Principal 组装与按组织失效、负缓存、IP/前缀失败限速与 Redis 故障时的本地计数、推理 scope 检查）；`app::admin::keys`（签发、轮换、待领取、领取、吊销、封禁、幂等） | `app::auth::*`（Task 19）、`app::keys::*`（Task 16） | 已验收（Bearer / `x-api-key` / `x-litellm-api-key` 头的 HTTP 提取在 P3 推理端点接入同一 `Authenticator`） |
 | master key | `app::auth` 的 bootstrap（`bootstrap_state` 单行、advisory lock）与 break-glass 管理认证（≥ 32 字符、受 IP 限速、推理入口从不比较） | `app::auth::{bootstrap_once_then_master_key_is_break_glass_only, concurrent_bootstraps_conflict, master_key_guessing_is_throttled_and_not_an_oracle}` | 实现中（用例层已验收；`POST /admin/v1/bootstrap` 与管理路由在 P10） |
+| SAML 加密断言（EncryptedAssertion） | **不实现（V1）**：收到加密断言时在预检阶段明确拒绝，返回清晰错误，不尝试解密、不使用 SP 私钥参与解密；使用加密断言的 IdP 需在 IdP 侧改为只签名不加密，SAML provider 配置页提示（`adr_023`，§8.21.4） | `app::identity::sso::encrypted_assertion_is_rejected_without_decrypting`（Task 21，拒绝路径的用例，不是解密能力的验收） | **已知缺口**（与"全量对等"的一处有意偏离）：原因是 RUSTSEC-2023-0071（Marvin）无补丁；重新启用条件为 Marvin 有补丁或有经测试的常量时间 RSA-OAEP 解密实现，并需新 ADR |
 | 其余各项 | — | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行（SSO/SAML/SCIM/JWT/OAuth2 在 P6）及各项所在设计节的阶段验收 |
 
 #### A.3.8 告警
