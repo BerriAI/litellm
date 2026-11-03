@@ -373,6 +373,12 @@ pub type CallResult<'a, R, C> = BoxFuture<'a, Result<Outcome<R, C>, UpstreamErro
 pub trait Provider: Send + Sync {
     fn id(&self) -> ProviderId;
     fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities;
+
+    /// The HTTP statuses this adapter's contract declares as not billed when received before the
+    /// commit point (design §8.7.1 `ProvenZero`). A status outside the set cannot prove zero.
+    fn proven_zero_statuses(&self, _d: &DeploymentView<'_>) -> BTreeSet<u16> {
+        BTreeSet::new()
+    }
 }
 
 pub trait ChatProvider: Provider {

@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::models::{Resolution, ResolvedModel, UnknownModelPolicy};
-use litellm_domain::admission::scopes::admission_scopes;
 use litellm_domain::billing::{ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin};
+use litellm_domain::controls::rules::ControlField;
 use litellm_domain::controls::{ControlError, RequestControls, check_controls, parse_controls};
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
@@ -41,7 +41,7 @@ use super::{CallEndpoint, CallResponse, Inbound, ResponseBody, ResponseHeaders};
 use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp, Ticket};
 use crate::auth::{Principal, resolve_requested_model};
 use crate::billing::settle_item_mock;
-use crate::cache::{CacheDecision, CacheRequest};
+use crate::cache::{CacheDecision, CacheRequest, MissReason};
 use crate::catalog::lookup;
 use crate::config::Snapshot;
 use crate::error::AppError;
@@ -71,12 +71,15 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) max_output: u64,
     pub(super) input: InputTokens,
     pub(super) price: PriceVersion,
+    /// The snapshot the price version and the catalog rows of this call come from.
+    pub(super) snapshot: Arc<Snapshot>,
     pub(super) fallbacks: RequestFallbacks,
     pub(super) continuity: Option<ContinuityDomain>,
     pub(super) identities: RequestIdentities,
     pub(super) routing: RoutingControls,
     pub(super) dropped: Vec<String>,
     pub(super) bound: UpperBound,
+    pub(super) unboundable: Option<Unboundable>,
     pub(super) cancel: CancellationToken,
     pub(super) deadline: Instant,
     pub(super) chain: Arc<PluginChain>,
@@ -97,16 +100,22 @@ pub struct CallPipeline<E: CallEndpoint, A: ApiAuthentication> {
     marker: PhantomData<fn() -> E>,
 }
 
-fn control_name(error: &ControlError) -> &str {
-    match error {
+/// The metric label of a refused control: a known control's own path, `other` for anything the
+/// client invented (the label set must stay closed, design §8.9).
+fn control_label(error: &ControlError) -> &'static str {
+    let name = match error {
         ControlError::Unknown { name, .. }
         | ControlError::Conflict { name }
         | ControlError::Widening { name }
         | ControlError::NotPermitted { name, .. }
         | ControlError::Rejected { name }
         | ControlError::TooLarge { name, .. }
-        | ControlError::Invalid { name } => name,
-    }
+        | ControlError::Invalid { name } => name.as_str(),
+    };
+    let root = name.split('.').next().unwrap_or(name);
+    ControlField::from_path(name)
+        .or_else(|| ControlField::from_path(root))
+        .map_or("other", ControlField::path)
 }
 
 fn invalid(reason: &str) -> AppError {
@@ -221,7 +230,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     }
 
     fn control_refused(&self, error: ControlError) -> AppError {
-        self.svc.metrics.control_rejected(control_name(&error));
+        self.svc.metrics.control_rejected(control_label(&error));
         AppError::Control(error)
     }
 
@@ -285,16 +294,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let input = self.estimate_input(&req).await;
         let value =
             serde_json::to_value(&req).map_err(|_| AppError::Internal("request encoding"))?;
-        let frozen = frozen_request::<E>(&req, &value, &inbound.body, input);
-        let hard = hard_budget(&principal, row.id);
-        let bound = self.bound_over(
+        let frozen = frozen_request::<E>(&req, &value, input);
+        let Bound { bound, unboundable } = self.bound_over(
             &snapshot,
             &frozen,
             price,
             &rows,
             requested.captured.as_deref(),
-            hard,
-        )?;
+        );
         let policy = call_policy(&settings, &controls);
         let deadline = started + Duration::from_millis(policy.budget_ms);
         let frozen = Frozen {
@@ -318,10 +325,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             frozen,
             max_output,
             price,
+            snapshot: Arc::clone(&snapshot),
             fallbacks,
             continuity,
             dropped,
             bound,
+            unboundable,
             deadline,
             chain: Arc::new(chain),
             view: Arc::new(view),
@@ -404,7 +413,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             if E::model(&changed) != E::model(req) {
                 return Err(AppError::Plugin(
                     crate::plugins::PluginRejection::RequiresReauthorization {
-                        plugin_id: String::new(),
+                        plugin_id: self
+                            .svc
+                            .plugins
+                            .iter()
+                            .map(|binding| binding.plugin.id())
+                            .collect::<Vec<_>>()
+                            .join(","),
                     },
                 ));
             }
@@ -438,23 +453,22 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         price: PriceVersion,
         rows: &[DeploymentRow],
         captured: Option<&str>,
-        hard_budget: bool,
-    ) -> Result<UpperBound, AppError> {
+    ) -> Bound {
         let bounds: Result<Vec<UpperBound>, Unboundable> = rows
             .iter()
             .map(|row| self.bound_of(snapshot, frozen, price, row, captured))
             .collect();
-        let unbounded = |reason: Unboundable| {
-            if hard_budget {
-                Err(AppError::Admission(AdmissionFailure::Unboundable(reason)))
-            } else {
-                Ok(zero_bound(price))
-            }
+        let unbounded = |reason: Unboundable| Bound {
+            bound: zero_bound(price),
+            unboundable: Some(reason),
         };
         match bounds {
             Err(reason) => unbounded(reason),
             Ok(bounds) => match bounds.into_iter().max_by(|a, b| a.amount.cmp(&b.amount)) {
-                Some(max) => Ok(max),
+                Some(bound) => Bound {
+                    bound,
+                    unboundable: None,
+                },
                 None => unbounded(Unboundable {
                     unit: "requests",
                     reason: "no_deployment",
@@ -500,6 +514,13 @@ pub(super) fn deployment_url(row: &DeploymentRow) -> Option<url::Url> {
     }
 }
 
+/// A call's upper bound; `unboundable` says why it is only a placeholder (admission refuses the
+/// call under any hard budget of its scopes, tags and end user included, §8.4.2.3).
+pub(super) struct Bound {
+    pub(super) bound: UpperBound,
+    pub(super) unboundable: Option<Unboundable>,
+}
+
 fn zero_bound(price: PriceVersion) -> UpperBound {
     UpperBound {
         amount: Money::ZERO,
@@ -510,16 +531,6 @@ fn zero_bound(price: PriceVersion) -> UpperBound {
 
 /// Whether any scope of `p` that applies to `group` has a hard budget (such a scope refuses a
 /// call whose cost cannot be bounded).
-pub(super) fn hard_budget(p: &Principal, group: ModelGroupId) -> bool {
-    admission_scopes(&p.facts, group).is_ok_and(|scopes| {
-        scopes.iter().any(|scope| {
-            scope
-                .budget
-                .is_some_and(|budget| budget.hard_limit.is_some())
-        })
-    })
-}
-
 fn price_version(snapshot: &Snapshot) -> Result<PriceVersion, AppError> {
     let catalog = snapshot
         .global
@@ -568,7 +579,7 @@ fn check_wildcard(
 }
 
 /// The largest output the group's models can produce when the catalog knows all of them.
-fn context_capacity(
+pub(super) fn context_capacity(
     snapshot: &Snapshot,
     rows: &[DeploymentRow],
     captured: Option<&str>,
@@ -619,16 +630,11 @@ fn identities<E: CallEndpoint>(req: &E::Req, controls: &RequestControls) -> Requ
 
 /// The request as the cost bound reads it: input tokens, images and tool schemas counted from
 /// the request body.
-fn frozen_request<E: CallEndpoint>(
-    req: &E::Req,
-    value: &Value,
-    raw: &bytes::Bytes,
-    input: u64,
-) -> FrozenRequest {
+fn frozen_request<E: CallEndpoint>(req: &E::Req, value: &Value, input: u64) -> FrozenRequest {
     let images = count_images(value);
     FrozenRequest {
         body: E::frozen_body(req),
-        raw: raw.clone(),
+        raw: bytes::Bytes::from(serde_json::to_vec(value).unwrap_or_default()),
         input_tokens: Some(input),
         n: E::n(req),
         has_images: images > 0,
@@ -670,7 +676,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             part_index: 0,
             slot: Slot::PRIMARY,
         };
-        let plan = self.plan(&f, f.requested.group, None, first, f.bound.clone());
+        let plan = self.plan(
+            &f,
+            f.requested.group,
+            None,
+            first,
+            (f.bound.clone(), f.unboundable),
+        );
         let excluded = BTreeSet::new();
         let route_request = self.route_request(&f, &f.requested, &excluded);
         let (ticket, affinity) = tokio::join!(
@@ -696,7 +708,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         group: ModelGroupId,
         deployment: Option<&DeploymentRow>,
         key: OperationKey,
-        bound: UpperBound,
+        (bound, unboundable): (UpperBound, Option<Unboundable>),
     ) -> CallPlan {
         CallPlan {
             served_group: group,
@@ -707,6 +719,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             end_user: f.identities.clone(),
             input: f.input,
             max_output: f.max_output,
+            unboundable,
             n: E::n(&f.req),
             ops: vec![PlannedOp {
                 key,
@@ -795,14 +808,23 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let request = self.cache_request(f, &keyed, &influence, row);
         let controls = cache_controls(&f.controls);
         let decision = svc.cache.lookup(&f.principal, request, &controls).await;
-        let CacheDecision::Hit {
-            entry,
-            served_group,
-            provider,
-            ..
-        } = decision
-        else {
-            return Ok(Cached::Miss(ticket));
+        let (entry, served_group, provider) = match decision {
+            CacheDecision::Hit {
+                entry,
+                served_group,
+                provider,
+                ..
+            } => (entry, served_group, provider),
+            CacheDecision::Miss(reason) => {
+                let lookup_ran = !matches!(
+                    reason,
+                    MissReason::Bypass | MissReason::NoCache | MissReason::NotEnabled
+                );
+                if lookup_ran {
+                    svc.metrics.cache(&self.labels(row, "none"), false);
+                }
+                return Ok(Cached::Miss(ticket));
+            }
         };
         let labels = self.labels(row, &provider);
         svc.metrics.cache(&labels, true);
@@ -818,15 +840,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 return Err(error);
             }
         };
-        let key = first_key(f);
-        let event_at = event_at(&ticket, &key)?;
-        let pricing = OwnedPricing::new(None, event_at, f.price);
-        let op = ticket.operation(&key).ok_or(AppError::Internal(
-            "the cache-hit operation was not admitted",
-        ))?;
-        let item = entry
-            .settle_item(op, &provider, &pricing.view())
-            .map_err(|_| AppError::Internal("the cache hit cannot be settled"))?;
+        let item = match Self::cache_hit_item(f, &ticket, &entry, &provider) {
+            Ok(item) => item,
+            Err(error) => {
+                svc.admission.abandon(ticket).await;
+                return Err(error);
+            }
+        };
         let headers = self.headers(f, served_group, None, false, &ticket, row);
         let tokens = tokens_of(&entry.usage);
         settle_with_retries(&*svc.admission, ticket, vec![item], tokens).await?;
@@ -870,20 +890,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 return Err(error);
             }
         };
-        let key = first_key(&f);
-        let pricing = OwnedPricing::new(None, event_at(&ticket, &key)?, f.price);
-        let op = ticket
-            .operation(&key)
-            .ok_or(AppError::Internal("the mock operation was not admitted"))?;
-        let detail = llm_detail(
-            f.requested.group,
-            f.requested.group,
-            deployment.id,
-            &deployment.provider,
-            Usage::default(),
-        );
-        let item = settle_item_mock(op, detail, &pricing.view())
-            .map_err(|_| AppError::Internal("the mock cannot be settled"))?;
+        let item = match Self::mock_item(&f, &ticket, &deployment) {
+            Ok(item) => item,
+            Err(error) => {
+                svc.admission.abandon(ticket).await;
+                return Err(error);
+            }
+        };
         let headers = self.headers(
             &f,
             f.requested.group,
@@ -965,4 +978,45 @@ pub(super) fn event_at(ticket: &Ticket, key: &OperationKey) -> Result<jiff::Time
         .find(|op| op.key == *key)
         .map(|op| op.event_at)
         .ok_or(AppError::Internal("the operation was not admitted"))
+}
+
+impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
+    /// The zero-cost settlement of a cache hit on the call's reserved operation.
+    fn cache_hit_item(
+        f: &Frozen<E>,
+        ticket: &Ticket,
+        entry: &crate::cache::CachedResponse,
+        provider: &str,
+    ) -> Result<litellm_ports::billing::SettleItem, AppError> {
+        let key = first_key(f);
+        let pricing = OwnedPricing::new(None, event_at(ticket, &key)?, f.price);
+        let op = ticket.operation(&key).ok_or(AppError::Internal(
+            "the cache-hit operation was not admitted",
+        ))?;
+        entry
+            .settle_item(op, provider, &pricing.view())
+            .map_err(|_| AppError::Internal("the cache hit cannot be settled"))
+    }
+
+    /// The zero-cost settlement of a mock response on the call's reserved operation.
+    fn mock_item(
+        f: &Frozen<E>,
+        ticket: &Ticket,
+        deployment: &DeploymentRow,
+    ) -> Result<litellm_ports::billing::SettleItem, AppError> {
+        let key = first_key(f);
+        let pricing = OwnedPricing::new(None, event_at(ticket, &key)?, f.price);
+        let op = ticket
+            .operation(&key)
+            .ok_or(AppError::Internal("the mock operation was not admitted"))?;
+        let detail = llm_detail(
+            f.requested.group,
+            f.requested.group,
+            deployment.id,
+            &deployment.provider,
+            Usage::default(),
+        );
+        settle_item_mock(op, detail, &pricing.view())
+            .map_err(|_| AppError::Internal("the mock cannot be settled"))
+    }
 }

@@ -434,7 +434,17 @@ async fn chat_max_tokens_above_capacity_is_tightened() {
             sent < 100_000_000,
             "the client's cap was sent upstream: {sent}"
         );
-        assert_eq!(sent, 262_144, "the catalog's output capacity of the model");
+        let capacity = rig
+            .stack
+            .running
+            .handle
+            .load()
+            .catalog
+            .as_deref()
+            .and_then(|catalog| catalog.entry("mistral/mistral-small-latest"))
+            .and_then(|entry| entry.capabilities.max_output_tokens)
+            .unwrap();
+        assert_eq!(sent, capacity, "the catalog's output capacity of the model");
         let small = rig
             .call(
                 json!({"model": "capped", "max_tokens": 7,
@@ -560,7 +570,11 @@ async fn client_disconnect_does_not_cancel_non_stream() {
             0,
             "the ticket was settled, not dropped"
         );
-        assert_eq!(rig.stack.in_state("settled").await, 1);
+        assert_eq!(
+            rig.stack.in_state("uncertain").await,
+            1,
+            "a status the adapter does not declare as unbilled cannot prove zero"
+        );
         rig.close().await;
     })
     .await;
@@ -769,6 +783,7 @@ async fn pre_call_plugins_edit_and_reject_before_admission() {
                               "messages": [{"role": "user", "content": "hi"}]});
             let outcome = rig.call(body, &[]).await;
             match edit {
+                Edit::RewriteAnswer => {}
                 Edit::SetTemperature => {
                     assert!(matches!(outcome, Err(AppError::Upstream(_))), "{outcome:?}");
                     assert_eq!(body_of(&proxy.captured_requests()[0])["temperature"], 0.25);
@@ -840,6 +855,88 @@ async fn malformed_requests_fail_before_admission() {
             "{outcome:?}"
         );
         assert_eq!(rig.stack.operations().await, 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn unknown_control_names_fold_into_one_metric_label() {
+    bounded(async {
+        let mut rig = Rig::open("inf_label", Setup::default()).await;
+        let group = rig.group("any", ModelGroupKind::Exact, quick(|_| {})).await;
+        rig.deployment(group, "mistral", closed_base(), "mistral-small-latest")
+            .await;
+        rig.publish().await;
+        for name in ["x-litellm-invented-one", "x-litellm-invented-two"] {
+            let outcome = rig.call(chat("any"), &[(name, "1")]).await;
+            assert!(matches!(outcome, Err(AppError::Control(_))), "{outcome:?}");
+        }
+        let text = rig.metrics.render();
+        assert!(
+            text.contains(r#"litellm_request_control_rejected_total{control="other"} 2"#),
+            "{text}"
+        );
+        assert!(!text.contains("invented"), "{text}");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn unboundable_calls_are_refused_by_a_tag_hard_budget() {
+    bounded(async {
+        let mut rig = Rig::open(
+            "inf_tag_budget",
+            Setup {
+                key_allowed_tags: vec!["capped".to_owned()],
+                tags: vec![(
+                    "capped".to_owned(),
+                    Some(policy(Some(monthly("10.00")), None)),
+                )],
+                ..Setup::default()
+            },
+        )
+        .await;
+        let open = rig
+            .wildcard(
+                "any/*",
+                WildcardPolicy {
+                    unknown_model_policy: UnknownModelPolicy::AllowUnpriced,
+                    ..WildcardPolicy::default()
+                },
+            )
+            .await;
+        let proxy = recorder().await;
+        rig.deployment(open, "mistral", base_of(proxy.addr()), "{capture}")
+            .await;
+        rig.publish().await;
+        let tagged = json!({"model": "any/unpriced-model", "max_tokens": 5,
+            "messages": [{"role": "user", "content": "hi"}],
+            "litellm": {"tags": ["capped"], "num_retries": 0}});
+        let refused = rig.call(tagged, &[]).await;
+        assert!(
+            matches!(
+                refused,
+                Err(AppError::Admission(AdmissionFailure::Unboundable(_)))
+            ),
+            "{refused:?}"
+        );
+        assert!(proxy.captured_requests().is_empty());
+        let untagged = rig
+            .call(
+                json!({"model": "any/unpriced-model", "max_tokens": 5,
+                       "messages": [{"role": "user", "content": "hi"}],
+                       "litellm": {"num_retries": 0}}),
+                &[],
+            )
+            .await;
+        assert!(
+            matches!(untagged, Err(AppError::Upstream(_))),
+            "without a hard budget an unpriced model may be called: {untagged:?}"
+        );
         rig.close().await;
     })
     .await;

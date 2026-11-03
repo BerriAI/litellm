@@ -1196,6 +1196,15 @@ impl Provider for CompatAdapter {
     fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities {
         self.upstream.spec.capabilities(d)
     }
+
+    fn proven_zero_statuses(&self, _d: &DeploymentView<'_>) -> std::collections::BTreeSet<u16> {
+        let settlement = &self.upstream.spec.spec().settlement;
+        settlement
+            .proven_zero
+            .union(&settlement.proven_zero_5xx)
+            .copied()
+            .collect()
+    }
 }
 
 impl ChatProvider for CompatAdapter {
