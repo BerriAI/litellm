@@ -8,11 +8,13 @@ use litellm_domain::ids::{CredentialId, TeamId};
 use litellm_domain::router::ContinuityDomain;
 use litellm_infra_secrets::provenance::KeyRingSealer;
 use litellm_infra_secrets::{KeyRing, SubkeyPurpose};
-use litellm_ports::continuity::ProvenanceSealer;
+use litellm_ports::continuity::{ProvenanceSealer, SealError};
 use litellm_ports::secrets::KekId;
 use litellm_util::secret::SecretValue;
 use rand::RngCore;
 use rand::rngs::OsRng;
+use std::sync::{Arc, Mutex, PoisonError};
+use tracing_subscriber::fmt::MakeWriter;
 use ulid::Ulid;
 
 fn kek_id(s: &str) -> KekId {
@@ -114,7 +116,7 @@ fn key_is_source_encoding_subkey() {
     let sealed = s.seal(t, &plain).unwrap();
 
     let kek_id_len = usize::from(sealed[1]);
-    let body = &sealed[2 + kek_id_len..];
+    let (header, body) = sealed.split_at(2 + kek_id_len);
     let (nonce, ciphertext) = body.split_at(12);
     let decrypt_with = |purpose| {
         let subkey = keys.derive_subkey(&kek_id("k1"), purpose).unwrap();
@@ -122,7 +124,7 @@ fn key_is_source_encoding_subkey() {
             Nonce::from_slice(nonce),
             Payload {
                 msg: ciphertext,
-                aad: t.to_string().as_bytes(),
+                aad: &[t.to_string().as_bytes(), header].concat(),
             },
         )
     };
@@ -242,4 +244,136 @@ fn sealer_requires_active_kek_in_ring() {
 fn kek_label(wrapped: &str) -> Vec<u8> {
     let sealed = sealed_part(wrapped);
     sealed[2..2 + usize::from(sealed[1])].to_vec()
+}
+
+#[test]
+fn active_kek_id_must_fit_the_header() {
+    let longest = "k".repeat(255);
+    assert!(KeyRingSealer::new(&ring(&longest), kek_id(&longest)).is_ok());
+
+    let too_long = "k".repeat(256);
+    assert_eq!(
+        KeyRingSealer::new(&ring(&too_long), kek_id(&too_long)).unwrap_err(),
+        SealError::KekIdTooLong
+    );
+}
+
+fn independently_sealed(keys: &KeyRing, team: TeamId, header_in_aad: bool) -> String {
+    let p = family(team);
+    let label = b"k1";
+    let header = [&[1u8, 2][..], label].concat();
+    let subkey = keys
+        .derive_subkey(&kek_id("k1"), SubkeyPurpose::SourceEncoding)
+        .unwrap();
+    let nonce = [7u8; 12];
+    let aad = if header_in_aad {
+        [team.to_string().as_bytes(), &header].concat()
+    } else {
+        team.to_string().into_bytes()
+    };
+    let ct = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&*subkey))
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &encode_plain(&p),
+                aad: &aad,
+            },
+        )
+        .unwrap();
+    let sealed = [header.as_slice(), &nonce, &ct].concat();
+    format!("lcp1:{}:opaque", URL_SAFE_NO_PAD.encode(sealed))
+}
+
+#[test]
+fn header_is_bound_into_the_aad() {
+    let keys = ring("k1");
+    let s = sealer(&keys, "k1");
+    let t = team();
+
+    let bound = independently_sealed(&keys, t, true);
+    assert!(matches!(unwrap(&s, t, &bound), Unwrapped::Valid { .. }));
+
+    let team_only = independently_sealed(&keys, t, false);
+    assert_eq!(
+        unwrap(&s, t, &team_only),
+        Unwrapped::NoProvenance {
+            opaque_or_raw: &team_only
+        }
+    );
+}
+
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+
+impl LogBuf {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap_or_else(PoisonError::into_inner)).into_owned()
+    }
+}
+
+fn capture_logs() -> (LogBuf, tracing::subscriber::DefaultGuard) {
+    let logs = LogBuf::default();
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    (logs, guard)
+}
+
+#[test]
+fn warning_carries_a_fixed_code_and_no_client_controlled_text() {
+    let label = "CLIENT-CHOSEN-KEK-LABEL";
+    let foreign = ring(label);
+    let t = team();
+    let wrapped = wrap(&sealer(&foreign, label), &family(t), "SECRET-OPAQUE");
+    let (logs, _guard) = capture_logs();
+
+    let s = sealer(&ring("k1"), "k1");
+    assert!(matches!(
+        unwrap(&s, t, &wrapped),
+        Unwrapped::NoProvenance { .. }
+    ));
+
+    let text = logs.text();
+    assert!(text.contains("continuity_provenance_invalid"), "{text}");
+    assert!(text.contains("unknown_kek"), "{text}");
+    assert!(!text.contains(label), "{text}");
+    assert!(!text.contains("SECRET-OPAQUE"), "{text}");
+}
+
+#[test]
+fn warnings_are_rate_limited_per_reason() {
+    let s = sealer(&ring("k1"), "k1");
+    let (logs, _guard) = capture_logs();
+
+    for _ in 0..200 {
+        unwrap(&s, team(), "lcp1:no-separator");
+    }
+
+    let warnings = logs.text().matches("continuity_provenance_invalid").count();
+    assert!((1..=40).contains(&warnings), "{warnings}");
 }
