@@ -20,3 +20,5 @@ tokio.workspace = true
 jiff.workspace = true
 thiserror.workspace = true
 bytes.workspace = true
+sha2.workspace = true
+hex.workspace = true

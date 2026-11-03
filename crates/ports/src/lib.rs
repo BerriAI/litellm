@@ -22,5 +22,6 @@ pub mod ops;
 pub mod partitions;
 pub mod provider;
 pub mod secrets;
+pub mod sessions;
 pub mod tenancy;
 pub mod tokenizer;

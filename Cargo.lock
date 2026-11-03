@@ -2718,11 +2718,13 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "hex",
  "jiff",
  "litellm-domain",
  "litellm-ports",
  "litellm-util",
  "redis",
+ "sha2 0.10.9",
  "thiserror",
  "tokio",
  "tracing",
