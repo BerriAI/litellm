@@ -270,6 +270,13 @@ impl CallEndpoint for ChatEndpoint {
         speaks.then_some(chunk)
     }
 
+    fn ends_text(chunk: &chat::Chunk) -> bool {
+        chunk
+            .choices
+            .iter()
+            .any(|choice| choice.finish_reason.value().is_some())
+    }
+
     fn text_chunk(identity: Option<&Identity>, text: &str) -> Option<chat::Chunk> {
         serde_json::from_value(json!({
             "id": identity.map(|identity| identity.id.as_str()),

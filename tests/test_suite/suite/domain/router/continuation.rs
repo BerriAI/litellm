@@ -1,7 +1,7 @@
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::continuation::{
-    ContinuationContext, DeltaFacts, Emitted, LastTurn, PrefillPlan, continued_text, disqualifying,
-    eligible, prefill_plan, reduced_cap, resendable_whitespace,
+    ContinuationContext, DeltaFacts, Emitted, LastTurn, MAX_CONTINUATIONS, PrefillPlan,
+    continued_text, disqualifying, eligible, prefill_plan, reduced_cap, resendable_whitespace,
 };
 use litellm_domain::router::policy::RoutingPolicy;
 
@@ -16,6 +16,7 @@ fn emitted() -> Emitted {
 fn context() -> ContinuationContext {
     ContinuationContext {
         enabled: true,
+        continuations: 0,
         error_class: UpstreamErrorClass::Overloaded,
         constrained: false,
         blocking_post_call: false,
@@ -35,6 +36,21 @@ fn disabled_by_default() {
         ..context()
     };
     assert_eq!(reason(&emitted(), &off), "disabled");
+}
+
+#[test]
+fn a_stream_is_continued_a_bounded_number_of_times() {
+    assert_eq!(MAX_CONTINUATIONS, 2);
+    let last_allowed = ContinuationContext {
+        continuations: MAX_CONTINUATIONS - 1,
+        ..context()
+    };
+    assert!(eligible(&emitted(), &last_allowed).is_ok());
+    let spent = ContinuationContext {
+        continuations: MAX_CONTINUATIONS,
+        ..context()
+    };
+    assert_eq!(reason(&emitted(), &spent), "continuation_limit");
 }
 
 #[test]

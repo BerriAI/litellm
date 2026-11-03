@@ -124,7 +124,7 @@ pub(super) fn body_of(
 }
 
 /// Waits until `n` operations are settled in the ledger.
-async fn settled_operations(rig: &Rig, n: i64) {
+pub(super) async fn settled_operations(rig: &Rig, n: i64) {
     for _ in 0..500 {
         if rig.stack.in_state("settled").await >= n {
             return;
@@ -1694,13 +1694,48 @@ async fn an_in_band_error_after_the_commit_point_ends_the_stream_in_an_error() {
         assert!(!frames.iter().any(|frame| frame.contains("never sent")));
         let last = frames.last().unwrap();
         assert!(last.starts_with("event: error\n"), "{frames:?}");
-        assert!(last.contains("api_error"), "{last}");
+        assert!(last.contains("\"type\":\"overloaded_error\""), "{last}");
         let items = written(&rig);
         assert_eq!(items.len(), 1);
         assert_eq!(basis_of(&items[0]), SettlementBasis::PartialEvidence);
         let evidence = evidence_of(&items[0]);
         assert_eq!(evidence.reason, PartialReason::StreamInterrupted);
         assert_eq!(evidence.forwarded_output, tokens("Hello world"));
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_in_band_error_is_classified_by_its_event_type() {
+    bounded(async {
+        let mut rig = Rig::open("stream_inband_class", Setup::default()).await;
+        for (index, (kind, wire)) in [
+            ("overloaded_error", "overloaded_error"),
+            ("rate_limit_error", "rate_limit_error"),
+            ("api_error", "api_error"),
+            ("invalid_request_error", "api_error"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let model = format!("claude-{index}");
+            messages_group(&mut rig, &model, 1).await;
+            rig.stub_messages.scripts.lock().unwrap().push_back(vec![
+                start_event("only-attempt"),
+                delta_event("Hello world"),
+                Scripted::Chunk(json!({
+                    "type": "error", "error": {"type": kind, "message": "upstream said so"},
+                })),
+            ]);
+            let frames = all_frames(messages_stream(&rig, &model).await).await;
+            let last = frames.last().unwrap();
+            assert!(
+                last.contains(&format!("\"type\":\"{wire}\"")),
+                "{kind}: {last}"
+            );
+        }
         rig.close().await;
     })
     .await;

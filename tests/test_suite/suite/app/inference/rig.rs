@@ -876,6 +876,8 @@ pub(in crate::app) struct StubChat {
     pub(in crate::app) dropped: Arc<AtomicUsize>,
     /// Whether the deployment declares `stream_options` among its parameters.
     pub(in crate::app) stream_options: AtomicBool,
+    /// The deployment's adapter declares no assistant prefill (the catalog may still list it).
+    pub(in crate::app) no_prefill: AtomicBool,
 }
 
 /// One step of a scripted upstream stream.
@@ -885,6 +887,10 @@ pub(in crate::app) enum Scripted {
     Fail(litellm_ports::provider::UpstreamError),
     /// The upstream goes silent here and stays open.
     Stall,
+    /// The next item waits this long before it arrives.
+    Pause(std::time::Duration),
+    /// Runs when the stream is polled up to the next item, not when it is built.
+    Hook(Box<dyn FnOnce() + Send>),
 }
 
 /// Counts the stream it lives in once that is dropped.
@@ -952,6 +958,7 @@ impl Default for StubChat {
             scripts: Mutex::new(VecDeque::new()),
             dropped: Arc::new(AtomicUsize::new(0)),
             stream_options: AtomicBool::new(true),
+            no_prefill: AtomicBool::new(false),
         }
     }
 }
@@ -1004,7 +1011,7 @@ impl litellm_ports::provider::Provider for StubChat {
             max_batch: None,
             tokenizer: None,
             count_tokens_native: false,
-            assistant_prefill: true,
+            assistant_prefill: !self.no_prefill.load(Ordering::SeqCst),
         }
     }
 }
@@ -1045,18 +1052,11 @@ impl StubChat {
             .pop_front()
             .unwrap_or_else(|| default_script(&self.usage));
         let stalls = script.iter().any(|step| matches!(step, Scripted::Stall));
-        let items: Vec<_> = script
-            .into_iter()
-            .take_while(|step| !matches!(step, Scripted::Stall))
-            .map(|step| match step {
-                Scripted::Chunk(value) => serde_json::from_value(value)
-                    .map(litellm_ports::provider::StreamItem::Event)
-                    .map_err(|_| stub_failure()),
-                Scripted::Usage(usage) => Ok(litellm_ports::provider::StreamItem::Usage(usage)),
-                Scripted::Fail(error) => Err(error),
-                Scripted::Stall => Err(stub_failure()),
-            })
-            .collect();
+        let items = timed(
+            script
+                .into_iter()
+                .take_while(|step| !matches!(step, Scripted::Stall)),
+        );
         let guard = DropCount(Arc::clone(&self.dropped));
         let tail = if stalls {
             futures_util::stream::pending().boxed()
@@ -1064,6 +1064,15 @@ impl StubChat {
             futures_util::stream::empty().boxed()
         };
         let stream = futures_util::stream::iter(items)
+            .then(|(wait, hook, item)| async move {
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+                if let Some(hook) = hook {
+                    hook();
+                }
+                item
+            })
             .chain(tail)
             .map(move |item| {
                 let _alive = &guard;
@@ -1071,6 +1080,43 @@ impl StubChat {
             });
         litellm_ports::provider::Outcome::Stream(stream.boxed())
     }
+}
+
+type Hook = Box<dyn FnOnce() + Send>;
+
+type Timed<C> = (
+    std::time::Duration,
+    Option<Hook>,
+    Result<litellm_ports::provider::StreamItem<C>, litellm_ports::provider::UpstreamError>,
+);
+
+/// The steps of a script as stream items, each with the wait a `Pause` put before it.
+fn timed<C: serde::de::DeserializeOwned>(
+    script: impl IntoIterator<Item = Scripted>,
+) -> Vec<Timed<C>> {
+    let mut wait = std::time::Duration::ZERO;
+    let mut hook: Option<Hook> = None;
+    let mut items = Vec::new();
+    for step in script {
+        let item = match step {
+            Scripted::Pause(pause) => {
+                wait = pause;
+                continue;
+            }
+            Scripted::Hook(run) => {
+                hook = Some(run);
+                continue;
+            }
+            Scripted::Chunk(value) => serde_json::from_value(value)
+                .map(litellm_ports::provider::StreamItem::Event)
+                .map_err(|_| stub_failure()),
+            Scripted::Usage(usage) => Ok(litellm_ports::provider::StreamItem::Usage(usage)),
+            Scripted::Fail(error) => Err(error),
+            Scripted::Stall => Err(stub_failure()),
+        };
+        items.push((std::mem::take(&mut wait), hook.take(), item));
+    }
+    items
 }
 
 fn stub_failure() -> litellm_ports::provider::UpstreamError {
@@ -1317,18 +1363,19 @@ impl litellm_ports::provider::MessagesProvider for StubMessages {
             .unwrap_or_else(PoisonError::into_inner)
             .pop_front()
             .unwrap_or_default();
-        let items: Vec<_> = script
-            .into_iter()
-            .map(|step| match step {
-                Scripted::Chunk(value) => serde_json::from_value(value)
-                    .map(litellm_ports::provider::StreamItem::Event)
-                    .map_err(|_| stub_failure()),
-                Scripted::Usage(usage) => Ok(litellm_ports::provider::StreamItem::Usage(usage)),
-                Scripted::Fail(error) => Err(error),
-                Scripted::Stall => Err(stub_failure()),
-            })
-            .collect();
-        let stream = futures_util::StreamExt::boxed(futures_util::stream::iter(items));
+        let items = timed(script);
+        let stream = futures_util::StreamExt::boxed(futures_util::StreamExt::then(
+            futures_util::stream::iter(items),
+            |(wait, hook, item)| async move {
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+                if let Some(hook) = hook {
+                    hook();
+                }
+                item
+            },
+        ));
         Box::pin(std::future::ready(Ok(
             litellm_ports::provider::Outcome::Stream(stream),
         )))

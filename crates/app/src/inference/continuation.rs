@@ -5,6 +5,8 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
+use bytes::Bytes;
+
 use litellm_domain::admission::models::ResolvedModel;
 use litellm_domain::ids::{DeploymentId, ModelGroupId};
 use litellm_domain::router::UpstreamErrorClass;
@@ -14,6 +16,8 @@ use litellm_domain::router::continuation::{
 use litellm_domain::usage::Usage;
 use litellm_ports::provider::{DeploymentView, FrozenRequest, ProviderId, upstream_model_of};
 use litellm_ports::telemetry::RoutingEvent;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use super::CallEndpoint;
 use super::attempt::{AttemptEnd, Served};
@@ -110,6 +114,14 @@ pub struct Join {
     pub prior: Carried,
 }
 
+/// What one pass over a target's deployments works with.
+struct Scope<'a, 'b> {
+    cut: &'a Cutoff<'b>,
+    path: &'a [ModelGroupId],
+    excluded: &'a mut BTreeSet<DeploymentId>,
+    attempt: &'a mut u16,
+}
+
 /// The attempt that was cut and the text it had written.
 pub(super) struct Cutoff<'a> {
     pub(super) emitted: &'a Emitted,
@@ -118,6 +130,11 @@ pub(super) struct Cutoff<'a> {
     pub(super) class: UpstreamErrorClass,
     pub(super) path: &'a [ModelGroupId],
     pub(super) next_attempt: u16,
+    /// The continuations the stream has had before this one.
+    pub(super) continuations: u8,
+    /// The deployments the stream has been cut on or refused by so far.
+    pub(super) excluded: BTreeSet<DeploymentId>,
+    pub(super) client: &'a mpsc::Sender<Bytes>,
 }
 
 /// The request of a continuation for one target: the prefilled request with the output cap less
@@ -133,6 +150,37 @@ pub(super) struct Resume<E: CallEndpoint> {
 pub(super) struct Continued<E: CallEndpoint> {
     pub(super) success: StreamSuccess<E>,
     pub(super) prefill: String,
+    pub(super) excluded: BTreeSet<DeploymentId>,
+}
+
+/// How far opening a continuation on one target got.
+enum Opening<E: CallEndpoint> {
+    Open(Box<StreamSuccess<E>>),
+    /// Nothing more can be tried for this stream.
+    Stop,
+    /// The target is spent; the class of the last failure picks the next one.
+    Spent(UpstreamErrorClass),
+}
+
+/// Cancels the request when the client's end of the stream is dropped, so that a continuation
+/// being opened for a client that left is stopped where an attempt can be (before the upstream
+/// answers) and its settlement then runs as for any cancelled attempt.
+struct ClientWatch(tokio::task::JoinHandle<()>);
+
+impl ClientWatch {
+    fn start(client: &mpsc::Sender<Bytes>, cancel: &CancellationToken) -> ClientWatch {
+        let (client, cancel) = (client.clone(), cancel.clone());
+        ClientWatch(tokio::spawn(async move {
+            client.closed().await;
+            cancel.cancel();
+        }))
+    }
+}
+
+impl Drop for ClientWatch {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
@@ -160,7 +208,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             );
             return None;
         };
-        let mut excluded = BTreeSet::from([cut.failed]);
+        let _watch = ClientWatch::start(cut.client, &f.cancel);
+        let mut excluded = cut.excluded.clone();
+        excluded.insert(cut.failed);
         let mut path = cut.path.to_vec();
         let mut target = cut.target.clone();
         let mut attempt = cut.next_attempt;
@@ -168,69 +218,108 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         loop {
             let snapshot = self.svc.snapshot.load();
             excluded.extend(self.without_prefill(&snapshot, f, &target));
-            let resume = self.resume_for(f, &prefilled, &target, emitted.output_tokens)?;
-            while Instant::now() < f.deadline && !f.cancel.is_cancelled() {
-                let request = self.route_request(f, &target, &excluded);
-                let Ok(decision) = self.svc.router.route_with_affinity(&request, None).await else {
-                    break;
+            if let Some(resume) = self.resume_for(f, &prefilled, &target, emitted.output_tokens) {
+                let mut scope = Scope {
+                    cut: &cut,
+                    path: &path,
+                    excluded: &mut excluded,
+                    attempt: &mut attempt,
                 };
-                let deployment = decision.deployment.id;
-                if decision.bridge.is_some() {
-                    excluded.insert(deployment);
-                    continue;
-                }
-                let ticket = match self
-                    .admit_attempt(f, &target, &decision.deployment, attempt, Some(&resume))
-                    .await
-                {
-                    Ok(ticket) => ticket,
-                    Err(error) => {
-                        tracing::warn!(event = "continuation_not_admitted", %error);
-                        return None;
-                    }
-                };
-                self.svc
-                    .metrics
-                    .routing(&self.labels_for(f, "none"), RoutingEvent::Fallback);
-                let this = attempt;
-                attempt = attempt.saturating_add(1);
-                match self
-                    .run_attempt(
-                        f,
-                        &target,
-                        decision,
-                        ticket,
-                        this,
-                        &path,
-                        true,
-                        Some(&resume),
-                    )
-                    .await
-                {
-                    Ok(AttemptEnd::Served(Served::Stream(success))) => {
+                match self.open_on(f, &target, &resume, &mut scope).await {
+                    Opening::Open(success) => {
                         return Some(Continued {
                             success: *success,
                             prefill,
+                            excluded,
                         });
                     }
-                    Ok(AttemptEnd::Served(Served::Complete(success))) => {
-                        self.svc.admission.abandon(success.into_ticket()).await;
-                        return None;
-                    }
-                    Ok(AttemptEnd::Failed { error, deployment }) => {
-                        excluded.insert(deployment);
-                        class = error.class;
-                    }
-                    Err(error) => {
-                        tracing::warn!(event = "continuation_attempt_failed", %error);
-                        return None;
-                    }
+                    Opening::Stop => return None,
+                    Opening::Spent(spent) => class = spent,
                 }
             }
             let next = self.next_target(f, &path, class)?;
             path.push(next.group);
             target = next;
         }
+    }
+
+    /// Tries the deployments of `target` one after the other until one has a stream open.
+    async fn open_on(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        resume: &Resume<E>,
+        scope: &mut Scope<'_, '_>,
+    ) -> Opening<E> {
+        let mut class = scope.cut.class;
+        while Instant::now() < f.deadline
+            && !f.cancel.is_cancelled()
+            && !scope.cut.client.is_closed()
+        {
+            let request = self.route_request(f, target, scope.excluded);
+            let Ok(decision) = self.svc.router.route_with_affinity(&request, None).await else {
+                break;
+            };
+            let deployment = decision.deployment.id;
+            if decision.bridge.is_some() {
+                scope.excluded.insert(deployment);
+                continue;
+            }
+            let ticket = match self
+                .admit_attempt(
+                    f,
+                    target,
+                    &decision.deployment,
+                    *scope.attempt,
+                    Some(resume),
+                )
+                .await
+            {
+                Ok(ticket) => ticket,
+                Err(error) => {
+                    tracing::warn!(event = "continuation_not_admitted", %error);
+                    return Opening::Stop;
+                }
+            };
+            self.svc
+                .metrics
+                .routing(&self.labels_for(f, "none"), RoutingEvent::Fallback);
+            let this = *scope.attempt;
+            *scope.attempt = this.saturating_add(1);
+            let ended = self
+                .run_attempt(
+                    f,
+                    target,
+                    decision,
+                    ticket,
+                    this,
+                    scope.path,
+                    true,
+                    Some(resume),
+                )
+                .await;
+            match ended {
+                Ok(AttemptEnd::Served(Served::Stream(success))) => return Opening::Open(success),
+                Ok(AttemptEnd::Served(Served::Complete(success))) => {
+                    self.svc.admission.abandon(success.into_ticket()).await;
+                    return Opening::Stop;
+                }
+                Ok(AttemptEnd::Failed { error, deployment }) => {
+                    scope.excluded.insert(deployment);
+                    class = error.class;
+                }
+                Err(error) => {
+                    tracing::warn!(event = "continuation_attempt_failed", %error);
+                    return Opening::Stop;
+                }
+            }
+        }
+        let stopped =
+            Instant::now() >= f.deadline || f.cancel.is_cancelled() || scope.cut.client.is_closed();
+        if stopped {
+            return Opening::Stop;
+        }
+        Opening::Spent(class)
     }
 
     fn eligibility(
@@ -240,11 +329,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         emitted: &Emitted,
     ) -> Result<(), NotContinued> {
         let blocking_post_call = self.svc.plugins.iter().any(|binding| {
-            binding.mode == PluginMode::Blocking
-                && (binding.requires_full_response || binding.plugin.hooks().post_call)
+            binding.mode == PluginMode::Blocking && binding.plugin.hooks().post_call
         });
         let cx = ContinuationContext {
             enabled: f.policy.mid_stream_continuation,
+            continuations: cut.continuations,
             error_class: cut.class,
             constrained: E::constrains_output(&f.req)
                 || f.controls.response.merge_reasoning == Some(true),
