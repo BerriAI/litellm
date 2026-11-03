@@ -774,11 +774,12 @@ fn assistant_blocks(
     turns: &Turns,
 ) -> Result<Vec<messages::ContentBlock>, BridgeError> {
     let mut blocks = thinking_history(message, cx, rec)?;
-    match message
+    let content = message
         .parsed_content()
-        .map_err(|_| malformed("messages.content"))?
-    {
-        Some(chat::Content::Text(text)) if text.is_empty() => rec.lossy("messages.content"),
+        .map_err(|_| malformed("messages.content"))?;
+    let empty_text = matches!(&content, Some(chat::Content::Text(text)) if text.is_empty());
+    match content {
+        Some(chat::Content::Text(text)) if text.is_empty() => {}
         Some(chat::Content::Text(text)) => {
             blocks.push(messages::ContentBlock::Text(text_block(text, None)));
         }
@@ -824,6 +825,9 @@ fn assistant_blocks(
             cache_control: None,
             extra: Extra::new(),
         }));
+    }
+    if empty_text && blocks.is_empty() {
+        rec.lossy("messages.content");
     }
     Ok(blocks)
 }

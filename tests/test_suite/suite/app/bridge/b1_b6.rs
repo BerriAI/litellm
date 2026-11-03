@@ -1775,3 +1775,26 @@ fn b1_b6_thinking_keeps_top_p_only_inside_the_allowed_band() {
     assert_eq!(out["top_p"], json!(0.5));
     assert!(report.lossless());
 }
+
+#[test]
+fn b1_empty_assistant_text_is_lossy_only_when_nothing_else_remains() {
+    let history = |assistant: Value| {
+        json!({"messages": [
+            {"role": "user", "content": "hi"},
+            assistant,
+            {"role": "tool", "tool_call_id": "call_1", "content": "r"}
+        ]})
+    };
+    let call =
+        json!([{"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]);
+    let (_, report) = b1_ok(
+        history(json!({"role": "assistant", "content": "", "tool_calls": call})),
+        ModelCaps::default(),
+    );
+    assert!(!has(&report, "messages.content", Fidelity::Lossy));
+    let (_, report) = b1_ok(
+        history(json!({"role": "assistant", "content": ""})),
+        ModelCaps::default(),
+    );
+    assert!(has(&report, "messages.content", Fidelity::Lossy));
+}
