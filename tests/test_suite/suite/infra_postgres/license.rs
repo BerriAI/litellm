@@ -300,13 +300,15 @@ impl Harness {
         id
     }
 
-    async fn insert_team(&self, org: uuid::Uuid, is_system: bool) {
+    async fn insert_team(&self, org: uuid::Uuid, is_system: bool, deleted: bool) {
         sqlx::query!(
-            "INSERT INTO teams (id, org_id, name, is_system) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO teams (id, org_id, name, is_system, deleted_at)
+             VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN now() END)",
             to_uuid(Ulid::new()),
             org,
             Ulid::new().to_string(),
-            is_system
+            is_system,
+            deleted
         )
         .execute(&self.pool)
         .await
@@ -869,9 +871,10 @@ async fn reconcile_fixes_drift() {
         let org = h.insert_org(false, false).await;
         let system_org = h.insert_org(true, false).await;
         h.insert_org(false, true).await;
-        h.insert_team(org, false).await;
-        h.insert_team(org, true).await;
-        h.insert_team(system_org, true).await;
+        h.insert_team(org, false, false).await;
+        h.insert_team(org, false, true).await;
+        h.insert_team(org, true, false).await;
+        h.insert_team(system_org, true, false).await;
         sqlx::query!(
             "UPDATE license_usage SET value = CASE name WHEN 'idp_users' THEN 50 WHEN 'orgs' THEN 40
                                                          WHEN 'teams' THEN 30 ELSE 99 END"

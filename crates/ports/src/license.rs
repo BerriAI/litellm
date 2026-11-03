@@ -6,6 +6,7 @@ use std::future::Future;
 
 use jiff::Timestamp;
 use litellm_domain::ids::LicenseId;
+use litellm_domain::license::clock;
 use litellm_domain::license::document::{DocError, ParsedLicense, ParsedSrl};
 use litellm_domain::state::license::LicenseState;
 use uuid::Uuid;
@@ -101,9 +102,8 @@ pub struct ClockReading {
 }
 
 impl ClockReading {
-    /// Evaluation time `max(pg_now, high_water_at)` (§8.17.7).
     pub fn t_eval(&self) -> Timestamp {
-        self.pg_now.max(self.high_water_at)
+        clock::t_eval(self.pg_now, self.high_water_at)
     }
 }
 
