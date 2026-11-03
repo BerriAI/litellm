@@ -27,7 +27,7 @@ use litellm_app::config::{ReloadError, Reloader, SnapshotHandle};
 use litellm_app::end_users::EndUserCache;
 use litellm_app::jobs::{
     BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, IdempotencyCleanup, JobScheduler,
-    KeyLifecycle, PartitionMaintenance, PtuAccrual,
+    KeyLifecycle, PartitionMaintenance, PriceBackfill, PtuAccrual,
 };
 use litellm_app::ops::readiness::run_publisher;
 use litellm_app::ops::{
@@ -54,6 +54,7 @@ use litellm_infra_postgres::kek::{PgKekStore, PgWrappedDekRepo};
 use litellm_infra_postgres::keys::PgKeyRepo;
 use litellm_infra_postgres::partitions::{PartitionedTable, PgPartitionMaintenance};
 use litellm_infra_postgres::pools::PgPools;
+use litellm_infra_postgres::pricing::PgPricingRepo;
 use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
 use litellm_infra_postgres::seed::PgSeedRepo;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
@@ -110,6 +111,14 @@ const KEY_LIFECYCLE_BATCH: NonZeroU32 = match NonZeroU32::new(500) {
     Some(batch) => batch,
     None => NonZeroU32::MIN,
 };
+/// Spend events the price backfill job reads and adjusts per transaction.
+const PRICE_BACKFILL_BATCH: NonZeroU32 = match NonZeroU32::new(500) {
+    Some(batch) => batch,
+    None => NonZeroU32::MIN,
+};
+/// Upper bound of a month, so the price backfill window covers every spend-event partition that
+/// retention keeps: a partition is dropped only after its whole month passed the retention.
+const MONTH_BOUND: Duration = Duration::from_secs(31 * 86_400);
 
 /// Process exit codes (plan D30).
 #[derive(Debug, Clone, Copy)]
@@ -824,6 +833,12 @@ fn scheduler(
     )
     .map_err(fail(SCHEDULER, Exit::Config, "config_invalid"))?;
     jobs.register(Box::new(ptu));
+    jobs.register(Box::new(PriceBackfill {
+        repo: PgPricingRepo::new(pools),
+        ids: UlidGen,
+        retention: MONTH_BOUND.saturating_mul(retention.spend_events.saturating_add(1)),
+        batch: PRICE_BACKFILL_BATCH,
+    }));
     Ok(jobs)
 }
 

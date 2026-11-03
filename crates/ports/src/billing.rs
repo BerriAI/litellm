@@ -13,9 +13,11 @@ use litellm_domain::billing::{
 };
 use litellm_domain::cost::apply::CostBreakdown;
 use litellm_domain::cost::bound::UpperBound;
+use litellm_domain::cost::meter::Meter;
+use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::ids::{
-    ApiKeyId, DeploymentId, EndUserId, InstanceId, MembershipId, OperationId, OrgId, ProjectId,
-    RequestId, TagId, TeamId, UserId,
+    ApiKeyId, DeploymentId, EndUserId, EventId, InstanceId, MembershipId, OperationId, OrgId,
+    ProjectId, RequestId, TagId, TeamId, UserId,
 };
 use litellm_domain::limits::account::AccountKey;
 use litellm_domain::limits::{Budget, LimitScope};
@@ -570,4 +572,108 @@ pub trait PtuRepo: Send + Sync {
         event: litellm_domain::ids::EventId,
         failed: &[FailedPtuAccrual],
     ) -> impl Future<Output = Result<(), crate::jobs::JobError>> + Send;
+}
+
+/// The newest price-override version no backfill run has finished (design §8.4.2.3, D37).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingOverrides {
+    pub revision: u64,
+    pub content: serde_json::Value,
+}
+
+/// A position in the `(event_at, event_id)` order of spend events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventCursor {
+    pub event_at: jiff::Timestamp,
+    pub event_id: EventId,
+}
+
+/// A usage event that settled `price_missing` and that no adjustment of the revision covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackfillCandidate {
+    pub at: EventCursor,
+    pub detail: UsageDetail,
+    /// The meters the event could not be priced for.
+    pub missing: BTreeSet<Meter>,
+    /// The price version the event settled under.
+    pub price_version: PriceVersion,
+    pub provider: Option<String>,
+    /// The `upstream_model` of the event's deployment (still holding `{capture}` for a wildcard
+    /// deployment); `None` without a deployment.
+    pub upstream_model: Option<String>,
+    /// What earlier adjustments of the event added.
+    pub adjusted: Money,
+}
+
+/// One `spend_adjustment` event to write for `adjusts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdjustmentItem {
+    /// The `event_at` of the adjusted event; the adjustment takes it, so both live in one
+    /// partition and one rollup period.
+    pub event_at: jiff::Timestamp,
+    pub adjusts: EventId,
+    /// The id of the new event.
+    pub event_id: EventId,
+    /// The amount added to the books (> 0).
+    pub amount: Money,
+    pub breakdown: CostBreakdown,
+}
+
+/// What `apply_adjustments` did with a batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppliedAdjustments {
+    pub applied: u32,
+    /// Items an adjustment of the same event and revision already covered.
+    pub already_applied: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PricingError {
+    /// The leader lease is no longer current; nothing was written and the run must stop.
+    #[error("price backfill write fenced: {0}")]
+    Fenced(JobError),
+    /// The batch is malformed or names an event that no longer exists; nothing was written.
+    #[error("invalid adjustment batch: {0}")]
+    InvalidBatch(&'static str),
+    #[error("persistence error: {0}")]
+    Persistence(String),
+}
+
+/// Backfill of `price_missing` usage (design §8.4.2.3, D37).
+pub trait PricingRepo: Send + Sync {
+    /// The newest override version after the one the last finished run covered; `None` when
+    /// there is none.
+    fn pending_overrides(
+        &self,
+    ) -> impl Future<Output = Result<Option<PendingOverrides>, PricingError>> + Send;
+
+    /// Up to `limit` settled usage events with `price_missing` that are younger than `retention`
+    /// and that no adjustment of `revision` covers, after `after` in `(event_at, event_id)` order.
+    fn missing_since(
+        &self,
+        revision: u64,
+        retention: std::time::Duration,
+        after: Option<EventCursor>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<BackfillCandidate>, PricingError>> + Send;
+
+    /// One transaction fenced by `lease`: records `(adjusts, revision)` once (an item already
+    /// recorded is skipped), writes a `spend_adjustment` event for each recorded item, adds its
+    /// amount to the rollups of the adjusted event and to the settled amount of the budget accounts
+    /// that hold its settled reservations, with the accounts locked in id order. The accounts take
+    /// the amount without a hard-budget check, like any settlement.
+    fn apply_adjustments(
+        &self,
+        lease: &LeaderLease,
+        revision: u64,
+        items: Vec<AdjustmentItem>,
+    ) -> impl Future<Output = Result<AppliedAdjustments, PricingError>> + Send;
+
+    /// Records, fenced by `lease`, that every event of `revision` was backfilled; a revision not
+    /// newer than the recorded one changes nothing.
+    fn mark_revision(
+        &self,
+        lease: &LeaderLease,
+        revision: u64,
+    ) -> impl Future<Output = Result<(), PricingError>> + Send;
 }

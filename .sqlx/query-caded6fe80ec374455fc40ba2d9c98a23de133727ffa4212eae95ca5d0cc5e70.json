@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO price_backfill_applied (adjusts_event_id, overrides_revision,\n                                               adjustment_event_id)\n           SELECT i.adjusts, $1, i.adjustment\n             FROM unnest($2::uuid[], $3::uuid[]) AS i(adjusts, adjustment)\n            ORDER BY i.adjusts\n           ON CONFLICT (adjusts_event_id, overrides_revision) DO NOTHING\n           RETURNING adjusts_event_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "adjusts_event_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "UuidArray",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "caded6fe80ec374455fc40ba2d9c98a23de133727ffa4212eae95ca5d0cc5e70"
+}

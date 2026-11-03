@@ -1,0 +1,62 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT scope_type, scope_id, period_type, cost, metered_only_cost, input_tokens,\n                    output_tokens, requests\n               FROM spend_rollups ORDER BY scope_type, scope_id, period_type, period_start",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "scope_type",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "scope_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "period_type",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "cost",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 4,
+        "name": "metered_only_cost",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 5,
+        "name": "input_tokens",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "output_tokens",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 7,
+        "name": "requests",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "2097ea50cc1ec0eb472c7b05c6a1d698a80253e5443731e92bc77fa4c2539e9b"
+}

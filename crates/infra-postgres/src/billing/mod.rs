@@ -53,6 +53,7 @@ use crate::pools::PgPools;
 use crate::tenancy::{Audited, write_audit, write_audit_details};
 
 pub use admit::{LimitCopy, refresh_limit_copies};
+pub(crate) use settle::{RollupKey, RollupSource, rollup_keys};
 
 /// `budget_adjustments.reason` length bound (DDL CHECK).
 const REASON_MAX_CHARS: usize = 1000;

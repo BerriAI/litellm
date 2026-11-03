@@ -17,6 +17,7 @@ pub mod inference;
 pub mod jobs;
 pub mod ops;
 pub mod plugins;
+pub mod pricing;
 pub mod router;
 pub mod secrets;
 
