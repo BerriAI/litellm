@@ -435,6 +435,64 @@ async fn recorded_gaps_are_compressed_but_order_is_kept() {
     let body = response.bytes_limited(1 << 20).await.unwrap();
     let expected: Vec<u8> = (0..CHUNK_COUNT).flat_map(|i| chunk(i).to_vec()).collect();
     assert_eq!(body.as_ref(), expected.as_slice());
-    assert!(started.elapsed() < Duration::from_millis(200));
+    assert!(started.elapsed() < Duration::from_micros(recorded_span));
     upstream.finish().unwrap();
+}
+
+#[tokio::test]
+async fn abandoning_a_replay_after_an_error_does_not_panic() {
+    let fixture = HttpFixture::start(None).await.unwrap();
+    let sample = record_sample(
+        "replay_abandoned",
+        echo_request(fixture.port(), RECORDED_BODY),
+    )
+    .await;
+    let upstream = ReplayUpstream::start(&sample).await.unwrap();
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| upstream.abandon()));
+    assert!(dropped.is_ok());
+}
+
+#[tokio::test]
+async fn replay_matches_multipart_bodies_through_the_capture_redaction() {
+    let fixture = HttpFixture::start(None).await.unwrap();
+    let content_type = "multipart/form-data; boundary=BOUND";
+    let multipart = |secret: &str| {
+        format!(
+            "--BOUND\r\nContent-Disposition: form-data; name=\"client_secret\"\r\n\
+             Content-Type: text/plain\r\n\r\n{secret}\r\n\
+             --BOUND\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nfine-tune\r\n\
+             --BOUND--\r\n"
+        )
+    };
+    let req = http::Request::post(format!("http://127.0.0.1:{}/echo", fixture.port()))
+        .header("content-type", content_type)
+        .body(Bytes::from(multipart("recorded-secret-aaa111")))
+        .unwrap();
+    let sample = record_sample("replay_multipart_redaction", req).await;
+    let upstream = ReplayUpstream::start(&sample).await.unwrap();
+
+    let different_secret = multipart("incoming-secret-bbb222").leak();
+    let status = send_with(
+        &upstream.base_url,
+        "POST",
+        "/echo",
+        Some(content_type),
+        different_secret,
+    )
+    .await;
+    assert_eq!(status, 200);
+    upstream.finish().unwrap();
+
+    let other_field = multipart("x").replace("fine-tune", "changed").leak();
+    let upstream = ReplayUpstream::start(&sample).await.unwrap();
+    let status = send_with(
+        &upstream.base_url,
+        "POST",
+        "/echo",
+        Some(content_type),
+        other_field,
+    )
+    .await;
+    assert_ne!(status, 200);
+    upstream.abandon();
 }

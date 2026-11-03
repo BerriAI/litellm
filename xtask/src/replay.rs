@@ -592,23 +592,39 @@ fn opaque_value(bytes: &[u8], start: usize) -> bool {
         .is_some_and(|key| OPAQUE_KEYS.contains(&key))
 }
 
-/// Decodes `\uXXXX` escapes, which let a secret hide from the pattern rules in upstream JSON.
+/// The code unit of a `\uXXXX` escape starting at `at`.
+fn code_unit(bytes: &[u8], at: usize) -> Option<u32> {
+    (bytes.get(at) == Some(&b'\\') && bytes.get(at + 1) == Some(&b'u'))
+        .then(|| bytes.get(at + 2..at + 6))
+        .flatten()
+        .and_then(|digits| std::str::from_utf8(digits).ok())
+        .filter(|digits| digits.bytes().all(|d| d.is_ascii_hexdigit()))
+        .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+}
+
+/// The character of the escape(s) at `at` (one escape, or a high+low surrogate pair) and the
+/// number of bytes they span.
+fn escaped_char(bytes: &[u8], at: usize) -> Option<(char, usize)> {
+    let unit = code_unit(bytes, at)?;
+    if (0xD800..0xDC00).contains(&unit) {
+        let low = code_unit(bytes, at + 6).filter(|low| (0xDC00..0xE000).contains(low))?;
+        let scalar = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
+        return char::from_u32(scalar).map(|c| (c, 12));
+    }
+    char::from_u32(unit).map(|c| (c, 6))
+}
+
+/// Decodes `\uXXXX` escapes (surrogate pairs included), which let a secret hide from the
+/// pattern rules in upstream JSON.
 fn unescape_json(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while let Some(&byte) = bytes.get(at) {
-        let decoded = (byte == b'\\' && bytes.get(at + 1) == Some(&b'u'))
-            .then(|| bytes.get(at + 2..at + 6))
-            .flatten()
-            .and_then(|digits| std::str::from_utf8(digits).ok())
-            .filter(|digits| digits.bytes().all(|d| d.is_ascii_hexdigit()))
-            .and_then(|digits| u32::from_str_radix(digits, 16).ok())
-            .and_then(char::from_u32);
-        match decoded {
-            Some(c) => {
+        match escaped_char(bytes, at) {
+            Some((c, len)) => {
                 let mut buf = [0u8; 4];
                 out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-                at += 6;
+                at += len;
             }
             None => {
                 out.push(byte);
