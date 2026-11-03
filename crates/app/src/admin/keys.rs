@@ -194,7 +194,10 @@ where
         self.check_tags(actor, req.team, &req.allowed_tags, &req.default_tags)
             .await?;
         let caller = self.caller_network(actor).await?;
-        let (allowed_cidrs, allowed_routes) = confine(
+        let KeyNetwork {
+            cidrs: allowed_cidrs,
+            routes: allowed_routes,
+        } = confine(
             &caller,
             req.allowed_cidrs.clone(),
             req.allowed_routes.clone(),
@@ -462,7 +465,7 @@ where
         stored: &StoredKey,
     ) -> Result<(), KeyError> {
         let caller = self.caller_network(actor).await?;
-        let (cidrs, routes) = confine(
+        let KeyNetwork { cidrs, routes } = confine(
             &caller,
             stored.allowed_cidrs.clone(),
             stored.allowed_routes.clone(),
@@ -576,7 +579,7 @@ fn confine(
     caller: &KeyNetwork,
     cidrs: Option<Vec<IpNet>>,
     routes: Option<Vec<String>>,
-) -> Result<(Option<Vec<IpNet>>, Option<Vec<String>>), KeyError> {
+) -> Result<KeyNetwork, KeyError> {
     let cidrs = match (&caller.cidrs, cidrs) {
         (None, requested) => requested,
         (Some(own), None) => Some(own.clone()),
@@ -591,7 +594,7 @@ fn confine(
         }
         (Some(_), Some(_)) => return Err(KeyError::NetworkExceedsCaller),
     };
-    Ok((cidrs, routes))
+    Ok(KeyNetwork { cidrs, routes })
 }
 
 fn gate_error(e: LicenseError) -> KeyError {
