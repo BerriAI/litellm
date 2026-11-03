@@ -66,6 +66,14 @@ pub fn admin_route_permitted(
                 .any(|pattern| matches(route, pattern)))
 }
 
+/// Whether every network of `requested` lies inside some network of `allowed_by` (same family, a
+/// prefix no longer than the containing one): a new key's allowlist may not exceed its issuer's.
+pub fn cidrs_within(requested: &[IpNet], allowed_by: &[IpNet]) -> bool {
+    requested
+        .iter()
+        .all(|net| allowed_by.iter().any(|outer| outer.contains(net)))
+}
+
 /// Whether every route `pattern` matches also matches some entry of `allowed_by` (both valid
 /// patterns): a new key's route ACL may not exceed the one of the key that creates it.
 pub fn route_pattern_within(pattern: &str, allowed_by: &[String]) -> bool {
