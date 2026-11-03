@@ -4,10 +4,11 @@
 //! active version and then replace it in one fenced transaction. Any failure keeps the last-good
 //! version active and is reported as `catalog_refresh_failed: <reason>`.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use litellm_domain::cost::catalog::{IntegrityLimits, check_integrity, parse_document};
-use litellm_ports::catalog::{CatalogSource, CatalogStore, DocKind};
+use litellm_ports::catalog::{CatalogSource, CatalogStore, DocKind, StoredSpec, specs_sha256};
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
 
 use crate::jobs::{Job, RunFailure, Schedule};
@@ -21,6 +22,8 @@ pub struct CatalogRefreshJob<S, K> {
     pub store: K,
     pub limits: IntegrityLimits,
     pub interval: Duration,
+    /// The built-in provider specs pinned with each activated version (D28).
+    pub specs: Arc<[StoredSpec]>,
 }
 
 impl<S: CatalogSource, K: CatalogStore> CatalogRefreshJob<S, K> {
@@ -34,7 +37,10 @@ impl<S: CatalogSource, K: CatalogStore> CatalogRefreshJob<S, K> {
             .transpose()
             .map_err(RunFailure::failed)?;
         check_integrity(&doc, previous, &self.limits).map_err(RunFailure::failed)?;
-        if active.is_some_and(|meta| meta.content_sha256 == doc.content_sha256) {
+        let specs = specs_sha256(&self.specs);
+        if active.is_some_and(|meta| {
+            meta.content_sha256 == doc.content_sha256 && meta.specs_sha256 == specs
+        }) {
             tracing::debug!(sha256 = %doc.content_sha256, "catalog_refresh_unchanged");
             return Ok(());
         }
@@ -46,6 +52,7 @@ impl<S: CatalogSource, K: CatalogStore> CatalogRefreshJob<S, K> {
                 &fetched.bytes,
                 &doc,
                 &fetched.url,
+                &self.specs,
             )
             .await?;
         tracing::info!(version = %id, sha256 = %doc.content_sha256, entries = doc.loaded(), "catalog_refresh_activated");

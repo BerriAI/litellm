@@ -1,0 +1,71 @@
+# Groq (design §7.3.8 row 12, cost-bound matrix row "groq · chat",
+# evidence Q1 = https://console.groq.com/docs/api-reference, Q2 = https://console.groq.com/docs/errors,
+# Q3 = https://console.groq.com/docs/reasoning, checked 2026-11-02).
+schema_version = 1
+id = "groq"
+display_name = "Groq"
+family = "compat_quirks"
+quirks = "groq"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.groq.com/openai/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+models = "/models"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+# `stream_options` exists but its properties are not documented [Q1]: estimated until recorded.
+[protocols.chat]
+stream = true
+stream_usage = "none"
+
+# Q1: only n = 1 is supported; the upstream rejects other values.
+[params.chat]
+output_cap = "max_completion_tokens"
+supported = [
+  "max_completion_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools",
+  "tool_choice", "parallel_tool_calls", "response_format", "seed", "user", "presence_penalty",
+  "frequency_penalty", "reasoning_effort", "service_tier",
+]
+renames = { max_tokens = "max_completion_tokens" }
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+# Q2: 498 means flex capacity is exceeded and the request is not processed.
+[[errors.rules]]
+status = 498
+class = "Overloaded"
+
+# Q2: 422 ("model hallucinations"), 424 and 499 may follow execution and are excluded.
+[settlement]
+proven_zero = [400, 401, 403, 404, 413, 429, 498]
+
+# Matrix: max_completion_tokens enforced [Q1], reasoning not declared to count toward it [Q3];
+# compound models and built-in tools are unboundable.
+[cost_bound]
+input = "context_window"
+output_cap_enforced = true
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = false
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+tools = true
+
+[model_listing]
+kind = "openai_models"

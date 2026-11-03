@@ -1,0 +1,290 @@
+//! Login decision after an IdP assertion or a local password check (§8.21.4 post-callback steps
+//! 1, 2 and 5; §8.21.5; §8.21.10 organization auth policy).
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    identity::provider::{EmailTrust, ProviderScope},
+    ids::{IdentityProviderId, OrgId, UserId},
+};
+
+/// An identity proven by a protocol (OIDC id token, SAML assertion, SCIM push), before any
+/// account lookup. `subject` is the OIDC `sub` or the persistent SAML NameID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedAssertion {
+    pub provider: IdentityProviderId,
+    pub subject: String,
+    pub email: Option<String>,
+    pub email_verified: Option<bool>,
+    pub tenant: Option<String>,
+    pub display_name: Option<String>,
+    pub groups: Vec<String>,
+    pub claims: BTreeMap<String, Vec<String>>,
+}
+
+/// Whether the assertion's email may decide JIT ownership or invitation linking (§8.21.4).
+/// `pinned_tenant` is the provider's pinned tenant (`OidcConfig::pinned_tenant`); an explicit
+/// `email_verified = false` is never trusted.
+pub fn email_trusted(
+    cfg_trust: EmailTrust,
+    a: &VerifiedAssertion,
+    pinned_tenant: Option<&str>,
+) -> bool {
+    if a.email.is_none() {
+        return false;
+    }
+    match cfg_trust {
+        EmailTrust::VerifiedClaim => a.email_verified == Some(true),
+        EmailTrust::TenantPinned => {
+            a.email_verified != Some(false)
+                && pinned_tenant
+                    .zip(a.tenant.as_deref())
+                    .is_some_and(|(pinned, got)| {
+                        !pinned.is_empty() && pinned.eq_ignore_ascii_case(got)
+                    })
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UserStatus {
+    Active,
+    Disabled,
+    ScimDeactivated,
+}
+
+persisted_names!(UserStatus, name, {
+    Active => "active",
+    Disabled => "disabled",
+    ScimDeactivated => "scim_deactivated",
+});
+
+/// The user `(provider, subject)` is linked to, or the local account being logged into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkedUser {
+    pub id: UserId,
+    pub status: UserStatus,
+    pub home_org: Option<OrgId>,
+}
+
+/// A pending invitation whose email equals the assertion's email. `org` (`invitations.org_id`) and
+/// `user_home_org` (the invited user's `users.home_org_id`) are loaded from the database by id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvitationMatch {
+    pub user: UserId,
+    pub org: OrgId,
+    pub user_home_org: Option<OrgId>,
+}
+
+/// `organizations.auth_policy` (§8.21.10); the column default `{}` is the open policy.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OrgAuthPolicy {
+    pub sso_enforced: bool,
+    pub allowed_providers: Vec<IdentityProviderId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginMethod {
+    Sso {
+        provider: IdentityProviderId,
+        scope: ProviderScope,
+    },
+    LocalPassword,
+}
+
+/// Everything `decide_login` needs, read by the caller in one place. For a local password login
+/// the provider lists are empty and `linked_user` is the account the password matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginFacts<'a> {
+    pub method: LoginMethod,
+    pub linked_user: Option<LinkedUser>,
+    pub jit_enabled: bool,
+    pub email: Option<&'a str>,
+    pub email_trusted: bool,
+    /// The organization that verified the email's domain (`org_email_domains.status = verified`).
+    pub verified_domain_org: Option<OrgId>,
+    pub invitation: Option<InvitationMatch>,
+    pub allowed_email_domains: &'a [String],
+    pub required_groups: &'a [String],
+    pub groups: &'a [String],
+    /// `organizations.auth_policy` of the user's home organization, the invitation's organization
+    /// and the provider's organization, all of which the caller must load (the column is never
+    /// NULL); the domain picks the one that applies, and a missing one denies the login
+    /// (`PolicyUnavailable`, E-T5-2).
+    pub org_policies: &'a BTreeMap<OrgId, OrgAuthPolicy>,
+    pub user_is_platform_admin: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginPlan {
+    Existing(UserId),
+    LinkInvited(UserId),
+    JitPlatform,
+    JitOrg(OrgId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum LoginDenied {
+    #[error("user is disabled")]
+    Disabled,
+    #[error("user is not provisioned")]
+    NotProvisioned,
+    #[error("email is not trusted")]
+    EmailUntrusted,
+    #[error("email domain is not allowed")]
+    DomainNotAllowed,
+    #[error("user is missing a required group")]
+    MissingRequiredGroup,
+    #[error("organization policy requires another identity provider")]
+    PolicyRequiresOtherProvider,
+    #[error("organization policy disables local login")]
+    LocalLoginDisabledByPolicy,
+    #[error("organization auth policy was not loaded")]
+    PolicyUnavailable,
+}
+
+/// Link (step 1), else invitation or JIT (step 2), then the provider and organization gates
+/// (step 5). Never matches an account by email: only `linked_user` and an invitation name one.
+pub fn decide_login(f: &LoginFacts<'_>) -> Result<LoginPlan, LoginDenied> {
+    let plan = plan(f)?;
+    admitted(f, &plan)?;
+    Ok(plan)
+}
+
+fn plan(f: &LoginFacts<'_>) -> Result<LoginPlan, LoginDenied> {
+    if let Some(user) = f.linked_user {
+        return match user.status {
+            UserStatus::Active => Ok(LoginPlan::Existing(user.id)),
+            UserStatus::Disabled | UserStatus::ScimDeactivated => Err(LoginDenied::Disabled),
+        };
+    }
+    let LoginMethod::Sso { scope, .. } = f.method else {
+        return Err(LoginDenied::NotProvisioned);
+    };
+    if let Some(invitation) = f.invitation.filter(|i| may_link_invitation(f, scope, i)) {
+        return Ok(LoginPlan::LinkInvited(invitation.user));
+    }
+    match scope {
+        // Platform JIT assigns no organization, so it does not depend on the email.
+        ProviderScope::Platform if f.jit_enabled => Ok(LoginPlan::JitPlatform),
+        ProviderScope::Platform => Err(LoginDenied::NotProvisioned),
+        ProviderScope::Org(_) if !f.jit_enabled => Err(LoginDenied::NotProvisioned),
+        ProviderScope::Org(_) if !f.email_trusted => Err(LoginDenied::EmailUntrusted),
+        ProviderScope::Org(org) if f.verified_domain_org != Some(org) => {
+            Err(LoginDenied::NotProvisioned)
+        }
+        ProviderScope::Org(org) => Ok(LoginPlan::JitOrg(org)),
+    }
+}
+
+/// A platform IdP links an invitation on a trusted email (§8.21.5). An organization IdP asserts
+/// emails for its own organization only, so it links only an invitation of that organization,
+/// for a user homed there, under a domain that organization verified (§8.21.2 ③, E-T5-1 ③).
+fn may_link_invitation(f: &LoginFacts<'_>, scope: ProviderScope, i: &InvitationMatch) -> bool {
+    f.email_trusted
+        && match scope {
+            ProviderScope::Platform => true,
+            ProviderScope::Org(org) => {
+                i.org == org && f.verified_domain_org == Some(org) && i.user_home_org == Some(org)
+            }
+        }
+}
+
+/// Existing users answer to their home organization's policy; a new or invited user to the
+/// organization it joins (E-T5-1 ⑦).
+fn policy_org(f: &LoginFacts<'_>, plan: &LoginPlan) -> Option<OrgId> {
+    match plan {
+        LoginPlan::Existing(_) => f.linked_user.and_then(|u| u.home_org),
+        LoginPlan::LinkInvited(_) => f.invitation.map(|i| i.user_home_org.unwrap_or(i.org)),
+        LoginPlan::JitPlatform => None,
+        LoginPlan::JitOrg(org) => Some(*org),
+    }
+}
+
+fn admitted(f: &LoginFacts<'_>, plan: &LoginPlan) -> Result<(), LoginDenied> {
+    if !f.allowed_email_domains.is_empty() {
+        if !f.email_trusted {
+            return Err(LoginDenied::EmailUntrusted);
+        }
+        let domain = f.email.and_then(email_domain);
+        let allowed = domain.is_some_and(|d| {
+            f.allowed_email_domains
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(d))
+        });
+        if !allowed {
+            return Err(LoginDenied::DomainNotAllowed);
+        }
+    }
+    if !f.required_groups.iter().all(|g| f.groups.contains(g)) {
+        return Err(LoginDenied::MissingRequiredGroup);
+    }
+    if f.user_is_platform_admin {
+        return Ok(());
+    }
+    let Some(org) = policy_org(f, plan) else {
+        return Ok(());
+    };
+    let policy = f
+        .org_policies
+        .get(&org)
+        .ok_or(LoginDenied::PolicyUnavailable)?;
+    match f.method {
+        LoginMethod::LocalPassword if policy.sso_enforced => {
+            Err(LoginDenied::LocalLoginDisabledByPolicy)
+        }
+        LoginMethod::Sso { provider, .. }
+            if !policy.allowed_providers.is_empty()
+                && !policy.allowed_providers.contains(&provider) =>
+        {
+            Err(LoginDenied::PolicyRequiresOtherProvider)
+        }
+        LoginMethod::LocalPassword | LoginMethod::Sso { .. } => Ok(()),
+    }
+}
+
+fn email_domain(email: &str) -> Option<&str> {
+    email
+        .rsplit_once('@')
+        .filter(|(local, domain)| !local.is_empty() && !domain.is_empty())
+        .map(|(_, domain)| domain)
+}
+
+/// How a `user_identities` row was created (`user_identities.channel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IdentityChannel {
+    PlatformOidc,
+    OrgIdp,
+    Saml,
+    Scim,
+    Jwt,
+    CustomSso,
+    AgentEnrollment,
+}
+
+persisted_names!(IdentityChannel, name, {
+    PlatformOidc => "platform_oidc",
+    OrgIdp => "org_idp",
+    Saml => "saml",
+    Scim => "scim",
+    Jwt => "jwt",
+    CustomSso => "custom_sso",
+    AgentEnrollment => "agent_enrollment",
+});
+
+impl IdentityChannel {
+    /// Licensed channels whose users count as `idp_users` (§8.17.9, D41).
+    pub fn controlled(&self) -> bool {
+        match self {
+            IdentityChannel::OrgIdp
+            | IdentityChannel::Saml
+            | IdentityChannel::Scim
+            | IdentityChannel::Jwt
+            | IdentityChannel::CustomSso => true,
+            IdentityChannel::PlatformOidc | IdentityChannel::AgentEnrollment => false,
+        }
+    }
+}

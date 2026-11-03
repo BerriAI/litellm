@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, content_sha256, entry_count, source, source_url FROM catalog_versions WHERE doc_kind = $1 AND is_active",
+  "query": "SELECT id, content_sha256, specs_sha256, entry_count, source, source_url FROM catalog_versions WHERE doc_kind = $1 AND is_active",
   "describe": {
     "columns": [
       {
@@ -15,16 +15,21 @@
       },
       {
         "ordinal": 2,
+        "name": "specs_sha256",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
         "name": "entry_count",
         "type_info": "Int4"
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "source",
         "type_info": "Text"
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "source_url",
         "type_info": "Text"
       }
@@ -39,8 +44,9 @@
       false,
       false,
       false,
+      false,
       true
     ]
   },
-  "hash": "97ebb271d902152f5903db390764b1f0a2432b4828f8752b14753b05c1ca3175"
+  "hash": "a4a8a969b0c34dc05388988cba9572ddd2f04b5ad55e46e1cedb5319302b161d"
 }

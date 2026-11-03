@@ -653,7 +653,7 @@ async fn activate_catalog(direct_url: &str) -> Result<PriceVersion, BenchError> 
     let doc =
         parse_document(EMBEDDED_PRICE_CATALOG).map_err(|e| BenchError::Catalog(e.to_string()))?;
     let outcome = PgCatalogStore::new(&pools, Arc::new(UlidGen))
-        .upsert_embedded(DocKind::PriceCatalog, EMBEDDED_PRICE_CATALOG, &doc)
+        .upsert_embedded(DocKind::PriceCatalog, EMBEDDED_PRICE_CATALOG, &doc, &[])
         .await
         .map_err(|e| BenchError::Catalog(e.to_string()));
     pools.close().await?;

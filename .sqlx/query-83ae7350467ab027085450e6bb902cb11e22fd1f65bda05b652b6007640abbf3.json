@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO invitations (id, org_id, team_id, user_id, role, token_sha256, expires_at, created_by) VALUES ($1, $2, $3, $4, $5, sha256(gen_random_uuid()::text::bytea), now() + interval '7 days', 'test')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "83ae7350467ab027085450e6bb902cb11e22fd1f65bda05b652b6007640abbf3"
+}

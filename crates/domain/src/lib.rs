@@ -34,6 +34,7 @@ pub mod controls;
 pub mod cost;
 pub mod credential;
 pub mod error;
+pub mod identity;
 pub mod ids;
 pub mod keys;
 pub mod license;

@@ -139,7 +139,7 @@ impl Env {
     async fn upsert_catalog(&self, raw: &[u8]) -> CatalogVersionId {
         let doc = parse_document(raw).unwrap();
         self.catalog
-            .upsert_embedded(DocKind::PriceCatalog, raw, &doc)
+            .upsert_embedded(DocKind::PriceCatalog, raw, &doc, &[])
             .await
             .unwrap()
             .id
