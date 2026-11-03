@@ -15,3 +15,9 @@ pub trait IdGen: Send + Sync {
 pub trait SecretRng: Send + Sync {
     fn fill(&self, buf: &mut [u8]);
 }
+
+/// Source of the random draws that break ties between equally good deployments (D43). Tests
+/// replace it with a fixed sequence so that selection is deterministic.
+pub trait RandomDraw: Send + Sync {
+    fn draw(&self) -> u64;
+}
