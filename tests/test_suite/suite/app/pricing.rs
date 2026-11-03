@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use litellm_app::UlidGen;
 use litellm_app::jobs::{Job, PriceBackfill};
-use litellm_domain::billing::{BillingEvent, SettlementBasis};
+use litellm_domain::billing::{BillingEvent, BillingOpState, SettlementBasis};
 use litellm_domain::cost::apply::{CostBreakdown, PricingContext, apply};
 use litellm_domain::cost::price::{Adjustments, Prices};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
-use litellm_domain::ids::{DeploymentId, EventId, InstanceId, OperationId};
+use litellm_domain::ids::{DeploymentId, EventId, InstanceId, OperationId, UserId};
 use litellm_domain::limits::ScopeKind;
 use litellm_domain::money::Money;
 use litellm_domain::usage::Usage;
@@ -20,7 +20,7 @@ use litellm_infra_postgres::ids::{from_uuid, to_uuid, ts_from_micros};
 use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
 use litellm_infra_postgres::pricing::PgPricingRepo;
 use litellm_ports::billing::{
-    AdjustmentItem, AppliedAdjustments, BillingRepo, PricingError, PricingRepo, SettleItem,
+    AdjustmentItem, AppliedAdjustments, BillingRepo, Lease, PricingError, PricingRepo, SettleItem,
     SettleOutcome,
 };
 use litellm_ports::jobs::{JobError, JobName, LeaderEpoch, LeaderLease};
@@ -51,6 +51,15 @@ fn input_priced() -> serde_json::Value {
 
 /// The cost of the call every case settles: 1000 input and 100 output tokens at the prices of
 /// `both_priced`.
+/// 1000 input and 100 output tokens.
+fn chat_usage() -> Usage {
+    Usage {
+        input_uncached: 1000,
+        output_text: 100,
+        ..Usage::default()
+    }
+}
+
 fn full_cost() -> Decimal {
     dec("0.0024")
 }
@@ -141,14 +150,18 @@ impl Rig {
         }
     }
 
-    /// One call of the unpriced model settled by the ledger, charged to the budgets of `scopes`.
-    async fn unpriced_call(&self, scopes: &[ScopeKind]) -> OperationId {
+    /// Admits and dispatches one call on `deployment`, charged to the budgets of `scopes`.
+    async fn dispatched(
+        &self,
+        deployment: DeploymentId,
+        scopes: &[ScopeKind],
+    ) -> (OperationId, Lease, jiff::Timestamp) {
         let budgets = scopes
             .iter()
             .map(|kind| self.l.budget(*kind, monthly("100")))
             .collect();
         let mut batch = self.l.batch(budgets, "1");
-        batch.ops[0].deployment = Some(self.deployment);
+        batch.ops[0].deployment = Some(deployment);
         let admitted = self.l.repo.admit(batch).await.unwrap();
         let op = admitted.ops[0].id;
         let dispatched = self
@@ -157,42 +170,68 @@ impl Rig {
             .dispatch(&[op], InstanceId::new(Ulid::new()))
             .await
             .unwrap();
-        let usage = Usage {
-            input_uncached: 1000,
-            output_text: 100,
-            ..Usage::default()
-        };
+        (op, dispatched.lease, admitted.ops[0].event_at)
+    }
+
+    /// The settlement of `usage` priced with no prices at all: every meter is `price_missing`.
+    fn unpriced_item(
+        &self,
+        op: OperationId,
+        deployment: DeploymentId,
+        usage: Usage,
+        at: jiff::Timestamp,
+        explicit_cache: bool,
+        basis: SettlementBasis,
+    ) -> SettleItem {
         let cost = apply(
             &Prices::default(),
             &Adjustments::default(),
             &usage,
             &PricingContext {
-                at: admitted.ops[0].event_at,
-                explicit_cache: false,
+                at,
+                explicit_cache,
                 price_version: self.l.price,
             },
         )
         .unwrap();
         assert!(!cost.is_complete());
         assert_eq!(cost.total, Money::ZERO);
-        let outcome = settle_item(
-            &self.l,
-            Some(dispatched.lease),
-            SettleItem {
-                op,
-                event: BillingEvent::Settle {
-                    basis: SettlementBasis::Authoritative,
-                },
-                usage_detail: llm_detail(&self.l, self.deployment, usage),
-                cost,
-                evidence: None,
-                meta: Default::default(),
-            },
-        )
-        .await
-        .unwrap();
+        SettleItem {
+            op,
+            event: BillingEvent::Settle { basis },
+            usage_detail: llm_detail(&self.l, deployment, usage),
+            cost,
+            evidence: None,
+            meta: Default::default(),
+        }
+    }
+
+    /// One call of `usage` on `deployment` settled by the ledger with no prices.
+    async fn settle_unpriced(
+        &self,
+        deployment: DeploymentId,
+        scopes: &[ScopeKind],
+        usage: Usage,
+        explicit_cache: bool,
+    ) -> OperationId {
+        let (op, lease, at) = self.dispatched(deployment, scopes).await;
+        let item = self.unpriced_item(
+            op,
+            deployment,
+            usage,
+            at,
+            explicit_cache,
+            SettlementBasis::Authoritative,
+        );
+        let outcome = settle_item(&self.l, Some(lease), item).await.unwrap();
         assert!(matches!(outcome, SettleOutcome::Applied { .. }));
         op
+    }
+
+    /// One call of the unpriced model settled by the ledger, charged to the budgets of `scopes`.
+    async fn unpriced_call(&self, scopes: &[ScopeKind]) -> OperationId {
+        self.settle_unpriced(self.deployment, scopes, chat_usage(), false)
+            .await
     }
 
     async fn standard_call(&self) -> OperationId {
@@ -202,7 +241,16 @@ impl Rig {
     /// Writes override version `revision` pricing `MODEL` with `prices` (every version is a
     /// complete snapshot).
     async fn publish(&self, revision: i64, prices: serde_json::Value) {
-        let content = serde_json::json!({ "model_prices": { MODEL: prices } });
+        self.publish_models(revision, &[(MODEL, prices)]).await;
+    }
+
+    async fn publish_models(&self, revision: i64, models: &[(&str, serde_json::Value)]) {
+        let content = serde_json::json!({
+            "model_price_overrides": models
+                .iter()
+                .map(|(model, prices)| ((*model).to_owned(), prices.clone()))
+                .collect::<serde_json::Map<_, _>>()
+        });
         sqlx::query!(
             "INSERT INTO price_override_versions (revision, content) VALUES ($1, $2)",
             revision,
@@ -307,6 +355,24 @@ impl Rig {
             .fetch_all(&self.l.pool)
             .await
             .unwrap()
+    }
+
+    /// A retention between the ages of the events of `old` and `recent`, so each lies at least
+    /// half their distance from the window's edge.
+    async fn midway_age(&self, old: OperationId, recent: OperationId) -> Duration {
+        let age = |op: OperationId| async move {
+            sqlx::query_scalar!(
+                r#"SELECT (extract(epoch FROM clock_timestamp() - event_at) * 1000000)::bigint
+                          AS "age!" FROM spend_events WHERE operation_id = $1"#,
+                to_uuid(op.ulid())
+            )
+            .fetch_one(&self.l.pool)
+            .await
+            .unwrap()
+        };
+        let (old, recent) = (age(old).await, age(recent).await);
+        assert!(old > recent);
+        Duration::from_micros(u64::try_from((old + recent) / 2).unwrap())
     }
 
     async fn applied(&self) -> i64 {
@@ -497,14 +563,12 @@ async fn backfill_outside_retention_skipped() {
     bounded(async {
         let rig = Rig::open("pricing_retention").await;
         let old = rig.standard_call().await;
-        tokio::time::sleep(Duration::from_millis(3200)).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
         let recent = rig.standard_call().await;
+        let retention = rig.midway_age(old, recent).await;
         rig.publish(1, both_priced()).await;
         let lease = rig.elect(1).await;
-        rig.job(Duration::from_secs(3))
-            .run_once(&lease)
-            .await
-            .unwrap();
+        rig.job(retention).run_once(&lease).await.unwrap();
 
         let adjustments = rig.adjustments().await;
         assert_eq!(adjustments.len(), 1);
@@ -655,6 +719,234 @@ async fn adjustments_of_concurrent_batches_lock_accounts_in_one_order() {
                 .iter()
                 .all(|(_, settled, _)| *settled == full_cost() * Decimal::from(12))
         );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn backfill_prices_events_settled_after_the_first_pass() {
+    bounded(async {
+        let rig = Rig::open("pricing_late_settle").await;
+        rig.standard_call().await;
+        rig.publish(1, both_priced()).await;
+        let lease = rig.elect(1).await;
+        rig.job(MONTH).run_once(&lease).await.unwrap();
+        assert_eq!(rig.adjustments().await.len(), 1);
+        assert_eq!(rig.backfilled_revision().await, 1);
+
+        rig.standard_call().await;
+        rig.job(MONTH).run_once(&lease).await.unwrap();
+        let adjustments = rig.adjustments().await;
+        assert_eq!(adjustments.len(), 2);
+        assert!(adjustments.iter().all(|a| a.cost == full_cost()));
+        assert!(
+            rig.accounts()
+                .await
+                .iter()
+                .all(|(_, settled, _)| *settled == full_cost() * Decimal::from(2))
+        );
+
+        rig.job(MONTH).run_once(&lease).await.unwrap();
+        assert_eq!(rig.adjustments().await, adjustments);
+        assert_eq!(rig.applied().await, 2);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn backfill_resolves_the_model_of_wildcard_deployments() {
+    bounded(async {
+        let rig = Rig::open("pricing_wildcard").await;
+        let wildcard = rig.l.deployment().await;
+        sqlx::query!(
+            "UPDATE deployments SET upstream_model = '{capture}' WHERE id = $1",
+            to_uuid(wildcard.ulid())
+        )
+        .execute(&rig.l.pool)
+        .await
+        .unwrap();
+        let scopes = [ScopeKind::Team, ScopeKind::Key];
+        let recorded = rig
+            .settle_unpriced(wildcard, &scopes, chat_usage(), false)
+            .await;
+        let unrecorded = rig
+            .settle_unpriced(wildcard, &scopes, chat_usage(), false)
+            .await;
+        let record = |op: OperationId| {
+            sqlx::query!(
+                "UPDATE spend_events
+                    SET detail = detail || jsonb_build_object('captured_model', $2::text)
+                  WHERE operation_id = $1",
+                to_uuid(op.ulid()),
+                MODEL
+            )
+            .execute(&rig.l.pool)
+        };
+        record(recorded).await.unwrap();
+        rig.publish(1, both_priced()).await;
+        let lease = rig.elect(1).await;
+        rig.job(MONTH).run_once(&lease).await.unwrap();
+
+        let adjustments = rig.adjustments().await;
+        assert_eq!(adjustments.len(), 1);
+        assert_eq!(adjustments[0].operation_id, to_uuid(recorded.ulid()));
+        assert_eq!(adjustments[0].cost, full_cost());
+
+        record(unrecorded).await.unwrap();
+        rig.job(MONTH).run_once(&lease).await.unwrap();
+        assert_eq!(rig.adjustments().await.len(), 2);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn resolved_events_are_never_price_missing() {
+    bounded(async {
+        let rig = Rig::open("pricing_resolved").await;
+        let (op, dispatch_lease, at) = rig
+            .dispatched(rig.deployment, &[ScopeKind::Team, ScopeKind::Key])
+            .await;
+        let item = rig.unpriced_item(
+            op,
+            rig.deployment,
+            chat_usage(),
+            at,
+            false,
+            SettlementBasis::Unknown,
+        );
+        let outcome = settle_item(&rig.l, Some(dispatch_lease), item)
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            SettleOutcome::Applied {
+                state: BillingOpState::Uncertain,
+                ..
+            }
+        ));
+        let lease: Lease = rig
+            .l
+            .repo
+            .take_over(op, InstanceId::new(Ulid::new()))
+            .await
+            .unwrap();
+        rig.l
+            .repo
+            .resolve(
+                op,
+                lease,
+                Money::new(dec("0.20")),
+                serde_json::json!({"invoice": "inv-1"}),
+                UserId::new(rig.l.tenant.user),
+            )
+            .await
+            .unwrap();
+        let event = sqlx::query!(
+            "SELECT status, price_missing FROM spend_events WHERE operation_id = $1",
+            to_uuid(op.ulid())
+        )
+        .fetch_one(&rig.l.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (event.status.as_str(), event.price_missing),
+            ("resolved", false)
+        );
+
+        rig.publish(1, both_priced()).await;
+        let leader = rig.elect(1).await;
+        rig.job(MONTH).run_once(&leader).await.unwrap();
+        assert!(rig.adjustments().await.is_empty());
+        assert!(
+            rig.accounts()
+                .await
+                .iter()
+                .all(|(_, settled, _)| *settled == dec("0.20"))
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn backfill_restores_explicit_cache_pricing() {
+    bounded(async {
+        let rig = Rig::open("pricing_explicit_cache").await;
+        let usage = Usage {
+            cache_read: 1000,
+            ..Usage::default()
+        };
+        rig.settle_unpriced(
+            rig.deployment,
+            &[ScopeKind::Team, ScopeKind::Key],
+            usage,
+            true,
+        )
+        .await;
+        rig.publish(
+            1,
+            serde_json::json!({
+                "mode": "chat",
+                "input_cost_per_token": 0.000002,
+                "cache_read_input_token_cost": 0.000009,
+                "explicit_cache_read_input_token_cost": 0.000001
+            }),
+        )
+        .await;
+        let lease = rig.elect(1).await;
+        rig.job(MONTH).run_once(&lease).await.unwrap();
+        let adjustments = rig.adjustments().await;
+        assert_eq!(adjustments.len(), 1);
+        assert_eq!(adjustments[0].cost, dec("0.001"));
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn backfill_skips_an_event_it_cannot_price() {
+    bounded(async {
+        let rig = Rig::open("pricing_unpriceable").await;
+        let overflow = rig.l.deployment().await;
+        sqlx::query!(
+            "UPDATE deployments SET upstream_model = 'acme-overflow' WHERE id = $1",
+            to_uuid(overflow.ulid())
+        )
+        .execute(&rig.l.pool)
+        .await
+        .unwrap();
+        let good = rig.standard_call().await;
+        rig.settle_unpriced(
+            overflow,
+            &[ScopeKind::Team, ScopeKind::Key],
+            Usage {
+                input_uncached: 1_000_000_000_000_000_000,
+                ..Usage::default()
+            },
+            false,
+        )
+        .await;
+        rig.publish_models(
+            1,
+            &[
+                (MODEL, both_priced()),
+                (
+                    "acme-overflow",
+                    serde_json::json!({ "mode": "chat", "input_cost_per_token": 100_000_000_000_u64 }),
+                ),
+            ],
+        )
+        .await;
+        let lease = rig.elect(1).await;
+        rig.job(MONTH).run_once(&lease).await.unwrap();
+
+        let adjustments = rig.adjustments().await;
+        assert_eq!(adjustments.len(), 1);
+        assert_eq!(adjustments[0].operation_id, to_uuid(good.ulid()));
+        assert_eq!(rig.backfilled_revision().await, 1);
         rig.close().await;
     })
     .await;

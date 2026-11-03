@@ -61,18 +61,19 @@ impl<R: PricingRepo, G: IdGen> Job for PriceBackfill<R, G> {
             batch: self.batch,
         };
         match run(&self.repo, &self.ids, lease, cfg).await {
-            Ok(Some(report)) => {
+            Ok(Some(report)) if report.applied + report.failed + report.unresolved > 0 => {
                 tracing::info!(
                     event = "price_backfill",
                     revision = report.revision,
                     applied = report.applied,
                     already_applied = report.already_applied,
                     unchanged = report.unchanged,
-                    unresolved = report.unresolved
+                    unresolved = report.unresolved,
+                    failed = report.failed
                 );
                 Ok(())
             }
-            Ok(None) => Ok(()),
+            Ok(_) => Ok(()),
             Err(error) => Err(RunFailure::from(error).into_job_error("price_backfill_failed")),
         }
     }

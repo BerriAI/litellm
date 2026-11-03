@@ -1,14 +1,22 @@
-//! Price backfill (design §8.4.2.3, plan D37): once an override version prices a model, the
-//! usage events of that model that settled `price_missing` and are still within retention get a
-//! `spend_adjustment` event for the meters they could not be priced for. A later version adds
-//! only what the earlier adjustments did not already add, and a version is recorded as done
-//! only after every event was handled, so an interrupted run is repeated by the next one.
+//! Price backfill (design §8.4.2.3, plan D37, ruling E-T27-1): usage events that settled
+//! `price_missing` and are still within retention get a `spend_adjustment` event for the meters
+//! they could not be priced for, under the newest price-override version.
+//!
+//! Every run scans the newest version, finished or not: an operation admitted under an older
+//! version can settle after an earlier pass, and the `(event, version)` key makes a repeated
+//! pass add nothing twice. A later version adds only the difference to what earlier adjustments
+//! added. The amounts are net and never refunded: when a later version lowers the price of one
+//! meter and prices another, the new meter's amount is first absorbed by what the lowered meter
+//! was over-billed. An event that cannot be priced is skipped with an ERROR and counted, so it
+//! does not keep the version from being recorded as done.
 
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use litellm_domain::cost::apply::PricingContext;
-use litellm_domain::cost::backfill::{ModelPrices, OverrideError, adjustment, parse_model_prices};
+use litellm_domain::cost::apply::{CostError, PricingContext};
+use litellm_domain::cost::backfill::{
+    ModelPrices, OverrideError, adjustment, explicit_cache, parse_model_prices,
+};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::EventId;
 use litellm_domain::money::Money;
@@ -37,12 +45,9 @@ pub enum BackfillError {
         revision: u64,
         source: OverrideError,
     },
-    /// Events that could not be priced; the version is not recorded and the next run tries again.
-    #[error("{failed} events of override version {revision} could not be adjusted")]
-    Incomplete { revision: u64, failed: u64 },
 }
 
-/// What a finished run did, for one override version.
+/// What a finished run did, for the newest override version.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BackfillReport {
     pub revision: u64,
@@ -50,8 +55,11 @@ pub struct BackfillReport {
     pub already_applied: u64,
     /// Events whose model the version does not price, or adds nothing for.
     pub unchanged: u64,
-    /// Events of a wildcard deployment or without a deployment: their model is not recorded.
+    /// Events of a wildcard deployment that does not record the captured model, or without a
+    /// deployment: their model is unknown.
     pub unresolved: u64,
+    /// Events that could not be priced (an amount overflow) and were skipped.
+    pub failed: u64,
 }
 
 enum Outcome {
@@ -60,18 +68,18 @@ enum Outcome {
     Unresolved,
 }
 
-/// Backfills the newest override version nobody finished; `None` when there is none.
+/// Backfills the newest override version; `None` when there is none.
 pub async fn run<R: PricingRepo, G: IdGen>(
     repo: &R,
     ids: &G,
     lease: &LeaderLease,
     cfg: BackfillConfig,
 ) -> Result<Option<BackfillReport>, BackfillError> {
-    let Some(pending) = repo.pending_overrides().await? else {
+    let Some(latest) = repo.latest_overrides().await? else {
         return Ok(None);
     };
-    let revision = pending.revision;
-    let parsed = parse_model_prices(&pending.content)
+    let revision = latest.revision;
+    let parsed = parse_model_prices(&latest.content)
         .map_err(|source| BackfillError::Overrides { revision, source })?;
     for (model, error) in &parsed.rejected {
         tracing::error!(event = "price_override_rejected", revision, model, %error);
@@ -80,7 +88,31 @@ pub async fn run<R: PricingRepo, G: IdGen>(
         revision,
         ..BackfillReport::default()
     };
-    let mut failed = 0_u64;
+    if !parsed.prices.is_empty() {
+        scan(repo, ids, lease, cfg, &parsed.prices, &mut report).await?;
+    }
+    if !latest.finished {
+        repo.mark_revision(lease, revision).await?;
+    }
+    if report.unresolved > 0 {
+        tracing::warn!(
+            event = "price_backfill_unresolved",
+            revision,
+            unresolved = report.unresolved
+        );
+    }
+    Ok(Some(report))
+}
+
+async fn scan<R: PricingRepo, G: IdGen>(
+    repo: &R,
+    ids: &G,
+    lease: &LeaderLease,
+    cfg: BackfillConfig,
+    prices: &ModelPrices,
+    report: &mut BackfillReport,
+) -> Result<(), BackfillError> {
+    let revision = report.revision;
     let mut after: Option<EventCursor> = None;
     loop {
         let page = repo
@@ -88,12 +120,12 @@ pub async fn run<R: PricingRepo, G: IdGen>(
             .await?;
         let mut items = Vec::new();
         for candidate in &page {
-            match outcome(&parsed.prices, ids, revision, candidate) {
+            match outcome(prices, ids, revision, candidate) {
                 Ok(Outcome::Adjust(item)) => items.push(item),
                 Ok(Outcome::Unchanged) => report.unchanged += 1,
                 Ok(Outcome::Unresolved) => report.unresolved += 1,
                 Err(error) => {
-                    failed += 1;
+                    report.failed += 1;
                     tracing::error!(
                         event = "price_backfill_event_failed",
                         revision,
@@ -110,14 +142,20 @@ pub async fn run<R: PricingRepo, G: IdGen>(
         }
         after = page.last().map(|candidate| candidate.at);
         if page.len() < usize::try_from(cfg.batch.get()).unwrap_or(usize::MAX) {
-            break;
+            return Ok(());
         }
     }
-    if failed > 0 {
-        return Err(BackfillError::Incomplete { revision, failed });
+}
+
+/// The model of an event: the deployment's, with a wildcard deployment's `{capture}` filled by
+/// the model the event recorded; `None` when that is not recorded.
+fn model_of(candidate: &BackfillCandidate) -> Option<String> {
+    let template = candidate.upstream_model.as_deref()?;
+    if !template.contains(CAPTURE_PLACEHOLDER) {
+        return Some(template.to_owned());
     }
-    repo.mark_revision(lease, revision).await?;
-    Ok(Some(report))
+    let captured = candidate.captured_model.as_deref()?;
+    Some(template.replace(CAPTURE_PLACEHOLDER, captured))
 }
 
 /// What the version adds for one event: the original's missing meters priced under the model's
@@ -127,21 +165,17 @@ fn outcome<G: IdGen>(
     ids: &G,
     revision: u64,
     candidate: &BackfillCandidate,
-) -> Result<Outcome, litellm_domain::cost::apply::CostError> {
-    let Some(model) = candidate
-        .upstream_model
-        .as_deref()
-        .filter(|model| !model.contains(CAPTURE_PLACEHOLDER))
-    else {
+) -> Result<Outcome, CostError> {
+    let Some(model) = model_of(candidate) else {
         return Ok(Outcome::Unresolved);
     };
     let provider = candidate.provider.as_deref().unwrap_or_default();
-    let Some(entry) = prices.lookup(provider, model) else {
+    let Some(entry) = prices.lookup(provider, &model) else {
         return Ok(Outcome::Unchanged);
     };
     let ctx = PricingContext {
         at: candidate.at.event_at,
-        explicit_cache: false,
+        explicit_cache: explicit_cache(&candidate.missing),
         price_version: PriceVersion {
             catalog: candidate.price_version.catalog,
             overrides: OverridesRevision(revision),
