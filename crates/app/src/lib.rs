@@ -7,6 +7,7 @@ pub mod admission;
 pub mod auth;
 pub mod billing;
 pub mod bridge;
+pub mod cache;
 pub mod catalog;
 pub mod config;
 pub mod end_users;
