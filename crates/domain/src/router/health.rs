@@ -20,6 +20,21 @@ impl HealthState {
             Self::Probing => "probing",
         }
     }
+
+    /// The state that blocks more: a cooldown beats a probe beats healthy, and of two cooldowns
+    /// the later end wins. Used where one request answers to several breaker scopes.
+    pub fn most_restrictive(self, other: HealthState) -> HealthState {
+        match (self, other) {
+            (
+                HealthState::CoolingDown { until_ms: a },
+                HealthState::CoolingDown { until_ms: b },
+            ) => HealthState::CoolingDown { until_ms: a.max(b) },
+            (cooling @ HealthState::CoolingDown { .. }, _)
+            | (_, cooling @ HealthState::CoolingDown { .. }) => cooling,
+            (HealthState::Probing, _) | (_, HealthState::Probing) => HealthState::Probing,
+            (HealthState::Healthy, HealthState::Healthy) => HealthState::Healthy,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

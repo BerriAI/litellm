@@ -1,13 +1,14 @@
 #![deny(warnings)]
 #![forbid(unsafe_code)]
 //! Redis access (§4.1): lazy connect with background reconnect, hash-tagged key space and
-//! cluster-safe Lua script execution; the per-scope rate limiter and concurrency permits
-//! (`limiter`).
+//! cluster-safe Lua script execution; shared deployment health (`health`); the per-scope rate
+//! limiter and concurrency permits (`limiter`).
 
 pub mod cache;
 pub mod client;
 pub mod config;
 pub mod error;
+pub mod health;
 pub mod keys;
 pub mod limiter;
 pub mod script;
@@ -16,6 +17,7 @@ pub use cache::RedisCache;
 pub use client::{RedisClient, RedisStatus};
 pub use config::{RedisConfig, RedisMode, check_url};
 pub use error::RedisError;
+pub use health::RedisHealthStore;
 pub use keys::KeySpace;
 pub use limiter::RedisLimiter;
 pub use script::Script;

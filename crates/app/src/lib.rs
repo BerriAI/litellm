@@ -6,6 +6,7 @@ pub mod admin;
 pub mod admission;
 pub mod auth;
 pub mod billing;
+pub mod bridge;
 pub mod catalog;
 pub mod config;
 pub mod end_users;
@@ -13,9 +14,10 @@ pub mod identity;
 pub mod jobs;
 pub mod license;
 pub mod ops;
+pub mod router;
 pub mod secrets;
 
-use litellm_ports::clock::{Clock, IdGen, SecretRng};
+use litellm_ports::clock::{Clock, IdGen, RandomDraw, SecretRng};
 use rand::RngCore;
 
 /// Wall-clock [`Clock`].
@@ -45,5 +47,15 @@ pub struct OsSecretRng;
 impl SecretRng for OsSecretRng {
     fn fill(&self, buf: &mut [u8]) {
         rand::rngs::OsRng.fill_bytes(buf);
+    }
+}
+
+/// [`RandomDraw`] over the operating system's random source (D43).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OsRandom;
+
+impl RandomDraw for OsRandom {
+    fn draw(&self) -> u64 {
+        rand::rngs::OsRng.next_u64()
     }
 }
