@@ -236,7 +236,7 @@ impl<'s> Expander<'s> {
         match node {
             Value::Object(map) => {
                 if let Some(Value::String(reference)) = map.get("$ref") {
-                    return self.reference(node, reference, depth);
+                    return self.reference(map, reference, depth);
                 }
                 self.object(map, depth)
             }
@@ -259,16 +259,17 @@ impl<'s> Expander<'s> {
         }
     }
 
+    /// An unknown ref keeps its node, charged like any object (its siblings too), with legacy refs
+    /// inside the siblings inlined; the reference skips such a node, leaving them dangling.
     fn reference(
         &mut self,
-        node: &'s Value,
+        map: &'s Map<String, Value>,
         reference: &'s str,
         depth: usize,
     ) -> Result<Value, QuirkError> {
         let name = reference.rsplit('/').next().unwrap_or_default();
         let Some((name, target)) = self.lookup(name) else {
-            self.charge(reference.len().saturating_add(2 * NODE_BYTES))?;
-            return Ok(node.clone());
+            return self.object(map, depth);
         };
         if self.active.contains(&name) {
             return Err(defs_error(format!(
