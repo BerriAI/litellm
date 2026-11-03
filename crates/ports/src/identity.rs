@@ -6,19 +6,25 @@
 //! A create method that takes an [`IdempotencyKey`] writes the record in that same transaction; a
 //! retry of the same request returns the id the first attempt created.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
 use ipnet::IpNet;
 use litellm_domain::authz::{Role, RoleGrant};
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::identity::AuthSettings;
-use litellm_domain::identity::login::{OrgAuthPolicy, UserStatus};
-use litellm_domain::identity::mapping::{MappingMatch, MappingTarget, RoleMapping, RoleSync};
-use litellm_domain::identity::provider::{ProviderKind, ProviderScope};
+use litellm_domain::identity::login::{
+    IdentityChannel, InvitationMatch, LinkedUser, LoginPlan, OrgAuthPolicy, UserStatus,
+    VerifiedAssertion,
+};
+use litellm_domain::identity::mapping::{
+    GrantTarget, MappingMatch, MappingTarget, RoleDiff, RoleMapping, RoleSync,
+};
+use litellm_domain::identity::provider::{ProviderKind, ProviderScope, SsoWebhookConfig};
+use litellm_domain::identity::webhook::SsoWebhookResponse;
 use litellm_domain::ids::{
-    ApiKeyId, CredentialId, IdentityProviderId, JwtKeyMappingId, OrgId, RoleMappingId, TeamId,
-    UserId,
+    ApiKeyId, CredentialId, EventId, IdentityProviderId, InvitationId, JwtKeyMappingId,
+    MembershipId, OrgId, RoleMappingId, TeamId, UserId, UserIdentityId,
 };
 
 use litellm_util::secret::SecretValue;
@@ -26,6 +32,7 @@ use litellm_util::secret::SecretValue;
 pub use litellm_domain::identity::provider::ProviderMode;
 
 use crate::idempotency::IdempotencyKey;
+use crate::license::{LimitContext, LimitRejected};
 use crate::tenancy::AuditEntry;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -398,6 +405,89 @@ pub struct SessionSubject {
     pub grants: Vec<RoleGrant>,
 }
 
+/// What the database says about an assertion before the login is decided (§8.21.4 steps 1 and 2).
+/// `invitation` is a pending invitation for the assertion's e-mail, addressed by
+/// `invitation_id`; `current_provider_grants` is what the provider granted to the linked user (or
+/// to the invited user when there is no link) so far.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LoginLookup {
+    pub linked: Option<LinkedUser>,
+    pub invitation: Option<InvitationMatch>,
+    pub invitation_id: Option<InvitationId>,
+    pub verified_domain_org: Option<OrgId>,
+    pub current_provider_grants: BTreeSet<GrantTarget>,
+    pub user_is_platform_admin: bool,
+}
+
+/// Ids the login transaction may need, drawn from the `IdGen` by the caller: the new user, the
+/// new identity row, one membership per added grant plus one for an accepted invitation, the
+/// role-sync audit row and the alert raised when a platform role is protected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginIds {
+    pub user: UserId,
+    pub identity: UserIdentityId,
+    pub memberships: Vec<MembershipId>,
+    pub sync_audit: EventId,
+    pub alert: EventId,
+}
+
+/// A decided login, ready to be written in one transaction. `email` is the normalized form;
+/// `limit` is set for the plans that add to a license counter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppliedPlan {
+    pub plan: LoginPlan,
+    pub provider: IdentityProviderId,
+    pub subject: String,
+    pub channel: IdentityChannel,
+    pub email: Option<String>,
+    pub invitation: Option<InvitationId>,
+    pub diff: RoleDiff,
+    pub limit: Option<LimitContext>,
+    pub ids: LoginIds,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginApplied {
+    pub user: UserId,
+    pub created: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LoginRepoError {
+    /// A just-in-time user would take an e-mail another live user holds (D38).
+    #[error("e-mail already in use")]
+    EmailInUse,
+    #[error("license limit reached")]
+    LicenseLimit(LimitRejected),
+    /// The sync would remove the last platform_admin that can still sign in locally; nothing was
+    /// written and an `identity` alert was queued.
+    #[error("the last platform admin cannot be removed by a role sync")]
+    LastPlatformAdmin,
+    /// A concurrent login moved the facts this one was decided on; deciding again is safe.
+    #[error("login facts changed concurrently")]
+    Raced,
+    #[error("persistence failed: {0}")]
+    Persistence(String),
+}
+
+/// Calls the platform's `custom_sso_webhook` provider (§8.21.8). Only `display_name` and groups
+/// come back, and groups act through role mappings alone.
+pub trait SsoWebhookClient: Send + Sync {
+    /// The signing secret of the provider's credential.
+    fn hmac_key(
+        &self,
+        p: &ProviderRow,
+    ) -> impl Future<Output = Result<SecretValue, IdpError>> + Send;
+
+    fn enrich(
+        &self,
+        p: &ProviderRow,
+        cfg: &SsoWebhookConfig,
+        hmac: &SecretValue,
+        assertion: &VerifiedAssertion,
+    ) -> impl Future<Output = Result<SsoWebhookResponse, IdpError>> + Send;
+}
+
 pub trait LoginRepo: Send + Sync {
     /// The stored PHC string of a live user; `None` for an unknown user or one without a local
     /// password.
@@ -436,4 +526,27 @@ pub trait LoginRepo: Send + Sync {
         &self,
         user: UserId,
     ) -> impl Future<Output = Result<Option<SessionSubject>, IdentityRepoError>> + Send;
+
+    /// The facts `decide_login` needs: the user `(provider, subject)` is linked to, else a
+    /// pending invitation of `email` (already normalized), the organization that verified the
+    /// e-mail's domain, and what the provider granted so far. Never matches a user by e-mail.
+    fn login_facts(
+        &self,
+        provider: IdentityProviderId,
+        subject: &str,
+        email: Option<&str>,
+    ) -> impl Future<Output = Result<LoginLookup, IdentityRepoError>> + Send;
+
+    /// One transaction, serialized per `(provider, subject)`: creates the user of a JIT plan or
+    /// links the invited one (consuming the invitation exactly once and granting its
+    /// membership), writes the `user_identities` row, counts the license counters of
+    /// `plan.limit`, applies `plan.diff` to the memberships and platform role the provider
+    /// granted, raises `session_epoch` by one when anything was removed, stamps `last_login_at`,
+    /// bumps the revision of the organizations touched and audits `identity.login_jit` or
+    /// `identity.link` under `audit` and `identity.role_sync` under `plan.ids.sync_audit`.
+    fn apply_login(
+        &self,
+        audit: &AuditEntry,
+        plan: &AppliedPlan,
+    ) -> impl Future<Output = Result<LoginApplied, LoginRepoError>> + Send;
 }

@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM user_identities\n                           WHERE user_id = $1\n                             AND channel IN ('saml','org_idp','scim','jwt','custom_sso')) AS \"had!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "had!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1e5b66af79de285fd9702bdf1fa2d2d00f14203078a274cc1ead4192c91b79b7"
+}
