@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 
+use ipnet::IpNet;
 use jiff::Timestamp;
 use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::authz::{KeyScope, Role};
@@ -51,6 +52,10 @@ pub struct KeyRecord {
     pub expires_at: Option<Timestamp>,
     /// Set while `rotating`: the predecessor authenticates until then (D27).
     pub grace_until: Option<Timestamp>,
+    /// The key's own client allowlist; `None` is an unconfigured layer (`Some(vec![])` denies all, §8.21.9).
+    pub allowed_cidrs: Option<Vec<IpNet>>,
+    /// The routes the key may call (`key_route_acl`); `None` allows every route.
+    pub allowed_routes: Option<Vec<String>>,
 }
 
 /// A membership of the owner user in the key's organization.

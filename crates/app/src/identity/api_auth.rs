@@ -15,12 +15,17 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use ipnet::IpNet;
 use jiff::Timestamp;
-use litellm_domain::authz::AuthMethod;
+use litellm_domain::authz::{AuthMethod, Caller, KeyScope};
 use litellm_domain::credential::CredentialPayload;
+use litellm_domain::identity::AuthSettings;
+use litellm_domain::identity::network::{
+    CidrLayers, DeniedLayer, admin_route_permitted, allowed, route_allowed, route_canonical,
+};
 use litellm_domain::identity::provider::{ProviderConfig, WebhookMode};
 use litellm_domain::identity::webhook::{AuthWebhookRequest, WebhookDecision, WebhookPrincipal};
-use litellm_domain::ids::{CredentialId, EventId, IdentityProviderId, TeamId, UserId};
+use litellm_domain::ids::{CredentialId, EventId, IdentityProviderId, OrgId, TeamId, UserId};
 use litellm_domain::keys::parse_key;
 use litellm_domain::secret_ref::SecretField;
 use litellm_ports::auth::PrincipalRepo;
@@ -40,7 +45,8 @@ use sha2::{Digest, Sha256};
 
 use super::directory::{IdentityDirectory, LoadedProvider};
 use crate::auth::{
-    AuthError, Authenticator, Credentials, Principal, RequestContext, Selected, Selection,
+    AdminCaller, AuthError, Authenticator, Credentials, KeyNetwork, Principal, RequestContext,
+    Selected, Selection,
 };
 use crate::config::SnapshotHandle;
 use crate::secrets::CredentialService;
@@ -80,6 +86,14 @@ pub trait ExternalAuthentication: Send + Sync {
     /// The mode of the enabled custom auth webhook, if there is one.
     fn webhook_mode(&self) -> Option<WebhookMode>;
 
+    /// The platform authentication settings (allowlist and admin-only routes); `None` when there
+    /// is no identity directory, which leaves only the key's own controls.
+    fn auth_settings(&self) -> Option<Arc<AuthSettings>>;
+
+    /// The organization's IP allowlist, `None` for an unconfigured layer; an organization the
+    /// directory does not know is `NotReady` (the request fails closed).
+    fn org_cidrs(&self, org: OrgId) -> Result<Option<Vec<IpNet>>, AuthError>;
+
     /// Asks the custom auth webhook which entity `creds` stands for. A denial or an error in
     /// the entity is `Unauthenticated`; a webhook that cannot answer is `Unavailable`.
     fn webhook(
@@ -100,6 +114,14 @@ impl ExternalAuthentication for NoExternalAuth {
 
     fn webhook_mode(&self) -> Option<WebhookMode> {
         None
+    }
+
+    fn auth_settings(&self) -> Option<Arc<AuthSettings>> {
+        None
+    }
+
+    fn org_cidrs(&self, _org: OrgId) -> Result<Option<Vec<IpNet>>, AuthError> {
+        Ok(None)
     }
 
     async fn webhook(
@@ -187,17 +209,8 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen, X: ExternalAuthentica
         matches!(failure, AuthError::Unauthenticated)
             && self.external.webhook_mode() == Some(WebhookMode::FallbackAfterKeys)
     }
-}
 
-enum Route<'a> {
-    Selected(Selection),
-    Keys(&'a Credentials),
-}
-
-impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen, X: ExternalAuthentication>
-    ApiAuthentication for ApiAuthenticator<P, L, C, G, X>
-{
-    async fn authenticate_inference(
+    async fn inference_principal(
         &self,
         creds: Option<&Credentials>,
         ctx: &RequestContext,
@@ -214,11 +227,11 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen, X: ExternalAuthentica
         }
     }
 
-    async fn authenticate_admin(
+    async fn admin_caller(
         &self,
         creds: Option<&Credentials>,
         ctx: &RequestContext,
-    ) -> Result<Actor, AuthError> {
+    ) -> Result<AdminCaller, AuthError> {
         match self.route(creds, ctx, true).await? {
             Route::Selected(selection) => self.keys.select_admin(&selection).await,
             Route::Keys(creds) => {
@@ -231,6 +244,123 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen, X: ExternalAuthentica
                 }
             }
         }
+    }
+
+    /// The network controls of an authenticated caller (§8.21.9): the platform, organization and
+    /// key allowlists must all contain the client IP, then the key's route ACL and the platform's
+    /// admin-only routes must allow the route. A refusal counts as one failure of the client IP.
+    /// Whether a feature is licensed is not asked here: an unlicensed `deny_new_config` feature
+    /// keeps enforcing what is already configured (L-3).
+    async fn admit(
+        &self,
+        ctx: &RequestContext,
+        org: Option<OrgId>,
+        key: &KeyNetwork,
+        caller: &Caller,
+    ) -> Result<(), AuthError> {
+        let settings = self.external.auth_settings();
+        let layers = CidrLayers {
+            platform: settings.as_ref().and_then(|s| s.ip_allowlist.clone()),
+            org: match org {
+                Some(org) => self.external.org_cidrs(org)?,
+                None => None,
+            },
+            key: key.cidrs.clone(),
+            scim_token: None,
+        };
+        if let Err(layer) = allowed(ctx.client_ip, &layers) {
+            return Err(self.refuse(ctx, ip_reason(layer)).await);
+        }
+        if !route_allowed(&ctx.route, key.routes.as_deref()) {
+            return Err(self
+                .refuse(ctx, route_reason(&ctx.route, "key_route_denied"))
+                .await);
+        }
+        let admin_only = settings
+            .as_ref()
+            .map_or(&[][..], |s| s.admin_only_routes.as_slice());
+        if !admin_route_permitted(&ctx.route, admin_only, holds_admin_scope(caller)) {
+            return Err(self
+                .refuse(ctx, route_reason(&ctx.route, "admin_only_route"))
+                .await);
+        }
+        Ok(())
+    }
+
+    async fn refuse(&self, ctx: &RequestContext, reason: &'static str) -> AuthError {
+        tracing::info!(event = "auth_rejected", reason, ip = %ctx.client_ip, route = ?ctx.route);
+        self.keys.count_ip_failure(ctx.client_ip, reason).await;
+        AuthError::Forbidden
+    }
+}
+
+enum Route<'a> {
+    Selected(Selection),
+    Keys(&'a Credentials),
+}
+
+impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen, X: ExternalAuthentication>
+    ApiAuthentication for ApiAuthenticator<P, L, C, G, X>
+{
+    async fn authenticate_inference(
+        &self,
+        creds: Option<&Credentials>,
+        ctx: &RequestContext,
+    ) -> Result<Arc<Principal>, AuthError> {
+        let principal = self.inference_principal(creds, ctx).await?;
+        self.admit(
+            ctx,
+            Some(principal.org),
+            &principal.network,
+            &principal.subject.caller,
+        )
+        .await?;
+        Ok(principal)
+    }
+
+    async fn authenticate_admin(
+        &self,
+        creds: Option<&Credentials>,
+        ctx: &RequestContext,
+    ) -> Result<Actor, AuthError> {
+        let caller = self.admin_caller(creds, ctx).await?;
+        self.admit(
+            ctx,
+            caller.org,
+            &caller.network,
+            &caller.actor.subject.caller,
+        )
+        .await?;
+        Ok(caller.actor)
+    }
+}
+
+fn ip_reason(layer: DeniedLayer) -> &'static str {
+    match layer {
+        DeniedLayer::Platform => "ip_not_allowed_platform",
+        DeniedLayer::Org => "ip_not_allowed_org",
+        DeniedLayer::Key => "ip_not_allowed_key",
+        DeniedLayer::ScimToken => "ip_not_allowed_scim_token",
+    }
+}
+
+fn route_reason(route: &str, denied: &'static str) -> &'static str {
+    if route_canonical(route) {
+        denied
+    } else {
+        "route_not_canonical"
+    }
+}
+
+/// Whether the caller holds an admin scope: the master key does, a key or an external caller
+/// only with `admin:read` or `admin:write`.
+fn holds_admin_scope(caller: &Caller) -> bool {
+    match caller {
+        Caller::MasterKey => true,
+        Caller::Key { scopes, .. } | Caller::External { scopes, .. } => {
+            scopes.contains(&KeyScope::AdminRead) || scopes.contains(&KeyScope::AdminWrite)
+        }
+        Caller::Session { .. } => false,
     }
 }
 
@@ -479,6 +609,14 @@ impl<R: IdentityRepo, W: AuthWebhookClient, A: IdentityAlerts, C: Clock, G: IdGe
             ProviderConfig::AuthWebhook(cfg) => Some(cfg.mode),
             _ => None,
         }
+    }
+
+    fn auth_settings(&self) -> Option<Arc<AuthSettings>> {
+        Some(self.directory.auth_settings())
+    }
+
+    fn org_cidrs(&self, org: OrgId) -> Result<Option<Vec<IpNet>>, AuthError> {
+        self.directory.org_cidrs(org).ok_or(AuthError::NotReady)
     }
 
     async fn webhook(

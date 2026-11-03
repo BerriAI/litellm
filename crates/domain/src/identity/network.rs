@@ -46,7 +46,9 @@ pub fn allowed(ip: IpAddr, layers: &CidrLayers) -> Result<(), DeniedLayer> {
 /// No ACL allows every route. Otherwise a canonical `route` must equal an entry or fall under an
 /// entry `P/*` (`P` itself or anything below `P/`); an empty ACL allows nothing.
 pub fn route_allowed(route: &str, acl: Option<&[String]>) -> bool {
-    acl.is_none_or(|acl| canonical(route) && acl.iter().any(|pattern| matches(route, pattern)))
+    acl.is_none_or(|acl| {
+        route_canonical(route) && acl.iter().any(|pattern| matches(route, pattern))
+    })
 }
 
 /// Whether the caller may use `route`: a route listed in `admin_only_routes` needs a key with an
@@ -58,7 +60,7 @@ pub fn admin_route_permitted(
 ) -> bool {
     key_has_admin_scope
         || admin_only_routes.is_empty()
-        || (canonical(route)
+        || (route_canonical(route)
             && !admin_only_routes
                 .iter()
                 .any(|pattern| matches(route, pattern)))
@@ -77,8 +79,8 @@ pub fn allowlist_entry_valid(net: &IpNet) -> bool {
 /// `/*`, or just `/*`. Anything else (`/v1/chat*`, `/a/../b`, a trailing slash) matches no route.
 pub fn route_pattern_valid(pattern: &str) -> bool {
     match pattern.strip_suffix("/*") {
-        Some(prefix) => prefix.is_empty() || (prefix != "/" && canonical(prefix)),
-        None => canonical(pattern),
+        Some(prefix) => prefix.is_empty() || (prefix != "/" && route_canonical(prefix)),
+        None => route_canonical(pattern),
     }
 }
 
@@ -97,7 +99,7 @@ fn matches(route: &str, pattern: &str) -> bool {
 /// A request path that names exactly one route: `/` or `/`-separated non-empty segments that are
 /// not `.`/`..` and carry no percent escape, backslash, query, fragment, wildcard or non-graphic
 /// byte, so no decoding or normalization downstream can make it name another route.
-fn canonical(route: &str) -> bool {
+pub fn route_canonical(route: &str) -> bool {
     route
         .strip_prefix('/')
         .is_some_and(|rest| rest.is_empty() || rest.split('/').all(plain_segment))

@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
+use ipnet::IpNet;
 use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::authz::{KeyScope, Role};
 use litellm_domain::ids::{
@@ -93,6 +94,16 @@ fn end_user_sources(names: Option<&[String]>) -> Result<Vec<EndUserSource>, Auth
         .iter()
         .map(|n| n.parse::<EndUserSource>().map_err(persistence))
         .collect()
+}
+
+/// A key's `allowed_cidrs` as PostgreSQL prints a `cidr[]`; NULL (not configured) stays `None`.
+fn cidrs(list: Option<Vec<String>>) -> Result<Option<Vec<IpNet>>, AuthRepoError> {
+    list.map(|nets| {
+        nets.iter()
+            .map(|n| n.parse::<IpNet>().map_err(persistence))
+            .collect()
+    })
+    .transpose()
 }
 
 fn role(name: &str) -> Result<Role, AuthRepoError> {
@@ -191,6 +202,8 @@ macro_rules! key_record {
                 limit_version: unsigned("api_keys.limit_version", r.limit_version)?,
                 expires_at: ts(r.expires_us)?,
                 grace_until: ts(r.grace_us)?,
+                allowed_cidrs: cidrs(r.allowed_cidrs)?,
+                allowed_routes: r.allowed_routes,
             },
             scope_live: r.scope_live,
             team_blocked: r.team_blocked,
@@ -210,6 +223,7 @@ async fn lookup(
                   k.block_reasons, k.scopes, k.allowed_models, k.allowed_tags, k.default_tags,
                   k.end_user_sources, k.priority_class, r.limit_policy, r.limit_version,
                   k.bound_role, k.owner_user_id, k.owner_service_account_id,
+                  k.allowed_cidrs::text[] AS "allowed_cidrs?", k.allowed_routes AS "allowed_routes?",
                   (extract(epoch from k.expires_at) * 1000000)::bigint AS "expires_us",
                   (extract(epoch from k.grace_until) * 1000000)::bigint AS "grace_us",
                   (o.deleted_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL)
@@ -241,6 +255,7 @@ async fn lookup_id(
                   k.block_reasons, k.scopes, k.allowed_models, k.allowed_tags, k.default_tags,
                   k.end_user_sources, k.priority_class, r.limit_policy, r.limit_version,
                   k.bound_role, k.owner_user_id, k.owner_service_account_id,
+                  k.allowed_cidrs::text[] AS "allowed_cidrs?", k.allowed_routes AS "allowed_routes?",
                   (extract(epoch from k.expires_at) * 1000000)::bigint AS "expires_us",
                   (extract(epoch from k.grace_until) * 1000000)::bigint AS "grace_us",
                   (o.deleted_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL)

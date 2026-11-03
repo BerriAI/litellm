@@ -20,10 +20,12 @@ use std::collections::BTreeSet;
 use std::future::Future;
 use std::time::Duration;
 
+use ipnet::IpNet;
 use jiff::Timestamp;
 use litellm_domain::authz::{KeyScope, Role, Target};
-use litellm_domain::ids::{ApiKeyId, EventId, ProjectId, ServiceAccountId, TeamId, UserId};
+use litellm_domain::ids::{ApiKeyId, EventId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId};
 use litellm_domain::keys::{KeyHash, KeyPrefix, KeyTimes};
+use litellm_domain::license::feature::FeatureId;
 use litellm_domain::limits::LimitPolicy;
 use litellm_domain::state::InvalidTransition;
 use litellm_domain::state::api_key::{ApiKeyEvent, ApiKeyState, BlockReason};
@@ -56,6 +58,10 @@ pub struct NewKey {
     pub expires_at: Option<Timestamp>,
     /// Periodic rotation (D27): the first `next_rotation_at` is issue time plus this.
     pub rotation_interval: Option<Duration>,
+    /// The key's client allowlist (`scoped_ip_allowlist`); `None` is unconfigured.
+    pub allowed_cidrs: Option<Vec<IpNet>>,
+    /// The routes the key may call (`key_route_acl`); `None` allows every route.
+    pub allowed_routes: Option<Vec<String>>,
 }
 
 /// The persisted form of a freshly rendered key.
@@ -107,6 +113,15 @@ pub struct ServiceAccountInfo {
     pub role: Role,
 }
 
+/// A live key that carries an allowlist or route ACL, for the license's `gated-configs` listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyNetworkUse {
+    pub key: ApiKeyId,
+    pub org: OrgId,
+    pub cidrs: bool,
+    pub routes: bool,
+}
+
 /// A live key with a deadline at or before the scan time: its earliest such deadline, its state,
 /// the instants that drive its time-based transitions and whether it already has a pending claim
 /// (D27).
@@ -141,6 +156,9 @@ pub enum KeyError {
     OwnerUnavailable,
     #[error("invalid input: {0}")]
     Validation(String),
+    /// The configuration needs a feature the license does not grant (403 `license_required`).
+    #[error("feature `{}` requires a license", feature.id())]
+    LicenseRequired { feature: FeatureId },
     /// A job write whose lease is no longer current; the run must stop.
     #[error(transparent)]
     Fenced(JobError),
@@ -164,6 +182,13 @@ impl From<TenancyError> for KeyError {
 
 /// Key persistence. Ids come from the caller; each write method is one transaction.
 pub trait KeyRepo: Send + Sync {
+    /// Usable keys (not revoked or expired) of `org`, or of every organization for `None`, that
+    /// carry a non-empty allowlist or route ACL.
+    fn gated_networks(
+        &self,
+        org: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<KeyNetworkUse>, KeyError>> + Send;
+
     /// A live key (`NotFound` if missing or deleted).
     fn load(&self, id: ApiKeyId) -> impl Future<Output = Result<StoredKey, KeyError>> + Send;
 

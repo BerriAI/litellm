@@ -12,7 +12,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_app::SystemClock;
-use litellm_app::auth::{KeyAdmission, Principal};
+use litellm_app::auth::{KeyAdmission, KeyNetwork, Principal};
 use litellm_app::config::{ReloadConfig, Reloader, SnapshotHandle};
 use litellm_app::router::health::HealthView;
 use litellm_app::router::{AttemptOutcome, InFlight, RouteRequest, Router, RoutingControls};
@@ -616,6 +616,7 @@ impl World {
             membership: None,
             scopes: BTreeSet::from([KeyScope::Inference]),
             key_admission: KeyAdmission::default(),
+            network: KeyNetwork::default(),
             facts: PrincipalFacts {
                 key: None,
                 project: None,
