@@ -10,6 +10,7 @@ mod continuity;
 pub mod controls;
 pub mod count_tokens;
 mod embeddings;
+mod fanout;
 mod hedge;
 mod messages;
 mod mock_stream;
@@ -205,8 +206,9 @@ pub trait CallEndpoint: Send + Sync + 'static {
         None
     }
 
-    /// The response of a `mock` control (A.3.13.6).
+    /// The response of a `mock` control (A.3.13.6) to `req`.
     fn mock_response(
+        req: &Self::Req,
         model: &str,
         mock: &MockControls,
         id: &str,

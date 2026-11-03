@@ -1593,6 +1593,12 @@ pub(in crate::app) struct StubEmbeddings {
     pub(in crate::app) base64: AtomicBool,
     /// Answer one embedding too few.
     pub(in crate::app) short: AtomicBool,
+    /// How the part numbers its embeddings: 0 in order, 1 reversed, 2 all zero, 3 one repeated.
+    pub(in crate::app) index_mode: AtomicU32,
+    /// The cost bound of a part cannot be computed.
+    pub(in crate::app) unboundable: AtomicBool,
+    /// A call carrying this input reports an estimated usage.
+    pub(in crate::app) estimated_on: Mutex<Option<String>>,
     /// Report a usage whose prompt total overflows, which cannot be priced.
     pub(in crate::app) overflow: AtomicBool,
     /// How long each call takes; a call whose token is cancelled meanwhile fails.
@@ -1658,6 +1664,12 @@ impl litellm_ports::provider::CostBoundProvider for StubEmbeddings {
         price: &litellm_domain::cost::version::PriceVersion,
     ) -> Result<litellm_domain::cost::bound::UpperBound, litellm_domain::cost::bound::Unboundable>
     {
+        if self.unboundable.load(Ordering::SeqCst) {
+            return Err(litellm_domain::cost::bound::Unboundable {
+                unit: "tokens",
+                reason: "stub",
+            });
+        }
         Ok(litellm_domain::cost::bound::UpperBound {
             amount: litellm_domain::money::Money::new(rust_decimal::Decimal::new(1, 4)),
             units: BTreeMap::new(),
@@ -1707,6 +1719,13 @@ impl litellm_ports::provider::EmbeddingsProvider for StubEmbeddings {
         let base64 = self.base64.load(Ordering::SeqCst);
         let short = self.short.load(Ordering::SeqCst);
         let overflow = self.overflow.load(Ordering::SeqCst);
+        let index_mode = self.index_mode.load(Ordering::SeqCst);
+        let estimated = self
+            .estimated_on
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|marker| inputs.contains(marker));
         let delay = Duration::from_millis(self.delay_ms.load(Ordering::SeqCst));
         let cancel = call.cancel.clone();
         let hook = self
@@ -1755,6 +1774,13 @@ impl litellm_ports::provider::EmbeddingsProvider for StubEmbeddings {
                     } else {
                         Vector::Floats(floats)
                     };
+                    let last = u32::try_from(answered).unwrap_or(0).saturating_sub(1);
+                    let index = match index_mode {
+                        1 => last - index,
+                        2 => 0,
+                        3 if index == 1 => 0,
+                        _ => index,
+                    };
                     litellm_protocol::embeddings::Embedding {
                         object: "embedding".to_owned(),
                         index,
@@ -1780,6 +1806,11 @@ impl litellm_ports::provider::EmbeddingsProvider for StubEmbeddings {
                     input_uncached: if overflow { u64::MAX } else { tokens },
                     cache_read: u64::from(overflow),
                     requests: 1,
+                    usage_source: if estimated {
+                        litellm_domain::usage::UsageSource::Estimated
+                    } else {
+                        litellm_domain::usage::UsageSource::Upstream
+                    },
                     ..litellm_domain::usage::Usage::default()
                 },
             ))
@@ -1795,6 +1826,8 @@ pub(crate) const STUB_COUNT: &str = "stubcount";
 /// retry or fallback, and returns its answer unmarked. It imitates no provider's bytes.
 #[derive(Default)]
 pub(in crate::app) struct StubCount {
+    /// What the adapter declares as `max_batch` (it does not serve embeddings); zero declares none.
+    pub(in crate::app) max_batch: AtomicU32,
     pub(in crate::app) calls: AtomicUsize,
     pub(in crate::app) seen: Mutex<Vec<litellm_protocol::messages::CountTokensRequest>>,
     pub(in crate::app) fail: Mutex<Option<litellm_ports::provider::UpstreamError>>,
@@ -1835,7 +1868,7 @@ impl litellm_ports::provider::Provider for StubCount {
                 .collect(),
             params: litellm_ports::provider::ParamMatrix::default(),
             usage_source: BTreeMap::new(),
-            max_batch: None,
+            max_batch: Some(self.max_batch.load(Ordering::SeqCst)).filter(|batch| *batch > 0),
             tokenizer: None,
             count_tokens_native: true,
             assistant_prefill: true,
