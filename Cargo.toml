@@ -74,6 +74,8 @@ reqwest = { version = "0.12.28", default-features = false, features = ["rustls-t
 http = "1.4"
 ipnet = { version = "2.11", features = ["serde"] }
 moka = { version = "0.12", features = ["sync"] }
+hickory-resolver = { version = "0.25", default-features = false, features = ["system-config", "tokio"] }
+blake2 = "0.10"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "registry", "env-filter"] }
 aws-config = { version = "1.9.0", features = ["behavior-version-latest"] }
 aws-sigv4 = { version = "1.5.1", features = ["http1"] }

@@ -24,6 +24,18 @@ pub enum PolicyViolation {
     /// An organization host-name target while `OrgHostnameTargets::Refuse` and a proxy are set.
     #[error("host `{0}` must not be reached directly while an outbound proxy is required")]
     HostnameBehindProxy(String),
+    /// A K8s pod address that is loopback, unspecified, link-local or cloud metadata.
+    #[error("pod address {0} is never reachable")]
+    PodDenied(IpAddr),
+    /// A K8s pod address outside the endpoint's `allowed_cidrs`.
+    #[error("pod address {0} is outside the endpoint's allowed networks")]
+    PodOutsideCidrs(IpAddr),
+    /// A K8s pod address the Service name did not resolve to.
+    #[error("pod address {0} is not among the service's resolved addresses")]
+    PodNotResolved(IpAddr),
+    /// A K8s Service endpoint on an organization's deployment (global deployments only).
+    #[error("k8s service endpoints are limited to global deployments")]
+    K8sNotGlobal,
 }
 
 /// Errors of `HttpClients` and `OutboundClient`.

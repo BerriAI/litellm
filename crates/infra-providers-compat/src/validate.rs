@@ -3,19 +3,23 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use globset::{Glob, GlobMatcher};
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::normalize::UsageMapping;
 use litellm_infra_providers_core::error::ErrorRule;
+use litellm_ports::catalog::StoredSpec;
 use litellm_ports::provider::ProtocolSet;
 use url::Url;
 
+use crate::BUILTIN_SPECS;
 use crate::params::ParamShape;
-use crate::quirks::QuirkRegistry;
+use crate::quirks::{QuirkRegistry, builtin_registry};
 use crate::spec::{
-    Family, InputSource, KnownIds, ParamTable, ProviderSpec, RuleOverlap, SCHEMA_VERSION,
-    SpecError, SpecProtocol, StreamUsage, Trust, UsageSourceSpec, ValidatedSpec, spec_hash,
+    AuthKind, Family, InputSource, KnownIds, MESSAGES_CAP, ParamTable, ProviderSpec, RuleOverlap,
+    SCHEMA_VERSION, SpecError, SpecProtocol, StreamUsage, Trust, UsageSourceSpec, ValidatedSpec,
+    spec_hash,
 };
 
 /// The built-in local-class specs that may reach a private network (§7.4.2, §8.14).
@@ -205,11 +209,60 @@ fn secret_like(value: &str) -> bool {
     entropy >= SECRET_MIN_ENTROPY
 }
 
-/// Rule 3.
+/// Rule 3, for the spec-wide auth and each protocol's own.
 fn auth(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
     let auth = &spec.auth;
-    let mut seen: BTreeSet<String> = auth.header.iter().map(|h| h.to_ascii_lowercase()).collect();
-    for (name, value) in &auth.static_headers {
+    static_headers(auth.header.as_deref(), &auth.static_headers, "auth", errors);
+    let declared: BTreeSet<SpecProtocol> = spec.protocols.declared().collect();
+    for protocol in SpecProtocol::ALL {
+        let Some(own) = auth.protocol(protocol) else {
+            continue;
+        };
+        if !declared.contains(&protocol) {
+            errors.push(SpecError::AuthWithoutProtocol(protocol));
+        }
+        if auth.kind != AuthKind::Header {
+            errors.push(SpecError::ProtocolAuthNotHeader(protocol));
+        }
+        let field = format!("auth.{protocol}");
+        if has_placeholder(&own.header) {
+            errors.push(SpecError::Placeholder(format!("{field}.header")));
+        }
+        if own
+            .format
+            .as_deref()
+            .is_some_and(|format| has_placeholder(&format.replace("{key}", "")))
+        {
+            errors.push(SpecError::Placeholder(format!("{field}.format")));
+        }
+        let merged: BTreeMap<String, String> = auth
+            .static_headers
+            .iter()
+            .chain(&own.static_headers)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let overlap = auth
+            .static_headers
+            .keys()
+            .filter(|name| {
+                own.static_headers
+                    .keys()
+                    .any(|other| other.eq_ignore_ascii_case(name))
+            })
+            .map(|name| SpecError::DuplicateHeader(name.clone()));
+        errors.extend(overlap);
+        static_headers(Some(&own.header), &merged, &field, errors);
+    }
+}
+
+fn static_headers(
+    auth_header: Option<&str>,
+    headers: &BTreeMap<String, String>,
+    field: &str,
+    errors: &mut Vec<SpecError>,
+) {
+    let mut seen: BTreeSet<String> = auth_header.iter().map(|h| h.to_ascii_lowercase()).collect();
+    for (name, value) in headers {
         let lower = name.to_ascii_lowercase();
         if FORBIDDEN_STATIC_HEADERS.contains(&lower.as_str()) || lower.starts_with("x-litellm-") {
             errors.push(SpecError::ForbiddenStaticHeader(name.clone()));
@@ -219,7 +272,7 @@ fn auth(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
         }
         if secret_like(value) {
             errors.push(SpecError::SecretLikeValue(format!(
-                "auth.static_headers.{name}"
+                "{field}.static_headers.{name}"
             )));
         }
     }
@@ -235,18 +288,106 @@ fn params(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
         }
         if let Some(table) = table {
             param_table(protocol, table, errors);
-        }
-        let generative = GENERATIVE.contains(&protocol) && declared.contains(&protocol);
-        if generative && spec.cost_bound.output_cap_enforced {
-            let cap = spec.cost_bound.output_cap_param.as_str();
-            let supported = table.is_some_and(|t| {
-                t.supported.contains(cap) || t.renames.values().any(|to| to == cap)
-            });
-            if !supported {
-                errors.push(SpecError::OutputCapUnsupported { protocol });
+            if table.content.is_some() {
+                errors.push(SpecError::ContentUnsupported(protocol));
             }
         }
+        if GENERATIVE.contains(&protocol) && declared.contains(&protocol) {
+            output_cap(protocol, table, spec.cost_bound.output_cap_enforced, errors);
+        }
     }
+}
+
+/// The cap field of a generative protocol must be one of its integer cap fields and supported;
+/// nothing in the spec may remove it or send a cap above the requested one (E-T11-1 ①, ③).
+fn output_cap(
+    protocol: SpecProtocol,
+    table: Option<&ParamTable>,
+    enforced: bool,
+    errors: &mut Vec<SpecError>,
+) {
+    let shape = ParamShape::for_protocol(protocol);
+    let named = table.and_then(|t| t.output_cap.as_deref());
+    let (cap, valid) = if protocol == SpecProtocol::Messages {
+        (Some(MESSAGES_CAP), named.is_none_or(|c| c == MESSAGES_CAP))
+    } else {
+        let valid = named.is_some_and(|c| {
+            shape.cap.contains(&c) && table.is_some_and(|t| t.supported.contains(c))
+        });
+        (named, valid)
+    };
+    if !valid && (enforced || named.is_some()) {
+        errors.push(SpecError::OutputCapUnsupported { protocol });
+    }
+    let (Some(table), Some(cap)) = (table, cap) else {
+        return;
+    };
+    let aliases: BTreeSet<&str> = table
+        .renames
+        .iter()
+        .filter(|(_, to)| *to == cap)
+        .map(|(from, _)| from.as_str())
+        .chain(std::iter::once(cap))
+        .collect();
+    let guarded = |name: &str| aliases.contains(name) || shape.cap.contains(&name);
+    let mut found = BTreeSet::new();
+    for (from, to) in &table.renames {
+        if (from == cap || shape.cap.contains(&from.as_str())) && to != cap {
+            found.insert(SpecError::CapRemoved {
+                protocol,
+                name: from.clone(),
+            });
+        }
+    }
+    for (from, to) in &table.renames {
+        if to == cap && !shape.cap.contains(&from.as_str()) {
+            found.insert(SpecError::CapRaised {
+                protocol,
+                name: from.clone(),
+                position: "renames",
+            });
+        }
+    }
+    let offered = table
+        .supported
+        .iter()
+        .chain(table.renames.keys())
+        .chain(table.model_rules.iter().flat_map(|rule| rule.add.iter()));
+    for name in offered {
+        if shape.cap.contains(&name.as_str()) && !aliases.contains(name.as_str()) {
+            found.insert(SpecError::UnrenamedCapAlias {
+                protocol,
+                name: name.clone(),
+            });
+        }
+    }
+    for name in table.model_rules.iter().flat_map(|rule| rule.remove.iter()) {
+        if aliases.contains(name.as_str()) {
+            found.insert(SpecError::CapRemoved {
+                protocol,
+                name: name.clone(),
+            });
+        }
+    }
+    for name in table.fixed.keys().filter(|name| guarded(name)) {
+        found.insert(SpecError::CapRaised {
+            protocol,
+            name: name.clone(),
+            position: "fixed",
+        });
+    }
+    for (name, _) in table
+        .clamps
+        .iter()
+        .filter(|(name, clamp)| clamp.min.is_some() && guarded(name))
+    {
+        found.insert(SpecError::CapRaised {
+            protocol,
+            name: name.clone(),
+            position: "clamps",
+        });
+    }
+    errors.extend(found);
 }
 
 fn param_table(protocol: SpecProtocol, table: &ParamTable, errors: &mut Vec<SpecError>) {
@@ -568,4 +709,67 @@ fn model_rules(spec: &ProviderSpec, errors: &mut Vec<SpecError>) -> Option<Compi
         params,
         overlaps: found,
     })
+}
+
+/// A built-in spec that fails `validate`, or whose `id` is not the one it is listed under.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("built-in spec `{id}` is invalid: {errors:?}")]
+pub struct BuiltinSpecError {
+    pub id: &'static str,
+    pub errors: Vec<SpecError>,
+}
+
+/// Validated specs by id, each with the text it was loaded from.
+#[derive(Debug, Clone, Default)]
+pub struct SpecSet {
+    specs: BTreeMap<String, (Arc<ValidatedSpec>, &'static str)>,
+}
+
+impl SpecSet {
+    /// Validates `BUILTIN_SPECS` with `builtin_registry()`; every id and alias must be unique.
+    pub fn builtin(tokenizers: &[&'static str]) -> Result<SpecSet, BuiltinSpecError> {
+        BUILTIN_SPECS
+            .iter()
+            .try_fold(SpecSet::default(), |mut set, &(id, text)| {
+                let invalid = |errors| BuiltinSpecError { id, errors };
+                let spec = ProviderSpec::from_toml(text).map_err(|e| invalid(vec![e]))?;
+                if spec.id != id {
+                    return Err(invalid(vec![SpecError::InvalidId(spec.id)]));
+                }
+                let known = KnownIds::new(set.names());
+                let valid =
+                    validate(spec, &known, tokenizers, builtin_registry()).map_err(invalid)?;
+                set.specs.insert(id.to_owned(), (Arc::new(valid), text));
+                Ok(set)
+            })
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.specs
+            .values()
+            .flat_map(|(spec, _)| {
+                std::iter::once(spec.spec().id.clone()).chain(spec.spec().aliases.iter().cloned())
+            })
+            .collect()
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Arc<ValidatedSpec>> {
+        self.specs.get(id).map(|(spec, _)| spec)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<ValidatedSpec>> {
+        self.specs.values().map(|(spec, _)| spec)
+    }
+
+    /// The `(id, hash, text)` rows a catalog activation pins (D28, P-6).
+    pub fn stored(&self) -> Vec<StoredSpec> {
+        self.specs
+            .iter()
+            .map(|(id, (spec, text))| StoredSpec {
+                spec_id: id.clone(),
+                spec_hash: spec.hash(),
+                content: (*text).to_owned(),
+            })
+            .collect()
+    }
 }

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO catalog_provider_specs (catalog_version_id, spec_id, spec_hash, content) VALUES ($1, $2, $3, $4) ON CONFLICT (catalog_version_id, spec_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d865d242309d1781add3f23294241f037acaa3fefef125cf3e46b435cfe8ced8"
+}

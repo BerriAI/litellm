@@ -1,36 +1,108 @@
 //! Sending a provider request (§7.2, §8.14): the deployment's scope picks the URL policy, the
 //! pooled client is bound to the deployment's origin, and failures become `UpstreamError`.
+//! A K8s Service endpoint (§8.14.1) sends each attempt to one pod picked from DNS.
+
+use std::net::IpAddr;
 
 use bytes::Bytes;
+use litellm_domain::ids::DeploymentId;
+use litellm_domain::router::policy::{Endpoint, K8sEndpoint, PodSelection};
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_infra_http::{
-    ClientTimeouts, Egress, HttpClients, OutboundResponse, PoolKey, TlsProfile, UrlPolicy,
+    ClientTimeouts, Egress, HttpClients, HttpError, OutboundClient, OutboundResponse,
+    PolicyViolation, PoolKey, TlsProfile, UrlPolicy,
 };
-use litellm_ports::provider::{DeploymentView, UpstreamError};
+use litellm_ports::provider::{Call, DeploymentView, UpstreamError};
 
 use crate::error::transport_error;
 
 const PURPOSE: &str = "provider";
 
+/// What picks the pod of a K8s Service endpoint for one attempt: the caller's session id (never
+/// a generated one) and the attempt's index, which walks the rendezvous ranking on retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PodRoute<'a> {
+    pub session: Option<&'a str>,
+    pub attempt_index: u16,
+}
+
+impl<'a> PodRoute<'a> {
+    /// The route of one attempt, shared by every adapter (E-T20-1 ④). `Call` carries no caller
+    /// session id yet (Task 16/21), so session affinity falls back to rotation, as §8.14.1 allows.
+    pub fn of<Req>(call: &Call<'a, Req>) -> PodRoute<'a> {
+        PodRoute {
+            session: None,
+            attempt_index: call.attempt_index,
+        }
+    }
+}
+
+/// The pod a K8s Service attempt went to and how many pods DNS offered (§8.14.1
+/// `routing_decision.k8s`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PodPick {
+    pub pod: IpAddr,
+    pub pod_count: usize,
+}
+
+/// A response and, for a K8s Service endpoint, the pod that served it.
+#[derive(Debug)]
+pub struct Sent {
+    pub response: OutboundResponse,
+    pub k8s: Option<PodPick>,
+}
+
+#[derive(Debug, Clone)]
+enum Route {
+    Url {
+        key: PoolKey,
+        policy: UrlPolicy,
+        egress: Egress,
+    },
+    K8s {
+        ep: K8sEndpoint,
+        deployment: DeploymentId,
+        /// Present only for `PodSelection::SessionAffinity`.
+        session: Option<String>,
+        attempt_index: u16,
+    },
+}
+
 /// The outbound path of one deployment. Redirects are returned to the caller, never followed.
 #[derive(Debug, Clone)]
 pub struct Transport {
     http: HttpClients,
-    key: PoolKey,
-    policy: UrlPolicy,
-    egress: Egress,
+    route: Route,
 }
 
 impl Transport {
     /// `global_policy` applies to gateway-wide deployments only; an organization's deployment
     /// reaches public addresses only (E-T9-1 ⑦) and connects directly, never through the outbound
     /// proxy, so the one lookup that is checked is the one connected to (E-T5-2). The pool is per
-    /// deployment and refuses any origin but the deployment's own.
+    /// deployment and refuses any origin but the deployment's own. A K8s Service endpoint is
+    /// refused on an organization's deployment (§8.14.1: global deployments only).
     pub fn new(
         http: HttpClients,
         global_policy: UrlPolicy,
         d: &DeploymentView<'_>,
+        pod_route: PodRoute<'_>,
     ) -> Result<Transport, UpstreamError> {
+        if let Endpoint::K8sService(ep) = &d.row.endpoint {
+            if d.row.owner_org.is_some() {
+                return Err(transport_error(&PolicyViolation::K8sNotGlobal.into()));
+            }
+            let session = match ep.selection {
+                PodSelection::SessionAffinity => pod_route.session.map(str::to_owned),
+                PodSelection::RoundRobin => None,
+            };
+            let route = Route::K8s {
+                ep: ep.clone(),
+                deployment: d.row.id,
+                session,
+                attempt_index: pod_route.attempt_index,
+            };
+            return Ok(Transport { http, route });
+        }
         let origin = PoolKey::origin_of(d.base_url).ok_or(UpstreamError {
             class: UpstreamErrorClass::Server,
             status: None,
@@ -53,29 +125,70 @@ impl Transport {
             tls: TlsProfile::Default,
             credential: Some(d.row.id.to_string()),
         };
-        Ok(Transport {
-            http,
+        let route = Route::Url {
             key,
             policy,
             egress,
-        })
+        };
+        Ok(Transport { http, route })
     }
 
     /// Sends `req`, connecting within `timeouts.connect` and with no total limit: callers bound
-    /// the attempt with `crate::deadline`. A failure to connect is `Connection, sent = false`.
+    /// the attempt with `crate::deadline`. A failure to connect, or a K8s Service without pods,
+    /// is `Connection, sent = false`.
     pub async fn send(
         &self,
         req: http::Request<Bytes>,
         timeouts: &Timeouts,
-    ) -> Result<OutboundResponse, UpstreamError> {
+    ) -> Result<Sent, UpstreamError> {
         let limits = ClientTimeouts {
             connect: timeouts.connect,
             total: None,
         };
-        let client = self
-            .http
-            .client_with(self.key.clone(), self.policy.clone(), limits, self.egress)
+        let (client, k8s) = self
+            .client(limits)
+            .await
             .map_err(|err| transport_error(&err))?;
-        client.send(req).await.map_err(|err| transport_error(&err))
+        let response = client
+            .send(req)
+            .await
+            .map_err(|err| transport_error(&err))?;
+        Ok(Sent { response, k8s })
+    }
+
+    async fn client(
+        &self,
+        limits: ClientTimeouts,
+    ) -> Result<(OutboundClient, Option<PodPick>), HttpError> {
+        match &self.route {
+            Route::Url {
+                key,
+                policy,
+                egress,
+            } => {
+                let client = self
+                    .http
+                    .client_with(key.clone(), policy.clone(), limits, *egress)?;
+                Ok((client, None))
+            }
+            Route::K8s {
+                ep,
+                deployment,
+                session,
+                attempt_index,
+            } => {
+                let discovery = self.http.k8s();
+                let pods = discovery.pods(ep).await?;
+                let pod = discovery
+                    .select(*deployment, &pods, session.as_deref(), *attempt_index)
+                    .ok_or(PolicyViolation::NoAddresses)?;
+                let client = self.http.k8s_client(ep, *deployment, pod, limits)?;
+                let pick = PodPick {
+                    pod,
+                    pod_count: pods.len(),
+                };
+                Ok((client, Some(pick)))
+            }
+        }
     }
 }

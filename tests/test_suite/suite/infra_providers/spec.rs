@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use litellm_domain::cost::bound::{Unboundable, UpperBound, apply_estimate_margin};
-use litellm_domain::cost::catalog::{CatalogEntry, parse_document};
+use litellm_domain::cost::catalog::{CatalogDocument, CatalogEntry, parse_document};
 use litellm_domain::cost::meter::{Meter, OutputUnit};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{CatalogVersionId, DeploymentId, ModelGroupId};
@@ -48,6 +48,7 @@ stream = true
 stream_usage = "stream_options"
 
 [params.chat]
+output_cap = "max_tokens"
 supported = ["temperature", "top_p", "max_tokens", "stop", "stream", "stream_options", "n", "user", "seed"]
 renames = { max_completion_tokens = "max_tokens" }
 clamps = { temperature = { min = 0.0, max = 1.99 } }
@@ -61,7 +62,6 @@ proven_zero = [400, 401, 429]
 
 [cost_bound]
 input = "context_window"
-output_cap_param = "max_tokens"
 output_cap_enforced = true
 default_output_cap = "catalog"
 image_input = "unbounded"
@@ -229,8 +229,8 @@ fn validate_rules_each_reject() {
     );
     rejects(
         &edited(&[(
-            "output_cap_param = \"max_tokens\"",
-            "output_cap_param = \"max_output_tokens\"",
+            "output_cap = \"max_tokens\"",
+            "output_cap = \"max_output_tokens\"",
         )]),
         SpecError::OutputCapUnsupported {
             protocol: SpecProtocol::Chat,
@@ -354,13 +354,13 @@ tool_schema_overhead = "context_window"
 image_input = "unbounded"
 default_output_cap = "catalog"
 output_cap_enforced = true
-output_cap_param = "max_tokens"
 input = "context_window"
 
 [settlement]
 proven_zero = [429, 401, 400]
 
 [params.chat]
+output_cap = "max_tokens"
 clamps = { temperature = { max = 1.99, min = 0.0 } }
 renames = { max_completion_tokens = "max_tokens" }
 supported = ["seed", "user", "n", "stream_options", "stream", "stop", "max_tokens", "top_p", "temperature"]
@@ -613,28 +613,35 @@ fn deployment_may_only_narrow() {
 }
 
 const MODEL: &str = "deepseek/deepseek-chat";
+/// A model the catalog marks `supports_reasoning`.
+const REASONER: &str = "deepseek/deepseek-reasoner";
 
-fn catalog_entry() -> Arc<CatalogEntry> {
-    static ENTRY: OnceLock<Arc<CatalogEntry>> = OnceLock::new();
-    ENTRY
-        .get_or_init(|| {
-            let bytes = std::fs::read(litellm_test_suite::catalog_path()).unwrap();
-            let doc = parse_document(&bytes).unwrap();
-            Arc::new(doc.entry(MODEL).unwrap().clone())
-        })
-        .clone()
+fn catalog() -> &'static CatalogDocument {
+    static DOC: OnceLock<CatalogDocument> = OnceLock::new();
+    DOC.get_or_init(|| {
+        let bytes = std::fs::read(litellm_test_suite::catalog_path()).unwrap();
+        parse_document(&bytes).unwrap()
+    })
 }
 
-struct OneModel;
+fn entry_of(model: &str) -> Option<Arc<CatalogEntry>> {
+    catalog().entry(model).cloned().map(Arc::new)
+}
 
-impl PriceLookup for OneModel {
+fn catalog_entry() -> Arc<CatalogEntry> {
+    entry_of(MODEL).unwrap()
+}
+
+struct RealCatalog;
+
+impl PriceLookup for RealCatalog {
     fn model(
         &self,
         _version: &PriceVersion,
         _provider: &ProviderId,
         model: &str,
     ) -> Option<Arc<CatalogEntry>> {
-        (model == MODEL).then(catalog_entry)
+        entry_of(model)
     }
 }
 
@@ -679,6 +686,8 @@ fn row() -> DeploymentRow {
 }
 
 struct Frozen {
+    model: &'static str,
+    body: Option<FrozenBody>,
     max_tokens: Option<u64>,
     input_tokens: Option<u64>,
     n: u32,
@@ -689,6 +698,8 @@ struct Frozen {
 impl Default for Frozen {
     fn default() -> Frozen {
         Frozen {
+            model: MODEL,
+            body: None,
             max_tokens: None,
             input_tokens: None,
             n: 1,
@@ -699,10 +710,13 @@ impl Default for Frozen {
 }
 
 fn frozen(f: Frozen) -> FrozenRequest {
-    let mut req = chat_request(r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#);
-    req.max_tokens = f.max_tokens;
+    let body = f.body.unwrap_or_else(|| {
+        let mut req = chat_request(r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#);
+        req.max_tokens = f.max_tokens;
+        FrozenBody::Chat(req)
+    });
     FrozenRequest {
-        body: FrozenBody::Chat(req),
+        body,
         raw: Bytes::new(),
         input_tokens: f.input_tokens,
         n: f.n,
@@ -715,8 +729,11 @@ fn frozen(f: Frozen) -> FrozenRequest {
 
 fn bound_of(text: &str, f: Frozen) -> Result<UpperBound, Unboundable> {
     let spec = Arc::new(valid(text));
-    let bound = SpecCostBound::new(spec, Arc::new(OneModel), Arc::new(FixedClock), 100);
-    let row = row();
+    let bound = SpecCostBound::new(spec, Arc::new(RealCatalog), Arc::new(FixedClock), 100);
+    let row = DeploymentRow {
+        upstream_model: f.model.to_owned(),
+        ..row()
+    };
     let base = Url::parse("https://api.acme.test/v1").unwrap();
     let provider = BTreeMap::new();
     let view = DeploymentView {
@@ -930,4 +947,518 @@ fn unenforced_output_cap_is_unboundable() {
             reason: "output_cap_not_enforced"
         })
     );
+}
+
+#[test]
+fn cap_config_that_removes_or_raises_it_is_rejected() {
+    let chat = SpecProtocol::Chat;
+    rejects(
+        &appended(
+            "[[params.chat.model_rules]]\nmatch = \"acme-*\"\nremove = [\"max_completion_tokens\"]",
+        ),
+        SpecError::CapRemoved {
+            protocol: chat,
+            name: "max_completion_tokens".to_owned(),
+        },
+    );
+    rejects(
+        &edited(&[(
+            "clamps = { temperature = { min = 0.0, max = 1.99 } }",
+            "clamps = { temperature = { min = 0.0, max = 1.99 } }\nfixed = { max_tokens = 10 }",
+        )]),
+        SpecError::CapRaised {
+            protocol: chat,
+            name: "max_tokens".to_owned(),
+            position: "fixed",
+        },
+    );
+    rejects(
+        &edited(&[(
+            "clamps = { temperature = { min = 0.0, max = 1.99 } }",
+            "clamps = { max_completion_tokens = { min = 1 } }",
+        )]),
+        SpecError::CapRaised {
+            protocol: chat,
+            name: "max_completion_tokens".to_owned(),
+            position: "clamps",
+        },
+    );
+    rejects(
+        &edited(&[(
+            "renames = { max_completion_tokens = \"max_tokens\" }",
+            "renames = { user = \"max_tokens\" }",
+        )]),
+        SpecError::CapRaised {
+            protocol: chat,
+            name: "user".to_owned(),
+            position: "renames",
+        },
+    );
+    rejects(
+        &edited(&[
+            ("renames = { max_completion_tokens = \"max_tokens\" }", ""),
+            (
+                "\"user\", \"seed\"]",
+                "\"user\", \"seed\", \"max_completion_tokens\"]",
+            ),
+        ]),
+        SpecError::UnrenamedCapAlias {
+            protocol: chat,
+            name: "max_completion_tokens".to_owned(),
+        },
+    );
+    rejects(
+        &edited(&[(
+            "renames = { max_completion_tokens = \"max_tokens\" }",
+            "renames = { max_completion_tokens = \"max_output\" }",
+        )]),
+        SpecError::UnrenamedCapAlias {
+            protocol: chat,
+            name: "max_completion_tokens".to_owned(),
+        },
+    );
+    rejects(
+        &edited(&[("output_cap = \"max_tokens\"\n", "")]),
+        SpecError::OutputCapUnsupported { protocol: chat },
+    );
+    assert!(
+        check(&edited(&[(
+            "clamps = { temperature = { min = 0.0, max = 1.99 } }",
+            "clamps = { max_tokens = { max = 100 } }",
+        )]))
+        .is_ok(),
+        "a clamp that only lowers the cap is allowed"
+    );
+    let spec = valid(BASE);
+    let narrowed = DeploymentParams {
+        params_remove: BTreeSet::from(["max_completion_tokens".to_owned(), "seed".to_owned()]),
+        ..DeploymentParams::default()
+    };
+    assert_eq!(
+        spec.deployment_errors(&narrowed),
+        vec![SpecError::CapRemoved {
+            protocol: chat,
+            name: "max_completion_tokens".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn apply_never_drops_or_raises_the_cap() {
+    let spec = valid(&edited(&[(
+        "clamps = { temperature = { min = 0.0, max = 1.99 } }",
+        "clamps = { max_tokens = { max = 100 } }",
+    )]));
+    let narrowed = DeploymentParams {
+        params_remove: BTreeSet::from(["max_tokens".to_owned()]),
+        ..DeploymentParams::default()
+    };
+    let mut req = chat_request(r#"{"model":"m","messages":[],"max_tokens":50}"#);
+    assert_eq!(
+        apply_chat(
+            &spec,
+            &mut req,
+            &narrowed,
+            &full_matrix(&spec, &DeploymentParams::default()),
+            UnsupportedPolicy::Drop
+        ),
+        Err(UnsupportedParam {
+            name: "max_tokens".to_owned()
+        }),
+        "the cap is refused, never dropped"
+    );
+    assert_eq!(req.max_tokens, Some(50));
+
+    let d = DeploymentParams::default();
+    let mut narrow_matrix = full_matrix(&spec, &d);
+    narrow_matrix.supported.remove("max_completion_tokens");
+    let mut req = chat_request(r#"{"model":"m","messages":[],"max_completion_tokens":50}"#);
+    assert_eq!(
+        apply_chat(&spec, &mut req, &d, &narrow_matrix, UnsupportedPolicy::Drop),
+        Err(UnsupportedParam {
+            name: "max_completion_tokens".to_owned()
+        })
+    );
+
+    let mut over = chat_request(r#"{"model":"m","messages":[],"max_tokens":500}"#);
+    apply_chat(
+        &spec,
+        &mut over,
+        &d,
+        &full_matrix(&spec, &d),
+        UnsupportedPolicy::Reject,
+    )
+    .unwrap();
+    assert_eq!(over.max_tokens, Some(100));
+    let mut under = chat_request(r#"{"model":"m","messages":[],"max_tokens":20}"#);
+    apply_chat(
+        &spec,
+        &mut under,
+        &d,
+        &full_matrix(&spec, &d),
+        UnsupportedPolicy::Reject,
+    )
+    .unwrap();
+    assert_eq!(under.max_tokens, Some(20), "the cap is never raised");
+}
+
+const XAI_LIKE: &str = r#"
+schema_version = 1
+id = "grok_like"
+family = "compat_config"
+trust = "unverified"
+
+[endpoint]
+base_url = "https://api.grok.test/v1"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "stream_options"
+
+[protocols.responses]
+stream = true
+
+[params.chat]
+output_cap = "max_completion_tokens"
+supported = ["max_completion_tokens", "temperature", "stream", "stream_options"]
+
+[params.responses]
+output_cap = "max_output_tokens"
+supported = ["max_output_tokens", "temperature", "stream"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[cost_bound]
+input = "context_window"
+output_cap_enforced = true
+default_output_cap = "catalog"
+image_input = "unbounded"
+tool_schema_overhead = "context_window"
+"#;
+
+#[test]
+fn output_cap_is_named_per_protocol() {
+    let spec = valid(XAI_LIKE);
+    assert_eq!(
+        spec.output_cap_param(SpecProtocol::Chat),
+        Some("max_completion_tokens")
+    );
+    assert_eq!(
+        spec.output_cap_param(SpecProtocol::Responses),
+        Some("max_output_tokens")
+    );
+    assert_eq!(
+        spec.output_cap_param(SpecProtocol::Messages),
+        Some("max_tokens")
+    );
+    assert_eq!(spec.output_cap_param(SpecProtocol::Embeddings), None);
+
+    let responses: litellm_protocol::responses::Request =
+        serde_json::from_str(r#"{"model":"m","input":"hi","max_output_tokens":70}"#).unwrap();
+    let bound = bound_of(
+        XAI_LIKE,
+        Frozen {
+            body: Some(FrozenBody::Responses(responses)),
+            ..Frozen::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(output_of(&bound), Decimal::from(70));
+    let mut chat = chat_request(r#"{"model":"m","messages":[]}"#);
+    chat.max_completion_tokens = Some(40);
+    chat.max_tokens = Some(9000);
+    let bound = bound_of(
+        XAI_LIKE,
+        Frozen {
+            body: Some(FrozenBody::Chat(chat)),
+            ..Frozen::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        output_of(&bound),
+        Decimal::from(40),
+        "only the declared cap field counts"
+    );
+}
+
+fn chat_body(body: &str) -> Option<FrozenBody> {
+    Some(FrozenBody::Chat(chat_request(body)))
+}
+
+fn messages_body(body: &str) -> Option<FrozenBody> {
+    Some(FrozenBody::Messages(serde_json::from_str(body).unwrap()))
+}
+
+fn bound_body(text: &str, body: Option<FrozenBody>) -> Result<UpperBound, Unboundable> {
+    bound_of(
+        text,
+        Frozen {
+            body,
+            ..Frozen::default()
+        },
+    )
+}
+
+const REASONING: Unboundable = Unboundable {
+    unit: "output_reasoning",
+    reason: "reasoning_not_in_cap",
+};
+const SERVER_TOOL: Unboundable = Unboundable {
+    unit: "server_tool_calls",
+    reason: "unbounded",
+};
+const FILE: Unboundable = Unboundable {
+    unit: "file_in",
+    reason: "unbounded",
+};
+
+#[test]
+fn reasoning_outside_the_cap_is_unboundable() {
+    let effort = |e: &str| {
+        chat_body(&format!(
+            r#"{{"model":"m","messages":[],"reasoning_effort":"{e}"}}"#
+        ))
+    };
+    assert_eq!(bound_body(BASE, effort("high")), Err(REASONING));
+    assert!(bound_body(BASE, effort("none")).is_ok());
+    let thinking = messages_body(
+        r#"{"model":"m","max_tokens":100,"messages":[],"thinking":{"type":"enabled","budget_tokens":50}}"#,
+    );
+    assert_eq!(bound_body(BASE, thinking), Err(REASONING));
+    let reasoner = bound_of(
+        BASE,
+        Frozen {
+            model: REASONER,
+            ..Frozen::default()
+        },
+    );
+    assert_eq!(
+        reasoner,
+        Err(REASONING),
+        "a reasoning model per the catalog"
+    );
+
+    let counted = edited(&[(
+        "tool_schema_overhead = \"context_window\"",
+        "tool_schema_overhead = \"context_window\"\nreasoning_in_cap = true",
+    )]);
+    assert!(bound_body(&counted, effort("high")).is_ok());
+}
+
+#[test]
+fn server_tools_are_unboundable_unless_the_spec_has_none() {
+    let web = chat_body(r#"{"model":"m","messages":[],"tools":[{"type":"web_search"}]}"#);
+    assert_eq!(bound_body(BASE, web.clone()), Err(SERVER_TOOL));
+    let options = chat_body(r#"{"model":"m","messages":[],"web_search_options":{}}"#);
+    assert_eq!(bound_body(BASE, options), Err(SERVER_TOOL));
+    let function = chat_body(
+        r#"{"model":"m","messages":[],"tools":[{"type":"function","function":{"name":"f"}}]}"#,
+    );
+    assert!(bound_body(BASE, function).is_ok());
+    let anthropic = messages_body(
+        r#"{"model":"m","max_tokens":100,"messages":[],"tools":[{"type":"web_search_20250305","name":"web_search"}]}"#,
+    );
+    assert_eq!(bound_body(BASE, anthropic), Err(SERVER_TOOL));
+
+    let none = edited(&[(
+        "tool_schema_overhead = \"context_window\"",
+        "tool_schema_overhead = \"context_window\"\nserver_tools = \"none\"",
+    )]);
+    assert!(bound_body(&none, web).is_ok());
+}
+
+#[test]
+fn file_input_is_unboundable_or_bounded_by_the_context() {
+    let file = chat_body(
+        r#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"x"},{"type":"file","file":{"file_id":"f"}}]}]}"#,
+    );
+    assert_eq!(bound_body(BASE, file.clone()), Err(FILE));
+    let nested = messages_body(
+        r#"{"model":"m","max_tokens":100,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"x"}}]}]}]}"#,
+    );
+    assert_eq!(bound_body(BASE, nested), Err(FILE));
+    let responses: litellm_protocol::responses::Request = serde_json::from_str(
+        r#"{"model":"m","input":[{"role":"user","content":[{"type":"input_file","file_id":"f"}]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        bound_body(BASE, Some(FrozenBody::Responses(responses))),
+        Err(FILE)
+    );
+    let text = chat_body(r#"{"model":"m","messages":[{"role":"user","content":"a file"}]}"#);
+    assert!(bound_body(BASE, text).is_ok());
+
+    let context = edited(&[
+        (
+            "input = \"context_window\"",
+            "input = \"tokenizer:o200k_base\"",
+        ),
+        (
+            "tool_schema_overhead = \"context_window\"",
+            "tool_schema_overhead = \"context_window\"\nfile_input = \"context_window\"",
+        ),
+    ]);
+    let bound = bound_of(
+        &context,
+        Frozen {
+            body: file,
+            input_tokens: Some(10),
+            ..Frozen::default()
+        },
+    )
+    .unwrap();
+    let max_in = catalog_entry().capabilities.max_input_tokens.unwrap();
+    assert_eq!(input_of(&bound), Quantity::from_u64(max_in));
+}
+
+const STORED: Unboundable = Unboundable {
+    unit: "input_uncached",
+    reason: "server_stored_content",
+};
+
+fn responses_body(body: &str) -> Option<FrozenBody> {
+    Some(FrozenBody::Responses(serde_json::from_str(body).unwrap()))
+}
+
+#[test]
+fn server_stored_responses_input_is_unboundable_unless_bounded() {
+    let stored = [
+        r#"{"model":"m","input":"hi","prompt":{"id":"pmpt_1"}}"#,
+        r#"{"model":"m","input":"hi","previous_response_id":"resp_1"}"#,
+        r#"{"model":"m","input":"hi","conversation":"conv_1"}"#,
+    ];
+    for body in stored {
+        assert_eq!(
+            bound_body(BASE, responses_body(body)),
+            Err(STORED),
+            "{body}"
+        );
+    }
+    let only_tools_bounded = edited(&[(
+        "tool_schema_overhead = \"context_window\"",
+        "tool_schema_overhead = \"context_window\"\nserver_tools = \"none\"",
+    )]);
+    assert_eq!(
+        bound_body(&only_tools_bounded, responses_body(stored[1])),
+        Err(STORED),
+        "files of the stored input are still unbounded"
+    );
+    let bounded = edited(&[(
+        "tool_schema_overhead = \"context_window\"",
+        "tool_schema_overhead = \"context_window\"\nserver_tools = \"none\"\nfile_input = \"context_window\"",
+    )]);
+    let max_in = catalog_entry().capabilities.max_input_tokens.unwrap();
+    for body in stored {
+        let bound = bound_body(&bounded, responses_body(body)).unwrap();
+        assert_eq!(input_of(&bound), Quantity::from_u64(max_in), "{body}");
+    }
+    assert!(bound_body(BASE, responses_body(r#"{"model":"m","input":"hi"}"#)).is_ok());
+}
+
+#[test]
+fn renaming_the_cap_away_is_rejected() {
+    let chat = SpecProtocol::Chat;
+    rejects(
+        &edited(&[(
+            "renames = { max_completion_tokens = \"max_tokens\" }",
+            "renames = { max_tokens = \"max_output\" }",
+        )]),
+        SpecError::CapRemoved {
+            protocol: chat,
+            name: "max_tokens".to_owned(),
+        },
+    );
+    rejects(
+        &edited(&[(
+            "renames = { max_completion_tokens = \"max_tokens\" }",
+            "renames = { max_completion_tokens = \"max_output\" }",
+        )]),
+        SpecError::CapRemoved {
+            protocol: chat,
+            name: "max_completion_tokens".to_owned(),
+        },
+    );
+    rejects(
+        &appended(
+            "[protocols.messages]\nstream = true\n\n[params.messages]\nsupported = [\"temperature\"]\nrenames = { max_tokens = \"max_output\" }",
+        ),
+        SpecError::CapRemoved {
+            protocol: SpecProtocol::Messages,
+            name: "max_tokens".to_owned(),
+        },
+    );
+}
+
+#[test]
+fn responses_reasoning_and_server_tools_are_unboundable() {
+    let effort = |e: &str| {
+        responses_body(&format!(
+            r#"{{"model":"m","input":"hi","reasoning":{{"effort":"{e}"}}}}"#
+        ))
+    };
+    assert_eq!(bound_body(BASE, effort("high")), Err(REASONING));
+    assert!(bound_body(BASE, effort("none")).is_ok());
+    let web = responses_body(r#"{"model":"m","input":"hi","tools":[{"type":"web_search"}]}"#);
+    assert_eq!(bound_body(BASE, web), Err(SERVER_TOOL));
+    let function =
+        responses_body(r#"{"model":"m","input":"hi","tools":[{"type":"function","name":"f"}]}"#);
+    assert!(bound_body(BASE, function).is_ok());
+    let mcp = messages_body(
+        r#"{"model":"m","max_tokens":100,"messages":[],"mcp_servers":[{"type":"url","url":"https://mcp.example.test","name":"x"}]}"#,
+    );
+    assert_eq!(bound_body(BASE, mcp), Err(SERVER_TOOL));
+}
+
+#[test]
+fn function_call_output_files_and_unreadable_content_fail_closed() {
+    let output_file = responses_body(
+        r#"{"model":"m","input":[{"type":"function_call_output","call_id":"c","output":[{"type":"input_file","file_id":"f"}]}]}"#,
+    );
+    assert_eq!(bound_body(BASE, output_file), Err(FILE));
+    let output_text = responses_body(
+        r#"{"model":"m","input":[{"type":"function_call_output","call_id":"c","output":"done"}]}"#,
+    );
+    assert!(bound_body(BASE, output_text).is_ok());
+    let unreadable =
+        chat_body(r#"{"model":"m","messages":[{"role":"user","content":[{"type":5}]}]}"#);
+    assert_eq!(
+        bound_body(BASE, unreadable),
+        Err(Unboundable {
+            unit: "file_in",
+            reason: "unreadable_content",
+        })
+    );
+}
+
+#[test]
+fn content_options_are_refused_until_applied() {
+    rejects(
+        &appended("[params.chat.content]\nlist_to_string = true"),
+        SpecError::ContentUnsupported(SpecProtocol::Chat),
+    );
+}
+
+#[test]
+fn protocol_auth_is_checked_like_the_spec_auth() {
+    rejects(
+        &appended("[auth.messages]\nheader = \"x-api-key\""),
+        SpecError::AuthWithoutProtocol(SpecProtocol::Messages),
+    );
+    rejects(
+        &appended("[auth.chat]\nheader = \"x-api-key\"\nstatic_headers = { cookie = \"a\" }"),
+        SpecError::ForbiddenStaticHeader("cookie".to_owned()),
+    );
+    rejects(
+        &appended("[auth.chat]\nheader = \"x-{region}-key\""),
+        SpecError::Placeholder("auth.chat.header".to_owned()),
+    );
+    assert!(check(&appended("[auth.chat]\nheader = \"x-api-key\"\nstatic_headers = { \"anthropic-version\" = \"2023-06-01\" }")).is_ok());
 }

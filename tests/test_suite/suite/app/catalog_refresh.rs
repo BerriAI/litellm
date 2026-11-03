@@ -118,7 +118,12 @@ async fn env(case: &str) -> Env {
     // The embedded snapshot is the active version, as after a first start.
     let embedded = parse_document(EMBEDDED_PRICE_CATALOG).unwrap();
     store
-        .upsert_embedded(DocKind::PriceCatalog, EMBEDDED_PRICE_CATALOG, &embedded)
+        .upsert_embedded(
+            DocKind::PriceCatalog,
+            EMBEDDED_PRICE_CATALOG,
+            &embedded,
+            &[],
+        )
         .await
         .unwrap();
     Env {
@@ -144,6 +149,7 @@ impl Env {
             store: self.store.clone(),
             limits: IntegrityLimits::default(),
             interval: Duration::from_secs(3600),
+            specs: Arc::from([]),
         }
     }
 
@@ -487,7 +493,7 @@ async fn refresh_is_fenced() {
         let before = e.global_revision().await;
         let err = e
             .store
-            .insert_and_activate(&stale, DocKind::PriceCatalog, &changed, &doc, url)
+            .insert_and_activate(&stale, DocKind::PriceCatalog, &changed, &doc, url, &[])
             .await
             .unwrap_err();
         assert!(
@@ -499,7 +505,7 @@ async fn refresh_is_fenced() {
 
         // The current lease writes.
         e.store
-            .insert_and_activate(&current, DocKind::PriceCatalog, &changed, &doc, url)
+            .insert_and_activate(&current, DocKind::PriceCatalog, &changed, &doc, url, &[])
             .await
             .unwrap();
         assert_eq!(e.version_count().await, 2);
@@ -603,13 +609,13 @@ async fn repeated_activation_of_the_same_document_changes_nothing() {
         let url = "http://127.0.0.1/catalog.json";
         let first = e
             .store
-            .insert_and_activate(&lease, DocKind::PriceCatalog, &changed, &doc, url)
+            .insert_and_activate(&lease, DocKind::PriceCatalog, &changed, &doc, url, &[])
             .await
             .unwrap();
         let (revision, versions) = (e.global_revision().await, e.version_count().await);
         let second = e
             .store
-            .insert_and_activate(&lease, DocKind::PriceCatalog, &changed, &doc, url)
+            .insert_and_activate(&lease, DocKind::PriceCatalog, &changed, &doc, url, &[])
             .await
             .unwrap();
         assert_eq!(first, second);
