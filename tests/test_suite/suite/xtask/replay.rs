@@ -1,7 +1,10 @@
-use ::xtask::replay::{ImportArgs, Rule, exit_code, import, replace_ids, scan, scan_bytes};
+use ::xtask::replay::{ImportArgs, Rule, View, exit_code, import, replace_ids, scan, scan_bytes};
 use bytes::Bytes;
 use litellm_domain::ids::{DeploymentId, RequestId};
-use litellm_infra_http::record::{AttemptTag, ExchangeRecord, ExchangeRecorder, RecordConfig};
+use litellm_infra_http::record::{
+    AttemptTag, BodyEncoding, ExchangeRecord, ExchangeRecorder, Frame, RecordConfig, RecordedBody,
+    RecordedRequest, decode_frames, encode_frames,
+};
 use litellm_test_suite::dist_dir;
 use litellm_test_suite::http_fixture::HttpFixture;
 use litellm_test_suite::replay::{loopback_client, record_call};
@@ -201,4 +204,260 @@ fn import_refuses_names_that_escape_the_layout() {
         };
         assert!(import(&args).is_err(), "{provider:?}");
     }
+}
+
+async fn record_echo(batch: &std::path::Path, body: &'static str) -> String {
+    let fixture = HttpFixture::start(None).await.unwrap();
+    let recorder = ExchangeRecorder::new(RecordConfig {
+        dir: batch.to_owned(),
+    });
+    let tag = tag();
+    let request_id = tag.request_id.to_string();
+    let req = http::Request::post(format!("http://127.0.0.1:{}/echo", fixture.port()))
+        .body(Bytes::from(body))
+        .unwrap();
+    record_call(&loopback_client().unwrap(), &recorder, tag, req)
+        .await
+        .unwrap();
+    request_id
+}
+
+fn import_args(batch: &std::path::Path, out: &std::path::Path) -> ImportArgs {
+    ImportArgs {
+        batch: batch.to_owned(),
+        provider: "openai".to_owned(),
+        family: "chat".to_owned(),
+        mode: "stream".to_owned(),
+        out: out.to_owned(),
+    }
+}
+
+fn frame_file(request_id: &str, ext: &str, batch: &std::path::Path) -> std::path::PathBuf {
+    batch.join(format!("exchange-{request_id}-0.{ext}"))
+}
+
+#[tokio::test]
+async fn import_keeps_frames_decodable_when_an_id_changes_length() {
+    let batch = dist_dir("replay_import_len_batch").unwrap();
+    let out = dist_dir("replay_import_len_out").unwrap();
+    let request_id = record_echo(&batch, r#"{"parent":"projects/my-gcp-proj/locations/l"}"#).await;
+    import(&import_args(&batch, &out)).unwrap();
+
+    let imported = out
+        .join("openai/chat/stream")
+        .join(&request_id)
+        .join("exchange-0.frames");
+    let frames = decode_frames(&std::fs::read(imported).unwrap()).unwrap();
+    let body: Vec<u8> = frames.iter().flat_map(|f| f.bytes.to_vec()).collect();
+    assert_eq!(
+        body,
+        br#"{"parent":"projects/REDACTED_PROJECT/locations/l"}"#
+    );
+}
+
+#[tokio::test]
+async fn import_fails_when_an_id_is_split_across_frames() {
+    let batch = dist_dir("replay_import_split_batch").unwrap();
+    let out = dist_dir("replay_import_split_out").unwrap();
+    let request_id = record_echo(&batch, r#"{"a":1}"#).await;
+    let frames = [
+        Frame {
+            offset_us: 0,
+            bytes: Bytes::from_static(b"proj_Abc12"),
+        },
+        Frame {
+            offset_us: 5,
+            bytes: Bytes::from_static(b"3Def456"),
+        },
+    ];
+    std::fs::write(
+        frame_file(&request_id, "frames", &batch),
+        encode_frames(&frames).unwrap(),
+    )
+    .unwrap();
+    let err = import(&import_args(&batch, &out)).unwrap_err().to_string();
+    assert!(err.contains("split across frames"), "{err}");
+    assert!(err.contains(&request_id), "{err}");
+    assert!(!err.contains("Abc12"));
+}
+
+#[tokio::test]
+async fn import_never_rewrites_a_non_utf8_frame() {
+    let batch = dist_dir("replay_import_binary_batch").unwrap();
+    let out = dist_dir("replay_import_binary_out").unwrap();
+    let request_id = record_echo(&batch, r#"{"a":1}"#).await;
+    let write = |bytes: &'static [u8]| {
+        let frames = [
+            Frame {
+                offset_us: 0,
+                bytes: Bytes::from_static(b"plain"),
+            },
+            Frame {
+                offset_us: 5,
+                bytes: Bytes::from_static(bytes),
+            },
+        ];
+        std::fs::write(
+            frame_file(&request_id, "frames", &batch),
+            encode_frames(&frames).unwrap(),
+        )
+        .unwrap();
+    };
+
+    write(b"\xff org-AbCdEf123456");
+    let err = import(&import_args(&batch, &out)).unwrap_err().to_string();
+    assert!(
+        err.contains(&request_id) && err.contains("frame 1"),
+        "{err}"
+    );
+    assert!(!err.contains("AbCdEf"));
+
+    write(b"\xff\xfe no ids here");
+    import(&import_args(&batch, &out)).unwrap();
+    let imported = out
+        .join("openai/chat/stream")
+        .join(&request_id)
+        .join("exchange-0.frames");
+    let frames = decode_frames(&std::fs::read(imported).unwrap()).unwrap();
+    assert_eq!(frames[1].bytes.as_ref(), b"\xff\xfe no ids here");
+}
+
+fn planted_sk_ant() -> String {
+    format!("{}{}", "sk-ant-", "api03-Zq7LmN2xV9cB4tR8wK1yP6sD")
+}
+
+#[test]
+fn scan_decodes_hex_bodies() {
+    let dir = dist_dir("replay_scan_hex").unwrap();
+    let mut body = vec![0xff];
+    body.extend_from_slice(planted_sk_ant().as_bytes());
+    let record = ExchangeRecord {
+        request_id: "req_x".to_owned(),
+        attempt_index: 0,
+        deployment: "dep_x".to_owned(),
+        request: RecordedRequest {
+            method: "POST".to_owned(),
+            path: "/upload".to_owned(),
+            query: vec![],
+            headers: vec![],
+            body: RecordedBody::canonical(&body),
+        },
+        response: None,
+    };
+    assert_eq!(record.request.body.encoding, BodyEncoding::Hex);
+    std::fs::write(
+        dir.join("exchange-req_x-0.json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+
+    let findings = scan(&dir).unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(
+        (findings[0].rule, findings[0].view),
+        (Rule::SkAnt, View::HexBody)
+    );
+    assert_eq!(findings[0].offset, 1);
+    assert!(!findings[0].to_string().contains("api03"));
+}
+
+#[test]
+fn scan_decodes_json_escapes_in_frames() {
+    let dir = dist_dir("replay_scan_unescape").unwrap();
+    let escaped = br#"{"k":"sk\u002dant-api03-Zq7LmN2xV9cB4tR8wK1yP6sD"}"#;
+    let frames = [Frame {
+        offset_us: 0,
+        bytes: Bytes::from_static(escaped),
+    }];
+    std::fs::write(
+        dir.join("exchange-0.frames"),
+        encode_frames(&frames).unwrap(),
+    )
+    .unwrap();
+
+    let findings = scan(&dir).unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(
+        (findings[0].rule, findings[0].view),
+        (Rule::SkAnt, View::Unescaped)
+    );
+}
+
+const OPAQUE: &str = "Zq7LmN2xV9cB4tR8wK1yP6sD3fG";
+
+#[rstest::rstest]
+#[case::signature(format!("{{\"signature\": \"{OPAQUE}\"}}"), vec![])]
+#[case::encrypted_content(format!("{{\"encrypted_content\":\"{OPAQUE}\"}}"), vec![])]
+#[case::thought_signature(format!("{{\"thoughtSignature\":\"{OPAQUE}\"}}"), vec![])]
+#[case::data(format!("{{\"data\":\"{OPAQUE}+{OPAQUE}/{OPAQUE}==\"}}"), vec![])]
+#[case::b64_json(format!("{{\"b64_json\":\"{OPAQUE}\"}}"), vec![])]
+#[case::data_uri(format!("{{\"url\":\"data:image/png;base64,{OPAQUE}+{OPAQUE}\"}}"), vec![])]
+#[case::other_key(format!("{{\"auth\": \"{OPAQUE}\"}}"), vec![Rule::HighEntropy])]
+#[case::prefix_rule_survives(
+    format!("{{\"signature\": \"{}\"}}", planted_sk_ant()),
+    vec![Rule::SkAnt]
+)]
+#[case::prefix_rule_in_data_uri(
+    format!("{{\"url\":\"data:text/plain;base64,{}\"}}", planted_sk_ant()),
+    vec![Rule::SkAnt]
+)]
+fn high_entropy_exemption_is_limited_to_opaque_values(
+    #[case] text: String,
+    #[case] rules: Vec<Rule>,
+) {
+    let found: Vec<Rule> = scan_bytes(text.as_bytes())
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect();
+    assert_eq!(found, rules);
+}
+
+fn xtask_binary() -> std::path::PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let profile_dir = exe.parent().unwrap().parent().unwrap();
+    let binary = profile_dir.join("xtask");
+    if !binary.exists() {
+        let built = std::process::Command::new("cargo")
+            .args(["build", "--profile", "release-fast", "-p", "xtask"])
+            .status()
+            .unwrap();
+        assert!(built.success());
+    }
+    binary
+}
+
+#[test]
+fn replay_scan_binary_exits_nonzero_on_a_hit_without_echoing_it() {
+    let binary = xtask_binary();
+    let dir = dist_dir("replay_scan_spawn").unwrap();
+    let clean = std::process::Command::new(&binary)
+        .args(["replay-scan", "--path"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(clean.status.code(), Some(0));
+
+    let planted = planted_sk_ant();
+    std::fs::write(
+        dir.join("sample.json"),
+        format!("{{\"auth\":\"{planted}\"}}"),
+    )
+    .unwrap();
+    let hit = std::process::Command::new(&binary)
+        .args(["replay-scan", "--path"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(hit.status.code(), Some(1));
+    let stdout = String::from_utf8(hit.stdout).unwrap();
+    assert!(stdout.contains("sample.json:9: sk-ant-"), "{stdout}");
+    assert!(!stdout.contains("api03"));
+    assert!(!String::from_utf8(hit.stderr).unwrap().contains("api03"));
+
+    let missing = std::process::Command::new(&binary)
+        .args(["replay-scan", "--path"])
+        .arg(dir.join("absent"))
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(2));
 }

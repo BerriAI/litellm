@@ -17,7 +17,7 @@ use axum::response::Response;
 use bytes::{Bytes, BytesMut};
 use futures_util::{StreamExt, stream};
 use litellm_infra_http::record::{
-    AttemptTag, ExchangeRecord, ExchangeRecorder, Frame, RecordedBody, decode_frames,
+    AttemptTag, ExchangeRecord, ExchangeRecorder, Frame, RecordedBody, decode_frames, redact_body,
 };
 use litellm_infra_http::{HttpClients, HttpConfig, OutboundClient, PoolKey, TlsProfile, UrlPolicy};
 use rust_decimal::Decimal;
@@ -289,6 +289,7 @@ pub struct ReplayUpstream {
     state: SharedState,
     task: tokio::task::JoinHandle<()>,
     _proxy: Option<FaultProxy>,
+    finished: bool,
 }
 
 impl fmt::Debug for ReplayState {
@@ -352,12 +353,14 @@ impl ReplayUpstream {
             state,
             task,
             _proxy: proxy,
+            finished: false,
         })
     }
 
     /// Ends the replay: `Err` when an outbound request matched no recorded exchange, or a
     /// recorded exchange was never used.
-    pub fn finish(self) -> Result<(), ReplayFailure> {
+    pub fn finish(mut self) -> Result<(), ReplayFailure> {
+        self.finished = true;
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let failure = ReplayFailure {
             unmatched: state.unmatched.clone(),
@@ -384,8 +387,12 @@ impl ReplayUpstream {
 }
 
 impl Drop for ReplayUpstream {
+    #[allow(clippy::panic)] // F2 must not pass silently: an unfinished replay fails its test
     fn drop(&mut self) {
         self.task.abort();
+        if !self.finished && !std::thread::panicking() {
+            panic!("ReplayUpstream dropped without finish(): F2 was not checked");
+        }
     }
 }
 
@@ -397,6 +404,11 @@ fn empty_response(status: StatusCode) -> Response {
 
 async fn serve_exchange(State(state): State<SharedState>, req: Request) -> Response {
     let method = req.method().as_str().to_owned();
+    let content_type = req
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let path = req.uri().path().to_owned();
     let Ok(limit) = usize::try_from(MAX_SAMPLE_BYTES) else {
         return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
@@ -404,7 +416,7 @@ async fn serve_exchange(State(state): State<SharedState>, req: Request) -> Respo
     let Ok(bytes) = axum::body::to_bytes(req.into_body(), limit).await else {
         return empty_response(StatusCode::BAD_REQUEST);
     };
-    let body = RecordedBody::canonical(&bytes);
+    let body = RecordedBody::canonical(&redact_body(content_type.as_deref(), &bytes));
     let matched = {
         let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
         let slot = state.slots.iter_mut().find(|slot| {

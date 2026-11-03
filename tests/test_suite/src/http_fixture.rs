@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, StatusCode, header};
 use axum::routing::{get, post};
 use axum::serve::ListenerExt;
 use bytes::Bytes;
@@ -74,6 +74,21 @@ impl HttpFixture {
                 }),
             )
             .route("/echo", post(|body: Bytes| async move { body }))
+            .route(
+                "/set-cookie",
+                get(|| async {
+                    (
+                        [
+                            (header::SET_COOKIE, "sid=resp-secret-eee555"),
+                            (
+                                HeaderName::from_static("anthropic-organization-id"),
+                                "resp-org-secret-fff666",
+                            ),
+                        ],
+                        "ok",
+                    )
+                }),
+            )
             .route("/big", get(|| async { vec![b'x'; BIG_BODY_LEN] }))
             .route(
                 "/redirect",

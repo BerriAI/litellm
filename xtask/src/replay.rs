@@ -9,7 +9,10 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
-use litellm_infra_http::record::ExchangeRecord;
+use bytes::Bytes;
+use litellm_infra_http::record::{
+    BodyEncoding, ExchangeRecord, Frame, decode_frames, encode_frames,
+};
 
 use crate::XtaskError;
 
@@ -54,6 +57,27 @@ impl fmt::Display for Rule {
     }
 }
 
+/// Which view of a file a finding was found in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    /// The stored bytes.
+    Raw,
+    /// The decoded bytes of a hex-encoded request body.
+    HexBody,
+    /// A copy with JSON `\uXXXX` escapes decoded.
+    Unescaped,
+}
+
+impl fmt::Display for View {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Raw => "raw",
+            Self::HexBody => "hex-body",
+            Self::Unescaped => "unescaped",
+        })
+    }
+}
+
 /// One secret-pattern hit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
@@ -63,11 +87,20 @@ pub struct Finding {
     pub offset: usize,
     /// The rule that matched.
     pub rule: Rule,
+    /// The view of the file the offset refers to.
+    pub view: View,
 }
 
 impl fmt::Display for Finding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}: {}", self.path.display(), self.offset, self.rule)
+        write!(
+            f,
+            "{}:{}: {} ({})",
+            self.path.display(),
+            self.offset,
+            self.rule,
+            self.view
+        )
     }
 }
 
@@ -182,7 +215,7 @@ pub fn scan_bytes(bytes: &[u8]) -> Vec<(usize, Rule)> {
             let covered = pattern_hits
                 .iter()
                 .any(|&(from, to, _)| (from..to).contains(start));
-            !after_separator && !covered && is_high_entropy(token)
+            !after_separator && !covered && is_high_entropy(token) && !opaque_value(bytes, *start)
         })
         .map(|(start, _)| (start, Rule::HighEntropy));
     let mut hits: Vec<(usize, Rule)> = pattern_hits
@@ -192,24 +225,6 @@ pub fn scan_bytes(bytes: &[u8]) -> Vec<(usize, Rule)> {
         .collect();
     hits.sort_by_key(|&(offset, _)| offset);
     hits
-}
-
-/// Scans every file under `path` (a directory or one file), without following symlinks.
-pub fn scan(path: &Path) -> Result<Vec<Finding>, XtaskError> {
-    let mut findings = Vec::new();
-    for file in files_under(path)? {
-        let bytes = std::fs::read(&file)?;
-        findings.extend(
-            scan_bytes(&bytes)
-                .into_iter()
-                .map(|(offset, rule)| Finding {
-                    path: file.clone(),
-                    offset,
-                    rule,
-                }),
-        );
-    }
-    Ok(findings)
 }
 
 fn files_under(path: &Path) -> Result<Vec<PathBuf>, XtaskError> {
@@ -438,6 +453,33 @@ fn manifest_skeleton(batch_id: &str, provider: &str, samples: &[String]) -> Stri
     )
 }
 
+/// Replaces ids frame by frame so the container stays decodable. A frame that is not UTF-8 is
+/// never rewritten (import fails when an id in it would change), and an id split across frames
+/// fails the import. Lengths and checksums of binary protocols are not recomputed.
+fn replace_frames(raw: &[u8], file: &Path) -> Result<Vec<u8>, XtaskError> {
+    let shown = file.display();
+    let frames = decode_frames(raw).map_err(|e| invalid(format!("{shown}: {e}")))?;
+    let mut replaced = Vec::with_capacity(frames.len());
+    for (index, frame) in frames.iter().enumerate() {
+        let bytes = replace_ids(&frame.bytes);
+        if bytes != frame.bytes.as_ref() && std::str::from_utf8(&frame.bytes).is_err() {
+            return Err(invalid(format!(
+                "{shown}: frame {index} is not UTF-8 and holds an id"
+            )));
+        }
+        replaced.push(Frame {
+            offset_us: frame.offset_us,
+            bytes: Bytes::from(bytes),
+        });
+    }
+    let original: Vec<u8> = frames.iter().flat_map(|f| f.bytes.to_vec()).collect();
+    let per_frame: Vec<u8> = replaced.iter().flat_map(|f| f.bytes.to_vec()).collect();
+    if replace_ids(&original) != per_frame {
+        return Err(invalid(format!("{shown}: an id is split across frames")));
+    }
+    encode_frames(&replaced).map_err(|e| invalid(format!("{shown}: {e}")))
+}
+
 /// Writes the adr_010 layout for a recorded batch and a `manifest.toml` skeleton. Existing
 /// files are never overwritten.
 pub fn import(args: &ImportArgs) -> Result<ImportReport, XtaskError> {
@@ -457,21 +499,17 @@ pub fn import(args: &ImportArgs) -> Result<ImportReport, XtaskError> {
         let json = std::fs::read(&json_path)?;
         let record: ExchangeRecord = serde_json::from_slice(&json)?;
         check_component("request id", &record.request_id)?;
-        let frames = std::fs::read(json_path.with_extension("frames"))?;
+        let frames_path = json_path.with_extension("frames");
+        let frames = replace_frames(&std::fs::read(&frames_path)?, &frames_path)?;
+        let json = replace_ids(&json);
         let sample_dir = provider_dir
             .join(&args.family)
             .join(&args.mode)
             .join(&record.request_id);
         std::fs::create_dir_all(&sample_dir)?;
         let stem = format!("exchange-{}", record.attempt_index);
-        write_new(
-            &sample_dir.join(format!("{stem}.json")),
-            &replace_ids(&json),
-        )?;
-        write_new(
-            &sample_dir.join(format!("{stem}.frames")),
-            &replace_ids(&frames),
-        )?;
+        write_new(&sample_dir.join(format!("{stem}.json")), &json)?;
+        write_new(&sample_dir.join(format!("{stem}.frames")), &frames)?;
         exchanges += 1;
         if !sample_ids.contains(&record.request_id) {
             sample_ids.push(record.request_id);
@@ -509,4 +547,126 @@ pub fn parse_flags(
         }
     }
     Ok(parsed)
+}
+
+const OPAQUE_KEYS: [&[u8]; 5] = [
+    b"signature",
+    b"encrypted_content",
+    b"thoughtSignature",
+    b"data",
+    b"b64_json",
+];
+
+fn is_payload_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+}
+
+/// Whether the token at `start` sits in a JSON string value of an opaque upstream field (the
+/// frozen volatile keys of adr_010 §4, `data`, `b64_json`) or in a `data:...;base64,` payload.
+/// Only the high-entropy rule is exempt there; prefix rules always apply.
+fn opaque_value(bytes: &[u8], start: usize) -> bool {
+    let Some(head) = bytes.get(..start) else {
+        return false;
+    };
+    let payload = head
+        .iter()
+        .rev()
+        .take_while(|&&b| is_payload_byte(b))
+        .count();
+    let Some(before) = head.get(..head.len() - payload) else {
+        return false;
+    };
+    if before.ends_with(b";base64,") {
+        return true;
+    }
+    before
+        .strip_suffix(b"\"")
+        .map(<[u8]>::trim_ascii_end)
+        .and_then(|b| b.strip_suffix(b":"))
+        .map(<[u8]>::trim_ascii_end)
+        .and_then(|b| b.strip_suffix(b"\""))
+        .and_then(|b| {
+            let key_start = b.iter().rposition(|&c| c == b'"').map_or(0, |p| p + 1);
+            b.get(key_start..)
+        })
+        .is_some_and(|key| OPAQUE_KEYS.contains(&key))
+}
+
+/// Decodes `\uXXXX` escapes, which let a secret hide from the pattern rules in upstream JSON.
+fn unescape_json(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let decoded = (byte == b'\\' && bytes.get(at + 1) == Some(&b'u'))
+            .then(|| bytes.get(at + 2..at + 6))
+            .flatten()
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .filter(|digits| digits.bytes().all(|d| d.is_ascii_hexdigit()))
+            .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+            .and_then(char::from_u32);
+        match decoded {
+            Some(c) => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                at += 6;
+            }
+            None => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The decoded bytes of a hex-encoded request body in an `exchange-*.json`.
+fn hex_body(bytes: &[u8]) -> Option<Vec<u8>> {
+    let record: ExchangeRecord = serde_json::from_slice(bytes).ok()?;
+    if record.request.body.encoding != BodyEncoding::Hex {
+        return None;
+    }
+    hex::decode(record.request.body.content.as_str()?).ok()
+}
+
+fn file_name(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+}
+
+fn findings_in(file: &Path, view: View, bytes: &[u8]) -> Vec<Finding> {
+    scan_bytes(bytes)
+        .into_iter()
+        .map(|(offset, rule)| Finding {
+            path: file.to_owned(),
+            offset,
+            rule,
+            view,
+        })
+        .collect()
+}
+
+/// Scans every file under `path` (a directory or one file), without following symlinks. Besides
+/// the stored bytes, a hex request body of an `exchange-*.json` is scanned decoded and a
+/// `.frames` file is scanned with JSON `\u` escapes decoded.
+pub fn scan(path: &Path) -> Result<Vec<Finding>, XtaskError> {
+    let mut findings = Vec::new();
+    for file in files_under(path)? {
+        let bytes = std::fs::read(&file)?;
+        findings.extend(findings_in(&file, View::Raw, &bytes));
+        let name = file_name(&file);
+        if name.starts_with("exchange-")
+            && name.ends_with(".json")
+            && let Some(body) = hex_body(&bytes)
+        {
+            findings.extend(findings_in(&file, View::HexBody, &body));
+        }
+        if name.ends_with(".frames") {
+            let unescaped = unescape_json(&bytes);
+            if unescaped != bytes {
+                findings.extend(findings_in(&file, View::Unescaped, &unescaped));
+            }
+        }
+    }
+    Ok(findings)
 }
