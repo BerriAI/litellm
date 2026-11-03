@@ -15,7 +15,7 @@ use litellm_domain::ids::{
     EventId, IdentityProviderId, ScimGroupId, ScimTokenId, TeamId, UserId, UserIdentityId,
 };
 use litellm_domain::license::limits::LimitPoint;
-use litellm_infra_postgres::identity::PgIdentityRepo;
+use litellm_infra_postgres::identity::{PgIdentityRepo, PgUserIdentityRepo};
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
 use litellm_infra_postgres::scim::PgScimRepo;
@@ -23,6 +23,7 @@ use litellm_ports::identity::{
     GuardRequest, IdentityRepo, NewProvider, NewScimGroup, NewScimToken, NewScimUser,
     ProviderDraft, ProviderMode, ScimContext, ScimRepo, ScimRepoError, ScimTokenError,
 };
+use litellm_ports::identity::{MergeRequest, UserIdentityRepo};
 use litellm_ports::license::LimitContext;
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
@@ -322,97 +323,233 @@ async fn concurrent_deactivations_stop_at_the_guard_threshold() {
     .await;
 }
 
-#[tokio::test]
-async fn guard_user_and_group_writes_do_not_deadlock() {
-    bounded(async {
-        let h = harness_with("scim_repo_lock_order", 8).await;
-        let ctx = h.ctx(100);
-        let mut users = Vec::new();
-        for i in 0..6 {
-            let new = NewScimUser {
-                id: UserId::new(Ulid::new()),
-                identity: UserIdentityId::new(Ulid::new()),
-                user: ScimUser {
-                    user_name: format!("d{i}@example.test"),
-                    external_id: None,
-                    display_name: None,
-                    active: true,
-                },
-            };
-            h.repo
-                .create_user(&audit(), &ctx, &new, &limit(LimitPoint::ScimProvision))
-                .await
-                .unwrap();
-            users.push(new.id);
-        }
-        let new = NewScimGroup {
-            id: ScimGroupId::new(Ulid::new()),
-            team: TeamId::new(Ulid::new()),
-            group: ScimGroup {
-                display_name: "g".to_owned(),
+struct Fixture {
+    users: Vec<UserId>,
+    group: ScimGroupId,
+}
+
+async fn fixture(h: &Harness, ctx: &ScimContext) -> Fixture {
+    let mut users = Vec::new();
+    for i in 0..2 {
+        let new = NewScimUser {
+            id: UserId::new(Ulid::new()),
+            identity: UserIdentityId::new(Ulid::new()),
+            user: ScimUser {
+                user_name: format!("o{i}@example.test"),
                 external_id: None,
-                members: users.iter().copied().collect(),
+                display_name: None,
+                active: true,
             },
         };
-        let group = h
-            .repo
-            .create_group(&audit(), &ctx, &new, &limit(LimitPoint::CreateTeamScim))
+        h.repo
+            .create_user(&audit(), ctx, &new, &limit(LimitPoint::ScimProvision))
             .await
-            .unwrap()
-            .id;
+            .unwrap();
+        users.push(new.id);
+    }
+    users.sort();
+    let new = NewScimGroup {
+        id: ScimGroupId::new(Ulid::new()),
+        team: TeamId::new(Ulid::new()),
+        group: ScimGroup {
+            display_name: "ordered".to_owned(),
+            external_id: None,
+            members: users.iter().copied().collect(),
+        },
+    };
+    let group = h
+        .repo
+        .create_group(&audit(), ctx, &new, &limit(LimitPoint::CreateTeamScim))
+        .await
+        .unwrap()
+        .id;
+    Fixture { users, group }
+}
 
-        let now = Timestamp::now();
-        let guard = || GuardRequest {
-            now,
+async fn wait_for_lock_waiters(pool: &PgPool, expected: i64) {
+    for _ in 0..400 {
+        let waiting = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM pg_stat_activity
+                WHERE datname = current_database() AND wait_event_type = 'Lock'"#
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting >= expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the writers never blocked on a lock");
+}
+
+/// Whether the rows can be locked right now: `(users, group)`.
+async fn free(h: &Harness, users: &[UserId], group: ScimGroupId) -> (bool, bool) {
+    let ids: Vec<_> = users.iter().map(|u| to_uuid(u.ulid())).collect();
+    let mut tx = h.pool.begin().await.unwrap();
+    let users_free = sqlx::query_scalar!(
+        "SELECT id FROM users WHERE id = ANY($1) ORDER BY id FOR UPDATE NOWAIT",
+        &ids
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .is_ok();
+    drop(tx);
+    let mut tx = h.pool.begin().await.unwrap();
+    let group_free = sqlx::query_scalar!(
+        "SELECT id FROM scim_groups WHERE id = $1 FOR UPDATE NOWAIT",
+        to_uuid(group.ulid())
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .is_ok();
+    (users_free, group_free)
+}
+
+async fn hold_guard(h: &Harness) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    sqlx::query!(
+        "INSERT INTO scim_change_guard (provider_id) VALUES ($1) ON CONFLICT DO NOTHING",
+        to_uuid(h.provider.ulid())
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let mut tx = h.pool.begin().await.unwrap();
+    sqlx::query_scalar!(
+        "SELECT provider_id FROM scim_change_guard WHERE provider_id = $1 FOR UPDATE",
+        to_uuid(h.provider.ulid())
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    tx
+}
+
+#[tokio::test]
+async fn writes_wait_for_the_guard_before_taking_user_or_group_locks() {
+    bounded(async {
+        let h = harness_with("scim_repo_guard_first", 4).await;
+        let ctx = h.ctx(100);
+        let fx = fixture(&h, &ctx).await;
+        let holder = hold_guard(&h).await;
+        let request = || GuardRequest {
+            now: Timestamp::now(),
             alert: EventId::new(Ulid::new()),
         };
-        let all = users
-            .iter()
-            .copied()
-            .collect::<std::collections::BTreeSet<_>>();
-        let deactivations = users.iter().rev().map(|user| {
-            let (repo, ctx) = (&h.repo, &ctx);
-            let request = guard();
-            async move {
+
+        let deactivate = {
+            let (repo, ctx, user, request) = (h.repo.clone(), ctx.clone(), fx.users[0], request());
+            tokio::spawn(async move {
                 repo.deactivate_user(
                     &audit(),
-                    ctx,
-                    *user,
+                    &ctx,
+                    user,
                     &limit(LimitPoint::ScimReactivate),
                     &request,
                 )
                 .await
-                .map(drop)
-            }
-        });
-        let group_writes = (0..12).map(|i| {
-            let (repo, ctx, all) = (&h.repo, &ctx, &all);
-            let request = guard();
-            async move {
-                let change = if i % 2 == 0 {
-                    GroupChange {
-                        remove: all.clone(),
-                        ..GroupChange::default()
-                    }
-                } else {
-                    GroupChange {
-                        add: all.clone(),
-                        ..GroupChange::default()
-                    }
-                };
-                repo.update_group(&audit(), ctx, group, &change, &request)
+            })
+        };
+        let update = {
+            let (repo, ctx, group, request) = (h.repo.clone(), ctx.clone(), fx.group, request());
+            let change = GroupChange {
+                remove: std::iter::once(fx.users[1]).collect(),
+                ..GroupChange::default()
+            };
+            tokio::spawn(async move {
+                repo.update_group(&audit(), &ctx, group, &change, &request)
                     .await
                     .map(drop)
-            }
-        });
-        let results = join_all(
-            deactivations
-                .map(futures_util::FutureExt::boxed)
-                .chain(group_writes.map(futures_util::FutureExt::boxed)),
+            })
+        };
+        wait_for_lock_waiters(&h.pool, 2).await;
+
+        assert_eq!(
+            free(&h, &fx.users, fx.group).await,
+            (true, true),
+            "both writers wait for the guard and hold no user or group lock yet"
+        );
+        holder.rollback().await.unwrap();
+        deactivate.await.unwrap().unwrap();
+        update.await.unwrap().unwrap();
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn group_writes_lock_their_users_in_id_order() {
+    bounded(async {
+        let h = harness_with("scim_repo_user_order", 4).await;
+        let ctx = h.ctx(100);
+        let fx = fixture(&h, &ctx).await;
+        let (low, high) = (fx.users[0], fx.users[1]);
+        let mut holder = h.pool.begin().await.unwrap();
+        sqlx::query_scalar!(
+            "SELECT id FROM users WHERE id = $1 FOR UPDATE",
+            to_uuid(high.ulid())
         )
-        .await;
-        let failed: Vec<_> = results.iter().filter(|r| r.is_err()).collect();
-        assert!(failed.is_empty(), "{failed:?}");
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+        let update = {
+            let (repo, ctx, group) = (h.repo.clone(), ctx.clone(), fx.group);
+            let change = GroupChange {
+                remove: fx.users.iter().copied().collect(),
+                ..GroupChange::default()
+            };
+            let request = GuardRequest {
+                now: Timestamp::now(),
+                alert: EventId::new(Ulid::new()),
+            };
+            tokio::spawn(async move {
+                repo.update_group(&audit(), &ctx, group, &change, &request)
+                    .await
+                    .map(drop)
+            })
+        };
+        wait_for_lock_waiters(&h.pool, 1).await;
+
+        assert_eq!(
+            free(&h, &[low], fx.group).await,
+            (false, false),
+            "the lower user and the group are locked while the writer waits for the higher user"
+        );
+        holder.rollback().await.unwrap();
+        update.await.unwrap().unwrap();
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn merge_takes_guard_and_group_locks_before_the_users() {
+    bounded(async {
+        let h = harness_with("scim_repo_merge_order", 4).await;
+        let ctx = h.ctx(100);
+        let fx = fixture(&h, &ctx).await;
+        let holder = hold_guard(&h).await;
+        let merge = {
+            let repo = PgUserIdentityRepo::new(&h.pools);
+            let req = MergeRequest {
+                from: fx.users[0],
+                into: fx.users[1],
+                org: None,
+                limits: None,
+                source_audit: EventId::new(Ulid::new()),
+                foreign_links_allowed: true,
+            };
+            tokio::spawn(async move { repo.merge(&audit(), &req).await })
+        };
+        wait_for_lock_waiters(&h.pool, 1).await;
+
+        assert_eq!(
+            free(&h, &fx.users, fx.group).await,
+            (true, true),
+            "the merge waits for the guard before locking groups or users"
+        );
+        holder.rollback().await.unwrap();
+        merge.await.unwrap().unwrap();
         h.close().await;
     })
     .await;

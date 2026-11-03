@@ -250,9 +250,8 @@ fn name_object_display(body: &Value) -> Option<String> {
         .and_then(|n| sanitize_display_name(&n))
 }
 
-/// A User resource of a POST or PUT body. `displayName` falls back to the `name` object, and
-/// every attribute the gateway does not store is ignored.
-/// A User resource of a POST body: an absent `active` means `true`.
+/// A User resource of a POST body: an absent `active` means `true`. `displayName` falls back to
+/// the `name` object, and every attribute the gateway does not store is ignored.
 pub fn parse_user(body: &Value) -> Result<ScimUser, ScimError> {
     parse_user_with(body, true)
 }
