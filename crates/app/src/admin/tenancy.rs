@@ -54,6 +54,8 @@ impl<R: TenancyRepo, G: IdGen> Tenancy<R, G> {
                 entitled(&evaluation, FeatureId::AutoRouter),
                 Entitlement::Entitled
             ),
+            audit_id: EventId::new(self.ids.ulid()),
+            alert_id: EventId::new(self.ids.ulid()),
         }
     }
 

@@ -28,7 +28,6 @@ use litellm_ports::license::{
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry, TenancyError};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
-use ulid::Ulid;
 use uuid::Uuid;
 
 use crate::error::DbError;
@@ -322,7 +321,7 @@ async fn count_usage(
 /// How one entity write moves the usage counters (§8.17.9).
 pub(crate) enum UsageChange<'a> {
     /// The entity is created: every counter of the point grows by one.
-    Add(&'a LimitContext),
+    Add(&'a LimitContext, &'a AuditEntry),
     /// The entity goes away: each counter shrinks by one, never below zero.
     Release {
         counters: &'a [LimitCounter],
@@ -330,24 +329,49 @@ pub(crate) enum UsageChange<'a> {
     },
 }
 
+impl UsageChange<'_> {
+    fn counters(&self) -> Vec<LimitCounter> {
+        match self {
+            UsageChange::Add(ctx, _) => counters_for(&ctx.point),
+            UsageChange::Release { counters, .. } => counters.to_vec(),
+        }
+    }
+
+    fn limits(&self) -> Option<&Limits> {
+        match self {
+            UsageChange::Add(ctx, _) => ctx.limits.as_ref(),
+            UsageChange::Release { limits, .. } => *limits,
+        }
+    }
+
+    fn auto_router_entitled(&self) -> bool {
+        matches!(self, UsageChange::Add(ctx, _) if ctx.auto_router_entitled)
+    }
+
+    fn outcome(&self, after: &UsageAfter) -> LimitOutcome {
+        match self {
+            UsageChange::Add(ctx, _) => limit_outcome(
+                &ctx.point,
+                after,
+                ctx.limits.as_ref(),
+                ctx.auto_router_entitled,
+            ),
+            UsageChange::Release { .. } => LimitOutcome::Allow,
+        }
+    }
+}
+
 /// Applies `change` inside an entity write transaction, after its entity rows. The core usage
 /// rows (and those of the point) are locked in name order, then `license_state` is written: the
 /// order of `clear_over_limit` and `reconcile_usage`. A hard point past its limit is
-/// `LicenseLimit` and writes nothing; a core point past it sets `over_limit_since` and alerts;
-/// whenever the counters are within `limits`, a set `over_limit_since` is cleared.
+/// `LicenseLimit` and writes nothing; a core point past it sets `over_limit_since`, alerts and
+/// audits `license.limit_exceeded`; whenever the counters are within `limits`, a set
+/// `over_limit_since` is cleared.
 pub(crate) async fn adjust_usage(
     conn: &mut PgConnection,
     change: UsageChange<'_>,
 ) -> Result<(), TenancyError> {
-    let (counters, grows, limits, auto_router_entitled) = match &change {
-        UsageChange::Add(ctx) => (
-            counters_for(&ctx.point),
-            true,
-            ctx.limits.as_ref(),
-            ctx.auto_router_entitled,
-        ),
-        UsageChange::Release { counters, limits } => (counters.to_vec(), false, *limits, false),
-    };
+    let counters = change.counters();
     let names: Vec<String> = CORE_COUNTERS
         .iter()
         .map(|name| (*name).to_owned())
@@ -356,34 +380,30 @@ pub(crate) async fn adjust_usage(
         .into_iter()
         .collect();
     let stored = lock_usage(conn, &names).await?;
-    let usage = moved(&stored, &counters, grows)?;
+    let usage = moved(&stored, &counters, matches!(change, UsageChange::Add(..)))?;
     let after = usage_after(&usage)?;
-    let outcome = match &change {
-        UsageChange::Add(ctx) => {
-            limit_outcome(&ctx.point, &after, limits, ctx.auto_router_entitled)
-        }
-        UsageChange::Release { .. } => LimitOutcome::Allow,
-    };
-    let exceeded = match outcome {
+    let (limits, entitled) = (change.limits(), change.auto_router_entitled());
+    match change.outcome(&after) {
         LimitOutcome::Reject { counter } => {
-            let (value, limit) = value_and_cap(&usage, &counter, limits, auto_router_entitled)?;
-            return Err(TenancyError::LicenseLimit(LimitRejected {
+            let (value, limit) = value_and_cap(&usage, &counter, limits, entitled)?;
+            Err(TenancyError::LicenseLimit(LimitRejected {
                 counter: counter.name(),
                 value,
                 limit,
-            }));
+            }))
         }
-        LimitOutcome::AllowOverLimit { counter } => Some(counter),
-        LimitOutcome::Allow => None,
-    };
-    store_usage(conn, &usage, &counters).await?;
-    match (exceeded, limits) {
-        (Some(counter), _) => {
-            let (value, limit) = value_and_cap(&usage, &counter, limits, auto_router_entitled)?;
-            enter_over_limit(conn, &counter, value, limit).await
+        LimitOutcome::AllowOverLimit { counter } => {
+            store_usage(conn, &usage, &counters).await?;
+            let (value, limit) = value_and_cap(&usage, &counter, limits, entitled)?;
+            enter_over_limit(conn, &change, &counter, (value, limit)).await
         }
-        (None, Some(limits)) if !over_limit(&after, limits) => leave_over_limit(conn).await,
-        (None, _) => Ok(()),
+        LimitOutcome::Allow => {
+            store_usage(conn, &usage, &counters).await?;
+            match limits {
+                Some(limits) if !over_limit(&after, limits) => leave_over_limit(conn).await,
+                _ => Ok(()),
+            }
+        }
     }
 }
 
@@ -487,10 +507,13 @@ async fn store_usage(
 
 async fn enter_over_limit(
     conn: &mut PgConnection,
+    change: &UsageChange<'_>,
     counter: &LimitCounter,
-    value: u64,
-    limit: u64,
+    (value, limit): (u64, u64),
 ) -> Result<(), TenancyError> {
+    let UsageChange::Add(ctx, audit) = change else {
+        return Ok(());
+    };
     let name = counter.name();
     let clock = read_clock(conn).await.map_err(persistence)?;
     let metadata = json!({
@@ -500,16 +523,36 @@ async fn enter_over_limit(
         "limit": limit,
     });
     let dedup_key = daily_key(&format!("license_over_limit:{name}"), clock.t_eval());
-    insert_alert(conn, to_uuid(Ulid::new()), &dedup_key, &metadata)
+    insert_alert(conn, to_uuid(ctx.alert_id.ulid()), &dedup_key, &metadata)
         .await
         .map_err(persistence)?;
     sqlx::query!(
         "UPDATE license_state SET over_limit_since = transaction_timestamp(), updated_at = now()
           WHERE id = 1 AND over_limit_since IS NULL"
     )
-    .execute(conn)
+    .execute(&mut *conn)
     .await
     .map_err(persistence)?;
+    let details = json!({
+        "counter": name,
+        "value": value,
+        "limit": limit,
+        "point": format!("{:?}", ctx.point),
+    });
+    let what = Audited {
+        action: "license.limit_exceeded",
+        target_kind: "license_usage",
+        target_id: name.clone(),
+        org: None,
+        team: None,
+    };
+    let audit = AuditEntry {
+        id: ctx.audit_id,
+        ..(*audit).clone()
+    };
+    write_audit_details(conn, &audit, what, &details)
+        .await
+        .map_err(persistence)?;
     tracing::warn!(counter = %name, value, limit, "license usage is over its limit");
     Ok(())
 }

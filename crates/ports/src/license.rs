@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 
 use jiff::Timestamp;
-use litellm_domain::ids::{LicenseId, OrgId};
+use litellm_domain::ids::{EventId, LicenseId, OrgId};
 use litellm_domain::license::clock;
 use litellm_domain::license::document::{DocError, ParsedLicense, ParsedSrl};
 use litellm_domain::license::feature::FeatureId;
@@ -25,6 +25,9 @@ pub struct LimitContext {
     /// The effective license's limits; `None` is community, which has no limits.
     pub limits: Option<Limits>,
     pub auto_router_entitled: bool,
+    /// Fresh ids for the `license.limit_exceeded` audit row and its outbox alert.
+    pub audit_id: EventId,
+    pub alert_id: EventId,
 }
 
 /// A write refused because it would push `counter` above its limit.

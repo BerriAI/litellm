@@ -198,7 +198,7 @@ impl TenancyRepo for PgTenancyRepo {
             team: None,
         };
         record(&mut tx, audit, what).await?;
-        adjust_usage(&mut tx, UsageChange::Add(limit)).await?;
+        adjust_usage(&mut tx, UsageChange::Add(limit, audit)).await?;
         commit(tx).await
     }
 
@@ -233,7 +233,7 @@ impl TenancyRepo for PgTenancyRepo {
             team: Some(id),
         };
         record(&mut tx, audit, what).await?;
-        adjust_usage(&mut tx, UsageChange::Add(limit)).await?;
+        adjust_usage(&mut tx, UsageChange::Add(limit, audit)).await?;
         commit(tx).await
     }
 
@@ -295,7 +295,7 @@ impl TenancyRepo for PgTenancyRepo {
             team: None,
         };
         record(&mut tx, audit, what).await?;
-        adjust_usage(&mut tx, UsageChange::Add(limit)).await?;
+        adjust_usage(&mut tx, UsageChange::Add(limit, audit)).await?;
         commit(tx).await
     }
 
