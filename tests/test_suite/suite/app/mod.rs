@@ -10,6 +10,7 @@ mod identity;
 mod jobs_p2;
 mod kek_rotation;
 mod keys;
+mod license;
 mod scheduler;
 mod seed;
 mod tenancy;

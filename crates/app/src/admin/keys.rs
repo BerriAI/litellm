@@ -514,6 +514,19 @@ fn validate_request(req: &KeyRequest, now: Timestamp) -> Result<(), KeyError> {
         .map_err(|e| KeyError::Validation(e.to_string()))
 }
 
+/// The idempotency principal of `actor`: `user:<ulid>`, `key:<ulid>`, `external:<audit id>` or `master_key`.
+pub(crate) fn principal_id(actor: &Actor) -> String {
+    match &actor.subject.caller {
+        Caller::Session { user } => format!("user:{user}"),
+        Caller::Key { key, .. } => format!("key:{key}"),
+        Caller::External {
+            user: Some(user), ..
+        } => format!("user:{user}"),
+        Caller::External { user: None, .. } => format!("external:{}", actor.audit_id),
+        Caller::MasterKey => "master_key".to_owned(),
+    }
+}
+
 /// The record key of `actor`'s write: `user:<ulid>` or `key:<ulid>` and the request digest.
 fn idempotency_key(
     actor: &Actor,
@@ -527,15 +540,7 @@ fn idempotency_key(
             "`Idempotency-Key` must be 1 to {IDEMPOTENCY_KEY_MAX} bytes"
         )));
     }
-    let principal_id = match &actor.subject.caller {
-        Caller::Session { user } => format!("user:{user}"),
-        Caller::Key { key, .. } => format!("key:{key}"),
-        Caller::External {
-            user: Some(user), ..
-        } => format!("user:{user}"),
-        Caller::External { user: None, .. } => format!("external:{}", actor.audit_id),
-        Caller::MasterKey => "master_key".to_owned(),
-    };
+    let principal_id = principal_id(actor);
     // The digest covers the operation and its target key, so one idempotency key reused for
     // another operation or key is a mismatch even with an identical body.
     let envelope = serde_json::json!({

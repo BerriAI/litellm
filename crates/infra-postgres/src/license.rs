@@ -16,8 +16,9 @@ use litellm_ports::clock::IdGen;
 use litellm_ports::config::ConfigScope;
 use litellm_ports::jobs::{JobError, LeaderLease};
 use litellm_ports::license::{
-    ClockReading, LicenseImport, LicenseInputs, LicenseRepo, LicenseRepoError, NewLicenseRow,
-    NewSrlRow, RecordOutcome, StateRecord, StoredLicense, UsageDrift,
+    ClockReading, FeatureAlert, GatedWrite, LicenseImport, LicenseInputs, LicenseRepo,
+    LicenseRepoError, NewLicenseRow, NewSrlRow, RecordOutcome, StateRecord, StoredLicense,
+    UsageDrift,
 };
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use serde_json::{Value, json};
@@ -175,16 +176,18 @@ async fn bump_global(conn: &mut PgConnection) -> Result<(), LicenseRepoError> {
         .map_err(db)
 }
 
-/// Writes one `license` outbox alert, deduplicated by `<dedup_prefix>:<UTC date of t_eval>`
-/// (t_eval does not move back with a rolled-back clock); `true` when the row is new.
+/// `<prefix>:<UTC date of t_eval>` (t_eval does not move back with a rolled-back clock).
+fn daily_key(prefix: &str, t_eval: Timestamp) -> String {
+    format!("{prefix}:{}", t_eval.strftime("%Y-%m-%d"))
+}
+
+/// Writes one `license` outbox alert unless `dedup_key` exists; `true` when the row is new.
 async fn alert(
     conn: &mut PgConnection,
     ids: &dyn IdGen,
-    dedup_prefix: &str,
-    t_eval: Timestamp,
+    dedup_key: &str,
     metadata: &Value,
 ) -> Result<bool, LicenseRepoError> {
-    let dedup_key = format!("{dedup_prefix}:{}", t_eval.strftime("%Y-%m-%d"));
     let inserted = sqlx::query_scalar!(
         r#"INSERT INTO event_outbox (event_id, kind, metadata, dedup_key)
            VALUES ($1, 'license', $2, $3)
@@ -449,6 +452,40 @@ impl LicenseRepo for PgLicenseRepo {
         self.audit_rejection(audit, sha_hex, &details).await
     }
 
+    async fn record_gated_write(
+        &self,
+        audit: &AuditEntry,
+        write: &GatedWrite,
+    ) -> Result<(), LicenseRepoError> {
+        let what = Audited {
+            action: write.verdict.action(),
+            target_kind: write.object_kind,
+            target_id: write.object_id.clone(),
+            org: write.org,
+            team: None,
+        };
+        let details = json!({
+            "feature": write.feature.id(),
+            "write_class": format!("{:?}", write.class).to_lowercase(),
+        });
+        let mut conn = self.admin.acquire().await.map_err(db)?;
+        write_audit_details(&mut conn, audit, what, &details)
+            .await
+            .map_err(db)
+    }
+
+    async fn record_feature_alert(&self, a: &FeatureAlert) -> Result<(), LicenseRepoError> {
+        let metadata = json!({
+            "alert_type": a.kind.alert_type(),
+            "feature": a.feature.id(),
+            "scope": a.scope_key,
+        });
+        let mut conn = self.admin.acquire().await.map_err(db)?;
+        alert(&mut conn, self.ids.as_ref(), &a.dedup_key, &metadata)
+            .await
+            .map(drop)
+    }
+
     async fn clock_reading(&self) -> Result<ClockReading, LicenseRepoError> {
         let mut conn = self.admin.acquire().await.map_err(db)?;
         read_clock(&mut conn).await
@@ -504,8 +541,7 @@ impl LicenseRepo for PgLicenseRepo {
             if alert(
                 &mut tx,
                 self.ids.as_ref(),
-                "license_clock_rollback",
-                reading.t_eval(),
+                &daily_key("license_clock_rollback", reading.t_eval()),
                 &metadata,
             )
             .await?
@@ -619,8 +655,7 @@ impl LicenseRepo for PgLicenseRepo {
                 alert(
                     &mut tx,
                     self.ids.as_ref(),
-                    a.alert_type(),
-                    rec.t_eval,
+                    &daily_key(a.alert_type(), rec.t_eval),
                     &metadata,
                 )
                 .await?
@@ -700,8 +735,10 @@ impl LicenseRepo for PgLicenseRepo {
             alert(
                 &mut tx,
                 self.ids.as_ref(),
-                &format!("license_usage_drift:{}", d.counter),
-                clock.t_eval(),
+                &daily_key(
+                    &format!("license_usage_drift:{}", d.counter),
+                    clock.t_eval(),
+                ),
                 &metadata,
             )
             .await?;

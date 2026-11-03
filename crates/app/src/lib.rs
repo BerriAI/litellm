@@ -11,6 +11,7 @@ pub mod config;
 pub mod end_users;
 pub mod identity;
 pub mod jobs;
+pub mod license;
 pub mod ops;
 pub mod secrets;
 

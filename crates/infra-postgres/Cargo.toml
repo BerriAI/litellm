@@ -23,7 +23,6 @@ rust_decimal.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 sha2.workspace = true
-hex.workspace = true
 litellm-domain.workspace = true
 litellm-ports.workspace = true
 litellm-util.workspace = true
