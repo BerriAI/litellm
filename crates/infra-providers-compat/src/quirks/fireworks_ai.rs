@@ -157,7 +157,8 @@ fn inline_legacy_defs(tools: Option<&mut [chat::Tool]>) -> Result<bool, QuirkErr
 
 /// Removes the root's `definitions` and `components.schemas` and inlines the `$ref`s they back
 /// (`definitions` wins a name both define); `$defs` stay. Refs are matched by their last path
-/// segment, a ref already being expanded is left as it is, and so is an unknown one.
+/// segment against the innermost scope that defines the name; an unknown one is kept as it is and
+/// a cycle is refused.
 fn unpack_legacy_defs(schema: &mut Value) -> Result<bool, QuirkError> {
     let Value::Object(root) = schema else {
         return Ok(false);
@@ -179,72 +180,128 @@ fn unpack_legacy_defs(schema: &mut Value) -> Result<bool, QuirkError> {
     if let Some(Value::Object(definitions)) = root.remove("definitions") {
         defs.extend(definitions);
     }
-    let mut budget = MAX_INLINED_DEF_BYTES;
-    inline(schema, &defs, &[], &mut budget)?;
+    let expanded = {
+        let mut expander = Expander {
+            scopes: vec![&defs],
+            active: Vec::new(),
+            budget: MAX_INLINED_DEF_BYTES,
+        };
+        expander.charge(serde_json::to_vec(&defs).map_or(usize::MAX, |bytes| bytes.len()))?;
+        expander.expand(&*schema, 0)?
+    };
+    *schema = expanded;
     Ok(true)
 }
 
-/// `defs` plus the `$defs` and `definitions` a node declares, when it declares any.
-fn scoped(defs: &Map<String, Value>, node: &Map<String, Value>) -> Option<Map<String, Value>> {
-    let local: Vec<&Map<String, Value>> = ["$defs", "definitions"]
-        .iter()
-        .filter_map(|key| node.get(*key).and_then(Value::as_object))
-        .collect();
-    if local.is_empty() {
-        return None;
-    }
-    let mut merged = defs.clone();
-    for map in local {
-        merged.extend(map.iter().map(|(k, v)| (k.clone(), v.clone())));
-    }
-    Some(merged)
+/// Nested `$ref` expansions on one path.
+const MAX_REF_DEPTH: usize = 64;
+/// Nesting of the produced schema (serde_json's own parse limit).
+const MAX_NODE_DEPTH: usize = 128;
+/// What a produced container or scalar is charged besides its text.
+const NODE_BYTES: usize = 8;
+
+/// Builds the inlined schema from the untouched input. Scopes are borrowed layers searched
+/// innermost first, the `$ref` chain of the current path is a stack, and every produced node is
+/// charged to one byte budget, so neither depth nor size can exceed the caps.
+struct Expander<'s> {
+    scopes: Vec<&'s Map<String, Value>>,
+    active: Vec<&'s str>,
+    budget: usize,
 }
 
-fn inline(
-    node: &mut Value,
-    defs: &Map<String, Value>,
-    chain: &[String],
-    budget: &mut usize,
-) -> Result<(), QuirkError> {
-    match node {
-        Value::Object(map) => {
-            if let Some(Value::String(reference)) = map.get("$ref") {
-                let name = reference.rsplit('/').next().unwrap_or_default().to_owned();
-                let Some(target) = defs.get(&name).filter(|_| !chain.contains(&name)) else {
-                    return Ok(());
-                };
-                let size = serde_json::to_vec(target).map_or(usize::MAX, |bytes| bytes.len());
-                *budget = budget.checked_sub(size).ok_or_else(|| {
-                    defs_error(format!(
-                        "a tool schema inlines more than {MAX_INLINED_DEF_BYTES} bytes of definitions"
-                    ))
-                })?;
-                let mut resolved = target.clone();
-                let child = resolved.as_object().and_then(|target| scoped(defs, target));
-                let chain: Vec<String> =
-                    chain.iter().cloned().chain(std::iter::once(name)).collect();
-                inline(
-                    &mut resolved,
-                    child.as_ref().unwrap_or(defs),
-                    &chain,
-                    budget,
-                )?;
-                *node = resolved;
-                return Ok(());
-            }
-            let local = scoped(defs, map);
-            let scope = local.as_ref().unwrap_or(defs);
-            for child in map.values_mut() {
-                inline(child, scope, chain, budget)?;
-            }
-            Ok(())
+impl<'s> Expander<'s> {
+    fn charge(&mut self, bytes: usize) -> Result<(), QuirkError> {
+        self.budget = self.budget.checked_sub(bytes).ok_or_else(|| {
+            defs_error(format!(
+                "a tool schema expands past {MAX_INLINED_DEF_BYTES} bytes"
+            ))
+        })?;
+        Ok(())
+    }
+
+    fn lookup(&self, name: &str) -> Option<(&'s str, &'s Value)> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get_key_value(name))
+            .map(|(key, value)| (key.as_str(), value))
+    }
+
+    fn expand(&mut self, node: &'s Value, depth: usize) -> Result<Value, QuirkError> {
+        if depth > MAX_NODE_DEPTH {
+            return Err(defs_error(format!(
+                "a tool schema nests deeper than {MAX_NODE_DEPTH}"
+            )));
         }
-        Value::Array(items) => {
-            for item in items {
-                inline(item, defs, chain, budget)?;
+        match node {
+            Value::Object(map) => {
+                if let Some(Value::String(reference)) = map.get("$ref") {
+                    return self.reference(node, reference, depth);
+                }
+                self.object(map, depth)
             }
-            Ok(())
+            Value::Array(items) => {
+                self.charge(NODE_BYTES)?;
+                items
+                    .iter()
+                    .map(|item| self.expand(item, depth + 1))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(Value::Array)
+            }
+            Value::String(text) => {
+                self.charge(text.len().saturating_add(2))?;
+                Ok(node.clone())
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {
+                self.charge(NODE_BYTES)?;
+                Ok(node.clone())
+            }
         }
-        _ => Ok(()),
+    }
+
+    fn reference(
+        &mut self,
+        node: &'s Value,
+        reference: &'s str,
+        depth: usize,
+    ) -> Result<Value, QuirkError> {
+        let name = reference.rsplit('/').next().unwrap_or_default();
+        let Some((name, target)) = self.lookup(name) else {
+            self.charge(reference.len().saturating_add(2 * NODE_BYTES))?;
+            return Ok(node.clone());
+        };
+        if self.active.contains(&name) {
+            return Err(defs_error(format!(
+                "a tool schema `$ref` cycles through `{name}`"
+            )));
+        }
+        if self.active.len() >= MAX_REF_DEPTH {
+            return Err(defs_error(format!(
+                "a tool schema nests `$ref` deeper than {MAX_REF_DEPTH}"
+            )));
+        }
+        self.active.push(name);
+        let expanded = self.expand(target, depth + 1);
+        self.active.pop();
+        expanded
+    }
+
+    fn object(&mut self, map: &'s Map<String, Value>, depth: usize) -> Result<Value, QuirkError> {
+        self.charge(NODE_BYTES)?;
+        let before = self.scopes.len();
+        self.scopes.extend(
+            ["$defs", "definitions"]
+                .iter()
+                .filter_map(|key| map.get(*key).and_then(Value::as_object)),
+        );
+        let expanded = map
+            .iter()
+            .map(|(key, value)| {
+                self.charge(key.len().saturating_add(NODE_BYTES))?;
+                Ok((key.clone(), self.expand(value, depth + 1)?))
+            })
+            .collect::<Result<Map<String, Value>, QuirkError>>();
+        self.scopes.truncate(before);
+        expanded.map(Value::Object)
     }
 }
