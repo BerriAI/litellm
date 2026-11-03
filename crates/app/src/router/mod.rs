@@ -4,8 +4,8 @@
 
 mod candidates;
 pub mod health;
-pub mod provenance;
 mod load;
+pub mod provenance;
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
