@@ -456,13 +456,12 @@ impl PgLoginRepo {
 /// own its link.
 async fn lock_subject(conn: &mut PgConnection, plan: &AppliedPlan) -> Result<(), LoginRepoError> {
     let digest = Sha256::digest(format!("litellm-login:{}:{}", plan.provider, plan.subject));
-    let mut prefix = [0_u8; 8];
-    for (dst, src) in prefix.iter_mut().zip(digest.iter()) {
-        *dst = *src;
-    }
+    let prefix = digest
+        .first_chunk::<8>()
+        .ok_or_else(|| db("short digest"))?;
     sqlx::query!(
         "SELECT pg_advisory_xact_lock($1)",
-        i64::from_be_bytes(prefix)
+        i64::from_be_bytes(*prefix)
     )
     .execute(&mut *conn)
     .await
@@ -567,7 +566,8 @@ async fn create_jit_user(
         .email
         .as_deref()
         .ok_or_else(|| db("a just-in-time user needs an e-mail"))?;
-    if let Some((org, domain)) = org.zip(email_domain(email)) {
+    if let Some(org) = org {
+        let domain = email_domain(email).ok_or(LoginRepoError::Raced)?;
         let verified = sqlx::query_scalar!(
             "SELECT id FROM org_email_domains
               WHERE domain = $1 AND org_id = $2 AND status = 'verified' FOR SHARE",

@@ -353,6 +353,13 @@ impl<W: SsoWebhookClient> Rig<W> {
             .unwrap()
     }
 
+    async fn license_events(&self) -> i64 {
+        sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM event_outbox WHERE kind = 'license'"#)
+            .fetch_one(&self.fx.h.pool)
+            .await
+            .unwrap()
+    }
+
     async fn audits(&self, action: &str) -> i64 {
         sqlx::query_scalar!(
             r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = $1"#,
@@ -695,9 +702,20 @@ async fn invitation_needs_trusted_email_and_must_be_live() {
             .complete(assertion(provider, "d", "dave@example.test", true, &[]))
             .await;
 
-        assert_eq!(unverified, Err(LoginFailure::EmailInUse));
+        assert!(
+            unverified.is_ok(),
+            "an untrusted e-mail gets a placeholder user"
+        );
         assert_eq!(late, Err(LoginFailure::EmailInUse));
-        assert_eq!(rig.identities().await, identities);
+        assert_eq!(rig.identities().await, identities + 1);
+        let carol_links = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM user_identities WHERE user_id = $1"#,
+            to_uuid(untrusted.ulid())
+        )
+        .fetch_one(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(carol_links, 0, "the invited user is not linked");
         let accepted = sqlx::query_scalar!(
             r#"SELECT count(*) AS "n!" FROM invitations WHERE accepted_at IS NOT NULL"#
         )
@@ -1239,6 +1257,113 @@ async fn unknown_or_disabled_provider_is_not_provisioned() {
         assert_eq!(disabled, Err(denied(LoginDenied::NotProvisioned)));
         assert_eq!(unknown, Err(denied(LoginDenied::NotProvisioned)));
         assert_eq!(rig.identities().await, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn untrusted_email_never_takes_a_users_email() {
+    bounded(async {
+        let rig = rig("login_untrusted_email").await;
+        let provider = rig.platform_oidc().await;
+        let bob = rig.fx.h.user("bob@example.test", None).await;
+        rig.invite(bob, "1 day").await;
+        let users = rig.users().await;
+
+        let squat = rig
+            .ok(assertion(
+                provider,
+                "attacker",
+                "Bob@Example.test",
+                false,
+                &[],
+            ))
+            .await;
+        let squat_dana = rig
+            .ok(assertion(
+                provider,
+                "attacker-2",
+                "dana@example.test",
+                false,
+                &[],
+            ))
+            .await;
+
+        assert_eq!(rig.users().await, users + 2);
+        assert!(rig.authenticate(&squat).await.unwrap().is_empty());
+        assert!(rig.authenticate(&squat_dana).await.unwrap().is_empty());
+        let placeholders = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM users WHERE email LIKE '%@jit.invalid'"#
+        )
+        .fetch_one(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(placeholders, 2, "the asserted e-mails are not stored");
+        assert!(
+            rig.memberships(bob).await.is_empty(),
+            "the invitation is untouched"
+        );
+        let accepted = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM invitations WHERE accepted_at IS NOT NULL"#
+        )
+        .fetch_one(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(accepted, 0);
+
+        let owner = rig
+            .ok(assertion(
+                provider,
+                "bob-sub",
+                "bob@example.test",
+                true,
+                &[],
+            ))
+            .await;
+        let dana = rig
+            .ok(assertion(
+                provider,
+                "dana-sub",
+                "dana@example.test",
+                true,
+                &[],
+            ))
+            .await;
+
+        assert!(rig.authenticate(&owner).await.is_ok());
+        assert!(rig.authenticate(&dana).await.is_ok());
+        let linked =
+            sqlx::query_scalar!("SELECT user_id FROM user_identities WHERE subject = 'bob-sub'")
+                .fetch_one(&rig.fx.h.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            linked,
+            to_uuid(bob.ulid()),
+            "the owner is linked through the invitation"
+        );
+        assert_eq!(rig.memberships(bob).await.len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn soft_limit_login_succeeds_and_records_the_overage() {
+    bounded(async {
+        let rig = rig("login_soft_limit").await;
+        let provider = rig.platform_oidc().await;
+        let counted = rig.usage("users").await;
+        rig.grant(&[], json!({"max_users": counted})).await;
+        let audits = rig.audits("license.limit_exceeded").await;
+        let alerts = rig.license_events().await;
+
+        rig.ok(assertion(provider, "s1", "zoe@example.test", true, &[]))
+            .await;
+
+        assert_eq!(rig.audits("license.limit_exceeded").await, audits + 1);
+        assert_eq!(rig.license_events().await, alerts + 1);
     })
     .await;
 }

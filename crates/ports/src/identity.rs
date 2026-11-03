@@ -407,8 +407,8 @@ pub struct SessionSubject {
 
 /// What the database says about an assertion before the login is decided (§8.21.4 steps 1 and 2).
 /// `invitation` is a pending invitation for the assertion's e-mail, addressed by
-/// `invitation_id`; `current_provider_grants` is what the provider granted to the linked user (or
-/// to the invited user when there is no link) so far.
+/// `invitation_id`; `current_provider_grants` is what the provider granted to the linked user so far, empty when
+/// there is no link.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LoginLookup {
     pub linked: Option<LinkedUser>,
