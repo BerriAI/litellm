@@ -22,7 +22,7 @@ use litellm_domain::authz::{
     role_ceiling_allows,
 };
 use litellm_domain::identity::network::{
-    allowlist_entry_valid, route_pattern_valid, route_pattern_within,
+    allowlist_entry_valid, cidrs_within, route_pattern_valid, route_pattern_within,
 };
 use litellm_domain::ids::{ApiKeyId, EventId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId};
 use litellm_domain::keys::{KeyFormatError, RotationPolicy, parse_key, render_key};
@@ -580,11 +580,7 @@ fn confine(
     let cidrs = match (&caller.cidrs, cidrs) {
         (None, requested) => requested,
         (Some(own), None) => Some(own.clone()),
-        (Some(own), Some(requested))
-            if requested.iter().all(|n| own.iter().any(|o| o.contains(n))) =>
-        {
-            Some(requested)
-        }
+        (Some(own), Some(requested)) if cidrs_within(&requested, own) => Some(requested),
         (Some(_), Some(_)) => return Err(KeyError::NetworkExceedsCaller),
     };
     let routes = match (&caller.routes, routes) {

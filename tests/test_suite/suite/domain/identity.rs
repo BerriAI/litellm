@@ -103,7 +103,7 @@ mod network_session_tokens {
     };
     use litellm_domain::identity::network::{
         CidrLayers, DeniedLayer, admin_route_permitted, allowed, allowlist_entry_valid,
-        route_allowed, route_pattern_valid, route_pattern_within,
+        cidrs_within, route_allowed, route_pattern_valid, route_pattern_within,
     };
     use litellm_domain::identity::password::{
         PasswordPolicy, PasswordRejection, check_password, validate_policy,
@@ -196,6 +196,36 @@ mod network_session_tokens {
         assert_eq!(allowed(ip("2001:db8:1:ffff::1"), &v6), Ok(()));
         assert_eq!(allowed(ip("2001:db8:2::1"), &v6), Err(DeniedLayer::Key));
         assert_eq!(allowed(ip("10.0.0.1"), &v6), Err(DeniedLayer::Key));
+    }
+
+    #[test]
+    fn cidrs_within_an_issuers_allowlist() {
+        let issuer = nets(&["10.1.0.0/16", "2001:db8::/32"]);
+        for (requested, within) in [
+            (vec!["10.1.0.0/16"], true),
+            (vec!["10.1.2.0/24", "10.1.9.9/32"], true),
+            (vec!["2001:db8:1::/48"], true),
+            (vec!["10.1.0.0/16", "2001:db8::/32"], true),
+            (vec!["10.0.0.0/8"], false),
+            (vec!["0.0.0.0/0"], false),
+            (vec!["10.2.0.0/16"], false),
+            (vec!["10.1.2.0/24", "10.2.0.0/24"], false),
+            (vec!["::/0"], false),
+            (vec!["2001:db8::/16"], false),
+            (vec!["::ffff:10.1.2.0/120"], false),
+        ] {
+            assert_eq!(
+                cidrs_within(&nets(&requested), &issuer),
+                within,
+                "{requested:?}"
+            );
+        }
+        assert!(cidrs_within(&[], &issuer));
+        assert!(!cidrs_within(&nets(&["10.1.2.0/24"]), &[]));
+        assert!(!cidrs_within(
+            &nets(&["2001:db8::1/128"]),
+            &nets(&["10.0.0.0/8"])
+        ));
     }
 
     #[test]
