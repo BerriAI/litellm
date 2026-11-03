@@ -4,6 +4,7 @@
 //! on how the stream ended: complete, cut by the client, cut by the upstream, or stopped by a
 //! plugin.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,7 @@ use futures_util::stream::{self, BoxStream};
 use litellm_domain::admission::models::ResolvedModel;
 use litellm_domain::billing::{PartialEvidence, PartialReason, SafetyFactor, partial_usage};
 use litellm_domain::continuity::Provenance;
-use litellm_domain::ids::ModelGroupId;
+use litellm_domain::ids::{DeploymentId, ModelGroupId};
 use litellm_domain::router::commit::{CommitAction, CommitBuffer, EventKind};
 use litellm_domain::router::continuation::{Emitted, disqualifying};
 use litellm_domain::router::{ContinuityDomain, UpstreamErrorClass};
@@ -333,10 +334,10 @@ pub(super) struct Feed<E: CallEndpoint> {
     ended: bool,
 }
 
-/// The failure of an upstream that put an error event into the stream itself.
-fn in_band_error() -> UpstreamError {
+/// The failure of an upstream that put an error event of `class` into the stream itself.
+fn in_band_error(class: UpstreamErrorClass) -> UpstreamError {
     UpstreamError {
-        class: UpstreamErrorClass::Server,
+        class,
         status: None,
         provider_code: None,
         retry_after: None,
@@ -391,6 +392,7 @@ impl<E: CallEndpoint> Feed<E> {
         if let Some(input) = E::observed_input(&chunk) {
             self.observed_input = Some(input);
         }
+        let class = E::in_band_error_class(&chunk);
         let chunk = if self.client_usage {
             chunk
         } else {
@@ -404,7 +406,7 @@ impl<E: CallEndpoint> Feed<E> {
             }
             Release::Failed { .. } => {
                 self.ended = true;
-                Some(Step::Failed(in_band_error()))
+                Some(Step::Failed(in_band_error(class)))
             }
         }
     }
@@ -527,6 +529,14 @@ struct Billed {
     cost: Decimal,
 }
 
+/// An attempt that has been settled.
+struct Spent {
+    billed: Result<Billed, AppError>,
+    failed: DeploymentId,
+    path: Vec<ModelGroupId>,
+    attempt: u16,
+}
+
 /// How the last attempt of a stream came out, for its closing frames and the request metrics.
 struct Ended {
     completed: bool,
@@ -590,6 +600,10 @@ struct Run<E: CallEndpoint> {
     join: Option<Join>,
     /// What the attempts before this one were settled at.
     carried: Carried,
+    /// The continuations the stream has had.
+    continuations: u8,
+    /// The deployments the stream has been cut on or refused by.
+    excluded: BTreeSet<DeploymentId>,
 }
 
 impl<E: CallEndpoint> Run<E> {
@@ -737,6 +751,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             identity: None,
             join: None,
             carried: Carried::default(),
+            continuations: 0,
+            excluded: BTreeSet::new(),
         };
         let pipeline = CallPipeline::<E, A>::new(Arc::clone(&self.svc));
         tokio::spawn(
@@ -809,13 +825,19 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
 
     /// The chunks of a continuation as the client's stream continues them (D46).
     fn stitched(&self, run: &mut Run<E>, chunks: Vec<E::Chunk>) -> Vec<E::Chunk> {
+        let identity = run.identity.clone();
         let Some(join) = run.join.as_mut() else {
             return chunks;
         };
-        chunks
-            .into_iter()
-            .filter_map(|chunk| E::join(chunk, join))
-            .collect()
+        let mut joined = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            if E::ends_text(&chunk) {
+                let held = join.seam.flush();
+                joined.extend(E::text_chunk(identity.as_ref(), &held).filter(|_| !held.is_empty()));
+            }
+            joined.extend(E::join(chunk, join));
+        }
+        joined
     }
 
     /// Sends the text a finished continuation still held; `Some` when the stream can go no further.
@@ -965,22 +987,83 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let completed = matches!(outcome, StreamOutcome::Completed { .. });
         let client_left = matches!(outcome, StreamOutcome::ClientCancelled { .. });
         let error = outcome.into_error();
-        let Run {
-            f,
-            live,
-            target,
-            tx,
-            labels,
-            ttft,
-            feed,
-            provenance,
-            index,
-            emitted,
-            identity,
-            carried,
-            ..
-        } = run;
-        drop(feed);
+        drop(run.feed);
+        let report = (completed || failure.is_some()).then_some((run.ttft, failure));
+        let spent = self
+            .settle_attempt(&run.f, &run.target, run.live, ending, report)
+            .await;
+        if let (Some(class), Ok(billed)) = (cut, &spent.billed) {
+            let carried = run.carried.plus(&billed.usage);
+            let cutoff = Cutoff {
+                emitted: &run.emitted,
+                target: &run.target,
+                failed: spent.failed,
+                class,
+                path: &spent.path,
+                next_attempt: spent.attempt.saturating_add(1),
+                continuations: run.continuations,
+                excluded: run.excluded.clone(),
+                client: &run.tx,
+            };
+            if let Some(Continued {
+                success,
+                prefill,
+                excluded,
+            }) = self.continue_stream(&run.f, cutoff).await
+            {
+                let join = Join {
+                    seam: Seam::new(&prefill),
+                    identity: run.identity.clone(),
+                    prior: carried,
+                };
+                let StreamSuccess {
+                    live,
+                    target,
+                    feed,
+                    opening,
+                    ttft,
+                } = success;
+                let next = Run {
+                    live,
+                    target,
+                    feed,
+                    ttft,
+                    join: Some(join),
+                    carried,
+                    continuations: run.continuations.saturating_add(1),
+                    excluded,
+                    ..run
+                };
+                return Some((next, opening));
+            }
+        }
+        let cost = spent
+            .billed
+            .as_ref()
+            .map_or(Decimal::ZERO, |billed| billed.cost);
+        let ended = Ended {
+            completed,
+            client_left,
+            error,
+            ttft: run.ttft,
+            cost,
+        };
+        self.end_stream(&run.f, &run.tx, &run.labels, ended, spent.billed)
+            .await;
+        None
+    }
+
+    /// Settles the attempt a stream ended on and reports its outcome to the router (`report` is
+    /// the time to the first token and the failure, when the attempt says something about the
+    /// deployment's health).
+    async fn settle_attempt(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        live: LiveAttempt,
+        ending: Ending,
+        report: Option<(Duration, Option<AttemptFailure>)>,
+    ) -> Spent {
         let LiveAttempt {
             ticket,
             admitted,
@@ -995,71 +1078,21 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         upstream_cancel.cancel();
         let attempt = admitted.key.attempt_index;
         let billed = self
-            .settle_ending(
-                &f,
-                &target,
-                (ticket, admitted, &deployment, fallback),
-                ending,
-            )
+            .settle_ending(f, target, (ticket, admitted, &deployment, fallback), ending)
             .await;
-        let (tokens, cost) = billed.as_ref().map_or((0, Decimal::ZERO), |billed| {
-            (tokens_of(&billed.usage), billed.cost)
-        });
-        if completed || failure.is_some() {
-            self.report_attempt(&f, &target, in_flight, probe, ttft, tokens, failure);
-        } else {
-            drop(in_flight);
-        }
-        if let (Some(class), Ok(spent)) = (cut, &billed) {
-            let carried = carried.plus(&spent.usage);
-            let cutoff = Cutoff {
-                emitted: &emitted,
-                target: &target,
-                failed: deployment.id,
-                class,
-                path: &path,
-                next_attempt: attempt.saturating_add(1),
-            };
-            if let Some(Continued { success, prefill }) = self.continue_stream(&f, cutoff).await {
-                let StreamSuccess {
-                    live,
-                    target,
-                    feed,
-                    opening,
-                    ttft,
-                } = success;
-                let join = Join {
-                    seam: Seam::new(&prefill),
-                    identity: identity.clone(),
-                    prior: carried,
-                };
-                let next = Run {
-                    f,
-                    live,
-                    target,
-                    feed,
-                    provenance,
-                    index,
-                    tx,
-                    labels,
-                    ttft,
-                    emitted,
-                    identity,
-                    join: Some(join),
-                    carried,
-                };
-                return Some((next, opening));
+        match report {
+            Some((ttft, failure)) => {
+                let tokens = billed.as_ref().map_or(0, |billed| tokens_of(&billed.usage));
+                self.report_attempt(f, target, in_flight, probe, ttft, tokens, failure);
             }
+            None => drop(in_flight),
         }
-        let ended = Ended {
-            completed,
-            client_left,
-            error,
-            ttft,
-            cost,
-        };
-        self.end_stream(&f, &tx, &labels, ended, billed).await;
-        None
+        Spent {
+            billed,
+            failed: deployment.id,
+            path,
+            attempt,
+        }
     }
 
     /// Writes the closing frames of a stream and records the request.

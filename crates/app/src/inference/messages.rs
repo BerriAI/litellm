@@ -2,6 +2,7 @@
 
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::controls::MockControls;
+use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::continuation::{DeltaFacts, LastTurn, PrefillPlan, prefill_plan};
 use litellm_ports::provider::{Call, CallResult, FrozenBody, Protocol, ProviderPorts};
 use litellm_protocol::messages::{self, Content, ContentBlock, Delta, StreamEvent};
@@ -90,6 +91,17 @@ impl CallEndpoint for MessagesEndpoint {
             | StreamEvent::ContentBlockStop(_)
             | StreamEvent::Ping(_)
             | StreamEvent::Other(_) => EventKind::Meta,
+        }
+    }
+
+    fn in_band_error_class(chunk: &StreamEvent) -> UpstreamErrorClass {
+        match chunk {
+            StreamEvent::Error(event) => match event.error.kind.as_str() {
+                "overloaded_error" => UpstreamErrorClass::Overloaded,
+                "rate_limit_error" => UpstreamErrorClass::RateLimited,
+                _ => UpstreamErrorClass::Server,
+            },
+            _ => UpstreamErrorClass::Server,
         }
     }
 
@@ -266,6 +278,15 @@ impl CallEndpoint for MessagesEndpoint {
             }
             other => Some(other),
         }
+    }
+
+    fn ends_text(chunk: &StreamEvent) -> bool {
+        matches!(
+            chunk,
+            StreamEvent::ContentBlockStop(_)
+                | StreamEvent::MessageDelta(_)
+                | StreamEvent::MessageStop(_)
+        )
     }
 
     fn text_chunk(_: Option<&Identity>, text: &str) -> Option<StreamEvent> {

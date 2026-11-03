@@ -11,12 +11,21 @@
 //! of a real compat adapter. Real-byte stream replays are Part B.
 
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use litellm_app::inference::{Seam, SeamOutput};
+use futures_util::StreamExt;
+
+use litellm_app::inference::{
+    CallEndpoint, ChatEndpoint, ClientStream, MessagesEndpoint, Seam, SeamOutput,
+};
 use litellm_domain::admission::models::ModelGroupKind;
-use litellm_domain::billing::{PartialReason, SettlementBasis};
+use litellm_domain::billing::{BillingEvent, PartialReason, SettlementBasis};
+use litellm_domain::controls::rules::Capability;
 use litellm_domain::ids::ModelGroupId;
+use litellm_domain::router::continuation::DeltaFacts;
 use litellm_domain::router::policy::RoutingPolicy;
+use litellm_domain::router::policy::{ClientCredentials, ClientCredentialsMode, DeploymentParams};
 use litellm_test_suite::faults::{Fault, FaultProxy};
 use litellm_test_suite::tenant::GroupPolicy;
 use serde_json::{Value, json};
@@ -26,8 +35,8 @@ use super::rig::{
     usage_chunk,
 };
 use super::stream::{
-    DONE, all_frames, basis_of, body_of, evidence_of, messages_stream, overloaded, quick, streamed,
-    tokens, usage_of, written,
+    DONE, all_frames, basis_of, body_of, evidence_of, messages_stream, overloaded, quick,
+    settled_operations, streamed, tokens, usage_of, written,
 };
 use crate::app::admission::e2e::{Setup, policy, rates};
 use crate::support::bounded;
@@ -717,4 +726,671 @@ async fn messages_continuation_stitches_one_message() {
         rig.close().await;
     })
     .await;
+}
+
+fn cut_again(text: &str) -> Vec<Scripted> {
+    vec![
+        piece("cont-9", 99, json!({"role": "assistant", "content": ""})),
+        piece("cont-9", 99, json!({"content": text})),
+        Scripted::Fail(overloaded()),
+    ]
+}
+
+fn refused() -> litellm_ports::provider::UpstreamError {
+    litellm_ports::provider::UpstreamError {
+        class: litellm_domain::router::UpstreamErrorClass::Connection,
+        status: None,
+        provider_code: None,
+        retry_after: None,
+        sent: false,
+    }
+}
+
+async fn calls_reach(rig: &Rig, calls: usize) {
+    for _ in 0..200 {
+        if rig.stub.calls.load(Ordering::SeqCst) >= calls {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the upstream was not called {calls} times in time");
+}
+
+fn partial_items(rig: &Rig) -> usize {
+    written(rig)
+        .iter()
+        .filter(|item| basis_of(item) == SettlementBasis::PartialEvidence)
+        .count()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_stream_is_continued_at_most_twice() {
+    bounded(async {
+        let mut rig = Rig::open("cont_limit", Setup::default()).await;
+        stub_group(&rig, "again", continuing(|_| {}), 4, PREFILL_MODEL).await;
+        rig.publish().await;
+        rig.stub.scripts.lock().unwrap().extend([
+            cut_after("a b"),
+            cut_again("c"),
+            cut_again("d"),
+            answer(&["never"], 30, 2),
+        ]);
+        let response = rig.call(streamed("again"), &[]).await.unwrap();
+        let frames = all_frames(body_of(response)).await;
+        assert!(ends_in_error(&frames), "{frames:?}");
+        assert_eq!(text_of(&payloads(&frames)), "a bcd");
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 3);
+        let items = written(&rig);
+        assert_eq!(items.len(), 3);
+        assert_eq!(partial_items(&rig), 3, "every cut attempt is settled");
+        assert_eq!(rig.stack.in_state("dispatched").await, 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_cut_deployment_is_not_returned_to() {
+    bounded(async {
+        let mut rig = Rig::open("cont_pingpong", Setup::default()).await;
+        stub_group(&rig, "pair", continuing(|_| {}), 2, PREFILL_MODEL).await;
+        rig.publish().await;
+        rig.stub.scripts.lock().unwrap().extend([
+            cut_after("a b"),
+            cut_again("c"),
+            answer(&["x"], 30, 2),
+        ]);
+        let response = rig.call(streamed("pair"), &[]).await.unwrap();
+        let frames = all_frames(body_of(response)).await;
+        assert!(ends_in_error(&frames), "{frames:?}");
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            2,
+            "the deployment the stream was first cut on is not tried again"
+        );
+        assert_eq!(rig.stack.in_state("dispatched").await, 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_spent_request_budget_is_not_continued() {
+    bounded(async {
+        let mut rig = Rig::open("cont_budget", Setup::default()).await;
+        let policy = continuing(|routing| {
+            routing.timeouts.timeouts.ttft = Duration::from_millis(300);
+            routing.timeouts.max_retries = 0;
+        });
+        stub_group(&rig, "slow", policy, 2, PREFILL_MODEL).await;
+        rig.publish().await;
+        rig.stub.scripts.lock().unwrap().push_back(vec![
+            piece("stub-1", 1, json!({"role": "assistant", "content": ""})),
+            piece("stub-1", 1, json!({"content": "Hello wor"})),
+            Scripted::Pause(Duration::from_millis(600)),
+            Scripted::Fail(overloaded()),
+        ]);
+        let response = rig.call(streamed("slow"), &[]).await.unwrap();
+        let frames = all_frames(body_of(response)).await;
+        assert!(ends_in_error(&frames), "{frames:?}");
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            1,
+            "a stream that outlived the request budget is not continued"
+        );
+        assert_eq!(rig.plans.lock().unwrap().len(), 1);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_continuation_that_fails_before_its_commit_point_is_settled_and_the_next_one_tried() {
+    bounded(async {
+        let mut rig = Rig::open("cont_precommit", Setup::default()).await;
+        stub_group(&rig, "three", continuing(|_| {}), 3, PREFILL_MODEL).await;
+        rig.publish().await;
+        rig.stub.scripts.lock().unwrap().extend([
+            cut_after("Hello wor"),
+            vec![Scripted::Fail(refused())],
+            answer(&["Hello wor", "ld"], 30, 5),
+        ]);
+        let response = rig.call(streamed("three"), &[]).await.unwrap();
+        let request = response.headers.request_id;
+        let frames = all_frames(body_of(response)).await;
+        assert!(frames.iter().any(|frame| frame == DONE), "{frames:?}");
+        assert_eq!(text_of(&payloads(&frames)), "Hello world");
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 3);
+        let items = written(&rig);
+        assert_eq!(items.len(), 3);
+        assert_eq!(basis_of(&items[0]), SettlementBasis::PartialEvidence);
+        assert!(
+            matches!(items[1].event, BillingEvent::SettleNotInvoked),
+            "a continuation that never reached the upstream is its own operation, not invoked: {:?}",
+            items[1].event
+        );
+        assert_eq!(basis_of(&items[2]), SettlementBasis::Authoritative);
+        assert_ne!(items[1].op, items[2].op);
+        assert_eq!(rig.attempts(request).await, (3, 2));
+        assert_eq!(rig.stack.in_state("dispatched").await, 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn text_the_seam_holds_goes_out_before_the_finish_chunk() {
+    bounded(async {
+        let mut rig = Rig::open("cont_flush", Setup::default()).await;
+        stub_group(&rig, "held", continuing(|_| {}), 2, PREFILL_MODEL).await;
+        rig.publish().await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .extend([cut_after("Hello world"), answer(&["Hel"], 30, 3)]);
+        let response = rig.call(streamed("held"), &[]).await.unwrap();
+        let frames = all_frames(body_of(response)).await;
+        let chunks = payloads(&frames);
+        let text_at = chunks
+            .iter()
+            .position(|chunk| {
+                chunk["choices"][0]["delta"]["content"] == "Hel"
+                    && chunk["choices"][0]["delta"].get("role").is_none()
+            })
+            .unwrap_or_else(|| panic!("the held text is sent: {frames:?}"));
+        let finish_at = chunks
+            .iter()
+            .position(|chunk| chunk["choices"][0]["finish_reason"] == "stop")
+            .unwrap();
+        assert!(text_at < finish_at, "{frames:?}");
+        assert_eq!(frames.last().unwrap(), DONE);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_client_gone_before_the_continuation_opens_is_not_served() {
+    bounded(async {
+        let mut rig = Rig::open("cont_gone_early", Setup::default()).await;
+        stub_group(&rig, "left", continuing(|_| {}), 2, PREFILL_MODEL).await;
+        rig.publish().await;
+        let slot: Arc<Mutex<Option<ClientStream>>> = Arc::default();
+        let leaving = Arc::clone(&slot);
+        rig.stub.scripts.lock().unwrap().push_back(vec![
+            piece("stub-1", 1, json!({"role": "assistant", "content": ""})),
+            piece("stub-1", 1, json!({"content": "Hello wor"})),
+            Scripted::Pause(Duration::from_millis(300)),
+            Scripted::Hook(Box::new(move || {
+                drop(leaving.lock().unwrap().take());
+            })),
+            Scripted::Fail(overloaded()),
+        ]);
+        let response = rig.call(streamed("left"), &[]).await.unwrap();
+        *slot.lock().unwrap() = Some(body_of(response));
+        settled_operations(&rig, 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            rig.plans.lock().unwrap().len(),
+            1,
+            "nothing is admitted for a client that left"
+        );
+        assert_eq!(partial_items(&rig), 1);
+        assert_eq!(rig.stack.in_state("dispatched").await, 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_client_that_leaves_while_the_continuation_opens_stops_it() {
+    bounded(async {
+        let mut rig = Rig::open("cont_gone_open", Setup::default()).await;
+        stub_group(&rig, "leaves", continuing(|_| {}), 3, PREFILL_MODEL).await;
+        rig.publish().await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .extend([cut_after("Hello wor"), vec![Scripted::Stall]]);
+        let response = rig.call(streamed("leaves"), &[]).await.unwrap();
+        let mut body = body_of(response);
+        calls_reach(&rig, 2).await;
+        drop(body.next().await);
+        drop(body);
+        settled_operations(&rig, 2).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            2,
+            "no third deployment is tried for a client that left"
+        );
+        assert_eq!(rig.stack.in_state("dispatched").await, 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_adapter_that_declares_no_prefill_is_not_a_continuation_target() {
+    bounded(async {
+        let mut rig = Rig::open("cont_adapter", Setup::default()).await;
+        stub_group(&rig, "plain", continuing(|_| {}), 2, PREFILL_MODEL).await;
+        rig.publish().await;
+        rig.stub.no_prefill.store(true, Ordering::SeqCst);
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .extend([cut_after("Hello wor"), answer(&["Hello wor", "ld"], 30, 5)]);
+        let response = rig.call(streamed("plain"), &[]).await.unwrap();
+        let frames = all_frames(body_of(response)).await;
+        assert!(ends_in_error(&frames), "{frames:?}");
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            1,
+            "the catalog lists the model, the adapter does not encode a prefill"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+async fn hidden_fallback(rig: &Rig, name: &str) -> ModelGroupId {
+    let spare = stub_group(
+        rig,
+        &format!("{name}-spare"),
+        quick(|_| {}),
+        1,
+        PREFILL_MODEL,
+    )
+    .await;
+    stub_group(
+        rig,
+        name,
+        continuing(|routing| routing.fallbacks.generic = vec![spare]),
+        1,
+        PREFILL_MODEL,
+    )
+    .await
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_key_limited_to_other_groups_does_not_continue_in_the_fallback_group() {
+    bounded(async {
+        let setup = |models: &[&str]| Setup {
+            key_models: models.iter().map(|name| (*name).to_owned()).collect(),
+            ..Setup::default()
+        };
+        for (case, models, calls) in [
+            ("cont_allowed_only", ["only"].as_slice(), 1),
+            ("cont_allowed_both", ["only", "only-spare"].as_slice(), 2),
+        ] {
+            let mut rig = Rig::open(case, setup(models)).await;
+            hidden_fallback(&rig, "only").await;
+            rig.publish().await;
+            rig.stub
+                .scripts
+                .lock()
+                .unwrap()
+                .extend([cut_after("Hello wor"), answer(&["Hello wor", "ld"], 30, 5)]);
+            let response = rig.call(streamed("only"), &[]).await.unwrap();
+            all_frames(body_of(response)).await;
+            assert_eq!(rig.stub.calls.load(Ordering::SeqCst), calls, "{models:?}");
+            rig.close().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_pinned_deployment_is_not_left_by_a_continuation() {
+    bounded(async {
+        let mut rig = Rig::open("cont_pin", Setup::default()).await;
+        let spare = stub_group(&rig, "pin-spare", quick(|_| {}), 1, PREFILL_MODEL).await;
+        let group = rig
+            .group(
+                "pinned",
+                ModelGroupKind::Exact,
+                continuing(|routing| routing.fallbacks.generic = vec![spare]),
+            )
+            .await;
+        let pinned = rig
+            .deployment(group, STUB, closed_base(), PREFILL_MODEL)
+            .await;
+        rig.deployment(group, STUB, closed_base(), PREFILL_MODEL)
+            .await;
+        rig.publish().await;
+        rig.caps.0.lock().unwrap().insert(Capability::DeploymentPin);
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .extend([cut_after("Hello wor"), answer(&["Hello wor", "ld"], 30, 5)]);
+        let mut body = streamed("pinned");
+        body["litellm"] = json!({"deployment_id": pinned.to_string()});
+        let response = rig.call(body, &[]).await.unwrap();
+        let frames = all_frames(body_of(response)).await;
+        assert!(ends_in_error(&frames), "{frames:?}");
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            1,
+            "neither the group's other deployment nor the fallback group takes over"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn request_credentials_are_kept_to_deployments_that_accept_them() {
+    bounded(async {
+        let mut rig = Rig::open("cont_byok", Setup::default()).await;
+        rig.caps.0.lock().unwrap().insert(Capability::ByokRequest);
+        let open = DeploymentParams {
+            clientside_credentials: Some(ClientCredentials {
+                mode: ClientCredentialsMode::ApiKey,
+                allowed_origins: Vec::new(),
+            }),
+            ..DeploymentParams::default()
+        };
+        for (name, spare_params, calls) in [
+            ("spare-open", open.clone(), 2),
+            ("spare-closed", DeploymentParams::default(), 1),
+        ] {
+            let spare = rig
+                .group(
+                    &format!("{name}-spare"),
+                    ModelGroupKind::Exact,
+                    quick(|_| {}),
+                )
+                .await;
+            rig.deployment_with(spare, STUB, closed_base(), PREFILL_MODEL, &spare_params)
+                .await;
+            let group = rig
+                .group(
+                    name,
+                    ModelGroupKind::Exact,
+                    continuing(|routing| routing.fallbacks.generic = vec![spare]),
+                )
+                .await;
+            rig.deployment_with(group, STUB, closed_base(), PREFILL_MODEL, &open)
+                .await;
+            rig.publish().await;
+            let before = rig.stub.calls.load(Ordering::SeqCst);
+            rig.stub
+                .scripts
+                .lock()
+                .unwrap()
+                .extend([cut_after("Hello wor"), answer(&["Hello wor", "ld"], 30, 5)]);
+            let mut body = streamed(name);
+            body["litellm"] = json!({"credentials": {"api_key": "caller-own-key"}});
+            let response = rig.call(body, &[]).await.unwrap();
+            all_frames(body_of(response)).await;
+            assert_eq!(
+                rig.stub.calls.load(Ordering::SeqCst) - before,
+                calls,
+                "{name}"
+            );
+            assert_eq!(rig.stack.in_state("dispatched").await, 0, "{name}");
+        }
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_signature_pins_the_continuation_to_its_provider_family() {
+    bounded(async {
+        use litellm_app::router::provenance::wrap;
+        use litellm_domain::continuity::Provenance;
+        use litellm_domain::router::ContinuityDomain;
+        let mut rig = Rig::open("cont_continuity", Setup::default()).await;
+        let proxy = FaultProxy::start(
+            format!("127.0.0.1:{}", closed_port()).parse().unwrap(),
+            Fault::CaptureThenReset,
+        )
+        .await
+        .unwrap();
+        let foreign = rig
+            .group("foreign", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        rig.deployment(
+            foreign,
+            "mistral",
+            base_of(proxy.addr()),
+            "mistral-code-latest",
+        )
+        .await;
+        stub_group(
+            &rig,
+            "own",
+            continuing(|routing| routing.fallbacks.generic = vec![foreign]),
+            1,
+            PREFILL_MODEL,
+        )
+        .await;
+        rig.publish().await;
+        let wrapped = wrap(
+            &*rig.sealer,
+            &Provenance {
+                domain: ContinuityDomain::ProviderFamily(STUB.to_owned()),
+                team: rig.stack.fx.team,
+                issued_at_ms: 1_762_000_000_000,
+            },
+            "raw-signature",
+        );
+        let with_signature = |signature: Option<&str>| {
+            let mut assistant = json!({"role": "assistant", "content": "thought"});
+            if let Some(signature) = signature {
+                assistant["thinking_blocks"] =
+                    json!([{"type": "thinking", "thinking": "x", "signature": signature}]);
+            }
+            json!({"model": "own", "stream": true, "messages": [
+                {"role": "user", "content": "hi"}, assistant,
+                {"role": "user", "content": "go on"}]})
+        };
+        for (signature, captured) in [(Some(wrapped.as_str()), 0), (None, 1)] {
+            rig.stub
+                .scripts
+                .lock()
+                .unwrap()
+                .push_back(cut_after("Hello wor"));
+            let response = rig.call(with_signature(signature), &[]).await.unwrap();
+            all_frames(body_of(response)).await;
+            assert_eq!(
+                proxy.captured_requests().len(),
+                captured,
+                "signature: {signature:?}"
+            );
+        }
+        rig.close().await;
+    })
+    .await;
+}
+
+fn chat_chunk(delta: Value) -> litellm_protocol::chat::Chunk {
+    serde_json::from_value(json!({
+        "id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m",
+        "choices": [{"index": 0, "delta": delta}],
+    }))
+    .unwrap()
+}
+
+fn only(set: impl FnOnce(&mut DeltaFacts)) -> DeltaFacts {
+    let mut facts = DeltaFacts::default();
+    set(&mut facts);
+    facts
+}
+
+#[test]
+fn chat_deltas_report_each_kind_of_non_text_content() {
+    let rows: Vec<(Value, DeltaFacts)> = vec![
+        (
+            json!({"tool_calls": [{"index": 0, "id": "c", "type": "function",
+                                   "function": {"name": "f", "arguments": ""}}]}),
+            only(|facts| facts.tool_call = true),
+        ),
+        (
+            json!({"function_call": {"name": "f", "arguments": ""}}),
+            only(|facts| facts.tool_call = true),
+        ),
+        (
+            json!({"reasoning_content": "thinking"}),
+            only(|facts| facts.reasoning = true),
+        ),
+        (
+            json!({"thinking_blocks": [{"type": "thinking", "thinking": "x", "signature": "s"}]}),
+            only(|facts| facts.reasoning = true),
+        ),
+        (
+            json!({"reasoning_items": [{"id": "r"}]}),
+            only(|facts| facts.reasoning = true),
+        ),
+        (
+            json!({"audio": {"data": "AAAA"}}),
+            only(|facts| facts.audio = true),
+        ),
+        (
+            json!({"images": [{"type": "image_url"}]}),
+            only(|facts| facts.image = true),
+        ),
+        (
+            json!({"annotations": [{"type": "url_citation"}]}),
+            only(|facts| facts.annotation = true),
+        ),
+        (json!({"refusal": "no"}), only(|facts| facts.refusal = true)),
+        (json!({"content": "plain text"}), DeltaFacts::default()),
+        (
+            json!({"role": "assistant", "content": "", "audio": null, "annotations": null,
+                   "tool_calls": [], "refusal": null}),
+            DeltaFacts::default(),
+        ),
+    ];
+    for (delta, expected) in rows {
+        assert_eq!(
+            ChatEndpoint::delta_facts(&chat_chunk(delta.clone())),
+            expected,
+            "{delta}"
+        );
+    }
+}
+
+fn event(value: Value) -> litellm_protocol::messages::StreamEvent {
+    serde_json::from_value(value).unwrap()
+}
+
+fn block_start(block: Value) -> litellm_protocol::messages::StreamEvent {
+    event(json!({"type": "content_block_start", "index": 1, "content_block": block}))
+}
+
+fn block_delta(delta: Value) -> litellm_protocol::messages::StreamEvent {
+    event(json!({"type": "content_block_delta", "index": 1, "delta": delta}))
+}
+
+#[test]
+fn messages_events_report_each_kind_of_non_text_content() {
+    let rows: Vec<(litellm_protocol::messages::StreamEvent, DeltaFacts)> = vec![
+        (
+            block_start(json!({"type": "tool_use", "id": "t", "name": "f", "input": {}})),
+            only(|facts| facts.tool_call = true),
+        ),
+        (
+            block_start(
+                json!({"type": "server_tool_use", "id": "s", "name": "web_search", "input": {}}),
+            ),
+            only(|facts| facts.tool_call = true),
+        ),
+        (
+            block_start(json!({"type": "thinking", "thinking": "", "signature": ""})),
+            only(|facts| facts.reasoning = true),
+        ),
+        (
+            block_start(json!({"type": "redacted_thinking", "data": "x"})),
+            only(|facts| facts.reasoning = true),
+        ),
+        (
+            block_start(
+                json!({"type": "web_search_tool_result", "tool_use_id": "s", "content": []}),
+            ),
+            only(|facts| facts.other_block = true),
+        ),
+        (
+            block_delta(json!({"type": "input_json_delta", "partial_json": "{"})),
+            only(|facts| facts.tool_call = true),
+        ),
+        (
+            block_delta(json!({"type": "thinking_delta", "thinking": "x"})),
+            only(|facts| facts.reasoning = true),
+        ),
+        (
+            block_delta(json!({"type": "signature_delta", "signature": "s"})),
+            only(|facts| facts.reasoning = true),
+        ),
+        (
+            block_delta(json!({"type": "citations_delta", "citation": {"type": "char_location"}})),
+            only(|facts| facts.annotation = true),
+        ),
+        (
+            block_delta(json!({"type": "text_delta", "text": "plain"})),
+            DeltaFacts::default(),
+        ),
+        (
+            block_start(json!({"type": "text", "text": ""})),
+            DeltaFacts::default(),
+        ),
+    ];
+    for (chunk, expected) in rows {
+        assert_eq!(
+            MessagesEndpoint::delta_facts(&chunk),
+            expected,
+            "{}",
+            serde_json::to_string(&chunk).unwrap()
+        );
+    }
+}
+
+fn messages_request(extra: Value) -> litellm_protocol::messages::Request {
+    let mut body = json!({"model": "m", "max_tokens": 64,
+                          "messages": [{"role": "user", "content": "hi"}]});
+    body.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    serde_json::from_value(body).unwrap()
+}
+
+#[test]
+fn a_messages_request_that_shapes_its_output_cannot_be_continued() {
+    for (extra, constrains) in [
+        (json!({}), false),
+        (json!({"tool_choice": {"type": "auto"}}), false),
+        (json!({"tool_choice": {"type": "any"}}), true),
+        (json!({"tool_choice": {"type": "tool", "name": "f"}}), true),
+        (
+            json!({"thinking": {"type": "enabled", "budget_tokens": 1024}}),
+            true,
+        ),
+        (json!({"thinking": {"type": "disabled"}}), false),
+        (json!({"output_config": {"effort": "low"}}), true),
+    ] {
+        assert_eq!(
+            MessagesEndpoint::constrains_output(&messages_request(extra.clone())),
+            constrains,
+            "{extra}"
+        );
+    }
 }

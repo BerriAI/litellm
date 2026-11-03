@@ -20,6 +20,7 @@ use litellm_domain::admission::headers::RateLimitHeaders;
 use litellm_domain::controls::MockControls;
 use litellm_domain::ids::{DeploymentId, RequestId};
 use litellm_domain::money::Money;
+use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::commit::EventKind;
 use litellm_domain::router::continuation::DeltaFacts;
 use litellm_ports::provider::{Call, CallResult, FrozenBody, Protocol, ProviderPorts};
@@ -99,6 +100,12 @@ pub trait CallEndpoint: Send + Sync + 'static {
     /// The chunk without the usage the client did not ask for; `None` when nothing is left of it.
     fn strip_usage(chunk: Self::Chunk) -> Option<Self::Chunk>;
 
+    /// The class of the failure an in-band error event stands for; chunks that are not errors do
+    /// not matter.
+    fn in_band_error_class(_chunk: &Self::Chunk) -> UpstreamErrorClass {
+        UpstreamErrorClass::Server
+    }
+
     /// What a chunk carries besides answer text (D46).
     fn delta_facts(_chunk: &Self::Chunk) -> DeltaFacts {
         DeltaFacts::default()
@@ -132,6 +139,12 @@ pub trait CallEndpoint: Send + Sync + 'static {
     /// the earlier attempts'. `None` when nothing is left of it.
     fn join(chunk: Self::Chunk, _join: &mut Join) -> Option<Self::Chunk> {
         Some(chunk)
+    }
+
+    /// Whether a chunk closes the answer text (a finish reason, the end of a content block), so
+    /// that text a seam still holds goes out before it.
+    fn ends_text(_chunk: &Self::Chunk) -> bool {
+        false
     }
 
     /// A chunk carrying `text` into the stream, for text a finished continuation still held.

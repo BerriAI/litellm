@@ -39,11 +39,17 @@ pub fn disqualifying(delta: &DeltaFacts) -> bool {
         || delta.other_block
 }
 
+/// How many times one stream may be continued; each continuation is another attempt at the
+/// upstream, and a stream cut again and again is not worth following.
+pub const MAX_CONTINUATIONS: u8 = 2;
+
 /// The facts of the call a continuation is judged on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContinuationContext {
     /// The group's `mid_stream_continuation`.
     pub enabled: bool,
+    /// The continuations this stream has had already.
+    pub continuations: u8,
     pub error_class: UpstreamErrorClass,
     /// The request shapes its output: several choices, structured output, a forced tool, merged
     /// reasoning.
@@ -65,6 +71,9 @@ pub fn eligible(e: &Emitted, cx: &ContinuationContext) -> Result<(), NotContinue
     let refuse = |reason| Err(NotContinued { reason });
     if !cx.enabled {
         return refuse("disabled");
+    }
+    if cx.continuations >= MAX_CONTINUATIONS {
+        return refuse("continuation_limit");
     }
     if e.text.is_empty() {
         return refuse("nothing_emitted");
