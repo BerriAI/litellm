@@ -22,7 +22,7 @@ pub const REDACTED: &str = "<redacted>";
 const NON_UTF8: &str = "<non-utf8>";
 
 /// Header names whose values are credentials or account identifiers (lowercase).
-const SENSITIVE_HEADERS: [&str; 12] = [
+const SENSITIVE_HEADERS: [&str; 13] = [
     "authorization",
     "proxy-authorization",
     "cookie",
@@ -35,6 +35,7 @@ const SENSITIVE_HEADERS: [&str; 12] = [
     "ocp-apim-subscription-key",
     "openai-organization",
     "openai-project",
+    "anthropic-organization-id",
 ];
 
 /// URL query parameter names whose values are credentials (compared case-insensitively).
@@ -49,6 +50,9 @@ const SENSITIVE_QUERY: [&str; 9] = [
     "x-amz-signature",
     "x-amz-security-token",
 ];
+
+/// Form and multipart field names redacted besides the query names (compared case-insensitively).
+const SENSITIVE_FORM_EXTRA: [&str; 4] = ["client_secret", "refresh_token", "assertion", "password"];
 
 const FRAME_HEADER_LEN: usize = 12;
 
@@ -314,12 +318,15 @@ impl AttemptRecording {
         headers: &http::HeaderMap,
         body: &[u8],
     ) -> RecordedRequest {
+        let content_type = headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok());
         RecordedRequest {
             method: method.as_str().to_owned(),
             path: url.path().to_owned(),
             query: redact_query(url),
             headers: redact_headers(headers),
-            body: RecordedBody::canonical(body),
+            body: RecordedBody::canonical(&redact_body(content_type, body)),
         }
     }
 
@@ -465,4 +472,110 @@ where
             }
         },
     )
+}
+
+fn is_sensitive_field(name: &str) -> bool {
+    is_sensitive_query(name)
+        || SENSITIVE_FORM_EXTRA
+            .iter()
+            .any(|sensitive| sensitive.eq_ignore_ascii_case(name))
+}
+
+/// Redacts the credential fields of a form or multipart request body by field name (text parts
+/// only; file parts are kept). Any other body is returned unchanged. Capture and replay both
+/// apply this before comparing, so a recorded credential never has to match.
+pub fn redact_body(content_type: Option<&str>, body: &[u8]) -> Vec<u8> {
+    let Some(content_type) = content_type else {
+        return body.to_vec();
+    };
+    let lowered = content_type.to_ascii_lowercase();
+    if lowered.starts_with("application/x-www-form-urlencoded") {
+        return redact_form(body);
+    }
+    match multipart_boundary(content_type) {
+        Some(boundary) if lowered.starts_with("multipart/form-data") => {
+            redact_multipart(body, &boundary)
+        }
+        _ => body.to_vec(),
+    }
+}
+
+fn redact_form(body: &[u8]) -> Vec<u8> {
+    let mut out = url::form_urlencoded::Serializer::new(String::new());
+    for (name, value) in url::form_urlencoded::parse(body) {
+        let shown = if is_sensitive_field(&name) {
+            REDACTED
+        } else {
+            &value
+        };
+        out.append_pair(&name, shown);
+    }
+    out.finish().into_bytes()
+}
+
+fn multipart_boundary(content_type: &str) -> Option<String> {
+    content_type.split(';').skip(1).find_map(|param| {
+        let (name, value) = param.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("boundary")
+            .then(|| value.trim().trim_matches('"').to_owned())
+    })
+}
+
+fn split_on<'a>(bytes: &'a [u8], delimiter: &[u8]) -> Vec<&'a [u8]> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut at = 0;
+    while let Some(window) = bytes.get(at..at + delimiter.len()) {
+        if window == delimiter {
+            parts.extend(bytes.get(start..at));
+            at += delimiter.len();
+            start = at;
+        } else {
+            at += 1;
+        }
+    }
+    parts.extend(bytes.get(start..));
+    parts
+}
+
+fn redact_multipart(body: &[u8], boundary: &str) -> Vec<u8> {
+    let delimiter = format!("--{boundary}").into_bytes();
+    let mut out = Vec::with_capacity(body.len());
+    for (index, part) in split_on(body, &delimiter).into_iter().enumerate() {
+        if index == 0 {
+            out.extend_from_slice(part);
+        } else {
+            out.extend_from_slice(&delimiter);
+            out.extend_from_slice(&redact_part(part));
+        }
+    }
+    out
+}
+
+/// One multipart part (`\r\n<headers>\r\n\r\n<content>\r\n`): a text part named like a
+/// credential field gets its content replaced.
+fn redact_part(part: &[u8]) -> Vec<u8> {
+    let Some(split) = part.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return part.to_vec();
+    };
+    let (Some(headers), Some(content)) = (part.get(..split), part.get(split + 4..)) else {
+        return part.to_vec();
+    };
+    let head = String::from_utf8_lossy(headers);
+    let is_file = head.to_ascii_lowercase().contains("filename=");
+    let field = head
+        .split(';')
+        .find_map(|param| param.trim().strip_prefix("name="))
+        .map(|name| name.trim_matches('"'));
+    if is_file || !field.is_some_and(is_sensitive_field) {
+        return part.to_vec();
+    }
+    let mut out = headers.to_vec();
+    out.extend_from_slice(b"\r\n\r\n");
+    out.extend_from_slice(REDACTED.as_bytes());
+    if content.ends_with(b"\r\n") {
+        out.extend_from_slice(b"\r\n");
+    }
+    out
 }

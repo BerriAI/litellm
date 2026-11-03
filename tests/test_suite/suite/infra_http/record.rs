@@ -119,3 +119,146 @@ async fn frames_recorded_with_offsets() {
     let span = frames[CHUNK_COUNT - 1].offset_us - frames[0].offset_us;
     assert!(span >= 100_000, "offsets span only {span} us");
 }
+
+const SENSITIVE_REQUEST_HEADERS: [&str; 12] = [
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+    "x-amz-security-token",
+    "x-auth-token",
+    "ocp-apim-subscription-key",
+    "openai-organization",
+    "openai-project",
+    "anthropic-organization-id",
+];
+
+async fn record_get(path_and_query: &str, headers: &[(&str, &str)]) -> (String, ExchangeRecord) {
+    let dir = dist_dir(&format!(
+        "record_get_{}",
+        Ulid::new().to_string().to_lowercase()
+    ))
+    .unwrap();
+    let fixture = HttpFixture::start(None).await.unwrap();
+    let recorder = ExchangeRecorder::new(RecordConfig { dir: dir.clone() });
+    let tag = tag();
+    let mut req = http::Request::get(format!(
+        "http://127.0.0.1:{}{path_and_query}",
+        fixture.port()
+    ));
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    record_call(
+        &loopback_client().unwrap(),
+        &recorder,
+        tag.clone(),
+        req.body(Bytes::new()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let text = std::fs::read_to_string(exchange_path(&dir, &tag, "json")).unwrap();
+    let record = serde_json::from_str(&text).unwrap();
+    (text, record)
+}
+
+#[tokio::test]
+async fn every_sensitive_request_header_is_redacted() {
+    let headers: Vec<(&str, String)> = SENSITIVE_REQUEST_HEADERS
+        .iter()
+        .map(|name| (*name, format!("secret-for-{name}-zz9")))
+        .collect();
+    let borrowed: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+    let (text, record) = record_get("/", &borrowed).await;
+    for (name, value) in &headers {
+        assert!(!text.contains(value.as_str()), "{name} leaked");
+        let stored = record.request.headers.iter().find(|(n, _)| n == name);
+        assert_eq!(stored.map(|(_, v)| v.as_str()), Some(REDACTED), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn sensitive_response_headers_are_redacted() {
+    let (text, record) = record_get("/set-cookie", &[]).await;
+    assert!(!text.contains("resp-secret-eee555"));
+    assert!(!text.contains("resp-org-secret-fff666"));
+    let headers = record.response.unwrap().headers;
+    for name in ["set-cookie", "anthropic-organization-id"] {
+        let stored = headers.iter().find(|(n, _)| n == name);
+        assert_eq!(stored.map(|(_, v)| v.as_str()), Some(REDACTED), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn query_names_are_redacted_case_insensitively() {
+    let (text, record) =
+        record_get("/?KEY=upper-secret-1&Api_Key=mixed-secret-2&keep=v", &[]).await;
+    assert!(!text.contains("upper-secret-1") && !text.contains("mixed-secret-2"));
+    assert_eq!(
+        record.request.query,
+        vec![
+            ("KEY".to_owned(), REDACTED.to_owned()),
+            ("Api_Key".to_owned(), REDACTED.to_owned()),
+            ("keep".to_owned(), "v".to_owned()),
+        ]
+    );
+}
+
+async fn record_post(content_type: &str, body: Vec<u8>) -> (String, ExchangeRecord) {
+    let dir = dist_dir(&format!(
+        "record_post_{}",
+        Ulid::new().to_string().to_lowercase()
+    ))
+    .unwrap();
+    let fixture = HttpFixture::start(None).await.unwrap();
+    let recorder = ExchangeRecorder::new(RecordConfig { dir: dir.clone() });
+    let tag = tag();
+    let req = http::Request::post(format!("http://127.0.0.1:{}/echo", fixture.port()))
+        .header("content-type", content_type)
+        .body(Bytes::from(body))
+        .unwrap();
+    record_call(&loopback_client().unwrap(), &recorder, tag.clone(), req)
+        .await
+        .unwrap();
+    let text = std::fs::read_to_string(exchange_path(&dir, &tag, "json")).unwrap();
+    let record = serde_json::from_str(&text).unwrap();
+    (text, record)
+}
+
+#[tokio::test]
+async fn form_credentials_are_redacted_by_field_name() {
+    let body = "grant_type=refresh_token&client_secret=form-secret-a1&refresh_token=form-secret-b2\
+                &assertion=form-secret-c3&password=form-secret-d4&scope=read"
+        .as_bytes()
+        .to_vec();
+    let (text, record) = record_post("application/x-www-form-urlencoded", body).await;
+    for secret in [
+        "form-secret-a1",
+        "form-secret-b2",
+        "form-secret-c3",
+        "form-secret-d4",
+    ] {
+        assert!(!text.contains(secret), "{secret} leaked");
+    }
+    let stored = record.request.body.content.as_str().unwrap().to_owned();
+    assert!(stored.contains("grant_type=refresh_token") && stored.contains("scope=read"));
+    assert!(stored.contains("client_secret=%3Credacted%3E"));
+}
+
+#[tokio::test]
+async fn multipart_text_parts_are_redacted_and_file_parts_kept() {
+    let body = "--BOUND\r\nContent-Disposition: form-data; name=\"client_secret\"\r\n\r\nmulti-secret-z9\r\n\
+                --BOUND\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nfine-tune\r\n\
+                --BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nFILEBYTES\r\n\
+                --BOUND--\r\n"
+        .as_bytes()
+        .to_vec();
+    let (text, record) = record_post("multipart/form-data; boundary=BOUND", body).await;
+    assert!(!text.contains("multi-secret-z9"));
+    let stored = record.request.body.content.as_str().unwrap().to_owned();
+    assert!(stored.contains("fine-tune") && stored.contains("FILEBYTES"));
+    assert!(stored.contains(&format!("name=\"client_secret\"\r\n\r\n{REDACTED}\r\n")));
+    assert!(stored.ends_with("--BOUND--\r\n"));
+}

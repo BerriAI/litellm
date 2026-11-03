@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ::xtask::replay::{ImportArgs, import};
 use bytes::Bytes;
@@ -127,7 +129,13 @@ async fn recorded_stream_frames_replay_in_order() {
         .body(Bytes::new())
         .unwrap();
     let sample = record_sample("replay_stream", req).await;
-    assert_eq!(sample.exchanges[0].frames.len(), CHUNK_COUNT);
+    let recorded: Vec<u8> = sample.exchanges[0]
+        .frames
+        .iter()
+        .flat_map(|f| f.bytes.to_vec())
+        .collect();
+    let expected: Vec<u8> = (0..CHUNK_COUNT).flat_map(|i| chunk(i).to_vec()).collect();
+    assert_eq!(recorded, expected);
     let upstream = ReplayUpstream::start(&sample).await.unwrap();
 
     let req = http::Request::get(format!("{}/chunks", upstream.base_url))
@@ -308,4 +316,125 @@ terminal = "message_stop"
     };
     assert!(compare(&expect, &observed).iter().all(|m| m.field == "F9"));
     assert!(!compare(&expect, &observed).is_empty());
+}
+
+async fn send_with(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    content_type: Option<&str>,
+    body: &'static str,
+) -> u16 {
+    let mut req = http::Request::builder()
+        .method(method)
+        .uri(format!("{base_url}{path}"));
+    if let Some(content_type) = content_type {
+        req = req.header("content-type", content_type);
+    }
+    let response = loopback_client()
+        .unwrap()
+        .send(req.body(Bytes::from(body)).unwrap())
+        .await
+        .unwrap();
+    response.status.as_u16()
+}
+
+#[tokio::test]
+async fn method_and_path_are_part_of_the_match() {
+    let fixture = HttpFixture::start(None).await.unwrap();
+    let sample = record_sample(
+        "replay_method_path",
+        echo_request(fixture.port(), RECORDED_BODY),
+    )
+    .await;
+    let upstream = ReplayUpstream::start(&sample).await.unwrap();
+
+    assert_eq!(
+        send_with(&upstream.base_url, "PUT", "/echo", None, RECORDED_BODY).await,
+        501
+    );
+    assert_eq!(
+        send_with(&upstream.base_url, "POST", "/other", None, RECORDED_BODY).await,
+        501
+    );
+    assert_eq!(
+        send_with(&upstream.base_url, "POST", "/echo", None, RECORDED_BODY).await,
+        200
+    );
+    let failure = upstream.finish().unwrap_err();
+    assert_eq!(
+        failure.unmatched,
+        vec!["PUT /echo".to_owned(), "POST /other".to_owned()]
+    );
+    assert!(failure.unused.is_empty());
+}
+
+#[tokio::test]
+async fn replay_applies_the_capture_redaction_to_the_incoming_body() {
+    let fixture = HttpFixture::start(None).await.unwrap();
+    let form = "application/x-www-form-urlencoded";
+    let req = http::Request::post(format!("http://127.0.0.1:{}/echo", fixture.port()))
+        .header("content-type", form)
+        .body(Bytes::from(
+            "grant_type=refresh&client_secret=secret-one-aaa111&scope=a",
+        ))
+        .unwrap();
+    let sample = record_sample("replay_form_redaction", req).await;
+    let upstream = ReplayUpstream::start(&sample).await.unwrap();
+
+    let status = send_with(
+        &upstream.base_url,
+        "POST",
+        "/echo",
+        Some(form),
+        "grant_type=refresh&client_secret=secret-two-bbb222&scope=a",
+    )
+    .await;
+    assert_eq!(status, 200);
+    upstream.finish().unwrap();
+}
+
+#[tokio::test]
+async fn dropping_an_unfinished_replay_fails_the_test() {
+    let fixture = HttpFixture::start(None).await.unwrap();
+    let sample = record_sample(
+        "replay_unfinished",
+        echo_request(fixture.port(), RECORDED_BODY),
+    )
+    .await;
+    let upstream = ReplayUpstream::start(&sample).await.unwrap();
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(upstream)));
+    assert!(dropped.is_err());
+}
+
+#[tokio::test]
+async fn recorded_gaps_are_compressed_but_order_is_kept() {
+    let fixture = Arc::new(HttpFixture::start(None).await.unwrap());
+    let gate = Arc::clone(&fixture);
+    let release = tokio::spawn(async move {
+        for _ in 0..CHUNK_COUNT {
+            gate.release_chunks(1);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    });
+    let req = http::Request::get(format!("http://127.0.0.1:{}/chunks", fixture.port()))
+        .body(Bytes::new())
+        .unwrap();
+    let sample = record_sample("replay_gaps", req).await;
+    release.await.unwrap();
+    let frames = &sample.exchanges[0].frames;
+    let recorded_span = frames.last().unwrap().offset_us - frames.first().unwrap().offset_us;
+    assert!(recorded_span >= 600_000, "recorded span {recorded_span} us");
+    let upstream = ReplayUpstream::start(&sample).await.unwrap();
+
+    let started = Instant::now();
+    let req = http::Request::get(format!("{}/chunks", upstream.base_url))
+        .body(Bytes::new())
+        .unwrap();
+    let response = loopback_client().unwrap().send(req).await.unwrap();
+    let body = response.bytes_limited(1 << 20).await.unwrap();
+    let expected: Vec<u8> = (0..CHUNK_COUNT).flat_map(|i| chunk(i).to_vec()).collect();
+    assert_eq!(body.as_ref(), expected.as_slice());
+    assert!(started.elapsed() < Duration::from_millis(200));
+    upstream.finish().unwrap();
 }
