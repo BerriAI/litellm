@@ -998,7 +998,10 @@ async fn run_evaluates_at_start_every_minute_and_keeps_the_last_evaluation_on_fa
         assert_eq!(handle.load().state, LicenseState::Valid);
 
         fail.store(true, Ordering::SeqCst);
-        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::time::advance(Duration::from_secs(59)).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
         wait_for_loads(&loads, 2).await;
         assert_eq!(handle.load().state, LicenseState::Valid);
         assert_eq!(*generation.borrow(), 1);
@@ -1034,6 +1037,67 @@ async fn unknown_features_and_limits_warn_once_per_evaluation() {
         assert_eq!(logs.text().matches(needle).count(), 2);
         assert!(logs.text().contains("feature_from_the_future"));
         assert!(logs.text().contains("max_widgets"));
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gate_alert_without_a_runtime_is_not_suppressed() {
+    bounded(async {
+        let env = setup("license_gate_no_runtime").await;
+        let feature = FeatureId::UiCustomization;
+        let gate = env.gate.clone();
+        let decision = std::thread::spawn(move || gate.runtime(feature, "console"))
+            .join()
+            .unwrap();
+        assert_eq!(decision, RuntimeDecision::Skip);
+
+        assert_eq!(env.gate.runtime(feature, "console"), RuntimeDecision::Skip);
+        assert_eq!(env.wait_for_alert("license_feature_skipped").await.len(), 1);
+        assert_eq!(env.counters.skipped_total(feature), 2);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_batch_that_failed_midway_replays_its_committed_writes_and_runs_the_rest() {
+    bounded(async {
+        let env = setup("license_batch_partial").await;
+        let first = env.spec(env.pg_now().await + DAY * 100).await;
+        let taken = env.spec(env.pg_now().await + DAY * 100).await;
+        env.import(env.license(&taken)).await;
+        let mut clash = env.spec(env.pg_now().await + DAY * 100).await;
+        clash.id = taken.id;
+        clash.features = vec!["saml_sso"];
+        let batch = [env.license(&first), env.license(&clash)];
+
+        let failed = env.service.import(&env.root, &batch, "partial").await;
+        assert_eq!(failed, Err(LicenseError::Duplicate));
+        assert_eq!(env.license_rows().await, 2);
+
+        sqlx::query!(
+            "DELETE FROM licenses WHERE id = $1",
+            to_uuid(taken.id.ulid())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        let replay = env
+            .service
+            .import(&env.root, &batch, "partial")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            replay.licenses,
+            vec![
+                (first.id, ImportStatus::Inserted),
+                (clash.id, ImportStatus::Inserted)
+            ]
+        );
+        assert_eq!(env.license_rows().await, 2);
         env.close().await;
     })
     .await;
