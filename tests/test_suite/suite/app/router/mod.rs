@@ -1,6 +1,6 @@
 mod affinity;
 mod continuity;
 mod fallback;
-mod fixture;
+pub(crate) mod fixture;
 mod health;
 mod select;

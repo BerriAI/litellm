@@ -7,6 +7,7 @@ pub mod health;
 mod load;
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -469,6 +470,41 @@ impl Router {
     fn now_ms(&self) -> u64 {
         u64::try_from(self.clock.now().as_millisecond()).unwrap_or(0)
     }
+}
+
+/// The response-cache lifetime of `group` for `p`; `None` when `p` may not use the group, its
+/// settings are unavailable, or the group does not cache (§8.5).
+pub fn group_cache_ttl(
+    snapshot: &Snapshot,
+    p: &Principal,
+    group: ModelGroupId,
+) -> Option<NonZeroU32> {
+    find_group(snapshot, p.org, group)
+        .filter(|view| authorized(snapshot, p, view.row))
+        .and_then(|view| view.row.settings.as_ref()?.cache.ttl())
+}
+
+/// Whether `p` may still be served a result produced through `groups` and finally by
+/// `deployment` of `served`: every group is present and authorized for `p` by the rule the
+/// router uses, and the deployment still exists in `served`, is enabled and is visible to `p`
+/// (§8.5).
+pub fn origin_authorized(
+    snapshot: &Snapshot,
+    p: &Principal,
+    groups: &[ModelGroupId],
+    served: ModelGroupId,
+    deployment: DeploymentId,
+) -> bool {
+    let groups_ok = groups.iter().all(|id| {
+        find_group(snapshot, p.org, *id).is_some_and(|view| authorized(snapshot, p, view.row))
+    });
+    groups_ok
+        && find_group(snapshot, p.org, served)
+            .and_then(|view| {
+                view.deployment(deployment)
+                    .map(|row| row.enabled && row.owner_org.is_none_or(|owner| owner == p.org))
+            })
+            .unwrap_or(false)
 }
 
 fn affinity_of<'a>(

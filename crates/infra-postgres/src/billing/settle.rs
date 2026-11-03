@@ -1164,6 +1164,27 @@ fn usage_event(a: &Applied, s: &Settlement) -> Result<UsageEvent, DbError> {
     })
 }
 
+/// The `requested_group_id`, `served_group_id` and `cache_hit` columns of a spend event: set by
+/// a model-group call, empty and false for every other kind of detail.
+fn group_columns(detail: &UsageDetail) -> (Option<Uuid>, Option<Uuid>, bool) {
+    match detail {
+        UsageDetail::Llm {
+            requested_group,
+            served_group,
+            cache_hit,
+            ..
+        } => (
+            Some(to_uuid(requested_group.ulid())),
+            Some(to_uuid(served_group.ulid())),
+            *cache_hit,
+        ),
+        UsageDetail::Service { .. }
+        | UsageDetail::Tool { .. }
+        | UsageDetail::Storage { .. }
+        | UsageDetail::Operation { .. } => (None, None, false),
+    }
+}
+
 /// Column arrays of the operation updates, spend events and resolutions of S3.
 #[derive(Default)]
 struct TransitionColumns {
@@ -1183,6 +1204,9 @@ struct TransitionColumns {
     details: Vec<Value>,
     breakdowns: Vec<Value>,
     statuses: Vec<String>,
+    requested_groups: Vec<Option<Uuid>>,
+    served_groups: Vec<Option<Uuid>>,
+    cache_hits: Vec<bool>,
     rz_ids: Vec<Uuid>,
     rz_ops: Vec<Uuid>,
     rz_decisions: Vec<String>,
@@ -1235,6 +1259,10 @@ impl TransitionColumns {
                 c.breakdowns
                     .push(serde_json::to_value(&s.cost).map_err(persistence)?);
                 c.statuses.push(status_name(s.status).to_owned());
+                let (requested, served, cache_hit) = group_columns(&s.detail);
+                c.requested_groups.push(requested);
+                c.served_groups.push(served);
+                c.cache_hits.push(cache_hit);
             }
             if let Some(r) = &a.resolution {
                 c.rz_ids.push(to_uuid(idgen.ulid()));
@@ -1322,18 +1350,20 @@ async fn write_transitions(
                 team_id, project_id, key_id, user_id, end_user_id, tags, resource_kind,
                 resource_id, deployment_id, provider, charge_policy, settlement_basis, status,
                 catalog_version_id, overrides_revision, cost, price_missing, detail,
-                cost_breakdown, evidence)
+                cost_breakdown, evidence, requested_group_id, served_group_id, cache_hit)
              SELECT u.event_at, u.event_id, u.id, u.request_id, u.attempt_index, u.part_index,
                     u.slot, u.role, u.attached_role, u.origin, u.parent_operation_id,
                     e.parent_request_id, u.org_id, u.team_id, u.project_id, u.key_id, u.user_id,
                     u.end_user_id, u.tags, u.resource_kind, u.resource_id, u.deployment_id,
                     u.provider, u.charge_policy, u.settlement_basis, e.status,
                     u.catalog_version_id, u.overrides_revision, u.settled_amount,
-                    e.price_missing, e.detail, e.cost_breakdown, u.evidence
+                    e.price_missing, e.detail, e.cost_breakdown, u.evidence, e.requested_group,
+                    e.served_group, e.cache_hit
                FROM upd u
                JOIN unnest($14::uuid[], $15::uuid[], $16::bool[], $17::jsonb[], $18::jsonb[],
-                           $19::text[])
-                    AS e(id, parent_request_id, price_missing, detail, cost_breakdown, status)
+                           $19::text[], $48::uuid[], $49::uuid[], $50::bool[])
+                    AS e(id, parent_request_id, price_missing, detail, cost_breakdown, status,
+                         requested_group, served_group, cache_hit)
                  ON e.id = u.id
              RETURNING event_id),
            ru AS (
@@ -1443,7 +1473,10 @@ async fn write_transitions(
         &c.rz_evidence,
         &c.rz_actors,
         &c.rz_before,
-        &c.rz_after
+        &c.rz_after,
+        &c.requested_groups as &[Option<Uuid>],
+        &c.served_groups as &[Option<Uuid>],
+        &c.cache_hits
     )
     .fetch_one(&mut **tx)
     .await
