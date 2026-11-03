@@ -21,7 +21,10 @@ impl CallEndpoint for ChatEndpoint {
     }
 
     fn max_tokens(req: &chat::Request) -> Option<u64> {
-        req.max_completion_tokens.or(req.max_tokens)
+        match (req.max_completion_tokens, req.max_tokens) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn n(req: &chat::Request) -> u32 {
@@ -41,9 +44,12 @@ impl CallEndpoint for ChatEndpoint {
     }
 
     fn set_output_cap(req: &mut chat::Request, cap: u64, param: &str) {
-        if param == "max_completion_tokens" {
+        let completion = param == "max_completion_tokens" || req.max_completion_tokens.is_some();
+        let plain = param != "max_completion_tokens" || req.max_tokens.is_some();
+        if completion {
             req.max_completion_tokens = Some(cap);
-        } else {
+        }
+        if plain {
             req.max_tokens = Some(cap);
         }
     }

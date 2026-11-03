@@ -5,13 +5,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use litellm_app::admission::{AdmissionFailure, AdmissionShape, CallPlan, SettleError, Ticket};
+use litellm_app::admission::{
+    AdmissionFailure, AdmissionShape, CallPlan, SettleError, SettleRetry, Ticket,
+};
 use litellm_app::auth::{Credentials, Principal, RequestContext};
 use litellm_app::cache::{
     Bypass, CacheControls, CacheDecision, CacheRequest, CachedResponse, KeyedControls, MissReason,
@@ -45,7 +47,7 @@ use litellm_infra_secrets::KeyRing;
 use litellm_infra_secrets::provenance::KeyRingSealer;
 use litellm_infra_telemetry::metrics::MetricsRegistry;
 use litellm_infra_tokenizer::{Encoding, TiktokenTokenizer};
-use litellm_ports::billing::{OperationKey, SettleItem, SettleOutcome, Settled};
+use litellm_ports::billing::{BillingError, OperationKey, SettleItem, SettleOutcome, Settled};
 use litellm_ports::clock::RandomDraw;
 use litellm_ports::config::{ConfigScope, DeploymentRow};
 use litellm_ports::health::{HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage};
@@ -108,11 +110,15 @@ impl CredentialResolver for Keys {
         request_key: Option<&'a SecretValue>,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, AppError>> {
         let key = request_key.map_or_else(|| SecretValue::new(PROVIDER_KEY), Clone::clone);
-        Box::pin(std::future::ready(
+        let credentials = if deployment.provider == STUB {
+            Some(ResolvedCredentials::None)
+        } else {
             self.0
                 .get(&deployment.provider)
                 .and_then(|adapter| adapter.credentials_for(None, &key))
-                .ok_or(AppError::Internal("no test credentials")),
+        };
+        Box::pin(std::future::ready(
+            credentials.ok_or(AppError::Internal("no test credentials")),
         ))
     }
 }
@@ -146,7 +152,14 @@ pub(in crate::app) struct CacheSeen {
     pub(in crate::app) influence: BTreeMap<String, String>,
 }
 
-struct SeenCache(Arc<Mutex<Vec<CacheSeen>>>);
+/// A one-slot stand-in for the response cache storage (the real cache is covered by Task 19's
+/// cases): what `store_after_commit` is handed after an applied commit is served on the next
+/// lookup while `reuse` is set.
+struct SeenCache {
+    seen: Arc<Mutex<Vec<CacheSeen>>>,
+    slot: Arc<Mutex<Option<CachedResponse>>>,
+    reuse: Arc<AtomicBool>,
+}
 
 impl CallCache for SeenCache {
     fn lookup<'a>(
@@ -155,7 +168,7 @@ impl CallCache for SeenCache {
         req: CacheRequest<'a>,
         _: &'a CacheControls,
     ) -> BoxFuture<'a, CacheDecision> {
-        self.0
+        self.seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(CacheSeen {
@@ -163,9 +176,21 @@ impl CallCache for SeenCache {
                 controls: req.controls.clone(),
                 influence: req.plugin_influence.clone(),
             });
-        Box::pin(std::future::ready(CacheDecision::Miss(
-            MissReason::NotEnabled,
-        )))
+        let stored = self
+            .slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let decision = match stored {
+            Some(entry) if self.reuse.load(Ordering::SeqCst) => CacheDecision::Hit {
+                served_group: entry.provenance.served_group,
+                deployment: entry.provenance.deployment,
+                provider: STUB.to_owned(),
+                entry: Box::new(entry),
+            },
+            _ => CacheDecision::Miss(MissReason::NotEnabled),
+        };
+        Box::pin(std::future::ready(decision))
     }
 
     fn store_after_commit<'a>(
@@ -173,10 +198,16 @@ impl CallCache for SeenCache {
         _: &'a Principal,
         _: CacheRequest<'a>,
         _: &'a CacheControls,
-        _: &'a CachedResponse,
+        response: &'a CachedResponse,
         commit: BoxFuture<'a, Result<SettleOutcome, AppError>>,
     ) -> BoxFuture<'a, Result<SettleOutcome, AppError>> {
-        commit
+        Box::pin(async move {
+            let outcome = commit.await?;
+            if matches!(outcome, SettleOutcome::Applied { .. }) {
+                *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(response.clone());
+            }
+            Ok(outcome)
+        })
     }
 }
 
@@ -187,6 +218,8 @@ struct Admission {
     plans: Arc<Mutex<Vec<CallPlan>>>,
     delay: Arc<AtomicU64>,
     window: Window,
+    /// How many settlements are answered with `Retry` before the real one runs.
+    retries: Arc<AtomicU64>,
 }
 
 impl CallAdmission for Admission {
@@ -243,6 +276,21 @@ impl CallAdmission for Admission {
         items: Vec<SettleItem>,
         actual_tokens: u64,
     ) -> BoxFuture<'_, Result<Settled, SettleError>> {
+        let injected = self
+            .retries
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if injected {
+            return Box::pin(std::future::ready(Err(SettleError::Retry(Box::new(
+                SettleRetry {
+                    ticket: t,
+                    items,
+                    error: BillingError::Persistence("injected".to_owned()),
+                },
+            )))));
+        }
         self.inner.settle(t, items, actual_tokens)
     }
 
@@ -316,6 +364,10 @@ pub(in crate::app) struct Rig {
     pub(in crate::app) stack: Stack,
     pub(in crate::app) pipe: Pipe,
     pub(in crate::app) svc: Arc<PipelineServices<Api>>,
+    pub(in crate::app) stub: Arc<StubChat>,
+    pub(in crate::app) cache_slot: Arc<Mutex<Option<CachedResponse>>>,
+    pub(in crate::app) cache_reuse: Arc<AtomicBool>,
+    pub(in crate::app) settle_retries: Arc<AtomicU64>,
     pub(in crate::app) sealer: Arc<KeyRingSealer>,
     pub(in crate::app) plans: Arc<Mutex<Vec<CallPlan>>>,
     pub(in crate::app) cache_seen: Arc<Mutex<Vec<CacheSeen>>>,
@@ -379,8 +431,15 @@ impl Rig {
             window: Arc::clone(&affinity_window),
         });
         let clock = Arc::new(SystemClock);
-        let providers =
-            Arc::new(ProviderRegistry::new(IDS.map(|id| adapter(id, &handle).ports())).unwrap());
+        let stub = Arc::new(StubChat::default());
+        let providers = Arc::new(
+            ProviderRegistry::new(
+                IDS.map(|id| adapter(id, &handle).ports())
+                    .into_iter()
+                    .chain([stub.ports()]),
+            )
+            .unwrap(),
+        );
         let router = Arc::new(Router::new(
             handle.clone(),
             Arc::clone(&providers),
@@ -395,6 +454,9 @@ impl Rig {
         let admit_window = Window::default();
         let caps = Arc::new(Caps(Mutex::new(BTreeSet::new())));
         let cache_seen = Arc::new(Mutex::new(Vec::new()));
+        let cache_slot = Arc::new(Mutex::new(None));
+        let cache_reuse = Arc::new(AtomicBool::new(false));
+        let settle_retries = Arc::new(AtomicU64::new(0));
         let sealer = {
             let mut material = [0u8; 32];
             rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut material);
@@ -420,9 +482,14 @@ impl Rig {
                 plans: Arc::clone(&plans),
                 delay: Arc::clone(&admit_delay),
                 window: Arc::clone(&admit_window),
+                retries: Arc::clone(&settle_retries),
             }),
             router,
-            cache: Arc::new(SeenCache(Arc::clone(&cache_seen))),
+            cache: Arc::new(SeenCache {
+                seen: Arc::clone(&cache_seen),
+                slot: Arc::clone(&cache_slot),
+                reuse: Arc::clone(&cache_reuse),
+            }),
             plugins: Arc::from(plugins),
             providers,
             snapshot: handle,
@@ -449,6 +516,10 @@ impl Rig {
             pipe: CallPipeline::new(Arc::clone(&svc)),
             svc,
             sealer,
+            stub,
+            cache_slot,
+            cache_reuse,
+            settle_retries,
             stack,
             plans,
             cache_seen,
@@ -469,12 +540,24 @@ impl Rig {
         kind: ModelGroupKind,
         policy: GroupPolicy,
     ) -> ModelGroupId {
+        self.group_granted(name, kind, policy, true).await
+    }
+
+    /// A gateway-wide group; `granted` is whether the caller's organization may use it.
+    pub(in crate::app) async fn group_granted(
+        &self,
+        name: &str,
+        kind: ModelGroupKind,
+        policy: GroupPolicy,
+        granted: bool,
+    ) -> ModelGroupId {
         let pool = &self.stack.fx.h.pool;
         let id = ModelFixture::group(pool, None, name, kind, &policy)
             .await
             .unwrap();
-        sqlx::query!(
-            "INSERT INTO grants (id, model_group_id, org_id, team_id, project_id, created_by_user_id) \
+        if granted {
+            sqlx::query!(
+                "INSERT INTO grants (id, model_group_id, org_id, team_id, project_id, created_by_user_id) \
              VALUES ($1, $2, $3, $4, $5, $6)",
             to_uuid(Ulid::new()),
             to_uuid(id.ulid()),
@@ -485,7 +568,8 @@ impl Rig {
         )
         .execute(pool)
         .await
-        .unwrap();
+            .unwrap();
+        }
         id
     }
 
@@ -615,6 +699,7 @@ impl Rig {
 /// What a test plugin does to the call.
 #[derive(Clone, Copy)]
 pub(in crate::app) enum Edit {
+    RewriteAnswer,
     SetTemperature,
     Reject,
     ChangeModel,
@@ -630,8 +715,20 @@ impl litellm_ports::plugin::Plugin for Editor {
     fn hooks(&self) -> litellm_ports::plugin::HookSet {
         litellm_ports::plugin::HookSet {
             pre_call: true,
+            post_call: matches!(self.0, Edit::RewriteAnswer),
             ..litellm_ports::plugin::HookSet::default()
         }
+    }
+
+    fn post_call<'a>(
+        &'a self,
+        _: &'a litellm_ports::plugin::CallContextView,
+        out: &'a mut litellm_ports::plugin::ResponseView,
+    ) -> BoxFuture<'a, litellm_ports::plugin::PluginResult> {
+        out.body["choices"][0]["message"]["content"] = json!("rewritten");
+        Box::pin(std::future::ready(Ok(
+            litellm_ports::plugin::PluginOutcome::Modify,
+        )))
     }
 
     fn pre_call<'a>(
@@ -648,6 +745,7 @@ impl litellm_ports::plugin::Plugin for Editor {
                 ctx.request["model"] = json!("somewhere-else");
                 PluginOutcome::Modify
             }
+            Edit::RewriteAnswer => PluginOutcome::Continue,
             Edit::Reject => PluginOutcome::Reject {
                 status: 451,
                 code: "blocked_by_policy".to_owned(),
@@ -666,5 +764,112 @@ pub(in crate::app) fn binding(edit: Edit) -> PluginBinding {
         mode: litellm_app::plugins::PluginMode::Blocking,
         requires_full_response: false,
         full_buffer_limit: None,
+    }
+}
+
+/// The provider id of [`StubChat`].
+pub(in crate::app) const STUB: &str = "stubchat";
+
+/// A typed `ChatProvider` injected through the port (plan E-T21-1, the narrow exception to D2):
+/// it returns `Outcome::Complete` with a usage the test chooses, only so that the repository's
+/// settlement arithmetic, headers, cache write and plugin flow run. It imitates no provider's
+/// bytes; real-byte replays belong to Task 33.
+pub(in crate::app) struct StubChat {
+    pub(in crate::app) calls: AtomicUsize,
+    pub(in crate::app) usage: litellm_domain::usage::Usage,
+}
+
+impl Default for StubChat {
+    fn default() -> StubChat {
+        StubChat {
+            calls: AtomicUsize::new(0),
+            usage: litellm_domain::usage::Usage {
+                input_uncached: 10,
+                output_text: 20,
+                ..litellm_domain::usage::Usage::default()
+            },
+        }
+    }
+}
+
+impl StubChat {
+    fn ports(self: &Arc<StubChat>) -> litellm_ports::provider::ProviderPorts {
+        litellm_ports::provider::ProviderPorts {
+            chat: Some(Arc::clone(self) as Arc<dyn litellm_ports::provider::ChatProvider>),
+            messages: None,
+            responses: None,
+            completions: None,
+            embeddings: None,
+            count_tokens: None,
+            models: None,
+            bound: Arc::clone(self) as Arc<dyn litellm_ports::provider::CostBoundProvider>,
+        }
+    }
+}
+
+impl litellm_ports::provider::Provider for StubChat {
+    fn id(&self) -> litellm_ports::provider::ProviderId {
+        litellm_ports::provider::ProviderId(STUB.to_owned())
+    }
+
+    fn capabilities(
+        &self,
+        _: &litellm_ports::provider::DeploymentView<'_>,
+    ) -> litellm_ports::provider::Capabilities {
+        litellm_ports::provider::Capabilities {
+            native: [litellm_ports::provider::Protocol::Chat]
+                .into_iter()
+                .collect(),
+            params: litellm_ports::provider::ParamMatrix::default(),
+            usage_source: BTreeMap::new(),
+            max_batch: None,
+            tokenizer: None,
+            count_tokens_native: false,
+        }
+    }
+}
+
+impl litellm_ports::provider::CostBoundProvider for StubChat {
+    fn bound(
+        &self,
+        _: &litellm_ports::provider::DeploymentView<'_>,
+        _: &litellm_ports::provider::FrozenRequest,
+        price: &litellm_domain::cost::version::PriceVersion,
+    ) -> Result<litellm_domain::cost::bound::UpperBound, litellm_domain::cost::bound::Unboundable>
+    {
+        Ok(litellm_domain::cost::bound::UpperBound {
+            amount: litellm_domain::money::Money::new(rust_decimal::Decimal::new(1, 2)),
+            units: BTreeMap::new(),
+            price_version: *price,
+        })
+    }
+}
+
+impl litellm_ports::provider::ChatProvider for StubChat {
+    fn chat<'a>(
+        &'a self,
+        call: litellm_ports::provider::Call<'a, litellm_protocol::chat::Request>,
+    ) -> litellm_ports::provider::CallResult<
+        'a,
+        litellm_protocol::chat::Response,
+        litellm_protocol::chat::Chunk,
+    > {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let response = serde_json::from_value(json!({
+            "id": "stub-1", "object": "chat.completion", "created": 1, "model": call.request.model,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "original"},
+                         "finish_reason": "stop"}],
+        }));
+        let usage = self.usage.clone();
+        Box::pin(std::future::ready(match response {
+            Ok(response) => Ok(litellm_ports::provider::Outcome::Complete(response, usage)),
+            Err(_) => Err(litellm_ports::provider::UpstreamError {
+                class: litellm_domain::router::UpstreamErrorClass::Server,
+                status: None,
+                provider_code: None,
+                retry_after: None,
+                sent: false,
+            }),
+        }))
     }
 }

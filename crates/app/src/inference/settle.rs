@@ -2,6 +2,7 @@
 //! operation, the items of each way a call ends, and the retries of a ledger write that
 //! PostgreSQL did not confirm.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use litellm_domain::billing::CallEnd;
@@ -87,17 +88,14 @@ pub(super) fn completed(usage: &Usage) -> CallEnd {
     }
 }
 
-/// How a failed attempt ends (§8.7.1): a request that never left is not invoked; one the
-/// upstream answered with an error status was rejected before any generation; any other
-/// (a timeout or a reset after the request was sent) cannot prove that nothing was generated.
-pub(super) fn failed(error: &UpstreamError) -> CallEnd {
+/// How a failed attempt ends (§8.7.1): a request that never left is not invoked; a status the adapter
+/// contract declares as not billed is proven zero; any other outcome after the send (a 5xx, a
+/// timeout, a reset) cannot prove that nothing was generated and settles as unknown.
+pub(super) fn failed(error: &UpstreamError, proven_zero: &BTreeSet<u16>) -> CallEnd {
     match (error.sent, error.status) {
         (false, _) => CallEnd::NotInvoked,
-        (true, Some(_)) => CallEnd::ErrorBeforeCommit {
-            no_charge_declared: true,
-        },
-        (true, None) => CallEnd::ErrorBeforeCommit {
-            no_charge_declared: false,
+        (true, status) => CallEnd::ErrorBeforeCommit {
+            no_charge_declared: status.is_some_and(|s| proven_zero.contains(&s)),
         },
     }
 }
@@ -122,13 +120,14 @@ pub(super) fn failed_item(
     ticket: &Ticket,
     key: &OperationKey,
     error: &UpstreamError,
+    proven_zero: &BTreeSet<u16>,
     detail: UsageDetail,
     pricing: &Pricing<'_>,
 ) -> Result<SettleItem, AppError> {
     let op = ticket.operation(key).ok_or(AppError::Internal(
         "the attempt's operation was not admitted",
     ))?;
-    settle_item_for_end(op, failed(error), detail, pricing)
+    settle_item_for_end(op, failed(error, proven_zero), detail, pricing)
         .map_err(|_| AppError::Internal("the failed attempt cannot be settled"))
 }
 

@@ -145,6 +145,9 @@ pub struct CallPlan {
     pub end_user: RequestIdentities,
     pub input: InputTokens,
     pub max_output: u64,
+    /// Set when the call's cost cannot be bounded: `ops` then carry a placeholder bound, and
+    /// `admit` refuses the call when any scope that applies has a hard budget.
+    pub unboundable: Option<Unboundable>,
     pub n: u32,
     pub ops: Vec<PlannedOp>,
 }
@@ -832,6 +835,13 @@ where
             EndUserResolution::None => None,
         };
         let scopes = admission_scopes(&facts, plan.served_group).map_err(rejected)?;
+        if let Some(reason) = &plan.unboundable
+            && scopes
+                .iter()
+                .any(|s| s.budget.is_some_and(|b| b.hard_limit.is_some()))
+        {
+            return Err(AdmissionFailure::Unboundable(*reason));
+        }
         let group = Group::of(&snap, org, plan.served_group);
         let ops: Vec<OperationSpec> = if shape.billable {
             plan.ops.iter().map(|op| spec(op, &plan)).collect()

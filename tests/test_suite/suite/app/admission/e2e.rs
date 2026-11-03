@@ -521,6 +521,7 @@ impl Stack {
                 cache_read: 0,
             },
             max_output: output,
+            unboundable: None,
             n: 1,
             ops: vec![self.op(request, 0, 0, BOUND)],
         }

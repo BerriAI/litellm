@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use super::continuity::{carries_opaque, strip_opaque, wrap_response};
 use super::controls::{byok, injected_fault, unsupported_policy};
 use super::pipeline::{
-    CallPipeline, Frozen, Observed, deployment_url, event_at, hard_budget, plugin_error,
+    CallPipeline, Frozen, Observed, context_capacity, deployment_url, event_at, plugin_error,
 };
 use super::settle::{
     OwnedPricing, completed, failed_item, llm_detail, settle_with_retries, tokens_of,
@@ -37,6 +37,7 @@ use crate::cache::{CacheProvenance, CachedResponse};
 use crate::catalog::lookup;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
+use crate::router::group_deployments;
 use crate::router::{
     AttemptFailure, AttemptOutcome, RouteDecision, RouteRequest, RouterError, group_row,
 };
@@ -80,6 +81,8 @@ struct DriveState {
     path: Vec<ModelGroupId>,
     last: Option<litellm_ports::provider::UpstreamError>,
     last_route: Option<RouterError>,
+    /// The protocol of the last deployment left out because it needs a bridge response direction.
+    bridged: Option<litellm_ports::provider::Protocol>,
 }
 
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
@@ -99,6 +102,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             path: vec![f.requested.group],
             last: None,
             last_route: None,
+            bridged: None,
         };
         match self.drive(&f, &mut state).await {
             Ok(success) => self.finish(f, row, success, seen).await,
@@ -121,7 +125,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             let next = class.and_then(|class| self.next_target(f, st, class));
             let Some(next) = next else {
                 return Err(match (st.last.take(), st.last_route.take()) {
-                    (Some(upstream), _) => AppError::Upstream(upstream),
+                    (Some(upstream), ..) => AppError::Upstream(upstream),
+                    (None, ..) if st.bridged.is_some() => AppError::BridgeUnavailable {
+                        from: E::PROTOCOL,
+                        to: st.bridged.unwrap_or(E::PROTOCOL),
+                    },
                     (None, Some(routing)) => AppError::Routing(routing),
                     (None, None) => AppError::Internal("no attempt was made"),
                 });
@@ -201,10 +209,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 Err(error) => return Ok(TargetEnd::Exhausted(self.unroutable(st, error))),
             };
             if decision.bridge.is_some() {
-                return Err(AppError::BridgeUnavailable {
-                    from: E::PROTOCOL,
-                    to: decision.target_protocol,
-                });
+                st.bridged = Some(decision.target_protocol);
+                excluded.insert(decision.deployment.id);
+                continue;
             }
             self.affinity_metric(f, &decision);
             let (ticket, attempt) = self.ticket_for(f, target, &decision, st).await?;
@@ -287,10 +294,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             controls: &f.routing,
             continuity: f.continuity.clone(),
             affinity: self.affinity_for(f, target.group),
-            estimated_tokens: f
-                .input
-                .uncached
-                .saturating_add(f.max_output.saturating_mul(u64::from(E::n(&f.req)))),
+            estimated_tokens: f.input.uncached.saturating_add(
+                self.output_cap_for(f, target)
+                    .unwrap_or(f.max_output)
+                    .saturating_mul(u64::from(E::n(&f.req))),
+            ),
             budget: self.budget(f),
             tags: f.controls.tags.clone(),
             region: f.controls.region.clone(),
@@ -391,23 +399,28 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         attempt: u16,
     ) -> Result<Ticket, AppError> {
         let svc = &*self.svc;
-        let snapshot = svc.snapshot.load();
-        let hard = hard_budget(&f.principal, target.group);
+        let snapshot = &f.snapshot;
         let bound = self.bound_over(
-            &snapshot,
+            snapshot,
             &f.frozen,
             f.price,
             std::slice::from_ref(deployment),
             target.captured.as_deref(),
-            hard,
-        )?;
+        );
         let key = OperationKey {
             request_id: f.request_id,
             attempt_index: attempt,
             part_index: 0,
             slot: Slot::PRIMARY,
         };
-        let plan = self.plan(f, target.group, Some(deployment), key, bound);
+        let mut plan = self.plan(
+            f,
+            target.group,
+            Some(deployment),
+            key,
+            (bound.bound, bound.unboundable),
+        );
+        plan.max_output = self.output_cap_for(f, target)?;
         svc.admission
             .admit(&f.principal, AdmissionShape::CALL, plan)
             .await
@@ -452,7 +465,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 deployment: deployment.id,
             });
         }
-        let prepared = match self.prepare(f, &deployment, continuity_stripped).await {
+        let prepared = match self
+            .prepare(f, target, &deployment, continuity_stripped)
+            .await
+        {
             Ok(prepared) => prepared,
             Err(error) => {
                 svc.admission.abandon(ticket).await;
@@ -482,18 +498,22 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             class: error.class,
         });
         let tokens = result.as_ref().map_or(0, |(_, usage)| tokens_of(usage));
-        svc.router.observe(
-            in_flight,
-            AttemptOutcome {
-                group: target.group,
-                captured: target.captured.clone(),
-                org: f.principal.org,
-                probe,
-                latency,
-                tokens,
-                failure,
-            },
-        );
+        if f.controls.credentials.is_some() {
+            drop(in_flight);
+        } else {
+            svc.router.observe(
+                in_flight,
+                AttemptOutcome {
+                    group: target.group,
+                    captured: target.captured.clone(),
+                    org: f.principal.org,
+                    probe,
+                    latency,
+                    tokens,
+                    failure,
+                },
+            );
+        }
         match result {
             Ok((resp, usage)) => {
                 let family = prepared.family;
@@ -534,6 +554,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     async fn prepare(
         &self,
         f: &Frozen<E>,
+        target: &ResolvedModel,
         deployment: &DeploymentRow,
         stripped: bool,
     ) -> Result<Prepared<E>, AppError> {
@@ -550,7 +571,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .credentials
             .resolve(deployment, byok.as_ref().map(|b| b.key))
             .await?;
-        let request = if stripped {
+        let mut request = if stripped {
             svc.metrics.bridge_lossy("continuity_strip", "opaque_state");
             let mut body = f.body.clone();
             strip_opaque(&mut body);
@@ -558,6 +579,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         } else {
             f.req.clone()
         };
+        if target.group != f.requested.group {
+            let param = E::output_cap_param(&request);
+            E::set_output_cap(&mut request, self.output_cap_for(f, target)?, param);
+        }
         let family = family_of(&row, &base, f.requested.captured.as_deref());
         Ok(Prepared {
             row,
@@ -629,7 +654,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         );
         let settled = async {
             let pricing = self.pricing(f, &ticket, &key, deployment, target.captured.as_deref())?;
-            let item = failed_item(&ticket, &key, error, detail, &pricing.view())?;
+            let proven_zero = self.proven_zero(deployment, target.captured.as_deref());
+            let item = failed_item(&ticket, &key, error, &proven_zero, detail, &pricing.view())?;
             settle_with_retries(&*self.svc.admission, ticket, vec![item], 0).await
         }
         .await;
@@ -864,5 +890,48 @@ fn internal_failure() -> litellm_ports::provider::UpstreamError {
         provider_code: None,
         retry_after: None,
         sent: false,
+    }
+}
+
+impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
+    /// The statuses the deployment's adapter declares as not billed (empty without an adapter).
+    fn proven_zero(
+        &self,
+        deployment: &DeploymentRow,
+        captured: Option<&str>,
+    ) -> std::collections::BTreeSet<u16> {
+        let (Some(ports), Some(base)) = (
+            self.svc
+                .providers
+                .get(&ProviderId(deployment.provider.clone())),
+            deployment_url(deployment),
+        ) else {
+            return std::collections::BTreeSet::new();
+        };
+        ports.provider().proven_zero_statuses(&DeploymentView {
+            row: deployment,
+            captured_model: captured,
+            base_url: &base,
+            provider_params: &deployment.params.provider,
+        })
+    }
+}
+
+impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
+    /// The output cap of a call to `target`: the frozen cap for the requested group, and for a
+    /// fallback group that cap tightened again by the group's own capacity and default (§8.2).
+    fn output_cap_for(&self, f: &Frozen<E>, target: &ResolvedModel) -> Result<u64, AppError> {
+        if target.group == f.requested.group {
+            return Ok(f.max_output);
+        }
+        let rows = group_deployments(&f.snapshot, &f.principal, target.group);
+        let capacity = context_capacity(&f.snapshot, &rows, target.captured.as_deref());
+        let own = self.svc.admission.max_output(
+            &f.principal,
+            target.group,
+            Some(f.max_output),
+            capacity,
+        )?;
+        Ok(own.min(f.max_output))
     }
 }
