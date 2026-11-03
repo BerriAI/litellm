@@ -1665,3 +1665,96 @@ async fn quirk_cannot_widen_the_cost_bound() {
     .await;
     assert_eq!(requests.len(), 1, "a hook that changes nothing passes");
 }
+
+fn fireworks_tool(schema: Value) -> Body {
+    chat_req(json!({
+        "model": "m",
+        "messages": [],
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": schema}}],
+    }))
+}
+
+/// `A0 -> A1 -> … -> A{len-1}`, the last a string.
+fn ref_chain(len: usize) -> Value {
+    let defs: serde_json::Map<String, Value> = (0..len)
+        .map(|i| {
+            let def = if i + 1 == len {
+                json!({"type": "string"})
+            } else {
+                json!({"$ref": format!("#/definitions/A{}", i + 1)})
+            };
+            (format!("A{i}"), def)
+        })
+        .collect();
+    json!({"type": "object", "properties": {"a": {"$ref": "#/definitions/A0"}}, "definitions": defs})
+}
+
+#[tokio::test]
+async fn fireworks_quirk_refuses_a_deep_ref_chain() {
+    let err = refused(
+        "fireworks_ai",
+        "llama-v3p1-8b-instruct",
+        fireworks_tool(ref_chain(10_000)),
+    )
+    .await;
+    assert_eq!(err.class, UpstreamErrorClass::BadRequest);
+    let request = sent(
+        "fireworks_ai",
+        "llama-v3p1-8b-instruct",
+        fireworks_tool(ref_chain(64)),
+    )
+    .await;
+    assert_eq!(
+        request.body["tools"][0]["function"]["parameters"],
+        json!({"type": "object", "properties": {"a": {"type": "string"}}})
+    );
+}
+
+#[tokio::test]
+async fn fireworks_quirk_refuses_a_ref_cycle() {
+    let cycle = json!({
+        "type": "object",
+        "properties": {"a": {"$ref": "#/definitions/A"}},
+        "definitions": {"A": {"type": "object", "properties": {"b": {"$ref": "#/definitions/B"}}}, "B": {"$ref": "#/definitions/A"}},
+    });
+    let err = refused(
+        "fireworks_ai",
+        "llama-v3p1-8b-instruct",
+        fireworks_tool(cycle),
+    )
+    .await;
+    assert_eq!(err.class, UpstreamErrorClass::BadRequest);
+    let own = json!({
+        "type": "object",
+        "properties": {"a": {"$ref": "#/definitions/A"}},
+        "definitions": {"A": {"type": "array", "items": {"$ref": "#/definitions/A"}}},
+    });
+    let err = refused(
+        "fireworks_ai",
+        "llama-v3p1-8b-instruct",
+        fireworks_tool(own),
+    )
+    .await;
+    assert_eq!(err.class, UpstreamErrorClass::BadRequest);
+}
+
+#[tokio::test]
+async fn fireworks_quirk_refuses_a_scope_bomb() {
+    let big = json!({"type": "string", "description": "x".repeat(1_000_000)});
+    let nested = (0..50).fold(json!({"type": "integer"}), |inner, _| {
+        json!({
+            "type": "object",
+            "$defs": {"s": {"type": "integer"}},
+            "properties": {"big": {"$ref": "#/definitions/Big"}, "small": {"$ref": "#/$defs/s"}, "next": inner},
+        })
+    });
+    let schema =
+        json!({"type": "object", "properties": {"root": nested}, "definitions": {"Big": big}});
+    let err = refused(
+        "fireworks_ai",
+        "llama-v3p1-8b-instruct",
+        fireworks_tool(schema),
+    )
+    .await;
+    assert_eq!(err.class, UpstreamErrorClass::BadRequest);
+}
