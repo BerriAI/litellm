@@ -1,0 +1,231 @@
+//! The in-process identity directory (design §8.21.3, plan D5, D23): enabled providers with their
+//! role mappings, the platform authentication settings, and every organization's authentication
+//! policy and IP allowlist. It is rebuilt from PostgreSQL whenever the configuration snapshot is
+//! invalidated, and a failed rebuild keeps the previous directory in force.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
+use ipnet::IpNet;
+use litellm_domain::identity::AuthSettings;
+use litellm_domain::identity::login::OrgAuthPolicy;
+use litellm_domain::identity::mapping::RoleMapping;
+use litellm_domain::identity::provider::{ProviderConfig, ProviderKind, validate_config};
+use litellm_domain::ids::{IdentityProviderId, OrgId};
+use litellm_ports::identity::scope_of;
+use litellm_ports::identity::{
+    DirectoryRows, IdentityRepo, IdentityRepoError, OrgIdentityRow, ProviderRow,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::SnapshotHandle;
+
+const RETRY_DELAY: Duration = Duration::from_secs(5);
+
+/// An enabled provider with its config decoded by `validate_config` and its role mappings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedProvider {
+    pub row: ProviderRow,
+    pub config: ProviderConfig,
+    pub mappings: Vec<RoleMapping>,
+}
+
+struct Directory {
+    providers: BTreeMap<IdentityProviderId, Arc<LoadedProvider>>,
+    jwt: BTreeMap<(String, String), IdentityProviderId>,
+    singletons: BTreeMap<ProviderKind, Arc<LoadedProvider>>,
+    settings: Arc<AuthSettings>,
+    orgs: BTreeMap<OrgId, OrgIdentityRow>,
+}
+
+struct Inner<R> {
+    repo: R,
+    current: ArcSwap<Directory>,
+}
+
+pub struct IdentityDirectory<R> {
+    inner: Arc<Inner<R>>,
+}
+
+impl<R> Clone for IdentityDirectory<R> {
+    fn clone(&self) -> Self {
+        IdentityDirectory {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<R: IdentityRepo> IdentityDirectory<R> {
+    /// Reads the directory once; startup fails if the database cannot be read.
+    pub async fn load(repo: R) -> Result<Self, IdentityRepoError> {
+        let directory = build(repo.load_directory().await?);
+        Ok(IdentityDirectory {
+            inner: Arc::new(Inner {
+                repo,
+                current: ArcSwap::from_pointee(directory),
+            }),
+        })
+    }
+
+    pub async fn reload(&self) -> Result<(), IdentityRepoError> {
+        let rows = self.inner.repo.load_directory().await?;
+        self.inner.current.store(Arc::new(build(rows)));
+        Ok(())
+    }
+
+    /// Rebuilds on every snapshot invalidation, and again every few seconds after a failed
+    /// rebuild. The invalidation feed is subscribed before the first rebuild, so a change that
+    /// commits meanwhile is not missed.
+    pub async fn run(&self, snapshot: SnapshotHandle, shutdown: CancellationToken) {
+        let mut invalidations = snapshot.subscribe_invalidations();
+        let mut retry_in = Some(Duration::ZERO);
+        loop {
+            let woken = async {
+                match retry_in {
+                    Some(delay) => {
+                        tokio::time::sleep(delay).await;
+                        true
+                    }
+                    None => invalidations.changed().await.is_ok(),
+                }
+            };
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                open = woken => {
+                    if !open {
+                        tracing::warn!("the invalidation feed closed; the identity directory stops following changes");
+                        shutdown.cancelled().await;
+                        return;
+                    }
+                }
+            }
+            retry_in = match self.reload().await {
+                Ok(()) => None,
+                Err(error) => {
+                    tracing::warn!(%error, "identity directory reload failed; the previous directory stays in force");
+                    Some(RETRY_DELAY)
+                }
+            };
+        }
+    }
+
+    pub fn provider(&self, id: IdentityProviderId) -> Option<Arc<LoadedProvider>> {
+        self.inner.current.load().providers.get(&id).cloned()
+    }
+
+    /// The enabled JWT provider that accepts tokens of `issuer` for `audience`.
+    pub fn jwt_provider_for(&self, issuer: &str, audience: &str) -> Option<Arc<LoadedProvider>> {
+        let directory = self.inner.current.load();
+        let id = directory
+            .jwt
+            .get(&(issuer.to_owned(), audience.to_owned()))?;
+        directory.providers.get(id).cloned()
+    }
+
+    pub fn introspection(&self) -> Option<Arc<LoadedProvider>> {
+        self.singleton(ProviderKind::Oauth2Introspection)
+    }
+
+    pub fn webhook(&self) -> Option<Arc<LoadedProvider>> {
+        self.singleton(ProviderKind::CustomAuthWebhook)
+    }
+
+    pub fn sso_webhook(&self) -> Option<Arc<LoadedProvider>> {
+        self.singleton(ProviderKind::CustomSsoWebhook)
+    }
+
+    pub fn trusted_header(&self) -> Option<Arc<LoadedProvider>> {
+        self.singleton(ProviderKind::Oauth2Proxy)
+    }
+
+    pub fn auth_settings(&self) -> Arc<AuthSettings> {
+        Arc::clone(&self.inner.current.load().settings)
+    }
+
+    /// `None` when the organization is unknown to the directory, which callers treat as a
+    /// missing policy and fail closed (E-T5-2).
+    pub fn org_policy(&self, org: OrgId) -> Option<OrgAuthPolicy> {
+        self.inner
+            .current
+            .load()
+            .orgs
+            .get(&org)
+            .map(|o| o.auth_policy.clone())
+    }
+
+    /// The organization's IP allowlist; `None` is an unconfigured layer.
+    pub fn org_cidrs(&self, org: OrgId) -> Option<Vec<IpNet>> {
+        self.inner
+            .current
+            .load()
+            .orgs
+            .get(&org)
+            .and_then(|o| o.allowed_cidrs.clone())
+    }
+
+    fn singleton(&self, kind: ProviderKind) -> Option<Arc<LoadedProvider>> {
+        self.inner.current.load().singletons.get(&kind).cloned()
+    }
+}
+
+const SINGLETON_KINDS: [ProviderKind; 4] = [
+    ProviderKind::Oauth2Introspection,
+    ProviderKind::Oauth2Proxy,
+    ProviderKind::CustomAuthWebhook,
+    ProviderKind::CustomSsoWebhook,
+];
+
+fn build(rows: DirectoryRows) -> Directory {
+    let mut mappings: BTreeMap<IdentityProviderId, Vec<RoleMapping>> = BTreeMap::new();
+    for m in &rows.mappings {
+        mappings
+            .entry(m.provider_id)
+            .or_default()
+            .push(m.role_mapping());
+    }
+    let providers: BTreeMap<IdentityProviderId, Arc<LoadedProvider>> = rows
+        .providers
+        .into_iter()
+        .filter_map(|row| {
+            let config = validate_config(row.kind, scope_of(row.owner_org), &row.config)
+                .inspect_err(|error| {
+                    tracing::error!(provider = %row.id, kind = row.kind.name(), %error, "a stored provider config is invalid and the provider is skipped");
+                })
+                .ok()?;
+            let mappings = mappings.remove(&row.id).unwrap_or_default();
+            Some((
+                row.id,
+                Arc::new(LoadedProvider {
+                    row,
+                    config,
+                    mappings,
+                }),
+            ))
+        })
+        .collect();
+    let jwt = providers
+        .values()
+        .filter_map(|p| match &p.config {
+            ProviderConfig::Jwt(c) => Some(((c.issuer.clone(), c.audience.clone()), p.row.id)),
+            _ => None,
+        })
+        .collect();
+    let mut singletons = BTreeMap::new();
+    for p in providers
+        .values()
+        .filter(|p| p.row.owner_org.is_none() && SINGLETON_KINDS.contains(&p.row.kind))
+    {
+        if singletons.insert(p.row.kind, Arc::clone(p)).is_some() {
+            tracing::warn!(kind = p.row.kind.name(), provider = %p.row.id, "more than one enabled platform provider of a single-instance kind; the last one by id wins");
+        }
+    }
+    Directory {
+        providers,
+        jwt,
+        singletons,
+        settings: Arc::new(rows.settings),
+        orgs: rows.orgs.into_iter().map(|o| (o.org, o)).collect(),
+    }
+}

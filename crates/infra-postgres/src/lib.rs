@@ -10,6 +10,7 @@ pub mod durability;
 pub mod end_users;
 pub mod error;
 pub mod idempotency;
+pub mod identity;
 pub mod ids;
 pub mod instances;
 pub mod jobs;

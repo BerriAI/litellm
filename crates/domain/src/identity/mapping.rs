@@ -7,6 +7,7 @@ use crate::{
     authz::{Role, RoleGrant, RoleScope, Target, role_ceiling_allows},
     identity::{login::VerifiedAssertion, provider::ProviderScope},
     ids::{OrgId, RoleMappingId, TeamId},
+    license::gate::IdpGate,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -295,5 +296,25 @@ pub fn sync_diff(
             remove: Vec::new(),
         },
         (RoleSync::JitOnly, false) => RoleDiff::default(),
+    }
+}
+
+/// The license view of a provider's role reach (§8.17.5): rank 0 is the highest role, so a
+/// higher `max_role` or one more mapping widens the configuration.
+pub fn idp_gate(enabled: bool, mappings: BTreeSet<String>, max_role: Role) -> IdpGate {
+    let max_role_rank = match max_role {
+        Role::PlatformAdmin => 0,
+        Role::PlatformViewer => 1,
+        Role::OrgAdmin => 2,
+        Role::TeamAdmin => 3,
+        Role::ProjectAdmin => 4,
+        Role::Member => 5,
+        Role::Viewer => 6,
+        Role::BillingAdmin => 7,
+    };
+    IdpGate {
+        enabled,
+        mappings,
+        max_role_rank,
     }
 }

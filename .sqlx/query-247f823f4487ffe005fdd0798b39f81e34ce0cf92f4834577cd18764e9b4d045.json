@@ -1,0 +1,59 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.id, m.provider_id, m.claim_name, m.claim_value, m.key_id, m.created_by, m.version\n           FROM jwt_key_mappings m\n           JOIN identity_providers p ON p.id = m.provider_id\n          WHERE p.deleted_at IS NULL\n            AND ($1::uuid IS NULL OR m.provider_id = $1)\n            AND ($2::uuid IS NULL OR m.id = $2)\n          ORDER BY m.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "provider_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "claim_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "claim_value",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "key_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 5,
+        "name": "created_by",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "247f823f4487ffe005fdd0798b39f81e34ce0cf92f4834577cd18764e9b4d045"
+}

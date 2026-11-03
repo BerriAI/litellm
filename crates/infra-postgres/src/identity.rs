@@ -1,0 +1,1165 @@
+//! Identity configuration writes and the directory read (design §8.21.2, §8.21.3, §8.21.6,
+//! §8.21.14; plan Task 16): each write method is one transaction that writes the entity, bumps the
+//! configuration revision of the affected scope, and records an `audit_log` row with its
+//! `admin_audit` outbox event. Platform-level rows bump the global scope, organization-level rows
+//! that organization's. No secret passes through this module: credentials are referenced by id.
+
+use std::collections::BTreeMap;
+use std::str::FromStr;
+
+use ipnet::IpNet;
+use litellm_domain::authz::{Role, RoleGrant, RoleScope};
+use litellm_domain::credential::CredentialKind;
+use litellm_domain::identity::login::OrgAuthPolicy;
+use litellm_domain::identity::mapping::{MappingMatch, MappingTarget, RoleSync};
+use litellm_domain::identity::provider::ProviderKind;
+use litellm_domain::identity::{AuthSettings, validate_auth_settings};
+use litellm_domain::ids::{
+    ApiKeyId, CredentialId, IdentityProviderId, JwtKeyMappingId, OrgId, ProjectId, RoleMappingId,
+    TeamId, UserId,
+};
+use litellm_ports::config::ConfigScope;
+use litellm_ports::idempotency::{IdempotencyKey, RETENTION};
+use litellm_ports::identity::{
+    CredentialRef, DirectoryRows, IdentityRepo, IdentityRepoError, JwtKeyMappingPatch,
+    JwtKeyMappingRow, MappedKey, MappingRow, NewProvider, OrgIdentityRow, ProviderMode,
+    ProviderPatch, ProviderRow,
+};
+use litellm_ports::tenancy::AuditEntry;
+use serde_json::{Value, json};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+use crate::ids::{from_uuid, to_uuid};
+use crate::pools::PgPools;
+use crate::revision::bump;
+use crate::tenancy::{Audited, write_audit_details};
+
+/// Identity configuration persistence through the admin pool.
+#[derive(Debug, Clone)]
+pub struct PgIdentityRepo {
+    pool: PgPool,
+}
+
+impl PgIdentityRepo {
+    pub fn new(pools: &PgPools) -> PgIdentityRepo {
+        PgIdentityRepo {
+            pool: pools.admin().clone(),
+        }
+    }
+}
+
+type Tx = Transaction<'static, Postgres>;
+
+fn persistence(e: impl std::fmt::Display) -> IdentityRepoError {
+    IdentityRepoError::Persistence(e.to_string())
+}
+
+/// Maps constraint violations to caller errors: unique -> `Duplicate`, foreign key and check ->
+/// `Invalid`.
+fn write_error(e: sqlx::Error) -> IdentityRepoError {
+    let classified = e.as_database_error().and_then(|d| {
+        let constraint = d.constraint().unwrap_or_default().to_owned();
+        match d.code().as_deref() {
+            Some("23505") => Some(IdentityRepoError::Duplicate(constraint)),
+            Some("23503" | "23514") => Some(IdentityRepoError::Invalid(constraint)),
+            _ => None,
+        }
+    });
+    classified.unwrap_or_else(|| persistence(e))
+}
+
+async fn begin(pool: &PgPool) -> Result<Tx, IdentityRepoError> {
+    pool.begin().await.map_err(persistence)
+}
+
+async fn commit(tx: Tx) -> Result<(), IdentityRepoError> {
+    tx.commit().await.map_err(persistence)
+}
+
+fn scope(owner: Option<OrgId>) -> ConfigScope {
+    owner.map_or(ConfigScope::Global, ConfigScope::Org)
+}
+
+async fn bump_scope(
+    conn: &mut PgConnection,
+    owner: Option<OrgId>,
+) -> Result<(), IdentityRepoError> {
+    bump(conn, &scope(owner))
+        .await
+        .map(|_| ())
+        .map_err(persistence)
+}
+
+async fn record(
+    conn: &mut PgConnection,
+    audit: &AuditEntry,
+    action: &str,
+    target_kind: &str,
+    target_id: String,
+    org: Option<OrgId>,
+    details: &Value,
+) -> Result<(), IdentityRepoError> {
+    let what = Audited {
+        action,
+        target_kind,
+        target_id,
+        org,
+        team: None,
+    };
+    write_audit_details(conn, audit, what, details)
+        .await
+        .map_err(persistence)
+}
+
+fn org_id(u: Uuid) -> OrgId {
+    OrgId::new(from_uuid(u))
+}
+
+fn provider_id(u: Uuid) -> IdentityProviderId {
+    IdentityProviderId::new(from_uuid(u))
+}
+
+fn opt_uuid<T>(id: Option<T>, ulid: impl Fn(&T) -> ulid::Ulid) -> Option<Uuid> {
+    id.map(|id| to_uuid(ulid(&id)))
+}
+
+fn parse<T: FromStr>(column: &'static str, value: &str) -> Result<T, IdentityRepoError> {
+    value
+        .parse()
+        .map_err(|_| persistence(format!("unreadable {column} value")))
+}
+
+fn version(raw: i64) -> Result<u64, IdentityRepoError> {
+    u64::try_from(raw).map_err(|_| persistence("negative version"))
+}
+
+/// A live record of the idempotency key, or the slot taken for this transaction.
+enum Slot {
+    Taken,
+    Replay(String),
+}
+
+/// Takes the caller's idempotency slot for `resource` as the transaction's first write (the P2
+/// `take_slot` pattern): a live record of another request is `IdempotencyMismatch`, an expired
+/// one is replaced, and a live record of the same request replays its resource id.
+async fn take_slot(
+    conn: &mut PgConnection,
+    idem: &IdempotencyKey,
+    resource: &str,
+) -> Result<Slot, IdentityRepoError> {
+    let retention = i64::try_from(RETENTION.as_micros()).map_err(persistence)?;
+    let taken = sqlx::query_scalar!(
+        r#"INSERT INTO idempotency_keys
+                  (principal_id, key, request_sha256, completed, resource_id, expires_at)
+           VALUES ($1, $2, encode($3, 'hex'), true, $4,
+                   clock_timestamp() + $5::bigint * interval '1 microsecond')
+           ON CONFLICT (principal_id, key) DO UPDATE
+              SET request_sha256 = EXCLUDED.request_sha256, completed = true,
+                  resource_id = EXCLUDED.resource_id, response = NULL,
+                  created_at = clock_timestamp(), expires_at = EXCLUDED.expires_at
+            WHERE idempotency_keys.expires_at <= clock_timestamp()
+           RETURNING true AS "taken!""#,
+        idem.principal_id,
+        idem.key,
+        &idem.request_sha256[..],
+        resource,
+        retention
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    if taken.is_some() {
+        return Ok(Slot::Taken);
+    }
+    let live = sqlx::query!(
+        r#"SELECT request_sha256 = encode($3, 'hex') AS "same!", resource_id
+             FROM idempotency_keys WHERE principal_id = $1 AND key = $2"#,
+        idem.principal_id,
+        idem.key,
+        &idem.request_sha256[..]
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(persistence)?
+    .ok_or_else(|| persistence("idempotency record vanished while held"))?;
+    if !live.same {
+        return Err(IdentityRepoError::IdempotencyMismatch);
+    }
+    live.resource_id
+        .map(Slot::Replay)
+        .ok_or_else(|| persistence("idempotency record without a resource id"))
+}
+
+/// The owner organization of a live provider, locked so it cannot be deleted under the write.
+async fn lock_provider(
+    conn: &mut PgConnection,
+    id: IdentityProviderId,
+) -> Result<(Option<OrgId>, ProviderKind), IdentityRepoError> {
+    let row = sqlx::query!(
+        "SELECT owner_org, kind FROM identity_providers
+          WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE",
+        to_uuid(id.ulid())
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(persistence)?
+    .ok_or(IdentityRepoError::NotFound)?;
+    Ok((row.owner_org.map(org_id), parse("kind", &row.kind)?))
+}
+
+/// A mapped key must exist and, for an organization provider, belong to that organization.
+async fn check_key_scope(
+    conn: &mut PgConnection,
+    owner: Option<OrgId>,
+    key: ApiKeyId,
+) -> Result<(), IdentityRepoError> {
+    let key_org = sqlx::query_scalar!(
+        "SELECT org_id FROM api_keys WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE",
+        to_uuid(key.ulid())
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(persistence)?
+    .map(org_id)
+    .ok_or_else(|| IdentityRepoError::Invalid("the mapped key does not exist".to_owned()))?;
+    match owner {
+        Some(owner) if owner != key_org => Err(IdentityRepoError::Invalid(
+            "the mapped key is outside the provider's organization".to_owned(),
+        )),
+        Some(_) | None => Ok(()),
+    }
+}
+
+fn changed_fields(p: &ProviderPatch) -> Vec<&'static str> {
+    [
+        ("name", p.name.is_some()),
+        ("enabled", p.enabled.is_some()),
+        ("mode", p.mode.is_some()),
+        ("config", p.config.is_some()),
+        ("credential_id", p.credential_id.is_some()),
+        ("aux_credential_id", p.aux_credential_id.is_some()),
+        ("max_role", p.max_role.is_some()),
+        ("role_sync", p.role_sync.is_some()),
+        ("jit_enabled", p.jit_enabled.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect()
+}
+
+async fn fetch_providers(
+    conn: &mut PgConnection,
+    id: Option<IdentityProviderId>,
+    owner: Option<OrgId>,
+    enabled_only: bool,
+) -> Result<Vec<ProviderRow>, IdentityRepoError> {
+    let rows = sqlx::query!(
+        "SELECT id, owner_org, name, kind, enabled, mode, config, credential_id, aux_credential_id,
+                max_role, role_sync, jit_enabled, created_by_role, version
+           FROM identity_providers
+          WHERE deleted_at IS NULL
+            AND ($1::uuid IS NULL OR id = $1)
+            AND ($2::uuid IS NULL OR owner_org = $2)
+            AND (NOT $3::boolean OR enabled)
+          ORDER BY id",
+        opt_uuid(id, |i| i.ulid()),
+        opt_uuid(owner, |o| o.ulid()),
+        enabled_only
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(persistence)?;
+    rows.into_iter()
+        .map(|r| {
+            Ok(ProviderRow {
+                id: provider_id(r.id),
+                owner_org: r.owner_org.map(org_id),
+                name: r.name,
+                kind: parse("kind", &r.kind)?,
+                enabled: r.enabled,
+                mode: parse::<ProviderMode>("mode", &r.mode)?,
+                config: r.config,
+                credential_id: r.credential_id.map(|c| CredentialId::new(from_uuid(c))),
+                aux_credential_id: r.aux_credential_id.map(|c| CredentialId::new(from_uuid(c))),
+                max_role: parse("max_role", &r.max_role)?,
+                role_sync: parse::<RoleSync>("role_sync", &r.role_sync)?,
+                jit_enabled: r.jit_enabled,
+                created_by_role: r
+                    .created_by_role
+                    .as_deref()
+                    .map(|role| parse("created_by_role", role))
+                    .transpose()?,
+                version: version(r.version)?,
+            })
+        })
+        .collect()
+}
+
+async fn fetch_mappings(
+    conn: &mut PgConnection,
+    provider: Option<IdentityProviderId>,
+    enabled_only: bool,
+) -> Result<Vec<MappingRow>, IdentityRepoError> {
+    let rows = sqlx::query!(
+        "SELECT m.id, m.provider_id, m.match_kind, m.match_claim, m.match_value,
+                m.target_platform_role, m.target_org_id, m.target_team_id,
+                t.org_id AS \"team_org_id?\", m.target_role, m.confirm_platform_role,
+                m.created_by_user_id
+           FROM idp_role_mappings m
+           JOIN identity_providers p ON p.id = m.provider_id
+           LEFT JOIN teams t ON t.id = m.target_team_id
+          WHERE p.deleted_at IS NULL
+            AND ($1::uuid IS NULL OR m.provider_id = $1)
+            AND (NOT $2::boolean OR p.enabled)
+          ORDER BY m.id",
+        opt_uuid(provider, |p| p.ulid()),
+        enabled_only
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(persistence)?;
+    rows.into_iter()
+        .map(|r| {
+            let role: Option<Role> = r
+                .target_role
+                .as_deref()
+                .map(|role| parse("target_role", role))
+                .transpose()?;
+            let target = match (
+                r.target_platform_role,
+                r.target_org_id,
+                r.target_team_id,
+                role,
+            ) {
+                (Some(platform), None, None, None) => {
+                    MappingTarget::Platform(parse("target_platform_role", &platform)?)
+                }
+                (None, Some(org), None, Some(role)) => MappingTarget::Org(org_id(org), role),
+                (None, None, Some(team), Some(role)) => {
+                    let org = r
+                        .team_org_id
+                        .ok_or_else(|| persistence("mapping team without an organization"))?;
+                    MappingTarget::Team(org_id(org), TeamId::new(from_uuid(team)), role)
+                }
+                _ => return Err(persistence("mapping target violates its check")),
+            };
+            let match_ = match (r.match_kind.as_str(), r.match_claim) {
+                ("group", _) => MappingMatch::Group(r.match_value),
+                ("scim_group", _) => MappingMatch::ScimGroup(r.match_value),
+                ("claim_value", Some(claim)) => MappingMatch::ClaimValue {
+                    claim,
+                    value: r.match_value,
+                },
+                _ => return Err(persistence("mapping match violates its check")),
+            };
+            Ok(MappingRow {
+                id: RoleMappingId::new(from_uuid(r.id)),
+                provider_id: provider_id(r.provider_id),
+                match_,
+                target,
+                confirm_platform_role: r.confirm_platform_role,
+                created_by_user: r.created_by_user_id.map(|u| UserId::new(from_uuid(u))),
+            })
+        })
+        .collect()
+}
+
+async fn fetch_jwt_mappings(
+    conn: &mut PgConnection,
+    provider: Option<IdentityProviderId>,
+    id: Option<JwtKeyMappingId>,
+) -> Result<Vec<JwtKeyMappingRow>, IdentityRepoError> {
+    let rows = sqlx::query!(
+        "SELECT m.id, m.provider_id, m.claim_name, m.claim_value, m.key_id, m.created_by, m.version
+           FROM jwt_key_mappings m
+           JOIN identity_providers p ON p.id = m.provider_id
+          WHERE p.deleted_at IS NULL
+            AND ($1::uuid IS NULL OR m.provider_id = $1)
+            AND ($2::uuid IS NULL OR m.id = $2)
+          ORDER BY m.id",
+        opt_uuid(provider, |p| p.ulid()),
+        opt_uuid(id, |i| i.ulid())
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(persistence)?;
+    rows.into_iter()
+        .map(|r| {
+            Ok(JwtKeyMappingRow {
+                id: JwtKeyMappingId::new(from_uuid(r.id)),
+                provider_id: provider_id(r.provider_id),
+                claim_name: r.claim_name,
+                claim_value: r.claim_value,
+                key_id: ApiKeyId::new(from_uuid(r.key_id)),
+                created_by: r.created_by,
+                version: version(r.version)?,
+            })
+        })
+        .collect()
+}
+
+async fn read_auth_settings(
+    conn: &mut PgConnection,
+) -> Result<(AuthSettings, u64), IdentityRepoError> {
+    let row = sqlx::query!("SELECT auth, version FROM platform_settings WHERE id = 1")
+        .fetch_one(conn)
+        .await
+        .map_err(persistence)?;
+    let settings = validate_auth_settings(&row.auth)
+        .map_err(|e| persistence(format!("stored auth settings are invalid: {e}")))?;
+    Ok((settings, version(row.version)?))
+}
+
+async fn read_orgs(conn: &mut PgConnection) -> Result<Vec<OrgIdentityRow>, IdentityRepoError> {
+    let rows = sqlx::query!(
+        "SELECT id, auth_policy, allowed_cidrs::text[] AS \"allowed_cidrs?\"
+           FROM organizations WHERE deleted_at IS NULL ORDER BY id"
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(persistence)?;
+    let orgs = rows
+        .into_iter()
+        .filter_map(|r| {
+            let org = org_id(r.id);
+            let policy = serde_json::from_value::<OrgAuthPolicy>(r.auth_policy);
+            let cidrs: Option<Result<Vec<IpNet>, _>> = r
+                .allowed_cidrs
+                .map(|list| list.iter().map(|c| c.parse::<IpNet>()).collect());
+            match (policy, cidrs.transpose()) {
+                (Ok(auth_policy), Ok(allowed_cidrs)) => Some(OrgIdentityRow {
+                    org,
+                    auth_policy,
+                    allowed_cidrs,
+                }),
+                (Err(_), _) | (_, Err(_)) => {
+                    tracing::error!(%org, "an organization's identity settings are unreadable and omitted");
+                    None
+                }
+            }
+        })
+        .collect();
+    Ok(orgs)
+}
+
+fn mapping_columns(
+    target: &MappingTarget,
+) -> (
+    Option<&'static str>,
+    Option<OrgId>,
+    Option<TeamId>,
+    Option<&'static str>,
+) {
+    match target {
+        MappingTarget::Platform(role) => (Some(role.name()), None, None, None),
+        MappingTarget::Org(org, role) => (None, Some(*org), None, Some(role.name())),
+        MappingTarget::Team(_, team, role) => (None, None, Some(*team), Some(role.name())),
+    }
+}
+
+fn match_columns(m: &MappingMatch) -> (&'static str, Option<&str>, &str) {
+    match m {
+        MappingMatch::Group(value) => ("group", None, value),
+        MappingMatch::ScimGroup(value) => ("scim_group", None, value),
+        MappingMatch::ClaimValue { claim, value } => ("claim_value", Some(claim), value),
+    }
+}
+
+impl IdentityRepo for PgIdentityRepo {
+    async fn create_provider(
+        &self,
+        audit: &AuditEntry,
+        p: &NewProvider,
+        idem: Option<&IdempotencyKey>,
+    ) -> Result<IdentityProviderId, IdentityRepoError> {
+        let mut tx = begin(&self.pool).await?;
+        if let Some(idem) = idem
+            && let Slot::Replay(stored) = take_slot(&mut tx, idem, &p.id.to_string()).await?
+        {
+            return stored
+                .parse()
+                .map_err(|_| persistence("unreadable idempotent provider id"));
+        }
+        let d = &p.draft;
+        sqlx::query!(
+            "INSERT INTO identity_providers
+               (id, owner_org, name, kind, enabled, mode, config, credential_id, aux_credential_id,
+                max_role, role_sync, jit_enabled, jwt_issuer, jwt_audience,
+                created_by_user_id, created_by_role)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+                     CASE WHEN $4 = 'jwt' THEN $7::jsonb->>'issuer' END,
+                     CASE WHEN $4 = 'jwt' THEN $7::jsonb->>'audience' END, $13, $14)",
+            to_uuid(p.id.ulid()),
+            opt_uuid(d.owner_org, |o| o.ulid()),
+            d.name,
+            d.kind.name(),
+            d.enabled,
+            d.mode.name(),
+            d.config,
+            opt_uuid(d.credential_id, |c| c.ulid()),
+            opt_uuid(d.aux_credential_id, |c| c.ulid()),
+            d.max_role.name(),
+            d.role_sync.name(),
+            d.jit_enabled,
+            opt_uuid(p.created_by_user, |u| u.ulid()),
+            p.created_by_role.map(|r| r.name())
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(write_error)?;
+        bump_scope(&mut tx, d.owner_org).await?;
+        let details = json!({"kind": d.kind.name(), "name": d.name, "enabled": d.enabled});
+        record(
+            &mut tx,
+            audit,
+            "identity_provider.create",
+            "identity_provider",
+            p.id.to_string(),
+            d.owner_org,
+            &details,
+        )
+        .await?;
+        commit(tx).await?;
+        Ok(p.id)
+    }
+
+    async fn update_provider(
+        &self,
+        audit: &AuditEntry,
+        id: IdentityProviderId,
+        expected_version: u64,
+        patch: &ProviderPatch,
+    ) -> Result<u64, IdentityRepoError> {
+        let expected = i64::try_from(expected_version).map_err(persistence)?;
+        let mut tx = begin(&self.pool).await?;
+        let updated = sqlx::query!(
+            "UPDATE identity_providers SET
+               name = COALESCE($3, name), enabled = COALESCE($4, enabled),
+               mode = COALESCE($5, mode), config = COALESCE($6, config),
+               credential_id = CASE WHEN $7 THEN $8 ELSE credential_id END,
+               aux_credential_id = CASE WHEN $9 THEN $10 ELSE aux_credential_id END,
+               max_role = COALESCE($11, max_role), role_sync = COALESCE($12, role_sync),
+               jit_enabled = COALESCE($13, jit_enabled),
+               jwt_issuer = CASE WHEN kind = 'jwt' THEN COALESCE($6::jsonb->>'issuer', jwt_issuer)
+                                 ELSE jwt_issuer END,
+               jwt_audience = CASE WHEN kind = 'jwt' THEN COALESCE($6::jsonb->>'audience', jwt_audience)
+                                   ELSE jwt_audience END,
+               updated_at = now(), version = version + 1
+             WHERE id = $1 AND version = $2 AND deleted_at IS NULL
+             RETURNING owner_org, version",
+            to_uuid(id.ulid()),
+            expected,
+            patch.name,
+            patch.enabled,
+            patch.mode.map(|m| m.name()),
+            patch.config,
+            patch.credential_id.is_some(),
+            patch.credential_id.flatten().map(|c| to_uuid(c.ulid())),
+            patch.aux_credential_id.is_some(),
+            patch.aux_credential_id.flatten().map(|c| to_uuid(c.ulid())),
+            patch.max_role.map(|r| r.name()),
+            patch.role_sync.map(|r| r.name()),
+            patch.jit_enabled
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(write_error)?;
+        let Some(updated) = updated else {
+            let exists = sqlx::query_scalar!(
+                "SELECT true AS \"exists!\" FROM identity_providers
+                  WHERE id = $1 AND deleted_at IS NULL",
+                to_uuid(id.ulid())
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(persistence)?;
+            return Err(if exists.is_some() {
+                IdentityRepoError::VersionConflict
+            } else {
+                IdentityRepoError::NotFound
+            });
+        };
+        let owner = updated.owner_org.map(org_id);
+        bump_scope(&mut tx, owner).await?;
+        let details = json!({"changed": changed_fields(patch)});
+        record(
+            &mut tx,
+            audit,
+            "identity_provider.update",
+            "identity_provider",
+            id.to_string(),
+            owner,
+            &details,
+        )
+        .await?;
+        commit(tx).await?;
+        version(updated.version)
+    }
+
+    async fn delete_provider(
+        &self,
+        audit: &AuditEntry,
+        id: IdentityProviderId,
+    ) -> Result<(), IdentityRepoError> {
+        let mut tx = begin(&self.pool).await?;
+        let owner = sqlx::query!(
+            "UPDATE identity_providers
+                SET deleted_at = now(), enabled = false, updated_at = now(), version = version + 1
+              WHERE id = $1 AND deleted_at IS NULL RETURNING owner_org",
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(IdentityRepoError::NotFound)?
+        .owner_org
+        .map(org_id);
+        let tokens = sqlx::query!(
+            "DELETE FROM scim_tokens WHERE provider_id = $1",
+            to_uuid(id.ulid())
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .rows_affected();
+        let mappings = sqlx::query!(
+            "DELETE FROM jwt_key_mappings WHERE provider_id = $1",
+            to_uuid(id.ulid())
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .rows_affected();
+        bump_scope(&mut tx, owner).await?;
+        let details = json!({"deleted_scim_tokens": tokens, "deleted_jwt_key_mappings": mappings});
+        record(
+            &mut tx,
+            audit,
+            "identity_provider.delete",
+            "identity_provider",
+            id.to_string(),
+            owner,
+            &details,
+        )
+        .await?;
+        commit(tx).await
+    }
+
+    async fn list_providers(
+        &self,
+        owner: Option<OrgId>,
+    ) -> Result<Vec<ProviderRow>, IdentityRepoError> {
+        let mut conn = self.pool.acquire().await.map_err(persistence)?;
+        fetch_providers(&mut conn, None, owner, false).await
+    }
+
+    async fn get_provider(&self, id: IdentityProviderId) -> Result<ProviderRow, IdentityRepoError> {
+        let mut conn = self.pool.acquire().await.map_err(persistence)?;
+        fetch_providers(&mut conn, Some(id), None, false)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(IdentityRepoError::NotFound)
+    }
+
+    async fn create_mapping(
+        &self,
+        audit: &AuditEntry,
+        m: &MappingRow,
+        idem: Option<&IdempotencyKey>,
+    ) -> Result<RoleMappingId, IdentityRepoError> {
+        let mut tx = begin(&self.pool).await?;
+        if let Some(idem) = idem
+            && let Slot::Replay(stored) = take_slot(&mut tx, idem, &m.id.to_string()).await?
+        {
+            return stored
+                .parse()
+                .map_err(|_| persistence("unreadable idempotent mapping id"));
+        }
+        let (owner, _) = lock_provider(&mut tx, m.provider_id).await?;
+        let (kind, claim, value) = match_columns(&m.match_);
+        let (platform_role, target_org, target_team, target_role) = mapping_columns(&m.target);
+        sqlx::query!(
+            "INSERT INTO idp_role_mappings
+               (id, provider_id, match_kind, match_claim, match_value, target_platform_role,
+                target_org_id, target_team_id, target_role, confirm_platform_role, created_by_user_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            to_uuid(m.id.ulid()),
+            to_uuid(m.provider_id.ulid()),
+            kind,
+            claim,
+            value,
+            platform_role,
+            opt_uuid(target_org, |o| o.ulid()),
+            opt_uuid(target_team, |t| t.ulid()),
+            target_role,
+            m.confirm_platform_role,
+            opt_uuid(m.created_by_user, |u| u.ulid())
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(write_error)?;
+        bump_scope(&mut tx, owner).await?;
+        let details = json!({
+            "provider_id": m.provider_id.to_string(),
+            "confirm_platform_role": m.confirm_platform_role,
+            "target_role": m.target.role().name(),
+        });
+        record(
+            &mut tx,
+            audit,
+            "idp_role_mapping.create",
+            "idp_role_mapping",
+            m.id.to_string(),
+            owner,
+            &details,
+        )
+        .await?;
+        commit(tx).await?;
+        Ok(m.id)
+    }
+
+    async fn delete_mapping(
+        &self,
+        audit: &AuditEntry,
+        provider: IdentityProviderId,
+        id: RoleMappingId,
+    ) -> Result<(), IdentityRepoError> {
+        let mut tx = begin(&self.pool).await?;
+        let (owner, _) = lock_provider(&mut tx, provider).await?;
+        let deleted = sqlx::query!(
+            "DELETE FROM idp_role_mappings WHERE id = $1 AND provider_id = $2",
+            to_uuid(id.ulid()),
+            to_uuid(provider.ulid())
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .rows_affected();
+        if deleted == 0 {
+            return Err(IdentityRepoError::NotFound);
+        }
+        bump_scope(&mut tx, owner).await?;
+        let details = json!({"provider_id": provider.to_string()});
+        record(
+            &mut tx,
+            audit,
+            "idp_role_mapping.delete",
+            "idp_role_mapping",
+            id.to_string(),
+            owner,
+            &details,
+        )
+        .await?;
+        commit(tx).await
+    }
+
+    async fn list_mappings(
+        &self,
+        provider: IdentityProviderId,
+    ) -> Result<Vec<MappingRow>, IdentityRepoError> {
+        let mut conn = self.pool.acquire().await.map_err(persistence)?;
+        fetch_mappings(&mut conn, Some(provider), false).await
+    }
+
+    async fn create_jwt_key_mapping(
+        &self,
+        audit: &AuditEntry,
+        m: &JwtKeyMappingRow,
+        idem: Option<&IdempotencyKey>,
+    ) -> Result<JwtKeyMappingId, IdentityRepoError> {
+        let mut tx = begin(&self.pool).await?;
+        if let Some(idem) = idem
+            && let Slot::Replay(stored) = take_slot(&mut tx, idem, &m.id.to_string()).await?
+        {
+            return stored
+                .parse()
+                .map_err(|_| persistence("unreadable idempotent mapping id"));
+        }
+        let (owner, kind) = lock_provider(&mut tx, m.provider_id).await?;
+        if kind != ProviderKind::Jwt {
+            return Err(IdentityRepoError::Invalid(
+                "only a jwt provider maps claims to keys".to_owned(),
+            ));
+        }
+        check_key_scope(&mut tx, owner, m.key_id).await?;
+        sqlx::query!(
+            "INSERT INTO jwt_key_mappings (id, provider_id, claim_name, claim_value, key_id, created_by)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            to_uuid(m.id.ulid()),
+            to_uuid(m.provider_id.ulid()),
+            m.claim_name,
+            m.claim_value,
+            to_uuid(m.key_id.ulid()),
+            m.created_by
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(write_error)?;
+        bump_scope(&mut tx, owner).await?;
+        let details =
+            json!({"provider_id": m.provider_id.to_string(), "key_id": m.key_id.to_string()});
+        record(
+            &mut tx,
+            audit,
+            "jwt_key_mapping.create",
+            "jwt_key_mapping",
+            m.id.to_string(),
+            owner,
+            &details,
+        )
+        .await?;
+        commit(tx).await?;
+        Ok(m.id)
+    }
+
+    async fn update_jwt_key_mapping(
+        &self,
+        audit: &AuditEntry,
+        id: JwtKeyMappingId,
+        expected_version: u64,
+        patch: &JwtKeyMappingPatch,
+    ) -> Result<u64, IdentityRepoError> {
+        let expected = i64::try_from(expected_version).map_err(persistence)?;
+        let mut tx = begin(&self.pool).await?;
+        let current = sqlx::query!(
+            "SELECT provider_id, version FROM jwt_key_mappings WHERE id = $1 FOR UPDATE",
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(IdentityRepoError::NotFound)?;
+        let provider = provider_id(current.provider_id);
+        let (owner, _) = lock_provider(&mut tx, provider).await?;
+        if current.version != expected {
+            return Err(IdentityRepoError::VersionConflict);
+        }
+        if let Some(key) = patch.key_id {
+            check_key_scope(&mut tx, owner, key).await?;
+        }
+        let new_version = sqlx::query_scalar!(
+            "UPDATE jwt_key_mappings SET
+               claim_name = COALESCE($2, claim_name), claim_value = COALESCE($3, claim_value),
+               key_id = COALESCE($4, key_id), version = version + 1
+             WHERE id = $1 RETURNING version",
+            to_uuid(id.ulid()),
+            patch.claim_name,
+            patch.claim_value,
+            opt_uuid(patch.key_id, |k| k.ulid())
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(write_error)?;
+        bump_scope(&mut tx, owner).await?;
+        let details = json!({"provider_id": provider.to_string()});
+        record(
+            &mut tx,
+            audit,
+            "jwt_key_mapping.update",
+            "jwt_key_mapping",
+            id.to_string(),
+            owner,
+            &details,
+        )
+        .await?;
+        commit(tx).await?;
+        version(new_version)
+    }
+
+    async fn delete_jwt_key_mapping(
+        &self,
+        audit: &AuditEntry,
+        id: JwtKeyMappingId,
+    ) -> Result<(), IdentityRepoError> {
+        let mut tx = begin(&self.pool).await?;
+        let provider = sqlx::query_scalar!(
+            "DELETE FROM jwt_key_mappings WHERE id = $1 RETURNING provider_id",
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .map(provider_id)
+        .ok_or(IdentityRepoError::NotFound)?;
+        let owner = sqlx::query_scalar!(
+            "SELECT owner_org FROM identity_providers WHERE id = $1",
+            to_uuid(provider.ulid())
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .map(org_id);
+        bump_scope(&mut tx, owner).await?;
+        let details = json!({"provider_id": provider.to_string()});
+        record(
+            &mut tx,
+            audit,
+            "jwt_key_mapping.delete",
+            "jwt_key_mapping",
+            id.to_string(),
+            owner,
+            &details,
+        )
+        .await?;
+        commit(tx).await
+    }
+
+    async fn list_jwt_key_mappings(
+        &self,
+        provider: IdentityProviderId,
+    ) -> Result<Vec<JwtKeyMappingRow>, IdentityRepoError> {
+        let mut conn = self.pool.acquire().await.map_err(persistence)?;
+        fetch_jwt_mappings(&mut conn, Some(provider), None).await
+    }
+
+    async fn get_jwt_key_mapping(
+        &self,
+        id: JwtKeyMappingId,
+    ) -> Result<JwtKeyMappingRow, IdentityRepoError> {
+        let mut conn = self.pool.acquire().await.map_err(persistence)?;
+        fetch_jwt_mappings(&mut conn, None, Some(id))
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(IdentityRepoError::NotFound)
+    }
+
+    async fn get_auth_settings(&self) -> Result<(AuthSettings, u64), IdentityRepoError> {
+        let mut conn = self.pool.acquire().await.map_err(persistence)?;
+        read_auth_settings(&mut conn).await
+    }
+
+    async fn update_auth_settings(
+        &self,
+        audit: &AuditEntry,
+        expected_version: u64,
+        settings: &AuthSettings,
+    ) -> Result<u64, IdentityRepoError> {
+        let expected = i64::try_from(expected_version).map_err(persistence)?;
+        let stored = serde_json::to_value(settings).map_err(persistence)?;
+        let mut tx = begin(&self.pool).await?;
+        let new_version = sqlx::query_scalar!(
+            "UPDATE platform_settings SET auth = $2, version = version + 1, updated_at = now()
+              WHERE id = 1 AND version = $1 RETURNING version",
+            expected,
+            stored
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(IdentityRepoError::VersionConflict)?;
+        bump_scope(&mut tx, None).await?;
+        record(
+            &mut tx,
+            audit,
+            "platform_settings.auth_update",
+            "platform_settings",
+            "1".to_owned(),
+            None,
+            &json!({}),
+        )
+        .await?;
+        commit(tx).await?;
+        version(new_version)
+    }
+
+    async fn get_auth_policy(&self, org: OrgId) -> Result<OrgAuthPolicy, IdentityRepoError> {
+        let raw = sqlx::query_scalar!(
+            "SELECT auth_policy FROM organizations WHERE id = $1 AND deleted_at IS NULL",
+            to_uuid(org.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(persistence)?
+        .ok_or(IdentityRepoError::NotFound)?;
+        serde_json::from_value(raw).map_err(|_| persistence("stored auth policy is unreadable"))
+    }
+
+    async fn put_auth_policy(
+        &self,
+        audit: &AuditEntry,
+        org: OrgId,
+        policy: &OrgAuthPolicy,
+    ) -> Result<(), IdentityRepoError> {
+        let stored = serde_json::to_value(policy).map_err(persistence)?;
+        let mut tx = begin(&self.pool).await?;
+        sqlx::query_scalar!(
+            "UPDATE organizations SET auth_policy = $2, updated_at = now()
+              WHERE id = $1 AND deleted_at IS NULL RETURNING id",
+            to_uuid(org.ulid()),
+            stored
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(IdentityRepoError::NotFound)?;
+        bump_scope(&mut tx, Some(org)).await?;
+        let details = json!({
+            "sso_enforced": policy.sso_enforced,
+            "allowed_providers": policy.allowed_providers.len(),
+        });
+        record(
+            &mut tx,
+            audit,
+            "organization.auth_policy_update",
+            "organization",
+            org.to_string(),
+            Some(org),
+            &details,
+        )
+        .await?;
+        commit(tx).await
+    }
+
+    async fn load_directory(&self) -> Result<DirectoryRows, IdentityRepoError> {
+        let mut tx = begin(&self.pool).await?;
+        sqlx::query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(persistence)?;
+        let providers = fetch_providers(&mut tx, None, None, true).await?;
+        let mappings = fetch_mappings(&mut tx, None, true).await?;
+        let (settings, _) = read_auth_settings(&mut tx).await?;
+        let orgs = read_orgs(&mut tx).await?;
+        commit(tx).await?;
+        Ok(DirectoryRows {
+            providers,
+            mappings,
+            settings,
+            orgs,
+        })
+    }
+
+    async fn team_orgs(
+        &self,
+        teams: &[TeamId],
+    ) -> Result<BTreeMap<TeamId, OrgId>, IdentityRepoError> {
+        let ids: Vec<Uuid> = teams.iter().map(|t| to_uuid(t.ulid())).collect();
+        let rows = sqlx::query!(
+            "SELECT id, org_id FROM teams WHERE id = ANY($1) AND deleted_at IS NULL",
+            &ids
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(persistence)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (TeamId::new(from_uuid(r.id)), org_id(r.org_id)))
+            .collect())
+    }
+
+    async fn credential_ref(&self, id: CredentialId) -> Result<CredentialRef, IdentityRepoError> {
+        let row = sqlx::query!(
+            "SELECT owner_org, credential_kind FROM credentials WHERE id = $1",
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(persistence)?
+        .ok_or(IdentityRepoError::NotFound)?;
+        Ok(CredentialRef {
+            owner_org: row.owner_org.map(org_id),
+            kind: parse::<CredentialKind>("credential_kind", &row.credential_kind)?,
+        })
+    }
+
+    async fn mapped_key(&self, key: ApiKeyId) -> Result<MappedKey, IdentityRepoError> {
+        let mut conn = self.pool.acquire().await.map_err(persistence)?;
+        let k = sqlx::query!(
+            "SELECT org_id, team_id, project_id, owner_user_id, owner_service_account_id
+               FROM api_keys WHERE id = $1 AND deleted_at IS NULL",
+            to_uuid(key.ulid())
+        )
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(persistence)?
+        .ok_or(IdentityRepoError::NotFound)?;
+        let org = org_id(k.org_id);
+        let held = match (k.owner_user_id, k.owner_service_account_id) {
+            (Some(user), _) => user_grants(&mut conn, user).await?,
+            (None, Some(sa)) => {
+                service_account_grants(&mut conn, sa, k.team_id, k.project_id, org).await?
+            }
+            (None, None) => Vec::new(),
+        };
+        Ok(MappedKey {
+            org,
+            owner_user: k.owner_user_id.map(|u| UserId::new(from_uuid(u))),
+            held,
+        })
+    }
+}
+
+/// Every role row of `user`: the platform role and each membership with its organization.
+async fn user_grants(
+    conn: &mut PgConnection,
+    user: Uuid,
+) -> Result<Vec<(RoleGrant, Option<OrgId>)>, IdentityRepoError> {
+    let platform = sqlx::query_scalar!("SELECT platform_role FROM users WHERE id = $1", user)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(persistence)?;
+    let memberships = sqlx::query!(
+        "SELECT role, org_id, team_id, project_id FROM memberships WHERE user_id = $1",
+        user
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(persistence)?;
+    let mut held = Vec::new();
+    if let Some(name) = platform {
+        held.push((
+            RoleGrant {
+                role: parse("platform_role", &name)?,
+                scope: RoleScope::Platform,
+            },
+            None,
+        ));
+    }
+    for m in memberships {
+        let org = org_id(m.org_id);
+        let scope = match (m.project_id, m.team_id) {
+            (Some(p), _) => RoleScope::Project(ProjectId::new(from_uuid(p))),
+            (None, Some(t)) => RoleScope::Team(TeamId::new(from_uuid(t))),
+            (None, None) => RoleScope::Org(org),
+        };
+        held.push((
+            RoleGrant {
+                role: parse("role", &m.role)?,
+                scope,
+            },
+            Some(org),
+        ));
+    }
+    Ok(held)
+}
+
+/// The role row a ServiceAccount's key is bound to: its role at the key's project, else team.
+async fn service_account_grants(
+    conn: &mut PgConnection,
+    service_account: Uuid,
+    team: Uuid,
+    project: Option<Uuid>,
+    org: OrgId,
+) -> Result<Vec<(RoleGrant, Option<OrgId>)>, IdentityRepoError> {
+    let role = sqlx::query_scalar!(
+        "SELECT role FROM service_accounts WHERE id = $1",
+        service_account
+    )
+    .fetch_one(conn)
+    .await
+    .map_err(persistence)?;
+    let scope = match project {
+        Some(p) => RoleScope::Project(ProjectId::new(from_uuid(p))),
+        None => RoleScope::Team(TeamId::new(from_uuid(team))),
+    };
+    Ok(vec![(
+        RoleGrant {
+            role: parse("role", &role)?,
+            scope,
+        },
+        Some(org),
+    )])
+}

@@ -11,6 +11,7 @@ use url::{Host, Url};
 
 use crate::{
     controls::is_never_forwarded,
+    credential::CredentialKind,
     ids::{OrgId, TeamId},
     license::feature::FeatureId,
 };
@@ -39,6 +40,44 @@ persisted_names!(ProviderKind, name, {
     CustomAuthWebhook => "custom_auth_webhook",
     CustomSsoWebhook => "custom_sso_webhook",
 });
+
+/// Whether a provider's logins take effect (`Active`) or are only evaluated and audited
+/// (`Shadow`, §8.21.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProviderMode {
+    Active,
+    Shadow,
+}
+
+persisted_names!(ProviderMode, name, {
+    Active => "active",
+    Shadow => "shadow",
+});
+
+/// The credential kinds a provider's two credential references accept (D34). An empty list means
+/// the kind has no credential in that slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CredentialSlots {
+    pub primary: &'static [CredentialKind],
+    pub aux: &'static [CredentialKind],
+}
+
+/// OIDC and introspection keep their client secret in `credential_id`; SAML keeps the SP keypair
+/// there and the rotation keypair in `aux_credential_id`; webhooks keep the HMAC secret there and
+/// an optional mTLS client certificate in `aux_credential_id`.
+pub fn credential_slots(kind: ProviderKind) -> CredentialSlots {
+    const SECRET: &[CredentialKind] = &[CredentialKind::IdentitySecret];
+    const KEYPAIR: &[CredentialKind] = &[CredentialKind::SamlSpKeypair];
+    const MTLS: &[CredentialKind] = &[CredentialKind::TlsClient];
+    const NONE: &[CredentialKind] = &[];
+    let (primary, aux) = match kind {
+        ProviderKind::Oidc | ProviderKind::Oauth2Introspection => (SECRET, NONE),
+        ProviderKind::Saml => (KEYPAIR, KEYPAIR),
+        ProviderKind::CustomAuthWebhook | ProviderKind::CustomSsoWebhook => (SECRET, MTLS),
+        ProviderKind::Scim | ProviderKind::Jwt | ProviderKind::Oauth2Proxy => (NONE, NONE),
+    };
+    CredentialSlots { primary, aux }
+}
 
 /// Organizations may only run OIDC, SAML, SCIM and JWT providers (§8.21.2).
 pub fn allowed_scope(kind: ProviderKind, scope: ProviderScope) -> bool {
@@ -453,7 +492,7 @@ fn inline_secret(json: &Value) -> Option<&'static str> {
     }
 }
 
-fn decode<T: DeserializeOwned>(json: &Value) -> Result<T, ConfigError> {
+pub(super) fn decode<T: DeserializeOwned>(json: &Value) -> Result<T, ConfigError> {
     serde_path_to_error::deserialize(json).map_err(|e| ConfigError::Malformed {
         path: e.path().to_string(),
     })
