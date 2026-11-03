@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO scim_group_members (group_id, user_id)\n         SELECT group_id, $2 FROM scim_group_members WHERE user_id = $1\n         ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a8a29dfaa8e4fa32ec538f84e48f6165d2eb84250579784f11ddc5765a022f22"
+}

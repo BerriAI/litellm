@@ -8,12 +8,16 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ipnet::IpNet;
 use jiff::Timestamp;
+use litellm_domain::authz::role_rank;
 use litellm_domain::authz::{Role, RoleGrant, RoleScope};
 use litellm_domain::credential::CredentialKind;
-use litellm_domain::identity::login::{ClaimStatus, IdentityChannel, OrgAuthPolicy};
+use litellm_domain::identity::login::{
+    ClaimStatus, IdentityChannel, OrgAuthPolicy, claim_expired, may_open_claim, verify_now_due,
+};
 use litellm_domain::identity::mapping::{MappingMatch, MappingTarget, RoleSync};
 use litellm_domain::identity::provider::ProviderKind;
 use litellm_domain::identity::{AuthSettings, validate_auth_settings};
@@ -1307,6 +1311,27 @@ impl DomainRepo for PgDomainRepo {
         claim: &NewClaim,
     ) -> Result<EmailDomainClaimId, DomainError> {
         let mut tx = self.admin.begin().await.map_err(domain_db)?;
+        let org = to_uuid(claim.org.ulid());
+        sqlx::query_scalar!(
+            "SELECT id FROM organizations WHERE id = $1 AND deleted_at IS NULL
+               FOR NO KEY UPDATE",
+            org
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(domain_db)?
+        .ok_or(DomainError::NotFound)?;
+        let pending = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM org_email_domains
+                WHERE org_id = $1 AND status = 'pending'"#,
+            org
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(domain_db)?;
+        if !may_open_claim(u32::try_from(pending).unwrap_or(u32::MAX)) {
+            return Err(DomainError::TooManyPending);
+        }
         let inserted = sqlx::query!(
             "INSERT INTO org_email_domains
                (id, domain, org_id, status, challenge_token, requested_by_user_id)
@@ -1428,6 +1453,78 @@ impl DomainRepo for PgDomainRepo {
         .await
         .map_err(domain_db)?;
         tx.commit().await.map_err(domain_db)
+    }
+
+    async fn expire_pending(&self, lease: &LeaderLease) -> Result<u64, DomainError> {
+        let mut tx = self.jobs.begin().await.map_err(domain_db)?;
+        fence(&mut tx, lease).await.map_err(domain_fenced)?;
+        let expired: Vec<_> = sqlx::query!(
+            r#"SELECT id, org_id, domain,
+                      (extract(epoch from (now() - created_at)) * 1000000)::bigint AS "age_us!"
+                 FROM org_email_domains WHERE status = 'pending' ORDER BY id FOR UPDATE"#
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(domain_db)?
+        .into_iter()
+        .filter(|r| claim_expired(Duration::from_micros(u64::try_from(r.age_us).unwrap_or(0))))
+        .collect();
+        let mut orgs = BTreeSet::new();
+        for claim in &expired {
+            sqlx::query!(
+                "UPDATE org_email_domains SET status = 'revoked' WHERE id = $1",
+                claim.id
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(domain_db)?;
+            orgs.insert(claim.org_id);
+            let details = json!({ "domain": claim.domain, "reason": "pending_ttl" });
+            audit_claim(
+                &mut tx,
+                &self.system_audit(lease),
+                "email_domain.expire",
+                (claim.id, claim.org_id),
+                &details,
+            )
+            .await?;
+        }
+        for org in orgs {
+            bump_claim_org(&mut tx, org).await?;
+        }
+        tx.commit().await.map_err(domain_db)?;
+        u64::try_from(expired.len()).map_err(domain_db)
+    }
+
+    async fn reserve_check(&self, id: EmailDomainClaimId) -> Result<bool, DomainError> {
+        let mut tx = self.admin.begin().await.map_err(domain_db)?;
+        let claim = to_uuid(id.ulid());
+        let Some(row) = sqlx::query!(
+            r#"SELECT (extract(epoch from (now() - last_checked_at)) * 1000000)::bigint AS since_us
+                 FROM org_email_domains WHERE id = $1 AND status = 'pending' FOR UPDATE"#,
+            claim
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(domain_db)?
+        else {
+            return Ok(false);
+        };
+        let since = row
+            .since_us
+            .map(|us| Duration::from_micros(u64::try_from(us).unwrap_or(0)));
+        if !verify_now_due(since) {
+            return Ok(false);
+        }
+        sqlx::query!(
+            "UPDATE org_email_domains SET last_checked_at = now() WHERE id = $1",
+            claim
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(domain_db)?;
+        tx.commit().await.map_err(domain_db)?;
+        Ok(true)
     }
 
     async fn revoke(&self, audit: &AuditEntry, id: EmailDomainClaimId) -> Result<(), DomainError> {
@@ -1661,7 +1758,7 @@ impl UserIdentityRepo for PgUserIdentityRepo {
         }
         let mut tx = self.pool.begin().await.map_err(merge_db)?;
         let (from, into) = (to_uuid(req.from.ulid()), to_uuid(req.into.ulid()));
-        let home = lock_parties(&mut tx, from, into, req.org).await?;
+        let home = lock_parties(&mut tx, from, into, req.org, req.foreign_links_allowed).await?;
         let from_counted = has_controlled_link(&mut tx, from).await.map_err(merge_db)?;
         let into_counted = has_controlled_link(&mut tx, into).await.map_err(merge_db)?;
         let identities = sqlx::query!(
@@ -1673,6 +1770,7 @@ impl UserIdentityRepo for PgUserIdentityRepo {
         .await
         .map_err(merge_db)?
         .rows_affected();
+        move_scim_and_invitations(&mut tx, from, into).await?;
         let (memberships_moved, memberships_dropped, mut touched) =
             move_memberships(&mut tx, from, into).await?;
         let key_orgs = sqlx::query_scalar!(
@@ -1731,6 +1829,7 @@ async fn lock_parties(
     from: Uuid,
     into: Uuid,
     authorized_org: Option<OrgId>,
+    foreign_links_allowed: bool,
 ) -> Result<Option<OrgId>, MergeError> {
     let rows = sqlx::query!(
         "SELECT id, status, home_org_id, platform_role FROM users
@@ -1771,6 +1870,23 @@ async fn lock_parties(
             return Err(MergeError::CrossOrg);
         }
     }
+    if !foreign_links_allowed {
+        let foreign = sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM user_identities i
+                                JOIN identity_providers p ON p.id = i.provider_id
+                               WHERE i.user_id = $1
+                                 AND ($2::uuid IS NULL OR p.owner_org IS DISTINCT FROM $2))
+                      AS "foreign!""#,
+            from,
+            source.home_org_id
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(merge_db)?;
+        if foreign {
+            return Err(MergeError::CrossOrg);
+        }
+    }
     Ok(home)
 }
 
@@ -1807,7 +1923,7 @@ async fn move_memberships(
     let mut drop_ids = Vec::new();
     for (row, role) in &source {
         match target.iter().find(|(other, _)| key(other) == key(row)) {
-            Some((other, other_role)) if role < other_role => {
+            Some((other, other_role)) if role_rank(*role) < role_rank(*other_role) => {
                 drop_ids.push(other.0);
                 keep.push(row.0);
             }
@@ -1876,4 +1992,46 @@ async fn audit_merge(
     write_audit_details(conn, &source_audit, absorbed, &details)
         .await
         .map_err(merge_db)
+}
+
+/// Hands the SCIM state of `from` to `into` so provisioning follows the surviving account, and
+/// voids the invitations still open for `from`: re-pointing them would let `into` accept
+/// memberships nobody offered it.
+async fn move_scim_and_invitations(
+    conn: &mut PgConnection,
+    from: Uuid,
+    into: Uuid,
+) -> Result<(), MergeError> {
+    sqlx::query!(
+        "UPDATE scim_external_ids SET resource_id = $2
+          WHERE resource_type = 'User' AND resource_id = $1",
+        from,
+        into
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(merge_db)?;
+    sqlx::query!(
+        "INSERT INTO scim_group_members (group_id, user_id)
+         SELECT group_id, $2 FROM scim_group_members WHERE user_id = $1
+         ON CONFLICT DO NOTHING",
+        from,
+        into
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(merge_db)?;
+    sqlx::query!("DELETE FROM scim_group_members WHERE user_id = $1", from)
+        .execute(&mut *conn)
+        .await
+        .map_err(merge_db)?;
+    sqlx::query!(
+        "UPDATE invitations SET revoked_at = now()
+          WHERE user_id = $1 AND accepted_at IS NULL AND revoked_at IS NULL",
+        from
+    )
+    .execute(&mut *conn)
+    .await
+    .map(drop)
+    .map_err(merge_db)
 }

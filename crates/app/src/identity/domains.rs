@@ -47,6 +47,10 @@ pub enum DomainsError {
     NotFound,
     #[error("domain is already claimed")]
     AlreadyClaimed,
+    #[error("the organization has too many pending claims")]
+    TooManyPending,
+    #[error("the claim was checked a moment ago")]
+    TooSoon,
     #[error("invalid domain")]
     InvalidDomain,
     #[error(transparent)]
@@ -60,6 +64,7 @@ impl From<DomainError> for DomainsError {
         match e {
             DomainError::AlreadyClaimed => DomainsError::AlreadyClaimed,
             DomainError::Invalid => DomainsError::InvalidDomain,
+            DomainError::TooManyPending => DomainsError::TooManyPending,
             DomainError::NotFound => DomainsError::NotFound,
             DomainError::Fenced(fenced) => DomainsError::Persistence(fenced.to_string()),
             DomainError::Persistence(reason) => DomainsError::Persistence(reason),
@@ -209,6 +214,9 @@ where
             domain: row.domain.clone(),
             challenge_token: token.clone(),
         };
+        if !self.repo.reserve_check(id).await? {
+            return Err(DomainsError::TooSoon);
+        }
         if !challenge_met(&self.resolver, &pending).await {
             return Ok(VerifyOutcome::Unverified);
         }
@@ -218,7 +226,10 @@ where
             .await
         {
             Ok(()) => Ok(VerifyOutcome::Verified),
-            Err(DomainError::NotFound) => Ok(VerifyOutcome::Unverified),
+            Err(DomainError::NotFound) => Ok(match self.repo.get(id).await?.status {
+                ClaimStatus::Verified => VerifyOutcome::Verified,
+                ClaimStatus::Pending | ClaimStatus::Revoked => VerifyOutcome::Unverified,
+            }),
             Err(other) => Err(other.into()),
         }
     }
@@ -329,6 +340,10 @@ where
             DomainError::Fenced(fenced) => fenced,
             other => RunFailure::failed(other).into_job_error("domain_claim_verify_failed"),
         };
+        let expired = self.repo.expire_pending(lease).await.map_err(fail)?;
+        if expired > 0 {
+            tracing::info!(event = "domain_claims_expired", expired);
+        }
         let pending = self.repo.pending(VERIFY_BATCH).await.map_err(fail)?;
         let verdicts: Vec<(PendingClaim, bool)> = futures_util::stream::iter(pending)
             .map(|claim| async move {
@@ -430,7 +445,10 @@ where
             .collect())
     }
 
-    /// Removes one link and ends the user's sessions.
+    /// Removes one link and ends the user's sessions. Removing a user's only login method leaves
+    /// the account active without links; the next SSO login of that person is refused because
+    /// the account still holds the e-mail (`EmailInUse`), so an administrator has to relink or
+    /// disable it.
     pub async fn unlink(&self, actor: &Actor, id: UserIdentityId) -> Result<(), DomainsError> {
         let write = Action::Write(AdminResource::UserIdentities);
         let row = self
@@ -478,6 +496,19 @@ where
         if source.status != UserStatus::Active || target.status != UserStatus::Active {
             return Err(DomainsError::Merge(MergeError::Inactive));
         }
+        let foreign_links_allowed = authorize(
+            &actor.subject,
+            &Action::Write(AdminResource::UserIdentities),
+            &Target::default(),
+        ) == Decision::Allow;
+        if !foreign_links_allowed {
+            let own = |row: &UserIdentityRow| {
+                row.provider_owner_org.is_some() && row.provider_owner_org == source.home_org
+            };
+            if !self.repo.list(Some(from), None).await?.iter().all(own) {
+                return Err(DomainsError::Forbidden);
+            }
+        }
         let evaluation = self.license.load();
         let req = MergeRequest {
             from,
@@ -485,6 +516,7 @@ where
             org: source.home_org,
             limits: evaluation.effective_license.map(|_| evaluation.limits),
             source_audit: EventId::new(self.ids.ulid()),
+            foreign_links_allowed,
         };
         Ok(self.repo.merge(&self.audit(actor), &req).await?)
     }
