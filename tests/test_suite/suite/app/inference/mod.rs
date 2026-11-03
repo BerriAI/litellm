@@ -1,5 +1,7 @@
 mod continuation;
 mod controls;
+mod count_tokens;
+mod embeddings;
 mod hedge;
 mod mock_stream;
 mod pipeline;

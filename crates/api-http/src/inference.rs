@@ -23,16 +23,17 @@ use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use litellm_app::auth::{AuthError, Principal};
 use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
+use litellm_app::inference::count_tokens::{CountTokens, Counted};
 use litellm_app::inference::models::ModelListing;
 use litellm_app::inference::{
-    CallEndpoint, CallPipeline, CallResponse, ChatEndpoint, CompletionsEndpoint, Inbound,
-    MessagesEndpoint, PipelineServices, ResponseBody, ResponseHeaders,
+    CallEndpoint, CallPipeline, CallResponse, ChatEndpoint, CompletionsEndpoint,
+    EmbeddingsEndpoint, Inbound, MessagesEndpoint, PipelineServices, ResponseBody, ResponseHeaders,
 };
 use litellm_app::ops::edge::{EventLogGate, EventLogVerdict, SharedStatus};
 use litellm_domain::ids::RequestId;
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::Instrument;
 
 use crate::auth::credentials;
@@ -51,6 +52,7 @@ const TRACESTATE: &str = "tracestate";
 const EVENT_LOGGING_PATH: &str = "/api/event_logging/batch";
 const MODELS_PATH: &str = "/v1/models";
 const MODEL_PATH: &str = "/v1/models/{id}";
+const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
 /// Headers the pipeline never receives: credentials, and the ids this module owns.
 const WITHHELD: [&str; 8] = [
     "authorization",
@@ -144,6 +146,15 @@ pub fn router<A: ApiAuthentication + 'static>(
             call_route::<MessagesEndpoint, A>(ErrorProtocol::Anthropic, "/v1/messages"),
         )
         .route(
+            "/v1/embeddings",
+            call_route::<EmbeddingsEndpoint, A>(ErrorProtocol::OpenAi, "/v1/embeddings"),
+        )
+        .route(
+            "/embeddings",
+            call_route::<EmbeddingsEndpoint, A>(ErrorProtocol::OpenAi, "/embeddings"),
+        )
+        .route(COUNT_TOKENS_PATH, post(count_tokens::<A>))
+        .route(
             "/openai/deployments/{model}/chat/completions",
             alias_route::<ChatEndpoint, A>(
                 ErrorProtocol::OpenAi,
@@ -169,6 +180,20 @@ pub fn router<A: ApiAuthentication + 'static>(
             alias_route::<CompletionsEndpoint, A>(
                 ErrorProtocol::OpenAi,
                 "/engines/{model}/completions",
+            ),
+        )
+        .route(
+            "/openai/deployments/{model}/embeddings",
+            alias_route::<EmbeddingsEndpoint, A>(
+                ErrorProtocol::OpenAi,
+                "/openai/deployments/{model}/embeddings",
+            ),
+        )
+        .route(
+            "/engines/{model}/embeddings",
+            alias_route::<EmbeddingsEndpoint, A>(
+                ErrorProtocol::OpenAi,
+                "/engines/{model}/embeddings",
             ),
         )
         .route(MODELS_PATH, get(list_models::<A>))
@@ -471,6 +496,66 @@ async fn serve<E: CallEndpoint, A: ApiAuthentication + 'static>(
     .await
 }
 
+/// What the edge hands a pipeline once the request is admitted to the instance: the call, the
+/// slot that counts it as in flight, and the guard that cancels it when the client goes away.
+struct Arrival {
+    inbound: Inbound,
+    in_flight: InFlightGuard,
+    client_gone: DropGuard,
+}
+
+async fn arrive<A: ApiAuthentication + 'static>(
+    http: &Http<A>,
+    entry: &Entry,
+    route: Route,
+    path_model: Option<String>,
+    parts: &Parts,
+    body: Body,
+) -> Result<Arrival, Box<Response>> {
+    let Some(in_flight) = http.edge.drain.enter() else {
+        return Err(Box::new(refuse(EdgeRefusal::ShuttingDown, route.protocol)));
+    };
+    let creds = match credentials(&parts.headers) {
+        Ok(Some(creds)) => creds,
+        Ok(None) => {
+            return Err(Box::new(fail(
+                &AppError::Auth(AuthError::Unauthenticated),
+                route.protocol,
+            )));
+        }
+        Err(error) => return Err(Box::new(fail(&AppError::Auth(error), route.protocol))),
+    };
+    let ctx = http
+        .context(parts, route.pattern)
+        .map_err(|error| Box::new(fail(&error, route.protocol)))?;
+    let limit = http.edge.max_body_bytes;
+    let raw = read_body(body, &parts.headers, limit, true)
+        .await
+        .map_err(|error| Box::new(body_failure(&error, limit, route.protocol)))?;
+    let raw = match path_model
+        .as_deref()
+        .map(|model| with_path_model(raw.clone(), model))
+    {
+        None => raw,
+        Some(Ok(merged)) => merged,
+        Some(Err(error)) => return Err(Box::new(fail(&error, route.protocol))),
+    };
+    let cancel = CancellationToken::new();
+    let client_gone = cancel.clone().drop_guard();
+    Ok(Arrival {
+        inbound: Inbound {
+            creds: Some(creds),
+            ctx,
+            headers: forwarded(&parts.headers, &entry.ids),
+            body: raw,
+            request_id: entry.request_id,
+            cancel,
+        },
+        in_flight,
+        client_gone,
+    })
+}
+
 async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
     http: &Http<A>,
     entry: Arc<Entry>,
@@ -479,49 +564,75 @@ async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
     parts: &Parts,
     body: Body,
 ) -> Response {
-    let Some(in_flight) = http.edge.drain.enter() else {
-        return refuse(EdgeRefusal::ShuttingDown, route.protocol);
+    let arrival = match arrive(http, &entry, route, path_model, parts, body).await {
+        Ok(arrival) => arrival,
+        Err(response) => return *response,
     };
-    let creds = match credentials(&parts.headers) {
-        Ok(Some(creds)) => creds,
-        Ok(None) => return fail(&AppError::Auth(AuthError::Unauthenticated), route.protocol),
-        Err(error) => return fail(&AppError::Auth(error), route.protocol),
-    };
-    let ctx = match http.context(parts, route.pattern) {
-        Ok(ctx) => ctx,
-        Err(error) => return fail(&error, route.protocol),
-    };
-    let limit = http.edge.max_body_bytes;
-    let raw = match read_body(body, &parts.headers, limit, true).await {
-        Ok(raw) => raw,
-        Err(error) => return body_failure(&error, limit, route.protocol),
-    };
-    let raw = match path_model
-        .as_deref()
-        .map(|model| with_path_model(raw.clone(), model))
-    {
-        None => raw,
-        Some(Ok(merged)) => merged,
-        Some(Err(error)) => return fail(&error, route.protocol),
-    };
-    let cancel = CancellationToken::new();
-    let client_gone = cancel.clone().drop_guard();
     let result = CallPipeline::<E, A>::new(Arc::clone(&http.svc))
-        .run(Inbound {
-            creds: Some(creds),
-            ctx,
-            headers: forwarded(&parts.headers, &entry.ids),
-            body: raw,
-            request_id: entry.request_id,
-            cancel,
-        })
+        .run(arrival.inbound)
         .await;
-    drop(client_gone.disarm());
+    drop(arrival.client_gone.disarm());
     http.edge.drain.tally(result.as_ref().err());
     match result {
-        Ok(response) => success::<E>(response, route.protocol, in_flight),
+        Ok(response) => success::<E>(response, route.protocol, arrival.in_flight),
         Err(error) => fail(&error, route.protocol),
     }
+}
+
+/// `POST /v1/messages/count_tokens`: counted in the request rate, never billed.
+async fn count_tokens<A: ApiAuthentication + 'static>(
+    State(http): State<Arc<Http<A>>>,
+    req: Request,
+) -> Response {
+    let route = Route {
+        pattern: COUNT_TOKENS_PATH,
+        protocol: ErrorProtocol::Anthropic,
+    };
+    let (parts, body) = req.into_parts();
+    traced(&http, &parts.headers, route.pattern, |entry| {
+        count::<A>(&http, entry, route, &parts, body)
+    })
+    .await
+}
+
+async fn count<A: ApiAuthentication + 'static>(
+    http: &Http<A>,
+    entry: Arc<Entry>,
+    route: Route,
+    parts: &Parts,
+    body: Body,
+) -> Response {
+    let arrival = match arrive(http, &entry, route, None, parts, body).await {
+        Ok(arrival) => arrival,
+        Err(response) => return *response,
+    };
+    let result = CountTokens::new(Arc::clone(&http.svc))
+        .run(arrival.inbound)
+        .await;
+    drop(arrival.client_gone.disarm());
+    http.edge.drain.tally(result.as_ref().err());
+    let _in_flight = arrival.in_flight;
+    match result {
+        Ok(counted) => counted_response(&counted, route.protocol),
+        Err(error) => fail(&error, route.protocol),
+    }
+}
+
+fn counted_response(counted: &Counted, protocol: ErrorProtocol) -> Response {
+    let Ok(bytes) = serde_json::to_vec(&counted.response) else {
+        return fail(&AppError::Internal("response encoding"), protocol);
+    };
+    let mut headers = ratelimit_headers(&counted.ratelimit);
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if counted.estimated {
+        set(&mut headers, "x-litellm-token-count", "estimated");
+    }
+    let mut out = Response::new(Body::from(bytes));
+    *out.headers_mut() = headers;
+    out
 }
 
 fn set(headers: &mut HeaderMap, name: &'static str, value: &str) {
