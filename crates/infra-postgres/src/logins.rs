@@ -721,7 +721,7 @@ async fn sync_roles(
     }
     let mut removed = false;
     for target in &plan.diff.remove {
-        removed |= remove_grant(conn, plan, user, target).await?;
+        removed |= remove_grant(conn, plan.provider, user, target).await?;
         touched.extend(target.org());
     }
     let mut ids = plan.ids.memberships.iter();
@@ -729,7 +729,7 @@ async fn sync_roles(
         let id = ids
             .next()
             .ok_or_else(|| db("no membership id for a granted role"))?;
-        add_grant(conn, plan, user, *id, target).await?;
+        add_grant(conn, plan.provider, user, *id, target).await?;
         touched.extend(target.org());
     }
     if removed && !created {
@@ -765,13 +765,13 @@ async fn sync_roles(
         .map_err(db)
 }
 
-async fn remove_grant(
+pub(crate) async fn remove_grant(
     conn: &mut PgConnection,
-    plan: &AppliedPlan,
+    provider: IdentityProviderId,
     user: UserId,
     target: &GrantTarget,
 ) -> Result<bool, LoginRepoError> {
-    let provider = to_uuid(plan.provider.ulid());
+    let provider = to_uuid(provider.ulid());
     match target {
         GrantTarget::Platform(role) => remove_platform_role(conn, user, provider, *role).await,
         GrantTarget::Org(org, role) => {
@@ -860,16 +860,16 @@ async fn remove_platform_role(
 /// Adds a grant unless the user already holds something at that location: a manual membership or
 /// platform role is never overwritten. A team or organization that is gone, or a system team,
 /// takes no member.
-async fn add_grant(
+pub(crate) async fn add_grant(
     conn: &mut PgConnection,
-    plan: &AppliedPlan,
+    provider: IdentityProviderId,
     user: UserId,
     id: MembershipId,
     target: &GrantTarget,
 ) -> Result<(), LoginRepoError> {
     let (user, provider, id) = (
         to_uuid(user.ulid()),
-        to_uuid(plan.provider.ulid()),
+        to_uuid(provider.ulid()),
         to_uuid(id.ulid()),
     );
     let granted = match target {

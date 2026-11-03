@@ -4,3 +4,4 @@ mod local;
 mod login;
 mod network;
 mod providers;
+mod scim;

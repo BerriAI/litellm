@@ -13,6 +13,7 @@ mod partitions;
 mod pools;
 mod revision;
 mod schema;
+mod scim;
 mod snapshot;
 mod snapshot_p3;
 mod tenancy;

@@ -24,6 +24,7 @@ pub mod partitions;
 pub mod pools;
 pub mod revision;
 pub mod schema;
+pub mod scim;
 pub mod seed;
 pub mod snapshot;
 pub mod team_deks;

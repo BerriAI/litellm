@@ -1,0 +1,10 @@
+{
+  "source": "RFC 7644 3.5.2.3 replace single-valued attribute",
+  "resource": "user",
+  "current": {"userName": "bjensen@example.com", "externalId": "e1", "displayName": "Babs Jensen", "active": true},
+  "patch": {
+    "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+    "Operations": [{"op": "replace", "path": "displayName", "value": "Barbara Jensen"}]
+  },
+  "expect": {"displayName": "Barbara Jensen"}
+}

@@ -962,7 +962,7 @@ fn hide_missing(actor: &Actor, e: IdentityError) -> IdentityError {
 }
 
 /// The Target of a provider-bound resource, from the provider row's `owner_org`.
-fn provider_target(owner: Option<OrgId>) -> Target {
+pub(super) fn provider_target(owner: Option<OrgId>) -> Target {
     Target {
         org: owner,
         provider_scope: Some(scope_of(owner)),

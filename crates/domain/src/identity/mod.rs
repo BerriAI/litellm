@@ -6,6 +6,7 @@ pub mod mapping;
 pub mod network;
 pub mod password;
 pub mod provider;
+pub mod scim;
 pub mod session;
 pub mod throttle;
 pub mod webhook;

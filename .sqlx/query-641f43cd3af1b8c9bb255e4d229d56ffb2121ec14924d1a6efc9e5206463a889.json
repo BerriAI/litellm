@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO scim_change_guard (provider_id, approved_until)\n             VALUES ($1, timestamptz 'epoch' + $2::bigint * interval '1 microsecond')\n             ON CONFLICT (provider_id) DO UPDATE\n               SET approved_until = excluded.approved_until, tripped_at = NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "641f43cd3af1b8c9bb255e4d229d56ffb2121ec14924d1a6efc9e5206463a889"
+}

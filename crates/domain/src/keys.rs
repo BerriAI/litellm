@@ -96,15 +96,24 @@ pub fn render_key(
     prefix_bytes: &[u8],
     secret_bytes: &[u8],
 ) -> Result<(SecretValue, KeyPrefix), KeyFormatError> {
+    render_marked(MARKER, prefix_bytes, secret_bytes)
+}
+
+/// [`render_key`] for a token family with its own `marker` (`scim-`).
+pub fn render_marked(
+    marker: &str,
+    prefix_bytes: &[u8],
+    secret_bytes: &[u8],
+) -> Result<(SecretValue, KeyPrefix), KeyFormatError> {
     let mut key = Zeroizing::new(String::with_capacity(
-        MARKER.len() + PREFIX_LEN + 1 + SECRET_LEN,
+        marker.len() + PREFIX_LEN + 1 + SECRET_LEN,
     ));
-    key.push_str(MARKER);
+    key.push_str(marker);
     sample_into(prefix_bytes, PREFIX_LEN, &mut key)?;
     key.push('-');
     sample_into(secret_bytes, SECRET_LEN, &mut key)?;
     let prefix = key
-        .get(MARKER.len()..MARKER.len() + PREFIX_LEN)
+        .get(marker.len()..marker.len() + PREFIX_LEN)
         .ok_or(KeyFormatError::WrongShape)
         .and_then(KeyPrefix::parse)?;
     Ok((SecretValue::new(std::mem::take(&mut *key)), prefix))
@@ -112,8 +121,13 @@ pub fn render_key(
 
 /// Strict `^sk-[0-9A-Za-z]{8}-[0-9A-Za-z]{32}$`; anything else is never looked up.
 pub fn parse_key(token: &str) -> Result<ParsedKey, KeyFormatError> {
+    parse_marked(MARKER, token)
+}
+
+/// [`parse_key`] for a token family with its own `marker`.
+pub fn parse_marked(marker: &str, token: &str) -> Result<ParsedKey, KeyFormatError> {
     let (prefix, secret) = token
-        .strip_prefix(MARKER)
+        .strip_prefix(marker)
         .and_then(|rest| rest.split_once('-'))
         .ok_or(KeyFormatError::WrongShape)?;
     let secret_ok =

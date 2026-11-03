@@ -1091,7 +1091,7 @@ impl TenancyRepo for PgTenancyRepo {
 }
 
 /// Releases `counters` in the entity transaction of a deletion or deactivation.
-async fn release_usage(
+pub(crate) async fn release_usage(
     conn: &mut PgConnection,
     counters: &[LimitCounter],
     limits: Option<&Limits>,
@@ -1101,7 +1101,7 @@ async fn release_usage(
 
 /// The counters an active user holds: `users`, and `idp_users` with a controlled-channel
 /// identity link (the recount rules of `reconcile_usage`).
-async fn user_counters(
+pub(crate) async fn user_counters(
     conn: &mut PgConnection,
     user: Uuid,
 ) -> Result<Vec<LimitCounter>, TenancyError> {
@@ -1173,13 +1173,13 @@ async fn bump_owner(
 }
 
 /// A live key a cascade holds `FOR UPDATE`.
-struct LockedKey {
+pub(crate) struct LockedKey {
     id: Uuid,
     org: Uuid,
     state: ApiKeyState,
 }
 
-fn locked_key(
+pub(crate) fn locked_key(
     id: Uuid,
     org: Uuid,
     state: &str,
@@ -1219,7 +1219,7 @@ async fn team_keys(conn: &mut PgConnection, team: Uuid) -> Result<Vec<LockedKey>
 /// Moves every key by the domain transition of `cascade`, counts the outcomes into `effects`
 /// and writes the changed keys in one statement; returns the organizations of the changed keys.
 /// A cascade ends a key in `revoked` or `blocked`.
-async fn apply_key_cascade(
+pub(crate) async fn apply_key_cascade(
     conn: &mut PgConnection,
     keys: &[LockedKey],
     cascade: KeyCascade,
