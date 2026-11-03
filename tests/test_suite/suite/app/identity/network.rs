@@ -1,7 +1,7 @@
 //! Layered IP allowlists and key route ACLs on the single API authentication entry (plan Task 25;
 //! design §8.21.9, §8.17.4 `scoped_ip_allowlist` and `key_route_acl`; D4, D44, L-3, R-16).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -17,7 +17,7 @@ use litellm_app::license::{
     LicenseHandle, LicenseService,
 };
 use litellm_app::{OsSecretRng, UlidGen};
-use litellm_domain::authz::{KeyScope, Role};
+use litellm_domain::authz::{Caller, KeyScope, Role, Subject};
 use litellm_domain::identity::AuthSettings;
 use litellm_domain::identity::mapping::RoleSync;
 use litellm_domain::identity::provider::ProviderKind;
@@ -42,7 +42,7 @@ use litellm_ports::identity::{
     IdentityRepo, LoginRepo, NewProvider, PasswordHasher, ProviderDraft,
 };
 use litellm_ports::keys::{Issued, KeyError};
-use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
+use litellm_ports::tenancy::{Actor, AuditActorKind, AuditEntry};
 use litellm_test_suite::license_keys::TestKeys as LicenseKeys;
 use litellm_test_suite::redis::TestRedis;
 use litellm_test_suite::webhook_peer::{Reply, WebhookPeer};
@@ -1092,6 +1092,101 @@ async fn login_endpoint_allowlist() {
             attempt("::ffff:198.51.100.5").await,
             Ok(LoginResult::Session(_))
         ));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn restricted_keys_issue_only_keys_within_their_own_controls() {
+    bounded(async {
+        let rig = Rig::new("net_confinement").await;
+        rig.grant(&LICENSED).await;
+        let restricted = rig
+            .create("restricted", Some(&["10.1.0.0/16"]), Some(&["/v1/chat/*"]))
+            .await
+            .unwrap();
+        let open = rig.create("open", None, None).await.unwrap();
+        let caller = Actor {
+            subject: Subject {
+                caller: Caller::Key {
+                    key: restricted.key,
+                    owner_user: None,
+                    scopes: BTreeSet::from([KeyScope::AdminWrite]),
+                },
+                grants: rig.fx.admin.subject.grants.clone(),
+            },
+            audit_id: restricted.key.to_string(),
+        };
+        let issue = |name: &'static str, cidrs: Option<&[&str]>, routes: Option<&[&str]>| {
+            let req = rig.key_request(&[KeyScope::Inference], cidrs, routes);
+            let caller = &caller;
+            let keys = &rig.keys;
+            async move { keys.create(caller, req, name, &body(name)).await }
+        };
+
+        let inherited = issue("inherit", None, None).await.unwrap();
+        assert_eq!(
+            rig.stored(inherited.key).await,
+            rig.stored(restricted.key).await,
+            "omitted controls are inherited"
+        );
+        for (name, cidrs, routes) in [
+            ("wide-cidr", Some(&["10.0.0.0/8"][..]), None),
+            ("any-cidr", Some(&["0.0.0.0/0"][..]), None),
+            ("other-cidr", Some(&["192.0.2.0/24"][..]), None),
+            (
+                "mixed-cidr",
+                Some(&["10.1.2.0/24", "10.2.0.0/16"][..]),
+                None,
+            ),
+            ("wide-route", None, Some(&["/v1/*"][..])),
+            ("all-routes", None, Some(&["/*"][..])),
+            ("other-route", None, Some(&["/v1/models"][..])),
+            (
+                "ok-cidr-bad-route",
+                Some(&["10.1.2.0/24"][..]),
+                Some(&["/v1/models"][..]),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    issue(name, cidrs, routes).await,
+                    Err(KeyError::NetworkExceedsCaller)
+                ),
+                "{name}"
+            );
+        }
+        let narrower = issue(
+            "narrower",
+            Some(&["10.1.2.0/24"]),
+            Some(&["/v1/chat/completions", "/v1/chat/x/*"]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.stored(narrower.key).await,
+            (
+                Some(texts(&["10.1.2.0/24"])),
+                Some(texts(&["/v1/chat/completions", "/v1/chat/x/*"]))
+            )
+        );
+
+        let rotate = |key: ApiKeyId, name: &'static str| {
+            let caller = &caller;
+            let keys = &rig.keys;
+            async move { keys.rotate(caller, key, name, &body(name)).await }
+        };
+        assert!(matches!(
+            rotate(open.key, "rotate-open").await,
+            Err(KeyError::NetworkExceedsCaller)
+        ));
+        let successor = rotate(narrower.key, "rotate-narrower").await.unwrap();
+        assert_eq!(
+            rig.stored(successor.key).await,
+            rig.stored(narrower.key).await
+        );
+        rig.stop().await;
     })
     .await;
 }

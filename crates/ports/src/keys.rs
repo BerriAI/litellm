@@ -96,6 +96,8 @@ pub struct StoredKey {
     pub state: ApiKeyState,
     pub allowed_tags: Vec<String>,
     pub default_tags: Vec<String>,
+    pub allowed_cidrs: Option<Vec<IpNet>>,
+    pub allowed_routes: Option<Vec<String>>,
 }
 
 /// The tags a key of a team may carry (§6.1 tag trust, E-FR-1 ③): the team's `allowed_tags` and
@@ -157,6 +159,9 @@ pub enum KeyError {
     #[error("invalid input: {0}")]
     Validation(String),
     /// The configuration needs a feature the license does not grant (403 `license_required`).
+    /// A restricted key may only issue keys whose allowlist and route ACL lie inside its own.
+    #[error("the key's network controls exceed those of the issuing key")]
+    NetworkExceedsCaller,
     #[error("feature `{}` requires a license", feature.id())]
     LicenseRequired { feature: FeatureId },
     /// A job write whose lease is no longer current; the run must stop.

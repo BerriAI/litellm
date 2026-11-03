@@ -103,7 +103,7 @@ mod network_session_tokens {
     };
     use litellm_domain::identity::network::{
         CidrLayers, DeniedLayer, admin_route_permitted, allowed, allowlist_entry_valid,
-        route_allowed, route_pattern_valid,
+        route_allowed, route_pattern_valid, route_pattern_within,
     };
     use litellm_domain::identity::password::{
         PasswordPolicy, PasswordRejection, check_password, validate_policy,
@@ -150,6 +150,26 @@ mod network_session_tokens {
             assert_eq!(allowed(ip(addr), &layers), expected, "{addr}");
         }
 
+        let wide_key = CidrLayers {
+            platform: Some(nets(&["10.0.0.0/8"])),
+            key: Some(nets(&["0.0.0.0/0"])),
+            ..CidrLayers::default()
+        };
+        assert_eq!(
+            allowed(ip("192.168.1.1"), &wide_key),
+            Err(DeniedLayer::Platform)
+        );
+        let narrow_org = CidrLayers {
+            org: Some(nets(&["10.1.0.0/16"])),
+            key: Some(nets(&["10.0.0.0/8"])),
+            ..CidrLayers::default()
+        };
+        assert_eq!(allowed(ip("10.2.0.1"), &narrow_org), Err(DeniedLayer::Org));
+        assert_eq!(
+            allowed(ip("::ffff:10.2.0.1"), &narrow_org),
+            Err(DeniedLayer::Org)
+        );
+
         let empty_org = CidrLayers {
             org: Some(Vec::new()),
             ..layers.clone()
@@ -176,6 +196,27 @@ mod network_session_tokens {
         assert_eq!(allowed(ip("2001:db8:1:ffff::1"), &v6), Ok(()));
         assert_eq!(allowed(ip("2001:db8:2::1"), &v6), Err(DeniedLayer::Key));
         assert_eq!(allowed(ip("10.0.0.1"), &v6), Err(DeniedLayer::Key));
+    }
+
+    #[test]
+    fn route_patterns_within_a_callers_acl() {
+        let caller = routes(&["/v1/embeddings", "/v1/chat/*"]);
+        for (pattern, within) in [
+            ("/v1/embeddings", true),
+            ("/v1/chat", true),
+            ("/v1/chat/completions", true),
+            ("/v1/chat/*", true),
+            ("/v1/chat/x/*", true),
+            ("/v1/embeddings/*", false),
+            ("/v1/*", false),
+            ("/*", false),
+            ("/v1/models", false),
+            ("/v1/chatty", false),
+        ] {
+            assert_eq!(route_pattern_within(pattern, &caller), within, "{pattern}");
+        }
+        assert!(!route_pattern_within("/v1/embeddings", &[]));
+        assert!(route_pattern_within("/v1/x", &routes(&["/*"])));
     }
 
     #[test]

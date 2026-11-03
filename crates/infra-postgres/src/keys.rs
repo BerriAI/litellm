@@ -7,6 +7,7 @@
 
 use std::str::FromStr;
 
+use ipnet::IpNet;
 use jiff::Timestamp;
 use litellm_domain::authz::Role;
 use litellm_domain::authz::Target;
@@ -157,6 +158,8 @@ struct KeyRow {
     state: ApiKeyState,
     allowed_tags: Vec<String>,
     default_tags: Vec<String>,
+    allowed_cidrs: Option<Vec<IpNet>>,
+    allowed_routes: Option<Vec<String>>,
 }
 
 impl KeyRow {
@@ -189,7 +192,8 @@ fn owner_cols(user: Option<Uuid>, sa: Option<Uuid>) -> Result<OwnerCols, KeyErro
 async fn key_row(conn: &mut PgConnection, id: ApiKeyId) -> Result<KeyRow, KeyError> {
     let r = sqlx::query!(
         "SELECT org_id, team_id, project_id, owner_user_id, owner_service_account_id, bound_role,
-                predecessor_key_id, state, block_reasons, allowed_tags, default_tags
+                predecessor_key_id, state, block_reasons, allowed_tags, default_tags,
+                allowed_cidrs::text[] AS \"allowed_cidrs?\", allowed_routes AS \"allowed_routes?\"
            FROM api_keys WHERE id = $1 AND deleted_at IS NULL",
         to_uuid(id.ulid())
     )
@@ -209,6 +213,15 @@ async fn key_row(conn: &mut PgConnection, id: ApiKeyId) -> Result<KeyRow, KeyErr
         state: key_state(&r.state, &r.block_reasons)?,
         allowed_tags: r.allowed_tags,
         default_tags: r.default_tags,
+        allowed_cidrs: r
+            .allowed_cidrs
+            .map(|nets| {
+                nets.iter()
+                    .map(|n| n.parse::<IpNet>().map_err(persistence))
+                    .collect()
+            })
+            .transpose()?,
+        allowed_routes: r.allowed_routes,
     })
 }
 
@@ -538,6 +551,8 @@ impl KeyRepo for PgKeyRepo {
             state: row.state,
             allowed_tags: row.allowed_tags,
             default_tags: row.default_tags,
+            allowed_cidrs: row.allowed_cidrs,
+            allowed_routes: row.allowed_routes,
         })
     }
 

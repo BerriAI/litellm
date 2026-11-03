@@ -66,6 +66,17 @@ pub fn admin_route_permitted(
                 .any(|pattern| matches(route, pattern)))
 }
 
+/// Whether every route `pattern` matches also matches some entry of `allowed_by` (both valid
+/// patterns): a new key's route ACL may not exceed the one of the key that creates it.
+pub fn route_pattern_within(pattern: &str, allowed_by: &[String]) -> bool {
+    allowed_by
+        .iter()
+        .any(|outer| match pattern.strip_suffix("/*") {
+            None => matches(pattern, outer),
+            Some(inner) => outer.ends_with("/*") && matches(inner, outer),
+        })
+}
+
 /// Write-time check for every allowlist entry: a network inside the IPv4-mapped block
 /// `::ffff:0:0/96` could never match, because client addresses are judged in their IPv4 form.
 pub fn allowlist_entry_valid(net: &IpNet) -> bool {
