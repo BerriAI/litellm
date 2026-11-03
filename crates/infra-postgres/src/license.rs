@@ -84,13 +84,13 @@ impl PgLicenseRepo {
             "license_id": row.id.to_string(),
             "envelope_sha256": hex::encode(row.envelope_sha256),
         });
-        match self
+        if let Err(e) = self
             .audit_rejection(audit, row.id.to_string(), &details)
             .await
         {
-            Ok(()) => LicenseRepoError::IdConflict { id: row.id },
-            Err(e) => e,
+            tracing::error!(license_id = %row.id, error = %e, "failed to audit a license id conflict");
         }
+        LicenseRepoError::IdConflict { id: row.id }
     }
 
     /// The INSERT of a new license hit a unique constraint: a concurrent import committed the
