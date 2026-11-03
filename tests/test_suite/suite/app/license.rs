@@ -1297,6 +1297,17 @@ async fn entering_lapsed_alerts_once() {
         }
 
         assert_eq!(env.license_alerts("license_lapsed").await.len(), 1);
+
+        sqlx::query!(
+            "UPDATE license_clock SET high_water_at = transaction_timestamp() + interval '1 day'"
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        let next_day = env.evaluator.evaluate_once().await.unwrap();
+        assert_eq!(next_day.state, LicenseState::Lapsed);
+        job.run_once(&leader).await.unwrap();
+        assert_eq!(env.license_alerts("license_lapsed").await.len(), 1);
         assert_eq!(env.stored_state().await, "lapsed");
         env.close().await;
     })
@@ -1370,6 +1381,49 @@ async fn usage_reconcile_clears_over_limit_only_within_the_limits() {
             .unwrap();
         job.run_once(&leader).await.unwrap();
         assert!(!env.over_limit_set().await);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn clear_over_limit_is_fenced_and_skipped_without_an_effective_license() {
+    bounded(async {
+        let env = setup("license_job_over_limit_fence").await;
+        let spec = env.spec(env.pg_now().await + DAY * 100).await;
+        env.import(env.license(&spec)).await;
+        env.evaluator.evaluate_once().await.unwrap();
+        env.elect(USAGE_JOB, 2).await;
+        sqlx::query!("UPDATE license_state SET over_limit_since = now()")
+            .execute(&env.pool)
+            .await
+            .unwrap();
+
+        let fenced = env
+            .repo
+            .clear_over_limit(&lease(USAGE_JOB, 1), &Limits::default())
+            .await;
+        assert!(
+            matches!(fenced, Err(LicenseRepoError::Fenced { .. })),
+            "{fenced:?}"
+        );
+        assert!(env.over_limit_set().await);
+        env.close().await;
+    })
+    .await;
+
+    bounded(async {
+        let env = setup("license_job_over_limit_no_license").await;
+        let leader = env.elect(USAGE_JOB, 1).await;
+        sqlx::query!("UPDATE license_state SET over_limit_since = now()")
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        assert!(env.handle.load().effective_license.is_none());
+
+        env.usage_job().run_once(&leader).await.unwrap();
+
+        assert!(env.over_limit_set().await);
         env.close().await;
     })
     .await;

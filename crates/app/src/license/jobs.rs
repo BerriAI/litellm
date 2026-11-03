@@ -99,18 +99,12 @@ impl<R: LicenseRepo> Job for LicenseStateRecord<R> {
             .record_state(lease, &rec)
             .await
             .map_err(|e| RunFailure::from(e).into_job_error("license_state_record_failed"))?;
-        match outcome {
-            RecordOutcome::Written => tracing::info!(
+        if outcome == RecordOutcome::Written && rec.from != rec.to {
+            tracing::info!(
                 event = "license_state_recorded",
                 from = rec.from.name(),
                 to = rec.to.name()
-            ),
-            RecordOutcome::Unchanged => {}
-            RecordOutcome::Stale => tracing::debug!(
-                event = "license_state_record_stale",
-                from = rec.from.name(),
-                to = rec.to.name()
-            ),
+            );
         }
         Ok(())
     }
