@@ -217,7 +217,7 @@ impl RedisHealthStore {
             };
             match self.cas(&[scope], &[(from, to)], None, now_ms).await? {
                 Cas::Applied => return Ok(()),
-                Cas::Differs { current, .. } => {
+                Cas::Differs { current } => {
                     from = current.first().copied().ok_or(HealthError::Corrupt)?;
                 }
             }
@@ -261,7 +261,7 @@ impl RedisHealthStore {
         };
         match self.cas(&[scope], &[(stored, to)], None, now_ms).await? {
             Cas::Applied => Ok(state),
-            Cas::Differs { current, .. } => current
+            Cas::Differs { current } => current
                 .first()
                 .map(|now| now.state)
                 .ok_or(HealthError::Corrupt),

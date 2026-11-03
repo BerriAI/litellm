@@ -709,3 +709,131 @@ async fn affinity_maps_a_key_to_a_deployment_within_one_group() {
         Some(newer)
     );
 }
+
+async fn pttl(conn: &mut MultiplexedConnection, key: &str) -> i64 {
+    redis::cmd("PTTL").arg(key).query_async(conn).await.unwrap()
+}
+
+#[tokio::test]
+async fn state_and_stats_keys_expire() {
+    let t = TestRedis::new("health_ttl").unwrap();
+    let store = store(&t).await;
+    let mut conn = t.connection().await.unwrap();
+    let d = deployment();
+
+    store
+        .report(&[failure_report(
+            key(d),
+            1,
+            1,
+            sample(429, FailureClass::RateLimited, false),
+        )])
+        .await
+        .unwrap();
+
+    let state = pttl(&mut conn, &state_key(&t, d)).await;
+    let stats = pttl(
+        &mut conn,
+        &format!("{}hs:{{deployment:{d}}}:stats", t.prefix()),
+    )
+    .await;
+    assert!(
+        (1..=COOLDOWN_MS as i64 + 3_600_000).contains(&state),
+        "{state}"
+    );
+    assert!((1..=120_000).contains(&stats), "{stats}");
+}
+
+#[tokio::test]
+async fn minute_counters_restart_in_a_new_minute() {
+    let t = TestRedis::new("health_minute").unwrap();
+    let store = store(&t).await;
+    let mut conn = t.connection().await.unwrap();
+    away_from_window_end(&mut conn).await;
+    let d = deployment();
+    let stats_key = format!("{}hs:{{deployment:{d}}}:stats", t.prefix());
+    let now = redis_now_ms(&mut conn).await;
+    redis::cmd("HSET")
+        .arg(&stats_key)
+        .arg("m")
+        .arg(now / 60_000 - 1)
+        .arg("req")
+        .arg(5_000)
+        .arg("fail")
+        .arg(5_000)
+        .query_async::<()>(&mut conn)
+        .await
+        .unwrap();
+
+    store
+        .report(&[failure_report(
+            key(d),
+            2,
+            1,
+            sample(500, FailureClass::Server, true),
+        )])
+        .await
+        .unwrap();
+
+    let fields: Vec<u64> = redis::cmd("HMGET")
+        .arg(&stats_key)
+        .arg("m")
+        .arg("req")
+        .arg("fail")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(fields, vec![now / 60_000, 2, 1]);
+    assert_eq!(
+        store.snapshot(&[key(d)]).await.unwrap()[0],
+        HealthState::Healthy
+    );
+}
+
+async fn seed_raw(conn: &mut MultiplexedConnection, key: &str, until_ms: u64) {
+    redis::cmd("HSET")
+        .arg(key)
+        .arg("s")
+        .arg(1)
+        .arg("until")
+        .arg(until_ms)
+        .arg("cd")
+        .arg(COOLDOWN_MS)
+        .query_async::<()>(conn)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn probe_rights_of_deployment_and_org_scope_are_all_or_none() {
+    let t = TestRedis::new("health_probe_scopes").unwrap();
+    let store = store(&t).await;
+    let mut conn = t.connection().await.unwrap();
+    let d = deployment();
+    let org = OrgId::new(Ulid::new());
+    let k = HealthKey {
+        deployment: d,
+        captured: None,
+        org: Some(org),
+    };
+    let org_state = format!("{}:org:{org}", state_key(&t, d));
+    let org_probe = format!("{}:org:{org}", probe_key(&t, d));
+    let now = redis_now_ms(&mut conn).await;
+
+    seed_raw(&mut conn, &state_key(&t, d), now - 1).await;
+    seed_raw(&mut conn, &org_state, now + 3_600_000).await;
+    assert!(!store.try_probe(&k, PROBE_TTL).await.unwrap());
+    assert!(matches!(
+        raw_state(&mut conn, &t, d).await,
+        HealthState::CoolingDown { .. }
+    ));
+    assert!(!exists(&mut conn, &probe_key(&t, d)).await);
+    assert!(!exists(&mut conn, &org_probe).await);
+
+    seed_raw(&mut conn, &org_state, now - 1).await;
+    assert!(store.try_probe(&k, PROBE_TTL).await.unwrap());
+    assert_eq!(raw_state(&mut conn, &t, d).await, HealthState::Probing);
+    assert!(exists(&mut conn, &probe_key(&t, d)).await);
+    assert!(exists(&mut conn, &org_probe).await);
+    assert!(!store.try_probe(&k, PROBE_TTL).await.unwrap());
+}
