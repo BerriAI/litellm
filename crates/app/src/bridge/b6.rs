@@ -6,7 +6,7 @@ use super::{
     BridgeCx, BridgeError, LossyReport, OUTPUT_TEXT_ARTIFACTS, Recorder, ResponsesContent,
     ResponsesPart,
     b1::{
-        Choice, ToolIds, Turn, Turns, custom_tool, image_source, metadata, provider_file,
+        Choice, Sampling, ToolIds, Turn, Turns, custom_tool, image_source, metadata, provider_file,
         sendable_thinking, structured_output, system_raw, text_block, thinking, tool_input,
     },
     b5::{
@@ -43,8 +43,12 @@ pub fn request(
     let (tools, tool_choice) = choice.finish(tools);
     let effort = read_reasoning(src.reasoning.as_ref(), &mut rec)?;
     let requested = thinking(effort, "reasoning.effort", cx, &mut rec)?;
-    let thinking = sendable_thinking(
-        requested,
+    let sampling = sendable_thinking(
+        Sampling {
+            thinking: requested,
+            temperature: src.temperature,
+            top_k: None,
+        },
         "reasoning.effort",
         max_tokens,
         tool_choice.as_ref(),
@@ -59,12 +63,12 @@ pub fn request(
         metadata: metadata(src.user.as_deref(), &mut rec),
         stop_sequences: None,
         stream: src.stream,
-        temperature: src.temperature,
+        temperature: sampling.temperature,
         top_k: None,
         top_p: src.top_p,
         tool_choice,
         tools,
-        thinking,
+        thinking: sampling.thinking,
         output_config,
         service_tier: None,
         container: None,

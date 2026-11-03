@@ -66,7 +66,7 @@ fn dialog(
         "response_modalities",
     )?;
     if src.store.is_some() {
-        rec.mapped("store");
+        rec.lossy("store");
     }
     let (tools, web_search) = tools(src.tools.as_deref(), rec)?;
     let config = src.generation_config.clone().unwrap_or_default();
@@ -314,7 +314,7 @@ fn generation(
 ) -> Result<Dialog, BridgeError> {
     rec.unknown("generation_config", &config.extra, &["thinking_summaries"])?;
     if config.extra.contains_key("thinking_summaries") {
-        rec.mapped("generation_config.thinking_summaries");
+        rec.lossy("generation_config.thinking_summaries");
     }
     let tool_choice = match &config.tool_choice {
         Some(choice) => Some(Named::new(

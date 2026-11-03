@@ -1,6 +1,6 @@
 //! B10: A2A `message/send` and `message/stream` → chat / messages / responses (§7.5.3). The
 //! method decides streaming; earlier turns of the context are expanded from the A2A task store
-//! before the bridge (§8.23).
+//! and passed as `history`, oldest first (§8.23).
 
 use litellm_protocol::{a2a, chat, messages, responses};
 use serde_json::Value;
@@ -16,36 +16,40 @@ use super::{
 
 pub fn to_chat(
     src: &a2a::MessageSendParams,
+    history: &[a2a::Message],
     stream: bool,
     cx: &BridgeCx<'_>,
 ) -> Result<(chat::Request, LossyReport), BridgeError> {
     let mut rec = Recorder::new(cx.unsupported);
-    let dialog = dialog(src, stream, cx, &mut rec)?;
+    let dialog = dialog(src, history, stream, cx, &mut rec)?;
     Ok((chat_request(dialog, cx, &mut rec)?, rec.finish()))
 }
 
 pub fn to_messages(
     src: &a2a::MessageSendParams,
+    history: &[a2a::Message],
     stream: bool,
     cx: &BridgeCx<'_>,
 ) -> Result<(messages::Request, LossyReport), BridgeError> {
     let mut rec = Recorder::new(cx.unsupported);
-    let dialog = dialog(src, stream, cx, &mut rec)?;
+    let dialog = dialog(src, history, stream, cx, &mut rec)?;
     Ok((messages_request(dialog, cx, &mut rec)?, rec.finish()))
 }
 
 pub fn to_responses(
     src: &a2a::MessageSendParams,
+    history: &[a2a::Message],
     stream: bool,
     cx: &BridgeCx<'_>,
 ) -> Result<(responses::Request, LossyReport), BridgeError> {
     let mut rec = Recorder::new(cx.unsupported);
-    let dialog = dialog(src, stream, cx, &mut rec)?;
+    let dialog = dialog(src, history, stream, cx, &mut rec)?;
     Ok((responses_request(dialog, cx, &mut rec)?, rec.finish()))
 }
 
 fn dialog(
     src: &a2a::MessageSendParams,
+    history: &[a2a::Message],
     stream: bool,
     cx: &BridgeCx<'_>,
     rec: &mut Recorder,
@@ -60,9 +64,14 @@ fn dialog(
     if stream {
         rec.mapped("message_stream");
     }
+    let turns = history
+        .iter()
+        .chain(std::iter::once(&src.message))
+        .map(|message| turn(message, rec))
+        .collect::<Result<_, _>>()?;
     Ok(Dialog {
         model: cx.target_model.to_owned(),
-        turns: vec![turn(&src.message, rec)?],
+        turns,
         stream: stream.then_some(true),
         ..Dialog::default()
     })
@@ -171,29 +180,28 @@ fn text_fields(
     Ok(())
 }
 
-/// A part without a `kind` that carries `text` is a text part, as the reference reads it
+/// A part without a `kind` (or with kind `text`) is a text part, as the reference reads it
 /// (`a2a_protocol/litellm_completion_bridge/transformation.py`); any other kind is not
-/// converted.
+/// converted. A `text` that is not a string is malformed (`a2a::Part` already refuses a non-string
+/// `kind`).
 fn kindless(part: &Value, rec: &mut Recorder) -> Result<Option<Piece>, BridgeError> {
-    let kind = part.get("kind").and_then(Value::as_str);
-    match (kind, part.get("text").and_then(Value::as_str)) {
-        (None | Some(""), Some(text)) => {
-            let extra: litellm_protocol::Extra = part
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter(|(key, _)| !matches!(key.as_str(), "kind" | "text" | "metadata"))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect();
-            text_fields(part.get("metadata"), &extra, rec)?;
-            Ok(Some(Piece::Text(text.to_owned())))
-        }
-        (Some(kind), _) if !kind.is_empty() => {
-            rec.unsupported(&format!("message.parts.{kind}"))?;
-            Ok(None)
-        }
-        _ => Err(malformed("message.parts")),
+    let kind = part.get("kind").and_then(Value::as_str).unwrap_or_default();
+    if !matches!(kind, "" | "text") {
+        rec.unsupported(&format!("message.parts.{kind}"))?;
+        return Ok(None);
     }
+    let Some(Value::String(text)) = part.get("text") else {
+        return Err(malformed("message.parts.text"));
+    };
+    let extra: litellm_protocol::Extra = part
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| !matches!(key.as_str(), "kind" | "text" | "metadata"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    text_fields(part.get("metadata"), &extra, rec)?;
+    Ok(Some(Piece::Text(text.clone())))
 }
 
 /// Images and PDFs become content blocks; a URI is fetched under the URL policy (§8.4).

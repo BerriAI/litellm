@@ -1675,3 +1675,44 @@ fn b1_b6_tool_id_with_no_free_rewrite_is_malformed() {
         })
     );
 }
+
+#[test]
+fn b1_thinking_drops_temperature_other_than_one() {
+    let reasoning = caps(|c| c.reasoning = true);
+    let (out, report) = b1_ok(
+        json!({"reasoning_effort": "low", "max_tokens": 4000, "temperature": 0.7}),
+        reasoning,
+    );
+    assert!(out.get("thinking").is_some());
+    assert_eq!(out.get("temperature"), None);
+    assert!(has(&report, "temperature", Fidelity::Lossy));
+
+    let (out, report) = b1_ok(
+        json!({"reasoning_effort": "low", "max_tokens": 4000, "temperature": 1.0}),
+        reasoning,
+    );
+    assert_eq!(out["temperature"], json!(1.0));
+    assert!(!has(&report, "temperature", Fidelity::Lossy));
+
+    let (out, _) = b1_ok(
+        json!({"reasoning_effort": "low", "max_tokens": 1024, "temperature": 0.7}),
+        reasoning,
+    );
+    assert_eq!(out.get("thinking"), None);
+    assert_eq!(
+        out["temperature"],
+        json!(0.7),
+        "no thinking, no restriction"
+    );
+}
+
+#[test]
+fn b6_thinking_drops_temperature_other_than_one() {
+    let (out, report) = b6_ok(
+        json!({"reasoning": {"effort": "low"}, "max_output_tokens": 4000, "temperature": 0.2}),
+        caps(|c| c.reasoning = true),
+    );
+    assert!(out.get("thinking").is_some());
+    assert_eq!(out.get("temperature"), None);
+    assert!(has(&report, "temperature", Fidelity::Lossy));
+}

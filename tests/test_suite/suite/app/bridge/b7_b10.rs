@@ -765,7 +765,7 @@ fn b10_text_parts_and_identity_fields_are_mapped() {
     }, "configuration": {"blocking": true, "historyLength": 3}}));
     let table = EffortTable::default();
     let cx = cx(&table, caps(), Reject);
-    let (chat, report) = b10::to_chat(&src, false, &cx).unwrap();
+    let (chat, report) = b10::to_chat(&src, &[], false, &cx).unwrap();
     assert_eq!(
         to_json(&chat)["messages"],
         json!([{"role": "user", "content": "hello"}])
@@ -779,7 +779,7 @@ fn b10_text_parts_and_identity_fields_are_mapped() {
         assert!(has(&report, field, Fidelity::Mapped), "{field}: {report:?}");
     }
     assert!(report.lossless());
-    let (msgs, _) = b10::to_messages(&src, false, &cx).unwrap();
+    let (msgs, _) = b10::to_messages(&src, &[], false, &cx).unwrap();
     assert_eq!(to_json(&msgs)["max_tokens"], json!(8192));
 }
 
@@ -789,7 +789,7 @@ fn b10_data_part_lossy_json_text() {
         json!([{"kind": "text", "text": "use this"}, {"kind": "data", "data": {"k": [1, 2]}}]),
     );
     let table = EffortTable::default();
-    let (chat, report) = b10::to_chat(&src, false, &cx(&table, caps(), Reject)).unwrap();
+    let (chat, report) = b10::to_chat(&src, &[], false, &cx(&table, caps(), Reject)).unwrap();
     assert_eq!(
         to_json(&chat)["messages"][0]["content"],
         json!([{"type": "text", "text": "use this"}, {"type": "text", "text": r#"{"k":[1,2]}"#}])
@@ -810,7 +810,7 @@ fn b10_file_parts_become_image_or_pdf_blocks() {
         image_url_source: true,
         ..caps()
     };
-    let (msgs, report) = b10::to_messages(&src, false, &cx(&table, both, Reject)).unwrap();
+    let (msgs, report) = b10::to_messages(&src, &[], false, &cx(&table, both, Reject)).unwrap();
     assert_eq!(
         to_json(&msgs)["messages"][0]["content"],
         json!([
@@ -819,7 +819,7 @@ fn b10_file_parts_become_image_or_pdf_blocks() {
         ])
     );
     assert!(has(&report, "message.parts.file", Fidelity::Mapped));
-    let (resp, _) = b10::to_responses(&src, false, &cx(&table, both, Reject)).unwrap();
+    let (resp, _) = b10::to_responses(&src, &[], false, &cx(&table, both, Reject)).unwrap();
     assert_eq!(
         to_json(&resp)["input"][0]["content"][0],
         json!({"type": "input_file", "file_data": "data:application/pdf;base64,UERG", "filename": "a.pdf"})
@@ -827,7 +827,7 @@ fn b10_file_parts_become_image_or_pdf_blocks() {
     let audio =
         a2a_msg(json!([{"kind": "file", "file": {"bytes": "AAAA", "mimeType": "audio/wav"}}]));
     assert_r5(
-        |p| b10::to_chat(&audio, false, &cx(&table, both, p)),
+        |p| b10::to_chat(&audio, &[], false, &cx(&table, both, p)),
         "message.parts.file",
         "/messages/0",
     );
@@ -841,7 +841,7 @@ fn b10_push_notification_unsupported() {
     }));
     let table = EffortTable::default();
     assert_r5(
-        |p| b10::to_chat(&src, false, &cx(&table, caps(), p)),
+        |p| b10::to_chat(&src, &[], false, &cx(&table, caps(), p)),
         "configuration.pushNotificationConfig",
         "/configuration",
     );
@@ -851,10 +851,10 @@ fn b10_push_notification_unsupported() {
 fn b10_message_stream_streams_the_target() {
     let src = a2a_msg(json!([{"kind": "text", "text": "hi"}]));
     let table = EffortTable::default();
-    let (resp, report) = b10::to_responses(&src, true, &cx(&table, caps(), Reject)).unwrap();
+    let (resp, report) = b10::to_responses(&src, &[], true, &cx(&table, caps(), Reject)).unwrap();
     assert_eq!(to_json(&resp)["stream"], json!(true));
     assert!(has(&report, "message_stream", Fidelity::Mapped));
-    let (chat, _) = b10::to_chat(&src, false, &cx(&table, caps(), Reject)).unwrap();
+    let (chat, _) = b10::to_chat(&src, &[], false, &cx(&table, caps(), Reject)).unwrap();
     assert_eq!(to_json(&chat).get("stream"), None);
 }
 
@@ -862,7 +862,7 @@ fn b10_message_stream_streams_the_target() {
 fn b10_part_without_kind_is_text_like_the_reference() {
     let src = a2a_msg(json!([{"text": "no kind"}, {"kind": "", "text": "empty kind"}]));
     let table = EffortTable::default();
-    let (chat, report) = b10::to_chat(&src, false, &cx(&table, caps(), Reject)).unwrap();
+    let (chat, report) = b10::to_chat(&src, &[], false, &cx(&table, caps(), Reject)).unwrap();
     assert_eq!(
         to_json(&chat)["messages"][0]["content"],
         json!([{"type": "text", "text": "no kind"}, {"type": "text", "text": "empty kind"}])
@@ -870,7 +870,7 @@ fn b10_part_without_kind_is_text_like_the_reference() {
     assert!(report.lossless());
     let unknown = a2a_msg(json!([{"kind": "text", "text": "hi"}, {"kind": "video", "uri": "x"}]));
     assert_r5(
-        |p| b10::to_chat(&unknown, false, &cx(&table, caps(), p)),
+        |p| b10::to_chat(&unknown, &[], false, &cx(&table, caps(), p)),
         "message.parts.video",
         "/messages/0/content/1",
     );
@@ -878,4 +878,311 @@ fn b10_part_without_kind_is_text_like_the_reference() {
 
 fn obj(field: &str, value: Value) -> Value {
     Value::Object([(field.to_owned(), value)].into_iter().collect())
+}
+
+// ---- E-T13-1 --------------------------------------------------------------------------------
+
+fn bridged_b8(
+    src: &gc::Request,
+    cx: &litellm_app::bridge::BridgeCx<'_>,
+) -> [(Value, LossyReport); 3] {
+    let (chat, a) = b8::to_chat(src, false, cx).unwrap();
+    let (msgs, b) = b8::to_messages(src, false, cx).unwrap();
+    let (resp, c) = b8::to_responses(src, false, cx).unwrap();
+    [
+        (to_json(&chat), a),
+        (to_json(&msgs), b),
+        (to_json(&resp), c),
+    ]
+}
+
+#[test]
+fn b8_tool_choice_is_dropped_when_no_tool_remains() {
+    let table = EffortTable::default();
+    let src = gcr(with(
+        gc_text(),
+        json!({"toolConfig": {"functionCallingConfig": {"mode": "ANY"}}}),
+    ));
+    for (out, report) in bridged_b8(&src, &cx(&table, caps(), Reject)) {
+        assert_eq!(out.get("tool_choice"), None);
+        assert_eq!(out.get("tools"), None);
+        assert!(has(
+            &report,
+            "toolConfig.functionCallingConfig",
+            Fidelity::Lossy
+        ));
+    }
+    let search_only = gcr(with(
+        gc_text(),
+        json!({"tools": [{"googleSearch": {}}],
+               "toolConfig": {"functionCallingConfig": {"mode": "ANY"}}}),
+    ));
+    for (out, report) in bridged_b8(&search_only, &cx(&table, caps(), Drop)) {
+        assert_eq!(out.get("tool_choice"), None, "search dropped: {out}");
+        assert!(has(&report, "tools.googleSearch", Fidelity::Unsupported));
+    }
+    let search = ModelCaps {
+        web_search: true,
+        ..caps()
+    };
+    let [_, (msgs, _), (resp, _)] = bridged_b8(&search_only, &cx(&table, search, Drop));
+    assert_eq!(msgs["tool_choice"], json!({"type": "any"}));
+    assert_eq!(resp["tool_choice"], json!("required"));
+    assert_eq!(resp["tools"], json!([{"type": "web_search"}]));
+}
+
+#[test]
+fn b9_named_tool_must_be_declared() {
+    let table = EffortTable::default();
+    let ghost = inter(json!({
+        "tools": [{"type": "function", "name": "real"}],
+        "generation_config": {"tool_choice": {"allowed_tools": {"mode": "any", "tools": ["ghost"]}}}
+    }));
+    let malformed = Some(BridgeError::Malformed {
+        field: "generation_config.tool_choice".to_owned(),
+    });
+    let cx = cx(&table, caps(), Reject);
+    assert_eq!(b9::to_chat(&ghost, &cx).err(), malformed);
+    assert_eq!(b9::to_messages(&ghost, &cx).err(), malformed);
+    assert_eq!(b9::to_responses(&ghost, &cx).err(), malformed);
+    let none_declared = inter(json!({
+        "generation_config": {"tool_choice": {"allowed_tools": {"mode": "any", "tools": ["ghost"]}}}
+    }));
+    assert_eq!(b9::to_messages(&none_declared, &cx).err(), malformed);
+    let declared = inter(json!({
+        "tools": [{"type": "function", "name": "real"}],
+        "generation_config": {"tool_choice": {"allowed_tools": {"mode": "any", "tools": ["real"]}}}
+    }));
+    let (chat, _) = b9::to_chat(&declared, &cx).unwrap();
+    assert_eq!(
+        to_json(&chat)["tool_choice"],
+        json!({"type": "function", "function": {"name": "real"}})
+    );
+    let (msgs, _) = b9::to_messages(&declared, &cx).unwrap();
+    assert_eq!(
+        to_json(&msgs)["tool_choice"],
+        json!({"type": "tool", "name": "real"})
+    );
+    let (resp, _) = b9::to_responses(&declared, &cx).unwrap();
+    assert_eq!(
+        to_json(&resp)["tool_choice"],
+        json!({"type": "function", "name": "real"})
+    );
+}
+
+#[test]
+fn b9_any_without_tools_sends_no_tool_choice() {
+    let table = EffortTable::default();
+    let src = inter(json!({"generation_config": {"tool_choice": "any"}}));
+    let cx = cx(&table, caps(), Reject);
+    let (chat, report) = b9::to_chat(&src, &cx).unwrap();
+    assert_eq!(to_json(&chat).get("tool_choice"), None);
+    assert!(has(
+        &report,
+        "generation_config.tool_choice",
+        Fidelity::Lossy
+    ));
+    let (msgs, _) = b9::to_messages(&src, &cx).unwrap();
+    assert_eq!(to_json(&msgs).get("tool_choice"), None);
+    let (resp, _) = b9::to_responses(&src, &cx).unwrap();
+    assert_eq!(to_json(&resp).get("tool_choice"), None);
+}
+
+#[test]
+fn messages_target_never_gets_empty_text_blocks_or_system() {
+    let table = EffortTable::default();
+    let cx = cx(&table, caps(), Reject);
+    let b8_src = gcr(json!({
+        "systemInstruction": {"parts": [{"text": ""}, {"text": "  "}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": ""}, {"text": "hi"}]},
+            {"role": "model", "parts": [{"text": ""}, {"text": "ok"}]},
+            {"role": "user", "parts": [{"text": ""}]}
+        ]
+    }));
+    let (msgs, _) = b8::to_messages(&b8_src, false, &cx).unwrap();
+    let msgs = to_json(&msgs);
+    assert_eq!(msgs.get("system"), None);
+    assert_eq!(
+        msgs["messages"],
+        json!([
+            {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}
+        ])
+    );
+    let b9_src = inter(json!({
+        "system_instruction": "",
+        "input": [{"type": "text"}, {"type": "text", "text": "hi"}]
+    }));
+    let (msgs, _) = b9::to_messages(&b9_src, &cx).unwrap();
+    let msgs = to_json(&msgs);
+    assert_eq!(msgs.get("system"), None);
+    assert_eq!(
+        msgs["messages"],
+        json!([{"role": "user", "content": [{"type": "text", "text": "hi"}]}])
+    );
+    let (chat, _) = b9::to_chat(&b9_src, &cx).unwrap();
+    assert_eq!(
+        to_json(&chat)["messages"][1]["content"][0],
+        json!({"type": "text", "text": ""}),
+        "other targets keep the empty text"
+    );
+}
+
+#[test]
+fn b7_empty_prompt_leaves_nothing_to_send_to_messages() {
+    let table = EffortTable::default();
+    assert_eq!(
+        b7::to_messages(&tc(json!({"prompt": ""})), &cx(&table, caps(), Reject)).err(),
+        Some(BridgeError::Malformed {
+            field: "messages".to_owned()
+        })
+    );
+}
+
+#[test]
+fn b8_thinking_drops_temperature_and_top_k() {
+    let table = EffortTable::default();
+    let both = ModelCaps {
+        reasoning: true,
+        top_k: true,
+        ..caps()
+    };
+    let thinking = |temperature: Value| {
+        gcr(with(
+            gc_text(),
+            json!({"generationConfig": {
+                "temperature": temperature, "topK": 40, "maxOutputTokens": 9000,
+                "thinkingConfig": {"thinkingBudget": 3000}
+            }}),
+        ))
+    };
+    let (msgs, report) =
+        b8::to_messages(&thinking(json!(0.7)), false, &cx(&table, both, Reject)).unwrap();
+    let msgs = to_json(&msgs);
+    assert_eq!(msgs["thinking"]["budget_tokens"], json!(3000));
+    assert_eq!(msgs.get("temperature"), None);
+    assert_eq!(msgs.get("top_k"), None);
+    assert!(has(&report, "temperature", Fidelity::Lossy));
+    assert!(has(&report, "generationConfig.topK", Fidelity::Lossy));
+    assert!(!has(&report, "generationConfig.topK", Fidelity::Mapped));
+    let (msgs, _) =
+        b8::to_messages(&thinking(json!(1.0)), false, &cx(&table, both, Reject)).unwrap();
+    assert_eq!(to_json(&msgs)["temperature"], json!(1.0));
+    let plain = gcr(with(
+        gc_text(),
+        json!({"generationConfig": {"temperature": 0.7, "topK": 40}}),
+    ));
+    let (msgs, report) = b8::to_messages(&plain, false, &cx(&table, both, Reject)).unwrap();
+    let msgs = to_json(&msgs);
+    assert_eq!(
+        (msgs["temperature"].clone(), msgs["top_k"].clone()),
+        (json!(0.7), json!(40))
+    );
+    assert!(has(&report, "generationConfig.topK", Fidelity::Mapped));
+}
+
+#[test]
+fn unforwarded_fields_are_lossy_not_mapped() {
+    let table = EffortTable::default();
+    let cx = cx(&table, caps(), Reject);
+    let src = gcr(with(
+        gc_text(),
+        json!({"store": true,
+               "generationConfig": {"thinkingConfig": {"includeThoughts": true}}}),
+    ));
+    let (_, report) = b8::to_chat(&src, false, &cx).unwrap();
+    for field in ["store", "generationConfig.thinkingConfig.includeThoughts"] {
+        assert!(has(&report, field, Fidelity::Lossy), "{field}: {report:?}");
+        assert!(
+            !has(&report, field, Fidelity::Mapped),
+            "{field}: {report:?}"
+        );
+    }
+    let src = inter(json!({
+        "store": true,
+        "generation_config": {"thinking_summaries": "auto"}
+    }));
+    let (_, report) = b9::to_chat(&src, &cx).unwrap();
+    for field in ["store", "generation_config.thinking_summaries"] {
+        assert!(has(&report, field, Fidelity::Lossy), "{field}: {report:?}");
+        assert!(
+            !has(&report, field, Fidelity::Mapped),
+            "{field}: {report:?}"
+        );
+    }
+}
+
+fn history() -> Vec<a2a::Message> {
+    parse(json!([
+        {"kind": "message", "role": "user", "messageId": "h1", "parts": [{"kind": "text", "text": "first question"}]},
+        {"kind": "message", "role": "agent", "messageId": "h2", "parts": [{"kind": "text", "text": "first answer"}]}
+    ]))
+}
+
+#[test]
+fn b10_history_precedes_the_new_message() {
+    let src = a2a_msg(json!([{"kind": "text", "text": "follow up"}]));
+    let table = EffortTable::default();
+    let cx = cx(&table, caps(), Reject);
+    let history = history();
+    let (chat, _) = b10::to_chat(&src, &history, false, &cx).unwrap();
+    assert_eq!(
+        to_json(&chat)["messages"],
+        json!([
+            {"role": "user", "content": "first question"},
+            {"role": "assistant", "content": "first answer"},
+            {"role": "user", "content": "follow up"}
+        ])
+    );
+    let (msgs, _) = b10::to_messages(&src, &history, false, &cx).unwrap();
+    assert_eq!(
+        to_json(&msgs)["messages"],
+        json!([
+            {"role": "user", "content": [{"type": "text", "text": "first question"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "first answer"}]},
+            {"role": "user", "content": [{"type": "text", "text": "follow up"}]}
+        ])
+    );
+    let (resp, _) = b10::to_responses(&src, &history, false, &cx).unwrap();
+    assert_eq!(
+        to_json(&resp)["input"].as_array().map(|items| items
+            .iter()
+            .map(|item| item["role"].clone())
+            .collect::<Vec<_>>()),
+        Some(vec![json!("user"), json!("assistant"), json!("user")])
+    );
+}
+
+#[test]
+fn b10_history_is_read_under_the_same_rules() {
+    let src = a2a_msg(json!([{"kind": "text", "text": "follow up"}]));
+    let table = EffortTable::default();
+    let bad: Vec<a2a::Message> = parse(json!([
+        {"kind": "message", "role": "system", "messageId": "h1", "parts": [{"kind": "text", "text": "x"}]}
+    ]));
+    assert_eq!(
+        b10::to_chat(&src, &bad, false, &cx(&table, caps(), Reject)).err(),
+        Some(BridgeError::Malformed {
+            field: "message.role".to_owned()
+        })
+    );
+}
+
+#[test]
+fn b10_kindless_part_with_non_string_text_is_malformed() {
+    let table = EffortTable::default();
+    let cx = cx(&table, caps(), Reject);
+    for (part, field) in [
+        (json!({"text": ["a"]}), "message.parts.text"),
+        (json!({"kind": "", "text": 5}), "message.parts.text"),
+    ] {
+        assert_eq!(
+            b10::to_chat(&a2a_msg(json!([part])), &[], false, &cx).err(),
+            Some(BridgeError::Malformed {
+                field: field.to_owned()
+            }),
+            "{field}"
+        );
+    }
 }
