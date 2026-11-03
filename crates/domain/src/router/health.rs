@@ -20,9 +20,7 @@ impl HealthState {
             Self::Probing => "probing",
         }
     }
-}
 
-impl HealthState {
     /// The state that blocks more: a cooldown beats a probe beats healthy, and of two cooldowns
     /// the later end wins. Used where one request answers to several breaker scopes.
     pub fn most_restrictive(self, other: HealthState) -> HealthState {

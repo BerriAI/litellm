@@ -1514,6 +1514,19 @@ Redis 故障时只有限流可显式配置 `fail_open`，此时降级为进程�
 - **全组不可用**：候选集为空（全部 cooldown 或 disabled）时，不再等待，直接进入 fallback；没有 fallback 时返回 429（全部因限流熔断）或 503（其他原因），`Retry-After` 取最早恢复时间。依据：`litellm/router.py:17054`。
 - **K8s Service endpoint**：deployment 的 endpoint 为 `K8sService` 时，Router 选中的是 deployment，连接层再按 round-robin 或会话亲和（rendezvous hashing，`attempt_index` 作为重试序号）选 pod，熔断仍按 deployment 维度计（§8.14.1）。
 - **通配 deployment** 的熔断键为 `(deployment, captured_model)`，上游对单个模型的 404/400 不会让整个通配 deployment 冷却（§8.4.2.3）。
+- **共享健康态的存储与接口（实现期回写 2026-11-03，E-T15-1）**：`HealthStore::report(&[HealthReport])` 每秒批量上报，`HealthReport` = 键（`HealthKey { deployment, captured, org }`）+ 本次间隔内的 `MinuteStats` 增量 + 去重后的失败样本（status、class、single、lone、allowed_fails、cooldown）+ 可选探测结果；样本是 `should_cooldown` 的必需输入，仅有计数不足以判定。Lua 只做原子封装（分钟计数、按期望状态比较并设置、探测权），迁移判定全部由 domain（`should_cooldown`、`cooldown_scope`、`transition`）给出；所有时间取 Redis `TIME`。键均带 `{deployment:<id>}`（亲和键带 `{group:<id>}`）哈希标签，单脚本单槽位：
+
+  | 键 | 用途 | TTL |
+  |---|---|---|
+  | `hs:{deployment:<id>}:state` | 部署范围熔断态（hash：`s` 1 冷却/2 探测，`until`，`cd` 冷却时长；健康 = 无键） | 冷却：到期时间 − 现在 + 1 h；探测：`cd` + 1 h |
+  | `hs:{deployment:<id>}:state:cap:<sha256(captured)>` | 通配 deployment 按捕获模型的独立熔断态（§8.4.2.3） | 同上 |
+  | `hs:{deployment:<id>}:state[:cap:…]:org:<org>` | 租户归因范围的熔断态（单组织失败占比 > 80% 时只写此键） | 同上 |
+  | `hs:{deployment:<id>}:stats[:cap:…][:org:<org>]` | 当前 UTC 分钟的精确请求数与失败数（`m`、`req`、`fail`，换分钟即重置） | 120 s |
+  | `hs:{deployment:<id>}:fail` | 上游压力：P2 滑动窗口计数器，仅经 P2 `pressure_key` 与窗口脚本写入，P2 `upstream_pressure` 读取（D39） | P2 窗口 TTL（120 s） |
+  | `probe:{deployment:<id>}[:cap:…][:org:<org>]` | 探测权，与"冷却 → 探测"的状态迁移在同一脚本内原子取得 | 探测超时（`try_probe` 的 ttl） |
+  | `aff:{group:<id>}:<sha256(亲和键)>` | 亲和映射（值为 deployment id；会话 id 不以明文入键） | 亲和 TTL（默认 300 s） |
+
+  `snapshot` 对带 `org` 的键返回部署范围与组织范围状态中限制更强者（冷却 > 探测 > 健康，两个冷却取较晚到期）。`try_probe` 只在该键所有非健康范围的冷却都已到期时才授予，部署与组织两个范围的探测权全有或全无。**探测过期规则**：处于探测态而探测键已过期（持有者崩溃或未上报）的范围，由下一次 `snapshot` 经 domain `ProbeExpired` 迁回冷却（沿用存储的 `cd`）；持有者迟到的结果因迁移非法被丢弃。探测请求返回请求可归因的错误（`BadRequest`、`ContextWindow`、`ContentPolicy`）说明上游存活，按探测成功关闭熔断。`HealthView::state` 为异步，本地缓存 1 s；store 出错时沿用上一次已知状态（无则健康，健康态为建议性），不可达只在每键可达性变化时记一次 WARN；上报失败的批次逐项尝试后丢弃、不重排（旧分钟的计数不得落入当前分钟）。
 - **请求优先级与 provider 预算路由**：候选集为空时按请求级 `priority` 排队（Redis ZSET + 唤醒），provider/deployment/tag 预算窗口作为第 ③ 步的 `budget_window` 过滤器，二者的设计见 §8.24.8。
 - **主动探活（可选）**：group 可开启后台探活，由 §8.16 的选主任务按间隔对 cooling_down 的 deployment 发最小请求，结果写入共享健康态；探活请求按真实调用计费并标记 `probe`，费用归属 deployment 的 owner：全局 deployment 计入 `platform-system` team，组织私有 deployment 计入该组织自动创建的 `org-system` team，作用域固定为 `probe`，不受租户预算约束但计入组织 spend。
 - **Fallback**：重试耗尽后按 group 的 fallback 链（按 `model_group_id`）切换；`context_window_fallbacks` / `content_policy_fallbacks` 按错误分类匹配，优先于通用 fallback。每个 fallback 目标重新执行授权（§6.3）与独立预占（§8.2）。
