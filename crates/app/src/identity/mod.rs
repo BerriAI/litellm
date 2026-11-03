@@ -6,6 +6,7 @@ pub mod directory;
 pub mod domains;
 pub mod local;
 pub mod login;
+pub mod onboarding;
 pub mod providers;
 pub mod scim;
 pub mod sessions;

@@ -455,6 +455,63 @@ mod network_session_tokens {
     }
 
     #[test]
+    fn invited_addresses_are_normalized_and_never_placeholders() {
+        use litellm_domain::identity::login::{
+            InviteEmailRejection, MAX_LOGIN_NAME_CHARS, invite_email,
+        };
+        assert_eq!(
+            invite_email("  Alice@Example.COM "),
+            Ok("alice@example.com".to_owned())
+        );
+        for malformed in [
+            "",
+            "alice",
+            "@example.com",
+            "alice@",
+            "a b@example.com",
+            "a@b@example.com",
+            "alice@localhost",
+            "alice@1.2.3.4",
+            "alice@example.com.",
+        ] {
+            assert_eq!(
+                invite_email(malformed),
+                Err(InviteEmailRejection::Malformed),
+                "{malformed:?}"
+            );
+        }
+        assert_eq!(
+            invite_email(&format!("{}@example.com", "a".repeat(MAX_LOGIN_NAME_CHARS))),
+            Err(InviteEmailRejection::Malformed)
+        );
+        for placeholder in ["01j9zk@jit.invalid", "x@JIT.INVALID", " x@Jit.Invalid "] {
+            assert_eq!(
+                invite_email(placeholder),
+                Err(InviteEmailRejection::Placeholder),
+                "{placeholder:?}"
+            );
+        }
+        assert!(invite_email("x@sub.jit.invalid").is_ok());
+    }
+
+    #[test]
+    fn invitations_grant_only_organization_and_team_roles() {
+        use litellm_domain::authz::Role;
+        use litellm_domain::identity::login::invitable_role;
+        for role in [Role::OrgAdmin, Role::TeamAdmin, Role::Member, Role::Viewer] {
+            assert!(invitable_role(role), "{role:?}");
+        }
+        for role in [
+            Role::PlatformAdmin,
+            Role::PlatformViewer,
+            Role::BillingAdmin,
+            Role::ProjectAdmin,
+        ] {
+            assert!(!invitable_role(role), "{role:?}");
+        }
+    }
+
+    #[test]
     fn throttle_source_is_built_from_an_address() {
         use litellm_domain::identity::throttle::ThrottleSource;
         assert_eq!(

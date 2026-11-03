@@ -127,6 +127,22 @@ impl<R: IdentityRepo> IdentityDirectory<R> {
         self.provider(id).filter(|p| admits(p))
     }
 
+    /// The organization's own enabled, `Active` OIDC or SAML provider (the lowest id when there are
+    /// several): where its members sign in.
+    pub fn org_sso_provider(&self, org: OrgId) -> Option<Arc<LoadedProvider>> {
+        self.inner
+            .current
+            .load()
+            .providers
+            .values()
+            .find(|p| {
+                admits(p)
+                    && p.row.owner_org == Some(org)
+                    && matches!(p.row.kind, ProviderKind::Oidc | ProviderKind::Saml)
+            })
+            .cloned()
+    }
+
     /// The enabled JWT provider that accepts tokens of `issuer` for `audience`.
     pub fn jwt_provider_for(&self, issuer: &str, audience: &str) -> Option<Arc<LoadedProvider>> {
         let directory = self.inner.current.load();

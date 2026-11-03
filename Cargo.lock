@@ -2484,6 +2484,7 @@ dependencies = [
 name = "litellm-app"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "arc-swap",
  "base64 0.22.1",
  "bytes",
