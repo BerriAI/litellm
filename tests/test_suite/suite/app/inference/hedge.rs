@@ -125,10 +125,7 @@ async fn later_attempt_that_commits_first_wins_and_the_loser_is_dropped_then_set
         let items = written(&rig);
         assert_eq!(items.len(), 2);
         assert_eq!(basis_of(&items[0]), SettlementBasis::PartialEvidence);
-        assert_eq!(
-            evidence_of(&items[0]).reason,
-            PartialReason::ClientCancelled
-        );
+        assert_eq!(evidence_of(&items[0]).reason, PartialReason::HedgeLost);
         assert_eq!(evidence_of(&items[0]).forwarded_output, 0);
         assert_eq!(basis_of(&items[1]), SettlementBasis::Authoritative);
         assert_eq!(open_state(&rig).await, (0, 0));
@@ -252,17 +249,26 @@ async fn an_attempt_the_admission_refuses_is_not_started() {
 async fn a_request_that_turns_hedging_off_runs_one_attempt() {
     bounded(async {
         let mut rig = Rig::open("hedge_off", Setup::default()).await;
-        stub_group(&mut rig, "optout", hedged(2, 0), 2).await;
-        let mut body = streamed("optout");
-        body["litellm"] = json!({"fastest_response": false});
-        let response = rig.call(body, &[]).await.unwrap();
-        all_frames(body_of(response)).await;
+        stub_group(&mut rig, "optout", hedged(2, 50), 2).await;
+        let slow_first = || silent_for(Duration::from_millis(600));
+        rig.stub.scripts.lock().unwrap().push_back(slow_first());
+        let mut off = streamed("optout");
+        off["litellm"] = json!({"fastest_response": false});
+        all_frames(body_of(rig.call(off, &[]).await.unwrap())).await;
         assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             rig.plans.lock().unwrap().len(),
             1,
             "no second admission was asked"
         );
+        rig.stub.scripts.lock().unwrap().push_back(slow_first());
+        all_frames(body_of(rig.call(streamed("optout"), &[]).await.unwrap())).await;
+        assert_eq!(
+            rig.stub.calls.load(Ordering::SeqCst),
+            3,
+            "without the control the slow first attempt is hedged"
+        );
+        assert_eq!(rig.plans.lock().unwrap().len(), 3);
         rig.close().await;
     })
     .await;
@@ -295,6 +301,12 @@ async fn a_client_that_leaves_cancels_and_settles_every_attempt() {
         assert!(matches!(outcome, Err(AppError::Cancelled)), "{outcome:?}");
         assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 2);
         assert_eq!(rig.stub.dropped.load(Ordering::SeqCst), 2);
+        assert!(
+            written(&rig)
+                .iter()
+                .all(|item| evidence_of(item).reason == PartialReason::ClientCancelled),
+            "the client left, no attempt lost a race"
+        );
         assert_eq!(rig.stack.in_state("settled").await, 2);
         assert_eq!(open_state(&rig).await, (0, 0));
         rig.close().await;
@@ -373,6 +385,121 @@ async fn a_blocking_during_call_rejection_cancels_every_attempt_in_flight() {
         assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 2);
         assert_eq!(rig.stub.dropped.load(Ordering::SeqCst), 2);
         assert_eq!(rig.stack.in_state("settled").await, 2);
+        assert_eq!(open_state(&rig).await, (0, 0));
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_pinned_deployment_is_never_hedged_onto_another() {
+    bounded(async {
+        let mut rig = Rig::open("hedge_pin", Setup::default()).await;
+        rig.caps
+            .0
+            .lock()
+            .unwrap()
+            .insert(litellm_domain::controls::rules::Capability::DeploymentPin);
+        let group = rig
+            .group("pinned", ModelGroupKind::Exact, hedged(2, 50))
+            .await;
+        let pinned = rig
+            .deployment(group, STUB, closed_base(), PRICED_MODEL)
+            .await;
+        rig.deployment(group, STUB, closed_base(), PRICED_MODEL)
+            .await;
+        rig.publish().await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(silent_for(Duration::from_millis(400)));
+        let mut body = streamed("pinned");
+        body["litellm"] = json!({"deployment_id": pinned.to_string()});
+        let response = rig.call(body, &[]).await.unwrap();
+        assert_eq!(response.headers.deployment, Some(pinned));
+        all_frames(body_of(response)).await;
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            rig.plans.lock().unwrap().len(),
+            1,
+            "no second attempt was admitted"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_group_the_key_may_not_use_is_not_hedged() {
+    bounded(async {
+        let mut rig = Rig::open(
+            "hedge_allowed",
+            Setup {
+                key_models: vec!["allowed".to_owned()],
+                ..Setup::default()
+            },
+        )
+        .await;
+        stub_group(&mut rig, "allowed", hedged(2, 50), 2).await;
+        stub_group(&mut rig, "forbidden", hedged(2, 50), 2).await;
+        let refused = rig.call(streamed("forbidden"), &[]).await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 0);
+        assert!(rig.plans.lock().unwrap().is_empty(), "nothing was admitted");
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(silent_for(Duration::from_millis(400)));
+        all_frames(body_of(rig.call(streamed("allowed"), &[]).await.unwrap())).await;
+        assert_eq!(
+            rig.plans.lock().unwrap().len(),
+            2,
+            "the allowed group is hedged"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_slow_admission_of_the_next_attempt_does_not_hold_up_the_running_ones() {
+    bounded(async {
+        let mut rig = Rig::open("hedge_slow_admit", Setup::default()).await;
+        stub_group(&mut rig, "crowded", hedged(2, 100), 2).await;
+        rig.stub.scripts.lock().unwrap().push_back(slow_then_cut());
+        let inbound = rig.inbound(streamed("crowded"), &[]);
+        let cancel = inbound.cancel.clone();
+        let call = rig.pipe.run(inbound);
+        let leave = async {
+            while rig.stub.calls.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            rig.admit_delay.store(2_000, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            cancel.cancel();
+            let left = std::time::Instant::now();
+            while rig.stack.in_state("settled").await < 1 {
+                assert!(
+                    left.elapsed() < Duration::from_millis(1_000),
+                    "the running attempt waited for the admission"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let (outcome, ()) = tokio::join!(call, leave);
+        assert!(matches!(outcome, Err(AppError::Cancelled)), "{outcome:?}");
+        assert_eq!(rig.plans.lock().unwrap().len(), 2);
+        assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            rig.stack.in_state("cancelled").await,
+            1,
+            "the late admission is given up"
+        );
         assert_eq!(open_state(&rig).await, (0, 0));
         rig.close().await;
     })

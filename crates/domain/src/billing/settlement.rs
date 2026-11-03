@@ -62,6 +62,8 @@ pub enum PartialReason {
     ClientCancelled,
     StreamInterrupted,
     PluginAborted,
+    /// The attempt lost a hedged call (`fastest_response`) and was cancelled by the gateway.
+    HedgeLost,
 }
 
 /// How an upstream call ended, as observed by the gateway.
@@ -174,4 +176,5 @@ persisted_names!(PartialReason, name, {
     ClientCancelled => "client_cancelled",
     StreamInterrupted => "stream_interrupted",
     PluginAborted => "plugin_aborted",
+    HedgeLost => "hedge_lost",
 });

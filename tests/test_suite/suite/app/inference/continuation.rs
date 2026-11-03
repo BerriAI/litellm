@@ -1394,3 +1394,39 @@ fn a_messages_request_that_shapes_its_output_cannot_be_continued() {
         );
     }
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_messages_stream_cut_after_its_stop_reason_is_not_continued() {
+    bounded(async {
+        let mut rig = Rig::open("cont_messages_stopped", Setup::default()).await;
+        let group = rig
+            .group("claude-done", ModelGroupKind::Exact, continuing(|_| {}))
+            .await;
+        for _ in 0..2 {
+            rig.deployment(group, STUB_MESSAGES, closed_base(), MESSAGES_MODEL)
+                .await;
+        }
+        rig.publish().await;
+        rig.stub_messages.scripts.lock().unwrap().push_back(vec![
+            message_start("first"),
+            text_block_start(),
+            messages_delta("Hello"),
+            Scripted::Chunk(json!({
+                "type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 5},
+            })),
+            super::stream::error_event(),
+        ]);
+        let frames = all_frames(messages_stream(&rig, "claude-done").await).await;
+        let joined = frames.join("");
+        assert_eq!(
+            rig.stub_messages.calls.load(Ordering::SeqCst),
+            1,
+            "the answer was already closed, a continuation would write after its end"
+        );
+        assert!(joined.contains("event: error"), "{joined}");
+        rig.close().await;
+    })
+    .await;
+}

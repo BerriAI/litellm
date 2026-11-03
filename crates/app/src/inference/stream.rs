@@ -423,6 +423,7 @@ impl<E: CallEndpoint> Feed<E> {
     pub(super) async fn until_commit(
         &mut self,
         client: &CancellationToken,
+        parent: &CancellationToken,
         plugin_stop: &CancellationToken,
         chain: &PluginChain,
     ) -> Result<Vec<E::Chunk>, Box<StreamOutcome>> {
@@ -430,7 +431,7 @@ impl<E: CallEndpoint> Feed<E> {
             biased;
             () = client.cancelled() => {
                 return Err(Box::new(StreamOutcome::ClientCancelled {
-                    evidence: self.evidence(0, PartialReason::ClientCancelled),
+                    evidence: self.evidence(0, cancelled_by(parent)),
                 }));
             }
             () = plugin_stop.cancelled() => {
@@ -450,6 +451,16 @@ impl<E: CallEndpoint> Feed<E> {
 
     pub(super) fn evidence(&self, forwarded_output: u64, reason: PartialReason) -> PartialEvidence {
         evidence_of(self.observed_input, forwarded_output, reason)
+    }
+}
+
+/// Why an attempt before its commit point was cancelled: the client left (the call's own token), or
+/// the attempt lost a hedged call.
+fn cancelled_by(call: &CancellationToken) -> PartialReason {
+    if call.is_cancelled() {
+        PartialReason::ClientCancelled
+    } else {
+        PartialReason::HedgeLost
     }
 }
 
@@ -490,6 +501,25 @@ pub(super) async fn stopped_by_plugin(chain: &PluginChain) -> AppError {
 
 /// How many frames may wait for a slow client before the upstream is no longer read.
 const CLIENT_BACKLOG: usize = 32;
+
+/// Why an attempt's stream did not open: the upstream failed before the commit point (retryable
+/// on another deployment), or the call ended (client left, plugin stopped it).
+pub(super) enum Unopened {
+    Rejected {
+        error: UpstreamError,
+        deployment: DeploymentId,
+    },
+    Ended(AppError),
+}
+
+impl From<Unopened> for AppError {
+    fn from(unopened: Unopened) -> AppError {
+        match unopened {
+            Unopened::Rejected { error, .. } => AppError::Upstream(error),
+            Unopened::Ended(error) => error,
+        }
+    }
+}
 
 /// How an attempt that reached the upstream's stream stands, owned until it is settled.
 pub(super) struct LiveAttempt {
@@ -653,22 +683,39 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         live: LiveAttempt,
         cancel: &CancellationToken,
     ) -> Result<AttemptEnd<E>, AppError> {
+        match self.open_stream(f, target, upstream, live, cancel).await {
+            Ok(success) => Ok(AttemptEnd::Served(Served::Stream(Box::new(success)))),
+            Err(Unopened::Rejected { error, deployment }) => {
+                Ok(AttemptEnd::Failed { error, deployment })
+            }
+            Err(Unopened::Ended(error)) => Err(error),
+        }
+    }
+
+    /// [`CallPipeline::stream_attempt`] without the attempt's wrapping: the open stream, or why
+    /// there is none (the attempt is settled by then).
+    pub(super) async fn open_stream(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        upstream: UpstreamStream<E::Chunk>,
+        live: LiveAttempt,
+        cancel: &CancellationToken,
+    ) -> Result<StreamSuccess<E>, Unopened> {
         let mut feed = Feed::<E>::new(upstream, f.client_usage);
         let reached = feed
-            .until_commit(cancel, &live.upstream_cancel, &f.chain)
+            .until_commit(cancel, &f.cancel, &live.upstream_cancel, &f.chain)
             .await;
         let ttft = live.started.elapsed();
         let outcome = match reached {
             Ok(opening) => {
-                return Ok(AttemptEnd::Served(Served::Stream(Box::new(
-                    StreamSuccess {
-                        live,
-                        target: target.clone(),
-                        feed,
-                        opening,
-                        ttft,
-                    },
-                ))));
+                return Ok(StreamSuccess {
+                    live,
+                    target: target.clone(),
+                    feed,
+                    opening,
+                    ttft,
+                });
             }
             Err(outcome) => *outcome,
         };
@@ -704,11 +751,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             tracing::error!(event = "attempt_settlement_failed", %error);
         }
         match outcome {
-            StreamOutcome::Rejected { error } => Ok(AttemptEnd::Failed {
+            StreamOutcome::Rejected { error } => Err(Unopened::Rejected {
                 error,
                 deployment: deployment.id,
             }),
-            other => Err(other.into_error().unwrap_or(AppError::Cancelled)),
+            other => Err(Unopened::Ended(
+                other.into_error().unwrap_or(AppError::Cancelled),
+            )),
         }
     }
 
