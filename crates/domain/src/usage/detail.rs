@@ -88,3 +88,15 @@ pub enum UsageDetail {
         provider: Option<String>,
     },
 }
+
+impl UsageDetail {
+    /// The metered usage of the detail; `None` for the variants that carry none.
+    pub fn usage(&self) -> Option<&Usage> {
+        match self {
+            UsageDetail::Llm { usage, .. }
+            | UsageDetail::Service { usage, .. }
+            | UsageDetail::Storage { usage, .. } => Some(usage),
+            UsageDetail::Tool { .. } | UsageDetail::Operation { .. } => None,
+        }
+    }
+}

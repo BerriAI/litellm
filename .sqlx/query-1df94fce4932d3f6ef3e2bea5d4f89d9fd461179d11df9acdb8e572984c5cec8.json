@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE price_backfill_state SET overrides_revision = 0 WHERE id = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "1df94fce4932d3f6ef3e2bea5d4f89d9fd461179d11df9acdb8e572984c5cec8"
+}

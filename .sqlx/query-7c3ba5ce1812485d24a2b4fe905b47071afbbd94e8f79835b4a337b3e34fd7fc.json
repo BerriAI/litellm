@@ -1,0 +1,101 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT s.event_id, s.operation_id, s.charge_policy, s.resource_kind, s.resource_id,\n                  s.provider, (extract(epoch FROM s.event_at) * 1000000)::bigint AS \"event_at_us!\",\n                  o.team_id, o.org_id, o.key_id, o.project_id, o.membership_id, o.end_user_id,\n                  o.tag_ids\n             FROM unnest($1::bigint[], $2::uuid[]) AS k(event_at_us, event_id)\n             JOIN spend_events s\n               ON s.event_at = timestamptz 'epoch' + k.event_at_us * interval '1 microsecond'\n              AND s.event_id = k.event_id\n             JOIN billing_operations o ON o.id = s.operation_id\n            WHERE s.kind = 'usage'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "event_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "operation_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "charge_policy",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "resource_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "resource_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 5,
+        "name": "provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "event_at_us!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 7,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 8,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 9,
+        "name": "key_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 10,
+        "name": "project_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 11,
+        "name": "membership_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 12,
+        "name": "end_user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 13,
+        "name": "tag_ids",
+        "type_info": "UuidArray"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      null,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "7c3ba5ce1812485d24a2b4fe905b47071afbbd94e8f79835b4a337b3e34fd7fc"
+}

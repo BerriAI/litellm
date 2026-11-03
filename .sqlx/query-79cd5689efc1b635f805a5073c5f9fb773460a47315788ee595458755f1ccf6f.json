@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.id AS account_id, r.operation_id\n             FROM budget_reservations r\n             JOIN budget_accounts a ON a.id = r.account_id\n            WHERE r.operation_id = ANY($1) AND r.state = 'settled'\n            ORDER BY a.id, r.operation_id\n              FOR UPDATE OF a",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "account_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "operation_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "79cd5689efc1b635f805a5073c5f9fb773460a47315788ee595458755f1ccf6f"
+}

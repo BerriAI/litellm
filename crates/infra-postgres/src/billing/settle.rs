@@ -614,7 +614,7 @@ fn settlement(
             "the cost is priced under another price version than the admission",
         ));
     }
-    let usage = usage_of(&m.detail);
+    let usage = m.detail.usage();
     if basis == Some(SettlementBasis::ContractEstimated)
         && usage.is_some_and(|u| u.usage_source != UsageSource::Estimated)
     {
@@ -808,14 +808,14 @@ struct AccountDelta {
 
 /// One `spend_rollups` row key (D22).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct RollupKey {
-    scope_type: &'static str,
-    scope_id: String,
-    period_type: &'static str,
-    period_start: String,
-    resource_kind: String,
-    resource_id: Uuid,
-    provider: String,
+pub(crate) struct RollupKey {
+    pub(crate) scope_type: &'static str,
+    pub(crate) scope_id: String,
+    pub(crate) period_type: &'static str,
+    pub(crate) period_start: String,
+    pub(crate) resource_kind: String,
+    pub(crate) resource_id: Uuid,
+    pub(crate) provider: String,
 }
 
 #[derive(Debug, Default)]
@@ -1032,55 +1032,95 @@ fn status_name(s: UsageEventStatus) -> &'static str {
     }
 }
 
+/// The facts of an operation that select its rollup rows (D22).
+pub(crate) struct RollupSource<'a> {
+    pub(crate) team: Uuid,
+    pub(crate) org: Uuid,
+    pub(crate) key: Option<Uuid>,
+    pub(crate) project: Option<Uuid>,
+    pub(crate) membership: Option<Uuid>,
+    pub(crate) end_user: Option<Uuid>,
+    pub(crate) tags: &'a [Uuid],
+    pub(crate) resource_kind: &'a str,
+    pub(crate) resource_id: Uuid,
+    pub(crate) provider: Option<&'a str>,
+    pub(crate) event_at: jiff::Timestamp,
+}
+
 /// The rollup rows of one operation (D22): its key, team, org, project, membership, end user and
-/// every tag, each by UTC day and month of the operation's `event_at`. `MeteredOnly` adds to
-/// `metered_only_cost` instead of `cost`; `requests` counts only user-originated operations.
+/// every tag, each by UTC day and month of the operation's `event_at`.
+pub(crate) fn rollup_keys(source: &RollupSource<'_>) -> Vec<RollupKey> {
+    let mut scopes: Vec<(&'static str, Uuid)> = vec![("team", source.team), ("org", source.org)];
+    for (kind, id) in [
+        ("key", source.key),
+        ("project", source.project),
+        ("membership", source.membership),
+        ("end_user", source.end_user),
+    ] {
+        if let Some(id) = id {
+            scopes.push((kind, id));
+        }
+    }
+    scopes.extend(source.tags.iter().map(|id| ("tag", *id)));
+    scopes
+        .into_iter()
+        .flat_map(|(scope_type, scope_id)| {
+            [("day", BudgetPeriod::Day), ("month", BudgetPeriod::Month)].map(
+                |(period_type, period)| RollupKey {
+                    scope_type,
+                    scope_id: from_uuid(scope_id).to_string(),
+                    period_type,
+                    period_start: period_start(period, source.event_at).to_string(),
+                    resource_kind: source.resource_kind.to_owned(),
+                    resource_id: source.resource_id,
+                    provider: source.provider.unwrap_or_default().to_owned(),
+                },
+            )
+        })
+        .collect()
+}
+
+/// The rollup rows of one operation (D22). `MeteredOnly` adds to `metered_only_cost` instead of
+/// `cost`; `requests` counts only user-originated operations.
 fn add_rollups(
     rollups: &mut BTreeMap<RollupKey, RollupDelta>,
     a: &Applied,
     s: &Settlement,
 ) -> Result<(), BillingError> {
     let r = &a.row;
-    let event_at = ts_from_micros(r.event_at_us).map_err(persistence)?;
-    let usage = usage_of(&s.detail);
-    let tokens = usage.map(token_columns).transpose()?.unwrap_or_default();
-    let mut scopes: Vec<(&'static str, Uuid)> = vec![("team", r.team_id), ("org", r.org_id)];
-    for (kind, id) in [
-        ("key", r.key_id),
-        ("project", r.project_id),
-        ("membership", r.membership_id),
-        ("end_user", r.end_user_id),
-    ] {
-        if let Some(id) = id {
-            scopes.push((kind, id));
-        }
-    }
-    scopes.extend(r.tag_ids.iter().map(|id| ("tag", *id)));
+    let tokens = s
+        .detail
+        .usage()
+        .map(token_columns)
+        .transpose()?
+        .unwrap_or_default();
     let (cost, metered_only_cost) = match a.charge {
         ChargePolicy::Billable => (a.amount.amount(), Decimal::ZERO),
         ChargePolicy::MeteredOnly => (Decimal::ZERO, a.amount.amount()),
     };
     let requests = i64::from(a.origin.counts_as_request());
-    for (scope_type, scope_id) in scopes {
-        for (period_type, period) in [("day", BudgetPeriod::Day), ("month", BudgetPeriod::Month)] {
-            let key = RollupKey {
-                scope_type,
-                scope_id: from_uuid(scope_id).to_string(),
-                period_type,
-                period_start: period_start(period, event_at).to_string(),
-                resource_kind: r.resource_kind.clone(),
-                resource_id: r.resource_id,
-                provider: r.provider.clone().unwrap_or_default(),
-            };
-            let d = rollups.entry(key).or_default();
-            d.cost = add(d.cost, cost)?;
-            d.metered_only_cost = add(d.metered_only_cost, metered_only_cost)?;
-            d.input_tokens = add_count(d.input_tokens, tokens.input)?;
-            d.output_tokens = add_count(d.output_tokens, tokens.output)?;
-            d.cache_read_tokens = add_count(d.cache_read_tokens, tokens.cache_read)?;
-            d.cache_write_tokens = add_count(d.cache_write_tokens, tokens.cache_write)?;
-            d.requests = add_count(d.requests, requests)?;
-        }
+    let source = RollupSource {
+        team: r.team_id,
+        org: r.org_id,
+        key: r.key_id,
+        project: r.project_id,
+        membership: r.membership_id,
+        end_user: r.end_user_id,
+        tags: &r.tag_ids,
+        resource_kind: &r.resource_kind,
+        resource_id: r.resource_id,
+        provider: r.provider.as_deref(),
+        event_at: ts_from_micros(r.event_at_us).map_err(persistence)?,
+    };
+    for key in rollup_keys(&source) {
+        let d = rollups.entry(key).or_default();
+        d.cost = add(d.cost, cost)?;
+        d.metered_only_cost = add(d.metered_only_cost, metered_only_cost)?;
+        d.input_tokens = add_count(d.input_tokens, tokens.input)?;
+        d.output_tokens = add_count(d.output_tokens, tokens.output)?;
+        d.cache_read_tokens = add_count(d.cache_read_tokens, tokens.cache_read)?;
+        d.cache_write_tokens = add_count(d.cache_write_tokens, tokens.cache_write)?;
+        d.requests = add_count(d.requests, requests)?;
     }
     Ok(())
 }
@@ -1091,15 +1131,6 @@ struct TokenColumns {
     output: i64,
     cache_read: i64,
     cache_write: i64,
-}
-
-fn usage_of(detail: &UsageDetail) -> Option<&Usage> {
-    match detail {
-        UsageDetail::Llm { usage, .. }
-        | UsageDetail::Service { usage, .. }
-        | UsageDetail::Storage { usage, .. } => Some(usage),
-        UsageDetail::Tool { .. } | UsageDetail::Operation { .. } => None,
-    }
 }
 
 /// The rollup token columns: input = uncached text, audio, image and video input; output = text,

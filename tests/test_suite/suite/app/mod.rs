@@ -14,6 +14,7 @@ mod jobs_p2;
 mod kek_rotation;
 mod keys;
 mod plugins;
+mod pricing;
 pub(crate) mod router;
 mod scheduler;
 mod seed;
