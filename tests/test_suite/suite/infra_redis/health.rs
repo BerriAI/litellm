@@ -58,6 +58,7 @@ fn failure_report(k: HealthKey, requests: u64, failures: u64, s: FailureSample) 
     HealthReport {
         key: k,
         delta: MinuteStats { requests, failures },
+        tokens: 0,
         failures: vec![s],
         probe: None,
     }
@@ -284,6 +285,7 @@ async fn run(store: &RedisHealthStore, d: DeploymentId, op: Op) {
             requests: 1,
             failures: 0,
         },
+        tokens: 0,
         failures: Vec::new(),
         probe: Some(probe),
     };
@@ -608,6 +610,7 @@ async fn pressure_counter_written_and_read_by_p2_limiter() {
                 requests: 5,
                 failures: 0,
             },
+            tokens: 0,
             failures: Vec::new(),
             probe: None,
         }])
@@ -836,4 +839,37 @@ async fn probe_rights_of_deployment_and_org_scope_are_all_or_none() {
     assert!(exists(&mut conn, &probe_key(&t, d)).await);
     assert!(exists(&mut conn, &org_probe).await);
     assert!(!store.try_probe(&k, PROBE_TTL).await.unwrap());
+}
+
+#[tokio::test]
+async fn usage_reads_the_whole_deployment_across_captured_models() {
+    let t = TestRedis::new("health_usage").unwrap();
+    let store = store(&t).await;
+    let mut conn = t.connection().await.unwrap();
+    away_from_window_end(&mut conn).await;
+    let (busy, idle) = (deployment(), deployment());
+    let report = |tokens, key| HealthReport {
+        key,
+        delta: MinuteStats {
+            requests: 3,
+            failures: 0,
+        },
+        tokens,
+        failures: Vec::new(),
+        probe: None,
+    };
+    let captured = HealthKey {
+        captured: Some("gpt-4o".to_owned()),
+        ..key(busy)
+    };
+    store.report(&[report(100, key(busy))]).await.unwrap();
+    store.report(&[report(20, captured.clone())]).await.unwrap();
+
+    let usage = store
+        .usage(&[key(busy), key(idle), captured])
+        .await
+        .unwrap();
+
+    let pairs: Vec<(u64, u64)> = usage.iter().map(|u| (u.requests, u.tokens)).collect();
+    assert_eq!(pairs, vec![(6, 120), (0, 0), (6, 120)]);
 }

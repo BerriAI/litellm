@@ -14,7 +14,7 @@ use litellm_domain::router::affinity::AffinityKey;
 use litellm_domain::router::health::HealthState;
 use litellm_infra_redis::{KeySpace, RedisClient, RedisConfig, RedisHealthStore, RedisMode};
 use litellm_ports::clock::Clock;
-use litellm_ports::health::{HealthError, HealthKey, HealthReport, HealthStore};
+use litellm_ports::health::{HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage};
 use litellm_test_suite::redis::TestRedis;
 use litellm_test_suite::spans::SpanCapture;
 use litellm_util::secret::SecretValue;
@@ -93,6 +93,13 @@ impl HealthStore for CountingStore {
     fn report<'a>(&'a self, batch: &'a [HealthReport]) -> BoxFuture<'a, Result<(), HealthError>> {
         self.reports.fetch_add(1, Ordering::SeqCst);
         self.inner.report(batch)
+    }
+
+    fn usage<'a>(
+        &'a self,
+        keys: &'a [HealthKey],
+    ) -> BoxFuture<'a, Result<Vec<MinuteUsage>, HealthError>> {
+        self.inner.usage(keys)
     }
 
     fn try_probe<'a>(

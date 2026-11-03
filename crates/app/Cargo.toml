@@ -27,6 +27,7 @@ toml.workspace = true
 sha2.workspace = true
 base64.workspace = true
 hex.workspace = true
+bytes.workspace = true
 rand.workspace = true
 rust_decimal.workspace = true
 url.workspace = true

@@ -8,7 +8,7 @@
 use aes_gcm::aead::rand_core::RngCore;
 use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
-use litellm_ports::secrets::{Envelope, EnvelopeError, KekId, SealedRecord};
+use litellm_ports::secrets::{DataKey, Envelope, EnvelopeError, KekId, SealedDek, SealedRecord};
 use zeroize::Zeroizing;
 
 use crate::keyring::{KEY_LEN, KeyRing};
@@ -108,5 +108,37 @@ impl Envelope for KeyRing {
         self.kek(to)?;
         let dek = self.unwrap_dek(from, wrapped_dek)?;
         self.wrap_dek(to, &dek)
+    }
+
+    fn new_wrapped_data_key(&self, kek: &KekId) -> Result<SealedDek, EnvelopeError> {
+        self.kek(kek)?;
+        let mut dek = Zeroizing::new([0u8; KEY_LEN]);
+        OsRng.fill_bytes(dek.as_mut_slice());
+        Ok(SealedDek {
+            kek_id: kek.clone(),
+            wrapped_dek: self.wrap_dek(kek, &dek)?,
+        })
+    }
+
+    fn unwrap_data_key(&self, kek: &KekId, wrapped_dek: &[u8]) -> Result<DataKey, EnvelopeError> {
+        self.unwrap_dek(kek, wrapped_dek).map(DataKey::new)
+    }
+
+    fn seal_with_data_key(
+        &self,
+        dek: &DataKey,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, EnvelopeError> {
+        seal_with(dek.expose(), aad, plaintext)
+    }
+
+    fn open_with_data_key(
+        &self,
+        dek: &DataKey,
+        aad: &[u8],
+        sealed: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, EnvelopeError> {
+        open_with(dek.expose(), aad, sealed)
     }
 }

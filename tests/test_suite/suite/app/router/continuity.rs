@@ -6,17 +6,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::future::join;
-use litellm_app::router::RouterError;
+use litellm_app::router::{AttemptOutcome, RouterError};
 use litellm_domain::router::ContinuityDomain;
 use litellm_domain::router::continuity::ContinuityPolicy;
 use litellm_domain::router::health::HealthState;
+use litellm_domain::router::timeouts::RequestBudget;
+use litellm_ports::provider::Protocol;
 
-use super::fixture::{FixedClock, World, ask, credential, routing};
+use super::fixture::{FixedClock, World, ask, credential, routing, within};
 use crate::support::bounded;
-
-fn ttft(ms: u64) -> impl FnOnce(&mut litellm_domain::router::policy::RoutingPolicy) {
-    move |r| r.timeouts.timeouts.ttft = Duration::from_millis(ms)
-}
 
 #[tokio::test]
 async fn encrypted_reasoning_stays_on_credential() {
@@ -67,13 +65,14 @@ async fn continuity_wait_then_fail_409() {
     bounded(async {
         let mut w = World::new();
         let bound = credential();
-        let g = w.group("gpt", routing(ttft(200)));
+        let g = w.group("gpt", Default::default());
         let domain = w.deployment_with(g, "openai", |row| row.credential_id = Some(bound));
         w.deployment(g, "openai");
         let fx = w.start("router_continuity_fail").await;
         fx.cool(domain, 30_000).await;
 
         let mut request = ask(g);
+        request.budget = within(200);
         request.continuity = Some(ContinuityDomain::Credential(bound));
 
         assert_eq!(
@@ -91,10 +90,7 @@ async fn continuity_strip_routes_normally() {
         let bound = credential();
         let g = w.group(
             "gpt",
-            routing(|r| {
-                ttft(200)(r);
-                r.continuity_unavailable = ContinuityPolicy::Strip;
-            }),
+            routing(|r| r.continuity_unavailable = ContinuityPolicy::Strip),
         );
         let domain = w.deployment_with(g, "openai", |row| row.credential_id = Some(bound));
         let outside = w.deployment(g, "openai");
@@ -102,6 +98,7 @@ async fn continuity_strip_routes_normally() {
         fx.cool(domain, 30_000).await;
 
         let mut request = ask(g);
+        request.budget = within(200);
         request.continuity = Some(ContinuityDomain::Credential(bound));
         let decision = fx.route(&request).await.unwrap();
 
@@ -123,13 +120,7 @@ async fn a_wait_that_does_not_fit_the_budget_follows_the_policy() {
             let clock = FixedClock::at_ms(1_800_000_000_000);
             w.clock = clock.clone();
             let bound = credential();
-            let g = w.group(
-                "gpt",
-                routing(|r| {
-                    ttft(30)(r);
-                    r.continuity_unavailable = policy;
-                }),
-            );
+            let g = w.group("gpt", routing(|r| r.continuity_unavailable = policy));
             let domain = w.deployment_with(g, "openai", |row| row.credential_id = Some(bound));
             let outside = w.deployment(g, "openai");
             let fx = w.start(case).await;
@@ -137,9 +128,13 @@ async fn a_wait_that_does_not_fit_the_budget_follows_the_policy() {
             let HealthState::CoolingDown { until_ms } = fx.state(domain).await else {
                 panic!("expected a cooldown");
             };
-            clock.set_ms(i64::try_from(until_ms).unwrap() - 5);
+            let now_ms = until_ms - 5;
+            clock.set_ms(i64::try_from(now_ms).unwrap());
 
             let mut request = ask(g);
+            request.budget = RequestBudget {
+                deadline_ms: now_ms + 30,
+            };
             request.continuity = Some(ContinuityDomain::Credential(bound));
             let routed = fx.route(&request).await;
 
@@ -163,7 +158,7 @@ async fn continuity_waits_for_recovery_within_budget() {
     bounded(async {
         let mut w = World::new();
         let bound = credential();
-        let g = w.group("gpt", routing(ttft(5_000)));
+        let g = w.group("gpt", Default::default());
         let domain = w.deployment_with(g, "openai", |row| row.credential_id = Some(bound));
         w.deployment(g, "openai");
         let fx = w.start("router_continuity_wait").await;
@@ -171,6 +166,7 @@ async fn continuity_waits_for_recovery_within_budget() {
 
         let mut request = ask(g);
         request.continuity = Some(ContinuityDomain::Credential(bound));
+        request.budget = within(5_000);
         let started = Instant::now();
         let decision = fx.route(&request).await.unwrap();
 
@@ -186,7 +182,7 @@ async fn continuity_loser_waits_for_the_probe_to_settle() {
     bounded(async {
         let mut w = World::new();
         let bound = credential();
-        let g = w.group("gpt", routing(ttft(10_000)));
+        let g = w.group("gpt", Default::default());
         let domain = w.deployment_with(g, "openai", |row| row.credential_id = Some(bound));
         w.deployment(g, "openai");
         let fx = Arc::new(w.start("router_continuity_loser").await);
@@ -195,30 +191,83 @@ async fn continuity_loser_waits_for_the_probe_to_settle() {
 
         let mut request = ask(g);
         request.continuity = Some(ContinuityDomain::Credential(bound));
+        request.budget = within(10_000);
         let (winner_view, loser_view) = (Arc::clone(&fx), Arc::clone(&fx));
         let (first, second) = (request.clone(), request.clone());
-        let winner = async move { winner_view.route(&first).await.unwrap() };
+        let winner = async move {
+            let won = winner_view.route(&first).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let outcome = AttemptOutcome {
+                probe: true,
+                ..winner_view.outcome(g, None, 5)
+            };
+            let (probe, id) = (won.probe, won.deployment.id);
+            winner_view.router.observe(won.in_flight, outcome);
+            winner_view.view.flush().await;
+            (probe, id)
+        };
         let loser = async move {
             tokio::time::sleep(Duration::from_millis(100)).await;
             loser_view.route(&second).await.unwrap()
         };
-        let settle = async {
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            fx.router.observe(
-                domain,
-                litellm_app::router::AttemptOutcome {
-                    probe: true,
-                    ..fx.outcome(g, None, 5)
-                },
-            );
-            fx.view.flush().await;
-        };
-        let ((won, lost), ()) = join(join(winner, loser), settle).await;
+        let ((won_probe, won_id), lost) = join(winner, loser).await;
 
-        assert!(won.probe);
-        assert_eq!(won.deployment.id, domain);
+        assert!(won_probe);
+        assert_eq!(won_id, domain);
         assert!(!lost.probe);
         assert_eq!(lost.deployment.id, domain);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn claude_on_bedrock_and_vertex_shares_the_anthropic_signature_family() {
+    bounded(async {
+        let mut w = World::new();
+        w.providers.push(("bedrock", vec![Protocol::Messages]));
+        w.providers.push(("vertex_ai", vec![Protocol::Messages]));
+        w.draws = vec![0, 1, 2, 3, 4, 5];
+        let g = w.group("claude", Default::default());
+        let direct = w.deployment(g, "anthropic");
+        let bedrock = w.deployment_with(g, "bedrock", |row| {
+            row.upstream_model = "anthropic.claude-3-5-sonnet".to_owned();
+        });
+        let vertex = w.deployment_with(g, "vertex_ai", |row| {
+            row.params
+                .provider
+                .insert("publisher".to_owned(), "Anthropic".to_owned());
+        });
+        w.deployment_with(g, "bedrock", |row| {
+            row.upstream_model = "meta.llama3".to_owned();
+            row.weight = 1000;
+        });
+        w.deployment_with(g, "vertex_ai", |row| {
+            row.upstream_model = "gemini-pro".to_owned();
+            row.weight = 1000;
+        });
+        let wild = w.wildcard_group("bedrock/*", Default::default());
+        let captured = w.deployment_with(wild, "bedrock", |row| {
+            row.upstream_model = "{capture}".to_owned();
+        });
+        let fx = w.start("router_signature_family").await;
+
+        let mut request = ask(g);
+        request.continuity = Some(ContinuityDomain::ProviderFamily("anthropic".to_owned()));
+        let mut chosen = BTreeSet::new();
+        for _ in 0..6 {
+            chosen.insert(fx.route(&request).await.unwrap().deployment.id);
+        }
+        assert_eq!(chosen, BTreeSet::from([direct, bedrock, vertex]));
+
+        let mut wildcard = ask(wild);
+        wildcard.group.captured = Some("claude-sonnet".to_owned());
+        wildcard.continuity = Some(ContinuityDomain::ProviderFamily("anthropic".to_owned()));
+        assert_eq!(fx.route(&wildcard).await.unwrap().deployment.id, captured);
+        wildcard.group.captured = Some("llama".to_owned());
+        assert_eq!(
+            fx.route(&wildcard).await.unwrap_err(),
+            RouterError::PinnedTargetUnavailable
+        );
     })
     .await;
 }
