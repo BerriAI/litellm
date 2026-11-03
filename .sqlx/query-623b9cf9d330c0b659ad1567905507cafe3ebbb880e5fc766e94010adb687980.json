@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE user_identities SET last_login_at = now() WHERE provider_id = $1 AND subject = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "623b9cf9d330c0b659ad1567905507cafe3ebbb880e5fc766e94010adb687980"
+}

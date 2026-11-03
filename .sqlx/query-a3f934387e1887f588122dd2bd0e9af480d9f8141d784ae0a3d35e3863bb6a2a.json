@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT i.id, i.user_id, i.org_id, u.home_org_id, u.platform_role\n                 FROM invitations i JOIN users u ON u.id = i.user_id\n                WHERE lower(u.email) = $1 AND u.deleted_at IS NULL AND u.status = 'active'\n                  AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > now()\n                  AND NOT EXISTS (SELECT 1 FROM user_identities x\n                                   WHERE x.user_id = u.id AND x.provider_id = $2)\n                ORDER BY i.created_at DESC, i.id DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "user_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "home_org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "platform_role",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "a3f934387e1887f588122dd2bd0e9af480d9f8141d784ae0a3d35e3863bb6a2a"
+}

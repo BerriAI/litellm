@@ -4,5 +4,6 @@
 pub mod api_auth;
 pub mod directory;
 pub mod local;
+pub mod login;
 pub mod providers;
 pub mod sessions;
