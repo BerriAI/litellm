@@ -34,6 +34,7 @@ CREATE TABLE users (
   platform_role text CHECK (platform_role IN ('platform_admin','platform_viewer','billing_admin')),
   home_org_id uuid REFERENCES organizations (id), session_epoch bigint NOT NULL DEFAULT 0,
   password_hash text, password_changed_at timestamptz, managed_by_provider_id uuid,   -- P6；外键在身份块
+  platform_role_granted_by_provider_id uuid,   -- P6；外键在身份块；仅 IdP 角色同步授予的平台角色有值
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz
 );
@@ -558,8 +559,9 @@ CREATE TABLE identity_providers (
 );
 CREATE UNIQUE INDEX identity_providers_owner_name ON identity_providers (owner_org, name) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
 CREATE UNIQUE INDEX identity_providers_jwt_iss_aud ON identity_providers (jwt_issuer, jwt_audience) WHERE kind = 'jwt' AND enabled AND deleted_at IS NULL;
--- users ↔ identity_providers 互相引用，三个 provider 列的外键只能在此补加
+-- users ↔ identity_providers 互相引用，四个 provider 列的外键只能在此补加
 ALTER TABLE users ADD FOREIGN KEY (managed_by_provider_id) REFERENCES identity_providers (id);
+ALTER TABLE users ADD FOREIGN KEY (platform_role_granted_by_provider_id) REFERENCES identity_providers (id);
 ALTER TABLE teams ADD FOREIGN KEY (managed_by_provider_id) REFERENCES identity_providers (id);
 ALTER TABLE memberships ADD FOREIGN KEY (granted_by_provider_id) REFERENCES identity_providers (id);
 CREATE TABLE idp_role_mappings (
