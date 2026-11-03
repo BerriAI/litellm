@@ -202,9 +202,12 @@ impl CallEndpoint for MessagesEndpoint {
                     ..DeltaFacts::default()
                 },
             },
+            StreamEvent::MessageDelta(event) => DeltaFacts {
+                finished: event.delta.stop_reason.value().is_some(),
+                ..DeltaFacts::default()
+            },
             StreamEvent::MessageStart(_)
             | StreamEvent::ContentBlockStop(_)
-            | StreamEvent::MessageDelta(_)
             | StreamEvent::MessageStop(_)
             | StreamEvent::Ping(_)
             | StreamEvent::Error(_)

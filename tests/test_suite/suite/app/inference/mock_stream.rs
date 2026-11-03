@@ -173,6 +173,12 @@ async fn chat_mock_stream_sends_usage_only_when_asked_and_carries_tool_calls() {
             .iter()
             .find_map(|chunk| chunk["choices"][0]["delta"]["tool_calls"][0].as_object())
             .expect("the tool call is streamed");
+        assert!(
+            chunks
+                .iter()
+                .any(|chunk| chunk["choices"][0]["finish_reason"] == "tool_calls"),
+            "a stream that ends in a tool call says so: {frames:?}"
+        );
         assert_eq!(call["index"], 0);
         assert_eq!(call["id"], "c1");
         settled_operations(&rig, 1).await;

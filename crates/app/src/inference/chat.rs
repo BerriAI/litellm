@@ -181,6 +181,7 @@ impl CallEndpoint for ChatEndpoint {
                     refusal: facts.refusal
                         || delta.refusal.value().is_some_and(|text| !text.is_empty()),
                     other_block: false,
+                    finished: facts.finished || choice.finish_reason.value().is_some(),
                 }
             })
     }
@@ -344,7 +345,12 @@ impl CallEndpoint for ChatEndpoint {
         if !tool_calls.is_empty() {
             values.push(chunk(json!({ "tool_calls": tool_calls }), None));
         }
-        values.push(chunk(json!({}), Some("stop")));
+        let finish = if tool_calls.is_empty() {
+            "stop"
+        } else {
+            "tool_calls"
+        };
+        values.push(chunk(json!({}), Some(finish)));
         values.push(json!({
             "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
             "choices": [],

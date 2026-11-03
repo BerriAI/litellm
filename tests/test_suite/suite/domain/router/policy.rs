@@ -341,6 +341,24 @@ fn routing_policy_validation() {
         }),
         Err(PolicyError::HedgeParallel(6))
     );
+    assert_eq!(
+        with(|p| {
+            p.fastest_response = Some(Hedge {
+                max_parallel: 2,
+                hedge_delay_ms: u64::MAX,
+            })
+        }),
+        Err(PolicyError::HedgeDelay(u64::MAX))
+    );
+    assert!(
+        with(|p| {
+            p.fastest_response = Some(Hedge {
+                max_parallel: 2,
+                hedge_delay_ms: 600_000,
+            })
+        })
+        .is_ok()
+    );
     assert!(
         with(|p| {
             p.fastest_response = Some(Hedge {

@@ -37,6 +37,9 @@ const DEFAULT_DNS_TIMEOUT_MS: NonZeroU32 = nz32(2000);
 const MIN_HEDGE_PARALLEL: u32 = 2;
 /// Every parallel attempt is a billed upstream call; the design sets no limit, so a conservative one.
 const MAX_HEDGE_PARALLEL: u32 = 5;
+/// A hedge starts after at most the longest wait one attempt is given by default (the 600 s `ttft`);
+/// a later start could never run inside any request budget the defaults allow.
+const MAX_HEDGE_DELAY_MS: u64 = 600_000;
 /// The upstream model of a wildcard deployment is a template around the captured name (§8.4.2.2).
 pub const CAPTURE_PLACEHOLDER: &str = "{capture}";
 
@@ -144,6 +147,8 @@ pub enum PolicyError {
         "fastest_response.max_parallel must be in {MIN_HEDGE_PARALLEL}..={MAX_HEDGE_PARALLEL}, got {0}"
     )]
     HedgeParallel(u32),
+    #[error("fastest_response.hedge_delay_ms must be at most {MAX_HEDGE_DELAY_MS}, got {0}")]
+    HedgeDelay(u64),
     #[error("{field} `{tag}`: {error}")]
     Tag {
         field: &'static str,
@@ -197,6 +202,11 @@ impl RoutingPolicy {
             && !(MIN_HEDGE_PARALLEL..=MAX_HEDGE_PARALLEL).contains(&hedge.max_parallel)
         {
             return Err(PolicyError::HedgeParallel(hedge.max_parallel));
+        }
+        if let Some(hedge) = self.fastest_response
+            && hedge.hedge_delay_ms > MAX_HEDGE_DELAY_MS
+        {
+            return Err(PolicyError::HedgeDelay(hedge.hedge_delay_ms));
         }
         Ok(())
     }

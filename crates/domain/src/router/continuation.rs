@@ -26,6 +26,8 @@ pub struct DeltaFacts {
     pub refusal: bool,
     /// A content block of a kind this gateway does not read.
     pub other_block: bool,
+    /// The answer was closed (a finish reason, a stop reason): nothing is left to continue.
+    pub finished: bool,
 }
 
 /// Content that cannot be handed back as a text prefill.
@@ -37,6 +39,7 @@ pub fn disqualifying(delta: &DeltaFacts) -> bool {
         || delta.annotation
         || delta.refusal
         || delta.other_block
+        || delta.finished
 }
 
 /// How many times one stream may be continued; each continuation is another attempt at the

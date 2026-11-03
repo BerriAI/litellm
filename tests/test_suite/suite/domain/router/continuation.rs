@@ -99,6 +99,10 @@ fn not_continued_after_tool_call_or_reasoning() {
             other_block: true,
             ..DeltaFacts::default()
         },
+        DeltaFacts {
+            finished: true,
+            ..DeltaFacts::default()
+        },
     ];
     for facts in rows {
         assert!(disqualifying(&facts), "{facts:?}");
