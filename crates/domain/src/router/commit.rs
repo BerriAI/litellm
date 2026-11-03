@@ -2,6 +2,8 @@
 //! an upstream failure there stays retryable; after it, everything (errors included) goes to
 //! the client and the stream can only end.
 
+use super::policy::Hedge;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventKind {
     /// `message_start`, `ping`, `response.created` and the like.
@@ -72,5 +74,43 @@ impl CommitBuffer {
             Phase::Committed => true,
             Phase::Closed { committed } => committed,
         }
+    }
+}
+
+/// Where one attempt of a hedged call stands (`fastest_response`, D39). `order` is the sequence
+/// number the caller gave the attempt's commit, so that the first one to commit wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptState {
+    Buffering,
+    Committed { order: u64 },
+    Failed,
+}
+
+impl Hedge {
+    /// The attempt that committed first (ties go to the lower index); `None` while none has.
+    pub fn winner(attempts: &[AttemptState]) -> Option<usize> {
+        attempts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, state)| match state {
+                AttemptState::Committed { order } => Some((*order, index)),
+                AttemptState::Buffering | AttemptState::Failed => None,
+            })
+            .min()
+            .map(|(_, index)| index)
+    }
+
+    /// The attempts still running next to the winner: each is cancelled upstream and settled on
+    /// its partial evidence. Empty while there is no winner.
+    pub fn losers_to_cancel(attempts: &[AttemptState]) -> Vec<usize> {
+        let Some(winner) = Hedge::winner(attempts) else {
+            return Vec::new();
+        };
+        attempts
+            .iter()
+            .enumerate()
+            .filter(|(index, state)| *index != winner && **state != AttemptState::Failed)
+            .map(|(index, _)| index)
+            .collect()
     }
 }

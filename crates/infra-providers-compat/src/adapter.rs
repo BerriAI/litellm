@@ -402,7 +402,10 @@ impl CompatAdapter {
                 let response = complete_by(opened, first_by).await?;
                 let events = self.upstream.clone().events::<W>(response, model);
                 Ok(Outcome::Stream(
-                    stream_by(events, first_by, timeouts.idle).boxed(),
+                    stream_by(events, first_by, timeouts.idle, |item| {
+                        matches!(item, StreamItem::Event(chunk) if W::carries_content(chunk))
+                    })
+                    .boxed(),
                 ))
             }
         }
@@ -892,6 +895,8 @@ trait Streamed: Wire {
 
     fn wrap_chunk(chunk: Self::Chunk) -> UpstreamChunk;
     fn unwrap_chunk(chunk: UpstreamChunk) -> Option<Self::Chunk>;
+    /// Whether the chunk carries generated output, which is what the ttft limit waits for.
+    fn carries_content(chunk: &Self::Chunk) -> bool;
     /// A complete response as stream chunks, for a call a hook sent unstreamed.
     fn as_chunks(_resp: Self::Resp) -> Option<Vec<Self::Chunk>> {
         None
@@ -945,6 +950,10 @@ impl Wire for chat::Request {
 
 impl Streamed for chat::Request {
     type Chunk = chat::Chunk;
+
+    fn carries_content(chunk: &chat::Chunk) -> bool {
+        chunk.carries_content()
+    }
 
     fn wrap_chunk(chunk: chat::Chunk) -> UpstreamChunk {
         UpstreamChunk::Chat(chunk)
@@ -1054,6 +1063,10 @@ impl Wire for completions::Request {
 impl Streamed for completions::Request {
     type Chunk = completions::Chunk;
 
+    fn carries_content(chunk: &completions::Chunk) -> bool {
+        chunk.chunk_carries_content()
+    }
+
     fn wrap_chunk(chunk: completions::Chunk) -> UpstreamChunk {
         UpstreamChunk::Completions(chunk)
     }
@@ -1101,6 +1114,10 @@ impl Wire for responses::Request {
 impl Streamed for responses::Request {
     type Chunk = responses::StreamEvent;
 
+    fn carries_content(chunk: &responses::StreamEvent) -> bool {
+        chunk.carries_content()
+    }
+
     fn wrap_chunk(chunk: responses::StreamEvent) -> UpstreamChunk {
         UpstreamChunk::Responses(chunk)
     }
@@ -1147,6 +1164,10 @@ impl Wire for messages::Request {
 
 impl Streamed for messages::Request {
     type Chunk = messages::StreamEvent;
+
+    fn carries_content(chunk: &messages::StreamEvent) -> bool {
+        chunk.carries_content()
+    }
 
     fn wrap_chunk(chunk: messages::StreamEvent) -> UpstreamChunk {
         UpstreamChunk::Messages(chunk)

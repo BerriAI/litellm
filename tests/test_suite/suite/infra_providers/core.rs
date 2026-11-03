@@ -296,7 +296,7 @@ async fn idle_timeout_fires() {
     let source = stream::iter([first]).chain(stream::pending());
     let started = Instant::now();
     let first_by = started + Duration::from_secs(5);
-    let items: Vec<_> = stream_by(source, first_by, Duration::from_millis(200))
+    let items: Vec<_> = stream_by(source, first_by, Duration::from_millis(200), |_| true)
         .collect()
         .await;
     assert!(started.elapsed() >= Duration::from_millis(200));
@@ -517,7 +517,7 @@ async fn total_non_stream_deadline_fires() {
 async fn ttft_deadline_bounds_the_first_item_only() {
     let first_by = Instant::now() + Duration::from_millis(150);
     let silent = stream::pending::<Result<u8, UpstreamError>>();
-    let items: Vec<_> = stream_by(silent, first_by, Duration::from_secs(30))
+    let items: Vec<_> = stream_by(silent, first_by, Duration::from_secs(30), |_| true)
         .collect()
         .await;
     assert_eq!(items.len(), 1);
@@ -536,11 +536,53 @@ async fn ttft_deadline_bounds_the_first_item_only() {
         Ok::<_, UpstreamError>(i)
     });
     let first_by = Instant::now() + Duration::from_millis(150);
-    let items: Vec<_> = stream_by(spaced, first_by, Duration::from_millis(150))
+    let items: Vec<_> = stream_by(spaced, first_by, Duration::from_millis(150), |_| true)
         .collect()
         .await;
     let values: Vec<u8> = items.into_iter().map(Result::unwrap).collect();
     assert_eq!(values, [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn ttft_waits_for_content_not_for_the_first_event() {
+    let first_by = Instant::now() + Duration::from_millis(300);
+    let pings = stream::iter([0u8, 0, 0]).then(|i| async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        Ok::<_, UpstreamError>(i)
+    });
+    let started = Instant::now();
+    let items: Vec<_> = stream_by(
+        pings.chain(stream::pending()),
+        first_by,
+        Duration::from_secs(30),
+        |item| *item != 0,
+    )
+    .collect()
+    .await;
+    let err = items.last().unwrap().as_ref().unwrap_err();
+    assert_eq!(err.class, UpstreamErrorClass::Timeout);
+    assert!(items.len() <= 3, "{items:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "pings must not switch the stream to the idle limit"
+    );
+
+    let first_by = Instant::now() + Duration::from_millis(400);
+    let late_content = stream::iter([0u8, 7]).then(|i| async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Ok::<_, UpstreamError>(i)
+    });
+    let items: Vec<_> = stream_by(late_content, first_by, Duration::from_millis(50), |item| {
+        *item != 0
+    })
+    .collect()
+    .await;
+    let values: Vec<u8> = items.into_iter().map(Result::unwrap).collect();
+    assert_eq!(
+        values,
+        [0, 7],
+        "the ping before the content is covered by the ttft limit"
+    );
 }
 
 fn cut(head: &'static [u8]) -> impl futures_util::Stream<Item = Result<Bytes, HttpError>> + Send {

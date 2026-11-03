@@ -23,7 +23,7 @@ use super::rig::{Edit, Rig, STUB, base_of, binding, chat, closed_base};
 use crate::app::admission::e2e::Setup;
 use crate::support::bounded;
 
-const PRICED_MODEL: &str = "gpt-4o";
+pub(super) const PRICED_MODEL: &str = "gpt-4o";
 
 fn quick(edit: impl FnOnce(&mut RoutingPolicy)) -> GroupPolicy {
     let mut routing = RoutingPolicy::default();
@@ -37,7 +37,7 @@ fn quick(edit: impl FnOnce(&mut RoutingPolicy)) -> GroupPolicy {
 }
 
 /// What the stub's usage costs under the catalog row of the priced model.
-fn expected_cost(rig: &Rig) -> Money {
+pub(super) fn expected_cost(rig: &Rig) -> Money {
     let snapshot = rig.stack.running.handle.load();
     let entry = snapshot
         .catalog
@@ -64,7 +64,9 @@ fn expected_cost(rig: &Rig) -> Money {
 }
 
 fn answer(body: &ResponseBody<litellm_app::inference::ChatEndpoint>) -> Value {
-    let ResponseBody::Complete(response) = body;
+    let ResponseBody::Complete(response) = body else {
+        panic!("a complete response was expected");
+    };
     serde_json::to_value(response).unwrap()["choices"][0]["message"]["content"].clone()
 }
 
@@ -87,7 +89,7 @@ async fn success_settles_at_the_priced_amount_and_sets_the_headers() {
         let cost = expected_cost(&rig);
         assert!(cost > Money::ZERO);
         assert_eq!(response.status, 200);
-        assert_eq!(response.headers.response_cost, cost);
+        assert_eq!(response.headers.response_cost, Some(cost));
         assert_eq!(response.headers.model_group, "stubbed");
         assert_eq!(response.headers.deployment, Some(deployment));
         assert!(!response.headers.fallback);
@@ -133,7 +135,7 @@ async fn a_fallback_success_is_marked_and_names_the_serving_group() {
         let response = rig.call(chat("primary"), &[]).await.unwrap();
         assert!(response.headers.fallback);
         assert_eq!(response.headers.model_group, "backup");
-        assert_eq!(response.headers.response_cost, expected_cost(&rig));
+        assert_eq!(response.headers.response_cost, Some(expected_cost(&rig)));
         assert_eq!(
             rig.stack.in_state("settled").await,
             2,
@@ -158,7 +160,7 @@ async fn a_cache_hit_settles_at_zero_without_calling_the_provider() {
         rig.cache_reuse.store(true, Ordering::SeqCst);
         let hit = rig.call(chat("cached"), &[]).await.unwrap();
         assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(hit.headers.response_cost, Money::ZERO);
+        assert_eq!(hit.headers.response_cost, Some(Money::ZERO));
         assert_eq!(answer(&hit.body), "original");
         assert_eq!(rig.stack.in_state("settled").await, 2);
         let events = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM spend_events"#)
@@ -374,8 +376,11 @@ async fn request_credential_failures_do_not_cool_down_the_shared_deployment() {
         let plain_deployment = rig
             .deployment(plain, STUB, closed_base(), PRICED_MODEL)
             .await;
-        rig.deployment(plain, STUB, closed_base(), PRICED_MODEL).await;
-        rig.deployment_with(own, STUB, closed_base(), PRICED_MODEL, &opt_in())
+        let other_plain = rig
+            .deployment(plain, STUB, closed_base(), PRICED_MODEL)
+            .await;
+        let other_byok = rig
+            .deployment_with(own, STUB, closed_base(), PRICED_MODEL, &opt_in())
             .await;
         rig.publish().await;
         let mut limited = upstream_failure(429);
@@ -394,15 +399,25 @@ async fn request_credential_failures_do_not_cool_down_the_shared_deployment() {
             captured: None,
             org: Some(rig.stack.fx.org),
         };
-        assert!(
-            matches!(rig.health.state(&state(plain_deployment)).await, HealthState::CoolingDown { .. }),
-            "the control: a failure with the platform credential cools the deployment down"
-        );
+        let mut cooling = 0;
+        for deployment in [plain_deployment, other_plain] {
+            let cools = matches!(
+                rig.health.state(&state(deployment)).await,
+                HealthState::CoolingDown { .. }
+            );
+            cooling += usize::from(cools);
+        }
         assert_eq!(
-            rig.health.state(&state(byok_deployment)).await,
-            HealthState::Healthy,
-            "the caller's own key must not cool the shared deployment"
+            cooling, 1,
+            "the control: a failure with the platform credential cools the deployment that served it"
         );
+        for deployment in [byok_deployment, other_byok] {
+            assert_eq!(
+                rig.health.state(&state(deployment)).await,
+                HealthState::Healthy,
+                "the caller's own key must not cool the shared deployment"
+            );
+        }
         rig.close().await;
     })
     .await;
@@ -559,7 +574,8 @@ async fn a_reload_mid_call_does_not_change_the_pricing_snapshot() {
         let (response, ()) = tokio::join!(call, reload);
         let response = response.unwrap();
         assert_eq!(
-            response.headers.response_cost, cost,
+            response.headers.response_cost,
+            Some(cost),
             "priced under the snapshot the call froze, not the one loaded since"
         );
         rig.close().await;

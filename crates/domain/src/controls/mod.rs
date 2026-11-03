@@ -22,6 +22,9 @@ use crate::router::Timeouts;
 
 use rules::{ControlField, ControlRule, HeaderKind, rule_of};
 
+/// The shortest keepalive interval a client may ask for; a shorter one would make the stream
+/// write keepalive lines in a tight loop.
+pub const MIN_KEEPALIVE: Duration = Duration::from_secs(1);
 pub const MAX_FALLBACKS: usize = 5;
 pub const MAX_METADATA_BYTES: usize = 16 * 1024;
 pub const MAX_SPEND_METADATA_BYTES: usize = 4 * 1024;
@@ -43,7 +46,7 @@ pub struct RequestControls {
     pub timeout: Option<Duration>,
     #[serde(deserialize_with = "seconds")]
     pub stream_timeout: Option<Duration>,
-    #[serde(deserialize_with = "seconds")]
+    #[serde(deserialize_with = "keepalive")]
     pub keepalive_seconds: Option<Duration>,
     pub priority: Option<String>,
     pub deployment_id: Option<DeploymentId>,
@@ -345,6 +348,20 @@ fn invalid(name: &str) -> ControlError {
 fn seconds<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
     Option::<f64>::deserialize(d)?
         .map(|s| Duration::try_from_secs_f64(s).map_err(serde::de::Error::custom))
+        .transpose()
+}
+
+fn keepalive<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
+    seconds(d)?
+        .map(|every| {
+            if every < MIN_KEEPALIVE {
+                Err(serde::de::Error::custom(
+                    "keepalive_seconds is below the floor",
+                ))
+            } else {
+                Ok(every)
+            }
+        })
         .transpose()
 }
 
