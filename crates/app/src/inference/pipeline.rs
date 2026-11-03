@@ -42,6 +42,7 @@ use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp, Ti
 use crate::auth::{Principal, resolve_requested_model};
 use crate::billing::settle_item_mock;
 use crate::cache::{CacheDecision, CacheRequest};
+use crate::catalog::lookup;
 use crate::config::Snapshot;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
@@ -575,8 +576,7 @@ fn context_capacity(
     let catalog = snapshot.catalog.as_deref()?;
     rows.iter()
         .map(|row| {
-            catalog
-                .entry(&upstream_model_of(row, captured))
+            lookup(catalog, &row.provider, &upstream_model_of(row, captured))
                 .and_then(|entry| entry.capabilities.max_output_tokens)
         })
         .try_fold(0u64, |max, capacity| capacity.map(|c| max.max(c)))

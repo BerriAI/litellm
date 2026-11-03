@@ -86,7 +86,7 @@ type Service = AdmissionService<
 
 /// Which Redis the admission limiter talks to.
 #[derive(Clone)]
-pub(super) enum RedisChoice {
+pub(in crate::app) enum RedisChoice {
     /// The shared test server under the case prefix.
     Case,
     /// A closed port: every limiter call fails `Unavailable`.
@@ -98,29 +98,29 @@ pub(super) enum RedisChoice {
 /// What one stack is configured with before the reloader starts.
 #[derive(Clone)]
 pub(in crate::app) struct Setup {
-    pub(super) team_policy: Option<LimitPolicy>,
-    pub(super) key_policy: Option<LimitPolicy>,
-    pub(super) key_models: Vec<String>,
-    pub(super) admission: &'static str,
+    pub(in crate::app) team_policy: Option<LimitPolicy>,
+    pub(in crate::app) key_policy: Option<LimitPolicy>,
+    pub(in crate::app) key_models: Vec<String>,
+    pub(in crate::app) admission: &'static str,
     /// `(tpm, ptu_count)` of each deployment of the group; the first is the plan's.
-    pub(super) deployments: Vec<(Option<i64>, Option<i32>)>,
-    pub(super) ptu_share: Option<Decimal>,
-    pub(super) end_user_cap: i32,
-    pub(super) auto_create: bool,
-    pub(super) end_user_default: Option<LimitPolicy>,
-    pub(super) permit_ttl: Duration,
-    pub(super) lease_ttl: Duration,
-    pub(super) fail_open: bool,
-    pub(super) redis: RedisChoice,
-    pub(super) backlog_org_threshold: u64,
-    pub(super) key_allowed_tags: Vec<String>,
-    pub(super) key_default_tags: Vec<String>,
+    pub(in crate::app) deployments: Vec<(Option<i64>, Option<i32>)>,
+    pub(in crate::app) ptu_share: Option<Decimal>,
+    pub(in crate::app) end_user_cap: i32,
+    pub(in crate::app) auto_create: bool,
+    pub(in crate::app) end_user_default: Option<LimitPolicy>,
+    pub(in crate::app) permit_ttl: Duration,
+    pub(in crate::app) lease_ttl: Duration,
+    pub(in crate::app) fail_open: bool,
+    pub(in crate::app) redis: RedisChoice,
+    pub(in crate::app) backlog_org_threshold: u64,
+    pub(in crate::app) key_allowed_tags: Vec<String>,
+    pub(in crate::app) key_default_tags: Vec<String>,
     /// The key's end-user sources (`None` = not configured).
-    pub(super) key_sources: Option<Vec<String>>,
-    pub(super) key_class: Option<String>,
-    pub(super) team_allowed_tags: Vec<String>,
+    pub(in crate::app) key_sources: Option<Vec<String>>,
+    pub(in crate::app) key_class: Option<String>,
+    pub(in crate::app) team_allowed_tags: Vec<String>,
     /// Tags of the organization: `(name, policy)`.
-    pub(super) tags: Vec<(String, Option<LimitPolicy>)>,
+    pub(in crate::app) tags: Vec<(String, Option<LimitPolicy>)>,
 }
 
 impl Default for Setup {
@@ -150,7 +150,7 @@ impl Default for Setup {
     }
 }
 
-pub(super) fn rates(rpm: Option<u64>, tpm: Option<u64>, conc: Option<u32>) -> RateLimits {
+pub(in crate::app) fn rates(rpm: Option<u64>, tpm: Option<u64>, conc: Option<u32>) -> RateLimits {
     RateLimits {
         rpm,
         tpm,
@@ -159,7 +159,7 @@ pub(super) fn rates(rpm: Option<u64>, tpm: Option<u64>, conc: Option<u32>) -> Ra
     }
 }
 
-pub(super) fn policy(budget: Option<Budget>, rate: Option<RateLimits>) -> LimitPolicy {
+pub(in crate::app) fn policy(budget: Option<Budget>, rate: Option<RateLimits>) -> LimitPolicy {
     LimitPolicy {
         budget,
         rate,
@@ -192,7 +192,7 @@ fn unreachable_client() -> RedisClient {
     }))
 }
 
-pub(super) async fn wait_up(client: &RedisClient) {
+pub(in crate::app) async fn wait_up(client: &RedisClient) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while client.status() != RedisStatus::Up {
         assert!(Instant::now() < deadline, "redis did not come up");
@@ -203,22 +203,22 @@ pub(super) async fn wait_up(client: &RedisClient) {
 /// Everything one admission case runs on.
 pub(in crate::app) struct Stack {
     pub(in crate::app) fx: Fx,
-    pub(super) running: Running,
-    pub(super) redis: TestRedis,
-    pub(super) client: RedisClient,
-    pub(super) limiter: Arc<RedisLimiter>,
-    pub(super) pools: PgPools,
-    pub(super) app_name: String,
-    pub(super) repo: PgBillingRepo,
-    pub(super) end_users: Arc<EndUserCache<PgEndUserRepo>>,
-    pub(super) backlog: BacklogGuard,
+    pub(in crate::app) running: Running,
+    pub(in crate::app) redis: TestRedis,
+    pub(in crate::app) client: RedisClient,
+    pub(in crate::app) limiter: Arc<RedisLimiter>,
+    pub(in crate::app) pools: PgPools,
+    pub(in crate::app) app_name: String,
+    pub(in crate::app) repo: PgBillingRepo,
+    pub(in crate::app) end_users: Arc<EndUserCache<PgEndUserRepo>>,
+    pub(in crate::app) backlog: BacklogGuard,
     pub(in crate::app) service: Service,
-    pub(super) cfg: AdmissionConfig,
+    pub(in crate::app) cfg: AdmissionConfig,
     pub(in crate::app) price: PriceVersion,
     pub(in crate::app) group: ModelGroupId,
     pub(in crate::app) deployment: DeploymentId,
-    pub(super) key: Issued,
-    pub(super) shutdown: CancellationToken,
+    pub(in crate::app) key: Issued,
+    pub(in crate::app) shutdown: CancellationToken,
 }
 
 impl Stack {
@@ -410,7 +410,7 @@ impl Stack {
     }
 
     /// Another service over the same parts with `cfg`.
-    pub(super) fn service_with(&self, cfg: AdmissionConfig) -> Service {
+    pub(in crate::app) fn service_with(&self, cfg: AdmissionConfig) -> Service {
         service_over(
             &self.repo,
             &self.limiter,
@@ -424,7 +424,11 @@ impl Stack {
 
     /// Another service over `repo` whose limiter talks to a closed port (Redis gone for this
     /// instance only), with `fail_open`.
-    pub(super) fn service_without_redis(&self, repo: &PgBillingRepo, fail_open: bool) -> Service {
+    pub(in crate::app) fn service_without_redis(
+        &self,
+        repo: &PgBillingRepo,
+        fail_open: bool,
+    ) -> Service {
         let limiter = Arc::new(RedisLimiter::new(
             unreachable_client(),
             KeySpace::new(self.redis.prefix()),
@@ -448,19 +452,25 @@ impl Stack {
         self.running.auth(&self.key.secret).await.unwrap()
     }
 
-    pub(super) fn org(&self) -> OrgId {
+    pub(in crate::app) fn org(&self) -> OrgId {
         self.fx.org
     }
 
-    pub(super) fn key_scope(&self) -> LimitScope {
+    pub(in crate::app) fn key_scope(&self) -> LimitScope {
         LimitScope::owner(ScopeKind::Key, self.key.key.to_string())
     }
 
-    pub(super) fn team_scope(&self) -> LimitScope {
+    pub(in crate::app) fn team_scope(&self) -> LimitScope {
         LimitScope::owner(ScopeKind::Team, self.fx.team.to_string())
     }
 
-    pub(super) fn op(&self, request: RequestId, part: u32, slot: u16, bound: &str) -> PlannedOp {
+    pub(in crate::app) fn op(
+        &self,
+        request: RequestId,
+        part: u32,
+        slot: u16,
+        bound: &str,
+    ) -> PlannedOp {
         PlannedOp {
             key: OperationKey {
                 request_id: request,
@@ -487,7 +497,12 @@ impl Stack {
         self.plan_tokens(user, 1_000, 200)
     }
 
-    pub(super) fn plan_tokens(&self, user: Option<&str>, input: u64, output: u64) -> CallPlan {
+    pub(in crate::app) fn plan_tokens(
+        &self,
+        user: Option<&str>,
+        input: u64,
+        output: u64,
+    ) -> CallPlan {
         let request = RequestId::from_ulid(Ulid::new());
         CallPlan {
             served_group: self.group,
@@ -512,7 +527,7 @@ impl Stack {
     }
 
     /// An `Authoritative` settlement of `op` at `total` (zero metered usage: no contract overage).
-    pub(super) fn item(&self, op: OperationId, total: &str) -> SettleItem {
+    pub(in crate::app) fn item(&self, op: OperationId, total: &str) -> SettleItem {
         SettleItem {
             op,
             event: BillingEvent::Settle {
@@ -553,16 +568,16 @@ impl Stack {
         cur.unwrap_or(0)
     }
 
-    pub(super) async fn rpm(&self, scope: &LimitScope) -> u64 {
+    pub(in crate::app) async fn rpm(&self, scope: &LimitScope) -> u64 {
         self.current(&self.keys(scope).rpm).await
     }
 
-    pub(super) async fn tpm(&self, scope: &LimitScope) -> u64 {
+    pub(in crate::app) async fn tpm(&self, scope: &LimitScope) -> u64 {
         self.current(&self.keys(scope).tpm).await
     }
 
     /// `(member, expiry ms)` of every permit of `scope`.
-    pub(super) async fn permits(&self, scope: &LimitScope) -> Vec<(String, f64)> {
+    pub(in crate::app) async fn permits(&self, scope: &LimitScope) -> Vec<(String, f64)> {
         let mut conn = self.redis.connection().await.unwrap();
         redis::cmd("ZRANGE")
             .arg(self.keys(scope).conc)
@@ -575,7 +590,7 @@ impl Stack {
     }
 
     /// `(rpm, tpm, permits)` of `scope`.
-    pub(super) async fn counters(&self, scope: &LimitScope) -> (u64, u64, usize) {
+    pub(in crate::app) async fn counters(&self, scope: &LimitScope) -> (u64, u64, usize) {
         (
             self.rpm(scope).await,
             self.tpm(scope).await,
@@ -584,7 +599,11 @@ impl Stack {
     }
 
     /// Polls until `scope`'s counters equal `want` (the release after settlement is asynchronous).
-    pub(super) async fn counters_become(&self, scope: &LimitScope, want: (u64, u64, usize)) {
+    pub(in crate::app) async fn counters_become(
+        &self,
+        scope: &LimitScope,
+        want: (u64, u64, usize),
+    ) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let now = self.counters(scope).await;
@@ -596,14 +615,14 @@ impl Stack {
         }
     }
 
-    pub(super) async fn operations(&self) -> i64 {
+    pub(in crate::app) async fn operations(&self) -> i64 {
         sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM billing_operations"#)
             .fetch_one(&self.fx.h.pool)
             .await
             .unwrap()
     }
 
-    pub(super) async fn in_state(&self, state: &str) -> i64 {
+    pub(in crate::app) async fn in_state(&self, state: &str) -> i64 {
         sqlx::query_scalar!(
             r#"SELECT count(*) AS "n!" FROM billing_operations WHERE state = $1"#,
             state
@@ -613,7 +632,7 @@ impl Stack {
         .unwrap()
     }
 
-    pub(super) async fn state(&self, op: OperationId) -> String {
+    pub(in crate::app) async fn state(&self, op: OperationId) -> String {
         sqlx::query_scalar!(
             "SELECT state FROM billing_operations WHERE id = $1",
             to_uuid(op.ulid())
@@ -626,7 +645,7 @@ impl Stack {
     /// Recovery, as another instance, of every reserved or dispatched operation of `request`:
     /// their leases are set in the past and each claimed one is expired, until none is left (a
     /// renewal of the lease keeper in between makes an expiry miss; the next round retries).
-    pub(super) async fn recover_request(&self, request: RequestId) {
+    pub(in crate::app) async fn recover_request(&self, request: RequestId) {
         let other = InstanceId::new(Ulid::new());
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -662,7 +681,7 @@ impl Stack {
         }
     }
 
-    pub(super) async fn end_users(&self) -> (i64, i32, i64) {
+    pub(in crate::app) async fn end_users(&self) -> (i64, i32, i64) {
         let rows = sqlx::query_scalar!(
             r#"SELECT count(*) AS "n!" FROM end_users WHERE org_id = $1"#,
             to_uuid(self.org().ulid())
@@ -682,7 +701,7 @@ impl Stack {
         (rows, used, alerts)
     }
 
-    pub(super) async fn outbox(&self, kind: &str) -> i64 {
+    pub(in crate::app) async fn outbox(&self, kind: &str) -> i64 {
         sqlx::query_scalar!(
             r#"SELECT count(*) AS "n!" FROM event_outbox WHERE kind = $1"#,
             kind
@@ -694,7 +713,7 @@ impl Stack {
 
     /// Updates the organization's end-user settings, bumps its revision and waits until the
     /// snapshot carries the change.
-    pub(super) async fn update_org(&mut self, cap: i32, auto_create: bool) {
+    pub(in crate::app) async fn update_org(&mut self, cap: i32, auto_create: bool) {
         let mut tx = self.fx.h.pool.begin().await.unwrap();
         sqlx::query!(
             "UPDATE organizations SET end_user_cap = $2, end_user_auto_create = $3,

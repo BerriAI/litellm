@@ -1,0 +1,846 @@
+//! `CallPipeline` over the real admission stack (plan Task 21; design §4.2, §4.3, §8.4): every
+//! upstream is a closed port or a `FaultProxy` that records the request and resets, so no case
+//! needs a provider response.
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use litellm_app::admission::AdmissionFailure;
+use litellm_app::error::AppError;
+use litellm_domain::admission::models::{ModelGroupKind, UnknownModelPolicy, WildcardPolicy};
+use litellm_domain::controls::ControlError;
+use litellm_domain::ids::RequestId;
+use litellm_domain::router::UpstreamErrorClass;
+use litellm_domain::router::affinity::AffinityMode;
+use litellm_domain::router::policy::{AffinityPolicy, RoutingPolicy};
+use litellm_domain::router::retry::RetryPolicy;
+use litellm_test_suite::faults::{Fault, FaultProxy};
+use litellm_test_suite::http_fixture::HttpFixture;
+use litellm_test_suite::tenant::GroupPolicy;
+use serde_json::{Value, json};
+
+use super::rig::{Rig, base_of, chat, closed_base, closed_port};
+use crate::app::admission::e2e::{Setup, policy, rates};
+use crate::infra_postgres::billing::monthly;
+use crate::support::bounded;
+
+/// A group policy whose retries wait 1 ms.
+fn quick(edit: impl FnOnce(&mut RoutingPolicy)) -> GroupPolicy {
+    let mut routing = RoutingPolicy {
+        retry: RetryPolicy {
+            base_ms: 1,
+            max_ms: 1,
+            ..RetryPolicy::default()
+        },
+        ..RoutingPolicy::default()
+    };
+    edit(&mut routing);
+    GroupPolicy {
+        routing,
+        ..GroupPolicy::default()
+    }
+}
+
+async fn recorder() -> FaultProxy {
+    FaultProxy::start(
+        format!("127.0.0.1:{}", closed_port()).parse().unwrap(),
+        Fault::CaptureThenReset,
+    )
+    .await
+    .unwrap()
+}
+
+/// The JSON body of a request a `FaultProxy` recorded.
+fn body_of(request: &[u8]) -> Value {
+    let at = request
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap()
+        + 4;
+    serde_json::from_slice(&request[at..]).unwrap()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn affinity_read_concurrent_with_admission() {
+    bounded(async {
+        let mut rig = Rig::open("inf_affinity", Setup::default()).await;
+        let group = rig
+            .group(
+                "affine",
+                ModelGroupKind::Exact,
+                quick(|routing| {
+                    routing.affinity = Some(AffinityPolicy {
+                        mode: AffinityMode::Key,
+                        ttl_s: 60.try_into().unwrap(),
+                        prefix_messages: 1.try_into().unwrap(),
+                    });
+                    routing.retry.per_class.clear();
+                }),
+            )
+            .await;
+        rig.deployment(group, "mistral", closed_base(), "mistral-small-latest")
+            .await;
+        rig.publish().await;
+        rig.admit_delay.store(300, Ordering::SeqCst);
+        rig.affinity_delay.store(300, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let outcome = rig.call(chat("affine"), &[]).await;
+        assert!(matches!(outcome, Err(AppError::Upstream(_))), "{outcome:?}");
+        let admit = rig.admit_window.lock().unwrap().unwrap();
+        let affinity = rig.affinity_window.lock().unwrap().unwrap();
+        assert!(
+            admit.0 < affinity.1 && affinity.0 < admit.1,
+            "admission {admit:?} and the affinity read {affinity:?} must overlap"
+        );
+        assert!(
+            admit
+                .1
+                .max(affinity.1)
+                .duration_since(admit.0.min(affinity.0))
+                < Duration::from_millis(550),
+            "two 300 ms calls ran one after the other: {:?}",
+            started.elapsed()
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn wildcard_group_resolves_through_auth() {
+    bounded(async {
+        let mut rig = Rig::open("inf_wildcard", Setup::default()).await;
+        let group = rig
+            .wildcard(
+                "mistral/*",
+                WildcardPolicy {
+                    unknown_model_policy: UnknownModelPolicy::AllowUnpriced,
+                    ..WildcardPolicy::default()
+                },
+            )
+            .await;
+        let proxy = recorder().await;
+        rig.deployment(group, "mistral", base_of(proxy.addr()), "{capture}")
+            .await;
+        rig.publish().await;
+        let outcome = rig
+            .call(
+                json!({"model": "mistral/mistral-small-latest", "max_tokens": 5,
+                       "messages": [{"role": "user", "content": "hi"}],
+                       "litellm": {"num_retries": 0}}),
+                &[],
+            )
+            .await;
+        assert!(matches!(outcome, Err(AppError::Upstream(_))), "{outcome:?}");
+        let captured = proxy.captured_requests();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(body_of(&captured[0])["model"], "mistral-small-latest");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn litellm_object_never_reaches_upstream() {
+    bounded(async {
+        let mut rig = Rig::open("inf_litellm", Setup::default()).await;
+        let group = rig
+            .group("plain", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        let proxy = recorder().await;
+        rig.deployment(
+            group,
+            "mistral",
+            base_of(proxy.addr()),
+            "mistral-small-latest",
+        )
+        .await;
+        rig.publish().await;
+        let outcome = rig
+            .call(
+                json!({"model": "plain", "max_tokens": 5,
+                       "messages": [{"role": "user", "content": "hi"}],
+                       "litellm": {"num_retries": 0, "spend_metadata": {"a": 1}}}),
+                &[],
+            )
+            .await;
+        match outcome {
+            Err(AppError::Upstream(error)) => {
+                assert_eq!(error.class, UpstreamErrorClass::Connection);
+            }
+            other => panic!("{other:?}"),
+        }
+        let captured = proxy.captured_requests();
+        assert_eq!(captured.len(), 1, "one attempt reached the recorder");
+        let body = body_of(&captured[0]);
+        assert!(body.get("litellm").is_none(), "{body}");
+        assert_eq!(body["max_tokens"], 5);
+        let sent = String::from_utf8_lossy(&captured[0]).to_string();
+        let (_, body_text) = sent.split_once("\r\n\r\n").unwrap();
+        assert!(!body_text.contains("litellm"), "{body_text}");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn connection_refused_retries_then_falls_back() {
+    bounded(async {
+        let mut rig = Rig::open("inf_fallback", Setup::default()).await;
+        let second = rig
+            .group("second", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        rig.deployment(second, "mistral", closed_base(), "mistral-small-latest")
+            .await;
+        let first = rig
+            .group(
+                "first",
+                ModelGroupKind::Exact,
+                quick(|routing| routing.fallbacks.generic = vec![second]),
+            )
+            .await;
+        rig.deployment(first, "mistral", closed_base(), "mistral-small-latest")
+            .await;
+        rig.deployment(first, "mistral", closed_base(), "mistral-small-latest")
+            .await;
+        rig.publish().await;
+        let inbound = rig.inbound(chat("first"), &[]);
+        let request: RequestId = inbound.request_id;
+        let outcome = rig.pipe.run(inbound).await;
+        match outcome {
+            Err(AppError::Upstream(error)) => {
+                assert_eq!(error.class, UpstreamErrorClass::Connection);
+                assert!(!error.sent);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            rig.attempts(request).await,
+            (3, 2),
+            "attempts 0..2, one operation each"
+        );
+        assert_eq!(rig.stack.in_state("settled").await, 3);
+        let plans = rig.plans.lock().unwrap().clone();
+        assert_eq!(plans.len(), 3);
+        assert_eq!(
+            plans[2].served_group, second,
+            "the third attempt is the fallback group's"
+        );
+        assert_eq!(
+            plans
+                .iter()
+                .map(|p| p.ops[0].key.attempt_index)
+                .collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert_eq!(
+            plans[0].deployment, None,
+            "attempt 0 is admitted before routing"
+        );
+        assert!(plans[1].deployment.is_some() && plans[2].deployment.is_some());
+        assert!(rig.metrics.render().contains(r#"event="fallback""#));
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn budget_402_never_dispatches() {
+    bounded(async {
+        let mut rig = Rig::open(
+            "inf_budget",
+            Setup {
+                team_policy: Some(policy(Some(monthly("0.0000001")), None)),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let group = rig
+            .group("priced", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        let proxy = recorder().await;
+        rig.deployment(
+            group,
+            "mistral",
+            base_of(proxy.addr()),
+            "mistral-large-latest",
+        )
+        .await;
+        rig.publish().await;
+        let outcome = rig.call(chat("priced"), &[]).await;
+        assert!(
+            matches!(
+                outcome,
+                Err(AppError::Admission(AdmissionFailure::BudgetExceeded { .. }))
+            ),
+            "{outcome:?}"
+        );
+        assert!(
+            proxy.captured_requests().is_empty(),
+            "nothing was sent upstream"
+        );
+        assert_eq!(rig.stack.in_state("dispatched").await, 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn rate_limit_429_before_routing() {
+    bounded(async {
+        let mut rig = Rig::open(
+            "inf_rate",
+            Setup {
+                team_policy: Some(policy(None, Some(rates(Some(1), None, None)))),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let group = rig
+            .group("limited", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        let proxy = recorder().await;
+        rig.deployment(
+            group,
+            "mistral",
+            base_of(proxy.addr()),
+            "mistral-small-latest",
+        )
+        .await;
+        rig.publish().await;
+        let body = json!({"model": "limited", "messages": [{"role": "user", "content": "hi"}],
+                          "litellm": {"num_retries": 0, "disable_fallbacks": true}});
+        assert!(matches!(
+            rig.call(body.clone(), &[]).await,
+            Err(AppError::Upstream(_))
+        ));
+        let sent = proxy.captured_requests().len();
+        let plans = rig.plans.lock().unwrap().len();
+        let outcome = rig.call(body, &[]).await;
+        assert!(
+            matches!(
+                outcome,
+                Err(AppError::Admission(AdmissionFailure::RateLimited(_)))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(proxy.captured_requests().len(), sent);
+        assert_eq!(
+            rig.plans.lock().unwrap().len(),
+            plans,
+            "refused by the gate, before admission"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn model_not_found_404() {
+    bounded(async {
+        let rig = Rig::open("inf_404", Setup::default()).await;
+        let outcome = rig.call(chat("nobody"), &[]).await;
+        assert!(
+            matches!(outcome, Err(AppError::ModelNotFound)),
+            "{outcome:?}"
+        );
+        assert_eq!(rig.stack.operations().await, 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn wildcard_unpriced_hard_budget_rejected() {
+    bounded(async {
+        let mut rig = Rig::open(
+            "inf_unpriced",
+            Setup {
+                team_policy: Some(policy(Some(monthly("10.00")), None)),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let open = rig
+            .wildcard(
+                "any/*",
+                WildcardPolicy {
+                    unknown_model_policy: UnknownModelPolicy::AllowUnpriced,
+                    ..WildcardPolicy::default()
+                },
+            )
+            .await;
+        let strict = rig.wildcard("catalog/*", WildcardPolicy::default()).await;
+        let proxy = recorder().await;
+        for group in [open, strict] {
+            rig.deployment(group, "mistral", base_of(proxy.addr()), "{capture}")
+                .await;
+        }
+        rig.publish().await;
+        let unpriced = rig.call(chat("any/model-nobody-prices"), &[]).await;
+        assert!(
+            matches!(
+                unpriced,
+                Err(AppError::Admission(AdmissionFailure::Unboundable(_)))
+            ),
+            "{unpriced:?}"
+        );
+        let hidden = rig.call(chat("catalog/model-nobody-prices"), &[]).await;
+        assert!(matches!(hidden, Err(AppError::ModelNotFound)), "{hidden:?}");
+        assert!(proxy.captured_requests().is_empty());
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn chat_max_tokens_above_capacity_is_tightened() {
+    bounded(async {
+        let mut rig = Rig::open("inf_tighten", Setup::default()).await;
+        let group = rig
+            .group("capped", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        let proxy = recorder().await;
+        rig.deployment(
+            group,
+            "mistral",
+            base_of(proxy.addr()),
+            "mistral-small-latest",
+        )
+        .await;
+        rig.publish().await;
+        let outcome = rig
+            .call(
+                json!({"model": "capped", "max_tokens": 100_000_000,
+                       "messages": [{"role": "user", "content": "hi"}],
+                       "litellm": {"num_retries": 0}}),
+                &[],
+            )
+            .await;
+        assert!(matches!(outcome, Err(AppError::Upstream(_))), "{outcome:?}");
+        let sent = body_of(&proxy.captured_requests()[0])["max_tokens"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            sent < 100_000_000,
+            "the client's cap was sent upstream: {sent}"
+        );
+        assert_eq!(sent, 262_144, "the catalog's output capacity of the model");
+        let small = rig
+            .call(
+                json!({"model": "capped", "max_tokens": 7,
+                       "messages": [{"role": "user", "content": "hi"}],
+                       "litellm": {"num_retries": 0}}),
+                &[],
+            )
+            .await;
+        assert!(matches!(small, Err(AppError::Upstream(_))));
+        let second = body_of(&proxy.captured_requests()[1])["max_tokens"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(second, 7, "a cap within capacity is not changed");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn priority_header_lowers_class_only() {
+    bounded(async {
+        let mut rig = Rig::open("inf_priority", Setup::default()).await;
+        let group = rig
+            .group(
+                "classed",
+                ModelGroupKind::Exact,
+                GroupPolicy {
+                    admission: serde_json::from_value(json!({
+                        "priority_reservation": {"low": "0.1"},
+                        "default_priority": "0.25"
+                    }))
+                    .unwrap(),
+                    routing: quick(|routing| routing.retry.per_class.clear()).routing,
+                    ..GroupPolicy::default()
+                },
+            )
+            .await;
+        let proxy = recorder().await;
+        rig.deployment(
+            group,
+            "mistral",
+            base_of(proxy.addr()),
+            "mistral-small-latest",
+        )
+        .await;
+        rig.publish().await;
+        let low = rig
+            .call(chat("classed"), &[("x-litellm-priority", "low")])
+            .await;
+        assert!(matches!(low, Err(AppError::Upstream(_))), "{low:?}");
+        let higher = rig
+            .call(chat("classed"), &[("x-litellm-priority", "high")])
+            .await;
+        assert!(
+            matches!(
+                higher,
+                Err(AppError::Control(ControlError::Widening { .. }))
+            ),
+            "a class above the caller's own is refused: {higher:?}"
+        );
+        let none = rig.call(chat("classed"), &[]).await;
+        assert!(matches!(none, Err(AppError::Upstream(_))));
+        let classes: Vec<Option<String>> = rig
+            .plans
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|plan| plan.requested_class.clone())
+            .collect();
+        assert_eq!(classes, [Some("low".to_owned()), None]);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn client_disconnect_does_not_cancel_non_stream() {
+    bounded(async {
+        let mut rig = Rig::open("inf_disconnect", Setup::default()).await;
+        let group = rig
+            .group("steady", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        let upstream = HttpFixture::start(None).await.unwrap();
+        let hold = FaultProxy::start(
+            format!("127.0.0.1:{}", upstream.port()).parse().unwrap(),
+            Fault::DelayFirstByte(Duration::from_millis(600)),
+        )
+        .await
+        .unwrap();
+        rig.deployment(
+            group,
+            "mistral",
+            base_of(hold.addr()),
+            "mistral-small-latest",
+        )
+        .await;
+        rig.publish().await;
+        let inbound = rig.inbound(
+            json!({"model": "steady", "messages": [{"role": "user", "content": "hi"}],
+                   "litellm": {"num_retries": 0, "disable_fallbacks": true}}),
+            &[],
+        );
+        let cancel = inbound.cancel.clone();
+        let started = std::time::Instant::now();
+        let call = rig.pipe.run(inbound);
+        let disconnect = async {
+            while rig.stack.in_state("dispatched").await == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            cancel.cancel();
+        };
+        let (outcome, ()) = tokio::join!(call, disconnect);
+        assert!(
+            started.elapsed() >= Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(matches!(outcome, Err(AppError::Upstream(_))), "{outcome:?}");
+        assert_eq!(
+            rig.stack.in_state("dispatched").await,
+            0,
+            "the ticket was settled, not dropped"
+        );
+        assert_eq!(rig.stack.in_state("settled").await, 1);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn cancelled_before_dispatch_abandons_the_call() {
+    bounded(async {
+        let mut rig = Rig::open("inf_cancel", Setup::default()).await;
+        let group = rig
+            .group("early", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        let proxy = recorder().await;
+        rig.deployment(
+            group,
+            "mistral",
+            base_of(proxy.addr()),
+            "mistral-small-latest",
+        )
+        .await;
+        rig.publish().await;
+        let inbound = rig.inbound(chat("early"), &[]);
+        inbound.cancel.cancel();
+        let outcome = rig.pipe.run(inbound).await;
+        assert!(matches!(outcome, Err(AppError::Cancelled)), "{outcome:?}");
+        assert!(proxy.captured_requests().is_empty());
+        assert_eq!(rig.stack.in_state("dispatched").await, 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn messages_and_completions_endpoints_reach_their_ports() {
+    bounded(async {
+        use litellm_app::inference::{CompletionsEndpoint, MessagesEndpoint};
+        let mut rig = Rig::open("inf_endpoints", Setup::default()).await;
+        let anthropic = rig
+            .group("msgs", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        let messages_proxy = recorder().await;
+        rig.deployment(
+            anthropic,
+            "deepseek",
+            base_of(messages_proxy.addr()),
+            "deepseek-chat",
+        )
+        .await;
+        let legacy = rig
+            .group(
+                "legacy-text",
+                ModelGroupKind::Exact,
+                GroupPolicy {
+                    admission: serde_json::from_value(json!({"default_max_output_tokens": 64}))
+                        .unwrap(),
+                    ..quick(|_| {})
+                },
+            )
+            .await;
+        let text_proxy = recorder().await;
+        rig.deployment(
+            legacy,
+            "fireworks_ai",
+            base_of(text_proxy.addr()),
+            "any-model",
+        )
+        .await;
+        let chat_only = rig
+            .group("chat-only", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        rig.deployment(chat_only, "mistral", closed_base(), "mistral-small-latest")
+            .await;
+        rig.publish().await;
+        let narrowed = json!({"num_retries": 0, "disable_fallbacks": true});
+        let messages = rig
+            .pipeline::<MessagesEndpoint>()
+            .run(rig.inbound(
+                json!({"model": "msgs", "max_tokens": 9, "litellm": narrowed,
+                       "messages": [{"role": "user", "content": "hi"}]}),
+                &[],
+            ))
+            .await;
+        assert!(
+            matches!(messages, Err(AppError::Upstream(_))),
+            "{messages:?}"
+        );
+        let sent = String::from_utf8_lossy(&messages_proxy.captured_requests()[0]).to_string();
+        assert!(sent.starts_with("POST /v1/anthropic/v1/messages"), "{sent}");
+        assert_eq!(body_of(sent.as_bytes())["max_tokens"], 9);
+        let completions = rig
+            .pipeline::<CompletionsEndpoint>()
+            .run(rig.inbound(
+                json!({"model": "legacy-text", "prompt": "once upon", "litellm": narrowed}),
+                &[],
+            ))
+            .await;
+        assert!(
+            matches!(completions, Err(AppError::Upstream(_))),
+            "{completions:?}"
+        );
+        let sent = body_of(&text_proxy.captured_requests()[0]);
+        assert_eq!(sent["prompt"], "once upon");
+        assert_eq!(
+            sent["max_tokens"], 64,
+            "the group's default output cap is frozen into the request: {sent}"
+        );
+        let bridged = rig
+            .pipeline::<MessagesEndpoint>()
+            .run(rig.inbound(
+                json!({"model": "chat-only", "max_tokens": 9, "litellm": narrowed,
+                       "messages": [{"role": "user", "content": "hi"}]}),
+                &[],
+            ))
+            .await;
+        assert!(
+            matches!(bridged, Err(AppError::BridgeUnavailable { .. })),
+            "{bridged:?}"
+        );
+        assert_eq!(
+            rig.stack.in_state("dispatched").await,
+            0,
+            "the unusable attempt was abandoned"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn wrapped_signature_is_unwrapped_and_pins_the_family() {
+    bounded(async {
+        use litellm_app::router::provenance::wrap;
+        use litellm_domain::continuity::Provenance;
+        use litellm_domain::router::ContinuityDomain;
+        let mut rig = Rig::open("inf_continuity", Setup::default()).await;
+        let same = rig.group("same", ModelGroupKind::Exact, quick(|_| {})).await;
+        let same_proxy = recorder().await;
+        rig.deployment(same, "mistral", base_of(same_proxy.addr()), "mistral-small-latest")
+            .await;
+        let other = rig.group("other", ModelGroupKind::Exact, quick(|_| {})).await;
+        let other_proxy = recorder().await;
+        rig.deployment(other, "groq", base_of(other_proxy.addr()), "llama")
+            .await;
+        rig.publish().await;
+        let wrapped = wrap(
+            &*rig.sealer,
+            &Provenance {
+                domain: ContinuityDomain::ProviderFamily("mistral".to_owned()),
+                team: rig.stack.fx.team,
+                issued_at_ms: 1_762_000_000_000,
+            },
+            "raw-signature",
+        );
+        let with_signature = |model: &str, signature: &str| {
+            json!({"model": model, "max_tokens": 5, "litellm": {"num_retries": 0, "disable_fallbacks": true},
+                   "messages": [
+                       {"role": "user", "content": "hi"},
+                       {"role": "assistant", "content": "thought",
+                        "thinking_blocks": [{"type": "thinking", "thinking": "x", "signature": signature}]},
+                       {"role": "user", "content": "go on"}]})
+        };
+        let served = rig.call(with_signature("same", &wrapped), &[]).await;
+        assert!(matches!(served, Err(AppError::Upstream(_))), "{served:?}");
+        let sent = body_of(&same_proxy.captured_requests()[0]);
+        assert_eq!(
+            sent["messages"][1]["thinking_blocks"][0]["signature"], "raw-signature",
+            "the upstream sees the original value, not the gateway's wrapping"
+        );
+        let pinned = rig.call(with_signature("other", &wrapped), &[]).await;
+        assert!(
+            matches!(pinned, Err(AppError::Routing(litellm_app::router::RouterError::PinnedTargetUnavailable))),
+            "a signature of another family cannot replay here: {pinned:?}"
+        );
+        assert!(other_proxy.captured_requests().is_empty());
+        let forged = wrapped.replacen("lcp1:", "lcp1:AAAA", 1);
+        let unpinned = rig.call(with_signature("other", &forged), &[]).await;
+        assert!(matches!(unpinned, Err(AppError::Upstream(_))), "{unpinned:?}");
+        let sent = body_of(&other_proxy.captured_requests()[0]);
+        assert_eq!(sent["messages"][1]["thinking_blocks"][0]["signature"], forged.as_str());
+        assert!(rig.metrics.render().contains(r#"event="provenance_invalid""#));
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn pre_call_plugins_edit_and_reject_before_admission() {
+    bounded(async {
+        use super::rig::{Edit, binding};
+        for (edit, case) in [
+            (Edit::SetTemperature, "inf_plugin_edit"),
+            (Edit::Reject, "inf_plugin_reject"),
+            (Edit::ChangeModel, "inf_plugin_model"),
+        ] {
+            let mut rig = Rig::open_full(case, Setup::default(), false, vec![binding(edit)]).await;
+            let group = rig.group("edited", ModelGroupKind::Exact, quick(|_| {})).await;
+            let proxy = recorder().await;
+            rig.deployment(group, "mistral", base_of(proxy.addr()), "mistral-small-latest")
+                .await;
+            rig.publish().await;
+            let body = json!({"model": "edited", "max_tokens": 5, "litellm": {"num_retries": 0},
+                              "messages": [{"role": "user", "content": "hi"}]});
+            let outcome = rig.call(body, &[]).await;
+            match edit {
+                Edit::SetTemperature => {
+                    assert!(matches!(outcome, Err(AppError::Upstream(_))), "{outcome:?}");
+                    assert_eq!(body_of(&proxy.captured_requests()[0])["temperature"], 0.25);
+                    let seen = rig.cache_seen.lock().unwrap();
+                    assert!(seen[0].influence.contains_key("editor"), "{:?}", seen[0].influence);
+                }
+                Edit::Reject => {
+                    assert!(
+                        matches!(&outcome, Err(AppError::Plugin(litellm_app::plugins::PluginRejection::Rejected { status: 451, .. }))),
+                        "{outcome:?}"
+                    );
+                    assert_eq!(rig.stack.operations().await, 0, "refused before admission");
+                }
+                Edit::ChangeModel => {
+                    assert!(
+                        matches!(outcome, Err(AppError::Plugin(litellm_app::plugins::PluginRejection::RequiresReauthorization { .. }))),
+                        "{outcome:?}"
+                    );
+                    assert!(proxy.captured_requests().is_empty());
+                }
+            }
+            rig.close().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn malformed_requests_fail_before_admission() {
+    bounded(async {
+        let mut rig = Rig::open("inf_malformed", Setup::default()).await;
+        let group = rig
+            .group("served", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        rig.deployment(group, "mistral", closed_base(), "mistral-small-latest")
+            .await;
+        rig.publish().await;
+        let raw = |bytes: &'static [u8]| {
+            let mut inbound = rig.inbound(chat("served"), &[]);
+            inbound.body = bytes::Bytes::from_static(bytes);
+            inbound
+        };
+        for bytes in [&b"not json"[..], b"[1, 2]", br#"{"model": "served"}"#] {
+            let outcome = rig.pipe.run(raw(bytes)).await;
+            assert!(
+                matches!(outcome, Err(AppError::InvalidRequest { .. })),
+                "{bytes:?}: {outcome:?}"
+            );
+        }
+        let streaming = rig
+            .call(
+                json!({"model": "served", "stream": true,
+                       "messages": [{"role": "user", "content": "hi"}]}),
+                &[],
+            )
+            .await;
+        assert!(matches!(streaming, Err(AppError::InvalidRequest { .. })));
+        let mut anonymous = rig.inbound(chat("served"), &[]);
+        anonymous.creds = None;
+        let outcome = rig.pipe.run(anonymous).await;
+        assert!(
+            matches!(
+                outcome,
+                Err(AppError::Auth(
+                    litellm_app::auth::AuthError::Unauthenticated
+                ))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(rig.stack.operations().await, 0);
+        rig.close().await;
+    })
+    .await;
+}
