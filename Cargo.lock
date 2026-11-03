@@ -2366,6 +2366,7 @@ name = "litellm-app"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "hex",
@@ -2473,6 +2474,7 @@ dependencies = [
  "moka",
  "reqwest 0.12.28",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "thiserror",
  "tokio",
@@ -2738,6 +2740,7 @@ dependencies = [
 name = "litellm-test-suite"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "aws-smithy-eventstream",
  "aws-smithy-types",
  "axum",

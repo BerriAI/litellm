@@ -78,6 +78,7 @@ base64.workspace = true
 hex.workspace = true
 
 [dev-dependencies]
+aes-gcm.workspace = true
 rstest.workspace = true
 proptest.workspace = true
 tokio-util.workspace = true

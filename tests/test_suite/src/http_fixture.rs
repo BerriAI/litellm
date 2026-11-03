@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::routing::get;
+use axum::http::{HeaderMap, HeaderName, StatusCode, header};
+use axum::routing::{get, post};
 use axum::serve::ListenerExt;
 use bytes::Bytes;
 use futures_util::stream;
@@ -36,7 +36,7 @@ pub fn chunk(i: usize) -> Bytes {
 /// An HTTP/1 server counting accepted TCP connections.
 ///
 /// Routes: `/` → `200 ok`; `/host` → the request's `Host` header; `/big` → `BIG_BODY_LEN`
-/// bytes; `/redirect` → `302` to the location given at start; `/chunks` → a chunked body of `CHUNK_COUNT` chunks, each sent only
+/// bytes; `POST /echo` → the request body; `/redirect` → `302` to the location given at start; `/chunks` → a chunked body of `CHUNK_COUNT` chunks, each sent only
 /// after `release_chunks` allowed it.
 #[derive(Debug)]
 pub struct HttpFixture {
@@ -71,6 +71,22 @@ impl HttpFixture {
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or_default()
                         .to_owned()
+                }),
+            )
+            .route("/echo", post(|body: Bytes| async move { body }))
+            .route(
+                "/set-cookie",
+                get(|| async {
+                    (
+                        [
+                            (header::SET_COOKIE, "sid=resp-secret-eee555"),
+                            (
+                                HeaderName::from_static("anthropic-organization-id"),
+                                "resp-org-secret-fff666",
+                            ),
+                        ],
+                        "ok",
+                    )
                 }),
             )
             .route("/big", get(|| async { vec![b'x'; BIG_BODY_LEN] }))
