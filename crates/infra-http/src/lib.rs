@@ -9,6 +9,7 @@ mod client;
 mod error;
 pub mod k8s;
 mod policy;
+pub mod record;
 mod resolver;
 mod stream;
 
