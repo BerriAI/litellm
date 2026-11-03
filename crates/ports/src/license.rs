@@ -100,6 +100,13 @@ pub struct ClockReading {
     pub rollback_detected_at: Option<Timestamp>,
 }
 
+impl ClockReading {
+    /// Evaluation time `max(pg_now, high_water_at)` (§8.17.7).
+    pub fn t_eval(&self) -> Timestamp {
+        self.pg_now.max(self.high_water_at)
+    }
+}
+
 /// Everything one evaluation reads, from one read-only snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LicenseInputs {
@@ -144,6 +151,17 @@ pub struct StateRecord {
     pub daily_alert: Option<LicenseAlert>,
 }
 
+/// What [`LicenseRepo::record_state`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordOutcome {
+    /// The transition and/or the daily alert was written.
+    Written,
+    /// The record was current but there was nothing new to write.
+    Unchanged,
+    /// The recorded state is no longer `rec.from`; nothing was written.
+    Stale,
+}
+
 /// A usage counter whose stored value differed from a recount.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageDrift {
@@ -154,9 +172,12 @@ pub struct UsageDrift {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LicenseRepoError {
-    /// The envelope is already imported, or its license id belongs to a different envelope.
+    /// The same envelope is already imported.
     #[error("license already imported")]
     Duplicate,
+    /// The license id is already stored with a different envelope; nothing was imported.
+    #[error("license id {id} belongs to a different envelope")]
+    IdConflict { id: LicenseId },
     #[error("revocation list sequence {offered} is not above the stored sequence {stored}")]
     SrlRollback { stored: u64, offered: u64 },
     #[error("license not found")]
@@ -180,7 +201,7 @@ pub trait LicenseRepo: Send + Sync {
 
     /// Stores a verified license and audits `license.imported`. The same envelope again is
     /// `Duplicate`, unless it was removed: then its row is restored. A known id with a
-    /// different envelope is `Duplicate` and audited as rejected (`license_id_conflict`).
+    /// different envelope is `IdConflict`, audited as rejected (`license_id_conflict`).
     fn import_license(
         &self,
         audit: &AuditEntry,
@@ -213,8 +234,8 @@ pub trait LicenseRepo: Send + Sync {
     fn clock_reading(&self) -> impl Future<Output = Result<ClockReading, LicenseRepoError>> + Send;
 
     /// Fenced: raises the high-water mark to PostgreSQL time. When PostgreSQL time is more
-    /// than 10 minutes behind it, records `rollback_detected_at` and, once per UTC day, the
-    /// `license.clock_rollback` audit and the `license_clock_rollback` alert.
+    /// than 10 minutes behind it, records `rollback_detected_at` and, once per UTC day of t_eval,
+    /// the `license.clock_rollback` audit and the `license_clock_rollback` alert.
     fn tick_clock(
         &self,
         lease: &LeaderLease,
@@ -226,14 +247,14 @@ pub trait LicenseRepo: Send + Sync {
         &self,
     ) -> impl Future<Output = Result<Timestamp, LicenseRepoError>> + Send;
 
-    /// Fenced: when the recorded state is still `rec.from` and differs from `rec.to`, writes
-    /// the state row and audits `license.state_changed`; writes `rec.daily_alert` once per UTC
-    /// day. `true` when anything was written.
+    /// Fenced. Only when the recorded state is still `rec.from`: a transition to `rec.to` writes
+    /// the state row and audits `license.state_changed`, and `rec.daily_alert` is written once
+    /// per UTC day of `rec.t_eval`. Otherwise nothing is written (`Stale`).
     fn record_state(
         &self,
         lease: &LeaderLease,
         rec: &StateRecord,
-    ) -> impl Future<Output = Result<bool, LicenseRepoError>> + Send;
+    ) -> impl Future<Output = Result<RecordOutcome, LicenseRepoError>> + Send;
 
     /// Fenced: recounts the core usage counters (D41), corrects the drifted ones and alerts
     /// `license_usage_drift` for each.

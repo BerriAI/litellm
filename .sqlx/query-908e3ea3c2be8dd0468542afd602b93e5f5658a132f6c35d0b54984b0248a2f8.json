@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO organizations (id, name, is_system, deleted_at)\n             VALUES ($1, $2, $3, CASE WHEN $4 THEN now() END)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bool",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "908e3ea3c2be8dd0468542afd602b93e5f5658a132f6c35d0b54984b0248a2f8"
+}
