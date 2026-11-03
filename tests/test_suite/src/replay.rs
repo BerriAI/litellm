@@ -357,6 +357,12 @@ impl ReplayUpstream {
         })
     }
 
+    /// Ends the replay without the F2 check, for a test that already failed with its own `Err`
+    /// so that this type does not replace that error with a panic.
+    pub fn abandon(mut self) {
+        self.finished = true;
+    }
+
     /// Ends the replay: `Err` when an outbound request matched no recorded exchange, or a
     /// recorded exchange was never used.
     pub fn finish(mut self) -> Result<(), ReplayFailure> {

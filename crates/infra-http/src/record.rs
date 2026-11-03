@@ -553,8 +553,101 @@ fn redact_multipart(body: &[u8], boundary: &str) -> Vec<u8> {
     out
 }
 
-/// One multipart part (`\r\n<headers>\r\n\r\n<content>\r\n`): a text part named like a
-/// credential field gets its content replaced.
+/// What a multipart part's `Content-Disposition` header says about the part.
+struct Disposition {
+    names: Vec<String>,
+    extended_name: bool,
+    file: bool,
+}
+
+/// Header lines of a part with folded continuation lines joined to their header.
+fn header_lines(headers: &str) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for line in headers.split("\r\n") {
+        match lines.last_mut() {
+            Some(last) if line.starts_with([' ', '\t']) => last.push_str(line),
+            _ => lines.push(line.to_owned()),
+        }
+    }
+    lines
+}
+
+/// Splits `;`-separated header parameters, keeping `;` inside quoted strings.
+fn split_params(value: &str) -> Vec<String> {
+    let mut params = vec![String::new()];
+    let mut quoted = false;
+    let mut escaped = false;
+    for c in value.chars() {
+        if c == ';' && !quoted {
+            params.push(String::new());
+            continue;
+        }
+        if let Some(current) = params.last_mut() {
+            current.push(c);
+        }
+        if escaped {
+            escaped = false;
+        } else if quoted && c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            quoted = !quoted;
+        }
+    }
+    params
+}
+
+fn unquote(value: &str) -> String {
+    let value = value.trim();
+    let Some(inner) = value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return value.to_owned();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut escaped = false;
+    for c in inner.chars() {
+        if !escaped && c == '\\' {
+            escaped = true;
+        } else {
+            escaped = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn parse_disposition(headers: &str) -> Disposition {
+    let mut parsed = Disposition {
+        names: Vec::new(),
+        extended_name: false,
+        file: false,
+    };
+    for line in header_lines(headers) {
+        let Some((header, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !header.trim().eq_ignore_ascii_case("content-disposition") {
+            continue;
+        }
+        for param in split_params(value).iter().skip(1) {
+            let Some((key, val)) = param.split_once('=') else {
+                continue;
+            };
+            match key.trim().to_ascii_lowercase().as_str() {
+                "name" => parsed.names.push(unquote(val)),
+                "name*" => parsed.extended_name = true,
+                "filename" | "filename*" => parsed.file = true,
+                _ => {}
+            }
+        }
+    }
+    parsed
+}
+
+/// One multipart part (`\r\n<headers>\r\n\r\n<content>\r\n`): a text part gets its content
+/// replaced unless its field name is resolved and not a credential. Failing to resolve the name
+/// (missing, extended `name*`) redacts, so the failure direction is safe.
 fn redact_part(part: &[u8]) -> Vec<u8> {
     let Some(split) = part.windows(4).position(|w| w == b"\r\n\r\n") else {
         return part.to_vec();
@@ -562,13 +655,15 @@ fn redact_part(part: &[u8]) -> Vec<u8> {
     let (Some(headers), Some(content)) = (part.get(..split), part.get(split + 4..)) else {
         return part.to_vec();
     };
-    let head = String::from_utf8_lossy(headers);
-    let is_file = head.to_ascii_lowercase().contains("filename=");
-    let field = head
-        .split(';')
-        .find_map(|param| param.trim().strip_prefix("name="))
-        .map(|name| name.trim_matches('"'));
-    if is_file || !field.is_some_and(is_sensitive_field) {
+    let disposition = parse_disposition(&String::from_utf8_lossy(headers));
+    let keep = disposition.file
+        || (!disposition.extended_name
+            && !disposition.names.is_empty()
+            && !disposition
+                .names
+                .iter()
+                .any(|name| is_sensitive_field(name)));
+    if keep {
         return part.to_vec();
     }
     let mut out = headers.to_vec();

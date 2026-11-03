@@ -5,7 +5,8 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use litellm_domain::ids::{DeploymentId, RequestId};
 use litellm_infra_http::record::{
-    AttemptTag, ExchangeRecord, ExchangeRecorder, REDACTED, RecordConfig, decode_frames,
+    AttemptTag, BodyEncoding, ExchangeRecord, ExchangeRecorder, REDACTED, RecordConfig,
+    decode_frames,
 };
 use litellm_test_suite::dist_dir;
 use litellm_test_suite::http_fixture::{CHUNK_COUNT, HttpFixture, chunk};
@@ -261,4 +262,84 @@ async fn multipart_text_parts_are_redacted_and_file_parts_kept() {
     assert!(stored.contains("fine-tune") && stored.contains("FILEBYTES"));
     assert!(stored.contains(&format!("name=\"client_secret\"\r\n\r\n{REDACTED}\r\n")));
     assert!(stored.ends_with("--BOUND--\r\n"));
+}
+
+fn disposition_part(headers: &str, content: &[u8]) -> Vec<u8> {
+    let mut part = format!("--BOUND\r\n{headers}\r\n\r\n").into_bytes();
+    part.extend_from_slice(content);
+    part.extend_from_slice(b"\r\n");
+    part
+}
+
+async fn record_multipart(parts: Vec<Vec<u8>>) -> (String, Vec<u8>) {
+    let mut body: Vec<u8> = parts.concat();
+    body.extend_from_slice(b"--BOUND--\r\n");
+    let (_, record) = record_post("multipart/form-data; boundary=BOUND", body).await;
+    let stored = match record.request.body.encoding {
+        BodyEncoding::Hex => hex::decode(record.request.body.content.as_str().unwrap()).unwrap(),
+        _ => record
+            .request
+            .body
+            .content
+            .as_str()
+            .unwrap()
+            .as_bytes()
+            .to_vec(),
+    };
+    (String::from_utf8_lossy(&stored).into_owned(), stored)
+}
+
+#[rstest::rstest]
+#[case::trailing_header(
+    "Content-Disposition: form-data; name=\"client_secret\"\r\nContent-Type: text/plain"
+)]
+#[case::upper_case_param("Content-Disposition: form-data; NAME=\"client_secret\"")]
+#[case::upper_case_header("CONTENT-DISPOSITION: form-data; Name=\"Client_Secret\"")]
+#[case::extended_name("Content-Disposition: form-data; name*=UTF-8''client%5Fsecret")]
+#[case::semicolon_in_quotes("Content-Disposition: form-data; x=\"a;b\"; name=\"password\"")]
+#[case::unquoted("Content-Disposition: form-data; name=refresh_token")]
+#[case::name_unresolved("Content-Disposition: form-data")]
+#[case::no_disposition("Content-Type: text/plain")]
+#[case::duplicate_name("Content-Disposition: form-data; name=\"purpose\"; name=\"assertion\"")]
+#[case::folded("Content-Disposition: form-data;\r\n name=\"password\"")]
+#[tokio::test]
+async fn multipart_name_forms_cannot_hide_a_credential(#[case] headers: &str) {
+    let (text, _) = record_multipart(vec![disposition_part(headers, b"mp-secret-q7")]).await;
+    assert!(!text.contains("mp-secret-q7"), "leaked with {headers:?}");
+}
+
+#[tokio::test]
+async fn multipart_quoted_semicolon_name_stays_a_plain_field() {
+    let part = disposition_part(
+        "Content-Disposition: form-data; name=\"a;client_secret\"",
+        b"plain-value",
+    );
+    let (text, _) = record_multipart(vec![part]).await;
+    assert!(text.contains("plain-value"));
+}
+
+#[tokio::test]
+async fn multipart_non_utf8_parts_are_handled_byte_exactly() {
+    let binary: &[u8] = &[0xff, 0xfe, 0x00, 0x80, b'z'];
+    let secret = disposition_part(
+        "Content-Disposition: form-data; name=\"client_secret\"",
+        &[0xff, 0xfe, b's', b'e', b'c'],
+    );
+    let file = disposition_part(
+        "Content-Disposition: form-data; name=\"file\"; filename=\"b.bin\"",
+        binary,
+    );
+    let (_, stored) = record_multipart(vec![secret, file]).await;
+    assert!(stored.windows(binary.len()).any(|w| w == binary));
+    assert!(!stored.windows(3).any(|w| w == [0xff, 0xfe, b's']));
+}
+
+#[tokio::test]
+async fn form_field_names_are_matched_case_insensitively_and_percent_decoded() {
+    let body = "CLIENT_SECRET=form-secret-u1&Refresh%5FToken=form-secret-p2&password%3D=keep-me"
+        .as_bytes()
+        .to_vec();
+    let (text, _) = record_post("application/x-www-form-urlencoded", body).await;
+    assert!(!text.contains("form-secret-u1") && !text.contains("form-secret-p2"));
+    assert!(text.contains("keep-me"));
 }

@@ -416,13 +416,11 @@ fn xtask_binary() -> std::path::PathBuf {
     let exe = std::env::current_exe().unwrap();
     let profile_dir = exe.parent().unwrap().parent().unwrap();
     let binary = profile_dir.join("xtask");
-    if !binary.exists() {
-        let built = std::process::Command::new("cargo")
-            .args(["build", "--profile", "release-fast", "-p", "xtask"])
-            .status()
-            .unwrap();
-        assert!(built.success());
-    }
+    let built = std::process::Command::new("cargo")
+        .args(["build", "--profile", "release-fast", "-p", "xtask"])
+        .status()
+        .unwrap();
+    assert!(built.success());
     binary
 }
 
@@ -460,4 +458,30 @@ fn replay_scan_binary_exits_nonzero_on_a_hit_without_echoing_it() {
         .output()
         .unwrap();
     assert_eq!(missing.status.code(), Some(2));
+}
+
+#[test]
+fn scan_decodes_surrogate_pairs_in_frames() {
+    let dir = dist_dir("replay_scan_surrogate").unwrap();
+    let escaped = br#"{"k":"\ud83d\ude00 sk\u002dant-api03-Zq7LmN2xV9cB4tR8wK1yP6sD"}"#;
+    let frames = [Frame {
+        offset_us: 0,
+        bytes: Bytes::from_static(escaped),
+    }];
+    std::fs::write(
+        dir.join("exchange-0.frames"),
+        encode_frames(&frames).unwrap(),
+    )
+    .unwrap();
+
+    let findings = scan(&dir).unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].view, View::Unescaped);
+    let header = encode_frames(&[Frame {
+        offset_us: 0,
+        bytes: Bytes::new(),
+    }])
+    .unwrap()
+    .len();
+    assert_eq!(findings[0].offset, header + "{\"k\":\"😀 ".len());
 }
