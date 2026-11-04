@@ -1,22 +1,22 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT user_id FROM invitations WHERE id = $1",
+  "query": "SELECT id FROM users WHERE email = $1 AND deleted_at IS NULL",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "user_id",
+        "name": "id",
         "type_info": "Uuid"
       }
     ],
     "parameters": {
       "Left": [
-        "Uuid"
+        "Text"
       ]
     },
     "nullable": [
       false
     ]
   },
-  "hash": "87d36fd7c1dd371f6668c32f6b852088396194b3f41ace420d568c2a2dc5c97d"
+  "hash": "e5c6cc27eb6d55a4bd5d050935af0e49270325d55830f49128f326fc110f4b73"
 }

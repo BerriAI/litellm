@@ -60,9 +60,6 @@ pub enum IdentityRepoError {
     Invalid(String),
     #[error("idempotency key reused with a different request")]
     IdempotencyMismatch,
-    /// A hard license limit would be crossed; nothing was written.
-    #[error("license limit exceeded: {} would be {}, the limit is {}", .0.counter, .0.value, .0.limit)]
-    LicenseLimit(LimitRejected),
     #[error("persistence failed: {0}")]
     Persistence(String),
 }
@@ -1195,12 +1192,12 @@ pub trait ScimRepo: Send + Sync {
     ) -> impl Future<Output = Result<GuardState, ScimRepoError>> + Send;
 }
 
-/// An invitation to create. `token_sha256` is the hash of the link token, never the token.
-/// `user` is the id given to the invited user when no pending invitee holds `email` yet.
+/// An invitation to create. `token_sha256` is the hash of the link token, never the token. The
+/// invitation names an e-mail address (already normalized) and no account: whether the address
+/// belongs to one is decided only when the invitation is claimed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewInvitation {
     pub id: InvitationId,
-    pub user: UserId,
     pub org: OrgId,
     pub team: Option<TeamId>,
     pub email: String,
@@ -1209,13 +1206,12 @@ pub struct NewInvitation {
     pub expires_at: Timestamp,
 }
 
-/// A stored invitation with the e-mail of the user it addresses.
+/// A stored invitation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvitationRow {
     pub id: InvitationId,
     pub org: OrgId,
     pub team: Option<TeamId>,
-    pub user: UserId,
     pub email: String,
     pub role: Role,
     pub expires_at: Timestamp,
@@ -1225,8 +1221,7 @@ pub struct InvitationRow {
     pub created_at: Timestamp,
 }
 
-/// What a claim consumes and creates: the invitation, its invited user and the id of the
-/// membership the claim grants.
+/// What a claim creates: the invitation consumed, the id of the new user and of its membership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvitationClaim {
     pub invitation: InvitationId,
@@ -1242,33 +1237,28 @@ pub enum ClaimError {
     Expired,
     #[error("the invitation was revoked")]
     Revoked,
-    /// The invitation does not belong to the user, or the user is no longer a pending invitee
-    /// (it has a password, an identity link or a platform role, or is not active).
+    /// The invitation does not exist, is not an address invitation, or its organization or
+    /// team is gone.
     #[error("the invitation cannot be claimed")]
     NotClaimable,
+    /// A live account already holds the invitation's address; nothing was written.
+    #[error("an account already holds the address")]
+    AccountExists,
+    /// A hard license limit would be crossed by the new user; nothing was written.
+    #[error("license limit exceeded: {} would be {}, the limit is {}", .0.counter, .0.value, .0.limit)]
+    LicenseLimit(LimitRejected),
     #[error("persistence failed: {0}")]
     Persistence(String),
 }
 
 /// Invitations (design §8.23.23): every write is one transaction with its audit row.
 pub trait InvitationRepo: Send + Sync {
-    /// Creates the invitation and, unless a pending invitee of the organization already holds
-    /// `email`, the invited user (homed in the organization, no password, counted under
-    /// `limit`). An existing user that is anything but such a pending invitee is `Duplicate`.
-    /// Returns the invitation and the user it addresses.
+    /// Creates the invitation. Neither the address nor any account is looked at.
     fn create(
         &self,
         audit: &AuditEntry,
         new: &NewInvitation,
-        limit: &LimitContext,
-    ) -> impl Future<Output = Result<(InvitationId, UserId), IdentityRepoError>> + Send;
-
-    /// Whether a live account holds `email` and is homed in or a member of `org`.
-    fn account_visible_to_org(
-        &self,
-        email: &str,
-        org: OrgId,
-    ) -> impl Future<Output = Result<bool, IdentityRepoError>> + Send;
+    ) -> impl Future<Output = Result<InvitationId, IdentityRepoError>> + Send;
 
     fn get_by_token(
         &self,
@@ -1286,14 +1276,11 @@ pub trait InvitationRepo: Send + Sync {
         org: OrgId,
     ) -> impl Future<Output = Result<Vec<InvitationRow>, IdentityRepoError>> + Send;
 
-    /// Revokes a pending invitation; `NotFound` when it is not pending. A pre-created invitee
-    /// that is still untouched (no password, identity link, platform role, provider management,
-    /// membership or other pending invitation) is soft-deleted and its seat released under `limits`.
+    /// Voids a pending invitation; `NotFound` when it is not pending.
     fn revoke(
         &self,
         audit: &AuditEntry,
         id: InvitationId,
-        limits: Option<&Limits>,
     ) -> impl Future<Output = Result<(), IdentityRepoError>> + Send;
 
     /// Changes expiry and role of a pending invitation; `NotFound` when it is not pending.
@@ -1305,16 +1292,17 @@ pub trait InvitationRepo: Send + Sync {
         role: Role,
     ) -> impl Future<Output = Result<(), IdentityRepoError>> + Send;
 
-    /// One transaction: while the user is still a pending invitee and the invitation neither
-    /// accepted, revoked nor expired at `now`, marks it accepted, stores `phc` as the user's
-    /// password with `session_epoch` raised by one, grants its membership, bumps the
-    /// organization's revision and audits `invitation.claim`. Of any number of concurrent
-    /// claims exactly one succeeds.
+    /// One transaction: while the invitation is neither accepted, revoked nor expired at `now`
+    /// and its organization and team are live, marks it accepted, creates the user holding its
+    /// address with `phc` as password (counted under `limit`), grants the membership, bumps the
+    /// organization's revision and audits `invitation.claim`. Of any number of concurrent claims
+    /// of one invitation, or of invitations for one address, exactly one succeeds.
     fn claim(
         &self,
         audit: &AuditEntry,
         now: Timestamp,
         claim: &InvitationClaim,
         phc: &str,
+        limit: &LimitContext,
     ) -> impl Future<Output = Result<(), ClaimError>> + Send;
 }

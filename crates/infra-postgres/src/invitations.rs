@@ -1,13 +1,12 @@
-//! Invitations (design §8.23.23, §8.11.1; plan Task 27): every method is one transaction that
-//! writes the invitation, the user it addresses or the claimed account, and records its audit
-//! row. Only the sha256 of an invitation token is stored.
+//! Invitations (design §8.23.23, §8.11.1; plan Task 27, E-T27-2): every method is one
+//! transaction that writes the invitation or the claimed account and records its audit row. An
+//! invitation names an address and no account; only the sha256 of its token is stored.
 
 use std::str::FromStr;
 
 use jiff::Timestamp;
 use litellm_domain::authz::Role;
-use litellm_domain::ids::{InvitationId, OrgId, TeamId, UserId};
-use litellm_domain::license::limits::{LimitCounter, Limits};
+use litellm_domain::ids::{InvitationId, OrgId, TeamId};
 use litellm_ports::identity::{
     ClaimError, IdentityRepoError, InvitationClaim, InvitationRepo, InvitationRow, NewInvitation,
 };
@@ -20,7 +19,7 @@ use uuid::Uuid;
 use crate::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::license::{UsageChange, adjust_usage};
 use crate::pools::PgPools;
-use crate::tenancy::{Audited, bump_org, release_usage, write_audit_details};
+use crate::tenancy::{Audited, bump_org, write_audit_details};
 
 /// [`InvitationRepo`] over PostgreSQL. Reads of unauthenticated lookups go through the auth pool,
 /// writes through the admin pool.
@@ -63,7 +62,6 @@ struct RawInvitation {
     id: Uuid,
     org_id: Uuid,
     team_id: Option<Uuid>,
-    user_id: Uuid,
     email: String,
     role: String,
     expires_us: i64,
@@ -79,7 +77,6 @@ impl RawInvitation {
             id: InvitationId::new(from_uuid(self.id)),
             org: org_id(self.org_id),
             team: self.team_id.map(team_id),
-            user: UserId::new(from_uuid(self.user_id)),
             email: self.email,
             role: Role::from_str(&self.role).map_err(persistence)?,
             expires_at: micros(self.expires_us)?,
@@ -99,13 +96,13 @@ async fn select_rows(
 ) -> Result<Vec<InvitationRow>, IdentityRepoError> {
     sqlx::query_as!(
         RawInvitation,
-        r#"SELECT i.id, i.org_id, i.team_id, i.user_id, u.email, i.role,
+        r#"SELECT i.id, i.org_id, i.team_id, coalesce(i.email, u.email) AS "email!", i.role,
                   (extract(epoch from i.expires_at) * 1000000)::bigint AS "expires_us!",
                   (extract(epoch from i.accepted_at) * 1000000)::bigint AS "accepted_us?",
                   (extract(epoch from i.revoked_at) * 1000000)::bigint AS "revoked_us?",
                   i.created_by,
                   (extract(epoch from i.created_at) * 1000000)::bigint AS "created_us!"
-             FROM invitations i JOIN users u ON u.id = i.user_id
+             FROM invitations i LEFT JOIN users u ON u.id = i.user_id
             WHERE ($1::uuid IS NULL OR i.id = $1) AND ($2::uuid IS NULL OR i.org_id = $2)
               AND ($3::bytea IS NULL OR i.token_sha256 = $3)
             ORDER BY i.created_at DESC, i.id DESC"#,
@@ -139,39 +136,6 @@ async fn audit_invitation(
     write_audit_details(conn, audit, what, details).await
 }
 
-/// The live user whose e-mail is `email`, locked, with whether it is still a pending invitee:
-/// active, no password, no platform role, not provider-managed, no identity link, and homed in
-/// `org` (the organization of the invitation).
-struct Invitee {
-    id: Uuid,
-    pending: bool,
-}
-
-async fn lock_invitee(
-    conn: &mut PgConnection,
-    email: &str,
-    org: Uuid,
-) -> Result<Option<Invitee>, IdentityRepoError> {
-    let row = sqlx::query!(
-        r#"SELECT u.id,
-                  (u.status = 'active' AND u.password_hash IS NULL AND u.platform_role IS NULL
-                   AND u.managed_by_provider_id IS NULL AND u.home_org_id IS NOT DISTINCT FROM $2
-                   AND NOT EXISTS (SELECT 1 FROM user_identities x WHERE x.user_id = u.id)
-                  ) AS "pending!"
-             FROM users u
-            WHERE lower(u.email) = $1 AND u.deleted_at IS NULL FOR UPDATE"#,
-        email,
-        org
-    )
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(persistence)?;
-    Ok(row.map(|r| Invitee {
-        id: r.id,
-        pending: r.pending,
-    }))
-}
-
 async fn require_live_parents(
     conn: &mut PgConnection,
     org: Uuid,
@@ -201,44 +165,11 @@ async fn require_live_parents(
     .ok_or(IdentityRepoError::NotFound)
 }
 
-/// The invitee of `new`: the pending user already holding its e-mail, else a new user homed in
-/// the organization (counted against the license under `limit`). Returns the user and whether
-/// it was created.
-async fn invitee_for(
-    conn: &mut PgConnection,
-    audit: &AuditEntry,
-    new: &NewInvitation,
-    limit: &LimitContext,
-) -> Result<UserId, IdentityRepoError> {
-    let org = to_uuid(new.org.ulid());
-    if let Some(existing) = lock_invitee(conn, &new.email, org).await? {
-        return if existing.pending {
-            Ok(UserId::new(from_uuid(existing.id)))
-        } else {
-            Err(IdentityRepoError::Duplicate("user".to_owned()))
-        };
+fn role_team_check(e: sqlx::Error) -> IdentityRepoError {
+    match e.as_database_error().map(|d| d.is_check_violation()) {
+        Some(true) => IdentityRepoError::Invalid("role and team do not agree".to_owned()),
+        _ => persistence(e),
     }
-    sqlx::query!(
-        "INSERT INTO users (id, email, home_org_id) VALUES ($1, $2, $3)",
-        to_uuid(new.user.ulid()),
-        new.email,
-        org
-    )
-    .execute(&mut *conn)
-    .await
-    .map_err(
-        |e| match e.as_database_error().and_then(|d| d.code()).as_deref() {
-            Some("23505") => IdentityRepoError::Duplicate("user".to_owned()),
-            _ => persistence(e),
-        },
-    )?;
-    adjust_usage(conn, UsageChange::Add(limit, audit))
-        .await
-        .map_err(|e| match e {
-            TenancyError::LicenseLimit(rejected) => IdentityRepoError::LicenseLimit(rejected),
-            other => persistence(other),
-        })?;
-    Ok(new.user)
 }
 
 impl InvitationRepo for PgInvitationRepo {
@@ -246,8 +177,7 @@ impl InvitationRepo for PgInvitationRepo {
         &self,
         audit: &AuditEntry,
         new: &NewInvitation,
-        limit: &LimitContext,
-    ) -> Result<(InvitationId, UserId), IdentityRepoError> {
+    ) -> Result<InvitationId, IdentityRepoError> {
         let mut tx = self.admin.begin().await.map_err(persistence)?;
         require_live_parents(
             &mut tx,
@@ -255,16 +185,15 @@ impl InvitationRepo for PgInvitationRepo {
             new.team.map(|t| to_uuid(t.ulid())),
         )
         .await?;
-        let user = invitee_for(&mut tx, audit, new, limit).await?;
         sqlx::query!(
             "INSERT INTO invitations
-               (id, org_id, team_id, user_id, role, token_sha256, expires_at, created_by)
+               (id, org_id, team_id, email, role, token_sha256, expires_at, created_by)
              VALUES ($1, $2, $3, $4, $5, $6,
                      timestamptz 'epoch' + $7::bigint * interval '1 microsecond', $8)",
             to_uuid(new.id.ulid()),
             to_uuid(new.org.ulid()),
             new.team.map(|t| to_uuid(t.ulid())),
-            to_uuid(user.ulid()),
+            new.email,
             new.role.name(),
             new.token_sha256.as_slice(),
             ts_to_micros(new.expires_at),
@@ -272,13 +201,8 @@ impl InvitationRepo for PgInvitationRepo {
         )
         .execute(&mut *tx)
         .await
-        .map_err(
-            |e| match e.as_database_error().map(|d| d.is_check_violation()) {
-                Some(true) => IdentityRepoError::Invalid("role and team do not agree".to_owned()),
-                _ => persistence(e),
-            },
-        )?;
-        let details = json!({"user": user.to_string(), "role": new.role.name()});
+        .map_err(role_team_check)?;
+        let details = json!({"role": new.role.name()});
         audit_invitation(
             &mut tx,
             audit,
@@ -289,7 +213,7 @@ impl InvitationRepo for PgInvitationRepo {
         .await
         .map_err(persistence)?;
         tx.commit().await.map_err(persistence)?;
-        Ok((new.id, user))
+        Ok(new.id)
     }
 
     async fn get_by_token(
@@ -317,86 +241,28 @@ impl InvitationRepo for PgInvitationRepo {
         select_rows(&self.auth, None, Some(to_uuid(org.ulid())), None).await
     }
 
-    async fn revoke(
-        &self,
-        audit: &AuditEntry,
-        id: InvitationId,
-        limits: Option<&Limits>,
-    ) -> Result<(), IdentityRepoError> {
+    async fn revoke(&self, audit: &AuditEntry, id: InvitationId) -> Result<(), IdentityRepoError> {
         let mut tx = self.admin.begin().await.map_err(persistence)?;
-        let invitee = sqlx::query_scalar!(
-            "SELECT user_id FROM invitations WHERE id = $1",
-            to_uuid(id.ulid())
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(persistence)?
-        .ok_or(IdentityRepoError::NotFound)?;
-        sqlx::query_scalar!("SELECT id FROM users WHERE id = $1 FOR UPDATE", invitee)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(persistence)?;
         let revoked = sqlx::query!(
             "UPDATE invitations SET revoked_at = now()
               WHERE id = $1 AND accepted_at IS NULL AND revoked_at IS NULL
-            RETURNING org_id, team_id, user_id",
+            RETURNING org_id, team_id",
             to_uuid(id.ulid())
         )
         .fetch_optional(&mut *tx)
         .await
         .map_err(persistence)?
         .ok_or(IdentityRepoError::NotFound)?;
-        let removed = sqlx::query!(
-            "UPDATE users SET deleted_at = now(), updated_at = now(), version = version + 1
-              WHERE id = $1 AND deleted_at IS NULL AND status = 'active'
-                AND password_hash IS NULL AND platform_role IS NULL
-                AND managed_by_provider_id IS NULL
-                AND NOT EXISTS (SELECT 1 FROM user_identities x WHERE x.user_id = users.id)
-                AND NOT EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = users.id)
-                AND NOT EXISTS (SELECT 1 FROM invitations o
-                                 WHERE o.user_id = users.id AND o.accepted_at IS NULL
-                                   AND o.revoked_at IS NULL)",
-            revoked.user_id
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(persistence)?
-        .rows_affected()
-            == 1;
-        if removed {
-            release_usage(&mut tx, &[LimitCounter::Users], limits)
-                .await
-                .map_err(persistence)?;
-        }
         audit_invitation(
             &mut tx,
             audit,
             "invitation.revoke",
             (id, org_id(revoked.org_id), revoked.team_id.map(team_id)),
-            &json!({"invitee_removed": removed}),
+            &json!({}),
         )
         .await
         .map_err(persistence)?;
         tx.commit().await.map_err(persistence)
-    }
-
-    async fn account_visible_to_org(
-        &self,
-        email: &str,
-        org: OrgId,
-    ) -> Result<bool, IdentityRepoError> {
-        sqlx::query_scalar!(
-            r#"SELECT EXISTS (SELECT 1 FROM users u
-                               WHERE lower(u.email) = $1 AND u.deleted_at IS NULL
-                                 AND (u.home_org_id = $2
-                                      OR EXISTS (SELECT 1 FROM memberships m
-                                                  WHERE m.user_id = u.id AND m.org_id = $2))) AS "visible!""#,
-            email,
-            to_uuid(org.ulid())
-        )
-        .fetch_one(&self.auth)
-        .await
-        .map_err(persistence)
     }
 
     async fn update(
@@ -419,12 +285,7 @@ impl InvitationRepo for PgInvitationRepo {
         )
         .fetch_optional(&mut *tx)
         .await
-        .map_err(
-            |e| match e.as_database_error().map(|d| d.is_check_violation()) {
-                Some(true) => IdentityRepoError::Invalid("role and team do not agree".to_owned()),
-                _ => persistence(e),
-            },
-        )?
+        .map_err(role_team_check)?
         .ok_or(IdentityRepoError::NotFound)?;
         let details = json!({"role": role.name()});
         audit_invitation(
@@ -445,42 +306,38 @@ impl InvitationRepo for PgInvitationRepo {
         now: Timestamp,
         claim: &InvitationClaim,
         phc: &str,
+        limit: &LimitContext,
     ) -> Result<(), ClaimError> {
         let mut tx = self.admin.begin().await.map_err(claim_failed)?;
-        let (invitation, user) = (to_uuid(claim.invitation.ulid()), to_uuid(claim.user.ulid()));
-        let claimable = sqlx::query_scalar!(
-            "SELECT id FROM users
-              WHERE id = $1 AND deleted_at IS NULL AND status = 'active'
-                AND password_hash IS NULL AND platform_role IS NULL
-                AND managed_by_provider_id IS NULL
-                AND NOT EXISTS (SELECT 1 FROM user_identities x WHERE x.user_id = users.id)
-                FOR UPDATE",
-            user
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(claim_failed)?;
-        let accepted = match claimable {
-            Some(_) => accept(&mut tx, invitation, user, now).await?,
-            None => None,
+        let invitation = to_uuid(claim.invitation.ulid());
+        let Some(accepted) = accept(&mut tx, invitation, now).await? else {
+            return Err(classify(&mut tx, invitation, now).await);
         };
-        let Some(accepted) = accepted else {
-            return Err(classify(&mut tx, invitation, user, now).await);
-        };
+        let user = to_uuid(claim.user.ulid());
         sqlx::query!(
-            "UPDATE users
-                SET password_hash = $2, password_changed_at = now(),
-                    session_epoch = session_epoch + 1, updated_at = now(), version = version + 1
-              WHERE id = $1",
+            "INSERT INTO users (id, email, password_hash, password_changed_at, home_org_id)
+             VALUES ($1, $2, $3, now(), $4)",
             user,
-            phc
+            accepted.email,
+            phc,
+            accepted.org_id
         )
         .execute(&mut *tx)
         .await
-        .map_err(claim_failed)?;
+        .map_err(
+            |e| match e.as_database_error().and_then(|d| d.code()).as_deref() {
+                Some("23505") => ClaimError::AccountExists,
+                _ => claim_failed(e),
+            },
+        )?;
+        adjust_usage(&mut tx, UsageChange::Add(limit, audit))
+            .await
+            .map_err(|e| match e {
+                TenancyError::LicenseLimit(rejected) => ClaimError::LicenseLimit(rejected),
+                other => claim_failed(other),
+            })?;
         sqlx::query!(
-            "INSERT INTO memberships (id, user_id, org_id, team_id, role) VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT DO NOTHING",
+            "INSERT INTO memberships (id, user_id, org_id, team_id, role) VALUES ($1, $2, $3, $4, $5)",
             to_uuid(claim.membership.ulid()),
             user,
             accepted.org_id,
@@ -510,26 +367,27 @@ struct Accepted {
     org_id: Uuid,
     team_id: Option<Uuid>,
     role: String,
+    email: String,
 }
 
+/// Accepts a pending address invitation whose organization and team are live.
 async fn accept(
     conn: &mut PgConnection,
     invitation: Uuid,
-    user: Uuid,
     now: Timestamp,
 ) -> Result<Option<Accepted>, ClaimError> {
     let row = sqlx::query!(
-        "UPDATE invitations
-            SET accepted_at = timestamptz 'epoch' + $3::bigint * interval '1 microsecond'
-          WHERE id = $1 AND user_id = $2 AND accepted_at IS NULL AND revoked_at IS NULL
-            AND expires_at > timestamptz 'epoch' + $3::bigint * interval '1 microsecond'
-            AND EXISTS (SELECT 1 FROM organizations o
-                         WHERE o.id = invitations.org_id AND o.deleted_at IS NULL)
-            AND (team_id IS NULL OR EXISTS (SELECT 1 FROM teams t
-                         WHERE t.id = invitations.team_id AND t.deleted_at IS NULL))
-        RETURNING org_id, team_id, role",
+        r#"UPDATE invitations
+              SET accepted_at = timestamptz 'epoch' + $2::bigint * interval '1 microsecond'
+            WHERE id = $1 AND user_id IS NULL AND email IS NOT NULL
+              AND accepted_at IS NULL AND revoked_at IS NULL
+              AND expires_at > timestamptz 'epoch' + $2::bigint * interval '1 microsecond'
+              AND EXISTS (SELECT 1 FROM organizations o
+                           WHERE o.id = invitations.org_id AND o.deleted_at IS NULL)
+              AND (team_id IS NULL OR EXISTS (SELECT 1 FROM teams t
+                           WHERE t.id = invitations.team_id AND t.deleted_at IS NULL))
+        RETURNING org_id, team_id, role, email AS "email!""#,
         invitation,
-        user,
         ts_to_micros(now)
     )
     .fetch_optional(&mut *conn)
@@ -539,24 +397,18 @@ async fn accept(
         org_id: r.org_id,
         team_id: r.team_id,
         role: r.role,
+        email: r.email,
     }))
 }
 
-/// Why the invitation could not be accepted, read after the conditional update changed nothing;
-/// an invitation of another user or a user that is no longer a pending invitee is `NotClaimable`.
-async fn classify(
-    conn: &mut PgConnection,
-    invitation: Uuid,
-    user: Uuid,
-    now: Timestamp,
-) -> ClaimError {
+/// Why the invitation could not be accepted, read after the conditional update changed nothing.
+async fn classify(conn: &mut PgConnection, invitation: Uuid, now: Timestamp) -> ClaimError {
     let state = sqlx::query!(
         r#"SELECT accepted_at IS NOT NULL AS "accepted!", revoked_at IS NOT NULL AS "revoked!",
-                  expires_at <= timestamptz 'epoch' + $3::bigint * interval '1 microsecond'
+                  expires_at <= timestamptz 'epoch' + $2::bigint * interval '1 microsecond'
                     AS "expired!"
-             FROM invitations WHERE id = $1 AND user_id = $2"#,
+             FROM invitations WHERE id = $1"#,
         invitation,
-        user,
         ts_to_micros(now)
     )
     .fetch_optional(&mut *conn)

@@ -342,14 +342,6 @@ where
             .collect())
     }
 
-    /// Deletes every session of `user`, the live ones counted.
-    pub(crate) async fn end_all(&self, user: UserId) -> Result<u64, SessionError> {
-        self.store.delete_for_user(user).await.map_err(|error| {
-            store_failed(error);
-            SessionError::Unavailable
-        })
-    }
-
     /// Ends one session of a user the actor may administer.
     pub async fn revoke(&self, actor: &Actor, session: &SessionHash) -> Result<(), SessionError> {
         let rec = self
