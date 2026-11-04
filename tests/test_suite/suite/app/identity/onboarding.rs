@@ -17,39 +17,43 @@ use litellm_app::auth::{AuthError, RequestContext};
 use litellm_app::identity::directory::IdentityDirectory;
 use litellm_app::identity::local::{LocalLogin, LoginError, LoginResult};
 use litellm_app::identity::onboarding::{
-    INVITATION_TTL, InvitationLink, InviteRequest, ONBOARDING_TOKEN_TTL, Onboarding,
+    INVITATION_TTL, InvitationCreated, InviteRequest, ONBOARDING_TOKEN_TTL, Onboarding,
     OnboardingError,
 };
 use litellm_app::identity::sessions::{IssuedSession, Sessions};
-use litellm_app::license::LicenseHandle;
+use litellm_app::license::{GateCounters, LicenseEvaluator, LicenseHandle, LicenseService};
 use litellm_domain::authz::Role;
 use litellm_domain::identity::login::{InviteEmailRejection, OrgAuthPolicy};
 use litellm_domain::identity::mapping::RoleSync;
 use litellm_domain::identity::password::{PasswordPolicy, PasswordRejection};
 use litellm_domain::identity::provider::ProviderKind;
 use litellm_domain::ids::{
-    EventId, IdentityProviderId, InvitationId, MembershipId, OrgId, TeamId, UserId,
+    EventId, IdentityProviderId, InvitationId, LicenseId, MembershipId, OrgId, TeamId, UserId,
 };
 use litellm_domain::keys::hash_token;
 use litellm_domain::license::limits::{LimitPoint, Limits};
 use litellm_infra_http::{HttpClients, HttpConfig, UrlPolicy};
 use litellm_infra_identity::{Argon2Hasher, HibpClient};
+use litellm_infra_license::Ed25519Verifier;
 use litellm_infra_postgres::identity::PgIdentityRepo;
-use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::ids::{to_uuid, ts_from_micros};
 use litellm_infra_postgres::invitations::PgInvitationRepo;
+use litellm_infra_postgres::license::PgLicenseRepo;
 use litellm_infra_postgres::logins::PgLoginRepo;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_infra_redis::{KeySpace, RedisFlowStore, RedisLoginThrottle, RedisSessionStore};
 use litellm_infra_secrets::{KeyRing, KeyRingSubkeys};
+use litellm_license_signer::sign_license;
 use litellm_ports::clock::Clock;
 use litellm_ports::identity::{
-    ClaimError, IdentityRepo, InvitationClaim, InvitationRepo, LoginRepo, NewInvitation,
-    NewProvider, ProviderDraft, ProviderMode,
+    ClaimError, DeliveryError, IdentityRepo, InvitationClaim, InvitationDelivery, InvitationRepo,
+    LoginRepo, NewInvitation, NewProvider, ProviderDraft, ProviderMode,
 };
 use litellm_ports::license::LimitContext;
 use litellm_ports::secrets::{KekId, KekState, RewrapPhase, SubkeyPurpose};
 use litellm_ports::sessions::SessionHash;
 use litellm_ports::tenancy::{Actor, AuditActorKind, AuditEntry};
+use litellm_test_suite::license_keys::TestKeys;
 use litellm_test_suite::redis::TestRedis;
 use litellm_test_suite::spans::set_thread_default;
 use litellm_util::secret::SecretValue;
@@ -91,6 +95,7 @@ type Onb = Onboarding<
     PgIdentityRepo,
     UlidGen,
     KeyRingSubkeys,
+    RecordingDelivery,
 >;
 
 fn here() -> RequestContext {
@@ -142,6 +147,48 @@ fn kek_state(active: &str, target: Option<&str>, phase: RewrapPhase) -> KekState
 
 fn subkeys(ring: &Arc<KeyRing>, state: &KekState) -> KeyRingSubkeys {
     KeyRingSubkeys::new(Arc::clone(ring), state)
+}
+
+#[derive(Clone, Default)]
+struct RecordingDelivery {
+    sent: Arc<std::sync::Mutex<Vec<(String, SecretValue)>>>,
+    fail: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl RecordingDelivery {
+    fn sent(&self) -> Vec<(String, SecretValue)> {
+        self.sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn link_to(&self, email: &str) -> SecretValue {
+        let wanted = email.to_lowercase();
+        self.sent()
+            .into_iter()
+            .rev()
+            .find(|(to, _)| *to == wanted)
+            .map(|(_, link)| link)
+            .unwrap()
+    }
+
+    fn failing(&self, fail: bool) {
+        self.fail.store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl InvitationDelivery for RecordingDelivery {
+    async fn deliver(&self, email: &str, link: SecretValue) -> Result<(), DeliveryError> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(DeliveryError::Failed("mail relay down".to_owned()));
+        }
+        self.sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((email.to_owned(), link));
+        Ok(())
+    }
 }
 
 fn query_of(url: &SecretValue, key: &str) -> SecretValue {
@@ -197,9 +244,12 @@ fn build_onboarding(
     sessions: &Arc<Sess>,
     subkeys: KeyRingSubkeys,
     breached: HibpClient,
+    delivery: RecordingDelivery,
+    license: LicenseHandle,
 ) -> Onb {
     Onboarding {
         invitations: PgInvitationRepo::new(&fx.h.pools),
+        delivery,
         tenancy: PgTenancyRepo::new(&fx.h.pools),
         hasher: Argon2Hasher::new(),
         breached,
@@ -207,7 +257,7 @@ fn build_onboarding(
         subkeys,
         clock: fx.clock.clone(),
         ids: UlidGen,
-        license: LicenseHandle::new().0,
+        license,
         public_base_url: Url::parse(BASE).unwrap(),
     }
 }
@@ -223,6 +273,10 @@ struct Rig {
     login: Login,
     keys: Arc<KeyRing>,
     onboarding: Onb,
+    delivery: RecordingDelivery,
+    service: LicenseService<PgLicenseRepo, Ed25519Verifier, UlidGen>,
+    evaluator: LicenseEvaluator<PgLicenseRepo, Ed25519Verifier>,
+    keys_license: TestKeys,
 }
 
 impl Rig {
@@ -250,13 +304,32 @@ impl Rig {
             UlidGen,
         );
         let keys = ring(&["kek-a", "kek-b"]);
+        let delivery = RecordingDelivery::default();
+        let keys_license = TestKeys::load().unwrap();
+        let license_repo = PgLicenseRepo::new(&fx.h.pools, Arc::new(UlidGen));
+        let (handle, writer) = LicenseHandle::new();
+        let verifier = || Ed25519Verifier::new(keys_license.trusted().unwrap());
+        let evaluator = LicenseEvaluator::new(license_repo.clone(), verifier(), writer);
+        let service = LicenseService::new(
+            license_repo.clone(),
+            verifier(),
+            handle.clone(),
+            Arc::new(GateCounters::default()),
+            UlidGen,
+        );
         let onboarding = build_onboarding(
             &fx,
             &sessions,
             subkeys(&keys, &kek_state("kek-a", None, RewrapPhase::Idle)),
             HibpClient::new(&http),
+            delivery.clone(),
+            handle.clone(),
         );
         Rig {
+            service,
+            evaluator,
+            keys_license,
+            delivery,
             fx,
             _redis: redis,
             identity,
@@ -271,7 +344,14 @@ impl Rig {
     }
 
     fn onboard(&self, subkeys: KeyRingSubkeys, breached: HibpClient) -> Onb {
-        build_onboarding(&self.fx, &self.sessions, subkeys, breached)
+        build_onboarding(
+            &self.fx,
+            &self.sessions,
+            subkeys,
+            breached,
+            self.delivery.clone(),
+            self.onboarding.license.clone(),
+        )
     }
 
     fn org(&self) -> OrgId {
@@ -297,7 +377,7 @@ impl Rig {
         team: Option<TeamId>,
         email: &str,
         role: Role,
-    ) -> Result<InvitationLink, OnboardingError> {
+    ) -> Result<InvitationCreated, OnboardingError> {
         self.onboarding
             .invite(
                 actor,
@@ -312,12 +392,12 @@ impl Rig {
     }
 
     /// An invitation of `email` as a `member` of the fixture team, issued by the root actor.
-    async fn member_invite(&self, email: &str) -> (InvitationLink, SecretValue) {
+    async fn member_invite(&self, email: &str) -> (InvitationCreated, SecretValue) {
         let link = self
             .invite(self.root(), Some(self.team()), email, Role::Member)
             .await
             .unwrap();
-        let token = query_of(&link.url, "invite");
+        let token = query_of(&self.delivery.link_to(email), "invite");
         (link, token)
     }
 
@@ -412,6 +492,38 @@ impl Rig {
             .unwrap();
         self.directory.reload().await.unwrap();
         id
+    }
+
+    /// Installs a license with `limits` and publishes its evaluation to the onboarding service.
+    async fn grant_limits(&self, limits: serde_json::Value) {
+        let now = ts_from_micros(
+            sqlx::query_scalar!(
+                r#"SELECT (extract(epoch from transaction_timestamp()) * 1000000)::bigint AS "us!""#
+            )
+            .fetch_one(&self.fx.h.pool)
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let day = SignedDuration::from_hours(24);
+        let key = self.keys_license.key("lic-test-a").unwrap();
+        let payload = serde_json::to_vec(&json!({
+            "license_id": LicenseId::new(Ulid::new()).to_string(),
+            "licensee": {"name": "Example Licensee", "contact": "ops@example.invalid"},
+            "issued_at": (now - day).to_string(),
+            "not_before": (now - day * 200).to_string(),
+            "expires_at": (now + day * 100).to_string(),
+            "grace_days": 14,
+            "features": [],
+            "limits": limits,
+        }))
+        .unwrap();
+        let envelope = sign_license(&payload, &key.signer(), &key.trusted_key()).unwrap();
+        self.service
+            .import(self.root(), &[envelope], &Ulid::new().to_string())
+            .await
+            .unwrap();
+        self.evaluator.evaluate_once().await.unwrap();
     }
 
     fn advance(&self, by: SignedDuration) {
@@ -529,8 +641,9 @@ async fn invite_get_token_claim_end_to_end() {
             .invite(&oa, Some(rig.team()), "Alice@Example.test", Role::Member)
             .await
             .unwrap();
-        let invite = query_of(&link.url, "invite");
-        let url = Url::parse(link.url.expose()).unwrap();
+        let delivered = rig.delivery.link_to("alice@example.test");
+        let invite = query_of(&delivered, "invite");
+        let url = Url::parse(delivered.expose()).unwrap();
         assert_eq!(
             (url.host_str(), url.path()),
             (Some("gw.example.test"), "/ui/onboarding")
@@ -541,7 +654,7 @@ async fn invite_get_token_claim_end_to_end() {
             "an invitation creates no account and takes no seat"
         );
         let stored = sqlx::query!(
-            "SELECT token_sha256, email, user_id FROM invitations WHERE id = $1",
+            "SELECT token_sha256, email FROM invitations WHERE id = $1",
             to_uuid(link.invitation.ulid())
         )
         .fetch_one(&rig.fx.h.pool)
@@ -552,10 +665,7 @@ async fn invite_get_token_claim_end_to_end() {
             hash_token(invite.expose()).0.to_vec(),
             "only the hash is stored"
         );
-        assert_eq!(
-            (stored.email.as_deref(), stored.user_id),
-            (Some("alice@example.test"), None)
-        );
+        assert_eq!(stored.email, "alice@example.test");
         assert!(
             !format!("{link:?}").contains(invite.expose()),
             "Debug hides the link token"
@@ -1274,7 +1384,7 @@ async fn revoked_invitation_gets_no_token() {
 }
 
 /// An invitation that expires ten minutes from now, with a token minted while it was alive.
-async fn soon_expiring(rig: &Rig) -> (InvitationLink, SecretValue, SecretValue) {
+async fn soon_expiring(rig: &Rig) -> (InvitationCreated, SecretValue, SecretValue) {
     let oa = rig.org_admin("oa@example.test", rig.org()).await;
     let (link, invite) = rig.member_invite("late@example.test").await;
     let soon = rig
@@ -1333,11 +1443,10 @@ async fn sso_enforced_org_gets_sso_link() {
         rig.provider_of(None, ProviderMode::Active).await;
         rig.provider(ProviderMode::Shadow).await;
         let provider = rig.provider(ProviderMode::Active).await;
-        let link = rig
-            .invite(&oa, Some(rig.team()), "sso@example.test", Role::Member)
+        rig.invite(&oa, Some(rig.team()), "sso@example.test", Role::Member)
             .await
             .unwrap();
-        let url = Url::parse(link.url.expose()).unwrap();
+        let url = Url::parse(rig.delivery.link_to("sso@example.test").expose()).unwrap();
         assert_eq!(url.path(), format!("/auth/v1/oidc/{provider}/login"));
         assert_eq!(
             url.query(),
@@ -1623,8 +1732,8 @@ async fn invite_responses_do_not_depend_on_whether_the_address_has_an_account() 
             "OA@example.test",
             "nobody@nowhere.test",
         ];
-        let shape = |link: &InvitationLink| {
-            let url = Url::parse(link.url.expose()).unwrap();
+        let shape = |link: &SecretValue| {
+            let url = Url::parse(link.expose()).unwrap();
             let query = url
                 .query_pairs()
                 .map(|(k, v)| (k.into_owned(), v.len()))
@@ -1637,8 +1746,9 @@ async fn invite_responses_do_not_depend_on_whether_the_address_has_an_account() 
                 .invite(&oa, Some(rig.team()), email, Role::Member)
                 .await
                 .unwrap_or_else(|e| panic!("{email}: {e:?}"));
-            let token = query_of(&link.url, "invite");
-            shapes.push(shape(&link));
+            let delivered = rig.delivery.link_to(email);
+            let token = query_of(&delivered, "invite");
+            shapes.push(shape(&delivered));
             let listed = rig.onboarding.list(&oa, rig.org()).await.unwrap();
             assert!(
                 listed.iter().any(|r| r.id == link.invitation),
@@ -1648,6 +1758,16 @@ async fn invite_responses_do_not_depend_on_whether_the_address_has_an_account() 
                 rig.onboarding.get_token(&token).await.is_ok(),
                 "{email} gets a token"
             );
+            let later = rig
+                .fx
+                .clock
+                .now()
+                .checked_add(SignedDuration::from_hours(1))
+                .unwrap();
+            rig.onboarding
+                .update(&oa, link.invitation, later, Role::Viewer)
+                .await
+                .unwrap_or_else(|e| panic!("{email}: {e:?}"));
             rig.onboarding
                 .revoke(&oa, link.invitation)
                 .await
@@ -1731,7 +1851,7 @@ async fn several_organizations_can_invite_one_address_at_once() {
 }
 
 /// The token of an invitation for `email`, minted while no account holds the address.
-async fn pending_claim(rig: &Rig, email: &str) -> (InvitationLink, SecretValue) {
+async fn pending_claim(rig: &Rig, email: &str) -> (InvitationCreated, SecretValue) {
     let (link, invite) = rig.member_invite(email).await;
     let token = rig.onboarding_token(&invite).await;
     (link, token)
@@ -1917,7 +2037,12 @@ async fn concurrent_claims_for_one_address_create_one_account() {
             )
             .await
             .unwrap();
-        let second_token = rig.onboarding_token(&query_of(&second.url, "invite")).await;
+        let second_token = rig
+            .onboarding_token(&query_of(
+                &rig.delivery.link_to("dup@example.test"),
+                "invite",
+            ))
+            .await;
         let (a, b) = tokio::join!(rig.claim(&first_token), rig.claim(&second_token));
         let results = [a, b];
         assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
@@ -2055,6 +2180,7 @@ async fn claim_is_refused_when_the_organization_was_deleted_after_the_invitation
         .execute(&rig.fx.h.pool)
         .await
         .unwrap();
+        rig.directory.reload().await.unwrap();
         assert_eq!(
             rig.claim(&token).await.unwrap_err(),
             OnboardingError::InvalidToken
@@ -2118,6 +2244,116 @@ async fn claim_grants_no_verified_identity_or_domain_ownership() {
         assert_eq!(lookup.invitation, None, "the consumed invitation matches nothing");
         assert_eq!(lookup.verified_domain_org, None);
         assert!(!lookup.user_is_platform_admin);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_link_goes_to_the_invited_address_and_never_back_to_the_inviter() {
+    bounded(async {
+        let rig = Rig::new("onb_delivery").await;
+        let oa = rig.org_admin("oa@example.test", rig.org()).await;
+        let created = rig
+            .invite(&oa, Some(rig.team()), "Carol@Example.test", Role::Member)
+            .await
+            .unwrap();
+        let sent = rig.delivery.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].0, "carol@example.test",
+            "only the invited address receives it"
+        );
+        let token = query_of(&sent[0].1, "invite");
+
+        let rendered = format!("{created:?}");
+        assert!(
+            !rendered.contains(token.expose()),
+            "the answer carries no token"
+        );
+        assert!(
+            !rendered.contains("/ui/onboarding"),
+            "the answer carries no link"
+        );
+        assert_eq!(
+            (
+                created.email.as_str(),
+                created.org,
+                created.team,
+                created.role
+            ),
+            (
+                "carol@example.test",
+                rig.org(),
+                Some(rig.team()),
+                Role::Member
+            )
+        );
+        let listed = rig.onboarding.list(&oa, rig.org()).await.unwrap();
+        assert!(
+            !format!("{listed:?}").contains(token.expose()),
+            "the listing carries no token either"
+        );
+        let stored = rig.recorded_text().await;
+        assert!(
+            !stored.contains(token.expose()),
+            "nothing stored keeps the token"
+        );
+        assert!(rig.onboarding.get_token(&token).await.is_ok());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_failed_delivery_fails_the_invite_and_removes_the_invitation() {
+    bounded(async {
+        let rig = Rig::new("onb_delivery_fails").await;
+        let oa = rig.org_admin("oa@example.test", rig.org()).await;
+        let before = rig.count("invitations").await;
+        rig.delivery.failing(true);
+        let outcome = rig
+            .invite(&oa, Some(rig.team()), "lost@example.test", Role::Member)
+            .await;
+        assert_eq!(outcome.unwrap_err(), OnboardingError::DeliveryFailed);
+        assert_eq!(
+            rig.count("invitations").await,
+            before,
+            "no invitation survives"
+        );
+        assert!(rig.delivery.sent().is_empty());
+        assert_eq!(rig.audits("invitation.undelivered").await, 1);
+
+        rig.delivery.failing(false);
+        assert!(
+            rig.invite(&oa, Some(rig.team()), "lost@example.test", Role::Member)
+                .await
+                .is_ok(),
+            "the address can be invited again"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_full_hard_user_limit_refuses_the_claim_through_the_application() {
+    bounded(async {
+        let rig = Rig::new("onb_app_limit").await;
+        let (link, token) = pending_claim(&rig, "full@example.test").await;
+        let seats = rig.user_seats().await;
+        let users = rig.count("users").await;
+        rig.grant_limits(json!({"max_users": seats})).await;
+        assert_eq!(
+            rig.claim(&token).await.unwrap_err(),
+            OnboardingError::LicenseLimit
+        );
+        assert_eq!(rig.count("users").await, users, "no user row");
+        assert_eq!(rig.user_seats().await, seats);
+        assert!(
+            !rig.accepted(link.invitation).await,
+            "the invitation stays pending"
+        );
     })
     .await;
 }

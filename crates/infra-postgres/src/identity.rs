@@ -2092,7 +2092,8 @@ async fn move_scim_and_invitations(
         .map_err(merge_db)?;
     sqlx::query!(
         "UPDATE invitations SET revoked_at = now()
-          WHERE user_id = $1 AND accepted_at IS NULL AND revoked_at IS NULL",
+          WHERE email = (SELECT lower(email) FROM users WHERE id = $1)
+            AND accepted_at IS NULL AND revoked_at IS NULL",
         from
     )
     .execute(&mut *conn)

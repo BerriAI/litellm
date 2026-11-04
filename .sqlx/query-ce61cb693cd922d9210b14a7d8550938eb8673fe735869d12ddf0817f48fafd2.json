@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, user_id, (revoked_at IS NOT NULL) AS \"revoked!\" FROM invitations\n                WHERE id = ANY($1) ORDER BY id",
+  "query": "SELECT id, (revoked_at IS NOT NULL) AS \"revoked!\" FROM invitations\n                WHERE id = ANY($1) ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -10,11 +10,6 @@
       },
       {
         "ordinal": 1,
-        "name": "user_id",
-        "type_info": "Uuid"
-      },
-      {
-        "ordinal": 2,
         "name": "revoked!",
         "type_info": "Bool"
       }
@@ -26,9 +21,8 @@
     },
     "nullable": [
       false,
-      true,
       null
     ]
   },
-  "hash": "c0275871aa5f780f22974afeb8bd8ea4b95d6ee54a360cb3fb051b1f5e723d09"
+  "hash": "ce61cb693cd922d9210b14a7d8550938eb8673fe735869d12ddf0817f48fafd2"
 }

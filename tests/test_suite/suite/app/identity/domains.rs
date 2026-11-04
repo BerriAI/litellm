@@ -1555,9 +1555,10 @@ impl Rig {
         for (id, accepted) in [(scim.pending, false), (scim.accepted, true)] {
             let token = id.to_string();
             sqlx::query!(
-                "INSERT INTO invitations (id, org_id, team_id, user_id, role, token_sha256,
+                "INSERT INTO invitations (id, org_id, team_id, email, role, token_sha256,
                                           expires_at, accepted_at, created_by)
-                 VALUES ($1, $2, $3, $4, 'member', sha256($5), now() + interval '1 day',
+                 VALUES ($1, $2, $3, (SELECT lower(email) FROM users WHERE id = $4), 'member',
+                         sha256($5), now() + interval '1 day',
                          CASE WHEN $6 THEN now() END, 'test')",
                 to_uuid(id),
                 to_uuid(self.fx.org.ulid()),
@@ -1604,7 +1605,7 @@ impl Rig {
         );
         assert!(members.iter().all(|m| Ulid::from(m.user_id) == into.ulid()));
         let invitations = sqlx::query!(
-            r#"SELECT id, user_id, (revoked_at IS NOT NULL) AS "revoked!" FROM invitations
+            r#"SELECT id, (revoked_at IS NOT NULL) AS "revoked!" FROM invitations
                 WHERE id = ANY($1) ORDER BY id"#,
             &[to_uuid(scim.pending), to_uuid(scim.accepted)][..]
         )
@@ -1616,11 +1617,6 @@ impl Rig {
             assert_eq!(
                 row.revoked, pending,
                 "only the pending invitation is voided"
-            );
-            assert_ne!(
-                Ulid::from(row.user_id.unwrap()),
-                into.ulid(),
-                "never re-pointed to the survivor"
             );
         }
     }

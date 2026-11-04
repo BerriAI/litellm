@@ -1276,6 +1276,14 @@ pub trait InvitationRepo: Send + Sync {
         org: OrgId,
     ) -> impl Future<Output = Result<Vec<InvitationRow>, IdentityRepoError>> + Send;
 
+    /// Removes a pending invitation whose link could not be delivered, so it can never be
+    /// claimed; `NotFound` when it is not pending.
+    fn discard(
+        &self,
+        audit: &AuditEntry,
+        id: InvitationId,
+    ) -> impl Future<Output = Result<(), IdentityRepoError>> + Send;
+
     /// Voids a pending invitation; `NotFound` when it is not pending.
     fn revoke(
         &self,
@@ -1305,4 +1313,20 @@ pub trait InvitationRepo: Send + Sync {
         phc: &str,
         limit: &LimitContext,
     ) -> impl Future<Output = Result<(), ClaimError>> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DeliveryError {
+    #[error("the invitation could not be delivered: {0}")]
+    Failed(String),
+}
+
+/// Sends an invitation link to the invited address and nowhere else (design §8.23.23). The link
+/// carries the claim token, so it is a secret: it is never returned to the inviter, logged or stored.
+pub trait InvitationDelivery: Send + Sync {
+    fn deliver(
+        &self,
+        email: &str,
+        link: SecretValue,
+    ) -> impl Future<Output = Result<(), DeliveryError>> + Send;
 }
