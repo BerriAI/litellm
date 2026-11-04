@@ -295,17 +295,15 @@ impl<W: SsoWebhookClient> Rig<W> {
         .unwrap();
     }
 
-    async fn invite(&self, user: UserId, expires_in: &str) {
-        let token = Ulid::new().to_string();
+    /// Links `user` to `provider` under `subject`.
+    async fn link(&self, user: UserId, provider: IdentityProviderId, subject: &str) {
         sqlx::query!(
-            "INSERT INTO invitations (id, org_id, team_id, user_id, role, token_sha256, expires_at, created_by)
-             VALUES ($1, $2, $3, $4, 'member', sha256($5), now() + $6::text::interval, 'test')",
+            "INSERT INTO user_identities (id, user_id, provider_id, subject, channel, linked_by)
+             VALUES ($1, $2, $3, $4, 'platform_oidc', 'test')",
             to_uuid(Ulid::new()),
-            to_uuid(self.org().ulid()),
-            to_uuid(self.team().ulid()),
             to_uuid(user.ulid()),
-            token.as_bytes(),
-            expires_in
+            to_uuid(provider.ulid()),
+            subject
         )
         .execute(&self.fx.h.pool)
         .await
@@ -644,141 +642,6 @@ async fn same_email_from_second_provider_is_not_linked() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn invited_user_is_linked_on_first_login() {
-    bounded(async {
-        let rig = rig("login_invited").await;
-        let provider = rig.platform_oidc().await;
-        let invited = rig.fx.h.user("bob@example.test", None).await;
-        rig.invite(invited, "1 day").await;
-        let users = rig.users().await;
-
-        let session = rig
-            .ok(assertion(provider, "bob-sub", "Bob@Example.test", true, &[]))
-            .await;
-
-        assert_eq!(rig.users().await, users, "the pre-created user is linked, not duplicated");
-        let linked = sqlx::query_scalar!(
-            "SELECT user_id FROM user_identities WHERE provider_id = $1 AND subject = 'bob-sub'",
-            to_uuid(provider.ulid())
-        )
-        .fetch_one(&rig.fx.h.pool)
-        .await
-        .unwrap();
-        assert_eq!(linked, to_uuid(invited.ulid()));
-        let accepted = sqlx::query_scalar!(
-            r#"SELECT count(*) AS "n!" FROM invitations WHERE user_id = $1 AND accepted_at IS NOT NULL"#,
-            to_uuid(invited.ulid())
-        )
-        .fetch_one(&rig.fx.h.pool)
-        .await
-        .unwrap();
-        assert_eq!(accepted, 1);
-        assert_eq!(
-            rig.memberships(invited).await,
-            vec![("member".to_owned(), Some(rig.team().ulid()), false)],
-            "the invitation's own membership, not one owned by the provider"
-        );
-        assert!(rig.authenticate(&session).await.is_ok());
-        assert_eq!(rig.audits("identity.link").await, 1);
-
-        let reuse = rig
-            .complete(assertion(provider, "mallory-sub", "bob@example.test", true, &[]))
-            .await;
-        assert_eq!(reuse, Err(LoginFailure::EmailInUse), "a used invitation links nobody else");
-    })
-    .await;
-}
-
-#[tokio::test]
-#[serial_test::serial(pg_heavy)]
-async fn invitation_needs_trusted_email_and_must_be_live() {
-    bounded(async {
-        let rig = rig("login_invitation_gates").await;
-        let provider = rig.platform_oidc().await;
-        let untrusted = rig.fx.h.user("carol@example.test", None).await;
-        let expired = rig.fx.h.user("dave@example.test", None).await;
-        rig.invite(untrusted, "1 day").await;
-        rig.invite(expired, "-1 hour").await;
-        let identities = rig.identities().await;
-
-        let unverified = rig
-            .complete(assertion(provider, "c", "carol@example.test", false, &[]))
-            .await;
-        let late = rig
-            .complete(assertion(provider, "d", "dave@example.test", true, &[]))
-            .await;
-
-        assert!(
-            unverified.is_ok(),
-            "an untrusted e-mail gets a placeholder user"
-        );
-        assert_eq!(late, Err(LoginFailure::EmailInUse));
-        assert_eq!(rig.identities().await, identities + 1);
-        let carol_links = sqlx::query_scalar!(
-            r#"SELECT count(*) AS "n!" FROM user_identities WHERE user_id = $1"#,
-            to_uuid(untrusted.ulid())
-        )
-        .fetch_one(&rig.fx.h.pool)
-        .await
-        .unwrap();
-        assert_eq!(carol_links, 0, "the invited user is not linked");
-        let accepted = sqlx::query_scalar!(
-            r#"SELECT count(*) AS "n!" FROM invitations WHERE accepted_at IS NOT NULL"#
-        )
-        .fetch_one(&rig.fx.h.pool)
-        .await
-        .unwrap();
-        assert_eq!(accepted, 0);
-    })
-    .await;
-}
-
-#[tokio::test]
-#[serial_test::serial(pg_heavy)]
-async fn one_invitation_is_used_once_under_concurrency() {
-    bounded(async {
-        let rig = rig("login_invitation_race").await;
-        let provider = rig.platform_oidc().await;
-        let invited = rig.fx.h.user("erin@example.test", None).await;
-        rig.invite(invited, "1 day").await;
-        let users = rig.users().await;
-
-        let results = join_all((0..4).map(|n| {
-            rig.complete(assertion(
-                provider,
-                &format!("racer-{n}"),
-                "erin@example.test",
-                true,
-                &[],
-            ))
-        }))
-        .await;
-
-        let wins = results.iter().filter(|r| r.is_ok()).count();
-        assert_eq!(wins, 1, "{results:?}");
-        assert!(
-            results
-                .iter()
-                .filter_map(|r| r.as_ref().err())
-                .all(|e| *e == LoginFailure::EmailInUse),
-            "{results:?}"
-        );
-        assert_eq!(rig.users().await, users);
-        let links = sqlx::query_scalar!(
-            r#"SELECT count(*) AS "n!" FROM user_identities WHERE user_id = $1"#,
-            to_uuid(invited.ulid())
-        )
-        .fetch_one(&rig.fx.h.pool)
-        .await
-        .unwrap();
-        assert_eq!(links, 1);
-        assert_eq!(rig.memberships(invited).await.len(), 1);
-    })
-    .await;
-}
-
-#[tokio::test]
-#[serial_test::serial(pg_heavy)]
 async fn concurrent_first_logins_create_one_user_and_one_link() {
     bounded(async {
         let rig = rig("login_first_race").await;
@@ -982,7 +845,7 @@ async fn manual_platform_role_is_never_touched_by_sync() {
             .h
             .user("ivy@example.test", Some(Role::PlatformViewer))
             .await;
-        rig.invite(manual, "1 day").await;
+        rig.link(manual, provider, "s1").await;
 
         rig.ok(assertion(
             provider,
@@ -1359,7 +1222,6 @@ async fn untrusted_email_never_takes_a_users_email() {
         let rig = rig("login_untrusted_email").await;
         let provider = rig.platform_oidc().await;
         let bob = rig.fx.h.user("bob@example.test", None).await;
-        rig.invite(bob, "1 day").await;
         let users = rig.users().await;
 
         let squat = rig
@@ -1404,7 +1266,7 @@ async fn untrusted_email_never_takes_a_users_email() {
         assert_eq!(accepted, 0);
 
         let owner = rig
-            .ok(assertion(
+            .complete(assertion(
                 provider,
                 "bob-sub",
                 "bob@example.test",
@@ -1412,6 +1274,11 @@ async fn untrusted_email_never_takes_a_users_email() {
                 &[],
             ))
             .await;
+        assert_eq!(
+            owner,
+            Err(LoginFailure::EmailInUse),
+            "an address is never linked to an existing user by e-mail"
+        );
         let dana = rig
             .ok(assertion(
                 provider,
@@ -1422,19 +1289,8 @@ async fn untrusted_email_never_takes_a_users_email() {
             ))
             .await;
 
-        assert!(rig.authenticate(&owner).await.is_ok());
         assert!(rig.authenticate(&dana).await.is_ok());
-        let linked =
-            sqlx::query_scalar!("SELECT user_id FROM user_identities WHERE subject = 'bob-sub'")
-                .fetch_one(&rig.fx.h.pool)
-                .await
-                .unwrap();
-        assert_eq!(
-            linked,
-            to_uuid(bob.ulid()),
-            "the owner is linked through the invitation"
-        );
-        assert_eq!(rig.memberships(bob).await.len(), 1);
+        assert!(rig.memberships(bob).await.is_empty());
     })
     .await;
 }

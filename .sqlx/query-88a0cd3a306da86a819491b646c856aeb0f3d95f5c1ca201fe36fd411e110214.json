@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT token_sha256, email, user_id FROM invitations WHERE id = $1",
+  "query": "SELECT token_sha256, email FROM invitations WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -12,11 +12,6 @@
         "ordinal": 1,
         "name": "email",
         "type_info": "Text"
-      },
-      {
-        "ordinal": 2,
-        "name": "user_id",
-        "type_info": "Uuid"
       }
     ],
     "parameters": {
@@ -26,9 +21,8 @@
     },
     "nullable": [
       false,
-      true,
-      true
+      false
     ]
   },
-  "hash": "1774e150f21cc23b820515c930af5c7c2cac3f9070d374c1a509bdd07eb8f9b6"
+  "hash": "88a0cd3a306da86a819491b646c856aeb0f3d95f5c1ca201fe36fd411e110214"
 }

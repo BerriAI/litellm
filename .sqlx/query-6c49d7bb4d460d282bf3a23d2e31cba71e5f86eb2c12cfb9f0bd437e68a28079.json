@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO invitations (id, org_id, team_id, email, role, token_sha256,\n                                          expires_at, accepted_at, created_by)\n                 VALUES ($1, $2, $3, (SELECT lower(email) FROM users WHERE id = $4), 'member',\n                         sha256($5), now() + interval '1 day',\n                         CASE WHEN $6 THEN now() END, 'test')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6c49d7bb4d460d282bf3a23d2e31cba71e5f86eb2c12cfb9f0bd437e68a28079"
+}

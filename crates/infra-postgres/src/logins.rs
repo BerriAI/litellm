@@ -6,13 +6,9 @@ use std::collections::BTreeSet;
 use std::str::FromStr;
 
 use litellm_domain::authz::{Role, RoleGrant, RoleScope};
-use litellm_domain::identity::login::{
-    InvitationMatch, LinkedUser, LoginPlan, UserStatus, email_domain_of,
-};
+use litellm_domain::identity::login::{LinkedUser, LoginPlan, UserStatus, email_domain_of};
 use litellm_domain::identity::mapping::{GrantTarget, RoleDiff};
-use litellm_domain::ids::{
-    IdentityProviderId, InvitationId, MembershipId, OrgId, ProjectId, TeamId, UserId,
-};
+use litellm_domain::ids::{IdentityProviderId, MembershipId, OrgId, ProjectId, TeamId, UserId};
 use litellm_ports::config::ConfigScope;
 use litellm_ports::identity::{
     AppliedPlan, IdentityRepoError, LocalCredential, LoginApplied, LoginLookup, LoginRepo,
@@ -284,14 +280,7 @@ impl PgLoginRepo {
             None => None,
         };
         let Some(row) = linked else {
-            let invitation = match email {
-                Some(email) => self.pending_invitation(provider, email).await?,
-                None => None,
-            };
             return Ok(LoginLookup {
-                invitation: invitation.map(|i| i.0),
-                invitation_id: invitation.map(|i| i.1),
-                user_is_platform_admin: invitation.is_some_and(|i| i.2),
                 verified_domain_org,
                 ..LoginLookup::default()
             });
@@ -350,41 +339,6 @@ impl PgLoginRepo {
         .collect()
     }
 
-    /// The newest pending invitation of the live, active user whose e-mail is `email`, unless
-    /// that user already has an identity at `provider`; with the invited user's platform_admin
-    /// flag.
-    async fn pending_invitation(
-        &self,
-        provider: IdentityProviderId,
-        email: &str,
-    ) -> Result<Option<(InvitationMatch, InvitationId, bool)>, IdentityRepoError> {
-        let row = sqlx::query!(
-            r#"SELECT i.id, u.id AS "user_id!", i.org_id, u.home_org_id, u.platform_role
-                 FROM invitations i JOIN users u ON u.id = i.user_id
-                WHERE lower(u.email) = $1 AND u.deleted_at IS NULL AND u.status = 'active'
-                  AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > now()
-                  AND NOT EXISTS (SELECT 1 FROM user_identities x
-                                   WHERE x.user_id = u.id AND x.provider_id = $2)
-                ORDER BY i.created_at DESC, i.id DESC LIMIT 1"#,
-            email,
-            to_uuid(provider.ulid())
-        )
-        .fetch_optional(&self.auth)
-        .await
-        .map_err(persistence)?;
-        Ok(row.map(|r| {
-            (
-                InvitationMatch {
-                    user: UserId::new(from_uuid(r.user_id)),
-                    org: OrgId::new(from_uuid(r.org_id)),
-                    user_home_org: r.home_org_id.map(|o| OrgId::new(from_uuid(o))),
-                },
-                InvitationId::new(from_uuid(r.id)),
-                r.platform_role.as_deref() == Some(Role::PlatformAdmin.name()),
-            )
-        }))
-    }
-
     async fn apply(
         &self,
         audit: &AuditEntry,
@@ -398,9 +352,8 @@ impl PgLoginRepo {
                 touch_existing(&mut tx, plan, user).await?;
                 (user, false)
             }
-            LoginPlan::LinkInvited(user) => {
-                link_invited(&mut tx, audit, plan, user, &mut touched).await?;
-                (user, false)
+            LoginPlan::LinkInvited(_) => {
+                return Err(db("linking a user through an invitation is not offered"));
             }
             LoginPlan::JitPlatform => {
                 create_jit_user(&mut tx, audit, plan, None).await?;
@@ -621,90 +574,6 @@ async fn create_jit_user(
         .await
         .map_err(db)?;
     count_license(conn, audit, plan.limit.as_ref()).await
-}
-
-async fn link_invited(
-    conn: &mut PgConnection,
-    audit: &AuditEntry,
-    plan: &AppliedPlan,
-    user: UserId,
-    touched: &mut BTreeSet<OrgId>,
-) -> Result<(), LoginRepoError> {
-    let (Some(invitation), Some(email)) = (plan.invitation, plan.email.as_deref()) else {
-        return Err(db(
-            "linking an invited user needs the invitation and e-mail",
-        ));
-    };
-    let state = sqlx::query_scalar!(
-        "SELECT status FROM users
-          WHERE id = $1 AND deleted_at IS NULL AND lower(email) = $2 FOR UPDATE",
-        to_uuid(user.ulid()),
-        email
-    )
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(db)?;
-    if state.as_deref() != Some("active") {
-        return Err(LoginRepoError::Raced);
-    }
-    let accepted = sqlx::query!(
-        "UPDATE invitations SET accepted_at = now()
-          WHERE id = $1 AND user_id = $2 AND accepted_at IS NULL AND revoked_at IS NULL
-            AND expires_at > now()
-        RETURNING org_id, team_id, role",
-        to_uuid(invitation.ulid()),
-        to_uuid(user.ulid())
-    )
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(db)?
-    .ok_or(LoginRepoError::Raced)?;
-    let had_controlled = sqlx::query_scalar!(
-        r#"SELECT EXISTS (SELECT 1 FROM user_identities
-                           WHERE user_id = $1
-                             AND channel IN ('saml','org_idp','scim','jwt','custom_sso')) AS "had!""#,
-        to_uuid(user.ulid())
-    )
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(db)?;
-    let membership = plan
-        .ids
-        .memberships
-        .last()
-        .ok_or_else(|| db("no membership id for the invitation"))?;
-    sqlx::query!(
-        "INSERT INTO memberships (id, user_id, org_id, team_id, role) VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT DO NOTHING",
-        to_uuid(membership.ulid()),
-        to_uuid(user.ulid()),
-        accepted.org_id,
-        accepted.team_id,
-        accepted.role
-    )
-    .execute(&mut *conn)
-    .await
-    .map_err(db)?;
-    let org = OrgId::new(from_uuid(accepted.org_id));
-    touched.insert(org);
-    insert_identity(conn, plan, user).await?;
-    let details = json!({
-        "provider": plan.provider.to_string(),
-        "channel": plan.channel.name(),
-        "invitation": invitation.to_string(),
-    });
-    let what = Audited {
-        action: "identity.link",
-        target_kind: "user",
-        target_id: user.to_string(),
-        org: Some(org),
-        team: None,
-    };
-    write_audit_details(conn, audit, what, &details)
-        .await
-        .map_err(db)?;
-    let counts = plan.channel.controlled() && !had_controlled;
-    count_license(conn, audit, plan.limit.as_ref().filter(|_| counts)).await
 }
 
 /// Applies `plan.diff` to what the provider granted: removals first, then additions that never

@@ -473,6 +473,7 @@ mod network_session_tokens {
             "alice@localhost",
             "alice@1.2.3.4",
             "alice@example.com.",
+            "j\u{fc}rgen@example.com",
         ] {
             assert_eq!(
                 invite_email(malformed),

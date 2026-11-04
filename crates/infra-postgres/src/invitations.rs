@@ -96,13 +96,13 @@ async fn select_rows(
 ) -> Result<Vec<InvitationRow>, IdentityRepoError> {
     sqlx::query_as!(
         RawInvitation,
-        r#"SELECT i.id, i.org_id, i.team_id, coalesce(i.email, u.email) AS "email!", i.role,
+        r#"SELECT i.id, i.org_id, i.team_id, i.email, i.role,
                   (extract(epoch from i.expires_at) * 1000000)::bigint AS "expires_us!",
                   (extract(epoch from i.accepted_at) * 1000000)::bigint AS "accepted_us?",
                   (extract(epoch from i.revoked_at) * 1000000)::bigint AS "revoked_us?",
                   i.created_by,
                   (extract(epoch from i.created_at) * 1000000)::bigint AS "created_us!"
-             FROM invitations i LEFT JOIN users u ON u.id = i.user_id
+             FROM invitations i
             WHERE ($1::uuid IS NULL OR i.id = $1) AND ($2::uuid IS NULL OR i.org_id = $2)
               AND ($3::bytea IS NULL OR i.token_sha256 = $3)
             ORDER BY i.created_at DESC, i.id DESC"#,
@@ -165,9 +165,21 @@ async fn require_live_parents(
     .ok_or(IdentityRepoError::NotFound)
 }
 
-fn role_team_check(e: sqlx::Error) -> IdentityRepoError {
-    match e.as_database_error().map(|d| d.is_check_violation()) {
-        Some(true) => IdentityRepoError::Invalid("role and team do not agree".to_owned()),
+fn invitation_write_error(e: sqlx::Error) -> IdentityRepoError {
+    let violated = e
+        .as_database_error()
+        .filter(|d| d.is_check_violation())
+        .and_then(|d| d.constraint());
+    match violated {
+        Some("invitations_check") => {
+            IdentityRepoError::Invalid("role and team do not agree".to_owned())
+        }
+        Some("invitations_role_check") => {
+            IdentityRepoError::Invalid("role cannot be granted by an invitation".to_owned())
+        }
+        Some("invitations_email_check") => {
+            IdentityRepoError::Invalid("address is not normalized".to_owned())
+        }
         _ => persistence(e),
     }
 }
@@ -178,6 +190,11 @@ impl InvitationRepo for PgInvitationRepo {
         audit: &AuditEntry,
         new: &NewInvitation,
     ) -> Result<InvitationId, IdentityRepoError> {
+        if !new.email.is_ascii() || new.email != new.email.to_ascii_lowercase() {
+            return Err(IdentityRepoError::Invalid(
+                "address is not normalized".to_owned(),
+            ));
+        }
         let mut tx = self.admin.begin().await.map_err(persistence)?;
         require_live_parents(
             &mut tx,
@@ -201,7 +218,7 @@ impl InvitationRepo for PgInvitationRepo {
         )
         .execute(&mut *tx)
         .await
-        .map_err(role_team_check)?;
+        .map_err(invitation_write_error)?;
         let details = json!({"role": new.role.name()});
         audit_invitation(
             &mut tx,
@@ -265,6 +282,30 @@ impl InvitationRepo for PgInvitationRepo {
         tx.commit().await.map_err(persistence)
     }
 
+    async fn discard(&self, audit: &AuditEntry, id: InvitationId) -> Result<(), IdentityRepoError> {
+        let mut tx = self.admin.begin().await.map_err(persistence)?;
+        let removed = sqlx::query!(
+            "DELETE FROM invitations
+              WHERE id = $1 AND accepted_at IS NULL AND revoked_at IS NULL
+            RETURNING org_id, team_id",
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(IdentityRepoError::NotFound)?;
+        audit_invitation(
+            &mut tx,
+            audit,
+            "invitation.undelivered",
+            (id, org_id(removed.org_id), removed.team_id.map(team_id)),
+            &json!({}),
+        )
+        .await
+        .map_err(persistence)?;
+        tx.commit().await.map_err(persistence)
+    }
+
     async fn update(
         &self,
         audit: &AuditEntry,
@@ -285,7 +326,7 @@ impl InvitationRepo for PgInvitationRepo {
         )
         .fetch_optional(&mut *tx)
         .await
-        .map_err(role_team_check)?
+        .map_err(invitation_write_error)?
         .ok_or(IdentityRepoError::NotFound)?;
         let details = json!({"role": role.name()});
         audit_invitation(
@@ -379,7 +420,7 @@ async fn accept(
     let row = sqlx::query!(
         r#"UPDATE invitations
               SET accepted_at = timestamptz 'epoch' + $2::bigint * interval '1 microsecond'
-            WHERE id = $1 AND user_id IS NULL AND email IS NOT NULL
+            WHERE id = $1
               AND accepted_at IS NULL AND revoked_at IS NULL
               AND expires_at > timestamptz 'epoch' + $2::bigint * interval '1 microsecond'
               AND EXISTS (SELECT 1 FROM organizations o

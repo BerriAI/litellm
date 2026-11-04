@@ -29,7 +29,7 @@ use litellm_domain::license::limits::LimitPoint;
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::identity::{
     BreachedPasswords, ClaimError, IdentityRepo, IdentityRepoError, InvitationClaim,
-    InvitationRepo, InvitationRow, LoginRepo, NewInvitation, PasswordHasher,
+    InvitationDelivery, InvitationRepo, InvitationRow, LoginRepo, NewInvitation, PasswordHasher,
 };
 use litellm_ports::license::LimitContext;
 use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
@@ -89,6 +89,8 @@ pub enum OnboardingError {
     Breached,
     #[error("the licensed number of users is exceeded")]
     LicenseLimit,
+    #[error("the invitation could not be delivered")]
+    DeliveryFailed,
     #[error("onboarding is unavailable")]
     Unavailable,
 }
@@ -127,12 +129,16 @@ pub struct InviteRequest {
     pub role: Role,
 }
 
-/// Where the invitee goes next. `url` carries the link token (or leads to the organization's
-/// sign-in), so it is a secret and never printed.
+/// What the inviter learns about the invitation just created. The link carrying the claim token
+/// is delivered to the invited address only and is never part of this answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InvitationLink {
+pub struct InvitationCreated {
     pub invitation: InvitationId,
-    pub url: SecretValue,
+    pub org: OrgId,
+    pub team: Option<TeamId>,
+    pub role: Role,
+    pub email: String,
+    pub expires_at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,8 +184,9 @@ fn open(key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Everything onboarding needs; built once at startup.
-pub struct Onboarding<R, T, L, H, B, S, C, I, G, K> {
+pub struct Onboarding<R, T, L, H, B, S, C, I, G, K, D> {
     pub invitations: R,
+    pub delivery: D,
     pub tenancy: T,
     pub hasher: H,
     pub breached: B,
@@ -191,8 +198,9 @@ pub struct Onboarding<R, T, L, H, B, S, C, I, G, K> {
     pub public_base_url: Url,
 }
 
-impl<R, T, L, H, B, S, C, I, G, K> Onboarding<R, T, L, H, B, S, C, I, G, K>
+impl<R, T, L, H, B, S, C, I, G, K, D> Onboarding<R, T, L, H, B, S, C, I, G, K, D>
 where
+    D: InvitationDelivery,
     R: InvitationRepo,
     T: TenancyRepo,
     L: LoginRepo,
@@ -206,13 +214,16 @@ where
 {
     /// Invites `req.email` into the organization or team with `req.role`. The organization and
     /// team come from the database, the actor must write invitations there and may grant only
-    /// roles up to their own. Returns the link to hand to the invitee: the onboarding page for a
-    /// password account, the organization's sign-in when it enforces single sign-on.
+    /// roles up to their own. The link (the onboarding page, or the organization's sign-in when it
+    /// enforces single sign-on) goes to the invited address through the delivery port and nowhere
+    /// else; when delivery fails the invitation is removed again and the call fails. The address is
+    /// stored as given after lowercasing: a plus-address is a different address.
+    /// Whether the address belongs to an account is not looked at.
     pub async fn invite(
         &self,
         actor: &Actor,
         req: InviteRequest,
-    ) -> Result<InvitationLink, OnboardingError> {
+    ) -> Result<InvitationCreated, OnboardingError> {
         let target = self.write_target(actor, req.org, req.team).await?;
         if !invitable_role(req.role) {
             return Err(OnboardingError::InvalidRole);
@@ -233,16 +244,34 @@ where
             token_sha256: token_hash(&token).0,
             expires_at: now.checked_add(INVITATION_TTL).map_err(unavailable)?,
         };
+        let link = match sign_in {
+            Some(url) => url,
+            None => self.page_url("invite", &token)?,
+        };
         let invitation = self
             .invitations
             .create(&audit_entry(actor, EventId::new(self.ids.ulid())), &new)
             .await
             .map_err(repo_error)?;
-        let url = match sign_in {
-            Some(url) => url,
-            None => self.page_url("invite", &token)?,
-        };
-        Ok(InvitationLink { invitation, url })
+        if let Err(error) = self.delivery.deliver(&new.email, link).await {
+            tracing::error!(%error, invitation = %invitation, "invitation delivery failed; removing the invitation");
+            self.invitations
+                .discard(
+                    &audit_entry(actor, EventId::new(self.ids.ulid())),
+                    invitation,
+                )
+                .await
+                .map_err(unavailable)?;
+            return Err(OnboardingError::DeliveryFailed);
+        }
+        Ok(InvitationCreated {
+            invitation,
+            org: new.org,
+            team: new.team,
+            role: new.role,
+            email: new.email,
+            expires_at: new.expires_at,
+        })
     }
 
     /// Trades an invitation link token for an onboarding token valid for 15 minutes. The link
@@ -274,7 +303,9 @@ where
     /// the password (policy and breach check apply), grants the invited membership and starts a
     /// session. An address that already belongs to an account is `AccountExists`; the account
     /// is never touched. The session id and CSRF token are drawn fresh, so nothing a browser
-    /// presented before is carried over. The invitation is judged as it was created: the current rights of
+    /// presented before is carried over. Holding the link proves control of the
+    /// address only for the one who received it, so the new account has no identity link and its
+    /// address counts as unverified for every single sign-on decision. The invitation is judged as it was created: the current rights of
     /// the administrator who issued it are not checked again (accepted by design), but the
     /// organization and team it names must still be live.
     pub async fn claim(
@@ -452,7 +483,7 @@ where
             .sessions
             .directory()
             .org_policy(org)
-            .ok_or(OnboardingError::Unavailable)?;
+            .ok_or(OnboardingError::InvalidToken)?;
         if policy.sso_enforced {
             return Err(OnboardingError::PolicyRequiresSso);
         }

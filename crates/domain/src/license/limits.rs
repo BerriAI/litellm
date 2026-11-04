@@ -83,10 +83,10 @@ impl LimitPoint {
             | Self::ControlledJit
             | Self::JwtUpsert
             | Self::NewControlledLink
+            | Self::InviteUser
             | Self::CreateTeamScim
             | Self::AutoRouterCreate { .. } => true,
             Self::AdminCreateUser
-            | Self::InviteUser
             | Self::PlatformOidcJit
             | Self::CreateOrg
             | Self::CreateTeamAdmin => false,

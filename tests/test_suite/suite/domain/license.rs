@@ -1244,19 +1244,19 @@ fn fallback_precedence_with_mixed_candidates() {
     assert!(srl_flag(&[older_not_yet, pending_srl]));
 }
 
-const HARD: [LimitPoint; 7] = [
+const HARD: [LimitPoint; 8] = [
     LimitPoint::ScimProvision,
     LimitPoint::ScimReactivate,
     LimitPoint::ScimBulk,
     LimitPoint::ControlledJit,
     LimitPoint::JwtUpsert,
     LimitPoint::NewControlledLink,
+    LimitPoint::InviteUser,
     LimitPoint::CreateTeamScim,
 ];
 
-const SOFT: [LimitPoint; 5] = [
+const SOFT: [LimitPoint; 4] = [
     LimitPoint::AdminCreateUser,
-    LimitPoint::InviteUser,
     LimitPoint::PlatformOidcJit,
     LimitPoint::CreateOrg,
     LimitPoint::CreateTeamAdmin,
