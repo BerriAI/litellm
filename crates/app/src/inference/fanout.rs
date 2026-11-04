@@ -6,6 +6,7 @@
 
 use std::num::NonZeroU32;
 use std::ops::Range;
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::billing::{OperationKey, SettleItem};
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{DeploymentView, ProviderId, UpstreamError};
+use rust_decimal::Decimal;
 use tokio_util::sync::CancellationToken;
 
 use super::CallEndpoint;
@@ -398,6 +400,19 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         ran
     }
 
+    /// Notes what the billed parts of a call that is about to fail came to, for the request
+    /// metrics.
+    fn remember_spent(f: &Frozen<E>, items: &[SettleItem], usage: &Usage) {
+        let cost = items.iter().fold(Decimal::ZERO, |sum, item| {
+            sum.checked_add(item.cost.total.amount())
+                .unwrap_or(Decimal::MAX)
+        });
+        let mut spent = f.spent.lock().unwrap_or_else(PoisonError::into_inner);
+        spent.tokens_in = usage.input_uncached.saturating_add(usage.cache_read);
+        spent.tokens_out = usage.output_text.saturating_add(usage.output_reasoning);
+        spent.cost = cost;
+    }
+
     /// Settles the attempt on its items and says how it ended.
     async fn conclude(
         &self,
@@ -409,9 +424,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         ran: Ran<E::Resp>,
     ) -> Result<AttemptEnd<E>, AppError> {
         let Some(error) = ran.first_error.clone() else {
-            return self.succeeded(ranges, routed, root, items, ran).await;
+            return self.succeeded(f, ranges, routed, root, items, ran).await;
         };
         let deployment = routed.deployment.id;
+        Self::remember_spent(f, &items, &ran.usage);
         self.settle_parts(routed.ticket, items, ran.tokens).await;
         if ran.plugin_halted {
             return f.chain.await_during().await.map_or_else(
@@ -429,6 +445,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// was never started (the client left) or the parts do not line up.
     async fn succeeded(
         &self,
+        f: &Frozen<E>,
         ranges: Vec<Range<usize>>,
         routed: Routed<'_, E>,
         root: Admitted,
@@ -460,10 +477,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             })
             .collect();
         let Some(parts) = done else {
+            Self::remember_spent(f, &items, &usage);
             self.settle_parts(ticket, items, tokens).await;
             return Err(AppError::Cancelled);
         };
         let Some(response) = E::merge(parts) else {
+            Self::remember_spent(f, &items, &usage);
             self.settle_parts(ticket, items, tokens).await;
             return Err(AppError::Upstream(malformed()));
         };

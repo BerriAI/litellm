@@ -9,8 +9,16 @@ use std::sync::atomic::Ordering;
 use litellm_domain::usage::Usage;
 use rust_decimal::prelude::ToPrimitive;
 
-use super::rig::{Rig, chat};
-use super::stream::{all_frames, body_of, streamed, stubbed};
+use std::time::Duration;
+
+use litellm_domain::admission::models::ModelGroupKind;
+use litellm_domain::router::affinity::AffinityMode;
+use litellm_domain::router::policy::AffinityPolicy;
+use serde_json::json;
+
+use super::rig::{Rig, STUB, Scripted, chat, closed_base, delta};
+use super::stream::{all_frames, body_of, quick, streamed, stubbed};
+use super::success::PRICED_MODEL;
 use super::success::expected_cost;
 use crate::app::admission::e2e::Setup;
 use crate::support::bounded;
@@ -176,6 +184,179 @@ async fn a_stream_adds_its_first_token_time_and_counts_once() {
             "{text}"
         );
         assert_eq!(rig.stub.calls.load(Ordering::SeqCst), 1);
+        rig.close().await;
+    })
+    .await;
+}
+
+/// The rendered registry once it holds a series that starts with `series`; the stream tasks
+/// record their request after the client's stream has ended.
+pub(super) async fn wait_for_series(rig: &Rig, series: &str) -> String {
+    for _ in 0..200 {
+        let text = rig.metrics.render();
+        if has_series(&text, series) {
+            return text;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    rig.metrics.render()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_client_that_leaves_a_stream_is_cancelled_not_failed() {
+    bounded(async {
+        let mut rig = Rig::open("met_stream_left", Setup::default()).await;
+        stubbed(&mut rig, "metered").await;
+        rig.stub.scripts.lock().unwrap().push_back(vec![
+            delta(json!({"role": "assistant", "content": ""})),
+            delta(json!({"content": "Hello world"})),
+            Scripted::Stall,
+        ]);
+        let inbound = rig.inbound(streamed("metered"), &[]);
+        let cancel = inbound.cancel.clone();
+        let response = rig.pipe.run(inbound).await.unwrap();
+        let body = body_of(response);
+        cancel.cancel();
+        all_frames(body).await;
+        let group = group_labels("metered");
+        let text = wait_for_series(
+            &rig,
+            &format!("litellm_requests_total{{{group},status_class=\"cancelled\"}}"),
+        )
+        .await;
+        assert_eq!(
+            value_of(
+                &text,
+                &format!("litellm_requests_total{{{group},status_class=\"cancelled\"}}")
+            ),
+            1.0,
+            "{text}"
+        );
+        assert!(
+            !has_series(&text, "litellm_request_failures_total{"),
+            "{text}"
+        );
+        assert!(!text.contains("status_class=\"4xx\""), "{text}");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_client_that_leaves_before_dispatch_is_cancelled_not_failed() {
+    bounded(async {
+        let mut rig = Rig::open("met_plain_left", Setup::default()).await;
+        stubbed(&mut rig, "metered").await;
+        let inbound = rig.inbound(chat("metered"), &[]);
+        inbound.cancel.cancel();
+        let outcome = rig.pipe.run(inbound).await;
+        assert!(
+            matches!(outcome, Err(litellm_app::error::AppError::Cancelled)),
+            "{outcome:?}"
+        );
+        let text = rig.metrics.render();
+        let labels = r#"model_group="metered",org="global",protocol="chat",provider="none""#;
+        assert_eq!(
+            value_of(
+                &text,
+                &format!("litellm_requests_total{{{labels},status_class=\"cancelled\"}}")
+            ),
+            1.0,
+            "{text}"
+        );
+        assert!(
+            !has_series(&text, "litellm_request_failures_total{"),
+            "{text}"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn affinity_decisions_are_counted_as_hits_and_misses() {
+    bounded(async {
+        let mut rig = Rig::open("met_affinity", Setup::default()).await;
+        let group = rig
+            .group(
+                "affine",
+                ModelGroupKind::Exact,
+                quick(|routing| {
+                    routing.affinity = Some(AffinityPolicy {
+                        mode: AffinityMode::Key,
+                        ttl_s: 60.try_into().unwrap(),
+                        prefix_messages: 1.try_into().unwrap(),
+                    });
+                }),
+            )
+            .await;
+        rig.deployment(group, STUB, closed_base(), PRICED_MODEL)
+            .await;
+        rig.publish().await;
+        rig.call(chat("affine"), &[]).await.unwrap();
+        let first = rig.metrics.render();
+        let series = series_labels("affine");
+        assert_eq!(
+            value_of(&first, &format!("litellm_affinity_misses_total{series}")),
+            1.0,
+            "{first}"
+        );
+        assert!(
+            !has_series(&first, "litellm_affinity_hits_total{"),
+            "{first}"
+        );
+        rig.call(chat("affine"), &[]).await.unwrap();
+        let second = rig.metrics.render();
+        assert_eq!(
+            value_of(&second, &format!("litellm_affinity_hits_total{series}")),
+            1.0,
+            "{second}"
+        );
+        assert_eq!(
+            value_of(&second, &format!("litellm_affinity_misses_total{series}")),
+            1.0,
+            "{second}"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_cache_hit_is_counted_under_the_provider_of_its_cache_lookup() {
+    bounded(async {
+        let mut rig = Rig::open("met_cache_labels", Setup::default()).await;
+        stubbed(&mut rig, "cached").await;
+        rig.call(chat("cached"), &[]).await.unwrap();
+        rig.cache_reuse
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        rig.call(chat("cached"), &[]).await.unwrap();
+        let text = rig.metrics.render();
+        let series = series_labels("cached");
+        assert_eq!(
+            value_of(&text, &format!("litellm_cache_hits_total{series}")),
+            1.0,
+            "{text}"
+        );
+        assert_eq!(
+            value_of(
+                &text,
+                &format!(
+                    "litellm_requests_total{{{},status_class=\"2xx\"}}",
+                    group_labels("cached")
+                )
+            ),
+            2.0,
+            "both calls are requests of the provider the cache entry names: {text}"
+        );
+        assert!(
+            !text.contains(r#"model_group="cached",org="global",protocol="chat",provider="none""#),
+            "{text}"
+        );
         rig.close().await;
     })
     .await;

@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use litellm_domain::admission::end_user::RequestIdentities;
@@ -93,6 +93,16 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) keepalive: Option<Duration>,
     pub(super) chain: Arc<PluginChain>,
     pub(super) view: Arc<CallContextView>,
+    /// What a failed call had already been billed for, for the request metrics.
+    pub(super) spent: Arc<Mutex<Spent>>,
+}
+
+/// Tokens and cost of the parts of a fan-out that were billed although the call failed.
+#[derive(Default)]
+pub(super) struct Spent {
+    pub(super) tokens_in: u64,
+    pub(super) tokens_out: u64,
+    pub(super) cost: Decimal,
 }
 
 /// What the request metrics need of a run.
@@ -103,6 +113,7 @@ pub(super) struct Observed {
     pub(super) tokens_in: u64,
     pub(super) tokens_out: u64,
     pub(super) cost: Decimal,
+    pub(super) spent: Arc<Mutex<Spent>>,
 }
 
 pub struct CallPipeline<E: CallEndpoint, A: ApiAuthentication> {
@@ -186,10 +197,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         }
         let status_class = match result {
             Ok(_) => StatusClass::Success,
+            Err(AppError::Cancelled) => StatusClass::Cancelled,
             Err(error) if error.is_client_fault() => StatusClass::ClientError,
             Err(_) => StatusClass::ServerError,
         };
         let e2e = started.elapsed();
+        let spent = seen.spent.lock().unwrap_or_else(PoisonError::into_inner);
         self.svc.metrics.request(
             labels,
             &RequestOutcome {
@@ -198,9 +211,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 upstream: seen.upstream,
                 ttft: None,
                 overhead: e2e.saturating_sub(seen.upstream.unwrap_or_default()),
-                tokens_in: seen.tokens_in,
-                tokens_out: seen.tokens_out,
-                cost: seen.cost,
+                tokens_in: seen.tokens_in.saturating_add(spent.tokens_in),
+                tokens_out: seen.tokens_out.saturating_add(spent.tokens_out),
+                cost: seen.cost.checked_add(spent.cost).unwrap_or(Decimal::MAX),
             },
         );
     }
@@ -230,6 +243,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             )
             .await?;
         seen.labels = Some(self.labels(&row, "none"));
+        seen.spent = Arc::clone(&frozen.spent);
         (0..provenance.invalid).for_each(|_| {
             svc.metrics
                 .routing(&self.labels(&row, "none"), RoutingEvent::ProvenanceInvalid);
@@ -327,6 +341,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let policy = call_policy(&settings, &controls);
         let deadline = started + Duration::from_millis(policy.budget_ms);
         let frozen = Frozen {
+            spent: Arc::default(),
             request_id: inbound.request_id,
             identities: identities::<E>(&req, &controls),
             routing: RoutingControls {
@@ -927,6 +942,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         settle_with_retries(&*svc.admission, ticket, vec![item], tokens).await?;
         seen.tokens_in = entry.usage.input_uncached;
         seen.tokens_out = entry.usage.output_text;
+        seen.labels = Some(labels);
         Ok(Cached::Served(CallResponse {
             status: 200,
             headers,

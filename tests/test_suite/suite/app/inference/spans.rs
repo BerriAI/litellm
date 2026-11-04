@@ -8,7 +8,6 @@ use litellm_test_suite::spans::SpanCapture;
 
 use super::rig::{Rig, STUB, chat};
 use super::stream::{all_frames, body_of, streamed, stubbed};
-use super::success::PRICED_MODEL;
 use crate::app::admission::e2e::Setup;
 use crate::support::bounded;
 
@@ -32,7 +31,7 @@ async fn request_admission_attempt_provider_nesting() {
         let call = &cap.closed("provider.call")[0];
         assert_eq!(call["gen_ai.operation.name"], "chat");
         assert_eq!(call["gen_ai.provider.name"], STUB);
-        assert_eq!(call["gen_ai.request.model"], PRICED_MODEL);
+        assert_eq!(call["gen_ai.request.model"], "traced");
         let usage = rig.stub.usage.clone();
         assert_eq!(
             call["gen_ai.usage.input_tokens"],

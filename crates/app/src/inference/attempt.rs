@@ -815,7 +815,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             attempt,
             "gen_ai.operation.name" = gen_ai_operation(E::PROTOCOL),
             "gen_ai.provider.name" = %prepared.row.provider,
-            "gen_ai.request.model" = %upstream_model_of(&prepared.row, target.captured.as_deref()),
+            "gen_ai.request.model" = %f.requested_name,
             "gen_ai.usage.input_tokens" = tracing::field::Empty,
             "gen_ai.usage.output_tokens" = tracing::field::Empty,
         );

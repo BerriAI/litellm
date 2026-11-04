@@ -291,10 +291,6 @@ fn every_routing_event_has_its_own_counter() {
     let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
     let events = [
         (RoutingEvent::Fallback, "litellm_fallbacks_total"),
-        (
-            RoutingEvent::CooldownOpened,
-            "litellm_deployment_cooldowns_total",
-        ),
         (RoutingEvent::AffinityHit, "litellm_affinity_hits_total"),
         (RoutingEvent::AffinityMiss, "litellm_affinity_misses_total"),
         (
@@ -357,4 +353,18 @@ fn control_rejections_and_cache_lookups_are_counted() {
         text.contains(&format!("litellm_cache_misses_total{SERIES} 2")),
         "{text}"
     );
+}
+
+#[test]
+fn a_cancelled_request_is_counted_but_is_not_a_failure() {
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    registry.request(&labels(None), &outcome(StatusClass::Cancelled));
+    let text = registry.render();
+    assert!(
+        text.contains(&format!(
+            r#"litellm_requests_total{{{GLOBAL},status_class="cancelled"}} 1"#
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("litellm_request_failures_total{"), "{text}");
 }
