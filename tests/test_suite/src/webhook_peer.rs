@@ -1,5 +1,4 @@
-//! The minimal subset of Task 1's `WebhookPeer`: a real local HTTP server on the other end of
-//! the signed webhook protocol (design §8.21.8), so Task 1 can merge the two. It checks the
+//! A real local HTTP server on the other end of the signed webhook protocol (design §8.21.8). It checks the
 //! signature of every request it receives, answers as the test script says, and signs its
 //! replies over `<request id>.<body>` the way the gateway verifies them. It is the input of
 //! the code under test and imitates no third-party service.
@@ -126,6 +125,18 @@ fn tag(secret: &str, message: &[u8]) -> Option<String> {
     Some(hex::encode(mac.finalize().into_bytes()))
 }
 
+/// Constant-time check of a hex HMAC-SHA256 tag.
+fn tag_matches(secret: &str, message: &[u8], hex_tag: &str) -> bool {
+    let Ok(expected) = hex::decode(hex_tag) else {
+        return false;
+    };
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else {
+        return false;
+    };
+    mac.update(message);
+    mac.verify_slice(&expected).is_ok()
+}
+
 fn request_signature_valid(secret: &str, header: &str, body: &[u8]) -> bool {
     let mut t = None;
     let mut v1 = None;
@@ -140,8 +151,7 @@ fn request_signature_valid(secret: &str, header: &str, body: &[u8]) -> bool {
         return false;
     };
     let message = [t.to_string().as_bytes(), b".", body].concat();
-    now_s().abs_diff(t) <= TOLERANCE_S
-        && tag(secret, &message).is_some_and(|expected| expected == v1)
+    now_s().abs_diff(t) <= TOLERANCE_S && tag_matches(secret, &message, &v1)
 }
 
 fn signed_header(secret: &str, request_id: &str, body: &str) -> String {

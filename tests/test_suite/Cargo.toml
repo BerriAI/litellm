@@ -81,6 +81,8 @@ base64.workspace = true
 aes-gcm.workspace = true
 hex.workspace = true
 hmac.workspace = true
+http.workspace = true
+ipnet.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true
@@ -89,8 +91,6 @@ tokio-util.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 aws-smithy-eventstream.workspace = true
 aws-smithy-types.workspace = true
-http.workspace = true
-ipnet.workspace = true
 rsa.workspace = true
 p256.workspace = true
 p384.workspace = true
