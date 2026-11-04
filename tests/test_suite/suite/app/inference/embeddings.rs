@@ -1300,11 +1300,12 @@ async fn a_failed_fan_out_still_counts_the_parts_it_billed() {
         gateway_error.status = Some(502);
         *rig.stub_embed.fail_on.lock().unwrap() = Some(("2".to_owned(), gateway_error));
         let (_, outcome) = embed(&rig, body("embedder", &texts(3))).await;
-        assert!(matches!(&outcome, Err(AppError::Upstream(_))), "{outcome:?}");
-        let text = rig.metrics.render();
-        let group = format!(
-            r#"model_group="embedder",org="global",protocol="embeddings",provider="none""#
+        assert!(
+            matches!(&outcome, Err(AppError::Upstream(_))),
+            "{outcome:?}"
         );
+        let text = rig.metrics.render();
+        let group = r#"model_group="embedder",org="global",protocol="embeddings",provider="none""#;
         assert_eq!(
             value_of(
                 &text,
@@ -1321,13 +1322,14 @@ async fn a_failed_fan_out_still_counts_the_parts_it_billed() {
             (2 * TOKENS_PER_INPUT).to_f64().unwrap(),
             "the two parts that succeeded were billed: {text}"
         );
-        let billed = priced(&rig, 2 * TOKENS_PER_INPUT).amount().to_f64().unwrap();
+        let billed = priced(&rig, 2 * TOKENS_PER_INPUT)
+            .amount()
+            .to_f64()
+            .unwrap();
         assert!(billed > 0.0);
         let spend = value_of(
             &text,
-            &format!(
-                "litellm_spend_total{{model_group=\"embedder\",protocol=\"embeddings\",provider=\"none\"}}"
-            ),
+            r#"litellm_spend_total{model_group="embedder",protocol="embeddings",provider="none"}"#,
         );
         assert!(
             (spend - billed).abs() <= 1e-9 * billed,
