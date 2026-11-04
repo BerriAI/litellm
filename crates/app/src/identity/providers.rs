@@ -90,6 +90,9 @@ impl From<IdentityRepoError> for IdentityError {
             IdentityRepoError::Duplicate(constraint) => IdentityError::Duplicate(constraint),
             IdentityRepoError::Invalid(reason) => IdentityError::Validation(reason),
             IdentityRepoError::IdempotencyMismatch => IdentityError::IdempotencyMismatch,
+            limit @ IdentityRepoError::LicenseLimit(_) => {
+                IdentityError::Persistence(limit.to_string())
+            }
             IdentityRepoError::Persistence(reason) => IdentityError::Persistence(reason),
         }
     }

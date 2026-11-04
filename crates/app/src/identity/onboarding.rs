@@ -25,7 +25,7 @@ use litellm_domain::identity::login::{InviteEmailRejection, invitable_role, invi
 use litellm_domain::identity::password::{PasswordRejection, check_password};
 use litellm_domain::identity::provider::ProviderKind;
 use litellm_domain::ids::{EventId, InvitationId, MembershipId, OrgId, TeamId, UserId};
-use litellm_domain::license::limits::LimitPoint;
+use litellm_domain::license::limits::{LimitPoint, Limits};
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::identity::{
     BreachedPasswords, ClaimError, IdentityRepo, IdentityRepoError, InvitationClaim,
@@ -87,6 +87,8 @@ pub enum OnboardingError {
     PasswordRejected(#[from] PasswordRejection),
     #[error("password appears in a known breach")]
     Breached,
+    #[error("the licensed number of users is exceeded")]
+    LicenseLimit,
     #[error("onboarding is unavailable")]
     Unavailable,
 }
@@ -112,6 +114,7 @@ fn repo_error(e: IdentityRepoError) -> OnboardingError {
     match e {
         IdentityRepoError::NotFound => OnboardingError::NotFound,
         IdentityRepoError::Duplicate(_) => OnboardingError::Conflict,
+        IdentityRepoError::LicenseLimit(_) => OnboardingError::LicenseLimit,
         other => unavailable(other),
     }
 }
@@ -233,15 +236,29 @@ where
             token_sha256: token_hash(&token).0,
             expires_at: now.checked_add(INVITATION_TTL).map_err(unavailable)?,
         };
-        let (invitation, user) = self
+        let created = self
             .invitations
             .create(
                 &audit_entry(actor, EventId::new(self.ids.ulid())),
                 &new,
                 &self.limit_context(LimitPoint::InviteUser),
             )
-            .await
-            .map_err(repo_error)?;
+            .await;
+        let (invitation, user) = match created {
+            Ok(created) => created,
+            Err(IdentityRepoError::Duplicate(_)) if !self.sees_all_accounts(actor) => {
+                if self
+                    .invitations
+                    .account_visible_to_org(&new.email, req.org)
+                    .await
+                    .map_err(unavailable)?
+                {
+                    return Err(OnboardingError::Conflict);
+                }
+                (new.id, new.user)
+            }
+            Err(other) => return Err(repo_error(other)),
+        };
         let url = match sign_in {
             Some(url) => url,
             None => self.page_url("invite", &token)?,
@@ -281,7 +298,9 @@ where
     /// Accepts the invitation `token` names for `user_id`: sets the password (policy and breach
     /// check apply), grants the invited membership, ends every session the user had and starts a
     /// new one. The new session id and CSRF token are drawn fresh, so nothing a browser presented
-    /// before is carried over.
+    /// before is carried over. The invitation is judged as it was created: the current rights of
+    /// the administrator who issued it are not checked again (accepted by design), but the
+    /// organization and team it names must still be live.
     pub async fn claim(
         &self,
         token: SecretValue,
@@ -361,7 +380,11 @@ where
     pub async fn revoke(&self, actor: &Actor, id: InvitationId) -> Result<(), OnboardingError> {
         let row = self.writable(actor, id).await?;
         self.invitations
-            .revoke(&audit_entry(actor, EventId::new(self.ids.ulid())), row.id)
+            .revoke(
+                &audit_entry(actor, EventId::new(self.ids.ulid())),
+                row.id,
+                self.limits().as_ref(),
+            )
             .await
             .map_err(repo_error)
     }
@@ -442,11 +465,23 @@ where
             .ok_or(OnboardingError::SsoUnavailable)?;
         let protocol = match provider.row.kind {
             ProviderKind::Saml => "saml",
-            _ => "oidc",
+            ProviderKind::Oidc
+            | ProviderKind::Scim
+            | ProviderKind::Jwt
+            | ProviderKind::Oauth2Introspection
+            | ProviderKind::Oauth2Proxy
+            | ProviderKind::CustomAuthWebhook
+            | ProviderKind::CustomSsoWebhook => "oidc",
         };
         let id = provider.row.id.to_string();
         self.url_of(&["auth", "v1", protocol, &id, "login"], None)
             .map(Some)
+    }
+
+    /// Whether the actor may write invitations everywhere, so that an existing account is
+    /// never hidden from them.
+    fn sees_all_accounts(&self, actor: &Actor) -> bool {
+        may_write(actor, &Target::default())
     }
 
     fn require_password_onboarding(&self, org: OrgId) -> Result<(), OnboardingError> {
@@ -530,6 +565,11 @@ where
                 Ok(())
             }
         }
+    }
+
+    fn limits(&self) -> Option<Limits> {
+        let evaluation = self.license.load();
+        evaluation.effective_license.map(|_| evaluation.limits)
     }
 
     fn limit_context(&self, point: LimitPoint) -> LimitContext {

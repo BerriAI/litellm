@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (SELECT 1 FROM users u\n                               WHERE lower(u.email) = $1 AND u.deleted_at IS NULL\n                                 AND (u.home_org_id = $2\n                                      OR EXISTS (SELECT 1 FROM memberships m\n                                                  WHERE m.user_id = u.id AND m.org_id = $2))) AS \"visible!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "visible!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "49e3babfa8a765547e56ab25adb3f04ea4ed58f9a95a26aacbbefad327f34d16"
+}

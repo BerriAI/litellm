@@ -60,6 +60,9 @@ pub enum IdentityRepoError {
     Invalid(String),
     #[error("idempotency key reused with a different request")]
     IdempotencyMismatch,
+    /// A hard license limit would be crossed; nothing was written.
+    #[error("license limit exceeded: {} would be {}, the limit is {}", .0.counter, .0.value, .0.limit)]
+    LicenseLimit(LimitRejected),
     #[error("persistence failed: {0}")]
     Persistence(String),
 }
@@ -1260,6 +1263,13 @@ pub trait InvitationRepo: Send + Sync {
         limit: &LimitContext,
     ) -> impl Future<Output = Result<(InvitationId, UserId), IdentityRepoError>> + Send;
 
+    /// Whether a live account holds `email` and is homed in or a member of `org`.
+    fn account_visible_to_org(
+        &self,
+        email: &str,
+        org: OrgId,
+    ) -> impl Future<Output = Result<bool, IdentityRepoError>> + Send;
+
     fn get_by_token(
         &self,
         token_sha256: &[u8; 32],
@@ -1276,11 +1286,14 @@ pub trait InvitationRepo: Send + Sync {
         org: OrgId,
     ) -> impl Future<Output = Result<Vec<InvitationRow>, IdentityRepoError>> + Send;
 
-    /// Revokes a pending invitation; `NotFound` when it is not pending.
+    /// Revokes a pending invitation; `NotFound` when it is not pending. A pre-created invitee
+    /// that is still untouched (no password, identity link, platform role, provider management,
+    /// membership or other pending invitation) is soft-deleted and its seat released under `limits`.
     fn revoke(
         &self,
         audit: &AuditEntry,
         id: InvitationId,
+        limits: Option<&Limits>,
     ) -> impl Future<Output = Result<(), IdentityRepoError>> + Send;
 
     /// Changes expiry and role of a pending invitation; `NotFound` when it is not pending.
