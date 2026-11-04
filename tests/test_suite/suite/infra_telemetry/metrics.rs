@@ -368,3 +368,102 @@ fn a_cancelled_request_is_counted_but_is_not_a_failure() {
     );
     assert!(!text.contains("litellm_request_failures_total{"), "{text}");
 }
+
+#[derive(Clone, Default)]
+struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+
+#[test]
+fn a_clamped_negative_cost_is_warned_once_per_window_without_tenant_data() {
+    let logs = LogBuf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = litellm_test_suite::spans::set_thread_default(subscriber);
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    let tenant = Some(OrgId::new(Ulid::new()));
+    let negative = RequestOutcome {
+        cost: Decimal::new(-5, 0),
+        ..outcome(StatusClass::Success)
+    };
+    for _ in 0..3 {
+        registry.request(&labels(tenant), &negative);
+    }
+    let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        text.matches("metrics_negative_cost_clamped").count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        !text.contains("gpt-4o") && !text.contains("openai"),
+        "{text}"
+    );
+}
+
+#[test]
+fn every_protocol_has_its_own_label() {
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    let protocols = [
+        (Protocol::Chat, "chat"),
+        (Protocol::Messages, "messages"),
+        (Protocol::Responses, "responses"),
+        (Protocol::TextCompletion, "text_completion"),
+        (Protocol::GenerateContent, "generate_content"),
+        (Protocol::Interactions, "interactions"),
+        (Protocol::A2a, "a2a"),
+        (Protocol::Embeddings, "embeddings"),
+    ];
+    for (protocol, _) in protocols {
+        let labels = RequestLabels {
+            surface: Surface::Call(protocol),
+            ..labels(None)
+        };
+        registry.request(&labels, &outcome(StatusClass::Success));
+    }
+    let text = registry.render();
+    for (_, label) in protocols {
+        assert!(
+            text.contains(&format!(
+                r#"litellm_requests_total{{model_group="gpt-4o",org="global",protocol="{label}",provider="openai",status_class="2xx"}} 1"#
+            )),
+            "{label}: {text}"
+        );
+    }
+}
+
+#[test]
+fn status_classes_follow_the_http_status() {
+    let cases = [
+        (200, StatusClass::Success, "2xx"),
+        (399, StatusClass::Success, "2xx"),
+        (400, StatusClass::ClientError, "4xx"),
+        (499, StatusClass::ClientError, "4xx"),
+        (500, StatusClass::ServerError, "5xx"),
+        (599, StatusClass::ServerError, "5xx"),
+    ];
+    for (status, class, label) in cases {
+        assert_eq!(StatusClass::of(status), class, "{status}");
+        assert_eq!(class.label(), label);
+    }
+    assert_eq!(StatusClass::Cancelled.label(), "cancelled");
+}
