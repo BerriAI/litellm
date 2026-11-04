@@ -968,43 +968,53 @@ async fn admin_role_serves_no_inference_routes() {
     );
 }
 
+fn drain_request(token: &str, source: &str) -> String {
+    get_request(
+        "/health/drain",
+        &[("X-Drain-Token", token), ("X-Forwarded-For", source)],
+    )
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
-async fn wrong_drain_tokens_are_throttled() {
+async fn wrong_drain_tokens_are_throttled_and_the_right_one_never_is() {
     let fx = Fixture::new("server_p3_drain_throttle");
     let token = format!("drain-{}", random_alnum(24));
+    let wrong = "wrong-wrong-wrong-wrong";
     let mut config = fx.config();
     set(&mut config, "server.drain_token", text(&token));
+    set(
+        &mut config,
+        "server.trusted_proxies.cidrs",
+        toml::Value::Array(vec![text("127.0.0.0/8")]),
+    );
     let server = fx.spawn("server_p3_drain_throttle", &config, &[]);
     server.wait_ready(STARTUP).await.unwrap();
     for _ in 0..5 {
-        let reply = send(
-            server.port(),
-            &get_request(
-                "/health/drain",
-                &[("X-Drain-Token", "wrong-wrong-wrong-wrong")],
-            ),
-        )
-        .await;
+        let reply = send(server.port(), &drain_request(wrong, "10.1.0.1")).await;
         assert_eq!(reply.status, 401, "{}", reply.body);
     }
-    let throttled = send(
-        server.port(),
-        &get_request(
-            "/health/drain",
-            &[("X-Drain-Token", "wrong-wrong-wrong-wrong")],
-        ),
-    )
-    .await;
+    let throttled = send(server.port(), &drain_request(wrong, "10.1.0.1")).await;
     assert_eq!(throttled.status, 429, "{}", throttled.body);
     assert!(throttled.header("retry-after").is_some());
-    // The budget is spent: even the right token waits.
-    let right = send(
-        server.port(),
-        &get_request("/health/drain", &[("X-Drain-Token", &token)]),
-    )
-    .await;
-    assert_eq!(right.status, 429, "{}", right.body);
+    // The right token is never throttled, whatever its address did before.
+    let right = send(server.port(), &drain_request(&token, "10.1.0.1")).await;
+    assert_eq!(right.status, 200, "{}", right.body);
+    assert_eq!(right.json()["status"], "drained");
+
+    // Wrong tokens from many addresses use up the budget of all of them together ...
+    let mut refused = 0;
+    for n in 0..150 {
+        let reply = send(server.port(), &drain_request(wrong, &format!("10.2.0.{n}"))).await;
+        assert!(matches!(reply.status, 401 | 429), "{}", reply.status);
+        refused += usize::from(reply.status == 429);
+    }
+    assert!(refused > 0, "the global budget was never used up");
+    let fresh_wrong = send(server.port(), &drain_request(wrong, "10.3.0.1")).await;
+    assert_eq!(fresh_wrong.status, 429, "{}", fresh_wrong.body);
+    // ... and still the right token passes.
+    let fresh_right = send(server.port(), &drain_request(&token, "10.3.0.2")).await;
+    assert_eq!(fresh_right.status, 200, "{}", fresh_right.body);
     assert!(!server.output_text().contains(&token), "token leaked");
 }
 

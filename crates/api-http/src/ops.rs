@@ -32,11 +32,6 @@ const DRAIN_PATH: &str = "/health/drain";
 const SHARED_STATUS_PATH: &str = "/health/shared-status";
 const DRAIN_TOKEN_HEADER: &str = "x-drain-token";
 const ALLOWED_METHODS: &str = "GET, OPTIONS";
-/// Wrong `X-Drain-Token` values one address may present per window before it is refused.
-const DRAIN_FAILURES_PER_WINDOW: u32 = 5;
-const DRAIN_FAILURE_WINDOW: Duration = Duration::from_secs(60);
-/// Addresses whose failures are tracked at once; past it the table is cleared.
-const DRAIN_TRACKED_ADDRESSES: usize = 4096;
 
 /// Unauthenticated probe routes; OPTIONS answers with fixed headers of their own, independent
 /// of any CORS layer.
@@ -105,13 +100,141 @@ pub struct DrainState {
     admitted: AtomicU64,
     rejected: AtomicU64,
     idle: Notify,
-    token_failures: Mutex<HashMap<IpAddr, TokenFailures>>,
+    token_throttle: TokenThrottle,
 }
 
-/// The wrong drain tokens one address presented in its current window.
-struct TokenFailures {
+/// The limits of a [`TokenThrottle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThrottleLimits {
+    /// Wrong tokens one address may present per window before its wrong tokens are refused.
+    pub per_address: u32,
+    /// Wrong tokens all addresses together may present per window before every wrong token is
+    /// refused.
+    pub global: u32,
+    pub window: Duration,
+    /// Addresses tracked at once.
+    pub tracked_addresses: usize,
+}
+
+impl Default for ThrottleLimits {
+    fn default() -> Self {
+        ThrottleLimits {
+            per_address: 5,
+            global: 100,
+            window: Duration::from_secs(60),
+            tracked_addresses: 4096,
+        }
+    }
+}
+
+/// The wrong tokens presented in one window.
+#[derive(Clone, Copy)]
+struct FailureWindow {
     since: Instant,
     count: u32,
+}
+
+impl FailureWindow {
+    fn started(now: Instant) -> FailureWindow {
+        FailureWindow {
+            since: now,
+            count: 0,
+        }
+    }
+
+    /// Time left in the window when it has used up `limit`, `None` otherwise or when it ended.
+    fn exhausted(&self, limit: u32, window: Duration, now: Instant) -> Option<Duration> {
+        let left = window
+            .checked_sub(now.saturating_duration_since(self.since))
+            .filter(|left| !left.is_zero())?;
+        (self.count >= limit).then_some(left)
+    }
+
+    fn live(&self, window: Duration, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) < window
+    }
+
+    fn counted(&mut self, window: Duration, now: Instant) {
+        if !self.live(window, now) {
+            *self = FailureWindow::started(now);
+        }
+        self.count = self.count.saturating_add(1);
+    }
+}
+
+struct ThrottleState {
+    addresses: HashMap<IpAddr, FailureWindow>,
+    global: FailureWindow,
+}
+
+/// Limits the wrong tokens presented to `/health/drain`: per address, and for all addresses
+/// together. It only ever refuses wrong tokens, so the holder of the right one is never locked
+/// out. The table of addresses is bounded: when it is full, windows that ended go first, then the
+/// oldest address that is not refused; an address that is refused is never dropped to make room,
+/// and when every tracked address is refused a new one is left untracked (the global budget still
+/// counts it). Many source addresses therefore cannot reset the record of a refused one.
+pub struct TokenThrottle {
+    limits: ThrottleLimits,
+    state: Mutex<ThrottleState>,
+}
+
+impl TokenThrottle {
+    pub fn new(limits: ThrottleLimits) -> TokenThrottle {
+        TokenThrottle {
+            limits,
+            state: Mutex::new(ThrottleState {
+                addresses: HashMap::new(),
+                global: FailureWindow::started(Instant::now()),
+            }),
+        }
+    }
+
+    /// How long a wrong token from `ip` must wait, when its address or the global budget is used
+    /// up.
+    pub fn refused(&self, ip: IpAddr, now: Instant) -> Option<Duration> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let window = self.limits.window;
+        let own = state
+            .addresses
+            .get(&ip)
+            .and_then(|failures| failures.exhausted(self.limits.per_address, window, now));
+        let all = state.global.exhausted(self.limits.global, window, now);
+        own.max(all)
+    }
+
+    /// Counts one wrong token from `ip`.
+    pub fn failed(&self, ip: IpAddr, now: Instant) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let window = self.limits.window;
+        state.global.counted(window, now);
+        if let Some(failures) = state.addresses.get_mut(&ip) {
+            failures.counted(window, now);
+            return;
+        }
+        if state.addresses.len() >= self.limits.tracked_addresses {
+            state
+                .addresses
+                .retain(|_, failures| failures.live(window, now));
+        }
+        if state.addresses.len() >= self.limits.tracked_addresses {
+            let per_address = self.limits.per_address;
+            let oldest = state
+                .addresses
+                .iter()
+                .filter(|(_, failures)| failures.count < per_address)
+                .min_by_key(|(_, failures)| failures.since)
+                .map(|(address, _)| *address);
+            match oldest {
+                Some(address) => {
+                    state.addresses.remove(&address);
+                }
+                None => return,
+            }
+        }
+        let mut failures = FailureWindow::started(now);
+        failures.counted(window, now);
+        state.addresses.insert(ip, failures);
+    }
 }
 
 /// A request being served; the count of in-flight requests drops when it does, which for a
@@ -144,7 +267,7 @@ impl DrainState {
             admitted: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             idle: Notify::new(),
-            token_failures: Mutex::new(HashMap::new()),
+            token_throttle: TokenThrottle::new(ThrottleLimits::default()),
         })
     }
 
@@ -158,41 +281,9 @@ impl DrainState {
         (!self.draining.load(Ordering::SeqCst)).then_some(guard)
     }
 
-    /// How long `ip` must wait before its next drain attempt, while it is over its budget of
-    /// wrong tokens.
-    pub(crate) fn token_refused(&self, ip: IpAddr) -> Option<Duration> {
-        let table = self
-            .token_failures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let failures = table.get(&ip)?;
-        let left = DRAIN_FAILURE_WINDOW.checked_sub(failures.since.elapsed())?;
-        (failures.count >= DRAIN_FAILURES_PER_WINDOW).then_some(left)
-    }
-
-    /// Counts one wrong token from `ip`.
-    pub(crate) fn token_failed(&self, ip: IpAddr) {
-        let mut table = self
-            .token_failures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if table.len() >= DRAIN_TRACKED_ADDRESSES {
-            table.retain(|_, failures| failures.since.elapsed() < DRAIN_FAILURE_WINDOW);
-        }
-        if table.len() >= DRAIN_TRACKED_ADDRESSES {
-            table.clear();
-        }
-        let entry = table.entry(ip).or_insert(TokenFailures {
-            since: Instant::now(),
-            count: 0,
-        });
-        if entry.since.elapsed() >= DRAIN_FAILURE_WINDOW {
-            *entry = TokenFailures {
-                since: Instant::now(),
-                count: 0,
-            };
-        }
-        entry.count = entry.count.saturating_add(1);
+    /// The throttle of wrong `/health/drain` tokens.
+    pub(crate) fn token_throttle(&self) -> &TokenThrottle {
+        &self.token_throttle
     }
 
     /// Turns new inference work away from now on.
@@ -330,7 +421,9 @@ async fn shared_status<A: ApiAuthentication + 'static>(
     .await
 }
 
-/// Not configured: 404. The token is compared in constant time; a wrong or missing one is 401.
+/// Not configured: 404. The token is compared in constant time before anything else, so the right
+/// one always works; a wrong or missing one is 401, and 429 once its address or all addresses
+/// together used up their budget of wrong tokens ([`TokenThrottle`]).
 /// The instance then refuses new inference work and waits for the work in flight to end or for
 /// `shutdown_grace`.
 async fn drain<A: ApiAuthentication + 'static>(
@@ -342,20 +435,21 @@ async fn drain<A: ApiAuthentication + 'static>(
         let Some(expected) = &http.edge.drain_token else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        let ip = match http.context(&parts, DRAIN_PATH) {
-            Ok(ctx) => ctx.client_ip,
-            Err(error) => return fail(&error, ErrorProtocol::OpenAi),
-        };
-        if let Some(wait) = http.edge.drain.token_refused(ip) {
-            return fail(
-                &AppError::EdgeRateLimited {
-                    retry_after: Some(wait),
-                },
-                ErrorProtocol::OpenAi,
-            );
-        }
         if !token_matches(&parts.headers, expected) {
-            http.edge.drain.token_failed(ip);
+            let ip = match http.context(&parts, DRAIN_PATH) {
+                Ok(ctx) => ctx.client_ip,
+                Err(error) => return fail(&error, ErrorProtocol::OpenAi),
+            };
+            let throttle = http.edge.drain.token_throttle();
+            if let Some(wait) = throttle.refused(ip, Instant::now()) {
+                return fail(
+                    &AppError::EdgeRateLimited {
+                        retry_after: Some(wait),
+                    },
+                    ErrorProtocol::OpenAi,
+                );
+            }
+            throttle.failed(ip, Instant::now());
             return fail(
                 &AppError::Auth(AuthError::Unauthenticated),
                 ErrorProtocol::OpenAi,
