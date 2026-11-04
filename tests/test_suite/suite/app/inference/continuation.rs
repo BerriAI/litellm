@@ -28,8 +28,10 @@ use litellm_domain::router::policy::RoutingPolicy;
 use litellm_domain::router::policy::{ClientCredentials, ClientCredentialsMode, DeploymentParams};
 use litellm_test_suite::faults::{Fault, FaultProxy};
 use litellm_test_suite::tenant::GroupPolicy;
+use rust_decimal::prelude::ToPrimitive;
 use serde_json::{Value, json};
 
+use super::metrics::{close, group_labels, has_series, series_labels, tokens_series, value_of};
 use super::rig::{
     Edit, Rig, STUB, STUB_MESSAGES, Scripted, base_of, binding, closed_base, closed_port,
     usage_chunk,
@@ -1426,6 +1428,86 @@ async fn a_messages_stream_cut_after_its_stop_reason_is_not_continued() {
             "the answer was already closed, a continuation would write after its end"
         );
         assert!(joined.contains("event: error"), "{joined}");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_continued_stream_is_one_request_with_the_tokens_and_spend_of_every_attempt() {
+    bounded(async {
+        let mut rig = Rig::open("cont_metrics", Setup::default()).await;
+        stub_group(&rig, "stitched", continuing(|_| {}), 2, PREFILL_MODEL).await;
+        rig.publish().await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .extend([cut_after("Hello wor"), answer(&["Hello wor", "ld"], 30, 5)]);
+        let response = rig.call(streamed("stitched"), &[]).await.unwrap();
+        all_frames(body_of(response)).await;
+        let items = written(&rig);
+        assert_eq!(items.len(), 2);
+        let (first, last) = (usage_of(&items[0]), usage_of(&items[1]));
+        let text = rig.metrics.render();
+        let group = group_labels("stitched");
+        assert_eq!(
+            value_of(
+                &text,
+                &format!("litellm_requests_total{{{group},status_class=\"2xx\"}}")
+            ),
+            1.0,
+            "{text}"
+        );
+        assert!(
+            !has_series(&text, "litellm_request_failures_total{"),
+            "{text}"
+        );
+        let input = first.prompt_total().unwrap() + last.prompt_total().unwrap();
+        assert_eq!(
+            value_of(
+                &text,
+                &tokens_series("input", "stitched", "chat", "stubchat")
+            ),
+            input.to_f64().unwrap(),
+            "{text}"
+        );
+        let output =
+            first.output_text + first.output_reasoning + last.output_text + last.output_reasoning;
+        assert_eq!(
+            value_of(
+                &text,
+                &tokens_series("output", "stitched", "chat", "stubchat")
+            ),
+            output.to_f64().unwrap(),
+            "{text}"
+        );
+        let spend = items
+            .iter()
+            .map(|item| item.cost.total.amount())
+            .sum::<rust_decimal::Decimal>()
+            .to_f64()
+            .unwrap();
+        assert!(spend > 0.0);
+        assert!(
+            close(
+                value_of(
+                    &text,
+                    &format!("litellm_spend_total{}", series_labels("stitched"))
+                ),
+                spend
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            value_of(
+                &text,
+                r#"litellm_fallbacks_total{model_group="stitched",protocol="chat",provider="none"}"#
+            ),
+            1.0,
+            "the continuation is the one fallback: {text}"
+        );
         rig.close().await;
     })
     .await;

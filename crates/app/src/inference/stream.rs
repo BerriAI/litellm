@@ -578,7 +578,9 @@ struct Ended {
     client_left: bool,
     error: Option<AppError>,
     ttft: Duration,
+    upstream: Option<Duration>,
     cost: Decimal,
+    carried: Carried,
 }
 
 impl StreamOutcome {
@@ -1047,11 +1049,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let error = outcome.into_error();
         drop(run.feed);
         let report = (completed || failure.is_some()).then_some((run.ttft, failure));
+        let upstream = (!run.live.mock).then(|| run.live.started.elapsed());
         let spent = self
             .settle_attempt(&run.f, &run.target, run.live, ending, report)
             .await;
         if let (Some(class), Ok(billed)) = (cut, &spent.billed) {
-            let carried = run.carried.plus(&billed.usage);
+            let carried = run.carried.plus(&billed.usage).plus_cost(billed.cost);
             let cutoff = Cutoff {
                 emitted: &run.emitted,
                 target: &run.target,
@@ -1098,13 +1101,17 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let cost = spent
             .billed
             .as_ref()
-            .map_or(Decimal::ZERO, |billed| billed.cost);
+            .map_or(Decimal::ZERO, |billed| billed.cost)
+            .checked_add(run.carried.cost)
+            .unwrap_or(Decimal::MAX);
         let ended = Ended {
             completed,
             client_left,
             error,
             ttft: run.ttft,
+            upstream,
             cost,
+            carried: run.carried,
         };
         self.end_stream(&run.f, &run.tx, &run.labels, ended, spent.billed)
             .await;
@@ -1187,11 +1194,20 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             &RequestOutcome {
                 status_class,
                 e2e: f.started.elapsed(),
-                upstream: None,
+                upstream: ended.upstream,
                 ttft: Some(ended.ttft),
-                overhead: Duration::ZERO,
-                tokens_in: usage.input_uncached.saturating_add(usage.cache_read),
-                tokens_out: usage.output_text.saturating_add(usage.output_reasoning),
+                overhead: f
+                    .started
+                    .elapsed()
+                    .saturating_sub(ended.upstream.unwrap_or_default()),
+                tokens_in: usage
+                    .input_uncached
+                    .saturating_add(usage.cache_read)
+                    .saturating_add(ended.carried.prompt),
+                tokens_out: usage
+                    .output_text
+                    .saturating_add(usage.output_reasoning)
+                    .saturating_add(ended.carried.output),
                 cost: ended.cost,
             },
         );

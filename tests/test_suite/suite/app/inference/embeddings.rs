@@ -34,8 +34,10 @@ use litellm_protocol::embeddings::{Embedding, EncodingFormat, Response, Vector};
 use litellm_test_suite::faults::{Fault, FaultProxy};
 use litellm_test_suite::spans::SpanCapture;
 use litellm_test_suite::tenant::GroupPolicy;
+use rust_decimal::prelude::ToPrimitive;
 use serde_json::{Value, json};
 
+use super::metrics::{tokens_series, value_of};
 use super::rig::{
     Edit, Rig, STUB_COUNT, STUB_EMBED, TOKENS_PER_INPUT, base_of, binding, closed_base, closed_port,
 };
@@ -1218,6 +1220,70 @@ async fn an_estimated_part_makes_the_calls_usage_estimated() {
                 "part {marker}"
             );
         }
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_fan_out_is_one_request_and_its_root_operation_is_not_counted() {
+    bounded(async {
+        let mut rig = open("emb_metrics", Setup::default(), 2048, 8).await;
+        stub_group(
+            &mut rig,
+            "embedder",
+            &[DeploymentParams {
+                embeddings_max_batch: std::num::NonZeroU32::new(1),
+                ..DeploymentParams::default()
+            }],
+        )
+        .await;
+        let (request, outcome) = embed(&rig, body("embedder", &texts(3))).await;
+        outcome.unwrap();
+        assert_eq!(
+            rig.attempts(request).await,
+            (4, 0),
+            "the root and three parts are operations"
+        );
+        let text = rig.metrics.render();
+        let group = format!(
+            r#"model_group="embedder",org="global",protocol="embeddings",provider="{STUB_EMBED}""#
+        );
+        assert_eq!(
+            value_of(
+                &text,
+                &format!("litellm_requests_total{{{group},status_class=\"2xx\"}}")
+            ),
+            1.0,
+            "{text}"
+        );
+        assert_eq!(
+            value_of(
+                &text,
+                &tokens_series("input", "embedder", "embeddings", STUB_EMBED)
+            ),
+            (3 * TOKENS_PER_INPUT).to_f64().unwrap(),
+            "{text}"
+        );
+        let series =
+            format!(r#"{{model_group="embedder",protocol="embeddings",provider="{STUB_EMBED}"}}"#);
+        assert_eq!(
+            value_of(
+                &text,
+                &format!("litellm_request_duration_seconds_count{series}")
+            ),
+            1.0,
+            "{text}"
+        );
+        assert_eq!(
+            value_of(
+                &text,
+                &format!("litellm_upstream_duration_seconds_count{series}")
+            ),
+            1.0,
+            "{text}"
+        );
         rig.close().await;
     })
     .await;

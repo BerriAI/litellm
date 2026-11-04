@@ -25,7 +25,7 @@ use litellm_ports::billing::OperationKey;
 use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
 use litellm_ports::plugin::{CallContextView, PrincipalSummary, ResponseView};
 use litellm_ports::provider::{DeploymentView, FrozenRequest, ProviderId, upstream_model_of};
-use litellm_ports::telemetry::{RequestLabels, RequestOutcome, RoutingEvent, StatusClass};
+use litellm_ports::telemetry::{RequestLabels, RequestOutcome, RoutingEvent, StatusClass, Surface};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -99,6 +99,7 @@ pub(super) struct Frozen<E: CallEndpoint> {
 #[derive(Default)]
 pub(super) struct Observed {
     pub(super) labels: Option<RequestLabels>,
+    pub(super) upstream: Option<Duration>,
     pub(super) tokens_in: u64,
     pub(super) tokens_out: u64,
     pub(super) cost: Decimal,
@@ -155,7 +156,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// whatever the client does (§8.4: the upstream bills the full generation).
     pub async fn run(&self, inbound: Inbound) -> Result<CallResponse<E>, AppError> {
         let started = Instant::now();
-        let span = tracing::info_span!("inference.call", request_id = %inbound.request_id);
+        let span = tracing::info_span!("request", request_id = %inbound.request_id);
         let mut seen = Observed::default();
         let result = self
             .execute(inbound, started, &mut seen)
@@ -188,14 +189,15 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             Err(error) if error.is_client_fault() => StatusClass::ClientError,
             Err(_) => StatusClass::ServerError,
         };
+        let e2e = started.elapsed();
         self.svc.metrics.request(
             labels,
             &RequestOutcome {
                 status_class,
-                e2e: started.elapsed(),
-                upstream: None,
+                e2e,
+                upstream: seen.upstream,
                 ttft: None,
-                overhead: Duration::ZERO,
+                overhead: e2e.saturating_sub(seen.upstream.unwrap_or_default()),
                 tokens_in: seen.tokens_in,
                 tokens_out: seen.tokens_out,
                 cost: seen.cost,
@@ -257,7 +259,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             org: row.owner_org,
             model_group: row.name.clone(),
             provider: provider.to_owned(),
-            protocol: E::PROTOCOL,
+            surface: Surface::Call(E::PROTOCOL),
         }
     }
 

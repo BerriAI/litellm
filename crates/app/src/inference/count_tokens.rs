@@ -14,7 +14,9 @@ use litellm_domain::controls::RequestControls;
 use litellm_domain::ratelimit::InputTokens;
 use litellm_ports::config::{DeploymentRow, GroupSettings};
 use litellm_ports::provider::{Call, DeploymentView, ProviderId, upstream_model_of};
+use litellm_ports::telemetry::{RequestLabels, RequestOutcome, StatusClass, Surface};
 use litellm_protocol::messages::{CountTokensRequest, CountTokensResponse};
+use rust_decimal::Decimal;
 use serde_json::Value;
 
 use super::Inbound;
@@ -81,6 +83,44 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
 
     /// Counts the input tokens of the request `inbound` carries.
     pub async fn run(&self, inbound: Inbound) -> Result<Counted, AppError> {
+        let started = Instant::now();
+        let mut labels = None;
+        let result = self.counted(&inbound, &mut labels).await;
+        if let Some(labels) = labels {
+            self.record(&labels, &result, started);
+        }
+        result
+    }
+
+    fn record(&self, labels: &RequestLabels, result: &Result<Counted, AppError>, started: Instant) {
+        let status_class = match result {
+            Ok(_) => StatusClass::Success,
+            Err(error) if error.is_client_fault() => StatusClass::ClientError,
+            Err(_) => StatusClass::ServerError,
+        };
+        let e2e = started.elapsed();
+        self.svc.metrics.request(
+            labels,
+            &RequestOutcome {
+                status_class,
+                e2e,
+                upstream: None,
+                ttft: None,
+                overhead: e2e,
+                tokens_in: result
+                    .as_ref()
+                    .map_or(0, |counted| counted.response.input_tokens),
+                tokens_out: 0,
+                cost: Decimal::ZERO,
+            },
+        );
+    }
+
+    async fn counted(
+        &self,
+        inbound: &Inbound,
+        labels: &mut Option<RequestLabels>,
+    ) -> Result<Counted, AppError> {
         let svc = &*self.svc;
         let principal = svc
             .auth
@@ -103,6 +143,12 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
             .as_ref()
             .ok_or(AppError::ModelUnavailable { group: row.id })?;
         check_wildcard(&snapshot, &principal, row, settings, &requested)?;
+        *labels = Some(RequestLabels {
+            org: row.owner_org,
+            model_group: row.name.clone(),
+            provider: "none".to_owned(),
+            surface: Surface::CountTokens,
+        });
         let ticket = svc
             .admission
             .admit(
@@ -113,7 +159,7 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
             .await?;
         let ratelimit = ticket.headers().clone();
         let counted = self
-            .count(&inbound, &principal, &requested, settings, &req)
+            .count(inbound, &principal, &requested, settings, &req)
             .await;
         if let Err(error) = settle_with_retries(&*svc.admission, ticket, Vec::new(), 0).await {
             tracing::error!(event = "count_tokens_settlement_failed", %error);

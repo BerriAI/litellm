@@ -19,8 +19,10 @@ use litellm_infra_tokenizer::{Encoding, TiktokenTokenizer};
 use litellm_ports::provider::UpstreamError;
 use litellm_ports::tokenizer::Tokenizer;
 use litellm_test_suite::tenant::GroupPolicy;
+use rust_decimal::prelude::ToPrimitive;
 use serde_json::{Value, json};
 
+use super::metrics::{has_series, tokens_series, value_of};
 use super::rig::{COUNTED, Rig, STUB_COUNT, TOKENIZING, closed_base, public_base};
 use crate::app::admission::e2e::{Setup, policy, rates};
 use crate::support::bounded;
@@ -313,6 +315,73 @@ async fn malformed_counts_are_refused() {
             "{unknown:?}"
         );
         assert_eq!(rig.stub_count.calls.load(Ordering::SeqCst), 0);
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_count_is_a_request_of_its_own_surface() {
+    bounded(async {
+        let mut rig = Rig::open("ct_metrics", Setup::default()).await;
+        native_group(&mut rig, "counted").await;
+        count(&rig, count_body("counted", "hello")).await.unwrap();
+        let text = rig.metrics.render();
+        let group = r#"model_group="counted",org="global",protocol="count_tokens",provider="none""#;
+        assert_eq!(
+            value_of(
+                &text,
+                &format!("litellm_requests_total{{{group},status_class=\"2xx\"}}")
+            ),
+            1.0,
+            "{text}"
+        );
+        assert_eq!(
+            value_of(
+                &text,
+                &tokens_series("input", "counted", "count_tokens", "none")
+            ),
+            COUNTED.to_f64().unwrap(),
+            "{text}"
+        );
+        assert!(!has_series(&text, "litellm_requests_total{model_group=\"counted\",org=\"global\",protocol=\"messages\""), "{text}");
+        assert_eq!(
+            value_of(
+                &text,
+                r#"litellm_spend_total{model_group="counted",protocol="count_tokens",provider="none"}"#
+            ),
+            0.0,
+            "a count costs nothing: {text}"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_count_the_upstream_refuses_is_a_failed_request() {
+    bounded(async {
+        let mut rig = Rig::open("ct_metrics_fail", Setup::default()).await;
+        native_group(&mut rig, "counted").await;
+        *rig.stub_count.fail.lock().unwrap() = Some(UpstreamError {
+            class: UpstreamErrorClass::Overloaded,
+            status: Some(529),
+            provider_code: None,
+            retry_after: None,
+            sent: true,
+        });
+        assert!(count(&rig, count_body("counted", "hello")).await.is_err());
+        let text = rig.metrics.render();
+        assert_eq!(
+            value_of(
+                &text,
+                r#"litellm_request_failures_total{model_group="counted",org="global",protocol="count_tokens",provider="none",status_class="5xx"}"#
+            ),
+            1.0,
+            "{text}"
+        );
         rig.close().await;
     })
     .await;

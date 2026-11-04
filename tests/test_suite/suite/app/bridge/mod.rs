@@ -48,3 +48,35 @@ pub(crate) fn unsupported(field: &str) -> BridgeError {
         field: field.to_owned(),
     }
 }
+
+#[test]
+fn bridge_lossy_counter_counts_lossy_fields_only() {
+    use litellm_app::bridge::Bridge;
+    use litellm_infra_telemetry::metrics::MetricsRegistry;
+
+    let registry = MetricsRegistry::new(std::collections::BTreeSet::new()).unwrap();
+    let report = LossyReport {
+        fields: vec![
+            ("metadata".to_owned(), Fidelity::Lossy),
+            ("messages.name".to_owned(), Fidelity::Lossy),
+            ("top_k".to_owned(), Fidelity::Unsupported),
+            ("stop".to_owned(), Fidelity::Mapped),
+            ("model".to_owned(), Fidelity::Exact),
+        ],
+        omitted: 0,
+    };
+    report.record(Bridge::B3, &registry);
+    report.record(Bridge::B3, &registry);
+    let text = registry.render();
+    assert!(
+        text.contains(r#"litellm_bridge_lossy_total{bridge="b3",field="metadata"} 2"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#"litellm_bridge_lossy_total{bridge="b3",field="messages.name"} 2"#),
+        "{text}"
+    );
+    for not_counted in ["top_k", "stop", "model"] {
+        assert!(!text.contains(not_counted), "{text}");
+    }
+}
