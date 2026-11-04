@@ -1,25 +1,59 @@
 //! The Prometheus registry behind [`Metrics`] (design §8.9, plan P-2). Label values that name an
 //! organization-private resource are folded into `org_private` unless the organization is
-//! whitelisted, so label cardinality does not grow with tenants.
+//! whitelisted, and the `org` label of a non-whitelisted organization is `other`, so label
+//! cardinality grows with deployments and not with tenants. Team, key, user, end user and
+//! request id are never labels.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use litellm_domain::ids::OrgId;
 use litellm_ports::provider::Protocol;
-use litellm_ports::telemetry::{Metrics, RequestLabels, RequestOutcome, RoutingEvent, StatusClass};
-use prometheus::{CounterVec, Encoder, Opts, Registry, TextEncoder};
+use litellm_ports::telemetry::{
+    Metrics, RequestLabels, RequestOutcome, RoutingEvent, StatusClass, Surface,
+};
+use prometheus::{CounterVec, Encoder, HistogramOpts, HistogramVec, Opts, Registry, TextEncoder};
+use rust_decimal::prelude::ToPrimitive;
 
 const ORG_PRIVATE: &str = "org_private";
+const OTHER_ORG: &str = "other";
+const GLOBAL_ORG: &str = "global";
+
+const LATENCY_BUCKETS: [f64; 14] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0,
+];
+
+const REQUEST_LABELS: [&str; 5] = ["org", "model_group", "provider", "protocol", "status_class"];
+const GROUP_LABELS: [&str; 3] = ["model_group", "provider", "protocol"];
 
 pub struct MetricsRegistry {
     registry: Registry,
     org_whitelist: BTreeSet<OrgId>,
     requests: CounterVec,
     failures: CounterVec,
-    routing: CounterVec,
+    durations: Durations,
+    tokens: CounterVec,
+    spend: CounterVec,
+    routing: Routing,
+    cache_hits: CounterVec,
+    cache_misses: CounterVec,
     bridge_lossy: CounterVec,
     control_rejected: CounterVec,
-    cache: CounterVec,
+}
+
+struct Durations {
+    request: HistogramVec,
+    upstream: HistogramVec,
+    ttft: HistogramVec,
+    overhead: HistogramVec,
+}
+
+struct Routing {
+    fallbacks: CounterVec,
+    affinity_hits: CounterVec,
+    affinity_misses: CounterVec,
+    provenance_invalid: CounterVec,
+    cooldowns: CounterVec,
 }
 
 fn counter(
@@ -31,6 +65,19 @@ fn counter(
     let counter = CounterVec::new(Opts::new(name, help), labels)?;
     registry.register(Box::new(counter.clone()))?;
     Ok(counter)
+}
+
+fn histogram(
+    registry: &Registry,
+    name: &str,
+    help: &str,
+) -> Result<HistogramVec, prometheus::Error> {
+    let histogram = HistogramVec::new(
+        HistogramOpts::new(name, help).buckets(LATENCY_BUCKETS.to_vec()),
+        &GROUP_LABELS,
+    )?;
+    registry.register(Box::new(histogram.clone()))?;
+    Ok(histogram)
 }
 
 fn protocol_label(protocol: Protocol) -> &'static str {
@@ -46,38 +93,128 @@ fn protocol_label(protocol: Protocol) -> &'static str {
     }
 }
 
-fn event_label(event: RoutingEvent) -> &'static str {
-    match event {
-        RoutingEvent::Fallback => "fallback",
-        RoutingEvent::CooldownOpened => "cooldown_opened",
-        RoutingEvent::AffinityHit => "affinity_hit",
-        RoutingEvent::AffinityMiss => "affinity_miss",
-        RoutingEvent::ProvenanceInvalid => "provenance_invalid",
+fn surface_label(surface: Surface) -> &'static str {
+    match surface {
+        Surface::Call(protocol) => protocol_label(protocol),
+        Surface::CountTokens => "count_tokens",
+    }
+}
+
+impl Durations {
+    fn new(registry: &Registry) -> Result<Durations, prometheus::Error> {
+        Ok(Durations {
+            request: histogram(
+                registry,
+                "litellm_request_duration_seconds",
+                "End-to-end request time.",
+            )?,
+            upstream: histogram(
+                registry,
+                "litellm_upstream_duration_seconds",
+                "Time spent in the upstream call of the serving attempt.",
+            )?,
+            ttft: histogram(
+                registry,
+                "litellm_ttft_seconds",
+                "Time to the first streamed token.",
+            )?,
+            overhead: histogram(
+                registry,
+                "litellm_gateway_overhead_seconds",
+                "Request time outside the upstream call.",
+            )?,
+        })
+    }
+}
+
+impl Routing {
+    fn new(registry: &Registry) -> Result<Routing, prometheus::Error> {
+        Ok(Routing {
+            fallbacks: counter(
+                registry,
+                "litellm_fallbacks_total",
+                "Attempts that moved to another deployment or group.",
+                &GROUP_LABELS,
+            )?,
+            affinity_hits: counter(
+                registry,
+                "litellm_affinity_hits_total",
+                "Routing decisions that followed an affinity.",
+                &GROUP_LABELS,
+            )?,
+            affinity_misses: counter(
+                registry,
+                "litellm_affinity_misses_total",
+                "Routing decisions of an affinity policy that found no affinity.",
+                &GROUP_LABELS,
+            )?,
+            provenance_invalid: counter(
+                registry,
+                "litellm_continuity_provenance_invalid_total",
+                "Continuity state whose provenance did not verify.",
+                &GROUP_LABELS,
+            )?,
+            cooldowns: counter(
+                registry,
+                "litellm_deployment_cooldowns_total",
+                "Deployments put into cooldown.",
+                &GROUP_LABELS,
+            )?,
+        })
+    }
+
+    fn of(&self, event: RoutingEvent) -> &CounterVec {
+        match event {
+            RoutingEvent::Fallback => &self.fallbacks,
+            RoutingEvent::CooldownOpened => &self.cooldowns,
+            RoutingEvent::AffinityHit => &self.affinity_hits,
+            RoutingEvent::AffinityMiss => &self.affinity_misses,
+            RoutingEvent::ProvenanceInvalid => &self.provenance_invalid,
+        }
     }
 }
 
 impl MetricsRegistry {
     pub fn new(org_whitelist: BTreeSet<OrgId>) -> Result<MetricsRegistry, prometheus::Error> {
         let registry = Registry::new();
-        let request_labels = ["model_group", "provider", "protocol", "status_class"];
         Ok(MetricsRegistry {
             requests: counter(
                 &registry,
                 "litellm_requests_total",
                 "Requests by outcome class.",
-                &request_labels,
+                &REQUEST_LABELS,
             )?,
             failures: counter(
                 &registry,
                 "litellm_request_failures_total",
                 "Requests that ended in an error status.",
-                &request_labels,
+                &REQUEST_LABELS,
             )?,
-            routing: counter(
+            durations: Durations::new(&registry)?,
+            tokens: counter(
                 &registry,
-                "litellm_routing_events_total",
-                "Routing events.",
-                &["model_group", "provider", "protocol", "event"],
+                "litellm_tokens_total",
+                "Tokens of served requests.",
+                &["model_group", "provider", "protocol", "direction"],
+            )?,
+            spend: counter(
+                &registry,
+                "litellm_spend_total",
+                "Cost of served requests.",
+                &GROUP_LABELS,
+            )?,
+            routing: Routing::new(&registry)?,
+            cache_hits: counter(
+                &registry,
+                "litellm_cache_hits_total",
+                "Response cache lookups that hit.",
+                &GROUP_LABELS,
+            )?,
+            cache_misses: counter(
+                &registry,
+                "litellm_cache_misses_total",
+                "Response cache lookups that missed.",
+                &GROUP_LABELS,
             )?,
             bridge_lossy: counter(
                 &registry,
@@ -90,12 +227,6 @@ impl MetricsRegistry {
                 "litellm_request_control_rejected_total",
                 "Request controls refused.",
                 &["control"],
-            )?,
-            cache: counter(
-                &registry,
-                "litellm_cache_requests_total",
-                "Response cache lookups.",
-                &["model_group", "provider", "protocol", "result"],
             )?,
             registry,
             org_whitelist,
@@ -111,35 +242,73 @@ impl MetricsRegistry {
         String::from_utf8(buffer).unwrap_or_default()
     }
 
-    fn folded<'a>(&self, l: &'a RequestLabels) -> (&'a str, &'a str) {
-        let whitelisted = l.org.is_none_or(|org| self.org_whitelist.contains(&org));
-        if whitelisted {
+    fn listed(&self, l: &RequestLabels) -> bool {
+        l.org.is_none_or(|org| self.org_whitelist.contains(&org))
+    }
+
+    fn group_labels<'a>(&self, l: &'a RequestLabels) -> [&'a str; 3] {
+        let (group, provider) = if self.listed(l) {
             (l.model_group.as_str(), l.provider.as_str())
         } else {
             (ORG_PRIVATE, ORG_PRIVATE)
+        };
+        [group, provider, surface_label(l.surface)]
+    }
+
+    fn org_label(&self, l: &RequestLabels) -> String {
+        match l.org {
+            None => GLOBAL_ORG.to_owned(),
+            Some(org) if self.org_whitelist.contains(&org) => org.to_string(),
+            Some(_) => OTHER_ORG.to_owned(),
         }
+    }
+
+    fn observe(histogram: &HistogramVec, labels: &[&str; 3], seconds: Duration) {
+        histogram
+            .with_label_values(labels)
+            .observe(seconds.as_secs_f64());
     }
 }
 
 impl Metrics for MetricsRegistry {
     fn request(&self, l: &RequestLabels, outcome: &RequestOutcome) {
-        let (group, provider) = self.folded(l);
+        let [group, provider, surface] = self.group_labels(l);
+        let org = self.org_label(l);
         let labels = [
+            org.as_str(),
             group,
             provider,
-            protocol_label(l.protocol),
+            surface,
             outcome.status_class.label(),
         ];
         self.requests.with_label_values(&labels).inc();
         if outcome.status_class != StatusClass::Success {
             self.failures.with_label_values(&labels).inc();
         }
+        let series = [group, provider, surface];
+        Self::observe(&self.durations.request, &series, outcome.e2e);
+        Self::observe(&self.durations.overhead, &series, outcome.overhead);
+        if let Some(upstream) = outcome.upstream {
+            Self::observe(&self.durations.upstream, &series, upstream);
+        }
+        if let Some(ttft) = outcome.ttft {
+            Self::observe(&self.durations.ttft, &series, ttft);
+        }
+        [("input", outcome.tokens_in), ("output", outcome.tokens_out)]
+            .into_iter()
+            .for_each(|(direction, tokens)| {
+                self.tokens
+                    .with_label_values(&[group, provider, surface, direction])
+                    .inc_by(tokens.to_f64().unwrap_or(0.0));
+            });
+        let cost = outcome.cost.to_f64().unwrap_or(0.0).max(0.0);
+        self.spend.with_label_values(&series).inc_by(cost);
     }
 
     fn routing(&self, l: &RequestLabels, ev: RoutingEvent) {
-        let (group, provider) = self.folded(l);
         self.routing
-            .with_label_values(&[group, provider, protocol_label(l.protocol), event_label(ev)])
+            .of(ev)
+            .with_label_values(&self.group_labels(l))
             .inc();
     }
 
@@ -152,10 +321,11 @@ impl Metrics for MetricsRegistry {
     }
 
     fn cache(&self, l: &RequestLabels, hit: bool) {
-        let (group, provider) = self.folded(l);
-        let result = if hit { "hit" } else { "miss" };
-        self.cache
-            .with_label_values(&[group, provider, protocol_label(l.protocol), result])
-            .inc();
+        let counter = if hit {
+            &self.cache_hits
+        } else {
+            &self.cache_misses
+        };
+        counter.with_label_values(&self.group_labels(l)).inc();
     }
 }

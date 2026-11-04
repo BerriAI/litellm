@@ -59,7 +59,7 @@ pub(super) fn quick(edit: impl FnOnce(&mut RoutingPolicy)) -> GroupPolicy {
     }
 }
 
-async fn stubbed(rig: &mut Rig, name: &str) -> DeploymentId {
+pub(super) async fn stubbed(rig: &mut Rig, name: &str) -> DeploymentId {
     stubbed_with(rig, name, quick(|_| {}), 1).await
 }
 

@@ -18,10 +18,11 @@ use litellm_domain::usage::Usage;
 use litellm_ports::billing::{OperationKey, SettleOutcome};
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
-    Call, DeploymentView, Outcome, ProviderId, signature_family, upstream_model_of,
+    Call, DeploymentView, Outcome, Protocol, ProviderId, signature_family, upstream_model_of,
 };
-use litellm_ports::telemetry::RoutingEvent;
+use litellm_ports::telemetry::{RoutingEvent, Surface};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use super::continuation::Resume;
 use super::continuity::{carries_opaque, strip_opaque, wrap_response};
@@ -48,6 +49,24 @@ use crate::router::{
 };
 use litellm_ports::billing::EventMeta;
 
+/// The span of one attempt (design §8.9: `request` -> `router.attempt[n]` -> `provider.call`).
+pub(super) fn attempt_span(attempt: u16) -> tracing::Span {
+    tracing::info_span!("router.attempt", attempt_index = attempt)
+}
+
+/// The `gen_ai.operation.name` of a call on `protocol`.
+fn gen_ai_operation(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::Chat | Protocol::Messages | Protocol::Responses | Protocol::Interactions => {
+            "chat"
+        }
+        Protocol::TextCompletion => "text_completion",
+        Protocol::GenerateContent => "generate_content",
+        Protocol::A2a => "invoke_agent",
+        Protocol::Embeddings => "embeddings",
+    }
+}
+
 /// A completed upstream call, not yet settled.
 pub(super) struct Success<E: CallEndpoint> {
     pub(super) resp: E::Resp,
@@ -59,6 +78,8 @@ pub(super) struct Success<E: CallEndpoint> {
     pub(super) family: String,
     pub(super) path: Vec<ModelGroupId>,
     pub(super) fallback: bool,
+    /// How long the upstream call took, for the request metrics.
+    pub(super) upstream: Duration,
     /// The items of every operation of a call that ran as parts; a plain call settles its one.
     pub(super) items: Option<Vec<litellm_ports::billing::SettleItem>>,
 }
@@ -189,7 +210,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             org: owner,
             model_group: f.requested_name.clone(),
             provider: provider.to_owned(),
-            protocol: E::PROTOCOL,
+            surface: Surface::Call(E::PROTOCOL),
         }
     }
 
@@ -277,6 +298,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                             upstream: None,
                         },
                     )
+                    .instrument(attempt_span(attempt))
                     .await?
                 }
             };
@@ -645,6 +667,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 Ok(AttemptEnd::Served(Served::Complete(Box::new(Success {
                     resp,
                     usage,
+                    upstream: latency,
                     ticket,
                     admitted,
                     served: target.group,
@@ -787,7 +810,15 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             base_url: &prepared.base,
             provider_params: &prepared.row.params.provider,
         };
-        let span = tracing::info_span!("provider.call", attempt);
+        let span = tracing::info_span!(
+            "provider.call",
+            attempt,
+            "gen_ai.operation.name" = gen_ai_operation(E::PROTOCOL),
+            "gen_ai.provider.name" = %prepared.row.provider,
+            "gen_ai.request.model" = %upstream_model_of(&prepared.row, target.captured.as_deref()),
+            "gen_ai.usage.input_tokens" = tracing::field::Empty,
+            "gen_ai.usage.output_tokens" = tracing::field::Empty,
+        );
         let call = Call {
             request,
             deployment: &view,
@@ -805,7 +836,17 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .and_then(|ports| E::invoke(ports, call));
         match invoked {
             Some(future) => match future.await? {
-                Outcome::Complete(resp, usage) if !f.streaming => Ok(Opened::Complete(resp, usage)),
+                Outcome::Complete(resp, usage) if !f.streaming => {
+                    span.record(
+                        "gen_ai.usage.input_tokens",
+                        usage.input_uncached.saturating_add(usage.cache_read),
+                    );
+                    span.record(
+                        "gen_ai.usage.output_tokens",
+                        usage.output_text.saturating_add(usage.output_reasoning),
+                    );
+                    Ok(Opened::Complete(resp, usage))
+                }
                 Outcome::Stream(stream) if f.streaming => Ok(Opened::Stream(stream)),
                 Outcome::Complete(..) | Outcome::Stream(_) => Err(internal_failure()),
             },
@@ -915,6 +956,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let Success {
             resp,
             usage,
+            upstream,
             ticket,
             admitted,
             served,
@@ -992,6 +1034,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         seen.tokens_in = usage.input_uncached.saturating_add(usage.cache_read);
         seen.tokens_out = usage.output_text.saturating_add(usage.output_reasoning);
         seen.cost = cost.map(|cost| cost.amount()).unwrap_or_default();
+        seen.upstream = Some(upstream);
         let body = self.wrap(&f, final_resp, &family)?;
         Ok(CallResponse {
             status: 200,

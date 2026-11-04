@@ -16,11 +16,12 @@ use litellm_domain::router::continuation::{
 use litellm_domain::usage::Usage;
 use litellm_ports::provider::{DeploymentView, FrozenRequest, ProviderId, upstream_model_of};
 use litellm_ports::telemetry::RoutingEvent;
+use rust_decimal::Decimal;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::CallEndpoint;
-use super::attempt::{AttemptEnd, Served, Stop};
+use super::attempt::{AttemptEnd, Served, Stop, attempt_span};
 use super::pipeline::{CallPipeline, Frozen, deployment_url, frozen_request};
 use super::stream::StreamSuccess;
 use crate::catalog::lookup;
@@ -28,6 +29,7 @@ use crate::config::Snapshot;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::plugins::PluginMode;
 use crate::router::group_deployments;
+use tracing::Instrument;
 
 /// What of a continuation's first text is the prefill coming back, held until it is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +92,7 @@ pub struct Identity {
 pub struct Carried {
     pub prompt: u64,
     pub output: u64,
+    pub cost: Decimal,
 }
 
 impl Carried {
@@ -102,6 +105,15 @@ impl Carried {
                 .output
                 .saturating_add(usage.output_text)
                 .saturating_add(usage.output_reasoning),
+            cost: self.cost,
+        }
+    }
+
+    /// The cost of the attempts before this one, with `cost` of the attempt just settled.
+    pub fn plus_cost(self, cost: Decimal) -> Carried {
+        Carried {
+            cost: self.cost.checked_add(cost).unwrap_or(Decimal::MAX),
+            ..self
         }
     }
 }
@@ -302,6 +314,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                         upstream: None,
                     },
                 )
+                .instrument(attempt_span(this))
                 .await;
             match ended {
                 Ok(AttemptEnd::Served(Served::Stream(success))) => return Opening::Open(success),

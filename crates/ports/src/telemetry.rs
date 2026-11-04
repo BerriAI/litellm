@@ -8,6 +8,14 @@ use rust_decimal::Decimal;
 
 use crate::provider::Protocol;
 
+/// What a request metric counts: a call on one wire protocol, or a token count (which has no
+/// protocol of its own and must not be mixed into the Messages calls it resembles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    Call(Protocol),
+    CountTokens,
+}
+
 /// The labels every request metric carries. `org` is the owner of an organization-private
 /// resource (`None` for a global one); the registry folds such a resource into `org_private`
 /// unless the organization is whitelisted (§8.9 cardinality).
@@ -16,7 +24,7 @@ pub struct RequestLabels {
     pub org: Option<OrgId>,
     pub model_group: String,
     pub provider: String,
-    pub protocol: Protocol,
+    pub surface: Surface,
 }
 
 /// The class of an HTTP status, as the `status_class` label.

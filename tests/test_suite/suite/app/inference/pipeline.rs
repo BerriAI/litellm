@@ -242,7 +242,7 @@ async fn connection_refused_retries_then_falls_back() {
             "attempt 0 is admitted before routing"
         );
         assert!(plans[1].deployment.is_some() && plans[2].deployment.is_some());
-        assert!(rig.metrics.render().contains(r#"event="fallback""#));
+        assert!(rig.metrics.render().contains("litellm_fallbacks_total{"));
         rig.close().await;
     })
     .await;
@@ -757,7 +757,7 @@ async fn wrapped_signature_is_unwrapped_and_pins_the_family() {
         assert!(matches!(unpinned, Err(AppError::Upstream(_))), "{unpinned:?}");
         let sent = body_of(&other_proxy.captured_requests()[0]);
         assert_eq!(sent["messages"][1]["thinking_blocks"][0]["signature"], forged.as_str());
-        assert!(rig.metrics.render().contains(r#"event="provenance_invalid""#));
+        assert!(rig.metrics.render().contains("litellm_continuity_provenance_invalid_total{"));
         rig.close().await;
     })
     .await;

@@ -15,9 +15,10 @@ use litellm_domain::router::commit::AttemptState;
 use litellm_domain::router::policy::Hedge;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use super::CallEndpoint;
-use super::attempt::{AttemptEnd, DriveState, Served, Stop};
+use super::attempt::{AttemptEnd, DriveState, Served, Stop, attempt_span};
 use super::pipeline::{CallPipeline, Frozen};
 use crate::admission::Ticket;
 use crate::error::AppError;
@@ -256,6 +257,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 None,
                 stop,
             )
+            .instrument(attempt_span(attempt))
             .await;
         (index, ended)
     }

@@ -30,7 +30,7 @@ impl Visit for FieldMap {
     }
 }
 
-type Closed = Arc<Mutex<Vec<(String, Fields)>>>;
+type Closed = Arc<Mutex<Vec<(String, Fields, Option<String>)>>>;
 
 struct CaptureLayer(Closed);
 
@@ -61,10 +61,11 @@ where
                 .remove::<FieldMap>()
                 .map(|map| map.0)
                 .unwrap_or_default();
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((span.name().to_owned(), fields));
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).push((
+                span.name().to_owned(),
+                fields,
+                span.parent().map(|parent| parent.name().to_owned()),
+            ));
         }
     }
 }
@@ -114,8 +115,20 @@ impl SpanCapture {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .filter(|(span_name, _)| span_name == name)
-            .map(|(_, fields)| fields.clone())
+            .filter(|(span_name, ..)| span_name == name)
+            .map(|(_, fields, _)| fields.clone())
+            .collect()
+    }
+
+    /// The name of the parent span of every closed span called `name` (`None` for a root), in
+    /// closing order.
+    pub fn parents_of(&self, name: &str) -> Vec<Option<String>> {
+        self.closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(span_name, ..)| span_name == name)
+            .map(|(.., parent)| parent.clone())
             .collect()
     }
 }

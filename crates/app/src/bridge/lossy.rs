@@ -4,7 +4,10 @@
 use std::collections::HashSet;
 
 use litellm_domain::router::policy::UnsupportedPolicy;
+use litellm_ports::telemetry::Metrics;
 use litellm_protocol::Extra;
+
+use super::Bridge;
 
 /// Field names are client-controlled (unknown keys), so the report is bounded (E-T12-1 ⑥).
 const MAX_RECORDED_FIELDS: usize = 64;
@@ -42,6 +45,12 @@ impl LossyReport {
     /// Names for trace and `litellm_bridge_lossy_total{bridge, field}`.
     pub fn lossy(&self) -> impl Iterator<Item = &str> {
         self.with(Fidelity::Lossy)
+    }
+
+    /// Counts each lossy field on `litellm_bridge_lossy_total{bridge, field}`.
+    pub fn record(&self, bridge: Bridge, metrics: &dyn Metrics) {
+        self.lossy()
+            .for_each(|field| metrics.bridge_lossy(bridge.name(), field));
     }
 
     /// Names for `x-litellm-dropped-params`.

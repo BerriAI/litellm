@@ -7,7 +7,7 @@
 use std::num::NonZeroU32;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures_util::{StreamExt, stream};
 use litellm_domain::admission::models::ResolvedModel;
@@ -382,7 +382,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         .buffered(self.svc.cfg.part_concurrency.get())
         .collect()
         .await;
-        let ran = Ran::of(ends, cancel.is_cancelled());
+        let ran = Ran::of(ends, cancel.is_cancelled(), started.elapsed());
         self.report_attempt(
             f,
             routed.target,
@@ -439,6 +439,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             ends,
             tokens,
             usage,
+            latency,
             ..
         } = ran;
         let Routed {
@@ -476,6 +477,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             family: prepared.family,
             path: path.to_vec(),
             fallback,
+            upstream: latency,
             items: Some(items),
         }))))
     }
@@ -490,16 +492,18 @@ struct Ran<R> {
     tokens: u64,
     first_error: Option<UpstreamError>,
     any_done: bool,
+    latency: Duration,
 }
 
 impl<R> Ran<R> {
-    fn of(ends: Vec<PartEnd<R>>, plugin_halted: bool) -> Ran<R> {
+    fn of(ends: Vec<PartEnd<R>>, plugin_halted: bool, latency: Duration) -> Ran<R> {
         let usage = total_usage(ends.iter().filter_map(|end| match end {
             PartEnd::Done(_, usage) => Some(usage),
             PartEnd::Failed(_) | PartEnd::Skipped => None,
         }));
         Ran {
             plugin_halted,
+            latency,
             tokens: tokens_of(&usage),
             first_error: ends.iter().find_map(|end| match end {
                 PartEnd::Failed(error) => Some(error.clone()),

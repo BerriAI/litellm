@@ -15,9 +15,11 @@ use litellm_domain::billing::{PartialReason, SettlementBasis};
 use litellm_domain::ids::ModelGroupId;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::policy::Hedge;
+use litellm_test_suite::spans::SpanCapture;
 use litellm_test_suite::tenant::GroupPolicy;
 use serde_json::json;
 
+use super::metrics::{group_labels, has_series, input_of, tokens_series, value_of};
 use super::rig::{Edit, Rig, STUB, Scripted, binding, closed_base, default_script, delta, finish};
 use super::stream::{
     DONE, all_frames, basis_of, body_of, evidence_of, overloaded, quick, settled_operations,
@@ -501,6 +503,105 @@ async fn a_slow_admission_of_the_next_attempt_does_not_hold_up_the_running_ones(
             "the late admission is given up"
         );
         assert_eq!(open_state(&rig).await, (0, 0));
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_streamed_hedge_loser_is_neither_a_request_nor_a_failure() {
+    bounded(async {
+        let mut rig = Rig::open("hedge_metrics_stream", Setup::default()).await;
+        stub_group(&mut rig, "fast", hedged(2, 50), 2).await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .extend([slow_then_cut(), default_script(&rig.stub.usage)]);
+        let response = rig.call(streamed("fast"), &[]).await.unwrap();
+        all_frames(body_of(response)).await;
+        settled_operations(&rig, 2).await;
+        let usage = rig.stub.usage.clone();
+        let text = rig.metrics.render();
+        let group = group_labels("fast");
+        assert_eq!(
+            value_of(
+                &text,
+                &format!("litellm_requests_total{{{group},status_class=\"2xx\"}}")
+            ),
+            1.0,
+            "{text}"
+        );
+        assert!(
+            !has_series(&text, "litellm_request_failures_total{"),
+            "{text}"
+        );
+        assert_eq!(
+            value_of(&text, &tokens_series("input", "fast", "chat", "stubchat")),
+            input_of(&usage),
+            "only the served attempt's tokens: {text}"
+        );
+        assert!(!has_series(&text, "litellm_fallbacks_total{"), "{text}");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_plain_hedge_loser_is_neither_a_request_nor_a_failure() {
+    bounded(async {
+        let mut rig = Rig::open("hedge_metrics_plain", Setup::default()).await;
+        stub_group(&mut rig, "plain", hedged(2, 50), 2).await;
+        rig.stub.pause.store(true, Ordering::SeqCst);
+        rig.call(super::rig::chat("plain"), &[]).await.unwrap();
+        assert_eq!(rig.stack.in_state("uncertain").await, 1);
+        let text = rig.metrics.render();
+        let group = group_labels("plain");
+        assert_eq!(
+            value_of(
+                &text,
+                &format!("litellm_requests_total{{{group},status_class=\"2xx\"}}")
+            ),
+            1.0,
+            "{text}"
+        );
+        assert!(
+            !has_series(&text, "litellm_request_failures_total{"),
+            "{text}"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn every_hedged_attempt_has_its_own_span_under_the_request() {
+    bounded(async {
+        let mut rig = Rig::open("hedge_spans", Setup::default()).await;
+        stub_group(&mut rig, "fast", hedged(2, 50), 2).await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .extend([slow_then_cut(), default_script(&rig.stub.usage)]);
+        let cap = SpanCapture::install();
+        let response = rig.call(streamed("fast"), &[]).await.unwrap();
+        all_frames(body_of(response)).await;
+        let mut attempts: Vec<String> = cap
+            .closed("router.attempt")
+            .iter()
+            .map(|fields| fields["attempt_index"].clone())
+            .collect();
+        attempts.sort();
+        assert_eq!(attempts, vec!["0", "1"]);
+        assert!(
+            cap.parents_of("router.attempt")
+                .iter()
+                .all(|parent| parent.as_deref() == Some("request"))
+        );
         rig.close().await;
     })
     .await;
