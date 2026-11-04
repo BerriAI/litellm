@@ -15,8 +15,8 @@ use litellm_domain::authz::{Role, RoleGrant};
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::identity::AuthSettings;
 use litellm_domain::identity::login::{
-    ClaimStatus, IdentityChannel, InvitationMatch, LinkedUser, LoginPlan, OrgAuthPolicy,
-    UserStatus, VerifiedAssertion,
+    ClaimStatus, IdentityChannel, LinkedUser, LoginPlan, OrgAuthPolicy, UserStatus,
+    VerifiedAssertion,
 };
 use litellm_domain::identity::mapping::{
     GrantTarget, MappingMatch, MappingTarget, RoleDiff, RoleMapping, RoleSync,
@@ -417,21 +417,18 @@ pub struct SessionSubject {
 }
 
 /// What the database says about an assertion before the login is decided (§8.21.4 steps 1 and 2).
-/// `invitation` is a pending invitation for the assertion's e-mail, addressed by
-/// `invitation_id`; `current_provider_grants` is what the provider granted to the linked user so far, empty when
+/// `current_provider_grants` is what the provider granted to the linked user so far, empty when
 /// there is no link.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LoginLookup {
     pub linked: Option<LinkedUser>,
-    pub invitation: Option<InvitationMatch>,
-    pub invitation_id: Option<InvitationId>,
     pub verified_domain_org: Option<OrgId>,
     pub current_provider_grants: BTreeSet<GrantTarget>,
     pub user_is_platform_admin: bool,
 }
 
 /// Ids the login transaction may need, drawn from the `IdGen` by the caller: the new user, the
-/// new identity row, one membership per added grant plus one for an accepted invitation, the
+/// new identity row, one membership per added grant, the
 /// role-sync audit row and the alert raised when a platform role is protected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginIds {
@@ -453,7 +450,6 @@ pub struct AppliedPlan {
     pub email: Option<String>,
     /// The sanitized display name of the verified assertion; written to the user when present.
     pub display_name: Option<String>,
-    pub invitation: Option<InvitationId>,
     pub diff: RoleDiff,
     pub limit: Option<LimitContext>,
     pub ids: LoginIds,
@@ -596,9 +592,8 @@ pub trait LoginRepo: Send + Sync {
         user: UserId,
     ) -> impl Future<Output = Result<Option<SessionSubject>, IdentityRepoError>> + Send;
 
-    /// The facts `decide_login` needs: the user `(provider, subject)` is linked to, else a
-    /// pending invitation of `email` (already normalized), the organization that verified the
-    /// e-mail's domain, and what the provider granted so far. Never matches a user by e-mail.
+    /// The facts `decide_login` needs: the user `(provider, subject)` is linked to, the
+    /// organization that verified the e-mail's domain, and what the provider granted so far. Never matches a user by e-mail.
     fn login_facts(
         &self,
         provider: IdentityProviderId,
@@ -606,13 +601,11 @@ pub trait LoginRepo: Send + Sync {
         email: Option<&str>,
     ) -> impl Future<Output = Result<LoginLookup, IdentityRepoError>> + Send;
 
-    /// One transaction, serialized per `(provider, subject)`: creates the user of a JIT plan or
-    /// links the invited one (consuming the invitation exactly once and granting its
-    /// membership), writes the `user_identities` row, counts the license counters of
+    /// One transaction, serialized per `(provider, subject)`: creates the user of a JIT plan, writes the
+    /// `user_identities` row, counts the license counters of
     /// `plan.limit`, applies `plan.diff` to the memberships and platform role the provider
     /// granted, raises `session_epoch` by one when anything was removed, stamps `last_login_at`,
-    /// bumps the revision of the organizations touched and audits `identity.login_jit` or
-    /// `identity.link` under `audit` and `identity.role_sync` under `plan.ids.sync_audit`.
+    /// bumps the revision of the organizations touched and audits `identity.login_jit` under `audit` and `identity.role_sync` under `plan.ids.sync_audit`.
     fn apply_login(
         &self,
         audit: &AuditEntry,
@@ -799,6 +792,7 @@ pub struct MergeRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MergeReport {
     pub identities: u64,
+    pub invitations_voided: u64,
     pub memberships_moved: u64,
     pub memberships_dropped: u64,
     pub keys: u64,

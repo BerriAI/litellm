@@ -1079,6 +1079,11 @@ async fn merge_moves_links_memberships_and_keys_in_one_step() {
         for row in &rows {
             assert!(row.details.contains(&from.to_string()), "{}", row.details);
             assert!(row.details.contains(&into.to_string()), "{}", row.details);
+            let details: serde_json::Value = serde_json::from_str(&row.details).unwrap();
+            assert_eq!(
+                details["invitations_voided"], 1,
+                "the pending invitation to the absorbed address is counted"
+            );
         }
     })
     .await;
@@ -1883,7 +1888,6 @@ async fn unlinking_the_only_login_method_keeps_the_account_but_blocks_jit() {
             channel: IdentityChannel::PlatformOidc,
             email: Some("only-link@example.test".to_owned()),
             display_name: None,
-            invitation: None,
             diff: RoleDiff::default(),
             limit: None,
             ids: LoginIds {

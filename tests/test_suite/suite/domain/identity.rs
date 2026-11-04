@@ -1189,8 +1189,8 @@ mod providers_mapping_login {
 
     use litellm_domain::authz::{Role, RoleGrant, RoleScope};
     use litellm_domain::identity::login::{
-        IdentityChannel, InvitationMatch, LinkedUser, LoginDenied, LoginFacts, LoginMethod,
-        LoginPlan, OrgAuthPolicy, UserStatus, VerifiedAssertion, decide_login, email_trusted,
+        IdentityChannel, LinkedUser, LoginDenied, LoginFacts, LoginMethod, LoginPlan,
+        OrgAuthPolicy, UserStatus, VerifiedAssertion, decide_login, email_trusted,
     };
     use litellm_domain::identity::mapping::{
         GrantTarget, MappingError, MappingMatch, MappingTarget, RoleDiff, RoleMapping, RoleSync,
@@ -2002,7 +2002,6 @@ mod providers_mapping_login {
             email: Some("dev@acme.example"),
             email_trusted: true,
             verified_domain_org: None,
-            invitation: None,
             allowed_email_domains: NONE,
             required_groups: NONE,
             groups: NONE,
@@ -2032,13 +2031,6 @@ mod providers_mapping_login {
             })
         };
         let active = linked(UserStatus::Active, Some(o1));
-        let invite = |org, user_home_org| {
-            Some(InvitationMatch {
-                user: user(8),
-                org,
-                user_home_org,
-            })
-        };
         let untrusted = email_trusted(
             EmailTrust::VerifiedClaim,
             &VerifiedAssertion {
@@ -2068,7 +2060,6 @@ mod providers_mapping_login {
         let o1_enforced_any = BTreeMap::from([(o1, enforced_any)]);
         let o1_open_o2_enforced_p3 =
             BTreeMap::from([(o1, OPEN_POLICIES[&o1].clone()), (o2, enforced_p3.clone())]);
-        let o2_enforced_p3 = BTreeMap::from([(o2, enforced_p3)]);
 
         let cases: Vec<(&str, LoginFacts<'_>, Result<LoginPlan, LoginDenied>)> = vec![
             (
@@ -2104,87 +2095,6 @@ mod providers_mapping_login {
                     ..facts(org_sso)
                 },
                 Err(D::Disabled),
-            ),
-            // Invitation linking on an organization IdP (§8.21.2 ③, E-T5-1 ③).
-            (
-                "org invite all bound to the provider org",
-                LoginFacts {
-                    invitation: invite(o1, Some(o1)),
-                    verified_domain_org: Some(o1),
-                    ..facts(org_sso)
-                },
-                Ok(P::LinkInvited(user(8))),
-            ),
-            (
-                "org invite issued by another org",
-                LoginFacts {
-                    invitation: invite(o2, Some(o1)),
-                    verified_domain_org: Some(o1),
-                    ..facts(org_sso)
-                },
-                Err(D::NotProvisioned),
-            ),
-            (
-                "org invite with unverified domain",
-                LoginFacts {
-                    invitation: invite(o1, Some(o1)),
-                    ..facts(org_sso)
-                },
-                Err(D::NotProvisioned),
-            ),
-            (
-                "org invite with domain verified for another org",
-                LoginFacts {
-                    invitation: invite(o1, Some(o1)),
-                    verified_domain_org: Some(o2),
-                    ..facts(org_sso)
-                },
-                Err(D::NotProvisioned),
-            ),
-            (
-                "org invite of a user homed in another org",
-                LoginFacts {
-                    invitation: invite(o1, Some(o2)),
-                    verified_domain_org: Some(o1),
-                    ..facts(org_sso)
-                },
-                Err(D::NotProvisioned),
-            ),
-            (
-                "org invite of a user without home org",
-                LoginFacts {
-                    invitation: invite(o1, None),
-                    verified_domain_org: Some(o1),
-                    ..facts(org_sso)
-                },
-                Err(D::NotProvisioned),
-            ),
-            (
-                "org invite needs trusted email",
-                LoginFacts {
-                    invitation: invite(o1, Some(o1)),
-                    verified_domain_org: Some(o1),
-                    email_trusted: false,
-                    ..facts(org_sso)
-                },
-                Err(D::NotProvisioned),
-            ),
-            (
-                "platform invite of any org with trusted email",
-                LoginFacts {
-                    invitation: invite(o2, Some(o2)),
-                    ..facts(platform)
-                },
-                Ok(P::LinkInvited(user(8))),
-            ),
-            (
-                "platform invite needs trusted email",
-                LoginFacts {
-                    invitation: invite(o2, Some(o2)),
-                    email_trusted: false,
-                    ..facts(platform)
-                },
-                Err(D::NotProvisioned),
             ),
             (
                 "platform jit without trusted email",
@@ -2393,25 +2303,6 @@ mod providers_mapping_login {
                 Err(D::PolicyUnavailable),
             ),
             (
-                "invitation link with no loaded policy",
-                LoginFacts {
-                    invitation: invite(o2, Some(o2)),
-                    org_policies: &NO_POLICIES,
-                    ..facts(platform)
-                },
-                Err(D::PolicyUnavailable),
-            ),
-            (
-                "org invitation link with no loaded policy",
-                LoginFacts {
-                    invitation: invite(o1, Some(o1)),
-                    verified_domain_org: Some(o1),
-                    org_policies: &NO_POLICIES,
-                    ..facts(org_sso)
-                },
-                Err(D::PolicyUnavailable),
-            ),
-            (
                 "org jit with no loaded policy",
                 LoginFacts {
                     jit_enabled: true,
@@ -2499,24 +2390,6 @@ mod providers_mapping_login {
                 Ok(P::JitPlatform),
             ),
             (
-                "invited user without home org takes the invitation org's policy",
-                LoginFacts {
-                    invitation: invite(o1, None),
-                    org_policies: &o1_enforced_p3,
-                    ..facts(platform)
-                },
-                Err(D::PolicyRequiresOtherProvider),
-            ),
-            (
-                "invited user takes the home org's policy",
-                LoginFacts {
-                    invitation: invite(o1, Some(o2)),
-                    org_policies: &o2_enforced_p3,
-                    ..facts(platform)
-                },
-                Err(D::PolicyRequiresOtherProvider),
-            ),
-            (
                 "platform admin ignores org policy on sso",
                 LoginFacts {
                     linked_user: active,
@@ -2553,15 +2426,6 @@ mod providers_mapping_login {
                     ..facts(LoginMethod::LocalPassword)
                 },
                 Ok(P::Existing(user(7))),
-            ),
-            (
-                "local password never provisions",
-                LoginFacts {
-                    jit_enabled: true,
-                    invitation: invite(o1, Some(o1)),
-                    ..facts(LoginMethod::LocalPassword)
-                },
-                Err(D::NotProvisioned),
             ),
             (
                 "disabled local user",

@@ -231,7 +231,7 @@ fn db(e: impl std::fmt::Display) -> LoginRepoError {
 
 fn existing_user(plan: &LoginPlan) -> Option<UserId> {
     match plan {
-        LoginPlan::Existing(u) | LoginPlan::LinkInvited(u) => Some(*u),
+        LoginPlan::Existing(u) => Some(*u),
         LoginPlan::JitPlatform | LoginPlan::JitOrg(_) => None,
     }
 }
@@ -309,7 +309,6 @@ impl PgLoginRepo {
             current_provider_grants: grants,
             user_is_platform_admin: row.platform_role.as_deref()
                 == Some(Role::PlatformAdmin.name()),
-            ..LoginLookup::default()
         })
     }
 
@@ -351,9 +350,6 @@ impl PgLoginRepo {
             LoginPlan::Existing(user) => {
                 touch_existing(&mut tx, plan, user).await?;
                 (user, false)
-            }
-            LoginPlan::LinkInvited(_) => {
-                return Err(db("linking a user through an invitation is not offered"));
             }
             LoginPlan::JitPlatform => {
                 create_jit_user(&mut tx, audit, plan, None).await?;
@@ -435,9 +431,7 @@ async fn lock_subject(conn: &mut PgConnection, plan: &AppliedPlan) -> Result<(),
     let consistent = match (plan.plan, owner) {
         (LoginPlan::Existing(user), Some(owner)) => owner == to_uuid(user.ulid()),
         (LoginPlan::Existing(_), None) => false,
-        (LoginPlan::LinkInvited(_) | LoginPlan::JitPlatform | LoginPlan::JitOrg(_), owner) => {
-            owner.is_none()
-        }
+        (LoginPlan::JitPlatform | LoginPlan::JitOrg(_), owner) => owner.is_none(),
     };
     if consistent {
         Ok(())

@@ -169,8 +169,7 @@ fn normalized(a: VerifiedAssertion) -> VerifiedAssertion {
 
 fn limit_point(plan: &LoginPlan, channel: IdentityChannel) -> Option<LimitPoint> {
     match (plan, channel.controlled()) {
-        (LoginPlan::Existing(_), _) | (LoginPlan::LinkInvited(_), false) => None,
-        (LoginPlan::LinkInvited(_), true) => Some(LimitPoint::NewControlledLink),
+        (LoginPlan::Existing(_), _) => None,
         (LoginPlan::JitPlatform | LoginPlan::JitOrg(_), true) => Some(LimitPoint::ControlledJit),
         (LoginPlan::JitPlatform | LoginPlan::JitOrg(_), false) => Some(LimitPoint::PlatformOidcJit),
     }
@@ -295,7 +294,6 @@ where
             email: assertion.email.as_deref(),
             email_trusted: trusted,
             verified_domain_org: lookup.verified_domain_org,
-            invitation: lookup.invitation,
             allowed_email_domains: settings.allowed_email_domains,
             required_groups: settings.required_groups,
             groups: &assertion.groups,
@@ -333,14 +331,13 @@ where
                 .display_name
                 .as_deref()
                 .and_then(sanitize_display_name),
-            invitation: lookup.invitation_id,
             diff,
         };
         let audit = AuditEntry {
             id: EventId::new(self.ids.ulid()),
             actor_kind: AuditActorKind::User,
             actor_id: match plan {
-                LoginPlan::Existing(u) | LoginPlan::LinkInvited(u) => u.to_string(),
+                LoginPlan::Existing(u) => u.to_string(),
                 LoginPlan::JitPlatform | LoginPlan::JitOrg(_) => applied.ids.user.to_string(),
             },
         };
@@ -354,8 +351,8 @@ where
         Ok(done.user)
     }
 
-    /// The policies `decide_login` may need: the linked user's home organization, the
-    /// invitation's organization and the invited user's home, and the provider's organization.
+    /// The policies `decide_login` may need: the linked user's home organization and the
+    /// provider's organization.
     fn org_policies(
         &self,
         p: &LoadedProvider,
@@ -369,12 +366,6 @@ where
             .linked
             .and_then(|u| u.home_org)
             .into_iter()
-            .chain(
-                lookup
-                    .invitation
-                    .into_iter()
-                    .flat_map(|i| std::iter::once(i.org).chain(i.user_home_org)),
-            )
             .chain(provider_org)
             .collect::<BTreeSet<OrgId>>()
             .into_iter()
@@ -453,13 +444,12 @@ where
         }
     }
 
-    /// Ids for the rows a login may write: one membership per added grant and one for an
-    /// accepted invitation.
+    /// Ids for the rows a login may write: one membership per added grant.
     fn login_ids(&self, grants: usize) -> LoginIds {
         LoginIds {
             user: UserId::new(self.ids.ulid()),
             identity: UserIdentityId::new(self.ids.ulid()),
-            memberships: (0..=grants)
+            memberships: (0..grants)
                 .map(|_| MembershipId::new(self.ids.ulid()))
                 .collect(),
             sync_audit: EventId::new(self.ids.ulid()),
