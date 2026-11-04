@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE users SET deleted_at = now(), updated_at = now(), version = version + 1\n              WHERE id = $1 AND deleted_at IS NULL AND status = 'active'\n                AND password_hash IS NULL AND platform_role IS NULL\n                AND managed_by_provider_id IS NULL\n                AND NOT EXISTS (SELECT 1 FROM user_identities x WHERE x.user_id = users.id)\n                AND NOT EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = users.id)\n                AND NOT EXISTS (SELECT 1 FROM invitations o\n                                 WHERE o.user_id = users.id AND o.accepted_at IS NULL\n                                   AND o.revoked_at IS NULL)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "759c63f28aa26f59b83a6da924fb04c4c1bc6697d9c89fcc22dbe83f0dbc87ff"
+}

@@ -31,6 +31,7 @@ use litellm_domain::ids::{
     EventId, IdentityProviderId, InvitationId, MembershipId, OrgId, TeamId, UserId,
 };
 use litellm_domain::keys::hash_token;
+use litellm_domain::license::limits::{LimitPoint, Limits};
 use litellm_infra_http::{HttpClients, HttpConfig, UrlPolicy};
 use litellm_infra_identity::{Argon2Hasher, HibpClient};
 use litellm_infra_postgres::identity::PgIdentityRepo;
@@ -42,11 +43,11 @@ use litellm_infra_redis::{KeySpace, RedisFlowStore, RedisLoginThrottle, RedisSes
 use litellm_infra_secrets::{KeyRing, KeyRingSubkeys};
 use litellm_ports::clock::Clock;
 use litellm_ports::identity::{
-    ClaimError, IdentityRepo, InvitationClaim, InvitationRepo, LoginRepo, NewInvitation,
-    NewProvider, ProviderDraft, ProviderMode,
+    ClaimError, IdentityRepo, IdentityRepoError, InvitationClaim, InvitationRepo, LoginRepo,
+    NewInvitation, NewProvider, ProviderDraft, ProviderMode,
 };
 use litellm_ports::license::LimitContext;
-use litellm_ports::secrets::{KekId, KekState, RewrapPhase};
+use litellm_ports::secrets::{KekId, KekState, RewrapPhase, SubkeyPurpose};
 use litellm_ports::sessions::SessionHash;
 use litellm_ports::tenancy::{Actor, AuditActorKind, AuditEntry};
 use litellm_test_suite::redis::TestRedis;
@@ -1301,7 +1302,7 @@ async fn existing_and_placeholder_addresses_cannot_be_invited() {
         let oa = rig.org_admin("oa@example.test", rig.org()).await;
         let before = (rig.count("users").await, rig.count("invitations").await);
 
-        for email in ["root@example.test", "dev@example.test", "OA@example.test"] {
+        for email in ["dev@example.test", "OA@example.test"] {
             assert_eq!(
                 rig.invite(&oa, Some(rig.team()), email, Role::Member)
                     .await
@@ -1310,6 +1311,17 @@ async fn existing_and_placeholder_addresses_cannot_be_invited() {
                 "{email}"
             );
         }
+        let hidden = rig
+            .invite(&oa, Some(rig.team()), "root@example.test", Role::Member)
+            .await;
+        assert!(
+            hidden.is_ok(),
+            "an account outside the organization looks like a fresh address"
+        );
+        assert_eq!(
+            (rig.count("users").await, rig.count("invitations").await),
+            before
+        );
         let platform_role = sqlx::query_scalar!(
             "SELECT platform_role FROM users WHERE email = 'root@example.test'"
         )
@@ -1880,6 +1892,443 @@ async fn shadow_provider_is_not_an_organizations_sign_in() {
                 .unwrap_err(),
             OnboardingError::SsoUnavailable,
             "a shadow provider cannot sign anyone in"
+        );
+    })
+    .await;
+}
+
+fn hard_limit(users: i64) -> LimitContext {
+    LimitContext {
+        point: LimitPoint::ControlledJit,
+        limits: Some(Limits {
+            max_users: Some(u64::try_from(users).unwrap()),
+            ..Limits::default()
+        }),
+        auto_router_entitled: false,
+        audit_id: EventId::new(Ulid::new()),
+        alert_id: EventId::new(Ulid::new()),
+    }
+}
+
+fn new_invitation(rig: &Rig, email: &str) -> NewInvitation {
+    NewInvitation {
+        id: InvitationId::new(Ulid::new()),
+        user: UserId::new(Ulid::new()),
+        org: rig.org(),
+        team: Some(rig.team()),
+        email: email.to_owned(),
+        role: Role::Member,
+        token_sha256: rand_hash(),
+        expires_at: rig.fx.clock.now().checked_add(INVITATION_TTL).unwrap(),
+    }
+}
+
+fn rand_hash() -> [u8; 32] {
+    let mut hash = [0_u8; 32];
+    OsRng.fill_bytes(&mut hash);
+    hash
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_full_hard_user_limit_refuses_the_invitation_with_a_typed_error() {
+    bounded(async {
+        let rig = Rig::new("onb_limit").await;
+        let seats = rig.user_seats().await;
+        let (users, invitations) = (rig.count("users").await, rig.count("invitations").await);
+        let outcome = rig
+            .repo()
+            .create(
+                &audit(),
+                &new_invitation(&rig, "full@example.test"),
+                &hard_limit(seats),
+            )
+            .await;
+        assert!(
+            matches!(outcome, Err(IdentityRepoError::LicenseLimit(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            (
+                rig.count("users").await,
+                rig.count("invitations").await,
+                rig.user_seats().await
+            ),
+            (users, invitations, seats)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn concurrent_invitations_never_cross_the_user_limit() {
+    bounded(async {
+        let rig = Rig::new("onb_limit_race").await;
+        let seats = rig.user_seats().await;
+        let users = rig.count("users").await;
+        let attempts = (0..5).map(|i| {
+            let (repo, new) = (
+                rig.repo(),
+                new_invitation(&rig, &format!("race{i}@example.test")),
+            );
+            async move { repo.create(&audit(), &new, &hard_limit(seats + 1)).await }
+        });
+        let results = join_all(attempts).await;
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert!(
+            results
+                .iter()
+                .filter(|r| r.is_err())
+                .all(|r| matches!(r, Err(IdentityRepoError::LicenseLimit(_))))
+        );
+        assert_eq!(rig.count("users").await, users + 1);
+        assert_eq!(rig.user_seats().await, seats + 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn foreign_account_addresses_look_like_fresh_ones_to_org_admins() {
+    bounded(async {
+        let rig = Rig::new("onb_no_enumeration").await;
+        let oa = rig.org_admin("oa@example.test", rig.org()).await;
+        let globex = rig.fx.h.org("globex").await;
+        let bob = rig.fx.h.user("bob@globex.test", None).await;
+        let globex_team = rig.fx.h.team(globex, "ops").await;
+        rig.fx
+            .h
+            .member(bob, globex, Some(globex_team), Role::Member)
+            .await;
+        let before = (rig.count("users").await, rig.count("invitations").await);
+
+        let foreign = rig
+            .invite(&oa, Some(rig.team()), "bob@globex.test", Role::Member)
+            .await;
+        let fresh = rig
+            .invite(&oa, Some(rig.team()), "nobody@globex.test", Role::Member)
+            .await;
+        let (foreign, fresh) = (foreign.unwrap(), fresh.unwrap());
+        let shape = |link: &InvitationLink| {
+            let url = Url::parse(link.url.expose()).unwrap();
+            (
+                url.path().to_owned(),
+                url.query_pairs()
+                    .map(|(k, v)| (k.into_owned(), v.len()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(shape(&foreign), shape(&fresh));
+        assert_eq!(
+            (rig.count("users").await, rig.count("invitations").await),
+            (before.0 + 1, before.1 + 1),
+            "only the fresh address created anything"
+        );
+        assert_eq!(rig.password_hash(bob).await, None);
+
+        let request = InviteRequest {
+            org: rig.org(),
+            team: Some(rig.team()),
+            email: "bob@globex.test".to_owned(),
+            role: Role::Member,
+        };
+        assert_eq!(
+            rig.onboarding
+                .invite(rig.root(), request)
+                .await
+                .unwrap_err(),
+            OnboardingError::Conflict,
+            "a platform administrator keeps seeing the conflict"
+        );
+        assert_eq!(
+            rig.invite(&oa, Some(rig.team()), "dev@example.test", Role::Member)
+                .await
+                .unwrap_err(),
+            OnboardingError::Conflict,
+            "an account of the own organization keeps the conflict"
+        );
+    })
+    .await;
+}
+
+async fn live(rig: &Rig, user: UserId) -> bool {
+    sqlx::query_scalar!(
+        r#"SELECT deleted_at IS NULL AS "live!" FROM users WHERE id = $1"#,
+        to_uuid(user.ulid())
+    )
+    .fetch_one(&rig.fx.h.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn revoking_an_untouched_invitation_removes_the_invitee_and_frees_the_seat() {
+    bounded(async {
+        let rig = Rig::new("onb_revoke_frees").await;
+        let oa = rig.org_admin("oa@example.test", rig.org()).await;
+        let globex = rig.fx.h.org("globex").await;
+        rig.directory.reload().await.unwrap();
+        let seats = rig.user_seats().await;
+        let link = rig
+            .invite(&oa, Some(rig.team()), "gone@example.test", Role::Member)
+            .await
+            .unwrap();
+        assert_eq!(rig.user_seats().await, seats + 1);
+        rig.onboarding.revoke(&oa, link.invitation).await.unwrap();
+        assert!(!live(&rig, link.user).await);
+        assert_eq!(rig.user_seats().await, seats);
+
+        let elsewhere = InviteRequest {
+            org: globex,
+            team: None,
+            email: "gone@example.test".to_owned(),
+            role: Role::OrgAdmin,
+        };
+        assert!(
+            rig.onboarding.invite(rig.root(), elsewhere).await.is_ok(),
+            "the address is free again"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn revoking_keeps_an_invitee_that_has_another_pending_invitation() {
+    bounded(async {
+        let rig = Rig::new("onb_revoke_other_pending").await;
+        let oa = rig.org_admin("oa@example.test", rig.org()).await;
+        let other_team = rig.fx.h.team(rig.org(), "other").await;
+        let seats = rig.user_seats().await;
+        let first = rig
+            .invite(&oa, Some(rig.team()), "kept@example.test", Role::Member)
+            .await
+            .unwrap();
+        rig.invite(&oa, Some(other_team), "kept@example.test", Role::Member)
+            .await
+            .unwrap();
+        rig.onboarding.revoke(&oa, first.invitation).await.unwrap();
+        assert!(live(&rig, first.user).await);
+        assert_eq!(rig.user_seats().await, seats + 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn revoking_keeps_an_invitee_that_has_a_membership() {
+    bounded(async {
+        let rig = Rig::new("onb_revoke_member").await;
+        let oa = rig.org_admin("oa@example.test", rig.org()).await;
+        let other_team = rig.fx.h.team(rig.org(), "other").await;
+        let seats = rig.user_seats().await;
+        let link = rig
+            .invite(&oa, Some(rig.team()), "kept@example.test", Role::Member)
+            .await
+            .unwrap();
+        rig.fx
+            .h
+            .member(link.user, rig.org(), Some(other_team), Role::Viewer)
+            .await;
+        rig.onboarding.revoke(&oa, link.invitation).await.unwrap();
+        assert!(live(&rig, link.user).await);
+        assert_eq!(rig.user_seats().await, seats + 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn revoking_keeps_an_invitee_that_has_a_password() {
+    bounded(async {
+        let rig = Rig::new("onb_revoke_password").await;
+        let oa = rig.org_admin("oa@example.test", rig.org()).await;
+        let link = rig
+            .invite(&oa, Some(rig.team()), "kept@example.test", Role::Member)
+            .await
+            .unwrap();
+        rig.logins
+            .set_password(&audit(), link.user, "$argon2id$set-elsewhere")
+            .await
+            .unwrap();
+        rig.onboarding.revoke(&oa, link.invitation).await.unwrap();
+        assert!(live(&rig, link.user).await);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn claim_is_refused_when_the_organization_was_deleted_after_the_invitation() {
+    bounded(async {
+        let rig = Rig::new("onb_org_deleted").await;
+        let (link, invite) = rig.member_invite("late@example.test").await;
+        let token = rig.onboarding_token(&invite).await;
+        sqlx::query!(
+            "UPDATE organizations SET deleted_at = now() WHERE id = $1",
+            to_uuid(rig.org().ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.claim(&token, link.user).await.unwrap_err(),
+            OnboardingError::InvalidToken
+        );
+        assert_eq!(rig.password_hash(link.user).await, None);
+        assert!(rig.memberships(link.user).await.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn claim_is_refused_when_the_team_was_deleted_after_the_invitation() {
+    bounded(async {
+        let rig = Rig::new("onb_team_deleted").await;
+        let (link, invite) = rig.member_invite("late@example.test").await;
+        let token = rig.onboarding_token(&invite).await;
+        sqlx::query!(
+            "UPDATE teams SET deleted_at = now() WHERE id = $1",
+            to_uuid(rig.team().ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.claim(&token, link.user).await.unwrap_err(),
+            OnboardingError::InvalidToken
+        );
+        assert_eq!(rig.password_hash(link.user).await, None);
+        assert!(rig.memberships(link.user).await.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn token_sealed_for_another_purpose_is_rejected() {
+    bounded(async {
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        use aes_gcm::{Aes256Gcm, Key, Nonce};
+        let rig = Rig::new("onb_purpose").await;
+        let (link, _) = rig.member_invite("purpose@example.test").await;
+        let payload = serde_json::json!({
+            "invitation": link.invitation.to_string(),
+            "user": link.user.to_string(),
+            "expires_at_s": rig.fx.clock.now().as_second() + 600,
+        })
+        .to_string();
+        let sealed_for = |purpose: SubkeyPurpose| {
+            let key = rig
+                .keys
+                .derive_subkey(&KekId("kek-a".to_owned()), purpose)
+                .unwrap();
+            let mut nonce = [0_u8; 12];
+            OsRng.fill_bytes(&mut nonce);
+            let body = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key.as_slice()))
+                .encrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: payload.as_bytes(),
+                        aad: b"litellm-onboarding-v1",
+                    },
+                )
+                .unwrap();
+            SecretValue::new(URL_SAFE_NO_PAD.encode([nonce.as_slice(), &body].concat()))
+        };
+        assert_eq!(
+            rig.claim(&sealed_for(SubkeyPurpose::UiPluginToken), link.user)
+                .await
+                .unwrap_err(),
+            OnboardingError::InvalidToken,
+            "a token sealed with another purpose's subkey"
+        );
+        assert!(
+            rig.claim(&sealed_for(SubkeyPurpose::Onboarding), link.user)
+                .await
+                .is_ok(),
+            "the same construction with the onboarding subkey opens"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn claimed_account_is_no_verified_owner_of_its_address_for_domain_jit() {
+    bounded(async {
+        let rig = Rig::new("onb_no_domain_owner").await;
+        let provider = rig.provider(ProviderMode::Active).await;
+        let (link, invite) = rig.member_invite("plain@example.test").await;
+        let token = rig.onboarding_token(&invite).await;
+        rig.claim(&token, link.user).await.unwrap();
+
+        let lookup = rig
+            .logins
+            .login_facts(provider, "fresh-subject", Some("plain@example.test"))
+            .await
+            .unwrap();
+        assert_eq!(lookup.linked, None, "no identity is linked by the address");
+        assert_eq!(
+            lookup.invitation, None,
+            "the consumed invitation matches nothing"
+        );
+        assert_eq!(lookup.invitation_id, None);
+        assert_eq!(
+            lookup.verified_domain_org, None,
+            "the address's domain is verified by no organization"
+        );
+        assert!(!lookup.user_is_platform_admin);
+        assert_eq!(rig.count("identities").await, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn revoke_racing_a_new_invitation_never_deletes_the_reinvited_user() {
+    bounded(async {
+        let rig = Rig::new("onb_revoke_race").await;
+        let oa = rig.org_admin("oa@example.test", rig.org()).await;
+        let link = rig
+            .invite(&oa, Some(rig.team()), "race@example.test", Role::Member)
+            .await
+            .unwrap();
+        let mut holder = rig.fx.h.pool.begin().await.unwrap();
+        sqlx::query_scalar!(
+            "SELECT id FROM users WHERE id = $1 FOR UPDATE",
+            to_uuid(link.user.ulid())
+        )
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+        let revoke = rig.onboarding.revoke(&oa, link.invitation);
+        let reinvite = async {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            let mut token = [0_u8; 32];
+            OsRng.fill_bytes(&mut token);
+            sqlx::query!(
+                "INSERT INTO invitations (id, org_id, team_id, user_id, role, token_sha256, expires_at, created_by)
+                 VALUES ($1, $2, $3, $4, 'member', $5, now() + interval '1 day', 'test')",
+                to_uuid(Ulid::new()),
+                to_uuid(rig.org().ulid()),
+                to_uuid(rig.team().ulid()),
+                to_uuid(link.user.ulid()),
+                token.as_slice()
+            )
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+            holder.commit().await.unwrap();
+        };
+        let (revoked, ()) = tokio::join!(revoke, reinvite);
+        revoked.unwrap();
+        assert!(
+            live(&rig, link.user).await,
+            "the user holding a pending invitation survives the revoke of another"
         );
     })
     .await;

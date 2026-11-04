@@ -7,6 +7,7 @@ use std::str::FromStr;
 use jiff::Timestamp;
 use litellm_domain::authz::Role;
 use litellm_domain::ids::{InvitationId, OrgId, TeamId, UserId};
+use litellm_domain::license::limits::{LimitCounter, Limits};
 use litellm_ports::identity::{
     ClaimError, IdentityRepoError, InvitationClaim, InvitationRepo, InvitationRow, NewInvitation,
 };
@@ -19,7 +20,7 @@ use uuid::Uuid;
 use crate::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::license::{UsageChange, adjust_usage};
 use crate::pools::PgPools;
-use crate::tenancy::{Audited, bump_org, write_audit_details};
+use crate::tenancy::{Audited, bump_org, release_usage, write_audit_details};
 
 /// [`InvitationRepo`] over PostgreSQL. Reads of unauthenticated lookups go through the auth pool,
 /// writes through the admin pool.
@@ -234,9 +235,7 @@ async fn invitee_for(
     adjust_usage(conn, UsageChange::Add(limit, audit))
         .await
         .map_err(|e| match e {
-            TenancyError::LicenseLimit(rejected) => {
-                IdentityRepoError::Invalid(format!("license limit {} reached", rejected.counter))
-            }
+            TenancyError::LicenseLimit(rejected) => IdentityRepoError::LicenseLimit(rejected),
             other => persistence(other),
         })?;
     Ok(new.user)
@@ -318,28 +317,86 @@ impl InvitationRepo for PgInvitationRepo {
         select_rows(&self.auth, None, Some(to_uuid(org.ulid())), None).await
     }
 
-    async fn revoke(&self, audit: &AuditEntry, id: InvitationId) -> Result<(), IdentityRepoError> {
+    async fn revoke(
+        &self,
+        audit: &AuditEntry,
+        id: InvitationId,
+        limits: Option<&Limits>,
+    ) -> Result<(), IdentityRepoError> {
         let mut tx = self.admin.begin().await.map_err(persistence)?;
-        let revoked = sqlx::query!(
-            "UPDATE invitations SET revoked_at = now()
-              WHERE id = $1 AND accepted_at IS NULL AND revoked_at IS NULL
-            RETURNING org_id, team_id",
+        let invitee = sqlx::query_scalar!(
+            "SELECT user_id FROM invitations WHERE id = $1",
             to_uuid(id.ulid())
         )
         .fetch_optional(&mut *tx)
         .await
         .map_err(persistence)?
         .ok_or(IdentityRepoError::NotFound)?;
+        sqlx::query_scalar!("SELECT id FROM users WHERE id = $1 FOR UPDATE", invitee)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(persistence)?;
+        let revoked = sqlx::query!(
+            "UPDATE invitations SET revoked_at = now()
+              WHERE id = $1 AND accepted_at IS NULL AND revoked_at IS NULL
+            RETURNING org_id, team_id, user_id",
+            to_uuid(id.ulid())
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .ok_or(IdentityRepoError::NotFound)?;
+        let removed = sqlx::query!(
+            "UPDATE users SET deleted_at = now(), updated_at = now(), version = version + 1
+              WHERE id = $1 AND deleted_at IS NULL AND status = 'active'
+                AND password_hash IS NULL AND platform_role IS NULL
+                AND managed_by_provider_id IS NULL
+                AND NOT EXISTS (SELECT 1 FROM user_identities x WHERE x.user_id = users.id)
+                AND NOT EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = users.id)
+                AND NOT EXISTS (SELECT 1 FROM invitations o
+                                 WHERE o.user_id = users.id AND o.accepted_at IS NULL
+                                   AND o.revoked_at IS NULL)",
+            revoked.user_id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(persistence)?
+        .rows_affected()
+            == 1;
+        if removed {
+            release_usage(&mut tx, &[LimitCounter::Users], limits)
+                .await
+                .map_err(persistence)?;
+        }
         audit_invitation(
             &mut tx,
             audit,
             "invitation.revoke",
             (id, org_id(revoked.org_id), revoked.team_id.map(team_id)),
-            &json!({}),
+            &json!({"invitee_removed": removed}),
         )
         .await
         .map_err(persistence)?;
         tx.commit().await.map_err(persistence)
+    }
+
+    async fn account_visible_to_org(
+        &self,
+        email: &str,
+        org: OrgId,
+    ) -> Result<bool, IdentityRepoError> {
+        sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM users u
+                               WHERE lower(u.email) = $1 AND u.deleted_at IS NULL
+                                 AND (u.home_org_id = $2
+                                      OR EXISTS (SELECT 1 FROM memberships m
+                                                  WHERE m.user_id = u.id AND m.org_id = $2))) AS "visible!""#,
+            email,
+            to_uuid(org.ulid())
+        )
+        .fetch_one(&self.auth)
+        .await
+        .map_err(persistence)
     }
 
     async fn update(
@@ -466,6 +523,10 @@ async fn accept(
             SET accepted_at = timestamptz 'epoch' + $3::bigint * interval '1 microsecond'
           WHERE id = $1 AND user_id = $2 AND accepted_at IS NULL AND revoked_at IS NULL
             AND expires_at > timestamptz 'epoch' + $3::bigint * interval '1 microsecond'
+            AND EXISTS (SELECT 1 FROM organizations o
+                         WHERE o.id = invitations.org_id AND o.deleted_at IS NULL)
+            AND (team_id IS NULL OR EXISTS (SELECT 1 FROM teams t
+                         WHERE t.id = invitations.team_id AND t.deleted_at IS NULL))
         RETURNING org_id, team_id, role",
         invitation,
         user,
