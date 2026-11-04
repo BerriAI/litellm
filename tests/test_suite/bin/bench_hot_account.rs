@@ -670,6 +670,7 @@ fn pools_config(url: &str, sizes: PoolSizes, application_name: &str) -> PoolsCon
         sizes,
         acquire_timeout: POOL_TIMEOUT,
         analytics_statement_timeout: POOL_TIMEOUT,
+        admission_statement_timeout: POOL_TIMEOUT,
         application_name: application_name.to_owned(),
         close_timeout: POOL_TIMEOUT,
     }

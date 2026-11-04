@@ -52,6 +52,24 @@ pub enum AppError {
         "serving {from:?} requests with a {to:?} deployment needs a bridge response direction that is not available yet"
     )]
     BridgeUnavailable { from: Protocol, to: Protocol },
+    /// The request body exceeds the edge's limit (413).
+    #[error("the request body exceeds the limit of {limit_bytes} bytes")]
+    PayloadTooLarge { limit_bytes: usize },
+    /// The body stopped arriving before it was complete (408).
+    #[error("the request body did not arrive in time")]
+    BodyTimeout,
+    /// An unauthenticated route is over its per-address limit (429); `retry_after` is when the
+    /// window frees a slot, `None` when waiting does not help.
+    #[error("too many requests from this address")]
+    EdgeRateLimited {
+        retry_after: Option<std::time::Duration>,
+    },
+    /// The counter of an unauthenticated route could not be read, so the request is refused (503).
+    #[error("the rate limiter is unavailable")]
+    LimiterUnavailable,
+    /// The instance is draining and takes no new inference work (503).
+    #[error("the instance is shutting down")]
+    ShuttingDown,
     #[error("internal error: {0}")]
     Internal(&'static str),
 }
@@ -65,7 +83,10 @@ impl AppError {
             | AppError::InvalidRequest { .. }
             | AppError::ModelNotFound
             | AppError::Bridge(_)
-            | AppError::Cancelled => true,
+            | AppError::Cancelled
+            | AppError::PayloadTooLarge { .. }
+            | AppError::BodyTimeout
+            | AppError::EdgeRateLimited { .. } => true,
             AppError::Auth(error) => match error {
                 AuthError::Unauthenticated
                 | AuthError::Throttled { .. }
@@ -98,6 +119,8 @@ impl AppError {
             | AppError::SettlementUnavailable
             | AppError::SettlementUncertain
             | AppError::BridgeUnavailable { .. }
+            | AppError::LimiterUnavailable
+            | AppError::ShuttingDown
             | AppError::Internal(_) => false,
         }
     }

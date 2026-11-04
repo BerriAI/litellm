@@ -354,6 +354,7 @@ impl Stack {
             },
             acquire_timeout: Duration::from_secs(30),
             analytics_statement_timeout: Duration::from_secs(30),
+            admission_statement_timeout: Duration::from_secs(30),
             application_name: app_name.clone(),
             close_timeout: Duration::from_secs(30),
         })
@@ -2749,6 +2750,7 @@ async fn degraded_alert_write_failure_is_logged() {
             sizes: test_pool_sizes(),
             acquire_timeout: Duration::from_secs(1),
             analytics_statement_timeout: Duration::from_secs(30),
+            admission_statement_timeout: Duration::from_secs(30),
             application_name: s.app_name.clone(),
             close_timeout: Duration::from_secs(30),
         })
@@ -2950,6 +2952,7 @@ async fn unconfirmed_settlement_keeps_the_ticket_for_a_retry() {
             sizes: test_pool_sizes(),
             acquire_timeout: Duration::from_secs(1),
             analytics_statement_timeout: Duration::from_secs(30),
+            admission_statement_timeout: Duration::from_secs(30),
             application_name: s.app_name.clone(),
             close_timeout: Duration::from_secs(30),
         })

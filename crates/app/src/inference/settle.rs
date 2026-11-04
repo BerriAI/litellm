@@ -22,8 +22,7 @@ use crate::admission::{SettleError, Ticket};
 use crate::billing::{Pricing, settle_item_for_end};
 use crate::error::AppError;
 
-/// Ledger writes that PostgreSQL did not confirm are retried this many times (plan Task 21).
-const SETTLE_RETRIES: u32 = 3;
+/// Pause before the first retry of a ledger write that PostgreSQL did not confirm; it grows with each.
 const SETTLE_BACKOFF: Duration = Duration::from_millis(100);
 
 /// An attempt's admitted operation, resolved once before the dispatch so that nothing after it
@@ -164,13 +163,14 @@ pub(super) fn failed_item(
 /// confirm (§4.2 step 8); `actual_tokens` is what the rate limiter settles to.
 pub(super) async fn settle_with_retries(
     admission: &dyn CallAdmission,
+    retries: u32,
     ticket: Ticket,
     items: Vec<SettleItem>,
     actual_tokens: u64,
 ) -> Result<Settled, AppError> {
     let mut ticket = ticket;
     let mut items = items;
-    for retry in 0..=SETTLE_RETRIES {
+    for retry in 0..=retries {
         match admission.settle(ticket, items, actual_tokens).await {
             Ok(settled) => return Ok(settled),
             Err(SettleError::Uncertain { .. }) => return Err(AppError::SettlementUncertain),
@@ -179,7 +179,7 @@ pub(super) async fn settle_with_retries(
                 tracing::warn!(event = "settlement_retry", retry, error = %again.error);
                 ticket = again.ticket;
                 items = again.items;
-                if retry < SETTLE_RETRIES {
+                if retry < retries {
                     tokio::time::sleep(SETTLE_BACKOFF * (retry + 1)).await;
                 }
             }

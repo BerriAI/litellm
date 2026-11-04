@@ -3,7 +3,9 @@
 //! stays generic only over the authentication method.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use litellm_domain::controls::rules::Capability;
@@ -20,13 +22,16 @@ use litellm_ports::secrets::{Envelope, TeamDekRepo};
 use litellm_ports::telemetry::Metrics;
 use litellm_ports::tokenizer::Tokenizer;
 use litellm_util::secret::SecretValue;
+use tokio_util::task::TaskTracker;
 
 use super::InferenceConfig;
 use crate::admission::{
     AdmissionFailure, AdmissionService, AdmissionShape, CallPlan, SettleError, Ticket,
 };
 use crate::auth::Principal;
-use crate::cache::{CacheControls, CacheDecision, CacheRequest, CachedResponse, ResponseCache};
+use crate::cache::{
+    CacheControls, CacheDecision, CacheRequest, CachedResponse, MissReason, ResponseCache,
+};
 use crate::config::SnapshotHandle;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
@@ -212,4 +217,87 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub capabilities: Arc<dyn CapabilitySource>,
     pub credentials: Arc<dyn CredentialResolver>,
     pub cfg: InferenceConfig,
+    /// Where the tasks that outlive a request run (the settlement of a stream, a call whose client
+    /// left), so that shutdown can wait for them.
+    pub tasks: TaskTracker,
+}
+
+/// A cache whose lookup ends after `lookup_timeout`: a slow store is a miss (`StoreUnavailable`),
+/// so that the cache never extends the time a request spends before its dispatch
+/// ([`super::pre_dispatch_bound`]).
+pub struct BoundedCache<C: CallCache> {
+    inner: C,
+    lookup_timeout: Duration,
+}
+
+impl<C: CallCache> BoundedCache<C> {
+    pub fn new(inner: C, lookup_timeout: Duration) -> BoundedCache<C> {
+        BoundedCache {
+            inner,
+            lookup_timeout,
+        }
+    }
+}
+
+/// `lookup` if it answers within `timeout`, otherwise a miss (`StoreUnavailable`).
+pub async fn within_lookup_timeout(
+    timeout: Duration,
+    lookup: impl Future<Output = CacheDecision>,
+) -> CacheDecision {
+    match tokio::time::timeout(timeout, lookup).await {
+        Ok(decision) => decision,
+        Err(_) => {
+            tracing::warn!(
+                event = "cache_lookup_timeout",
+                ?timeout,
+                "the cache lookup timed out; treated as a miss"
+            );
+            CacheDecision::Miss(MissReason::StoreUnavailable)
+        }
+    }
+}
+
+impl<C: CallCache> CallCache for BoundedCache<C> {
+    fn lookup<'a>(
+        &'a self,
+        p: &'a Principal,
+        req: CacheRequest<'a>,
+        controls: &'a CacheControls,
+    ) -> BoxFuture<'a, CacheDecision> {
+        Box::pin(within_lookup_timeout(
+            self.lookup_timeout,
+            self.inner.lookup(p, req, controls),
+        ))
+    }
+
+    fn store_after_commit<'a>(
+        &'a self,
+        p: &'a Principal,
+        req: CacheRequest<'a>,
+        controls: &'a CacheControls,
+        response: &'a CachedResponse,
+        commit: BoxFuture<'a, Result<SettleOutcome, AppError>>,
+    ) -> BoxFuture<'a, Result<SettleOutcome, AppError>> {
+        self.inner
+            .store_after_commit(p, req, controls, response, commit)
+    }
+}
+
+/// The capabilities every principal holds, from the platform's table until RBAC supplies them
+/// per key and team (§6.2): a capability the table lacks is refused (fail closed).
+#[derive(Debug, Clone, Default)]
+pub struct PlatformCapabilities {
+    granted: BTreeSet<Capability>,
+}
+
+impl PlatformCapabilities {
+    pub fn new(granted: BTreeSet<Capability>) -> PlatformCapabilities {
+        PlatformCapabilities { granted }
+    }
+}
+
+impl CapabilitySource for PlatformCapabilities {
+    fn capabilities(&self, _: &Principal) -> BTreeSet<Capability> {
+        self.granted.clone()
+    }
 }

@@ -78,6 +78,7 @@ async fn env(case: &str, admission: u32) -> Env {
         },
         acquire_timeout: Duration::from_secs(30),
         analytics_statement_timeout: Duration::from_secs(30),
+        admission_statement_timeout: Duration::from_secs(30),
         application_name: "litellm-test-end-users".to_owned(),
         close_timeout: Duration::from_secs(30),
     })

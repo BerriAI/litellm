@@ -883,7 +883,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             let proven_zero = self.proven_zero(deployment, target.captured.as_deref());
             let mut item = failed_item(admitted.op, error, &proven_zero, detail, &pricing.view())?;
             item.meta = self.event_meta(f, deployment, target.group, key.attempt_index, fallback);
-            settle_with_retries(&*self.svc.admission, ticket, vec![item], 0).await
+            settle_with_retries(
+                &*self.svc.admission,
+                self.svc.cfg.settle_retries,
+                ticket,
+                vec![item],
+                0,
+            )
+            .await
         }
         .await;
         if let Err(error) = settled {
@@ -918,7 +925,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 settle_item_for_end(admitted.op, CallEnd::NoEvidence, detail, &pricing.view())
                     .map_err(|_| AppError::Internal("the cancelled attempt cannot be settled"))?;
             item.meta = self.event_meta(f, deployment, target.group, key.attempt_index, fallback);
-            settle_with_retries(&*self.svc.admission, ticket, vec![item], 0).await
+            settle_with_retries(
+                &*self.svc.admission,
+                self.svc.cfg.settle_retries,
+                ticket,
+                vec![item],
+                0,
+            )
+            .await
         }
         .await;
         if let Err(error) = settled {
@@ -995,8 +1009,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let final_resp = match self.after_upstream(&f, resp, &ticket).await {
             Ok(response) => response,
             Err(rejection) => {
-                if let Err(error) =
-                    settle_with_retries(&*svc.admission, ticket, items, tokens).await
+                if let Err(error) = settle_with_retries(
+                    &*svc.admission,
+                    svc.cfg.settle_retries,
+                    ticket,
+                    items,
+                    tokens,
+                )
+                .await
                 {
                     tracing::error!(event = "rejected_call_settlement_failed", %error);
                 }
@@ -1008,7 +1028,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let request = self.cache_request(&f, &keyed, &influence, row);
         let controls = super::controls::cache_controls(&f.controls);
         let commit = Box::pin(async {
-            let settled = settle_with_retries(&*svc.admission, ticket, items, tokens).await?;
+            let settled = settle_with_retries(
+                &*svc.admission,
+                svc.cfg.settle_retries,
+                ticket,
+                items,
+                tokens,
+            )
+            .await?;
             settled
                 .items
                 .iter()

@@ -1083,6 +1083,7 @@ async fn concurrent_bootstraps_conflict() {
             },
             acquire_timeout: Duration::from_secs(10),
             analytics_statement_timeout: Duration::from_secs(30),
+            admission_statement_timeout: Duration::from_secs(30),
             application_name: "litellm-test-auth-bootstrap".to_owned(),
             close_timeout: Duration::from_secs(30),
         })

@@ -39,6 +39,7 @@ use litellm_test_suite::spans::SpanCapture;
 use litellm_test_suite::tenant::GroupPolicy;
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 use super::send;
@@ -87,8 +88,10 @@ pub(super) fn edge(
         },
         identity_header_names: Vec::new(),
         max_body_bytes: MAX_BODY,
+        body_idle_timeout: Duration::from_secs(30),
         drain_token: drain_token.map(SecretValue::new),
-        shutdown_grace,
+        drain_timeout: shutdown_grace,
+        shutdown: CancellationToken::new(),
     }
 }
 
@@ -1014,6 +1017,56 @@ async fn embeddings_and_count_tokens_routes_answer() {
             4,
             "only the embeddings were billed"
         );
+        site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_shutdown_token_cancels_a_stream_in_flight() {
+    bounded(async {
+        let mut site = Site::open("http_shutdown_token", Setup::default(), 100).await;
+        site.stub_group("alpha").await;
+        site.rig.stall_next_stream();
+        let shutdown = CancellationToken::new();
+        let app = router(
+            site.rig.services(),
+            Edge {
+                shutdown: shutdown.clone(),
+                ..edge(
+                    &site.rig,
+                    Arc::clone(&site.gate),
+                    Arc::clone(&site.shared),
+                    Arc::clone(&site.drain),
+                    None,
+                    Duration::from_secs(1),
+                )
+            },
+        );
+        let mut body = chat("alpha");
+        body["stream"] = json!(true);
+        let response = app
+            .oneshot(post_json(CHAT, Some(site.key()), &body))
+            .await
+            .unwrap();
+        let mut frames = response.into_body().into_data_stream();
+        let first = tokio::time::timeout(Duration::from_secs(10), frames.next())
+            .await
+            .unwrap();
+        assert!(first.is_some());
+        assert_eq!(site.rig.upstream_streams_dropped(), 0);
+
+        shutdown.cancel();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while site.rig.upstream_streams_dropped() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the shutdown token did not cancel the call"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(frames);
         site.close().await;
     })
     .await;

@@ -34,11 +34,12 @@ use litellm_domain::ids::RequestId;
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::task::TaskTracker;
 use tracing::Instrument;
 
 use crate::auth::credentials;
 use crate::client_ip::{TrustedProxies, request_context};
-use crate::error::{EdgeRefusal, ErrorProtocol, ratelimit_headers, render, render_refusal};
+use crate::error::{ErrorProtocol, ratelimit_headers, render};
 use crate::ops::{DrainState, InFlightGuard, inference_health, json_response};
 
 /// The body `event_logging` accepts, 1 MiB (design §8.23.13).
@@ -76,9 +77,15 @@ pub struct Edge {
     pub identity_header_names: Vec<String>,
     /// Largest accepted request body (32 MiB by default).
     pub max_body_bytes: usize,
+    /// Longest a request body may stay silent before the read is abandoned (408).
+    pub body_idle_timeout: Duration,
     /// `[server] drain_token`; without one `/health/drain` does not exist.
     pub drain_token: Option<SecretValue>,
-    pub shutdown_grace: Duration,
+    /// Longest `/health/drain` waits for the work in flight.
+    pub drain_timeout: Duration,
+    /// The parent of every call's cancellation token: cancelled when the drain ran out of time, so
+    /// the calls still running settle as cancelled instead of being left to lease recovery.
+    pub shutdown: CancellationToken,
 }
 
 pub(crate) struct Http<A: ApiAuthentication> {
@@ -373,12 +380,9 @@ pub(crate) fn fail(error: &AppError, protocol: ErrorProtocol) -> Response {
     answer(render(error, protocol))
 }
 
-fn refuse(refusal: EdgeRefusal, protocol: ErrorProtocol) -> Response {
-    answer(render_refusal(refusal, protocol))
-}
-
 enum BodyError {
     TooLarge,
+    Timeout,
     Unreadable,
 }
 
@@ -394,11 +398,13 @@ fn is_length_limit(error: &axum::Error) -> bool {
 }
 
 /// Reads `body` chunk by chunk and stops at the first byte past `limit`; nothing beyond the
-/// limit is ever held. With `keep` false the bytes are counted and dropped.
+/// limit is ever held. A body that stays silent for `idle` is abandoned. With `keep` false the
+/// bytes are counted and dropped.
 async fn read_body(
     body: Body,
     headers: &HeaderMap,
     limit: usize,
+    idle: Duration,
     keep: bool,
 ) -> Result<Bytes, BodyError> {
     let declared = headers
@@ -411,7 +417,10 @@ async fn read_body(
     let mut stream = body.into_data_stream();
     let mut seen = 0usize;
     let mut kept = BytesMut::new();
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = tokio::time::timeout(idle, stream.next())
+        .await
+        .map_err(|_| BodyError::Timeout)?
+    {
         let chunk = chunk.map_err(|error| {
             if is_length_limit(&error) {
                 BodyError::TooLarge
@@ -430,18 +439,13 @@ async fn read_body(
     Ok(kept.freeze())
 }
 
-fn body_failure(error: &BodyError, limit: usize, protocol: ErrorProtocol) -> Response {
+fn body_failure(error: &BodyError, limit: usize) -> AppError {
     match error {
-        BodyError::TooLarge => refuse(
-            EdgeRefusal::PayloadTooLarge { limit_bytes: limit },
-            protocol,
-        ),
-        BodyError::Unreadable => fail(
-            &AppError::InvalidRequest {
-                reason: "the request body could not be read".to_owned(),
-            },
-            protocol,
-        ),
+        BodyError::TooLarge => AppError::PayloadTooLarge { limit_bytes: limit },
+        BodyError::Timeout => AppError::BodyTimeout,
+        BodyError::Unreadable => AppError::InvalidRequest {
+            reason: "the request body could not be read".to_owned(),
+        },
     }
 }
 
@@ -504,6 +508,8 @@ struct Arrival {
     client_gone: DropGuard,
 }
 
+/// Authenticates the caller before the body is read, so that a request that cannot be served
+/// never makes the instance buffer it, then reads the body under the size limit.
 async fn arrive<A: ApiAuthentication + 'static>(
     http: &Http<A>,
     entry: &Entry,
@@ -511,36 +517,29 @@ async fn arrive<A: ApiAuthentication + 'static>(
     path_model: Option<String>,
     parts: &Parts,
     body: Body,
-) -> Result<Arrival, Box<Response>> {
-    let Some(in_flight) = http.edge.drain.enter() else {
-        return Err(Box::new(refuse(EdgeRefusal::ShuttingDown, route.protocol)));
-    };
-    let creds = match credentials(&parts.headers) {
-        Ok(Some(creds)) => creds,
-        Ok(None) => {
-            return Err(Box::new(fail(
-                &AppError::Auth(AuthError::Unauthenticated),
-                route.protocol,
-            )));
-        }
-        Err(error) => return Err(Box::new(fail(&AppError::Auth(error), route.protocol))),
-    };
-    let ctx = http
-        .context(parts, route.pattern)
-        .map_err(|error| Box::new(fail(&error, route.protocol)))?;
+) -> Result<Arrival, AppError> {
+    let in_flight = http.edge.drain.enter().ok_or(AppError::ShuttingDown)?;
+    let creds = credentials(&parts.headers)?.ok_or(AppError::Auth(AuthError::Unauthenticated))?;
+    let ctx = http.context(parts, route.pattern)?;
+    http.svc
+        .auth
+        .authenticate_inference(Some(&creds), &ctx)
+        .await?;
     let limit = http.edge.max_body_bytes;
-    let raw = read_body(body, &parts.headers, limit, true)
-        .await
-        .map_err(|error| Box::new(body_failure(&error, limit, route.protocol)))?;
-    let raw = match path_model
-        .as_deref()
-        .map(|model| with_path_model(raw.clone(), model))
-    {
+    let raw = read_body(
+        body,
+        &parts.headers,
+        limit,
+        http.edge.body_idle_timeout,
+        true,
+    )
+    .await
+    .map_err(|error| body_failure(&error, limit))?;
+    let raw = match path_model.as_deref() {
         None => raw,
-        Some(Ok(merged)) => merged,
-        Some(Err(error)) => return Err(Box::new(fail(&error, route.protocol))),
+        Some(model) => with_path_model(raw, model)?,
     };
-    let cancel = CancellationToken::new();
+    let cancel = http.edge.shutdown.child_token();
     let client_gone = cancel.clone().drop_guard();
     Ok(Arrival {
         inbound: Inbound {
@@ -556,26 +555,47 @@ async fn arrive<A: ApiAuthentication + 'static>(
     })
 }
 
+/// Runs `work` on the service's task tracker, apart from the request: a client that leaves
+/// drops the handler's future and cancels the call through its token, but the call itself still
+/// settles, and shutdown waits for it.
+async fn detached<T: Send + 'static>(
+    tasks: &TaskTracker,
+    work: impl Future<Output = T> + Send + 'static,
+) -> Result<T, AppError> {
+    tasks
+        .spawn(work.instrument(tracing::Span::current()))
+        .await
+        .map_err(|_| AppError::Internal("the call task failed"))
+}
+
 async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
-    http: &Http<A>,
+    http: &Arc<Http<A>>,
     entry: Arc<Entry>,
     route: Route,
     path_model: Option<String>,
     parts: &Parts,
     body: Body,
 ) -> Response {
-    let arrival = match arrive(http, &entry, route, path_model, parts, body).await {
+    let Arrival {
+        inbound,
+        in_flight,
+        client_gone,
+    } = match arrive(http, &entry, route, path_model, parts, body).await {
         Ok(arrival) => arrival,
-        Err(response) => return *response,
+        Err(error) => return fail(&error, route.protocol),
     };
-    let result = CallPipeline::<E, A>::new(Arc::clone(&http.svc))
-        .run(arrival.inbound)
-        .await;
-    drop(arrival.client_gone.disarm());
-    http.edge.drain.tally(result.as_ref().err());
-    match result {
-        Ok(response) => success::<E>(response, route.protocol, arrival.in_flight),
-        Err(error) => fail(&error, route.protocol),
+    let pipeline = CallPipeline::<E, A>::new(Arc::clone(&http.svc));
+    let drain = Arc::clone(&http.edge.drain);
+    let finished = detached(&http.svc.tasks, async move {
+        let result = pipeline.run(inbound).await;
+        drain.tally(result.as_ref().err());
+        (result, in_flight)
+    })
+    .await;
+    drop(client_gone.disarm());
+    match finished {
+        Ok((Ok(response), in_flight)) => success::<E>(response, route.protocol, in_flight),
+        Ok((Err(error), _)) | Err(error) => fail(&error, route.protocol),
     }
 }
 
@@ -596,25 +616,33 @@ async fn count_tokens<A: ApiAuthentication + 'static>(
 }
 
 async fn count<A: ApiAuthentication + 'static>(
-    http: &Http<A>,
+    http: &Arc<Http<A>>,
     entry: Arc<Entry>,
     route: Route,
     parts: &Parts,
     body: Body,
 ) -> Response {
-    let arrival = match arrive(http, &entry, route, None, parts, body).await {
+    let Arrival {
+        inbound,
+        in_flight,
+        client_gone,
+    } = match arrive(http, &entry, route, None, parts, body).await {
         Ok(arrival) => arrival,
-        Err(response) => return *response,
+        Err(error) => return fail(&error, route.protocol),
     };
-    let result = CountTokens::new(Arc::clone(&http.svc))
-        .run(arrival.inbound)
-        .await;
-    drop(arrival.client_gone.disarm());
-    http.edge.drain.tally(result.as_ref().err());
-    let _in_flight = arrival.in_flight;
-    match result {
-        Ok(counted) => counted_response(&counted, route.protocol),
-        Err(error) => fail(&error, route.protocol),
+    let counting = CountTokens::new(Arc::clone(&http.svc));
+    let drain = Arc::clone(&http.edge.drain);
+    let finished = detached(&http.svc.tasks, async move {
+        let result = counting.run(inbound).await;
+        drain.tally(result.as_ref().err());
+        let _in_flight = in_flight;
+        result
+    })
+    .await;
+    drop(client_gone.disarm());
+    match finished {
+        Ok(Ok(counted)) => counted_response(&counted, route.protocol),
+        Ok(Err(error)) | Err(error) => fail(&error, route.protocol),
     }
 }
 
@@ -794,15 +822,16 @@ async fn event_logging<A: ApiAuthentication + 'static>(
         match http.edge.event_log.check(ctx.client_ip).await {
             EventLogVerdict::Admit => {}
             EventLogVerdict::Limited { retry_after } => {
-                return refuse(EdgeRefusal::RateLimited { retry_after }, protocol);
+                return fail(&AppError::EdgeRateLimited { retry_after }, protocol);
             }
             EventLogVerdict::Unavailable => {
-                return refuse(EdgeRefusal::LimiterUnavailable, protocol);
+                return fail(&AppError::LimiterUnavailable, protocol);
             }
         }
-        match read_body(body, &parts.headers, EVENT_LOGGING_MAX_BYTES, false).await {
+        let idle = http.edge.body_idle_timeout;
+        match read_body(body, &parts.headers, EVENT_LOGGING_MAX_BYTES, idle, false).await {
             Ok(_) => json_response(StatusCode::OK, &json!({"status": "ok"})),
-            Err(error) => body_failure(&error, EVENT_LOGGING_MAX_BYTES, protocol),
+            Err(error) => fail(&body_failure(&error, EVENT_LOGGING_MAX_BYTES), protocol),
         }
     })
     .await

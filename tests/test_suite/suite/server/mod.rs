@@ -3,6 +3,7 @@
 
 mod config;
 mod p2_wiring;
+pub(crate) mod p3_wiring;
 mod roles;
 mod seed;
 mod startup;

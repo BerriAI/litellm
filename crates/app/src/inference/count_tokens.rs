@@ -161,7 +161,15 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
         let counted = self
             .count(inbound, &principal, &requested, settings, &req)
             .await;
-        if let Err(error) = settle_with_retries(&*svc.admission, ticket, Vec::new(), 0).await {
+        if let Err(error) = settle_with_retries(
+            &*svc.admission,
+            svc.cfg.settle_retries,
+            ticket,
+            Vec::new(),
+            0,
+        )
+        .await
+        {
             tracing::error!(event = "count_tokens_settlement_failed", %error);
         }
         counted.map(|(response, estimated)| Counted {

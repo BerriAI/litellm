@@ -568,6 +568,43 @@ fn other_rows() -> Vec<Row> {
             "server_error",
             "api_error",
         ),
+        row(
+            AppError::PayloadTooLarge { limit_bytes: 1024 },
+            413,
+            "payload_too_large",
+            "invalid_request_error",
+            "request_too_large",
+        ),
+        row(
+            AppError::BodyTimeout,
+            408,
+            "request_timeout",
+            "invalid_request_error",
+            "invalid_request_error",
+        ),
+        row(
+            AppError::EdgeRateLimited {
+                retry_after: Some(Duration::from_secs(2)),
+            },
+            429,
+            "rate_limited",
+            "rate_limit_error",
+            "rate_limit_error",
+        ),
+        row(
+            AppError::LimiterUnavailable,
+            503,
+            "rate_limiter_unavailable",
+            "server_error",
+            "api_error",
+        ),
+        row(
+            AppError::ShuttingDown,
+            503,
+            "shutting_down",
+            "server_error",
+            "api_error",
+        ),
     ]
 }
 
@@ -651,6 +688,11 @@ fn variants_are_enumerated(e: &AppError) {
         | AppError::SettlementUncertain
         | AppError::Cancelled
         | AppError::BridgeUnavailable { .. }
+        | AppError::PayloadTooLarge { .. }
+        | AppError::BodyTimeout
+        | AppError::EdgeRateLimited { .. }
+        | AppError::LimiterUnavailable
+        | AppError::ShuttingDown
         | AppError::Internal(_) => {}
     }
 }
@@ -759,6 +801,22 @@ fn retry_after_headers_on_429_and_503() {
     let (_, headers, _) = render(&limited.into(), ErrorProtocol::OpenAi);
     assert_eq!(header(&headers, "retry-after"), Some("3"));
     assert_eq!(header(&headers, "retry-after-ms"), Some("2500"));
+}
+
+#[test]
+fn the_edge_limit_asks_for_the_wait_it_knows_and_none_when_waiting_does_not_help() {
+    let limited = |retry_after| AppError::EdgeRateLimited { retry_after };
+    let (_, headers, _) = render(
+        &limited(Some(Duration::from_millis(1_500))),
+        ErrorProtocol::OpenAi,
+    );
+    assert_eq!(header(&headers, "retry-after"), Some("2"));
+    assert_eq!(header(&headers, "retry-after-ms"), Some("1500"));
+    let (status, headers, _) = render(&limited(None), ErrorProtocol::OpenAi);
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(!headers.contains_key("retry-after") && !headers.contains_key("retry-after-ms"));
+    let (_, headers, _) = render(&AppError::ShuttingDown, ErrorProtocol::OpenAi);
+    assert_eq!(header(&headers, "retry-after"), Some("1"));
 }
 
 #[test]

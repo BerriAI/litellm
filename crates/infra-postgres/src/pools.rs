@@ -45,6 +45,9 @@ pub struct PoolsConfig {
     pub sizes: PoolSizes,
     pub acquire_timeout: Duration,
     pub analytics_statement_timeout: Duration,
+    /// `statement_timeout` of the admission pool's sessions: the bound on every statement between a
+    /// request and its dispatch (`inference::pre_dispatch_bound`, D11); must not be zero.
+    pub admission_statement_timeout: Duration,
     pub application_name: String,
     /// Longest `close` waits for checked-out connections to come back; must not be zero.
     pub close_timeout: Duration,
@@ -73,6 +76,11 @@ impl PgPools {
                 "analytics_statement_timeout must not be zero",
             ));
         }
+        if cfg.admission_statement_timeout.is_zero() {
+            return Err(PoolError::Config(
+                "admission_statement_timeout must not be zero",
+            ));
+        }
         let primary = base_options(&cfg.url, &cfg.application_name)?;
         let analytics_base = match &cfg.read_replica_url {
             Some(url) => base_options(url, &cfg.application_name)?,
@@ -82,11 +90,15 @@ impl PgPools {
             "statement_timeout",
             cfg.analytics_statement_timeout.as_millis().to_string(),
         )]);
+        let admission_opts = primary.clone().options([(
+            "statement_timeout",
+            cfg.admission_statement_timeout.as_millis().to_string(),
+        )]);
         let open = |opts: &PgConnectOptions, size: u32| open_pool(opts.clone(), size, cfg);
         Ok(PgPools {
             close_timeout: cfg.close_timeout,
             auth: open(&primary, cfg.sizes.auth).await?,
-            admission: open(&primary, cfg.sizes.admission).await?,
+            admission: open(&admission_opts, cfg.sizes.admission).await?,
             admin: open(&primary, cfg.sizes.admin).await?,
             jobs: open(&primary, cfg.sizes.jobs).await?,
             analytics: open(&analytics_opts, cfg.sizes.analytics).await?,

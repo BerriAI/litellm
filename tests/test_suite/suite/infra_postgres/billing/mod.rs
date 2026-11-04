@@ -73,6 +73,7 @@ fn pools_config(db: &TestDb, sizes: PoolSizes) -> PoolsConfig {
         sizes,
         acquire_timeout: Duration::from_secs(30),
         analytics_statement_timeout: Duration::from_secs(30),
+        admission_statement_timeout: Duration::from_secs(30),
         application_name: LEDGER_APP.to_owned(),
         close_timeout: Duration::from_secs(30),
     }
