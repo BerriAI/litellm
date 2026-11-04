@@ -1018,6 +1018,10 @@ async fn wrong_drain_tokens_are_throttled_and_the_right_one_never_is() {
     assert!(!server.output_text().contains(&token), "token leaked");
 }
 
+fn cidrs(list: &[&str]) -> toml::Value {
+    toml::Value::Array(list.iter().map(|net| text(net)).collect())
+}
+
 fn config_exit(
     fx: &Fixture,
     case: &str,
@@ -1032,7 +1036,7 @@ fn config_exit(
 #[serial(pg_heavy)]
 async fn inference_sections_reject_unknown_and_out_of_range_values() {
     let fx = Fixture::new("server_p3_ranges");
-    let cases: [(&str, toml::Value, &str); 16] = [
+    let cases: Vec<(&str, toml::Value, &str)> = vec![
         ("inference.bogus", toml::Value::Integer(1), "bogus"),
         (
             "inference.part_concurrency",
@@ -1060,24 +1064,50 @@ async fn inference_sections_reject_unknown_and_out_of_range_values() {
             "at most 10",
         ),
         (
-            "inference.estimate_margin_permille",
+            "cost_bound.estimate_margin_permille",
             toml::Value::Integer(1001),
             "at most 1000",
+        ),
+        (
+            "inference.estimate_margin_permille",
+            toml::Value::Integer(100),
+            "estimate_margin_permille",
+        ),
+        ("http.record.dir", text("/tmp/recordings"), "not wired"),
+        (
+            "http.egress.allow_private_cidrs",
+            cidrs(&["169.254.0.0/16"]),
+            "link-local",
+        ),
+        (
+            "http.egress.allow_private_cidrs",
+            cidrs(&["169.254.169.254/32"]),
+            "link-local",
+        ),
+        (
+            "http.egress.allow_private_cidrs",
+            cidrs(&["100.100.100.200/32"]),
+            "metadata",
+        ),
+        (
+            "http.egress.allow_private_cidrs",
+            cidrs(&["224.0.0.0/8"]),
+            "multicast",
+        ),
+        (
+            "http.egress.allow_private_cidrs",
+            cidrs(&["0.0.0.0/0"]),
+            "unspecified",
+        ),
+        (
+            "http.egress.allow_private_cidrs",
+            cidrs(&["fe80::/64"]),
+            "link-local",
         ),
         (
             "inference.capabilities",
             toml::Value::Array(vec![text("root")]),
             "unknown capability",
-        ),
-        (
-            "inference.image_max_bytes",
-            toml::Value::Integer(0),
-            "image_max_bytes",
-        ),
-        (
-            "inference.request_images_max_bytes",
-            toml::Value::Integer(1),
-            "at least inference.image_max_bytes",
         ),
         (
             "server.event_logging_per_minute",
@@ -1130,6 +1160,16 @@ async fn inference_sections_reject_unknown_and_out_of_range_values() {
             config,
             "inference.capabilities",
             toml::Value::Array(vec![text("mock"), text("byok_request")]),
+        );
+        set(
+            config,
+            "cost_bound.estimate_margin_permille",
+            toml::Value::Integer(1000),
+        );
+        set(
+            config,
+            "http.egress.allow_private_cidrs",
+            cidrs(&["127.0.0.0/8", "10.0.0.0/8"]),
         );
     });
     assert_eq!(code, Some(0), "{stderr}");
@@ -1225,4 +1265,66 @@ async fn a_body_over_the_configured_limit_is_413() {
     assert!(live.upstream.headers().is_empty());
     let fitting = live.chat().await;
     assert_eq!(fitting.status, 200, "{}", fitting.body);
+}
+
+/// Sends the head of a `Content-Length: 1000` request and then one byte every 300 ms; the answer
+/// must come from the total read limit although no single pause is long.
+async fn drip_feed(port: u16, head: &str) -> (u16, Duration) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let started = Instant::now();
+    let mut raw = vec![0u8; 4096];
+    loop {
+        tokio::select! {
+            read = stream.read(&mut raw) => {
+                let read = read.unwrap();
+                return (parse_reply(&raw[..read]).status, started.elapsed());
+            }
+            () = tokio::time::sleep(Duration::from_millis(300)) => {
+                assert!(started.elapsed() < Duration::from_secs(15), "no answer to a dripped body");
+                if stream.write_all(b"x").await.is_err() {
+                    let read = stream.read(&mut raw).await.unwrap_or(0);
+                    return (parse_reply(&raw[..read]).status, started.elapsed());
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a_body_dripped_byte_by_byte_hits_the_total_read_limit() {
+    let live = Live::open(
+        "server_p3_drip",
+        Setup {
+            tune: |config| {
+                set(config, "server.inbound.body_read_timeout", text("2s"));
+                set(
+                    config,
+                    "server.inbound.event_logging_body_timeout",
+                    text("1s"),
+                );
+            },
+            ..Setup::default()
+        },
+    )
+    .await;
+    let authenticated = format!(
+        "POST {CHAT} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAuthorization: {}\r\nContent-Length: 1000\r\n\r\n",
+        live.bearer()
+    );
+    let (status, took) = drip_feed(live.port(), &authenticated).await;
+    assert_eq!(status, 408);
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_secs(6),
+        "{took:?}"
+    );
+
+    let unauthenticated = "POST /api/event_logging/batch HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n";
+    let (status, took) = drip_feed(live.port(), unauthenticated).await;
+    assert_eq!(status, 408);
+    assert!(
+        took >= Duration::from_secs(1) && took < Duration::from_secs(5),
+        "{took:?}"
+    );
 }

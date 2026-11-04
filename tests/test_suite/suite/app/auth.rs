@@ -1128,3 +1128,36 @@ async fn concurrent_bootstraps_conflict() {
     })
     .await;
 }
+
+#[test]
+fn the_local_failure_counters_are_bounded_and_fail_closed() {
+    use litellm_app::auth::{FailureThrottle, LOCAL_SCOPES_CAP};
+    use litellm_domain::ratelimit::LimitCheck;
+    use litellm_ports::limits::AuthFailureScope;
+
+    let throttle = FailureThrottle::new(Duration::from_secs(60));
+    let source = |n: usize| {
+        AuthFailureScope::Ip(IpAddr::V4(std::net::Ipv4Addr::from(
+            u32::try_from(n).unwrap() + 1,
+        )))
+    };
+    for n in 0..LOCAL_SCOPES_CAP {
+        assert_eq!(
+            throttle.hit_local(source(n), 5),
+            LimitCheck::Admit,
+            "scope {n}"
+        );
+    }
+    assert!(
+        matches!(
+            throttle.hit_local(source(LOCAL_SCOPES_CAP), 5),
+            LimitCheck::Rejected { retry_after_ms: Some(ms) } if ms > 0
+        ),
+        "a new scope past the cap is refused"
+    );
+    assert_eq!(
+        throttle.hit_local(source(0), 5),
+        LimitCheck::Admit,
+        "a tracked scope keeps counting"
+    );
+}

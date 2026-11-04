@@ -555,10 +555,6 @@ impl Rig {
             embeddings_max_inputs: 2048,
             part_concurrency: std::num::NonZeroUsize::new(8).unwrap_or(std::num::NonZeroUsize::MIN),
             settle_retries: 3,
-            image_fetch_timeout: Duration::from_secs(10),
-            image_max_bytes: 20_971_520,
-            request_images_max_bytes: 52_428_800,
-            spawn_blocking_threshold_bytes: 262_144,
         };
         tune(&mut cfg);
         let svc = PipelineServices {

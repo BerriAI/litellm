@@ -89,6 +89,8 @@ pub(super) fn edge(
         identity_header_names: Vec::new(),
         max_body_bytes: MAX_BODY,
         body_idle_timeout: Duration::from_secs(30),
+        body_read_timeout: Duration::from_secs(120),
+        event_logging_body_timeout: Duration::from_secs(5),
         drain_token: drain_token.map(SecretValue::new),
         drain_timeout: shutdown_grace,
         shutdown: CancellationToken::new(),

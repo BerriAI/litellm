@@ -78,14 +78,6 @@ pub struct InferenceConfig {
     pub part_concurrency: std::num::NonZeroUsize,
     /// How many times a ledger write that PostgreSQL did not confirm is retried (§4.2 step 8).
     pub settle_retries: u32,
-    /// How long fetching an image the client referenced by URL may take.
-    pub image_fetch_timeout: std::time::Duration,
-    /// Largest image fetched by URL.
-    pub image_max_bytes: usize,
-    /// Largest total of the images one request makes the gateway fetch.
-    pub request_images_max_bytes: usize,
-    /// Request bodies at or above this size are parsed off the async workers.
-    pub spawn_blocking_threshold_bytes: usize,
 }
 
 /// A lease must outlast the time from a request's arrival to its dispatch by this factor

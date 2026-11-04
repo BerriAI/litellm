@@ -109,15 +109,27 @@ pub(crate) struct Ledger {
 impl Ledger {
     /// `admission` is the admission pool size (concurrency cases contend through it).
     pub(crate) async fn open(case: &str, admission: u32) -> Ledger {
+        Ledger::open_with(case, admission, Duration::from_secs(30)).await
+    }
+
+    /// As [`Ledger::open`], with the statement timeout of the admission pool.
+    pub(crate) async fn open_with(
+        case: &str,
+        admission: u32,
+        statement_timeout: Duration,
+    ) -> Ledger {
         let db = TestDb::fresh(case).unwrap();
         let catalog = activate_embedded_catalog(&db).await;
-        let pools = PgPools::connect(&pools_config(
-            &db,
-            PoolSizes {
-                admission,
-                ..test_pool_sizes()
-            },
-        ))
+        let pools = PgPools::connect(&PoolsConfig {
+            admission_statement_timeout: statement_timeout,
+            ..pools_config(
+                &db,
+                PoolSizes {
+                    admission,
+                    ..test_pool_sizes()
+                },
+            )
+        })
         .await
         .unwrap();
         let pool = db.pool().await.unwrap();
