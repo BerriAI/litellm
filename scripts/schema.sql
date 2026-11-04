@@ -626,10 +626,12 @@ CREATE TABLE jwt_key_mappings (
 CREATE TABLE platform_settings (id smallint PRIMARY KEY CHECK (id = 1), auth jsonb NOT NULL DEFAULT '{}', version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), updated_at timestamptz NOT NULL DEFAULT now());
 INSERT INTO platform_settings (id) VALUES (1);
 CREATE TABLE invitations (
-  id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations (id), team_id uuid REFERENCES teams (id), user_id uuid NOT NULL REFERENCES users (id),
+  id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations (id), team_id uuid REFERENCES teams (id), user_id uuid REFERENCES users (id),
+  email text CHECK (email = lower(email)),   -- P6 Task 27：邀请不预建用户，只带邮箱；user_id 仅身份链接类邀请使用
   role text NOT NULL CHECK (role IN ('org_admin','team_admin','member','viewer')), token_sha256 bytea NOT NULL UNIQUE CHECK (octet_length(token_sha256) = 32),
   expires_at timestamptz NOT NULL, accepted_at timestamptz, revoked_at timestamptz, created_by text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
-  FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id), CHECK ((role = 'org_admin') = (team_id IS NULL))
+  FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id), CHECK ((role = 'org_admin') = (team_id IS NULL)),
+  CHECK (user_id IS NOT NULL OR email IS NOT NULL)
 );
 
 INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');
