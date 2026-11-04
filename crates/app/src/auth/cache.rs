@@ -112,12 +112,16 @@ impl PrincipalCache {
     }
 }
 
+/// Scopes the per-instance counters track at once. A scope past it is refused (fail closed): a
+/// flood of forged source addresses cannot grow the map without bound.
+pub const LOCAL_SCOPES_CAP: usize = 100_000;
+
 /// Authentication-failure throttling state of this instance (D35): the scopes refused by their
 /// failure counter, until when, and the per-instance counters used while the shared (Redis)
 /// counter is unavailable. The fallback counts with the same threshold through the domain
 /// window rules (`rotate`/`check`, as the Redis script does), so an outage throttles per
 /// instance instead of failing open.
-pub(super) struct FailureThrottle {
+pub struct FailureThrottle {
     marks: Cache<AuthFailureScope, Instant>,
     local: Mutex<LocalCounters>,
 }
@@ -130,7 +134,7 @@ struct LocalCounters {
 }
 
 impl FailureThrottle {
-    pub(super) fn new(window: Duration) -> FailureThrottle {
+    pub fn new(window: Duration) -> FailureThrottle {
         FailureThrottle {
             marks: Cache::builder().time_to_live(window).build(),
             local: Mutex::new(LocalCounters::default()),
@@ -151,7 +155,7 @@ impl FailureThrottle {
 
     /// Counts one failure of `scope` against `limit` in this instance's one-minute window; a
     /// refused hit is not counted (the Redis script's semantics).
-    pub(super) fn hit_local(&self, scope: AuthFailureScope, limit: u64) -> LimitCheck {
+    pub fn hit_local(&self, scope: AuthFailureScope, limit: u64) -> LimitCheck {
         let now_ms = u64::try_from(Timestamp::now().as_millisecond()).unwrap_or(0);
         let window = now_ms / WindowSpec::MINUTE.length_ms;
         let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
@@ -160,6 +164,12 @@ impl FailureThrottle {
             local
                 .windows
                 .retain(|_, state| state.window_index.saturating_add(1) >= window);
+        }
+        if local.windows.len() >= LOCAL_SCOPES_CAP && !local.windows.contains_key(&scope) {
+            let length = WindowSpec::MINUTE.length_ms;
+            return LimitCheck::Rejected {
+                retry_after_ms: Some(length - now_ms % length),
+            };
         }
         let stored = local.windows.get(&scope).copied().unwrap_or(WindowState {
             window_index: window,

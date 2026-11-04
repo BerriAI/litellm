@@ -67,21 +67,21 @@ pub(crate) enum ConfigError {
         line: Option<usize>,
         reason: String,
     },
+    #[error(
+        "invalid configuration at `billing.lease_ttl`: lease_ttl_below_pre_dispatch_bound: must be at least {LEASE_TTL_BOUND_MULTIPLE} times cache.lookup_timeout + 2 x postgres.admission_statement_timeout"
+    )]
+    LeaseTtlBelowPreDispatchBound,
 }
 
 impl ConfigError {
     /// The `error_kind` startup logs for this error.
     pub(crate) fn kind(&self) -> &'static str {
         match self {
-            ConfigError::Invalid { reason, .. } if reason.starts_with(LEASE_BELOW_BOUND) => {
-                LEASE_BELOW_BOUND
-            }
+            ConfigError::LeaseTtlBelowPreDispatchBound => "lease_ttl_below_pre_dispatch_bound",
             ConfigError::Read { .. } | ConfigError::Invalid { .. } => "config_invalid",
         }
     }
 }
-
-const LEASE_BELOW_BOUND: &str = "lease_ttl_below_pre_dispatch_bound";
 
 fn line_suffix(line: Option<usize>) -> String {
     line.map(|line| format!(" (line {line})"))
@@ -208,6 +208,8 @@ pub(crate) struct BootstrapConfig {
     pub(crate) inference: InferenceSection,
     #[serde(default)]
     pub(crate) cache: CacheSection,
+    #[serde(default)]
+    pub(crate) cost_bound: CostBoundSection,
 }
 
 impl BootstrapConfig {
@@ -284,8 +286,13 @@ impl BootstrapConfig {
             check_master_key(master_key)?;
         }
         self.billing.check()?;
+        if self.http.record.is_some() {
+            return Err(invalid(
+                "http.record",
+                "provider exchange recording is not wired into the adapters yet",
+            ));
+        }
         self.check_pre_dispatch()?;
-        self.inference.check()?;
         if let Some(SecretField::Inline(token)) = &self.server.drain_token {
             check_drain_token(token)?;
         }
@@ -302,13 +309,7 @@ impl BootstrapConfig {
         if self.billing.lease_ttl >= bound.saturating_mul(LEASE_TTL_BOUND_MULTIPLE) {
             return Ok(());
         }
-        Err(invalid(
-            BILLING_LEASE_TTL,
-            format!(
-                "{LEASE_BELOW_BOUND}: must be at least {LEASE_TTL_BOUND_MULTIPLE} times \
-                 cache.lookup_timeout + 2 x postgres.admission_statement_timeout"
-            ),
-        ))
+        Err(ConfigError::LeaseTtlBelowPreDispatchBound)
     }
 
     /// Every connection URL with its key and the client it is for.
@@ -558,6 +559,12 @@ pub(crate) struct InboundSection {
     /// Longest a request body may stay silent before the read is abandoned.
     #[serde(deserialize_with = "de_duration")]
     pub(crate) body_idle_timeout: Duration,
+    /// Longest an authenticated request body may take to arrive in total.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) body_read_timeout: Duration,
+    /// The same for the unauthenticated `event_logging` route.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) event_logging_body_timeout: Duration,
     max_concurrency: NonZeroUsize,
     data_plane_cors_origins: Vec<Origin>,
     admin_cors_origins: Vec<Origin>,
@@ -568,6 +575,8 @@ impl Default for InboundSection {
         InboundSection {
             max_body_bytes: NonZeroUsize::new(33_554_432).unwrap_or(NonZeroUsize::MIN),
             body_idle_timeout: Duration::from_secs(30),
+            body_read_timeout: Duration::from_secs(120),
+            event_logging_body_timeout: Duration::from_secs(5),
             max_concurrency: NonZeroUsize::new(4096).unwrap_or(NonZeroUsize::MIN),
             data_plane_cors_origins: Vec::new(),
             admin_cors_origins: Vec::new(),
@@ -1385,6 +1394,34 @@ struct RawCatalog {
     allow_private_cidrs: Vec<Cidr>,
 }
 
+/// Ranges no `allow_private_cidrs` entry may overlap: link-local and the cloud metadata address,
+/// multicast, and the unspecified network. Loopback and ordinary private networks are allowed.
+const FORBIDDEN_EGRESS: [&str; 6] = [
+    "169.254.0.0/16",
+    "100.100.100.200/32",
+    "224.0.0.0/4",
+    "0.0.0.0/8",
+    "fe80::/10",
+    "ff00::/8",
+];
+
+fn de_egress_cidrs<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Cidr>, D::Error> {
+    let list = Vec::<Cidr>::deserialize(d)?;
+    let forbidden = FORBIDDEN_EGRESS
+        .iter()
+        .filter_map(|net| IpNet::from_str(net).ok());
+    for blocked in forbidden {
+        let overlaps =
+            |net: &IpNet| net.contains(&blocked.network()) || blocked.contains(&net.network());
+        if list.iter().any(|cidr| overlaps(&cidr.0)) {
+            return Err(de::Error::custom(
+                "overlaps link-local, metadata, multicast or unspecified addresses",
+            ));
+        }
+    }
+    Ok(list)
+}
+
 impl Default for RawCatalog {
     fn default() -> Self {
         RawCatalog {
@@ -1451,7 +1488,8 @@ impl<'de> Deserialize<'de> for Cidr {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct HttpSection {
-    record: Option<RecordSection>,
+    /// Recording is not wired into the provider adapters yet, so configuring it is refused.
+    record: Option<toml::Table>,
     #[serde(deserialize_with = "de_opt_duration")]
     connect_timeout: Option<Duration>,
     #[serde(deserialize_with = "de_opt_duration")]
@@ -1469,6 +1507,7 @@ struct EgressSection {
     org_hostname_targets_behind_proxy: OrgHostnameTargets,
     /// Internal networks gateway-wide deployments may reach (an Ollama on the LAN); every other
     /// internal address stays refused.
+    #[serde(deserialize_with = "de_egress_cidrs")]
     allow_private_cidrs: Vec<Cidr>,
 }
 
@@ -1556,18 +1595,6 @@ impl HttpSection {
                 .collect(),
         )
     }
-
-    /// Where outbound exchanges are recorded, when recording is on (D22).
-    pub(crate) fn record_dir(&self) -> Option<&Path> {
-        self.record.as_ref().map(|record| record.dir.as_path())
-    }
-}
-
-/// `[http.record]`: record the exchanges with providers into `dir` (D22). Off by default.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RecordSection {
-    dir: PathBuf,
 }
 
 /// `[ratelimit]` (plan D8, D34).
@@ -1600,11 +1627,6 @@ const MAX_SETTLE_RETRIES: u32 = 10;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct InferenceSection {
-    #[serde(deserialize_with = "de_duration")]
-    image_fetch_timeout: Duration,
-    image_max_bytes: NonZeroUsize,
-    request_images_max_bytes: NonZeroUsize,
-    spawn_blocking_threshold_bytes: NonZeroUsize,
     #[serde(deserialize_with = "de_settle_retries")]
     settle_retries: u32,
     #[serde(deserialize_with = "de_embeddings_max_inputs")]
@@ -1616,9 +1638,6 @@ pub(crate) struct InferenceSection {
     stream_write_timeout: Duration,
     /// Platform switch of the `fault_injection` control.
     allow_fault_injection: bool,
-    /// Margin added to a `count_tokens` estimate when a call is bounded, in permille.
-    #[serde(deserialize_with = "de_estimate_margin")]
-    estimate_margin_permille: u32,
     /// The capabilities every principal holds until RBAC supplies them per key and team; none by
     /// default, so the `Capability` controls are refused.
     #[serde(deserialize_with = "de_capabilities")]
@@ -1629,36 +1648,17 @@ impl Default for InferenceSection {
     fn default() -> Self {
         let size = |n: usize| NonZeroUsize::new(n).unwrap_or(NonZeroUsize::MIN);
         InferenceSection {
-            image_fetch_timeout: Duration::from_secs(10),
-            image_max_bytes: size(20_971_520),
-            request_images_max_bytes: size(52_428_800),
-            spawn_blocking_threshold_bytes: size(262_144),
             settle_retries: 3,
             embeddings_max_inputs: NonZeroU32::new(2048).unwrap_or(NonZeroU32::MIN),
             part_concurrency: size(8),
             stream_write_timeout: Duration::from_secs(30),
             allow_fault_injection: false,
-            estimate_margin_permille: 100,
             capabilities: BTreeSet::new(),
         }
     }
 }
 
 impl InferenceSection {
-    fn check(&self) -> Result<(), ConfigError> {
-        if self.request_images_max_bytes < self.image_max_bytes {
-            return Err(invalid(
-                "inference.request_images_max_bytes",
-                "must be at least inference.image_max_bytes",
-            ));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn estimate_margin_permille(&self) -> u32 {
-        self.estimate_margin_permille
-    }
-
     pub(crate) fn capabilities(&self) -> BTreeSet<Capability> {
         self.capabilities.clone()
     }
@@ -1676,10 +1676,6 @@ impl InferenceSection {
             embeddings_max_inputs: self.embeddings_max_inputs.get(),
             part_concurrency: self.part_concurrency,
             settle_retries: self.settle_retries,
-            image_fetch_timeout: self.image_fetch_timeout,
-            image_max_bytes: self.image_max_bytes.get(),
-            request_images_max_bytes: self.request_images_max_bytes.get(),
-            spawn_blocking_threshold_bytes: self.spawn_blocking_threshold_bytes.get(),
         }
     }
 }
@@ -1737,6 +1733,22 @@ fn de_capabilities<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeSet<Capabilit
                 "unknown capability (mock, deployment_pin, byok_request, redaction_opt_out)",
             )
         })
+}
+
+/// `[cost_bound]` (E-T10-1): the margin added to a `count_tokens` estimate when a call is bounded.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct CostBoundSection {
+    #[serde(deserialize_with = "de_estimate_margin")]
+    pub(crate) estimate_margin_permille: u32,
+}
+
+impl Default for CostBoundSection {
+    fn default() -> Self {
+        CostBoundSection {
+            estimate_margin_permille: 100,
+        }
+    }
 }
 
 /// `[cache]` (plan Task 26): the in-process L1 and the bound on a lookup.

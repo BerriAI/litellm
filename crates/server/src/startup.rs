@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::num::{NonZeroU32, NonZeroU64};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -479,8 +479,6 @@ const TEAM_DEK_CAPACITY: u64 = 10_000;
 /// Lifetime and capacity of decrypted provider credentials (keyed by credential version).
 const CREDENTIAL_PLAINTEXT_TTL: Duration = Duration::from_secs(300);
 const CREDENTIAL_PLAINTEXT_CAPACITY: u64 = 10_000;
-/// How often the warning that provider exchanges are being recorded repeats.
-const RECORDING_REMINDER: Duration = Duration::from_secs(3600);
 /// How long calls cancelled at the end of the grace period get to write their settlement.
 const CANCELLED_CALLS_SETTLE: Duration = Duration::from_secs(5);
 
@@ -572,7 +570,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         quirks: builtin_registry(),
         prices: Arc::new(SnapshotPrices::new(snapshot.clone())),
         clock: Arc::clone(&clock),
-        estimate_margin_permille: cfg.inference.estimate_margin_permille(),
+        estimate_margin_permille: cfg.cost_bound.estimate_margin_permille,
     };
     let built = providers::build(&boot.spec_set, &deps).map_err(fail(
         SCHEDULER,
@@ -694,6 +692,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         identity_header_names: Vec::new(),
         max_body_bytes: cfg.server.inbound.max_body_bytes(),
         body_idle_timeout: cfg.server.inbound.body_idle_timeout,
+        body_read_timeout: cfg.server.inbound.body_read_timeout,
+        event_logging_body_timeout: cfg.server.inbound.event_logging_body_timeout,
         drain_token: secrets.drain_token.clone(),
         drain_timeout: cfg.server.drain_timeout,
         shutdown: CancellationToken::new(),
@@ -1329,26 +1329,6 @@ fn spawn_tasks(
     ));
     let watcher = ConfigWatcher::new(loops.path.to_owned(), &boot.loaded, loops.log);
     set.spawn(watcher.run(stop.clone()));
-    if let Some(dir) = cfg.http.record_dir() {
-        set.spawn(remind_recording(dir.to_owned(), stop.clone()));
-    }
-}
-
-/// Warns at startup and every hour while provider exchanges are recorded (D22): a recording holds
-/// prompts and responses.
-async fn remind_recording(dir: PathBuf, stop: CancellationToken) {
-    let mut ticker = tokio::time::interval(RECORDING_REMINDER);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            () = stop.cancelled() => return,
-            _ = ticker.tick() => {}
-        }
-        tracing::warn!(
-            dir = %dir.display(),
-            "http_recording_enabled: provider exchanges are written to disk"
-        );
-    }
 }
 
 /// What the readiness probe loop probes and where it reports.

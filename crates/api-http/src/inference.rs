@@ -79,6 +79,10 @@ pub struct Edge {
     pub max_body_bytes: usize,
     /// Longest a request body may stay silent before the read is abandoned (408).
     pub body_idle_timeout: Duration,
+    /// Longest an authenticated body may take to arrive in total (408).
+    pub body_read_timeout: Duration,
+    /// The same for the unauthenticated `event_logging` body.
+    pub event_logging_body_timeout: Duration,
     /// `[server] drain_token`; without one `/health/drain` does not exist.
     pub drain_token: Option<SecretValue>,
     /// Longest `/health/drain` waits for the work in flight.
@@ -398,9 +402,23 @@ fn is_length_limit(error: &axum::Error) -> bool {
 }
 
 /// Reads `body` chunk by chunk and stops at the first byte past `limit`; nothing beyond the
-/// limit is ever held. A body that stays silent for `idle` is abandoned. With `keep` false the
+/// limit is ever held. A body that stays silent for `idle`, or that has not arrived completely
+/// within `total`, is abandoned. With `keep` false the
 /// bytes are counted and dropped.
 async fn read_body(
+    body: Body,
+    headers: &HeaderMap,
+    limit: usize,
+    idle: Duration,
+    total: Duration,
+    keep: bool,
+) -> Result<Bytes, BodyError> {
+    tokio::time::timeout(total, read_chunks(body, headers, limit, idle, keep))
+        .await
+        .map_err(|_| BodyError::Timeout)?
+}
+
+async fn read_chunks(
     body: Body,
     headers: &HeaderMap,
     limit: usize,
@@ -531,6 +549,7 @@ async fn arrive<A: ApiAuthentication + 'static>(
         &parts.headers,
         limit,
         http.edge.body_idle_timeout,
+        http.edge.body_read_timeout,
         true,
     )
     .await
@@ -829,7 +848,16 @@ async fn event_logging<A: ApiAuthentication + 'static>(
             }
         }
         let idle = http.edge.body_idle_timeout;
-        match read_body(body, &parts.headers, EVENT_LOGGING_MAX_BYTES, idle, false).await {
+        match read_body(
+            body,
+            &parts.headers,
+            EVENT_LOGGING_MAX_BYTES,
+            idle,
+            http.edge.event_logging_body_timeout,
+            false,
+        )
+        .await
+        {
             Ok(_) => json_response(StatusCode::OK, &json!({"status": "ok"})),
             Err(error) => fail(&body_failure(&error, EVENT_LOGGING_MAX_BYTES), protocol),
         }

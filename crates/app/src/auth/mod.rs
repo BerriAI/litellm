@@ -20,6 +20,7 @@
 
 pub mod bootstrap;
 mod cache;
+pub use cache::{FailureThrottle, LOCAL_SCOPES_CAP};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -57,7 +58,7 @@ use moka::future::Cache;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Snapshot, SnapshotHandle};
-use cache::{FailureThrottle, PrincipalCache};
+use cache::PrincipalCache;
 
 /// D35: capacity of the negative cache of unknown key hashes.
 const NEGATIVE_CAPACITY: u64 = 100_000;
