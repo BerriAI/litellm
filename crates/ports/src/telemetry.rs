@@ -33,6 +33,8 @@ pub enum StatusClass {
     Success,
     ClientError,
     ServerError,
+    /// The client left before the answer was complete: neither served nor a failure of ours.
+    Cancelled,
 }
 
 impl StatusClass {
@@ -49,6 +51,7 @@ impl StatusClass {
             StatusClass::Success => "2xx",
             StatusClass::ClientError => "4xx",
             StatusClass::ServerError => "5xx",
+            StatusClass::Cancelled => "cancelled",
         }
     }
 }
@@ -69,7 +72,6 @@ pub struct RequestOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutingEvent {
     Fallback,
-    CooldownOpened,
     AffinityHit,
     AffinityMiss,
     ProvenanceInvalid,

@@ -1185,7 +1185,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let status_class = if ended.completed && settled {
             StatusClass::Success
         } else if ended.client_left {
-            StatusClass::ClientError
+            StatusClass::Cancelled
         } else {
             StatusClass::ServerError
         };

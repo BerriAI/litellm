@@ -5,7 +5,8 @@
 //! request id are never labels.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use litellm_domain::ids::OrgId;
 use litellm_ports::provider::Protocol;
@@ -18,6 +19,7 @@ use rust_decimal::prelude::ToPrimitive;
 const ORG_PRIVATE: &str = "org_private";
 const OTHER_ORG: &str = "other";
 const GLOBAL_ORG: &str = "global";
+const NEGATIVE_COST_WARN_SECS: u64 = 60;
 
 const LATENCY_BUCKETS: [f64; 14] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0,
@@ -39,6 +41,8 @@ pub struct MetricsRegistry {
     cache_misses: CounterVec,
     bridge_lossy: CounterVec,
     control_rejected: CounterVec,
+    started: Instant,
+    last_negative_cost_warning: AtomicU64,
 }
 
 struct Durations {
@@ -53,7 +57,6 @@ struct Routing {
     affinity_hits: CounterVec,
     affinity_misses: CounterVec,
     provenance_invalid: CounterVec,
-    cooldowns: CounterVec,
 }
 
 fn counter(
@@ -154,19 +157,12 @@ impl Routing {
                 "Continuity state whose provenance did not verify.",
                 &GROUP_LABELS,
             )?,
-            cooldowns: counter(
-                registry,
-                "litellm_deployment_cooldowns_total",
-                "Deployments put into cooldown.",
-                &GROUP_LABELS,
-            )?,
         })
     }
 
     fn of(&self, event: RoutingEvent) -> &CounterVec {
         match event {
             RoutingEvent::Fallback => &self.fallbacks,
-            RoutingEvent::CooldownOpened => &self.cooldowns,
             RoutingEvent::AffinityHit => &self.affinity_hits,
             RoutingEvent::AffinityMiss => &self.affinity_misses,
             RoutingEvent::ProvenanceInvalid => &self.provenance_invalid,
@@ -230,6 +226,8 @@ impl MetricsRegistry {
             )?,
             registry,
             org_whitelist,
+            started: Instant::now(),
+            last_negative_cost_warning: AtomicU64::new(0),
         })
     }
 
@@ -263,6 +261,21 @@ impl MetricsRegistry {
         }
     }
 
+    /// A negative cost cannot lower a counter; say so at most once a minute, without labels.
+    fn warn_negative_cost(&self) {
+        let now = self.started.elapsed().as_secs().saturating_add(1);
+        let last = self.last_negative_cost_warning.load(Ordering::Relaxed);
+        let due = last == 0 || now.saturating_sub(last) >= NEGATIVE_COST_WARN_SECS;
+        if due
+            && self
+                .last_negative_cost_warning
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::warn!(event = "metrics_negative_cost_clamped");
+        }
+    }
+
     fn observe(histogram: &HistogramVec, labels: &[&str; 3], seconds: Duration) {
         histogram
             .with_label_values(labels)
@@ -282,7 +295,10 @@ impl Metrics for MetricsRegistry {
             outcome.status_class.label(),
         ];
         self.requests.with_label_values(&labels).inc();
-        if outcome.status_class != StatusClass::Success {
+        if matches!(
+            outcome.status_class,
+            StatusClass::ClientError | StatusClass::ServerError
+        ) {
             self.failures.with_label_values(&labels).inc();
         }
         let series = [group, provider, surface];
@@ -301,8 +317,11 @@ impl Metrics for MetricsRegistry {
                     .with_label_values(&[group, provider, surface, direction])
                     .inc_by(tokens.to_f64().unwrap_or(0.0));
             });
-        let cost = outcome.cost.to_f64().unwrap_or(0.0).max(0.0);
-        self.spend.with_label_values(&series).inc_by(cost);
+        let cost = outcome.cost.to_f64().unwrap_or(0.0);
+        if cost < 0.0 {
+            self.warn_negative_cost();
+        }
+        self.spend.with_label_values(&series).inc_by(cost.max(0.0));
     }
 
     fn routing(&self, l: &RequestLabels, ev: RoutingEvent) {
