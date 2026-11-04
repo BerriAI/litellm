@@ -2241,7 +2241,6 @@ async fn claim_grants_no_verified_identity_or_domain_ownership() {
             .await
             .unwrap();
         assert_eq!(lookup.linked, None, "no identity is linked by the address");
-        assert_eq!(lookup.invitation, None, "the consumed invitation matches nothing");
         assert_eq!(lookup.verified_domain_org, None);
         assert!(!lookup.user_is_platform_admin);
     })

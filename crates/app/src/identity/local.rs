@@ -372,7 +372,6 @@ where
             email: None,
             email_trusted: false,
             verified_domain_org: None,
-            invitation: None,
             allowed_email_domains: &[],
             required_groups: &[],
             groups: &[],

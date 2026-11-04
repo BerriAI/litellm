@@ -1771,7 +1771,7 @@ impl UserIdentityRepo for PgUserIdentityRepo {
         .await
         .map_err(merge_db)?
         .rows_affected();
-        move_scim_and_invitations(&mut tx, from, into).await?;
+        let invitations_voided = move_scim_and_invitations(&mut tx, from, into).await?;
         let (memberships_moved, memberships_dropped, mut touched) =
             move_memberships(&mut tx, from, into).await?;
         let key_orgs = sqlx::query_scalar!(
@@ -1813,6 +1813,7 @@ impl UserIdentityRepo for PgUserIdentityRepo {
         }
         let report = MergeReport {
             identities,
+            invitations_voided,
             memberships_moved,
             memberships_dropped,
             keys: u64::try_from(key_orgs.len()).map_err(merge_db)?,
@@ -2017,6 +2018,7 @@ async fn audit_merge(
         "from": req.from.to_string(),
         "into": req.into.to_string(),
         "identities": report.identities,
+        "invitations_voided": report.invitations_voided,
         "memberships_moved": report.memberships_moved,
         "memberships_dropped": report.memberships_dropped,
         "keys": report.keys,
@@ -2048,13 +2050,13 @@ async fn audit_merge(
 }
 
 /// Hands the SCIM state of `from` to `into` so provisioning follows the surviving account, and
-/// voids the invitations still open for `from`: re-pointing them would let `into` accept
-/// memberships nobody offered it.
+/// voids the invitations still open for the address of `from` and returns how many: re-pointing
+/// them would let `into` accept memberships nobody offered it.
 async fn move_scim_and_invitations(
     conn: &mut PgConnection,
     from: Uuid,
     into: Uuid,
-) -> Result<(), MergeError> {
+) -> Result<u64, MergeError> {
     sqlx::query!(
         "UPDATE scim_external_ids e SET resource_id = $2
           WHERE e.resource_type = 'User' AND e.resource_id = $1
@@ -2098,7 +2100,7 @@ async fn move_scim_and_invitations(
     )
     .execute(&mut *conn)
     .await
-    .map(drop)
+    .map(|voided| voided.rows_affected())
     .map_err(merge_db)
 }
 

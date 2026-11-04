@@ -216,7 +216,9 @@ where
     /// team come from the database, the actor must write invitations there and may grant only
     /// roles up to their own. The link (the onboarding page, or the organization's sign-in when it
     /// enforces single sign-on) goes to the invited address through the delivery port and nowhere
-    /// else; when delivery fails the invitation is removed again and the call fails. The address is
+    /// else. When delivery fails the invitation is removed again and the call fails. The removal is a
+    /// compensating delete that is equivalent to a rollback: the row was committed but the token
+    /// never left the process. An invitation a concurrent revoke already voided counts as removed. The address is
     /// stored as given after lowercasing: a plus-address is a different address.
     /// Whether the address belongs to an account is not looked at.
     pub async fn invite(
@@ -255,13 +257,17 @@ where
             .map_err(repo_error)?;
         if let Err(error) = self.delivery.deliver(&new.email, link).await {
             tracing::error!(%error, invitation = %invitation, "invitation delivery failed; removing the invitation");
-            self.invitations
+            let removed = self
+                .invitations
                 .discard(
                     &audit_entry(actor, EventId::new(self.ids.ulid())),
                     invitation,
                 )
-                .await
-                .map_err(unavailable)?;
+                .await;
+            match removed {
+                Ok(()) | Err(IdentityRepoError::NotFound) => {}
+                Err(other) => return Err(unavailable(other)),
+            }
             return Err(OnboardingError::DeliveryFailed);
         }
         Ok(InvitationCreated {

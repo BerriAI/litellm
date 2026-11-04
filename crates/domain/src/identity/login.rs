@@ -70,15 +70,6 @@ pub struct LinkedUser {
     pub home_org: Option<OrgId>,
 }
 
-/// A pending invitation whose email equals the assertion's email. `org` (`invitations.org_id`) and
-/// `user_home_org` (the invited user's `users.home_org_id`) are loaded from the database by id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InvitationMatch {
-    pub user: UserId,
-    pub org: OrgId,
-    pub user_home_org: Option<OrgId>,
-}
-
 /// `organizations.auth_policy` (§8.21.10); the column default `{}` is the open policy.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -107,13 +98,11 @@ pub struct LoginFacts<'a> {
     pub email_trusted: bool,
     /// The organization that verified the email's domain (`org_email_domains.status = verified`).
     pub verified_domain_org: Option<OrgId>,
-    pub invitation: Option<InvitationMatch>,
     pub allowed_email_domains: &'a [String],
     pub required_groups: &'a [String],
     pub groups: &'a [String],
-    /// `organizations.auth_policy` of the user's home organization, the invitation's organization
-    /// and the provider's organization, all of which the caller must load (the column is never
-    /// NULL); the domain picks the one that applies, and a missing one denies the login
+    /// `organizations.auth_policy` of the user's home organization and the provider's organization, which
+    /// the caller must load (the column is never NULL); the domain picks the one that applies, and a missing one denies the login
     /// (`PolicyUnavailable`, E-T5-2).
     pub org_policies: &'a BTreeMap<OrgId, OrgAuthPolicy>,
     pub user_is_platform_admin: bool,
@@ -122,7 +111,6 @@ pub struct LoginFacts<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginPlan {
     Existing(UserId),
-    LinkInvited(UserId),
     JitPlatform,
     JitOrg(OrgId),
 }
@@ -147,8 +135,8 @@ pub enum LoginDenied {
     PolicyUnavailable,
 }
 
-/// Link (step 1), else invitation or JIT (step 2), then the provider and organization gates
-/// (step 5). Never matches an account by email: only `linked_user` and an invitation name one.
+/// Link (step 1), else JIT (step 2), then the provider and organization gates
+/// (step 5). Never matches an account by email: only `linked_user` names one.
 pub fn decide_login(f: &LoginFacts<'_>) -> Result<LoginPlan, LoginDenied> {
     let plan = plan(f)?;
     admitted(f, &plan)?;
@@ -165,9 +153,6 @@ fn plan(f: &LoginFacts<'_>) -> Result<LoginPlan, LoginDenied> {
     let LoginMethod::Sso { scope, .. } = f.method else {
         return Err(LoginDenied::NotProvisioned);
     };
-    if let Some(invitation) = f.invitation.filter(|i| may_link_invitation(f, scope, i)) {
-        return Ok(LoginPlan::LinkInvited(invitation.user));
-    }
     match scope {
         // Platform JIT assigns no organization, so it does not depend on the email.
         ProviderScope::Platform if f.jit_enabled => Ok(LoginPlan::JitPlatform),
@@ -181,25 +166,11 @@ fn plan(f: &LoginFacts<'_>) -> Result<LoginPlan, LoginDenied> {
     }
 }
 
-/// A platform IdP links an invitation on a trusted email (§8.21.5). An organization IdP asserts
-/// emails for its own organization only, so it links only an invitation of that organization,
-/// for a user homed there, under a domain that organization verified (§8.21.2 ③, E-T5-1 ③).
-fn may_link_invitation(f: &LoginFacts<'_>, scope: ProviderScope, i: &InvitationMatch) -> bool {
-    f.email_trusted
-        && match scope {
-            ProviderScope::Platform => true,
-            ProviderScope::Org(org) => {
-                i.org == org && f.verified_domain_org == Some(org) && i.user_home_org == Some(org)
-            }
-        }
-}
-
-/// Existing users answer to their home organization's policy; a new or invited user to the
+/// Existing users answer to their home organization's policy; a new user to the
 /// organization it joins (E-T5-1 ⑦).
 fn policy_org(f: &LoginFacts<'_>, plan: &LoginPlan) -> Option<OrgId> {
     match plan {
         LoginPlan::Existing(_) => f.linked_user.and_then(|u| u.home_org),
-        LoginPlan::LinkInvited(_) => f.invitation.map(|i| i.user_home_org.unwrap_or(i.org)),
         LoginPlan::JitPlatform => None,
         LoginPlan::JitOrg(org) => Some(*org),
     }
