@@ -286,3 +286,118 @@ async fn shared_status_reports_redis() {
     })
     .await;
 }
+
+mod token_throttle {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::{Duration, Instant};
+
+    use litellm_api_http::ops::{ThrottleLimits, TokenThrottle};
+
+    const WINDOW: Duration = Duration::from_secs(60);
+
+    fn address(n: u32) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + n))
+    }
+
+    fn throttle(per_address: u32, global: u32, tracked_addresses: usize) -> TokenThrottle {
+        TokenThrottle::new(ThrottleLimits {
+            per_address,
+            global,
+            window: WINDOW,
+            tracked_addresses,
+        })
+    }
+
+    #[test]
+    fn an_address_is_refused_after_its_budget_and_free_again_after_the_window() {
+        let throttle = throttle(2, 1_000, 8);
+        let start = Instant::now();
+        let one = address(1);
+        assert_eq!(throttle.refused(one, start), None);
+        throttle.failed(one, start);
+        assert_eq!(
+            throttle.refused(one, start),
+            None,
+            "one failure is within the budget"
+        );
+        throttle.failed(one, start);
+        let wait = throttle
+            .refused(one, start + Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(wait, WINDOW - Duration::from_secs(10));
+        assert_eq!(
+            throttle.refused(address(2), start),
+            None,
+            "another address is unaffected"
+        );
+        assert_eq!(throttle.refused(one, start + WINDOW), None);
+        throttle.failed(one, start + WINDOW);
+        assert_eq!(
+            throttle.refused(one, start + WINDOW),
+            None,
+            "the window restarted with one failure"
+        );
+    }
+
+    #[test]
+    fn many_source_addresses_do_not_reset_the_record_of_a_refused_one() {
+        let throttle = throttle(2, 1_000_000, 4);
+        let start = Instant::now();
+        let culprit = address(1);
+        throttle.failed(culprit, start);
+        throttle.failed(culprit, start);
+        assert!(throttle.refused(culprit, start).is_some());
+        for n in 100..140 {
+            throttle.failed(address(n), start + Duration::from_secs(1));
+        }
+        assert!(
+            throttle
+                .refused(culprit, start + Duration::from_secs(2))
+                .is_some(),
+            "forty other addresses filled the table of four"
+        );
+    }
+
+    #[test]
+    fn a_full_table_of_refused_addresses_leaves_new_ones_untracked() {
+        let throttle = throttle(1, 1_000_000, 2);
+        let start = Instant::now();
+        throttle.failed(address(1), start);
+        throttle.failed(address(2), start);
+        throttle.failed(address(3), start);
+        assert!(throttle.refused(address(1), start).is_some());
+        assert!(throttle.refused(address(2), start).is_some());
+        assert_eq!(
+            throttle.refused(address(3), start),
+            None,
+            "no room: the refused ones keep their place"
+        );
+    }
+
+    #[test]
+    fn windows_that_ended_make_room_for_new_addresses() {
+        let throttle = throttle(1, 1_000_000, 2);
+        let start = Instant::now();
+        throttle.failed(address(1), start);
+        throttle.failed(address(2), start);
+        let later = start + WINDOW + Duration::from_secs(1);
+        throttle.failed(address(3), later);
+        assert!(throttle.refused(address(3), later).is_some());
+        assert_eq!(throttle.refused(address(1), later), None);
+    }
+
+    #[test]
+    fn the_global_budget_refuses_every_wrong_token_when_it_is_used_up() {
+        let throttle = throttle(100, 3, 8);
+        let start = Instant::now();
+        for n in 1..=3 {
+            assert_eq!(throttle.refused(address(n), start), None);
+            throttle.failed(address(n), start);
+        }
+        let wait = throttle
+            .refused(address(9), start + Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(wait, WINDOW - Duration::from_secs(5));
+        assert_eq!(throttle.refused(address(9), start + WINDOW), None);
+    }
+}
