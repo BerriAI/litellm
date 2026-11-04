@@ -1825,14 +1825,30 @@ def configured_proxy_auth_header(headers: Headers, configured: object) -> str | 
     return configured.lower() if isinstance(configured, str) and configured in headers else None
 
 
+_PROXY_AUTH_HEADER_PRECEDENCE: Final = tuple(
+    header.value.lower()
+    for header in (
+        SpecialHeaders.custom_litellm_api_key,
+        SpecialHeaders.openai_authorization,
+        SpecialHeaders.azure_authorization,
+        SpecialHeaders.anthropic_authorization,
+        SpecialHeaders.google_ai_studio_authorization,
+        SpecialHeaders.azure_apim_authorization,
+    )
+)
+
+
 def litellm_auth_header_name(headers: Headers, configured: object = None) -> str:
     if (selected := configured_proxy_auth_header(headers, configured)) is not None:
         return selected
-    if "x-litellm-api-key" in headers:
-        return "x-litellm-api-key"
-    if "authorization" in headers:
-        return "authorization"
-    return "x-api-key"
+    return next(
+        (
+            name
+            for name in _PROXY_AUTH_HEADER_PRECEDENCE
+            if name in headers and (name != "authorization" or headers[name])
+        ),
+        "x-api-key",
+    )
 
 
 def forwarded_anthropic_oauth_token(
@@ -2012,6 +2028,8 @@ def clean_headers(
             ):
                 clean_headers[header] = value
         elif forward_llm_provider_auth_headers and header_lower in _SPECIAL_HEADERS_CACHE:
+            if authenticated_with_header is not None and header_lower == authenticated_with_header.lower():
+                continue
             if header_lower == "authorization":
                 continue
             # Never forward x-litellm-api-key (it's for proxy auth only)
@@ -3340,9 +3358,7 @@ def _cleaned_request_headers(
         request.headers,
         litellm_key_header_name=custom_header,
         forward_llm_provider_auth_headers=_forwards_llm_provider_auth_headers(general_settings),
-        authenticated_with_header=litellm_auth_header_name(
-            request.headers, custom_header if iap_authenticated else None
-        ),
+        authenticated_with_header=litellm_auth_header_name(request.headers, custom_header),
         iap_authenticated=iap_authenticated,
     )
     _strip_untrusted_request_header_controls(
