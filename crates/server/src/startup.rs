@@ -4,47 +4,63 @@
 //! Each completed step logs INFO `startup_step = <name>`; a failed one logs ERROR
 //! `startup_failed` with `step` and `error_kind` and maps to the exit code of D30.
 
+use std::collections::BTreeSet;
 use std::num::{NonZeroU32, NonZeroU64};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
+use axum::extract::ConnectInfo;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use litellm_api_http::inbound::{self, Plane};
-use litellm_api_http::ops;
+use litellm_api_http::inference::{self as inference_http, Edge};
+use litellm_api_http::ops::{self, DrainState};
 use litellm_app::admission::backlog::BacklogGuard;
+use litellm_app::admission::degrade::LocalLimiter;
+use litellm_app::admission::{AdmissionConfig, AdmissionParts, AdmissionService};
 use litellm_app::auth::Authenticator;
 use litellm_app::billing::RecoveryLoop;
+use litellm_app::cache::ResponseCache;
 use litellm_app::catalog::CatalogRefreshJob;
+use litellm_app::catalog::SnapshotPrices;
 use litellm_app::config::seed::{SeedError, SeedImporter};
 use litellm_app::config::{ReloadError, Reloader, SnapshotHandle};
 use litellm_app::end_users::EndUserCache;
+use litellm_app::identity::api_auth::ApiAuthenticator;
+use litellm_app::inference::models::Models;
+use litellm_app::inference::{BoundedCache, PipelineServices, PlatformCapabilities, Tokenizers};
 use litellm_app::jobs::{
     BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, IdempotencyCleanup, JobScheduler,
     KeyLifecycle, PartitionMaintenance, PriceBackfill, PtuAccrual,
 };
+use litellm_app::ops::edge::{EventLogGate, EventLogThrottle, SharedStatus};
 use litellm_app::ops::readiness::run_publisher;
 use litellm_app::ops::{
     HeartbeatCleanupJob, HeartbeatLoop, PgHealthFeed, PgHealthReceiver, PgHealthSender,
     PostgresHealth, Readiness, ReadinessConfig, ReadinessHandle, ReadinessWriter, RedisHealth,
 };
+use litellm_app::router::Router as CallRouter;
+use litellm_app::router::health::HealthView;
 use litellm_app::secrets::kek::KekRewrapJob;
-use litellm_app::{SystemClock, UlidGen};
+use litellm_app::secrets::{CredentialService, PlaintextCache, TeamSealer};
+use litellm_app::{OsRandom, SystemClock, UlidGen};
 use litellm_domain::cost::catalog::IntegrityLimits;
 use litellm_domain::ids::InstanceId;
 use litellm_domain::secret_ref::SecretField;
+use litellm_infra_cache_memory::MemoryCache;
 use litellm_infra_catalog::embedded::{self, EMBEDDED_PRICE_CATALOG};
 use litellm_infra_catalog::remote::RemoteCatalogSource;
 use litellm_infra_http::HttpClients;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
+use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::durability::{self, Durability, DurabilityStatus};
 use litellm_infra_postgres::end_users::PgEndUserRepo;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
@@ -52,33 +68,48 @@ use litellm_infra_postgres::instances::PgInstanceRegistry;
 use litellm_infra_postgres::jobs::{PgJobLock, PgJobRunRepo};
 use litellm_infra_postgres::kek::{PgKekStore, PgWrappedDekRepo};
 use litellm_infra_postgres::keys::PgKeyRepo;
+use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_postgres::partitions::{PartitionedTable, PgPartitionMaintenance};
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::pricing::PgPricingRepo;
 use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
 use litellm_infra_postgres::seed::PgSeedRepo;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
+use litellm_infra_postgres::team_deks::PgTeamDekRepo;
+use litellm_infra_providers_compat::adapter::CompatDeps;
+use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::validate::SpecSet;
-use litellm_infra_redis::{KeySpace, RedisClient, RedisLimiter, RedisMode, RedisStatus};
+use litellm_infra_redis::{
+    KeySpace, RedisCache, RedisClient, RedisHealthStore, RedisLimiter, RedisMode, RedisStatus,
+};
+use litellm_infra_secrets::provenance::KeyRingSealer;
 use litellm_infra_secrets::{KeyRing, Resolver};
+use litellm_infra_telemetry::metrics::MetricsRegistry;
 use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
+use litellm_infra_tokenizer::{Encoding, TiktokenTokenizer};
 use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind, StoredSpec};
 use litellm_ports::clock::Clock;
+use litellm_ports::clock::{IdGen, RandomDraw};
 use litellm_ports::config::{SeedRepoError, SnapshotError};
 use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Role};
+use litellm_ports::secrets::KekId;
 use litellm_ports::secrets::{KekStore, SecretResolver};
+use litellm_ports::tokenizer::Tokenizer;
 use litellm_util::secret::SecretValue;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tower::ServiceExt;
 
 use crate::config::{
     self, BootstrapConfig, LoadedConfig, POSTGRES_LISTEN_URL, POSTGRES_READ_REPLICA_URL,
-    POSTGRES_URL, REDIS_URL, RedisTopology, ServerSection, UrlKind, check_master_key,
-    redis_node_key,
+    POSTGRES_URL, REDIS_URL, RedisTopology, ServerSection, UrlKind, check_drain_token,
+    check_master_key, redis_node_key,
 };
 use crate::hot_reload::ConfigWatcher;
+use crate::providers;
 use crate::signals::ShutdownSignals;
 
 const BOOTSTRAP_CONFIG: &str = "bootstrap_config";
@@ -248,6 +279,7 @@ struct Lifecycle {
     grace: Duration,
     readiness: Option<Arc<ReadinessWriter>>,
     http: Option<(CancellationToken, JoinHandle<()>)>,
+    inference: Option<InferenceHandles>,
     background_stop: CancellationToken,
     background: JoinSet<()>,
     lock: Option<PgJobLock>,
@@ -262,6 +294,7 @@ impl Lifecycle {
             grace: Duration::ZERO,
             readiness: None,
             http: None,
+            inference: None,
             background_stop: CancellationToken::new(),
             background: JoinSet::new(),
             lock: None,
@@ -285,13 +318,16 @@ impl Lifecycle {
 
 /// Values resolved in the `secrets_kek` step.
 struct Secrets {
-    keyring: KeyRing,
+    keyring: Arc<KeyRing>,
+    resolver: Arc<Resolver>,
     pg_url: SecretValue,
     listen_url: SecretValue,
     read_replica_url: Option<SecretValue>,
     redis: RedisMode,
     /// `auth.master_key`, length-checked.
     master_key: Option<SecretValue>,
+    /// `server.drain_token`, length-checked.
+    drain_token: Option<SecretValue>,
 }
 
 /// Products of the `bootstrap_config` step.
@@ -303,6 +339,8 @@ struct Bootstrap {
     catalog_source: Option<RemoteCatalogSource>,
     /// The built-in provider specs pinned with each activated price catalog version (D28).
     specs: Arc<[StoredSpec]>,
+    /// The same specs, validated, for the adapters.
+    spec_set: SpecSet,
 }
 
 async fn start(
@@ -337,7 +375,8 @@ async fn start(
         started_at: SystemClock.now(),
         last_seen_at: SystemClock.now(),
     };
-    let pools = postgres(cfg, &secrets, &heartbeat, boot.seed.as_deref(), &boot.specs).await?;
+    let (pools, active_kek) =
+        postgres(cfg, &secrets, &heartbeat, boot.seed.as_deref(), &boot.specs).await?;
     life.pools = Some(pools.clone());
     life.completed(POSTGRES);
     let redis_config = cfg.redis.redis_config(secrets.redis.clone());
@@ -345,9 +384,19 @@ async fn start(
     let redis = RedisClient::connect_lazy(redis_config);
     life.completed(REDIS);
     let (reloader, snapshot) = load_config(cfg, &pools, &secrets, life).await?;
-    let limiter = RedisLimiter::new(redis.clone(), keys, PERMIT_TTL);
-    let auth = authenticator(cfg, &pools, limiter, &snapshot, secrets.master_key)?;
-    follow_invalidations(auth, &pools, &reloader, life.tasks());
+    let limiter = RedisLimiter::new(redis.clone(), keys.clone(), PERMIT_TTL);
+    let auth = authenticator(cfg, &pools, limiter, &snapshot, secrets.master_key.clone())?;
+    let end_users = Arc::new(EndUserCache::new(
+        PgEndUserRepo::new(&pools, Arc::new(UlidGen)),
+        END_USER_CACHE_TTL,
+        END_USER_CACHE_CAPACITY,
+    ));
+    follow_invalidations(
+        Arc::clone(&auth),
+        Arc::clone(&end_users),
+        &reloader,
+        life.tasks(),
+    );
     let stop = life.background_stop.clone();
     life.background.spawn(reloader.run(stop));
     let readiness = readiness(cfg, &heartbeat, &snapshot);
@@ -357,9 +406,47 @@ async fn start(
         .map_err(fail(SCHEDULER, Exit::Dependency, "postgres_error"))?;
     life.lock = Some(lock.clone());
     let billing = PgBillingRepo::new(&pools, cfg.billing.billing_config(), Arc::new(UlidGen));
-    let jobs = scheduler(&boot, &pools, &billing, lock, secrets.keyring, role)?;
+    let jobs = scheduler(
+        &boot,
+        &pools,
+        &billing,
+        lock,
+        Arc::clone(&secrets.keyring),
+        role,
+    )?;
     let (pg_health, pg_health_feed) = PgHealthFeed::channel();
-    billing_loops(cfg, billing, instance, role, pg_health_feed, life.tasks());
+    let backlog = billing_loops(
+        cfg,
+        billing.clone(),
+        instance,
+        role,
+        pg_health_feed,
+        life.tasks(),
+    );
+    let serving = match backlog {
+        Some(backlog) => {
+            let live = live_instances(&pools, cfg, life.tasks()).await;
+            let inference = inference(InferenceParts {
+                boot: &boot,
+                pools: &pools,
+                secrets: &secrets,
+                active_kek,
+                snapshot: snapshot.clone(),
+                auth,
+                redis: redis.clone(),
+                keys,
+                billing,
+                end_users,
+                backlog,
+                instance,
+                live,
+                readiness: readiness.handle.clone(),
+            })?;
+            life.inference = Some(inference.shutdown_handles());
+            Some(inference)
+        }
+        None => None,
+    };
     let loops = Loops {
         heartbeat,
         snapshot,
@@ -370,12 +457,303 @@ async fn start(
     };
     spawn_tasks(&boot, &pools, jobs, loops, &readiness, life.tasks());
     life.completed(SCHEDULER);
-    life.http = Some(http_listen(cfg, role, readiness.handle.clone()).await?);
+    life.http = Some(http_listen(cfg, role, readiness.handle.clone(), serving).await?);
     life.completed(HTTP_LISTEN);
     // Logged first so that no `/health/ready` 200 precedes the `ready` step.
     life.completed(READY);
     readiness.writer.set_started();
     Ok(())
+}
+
+/// The authentication of the inference routes over the PostgreSQL key store.
+type PgApi = ApiAuthenticator<PgPrincipalRepo, RedisLimiter, SystemClock, UlidGen>;
+
+/// Tokenizers the gateway counts input tokens with, by `Capabilities::tokenizer` name.
+const ESTIMATE_TOKENIZER: &str = "o200k_base";
+/// Version of the plugin policy that is part of every cache key; no plugin source exists before
+/// P5, so it never changes.
+const PLUGIN_POLICY_VERSION: u64 = 1;
+/// Lifetime and capacity of the team data keys the cache opens entries with.
+const TEAM_DEK_TTL: Duration = Duration::from_secs(300);
+const TEAM_DEK_CAPACITY: u64 = 10_000;
+/// Lifetime and capacity of decrypted provider credentials (keyed by credential version).
+const CREDENTIAL_PLAINTEXT_TTL: Duration = Duration::from_secs(300);
+const CREDENTIAL_PLAINTEXT_CAPACITY: u64 = 10_000;
+/// How often the warning that provider exchanges are being recorded repeats.
+const RECORDING_REMINDER: Duration = Duration::from_secs(3600);
+/// How long calls cancelled at the end of the grace period get to write their settlement.
+const CANCELLED_CALLS_SETTLE: Duration = Duration::from_secs(5);
+
+/// The services and edge of the inference routes.
+struct Inference {
+    services: Arc<PipelineServices<PgApi>>,
+    edge: Edge,
+    drain: Arc<DrainState>,
+}
+
+/// What shutdown needs of the inference side.
+struct InferenceHandles {
+    drain: Arc<DrainState>,
+    tasks: TaskTracker,
+    shutdown: CancellationToken,
+}
+
+impl Inference {
+    fn shutdown_handles(&self) -> InferenceHandles {
+        InferenceHandles {
+            drain: Arc::clone(&self.drain),
+            tasks: self.services.tasks.clone(),
+            shutdown: self.edge.shutdown.clone(),
+        }
+    }
+}
+
+/// What the inference services are assembled from.
+struct InferenceParts<'a> {
+    boot: &'a Bootstrap,
+    pools: &'a PgPools,
+    secrets: &'a Secrets,
+    active_kek: KekId,
+    snapshot: SnapshotHandle,
+    auth: Arc<PgAuthenticator>,
+    redis: RedisClient,
+    keys: KeySpace,
+    billing: PgBillingRepo,
+    end_users: Arc<EndUserCache<PgEndUserRepo>>,
+    backlog: BacklogGuard,
+    instance: InstanceId,
+    live: watch::Receiver<u32>,
+    readiness: ReadinessHandle,
+}
+
+fn tokenizers() -> Result<Tokenizers, StartupError> {
+    let load = |encoding: Encoding| {
+        TiktokenTokenizer::new(encoding)
+            .map(|tokenizer| {
+                let tokenizer: Arc<dyn Tokenizer> = Arc::new(tokenizer);
+                (tokenizer.name(), tokenizer)
+            })
+            .map_err(fail(SCHEDULER, Exit::Other, "tokenizer_load_failed"))
+    };
+    Ok(Tokenizers::from([
+        load(Encoding::O200kBase)?,
+        load(Encoding::Cl100kBase)?,
+    ]))
+}
+
+/// The pipeline services and the HTTP edge of an instance that admits requests (§4.1, §8.18.1).
+fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
+    let InferenceParts {
+        boot,
+        pools,
+        secrets,
+        active_kek,
+        snapshot,
+        auth,
+        redis,
+        keys,
+        billing,
+        end_users,
+        backlog,
+        instance,
+        live,
+        readiness,
+    } = parts;
+    let cfg = &boot.loaded.config;
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let ids: Arc<dyn IdGen> = Arc::new(UlidGen);
+    let rng: Arc<dyn RandomDraw> = Arc::new(OsRandom);
+    let limiter = Arc::new(RedisLimiter::new(redis.clone(), keys.clone(), PERMIT_TTL));
+    let store = Arc::new(RedisHealthStore::new(redis.clone(), keys.clone()));
+    let health = Arc::new(HealthView::new(store.clone(), Arc::clone(&clock)));
+    let deps = CompatDeps {
+        http: boot.http.clone(),
+        global_policy: cfg.http.global_url_policy(),
+        quirks: builtin_registry(),
+        prices: Arc::new(SnapshotPrices::new(snapshot.clone())),
+        clock: Arc::clone(&clock),
+        estimate_margin_permille: cfg.inference.estimate_margin_permille(),
+    };
+    let built = providers::build(&boot.spec_set, &deps).map_err(fail(
+        SCHEDULER,
+        Exit::Other,
+        "providers_invalid",
+    ))?;
+    let registry = Arc::clone(&built.registry);
+    let credentials = built.credentials(
+        snapshot.clone(),
+        Arc::new(CredentialService::new(
+            PgCredentialRepo::new(pools),
+            Arc::clone(&secrets.keyring),
+            Arc::new(PlaintextCache::new(
+                CREDENTIAL_PLAINTEXT_TTL,
+                CREDENTIAL_PLAINTEXT_CAPACITY,
+            )),
+        )),
+        Arc::clone(&secrets.resolver),
+    );
+    let providers_served = credentials.provider_count();
+    let router = Arc::new(CallRouter::new(
+        snapshot.clone(),
+        Arc::clone(&registry),
+        Arc::clone(&health),
+        store,
+        Arc::clone(&clock),
+        Arc::clone(&rng),
+    ));
+    let sealer = TeamSealer::new(
+        Arc::clone(&secrets.keyring),
+        PgTeamDekRepo::new(pools),
+        snapshot.clone(),
+        TEAM_DEK_TTL,
+        TEAM_DEK_CAPACITY,
+    );
+    let cache = BoundedCache::new(
+        ResponseCache::new(
+            Arc::new(MemoryCache::new(cfg.cache.l1_capacity_bytes.get())),
+            Arc::new(RedisCache::new(redis.clone(), keys.clone())),
+            Arc::new(sealer),
+            snapshot.clone(),
+            Arc::clone(&clock),
+        ),
+        cfg.cache.lookup_timeout,
+    );
+    let admission = AdmissionService::new(
+        AdmissionParts {
+            repo: billing,
+            instance,
+            limiter: Arc::clone(&limiter),
+            local: Arc::new(LocalLimiter::new(live)),
+            end_users,
+            backlog,
+            snapshot: snapshot.clone(),
+            clock: SystemClock,
+            ids: UlidGen,
+        },
+        AdmissionConfig {
+            config_deadline: cfg.config_sync.deadline,
+            fail_open: cfg.ratelimit.fail_open,
+            per_scope_headers: cfg.ratelimit.per_scope_headers,
+        },
+    );
+    let sealer = KeyRingSealer::new(&secrets.keyring, active_kek).map_err(fail(
+        SCHEDULER,
+        Exit::Other,
+        "provenance_sealer_invalid",
+    ))?;
+    let metrics = MetricsRegistry::new(BTreeSet::new()).map_err(fail(
+        SCHEDULER,
+        Exit::Other,
+        "metrics_invalid",
+    ))?;
+    let capabilities = PlatformCapabilities::new(cfg.inference.capabilities());
+    tracing::info!(
+        call_resolver = true,
+        capability_source = true,
+        providers = providers_served,
+        fail_open = cfg.ratelimit.fail_open,
+        "pipeline_services_ready"
+    );
+    let services = Arc::new(PipelineServices {
+        auth: ApiAuthenticator::new(auth),
+        admission: Arc::new(admission),
+        router,
+        cache: Arc::new(cache),
+        plugins: Arc::from(Vec::new()),
+        providers: registry,
+        snapshot: snapshot.clone(),
+        tokenizers: Arc::new(tokenizers()?),
+        sealer: Arc::new(sealer),
+        metrics: Arc::new(metrics),
+        clock: Arc::clone(&clock),
+        ids,
+        rng,
+        capabilities: Arc::new(capabilities),
+        credentials: Arc::new(credentials),
+        cfg: cfg
+            .inference
+            .inference_config(ESTIMATE_TOKENIZER, PLUGIN_POLICY_VERSION),
+        tasks: TaskTracker::new(),
+    });
+    let drain = DrainState::new();
+    let event_log: Arc<dyn EventLogGate> = Arc::new(EventLogThrottle::new(
+        Arc::clone(&limiter),
+        u64::from(cfg.server.event_logging_per_minute.get()),
+    ));
+    let shared_status = Arc::new(SharedStatus::new(snapshot.clone(), health, readiness, true));
+    let edge = Edge {
+        models: Arc::new(Models::new(
+            snapshot,
+            Arc::new(PgDiscoveryRepo::new(pools)),
+            clock,
+        )),
+        event_log,
+        shared_status,
+        drain: Arc::clone(&drain),
+        trusted_proxies: cfg.server.trusted_proxies(),
+        identity_header_names: Vec::new(),
+        max_body_bytes: cfg.server.inbound.max_body_bytes(),
+        body_idle_timeout: cfg.server.inbound.body_idle_timeout,
+        drain_token: secrets.drain_token.clone(),
+        drain_timeout: cfg.server.drain_timeout,
+        shutdown: CancellationToken::new(),
+    };
+    Ok(Inference {
+        services,
+        edge,
+        drain,
+    })
+}
+
+/// The number of instances that admit requests, in a channel the local rate limiter reads
+/// (D8). The first value is read before the instance takes traffic; a loop refreshes it with
+/// the heartbeat's period. A failed read keeps the last value.
+async fn live_instances(
+    pools: &PgPools,
+    cfg: &BootstrapConfig,
+    tasks: Tasks<'_>,
+) -> watch::Receiver<u32> {
+    let registry = PgInstanceRegistry::new(pools);
+    let ttl = cfg.heartbeat.ttl;
+    let (tx, rx) = watch::channel(1);
+    refresh_live_instances(&registry, ttl, &tx).await;
+    let Tasks { stop, set } = tasks;
+    let stop = stop.clone();
+    let interval = cfg.heartbeat.interval;
+    set.spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                _ = ticker.tick() => {}
+            }
+            refresh_live_instances(&registry, ttl, &tx).await;
+        }
+    });
+    rx
+}
+
+async fn refresh_live_instances(
+    registry: &PgInstanceRegistry,
+    ttl: Duration,
+    tx: &watch::Sender<u32>,
+) {
+    match registry.live_instances(ttl).await {
+        Ok(live) => {
+            let serving = live
+                .iter()
+                .filter(|beat| matches!(beat.role, Role::All | Role::DataPlane))
+                .count();
+            let serving = u32::try_from(serving).unwrap_or(u32::MAX).max(1);
+            tx.send_replace(serving);
+            tracing::debug!(live_instances = serving, "live_instances_refreshed");
+        }
+        Err(error) => {
+            tracing::warn!(%error, last = *tx.borrow(), "live_instances_unavailable");
+        }
+    }
 }
 
 /// Both sides of the instance's readiness.
@@ -406,8 +784,10 @@ fn readiness(
 
 /// Reads and checks the file, applies its log level and builds the outbound clients.
 fn bootstrap(path: &Path, log: &LogHandle) -> Result<Bootstrap, StartupError> {
-    let config_error = fail(BOOTSTRAP_CONFIG, Exit::Config, "config_invalid");
-    let loaded = config::load(path).map_err(config_error)?;
+    let loaded = config::load(path).map_err(|error| {
+        let kind = error.kind();
+        fail(BOOTSTRAP_CONFIG, Exit::Config, kind)(error)
+    })?;
     log.set_level(&loaded.config.log.config().level)
         .map_err(fail(BOOTSTRAP_CONFIG, Exit::Config, "config_invalid"))?;
     let http = loaded.config.http_clients().map_err(fail(
@@ -428,16 +808,19 @@ fn bootstrap(path: &Path, log: &LogHandle) -> Result<Bootstrap, StartupError> {
         .map(config::load_seed)
         .transpose()
         .map_err(fail(BOOTSTRAP_CONFIG, Exit::Config, "config_invalid"))?;
-    let specs = SpecSet::builtin(&[])
-        .map_err(fail(BOOTSTRAP_CONFIG, Exit::Other, "builtin_specs_invalid"))?
-        .stored()
-        .into();
+    let spec_set = SpecSet::builtin(&[]).map_err(fail(
+        BOOTSTRAP_CONFIG,
+        Exit::Other,
+        "builtin_specs_invalid",
+    ))?;
+    let specs = spec_set.stored().into();
     Ok(Bootstrap {
         loaded,
         seed,
         http,
         catalog_source,
         specs,
+        spec_set,
     })
 }
 
@@ -448,9 +831,11 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
         Exit::Config,
         "secrets_config_invalid",
     ))?;
-    let keyring = KeyRing::load(cfg.kek.configs(), &resolver)
-        .await
-        .map_err(fail(SECRETS_KEK, Exit::Dependency, "kek_load_failed"))?;
+    let keyring = Arc::new(
+        KeyRing::load(cfg.kek.configs(), &resolver)
+            .await
+            .map_err(fail(SECRETS_KEK, Exit::Dependency, "kek_load_failed"))?,
+    );
     let postgres = &cfg.postgres;
     let pg = UrlKind::Postgres;
     let pg_url = resolve_url(POSTGRES_URL, &postgres.url, pg, &resolver).await?;
@@ -476,14 +861,39 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
         Some(source) => Some(resolve_master_key(source, &resolver).await?),
         None => None,
     };
+    let drain_token = match &cfg.server.drain_token {
+        Some(source) => Some(resolve_drain_token(source, &resolver).await?),
+        None => None,
+    };
     Ok(Secrets {
         keyring,
+        resolver: Arc::new(resolver),
         pg_url,
         listen_url,
         read_replica_url,
         redis,
         master_key,
+        drain_token,
     })
+}
+
+/// Resolves `server.drain_token`; a resolved reference must meet the length rule (exit 2), an
+/// inline value was checked when the file was loaded. Errors never carry the value.
+async fn resolve_drain_token(
+    source: &SecretField,
+    resolver: &Resolver,
+) -> Result<SecretValue, StartupError> {
+    let reference = match source {
+        SecretField::Inline(value) => return Ok(value.clone()),
+        SecretField::Reference(reference) => reference,
+    };
+    let value = resolver.resolve(reference).await.map_err(fail(
+        SECRETS_KEK,
+        Exit::Dependency,
+        "secret_resolve_failed",
+    ))?;
+    check_drain_token(&value).map_err(fail(SECRETS_KEK, Exit::Config, "drain_token_invalid"))?;
+    Ok(value)
 }
 
 /// Resolves `auth.master_key`; a resolved reference must meet the length rule (exit 2), an inline
@@ -538,7 +948,7 @@ async fn postgres(
     heartbeat: &InstanceHeartbeat,
     seed: Option<&str>,
     specs: &[StoredSpec],
-) -> Result<PgPools, StartupError> {
+) -> Result<(PgPools, KekId), StartupError> {
     let pools = PgPools::connect(&cfg.postgres.pools_config(
         secrets.pg_url.clone(),
         secrets.read_replica_url.clone(),
@@ -589,7 +999,7 @@ async fn postgres(
             .await
             .map_err(seed_failure)?;
     }
-    Ok(pools)
+    Ok((pools, state.active))
 }
 
 /// Creates the ledger partitions of this UTC month and the months ahead before the instance takes
@@ -710,7 +1120,7 @@ fn authenticator(
     limiter: RedisLimiter,
     snapshot: &SnapshotHandle,
     master_key: Option<SecretValue>,
-) -> Result<PgAuthenticator, StartupError> {
+) -> Result<Arc<PgAuthenticator>, StartupError> {
     Authenticator::new(
         PgPrincipalRepo::new(pools),
         limiter,
@@ -719,6 +1129,7 @@ fn authenticator(
         UlidGen,
         cfg.auth.auth_config(master_key, cfg.config_sync.deadline),
     )
+    .map(Arc::new)
     .map_err(fail(SECRETS_KEK, Exit::Config, "master_key_invalid"))
 }
 
@@ -726,19 +1137,14 @@ fn authenticator(
 /// before the reloader runs (E-T19-7, E-T20-5): the end-user feed is subscribed here, so no
 /// change the reloader announces is missed.
 fn follow_invalidations(
-    auth: PgAuthenticator,
-    pools: &PgPools,
+    auth: Arc<PgAuthenticator>,
+    end_users: Arc<EndUserCache<PgEndUserRepo>>,
     reloader: &PgReloader,
     tasks: Tasks<'_>,
 ) {
     let Tasks { stop, set } = tasks;
     let auth_stop = stop.clone();
     set.spawn(async move { auth.run_invalidation(auth_stop).await });
-    let end_users = EndUserCache::new(
-        PgEndUserRepo::new(pools, Arc::new(UlidGen)),
-        END_USER_CACHE_TTL,
-        END_USER_CACHE_CAPACITY,
-    );
     let feed = reloader.end_user_invalidations();
     let end_user_stop = stop.clone();
     set.spawn(async move { end_users.follow(feed, end_user_stop).await });
@@ -757,7 +1163,7 @@ fn scheduler(
     pools: &PgPools,
     billing: &PgBillingRepo,
     lock: PgJobLock,
-    keyring: KeyRing,
+    keyring: Arc<KeyRing>,
     role: Role,
 ) -> Result<JobScheduler<PgJobLock, PgJobRunRepo, SystemClock>, StartupError> {
     let cfg = &boot.loaded.config;
@@ -843,10 +1249,9 @@ fn scheduler(
 }
 
 /// Billing recovery (a local loop, D8) and the uncertain-backlog guard (D9) on the roles that
-/// admit requests. The guard's admission check is consumed by the P3 request path; until then
-/// the guard handle is dropped and only its refresh runs, recording the `uncertain_backlog`
-/// alerts. The recovery loop and the refresh (which owns its alert writes) are background tasks:
-/// joined on shutdown within the grace period, aborted after it.
+/// admit requests; the guard is returned for the admission service. The recovery loop and the
+/// refresh (which owns its alert writes) are background tasks: joined on shutdown within the
+/// grace period, aborted after it.
 fn billing_loops(
     cfg: &BootstrapConfig,
     billing: PgBillingRepo,
@@ -854,12 +1259,12 @@ fn billing_loops(
     role: Role,
     pg_health: PgHealthReceiver,
     tasks: Tasks<'_>,
-) {
+) -> Option<BacklogGuard> {
     if !matches!(role, Role::All | Role::DataPlane) {
-        return;
+        return None;
     }
     let Tasks { stop, set } = tasks;
-    let (_guard, refresh) =
+    let (guard, refresh) =
         BacklogGuard::new(billing.clone(), cfg.billing.backlog_config(), stop.clone());
     set.spawn(refresh);
     set.spawn(RecoveryLoop::run(
@@ -869,6 +1274,7 @@ fn billing_loops(
         cfg.billing.recovery_config(),
         stop.clone(),
     ));
+    Some(guard)
 }
 
 /// Inputs of the per-instance loops.
@@ -923,6 +1329,26 @@ fn spawn_tasks(
     ));
     let watcher = ConfigWatcher::new(loops.path.to_owned(), &boot.loaded, loops.log);
     set.spawn(watcher.run(stop.clone()));
+    if let Some(dir) = cfg.http.record_dir() {
+        set.spawn(remind_recording(dir.to_owned(), stop.clone()));
+    }
+}
+
+/// Warns at startup and every hour while provider exchanges are recorded (D22): a recording holds
+/// prompts and responses.
+async fn remind_recording(dir: PathBuf, stop: CancellationToken) {
+    let mut ticker = tokio::time::interval(RECORDING_REMINDER);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            _ = ticker.tick() => {}
+        }
+        tracing::warn!(
+            dir = %dir.display(),
+            "http_recording_enabled: provider exchanges are written to disk"
+        );
+    }
 }
 
 /// What the readiness probe loop probes and where it reports.
@@ -988,12 +1414,14 @@ async fn probe_postgres(
     }
 }
 
-/// Binds the listener and serves the health routes through the inbound protection of the
-/// role's plane (`all` serves the data plane's in P1).
+/// Binds the listener and serves the health routes, and on the roles that admit requests the
+/// inference routes, through the inbound protection of the role's plane (`all` serves the data
+/// plane's).
 async fn http_listen(
     cfg: &BootstrapConfig,
     role: Role,
     readiness: ReadinessHandle,
+    inference: Option<Inference>,
 ) -> Result<(CancellationToken, JoinHandle<()>), StartupError> {
     let listener = TcpListener::bind(cfg.server.listen).await.map_err(fail(
         HTTP_LISTEN,
@@ -1004,8 +1432,12 @@ async fn http_listen(
         Role::All | Role::DataPlane => Plane::DataPlane,
         Role::Admin => Plane::Admin,
     };
+    let routes = match inference {
+        Some(Inference { services, edge, .. }) => inference_http::router(services, edge),
+        None => Router::new(),
+    };
     let router = inbound::apply(
-        Router::new(),
+        routes,
         ops::router(readiness),
         &cfg.server.inbound.inbound_config(),
         plane,
@@ -1060,7 +1492,7 @@ async fn serve(
             accepted = listener.accept() => accepted,
         };
         match accepted {
-            Ok((stream, _)) => {
+            Ok((stream, peer)) => {
                 let builder = Arc::clone(&builder);
                 let router = router.clone();
                 let watcher = graceful.watcher();
@@ -1068,8 +1500,9 @@ async fn serve(
                     let first_request = CancellationToken::new();
                     let seen = first_request.clone();
                     let service = TowerToHyperService::new(router.map_request(
-                        move |request: http::Request<Incoming>| {
+                        move |mut request: http::Request<Incoming>| {
                             seen.cancel();
+                            request.extensions_mut().insert(ConnectInfo(peer));
                             request
                         },
                     ));
@@ -1114,11 +1547,18 @@ impl Lifecycle {
         if let Some(readiness) = &self.readiness {
             readiness.set_shutting_down();
         }
+        if let Some(inference) = &self.inference {
+            inference.drain.begin();
+        }
+        let draining = tokio::time::Instant::now();
         if let Some((stop, task)) = self.http.take() {
             stop.cancel();
             if let Err(error) = task.await {
                 tracing::error!(%error, "http server task failed");
             }
+        }
+        if let Some(inference) = self.inference.take() {
+            finish_calls(inference, self.grace.saturating_sub(draining.elapsed())).await;
         }
         self.background_stop.cancel();
         let background = &mut self.background;
@@ -1166,5 +1606,38 @@ async fn first_request_deadline(first_request: &CancellationToken, timeout: Dura
     tokio::select! {
         () = first_request.cancelled() => std::future::pending().await,
         () = tokio::time::sleep(timeout) => {}
+    }
+}
+
+/// Waits up to `remaining` for the calls the instance still runs (streams being delivered, calls
+/// whose client left) and their settlement. Calls still running after it are cancelled, which
+/// makes them settle what they have; those that do not finish by then are left to the lease
+/// recovery of the billing ledger (§4.1).
+async fn finish_calls(inference: InferenceHandles, remaining: Duration) {
+    inference.tasks.close();
+    if tokio::time::timeout(remaining, inference.tasks.wait())
+        .await
+        .is_ok()
+    {
+        tracing::info!(
+            in_flight = inference.drain.in_flight(),
+            "calls_drained: every call settled"
+        );
+        return;
+    }
+    tracing::warn!(
+        in_flight = inference.drain.in_flight(),
+        tasks = inference.tasks.len(),
+        "call_drain_timeout: cancelling the calls still running"
+    );
+    inference.shutdown.cancel();
+    if tokio::time::timeout(CANCELLED_CALLS_SETTLE, inference.tasks.wait())
+        .await
+        .is_err()
+    {
+        tracing::error!(
+            tasks = inference.tasks.len(),
+            "calls_left_to_recovery: their leases expire and billing recovery settles them"
+        );
     }
 }

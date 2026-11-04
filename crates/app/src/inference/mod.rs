@@ -52,7 +52,8 @@ pub use embeddings::{
 pub use messages::MessagesEndpoint;
 pub use pipeline::CallPipeline;
 pub use services::{
-    CallAdmission, CallCache, CapabilitySource, CredentialResolver, PipelineServices, Tokenizers,
+    BoundedCache, CallAdmission, CallCache, CapabilitySource, CredentialResolver, PipelineServices,
+    PlatformCapabilities, Tokenizers, within_lookup_timeout,
 };
 pub use stream::{
     ClientStream, Committer, Release, StreamOutcome, inject_include_usage,
@@ -75,6 +76,30 @@ pub struct InferenceConfig {
     pub embeddings_max_inputs: u32,
     /// How many parts of one fanned-out call run at once.
     pub part_concurrency: std::num::NonZeroUsize,
+    /// How many times a ledger write that PostgreSQL did not confirm is retried (§4.2 step 8).
+    pub settle_retries: u32,
+    /// How long fetching an image the client referenced by URL may take.
+    pub image_fetch_timeout: std::time::Duration,
+    /// Largest image fetched by URL.
+    pub image_max_bytes: usize,
+    /// Largest total of the images one request makes the gateway fetch.
+    pub request_images_max_bytes: usize,
+    /// Request bodies at or above this size are parsed off the async workers.
+    pub spawn_blocking_threshold_bytes: usize,
+}
+
+/// A lease must outlast the time from a request's arrival to its dispatch by this factor
+/// (D11): until dispatch nothing renews it.
+pub const LEASE_TTL_BOUND_MULTIPLE: u32 = 10;
+
+/// The longest a request spends before its dispatch (D11): one cache lookup and the two admission
+/// transactions (admit and dispatch), each bounded by the PostgreSQL statement timeout. Guardrail
+/// time (P5) joins this sum.
+pub fn pre_dispatch_bound(
+    cache_lookup_timeout: std::time::Duration,
+    admission_statement_timeout: std::time::Duration,
+) -> std::time::Duration {
+    cache_lookup_timeout.saturating_add(admission_statement_timeout.saturating_mul(2))
 }
 
 /// The wire shapes and accessors of one endpoint family (chat, completions, messages).

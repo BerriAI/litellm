@@ -1745,3 +1745,27 @@ async fn an_in_band_error_is_classified_by_its_event_type() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_committed_stream_runs_on_the_service_task_tracker() {
+    bounded(async {
+        let mut rig = Rig::open("stream_tracked", Setup::default()).await;
+        stubbed(&mut rig, "tracked").await;
+        let tasks = rig.svc.tasks.clone();
+        assert_eq!(tasks.len(), 0);
+        let response = rig.call(streamed("tracked"), &[]).await.unwrap();
+        assert_eq!(
+            tasks.len(),
+            1,
+            "shutdown waits for the settlement behind a stream"
+        );
+        let frames = all_frames(body_of(response)).await;
+        assert_eq!(frames.last().map(String::as_str), Some(DONE));
+        tasks.close();
+        tokio::time::timeout(Duration::from_secs(5), tasks.wait())
+            .await
+            .expect("the tracker drains once the stream ended");
+    })
+    .await;
+}

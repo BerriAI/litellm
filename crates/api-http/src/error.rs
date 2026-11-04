@@ -93,6 +93,10 @@ pub const RESERVED_CODES: &[&str] = &[
     "concurrency_unavailable",
     "ratelimit_unavailable",
     "lease_lost",
+    "payload_too_large",
+    "request_timeout",
+    "rate_limiter_unavailable",
+    "shutting_down",
     "invalid_plan",
 ];
 
@@ -197,6 +201,13 @@ pub fn status_and_code(error: &AppError) -> (StatusCode, &'static str) {
         AppError::Cancelled => (CLIENT_CLOSED_REQUEST, "client_closed_request"),
         AppError::Bridge(e) => (StatusCode::BAD_REQUEST, bridge_code(e)),
         AppError::BridgeUnavailable { .. } => (StatusCode::NOT_IMPLEMENTED, "bridge_unavailable"),
+        AppError::PayloadTooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
+        AppError::BodyTimeout => (StatusCode::REQUEST_TIMEOUT, "request_timeout"),
+        AppError::EdgeRateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+        AppError::LimiterUnavailable => {
+            (StatusCode::SERVICE_UNAVAILABLE, "rate_limiter_unavailable")
+        }
+        AppError::ShuttingDown => (StatusCode::SERVICE_UNAVAILABLE, "shutting_down"),
         AppError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     }
 }
@@ -348,6 +359,7 @@ fn message(error: &AppError) -> String {
             "a plugin changed fields that require a new authorization".to_owned()
         }
         AppError::InvalidRequest { reason } => reason.clone(),
+        AppError::LimiterUnavailable => UNAVAILABLE_MESSAGE.to_owned(),
         AppError::Control(_)
         | AppError::Admission(_)
         | AppError::ModelNotFound
@@ -357,7 +369,11 @@ fn message(error: &AppError) -> String {
         | AppError::SettlementUncertain
         | AppError::Cancelled
         | AppError::Bridge(_)
-        | AppError::BridgeUnavailable { .. } => error.to_string(),
+        | AppError::BridgeUnavailable { .. }
+        | AppError::PayloadTooLarge { .. }
+        | AppError::BodyTimeout
+        | AppError::EdgeRateLimited { .. }
+        | AppError::ShuttingDown => error.to_string(),
     }
 }
 
@@ -477,81 +493,6 @@ fn retry_headers(headers: &mut HeaderMap, wait: Duration) {
     );
 }
 
-/// A refusal of the HTTP edge before the pipeline runs, which no [`AppError`] names: the request
-/// is too large, the unauthenticated route is over its limit, or the instance is draining.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EdgeRefusal {
-    PayloadTooLarge {
-        limit_bytes: usize,
-    },
-    /// 429; `retry_after` is when the limit frees a slot, `None` when waiting does not help.
-    RateLimited {
-        retry_after: Option<Duration>,
-    },
-    LimiterUnavailable,
-    ShuttingDown,
-}
-
-impl EdgeRefusal {
-    fn status_code_message(self) -> (StatusCode, &'static str, String) {
-        match self {
-            EdgeRefusal::PayloadTooLarge { limit_bytes } => (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "payload_too_large",
-                format!("the request body exceeds the limit of {limit_bytes} bytes"),
-            ),
-            EdgeRefusal::RateLimited { .. } => (
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limited",
-                "too many requests from this address".to_owned(),
-            ),
-            EdgeRefusal::LimiterUnavailable => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "rate_limiter_unavailable",
-                UNAVAILABLE_MESSAGE.to_owned(),
-            ),
-            EdgeRefusal::ShuttingDown => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "shutting_down",
-                "the instance is shutting down".to_owned(),
-            ),
-        }
-    }
-}
-
-/// The status, headers and JSON body of `refusal` in the dialect of `protocol`.
-pub fn render_refusal(
-    refusal: EdgeRefusal,
-    protocol: ErrorProtocol,
-) -> (StatusCode, HeaderMap, Bytes) {
-    let (status, code, text) = refusal.status_code_message();
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    match refusal {
-        EdgeRefusal::RateLimited { retry_after } => {
-            if let Some(wait) = retry_after {
-                retry_headers(&mut headers, wait);
-            }
-        }
-        EdgeRefusal::LimiterUnavailable | EdgeRefusal::ShuttingDown => {
-            retry_headers(&mut headers, DEFAULT_RETRY_AFTER);
-        }
-        EdgeRefusal::PayloadTooLarge { .. } => {}
-    }
-    let kind = Kind::of_status(status);
-    let fields = Fields {
-        code,
-        message: &text,
-        param: None,
-        extras: Map::new(),
-    };
-    let body = Bytes::from(envelope(protocol, kind, &fields).to_string());
-    (status, headers, body)
-}
-
 /// The wait a response asks for: the error's own when it knows one, otherwise the default. A
 /// limit configured as 0 never recovers by waiting, so it asks for none.
 fn retry_wait(error: &AppError, status: StatusCode) -> Option<Duration> {
@@ -575,6 +516,8 @@ fn retry_wait(error: &AppError, status: StatusCode) -> Option<Duration> {
             Some(Duration::from_secs(u.retry_after_s)).filter(|d| !d.is_zero())
         }
         AppError::Upstream(u) => u.retry_after,
+        AppError::EdgeRateLimited { retry_after: None } => return None,
+        AppError::EdgeRateLimited { retry_after } => *retry_after,
         _ => None,
     };
     Some(known.unwrap_or(DEFAULT_RETRY_AFTER))

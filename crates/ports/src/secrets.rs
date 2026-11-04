@@ -260,66 +260,73 @@ pub trait TeamDekRepo: Send + Sync {
         W: FnOnce() -> Result<SealedDek, EnvelopeError> + Send;
 }
 
-/// A borrowed envelope is an envelope, so one key ring can serve several users.
-impl<T: Envelope + ?Sized> Envelope for &T {
-    type DataKey = T::DataKey;
+/// A borrowed or shared envelope is an envelope, so one key ring can serve several users.
+macro_rules! envelope_through_pointer {
+    ($pointer:ty) => {
+        impl<T: Envelope + ?Sized> Envelope for $pointer {
+            type DataKey = T::DataKey;
 
-    fn seal(
-        &self,
-        kek: &KekId,
-        aad: &[u8],
-        plaintext: &[u8],
-    ) -> Result<SealedRecord, EnvelopeError> {
-        (**self).seal(kek, aad, plaintext)
-    }
+            fn seal(
+                &self,
+                kek: &KekId,
+                aad: &[u8],
+                plaintext: &[u8],
+            ) -> Result<SealedRecord, EnvelopeError> {
+                (**self).seal(kek, aad, plaintext)
+            }
 
-    fn open(
-        &self,
-        rec: &SealedRecord,
-        aad: &[u8],
-    ) -> Result<zeroize::Zeroizing<Vec<u8>>, EnvelopeError> {
-        (**self).open(rec, aad)
-    }
+            fn open(
+                &self,
+                rec: &SealedRecord,
+                aad: &[u8],
+            ) -> Result<zeroize::Zeroizing<Vec<u8>>, EnvelopeError> {
+                (**self).open(rec, aad)
+            }
 
-    fn rewrap(
-        &self,
-        from: &KekId,
-        wrapped_dek: &[u8],
-        to: &KekId,
-    ) -> Result<Vec<u8>, EnvelopeError> {
-        (**self).rewrap(from, wrapped_dek, to)
-    }
+            fn rewrap(
+                &self,
+                from: &KekId,
+                wrapped_dek: &[u8],
+                to: &KekId,
+            ) -> Result<Vec<u8>, EnvelopeError> {
+                (**self).rewrap(from, wrapped_dek, to)
+            }
 
-    fn new_wrapped_data_key(&self, kek: &KekId) -> Result<SealedDek, EnvelopeError> {
-        (**self).new_wrapped_data_key(kek)
-    }
+            fn new_wrapped_data_key(&self, kek: &KekId) -> Result<SealedDek, EnvelopeError> {
+                (**self).new_wrapped_data_key(kek)
+            }
 
-    fn unwrap_data_key(
-        &self,
-        kek: &KekId,
-        wrapped_dek: &[u8],
-    ) -> Result<Self::DataKey, EnvelopeError> {
-        (**self).unwrap_data_key(kek, wrapped_dek)
-    }
+            fn unwrap_data_key(
+                &self,
+                kek: &KekId,
+                wrapped_dek: &[u8],
+            ) -> Result<Self::DataKey, EnvelopeError> {
+                (**self).unwrap_data_key(kek, wrapped_dek)
+            }
 
-    fn seal_with_data_key(
-        &self,
-        dek: &Self::DataKey,
-        aad: &[u8],
-        plaintext: &[u8],
-    ) -> Result<Vec<u8>, EnvelopeError> {
-        (**self).seal_with_data_key(dek, aad, plaintext)
-    }
+            fn seal_with_data_key(
+                &self,
+                dek: &Self::DataKey,
+                aad: &[u8],
+                plaintext: &[u8],
+            ) -> Result<Vec<u8>, EnvelopeError> {
+                (**self).seal_with_data_key(dek, aad, plaintext)
+            }
 
-    fn open_with_data_key(
-        &self,
-        dek: &Self::DataKey,
-        aad: &[u8],
-        sealed: &[u8],
-    ) -> Result<zeroize::Zeroizing<Vec<u8>>, EnvelopeError> {
-        (**self).open_with_data_key(dek, aad, sealed)
-    }
+            fn open_with_data_key(
+                &self,
+                dek: &Self::DataKey,
+                aad: &[u8],
+                sealed: &[u8],
+            ) -> Result<zeroize::Zeroizing<Vec<u8>>, EnvelopeError> {
+                (**self).open_with_data_key(dek, aad, sealed)
+            }
+        }
+    };
 }
+
+envelope_through_pointer!(&T);
+envelope_through_pointer!(std::sync::Arc<T>);
 
 /// Why a KEK state operation failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

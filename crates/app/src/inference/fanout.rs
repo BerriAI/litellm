@@ -303,7 +303,16 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .map(|admitted| self.zero_item(f, &routed, *admitted, CallEnd::NoEvidence))
             .collect();
         let settled = match items {
-            Ok(items) => settle_with_retries(&*self.svc.admission, routed.ticket, items, 0).await,
+            Ok(items) => {
+                settle_with_retries(
+                    &*self.svc.admission,
+                    self.svc.cfg.settle_retries,
+                    routed.ticket,
+                    items,
+                    0,
+                )
+                .await
+            }
             Err(error) => {
                 self.svc.admission.abandon(routed.ticket).await;
                 Err(error)
@@ -322,7 +331,15 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         items: Vec<SettleItem>,
         tokens: u64,
     ) {
-        if let Err(error) = settle_with_retries(&*self.svc.admission, ticket, items, tokens).await {
+        if let Err(error) = settle_with_retries(
+            &*self.svc.admission,
+            self.svc.cfg.settle_retries,
+            ticket,
+            items,
+            tokens,
+        )
+        .await
+        {
             tracing::error!(event = "attempt_settlement_failed", %error);
         }
     }

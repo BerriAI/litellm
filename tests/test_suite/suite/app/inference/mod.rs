@@ -6,6 +6,7 @@ mod hedge;
 mod metrics;
 mod mock_stream;
 mod pipeline;
+mod services;
 
 pub(crate) mod rig;
 mod spans;

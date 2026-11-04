@@ -278,6 +278,11 @@ impl ErrorFields {
             | AppError::Cancelled
             | AppError::Bridge(_)
             | AppError::BridgeUnavailable { .. }
+            | AppError::PayloadTooLarge { .. }
+            | AppError::BodyTimeout
+            | AppError::EdgeRateLimited { .. }
+            | AppError::LimiterUnavailable
+            | AppError::ShuttingDown
             | AppError::Internal(_) => {
                 ErrorFields::server("internal_error", "the gateway could not finish the stream")
             }
@@ -815,7 +820,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             excluded: BTreeSet::new(),
         };
         let pipeline = CallPipeline::<E, A>::new(Arc::clone(&self.svc));
-        tokio::spawn(
+        self.svc.tasks.spawn(
             async move { pipeline.carry(run, opening).await }.instrument(tracing::Span::current()),
         );
         Ok(CallResponse {
@@ -1237,7 +1242,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             Ending::Failed(_) | Ending::Mock => 0,
             Ending::Completed(_) | Ending::Partial(_) => tokens_of(&usage),
         };
-        settle_with_retries(&*self.svc.admission, ticket, vec![item], tokens).await?;
+        settle_with_retries(
+            &*self.svc.admission,
+            self.svc.cfg.settle_retries,
+            ticket,
+            vec![item],
+            tokens,
+        )
+        .await?;
         Ok(Billed { usage, cost })
     }
 

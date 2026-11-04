@@ -4,6 +4,7 @@
 //! secret resolver, which reads backend credentials from the environment (a failure there also
 //! exits 2). Errors name the key path and never echo a value.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -23,15 +24,17 @@ use litellm_app::billing::{
 };
 use litellm_app::config::ReloadConfig;
 use litellm_app::config::seed::{parse_seed, validate};
+use litellm_app::inference::{InferenceConfig, LEASE_TTL_BOUND_MULTIPLE, pre_dispatch_bound};
 use litellm_app::jobs::{
     DEFAULT_MONTH_MARGIN, DEFAULT_PTU_LOOKBACK_DAYS, DEFAULT_RETENTION_MONTHS, PtuConfigError,
     check_lookback, fence_age,
 };
+use litellm_domain::controls::rules::Capability;
 use litellm_domain::cost::catalog::MAX_CATALOG_BYTES;
 use litellm_domain::keys::RotationPolicy;
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_infra_catalog::remote::{RefreshSourceConfig, RemoteCatalogSource, RetryPolicy};
-use litellm_infra_http::{HttpClients, HttpConfig, OrgHostnameTargets};
+use litellm_infra_http::{HttpClients, HttpConfig, OrgHostnameTargets, UrlPolicy};
 use litellm_infra_postgres::billing::BillingConfig;
 use litellm_infra_postgres::durability::Durability;
 use litellm_infra_postgres::partitions::DEFAULT_LOCK_TIMEOUT;
@@ -65,6 +68,20 @@ pub(crate) enum ConfigError {
         reason: String,
     },
 }
+
+impl ConfigError {
+    /// The `error_kind` startup logs for this error.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            ConfigError::Invalid { reason, .. } if reason.starts_with(LEASE_BELOW_BOUND) => {
+                LEASE_BELOW_BOUND
+            }
+            ConfigError::Read { .. } | ConfigError::Invalid { .. } => "config_invalid",
+        }
+    }
+}
+
+const LEASE_BELOW_BOUND: &str = "lease_ttl_below_pre_dispatch_bound";
 
 fn line_suffix(line: Option<usize>) -> String {
     line.map(|line| format!(" (line {line})"))
@@ -178,13 +195,19 @@ pub(crate) struct BootstrapConfig {
     #[serde(default)]
     pub(crate) seed: SeedSection,
     #[serde(default)]
-    http: HttpSection,
+    pub(crate) http: HttpSection,
     #[serde(default)]
     pub(crate) auth: AuthSection,
     #[serde(default)]
     pub(crate) billing: BillingSection,
     #[serde(default)]
     pub(crate) keys: KeysSection,
+    #[serde(default)]
+    pub(crate) ratelimit: RatelimitSection,
+    #[serde(default)]
+    pub(crate) inference: InferenceSection,
+    #[serde(default)]
+    pub(crate) cache: CacheSection,
 }
 
 impl BootstrapConfig {
@@ -261,7 +284,31 @@ impl BootstrapConfig {
             check_master_key(master_key)?;
         }
         self.billing.check()?;
+        self.check_pre_dispatch()?;
+        self.inference.check()?;
+        if let Some(SecretField::Inline(token)) = &self.server.drain_token {
+            check_drain_token(token)?;
+        }
         Ok(())
+    }
+
+    /// `billing.lease_ttl` must be at least [`LEASE_TTL_BOUND_MULTIPLE`] times the longest a request
+    /// spends before its dispatch (D11).
+    fn check_pre_dispatch(&self) -> Result<(), ConfigError> {
+        let bound = pre_dispatch_bound(
+            self.cache.lookup_timeout,
+            self.postgres.admission_statement_timeout,
+        );
+        if self.billing.lease_ttl >= bound.saturating_mul(LEASE_TTL_BOUND_MULTIPLE) {
+            return Ok(());
+        }
+        Err(invalid(
+            BILLING_LEASE_TTL,
+            format!(
+                "{LEASE_BELOW_BOUND}: must be at least {LEASE_TTL_BOUND_MULTIPLE} times \
+                 cache.lookup_timeout + 2 x postgres.admission_statement_timeout"
+            ),
+        ))
     }
 
     /// Every connection URL with its key and the client it is for.
@@ -339,6 +386,15 @@ pub(crate) struct ServerSection {
     pub(crate) shutdown_grace: Duration,
     #[serde(deserialize_with = "de_duration")]
     pub(crate) header_read_timeout: Duration,
+    /// The token of `/health/drain`, inline or a secret reference; without one the route does not
+    /// exist.
+    pub(crate) drain_token: Option<SecretField>,
+    /// Longest `/health/drain` waits for the work in flight.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) drain_timeout: Duration,
+    /// Requests per minute and client address that `event_logging` admits.
+    #[serde(deserialize_with = "de_event_logging_limit")]
+    pub(crate) event_logging_per_minute: NonZeroU32,
     pub(crate) inbound: InboundSection,
     pub(crate) http1: Http1Section,
     pub(crate) http2: Http2Section,
@@ -352,6 +408,10 @@ impl Default for ServerSection {
             public_base_url: None,
             shutdown_grace: Duration::from_secs(30),
             header_read_timeout: Duration::from_secs(10),
+            drain_token: None,
+            drain_timeout: Duration::from_secs(30),
+            event_logging_per_minute: NonZeroU32::new(DEFAULT_EVENT_LOGGING_PER_MINUTE)
+                .unwrap_or(NonZeroU32::MIN),
             inbound: InboundSection::default(),
             http1: Http1Section::default(),
             http2: Http2Section::default(),
@@ -391,6 +451,36 @@ impl Default for TrustedProxiesSection {
             xff_hops: 1,
         }
     }
+}
+
+/// `server.event_logging_per_minute` default and hard cap.
+const DEFAULT_EVENT_LOGGING_PER_MINUTE: u32 = 600;
+const MAX_EVENT_LOGGING_PER_MINUTE: u32 = 100_000;
+
+fn de_event_logging_limit<'de, D: Deserializer<'de>>(d: D) -> Result<NonZeroU32, D::Error> {
+    let limit = NonZeroU32::deserialize(d)?;
+    if limit.get() > MAX_EVENT_LOGGING_PER_MINUTE {
+        return Err(de::Error::custom(format!(
+            "must be at most {MAX_EVENT_LOGGING_PER_MINUTE}"
+        )));
+    }
+    Ok(limit)
+}
+
+/// Shortest accepted `server.drain_token`.
+const DRAIN_TOKEN_MIN_CHARS: usize = 16;
+const SERVER_DRAIN_TOKEN: &str = "server.drain_token";
+
+/// The drain token length rule, checked when the file is loaded (inline) or once the reference is
+/// resolved; the error never carries the value.
+pub(crate) fn check_drain_token(token: &SecretValue) -> Result<(), ConfigError> {
+    if token.expose().chars().count() < DRAIN_TOKEN_MIN_CHARS {
+        return Err(invalid(
+            SERVER_DRAIN_TOKEN,
+            format!("must be at least {DRAIN_TOKEN_MIN_CHARS} characters"),
+        ));
+    }
+    Ok(())
 }
 
 const MAX_XFF_HOPS: u8 = 8;
@@ -465,6 +555,9 @@ impl Default for Http2Section {
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct InboundSection {
     max_body_bytes: NonZeroUsize,
+    /// Longest a request body may stay silent before the read is abandoned.
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) body_idle_timeout: Duration,
     max_concurrency: NonZeroUsize,
     data_plane_cors_origins: Vec<Origin>,
     admin_cors_origins: Vec<Origin>,
@@ -474,6 +567,7 @@ impl Default for InboundSection {
     fn default() -> Self {
         InboundSection {
             max_body_bytes: NonZeroUsize::new(33_554_432).unwrap_or(NonZeroUsize::MIN),
+            body_idle_timeout: Duration::from_secs(30),
             max_concurrency: NonZeroUsize::new(4096).unwrap_or(NonZeroUsize::MIN),
             data_plane_cors_origins: Vec::new(),
             admin_cors_origins: Vec::new(),
@@ -482,6 +576,10 @@ impl Default for InboundSection {
 }
 
 impl InboundSection {
+    pub(crate) fn max_body_bytes(&self) -> usize {
+        self.max_body_bytes.get()
+    }
+
     pub(crate) fn inbound_config(&self) -> InboundConfig {
         let origins = |list: &[Origin]| list.iter().map(|origin| origin.0.clone()).collect();
         InboundConfig {
@@ -538,12 +636,22 @@ pub(crate) struct PostgresSection {
     pub(crate) read_replica_url: Option<SecretField>,
     #[serde(default = "default_durability")]
     pub(crate) durability: Durability,
+    /// `statement_timeout` of the admission pool; bounds the request path before dispatch.
+    #[serde(
+        default = "default_admission_statement_timeout",
+        deserialize_with = "de_duration"
+    )]
+    pub(crate) admission_statement_timeout: Duration,
     #[serde(default)]
     pools: PoolsSection,
 }
 
 fn default_durability() -> Durability {
     Durability::SyncReplicated
+}
+
+fn default_admission_statement_timeout() -> Duration {
+    Duration::from_secs(2)
 }
 
 impl PostgresSection {
@@ -566,6 +674,7 @@ impl PostgresSection {
             },
             acquire_timeout: pools.acquire_timeout,
             analytics_statement_timeout: pools.analytics_statement_timeout,
+            admission_statement_timeout: self.admission_statement_timeout,
             application_name,
             close_timeout: pools.close_timeout,
         }
@@ -1341,7 +1450,8 @@ impl<'de> Deserialize<'de> for Cidr {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
-struct HttpSection {
+pub(crate) struct HttpSection {
+    record: Option<RecordSection>,
     #[serde(deserialize_with = "de_opt_duration")]
     connect_timeout: Option<Duration>,
     #[serde(deserialize_with = "de_opt_duration")]
@@ -1357,6 +1467,9 @@ struct HttpSection {
 #[serde(deny_unknown_fields, default)]
 struct EgressSection {
     org_hostname_targets_behind_proxy: OrgHostnameTargets,
+    /// Internal networks gateway-wide deployments may reach (an Ollama on the LAN); every other
+    /// internal address stays refused.
+    allow_private_cidrs: Vec<Cidr>,
 }
 
 fn parse_secret_ref<E: de::Error>(raw: &str) -> Result<SecretRef, E> {
@@ -1429,4 +1542,217 @@ fn de_opt_http_url<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Url>, D::Er
         return Err(de::Error::custom("URL must not have userinfo or a query"));
     }
     Ok(Some(url))
+}
+
+impl HttpSection {
+    /// The URL policy of gateway-wide deployments: public addresses plus the configured internal
+    /// networks.
+    pub(crate) fn global_url_policy(&self) -> UrlPolicy {
+        UrlPolicy::with_allowed(
+            self.egress
+                .allow_private_cidrs
+                .iter()
+                .map(|cidr| cidr.0)
+                .collect(),
+        )
+    }
+
+    /// Where outbound exchanges are recorded, when recording is on (D22).
+    pub(crate) fn record_dir(&self) -> Option<&Path> {
+        self.record.as_ref().map(|record| record.dir.as_path())
+    }
+}
+
+/// `[http.record]`: record the exchanges with providers into `dir` (D22). Off by default.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordSection {
+    dir: PathBuf,
+}
+
+/// `[ratelimit]` (plan D8, D34).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct RatelimitSection {
+    /// Rate limits keep being judged by this instance's counters while Redis is unavailable;
+    /// off by default (fail closed). Concurrency permits are always fail closed.
+    pub(crate) fail_open: bool,
+    /// Also answer with the per-scope `x-ratelimit-<scope>-*` headers.
+    pub(crate) per_scope_headers: bool,
+}
+
+impl Default for RatelimitSection {
+    fn default() -> Self {
+        RatelimitSection {
+            fail_open: false,
+            per_scope_headers: true,
+        }
+    }
+}
+
+/// Hard caps of the `[inference]` limits that bound one request's upstream work.
+const MAX_EMBEDDINGS_INPUTS: u32 = 8192;
+const MAX_PART_CONCURRENCY: usize = 64;
+const MAX_SETTLE_RETRIES: u32 = 10;
+
+/// `[inference]` (plan Task 26). One request's upstream concurrency is the number of concurrency
+/// permits it holds times `part_concurrency`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct InferenceSection {
+    #[serde(deserialize_with = "de_duration")]
+    image_fetch_timeout: Duration,
+    image_max_bytes: NonZeroUsize,
+    request_images_max_bytes: NonZeroUsize,
+    spawn_blocking_threshold_bytes: NonZeroUsize,
+    #[serde(deserialize_with = "de_settle_retries")]
+    settle_retries: u32,
+    #[serde(deserialize_with = "de_embeddings_max_inputs")]
+    embeddings_max_inputs: NonZeroU32,
+    #[serde(deserialize_with = "de_part_concurrency")]
+    part_concurrency: NonZeroUsize,
+    /// How long a write to a client stream may stay blocked before the client counts as gone.
+    #[serde(deserialize_with = "de_duration")]
+    stream_write_timeout: Duration,
+    /// Platform switch of the `fault_injection` control.
+    allow_fault_injection: bool,
+    /// Margin added to a `count_tokens` estimate when a call is bounded, in permille.
+    #[serde(deserialize_with = "de_estimate_margin")]
+    estimate_margin_permille: u32,
+    /// The capabilities every principal holds until RBAC supplies them per key and team; none by
+    /// default, so the `Capability` controls are refused.
+    #[serde(deserialize_with = "de_capabilities")]
+    capabilities: BTreeSet<Capability>,
+}
+
+impl Default for InferenceSection {
+    fn default() -> Self {
+        let size = |n: usize| NonZeroUsize::new(n).unwrap_or(NonZeroUsize::MIN);
+        InferenceSection {
+            image_fetch_timeout: Duration::from_secs(10),
+            image_max_bytes: size(20_971_520),
+            request_images_max_bytes: size(52_428_800),
+            spawn_blocking_threshold_bytes: size(262_144),
+            settle_retries: 3,
+            embeddings_max_inputs: NonZeroU32::new(2048).unwrap_or(NonZeroU32::MIN),
+            part_concurrency: size(8),
+            stream_write_timeout: Duration::from_secs(30),
+            allow_fault_injection: false,
+            estimate_margin_permille: 100,
+            capabilities: BTreeSet::new(),
+        }
+    }
+}
+
+impl InferenceSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        if self.request_images_max_bytes < self.image_max_bytes {
+            return Err(invalid(
+                "inference.request_images_max_bytes",
+                "must be at least inference.image_max_bytes",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn estimate_margin_permille(&self) -> u32 {
+        self.estimate_margin_permille
+    }
+
+    pub(crate) fn capabilities(&self) -> BTreeSet<Capability> {
+        self.capabilities.clone()
+    }
+
+    pub(crate) fn inference_config(
+        &self,
+        estimate_tokenizer: &'static str,
+        plugin_policy_version: u64,
+    ) -> InferenceConfig {
+        InferenceConfig {
+            allow_fault_injection: self.allow_fault_injection,
+            estimate_tokenizer,
+            plugin_policy_version,
+            stream_write_timeout: self.stream_write_timeout,
+            embeddings_max_inputs: self.embeddings_max_inputs.get(),
+            part_concurrency: self.part_concurrency,
+            settle_retries: self.settle_retries,
+            image_fetch_timeout: self.image_fetch_timeout,
+            image_max_bytes: self.image_max_bytes.get(),
+            request_images_max_bytes: self.request_images_max_bytes.get(),
+            spawn_blocking_threshold_bytes: self.spawn_blocking_threshold_bytes.get(),
+        }
+    }
+}
+
+fn de_settle_retries<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let retries = u32::deserialize(d)?;
+    if retries > MAX_SETTLE_RETRIES {
+        return Err(de::Error::custom(format!(
+            "must be at most {MAX_SETTLE_RETRIES}"
+        )));
+    }
+    Ok(retries)
+}
+
+/// A margin above 100 % would make every estimate at least double.
+const MAX_ESTIMATE_MARGIN_PERMILLE: u32 = 1000;
+
+fn de_estimate_margin<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let margin = u32::deserialize(d)?;
+    if margin > MAX_ESTIMATE_MARGIN_PERMILLE {
+        return Err(de::Error::custom(format!(
+            "must be at most {MAX_ESTIMATE_MARGIN_PERMILLE}"
+        )));
+    }
+    Ok(margin)
+}
+
+fn de_embeddings_max_inputs<'de, D: Deserializer<'de>>(d: D) -> Result<NonZeroU32, D::Error> {
+    let inputs = NonZeroU32::deserialize(d)?;
+    if inputs.get() > MAX_EMBEDDINGS_INPUTS {
+        return Err(de::Error::custom(format!(
+            "must be at most {MAX_EMBEDDINGS_INPUTS}"
+        )));
+    }
+    Ok(inputs)
+}
+
+fn de_part_concurrency<'de, D: Deserializer<'de>>(d: D) -> Result<NonZeroUsize, D::Error> {
+    let parts = NonZeroUsize::deserialize(d)?;
+    if parts.get() > MAX_PART_CONCURRENCY {
+        return Err(de::Error::custom(format!(
+            "must be at most {MAX_PART_CONCURRENCY}"
+        )));
+    }
+    Ok(parts)
+}
+
+fn de_capabilities<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeSet<Capability>, D::Error> {
+    Vec::<String>::deserialize(d)?
+        .iter()
+        .map(|name| name.parse::<Capability>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| {
+            de::Error::custom(
+                "unknown capability (mock, deployment_pin, byok_request, redaction_opt_out)",
+            )
+        })
+}
+
+/// `[cache]` (plan Task 26): the in-process L1 and the bound on a lookup.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct CacheSection {
+    pub(crate) l1_capacity_bytes: NonZeroU64,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) lookup_timeout: Duration,
+}
+
+impl Default for CacheSection {
+    fn default() -> Self {
+        CacheSection {
+            l1_capacity_bytes: NonZeroU64::new(268_435_456).unwrap_or(NonZeroU64::MIN),
+            lookup_timeout: Duration::from_millis(200),
+        }
+    }
 }

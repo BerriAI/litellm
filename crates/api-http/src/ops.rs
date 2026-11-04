@@ -1,9 +1,11 @@
 //! Operational endpoints: `/health/live` and `/health/ready` (design appendix A.2), and the
 //! inference health routes `/health/backlog`, `/health/drain` and `/health/shared-status` (D34).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::{Request, State};
@@ -30,6 +32,11 @@ const DRAIN_PATH: &str = "/health/drain";
 const SHARED_STATUS_PATH: &str = "/health/shared-status";
 const DRAIN_TOKEN_HEADER: &str = "x-drain-token";
 const ALLOWED_METHODS: &str = "GET, OPTIONS";
+/// Wrong `X-Drain-Token` values one address may present per window before it is refused.
+const DRAIN_FAILURES_PER_WINDOW: u32 = 5;
+const DRAIN_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+/// Addresses whose failures are tracked at once; past it the table is cleared.
+const DRAIN_TRACKED_ADDRESSES: usize = 4096;
 
 /// Unauthenticated probe routes; OPTIONS answers with fixed headers of their own, independent
 /// of any CORS layer.
@@ -98,6 +105,13 @@ pub struct DrainState {
     admitted: AtomicU64,
     rejected: AtomicU64,
     idle: Notify,
+    token_failures: Mutex<HashMap<IpAddr, TokenFailures>>,
+}
+
+/// The wrong drain tokens one address presented in its current window.
+struct TokenFailures {
+    since: Instant,
+    count: u32,
 }
 
 /// A request being served; the count of in-flight requests drops when it does, which for a
@@ -130,6 +144,7 @@ impl DrainState {
             admitted: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             idle: Notify::new(),
+            token_failures: Mutex::new(HashMap::new()),
         })
     }
 
@@ -141,6 +156,43 @@ impl DrainState {
             state: Arc::clone(self),
         };
         (!self.draining.load(Ordering::SeqCst)).then_some(guard)
+    }
+
+    /// How long `ip` must wait before its next drain attempt, while it is over its budget of
+    /// wrong tokens.
+    pub(crate) fn token_refused(&self, ip: IpAddr) -> Option<Duration> {
+        let table = self
+            .token_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let failures = table.get(&ip)?;
+        let left = DRAIN_FAILURE_WINDOW.checked_sub(failures.since.elapsed())?;
+        (failures.count >= DRAIN_FAILURES_PER_WINDOW).then_some(left)
+    }
+
+    /// Counts one wrong token from `ip`.
+    pub(crate) fn token_failed(&self, ip: IpAddr) {
+        let mut table = self
+            .token_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if table.len() >= DRAIN_TRACKED_ADDRESSES {
+            table.retain(|_, failures| failures.since.elapsed() < DRAIN_FAILURE_WINDOW);
+        }
+        if table.len() >= DRAIN_TRACKED_ADDRESSES {
+            table.clear();
+        }
+        let entry = table.entry(ip).or_insert(TokenFailures {
+            since: Instant::now(),
+            count: 0,
+        });
+        if entry.since.elapsed() >= DRAIN_FAILURE_WINDOW {
+            *entry = TokenFailures {
+                since: Instant::now(),
+                count: 0,
+            };
+        }
+        entry.count = entry.count.saturating_add(1);
     }
 
     /// Turns new inference work away from now on.
@@ -290,7 +342,20 @@ async fn drain<A: ApiAuthentication + 'static>(
         let Some(expected) = &http.edge.drain_token else {
             return StatusCode::NOT_FOUND.into_response();
         };
+        let ip = match http.context(&parts, DRAIN_PATH) {
+            Ok(ctx) => ctx.client_ip,
+            Err(error) => return fail(&error, ErrorProtocol::OpenAi),
+        };
+        if let Some(wait) = http.edge.drain.token_refused(ip) {
+            return fail(
+                &AppError::EdgeRateLimited {
+                    retry_after: Some(wait),
+                },
+                ErrorProtocol::OpenAi,
+            );
+        }
         if !token_matches(&parts.headers, expected) {
+            http.edge.drain.token_failed(ip);
             return fail(
                 &AppError::Auth(AuthError::Unauthenticated),
                 ErrorProtocol::OpenAi,
@@ -299,7 +364,7 @@ async fn drain<A: ApiAuthentication + 'static>(
         let state = &http.edge.drain;
         state.begin();
         let before = state.in_flight();
-        let idle = state.wait_idle(http.edge.shutdown_grace).await;
+        let idle = state.wait_idle(http.edge.drain_timeout).await;
         let remaining = state.in_flight();
         let drained = before.saturating_sub(remaining);
         tracing::info!(drained, remaining, idle, "drain requested");

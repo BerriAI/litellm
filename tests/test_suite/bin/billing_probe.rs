@@ -76,6 +76,7 @@ async fn run(args: Args) -> Result<(), SupportError> {
         sizes: test_pool_sizes(),
         acquire_timeout: Duration::from_secs(30),
         analytics_statement_timeout: Duration::from_secs(30),
+        admission_statement_timeout: Duration::from_secs(30),
         application_name: APPLICATION_NAME.to_owned(),
         close_timeout: Duration::from_secs(5),
     })

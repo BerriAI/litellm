@@ -245,6 +245,7 @@ async fn own_pools(fx: &Fx, admin: u32, lock_timeout: bool) -> PgPools {
         },
         acquire_timeout: Duration::from_secs(5),
         analytics_statement_timeout: Duration::from_secs(30),
+        admission_statement_timeout: Duration::from_secs(30),
         application_name: "litellm-test-keys".to_owned(),
         close_timeout: Duration::from_secs(30),
     };
@@ -680,6 +681,7 @@ async fn pending_claim_survives_restart_and_has_no_secret() {
             sizes: test_pool_sizes(),
             acquire_timeout: Duration::from_secs(5),
             analytics_statement_timeout: Duration::from_secs(30),
+            admission_statement_timeout: Duration::from_secs(30),
             application_name: "litellm-test-keys-restarted".to_owned(),
             close_timeout: Duration::from_secs(30),
         };

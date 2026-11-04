@@ -939,7 +939,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         };
         let headers = self.headers(f, served_group, None, false, &ticket, row);
         let tokens = tokens_of(&entry.usage);
-        settle_with_retries(&*svc.admission, ticket, vec![item], tokens).await?;
+        settle_with_retries(
+            &*svc.admission,
+            svc.cfg.settle_retries,
+            ticket,
+            vec![item],
+            tokens,
+        )
+        .await?;
         seen.tokens_in = entry.usage.input_uncached;
         seen.tokens_out = entry.usage.output_text;
         seen.labels = Some(labels);
@@ -991,7 +998,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             &ticket,
             row,
         );
-        settle_with_retries(&*svc.admission, ticket, vec![item], 0).await?;
+        settle_with_retries(
+            &*svc.admission,
+            svc.cfg.settle_retries,
+            ticket,
+            vec![item],
+            0,
+        )
+        .await?;
         seen.labels = Some(self.labels(row, &deployment.provider));
         Ok(CallResponse {
             status: 200,
