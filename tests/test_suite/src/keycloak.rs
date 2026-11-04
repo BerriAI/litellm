@@ -314,6 +314,11 @@ impl Realm {
     }
 
     pub async fn saml_client(&self, spec: SamlClientSpec) -> Result<SamlClient, SupportError> {
+        let certificate = if spec.encrypt_assertions {
+            Some(self.encryption_certificate()?)
+        } else {
+            None
+        };
         let mut attributes = json!({
             "saml_name_id_format": "email",
             "saml.authnstatement": "true",
@@ -325,9 +330,8 @@ impl Realm {
             "saml.encrypt": spec.encrypt_assertions.to_string(),
             "saml_assertion_consumer_url_post": spec.acs_url.as_str(),
         });
-        if spec.encrypt_assertions {
-            attributes["saml.encryption.certificate"] =
-                Value::String(self.encryption_certificate()?);
+        if let (Some(map), Some(certificate)) = (attributes.as_object_mut(), certificate) {
+            map.insert("saml.encryption.certificate".to_owned(), json!(certificate));
         }
         self.create(
             "clients",
@@ -551,7 +555,12 @@ impl Realm {
     async fn enable_unmanaged_attributes(&self) -> Result<(), SupportError> {
         let path = format!("admin/realms/{}/users/profile", self.name);
         let mut profile = self.admin.call_json(Method::GET, &path, None).await?;
-        profile["unmanagedAttributePolicy"] = Value::String("ENABLED".to_owned());
+        let Some(fields) = profile.as_object_mut() else {
+            return Err(SupportError::Idp(
+                "user profile is not an object".to_owned(),
+            ));
+        };
+        fields.insert("unmanagedAttributePolicy".to_owned(), json!("ENABLED"));
         self.admin
             .call(Method::PUT, &path, Some(profile), &[StatusCode::OK])
             .await?;
