@@ -1618,7 +1618,7 @@ impl Rig {
                 "only the pending invitation is voided"
             );
             assert_ne!(
-                Ulid::from(row.user_id),
+                Ulid::from(row.user_id.unwrap()),
                 into.ulid(),
                 "never re-pointed to the survivor"
             );

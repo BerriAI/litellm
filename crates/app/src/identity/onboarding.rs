@@ -25,7 +25,7 @@ use litellm_domain::identity::login::{InviteEmailRejection, invitable_role, invi
 use litellm_domain::identity::password::{PasswordRejection, check_password};
 use litellm_domain::identity::provider::ProviderKind;
 use litellm_domain::ids::{EventId, InvitationId, MembershipId, OrgId, TeamId, UserId};
-use litellm_domain::license::limits::{LimitPoint, Limits};
+use litellm_domain::license::limits::LimitPoint;
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::identity::{
     BreachedPasswords, ClaimError, IdentityRepo, IdentityRepoError, InvitationClaim,
@@ -69,8 +69,8 @@ pub enum OnboardingError {
     InvalidEmail(InviteEmailRejection),
     #[error("the expiry is not in the future")]
     InvalidExpiry,
-    #[error("the address already belongs to an account")]
-    Conflict,
+    #[error("an account already holds this address; sign in and ask an administrator to add you")]
+    AccountExists,
     #[error("the organization requires single sign-on but has no active provider")]
     SsoUnavailable,
     #[error("the organization requires single sign-on")]
@@ -105,6 +105,8 @@ impl From<ClaimError> for OnboardingError {
             ClaimError::Expired => OnboardingError::Expired,
             ClaimError::Revoked => OnboardingError::Revoked,
             ClaimError::NotClaimable => OnboardingError::InvalidToken,
+            ClaimError::AccountExists => OnboardingError::AccountExists,
+            ClaimError::LicenseLimit(_) => OnboardingError::LicenseLimit,
             ClaimError::Persistence(error) => unavailable(error),
         }
     }
@@ -113,8 +115,6 @@ impl From<ClaimError> for OnboardingError {
 fn repo_error(e: IdentityRepoError) -> OnboardingError {
     match e {
         IdentityRepoError::NotFound => OnboardingError::NotFound,
-        IdentityRepoError::Duplicate(_) => OnboardingError::Conflict,
-        IdentityRepoError::LicenseLimit(_) => OnboardingError::LicenseLimit,
         other => unavailable(other),
     }
 }
@@ -132,7 +132,6 @@ pub struct InviteRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvitationLink {
     pub invitation: InvitationId,
-    pub user: UserId,
     pub url: SecretValue,
 }
 
@@ -146,7 +145,6 @@ pub struct OnboardingToken {
 #[derive(Serialize, Deserialize)]
 struct TokenPayload {
     invitation: String,
-    user: String,
     expires_at_s: i64,
 }
 
@@ -228,7 +226,6 @@ where
         let now = self.clock.now();
         let new = NewInvitation {
             id: InvitationId::new(self.ids.ulid()),
-            user: UserId::new(self.ids.ulid()),
             org: req.org,
             team: req.team,
             email,
@@ -236,38 +233,16 @@ where
             token_sha256: token_hash(&token).0,
             expires_at: now.checked_add(INVITATION_TTL).map_err(unavailable)?,
         };
-        let created = self
+        let invitation = self
             .invitations
-            .create(
-                &audit_entry(actor, EventId::new(self.ids.ulid())),
-                &new,
-                &self.limit_context(LimitPoint::InviteUser),
-            )
-            .await;
-        let (invitation, user) = match created {
-            Ok(created) => created,
-            Err(IdentityRepoError::Duplicate(_)) if !self.sees_all_accounts(actor) => {
-                if self
-                    .invitations
-                    .account_visible_to_org(&new.email, req.org)
-                    .await
-                    .map_err(unavailable)?
-                {
-                    return Err(OnboardingError::Conflict);
-                }
-                (new.id, new.user)
-            }
-            Err(other) => return Err(repo_error(other)),
-        };
+            .create(&audit_entry(actor, EventId::new(self.ids.ulid())), &new)
+            .await
+            .map_err(repo_error)?;
         let url = match sign_in {
             Some(url) => url,
             None => self.page_url("invite", &token)?,
         };
-        Ok(InvitationLink {
-            invitation,
-            user,
-            url,
-        })
+        Ok(InvitationLink { invitation, url })
     }
 
     /// Trades an invitation link token for an onboarding token valid for 15 minutes. The link
@@ -295,16 +270,16 @@ where
         })
     }
 
-    /// Accepts the invitation `token` names for `user_id`: sets the password (policy and breach
-    /// check apply), grants the invited membership, ends every session the user had and starts a
-    /// new one. The new session id and CSRF token are drawn fresh, so nothing a browser presented
-    /// before is carried over. The invitation is judged as it was created: the current rights of
+    /// Accepts the invitation `token` names: creates the account holding the invited address with
+    /// the password (policy and breach check apply), grants the invited membership and starts a
+    /// session. An address that already belongs to an account is `AccountExists`; the account
+    /// is never touched. The session id and CSRF token are drawn fresh, so nothing a browser
+    /// presented before is carried over. The invitation is judged as it was created: the current rights of
     /// the administrator who issued it are not checked again (accepted by design), but the
     /// organization and team it names must still be live.
     pub async fn claim(
         &self,
         token: SecretValue,
-        user_id: UserId,
         password: SecretValue,
         ctx: &RequestContext,
     ) -> Result<IssuedSession, OnboardingError> {
@@ -315,17 +290,11 @@ where
         }
         let invitation = InvitationId::from_str(&payload.invitation)
             .map_err(|_| OnboardingError::InvalidToken)?;
-        let named_user =
-            UserId::from_str(&payload.user).map_err(|_| OnboardingError::InvalidToken)?;
-        if named_user != user_id {
-            return Err(OnboardingError::InvalidToken);
-        }
         let row = self
             .invitations
             .get(invitation)
             .await
             .map_err(unavailable)?
-            .filter(|row| row.user == user_id)
             .ok_or(OnboardingError::InvalidToken)?;
         self.require_password_onboarding(row.org)?;
         let settings = self.sessions.directory().auth_settings();
@@ -334,6 +303,7 @@ where
             self.reject_breached(&password).await?;
         }
         let phc = self.hasher.hash(&password).await.map_err(unavailable)?;
+        let user_id = UserId::new(self.ids.ulid());
         let audit = AuditEntry {
             id: EventId::new(self.ids.ulid()),
             actor_kind: AuditActorKind::User,
@@ -345,12 +315,15 @@ where
             membership: MembershipId::new(self.ids.ulid()),
         };
         self.invitations
-            .claim(&audit, now, &claim, &phc)
+            .claim(
+                &audit,
+                now,
+                &claim,
+                &phc,
+                &self.limit_context(LimitPoint::InviteUser),
+            )
             .await
             .map_err(OnboardingError::from)?;
-        if let Err(error) = self.sessions.end_all(user_id).await {
-            tracing::warn!(%error, user = %user_id, "ending the sessions of a claimed account failed");
-        }
         tracing::info!(event = "invitation_claimed", user = %user_id, invitation = %invitation);
         self.sessions
             .issue(user_id, None, ctx)
@@ -380,11 +353,7 @@ where
     pub async fn revoke(&self, actor: &Actor, id: InvitationId) -> Result<(), OnboardingError> {
         let row = self.writable(actor, id).await?;
         self.invitations
-            .revoke(
-                &audit_entry(actor, EventId::new(self.ids.ulid())),
-                row.id,
-                self.limits().as_ref(),
-            )
+            .revoke(&audit_entry(actor, EventId::new(self.ids.ulid())), row.id)
             .await
             .map_err(repo_error)
     }
@@ -478,12 +447,6 @@ where
             .map(Some)
     }
 
-    /// Whether the actor may write invitations everywhere, so that an existing account is
-    /// never hidden from them.
-    fn sees_all_accounts(&self, actor: &Actor) -> bool {
-        may_write(actor, &Target::default())
-    }
-
     fn require_password_onboarding(&self, org: OrgId) -> Result<(), OnboardingError> {
         let policy = self
             .sessions
@@ -523,7 +486,6 @@ where
     ) -> Result<SecretValue, OnboardingError> {
         let payload = serde_json::to_vec(&TokenPayload {
             invitation: row.id.to_string(),
-            user: row.user.to_string(),
             expires_at_s: expires_at.as_second(),
         })
         .map_err(unavailable)?;
@@ -565,11 +527,6 @@ where
                 Ok(())
             }
         }
-    }
-
-    fn limits(&self) -> Option<Limits> {
-        let evaluation = self.license.load();
-        evaluation.effective_license.map(|_| evaluation.limits)
     }
 
     fn limit_context(&self, point: LimitPoint) -> LimitContext {

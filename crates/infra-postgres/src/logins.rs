@@ -359,7 +359,7 @@ impl PgLoginRepo {
         email: &str,
     ) -> Result<Option<(InvitationMatch, InvitationId, bool)>, IdentityRepoError> {
         let row = sqlx::query!(
-            r#"SELECT i.id, i.user_id, i.org_id, u.home_org_id, u.platform_role
+            r#"SELECT i.id, u.id AS "user_id!", i.org_id, u.home_org_id, u.platform_role
                  FROM invitations i JOIN users u ON u.id = i.user_id
                 WHERE lower(u.email) = $1 AND u.deleted_at IS NULL AND u.status = 'active'
                   AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > now()

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT accepted_at IS NOT NULL AS \"accepted!\", revoked_at IS NOT NULL AS \"revoked!\",\n                  expires_at <= timestamptz 'epoch' + $3::bigint * interval '1 microsecond'\n                    AS \"expired!\"\n             FROM invitations WHERE id = $1 AND user_id = $2",
+  "query": "SELECT accepted_at IS NOT NULL AS \"accepted!\", revoked_at IS NOT NULL AS \"revoked!\",\n                  expires_at <= timestamptz 'epoch' + $2::bigint * interval '1 microsecond'\n                    AS \"expired!\"\n             FROM invitations WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -22,7 +22,6 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "Uuid",
         "Int8"
       ]
     },
@@ -32,5 +31,5 @@
       null
     ]
   },
-  "hash": "35de66d180e8d942ee5703e7cdfa63d1f1cf31b3eccc1db45b01b2255f989810"
+  "hash": "7914c60d4c16464b0e493001087e1e63eca08d6279d71ce432e1091cb4e538cd"
 }
