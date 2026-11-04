@@ -3,10 +3,12 @@
 //! Shared helpers for the single `test_suite` target.
 
 pub mod billing;
+pub mod browser;
 pub mod catalog_fixture;
 pub mod env;
 pub mod faults;
 pub mod http_fixture;
+pub mod keycloak;
 pub mod license_keys;
 pub mod live;
 pub mod outbox_injector;
@@ -76,6 +78,12 @@ pub enum SupportError {
     /// A wait for a child process condition ran out.
     #[error("timed out: {0}")]
     Timeout(String),
+    /// An outbound request of a test helper failed.
+    #[error("http error: {0}")]
+    Http(#[from] litellm_infra_http::HttpError),
+    /// An IdP or browser exchange did not go as the helper requires.
+    #[error("idp error: {0}")]
+    Idp(String),
 }
 
 /// Workspace root (`CARGO_MANIFEST_DIR/../..`).
