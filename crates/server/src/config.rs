@@ -71,6 +71,8 @@ pub(crate) enum ConfigError {
         "invalid configuration at `billing.lease_ttl`: lease_ttl_below_pre_dispatch_bound: must be at least {LEASE_TTL_BOUND_MULTIPLE} times cache.lookup_timeout + 2 x postgres.admission_statement_timeout"
     )]
     LeaseTtlBelowPreDispatchBound,
+    #[error("internal error: forbidden egress range `{range}` does not parse")]
+    ForbiddenEgressRangeInvalid { range: &'static str },
 }
 
 impl ConfigError {
@@ -78,7 +80,9 @@ impl ConfigError {
     pub(crate) fn kind(&self) -> &'static str {
         match self {
             ConfigError::LeaseTtlBelowPreDispatchBound => "lease_ttl_below_pre_dispatch_bound",
-            ConfigError::Read { .. } | ConfigError::Invalid { .. } => "config_invalid",
+            ConfigError::Read { .. }
+            | ConfigError::Invalid { .. }
+            | ConfigError::ForbiddenEgressRangeInvalid { .. } => "config_invalid",
         }
     }
 }
@@ -293,8 +297,34 @@ impl BootstrapConfig {
             ));
         }
         self.check_pre_dispatch()?;
+        self.check_egress()?;
         if let Some(SecretField::Inline(token)) = &self.server.drain_token {
             check_drain_token(token)?;
+        }
+        Ok(())
+    }
+
+    /// `http.egress.allow_private_cidrs` may not overlap [`FORBIDDEN_EGRESS`]. A range of that list
+    /// that does not parse fails every configuration, so a mistyped literal cannot silently drop
+    /// its protection.
+    fn check_egress(&self) -> Result<(), ConfigError> {
+        for range in FORBIDDEN_EGRESS {
+            let blocked = IpNet::from_str(range)
+                .map_err(|_| ConfigError::ForbiddenEgressRangeInvalid { range })?;
+            let overlaps =
+                |net: &IpNet| net.contains(&blocked.network()) || blocked.contains(&net.network());
+            if self
+                .http
+                .egress
+                .allow_private_cidrs
+                .iter()
+                .any(|cidr| overlaps(&cidr.0))
+            {
+                return Err(invalid(
+                    "http.egress.allow_private_cidrs",
+                    "overlaps link-local, metadata, multicast or unspecified addresses",
+                ));
+            }
         }
         Ok(())
     }
@@ -1394,33 +1424,18 @@ struct RawCatalog {
     allow_private_cidrs: Vec<Cidr>,
 }
 
-/// Ranges no `allow_private_cidrs` entry may overlap: link-local and the cloud metadata address,
+/// Ranges no `allow_private_cidrs` entry may overlap: link-local and the cloud metadata addresses
+/// (IPv4 and IPv6),
 /// multicast, and the unspecified network. Loopback and ordinary private networks are allowed.
-const FORBIDDEN_EGRESS: [&str; 6] = [
+const FORBIDDEN_EGRESS: [&str; 7] = [
     "169.254.0.0/16",
     "100.100.100.200/32",
     "224.0.0.0/4",
     "0.0.0.0/8",
     "fe80::/10",
     "ff00::/8",
+    "fd00:ec2::254/128",
 ];
-
-fn de_egress_cidrs<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Cidr>, D::Error> {
-    let list = Vec::<Cidr>::deserialize(d)?;
-    let forbidden = FORBIDDEN_EGRESS
-        .iter()
-        .filter_map(|net| IpNet::from_str(net).ok());
-    for blocked in forbidden {
-        let overlaps =
-            |net: &IpNet| net.contains(&blocked.network()) || blocked.contains(&net.network());
-        if list.iter().any(|cidr| overlaps(&cidr.0)) {
-            return Err(de::Error::custom(
-                "overlaps link-local, metadata, multicast or unspecified addresses",
-            ));
-        }
-    }
-    Ok(list)
-}
 
 impl Default for RawCatalog {
     fn default() -> Self {
@@ -1507,7 +1522,6 @@ struct EgressSection {
     org_hostname_targets_behind_proxy: OrgHostnameTargets,
     /// Internal networks gateway-wide deployments may reach (an Ollama on the LAN); every other
     /// internal address stays refused.
-    #[serde(deserialize_with = "de_egress_cidrs")]
     allow_private_cidrs: Vec<Cidr>,
 }
 

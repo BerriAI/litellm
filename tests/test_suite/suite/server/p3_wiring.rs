@@ -1105,6 +1105,46 @@ async fn inference_sections_reject_unknown_and_out_of_range_values() {
             "link-local",
         ),
         (
+            "http.egress.allow_private_cidrs",
+            cidrs(&["fe80::/10"]),
+            "link-local",
+        ),
+        (
+            "http.egress.allow_private_cidrs",
+            cidrs(&["fd00:ec2::254/128"]),
+            "metadata",
+        ),
+        (
+            "http.egress.allow_private_cidrs",
+            cidrs(&["ff00::/8"]),
+            "multicast",
+        ),
+        (
+            "http.egress.allow_private_cidrs",
+            cidrs(&["ffff::1/128"]),
+            "multicast",
+        ),
+        (
+            "http.egress.allow_private_cidrs",
+            cidrs(&["100.100.100.0/24"]),
+            "metadata",
+        ),
+        (
+            "http.egress.allow_private_cidrs",
+            cidrs(&["febf::1/128"]),
+            "link-local",
+        ),
+        (
+            "http.egress.allow_private_cidrs",
+            cidrs(&["239.255.255.250/32"]),
+            "multicast",
+        ),
+        (
+            "http.egress.allow_private_cidrs",
+            cidrs(&["0.1.2.3/32"]),
+            "unspecified",
+        ),
+        (
             "inference.capabilities",
             toml::Value::Array(vec![text("root")]),
             "unknown capability",
@@ -1132,13 +1172,20 @@ async fn inference_sections_reject_unknown_and_out_of_range_values() {
             "must not be zero",
         ),
     ];
+    let mut survivors = Vec::new();
     for (index, (key, value, expected)) in cases.into_iter().enumerate() {
+        let label = format!("{key} = {value}");
         let (code, stderr) = config_exit(&fx, &format!("server_p3_range_{index}"), |config| {
             set(config, key, value);
         });
-        assert_eq!(code, Some(2), "{key}: {stderr}");
-        assert!(stderr.contains(expected), "{key}: {stderr}");
+        if code != Some(2) || !stderr.contains(expected) {
+            survivors.push(format!("{label}: exit {code:?}: {stderr}"));
+        }
     }
+    assert!(
+        survivors.is_empty(),
+        "accepted or misreported: {survivors:#?}"
+    );
     let (code, stderr) = config_exit(&fx, "server_p3_caps_ok", |config| {
         set(
             config,
@@ -1319,7 +1366,26 @@ async fn a_body_dripped_byte_by_byte_hits_the_total_read_limit() {
         took >= Duration::from_secs(2) && took < Duration::from_secs(6),
         "{took:?}"
     );
+}
 
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn an_event_logging_body_dripped_byte_by_byte_hits_its_own_limit() {
+    let live = Live::open(
+        "server_p3_drip_events",
+        Setup {
+            tune: |config| {
+                set(config, "server.inbound.body_read_timeout", text("20s"));
+                set(
+                    config,
+                    "server.inbound.event_logging_body_timeout",
+                    text("1s"),
+                );
+            },
+            ..Setup::default()
+        },
+    )
+    .await;
     let unauthenticated = "POST /api/event_logging/batch HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n";
     let (status, took) = drip_feed(live.port(), unauthenticated).await;
     assert_eq!(status, 408);
