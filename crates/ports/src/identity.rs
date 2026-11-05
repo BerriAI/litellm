@@ -22,7 +22,8 @@ use litellm_domain::identity::mapping::{
     GrantTarget, MappingMatch, MappingTarget, RoleDiff, RoleMapping, RoleSync,
 };
 use litellm_domain::identity::provider::{
-    AuthWebhookConfig, GuardConfig, OidcConfig, ProviderKind, ProviderScope, SsoWebhookConfig,
+    AuthWebhookConfig, GuardConfig, OidcConfig, ProviderKind, ProviderScope, SamlConfig,
+    SsoWebhookConfig,
 };
 use litellm_domain::identity::scim::{
     GroupChange, ScimFilter, ScimGroup, ScimUser, ScimUserChange,
@@ -1381,4 +1382,147 @@ pub trait InvitationDelivery: Send + Sync {
         email: &str,
         link: SecretValue,
     ) -> impl Future<Output = Result<(), DeliveryError>> + Send;
+}
+
+/// One SP signing keypair: a PKCS#8 private key and the certificate chain that publishes its
+/// public half. Loaders build it with [`SpKeypair::validated`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpKeypair {
+    pub key_pem: SecretValue,
+    pub cert_chain_pem: String,
+}
+
+impl SpKeypair {
+    /// Checks the pair with the same function that vets a keypair written inline, so a key
+    /// resolved from `secret://` is held to the rules of an inline one.
+    pub fn validated(
+        key_pem: SecretValue,
+        cert_chain_pem: String,
+    ) -> Result<SpKeypair, litellm_domain::credential::CredentialError> {
+        litellm_domain::credential::validate_keypair_pem(key_pem.expose(), &cert_chain_pem)?;
+        Ok(SpKeypair {
+            key_pem,
+            cert_chain_pem,
+        })
+    }
+}
+
+/// The SP keys of a SAML provider: `current` signs, `next` is published ahead of a rotation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpKeys {
+    pub current: SpKeypair,
+    pub next: Option<SpKeypair>,
+}
+
+/// What the ACS endpoint knows about the response it just received.
+#[derive(Debug, Clone)]
+pub struct SamlExpectations {
+    pub provider: IdentityProviderId,
+    pub sp_entity_id: String,
+    pub acs_url: Url,
+    /// The id of the `AuthnRequest` this response answers, when the browser came back from one
+    /// this gateway started.
+    pub in_response_to: Option<String>,
+    pub allow_idp_initiated: bool,
+    pub now: Timestamp,
+}
+
+/// An assertion that passed every check, with the instant until which it must be remembered as
+/// used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedSaml {
+    pub assertion_id: String,
+    pub not_on_or_after: Timestamp,
+    pub assertion: VerifiedAssertion,
+}
+
+/// Why a SAML response was refused. The text is for the audit log and the app layer; the browser
+/// only ever learns that the login failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SamlRejection {
+    #[error("response too large")]
+    TooLarge,
+    #[error("document type declaration")]
+    Doctype,
+    #[error("document nested too deeply")]
+    TooDeep,
+    #[error("too many attributes")]
+    TooManyAttributes,
+    #[error("bad encoding")]
+    BadEncoding,
+    #[error(
+        "encrypted assertions are not supported, switch the identity provider to sign without encrypting"
+    )]
+    EncryptedAssertionUnsupported,
+    #[error("structure: {0}")]
+    Structure(&'static str),
+    #[error("algorithm not allowed: {0}")]
+    Algorithm(String),
+    #[error("signing key is not trusted")]
+    UntrustedKey,
+    #[error("signature invalid")]
+    Signature,
+    #[error("clock: {0}")]
+    Clock(&'static str),
+    #[error("audience mismatch")]
+    Audience,
+    #[error("recipient mismatch")]
+    Recipient,
+    #[error("destination mismatch")]
+    Destination,
+    #[error("in-response-to mismatch")]
+    InResponseTo,
+    #[error("browser binding missing or wrong")]
+    BindingMismatch,
+    #[error("unsolicited response not allowed")]
+    UnsolicitedNotAllowed,
+    #[error("status not success: {0}")]
+    Status(String),
+    #[error("assertion replayed")]
+    Replay,
+    #[error("replay cache unavailable")]
+    ReplayCacheUnavailable,
+    #[error("name id missing or malformed")]
+    NameId,
+    #[error("service provider configuration unusable")]
+    Configuration,
+}
+
+/// Checks a SAML 2.0 response and builds the requests and metadata of the service provider
+/// (design §8.21.4, adr_034). Synchronous: the work is CPU only, and the app runs it on a
+/// blocking thread.
+pub trait SamlVerifier: Send + Sync {
+    /// A fresh `AuthnRequest` for the redirect binding: its id, and the URL to send the browser
+    /// to. The request id doubles as the `RelayState`, so a signed request already covers it.
+    fn authn_request(
+        &self,
+        cfg: &SamlConfig,
+        sp_keys: Option<&SpKeys>,
+        acs: &Url,
+    ) -> Result<(String, Url), SamlRejection>;
+
+    /// Verifies the base64 `SAMLResponse` of an ACS POST. Never uses the SP private key.
+    fn verify(
+        &self,
+        cfg: &SamlConfig,
+        sp_keys: Option<&SpKeys>,
+        saml_response_b64: &str,
+        exp: &SamlExpectations,
+    ) -> Result<VerifiedSaml, SamlRejection>;
+
+    fn sp_metadata(
+        &self,
+        cfg: &SamlConfig,
+        sp_keys: Option<&SpKeys>,
+        acs: &Url,
+    ) -> Result<String, SamlRejection>;
+}
+
+/// The SP keypairs of a SAML provider, opened through the credential service; `None` when the
+/// provider has no `SamlSpKeypair` credential.
+pub trait SamlCredentials: Send + Sync {
+    fn sp_keys(
+        &self,
+        p: &ProviderRow,
+    ) -> impl Future<Output = Result<Option<SpKeys>, IdpError>> + Send;
 }

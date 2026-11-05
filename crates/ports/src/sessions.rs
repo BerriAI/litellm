@@ -133,6 +133,10 @@ pub trait FlowStore: Send + Sync {
     ) -> impl Future<Output = Result<Option<Vec<u8>>, SessionStoreError>> + Send;
 }
 
+/// Longest an assertion is remembered, in milliseconds. A SAML assertion accepted for longer than
+/// this could be replayed after the guard forgot it, so verifiers refuse such an assertion.
+pub const MAX_REPLAY_MS: u64 = 7 * 24 * 3_600_000;
+
 pub trait ReplayGuard: Send + Sync {
     /// `true` the first time `assertion_id` is seen, remembered until `until`. Any error means the
     /// answer is unknown and the caller must reject the assertion. An `until` more than seven days
