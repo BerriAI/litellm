@@ -54,7 +54,7 @@ fn random_alnum(len: usize) -> String {
 }
 
 /// A well-formed key string (`sk-<prefix8>-<secret32>`).
-fn test_key() -> String {
+pub(crate) fn test_key() -> String {
     format!("sk-{}-{}", random_alnum(8), random_alnum(32))
 }
 
@@ -129,21 +129,21 @@ impl Drop for Upstream {
     }
 }
 
-struct Reply {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: String,
+pub(crate) struct Reply {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: String,
 }
 
 impl Reply {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
     }
 
-    fn json(&self) -> serde_json::Value {
+    pub(crate) fn json(&self) -> serde_json::Value {
         serde_json::from_str(&self.body).unwrap_or_else(|_| panic!("not JSON: {}", self.body))
     }
 
@@ -173,7 +173,7 @@ fn parse_reply(raw: &[u8]) -> Reply {
 }
 
 /// One request over its own connection; the server closes it after the answer.
-async fn send(port: u16, raw: &str) -> Reply {
+pub(crate) async fn send(port: u16, raw: &str) -> Reply {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     stream.write_all(raw.as_bytes()).await.unwrap();
     read_reply(&mut stream, Duration::from_secs(30)).await
@@ -188,7 +188,12 @@ async fn read_reply(stream: &mut TcpStream, within: Duration) -> Reply {
     parse_reply(&raw)
 }
 
-fn post_request(path: &str, key: Option<&str>, extra: &[(&str, &str)], body: &str) -> String {
+pub(crate) fn post_request(
+    path: &str,
+    key: Option<&str>,
+    extra: &[(&str, &str)],
+    body: &str,
+) -> String {
     let mut head = format!(
         "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
         body.len()
@@ -296,20 +301,30 @@ impl Gateway {
         rpm: Option<u64>,
         tune: fn(&mut toml::Table),
     ) -> Gateway {
+        let policy = rpm.map(|rpm| LimitPolicy {
+            rate: Some(RateLimits {
+                rpm: Some(rpm),
+                ..RateLimits::default()
+            }),
+            ..LimitPolicy::default()
+        });
+        Gateway::open_with_policy(case, upstream_base, policy, tune).await
+    }
+
+    /// Starts a server over a fresh database. `policy` is the limit policy of the key.
+    pub(crate) async fn open_with_policy(
+        case: &str,
+        upstream_base: &str,
+        policy: Option<LimitPolicy>,
+        tune: fn(&mut toml::Table),
+    ) -> Gateway {
         let fx = Fixture::new(case);
         let pool = fx.db.pool().await.unwrap();
         let key = test_key();
         let ids = TenantFixture::insert_org_team_key_with_secret(&pool, &key)
             .await
             .unwrap();
-        if let Some(rpm) = rpm {
-            let policy = LimitPolicy {
-                rate: Some(RateLimits {
-                    rpm: Some(rpm),
-                    ..RateLimits::default()
-                }),
-                ..LimitPolicy::default()
-            };
+        if let Some(policy) = policy {
             sqlx::query!(
                 "UPDATE api_keys SET limit_policy = $2 WHERE id = $1",
                 to_uuid(ids.key),

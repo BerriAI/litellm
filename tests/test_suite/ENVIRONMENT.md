@@ -21,7 +21,7 @@ entry point: `cargo test --profile release-fast --test test_suite`.
 | `LITELLM_TEST_REDIS_URL` | `redis://127.0.0.1:6379`. Required. |
 | `LITELLM_TEST_REDIS_CLUSTER_URLS` | Optional comma-separated cluster node URLs. |
 | `LITELLM_TEST_MODE` | `local` (default), `release` or `record`. |
-| `LITELLM_TEST_NETWORK` | `1` enables tests that need outbound network. |
+| `LITELLM_TEST_NETWORK` | `1` enables tests that need outbound network. `sdk::` tests also need `node` and `npm`; they install the locked official SDKs into `tests/test_suite/sdk` with `npm ci --ignore-scripts`. |
 | Cloud credential variables | Defined by the AWS / GCP / Azure / secret-backend tests (Tasks 12, 16, 17). |
 | `LITELLM_TEST_PG_FAILOVER_ADMIN_URL` | P2 live (Task 9, 21): admin URL of a disposable PostgreSQL instance a test may restart through `LITELLM_TEST_PG_FAILOVER_CMD`. Never the shared instance. |
 | `LITELLM_TEST_PG_FAILOVER_CMD` | P2 live: command that triggers the PostgreSQL failover/restart for that disposable instance. |
