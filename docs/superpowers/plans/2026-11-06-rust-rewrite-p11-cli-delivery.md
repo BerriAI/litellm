@@ -376,7 +376,7 @@ docs/adrs/adr_NNN_*.md                       # Create：crypto provider（Task 5
 - Test: `tests/test_suite/suite/xtask/release_check.rs`
 
 **Interfaces:**
-- Produces: `xtask release-check`：断言 `litellm-client` 的主版本等于 `crates/client/openapi/admin-v1.json` 中路径前缀 `/admin/v<N>` 的 `N`（`0.y.z` 预发布阶段视为通过并打印 OD-12 提示），断言 `litellm-client` 是 workspace 中**唯一** `publish` 非 `false` 的 crate（§2.2），断言 CI 里 `cargo publish --dry-run -p litellm-client` 可行。`litellm-client` 不得出现 `path` 依赖到未发布 crate：它依赖的 `litellm-protocol` 与 `litellm-util` 也必须可发布，**这与设计"其余 crate 都是 `publish = false`"冲突**，处理：本任务 Step 3 评估并写入回写——推荐把 client 需要的 protocol 与 util 子集以 `litellm-protocol`、`litellm-util` 为 `publish = true` 但文档标注"内部，不承诺稳定"，或者让 client 内嵌所需类型。该决定需用户确认（OD-9 的子项），默认按"仅 dry-run，不发布"处理并在回写表标红。
+- Produces: `xtask release-check`：断言 `litellm-client` 的主版本等于 `crates/client/openapi/admin-v1.json` 中路径前缀 `/admin/v<N>` 的 `N`（`0.y.z` 预发布阶段视为通过并打印 OD-12 提示），断言 `litellm-client` 是 workspace 中**唯一** `publish` 非 `false` 的 crate（§2.2），断言 CI 里 `cargo publish --dry-run -p litellm-client` 可行。`litellm-client` 不得出现 `path` 依赖到未发布 crate：它依赖的 `litellm-protocol` 与 `litellm-util` 也必须可发布，**这与设计"其余 crate 都是 `publish = false`"冲突**，处理：本任务 Step 3 评估并写入回写，推荐把 client 需要的 protocol 与 util 子集以 `litellm-protocol`、`litellm-util` 为 `publish = true` 但文档标注"内部，不承诺稳定"，或者让 client 内嵌所需类型。该决定需用户确认（OD-9 的子项），默认按"仅 dry-run，不发布"处理并在回写表标红。
 
 - [ ] **Step 1: 写失败测试**：`xtask::release_check::client_is_the_only_publishable_crate`、`xtask::release_check::client_major_follows_the_api_path_major`（用一份主版本 2 的路径前缀构造快照，断言版本 1.x 失败）、`xtask::release_check::publish_dry_run_target_has_no_unpublishable_path_dependency`（给出实际依赖链并失败时指出哪个 crate）。
 - [ ] **Step 2: 红灯**；**Step 3: 实现并把上述冲突与决定写进提交正文**；**Step 4: 过滤测试期望 PASS，人工运行** `cargo publish --dry-run -p litellm-client` 记录结果（失败则保持 `release-check` 红并升级为阻塞项，不改规则凑绿）。
@@ -952,7 +952,7 @@ docs/adrs/adr_NNN_*.md                       # Create：crypto provider（Task 5
 
 | 编号 | 裁定 | 来源 | 影响任务 |
 |---|---|---|---|
-| — | — | — | — |
+| 无 | 无 | 无 | 无 |
 
 ## 自检记录
 
