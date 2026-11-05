@@ -80,7 +80,9 @@ fn nz(value: u32) -> NonZeroU32 {
 
 /// What the discovery job asked credentials for.
 #[derive(Default)]
-struct Asked(Mutex<Vec<(DeploymentId, Option<OrgId>, Option<CredentialId>)>>);
+struct Asked(Mutex<Vec<AskedFor>>);
+
+type AskedFor = (DeploymentId, Option<OrgId>, Option<CredentialId>);
 
 impl CredentialResolver for Asked {
     fn resolve<'a>(
