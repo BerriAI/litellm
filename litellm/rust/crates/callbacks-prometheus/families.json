@@ -382,6 +382,27 @@
       ]
     },
     {
+      "declared": "litellm_model_tool_calls_total",
+      "documentation": "Tool calls the model asked for in its response, by tool name",
+      "kind": "counter",
+      "labelnames": [
+        "end_user",
+        "hashed_api_key",
+        "api_key_alias",
+        "model",
+        "team",
+        "team_alias",
+        "user",
+        "user_email",
+        "requested_model",
+        "model_id",
+        "api_provider",
+        "tool_name",
+        "org_id",
+        "org_alias"
+      ]
+    },
+    {
       "declared": "litellm_remaining_team_budget_metric",
       "documentation": "Remaining budget for team",
       "kind": "gauge",
@@ -1627,6 +1648,22 @@
       "org_id",
       "org_alias"
     ],
+    "litellm_model_tool_calls_total": [
+      "end_user",
+      "hashed_api_key",
+      "api_key_alias",
+      "model",
+      "team",
+      "team_alias",
+      "user",
+      "user_email",
+      "requested_model",
+      "model_id",
+      "api_provider",
+      "tool_name",
+      "org_id",
+      "org_alias"
+    ],
     "litellm_deployment_successful_fallbacks": [
       "requested_model",
       "fallback_model",
@@ -2046,6 +2083,7 @@
     "tag",
     "team",
     "team_alias",
+    "tool_name",
     "user",
     "user_agent",
     "user_alias",
