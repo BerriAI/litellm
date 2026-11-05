@@ -106,3 +106,17 @@ test's Redis key prefix and a free loopback port; it is killed and reaped when i
   `spans::set_thread_default(subscriber)`, never `tracing::subscriber::set_default` or
   `with_default`: it pins a process-wide dispatcher so a callsite first hit on another test
   thread cannot cache `never` interest and drop the capture's events.
+
+## Ollama (plan Task 32, E-LIVE-1)
+
+The `*_live` cases of `infra_providers::ollama` and `e2e::ollama` run against a real Ollama named
+by `LITELLM_TEST_OLLAMA_URL` (base URL, no `/v1`), `LITELLM_TEST_OLLAMA_MODEL` (a chat model that
+the price catalog lists) and, for `embeddings_live`, `LITELLM_TEST_OLLAMA_EMBED_MODEL`. Without
+them, `LITELLM_TEST_MODE=local` skips the case and records it in `skipped.tsv`; `release` and
+`record` fail it. The URL's host must be reachable under `[http.egress] allow_private_cidrs`
+(the cases allow the URL's own IP, or `127.0.0.0/8` for a host name).
+
+`fake_ollama::FakeOllama` is a local server for the cases that must run everywhere (narrow D2
+exception): its replies are written by the tests, to drive the adapter's mapping and bounds, the
+pipeline's settlement and the process's drain through a real socket. It claims nothing about the
+bytes a real Ollama sends.

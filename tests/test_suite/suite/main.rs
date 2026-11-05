@@ -41,6 +41,8 @@ mod infra_cache;
 
 mod infra_license;
 
+mod e2e;
+
 mod server;
 
 mod protocol;

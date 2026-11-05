@@ -113,7 +113,7 @@ pub(super) fn llm_detail(
 }
 
 /// How a successful call ends: on the upstream's own figures, or on the adapter's estimate.
-pub(super) fn completed(usage: &Usage) -> CallEnd {
+pub(crate) fn completed(usage: &Usage) -> CallEnd {
     match usage.usage_source {
         UsageSource::Upstream => CallEnd::CompletedWithUsage,
         UsageSource::Estimated => CallEnd::CompletedEstimated,

@@ -574,6 +574,17 @@ pub trait PtuRepo: Send + Sync {
     ) -> impl Future<Output = Result<(), crate::jobs::JobError>> + Send;
 }
 
+/// Where an operational charge (an active probe, §8.3, D36) of a deployment is attributed.
+pub trait SystemTeamRepo: Send + Sync {
+    /// The live system team of `owner`: `org-system` of an organization, `platform-system` of the
+    /// system organization for a gateway-wide deployment (`None`); `None` when it is missing or
+    /// deleted.
+    fn system_team(
+        &self,
+        owner: Option<OrgId>,
+    ) -> impl Future<Output = Result<Option<SystemTeam>, crate::jobs::JobError>> + Send;
+}
+
 /// The newest price-override version (design §8.4.2.3, D37).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LatestOverrides {

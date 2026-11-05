@@ -47,6 +47,7 @@ litellm-app.workspace = true
 litellm-infra-http.workspace = true
 litellm-infra-providers-core.workspace = true
 litellm-infra-providers-compat.workspace = true
+litellm-infra-providers-native.workspace = true
 phf.workspace = true
 litellm-infra-cloud-auth.workspace = true
 litellm-infra-secrets.workspace = true

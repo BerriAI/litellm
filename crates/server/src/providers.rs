@@ -1,6 +1,6 @@
 //! The providers the gateway serves with and the plaintext credentials of a call (plan Task 26,
 //! design §7.3, §8.13). Part A registers the adapters of the built-in OpenAI-compatible specs;
-//! the native adapters of Part B are added to [`build`] as their tasks land.
+//! the native adapters of Part B are added to [`build`] as their tasks land (ollama, Task 32).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -16,6 +16,7 @@ use litellm_domain::secret_ref::SecretField;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps, UnregisteredQuirk};
 use litellm_infra_providers_compat::validate::SpecSet;
+use litellm_infra_providers_native::ollama::{self, OllamaAdapter, OllamaDeps};
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::config::{CredentialRow, DeploymentRow};
 use litellm_ports::provider::{ProviderRegistry, RegistryError, ResolvedCredentials};
@@ -36,12 +37,17 @@ pub(crate) enum ProvidersError {
 pub(crate) struct Providers {
     pub(crate) registry: Arc<ProviderRegistry>,
     adapters: BTreeMap<String, CompatAdapter>,
+    ollama: OllamaAdapter,
 }
 
-/// One adapter per built-in spec. The adapter that serves calls is consumed by its ports, so the
-/// one that formats credentials is a second instance of the same spec.
-pub(crate) fn build(specs: &SpecSet, deps: &CompatDeps) -> Result<Providers, ProvidersError> {
-    let mut ports = Vec::new();
+/// One adapter per built-in spec and the native adapters. The adapter that serves calls is
+/// consumed by its ports, so the one that formats credentials is a second instance.
+pub(crate) fn build(
+    specs: &SpecSet,
+    deps: &CompatDeps,
+    ollama: OllamaDeps,
+) -> Result<Providers, ProvidersError> {
+    let mut ports = vec![OllamaAdapter::new(ollama.clone()).ports()];
     let mut adapters = BTreeMap::new();
     for spec in specs.iter() {
         ports.push(CompatAdapter::new(deps.clone(), Arc::clone(spec))?.ports());
@@ -53,6 +59,7 @@ pub(crate) fn build(specs: &SpecSet, deps: &CompatDeps) -> Result<Providers, Pro
     Ok(Providers {
         registry: Arc::new(ProviderRegistry::new(ports)?),
         adapters,
+        ollama: OllamaAdapter::new(ollama),
     })
 }
 
@@ -69,6 +76,7 @@ impl Providers {
             service,
             secrets,
             adapters: self.adapters,
+            ollama: self.ollama,
         }
     }
 }
@@ -81,12 +89,32 @@ pub(crate) struct ProductionCredentials {
     service: Arc<CredentialService<PgCredentialRepo, Arc<KeyRing>>>,
     secrets: Arc<Resolver>,
     adapters: BTreeMap<String, CompatAdapter>,
+    ollama: OllamaAdapter,
 }
 
 impl ProductionCredentials {
     /// How many providers this resolver formats credentials for.
     pub(crate) fn provider_count(&self) -> usize {
-        self.adapters.len()
+        self.adapters.len().saturating_add(1)
+    }
+
+    /// `key` as the provider's adapter sends it.
+    fn format(&self, provider: &str, key: &SecretValue) -> Result<ResolvedCredentials, AppError> {
+        let formatted = if provider == ollama::PROVIDER_ID {
+            self.ollama.credentials_for(key)
+        } else {
+            self.adapters
+                .get(provider)
+                .ok_or(AppError::Internal("no adapter serves the provider"))?
+                .credentials_for(None, key)
+        };
+        formatted.ok_or(AppError::Internal(
+            "the provider's credential format is invalid",
+        ))
+    }
+
+    fn serves(&self, provider: &str) -> bool {
+        provider == ollama::PROVIDER_ID || self.adapters.contains_key(provider)
     }
 
     fn row(&self, deployment: &DeploymentRow, id: CredentialId) -> Option<CredentialRow> {
@@ -125,10 +153,9 @@ impl ProductionCredentials {
         deployment: &DeploymentRow,
         request_key: Option<&SecretValue>,
     ) -> Result<ResolvedCredentials, AppError> {
-        let adapter = self
-            .adapters
-            .get(&deployment.provider)
-            .ok_or(AppError::Internal("no adapter serves the provider"))?;
+        if !self.serves(&deployment.provider) {
+            return Err(AppError::Internal("no adapter serves the provider"));
+        }
         let key = match (request_key, deployment.credential_id) {
             (Some(key), _) => key.clone(),
             (None, None) => return Ok(ResolvedCredentials::None),
@@ -139,11 +166,7 @@ impl ProductionCredentials {
                 self.key_of(&row).await?
             }
         };
-        adapter
-            .credentials_for(None, &key)
-            .ok_or(AppError::Internal(
-                "the provider's credential format is invalid",
-            ))
+        self.format(&deployment.provider, &key)
     }
 }
 

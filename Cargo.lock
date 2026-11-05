@@ -2597,7 +2597,21 @@ dependencies = [
 name = "litellm-infra-providers-native"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "http",
+ "jiff",
+ "litellm-domain",
+ "litellm-infra-http",
  "litellm-infra-providers-core",
+ "litellm-ports",
+ "litellm-protocol",
+ "litellm-util",
+ "serde",
+ "serde_json",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -2730,6 +2744,7 @@ dependencies = [
  "litellm-infra-http",
  "litellm-infra-postgres",
  "litellm-infra-providers-compat",
+ "litellm-infra-providers-native",
  "litellm-infra-redis",
  "litellm-infra-secrets",
  "litellm-infra-telemetry",
@@ -2780,6 +2795,7 @@ dependencies = [
  "litellm-infra-postgres",
  "litellm-infra-providers-compat",
  "litellm-infra-providers-core",
+ "litellm-infra-providers-native",
  "litellm-infra-redis",
  "litellm-infra-secrets",
  "litellm-infra-telemetry",
