@@ -1189,8 +1189,8 @@ mod providers_mapping_login {
 
     use litellm_domain::authz::{Role, RoleGrant, RoleScope};
     use litellm_domain::identity::login::{
-        IdentityChannel, LinkedUser, LoginDenied, LoginFacts, LoginMethod, LoginPlan,
-        OrgAuthPolicy, UserStatus, VerifiedAssertion, decide_login, email_trusted,
+        IdentityChannel, InvitationMatch, LinkedUser, LoginDenied, LoginFacts, LoginMethod,
+        LoginPlan, OrgAuthPolicy, UserStatus, VerifiedAssertion, decide_login, email_trusted,
     };
     use litellm_domain::identity::mapping::{
         GrantTarget, MappingError, MappingMatch, MappingTarget, RoleDiff, RoleMapping, RoleSync,
@@ -1201,7 +1201,9 @@ mod providers_mapping_login {
         Unregistered, WebhookMode, allowed_scope, check_team_refs, required_features,
         validate_config,
     };
-    use litellm_domain::ids::{IdentityProviderId, OrgId, RoleMappingId, TeamId, UserId};
+    use litellm_domain::ids::{
+        IdentityProviderId, InvitationId, OrgId, RoleMappingId, TeamId, UserId,
+    };
     use litellm_domain::license::feature::FeatureId;
     use rust_decimal::Decimal;
     use serde_json::{Value, json};
@@ -1985,6 +1987,7 @@ mod providers_mapping_login {
     }
 
     const NONE: &[String] = &[];
+    const NO_INVITATIONS: &[InvitationMatch] = &[];
     static NO_POLICIES: BTreeMap<OrgId, OrgAuthPolicy> = BTreeMap::new();
     static OPEN_POLICIES: LazyLock<BTreeMap<OrgId, OrgAuthPolicy>> = LazyLock::new(|| {
         let open = OrgAuthPolicy {
@@ -2002,6 +2005,8 @@ mod providers_mapping_login {
             email: Some("dev@acme.example"),
             email_trusted: true,
             verified_domain_org: None,
+            invitations: NO_INVITATIONS,
+            invitable_email: false,
             allowed_email_domains: NONE,
             required_groups: NONE,
             groups: NONE,
@@ -2439,6 +2444,184 @@ mod providers_mapping_login {
         for (name, f, want) in cases {
             assert_eq!(decide_login(&f), want, "{name}");
         }
+    }
+
+    #[test]
+    fn decide_login_consumes_an_invitation_only_on_a_vouched_verified_email() {
+        use LoginDenied as D;
+        use LoginPlan as P;
+        let (o1, o2) = (org(1), org(2));
+        static ENFORCED_P3: LazyLock<BTreeMap<OrgId, OrgAuthPolicy>> = LazyLock::new(|| {
+            let policy = OrgAuthPolicy {
+                sso_enforced: true,
+                allowed_providers: vec![provider(3)],
+            };
+            BTreeMap::from([(org(1), policy)])
+        });
+        static STAFF: LazyLock<[String; 1]> = LazyLock::new(|| ["staff".to_owned()]);
+        static INV1: LazyLock<[InvitationMatch; 1]> = LazyLock::new(|| [pending(11, org(1))]);
+        static INV2: LazyLock<[InvitationMatch; 2]> =
+            LazyLock::new(|| [pending(12, org(2)), pending(11, org(1))]);
+        fn pending(n: u128, o: OrgId) -> InvitationMatch {
+            InvitationMatch {
+                id: InvitationId::new(u(n)),
+                org: o,
+            }
+        }
+        let platform = LoginMethod::Sso {
+            provider: provider(1),
+            scope: ProviderScope::Platform,
+        };
+        let org_sso = |o| LoginMethod::Sso {
+            provider: provider(2),
+            scope: ProviderScope::Org(o),
+        };
+        let invited = |f: LoginFacts<'static>| LoginFacts {
+            invitations: &*INV1,
+            invitable_email: true,
+            ..f
+        };
+        let consumed = Ok(P::InvitedJit {
+            invitation: InvitationId::new(u(11)),
+            org: o1,
+        });
+
+        let cases: Vec<(&str, LoginFacts<'_>, Result<LoginPlan, LoginDenied>)> = vec![
+            (
+                "platform idp, domain verified by the inviting org",
+                invited(LoginFacts {
+                    verified_domain_org: Some(o1),
+                    ..facts(platform)
+                }),
+                consumed,
+            ),
+            (
+                "platform idp consumes without jit enabled",
+                invited(LoginFacts {
+                    verified_domain_org: Some(o1),
+                    jit_enabled: false,
+                    ..facts(platform)
+                }),
+                consumed,
+            ),
+            (
+                "platform idp, domain not verified: the invitation is not consumed",
+                invited(LoginFacts {
+                    jit_enabled: true,
+                    ..facts(platform)
+                }),
+                Ok(P::JitPlatform),
+            ),
+            (
+                "platform idp, domain verified by another org",
+                invited(LoginFacts {
+                    verified_domain_org: Some(o2),
+                    ..facts(platform)
+                }),
+                Err(D::NotProvisioned),
+            ),
+            (
+                "the inviting org's own idp needs no verified domain",
+                invited(facts(org_sso(o1))),
+                consumed,
+            ),
+            (
+                "another org's idp never consumes the invitation",
+                invited(LoginFacts {
+                    verified_domain_org: Some(o1),
+                    ..facts(org_sso(o2))
+                }),
+                Err(D::NotProvisioned),
+            ),
+            (
+                "the invitation of the idp's own org is chosen among several",
+                LoginFacts {
+                    invitations: &*INV2,
+                    invitable_email: true,
+                    ..facts(org_sso(o1))
+                },
+                consumed,
+            ),
+            (
+                "email not trusted",
+                invited(LoginFacts {
+                    email_trusted: false,
+                    verified_domain_org: Some(o1),
+                    ..facts(org_sso(o1))
+                }),
+                Err(D::NotProvisioned),
+            ),
+            (
+                "email not asserted verified or not ascii",
+                LoginFacts {
+                    invitations: &*INV1,
+                    invitable_email: false,
+                    verified_domain_org: Some(o1),
+                    ..facts(org_sso(o1))
+                },
+                Err(D::NotProvisioned),
+            ),
+            (
+                "placeholder address",
+                invited(LoginFacts {
+                    email: Some("01hxyz@jit.invalid"),
+                    ..facts(org_sso(o1))
+                }),
+                Err(D::NotProvisioned),
+            ),
+            (
+                "any .invalid address",
+                invited(LoginFacts {
+                    email: Some("dev@corp.invalid"),
+                    ..facts(org_sso(o1))
+                }),
+                Err(D::NotProvisioned),
+            ),
+            (
+                "no email",
+                invited(LoginFacts {
+                    email: None,
+                    ..facts(org_sso(o1))
+                }),
+                Err(D::NotProvisioned),
+            ),
+            (
+                "a linked user is never replaced by an invitation",
+                invited(LoginFacts {
+                    linked_user: Some(LinkedUser {
+                        id: user(7),
+                        status: UserStatus::Active,
+                        home_org: Some(o1),
+                    }),
+                    ..facts(org_sso(o1))
+                }),
+                Ok(P::Existing(user(7))),
+            ),
+            (
+                "the inviting org's policy gates the invited user",
+                invited(LoginFacts {
+                    org_policies: &ENFORCED_P3,
+                    ..facts(org_sso(o1))
+                }),
+                Err(D::PolicyRequiresOtherProvider),
+            ),
+            (
+                "provider gates still apply",
+                invited(LoginFacts {
+                    required_groups: &*STAFF,
+                    ..facts(org_sso(o1))
+                }),
+                Err(D::MissingRequiredGroup),
+            ),
+        ];
+        let wrong: Vec<String> = cases
+            .into_iter()
+            .filter_map(|(name, f, want)| {
+                let got = decide_login(&f);
+                (got != want).then(|| format!("{name}: {got:?}, expected {want:?}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

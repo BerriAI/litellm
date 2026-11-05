@@ -10,3 +10,4 @@ pub mod onboarding;
 pub mod providers;
 pub mod scim;
 pub mod sessions;
+pub mod sso;

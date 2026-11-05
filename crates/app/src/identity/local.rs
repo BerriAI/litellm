@@ -19,7 +19,6 @@ use litellm_domain::authz::Caller;
 use litellm_domain::identity::login::{
     LinkedUser, LoginDenied, LoginFacts, LoginMethod, decide_login, normalize_login_name,
 };
-use litellm_domain::identity::network::{CidrLayers, allowed};
 use litellm_domain::identity::password::{
     DUMMY_PHC, MAX_PASSWORD_CHARS, PasswordRejection, check_password,
 };
@@ -144,16 +143,7 @@ where
     ) -> Result<LoginResult, LoginError> {
         let settings = self.sessions.directory().auth_settings();
         let src = ThrottleSource::of(ctx.client_ip);
-        let permitted = [&settings.ip_allowlist, &settings.login_ip_allowlist]
-            .into_iter()
-            .all(|list| {
-                let layers = CidrLayers {
-                    platform: list.clone(),
-                    ..CidrLayers::default()
-                };
-                allowed(ctx.client_ip, &layers).is_ok()
-            });
-        if !permitted {
+        if !settings.login_permitted(ctx.client_ip) {
             return Err(self
                 .refuse_address(&src, &settings.login_throttle, ctx)
                 .await);
@@ -372,6 +362,8 @@ where
             email: None,
             email_trusted: false,
             verified_domain_org: None,
+            invitations: &[],
+            invitable_email: false,
             allowed_email_domains: &[],
             required_groups: &[],
             groups: &[],

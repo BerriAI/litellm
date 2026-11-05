@@ -358,6 +358,7 @@ async fn keycloak_realm_is_created_and_deleted() {
             client_id: "lgw".to_owned(),
             redirect_uri: Url::parse("http://127.0.0.1:1/cb").unwrap(),
             confidential: false,
+            require_pkce: false,
         })
         .await
         .unwrap();
@@ -397,6 +398,7 @@ async fn browser_completes_keycloak_password_login() {
             client_id: "lgw".to_owned(),
             redirect_uri: redirect.clone(),
             confidential: false,
+            require_pkce: false,
         })
         .await
         .unwrap();

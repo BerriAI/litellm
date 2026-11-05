@@ -1,12 +1,17 @@
 #![deny(warnings)]
 #![forbid(unsafe_code)]
 //! Local-account crypto and breach lookup (§8.21.10): argon2id password hashing and the HIBP
-//! k-anonymity range query; the signed auth and SSO webhook client (§8.21.8).
+//! k-anonymity range query; the signed auth and SSO webhook client (§8.21.8); the OpenID Connect
+//! authorization code flow with its id-token verification (§8.21.4).
 
 mod hibp;
+mod http_bridge;
+mod jwks;
+mod oidc;
 mod password;
 mod webhook;
 
 pub use hibp::HibpClient;
+pub use oidc::{OidcSettings, OpenIdClient};
 pub use password::Argon2Hasher;
 pub use webhook::HttpWebhookClient;
