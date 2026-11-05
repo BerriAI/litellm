@@ -26,6 +26,7 @@ try {
     class: error.constructor.name,
     is_api_error: error instanceof Anthropic.APIError,
     status: error.status ?? null,
+    envelope_type: error.error?.type ?? null,
     type: error.error?.error?.type ?? null,
     code: error.error?.error?.code ?? null,
     message: error.error?.error?.message ?? null,

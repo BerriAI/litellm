@@ -36,6 +36,7 @@ use super::{Fixture, STARTUP, is_step, set, str_field};
 
 const CHAT: &str = "/v1/chat/completions";
 const GROUP: &str = "chat-main";
+const DEFAULT_UPSTREAM_MODEL: &str = "mistral-small-latest";
 const UPSTREAM_KEY: &str = "sk-upstream-test-credential";
 const COMPLETION: &str = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"mistral-small-latest","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#;
 const REQUEST_BODY: &str =
@@ -215,7 +216,7 @@ fn get_request(path: &str, extra: &[(&str, &str)]) -> String {
     format!("{head}\r\n")
 }
 
-fn seed_text(upstream: &str) -> String {
+fn seed_text(upstream: &str, upstream_model: &str) -> String {
     format!(
         r#"
 [[credentials]]
@@ -230,7 +231,7 @@ name = "{GROUP}"
 model_group = "{GROUP}"
 provider = "mistral"
 endpoint = {{ kind = "url", base_url = "{upstream}" }}
-upstream_model = "mistral-small-latest"
+upstream_model = "{upstream_model}"
 credential = "mistral-main"
 "#
     )
@@ -308,13 +309,15 @@ impl Gateway {
             }),
             ..LimitPolicy::default()
         });
-        Gateway::open_with_policy(case, upstream_base, policy, tune).await
+        Gateway::open_with_policy(case, upstream_base, DEFAULT_UPSTREAM_MODEL, policy, tune).await
     }
 
-    /// Starts a server over a fresh database. `policy` is the limit policy of the key.
+    /// Starts a server over a fresh database. `policy` is the limit policy of the key and
+    /// `upstream_model` the model the group `chat-main` serves.
     pub(crate) async fn open_with_policy(
         case: &str,
         upstream_base: &str,
+        upstream_model: &str,
         policy: Option<LimitPolicy>,
         tune: fn(&mut toml::Table),
     ) -> Gateway {
@@ -335,7 +338,7 @@ impl Gateway {
             .unwrap();
         }
         let seed = dist_dir(&format!("{case}_seed")).unwrap().join("seed.toml");
-        std::fs::write(&seed, seed_text(upstream_base)).unwrap();
+        std::fs::write(&seed, seed_text(upstream_base, upstream_model)).unwrap();
         let mut config = fx.config();
         set(&mut config, "seed.path", text(seed.to_str().unwrap()));
         set(

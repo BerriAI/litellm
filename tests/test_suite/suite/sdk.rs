@@ -1,9 +1,9 @@
 //! Gateway error contracts as the official Node SDKs parse them (design §11, plan Task 29).
 //!
-//! Every test first reads the error off the wire, which needs no Node, and then has the SDK
-//! parse the same failure. The SDK half is skipped without `LITELLM_TEST_NETWORK=1` (it installs
-//! the locked packages with `npm ci --ignore-scripts`). The gateway has no upstream: each error
-//! here is raised before a call would leave it.
+//! Each contract has two tests. `*_wire` reads the error off the wire and needs no Node. `*_sdk`
+//! has the official SDK parse the same failure and is skipped without `LITELLM_TEST_NETWORK=1`
+//! (it installs the locked packages with `npm ci --ignore-scripts`). The gateway has no
+//! upstream: each error here is raised before a call would leave it.
 
 use litellm_domain::limits::{Budget, BudgetPeriod, LimitPolicy, RateLimits};
 use litellm_domain::money::Money;
@@ -18,11 +18,12 @@ use crate::server::p3_wiring::{Gateway, Reply, post_request, send, test_key};
 
 const NO_UPSTREAM: &str = "http://127.0.0.1:9/v1";
 const MODEL: &str = "chat-main";
-/// The cost bound of the seeded model group cannot cover its reasoning tokens, so an exhausted
-/// budget is refused as `cost_unbounded` before the budget itself is compared.
-const BUDGET_CODES: [&str; 2] = ["budget_exceeded", "cost_unbounded"];
+const REASONING_MODEL: &str = "mistral-small-latest";
+const NON_REASONING_MODEL: &str = "ministral-3-3b-2512";
 const BOGUS_CONTROL: &str = "x-litellm-bogus-control";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
+const UNBOUNDED_MESSAGE: &str = "reasoning_not_in_cap";
+const BUDGET_MESSAGE: &str = "budget";
 
 fn chat_body() -> String {
     json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": 16})
@@ -44,10 +45,10 @@ fn rpm_policy(rpm: u64) -> LimitPolicy {
     }
 }
 
-fn exhausted_budget() -> LimitPolicy {
+fn hard_budget(limit: Decimal) -> LimitPolicy {
     LimitPolicy {
         budget: Some(Budget {
-            hard_limit: Some(Money::new(Decimal::ZERO)),
+            hard_limit: Some(Money::new(limit)),
             soft_limit: None,
             period: BudgetPeriod::Month,
         }),
@@ -55,8 +56,36 @@ fn exhausted_budget() -> LimitPolicy {
     }
 }
 
-async fn open(case: &str, policy: Option<LimitPolicy>) -> Gateway {
-    Gateway::open_with_policy(case, NO_UPSTREAM, policy, |_| {}).await
+async fn open(case: &str, model: &str, policy: Option<LimitPolicy>) -> Gateway {
+    Gateway::open_with_policy(case, NO_UPSTREAM, model, policy, |_| {}).await
+}
+
+/// The reasoning model's cost bound cannot cover its reasoning tokens, so any hard budget is
+/// refused as `cost_unbounded` (design: an unboundable request is refused with 402).
+async fn cost_unbounded_gateway(case: &str) -> Gateway {
+    open(case, REASONING_MODEL, Some(hard_budget(Decimal::ZERO))).await
+}
+
+/// The bound of one request to the non-reasoning model is its whole context window at the input
+/// price, far above this limit, so the reservation cannot fit the budget.
+async fn budget_exceeded_gateway(case: &str) -> Gateway {
+    open(
+        case,
+        NON_REASONING_MODEL,
+        Some(hard_budget(Decimal::new(1, 3))),
+    )
+    .await
+}
+
+async fn rate_limited_gateway(case: &str) -> Gateway {
+    let gateway = open(case, REASONING_MODEL, Some(rpm_policy(1))).await;
+    let reply = openai_wire(&gateway, gateway.key(), &[]).await;
+    assert_ne!(
+        reply.status, 429,
+        "the first request is admitted: {}",
+        reply.body
+    );
+    gateway
 }
 
 async fn openai_wire(gateway: &Gateway, key: &str, extra: &[(&str, &str)]) -> Reply {
@@ -77,16 +106,6 @@ async fn anthropic_wire(gateway: &Gateway, key: &str, extra: &[(&str, &str)]) ->
     .await
 }
 
-/// Spends the single request a key limited to one per minute has.
-async fn spend_the_only_request(gateway: &Gateway) {
-    let reply = openai_wire(gateway, gateway.key(), &[]).await;
-    assert_ne!(
-        reply.status, 429,
-        "the first request is admitted: {}",
-        reply.body
-    );
-}
-
 fn assert_openai_wire(reply: &Reply, status: u16, error_type: &str, code: &str) {
     let body = reply.json();
     assert_eq!(reply.status, status, "{}", reply.body);
@@ -99,6 +118,11 @@ fn assert_anthropic_wire(reply: &Reply, status: u16, error_type: &str) {
     assert_eq!(reply.status, status, "{}", reply.body);
     assert_eq!(body["type"], "error", "{body}");
     assert_eq!(body["error"]["type"], error_type, "{body}");
+}
+
+fn assert_message_contains(message: &Value, needle: &str) {
+    let text = message.as_str().unwrap_or_default();
+    assert!(text.contains(needle), "`{text}` lacks `{needle}`");
 }
 
 fn retry_after_ms(reply: &Reply) -> u64 {
@@ -123,28 +147,53 @@ fn sdk_report(
     Some(sdk::run_case(script, &base, &SecretValue::new(key), &args).unwrap())
 }
 
+fn model_args() -> Value {
+    json!({"model": MODEL})
+}
+
+/// The SDK saw a positive `retry-after-ms` and an integer `Retry-After` (ADR-010 F10).
 fn assert_retry_headers(report: &Value) {
     let millis: u64 = report["retry_after_ms"]
         .as_str()
         .and_then(|value| value.parse().ok())
         .unwrap_or_else(|| panic!("the SDK saw no retry-after-ms: {report}"));
     assert!(millis > 0, "{report}");
-    let seconds: u64 = report["retry_after"]
-        .as_str()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or_else(|| panic!("the SDK saw no retry-after: {report}"));
-    assert_eq!(seconds, millis.div_ceil(1_000), "{report}");
+    assert!(
+        report["retry_after"]
+            .as_str()
+            .is_some_and(|value| value.parse::<u64>().is_ok()),
+        "the SDK saw no integer retry-after: {report}"
+    );
+}
+
+fn assert_openai_report(report: &Value, class: &str, status: u16, error_type: &str, code: &str) {
+    assert_eq!(report["class"], class, "{report}");
+    assert_eq!(report["status"], status, "{report}");
+    assert_eq!(report["type"], error_type, "{report}");
+    assert_eq!(report["code"], code, "{report}");
+}
+
+fn assert_anthropic_report(report: &Value, class: &str, status: u16, error_type: &str) {
+    assert_eq!(report["class"], class, "{report}");
+    assert_eq!(report["status"], status, "{report}");
+    assert_eq!(report["envelope_type"], "error", "{report}");
+    assert_eq!(report["type"], error_type, "{report}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn errors_openai_rate_limit_wire() {
+    let gateway = rate_limited_gateway("sdk_openai_rate_limit_wire").await;
+    let wire = openai_wire(&gateway, gateway.key(), &[]).await;
+    assert_openai_wire(&wire, 429, "rate_limit_error", "rate_limited");
+    assert!(retry_after_ms(&wire) > 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn errors_openai_rate_limit_parsed() {
-    let gateway = open("sdk_openai_rate_limit", Some(rpm_policy(1))).await;
-    spend_the_only_request(&gateway).await;
-    let wire = openai_wire(&gateway, gateway.key(), &[]).await;
-    assert_openai_wire(&wire, 429, "rate_limit_error", "rate_limited");
-    assert!(retry_after_ms(&wire) > 0);
-    let args = json!({"model": MODEL});
+    let gateway = rate_limited_gateway("sdk_openai_rate_limit").await;
+    let args = model_args();
     let Some(report) = sdk_report(
         "sdk::errors_openai_rate_limit_parsed",
         "errors_openai",
@@ -154,27 +203,32 @@ async fn errors_openai_rate_limit_parsed() {
     ) else {
         return;
     };
-    assert_eq!(report["class"], "RateLimitError", "{report}");
-    assert_eq!(report["status"], 429, "{report}");
-    assert_eq!(report["type"], "rate_limit_error", "{report}");
-    assert_eq!(report["code"], "rate_limited", "{report}");
+    assert_openai_report(
+        &report,
+        "RateLimitError",
+        429,
+        "rate_limit_error",
+        "rate_limited",
+    );
     assert_retry_headers(&report);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
-async fn errors_openai_budget_402() {
-    let gateway = open("sdk_openai_budget", Some(exhausted_budget())).await;
+async fn errors_openai_cost_unbounded_402_wire() {
+    let gateway = cost_unbounded_gateway("sdk_openai_unbounded_wire").await;
     let wire = openai_wire(&gateway, gateway.key(), &[]).await;
-    let code = wire.json()["error"]["code"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    assert!(BUDGET_CODES.contains(&code.as_str()), "{}", wire.body);
-    assert_openai_wire(&wire, 402, "insufficient_quota", &code);
-    let args = json!({"model": MODEL});
+    assert_openai_wire(&wire, 402, "insufficient_quota", "cost_unbounded");
+    assert_message_contains(&wire.json()["error"]["message"], UNBOUNDED_MESSAGE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn errors_openai_cost_unbounded_402() {
+    let gateway = cost_unbounded_gateway("sdk_openai_unbounded").await;
+    let args = model_args();
     let Some(report) = sdk_report(
-        "sdk::errors_openai_budget_402",
+        "sdk::errors_openai_cost_unbounded_402",
         "errors_openai",
         &gateway,
         gateway.key(),
@@ -182,45 +236,98 @@ async fn errors_openai_budget_402() {
     ) else {
         return;
     };
+    assert_openai_report(
+        &report,
+        "APIError",
+        402,
+        "insufficient_quota",
+        "cost_unbounded",
+    );
     assert_eq!(report["is_api_error"], true, "{report}");
-    assert_eq!(report["status"], 402, "{report}");
-    assert_eq!(report["type"], "insufficient_quota", "{report}");
-    assert_eq!(report["code"], code.as_str(), "{report}");
+    assert_message_contains(&report["message"], UNBOUNDED_MESSAGE);
     assert!(report["retry_after_ms"].is_null(), "{report}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
-async fn errors_openai_auth_401() {
-    let gateway = open("sdk_openai_auth", None).await;
-    let wrong_key = test_key();
-    let wire = openai_wire(&gateway, &wrong_key, &[]).await;
-    assert_openai_wire(&wire, 401, "authentication_error", "unauthenticated");
-    let args = json!({"model": MODEL});
+async fn errors_openai_budget_exceeded_402_wire() {
+    let gateway = budget_exceeded_gateway("sdk_openai_budget_wire").await;
+    let wire = openai_wire(&gateway, gateway.key(), &[]).await;
+    assert_openai_wire(&wire, 402, "insufficient_quota", "budget_exceeded");
+    assert_message_contains(&wire.json()["error"]["message"], BUDGET_MESSAGE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn errors_openai_budget_exceeded_402() {
+    let gateway = budget_exceeded_gateway("sdk_openai_budget").await;
+    let args = model_args();
     let Some(report) = sdk_report(
-        "sdk::errors_openai_auth_401",
+        "sdk::errors_openai_budget_exceeded_402",
         "errors_openai",
         &gateway,
-        &wrong_key,
+        gateway.key(),
         args,
     ) else {
         return;
     };
-    assert_eq!(report["class"], "AuthenticationError", "{report}");
-    assert_eq!(report["status"], 401, "{report}");
-    assert_eq!(report["type"], "authentication_error", "{report}");
-    assert_eq!(report["code"], "unauthenticated", "{report}");
+    assert_openai_report(
+        &report,
+        "APIError",
+        402,
+        "insufficient_quota",
+        "budget_exceeded",
+    );
+    assert_eq!(report["is_api_error"], true, "{report}");
+    assert_message_contains(&report["message"], BUDGET_MESSAGE);
+    assert!(report["retry_after_ms"].is_null(), "{report}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn errors_openai_auth_401_wire() {
+    let gateway = open("sdk_openai_auth_wire", REASONING_MODEL, None).await;
+    let wire = openai_wire(&gateway, &test_key(), &[]).await;
+    assert_openai_wire(&wire, 401, "authentication_error", "unauthenticated");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn errors_openai_auth_401() {
+    let gateway = open("sdk_openai_auth", REASONING_MODEL, None).await;
+    let args = model_args();
+    let Some(report) = sdk_report(
+        "sdk::errors_openai_auth_401",
+        "errors_openai",
+        &gateway,
+        &test_key(),
+        args,
+    ) else {
+        return;
+    };
+    assert_openai_report(
+        &report,
+        "AuthenticationError",
+        401,
+        "authentication_error",
+        "unauthenticated",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn errors_anthropic_rate_limit_wire() {
+    let gateway = rate_limited_gateway("sdk_anthropic_rate_limit_wire").await;
+    let wire = anthropic_wire(&gateway, gateway.key(), &[]).await;
+    assert_anthropic_wire(&wire, 429, "rate_limit_error");
+    assert!(retry_after_ms(&wire) > 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn errors_anthropic_rate_limit_parsed() {
-    let gateway = open("sdk_anthropic_rate_limit", Some(rpm_policy(1))).await;
-    spend_the_only_request(&gateway).await;
-    let wire = anthropic_wire(&gateway, gateway.key(), &[]).await;
-    assert_anthropic_wire(&wire, 429, "rate_limit_error");
-    assert!(retry_after_ms(&wire) > 0);
-    let args = json!({"model": MODEL});
+    let gateway = rate_limited_gateway("sdk_anthropic_rate_limit").await;
+    let args = model_args();
     let Some(report) = sdk_report(
         "sdk::errors_anthropic_rate_limit_parsed",
         "errors_anthropic",
@@ -230,21 +337,26 @@ async fn errors_anthropic_rate_limit_parsed() {
     ) else {
         return;
     };
-    assert_eq!(report["class"], "RateLimitError", "{report}");
-    assert_eq!(report["status"], 429, "{report}");
-    assert_eq!(report["type"], "rate_limit_error", "{report}");
+    assert_anthropic_report(&report, "RateLimitError", 429, "rate_limit_error");
     assert_retry_headers(&report);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
-async fn errors_anthropic_billing_402() {
-    let gateway = open("sdk_anthropic_billing", Some(exhausted_budget())).await;
+async fn errors_anthropic_billing_cost_unbounded_402_wire() {
+    let gateway = cost_unbounded_gateway("sdk_anthropic_unbounded_wire").await;
     let wire = anthropic_wire(&gateway, gateway.key(), &[]).await;
     assert_anthropic_wire(&wire, 402, "billing_error");
-    let args = json!({"model": MODEL});
+    assert_message_contains(&wire.json()["error"]["message"], UNBOUNDED_MESSAGE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn errors_anthropic_billing_cost_unbounded_402() {
+    let gateway = cost_unbounded_gateway("sdk_anthropic_unbounded").await;
+    let args = model_args();
     let Some(report) = sdk_report(
-        "sdk::errors_anthropic_billing_402",
+        "sdk::errors_anthropic_billing_cost_unbounded_402",
         "errors_anthropic",
         &gateway,
         gateway.key(),
@@ -252,21 +364,57 @@ async fn errors_anthropic_billing_402() {
     ) else {
         return;
     };
+    assert_anthropic_report(&report, "APIError", 402, "billing_error");
     assert_eq!(report["is_api_error"], true, "{report}");
-    assert_eq!(report["status"], 402, "{report}");
-    assert_eq!(report["type"], "billing_error", "{report}");
+    assert_message_contains(&report["message"], UNBOUNDED_MESSAGE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn errors_anthropic_billing_budget_exceeded_402_wire() {
+    let gateway = budget_exceeded_gateway("sdk_anthropic_budget_wire").await;
+    let wire = anthropic_wire(&gateway, gateway.key(), &[]).await;
+    assert_anthropic_wire(&wire, 402, "billing_error");
+    assert_message_contains(&wire.json()["error"]["message"], BUDGET_MESSAGE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn errors_anthropic_billing_budget_exceeded_402() {
+    let gateway = budget_exceeded_gateway("sdk_anthropic_budget").await;
+    let args = model_args();
+    let Some(report) = sdk_report(
+        "sdk::errors_anthropic_billing_budget_exceeded_402",
+        "errors_anthropic",
+        &gateway,
+        gateway.key(),
+        args,
+    ) else {
+        return;
+    };
+    assert_anthropic_report(&report, "APIError", 402, "billing_error");
+    assert_eq!(report["is_api_error"], true, "{report}");
+    assert_message_contains(&report["message"], BUDGET_MESSAGE);
+}
+
+/// The Anthropic error envelope has no `param`, so only its message names the control.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn errors_invalid_control_400_names_param_wire() {
+    let gateway = open("sdk_invalid_control_wire", REASONING_MODEL, None).await;
+    let extra = [(BOGUS_CONTROL, "1")];
+    let wire = openai_wire(&gateway, gateway.key(), &extra).await;
+    assert_openai_wire(&wire, 400, "invalid_request_error", "invalid_control");
+    assert_eq!(wire.json()["error"]["param"], BOGUS_CONTROL);
+    let anthropic = anthropic_wire(&gateway, gateway.key(), &extra).await;
+    assert_anthropic_wire(&anthropic, 400, "invalid_request_error");
+    assert_message_contains(&anthropic.json()["error"]["message"], BOGUS_CONTROL);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial(pg_heavy)]
 async fn errors_invalid_control_400_names_param() {
-    let gateway = open("sdk_invalid_control", None).await;
-    let extra = [(BOGUS_CONTROL, "1")];
-    let wire = openai_wire(&gateway, gateway.key(), &extra).await;
-    assert_openai_wire(&wire, 400, "invalid_request_error", "invalid_control");
-    assert_eq!(wire.json()["error"]["param"], BOGUS_CONTROL);
-    let anthropic_wire = anthropic_wire(&gateway, gateway.key(), &extra).await;
-    assert_anthropic_wire(&anthropic_wire, 400, "invalid_request_error");
+    let gateway = open("sdk_invalid_control", REASONING_MODEL, None).await;
     let args = json!({"model": MODEL, "headers": {BOGUS_CONTROL: "1"}});
     let Some(openai) = sdk_report(
         "sdk::errors_invalid_control_400_names_param",
@@ -277,12 +425,14 @@ async fn errors_invalid_control_400_names_param() {
     ) else {
         return;
     };
-    assert_eq!(openai["class"], "BadRequestError", "{openai}");
-    assert_eq!(openai["status"], 400, "{openai}");
-    assert_eq!(openai["type"], "invalid_request_error", "{openai}");
-    assert_eq!(openai["code"], "invalid_control", "{openai}");
+    assert_openai_report(
+        &openai,
+        "BadRequestError",
+        400,
+        "invalid_request_error",
+        "invalid_control",
+    );
     assert_eq!(openai["param"], BOGUS_CONTROL, "{openai}");
-
     let Some(anthropic) = sdk_report(
         "sdk::errors_invalid_control_400_names_param",
         "errors_anthropic",
@@ -292,9 +442,6 @@ async fn errors_invalid_control_400_names_param() {
     ) else {
         return;
     };
-    assert_eq!(anthropic["class"], "BadRequestError", "{anthropic}");
-    assert_eq!(anthropic["status"], 400, "{anthropic}");
-    assert_eq!(anthropic["type"], "invalid_request_error", "{anthropic}");
-    let message = anthropic["message"].as_str().unwrap_or_default();
-    assert!(message.contains(BOGUS_CONTROL), "{anthropic}");
+    assert_anthropic_report(&anthropic, "BadRequestError", 400, "invalid_request_error");
+    assert_message_contains(&anthropic["message"], BOGUS_CONTROL);
 }
