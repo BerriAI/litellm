@@ -42,6 +42,7 @@ use litellm_test_suite::redis::TestRedis;
 use litellm_test_suite::webhook_peer::{Reply, WebhookPeer};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
 use crate::app::keys::{Fx, TestClock, fixture};
@@ -51,12 +52,12 @@ use crate::support::bounded;
 
 const DAY: SignedDuration = SignedDuration::from_hours(24);
 
-type Sess = Sessions<PgLoginRepo, RedisSessionStore, TestClock, PgIdentityRepo>;
-type Orchestrator<W> =
+pub(super) type Sess = Sessions<PgLoginRepo, RedisSessionStore, TestClock, PgIdentityRepo>;
+pub(super) type Orchestrator<W> =
     LoginOrchestrator<PgLoginRepo, RedisSessionStore, TestClock, PgIdentityRepo, UlidGen, W>;
-type Outcome = Result<IssuedSession, LoginFailure>;
+pub(super) type Outcome = Result<IssuedSession, LoginFailure>;
 
-fn ctx() -> RequestContext {
+pub(super) fn ctx() -> RequestContext {
     RequestContext {
         peer: IpAddr::from([10, 0, 0, 2]),
         client_ip: IpAddr::from([203, 0, 113, 9]),
@@ -68,7 +69,7 @@ fn ctx() -> RequestContext {
     }
 }
 
-fn audit() -> AuditEntry {
+pub(super) fn audit() -> AuditEntry {
     AuditEntry {
         id: EventId::new(Ulid::new()),
         actor_kind: AuditActorKind::System,
@@ -76,7 +77,7 @@ fn audit() -> AuditEntry {
     }
 }
 
-fn assertion(
+pub(super) fn assertion(
     provider: IdentityProviderId,
     subject: &str,
     email: &str,
@@ -95,7 +96,7 @@ fn assertion(
     }
 }
 
-fn oidc_config(extra: Value) -> Value {
+pub(super) fn oidc_config(extra: Value) -> Value {
     let mut config = json!({
         "template": "generic", "issuer": "https://idp.example.test", "client_id": "cid",
         "scopes": ["openid", "email"], "email_trust": "verified_claim",
@@ -106,7 +107,7 @@ fn oidc_config(extra: Value) -> Value {
     config
 }
 
-fn denied(reason: LoginDenied) -> LoginFailure {
+pub(super) fn denied(reason: LoginDenied) -> LoginFailure {
     LoginFailure::Denied(reason)
 }
 
@@ -132,20 +133,21 @@ impl SsoWebhookClient for Groups {
     }
 }
 
-struct Rig<W> {
-    fx: Fx,
-    _redis: TestRedis,
-    repo: PgIdentityRepo,
-    directory: IdentityDirectory<PgIdentityRepo>,
-    sessions: Arc<Sess>,
-    login: Orchestrator<W>,
-    keys: TestKeys,
-    service: LicenseService<PgLicenseRepo, Ed25519Verifier, UlidGen>,
-    evaluator: LicenseEvaluator<PgLicenseRepo, Ed25519Verifier>,
+pub(super) struct Rig<W> {
+    pub(super) fx: Fx,
+    pub(super) _redis: TestRedis,
+    pub(super) repo: PgIdentityRepo,
+    pub(super) directory: IdentityDirectory<PgIdentityRepo>,
+    pub(super) sessions: Arc<Sess>,
+    pub(super) login: Orchestrator<W>,
+    pub(super) keys: TestKeys,
+    pub(super) service: LicenseService<PgLicenseRepo, Ed25519Verifier, UlidGen>,
+    pub(super) evaluator: LicenseEvaluator<PgLicenseRepo, Ed25519Verifier>,
+    pub(super) license: LicenseHandle,
 }
 
 impl<W: SsoWebhookClient> Rig<W> {
-    async fn new(case: &str, webhook: W) -> Rig<W> {
+    pub(super) async fn new(case: &str, webhook: W) -> Rig<W> {
         let fx = fixture(case).await;
         let redis = TestRedis::new(case).unwrap();
         let repo = PgIdentityRepo::new(&fx.h.pools);
@@ -170,7 +172,7 @@ impl<W: SsoWebhookClient> Rig<W> {
             Arc::new(GateCounters::default()),
             UlidGen,
         );
-        let login = LoginOrchestrator::new(Arc::clone(&sessions), handle, UlidGen, webhook);
+        let login = LoginOrchestrator::new(Arc::clone(&sessions), handle.clone(), UlidGen, webhook);
         Rig {
             fx,
             _redis: redis,
@@ -181,18 +183,19 @@ impl<W: SsoWebhookClient> Rig<W> {
             keys,
             service,
             evaluator,
+            license: handle,
         }
     }
 
-    fn org(&self) -> OrgId {
+    pub(super) fn org(&self) -> OrgId {
         self.fx.org
     }
 
-    fn team(&self) -> TeamId {
+    pub(super) fn team(&self) -> TeamId {
         self.fx.team
     }
 
-    async fn provider(
+    pub(super) async fn provider(
         &self,
         owner: Option<OrgId>,
         kind: ProviderKind,
@@ -227,7 +230,7 @@ impl<W: SsoWebhookClient> Rig<W> {
         id
     }
 
-    async fn platform_oidc(&self) -> IdentityProviderId {
+    pub(super) async fn platform_oidc(&self) -> IdentityProviderId {
         self.provider(
             None,
             ProviderKind::Oidc,
@@ -237,7 +240,7 @@ impl<W: SsoWebhookClient> Rig<W> {
         .await
     }
 
-    async fn org_oidc(&self, extra: Value, max_role: Role) -> IdentityProviderId {
+    pub(super) async fn org_oidc(&self, extra: Value, max_role: Role) -> IdentityProviderId {
         self.provider(
             Some(self.org()),
             ProviderKind::Oidc,
@@ -247,7 +250,7 @@ impl<W: SsoWebhookClient> Rig<W> {
         .await
     }
 
-    async fn map(
+    pub(super) async fn map(
         &self,
         provider: IdentityProviderId,
         group: &str,
@@ -269,7 +272,7 @@ impl<W: SsoWebhookClient> Rig<W> {
         self.directory.reload().await.unwrap();
     }
 
-    async fn verify_domain(&self, domain: &str, org: OrgId) {
+    pub(super) async fn verify_domain(&self, domain: &str, org: OrgId) {
         sqlx::query!(
             "INSERT INTO org_email_domains (id, domain, org_id, status, challenge_token)
              VALUES ($1, $2, $3, 'verified', 'token')",
@@ -282,7 +285,7 @@ impl<W: SsoWebhookClient> Rig<W> {
         .unwrap();
     }
 
-    async fn pending_domain(&self, domain: &str, org: OrgId) {
+    pub(super) async fn pending_domain(&self, domain: &str, org: OrgId) {
         sqlx::query!(
             "INSERT INTO org_email_domains (id, domain, org_id, status, challenge_token)
              VALUES ($1, $2, $3, 'pending', 'token')",
@@ -296,7 +299,7 @@ impl<W: SsoWebhookClient> Rig<W> {
     }
 
     /// Links `user` to `provider` under `subject`.
-    async fn link(&self, user: UserId, provider: IdentityProviderId, subject: &str) {
+    pub(super) async fn link(&self, user: UserId, provider: IdentityProviderId, subject: &str) {
         sqlx::query!(
             "INSERT INTO user_identities (id, user_id, provider_id, subject, channel, linked_by)
              VALUES ($1, $2, $3, $4, 'platform_oidc', 'test')",
@@ -310,22 +313,25 @@ impl<W: SsoWebhookClient> Rig<W> {
         .unwrap();
     }
 
-    async fn complete(&self, a: VerifiedAssertion) -> Outcome {
+    pub(super) async fn complete(&self, a: VerifiedAssertion) -> Outcome {
         self.login.complete(a, &ctx()).await
     }
 
-    async fn ok(&self, a: VerifiedAssertion) -> IssuedSession {
+    pub(super) async fn ok(&self, a: VerifiedAssertion) -> IssuedSession {
         self.complete(a).await.unwrap()
     }
 
-    async fn authenticate(&self, s: &IssuedSession) -> Result<Vec<RoleGrant>, AuthError> {
+    pub(super) async fn authenticate(
+        &self,
+        s: &IssuedSession,
+    ) -> Result<Vec<RoleGrant>, AuthError> {
         self.sessions
             .authenticate(&s.session_id, None, None, false, &ctx())
             .await
             .map(|actor| actor.subject.grants)
     }
 
-    async fn user_id(&self, email: &str) -> UserId {
+    pub(super) async fn user_id(&self, email: &str) -> UserId {
         let id = sqlx::query_scalar!(
             "SELECT id FROM users WHERE lower(email) = $1 AND deleted_at IS NULL",
             email
@@ -336,35 +342,35 @@ impl<W: SsoWebhookClient> Rig<W> {
         UserId::new(Ulid::from(id))
     }
 
-    async fn users(&self) -> i64 {
+    pub(super) async fn users(&self) -> i64 {
         sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM users WHERE deleted_at IS NULL"#)
             .fetch_one(&self.fx.h.pool)
             .await
             .unwrap()
     }
 
-    async fn identities(&self) -> i64 {
+    pub(super) async fn identities(&self) -> i64 {
         sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM user_identities"#)
             .fetch_one(&self.fx.h.pool)
             .await
             .unwrap()
     }
 
-    async fn usage(&self, name: &str) -> i64 {
+    pub(super) async fn usage(&self, name: &str) -> i64 {
         sqlx::query_scalar!("SELECT value FROM license_usage WHERE name = $1", name)
             .fetch_one(&self.fx.h.pool)
             .await
             .unwrap()
     }
 
-    async fn license_events(&self) -> i64 {
+    pub(super) async fn license_events(&self) -> i64 {
         sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM event_outbox WHERE kind = 'license'"#)
             .fetch_one(&self.fx.h.pool)
             .await
             .unwrap()
     }
 
-    async fn audits(&self, action: &str) -> i64 {
+    pub(super) async fn audits(&self, action: &str) -> i64 {
         sqlx::query_scalar!(
             r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = $1"#,
             action
@@ -374,7 +380,7 @@ impl<W: SsoWebhookClient> Rig<W> {
         .unwrap()
     }
 
-    async fn memberships(&self, user: UserId) -> Vec<(String, Option<Ulid>, bool)> {
+    pub(super) async fn memberships(&self, user: UserId) -> Vec<(String, Option<Ulid>, bool)> {
         sqlx::query!(
             r#"SELECT role, team_id, (granted_by_provider_id IS NOT NULL) AS "by_provider!"
                  FROM memberships WHERE user_id = $1 ORDER BY id"#,
@@ -388,7 +394,7 @@ impl<W: SsoWebhookClient> Rig<W> {
         .collect()
     }
 
-    async fn platform_role(&self, user: UserId) -> Option<String> {
+    pub(super) async fn platform_role(&self, user: UserId) -> Option<String> {
         sqlx::query_scalar!(
             "SELECT platform_role FROM users WHERE id = $1",
             to_uuid(user.ulid())
@@ -398,7 +404,7 @@ impl<W: SsoWebhookClient> Rig<W> {
         .unwrap()
     }
 
-    async fn pg_now(&self) -> Timestamp {
+    pub(super) async fn pg_now(&self) -> Timestamp {
         let us = sqlx::query_scalar!(
             r#"SELECT (extract(epoch from transaction_timestamp()) * 1000000)::bigint AS "us!""#
         )
@@ -408,11 +414,12 @@ impl<W: SsoWebhookClient> Rig<W> {
         ts_from_micros(us).unwrap()
     }
 
-    async fn grant(&self, features: &[&str], limits: Value) {
+    pub(super) async fn grant(&self, features: &[&str], limits: Value) -> LicenseId {
         let now = self.pg_now().await;
+        let id = LicenseId::new(Ulid::new());
         let key = self.keys.key("lic-test-a").unwrap();
         let payload = serde_json::to_vec(&json!({
-            "license_id": LicenseId::new(Ulid::new()).to_string(),
+            "license_id": id.to_string(),
             "licensee": {"name": "Example Licensee", "contact": "ops@example.invalid"},
             "issued_at": (now - DAY).to_string(),
             "not_before": (now - DAY * 200).to_string(),
@@ -428,10 +435,11 @@ impl<W: SsoWebhookClient> Rig<W> {
             .await
             .unwrap();
         self.evaluator.evaluate_once().await.unwrap();
+        id
     }
 }
 
-async fn rig(case: &str) -> Rig<NoSsoWebhook> {
+pub(super) async fn rig(case: &str) -> Rig<NoSsoWebhook> {
     Rig::new(case, NoSsoWebhook).await
 }
 
@@ -1365,6 +1373,491 @@ async fn shadow_sso_webhook_is_not_called_and_enriches_nothing() {
         let sam = rig.user_id("sam@example.test").await;
         assert!(rig.memberships(sam).await.is_empty(), "no group was added");
         assert!(peer.calls().is_empty(), "a shadow webhook is not called");
+    })
+    .await;
+}
+
+impl<W: SsoWebhookClient> Rig<W> {
+    /// Inserts a pending invitation the way `invite` stores it. `seconds` is the time left until
+    /// it expires, negative for one that already expired.
+    pub(super) async fn invite(
+        &self,
+        email: &str,
+        org: OrgId,
+        team: Option<TeamId>,
+        role: &str,
+        seconds: i64,
+    ) -> Ulid {
+        let id = Ulid::new();
+        let token_hash = Sha256::digest(id.to_string()).to_vec();
+        sqlx::query!(
+            "INSERT INTO invitations (id, org_id, team_id, email, role, token_sha256, expires_at, created_by)
+             VALUES ($1, $2, $3, $4, $5, $6, now() + $7::bigint * interval '1 second', 'test')",
+            to_uuid(id),
+            to_uuid(org.ulid()),
+            team.map(|t| to_uuid(t.ulid())),
+            email,
+            role,
+            token_hash,
+            seconds
+        )
+        .execute(&self.fx.h.pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    pub(super) async fn revoke_invitation(&self, id: Ulid) {
+        sqlx::query!(
+            "UPDATE invitations SET revoked_at = now() WHERE id = $1",
+            to_uuid(id)
+        )
+        .execute(&self.fx.h.pool)
+        .await
+        .unwrap();
+    }
+
+    pub(super) async fn accepted(&self, id: Ulid) -> bool {
+        sqlx::query_scalar!(
+            r#"SELECT accepted_at IS NOT NULL AS "accepted!" FROM invitations WHERE id = $1"#,
+            to_uuid(id)
+        )
+        .fetch_one(&self.fx.h.pool)
+        .await
+        .unwrap()
+    }
+
+    pub(super) async fn home_org(&self, user: UserId) -> Option<Ulid> {
+        sqlx::query_scalar!(
+            "SELECT home_org_id FROM users WHERE id = $1",
+            to_uuid(user.ulid())
+        )
+        .fetch_one(&self.fx.h.pool)
+        .await
+        .unwrap()
+        .map(Ulid::from)
+    }
+
+    pub(super) async fn user_id_by_subject(&self, subject: &str) -> UserId {
+        let id = sqlx::query_scalar!(
+            "SELECT user_id FROM user_identities WHERE subject = $1",
+            subject
+        )
+        .fetch_one(&self.fx.h.pool)
+        .await
+        .unwrap();
+        UserId::new(Ulid::from(id))
+    }
+
+    pub(super) async fn users_with_email(&self, email: &str) -> i64 {
+        sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM users WHERE lower(email) = $1 AND deleted_at IS NULL"#,
+            email
+        )
+        .fetch_one(&self.fx.h.pool)
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn first_sso_login_of_an_invited_address_creates_the_invited_member() {
+    bounded(async {
+        let rig = rig("login_invited_first").await;
+        let team = rig.team();
+        let org_provider = rig.org_oidc(json!({}), Role::OrgAdmin).await;
+        let invitation = rig
+            .invite(
+                "new.member@acme.test",
+                rig.org(),
+                Some(team),
+                "member",
+                3600,
+            )
+            .await;
+        let counted = rig.usage("users").await;
+        let idp_counted = rig.usage("idp_users").await;
+        let users = rig.users().await;
+
+        let session = rig
+            .ok(assertion(
+                org_provider,
+                "sub-new",
+                "New.Member@Acme.test",
+                true,
+                &[],
+            ))
+            .await;
+
+        let member = rig.user_id("new.member@acme.test").await;
+        assert_eq!(rig.users().await, users + 1);
+        assert!(rig.accepted(invitation).await, "the invitation is consumed");
+        assert_eq!(rig.home_org(member).await, Some(rig.org().ulid()));
+        assert_eq!(
+            rig.memberships(member).await,
+            vec![("member".to_owned(), Some(team.ulid()), false)],
+            "the invited role, not provider-granted"
+        );
+        assert_eq!(rig.identities().await, 1, "the subject is linked");
+        assert_eq!(rig.usage("users").await, counted + 1);
+        assert_eq!(
+            rig.usage("idp_users").await,
+            idp_counted + 1,
+            "an organization IdP user is a controlled user"
+        );
+        assert_eq!(rig.audits("identity.login_invited").await, 1);
+        let grants = rig.authenticate(&session).await.unwrap();
+        assert!(grants.contains(&RoleGrant {
+            role: Role::Member,
+            scope: RoleScope::Team(team)
+        }));
+
+        let again = rig
+            .ok(assertion(
+                org_provider,
+                "sub-new",
+                "other@acme.test",
+                false,
+                &[],
+            ))
+            .await;
+        assert!(rig.authenticate(&again).await.is_ok());
+        assert_eq!(
+            rig.users().await,
+            users + 1,
+            "the second login links nothing new"
+        );
+        assert_eq!(rig.audits("identity.login_invited").await, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn platform_idp_consumes_an_invitation_only_for_a_verified_domain_of_the_inviting_org() {
+    bounded(async {
+        let rig = rig("login_invited_platform").await;
+        let provider = rig.platform_oidc().await;
+        let invitation = rig
+            .invite("lee@acme.test", rig.org(), None, "org_admin", 3600)
+            .await;
+
+        let unverified_domain = rig
+            .ok(assertion(provider, "s-lee", "lee@acme.test", true, &[]))
+            .await;
+        let lee = rig.user_id("lee@acme.test").await;
+        assert!(rig.authenticate(&unverified_domain).await.is_ok());
+        assert!(
+            !rig.accepted(invitation).await,
+            "no verified domain, no match"
+        );
+        assert!(rig.memberships(lee).await.is_empty());
+        assert_eq!(rig.home_org(lee).await, None);
+
+        rig.pending_domain("beta.test", rig.org()).await;
+        let pending = rig
+            .invite("kim@beta.test", rig.org(), None, "org_admin", 3600)
+            .await;
+        rig.ok(assertion(provider, "s-kim", "kim@beta.test", true, &[]))
+            .await;
+        assert!(
+            !rig.accepted(pending).await,
+            "a pending claim does not vouch"
+        );
+
+        rig.verify_domain("gamma.test", rig.org()).await;
+        let vouched = rig
+            .invite("zoe@gamma.test", rig.org(), None, "org_admin", 3600)
+            .await;
+        rig.ok(assertion(provider, "s-zoe", "zoe@gamma.test", true, &[]))
+            .await;
+        let zoe = rig.user_id("zoe@gamma.test").await;
+        assert!(rig.accepted(vouched).await);
+        assert_eq!(rig.home_org(zoe).await, Some(rig.org().ulid()));
+        assert_eq!(
+            rig.memberships(zoe).await,
+            vec![("org_admin".to_owned(), None, false)]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_unverified_or_untrusted_email_never_consumes_an_invitation() {
+    bounded(async {
+        let rig = rig("login_invited_untrusted").await;
+        let org_provider = rig.org_oidc(json!({}), Role::OrgAdmin).await;
+        let platform = rig.platform_oidc().await;
+        rig.verify_domain("acme.test", rig.org()).await;
+        let mut ids = Vec::new();
+        for name in ["a", "b", "c", "d"] {
+            ids.push(
+                rig.invite(
+                    &format!("{name}@acme.test"),
+                    rig.org(),
+                    None,
+                    "org_admin",
+                    3600,
+                )
+                .await,
+            );
+        }
+
+        let denied_unverified = rig
+            .complete(assertion(org_provider, "s-a", "a@acme.test", false, &[]))
+            .await;
+        let no_flag = VerifiedAssertion {
+            email_verified: None,
+            ..assertion(org_provider, "s-b", "b@acme.test", true, &[])
+        };
+        let denied_unknown = rig.complete(no_flag).await;
+        let platform_unverified = rig
+            .ok(assertion(platform, "s-c", "c@acme.test", false, &[]))
+            .await;
+
+        assert_eq!(denied_unverified, Err(denied(LoginDenied::EmailUntrusted)));
+        assert_eq!(denied_unknown, Err(denied(LoginDenied::EmailUntrusted)));
+        assert!(rig.authenticate(&platform_unverified).await.is_ok());
+        for id in &ids {
+            assert!(!rig.accepted(*id).await);
+        }
+        let c = rig.user_id_by_subject("s-c").await;
+        assert!(
+            rig.memberships(c).await.is_empty() && rig.home_org(c).await.is_none(),
+            "the untrusted login got a role-less platform user, not the invitation"
+        );
+        assert_eq!(
+            rig.users_with_email("c@acme.test").await,
+            0,
+            "the placeholder e-mail replaces the unverified address"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn expired_revoked_and_foreign_invitations_do_not_match() {
+    bounded(async {
+        let rig = rig("login_invited_not_pending").await;
+        let provider = rig.org_oidc(json!({}), Role::OrgAdmin).await;
+        rig.verify_domain("acme.test", rig.org()).await;
+        let expired = rig
+            .invite("old@acme.test", rig.org(), None, "org_admin", -60)
+            .await;
+        let revoked = rig
+            .invite("gone@acme.test", rig.org(), None, "org_admin", 3600)
+            .await;
+        rig.revoke_invitation(revoked).await;
+        let other_org = rig.fx.h.org("other").await;
+        let foreign = rig
+            .invite("far@acme.test", other_org, None, "org_admin", 3600)
+            .await;
+
+        for (subject, email) in [
+            ("s1", "old@acme.test"),
+            ("s2", "gone@acme.test"),
+            ("s3", "far@acme.test"),
+        ] {
+            rig.ok(assertion(provider, subject, email, true, &[])).await;
+            let user = rig.user_id(email).await;
+            assert!(
+                rig.memberships(user).await.is_empty(),
+                "{email} joined through a dead or foreign invitation"
+            );
+        }
+        assert!(!rig.accepted(expired).await);
+        assert!(!rig.accepted(revoked).await);
+        assert!(!rig.accepted(foreign).await);
+        assert_eq!(rig.audits("identity.login_invited").await, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_invitation_never_links_an_existing_account_and_stays_pending() {
+    bounded(async {
+        let rig = rig("login_invited_existing_account").await;
+        let first = rig.platform_oidc().await;
+        let org_provider = rig.org_oidc(json!({}), Role::OrgAdmin).await;
+        rig.verify_domain("acme.test", rig.org()).await;
+        rig.ok(assertion(first, "s-owner", "dana@acme.test", true, &[]))
+            .await;
+        let dana = rig.user_id("dana@acme.test").await;
+        let invitation = rig
+            .invite("dana@acme.test", rig.org(), None, "org_admin", 3600)
+            .await;
+        let (users, identities) = (rig.users().await, rig.identities().await);
+
+        let clash = rig
+            .complete(assertion(
+                org_provider,
+                "s-impostor",
+                "dana@acme.test",
+                true,
+                &[],
+            ))
+            .await;
+
+        assert_eq!(clash, Err(LoginFailure::EmailInUse));
+        assert_eq!(rig.users().await, users);
+        assert_eq!(rig.identities().await, identities, "no link to dana");
+        assert!(
+            !rig.accepted(invitation).await,
+            "the failed login rolled the consumption back"
+        );
+        assert!(rig.memberships(dana).await.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn placeholder_invalid_and_non_ascii_look_alike_addresses_never_match() {
+    bounded(async {
+        let rig = rig("login_invited_lookalike").await;
+        let provider = rig.org_oidc(json!({}), Role::OrgAdmin).await;
+        let corp = rig
+            .invite("dev@corp.invalid", rig.org(), None, "org_admin", 3600)
+            .await;
+        let placeholder = rig
+            .invite("someone@jit.invalid", rig.org(), None, "org_admin", 3600)
+            .await;
+        let kim = rig
+            .invite("kim@acme.test", rig.org(), None, "org_admin", 3600)
+            .await;
+        rig.verify_domain("acme.test", rig.org()).await;
+
+        let attempts = [
+            ("s1", "dev@corp.invalid"),
+            ("s2", "someone@jit.invalid"),
+            ("s3", "\u{212A}im@acme.test"),
+        ];
+        for (subject, email) in attempts {
+            let outcome = rig
+                .complete(assertion(provider, subject, email, true, &[]))
+                .await;
+            if let Ok(session) = outcome {
+                assert!(
+                    rig.authenticate(&session)
+                        .await
+                        .unwrap()
+                        .iter()
+                        .all(|g| g.role != Role::OrgAdmin)
+                );
+            }
+        }
+
+        for id in [corp, placeholder, kim] {
+            assert!(
+                !rig.accepted(id).await,
+                "an invitation was consumed by a look-alike"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn organization_policy_keeps_a_refused_invitation_pending() {
+    bounded(async {
+        let rig = rig("login_invited_policy").await;
+        let provider = rig.org_oidc(json!({}), Role::OrgAdmin).await;
+        let other = rig.platform_oidc().await;
+        let invitation = rig
+            .invite("pat@acme.test", rig.org(), None, "org_admin", 3600)
+            .await;
+        let policy = OrgAuthPolicy {
+            sso_enforced: true,
+            allowed_providers: vec![other],
+        };
+        rig.repo
+            .put_auth_policy(&audit(), rig.org(), &policy)
+            .await
+            .unwrap();
+        rig.directory.reload().await.unwrap();
+
+        let refused = rig
+            .complete(assertion(provider, "s-pat", "pat@acme.test", true, &[]))
+            .await;
+
+        assert_eq!(
+            refused,
+            Err(denied(LoginDenied::PolicyRequiresOtherProvider))
+        );
+        assert!(!rig.accepted(invitation).await);
+        assert_eq!(rig.users_with_email("pat@acme.test").await, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn invited_login_at_the_user_limit_is_refused_and_leaves_the_invitation_pending() {
+    bounded(async {
+        let rig = rig("login_invited_limit").await;
+        let provider = rig.org_oidc(json!({}), Role::OrgAdmin).await;
+        let counted = rig.usage("users").await;
+        rig.grant(&["org_idp"], json!({"max_users": counted})).await;
+        let invitation = rig
+            .invite("max@acme.test", rig.org(), None, "org_admin", 3600)
+            .await;
+        let users = rig.users().await;
+
+        let over = rig
+            .complete(assertion(provider, "s-max", "max@acme.test", true, &[]))
+            .await;
+
+        assert_eq!(over, Err(LoginFailure::LicenseLimit));
+        assert_eq!(rig.users().await, users);
+        assert!(!rig.accepted(invitation).await, "rolled back with the user");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn one_invitation_is_consumed_once_by_concurrent_logins() {
+    bounded(async {
+        let rig = rig("login_invited_race").await;
+        let provider = rig.org_oidc(json!({}), Role::OrgAdmin).await;
+        let invitation = rig
+            .invite("race@acme.test", rig.org(), None, "org_admin", 3600)
+            .await;
+        let counted = rig.usage("users").await;
+
+        let results = join_all((0..4).map(|n| {
+            rig.complete(assertion(
+                provider,
+                &format!("sub-{n}"),
+                "race@acme.test",
+                true,
+                &[],
+            ))
+        }))
+        .await;
+
+        let succeeded = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(succeeded, 1, "{results:?}");
+        assert!(
+            results
+                .iter()
+                .filter_map(|r| r.as_ref().err())
+                .all(|e| matches!(
+                    e,
+                    LoginFailure::EmailInUse | LoginFailure::Denied(_) | LoginFailure::Unavailable
+                )),
+            "{results:?}"
+        );
+        assert!(rig.accepted(invitation).await);
+        assert_eq!(rig.users_with_email("race@acme.test").await, 1);
+        assert_eq!(rig.identities().await, 1);
+        assert_eq!(rig.usage("users").await, counted + 1);
+        assert_eq!(rig.audits("identity.login_invited").await, 1);
     })
     .await;
 }

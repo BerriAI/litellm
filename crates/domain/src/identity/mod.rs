@@ -11,12 +11,14 @@ pub mod session;
 pub mod throttle;
 pub mod webhook;
 
+use std::net::IpAddr;
+
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use self::{
-    network::{allowlist_entry_valid, route_pattern_valid},
+    network::{CidrLayers, allowed, allowlist_entry_valid, route_pattern_valid},
     password::{PasswordPolicy, validate_policy},
     provider::{ConfigError, decode},
     session::{SessionPolicy, validate_session_policy},
@@ -49,6 +51,22 @@ pub struct AuthSettings {
     pub login_throttle: ThrottleParams,
     pub session: SessionPolicy,
     pub admin_only_routes: Vec<String>,
+}
+
+impl AuthSettings {
+    /// Whether a login may come from `ip`: every configured one of the platform allowlist and the
+    /// login allowlist must contain it.
+    pub fn login_permitted(&self, ip: IpAddr) -> bool {
+        [&self.ip_allowlist, &self.login_ip_allowlist]
+            .into_iter()
+            .all(|list| {
+                let layers = CidrLayers {
+                    platform: list.clone(),
+                    ..CidrLayers::default()
+                };
+                allowed(ip, &layers).is_ok()
+            })
+    }
 }
 
 /// Decodes and checks the `platform_settings.auth` JSON: unknown keys are refused, every limit

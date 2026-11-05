@@ -26,3 +26,10 @@ litellm-domain.workspace = true
 jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+moka.workspace = true
+base64.workspace = true
+sha2 = { workspace = true, features = ["oid"] }
+rsa.workspace = true
+p256.workspace = true
+p384.workspace = true
+ed25519-dalek.workspace = true

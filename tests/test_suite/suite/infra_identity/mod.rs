@@ -2,5 +2,6 @@
 //! signed webhook client (`webhook`).
 
 mod hibp;
+mod oidc;
 mod password;
 pub(crate) mod webhook;

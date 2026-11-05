@@ -2,29 +2,33 @@
 
 use std::time::Duration;
 
+use futures_util::future::join_all;
 use litellm_domain::authz::Role;
 use litellm_domain::identity::AuthSettings;
-use litellm_domain::identity::login::OrgAuthPolicy;
-use litellm_domain::identity::mapping::{MappingMatch, MappingTarget, RoleSync};
+use litellm_domain::identity::login::{IdentityChannel, LoginPlan, OrgAuthPolicy};
+use litellm_domain::identity::mapping::{MappingMatch, MappingTarget, RoleDiff, RoleSync};
 use litellm_domain::identity::provider::ProviderKind;
 use litellm_domain::ids::{
-    ApiKeyId, EventId, IdentityProviderId, JwtKeyMappingId, OrgId, RoleMappingId, TeamId,
+    ApiKeyId, EventId, IdentityProviderId, InvitationId, JwtKeyMappingId, MembershipId, OrgId,
+    RoleMappingId, TeamId, UserId, UserIdentityId,
 };
 use litellm_infra_postgres::identity::PgIdentityRepo;
 use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::logins::PgLoginRepo;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::revision::read_all;
 use litellm_ports::config::RevisionVector;
 use litellm_ports::idempotency::IdempotencyKey;
 use litellm_ports::identity::{
-    IdentityRepo, IdentityRepoError, JwtKeyMappingPatch, JwtKeyMappingRow, MappingRow, NewProvider,
-    ProviderDraft, ProviderMode, ProviderPatch,
+    AppliedPlan, IdentityRepo, IdentityRepoError, JwtKeyMappingPatch, JwtKeyMappingRow, LoginIds,
+    LoginRepo, LoginRepoError, MappingRow, NewProvider, ProviderDraft, ProviderMode, ProviderPatch,
 };
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_test_suite::tenant::{FixtureIds, TenantFixture};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use ulid::Ulid;
 
@@ -614,6 +618,107 @@ async fn delete_jwt_key_mapping_requires_the_authorized_key() {
                 .await,
             Err(IdentityRepoError::NotFound)
         );
+        h.close().await;
+    })
+    .await;
+}
+
+fn invited_plan(
+    provider: IdentityProviderId,
+    invitation: Ulid,
+    org: OrgId,
+    subject: &str,
+    email: &str,
+) -> AppliedPlan {
+    AppliedPlan {
+        plan: LoginPlan::InvitedJit {
+            invitation: InvitationId::new(invitation),
+            org,
+        },
+        provider,
+        subject: subject.to_owned(),
+        channel: IdentityChannel::OrgIdp,
+        email: Some(email.to_owned()),
+        display_name: None,
+        diff: RoleDiff::default(),
+        limit: None,
+        ids: LoginIds {
+            user: UserId::new(Ulid::new()),
+            identity: UserIdentityId::new(Ulid::new()),
+            invitation_membership: MembershipId::new(Ulid::new()),
+            memberships: Vec::new(),
+            sync_audit: EventId::new(Ulid::new()),
+            alert: EventId::new(Ulid::new()),
+        },
+    }
+}
+
+#[tokio::test]
+async fn concurrent_sso_logins_consume_an_invitation_exactly_once() {
+    bounded(async {
+        let h = harness("identity_invitation_race").await;
+        let org = org(&h.a);
+        let provider = create(&h, oidc_draft(Some(org), "acme")).await;
+        let invitation = Ulid::new();
+        sqlx::query!(
+            "INSERT INTO invitations (id, org_id, team_id, email, role, token_sha256, expires_at, created_by)
+             VALUES ($1, $2, $3, 'race@acme.test', 'member', $4, now() + interval '1 hour', 'test')",
+            to_uuid(invitation),
+            to_uuid(org.ulid()),
+            to_uuid(h.a.team),
+            Sha256::digest(invitation.to_string()).to_vec()
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let repo = PgLoginRepo::new(&h.pools);
+        let plans: Vec<AppliedPlan> = (0..6)
+            .map(|n| invited_plan(provider, invitation, org, &format!("sub-{n}"), "race@acme.test"))
+            .collect();
+
+        let entry = audit();
+        let results = join_all(plans.iter().map(|plan| repo.apply_login(&entry, plan))).await;
+
+        assert_eq!(
+            results.iter().filter(|r| r.is_ok()).count(),
+            1,
+            "{results:?}"
+        );
+        assert!(
+            results
+                .iter()
+                .filter_map(|r| r.as_ref().err())
+                .all(|e| *e == LoginRepoError::Raced),
+            "{results:?}"
+        );
+        let users = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM users WHERE email = 'race@acme.test'"#
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        let members = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM memberships m JOIN users u ON u.id = m.user_id
+                WHERE u.email = 'race@acme.test'"#
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        let links = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM user_identities WHERE provider_id = $1"#,
+            to_uuid(provider.ulid())
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!((users, members, links), (1, 1, 1));
+        let again = repo
+            .apply_login(
+                &audit(),
+                &invited_plan(provider, invitation, org, "sub-late", "race@acme.test"),
+            )
+            .await;
+        assert_eq!(again, Err(LoginRepoError::Raced), "a consumed invitation stays consumed");
         h.close().await;
     })
     .await;

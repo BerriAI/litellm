@@ -6,9 +6,13 @@ use std::collections::BTreeSet;
 use std::str::FromStr;
 
 use litellm_domain::authz::{Role, RoleGrant, RoleScope};
-use litellm_domain::identity::login::{LinkedUser, LoginPlan, UserStatus, email_domain_of};
+use litellm_domain::identity::login::{
+    InvitationMatch, LinkedUser, LoginPlan, UserStatus, email_domain_of,
+};
 use litellm_domain::identity::mapping::{GrantTarget, RoleDiff};
-use litellm_domain::ids::{IdentityProviderId, MembershipId, OrgId, ProjectId, TeamId, UserId};
+use litellm_domain::ids::{
+    IdentityProviderId, InvitationId, MembershipId, OrgId, ProjectId, TeamId, UserId,
+};
 use litellm_ports::config::ConfigScope;
 use litellm_ports::identity::{
     AppliedPlan, IdentityRepoError, LocalCredential, LoginApplied, LoginLookup, LoginRepo,
@@ -232,7 +236,7 @@ fn db(e: impl std::fmt::Display) -> LoginRepoError {
 fn existing_user(plan: &LoginPlan) -> Option<UserId> {
     match plan {
         LoginPlan::Existing(u) => Some(*u),
-        LoginPlan::JitPlatform | LoginPlan::JitOrg(_) => None,
+        LoginPlan::InvitedJit { .. } | LoginPlan::JitPlatform | LoginPlan::JitOrg(_) => None,
     }
 }
 
@@ -280,7 +284,12 @@ impl PgLoginRepo {
             None => None,
         };
         let Some(row) = linked else {
+            let invitations = match email {
+                Some(email) => self.pending_invitations(email).await?,
+                None => Vec::new(),
+            };
             return Ok(LoginLookup {
+                invitations,
                 verified_domain_org,
                 ..LoginLookup::default()
             });
@@ -305,11 +314,38 @@ impl PgLoginRepo {
                 status: user_status,
                 home_org: row.home_org_id.map(|o| OrgId::new(from_uuid(o))),
             }),
+            invitations: Vec::new(),
             verified_domain_org,
             current_provider_grants: grants,
             user_is_platform_admin: row.platform_role.as_deref()
                 == Some(Role::PlatformAdmin.name()),
         })
+    }
+
+    async fn pending_invitations(
+        &self,
+        email: &str,
+    ) -> Result<Vec<InvitationMatch>, IdentityRepoError> {
+        Ok(sqlx::query!(
+            "SELECT i.id, i.org_id FROM invitations i
+              WHERE i.email = $1 AND i.accepted_at IS NULL AND i.revoked_at IS NULL
+                AND i.expires_at > now()
+                AND EXISTS (SELECT 1 FROM organizations o
+                             WHERE o.id = i.org_id AND o.deleted_at IS NULL)
+                AND (i.team_id IS NULL OR EXISTS (SELECT 1 FROM teams t
+                             WHERE t.id = i.team_id AND t.deleted_at IS NULL))
+              ORDER BY i.created_at, i.id LIMIT 20",
+            email
+        )
+        .fetch_all(&self.auth)
+        .await
+        .map_err(persistence)?
+        .into_iter()
+        .map(|r| InvitationMatch {
+            id: InvitationId::new(from_uuid(r.id)),
+            org: OrgId::new(from_uuid(r.org_id)),
+        })
+        .collect())
     }
 
     async fn membership_grants(
@@ -350,6 +386,11 @@ impl PgLoginRepo {
             LoginPlan::Existing(user) => {
                 touch_existing(&mut tx, plan, user).await?;
                 (user, false)
+            }
+            LoginPlan::InvitedJit { invitation, org } => {
+                create_invited_user(&mut tx, audit, plan, invitation, org).await?;
+                touched.insert(org);
+                (plan.ids.user, true)
             }
             LoginPlan::JitPlatform => {
                 create_jit_user(&mut tx, audit, plan, None).await?;
@@ -431,7 +472,9 @@ async fn lock_subject(conn: &mut PgConnection, plan: &AppliedPlan) -> Result<(),
     let consistent = match (plan.plan, owner) {
         (LoginPlan::Existing(user), Some(owner)) => owner == to_uuid(user.ulid()),
         (LoginPlan::Existing(_), None) => false,
-        (LoginPlan::JitPlatform | LoginPlan::JitOrg(_), owner) => owner.is_none(),
+        (LoginPlan::InvitedJit { .. } | LoginPlan::JitPlatform | LoginPlan::JitOrg(_), owner) => {
+            owner.is_none()
+        }
     };
     if consistent {
         Ok(())
@@ -508,6 +551,35 @@ async fn count_license(
         })
 }
 
+/// Inserts the user a login creates and its identity link.
+async fn insert_sso_user(
+    conn: &mut PgConnection,
+    plan: &AppliedPlan,
+    email: &str,
+    org: Option<OrgId>,
+) -> Result<(), LoginRepoError> {
+    sqlx::query!(
+        "INSERT INTO users (id, email, home_org_id, managed_by_provider_id)
+         VALUES ($1, $2, $3, $4)",
+        to_uuid(plan.ids.user.ulid()),
+        email,
+        org.map(|o| to_uuid(o.ulid())),
+        to_uuid(plan.provider.ulid())
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| match e.as_database_error() {
+        Some(d)
+            if d.code().as_deref() == Some("23505")
+                && d.constraint() == Some("users_email_live") =>
+        {
+            LoginRepoError::EmailInUse
+        }
+        _ => db(e),
+    })?;
+    insert_identity(conn, plan, plan.ids.user).await
+}
+
 async fn create_jit_user(
     conn: &mut PgConnection,
     audit: &AuditEntry,
@@ -533,26 +605,7 @@ async fn create_jit_user(
             return Err(LoginRepoError::Raced);
         }
     }
-    sqlx::query!(
-        "INSERT INTO users (id, email, home_org_id, managed_by_provider_id)
-         VALUES ($1, $2, $3, $4)",
-        to_uuid(plan.ids.user.ulid()),
-        email,
-        org.map(|o| to_uuid(o.ulid())),
-        to_uuid(plan.provider.ulid())
-    )
-    .execute(&mut *conn)
-    .await
-    .map_err(|e| match e.as_database_error() {
-        Some(d)
-            if d.code().as_deref() == Some("23505")
-                && d.constraint() == Some("users_email_live") =>
-        {
-            LoginRepoError::EmailInUse
-        }
-        _ => db(e),
-    })?;
-    insert_identity(conn, plan, plan.ids.user).await?;
+    insert_sso_user(conn, plan, email, org).await?;
     let details = json!({
         "provider": plan.provider.to_string(),
         "channel": plan.channel.name(),
@@ -563,6 +616,70 @@ async fn create_jit_user(
         target_id: plan.ids.user.to_string(),
         org,
         team: None,
+    };
+    write_audit_details(conn, audit, what, &details)
+        .await
+        .map_err(db)?;
+    count_license(conn, audit, plan.limit.as_ref()).await
+}
+
+/// Consumes the pending invitation `invitation` of `plan.email` and creates the invited user in the
+/// invitation's organization with the invited role. The consumption is one conditional update, so
+/// of any number of concurrent logins exactly one takes the invitation; the others get `Raced` and
+/// are decided again without it. The user insert never links an existing account: an address
+/// another live user holds is `EmailInUse` and rolls the consumption back.
+async fn create_invited_user(
+    conn: &mut PgConnection,
+    audit: &AuditEntry,
+    plan: &AppliedPlan,
+    invitation: InvitationId,
+    org: OrgId,
+) -> Result<(), LoginRepoError> {
+    let email = plan
+        .email
+        .as_deref()
+        .ok_or_else(|| db("an invited user needs an e-mail"))?;
+    let accepted = sqlx::query!(
+        "UPDATE invitations SET accepted_at = now()
+          WHERE id = $1 AND org_id = $2 AND email = $3
+            AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > now()
+            AND EXISTS (SELECT 1 FROM organizations o
+                         WHERE o.id = invitations.org_id AND o.deleted_at IS NULL)
+            AND (team_id IS NULL OR EXISTS (SELECT 1 FROM teams t
+                         WHERE t.id = invitations.team_id AND t.deleted_at IS NULL))
+        RETURNING team_id, role",
+        to_uuid(invitation.ulid()),
+        to_uuid(org.ulid()),
+        email
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db)?
+    .ok_or(LoginRepoError::Raced)?;
+    insert_sso_user(conn, plan, email, Some(org)).await?;
+    sqlx::query!(
+        "INSERT INTO memberships (id, user_id, org_id, team_id, role) VALUES ($1, $2, $3, $4, $5)",
+        to_uuid(plan.ids.invitation_membership.ulid()),
+        to_uuid(plan.ids.user.ulid()),
+        to_uuid(org.ulid()),
+        accepted.team_id,
+        accepted.role
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
+    let details = json!({
+        "provider": plan.provider.to_string(),
+        "channel": plan.channel.name(),
+        "invitation": invitation.to_string(),
+        "role": accepted.role,
+    });
+    let what = Audited {
+        action: "identity.login_invited",
+        target_kind: "user",
+        target_id: plan.ids.user.to_string(),
+        org: Some(org),
+        team: accepted.team_id.map(|t| TeamId::new(from_uuid(t))),
     };
     write_audit_details(conn, audit, what, &details)
         .await

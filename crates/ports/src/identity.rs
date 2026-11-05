@@ -15,14 +15,14 @@ use litellm_domain::authz::{Role, RoleGrant};
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::identity::AuthSettings;
 use litellm_domain::identity::login::{
-    ClaimStatus, IdentityChannel, LinkedUser, LoginPlan, OrgAuthPolicy, UserStatus,
-    VerifiedAssertion,
+    ClaimStatus, IdentityChannel, InvitationMatch, LinkedUser, LoginPlan, OrgAuthPolicy,
+    UserStatus, VerifiedAssertion,
 };
 use litellm_domain::identity::mapping::{
     GrantTarget, MappingMatch, MappingTarget, RoleDiff, RoleMapping, RoleSync,
 };
 use litellm_domain::identity::provider::{
-    AuthWebhookConfig, GuardConfig, ProviderKind, ProviderScope, SsoWebhookConfig,
+    AuthWebhookConfig, GuardConfig, OidcConfig, ProviderKind, ProviderScope, SsoWebhookConfig,
 };
 use litellm_domain::identity::scim::{
     GroupChange, ScimFilter, ScimGroup, ScimUser, ScimUserChange,
@@ -38,6 +38,7 @@ use litellm_domain::ids::{
 
 use litellm_domain::license::limits::Limits;
 use litellm_util::secret::SecretValue;
+use url::Url;
 
 pub use litellm_domain::identity::provider::ProviderMode;
 
@@ -359,6 +360,57 @@ pub enum IdpError {
     Unavailable,
 }
 
+/// What an OIDC login starts with: the URL to send the browser to and the one-time values the
+/// callback needs. `state` and `nonce` travel in the authorization URL; the PKCE verifier is the
+/// secret that never leaves the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcBegin {
+    pub authorize_url: Url,
+    pub state: String,
+    pub nonce: SecretValue,
+    pub pkce_verifier: SecretValue,
+}
+
+/// The callback side of one OIDC login: the authorization `code`, and what `begin` produced for it.
+#[derive(Debug, Clone)]
+pub struct OidcExchange<'a> {
+    pub code: SecretValue,
+    pub pkce_verifier: SecretValue,
+    pub nonce: &'a SecretValue,
+    pub redirect_uri: &'a Url,
+}
+
+/// The OpenID Connect authorization code flow with PKCE (§8.21.4). Failures carry no token,
+/// code or claim content.
+pub trait OidcClient: Send + Sync {
+    /// Builds the authorization request: fresh `state`, `nonce` and PKCE (S256) values.
+    fn begin(
+        &self,
+        p: &ProviderRow,
+        cfg: &OidcConfig,
+        redirect_uri: &Url,
+    ) -> impl Future<Output = Result<OidcBegin, IdpError>> + Send;
+
+    /// Trades `code` for an id token and returns the assertion it carries once the signature,
+    /// issuer, audience, expiry and `nonce` are verified.
+    fn complete(
+        &self,
+        p: &ProviderRow,
+        cfg: &OidcConfig,
+        client_secret: Option<&SecretValue>,
+        exchange: OidcExchange<'_>,
+    ) -> impl Future<Output = Result<VerifiedAssertion, IdpError>> + Send;
+}
+
+/// The client secret of a confidential OIDC provider, opened through the credential service; `None`
+/// for a public client.
+pub trait OidcCredentials: Send + Sync {
+    fn client_secret(
+        &self,
+        p: &ProviderRow,
+    ) -> impl Future<Output = Result<Option<SecretValue>, IdpError>> + Send;
+}
+
 /// The outcome of checking a password against a stored hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasswordCheck {
@@ -417,23 +469,27 @@ pub struct SessionSubject {
 }
 
 /// What the database says about an assertion before the login is decided (§8.21.4 steps 1 and 2).
+/// `invitations` are the pending, unexpired invitations of the e-mail (read only when no user is
+/// linked), oldest first.
 /// `current_provider_grants` is what the provider granted to the linked user so far, empty when
 /// there is no link.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LoginLookup {
     pub linked: Option<LinkedUser>,
+    pub invitations: Vec<InvitationMatch>,
     pub verified_domain_org: Option<OrgId>,
     pub current_provider_grants: BTreeSet<GrantTarget>,
     pub user_is_platform_admin: bool,
 }
 
 /// Ids the login transaction may need, drawn from the `IdGen` by the caller: the new user, the
-/// new identity row, one membership per added grant, the
+/// new identity row, the membership of an accepted invitation, one membership per added grant, the
 /// role-sync audit row and the alert raised when a platform role is protected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginIds {
     pub user: UserId,
     pub identity: UserIdentityId,
+    pub invitation_membership: MembershipId,
     pub memberships: Vec<MembershipId>,
     pub sync_audit: EventId,
     pub alert: EventId,
@@ -601,7 +657,9 @@ pub trait LoginRepo: Send + Sync {
         email: Option<&str>,
     ) -> impl Future<Output = Result<LoginLookup, IdentityRepoError>> + Send;
 
-    /// One transaction, serialized per `(provider, subject)`: creates the user of a JIT plan, writes the
+    /// One transaction, serialized per `(provider, subject)`: creates the user of a JIT plan, or of an
+    /// invited plan together with the consumption of its invitation (exactly once, granting its
+    /// membership), writes the
     /// `user_identities` row, counts the license counters of
     /// `plan.limit`, applies `plan.diff` to the memberships and platform role the provider
     /// granted, raises `session_epoch` by one when anything was removed, stamps `last_login_at`,

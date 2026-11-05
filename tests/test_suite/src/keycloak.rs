@@ -51,6 +51,8 @@ pub struct OidcClientSpec {
     pub client_id: String,
     pub redirect_uri: Url,
     pub confidential: bool,
+    /// Whether the client demands PKCE (S256) on every authorization request.
+    pub require_pkce: bool,
 }
 
 pub struct ClientCreds {
@@ -287,6 +289,7 @@ impl Realm {
                     "directAccessGrantsEnabled": false,
                     "serviceAccountsEnabled": spec.confidential,
                     "redirectUris": [spec.redirect_uri.as_str()],
+                    "attributes": if spec.require_pkce { json!({"pkce.code.challenge.method": "S256"}) } else { json!({}) },
                 }),
             )
             .await?;

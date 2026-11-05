@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE invitations SET accepted_at = now()\n          WHERE id = $1 AND org_id = $2 AND email = $3\n            AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > now()\n            AND EXISTS (SELECT 1 FROM organizations o\n                         WHERE o.id = invitations.org_id AND o.deleted_at IS NULL)\n            AND (team_id IS NULL OR EXISTS (SELECT 1 FROM teams t\n                         WHERE t.id = invitations.team_id AND t.deleted_at IS NULL))\n        RETURNING team_id, role",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "role",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      false
+    ]
+  },
+  "hash": "20551bf846e23c54d68019f4e2a7fcb67bfd7a0d317695afdcbf552b2e294f1a"
+}

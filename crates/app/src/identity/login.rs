@@ -170,7 +170,10 @@ fn normalized(a: VerifiedAssertion) -> VerifiedAssertion {
 fn limit_point(plan: &LoginPlan, channel: IdentityChannel) -> Option<LimitPoint> {
     match (plan, channel.controlled()) {
         (LoginPlan::Existing(_), _) => None,
-        (LoginPlan::JitPlatform | LoginPlan::JitOrg(_), true) => Some(LimitPoint::ControlledJit),
+        (LoginPlan::InvitedJit { .. }, false) => Some(LimitPoint::InviteUser),
+        (LoginPlan::InvitedJit { .. } | LoginPlan::JitPlatform | LoginPlan::JitOrg(_), true) => {
+            Some(LimitPoint::ControlledJit)
+        }
         (LoginPlan::JitPlatform | LoginPlan::JitOrg(_), false) => Some(LimitPoint::PlatformOidcJit),
     }
 }
@@ -239,9 +242,10 @@ where
             .directory()
             .active_provider(assertion.provider)
             .ok_or(LoginFailure::Denied(LoginDenied::NotProvisioned))?;
+        let ascii_email = assertion.email.as_deref().is_some_and(str::is_ascii);
         let assertion = normalized(assertion);
         for _ in 0..ATTEMPTS {
-            match self.attempt(&provider, &assertion).await {
+            match self.attempt(&provider, &assertion, ascii_email).await {
                 Ok(user) => return self.issue(user, &provider, ctx).await,
                 Err(Step::Fail(failure)) => return Err(failure),
                 Err(Step::Retry) => {}
@@ -270,6 +274,7 @@ where
         &self,
         p: &LoadedProvider,
         assertion: &VerifiedAssertion,
+        ascii_email: bool,
     ) -> Result<UserId, Step> {
         let settings = sso_settings(p).ok_or(LoginFailure::Denied(LoginDenied::NotProvisioned))?;
         let lookup = self
@@ -294,6 +299,8 @@ where
             email: assertion.email.as_deref(),
             email_trusted: trusted,
             verified_domain_org: lookup.verified_domain_org,
+            invitations: &lookup.invitations,
+            invitable_email: ascii_email && assertion.email_verified == Some(true),
             allowed_email_domains: settings.allowed_email_domains,
             required_groups: settings.required_groups,
             groups: &assertion.groups,
@@ -304,7 +311,7 @@ where
             tracing::info!(provider = %p.row.id, reason = ?denied, "login denied");
             LoginFailure::Denied(denied)
         })?;
-        let creates = matches!(plan, LoginPlan::JitPlatform | LoginPlan::JitOrg(_));
+        let creates = !matches!(plan, LoginPlan::Existing(_));
         let enriched = self.enrich(p, assertion).await?;
         let desired = effective_grants(&p.mappings, &enriched, scope, p.row.max_role);
         for (mapping, reason) in &desired.dropped {
@@ -338,7 +345,9 @@ where
             actor_kind: AuditActorKind::User,
             actor_id: match plan {
                 LoginPlan::Existing(u) => u.to_string(),
-                LoginPlan::JitPlatform | LoginPlan::JitOrg(_) => applied.ids.user.to_string(),
+                LoginPlan::InvitedJit { .. } | LoginPlan::JitPlatform | LoginPlan::JitOrg(_) => {
+                    applied.ids.user.to_string()
+                }
             },
         };
         let done = self
@@ -351,8 +360,8 @@ where
         Ok(done.user)
     }
 
-    /// The policies `decide_login` may need: the linked user's home organization and the
-    /// provider's organization.
+    /// The policies `decide_login` may need: the linked user's home organization, the
+    /// provider's organization and the organizations of the pending invitations.
     fn org_policies(
         &self,
         p: &LoadedProvider,
@@ -367,6 +376,7 @@ where
             .and_then(|u| u.home_org)
             .into_iter()
             .chain(provider_org)
+            .chain(lookup.invitations.iter().map(|i| i.org))
             .collect::<BTreeSet<OrgId>>()
             .into_iter()
             .filter_map(|org| {
@@ -444,11 +454,12 @@ where
         }
     }
 
-    /// Ids for the rows a login may write: one membership per added grant.
+    /// Ids for the rows a login may write: the invitation's membership and one per added grant.
     fn login_ids(&self, grants: usize) -> LoginIds {
         LoginIds {
             user: UserId::new(self.ids.ulid()),
             identity: UserIdentityId::new(self.ids.ulid()),
+            invitation_membership: MembershipId::new(self.ids.ulid()),
             memberships: (0..grants)
                 .map(|_| MembershipId::new(self.ids.ulid()))
                 .collect(),

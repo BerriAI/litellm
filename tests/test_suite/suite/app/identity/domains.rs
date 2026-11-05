@@ -30,8 +30,8 @@ use litellm_domain::identity::login::{
 };
 use litellm_domain::identity::mapping::RoleDiff;
 use litellm_domain::ids::{
-    ApiKeyId, EmailDomainClaimId, EventId, IdentityProviderId, InstanceId, OrgId, TeamId, UserId,
-    UserIdentityId,
+    ApiKeyId, EmailDomainClaimId, EventId, IdentityProviderId, InstanceId, MembershipId, OrgId,
+    TeamId, UserId, UserIdentityId,
 };
 use litellm_infra_http::TxtResolver;
 use litellm_infra_postgres::identity::{PgDomainRepo, PgIdentityRepo, PgUserIdentityRepo};
@@ -1893,6 +1893,7 @@ async fn unlinking_the_only_login_method_keeps_the_account_but_blocks_jit() {
             ids: LoginIds {
                 user: UserId::new(Ulid::new()),
                 identity: UserIdentityId::new(Ulid::new()),
+                invitation_membership: MembershipId::new(Ulid::new()),
                 memberships: Vec::new(),
                 sync_audit: EventId::new(Ulid::new()),
                 alert: EventId::new(Ulid::new()),

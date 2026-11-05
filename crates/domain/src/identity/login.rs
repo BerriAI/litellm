@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     authz::Role,
     identity::provider::{EmailTrust, ProviderScope},
-    ids::{IdentityProviderId, OrgId, UserId},
+    ids::{IdentityProviderId, InvitationId, OrgId, UserId},
 };
 
 /// An identity proven by a protocol (OIDC id token, SAML assertion, SCIM push), before any
@@ -70,6 +70,14 @@ pub struct LinkedUser {
     pub home_org: Option<OrgId>,
 }
 
+/// A pending, unexpired invitation addressed to the assertion's e-mail, with the organization
+/// that issued it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvitationMatch {
+    pub id: InvitationId,
+    pub org: OrgId,
+}
+
 /// `organizations.auth_policy` (§8.21.10); the column default `{}` is the open policy.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -98,6 +106,11 @@ pub struct LoginFacts<'a> {
     pub email_trusted: bool,
     /// The organization that verified the email's domain (`org_email_domains.status = verified`).
     pub verified_domain_org: Option<OrgId>,
+    /// Pending invitations of the assertion's e-mail; consulted only for a login that links no user.
+    pub invitations: &'a [InvitationMatch],
+    /// The IdP asserted the e-mail verified and it is a plain ASCII address (an invitation names
+    /// an ASCII address, and Unicode case folding must not make another address equal to it).
+    pub invitable_email: bool,
     pub allowed_email_domains: &'a [String],
     pub required_groups: &'a [String],
     pub groups: &'a [String],
@@ -111,6 +124,11 @@ pub struct LoginFacts<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginPlan {
     Existing(UserId),
+    /// A new user created from the invitation, which is consumed with it.
+    InvitedJit {
+        invitation: InvitationId,
+        org: OrgId,
+    },
     JitPlatform,
     JitOrg(OrgId),
 }
@@ -153,6 +171,16 @@ fn plan(f: &LoginFacts<'_>) -> Result<LoginPlan, LoginDenied> {
     let LoginMethod::Sso { scope, .. } = f.method else {
         return Err(LoginDenied::NotProvisioned);
     };
+    if let Some(invitation) = f
+        .invitations
+        .iter()
+        .find(|i| may_consume_invitation(f, scope, i))
+    {
+        return Ok(LoginPlan::InvitedJit {
+            invitation: invitation.id,
+            org: invitation.org,
+        });
+    }
     match scope {
         // Platform JIT assigns no organization, so it does not depend on the email.
         ProviderScope::Platform if f.jit_enabled => Ok(LoginPlan::JitPlatform),
@@ -166,11 +194,31 @@ fn plan(f: &LoginFacts<'_>) -> Result<LoginPlan, LoginDenied> {
     }
 }
 
+/// An invitation is consumed only on an e-mail the IdP asserted verified and the provider may vouch
+/// for: the invitation's own organization's IdP, or a platform IdP when that organization verified
+/// the e-mail's domain. A placeholder or `.invalid` address never matches.
+fn may_consume_invitation(f: &LoginFacts<'_>, scope: ProviderScope, i: &InvitationMatch) -> bool {
+    f.email_trusted
+        && f.invitable_email
+        && f.email.is_some_and(matchable_email)
+        && match scope {
+            ProviderScope::Platform => f.verified_domain_org == Some(i.org),
+            ProviderScope::Org(org) => org == i.org,
+        }
+}
+
+/// Whether an SSO e-mail may name an invitation: it has a plain domain outside the reserved
+/// `.invalid` top-level domain, which also holds [`JIT_PLACEHOLDER_DOMAIN`].
+fn matchable_email(email: &str) -> bool {
+    email_domain_of(email).is_some_and(|d| d.rsplit('.').next() != Some("invalid"))
+}
+
 /// Existing users answer to their home organization's policy; a new user to the
 /// organization it joins (E-T5-1 ⑦).
 fn policy_org(f: &LoginFacts<'_>, plan: &LoginPlan) -> Option<OrgId> {
     match plan {
         LoginPlan::Existing(_) => f.linked_user.and_then(|u| u.home_org),
+        LoginPlan::InvitedJit { org, .. } => Some(*org),
         LoginPlan::JitPlatform => None,
         LoginPlan::JitOrg(org) => Some(*org),
     }

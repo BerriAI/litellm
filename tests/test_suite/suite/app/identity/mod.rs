@@ -6,3 +6,4 @@ mod network;
 mod onboarding;
 mod providers;
 mod scim;
+mod sso;
