@@ -6,7 +6,7 @@
 
 | 编号 | 裁定 | 影响的任务 / 章节 |
 |---|---|---|
-| E-T45-1（Task 45 实现，**[设计方决定]**） | ① 10 篇 ADR 已写入：设计 ADR-001 -> `adr_023`、002 -> `adr_024`、008 -> `adr_025`、015 -> `adr_026`、016 -> `adr_027`、017 -> `adr_028`、018 -> `adr_029`、024 -> `adr_030`、036 -> `adr_031`、037 -> `adr_032`，设计 §14 的两套编号映射与"P3 已写入"段已补；② 设计回写按"以已落地实现与计划裁定为准"处理，冲突处在设计里标 `[实现期回写]` 与裁定编号；③ 附录 A.3.3.1 的 D7 新行用 **D-T5**，不用计划原文的"D-T4"：已有的 D-T4 是"流式请求客户端中途断开"，重名会让 parity 核对出现歧义；④ 附录 A.1 的 15 行：六个 compat provider（mistral、deepseek、xai、groq、fireworks_ai、together_ai）记"实现中"，其余 9 行（含 ollama）记"未开始"，范围列为 D14 的"原生端点 ∩ Call 端点"，已验收端点均为"无"，因为适配器响应方向与录制验收都在 Part B；⑤ A.2 的 g01、g03、g49 相关行：chat、completions、embeddings、messages、count_tokens、`/engines`、`/openai/deployments`、event_logging、三个 health 行记"实现中"（经真实 provider 的端到端随 Part B），`/queue/chat/completions` 记"不适用"；⑥ A.3.3.1 的 D-W1、D-T1、D-R1、D-H1、D-H2、D-B2、D-PTU1 改记"已验收"（`api_http::admission_http::*`）；⑦ **待用户确认的设计缺口**：设计 §8.5 要求缓存写入前检查"组织的数据保留策略"，设计与 domain 都没有该策略的模型（E-T21-1 登记），P3 没有实现该检查，已在设计 §8.5 与 `adr_026` 记为待确认项，用户确认其定义后才能由所属任务建模接入；⑧ 计划 Task 18 中"ADR-008 为 MCP 会话 ADR"的更正：设计 ADR-008 是编译期插件，对应 `adr_025`，MCP 会话恢复的正式文件 `adr_008` 对应设计 ADR-019，两者无关 | Task 45、18、21、24 |
+| E-T45-1（Task 45 实现，**[设计方决定]**） | ① 10 篇 ADR 已写入：设计 ADR-001 -> `adr_023`、002 -> `adr_024`、008 -> `adr_025`、015 -> `adr_026`、016 -> `adr_027`、017 -> `adr_028`、018 -> `adr_029`、024 -> `adr_030`、036 -> `adr_031`、037 -> `adr_032`，设计 §14 的两套编号映射与"P3 已写入"段已补；② 设计回写按"以已落地实现与计划裁定为准"处理，冲突处在设计里标 `[实现期回写]` 与裁定编号；③ 附录 A.3.3.1 的 D7 新行用 **D-T5**，不用计划原文的"D-T4"：已有的 D-T4 是"流式请求客户端中途断开"，重名会让 parity 核对出现歧义；④ 附录 A.1 的 15 行：六个 compat provider（mistral、deepseek、xai、groq、fireworks_ai、together_ai）记"实现中"，其余 9 行（含 ollama）记"未开始"，范围列为 D14 的"原生端点 ∩ Call 端点"，已验收端点均为"无"，因为适配器响应方向与录制验收都在 Part B；⑤ A.2 的 g01、g03、g49 相关行：chat、completions、embeddings、messages、count_tokens、`/engines`、`/openai/deployments`、event_logging、三个 health 行记"实现中"（经真实 provider 的端到端随 Part B），`/queue/chat/completions` 记"不适用"；⑥ A.3.3.1 的 D-W1、D-T1、D-R1、D-H1、D-H2、D-B2、D-PTU1 改记"已验收"（`api_http::admission_http::*`）；⑦ **retention-check 已由用户裁定**（2026-11-05）：缓存条目 TTL 取缓存 TTL、组织请求日志保留期与 team 的 body_retention_days 的最小值，保留期为 0 等价于不缓存，写入时计算、读取时不再检查，不新增字段，已写入设计 §8.5 与 `adr_026`，实现任务为 P3 Task 45b；⑧ 计划 Task 18 中"ADR-008 为 MCP 会话 ADR"的更正：设计 ADR-008 是编译期插件，对应 `adr_025`，MCP 会话恢复的正式文件 `adr_008` 对应设计 ADR-019，两者无关 | Task 45、18、21、24 |
 
 ## 2. 需要在计划其他位置同步修改的地方
 
@@ -16,16 +16,16 @@
 4. D15 行改写为"除 `/embeddings`（api_base 不带 `/v1` 的兼容别名，E-T25-1）外不提供无 `/v1` 别名"，与设计 A.2 g01 一致。
 5. D34 行补一句访问控制：`/health/backlog` 与 `/health/shared-status` 不对普通租户 key 开放，需要 `[server] drain_token`（`X-Drain-Token`）或平台管理员作用域（E-T25-1 S4，已在设计 A.2 g49 行记录），计划原文"需推理 key"作废。
 6. Task 26 Interfaces 的配置清单与设计 §8.12 的 P3 回写对齐：`[inference] image_fetch_timeout`、`image_max_bytes`、`request_images_max_bytes`、`spawn_blocking_threshold_bytes` 已按 E-T26-3 S5 删除，`[inference] estimate_margin_permille` 并入 `[cost_bound] estimate_margin_permille`（E-T26-3 S7）。
-7. Task 28 Interfaces：`litellm_deployment_state` 归 P8（设计 §8.9 已注明），`CooldownOpened` 与 `litellm_deployment_cooldowns_total` 已删除，`lgw_k8s_pods` 与 `lgw_k8s_dns_errors_total` 在 P3 的指标集合内没有发射点（E-T20-1 ⑥ 原指派给 Task 28，E-T28-1 未接收），需要控制方指派给 P8。
+7. Task 28 Interfaces：`litellm_deployment_state` 归 P8（设计 §8.9 已注明），`CooldownOpened` 与 `litellm_deployment_cooldowns_total` 已删除，`lgw_k8s_pods` 与 `lgw_k8s_dns_errors_total` 在 P3 的指标集合内没有发射点（E-T20-1 ⑥ 原指派给 Task 28，E-T28-1 未接收），已在设计 §8.9 与路线图 P8 节登记归属 P8。
 8. 路线图 P3 节、P4 入口、后台任务归属、ADR 归属表已由 Task 45 修改，计划"执行期裁定"一节不再单独记录这些路线图修改，引用本备忘 E-T45-1 即可。
 
 ## 3. 仍然开放的事项（Task 45 没有也不应自行解决）
 
-1. 组织数据保留策略检查（设计 §8.5，见 E-T45-1 ⑦），需要用户裁定。
+1. **实现任务 P3 Task 45b（待控制方派发）**：`app::cache` 接入保留期 TTL 上限，写入时取 `min(缓存 TTL, 组织请求日志保留期, team 的 body_retention_days)`，保留期为 0 不写缓存，读取时不检查，含测试（保留期更短时 TTL 被收紧、为 0 时不写、读取路径不查保留）。
 2. `uncertain` 没有过期机制，故障 provider 的发送后超时会冻结 team 预算，Part B 须补适配器 `contract_evidence` 或用量导出与运维工具（E-T21-1 遗留，已写入设计 §8.7.1 的 Unknown 行）。
 3. `SafetyFactor` 取默认 1.2，provider 级配置不存在（E-T22-1 遗留，设计 §8.7.1 PartialEvidence 行仍写"按 provider 配置"）。
 4. compat spec 的 `Capabilities.tokenizer` 生产恒为 `None`（E-T23-1 遗留），count_tokens 的估算路径在 compat provider 上尚未有 provider 到 tokenizer 名的映射。
 5. Task 46 关账须核对 `LossyReport::record` 的 src 调用点不为零，否则删除（E-T28-1 S6，已写入设计 §8.9）。
 6. 设计 §8.17 一处文字引用了 `test-support`（"由 test-support 提供"，状态机测试的 PG 时间偏移），P3 不建该 crate，该处属 P6 的 §8.17 范围，C 轨改写 §8.17 时应一并处理，Task 45 未改。
-7. E-T31-2 ④ 要求以 `adr_022` 的修订记录 G3 在 P3 的测量偏差（后台负载省略 P4、P5 端点、临时结论、重测时点）。`docs/adrs/AGENTS.md` 规定已接受的 ADR 由新的 ADR 取代而不是编辑，且 `adr_033` 之后的编号可能已被 P6（轨 C）占用，所以 Task 45 没有创建 ADR。偏差与重测时点已写入路线图 P3 节的 G3 条目。需要控制方裁定新 ADR 的编号（例如在 P6 的 ADR 编号确定之后）并写入。
-8. E-T30-1 要求把 manifest 位置回写 `adr_010`。`adr_010` 已接受，同样需要新 ADR 或控制方裁定的处理方式，Task 45 未改动。
+7. E-T31-2 ④ 的 ADR 已写为 `adr_035_g3_p3_measurement_deviation.md`（部分取代 `adr_022` 与 `adr_007` 的相应条款），路线图 P3 节的偏差条目保留数字。
+8. E-T30-1 的 ADR 已写为 `adr_036_provider_manifest_location.md`（部分取代 `adr_010` §3 的 manifest 位置约定）。
