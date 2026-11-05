@@ -1,0 +1,33 @@
+# cargo-audit allow-list.
+#
+# Each entry documents *why* the advisory is ignored, what the upstream
+# fix looks like, and who has to move for kryptering to drop the entry.
+# The CI workflow at .github/workflows/audit.yml runs `cargo audit
+# --deny warnings` so this file is authoritative — an undocumented
+# transitive regression will break the build.
+
+[advisories]
+ignore = [
+    # RUSTSEC-2023-0071 — rsa "Marvin Attack" timing sidechannel.
+    # Severity 5.9 (medium). The advisory lists NO patched version
+    # (`patched = []`): the crypto-bigint migration in rsa 0.10 did not close
+    # it, and 0.10.0-rc.18 is explicitly named as still affected. Verified
+    # 2026-10-16 against the advisory DB; kryptering pins rsa =0.10.0-rc.19,
+    # the newest release. Mitigations in place: every RSA private operation
+    # (PKCS#1 v1.5 / PSS signing, OAEP and PKCS#1 v1.5 decryption) is run
+    # with RSA blinding fed by `getrandom::SysRng`, and callers for whom
+    # timing-side-channel resistance is load-bearing should route RSA
+    # private operations through an HSM via kryptering::pkcs11. Revisit when
+    # the advisory lists a patched version.
+    # Upstream: https://github.com/RustCrypto/RSA/issues/19
+    "RUSTSEC-2023-0071",
+
+    # Note — ml-dsa advisory posture:
+    # RUSTSEC-2025-0144 (timing side-channel in ML-DSA decomposition, fixed
+    # by replacing hardware division with constant-time Barrett reduction)
+    # is patched in ml-dsa >= 0.1.0-rc.3. Kryptering tracks ml-dsa 0.1.0
+    # (the stable final, >= the patched version), so this advisory does not
+    # fire against our Cargo.lock and needs no ignore entry. Revisit only if
+    # ml-dsa is ever pinned backward to < 0.1.0-rc.3.
+    # Upstream: https://github.com/RustCrypto/signatures/security/advisories/GHSA-hcp2-x6j4-29j7
+]
