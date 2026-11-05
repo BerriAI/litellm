@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use jiff::Timestamp;
-use litellm_ports::sessions::{FlowKind, FlowStore, ReplayGuard, SessionStoreError};
+use litellm_ports::sessions::{FlowKind, FlowStore, MAX_REPLAY_MS, ReplayGuard, SessionStoreError};
 use redis::Value;
 
 use crate::client::RedisClient;
@@ -16,8 +16,6 @@ use crate::sessions::{digest_hex, millis};
 
 const PUT_LUA: &str = "return redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])";
 const TAKE_LUA: &str = "return redis.call('GETDEL', KEYS[1])";
-/// Longest an assertion is remembered, so a far-future `until` cannot overflow Redis' limits.
-const MAX_REPLAY_MS: u64 = 7 * 24 * 3_600_000;
 const FIRST_USE_LUA: &str = "return redis.call('SET', KEYS[1], '1', 'NX', 'PX', ARGV[1])";
 
 /// [`FlowStore`] and [`ReplayGuard`] on Redis.
