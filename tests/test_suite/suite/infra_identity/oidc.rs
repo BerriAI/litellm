@@ -873,7 +873,7 @@ async fn graph_paging_is_bounded_and_stays_on_graph() {
         foreign
             .idp
             .set_graph_groups(vec!["a".to_owned(), "b".to_owned()], 1);
-        foreign.idp.set_graph_link_origin("http://203.0.113.5");
+        foreign.idp.set_graph_link_origin("http://127.0.0.1:9");
         let outcome = foreign.minted(graph_claims(Mint::default())).await;
         assert_eq!(
             outcome,
