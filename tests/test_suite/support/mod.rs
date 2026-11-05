@@ -1,4 +1,5 @@
 pub(crate) mod fake_idp;
+pub(crate) mod saml_idp;
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::{error::Error, io};

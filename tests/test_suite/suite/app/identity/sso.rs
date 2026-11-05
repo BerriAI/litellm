@@ -1,25 +1,31 @@
-//! Browser single sign-on with OpenID Connect (plan Task 20, design §8.21.4): the flow around
-//! the protocol client, over PostgreSQL, Redis and a scripted local provider. The live Keycloak
-//! and Entra variants follow at the end and are skipped without their environment.
+//! Browser single sign-on with OpenID Connect and SAML (plan Tasks 20 and 21, design §8.21.4): the
+//! flow around the protocol client, over PostgreSQL, Redis and a scripted local provider (OIDC) or
+//! the test identity provider of `support::saml_idp` (SAML). The live Keycloak and Entra variants
+//! follow the OIDC cases and are skipped without their environment.
 
 use std::sync::Arc;
 
 use litellm_app::UlidGen;
+use litellm_app::identity::login::LoginFailure;
 use litellm_app::identity::login::{LoginOrchestrator, NoSsoWebhook};
 use litellm_app::identity::sso::{OidcStarted, Sso, SsoError};
 use litellm_domain::authz::Role;
-use litellm_domain::identity::login::VerifiedAssertion;
+use litellm_domain::identity::login::{LoginDenied, VerifiedAssertion};
 use litellm_domain::identity::provider::{OidcConfig, ProviderKind};
 use litellm_domain::ids::{IdentityProviderId, LicenseId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_infra_http::{HttpClients, HttpConfig};
+use litellm_infra_identity::saml::{
+    BergshamraSamlVerifier, ExtractedAssertion, to_verified_assertion,
+};
 use litellm_infra_identity::{OidcSettings, OpenIdClient};
 use litellm_infra_postgres::identity::PgIdentityRepo;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::logins::PgLoginRepo;
-use litellm_infra_redis::{KeySpace, RedisFlowStore, RedisSessionStore};
+use litellm_infra_redis::{KeySpace, RedisClient, RedisFlowStore, RedisSessionStore};
 use litellm_ports::identity::{
     IdentityRepo, IdpError, OidcBegin, OidcClient, OidcCredentials, OidcExchange, ProviderRow,
+    SamlCredentials, SamlRejection, SpKeypair, SpKeys,
 };
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
@@ -31,12 +37,24 @@ use crate::infra_identity::webhook::loopback_policy;
 use crate::infra_redis::limiter::connect;
 use crate::support::bounded;
 use crate::support::fake_idp::{FakeClient, FakeIdp, FakeUser, Fault, Mint};
+use crate::support::saml_idp::{
+    IDP_ENTITY, IdpKey, SP_ENTITY, Sign, Spec, ec_key, metadata_xml, rsa_key, second_rsa_key,
+};
 use litellm_app::identity::sessions::IssuedSession;
+use litellm_test_suite::redis::kill_client;
 
 const CLIENT_ID: &str = "gateway";
 
 fn callback_url() -> Url {
     Url::parse("https://gw.example.test/auth/v1/oidc/callback").unwrap()
+}
+
+struct SamlSecrets(Option<SpKeys>);
+
+impl SamlCredentials for SamlSecrets {
+    async fn sp_keys(&self, _p: &ProviderRow) -> Result<Option<SpKeys>, IdpError> {
+        Ok(self.0.clone())
+    }
 }
 
 struct Secret(Option<SecretValue>);
@@ -110,6 +128,8 @@ type TestSso = Sso<
     RedisFlowStore,
     Via,
     Secret,
+    BergshamraSamlVerifier,
+    SamlSecrets,
 >;
 
 struct SsoRig {
@@ -124,6 +144,23 @@ async fn build_sso(
     local_issuer: Url,
     secret: Option<SecretValue>,
 ) -> TestSso {
+    build_sso_with(
+        rig,
+        local_issuer,
+        secret,
+        SamlSecrets(None),
+        connect(&rig._redis).await,
+    )
+    .await
+}
+
+async fn build_sso_with(
+    rig: &Rig<NoSsoWebhook>,
+    local_issuer: Url,
+    secret: Option<SecretValue>,
+    saml: SamlSecrets,
+    client: RedisClient,
+) -> TestSso {
     let settings = OidcSettings {
         platform_policy: loopback_policy(),
         jwks_refresh_cooldown: std::time::Duration::ZERO,
@@ -136,10 +173,7 @@ async fn build_sso(
         ),
         local_issuer,
     };
-    let flows = RedisFlowStore::new(
-        connect(&rig._redis).await,
-        KeySpace::new(rig._redis.prefix()),
-    );
+    let flows = RedisFlowStore::new(client, KeySpace::new(rig._redis.prefix()));
     let login = LoginOrchestrator::new(
         Arc::clone(&rig.sessions),
         rig.license.clone(),
@@ -152,6 +186,8 @@ async fn build_sso(
         flows,
         via,
         Secret(secret),
+        BergshamraSamlVerifier::new(),
+        saml,
         rig.license.clone(),
         &Url::parse("https://gw.example.test/").unwrap(),
     )
@@ -1087,4 +1123,907 @@ async fn entra_group_overage_falls_back_to_graph() {
         "{} groups, expected at least {expected}",
         assertion.groups.len()
     );
+}
+
+const SAML_CASE_ACS: &str = "https://gw.example.test/auth/v1/saml/acs";
+
+fn saml_config(keys: &[&IdpKey], extra: Value) -> Value {
+    let mut config = json!({
+        "idp_metadata_xml": metadata_xml(keys),
+        "idp_entity_id": IDP_ENTITY,
+        "sp_entity_id": SP_ENTITY,
+        "max_issue_delay_s": 300,
+        "attribute_map": {"email": "email", "display_name": "displayName", "groups": "groups"},
+    });
+    if let (Some(base), Some(more)) = (config.as_object_mut(), extra.as_object()) {
+        base.extend(more.clone());
+    }
+    config
+}
+
+fn sp_keypair(key: &IdpKey) -> SpKeypair {
+    SpKeypair::validated(SecretValue::new(key.key_pem.clone()), key.cert_pem.clone()).unwrap()
+}
+
+struct SamlRig {
+    rig: Rig<NoSsoWebhook>,
+    sso: TestSso,
+    client: RedisClient,
+    provider: IdentityProviderId,
+}
+
+impl SamlRig {
+    async fn new(case: &str) -> SamlRig {
+        SamlRig::with(case, json!({}), None).await
+    }
+
+    async fn with(case: &str, extra: Value, sp_keys: Option<SpKeys>) -> SamlRig {
+        let rig = rig(case).await;
+        rig.grant(&["saml_sso", "org_idp"], json!({})).await;
+        let client = connect(&rig._redis).await;
+        let sso = build_sso_with(
+            &rig,
+            Url::parse("https://unused.example.test/").unwrap(),
+            None,
+            SamlSecrets(sp_keys),
+            client.clone(),
+        )
+        .await;
+        let provider = rig
+            .provider(
+                None,
+                ProviderKind::Saml,
+                saml_config(&[rsa_key()], extra),
+                Role::OrgAdmin,
+            )
+            .await;
+        SamlRig {
+            rig,
+            sso,
+            client,
+            provider,
+        }
+    }
+
+    fn now(&self) -> jiff::Timestamp {
+        use litellm_ports::clock::Clock;
+        self.rig.fx.clock.now()
+    }
+
+    fn spec(&self) -> Spec {
+        Spec::at(self.now())
+    }
+
+    async fn post(
+        &self,
+        sso: &TestSso,
+        spec: &Spec,
+        relay_state: Option<&str>,
+        binding: Option<&SecretValue>,
+    ) -> Result<(IssuedSession, String), SsoError> {
+        sso.saml_acs(
+            self.provider,
+            SecretValue::new(spec.b64(rsa_key())),
+            relay_state,
+            binding,
+            &ctx(),
+        )
+        .await
+    }
+
+    async fn solicited(&self, return_to: Option<&str>) -> (String, Spec, SecretValue) {
+        let started = self
+            .sso
+            .saml_start(self.provider, return_to, &ctx())
+            .await
+            .unwrap();
+        let id = started
+            .redirect_url
+            .query_pairs()
+            .find(|(k, _)| k == "RelayState")
+            .unwrap()
+            .1
+            .into_owned();
+        let spec = Spec {
+            in_response_to: Some(id.clone()),
+            ..self.spec()
+        };
+        (id, spec, started.binding)
+    }
+}
+
+fn refusal(error: SsoError) -> SamlRejection {
+    match error {
+        SsoError::Saml(rejection) => rejection,
+        other => panic!("expected a saml refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn saml_end_to_end_with_sp_signed_authn_request() {
+    bounded(async {
+        let sp_keys = SpKeys {
+            current: sp_keypair(second_rsa_key()),
+            next: Some(sp_keypair(ec_key())),
+        };
+        let s = SamlRig::with(
+            "sso_saml_e2e",
+            json!({"authn_requests_signed": true}),
+            Some(sp_keys),
+        )
+        .await;
+        let users = s.rig.users().await;
+
+        let started = s
+            .sso
+            .saml_start(s.provider, Some("/ui/keys?tab=1"), &ctx())
+            .await
+            .unwrap();
+        let binding = started.binding.clone();
+        let query: std::collections::BTreeMap<String, String> =
+            started.redirect_url.query_pairs().into_owned().collect();
+        assert!(query.contains_key("Signature") && query.contains_key("SigAlg"));
+        let id = query["RelayState"].clone();
+        let spec = Spec {
+            in_response_to: Some(id.clone()),
+            ..s.spec()
+        };
+
+        let (session, return_to) = s
+            .post(&s.sso, &spec, Some(&id), Some(&binding))
+            .await
+            .unwrap();
+
+        assert_eq!(return_to, "/ui/keys?tab=1");
+        assert!(s.rig.authenticate(&session).await.unwrap().is_empty());
+        assert_eq!(s.rig.users().await, users + 1);
+        let metadata = s.sso.saml_metadata(s.provider).await.unwrap();
+        assert!(metadata.contains(&second_rsa_key().cert_b64()));
+        assert!(
+            metadata.contains(&ec_key().cert_b64()),
+            "the rotation certificate is published"
+        );
+        assert!(metadata.contains("AuthnRequestsSigned=\"true\""));
+
+        let again = s.post(&s.sso, &spec, Some(&id), Some(&binding)).await;
+        assert_eq!(
+            refusal(again.unwrap_err()),
+            SamlRejection::InResponseTo,
+            "the request id is spent"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn saml_replay_rejected_across_two_instances() {
+    bounded(async {
+        let s = SamlRig::with(
+            "sso_saml_replay",
+            json!({"allow_idp_initiated": true}),
+            None,
+        )
+        .await;
+        let second = build_sso_with(
+            &s.rig,
+            Url::parse("https://unused.example.test/").unwrap(),
+            None,
+            SamlSecrets(None),
+            connect(&s.rig._redis).await,
+        )
+        .await;
+        let spec = Spec {
+            assertion_id: "_replayed-assertion".to_owned(),
+            ..s.spec().unsolicited()
+        };
+
+        s.post(&s.sso, &spec, None, None).await.unwrap();
+        let replay = s.post(&second, &spec, None, None).await;
+        assert_eq!(refusal(replay.unwrap_err()), SamlRejection::Replay);
+
+        let fresh = Spec {
+            assertion_id: "_after-the-cache-went-away".to_owned(),
+            response_id: "_resp-after".to_owned(),
+            ..s.spec().unsolicited()
+        };
+        kill_client(&s.rig._redis, s.client.connection_id().await.unwrap())
+            .await
+            .unwrap();
+        let down = s.post(&s.sso, &fresh, None, None).await;
+        assert_eq!(
+            refusal(down.unwrap_err()),
+            SamlRejection::ReplayCacheUnavailable,
+            "an unknown replay answer is a refusal"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_same_assertion_id_at_two_providers_is_not_a_replay() {
+    bounded(async {
+        let s = SamlRig::with(
+            "sso_saml_replay_scope",
+            json!({"allow_idp_initiated": true}),
+            None,
+        )
+        .await;
+        let other = s
+            .rig
+            .provider(
+                None,
+                ProviderKind::Saml,
+                saml_config(&[rsa_key()], json!({"allow_idp_initiated": true})),
+                Role::OrgAdmin,
+            )
+            .await;
+        let spec = Spec {
+            assertion_id: "_shared-id".to_owned(),
+            ..s.spec().unsolicited()
+        };
+        s.post(&s.sso, &spec, None, None).await.unwrap();
+        let other_user = Spec {
+            name_id: "bob@acme.example".to_owned(),
+            ..spec
+        };
+        let elsewhere = s
+            .sso
+            .saml_acs(
+                other,
+                SecretValue::new(other_user.b64(rsa_key())),
+                None,
+                None,
+                &ctx(),
+            )
+            .await;
+        assert!(elsewhere.is_ok(), "{elsewhere:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn idp_initiated_off_by_default() {
+    bounded(async {
+        let s = SamlRig::new("sso_saml_unsolicited").await;
+        let unsolicited = Spec {
+            assertion_id: "_idp-initiated".to_owned(),
+            ..s.spec().unsolicited()
+        };
+        let refused = s.post(&s.sso, &unsolicited, None, None).await;
+        assert_eq!(
+            refusal(refused.unwrap_err()),
+            SamlRejection::UnsolicitedNotAllowed
+        );
+
+        let (_, answering, binding) = s.solicited(None).await;
+        let wrong_state = s
+            .post(
+                &s.sso,
+                &answering,
+                Some("unknown-relay-state"),
+                Some(&binding),
+            )
+            .await;
+        assert_eq!(
+            refusal(wrong_state.unwrap_err()),
+            SamlRejection::InResponseTo,
+            "an answer to a request this gateway does not know"
+        );
+        let allowing = SamlRig::with(
+            "sso_saml_unsolicited_on",
+            json!({"allow_idp_initiated": true}),
+            None,
+        )
+        .await;
+        let ok = allowing.post(&allowing.sso, &unsolicited, None, None).await;
+        assert!(ok.is_ok(), "{ok:?}");
+        let replay = allowing.post(&allowing.sso, &unsolicited, None, None).await;
+        assert_eq!(refusal(replay.unwrap_err()), SamlRejection::Replay);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_request_started_for_another_provider_is_refused() {
+    bounded(async {
+        let s = SamlRig::new("sso_saml_other_provider").await;
+        let other = s
+            .rig
+            .provider(
+                None,
+                ProviderKind::Saml,
+                saml_config(&[rsa_key()], json!({})),
+                Role::OrgAdmin,
+            )
+            .await;
+        let (id, spec, binding) = s.solicited(None).await;
+        let outcome = s
+            .sso
+            .saml_acs(
+                other,
+                SecretValue::new(spec.b64(rsa_key())),
+                Some(&id),
+                Some(&binding),
+                &ctx(),
+            )
+            .await;
+        assert_eq!(refusal(outcome.unwrap_err()), SamlRejection::InResponseTo);
+        let spent = s.post(&s.sso, &spec, Some(&id), Some(&binding)).await;
+        assert!(
+            spent.is_err(),
+            "the parked request was taken by the first attempt"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn non_success_status_rejected() {
+    bounded(async {
+        let s = SamlRig::new("sso_saml_status").await;
+        let users = s.rig.users().await;
+        let (id, spec, binding) = s.solicited(None).await;
+        let denied = Spec {
+            status: "urn:oasis:names:tc:SAML:2.0:status:AuthnFailed".to_owned(),
+            omit_assertion: true,
+            sign: Sign::Response,
+            ..spec
+        };
+        let outcome = s.post(&s.sso, &denied, Some(&id), Some(&binding)).await;
+        assert_eq!(
+            refusal(outcome.unwrap_err()),
+            SamlRejection::Status("urn:oasis:names:tc:SAML:2.0:status:AuthnFailed".to_owned())
+        );
+        assert_eq!(s.rig.users().await, users);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_error_a_browser_sees_names_no_reason() {
+    bounded(async {
+        let s = SamlRig::new("sso_saml_uniform").await;
+        let (id, spec, binding) = s.solicited(None).await;
+        let tampered = Spec {
+            audience: Some("https://elsewhere.example".to_owned()),
+            ..spec
+        };
+        let error = s
+            .post(&s.sso, &tampered, Some(&id), Some(&binding))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "saml login refused");
+        assert!(!format!("{error}").contains("udience"));
+        let unsigned = s
+            .sso
+            .saml_acs(s.provider, SecretValue::new("###"), None, None, &ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(unsigned.to_string(), "saml login refused");
+        for bad_return in ["//evil.example", "https://evil.example", "/ok\\evil"] {
+            let outcome = s.sso.saml_start(s.provider, Some(bad_return), &ctx()).await;
+            assert_eq!(
+                outcome.unwrap_err(),
+                SsoError::InvalidReturnTo,
+                "{bad_return}"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn saml_requires_the_licensed_features() {
+    bounded(async {
+        let rig = rig("sso_saml_license").await;
+        let client = connect(&rig._redis).await;
+        let sso = build_sso_with(
+            &rig,
+            Url::parse("https://unused.example.test/").unwrap(),
+            None,
+            SamlSecrets(None),
+            client,
+        )
+        .await;
+        let platform = rig
+            .provider(
+                None,
+                ProviderKind::Saml,
+                saml_config(&[rsa_key()], json!({})),
+                Role::OrgAdmin,
+            )
+            .await;
+        let org_provider = rig
+            .provider(
+                Some(rig.org()),
+                ProviderKind::Saml,
+                saml_config(&[rsa_key()], json!({})),
+                Role::OrgAdmin,
+            )
+            .await;
+        for entry in [platform, org_provider] {
+            assert_eq!(
+                sso.saml_start(entry, None, &ctx()).await.unwrap_err(),
+                SsoError::LicenseRequired(FeatureId::SamlSso)
+            );
+            assert_eq!(
+                sso.saml_metadata(entry).await.unwrap_err(),
+                SsoError::LicenseRequired(FeatureId::SamlSso)
+            );
+        }
+        let license = rig.grant(&["saml_sso"], json!({})).await;
+        assert!(sso.saml_start(platform, None, &ctx()).await.is_ok());
+        assert_eq!(
+            sso.saml_start(org_provider, None, &ctx())
+                .await
+                .unwrap_err(),
+            SsoError::LicenseRequired(FeatureId::OrgIdp)
+        );
+        rig.service.remove(&rig.fx.h.root, license).await.unwrap();
+        rig.evaluator.evaluate_once().await.unwrap();
+        let spec = Spec::at(litellm_ports::clock::Clock::now(&rig.fx.clock));
+        let blocked = sso
+            .saml_acs(
+                platform,
+                SecretValue::new(spec.b64(rsa_key())),
+                None,
+                None,
+                &ctx(),
+            )
+            .await;
+        assert_eq!(
+            blocked.unwrap_err(),
+            SsoError::LicenseRequired(FeatureId::SamlSso)
+        );
+        let oidc_only = sso.oidc_start(platform, None, &ctx()).await;
+        assert_eq!(oidc_only.unwrap_err(), SsoError::UnknownProvider);
+        let unknown = IdentityProviderId::new(ulid::Ulid::new());
+        assert_eq!(
+            sso.saml_start(unknown, None, &ctx()).await.unwrap_err(),
+            SsoError::UnknownProvider
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn saml_email_trusted_only_when_covered_by_signature() {
+    bounded(async {
+        let s = SamlRig::new("sso_saml_email_trust").await;
+        let org_provider = s
+            .rig
+            .provider(
+                Some(s.rig.org()),
+                ProviderKind::Saml,
+                saml_config(&[rsa_key()], json!({})),
+                Role::OrgAdmin,
+            )
+            .await;
+        s.rig.verify_domain("acme.example", s.rig.org()).await;
+        let cfg = saml_cfg_of(&saml_config(&[rsa_key()], json!({})));
+        let extracted = ExtractedAssertion {
+            name_id: "alice@acme.example".to_owned(),
+            name_id_format: Some(
+                "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress".to_owned(),
+            ),
+            attributes: Default::default(),
+        };
+        let users = s.rig.users().await;
+
+        let uncovered = to_verified_assertion(org_provider, &cfg, &extracted, false);
+        assert_eq!(uncovered.email_verified, None);
+        assert_eq!(
+            s.rig.complete(uncovered).await,
+            Err(LoginFailure::Denied(LoginDenied::EmailUntrusted))
+        );
+        assert_eq!(s.rig.users().await, users);
+
+        let covered = to_verified_assertion(org_provider, &cfg, &extracted, true);
+        assert_eq!(covered.email_verified, Some(true));
+        assert!(s.rig.complete(covered).await.is_ok());
+        assert_eq!(s.rig.users().await, users + 1);
+    })
+    .await;
+}
+
+fn saml_cfg_of(json: &Value) -> litellm_domain::identity::provider::SamlConfig {
+    use litellm_domain::identity::provider::{ProviderConfig, ProviderScope, validate_config};
+    let Ok(ProviderConfig::Saml(cfg)) =
+        validate_config(ProviderKind::Saml, ProviderScope::Platform, json)
+    else {
+        panic!("saml config must validate");
+    };
+    cfg
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn saml_org_jit_still_requires_verified_domain() {
+    bounded(async {
+        let s = SamlRig::new("sso_saml_org_domain").await;
+        let org_provider = s
+            .rig
+            .provider(
+                Some(s.rig.org()),
+                ProviderKind::Saml,
+                saml_config(&[rsa_key()], json!({"allow_idp_initiated": true})),
+                Role::OrgAdmin,
+            )
+            .await;
+        let other = s.rig.fx.h.org("other").await;
+        s.rig.pending_domain("pending.example", s.rig.org()).await;
+        s.rig.verify_domain("other.example", other).await;
+        let users = s.rig.users().await;
+        let post = |spec: Spec| {
+            let sso = &s.sso;
+            async move {
+                sso.saml_acs(
+                    org_provider,
+                    SecretValue::new(spec.b64(rsa_key())),
+                    None,
+                    None,
+                    &ctx(),
+                )
+                .await
+            }
+        };
+
+        let pending = post(Spec {
+            assertion_id: "_pending".to_owned(),
+            name_id: "alice@pending.example".to_owned(),
+            ..s.spec().unsolicited()
+        })
+        .await;
+        let foreign = post(Spec {
+            assertion_id: "_foreign".to_owned(),
+            name_id: "mallory@other.example".to_owned(),
+            ..s.spec().unsolicited()
+        })
+        .await;
+        assert_eq!(pending.unwrap_err(), SsoError::Refused);
+        assert_eq!(foreign.unwrap_err(), SsoError::Refused);
+        assert_eq!(s.rig.users().await, users);
+
+        let extracted = ExtractedAssertion {
+            name_id: "alice@pending.example".to_owned(),
+            name_id_format: Some(
+                "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress".to_owned(),
+            ),
+            attributes: Default::default(),
+        };
+        let cfg = saml_cfg_of(&saml_config(&[rsa_key()], json!({})));
+        let exact = s
+            .rig
+            .complete(to_verified_assertion(org_provider, &cfg, &extracted, true))
+            .await;
+        assert_eq!(
+            exact,
+            Err(LoginFailure::Denied(LoginDenied::NotProvisioned))
+        );
+
+        s.rig.verify_domain("acme.example", s.rig.org()).await;
+        let verified = post(Spec {
+            assertion_id: "_verified".to_owned(),
+            ..s.spec().unsolicited()
+        })
+        .await;
+        assert!(verified.is_ok(), "{verified:?}");
+        assert_eq!(s.rig.users().await, users + 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn saml_email_in_use_does_not_auto_link() {
+    bounded(async {
+        let s = SamlRig::with(
+            "sso_saml_email_in_use",
+            json!({"allow_idp_initiated": true}),
+            None,
+        )
+        .await;
+        let first = Spec {
+            assertion_id: "_first".to_owned(),
+            ..s.spec().unsolicited()
+        };
+        s.post(&s.sso, &first, None, None).await.unwrap();
+        let existing = s.rig.user_id("alice@acme.example").await;
+        let other_provider = s
+            .rig
+            .provider(
+                None,
+                ProviderKind::Saml,
+                saml_config(&[rsa_key()], json!({"allow_idp_initiated": true})),
+                Role::OrgAdmin,
+            )
+            .await;
+        let (users, identities) = (s.rig.users().await, s.rig.identities().await);
+
+        let clash = Spec {
+            assertion_id: "_second".to_owned(),
+            name_id: "alice@acme.example".to_owned(),
+            ..s.spec().unsolicited()
+        };
+        let outcome = s
+            .sso
+            .saml_acs(
+                other_provider,
+                SecretValue::new(clash.b64(rsa_key())),
+                None,
+                None,
+                &ctx(),
+            )
+            .await;
+
+        assert_eq!(outcome.unwrap_err(), SsoError::Refused);
+        assert_eq!(s.rig.users().await, users);
+        assert_eq!(s.rig.identities().await, identities);
+        assert_eq!(s.rig.user_id("alice@acme.example").await, existing);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn saml_email_normalized_by_domain_function() {
+    bounded(async {
+        let s = SamlRig::with(
+            "sso_saml_email_norm",
+            json!({"allow_idp_initiated": true}),
+            None,
+        )
+        .await;
+        let first = Spec {
+            assertion_id: "_first".to_owned(),
+            ..s.spec().unsolicited()
+        };
+        s.post(&s.sso, &first, None, None).await.unwrap();
+        let other_provider = s
+            .rig
+            .provider(
+                None,
+                ProviderKind::Saml,
+                saml_config(&[rsa_key()], json!({"allow_idp_initiated": true})),
+                Role::OrgAdmin,
+            )
+            .await;
+        let users = s.rig.users().await;
+
+        let shouting = Spec {
+            assertion_id: "_shouting".to_owned(),
+            name_id: "  ALICE@Acme.Example ".to_owned(),
+            ..s.spec().unsolicited()
+        };
+        let outcome = s
+            .sso
+            .saml_acs(
+                other_provider,
+                SecretValue::new(shouting.b64(rsa_key())),
+                None,
+                None,
+                &ctx(),
+            )
+            .await;
+
+        assert_eq!(
+            outcome.unwrap_err(),
+            SsoError::Refused,
+            "the same address, spelled differently"
+        );
+        assert_eq!(s.rig.users().await, users);
+        assert_eq!(s.rig.users_with_email("alice@acme.example").await, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn saml_login_consumes_an_invitation_only_for_the_inviting_orgs_verified_domain() {
+    bounded(async {
+        let s = SamlRig::new("sso_saml_invitation").await;
+        let org_provider = s
+            .rig
+            .provider(
+                Some(s.rig.org()),
+                ProviderKind::Saml,
+                saml_config(&[rsa_key()], json!({"allow_idp_initiated": true})),
+                Role::OrgAdmin,
+            )
+            .await;
+        s.rig.verify_domain("acme.example", s.rig.org()).await;
+        let invitation = s
+            .rig
+            .invite(
+                "alice@acme.example",
+                s.rig.org(),
+                Some(s.rig.team()),
+                "member",
+                3600,
+            )
+            .await;
+
+        let spec = Spec {
+            assertion_id: "_invited".to_owned(),
+            ..s.spec().unsolicited()
+        };
+        let (session, _) = s
+            .sso
+            .saml_acs(
+                org_provider,
+                SecretValue::new(spec.b64(rsa_key())),
+                None,
+                None,
+                &ctx(),
+            )
+            .await
+            .unwrap();
+
+        assert!(s.rig.accepted(invitation).await);
+        let member = s.rig.user_id("alice@acme.example").await;
+        assert_eq!(
+            s.rig.memberships(member).await,
+            vec![("member".to_owned(), Some(s.rig.team().ulid()), false)]
+        );
+        assert!(s.rig.authenticate(&session).await.is_ok());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn saml_end_to_end_keycloak() {
+    let Some(admin) = litellm_test_suite::keycloak::KeycloakAdmin::connect(
+        "app::identity::sso::saml_end_to_end_keycloak",
+    )
+    .unwrap() else {
+        return;
+    };
+    use litellm_test_suite::browser::{Browser, saml_post_form};
+    use litellm_test_suite::keycloak::{SamlClientSpec, UserSpec};
+    let realm = admin.create_realm().await.unwrap();
+    let client = realm
+        .saml_client(SamlClientSpec {
+            entity_id: SP_ENTITY.to_owned(),
+            acs_url: SAML_CASE_ACS.parse().unwrap(),
+            sign_document: true,
+            sign_assertions: true,
+            signature_algorithm: "RSA_SHA256",
+            encrypt_assertions: false,
+        })
+        .await
+        .unwrap();
+    realm
+        .user(UserSpec {
+            username: "bob".to_owned(),
+            email: "bob@example.test".to_owned(),
+            email_verified: true,
+            password: SecretValue::new("bob-pw-1"),
+            groups: Vec::new(),
+            attributes: Default::default(),
+        })
+        .await
+        .unwrap();
+    let case = "sso_saml_keycloak";
+    let s = bounded(async {
+        let rig = rig(case).await;
+        rig.grant(&["saml_sso"], json!({})).await;
+        let client_conn = connect(&rig._redis).await;
+        let sso = build_sso_with(
+            &rig,
+            Url::parse("https://unused.example.test/").unwrap(),
+            None,
+            SamlSecrets(None),
+            client_conn.clone(),
+        )
+        .await;
+        let provider = rig
+            .provider(
+                None,
+                ProviderKind::Saml,
+                json!({
+                    "idp_metadata_xml": client.idp_metadata_xml,
+                    "idp_entity_id": realm.issuer.as_str(),
+                    "sp_entity_id": SP_ENTITY,
+                    "max_issue_delay_s": 300,
+                }),
+                Role::OrgAdmin,
+            )
+            .await;
+        SamlRig {
+            rig,
+            sso,
+            client: client_conn,
+            provider,
+        }
+    })
+    .await;
+
+    let started = s
+        .sso
+        .saml_start(s.provider, Some("/ui/keys"), &ctx())
+        .await
+        .unwrap();
+    let url = started.redirect_url.clone();
+    let relay = url
+        .query_pairs()
+        .find(|(k, _)| k == "RelayState")
+        .unwrap()
+        .1
+        .into_owned();
+    let mut browser = Browser::new(vec!["127.0.0.0/8".parse().unwrap()]).unwrap();
+    let first = browser.get(&url).await.unwrap();
+    let login_page = browser.follow(first, |_| false).await.unwrap();
+    let done = browser
+        .keycloak_login(&login_page, "bob", &SecretValue::new("bob-pw-1"))
+        .await
+        .unwrap();
+    let post = saml_post_form(&done).unwrap();
+    let (session, return_to) = s
+        .sso
+        .saml_acs(
+            s.provider,
+            SecretValue::new(post.saml_response),
+            Some(&relay),
+            Some(&started.binding),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(return_to, "/ui/keys");
+    assert!(s.rig.authenticate(&session).await.is_ok());
+    realm.delete().await.unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn saml_acs_needs_the_binding_of_the_browser_that_started_the_login() {
+    bounded(async {
+        let s = SamlRig::new("sso_saml_binding").await;
+        let users = s.rig.users().await;
+        for (case, given) in [
+            ("missing", None),
+            ("wrong", Some(SecretValue::new("another-browsers-secret"))),
+        ] {
+            let (id, spec, _) = s.solicited(Some("/ui")).await;
+            let outcome = s.post(&s.sso, &spec, Some(&id), given.as_ref()).await;
+            assert_eq!(
+                refusal(outcome.unwrap_err()),
+                SamlRejection::BindingMismatch,
+                "{case}"
+            );
+            assert_eq!(s.rig.users().await, users, "{case}");
+        }
+
+        let (id, spec, binding) = s.solicited(Some("/ui")).await;
+        let tampered = Spec {
+            audience: Some("https://elsewhere.example".to_owned()),
+            ..spec.clone()
+        };
+        let before_verification = s.post(&s.sso, &tampered, Some(&id), None).await;
+        assert_eq!(
+            refusal(before_verification.unwrap_err()),
+            SamlRejection::BindingMismatch,
+            "the binding is checked before the response is verified"
+        );
+
+        let (id, spec, binding_ok) = s.solicited(Some("/ui")).await;
+        let (session, return_to) = s
+            .post(&s.sso, &spec, Some(&id), Some(&binding_ok))
+            .await
+            .unwrap();
+        assert_eq!(return_to, "/ui");
+        assert!(s.rig.authenticate(&session).await.is_ok());
+        assert!(binding.expose().len() >= 43);
+        assert_ne!(binding.expose(), binding_ok.expose());
+    })
+    .await;
 }
