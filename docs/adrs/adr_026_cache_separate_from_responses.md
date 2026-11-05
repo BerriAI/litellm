@@ -20,7 +20,7 @@ Status: Accepted **[设计方决定]**
 
 **L2 加密在 app 层，存储只存不透明字节（D41）。** `CacheStore` 的 `CacheEntry.payload` 是不透明字节，L1 进程内存中为明文，L2 Redis 中为 `app::secrets::TeamSealer` 用 team 级 DEK 加密的密文。Redis 中不保存明文提示与输出，infra-redis 也不需要持有任何团队密钥。`CacheEntry.ttl_s` 在 `get` 时是剩余存活秒数，L2 命中提升到 L1 时不会使存活期翻倍（E-T14-1）
 
-**输出检查先于发送，写缓存晚于账本提交。** 缓存保存的是输出插件处理前的可复用结果，存储前经过组织的数据保留策略检查，每次命中仍执行当前输出插件。只在输出检查与账本提交成功之后写缓存，对已存在的结算结果（`SettleOutcome::Existing`）不写，缓存写失败不影响已提交结果。命中产生独立的零费用 operation 与 UsageEvent，`cache_hit = true`，非命中的 LLM 结算写 `cache_hit = false` 并带 group id
+**输出检查先于发送，写缓存晚于账本提交。** 缓存保存的是输出插件处理前的可复用结果，存储前按组织数据保留规则限定条目 TTL（见 Consequences），每次命中仍执行当前输出插件。只在输出检查与账本提交成功之后写缓存，对已存在的结算结果（`SettleOutcome::Existing`）不写，缓存写失败不影响已提交结果。命中产生独立的零费用 operation 与 UsageEvent，`cache_hit = true`，非命中的 LLM 结算写 `cache_hit = false` 并带 group id
 
 ## Alternatives Considered
 
@@ -43,4 +43,4 @@ Costs:
 
 - 命中需要一次额外的授权检查，换取不泄漏
 - 缓存键更保守，带不同控制项的相同请求不共用条目，命中率下降
-- 组织数据保留策略检查在 P3 尚未接入。设计 §8.5 要求存储前检查"组织的数据保留策略"，但设计与 domain 都没有该策略的模型，需要用户确认其内容，见设计 §8.5 的待确认项
+- 组织数据保留以缓存条目 TTL 上限的形式生效（用户决定，2026-11-05）：写入时取缓存 TTL、组织请求日志保留期与 team 的 body_retention_days 三者的最小值，保留期为 0 即不缓存，读取时不再检查。该规则由 P3 Task 45b 接入，在此之前 P3 的缓存写入不受保留设置约束
