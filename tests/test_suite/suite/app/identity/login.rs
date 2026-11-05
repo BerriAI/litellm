@@ -1465,6 +1465,7 @@ impl<W: SsoWebhookClient> Rig<W> {
 async fn first_sso_login_of_an_invited_address_creates_the_invited_member() {
     bounded(async {
         let rig = rig("login_invited_first").await;
+        rig.verify_domain("acme.test", rig.org()).await;
         let team = rig.team();
         let org_provider = rig.org_oidc(json!({}), Role::OrgAdmin).await;
         let invitation = rig
@@ -1719,6 +1720,8 @@ async fn an_invitation_never_links_an_existing_account_and_stays_pending() {
 async fn placeholder_invalid_and_non_ascii_look_alike_addresses_never_match() {
     bounded(async {
         let rig = rig("login_invited_lookalike").await;
+        rig.verify_domain("corp.invalid", rig.org()).await;
+        rig.verify_domain("jit.invalid", rig.org()).await;
         let provider = rig.org_oidc(json!({}), Role::OrgAdmin).await;
         let corp = rig
             .invite("dev@corp.invalid", rig.org(), None, "org_admin", 3600)
@@ -1766,6 +1769,7 @@ async fn placeholder_invalid_and_non_ascii_look_alike_addresses_never_match() {
 async fn organization_policy_keeps_a_refused_invitation_pending() {
     bounded(async {
         let rig = rig("login_invited_policy").await;
+        rig.verify_domain("acme.test", rig.org()).await;
         let provider = rig.org_oidc(json!({}), Role::OrgAdmin).await;
         let other = rig.platform_oidc().await;
         let invitation = rig
@@ -1800,6 +1804,7 @@ async fn organization_policy_keeps_a_refused_invitation_pending() {
 async fn invited_login_at_the_user_limit_is_refused_and_leaves_the_invitation_pending() {
     bounded(async {
         let rig = rig("login_invited_limit").await;
+        rig.verify_domain("acme.test", rig.org()).await;
         let provider = rig.org_oidc(json!({}), Role::OrgAdmin).await;
         let counted = rig.usage("users").await;
         rig.grant(&["org_idp"], json!({"max_users": counted})).await;
@@ -1824,6 +1829,7 @@ async fn invited_login_at_the_user_limit_is_refused_and_leaves_the_invitation_pe
 async fn one_invitation_is_consumed_once_by_concurrent_logins() {
     bounded(async {
         let rig = rig("login_invited_race").await;
+        rig.verify_domain("acme.test", rig.org()).await;
         let provider = rig.org_oidc(json!({}), Role::OrgAdmin).await;
         let invitation = rig
             .invite("race@acme.test", rig.org(), None, "org_admin", 3600)
@@ -1858,6 +1864,111 @@ async fn one_invitation_is_consumed_once_by_concurrent_logins() {
         assert_eq!(rig.identities().await, 1);
         assert_eq!(rig.usage("users").await, counted + 1);
         assert_eq!(rig.audits("identity.login_invited").await, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_org_idp_cannot_consume_an_invitation_for_a_domain_its_org_has_not_verified() {
+    bounded(async {
+        let rig = rig("login_invited_unverified_domain").await;
+        let provider = rig.org_oidc(json!({}), Role::OrgAdmin).await;
+        sqlx::query!(
+            "UPDATE identity_providers SET jit_enabled = false WHERE id = $1",
+            to_uuid(provider.ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        rig.directory.reload().await.unwrap();
+        let invitation = rig
+            .invite("victim@thirdparty.test", rig.org(), None, "org_admin", 3600)
+            .await;
+
+        let squat = rig
+            .complete(assertion(
+                provider,
+                "s-squat",
+                "victim@thirdparty.test",
+                true,
+                &[],
+            ))
+            .await;
+
+        assert_eq!(squat, Err(denied(LoginDenied::NotProvisioned)));
+        assert!(!rig.accepted(invitation).await);
+        assert_eq!(rig.users_with_email("victim@thirdparty.test").await, 0);
+
+        rig.pending_domain("pend.test", rig.org()).await;
+        let pending_invitation = rig
+            .invite("victim@pend.test", rig.org(), None, "org_admin", 3600)
+            .await;
+        let pending = rig
+            .complete(assertion(provider, "s-pend", "victim@pend.test", true, &[]))
+            .await;
+        assert_eq!(
+            pending,
+            Err(denied(LoginDenied::NotProvisioned)),
+            "a pending claim does not vouch"
+        );
+        assert!(!rig.accepted(pending_invitation).await);
+
+        let other = rig.fx.h.org("other").await;
+        rig.verify_domain("thirdparty.test", other).await;
+        let foreign = rig
+            .complete(assertion(
+                provider,
+                "s-squat",
+                "victim@thirdparty.test",
+                true,
+                &[],
+            ))
+            .await;
+        assert_eq!(foreign, Err(denied(LoginDenied::NotProvisioned)));
+        assert!(!rig.accepted(invitation).await);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn an_invitation_authorizes_the_account_even_when_jit_is_off() {
+    bounded(async {
+        let rig = rig("login_invited_jit_off").await;
+        rig.verify_domain("acme.test", rig.org()).await;
+        let provider = rig.org_oidc(json!({}), Role::OrgAdmin).await;
+        sqlx::query!(
+            "UPDATE identity_providers SET jit_enabled = false WHERE id = $1",
+            to_uuid(provider.ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        rig.directory.reload().await.unwrap();
+        let invitation = rig
+            .invite("ivy@acme.test", rig.org(), None, "org_admin", 3600)
+            .await;
+
+        let uninvited = rig
+            .complete(assertion(
+                provider,
+                "s-uninvited",
+                "uninvited@acme.test",
+                true,
+                &[],
+            ))
+            .await;
+        assert_eq!(uninvited, Err(denied(LoginDenied::NotProvisioned)));
+        assert_eq!(rig.users_with_email("uninvited@acme.test").await, 0);
+
+        let invited = rig
+            .ok(assertion(provider, "s-ivy", "ivy@acme.test", true, &[]))
+            .await;
+
+        assert!(rig.authenticate(&invited).await.is_ok());
+        assert!(rig.accepted(invitation).await);
+        assert_eq!(rig.users_with_email("ivy@acme.test").await, 1);
     })
     .await;
 }

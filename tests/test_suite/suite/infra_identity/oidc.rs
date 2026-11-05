@@ -929,3 +929,114 @@ async fn a_token_is_never_echoed_in_errors() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn protected_header_tricks_do_not_help() {
+    bounded(async {
+        let env = Env::new().await;
+        let rogue_jwk = crate::support::fake_idp::jwk(KeyChoice::Rogue);
+        let rogue = |kid: Option<Option<String>>| Mint {
+            key: KeyChoice::Rogue,
+            kid,
+            ..Mint::default()
+        };
+        let cases = [
+            (
+                "crit header",
+                Mint::default().header("crit", json!(["exp"])),
+                "alg",
+            ),
+            (
+                "embedded jwk of the forger",
+                rogue(None).header("jwk", rogue_jwk.clone()),
+                "signature",
+            ),
+            (
+                "embedded jwk of the forger without kid",
+                rogue(Some(None)).header("jwk", rogue_jwk),
+                "signature",
+            ),
+            (
+                "jku pointing at a key set the forger controls",
+                rogue(None).header("jku", json!(format!("{}/jwks", env.idp.issuer()))),
+                "signature",
+            ),
+            (
+                "ES256 signature in DER form",
+                Mint {
+                    alg: SignAlg::Es256Der,
+                    key: KeyChoice::Ec,
+                    ..Mint::default()
+                },
+                "signature",
+            ),
+            (
+                "P-256 key presented as ES384",
+                Mint {
+                    alg: SignAlg::Es384WithP256Key,
+                    key: KeyChoice::Ec,
+                    ..Mint::default()
+                },
+                "kid",
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, mint, check) in cases {
+            let got = env.minted(mint).await;
+            if got != Err(rejected(check)) {
+                wrong.push(format!("{name}: {got:?}, expected rejection by {check}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+
+        let hits = env.idp.jwks_hits();
+        let jku = Mint::default().header("jku", json!("http://127.0.0.1:9/never-fetched"));
+        assert!(
+            env.minted(jku).await.is_ok(),
+            "jku is ignored, not followed"
+        );
+        assert_eq!(env.idp.jwks_hits(), hits);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_token_without_kid_is_verified_only_against_keys_that_allow_its_algorithm() {
+    bounded(async {
+        let env = Env::new().await;
+        env.idp.publish(&[KeyChoice::Rsa1, KeyChoice::Rsa2]);
+        let no_kid = |alg, key| Mint {
+            alg,
+            key,
+            kid: Some(None),
+            ..Mint::default()
+        };
+        assert!(
+            env.minted(no_kid(SignAlg::Rs256, KeyChoice::Rsa2))
+                .await
+                .is_ok(),
+            "each allowed key is tried"
+        );
+        assert!(
+            env.minted(no_kid(SignAlg::Rs256, KeyChoice::Rsa1))
+                .await
+                .is_ok()
+        );
+        assert!(
+            env.minted(no_kid(SignAlg::Rs384, KeyChoice::Rsa1))
+                .await
+                .is_ok(),
+            "the key that is pinned to RS256 is not a candidate for RS384"
+        );
+        assert_eq!(
+            env.minted(no_kid(SignAlg::Rs384, KeyChoice::Rsa2)).await,
+            Err(rejected("signature")),
+            "the signer's own key is pinned to RS256, so it is not tried for RS384"
+        );
+        assert_eq!(
+            env.minted(no_kid(SignAlg::Rs256, KeyChoice::Rogue)).await,
+            Err(rejected("signature"))
+        );
+    })
+    .await;
+}

@@ -499,6 +499,11 @@ pub(super) fn decode<T: DeserializeOwned>(json: &Value) -> Result<T, ConfigError
 }
 
 fn check_oidc(c: &OidcConfig, scope: ProviderScope) -> Result<(), ConfigError> {
+    ensure(
+        matches!(c.claim_map.subject.as_str(), "sub" | "oid"),
+        "claim_map.subject",
+        "not_a_stable_identifier",
+    )?;
     outbound_url(&c.issuer, scope, "issuer")?;
     non_empty(&c.client_id, "client_id")?;
     ensure(

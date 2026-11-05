@@ -1560,6 +1560,21 @@ mod providers_mapping_login {
             validate_config(ProviderKind::Oidc, PLATFORM, &no_openid).map(|_| ()),
             Err(invalid("scopes", "missing_openid"))
         );
+        for stable in ["sub", "oid"] {
+            let ok = with(oidc(), "claim_map", json!({"subject": stable}));
+            assert!(
+                validate_config(ProviderKind::Oidc, PLATFORM, &ok).is_ok(),
+                "{stable}"
+            );
+        }
+        for mutable in ["email", "preferred_username", "name", "upn"] {
+            let bad = with(oidc(), "claim_map", json!({"subject": mutable}));
+            assert_eq!(
+                validate_config(ProviderKind::Oidc, PLATFORM, &bad).map(|_| ()),
+                Err(invalid("claim_map.subject", "not_a_stable_identifier")),
+                "{mutable}"
+            );
+        }
         let loopback = with(oidc(), "issuer", json!("http://127.0.0.1:8080/realms/acme"));
         assert!(validate_config(ProviderKind::Oidc, PLATFORM, &loopback).is_ok());
         assert_eq!(
@@ -2479,6 +2494,7 @@ mod providers_mapping_login {
         let invited = |f: LoginFacts<'static>| LoginFacts {
             invitations: &*INV1,
             invitable_email: true,
+            verified_domain_org: f.verified_domain_org.or(Some(o1)),
             ..f
         };
         let consumed = Ok(P::InvitedJit {
@@ -2506,10 +2522,12 @@ mod providers_mapping_login {
             ),
             (
                 "platform idp, domain not verified: the invitation is not consumed",
-                invited(LoginFacts {
+                LoginFacts {
+                    invitations: &*INV1,
+                    invitable_email: true,
                     jit_enabled: true,
                     ..facts(platform)
-                }),
+                },
                 Ok(P::JitPlatform),
             ),
             (
@@ -2521,9 +2539,26 @@ mod providers_mapping_login {
                 Err(D::NotProvisioned),
             ),
             (
-                "the inviting org's own idp needs no verified domain",
+                "the inviting org's own idp, domain verified, jit off",
                 invited(facts(org_sso(o1))),
                 consumed,
+            ),
+            (
+                "the inviting org's own idp, domain not verified: a tenant cannot claim a third party address",
+                LoginFacts {
+                    invitations: &*INV1,
+                    invitable_email: true,
+                    ..facts(org_sso(o1))
+                },
+                Err(D::NotProvisioned),
+            ),
+            (
+                "the inviting org's own idp, domain verified by another org",
+                invited(LoginFacts {
+                    verified_domain_org: Some(o2),
+                    ..facts(org_sso(o1))
+                }),
+                Err(D::NotProvisioned),
             ),
             (
                 "another org's idp never consumes the invitation",
@@ -2538,6 +2573,7 @@ mod providers_mapping_login {
                 LoginFacts {
                     invitations: &*INV2,
                     invitable_email: true,
+                    verified_domain_org: Some(o1),
                     ..facts(org_sso(o1))
                 },
                 consumed,

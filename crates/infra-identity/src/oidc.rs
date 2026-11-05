@@ -433,7 +433,7 @@ impl OpenIdClient {
 
     /// The object ids of every group `oid` belongs to, directly or through nesting, read with the
     /// application's own credentials (Microsoft Graph `transitiveMemberOf`, at most 50 pages).
-    pub async fn graph_groups(
+    pub(crate) async fn graph_groups(
         &self,
         p: &ProviderRow,
         cfg: &OidcConfig,
