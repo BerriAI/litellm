@@ -1,5 +1,5 @@
-//! Browser single sign-on with OpenID Connect (design §8.21.4, plan Task 20): the redirect to the
-//! provider and the callback that ends in a session.
+//! Browser single sign-on with OpenID Connect and SAML 2.0 (design §8.21.4, plan Tasks 20 and 21):
+//! the redirect to the provider and the callback that ends in a session.
 //!
 //! `oidc_start` parks the one-time values of a flow (nonce, PKCE verifier, return path, and the
 //! hash of a browser binding secret) under the `state` for ten minutes; `oidc_callback` takes them
@@ -8,21 +8,30 @@
 //! the login runs through [`LoginOrchestrator`], which always issues a session with a fresh id:
 //! a session id the browser held before the login is never carried over.
 //!
+//! `saml_start` parks the return path under the id of its `AuthnRequest`, which the response brings
+//! back as `RelayState`; `saml_acs` verifies the response off the async threads, records the
+//! assertion as used (Redis down means refused), and only then runs the login.
+//!
 //! The errors a caller may show are deliberately coarse: whether an account, an invitation or a
 //! domain exists is never told, only logged.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use litellm_domain::identity::provider::ProviderConfig;
+use jiff::SignedDuration;
+use litellm_domain::identity::provider::{
+    ProviderConfig, ProviderKind, SamlConfig, required_features,
+};
 use litellm_domain::ids::IdentityProviderId;
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::{Entitlement, entitled};
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::identity::{
-    IdentityRepo, IdpError, LoginRepo, OidcClient, OidcCredentials, OidcExchange, SsoWebhookClient,
+    IdentityRepo, IdpError, LoginRepo, OidcClient, OidcCredentials, OidcExchange, ProviderRow,
+    SamlCredentials, SamlExpectations, SamlRejection, SamlVerifier, SpKeys, SsoWebhookClient,
+    VerifiedSaml,
 };
-use litellm_ports::sessions::{FlowKind, FlowStore, SessionStore};
+use litellm_ports::sessions::{FlowKind, FlowStore, ReplayGuard, SessionStore, SessionStoreError};
 use litellm_util::secret::SecretValue;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -39,6 +48,9 @@ const FLOW_TTL: Duration = Duration::from_secs(600);
 const MAX_STATE_CHARS: usize = 128;
 const MAX_RETURN_TO_CHARS: usize = 2048;
 const DEFAULT_RETURN_TO: &str = "/";
+/// The clock skew an assertion is accepted within; an assertion is remembered as used for that long
+/// past its own end.
+const REPLAY_SKEW_S: i64 = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SsoError {
@@ -61,6 +73,9 @@ pub enum SsoError {
     Refused,
     #[error("license limit reached")]
     LicenseLimit,
+    /// The SAML response was refused; the payload is for the audit log and is never shown.
+    #[error("saml login refused")]
+    Saml(SamlRejection),
     #[error("login is unavailable")]
     Unavailable,
 }
@@ -82,6 +97,14 @@ impl From<LoginFailure> for SsoError {
 #[derive(Debug, Clone)]
 pub struct OidcStarted {
     pub authorize_url: Url,
+    pub binding: SecretValue,
+}
+
+/// A started SAML login: where to send the browser, and the secret to keep in a cookie of the
+/// browser until the response comes back.
+#[derive(Debug, Clone)]
+pub struct SamlStarted {
+    pub redirect_url: Url,
     pub binding: SecretValue,
 }
 
@@ -119,17 +142,48 @@ fn unavailable(error: impl std::fmt::Display) -> SsoError {
     SsoError::Unavailable
 }
 
-pub struct Sso<L, S, C, I, G, W, F, O, K> {
+#[derive(Serialize, Deserialize)]
+struct SamlFlowRecord {
+    provider: String,
+    return_to: Option<String>,
+    binding_sha256: String,
+}
+
+struct SamlFlow {
+    request_id: String,
+    return_to: Option<String>,
+}
+
+/// Logs why a SAML response was refused, for the audit trail, and returns the error whose text
+/// names no reason.
+fn refused(provider: IdentityProviderId, rejection: SamlRejection) -> SsoError {
+    tracing::warn!(event = "saml_login_refused", provider = %provider, reason = %rejection);
+    SsoError::Saml(rejection)
+}
+
+fn endpoint(base: &Url, segments: [&str; 4]) -> Result<Url, SsoError> {
+    let mut url = base.clone();
+    url.path_segments_mut()
+        .map_err(|()| unavailable("public base url cannot carry a path"))?
+        .pop_if_empty()
+        .extend(segments);
+    Ok(url)
+}
+
+pub struct Sso<L, S, C, I, G, W, F, O, K, V, P> {
     sessions: Arc<Sessions<L, S, C, I>>,
     login: LoginOrchestrator<L, S, C, I, G, W>,
     flows: F,
     oidc: O,
     credentials: K,
+    saml: Arc<V>,
+    saml_credentials: P,
     license: LicenseHandle,
     callback: Url,
+    saml_acs: Url,
 }
 
-impl<L, S, C, I, G, W, F, O, K> Sso<L, S, C, I, G, W, F, O, K>
+impl<L, S, C, I, G, W, F, O, K, V, P> Sso<L, S, C, I, G, W, F, O, K, V, P>
 where
     L: LoginRepo,
     S: SessionStore,
@@ -137,35 +191,38 @@ where
     I: IdentityRepo,
     G: IdGen,
     W: SsoWebhookClient,
-    F: FlowStore,
+    F: FlowStore + ReplayGuard,
     O: OidcClient,
     K: OidcCredentials,
+    V: SamlVerifier + 'static,
+    P: SamlCredentials,
 {
-    /// `public_base_url` is the address the browser reaches the gateway under; the provider is
-    /// told to return to `<base>/auth/v1/oidc/callback`.
+    /// `public_base_url` is the address the browser reaches the gateway under; an OIDC provider is
+    /// told to return to `<base>/auth/v1/oidc/callback`, a SAML one to post to
+    /// `<base>/auth/v1/saml/acs`.
+    #[allow(clippy::too_many_arguments)] // one argument per collaborator, wired once at startup
     pub fn new(
         sessions: Arc<Sessions<L, S, C, I>>,
         login: LoginOrchestrator<L, S, C, I, G, W>,
         flows: F,
         oidc: O,
         credentials: K,
+        saml: V,
+        saml_credentials: P,
         license: LicenseHandle,
         public_base_url: &Url,
     ) -> Result<Self, SsoError> {
-        let mut callback = public_base_url.clone();
-        callback
-            .path_segments_mut()
-            .map_err(|()| unavailable("public base url cannot carry a path"))?
-            .pop_if_empty()
-            .extend(["auth", "v1", "oidc", "callback"]);
         Ok(Self {
             sessions,
             login,
             flows,
             oidc,
             credentials,
+            saml: Arc::new(saml),
+            saml_credentials,
             license,
-            callback,
+            callback: endpoint(public_base_url, ["auth", "v1", "oidc", "callback"])?,
+            saml_acs: endpoint(public_base_url, ["auth", "v1", "saml", "acs"])?,
         })
     }
 
@@ -273,6 +330,192 @@ where
                 .return_to
                 .unwrap_or_else(|| DEFAULT_RETURN_TO.to_owned()),
         ))
+    }
+
+    /// Starts a SAML login at `provider`: the URL to send the browser to. The request id parks the
+    /// return path under `saml_req:{id}` and comes back as the `RelayState` of the response.
+    pub async fn saml_start(
+        &self,
+        provider: IdentityProviderId,
+        return_to: Option<&str>,
+        ctx: &RequestContext,
+    ) -> Result<SamlStarted, SsoError> {
+        self.check_address(ctx)?;
+        if return_to.is_some_and(|path| !same_origin_path(path)) {
+            return Err(SsoError::InvalidReturnTo);
+        }
+        let binding = random_token();
+        let (loaded, cfg) = self.saml_provider(provider)?;
+        let keys = self.sp_keys(&loaded.row).await?;
+        let acs = self.saml_acs.clone();
+        let (id, url) = self
+            .blocking(move |verifier| verifier.authn_request(&cfg, keys.as_ref(), &acs))
+            .await?
+            .map_err(|rejection| refused(provider, rejection))?;
+        let record = SamlFlowRecord {
+            provider: provider.to_string(),
+            return_to: return_to.map(str::to_owned),
+            binding_sha256: binding_hash(&binding),
+        };
+        let parked = serde_json::to_vec(&record).map_err(unavailable)?;
+        self.flows
+            .put(FlowKind::SamlRequest, &id, &parked, FLOW_TTL)
+            .await
+            .map_err(unavailable)?;
+        tracing::info!(event = "saml_login_started", provider = %provider);
+        Ok(SamlStarted {
+            redirect_url: url,
+            binding,
+        })
+    }
+
+    /// Completes the login a SAML response asks for: the session and the path to return to. The
+    /// response must verify, must be the first use of its assertion, and answers a request this
+    /// gateway started unless the provider allows unsolicited responses.
+    pub async fn saml_acs(
+        &self,
+        provider: IdentityProviderId,
+        saml_response: SecretValue,
+        relay_state: Option<&str>,
+        binding: Option<&SecretValue>,
+        ctx: &RequestContext,
+    ) -> Result<(IssuedSession, String), SsoError> {
+        self.check_address(ctx)?;
+        let (loaded, cfg) = self.saml_provider(provider)?;
+        let flow = self.take_saml_flow(provider, relay_state, binding).await?;
+        let keys = self.sp_keys(&loaded.row).await?;
+        let expectations = SamlExpectations {
+            provider,
+            sp_entity_id: cfg.sp_entity_id.clone(),
+            acs_url: self.saml_acs.clone(),
+            in_response_to: flow.as_ref().map(|f| f.request_id.clone()),
+            allow_idp_initiated: cfg.allow_idp_initiated,
+            now: self.sessions.now(),
+        };
+        let verified = self
+            .blocking(move |verifier| {
+                verifier.verify(&cfg, keys.as_ref(), saml_response.expose(), &expectations)
+            })
+            .await?
+            .map_err(|rejection| refused(provider, rejection))?;
+        self.first_use(provider, &verified).await?;
+        let session = self.login.complete(verified.assertion, ctx).await?;
+        let return_to = flow
+            .and_then(|f| f.return_to)
+            .unwrap_or_else(|| DEFAULT_RETURN_TO.to_owned());
+        Ok((session, return_to))
+    }
+
+    /// The metadata an administrator hands to the identity provider.
+    pub async fn saml_metadata(&self, provider: IdentityProviderId) -> Result<String, SsoError> {
+        let (loaded, cfg) = self.saml_provider(provider)?;
+        let keys = self.sp_keys(&loaded.row).await?;
+        let acs = self.saml_acs.clone();
+        self.blocking(move |verifier| verifier.sp_metadata(&cfg, keys.as_ref(), &acs))
+            .await?
+            .map_err(|rejection| refused(provider, rejection))
+    }
+
+    /// The request a response answers, taken exactly once. A request started for another provider
+    /// is refused as a mismatch, as is one whose browser does not hold the binding secret, and a `RelayState` that names no parked request is not an error:
+    /// the response is then unsolicited.
+    async fn take_saml_flow(
+        &self,
+        provider: IdentityProviderId,
+        relay_state: Option<&str>,
+        binding: Option<&SecretValue>,
+    ) -> Result<Option<SamlFlow>, SsoError> {
+        let Some(id) = relay_state.filter(|state| state_shaped(state)) else {
+            return Ok(None);
+        };
+        let Some(parked) = self
+            .flows
+            .take(FlowKind::SamlRequest, id)
+            .await
+            .map_err(unavailable)?
+        else {
+            return Ok(None);
+        };
+        let record: SamlFlowRecord = serde_json::from_slice(&parked).map_err(unavailable)?;
+        if record.provider != provider.to_string() {
+            return Err(refused(provider, SamlRejection::InResponseTo));
+        }
+        let bound = binding.is_some_and(|b| {
+            SecretValue::new(binding_hash(b)) == SecretValue::new(record.binding_sha256)
+        });
+        if !bound {
+            return Err(refused(provider, SamlRejection::BindingMismatch));
+        }
+        Ok(Some(SamlFlow {
+            request_id: id.to_owned(),
+            return_to: record.return_to,
+        }))
+    }
+
+    async fn first_use(
+        &self,
+        provider: IdentityProviderId,
+        verified: &VerifiedSaml,
+    ) -> Result<(), SsoError> {
+        let until = verified
+            .not_on_or_after
+            .checked_add(SignedDuration::from_secs(REPLAY_SKEW_S))
+            .map_err(unavailable)?;
+        let key = format!("{provider}:{}", verified.assertion_id);
+        match self.flows.first_use(&key, until).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(refused(provider, SamlRejection::Replay)),
+            Err(SessionStoreError::InvalidParams) => Err(refused(
+                provider,
+                SamlRejection::Clock("assertion_lifetime_exceeds_replay_window"),
+            )),
+            Err(_) => Err(refused(provider, SamlRejection::ReplayCacheUnavailable)),
+        }
+    }
+
+    async fn sp_keys(&self, row: &ProviderRow) -> Result<Option<SpKeys>, SsoError> {
+        self.saml_credentials
+            .sp_keys(row)
+            .await
+            .map_err(SsoError::Idp)
+    }
+
+    /// Runs verifier work, which is CPU bound, off the async threads.
+    async fn blocking<T, F2>(&self, work: F2) -> Result<T, SsoError>
+    where
+        T: Send + 'static,
+        F2: FnOnce(&V) -> T + Send + 'static,
+    {
+        let verifier = Arc::clone(&self.saml);
+        tokio::task::spawn_blocking(move || work(&verifier))
+            .await
+            .map_err(unavailable)
+    }
+
+    /// The enabled, active SAML provider `id` with its configuration. It needs `saml_sso`, and an
+    /// organization's provider also `org_idp`, checked on every call so that losing the license
+    /// stops its logins at once.
+    fn saml_provider(
+        &self,
+        id: IdentityProviderId,
+    ) -> Result<(Arc<LoadedProvider>, SamlConfig), SsoError> {
+        let loaded = self
+            .sessions
+            .directory()
+            .active_provider(id)
+            .ok_or(SsoError::UnknownProvider)?;
+        let ProviderConfig::Saml(cfg) = &loaded.config else {
+            return Err(SsoError::UnknownProvider);
+        };
+        let license = self.license.load();
+        let missing = required_features(ProviderKind::Saml, loaded.row.scope())
+            .into_iter()
+            .find(|feature| !matches!(entitled(&license, *feature), Entitlement::Entitled));
+        if let Some(feature) = missing {
+            return Err(SsoError::LicenseRequired(feature));
+        }
+        let cfg = cfg.clone();
+        Ok((loaded, cfg))
     }
 
     fn check_address(&self, ctx: &RequestContext) -> Result<(), SsoError> {

@@ -158,6 +158,10 @@ where
         &self.directory
     }
 
+    pub(crate) fn now(&self) -> jiff::Timestamp {
+        self.clock.now()
+    }
+
     /// Creates a session for `user`, who must still be active, bound to the user's current
     /// `session_epoch`.
     pub async fn issue(
