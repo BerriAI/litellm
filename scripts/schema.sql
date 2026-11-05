@@ -632,5 +632,6 @@ CREATE TABLE invitations (
   expires_at timestamptz NOT NULL, accepted_at timestamptz, revoked_at timestamptz, created_by text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
   FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id), CHECK ((role = 'org_admin') = (team_id IS NULL))
 );
+CREATE INDEX invitations_pending_email ON invitations (email) WHERE accepted_at IS NULL AND revoked_at IS NULL;   -- P6 Task 20：SSO 登录按邮箱查 pending 邀请
 
 INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');
