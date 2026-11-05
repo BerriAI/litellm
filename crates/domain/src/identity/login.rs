@@ -195,14 +195,18 @@ fn plan(f: &LoginFacts<'_>) -> Result<LoginPlan, LoginDenied> {
 }
 
 /// An invitation is consumed only on an e-mail the IdP asserted verified and the provider may vouch
-/// for: the invitation's own organization's IdP, or a platform IdP when that organization verified
-/// the e-mail's domain. A placeholder or `.invalid` address never matches.
+/// for: the inviting organization verified the e-mail's domain, and the asserting IdP is either that
+/// organization's own or a platform IdP (the same rule as organization JIT, so a tenant cannot claim a
+/// third party's address). A placeholder or `.invalid` address never matches. An invitation is the
+/// administrator's authorization to create the account, so it works whether or not the provider has
+/// `jit_enabled`.
 fn may_consume_invitation(f: &LoginFacts<'_>, scope: ProviderScope, i: &InvitationMatch) -> bool {
     f.email_trusted
         && f.invitable_email
         && f.email.is_some_and(matchable_email)
+        && f.verified_domain_org == Some(i.org)
         && match scope {
-            ProviderScope::Platform => f.verified_domain_org == Some(i.org),
+            ProviderScope::Platform => true,
             ProviderScope::Org(org) => org == i.org,
         }
 }

@@ -92,6 +92,10 @@ pub enum SignAlg {
     None,
     /// HMAC-SHA256 keyed with the modulus of the published RSA key (algorithm confusion).
     Hs256WithPublicKey,
+    /// ES256 with the signature in ASN.1 DER instead of the fixed-width JWS form.
+    Es256Der,
+    /// `alg: ES384` over a signature made with the P-256 key.
+    Es384WithP256Key,
 }
 
 /// How the next id tokens are minted.
@@ -103,6 +107,8 @@ pub struct Mint {
     pub kid: Option<Option<String>>,
     /// `Some(value)` sets a claim, `None` removes it.
     pub claims: BTreeMap<String, Option<Value>>,
+    /// Extra protected-header entries.
+    pub header: BTreeMap<String, Value>,
     pub tamper_signature: bool,
 }
 
@@ -113,6 +119,7 @@ impl Default for Mint {
             key: KeyChoice::Rsa1,
             kid: None,
             claims: BTreeMap::new(),
+            header: BTreeMap::new(),
             tamper_signature: false,
         }
     }
@@ -121,6 +128,11 @@ impl Default for Mint {
 impl Mint {
     pub fn claim(mut self, name: &str, value: Value) -> Mint {
         self.claims.insert(name.to_owned(), Some(value));
+        self
+    }
+
+    pub fn header(mut self, name: &str, value: Value) -> Mint {
+        self.header.insert(name.to_owned(), value);
         self
     }
 
@@ -195,7 +207,7 @@ fn rsa_jwk(kid: &str, key: &RsaPrivateKey, alg: Option<&str>) -> Value {
     jwk
 }
 
-fn jwk(choice: KeyChoice) -> Value {
+pub fn jwk(choice: KeyChoice) -> Value {
     let k = keys();
     match choice {
         KeyChoice::Rsa1 => rsa_jwk("rsa1", &k.rsa1, None),
@@ -240,6 +252,14 @@ fn sign(mint: &Mint, input: &[u8]) -> Vec<u8> {
             let signature: p256::ecdsa::Signature = keys().ec.sign(input);
             signature.to_bytes().to_vec()
         }
+        SignAlg::Es256Der => {
+            let signature: p256::ecdsa::Signature = keys().ec.sign(input);
+            signature.to_der().as_bytes().to_vec()
+        }
+        SignAlg::Es384WithP256Key => {
+            let signature: p256::ecdsa::Signature = keys().ec.sign(input);
+            signature.to_bytes().to_vec()
+        }
         SignAlg::EdDsa => keys().ed.sign(input).to_bytes().to_vec(),
         SignAlg::None => Vec::new(),
         SignAlg::Hs256WithPublicKey => {
@@ -269,6 +289,8 @@ fn alg_name(alg: SignAlg) -> &'static str {
         SignAlg::Rs512 => "RS512",
         SignAlg::Ps256 => "PS256",
         SignAlg::Es256 => "ES256",
+        SignAlg::Es256Der => "ES256",
+        SignAlg::Es384WithP256Key => "ES384",
         SignAlg::EdDsa => "EdDSA",
         SignAlg::None => "none",
         SignAlg::Hs256WithPublicKey => "HS256",
@@ -688,6 +710,7 @@ fn id_token(st: &Idp, grant: &Grant) -> String {
         }
         Some(None) => {}
     }
+    header.extend(st.mint.header.clone());
     let input = format!(
         "{}.{}",
         b64(Value::Object(header).to_string().as_bytes()),

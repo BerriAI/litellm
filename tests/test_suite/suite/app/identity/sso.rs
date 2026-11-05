@@ -976,7 +976,6 @@ async fn hd_pinning_keycloak() {
 const ENTRA_TENANT: &str = "LITELLM_TEST_ENTRA_TENANT_ID";
 const ENTRA_CLIENT: &str = "LITELLM_TEST_ENTRA_CLIENT_ID";
 const ENTRA_SECRET: &str = "LITELLM_TEST_ENTRA_CLIENT_SECRET";
-const ENTRA_OID: &str = "LITELLM_TEST_ENTRA_USER_OID";
 const ENTRA_MIN_GROUPS: &str = "LITELLM_TEST_ENTRA_EXPECT_MIN_GROUPS";
 const NETWORK: &str = "LITELLM_TEST_NETWORK";
 
@@ -1040,13 +1039,18 @@ async fn entra_tid_pinning() {
 
 #[tokio::test]
 async fn entra_group_overage_falls_back_to_graph() {
+    const CODE: &str = "LITELLM_TEST_ENTRA_AUTH_CODE";
+    const VERIFIER: &str = "LITELLM_TEST_ENTRA_PKCE_VERIFIER";
+    const NONCE: &str = "LITELLM_TEST_ENTRA_NONCE";
     let Some(vars) = litellm_test_suite::live::require(
         "app::identity::sso::entra_group_overage_falls_back_to_graph",
         &[
             ENTRA_TENANT,
             ENTRA_CLIENT,
             ENTRA_SECRET,
-            ENTRA_OID,
+            CODE,
+            VERIFIER,
+            NONCE,
             ENTRA_MIN_GROUPS,
             NETWORK,
         ],
@@ -1060,22 +1064,27 @@ async fn entra_group_overage_falls_back_to_graph() {
         &vars[ENTRA_CLIENT],
         &vars[ENTRA_TENANT],
     );
+    let nonce = SecretValue::new(vars[NONCE].clone());
 
-    let groups = client
-        .graph_groups(
+    let assertion = client
+        .complete(
             &row,
             &cfg,
-            &vars[ENTRA_TENANT],
-            &SecretValue::new(vars[ENTRA_SECRET].clone()),
-            &vars[ENTRA_OID],
+            Some(&SecretValue::new(vars[ENTRA_SECRET].clone())),
+            OidcExchange {
+                code: SecretValue::new(vars[CODE].clone()),
+                pkce_verifier: SecretValue::new(vars[VERIFIER].clone()),
+                nonce: &nonce,
+                redirect_uri: &callback_url(),
+            },
         )
         .await
         .unwrap();
 
     let expected: usize = vars[ENTRA_MIN_GROUPS].parse().unwrap();
     assert!(
-        groups.len() >= expected,
+        assertion.groups.len() >= expected,
         "{} groups, expected at least {expected}",
-        groups.len()
+        assertion.groups.len()
     );
 }
