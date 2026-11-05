@@ -42,6 +42,7 @@ use litellm_infra_postgres::revision::bump;
 use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps};
 use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::validate::SpecSet;
+use litellm_infra_providers_native::ollama::{self, OllamaAdapter, OllamaDeps};
 use litellm_infra_redis::{KeySpace, RedisHealthStore, RedisLimiter};
 use litellm_infra_secrets::KeyRing;
 use litellm_infra_secrets::provenance::KeyRingSealer;
@@ -102,6 +103,17 @@ fn adapter(id: &str, snapshot: &SnapshotHandle) -> CompatAdapter {
     .unwrap()
 }
 
+/// The real ollama adapter; its upstream is a `FakeOllama` or a closed port.
+pub(in crate::app) fn ollama_adapter(snapshot: &SnapshotHandle) -> OllamaAdapter {
+    OllamaAdapter::new(OllamaDeps {
+        http: HttpClients::new(HttpConfig::default()).unwrap(),
+        global_policy: UrlPolicy::with_allowed(vec!["127.0.0.0/8".parse().unwrap()]),
+        prices: Arc::new(SnapshotPrices::new(snapshot.clone())),
+        clock: Arc::new(SystemClock),
+        ids: Arc::new(UlidGen),
+    })
+}
+
 struct Keys(BTreeMap<String, CompatAdapter>);
 
 impl CredentialResolver for Keys {
@@ -111,8 +123,14 @@ impl CredentialResolver for Keys {
         request_key: Option<&'a SecretValue>,
     ) -> BoxFuture<'a, Result<ResolvedCredentials, AppError>> {
         let key = request_key.map_or_else(|| SecretValue::new(PROVIDER_KEY), Clone::clone);
-        let credentials = if [STUB, STUB_MESSAGES, STUB_EMBED, STUB_COUNT]
-            .contains(&deployment.provider.as_str())
+        let credentials = if [
+            STUB,
+            STUB_MESSAGES,
+            STUB_EMBED,
+            STUB_COUNT,
+            ollama::PROVIDER_ID,
+        ]
+        .contains(&deployment.provider.as_str())
         {
             Some(ResolvedCredentials::None)
         } else {
@@ -505,6 +523,7 @@ impl Rig {
                         stub_embed.ports(),
                         stub_count.ports(),
                         tokenizing_adapter(&handle).ports(),
+                        ollama_adapter(&handle).ports(),
                     ]),
             )
             .unwrap(),
@@ -543,10 +562,16 @@ impl Rig {
             .unwrap();
             Arc::new(KeyRingSealer::new(&ring, id).unwrap())
         };
-        let tokenizers: Tokenizers = BTreeMap::from([(
-            "o200k_base",
-            Arc::new(TiktokenTokenizer::new(Encoding::O200kBase).unwrap()) as Arc<_>,
-        )]);
+        let tokenizers: Tokenizers = BTreeMap::from([
+            (
+                "o200k_base",
+                Arc::new(TiktokenTokenizer::new(Encoding::O200kBase).unwrap()) as Arc<_>,
+            ),
+            (
+                "cl100k_base",
+                Arc::new(TiktokenTokenizer::new(Encoding::Cl100kBase).unwrap()) as Arc<_>,
+            ),
+        ]);
         let mut cfg = InferenceConfig {
             allow_fault_injection,
             estimate_tokenizer: "o200k_base",

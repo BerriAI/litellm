@@ -22,6 +22,7 @@ litellm-api-http.workspace = true
 litellm-infra-postgres.workspace = true
 litellm-infra-catalog.workspace = true
 litellm-infra-providers-compat.workspace = true
+litellm-infra-providers-native.workspace = true
 litellm-infra-http.workspace = true
 litellm-infra-secrets.workspace = true
 litellm-infra-redis.workspace = true

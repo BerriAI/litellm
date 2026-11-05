@@ -4,10 +4,13 @@
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{CatalogVersionId, DeploymentId, EventId, ModelGroupId, OrgId, TeamId};
 use litellm_domain::limits::LimitPolicy;
-use litellm_ports::billing::{FailedPtuAccrual, PtuDeployment, PtuInventory, PtuRepo, SystemTeam};
+use litellm_ports::billing::{
+    FailedPtuAccrual, PtuDeployment, PtuInventory, PtuRepo, SystemTeam, SystemTeamRepo,
+};
 use litellm_ports::jobs::{JobError, LeaderLease};
 use tracing::Instrument;
 use tracing::field::Empty;
+use uuid::Uuid;
 
 use super::{PgBillingRepo, Statements};
 use crate::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
@@ -23,6 +26,44 @@ fn policy(value: Option<serde_json::Value>) -> Result<Option<LimitPolicy>, JobEr
 
 fn version(v: i64) -> Result<u64, JobError> {
     u64::try_from(v).map_err(db)
+}
+
+type StoredOwner = (Uuid, i64, Option<serde_json::Value>);
+
+/// The system team of the `(id, version, limit_policy)` columns of its team and organization.
+fn system_team(team: StoredOwner, org: StoredOwner) -> Result<SystemTeam, JobError> {
+    Ok(SystemTeam {
+        org: OrgId::new(from_uuid(org.0)),
+        org_policy: policy(org.2)?,
+        org_version: version(org.1)?,
+        team: TeamId::new(from_uuid(team.0)),
+        team_policy: policy(team.2)?,
+        team_version: version(team.1)?,
+    })
+}
+
+impl SystemTeamRepo for PgBillingRepo {
+    async fn system_team(&self, owner: Option<OrgId>) -> Result<Option<SystemTeam>, JobError> {
+        let row = sqlx::query!(
+            r#"SELECT t.id AS team_id, t.limit_policy AS team_policy, t.version AS team_version,
+                      o.id AS org_id, o.limit_policy AS org_policy, o.version AS org_version
+                 FROM teams t JOIN organizations o ON o.id = t.org_id
+                WHERE t.is_system AND t.deleted_at IS NULL AND o.deleted_at IS NULL
+                  AND CASE WHEN $1::uuid IS NULL THEN o.is_system ELSE o.id = $1 END
+                ORDER BY t.id LIMIT 1"#,
+            owner.map(|owner| to_uuid(owner.ulid()))
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        row.map(|r| {
+            system_team(
+                (r.team_id, r.team_version, r.team_policy),
+                (r.org_id, r.org_version, r.org_policy),
+            )
+        })
+        .transpose()
+    }
 }
 
 impl PtuRepo for PgBillingRepo {
@@ -77,14 +118,10 @@ impl PtuRepo for PgBillingRepo {
         for r in rows {
             let system_team = match (r.team_id, r.team_version, r.org_id, r.org_version) {
                 (Some(team), Some(team_version), Some(org), Some(org_version)) => {
-                    Some(SystemTeam {
-                        org: OrgId::new(from_uuid(org)),
-                        org_policy: policy(r.org_policy)?,
-                        org_version: version(org_version)?,
-                        team: TeamId::new(from_uuid(team)),
-                        team_policy: policy(r.team_policy)?,
-                        team_version: version(team_version)?,
-                    })
+                    Some(system_team(
+                        (team, team_version, r.team_policy),
+                        (org, org_version, r.org_policy),
+                    )?)
                 }
                 _ => None,
             };

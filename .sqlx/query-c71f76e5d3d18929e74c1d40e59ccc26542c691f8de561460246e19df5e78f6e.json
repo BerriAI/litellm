@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.id AS team_id, t.limit_policy AS team_policy, t.version AS team_version,\n                      o.id AS org_id, o.limit_policy AS org_policy, o.version AS org_version\n                 FROM teams t JOIN organizations o ON o.id = t.org_id\n                WHERE t.is_system AND t.deleted_at IS NULL AND o.deleted_at IS NULL\n                  AND CASE WHEN $1::uuid IS NULL THEN o.is_system ELSE o.id = $1 END\n                ORDER BY t.id LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "team_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "team_policy",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 2,
+        "name": "team_version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "org_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "org_policy",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 5,
+        "name": "org_version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "c71f76e5d3d18929e74c1d40e59ccc26542c691f8de561460246e19df5e78f6e"
+}

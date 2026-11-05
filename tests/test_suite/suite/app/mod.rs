@@ -11,6 +11,7 @@ mod end_users;
 mod identity;
 pub(crate) mod inference;
 mod jobs_p2;
+mod jobs_p3;
 mod kek_rotation;
 mod keys;
 mod models;

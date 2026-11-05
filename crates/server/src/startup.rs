@@ -34,10 +34,13 @@ use litellm_app::config::{ReloadError, Reloader, SnapshotHandle};
 use litellm_app::end_users::EndUserCache;
 use litellm_app::identity::api_auth::ApiAuthenticator;
 use litellm_app::inference::models::Models;
-use litellm_app::inference::{BoundedCache, PipelineServices, PlatformCapabilities, Tokenizers};
+use litellm_app::inference::{
+    BoundedCache, CredentialResolver, PipelineServices, PlatformCapabilities, Tokenizers,
+};
 use litellm_app::jobs::{
-    BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, IdempotencyCleanup, JobScheduler,
-    KeyLifecycle, PartitionMaintenance, PriceBackfill, PtuAccrual,
+    ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, IdempotencyCleanup,
+    JobScheduler, KeyLifecycle, ModelDiscovery, PartitionMaintenance, PriceBackfill, ProbeServices,
+    PtuAccrual,
 };
 use litellm_app::ops::edge::{EventLogGate, EventLogThrottle, SharedStatus};
 use litellm_app::ops::readiness::run_publisher;
@@ -79,6 +82,7 @@ use litellm_infra_postgres::team_deks::PgTeamDekRepo;
 use litellm_infra_providers_compat::adapter::CompatDeps;
 use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::validate::SpecSet;
+use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_redis::{
     KeySpace, RedisCache, RedisClient, RedisHealthStore, RedisLimiter, RedisMode, RedisStatus,
 };
@@ -91,7 +95,9 @@ use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind, StoredSpe
 use litellm_ports::clock::Clock;
 use litellm_ports::clock::{IdGen, RandomDraw};
 use litellm_ports::config::{SeedRepoError, SnapshotError};
+use litellm_ports::health::HealthStore;
 use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Role};
+use litellm_ports::provider::{PriceLookup, ProviderRegistry};
 use litellm_ports::secrets::KekId;
 use litellm_ports::secrets::{KekStore, SecretResolver};
 use litellm_ports::tokenizer::Tokenizer;
@@ -109,7 +115,7 @@ use crate::config::{
     check_master_key, redis_node_key,
 };
 use crate::hot_reload::ConfigWatcher;
-use crate::providers;
+use crate::providers::{self, ProductionCredentials};
 use crate::signals::ShutdownSignals;
 
 const BOOTSTRAP_CONFIG: &str = "bootstrap_config";
@@ -406,6 +412,8 @@ async fn start(
         .map_err(fail(SCHEDULER, Exit::Dependency, "postgres_error"))?;
     life.lock = Some(lock.clone());
     let billing = PgBillingRepo::new(&pools, cfg.billing.billing_config(), Arc::new(UlidGen));
+    let health_store = Arc::new(RedisHealthStore::new(redis.clone(), keys.clone()));
+    let providers = provider_services(&boot, &pools, &secrets, &snapshot)?;
     let jobs = scheduler(
         &boot,
         &pools,
@@ -413,6 +421,12 @@ async fn start(
         lock,
         Arc::clone(&secrets.keyring),
         role,
+        UpstreamJobs {
+            snapshot: snapshot.clone(),
+            providers: &providers,
+            health: Arc::clone(&health_store) as Arc<dyn HealthStore>,
+            instance,
+        },
     )?;
     let (pg_health, pg_health_feed) = PgHealthFeed::channel();
     let backlog = billing_loops(
@@ -435,6 +449,8 @@ async fn start(
                 auth,
                 redis: redis.clone(),
                 keys,
+                health_store,
+                providers,
                 billing,
                 end_users,
                 backlog,
@@ -516,12 +532,81 @@ struct InferenceParts<'a> {
     auth: Arc<PgAuthenticator>,
     redis: RedisClient,
     keys: KeySpace,
+    health_store: Arc<RedisHealthStore>,
+    providers: ProviderServices,
     billing: PgBillingRepo,
     end_users: Arc<EndUserCache<PgEndUserRepo>>,
     backlog: BacklogGuard,
     instance: InstanceId,
     live: watch::Receiver<u32>,
     readiness: ReadinessHandle,
+}
+
+/// The adapters, their registry and the credential resolver: the pipeline and the jobs that call
+/// upstream use the same ones.
+struct ProviderServices {
+    registry: Arc<ProviderRegistry>,
+    credentials: Arc<ProductionCredentials>,
+    /// How many providers the resolver formats credentials for.
+    served: usize,
+}
+
+fn provider_services(
+    boot: &Bootstrap,
+    pools: &PgPools,
+    secrets: &Secrets,
+    snapshot: &SnapshotHandle,
+) -> Result<ProviderServices, StartupError> {
+    let cfg = &boot.loaded.config;
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let prices: Arc<dyn PriceLookup> = Arc::new(SnapshotPrices::new(snapshot.clone()));
+    let deps = CompatDeps {
+        http: boot.http.clone(),
+        global_policy: cfg.http.global_url_policy(),
+        quirks: builtin_registry(),
+        prices: Arc::clone(&prices),
+        clock: Arc::clone(&clock),
+        estimate_margin_permille: cfg.cost_bound.estimate_margin_permille,
+    };
+    let ollama = OllamaDeps {
+        http: boot.http.clone(),
+        global_policy: cfg.http.global_url_policy(),
+        prices,
+        clock,
+        ids: Arc::new(UlidGen),
+    };
+    let built = providers::build(&boot.spec_set, &deps, ollama).map_err(fail(
+        SCHEDULER,
+        Exit::Other,
+        "providers_invalid",
+    ))?;
+    let registry = Arc::clone(&built.registry);
+    let credentials = built.credentials(
+        snapshot.clone(),
+        Arc::new(CredentialService::new(
+            PgCredentialRepo::new(pools),
+            Arc::clone(&secrets.keyring),
+            Arc::new(PlaintextCache::new(
+                CREDENTIAL_PLAINTEXT_TTL,
+                CREDENTIAL_PLAINTEXT_CAPACITY,
+            )),
+        )),
+        Arc::clone(&secrets.resolver),
+    );
+    let served = credentials.provider_count();
+    Ok(ProviderServices {
+        registry,
+        credentials: Arc::new(credentials),
+        served,
+    })
+}
+
+/// What the jobs that call upstream (model discovery, active probing) run on.
+struct UpstreamJobs<'a> {
+    snapshot: SnapshotHandle,
+    providers: &'a ProviderServices,
+    health: Arc<dyn HealthStore>,
+    instance: InstanceId,
 }
 
 fn tokenizers() -> Result<Tokenizers, StartupError> {
@@ -550,6 +635,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         auth,
         redis,
         keys,
+        health_store: store,
+        providers,
         billing,
         end_users,
         backlog,
@@ -562,35 +649,12 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     let ids: Arc<dyn IdGen> = Arc::new(UlidGen);
     let rng: Arc<dyn RandomDraw> = Arc::new(OsRandom);
     let limiter = Arc::new(RedisLimiter::new(redis.clone(), keys.clone(), PERMIT_TTL));
-    let store = Arc::new(RedisHealthStore::new(redis.clone(), keys.clone()));
     let health = Arc::new(HealthView::new(store.clone(), Arc::clone(&clock)));
-    let deps = CompatDeps {
-        http: boot.http.clone(),
-        global_policy: cfg.http.global_url_policy(),
-        quirks: builtin_registry(),
-        prices: Arc::new(SnapshotPrices::new(snapshot.clone())),
-        clock: Arc::clone(&clock),
-        estimate_margin_permille: cfg.cost_bound.estimate_margin_permille,
-    };
-    let built = providers::build(&boot.spec_set, &deps).map_err(fail(
-        SCHEDULER,
-        Exit::Other,
-        "providers_invalid",
-    ))?;
-    let registry = Arc::clone(&built.registry);
-    let credentials = built.credentials(
-        snapshot.clone(),
-        Arc::new(CredentialService::new(
-            PgCredentialRepo::new(pools),
-            Arc::clone(&secrets.keyring),
-            Arc::new(PlaintextCache::new(
-                CREDENTIAL_PLAINTEXT_TTL,
-                CREDENTIAL_PLAINTEXT_CAPACITY,
-            )),
-        )),
-        Arc::clone(&secrets.resolver),
-    );
-    let providers_served = credentials.provider_count();
+    let ProviderServices {
+        registry,
+        credentials,
+        served: providers_served,
+    } = providers;
     let router = Arc::new(CallRouter::new(
         snapshot.clone(),
         Arc::clone(&registry),
@@ -667,7 +731,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         ids,
         rng,
         capabilities: Arc::new(capabilities),
-        credentials: Arc::new(credentials),
+        credentials,
         cfg: cfg
             .inference
             .inference_config(ESTIMATE_TOKENIZER, PLUGIN_POLICY_VERSION),
@@ -1165,6 +1229,7 @@ fn scheduler(
     lock: PgJobLock,
     keyring: Arc<KeyRing>,
     role: Role,
+    upstream: UpstreamJobs<'_>,
 ) -> Result<JobScheduler<PgJobLock, PgJobRunRepo, SystemClock>, StartupError> {
     let cfg = &boot.loaded.config;
     let registry = PgInstanceRegistry::new(pools);
@@ -1245,6 +1310,29 @@ fn scheduler(
         retention: MONTH_BOUND.saturating_mul(retention.spend_events.saturating_add(1)),
         batch: PRICE_BACKFILL_BATCH,
     }));
+    let UpstreamJobs {
+        snapshot,
+        providers,
+        health,
+        instance,
+    } = upstream;
+    jobs.register(Box::new(ModelDiscovery {
+        snapshot: snapshot.clone(),
+        providers: Arc::clone(&providers.registry),
+        credentials: Arc::clone(&providers.credentials) as Arc<dyn CredentialResolver>,
+        repo: PgDiscoveryRepo::new(pools),
+    }));
+    jobs.register(Box::new(ActiveProbe::new(ProbeServices {
+        snapshot,
+        providers: Arc::clone(&providers.registry),
+        credentials: Arc::clone(&providers.credentials) as Arc<dyn CredentialResolver>,
+        health,
+        billing: billing.clone(),
+        teams: billing.clone(),
+        clock: Arc::new(SystemClock),
+        ids: Arc::new(UlidGen),
+        instance,
+    })));
     Ok(jobs)
 }
 

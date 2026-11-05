@@ -516,7 +516,8 @@ async fn inference_request_is_served_through_the_real_serve_path() {
     assert_eq!(ready["fields"]["capability_source"], true);
     assert_eq!(
         ready["fields"]["providers"],
-        litellm_infra_providers_compat::BUILTIN_SPECS.len()
+        litellm_infra_providers_compat::BUILTIN_SPECS.len() + 1,
+        "the built-in specs and the native ollama adapter"
     );
 }
 
