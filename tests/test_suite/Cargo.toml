@@ -85,6 +85,10 @@ http.workspace = true
 ipnet.workspace = true
 
 [dev-dependencies]
+bergshamra-dsig.workspace = true
+bergshamra-keys.workspace = true
+uppsala.workspace = true
+flate2.workspace = true
 rstest.workspace = true
 proptest.workspace = true
 tokio-util.workspace = true
