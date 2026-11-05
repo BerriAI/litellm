@@ -4,9 +4,9 @@
 
 **Goal:** 把 P3 只落地了 Call 形态的管道扩展为设计 §8.18.1 的四种形态：Responses 有状态语义（网关自存、续接、归属校验、background、WebSocket）、Realtime 回合计费与会话、batch/fine-tune/video/eval run/assistants run 异步作业、托管资源 1:N 绑定与补偿、附属子调用框架、Passthrough（HTTP 与 WebSocket），并交付对应的 A.2 能力域。
 
-**Architecture:** 纯规则进 domain（Responses 可见性与续接资格、实时回合上界与结算表、轮询退避与时限、passthrough 路由优先级），存储端口进 `ports`，PG 实现进 `infra-postgres`。Call 形态沿用 P3 的 `CallPipeline<E: CallEndpoint>`，只给 `CallEndpoint` 加两个带默认实现的钩子（`prepare`、`settle_effects`）承载 Responses 状态；Session、Resource、AsyncJob 是三个新的 app 模块，复用 `PipelineServices` 与 `AdmissionService`（账本编排唯一入口，P3 D4），不复制认证、准入、计费、路由、插件逻辑。`BillingRepo::settle` 经 `SettleEffect` 在同一事务保存 Responses、登记作业终态与派生资源，`accept_async` 完成 dispatched 到 async_pending 并插入 `async_jobs`。
+**Architecture:** 纯规则进 domain（Responses 可见性与续接资格、实时回合上界与结算表、轮询退避与时限、passthrough 路由优先级），存储端口进 `ports`，PG 实现进 `infra-postgres`。Call 形态沿用 P3 的 `CallPipeline<E: CallEndpoint>`，只给 `CallEndpoint` 加两个带默认实现的钩子（`prepare`、`settle_effects`）承载 Responses 状态；Session、Resource、AsyncJob 是三个新的 app 模块，复用 `PipelineServices` 与 `AdmissionService`（账本编排唯一入口，P3 D4），不复制认证、准入、计费、路由、插件逻辑。准入事务经 `AdmitEffect` 锁父 Responses（`FOR SHARE`，删除并发的先后边界）、插入 queued 行、预留 enqueued 额度，结算事务经 `SettleEffect` 在同一事务保存 Responses、登记作业终态、激活派生资源与释放额度，`accept_async` 完成 dispatched 到 async_pending 并插入 `async_jobs`，Session 的回合边界由 `settle_and_arm` 在一个事务内完成。核对代码，P3 只落地了 Call 形态：`CallEndpoint` 是无 `&self` 的关联函数风格，`CallPipeline<E, A: ApiAuthentication>`，`PipelineServices<A>` 只服务 Call 形态，Session、Resource、AsyncJob 的 trait 与服务、`ResponsesEndpoint`、`/v1/responses` 路由都不存在（P0 的四个状态机在 domain），本计划全部新建。
 
-**Tech Stack:** P3 依赖不变（Rust 1.98.0 edition 2024、tokio、axum 0.8、sqlx 0.8.6、redis 1.8、reqwest 0.12、rust_decimal、jiff）。新增依赖由第一个使用它的任务加入：`multer`（Task 13，multipart 流式）、`axum` 的 `ws` 特性与 `tokio-tungstenite`（Task 10，上游 WebSocket）、`serde_json_path` 或等价 JSONPath 库（Task 24，设计 §8.18.9 的用量解析器，选型在 Task 24 Step 3 写明依据）。测试仍由 `tests/test_suite` 唯一入口运行，SDK 契约沿用 P3 Task 29 的 Node 项目。
+**Tech Stack:** P3 依赖不变（Rust 1.98.0 edition 2024、tokio、axum 0.8、sqlx 0.8.6、redis 1.8、reqwest 0.12、rust_decimal、jiff）。新增依赖由第一个使用它的任务加入：`multer`（Task 13，multipart 流式）、`axum` 的 `ws` 特性与 `tokio-tungstenite`（Task 10，上游 WebSocket）、`serde_json_path` 或等价 JSONPath 库（Task 25，设计 §8.18.9 的用量解析器，选型延后到使用它的 Task 25 Step 3，依据写入该提交正文）。测试仍由 `tests/test_suite` 唯一入口运行，SDK 契约沿用 P3 Task 29 的 Node 项目。
 
 **Spec:** `docs/superpowers/specs/2026-10-31-rust-rewrite-design.md`（P4 覆盖：§4.2 中 Session、AsyncJob、Resource 形态差异、§4.3、§7.5.4、§8.15、§8.18.0–§8.18.9、§8.23.11、§6.5 新增错误映射、§9 本阶段表、§10 Responses/Session/AsyncJob/Resource 事务次数表、§11 对应行、§12 inference/passthrough 行、附录 A.2-g01（moderations、rerank）、g02、g04、g05、g06、g07（vector stores）、g08、g10、g11、A.3.3 的 Responses/托管资源/batch 限流 hook 行与 A.3.3.1 的 D-BT1、D-BT2、A.4.1 的 `/utils/*`、设计 ADR-011/022/033/034）。路线图 P4 节（含 P0-R 转来的 `failed_job_billing`，以及入口修订：**P3 核心退出（Part A 全部通过）即可启动 P4 实现，依赖真实录制的 P4 验收另需 P3 退出，归 live 欠账**）。与 P6 的接口点见"与 P6 的接口点"一节。
 
@@ -24,7 +24,7 @@
 - **编译纪律（CP，沿用 P3）**：迭代期只用 `lockf -k … cargo check --profile release-fast -p <crate>`，红灯以 `cargo check --profile release-fast -p litellm-test-suite --tests` 的编译失败确认，不跑测试。任务完成时依次 `cargo fmt --all -- --check`、clippy、（含 `query!` 的任务）`xtask sqlx-prepare --check`、`xtask zero-python`、`xtask deps`（单独运行并检查退出码）、（需要 `ServerProcess` 的任务）`cargo build --profile release-fast -p litellm-server`，最后**一次**过滤测试 `cargo test --profile release-fast --test test_suite <filter>`。运行测试前 `sysctl -n vm.loadavg` 1 分钟负载须小于 30。报错一次读完、统一修复后只重跑一次。
 - **提交**：`<type>(<scope>): <subject>` 加空行加正文加空行加 `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`，subject 小写开头，只在本地提交，不 push。
 
-**编译次数预算**：Task 1 一次 `db-reset` 加 `sqlx-prepare`，Task 2、3、4 各 1 次 CP 测试运行，Task 5–27 每个代码任务 1 次 CP 测试运行，含 `query!` 的任务（1、5、6、7、9、12、13、14、16、17、19、24）各加 1 次 `sqlx-prepare`，需要 `ServerProcess` 的任务（11、27、28）各加 1 次 `cargo build -p litellm-server`，Task 29 全量 clippy 1 加 build 1 加 test 1 加 llvm-cov 1。超出时在该任务提交正文写明原因。
+**编译次数预算**：Task 1 一次 `db-reset` 加 `sqlx-prepare`，Task 2、3、4、4b 各 1 次 CP 测试运行，Task 5–27（含 21b–21e）每个代码任务 1 次 CP 测试运行，含 `query!` 的任务（1、5、6、7、9、10、12、13、14、16、17、19、24）各加 1 次 `sqlx-prepare`，需要 `ServerProcess` 的任务（11、27、28）各加 1 次 `cargo build -p litellm-server`，Task 29 全量 clippy 1 加 build 1 加 test 1 加 llvm-cov 1。超出时在该任务提交正文写明原因。
 
 ## Review Focus
 
@@ -43,7 +43,7 @@
 | 结算在脱离请求生命周期的任务内完成，且走唯一的 settle-or-abandon 出口 | Task 9、10、16、17、18、12（补偿）、14（storage_meter） |
 | 客户端断开不悬挂预占、不留在途许可 | Task 7（流式存储）、10、11、13（上传中断）、24 |
 | 未认证面的读超时与大小限 | Task 11（WebSocket 握手先认证后 accept，握手头与首帧限长）、13（multipart 字段 64 KiB、总读超时）、24（`auth=none`） |
-| 错误表达统一走 `AppError` 与 api-http 映射，不另造错误体 | 全部 api 任务，新增错误 `ResourceNotReady`、`JobNotCancellable`、`BackgroundRequiresStore`、`SessionLimitReached`、`UnsupportedMediaType`、`PreviousResponseNotCompleted` 已在 `domain::error`，Task 11 补映射 |
+| 错误表达统一走 `AppError` 与 api-http 映射，不另造错误体 | 全部 api 任务，新增错误 `ResourceNotReady`、`JobNotCancellable`、`BackgroundRequiresStore`、`SessionLimitReached`、`UnsupportedMediaType`、`PreviousResponseNotCompleted` 已在 `domain::error`，Task 8 补映射 |
 | 指标标签基数 | Task 27（新标签只用 `endpoint_family`、`shape`、`state` 封闭集合，资源 id、response id、deployment 之外的自由文本不入标签） |
 | 秘密不入日志、span、`Debug` | Global Constraints 的 Secret 纪律，Task 12、16、24 各有一条"Debug 与日志不含密文字段"用例 |
 | 迟到写入围栏与幂等 | Task 9（lease generation）、16（`poll_generation`）、12（绑定 generation） |
@@ -63,15 +63,17 @@
 │   ├── domain/src/
 │   │   ├── responses/{mod.rs, visibility.rs, store_policy.rs, background.rs}      # Task 5、7、9
 │   │   ├── session/{turn_bound.rs, settle.rs, limits.rs}                          # Task 10
-│   │   ├── resources/{ownership.rs, placement.rs, binding.rs}                     # Task 12
+│   │   ├── managed/{ownership.rs, placement.rs, binding.rs}                       # Task 12（避开已有的 `domain/src/resource.rs`）
 │   │   ├── jobs/{backoff.rs, deadline.rs, bounds.rs, billing.rs}                  # Task 16、17、19
-│   │   ├── passthrough/{route.rs, usage.rs}                                       # Task 24、25
-│   │   └── router/policy.rs*                                                      # Task 19（DeploymentParams.failed_job_billing）
-│   ├── ports/src/{responses.rs, resources.rs, jobs.rs, session.rs, passthrough.rs, provider.rs*, billing.rs*, lib.rs*}   # Task 4、5、6、12、16、24
+│   │   ├── passthrough/{route.rs, headers.rs, acl.rs, usage.rs}                   # Task 24、25
+│   │   └── router/policy.rs*                                                      # Task 4b（DeploymentParams 的 P4 字段）
+│   ├── ports/src/{responses.rs, resources.rs, async_jobs.rs, upload.rs, audit.rs, session.rs, passthrough.rs, provider.rs*, billing.rs*, lib.rs*}   # Task 4、5、6、10、11、12、13、16、24（`jobs.rs` 已被 P2 的 leader 任务占用，作业端口叫 `async_jobs.rs`）
 │   ├── app/src/
 │   │   ├── responses/{mod.rs, expand.rs, background.rs, read.rs, cleanup.rs}      # Task 7、8、9
 │   │   ├── session/{mod.rs, engine.rs, realtime.rs, ws_responses.rs}              # Task 10、11
 │   │   ├── resources/{mod.rs, service.rs, rewrite.rs, reconcile.rs, files.rs, vector_stores.rs, misc.rs, storage_meter.rs}  # Task 12–15
+│   │   ├── billing/recovery_background.rs、billing/recovery.rs*                  # Task 9（ExpiredOpHook、BackgroundRecovery、CancelSweeper）
+│   │   ├── uploads.rs                                                             # Task 13（UploadParser 注入点）
 │   │   ├── jobs/{async_jobs.rs, poll.rs, batches.rs, executed_batch.rs, fine_tuning.rs, video.rs, runs.rs}  # Task 16–20（jobs/mod.rs* 已存在）
 │   │   ├── inference/{images.rs, audio.rs, moderations.rs, rerank.rs, ocr.rs, gemini_native.rs, interactions.rs, utils.rs, attached.rs, responses.rs}  # Task 7、21–23
 │   │   ├── inference/{mod.rs*, services.rs*, pipeline.rs*, settle.rs*}            # 共享文件
@@ -79,12 +81,13 @@
 │   │   ├── bridge/audio_speech.rs                                                 # Task 21（§7.5.4）
 │   │   ├── passthrough/{mod.rs, routes.rs, config.rs, usage.rs, ws.rs}            # Task 24–26
 │   │   └── admission/mod.rs*                                                      # Task 6（settle 增加 effects）、17（D-BT1/D-BT2）
-│   ├── infra-postgres/src/{responses.rs, resources.rs, jobs.rs, passthrough.rs, billing/{settle.rs*, async_jobs.rs}}   # Task 5、6、12、16、24
+│   ├── infra-postgres/src/{responses.rs, resources.rs, async_jobs.rs, audit.rs, passthrough.rs, billing/{admit.rs*, settle.rs*, async_jobs.rs}}   # Task 5、6、10、11、12、16、24（`jobs.rs` 已存在，不动）
 │   ├── infra-redis/src/background_wake.rs                                         # Task 9（lgw:bg:{response_id}）
-│   ├── infra-http/src/{multipart.rs, ws.rs}                                       # Task 13、10
-│   ├── infra-providers-openai/src/{responses.rs*, images.rs, audio.rs, moderations.rs, files.rs, batches.rs, fine_tuning.rs, vector_stores.rs, assistants.rs, containers.rs, evals.rs, video.rs, realtime.rs}   # Task 21 起，随各任务，依赖录制的验收归 live 欠账
-│   ├── infra-providers-google/src/{native.rs, live.rs}                            # Task 22、10
-│   ├── infra-providers-anthropic/src/skills.rs                                    # Task 15
+│   ├── infra-http/src/{multipart.rs, ws.rs}                                       # Task 13（实现 ports::upload）、10
+│   ├── infra-providers-openai/src/{realtime.rs, files.rs, batches.rs, fine_tuning.rs, vector_stores.rs, images.rs, audio.rs, moderations.rs, video.rs, assistants.rs, containers.rs, evals.rs}   # Task 21b–21e（lib.rs 现只有 3 行，全部新建；responses.rs 归 P3 Task 34）
+│   ├── infra-providers-compat/src/adapter.rs*                                    # Task 7（Responses 适配器 store=false）
+│   ├── infra-providers-google/src/{native.rs, live.rs}                            # Task 21e
+│   ├── infra-providers-anthropic/src/skills.rs                                    # Task 21e
 │   ├── api-http/src/{responses.rs, realtime.rs, resources.rs, jobs.rs, passthrough.rs, inference.rs*, error.rs*}   # Task 8、11、13–20、24
 │   └── server/src/{startup.rs*, config.rs*, providers.rs*, p4_wiring.rs}          # Task 27
 ├── xtask/bench/g3_hot_account.js*                                                 # Task 28（完整混合负载场景）
@@ -110,21 +113,25 @@
 - Test: `tests/test_suite/suite/infra_postgres/p4_schema.rs`（登记于 `suite/infra_postgres/mod.rs`）
 
 **Interfaces:**
-- Consumes: P2/P3 已有 `billing_operations`（已含 `response_saved boolean`、`async_job_id uuid`、`session_id text`，P2 预留，本任务不改）、`teams`、`deployments`、`credentials`。
+- Consumes: P2/P3 已有表。已核对的事实：`billing_operations` 已含 `response_saved boolean`、`async_job_id uuid`、`session_id text`，`resource_id uuid NOT NULL`；`spend_events.status` 的 CHECK 只有 `('settled','resolved')`，`operation_id` 为 `NOT NULL`；`api_keys` 已有 `owner_service_account_id` 与 `allowed_routes text[]`（P6 D44，key_route_acl），没有 passthrough 路由列；`domain::limits::ScopeKind` 与 `budget_accounts.scope_kind` 的 CHECK 都**没有** `enqueued_tokens`，crates 与 scripts 中 `enqueued` 零命中，即路线图与设计 A.3.3.1 所写"P2 交付 `enqueued_tokens` 作用域"与代码不符，由 Task 17 补建。
 - Produces（列名与设计 §8.15、§8.18 逐字一致，后续任务的 `query!` 以它们为准）：
-  - `responses(id text PK, team_id, owner_user_id, owner_service_account_id, key_id, model_group_id, origin_deployment_id, previous_response_id, depth int, protocol text CHECK IN ('responses','interactions'), background bool, status text CHECK IN ('queued','in_progress','completed','failed','incomplete','cancelled'), cancel_requested_at, input_snapshot jsonb(item hash 有序列表), output_items jsonb(同), response_envelope bytea(team DEK 加密), usage jsonb, created_at, expires_at, deleted_at, version)`，不分区，`expires_at` 索引。
+  - `responses(id text PK, team_id, owner_user_id, owner_service_account_id, key_id, model_group_id, origin_deployment_id, previous_response_id, depth int, protocol text CHECK IN ('responses','interactions'), background bool, status text CHECK IN ('queued','in_progress','completed','failed','incomplete','cancelled'), cancel_requested_at, input_snapshot jsonb(item hash 有序列表), output_items jsonb(同), response_envelope bytea(team DEK 加密), usage jsonb, created_at, expires_at, deleted_at, version)`，不分区，`expires_at` 索引。`owner_service_account_id` 在创建时从 `api_keys.owner_service_account_id` 复制，key 轮换沿谱系保持同一 owner，ServiceAccount 续接由此判定，不经 `billing_operations`。已删除与已过期不是 `status` 取值，由 `deleted_at`、`expires_at` 表达。
   - `response_items(team_id, content_hash bytea, body_enc bytea, created_at, PRIMARY KEY (team_id, content_hash))`。
   - `response_events(response_id, seq bigint, event_type, payload_enc bytea, created_at, PRIMARY KEY (response_id, seq))`。
   - `provider_conversations(conversation_id, team_id, owner_user_id, owner_service_account_id, credential_id, created_at)`。
-  - `managed_resources`（列见 §8.18.7.1，`id text PK` 形如 `<kind前缀>-lgw_<ULID>`，`state CHECK IN ('creating','active','deleting','deleted','orphaned')`，`min_bindings int NULL` 表示 any 时存 1 并另设 `min_bindings_any bool`，`version`）与 `managed_resource_bindings(resource_id, deployment_id, provider_resource_id_enc bytea, state CHECK IN ('creating','active','deleting','deleted','failed'), attempts int, last_error text, updated_at, PRIMARY KEY (resource_id, deployment_id))`。
-  - `async_jobs`（列见 §8.18.6.1，`job_id text PK` 同时是 `managed_resources.id`，`operation_id uuid UNIQUE`，`state` 取 `AsyncJobState::name()` 的 8 个值，`poll_generation bigint`，`next_poll_at` 索引）。
+  - `managed_resources`（列见 §8.18.7.1，`id text PK` 形如 `<kind前缀>-lgw_<ULID>`，另加 `internal_id uuid NOT NULL UNIQUE`：账本的 `billing_operations.resource_id uuid` 与资源预算维度用它，对外只暴露 text id；`state CHECK IN ('creating','active','deleting','deleted','orphaned')`，`min_bindings int` 加 `min_bindings_any bool`，`version`）与 `managed_resource_bindings(resource_id, deployment_id, provider_resource_id_enc bytea, state CHECK IN ('creating','active','deleting','deleted','failed'), attempts int, last_error text, updated_at, PRIMARY KEY (resource_id, deployment_id))`。
+  - `async_jobs`（列见 §8.18.6.1，`job_id text PK` 同时是 `managed_resources.id`，另加 `internal_id uuid NOT NULL UNIQUE` 作为 `billing_operations.async_job_id` 的逻辑引用（不建外键，同 `parent_operation_id` 的先例），`operation_id uuid UNIQUE`，`state` 取 `AsyncJobState::name()` 的 8 个值，`poll_generation bigint`，`next_poll_at` 索引）。
+  - `billing_operations.response_id text`（可空）加部分索引 `WHERE response_id IS NOT NULL`：background 的租约恢复钩子据此找到对应的 `responses` 行（Task 9）。
+  - `enqueued_token_reservations(operation_id uuid PK, scope_kind text CHECK IN ('key','team'), scope_id text, tokens bigint CHECK (tokens >= 0), created_at, released_at)`：batch 的数量额度预留，不并入金额预算账户（Task 17）。
   - `batch_input_bounds(file_id, endpoint, model_group_id, line_count, input_token_bound, output_token_bound, image_units_bound, computed_with, PRIMARY KEY (file_id, endpoint, model_group_id))`。
-  - `passthrough_endpoints`（列见 §8.18.9：`path, target, inject_credential_id, auth text CHECK IN ('required','none'), cost_per_request, max_cost_per_request, usage_parser jsonb, body_limit_bytes, allow_streaming, methods text[], include_subpath bool, org_id NULL 表示全局`）。
-  - `teams.store_policy jsonb`（形态见开放决策 OD-4，默认 NULL 等于 `honor` 加 30 天）。
+  - `passthrough_endpoints`（列见 §8.18.9：`path, target, inject_credential_id, auth text CHECK IN ('required','none'), cost_per_request, max_cost_per_request, usage_parser jsonb, body_limit_bytes, allow_streaming, methods text[], include_subpath bool, allowed_headers text[], org_id NULL 表示全局`）。
+  - `api_keys.allowed_passthrough_routes text[]`、`api_keys.denied_passthrough_routes text[]`（`passthrough_route_acl`，Task 24）。
+  - `teams.store_policy jsonb`（形态见开放决策 OD-4，NULL 等于 `honor` 加 30 天）。
+  - `spend_events.status` 不改：被拒的 WebSocket 帧不是账本事件，写 audit（OD-10，Task 11）。
 
-- [ ] **Step 1: 写失败测试** `p4_schema.rs`：`p4_tables_exist_with_design_columns`（`information_schema.columns` 逐表断言列名与可空性）、`responses_status_check_rejects_deleted`（插入 status = 'deleted' 被 CHECK 拒绝，删除用 `deleted_at`）、`response_items_dedup_key_is_team_scoped`（同 hash 不同 team 可共存，同 team 重复插入冲突）、`async_jobs_operation_id_is_unique`、`schema_meta_hash_changes_with_p4_ddl`（沿用 P3 同名用例的写法）。
+- [ ] **Step 1: 写失败测试** `p4_schema.rs`：`p4_tables_exist_with_design_columns`（`information_schema.columns` 逐表断言列名与可空性，含 `billing_operations.response_id`、`api_keys.allowed_passthrough_routes`、`passthrough_endpoints.allowed_headers`）、`responses_status_check_rejects_deleted`（插入 status = 'deleted' 被 CHECK 拒绝）、`response_items_dedup_key_is_team_scoped`、`async_jobs_operation_id_is_unique`、`managed_resource_and_job_internal_ids_are_unique_uuids`、`billing_operations_response_id_is_indexed`、`enqueued_reservations_reject_negative_tokens`、`schema_meta_hash_changes_with_p4_ddl`（沿用 P3 同名用例的写法）。
 - [ ] **Step 2: 运行确认失败**：`cargo test --profile release-fast --test test_suite p4_schema`，期望 FAIL（表不存在）。
-- [ ] **Step 3: 修改 `scripts/schema.sql`** 加入上述表与索引，`xtask db-reset dev` 后 `xtask sqlx-prepare`，`schema_meta` hash 随 DDL 更新。
+- [ ] **Step 3: 修改 `scripts/schema.sql`** 加入上述表、列与索引，`xtask db-reset dev` 后 `xtask sqlx-prepare`，`schema_meta` hash 随 DDL 更新。
 - [ ] **Step 4: 运行确认通过**：同 Step 2 命令，期望 PASS，随后 `xtask sqlx-prepare --check` 通过。
 - [ ] **Step 5: 提交** `chore(db): add p4 responses, resource, job and passthrough tables`（只含 `schema.sql`、`.sqlx/`、测试）。
 
@@ -171,13 +178,29 @@
 
 **Interfaces:**
 - Consumes: P3 `ChatProvider` 一族、`Call<'a, R>`、`ProviderPorts`、`ProviderRegistry::new`（`MixedPorts` 校验）、`Capabilities`。
-- Produces：端口 trait 与 §8.18.1 列表逐一对应，返回 `BoxFuture`：`ImagesProvider::{generate, edit, variation}`、`AudioProvider::{transcribe, speech}`、`ModerationsProvider`、`RerankProvider`、`OcrProvider`、`VideoProvider`、`FilesProvider`、`BatchesProvider`、`FineTuningProvider`、`AssistantsProvider`、`ContainersProvider`、`EvalsProvider`、`VectorStoresProvider`、`SkillsProvider`、`InteractionsProvider`、`GeminiGenerateProvider`、`CompactProvider`。资源与作业类端口的方法签名对应 §8.18.1：`create_on/get_on/update_on/delete_on`（Resource）、`submit/poll/cancel/finalize`（AsyncJob），入参是 `DeploymentView`、`ResolvedCredentials`、`ProviderResourceRef`，返回 `UpstreamError` 或类型化结果。`RealtimeProvider::connect(&self, d: &DeploymentView<'_>, c: &ResolvedCredentials, open: SessionOpen) -> BoxFuture<'_, Result<UpstreamSession, UpstreamError>>`，`UpstreamSession` 持有 `Sink<ClientFrameBytes>` 与 `Stream<UpstreamEvent>` 与 `close()`。`ProviderPorts` 为每个端口加 `Option<Arc<dyn …>>` 字段，`port_ids` 同步纳入 `MixedPorts` 校验。`Capabilities` 加 `webrtc: bool`、`max_call_seconds: Option<u32>`、`failed_job_billing_default`（不加，该字段在 deployment 配置，见 Task 19）。
+- Produces：端口 trait 与 §8.18.1 列表逐一对应，返回 `BoxFuture`：`ImagesProvider::{generate, edit, variation}`、`AudioProvider::{transcribe, speech}`、`ModerationsProvider`、`RerankProvider`、`OcrProvider`、`VideoProvider`、`FilesProvider`、`BatchesProvider`、`FineTuningProvider`、`AssistantsProvider`、`ContainersProvider`、`EvalsProvider`、`VectorStoresProvider`、`SkillsProvider`、`InteractionsProvider`、`GeminiGenerateProvider`、`CompactProvider`。资源与作业类端口的方法签名对应 §8.18.1：`create_on/get_on/update_on/delete_on`（Resource）、`submit/poll/cancel/finalize`（AsyncJob），入参是 `DeploymentView`、`ResolvedCredentials`、`ProviderResourceRef`，返回 `UpstreamError` 或类型化结果。`RealtimeProvider::connect(&self, d: &DeploymentView<'_>, c: &ResolvedCredentials, open: SessionOpen) -> BoxFuture<'_, Result<UpstreamSession, UpstreamError>>`，`UpstreamSession` 持有 `Sink<ClientFrameBytes>` 与 `Stream<UpstreamEvent>` 与 `close()`。`ProviderPorts` 为每个端口加 `Option<Arc<dyn …>>` 字段，`port_ids` 同步纳入 `MixedPorts` 校验。`Capabilities` 不加 `webrtc`、`max_call_seconds`、compact 与 conversation 声明：设计要求这些由 deployment 显式开启，已放入 Task 4b 的 `DeploymentParams`。
 
 - [ ] **Step 1: 写失败测试**：`registry_rejects_mixed_ports_for_new_families`（把 openai 的 `files` 与 anthropic 的 `batches` 放同一条目，期望 `RegistryError::MixedPorts`，改坏版本：新端口不进 `port_ids` 必须失败）、`provider_without_port_is_filtered_by_capability`、`stub_ports_implement_every_new_trait`（桩在 `tests/test_suite/src/stubs.rs`，用例给定返回值，类型化，不含 provider 线格式断言）。
 - [ ] **Step 2: CP 红灯。**
 - [ ] **Step 3: 实现**端口 trait、`ProviderPorts` 字段与 `port_ids`，桩实现放 test-suite（`StubResponses`、`StubRealtime`、`StubFiles`、`StubJobs`），不进生产代码。
 - [ ] **Step 4: 过滤测试**：`cargo test --profile release-fast --test test_suite p4_ports`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(ports): add p4 provider ports and typed stubs for the test suite`。
+
+### Task 4b: `DeploymentParams` 的 P4 扩展（§7.4.7 收窄规则，§8.18.3 realtime `/calls`、compact、conversation、agent 费用上界，P0-R 转来项）
+
+**Files:**
+- Modify: `crates/domain/src/router/policy.rs`（`DeploymentParams`，`deny_unknown_fields`）
+- Test: `tests/test_suite/suite/domain/router/p4_params.rs`
+
+**Interfaces:**
+- Consumes: P3 D27（jsonb 列只经 domain 类型读写）、D45（`embeddings_max_batch` 只能收窄）。
+- Produces：`DeploymentParams` 新增字段，全部 `#[serde(default)]`，默认关闭：`webrtc_allowed: bool`、`max_call_seconds: Option<NonZeroU32>`（设计要求 deployment 显式开启，因此不放进适配器的 `Capabilities`）、`compact: bool`（`CompactProvider` 的 deployment 级声明，§8.18.4.4）、`conversation_store: bool`（§8.18.4.6）、`max_response_output_tokens: Option<NonZeroU32>`（§8.18.5.3 的会话上限）、`agent_max_cost: Option<Decimal>`（agent 型 interaction 的最大费用上界）、`failed_job_billing: Option<FailedJobBilling>`（`Charged | Free`，P0-R 转来项，Task 19 消费，视频类缺省时的配置错误在 Task 19 按端点族判定）。`validate()` 增加：`max_call_seconds` 要求 `webrtc_allowed`，`agent_max_cost` 必须大于 0。`infra-providers-compat` 的 spec 校验若独立维护 `[deployment]` 键集，同步扩展（Step 3 先读 `spec.rs` 确认，无独立键集则无改动）。
+
+- [ ] **Step 1: 写失败测试**：`p4_fields_round_trip_and_unknown_key_is_rejected`、`defaults_are_closed_off`（`webrtc_allowed`、`compact`、`conversation_store` 均为 false）、`max_call_seconds_without_webrtc_is_rejected`、`agent_max_cost_must_be_positive`、`failed_job_billing_parses_charged_and_free_and_rejects_other`。
+- [ ] **Step 2: CP 红灯。**
+- [ ] **Step 3: 实现字段与 `validate`。**
+- [ ] **Step 4: 过滤测试**：`cargo test --profile release-fast --test test_suite domain::router::p4_params`，期望 PASS，并跑 P3 `domain::router::` 过滤集确认旧 jsonb 仍可解析。
+- [ ] **Step 5: 提交** `feat(domain): extend deployment params for p4 endpoint declarations`。
 
 ---
 
@@ -191,86 +214,101 @@
 - Test: `tests/test_suite/suite/domain/responses/visibility.rs`、`tests/test_suite/suite/infra_postgres/responses.rs`
 
 **Interfaces:**
-- Consumes: Task 1 表；P0 `ResponseState`；P1 `TeamDekRepo` 与 P3 `app::secrets::TeamSealer`（item 与 envelope 加密在 app 层，D41，repo 只存不透明字节）。
-- Produces（domain，纯函数）：`visibility::{Viewer { team: TeamId, user: Option<UserId>, service_account: Option<ServiceAccountId>, role: TeamRole }, Owner { team, user, service_account }, can_access(v: &Viewer, o: &Owner, state: ResponseState, deleted: bool, expired: bool) -> Access { Granted, NotFound }}`（两层校验：同 team 且创建者或 team_admin 及以上，ServiceAccount 所有则要求同一 ServiceAccount）、`store_policy::{StorePolicy { Honor, ForceFalse, CapRetention(Duration) }, effective_store(requested: Option<bool>, p: StorePolicy) -> bool, retention(p: StorePolicy, default: Duration) -> Duration}`、`ResponseState::can_continue_from` 已存在。
-- Produces（ports）：`ResponseRepo`，`insert_items(team, &[(ItemHash, SealedBytes)])`（`ON CONFLICT DO NOTHING`，去重）、`load_items(team, &[ItemHash]) -> Vec<SealedBytes>`（一次批量查询）、`get(id) -> Option<ResponseRow>`、`persist_terminal(ResponseRecord)`（uncertain 时单独持久化终态，按 id upsert，已保存不覆盖）、`soft_delete(id, viewer)`、`lock_parent_for_continuation(id) -> Option<ResponseRow>`（`FOR SHARE`，删除并发的先后边界）、`sweep_expired(batch: usize, now) -> usize`、`sweep_items(grace: Duration, now) -> usize`（mark-and-sweep，不维护引用计数，宽限期默认 24h）、`delete_terminal_events(batch) -> usize`。
+- Consumes: Task 1 表；P0 `ResponseState`（已含 `Deleted`、`Expired`）；P1 `TeamDekRepo` 与 P3 `app::secrets::TeamSealer`（item 与 envelope 加密在 app 层，D41，repo 只存不透明字节）；`domain::authz::{Role, RoleGrant, RoleScope}`。
+- Produces（domain，纯函数）：`visibility::{Viewer { org: OrgId, team: TeamId, user: Option<UserId>, service_account: Option<ServiceAccountId>, grants: Vec<RoleGrant> }, Owner { org, team, user, service_account }, effective_state(stored: ResponseState, deleted_at: Option<Timestamp>, expires_at: Timestamp, now: Timestamp) -> ResponseState, can_access(v: &Viewer, o: &Owner, state: ResponseState) -> Access { Granted, NotFound }}`。`can_access` 只吃 `effective_state` 的结果：`Deleted`、`Expired` 与不可读状态一律 `NotFound`，不再另收 `deleted`、`expired` 布尔（避免与 `ResponseState` 冗余）。两层校验：同 team 且（同一创建者，或 owner 为 ServiceAccount 时同一 ServiceAccount，或持有该 team 的 `TeamAdmin`、该 org 的 `OrgAdmin`、`PlatformAdmin` 授权）。`store_policy::{StorePolicy { Honor, ForceFalse, CapRetention(Duration) }, effective_store(requested: Option<bool>, p: StorePolicy) -> bool, retention(p: StorePolicy, default: Duration) -> Duration}`。
+- Produces（ports）：`ResponseRepo`：`insert_items(team, &[(ItemHash, SealedBytes)])`（`ON CONFLICT DO NOTHING`，去重）、`load_items(team, &[ItemHash]) -> Vec<SealedBytes>`（一次批量查询）、`get(id) -> Option<ResponseRow>`、`persist_terminal(ResponseRecord)`（费用仍 uncertain 时单独持久化已确认的终态，按 id upsert，已保存不覆盖）、`soft_delete(id, viewer)`、`sweep_expired(batch: usize, now) -> usize`、`sweep_items(grace: Duration, now) -> usize`（mark-and-sweep，不维护引用计数，宽限期默认 24h）、`delete_terminal_events(batch) -> usize`。**父资源的 `FOR SHARE` 锁与删除并发边界不在这里**：它必须在准入事务内，由 Task 6 的 `AdmitEffect::LockParentResponse` 执行。
 
-- [ ] **Step 1: 写失败测试**：domain：`visibility_matrix_is_uniform_404`（表驱动 7 行：同 team 他人、跨 team、已删除、已过期、`store=false` 行不存在、旧 id 不存在、生成中未授权，全部 `NotFound`，改坏版本：区分原因必须失败）、`team_admin_reads_all_team_responses`、`service_account_owner_survives_key_rotation`（owner 为 ServiceAccount 时 key 变化不影响）、`store_policy_force_false_overrides_client_store_true`、`retention_cap_shortens_default`。infra（真实 PG）：`items_dedup_within_team_not_across_teams`、`hundred_turn_chain_stores_linear_items`（100 轮每轮新增 2 个 item，`response_items` 行数等于 200 而非 10100，设计"约 5,050 份拷贝"的反例）、`sweep_keeps_items_referenced_by_live_response`、`sweep_keeps_items_inside_grace`（改坏版本：忽略宽限期必须失败）、`persist_terminal_is_idempotent_and_never_overwrites_saved`、`lock_parent_blocks_delete_race`（两个并发事务，删除先提交则续接事务读到已删除）、`responses_row_debug_hides_encrypted_columns`。
+- [ ] **Step 1: 写失败测试**：domain：`visibility_matrix_is_uniform_404`（表驱动 7 行：同 team 他人、跨 team、已删除、已过期、不存在、旧系统 id、生成中未授权，全部 `NotFound`，改坏版本：区分原因必须失败）、`team_admin_reads_all_team_responses`、`org_admin_and_platform_admin_follow_scope`（`TeamAdmin` 授予别的 team 不可读）、`service_account_owner_survives_key_rotation`、`effective_state_prefers_deleted_over_expired`、`store_policy_force_false_overrides_client_store_true`、`retention_cap_shortens_default`。infra（真实 PG）：`items_dedup_within_team_not_across_teams`、`hundred_turn_chain_stores_linear_items`（100 轮每轮新增 2 个 item，`response_items` 行数等于 200 而非 10100）、`sweep_keeps_items_referenced_by_live_response`、`sweep_keeps_items_inside_grace`（改坏版本：忽略宽限期必须失败）、`persist_terminal_is_idempotent_and_never_overwrites_saved`、`responses_row_debug_hides_encrypted_columns`。
 - [ ] **Step 2: CP 红灯。**
 - [ ] **Step 3: 实现 domain 纯函数**（`Access` 用封闭枚举，不带原因字段）。
 - [ ] **Step 4: 实现 `ResponseRepo` 与 PG 实现**，全部 `query!`，`sweep_*` 分批 `LIMIT $n` 加 `FOR UPDATE SKIP LOCKED`。
 - [ ] **Step 5: `xtask sqlx-prepare`，过滤测试** `cargo test --profile release-fast --test test_suite responses::`，期望 PASS。
 - [ ] **Step 6: 提交** `feat(responses): add the response store with team-scoped item dedup and visibility rules`。
 
-### Task 6: 结算事务附带 Responses：`SettleEffect` 与 `settle` 的 effects 参数（§8.15 提交、§4.2 第 8 步）
+### Task 6: 准入与结算事务的 effects：`AdmitEffect`、`SettleEffect`（§8.15 提交与删除并发边界、§4.2 第 5、8 步、§8.18.1）
 
 **Files:**
-- Modify: `crates/ports/src/billing.rs`、`crates/infra-postgres/src/billing/settle.rs`、`crates/app/src/admission/mod.rs`、`crates/app/src/inference/{services.rs, settle.rs, pipeline.rs, stream.rs, fanout.rs}`
-- Test: `tests/test_suite/suite/infra_postgres/billing/settle_effects.rs`、`tests/test_suite/suite/app/inference/rig.rs*`（桩与 rig 迁移）
+- Modify: `crates/ports/src/billing.rs`（`AdmissionBatch.effects`、`Admitted.effects`、`SettlementBatch.effects`、`BillingRepo::apply_effects`、两个 effect 枚举）、`crates/infra-postgres/src/billing/`（admit 与 settle 的实际文件名以代码为准，Step 3 先读）、`crates/app/src/admission/mod.rs`（`CallPlan.admit_effects`、`to_port_batch`、`Ticket::attach`、`settle`、`settle_after_lease_lost`）、`crates/app/src/billing/mod.rs`
+- Migrate（机械，以 `grep -rn 'SettlementBatch {\|AdmissionBatch {'` 为准并作为完成门禁，不留未迁移字面量）：`crates/app/src/admission/mod.rs`（`SettlementBatch {` 2 处）、`tests/test_suite/bin/bench_hot_account.rs`、`tests/test_suite/suite/app/admission/mod.rs`（3）、`suite/app/billing/{live.rs（2）, recovery.rs（7）}`、`suite/app/jobs_p2.rs`（3）、`suite/infra_postgres/billing/{admit.rs（5）, concurrency.rs（2）, mod.rs（1）, transitions.rs（4）}`、`suite/infra_postgres/ids.rs`（1）
+- Test: `tests/test_suite/suite/infra_postgres/billing/effects.rs`
 
 **Interfaces:**
-- Consumes: Task 5 `ResponseRecord`、`ResponseRepo`；P3 `AdmissionService::settle(t, items, actual_tokens)`、`CallAdmission::settle`、`SettlementBatch`。
-- Produces：`ports::billing::SettleEffect { SaveResponse(Box<ResponseRecord>) }`（Task 16 追加 `FinishAsyncJob`，Task 12 追加 `ActivateResource`）；`SettlementBatch.effects: Vec<SettleEffect>`；`AdmissionService::settle(&self, t: Ticket, items: Vec<SettleItem>, actual_tokens: u64, effects: Vec<SettleEffect>)`，`CallAdmission::settle` 同步改签名，**P3 全部调用点迁移并传 `Vec::new()`，不并存第二个方法**。infra 语义：effects 与 items 同一 PG 事务，operation 的 `response_saved` 在同事务置位，operation 已有 `response_saved = true` 时 effect 跳过（迟到结算不复活已删除或过期资源），事务回滚时 effects 一并回滚。
+- Consumes（真实签名）：`ports::billing::{AdmissionBatch { request_id, anchor, attribution, budgets, ops }, Admitted { ops }, SettlementBatch { lease, items, release }, BillingRepo}`；`app::admission::{AdmissionService::{admit, dispatch, settle(t: Ticket, items: Vec<SettleItem>, actual_tokens: u64), abandon}, CallPlan { …, ops: Vec<PlannedOp> }, Ticket, SettleError, SettleRetry { ticket, items, error }}`；P3 `CallAdmission`（trait 与 impl，签名**不变**）。
+- Produces：
+  - `AdmitEffect { LockParentResponse { id: ResponseId, viewer: Viewer }, InsertQueuedResponse(Box<NewResponseRow>) }`（Task 17 追加 `ReserveEnqueued`、`VerifyBatchBounds`），`AdmissionBatch.effects: Vec<AdmitEffect>`，`Admitted.effects: Vec<AdmitEffectResult { ParentLocked(ParentSnapshot { state, depth, deleted }), Inserted, … }>`，`AdmitError::Effect(EffectError { ParentNotFound, ParentNotCompleted, … })`。infra 在**准入事务内**先于预算预占执行 effects：`LockParentResponse` 对 `responses` 行 `FOR SHARE` 并校验未删除且 `completed`，DELETE（软删除 UPDATE）取行锁，所以删除先提交则续接被拒（404），删除在后则等待续接事务提交，这就是设计要求的"删除并发的先后边界"；`InsertQueuedResponse` 与准入同事务，`ON CONFLICT DO NOTHING` 保证重放幂等。effect 失败则整个准入回滚，预占随之回滚。
+  - `CallPlan.admit_effects: Vec<AdmitEffect>`（默认空，由 `to_port_batch` 原样传入 `AdmissionBatch.effects`；`CallPlan` 字面量按 grep 迁移）。
+  - `SettleEffect { SaveResponse(Box<ResponseRecord>) }`（Task 12 追加 `ActivateResource`，Task 16 追加 `FinishAsyncJob`，Task 17 追加 `ReleaseEnqueued`），`SettlementBatch.effects: Vec<SettleEffect>`。**降低改动面的做法（二选一已定）**：settle 侧 effects 由 `Ticket::attach(&mut self, e: SettleEffect)` 携带，`AdmissionService::settle`、`CallAdmission::settle` 与 `SettleRetry` 的签名都不变（重试时 effects 随 ticket 走），服务在构造 `SettlementBatch` 时取出 `effects`，因此约 25 处 `service.settle(` 调用点（`admission/e2e.rs`、`billing/mod.rs`、`admission/live.rs` 等）与 `inference/settle.rs:174` 不需要改签名；只有直接构造 `SettlementBatch` 的字面量给 `effects: Vec::new()`。不引入 `settle_with`，不并存两个入口。
+  - `BillingRepo::apply_effects(&self, effects: Vec<SettleEffect>) -> impl Future<Output = Result<(), BillingError>> + Send`：仅供 `settle_after_lease_lost` 使用。该路径逐 operation 一个事务结算，**effects 不随任何一个单项事务提交**，而是在全部单项结算完成后在最后一个事务统一应用，且每个 effect 带自己的幂等与围栏条件：`SaveResponse` 在 operation 的 `response_saved = true` 时跳过，`FinishAsyncJob` 受 `poll_generation` 围栏；若有 operation 仍 uncertain，`SaveResponse` 走 `ResponseRepo::persist_terminal`（设计"费用仍 uncertain 时可单独持久化已确认的 Response 终态，不释放预算、不把 operation 标为 settled"），后续结算复用同一 response_id。
+  - infra 语义：effects 与 items 同一 PG 事务，operation 的 `response_saved` 在同事务置位，事务回滚时 effects 一并回滚，迟到结算不复活已删除或过期的资源。
 
-- [ ] **Step 1: 写失败测试**：`save_response_commits_with_settlement`、`rollback_discards_the_saved_response`（改坏版本：effects 在事务外写入必须失败）、`late_settlement_does_not_resurrect_deleted_response`（先保存、软删除，再对同 operation 重放结算，行仍为已删除）、`already_saved_operation_skips_effect`、`settle_without_effects_matches_p3_behaviour`（复用 P3 结算用例数据）。
+- [ ] **Step 1: 写失败测试**（真实 PG）：`parent_lock_refuses_continuation_after_committed_delete`、`parent_lock_makes_delete_wait_for_running_admission`（两个并发事务，Review 删除并发边界，改坏版本：用无锁读必须失败）、`parent_not_completed_refuses_admission_and_rolls_back_reservations`、`queued_response_row_commits_with_admission`、`queued_response_insert_is_idempotent_on_replayed_admission`、`effect_failure_rolls_back_the_whole_admission`、`save_response_commits_with_settlement`、`rollback_discards_the_saved_response`（改坏版本：effects 在事务外写入必须失败）、`late_settlement_does_not_resurrect_deleted_response`、`already_saved_operation_skips_effect`、`lease_lost_settlement_applies_effects_once_after_items`（`settle_after_lease_lost` 路径，设置租约丢失后断言 effects 只应用一次）、`lease_lost_with_uncertain_item_persists_terminal_without_settling`、`settle_retry_keeps_attached_effects`（`SettleError::Retry` 后用返回的 ticket 重试，effects 仍在）、`settle_without_effects_matches_p3_behaviour`（复用 P3 结算用例数据）。
 - [ ] **Step 2: CP 红灯。**
-- [ ] **Step 3: 实现**：`SettleEffect`、批次字段、`settle` 事务内逐 effect 应用；迁移 P3 调用点与 rig。
-- [ ] **Step 4: `xtask sqlx-prepare`，过滤测试** `cargo test --profile release-fast --test test_suite settle_effects`，并跑 P3 的 `app::inference::` 过滤集确认无回归，期望 PASS。
-- [ ] **Step 5: 提交** `feat(billing): settle attaches response persistence in the same transaction`。
+- [ ] **Step 3: 实现** 两个枚举、批次字段、infra 事务内执行、`Ticket::attach`、`apply_effects`；按 grep 迁移全部字面量与 `CallPlan` 构造点，并在提交正文列出迁移的文件数。
+- [ ] **Step 4: `xtask sqlx-prepare`，过滤测试** `cargo test --profile release-fast --test test_suite billing::effects`，并跑 P3 的 `app::inference::`、`app::admission::`、`app::billing::`、`infra_postgres::billing::` 过滤集确认无回归，期望 PASS。
+- [ ] **Step 5: 提交** `feat(billing): admission and settlement transactions carry typed effects`。
 
-### Task 7: `ResponsesEndpoint`：存储创建与续接（§8.15，§8.18.4.5，Call 形态，依赖录制的部分为 live 欠账）
+### Task 7: 新建 `ResponsesEndpoint` 与 `POST /v1/responses`：存储创建与续接（§8.15，§8.18.4.5，Call 形态，依赖录制的部分为 live 欠账）
+
+P3 已有的只是 `litellm-protocol::responses` 类型、`ports::provider::ResponsesProvider` 端口与 `CompatAdapter` 的 Responses 实现，**没有** Responses 的 `CallEndpoint`、没有 `/v1/responses` 路由、也没有 `CallPipeline` 实例（P3 的端点只有 chat、messages、completions、embeddings）。本任务新建它们。
 
 **Files:**
-- Create: `crates/app/src/responses/{mod.rs, expand.rs}`、`crates/app/src/inference/responses.rs`
-- Modify: `crates/app/src/inference/{mod.rs, pipeline.rs, services.rs}`、`crates/domain/src/responses/store_policy.rs`、`crates/infra-providers-openai/src/responses.rs`（线路 `store=false` 强制）
+- Create: `crates/app/src/responses/{mod.rs, expand.rs}`、`crates/app/src/inference/responses.rs`、`crates/api-http/src/responses.rs`（创建路由，读侧路由由 Task 8、9 在同文件追加）
+- Modify: `crates/app/src/inference/{mod.rs, pipeline.rs, services.rs, stream.rs}`、`crates/api-http/src/inference.rs`、`crates/infra-providers-compat/src/adapter.rs`（`impl ResponsesProvider for CompatAdapter` 处强制 `store=false`）
 - Test: `tests/test_suite/suite/app/responses/{create.rs, continuation.rs}`、`tests/test_suite/suite/e2e/p4_responses_live.rs`
 
 **Interfaces:**
-- Consumes: Task 5、6；P3 `CallEndpoint`、`CallPipeline`、`ProvenanceSealer`、`ResponseCache`、`PluginChain`、`responses::Item`。
-- Produces：`CallEndpoint` 加两个带默认实现的钩子（P3 的 chat、messages、completions、embeddings 不改）：`fn prepare<'a>(&'a self, svc: &'a PipelineServices<A>, p: &'a Principal, req: Self::Req) -> BoxFuture<'a, Result<Prepared<Self::Req>, AppError>>`（步骤 2：展开历史、检查 depth 与展开后大小和 token 上限、锁父资源，默认原样返回）与 `fn settle_effects(&self, prepared: &PreparedMeta, outcome: &Outcome) -> Vec<SettleEffect>`（步骤 8，默认空）。`ResponsesEndpoint`（`PROTOCOL = Protocol::Responses`，`GENERATES = true`）。`app::responses::expand::expand_history(repo, sealer, parent: &ResponseRow, input: Vec<Item>) -> Result<Vec<Item>, AppError>`：只读父响应的 `input_snapshot` 加 `output_items` 加本次 input，不遍历祖先。`response id = "resp_" + ULID`，每次请求包括缓存命中都新生成，响应封装用本次 metadata、store、created_at。
+- Consumes: Task 5、6；P3 真实形态：`CallEndpoint` 是**无 `&self`** 的关联函数风格（`type Req/Resp/Chunk`、`const PROTOCOL`、`const DONE`、`fn model(req)`、`fn max_tokens(req)`、`fn n(req)`、`fn stream(req)`、`fn output_cap_param(req)`、`fn set_output_cap`、`fn frozen_body`、`fn identities`、`fn prefix_messages`、`fn estimate_text`、`fn invoke(ports, call)`、`fn kind`、`fn event_name`、`fn generated_text`、`fn observed_input`），管道是 `CallPipeline<E: CallEndpoint, A: ApiAuthentication>`，`PipelineServices<A>`。
+- Produces：`ResponsesEndpoint`（`Req = responses::Request`、`Resp = responses::Response`、`Chunk = responses::StreamEvent`、`PROTOCOL = Protocol::Responses`、`DONE = None`、`invoke` 取 `ports.responses`）。`CallEndpoint` 增加三个**静态**默认钩子（P3 的四个端点不改）：
+  - `fn prepare<'a, A: ApiAuthentication>(svc: &'a PipelineServices<A>, p: &'a Principal, req: Self::Req) -> BoxFuture<'a, Result<Prepared<Self::Req>, AppError>>`，步骤 2，默认 `Prepared::unchanged(req)`。`prepare` **不开事务、不加锁**：只做无锁读取父响应的快照、展开历史、检查 depth 与展开后大小和 token 上限、取得 owner（来自 `api_keys.owner_service_account_id` 或用户）、生成 `resp_` + ULID。
+  - `fn admit_effects(meta: &PreparedMeta) -> Vec<AdmitEffect>`，默认空，Responses 返回 `LockParentResponse`（有 `previous_response_id` 时）与（background 时）`InsertQueuedResponse`，由 `CallPlan.admit_effects` 带入准入事务，父资源锁与"已 completed、未删除"的复核都在那里。
+  - `fn settle_effects(meta: &PreparedMeta, terminal: &Terminal<Self::Resp>) -> Vec<SettleEffect>`，步骤 8，默认空，Responses 返回 `SaveResponse`，流式路径在 `stream.rs` 的唯一结算出口同样收集，经 `Ticket::attach` 交给 `AdmissionService::settle`。
+  - `Prepared<R> { req: R, meta: PreparedMeta }`、`PreparedMeta { response_id, parent, store, owner, expires_at, depth, input_hashes, origin }`。`PipelineServices<A>` 新增 `responses: Arc<dyn ResponseStore>`（由本任务添加，Task 27 只装配）。
+  - `app::responses::expand::expand_history(repo, sealer, parent: &ResponseRow, input: Vec<Item>) -> Result<Vec<Item>, AppError>`：只读父响应的 `input_snapshot` 加 `output_items` 加本次 input，不遍历祖先。`response id = "resp_" + ULID`，每次请求包括缓存命中都新生成，响应封装用本次 metadata、store、created_at。路由 `POST /v1/responses`（别名 `/responses`、`/openai/v1/responses`），流式沿用 P3 Committer。
 
-- [ ] **Step 1: 写失败测试**（真实 PG，上游用类型化桩给定 usage）：`store_true_persists_full_record_fields`（逐字段断言 §8.15 的 13 项）、`store_false_creates_no_resource_but_keeps_billing_facts`、`team_force_false_overrides_sdk_default_store_true`、`continuation_requires_same_team_and_owner`（他人、跨 team 各 404）、`only_completed_can_continue_else_400_previous_response_not_completed`（failed 与 incomplete 在授权通过后才 400，授权失败仍 404）、`incomplete_and_failed_terminals_are_stored_and_readable`、`output_rejected_by_plugin_never_enters_stored_body`、`cache_hit_returns_new_id_and_own_metadata`（两次相同请求 id 不同，删除其一不影响另一，已删除父 id 不能经缓存续接）、`instructions_are_not_inherited_from_parent`、`depth_over_limit_is_rejected_before_admission`、`snapshot_is_read_once_not_ancestor_walk`（断言 `load_items` 只调用一次）、`unstoredable_provider_state_is_rejected_on_unsupported_bridge_or_fallback`（opaque reasoning 的 item 续接到不同连续性域 deployment 在调用前拒绝，改坏版本：静默丢弃 reasoning 必须失败）、`codex_style_store_false_with_encrypted_content_routes_by_provenance`（不查库，只靠 P3 来源编码）、`stream_final_event_waits_for_resource_commit`（结算失败时写协议错误而不写 completed，复用 P3 Committer）、`uncertain_cost_still_persists_confirmed_terminal`、`client_disconnect_mid_stream_settles_partial_and_saves_partial_incomplete`。live：`e2e::p4_responses_live::create_continue_openai`（环境缺失 skip）。
+- [ ] **Step 1: 写失败测试**（真实 PG，上游用类型化桩给定 usage）：`store_true_persists_full_record_fields`（逐字段断言 §8.15 的 13 项）、`store_false_creates_no_resource_but_keeps_billing_facts`、`team_force_false_overrides_sdk_default_store_true`、`continuation_requires_same_team_and_owner`（他人、跨 team 各 404，Review Focus 1）、`only_completed_can_continue_else_400_previous_response_not_completed`（授权通过后才 400，授权失败仍 404）、`incomplete_and_failed_terminals_are_stored_and_readable`、`output_rejected_by_plugin_never_enters_stored_body`、`cache_hit_returns_new_id_and_own_metadata`（删除其一不影响另一，已删除父 id 不能经缓存续接）、`responses_cache_allows_only_stateless_text_output`（带 opaque reasoning 或工具副作用的输出不写缓存，改坏版本：全部可缓存必须失败）、`instructions_are_not_inherited_from_parent`、`depth_over_limit_is_rejected_before_admission`、`snapshot_is_read_once_not_ancestor_walk`（`load_items` 只调用一次）、`continuation_parent_deleted_between_prepare_and_admit_is_404`（`prepare` 读到后父资源被删除，准入事务内的锁复核拒绝）、`unstoredable_provider_state_is_rejected_on_unsupported_bridge_or_fallback`（改坏版本：静默丢弃 reasoning 必须失败）、`codex_style_store_false_with_encrypted_content_routes_by_provenance`、`stream_final_event_waits_for_resource_commit`、`uncertain_cost_still_persists_confirmed_terminal`、`client_disconnect_mid_stream_settles_partial_and_saves_partial_incomplete`、`response_ids_from_production_generator_have_no_sequential_random_part`（`resp_` 后 ULID 的随机部分在 1000 个连续生成的 id 中无递增模式且全部唯一，设计采用 ULID，时间戳前缀只泄漏创建时间，80 位随机部分不可枚举）、`compat_adapter_forces_store_false_upstream`。live：`e2e::p4_responses_live::create_continue_openai`（环境缺失 skip）。
 - [ ] **Step 2: CP 红灯。**
-- [ ] **Step 3: 在 `inference/mod.rs` 给 `CallEndpoint` 加 `prepare` 与 `settle_effects` 默认实现**，`pipeline.rs` 在步骤 2 调 `prepare`、步骤 8 收集 `settle_effects`（流式路径在 `stream.rs` 的唯一结算出口同样收集）。
-- [ ] **Step 4: 实现 `ResponsesEndpoint` 与 `expand_history`**，上游一律 `store=false`；`store_policy` 按 Task 5 的纯函数。
+- [ ] **Step 3: 给 `CallEndpoint` 加三个静态默认钩子**，`pipeline.rs` 在步骤 2 调 `prepare`、把 `admit_effects` 放进 `CallPlan`、步骤 8 收集 `settle_effects`。
+- [ ] **Step 4: 实现 `ResponsesEndpoint`、`expand_history`、`POST /v1/responses` 路由与 compat 适配器的 `store=false`。**
 - [ ] **Step 5: CP 绿灯与过滤测试** `cargo test --profile release-fast --test test_suite app::responses::`，再跑 P3 `app::inference::` 确认钩子默认实现不改行为，期望 PASS，live 用例 skipped 并 `skip_log`。
 - [ ] **Step 6: 提交** `feat(responses): stateful create and continuation over the call pipeline`。
 
 ### Task 8: Responses 读侧：GET、DELETE、input_items、compact、input_tokens、conversation 与清理任务（§8.15 DELETE、§8.18.4.2、§8.18.4.4、§8.18.4.6）
 
 **Files:**
-- Create: `crates/app/src/responses/{read.rs, cleanup.rs}`、`crates/api-http/src/responses.rs`
-- Modify: `crates/api-http/src/{inference.rs, error.rs}`、`crates/app/src/inference/count_tokens.rs`（input_tokens 复用）
+- Create: `crates/app/src/responses/{read.rs, cleanup.rs}`
+- Modify: `crates/api-http/src/{responses.rs（Task 7 已建，追加读侧路由）, inference.rs, error.rs}`、`crates/app/src/inference/count_tokens.rs`（input_tokens 复用）
 - Test: `tests/test_suite/suite/app/responses/{read.rs, cleanup.rs}`、`tests/test_suite/suite/api_http/responses_routes.rs`
 
 **Interfaces:**
 - Consumes: Task 5、7；P3 `count_tokens`、`AdmissionShape::COUNT_TOKENS`。
 - Produces：路由（同一处理函数，别名取 A.2-g02 列出的 `/v1`、无前缀、`/openai/v1` 三种前缀）：`GET/DELETE /v1/responses/{id}`、`GET /v1/responses/{id}/input_items`（`after`、`before`、`limit` 1–100 默认 20、`order` 默认 desc、`include`）、`POST /v1/responses/compact`（`CompactProvider` 按 deployment 声明，未声明 400，不做网关侧摘要）、`POST /v1/responses/input_tokens`（只计 rpm）。`provider_conversations` 记录：带 `conversation` 的请求只路由到声明会话存储的 deployment，以 provider 存储模式调用，与 `previous_response_id` 同时出现 400，不支持时 400 `conversation_not_supported`，后续同 conversation 请求按该 credential 的连续性域路由且不跨域 fallback。`app::responses::cleanup::ResponsesCleanup`（每小时，leader 任务，复用 P3 `Job` trait）：分批删除过期与已删除资源、回收无引用 item、删除终态资源残留 `response_events`，不删账本、不释放 uncertain 预占。
 
-- [ ] **Step 1: 写失败测试**：`get_delete_input_items_share_one_visibility_rule`（Review Focus 1，三个端点同一矩阵）、`get_returns_failed_and_incomplete_with_partial_output`、`generating_store_true_resource_returns_not_ready_error_for_authorised_caller`（`store=false` 生成中仍 404）、`delete_soft_deletes_and_forbids_new_references_immediately`、`expired_resource_is_unreadable_before_cleanup_runs`（所有读取检查 `expires_at`）、`delete_does_not_fail_in_flight_continuation_that_passed_the_check`、`service_account_continues_after_key_rotation`、`get_does_not_expose_internal_columns`、`input_items_pagination_order_and_limit_bounds`、`input_items_work_while_generating`、`compact_without_declared_capability_is_400`、`conversation_and_previous_response_id_together_is_400`、`conversation_routes_only_to_supporting_deployments_and_pins_credential`、`input_tokens_counts_rpm_only_no_operation`、`legacy_response_id_is_404`（旧系统签发的 id）、`cleanup_reclaims_items_without_touching_ledger`（账本行数不变，uncertain 预占不释放）、`org_delete_makes_responses_unreadable_and_keeps_ledger`。
+- [ ] **Step 1: 写失败测试**：`get_delete_input_items_share_one_visibility_rule`（Review Focus 1，三个端点同一矩阵）、`not_found_bodies_are_byte_identical_and_timing_within_bound`（不存在、跨 team、已删除、已过期、`store=false` 的响应体逐字节相同，耗时差在同一量级内，改坏版本：不同原因不同 body 必须失败）、`p4_error_mappings_match_6_5_table`（五个错误各一条状态码与 code 断言）、`get_returns_failed_and_incomplete_with_partial_output`、`generating_store_true_resource_returns_not_ready_error_for_authorised_caller`（`store=false` 生成中仍 404）、`delete_soft_deletes_and_forbids_new_references_immediately`、`expired_resource_is_unreadable_before_cleanup_runs`（所有读取检查 `expires_at`）、`delete_does_not_fail_in_flight_continuation_that_passed_the_check`、`service_account_continues_after_key_rotation`、`get_does_not_expose_internal_columns`、`input_items_pagination_order_and_limit_bounds`、`input_items_work_while_generating`、`compact_without_declared_capability_is_400`、`conversation_and_previous_response_id_together_is_400`、`conversation_routes_only_to_supporting_deployments_and_pins_credential`、`input_tokens_counts_rpm_only_no_operation`、`legacy_response_id_is_404`（旧系统签发的 id）、`cleanup_reclaims_items_without_touching_ledger`（账本行数不变，uncertain 预占不释放）、`org_delete_makes_responses_unreadable_and_keeps_ledger`。
 - [ ] **Step 2: CP 红灯。**
-- [ ] **Step 3: 实现读侧用例与路由**，错误全部经 `AppError` 映射，补 `PreviousResponseNotCompleted`、`BackgroundRequiresStore` 的 api-http 映射（§6.5）。
+- [ ] **Step 3: 实现读侧用例与路由**，错误全部经 `AppError` 映射。本任务一次补齐本阶段所有新增错误在 api-http 的映射（§6.5 表）：`ResourceNotReady` 409 `resource_not_ready`、`JobNotCancellable` 409 `job_not_cancellable`、`UnsupportedMediaType` 415 `unsupported_file_type`、`BackgroundRequiresStore` 与 `PreviousResponseNotCompleted` 400、`Unboundable` 已有；`SessionLimitReached` 走 WebSocket error 事件，由 Task 11 的 close 映射承担。后续任务只引用这些映射，不再各自加。
 - [ ] **Step 4: 实现 `ResponsesCleanup`** 并登记到 `JobName`（server 装配在 Task 27）。
 - [ ] **Step 5: 过滤测试** `cargo test --profile release-fast --test test_suite responses`，期望 PASS。
 - [ ] **Step 6: 提交** `feat(responses): read, delete, input items, compact, conversation and cleanup`。
 
-### Task 9: background Responses 与 Response polling（§8.18.4.1、§8.23.11，依赖录制的部分为 live 欠账）
+### Task 9: background Responses、恢复钩子与 Response polling（§8.18.4.1、§8.23.11，依赖录制的部分为 live 欠账）
 
 **Files:**
-- Create: `crates/domain/src/responses/background.rs`、`crates/app/src/responses/background.rs`、`crates/infra-redis/src/background_wake.rs`
-- Modify: `crates/ports/src/responses.rs`（事件批量写入、cancel 通知）、`crates/infra-postgres/src/responses.rs`、`crates/app/src/responses/mod.rs`
-- Test: `tests/test_suite/suite/domain/responses/background.rs`、`tests/test_suite/suite/app/responses/background.rs`、`tests/test_suite/suite/infra_redis/background_wake.rs`
+- Create: `crates/domain/src/responses/background.rs`、`crates/app/src/responses/background.rs`、`crates/app/src/billing/recovery_background.rs`、`crates/infra-redis/src/background_wake.rs`
+- Modify: `crates/ports/src/responses.rs`（事件批量写入、cancel 通知）、`crates/infra-postgres/src/responses.rs`、`crates/app/src/responses/mod.rs`、`crates/app/src/billing/recovery.rs`（加 `ExpiredOpHook` 挂点）、`crates/api-http/src/responses.rs`（`POST /v1/responses/{id}/cancel`，`GET /v1/responses/{id}?stream=true&starting_after=N`，与 Task 8 的 GET 同一处理函数的流式分支）、`crates/app/src/inference/services.rs`（新增 `background: Arc<BackgroundExecutor>`）
+- Test: `tests/test_suite/suite/domain/responses/background.rs`、`tests/test_suite/suite/app/responses/{background.rs, recovery.rs}`、`tests/test_suite/suite/infra_redis/background_wake.rs`
 
 **Interfaces:**
-- Consumes: Task 5–8；P2 租约与 `AdmissionService::{dispatch, settle, abandon}`、`billing::recovery`；P3 并发许可续约。
-- Produces：`BackgroundExecutor::{start(&self, ticket: Ticket, req: FrozenRequest, owner: ResponseOwner) -> Result<ResponseRow, AppError>, cancel(&self, id: &ResponseId, viewer: &Viewer) -> Result<ResponseRow, AppError>}`；`ResponseRepo::{append_events(id, &[EventRow]), events_after(id, seq, limit) -> Vec<EventRow>, request_cancel(id) -> NotifyHandle /* pg_notify('litellm_bg_cancel', id) */, mark_state(id, ResponseEvent, fence: Lease)}`；`background_wake::{publish(id, max_seq), subscribe(id) -> impl Stream<u64>}`（Redis 只含最大 seq，不含正文，不可用时退化为每秒查 PG）。规则（均取自 §8.18.4.1）：`background=true` 要求 `store=true` 否则 400 `background_requires_store`，team `force_false` 也 400；准入失败直接返回 4xx 且不返回 id；`queued` 行与准入同一事务提交；每实例在途上限 `max_background_executions`（默认 256，超限创建请求 429），并发许可整个执行期持有并按 TTL/5 续约；事件经输出插件检查后按 250ms 或 64 个事件批量落 `response_events`（team DEK 加密），`in_progress` 在首个内容批次更新；完成时结算事务写 output_items、envelope、终态并删除该 response 的事件；`cancel` 对非 background 的生成中资源 400，终态幂等返回当前封装，执行者 10s 未响应时由恢复任务将 operation 转 uncertain、资源 `cancelled` 并注明 `cancellation_unconfirmed`；租约被接管时 operation uncertain、资源 `failed`（`gateway_execution_lost`）、已持久化事件折叠为部分 output 保留；SIGTERM 后拒绝新建，`shutdown_grace` 内继续，到期取消上游并按 `PartialEvidence` 结算、状态 `failed`（`gateway_shutdown`）。
+- Consumes: Task 5–8；Task 6 的 `AdmitEffect::InsertQueuedResponse`（queued 行与准入同一事务）；P2 租约与 `AdmissionService::{dispatch, settle, abandon}`、`app::billing::recovery`（`ExpiredOp`、`BillingRepo::expire`）；P3 并发许可续约。
+- Produces：`BackgroundExecutor::{start(&self, ticket: Ticket, req: FrozenRequest, owner: ResponseOwner) -> Result<ResponseRow, AppError>, cancel(&self, id: &ResponseId, viewer: &Viewer) -> Result<ResponseRow, AppError>}`；`ResponseRepo::{append_events(id, &[EventRow]), events_after(id, seq, limit) -> Vec<EventRow>, request_cancel(id) -> NotifyHandle /* pg_notify('litellm_bg_cancel', id) */, mark_state(id, ResponseEvent, fence: Lease)}`；`background_wake::{publish(id, max_seq), subscribe(id) -> impl Stream<u64>}`（Redis 只含最大 seq，不含正文，不可用时退化为每秒查 PG）。
+- **恢复钩子（新增，设计规定的两种恢复结局由它们落地，Task 27 只注册不创建）**：`app::billing::recovery::ExpiredOpHook`（trait：`fn on_uncertain<'a>(&'a self, op: &'a ExpiredOp) -> BoxFuture<'a, Result<(), RecoveryHookError>>`），`recovery.rs` 在 `BillingRepo::expire` 返回 uncertain 之后调用已注册的钩子；`recovery_background.rs` 的 `BackgroundRecovery` 经 `billing_operations.response_id`（Task 1）找到 `responses` 行：未取消则 `ResponseEvent::ExecutorLost` 转 `failed`（`error.code = gateway_execution_lost`，已持久化事件折叠为部分 output 保留），已有 `cancel_requested_at` 则转 `cancelled` 并在 `incomplete_details` 注明 `cancellation_unconfirmed`。`CancelSweeper`（每实例本地循环，默认每 2 秒）：对 `cancel_requested_at` 早于 10 秒且仍 `queued/in_progress` 的资源，按 version 围栏写 `cancelled` 加 `cancellation_unconfirmed`（执行者未响应），operation 自身仍按租约到期的正常恢复转 uncertain，钩子见资源已终态则不改。
+- 规则（均取自 §8.18.4.1）：`background=true` 要求 `store=true` 否则 400 `background_requires_store`，team `force_false` 也 400；准入失败直接返回 4xx 且不返回 id；每实例在途上限 `max_background_executions`（默认 256，超限创建请求 429），并发许可整个执行期持有并按 TTL/5 续约；事件经输出插件检查后按 250ms 或 64 个事件批量落 `response_events`（team DEK 加密），`in_progress` 在首个内容批次更新；完成时结算事务写 output_items、envelope、终态并删除该 response 的事件；`cancel` 对非 background 的生成中资源 400，终态幂等返回当前封装；SIGTERM 后拒绝新建，`shutdown_grace` 内继续，到期取消上游并按 `PartialEvidence` 结算、状态 `failed`（`gateway_shutdown`）。
 
-- [ ] **Step 1: 写失败测试**：domain：`background_requires_store_matrix`、`state_transitions_follow_response_fsm`。app（真实 PG 与 Redis，桩上游）：`create_returns_queued_after_admission_commit_and_no_id_on_admission_failure`、`client_disconnect_does_not_stop_execution`、`events_are_batched_by_250ms_or_64_and_sequence_is_dense`、`poll_returns_partial_output_folded_from_persisted_events`、`second_instance_resumes_stream_with_starting_after_with_continuous_seq`（两个 `BackgroundExecutor` 读同一 PG）、`redis_down_falls_back_to_pg_polling`、`cancel_terminates_upstream_and_settles_partial`（断言 `PartialEvidence`、状态 `cancelled`、上游流被 drop）、`cancel_is_idempotent_on_terminal_and_400_on_non_background`、`cancel_without_executor_response_in_10s_marks_uncertain_and_unconfirmed`、`executor_loss_marks_uncertain_and_failed`（Review Focus 2，`gateway_execution_lost`，部分事件仍可读）、`shutdown_grace_cancels_and_settles`、`over_max_background_executions_is_429_and_permit_released`（改坏版本：不释放许可必须失败）、`concurrency_permit_is_renewed_for_the_whole_execution`、`terminal_deletes_events_and_replay_from_row_keeps_original_seq`、`foreign_viewer_cancel_and_poll_are_404`（修复旧系统无归属校验）、`late_settlement_after_delete_does_not_resurrect`。live：`e2e::p4_responses_live::background_openai`。
+- [ ] **Step 1: 写失败测试**：domain：`background_requires_store_matrix`、`state_transitions_follow_response_fsm`。app（真实 PG 与 Redis，桩上游）：`create_returns_queued_after_admission_commit_and_no_id_on_admission_failure`、`queued_row_is_inserted_in_the_admission_transaction`（准入回滚时无 queued 行）、`client_disconnect_does_not_stop_execution`、`events_are_batched_by_250ms_or_64_and_sequence_is_dense`、`poll_returns_partial_output_folded_from_persisted_events`、`second_instance_resumes_stream_with_starting_after_with_continuous_seq`、`redis_down_falls_back_to_pg_polling`、`cancel_terminates_upstream_and_settles_partial`（`PartialEvidence`、`cancelled`、上游流被 drop）、`cancel_is_idempotent_on_terminal_and_400_on_non_background`、`cancel_route_and_stream_route_exist_with_same_visibility_rule`、`cancel_without_executor_response_in_10s_marks_cancelled_unconfirmed`（`CancelSweeper`，operation 随后按租约转 uncertain）、`executor_loss_marks_uncertain_and_failed`（Review Focus 2，`BackgroundRecovery` 钩子，`gateway_execution_lost`，部分事件仍可读）、`recovery_hook_leaves_already_terminal_response_untouched`、`shutdown_grace_cancels_and_settles`、`over_max_background_executions_is_429_and_permit_released`、`concurrency_permit_is_renewed_for_the_whole_execution`、`terminal_deletes_events_and_replay_from_row_keeps_original_seq`、`foreign_viewer_cancel_and_poll_are_404`（修复旧系统无归属校验）、`late_settlement_after_delete_does_not_resurrect`。live：`e2e::p4_responses_live::background_openai`。
 - [ ] **Step 2: CP 红灯。**
 - [ ] **Step 3: 实现 domain 状态规则与 `BackgroundExecutor`**，执行体在 `TaskTracker` 任务内运行，所有退出路径收敛到唯一的 settle-or-abandon 点。
-- [ ] **Step 4: 实现 Redis 唤醒与 PG 事件批量写**，`pg_notify` 在 `request_cancel` 事务内发出。
-- [ ] **Step 5: 过滤测试** `cargo test --profile release-fast --test test_suite responses::background`，期望 PASS。
-- [ ] **Step 6: 提交** `feat(responses): background execution with durable events, cancel and loss handling`。
+- [ ] **Step 4: 实现 Redis 唤醒、PG 事件批量写、`ExpiredOpHook` 挂点、`BackgroundRecovery`、`CancelSweeper`、cancel 与流式 GET 路由**，`pg_notify` 在 `request_cancel` 事务内发出。
+- [ ] **Step 5: `xtask sqlx-prepare`，过滤测试** `cargo test --profile release-fast --test test_suite responses::background responses::recovery`，期望 PASS。
+- [ ] **Step 6: 提交** `feat(responses): background execution with durable events, cancel and loss recovery`。
 
 ---
 
@@ -280,34 +318,35 @@
 
 **Files:**
 - Create: `crates/domain/src/session/{turn_bound.rs, settle.rs, limits.rs}`、`crates/app/src/session/{mod.rs, engine.rs, realtime.rs}`、`crates/infra-http/src/ws.rs`
-- Modify: `crates/app/src/inference/{mod.rs, services.rs}`、`crates/app/src/admission/mod.rs`（回合合并事务入口）
-- Test: `tests/test_suite/suite/domain/session/{turn_bound.rs, settle.rs}`、`tests/test_suite/suite/app/session/{realtime.rs, limits.rs}`
+- Modify: `crates/ports/src/billing.rs`（`BillingRepo::settle_and_arm`）、`crates/infra-postgres/src/billing/`（admit、dispatch、settle 的组合事务）、`crates/app/src/admission/mod.rs`（`AdmissionService::settle_and_arm`）、`crates/app/src/inference/{mod.rs, services.rs}`（新增 `sessions` 相关字段与 `mod session` 导出）
+- Test: `tests/test_suite/suite/domain/session/{turn_bound.rs, settle.rs}`、`tests/test_suite/suite/app/session/{realtime.rs, limits.rs}`、`tests/test_suite/suite/infra_postgres/billing/settle_and_arm.rs`
 
 **Interfaces:**
-- Consumes: Task 4 `RealtimeProvider`、桩；P0 `SessionState`、`SessionEvent`；P2 `AdmissionService`；P3 `SafetyFactor::DEFAULT`。
-- Produces（app）：`SessionEndpoint`（trait，关联常量 `FAMILY`，方法 `open_target`、`session_overrides`、`classify_client`、`classify_upstream`、`turn_bound`、`turn_meter`，签名取设计 §8.18.1 形态二，`async` 方法返回 `BoxFuture`）、`SessionPipeline<S: SessionEndpoint>::run(inbound: SessionInbound, client: ClientSocket) -> Result<SessionSummary, AppError>`、`UpstreamEventKind { TurnStarted, TurnDone(Usage), TranscriptionDone(Usage), Error(UpstreamError), Other }`。会话只持有并发许可（rpm 计 1、并发 1、按 TTL/3 续约），不建 operation、不预占，deployment 会话内不更换。
-- Produces（domain，纯函数）：`turn_bound::bound(ctx: &TurnCtx, price: &PriceVersion) -> Result<UpperBound, Unboundable>`（输入上界取上下文容量上界按 text 与 audio 较高单价，加 `max_turn_window × 每秒音频 token 上限 × 音频输入单价`，加转写上界，输出上界取 `max_response_output_tokens × audio_out 单价`，硬预算作用域下 provider 不支持该限制则 `Unboundable`）、`settle::disposition(s: &Situation) -> (SettlementBasis, Evidence)`（§8.18.5.4 九行表全覆盖）、`limits::{SessionLimits { max_total: Duration(默认 60 min), idle: Duration(默认 10 min), max_turns: Option<u32>, max_turn_window: Duration(默认 5 min) }, check(...) -> Option<LimitHit>}`。
-- 规则：预先武装，会话建立后立即准入并 dispatch 回合 0，回合 N 结束时同一 PG 事务完成结算 N、准入并 dispatch N+1；`part_index` 由持有实例进程内单调分配；支持关闭自动回复的上游注入 `session.update`（`turn_detection.create_response=false`）并在 `input_audio_buffer.committed` 后代发 `response.create`，需要转写 guardrail 时代发前检查（guardrail 驱动本身在 P8，本任务只留挂点 trait `TranscriptionCheck`，默认放行）；`max_response_output_tokens` 未设置或为 `inf` 时取 deployment 声明上限；窗口超过 `max_turn_window` 以已观测 usage（A）或已转发输入音频秒数乘单价（E）结算并武装下一窗口；`intent=transcription` 时每个 `input_audio_transcription.completed` 结束一个窗口。
+- Consumes：Task 4 `RealtimeProvider`、桩；Task 4b `DeploymentParams.max_response_output_tokens`；P0 `SessionState`、`SessionEvent`；P2 `AdmissionService`。真实现状：`admit`、`dispatch`、`settle` 是三个独立 PG 事务（`BillingRepo::{admit, dispatch, settle}`），`settle_not_invoked` 不是函数，对应 `BillingEvent::SettleNotInvoked` 与 `CallEnd::NotInvoked`；`SafetyFactor::DEFAULT`（1.2）在 `domain::billing::settlement`；`CallEndpoint` 是无 `&self` 的关联函数风格，`CallPipeline<E, A: ApiAuthentication>`，Session 形态沿用同一风格。
+- Produces（app）：`SessionEndpoint`（trait，**关联函数风格**，无 `&self`）：`type ClientFrame`、`type UpstreamEvent`、`const FAMILY: EndpointFamily`、`fn open_target(q: &SessionOpen) -> TargetRef`、`fn session_overrides(d: &DeploymentView<'_>) -> SessionOverrides`、`fn classify_client(f: &Self::ClientFrame) -> ClientFrameKind`、`fn classify_upstream(e: &Self::UpstreamEvent) -> UpstreamEventKind`、`fn turn_bound(ctx: &SessionCtx, p: &PriceVersion) -> Result<UpperBound, Unboundable>`、`fn turn_meter(turn: &TurnObservation) -> MeterResult`；`SessionPipeline<S: SessionEndpoint, A: ApiAuthentication>::run(&self, inbound: SessionInbound, client: ClientSocket) -> Result<SessionSummary, AppError>`；`UpstreamEventKind { TurnStarted, TurnDone(Usage), TranscriptionDone(Usage), Error(UpstreamError), Other }`。`PipelineServices<A>` 不新增字段，会话引擎直接用既有 `admission`、`router`、`providers`。
+- Produces（账本，**新增**）：`BillingRepo::settle_and_arm(&self, settle: SettlementBatch, next: AdmissionBatch, owner: InstanceId) -> impl Future<Output = Result<ArmedTurn { settled: Settled, admitted: Admitted, dispatched: Dispatched }, AdmitError>> + Send`，一个 PG 事务内依次结算回合 N、准入并 dispatch 回合 N+1，任一步失败整体回滚；`AdmissionService::settle_and_arm(&self, prev: Ticket, items: Vec<SettleItem>, next: CallPlan, actual_tokens: u64) -> Result<Ticket, SettleAndArmError { Settle(SettleError), Admit(AdmissionFailure) }>`。回合 0 同理由"准入并 dispatch 合并"的 `AdmissionService::arm(plan) -> Result<Ticket, AdmissionFailure>` 一个事务。
+- Produces（domain，纯函数）：`turn_bound::bound(ctx: &TurnCtx, price: &PriceVersion) -> Result<UpperBound, Unboundable>`（输入上界取上下文容量上界按 text 与 audio 较高单价，加 `max_turn_window × 每秒音频 token 上限 × 音频输入单价`，加转写上界，输出上界取 `max_response_output_tokens × audio_out 单价`，硬预算作用域下 provider 不支持该限制则 `Unboundable`）、`settle::disposition(s: &Situation) -> (SettlementBasis, Evidence)`（§8.18.5.4 **七行**表全覆盖：`response.done` 带 usage、`response.done` 为 cancelled 且带 usage、客户端断开且回合进行中、客户端断开且无进行中回合、上游断开或错误、实例崩溃、会话时长或 idle 或回合数到达上限）、`limits::{SessionLimits { max_total: Duration(默认 60 min), idle: Duration(默认 10 min), max_turns: Option<u32>(OD-6：配置默认 Some(1000)，`None` 需显式写 0 表示不限，Task 27 配置写清), max_turn_window: Duration(默认 5 min) }, check(...) -> Option<LimitHit>}`。
+- 规则：会话只持有并发许可（建立时 rpm 计 1、并发 1、按 TTL/3 续约），不建 operation、不预占，deployment 会话内不更换；回合的 Redis tpm、tpd 预占设计未写，见开放决策 OD-14；预先武装：会话建立后立即 `arm` 回合 0，回合 N 结束时 `settle_and_arm`；`part_index` 由持有实例进程内单调分配；支持关闭自动回复的上游注入 `session.update`（`turn_detection.create_response=false`）并在 `input_audio_buffer.committed` 后代发 `response.create`，需要转写 guardrail 时代发前检查（guardrail 驱动在 P8，本任务只留挂点 trait `TranscriptionCheck`，默认放行）；`max_response_output_tokens` 未设置或为 `inf` 时取 deployment 上限；窗口超过 `max_turn_window` 以已观测 usage（A）或已转发输入音频秒数乘单价（E）结算并武装下一窗口；`intent=transcription` 时每个 `input_audio_transcription.completed` 结束一个窗口；Gemini Live 的回合 usage 来自 `usageMetadata`（`turnComplete` 时）。
 
-- [ ] **Step 1: 写失败测试**：domain：`disposition_covers_all_nine_rows`（表驱动，含"无进行中回合且窗口内无 `response.created` 与转写事件且由网关主动关闭则 ProvenZero"，改坏版本：缺证据也给 Z 必须失败）、`turn_bound_uses_max_of_text_and_audio_input_price`、`turn_bound_unboundable_when_provider_cannot_cap_output_under_hard_budget`、`limits_hit_order_total_idle_turns`。app（真实 PG 与 Redis，`StubRealtime`）：`next_turn_is_admitted_before_settle_commits`（Review Focus 3，断言回合 N+1 的 operation 在 N 结算的同一事务内已 `dispatched`，PG 提交次数每回合 1）、`server_vad_auto_reply_turn_already_has_committed_intent`、`budget_exhaustion_closes_upstream_before_client_error`（先 `upstream.close()` 再发 `insufficient_quota`，事件顺序断言）、`crash_leaves_armed_window_uncertain`（kill 持有任务后由 `billing::recovery` 转 uncertain，预占保留）、`client_disconnect_mid_turn_settles_partial_and_cancels_upstream`、`client_disconnect_idle_window_settles_zero_with_evidence`、`upstream_error_selects_row_by_observed_events`、`limit_hit_sends_error_event_then_settles_as_disconnect`、`window_over_max_turn_window_settles_estimated_and_rearms`、`transcription_session_window_ends_on_each_completion`、`xai_per_message_pricing_settles_text_message_unit`、`part_index_is_monotonic_per_session`、`concurrency_permit_renewed_every_ttl_third_and_released_on_all_exits`。live：`e2e::p4_realtime_live::*`（环境缺失 skip）。
+- [ ] **Step 1: 写失败测试**：domain：`disposition_covers_all_seven_rows`（表驱动，含"无进行中回合且窗口内无 `response.created` 与转写事件且由网关主动关闭则 ProvenZero"，改坏版本：缺证据也给 Z 必须失败）、`turn_bound_uses_max_of_text_and_audio_input_price`、`turn_bound_unboundable_when_provider_cannot_cap_output_under_hard_budget`、`limits_hit_order_total_idle_turns`。infra（真实 PG）：`settle_and_arm_is_one_pg_transaction`（`pg_stat_database.xact_commit` 差值为 1）、`settle_and_arm_rolls_back_settlement_when_next_admission_fails`（改坏版本：先提交结算再准入必须失败）。app（真实 PG 与 Redis，`StubRealtime`）：`next_turn_is_admitted_before_settle_commits`（Review Focus 3）、`server_vad_auto_reply_turn_already_has_committed_intent`、`budget_exhaustion_closes_upstream_before_client_error`（先 `upstream.close()` 再发 `insufficient_quota`，事件顺序断言）、`crash_leaves_armed_window_uncertain`、`client_disconnect_mid_turn_settles_partial_and_cancels_upstream`、`client_disconnect_idle_window_settles_zero_with_evidence`、`upstream_error_selects_row_by_observed_events`、`limit_hit_sends_error_event_then_settles_as_disconnect`、`window_over_max_turn_window_settles_estimated_and_rearms`、`transcription_session_window_ends_on_each_completion`、`gemini_live_turn_settles_usage_metadata_at_turn_complete`、`xai_per_message_pricing_settles_text_message_unit`、`part_index_is_monotonic_per_session`、`concurrency_permit_renewed_every_ttl_third_and_released_on_all_exits`。live：`e2e::p4_realtime_live::*`（环境缺失 skip）。
 - [ ] **Step 2: CP 红灯。**
 - [ ] **Step 3: 实现 domain 三个纯函数模块。**
-- [ ] **Step 4: 实现 `SessionPipeline` 与 `RealtimeEndpoint`**，`AdmissionService` 新增回合合并入口 `settle_and_arm(prev: Ticket, items, next: CallPlan) -> Result<Ticket, SessionAdmitError>`（一个 PG 事务），所有退出路径收敛到唯一的 settle-or-abandon 点。
-- [ ] **Step 5: 过滤测试** `cargo test --profile release-fast --test test_suite session::`，期望 PASS，live 用例 skipped。
+- [ ] **Step 4: 实现 `settle_and_arm`、`arm`（ports、infra、app）与 `SessionPipeline`、`RealtimeEndpoint`**，所有退出路径收敛到唯一的 settle-or-abandon 点。
+- [ ] **Step 5: `xtask sqlx-prepare`，过滤测试** `cargo test --profile release-fast --test test_suite session:: settle_and_arm`，期望 PASS，live 用例 skipped。
 - [ ] **Step 6: 提交** `feat(session): realtime turn billing with armed windows and disconnect settlement`。
 
 ### Task 11: WebSocket 路由与 Realtime 辅助端点（§8.18.1 Session 表、§8.18.3 B 表、§8.18.4.3、`/v1/realtime/calls`）
 
 **Files:**
-- Create: `crates/app/src/session/ws_responses.rs`、`crates/api-http/src/realtime.rs`
-- Modify: `crates/api-http/src/{inference.rs, error.rs}`、`crates/infra-providers-google/src/live.rs`（Gemini Live 适配器，依赖录制）、`crates/infra-providers-openai/src/realtime.rs`
+- Create: `crates/app/src/session/ws_responses.rs`、`crates/api-http/src/realtime.rs`、`crates/ports/src/audit.rs`（`AuditSink::record(AuditEntry)`，新增小端口）、`crates/infra-postgres/src/audit.rs`（`audit_log` 的 `query!` 写入）
+- Modify: `crates/api-http/src/{inference.rs, error.rs}`（Gemini Live 与 OpenAI Realtime 适配器见 Task 21b、21e）
 - Test: `tests/test_suite/suite/api_http/realtime_routes.rs`、`tests/test_suite/suite/app/session/ws_responses.rs`
 
 **Interfaces:**
 - Consumes: Task 10、7、3。
-- Produces：路由 `GET /v1/realtime`、`/v1/live/sessions`、`/vertex_ai/live`、`/openai/v1/realtime`、`/openai/v1/live/sessions`（WebSocket upgrade，先认证后 accept，模型取自 `?model=`）、`GET /v1/responses`（WebSocket，模型取自 `?model=` 或首个 `response.create`，会话时长 60–7200 秒默认 3600，每个 `response.create` 帧是一次完整 Call 形态的步骤 2–9，`part_index` = 帧序号，会话内模型由首帧固定，回合进行中收到新帧返回 `conversation_already_has_active_response`，被准入或插件拒绝的帧写 `UsageEvent status=rejected` 金额 0 的审计记录）；HTTP 辅助 `POST /v1/realtime/client_secrets`、`/transcription_sessions`（只计 rpm，不建 operation）；`POST /v1/realtime/calls`（必须认证，只对 `webrtc_allowed` 的模型组开放，按每次 call 一次准入，上界 = `max_call_seconds` × 音频单价 + 会话最大输出，结算依据 `ContractEstimated` 取 `safety_factor`）。WebSocket 单帧上限 15 MiB，超限 close 1009，`SessionLimitReached` 以 `error` 事件（code `session_limit_reached`）后 close 1008。
+- Produces：路由 `GET /v1/realtime`、`/v1/live/sessions`、`/vertex_ai/live`、`/openai/v1/realtime`、`/openai/v1/live/sessions`（WebSocket upgrade，先认证后 accept，模型取自 `?model=`）、`GET /v1/responses`（WebSocket，模型取自 `?model=` 或首个 `response.create`，会话时长 60–7200 秒默认 3600，每个 `response.create` 帧是一次完整 Call 形态的步骤 2–9，`part_index` = 帧序号，会话内模型由首帧固定，回合进行中收到新帧返回 `conversation_already_has_active_response`，被准入或插件拒绝的帧不发上游、不计费。设计要求写"`UsageEvent status=rejected` 金额 0"，但核对代码 `spend_events.status` 的 CHECK 只允许 `settled`、`resolved`，且每行必须有 `operation_id`，被拒帧没有 operation。裁定（OD-10，待设计方决定，推荐方案）：被拒帧写 `audit_log` 一行（`action = ws_frame_rejected`，`target_kind = response_session`，`details` 含 request_id、帧序号、拒绝原因、amount 0），由新增的 `AuditSink` 写入，不改 `spend_events` 与 rollup 口径）；HTTP 辅助 `POST /v1/realtime/client_secrets`、`/transcription_sessions`（只计 rpm，不建 operation）；`POST /v1/realtime/calls`（必须认证，只对 deployment 声明 `DeploymentParams.webrtc_allowed`（Task 4b）的模型组开放，上界取 `max_call_seconds`，按每次 call 一次准入，上界 = `max_call_seconds` × 音频单价 + 会话最大输出，结算依据 `ContractEstimated` 取 `safety_factor`）。WebSocket 单帧上限 15 MiB，超限 close 1009，`SessionLimitReached` 以 `error` 事件（code `session_limit_reached`）后 close 1008。
 
-- [ ] **Step 1: 写失败测试**：`unauthenticated_upgrade_is_refused_before_accept`（认证先于 accept，读握手头有超时与长度上限，Review 类别"未认证面"，改坏版本：先 accept 后认证必须失败）、`oversized_frame_closes_1009`、`session_limit_sends_error_event_then_close_1008`、`ws_responses_model_fixed_by_first_frame`、`ws_responses_rejected_frame_writes_rejected_zero_audit_row`、`ws_responses_concurrent_response_create_is_error_event`、`ws_responses_each_frame_settles_independently_and_stores_with_previous_response_id`、`webrtc_calls_route_closed_unless_group_allows`、`webrtc_calls_requires_auth`（旧系统缺认证的修正）、`webrtc_calls_settles_estimated_at_safety_factor`、`client_secrets_returned_value_is_not_logged`、`vertex_live_route_maps_to_live_adapter`。
+- [ ] **Step 1: 写失败测试**：`unauthenticated_upgrade_is_refused_before_accept`（认证先于 accept，读握手头有超时与长度上限，Review 类别"未认证面"，改坏版本：先 accept 后认证必须失败）、`oversized_frame_closes_1009`、`session_limit_sends_error_event_then_close_1008`、`ws_responses_model_fixed_by_first_frame`、`ws_responses_rejected_frame_writes_zero_amount_audit_row_and_no_ledger_row`、`ws_responses_concurrent_response_create_is_error_event`、`ws_responses_each_frame_settles_independently_and_stores_with_previous_response_id`、`webrtc_calls_route_closed_unless_group_allows`、`webrtc_calls_requires_auth`（旧系统缺认证的修正）、`webrtc_calls_settles_estimated_at_safety_factor`、`client_secrets_returned_value_is_not_logged`、`vertex_live_route_maps_to_live_adapter`。
 - [ ] **Step 2: CP 红灯。**
 - [ ] **Step 3: 实现 axum WebSocket 路由与 `WsResponsesEndpoint`**，错误全部经 `AppError` 映射，close code 映射只在 api-http 一处。
 - [ ] **Step 4: `cargo build -p litellm-server` 后过滤测试** `cargo test --profile release-fast --test test_suite realtime_routes ws_responses`，期望 PASS。
@@ -320,15 +359,15 @@
 ### Task 12: 托管资源核心：服务、所有权、绑定状态机、id 改写、路由过滤与补偿任务（§8.18.7.1–§8.18.7.4、§8.18.2 能力级路由）
 
 **Files:**
-- Create: `crates/domain/src/resources/{ownership.rs, placement.rs, binding.rs}`、`crates/ports/src/resources.rs`、`crates/infra-postgres/src/resources.rs`、`crates/app/src/resources/{mod.rs, service.rs, rewrite.rs, reconcile.rs}`
+- Create: `crates/domain/src/managed/{ownership.rs, placement.rs, binding.rs}`、`crates/ports/src/resources.rs`、`crates/infra-postgres/src/resources.rs`、`crates/app/src/resources/{mod.rs, service.rs, rewrite.rs, reconcile.rs}`
 - Modify: `crates/app/src/router/{mod.rs, candidates.rs}`、`crates/app/src/inference/{mod.rs, pipeline.rs}`（冻结请求的资源引用集）、`crates/ports/src/billing.rs`（`SettleEffect::ActivateResource`）
-- Test: `tests/test_suite/suite/domain/resources/*.rs`、`tests/test_suite/suite/app/resources/{service.rs, reconcile.rs, router_filter.rs}`、`tests/test_suite/suite/infra_postgres/resources.rs`
+- Test: `tests/test_suite/suite/domain/managed/*.rs`、`tests/test_suite/suite/app/resources/{service.rs, reconcile.rs, router_filter.rs}`、`tests/test_suite/suite/infra_postgres/resources.rs`
 
 **Interfaces:**
-- Consumes: Task 1、4；P0 `ResourceState`、`ResourceEvent`；P3 `Router`、`FrozenRequest`、`ContinuityDomain`。
+- Consumes: Task 1、4、**6**（`SettleEffect` 与 `Ticket::attach`，`ActivateResource` 是追加到它的变体，故本任务依赖 Task 6）；P0 `ResourceState`、`ResourceEvent`；P3 `Router`、`FrozenRequest`、`ContinuityDomain`。账本维度：`billing_operations.resource_id` 是 uuid，托管资源对外 id 是 text，所以 `OperationSpec.resource` 取 `managed_resources.internal_id`（Task 1），对外只暴露 text id。`PipelineServices<A>` 新增 `resources: Arc<ManagedResourceService>`（本任务添加，Task 27 只装配）。
 - Produces：`ManagedResourceService::{create(kind, req, principal, body) -> ResourceView, get/list/update/delete(id, principal), resolve_refs(refs: &[ResourceId], principal) -> Result<ResourceRefSet, AppError>}`；`ResourceEndpoint`（trait，设计 §8.18.1 形态三，`KIND`、`placement`、`create_on`、`get_on`、`update_on`、`delete_on`、`rewrite_view`）；`IdRewriter::{to_provider(&self, id) , to_gateway(&self, provider_id)}`（未知 provider id 原样返回并告警，不创建隐式资源）；domain `ownership::visible(v: &Viewer, o: &ResourceOwner, state, expired) -> Access`（同 §8.15 规则，Task 5 `Access` 复用，不另造）、`placement::min_bindings(Placement, MinBindings { All, Any }) -> usize`、`binding::compensation_backoff(attempts, first_failure) -> Option<Duration>`（24 次或 7 天后 `None`）。资源 id `<kind前缀>-lgw_<ULID>`，随机，不编码 provider 信息。进程内缓存 `(team, id)` TTL 30s，删除与状态变更经 §8.12 通知驱逐。Router 候选过滤第 ④ 步增加"资源绑定"过滤。补偿任务 `ManagedResourceReconcile`（每 5 分钟，每实例本地循环，`SKIP LOCKED` 与 generation 围栏，参照 `app::billing::recovery`，不经 JobScheduler 选主）。
 
-- [ ] **Step 1: 写失败测试**：domain：`ownership_matches_response_rule_and_is_one_function`（与 Task 5 同一 `Access` 类型，改坏版本：同 team 普通成员可读他人文件必须失败，设计 §8.18.7.4 对旧 `created_by OR team_id` 的有意收紧）、`min_bindings_default_is_all_placement`、`compensation_gives_up_after_24_attempts_or_7_days`。app/infra（真实 PG）：`foreign_resource_reference_is_404`、`forged_gateway_id_is_404`（Review Focus 4）、`creating_or_deleting_resource_reference_is_409_resource_not_ready`、`partial_upload_below_min_bindings_compensates`（3 个 deployment 1 个失败，`min_bindings=all` 转 `deleting` 并删除已建绑定）、`min_bindings_any_succeeds_with_one_active`、`delete_hides_immediately_and_retries_failed_bindings`（1 个 provider 返回 5xx，客户端立即 404，其他绑定正常删除，修正旧系统中途失败即停）、`binding_404_counts_as_deleted`、`orphaned_after_retry_budget_alerts`、`admin_abandon_marks_deleted_with_audit`（`billing:resolve` 权限）、`reconcile_moves_stale_creating_to_deleting_after_1h`、`reconcile_deletes_expired_resources`、`stale_generation_reconcile_write_is_rejected`、`router_only_selects_deployments_with_active_binding`（改坏版本：不过滤绑定必须失败）、`rewrite_maps_gateway_id_to_provider_id_and_back`、`unknown_provider_id_returned_verbatim_with_warning`、`derived_resources_inherit_owner_and_parent`、`resource_debug_and_logs_hide_provider_resource_id`、`resource_cache_evicts_on_state_change`。
+- [ ] **Step 1: 写失败测试**：domain：`ownership_matches_response_rule_and_is_one_function`（与 Task 5 同一 `Access` 类型，改坏版本：同 team 普通成员可读他人文件必须失败，设计 §8.18.7.4 对旧 `created_by OR team_id` 的有意收紧）、`min_bindings_default_is_all_placement`、`compensation_gives_up_after_24_attempts_or_7_days`。app/infra（真实 PG）：`foreign_resource_reference_is_404`、`forged_gateway_id_is_404`（Review Focus 4）、`creating_or_deleting_resource_reference_is_409_resource_not_ready`、`partial_upload_below_min_bindings_compensates`（3 个 deployment 1 个失败，`min_bindings=all` 转 `deleting` 并删除已建绑定）、`min_bindings_any_succeeds_with_one_active`、`delete_hides_immediately_and_retries_failed_bindings`（1 个 provider 返回 5xx，客户端立即 404，其他绑定正常删除，修正旧系统中途失败即停）、`binding_404_counts_as_deleted`、`orphaned_after_retry_budget_alerts`、`admin_abandon_marks_deleted_with_audit`（`billing:resolve` 权限）、`reconcile_moves_stale_creating_to_deleting_after_1h`、`reconcile_deletes_expired_resources`、`stale_generation_reconcile_write_is_rejected`、`router_only_selects_deployments_with_active_binding`（改坏版本：不过滤绑定必须失败）、`candidate_filter_respects_catalog_mode_and_supported_endpoints`（目录 `mode` 与 `supported_endpoints` 与端点能力不相容的 deployment 被剔除，设计 §8.18.2）、`managed_ids_from_production_generator_are_random_and_carry_no_provider_info`、`billing_resource_id_uses_internal_uuid_not_the_text_id`、`rewrite_maps_gateway_id_to_provider_id_and_back`、`unknown_provider_id_returned_verbatim_with_warning`、`derived_resources_inherit_owner_and_parent`、`resource_debug_and_logs_hide_provider_resource_id`、`resource_cache_evicts_on_state_change`。
 - [ ] **Step 2: CP 红灯。**
 - [ ] **Step 3: 实现 domain 与 ports 与 PG 实现**（`SettleEffect::ActivateResource` 使资源转 `active` 与结算同事务，供有价格的创建如 container）。
 - [ ] **Step 4: 实现 `ManagedResourceService`、`IdRewriter`、Router 过滤、补偿任务。**
@@ -338,13 +377,13 @@
 ### Task 13: multipart 流式层、请求体上限表与 files（含 batch 文件的 `batch_input_bounds`）（§8.18.2、§8.18.3 C 表 files、§8.18.6.4）
 
 **Files:**
-- Create: `crates/infra-http/src/multipart.rs`、`crates/app/src/resources/files.rs`、`crates/domain/src/jobs/bounds.rs`、`crates/api-http/src/resources.rs`
-- Modify: `crates/api-http/src/inference.rs`、`crates/app/src/resources/service.rs`
+- Create: `crates/ports/src/upload.rs`（`UploadParser`、`UploadSource`、`UploadSink` 三个 trait）、`crates/infra-http/src/multipart.rs`（用 `multer` 实现它们）、`crates/app/src/uploads.rs`、`crates/app/src/resources/files.rs`、`crates/domain/src/jobs/bounds.rs`、`crates/api-http/src/resources.rs`
+- Modify: `crates/api-http/src/inference.rs`、`crates/app/src/resources/service.rs`、`crates/app/src/inference/services.rs`（`PipelineServices<A>` 新增 `uploads: Arc<dyn UploadParser>`）
 - Test: `tests/test_suite/suite/infra_http/multipart.rs`、`tests/test_suite/suite/domain/jobs/bounds.rs`、`tests/test_suite/suite/app/resources/files.rs`
 
 **Interfaces:**
 - Consumes: Task 12；P3 `Tokenizer`、`Capabilities.tokenizer`；设计 §8.18.2 上限表。
-- Produces：`infra_http::multipart::MultipartStream::next_text_fields(limit: 64 KiB)` 与 `file_part(channel: Bounded<8, 256 KiB>)`（文本字段在文件 part 之前读完，用 `multer`），`tee` 到 N 个上游，背压取决于最慢上游，不落盘；某一上游中途失败只令该绑定失败，整体按 `min_bindings` 判定。`BodyLimits` 表（JSON 32 MiB、files 非 batch 512 MiB、batch 200 MiB 与 50,000 行、转写与翻译 25 MiB、images edits 与 variations 单图 50 MiB 合计 100 MiB、ocr 与 RAG ingest 内联 50 MiB、videos 100 MiB、container files 与 vector store files 512 MiB、passthrough 默认 32 MiB、WebSocket 单帧 15 MiB），按路由与 team 可下调、platform_admin 可上调，超限 413。content-type 与文件名校验沿用旧系统规则类别（扩展名允许与禁止列表、危险文件名，`UnsupportedMediaType` 415 `unsupported_file_type`）。`domain::jobs::bounds::{LineBound, line_bound(body: &BatchLine, tok: &dyn Tokenizer, model: &ModelCaps) -> Result<LineBound, BoundError>, aggregate(lines) -> Vec<GroupBound>}`：输入 token 上界无可信 tokenizer 时用"字节数 ÷ 该 tokenizer 族声明的每 token 最小字节数"的保守换算而不是平均值，输出上界 = `max_tokens | max_completion_tokens | max_output_tokens` × `n`，缺失取模型 `max_output_tokens`，embeddings 无输出。`purpose=batch` 上传在 tee 的同时逐行解析 JSONL（`custom_id` 唯一、`method`、`url` 属允许端点、`body.model` 可解析且调用方有权），行数上限 50,000（可配），`batch_input_bounds` 与文件资源同一事务提交（上传的第二次 PG 事务）。files 路由：`POST/GET /v1/files`、`GET/DELETE /v1/files/{id}`、`GET /v1/files/{id}/content`、`/{provider}/v1/files` 别名映射为放置到该 provider 的 deployment，放置取 `target_model_names` 或模型组列表内全部具备 files 能力的 deployment，content 下载按任一 active 绑定读取并流式返回。
+- Produces（**分层**：`api-http` 与 `app` 不得依赖 `infra-http`，所以流式接口定义在 `ports::upload`，由 server 装配实现）：`ports::upload::{UploadParser { parse(headers, body: BodyStream) -> BoxFuture<Result<Box<dyn UploadSource>, UploadError>> }, UploadSource { next_text_fields(limit: 64 KiB) -> BoxFuture<Result<TextFields, UploadError>>, next_file_part() -> BoxFuture<Result<Option<FilePart>, UploadError>> }, FilePart { name, filename, content_type, body: Bounded<8, 256 KiB> 通道 }}`，`BodyStream` 是 `Pin<Box<dyn Stream<Item = Result<Bytes, BodyError>> + Send>>`（util 定义）；`infra_http::multipart::MultipartUploadParser` 用 `multer` 实现 `UploadParser`（文本字段在文件 part 之前读完），`app::uploads` 提供 `tee` 到 N 个上游，背压取决于最慢上游，不落盘；某一上游中途失败只令该绑定失败，整体按 `min_bindings` 判定。`BodyLimits` 表（JSON 32 MiB、files 非 batch 512 MiB、batch 200 MiB 与 50,000 行、转写与翻译 25 MiB、images edits 与 variations 单图 50 MiB 合计 100 MiB、ocr 与 RAG ingest 内联 50 MiB、videos 100 MiB、container files 与 vector store files 512 MiB、passthrough 默认 32 MiB、WebSocket 单帧 15 MiB），按路由与 team 可下调、platform_admin 可上调，超限 413。content-type 与文件名校验沿用旧系统规则类别（扩展名允许与禁止列表、危险文件名，`UnsupportedMediaType` 415 `unsupported_file_type`）。`domain::jobs::bounds::{LineBound, line_bound(body: &BatchLine, tok: &dyn Tokenizer, model: &ModelCaps) -> Result<LineBound, BoundError>, aggregate(lines) -> Vec<GroupBound>}`：输入 token 上界无可信 tokenizer 时用"字节数 ÷ 该 tokenizer 族声明的每 token 最小字节数"的保守换算而不是平均值，输出上界 = `max_tokens | max_completion_tokens | max_output_tokens` × `n`，缺失取模型 `max_output_tokens`，embeddings 无输出。`purpose=batch` 上传在 tee 的同时逐行解析 JSONL（`custom_id` 唯一、`method`、`url` 属允许端点、`body.model` 可解析且调用方有权），行数上限 50,000（可配），`batch_input_bounds` 与文件资源同一事务提交（上传的第二次 PG 事务）。files 路由：`POST/GET /v1/files`、`GET/DELETE /v1/files/{id}`、`GET /v1/files/{id}/content`、`/{provider}/v1/files` 别名映射为放置到该 provider 的 deployment，放置取 `target_model_names` 或模型组列表内全部具备 files 能力的 deployment，content 下载按任一 active 绑定读取并流式返回。
 
 - [ ] **Step 1: 写失败测试**：`text_fields_over_64_kib_are_rejected`、`file_part_is_forwarded_through_bounded_channel_without_disk`（断言临时目录无写入）、`tee_slow_upstream_applies_backpressure_not_buffering`、`one_upstream_failing_fails_only_its_binding`、`multipart_total_read_timeout_returns_408`（逐字节滴灌，Review 类别"未认证面读超时"，改坏版本：只设 idle 超时必须失败）、`body_limit_table_413_per_route`（表驱动 10 行）、`team_can_lower_limit_but_not_raise`、`dangerous_filename_and_forbidden_extension_are_415`、`batch_file_over_50000_lines_is_rejected`、`batch_duplicate_custom_id_is_rejected`、`batch_unauthorised_model_in_line_is_403`、`bound_uses_min_bytes_per_token_not_average`（改坏版本：用平均值必须失败）、`bound_output_defaults_to_model_max_when_absent`、`bounds_and_file_commit_in_one_transaction`、`files_content_streams_from_any_active_binding`、`provider_alias_places_on_that_providers_deployments`、`non_batch_upload_writes_no_bounds`。
 - [ ] **Step 2: CP 红灯。**
@@ -373,7 +412,7 @@
 ### Task 15: assistants、threads、messages、containers、evals、skills（§8.18.3 C 表，A.2-g08、Skills 的网关侧资源规则）
 
 **Files:**
-- Create: `crates/app/src/resources/misc.rs`、`crates/infra-providers-anthropic/src/skills.rs`
+- Create: `crates/app/src/resources/misc.rs`（适配器见 Task 21e）
 - Modify: `crates/api-http/src/resources.rs`
 - Test: `tests/test_suite/suite/app/resources/misc.rs`
 
@@ -394,12 +433,12 @@
 ### Task 16: AsyncJob 框架：`accept_async`、轮询、围栏、取消、时限与证据（§8.18.6.1–§8.18.6.3、§8.18.6.5–§8.18.6.7）
 
 **Files:**
-- Create: `crates/domain/src/jobs/{backoff.rs, deadline.rs, billing.rs}`、`crates/ports/src/jobs.rs`、`crates/infra-postgres/{src/jobs.rs, src/billing/async_jobs.rs}`、`crates/app/src/jobs/{async_jobs.rs, poll.rs}`、`crates/api-http/src/jobs.rs`
+- Create: `crates/domain/src/jobs/{backoff.rs, deadline.rs, billing.rs}`、`crates/ports/src/async_jobs.rs`、`crates/infra-postgres/{src/async_jobs.rs, src/billing/async_jobs.rs}`（`ports/src/jobs.rs` 与 `infra-postgres/src/jobs.rs` 已被 P2 的 leader 任务占用，不复用）、`crates/app/src/jobs/{async_jobs.rs, poll.rs}`、`crates/api-http/src/jobs.rs`
 - Modify: `crates/ports/src/billing.rs`（`accept_async`、`SettleEffect::FinishAsyncJob`）、`crates/infra-postgres/src/billing/settle.rs`、`crates/app/src/jobs/mod.rs`
-- Test: `tests/test_suite/suite/domain/jobs/*.rs`、`tests/test_suite/suite/infra_postgres/jobs.rs`、`tests/test_suite/suite/app/jobs/async_jobs.rs`
+- Test: `tests/test_suite/suite/domain/jobs/*.rs`、`tests/test_suite/suite/infra_postgres/async_jobs.rs`、`tests/test_suite/suite/app/jobs/async_jobs.rs`
 
 **Interfaces:**
-- Consumes: Task 1、6、12；P0 `AsyncJobState`、`AsyncJobEvent`、operation 迁移（`AsyncJobAccepted`、`AsyncCancelRequested`、`AsyncJobFinished`、`AsyncJobTimeout`、`AsyncJobLost`、`SubmitEvidence`）与 `Fencing::PollGeneration`；P2 `BillingRepo::submit_evidence`。
+- Consumes: Task 1、6、12（`SettleEffect` 追加变体 `FinishAsyncJob`；账本维度：`billing_operations.async_job_id` 引用 `async_jobs.internal_id`，对外作业 id 是 text `job_id`；`PipelineServices<A>` 新增 `jobs: Arc<AsyncJobService>`，由本任务添加）；P0 `AsyncJobState`、`AsyncJobEvent`、operation 迁移（`AsyncJobAccepted`、`AsyncCancelRequested`、`AsyncJobFinished`、`AsyncJobTimeout`、`AsyncJobLost`、`SubmitEvidence`）与 `Fencing::PollGeneration`；P2 `BillingRepo::submit_evidence`。
 - Produces：`BillingRepo::accept_async(&self, op: OperationId, job: NewAsyncJob, lease: Lease) -> impl Future<Output = Result<AsyncJobId, BillingError>> + Send`（同一事务 operation `dispatched → async_pending` 与 `async_jobs` 插入，`provider_job_ref` 加密，提交后才向客户端返回作业对象）；`SettleEffect::FinishAsyncJob { job_id, poll_generation, status, derived: Vec<NewManagedResource> }`（结算事务内锁 `async_jobs` 行与 operation，generation 不匹配回滚）；`JobEndpoint`（trait，设计 §8.18.1 形态四：`KIND`、`bound`、`submit`、`poll`、`cancel`、`finalize`、`max_duration`）与 `JobPoll`、`JobTerminal`；`AsyncJobService::{create, get, cancel}`；`AsyncJobPoller`（每实例本地循环，不选主，`SELECT … FOR UPDATE SKIP LOCKED LIMIT n` 领取，领取时 `poll_generation += 1`、`poll_owner`、`poll_lease_until = now() + poll_lease`（默认 2 分钟）；所有写入带 `WHERE poll_generation = $mine`）。domain：`backoff::next(kind, attempt) -> Duration`（初始 30s，上限 batch 10 分钟、video 30s 到 2 分钟、fine-tune 10 分钟）、`deadline::at(kind, accepted_at, completion_window) -> Timestamp`（batch = `completion_window + 24h`、fine-tune 7 天、video 6 小时、eval runs 24 小时、assistants runs 1 小时、interactions 24 小时）、`billing::terminal_to_event(JobTerminal, basis: SettlementBasis) -> BillingEvent`、`timed_out` 作业每 6 小时继续低频轮询。取消：`POST …/cancel` 设 `cancel_requested_at`（幂等），由当前或下一个轮询者调用 provider cancel，立即返回 `cancelling`，已终态返回 409 `job_not_cancellable`，取消不释放预占。提交阶段：`submit` 返回明确拒绝按契约表 Z，超时或连接中断 U 且不自动重试。provider webhook 只作唤醒信号。GET 在资源侧看到终态时把 `next_poll_at` 设为 now，不在请求线程内结算。轮询的上游调用用作业所属 deployment 的凭证，401/403 计入 `last_error` 并告警，不改变计费状态。
 
 - [ ] **Step 1: 写失败测试**：domain：`backoff_caps_per_kind`、`deadline_per_kind_table`、`terminal_maps_to_operation_event`。infra/app（真实 PG，`StubJobs`）：`operation_enters_async_pending_only_after_accept_async_commit`（失败注入在事务提交前，operation 仍为 dispatched，由普通恢复转 uncertain 且证据记录已知 `provider_job_ref`）、`submit_timeout_is_unknown_and_never_retried`、`two_instances_claim_disjoint_jobs`、`stale_poll_generation_write_is_rejected`（Review Focus 2，旧持有者迟到的状态推进与结算均被拒，改坏版本：不带 generation 条件必须失败）、`finalize_failure_retries_inside_deadline`、`cancel_keeps_reservation_until_finalize`（Review Focus 2，finalize 后释放差额）、`cancel_on_terminal_job_is_409_job_not_cancellable`、`cancel_is_idempotent_and_does_not_wait_for_provider`、`deadline_marks_timed_out_and_operation_uncertain`、`timed_out_job_still_polled_every_6h_and_late_usage_settles_via_submit_evidence`、`provider_not_found_marks_lost_and_uncertain`、`get_seeing_terminal_only_wakes_the_poller`、`credential_401_records_last_error_without_changing_billing_state`、`webhook_only_wakes_never_settles`、`derived_resources_register_in_finish_transaction`、`provider_job_ref_never_in_debug_or_logs`、`job_visibility_follows_resource_rule`。
@@ -413,12 +452,12 @@
 
 **Files:**
 - Create: `crates/app/src/jobs/batches.rs`
-- Modify: `crates/app/src/admission/mod.rs`、`crates/infra-providers-openai/src/batches.rs`、`crates/api-http/src/jobs.rs`
+- Modify: `crates/app/src/admission/mod.rs`、`crates/domain/src/limits/scope.rs`（`ScopeKind::EnqueuedTokens`，持久化名 `enqueued_tokens`，同步所有对 `ScopeKind` 的穷尽 match 与 `persisted_names!`）、`crates/ports/src/{billing.rs, limits.rs}`、`crates/infra-postgres/src/billing/`、`crates/infra-redis/src/`（整批计入）、`crates/api-http/src/jobs.rs`（适配器见 Task 21c）
 - Test: `tests/test_suite/suite/app/jobs/batches.rs`
 
 **Interfaces:**
-- Consumes: Task 13（`batch_input_bounds`）、16；P2 `enqueued_tokens` 作用域与 tpd 原语。
-- Produces：`BatchesEndpoint: JobEndpoint`（`POST /v1/batches`、`POST /v1/batches/{id}/cancel`、`GET /v1/batches[/{id}]`）。创建：读取 `batch_input_bounds`（与准入事务合并为事务内首个查询，不增加提交次数），用当次 `price_version` 的 `*_batches` 价格档（缺失按标准价并记 `price_tier_fallback`）计算金额上界，硬预算事务预占；没有 `batch_input_bounds` 时硬预算作用域拒绝建批，软预算按行数乘模型最大上下文保守预占；Redis tpm、tpd 按数量上界一次性整批计入，`enqueued_tokens` 作为 PG 数量额度与金额预算并列，**终态时同一结算事务按实际行数释放差额（含 expired，D-BT2）**；tpd 取 §8.2 的 UTC 日历日，逐行模型授权失败 403。终态结算：读取 output file 与 error file 逐行求和，completed、cancelled、expired 均 A，`failed`（校验失败无输出行）Z。provider output file 在 finalize 登记为派生托管资源（单绑定，`parent_id` 为作业）。
+- Consumes: Task 6（`AdmitEffect`、`SettleEffect`）、13（`batch_input_bounds`）、16；核对结论：P2 **没有**交付 `enqueued_tokens` 作用域（`ScopeKind` 无此变体，`enqueued` 在 crates 与 scripts 零命中），本任务补建它与 Task 1 的 `enqueued_token_reservations` 表，并在 Task 29 回写路线图与设计 A.3.3.1 对 P2 的错误表述。tpd 原语以代码为准（Step 3 先读 `ports::limits` 与 `infra-redis` 的限流入口）。
+- Produces：`BatchesEndpoint: JobEndpoint`（`POST /v1/batches`、`POST /v1/batches/{id}/cancel`、`GET /v1/batches[/{id}]`）。创建：读取 `batch_input_bounds` 并计算金额上界（上界是准入的输入，所以不能由准入事务产出：先做一次只读查询取得并记录 `bounds_digest`，随后在准入事务内以 `AdmitEffect::VerifyBatchBounds { file_id, expected }` 复核该行未变，不增加提交次数，见 OD-13），用当次 `price_version` 的 `*_batches` 价格档（缺失按标准价并记 `price_tier_fallback`）计算金额上界，硬预算事务预占；没有 `batch_input_bounds` 时硬预算作用域拒绝建批，软预算按行数乘模型最大上下文保守预占；Redis tpm、tpd 按数量上界一次性整批计入（新增 `RateLimiter::consume_batch(scopes, tokens: u64)`，infra-redis 复用同一 Lua 脚本，一次往返，签名以 Step 3 读到的现有限流入口为准），`enqueued_tokens` 作为 PG 数量额度与金额预算并列：创建时 `AdmitEffect::ReserveEnqueued`（写 `enqueued_token_reservations`，超额度 429 `rate_limit_type=tokens`，作用域 `enqueued_tokens`），**终态时同一结算事务经 `SettleEffect::ReleaseEnqueued` 按实际行数释放差额（含 expired，D-BT2）**；tpd 取 §8.2 的 UTC 日历日，逐行模型授权失败 403。终态结算：读取 output file 与 error file 逐行求和，completed、cancelled、expired 均 A，`failed`（校验失败无输出行）Z。provider output file 在 finalize 登记为派生托管资源（单绑定，`parent_id` 为作业）。
 
 - [ ] **Step 1: 写失败测试**：`create_reserves_batch_price_tier_bound_from_stored_bounds`、`create_without_bounds_is_refused_under_hard_budget_and_conservative_under_soft`、`create_without_stored_bounds_for_foreign_uploaded_file`、`price_tier_fallback_is_recorded_when_batch_price_missing`、`d_bt1_batch_over_tpd_is_429_tokens_tpd`（文件 100 行总 token 50k，key tpd 40k）、`d_bt2_expired_batch_releases_enqueued_tokens_in_settlement_transaction`、`terminal_difference_is_released_after_finalize`、`failed_validation_batch_is_proven_zero`、`cancelled_partial_lines_settle_authoritative`、`line_model_without_grant_is_403`、`output_file_is_registered_as_derived_resource_with_inherited_owner`、`price_version_is_fixed_at_creation`（创建后改覆盖价不影响结算，沿用路线图 Review Focus）。live：`e2e::p4_batches_live::openai_roundtrip`（skip）。
 - [ ] **Step 2: CP 红灯。**
@@ -426,7 +465,7 @@
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite jobs::batches`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(jobs): provider-executed batches with stored input bounds and enqueued-token release`。
 
-### Task 18: batches（网关执行）（§8.18.3 D 表第二行、§8.18.0 网关自执行 batch）
+### Task 18: batches（网关执行）与分片准入（§8.18.3 D 表第二行、§8.18.0 网关自执行 batch）
 
 **Files:**
 - Create: `crates/app/src/jobs/executed_batch.rs`
@@ -434,25 +473,25 @@
 - Test: `tests/test_suite/suite/app/jobs/executed_batch.rs`
 
 **Interfaces:**
-- Consumes: Task 16、17；P3 `CallPipeline`、`fanout`（part 机制）、`part_concurrency`。
-- Produces：`ExecutedBatchRunner`：deployment 无 batch 能力时，每行一个 part operation（`part_index` = 行号），创建时一个准入事务批量预占，每行按 Call 规则独立结算，作业 operation 本身为零费用父记录；行内调用走 `CallPipeline` 的 chat、embeddings、responses 端点，行结果写入网关生成的 output file 资源（派生托管资源）。
+- Consumes: Task 16、17；P3 `CallPipeline`、`fanout`（part 机制）、`part_concurrency`；P3 embeddings 的"2+1"事务形态（`app::inference::embeddings`、`fanout.rs`）。
+- Produces：`ExecutedBatchRunner`：deployment 无 batch 能力时，每行一个 part operation（`part_index` = 行号），行内调用走 `CallPipeline` 的 chat、embeddings、responses 端点，行结果写入网关生成的 output file（派生托管资源）。**分片准入（实现裁定，设计只写"创建时一个准入事务批量预占"，50,000 行单事务不现实，见 OD-12）**：行数不超过 `executed_batch_shard`（默认 1000）时一个准入事务，超过时按分片顺序各一个准入事务加一个 dispatch 事务，父记录（零费用）在分片 0；任一分片准入失败（含硬预算不足）则对此前全部分片执行 `abort_before_dispatch` 并整体失败，因此对客户端仍是全有或全无；每个分片的 part 按 Call 规则独立结算，同分片已终态的 part 合并为一个结算事务（沿用 embeddings 的"2+1"口径，而不是每行一个事务）。作业 operation 本身为零费用父记录，最后结算。
 
-- [ ] **Step 1: 写失败测试**：`one_admission_transaction_reserves_every_line`、`each_line_settles_independently_and_failed_line_does_not_stop_others`、`parent_operation_is_zero_cost_and_settles_last`、`runner_loss_leaves_unfinished_parts_uncertain`、`line_authorisation_is_per_line`、`output_file_contains_one_result_per_line_in_custom_id_order`、`cancel_stops_remaining_lines_and_releases_their_reservations`（改坏版本：取消后仍执行剩余行必须失败）。
+- [ ] **Step 1: 写失败测试**：`small_batch_admits_every_line_in_one_transaction`、`fifty_thousand_lines_admit_in_bounded_shards`（50,000 行，准入事务数为 `ceil(50000 / shard)`，每个事务的 operation 数不超过分片大小）、`shard_budget_failure_releases_earlier_shards`（改坏版本：不回收前序分片必须失败）、`each_line_settles_independently_and_failed_line_does_not_stop_others`、`finished_parts_of_a_shard_settle_in_one_transaction`、`parent_operation_is_zero_cost_and_settles_last`、`runner_loss_leaves_unfinished_parts_uncertain`、`line_authorisation_is_per_line`、`output_file_contains_one_result_per_line_in_custom_id_order`、`cancel_stops_remaining_lines_and_releases_their_reservations`。
 - [ ] **Step 2: CP 红灯。**
 - [ ] **Step 3: 实现 `ExecutedBatchRunner`**，执行体在 `TaskTracker` 任务内，所有退出收敛到唯一结算出口。
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite executed_batch`，期望 PASS。
-- [ ] **Step 5: 提交** `feat(jobs): gateway-executed batches as fan-out parts`。
+- [ ] **Step 5: 提交** `feat(jobs): gateway-executed batches as sharded fan-out parts`。
 
 ### Task 19: fine-tuning 与 video（含 `failed_job_billing`）（§8.18.3 D 表，P0-R 转来项）
 
 **Files:**
 - Create: `crates/app/src/jobs/{fine_tuning.rs, video.rs}`
-- Modify: `crates/domain/src/router/policy.rs`、`crates/domain/src/jobs/billing.rs`、`crates/infra-postgres/src/catalog.rs`（`training_cost_per_token` 覆盖价读取，若 P2/P3 已有则只引用）
+- Modify: `crates/domain/src/jobs/billing.rs`（`failed_job_billing` 的结算映射；字段本身由 Task 4b 加入 `DeploymentParams`）
 - Test: `tests/test_suite/suite/app/jobs/{fine_tuning.rs, video.rs}`、`tests/test_suite/suite/domain/jobs/failed_job_billing.rs`
 
 **Interfaces:**
-- Consumes: Task 16、12；P2 `PriceOverride`、`TrainingTokens` 计量。
-- Produces：`DeploymentParams.failed_job_billing: FailedJobBilling { Charged, Free }`（默认 `Charged`，视频类 deployment 必须显式声明，序列化 `deny_unknown_fields`，jsonb 经 domain 类型读写）；`FineTuningEndpoint: JobEndpoint`（上界 `训练文件 token 上界 × n_epochs`，`auto` 取 provider 声明最大 epoch，`TrainingTokens` 价格取覆盖价 `training_cost_per_token`，目录无此字段，缺覆盖价时 `Unboundable`；succeeded A，cancelled 以 provider 报告的 `trained_tokens` A，缺失按已完成 epoch 比例乘上界 P，failed 未开始训练 Z，结果模型登记为派生资源，不沿用旧 premium 门槛）、`VideoEndpoint: JobEndpoint`（create、remix、edits、extensions、characters，上界 = 请求 `seconds` × 分辨率单价，未给取模型最大时长，completed 按实际 `seconds` A，failed 按 `failed_job_billing`：`Charged` 为 A、`Free` 为 Z，content 作为派生资源）。
+- Consumes: Task 4b、16、12；P2 价格覆盖（`domain::cost::version`、`price_override_versions`，覆盖价字段 `training_cost_per_token` 经 `ServiceUnit::TrainingTokens` 计量，`domain::cost::meter` 已注明"目录无此字段、只由覆盖价定价"，无需新增类型）。
+- Produces：消费 Task 4b 的 `DeploymentParams.failed_job_billing`（默认 `Charged`，视频类 deployment 必须显式声明，缺省时在 `VideoEndpoint` 派发前报配置错误）；`FineTuningEndpoint: JobEndpoint`（上界 `训练文件 token 上界 × n_epochs`，`auto` 取 provider 声明最大 epoch，`TrainingTokens` 价格取覆盖价 `training_cost_per_token`，目录无此字段，缺覆盖价时 `Unboundable`；succeeded A，cancelled 以 provider 报告的 `trained_tokens` A，缺失按已完成 epoch 比例乘上界 P，failed 未开始训练 Z，结果模型登记为派生资源，不沿用旧 premium 门槛）、`VideoEndpoint: JobEndpoint`（create、remix、edits、extensions、characters，上界 = 请求 `seconds` × 分辨率单价，未给取模型最大时长，completed 按实际 `seconds` A，failed 按 `failed_job_billing`：`Charged` 为 A、`Free` 为 Z，content 作为派生资源）。
 
 - [ ] **Step 1: 写失败测试**：`failed_job_billing_defaults_to_charged_and_parses_both_values`、`video_failed_charged_settles_authoritative_at_creation_price`（对等旧系统"创建时一次性计价"）、`video_failed_free_settles_proven_zero`（两种取值各一用例，路线图 P0-R 转来项）、`video_deployment_without_declaration_is_a_config_error`、`video_bound_uses_model_max_when_seconds_absent`、`fine_tune_bound_is_tokens_times_epochs_and_auto_uses_provider_max`、`fine_tune_without_override_price_is_unboundable_402`、`fine_tune_cancelled_without_trained_tokens_settles_partial_by_epochs`、`fine_tune_failed_before_training_is_proven_zero`、`fine_tune_result_model_registered_as_derived_resource`、`fine_tune_is_not_license_gated`（核心能力，不调 Gate）。live：`e2e::p4_jobs_live::{video_openai, fine_tune_openai}`（skip，计费条款由运维配置，不内置契约表）。
 - [ ] **Step 2: CP 红灯。**
@@ -484,7 +523,7 @@
 ### Task 21: images、audio、moderations、rerank、OCR 与 audio_speech 桥接（§8.18.3 A 表、§7.5.4，A.2-g01 的 moderations/rerank、g05 的 images/audio/OCR）
 
 **Files:**
-- Create: `crates/app/src/inference/{images.rs, audio.rs, moderations.rs, rerank.rs, ocr.rs}`、`crates/app/src/bridge/audio_speech.rs`、`crates/infra-providers-openai/src/{images.rs, audio.rs, moderations.rs}`
+- Create: `crates/app/src/inference/{images.rs, audio.rs, moderations.rs, rerank.rs, ocr.rs}`、`crates/app/src/bridge/audio_speech.rs`（适配器见 Task 21d）
 - Modify: `crates/api-http/src/inference.rs`、`crates/app/src/bridge/mod.rs`
 - Test: `tests/test_suite/suite/app/inference/{images.rs, audio.rs, rerank_ocr.rs, moderations.rs}`、`tests/test_suite/suite/app/bridge/audio_speech.rs`
 
@@ -501,7 +540,7 @@
 ### Task 22: Gemini 原生、countTokens 与 `/utils/*`（§8.18.3 A 表 generateContent 与 countTokens 行、A.2-g04、g10、A.4.1）
 
 **Files:**
-- Create: `crates/app/src/inference/{gemini_native.rs, utils.rs}`、`crates/infra-providers-google/src/native.rs`
+- Create: `crates/app/src/inference/{gemini_native.rs, utils.rs}`（适配器见 Task 21e）
 - Modify: `crates/api-http/src/inference.rs`
 - Test: `tests/test_suite/suite/app/inference/{gemini_native.rs, utils.rs}`
 
@@ -515,6 +554,32 @@
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite gemini_native utils`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(inference): gemini native endpoints, count tokens and utils`。
 
+### Task 21b–21e: OD-1 参考适配器（新写，各自独立评审）
+
+OD-1 已裁定 P4 在 OpenAI 线格式上实现全部新端口。核对代码：`infra-providers-openai`、`infra-providers-google`、`infra-providers-anthropic` 的 `lib.rs` 各只有 3 行，其下没有任何实现文件（`ls infra-providers-openai/src` 只有 `lib.rs`），现有 Responses 适配器在 `infra-providers-compat/src/adapter.rs`（`impl ResponsesProvider for CompatAdapter`）。因此这不是"在已有文件上补端口"，而是新写约 13 个适配器端口。估算与拆分如下，四个任务各 1 至 2 个提交，依赖 Task 4 的端口 trait 与对应端点任务。适配器测试只验证**请求构造**（URL、头、体形态、凭证注入、`base_url` 覆盖 D23、`proven_zero_statuses`、错误分类），请求由本项目编写，不断言 provider 响应字节；响应解析与计费真实性的验收一律是 live 欠账（E-LIVE-1）。
+
+共同 Files 规则：每个适配器在其 crate 内新建 `src/<family>.rs`，`lib.rs` 加法式注册（`ProviderPorts` 对应字段），`crates/server/src/providers.rs` 的注册由 Task 27 统一装配，本任务不改 server。共同 Interfaces：实现 Task 4 对应的端口 trait，Consumes `litellm-protocol` 的 Task 2、3 类型与 `infra-providers-core` 的传输、重试、错误分类、流帧辅助。共同步骤：Step 1 写适配器请求构造测试并确认 CP 红灯，Step 2 实现，Step 3 过滤测试，Step 4 提交。
+
+**Task 21b: openai 与 azure 的 Responses 流与 Realtime**（依赖 Task 7、10、11）
+- Files: Modify `crates/infra-providers-compat/src/adapter.rs`（Responses 现有实现按 Task 7 加 `store=false` 之外不再改动，本任务只核对）；Create `crates/infra-providers-openai/src/{responses.rs, realtime.rs}`、`crates/infra-http/src/ws.rs` 的客户端握手部分（Task 10 已建则 Modify）。P3 Part B 的 Task 34（阻塞于 provider 凭证，尚未开工）计划创建 `infra-providers-openai/src/{chat.rs, responses.rs, embeddings.rs, azure.rs}`，且 compat 适配器已实现 Responses。Step 2 先核对：Task 34 未合入时本任务只新建 `realtime.rs`，不在 openai crate 重复写 Responses（SSOT），Task 34 合入后 `responses.rs` 已存在则不动。
+- Test: `tests/test_suite/suite/infra_providers/openai_responses_realtime.rs`：`realtime_connect_builds_ws_url_headers_and_model_query`、`realtime_connect_respects_base_url_override`、`azure_realtime_uses_deployment_path_and_api_key_header`、`realtime_session_update_disables_auto_reply_when_asked`（`turn_detection.create_response=false`）、`realtime_auth_header_is_not_logged`。live：`e2e::p4_openai_live::{realtime_roundtrip, responses_stream}`（skip）。
+- 提交 `feat(openai): realtime and azure responses adapters`。
+
+**Task 21c: openai 的 files、batches、fine-tuning、vector stores**（依赖 Task 12、13、14、16、17、19）
+- Files: Create `crates/infra-providers-openai/src/{files.rs, batches.rs, fine_tuning.rs, vector_stores.rs}`。
+- Test: `tests/test_suite/suite/infra_providers/openai_resources.rs`：`files_create_streams_multipart_with_boundary_and_purpose`、`files_content_download_streams_without_buffering`、`batches_submit_builds_input_file_id_endpoint_and_window`、`batches_poll_maps_status_literals_to_job_poll`、`batches_finalize_reads_output_and_error_files_line_by_line`、`fine_tuning_submit_builds_hyperparameters_and_cancel`、`vector_store_create_and_search_build_expected_requests`、`delete_404_is_reported_as_already_deleted`、`proven_zero_statuses_declared_per_family`。live：`e2e::p4_openai_live::{files_batch_roundtrip, fine_tune_roundtrip}`（skip）。
+- 提交 `feat(openai): files, batches, fine-tuning and vector store adapters`。
+
+**Task 21d: openai 的 images、audio、moderations、video**（依赖 Task 21、19）
+- Files: Create `crates/infra-providers-openai/src/{images.rs, audio.rs, moderations.rs, video.rs}`。
+- Test: `tests/test_suite/suite/infra_providers/openai_media.rs`：`images_generate_edit_variation_build_requests_with_multipart_for_edit`、`audio_transcribe_builds_multipart_and_stream_flag`、`audio_speech_returns_byte_stream_with_first_byte_marker`、`moderations_builds_input_array`、`video_submit_poll_and_content_build_expected_requests`、`image_stream_partial_events_are_framed_as_sse`。live：`e2e::p4_openai_live::{images, audio, video}`（skip）。rerank 与 OCR 在 P4 没有参考适配器（它们的 provider 是 cohere、mistral 等，归 P5），其端点由类型化桩验证。
+- 提交 `feat(openai): images, audio, moderations and video adapters`。
+
+**Task 21e: openai 的 assistants、containers、evals，google 的 generateContent 与 Live，anthropic 的 skills**（依赖 Task 15、20、22、11）
+- Files: Create `crates/infra-providers-openai/src/{assistants.rs, containers.rs, evals.rs}`、`crates/infra-providers-google/src/{native.rs, live.rs}`、`crates/infra-providers-anthropic/src/skills.rs`。
+- Test: `tests/test_suite/suite/infra_providers/p4_native.rs`：`assistants_threads_runs_build_expected_requests`、`containers_create_and_files_build_expected_requests`、`evals_and_eval_runs_build_expected_requests_and_pass_status_literals`、`gemini_generate_content_builds_model_path_and_alt_sse`、`gemini_count_tokens_builds_request`、`gemini_live_connect_builds_ws_url_and_auth`、`skills_create_get_delete_build_expected_requests`。live：`e2e::p4_native_live::*`（skip）。
+- 提交 `feat(providers): assistants, containers, evals, gemini native, live and skills adapters`。
+
 ### Task 23: 附属子调用框架（§8.18.8，§8.18.1 `AdmissionBatch` 的 slot 与角色）
 
 **Files:**
@@ -523,35 +588,39 @@
 - Test: `tests/test_suite/suite/app/inference/attached.rs`
 
 **Interfaces:**
-- Consumes: P2 `OperationSpec`、`OperationRole::Attached(AttachedRole)`、`ChargePolicy::{Billable, MeteredOnly}`、`settle_not_invoked`；P3 `CallPlan`、`Ticket`。
-- Produces：`AttachedPlan { items: Vec<AttachedItem { role: AttachedRole, slot: Slot, bound: UpperBound, charge: ChargePolicy, phase: Phase { Pre, During, Post } }> }`，由步骤 2 冻结，slot 按挂载顺序与固定角色顺序确定，重放同一请求得到同一 slot；`CallPlan.attached: AttachedPlan`（默认空，P3 行为不变）；主调用与全部附属 operation 在一个准入事务建立并预占，前置类（Pre）在一个 dispatch 事务批量派发（有前置附属时新增 1 次 PG 提交），During 与 Post 与主调用同一 dispatch 事务；未实际调用的已派发附属在最终结算中以 Z 结算（证据"进程内确认未调用"），崩溃时与主调用一起 uncertain；pre_call 改写后重新界定，变大执行 `rebound`，硬预算不足 402 且已执行的附属照常结算；全部结算在同一事务各产生 UsageEvent（`role`、`parent_operation_id`）；`MeteredOnly` 记录但不计入预算账户。资源归属：guardrail 计入 `(guardrail, guardrail_id)`，智能路由与语义缓存 embedding 计入其 embedding 模型组而非主调用模型组。运行中才产生的子调用（tool bridge 后续轮次为同一 request_id 递增 `part_index`，MCP sampling 与 harness 为独立请求带 `parent_request_id`）走完整准入，不绕过硬预算。**具体附属（guardrail P8、智能路由与语义缓存 P9）不在本阶段，框架只接收 `AttachedPlan` 并由测试用的计划输入验证。**
+- Consumes：真实现状：`CallPlan` 已有 `ops: Vec<PlannedOp>`（`PlannedOp { key, role: OperationRole, parent, origin, resource, contract, charge, bound }`，注释已写明"主调用、附属 operation、fan-out part"），P2 的 `OperationRole::Attached(AttachedRole)`、`ChargePolicy::{Billable, MeteredOnly}`，未调用的附属以 `BillingEvent::SettleNotInvoked`（`CallEnd::NotInvoked`）结算。
+- Produces：**不新增 `CallPlan.attached` 字段**，附属项通过 `CallPlan.ops` 里 `role = Attached(..)` 的 `PlannedOp` 表达。`inference::attached::{AttachedPlan { items: Vec<AttachedItem { role: AttachedRole, slot: Slot, bound: UpperBound, charge: ChargePolicy, phase: Phase { Pre, During, Post } }> }, expand(plan: &AttachedPlan, main: &PlannedOp) -> Vec<PlannedOp>}`：`AttachedPlan` 在步骤 2 冻结（slot 按挂载顺序与固定角色顺序确定，重放同一请求得到同一 slot），`expand` 生成追加到 `CallPlan.ops` 的 `PlannedOp`；`phase` 不进 `PlannedOp`，由管道的 `Frozen` 保存，用于决定哪个 dispatch 事务派发（Pre 在独立 dispatch 事务，During 与 Post 与主调用同一 dispatch 事务）。规则：主调用与全部附属在一个准入事务建立并预占；未实际调用的已派发附属在最终结算中以 `SettleNotInvoked` 结算（证据"进程内确认未调用"），崩溃时与主调用一起 uncertain；pre_call 改写后重新界定，变大执行 `rebound`，硬预算不足 402 且已执行的附属照常结算；全部结算在同一事务各产生 UsageEvent（`role`、`parent_operation_id`）；`MeteredOnly` 记录但不计入预算账户；guardrail 计入 `(guardrail, guardrail_id)`，智能路由与语义缓存 embedding 计入其 embedding 模型组而非主调用模型组。运行中才产生的子调用（tool bridge 后续轮次为同一 request_id 递增 `part_index`，MCP sampling 与 harness 为独立请求带 `parent_request_id`）走完整准入，不绕过硬预算。**具体附属（guardrail P8、智能路由与语义缓存 P9）不在本阶段，框架只接收 `AttachedPlan` 并由测试输入验证。**
 
-- [ ] **Step 1: 写失败测试**：`slots_are_deterministic_across_replays`、`primary_and_attached_admitted_in_one_transaction`、`pre_phase_dispatch_adds_exactly_one_commit`（`pg_stat_database.xact_commit` 差值，无前置附属时与 P3 相同）、`during_and_post_dispatch_with_primary_in_same_transaction`、`unused_dispatched_attached_settles_zero_with_in_process_evidence`、`crash_leaves_attached_and_primary_uncertain_together`、`rewrite_growing_bound_triggers_rebound_and_402_when_budget_insufficient_keeps_executed_attached_settled`、`metered_only_attached_is_recorded_but_not_added_to_budget_account`（改坏版本：计入预算必须失败）、`attached_embedding_bills_to_embedding_group_not_primary_group`、`cache_hit_settles_primary_zero_but_cache_embedding_attached_still_settles`、`request_level_aggregate_total_equals_sum_of_events`、`empty_attached_plan_leaves_p3_transaction_counts_unchanged`。
+- [ ] **Step 1: 写失败测试**：`slots_are_deterministic_across_replays`、`attached_items_expand_into_plan_ops_with_attached_role`、`primary_and_attached_admitted_in_one_transaction`、`pre_phase_dispatch_adds_exactly_one_commit`（`pg_stat_database.xact_commit` 差值，无前置附属时与 P3 相同）、`during_and_post_dispatch_with_primary_in_same_transaction`、`unused_dispatched_attached_settles_not_invoked_with_in_process_evidence`、`crash_leaves_attached_and_primary_uncertain_together`、`rewrite_growing_bound_triggers_rebound_and_402_when_budget_insufficient_keeps_executed_attached_settled`、`metered_only_attached_is_recorded_but_not_added_to_budget_account`（改坏版本：计入预算必须失败）、`attached_embedding_bills_to_embedding_group_not_primary_group`、`cache_hit_settles_primary_zero_but_cache_embedding_attached_still_settles`、`request_level_aggregate_total_equals_sum_of_events`、`empty_attached_plan_leaves_p3_transaction_counts_unchanged`。
 - [ ] **Step 2: CP 红灯。**
-- [ ] **Step 3: 实现 `AttachedPlan` 与准入、派发、结算接线**，P3 单调用路径在默认空计划下不增加任何 PG 往返。
+- [ ] **Step 3: 实现 `AttachedPlan`、`expand` 与准入、派发、结算接线**，P3 单调用路径在空计划下不增加任何 PG 往返。
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite inference::attached`，再跑 P3 `app::inference::` 过滤集确认无回归，期望 PASS。
-- [ ] **Step 5: 提交** `feat(inference): attached operation framework with batch admission and slot freezing`。
+- [ ] **Step 5: 提交** `feat(inference): attached operation framework over plan ops`。
 
 ---
 
 ## Part A：Passthrough（§8.18.9）
 
-### Task 24: Passthrough 核心：路由匹配、配置端点、出站安全与限额（§8.18.9，A.2-g11 的配置与通用部分）
+### Task 24: Passthrough 核心：路由匹配、配置端点、头策略、出站安全、限额与 `PassthroughRouteAcl`（§8.18.9、§8.18.7.3，A.2-g11 的配置与通用部分）
 
 **Files:**
-- Create: `crates/domain/src/passthrough/route.rs`、`crates/ports/src/passthrough.rs`、`crates/infra-postgres/src/passthrough.rs`、`crates/app/src/passthrough/{mod.rs, routes.rs, config.rs}`、`crates/api-http/src/passthrough.rs`
-- Modify: `crates/api-http/src/inference.rs`、`crates/app/src/inference/mod.rs`（HTTP passthrough 为 Call 形态 `PassthroughEndpoint`）
-- Test: `tests/test_suite/suite/domain/passthrough/route.rs`、`tests/test_suite/suite/app/passthrough/{core.rs, config.rs}`、`tests/test_suite/suite/infra_postgres/passthrough.rs`
+- Create: `crates/domain/src/passthrough/{route.rs, headers.rs, acl.rs}`、`crates/ports/src/passthrough.rs`、`crates/infra-postgres/src/passthrough.rs`、`crates/app/src/passthrough/{mod.rs, routes.rs, config.rs}`、`crates/api-http/src/passthrough.rs`
+- Modify: `crates/api-http/src/inference.rs`、`crates/app/src/inference/mod.rs`（HTTP passthrough 为 Call 形态 `PassthroughEndpoint`）、`crates/app/src/inference/services.rs`（无新增字段则不改）
+- Test: `tests/test_suite/suite/domain/passthrough/{route.rs, headers.rs, acl.rs}`、`tests/test_suite/suite/app/passthrough/{core.rs, config.rs}`、`tests/test_suite/suite/infra_postgres/passthrough.rs`
 
 **Interfaces:**
-- Consumes: Task 1（`passthrough_endpoints`）、12（`IdRewriter`）、13（`BodyLimits`）；P1 `UrlPolicy`、`HttpClients`、`Egress::Direct`、`domain::net::is_never_reachable`；P3 `is_never_forwarded` 头底线、`CallEndpoint`。
-- Produces：domain `route::{PassthroughRoute { path, methods, include_subpath, builtin: bool }, resolve(routes: &[PassthroughRoute], method, path, builtin_first: bool) -> Resolution { Builtin, Configured(i), None }, warnings(...) -> Vec<RouteWarning>}`（规则：内置路由对同一 path 与任一重叠 method 已存在时配置项不生效并返回配置告警，不静默；配置项 path 落在内置通配前缀之内时配置项优先于该通配，引导配置 `[passthrough] builtin_routes_first` 默认 false；`methods` 缺省 GET、POST、PUT、DELETE、PATCH；`include_subpath` 同时匹配 `{path}` 与 `{path}/**`；热更新移除已不在注册表中的配置路由）；app `PassthroughConfigService::{upsert, delete, list}`（管理 API 的写入在 P10，本任务只交付用例与 repo，测试以 `query!` 写 fixture 行，沿用 P2 D37 先例）；`PassthroughEndpoint: CallEndpoint`：凭证由网关注入，客户端 `authorization`、`x-api-key`、`cookie` 与 `x-forwarded-*` 等一律剥离（以 P3 `is_never_forwarded` 为唯一底线，管理员白名单不能突破），请求体中的托管资源 id 经 `IdRewriter` 改写，目标 URL 经 `UrlPolicy` 与逐次解析后的 `check_ip`，不跟随重定向到内网，请求体默认 32 MiB 可按端点配置，流式转发，模型组可解析时用于授权与预算。`auth` 默认要求认证，`auth=none` 只允许 platform_admin 创建的全局端点，不得注入凭证，请求计入 `platform-system` team、只计 rpm 并按来源 IP 限流，组织级端点必须认证。资源作用域 `(passthrough, endpoint_id)` 与可解析时的 `model_group`。费用：`cost_per_request` 默认 0，上游自报用量优先，硬预算作用域下有 `cost_per_request` 且无解析器时上界即该值，有解析器时必须配置 `max_cost_per_request`，否则 `Unboundable`。
+- Consumes: Task 1（`passthrough_endpoints`、`api_keys.allowed_passthrough_routes/denied_passthrough_routes`）、12（`IdRewriter`）、13（`BodyLimits`、`UploadSource`）；P1 `UrlPolicy`、`HttpClients`、`Egress::Direct`、`domain::net::is_never_reachable`；P3 `CallEndpoint`。
+- Produces：
+  - domain `route::{PassthroughRoute { path, methods, include_subpath, builtin: bool }, resolve(routes: &[PassthroughRoute], method, path, builtin_first: bool) -> Resolution { Builtin, Configured(i), None }, warnings(...) -> Vec<RouteWarning>}`。规则：内置路由对同一 path 与任一重叠 method 已存在时配置项不生效并返回配置告警，不静默；配置项 path 落在内置通配前缀之内时配置项优先于该通配，引导配置 `[passthrough] builtin_routes_first` 默认 false；`methods` 缺省 GET、POST、PUT、DELETE、PATCH；`include_subpath` 同时匹配 `{path}` 与 `{path}/**`；热更新移除已不在注册表中的配置路由。
+  - **头策略（新增，设计 §8.18.9 只规定"凭证由网关注入，客户端的认证头被剥离"，其余见 OD-11）**：passthrough **不使用** P3 的 `is_never_forwarded` 作为底线（它会剥掉 `content-type`、`x-goog-*`、`x-amz-*`、`x-ms-*`，而 multipart 与签名类上游需要它们）。`headers::{request_headers(inbound: &[(String, String)], provider: &ProviderHeaderDecl, endpoint_allow: &BTreeSet<String>, injected: &[(String, SecretValue)]) -> Vec<(String, String)>, response_headers(upstream: &[(String, String)]) -> Vec<(String, String)>}`。请求侧：默认拒绝，只转发 provider 适配器声明的头（如 `anthropic-version`、`anthropic-beta`、`x-goog-*`、`x-amz-*`、`x-ms-*`、`accept`）加端点 `passthrough_endpoints.allowed_headers`，永不转发的客户端凭证与跳转类头（`authorization`、`x-api-key`、`api-key`、`proxy-authorization`、`cookie`、`x-forwarded-*`、`forwarded`、`via`、`host`、hop-by-hop）不能被 `allowed_headers` 放行；`content-type` 与 `content-length` 按请求体重新派生（multipart 保留 boundary 参数）；注入头最后写入并覆盖同名项。响应侧：剥离 `set-cookie`、hop-by-hop、`server`、`x-powered-by`，`content-length` 随流重算。
+  - `acl::{PassthroughRouteAcl { allowed: Option<BTreeSet<String>>, denied: BTreeSet<String> }, permits(acl: &PassthroughRouteAcl, endpoint_path: &str) -> bool}`；`to_gated_config(acl) -> GatedConfig`（P6 `GatedConfig::Routes` 的构造）只在 P6 Task 2 的 domain 类型已合入本分支时交付，否则 P4 不引用 P6 类型，由 P10 接线时补。设计 §8.18.7.3 写明 passthrough 的 key 级路由允许与禁止列表由本任务执行，故补齐：`api_keys` 列（Task 1）、domain 类型与匹配、`PassthroughEndpoint` 在授权步骤调用 `permits`（运行时热路径不调 `Gate`，见"与 P6 的接口点"）。
+  - app `PassthroughConfigService::{upsert, delete, list}`（管理 API 写入在 P10，测试以 `query!` 写 fixture 行，沿用 P2 D37 先例）；`PassthroughEndpoint: CallEndpoint`：请求体中的托管资源 id 经 `IdRewriter` 改写，目标 URL 经 `UrlPolicy` 与逐次解析后的 `check_ip`，不跟随重定向到内网，请求体默认 32 MiB 可按端点配置，流式转发，模型组可解析时用于授权与预算。`auth` 默认要求认证，`auth=none` 只允许 platform_admin 创建的全局端点，不得注入凭证，请求计入 `platform-system` team、只计 rpm 并按来源 IP 限流，组织级端点必须认证。资源作用域 `(passthrough, endpoint_id)` 与可解析时的 `model_group`。费用：`cost_per_request` 默认 0，上游自报用量优先，硬预算作用域下有 `cost_per_request` 且无解析器时上界即该值，有解析器时必须配置 `max_cost_per_request`，否则 `Unboundable`。
 
-- [ ] **Step 1: 写失败测试**：domain：`builtin_route_wins_on_same_path_and_overlapping_method_and_warns`、`configured_route_inside_builtin_wildcard_wins_unless_builtin_first`、`methods_default_and_include_subpath_matching`、`hot_update_removes_routes_not_in_registry`。app（真实 PG 与 Redis，本机目标见开放决策 OD-7）：`target_to_private_range_is_refused`（Review Focus 5，`10.0.0.0/8`、`169.254.169.254`、`fd00:ec2::254`、IPv4 映射 IPv6，改坏版本：只查字面量主机必须失败）、`hostname_resolving_to_private_address_is_refused_once_resolved`（解析一次，检查与连接同一结果）、`redirect_to_private_range_is_not_followed`、`client_auth_headers_never_reach_upstream`、`forwarded_and_hop_headers_are_stripped_even_if_admin_allowlisted`、`injected_credential_reaches_upstream_and_never_logs_or_debug`、`oversized_body_is_413`、`auth_none_is_platform_admin_only_and_ip_limited`、`org_endpoint_without_auth_is_a_config_error`、`managed_resource_ids_in_body_are_rewritten_both_ways`、`unresolvable_cost_under_hard_budget_is_unboundable_402`、`cost_per_request_default_zero_prefers_upstream_reported_usage`、`client_disconnect_mid_stream_settles_partial_and_drops_upstream`。
+- [ ] **Step 1: 写失败测试**：domain：`builtin_route_wins_on_same_path_and_overlapping_method_and_warns`、`configured_route_inside_builtin_wildcard_wins_unless_builtin_first`、`methods_default_and_include_subpath_matching`、`hot_update_removes_routes_not_in_registry`、`client_auth_headers_never_reach_upstream`（`authorization`、`x-api-key`、`cookie` 等）、`allowlisted_header_cannot_override_client_credential_floor`（`allowed_headers` 含 `authorization` 仍被剥离）、`provider_declared_signing_headers_pass_through`（`x-goog-*`、`x-amz-*`、`x-ms-*` 在声明的 provider 下保留，改坏版本：沿用 `is_never_forwarded` 必须失败）、`content_type_is_rederived_and_multipart_boundary_kept`、`set_cookie_and_hop_by_hop_response_headers_are_stripped`、`injected_credential_overrides_a_same_named_client_header`、`route_acl_denied_beats_allowed_and_empty_allowed_means_all`。app（真实 PG 与 Redis，本机目标见 OD-7）：`target_to_private_range_is_refused`（Review Focus 5，`10.0.0.0/8`、`169.254.169.254`、`fd00:ec2::254`、IPv4 映射 IPv6，改坏版本：只查字面量主机必须失败）、`hostname_resolving_to_private_address_is_refused_once_resolved`、`redirect_to_private_range_is_not_followed`、`injected_credential_reaches_upstream_and_never_logs_or_debug`、`oversized_body_is_413`、`auth_none_is_platform_admin_only_and_ip_limited`、`org_endpoint_without_auth_is_a_config_error`、`managed_resource_ids_in_body_are_rewritten_both_ways`、`key_with_denied_route_gets_403_and_allowed_route_passes`、`unresolvable_cost_under_hard_budget_is_unboundable_402`、`cost_per_request_default_zero_prefers_upstream_reported_usage`、`client_disconnect_mid_stream_settles_partial_and_drops_upstream`。
 - [ ] **Step 2: CP 红灯。**
-- [ ] **Step 3: 实现 domain `route`、repo、`PassthroughConfigService`、`PassthroughEndpoint` 与路由匹配接线**，JSONPath 库选型在此步写入提交正文（依据：维护活跃、无 unsafe、可限制表达式复杂度）。
+- [ ] **Step 3: 实现 domain `route`、`headers`、`acl`、repo、`PassthroughConfigService`、`PassthroughEndpoint` 与路由匹配接线。**
 - [ ] **Step 4: `xtask sqlx-prepare`，过滤测试** `cargo test --profile release-fast --test test_suite passthrough`，期望 PASS。
-- [ ] **Step 5: 提交** `feat(passthrough): http passthrough with route priority, egress policy and body limits`。
+- [ ] **Step 5: 提交** `feat(passthrough): http passthrough with route priority, header policy, egress policy and route acl`。
 
 ### Task 25: Passthrough 用量解析器与 provider batch 登记（§8.18.9 用量解析，A.2-g11 的 14 个 provider 处理器）
 
@@ -561,7 +630,7 @@
 - Test: `tests/test_suite/suite/domain/passthrough/usage.rs`、`tests/test_suite/suite/app/passthrough/usage.rs`
 
 **Interfaces:**
-- Consumes: Task 24、16。
+- Consumes: Task 24、16。JSONPath 库在本任务 Step 3 选型（候选 `serde_json_path`，依据：维护活跃、无 unsafe、可限制表达式复杂度），依据写入提交正文，Task 24 不依赖它。
 - Produces：`UsageParser`（trait，`fn applies(&self, method, path) -> bool`、`fn parse(&self, body: &ResponseBody) -> ParseResult { Authoritative(Usage) | Unparseable }`、`fn aggregate_stream(&self, chunks) -> ...`），按旧系统 `llm_provider_handlers/` 对等的 14 个注册项：anthropic、assembly、azure_speech、cohere、comprehend_medical、cursor、deepgram_listen、fal_ai、gemini、openai、tinyfish、transcribe、vertex_ai_live、vertex，**每个解析器的路径与字段在实现前由实现者逐个读参考源核实并把核实结论（源路径与行号）写入该解析器测试文件头注释**；可解析 A（流式按协议聚合，中断 P），不可解析按端点配置 `cost_per_request` 为 E，上游在错误响应中报告的费用同样采用；provider passthrough 中的 batch 创建（旧 anthropic、vertex 处理器写 batch 轮询表）经 Task 16 登记为 AsyncJob。配置定义端点的可选 JSONPath 解析器（对等旧 `jsonpath_extractor.py`）。`/langfuse/{endpoint}`、`/milvus`、`/vllm` 等无用量解析器的 provider 走 `cost_per_request`。
 
 - [ ] **Step 1: 写失败测试**：每个解析器各一条表驱动用例 `usage_parser_<provider>_extracts_tokens_or_units`（输入取自本项目录制的样本，样本缺失时用例 skip 并写 `skipped.tsv`，原因 `no recorded sample`，从不静默通过，live 欠账）、`unparseable_response_falls_back_to_cost_per_request_estimated`、`stream_interrupt_settles_partial_evidence`、`error_response_reported_cost_is_adopted`、`jsonpath_extractor_reads_configured_fields_and_rejects_deep_expressions`、`provider_batch_create_registers_async_job_with_inherited_owner`、`parser_mismatch_does_not_charge_more_than_declared_max_cost`。
@@ -595,14 +664,14 @@
 
 **Files:**
 - Create: `crates/server/src/p4_wiring.rs`
-- Modify: `crates/server/src/{startup.rs, config.rs, providers.rs}`、`crates/app/src/inference/services.rs`、`config/litellm.example.toml`、`crates/api-http/src/error.rs`、`crates/infra-telemetry/src/metrics.rs`
+- Modify: `crates/server/src/{startup.rs, config.rs, providers.rs}`、`crates/app/src/inference/services.rs`、`config/litellm.example.toml`、`crates/infra-telemetry/src/metrics.rs`
 - Test: `tests/test_suite/suite/server/p4_wiring.rs`
 
 **Interfaces:**
-- Consumes: Task 5–26 全部；P3 `PipelineServices`（加法式新增字段 `responses: Arc<dyn ResponseStore>`、`resources: Arc<ManagedResourceService>`、`jobs: Arc<AsyncJobService>`、`background: Arc<BackgroundExecutor>`）、P3 SIGTERM 排空与 `TaskTracker`。
-- Produces：配置键（新键的设计家园在 Task 29 回写，命名见开放决策 OD-9）`[responses] max_background_executions = 256, retention_default_days = 30, item_sweep_grace_hours = 24, ws_session_limit_seconds = 3600, background_event_batch_ms = 250, background_event_batch_size = 64`、`[realtime] max_session_minutes = 60, idle_minutes = 10, max_turn_window_minutes = 5, max_turns`、`[resources] cache_ttl_seconds = 30, reconcile_interval_minutes = 5`、`[jobs] poll_lease_minutes = 2`、`[passthrough] builtin_routes_first = false`、`[uploads]` 的 `BodyLimits` 表。后台任务注册：`ResponsesCleanup`（每小时）、`StorageMeter`（每日）、延迟 crypto-shred 的前置检查（托管资源已全部 `deleted` 或 `orphaned`，§8.18.6.7）为 leader 任务；`AsyncJobPoller`、`ManagedResourceReconcile`、background 恢复为每实例本地循环。启动校验：`billing.lease_ttl` 对 background 与 session 的续约周期仍满足 P3 D11 的 10 倍界，`pre_dispatch_bound` 不变。SIGTERM：停止接受 background 创建与新 WebSocket，在途 background 在 `shutdown_grace` 内继续，到期取消上游并按 `PartialEvidence` 结算，会话按"客户端断开"两行结算，作业与补偿循环在任务边界停止。指标：新增 `endpoint_family`（`EndpointFamily::name()` 封闭集）、`shape`（`call/session/resource/async_job`）、`state`（FSM 状态封闭集）标签，资源 id、response id、job id 永不入标签，未知值折为 `other`，`/metrics` 端点仍在 P8。
+- Consumes: Task 4b、5–26 全部；`PipelineServices<A>` 的新字段（`responses`、`background`、`resources`、`uploads`、`jobs`）已由首个需要它们的任务（7、9、12、13、16）添加，本任务**只装配、不新增字段**；P3 SIGTERM 排空与 `TaskTracker`；Task 9 的 `ExpiredOpHook` 挂点与 `BackgroundRecovery`、`CancelSweeper` 已存在，本任务只把它们注册进 `billing::recovery` 与启动流程，不创建新的恢复逻辑。
+- Produces：配置键（新键的设计家园在 Task 29 回写，命名见开放决策 OD-9）`[responses] max_background_executions = 256, retention_default_days = 30, item_sweep_grace_hours = 24, ws_session_limit_seconds = 3600, background_event_batch_ms = 250, background_event_batch_size = 64`、`[realtime] max_session_minutes = 60, idle_minutes = 10, max_turn_window_minutes = 5, max_turns = 1000`（0 表示不限，对应 domain `SessionLimits.max_turns: Option<u32>` 的 `None`，OD-6）、`[resources] cache_ttl_seconds = 30, reconcile_interval_minutes = 5`、`[jobs] poll_lease_minutes = 2`、`[passthrough] builtin_routes_first = false`、`[uploads]` 的 `BodyLimits` 表。后台任务注册：`ResponsesCleanup`（每小时）、`StorageMeter`（每日）、延迟 crypto-shred 的前置检查（托管资源已全部 `deleted` 或 `orphaned`，§8.18.6.7）为 leader 任务；`AsyncJobPoller`、`ManagedResourceReconcile`、background 恢复为每实例本地循环。启动校验：`billing.lease_ttl` 对 background 与 session 的续约周期仍满足 P3 D11 的 10 倍界，`pre_dispatch_bound` 不变。SIGTERM：停止接受 background 创建与新 WebSocket，在途 background 在 `shutdown_grace` 内继续，到期取消上游并按 `PartialEvidence` 结算，会话按"客户端断开"两行结算，作业与补偿循环在任务边界停止。指标：新增 `endpoint_family`（`EndpointFamily::name()` 封闭集）、`shape`（`call/session/resource/async_job`）、`state`（FSM 状态封闭集）标签，资源 id、response id、job id 永不入标签，未知值折为 `other`，`/metrics` 端点仍在 P8。
 
-- [ ] **Step 1: 写失败测试**：`p4_services_are_assembled_and_routes_respond`、`example_config_parses_with_new_sections`、`unknown_new_config_key_is_a_startup_error`、`lease_ttl_below_bound_for_background_renewal_exits_2`、`sigterm_cancels_background_after_grace_and_settles_partial`（Review Focus 2，复用 Task 9 的断言口径）、`sigterm_rejects_new_background_and_new_websocket`、`jobs_registered_with_expected_schedules_and_leadership`（poller 与 reconcile 不选主，cleanup 与 storage_meter 选主）、`metric_labels_for_p4_are_closed_sets`（响应 id 作为标签值被折叠为 `other`，改坏版本：自由文本入标签必须失败）、`p4_error_mappings_match_6_5_table`（`ResourceNotReady` 409、`JobNotCancellable` 409、`BackgroundRequiresStore` 400、`PreviousResponseNotCompleted` 400、`UnsupportedMediaType` 415、`SessionLimitReached` 走 WebSocket error 事件）。
+- [ ] **Step 1: 写失败测试**：`p4_services_are_assembled_and_routes_respond`、`example_config_parses_with_new_sections`、`unknown_new_config_key_is_a_startup_error`、`lease_ttl_below_bound_for_background_renewal_exits_2`、`sigterm_cancels_background_after_grace_and_settles_partial`（Review Focus 2，复用 Task 9 的断言口径）、`sigterm_rejects_new_background_and_new_websocket`、`jobs_registered_with_expected_schedules_and_leadership`（poller 与 reconcile 不选主，cleanup 与 storage_meter 选主）、`metric_labels_for_p4_are_closed_sets`（响应 id 作为标签值被折叠为 `other`，改坏版本：自由文本入标签必须失败）、`background_recovery_and_cancel_sweeper_are_registered_once`、`realtime_max_turns_zero_means_unlimited_and_default_is_1000`。错误映射的断言已在 Task 8，本任务不重复。
 - [ ] **Step 2: CP 红灯。**
 - [ ] **Step 3: 实现 `p4_wiring.rs`、配置与启动接线、指标标签。**
 - [ ] **Step 4: `cargo build --profile release-fast -p litellm-server` 后过滤测试** `cargo test --profile release-fast --test test_suite server::p4_wiring`，期望 PASS。
@@ -645,39 +714,44 @@
 
 ## 并行性说明
 
-**依赖顺序**：1 → {2、3 可与 1 并行（纯 protocol，不碰 DB）} → 4（依赖 2、3） → {5 → 6 → 7 → 8 → 9}（Responses 链）、{10 → 11}（Session，10 依赖 4，11 依赖 7）、{12 → 13、14、15}（Resource，12 依赖 1、4）、{16 → 17 → 18、19、20}（AsyncJob，16 依赖 6、12）、{21、22}（依赖 2、4、13）、23（依赖 P3 管道，建议在 7 之后）、{24 → 25、26}（24 依赖 12、13，25 依赖 16，26 依赖 10）→ 27（依赖全部代码任务）→ 28 → 29。
+**依赖顺序**（修订后）：1 → {2、3 可与 1 并行（纯 protocol，不碰 DB）} → 4（依赖 2、3）→ 4b → 5 → **6** → 7 → 8 → 9。Task 6 是账本骨架：Task 10（`settle_and_arm`、`arm` 改 `admission/mod.rs` 与 `ports/src/billing.rs`）、Task 12（追加 `SettleEffect::ActivateResource`）、Task 16（`accept_async`、`FinishAsyncJob`）、Task 17（`ReserveEnqueued`、`VerifyBatchBounds`、`ReleaseEnqueued`）都在 Task 6 之后，因此**没有任何任务只依赖 Task 4 就能先于 Task 6 改账本文件**。其余依赖：10 → 11（11 还依赖 7 的 `ResponsesEndpoint`）；12 → {13、14、15}；{6、12} → 16 → {17 → 18、19、20}；{2、4、13} → {21、22}，21b 依赖 7、10、11，21c 依赖 12–14、16、17、19，21d 依赖 19、21，21e 依赖 11、15、20、22；23 依赖 P3 管道且在 7 之后；{12、13} → 24 → {25（还依赖 16）、26（还依赖 10）}；全部代码任务 → 27 → 28 → 29。
+
+**账本与管道文件的串行门控（控制方按此顺序放行，同一时刻只有一个任务改动这些文件）**：`6 → 7 → 8 → 9 → 12 → 16 → 10 → 23`。其中 8、9 并入门控是因为它们改 `api-http/src/responses.rs`（7 创建，8 追加读侧，9 追加 cancel 与流式 GET）与 `inference/services.rs`；10 排在 16 之后是因为它与 16 都改 `ports/src/billing.rs` 与 `infra-postgres/src/billing/`。"D 轨 10 与 A 轨无共享文件"的说法作废：10 改 `admission/mod.rs`、`inference/{mod.rs, services.rs}`，与 6、7、9 共享。
 
 **可并行的轨道**（不同文件与 crate，每条轨道一个 worktree，编译仍串行，共用一把 `lockf` 锁）：
 
 | 轨道 | 任务 | 说明 |
 |---|---|---|
-| A 状态链 | 5、6、7、8、9 | Responses，内部严格串行 |
-| B 资源链 | 12、13、14、15 | 12 完成后 13、14、15 之间只共享 `api-http/src/resources.rs` 的路由注册行（加法式），可并行 |
-| C 作业链 | 16、17、18、19、20 | 16 依赖 6（共享 `billing/settle.rs`）与 12，之后 17、19、20 可并行，18 在 17 之后 |
-| D 会话 | 10、11 | 10 与 A 轨无共享文件，11 依赖 7 的 `ResponsesEndpoint` |
-| E 媒体与原生族 | 21、22 | 只依赖 2、4、13（multipart），与 A、C 无共享文件 |
-| F Passthrough | 24、25、26 | 24 依赖 12 的 `IdRewriter` 与 13 的 `BodyLimits`，25 依赖 16，26 依赖 10 |
+| 门控链 | 6、7、8、9、12、16、10、23 | 严格按上面的顺序串行 |
+| 前置 | 1、2、3、4、4b、5 | 1 先合入，2、3 与之并行，4b 只改 `domain/router/policy.rs`，与门控链无冲突 |
+| B 资源 | 13、14、15 | 12 合入后，三者之间只共享 `api-http/src/resources.rs` 的路由注册行（加法式），可并行 |
+| C 作业 | 17、19、20 | 16 合入后可并行，18 在 17 之后 |
+| E 媒体与原生族 | 21、22 | 只依赖 2、4、13，与门控链无共享文件（`api-http/src/inference.rs` 为加法式路由行） |
+| 适配器 | 21b、21c、21d、21e | 各自新建适配器文件，`lib.rs` 加法式注册，互不冲突，依赖各自端点任务 |
+| F Passthrough | 24、25、26 | 24 依赖 12 的 `IdRewriter`、13 的 `BodyLimits` 与 `UploadSource` |
 
-**会冲突的共享文件**（只允许加法式合并：只加 `mod`、`pub use`、路由行、members、依赖行，按 P1 流程机械合并后跑一次加锁的 `cargo check`）：
+**会冲突的共享文件**（"加法式"指只加 `mod`、`pub use`、路由行、members、依赖行、`PipelineServices` 字段，按 P1 流程机械合并后跑一次加锁的 `cargo check`）：
 
-- `tests/test_suite/suite/app/mod.rs`、`tests/test_suite/suite/main.rs`、`tests/test_suite/Cargo.toml`：全部任务。
-- `crates/app/src/inference/{mod.rs, services.rs}`：5、7、9、10、12、16、21–24、27 都加字段或 `mod`，字段加法式追加。
-- `crates/app/src/inference/rig.rs`（测试 rig，`tests/test_suite/suite/app/inference/rig.rs`）：6、7、9、10、12、16、23 会改装配，**同一时刻只允许一个任务改动**，由控制方按"6 → 7 → 12 → 16 → 10 → 23"顺序门控。
-- `crates/app/src/inference/{pipeline.rs, attempt.rs, settle.rs, stream.rs}`：6（settle 签名）、7（钩子）、12（资源引用集）、23（附属计划）为**非加法改动**，必须串行，顺序 6 → 7 → 12 → 23。
+- `tests/test_suite/suite/app/mod.rs`、`tests/test_suite/suite/main.rs`、`tests/test_suite/Cargo.toml`：全部任务，加法式。
+- `crates/app/src/inference/{mod.rs, services.rs}`：7（`responses` 与三个 `CallEndpoint` 钩子）、9（`background`）、10（会话导出）、12（`resources`）、13（`uploads`）、16（`jobs`）、21–23 加字段或 `mod`。**`PipelineServices<A>` 的新字段由首个需要它的任务添加，Task 27 只装配不新增**。
+- `tests/test_suite/suite/app/inference/rig.rs`：6、7、9、10、12、16、23 会改装配，同一时刻只允许一个任务改动，顺序同门控链。
+- `crates/app/src/inference/{pipeline.rs, attempt.rs, settle.rs, stream.rs}`：6（effects 经 `Ticket` 收集）、7（钩子）、12（资源引用集）、23（附属计划）为**非加法改动**，严格串行。
+- `crates/app/src/admission/mod.rs`：6、10、17 非加法改动，顺序 6 → 10 → 17（17 在 16 之后）。
+- `crates/ports/src/{billing.rs, limits.rs}`、`crates/infra-postgres/src/billing/`：6、10、12、16、17 非加法改动，顺序 6 → 12 → 16 → 10 → 17。
 - `crates/app/src/router/{mod.rs, candidates.rs}`：只有 12 改动，但 P6 与 P8 也会改，合入前先 rebase。
-- `crates/ports/src/{lib.rs, provider.rs, billing.rs}`：4（provider）、6、12、16（billing）非加法的是 `billing.rs` 的 `SettlementBatch` 与 `SettleEffect`，顺序 6 → 12 → 16。
-- `crates/infra-postgres/src/billing/settle.rs`：6 与 16 串行。
+- `crates/app/src/billing/recovery.rs`：只有 9 改动（`ExpiredOpHook` 挂点）。
+- `crates/domain/src/limits/scope.rs`（`ScopeKind`）：只有 17 改动，所有穷尽 match 同步。
 - `scripts/schema.sql`、`.sqlx/`：只有 Task 1，合入后其余任务只用不改，若后续任务确需改 DDL，先停下报告，单独 `chore(db)` 提交并重新 `sqlx-prepare`。
-- `Cargo.lock`、根 `Cargo.toml`：10（ws）、13（multer）、24（JSONPath）各加依赖，按加法合并后重新生成 lock，冲突取并集。
+- `Cargo.lock`、根 `Cargo.toml`：10（ws）、13（multer）、25（JSONPath）各加依赖，按加法合并后重新生成 lock，冲突取并集。
 - `crates/server/src/{startup.rs, config.rs, providers.rs}`：只有 27 改动，各任务在自己的模块暴露装配函数，不提前改 server。
 
-**依赖录制与 live 的任务**（用例照常编写并通过编译，环境缺失按 E-LIVE-1 skip，验收行保持"实现中"）：Task 7（Responses 上游线格式）、9（background 上游流）、10 与 11（OpenAI Realtime、Gemini Live 真实会话）、17、19（batch、fine-tune、video 真实计费条款）、20（assistants、eval 真实 usage）、21、22（媒体与 Gemini 真实字节）、25（14 个 passthrough 解析器的真实样本）、26。**可用本机类型化桩与 FaultProxy 完整覆盖的部分**：全部状态机、归属与 404、围栏、预占与结算算术、事务次数、限额、SSRF、头剥离、补偿与重试、协议错误映射、停机行为。
+**依赖录制与 live 的任务**（用例照常编写并通过编译，环境缺失按 E-LIVE-1 skip，验收行保持"实现中"）：Task 7（Responses 上游线格式）、9（background 上游流）、10 与 11（OpenAI Realtime、Gemini Live 真实会话）、17、19（batch、fine-tune、video 真实计费条款）、20（assistants、eval 真实 usage）、21、22（媒体与 Gemini 真实字节）、21b–21e（全部适配器的响应解析）、25（14 个 passthrough 解析器的真实样本）、26。**可用本机类型化桩与 FaultProxy 完整覆盖的部分**：全部状态机、归属与 404、围栏、预占与结算算术、事务次数、限额、SSRF、头策略、补偿与重试、协议错误映射、停机行为、适配器的请求构造。
 
 ## 与 P6 的接口点（授权门控 `FeatureId`）
 
 | 位置 | FeatureId | P4 的做法 | P6 或后续阶段的做法 |
 |---|---|---|---|
-| passthrough 的 key 级路由允许与禁止列表（`allowed_passthrough_routes`、`denied_passthrough_routes`） | `passthrough_route_acl`（`deny_new_config`，允许列表的扩大也属扩大写入，设计 §8.17.4 表 C） | Task 24 在 `PassthroughRouteAcl` 的 domain 类型与匹配函数中执行**已存在**的配置，运行时热路径**不调用** `Gate`（未授权只拒绝新增与扩大，已存在配置继续生效） | 写入门控在 P10 管理 API 经 P6 的 `Gate::check_write(actor, FeatureId::PassthroughRouteAcl, before, after, object)`，P4 导出 `GatedConfig::Routes` 的构造函数供 P10 与 `GatedConfigSource`（授权状态求值读取现存配置）使用 |
+| passthrough 的 key 级路由允许与禁止列表（`allowed_passthrough_routes`、`denied_passthrough_routes`） | `passthrough_route_acl`（`deny_new_config`，允许列表的扩大也属扩大写入，设计 §8.17.4 表 C） | Task 24 在 `PassthroughRouteAcl` 的 domain 类型与匹配函数中执行**已存在**的配置，运行时热路径**不调用** `Gate`（未授权只拒绝新增与扩大，已存在配置继续生效） | 写入门控在 P10 管理 API 经 P6 的 `Gate::check_write(actor, FeatureId::PassthroughRouteAcl, before, after, object)`，P4 的 `api_keys.allowed_passthrough_routes/denied_passthrough_routes` 列与 `PassthroughRouteAcl` 就绪，`GatedConfig::Routes` 的构造（P6 已有类型）在 P10 或 P6 类型合入后由 `acl::to_gated_config` 提供给 P10 与 `GatedConfigSource`（授权状态求值读取现存配置）|
 | fine-tuning、files、batches、responses、vector stores、assistants、containers、evals、skills、realtime | 无（§8.17.2 核心，不受控） | Task 19 的 `fine_tune_is_not_license_gated` 守住"不沿用旧 premium 门槛" | 无 |
 | 请求体上限的上调（`BodyLimits` 由 platform_admin 上调） | 无（RBAC，不是 FeatureId） | Task 13 只做权限检查 | 无 |
 | `auth=none` 的全局 passthrough 端点 | 无（platform_admin 权限） | Task 24 | 无 |
@@ -690,7 +764,7 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 
 | # | 事项 | 影响任务 | 推荐与理由 |
 |---|---|---|---|
-| OD-1 **[设计方已定：采纳推荐]** | P4 由哪些 provider 适配器实现新端口。设计 §8.18.3 只给端口与规则，A.2 说"provider 覆盖由 P5 补全"，但没有指定 P4 的参考实现 | 4、7、10、15、17、19–22 | 推荐：P4 在 `infra-providers-openai`（OpenAI 与 Azure OpenAI 线格式）实现全部 OpenAI 系端口（responses、realtime、images、audio、moderations、files、batches、fine-tuning、vector stores、assistants、containers、evals、video），`infra-providers-google` 只实现 generateContent、interactions 与 Live，`infra-providers-anthropic` 只实现 skills。理由：这些是线格式的参考实现，P5 的兼容家族可复用同一 spec 引擎，且没有适配器就无法端到端验证。代价：这些适配器的真实字节验收是 live 欠账 |
+| OD-1 **[设计方已定：采纳推荐]** | P4 由哪些 provider 适配器实现新端口。设计 §8.18.3 只给端口与规则，A.2 说"provider 覆盖由 P5 补全"，但没有指定 P4 的参考实现 | 4、21b–21e | 推荐：P4 在 `infra-providers-openai`（OpenAI 与 Azure OpenAI 线格式）实现全部 OpenAI 系端口（responses、realtime、images、audio、moderations、files、batches、fine-tuning、vector stores、assistants、containers、evals、video），`infra-providers-google` 只实现 generateContent、interactions 与 Live，`infra-providers-anthropic` 只实现 skills。理由：这些是线格式的参考实现，P5 的兼容家族可复用同一 spec 引擎，且没有适配器就无法端到端验证。代价：这些适配器的真实字节验收是 live 欠账。计划审查修订：代码核对显示三个 provider crate 的 `lib.rs` 各只有 3 行，现有 Responses 适配器在 `infra-providers-compat`，所以这是新写约 13 个适配器端口，已拆成 Task 21b–21e 并单独估算，每个适配器只验证请求构造，响应解析与计费真实性是 live 欠账 |
 | OD-2 **[设计方已定：推迟，三条路由不入 P4，附录 A 保持待核实，设计方补写后单独立项]** | A.2-g02 列出的 `/cursor/chat/completions`、`/cursor/models`、`/cursor/v1/models` 三条路由，§8.18 与 §8.23 都没有设计它们的语义 | 8（或新增任务） | 推荐：设计方在 P4 执行前补写一小节（依据参考源 `response_api_endpoints/endpoints.py` 的 cursor 处理）。在补写前这三行在附录 A 保持"待核实"，本计划不含对应任务。理由：不得自行发明协议行为 |
 | OD-3 **[设计方已定：采纳推荐]** | §7.5.4 的 SystemOne ↔ Decisions 桥接及其 golden 表（逐字移植自 `litellm/decisions/call.py`，§8.23.3），以及 A.2-g11 的 `/bespoke/v1/systemone`、`/eu_jev/v1/systemone`、`/laya/v1/systemone` 三条透传 | 21、24 | 推荐：整体移到 P9（与 §8.23.3 Decisions 端点同阶段），P4 只实现 `audio_speech → chat`。理由：桥接的消费者与 golden 数据来源都在 §8.23.3，P4 无法独立验收。路线图对照表中 §7.5.4 行需同步注明拆分 |
 | OD-4 **[设计方已定：采纳推荐]** | `store_policy` 的持久化形态。§8.15 只给语义（`honor`、`force_false`、缩短保留期上限），§9 数据模型没有列 | 1、5、7 | 推荐：`teams.store_policy jsonb`，形如 `{"mode":"honor"|"force_false","max_retention_days":N}`，NULL 等价于 `honor` 加默认 30 天，由 domain `StorePolicy` 类型读写（`deny_unknown_fields`），管理 API 写入在 P10。理由：与 P3 D27 的 jsonb 加 domain 类型先例一致 |
@@ -699,6 +773,11 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 | OD-7 **[设计方已定：采纳推荐]** | Task 24 的出站安全用例需要一个本机目标。回环地址被 `UrlPolicy` 拒绝，P3 Task 30 的做法是 platform_admin 放行的全局 deployment 指向 `ReplayUpstream` 回环地址。是否允许 test-suite 内一个只回显收到的方法、头、体的 `EchoUpstream`（不模拟任何 provider 业务响应）作为 passthrough 的本机目标 | 24、26 | 推荐：允许，限定在 `tests/test_suite/src/`，不得返回任何 provider 形态的 JSON。理由：passthrough 的断言对象是网关对头、体、目标的处理，不是 provider 行为，D2 禁止的是伪造 provider 业务响应 |
 | OD-8 **[设计方已定：采纳推荐]** | E-LIVE-1 窄例外（类型化桩）是否延伸到新端口（`StubResponses`、`StubRealtime`、`StubJobs`）。P3 的例外原文只覆盖 `StubChat` 与流式桩 | 全部 | 推荐：延伸，限定"用例给定 usage 数字，只验证结算算术与控制流，不验证 provider 线格式，不替代真实录制回放"，每个任务报告列出由桩承担的断言名。理由：没有任何 provider 凭证与 Ollama，否则 P4 的状态机与计费路径无法在本机验证 |
 | OD-9 **[设计方已定：采纳推荐]** | 新配置键的命名与设计家园（设计只给了 `max_background_executions` 默认 256、`responses_websocket_session_limit_seconds` 的旧名与范围 60–7200 默认 3600、realtime 总时长 60 分钟与 idle 10 分钟、`max_turn_window` 5 分钟、`shutdown_grace`），§8.12 与 §8.18 没有给键名 | 27、29 | 推荐：采用 Task 27 列出的分节命名，沿用 P3 `[inference]`、`[router]` 的小节风格，Task 29 回写 §8.12 配置表。理由：先有统一命名再回写，避免各任务各自命名 |
+| OD-10 **[待设计方决定]**（计划审查新增） | §8.18.4.3 要求被拒的 WebSocket `response.create` 帧写 `UsageEvent status=rejected` 金额 0，但 `spend_events.status` 的 CHECK 只有 `settled`、`resolved`，且每行要求 `operation_id NOT NULL`，被拒帧没有 operation | 11 | 推荐：被拒帧写 `audit_log` 一行（`action = ws_frame_rejected`，`details` 含 request_id、帧序号、原因、amount 0），由新增的 `AuditSink` 写入，Task 29 回写设计该句。备选：放宽 `spend_events`（`status` 加 `rejected`、`operation_id` 可空）并改 rollup 过滤，改动面大且与"账本行必有 operation"的不变量冲突。理由：被拒帧不产生任何费用事实，不应进入账本 |
+| OD-11 **[待设计方决定]**（计划审查新增） | §8.18.9 只规定"凭证由网关注入，客户端的认证头被剥离"。P3 的 `is_never_forwarded` 会剥掉 `content-type`、`x-goog-*`、`x-amz-*`、`x-ms-*`，而 multipart 与签名类上游需要它们，不能作为 passthrough 的底线 | 24 | 推荐：passthrough 用独立的头策略（Task 24 `domain::passthrough::headers`）：请求侧默认拒绝，只转发适配器声明的头加端点 `allowed_headers`，永不转发客户端凭证、转发链与 hop-by-hop 头，`content-type` 与 `content-length` 按体重新派生，响应侧剥离 `set-cookie` 与 hop-by-hop。理由：满足设计的"客户端认证头被剥离"，又不破坏签名与 multipart |
+| OD-12 **[待设计方决定]**（计划审查新增） | §8.18.3 D 表写网关执行 batch"创建时一个准入事务批量预占"，上限 50,000 行时单事务过大。embeddings 的 2+1 事务口径只覆盖 2048 个 part | 18 | 推荐：`executed_batch_shard` 默认 1000 行一个准入事务，全部分片串行准入，任一分片失败则回收此前分片，客户端仍见全有或全无，同分片已终态 part 合并结算。理由：保持有界事务大小与原子可见性 |
+| OD-13 **[待设计方决定]**（计划审查新增） | §8.18.6.4 与 §10 写"读取 `batch_input_bounds` 可与准入事务合并为事务内首个查询"，但金额上界是准入的输入，不能由准入事务产出 | 17 | 推荐：创建前做一次只读查询取得 bounds 与 `bounds_digest` 并据此算上界，准入事务内以 `AdmitEffect::VerifyBatchBounds` 复核该行未变（防文件被删或重算），提交次数不变。Task 29 回写设计该句 |
+| OD-14 **[待设计方决定]**（计划审查新增） | Realtime 每个回合的 Redis tpm、tpd 是否逐回合预占。§8.18.5.1 只写建立时 rpm 计 1 与并发 1，回合的限流口径未写 | 10 | 推荐：逐回合按 `turn_bound` 的输入输出 token 上界计入 tpm、tpd，回合结束按实际校正，与 Call 形态一致，rpm 与并发只在建立时计一次。理由：长会话不应绕过 tpm 与 tpd 限额 |
 
 ## 设计 ↔ 计划对照表
 
@@ -718,7 +797,7 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 | §8.15 段 3 | `response_items` 去重与 mark-and-sweep | 5、8 |
 | §8.15 段 4 | 来源记录 `origin_deployment_id` 与连续性域 | 7 |
 | §8.15 段 5 | `store_policy`、depth、展开大小与 token 上限、instructions 不继承 | 5、7、OD-4 |
-| §8.15 段 6 | 两层校验与统一 404、ServiceAccount、team_admin、`previous_response_not_completed`、生成中资源、并发删除边界 | 5、7、8 |
+| §8.15 段 6 | 两层校验与统一 404、ServiceAccount、team_admin、`previous_response_not_completed`、生成中资源、并发删除边界 | 5、6、7、8 |
 | §8.15 段 7 | 与结算同一 PG 事务提交，uncertain 时单独持久化终态，插件拒绝内容不入正文 | 6、7 |
 | §8.15 段 8 | DELETE 软删、保留期、读取检查 `expires_at`、后台清理、不复活 | 6、8 |
 | §8.15 段 9 | opaque 状态不可跨 provider，缓存仅限无状态文本 | 7 |
@@ -726,19 +805,19 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 | §8.15 段 11 | 来源编码 AEAD 防伪造 | P3 已落地，7 消费 |
 | §8.18.0 事实表 | 各行作为输入逐行落到下列任务 | 见 §8.18.1–§8.18.9 各行 |
 | §8.18.1 四种形态与共享服务 | `PipelineServices`、`AdmissionBatch`、`BillingService` 四形态 trait | 4、6、7、10、12、16、27 |
-| §8.18.1 provider 端口 | 端口列表与 `ProviderPorts` | 4 |
+| §8.18.1 provider 端口 | 端口列表与 `ProviderPorts` | 4、4b、21b–21e |
 | §8.18.2 能力级路由 | 端点能力、目录 mode、托管资源 active 绑定、一跳桥接 | 12、21 |
 | §8.18.2 请求体上限与 multipart 流式 | 上限表、`multer`、tee、64 KiB 字段 | 13 |
-| §8.18.2 错误映射 | 新增错误的 §6.5 映射 | 8、11、27 |
+| §8.18.2 错误映射 | 新增错误的 §6.5 映射 | 8、11 |
 | §8.18.3 A 表 | text_completion、embeddings 已在 P3，其余各族 | 21、22、14（vector store search）、7（compact、input_tokens 见 8） |
-| §8.18.3 A 表 realtime HTTP 辅助与 `/calls` | client_secrets、transcription_sessions、webrtc | 11 |
+| §8.18.3 A 表 realtime HTTP 辅助与 `/calls` | client_secrets、transcription_sessions、webrtc | 4b、11 |
 | §8.18.3 A 表 RAG query、RAG ingest、search | 归 P9（路线图 A.2-g07） | 不在 P4 |
 | §8.18.3 B 表 | realtime、Gemini Live、WebSocket responses、WebSocket passthrough | 10、11、26 |
 | §8.18.3 C 表 | files、vector stores、vector store files、assistants 族、containers、evals、skills、作业类查询 | 13、14、15、16 |
 | §8.18.3 D 表 | batches 两种、fine-tuning、video、eval runs、assistants runs、interactions background | 17、18、19、20 |
 | §8.18.4.1 | background | 9 |
 | §8.18.4.2 | input_items | 8 |
-| §8.18.4.3 | WebSocket `/v1/responses` | 11 |
+| §8.18.4.3 | WebSocket `/v1/responses` | 11（被拒帧写 audit，OD-10） |
 | §8.18.4.4 | compact | 8 |
 | §8.18.4.5 | 状态补充 queued、cancelled | 3、9 |
 | §8.18.4.6 | conversation | 8 |
@@ -747,11 +826,12 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 | §8.18.6.4 | batch 上传时计算上界 | 13、17 |
 | §8.18.6.5–§8.18.6.7 | 取消、时限、级联规则 | 16（级联规则中 team 与 deployment 删除的拒绝由 P2 `CascadeConflict` 已有用例，Task 16 补 `async_pending` 引用的断言） |
 | §8.18.7.1–§8.18.7.4 | 数据、状态机、1:N 引用与路由、所有权 | 1、12、13 |
+| §8.18.7.3 末段 | `PassthroughRouteAcl` 的 key 级路由允许与禁止列表由 passthrough 执行 | 1、24 |
 | §8.18.7.5 | 存储时长计量 | 14 |
 | §8.18.8 | 附属子调用 | 23 |
-| §8.18.9 | provider passthrough、用量解析、费用上界、配置端点、`auth`、匹配优先级、资源作用域 | 24、25、26 |
+| §8.18.9 | provider passthrough、用量解析、费用上界、配置端点、`auth`、匹配优先级、资源作用域 | 24、25、26（头策略 OD-11） |
 | §8.23.11 | Response polling（取代旧 `polling_via_cache`） | 9、29（附录记"由 §8.18.4.1 取代"） |
-| §6.5 新增错误 | 映射表 | 8、11、27 |
+| §6.5 新增错误 | 映射表 | 8、11 |
 | §9 本阶段表 | responses、response_items、response_events、provider_conversations、managed_resources(+bindings)、async_jobs、batch_input_bounds、passthrough_endpoints | 1 |
 | §10 事务次数表 | Responses background、Session、AsyncJob、Resource 行 | 9、10、16、12、13（各任务的提交次数断言）、28 |
 | §11 P4 行 | 缓存不同 ID、incomplete/failed、旧 id 404、ServiceAccount、非创建者 404、realtime、background、异步作业、托管资源、embeddings fan-out | 7、8、9、10、12、16、28 |
@@ -765,7 +845,7 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 | A.2-g10 | `/utils/*` 四条 | 22 |
 | A.2-g11 | Passthrough 44 条（除 systemone 三条见 OD-3） | 24、25、26 |
 | A.3.3 hook 行 | responses_id_security、managed_files、managed_vector_stores、batch_rate_limiter、batch_enqueued_tokens | 5、7、12、14、17 |
-| A.3.3.1 D-BT1、D-BT2 | batch 的 tpd 预占与 enqueued tokens 释放 | 17 |
+| A.3.3.1 D-BT1、D-BT2 | batch 的 tpd 预占与 enqueued tokens 释放 | 17（含补建 `ScopeKind::EnqueuedTokens`，P2 并未交付） |
 | A.4.1 | `/v1/utils/*` 端点 | 22 |
 | 路线图 P0-R 转来 | `failed_job_billing = charged|free` | 19 |
 | 路线图后台任务归属 | Responses 清理、异步作业轮询、托管资源补偿、存储计量、延迟 crypto-shred 前置 | 8、16、12、14、27 |
@@ -781,31 +861,33 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 | 2 | §8.18.3 A 表协议列，A.2-g01/g04/g05/g10 |
 | 3 | §8.18.3 B、C、D 表与 §8.18.4、§8.18.4.5 |
 | 4 | §8.18.1 provider 端口段与形态二至四 trait |
+| 4b | §7.4.7 收窄规则，§8.18.3 A 表 `/calls` 的 `webrtc_allowed`、`max_call_seconds`，§8.18.4.4 compact 声明，§8.18.4.6 conversation 声明，§8.18.5.3 `max_response_output_tokens`，§8.18.3 D 表 agent 费用上界与 `failed_job_billing`（P0-R 转来） |
 | 5 | §8.15 段 2、3、6、8，§8.18.4 的存储部分 |
-| 6 | §8.15 段 7，§4.2 第 8 步，§8.18.1 `BillingService::settle` |
+| 6 | §8.15 段 6 的删除并发边界与段 7，§4.2 第 5、8 步，§8.18.1 `BillingService::{admit, settle}` 的 effects，§8.18.4.1 queued 行与准入同事务 |
 | 7 | §8.15 段 1、2、4、5、6、7、9、10，§4.3 |
 | 8 | §8.15 段 6、8，§8.18.4.2、§8.18.4.4、§8.18.4.6，§6.5 |
-| 9 | §8.18.4.1，§8.23.11，§10 background 行，§11 background 行 |
-| 10 | §8.18.5，§4.2 Session，§10 Session 表，§11 realtime 行 |
+| 9 | §8.18.4.1（含执行者丢失与取消无响应的恢复钩子），§8.23.11，§10 background 行，§11 background 行 |
+| 10 | §8.18.5 与 §8.18.5.4 七行结算表，§4.2 Session，§10 Session 表（含 `settle_and_arm` 单事务），§11 realtime 行，OD-6、OD-14 |
 | 11 | §8.18.3 B 表与 A 表 realtime 行，§8.18.4.3，`/calls` 说明，§8.18.2 帧上限，§6.5 SessionLimitReached |
 | 12 | §8.18.7.1–§8.18.7.4，§8.18.2 能力级路由，§11 托管文件行 |
 | 13 | §8.18.2 上限表与 multipart，§8.18.6.4，§8.18.3 C 表 files，A.2-g06 |
 | 14 | §8.18.3 C 表 vector stores，§8.18.7.5，A.2-g07 |
 | 15 | §8.18.3 C 表 assistants、containers、evals、skills，A.2-g08 |
 | 16 | §8.18.6.1–§8.18.6.3、§8.18.6.5–§8.18.6.7，§10 AsyncJob 行，§11 异步作业行 |
-| 17 | §8.18.3 D 表 batches，§8.18.6.4，A.3.3.1 D-BT1、D-BT2，A.3.3 batch hook |
+| 17 | §8.18.3 D 表 batches，§8.18.6.4（OD-13），A.3.3.1 D-BT1、D-BT2（含补建 `EnqueuedTokens` 作用域），A.3.3 batch hook |
 | 18 | §8.18.3 D 表 batches（网关执行），§8.18.0 网关自执行行 |
 | 19 | §8.18.3 D 表 fine-tuning、video，路线图 P0-R 转来项 |
 | 20 | §8.18.3 D 表 eval runs、assistants runs、interactions background，A.2-g04 interactions |
 | 21 | §8.18.3 A 表媒体族，§7.5.4，A.2-g01/g05 |
+| 21b、21c、21d、21e | OD-1 的 openai、azure、google、anthropic 参考适配器（realtime、files、batches、fine-tuning、vector stores、images、audio、moderations、video、assistants、containers、evals、generateContent、Live、skills），§8.18.1 provider 端口段 |
 | 22 | §8.18.3 A 表 generateContent、countTokens，A.2-g04、g10，A.4.1 |
 | 23 | §8.18.8，§8.18.1 `AdmissionBatch` 与 `OperationSpec` |
-| 24 | §8.18.9 前五条，§8.18.2 上限，§5.2 出站策略，A.2-g11 |
+| 24 | §8.18.9 前五条与头策略（OD-11），§8.18.7.3 末段 `PassthroughRouteAcl`，§8.18.2 上限，§5.2 出站策略，A.2-g11 |
 | 25 | §8.18.9 用量解析与 batch 登记，A.2-g11 |
 | 26 | §8.18.1 Session 表末行，§8.18.3 B 表末行，A.2-g11 ws 路由 |
-| 27 | §4.1 SIGTERM，§8.12，§8.16 P4 行，§8.9 基数约束，§6.5，OD-9 |
+| 27 | §4.1 SIGTERM，§8.12，§8.16 P4 行，§8.9 基数约束，OD-6、OD-9（只装配，不新增字段与恢复逻辑） |
 | 28 | §11 P4 行与协议一致性，§10 embeddings 事务行，路线图 E-T31-2 ③ |
-| 29 | §14 ADR，路线图退出条件与 live 欠账，附录 A.2/A.3 状态，OD-4/5/6/9 回写 |
+| 29 | §14 ADR，路线图退出条件与 live 欠账，附录 A.2/A.3 状态，OD-4/5/6/9/10/13 回写，路线图与设计 A.3.3.1 对 P2 `enqueued_tokens` 的更正 |
 
 ### 核对范围与结论
 
@@ -816,3 +898,11 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 **与实际代码的一处偏差记录**：派发说明称"四种管道形态在 P3 已有"。核对代码，P3 只落地了 Call 形态（`CallPipeline<E: CallEndpoint>`、`PipelineServices`），`SessionEndpoint`、`ResourceEndpoint`、`JobEndpoint`、`ManagedResourceService`、`AsyncJobService`、`accept_async` 与 `SettleEffect` 均不存在，仅 P0 的四个状态机（`ResponseState`、`SessionState`、`ResourceState`、`AsyncJobState`）与 operation 的 async_pending 迁移已在 domain。本计划按实际代码起草，Task 4、6、10、12、16 补齐这些骨架。`billing_operations` 已含 `response_saved`、`async_job_id`、`session_id` 三列（P2 预留），Task 1 不重复添加。
 
 **writing-plans 自审**：（1）覆盖：对照表无空行。（2）步骤：每步一个可检查动作，签名与测试名已定，未写函数体。（3）类型一致：`Access`（Task 5）被 Task 12 复用，`SettleEffect` 在 Task 6 建立、Task 12 与 16 追加，`settle` 只有一个签名，`CallEndpoint` 钩子在 Task 7 定义、Task 9 与 12 消费。（4）Review Focus 五条均在所属任务 Step 1 有对应测试名。（5）比例：设计中 P4 直接范围约 600 行密集条文，本计划含两张对照表与开放决策，代码块只有目录树，无函数体。
+
+### 匹配性审查与修订记录（2026-11-05，设计 ↔ 计划审查后修订）
+
+审查结论为"需修订后启动"，本次修订逐条先对照真实代码再改，任务数由 29 变为 34（新增 Task 4b 与 Task 21b、21c、21d、21e，Task 21b–21e 合写在同一节、各自独立评审与提交）。对照表已同步更新：正向表新增 `§8.18.7.3 末段` 行并调整 §8.15 段 6、§8.18.1 provider 端口、§6.5 与 §8.18.2 错误映射（只归 Task 8 与 Task 11）、A.3.3.1 的 D-BT 行，反向表新增 4b、21b–21e 并改写 6、9、10、17、24、27、29 的追溯。修订后双向仍一一对应，无遗漏无超范围。
+
+已落实的修订（括号为审查编号）：(1) Task 6 同时引入 `AdmitEffect` 与 `SettleEffect`，父资源 `FOR SHARE` 与 queued 行进准入事务，Task 7、9、17 改走该入口。(2) Task 6、7、10 的 Interfaces 按真实签名重写：`CallEndpoint` 的静态钩子、`CallPipeline<E, A>`、`domain::authz::Role`、`BillingEvent::SettleNotInvoked`、`CallPlan.ops` 与 Task 23 的关系、Task 7 是新建端点与路由。（3）Task 10 增加 `settle_and_arm` 与 `arm`，补 ports 与 infra 文件和 `sqlx-prepare`。(4) Task 1 补 `billing_operations.response_id`、`enqueued_token_reservations`、`managed_resources.internal_id` 与 `async_jobs.internal_id`（解决 uuid 与 text 的取舍，账本用内部 uuid）、`api_keys` 的 passthrough 路由列；核实 `ScopeKind` 确无 `EnqueuedTokens`，Task 17 补 `ScopeKind`、`ReserveEnqueued`、`ReleaseEnqueued`、Redis 整批计入；被拒帧改写 audit（OD-10）。(5) Task 9 补 `ExpiredOpHook`、`BackgroundRecovery`、`CancelSweeper` 与测试。(6) 路由归属：创建归 Task 7，cancel 与流式 GET 归 Task 9。(7) Task 24 改用独立头策略（OD-11）。(8) Task 4b 统一扩展 `DeploymentParams`，Task 4 不再把 webrtc 放进 `Capabilities`。(9) Task 24 补 `PassthroughRouteAcl`。(10) Task 13 的流式接口移到 `ports::upload`。Task 6 的迁移范围按 `grep` 门禁写全，并选定"effects 随 `Ticket` 携带、`settle` 签名不变"以降低改动面。OD-1 拆成 Task 21b–21e。并行性改为门控链 `6 → 7 → 8 → 9 → 12 → 16 → 10 → 23`。补充的测试与小项：Task 10 七行表与 Gemini Live，Task 7 缓存仅无状态文本与 id 随机性，Task 8 的 404 一致性，Task 12 的目录相容与托管 id，Task 18 的分片策略（OD-12），错误映射提前到 Task 8，OD-6 配置默认值，Task 5 的状态冗余，JSONPath 选型后移到 Task 25。
+
+**与审查意见有出入或无法完全照办的项**：（a）审查要求测试"id 非单调"，但设计规定 `resp_` 加 ULID，ULID 的时间戳前缀天然单调，只能断言随机部分不可预测且无递增模式，Task 7 与 Task 12 按此写。（b）审查列出的 `PartPlan`、`PriceOverride` 在代码中不存在，本计划从未新增对它们的依赖，价格覆盖改引用 `domain::cost::version` 与 `ServiceUnit::TrainingTokens`。（c）审查列出的 `SettlementBatch {` 与 `service.settle(` 数量与实际 grep 不完全一致（例如 `billing/recovery.rs` 在 tests 中有 7 处而非 3 处，`.settle(` 还含限流器的同名调用），计划以 `grep` 为完成门禁而不是写死数字。（d）`GatedConfig::Routes` 属于轨 C 的 P6 Task 2，本分支没有，Task 24 的 `to_gated_config` 因此是条件交付。（e）Task 4b 中"§7.4 schema"是否需要同步取决于 `infra-providers-compat` 的 spec 是否维护独立的 `[deployment]` 键集，需执行时读 `spec.rs` 才能确定，计划写成条件步骤。（f）OD-10 至 OD-14 是新发现的设计空白，计划给出推荐但未自行发明，待设计方决定。
