@@ -124,25 +124,27 @@
 
 - **目标**：数据面核心端点经 15 个样板 provider 端到端可用（§2.1 列出的核心数据面细节）。
 - **覆盖**：§4.2（Call 形态 1–9 步与第 10 步除请求日志外的部分）、§4.3、§6.5（`AppError` 与 api-http 映射表）、§7.1–§7.5（protocol、ports::provider、样板适配器、声明式 spec 引擎、18 个对话桥接器）、§8.3（候选选择、连续性域、亲和、重试、fallback、截止时间、流式提交点）、§8.4（含 §8.4.1 请求级参数与 BYOK、§8.4.2 通配与模型发现任务）、§8.5（L1/L2 精确缓存与逐次授权）、§8.6、§8.14.1、§8.9（请求/路由指标与 span）、§12（protocol、providers、inference 行，另含自 P1 移入的 `infra-cache-memory`，D23）、设计 ADR-001/002/008/015/016/017/018/024/036/037。
-- **入口**：P2 退出；15 个样板 provider 凭证到位并完成真实响应录制（§11）；样板 provider 的费用上界能力矩阵已确认（§17）。
-- **G3 正式测量（adr_007，k6）**（执行期回写，P2 计划 D2，`adr_022`）：G3 含 HTTP 往返项的两个延迟上限（`Q50 ≤ Ceil_call,50 + 2·(H_adm + H_set)`、`Q99 ≤ Ceil_call,99 + 8·(H_adm + H_set)`）在本阶段首个端到端推理路径可运行时，按 adr_007 §5 的原方法（k6 `constant-arrival-rate`、§2 环境）正式测量，数值与公式不变；失败阻塞 P3 退出与切换，处理规则按 adr_007 §7。G3 的吞吐部分已在 P2 以事务级驱动测量（P2 退出前提），本项不替代它。
-- **PTU 计提的统计族（P2 计划 E-T24-1，[设计方决定]）**：P2 的 PTU 固定成本计提沿用 `EndpointFamily::Chat`（按端点族的统计会把它计入 chat）；是否引入 Provisioned 族在本阶段的定价工作中决定，并回写设计 §8.16。
+- **入口（执行期回写，P3 计划 D1、E-LIVE-1）**：**Part A 入口** = P2 核心退出，且样板 provider 的费用上界能力矩阵已确认（§17，已写入设计 §7.3.8）；**Part B 入口**（P3 退出的前提，不阻塞 Part A 与核心退出）= 15 个样板 provider 凭证到位并完成真实响应录制（§11），ollama 本机安装并拉取模型（用户已决定先不安装，见"live 验收欠账登记"）。
+- **G3 正式测量（adr_007，k6）**（执行期回写，P2 计划 D2，`adr_022`）：G3 含 HTTP 往返项的两个延迟上限（`Q50 ≤ Ceil_call,50 + 2·(H_adm + H_set)`、`Q99 ≤ Ceil_call,99 + 8·(H_adm + H_set)`）在本阶段首个端到端推理路径可运行时，按 adr_007 §5 的原方法（k6 `constant-arrival-rate`、§2 环境）正式测量，数值与公式不变；失败阻塞 P3 退出与切换，处理规则按 adr_007 §7。G3 的吞吐部分已在 P2 以事务级驱动测量（P2 退出前提），本项不替代它。**P3 的测量方法偏差（执行期回写，P3 计划 E-T31-1 至 E-T31-3、E-T31-2 ④）** **[设计方决定]**：P3 的 G3 后台负载为热点组织 150 req/s、其他组织 500 req/s 的 chat 负载与 outbox 注入器（总流入 5000 events/s 减去 G3 流量自身的结算流入，约 3850 events/s），省略 Background Responses、Resource、AsyncJob 与并行 realtime 会话（这些端点在 P4、P5 才存在，合计 16.5% 份额以 chat 代替），因此偏离 adr_007 G3 与 §4 原文；P3 的 G3 延迟结论是**临时结论**，在 P4、P5 端点就绪后、最迟在切换前（§13 门禁 3）以完整混合负载重测，重测结果取代 P3 结论。adr_007 规定方法变更须经 ADR，记录该偏差的 ADR 由控制方裁定编号与写入（见 `p3-plan-writeback-notes.md`，Task 45 未写）。
+- **PTU 计提的统计族（P2 计划 E-T24-1，[设计方决定]；已决定，P3 计划 D6）**：引入 `EndpointFamily::Provisioned`（持久化名 `provisioned`），PTU 固定成本计提改用它，不再计入 chat 用量；已回写设计 §6.4、§8.16。
 - **P2 转来的准入接线（执行期回写，P2 计划 E-T21-1、E-T21-2、E-T21-4、E-T21-5、E-T21-6、E-T23-2）**：
   - `[ratelimit] fail_open`（网关级，默认 false）随请求路径接线，连同 `LocalLimiter` 所需的存活实例数来源（E-T23-2 修订 E-T21-2 的"23b 接线"）；
-  - 发往上游的 `max_tokens` 用收紧后的输出上界还是客户端原值，由本阶段的 parity 用例决定（E-T21-5）；
+  - 发往上游的 `max_tokens` 一律用收紧后的输出上界（P3 计划 D7，E-T21-5），parity 用例 `chat_max_tokens_above_capacity_is_tightened` 记录与旧系统（原值透传）的差异，附录 A.3.3.1 增 D-T5 行；
   - 请求头 `x-litellm-priority` 解析后填入 `CallPlan.requested_class`，只能降级（E-T21-4）；
   - `AdmissionFailure` 到 HTTP 的映射：`code()` 是错误码唯一来源，503 类别取 `unavailable()`，`invalid_plan` 映射 500 并记 ERROR；429 的 `retry-after`/`reset_at` 与 `x-ratelimit-*` 头的写出；附录 A.3.3.1 的 D-W1、D-T1、D-R1、D-H1、D-H2、D-B2、D-PTU1 在本阶段验收后改记"已验收"（E-T21-1）；
-  - 请求路径出现 dispatch 前时延的上界时（请求路径、P5 guardrail 超时），加 `billing.lease_ttl` 远大于该上界的配置校验（E-T21-6、E-T23-2）。
-- **退出**：§11 表中路由/流式/缓存/桥接相关行通过（提交点前后失败、全组熔断、连续性域、亲和、缓存授权、`n>1` 桥接 400、18 个桥接器录制用例、请求级控制参数、通配 group）；官方 Node SDK 契约测试（chat/messages 流式与错误）通过；附录 A.1 中 15 个样板 provider × 原生端点、A.2 Chat/Messages 能力域、A.3.4（内存与 Redis）、A.3.6（基础路由）、A.3.13（除 13.5）验收。
+  - dispatch 前时延的上界 `inference::pre_dispatch_bound = cache.lookup_timeout + 2 x postgres.admission_statement_timeout` 已在本阶段出现，要求 `billing.lease_ttl` 不小于它的 10 倍，否则 `check-config` 与启动以退出码 2 失败（P3 计划 D11，E-T21-6、E-T23-2）；P5 guardrail 超时加入同一函数；
+- **退出**：§11 表中路由/流式/缓存/桥接相关行通过（提交点前后失败、提交点后中途续写、全组熔断、连续性域、亲和、缓存授权、`n>1` 桥接 400、18 个桥接器录制用例、请求级控制参数、通配 group）；官方 Node SDK 契约测试（chat/messages 流式与错误）通过；附录 A.1 中 15 个样板 provider 按 **"原生端点 ∩ Call 端点 {chat、msg、tc、emb、ct}"，另加 resp（openai、azure、xai 作为桥接器 B2、B4 的目标）**验收（P3 计划 D14，其余原生端点随 P4 端点族验收，行状态在全部端点验收前保持"实现中"）、A.2 Chat/Messages 能力域、A.3.4（内存与 Redis）、A.3.6（基础路由，含 continuation_prefill，P-18）、A.3.13（除 13.5）验收。
+- **两层退出（执行期回写，P3 计划 D1，控制方已接受，以 Part A 自足为前提，P-16）** **[设计方决定]**：**核心退出** = Part A 全部通过（含本地门禁，不依赖上游录制，Part A 的管道用例以 compat spec deployment 调用上游，P-1），允许 P4 中不依赖录制的任务开工；**P3 退出**（本节"退出"的原义）另需 Part B 全部在 `LITELLM_TEST_MODE=release` 通过，并含 G3 的 k6 正式测量；在此之前 A.1 与 A.2 中依赖录制的行保持"实现中"。用户已决定不安装 Ollama，P3 退出当前不可达，如实保持"实现中"（E-LIVE-1，见"live 验收欠账登记"）。
+- **执行期裁定摘要（P3 计划"设计方决定"D1 至 D46、预检裁定 P-1 至 P-26、执行期裁定 E-T3-1 至 E-T31-3、E-LIVE-1，全文见计划，设计回写见 §14 与各章 [实现期回写] 标注）**：① 分层与 crate：不建 `litellm-test-support`（D12、P-12），`AdmissionService` 是账本编排的唯一入口（D4），provider 端口返回 `BoxFuture`（D42）；② 路由：候选选择唯一顺序与单一熔断器模型（`adr_028`），亲和读取与限流并发发出（D21），提交点后可在 group 开启时换 deployment 续写（D46，用户决定 P-18，`adr_029`）；③ 计费与安全：发往上游的 `max_tokens` 用收紧值（D7），不可界定的调用在硬预算下 402 `cost_unbounded`（E-T10-1），对冲败者的计费语义（E-T22c-1），非全局 deployment 不走出站代理且一切租户可控目标直连（E-T5-2）；④ 配置与运维：新增引导配置键、`allow_private_cidrs` 的禁止底线、关停最坏耗时约 `2 x shutdown_grace + 5 s`（E-T26-3）；⑤ 推迟：上游模型信息刷新到 P5（D35），`litellm_deployment_state` 到 P8，provider-budget-routing 等到 P9，responses_api_deployment 到 P4（D16）。**组织数据保留检查已由用户裁定**（2026-11-05）：缓存条目 TTL 取缓存 TTL、组织请求日志保留期与 team 的 body_retention_days 的最小值，保留期为 0 即不缓存，由 P3 Task 45b 接入（设计 §8.5、`adr_026`）。
 - **依赖**：P2。
 
 ### P4 端点族：Responses、Realtime、异步作业、托管资源、Passthrough
 
 - **目标**：§8.18 四种管道形态全部落地。
 - **覆盖**：§7.5.4、§8.15、§8.18.0–§8.18.9、§8.23.11、设计 ADR-011/022/033/034。
-- **入口**：P3 退出；R1 中 §8.18.0 的核实结论。
+- **入口（执行期回写，P3 计划 D1、P-16）**：P3 核心退出（Part A 全部通过）；依赖录制的 P4 验收另需 P3 退出（Part B 在 `LITELLM_TEST_MODE=release` 通过）；R1 中 §8.18.0 的核实结论。P4 中不依赖录制的任务在核心退出后即可开工，P3 的 Part A 已冻结 provider 与桥接接口，P4 依赖的是这些接口而不是 P3 适配器的验收状态。
 - **退出**：§11 表中 Responses（缓存不同 ID、incomplete/failed、旧 id 404、ServiceAccount 续接、非创建者 404）、realtime 回合、background Responses、异步作业、托管资源、embeddings fan-out 行通过；A.2 的 Responses/Realtime、Google 原生、Images/Audio/Video/OCR、Files/Batches/Fine-tuning、vector stores、Assistants/Containers/Evals、utils、Passthrough 能力域验收（provider 覆盖由 P5 补全）。
-- **依赖**：P3。
+- **依赖**：P3（核心退出后，不依赖录制的任务即可开工，见入口）。
 
 - **P0-R 转来（P4）**：视频等异步作业失败时的计费由 deployment 配置 `failed_job_billing = charged|free`（默认 `charged`，§8.18.3 D 表）决定——把该字段加入 deployment 配置 schema（§7.4）并在异步作业 finalize 中按它结算，用例覆盖两种取值。
 
@@ -178,6 +180,7 @@
 - **退出**：§11 guardrail 8 种模式、outbox 排序器 leader 切换/毒事件/落后目的地行通过；A.2 Guardrails、FinOps、Callbacks、告警能力域与 A.3.1、A.3.2、A.3.8 验收。
 - **conduct 契约测试（P0-R R1-b 转来，退出条目）**：conduct guardrail 以原生驱动实现 MCP JSON-RPC over HTTP（设计 §8.20.10），协议取自第三方 SDK `conduct-litellm-guard` 0.2.x 源码。钉 SDK 0.2.x，对其真实请求抓包，确认 wire 工具名（`guard_check_prompt` / `guard_check`）、请求头与纯文本判定信封语法，写成契约测试；抓包结论与设计不一致时先回写设计。契约测试同时覆盖判定信封的失败路径：未知判定词、缺 `result.content`、非 JSON 响应与 JSON-RPC `error` 一律按 `unreachable_fallback` 处理（默认 fail_closed → 503 `guardrail_unavailable`），断言其中没有任何一种被当作放行（P0-R 终审转来，设计 §8.20.10）。
 - **P0-R R1-b 转来的联调项**：agentops OTLP 主机（V1 `.cloud` 与 V2 `.ai` 不一致）以厂商文档为准确定预设默认值；adr_007 G6（outbox 排序器，目标 5,000 events/s）在本阶段排序器实现后首次实测。
+- **P3 转来（P8）**：指标 `litellm_deployment_state`（gauge，scrape 时读取路由健康）、`lgw_k8s_pods`、`lgw_k8s_dns_errors_total`（设计 §8.9、§8.14.1），随暴露 `/metrics` 端口的任务实现；`budget_alert` 与补价调整事件的 `usage` 导出；插件 `during_call` 每 attempt 重复触发的语义（设计 §8.6）。
 - **依赖**：P4、P6。
 
 ### P9 平台功能与智能路由
@@ -228,7 +231,7 @@
 | P0-R | —（无设计编号） | `adr_007`（性能门槛，P2 入口、P12 压测）、`adr_009`（SAML 库，P6 入口）、`adr_010`（离线回放，P12 入口）；另有设计 019 的实现方案 `adr_008`（见 P7 行） |
 | P1 | 006（DB 配置 + LISTEN/NOTIFY）、007（信封加密）、013（运行环境前提）、020（选主）、025（price_version）、026（范围化 revision） | 006 → `adr_011`、007 → `adr_012`、013 → `adr_013`、020 → `adr_014`、025 → `adr_015`、026 → `adr_016`（P1 Task 28 写入） |
 | P2 | 004（PG 唯一权威）、005（每 attempt 独立 operation）、010（资源归属）、012（意图先于调用）、027（fan-out part） | 004 → `adr_017`、005 → `adr_018`、010 → `adr_019`、012 → `adr_020`、027 → `adr_021`（P2 Task 24 写入）；另有无设计编号的 `adr_022`（G3 先以事务级驱动测量，修订 `adr_007` §6 G3 与 §7） |
-| P3 | 001（直接 async trait）、002（协议族 + 桥接）、008（编译期插件）、015（缓存与 Responses 分离）、016（单跳桥接）、017（候选选择顺序）、018（流式提交点）、024（连续性域）、036（请求级控制参数）、037（声明式 spec） | — |
+| P3 | 001（直接 async trait）、002（协议族 + 桥接）、008（编译期插件）、015（缓存与 Responses 分离）、016（单跳桥接）、017（候选选择顺序）、018（流式提交点）、024（连续性域）、036（请求级控制参数）、037（声明式 spec） | 001 → `adr_023`、002 → `adr_024`、008 → `adr_025`、015 → `adr_026`、016 → `adr_027`、017 → `adr_028`、018 → `adr_029`、024 → `adr_030`、036 → `adr_031`、037 → `adr_032`（P3 Task 45 写入） |
 | P4 | 011（Responses 网关自存）、022（item 去重）、033（四种管道形态）、034（附属 operation） | — |
 | P5 | 032（五个家族） | — |
 | P6 | 030（离线授权） | — |
@@ -239,7 +242,7 @@
 
 ## 后台任务归属（§8.16、附录 A.3.10）
 
-JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12 逐项核对：P1（实例心跳与心跳清理、KEK rewrap、目录刷新；分区预创建与清理按 D22 移到 P2）、P2（分区预创建与清理、billing 恢复（每实例本地循环，不经 JobScheduler 选主，P2 计划 D8）、billing 归档、幂等记录清理、key 生命周期、PTU 固定成本分摊）、P3（模型发现、主动探活、上游模型信息刷新）、P4（Responses 清理、异步作业轮询、托管资源补偿、存储计量、延迟 crypto-shred）、P5（provider OAuth 令牌刷新）、P6（授权时钟、授权计数对账、域名认领验证）、P7（MCP 健康检查、上游发现重试、OAuth 记录清理）、P8（outbox 排序器、集成投递、event_log 保留、告警检测器、FinOps 导出、spend 捕获率核对）、P9（外部配置同步、router profile embedding、harness 回收、shadow eval 收尾、beta header 刷新）、P10（日志分区清理、组织级短保留、请求日志擦除、spend 导出、导出产物清理）。
+JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12 逐项核对：P1（实例心跳与心跳清理、KEK rewrap、目录刷新；分区预创建与清理按 D22 移到 P2）、P2（分区预创建与清理、billing 恢复（每实例本地循环，不经 JobScheduler 选主，P2 计划 D8）、billing 归档、幂等记录清理、key 生命周期、PTU 固定成本分摊）、P3（补价重算 `price_backfill`、模型发现、主动探活；**上游模型信息刷新推迟到 P5**，15 个样板 provider 没有声明 `remote_model_info` 者，P3 计划 D35、D37）、P4（Responses 清理、异步作业轮询、托管资源补偿、存储计量、延迟 crypto-shred）、P5（provider OAuth 令牌刷新）、P6（授权时钟、授权计数对账、域名认领验证）、P7（MCP 健康检查、上游发现重试、OAuth 记录清理）、P8（outbox 排序器、集成投递、event_log 保留、告警检测器、FinOps 导出、spend 捕获率核对）、P9（外部配置同步、router profile embedding、harness 回收、shadow eval 收尾、beta header 刷新）、P10（日志分区清理、组织级短保留、请求日志擦除、spend 导出、导出产物清理）。
 
 ## 跨阶段的资源与编译纪律
 
@@ -566,7 +569,7 @@ JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12
 | §A.3.3 | A.3.3 Proxy hooks | 跨阶段 | 逐 hook 归属：限流器统一（A.3.3.1）与 batch 限流在 P2/P4；guardrail 类在 P8；Responses/托管资源类在 P4；skills/智能路由类在 P9；key/user 事件 hook 在 P8；两项记"不适用"在 P2 |
 | §A.3.4 | A.3.4 缓存后端（8） | P3（+P9） | 内存与 Redis 在 P3；语义与对象存储后端在 P9 |
 | §A.3.5 | A.3.5 Secret / 密钥管理（9） | P1 | secret 后端 |
-| §A.3.6 | A.3.6 路由 | P3（+P9） | 基础路由在 P3；智能路由在 P9 |
+| §A.3.6 | A.3.6 路由 | P3（+P4、P9） | 基础路由与 continuation_prefill 在 P3（P-18），responses_api_deployment 与 continuation 的 Responses 客户端协议在 P4，智能路由、provider-budget-routing、budget_limiter、savings_baseline、lar1_routing、request_priority 排队与 search_api_router 在 P9（D16） |
 | §A.3.7 | A.3.7 鉴权与身份 | P2（+P6） | virtual key 在 P2；SSO/SAML/SCIM/JWT/OAuth2 在 P6 |
 | §A.3.8 | A.3.8 告警 | P8 | 告警 |
 | §A.3.9 | A.3.9 平台功能 | P9 | 平台功能 |
@@ -585,7 +588,7 @@ JobScheduler 框架在 P1；各任务随其业务在所属阶段实现并在 P12
 | P0-R | §8.17.4、§8.18.0、§8.23.25、§10、§13、§15、§17、A.2-g50/g51/g52 | 无 |
 | P1 | §4、§4.1、§5.3、§7.3.5、§8.8、§8.9、§8.12、§8.13、§8.14、§8.16、§9、§12、§13.1、A.3.5、A.2-g29/g49 | 无。`xtask catalog-sync` 依据 §5.1"xtask：目录刷新"与 §8.8 完整性策略 |
 | P2 | §6.1、§6.3、§6.4、§8.1、§8.2、§8.7、§8.7.1、§8.11.3、§8.19.3、§8.24.8（优先级判定）、A.3.3、A.3.7 | 无 |
-| P3 | §4.1（排空）、§4.2、§4.3、§5.3、§6.3、§6.5、§7、§7.1、§7.2、§7.3.8、§7.4.*（除 7.4.6）、§7.5.*（除 7.5.4）、§8.3、§8.4、§8.4.1、§8.4.2、§8.5、§8.6、§8.14.1、A.1、A.2-g01/g03、A.3.4、A.3.6、A.3.13 | 无 |
+| P3 | §4.1（排空）、§4.2、§4.3、§5.3、§6.3、§6.5、§7、§7.1、§7.2、§7.3.8、§7.4.*（除 7.4.6）、§7.5.*（除 7.5.4）、§8.3、§8.4、§8.4.1、§8.4.2、§8.5、§8.6、§8.9（请求/路由指标）、§8.12（P3 引导配置键）、§8.14、§8.14.1、A.1、A.2-g01/g03 与 g49 的三个 health 行（`/health/backlog`、`/health/drain`、`/health/shared-status`，D34）、A.3.3.1（D-W1 等七行的 HTTP 验收与 D-T5）、A.3.4、A.3.6、A.3.13 | 无 |
 | P4 | §4.2、§7.5.4、§8.15、§8.18.*、§8.23.11、A.2-g01/g02/g04–g08/g10/g11、A.4.1（utils） | 无 |
 | P5 | §6.4（免费额度与训练覆盖价）、§7.3–§7.3.7、§7.4.6、§8.18.3、A.1、A.2-g05 | 无 |
 | P6 | §6.2、§8.1、§8.11.1、§8.17.*、§8.21.*（除 8.21.11）、§8.23.23、A.2-g24/g25、A.3.7、A.3.12 | 无。§8.12 启动顺序中授权评估的插入依据 §8.12"启动顺序" |
