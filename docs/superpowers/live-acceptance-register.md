@@ -355,3 +355,17 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 | interactions 的响应与流事件形态 | 依据本仓库 protocol 夹具与 Gemini interactions 文档的记忆 | `step.*` 事件的 start 与 delta 载荷、`requires_action` 与 `incomplete` 状态未经录制核实 |
 | a2a 流事件 | A2A 0.3 规范的 `status-update` 与 `artifact-update` | 不带 usage，按有损记录 |
 
+## 14. P3 Task 40a 登记（桥接器 b1 到 b5 的响应与流方向）
+
+代码与文档示例夹具用例已写全并运行。录制行缺样本时 skip 并写入 `skipped.tsv`，验收行保持"实现中"。样本放 `tests/test_suite/fixtures/replay/bridges/<bridge>/<row>/`，含 `upstream.json`（流为事件数组）与 `expect.json`（`output` 与 `lossy` 对）。
+
+| 用例 | 样本 cell | 说明 |
+|---|---|---|
+| `bridge::recorded::b1_{response_thinking,response_stop_reason,response_format_forced_tool,usage_cache,stream}` | `b1/<row>` | Anthropic 上游的 thinking 与 signature、stop_reason 各值、强制单工具 JSON 还原、cache 用量 |
+| `bridge::recorded::b2_{response_reasoning_item,response_refusal_item,usage_reasoning,stream}` | `b2/<row>` | OpenAI Responses 上游，reasoning item 须含 `encrypted_content`（store=false 加 include） |
+| `bridge::recorded::b3_{response_reasoning_content,response_finish_reason,usage_cache,stream}` | `b3/<row>` | chat 形上游的 `reasoning_content`、finish_reason、cache 用量 |
+| `bridge::recorded::b4_{response_reasoning,response_tool_use_id,response_web_search,usage_reasoning,stream}` | `b4/<row>` | Responses 上游，含 web_search_call 与 reasoning item |
+| `bridge::recorded::b5_{response_items,response_finish_reason,usage_cache,stream}` | `b5/<row>` | chat 形上游的 message、tool_calls、finish_reason 与流 |
+| 响应与流解析 | 官方文档字段清单构造的夹具（2026-11-07 核对，doc example, not recorded） | 录制到位后替换或确认 |
+| `thinking_blocks.signature` 回传 | 需 Anthropic 与 Bedrock 录制 | B1 返回给 chat 客户端的 signature 由连续性包装层封装，同族回放需 Task 41 |
+| B2 `reasoning_items` 扩展字段 | OpenAI 加密 reasoning 录制 | 扩展字段名为网关约定，客户端回传后由 B2 请求方向还原为 reasoning item |
