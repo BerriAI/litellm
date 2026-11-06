@@ -130,6 +130,14 @@ pub trait ResourceRepo: Send + Sync {
         file: &'a str,
     ) -> BoxFuture<'a, Result<Option<ResourceRow>, ResourceStoreError>>;
 
+    /// The `active` resources of `kind` after the cursor, oldest id first, whatever their team.
+    fn active_by_kind<'a>(
+        &'a self,
+        kind: &'a str,
+        after: Option<&'a ManagedId>,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<ResourceRow>, ResourceStoreError>>;
+
     /// Records the binding, replacing the one of the same deployment; the attempt counter of an
     /// existing binding is kept.
     fn put_binding(&self, binding: NewBinding) -> BoxFuture<'_, Result<(), ResourceStoreError>>;

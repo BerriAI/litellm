@@ -140,3 +140,87 @@ async fn update_bodies_with_a_field_the_gateway_does_not_forward_are_400_before_
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn every_vector_store_route_authenticates_first_and_answers_a_foreign_id_with_one_404() {
+    bounded(async {
+        let site = Site::open("http_vector_store_routes", Setup::default(), 100).await;
+        let (store, file) = (id("vs"), id("file"));
+        let routes: Vec<(&str, String, Value)> = vec![
+            ("POST", "/vector_stores".to_owned(), json!({"name": "n"})),
+            ("GET", "/vector_stores".to_owned(), Value::Null),
+            ("GET", format!("/vector_stores/{store}"), Value::Null),
+            (
+                "POST",
+                format!("/vector_stores/{store}"),
+                json!({"name": "n"}),
+            ),
+            ("DELETE", format!("/vector_stores/{store}"), Value::Null),
+            (
+                "POST",
+                format!("/vector_stores/{store}/search"),
+                json!({"query": "q"}),
+            ),
+            (
+                "POST",
+                format!("/vector_stores/{store}/files"),
+                json!({"file_id": file}),
+            ),
+            ("GET", format!("/vector_stores/{store}/files"), Value::Null),
+            (
+                "GET",
+                format!("/vector_stores/{store}/files/{file}"),
+                Value::Null,
+            ),
+            (
+                "DELETE",
+                format!("/vector_stores/{store}/files/{file}"),
+                Value::Null,
+            ),
+        ];
+        for (method, tail, body) in &routes {
+            let mut answers = Vec::new();
+            for prefix in PREFIXES {
+                for base in ["", "/indexes"] {
+                    let tail = if base.is_empty() {
+                        tail.clone()
+                    } else {
+                        tail.replacen("/vector_stores", base, 1)
+                    };
+                    let path = format!("{prefix}{tail}");
+                    let anonymous = request(method, &path, None, Body::empty());
+                    let (status, _, _) = send(&site.app, anonymous).await;
+                    assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+                    let text = if body.is_null() {
+                        Body::empty()
+                    } else {
+                        Body::from(body.to_string())
+                    };
+                    let mut req = request(method, &path, Some(site.key()), text);
+                    req.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        header::HeaderValue::from_static("application/json"),
+                    );
+                    let (status, _, answer) = send(&site.app, req).await;
+                    if tail.ends_with("/vector_stores") || tail.ends_with("/indexes") {
+                        assert_ne!(
+                            status,
+                            StatusCode::NOT_FOUND,
+                            "{method} {path}: the route exists"
+                        );
+                        continue;
+                    }
+                    assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+                    answers.push(json_of(&answer));
+                }
+            }
+            assert!(
+                answers.windows(2).all(|pair| pair[0] == pair[1]),
+                "{method} {tail}: {answers:?}"
+            );
+        }
+        site.close().await;
+    })
+    .await;
+}

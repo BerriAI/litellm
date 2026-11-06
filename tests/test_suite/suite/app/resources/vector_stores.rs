@@ -12,6 +12,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use futures_util::future::BoxFuture;
 use litellm_app::error::AppError;
 use litellm_app::inference::CredentialResolver;
+use litellm_app::resources::storage_meter::{
+    StorageMeter, StoragePrices, StoragePricing, StorageSizes,
+};
 use litellm_app::resources::vector_stores::{
     FileCopier, VectorStoreFilesEndpoint, VectorStoreUpstream, VectorStores, VectorStoresEndpoint,
 };
@@ -1160,6 +1163,202 @@ async fn a_refused_store_delete_leaves_its_files_untouched() {
             locked(&v.stub.deleted_stores).len(),
             1,
             "the repeat deleted nothing more"
+        );
+        v.close().await;
+    })
+    .await;
+}
+
+struct FixedSizes(Mutex<BTreeMap<String, Option<u64>>>);
+
+impl StorageSizes for FixedSizes {
+    fn reported<'a>(
+        &'a self,
+        row: &'a litellm_ports::resources::ResourceRow,
+    ) -> BoxFuture<'a, Option<u64>> {
+        let size = locked(&self.0).get(row.id.as_str()).copied().flatten();
+        Box::pin(std::future::ready(size))
+    }
+}
+
+struct GbDayRate {
+    version: litellm_domain::cost::version::PriceVersion,
+}
+
+impl StoragePrices for GbDayRate {
+    fn of(&self, kind: litellm_domain::usage::StorageKind) -> Option<StoragePricing> {
+        use litellm_domain::cost::meter::Meter;
+        use litellm_domain::cost::price::{Adjustments, Price, Prices, When};
+        use litellm_domain::money::UnitPrice;
+        let rate = UnitPrice::new(rust_decimal::Decimal::new(10, 2)).ok()?;
+        Some(StoragePricing {
+            prices: Prices::new(
+                BTreeMap::from([(Price::online(Meter::Storage(kind), When::default()), rate)]),
+                None,
+                Default::default(),
+                None,
+            ),
+            adjustments: Adjustments::default(),
+            version: self.version,
+        })
+    }
+}
+
+const GIB: u64 = 1 << 30;
+
+struct Metered {
+    job: StorageMeter<litellm_infra_postgres::billing::PgBillingRepo, litellm_app::SystemClock>,
+    sizes: Arc<FixedSizes>,
+}
+
+impl Vs {
+    fn meter(&self) -> Metered {
+        let snapshot = self.w.rig.svc.snapshot.load();
+        let catalog = snapshot.global.active_catalog.as_ref().unwrap().id;
+        let version = litellm_domain::cost::version::PriceVersion {
+            catalog,
+            overrides: litellm_domain::cost::version::OverridesRevision(
+                snapshot.global.overrides_revision,
+            ),
+        };
+        let ledger = litellm_infra_postgres::billing::PgBillingRepo::new(
+            &self.w.rig.stack.fx.h.pools,
+            litellm_infra_postgres::billing::BillingConfig {
+                lease_ttl: std::time::Duration::from_secs(600),
+                accrual_lookback_days: 7,
+            },
+            Arc::new(litellm_app::UlidGen),
+        );
+        let sizes = Arc::new(FixedSizes(Mutex::new(BTreeMap::new())));
+        Metered {
+            job: StorageMeter::new(
+                ledger,
+                Arc::clone(&self.w.rig.resources_repo) as Arc<dyn ResourceRepo>,
+                Arc::clone(&sizes) as Arc<dyn StorageSizes>,
+                Arc::new(GbDayRate { version }),
+                self.w.rig.svc.snapshot.clone(),
+                litellm_app::SystemClock,
+            ),
+            sizes,
+        }
+    }
+
+    async fn age(&self, id: &str) {
+        sqlx::query!(
+            "UPDATE managed_resources SET created_at = now() - interval '3 days' WHERE id = $1",
+            id
+        )
+        .execute(&self.w.rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn accruals(&self, team: litellm_domain::ids::TeamId) -> Vec<rust_decimal::Decimal> {
+        sqlx::query_scalar!(
+            r#"SELECT settled_amount AS "amount!" FROM billing_operations
+                WHERE role = 'storage_accrual' AND team_id = $1 ORDER BY settled_amount"#,
+            litellm_infra_postgres::ids::to_uuid(team.ulid())
+        )
+        .fetch_all(&self.w.rig.stack.fx.h.pool)
+        .await
+        .unwrap()
+    }
+}
+
+fn lease() -> litellm_ports::jobs::LeaderLease {
+    litellm_ports::jobs::LeaderLease {
+        job: litellm_ports::jobs::JobName("storage_meter"),
+        epoch: litellm_ports::jobs::LeaderEpoch(1),
+        instance: litellm_domain::ids::InstanceId::new(ulid::Ulid::new()),
+        last_started: None,
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn storage_meter_accrues_once_per_resource_per_utc_day() {
+    use litellm_app::jobs::Job;
+    bounded(async {
+        let v = vs_world("vs_meter_once", 2, true).await;
+        let owner = v.w.owner().await;
+        let one = v.store(&owner, &[]).await;
+        let two = v.store(&owner, &[]).await;
+        v.age(&one.id).await;
+        v.age(&two.id).await;
+        let meter = v.meter();
+        locked(&meter.sizes.0).insert(one.id.clone(), Some(2 * GIB));
+        locked(&meter.sizes.0).insert(two.id.clone(), Some(GIB));
+        meter.job.run_once(&lease()).await.unwrap();
+        let first = v.accruals(owner.team).await;
+        let dec = |s: &str| s.parse::<rust_decimal::Decimal>().unwrap();
+        assert_eq!(first, vec![dec("0.10"), dec("0.20")]);
+
+        meter.job.run_once(&lease()).await.unwrap();
+        assert_eq!(
+            v.accruals(owner.team).await,
+            first,
+            "a second run of the same day reads the accruals back"
+        );
+        v.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn storage_meter_falls_back_to_the_recorded_size_and_fails_when_it_has_none() {
+    use litellm_app::jobs::Job;
+    use litellm_ports::resources::NewResource;
+    bounded(async {
+        let v = vs_world("vs_meter_fallback", 1, true).await;
+        let owner = v.w.owner().await;
+        let kept = v.store(&owner, &[]).await;
+        v.age(&kept.id).await;
+        let repo = &v.w.rig.resources_repo;
+        let id = ManagedId::generate("vs", ulid::Ulid::new()).unwrap();
+        repo.insert(NewResource {
+            id: id.clone(),
+            internal_id: ulid::Ulid::new(),
+            kind: "vector_store".to_owned(),
+            parent: None,
+            owner: litellm_domain::responses::Owner {
+                org: owner.org,
+                team: owner.team,
+                user: owner.user,
+                service_account: owner.service_account,
+            },
+            key: owner.key.unwrap(),
+            placement: vec![v.w.group],
+            min: MinBindings::Any,
+            required: 1,
+            purpose: None,
+            metadata: json!({}),
+            bytes: Some(3 * GIB),
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+        let row = v.w.row(&id).await;
+        assert!(
+            repo.transition(
+                &id,
+                ResourceState::Creating,
+                ResourceState::Active,
+                row.version
+            )
+            .await
+            .unwrap()
+        );
+        v.age(id.as_str()).await;
+
+        let meter = v.meter();
+        locked(&meter.sizes.0).insert(id.to_string(), None);
+        let failed = meter.job.run_once(&lease()).await;
+        assert!(failed.is_err(), "the store nobody can size is reported");
+        assert_eq!(
+            v.accruals(owner.team).await,
+            vec!["0.30".parse::<rust_decimal::Decimal>().unwrap()],
+            "the recorded size is charged and the unmeasurable store is not"
         );
         v.close().await;
     })

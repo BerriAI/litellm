@@ -10,7 +10,9 @@ pub mod reconcile;
 pub mod misc;
 mod rewrite;
 mod service;
+pub mod storage_meter;
 pub mod vector_stores;
+pub mod vector_store_api;
 
 use std::sync::Arc;
 use std::time::Duration;
