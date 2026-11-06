@@ -40,6 +40,7 @@ pub mod ids;
 pub mod keys;
 pub mod license;
 pub mod limits;
+pub mod managed;
 pub mod money;
 pub mod net;
 pub mod ratelimit;

@@ -10,6 +10,7 @@ mod models;
 mod p4_schema;
 mod partitions;
 mod pools;
+mod resources;
 mod responses;
 mod revision;
 mod schema;

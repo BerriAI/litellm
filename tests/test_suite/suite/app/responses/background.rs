@@ -123,7 +123,7 @@ async fn row(w: &World, id: &ResponseId) -> litellm_ports::responses::ResponseRo
     super::row(&w.rig, id).await.unwrap()
 }
 
-async fn stored_events(w: &World, id: &ResponseId) -> Vec<Event> {
+pub(super) async fn stored_events(w: &World, id: &ResponseId) -> Vec<Event> {
     w.rig
         .svc
         .responses
@@ -133,7 +133,7 @@ async fn stored_events(w: &World, id: &ResponseId) -> Vec<Event> {
         .unwrap()
 }
 
-async fn until<F, Fut>(what: &str, mut ready: F)
+pub(super) async fn until<F, Fut>(what: &str, mut ready: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
@@ -583,13 +583,13 @@ async fn a_cancel_announced_on_pg_stops_the_execution_of_another_instance() {
     .await;
 }
 
-fn background(text: &str) -> Value {
+pub(super) fn background(text: &str) -> Value {
     let mut body = ask(text);
     body["background"] = json!(true);
     body
 }
 
-fn usage() -> litellm_domain::usage::Usage {
+pub(super) fn usage() -> litellm_domain::usage::Usage {
     litellm_domain::usage::Usage {
         input_uncached: 10,
         output_text: 20,
@@ -597,7 +597,7 @@ fn usage() -> litellm_domain::usage::Usage {
     }
 }
 
-fn opening() -> Scripted {
+pub(super) fn opening() -> Scripted {
     Scripted::Chunk(json!({
         "type": "response.created",
         "response": {"id": "resp_upstream", "object": "response", "status": "in_progress",
@@ -605,21 +605,21 @@ fn opening() -> Scripted {
     }))
 }
 
-fn text_delta() -> Scripted {
+pub(super) fn text_delta() -> Scripted {
     Scripted::Chunk(json!({
         "type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0,
         "content_index": 0, "delta": "partial",
     }))
 }
 
-fn item_finished(text: &str) -> Scripted {
+pub(super) fn item_finished(text: &str) -> Scripted {
     Scripted::Chunk(json!({
         "type": "response.output_item.done", "output_index": 0, "item": message(text),
     }))
 }
 
 /// A run that produces one finished item and then waits on the upstream for ever.
-fn stalling() -> Vec<Scripted> {
+pub(super) fn stalling() -> Vec<Scripted> {
     vec![
         opening(),
         text_delta(),
@@ -628,7 +628,7 @@ fn stalling() -> Vec<Scripted> {
     ]
 }
 
-async fn until_status(
+pub(super) async fn until_status(
     w: &World,
     id: &ResponseId,
     status: ResponseState,
@@ -1130,6 +1130,61 @@ async fn a_failed_background_response_stores_only_the_client_safe_message() {
         );
         assert!(!body.to_string().contains("internal-host"), "{body}");
         assert!(!body.to_string().contains(CREDENTIAL_ID), "{body}");
+        w.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn concurrency_permit_is_renewed_for_the_whole_execution() {
+    bounded(async {
+        let setup = crate::app::admission::e2e::Setup {
+            team_policy: Some(crate::app::admission::e2e::policy(
+                None,
+                Some(crate::app::admission::e2e::rates(
+                    Some(100),
+                    Some(100_000),
+                    Some(5),
+                )),
+            )),
+            permit_ttl: Duration::from_secs(1),
+            ..crate::app::admission::e2e::Setup::default()
+        };
+        let w = super::world_setup("bg_permit_renewal", setup).await;
+        w.rig.stub_responses.script(stalling());
+        let queued = complete(create(&w.rig, background("hi")).await.unwrap());
+        let id = id_of(&queued);
+        until("the item is persisted", || async {
+            !stored_events(&w, &id).await.is_empty()
+        })
+        .await;
+        let scope = w.rig.stack.team_scope();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let held = w.rig.stack.permits(&scope).await;
+        assert_eq!(
+            held.len(),
+            1,
+            "a running execution still holds its permit: {held:?}"
+        );
+        let now_ms = jiff::Timestamp::now().as_millisecond() as f64;
+        assert!(
+            held[0].1 > now_ms,
+            "the permit was renewed past its ttl: {held:?}"
+        );
+
+        w.rig
+            .svc
+            .responses
+            .registry
+            .drain(Duration::from_millis(300))
+            .await;
+        until_status(&w, &id, ResponseState::Failed).await;
+        settled(&w.rig, 1).await;
+        until("the permit is given back", || async {
+            w.rig.stack.permits(&scope).await.is_empty()
+        })
+        .await;
         w.rig.close().await;
     })
     .await;

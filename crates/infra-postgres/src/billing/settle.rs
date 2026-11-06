@@ -196,7 +196,9 @@ pub(super) async fn settle(
     n: &mut Statements,
 ) -> Result<Settled, BillingError> {
     if b.effects.iter().any(|effect| match effect {
-        SettleEffect::SaveResponse { op, .. } => !b.items.iter().any(|item| item.op == *op),
+        SettleEffect::SaveResponse { op, .. } | SettleEffect::ActivateResource { op, .. } => {
+            !b.items.iter().any(|item| item.op == *op)
+        }
         SettleEffect::RecordConversation(_) => false,
     }) {
         return Err(BillingError::InvalidBatch(

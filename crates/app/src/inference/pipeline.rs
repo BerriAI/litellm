@@ -50,6 +50,7 @@ use crate::config::Snapshot;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::plugins::PluginChain;
+use crate::resources::ResourceRefSet;
 use crate::responses::background::{BackgroundRun, Close, Stop, close_generating};
 use crate::router::{RoutingControls, group_deployments, group_row};
 use litellm_domain::responses::background::is_generating;
@@ -83,6 +84,8 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) continuity: Option<ContinuityDomain>,
     pub(super) identities: RequestIdentities,
     pub(super) routing: RoutingControls,
+    /// The managed resources the request references; every attempt routes against them.
+    pub(super) resources: ResourceRefSet,
     pub(super) dropped: Vec<String>,
     pub(super) bound: UpperBound,
     pub(super) unboundable: Option<Unboundable>,
@@ -324,6 +327,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             meta,
             continuity: replayed,
             needs,
+            resources,
         } = E::prepare(svc, &principal, row.id, req).await?;
         req = prepared;
         let continuity = continuity.or(replayed);
@@ -364,6 +368,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 deployment_id: controls.deployment_id,
                 needs,
             },
+            resources,
             requested_name: row.name.clone(),
             input: InputTokens {
                 uncached: input,

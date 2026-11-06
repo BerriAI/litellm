@@ -4,9 +4,10 @@
 //! ended.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use litellm_app::billing::ExpiredOpHook;
 use litellm_app::billing::recovery_background::{BackgroundRecovery, CancelSweeper};
+use litellm_app::billing::{ExpiredOpHook, RecoveryConfig, RecoveryLoop};
 use litellm_app::responses::background::{BackgroundConfig, Close, close_generating};
 use litellm_domain::billing::{BillingOpState, SettlementContract};
 use litellm_domain::ids::{DeploymentId, InstanceId, OperationId, OrgId, ResponseId};
@@ -15,10 +16,12 @@ use litellm_domain::state::response::ResponseState;
 use litellm_ports::billing::{ExpireOutcome, ExpiredOp};
 use litellm_ports::responses::ResponseRow;
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
 use super::background::{append, queued};
 use super::{World, envelope, items, message, row, seed, world};
+use crate::app::inference::rig::Scripted;
 use crate::support::bounded;
 
 fn op_of(response: Option<ResponseId>) -> ExpiredOp {
@@ -258,6 +261,140 @@ async fn the_sweeper_leaves_a_response_the_executor_ended_first() {
             "a close that read an older version changes nothing"
         );
         assert_eq!(current(&w, &id).await, settled);
+        w.rig.close().await;
+    })
+    .await;
+}
+
+async fn persisted(w: &World, id: &ResponseId) {
+    super::background::until("the first item is persisted", || async {
+        !super::background::stored_events(w, id).await.is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn late_settlement_after_delete_does_not_resurrect() {
+    bounded(async {
+        let w = world("bg_late_settle_deleted").await;
+        let mut script = vec![
+            super::background::opening(),
+            super::background::text_delta(),
+            super::background::item_finished("kept"),
+            Scripted::Pause(Duration::from_millis(1500)),
+        ];
+        script.extend(
+            super::stream_of("kept", &super::background::usage())
+                .into_iter()
+                .skip(3),
+        );
+        w.rig.stub_responses.script(script);
+        let queued = super::complete(
+            super::create(&w.rig, super::background::background("hi"))
+                .await
+                .unwrap(),
+        );
+        let id = super::id_of(&queued);
+        persisted(&w, &id).await;
+
+        hook(&w)
+            .on_expired(&op_of(Some(id)), ExpireOutcome::Uncertain)
+            .await
+            .unwrap();
+        assert_eq!(current(&w, &id).await.status, ResponseState::Failed);
+        let caller = super::principal(&w.rig, &w.rig.stack.key.secret).await;
+        super::reader(&w.rig)
+            .delete(&caller, &id.to_string())
+            .await
+            .unwrap();
+        let deleted = current(&w, &id).await;
+        assert!(deleted.deleted_at.is_some());
+
+        super::settled(&w.rig, 1).await;
+        assert_eq!(
+            current(&w, &id).await,
+            deleted,
+            "the late settlement of the executor writes nothing over a deleted resource"
+        );
+        let read = super::reader(&w.rig)
+            .get(&caller, &id.to_string())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(read, litellm_app::error::AppError::NotFound),
+            "{read:?}"
+        );
+        w.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn executor_loss_through_a_real_expired_ledger_operation() {
+    bounded(async {
+        let w = world("bg_recovery_real_ledger").await;
+        w.rig.stub_responses.script(super::background::stalling());
+        let queued = super::complete(
+            super::create(&w.rig, super::background::background("hi"))
+                .await
+                .unwrap(),
+        );
+        let id = super::id_of(&queued);
+        persisted(&w, &id).await;
+        let expired = sqlx::query!(
+            "UPDATE billing_operations SET lease_until = now() - interval '1 hour'
+              WHERE response_id = $1 AND state = 'dispatched'",
+            id.to_string()
+        )
+        .execute(&w.rig.stack.fx.h.pool)
+        .await
+        .unwrap()
+        .rows_affected();
+        assert_eq!(
+            expired, 1,
+            "the executor's operation is dispatched with a live lease"
+        );
+
+        let (_feed, health) = litellm_app::ops::PgHealthFeed::channel();
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(RecoveryLoop::run(
+            w.rig.stack.repo.clone(),
+            InstanceId::new(Ulid::new()),
+            health,
+            RecoveryConfig {
+                interval: Duration::from_millis(100),
+                batch: 100,
+                lease_ttl: Duration::from_millis(200),
+            },
+            Arc::from(vec![Arc::new(hook(&w)) as Arc<dyn ExpiredOpHook>]),
+            stop.clone(),
+        ));
+        let ended = super::background::until_status(&w, &id, ResponseState::Failed).await;
+        stop.cancel();
+        task.await.unwrap();
+
+        let body = envelope(&w.rig, &ended).await;
+        assert_eq!(body["error"]["code"], "gateway_execution_lost");
+        assert_eq!(items(&w.rig, &ended, true).await, vec![message("kept")]);
+        let ledger = sqlx::query_scalar!(
+            "SELECT state FROM billing_operations WHERE response_id = $1",
+            id.to_string()
+        )
+        .fetch_one(&w.rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            ledger, "uncertain",
+            "the operation moved before the resource ended"
+        );
+        w.rig
+            .svc
+            .responses
+            .registry
+            .drain(Duration::from_millis(300))
+            .await;
         w.rig.close().await;
     })
     .await;

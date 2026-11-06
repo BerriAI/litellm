@@ -20,6 +20,7 @@ pub mod models;
 pub mod partitions;
 pub mod pools;
 pub mod pricing;
+pub mod resources;
 pub mod responses;
 pub mod revision;
 pub mod schema;
