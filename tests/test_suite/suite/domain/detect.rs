@@ -9,9 +9,6 @@ use litellm_domain::detect::secrets::{
 use litellm_domain::detect::words::{MatchMode, matcher};
 use litellm_domain::detect::{Finding, REDACTED, mask};
 
-const ADVERSARIAL_BYTES: usize = 5 * 1024 * 1024;
-const LINEAR_BUDGET: Duration = Duration::from_secs(5);
-
 struct Sample {
     text: String,
     secret: String,
@@ -108,6 +105,23 @@ fn sample(kind: SecretKind) -> Option<Sample> {
             "atp-",
             head(rep("a1B2c3D4e5", 3), 22)
         )),
+        SecretKind::Artifactory => whole(format!("{}{}", "AKC", "a1B2c3D4e5F6")),
+        SecretKind::Cloudant => {
+            let value = rep("a1B2c3D4", 4);
+            captured(format!("cloudant_password = {value}"), &value)
+        }
+        SecretKind::IbmCloudIam => {
+            let value = head(rep("a1B2c3D4e5", 5), 44);
+            captured(format!("ibm_cloud_api_key = {value}"), &value)
+        }
+        SecretKind::IbmCosHmac => {
+            let value = rep("0123456789abcdef", 3);
+            captured(format!("cos_secret_access_key = {value}"), &value)
+        }
+        SecretKind::Softlayer => {
+            let value = rep("a1b2c3d4", 8);
+            captured(format!("softlayer_api_key = {value}"), &value)
+        }
         SecretKind::Keyword => captured("password: Tr0ub4dor&3xYz".to_owned(), "Tr0ub4dor&3xYz"),
         SecretKind::HighEntropyBase64 => {
             whole("qZ8xLm3Vb7Nc2PdR9kYtW5uHj1GfS6aEoX4iBnKe".to_owned())
@@ -117,7 +131,7 @@ fn sample(kind: SecretKind) -> Option<Sample> {
     })
 }
 
-const ALL_KINDS: [SecretKind; 26] = [
+const ALL_KINDS: [SecretKind; 31] = [
     SecretKind::AwsAccessKey,
     SecretKind::AwsSecretKey,
     SecretKind::AzureStorageKey,
@@ -140,6 +154,11 @@ const ALL_KINDS: [SecretKind; 26] = [
     SecretKind::DiscordBotToken,
     SecretKind::TelegramBotToken,
     SecretKind::SquareToken,
+    SecretKind::Artifactory,
+    SecretKind::Cloudant,
+    SecretKind::IbmCloudIam,
+    SecretKind::IbmCosHmac,
+    SecretKind::Softlayer,
     SecretKind::Keyword,
     SecretKind::HighEntropyBase64,
     SecretKind::HighEntropyHex,
@@ -406,38 +425,69 @@ fn pii_scan_sees_through_fullwidth_digits_and_zero_width_characters() {
     assert_eq!(&text[found[0].range.clone()], "1\u{200B}23-45-67\u{FF18}9");
 }
 
-fn timed<T>(f: impl FnOnce() -> T) -> T {
-    let start = Instant::now();
-    let out = f();
+const BASE_BYTES: usize = 512 * 1024;
+const GROWTH_ALLOWANCE: u32 = 3;
+const TIMER_FLOOR: Duration = Duration::from_millis(20);
+const RUNS: usize = 3;
+
+fn best_of(f: &dyn Fn(&str), input: &str) -> Duration {
+    (0..RUNS)
+        .map(|_| {
+            let start = Instant::now();
+            f(input);
+            start.elapsed()
+        })
+        .min()
+        .unwrap_or_default()
+}
+
+fn assert_linear(name: &str, make: fn(usize) -> String, f: &dyn Fn(&str)) {
+    let small = make(BASE_BYTES);
+    let large = make(2 * BASE_BYTES);
+    let t1 = best_of(f, &small).max(TIMER_FLOOR);
+    let t2 = best_of(f, &large);
     assert!(
-        start.elapsed() < LINEAR_BUDGET,
-        "took {:?}",
-        start.elapsed()
+        t2 <= t1 * GROWTH_ALLOWANCE,
+        "{name}: {t1:?} for {BASE_BYTES} bytes but {t2:?} for twice the input"
     );
-    out
 }
 
 #[test]
-fn scan_is_linear_on_adversarial_input() {
-    let inputs = [
-        "a".repeat(ADVERSARIAL_BYTES),
-        "-----BEGIN PRIVATE KEY-----\n".repeat(ADVERSARIAL_BYTES / 28),
-        "a@".repeat(ADVERSARIAL_BYTES / 2),
-        "1.1.1.".repeat(ADVERSARIAL_BYTES / 6),
-        "password=".repeat(ADVERSARIAL_BYTES / 9),
-        "A".repeat(ADVERSARIAL_BYTES - 1) + "\u{200B}",
-        "1 ".repeat(ADVERSARIAL_BYTES / 2),
-    ];
+fn scan_time_grows_linearly_with_adversarial_input() {
     let words = matcher(
         &["needle".to_owned(), "hay".to_owned()],
         MatchMode::WholeWord,
     )
     .unwrap();
-    for input in &inputs {
-        timed(|| scan(input));
-        timed(|| pii::scan(input, &PiiEntity::ALL));
-        timed(|| fenced_blocks(input));
-        timed(|| words.is_match(input));
+    let inputs: [(&str, fn(usize) -> String); 7] = [
+        ("plain run", |n| "a".repeat(n)),
+        ("key headers without footer", |n| {
+            "-----BEGIN PRIVATE KEY-----\n".repeat(n / 28)
+        }),
+        ("emails", |n| "a@".repeat(n / 2)),
+        ("ipv4 chain", |n| "1.1.1.".repeat(n / 6)),
+        ("keyword chain", |n| "password=".repeat(n / 9)),
+        ("non-ascii", |n| "A".repeat(n - 1) + "\u{200B}"),
+        ("digit groups", |n| "1 ".repeat(n / 2)),
+    ];
+    let functions: [(&str, &dyn Fn(&str)); 4] = [
+        ("secrets", &|s| {
+            scan(s);
+        }),
+        ("pii", &|s| {
+            pii::scan(s, &PiiEntity::ALL);
+        }),
+        ("code", &|s| {
+            fenced_blocks(s);
+        }),
+        ("words", &|s| {
+            words.is_match(s);
+        }),
+    ];
+    for (input, make) in inputs {
+        for (function, f) in functions {
+            assert_linear(&format!("{function} on {input}"), make, f);
+        }
     }
 }
 
@@ -612,3 +662,4 @@ fn partially_overlapping_findings_are_both_masked() {
     assert!(!masked.contains("PRIVATE KEY"), "{masked}");
     assert_eq!(masked, REDACTED);
 }
+
