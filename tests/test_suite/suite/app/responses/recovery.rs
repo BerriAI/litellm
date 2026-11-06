@@ -71,7 +71,7 @@ async fn executor_loss_marks_uncertain_and_failed() {
             let target = generating_with_output(&w, "in_progress").await;
             let op = ExpiredOp {
                 response: Some(target),
-                ..op.clone()
+                ..op
             };
             hook(&w).on_expired(&op, outcome).await.unwrap();
             let ended = current(&w, &target).await;
