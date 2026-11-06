@@ -124,7 +124,11 @@ impl ScrapeSource for OrgBudgetSource {
                     let remaining = balance.remaining.to_f64().unwrap_or(f64::NAN);
                     let max = balance.max.to_f64().unwrap_or(f64::NAN);
                     [
-                        Some(org_sample("litellm_org_remaining_budget", balance.org, remaining)),
+                        Some(org_sample(
+                            "litellm_org_remaining_budget",
+                            balance.org,
+                            remaining,
+                        )),
                         Some(org_sample("litellm_org_max_budget", balance.org, max)),
                         balance.remaining_hours.map(|hours| {
                             org_sample("litellm_org_budget_remaining_hours", balance.org, hours)

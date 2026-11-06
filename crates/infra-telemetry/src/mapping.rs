@@ -5,9 +5,10 @@
 //! set is counted under `other` so that a flood of new team, key or tag values cannot grow the
 //! registry without bound.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
+use litellm_domain::ids::OrgId;
 use litellm_ports::telemetry::TenantDims;
 use prometheus::{CounterVec, Opts, Registry};
 
@@ -45,6 +46,7 @@ pub const RESERVED_FAMILY_PREFIXES: [&str; 4] = [
 ];
 
 const OTHER: &str = "other";
+const ORG_PRIVATE: &str = "org_private";
 const NONE: &str = "none";
 const MAX_LABEL_CHARS: usize = 128;
 
@@ -204,22 +206,24 @@ fn matches_pattern(pattern: &str, name: &str) -> bool {
     }
 }
 
-/// The label sets that own a series. At most `cap` are admitted; the others are folded.
+/// The label sets that own a series, per organization: each whitelisted organization has its own
+/// quota of `cap`, so one caller filling its quota cannot take another organization's series.
 struct SeriesBound {
     cap: usize,
-    seen: Mutex<HashSet<Vec<String>>>,
+    seen: Mutex<HashMap<OrgId, HashSet<Vec<String>>>>,
 }
 
 impl SeriesBound {
-    fn admit(&self, labels: &[String]) -> bool {
+    fn admit(&self, org: OrgId, labels: &[String]) -> bool {
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        if seen.contains(labels) {
+        let owned = seen.entry(org).or_default();
+        if owned.contains(labels) {
             return true;
         }
-        if seen.len() >= self.cap {
+        if owned.len() >= self.cap {
             return false;
         }
-        seen.insert(labels.to_vec())
+        owned.insert(labels.to_vec())
     }
 }
 
@@ -251,21 +255,35 @@ impl TenantCounter {
             tenant,
             bound: SeriesBound {
                 cap: config.max_series_per_metric(),
-                seen: Mutex::new(HashSet::new()),
+                seen: Mutex::new(HashMap::new()),
             },
         })
     }
 
-    /// Adds `by` to the series of `base` and the request's tenant values. Returns whether the
-    /// tenant values were folded into `other` because the series cap was reached.
-    pub(crate) fn add(&self, base: &[&str], dims: &TenantDims, by: f64) -> bool {
+    /// Adds `by` to the series of `base` and the request's tenant values. `listed` is the caller's
+    /// organization when it is whitelisted: any other caller has every tenant label set to
+    /// `org_private`. Returns whether the tenant values were folded into `other` because the
+    /// organization's series quota was reached.
+    pub(crate) fn add(
+        &self,
+        base: &[&str],
+        dims: &TenantDims,
+        listed: Option<OrgId>,
+        by: f64,
+    ) -> bool {
         if self.tenant.is_empty() {
             self.vec.with_label_values(base).inc_by(by);
             return false;
         }
         let mut labels: Vec<String> = base.iter().map(|value| (*value).to_owned()).collect();
+        let Some(org) = listed else {
+            labels.extend(self.tenant.iter().map(|_| ORG_PRIVATE.to_owned()));
+            let values: Vec<&str> = labels.iter().map(String::as_str).collect();
+            self.vec.with_label_values(&values).inc_by(by);
+            return false;
+        };
         labels.extend(self.tenant.iter().map(|label| label.value(dims)));
-        let folded = !self.bound.admit(&labels);
+        let folded = !self.bound.admit(org, &labels);
         if folded {
             labels.truncate(base.len());
             labels.extend(self.tenant.iter().map(|_| OTHER.to_owned()));

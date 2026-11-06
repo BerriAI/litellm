@@ -508,11 +508,13 @@ impl Rig {
             stream_write_timeout,
             tune,
             &PrometheusConfig::default(),
+            false,
         )
         .await
     }
 
-    /// As [`Rig::open_tuned`], with the registry built from `prometheus`.
+    /// As [`Rig::open_tuned`], with the registry built from `prometheus` and, when
+    /// `whitelist_caller`, the caller's organization on the metrics whitelist.
     pub(in crate::app) async fn open_configured(
         case: &str,
         setup: Setup,
@@ -521,6 +523,7 @@ impl Rig {
         stream_write_timeout: Duration,
         tune: impl FnOnce(&mut InferenceConfig),
         prometheus: &PrometheusConfig,
+        whitelist_caller: bool,
     ) -> Rig {
         let mut stack = Stack::open(case, setup).await;
         stack.running.caught_up(&stack.fx).await;
@@ -565,7 +568,12 @@ impl Rig {
             clock.clone(),
             Arc::new(Zero),
         ));
-        let metrics = Arc::new(MetricsRegistry::with_prometheus(BTreeSet::new(), prometheus).unwrap());
+        let whitelist = if whitelist_caller {
+            BTreeSet::from([stack.fx.org])
+        } else {
+            BTreeSet::new()
+        };
+        let metrics = Arc::new(MetricsRegistry::with_prometheus(whitelist, prometheus).unwrap());
         let plans = Arc::new(Mutex::new(Vec::new()));
         let admit_delay = Arc::new(AtomicU64::new(0));
         let admit_window = Window::default();

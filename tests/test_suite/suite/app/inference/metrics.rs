@@ -536,12 +536,16 @@ async fn zero_cost_counter_excludes_cache_hits() {
             !has_series(&rig.metrics.render(), "litellm_zero_cost_requests_total"),
             "a priced call is not zero cost"
         );
-        rig.call(capped("any/model-nobody-prices"), &[]).await.unwrap();
+        rig.call(capped("any/model-nobody-prices"), &[])
+            .await
+            .unwrap();
         let series = r#"litellm_zero_cost_requests_total{provider="stubchat"}"#;
         assert_eq!(value_of(&rig.metrics.render(), series), 1.0);
         rig.cache_reuse
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        rig.call(capped("any/model-nobody-prices"), &[]).await.unwrap();
+        rig.call(capped("any/model-nobody-prices"), &[])
+            .await
+            .unwrap();
         let text = rig.metrics.render();
         assert_eq!(
             sum_of(&text, "litellm_cache_hits_total"),
@@ -594,36 +598,67 @@ async fn a_rate_limit_refusal_is_counted_by_scope_type() {
     .await;
 }
 
+async fn open_tenant_rig(case: &str, whitelist_caller: bool) -> Rig {
+    let prometheus = PrometheusConfig::new(
+        &["team".to_owned(), "user".to_owned(), "end_user".to_owned()],
+        100,
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    Rig::open_configured(
+        case,
+        Setup::default(),
+        false,
+        Vec::new(),
+        Duration::from_secs(30),
+        |_| {},
+        &prometheus,
+        whitelist_caller,
+    )
+    .await
+}
+
+fn forged_end_user(model: &str) -> serde_json::Value {
+    json!({"model": model, "user": "forged-end-user",
+           "messages": [{"role": "user", "content": "hi"}]})
+}
+
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn the_callers_team_and_user_label_the_request_counters_when_configured() {
+async fn a_whitelisted_callers_team_and_user_label_the_request_counters_but_not_the_end_user() {
     bounded(async {
-        let prometheus = PrometheusConfig::new(
-            &["team".to_owned(), "user".to_owned()],
-            100,
-            &std::collections::BTreeMap::new(),
-        )
-        .unwrap();
-        let mut rig = Rig::open_configured(
-            "met_tenant",
-            Setup::default(),
-            false,
-            Vec::new(),
-            Duration::from_secs(30),
-            |_| {},
-            &prometheus,
-        )
-        .await;
+        let mut rig = open_tenant_rig("met_tenant", true).await;
         stubbed(&mut rig, "metered").await;
-        rig.call(chat("metered"), &[]).await.unwrap();
+        rig.call(forged_end_user("metered"), &[]).await.unwrap();
         let text = rig.metrics.render();
         let series = format!(
-            r#"litellm_requests_total{{{},status_class="2xx",team="{}",user="{}"}}"#,
+            r#"litellm_requests_total{{end_user="none",{},status_class="2xx",team="{}",user="{}"}}"#,
             group_labels("metered"),
             rig.stack.fx.team,
             rig.stack.fx.owner
         );
         assert_eq!(value_of(&text, &series), 1.0, "{text}");
+        assert!(!text.contains("forged-end-user"), "{text}");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_caller_outside_the_whitelist_gets_org_private_tenant_labels() {
+    bounded(async {
+        let mut rig = open_tenant_rig("met_tenant_private", false).await;
+        stubbed(&mut rig, "metered").await;
+        rig.call(forged_end_user("metered"), &[]).await.unwrap();
+        let text = rig.metrics.render();
+        let series = format!(
+            r#"litellm_requests_total{{end_user="org_private",{},status_class="2xx",team="org_private",user="org_private"}}"#,
+            group_labels("metered")
+        );
+        assert_eq!(value_of(&text, &series), 1.0, "{text}");
+        assert!(!text.contains(&rig.stack.fx.team.to_string()), "{text}");
+        assert!(!text.contains("forged-end-user"), "{text}");
         rig.close().await;
     })
     .await;

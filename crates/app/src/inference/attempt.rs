@@ -21,7 +21,8 @@ use litellm_ports::provider::{
     Call, DeploymentView, Outcome, Protocol, ProviderId, signature_family, upstream_model_of,
 };
 use litellm_ports::telemetry::{
-    DeploymentLabel, MEDIA_IMAGES_GENERATED, MEDIA_VIDEO_SECONDS, RoutingEvent, StatusClass, Surface,
+    DeploymentLabel, MEDIA_IMAGES_GENERATED, MEDIA_VIDEO_SECONDS, RoutingEvent, StatusClass,
+    Surface,
 };
 use rust_decimal::prelude::ToPrimitive;
 use tokio_util::sync::CancellationToken;
@@ -1228,7 +1229,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let status_class = failure
             .status
             .map_or(StatusClass::ServerError, StatusClass::of);
-        metrics.upstream_failure(&self.labels_for(f, &label.provider), status_class);
+        let labels = litellm_ports::telemetry::RequestLabels {
+            org: label.org,
+            model_group: label.model_group.clone(),
+            provider: label.provider.clone(),
+            surface: Surface::Call(E::PROTOCOL),
+            tenant: litellm_ports::telemetry::TenantDims::default(),
+        };
+        metrics.upstream_failure(&labels, status_class);
     }
 
     fn deployment_label(&self, f: &Frozen<E>, deployment: DeploymentId) -> Option<DeploymentLabel> {
@@ -1251,25 +1259,26 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         cost: Option<Money>,
     ) {
         let metrics = &self.svc.service_metrics;
+        let Some(label) = self.deployment_label(f, deployment.id) else {
+            return;
+        };
         let output = usage.output_text.saturating_add(usage.output_reasoning);
         let per_token = output
             .to_f64()
             .filter(|tokens| *tokens > 0.0)
             .and_then(|tokens| Duration::try_from_secs_f64(upstream.as_secs_f64() / tokens).ok());
-        if let (Some(per_token), Some(label)) =
-            (per_token, self.deployment_label(f, deployment.id))
-        {
+        if let Some(per_token) = per_token {
             metrics.latency_per_output_token(&label, per_token);
         }
         if cost.is_some_and(|cost| cost.amount().is_zero()) {
-            metrics.zero_cost_request(&deployment.provider);
+            metrics.zero_cost_request(&label);
         }
         let (images, video_seconds) = media_generated(usage);
         if images > 0 {
-            metrics.media_units(MEDIA_IMAGES_GENERATED, &deployment.provider, images);
+            metrics.media_units(MEDIA_IMAGES_GENERATED, &label, images);
         }
         if video_seconds > 0 {
-            metrics.media_units(MEDIA_VIDEO_SECONDS, &deployment.provider, video_seconds);
+            metrics.media_units(MEDIA_VIDEO_SECONDS, &label, video_seconds);
         }
     }
 

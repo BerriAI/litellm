@@ -399,7 +399,8 @@ impl ServiceMetrics for MetricsRegistry {
             .observe(per_token.as_secs_f64());
     }
 
-    fn zero_cost_request(&self, provider: &str) {
+    fn zero_cost_request(&self, deployment: &DeploymentLabel) {
+        let [_, _, provider] = self.deployment_labels(deployment);
         self.service.zero_cost.with_label_values(&[provider]).inc();
     }
 
@@ -424,7 +425,8 @@ impl ServiceMetrics for MetricsRegistry {
             .observe(took.as_secs_f64());
     }
 
-    fn media_units(&self, kind: &'static str, provider: &str, units: u64) {
+    fn media_units(&self, kind: &'static str, deployment: &DeploymentLabel, units: u64) {
+        let [_, _, provider] = self.deployment_labels(deployment);
         let family = match kind {
             MEDIA_IMAGES_GENERATED => &self.service.images_generated,
             MEDIA_VIDEO_SECONDS => &self.service.video_seconds,

@@ -159,34 +159,24 @@ pub(super) fn plugin_error(error: crate::plugins::PluginRejection) -> AppError {
 }
 
 /// The tenant dimensions of a call, for the request counters that were configured to carry them
-/// (`telemetry.prometheus.tenant_labels`). `key_alias` is the key id and `end_user` the first
-/// identity the request names, since neither the alias nor the team's source order is part of
-/// the principal.
-pub(super) fn tenant_dims(
-    principal: &Principal,
-    tags: &[String],
-    identities: Option<&RequestIdentities>,
-) -> TenantDims {
+/// (`telemetry.prometheus.tenant_labels`), taken from the authenticated principal only. `key_alias`
+/// is the key id and `tag` the first requested tag the key is allowed to use, else its first
+/// default tag. `end_user` stays unset: the request's own end-user identity is not authenticated
+/// and the resolved one is not part of the principal.
+pub(super) fn tenant_dims(principal: &Principal, tags: &[String]) -> TenantDims {
+    let admission = &principal.key_admission;
     TenantDims {
+        org: Some(principal.org),
         team: Some(principal.team.to_string()),
         key_alias: principal.key.map(|key| key.to_string()),
         user: principal.user.map(|user| user.to_string()),
-        end_user: identities.and_then(first_identity).map(str::to_owned),
-        tag: tags.first().cloned(),
+        end_user: None,
+        tag: tags
+            .iter()
+            .find(|tag| admission.allowed_tags.contains(tag))
+            .or_else(|| admission.default_tags.first())
+            .cloned(),
     }
-}
-
-fn first_identity(identities: &RequestIdentities) -> Option<&str> {
-    [
-        &identities.header,
-        &identities.body_user,
-        &identities.anthropic_user_id,
-        &identities.safety_identifier,
-    ]
-    .into_iter()
-    .flatten()
-    .map(String::as_str)
-    .find(|identity| !identity.is_empty())
 }
 
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
@@ -287,11 +277,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             )
             .await?;
         seen.labels = Some(self.labels(&row, "none"));
-        seen.tenant = tenant_dims(
-            &frozen.principal,
-            &frozen.controls.tags,
-            Some(&frozen.identities),
-        );
+        seen.tenant = tenant_dims(&frozen.principal, &frozen.controls.tags);
         seen.spent = Arc::clone(&frozen.spent);
         (0..provenance.invalid).for_each(|_| {
             svc.metrics

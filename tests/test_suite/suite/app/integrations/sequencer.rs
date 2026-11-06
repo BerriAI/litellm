@@ -307,7 +307,7 @@ impl ServiceMetrics for DepthRecorder {
 
     fn latency_per_output_token(&self, _deployment: &DeploymentLabel, _per_token: Duration) {}
 
-    fn zero_cost_request(&self, _provider: &str) {}
+    fn zero_cost_request(&self, _deployment: &litellm_ports::telemetry::DeploymentLabel) {}
 
     fn ratelimit_rejected(&self, _scope_type: &'static str) {}
 
@@ -315,7 +315,13 @@ impl ServiceMetrics for DepthRecorder {
 
     fn overhead_with_guardrails(&self, _l: &RequestLabels, _took: Duration) {}
 
-    fn media_units(&self, _kind: &'static str, _provider: &str, _units: u64) {}
+    fn media_units(
+        &self,
+        _kind: &'static str,
+        _deployment: &litellm_ports::telemetry::DeploymentLabel,
+        _units: u64,
+    ) {
+    }
 
     fn oversize_input(&self, _driver: &'static str) {}
 

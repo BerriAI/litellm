@@ -38,10 +38,21 @@ fn labels(org: Option<OrgId>, tenant: TenantDims) -> RequestLabels {
     }
 }
 
+fn listed_org() -> OrgId {
+    OrgId::new(Ulid::from_parts(1, 1))
+}
+
+fn caller() -> TenantDims {
+    TenantDims {
+        org: Some(listed_org()),
+        ..TenantDims::default()
+    }
+}
+
 fn team(name: &str) -> TenantDims {
     TenantDims {
         team: Some(name.to_owned()),
-        ..TenantDims::default()
+        ..caller()
     }
 }
 
@@ -68,12 +79,16 @@ fn deployment(org: Option<OrgId>, id: &str) -> DeploymentLabel {
 }
 
 fn config(tenant_labels: &[&str], cap: usize) -> PrometheusConfig {
-    let labels: Vec<String> = tenant_labels.iter().map(|label| (*label).to_owned()).collect();
+    let labels: Vec<String> = tenant_labels
+        .iter()
+        .map(|label| (*label).to_owned())
+        .collect();
     PrometheusConfig::new(&labels, cap, &BTreeMap::new()).unwrap()
 }
 
 fn tenant_registry(tenant_labels: &[&str], cap: usize) -> MetricsRegistry {
-    MetricsRegistry::with_prometheus(BTreeSet::new(), &config(tenant_labels, cap)).unwrap()
+    MetricsRegistry::with_prometheus(BTreeSet::from([listed_org()]), &config(tenant_labels, cap))
+        .unwrap()
 }
 
 fn series_of(text: &str, name: &str) -> Vec<String> {
@@ -202,7 +217,10 @@ const ROWS: &[Row] = &[
     Row::Exposed("litellm_deployment_state", &["litellm_deployment_state"]),
     Row::Exposed(
         "litellm_deployment_tpm_limit, litellm_deployment_rpm_limit",
-        &["litellm_deployment_tpm_limit", "litellm_deployment_rpm_limit"],
+        &[
+            "litellm_deployment_tpm_limit",
+            "litellm_deployment_rpm_limit",
+        ],
     ),
     Row::Exposed(
         "litellm_deployment_cooled_down",
@@ -356,7 +374,10 @@ fn register_other_phase_families(registry: &MetricsRegistry) {
         ("litellm_mcp_tool_call_spend_metric", "MCP tool call spend."),
         ("litellm_managed_file_created_total", "Managed files."),
         ("litellm_managed_batch_created_total", "Managed batches."),
-        ("litellm_check_batch_cost_checks_total", "Batch cost checks."),
+        (
+            "litellm_check_batch_cost_checks_total",
+            "Batch cost checks.",
+        ),
     ] {
         registry
             .register_family(name, help, FAMILY_LABELS)
@@ -374,15 +395,15 @@ fn drive(registry: &MetricsRegistry, listed: OrgId) {
     registry.cache(&l, false);
     registry.upstream_failure(&l, StatusClass::ServerError);
     registry.overhead_with_guardrails(&l, Duration::from_millis(4));
-    registry.media_units(MEDIA_IMAGES_GENERATED, "openai", 2);
-    registry.media_units(MEDIA_VIDEO_SECONDS, "openai", 3);
     let d = deployment(Some(listed), "01DEPLOYMENT");
+    registry.media_units(MEDIA_IMAGES_GENERATED, &d, 2);
+    registry.media_units(MEDIA_VIDEO_SECONDS, &d, 3);
     registry.deployment_attempt(&d, AttemptOutcome::Success);
     registry.deployment_attempt(&d, AttemptOutcome::Failure);
     registry.fallback_outcome(true);
     registry.fallback_outcome(false);
     registry.latency_per_output_token(&d, Duration::from_millis(7));
-    registry.zero_cost_request("openai");
+    registry.zero_cost_request(&d);
     registry.ratelimit_rejected("team");
     registry.guardrail(
         "content_filter",
@@ -431,19 +452,28 @@ async fn every_row_of_the_disposition_table_is_registered_renamed_or_listed_abse
         match row {
             Row::Exposed(old, names) => {
                 for name in *names {
-                    assert!(exposes(&text, name), "{old}: {name} is not exposed:\n{text}");
+                    assert!(
+                        exposes(&text, name),
+                        "{old}: {name} is not exposed:\n{text}"
+                    );
                 }
             }
             Row::Absent(old, names) => {
                 for name in *names {
-                    assert!(is_absent_by_design(name), "{old}: {name} is not listed absent");
+                    assert!(
+                        is_absent_by_design(name),
+                        "{old}: {name} is not listed absent"
+                    );
                     assert!(!exposes(&text, name), "{old}: {name} is exposed:\n{text}");
                 }
             }
         }
     }
     for name in exposed_names(&text) {
-        assert!(!is_absent_by_design(&name), "{name} is exposed but listed absent");
+        assert!(
+            !is_absent_by_design(&name),
+            "{name} is exposed but listed absent"
+        );
     }
     drop(t.fx);
 }
@@ -458,17 +488,26 @@ fn deployment_counters_and_latency_per_output_token_follow_attempt_settlement() 
     let text = registry.render();
     let series = r#"{deployment="01DEP",model_group="chat",provider="openai"}"#;
     assert_eq!(
-        value_of(&text, &format!("litellm_deployment_failure_responses_total{series}")),
+        value_of(
+            &text,
+            &format!("litellm_deployment_failure_responses_total{series}")
+        ),
         1.0,
         "{text}"
     );
     assert_eq!(
-        value_of(&text, &format!("litellm_deployment_success_responses_total{series}")),
+        value_of(
+            &text,
+            &format!("litellm_deployment_success_responses_total{series}")
+        ),
         1.0,
         "{text}"
     );
     assert_eq!(
-        value_of(&text, &format!("litellm_deployment_total_requests_total{series}")),
+        value_of(
+            &text,
+            &format!("litellm_deployment_total_requests_total{series}")
+        ),
         2.0,
         "{text}"
     );
@@ -484,8 +523,14 @@ fn deployment_counters_and_latency_per_output_token_follow_attempt_settlement() 
     registry.fallback_outcome(true);
     registry.fallback_outcome(false);
     let text = registry.render();
-    assert!(text.contains("litellm_deployment_successful_fallbacks_total 2\n"), "{text}");
-    assert!(text.contains("litellm_deployment_failed_fallbacks_total 1\n"), "{text}");
+    assert!(
+        text.contains("litellm_deployment_successful_fallbacks_total 2\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("litellm_deployment_failed_fallbacks_total 1\n"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -536,15 +581,29 @@ async fn capacity_gauges_skip_unknown_limits() {
     let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
     registry.register_source("deployment_capacity", Arc::new(t.capacity));
     let text = registry.scrape().await;
-    let line = |name: &str, id| {
-        format!(r#"{name}{{deployment="{id}",model_group="chat",provider="#)
-    };
-    assert!(text.contains(&line("litellm_deployment_rpm_limit", sized)), "{text}");
-    assert!(text.contains(&line("litellm_deployment_tpm_limit", sized)), "{text}");
-    for name in ["litellm_deployment_rpm_limit", "litellm_deployment_tpm_limit"] {
-        assert!(!text.contains(&line(name, unknown)), "{name} of the unknown one:\n{text}");
+    let line =
+        |name: &str, id| format!(r#"{name}{{deployment="{id}",model_group="chat",provider="#);
+    assert!(
+        text.contains(&line("litellm_deployment_rpm_limit", sized)),
+        "{text}"
+    );
+    assert!(
+        text.contains(&line("litellm_deployment_tpm_limit", sized)),
+        "{text}"
+    );
+    for name in [
+        "litellm_deployment_rpm_limit",
+        "litellm_deployment_tpm_limit",
+    ] {
+        assert!(
+            !text.contains(&line(name, unknown)),
+            "{name} of the unknown one:\n{text}"
+        );
     }
-    assert!(text.contains(&line("litellm_deployment_cooled_down", unknown)), "{text}");
+    assert!(
+        text.contains(&line("litellm_deployment_cooled_down", unknown)),
+        "{text}"
+    );
     drop(t.fx);
 }
 
@@ -559,13 +618,26 @@ async fn org_budget_gauges_exist_only_for_whitelisted_orgs() {
     let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
     registry.register_source(
         "org_budget",
-        Arc::new(OrgBudgetSource::new(stats.clone(), &BTreeSet::from([listed]))),
+        Arc::new(OrgBudgetSource::new(
+            stats.clone(),
+            &BTreeSet::from([listed]),
+        )),
     );
     let text = registry.scrape().await;
-    assert!(text.contains(&format!(r#"litellm_org_remaining_budget{{org="{listed}"}} 75"#)), "{text}");
-    assert!(text.contains(&format!(r#"litellm_org_max_budget{{org="{listed}"}} 100"#)), "{text}");
     assert!(
-        text.contains(&format!(r#"litellm_org_budget_remaining_hours{{org="{listed}"}} 12.5"#)),
+        text.contains(&format!(
+            r#"litellm_org_remaining_budget{{org="{listed}"}} 75"#
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(r#"litellm_org_max_budget{{org="{listed}"}} 100"#)),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            r#"litellm_org_budget_remaining_hours{{org="{listed}"}} 12.5"#
+        )),
         "{text}"
     );
     assert!(!text.contains(&other.to_string()), "{text}");
@@ -578,7 +650,11 @@ async fn org_budget_gauges_exist_only_for_whitelisted_orgs() {
     let before = stats.budget_asks.load(Ordering::SeqCst);
     let text = none.scrape().await;
     assert!(!text.contains("litellm_org_"), "{text}");
-    assert_eq!(stats.budget_asks.load(Ordering::SeqCst), before, "no whitelist, no read");
+    assert_eq!(
+        stats.budget_asks.load(Ordering::SeqCst),
+        before,
+        "no whitelist, no read"
+    );
 }
 
 #[tokio::test]
@@ -592,7 +668,10 @@ async fn a_budget_that_never_resets_has_no_remaining_hours() {
     );
     let text = registry.scrape().await;
     assert!(text.contains("litellm_org_remaining_budget{"), "{text}");
-    assert!(!text.contains("litellm_org_budget_remaining_hours"), "{text}");
+    assert!(
+        !text.contains("litellm_org_budget_remaining_hours"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -613,7 +692,10 @@ fn guardrail_label_is_the_driver_name_not_the_instance_name() {
     let text = registry.render();
     let series = r#"{guardrail_name="content_filter",mode="post_call","#;
     assert_eq!(
-        value_of(&text, &format!("litellm_guardrail_requests_total{series}status=\"success\"}}")),
+        value_of(
+            &text,
+            &format!("litellm_guardrail_requests_total{series}status=\"success\"}}")
+        ),
         1.0,
         "{text}"
     );
@@ -637,7 +719,11 @@ fn guardrail_label_is_the_driver_name_not_the_instance_name() {
         !text.contains(r#"litellm_guardrail_errors_total{guardrail_name="content_filter",mode="post_call",status="success""#),
         "a success is not an error: {text}"
     );
-    assert_eq!(series_of(&text, "litellm_guardrail_latency_seconds_count").len(), 2, "{text}");
+    assert_eq!(
+        series_of(&text, "litellm_guardrail_latency_seconds_count").len(),
+        2,
+        "{text}"
+    );
 }
 
 #[test]
@@ -655,13 +741,22 @@ fn guardrail_and_integration_names_are_never_labels() {
     let text = registry.render();
     assert!(!text.contains("tenant_secret_name"), "{text}");
     assert_eq!(
-        value_of(&text, r#"litellm_integration_delivery_failures_total{integration_kind="webhook"}"#),
+        value_of(
+            &text,
+            r#"litellm_integration_delivery_failures_total{integration_kind="webhook"}"#
+        ),
         1.0,
         "a delivered batch is not a failure: {text}"
     );
-    for line in text.lines().filter(|line| line.starts_with("litellm_integration_")) {
+    for line in text
+        .lines()
+        .filter(|line| line.starts_with("litellm_integration_"))
+    {
         assert!(line.contains("integration_kind=\"webhook\""), "{line}");
-        assert!(!line.contains("destination") && !line.contains("integration_id"), "{line}");
+        assert!(
+            !line.contains("destination") && !line.contains("integration_id"),
+            "{line}"
+        );
     }
 }
 
@@ -669,6 +764,7 @@ fn guardrail_and_integration_names_are_never_labels() {
 fn defaults_have_no_tenant_labels() {
     let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
     let dims = TenantDims {
+        org: Some(listed_org()),
         team: Some("team-a".to_owned()),
         key_alias: Some("key-a".to_owned()),
         user: Some("user-a".to_owned()),
@@ -677,10 +773,20 @@ fn defaults_have_no_tenant_labels() {
     };
     registry.request(&labels(None, dims), &outcome(StatusClass::ServerError));
     let text = registry.render();
-    for forbidden in ["team", "key_alias", "user", "end_user", "tag-a", "request_id"] {
+    for forbidden in [
+        "team",
+        "key_alias",
+        "user",
+        "end_user",
+        "tag-a",
+        "request_id",
+    ] {
         assert!(!text.contains(forbidden), "{forbidden} in:\n{text}");
     }
-    assert!(!exposes(&text, "litellm_metric_series_folded_total") || series_of(&text, "litellm_metric_series_folded_total").is_empty());
+    assert!(
+        !exposes(&text, "litellm_metric_series_folded_total")
+            || series_of(&text, "litellm_metric_series_folded_total").is_empty()
+    );
     assert_eq!(PrometheusConfig::default().max_series_per_metric(), 10_000);
 }
 
@@ -697,7 +803,10 @@ fn tenant_labels_fold_at_the_series_cap() {
     let requests = series_of(&text, "litellm_requests_total");
     assert_eq!(requests.len(), 11, "{text}");
     assert_eq!(
-        requests.iter().filter(|line| line.contains(r#"team="other""#)).count(),
+        requests
+            .iter()
+            .filter(|line| line.contains(r#"team="other""#))
+            .count(),
         1,
         "{text}"
     );
@@ -706,17 +815,33 @@ fn tenant_labels_fold_at_the_series_cap() {
         "the 11th team has no series of its own: {text}"
     );
     assert_eq!(
-        value_of(&text, r#"litellm_metric_series_folded_total{metric="litellm_requests_total"}"#),
+        value_of(
+            &text,
+            r#"litellm_metric_series_folded_total{metric="litellm_requests_total"}"#
+        ),
         1.0,
         "{text}"
     );
 
-    registry.request(&labels(None, team("team-10")), &outcome(StatusClass::Success));
-    registry.request(&labels(None, team("team-00")), &outcome(StatusClass::Success));
+    registry.request(
+        &labels(None, team("team-10")),
+        &outcome(StatusClass::Success),
+    );
+    registry.request(
+        &labels(None, team("team-00")),
+        &outcome(StatusClass::Success),
+    );
     let text = registry.render();
-    assert_eq!(series_of(&text, "litellm_requests_total").len(), 11, "{text}");
     assert_eq!(
-        value_of(&text, r#"litellm_metric_series_folded_total{metric="litellm_requests_total"}"#),
+        series_of(&text, "litellm_requests_total").len(),
+        11,
+        "{text}"
+    );
+    assert_eq!(
+        value_of(
+            &text,
+            r#"litellm_metric_series_folded_total{metric="litellm_requests_total"}"#
+        ),
         2.0,
         "{text}"
     );
@@ -724,7 +849,10 @@ fn tenant_labels_fold_at_the_series_cap() {
         .into_iter()
         .find(|line| line.contains(r#"team="team-00""#))
         .unwrap();
-    assert!(known.ends_with(" 2"), "a team that had its series keeps it: {known}");
+    assert!(
+        known.ends_with(" 2"),
+        "a team that had its series keeps it: {known}"
+    );
     let other = series_of(&text, "litellm_requests_total")
         .into_iter()
         .find(|line| line.contains(r#"team="other""#))
@@ -743,7 +871,7 @@ fn series_count_is_bounded_under_adversarial_label_values() {
         let dims = TenantDims {
             team: Some(format!("{index}\"\n\\{}", "x".repeat(5_000))),
             tag: Some(format!("tag-{index}")),
-            ..TenantDims::default()
+            ..caller()
         };
         registry.request(&labels(None, dims), &outcome(StatusClass::ServerError));
     }
@@ -765,7 +893,11 @@ fn series_count_is_bounded_under_adversarial_label_values() {
 
 #[test]
 fn request_id_label_is_rejected_by_config_validation() {
-    let refused = PrometheusConfig::new(&["team".to_owned(), "request_id".to_owned()], 100, &BTreeMap::new());
+    let refused = PrometheusConfig::new(
+        &["team".to_owned(), "request_id".to_owned()],
+        100,
+        &BTreeMap::new(),
+    );
     assert_eq!(refused, Err(MappingError::RequestIdLabel));
     let per_metric = BTreeMap::from([(
         "litellm_requests_total".to_owned(),
@@ -795,27 +927,32 @@ fn per_metric_label_subset_cannot_widen() {
         PrometheusConfig::new(&["team".to_owned()], 100, &widen),
         Err(MappingError::WidenedLabels { .. })
     ));
-    let unknown = BTreeMap::from([("litellm_cache_hits_total".to_owned(), vec!["team".to_owned()])]);
+    let unknown = BTreeMap::from([(
+        "litellm_cache_hits_total".to_owned(),
+        vec!["team".to_owned()],
+    )]);
     assert!(matches!(
         PrometheusConfig::new(&["team".to_owned()], 100, &unknown),
         Err(MappingError::UnknownMetric(_))
     ));
 
-    let narrow = BTreeMap::from([(
-        "litellm_requests_total".to_owned(),
-        vec!["team".to_owned()],
-    )]);
-    let config = PrometheusConfig::new(&["team".to_owned(), "user".to_owned()], 100, &narrow).unwrap();
-    let registry = MetricsRegistry::with_prometheus(BTreeSet::new(), &config).unwrap();
+    let narrow = BTreeMap::from([("litellm_requests_total".to_owned(), vec!["team".to_owned()])]);
+    let config =
+        PrometheusConfig::new(&["team".to_owned(), "user".to_owned()], 100, &narrow).unwrap();
+    let registry =
+        MetricsRegistry::with_prometheus(BTreeSet::from([listed_org()]), &config).unwrap();
     let dims = TenantDims {
         team: Some("team-a".to_owned()),
         user: Some("user-a".to_owned()),
-        ..TenantDims::default()
+        ..caller()
     };
     registry.request(&labels(None, dims), &outcome(StatusClass::Success));
     let text = registry.render();
     let requests = series_of(&text, "litellm_requests_total");
-    assert!(requests[0].contains(r#"team="team-a""#) && !requests[0].contains("user="), "{text}");
+    assert!(
+        requests[0].contains(r#"team="team-a""#) && !requests[0].contains("user="),
+        "{text}"
+    );
     let spend = series_of(&text, "litellm_spend_total");
     assert!(
         spend[0].contains(r#"team="team-a""#) && spend[0].contains(r#"user="user-a""#),
@@ -826,7 +963,10 @@ fn per_metric_label_subset_cannot_widen() {
 #[test]
 fn tenant_values_missing_from_a_request_are_none() {
     let registry = tenant_registry(&["team", "end_user"], 10);
-    registry.request(&labels(None, team("team-a")), &outcome(StatusClass::Success));
+    registry.request(
+        &labels(None, team("team-a")),
+        &outcome(StatusClass::Success),
+    );
     let text = registry.render();
     assert!(
         text.contains(r#"end_user="none""#) && text.contains(r#"team="team-a""#),
@@ -838,15 +978,26 @@ fn tenant_values_missing_from_a_request_are_none() {
 fn registered_families_are_idempotent_and_limited_to_the_reserved_prefixes() {
     let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
     let first = registry
-        .register_family("litellm_mcp_tool_calls_total", "MCP tool calls.", FAMILY_LABELS)
+        .register_family(
+            "litellm_mcp_tool_calls_total",
+            "MCP tool calls.",
+            FAMILY_LABELS,
+        )
         .unwrap();
     let second = registry
-        .register_family("litellm_mcp_tool_calls_total", "MCP tool calls.", FAMILY_LABELS)
+        .register_family(
+            "litellm_mcp_tool_calls_total",
+            "MCP tool calls.",
+            FAMILY_LABELS,
+        )
         .unwrap();
     first.with_label_values(&["a"]).inc();
     second.with_label_values(&["a"]).inc();
     let text = registry.render();
-    assert!(text.contains(r#"litellm_mcp_tool_calls_total{server="a"} 2"#), "{text}");
+    assert!(
+        text.contains(r#"litellm_mcp_tool_calls_total{server="a"} 2"#),
+        "{text}"
+    );
     assert_eq!(
         registry
             .register_family("litellm_mcp_tool_calls_total", "MCP tool calls.", &["tool"])
@@ -876,8 +1027,14 @@ async fn global_counters_have_no_labels() {
         ("litellm_teams_count", 3),
         ("litellm_team_members_metric", 11),
     ] {
-        assert!(text.contains(&format!("\n{name} {value}\n")), "{name}:\n{text}");
-        assert!(!text.contains(&format!("{name}{{")), "{name} carries labels:\n{text}");
+        assert!(
+            text.contains(&format!("\n{name} {value}\n")),
+            "{name}:\n{text}"
+        );
+        assert!(
+            !text.contains(&format!("{name}{{")),
+            "{name} carries labels:\n{text}"
+        );
     }
 }
 
@@ -893,4 +1050,139 @@ async fn platform_counts_are_read_once_per_ttl() {
     uncached.collect().await;
     uncached.collect().await;
     assert_eq!(stats.count_reads.load(Ordering::SeqCst), 3);
+}
+
+fn other_org() -> OrgId {
+    OrgId::new(Ulid::from_parts(2, 2))
+}
+
+fn asserted(org: Option<OrgId>) -> TenantDims {
+    TenantDims {
+        org,
+        team: Some("secret-team".to_owned()),
+        key_alias: Some("secret-key".to_owned()),
+        user: Some("secret-user".to_owned()),
+        end_user: Some("forged-end-user".to_owned()),
+        tag: Some("forged-tag".to_owned()),
+    }
+}
+
+#[test]
+fn a_caller_outside_the_whitelist_gets_org_private_for_every_tenant_label() {
+    let registry = tenant_registry(&["team", "key_alias", "user", "end_user", "tag"], 10);
+    for org in [Some(other_org()), None] {
+        registry.request(
+            &labels(None, asserted(org)),
+            &outcome(StatusClass::ServerError),
+        );
+    }
+    let text = registry.render();
+    for label in ["team", "key_alias", "user", "end_user", "tag"] {
+        assert!(
+            text.contains(&format!(r#"{label}="org_private""#)),
+            "{label}: {text}"
+        );
+    }
+    for leaked in [
+        "secret-team",
+        "secret-key",
+        "secret-user",
+        "forged-end-user",
+        "forged-tag",
+    ] {
+        assert!(!text.contains(leaked), "{leaked} leaked:\n{text}");
+    }
+    assert!(
+        series_of(&text, "litellm_metric_series_folded_total").is_empty(),
+        "a caller outside the whitelist uses no quota: {text}"
+    );
+}
+
+#[test]
+fn a_whitelisted_caller_keeps_the_values_it_asserts() {
+    let registry = tenant_registry(&["team", "tag"], 10);
+    registry.request(
+        &labels(None, asserted(Some(listed_org()))),
+        &outcome(StatusClass::Success),
+    );
+    let text = registry.render();
+    assert!(
+        text.contains(r#"tag="forged-tag""#) && text.contains(r#"team="secret-team""#),
+        "{text}"
+    );
+}
+
+#[test]
+fn one_orgs_quota_does_not_take_another_orgs_series() {
+    let first = listed_org();
+    let second = OrgId::new(Ulid::from_parts(3, 3));
+    let registry =
+        MetricsRegistry::with_prometheus(BTreeSet::from([first, second]), &config(&["team"], 2))
+            .unwrap();
+    let dims = |org: OrgId, name: &str| TenantDims {
+        org: Some(org),
+        team: Some(name.to_owned()),
+        ..TenantDims::default()
+    };
+    for index in 0..5 {
+        registry.request(
+            &labels(None, dims(first, &format!("first-{index}"))),
+            &outcome(StatusClass::Success),
+        );
+    }
+    registry.request(
+        &labels(None, dims(second, "second-own")),
+        &outcome(StatusClass::Success),
+    );
+    let text = registry.render();
+    let requests = series_of(&text, "litellm_requests_total");
+    assert!(
+        requests
+            .iter()
+            .any(|line| line.contains(r#"team="second-own""#)),
+        "the other organization still gets its own series: {text}"
+    );
+    assert_eq!(
+        value_of(
+            &text,
+            r#"litellm_metric_series_folded_total{metric="litellm_requests_total"}"#
+        ),
+        3.0,
+        "only the organization that filled its quota folds: {text}"
+    );
+}
+
+#[test]
+fn private_deployments_do_not_name_their_provider_in_zero_cost_and_media() {
+    let registry = MetricsRegistry::new(BTreeSet::from([listed_org()])).unwrap();
+    let with = |org: Option<OrgId>, provider: &str| DeploymentLabel {
+        org,
+        model_group: "chat".to_owned(),
+        provider: provider.to_owned(),
+        deployment: "01DEP".to_owned(),
+    };
+    for deployment in [
+        with(None, "platform-provider"),
+        with(Some(listed_org()), "listed-provider"),
+        with(Some(other_org()), "tenant-provider"),
+    ] {
+        registry.zero_cost_request(&deployment);
+        registry.media_units(MEDIA_IMAGES_GENERATED, &deployment, 1);
+        registry.media_units(MEDIA_VIDEO_SECONDS, &deployment, 1);
+    }
+    let text = registry.render();
+    assert!(!text.contains("tenant-provider"), "{text}");
+    for name in [
+        "litellm_zero_cost_requests_total",
+        "litellm_images_generated_total",
+        "litellm_video_duration_seconds_total",
+    ] {
+        for provider in ["platform-provider", "listed-provider", "org_private"] {
+            assert_eq!(
+                value_of(&text, &format!(r#"{name}{{provider="{provider}"}}"#)),
+                1.0,
+                "{name} {provider}: {text}"
+            );
+        }
+    }
 }
