@@ -3210,3 +3210,107 @@ impl Stack {
         self.running.caught_up(&self.fx).await;
     }
 }
+
+/// An abandon the ledger cannot confirm is logged and leaves the reservation to recovery, but the
+/// request's limiter counts and permit are still given back.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn abandon_with_the_ledger_down_still_gives_the_limiter_back() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_abandon_ledger_down",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let (logs, _guard) = capture_logs();
+        let quick = PgPools::connect(&PoolsConfig {
+            url: SecretValue::new(s.fx.h.db.url()),
+            read_replica_url: None,
+            sizes: test_pool_sizes(),
+            acquire_timeout: Duration::from_secs(1),
+            analytics_statement_timeout: Duration::from_secs(30),
+            admission_statement_timeout: Duration::from_secs(30),
+            application_name: s.app_name.clone(),
+            close_timeout: Duration::from_secs(30),
+        })
+        .await
+        .unwrap();
+        let repo = PgBillingRepo::new(
+            &quick,
+            BillingConfig {
+                lease_ttl: Duration::from_secs(600),
+                accrual_lookback_days: 7,
+            },
+            Arc::new(UlidGen),
+        );
+        let service = service_over(
+            &repo,
+            &s.limiter,
+            &s.end_users,
+            &s.backlog,
+            &s.running,
+            &s.fx,
+            s.cfg,
+        );
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let t = service.admit(&p, AdmissionShape::CALL, plan).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        assert_eq!(s.permits(&s.team_scope()).await.len(), 1);
+
+        let (closed, _) = s.fx.h.db.close_to_new_connections().await.unwrap();
+        service.abandon(t).await;
+        closed.reopen().await.unwrap();
+
+        logged_times(&logs, "admission_abort_failed", 1).await;
+        permits_become(&s, &s.team_scope(), 0).await;
+        assert_eq!(s.state(op).await, "reserved");
+        quick.close().await.unwrap();
+        s.close().await;
+    })
+    .await;
+}
+
+/// A settlement the ledger refuses as a caller defect is not retried: the error carries the
+/// refusal, the ticket is finished (its permit is released) and the operation is unchanged.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn refused_settlement_finishes_the_ticket_without_a_retry() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_settle_refused",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        s.service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+
+        let mut proven_zero = s.item(op, "0.01");
+        proven_zero.event = BillingEvent::Settle {
+            basis: SettlementBasis::ProvenZero,
+        };
+        match s.service.settle(t, vec![proven_zero], 0).await {
+            Err(SettleError::Failed(BillingError::InvalidBatch(_))) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(s.state(op).await, "dispatched");
+        permits_become(&s, &s.team_scope(), 0).await;
+        s.close().await;
+    })
+    .await;
+}
