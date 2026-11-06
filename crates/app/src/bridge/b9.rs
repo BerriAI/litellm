@@ -479,6 +479,7 @@ fn output_content(parts: Vec<Out>, rec: &mut Recorder) -> Result<Vec<Value>, Bri
             Out::Thought(text) => {
                 out.push(json!({"type": "thought", "summary": [{"type": "text", "text": text}]}));
             }
+            Out::Sealed(state) => rec.lossy(state.lost()),
             Out::Call { id, name, arguments } => out.push(
                 json!({"type": "function_call", "id": id, "name": name, "arguments": arguments_value(&arguments)?}),
             ),
@@ -702,6 +703,7 @@ impl Writer for InteractionsWriter {
                 json!({"type": "thought_summary", "content": {"type": "text", "text": text}}),
                 &mut out,
             ),
+            Ev::Sealed { state, .. } => rec.lossy(state.lost()),
             Ev::ToolStart {
                 choice,
                 slot,

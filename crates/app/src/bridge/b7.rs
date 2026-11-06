@@ -1173,11 +1173,32 @@ pub(super) enum Finish {
     Other,
 }
 
+/// Opaque reasoning state of the upstream that follows the `Thought` it belongs to. It only
+/// replays to the provider family that issued it (§7.1, §8.3), so a source that cannot hold it
+/// reports it with [`Sealed::lost`] and never shows it as a field of another protocol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Sealed {
+    Signature(String),
+    Redacted(String),
+    Encrypted { id: Option<String>, value: String },
+}
+
+impl Sealed {
+    pub(super) fn lost(&self) -> &'static str {
+        match self {
+            Sealed::Signature(_) => "reasoning.signature",
+            Sealed::Redacted(_) => "reasoning.redacted",
+            Sealed::Encrypted { .. } => "reasoning.encrypted_content",
+        }
+    }
+}
+
 /// One unit of assistant output. Tool call ids are already restored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Out {
     Text(String),
     Thought(String),
+    Sealed(Sealed),
     Refusal(String),
     Call {
         id: String,
@@ -1264,8 +1285,9 @@ fn tokens_of_chat(usage: &chat::Usage, rec: &mut Recorder) -> Result<Tokens, Bri
         lossy_unknown(rec, "usage.completion_tokens_details", &details.extra, &[]);
         let predicted = details
             .accepted_prediction_tokens
-            .or(details.rejected_prediction_tokens);
-        if predicted.is_some() {
+            .unwrap_or(0)
+            .max(details.rejected_prediction_tokens.unwrap_or(0));
+        if predicted > 0 {
             rec.lossy("usage.prediction_tokens");
         }
     }
@@ -1398,26 +1420,25 @@ pub(super) fn respond<D, S>(
     Ok((out, rec.finish()))
 }
 
-fn chat_thinking(blocks: &[chat::ThinkingBlock], rec: &mut Recorder) -> String {
-    blocks
-        .iter()
-        .map(|block| match block {
+fn chat_thinking(blocks: &[chat::ThinkingBlock]) -> (String, Vec<Sealed>) {
+    let mut text = String::new();
+    let mut sealed = Vec::new();
+    for block in blocks {
+        match block {
             chat::ThinkingBlock::Thinking {
                 thinking,
                 signature,
                 ..
             } => {
-                if signature.is_some() {
-                    rec.lossy("reasoning.signature");
-                }
-                thinking.clone().unwrap_or_default()
+                text.push_str(thinking.as_deref().unwrap_or_default());
+                sealed.extend(signature.clone().map(Sealed::Signature));
             }
-            chat::ThinkingBlock::RedactedThinking { .. } => {
-                rec.lossy("reasoning.redacted");
-                String::new()
+            chat::ThinkingBlock::RedactedThinking { data, .. } => {
+                sealed.push(Sealed::Redacted(data.clone().unwrap_or_default()));
             }
-        })
-        .collect()
+        }
+    }
+    (text, sealed)
 }
 
 fn chat_finish(reason: Option<&str>, rec: &mut Recorder) -> Finish {
@@ -1478,14 +1499,15 @@ fn chat_choice(
         return Err(malformed("choices.message.role"));
     }
     lossy_unknown(rec, "message", &message.extra, &[]);
-    let blocks = message
+    let (blocks, sealed) = message
         .thinking_blocks
         .as_deref()
-        .map(|blocks| chat_thinking(blocks, rec))
+        .map(chat_thinking)
         .unwrap_or_default();
     let thought = message.reasoning_content.unwrap_or(blocks);
     let mut parts = Vec::new();
     parts.extend((!thought.is_empty()).then_some(Out::Thought(thought)));
+    parts.extend(sealed.into_iter().map(Out::Sealed));
     parts.extend(
         message
             .content
@@ -1567,7 +1589,7 @@ fn messages_block(
     block: messages::ContentBlock,
     cx: &ReplyCx<'_>,
     rec: &mut Recorder,
-) -> Result<Option<Out>, BridgeError> {
+) -> Result<Vec<Out>, BridgeError> {
     use messages::ContentBlock;
     Ok(match block {
         ContentBlock::Text(text) => {
@@ -1575,26 +1597,26 @@ fn messages_block(
             if cited {
                 rec.lossy("citations");
             }
-            Some(Out::Text(text.text))
+            vec![Out::Text(text.text)]
         }
         ContentBlock::Thinking(thinking) => {
-            if thinking.signature.is_some() {
-                rec.lossy("reasoning.signature");
-            }
-            Some(Out::Thought(thinking.thinking))
+            let signature = thinking.signature.map(|s| Out::Sealed(Sealed::Signature(s)));
+            std::iter::once(Out::Thought(thinking.thinking))
+                .chain(signature)
+                .collect()
         }
-        ContentBlock::RedactedThinking(_) => {
-            rec.lossy("reasoning.redacted");
-            Some(Out::Thought(String::new()))
-        }
-        ContentBlock::ToolUse(call) => Some(Out::Call {
+        ContentBlock::RedactedThinking(redacted) => vec![
+            Out::Thought(String::new()),
+            Out::Sealed(Sealed::Redacted(redacted.data)),
+        ],
+        ContentBlock::ToolUse(call) => vec![Out::Call {
             id: cx.ids.restore(&call.id),
             name: call.name,
             arguments: call.input.get().to_owned(),
-        }),
+        }],
         ContentBlock::ServerToolUse(_) => {
             unrepresentable(rec, "server_tool_use")?;
-            None
+            Vec::new()
         }
         ContentBlock::Other(raw) => {
             let kind = serde_json::from_str::<Value>(raw.get()).ok();
@@ -1602,14 +1624,14 @@ fn messages_block(
                 rec,
                 kind.as_ref().and_then(type_name).unwrap_or("content_block"),
             )?;
-            None
+            Vec::new()
         }
         ContentBlock::Image(_)
         | ContentBlock::Document(_)
         | ContentBlock::SearchResult(_)
         | ContentBlock::ToolResult(_) => {
             unrepresentable(rec, "content_block")?;
-            None
+            Vec::new()
         }
     })
 }
@@ -1649,10 +1671,7 @@ fn output_parts(content: Option<&RawValue>, rec: &mut Recorder) -> Result<Vec<Ou
     Ok(out)
 }
 
-fn reasoning_text(item: &responses::Reasoning, rec: &mut Recorder) -> Result<String, BridgeError> {
-    if item.encrypted_content.is_some() {
-        rec.lossy("reasoning.encrypted_content");
-    }
+fn reasoning_text(item: &responses::Reasoning) -> Result<String, BridgeError> {
     #[derive(Deserialize)]
     struct SummaryText {
         text: String,
@@ -1760,7 +1779,17 @@ fn responses_item(
             name: call.name,
             arguments: call.arguments,
         }]),
-        responses::Item::Reasoning(item) => Ok(vec![Out::Thought(reasoning_text(&item, rec)?)]),
+        responses::Item::Reasoning(item) => {
+            let sealed = item.encrypted_content.clone().map(|value| {
+                Out::Sealed(Sealed::Encrypted {
+                    id: item.id.clone(),
+                    value,
+                })
+            });
+            Ok(std::iter::once(Out::Thought(reasoning_text(&item)?))
+                .chain(sealed)
+                .collect())
+        }
         responses::Item::FunctionCallOutput(_) => {
             unrepresentable(rec, "function_call_output")?;
             Ok(Vec::new())
@@ -1792,6 +1821,10 @@ pub(super) enum Ev {
     Thought {
         choice: u32,
         text: String,
+    },
+    Sealed {
+        choice: u32,
+        state: Sealed,
     },
     Refusal {
         choice: u32,
@@ -1965,10 +1998,10 @@ impl ChatReader {
         }
         let delta = choice.delta;
         lossy_unknown(rec, "delta", &delta.extra, &[]);
-        let blocks = delta
+        let (blocks, sealed) = delta
             .thinking_blocks
             .as_deref()
-            .map(|blocks| chat_thinking(blocks, rec))
+            .map(chat_thinking)
             .unwrap_or_default();
         let thought = delta.reasoning_content.unwrap_or(blocks);
         let events = [
@@ -1976,6 +2009,13 @@ impl ChatReader {
                 choice: index,
                 text: thought,
             }),
+        ];
+        out.extend(events.into_iter().flatten());
+        out.extend(sealed.into_iter().map(|state| Ev::Sealed {
+            choice: index,
+            state,
+        }));
+        let events = [
             delta
                 .content
                 .into_value()
@@ -2199,10 +2239,13 @@ impl MessagesReader {
                     .into_iter()
                     .collect(),
             ),
-            ContentBlock::RedactedThinking(_) => {
-                rec.lossy("reasoning.redacted");
-                (Block::Thought, Vec::new())
-            }
+            ContentBlock::RedactedThinking(redacted) => (
+                Block::Thought,
+                vec![Ev::Sealed {
+                    choice: 0,
+                    state: Sealed::Redacted(redacted.data),
+                }],
+            ),
             ContentBlock::ToolUse(call) => {
                 let slot = self.tools;
                 self.tools += 1;
@@ -2248,10 +2291,10 @@ impl MessagesReader {
                 slot,
                 json: delta.partial_json,
             }],
-            (Delta::Signature(_), Block::Thought) => {
-                rec.lossy("reasoning.signature");
-                Vec::new()
-            }
+            (Delta::Signature(delta), Block::Thought) => vec![Ev::Sealed {
+                choice: 0,
+                state: Sealed::Signature(delta.signature),
+            }],
             (Delta::Citations(_), Block::Text) => {
                 rec.lossy("citations");
                 Vec::new()
@@ -2418,17 +2461,23 @@ impl ResponsesReader {
         Ok(events)
     }
 
-    fn item_done(&mut self, data: &Extra, rec: &mut Recorder) -> Vec<Ev> {
+    fn item_done(&mut self, data: &Extra) -> Vec<Ev> {
         let index = data.get("output_index").and_then(Value::as_u64);
         let item = data.get("item");
         let block = index.and_then(|index| self.items.get(&index)).copied();
         match (block, item) {
-            (Some(Block::Thought), Some(item)) => {
-                if item.get("encrypted_content").is_some_and(|c| !c.is_null()) {
-                    rec.lossy("reasoning.encrypted_content");
-                }
-                Vec::new()
-            }
+            (Some(Block::Thought), Some(item)) => item
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .map(|value| Ev::Sealed {
+                    choice: 0,
+                    state: Sealed::Encrypted {
+                        id: item.get("id").and_then(Value::as_str).map(str::to_owned),
+                        value: value.to_owned(),
+                    },
+                })
+                .into_iter()
+                .collect(),
             (Some(Block::Tool(slot)), Some(item)) if !self.args_seen.contains(&slot) => item
                 .get("arguments")
                 .and_then(Value::as_str)
@@ -2558,7 +2607,7 @@ impl Reader for ResponsesReader {
                 }])
             }
             "response.output_item.added" => self.item_added(&event.data, rec),
-            "response.output_item.done" => Ok(self.item_done(&event.data, rec)),
+            "response.output_item.done" => Ok(self.item_done(&event.data)),
             "response.output_text.delta"
             | "response.refusal.delta"
             | "response.function_call_arguments.delta"
@@ -2630,6 +2679,7 @@ fn completion_choice(
                 text.push_str(&piece);
             }
             Out::Thought(_) => rec.lossy("reasoning"),
+            Out::Sealed(state) => rec.lossy(state.lost()),
             Out::Call { .. } => unrepresentable(rec, "tool_calls")?,
         }
     }
@@ -2871,6 +2921,10 @@ impl Writer for CompletionsWriter {
             }
             Ev::Thought { .. } => {
                 rec.lossy("reasoning");
+                Ok(Vec::new())
+            }
+            Ev::Sealed { state, .. } => {
+                rec.lossy(state.lost());
                 Ok(Vec::new())
             }
             Ev::ToolStart { .. } => {

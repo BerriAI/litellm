@@ -314,6 +314,7 @@ fn text_parts(parts: Vec<Out>, rec: &mut Recorder) -> Result<Vec<a2a::Part>, Bri
                 out.push(text_part(text));
             }
             Out::Thought(_) => rec.lossy("reasoning"),
+            Out::Sealed(state) => rec.lossy(state.lost()),
             Out::Call { .. } => unrepresentable(rec, "tool_calls")?,
         }
     }
@@ -497,6 +498,10 @@ impl Writer for A2aWriter {
             }
             Ev::Thought { .. } => {
                 rec.lossy("reasoning");
+                Ok(Vec::new())
+            }
+            Ev::Sealed { state, .. } => {
+                rec.lossy(state.lost());
                 Ok(Vec::new())
             }
             Ev::ToolStart { .. } => {
