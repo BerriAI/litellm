@@ -122,6 +122,18 @@ async fn orphaned_after_retry_budget_alerts() {
         );
         let error = w.svc.get(id.as_str(), &owner).await.unwrap_err();
         assert!(matches!(error, litellm_app::error::AppError::NotFound));
+        let kept: Vec<_> = w
+            .bindings(&id)
+            .await
+            .into_iter()
+            .filter_map(|b| b.last_error)
+            .collect();
+        assert_eq!(
+            kept.len(),
+            1,
+            "the failing binding keeps its last error: {kept:?}"
+        );
+        assert!(!kept[0].contains(LEAK), "{kept:?}");
 
         w.kind.heal_delete_on(w.deployments[0]);
         backdate_bindings(&w, id.as_str(), 24).await;
@@ -131,13 +143,6 @@ async fn orphaned_after_retry_budget_alerts() {
             "an orphan whose copy can be deleted later is deleted: {report:?}"
         );
         assert_eq!(w.row(&id).await.state, ResourceState::Deleted);
-        let stored: Vec<_> = w
-            .bindings(&id)
-            .await
-            .into_iter()
-            .filter_map(|b| b.last_error)
-            .collect();
-        assert!(stored.iter().all(|text| !text.contains(LEAK)), "{stored:?}");
         w.close().await;
     })
     .await;
