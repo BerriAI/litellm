@@ -20,6 +20,9 @@ use litellm_infra_providers_anthropic::{
 use litellm_infra_providers_aws::{BedrockAdapter, BedrockDeps, PROVIDER_ID as BEDROCK_ID};
 use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps, UnregisteredQuirk};
 use litellm_infra_providers_compat::validate::SpecSet;
+use litellm_infra_providers_google::GoogleDeps;
+use litellm_infra_providers_google::gemini::{self, GeminiAdapter};
+use litellm_infra_providers_google::vertex::{self, VertexAdapter};
 use litellm_infra_providers_native::ollama::{self, OllamaAdapter, OllamaDeps};
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::config::{CredentialRow, DeploymentRow};
@@ -43,6 +46,8 @@ pub(crate) struct Providers {
     adapters: BTreeMap<String, CompatAdapter>,
     ollama: OllamaAdapter,
     anthropic: AnthropicAdapter,
+    gemini: GeminiAdapter,
+    vertex: VertexAdapter,
     bedrock: BedrockAdapter,
 }
 
@@ -53,6 +58,18 @@ fn bedrock_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> BedrockDeps {
         prices: Arc::clone(&deps.prices),
         clock: Arc::clone(&deps.clock),
         ids: Arc::clone(&ollama.ids),
+    }
+}
+
+fn google_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> GoogleDeps {
+    GoogleDeps {
+        http: deps.http.clone(),
+        global_policy: deps.global_policy.clone(),
+        prices: Arc::clone(&deps.prices),
+        clock: Arc::clone(&deps.clock),
+        ids: Arc::clone(&ollama.ids),
+        estimate_margin_permille: deps.estimate_margin_permille,
+        extra_token_hosts: Vec::new(),
     }
 }
 
@@ -75,10 +92,13 @@ pub(crate) fn build(
     ollama: OllamaDeps,
     anthropic_betas: BTreeSet<String>,
 ) -> Result<Providers, ProvidersError> {
+    let google = google_deps(deps, &ollama);
     let bedrock = bedrock_deps(deps, &ollama);
     let mut ports = vec![
         OllamaAdapter::new(ollama.clone()).ports(),
         AnthropicAdapter::new(anthropic_deps(deps, &anthropic_betas)).ports(),
+        GeminiAdapter::new(google.clone()).ports(),
+        VertexAdapter::new(google.clone()).ports(),
         BedrockAdapter::new(bedrock.clone()).ports(),
     ];
     let mut adapters = BTreeMap::new();
@@ -94,6 +114,8 @@ pub(crate) fn build(
         adapters,
         ollama: OllamaAdapter::new(ollama),
         anthropic: AnthropicAdapter::new(anthropic_deps(deps, &anthropic_betas)),
+        gemini: GeminiAdapter::new(google.clone()),
+        vertex: VertexAdapter::new(google.clone()),
         bedrock: BedrockAdapter::new(bedrock),
     })
 }
@@ -113,6 +135,8 @@ impl Providers {
             adapters: self.adapters,
             ollama: self.ollama,
             anthropic: self.anthropic,
+            gemini: self.gemini,
+            vertex: self.vertex,
             bedrock: self.bedrock,
         }
     }
@@ -128,13 +152,15 @@ pub(crate) struct ProductionCredentials {
     adapters: BTreeMap<String, CompatAdapter>,
     ollama: OllamaAdapter,
     anthropic: AnthropicAdapter,
+    gemini: GeminiAdapter,
+    vertex: VertexAdapter,
     bedrock: BedrockAdapter,
 }
 
 impl ProductionCredentials {
     /// How many providers this resolver formats credentials for.
     pub(crate) fn provider_count(&self) -> usize {
-        self.adapters.len().saturating_add(3)
+        self.adapters.len().saturating_add(5)
     }
 
     /// `key` as the provider's adapter sends it.
@@ -143,6 +169,8 @@ impl ProductionCredentials {
             self.ollama.credentials_for(key)
         } else if provider == ANTHROPIC_ID {
             self.anthropic.credentials_for(key)
+        } else if provider == gemini::PROVIDER_ID {
+            self.gemini.credentials_for(key)
         } else if provider == BEDROCK_ID {
             self.bedrock.credentials_for(key)
         } else {
@@ -159,6 +187,8 @@ impl ProductionCredentials {
     fn serves(&self, provider: &str) -> bool {
         provider == ollama::PROVIDER_ID
             || provider == ANTHROPIC_ID
+            || provider == gemini::PROVIDER_ID
+            || provider == vertex::PROVIDER_ID
             || provider == BEDROCK_ID
             || self.adapters.contains_key(provider)
     }
@@ -194,6 +224,64 @@ impl ProductionCredentials {
         }
     }
 
+    /// The host's own cloud identity, for a gateway-wide deployment only: an organization's
+    /// deployment never borrows it.
+    async fn host_credentials(
+        &self,
+        deployment: &DeploymentRow,
+    ) -> Result<ResolvedCredentials, litellm_infra_cloud_auth::CloudAuthError> {
+        self.vertex
+            .host_credentials(deployment.owner_org.is_some())
+            .await
+    }
+
+    /// Vertex AI: the client's own key is a ready access token, a stored service account is
+    /// exchanged for one, and a gateway-wide deployment without a credential uses the host's
+    /// application default credentials.
+    async fn resolve_vertex(
+        &self,
+        deployment: &DeploymentRow,
+        request_key: Option<&SecretValue>,
+    ) -> Result<ResolvedCredentials, AppError> {
+        if let Some(token) = request_key {
+            return Ok(ResolvedCredentials::GcpToken(token.clone()));
+        }
+        let failed = |error: litellm_infra_cloud_auth::CloudAuthError| {
+            tracing::error!(%error, "a google access token cannot be obtained");
+            AppError::Internal("a google access token cannot be obtained")
+        };
+        let Some(id) = deployment.credential_id else {
+            return self.host_credentials(deployment).await.map_err(failed);
+        };
+        let row = self.row(deployment, id).ok_or(AppError::Internal(
+            "the deployment's credential is not in the configuration",
+        ))?;
+        let payload = self.service.open(&row).await.map_err(|error| {
+            tracing::error!(credential = %row.id, %error, "a stored credential cannot be opened");
+            AppError::Internal("a stored credential cannot be opened")
+        })?;
+        let CredentialPayload::GcpServiceAccount(account) = payload else {
+            tracing::error!(credential = %row.id, kind = row.kind.name(), "the credential kind is not served by this provider");
+            return Err(AppError::Internal(
+                "the credential kind is not served by this provider",
+            ));
+        };
+        let json = match account.service_account_json {
+            None => return self.host_credentials(deployment).await.map_err(failed),
+            Some(SecretField::Inline(value)) => value,
+            Some(SecretField::Reference(reference)) => {
+                self.secrets.resolve(&reference).await.map_err(|error| {
+                    tracing::error!(credential = %row.id, %error, "a credential reference cannot be resolved");
+                    AppError::Internal("a credential reference cannot be resolved")
+                })?
+            }
+        };
+        self.vertex
+            .service_account_credentials(&json)
+            .await
+            .map_err(failed)
+    }
+
     async fn resolve_call(
         &self,
         deployment: &DeploymentRow,
@@ -201,6 +289,9 @@ impl ProductionCredentials {
     ) -> Result<ResolvedCredentials, AppError> {
         if !self.serves(&deployment.provider) {
             return Err(AppError::Internal("no adapter serves the provider"));
+        }
+        if deployment.provider == vertex::PROVIDER_ID {
+            return self.resolve_vertex(deployment, request_key).await;
         }
         let key = match (request_key, deployment.credential_id) {
             (Some(key), _) => key.clone(),
