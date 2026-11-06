@@ -325,3 +325,17 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 | 响应与流解析 | 官方文档示例或参考实现行为构造的夹具（2026-11-06 核对，doc example, not recorded） | 录制到位后替换或确认 |
 | xAI 用量折叠的计费侧 | 需要 core 的用量归一化支持 | 见任务报告 concerns，`UsageMapping` 目前对 xAI 的 reasoning 单列口径会得到错误计费 |
 
+## 12. P3 Task 38 登记（azure_ai 与 cohere）
+
+代码与用例已写全，缺录制或凭证时 skip 并写入 `skipped.tsv`，验收行保持"实现中"。录制样本放 `tests/test_suite/fixtures/replay/<azure_ai|cohere>/<family>/<mode>/`，azure_ai 的 `chat` 与 `emb` 样本按 Foundry 的 `/models` 路由录制，`msg` 与 `ct` 按 `/anthropic/v1/messages` 路由录制。
+
+| 用例 | 变量或样本 | 说明 |
+|---|---|---|
+| `e2e::recorded::azure_ai::{chat,msg}_{non_stream,stream}`、`ct_non_stream`、`emb_non_stream` | 录制样本 `replay/azure_ai/...` | chat 为 OpenAI 形的非 Claude 模型，msg 与 ct 为 Foundry 上的 Claude，适配器级回放 |
+| `e2e::recorded::azure_ai::live_claude_messages_and_count_tokens` | `LITELLM_TEST_AZURE_AI_API_KEY`、`LITELLM_TEST_AZURE_AI_BASE_URL`、`LITELLM_TEST_AZURE_AI_CLAUDE_MODEL` | 真实 Claude on Foundry，核对 count_tokens 原生且免费 |
+| `e2e::recorded::cohere::{chat,emb}_non_stream`、`chat_stream` | 录制样本 `replay/cohere/...` | chat 样本应含 citations 与工具调用各一条，流式样本须含 message-end 以确认其是否带 usage |
+| `e2e::recorded::cohere::cohere_embeddings_split_at_96` | 样本 `replay/cohere/emb/non_stream/` | 录制的每次调用不超过 96 条文本，适配器 `max_batch = 96` |
+| `e2e::recorded::cohere::{live_chat_citations_and_billed_units,live_embeddings_at_the_limit}` | `LITELLM_TEST_COHERE_API_KEY`、`LITELLM_TEST_COHERE_MODEL`、`LITELLM_TEST_COHERE_EMBED_MODEL` | 真实 cohere v2，核对 annotations、billed_units 与 96 条上限 |
+| 响应与流解析 | 官方文档字段清单构造的夹具（2026-11-06 核对，doc example, not recorded） | cohere 的 message-end 是否带 usage、message-start 与 content-start 的载荷，文档未写，待录制确认 |
+| Azure AD 的服务端凭证装配 | azure_ai 的"无凭证平台级 deployment"走宿主默认链（`AzureAiAdapter::host_credentials`），组织私有 deployment 缺凭证时拒绝 | `AzureClientSecret` 载荷到 `AzureAuth` 的装配留给 Task 36b |
+| cohere 错误 498 与 gpt-5 类 Foundry 模型的 `max_completion_tokens` | 录制批次 | 498 现按 BadRequest，gpt-5 类现统一改名为 `max_tokens`，待录制核实 |

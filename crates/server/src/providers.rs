@@ -18,12 +18,15 @@ use litellm_infra_providers_anthropic::{
     AnthropicAdapter, AnthropicDeps, BetaPolicy, PROVIDER_ID as ANTHROPIC_ID,
 };
 use litellm_infra_providers_aws::{BedrockAdapter, BedrockDeps, PROVIDER_ID as BEDROCK_ID};
+use litellm_infra_providers_azure_ai::{AzureAiAdapter, PROVIDER_ID as AZURE_AI_ID};
 use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps, UnregisteredQuirk};
 use litellm_infra_providers_compat::validate::SpecSet;
-use litellm_infra_providers_google::GoogleDeps;
 use litellm_infra_providers_google::gemini::{self, GeminiAdapter};
 use litellm_infra_providers_google::vertex::{self, VertexAdapter};
+use litellm_infra_providers_google::GoogleDeps;
+use litellm_infra_providers_native::cohere::{self, CohereAdapter, CohereDeps};
 use litellm_infra_providers_native::ollama::{self, OllamaAdapter, OllamaDeps};
+use litellm_infra_providers_openai::{AZURE_ID, AzureOpenAiAdapter, BuildError, OPENAI_ID, OpenAiAdapter};
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::config::{CredentialRow, DeploymentRow};
 use litellm_ports::provider::{ProviderRegistry, RegistryError, ResolvedCredentials};
@@ -37,6 +40,8 @@ pub(crate) enum ProvidersError {
     Quirk(#[from] UnregisteredQuirk),
     #[error(transparent)]
     Registry(#[from] RegistryError),
+    #[error(transparent)]
+    OpenAi(#[from] BuildError),
 }
 
 /// The registry of the providers calls are routed to, and the adapters that format their
@@ -46,9 +51,22 @@ pub(crate) struct Providers {
     adapters: BTreeMap<String, CompatAdapter>,
     ollama: OllamaAdapter,
     anthropic: AnthropicAdapter,
+    openai: OpenAiAdapter,
+    azure: AzureOpenAiAdapter,
     gemini: GeminiAdapter,
     vertex: VertexAdapter,
     bedrock: BedrockAdapter,
+    azure_ai: AzureAiAdapter,
+    cohere: CohereAdapter,
+}
+
+fn cohere_deps(deps: &CompatDeps) -> CohereDeps {
+    CohereDeps {
+        http: deps.http.clone(),
+        global_policy: deps.global_policy.clone(),
+        prices: Arc::clone(&deps.prices),
+        clock: Arc::clone(&deps.clock),
+    }
 }
 
 fn bedrock_deps(deps: &CompatDeps, ollama: &OllamaDeps) -> BedrockDeps {
@@ -97,9 +115,13 @@ pub(crate) fn build(
     let mut ports = vec![
         OllamaAdapter::new(ollama.clone()).ports(),
         AnthropicAdapter::new(anthropic_deps(deps, &anthropic_betas)).ports(),
+        OpenAiAdapter::openai(deps)?.ports(),
+        AzureOpenAiAdapter::azure(deps)?.ports(),
         GeminiAdapter::new(google.clone()).ports(),
         VertexAdapter::new(google.clone()).ports(),
         BedrockAdapter::new(bedrock.clone()).ports(),
+        AzureAiAdapter::new(deps)?.ports(),
+        CohereAdapter::new(cohere_deps(deps)).ports(),
     ];
     let mut adapters = BTreeMap::new();
     for spec in specs.iter() {
@@ -114,9 +136,13 @@ pub(crate) fn build(
         adapters,
         ollama: OllamaAdapter::new(ollama),
         anthropic: AnthropicAdapter::new(anthropic_deps(deps, &anthropic_betas)),
+        openai: OpenAiAdapter::openai(deps)?,
+        azure: AzureOpenAiAdapter::azure(deps)?,
         gemini: GeminiAdapter::new(google.clone()),
         vertex: VertexAdapter::new(google.clone()),
         bedrock: BedrockAdapter::new(bedrock),
+        azure_ai: AzureAiAdapter::new(deps)?,
+        cohere: CohereAdapter::new(cohere_deps(deps)),
     })
 }
 
@@ -135,9 +161,13 @@ impl Providers {
             adapters: self.adapters,
             ollama: self.ollama,
             anthropic: self.anthropic,
+            openai: self.openai,
+            azure: self.azure,
             gemini: self.gemini,
             vertex: self.vertex,
             bedrock: self.bedrock,
+            azure_ai: self.azure_ai,
+            cohere: self.cohere,
         }
     }
 }
@@ -152,15 +182,19 @@ pub(crate) struct ProductionCredentials {
     adapters: BTreeMap<String, CompatAdapter>,
     ollama: OllamaAdapter,
     anthropic: AnthropicAdapter,
+    openai: OpenAiAdapter,
+    azure: AzureOpenAiAdapter,
     gemini: GeminiAdapter,
     vertex: VertexAdapter,
     bedrock: BedrockAdapter,
+    azure_ai: AzureAiAdapter,
+    cohere: CohereAdapter,
 }
 
 impl ProductionCredentials {
     /// How many providers this resolver formats credentials for.
     pub(crate) fn provider_count(&self) -> usize {
-        self.adapters.len().saturating_add(5)
+        self.adapters.len().saturating_add(9)
     }
 
     /// `key` as the provider's adapter sends it.
@@ -169,10 +203,18 @@ impl ProductionCredentials {
             self.ollama.credentials_for(key)
         } else if provider == ANTHROPIC_ID {
             self.anthropic.credentials_for(key)
+        } else if provider == OPENAI_ID {
+            self.openai.credentials_for(key)
+        } else if provider == AZURE_ID {
+            self.azure.credentials_for(key)
         } else if provider == gemini::PROVIDER_ID {
             self.gemini.credentials_for(key)
         } else if provider == BEDROCK_ID {
             self.bedrock.credentials_for(key)
+        } else if provider == AZURE_AI_ID {
+            self.azure_ai.credentials_for(key)
+        } else if provider == cohere::PROVIDER_ID {
+            self.cohere.credentials_for(key)
         } else {
             self.adapters
                 .get(provider)
@@ -187,9 +229,13 @@ impl ProductionCredentials {
     fn serves(&self, provider: &str) -> bool {
         provider == ollama::PROVIDER_ID
             || provider == ANTHROPIC_ID
+            || provider == OPENAI_ID
+            || provider == AZURE_ID
             || provider == gemini::PROVIDER_ID
             || provider == vertex::PROVIDER_ID
             || provider == BEDROCK_ID
+            || provider == AZURE_AI_ID
+            || provider == cohere::PROVIDER_ID
             || self.adapters.contains_key(provider)
     }
 
@@ -207,7 +253,7 @@ impl ProductionCredentials {
             tracing::error!(credential = %row.id, %error, "a stored credential cannot be opened");
             AppError::Internal("a stored credential cannot be opened")
         })?;
-        let CredentialPayload::ApiKey(api_key) = payload else {
+        let (CredentialPayload::ApiKey(api_key) | CredentialPayload::AzureApiKey(api_key)) = payload else {
             tracing::error!(credential = %row.id, kind = row.kind.name(), "the credential kind is not served by this provider");
             return Err(AppError::Internal(
                 "the credential kind is not served by this provider",
@@ -292,6 +338,19 @@ impl ProductionCredentials {
         }
         if deployment.provider == vertex::PROVIDER_ID {
             return self.resolve_vertex(deployment, request_key).await;
+        }
+        if deployment.provider == AZURE_AI_ID
+            && request_key.is_none()
+            && deployment.credential_id.is_none()
+        {
+            return self
+                .azure_ai
+                .host_credentials(deployment.owner_org.is_some())
+                .await
+                .map_err(|error| {
+                    tracing::error!(%error, "an azure ad token cannot be obtained");
+                    AppError::Internal("an azure ad token cannot be obtained")
+                });
         }
         let key = match (request_key, deployment.credential_id) {
             (Some(key), _) => key.clone(),

@@ -12,10 +12,9 @@ use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::{ServiceTier, Usage};
-use litellm_infra_providers_core::adapter::{CompatAdapter, CompatDeps, UnregisteredQuirk};
+pub use litellm_infra_providers_core::adapter::BuildError;
+use litellm_infra_providers_core::adapter::{CompatAdapter, CompatDeps, build_builtin};
 use litellm_infra_providers_core::quirks::QuirkRegistry;
-use litellm_infra_providers_core::spec::{KnownIds, ProviderSpec, SpecError};
-use litellm_infra_providers_core::validate::validate;
 use litellm_ports::provider::{
     Call, CallResult, Capabilities, ChatProvider, CompletionProvider, CostBoundProvider,
     DeploymentView, EmbeddingsProvider, FamilyPorts, FrozenRequest, ListedModel,
@@ -31,17 +30,6 @@ use crate::azure::{self, Target};
 pub const TOKENIZERS: [&str; 2] = ["o200k_base", "cl100k_base"];
 const OPENAI_SPEC: &str = include_str!("../specs/openai.toml");
 const AZURE_SPEC: &str = include_str!("../specs/azure.toml");
-
-/// Why a built-in spec cannot become an adapter.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum BuildError {
-    #[error("the built-in spec does not parse: {0}")]
-    Parse(SpecError),
-    #[error("the built-in spec is invalid: {0:?}")]
-    Invalid(Vec<SpecError>),
-    #[error(transparent)]
-    Quirk(#[from] UnregisteredQuirk),
-}
 
 /// How one provider addresses a call and formats credentials.
 pub trait Scheme: Send + Sync + 'static {
@@ -109,15 +97,8 @@ impl<S: Scheme> Adapter<S> {
         deps: &CompatDeps,
         quirks: &'static QuirkRegistry,
     ) -> Result<Adapter<S>, BuildError> {
-        let parsed = ProviderSpec::from_toml(S::SPEC).map_err(BuildError::Parse)?;
-        let spec = validate(parsed, &KnownIds::default(), &TOKENIZERS, quirks)
-            .map_err(BuildError::Invalid)?;
-        let deps = CompatDeps {
-            quirks,
-            ..deps.clone()
-        };
         Ok(Adapter {
-            inner: Arc::new(CompatAdapter::new(deps, Arc::new(spec))?),
+            inner: Arc::new(build_builtin(S::SPEC, &TOKENIZERS, deps, quirks)?),
             scheme: std::marker::PhantomData,
         })
     }
