@@ -406,7 +406,16 @@ impl Metrics for MetricsRegistry {
         if let Some(ttft) = outcome.ttft {
             Self::observe(&self.durations.ttft, &series, ttft);
         }
-        for (direction, tokens) in [("input", outcome.tokens_in), ("output", outcome.tokens_out)] {
+        let directions = [("input", outcome.tokens_in), ("output", outcome.tokens_out)]
+            .into_iter()
+            .chain(
+                outcome
+                    .extra_tokens
+                    .labelled()
+                    .into_iter()
+                    .filter(|(_, tokens)| *tokens > 0),
+            );
+        for (direction, tokens) in directions {
             folded.push(
                 self.tokens
                     .add(

@@ -589,6 +589,7 @@ async fn metrics_body_has_no_secret_or_tenant_text() {
                 tokens_in: 1,
                 tokens_out: 1,
                 cost: Decimal::ZERO,
+                extra_tokens: Default::default(),
             },
         );
     }

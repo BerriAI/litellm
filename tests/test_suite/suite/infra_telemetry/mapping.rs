@@ -66,6 +66,7 @@ fn outcome(status_class: StatusClass) -> RequestOutcome {
         tokens_in: 3,
         tokens_out: 4,
         cost: Decimal::ONE,
+        extra_tokens: Default::default(),
     }
 }
 

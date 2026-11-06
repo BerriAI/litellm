@@ -75,6 +75,40 @@ impl StatusClass {
     }
 }
 
+/// The token directions beyond `input` and `output` (§8.9), each counted from its own usage field
+/// and exported under its own `direction` of `litellm_tokens_total`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenDirections {
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub reasoning: u64,
+    pub audio_in: u64,
+    pub audio_out: u64,
+}
+
+impl TokenDirections {
+    pub fn plus(self, other: TokenDirections) -> TokenDirections {
+        TokenDirections {
+            cache_read: self.cache_read.saturating_add(other.cache_read),
+            cache_write: self.cache_write.saturating_add(other.cache_write),
+            reasoning: self.reasoning.saturating_add(other.reasoning),
+            audio_in: self.audio_in.saturating_add(other.audio_in),
+            audio_out: self.audio_out.saturating_add(other.audio_out),
+        }
+    }
+
+    /// The directions with their `direction` label value.
+    pub fn labelled(self) -> [(&'static str, u64); 5] {
+        [
+            ("cache_read", self.cache_read),
+            ("cache_write", self.cache_write),
+            ("reasoning", self.reasoning),
+            ("audio_in", self.audio_in),
+            ("audio_out", self.audio_out),
+        ]
+    }
+}
+
 /// How one request ended and what it cost.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RequestOutcome {
@@ -86,6 +120,7 @@ pub struct RequestOutcome {
     pub tokens_in: u64,
     pub tokens_out: u64,
     pub cost: Decimal,
+    pub extra_tokens: TokenDirections,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

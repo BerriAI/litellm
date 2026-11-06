@@ -35,7 +35,9 @@ use tracing::Instrument;
 use super::attempt::{AttemptEnd, Served};
 use super::continuation::{Carried, Continued, Cutoff, Identity, Join, Seam};
 use super::pipeline::{CallPipeline, Frozen, Observed, plugin_error};
-use super::settle::{Admitted, failed_item, llm_detail, settle_with_retries, tokens_of};
+use super::settle::{
+    Admitted, extra_tokens, failed_item, llm_detail, settle_with_retries, tokens_of,
+};
 use super::{CallEndpoint, CallResponse, ResponseBody};
 use crate::admission::Ticket;
 use crate::billing::{settle_item_mock, settle_item_partial};
@@ -827,7 +829,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             row,
         );
         headers.response_cost = None;
-        let labels = self.labels(row, &live.deployment.provider);
+        let labels = RequestLabels {
+            tenant: seen.tenant.clone(),
+            ..self.labels(row, &live.deployment.provider)
+        };
         seen.labels = Some(labels.clone());
         let provenance = Provenance {
             domain: ContinuityDomain::ProviderFamily(live.family.clone()),
@@ -1174,15 +1179,26 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             probe,
             deployment,
             fallback,
+            started,
             upstream_cancel,
             path,
             ..
         } = live;
         upstream_cancel.cancel();
         let attempt = admitted.key.attempt_index;
+        let served = matches!(ending, Ending::Completed(_));
         let billed = self
             .settle_ending(f, target, (ticket, admitted, &deployment, fallback), ending)
             .await;
+        if let (true, Ok(billed)) = (served, &billed) {
+            self.served_metrics(
+                f,
+                &deployment,
+                &billed.usage,
+                started.elapsed(),
+                Some(billed.cost),
+            );
+        }
         match report {
             Some((ttft, failure)) => {
                 let tokens = billed.as_ref().map_or(0, |billed| tokens_of(&billed.usage));
@@ -1247,6 +1263,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                     .saturating_add(usage.output_reasoning)
                     .saturating_add(ended.carried.output),
                 cost: ended.cost,
+                extra_tokens: extra_tokens(&usage).plus(ended.carried.extra_tokens),
             },
         );
     }

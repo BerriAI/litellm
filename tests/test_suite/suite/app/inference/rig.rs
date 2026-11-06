@@ -967,6 +967,8 @@ pub(crate) const STUB: &str = "stubchat";
 pub(crate) struct StubChat {
     pub(crate) calls: AtomicUsize,
     pub(in crate::app) usage: litellm_domain::usage::Usage,
+    /// The usage the next complete calls report instead of `usage`.
+    pub(in crate::app) reported: Mutex<Option<litellm_domain::usage::Usage>>,
     /// The failure the next calls return instead of a response.
     pub(in crate::app) fail: Mutex<Option<litellm_ports::provider::UpstreamError>>,
     /// The requests the provider received.
@@ -1059,6 +1061,7 @@ impl Default for StubChat {
                 output_text: 20,
                 ..litellm_domain::usage::Usage::default()
             },
+            reported: Mutex::new(None),
             fail: Mutex::new(None),
             seen: Mutex::new(Vec::new()),
             raws: Mutex::new(Vec::new()),
@@ -1270,7 +1273,12 @@ impl litellm_ports::provider::ChatProvider for StubChat {
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "original"},
                          "finish_reason": "stop"}],
         }));
-        let mut usage = self.usage.clone();
+        let mut usage = self
+            .reported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| self.usage.clone());
         if self.overflow.load(Ordering::SeqCst) {
             usage.input_uncached = u64::MAX;
             usage.cache_read = 1;

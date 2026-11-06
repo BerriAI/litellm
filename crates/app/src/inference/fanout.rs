@@ -25,7 +25,7 @@ use super::CallEndpoint;
 use super::attempt::{AttemptEnd, Opened, Prepared, Served, Stop, Success};
 use super::embeddings::malformed;
 use super::pipeline::{CallPipeline, Frozen, deployment_url, frozen_request, plugin_error};
-use super::settle::{Admitted, failed, settle_with_retries, tokens_of};
+use super::settle::{Admitted, extra_tokens, failed, settle_with_retries, tokens_of};
 use crate::admission::{CallPlan, PlannedOp};
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
@@ -428,6 +428,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         spent.tokens_in = usage.input_uncached.saturating_add(usage.cache_read);
         spent.tokens_out = usage.output_text.saturating_add(usage.output_reasoning);
         spent.cost = cost;
+        spent.extra_tokens = extra_tokens(usage);
     }
 
     /// Settles the attempt on its items and says how it ended.

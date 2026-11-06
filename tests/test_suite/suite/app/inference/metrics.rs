@@ -17,7 +17,7 @@ use litellm_domain::router::policy::AffinityPolicy;
 use litellm_infra_telemetry::mapping::PrometheusConfig;
 use serde_json::json;
 
-use super::rig::{Rig, STUB, Scripted, chat, closed_base, delta};
+use super::rig::{Rig, STUB, Scripted, chat, closed_base, default_script, delta};
 use super::stream::{all_frames, body_of, quick, streamed, stubbed};
 use super::success::PRICED_MODEL;
 use super::success::expected_cost;
@@ -659,6 +659,201 @@ async fn a_caller_outside_the_whitelist_gets_org_private_tenant_labels() {
         assert_eq!(value_of(&text, &series), 1.0, "{text}");
         assert!(!text.contains(&rig.stack.fx.team.to_string()), "{text}");
         assert!(!text.contains("forged-end-user"), "{text}");
+        rig.close().await;
+    })
+    .await;
+}
+
+const REQUEST_FAMILIES: [&str; 3] = [
+    "litellm_requests_total",
+    "litellm_tokens_total",
+    "litellm_spend_total",
+];
+
+fn series_keys(text: &str) -> std::collections::BTreeSet<String> {
+    text.lines()
+        .filter(|line| {
+            REQUEST_FAMILIES
+                .iter()
+                .any(|name| line.starts_with(&format!("{name}{{")))
+        })
+        .filter_map(|line| line.rsplit_once(' ').map(|(key, _)| key.to_owned()))
+        .collect()
+}
+
+/// The rendered registry once the families named `name` sum to at least `want`; the stream
+/// tasks record after the client's stream has ended.
+async fn wait_for_sum(rig: &Rig, name: &str, want: f64) -> String {
+    for _ in 0..200 {
+        let text = rig.metrics.render();
+        if sum_of(&text, name) >= want {
+            return text;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    rig.metrics.render()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_stream_and_a_plain_call_carry_the_same_tenant_labels() {
+    bounded(async {
+        for (case, whitelisted) in [
+            ("met_tenant_same_listed", true),
+            ("met_tenant_same_private", false),
+        ] {
+            let mut rig = open_tenant_rig(case, whitelisted).await;
+            stubbed(&mut rig, "metered").await;
+            rig.call(forged_end_user("metered"), &[]).await.unwrap();
+            let plain = series_keys(&rig.metrics.render());
+            let mut streaming = streamed("metered");
+            streaming["user"] = json!("forged-end-user");
+            all_frames(body_of(rig.call(streaming, &[]).await.unwrap())).await;
+            let text = wait_for_sum(&rig, "litellm_requests_total", 2.0).await;
+            assert_eq!(
+                sum_of(&text, "litellm_requests_total"),
+                2.0,
+                "{whitelisted}: {text}"
+            );
+            assert_eq!(series_keys(&text), plain, "{whitelisted}: {text}");
+            let team = if whitelisted {
+                rig.stack.fx.team.to_string()
+            } else {
+                "org_private".to_owned()
+            };
+            assert!(
+                text.contains(&format!(r#"team="{team}""#)),
+                "{whitelisted}: {text}"
+            );
+            assert!(!text.contains("forged-end-user"), "{whitelisted}: {text}");
+            rig.close().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_extra_token_directions_count_for_plain_calls_and_streams() {
+    bounded(async {
+        let mut rig = Rig::open("met_directions", Setup::default()).await;
+        let usage = Usage {
+            input_uncached: 10,
+            cache_read: 4,
+            cache_write_5m: 3,
+            output_text: 20,
+            output_reasoning: 5,
+            ..Usage::default()
+        };
+        *rig.stub.reported.lock().unwrap() = Some(usage.clone());
+        for name in ["plain_dir", "stream_dir"] {
+            let group = rig.group(name, ModelGroupKind::Exact, quick(|_| {})).await;
+            rig.deployment(group, STUB, closed_base(), PRICED_MODEL)
+                .await;
+        }
+        rig.publish().await;
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(default_script(&usage));
+        rig.call(chat("plain_dir"), &[]).await.unwrap();
+        all_frames(body_of(
+            rig.call(streamed("stream_dir"), &[]).await.unwrap(),
+        ))
+        .await;
+        let text = wait_for_sum(&rig, "litellm_requests_total", 2.0).await;
+        for group in ["plain_dir", "stream_dir"] {
+            for (direction, expected) in [
+                ("input", 14.0),
+                ("output", 25.0),
+                ("cache_read", 4.0),
+                ("cache_write", 3.0),
+                ("reasoning", 5.0),
+            ] {
+                assert_eq!(
+                    value_of(&text, &tokens_series(direction, group, "chat", "stubchat")),
+                    expected,
+                    "{group} {direction}: {text}"
+                );
+            }
+            for direction in ["audio_in", "audio_out"] {
+                assert!(
+                    !has_series(&text, &tokens_series(direction, group, "chat", "stubchat")),
+                    "{group} {direction}: {text}"
+                );
+            }
+        }
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_stream_counts_latency_zero_cost_and_media_units_like_a_plain_call() {
+    bounded(async {
+        let mut rig = Rig::open("met_stream_service", Setup::default()).await;
+        let priced = rig
+            .group("priced", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        rig.deployment(priced, STUB, closed_base(), PRICED_MODEL)
+            .await;
+        let unpriced = rig
+            .wildcard(
+                "any/*",
+                WildcardPolicy {
+                    unknown_model_policy: UnknownModelPolicy::AllowUnpriced,
+                    ..WildcardPolicy::default()
+                },
+            )
+            .await;
+        rig.deployment(unpriced, STUB, closed_base(), "{capture}")
+            .await;
+        rig.publish().await;
+        let latency = "litellm_deployment_latency_per_output_token_seconds_count";
+        all_frames(body_of(rig.call(streamed("priced"), &[]).await.unwrap())).await;
+        let text = wait_for_sum(&rig, latency, 1.0).await;
+        assert_eq!(sum_of(&text, latency), 1.0, "{text}");
+        assert!(
+            !has_series(&text, "litellm_zero_cost_requests_total"),
+            "{text}"
+        );
+        assert!(
+            !has_series(&text, "litellm_images_generated_total"),
+            "{text}"
+        );
+        let usage = Usage {
+            output_text: 20,
+            image_out: 2,
+            ..Usage::default()
+        };
+        rig.stub
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(default_script(&usage));
+        let mut request = capped("any/model-nobody-prices");
+        request["stream"] = json!(true);
+        all_frames(body_of(rig.call(request, &[]).await.unwrap())).await;
+        let text = wait_for_sum(&rig, latency, 2.0).await;
+        assert_eq!(sum_of(&text, latency), 2.0, "{text}");
+        assert_eq!(
+            value_of(
+                &text,
+                r#"litellm_zero_cost_requests_total{provider="stubchat"}"#
+            ),
+            1.0,
+            "{text}"
+        );
+        assert_eq!(
+            value_of(
+                &text,
+                r#"litellm_images_generated_total{provider="stubchat"}"#
+            ),
+            2.0,
+            "{text}"
+        );
         rig.close().await;
     })
     .await;
