@@ -56,7 +56,7 @@ async fn inject(pool: &PgPool, rate: u32, ticks: u64, start: Instant) -> Result<
     Ok(inserted)
 }
 
-async fn insert_batch(
+pub(crate) async fn insert_batch(
     pool: &PgPool,
     size: u64,
     org_id: Uuid,

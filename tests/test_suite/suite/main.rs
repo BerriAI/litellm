@@ -11,6 +11,8 @@ mod bench;
 
 mod bench_g3;
 
+mod bench_g6;
+
 mod workspace;
 
 mod xtask;

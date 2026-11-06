@@ -489,4 +489,14 @@ impl EventLogRepo for PgEventLog {
             u64::try_from(high).map_err(|_| db(DbError::IntegerOutOfRange("high")))
         })
     }
+
+    fn outbox_depth(&self) -> Boxed<'_, Result<u64, EventLogError>> {
+        Box::pin(async move {
+            let depth = sqlx::query_scalar!(r#"SELECT count(*) AS "depth!" FROM event_outbox"#)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(db)?;
+            u64::try_from(depth).map_err(|_| db(DbError::IntegerOutOfRange("depth")))
+        })
+    }
 }

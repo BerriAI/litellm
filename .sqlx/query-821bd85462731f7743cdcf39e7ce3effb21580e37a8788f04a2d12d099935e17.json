@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"rows!\", count(DISTINCT seq) AS \"distinct!\",\n                  min(seq) AS \"min\", max(seq) AS \"max\"\n             FROM event_log",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "rows!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "distinct!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "min",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "max",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "821bd85462731f7743cdcf39e7ce3effb21580e37a8788f04a2d12d099935e17"
+}

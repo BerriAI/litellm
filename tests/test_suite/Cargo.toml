@@ -25,6 +25,11 @@ path = "bin/bench_hot_account.rs"
 name = "bench_outbox"
 path = "bin/bench_outbox.rs"
 
+# The G6 outbox sequencer driver (plan D31; adr_007 G6).
+[[bin]]
+name = "bench_sequencer"
+path = "bin/bench_sequencer.rs"
+
 # The billing crash-point driver (plan D10).
 [[bin]]
 name = "billing_probe"

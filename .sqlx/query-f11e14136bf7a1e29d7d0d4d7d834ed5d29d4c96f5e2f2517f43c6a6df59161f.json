@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO event_outbox (event_id, kind, metadata)\n         SELECT gen_random_uuid(), 'ops', jsonb_build_object('label', $1::text, 'n', g)\n           FROM generate_series(1, $2::bigint) AS g",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f11e14136bf7a1e29d7d0d4d7d834ed5d29d4c96f5e2f2517f43c6a6df59161f"
+}
