@@ -3,10 +3,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
-use litellm_domain::ids::{EventId, InstanceId, IntegrationId};
+use litellm_domain::ids::{CredentialId, EventId, InstanceId, IntegrationId};
+use litellm_domain::integrations::policy::ContentMode;
 use litellm_domain::integrations::{
     BatchPolicy, DeliveryError, EventKind, IntegrationEvent, IntegrationKind, IntegrationScope,
 };
@@ -152,13 +154,17 @@ pub trait EventLogRepo: Send + Sync {
     fn outbox_depth(&self) -> BoxFuture<'_, Result<u64, EventLogError>>;
 }
 
-/// Proof of a cursor lease. `advance`, `fail` and `release` check `lease_epoch` against the
-/// stored one.
+/// How long a cursor lease lasts without renewal.
+pub const LEASE_TTL: Duration = Duration::from_secs(60);
+
+/// Proof of a cursor lease. `advance`, `fail`, `renew` and `release` check `lease_epoch`
+/// against the stored one. `claimed_at` is the `now` of the claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClaimedCursor {
     pub integration_id: IntegrationId,
     pub cursor_seq: u64,
     pub lease_epoch: u64,
+    pub claimed_at: Timestamp,
     pub breaker: BreakerSnapshot,
 }
 
@@ -175,11 +181,20 @@ pub struct FailureRecord {
 pub enum CursorError {
     #[error("cursor lease lost")]
     LeaseLost,
+    #[error("cursor not found")]
+    NotFound,
+    #[error("rewind target is older than the retained log, which starts after seq {floor}")]
+    BeforeRetention { floor: u64 },
+    #[error("rewind target is ahead of the cursor")]
+    AheadOfCursor,
     #[error("database error: {0}")]
     Db(String),
 }
 
 pub trait CursorRepo: Send + Sync {
+    /// Leases up to `slots` destinations that are active, not paused, unleased (or whose lease
+    /// expired) and due at `now`, oldest `next_attempt_at` first. Every claim bumps the
+    /// destination's `lease_epoch`.
     fn claim(
         &self,
         instance: InstanceId,
@@ -187,6 +202,8 @@ pub trait CursorRepo: Send + Sync {
         now: Timestamp,
     ) -> BoxFuture<'_, Result<Vec<ClaimedCursor>, CursorError>>;
 
+    /// Moves the cursor to `to_seq`, stores the breaker snapshot and clears the last error. The
+    /// destination goes behind older ones in the claim order.
     fn advance<'a>(
         &'a self,
         c: &'a ClaimedCursor,
@@ -200,67 +217,125 @@ pub trait CursorRepo: Send + Sync {
         outcome: FailureRecord,
     ) -> BoxFuture<'a, Result<(), CursorError>>;
 
+    /// Extends the lease to `now + LEASE_TTL`.
+    fn renew<'a>(
+        &'a self,
+        c: &'a ClaimedCursor,
+        now: Timestamp,
+    ) -> BoxFuture<'a, Result<(), CursorError>>;
+
     fn release<'a>(&'a self, c: &'a ClaimedCursor) -> BoxFuture<'a, Result<(), CursorError>>;
+
+    /// Moves the cursor back to `to_seq` and voids any lease on it. Refused when events after
+    /// `to_seq` are no longer in the log.
+    fn rewind(
+        &self,
+        integration: IntegrationId,
+        to_seq: u64,
+    ) -> BoxFuture<'_, Result<(), CursorError>>;
+
+    /// Returns a `stalled` or `misconfigured` cursor to `active`, due at `now`, with the
+    /// failure counters and breaker reset. A cursor in any other state is left as is.
+    fn resume(
+        &self,
+        integration: IntegrationId,
+        now: Timestamp,
+    ) -> BoxFuture<'_, Result<(), CursorError>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RepoError {
     #[error("not found")]
     NotFound,
+    #[error("conflict")]
+    Conflict,
+    #[error("config field {path} holds a secret value, store it as a credential")]
+    SecretInConfig { path: String },
     #[error("database error: {0}")]
     Db(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A parked event: the metadata copy `integration_dlq.event` keeps (never the content), so a
+/// replay works after the event log dropped the row.
+#[derive(Debug, Clone, PartialEq)]
 pub struct DlqEntry {
-    pub seq: u64,
-    pub event_id: EventId,
+    pub event: IntegrationEvent,
     pub reason: String,
+    pub attempts: u32,
     pub parked_at: Timestamp,
 }
 
 pub trait DlqRepo: Send + Sync {
-    fn park<'a>(
+    /// Parks `entry`; parking the same seq again replaces the earlier row.
+    fn push<'a>(
         &'a self,
         integration: IntegrationId,
         entry: &'a DlqEntry,
     ) -> BoxFuture<'a, Result<(), RepoError>>;
 
+    /// Entries in seq order.
     fn list(
         &self,
         integration: IntegrationId,
         limit: u32,
     ) -> BoxFuture<'_, Result<Vec<DlqEntry>, RepoError>>;
 
-    fn remove(&self, integration: IntegrationId, seq: u64) -> BoxFuture<'_, Result<(), RepoError>>;
+    /// Resets the entry's attempt counter and returns it for redelivery.
+    fn replay(
+        &self,
+        integration: IntegrationId,
+        seq: u64,
+    ) -> BoxFuture<'_, Result<DlqEntry, RepoError>>;
+
+    fn discard(&self, integration: IntegrationId, seq: u64)
+    -> BoxFuture<'_, Result<(), RepoError>>;
 }
 
-/// The seq range `[from_seq, to_seq]` retention dropped before a destination consumed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GapReason {
+    Retention,
+    DeferredEvicted,
+}
+
+/// The seq range `[from_seq, to_seq]` a destination never consumed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Gap {
     pub from_seq: u64,
     pub to_seq: u64,
+    pub reason: GapReason,
     pub recorded_at: Timestamp,
 }
 
 pub trait GapRepo: Send + Sync {
+    /// Records `gap`; a gap with the same `from_seq` keeps the larger `to_seq`.
     fn record(&self, integration: IntegrationId, gap: Gap) -> BoxFuture<'_, Result<(), RepoError>>;
 
+    /// Gaps in `from_seq` order.
     fn list(&self, integration: IntegrationId) -> BoxFuture<'_, Result<Vec<Gap>, RepoError>>;
 }
 
-/// A stored destination; `secret_refs` maps a secret name to its `secret://` reference.
+/// A stored destination. Secrets live in the credential `credential_id` points at, never in
+/// `config`. `version` is assigned by the repository (1 on create, +1 on every update).
 #[derive(Debug, Clone, PartialEq)]
 pub struct IntegrationRecord {
     pub id: IntegrationId,
     pub kind: IntegrationKind,
     pub scope: IntegrationScope,
+    pub name: String,
     pub enabled: bool,
     pub config: serde_json::Value,
-    pub secret_refs: BTreeMap<String, String>,
+    pub credential_id: Option<CredentialId>,
+    pub event_kinds: Vec<EventKind>,
+    pub suppress_inherited: bool,
+    pub content: ContentMode,
+    pub version: u64,
+    pub created_by: String,
 }
 
 pub trait IntegrationRepo: Send + Sync {
+    /// Stores the destination and starts its cursor at the current watermark in one
+    /// transaction. Fails with `SecretInConfig` when `config` carries a secret value and with
+    /// `Conflict` when the name is taken.
     fn create<'a>(&'a self, rec: &'a IntegrationRecord) -> BoxFuture<'a, Result<(), RepoError>>;
 
     fn by_id(
@@ -270,6 +345,8 @@ pub trait IntegrationRepo: Send + Sync {
 
     fn list(&self) -> BoxFuture<'_, Result<Vec<IntegrationRecord>, RepoError>>;
 
+    /// Replaces everything but `id`, `kind`, `scope` and `created_by`, provided `rec.version`
+    /// is still the stored one (`Conflict` otherwise).
     fn update<'a>(&'a self, rec: &'a IntegrationRecord) -> BoxFuture<'a, Result<(), RepoError>>;
 
     fn delete(&self, id: IntegrationId) -> BoxFuture<'_, Result<(), RepoError>>;

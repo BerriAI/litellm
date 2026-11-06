@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM event_log WHERE seq <= 3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "68a16c98c92e699765b29c9054f12b08abdcf13975768f7eaf4a65c2553093ca"
+}

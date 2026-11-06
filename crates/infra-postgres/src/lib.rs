@@ -13,6 +13,7 @@ pub mod error;
 pub mod idempotency;
 pub mod ids;
 pub mod instances;
+pub mod integrations;
 pub mod jobs;
 pub mod kek;
 pub mod keys;
