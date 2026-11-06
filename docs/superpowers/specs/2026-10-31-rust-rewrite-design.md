@@ -4450,6 +4450,32 @@ MCP 入站认证复用本节的解析链：virtual key、JWT、OAuth2，均受�
 
 Redis 窗口计数键（新增，hash tag 按 deployment）：`al:{deployment}:err5xx:{minute}`、`al:{deployment}:slow:{minute}`、`al:{provider:region}:err:{minute}`，TTL 15 分钟；日报统计 `al:{deployment}:daily:{fail|lat_sum|lat_n}:{yyyymmdd}`，TTL 3 天。
 
+**实现期回写（P8 Task 7，计划 E-T7-1、E-T7-2）** **[设计方决定]**：
+
+- **运维类告警与 `failed_tracking_spend` 的类别、级别、去重窗口**。下表中"小时"指同一去重键在 1 小时桶内只发一次，"日"指 1 天桶，"一次"指去重键标识单次事件，去重记忆保留 7 天。
+
+| 类型 | 类别 | 默认级别 | 去重窗口 |
+|---|---|---|---|
+| failed_tracking_spend | 检测 | High | 小时 |
+| integration_misconfigured | 事务型 | Medium | 小时 |
+| integration_stalled | 检测 | Medium | 小时 |
+| guardrail_unavailable | 事务型 | High | 小时 |
+| license_expiring | 检测 | Medium | 日 |
+| license_grace、license_over_limit、license_lapsed | 检测 | High | 日 |
+| license_clock_rollback | 事务型 | High | 小时 |
+| license_feature_blocked | 事务型 | Medium | 日 |
+| scim_change_guard_tripped | 事务型 | High | 小时 |
+| request_log_write_failing | 旁路 | High | 小时 |
+| break_glass_used | 事务型 | High | 一次 |
+| job_failed | 事务型 | Medium | 小时 |
+| kek_rotation_blocked | 事务型 | High | 小时 |
+| uncertain_backlog | 检测 | High | 小时 |
+| ops_alert_channel_down | 事务型 | Medium | 小时 |
+
+- **组织管理员可路由的类型集合**：本组织的 `budget_alerts`、`user_spend_thresholds`、`user_spend_anomalies`，私有 deployment 相关的 `llm_exceptions`、`llm_too_slow`、`llm_requests_hanging`、`cooldown_deployment`、`outage_alerts`、`region_outage_alerts`，以及 key、team、internal user 各自的创建、更新、删除共九类变更告警。其余类型（含全部运维类、`db_exceptions`、`spend_reports`、`daily_reports`、`new_model_added` 等）只能由 platform_admin 路由。授权只由路由自身（类型模式与作用域）推出，不接收调用方另行声明的告警类型。组织管理员不得创建通配（任意类型）路由，作用域也必须是本组织或本组织内的 team。
+- **`event_outbox` 去重记忆窗口**：`outbox_dedup_window` 对 kind `alert`、`ops`、`license`、`identity` 按 payload 中的告警类型取该类型的去重窗口，类型缺失或无法识别时为 0。kind `budget_alert` 按预算周期取窗口，日 1 天、周 8 天、月或累计 32 天，周期缺失或未知时取 1 天。去重键携带日历周期的类型（预算、花费报表、用户花费阈值与异常、日报）与按 operation 去重的 `llm_requests_hanging`，记忆保留 32 天。
+- **去重键构造**：键由告警类型名与各分量以冒号连接，凡来自自由文本的分量（deployment、错误类、scope、周期、阈值、限额指纹、报表名、MCP 类别与签名、主题串）一律按"长度#内容"做长度前缀编码，使分量内含的冒号无法拼出另一条告警的键。ULID 与日期的字符集固定，不做前缀。
+
 #### 8.22.2 27 种告警类型
 
 "旧触发"列来自 `integrations/SlackAlerting/slack_alerting.py`（下称 SA）及调用点；`SlackAlertingArgs`（`types/integrations/slack_alerting.py`）默认值：`alerting_threshold` 300s、`daily_report_frequency` 12h、`report_check_interval` 5min、`budget_alert_ttl` 24h、`outage_alert_ttl` 与 `region_outage_alert_ttl` 60s、`minor_outage_alert_threshold` 5、`major_outage_alert_threshold` 10、`max_outage_alert_list_size` 10、`spend_anomaly_multiplier` 3.0、`spend_anomaly_baseline_days` 7、`spend_anomaly_min_spend` 10 USD、`user_spend_check_interval` 3600s。旧默认开启的类型见 `DEFAULT_ALERT_TYPES`（不含 user_spend_anomalies 等，按旧列表对等）。

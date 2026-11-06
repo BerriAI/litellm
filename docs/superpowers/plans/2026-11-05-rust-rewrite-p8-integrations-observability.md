@@ -1613,6 +1613,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 | §8.20.10 新增驱动 | cel_rule、sensitive_data_routing、prompt_injection_heuristic、google_text_moderation、llama_guard、llm_guard | 46、49、51、58、56 |
 | §8.20.11 企业 hook 行为 | 八个能力 | 47（secret_detection）、48（banned_keywords、blocked_user_list）、51（google_text_moderation）、56（llm_guard）、58（llama_guard）、59（openai_moderation 预设）、52（aporia 并入） |
 | §8.22.1 两类告警来源与 Redis 窗口键 | 事务型、检测任务、旁路 | 62、65、66、68 |
+| §8.22.1 实现期回写（E-T7-1、E-T7-2） | 运维类告警与 failed_tracking_spend 的类别、级别、去重窗口，组织管理员可路由类型集合与通配路由禁令，outbox_dedup_window 对 kind alert 与预算周期的处理，去重键长度前缀 | 7（规则）、62b（路由授权消费）、65（运维类写入） |
 | §8.22.2 27 种告警 | 逐类型触发、数据、去重、级别 | 7（规则）、65（事务型与 ops）、66（slow、hanging、outage、region）、67（花费与报表）、68（db_exceptions） |
 | §8.22.2 ops 组 | 15 个加 `ops_alert_channel_down` | 65、62 |
 | §8.22.3 渠道与路由 | Slack、Teams、webhook、SMTP、事件邮件、PagerDuty、路由、去重静默摘要 | 62、63、64 |
