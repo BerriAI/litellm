@@ -46,6 +46,7 @@ use litellm_infra_providers_native::ollama::{self, OllamaAdapter, OllamaDeps};
 use litellm_infra_redis::{KeySpace, RedisHealthStore, RedisLimiter};
 use litellm_infra_secrets::KeyRing;
 use litellm_infra_secrets::provenance::KeyRingSealer;
+use litellm_infra_telemetry::mapping::PrometheusConfig;
 use litellm_infra_telemetry::metrics::MetricsRegistry;
 use litellm_infra_tokenizer::{Encoding, TiktokenTokenizer};
 use litellm_ports::billing::{BillingError, OperationKey, SettleItem, SettleOutcome, Settled};
@@ -57,7 +58,6 @@ use litellm_ports::health::{
 };
 use litellm_ports::provider::{ProviderRegistry, ResolvedCredentials};
 use litellm_ports::secrets::KekId;
-use litellm_ports::telemetry::NoopServiceMetrics;
 use litellm_test_suite::redis::TestRedis;
 use litellm_test_suite::tenant::{GroupPolicy, ModelFixture};
 use litellm_util::secret::SecretValue;
@@ -500,6 +500,28 @@ impl Rig {
         stream_write_timeout: Duration,
         tune: impl FnOnce(&mut InferenceConfig),
     ) -> Rig {
+        Rig::open_configured(
+            case,
+            setup,
+            allow_fault_injection,
+            plugins,
+            stream_write_timeout,
+            tune,
+            &PrometheusConfig::default(),
+        )
+        .await
+    }
+
+    /// As [`Rig::open_tuned`], with the registry built from `prometheus`.
+    pub(in crate::app) async fn open_configured(
+        case: &str,
+        setup: Setup,
+        allow_fault_injection: bool,
+        plugins: Vec<PluginBinding>,
+        stream_write_timeout: Duration,
+        tune: impl FnOnce(&mut InferenceConfig),
+        prometheus: &PrometheusConfig,
+    ) -> Rig {
         let mut stack = Stack::open(case, setup).await;
         stack.running.caught_up(&stack.fx).await;
         let handle = stack.running.handle.clone();
@@ -543,7 +565,7 @@ impl Rig {
             clock.clone(),
             Arc::new(Zero),
         ));
-        let metrics = Arc::new(MetricsRegistry::new(BTreeSet::new()).unwrap());
+        let metrics = Arc::new(MetricsRegistry::with_prometheus(BTreeSet::new(), prometheus).unwrap());
         let plans = Arc::new(Mutex::new(Vec::new()));
         let admit_delay = Arc::new(AtomicU64::new(0));
         let admit_window = Window::default();
@@ -612,7 +634,7 @@ impl Rig {
             tokenizers: Arc::new(tokenizers),
             sealer: Arc::clone(&sealer) as Arc<_>,
             metrics: metrics.clone(),
-            service_metrics: Arc::new(NoopServiceMetrics),
+            service_metrics: metrics.clone(),
             clock,
             ids: Arc::new(UlidGen),
             rng: Arc::new(Zero),

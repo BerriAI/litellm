@@ -25,7 +25,9 @@ use litellm_ports::billing::OperationKey;
 use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
 use litellm_ports::plugin::{CallContextView, PrincipalSummary, ResponseView};
 use litellm_ports::provider::{DeploymentView, FrozenRequest, ProviderId, upstream_model_of};
-use litellm_ports::telemetry::{RequestLabels, RequestOutcome, RoutingEvent, StatusClass, Surface};
+use litellm_ports::telemetry::{
+    RequestLabels, RequestOutcome, RoutingEvent, StatusClass, Surface, TenantDims,
+};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -109,6 +111,8 @@ pub(super) struct Spent {
 #[derive(Default)]
 pub(super) struct Observed {
     pub(super) labels: Option<RequestLabels>,
+    /// The tenant dimensions of the caller, merged into `labels` when the request is recorded.
+    pub(super) tenant: TenantDims,
     pub(super) upstream: Option<Duration>,
     pub(super) tokens_in: u64,
     pub(super) tokens_out: u64,
@@ -154,6 +158,37 @@ pub(super) fn plugin_error(error: crate::plugins::PluginRejection) -> AppError {
     }
 }
 
+/// The tenant dimensions of a call, for the request counters that were configured to carry them
+/// (`telemetry.prometheus.tenant_labels`). `key_alias` is the key id and `end_user` the first
+/// identity the request names, since neither the alias nor the team's source order is part of
+/// the principal.
+pub(super) fn tenant_dims(
+    principal: &Principal,
+    tags: &[String],
+    identities: Option<&RequestIdentities>,
+) -> TenantDims {
+    TenantDims {
+        team: Some(principal.team.to_string()),
+        key_alias: principal.key.map(|key| key.to_string()),
+        user: principal.user.map(|user| user.to_string()),
+        end_user: identities.and_then(first_identity).map(str::to_owned),
+        tag: tags.first().cloned(),
+    }
+}
+
+fn first_identity(identities: &RequestIdentities) -> Option<&str> {
+    [
+        &identities.header,
+        &identities.body_user,
+        &identities.anthropic_user_id,
+        &identities.safety_identifier,
+    ]
+    .into_iter()
+    .flatten()
+    .map(String::as_str)
+    .find(|identity| !identity.is_empty())
+}
+
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     pub fn new(svc: Arc<PipelineServices<A>>) -> CallPipeline<E, A> {
         CallPipeline {
@@ -183,8 +218,17 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         result: &Result<CallResponse<E>, AppError>,
         started: Instant,
     ) {
+        if let Err(AppError::Admission(AdmissionFailure::RateLimited(rejection))) = result {
+            self.svc
+                .service_metrics
+                .ratelimit_rejected(rejection.scope.kind.as_str());
+        }
         let Some(labels) = &seen.labels else {
             return;
+        };
+        let labels = RequestLabels {
+            tenant: seen.tenant.clone(),
+            ..labels.clone()
         };
         if matches!(
             result,
@@ -204,7 +248,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let e2e = started.elapsed();
         let spent = seen.spent.lock().unwrap_or_else(PoisonError::into_inner);
         self.svc.metrics.request(
-            labels,
+            &labels,
             &RequestOutcome {
                 status_class,
                 e2e,
@@ -243,6 +287,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             )
             .await?;
         seen.labels = Some(self.labels(&row, "none"));
+        seen.tenant = tenant_dims(
+            &frozen.principal,
+            &frozen.controls.tags,
+            Some(&frozen.identities),
+        );
         seen.spent = Arc::clone(&frozen.spent);
         (0..provenance.invalid).for_each(|_| {
             svc.metrics
@@ -274,6 +323,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             model_group: row.name.clone(),
             provider: provider.to_owned(),
             surface: Surface::Call(E::PROTOCOL),
+            tenant: TenantDims::default(),
         }
     }
 

@@ -3,8 +3,10 @@
 //! Structured JSON logging (§8.9): every event and span field is redacted with the shared
 //! `SecretRedactor` before it is formatted, so no log line carries a secret value.
 
+pub mod budget_sources;
 pub mod listener;
 mod logging;
+pub mod mapping;
 pub mod metrics;
 mod redact_layer;
 mod service;

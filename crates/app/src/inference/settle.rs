@@ -13,7 +13,9 @@ use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::ids::OperationId;
 use litellm_domain::ids::{DeploymentId, ModelGroupId};
 use litellm_domain::usage::detail::UsageDetail;
-use litellm_domain::usage::{Usage, UsageSource};
+use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use litellm_ports::billing::{OperationKey, SettleItem, Settled};
 use litellm_ports::provider::UpstreamError;
 
@@ -130,6 +132,21 @@ pub(crate) fn failed(error: &UpstreamError, proven_zero: &BTreeSet<u16>) -> Call
             no_charge_declared: status.is_some_and(|s| proven_zero.contains(&s)),
         },
     }
+}
+
+/// The images and the seconds of video a call generated, as the media metrics count them.
+pub(super) fn media_generated(usage: &Usage) -> (u64, u64) {
+    let units = |pick: fn(&ServiceUnit) -> bool| {
+        usage
+            .service
+            .iter()
+            .filter(|(unit, _)| pick(unit))
+            .map(|(_, quantity)| Decimal::from(*quantity).ceil().to_u64().unwrap_or(0))
+            .fold(0, u64::saturating_add)
+    };
+    let images = units(|unit| matches!(unit, ServiceUnit::ImageCount { .. }));
+    let video = units(|unit| matches!(unit, ServiceUnit::VideoOutSeconds { .. }));
+    (usage.image_out.saturating_add(images), video)
 }
 
 /// The tokens a call used, as the rate limiter counts them.

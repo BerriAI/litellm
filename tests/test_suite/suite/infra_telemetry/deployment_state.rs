@@ -32,7 +32,7 @@ fn key(deployment: DeploymentId) -> HealthKey {
     }
 }
 
-async fn cool(store: &dyn HealthStore, deployment: DeploymentId, cooldown_ms: u64) {
+pub(super) async fn cool(store: &dyn HealthStore, deployment: DeploymentId, cooldown_ms: u64) {
     let report = HealthReport {
         key: key(deployment),
         delta: MinuteStats {
@@ -77,13 +77,13 @@ fn value_of(samples: &[GaugeSample], name: &str, deployment: DeploymentId) -> Op
         .map(|sample| sample.value)
 }
 
-struct Rig {
-    fx: Fx,
-    source: DeploymentStateSource,
-    capacity: DeploymentCapacitySource,
+pub(super) struct Rig {
+    pub(super) fx: Fx,
+    pub(super) source: DeploymentStateSource,
+    pub(super) capacity: DeploymentCapacitySource,
 }
 
-async fn start(world: World, case: &str, whitelist: BTreeSet<OrgId>) -> Rig {
+pub(super) async fn start(world: World, case: &str, whitelist: BTreeSet<OrgId>) -> Rig {
     let snapshot = world.publish().await;
     let fx = world.start(case).await;
     let store: Arc<dyn HealthStore> = fx.store.clone();
@@ -94,7 +94,7 @@ async fn start(world: World, case: &str, whitelist: BTreeSet<OrgId>) -> Rig {
     }
 }
 
-fn group(world: &mut World, name: &str) -> ModelGroupId {
+pub(super) fn group(world: &mut World, name: &str) -> ModelGroupId {
     world.group(name, Default::default())
 }
 

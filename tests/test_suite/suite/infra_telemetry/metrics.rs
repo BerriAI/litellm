@@ -5,7 +5,7 @@ use litellm_domain::ids::OrgId;
 use litellm_infra_telemetry::metrics::MetricsRegistry;
 use litellm_ports::provider::Protocol;
 use litellm_ports::telemetry::{
-    Metrics, RequestLabels, RequestOutcome, RoutingEvent, StatusClass, Surface,
+    Metrics, RequestLabels, RequestOutcome, RoutingEvent, StatusClass, Surface, TenantDims,
 };
 use rust_decimal::Decimal;
 use ulid::Ulid;
@@ -16,6 +16,7 @@ fn labels(org: Option<OrgId>) -> RequestLabels {
         model_group: "gpt-4o".to_owned(),
         provider: "openai".to_owned(),
         surface: Surface::Call(Protocol::Chat),
+        tenant: TenantDims::default(),
     }
 }
 
