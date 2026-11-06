@@ -11,10 +11,10 @@ use ipnet::IpNet;
 use litellm_domain::ids::CredentialId;
 use litellm_domain::integrations::IntegrationScope;
 use litellm_infra_http::{
-    ClientTimeouts, Egress as Route, HttpClients, HttpError, OutboundClient, PoolKey, TlsProfile,
-    UrlPolicy,
+    ClientTimeouts, ConnectionReuse, Egress as Route, HttpClients, HttpError, OutboundClient,
+    PoolKey, TlsProfile, UrlPolicy,
 };
-use litellm_ports::egress::{Egress, EgressError, EgressProvider, EgressResponse};
+use litellm_ports::egress::{Egress, EgressError, EgressProvider, EgressResponse, EndpointPolicy};
 use url::Url;
 
 /// The largest response body read from a destination.
@@ -32,7 +32,10 @@ pub struct EgressConfig {
 }
 
 /// Builds the egress of a destination. Global destinations may reach the platform's allowed
-/// internal networks; org, team and key destinations are always limited to public addresses.
+/// internal networks; org, team and key destinations are always limited to public addresses. Every
+/// handle connects afresh (no idle connection survives a response), so a retry or another tenant
+/// never rides a connection whose address was checked for an earlier request, and a credential
+/// only travels over https on the default port.
 pub struct EgressFactory {
     clients: Arc<HttpClients>,
     cfg: EgressConfig,
@@ -61,6 +64,33 @@ impl EgressFactory {
             )),
         }
     }
+
+    fn checked(
+        &self,
+        scope: &IntegrationScope,
+        endpoint: &Url,
+        credential: Option<CredentialId>,
+    ) -> Result<(UrlPolicy, Route), EgressError> {
+        if credential.is_some() && !(endpoint.scheme() == "https" && endpoint.port().is_none()) {
+            return Err(EgressError::Policy);
+        }
+        let (policy, route) = self.policy_and_route(scope, endpoint)?;
+        policy
+            .check_url(endpoint)
+            .map_err(|_| EgressError::Policy)?;
+        Ok((policy, route))
+    }
+}
+
+impl EndpointPolicy for EgressFactory {
+    fn check_endpoint(
+        &self,
+        scope: &IntegrationScope,
+        endpoint: &Url,
+        credential: Option<CredentialId>,
+    ) -> Result<(), EgressError> {
+        self.checked(scope, endpoint, credential).map(|_| ())
+    }
 }
 
 impl EgressProvider for EgressFactory {
@@ -70,10 +100,7 @@ impl EgressProvider for EgressFactory {
         endpoint: &Url,
         credential: Option<CredentialId>,
     ) -> Result<Arc<dyn Egress>, EgressError> {
-        let (policy, route) = self.policy_and_route(scope, endpoint)?;
-        policy
-            .check_url(endpoint)
-            .map_err(|_| EgressError::Policy)?;
+        let (policy, route) = self.checked(scope, endpoint, credential)?;
         let key = PoolKey {
             purpose: POOL_PURPOSE.to_owned(),
             origin: PoolKey::origin_of(endpoint).ok_or(EgressError::Policy)?,
@@ -86,17 +113,17 @@ impl EgressProvider for EgressFactory {
         };
         let client = self
             .clients
-            .client_with(key, policy, timeouts, route)
+            .client_with_reuse(key, policy, timeouts, route, ConnectionReuse::OneShot)
             .map_err(egress_error)?;
-        Ok(Arc::new(PooledEgress { client }))
+        Ok(Arc::new(HttpEgress { client }))
     }
 }
 
-struct PooledEgress {
+struct HttpEgress {
     client: OutboundClient,
 }
 
-impl Egress for PooledEgress {
+impl Egress for HttpEgress {
     fn send<'a>(
         &'a self,
         req: http::Request<Bytes>,

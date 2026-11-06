@@ -8,7 +8,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::ids::CredentialId;
-use litellm_domain::integrations::{IntegrationKind, IntegrationScope};
+use litellm_domain::integrations::{DeliveryError, IntegrationKind, IntegrationScope};
 use url::Url;
 
 use crate::guardrail::GuardrailDriver;
@@ -47,6 +47,32 @@ impl EgressError {
             EgressError::Policy | EgressError::TooLarge => DriverFailure::Error,
         }
     }
+}
+
+impl EgressError {
+    /// How a delivery framework counts a failed exchange: a refused destination is a
+    /// misconfiguration the operator has to fix, transport trouble is retried.
+    pub fn delivery_error(self) -> DeliveryError {
+        match self {
+            EgressError::Policy | EgressError::Tls => DeliveryError::PermanentBatch {
+                reason: "destination_refused",
+            },
+            EgressError::Connect | EgressError::Timeout | EgressError::TooLarge => {
+                DeliveryError::Retryable { retry_after: None }
+            }
+        }
+    }
+}
+
+/// Whether a destination endpoint may be configured at all: the checks `egress_for` applies to
+/// the same endpoint, run without opening a connection, so a write refuses what a send would.
+pub trait EndpointPolicy: Send + Sync {
+    fn check_endpoint(
+        &self,
+        scope: &IntegrationScope,
+        endpoint: &Url,
+        credential: Option<CredentialId>,
+    ) -> Result<(), EgressError>;
 }
 
 pub trait Egress: Send + Sync {

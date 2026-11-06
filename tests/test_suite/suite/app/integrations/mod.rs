@@ -1,4 +1,6 @@
+mod config;
 mod delivery;
+mod egress_entries;
 mod entitlement;
 mod poison;
 mod retention;

@@ -218,7 +218,15 @@ pub struct ClientTimeouts {
     pub total: Option<Duration>,
 }
 
-type CacheKey = (PoolKey, UrlPolicy, ClientTimeouts, Egress);
+/// Whether a pooled client keeps idle connections for the next request. `OneShot` closes every
+/// connection after its response, so each request resolves, checks and connects afresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConnectionReuse {
+    Pooled,
+    OneShot,
+}
+
+type CacheKey = (PoolKey, UrlPolicy, ClientTimeouts, Egress, ConnectionReuse);
 
 const K8S_PURPOSE: &str = "k8s";
 
@@ -373,7 +381,7 @@ impl HttpClients {
             pod,
         };
         let inner = self
-            .builder(&timeouts, Arc::new(resolver))
+            .builder(&timeouts, ConnectionReuse::Pooled, Arc::new(resolver))
             .build()
             .map_err(|e| HttpError::Build(chain_message(&e.without_url())))?;
         Ok(OutboundClient {
@@ -388,6 +396,7 @@ impl HttpClients {
     fn builder<R: Resolve + 'static>(
         &self,
         timeouts: &ClientTimeouts,
+        reuse: ConnectionReuse,
         resolver: Arc<R>,
     ) -> reqwest::ClientBuilder {
         let builder = reqwest::Client::builder()
@@ -397,6 +406,10 @@ impl HttpClients {
             .pool_idle_timeout(self.cfg.pool_idle_timeout)
             .user_agent(self.cfg.user_agent.as_str())
             .dns_resolver(resolver);
+        let builder = match reuse {
+            ConnectionReuse::Pooled => builder,
+            ConnectionReuse::OneShot => builder.pool_max_idle_per_host(0),
+        };
         match timeouts.total {
             Some(total) => builder.timeout(total),
             None => builder,
@@ -420,8 +433,20 @@ impl HttpClients {
         timeouts: ClientTimeouts,
         egress: Egress,
     ) -> Result<OutboundClient, HttpError> {
+        self.client_with_reuse(key, policy, timeouts, egress, ConnectionReuse::Pooled)
+    }
+
+    /// Like `client_with`, choosing whether idle connections are kept between requests.
+    pub fn client_with_reuse(
+        &self,
+        key: PoolKey,
+        policy: UrlPolicy,
+        timeouts: ClientTimeouts,
+        egress: Egress,
+        reuse: ConnectionReuse,
+    ) -> Result<OutboundClient, HttpError> {
         check_origin(&key.origin)?;
-        let cache_key = (key, policy, timeouts, egress);
+        let cache_key = (key, policy, timeouts, egress, reuse);
         self.cache
             .try_get_with_by_ref(&cache_key, || self.build(&cache_key))
             .map_err(|e| (*e).clone())
@@ -441,7 +466,7 @@ impl HttpClients {
 
     fn build(
         &self,
-        (key, policy, timeouts, egress): &CacheKey,
+        (key, policy, timeouts, egress, reuse): &CacheKey,
     ) -> Result<OutboundClient, HttpError> {
         let cfg = &self.cfg;
         let proxy = match egress {
@@ -450,7 +475,7 @@ impl HttpClients {
         };
         let proxy_host = proxy.and_then(Url::host_str).map(str::to_owned);
         let resolver = PolicyResolver::new(policy.clone(), Arc::clone(&self.resolver), proxy_host);
-        let mut builder = self.builder(timeouts, Arc::new(resolver));
+        let mut builder = self.builder(timeouts, *reuse, Arc::new(resolver));
         if let Some(proxy) = proxy {
             let proxy = reqwest::Proxy::all(proxy.as_str()).map_err(proxy_error)?;
             builder = builder.proxy(proxy);

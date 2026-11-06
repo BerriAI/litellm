@@ -635,7 +635,7 @@ where
             .svc
             .egress
             .egress_for(&rec.scope, &endpoint, rec.credential_id)
-            .map_err(egress_failure)?;
+            .map_err(EgressError::delivery_error)?;
         let cfg = ResolvedConfig {
             id: rec.id,
             kind: rec.kind,
@@ -892,17 +892,6 @@ fn secret_failure(error: SecretOpenError) -> DeliveryError {
         | SecretOpenError::ReferenceNotAllowed => DeliveryError::PermanentBatch {
             reason: "credential_unusable",
         },
-    }
-}
-
-fn egress_failure(error: EgressError) -> DeliveryError {
-    match error {
-        EgressError::Policy | EgressError::Tls => DeliveryError::PermanentBatch {
-            reason: "destination_refused",
-        },
-        EgressError::Connect | EgressError::Timeout | EgressError::TooLarge => {
-            DeliveryError::Retryable { retry_after: None }
-        }
     }
 }
 
