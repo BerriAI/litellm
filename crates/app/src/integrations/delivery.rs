@@ -14,6 +14,7 @@ use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_domain::alerting::AlertType;
 use litellm_domain::ids::{InstanceId, OrgId};
+use litellm_domain::integrations::binding::{endpoint_of, scope_owner};
 use litellm_domain::integrations::{
     BatchPolicy, DeliveryError, EventBody, IntegrationEvent, IntegrationScope, RETRY_AFTER_CAP,
     backoff, delivers_to,
@@ -35,7 +36,6 @@ use serde_json::json;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use url::Url;
 
 use super::secret_opener::{IntegrationSecrets, SecretOpenError};
 
@@ -56,9 +56,6 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub const IDLE_RECLAIM: Duration = Duration::from_secs(1);
 
 const MAX_JITTER_PERMILLE: u32 = 200;
-
-/// The config key naming a destination's URL.
-const ENDPOINT_KEY: &str = "endpoint";
 
 #[derive(Debug, Clone, Copy)]
 pub struct DeliveryConfig {
@@ -537,10 +534,10 @@ where
         driver: &dyn IntegrationDriver,
         batch: &[IntegrationEvent],
     ) -> Result<(), DeliveryError> {
-        let secrets = self.svc.secrets.open(rec).await.map_err(secret_failure)?;
         let endpoint = endpoint_of(&rec.config).ok_or(DeliveryError::PermanentBatch {
             reason: "endpoint_missing",
         })?;
+        let secrets = self.svc.secrets.open(rec).await.map_err(secret_failure)?;
         let egress = self
             .svc
             .egress
@@ -657,7 +654,7 @@ where
         let alert = OpsAlert {
             alert_type: AlertType::IntegrationMisconfigured,
             level: AlertType::IntegrationMisconfigured.default_level(),
-            org: org_of(&rec.scope),
+            org: scope_owner(&rec.scope),
             summary: format!("integration {} ({kind}) is misconfigured: {reason}", rec.id),
             detail: json!({ "integration_id": rec.id.to_string(), "kind": kind, "reason": reason }),
         };
@@ -678,22 +675,12 @@ fn rejected_index(index: Option<usize>, len: usize) -> Option<usize> {
     }
 }
 
-fn org_of(scope: &IntegrationScope) -> Option<OrgId> {
-    match scope {
-        IntegrationScope::Global => None,
-        IntegrationScope::Org(org)
-        | IntegrationScope::Team { org, .. }
-        | IntegrationScope::Key { org, .. } => Some(*org),
-    }
-}
-
-fn endpoint_of(config: &serde_json::Value) -> Option<Url> {
-    Url::parse(config.get(ENDPOINT_KEY)?.as_str()?).ok()
-}
-
 fn secret_failure(error: SecretOpenError) -> DeliveryError {
     match error {
         SecretOpenError::Unavailable => DeliveryError::Retryable { retry_after: None },
+        SecretOpenError::OriginNotAllowed => DeliveryError::PermanentBatch {
+            reason: "credential_origin_refused",
+        },
         SecretOpenError::NotFound
         | SecretOpenError::Invalid
         | SecretOpenError::ReferenceNotAllowed => DeliveryError::PermanentBatch {
