@@ -515,7 +515,7 @@ impl Referencing for containers::CreateRequest {
     fn visit(&mut self, f: Visit<'_>) -> Result<(), WalkError> {
         no_extra(&self.extra)?;
         match self.file_ids.as_mut() {
-            Some(ids) => ids.iter_mut().try_for_each(|id| f(id)),
+            Some(ids) => ids.iter_mut().try_for_each(f),
             None => Ok(()),
         }
     }
@@ -2074,7 +2074,7 @@ impl<A: ApiAuthentication + 'static> MiscResources<A> {
         body: &T,
     ) -> Result<ResourceRefSet, AppError> {
         let raw = references(body)?;
-        Ok(self.svc.resources.resolve_refs(&raw, p).await?)
+        self.svc.resources.resolve_refs(&raw, p).await
     }
 
     /// The resource `raw` names as `kind` when `p` may address it, and when `parent` is given
