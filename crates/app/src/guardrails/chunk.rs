@@ -12,15 +12,15 @@ use super::view::{
     ChunkText, Frame, Surface, chunk_error, scan_chunk, spans_several_indexes, text_of,
 };
 
-/// One piece of a tool call. `complete` means `text` is the whole argument string and replaces
-/// what came before.
+/// One piece of a tool call. `whole` means `text` is a complete call of its own: it is never
+/// merged with, and never replaces, any other fragment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolFragment {
     pub key: String,
     pub id: Option<String>,
     pub name: Option<String>,
     pub text: String,
-    pub complete: bool,
+    pub whole: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,7 +244,7 @@ fn function_fragment(
         id,
         name,
         text,
-        complete: false,
+        whole: false,
     })
 }
 
@@ -311,7 +311,7 @@ fn block_start(json: &Value) -> Shape {
                     id: string_of(block.get("id")),
                     name: string_of(block.get("name")),
                     text: String::new(),
-                    complete: false,
+                    whole: false,
                 }],
             }
         }
@@ -338,7 +338,7 @@ fn block_delta(json: &Value) -> Shape {
                     id: None,
                     name: None,
                     text,
-                    complete: false,
+                    whole: false,
                 }],
             }
         }
@@ -375,11 +375,56 @@ fn embedded(kind: &str) -> Option<Embedded> {
     }
 }
 
+const VIEWABLE_ITEMS: [&str; 6] = [
+    "message",
+    "function_call",
+    "custom_tool_call",
+    "function_call_output",
+    "custom_tool_call_output",
+    "reasoning",
+];
+const VIEWABLE_PARTS: [&str; 5] = [
+    "text",
+    "output_text",
+    "refusal",
+    "summary_text",
+    "reasoning_text",
+];
+
+fn typed_in(value: &Value, allowed: &[&str]) -> bool {
+    value.as_object().is_some_and(|o| {
+        o.get("type")
+            .and_then(Value::as_str)
+            .is_none_or(|kind| allowed.contains(&kind))
+    })
+}
+
+/// Whether the guardrail view can extract everything an embedded event carries. An item or
+/// part of a kind it cannot read would pass a check unseen.
+fn viewable(embedded: Embedded, json: &Value) -> bool {
+    match embedded {
+        Embedded::Response => json
+            .pointer("/response/output")
+            .and_then(Value::as_array)
+            .is_none_or(|items| items.iter().all(|item| typed_in(item, &VIEWABLE_ITEMS))),
+        Embedded::Item => json
+            .get("item")
+            .is_none_or(|item| typed_in(item, &VIEWABLE_ITEMS)),
+        Embedded::Part => json
+            .get("part")
+            .is_none_or(|part| typed_in(part, &VIEWABLE_PARTS)),
+        Embedded::Text(_) => true,
+    }
+}
+
 fn responses_shape(json: &Value) -> Shape {
     let Some(kind) = json.get("type").and_then(Value::as_str) else {
         return Shape::Unknown;
     };
-    if embedded(kind).is_some() {
+    if let Some(embedded) = embedded(kind) {
+        if !viewable(embedded, json) {
+            return Shape::Unknown;
+        }
         let finished = matches!(
             kind,
             "response.completed" | "response.incomplete" | "response.failed"
@@ -398,7 +443,7 @@ fn responses_shape(json: &Value) -> Shape {
     }
 }
 
-fn tool_event(json: &Value, field: &str, complete: bool) -> Shape {
+fn tool_event(json: &Value, field: &str, whole: bool) -> Shape {
     let key = string_of(json.get("item_id")).or_else(|| index_key(json.get("output_index")));
     let (Some(key), Some(text)) = (key, string_of(json.get(field))) else {
         return Shape::Unknown;
@@ -409,7 +454,7 @@ fn tool_event(json: &Value, field: &str, complete: bool) -> Shape {
             id: None,
             name: string_of(json.get("name")),
             text,
-            complete,
+            whole,
         }],
     }
 }
@@ -492,7 +537,7 @@ fn gemini_part(
         text: call
             .get("args")
             .map_or_else(|| "{}".to_owned(), Value::to_string),
-        complete: true,
+        whole: true,
     });
     Some(())
 }

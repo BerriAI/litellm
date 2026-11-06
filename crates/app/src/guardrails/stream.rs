@@ -8,7 +8,7 @@
 //! Everything held is bounded by [`StreamLimits::max_buffer`]; going past it follows the
 //! instance's `on_oversize` policy and defaults to refusing the stream.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -114,6 +114,7 @@ struct Pending {
     id: Option<String>,
     name: Option<String>,
     arguments: String,
+    whole: bool,
 }
 
 /// What a stream sent after its first tool-call fragment, until the calls are checked.
@@ -127,19 +128,29 @@ struct Hold {
 impl Hold {
     fn absorb(&mut self, fragments: Vec<ToolFragment>) {
         for fragment in fragments {
-            let call = self.calls.entry(fragment.key).or_default();
+            let key = if fragment.whole {
+                format!("{}#{}", fragment.key, self.calls.len())
+            } else {
+                fragment.key
+            };
+            let call = self.calls.entry(key).or_default();
+            call.whole = fragment.whole;
             if fragment.id.is_some() {
                 call.id = fragment.id;
             }
             if fragment.name.is_some() {
                 call.name = fragment.name;
             }
-            if fragment.complete {
-                call.arguments = fragment.text;
-            } else {
-                call.arguments.push_str(&fragment.text);
-            }
+            call.arguments.push_str(&fragment.text);
         }
+    }
+
+    /// The keys of calls assembled from fragments, which later fragments may continue.
+    fn open_keys(&self) -> impl Iterator<Item = &String> {
+        self.calls
+            .iter()
+            .filter(|(_, call)| !call.whole)
+            .map(|(key, _)| key)
     }
 
     fn queue(&mut self, chunk: Bytes) {
@@ -167,7 +178,7 @@ pub struct StreamGuard {
     checkers: Vec<Checker>,
     lanes: BTreeMap<u32, Lane>,
     hold: Option<Hold>,
-    degraded: bool,
+    degraded: BTreeSet<String>,
     results: Results,
     limits: StreamLimits,
     overflow: OnOversize,
@@ -326,7 +337,7 @@ impl StreamGuard {
             checkers,
             lanes: BTreeMap::new(),
             hold: None,
-            degraded: false,
+            degraded: BTreeSet::new(),
             results: Results::default(),
             limits: config.limits,
             overflow,
@@ -393,8 +404,9 @@ impl StreamGuard {
 
     async fn step(&mut self, chunk: Bytes) -> Result<Vec<Bytes>, AbortCause> {
         let class = classify_chunk(self.protocol, &chunk);
-        let starts_hold =
-            matches!(class, ChunkClass::Tool { .. }) && !self.degraded && !self.checkers.is_empty();
+        let starts_hold = !self.checkers.is_empty()
+            && matches!(&class, ChunkClass::Tool { fragments, .. }
+                if fragments.iter().any(|f| f.whole || !self.degraded.contains(&f.key)));
         if self.hold.is_none() && !starts_hold {
             return self.dispatch(chunk, class).await;
         }
@@ -470,6 +482,14 @@ impl StreamGuard {
         Ok(Vec::new())
     }
 
+    /// A call that passed the buffer limit stays unchecked to its end, and only that call: the
+    /// next call of the stream is held and checked as usual.
+    fn degrade(&mut self) {
+        if let Some(hold) = &self.hold {
+            self.degraded.extend(hold.open_keys().cloned());
+        }
+    }
+
     async fn overflow_hold(&mut self) -> Result<Vec<Bytes>, AbortCause> {
         match self.overflow {
             OnOversize::FailClosed => Err(self
@@ -480,14 +500,14 @@ impl StreamGuard {
                 tracing::warn!(
                     "held tool call arguments passed the buffer limit, checking what was assembled"
                 );
-                self.degraded = true;
+                self.degrade();
                 self.release(true).await
             }
             OnOversize::Skip => {
                 tracing::warn!(
                     "held tool call arguments passed the buffer limit, sending them unchecked"
                 );
-                self.degraded = true;
+                self.degrade();
                 self.release(false).await
             }
         }
@@ -525,6 +545,9 @@ impl StreamGuard {
 
     async fn text(&mut self, chunk: Bytes, text: &ChunkText) -> Result<Vec<Bytes>, AbortCause> {
         let edge = text.finished.then_some(Edge::End);
+        if text.finished {
+            self.degraded.clear();
+        }
         let mut frames = if text.finished {
             self.flush_lanes(Some(text.index), Edge::End).await?
         } else {
@@ -614,6 +637,9 @@ impl StreamGuard {
 
     async fn aggregate(&mut self, chunk: Bytes, finished: bool) -> Result<Vec<Bytes>, AbortCause> {
         let edge = if finished { Edge::End } else { Edge::Block };
+        if finished {
+            self.degraded.clear();
+        }
         let mut frames = self.flush_lanes(None, edge).await?;
         frames.push(self.check_aggregate(chunk).await?);
         Ok(frames)
@@ -632,6 +658,9 @@ impl StreamGuard {
                 &ScanScope::default(),
                 self.model,
             );
+            if !input.unscannable.is_empty() && !self.skip_unknown {
+                return Err(refused(UNKNOWN_CHUNK_REASON));
+            }
             if input.texts.is_empty() && input.tool_calls.is_empty() {
                 continue;
             }
