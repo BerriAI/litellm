@@ -2,3 +2,4 @@
 
 mod ollama;
 mod p4_responses_live;
+mod record_plan;

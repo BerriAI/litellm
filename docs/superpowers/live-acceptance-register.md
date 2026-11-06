@@ -153,7 +153,7 @@
 | 阶段与任务 | 内容 | 依赖 | 已知数量 |
 |---|---|---|---|
 | P3 Task 32 | 8 个具名 live 用例（见 G15 行，变量 `LITELLM_TEST_OLLAMA_{URL,MODEL,EMBED_MODEL}`）；`count_tokens_estimated_header` 与 D39/SIGTERM/断流的等价用例对 `FakeOllama` 已在任何环境运行；另需补验 org-private 发现与探活 | G15 | 8 个 live 用例 + 1 项 org-private 补验 |
-| P3 Task 33 至 42 | 14 个 provider 的录制批次、回放、桥接器响应方向、路由与流式端到端 | G16、G17 | 数量由 adr_010 的 `N_min` 公式决定，待核实 |
+| P3 Task 33 至 42 | 14 个 provider 的录制批次、回放、桥接器响应方向、路由与流式端到端 | G16、G17 | 数量由 adr_010 的 `N_min` 公式决定，待核实。Task 33 的流程与清单已交付：`tests/test_suite/fixtures/replay/README.md`（批次流程、O2 导出放置、审阅签字）与 `e2e::record_plan::cells_cover_minimums`（由附录 A.1 的 15 行推导 74 格并核对清单，本地运行）。待补验：Task 33 Step 2（每批录制、导入、审阅、扫描、提交）与 Step 3（批次关闭 72 小时后的 O2 对账），依赖 G16、G17，尚无任何批次 |
 | P3 Task 43 | `sdk::stream_openai_parses_chunks_and_usage` 等 5 个流式契约 | G1 加 Task 34、35 录制或 G15 | 5 |
 | P3 Task 35 | `overload_before_commit_retried`：无机会样本时写 skip 行，属规定内的跳过 | G16 | 1，机会项最少为 0，release 下不失败但须列入发布报告 |
 | P3 Task 44 与 P2 Task 9 | 正式 G3 测量，非 skip 用例，是人工运行的协议 | G14 | 2 项测量 |
