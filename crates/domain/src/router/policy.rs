@@ -8,6 +8,7 @@ use std::net::IpAddr;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
 
 use ipnet::IpNet;
+use rust_decimal::Decimal;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use url::{Host, Url};
@@ -191,6 +192,10 @@ pub enum PolicyError {
         "upstream_model must contain `{CAPTURE_PLACEHOLDER}` exactly once in a wildcard group and never in an exact one"
     )]
     UpstreamModel,
+    #[error("max_call_seconds needs webrtc_allowed")]
+    CallSecondsWithoutWebrtc,
+    #[error("agent_max_cost must be greater than zero")]
+    AgentMaxCost,
 }
 
 impl RoutingPolicy {
@@ -421,10 +426,38 @@ pub struct DeploymentParams {
     pub embeddings_max_batch: Option<NonZeroU32>,
     /// Deployment location such as region, project or location; identity lives in the credential.
     pub provider: BTreeMap<String, String>,
+    /// `/v1/realtime/calls` is open only to a deployment that declares it (§8.18.3).
+    pub webrtc_allowed: bool,
+    /// Longest realtime call; the admission upper bound is this times the audio price.
+    pub max_call_seconds: Option<NonZeroU32>,
+    /// The deployment serves `CompactProvider` (§8.18.4.4).
+    pub compact: bool,
+    /// The provider stores conversations for this deployment (§8.18.4.6).
+    pub conversation_store: bool,
+    /// Session cap on response output tokens (§8.18.5.3).
+    pub max_response_output_tokens: Option<NonZeroU32>,
+    /// Upper bound on the cost of one agent interaction.
+    pub agent_max_cost: Option<Decimal>,
+    /// How a failed asynchronous job is settled; a video deployment must declare it.
+    pub failed_job_billing: Option<FailedJobBilling>,
+}
+
+/// Settlement of an async job whose upstream run failed (§8.18.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailedJobBilling {
+    Charged,
+    Free,
 }
 
 impl DeploymentParams {
     pub fn validate(&self) -> Result<(), PolicyError> {
+        if self.max_call_seconds.is_some() && !self.webrtc_allowed {
+            return Err(PolicyError::CallSecondsWithoutWebrtc);
+        }
+        if self.agent_max_cost.is_some_and(|cost| cost <= Decimal::ZERO) {
+            return Err(PolicyError::AgentMaxCost);
+        }
         if self.params_remove.iter().any(String::is_empty) {
             return Err(PolicyError::EmptyParam);
         }
