@@ -22,7 +22,7 @@ async fn foreign_resource_reference_is_404() {
         let id = made.record.id.to_string();
         assert_eq!(
             w.svc
-                .resolve_refs(&[id.clone()], &owner)
+                .resolve_refs(std::slice::from_ref(&id), &owner)
                 .await
                 .unwrap()
                 .refs()
@@ -38,7 +38,11 @@ async fn foreign_resource_reference_is_404() {
             ("other team", &other, &id),
             ("nobody's id", &owner, &missing),
         ] {
-            let error = w.svc.resolve_refs(&[target.clone()], p).await.unwrap_err();
+            let error = w
+                .svc
+                .resolve_refs(std::slice::from_ref(target), p)
+                .await
+                .unwrap_err();
             assert!(is_not_found(&error), "{who}: {error:?}");
             answers.push(format!("{error:?}"));
         }
@@ -97,10 +101,18 @@ async fn creating_or_deleting_resource_reference_is_409_resource_not_ready() {
             .unwrap();
         assert_eq!(pending.record.state, ResourceState::Creating);
         let id = pending.record.id.to_string();
-        let error = w.svc.resolve_refs(&[id.clone()], &owner).await.unwrap_err();
+        let error = w
+            .svc
+            .resolve_refs(std::slice::from_ref(&id), &owner)
+            .await
+            .unwrap_err();
         assert!(matches!(error, AppError::ResourceNotReady), "{error:?}");
         let other = w.other_team().await;
-        let foreign = w.svc.resolve_refs(&[id.clone()], &other).await.unwrap_err();
+        let foreign = w
+            .svc
+            .resolve_refs(std::slice::from_ref(&id), &other)
+            .await
+            .unwrap_err();
         assert!(
             is_not_found(&foreign),
             "ownership is judged before readiness: {foreign:?}"
@@ -357,7 +369,10 @@ async fn resource_cache_evicts_on_state_change() {
         let owner = w.owner().await;
         let made = w.create(&owner, MinBindings::All, "c").await.unwrap();
         let id = made.record.id.to_string();
-        w.svc.resolve_refs(&[id.clone()], &owner).await.unwrap();
+        w.svc
+            .resolve_refs(std::slice::from_ref(&id), &owner)
+            .await
+            .unwrap();
         sqlx::query!(
             "UPDATE managed_resources SET state = 'deleting', version = version + 1 WHERE id = $1",
             id
@@ -366,11 +381,15 @@ async fn resource_cache_evicts_on_state_change() {
         .await
         .unwrap();
         w.svc
-            .resolve_refs(&[id.clone()], &owner)
+            .resolve_refs(std::slice::from_ref(&id), &owner)
             .await
             .expect("a cached resolution is served within its TTL");
         w.svc.evict(made.record.owner.team, &made.record.id).await;
-        let error = w.svc.resolve_refs(&[id.clone()], &owner).await.unwrap_err();
+        let error = w
+            .svc
+            .resolve_refs(std::slice::from_ref(&id), &owner)
+            .await
+            .unwrap_err();
         assert!(matches!(error, AppError::ResourceNotReady), "{error:?}");
         w.close().await;
     })
@@ -385,7 +404,10 @@ async fn a_service_state_change_evicts_the_cached_reference() {
         let owner = w.owner().await;
         let made = w.create(&owner, MinBindings::All, "c").await.unwrap();
         let id = made.record.id.to_string();
-        w.svc.resolve_refs(&[id.clone()], &owner).await.unwrap();
+        w.svc
+            .resolve_refs(std::slice::from_ref(&id), &owner)
+            .await
+            .unwrap();
         w.svc.delete(&id, &owner).await.unwrap();
         let error = w.svc.resolve_refs(&[id], &owner).await.unwrap_err();
         assert!(is_not_found(&error), "{error:?}");
@@ -492,7 +514,7 @@ async fn every_entry_point_enforces_ownership_and_redaction() {
                 ("get", w.svc.get(&id, p).await.map(drop)),
                 ("delete", w.svc.delete(&id, p).await),
                 ("update", w.svc.update(&*w.kind, &id, p, patch, None).await.map(drop)),
-                ("resolve_refs", w.svc.resolve_refs(&[id.clone()], p).await.map(drop)),
+                ("resolve_refs", w.svc.resolve_refs(std::slice::from_ref(&id), p).await.map(drop)),
                 (
                     "create under the parent",
                     w.svc.create(&*w.kind, p, spec, &"x".to_owned()).await.map(drop),
