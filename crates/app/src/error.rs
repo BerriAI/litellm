@@ -246,4 +246,3 @@ fn upstream_message(class: UpstreamErrorClass) -> &'static str {
         UpstreamErrorClass::Connection => "the upstream provider could not be reached",
     }
 }
-
