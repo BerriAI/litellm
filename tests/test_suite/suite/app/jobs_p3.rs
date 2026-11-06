@@ -1443,6 +1443,7 @@ async fn a_provider_without_chat_is_probed_with_an_embedding() {
                 embeddings: Some(Arc::clone(&adapter) as Arc<dyn EmbeddingsProvider>),
                 count_tokens: None,
                 models: None,
+                families: litellm_ports::provider::FamilyPorts::default(),
                 bound: adapter,
             }])
             .unwrap(),

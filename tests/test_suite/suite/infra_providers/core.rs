@@ -769,6 +769,7 @@ fn ports(
         embeddings: None,
         count_tokens: None,
         models: None,
+        families: litellm_ports::provider::FamilyPorts::default(),
         bound: Arc::new(Unreachable(bound)),
     }
 }

@@ -18,6 +18,7 @@ pub mod replay;
 pub mod sdk;
 pub mod server;
 pub mod spans;
+pub mod stubs;
 pub mod tenant;
 
 use std::path::{Component, Path, PathBuf};

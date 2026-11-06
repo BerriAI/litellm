@@ -515,6 +515,7 @@ impl World {
                 embeddings: None,
                 count_tokens: None,
                 models: None,
+                families: litellm_ports::provider::FamilyPorts::default(),
                 bound: Arc::new(Declared {
                     id,
                     native: protocols.iter().copied().collect(),
