@@ -23,8 +23,8 @@ use litellm_domain::router::cooldown::{
 };
 use litellm_domain::router::health::{HealthEvent, HealthState, transition};
 use litellm_ports::health::{
-    FailureSample, HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage, ProbeResult,
-    affinity_digest_hex,
+    BreakerScope, CooldownOpened, FailureSample, HealthError, HealthKey, HealthReport, HealthStore,
+    MinuteUsage, ProbeResult, affinity_digest_hex,
 };
 use redis::Value;
 
@@ -197,14 +197,15 @@ impl RedisHealthStore {
     /// Applies `event` to one scope through domain `transition`, starting from the state
     /// `guess` and following the stored state when it differs. An event the state machine
     /// rejects (a stale failure while probing, a result for a scope that is not probing) is
-    /// dropped.
+    /// dropped. The result is the end of the cooldown this call opened, when its own update moved
+    /// the scope from healthy to cooling down.
     async fn apply(
         &self,
         scope: &Scope,
         event: HealthEvent,
         guess: Stored,
         now_ms: u64,
-    ) -> Result<(), HealthError> {
+    ) -> Result<Option<u64>, HealthError> {
         let mut from = guess;
         for _ in 0..CAS_ATTEMPTS {
             let to = match transition(&from.state, &event) {
@@ -214,11 +215,11 @@ impl RedisHealthStore {
                 },
                 Err(error) => {
                     tracing::debug!(%error, "health event dropped");
-                    return Ok(());
+                    return Ok(None);
                 }
             };
             match self.cas(&[scope], &[(from, to)], None, now_ms).await? {
-                Cas::Applied => return Ok(()),
+                Cas::Applied => return Ok(opened_until(from.state, to.state)),
                 Cas::Differs { current } => {
                     from = current.first().copied().ok_or(HealthError::Corrupt)?;
                 }
@@ -314,7 +315,7 @@ impl RedisHealthStore {
         Ok(cas == Cas::Applied)
     }
 
-    async fn report_one(&self, report: &HealthReport) -> Result<(), HealthError> {
+    async fn report_one(&self, report: &HealthReport) -> Result<Vec<CooldownOpened>, HealthError> {
         check_count(report.delta.requests)?;
         check_count(report.delta.failures)?;
         check_count(report.tokens)?;
@@ -352,24 +353,37 @@ impl RedisHealthStore {
             )
             .await
             .into_iter()
-            .collect();
+            .collect::<Result<Vec<_>, _>>()
+            .map(|_| Vec::new());
         }
         let Some(cooldown_ms) = trip_cooldown_ms(&report.failures, counts.total) else {
-            return Ok(());
+            return Ok(Vec::new());
         };
-        let scope = match (
+        let (scope, breaker) = match (
             &org,
+            report.key.org,
             cooldown_scope(counts.org.failures, counts.total.failures),
         ) {
-            (Some(org_scope), CooldownScope::OrgOnly) => org_scope,
-            _ => &total,
+            (Some(org_scope), Some(org_id), CooldownScope::OrgOnly) => {
+                (org_scope, BreakerScope::Org(org_id))
+            }
+            _ => (&total, BreakerScope::Total),
         };
         let trip = HealthEvent::Trip {
             now_ms: counts.now_ms,
             cooldown_ms,
         };
-        self.apply(scope, trip, Stored::HEALTHY, counts.now_ms)
-            .await
+        let until = self
+            .apply(scope, trip, Stored::HEALTHY, counts.now_ms)
+            .await?;
+        Ok(until
+            .map(|until_ms| CooldownOpened {
+                key: report.key.clone(),
+                scope: breaker,
+                until_ms,
+            })
+            .into_iter()
+            .collect())
     }
 
     async fn add_counts(
@@ -450,12 +464,16 @@ impl HealthStore for RedisHealthStore {
         })
     }
 
-    fn report<'a>(&'a self, batch: &'a [HealthReport]) -> BoxFuture<'a, Result<(), HealthError>> {
+    fn report<'a>(
+        &'a self,
+        batch: &'a [HealthReport],
+    ) -> BoxFuture<'a, Result<Vec<CooldownOpened>, HealthError>> {
         Box::pin(async move {
-            join_all(batch.iter().map(|report| self.report_one(report)))
+            let reported = join_all(batch.iter().map(|report| self.report_one(report)))
                 .await
                 .into_iter()
-                .collect()
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(reported.into_iter().flatten().collect())
         })
     }
 
@@ -613,6 +631,14 @@ fn trip_cooldown_ms(failures: &[FailureSample], minute: MinuteStats) -> Option<u
         })
         .map(|sample| sample.cooldown_ms)
         .max()
+}
+
+/// The end of the cooldown when a state change is a breaker opening, not the extension of one.
+fn opened_until(from: HealthState, to: HealthState) -> Option<u64> {
+    match (from, to) {
+        (HealthState::Healthy, HealthState::CoolingDown { until_ms }) => Some(until_ms),
+        _ => None,
+    }
 }
 
 fn event_cooldown(event: &HealthEvent) -> Option<u64> {

@@ -4,6 +4,7 @@
 
 mod client;
 mod health;
+mod health_opened;
 pub(crate) mod limiter;
 mod limiter_diff;
 mod limiter_equivalence;

@@ -44,7 +44,9 @@ use litellm_ports::config::{
     Grantee, GroupSettings, ModelGroupRow, OrgConfig, OrgRow, PartialSnapshotData, RevisionVector,
     SnapshotError, SnapshotSource, SubscriptionEvent,
 };
-use litellm_ports::health::{HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage};
+use litellm_ports::health::{
+    CooldownOpened, HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage,
+};
 use litellm_ports::provider::{
     Capabilities, CostBoundProvider, DeploymentView, FrozenRequest, ParamMatrix, Protocol,
     ProtocolSet, Provider, ProviderId, ProviderPorts, ProviderRegistry,
@@ -205,7 +207,10 @@ impl HealthStore for FlakyStore {
         self.inner.snapshot(keys)
     }
 
-    fn report<'a>(&'a self, batch: &'a [HealthReport]) -> BoxFuture<'a, Result<(), HealthError>> {
+    fn report<'a>(
+        &'a self,
+        batch: &'a [HealthReport],
+    ) -> BoxFuture<'a, Result<Vec<CooldownOpened>, HealthError>> {
         self.inner.report(batch)
     }
 

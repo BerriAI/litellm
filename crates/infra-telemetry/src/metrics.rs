@@ -17,6 +17,7 @@ use litellm_ports::telemetry::{
 use prometheus::{CounterVec, Encoder, HistogramOpts, HistogramVec, Opts, Registry, TextEncoder};
 use rust_decimal::prelude::ToPrimitive;
 
+use crate::service::ServiceFamilies;
 use crate::sources::{ScrapeSources, exposition};
 
 /// How long a scrape waits for one gauge source unless configured otherwise.
@@ -48,6 +49,7 @@ pub struct MetricsRegistry {
     bridge_lossy: CounterVec,
     control_rejected: CounterVec,
     sources: ScrapeSources,
+    pub(crate) service: ServiceFamilies,
     started: Instant,
     last_negative_cost_warning: AtomicU64,
 }
@@ -232,6 +234,7 @@ impl MetricsRegistry {
                 &["control"],
             )?,
             sources: ScrapeSources::new(&registry, DEFAULT_SCRAPE_TIMEOUT)?,
+            service: ServiceFamilies::new(&registry)?,
             registry,
             org_whitelist,
             started: Instant::now(),

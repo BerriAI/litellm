@@ -52,7 +52,9 @@ use litellm_ports::billing::{BillingError, OperationKey, SettleItem, SettleOutco
 use litellm_ports::catalog::CatalogStore;
 use litellm_ports::clock::RandomDraw;
 use litellm_ports::config::{ConfigScope, DeploymentRow};
-use litellm_ports::health::{HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage};
+use litellm_ports::health::{
+    CooldownOpened, HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage,
+};
 use litellm_ports::provider::{ProviderRegistry, ResolvedCredentials};
 use litellm_ports::secrets::KekId;
 use litellm_ports::telemetry::NoopServiceMetrics;
@@ -350,7 +352,10 @@ impl HealthStore for Store {
         self.inner.snapshot(keys)
     }
 
-    fn report<'a>(&'a self, batch: &'a [HealthReport]) -> BoxFuture<'a, Result<(), HealthError>> {
+    fn report<'a>(
+        &'a self,
+        batch: &'a [HealthReport],
+    ) -> BoxFuture<'a, Result<Vec<CooldownOpened>, HealthError>> {
         self.inner.report(batch)
     }
 

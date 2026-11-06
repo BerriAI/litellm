@@ -1,6 +1,7 @@
 //! `HealthView` (plan Task 15): the one-second state cache and the per-second batched report,
 //! over the real Redis store. Only the clock is replaced.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -13,8 +14,12 @@ use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::affinity::AffinityKey;
 use litellm_domain::router::health::HealthState;
 use litellm_infra_redis::{KeySpace, RedisClient, RedisConfig, RedisHealthStore, RedisMode};
+use litellm_infra_telemetry::metrics::MetricsRegistry;
 use litellm_ports::clock::Clock;
-use litellm_ports::health::{HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage};
+use litellm_ports::health::{
+    CooldownOpened, HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage,
+};
+use litellm_ports::telemetry::ServiceMetrics;
 use litellm_test_suite::redis::TestRedis;
 use litellm_test_suite::spans::SpanCapture;
 use litellm_util::secret::SecretValue;
@@ -22,6 +27,7 @@ use redis::aio::MultiplexedConnection;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
+use crate::app::router::fixture::World;
 use crate::infra_redis::limiter::connect;
 
 struct TestClock(Mutex<Timestamp>);
@@ -90,7 +96,10 @@ impl HealthStore for CountingStore {
         self.inner.snapshot(keys)
     }
 
-    fn report<'a>(&'a self, batch: &'a [HealthReport]) -> BoxFuture<'a, Result<(), HealthError>> {
+    fn report<'a>(
+        &'a self,
+        batch: &'a [HealthReport],
+    ) -> BoxFuture<'a, Result<Vec<CooldownOpened>, HealthError>> {
         self.reports.fetch_add(1, Ordering::SeqCst);
         self.inner.report(batch)
     }
@@ -435,4 +444,53 @@ async fn a_store_error_keeps_the_last_known_state() {
         HealthState::CoolingDown { .. }
     ));
     assert_eq!(store.snapshots(), 3);
+}
+
+#[tokio::test]
+async fn an_opened_cooldown_is_counted_once_under_its_provider() {
+    let mut world = World::new();
+    let group = world.group("chat", Default::default());
+    let public = world.deployment(group, "openai");
+    let secret = world.private_group(None, "secret-alias");
+    let private = world.deployment(secret, "tenant-provider");
+    let snapshot = world.publish().await;
+    let t = TestRedis::new("view_cooldown_metrics").unwrap();
+    let store = CountingStore::new(&t).await;
+    let registry = Arc::new(MetricsRegistry::new(BTreeSet::new()).unwrap());
+    let view = HealthView::new(store, TestClock::new())
+        .with_cooldown_metrics(snapshot, registry.clone() as Arc<dyn ServiceMetrics>);
+    let trip = |deployment| {
+        let k = HealthKey {
+            deployment,
+            captured: None,
+            org: None,
+        };
+        for _ in 0..6 {
+            view.record(
+                &k,
+                Outcome::Failure {
+                    failure: failure(500, UpstreamErrorClass::Overloaded, 1),
+                    probe: false,
+                },
+            );
+        }
+    };
+
+    trip(public);
+    view.flush().await;
+    trip(public);
+    view.flush().await;
+    trip(private);
+    view.flush().await;
+
+    let text = registry.render();
+    assert!(
+        text.contains("litellm_deployment_cooldowns_total{provider=\"openai\"} 1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("litellm_deployment_cooldowns_total{provider=\"org_private\"} 1\n"),
+        "{text}"
+    );
+    assert!(!text.contains("tenant-provider"), "{text}");
 }
