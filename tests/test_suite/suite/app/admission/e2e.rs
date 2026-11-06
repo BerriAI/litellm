@@ -767,6 +767,7 @@ impl Stack {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn service_over(
     repo: &PgBillingRepo,
     limiter: &Arc<RedisLimiter>,
