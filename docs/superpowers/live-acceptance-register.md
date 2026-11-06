@@ -160,7 +160,29 @@
 | P6 Task 21、23、28、30 | SAML 的 Keycloak 用例、JWT 与 introspection、`oidc_and_saml_full_browser_flows`、`l1_core_capabilities_survive_every_license_state` 的平台 OIDC 部分 | G9 | 待核实，任务尚未完成 |
 | P6 Task 21 入口条件 | musl 与 aarch64 构建检查、xmlsec1 交叉对比、ADFS SHA-384/512 样本、公开真实样本 | 本机工具与公开样本 | 不是环境变量，是欠账登记中明确要补做的项 |
 
-## 3. 阻塞关系
+### 2.6 2026-11-06 补登记
+
+第 0 节的 51 个用例统计基线仍是 2026-11-05，下表不改动那些数字。第一张表是 P6 Task 23 新写入、当前被 skip 的 Keycloak 用例，编号接 2.4 的 51 往后排，归 C 轨，缺变量时在 `LITELLM_TEST_MODE=release` 或 `record` 下失败。
+
+| # | 测试路径 | 任务 | 缺什么环境 | 轨 | 影响的验收行 | 切换前必须补验的级别 |
+|---|---|---|---|---|---|---|
+| 52 | `infra_identity::jwt::keycloak_token_verifies_with_jwks` | P6 T23 | G9，Keycloak 26 与 JDK 21，`LITELLM_TEST_KEYCLOAK_*` | C | P6 JWT 校验验收行，保持"实现中" | `release` 模式通过，P12 严格发布模式切换前清偿，属 P6 核心门槛 |
+| 53 | `infra_identity::jwt::keycloak_stale_jwks_served_for_one_hour` | P6 T23 | 同上，另需能让 JWKS 端点在测试中不可达 | C | JWKS 过期后一小时内沿用旧密钥的验收行 | 同上 |
+| 54 | `app::identity::api_auth::introspection_active_and_cache_keycloak` | P6 T23 | 同上，需要 introspection 端点与客户端凭据 | C | introspection 活跃判定与缓存验收行 | 同上 |
+
+下表是不对应单个已写入 skip 用例的欠账，按字母编号。
+
+| 编号 | 欠账 | 缺什么环境或前提 | 影响的验收行 | 切换前必须补验的级别 |
+|---|---|---|---|---|
+| 补-a | 依赖审计不完整。91 条 CVSS 4.0 公告无法被审计工具解析，检查实际在精简后的公告副本上运行 | 能解析 CVSS 4.0 的审计工具版本，或能完整读取全部公告的环境 | 依赖审计验收行，P6 Task 33 收尾检查。当前只能记"实现中" | Task 33 收尾前在完整公告上重跑并通过，P12 切换前复核一次 |
+| 补-b | workspace 级 Linux 目标构建在既有的 `ring` 与 `aws-lc` 构建脚本中失败，与 P6 新增代码无关 | Linux 目标的交叉编译工具链，或 Linux 构建机 | 发布与交叉构建验收行，含 P6 Task 21 的 musl 与 aarch64 构建检查入口条件 | P12 切换前必须在 Linux 目标上整体构建通过 |
+| 补-c | 会话撤销用例未写。测试支撑（Keycloak 管理端封装）没有对应的 admin API，无法在 live 里触发撤销 | G9，且先补测试支撑的会话撤销封装，之后才能写用例 | P6 Task 23 的会话撤销验收行 | 用例写入并在 `release` 模式通过，P12 前清偿 |
+| 补-d1 | P6 Task 21 的 xmlsec1 交叉校验 CI 任务从未运行过，签名校验结果没有与独立实现对比过 | 带 `xmlsec1` 的 CI 机或本机安装 | SAML 签名校验验收行 | 首次运行并通过后才能记"已验收"，P12 前清偿 |
+| 补-d2 | 其他 SAML crate 的评估未做，当前只依据 adr_034 选定的纯 Rust 实现 | 无环境依赖，是评估工作 | adr_034 的备选对比记录 | 不阻塞切换，但需在 P6 Task 33 收尾前给出结论或明确放弃 |
+| 补-d3 | SAML 的 live Keycloak 用例 skip | G9 | SAML 登录与断言校验的 live 验收行 | 同第 52 至 54 行，`release` 模式通过 |
+| 补-e | P4 协议类型中三处测试输入缺官方完整示例。Gemini `generateContent` 响应体、`countTokens` 响应、interactions 带 `background` 的创建请求，官方文档只有字段清单，测试载荷按字段名构造。OpenAI 示例取自官方 OpenAPI 仓库，因 platform 站点返回 403 | 真实上游录制，需 provider 凭证（G16、G17） | P4 协议类型的线格式验收行 | 在 P4 Task 21 到 22 的录制中逐字段核对并补正，P12 前清偿 |
+| 补-f1 | P3 覆盖率缺口。domain 为 98.50%，app 的 admission、billing、router 三块合计 89.32%，均低于关键业务模块 100% 的要求 | 无环境依赖，需补测试 | P3 覆盖率验收行 | P3 完整退出前补到规定值，或由用户确认放宽 |
+| 补-f2 | P3 Part A 验收行保持"实现中"。Ollama live、SDK 契约、Redis 集群、k6 与 G3、Task 33 到 44 的录制、Step 6 release 端到端 | G15、G1、G7、G14、G16、G17 | P3 Part A 的对应验收行 | 全部在 `release` 模式通过后才能记"已验收"，P12 前清偿 |
 
 依据只取自路线图与各计划原文。文字未明确的写为待用户确认。
 
