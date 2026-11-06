@@ -339,3 +339,19 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 | 响应与流解析 | 官方文档字段清单构造的夹具（2026-11-06 核对，doc example, not recorded） | cohere 的 message-end 是否带 usage、message-start 与 content-start 的载荷，文档未写，待录制确认 |
 | Azure AD 的服务端凭证装配 | azure_ai 的"无凭证平台级 deployment"走宿主默认链（`AzureAiAdapter::host_credentials`），组织私有 deployment 缺凭证时拒绝 | `AzureClientSecret` 载荷到 `AzureAuth` 的装配留给 Task 36b |
 | cohere 错误 498 与 gpt-5 类 Foundry 模型的 `max_completion_tokens` | 录制批次 | 498 现按 BadRequest，gpt-5 类现统一改名为 `max_tokens`，待录制核实 |
+
+## 13. P3 Task 40b 登记（桥接器 b6 到 b10 的响应与流方向）
+
+代码与用例已写全。缺录制样本时 skip 并写入 `skipped.tsv`，验收行保持"实现中"。样本放 `tests/test_suite/fixtures/replay/bridges/<bridge>/<row>/`，内含 `dst.json`（上游响应体）、`expect.json`（客户端协议响应体）与 `expect-lossy.json`（有损字段名列表）。
+
+| 用例 | 样本 | 说明 |
+|---|---|---|
+| `bridge::recorded::b6_{thinking_to_reasoning,encrypted_content_reasoning}` | `b6/<row>` | messages 上游含 thinking 签名与 redacted 块，核对不泄漏签名 |
+| `bridge::recorded::b7_{choices_text,string_array_fans_out_in_order}` | `b7a/<row>` | chat 上游，扇出样本为各部分响应的合并 |
+| `bridge::recorded::b8_{thought_signature_not_produced,usage_metadata}` | `b8b/<row>` | messages 上游，核对 usageMetadata 与不产生 thoughtSignature |
+| `bridge::recorded::b9_outputs_from_target` | `b9b/outputs` | interactions 的 outputs 与 status 形态 |
+| `bridge::recorded::b10_message_stream_events` | `b10b/message_send` | a2a task 与流事件 |
+| 响应与流解析 | 文档示例构造的夹具（doc example, not recorded，形态依据 OpenAI chat、Anthropic messages、OpenAI responses 的官方文档，未在本任务内重新抓取） | 录制到位后替换或确认 |
+| interactions 的响应与流事件形态 | 依据本仓库 protocol 夹具与 Gemini interactions 文档的记忆 | `step.*` 事件的 start 与 delta 载荷、`requires_action` 与 `incomplete` 状态未经录制核实 |
+| a2a 流事件 | A2A 0.3 规范的 `status-update` 与 `artifact-update` | 不带 usage，按有损记录 |
+
