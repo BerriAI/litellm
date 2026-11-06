@@ -11,7 +11,7 @@
 //! `next_attempt_at` is the end of the open period (the delivery worker writes it that way), so
 //! a claim rebuilds `open_until` from it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Display;
 use std::future::Future;
 use std::pin::Pin;
@@ -967,6 +967,26 @@ impl IntegrationRepo for PgIntegrations {
                 return Err(RepoError::NotFound);
             }
             Ok(())
+        })
+    }
+
+    fn consenting_orgs(
+        &self,
+        id: IntegrationId,
+    ) -> Boxed<'_, Result<BTreeSet<OrgId>, RepoError>> {
+        Box::pin(async move {
+            let orgs = sqlx::query_scalar!(
+                "SELECT org_id FROM plugin_consents
+                  WHERE target_kind = 'integration' AND target_id = $1",
+                to_uuid(id.ulid())
+            )
+            .fetch_all(&self.admin)
+            .await
+            .map_err(repo_db)?;
+            Ok(orgs
+                .into_iter()
+                .map(|org| OrgId::new(from_uuid(org)))
+                .collect())
         })
     }
 }

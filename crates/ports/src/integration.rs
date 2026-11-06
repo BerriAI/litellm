@@ -1,13 +1,13 @@
 //! Integration driver and storage ports (§8.19.3, §8.19.6): what a destination implements and
 //! what the sequencer, delivery workers and the admin API read and write.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
-use litellm_domain::ids::{CredentialId, EventId, InstanceId, IntegrationId};
+use litellm_domain::ids::{CredentialId, EventId, InstanceId, IntegrationId, OrgId};
 use litellm_domain::integrations::policy::ContentMode;
 use litellm_domain::integrations::{
     BatchPolicy, DeliveryError, EventKind, IntegrationEvent, IntegrationKind, IntegrationScope,
@@ -350,4 +350,11 @@ pub trait IntegrationRepo: Send + Sync {
     fn update<'a>(&'a self, rec: &'a IntegrationRecord) -> BoxFuture<'a, Result<(), RepoError>>;
 
     fn delete(&self, id: IntegrationId) -> BoxFuture<'_, Result<(), RepoError>>;
+
+    /// The organizations that consented (`plugin_consents`) to the global destination `id`
+    /// receiving their events.
+    fn consenting_orgs(
+        &self,
+        id: IntegrationId,
+    ) -> BoxFuture<'_, Result<BTreeSet<OrgId>, RepoError>>;
 }
