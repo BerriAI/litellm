@@ -12,6 +12,7 @@ pub mod catalog;
 pub mod config;
 pub mod end_users;
 pub mod error;
+pub mod guardrails;
 pub mod identity;
 pub mod inference;
 pub mod integrations;

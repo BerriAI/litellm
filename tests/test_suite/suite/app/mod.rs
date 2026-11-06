@@ -8,6 +8,7 @@ mod catalog_refresh;
 mod config_reload;
 mod credentials;
 mod end_users;
+mod guardrails;
 mod identity;
 pub(crate) mod inference;
 mod integrations;
