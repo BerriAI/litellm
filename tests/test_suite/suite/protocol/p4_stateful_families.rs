@@ -123,7 +123,8 @@ fn responses_input_items_page_round_trips_with_items() {
     assert_eq!(page.data.len(), 1);
     assert_eq!(serde_json::to_value(&page).unwrap(), wire);
 
-    let empty = json!({"object": "list", "data": [], "first_id": null, "last_id": null, "has_more": false});
+    let empty =
+        json!({"object": "list", "data": [], "first_id": null, "last_id": null, "has_more": false});
     assert_round_trip::<responses::InputItemsPage>(empty);
 }
 
@@ -177,7 +178,10 @@ fn realtime_response_done_usage_text_audio_cached_parse() {
         (Some(119), Some(13), Some(64))
     );
     let output = usage.output_token_details.as_ref().unwrap();
-    assert_eq!((output.text_tokens, output.audio_tokens), (Some(30), Some(91)));
+    assert_eq!(
+        (output.text_tokens, output.audio_tokens),
+        (Some(30), Some(91))
+    );
     assert_eq!(serde_json::to_value(&event).unwrap(), wire);
 }
 
@@ -457,7 +461,8 @@ fn resource_ids_are_plain_strings() {
 
 #[test]
 fn page_keeps_null_cursors_apart_from_absent_ones() {
-    let with_null = json!({"object": "list", "data": [], "first_id": null, "last_id": null, "has_more": false});
+    let with_null =
+        json!({"object": "list", "data": [], "first_id": null, "last_id": null, "has_more": false});
     assert_round_trip::<Page<files::File>>(with_null);
     let absent = json!({"object": "list", "data": [], "has_more": false});
     assert_round_trip::<Page<files::File>>(absent);
@@ -467,10 +472,14 @@ fn page_keeps_null_cursors_apart_from_absent_ones() {
 fn unknown_resource_fields_survive_a_round_trip() {
     assert_round_trip::<files::File>(json!({"id": "f", "future_field": {"a": 1}}));
     assert_round_trip::<batches::Batch>(json!({"id": "b", "status": "x", "future_field": [1]}));
-    assert_round_trip::<fine_tuning::FineTuningJob>(json!({"id": "j", "status": "x", "future_field": 1}));
+    assert_round_trip::<fine_tuning::FineTuningJob>(
+        json!({"id": "j", "status": "x", "future_field": 1}),
+    );
     assert_round_trip::<vector_stores::VectorStore>(json!({"id": "v", "future_field": 1}));
     assert_round_trip::<assistants::Run>(json!({"id": "r", "status": "x", "future_field": 1}));
     assert_round_trip::<evals::EvalRun>(json!({"id": "e", "status": "queued", "future_field": 1}));
     assert_round_trip::<video::Video>(json!({"id": "v", "status": "x", "future_field": 1}));
-    assert_round_trip::<responses::CompactResponse>(json!({"id": "c", "output": [], "future_field": 1}));
+    assert_round_trip::<responses::CompactResponse>(
+        json!({"id": "c", "output": [], "future_field": 1}),
+    );
 }
