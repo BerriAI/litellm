@@ -1102,7 +1102,10 @@ fn client_message_never_carries_internal_detail() {
         AppError::Internal("db at https://internal-host:5432/secret cred_01HZ0INTERNAL"),
     ] {
         let shown = error.client_message();
-        assert!(!shown.contains("internal-host") && !shown.contains(CREDENTIAL_ID), "{shown}");
+        assert!(
+            !shown.contains("internal-host") && !shown.contains(CREDENTIAL_ID),
+            "{shown}"
+        );
         assert!(!shown.is_empty());
     }
 }
@@ -1121,7 +1124,10 @@ async fn a_failed_background_response_stores_only_the_client_safe_message() {
         let body = envelope(&w.rig, &ended).await;
         assert!(body["error"]["code"].is_string());
         let shown = body["error"]["message"].as_str().unwrap();
-        assert_eq!(shown, AppError::Upstream(leaky_upstream_error()).client_message());
+        assert_eq!(
+            shown,
+            AppError::Upstream(leaky_upstream_error()).client_message()
+        );
         assert!(!body.to_string().contains("internal-host"), "{body}");
         assert!(!body.to_string().contains(CREDENTIAL_ID), "{body}");
         w.rig.close().await;
