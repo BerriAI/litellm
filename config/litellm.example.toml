@@ -325,3 +325,23 @@ estimate_margin_permille = 100
 l1_capacity_bytes = 268435456
 # A cache lookup that takes longer is a miss.
 lookup_timeout = "200ms"
+
+[telemetry.metrics]
+# The dedicated metrics port: GET /metrics, plus /health/live and /health/ready over the same
+# readiness state, apart from the data and admin port (which never serve /metrics). A listen
+# address beyond the loopback needs bearer_token_ref and either tls_cert_ref with tls_key_ref or
+# allow_plaintext = true (logged as a warning); otherwise the configuration is refused.
+listen = "127.0.0.1:9464"
+# secret:// reference of the bearer token (at least 16 characters once resolved); empty serves
+# /metrics without authentication, which only the loopback allows. The probes never need it.
+bearer_token_ref = ""
+# secret:// references of the PEM certificate chain and the PEM private key; set both or neither.
+tls_cert_ref = ""
+tls_key_ref = ""
+allow_plaintext = false
+# Organizations (ULIDs) whose private resources keep their own label values; every other
+# organization is folded into `org_private` and `other`.
+org_whitelist = []
+# Longest a scrape waits for one gauge source that reads outside state; the source is left out of
+# that scrape and counted.
+scrape_timeout = "2s"

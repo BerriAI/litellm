@@ -104,6 +104,9 @@ regex = "1"
 aho-corasick = "1"
 unicode-normalization = "0.1"
 cel-parser = "0.10.1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

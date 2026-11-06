@@ -98,6 +98,7 @@ pub fn free_port() -> Result<u16, SupportError> {
 pub struct ServerProcess {
     child: Child,
     port: u16,
+    metrics_port: u16,
     config_path: PathBuf,
     stdout: Arc<Mutex<Vec<String>>>,
     stderr: Arc<Mutex<Vec<String>>>,
@@ -128,6 +129,34 @@ impl ServerProcess {
             "listen".to_owned(),
             toml::Value::String(format!("127.0.0.1:{port}")),
         );
+        let metrics_port = free_port()?;
+        let telemetry = config
+            .entry("telemetry")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let toml::Value::Table(telemetry) = telemetry else {
+            return Err(SupportError::Fixture(
+                "`telemetry` is not a table".to_owned(),
+            ));
+        };
+        let metrics = telemetry
+            .entry("metrics")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let toml::Value::Table(metrics) = metrics else {
+            return Err(SupportError::Fixture(
+                "`telemetry.metrics` is not a table".to_owned(),
+            ));
+        };
+        metrics
+            .entry("listen")
+            .or_insert_with(|| toml::Value::String(format!("127.0.0.1:{metrics_port}")));
+        let metrics_port = metrics
+            .get("listen")
+            .and_then(toml::Value::as_str)
+            .and_then(|listen| listen.rsplit(':').next())
+            .and_then(|port| port.parse().ok())
+            .ok_or_else(|| {
+                SupportError::Fixture("`telemetry.metrics.listen` has no port".to_owned())
+            })?;
         let text = toml::to_string(&config)
             .map_err(|e| SupportError::Fixture(format!("server config: {e}")))?;
         std::fs::write(&config_path, text)?;
@@ -153,6 +182,7 @@ impl ServerProcess {
         Ok(ServerProcess {
             child,
             port,
+            metrics_port,
             config_path,
             stdout,
             stderr,
@@ -167,6 +197,11 @@ impl ServerProcess {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The port of `telemetry.metrics.listen` (a free loopback port unless the config sets one).
+    pub fn metrics_port(&self) -> u16 {
+        self.metrics_port
     }
 
     /// The config file the server was started with; tests rewrite it to exercise hot reload.
@@ -230,9 +265,16 @@ impl ServerProcess {
 
     /// `GET <path>` over a fresh connection: status code and body.
     pub async fn get(&self, path: &str) -> Result<(u16, String), SupportError> {
-        tokio::time::timeout(REQUEST_TIMEOUT, http_get(self.port, path))
-            .await
-            .map_err(|_| SupportError::Timeout(format!("GET {path} timed out")))?
+        get_on(self.port, path, &[]).await
+    }
+
+    /// `GET <path>` on the metrics port, with the given request headers.
+    pub async fn get_metrics(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<(u16, String), SupportError> {
+        get_on(self.metrics_port, path, headers).await
     }
 
     /// Sends `SIGTERM` to this child only.
@@ -303,9 +345,28 @@ fn collect(pipe: impl Read + Send + 'static, sink: Arc<Mutex<Vec<String>>>) -> J
     })
 }
 
-async fn http_get(port: u16, path: &str) -> Result<(u16, String), SupportError> {
+async fn get_on(
+    port: u16,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Result<(u16, String), SupportError> {
+    tokio::time::timeout(REQUEST_TIMEOUT, http_get(port, path, headers))
+        .await
+        .map_err(|_| SupportError::Timeout(format!("GET {path} timed out")))?
+}
+
+async fn http_get(
+    port: u16,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Result<(u16, String), SupportError> {
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
-    let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    let extra: String = headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{extra}Connection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).await?;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await?;

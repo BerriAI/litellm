@@ -5,16 +5,22 @@
 //! request id are never labels.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use litellm_domain::ids::OrgId;
 use litellm_ports::provider::Protocol;
 use litellm_ports::telemetry::{
-    Metrics, RequestLabels, RequestOutcome, RoutingEvent, StatusClass, Surface,
+    Metrics, RequestLabels, RequestOutcome, RoutingEvent, ScrapeSource, StatusClass, Surface,
 };
 use prometheus::{CounterVec, Encoder, HistogramOpts, HistogramVec, Opts, Registry, TextEncoder};
 use rust_decimal::prelude::ToPrimitive;
+
+use crate::sources::{ScrapeSources, exposition};
+
+/// How long a scrape waits for one gauge source unless configured otherwise.
+pub const DEFAULT_SCRAPE_TIMEOUT: Duration = Duration::from_secs(2);
 
 const ORG_PRIVATE: &str = "org_private";
 const OTHER_ORG: &str = "other";
@@ -41,6 +47,7 @@ pub struct MetricsRegistry {
     cache_misses: CounterVec,
     bridge_lossy: CounterVec,
     control_rejected: CounterVec,
+    sources: ScrapeSources,
     started: Instant,
     last_negative_cost_warning: AtomicU64,
 }
@@ -224,6 +231,7 @@ impl MetricsRegistry {
                 "Request controls refused.",
                 &["control"],
             )?,
+            sources: ScrapeSources::new(&registry, DEFAULT_SCRAPE_TIMEOUT)?,
             registry,
             org_whitelist,
             started: Instant::now(),
@@ -231,7 +239,27 @@ impl MetricsRegistry {
         })
     }
 
-    /// The registry in the Prometheus text exposition format.
+    /// How long a scrape waits for one gauge source (`telemetry.metrics.scrape_timeout`).
+    pub fn with_scrape_timeout(mut self, timeout: Duration) -> MetricsRegistry {
+        self.sources.set_timeout(timeout);
+        self
+    }
+
+    /// Adds a gauge source that is read on every scrape. `name` is a closed identifier of the
+    /// source (it is the `source` label of the timeout counter).
+    pub fn register_source(&self, name: &'static str, source: Arc<dyn ScrapeSource>) {
+        self.sources.register(name, source);
+    }
+
+    /// One scrape: the registry followed by the gauges of every source that answered in time.
+    pub async fn scrape(&self) -> String {
+        let gauges = self.sources.collect().await;
+        let mut text = self.render();
+        text.push_str(&exposition(&gauges));
+        text
+    }
+
+    /// The registry alone in the Prometheus text exposition format.
     pub fn render(&self) -> String {
         let mut buffer = Vec::new();
         if let Err(error) = TextEncoder::new().encode(&self.registry.gather(), &mut buffer) {
