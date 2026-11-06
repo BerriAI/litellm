@@ -10,13 +10,18 @@ use std::fmt;
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
-use litellm_domain::ids::{DeploymentId, ModelGroupId, OperationId};
+use futures_util::future::BoxFuture;
+use litellm_domain::cache::{RetentionLimits, cache_ttl};
+use litellm_domain::ids::{DeploymentId, ModelGroupId, OperationId, OrgId, TeamId};
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::{BillingError, SettleItem, SettleOutcome};
-use litellm_ports::cache::{CacheEntry, CacheError, CacheKey, CacheStore};
+use litellm_ports::cache::{
+    CacheEntry, CacheError, CacheKey, CacheStore, RetentionError, RetentionSource,
+};
 use litellm_ports::clock::Clock;
 use litellm_ports::provider::Protocol;
 use litellm_ports::secrets::{Envelope, TeamDekRepo};
@@ -204,6 +209,7 @@ pub struct ResponseCache<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDek
     sealer: Arc<TeamSealer<E, R>>,
     snapshot: SnapshotHandle,
     clock: Arc<dyn Clock>,
+    retention: Arc<dyn RetentionSource>,
 }
 
 impl<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> ResponseCache<L1, L2, E, R> {
@@ -213,6 +219,7 @@ impl<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> ResponseCache<
         sealer: Arc<TeamSealer<E, R>>,
         snapshot: SnapshotHandle,
         clock: Arc<dyn Clock>,
+        retention: Arc<dyn RetentionSource>,
     ) -> Self {
         ResponseCache {
             l1,
@@ -220,6 +227,7 @@ impl<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> ResponseCache<
             sealer,
             snapshot,
             clock,
+            retention,
         }
     }
 
@@ -374,6 +382,17 @@ impl<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> ResponseCache<
         let Some(group_ttl) = group_cache_ttl(&self.snapshot.load(), p, req.group) else {
             return;
         };
+        let requested = controls.ttl.map_or(group_ttl, |ttl| ttl.min(group_ttl));
+        let limits = match self.retention.limits(p.org, p.team).await {
+            Ok(limits) => limits,
+            Err(error) => {
+                tracing::warn!(team = %p.team, %error, "retention limits unavailable, cache entry not written");
+                return;
+            }
+        };
+        let Some(ttl_s) = retained_ttl(requested, &limits) else {
+            return;
+        };
         let payload = match serde_json::to_vec(response) {
             Ok(payload) => payload,
             Err(error) => {
@@ -385,7 +404,7 @@ impl<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> ResponseCache<
         let entry = |payload: Vec<u8>| CacheEntry {
             payload: Bytes::from(payload),
             stored_at_ms: u64::try_from(self.clock.now().as_millisecond()).unwrap_or(0),
-            ttl_s: controls.ttl.map_or(group_ttl, |ttl| ttl.min(group_ttl)),
+            ttl_s,
         };
         match self.sealer.seal(p.team, &key.digest, &payload).await {
             Ok(sealed) => {
@@ -400,6 +419,27 @@ impl<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> ResponseCache<
         if let Err(error) = self.l1.put(&key, entry(payload)).await {
             tracing::warn!(team = %p.team, %error, "cache entry not written to L1");
         }
+    }
+}
+
+/// The whole seconds an entry lives under `limits`; `None` when the retention leaves none.
+fn retained_ttl(ttl: NonZeroU32, limits: &RetentionLimits) -> Option<NonZeroU32> {
+    let kept = cache_ttl(Duration::from_secs(u64::from(ttl.get())), limits)?;
+    NonZeroU32::new(u32::try_from(kept.as_secs()).ok()?)
+}
+
+/// The retention source until retention limits are recorded (P9): no organization or team
+/// limit, so the cache TTL stands.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RetentionNotRecorded;
+
+impl RetentionSource for RetentionNotRecorded {
+    fn limits<'a>(
+        &'a self,
+        _org: OrgId,
+        _team: TeamId,
+    ) -> BoxFuture<'a, Result<RetentionLimits, RetentionError>> {
+        Box::pin(async { Ok(RetentionLimits::default()) })
     }
 }
 

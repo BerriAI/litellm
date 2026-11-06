@@ -64,6 +64,8 @@ pub enum PartialReason {
     PluginAborted,
     /// The attempt lost a hedged call (`fastest_response`) and was cancelled by the gateway.
     HedgeLost,
+    /// An active probe failed after it was sent; its cost is an estimate, never proven zero.
+    ProbeFailed,
 }
 
 /// How an upstream call ended, as observed by the gateway.
@@ -177,4 +179,5 @@ persisted_names!(PartialReason, name, {
     StreamInterrupted => "stream_interrupted",
     PluginAborted => "plugin_aborted",
     HedgeLost => "hedge_lost",
+    ProbeFailed => "probe_failed",
 });

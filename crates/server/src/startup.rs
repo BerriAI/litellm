@@ -26,7 +26,7 @@ use litellm_app::admission::degrade::LocalLimiter;
 use litellm_app::admission::{AdmissionConfig, AdmissionParts, AdmissionService};
 use litellm_app::auth::Authenticator;
 use litellm_app::billing::RecoveryLoop;
-use litellm_app::cache::ResponseCache;
+use litellm_app::cache::{ResponseCache, RetentionNotRecorded};
 use litellm_app::catalog::CatalogRefreshJob;
 use litellm_app::catalog::SnapshotPrices;
 use litellm_app::config::seed::{SeedError, SeedImporter};
@@ -677,6 +677,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             Arc::new(sealer),
             snapshot.clone(),
             Arc::clone(&clock),
+            Arc::new(RetentionNotRecorded),
         ),
         cfg.cache.lookup_timeout,
     );

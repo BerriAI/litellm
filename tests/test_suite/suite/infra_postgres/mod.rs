@@ -7,6 +7,7 @@ mod ids;
 mod instances;
 mod jobs;
 mod models;
+mod p4_schema;
 mod partitions;
 mod pools;
 mod revision;
