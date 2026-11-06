@@ -708,6 +708,7 @@ OD-1 已裁定 P4 在 OpenAI 线格式上实现全部新端口。核对代码：
 - [ ] **Step 1: 写 ADR 与回写**，每处回写在计划"执行期裁定"节登记并与"设计 ↔ 计划对照表"同步（设计、计划、代码三者不一致时禁止合并）。
 - [ ] **Step 2: 全量门禁各跑一次**：`cargo fmt --all -- --check`、`cargo clippy --profile release-fast --workspace --all-targets -- -D warnings`、`xtask sqlx-prepare --check`、`xtask zero-python`、`xtask deps`（单独运行并检查退出码）、`cargo build --profile release-fast --all-features`、`cargo test --profile release-fast --test test_suite`（`LITELLM_TEST_MODE=local`）、llvm-cov（`CARGO_PROFILE_RELEASE_FAST_STRIP=none`，另跑 `cargo llvm-cov report`）。期望：全绿，关键业务模块覆盖 100%（`domain::responses`、`domain::session`、`domain::resources`、`domain::jobs`、`domain::passthrough`），`app::{responses, session, resources, jobs, passthrough}` 行覆盖 ≥ 90%，未覆盖行列出原因。
 - [ ] **Step 3: 列出全部 skipped 的 live 用例名与对应欠账行**，写入收尾报告与路线图欠账表。
+- [ ] **Step 3b: 台账回填与 parity 退出项**：回填 `docs/parity/ledger.toml` 本阶段对应的附录 A 行（状态与 test id，凡仍依赖 live 的行保持"实现中"并登记欠账），运行 `xtask parity --profile rc`，退出码 0。本步依赖 P12 Task 5 的工具层（`xtask parity`）已落地，工具层未就绪时本步写作"工具层落地后补做"，不阻塞阶段代码退出。阶段退出条件含本步（或其顺延记录）。
 - [ ] **Step 4: 提交** `docs(p4): adr, design and roadmap write-back, appendix status`。
 
 ---
