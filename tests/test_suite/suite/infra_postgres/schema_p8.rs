@@ -688,7 +688,10 @@ async fn day_partition_functions_manage_event_log_and_payloads() {
     let pool = db.pool().await.unwrap();
     for parent in ["event_log", "event_payloads"] {
         let default = format!("{parent}_default");
-        assert_eq!(day_partitions(&pool, parent).await, [default.clone()]);
+        assert_eq!(
+            day_partitions(&pool, parent).await,
+            std::slice::from_ref(&default)
+        );
 
         let created = sqlx::query_scalar!(
             "SELECT litellm_ensure_partitions($1::text::regclass, 'day', 3)",
