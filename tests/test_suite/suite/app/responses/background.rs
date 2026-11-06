@@ -28,7 +28,15 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
-use super::{World, data_of, insert_generating, message, next_frame, world};
+use litellm_app::error::AppError;
+use litellm_app::inference::ResponsesEndpoint;
+use litellm_ports::provider::UpstreamError;
+
+use super::{
+    World, ask, complete, create, data_of, envelope, id_of, insert_generating, items, message,
+    next_frame, principal, reader, settled, stream_of, world,
+};
+use crate::app::inference::rig::Scripted;
 use crate::support::bounded;
 
 pub(super) fn event(seq: u64, kind: &str, extra: Value) -> Event {
@@ -570,6 +578,505 @@ async fn a_cancel_announced_on_pg_stops_the_execution_of_another_instance() {
         .await;
         shutdown.cancel();
         listener.await.unwrap();
+        w.rig.close().await;
+    })
+    .await;
+}
+
+fn background(text: &str) -> Value {
+    let mut body = ask(text);
+    body["background"] = json!(true);
+    body
+}
+
+fn usage() -> litellm_domain::usage::Usage {
+    litellm_domain::usage::Usage {
+        input_uncached: 10,
+        output_text: 20,
+        ..litellm_domain::usage::Usage::default()
+    }
+}
+
+fn opening() -> Scripted {
+    Scripted::Chunk(json!({
+        "type": "response.created",
+        "response": {"id": "resp_upstream", "object": "response", "status": "in_progress",
+                     "model": "stub", "output": []},
+    }))
+}
+
+fn text_delta() -> Scripted {
+    Scripted::Chunk(json!({
+        "type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0,
+        "content_index": 0, "delta": "partial",
+    }))
+}
+
+fn item_finished(text: &str) -> Scripted {
+    Scripted::Chunk(json!({
+        "type": "response.output_item.done", "output_index": 0, "item": message(text),
+    }))
+}
+
+/// A run that produces one finished item and then waits on the upstream for ever.
+fn stalling() -> Vec<Scripted> {
+    vec![
+        opening(),
+        text_delta(),
+        item_finished("kept"),
+        Scripted::Stall,
+    ]
+}
+
+async fn until_status(
+    w: &World,
+    id: &ResponseId,
+    status: ResponseState,
+) -> litellm_ports::responses::ResponseRow {
+    for _ in 0..500 {
+        let current = row(w, id).await;
+        if current.status == status {
+            return current;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{id} did not reach {status:?}");
+}
+
+async fn basis_of_operations(w: &World) -> Vec<String> {
+    sqlx::query_scalar!(
+        r#"SELECT settlement_basis AS "basis!" FROM billing_operations
+            WHERE settlement_basis IS NOT NULL ORDER BY created_at"#
+    )
+    .fetch_all(&w.rig.stack.fx.h.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn create_returns_queued_after_admission_commit_and_no_id_on_admission_failure() {
+    bounded(async {
+        let w = super::world_limited("bg_create_limited", 1).await;
+        w.rig.stub_responses.script(stream_of("hello", &usage()));
+        let queued = complete(create(&w.rig, background("hi")).await.unwrap());
+        assert_eq!(
+            queued.status,
+            Some(litellm_protocol::responses::Status::Queued)
+        );
+        assert_eq!(queued.extra["background"], json!(true));
+        assert!(queued.output.is_empty());
+        let id = id_of(&queued);
+        assert!(row(&w, &id).await.background);
+        assert_eq!(super::count_rows(&w.rig).await, 1);
+
+        let refused = create(&w.rig, background("again")).await.unwrap_err();
+        assert!(matches!(refused, AppError::Admission(_)), "{refused:?}");
+        assert_eq!(
+            super::count_rows(&w.rig).await,
+            1,
+            "a refused request leaves no row"
+        );
+        until_status(&w, &id, ResponseState::Completed).await;
+        w.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn background_requires_store_and_an_owner() {
+    bounded(async {
+        let w = world("bg_requires_store").await;
+        let mut body = background("hi");
+        body["store"] = json!(false);
+        let refused = create(&w.rig, body).await.unwrap_err();
+        assert!(
+            matches!(refused, AppError::BackgroundRequiresStore),
+            "{refused:?}"
+        );
+        assert_eq!(super::count_rows(&w.rig).await, 0);
+        assert_eq!(
+            w.rig.svc.responses.registry.running(),
+            0,
+            "the place was freed"
+        );
+        w.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn client_disconnect_does_not_stop_execution() {
+    bounded(async {
+        let w = world("bg_disconnect").await;
+        let mut script = vec![
+            opening(),
+            text_delta(),
+            Scripted::Pause(Duration::from_millis(600)),
+        ];
+        script.extend(stream_of("done", &usage()).into_iter().skip(2));
+        w.rig.stub_responses.script(script);
+        let inbound = w.rig.inbound(background("hi"), &[]);
+        let gone = inbound.cancel.clone();
+        let queued = complete(
+            w.rig
+                .pipeline::<ResponsesEndpoint>()
+                .run(inbound)
+                .await
+                .unwrap(),
+        );
+        gone.cancel();
+        let id = id_of(&queued);
+        let ended = until_status(&w, &id, ResponseState::Completed).await;
+        assert_eq!(items(&w.rig, &ended, true).await, vec![message("done")]);
+        settled(&w.rig, 1).await;
+        assert_eq!(
+            basis_of_operations(&w).await,
+            vec!["authoritative".to_owned()]
+        );
+        w.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn completed_background_response_replays_with_the_seq_of_its_live_events() {
+    bounded(async {
+        let w = world("bg_seq_table").await;
+        let mut script = vec![
+            opening(),
+            text_delta(),
+            item_finished("kept"),
+            Scripted::Pause(Duration::from_millis(1500)),
+        ];
+        script.extend(stream_of("kept", &usage()).into_iter().skip(3));
+        w.rig.stub_responses.script(script);
+        let queued = complete(create(&w.rig, background("hi")).await.unwrap());
+        let id = id_of(&queued);
+        until("the finished item is persisted", || async {
+            stored_events(&w, &id)
+                .await
+                .iter()
+                .any(|event| event.kind == "response.output_item.done")
+        })
+        .await;
+        let live = stored_events(&w, &id).await;
+        let seqs: Vec<u64> = live.iter().map(|event| event.seq).collect();
+        assert_eq!(
+            seqs,
+            (0..live.len() as u64).collect::<Vec<_>>(),
+            "dense from zero"
+        );
+        let finished = live
+            .iter()
+            .find(|event| event.kind == "response.output_item.done")
+            .unwrap()
+            .seq;
+
+        let ended = until_status(&w, &id, ResponseState::Completed).await;
+        assert!(
+            stored_events(&w, &id).await.is_empty(),
+            "the settlement drops the events"
+        );
+        let team = w.rig.stack.fx.team;
+        let mut replay = w.rig.svc.responses.follow(team, id, None);
+        let mut replayed = Vec::new();
+        while let Some(frame) = next_frame(&mut replay).await {
+            replayed.push((
+                seq_of(&frame),
+                data_of(&frame)["type"].as_str().unwrap().to_owned(),
+            ));
+        }
+        let kinds: Vec<&str> = replayed.iter().map(|(_, kind)| kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "response.created",
+                "response.output_item.done",
+                "response.completed"
+            ]
+        );
+        assert_eq!(
+            replayed[1].0, finished,
+            "the item keeps the number it was streamed with"
+        );
+        assert!(replayed[2].0 > finished);
+        assert_eq!(items(&w.rig, &ended, true).await, vec![message("kept")]);
+        let body = envelope(&w.rig, &ended).await;
+        assert!(body.get("output").is_none());
+        w.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn cancel_terminates_upstream_and_settles_partial() {
+    bounded(async {
+        let w = world("bg_cancel").await;
+        w.rig.stub_responses.script(stalling());
+        let queued = complete(create(&w.rig, background("hi")).await.unwrap());
+        let id = id_of(&queued);
+        until("the item is persisted", || async {
+            !stored_events(&w, &id).await.is_empty()
+        })
+        .await;
+        let owner = principal(&w.rig, &w.rig.stack.key.secret).await;
+        let cancelled = reader(&w.rig)
+            .cancel(&owner, &id.to_string())
+            .await
+            .unwrap();
+        assert_eq!(cancelled.body["status"], "cancelled");
+        let ended = row(&w, &id).await;
+        assert_eq!(ended.status, ResponseState::Cancelled);
+        assert_eq!(items(&w.rig, &ended, true).await, vec![message("kept")]);
+        settled(&w.rig, 1).await;
+        assert_eq!(
+            basis_of_operations(&w).await,
+            vec!["partial_evidence".to_owned()]
+        );
+        assert_eq!(w.rig.svc.responses.registry.running(), 0);
+
+        let again = reader(&w.rig)
+            .cancel(&owner, &id.to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            again.body["status"], "cancelled",
+            "a cancel of an ended resource is idempotent"
+        );
+        w.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn cancel_is_400_on_non_background_and_foreign_viewer_is_404() {
+    bounded(async {
+        let mut w = world("bg_cancel_rules").await;
+        let plain = complete(create(&w.rig, ask("plain")).await.unwrap());
+        let plain_id = id_of(&plain).to_string();
+        w.rig.stub_responses.script(stalling());
+        let queued = complete(create(&w.rig, background("hi")).await.unwrap());
+        let id = id_of(&queued);
+        until_status(&w, &id, ResponseState::InProgress).await;
+        let owner = principal(&w.rig, &w.rig.stack.key.secret).await;
+        let colleague = super::member_key(&w.rig, "colleague@example.test").await;
+        let outsider = super::other_team_key(&mut w.rig, "elsewhere").await;
+        let reader = reader(&w.rig);
+
+        let terminal = reader.cancel(&owner, &plain_id).await.unwrap();
+        assert_eq!(
+            terminal.body["status"], "completed",
+            "a terminal resource is returned as it is"
+        );
+        for stranger in [
+            principal(&w.rig, &colleague).await,
+            principal(&w.rig, &outsider).await,
+        ] {
+            let cancel = reader.cancel(&stranger, &id.to_string()).await;
+            let poll = reader.get(&stranger, &id.to_string()).await;
+            let follow = reader.follow(&stranger, &id.to_string(), None).await;
+            assert!(matches!(cancel, Err(AppError::NotFound)), "{cancel:?}");
+            assert!(matches!(poll, Err(AppError::NotFound)), "{poll:?}");
+            assert!(
+                matches!(follow, Err(AppError::NotFound)),
+                "{:?}",
+                follow.map(|_| ())
+            );
+        }
+        assert_eq!(
+            row(&w, &id).await.status,
+            ResponseState::InProgress,
+            "a stranger's cancel changed nothing"
+        );
+        w.rig.svc.responses.request_cancel(&id).await.unwrap();
+        until_status(&w, &id, ResponseState::Cancelled).await;
+        w.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn foreground_in_flight_resource_is_identified_by_its_operation() {
+    bounded(async {
+        let mut w = world("bg_in_flight").await;
+        w.rig
+            .stub_responses
+            .pause
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let pending = {
+            let inbound = w.rig.inbound(ask("slow"), &[]);
+            let pipeline = w.rig.pipeline::<ResponsesEndpoint>();
+            tokio::spawn(async move { pipeline.run(inbound).await })
+        };
+        w.rig.stub_responses.entered.notified().await;
+        let id = sqlx::query_scalar!(
+            r#"SELECT response_id AS "id!" FROM billing_operations WHERE response_id IS NOT NULL"#
+        )
+        .fetch_one(&w.rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        let owner = principal(&w.rig, &w.rig.stack.key.secret).await;
+        let outsider = super::other_team_key(&mut w.rig, "elsewhere").await;
+        let reader = reader(&w.rig);
+        assert!(matches!(
+            reader.get(&owner, &id).await,
+            Err(AppError::ResourceNotReady)
+        ));
+        assert!(matches!(
+            reader.delete(&owner, &id).await,
+            Err(AppError::ResourceNotReady)
+        ));
+        assert!(matches!(
+            reader.cancel(&owner, &id).await,
+            Err(AppError::InvalidRequest { .. })
+        ));
+        assert!(matches!(
+            reader.get(&*principal(&w.rig, &outsider).await, &id).await,
+            Err(AppError::NotFound)
+        ));
+        w.rig.stub_responses.release.notify_one();
+        let done = pending.await.unwrap().unwrap();
+        assert_eq!(id_of(&complete(done)).to_string(), id);
+        assert_eq!(
+            reader.get(&owner, &id).await.unwrap().body["status"],
+            "completed"
+        );
+        w.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_background_call_that_fails_before_its_stream_fails_the_row() {
+    bounded(async {
+        let w = world("bg_fails").await;
+        w.rig
+            .stub_responses
+            .script(vec![Scripted::Fail(UpstreamError {
+                class: litellm_domain::router::UpstreamErrorClass::Server,
+                status: Some(500),
+                provider_code: None,
+                retry_after: None,
+                sent: true,
+            })]);
+        let queued = complete(create(&w.rig, background("hi")).await.unwrap());
+        let id = id_of(&queued);
+        let ended = until_status(&w, &id, ResponseState::Failed).await;
+        let body = envelope(&w.rig, &ended).await;
+        assert!(body["error"]["code"].is_string());
+        assert_eq!(w.rig.svc.responses.registry.running(), 0);
+        w.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn shutdown_grace_cancels_and_settles() {
+    bounded(async {
+        let w = world("bg_shutdown").await;
+        w.rig.stub_responses.script(stalling());
+        let queued = complete(create(&w.rig, background("hi")).await.unwrap());
+        let id = id_of(&queued);
+        until("the item is persisted", || async {
+            !stored_events(&w, &id).await.is_empty()
+        })
+        .await;
+        w.rig
+            .svc
+            .responses
+            .registry
+            .drain(Duration::from_millis(300))
+            .await;
+        let ended = until_status(&w, &id, ResponseState::Failed).await;
+        let body = envelope(&w.rig, &ended).await;
+        assert_eq!(body["error"]["code"], "gateway_shutdown");
+        assert_eq!(items(&w.rig, &ended, true).await, vec![message("kept")]);
+        settled(&w.rig, 1).await;
+        assert_eq!(
+            basis_of_operations(&w).await,
+            vec!["partial_evidence".to_owned()]
+        );
+        let refused = create(&w.rig, background("late")).await.unwrap_err();
+        assert!(matches!(refused, AppError::ShuttingDown), "{refused:?}");
+        w.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn over_max_background_executions_is_429_and_nothing_is_admitted() {
+    bounded(async {
+        let w = world("bg_capacity").await;
+        let registry = &w.rig.svc.responses.registry;
+        let held: Vec<_> = (0..w.rig.svc.responses.cfg.background.max_executions)
+            .map(|_| {
+                registry
+                    .reserve(ResponseId::from_ulid(Ulid::new()))
+                    .unwrap()
+            })
+            .collect();
+        let refused = create(&w.rig, background("hi")).await.unwrap_err();
+        assert!(
+            matches!(refused, AppError::BackgroundCapacity),
+            "{refused:?}"
+        );
+        assert_eq!(super::count_rows(&w.rig).await, 0);
+        let operations = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM billing_operations"#)
+            .fetch_one(&w.rig.stack.fx.h.pool)
+            .await
+            .unwrap();
+        assert_eq!(operations, 0, "no operation was admitted");
+        drop(held);
+        w.rig.stub_responses.script(stream_of("ok", &usage()));
+        complete(create(&w.rig, background("hi")).await.unwrap());
+        w.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn following_a_running_background_response_ends_with_its_closing_event() {
+    bounded(async {
+        let w = world("bg_follow_pipeline").await;
+        let mut script = vec![
+            opening(),
+            text_delta(),
+            Scripted::Pause(Duration::from_millis(500)),
+        ];
+        script.extend(stream_of("fin", &usage()).into_iter().skip(2));
+        w.rig.stub_responses.script(script);
+        let queued = complete(create(&w.rig, background("hi")).await.unwrap());
+        let id = id_of(&queued);
+        let owner = principal(&w.rig, &w.rig.stack.key.secret).await;
+        let mut stream = reader(&w.rig)
+            .follow(&owner, &id.to_string(), None)
+            .await
+            .unwrap()
+            .body;
+        let mut kinds = Vec::new();
+        let mut last = None;
+        while let Some(frame) = next_frame(&mut stream).await {
+            let seq = seq_of(&frame);
+            assert!(
+                last.is_none_or(|before| seq > before),
+                "events arrive in order"
+            );
+            last = Some(seq);
+            kinds.push(data_of(&frame)["type"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(kinds.first().map(String::as_str), Some("response.created"));
+        assert_eq!(kinds.last().map(String::as_str), Some("response.completed"));
         w.rig.close().await;
     })
     .await;

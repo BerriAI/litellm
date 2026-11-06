@@ -168,10 +168,15 @@ pub trait CallEndpoint: Send + Sync + 'static {
         Box::pin(std::future::ready(Ok(Prepared::unchanged(req))))
     }
 
-    /// The writes the admission transaction makes with the reservations (the lock of the parent a
-    /// call continues).
-    fn admit_effects(_meta: &PreparedMeta) -> Vec<AdmitEffect> {
+    /// The writes the admission transaction makes with the reservations of attempt `attempt` (the
+    /// lock of the parent a call continues, the binding of the response it generates).
+    fn admit_effects(_meta: &PreparedMeta, _attempt: u16) -> Vec<AdmitEffect> {
         Vec::new()
+    }
+
+    /// The response a request that runs in the background is answered with once it is admitted.
+    fn queued(_req: &Self::Req, _meta: &PreparedMeta) -> Option<Self::Resp> {
+        None
     }
 
     /// The writes the settlement transaction makes with the ledger items (saving the resource),

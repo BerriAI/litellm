@@ -104,6 +104,7 @@ pub const RESERVED_CODES: &[&str] = &[
     "resource_not_ready",
     "job_not_cancellable",
     "background_requires_store",
+    "background_capacity",
     "unsupported_file_type",
     "conversation_not_supported",
 ];
@@ -199,6 +200,7 @@ pub fn status_and_code(error: &AppError) -> (StatusCode, &'static str) {
         AppError::ResourceNotReady => (StatusCode::CONFLICT, "resource_not_ready"),
         AppError::JobNotCancellable => (StatusCode::CONFLICT, "job_not_cancellable"),
         AppError::BackgroundRequiresStore => (StatusCode::BAD_REQUEST, "background_requires_store"),
+        AppError::BackgroundCapacity => (StatusCode::TOO_MANY_REQUESTS, "background_capacity"),
         AppError::UnsupportedMediaType => {
             (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_file_type")
         }
@@ -390,6 +392,7 @@ fn message(error: &AppError) -> String {
         | AppError::ResourceNotReady
         | AppError::JobNotCancellable
         | AppError::BackgroundRequiresStore
+        | AppError::BackgroundCapacity
         | AppError::UnsupportedMediaType
         | AppError::ConversationNotSupported
         | AppError::Routing(_)

@@ -219,13 +219,11 @@ async fn get_returns_what_the_client_saw_and_no_internal_columns() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn generating_store_true_resource_returns_not_ready_error_for_authorised_caller() {
+async fn generating_resource_polls_for_its_owner_and_refuses_delete() {
     bounded(async {
         let mut w = world("resp_read_generating").await;
-        let running = ResponseId::from_ulid(Ulid::new());
-        let queued = ResponseId::from_ulid(Ulid::new());
-        super::insert_generating(&w, running, "in_progress", &["hello"]).await;
-        super::insert_generating(&w, queued, "queued", &["hello"]).await;
+        let running = super::background::queued(&w, "in_progress").await;
+        let queued = super::background::queued(&w, "queued").await;
         let colleague = member_key(&w.rig, "colleague@example.test").await;
         let outsider = other_team_key(&mut w.rig, "elsewhere").await;
         let reader = reader(&w.rig);
@@ -235,8 +233,9 @@ async fn generating_store_true_resource_returns_not_ready_error_for_authorised_c
 
         for id in [running, queued] {
             let id = id.to_string();
-            let got = reader.get(&owner, &id).await;
-            assert!(matches!(got, Err(AppError::ResourceNotReady)), "{got:?}");
+            let polled = reader.get(&owner, &id).await.unwrap().body;
+            assert_eq!(polled["id"], id);
+            assert_eq!(polled["output"], serde_json::json!([]));
             let deleted = reader.delete(&owner, &id).await;
             assert!(
                 matches!(deleted, Err(AppError::ResourceNotReady)),
