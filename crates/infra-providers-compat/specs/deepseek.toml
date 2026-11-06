@@ -57,7 +57,7 @@ supported = [
 [usage]
 source = "upstream"
 mapping = "deepseek"
-extras = ["prompt_cache_hit_tokens", "prompt_cache_miss_tokens"]
+extras = ["cache_read", "input_uncached"]
 
 [errors]
 retry_after_headers = ["retry-after"]

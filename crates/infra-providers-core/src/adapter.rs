@@ -9,6 +9,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::deadline::{attempt_deadline, complete_by, stream_by};
+use crate::error::{classify, transport_error};
+use crate::retry_after::retry_after;
+use crate::stream::{Frame, ndjson_frames, sse_frames};
+use crate::transport::{PodRoute, Transport};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, BoxStream};
@@ -20,19 +25,16 @@ use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::normalize::{
     AnthropicUsage, DeepSeekUsage, OpenAiChatUsage, OpenAiResponsesUsage, UsageMapping,
+    XaiChatUsage, XaiResponsesUsage,
 };
 use litellm_infra_http::{HttpClients, OutboundResponse, UrlPolicy};
-use crate::deadline::{attempt_deadline, complete_by, stream_by};
-use crate::error::{classify, transport_error};
-use crate::retry_after::retry_after;
-use crate::stream::{Frame, ndjson_frames, sse_frames};
-use crate::transport::{PodRoute, Transport};
 use litellm_ports::clock::Clock;
 use litellm_ports::provider::{
     Call, CallResult, Capabilities, ChatProvider, CompletionProvider, CostBoundProvider,
-    CountTokensProvider, DeploymentView, EmbeddingsProvider, FrozenBody, FrozenRequest, ListedModel, MessagesProvider,
-    ModelListingProvider, Outcome, ParamMatrix, PriceLookup, Provider, ProviderId, ProviderPorts,
-    ResolvedCredentials, ResponsesProvider, StreamItem, UpstreamError,
+    CountTokensProvider, DeploymentView, EmbeddingsProvider, FrozenBody, FrozenRequest,
+    ListedModel, MessagesProvider, ModelListingProvider, Outcome, ParamMatrix, PriceLookup,
+    Provider, ProviderId, ProviderPorts, ResolvedCredentials, ResponsesProvider, StreamItem,
+    UpstreamError,
 };
 use litellm_protocol::{
     Extra, Nullable, chat, completions, embeddings, messages, models, responses,
@@ -354,7 +356,7 @@ impl CompatAdapter {
         Err(UpstreamError {
             class,
             status: Some(status),
-            provider_code: provider_code(&body),
+            provider_code: provider_code(&body, class),
             retry_after: retry_after(&headers, &names, self.clock.now()),
             sent: true,
         })
@@ -619,8 +621,30 @@ impl Upstream {
         url
     }
 
+    /// `bytes` as a `T`, after the hook has rewritten the raw JSON when it asks to.
+    fn typed<T: DeserializeOwned>(
+        &self,
+        cx: &QuirkCx<'_>,
+        bytes: &[u8],
+    ) -> Result<T, UpstreamError> {
+        let Some(hook) = self.hook.filter(|hook| hook.rewrites_raw(cx)) else {
+            return serde_json::from_slice(bytes).map_err(|_| malformed());
+        };
+        let mut value: Value = serde_json::from_slice(bytes).map_err(|_| malformed())?;
+        hook.rewrite_raw(cx, &mut value).map_err(|err| {
+            tracing::info!(quirk = err.quirk, reason = %err.reason, "compat_quirk_refused_response");
+            malformed()
+        })?;
+        serde_json::from_value(value).map_err(|_| malformed())
+    }
+
     fn parse<W: Wire>(&self, bytes: &[u8], model: &str) -> Result<(W::Resp, Usage), UpstreamError> {
-        let resp: W::Resp = serde_json::from_slice(bytes).map_err(|_| malformed())?;
+        let cx = QuirkCx {
+            spec: &self.spec,
+            protocol: W::PROTOCOL.protocol(),
+            model,
+        };
+        let resp: W::Resp = self.typed(&cx, bytes)?;
         let peek: Peek<'_> = serde_json::from_slice(bytes).map_err(|_| malformed())?;
         let usage = match peek.usage {
             Some(raw) => self.usage(W::PROTOCOL, &object_of(raw)?)?,
@@ -629,11 +653,6 @@ impl Upstream {
         let resp = match self.hook {
             None => resp,
             Some(hook) => {
-                let cx = QuirkCx {
-                    spec: &self.spec,
-                    protocol: W::PROTOCOL.protocol(),
-                    model,
-                };
                 let mut wrapped = W::wrap_response(resp);
                 hook.rewrite_response(&cx, &mut wrapped)
                     .map_err(|_| malformed())?;
@@ -654,21 +673,27 @@ impl Upstream {
             return Ok(Usage::estimated());
         }
         let value = Value::Object(usage.clone());
+        let named: UsageMapping = self
+            .spec
+            .spec()
+            .usage
+            .mapping
+            .parse()
+            .map_err(|_| malformed())?;
         let mapping = match protocol {
             SpecProtocol::Messages => UsageMapping::Anthropic,
+            SpecProtocol::Responses if named == UsageMapping::Xai => UsageMapping::Xai,
             SpecProtocol::Responses => UsageMapping::OpenAiResponses,
             SpecProtocol::Embeddings => return embeddings_usage(value),
-            SpecProtocol::Chat | SpecProtocol::TextCompletion => self
-                .spec
-                .spec()
-                .usage
-                .mapping
-                .parse()
-                .map_err(|_| malformed())?,
+            SpecProtocol::Chat | SpecProtocol::TextCompletion => named,
         };
         let normalized = match mapping {
             UsageMapping::OpenAiChat => from_value::<OpenAiChatUsage>(value)?.normalize(),
             UsageMapping::DeepSeek => from_value::<DeepSeekUsage>(value)?.normalize(),
+            UsageMapping::Xai if protocol == SpecProtocol::Responses => {
+                from_value::<XaiResponsesUsage>(value)?.normalize()
+            }
+            UsageMapping::Xai => from_value::<XaiChatUsage>(value)?.normalize(),
             UsageMapping::OpenAiResponses => from_value::<OpenAiResponsesUsage>(value)?.normalize(),
             UsageMapping::Anthropic => from_value::<AnthropicUsage>(value)?.normalize(),
             UsageMapping::Gemini | UsageMapping::BedrockConverse | UsageMapping::CohereV2 => {
@@ -676,10 +701,46 @@ impl Upstream {
                 return Err(malformed());
             }
         };
-        normalized.map_err(|err| {
+        let normalized = normalized.map_err(|err| {
             tracing::warn!(error = %err, "compat_usage_not_normalized");
             malformed()
-        })
+        })?;
+        self.with_extras(normalized, usage)
+    }
+
+    /// The hook's provider-specific meters, which replace the figures of the same name. A name the
+    /// spec does not list, or that is not a meter, fails closed.
+    fn with_extras(
+        &self,
+        mut usage: Usage,
+        raw: &Map<String, Value>,
+    ) -> Result<Usage, UpstreamError> {
+        let listed = &self.spec.spec().usage.extras;
+        let Some(hook) = self.hook.filter(|_| !listed.is_empty()) else {
+            return Ok(usage);
+        };
+        let raw = serde_json::value::to_raw_value(raw).map_err(|_| malformed())?;
+        let extras = hook.usage_extras(&raw).map_err(|err| {
+            tracing::warn!(quirk = err.quirk, reason = %err.reason, "compat_usage_extras_refused");
+            malformed()
+        })?;
+        for (name, count) in extras.counts {
+            let meter = match name.as_str() {
+                "input_uncached" => &mut usage.input_uncached,
+                "cache_read" => &mut usage.cache_read,
+                "output_reasoning" => &mut usage.output_reasoning,
+                _ => {
+                    tracing::error!(quirk = hook.id(), meter = %name, "compat_usage_extra_is_not_a_meter");
+                    return Err(malformed());
+                }
+            };
+            if !listed.contains(&name) {
+                tracing::error!(quirk = hook.id(), meter = %name, "compat_usage_extra_not_in_spec");
+                return Err(malformed());
+            }
+            *meter = count;
+        }
+        Ok(usage)
     }
 
     /// Streamed events of `response`, ending with the stream's usage.
@@ -788,15 +849,15 @@ impl StreamState {
         for usage in peek.usages()? {
             merge(&mut self.usage, usage);
         }
-        let chunk: W::Chunk = serde_json::from_str(&data).map_err(|_| malformed())?;
-        self.terminated |= W::is_terminal(&chunk);
-        let Some(hook) = self.upstream.hook else {
-            return Ok(Some(chunk));
-        };
         let cx = QuirkCx {
             spec: &self.upstream.spec,
             protocol: W::PROTOCOL.protocol(),
             model: &self.model,
+        };
+        let chunk: W::Chunk = self.upstream.typed(&cx, data.as_bytes())?;
+        self.terminated |= W::is_terminal(&chunk);
+        let Some(hook) = self.upstream.hook else {
+            return Ok(Some(chunk));
         };
         let mut wrapped = W::wrap_chunk(chunk);
         match hook
@@ -877,8 +938,22 @@ fn embeddings_usage(value: Value) -> Result<Usage, UpstreamError> {
     })
 }
 
-/// `error.code` of an OpenAI- or Anthropic-shaped error body.
-fn provider_code(body: &[u8]) -> Option<String> {
+const MAX_PROVIDER_CODE_LEN: usize = 64;
+
+/// The upstream's own code is kept only as a short token of `[a-z0-9_.-]`. Any other value (a
+/// host, a URL, a sentence, control characters) is replaced by the class name, so nothing the
+/// upstream wrote freely reaches the gateway's callers.
+fn bounded_code(code: String, class: UpstreamErrorClass) -> String {
+    let token = !code.is_empty()
+        && code.len() <= MAX_PROVIDER_CODE_LEN
+        && code.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+        });
+    if token { code } else { class.name().to_owned() }
+}
+
+/// `error.code` of an OpenAI- or Anthropic-shaped error body, bounded by `bounded_code`.
+fn provider_code(body: &[u8], class: UpstreamErrorClass) -> Option<String> {
     #[derive(Deserialize)]
     struct Body {
         error: Option<Inner>,
@@ -890,11 +965,12 @@ fn provider_code(body: &[u8]) -> Option<String> {
         kind: Option<String>,
     }
     let inner = serde_json::from_slice::<Body>(body).ok()?.error?;
-    match inner.code {
+    let code = match inner.code {
         Some(Value::String(code)) => Some(code),
         Some(Value::Number(code)) => Some(code.to_string()),
         _ => inner.kind,
-    }
+    };
+    code.map(|code| bounded_code(code, class))
 }
 
 fn build(

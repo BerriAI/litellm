@@ -972,11 +972,11 @@ async fn groq_quirk_response_format_tool() {
     assert!(request.body.get("response_format").is_none());
     assert_eq!(
         request.body["tools"],
-        json!([{"type": "function", "function": {"name": "json_tool_call", "parameters": schema}}])
+        json!([{"type": "function", "function": {"name": "litellm_json_response", "parameters": schema}}])
     );
     assert_eq!(
         request.body["tool_choice"],
-        json!({"type": "function", "function": {"name": "json_tool_call"}})
+        json!({"type": "function", "function": {"name": "litellm_json_response"}})
     );
     let native = sent("groq", "openai/gpt-oss-120b", body()).await;
     assert_eq!(native.body["response_format"], format);
@@ -1495,7 +1495,7 @@ async fn fireworks_quirk_response_format_beside_tools() {
     assert!(request.body.get("response_format").is_none());
     assert_eq!(
         request.body["tools"],
-        json!([function, {"type": "function", "function": {"name": "json_tool_call", "parameters": schema}}])
+        json!([function, {"type": "function", "function": {"name": "litellm_json_response", "parameters": schema}}])
     );
     assert!(
         request.body.get("tool_choice").is_none(),

@@ -20,8 +20,11 @@ use super::{
 };
 
 const ID: &str = "deepseek";
-/// The cache counters of the usage object; `hit + miss = prompt_tokens`.
-const CACHE_FIELDS: [&str; 2] = ["prompt_cache_hit_tokens", "prompt_cache_miss_tokens"];
+/// The cache counters of the usage object and the meters they set, `hit + miss = prompt_tokens`.
+const CACHE_METERS: [(&str, &str); 2] = [
+    ("prompt_cache_hit_tokens", "cache_read"),
+    ("prompt_cache_miss_tokens", "input_uncached"),
+];
 const EFFORTS: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 const PSF: &str = "provider_specific_fields";
 /// The shortest `reasoning_content` the API accepts for a turn whose reasoning was not kept.
@@ -89,19 +92,24 @@ impl CompatQuirks for DeepSeek {
                 quirk: ID,
                 reason: "the usage is not an object".to_owned(),
             })?;
-        let counts = CACHE_FIELDS
+        let counts = CACHE_METERS
             .iter()
-            .filter_map(|name| fields.get(*name).map(|value| (name, value)))
-            .map(|(name, value)| {
-                value
-                    .as_u64()
-                    .map(|count| ((*name).to_owned(), count))
-                    .ok_or_else(|| QuirkError {
-                        quirk: ID,
-                        reason: format!("`{name}` is not a token count"),
+            .map(|(field, meter)| {
+                fields
+                    .get(*field)
+                    .map(|value| {
+                        value
+                            .as_u64()
+                            .map(|count| ((*meter).to_owned(), count))
+                            .ok_or_else(|| QuirkError {
+                                quirk: ID,
+                                reason: format!("`{field}` is not a token count"),
+                            })
                     })
+                    .transpose()
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Option<_>, _>>()?
+            .unwrap_or_default();
         Ok(UsageExtras { counts })
     }
 }

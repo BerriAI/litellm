@@ -4,10 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
+use crate::error::ErrorRule;
 use globset::{Glob, GlobMatcher};
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::normalize::UsageMapping;
-use crate::error::ErrorRule;
 use litellm_ports::provider::ProtocolSet;
 use url::Url;
 
@@ -480,11 +480,21 @@ fn param_table(protocol: SpecProtocol, table: &ParamTable, errors: &mut Vec<Spec
     );
 }
 
+/// The meters of `Usage` a hook may set through `usage_extras`.
+pub const USAGE_EXTRA_METERS: [&str; 3] = ["input_uncached", "cache_read", "output_reasoning"];
+
 /// Rule 5.
 fn usage(spec: &ProviderSpec, errors: &mut Vec<SpecError>) {
     if UsageMapping::from_str(&spec.usage.mapping).is_err() {
         errors.push(SpecError::UnknownUsageMapping(spec.usage.mapping.clone()));
     }
+    errors.extend(
+        spec.usage
+            .extras
+            .iter()
+            .filter(|name| !USAGE_EXTRA_METERS.contains(&name.as_str()))
+            .map(|name| SpecError::UnknownUsageExtra(name.clone())),
+    );
     if spec.usage.source == UsageSourceSpec::Estimated {
         errors.extend(
             spec.protocols
@@ -707,4 +717,3 @@ fn model_rules(spec: &ProviderSpec, errors: &mut Vec<SpecError>) -> Option<Compi
         overlaps: found,
     })
 }
-

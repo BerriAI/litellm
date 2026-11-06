@@ -1090,6 +1090,8 @@ pub enum SpecError {
     // Rule 5: usage.
     #[error("unknown usage mapping `{0}`")]
     UnknownUsageMapping(String),
+    #[error("usage extra `{0}` is not a meter a hook may set")]
+    UnknownUsageExtra(String),
     #[error("estimated usage requires {protocol} stream_usage = none")]
     EstimatedWithStreamUsage { protocol: SpecProtocol },
     // Rule 6: errors.

@@ -4,7 +4,6 @@
 //! the meaning of normalized usage and never bypasses `UrlPolicy`. Request rewrites are Task 11b,
 //! response rewrites Task 39.
 
-
 use std::collections::BTreeMap;
 
 use http::HeaderMap;
@@ -110,6 +109,21 @@ pub trait CompatQuirks: Send + Sync {
         Ok(ChunkAction::Keep)
     }
 
+    /// Whether `rewrite_raw` runs for this call. Reading a body twice costs, so it is opt-in.
+    fn rewrites_raw(&self, _cx: &QuirkCx<'_>) -> bool {
+        false
+    }
+
+    /// Rewrites a response body or one stream event as JSON before it is parsed into the typed
+    /// protocol, for an upstream whose shape the typed protocol cannot hold.
+    fn rewrite_raw(
+        &self,
+        _cx: &QuirkCx<'_>,
+        _body: &mut serde_json::Value,
+    ) -> Result<(), QuirkError> {
+        Ok(())
+    }
+
     /// Runs before the spec's `errors.rules`; `None` falls back to them.
     fn classify_error(
         &self,
@@ -130,4 +144,3 @@ pub trait CompatQuirks: Send + Sync {
         None
     }
 }
-

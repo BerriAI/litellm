@@ -96,9 +96,8 @@ fn without_strict(tools: Option<&mut [chat::Tool]>) -> bool {
     })
 }
 
-/// The tool a response format is sent as to an upstream that cannot take one (`json_tool_call`,
-/// the reference's `RESPONSE_FORMAT_TOOL_NAME`).
-const JSON_TOOL: &str = "json_tool_call";
+/// The reserved name of the tool a response format is sent as to an upstream that cannot take one.
+const JSON_TOOL: &str = "litellm_json_response";
 
 fn json_tool(schema: Box<RawValue>) -> chat::Tool {
     chat::Tool {
@@ -156,7 +155,7 @@ fn context_window_class(status: u16, body: &[u8]) -> Option<UpstreamErrorClass> 
     overflow.then_some(UpstreamErrorClass::ContextWindow)
 }
 
-/// A schema sent as the `json_tool_call` tool comes back as that tool's call. When it is a
+/// A schema sent as the `litellm_json_response` tool comes back as that tool's call. When it is a
 /// choice's only call, its arguments are the message content again.
 fn restore_json_tool(resp: &mut chat::Response) -> bool {
     let mut restored = false;
@@ -214,4 +213,23 @@ fn value_mut<T>(field: &mut Nullable<T>) -> Option<&mut T> {
         Nullable::Value(value) => Some(value),
         Nullable::Absent | Nullable::Null => None,
     }
+}
+
+/// A request that already uses the reserved response-format tool name is refused, so a response
+/// carrying that tool is always the gateway's own.
+fn refuse_reserved_tool(
+    quirk: &'static str,
+    tools: Option<&[chat::Tool]>,
+) -> Result<(), QuirkError> {
+    let taken = tools
+        .into_iter()
+        .flatten()
+        .any(|tool| tool.function.as_ref().is_some_and(|f| f.name == JSON_TOOL));
+    if taken {
+        return Err(QuirkError {
+            quirk,
+            reason: format!("`{JSON_TOOL}` is reserved for the response format"),
+        });
+    }
+    Ok(())
 }
