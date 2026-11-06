@@ -80,7 +80,11 @@ async fn team(pool: &PgPool, org: OrgId, name: &str, system: bool, deleted: bool
 }
 
 async fn membership(pool: &PgPool, user: Uuid, org: OrgId, team: Option<Uuid>) {
-    let role = if team.is_some() { "member" } else { "org_admin" };
+    let role = if team.is_some() {
+        "member"
+    } else {
+        "org_admin"
+    };
     sqlx::query!(
         "INSERT INTO memberships (id, user_id, org_id, team_id, role) VALUES ($1, $2, $3, $4, $5)",
         id(),
