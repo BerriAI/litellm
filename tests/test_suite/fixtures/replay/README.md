@@ -83,6 +83,10 @@ The provider's own usage export, and the cost export where one exists, for `[t0,
 
 A batch passes when every sample's `expect.toml` is reviewed by someone other than the recorder, `replay-scan` is clean, and the reconciliation record meets section 5 or is marked not reconcilable with the reviewer's price evidence. An intended change to an outbound request is accepted only by re-recording the sample, which reopens its review and voids its waivers. At cut-over every cell must have been recorded within the previous 90 days.
 
+## Cells that do not apply
+
+A count_tokens (`ct`) cell is recorded only for providers with a native, free countTokens path (design 7.3.8, plan D33): anthropic, bedrock, vertex_ai, and azure_ai (Claude on Foundry, whose matrix row cites the Anthropic token counting documentation). Every other sample provider answers `ct` by local estimation, so there is no upstream exchange to record and the cell is not applicable. This covers gemini, whose countTokens endpoint exists but is documented without a statement on cost, so the adapter does not use it natively. The record plan therefore has 73 cells and the N_min floor is 1044 (the earlier 74 and 1057 counted gemini ct). `cells_cover_minimums` derives the same set and fails if the plan holds a cell outside it.
+
 ## Status
 
 No batch has been recorded. Provider credentials and the reviewer are not yet available, so steps 2 to 7 and the 72-hour reconciliation are open items. They are listed in `docs/superpowers/live-acceptance-register.md` (G16, G17, and the P3 Task 33 row).

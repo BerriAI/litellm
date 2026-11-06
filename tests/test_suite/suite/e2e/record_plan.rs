@@ -33,6 +33,8 @@ const SAMPLE_PROVIDERS: [&str; 15] = [
 
 const RESPONSES_TARGETS: [&str; 3] = ["openai", "azure", "xai"];
 
+const COUNT_TOKENS_NATIVE: [&str; 4] = ["anthropic", "bedrock", "vertex_ai", "azure_ai"];
+
 const SUCCESS_MIN_SAMPLE_PROVIDER: u32 = 10;
 const STREAM_TRUNCATIONS_MIN: u32 = 2;
 const BRIDGES: u32 = 18;
@@ -158,7 +160,7 @@ pub(crate) const GROUPS: [PlanGroup; 2] = [
 
 use Family::{Chat, Ct, Emb, Msg, Resp, Tc};
 
-pub(crate) const CELLS: [PlanCell; 74] = [
+pub(crate) const CELLS: [PlanCell; 73] = [
     non_stream("openai", Chat),
     stream("openai", Chat),
     non_stream("openai", Resp),
@@ -201,7 +203,6 @@ pub(crate) const CELLS: [PlanCell; 74] = [
     non_stream("gemini", Chat),
     stream("gemini", Chat),
     non_stream("gemini", Emb),
-    non_stream("gemini", Ct),
     non_stream("mistral", Chat),
     stream("mistral", Chat),
     non_stream("mistral", Emb),
@@ -280,13 +281,16 @@ fn native_endpoints(design: &str, provider: &str) -> Result<BTreeSet<Family>, St
 
 /// The cells the gate requires: for each sample provider, its native endpoints intersected with
 /// the Call endpoints {chat, msg, tc, emb, ct}, plus resp for the Responses bridge targets (plan
-/// D14), times the modes the family can run in.
+/// D14), minus ct where the provider has no native free countTokens (design 7.3.8), times the modes the family can run in.
 pub(crate) fn derive_cells(design: &str) -> Result<BTreeSet<CellKey>, String> {
     let mut cells = BTreeSet::new();
     for provider in SAMPLE_PROVIDERS {
         let native = native_endpoints(design, provider)?;
         for family in native {
             if family == Resp && !RESPONSES_TARGETS.contains(&provider) {
+                continue;
+            }
+            if family == Ct && !COUNT_TOKENS_NATIVE.contains(&provider) {
                 continue;
             }
             let modes: &[Mode] = if family.streams() {
@@ -495,8 +499,11 @@ mod tests {
         ]);
         let cells = derive_cells(&design).unwrap();
         assert!(cells.contains(&key("openai", Resp, Mode::Stream)));
-        assert!(cells.contains(&key("openai", Ct, Mode::NonStream)));
-        assert!(!cells.contains(&key("openai", Ct, Mode::Stream)));
+        assert!(
+            !cells
+                .iter()
+                .any(|c| c.provider == "openai" && c.family == Ct)
+        );
         assert!(!cells.contains(&key("openai", Emb, Mode::Stream)));
         assert!(cells.contains(&key("azure_ai", Msg, Mode::Stream)));
         assert!(cells.contains(&key("azure_ai", Ct, Mode::NonStream)));
@@ -506,6 +513,11 @@ mod tests {
                 .any(|c| c.provider == "azure_ai" && c.family == Resp)
         );
         assert!(cells.contains(&key("gemini", Emb, Mode::NonStream)));
+        assert!(
+            !cells
+                .iter()
+                .any(|c| c.provider == "gemini" && c.family == Ct)
+        );
         assert!(!cells.contains(&key("gemini", Msg, Mode::NonStream)));
     }
 
