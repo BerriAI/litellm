@@ -142,3 +142,37 @@ fn allowlist_permits_only_listed_private_cidr() {
         Err(PolicyViolation::PrivateAddress(_))
     ));
 }
+
+#[test]
+fn allowlist_never_lifts_link_local_metadata_or_unspecified() {
+    let everything: Vec<IpNet> = ["0.0.0.0/0", "::/0"]
+        .iter()
+        .map(|net| net.parse().unwrap())
+        .collect();
+    let policy = UrlPolicy::with_allowed(everything);
+    for s in [
+        "169.254.169.254",
+        "169.254.1.1",
+        "::ffff:169.254.169.254",
+        "100.100.100.200",
+        "0.0.0.0",
+        "::",
+        "fe80::1",
+        "fd00:ec2::254",
+        "224.0.0.1",
+        "ff02::1",
+    ] {
+        assert_eq!(
+            policy.check_ip(ip(s)),
+            Err(PolicyViolation::PrivateAddress(ip(s).to_canonical())),
+            "{s}"
+        );
+    }
+    for s in ["127.0.0.1", "::ffff:127.0.0.1", "10.0.0.1", "192.168.1.1"] {
+        assert_eq!(
+            policy.check_ip(ip(s)),
+            Ok(()),
+            "{s} stays an operator choice"
+        );
+    }
+}

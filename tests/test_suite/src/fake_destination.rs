@@ -17,6 +17,7 @@ use axum::routing::post;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use litellm_domain::integrations::{BatchPolicy, DeliveryError, IntegrationEvent, IntegrationKind};
+use litellm_infra_integrations_core::classify;
 use litellm_ports::egress::{DriverRegistry, EgressError};
 use litellm_ports::integration::{ConfigError, DeliveryCx, ExportDriver, IntegrationDriver};
 use tokio::sync::Notify;
@@ -32,6 +33,8 @@ pub enum Behavior {
     Ok,
     Status(u16),
     StatusRetryAfter(u16, String),
+    /// The status with a fixed body.
+    Reply(u16, Vec<u8>),
     Delay(Duration),
     /// 400 with `{"index": n}` while the batch holds the event, 200 otherwise.
     RejectEvent(String),
@@ -185,6 +188,9 @@ async fn respond(behavior: Behavior, event_ids: &[String]) -> Response {
     match behavior {
         Behavior::Ok => answer(200, None, String::new()),
         Behavior::Status(status) => answer(status, None, String::new()),
+        Behavior::Reply(status, body) => {
+            answer(status, None, String::from_utf8_lossy(&body).into_owned())
+        }
         Behavior::StatusRetryAfter(status, retry_after) => {
             answer(status, Some(&retry_after), String::new())
         }
@@ -287,28 +293,6 @@ impl FakeDestinationDriver {
     }
 }
 
-fn classify(status: u16, headers: &HeaderMap, body: &[u8]) -> Result<(), DeliveryError> {
-    match status {
-        200..=299 => Ok(()),
-        400 => Err(DeliveryError::PermanentEvent {
-            index: serde_json::from_slice::<serde_json::Value>(body)
-                .ok()
-                .and_then(|v| v.get("index")?.as_u64())
-                .and_then(|i| usize::try_from(i).ok()),
-        }),
-        408 | 429 | 500..=599 => Err(DeliveryError::Retryable {
-            retry_after: headers
-                .get(header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .map(Duration::from_secs),
-        }),
-        _ => Err(DeliveryError::PermanentBatch {
-            reason: "destination_rejected",
-        }),
-    }
-}
-
 impl IntegrationDriver for FakeDestinationDriver {
     fn kind(&self) -> IntegrationKind {
         IntegrationKind::GenericApi
@@ -351,15 +335,12 @@ impl IntegrationDriver for FakeDestinationDriver {
                     .map_err(|_| DeliveryError::PermanentBatch {
                         reason: "unbuildable_request",
                     })?;
-            let response = cx.egress.send(request).await.map_err(|error| match error {
-                EgressError::Policy | EgressError::Tls => DeliveryError::PermanentBatch {
-                    reason: "destination_refused",
-                },
-                EgressError::Connect | EgressError::Timeout | EgressError::TooLarge => {
-                    DeliveryError::Retryable { retry_after: None }
-                }
-            })?;
-            classify(response.status, &response.headers, &response.body)?;
+            let response = cx
+                .egress
+                .send(request)
+                .await
+                .map_err(EgressError::delivery_error)?;
+            classify::outcome(&response, cx.now)?;
             if let Some(gate) = &self.gate {
                 gate.reached.notify_one();
                 gate.proceed.notified().await;

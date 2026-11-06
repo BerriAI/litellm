@@ -23,6 +23,7 @@ use litellm_domain::alerting::{AlertFacts, AlertType, Level, dedup_key};
 use litellm_domain::ids::{
     ApiKeyId, CredentialId, EventId, InstanceId, IntegrationId, OrgId, TeamId,
 };
+use litellm_domain::integrations::binding::inline_secret_path;
 use litellm_domain::integrations::policy::ContentMode;
 use litellm_domain::integrations::{
     EventBody, EventKind, IntegrationEvent, IntegrationKind, IntegrationScope,
@@ -883,50 +884,8 @@ impl GapRepo for PgIntegrations {
     }
 }
 
-const SECRET_KEYS: [&str; 10] = [
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "api_key",
-    "apikey",
-    "authorization",
-    "private_key",
-    "bearer",
-    "credentials",
-];
-
-const SECRET_SUFFIXES: [&str; 5] = ["_token", "_secret", "_password", "_api_key", "_private_key"];
-
-fn is_secret_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase().replace('-', "_");
-    SECRET_KEYS.contains(&key.as_str()) || SECRET_SUFFIXES.iter().any(|s| key.ends_with(s))
-}
-
-/// The path of the first field of `config` that is named like a secret and holds a value.
-fn secret_field(config: &Value, path: &str) -> Option<String> {
-    match config {
-        Value::Object(map) => map.iter().find_map(|(key, value)| {
-            let here = if path.is_empty() {
-                key.clone()
-            } else {
-                format!("{path}.{key}")
-            };
-            if is_secret_key(key) && !value.is_null() {
-                return Some(here);
-            }
-            secret_field(value, &here)
-        }),
-        Value::Array(items) => items
-            .iter()
-            .enumerate()
-            .find_map(|(i, value)| secret_field(value, &format!("{path}[{i}]"))),
-        _ => None,
-    }
-}
-
 fn check_config(config: &Value) -> Result<(), RepoError> {
-    match secret_field(config, "") {
+    match inline_secret_path(config) {
         Some(path) => Err(RepoError::SecretInConfig { path }),
         None => Ok(()),
     }

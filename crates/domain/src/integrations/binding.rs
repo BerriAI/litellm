@@ -3,6 +3,7 @@
 //! so a tenant can neither borrow another owner's secret nor point its own at a host it does
 //! not control.
 
+use serde_json::Value;
 use url::Url;
 
 use crate::ids::{OrgId, UserId};
@@ -12,7 +13,7 @@ use crate::integrations::IntegrationScope;
 pub const ENDPOINT_KEY: &str = "endpoint";
 
 /// The destination's URL, when its config names a valid one.
-pub fn endpoint_of(config: &serde_json::Value) -> Option<Url> {
+pub fn endpoint_of(config: &Value) -> Option<Url> {
     Url::parse(config.get(ENDPOINT_KEY)?.as_str()?).ok()
 }
 
@@ -77,5 +78,52 @@ pub fn check_binding(
         Ok(())
     } else {
         Err(BindingError::OriginNotAllowed)
+    }
+}
+
+const SECRET_KEYS: [&str; 10] = [
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "authorization",
+    "private_key",
+    "bearer",
+    "credentials",
+];
+
+const SECRET_SUFFIXES: [&str; 5] = ["_token", "_secret", "_password", "_api_key", "_private_key"];
+
+fn is_secret_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase().replace('-', "_");
+    SECRET_KEYS.contains(&key.as_str()) || SECRET_SUFFIXES.iter().any(|s| key.ends_with(s))
+}
+
+/// The path of the first field of a destination's config that is named like a secret and holds
+/// a value: secrets live in credentials, the config only ever names them.
+pub fn inline_secret_path(config: &Value) -> Option<String> {
+    secret_field(config, "")
+}
+
+fn secret_field(config: &Value, path: &str) -> Option<String> {
+    match config {
+        Value::Object(map) => map.iter().find_map(|(key, value)| {
+            let here = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            if is_secret_key(key) && !value.is_null() {
+                return Some(here);
+            }
+            secret_field(value, &here)
+        }),
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(i, value)| secret_field(value, &format!("{path}[{i}]"))),
+        _ => None,
     }
 }

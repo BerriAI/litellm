@@ -237,7 +237,7 @@ async fn dlq_replay_redelivers_and_discard_drops() {
         assert_eq!(
             worker.replay(id, 7).await,
             Err(ReplayError::Delivery(DeliveryError::PermanentBatch {
-                reason: "destination_rejected"
+                reason: "destination_unauthorized"
             }))
         );
         assert_eq!(
