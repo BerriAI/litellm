@@ -962,6 +962,7 @@ P3 把 15 个样板 provider 验收范围限定为"原生端点 与 Call 端点 
 - [ ] **Step 2: CP 红灯。**
 - [ ] **Step 3: 完成回写与 ADR，修正台账终态。**
 - [ ] **Step 4: 阶段收尾验证**：`cargo fmt --all -- --check`、`cargo clippy --profile release-fast --workspace --all-targets -- -D warnings`、`xtask sqlx-prepare --check`、`xtask zero-python`、`xtask deps`（单独运行）、`cargo build --profile release-fast --all-features`、`cargo test --profile release-fast --test test_suite` 全量一次，期望全部通过，live 用例按 E-LIVE-1 skip 且 `dist/test_suite/skipped.tsv` 列出全部 `e2e::p5_*_live::*`。`domain::cost::free_quota` 与 `domain::usage::service_tier` 的覆盖率按关键业务模块要求核对（目标 100%）。任务总结写明全量编译次数。
+- [ ] **Step 4b: 台账回填与 parity 退出项**：回填 `docs/parity/ledger.toml` 本阶段对应的附录 A 行（状态与 test id，凡仍依赖 live 的行保持"实现中"并登记欠账），运行 `xtask parity --profile rc`，退出码 0。本步依赖 P12 Task 5 的工具层（`xtask parity`）已落地，工具层未就绪时本步写作"工具层落地后补做"，不阻塞阶段代码退出。阶段退出条件含本步（或其顺延记录）。
 - [ ] **Step 5: 提交** `docs(p5): write back design, roadmap, register and adrs for the provider families`。
 
 ### Task 45: live 补验执行程序（无新代码，凭证到位后按层执行，欠账清偿）
