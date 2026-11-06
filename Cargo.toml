@@ -103,6 +103,7 @@ ed25519-dalek = "2.2"
 regex = "1"
 aho-corasick = "1"
 unicode-normalization = "0.1"
+cel-parser = "0.10.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
