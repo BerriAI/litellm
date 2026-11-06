@@ -14,6 +14,7 @@ use jiff::Timestamp;
 use litellm_domain::authz::{Role, RoleGrant};
 use litellm_domain::credential::CredentialKind;
 use litellm_domain::identity::AuthSettings;
+use litellm_domain::identity::jwt::JwtRejection;
 use litellm_domain::identity::login::{
     ClaimStatus, IdentityChannel, InvitationMatch, LinkedUser, LoginPlan, OrgAuthPolicy,
     UserStatus, VerifiedAssertion,
@@ -22,8 +23,8 @@ use litellm_domain::identity::mapping::{
     GrantTarget, MappingMatch, MappingTarget, RoleDiff, RoleMapping, RoleSync,
 };
 use litellm_domain::identity::provider::{
-    AuthWebhookConfig, GuardConfig, OidcConfig, ProviderKind, ProviderScope, SamlConfig,
-    SsoWebhookConfig,
+    AuthWebhookConfig, GuardConfig, IntrospectionConfig, JwtConfig, OidcConfig, ProviderKind,
+    ProviderScope, SamlConfig, SsoWebhookConfig,
 };
 use litellm_domain::identity::scim::{
     GroupChange, ScimFilter, ScimGroup, ScimUser, ScimUserChange,
@@ -410,6 +411,64 @@ pub trait OidcCredentials: Send + Sync {
         &self,
         p: &ProviderRow,
     ) -> impl Future<Output = Result<Option<SecretValue>, IdpError>> + Send;
+}
+
+/// The claims of a compact JWT read without checking anything: only enough to choose which
+/// provider's keys and rules the token is verified under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnverifiedJwt {
+    pub issuer: String,
+    pub audiences: Vec<String>,
+}
+
+/// A JWT whose signature, issuer, audience, tenant pin and time claims all held. `subject` is the
+/// value of the provider's `claim_map.user_id` claim.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifiedJwt {
+    pub provider: IdentityProviderId,
+    pub subject: String,
+    pub claims: serde_json::Map<String, serde_json::Value>,
+    pub expires_at: Timestamp,
+}
+
+/// Parses and verifies compact JWS tokens against a provider's JWK Set (§8.21.8, D16).
+pub trait JwksSource: Send + Sync {
+    /// `None` unless `token` is three base64url segments whose payload is a JSON object with a
+    /// string `iss`; the format decision of the authentication chain.
+    fn peek(&self, token: &SecretValue) -> Option<UnverifiedJwt>;
+
+    /// Checks the header (algorithm list, `kid`) before any key is fetched, then the signature,
+    /// then the claims, all against `now`. `JwksUnavailable` only when no usable key set could
+    /// be had.
+    fn verify_jwt(
+        &self,
+        p: &ProviderRow,
+        cfg: &JwtConfig,
+        token: &SecretValue,
+        now: Timestamp,
+    ) -> impl Future<Output = Result<VerifiedJwt, JwtRejection>> + Send;
+}
+
+/// What an RFC 7662 introspection endpoint said. `claims` is everything it returned and is only
+/// ever used to select existing entities.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntrospectionResult {
+    pub active: bool,
+    pub claims: serde_json::Map<String, serde_json::Value>,
+    pub exp: Option<Timestamp>,
+}
+
+/// Calls the platform's OAuth2 introspection endpoint (§8.21.8).
+pub trait TokenIntrospector: Send + Sync {
+    /// `Unavailable` when the endpoint cannot answer: an error status, an unreadable body, a
+    /// timeout, or a policy refusal.
+    fn introspect(
+        &self,
+        p: &ProviderRow,
+        cfg: &IntrospectionConfig,
+        client_secret: &SecretValue,
+        token: &SecretValue,
+    ) -> impl Future<Output = Result<IntrospectionResult, IdpError>> + Send;
 }
 
 /// The outcome of checking a password against a stored hash.

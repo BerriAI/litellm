@@ -46,8 +46,8 @@ use litellm_domain::limits::{LimitPolicy, LimitScope, ScopeKind};
 use litellm_domain::ratelimit::{LimitCheck, RetryAfter};
 use litellm_domain::state::api_key::ApiKeyState;
 use litellm_ports::auth::{
-    AuthRepoError, BootstrapState, KeyRecord, MembershipRecord, OwnerRecord, PrincipalRecord,
-    PrincipalRepo,
+    AuthRepoError, BootstrapState, ExternalUser, KeyRecord, MembershipRecord, OwnerRecord,
+    PrincipalRecord, PrincipalRepo,
 };
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::{Grantee, OrgConfig, ProjectRow, TeamRow};
@@ -122,6 +122,19 @@ pub struct AdminCaller {
 pub struct Selection {
     pub method: AuthMethod,
     pub entity: Selected,
+    /// The scopes of a caller that names no key; a selected key keeps its own.
+    pub scopes: BTreeSet<KeyScope>,
+}
+
+impl Selection {
+    /// A selection that holds only the `inference` scope.
+    pub fn inference(method: AuthMethod, entity: Selected) -> Selection {
+        Selection {
+            method,
+            entity,
+            scopes: BTreeSet::from([KeyScope::Inference]),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +148,11 @@ pub enum Selected {
         email: Option<String>,
     },
     ServiceAccount(ServiceAccountId),
+    /// A user acting in the provider's default team without a membership there.
+    DefaultTeam {
+        user: UserId,
+        team: TeamId,
+    },
 }
 
 /// What a [`Selection`] resolved to now.
@@ -420,7 +438,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
                 }
             }
             Resolved::Keyless { org, team, owner } => {
-                assemble_keyless(selection.method, org, team, &owner, &snap)?
+                assemble_keyless(selection, org, team, &owner, &snap)?
             }
         };
         Ok(Arc::new(principal))
@@ -441,7 +459,13 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
             Resolved::Key(record) => key_caller(&record),
             Resolved::Keyless { org, team, owner } => AdminCaller {
                 actor: Actor {
-                    subject: keyless_subject(selection.method, org, team, &owner),
+                    subject: keyless_subject(
+                        selection.method,
+                        org,
+                        team,
+                        &owner,
+                        &selection.scopes,
+                    ),
                     audit_id: owner_audit_id(&owner),
                 },
                 org: Some(org),
@@ -488,30 +512,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
                 let team = team
                     .or_else(|| sole_team(&found.memberships))
                     .ok_or(AuthError::Unauthenticated)?;
-                let (org, row) = find_team(snap, team).ok_or(AuthError::Unauthenticated)?;
-                if row.blocked {
-                    return Err(AuthError::Unauthenticated);
-                }
-                let memberships: Vec<MembershipRecord> = found
-                    .memberships
-                    .into_iter()
-                    .filter(|(member_org, _)| *member_org == org.org.id)
-                    .map(|(_, m)| m)
-                    .collect();
-                if covering(&memberships, team, None).is_none() {
-                    tracing::info!(event = "auth_rejected", reason = "owner_unavailable", method = ?selection.method);
-                    return Err(AuthError::Unauthenticated);
-                }
-                Ok(Resolved::Keyless {
-                    org: org.org.id,
-                    team,
-                    owner: OwnerRecord::User {
-                        id: found.id,
-                        active: true,
-                        platform_role: found.platform_role,
-                        memberships,
-                    },
-                })
+                member_of(found, team, snap, selection.method)
             }
             Selected::ServiceAccount(id) => {
                 let found = self
@@ -531,6 +532,31 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
                         id: found.id,
                         active: true,
                         role: found.role,
+                    },
+                })
+            }
+            Selected::DefaultTeam { user, team } => {
+                let found = self
+                    .repo
+                    .external_user(*user)
+                    .await?
+                    .filter(|u| u.active)
+                    .ok_or(AuthError::Unauthenticated)?;
+                if let Some(own) = sole_team(&found.memberships) {
+                    return member_of(found, own, snap, selection.method);
+                }
+                let (org, row) = find_team(snap, *team).ok_or(AuthError::Unauthenticated)?;
+                if row.blocked {
+                    return Err(AuthError::Unauthenticated);
+                }
+                Ok(Resolved::Keyless {
+                    org: org.org.id,
+                    team: *team,
+                    owner: OwnerRecord::User {
+                        id: found.id,
+                        active: true,
+                        platform_role: found.platform_role,
+                        memberships: Vec::new(),
                     },
                 })
             }
@@ -870,15 +896,21 @@ fn owner_grants(
     }
 }
 
-/// The subject of a caller that names no key (§8.21.8, D2): it holds only the `inference`
-/// scope, and its grants are its owner's rows.
-fn keyless_subject(method: AuthMethod, org: OrgId, team: TeamId, owner: &OwnerRecord) -> Subject {
+/// The subject of a caller that names no key (§8.21.8, D2): it holds the scopes its method
+/// selected (`inference` unless a JWT maps more), and its grants are its owner's rows.
+fn keyless_subject(
+    method: AuthMethod,
+    org: OrgId,
+    team: TeamId,
+    owner: &OwnerRecord,
+    scopes: &BTreeSet<KeyScope>,
+) -> Subject {
     let (user, grants) = owner_grants(owner, org, team, None);
     Subject {
         caller: Caller::External {
             user,
             method,
-            scopes: BTreeSet::from([KeyScope::Inference]),
+            scopes: scopes.clone(),
         },
         grants,
     }
@@ -958,9 +990,9 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
 }
 
 /// The principal of a caller that names no key (D2, R-7): no key-level limits, the team's
-/// admission settings, the `inference` scope, and the owner's rows as its grants.
+/// admission settings, the selection's scopes, and the owner's rows as its grants.
 fn assemble_keyless(
-    method: AuthMethod,
+    selection: &Selection,
     org_id: OrgId,
     team_id: TeamId,
     owner: &OwnerRecord,
@@ -982,10 +1014,10 @@ fn assemble_keyless(
         },
         &models,
     );
-    let subject = keyless_subject(method, org_id, team_id, owner);
+    let subject = keyless_subject(selection.method, org_id, team_id, owner, &selection.scopes);
     Ok(Principal {
         key: None,
-        via: method,
+        via: selection.method,
         org: org_id,
         team: team_id,
         project: None,
@@ -994,12 +1026,46 @@ fn assemble_keyless(
             OwnerRecord::ServiceAccount { .. } => None,
         },
         membership: membership.map(|m| m.id),
-        scopes: BTreeSet::from([KeyScope::Inference]),
+        scopes: selection.scopes.clone(),
         key_admission: KeyAdmission::default(),
         network: KeyNetwork::default(),
         facts,
         subject,
         snapshot_generation: snap.generation,
+    })
+}
+
+/// `found` acting in `team`, which must exist, not be blocked, and be covered by one of the
+/// user's memberships in the team's organization.
+fn member_of(
+    found: ExternalUser,
+    team: TeamId,
+    snap: &Snapshot,
+    method: AuthMethod,
+) -> Result<Resolved, AuthError> {
+    let (org, row) = find_team(snap, team).ok_or(AuthError::Unauthenticated)?;
+    if row.blocked {
+        return Err(AuthError::Unauthenticated);
+    }
+    let memberships: Vec<MembershipRecord> = found
+        .memberships
+        .into_iter()
+        .filter(|(member_org, _)| *member_org == org.org.id)
+        .map(|(_, m)| m)
+        .collect();
+    if covering(&memberships, team, None).is_none() {
+        tracing::info!(event = "auth_rejected", reason = "owner_unavailable", method = ?method);
+        return Err(AuthError::Unauthenticated);
+    }
+    Ok(Resolved::Keyless {
+        org: org.org.id,
+        team,
+        owner: OwnerRecord::User {
+            id: found.id,
+            active: true,
+            platform_role: found.platform_role,
+            memberships,
+        },
     })
 }
 

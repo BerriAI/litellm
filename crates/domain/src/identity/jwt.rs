@@ -9,6 +9,8 @@ pub const CLOCK_SKEW_S: u32 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum JwtRejection {
+    #[error("token is not a well-formed compact JWS")]
+    Malformed,
     #[error("token algorithm is not allowed")]
     AlgNotAllowed,
     #[error("token header has no kid")]

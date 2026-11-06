@@ -1,14 +1,16 @@
 //! The single entry of API authentication (design §8.21.8, D3, R-8). Inference (P3),
 //! administration (P6/P10) and MCP (P7) authenticate only through [`ApiAuthentication`], whose
 //! one implementation is [`ApiAuthenticator`]; callers stay generic over the trait, so the
-//! methods added later (JWT, introspection, network controls) change only its type parameters.
+//! methods added later change only its type parameters (`with_external`, `with_bearer`).
 //!
 //! The virtual-key path is the P2 key authenticator, the failure throttle counting the request
 //! context's client IP. Two methods that only *select* an existing entity sit in front of it
 //! through [`ExternalAuthentication`]: the identity headers of a trusted proxy (read only when
 //! `ctx.trusted_peer` holds) and the signed custom auth webhook ([`IdentityAuth`]). Neither can
 //! name a role, scope or limit: the selected user, key or ServiceAccount is loaded from the
-//! database and everything it may do comes from its own rows.
+//! database and everything it may do comes from its own rows. JWT and OAuth2 introspection
+//! ([`BearerAuthentication`], implemented by `bearer::TokenAuth`) sit between the virtual key and
+//! the webhook: a credential in their format is theirs alone to judge.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -103,6 +105,35 @@ pub trait ExternalAuthentication: Send + Sync {
     ) -> impl Future<Output = Result<Selection, AuthError>> + Send;
 }
 
+/// JWT and OAuth2 introspection: the methods that judge a bearer token themselves.
+pub trait BearerAuthentication: Send + Sync {
+    /// Whether the credential is in the format of this method (a JWT of a known issuer, or any
+    /// token while introspection is configured). A recognized credential is never passed on to a
+    /// later method, whatever the verdict.
+    fn recognizes(&self, creds: &Credentials) -> bool;
+
+    /// The entity the credential stands for. A refusal is `Unauthenticated`, a missing license
+    /// `LicenseRequired`, and a provider that cannot answer `Unavailable`.
+    fn select(
+        &self,
+        creds: &Credentials,
+    ) -> impl Future<Output = Result<Selection, AuthError>> + Send;
+}
+
+/// No bearer method: virtual keys and the external methods only.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoBearerAuth;
+
+impl BearerAuthentication for NoBearerAuth {
+    fn recognizes(&self, _creds: &Credentials) -> bool {
+        false
+    }
+
+    async fn select(&self, _creds: &Credentials) -> Result<Selection, AuthError> {
+        Err(AuthError::Unauthenticated)
+    }
+}
+
 /// No external method: virtual keys only.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoExternalAuth;
@@ -139,9 +170,11 @@ pub struct ApiAuthenticator<
     C: Clock,
     G: IdGen,
     X: ExternalAuthentication = NoExternalAuth,
+    B: BearerAuthentication = NoBearerAuth,
 > {
     keys: Arc<Authenticator<P, L, C, G>>,
     external: X,
+    bearer: B,
 }
 
 impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> ApiAuthenticator<P, L, C, G> {
@@ -150,6 +183,7 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> ApiAuthenticator<P, L
         ApiAuthenticator {
             keys,
             external: NoExternalAuth,
+            bearer: NoBearerAuth,
         }
     }
 }
@@ -162,10 +196,38 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen, X: ExternalAuthentica
         keys: Arc<Authenticator<P, L, C, G>>,
         external: X,
     ) -> ApiAuthenticator<P, L, C, G, X> {
-        ApiAuthenticator { keys, external }
+        ApiAuthenticator {
+            keys,
+            external,
+            bearer: NoBearerAuth,
+        }
+    }
+}
+
+impl<
+    P: PrincipalRepo,
+    L: RateLimiter,
+    C: Clock,
+    G: IdGen,
+    X: ExternalAuthentication,
+    B: BearerAuthentication,
+> ApiAuthenticator<P, L, C, G, X, B>
+{
+    /// The same chain with the JWT and introspection methods of `bearer` between the virtual
+    /// keys and the webhook.
+    pub fn with_bearer<B2: BearerAuthentication>(
+        self,
+        bearer: B2,
+    ) -> ApiAuthenticator<P, L, C, G, X, B2> {
+        ApiAuthenticator {
+            keys: self.keys,
+            external: self.external,
+            bearer,
+        }
     }
 
-    /// The fixed order of §8.21.8: trusted proxy headers, then a virtual key, then the webhook.
+    /// The fixed order of §8.21.8: trusted proxy headers, then a virtual key, then a JWT or an
+    /// introspected token, then the webhook.
     /// A credential shaped like a key (or, for an administrative call, the master key) is
     /// only ever tried as a key unless the webhook is `fallback_after_keys`; any other
     /// credential goes to the webhook alone, so webhook credentials never count as key
@@ -182,7 +244,13 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen, X: ExternalAuthentica
         let creds = creds.ok_or(AuthError::Unauthenticated)?;
         let token = creds.token();
         let key_shaped = parse_key(token.expose()).is_ok() || (admin && self.keys.is_master(token));
-        if key_shaped || self.external.webhook_mode().is_none() {
+        if key_shaped {
+            return Ok(Route::Keys(creds));
+        }
+        if self.bearer.recognizes(creds) {
+            return self.ask_bearer(creds, ctx).await.map(Route::Selected);
+        }
+        if self.external.webhook_mode().is_none() {
             return Ok(Route::Keys(creds));
         }
         self.ask_webhook(creds, ctx).await.map(Route::Selected)
@@ -200,6 +268,24 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen, X: ExternalAuthentica
         if matches!(answer, Err(AuthError::Unauthenticated)) {
             self.keys
                 .count_ip_failure(ctx.client_ip, "webhook_denied")
+                .await;
+        }
+        answer
+    }
+
+    /// The JWT or introspection verdict behind the source IP's failure throttle, like the
+    /// webhook's: a banned IP is refused before any outbound call and a refused token counts as
+    /// one failure of the IP.
+    async fn ask_bearer(
+        &self,
+        creds: &Credentials,
+        ctx: &RequestContext,
+    ) -> Result<Selection, AuthError> {
+        self.keys.check_ip_refused(ctx.client_ip).await?;
+        let answer = self.bearer.select(creds).await;
+        if matches!(answer, Err(AuthError::Unauthenticated)) {
+            self.keys
+                .count_ip_failure(ctx.client_ip, "bearer_denied")
                 .await;
         }
         answer
@@ -299,8 +385,14 @@ enum Route<'a> {
     Keys(&'a Credentials),
 }
 
-impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen, X: ExternalAuthentication>
-    ApiAuthentication for ApiAuthenticator<P, L, C, G, X>
+impl<
+    P: PrincipalRepo,
+    L: RateLimiter,
+    C: Clock,
+    G: IdGen,
+    X: ExternalAuthentication,
+    B: BearerAuthentication,
+> ApiAuthentication for ApiAuthenticator<P, L, C, G, X, B>
 {
     async fn authenticate_inference(
         &self,
@@ -595,12 +687,12 @@ impl<R: IdentityRepo, W: AuthWebhookClient, A: IdentityAlerts, C: Clock, G: IdGe
             None => None,
             Some(name) => Some(header(name).cloned().ok_or(AuthError::Unauthenticated)?),
         };
-        Ok(Some(Selection {
-            method: AuthMethod::TrustedHeader {
+        Ok(Some(Selection::inference(
+            AuthMethod::TrustedHeader {
                 provider: provider.row.id,
             },
-            entity: Selected::User { user, team, email },
-        }))
+            Selected::User { user, team, email },
+        )))
     }
 
     fn webhook_mode(&self) -> Option<WebhookMode> {
@@ -631,12 +723,12 @@ impl<R: IdentityRepo, W: AuthWebhookClient, A: IdentityAlerts, C: Clock, G: IdGe
             None => self.ask(&provider, creds, ctx, digest).await?,
         };
         match decision {
-            Decision::Allow(entity) => Ok(Selection {
-                method: AuthMethod::Webhook {
+            Decision::Allow(entity) => Ok(Selection::inference(
+                AuthMethod::Webhook {
                     provider: provider.row.id,
                 },
                 entity,
-            }),
+            )),
             Decision::Deny => Err(AuthError::Unauthenticated),
         }
     }

@@ -9,6 +9,7 @@
 //! names and ids, never assertion content.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::sync::Arc;
 
 use litellm_domain::identity::login::{
@@ -96,6 +97,7 @@ impl From<LoginFailure> for Step {
 
 /// What a login provider's config says about trusting and admitting the assertion.
 struct SsoSettings<'a> {
+    jit: bool,
     trust: EmailTrust,
     pinned_tenant: Option<&'a str>,
     allowed_email_domains: &'a [String],
@@ -106,6 +108,7 @@ struct SsoSettings<'a> {
 fn sso_settings(p: &LoadedProvider) -> Option<SsoSettings<'_>> {
     match &p.config {
         ProviderConfig::Oidc(c) => Some(SsoSettings {
+            jit: p.row.jit_enabled,
             trust: c.email_trust,
             pinned_tenant: c.pinned_tenant(),
             allowed_email_domains: &c.allowed_email_domains,
@@ -116,14 +119,22 @@ fn sso_settings(p: &LoadedProvider) -> Option<SsoSettings<'_>> {
             },
         }),
         ProviderConfig::Saml(c) => Some(SsoSettings {
+            jit: p.row.jit_enabled,
             trust: EmailTrust::VerifiedClaim,
             pinned_tenant: None,
             allowed_email_domains: &c.allowed_email_domains,
             required_groups: &c.required_groups,
             channel: IdentityChannel::Saml,
         }),
+        ProviderConfig::Jwt(c) => Some(SsoSettings {
+            jit: c.user_id_upsert,
+            trust: EmailTrust::VerifiedClaim,
+            pinned_tenant: None,
+            allowed_email_domains: &[],
+            required_groups: &[],
+            channel: IdentityChannel::Jwt,
+        }),
         ProviderConfig::Scim(_)
-        | ProviderConfig::Jwt(_)
         | ProviderConfig::Introspection(_)
         | ProviderConfig::Oauth2Proxy(_)
         | ProviderConfig::AuthWebhook(_)
@@ -170,6 +181,7 @@ fn normalized(a: VerifiedAssertion) -> VerifiedAssertion {
 fn limit_point(plan: &LoginPlan, channel: IdentityChannel) -> Option<LimitPoint> {
     match (plan, channel.controlled()) {
         (LoginPlan::Existing(_), _) => None,
+        _ if channel == IdentityChannel::Jwt => Some(LimitPoint::JwtUpsert),
         (LoginPlan::InvitedJit { .. }, false) => Some(LimitPoint::InviteUser),
         (LoginPlan::InvitedJit { .. } | LoginPlan::JitPlatform | LoginPlan::JitOrg(_), true) => {
             Some(LimitPoint::ControlledJit)
@@ -237,6 +249,16 @@ where
         assertion: VerifiedAssertion,
         ctx: &RequestContext,
     ) -> Result<IssuedSession, LoginFailure> {
+        let (user, provider) = self.resolve(assertion).await?;
+        self.issue(user, &provider, ctx).await
+    }
+
+    /// The user the assertion belongs to, created or linked as `complete` would, without a
+    /// session.
+    async fn resolve(
+        &self,
+        assertion: VerifiedAssertion,
+    ) -> Result<(UserId, Arc<LoadedProvider>), LoginFailure> {
         let provider = self
             .sessions
             .directory()
@@ -246,7 +268,7 @@ where
         let assertion = normalized(assertion);
         for _ in 0..ATTEMPTS {
             match self.attempt(&provider, &assertion, ascii_email).await {
-                Ok(user) => return self.issue(user, &provider, ctx).await,
+                Ok(user) => return Ok((user, provider)),
                 Err(Step::Fail(failure)) => return Err(failure),
                 Err(Step::Retry) => {}
             }
@@ -295,12 +317,14 @@ where
                 scope,
             },
             linked_user: lookup.linked,
-            jit_enabled: p.row.jit_enabled,
+            jit_enabled: settings.jit,
             email: assertion.email.as_deref(),
             email_trusted: trusted,
             verified_domain_org: lookup.verified_domain_org,
             invitations: &lookup.invitations,
-            invitable_email: ascii_email && assertion.email_verified == Some(true),
+            invitable_email: ascii_email
+                && assertion.email_verified == Some(true)
+                && settings.channel != IdentityChannel::Jwt,
             allowed_email_domains: settings.allowed_email_domains,
             required_groups: settings.required_groups,
             groups: &assertion.groups,
@@ -312,7 +336,10 @@ where
             LoginFailure::Denied(denied)
         })?;
         let creates = !matches!(plan, LoginPlan::Existing(_));
-        let enriched = self.enrich(p, assertion).await?;
+        let enriched = match settings.channel {
+            IdentityChannel::Jwt => assertion.clone(),
+            _ => self.enrich(p, assertion).await?,
+        };
         let desired = effective_grants(&p.mappings, &enriched, scope, p.row.max_role);
         for (mapping, reason) in &desired.dropped {
             tracing::warn!(provider = %p.row.id, mapping = %mapping, %reason, "a role mapping no longer fits its provider and was ignored");
@@ -324,6 +351,13 @@ where
             p.row.role_sync,
             first_login,
         );
+        if settings.channel == IdentityChannel::Jwt
+            && let LoginPlan::Existing(user) = plan
+            && diff.add.is_empty()
+            && diff.remove.is_empty()
+        {
+            return Ok(user);
+        }
         let ids = self.login_ids(diff.add.len());
         let stored_email = stored_email(creates, trusted, assertion, ids.user);
         let applied = AppliedPlan {
@@ -466,5 +500,28 @@ where
             sync_audit: EventId::new(self.ids.ulid()),
             alert: EventId::new(self.ids.ulid()),
         }
+    }
+}
+
+/// Resolves a verified assertion to its user without opening a session: the API JWT path, which
+/// authenticates every request instead of logging in once.
+pub trait UserResolver: Send + Sync {
+    fn resolve_user(
+        &self,
+        assertion: VerifiedAssertion,
+    ) -> impl Future<Output = Result<UserId, LoginFailure>> + Send;
+}
+
+impl<L, S, C, I, G, W> UserResolver for LoginOrchestrator<L, S, C, I, G, W>
+where
+    L: LoginRepo,
+    S: SessionStore,
+    C: Clock,
+    I: IdentityRepo,
+    G: IdGen,
+    W: SsoWebhookClient,
+{
+    async fn resolve_user(&self, assertion: VerifiedAssertion) -> Result<UserId, LoginFailure> {
+        self.resolve(assertion).await.map(|(user, _)| user)
     }
 }

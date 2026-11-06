@@ -2,6 +2,7 @@
 //! provider administration (§8.21.2, §8.21.3, D5).
 
 pub mod api_auth;
+pub mod bearer;
 pub mod directory;
 pub mod domains;
 pub mod local;
