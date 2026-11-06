@@ -3917,7 +3917,7 @@ provider 创建出的派生资源（batch output file、video content、fine-tun
 | `exclude_fields` | 从事件中剔除的字段路径 | 空 | `standard_logging_payload_excluded_fields`（`__init__.py:191`） |
 | `redact_identity` | 剔除 key alias、user email 等身份字段 | false | `redact_user_api_key_info`（`redact_messages.py:677-700`） |
 | `header_allowlist` | 允许进入事件的请求头 | `user-agent`、`x-litellm-*` 中非鉴权头 | 旧 `_get_masked_headers`（`litellm_logging.py:1790`） |
-| `allow_request_override` | 是否允许请求头放宽脱敏（`litellm-disable-message-redaction`） | false | 旧需 key/team 允许（`litellm_pre_call_utils.py:744-774`） |
+| `allow_request_override` | 是否允许请求头放宽脱敏（`litellm-disable-message-redaction`）。请求只能放宽，且放宽后的内容模式不越过 `Redacted`，除非策略本身已比 `Redacted` 更宽松 [E-T3-1，P8 Task 3 裁定] | false | 旧需 key/team 允许（`litellm_pre_call_utils.py:744-774`） |
 
 规则：① 脱敏在结算事务写入 `event_payloads` **之前**完成，未脱敏正文不落库；② 目的地级还可再声明 `content = none`（更严格）；③ Responses 正文（§8.15）与缓存（§8.5）不受此策略影响，各自独立；④ 错误消息中的正文按 `redact_messages_in_exceptions` 等价开关处理，告警（§8.22）只引用 request_id，不复制正文；⑤ 凭证、Authorization 头、`SecretValue` 永不进入事件（§8.9 的 SecretRedactor）。
 
