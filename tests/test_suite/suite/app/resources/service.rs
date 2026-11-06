@@ -5,7 +5,7 @@ use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::resources::{MetadataPatch, ResourceRepo};
 use serde_json::json;
 
-use super::{LEAK, provider_id, unknown_id, world};
+use super::{LEAK, World, provider_id, unknown_id, world};
 use crate::support::{bounded, capture_logs};
 
 fn is_not_found(error: &AppError) -> bool {
@@ -540,6 +540,194 @@ async fn every_entry_point_enforces_ownership_and_redaction() {
         .await
         .unwrap();
         assert!(!stored.contains(LEAK), "{stored}");
+        w.close().await;
+    })
+    .await;
+}
+
+/// A kind that records the upload's facts when it activates.
+struct Finishing(std::sync::Arc<super::Kind>);
+
+impl litellm_app::resources::ResourceEndpoint for Finishing {
+    type Create = String;
+    type Update = String;
+    type View = String;
+    const KIND: &'static str = "file";
+    const PREFIX: &'static str = "file";
+
+    fn finish(&self, _: &String) -> Result<Option<litellm_ports::resources::Finish>, AppError> {
+        Ok(Some(litellm_ports::resources::Finish {
+            bytes: 1,
+            bounds: Vec::new(),
+        }))
+    }
+
+    fn create_on<'a>(
+        &'a self,
+        t: &'a litellm_app::resources::BindingTarget<'a>,
+        r: &'a String,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<litellm_ports::provider::Created<String>, litellm_ports::provider::UpstreamError>,
+    > {
+        self.0.create_on(t, r)
+    }
+
+    fn get_on<'a>(
+        &'a self,
+        t: &'a litellm_app::resources::BindingTarget<'a>,
+        p: &'a litellm_ports::provider::ProviderResourceRef,
+    ) -> futures_util::future::BoxFuture<'a, Result<String, litellm_ports::provider::UpstreamError>>
+    {
+        self.0.get_on(t, p)
+    }
+
+    fn update_on<'a>(
+        &'a self,
+        t: &'a litellm_app::resources::BindingTarget<'a>,
+        p: &'a litellm_ports::provider::ProviderResourceRef,
+        r: &'a String,
+    ) -> futures_util::future::BoxFuture<'a, Result<String, litellm_ports::provider::UpstreamError>>
+    {
+        self.0.update_on(t, p, r)
+    }
+
+    fn delete_on<'a>(
+        &'a self,
+        t: &'a litellm_app::resources::BindingTarget<'a>,
+        p: &'a litellm_ports::provider::ProviderResourceRef,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<litellm_ports::provider::DeleteOutcome, litellm_ports::provider::UpstreamError>,
+    > {
+        self.0.delete_on(t, p)
+    }
+}
+
+async fn lose_writes(w: &World) {
+    sqlx::query!(
+        "CREATE FUNCTION skip_update() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RETURN NULL; END $$"
+    )
+    .execute(&w.rig.stack.fx.h.pool)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "CREATE TRIGGER skip_resources BEFORE UPDATE ON managed_resources \
+         FOR EACH ROW EXECUTE FUNCTION skip_update()"
+    )
+    .execute(&w.rig.stack.fx.h.pool)
+    .await
+    .unwrap();
+    sqlx::query!(
+        "CREATE TRIGGER skip_bindings BEFORE UPDATE ON managed_resource_bindings \
+         FOR EACH ROW EXECUTE FUNCTION skip_update()"
+    )
+    .execute(&w.rig.stack.fx.h.pool)
+    .await
+    .unwrap();
+}
+
+async fn set_state(w: &World, id: &ManagedId, state: &str) {
+    sqlx::query!(
+        "UPDATE managed_resources SET state = $2 WHERE id = $1",
+        id.as_str(),
+        state
+    )
+    .execute(&w.rig.stack.fx.h.pool)
+    .await
+    .unwrap();
+}
+
+/// Every call site of a repository write that answers `Ok(false)` when the row moved: with the
+/// write lost (a trigger skips every update, as a lost version race does), none of them may
+/// report the change as made.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_lost_write_is_never_reported_as_made() {
+    bounded(async {
+        let w = world("res_lost_write", 1).await;
+        let owner = w.owner().await;
+        let live = w.create(&owner, MinBindings::All, "live").await.unwrap();
+        let orphan = w.create(&owner, MinBindings::All, "orphan").await.unwrap();
+        let stale = w
+            .svc
+            .create(
+                &*w.kind,
+                &owner,
+                {
+                    let mut spec = w.spec(MinBindings::All);
+                    spec.activation = litellm_app::resources::Activation::OnSettle;
+                    spec
+                },
+                &"stale".to_owned(),
+            )
+            .await
+            .unwrap();
+        let deleting = w
+            .create(&owner, MinBindings::All, "deleting")
+            .await
+            .unwrap();
+        set_state(&w, &orphan.record.id, "orphaned").await;
+        set_state(&w, &stale.record.id, "creating").await;
+        sqlx::query!(
+            "UPDATE managed_resources SET created_at = now() - interval '2 hours' WHERE id = $1",
+            stale.record.id.as_str()
+        )
+        .execute(&w.rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "UPDATE managed_resource_bindings SET state = 'deleted' WHERE resource_id = $1",
+            deleting.record.id.as_str()
+        )
+        .execute(&w.rig.stack.fx.h.pool)
+        .await
+        .unwrap();
+        set_state(&w, &deleting.record.id, "deleting").await;
+        lose_writes(&w).await;
+
+        let finishing = Finishing(std::sync::Arc::clone(&w.kind));
+        let created = w
+            .svc
+            .create(
+                &finishing,
+                &owner,
+                w.spec(MinBindings::All),
+                &"f".to_owned(),
+            )
+            .await;
+        assert!(created.is_err(), "activation with the facts: {created:?}");
+        let plain = w.create(&owner, MinBindings::All, "p").await;
+        assert!(plain.is_err(), "activation without facts: {plain:?}");
+        let hidden = w.svc.delete(live.record.id.as_str(), &owner).await;
+        assert!(hidden.is_err(), "delete: {hidden:?}");
+        let patch = MetadataPatch {
+            metadata: Some(json!({"k": 1})),
+            expires_at: None,
+        };
+        let patched = w
+            .svc
+            .update(&*w.kind, live.record.id.as_str(), &owner, patch, None)
+            .await;
+        assert!(patched.is_err(), "update: {patched:?}");
+        let admin = litellm_domain::authz::Subject {
+            caller: litellm_domain::authz::Caller::Session {
+                user: litellm_domain::ids::UserId::new(ulid::Ulid::new()),
+            },
+            grants: vec![litellm_domain::authz::RoleGrant {
+                role: litellm_domain::authz::Role::BillingAdmin,
+                scope: litellm_domain::authz::RoleScope::Platform,
+            }],
+        };
+        let abandoned = w.svc.abandon(&admin, orphan.record.id.as_str()).await;
+        assert!(abandoned.is_err(), "abandon: {abandoned:?}");
+
+        let pass = w.svc.reconcile_pass().await;
+        assert!(
+            pass.is_err(),
+            "the all-gone move of a pass is not a success: {pass:?}"
+        );
         w.close().await;
     })
     .await;
