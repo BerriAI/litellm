@@ -673,3 +673,204 @@ fn k8s_service_url_spells_scheme_host_port_and_prefix() {
     endpoint.service_host = "bad host".to_owned();
     assert!(endpoint.service_url().is_err());
 }
+
+#[test]
+fn policy_error_messages_name_the_offending_setting() {
+    let empty_tag = format!("tags `x`: {}", TagNameError::Empty);
+    let table = [
+        (
+            PolicyError::RetryBackoff {
+                base_ms: 9,
+                max_ms: 8,
+            },
+            "retry base_ms 9 exceeds max_ms 8",
+        ),
+        (PolicyError::ZeroTimeout, "every timeout must be positive"),
+        (
+            PolicyError::HedgeParallel(7),
+            "fastest_response.max_parallel must be in 2..=5, got 7",
+        ),
+        (
+            PolicyError::HedgeDelay(700_000),
+            "fastest_response.hedge_delay_ms must be at most 600000, got 700000",
+        ),
+        (
+            PolicyError::ProbeInterval(10),
+            "probe_interval_s must be at least 30, got 10",
+        ),
+        (
+            PolicyError::Tag {
+                field: "tags",
+                tag: "x".to_owned(),
+                error: TagNameError::Empty,
+            },
+            empty_tag.as_str(),
+        ),
+        (
+            PolicyError::K8sHost,
+            "k8s service_host must be a lowercase DNS name",
+        ),
+        (
+            PolicyError::K8sPathPrefix,
+            "k8s path_prefix must be empty or an absolute path",
+        ),
+        (PolicyError::K8sNoCidrs, "k8s allowed_cidrs must not be empty"),
+        (
+            PolicyError::K8sPrivate,
+            "a k8s service endpoint is only allowed on a global deployment",
+        ),
+        (
+            PolicyError::InternalAddress,
+            "an organization deployment must not target an internal address or localhost",
+        ),
+        (
+            PolicyError::HeaderName("X-A".to_owned()),
+            "forward_headers entry `X-A` is not a lowercase header name",
+        ),
+        (
+            PolicyError::NeverForwarded("cookie".to_owned()),
+            "forward_headers entry `cookie` is never forwarded upstream",
+        ),
+        (
+            PolicyError::Origin("ftp://a".to_owned()),
+            "clientside_credentials origin `ftp://a` is neither an http(s) origin nor a `.suffix`",
+        ),
+        (
+            PolicyError::NoOrigins,
+            "clientside_credentials mode api_key_and_base needs allowed_origins",
+        ),
+        (PolicyError::ExtraEndpoint, "`provisioned` is not an endpoint"),
+        (
+            PolicyError::EmptyParam,
+            "params_remove entries must not be empty",
+        ),
+        (
+            PolicyError::UpstreamModel,
+            "upstream_model must contain `{capture}` exactly once in a wildcard group and never in an exact one",
+        ),
+        (
+            PolicyError::CallSecondsWithoutWebrtc,
+            "max_call_seconds needs webrtc_allowed",
+        ),
+        (
+            PolicyError::AgentMaxCost,
+            "agent_max_cost must be greater than zero",
+        ),
+        (
+            PolicyError::EndpointUrl,
+            "endpoint base_url must be http(s) with a host and without userinfo, query or fragment",
+        ),
+    ];
+    for (error, message) in table {
+        assert_eq!(error.to_string(), message);
+    }
+}
+
+#[test]
+fn routing_policy_reports_the_first_broken_rule() {
+    let broken = |hedge: Hedge| {
+        let mut p = RoutingPolicy::default();
+        p.retry.base_ms = 9;
+        p.retry.max_ms = 8;
+        p.timeouts.timeouts.idle = Duration::ZERO;
+        p.fastest_response = Some(hedge);
+        p.probe_interval_s = NonZeroU32::new(1);
+        p
+    };
+    let hedge = Hedge {
+        max_parallel: 9,
+        hedge_delay_ms: u64::MAX,
+    };
+    let mut p = broken(hedge);
+    assert!(matches!(p.validate(), Err(PolicyError::RetryBackoff { .. })));
+    p.retry.base_ms = 1;
+    assert_eq!(p.validate(), Err(PolicyError::ZeroTimeout));
+    p.timeouts.timeouts.idle = Duration::from_secs(1);
+    assert_eq!(p.validate(), Err(PolicyError::HedgeParallel(9)));
+    p.fastest_response = Some(Hedge {
+        max_parallel: 3,
+        ..hedge
+    });
+    assert_eq!(p.validate(), Err(PolicyError::HedgeDelay(u64::MAX)));
+    p.fastest_response = Some(Hedge {
+        max_parallel: 3,
+        hedge_delay_ms: 600_001,
+    });
+    assert_eq!(p.validate(), Err(PolicyError::HedgeDelay(600_001)));
+    p.fastest_response = None;
+    assert_eq!(p.validate(), Err(PolicyError::ProbeInterval(1)));
+}
+
+#[test]
+fn deployment_params_report_the_first_broken_rule() {
+    let mut params = DeploymentParams {
+        params_remove: BTreeSet::from([String::new()]),
+        extra_endpoints: BTreeSet::from([EndpointFamily::Provisioned]),
+        forward_headers: BTreeSet::from(["Bad".to_owned()]),
+        clientside_credentials: Some(ClientCredentials {
+            mode: ClientCredentialsMode::ApiKeyAndBase,
+            allowed_origins: vec![],
+        }),
+        ..DeploymentParams::default()
+    };
+    assert_eq!(params.validate(), Err(PolicyError::EmptyParam));
+    params.params_remove.clear();
+    assert_eq!(params.validate(), Err(PolicyError::ExtraEndpoint));
+    params.extra_endpoints.clear();
+    assert_eq!(
+        params.validate(),
+        Err(PolicyError::HeaderName("Bad".to_owned()))
+    );
+    params.forward_headers.clear();
+    assert_eq!(params.validate(), Err(PolicyError::NoOrigins));
+}
+
+#[test]
+fn api_key_mode_still_checks_the_origins_it_is_given() {
+    let params = DeploymentParams {
+        clientside_credentials: Some(ClientCredentials {
+            mode: ClientCredentialsMode::ApiKey,
+            allowed_origins: vec!["api.example.com".to_owned()],
+        }),
+        ..DeploymentParams::default()
+    };
+    assert_eq!(
+        params.validate(),
+        Err(PolicyError::Origin("api.example.com".to_owned()))
+    );
+}
+
+#[test]
+fn endpoint_shape_is_checked_before_the_internal_address_rule() {
+    let internal_with_userinfo = Endpoint::Url {
+        base_url: Url::parse("http://user@127.0.0.1:8000").unwrap(),
+    };
+    for global in [true, false] {
+        assert_eq!(
+            internal_with_userinfo.validate(global),
+            Err(PolicyError::EndpointUrl)
+        );
+    }
+}
+
+#[test]
+fn k8s_endpoint_reports_host_then_prefix_then_cidrs() {
+    let mut ep = k8s_endpoint();
+    ep.service_host = "A".to_owned();
+    ep.path_prefix = "v1".to_owned();
+    ep.allowed_cidrs.clear();
+    assert_eq!(
+        Endpoint::K8sService(ep.clone()).validate(true),
+        Err(PolicyError::K8sHost)
+    );
+    ep.service_host = "a.svc".to_owned();
+    assert_eq!(
+        Endpoint::K8sService(ep.clone()).validate(true),
+        Err(PolicyError::K8sPathPrefix)
+    );
+    ep.path_prefix = String::new();
+    assert_eq!(
+        Endpoint::K8sService(ep).validate(true),
+        Err(PolicyError::K8sNoCidrs)
+    );
+}
