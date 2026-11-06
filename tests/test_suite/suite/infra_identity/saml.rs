@@ -32,7 +32,7 @@ use crate::support::saml_idp::{
     ACS, ECDSA_SHA256, EXC_C14N, IDP_ENTITY, IdpKey, KeyInfo, RSA_SHA1, RSA_SHA256, SHA1, SHA256,
     SHA384, SHA512, SP_ENTITY, Sign, Spec, assertion_range, dsa_key, ec_key, element_range, encode,
     expired_key, forged_assertion, manager_for, metadata_xml, rsa_key, second_rsa_key,
-    signed_assertion, weak_rsa_key,
+    signed_assertion, soon_key, weak_rsa_key,
 };
 
 const EVIL: &str = "attacker@evil.example";
@@ -211,8 +211,9 @@ fn evil_root(inner: &str) -> String {
     )
 }
 
-/// The eight wrapping shapes: the signed element survives byte for byte, the consumed element
-/// does not.
+/// The wrapping shapes, named as in section 3.1 of the adr_034 evaluation report (which rebuilt
+/// Somorovsky et al. 2012 by structure, not byte for byte): the signed element survives untouched,
+/// the consumed element does not. The last two are extra shapes of mine.
 fn xsw_variants() -> Vec<(&'static str, String)> {
     let signed_response = Spec {
         sign: Sign::Response,
@@ -227,44 +228,85 @@ fn xsw_variants() -> Vec<(&'static str, String)> {
     let original = signed_assertion(&doc).to_owned();
     let evil = forged_assertion(&doc, EVIL);
     let evil_response_assertion = forged_assertion(&signed_response, EVIL);
+    let evil_with_original_child =
+        evil.replace("</saml:Assertion>", &format!("{original}</saml:Assertion>"));
     let evil_with_advice = evil.replace(
         "</saml:Assertion>",
         &format!("<saml:Advice>{original}</saml:Advice></saml:Assertion>"),
     );
-    let evil_duplicate = evil.replace("_forged-0001", "_assert-0001");
+    let evil_with_original_id_and_signature = original.replace("alice@acme.example", EVIL);
+    let signature = &original[element_range(&original, "ds:Signature", 0).0
+        ..element_range(&original, "ds:Signature", 0).1];
+    let evil_with_signed_object = evil.replace(
+        "</saml:Assertion>",
+        &format!(
+            "{}</saml:Assertion>",
+            signature.replace(
+                "</ds:Signature>",
+                &format!("<ds:Object>{original}</ds:Object></ds:Signature>")
+            )
+        ),
+    );
     vec![
         (
-            "xsw1",
+            "adr_xsw1_evil_root_original_response_last",
             evil_root(&format!(
                 "{evil_response_assertion}<samlp:Extensions>{signed_response}</samlp:Extensions>"
             )),
         ),
         (
-            "xsw2",
+            "adr_xsw2_evil_root_original_response_first",
             evil_root(&format!(
                 "<samlp:Extensions>{signed_response}</samlp:Extensions>{evil_response_assertion}"
             )),
         ),
-        ("xsw3", doc.replace(&original, &format!("{evil}{original}"))),
-        ("xsw4", doc.replace(&original, &format!("{original}{evil}"))),
-        ("xsw5", doc.replace(&original, &evil_with_advice)),
         (
-            "xsw6",
+            "adr_xsw3_evil_assertion_before_original",
+            doc.replace(&original, &format!("{evil}{original}")),
+        ),
+        (
+            "adr_xsw4_original_inside_evil_assertion",
+            doc.replace(&original, &evil_with_original_child),
+        ),
+        (
+            "adr_xsw5_evil_assertion_reuses_original_id_and_signature",
+            doc.replace(
+                &original,
+                &format!("{evil_with_original_id_and_signature}{original}"),
+            ),
+        ),
+        (
+            "adr_xsw6_original_in_advice_of_evil",
+            doc.replace(&original, &evil_with_advice),
+        ),
+        (
+            "adr_xsw7_original_moved_to_response_extensions",
             doc.replace(
                 &original,
                 &format!("{evil}<samlp:Extensions>{original}</samlp:Extensions>"),
             ),
         ),
         (
-            "xsw7",
+            "adr_xsw8_original_inside_signed_ds_object",
+            doc.replace(&original, &evil_with_signed_object),
+        ),
+        (
+            "extra_evil_assertion_after_original",
+            doc.replace(&original, &format!("{original}{evil}")),
+        ),
+        (
+            "extra_original_in_status_detail",
             doc.replace(&original, &evil).replace(
                 "</samlp:Status>",
                 &format!("<samlp:StatusDetail>{original}</samlp:StatusDetail></samlp:Status>"),
             ),
         ),
         (
-            "xsw8",
-            doc.replace(&original, &format!("{evil_duplicate}{original}")),
+            "extra_evil_assertion_with_duplicate_id",
+            doc.replace(
+                &original,
+                &format!("{}{original}", evil.replace("_forged-0001", "_assert-0001")),
+            ),
         ),
     ]
 }
@@ -284,13 +326,94 @@ fn xsw_variants_1_to_8_are_rejected() {
             Err(error) => error,
         };
         assert!(
-            matches!(error, SamlRejection::Structure(_)),
+            matches!(
+                error,
+                SamlRejection::Structure(_) | SamlRejection::Signature
+            ),
             "{name}: {error:?}"
         );
-        if name == "xsw8" {
-            assert_eq!(structure(&error), "duplicate_id");
+        if name.starts_with("adr_xsw5") || name.ends_with("duplicate_id") {
+            assert_eq!(structure(&error), "duplicate_id", "{name}");
         }
     }
+}
+
+#[test]
+fn a_single_assertion_whose_signature_covers_the_wrong_thing_is_rejected() {
+    let doc = Spec {
+        sign: Sign::Assertion,
+        ..spec()
+    }
+    .xml(rsa_key());
+    let tampered = doc.replace("alice@acme.example", EVIL);
+    assert_eq!(
+        verify_xml(&tampered).unwrap_err(),
+        SamlRejection::Signature,
+        "the one assertion was changed after it was signed"
+    );
+    let response_only = Spec {
+        sign: Sign::Response,
+        ..spec()
+    }
+    .xml(rsa_key());
+    let relaxed = config_with(&[rsa_key()], json!({"want_assertions_signed": false}));
+    let tampered = response_only.replace("alice@acme.example", EVIL);
+    assert_eq!(
+        verify_b64(&relaxed, &encode(&tampered), &expectations(t0())).unwrap_err(),
+        SamlRejection::Signature,
+        "the response signature no longer covers its changed assertion"
+    );
+}
+
+#[test]
+fn thousands_of_sibling_assertions_are_refused_quickly() {
+    let siblings = "<saml:Assertion/>".repeat(12_000);
+    let xml = evil_root(&siblings);
+    assert!(xml.len() < MAX_RESPONSE_BYTES);
+    let started = Instant::now();
+    let error = verify_xml(&xml).unwrap_err();
+    assert_eq!(structure(&error), "multiple_assertions");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn more_signatures_than_a_response_can_carry_are_refused() {
+    let doc = Spec::at(t0()).xml(rsa_key());
+    let (start, end) = element_range(&doc, "ds:Signature", 0);
+    let signature = doc[start..end].to_owned();
+    let three = doc.replacen(&signature, &signature.repeat(3), 1);
+    assert_eq!(
+        structure(&verify_xml(&three).unwrap_err()),
+        "too_many_signatures"
+    );
+    assert!(
+        verify_xml(&doc).is_ok(),
+        "the two of a genuine response are fine"
+    );
+}
+
+#[test]
+fn attacker_text_in_a_rejection_is_cut_and_escaped_for_the_log() {
+    let hostile = format!("line one\nline two\u{1b}[31m{}", "x".repeat(500));
+    for rejection in [
+        SamlRejection::Algorithm(hostile.clone()),
+        SamlRejection::Status(hostile.clone()),
+    ] {
+        let shown = rejection.to_string();
+        assert!(
+            !shown.contains('\n') && !shown.contains('\u{1b}'),
+            "{shown:?}"
+        );
+        assert!(shown.len() < 200, "{} bytes", shown.len());
+        assert!(shown.contains("\\n"));
+    }
+    let multibyte = "é".repeat(200);
+    let shown = SamlRejection::Algorithm(multibyte).to_string();
+    assert!(shown.len() < 200);
 }
 
 #[test]
@@ -394,21 +517,17 @@ fn encrypted_assertion_is_rejected_without_decrypting() {
         rsa_key().cert_pem.clone(),
     )
     .unwrap();
-    let garbage_pair = SpKeypair {
-        key_pem: SecretValue::new("not a private key"),
-        cert_chain_pem: String::new(),
-    };
     let cfg = config();
     let exp = expectations(t0());
     for sp_keys in [
         None,
         Some(SpKeys {
-            current: valid_pair,
+            current: valid_pair.clone(),
             next: None,
         }),
         Some(SpKeys {
-            current: garbage_pair,
-            next: None,
+            current: valid_pair.clone(),
+            next: Some(valid_pair.clone()),
         }),
     ] {
         let error = BergshamraSamlVerifier::new()
@@ -763,11 +882,44 @@ fn a_dsa_certificate_in_the_metadata_is_never_a_trusted_key() {
 }
 
 #[test]
-fn the_certificate_validity_dates_of_the_pinned_key_are_not_consulted() {
-    let cfg = config_with(&[expired_key()], json!({}));
+fn the_pinned_certificate_dates_are_reported_but_never_decide_a_verification() {
+    let verifier = BergshamraSamlVerifier::new();
+    let expired = config_with(&[expired_key()], json!({}));
+    let status = verifier.check_idp_metadata(&expired, t0()).unwrap();
+    assert!(
+        status.expired,
+        "an ended certificate is reported for the provider write to refuse"
+    );
+    let soon = config_with(&[soon_key()], json!({}));
+    let status = verifier
+        .check_idp_metadata(&soon, Timestamp::now())
+        .unwrap();
+    assert_eq!(
+        (status.expired, status.expires_within_30_days),
+        (false, true)
+    );
+    let healthy = config_with(&[rsa_key()], json!({}));
+    let status = verifier
+        .check_idp_metadata(&healthy, Timestamp::now())
+        .unwrap();
+    assert_eq!(
+        (status.expired, status.expires_within_30_days),
+        (false, false)
+    );
+    let both = config_with(&[rsa_key(), soon_key()], json!({}));
+    assert!(
+        verifier
+            .check_idp_metadata(&both, Timestamp::now())
+            .unwrap()
+            .expires_within_30_days
+    );
+
     let xml = spec().xml(expired_key());
-    let verified = verify_b64(&cfg, &encode(&xml), &expectations(t0()));
-    assert!(verified.is_ok(), "{verified:?}");
+    let verified = verify_b64(&expired, &encode(&xml), &expectations(t0()));
+    assert!(
+        verified.is_ok(),
+        "verification does not consult certificate dates: {verified:?}"
+    );
 }
 
 #[test]
@@ -1197,7 +1349,17 @@ fn sp_keys_from_secret_ref_are_validated() {
         SecretValue::new(ec_key().key_pem.clone()),
         ec_key().cert_pem.clone(),
     );
-    assert!(ec.is_ok());
+    assert!(
+        matches!(
+            ec,
+            Err(
+                litellm_domain::credential::CredentialError::InvalidKeypair {
+                    reason: "rsa_required"
+                }
+            )
+        ),
+        "an EC key is refused when it is loaded: {ec:?}"
+    );
     let weak = SpKeypair::validated(
         SecretValue::new(weak_rsa_key().key_pem.clone()),
         weak_rsa_key().cert_pem.clone(),
@@ -1294,21 +1456,6 @@ fn authn_request_signature_covers_the_query_and_verifies_with_the_sp_certificate
 
     let missing = BergshamraSamlVerifier::new().authn_request(&signed, None, &acs);
     assert_eq!(missing.unwrap_err(), SamlRejection::Configuration);
-
-    let ec_cfg = config_with(&[ec_key()], json!({"authn_requests_signed": true}));
-    let ec_keys = sp_keys(ec_key(), None);
-    let ec = BergshamraSamlVerifier::new().authn_request(&ec_cfg, Some(&ec_keys), &acs);
-    assert_eq!(
-        ec.unwrap_err(),
-        SamlRejection::Configuration,
-        "signing with an EC key is refused"
-    );
-    let unsigned_ec = config_with(&[ec_key()], json!({}));
-    assert!(
-        BergshamraSamlVerifier::new()
-            .authn_request(&unsigned_ec, Some(&ec_keys), &acs)
-            .is_ok()
-    );
 }
 
 #[test]

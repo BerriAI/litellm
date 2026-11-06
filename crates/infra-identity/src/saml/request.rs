@@ -91,7 +91,10 @@ fn redirect_query(
     if !cfg.authn_requests_signed {
         return Ok(base);
     }
-    let key = &sp_keys.ok_or(SamlRejection::Configuration)?.current.key_pem;
+    let key = &sp_keys
+        .ok_or(SamlRejection::Configuration)?
+        .current
+        .key_pem();
     let signing_key = SigningKey::parse(key.expose())?;
     let signed_part = format!("{base}&SigAlg={}", encode(signing_key.algorithm()));
     let signature = signing_key.sign_bytes(signed_part.as_bytes());

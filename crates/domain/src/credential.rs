@@ -485,6 +485,24 @@ pub fn validate_keypair_pem(
     validate_certificate_chain_pem(certificate_chain_pem)
 }
 
+/// [`validate_keypair_pem`] for a signer that can only use RSA: an EC key is refused with `rsa_required`.
+pub fn validate_rsa_keypair_pem(
+    private_key_pem: &str,
+    certificate_chain_pem: &str,
+) -> Result<(), CredentialError> {
+    validate_keypair_pem(private_key_pem, certificate_chain_pem)?;
+    let (_, der) = pem_rfc7468::decode_vec(private_key_pem.trim().as_bytes())
+        .map_err(|_| bad_keypair("not_pem"))?;
+    let der = zeroize::Zeroizing::new(der);
+    let info = pkcs8::PrivateKeyInfo::try_from(der.as_slice())
+        .map_err(|_| bad_keypair("not_a_private_key"))?;
+    if info.algorithm.oid.to_string() == OID_RSA {
+        Ok(())
+    } else {
+        Err(bad_keypair("rsa_required"))
+    }
+}
+
 fn validate_private_key_pem(pem: &str) -> Result<(), CredentialError> {
     let (label, der) =
         pem_rfc7468::decode_vec(pem.trim().as_bytes()).map_err(|_| bad_keypair("not_pem"))?;

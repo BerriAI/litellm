@@ -36,6 +36,7 @@ pub enum KeyKind {
     Rsa1024,
     EcP256,
     ExpiredRsa2048,
+    SoonExpiring,
     Dsa1024,
 }
 
@@ -60,6 +61,7 @@ impl IdpKey {
                 &["-pkeyopt", "ec_paramgen_curve:P-256", "-days", "3650"],
             ),
             KeyKind::Dsa1024 => (dsa_param(&dir), &["-days", "3650"]),
+            KeyKind::SoonExpiring => ("rsa:2048".to_owned(), &["-days", "10"]),
             KeyKind::ExpiredRsa2048 => (
                 "rsa:2048".to_owned(),
                 &[
@@ -157,6 +159,11 @@ pub fn ec_key() -> &'static IdpKey {
 pub fn dsa_key() -> &'static IdpKey {
     static CELL: OnceLock<IdpKey> = OnceLock::new();
     cached(&CELL, KeyKind::Dsa1024, "saml_idp_dsa")
+}
+
+pub fn soon_key() -> &'static IdpKey {
+    static CELL: OnceLock<IdpKey> = OnceLock::new();
+    cached(&CELL, KeyKind::SoonExpiring, "saml_idp_soon")
 }
 
 pub fn expired_key() -> &'static IdpKey {

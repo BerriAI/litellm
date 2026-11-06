@@ -3253,6 +3253,7 @@ dependencies = [
  "bergshamra-dsig",
  "bergshamra-keys",
  "bytes",
+ "der 0.7.10",
  "ed25519-dalek 2.2.0",
  "flate2",
  "hex",
@@ -3276,6 +3277,7 @@ dependencies = [
  "tracing",
  "uppsala",
  "url",
+ "x509-cert",
 ]
 
 [[package]]

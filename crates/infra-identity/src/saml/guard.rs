@@ -13,6 +13,8 @@ pub(crate) const NS_DS: &str = "http://www.w3.org/2000/09/xmldsig#";
 pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_DEPTH: usize = 64;
 const MAX_ATTRIBUTES_PER_ELEMENT: usize = 32;
+/// A response carries at most a signature on the response and one on its assertion.
+const MAX_SIGNATURES: usize = 2;
 
 pub const DENIED_ALGORITHMS: &[&str] = &[
     "http://www.w3.org/2000/09/xmldsig#rsa-sha1",
@@ -218,7 +220,11 @@ pub fn preflight_signatures(
     doc: &Document<'_>,
     allowed_signature: &[String],
 ) -> Result<(), SamlRejection> {
-    doc.get_elements_by_tag_name_ns(NS_DS, "Signature")
+    let signatures = doc.get_elements_by_tag_name_ns(NS_DS, "Signature");
+    if signatures.len() > MAX_SIGNATURES {
+        return Err(SamlRejection::Structure("too_many_signatures"));
+    }
+    signatures
         .into_iter()
         .try_for_each(|signature| preflight_signature(doc, signature, allowed_signature))
 }
