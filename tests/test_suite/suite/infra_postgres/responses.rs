@@ -636,12 +636,15 @@ async fn sweep_keeps_items_referenced_by_live_response() {
             .await
             .unwrap();
         h.repo
-            .insert_items(team_b, &[live_item.clone()])
+            .insert_items(team_b, std::slice::from_ref(&live_item))
             .await
             .unwrap();
         h.age_items().await;
         let fresh = item("fresh orphan");
-        h.repo.insert_items(team_a, &[fresh.clone()]).await.unwrap();
+        h.repo
+            .insert_items(team_a, std::slice::from_ref(&fresh))
+            .await
+            .unwrap();
 
         let mut live = h.record(h.a, ResponseState::Completed);
         live.output_items = vec![live_item.0];
@@ -698,10 +701,16 @@ async fn sweep_keeps_items_inside_grace() {
         let h = harness("resp_sweep_grace").await;
         let team = TeamId::new(h.a.team);
         let old = item("old orphan");
-        h.repo.insert_items(team, &[old.clone()]).await.unwrap();
+        h.repo
+            .insert_items(team, std::slice::from_ref(&old))
+            .await
+            .unwrap();
         h.age_items().await;
         let fresh = item("fresh orphan");
-        h.repo.insert_items(team, &[fresh.clone()]).await.unwrap();
+        h.repo
+            .insert_items(team, std::slice::from_ref(&fresh))
+            .await
+            .unwrap();
 
         assert_eq!(h.repo.sweep_items(100, GRACE, now()).await.unwrap(), 1);
         let remaining: BTreeSet<(Ulid, String)> =
