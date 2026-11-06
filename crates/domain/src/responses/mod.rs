@@ -1,5 +1,6 @@
 //! Stored Responses rules (design §8.15): item hashes, viewer access and the team store policy.
 
+pub mod background;
 mod store_policy;
 mod visibility;
 

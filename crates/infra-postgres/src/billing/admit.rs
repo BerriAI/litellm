@@ -251,7 +251,7 @@ pub(super) async fn admit(
         Ok(found) => found,
         Err(e) => return rollback(tx, e).await,
     };
-    let effects = match effects::admit_effects(&mut tx, &b.effects, n).await {
+    let effects = match effects::admit_effects(&mut tx, &b.effects, &admitted, n).await {
         Ok(results) => results,
         Err(e) => return rollback(tx, e).await,
     };

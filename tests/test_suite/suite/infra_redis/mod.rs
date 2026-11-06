@@ -2,6 +2,7 @@
 //! their arithmetic against domain (`limiter_equivalence`) and the appendix A.3.3.1 behaviour
 //! differences (`limiter_diff`), and shared deployment health (`health`).
 
+mod background_wake;
 mod client;
 mod health;
 pub(crate) mod limiter;

@@ -6,12 +6,14 @@
 //! repository's state, arithmetic and control flow; it imitates no provider's bytes. The real
 //! upstream is the live case `e2e::p4_responses_live`.
 
+mod background;
 mod cleanup;
 mod compact;
 mod continuation;
 mod conversation;
 mod create;
 mod read;
+mod recovery;
 
 use std::str::FromStr;
 use std::sync::Arc;

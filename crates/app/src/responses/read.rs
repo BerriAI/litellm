@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use super::expand::{viewer_of, visible};
 use super::store_error;
+use crate::admission::AdmissionShape;
 use crate::auth::Principal;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
@@ -130,8 +131,14 @@ impl<A: ApiAuthentication + 'static> ResponsesRead<A> {
     /// incomplete reason and the part of the output that was delivered.
     pub async fn get(&self, p: &Principal, raw_id: &str) -> Result<Read<Value>, AppError> {
         let (row, state) = self.addressed(p, raw_id).await?;
-        let (body, ratelimit) =
-            counted_in_rate(&*self.svc, p, row.model_group, self.resource(&row, state)).await?;
+        let (body, ratelimit) = counted_in_rate(
+            &*self.svc,
+            p,
+            AdmissionShape::OWNED_READ,
+            row.model_group,
+            self.resource(&row, state),
+        )
+        .await?;
         Ok(Read { body, ratelimit })
     }
 
@@ -171,8 +178,14 @@ impl<A: ApiAuthentication + 'static> ResponsesRead<A> {
         if !state.is_readable() {
             return Err(AppError::ResourceNotReady);
         }
-        let (body, ratelimit) =
-            counted_in_rate(&*self.svc, p, row.model_group, self.remove(p, row.id)).await?;
+        let (body, ratelimit) = counted_in_rate(
+            &*self.svc,
+            p,
+            AdmissionShape::OWNED_READ,
+            row.model_group,
+            self.remove(p, row.id),
+        )
+        .await?;
         Ok(Read { body, ratelimit })
     }
 
@@ -204,8 +217,14 @@ impl<A: ApiAuthentication + 'static> ResponsesRead<A> {
         query: &ItemsQuery,
     ) -> Result<Read<InputItemsPage>, AppError> {
         let (row, _) = self.addressed(p, raw_id).await?;
-        let (body, ratelimit) =
-            counted_in_rate(&*self.svc, p, row.model_group, self.page(&row, query)).await?;
+        let (body, ratelimit) = counted_in_rate(
+            &*self.svc,
+            p,
+            AdmissionShape::OWNED_READ,
+            row.model_group,
+            self.page(&row, query),
+        )
+        .await?;
         Ok(Read { body, ratelimit })
     }
 
