@@ -150,6 +150,7 @@ impl Base {
             sizes: test_pool_sizes(),
             acquire_timeout: Duration::from_secs(5),
             analytics_statement_timeout: Duration::from_secs(30),
+            admission_statement_timeout: Duration::from_secs(30),
             application_name: "litellm-test-http-identity".to_owned(),
             close_timeout: Duration::from_secs(30),
         };

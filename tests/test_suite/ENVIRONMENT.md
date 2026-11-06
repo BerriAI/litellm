@@ -21,7 +21,7 @@ entry point: `cargo test --profile release-fast --test test_suite`.
 | `LITELLM_TEST_REDIS_URL` | `redis://127.0.0.1:6379`. Required. |
 | `LITELLM_TEST_REDIS_CLUSTER_URLS` | Optional comma-separated cluster node URLs. |
 | `LITELLM_TEST_MODE` | `local` (default), `release` or `record`. |
-| `LITELLM_TEST_NETWORK` | `1` enables tests that need outbound network. |
+| `LITELLM_TEST_NETWORK` | `1` enables tests that need outbound network. The SDK half (`sdk::*_parsed`, `*_402`, `*_401`, `*_400_names_param`) needs it set explicitly plus `node` and `npm`: without them it is skipped per E-LIVE-1 (recorded in `skipped.tsv`), and release and record runs must set it. It installs the locked official SDKs into `tests/test_suite/sdk` with `npm ci --ignore-scripts` and sends only test keys to the local test gateway. |
 | Cloud credential variables | Defined by the AWS / GCP / Azure / secret-backend tests (Tasks 12, 16, 17). |
 | `LITELLM_TEST_PG_FAILOVER_ADMIN_URL` | P2 live (Task 9, 21): admin URL of a disposable PostgreSQL instance a test may restart through `LITELLM_TEST_PG_FAILOVER_CMD`. Never the shared instance. |
 | `LITELLM_TEST_PG_FAILOVER_CMD` | P2 live: command that triggers the PostgreSQL failover/restart for that disposable instance. |
@@ -130,3 +130,16 @@ test's Redis key prefix and a free loopback port; it is killed and reaped when i
 - License test keys (`fixtures/license/test_keys.toml`) are test-only and public. They are never
   referenced from `crates/` or `xtask/` and `TrustedKeys::embedded()` must not contain them
   (`harness::test_keys_sign_and_verify`, `xtask license-keys --check`).
+## Ollama (plan Task 32, E-LIVE-1)
+
+The `*_live` cases of `infra_providers::ollama` and `e2e::ollama` run against a real Ollama named
+by `LITELLM_TEST_OLLAMA_URL` (base URL, no `/v1`), `LITELLM_TEST_OLLAMA_MODEL` (a chat model that
+the price catalog lists) and, for `embeddings_live`, `LITELLM_TEST_OLLAMA_EMBED_MODEL`. Without
+them, `LITELLM_TEST_MODE=local` skips the case and records it in `skipped.tsv`; `release` and
+`record` fail it. The URL's host must be reachable under `[http.egress] allow_private_cidrs`
+(the cases allow the URL's own IP, or `127.0.0.0/8` for a host name).
+
+`fake_ollama::FakeOllama` is a local server for the cases that must run everywhere (narrow D2
+exception): its replies are written by the tests, to drive the adapter's mapping and bounds, the
+pipeline's settlement and the process's drain through a real socket. It claims nothing about the
+bytes a real Ollama sends.

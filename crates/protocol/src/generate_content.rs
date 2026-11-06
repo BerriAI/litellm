@@ -220,3 +220,46 @@ pub struct UsageMetadata {
     #[serde(flatten)]
     pub extra: Extra,
 }
+
+/// One chunk of `streamGenerateContent` has the shape of a full response.
+pub type Chunk = Response;
+
+/// `POST /v1beta/models/{model}:countTokens`: either `contents` or a whole
+/// `generateContentRequest` (which makes `contents` ignored).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CountTokensRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contents: Option<Vec<Content>>,
+    #[serde(
+        alias = "generate_content_request",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub generate_content_request: Option<Box<RawValue>>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CountTokensResponse {
+    pub total_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_content_token_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_details: Option<Vec<ModalityTokenCount>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_tokens_details: Option<Vec<ModalityTokenCount>>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// `modality` is `TEXT`, `IMAGE`, `VIDEO`, `AUDIO` or `DOCUMENT`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModalityTokenCount {
+    pub modality: String,
+    pub token_count: u64,
+    #[serde(flatten)]
+    pub extra: Extra,
+}

@@ -46,6 +46,7 @@ async fn harness(case: &str, admin_connections: u32) -> Harness {
         sizes,
         acquire_timeout: Duration::from_secs(10),
         analytics_statement_timeout: Duration::from_secs(30),
+        admission_statement_timeout: Duration::from_secs(30),
         application_name: "litellm-test-catalog-pools".to_owned(),
         close_timeout: Duration::from_secs(30),
     };

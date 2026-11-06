@@ -51,7 +51,8 @@ veil = "0.3.0"
 fancy-regex = "0.19.2"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-tokio-util = { version = "0.7", features = ["codec", "io"] }
+tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
+prometheus = { version = "0.13", default-features = false }
 aws-smithy-eventstream = "=0.61.4"
 aws-smithy-types = "1.6.1"
 tracing = "0.1"

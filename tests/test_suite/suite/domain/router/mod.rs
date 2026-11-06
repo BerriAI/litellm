@@ -1,6 +1,8 @@
 mod affinity;
 mod commit;
+mod continuation;
 mod continuity;
+mod p4_params;
 pub(crate) mod policy;
 mod retry;
 mod select;

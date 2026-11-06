@@ -670,6 +670,7 @@ fn pools_config(url: &str, sizes: PoolSizes, application_name: &str) -> PoolsCon
         sizes,
         acquire_timeout: POOL_TIMEOUT,
         analytics_statement_timeout: POOL_TIMEOUT,
+        admission_statement_timeout: POOL_TIMEOUT,
         application_name: application_name.to_owned(),
         close_timeout: POOL_TIMEOUT,
     }
@@ -762,6 +763,7 @@ fn admission(data: &Dataset, p: &Plan) -> Result<AdmissionBatch, String> {
     let (group, _) = data.groups.get(p.group).ok_or("model group out of range")?;
     let request = RequestId::from_ulid(Ulid::new());
     Ok(AdmissionBatch {
+        effects: Vec::new(),
         request_id: request,
         anchor: PeriodAnchor::Transaction,
         attribution: Attribution {
@@ -814,6 +816,7 @@ fn settlement(data: &Dataset, p: &Plan, op: OperationId) -> Result<SettleItem, S
             served_group: *group,
             deployment: *deployment,
             provider: "openai".to_owned(),
+            captured_model: None,
             usage: Usage {
                 output_text: OUTPUT_TOKENS,
                 ..Usage::default()
@@ -828,6 +831,7 @@ fn settlement(data: &Dataset, p: &Plan, op: OperationId) -> Result<SettleItem, S
             price_version: data.price,
         },
         evidence: None,
+        meta: Default::default(),
     })
 }
 
@@ -859,6 +863,7 @@ async fn billed_request(
     .await;
     let item = settlement(data, p, op)?;
     repo.settle(SettlementBatch {
+        effects: Vec::new(),
         release: Vec::new(),
         lease: Some(dispatched.lease),
         items: vec![item],

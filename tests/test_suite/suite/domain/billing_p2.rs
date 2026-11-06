@@ -139,11 +139,30 @@ fn role_names_match_serde() {
         PartialReason::ClientCancelled,
         PartialReason::StreamInterrupted,
         PartialReason::PluginAborted,
+        PartialReason::HedgeLost,
+        PartialReason::ProbeFailed,
     ] {
         assert_eq!(r.name(), json_str(&r));
         assert_eq!(PartialReason::from_str(r.name()), Ok(r));
     }
+    assert_eq!(PartialReason::ProbeFailed.name(), "probe_failed");
+    assert_eq!(
+        PartialReason::from_str("probe_failed"),
+        Ok(PartialReason::ProbeFailed)
+    );
     bogus::<PartialReason>();
+
+    for b in [
+        SettlementBasis::Authoritative,
+        SettlementBasis::ProvenZero,
+        SettlementBasis::ContractEstimated,
+        SettlementBasis::PartialEvidence,
+        SettlementBasis::Unknown,
+    ] {
+        assert_eq!(b.name(), json_str(&b));
+        assert_eq!(SettlementBasis::from_str(b.name()), Ok(b));
+    }
+    bogus::<SettlementBasis>();
 }
 
 #[test]
@@ -459,6 +478,7 @@ fn usage_event() -> UsageEvent {
             served_group: ModelGroupId::new(u(6)),
             deployment: DeploymentId::new(u(8)),
             provider: "openai".to_owned(),
+            captured_model: None,
             usage: Usage::default(),
             cache_hit: false,
         },

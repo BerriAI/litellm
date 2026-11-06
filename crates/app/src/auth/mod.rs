@@ -20,6 +20,7 @@
 
 pub mod bootstrap;
 mod cache;
+pub use cache::{FailureThrottle, LOCAL_SCOPES_CAP};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -30,7 +31,10 @@ use std::time::Duration;
 use ipnet::IpNet;
 use jiff::Timestamp;
 use litellm_domain::admission::end_user::EndUserSource;
-use litellm_domain::admission::models::{ModelCandidate, resolve_model_group};
+use litellm_domain::admission::models::{
+    ModelCandidate, ModelGroupKind, Resolution, WildcardCandidate, WildcardPolicy,
+    resolve_model_group,
+};
 use litellm_domain::admission::scopes::{AllowedModels, EntityFacts, PrincipalFacts};
 use litellm_domain::authz::{
     AuthMethod, Caller, KeyScope, Role, RoleGrant, RoleScope, Subject, membership_coverage,
@@ -58,7 +62,7 @@ use moka::future::Cache;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Snapshot, SnapshotHandle};
-use cache::{FailureThrottle, PrincipalCache};
+use cache::PrincipalCache;
 
 /// D35: capacity of the negative cache of unknown key hashes.
 const NEGATIVE_CAPACITY: u64 = 100_000;
@@ -85,6 +89,8 @@ pub struct Principal {
     pub project: Option<ProjectId>,
     /// The owner user; `None` for a ServiceAccount key.
     pub user: Option<UserId>,
+    /// The owner ServiceAccount; `None` for a user's key and for a user caller without a key.
+    pub service_account: Option<ServiceAccountId>,
     /// The owner's most specific membership covering the key (its limits are the membership
     /// scope); `None` for a ServiceAccount key.
     pub membership: Option<MembershipId>,
@@ -953,11 +959,15 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
         .map(|found| found.ok_or(AuthError::NotReady))
         .transpose()?;
     let models = ModelNames::new(snap, org, key.team, key.project);
-    let (user, membership) = match &record.owner {
+    let (user, service_account, membership) = match &record.owner {
         OwnerRecord::User {
             id, memberships, ..
-        } => (Some(*id), covering(memberships, key.team, key.project)),
-        OwnerRecord::ServiceAccount { .. } => (None, None),
+        } => (
+            Some(*id),
+            None,
+            covering(memberships, key.team, key.project),
+        ),
+        OwnerRecord::ServiceAccount { id, .. } => (None, Some(*id), None),
     };
     // The key-level budget accounts and rate-limit counters belong to the key's lineage, so a
     // rotation never starts them afresh (E-FR-1 ②).
@@ -986,6 +996,7 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
         team: key.team,
         project: key.project,
         user,
+        service_account,
         membership: membership.map(|m| m.id),
         scopes: key.scopes.clone(),
         key_admission: KeyAdmission {
@@ -1036,6 +1047,10 @@ fn assemble_keyless(
         user: match owner {
             OwnerRecord::User { id, .. } => Some(*id),
             OwnerRecord::ServiceAccount { .. } => None,
+        },
+        service_account: match owner {
+            OwnerRecord::ServiceAccount { id, .. } => Some(*id),
+            OwnerRecord::User { .. } => None,
         },
         membership: membership.map(|m| m.id),
         scopes: selection.scopes.clone(),
@@ -1183,6 +1198,7 @@ fn entity(
 struct ModelNames {
     org: OrgId,
     candidates: Vec<ModelCandidate>,
+    wildcards: Vec<WildcardCandidate>,
 }
 
 impl ModelNames {
@@ -1211,9 +1227,29 @@ impl ModelNames {
                 available: g.settings.is_some(),
             })
             .collect();
+        let wildcards = snap
+            .global
+            .model_groups
+            .iter()
+            .chain(&org.model_groups)
+            .filter(|g| g.kind == ModelGroupKind::Wildcard)
+            .map(|g| WildcardCandidate {
+                id: g.id,
+                owner_org: g.owner_org,
+                pattern: g.name.clone(),
+                granted: granted(g.id),
+                available: g.settings.is_some(),
+                policy: g
+                    .settings
+                    .as_ref()
+                    .and_then(|s| s.wildcard.clone())
+                    .unwrap_or_else(WildcardPolicy::default),
+            })
+            .collect();
         ModelNames {
             org: org.org.id,
             candidates,
+            wildcards,
         }
     }
 
@@ -1252,4 +1288,41 @@ fn sole_team(
         (Some(team), None) => Some(team),
         _ => None,
     }
+}
+
+impl ModelNames {
+    /// The group a request's `model` names (design §6.3, §8.4.2.2 ①–⑤): team aliases, then the
+    /// organization's private and the granted global exact groups, then the wildcard groups. A
+    /// wildcard group's own name is a pattern, never an exact name.
+    fn resolve_request(&self, aliases: &BTreeMap<String, String>, requested: &str) -> Resolution {
+        let exact: Vec<ModelCandidate> = self
+            .candidates
+            .iter()
+            .filter(|c| !self.wildcards.iter().any(|w| w.id == c.id))
+            .cloned()
+            .collect();
+        let team_aliases: BTreeMap<String, ModelGroupId> = aliases
+            .iter()
+            .filter_map(|(name, target)| {
+                resolve_model_group(target, &BTreeMap::new(), self.org, &exact, &[])
+                    .group()
+                    .map(|id| (name.clone(), id))
+            })
+            .collect();
+        resolve_model_group(requested, &team_aliases, self.org, &exact, &self.wildcards)
+    }
+}
+
+/// Resolves the `model` of a request for `p` against `snap`.
+pub fn resolve_requested_model(snap: &Snapshot, p: &Principal, requested: &str) -> Resolution {
+    let Some(org) = snap.orgs.get(&p.org) else {
+        return Resolution::NotFound;
+    };
+    let aliases = org
+        .teams
+        .iter()
+        .find(|t| t.id == p.team)
+        .map(|t| t.model_aliases.clone())
+        .unwrap_or_default();
+    ModelNames::new(snap, org, p.team, p.project).resolve_request(&aliases, requested)
 }

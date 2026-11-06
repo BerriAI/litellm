@@ -7,7 +7,9 @@ use std::future::Future;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use litellm_domain::router::policy::Endpoint;
 use litellm_ports::catalog::CatalogStoreError;
+use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
 use litellm_ports::idempotency::IdempotencyRepo;
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
 use litellm_ports::keys::KeyError;
@@ -16,6 +18,8 @@ use litellm_ports::ops::RegistryError;
 use litellm_ports::secrets::{DekRepoError, KekStoreError};
 
 pub use scheduler::JobScheduler;
+
+use crate::config::Snapshot;
 
 /// When a led job runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,12 +195,75 @@ pub use partitions::{
     DEFAULT_AHEAD_MONTHS, DEFAULT_MONTH_MARGIN, DEFAULT_RETENTION_MONTHS, PartitionMaintenance,
 };
 
+mod backfill;
+
+pub use backfill::PriceBackfill;
+
 // Key lifecycle and PTU fixed-cost accrual (design §8.16; plan Task 22).
 mod key_lifecycle;
 mod ptu;
 
 pub use key_lifecycle::KeyLifecycle;
 pub use ptu::{DEFAULT_PTU_LOOKBACK_DAYS, PtuAccrual, PtuConfigError, check_lookback};
+
+// Model discovery and active probing (design §8.4.2.4, §8.3, §8.16; plan Task 32).
+mod discovery;
+mod probe;
+
+pub use discovery::{
+    DISCOVERY_PERIOD, MAX_MODEL_ID_BYTES, MAX_MODELS_PER_DEPLOYMENT, ModelDiscovery,
+    SanitizedModels, sanitize_listed,
+};
+pub use probe::{ActiveProbe, PROBE_TICK, ProbeServices};
+
+/// One enabled deployment of an available model group of the snapshot, as the jobs that call
+/// upstream see it.
+struct Target<'a> {
+    group: &'a ModelGroupRow,
+    settings: &'a GroupSettings,
+    deployment: &'a DeploymentRow,
+}
+
+impl Target<'_> {
+    /// The URL a call is made against: the base URL, or the Service URL of a K8s endpoint.
+    fn base_url(&self) -> Option<url::Url> {
+        match &self.deployment.endpoint {
+            Endpoint::Url { base_url } => Some(base_url.clone()),
+            Endpoint::K8sService(service) => service.service_url().ok(),
+        }
+    }
+}
+
+fn scope_targets<'a>(
+    groups: &'a [ModelGroupRow],
+    deployments: &'a [DeploymentRow],
+) -> impl Iterator<Item = Target<'a>> {
+    groups
+        .iter()
+        .filter_map(|group| Some((group, group.settings.as_ref()?)))
+        .flat_map(move |(group, settings)| {
+            deployments
+                .iter()
+                .filter(move |deployment| {
+                    deployment.enabled && deployment.model_group_id == group.id
+                })
+                .map(move |deployment| Target {
+                    group,
+                    settings,
+                    deployment,
+                })
+        })
+}
+
+/// Every enabled deployment of every available group, gateway-wide and organization-private.
+fn targets(snapshot: &Snapshot) -> Vec<Target<'_>> {
+    let global = scope_targets(&snapshot.global.model_groups, &snapshot.global.deployments);
+    let private = snapshot
+        .orgs
+        .values()
+        .flat_map(|org| scope_targets(&org.model_groups, &org.deployments));
+    global.chain(private).collect()
+}
 
 const DAY_NANOS: i128 = 86_400 * 1_000_000_000;
 

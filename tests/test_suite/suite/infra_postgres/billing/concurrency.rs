@@ -160,6 +160,7 @@ async fn settle_and_admit_interleave_without_deadlock() {
             let op = l.repo.admit(l.batch(scopes(), "0.05")).await.unwrap().ops[0].clone();
             let lease = l.repo.dispatch(&[op.id], owner).await.unwrap().lease;
             settlements.push(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(lease),
                 items: vec![settlement(
@@ -274,6 +275,7 @@ async fn long_input_fallback_and_unknown_cost_cannot_bypass_budget() {
             .lease;
         l.repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(lease),
                 items: vec![settlement(&l, a, Money::ZERO, SettlementBasis::Unknown)],

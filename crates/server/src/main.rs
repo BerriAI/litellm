@@ -6,6 +6,7 @@
 mod cli;
 mod config;
 mod hot_reload;
+mod providers;
 mod signals;
 mod startup;
 

@@ -16,6 +16,7 @@ fn config(db: &TestDb) -> PoolsConfig {
         sizes: test_pool_sizes(),
         acquire_timeout: Duration::from_secs(5),
         analytics_statement_timeout: Duration::from_secs(30),
+        admission_statement_timeout: Duration::from_secs(30),
         application_name: "litellm-test-pools".to_owned(),
         close_timeout: Duration::from_secs(30),
     }
@@ -86,6 +87,31 @@ async fn analytics_pool_applies_statement_timeout() {
         };
         assert_eq!(db_err.code().as_deref(), Some("57014"));
         assert_eq!(sleep_half_second(pools.admission()).await.unwrap(), 1);
+        pools.close().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn admission_pool_applies_its_own_statement_timeout() {
+    bounded(async {
+        let db = TestDb::fresh("admission_statement_timeout").unwrap();
+        let mut cfg = config(&db);
+        cfg.admission_statement_timeout = Duration::from_millis(200);
+        let pools = PgPools::connect(&cfg).await.unwrap();
+
+        let err = sleep_half_second(pools.admission()).await.unwrap_err();
+        let sqlx::Error::Database(db_err) = err else {
+            panic!("expected a database error, got {err:?}");
+        };
+        assert_eq!(db_err.code().as_deref(), Some("57014"));
+        assert_eq!(
+            setting(pools.admission(), "statement_timeout").await,
+            "200ms"
+        );
+        for other in [pools.auth(), pools.admin(), pools.jobs()] {
+            assert_eq!(sleep_half_second(other).await.unwrap(), 1);
+        }
         pools.close().await.unwrap();
     })
     .await;
@@ -191,6 +217,11 @@ async fn zero_timeouts_are_rejected() {
 
         let mut cfg = config(&db);
         cfg.analytics_statement_timeout = Duration::ZERO;
+        let err = PgPools::connect(&cfg).await.unwrap_err();
+        assert!(matches!(err, PoolError::Config(_)), "{err:?}");
+
+        let mut cfg = config(&db);
+        cfg.admission_statement_timeout = Duration::ZERO;
         let err = PgPools::connect(&cfg).await.unwrap_err();
         assert!(matches!(err, PoolError::Config(_)), "{err:?}");
     })

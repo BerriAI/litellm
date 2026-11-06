@@ -816,7 +816,7 @@ version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c7436c26056fea2aa9f680fa0aa3ca42a2f756513924650c8c81f4d2c3cb1363"
 dependencies = [
- "thiserror",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1317,9 +1317,9 @@ checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
 name = "cookie"
-version = "0.18.1"
+version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ddef33a339a91ea89fb53151bd0a4689cfce27055c291dfa69945475d22c747"
+checksum = "1a373e3602691c3cdea496d2f0ee5935151e6168fe87739483c463db1b2f2f87"
 dependencies = [
  "time",
  "version_check",
@@ -1638,7 +1638,7 @@ version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "71958f69fb2de856c5dd51ac9377e986ca1aa5919f931bf5395a807277f889a0"
 dependencies = [
- "thiserror",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2243,7 +2243,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-futures",
@@ -2455,7 +2455,7 @@ dependencies = [
  "once_cell",
  "rand 0.9.5",
  "ring",
- "thiserror",
+ "thiserror 2.0.21",
  "tinyvec",
  "tokio",
  "tracing",
@@ -2478,7 +2478,7 @@ dependencies = [
  "rand 0.9.5",
  "resolv-conf",
  "smallvec",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
@@ -2915,7 +2915,7 @@ dependencies = [
  "jni-sys",
  "log",
  "simd_cesu8",
- "thiserror",
+ "thiserror 2.0.21",
  "walkdir",
  "windows-link",
 ]
@@ -3045,7 +3045,7 @@ dependencies = [
  "sha3 0.11.0",
  "signature 3.0.0",
  "slh-dsa",
- "thiserror",
+ "thiserror 2.0.21",
  "x25519-dalek 3.0.0",
  "x448",
  "zeroize",
@@ -3115,9 +3115,12 @@ name = "litellm-api-http"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "bytes",
  "cookie",
+ "futures-util",
  "http",
  "http-body",
+ "http-body-util",
  "ipnet",
  "jiff",
  "litellm-app",
@@ -3126,6 +3129,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
  "tower",
  "tower-http",
  "tracing",
@@ -3155,7 +3159,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "toml",
@@ -3185,7 +3189,7 @@ dependencies = [
  "serde_path_to_error",
  "sha2 0.10.9",
  "subtle",
- "thiserror",
+ "thiserror 2.0.21",
  "ulid",
  "url",
  "uuid",
@@ -3230,7 +3234,7 @@ dependencies = [
  "jiff",
  "litellm-util",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
@@ -3252,8 +3256,9 @@ dependencies = [
  "moka",
  "reqwest 0.12.28",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "url",
@@ -3307,7 +3312,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -3326,7 +3331,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "ulid",
@@ -3372,7 +3377,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror",
+ "thiserror 2.0.21",
  "toml",
  "tracing",
  "url",
@@ -3405,7 +3410,21 @@ dependencies = [
 name = "litellm-infra-providers-native"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "http",
+ "jiff",
+ "litellm-domain",
+ "litellm-infra-http",
  "litellm-infra-providers-core",
+ "litellm-ports",
+ "litellm-protocol",
+ "litellm-util",
+ "serde",
+ "serde_json",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -3428,7 +3447,7 @@ dependencies = [
  "litellm-util",
  "redis",
  "sha2 0.10.9",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
@@ -3453,7 +3472,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "url",
  "zeroize",
@@ -3464,9 +3483,13 @@ name = "litellm-infra-telemetry"
 version = "0.1.0"
 dependencies = [
  "jiff",
+ "litellm-domain",
+ "litellm-ports",
  "litellm-util",
+ "prometheus",
+ "rust_decimal",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
 ]
@@ -3490,7 +3513,7 @@ dependencies = [
  "litellm-util",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3510,7 +3533,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
@@ -3536,6 +3559,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
+ "futures-util",
  "hex",
  "http",
  "humantime",
@@ -3546,19 +3570,22 @@ dependencies = [
  "litellm-api-http",
  "litellm-app",
  "litellm-domain",
+ "litellm-infra-cache-memory",
  "litellm-infra-catalog",
  "litellm-infra-http",
  "litellm-infra-postgres",
  "litellm-infra-providers-compat",
+ "litellm-infra-providers-native",
  "litellm-infra-redis",
  "litellm-infra-secrets",
  "litellm-infra-telemetry",
+ "litellm-infra-tokenizer",
  "litellm-ports",
  "litellm-util",
  "serde",
  "serde_path_to_error",
  "sha2 0.10.9",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "toml",
@@ -3605,6 +3632,7 @@ dependencies = [
  "litellm-infra-postgres",
  "litellm-infra-providers-compat",
  "litellm-infra-providers-core",
+ "litellm-infra-providers-native",
  "litellm-infra-redis",
  "litellm-infra-secrets",
  "litellm-infra-telemetry",
@@ -3628,7 +3656,7 @@ dependencies = [
  "serial_test",
  "sha2 0.10.9",
  "sqlx",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "toml",
@@ -3655,7 +3683,7 @@ dependencies = [
  "futures-util",
  "serde",
  "subtle",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio-util",
  "veil",
  "zeroize",
@@ -4339,6 +4367,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "prometheus"
+version = "0.13.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d33c28a30771f7f96db69893f78b857f7450d7e0237e9c8fc6427a81bae7ed1"
+dependencies = [
+ "cfg-if",
+ "fnv",
+ "lazy_static",
+ "memchr",
+ "parking_lot",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "proptest"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4378,7 +4420,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "socket2",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "web-time",
@@ -4401,7 +4443,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror",
+ "thiserror 2.0.21",
  "tinyvec",
  "tracing",
  "web-time",
@@ -5485,7 +5527,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "smallvec",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
  "tracing",
@@ -5569,7 +5611,7 @@ dependencies = [
  "smallvec",
  "sqlx-core",
  "stringprep",
- "thiserror",
+ "thiserror 2.0.21",
  "tracing",
  "uuid",
  "whoami",
@@ -5608,7 +5650,7 @@ dependencies = [
  "smallvec",
  "sqlx-core",
  "stringprep",
- "thiserror",
+ "thiserror 2.0.21",
  "tracing",
  "uuid",
  "whoami",
@@ -5633,7 +5675,7 @@ dependencies = [
  "serde",
  "serde_urlencoded",
  "sqlx-core",
- "thiserror",
+ "thiserror 2.0.21",
  "tracing",
  "url",
  "uuid",
@@ -5731,11 +5773,31 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
+version = "1.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
+dependencies = [
+ "thiserror-impl 1.0.69",
+]
+
+[[package]]
+name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
- "thiserror-impl",
+ "thiserror-impl 2.0.21",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "1.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -5896,6 +5958,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
@@ -6101,7 +6164,7 @@ dependencies = [
  "log",
  "pem-rfc7468 0.7.0",
  "spki 0.7.3",
- "thiserror",
+ "thiserror 2.0.21",
  "x509-cert",
 ]
 
@@ -6835,7 +6898,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "toml",
  "ulid",

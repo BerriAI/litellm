@@ -5,6 +5,7 @@
 mod candidates;
 pub mod health;
 mod load;
+pub mod provenance;
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
@@ -28,7 +29,7 @@ use litellm_domain::router::select::{
 use litellm_domain::router::timeouts::RequestBudget;
 use litellm_domain::router::unavailable::{Unavailable, all_unavailable};
 use litellm_ports::clock::{Clock, RandomDraw};
-use litellm_ports::config::{DeploymentRow, GroupSettings};
+use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
 use litellm_ports::health::{HealthKey, HealthStore};
 use litellm_ports::provider::{Protocol, ProviderRegistry};
 
@@ -174,9 +175,34 @@ impl Router {
         }
     }
 
+    /// The attempts of this instance in flight on `deployment`.
+    pub fn in_flight(&self, deployment: DeploymentId) -> u64 {
+        self.load.stats(deployment).in_flight
+    }
+
     /// Chooses the deployment for one attempt (§8.3, ADR-017). The decision holds the attempt's
     /// in-flight count until it is dropped or passed to [`Router::observe`].
     pub async fn route(&self, req: &RouteRequest<'_>) -> Result<RouteDecision, RouterError> {
+        let affinity_target = self.affinity_lookup(req).await;
+        self.route_with_affinity(req, affinity_target).await
+    }
+
+    /// The deployment the request's affinity key maps to, if the group has an affinity policy.
+    /// The pipeline reads it while the admission runs (D21) and passes it to
+    /// [`Router::route_with_affinity`].
+    pub async fn affinity_lookup(&self, req: &RouteRequest<'_>) -> Option<DeploymentId> {
+        let snapshot = self.snapshot.load();
+        let group = find_group(&snapshot, req.principal.org, req.group.group)?;
+        let settings = group.row.settings.as_ref()?;
+        self.affinity_target(req, settings).await
+    }
+
+    /// [`Router::route`] with the affinity target already read by [`Router::affinity_lookup`].
+    pub async fn route_with_affinity(
+        &self,
+        req: &RouteRequest<'_>,
+        affinity_target: Option<DeploymentId>,
+    ) -> Result<RouteDecision, RouterError> {
         let snapshot = self.snapshot.load();
         let group = find_group(&snapshot, req.principal.org, req.group.group)
             .filter(|group| authorized(&snapshot, req.principal, group.row))
@@ -193,7 +219,7 @@ impl Router {
             req,
             settings,
             candidates: &candidates,
-            affinity_target: self.affinity_target(req, settings).await,
+            affinity_target,
         };
         let mut attempt = Attempt {
             continuity: req.continuity.clone(),
@@ -350,6 +376,7 @@ impl Router {
         }
     }
 
+    #[tracing::instrument(name = "router.affinity_get", skip_all)]
     async fn affinity_target(
         &self,
         req: &RouteRequest<'_>,
@@ -418,6 +445,15 @@ impl Router {
             .collect()
     }
 
+    /// The first enabled deployment of `group` that `p` may use, for an answer produced without
+    /// an upstream call (a mock response); health and load are not consulted.
+    pub fn any_deployment(&self, p: &Principal, group: ModelGroupId) -> Option<DeploymentRow> {
+        let snapshot = self.snapshot.load();
+        let view = find_group(&snapshot, p.org, group)
+            .filter(|view| authorized(&snapshot, p, view.row))?;
+        view.enabled(p.org).next().cloned()
+    }
+
     /// Settles one attempt: releases its in-flight count, folds a success's latency into the
     /// deployment's average and reports the outcome and its tokens to the shared health state.
     pub fn observe(&self, in_flight: InFlight, outcome: AttemptOutcome) {
@@ -484,27 +520,49 @@ pub fn group_cache_ttl(
         .and_then(|view| view.row.settings.as_ref()?.cache.ttl())
 }
 
-/// Whether `p` may still be served a result produced through `groups` and finally by
-/// `deployment` of `served`: every group is present and authorized for `p` by the rule the
-/// router uses, and the deployment still exists in `served`, is enabled and is visible to `p`
-/// (§8.5).
-pub fn origin_authorized(
+/// Where a cached result came from: the groups its path needed, the group that served it and
+/// the deployment that produced it.
+#[derive(Debug, Clone, Copy)]
+pub struct Origin<'a> {
+    pub groups: &'a [ModelGroupId],
+    pub served: ModelGroupId,
+    pub deployment: DeploymentId,
+}
+
+/// The routing narrowing of the request a cached result is served to.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OriginPins<'a> {
+    pub deployment: Option<DeploymentId>,
+    pub region: Option<&'a str>,
+    pub tags: &'a [String],
+}
+
+/// The provider of the origin deployment when `p` may still be served a result from `origin`
+/// (§8.5): every group is present and authorized for `p` by the rule the router uses, and the
+/// deployment still exists in the serving group, is enabled, is visible to `p` and satisfies the
+/// request's pinned deployment, region and tags as the router's candidate filter does.
+pub fn origin_provider(
     snapshot: &Snapshot,
     p: &Principal,
-    groups: &[ModelGroupId],
-    served: ModelGroupId,
-    deployment: DeploymentId,
-) -> bool {
-    let groups_ok = groups.iter().all(|id| {
+    origin: &Origin<'_>,
+    pins: &OriginPins<'_>,
+) -> Option<String> {
+    let groups_ok = origin.groups.iter().all(|id| {
         find_group(snapshot, p.org, *id).is_some_and(|view| authorized(snapshot, p, view.row))
     });
-    groups_ok
-        && find_group(snapshot, p.org, served)
-            .and_then(|view| {
-                view.deployment(deployment)
-                    .map(|row| row.enabled && row.owner_org.is_none_or(|owner| owner == p.org))
-            })
-            .unwrap_or(false)
+    if !groups_ok {
+        return None;
+    }
+    let view = find_group(snapshot, p.org, origin.served)?;
+    let row = view.deployment(origin.deployment)?;
+    let usable = row.enabled
+        && row.owner_org.is_none_or(|owner| owner == p.org)
+        && pins.deployment.is_none_or(|pinned| pinned == row.id)
+        && pins
+            .region
+            .is_none_or(|region| row.region.as_deref() == Some(region))
+        && (pins.tags.is_empty() || pins.tags.iter().any(|tag| row.tags.contains(tag)));
+    usable.then(|| row.provider.clone())
 }
 
 fn affinity_of<'a>(
@@ -614,4 +672,29 @@ fn allowed_fails(policy: &RoutingPolicy, class: UpstreamErrorClass) -> Option<Al
 fn invariant_broken(deployment: DeploymentId) -> RouterError {
     tracing::error!(%deployment, "selection chose a deployment that is not a reachable candidate");
     RouterError::Unavailable(all_unavailable(None, false, 0))
+}
+
+/// The row of `group` when `p` may use it (own private group, or a granted global one that its
+/// `allowed_models` admit).
+pub fn group_row<'a>(
+    snapshot: &'a Snapshot,
+    p: &Principal,
+    group: ModelGroupId,
+) -> Option<&'a ModelGroupRow> {
+    find_group(snapshot, p.org, group)
+        .filter(|view| authorized(snapshot, p, view.row))
+        .map(|view| view.row)
+}
+
+/// The enabled deployments of `group` that `p` may use, in snapshot order; none when `p` may not
+/// use the group.
+pub fn group_deployments(
+    snapshot: &Snapshot,
+    p: &Principal,
+    group: ModelGroupId,
+) -> Vec<DeploymentRow> {
+    find_group(snapshot, p.org, group)
+        .filter(|view| authorized(snapshot, p, view.row))
+        .map(|view| view.enabled(p.org).cloned().collect())
+        .unwrap_or_default()
 }

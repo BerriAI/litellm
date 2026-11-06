@@ -14,19 +14,37 @@ listen = "0.0.0.0:4000"
 # public_base_url = "https://gateway.example.com"
 # On SIGTERM/SIGINT: how long in-flight requests may finish after the listener closed; then
 # background tasks get the same time again before they are aborted. Worst-case shutdown is
-# about 2 x shutdown_grace + postgres.pools.close_timeout + 5s (job lock session close), i.e.
-# 95s with these defaults; set the orchestrator's termination grace period above it.
+# about 2 x shutdown_grace + 5s (calls cancelled at the end of the grace period settle) +
+# postgres.pools.close_timeout + 5s (job lock session close), i.e. 100s with these defaults;
+# the orchestrator's termination grace period (terminationGracePeriodSeconds) must cover it.
 shutdown_grace = "30s"
 # A connection that has not delivered its first complete request head (HTTP/1.1 or HTTP/2,
 # protocol detection included) within this time is closed; for HTTP/1.1 it also bounds every
 # later request head on a keep-alive connection.
 header_read_timeout = "10s"
+# Token of GET /health/drain (inline or a secret:// reference, at least 16 characters). Without
+# one the route does not exist. Five wrong tokens from one address in a minute lock that address
+# out of the route for the rest of the minute.
+# drain_token = "secret://env/LITELLM_DRAIN_TOKEN"
+# Longest /health/drain waits for the work in flight.
+drain_timeout = "30s"
+# Requests per minute and client address that the unauthenticated event_logging route admits
+# (1 to 100000); beyond it 429. Without a readable counter the route answers 503.
+event_logging_per_minute = 600
 
 [server.inbound]
 # Largest accepted request body in bytes (413 above it).
 max_body_bytes = 33554432
 # Requests served at once outside the /health routes; beyond it requests get 503 "overloaded".
 max_concurrency = 4096
+# A request body that stays silent this long is abandoned (408). The caller is authenticated
+# before the body is read, so an unauthenticated request is never buffered.
+body_idle_timeout = "30s"
+# Longest an authenticated request body may take to arrive in total (408), and the same for the
+# unauthenticated event_logging route. A body trickled in byte by byte cannot hold a connection
+# past them.
+body_read_timeout = "120s"
+event_logging_body_timeout = "5s"
 # Allowed CORS origins per plane; empty adds no CORS layer. Invalid header values are rejected.
 data_plane_cors_origins = []
 admin_cors_origins = []
@@ -71,6 +89,11 @@ durability = "sync_replicated"
 url = "secret://env/LITELLM_PG_URL"
 # Direct connection (no transaction pooler) for LISTEN and the job lock session. Required.
 listen_url = "secret://env/LITELLM_PG_LISTEN_URL"
+# statement_timeout of the admission pool: the bound on each of the two transactions between a
+# request and its dispatch. billing.lease_ttl must be at least ten times
+# cache.lookup_timeout + 2 x this value, or the server exits with code 2
+# (lease_ttl_below_pre_dispatch_bound).
+admission_statement_timeout = "2s"
 # Read replica for analytics queries. Optional; analytics use the primary without it.
 # read_replica_url = "secret://env/LITELLM_PG_REPLICA_URL"
 
@@ -262,3 +285,43 @@ request_timeout = "600s"
 # Outbound proxy; credentials must not be embedded in the URL. Optional.
 # proxy = "http://proxy.example.com:3128"
 # user_agent = "litellm-rust/0.1.0"                    # optional; defaults to the binary version
+
+[http.egress]
+# Internal networks that gateway-wide deployments may reach (an Ollama on the LAN); every other
+# internal address stays refused.
+allow_private_cidrs = []
+
+[ratelimit]
+# While Redis is unavailable, keep judging rate limits with this instance's counters (each of
+# N live instances admits ceil(limit / N)) instead of refusing with 503 ratelimit_unavailable.
+# Concurrency permits stay fail closed either way.
+fail_open = false
+# Also answer with the per-scope x-ratelimit-<scope>-* headers.
+per_scope_headers = true
+
+[inference]
+# One request's upstream concurrency is the number of concurrency permits it holds times
+# part_concurrency.
+# Most inputs of one embeddings request (1 to 8192).
+embeddings_max_inputs = 2048
+# Parts of one fanned-out call that run at once (1 to 64).
+part_concurrency = 8
+# Ledger writes PostgreSQL did not confirm are retried this many times (0 to 10).
+settle_retries = 3
+# A write to a client stream that stays blocked this long counts the client as gone.
+stream_write_timeout = "30s"
+# Platform switch of the fault_injection control.
+allow_fault_injection = false
+# Capabilities every principal holds until RBAC supplies them per key and team (mock,
+# deployment_pin, byok_request, redaction_opt_out). None by default: those controls are refused.
+capabilities = []
+
+[cost_bound]
+# Margin added to a count_tokens estimate when a call is bounded, in permille (0 to 1000).
+estimate_margin_permille = 100
+
+[cache]
+# Capacity of the in-process response cache (L1), in bytes.
+l1_capacity_bytes = 268435456
+# A cache lookup that takes longer is a miss.
+lookup_timeout = "200ms"

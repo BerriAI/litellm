@@ -20,6 +20,7 @@ CREATE TABLE teams (
   allowed_tags text[] NOT NULL DEFAULT '{}', default_tags text[] NOT NULL DEFAULT '{}',
   end_user_sources text[] NOT NULL DEFAULT '{header,body_user}', priority_class text, is_system boolean NOT NULL DEFAULT false,
   ptu_share numeric CHECK (ptu_share > 0 AND ptu_share <= 1),
+  store_policy jsonb,   -- P4：NULL 等于 honor 加 30 天（§8.15）
   managed_by_provider_id uuid, scim_detached_at timestamptz,   -- P6；外键在身份块（identity_providers 晚于本表创建）
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
@@ -118,6 +119,7 @@ CREATE TABLE api_keys (
   limit_version bigint NOT NULL DEFAULT 1 CHECK (limit_version >= 1),
   rotation_interval_s bigint CHECK (rotation_interval_s > 0), next_rotation_at timestamptz, deleted_at timestamptz,
   allowed_cidrs cidr[], allowed_routes text[],   -- P6 D44
+  allowed_passthrough_routes text[], denied_passthrough_routes text[],   -- P4 passthrough_route_acl（Task 24）
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
   CHECK ((state = 'blocked') = (cardinality(block_reasons) > 0)),
@@ -295,6 +297,7 @@ CREATE TABLE billing_operations (
   dispatched_at timestamptz, terminal_at timestamptz,
   settled_amount numeric CHECK (settled_amount >= 0), evidence jsonb, response_saved boolean NOT NULL DEFAULT false,
   async_job_id uuid, session_id text,
+  response_id text,                          -- P4：background 租约恢复据此定位 responses 行（Task 9）
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   UNIQUE (request_id, attempt_index, part_index, slot),
   FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id),
@@ -309,6 +312,7 @@ CREATE INDEX billing_operations_hanging ON billing_operations (state, dispatched
 CREATE INDEX billing_operations_lease ON billing_operations (lease_until) WHERE state IN ('reserved','dispatched');
 CREATE INDEX billing_operations_open_event_at ON billing_operations (event_at) WHERE state NOT IN ('settled','cancelled');
 CREATE INDEX billing_operations_terminal ON billing_operations (terminal_at) WHERE state IN ('settled','cancelled');
+CREATE INDEX billing_operations_response ON billing_operations (response_id) WHERE response_id IS NOT NULL;
 
 CREATE TABLE billing_operations_archive (
   request_month date NOT NULL, operation_id uuid NOT NULL, request_id uuid NOT NULL,
@@ -633,5 +637,126 @@ CREATE TABLE invitations (
   FOREIGN KEY (team_id, org_id) REFERENCES teams (id, org_id), CHECK ((role = 'org_admin') = (team_id IS NULL))
 );
 CREATE INDEX invitations_pending_email ON invitations (email) WHERE accepted_at IS NULL AND revoked_at IS NULL;   -- P6 Task 20：SSO 登录按邮箱查 pending 邀请
+
+-- Responses 状态存储（§8.15、§8.18.4.1；P4）。已删除与已过期由 deleted_at、expires_at 表达，不是 status 取值
+CREATE TABLE responses (
+  id text PRIMARY KEY CHECK (id <> ''),
+  team_id uuid NOT NULL REFERENCES teams (id),
+  owner_user_id uuid REFERENCES users (id), owner_service_account_id uuid REFERENCES service_accounts (id),   -- 创建时从 api_keys 复制，key 轮换后沿谱系不变
+  key_id uuid NOT NULL REFERENCES api_keys (id),
+  model_group_id uuid NOT NULL REFERENCES model_groups (id),
+  origin_deployment_id uuid REFERENCES deployments (id),   -- queued 的 background 行尚未选定 deployment
+  previous_response_id text,                                -- 不建外键：父行可先于子行被清理，子行靠自身 input_snapshot 续接
+  depth integer NOT NULL DEFAULT 0 CHECK (depth >= 0),
+  protocol text NOT NULL CHECK (protocol IN ('responses','interactions')),
+  background boolean NOT NULL DEFAULT false,
+  status text NOT NULL CHECK (status IN ('queued','in_progress','completed','failed','incomplete','cancelled')),
+  cancel_requested_at timestamptz,
+  input_snapshot jsonb NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(input_snapshot) = 'array'),   -- item 内容 hash 的有序列表
+  output_items jsonb NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(output_items) = 'array'),
+  response_envelope bytea,                                  -- team DEK 加密；queued 行尚无封装
+  usage jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, deleted_at timestamptz,
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  CHECK (num_nonnulls(owner_user_id, owner_service_account_id) = 1),
+  CHECK (background OR status IN ('completed','failed','incomplete')),
+  CHECK (cancel_requested_at IS NULL OR background)
+);
+CREATE INDEX responses_expires_at ON responses (expires_at);
+CREATE TABLE response_items (
+  team_id uuid NOT NULL REFERENCES teams (id), content_hash bytea NOT NULL CHECK (octet_length(content_hash) = 32),
+  body_enc bytea NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (team_id, content_hash)
+);
+CREATE INDEX response_items_created_at ON response_items (created_at);
+CREATE TABLE response_events (
+  response_id text NOT NULL REFERENCES responses (id) ON DELETE CASCADE, seq bigint NOT NULL CHECK (seq >= 0),
+  event_type text NOT NULL, payload_enc bytea NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (response_id, seq)
+);
+CREATE TABLE provider_conversations (
+  conversation_id text PRIMARY KEY CHECK (conversation_id <> ''), team_id uuid NOT NULL REFERENCES teams (id),
+  owner_user_id uuid REFERENCES users (id), owner_service_account_id uuid REFERENCES service_accounts (id),
+  credential_id uuid NOT NULL REFERENCES credentials (id), created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (num_nonnulls(owner_user_id, owner_service_account_id) = 1)
+);
+
+-- 托管资源（§8.18.7.1）：id 为 <kind前缀>-lgw_<ULID>；internal_id 供账本的 resource_id uuid 与资源预算维度使用，对外只暴露 id
+CREATE TABLE managed_resources (
+  id text PRIMARY KEY CHECK (id <> ''), internal_id uuid NOT NULL UNIQUE,
+  kind text NOT NULL CHECK (kind ~ '^[a-z][a-z0-9_]*$'),
+  parent_id text REFERENCES managed_resources (id),
+  team_id uuid NOT NULL REFERENCES teams (id),
+  owner_user_id uuid REFERENCES users (id), owner_service_account_id uuid REFERENCES service_accounts (id),
+  key_id uuid NOT NULL REFERENCES api_keys (id),
+  state text NOT NULL CHECK (state IN ('creating','active','deleting','deleted','orphaned')),
+  placement uuid[] NOT NULL DEFAULT '{}',                   -- 目标模型组集合
+  min_bindings integer NOT NULL DEFAULT 1 CHECK (min_bindings >= 1), min_bindings_any boolean NOT NULL DEFAULT false,
+  purpose text, metadata jsonb NOT NULL DEFAULT '{}', bytes bigint CHECK (bytes >= 0),
+  created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz, deleted_at timestamptz,
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1),
+  UNIQUE (id, internal_id),
+  CHECK (num_nonnulls(owner_user_id, owner_service_account_id) = 1)
+);
+CREATE INDEX managed_resources_parent ON managed_resources (parent_id) WHERE parent_id IS NOT NULL;
+CREATE INDEX managed_resources_reconcile ON managed_resources (state, created_at) WHERE state IN ('creating','deleting','orphaned');
+CREATE INDEX managed_resources_expiry ON managed_resources (expires_at) WHERE state = 'active' AND expires_at IS NOT NULL;
+CREATE TABLE managed_resource_bindings (
+  resource_id text NOT NULL REFERENCES managed_resources (id), deployment_id uuid NOT NULL REFERENCES deployments (id),
+  provider_resource_id_enc bytea NOT NULL,                  -- team DEK 加密
+  state text NOT NULL CHECK (state IN ('creating','active','deleting','deleted','failed')),
+  attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0), last_error text, updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (resource_id, deployment_id)
+);
+CREATE INDEX managed_resource_bindings_deployment ON managed_resource_bindings (deployment_id);
+
+-- 异步作业（§8.18.6.1）：job_id 同时是托管资源 id；internal_id 与该资源一致，是 billing_operations.async_job_id 的逻辑引用（不建外键，同 parent_operation_id）
+CREATE TABLE async_jobs (
+  job_id text PRIMARY KEY, internal_id uuid NOT NULL UNIQUE,
+  kind text NOT NULL CHECK (kind ~ '^[a-z][a-z0-9_]*$'),
+  operation_id uuid NOT NULL UNIQUE,                        -- 逻辑引用：operation 归档后行不再在 billing_operations
+  team_id uuid NOT NULL REFERENCES teams (id),
+  owner_user_id uuid REFERENCES users (id), owner_service_account_id uuid REFERENCES service_accounts (id),
+  deployment_id uuid NOT NULL REFERENCES deployments (id),
+  provider_job_ref bytea,                                   -- team DEK 加密；提交被拒的作业没有
+  state text NOT NULL CHECK (state IN ('submitting','running','cancelling','finalizing','finished','failed_to_submit','timed_out','lost')),
+  provider_status text,
+  next_poll_at timestamptz, poll_owner uuid, poll_generation bigint NOT NULL DEFAULT 0 CHECK (poll_generation >= 0), poll_lease_until timestamptz,
+  deadline_at timestamptz NOT NULL, cancel_requested_at timestamptz, last_error text,
+  created_at timestamptz NOT NULL DEFAULT now(), finalized_at timestamptz,
+  FOREIGN KEY (job_id, internal_id) REFERENCES managed_resources (id, internal_id),
+  CHECK (num_nonnulls(owner_user_id, owner_service_account_id) = 1),
+  CHECK (provider_job_ref IS NOT NULL OR state IN ('submitting','failed_to_submit'))
+);
+CREATE INDEX async_jobs_next_poll ON async_jobs (next_poll_at) WHERE state IN ('running','cancelling','finalizing');
+CREATE TABLE enqueued_token_reservations (
+  operation_id uuid PRIMARY KEY, scope_kind text NOT NULL CHECK (scope_kind IN ('key','team')), scope_id text NOT NULL,
+  tokens bigint NOT NULL CHECK (tokens >= 0), created_at timestamptz NOT NULL DEFAULT now(), released_at timestamptz
+);
+CREATE INDEX enqueued_token_reservations_open ON enqueued_token_reservations (scope_kind, scope_id) WHERE released_at IS NULL;
+-- batch 硬预算的数量上界（§8.18.6.4）：存数量不存金额
+CREATE TABLE batch_input_bounds (
+  file_id text NOT NULL REFERENCES managed_resources (id), endpoint text NOT NULL, model_group_id uuid NOT NULL REFERENCES model_groups (id),
+  line_count bigint NOT NULL CHECK (line_count >= 0), input_token_bound bigint NOT NULL CHECK (input_token_bound >= 0),
+  output_token_bound bigint NOT NULL CHECK (output_token_bound >= 0), image_units_bound bigint NOT NULL DEFAULT 0 CHECK (image_units_bound >= 0),
+  computed_with text NOT NULL,
+  PRIMARY KEY (file_id, endpoint, model_group_id)
+);
+
+-- 配置定义的透传端点（§8.18.9）。org_id 为 NULL 表示全局端点
+CREATE TABLE passthrough_endpoints (
+  id uuid PRIMARY KEY, org_id uuid REFERENCES organizations (id),
+  path text NOT NULL CHECK (path ~ '^/[^\s]*$'), target text NOT NULL CHECK (target <> ''),
+  inject_credential_id uuid REFERENCES credentials (id),
+  auth text NOT NULL DEFAULT 'required' CHECK (auth IN ('required','none')),
+  cost_per_request numeric NOT NULL DEFAULT 0 CHECK (cost_per_request >= 0), max_cost_per_request numeric CHECK (max_cost_per_request >= 0),
+  usage_parser jsonb, body_limit_bytes bigint CHECK (body_limit_bytes > 0), allow_streaming boolean NOT NULL DEFAULT false,
+  methods text[] NOT NULL DEFAULT '{GET,POST,PUT,DELETE,PATCH}' CHECK (cardinality(methods) >= 1 AND methods <@ ARRAY['GET','POST','PUT','DELETE','PATCH','HEAD','OPTIONS']::text[]),
+  include_subpath boolean NOT NULL DEFAULT false, allowed_headers text[] NOT NULL DEFAULT '{}',
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1), deleted_at timestamptz,
+  CHECK (auth <> 'none' OR (org_id IS NULL AND inject_credential_id IS NULL))   -- auth=none 只限全局端点且不注入凭证
+);
+CREATE UNIQUE INDEX passthrough_endpoints_path_live ON passthrough_endpoints (org_id, path) NULLS NOT DISTINCT WHERE deleted_at IS NULL;
 
 INSERT INTO schema_meta (id, schema_sha256) VALUES (1, :'schema_sha256');

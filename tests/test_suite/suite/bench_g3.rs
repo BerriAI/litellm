@@ -17,11 +17,14 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
-use litellm_test_suite::dist_dir;
+use litellm_test_suite::live;
 use litellm_test_suite::outbox_injector;
 use litellm_test_suite::pg::TestDb;
+use litellm_test_suite::{dist_dir, workspace_root};
 use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
+
+use crate::server::p3_wiring::Gateway;
 
 const NON_STREAM_FLOOR: Duration = Duration::from_millis(50);
 const FIRST_EVENT_FLOOR: Duration = Duration::from_millis(30);
@@ -587,4 +590,64 @@ fn k6_quantiles_refuse_a_run_without_sampling_window_points() {
         k6_point("e2e_stream_direct_ms", "direct_stream", 1.0),
     ];
     assert!(k6_quantiles::compute(std::io::Cursor::new(lines.join("\n"))).is_err());
+}
+
+/// 10 s at 10 req/s of the G3 k6 script through a gateway whose compat deployment points at the
+/// benchmark upstream. It checks that the tooling runs end to end on a wired server; the run is
+/// `non_conforming` (this machine is not the adr_007 §2 environment) and yields no verdict.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(pg_heavy)]
+async fn g3_k6_smoke() {
+    const TEST: &str = "bench_g3::g3_k6_smoke";
+    let k6_found = std::process::Command::new("k6")
+        .arg("version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    let missing: &[&str] = if k6_found { &[] } else { &["k6"] };
+    let run = live::evaluate(
+        live::mode().unwrap(),
+        TEST,
+        missing,
+        live::skip_log().unwrap(),
+    )
+    .unwrap();
+    if !run {
+        return;
+    }
+    let upstream = start_upstream().await;
+    let gateway = Gateway::open(
+        "g3_k6_smoke",
+        &format!("http://{upstream}/v1"),
+        None,
+        |_| {},
+    )
+    .await;
+    let summary = dist_dir("g3_k6_smoke_out").unwrap().join("summary.json");
+    let script = workspace_root().join("xtask/bench/g3_hot_account.js");
+    let output = std::process::Command::new("k6")
+        .arg("run")
+        .arg(&script)
+        .env(
+            "GATEWAY_URL",
+            format!("http://127.0.0.1:{}", gateway.port()),
+        )
+        .env("DIRECT_URL", format!("http://{upstream}"))
+        .env("HOT_API_KEYS", gateway.key())
+        .env("BACKGROUND_API_KEYS", gateway.key())
+        .env("MODEL", "chat-main")
+        .env("RATE", "10")
+        .env("WARMUP_S", "1")
+        .env("SAMPLE_S", "10")
+        .env("GATEWAY_INSTANCES", "1")
+        .env("BACKGROUND_RATE_PER_INSTANCE", "1")
+        .env("SUMMARY_OUT", &summary)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "k6 failed: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let report: Value = serde_json::from_slice(&std::fs::read(&summary).unwrap()).unwrap();
+    assert!(report["metrics"]["completed"].is_object(), "{report}");
 }

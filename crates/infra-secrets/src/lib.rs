@@ -7,6 +7,7 @@ pub mod backends;
 pub mod cache;
 mod envelope;
 mod keyring;
+pub mod provenance;
 mod resolver;
 
 pub use cache::ReadCache;

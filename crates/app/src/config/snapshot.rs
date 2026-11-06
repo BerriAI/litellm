@@ -71,6 +71,7 @@ impl Shared {
                 credentials: Vec::new(),
                 active_catalog: None,
                 kek: None,
+                overrides_revision: 0,
             }),
             orgs: im::HashMap::new(),
             catalog: None,

@@ -10,7 +10,7 @@ use serde_json::{Number, Value, value::RawValue};
 
 use crate::{
     Extra, Nullable,
-    common::{Tagged, parse_body, parse_raw, tagged_body, type_tag},
+    common::{Page, Tagged, literal_enum, parse_body, parse_raw, tagged_body, type_tag},
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -294,7 +294,7 @@ pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<Number>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
+    pub status: Option<Status>,
     #[serde(default, skip_serializing_if = "Nullable::is_absent")]
     pub usage: Nullable<Usage>,
     #[serde(default, skip_serializing_if = "Nullable::is_absent")]
@@ -348,6 +348,14 @@ pub struct StreamEvent {
 }
 
 impl StreamEvent {
+    /// Whether the event is an output delta (text, arguments, reasoning), the event that commits
+    /// a stream (design §8.3).
+    pub fn carries_content(&self) -> bool {
+        self.kind.starts_with("response.") && self.kind.ends_with(".delta")
+    }
+}
+
+impl StreamEvent {
     /// The last event of a response: `response.completed`, `response.incomplete` and
     /// `response.failed` carry the final body; `error` aborts it.
     pub fn is_terminal(&self) -> bool {
@@ -361,4 +369,110 @@ impl StreamEvent {
     pub fn is_failure(&self) -> bool {
         self.is_terminal() && self.kind != "response.completed"
     }
+}
+
+literal_enum! {
+    /// The lifecycle state of a response. `queued`, `in_progress` and `cancelled` exist for
+    /// background responses (design §8.18.4.5); a literal not listed here is kept as sent.
+    Status {
+        Queued => "queued",
+        InProgress => "in_progress",
+        Completed => "completed",
+        Failed => "failed",
+        Incomplete => "incomplete",
+        Cancelled => "cancelled",
+    }
+}
+
+/// The `error` of a failed response and of the `response.failed` event.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResponseError {
+    pub code: String,
+    pub message: String,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// The `incomplete_details` of an incomplete response; `reason` is `max_output_tokens` or
+/// `content_filter`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IncompleteDetails {
+    pub reason: String,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// `POST /v1/responses/compact`: the history to compact is `input` or the chain behind
+/// `previous_response_id`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CompactRequest {
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<Input>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_response_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// `output` holds the retained items and the `compaction` item carrying `encrypted_content`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CompactResponse {
+    pub id: String,
+    pub output: Vec<OutputItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<Number>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub usage: Nullable<Usage>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// `GET /v1/responses/{id}/input_items`.
+pub type InputItemsPage = Page<InputItem>;
+
+/// `POST /v1/responses/input_tokens` takes the fields of a create request that shape the prompt.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InputTokensRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<Input>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_response_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<Tool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<Value>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InputTokensResponse {
+    pub input_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+    #[serde(flatten)]
+    pub extra: Extra,
 }

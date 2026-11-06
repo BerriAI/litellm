@@ -20,12 +20,17 @@ use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::policy::UnsupportedPolicy;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{Usage, UsageSource};
-use litellm_protocol::{chat, completions, embeddings, messages, responses};
+use litellm_protocol::{
+    assistants, audio, batches, chat, completions, containers, embeddings, evals, files,
+    fine_tuning, generate_content, images, interactions, messages, moderations, ocr, rerank,
+    responses, skills, vector_stores, video,
+};
 use litellm_util::secret::SecretValue;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::config::DeploymentRow;
+use crate::session::RealtimeProvider;
 
 /// An API surface a provider can serve natively.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -327,6 +332,10 @@ pub struct Capabilities {
     pub tokenizer: Option<&'static str>,
     /// The adapter implements `CountTokensProvider` for this deployment.
     pub count_tokens_native: bool,
+    /// The adapter encodes an assistant prefill for the protocols it serves, so that a stream cut
+    /// after some text can be continued on this deployment (D46); whether the model accepts one is
+    /// the catalog's `supports_assistant_prefill`.
+    pub assistant_prefill: bool,
 }
 
 /// A failed upstream attempt. `status` is kept beside `class` for the cooldown rules (§8.3).
@@ -364,6 +373,8 @@ pub struct Call<'a, Req> {
     pub cancel: CancellationToken,
     pub span: &'a tracing::Span,
     pub attempt_index: u16,
+    /// The caller's session id (never a generated one): it picks the pod of a K8s Service endpoint.
+    pub session_id: Option<&'a str>,
 }
 
 pub type CallResult<'a, R, C> = BoxFuture<'a, Result<Outcome<R, C>, UpstreamError>>;
@@ -371,6 +382,12 @@ pub type CallResult<'a, R, C> = BoxFuture<'a, Result<Outcome<R, C>, UpstreamErro
 pub trait Provider: Send + Sync {
     fn id(&self) -> ProviderId;
     fn capabilities(&self, d: &DeploymentView<'_>) -> Capabilities;
+
+    /// The HTTP statuses this adapter's contract declares as not billed when received before the
+    /// commit point (design §8.7.1 `ProvenZero`). A status outside the set cannot prove zero.
+    fn proven_zero_statuses(&self, _d: &DeploymentView<'_>) -> BTreeSet<u16> {
+        BTreeSet::new()
+    }
 }
 
 pub trait ChatProvider: Provider {
@@ -444,6 +461,646 @@ pub trait PriceLookup: Send + Sync {
     ) -> Option<Arc<CatalogEntry>>;
 }
 
+pub type ProviderFuture<'a, T> = BoxFuture<'a, Result<T, UpstreamError>>;
+
+/// A non-streaming call: the response with the usage the provider reported for it.
+pub type UnaryResult<'a, R> = ProviderFuture<'a, (R, Usage)>;
+
+/// The upstream id of a managed resource. It never reaches a log, a span, an error or `Debug`
+/// (the gateway hands clients its own id, §8.18.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderResourceRef(SecretValue);
+
+impl ProviderResourceRef {
+    pub fn new(id: impl Into<String>) -> ProviderResourceRef {
+        ProviderResourceRef(SecretValue::new(id))
+    }
+
+    pub fn expose(&self) -> &str {
+        self.0.expose()
+    }
+}
+
+/// The upstream reference of an asynchronous job, held under the same rules as
+/// [`ProviderResourceRef`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderJobRef(SecretValue);
+
+impl ProviderJobRef {
+    pub fn new(reference: impl Into<String>) -> ProviderJobRef {
+        ProviderJobRef(SecretValue::new(reference))
+    }
+
+    pub fn expose(&self) -> &str {
+        self.0.expose()
+    }
+}
+
+/// A resource the upstream created, with its upstream reference and the view it answered with.
+#[derive(Debug, Clone)]
+pub struct Created<V> {
+    pub reference: ProviderResourceRef,
+    pub view: V,
+}
+
+/// What a delete on one binding did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    Deleted,
+    /// The upstream no longer has the resource; the binding can be dropped all the same.
+    AlreadyGone,
+}
+
+/// One poll of an upstream job.
+#[derive(Debug, Clone)]
+pub enum JobPoll<S> {
+    Running(S),
+    Terminal(S, JobTerminal),
+    NotFound,
+}
+
+/// How an upstream job ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobTerminal {
+    Completed,
+    Failed,
+    Cancelled,
+    Expired,
+}
+
+/// The upstream's answer to a cancel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelAck {
+    Accepted,
+    AlreadyTerminal,
+}
+
+/// One file part of a multipart request; the body streams and is never buffered whole.
+pub struct UploadPart {
+    pub field: String,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub body: BoxStream<'static, Result<Bytes, std::io::Error>>,
+}
+
+impl fmt::Debug for UploadPart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UploadPart")
+            .field("field", &self.field)
+            .field("filename", &self.filename)
+            .field("content_type", &self.content_type)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A multipart request: the text fields as the protocol type, then the file parts.
+#[derive(Debug)]
+pub struct Upload<T> {
+    pub fields: T,
+    pub files: Vec<UploadPart>,
+}
+
+/// A content event of an image stream.
+#[derive(Debug, Clone)]
+pub enum ImageStreamEvent {
+    Partial(images::PartialImageEvent),
+    Completed(images::CompletedEvent),
+}
+
+/// The request that creates a video job: a new clip, or a remix of an existing one.
+#[derive(Debug, Clone)]
+pub enum VideoRequest {
+    Create(video::CreateRequest),
+    Remix {
+        source: ProviderResourceRef,
+        request: video::RemixRequest,
+    },
+}
+
+pub trait ImagesProvider: Provider {
+    fn generate<'a>(
+        &'a self,
+        call: Call<'a, images::GenerateRequest>,
+    ) -> CallResult<'a, images::Response, ImageStreamEvent>;
+
+    fn edit<'a>(
+        &'a self,
+        call: Call<'a, Upload<images::EditRequest>>,
+    ) -> CallResult<'a, images::Response, ImageStreamEvent>;
+
+    fn variation<'a>(
+        &'a self,
+        call: Call<'a, Upload<images::VariationRequest>>,
+    ) -> UnaryResult<'a, images::Response>;
+}
+
+pub trait AudioProvider: Provider {
+    fn transcribe<'a>(
+        &'a self,
+        call: Call<'a, Upload<audio::TranscriptionRequest>>,
+    ) -> CallResult<'a, audio::TranscriptionResponse, audio::TranscriptEvent>;
+
+    fn translate<'a>(
+        &'a self,
+        call: Call<'a, Upload<audio::TranslationRequest>>,
+    ) -> UnaryResult<'a, audio::TranscriptionResponse>;
+
+    /// The audio bytes: whole when the upstream answers with one body, chunks when it streams.
+    fn speech<'a>(&'a self, call: Call<'a, audio::SpeechRequest>) -> CallResult<'a, Bytes, Bytes>;
+}
+
+pub trait ModerationsProvider: Provider {
+    fn moderate<'a>(
+        &'a self,
+        call: Call<'a, moderations::Request>,
+    ) -> UnaryResult<'a, moderations::Response>;
+}
+
+pub trait RerankProvider: Provider {
+    fn rerank<'a>(&'a self, call: Call<'a, rerank::Request>) -> UnaryResult<'a, rerank::Response>;
+}
+
+pub trait OcrProvider: Provider {
+    fn ocr<'a>(&'a self, call: Call<'a, ocr::Request>) -> UnaryResult<'a, ocr::Response>;
+}
+
+pub trait GeminiGenerateProvider: Provider {
+    fn generate<'a>(
+        &'a self,
+        call: Call<'a, generate_content::Request>,
+    ) -> CallResult<'a, generate_content::Response, generate_content::Chunk>;
+}
+
+/// `POST /v1/responses/compact`, a per-deployment capability (§8.18.4.4).
+pub trait CompactProvider: Provider {
+    fn compact<'a>(
+        &'a self,
+        call: Call<'a, responses::CompactRequest>,
+    ) -> UnaryResult<'a, responses::CompactResponse>;
+}
+
+pub trait InteractionsProvider: Provider {
+    fn create<'a>(
+        &'a self,
+        call: Call<'a, interactions::CreateRequest>,
+    ) -> CallResult<'a, interactions::Interaction, interactions::StreamEvent>;
+
+    /// `background=true`: the upstream accepts the work and the gateway polls it.
+    fn submit<'a>(
+        &'a self,
+        call: Call<'a, interactions::CreateRequest>,
+    ) -> ProviderFuture<'a, ProviderJobRef>;
+
+    fn poll<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, JobPoll<interactions::Interaction>>;
+
+    fn cancel<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, CancelAck>;
+
+    /// The authoritative usage of a job that reached a terminal state.
+    fn finalize<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+        status: &'a interactions::Interaction,
+    ) -> ProviderFuture<'a, Usage>;
+
+    fn delete<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, DeleteOutcome>;
+}
+
+pub trait FilesProvider: Provider {
+    fn create_on<'a>(
+        &'a self,
+        call: Call<'a, Upload<files::CreateRequest>>,
+    ) -> ProviderFuture<'a, Created<files::File>>;
+
+    fn get_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        file: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, files::File>;
+
+    fn delete_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        file: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, DeleteOutcome>;
+
+    fn content_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        file: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, BoxStream<'static, Result<Bytes, UpstreamError>>>;
+}
+
+pub trait BatchesProvider: Provider {
+    fn submit<'a>(
+        &'a self,
+        call: Call<'a, batches::CreateRequest>,
+    ) -> ProviderFuture<'a, ProviderJobRef>;
+
+    fn poll<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, JobPoll<batches::Batch>>;
+
+    fn cancel<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, CancelAck>;
+
+    /// Reads the output and error files and sums the rows' usage.
+    fn finalize<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+        status: &'a batches::Batch,
+    ) -> ProviderFuture<'a, Usage>;
+}
+
+pub trait FineTuningProvider: Provider {
+    fn submit<'a>(
+        &'a self,
+        call: Call<'a, fine_tuning::CreateRequest>,
+    ) -> ProviderFuture<'a, ProviderJobRef>;
+
+    fn poll<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, JobPoll<fine_tuning::FineTuningJob>>;
+
+    fn cancel<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, CancelAck>;
+
+    fn finalize<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+        status: &'a fine_tuning::FineTuningJob,
+    ) -> ProviderFuture<'a, Usage>;
+}
+
+pub trait VideoProvider: Provider {
+    fn submit<'a>(&'a self, call: Call<'a, VideoRequest>) -> ProviderFuture<'a, ProviderJobRef>;
+
+    fn poll<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, JobPoll<video::Video>>;
+
+    fn cancel<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, CancelAck>;
+
+    fn finalize<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+        status: &'a video::Video,
+    ) -> ProviderFuture<'a, Usage>;
+
+    fn content_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, BoxStream<'static, Result<Bytes, UpstreamError>>>;
+}
+
+pub trait AssistantsProvider: Provider {
+    fn create_assistant_on<'a>(
+        &'a self,
+        call: Call<'a, assistants::CreateAssistantRequest>,
+    ) -> ProviderFuture<'a, Created<assistants::Assistant>>;
+
+    fn get_assistant_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        assistant: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, assistants::Assistant>;
+
+    fn delete_assistant_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        assistant: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, DeleteOutcome>;
+
+    fn create_thread_on<'a>(
+        &'a self,
+        call: Call<'a, assistants::CreateThreadRequest>,
+    ) -> ProviderFuture<'a, Created<assistants::Thread>>;
+
+    fn get_thread_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        thread: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, assistants::Thread>;
+
+    fn delete_thread_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        thread: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, DeleteOutcome>;
+
+    fn create_message_on<'a>(
+        &'a self,
+        thread: &'a ProviderResourceRef,
+        call: Call<'a, assistants::CreateMessageRequest>,
+    ) -> ProviderFuture<'a, Created<assistants::Message>>;
+
+    fn get_message_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        thread: &'a ProviderResourceRef,
+        message: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, assistants::Message>;
+
+    /// Starts a non-streaming run on `thread` (§8.18.3 D); a streamed run is a Call.
+    fn submit_run<'a>(
+        &'a self,
+        thread: &'a ProviderResourceRef,
+        call: Call<'a, assistants::CreateRunRequest>,
+    ) -> ProviderFuture<'a, ProviderJobRef>;
+
+    fn poll_run<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, JobPoll<assistants::Run>>;
+
+    fn cancel_run<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, CancelAck>;
+
+    fn finalize_run<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+        status: &'a assistants::Run,
+    ) -> ProviderFuture<'a, Usage>;
+}
+
+pub trait ContainersProvider: Provider {
+    fn create_on<'a>(
+        &'a self,
+        call: Call<'a, containers::CreateRequest>,
+    ) -> ProviderFuture<'a, Created<containers::Container>>;
+
+    fn get_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        container: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, containers::Container>;
+
+    fn delete_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        container: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, DeleteOutcome>;
+
+    fn create_file_on<'a>(
+        &'a self,
+        container: &'a ProviderResourceRef,
+        call: Call<'a, Upload<containers::CreateFileRequest>>,
+    ) -> ProviderFuture<'a, Created<containers::ContainerFile>>;
+
+    fn get_file_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        container: &'a ProviderResourceRef,
+        file: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, containers::ContainerFile>;
+
+    fn delete_file_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        container: &'a ProviderResourceRef,
+        file: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, DeleteOutcome>;
+}
+
+pub trait EvalsProvider: Provider {
+    fn create_on<'a>(
+        &'a self,
+        call: Call<'a, evals::CreateRequest>,
+    ) -> ProviderFuture<'a, Created<evals::Eval>>;
+
+    fn get_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        eval: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, evals::Eval>;
+
+    fn delete_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        eval: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, DeleteOutcome>;
+
+    fn submit_run<'a>(
+        &'a self,
+        eval: &'a ProviderResourceRef,
+        call: Call<'a, evals::CreateRunRequest>,
+    ) -> ProviderFuture<'a, ProviderJobRef>;
+
+    fn poll_run<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, JobPoll<evals::EvalRun>>;
+
+    fn cancel_run<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+    ) -> ProviderFuture<'a, CancelAck>;
+
+    fn finalize_run<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        job: &'a ProviderJobRef,
+        status: &'a evals::EvalRun,
+    ) -> ProviderFuture<'a, Usage>;
+}
+
+pub trait VectorStoresProvider: Provider {
+    fn create_on<'a>(
+        &'a self,
+        call: Call<'a, vector_stores::CreateRequest>,
+    ) -> ProviderFuture<'a, Created<vector_stores::VectorStore>>;
+
+    fn get_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        store: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, vector_stores::VectorStore>;
+
+    fn update_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        store: &'a ProviderResourceRef,
+        request: &'a vector_stores::UpdateRequest,
+    ) -> ProviderFuture<'a, vector_stores::VectorStore>;
+
+    fn delete_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        store: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, DeleteOutcome>;
+
+    fn create_file_on<'a>(
+        &'a self,
+        store: &'a ProviderResourceRef,
+        call: Call<'a, vector_stores::CreateFileRequest>,
+    ) -> ProviderFuture<'a, Created<vector_stores::VectorStoreFile>>;
+
+    fn get_file_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        store: &'a ProviderResourceRef,
+        file: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, vector_stores::VectorStoreFile>;
+
+    fn delete_file_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        store: &'a ProviderResourceRef,
+        file: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, DeleteOutcome>;
+}
+
+pub trait SkillsProvider: Provider {
+    fn create_on<'a>(
+        &'a self,
+        call: Call<'a, Upload<skills::CreateRequest>>,
+    ) -> ProviderFuture<'a, Created<skills::Skill>>;
+
+    fn get_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        skill: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, skills::Skill>;
+
+    fn delete_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        skill: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, DeleteOutcome>;
+}
+
+/// The ports of the endpoint families beyond chat, messages, responses, completions and
+/// embeddings. A deployment whose adapter holds `None` for a family cannot serve it, and is
+/// dropped at candidate filtering (§8.18.2).
+#[derive(Clone, Default)]
+pub struct FamilyPorts {
+    pub images: Option<Arc<dyn ImagesProvider>>,
+    pub audio: Option<Arc<dyn AudioProvider>>,
+    pub moderations: Option<Arc<dyn ModerationsProvider>>,
+    pub rerank: Option<Arc<dyn RerankProvider>>,
+    pub ocr: Option<Arc<dyn OcrProvider>>,
+    pub video: Option<Arc<dyn VideoProvider>>,
+    pub realtime: Option<Arc<dyn RealtimeProvider>>,
+    pub files: Option<Arc<dyn FilesProvider>>,
+    pub batches: Option<Arc<dyn BatchesProvider>>,
+    pub fine_tuning: Option<Arc<dyn FineTuningProvider>>,
+    pub assistants: Option<Arc<dyn AssistantsProvider>>,
+    pub containers: Option<Arc<dyn ContainersProvider>>,
+    pub evals: Option<Arc<dyn EvalsProvider>>,
+    pub vector_stores: Option<Arc<dyn VectorStoresProvider>>,
+    pub skills: Option<Arc<dyn SkillsProvider>>,
+    pub interactions: Option<Arc<dyn InteractionsProvider>>,
+    pub gemini_generate: Option<Arc<dyn GeminiGenerateProvider>>,
+    pub compact: Option<Arc<dyn CompactProvider>>,
+}
+
+impl FamilyPorts {
+    fn port_ids(&self) -> impl Iterator<Item = ProviderId> {
+        [
+            self.images.as_ref().map(|p| p.id()),
+            self.audio.as_ref().map(|p| p.id()),
+            self.moderations.as_ref().map(|p| p.id()),
+            self.rerank.as_ref().map(|p| p.id()),
+            self.ocr.as_ref().map(|p| p.id()),
+            self.video.as_ref().map(|p| p.id()),
+            self.realtime.as_ref().map(|p| p.id()),
+            self.files.as_ref().map(|p| p.id()),
+            self.batches.as_ref().map(|p| p.id()),
+            self.fine_tuning.as_ref().map(|p| p.id()),
+            self.assistants.as_ref().map(|p| p.id()),
+            self.containers.as_ref().map(|p| p.id()),
+            self.evals.as_ref().map(|p| p.id()),
+            self.vector_stores.as_ref().map(|p| p.id()),
+            self.skills.as_ref().map(|p| p.id()),
+            self.interactions.as_ref().map(|p| p.id()),
+            self.gemini_generate.as_ref().map(|p| p.id()),
+            self.compact.as_ref().map(|p| p.id()),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
 /// Every port one adapter implements; `bound` is mandatory.
 #[derive(Clone)]
 pub struct ProviderPorts {
@@ -454,6 +1111,7 @@ pub struct ProviderPorts {
     pub embeddings: Option<Arc<dyn EmbeddingsProvider>>,
     pub count_tokens: Option<Arc<dyn CountTokensProvider>>,
     pub models: Option<Arc<dyn ModelListingProvider>>,
+    pub families: FamilyPorts,
     pub bound: Arc<dyn CostBoundProvider>,
 }
 
@@ -476,6 +1134,7 @@ impl ProviderPorts {
         ]
         .into_iter()
         .flatten()
+        .chain(self.families.port_ids())
     }
 }
 

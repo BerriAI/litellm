@@ -13,6 +13,7 @@ use litellm_domain::ids::{
     UserId,
 };
 use litellm_domain::limits::LimitPolicy;
+use litellm_domain::responses::StorePolicy;
 use litellm_domain::router::policy::{DeploymentParams, Endpoint, RoutingPolicy};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -154,6 +155,8 @@ pub struct TeamRow {
     pub priority_class: Option<String>,
     /// Share of the PTU capacity one request may estimate, in (0, 1].
     pub ptu_share: Option<Decimal>,
+    /// The team's retention control for stored Responses (§8.15); `honor` when none is set.
+    pub store_policy: StorePolicy,
     /// The organization's `org-system` team (D30).
     pub is_system: bool,
 }
@@ -283,6 +286,8 @@ pub struct GlobalConfig {
     pub credentials: Vec<CredentialRow>,
     pub active_catalog: Option<CatalogVersionMeta>,
     pub kek: Option<KekState>,
+    /// The newest price-override revision; an operation is priced under it (§8.8).
+    pub overrides_revision: u64,
 }
 
 /// Configuration of one organization.

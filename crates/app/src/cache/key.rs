@@ -1,15 +1,20 @@
-//! The canonical cache key (design §8.5): a digest over the team, protocol, model group,
-//! captured model, routing and plugin-policy versions and the normalized request.
+//! The canonical cache key (design §8.5): a digest over the key format version, the team,
+//! protocol, model group, captured model, routing and plugin-policy versions, the plugin
+//! influence, the result-affecting request controls and the normalized request body.
 
-use litellm_domain::ids::{ModelGroupId, TeamId};
 use litellm_ports::cache::CacheKey;
 use litellm_ports::provider::Protocol;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-/// Request fields that shape only how the answer is delivered or who asked, never the answer.
-/// A plugin whose result depends on `user` carries that influence in `normalized` under its own
-/// name instead.
+use super::{CacheRequest, KeyedControls};
+use litellm_domain::ids::TeamId;
+
+/// Bumped whenever the preimage layout changes, so old digests are never reused.
+const FORMAT_VERSION: u32 = 1;
+
+/// Body fields that shape only how the answer is delivered or who asked. `litellm` is removed
+/// whole: its result-affecting parts travel in [`KeyedControls`], never inside the body.
 const DELIVERY_FIELDS: [&str; 4] = ["stream", "stream_options", "litellm", "user"];
 
 fn protocol_tag(protocol: Protocol) -> &'static str {
@@ -56,7 +61,7 @@ fn canonical(value: &Value, out: &mut String) {
     }
 }
 
-/// The request without its delivery fields.
+/// The request body without its delivery fields.
 fn result_shaping(normalized: &Value) -> Value {
     match normalized {
         Value::Object(map) => Value::Object(
@@ -69,26 +74,49 @@ fn result_shaping(normalized: &Value) -> Value {
     }
 }
 
+fn sorted(items: &[String]) -> Vec<&str> {
+    let mut sorted: Vec<&str> = items.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted
+}
+
+fn controls_value(c: &KeyedControls) -> Value {
+    json!({
+        "drop_params": c.drop_params,
+        "drop": sorted(&c.drop),
+        "upstream_headers": c.upstream_headers,
+        "response": c.response,
+        "search_tool": c.search_tool,
+        "deployment_id": c.deployment_id.map(|id| id.to_string()),
+        "region": c.region,
+        "tags": sorted(&c.tags),
+        "fallbacks": c
+            .fallbacks
+            .iter()
+            .map(|(name, groups)| (name.clone(), groups.iter().map(ToString::to_string).collect::<Vec<_>>()))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        "semantic_filter": c.semantic_filter,
+        "min_quality_tier": c.min_quality_tier,
+    })
+}
+
 /// The key of a request in the namespace of `team`. Everything that can change the cached result
 /// is part of the digest, so two requests share an entry only when they would get the same
-/// answer from the same configuration.
-pub fn cache_key(
-    team: TeamId,
-    protocol: Protocol,
-    group: ModelGroupId,
-    captured: Option<&str>,
-    routing_version: u64,
-    plugin_policy_version: u64,
-    normalized: &Value,
-) -> CacheKey {
-    let identity = serde_json::json!({
+/// answer from the same configuration. Request credentials are never part of it: a request that
+/// carries its own bypasses the cache.
+pub fn cache_key(team: TeamId, req: &CacheRequest<'_>) -> CacheKey {
+    let identity = json!({
+        "v": FORMAT_VERSION,
         "team": team.to_string(),
-        "protocol": protocol_tag(protocol),
-        "group": group.to_string(),
-        "captured": captured,
-        "routing_version": routing_version,
-        "plugin_policy_version": plugin_policy_version,
-        "request": result_shaping(normalized),
+        "protocol": protocol_tag(req.protocol),
+        "group": req.group.to_string(),
+        "captured": req.captured,
+        "routing_version": req.routing_version,
+        "plugin_policy_version": req.plugin_policy_version,
+        "plugin_influence": req.plugin_influence,
+        "controls": controls_value(req.controls),
+        "request": result_shaping(req.normalized),
     });
     let mut text = String::new();
     canonical(&identity, &mut text);

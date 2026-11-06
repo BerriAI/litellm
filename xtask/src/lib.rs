@@ -9,6 +9,7 @@ pub mod db;
 pub mod deps;
 pub mod k6_quantiles;
 pub mod license_keys;
+pub mod replay;
 pub mod repo;
 pub mod ttfb_probe;
 pub mod zero_python;
@@ -61,4 +62,7 @@ pub enum XtaskError {
     /// A benchmark tool received invalid input or its measurement failed.
     #[error("benchmark tool error: {0}")]
     Bench(String),
+    /// Invalid replay-import or replay-scan input.
+    #[error("replay error: {0}")]
+    Replay(String),
 }

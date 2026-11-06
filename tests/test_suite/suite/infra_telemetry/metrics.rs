@@ -1,0 +1,469 @@
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use litellm_domain::ids::OrgId;
+use litellm_infra_telemetry::metrics::MetricsRegistry;
+use litellm_ports::provider::Protocol;
+use litellm_ports::telemetry::{
+    Metrics, RequestLabels, RequestOutcome, RoutingEvent, StatusClass, Surface,
+};
+use rust_decimal::Decimal;
+use ulid::Ulid;
+
+fn labels(org: Option<OrgId>) -> RequestLabels {
+    RequestLabels {
+        org,
+        model_group: "gpt-4o".to_owned(),
+        provider: "openai".to_owned(),
+        surface: Surface::Call(Protocol::Chat),
+    }
+}
+
+fn outcome(status_class: StatusClass) -> RequestOutcome {
+    RequestOutcome {
+        status_class,
+        e2e: Duration::from_millis(5),
+        upstream: None,
+        ttft: None,
+        overhead: Duration::ZERO,
+        tokens_in: 1,
+        tokens_out: 2,
+        cost: Decimal::ZERO,
+    }
+}
+
+const GLOBAL: &str = r#"model_group="gpt-4o",org="global",protocol="chat",provider="openai""#;
+const SERIES: &str = r#"{model_group="gpt-4o",protocol="chat",provider="openai"}"#;
+
+#[test]
+fn request_counter_increments() {
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    registry.request(&labels(None), &outcome(StatusClass::Success));
+    registry.request(&labels(None), &outcome(StatusClass::Success));
+    let text = registry.render();
+    assert!(
+        text.contains(&format!(
+            r#"litellm_requests_total{{{GLOBAL},status_class="2xx"}} 2"#
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("litellm_request_failures_total{"), "{text}");
+}
+
+#[test]
+fn failures_count_only_error_classes() {
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    registry.request(&labels(None), &outcome(StatusClass::ServerError));
+    registry.request(&labels(None), &outcome(StatusClass::ClientError));
+    registry.request(&labels(None), &outcome(StatusClass::Success));
+    let text = registry.render();
+    for class in ["5xx", "4xx"] {
+        assert!(
+            text.contains(&format!(
+                r#"litellm_request_failures_total{{{GLOBAL},status_class="{class}"}} 1"#
+            )),
+            "{text}"
+        );
+    }
+    assert!(
+        !text.contains(&format!(
+            r#"litellm_request_failures_total{{{GLOBAL},status_class="2xx"}}"#
+        )),
+        "{text}"
+    );
+}
+
+#[test]
+fn private_resources_fold_to_org_private() {
+    let listed = OrgId::new(Ulid::new());
+    let other = OrgId::new(Ulid::new());
+    let registry = MetricsRegistry::new(BTreeSet::from([listed])).unwrap();
+    registry.request(&labels(Some(listed)), &outcome(StatusClass::Success));
+    registry.request(&labels(Some(other)), &outcome(StatusClass::Success));
+    registry.routing(&labels(Some(other)), RoutingEvent::Fallback);
+    registry.cache(&labels(Some(other)), true);
+    let text = registry.render();
+    assert!(
+        text.contains(&format!(
+            r#"model_group="gpt-4o",org="{listed}",protocol="chat",provider="openai",status_class="2xx"}} 1"#
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            r#"litellm_requests_total{model_group="org_private",org="other",protocol="chat",provider="org_private",status_class="2xx"} 1"#
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            r#"litellm_fallbacks_total{model_group="org_private",protocol="chat",provider="org_private"} 1"#
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            r#"litellm_cache_hits_total{model_group="org_private",protocol="chat",provider="org_private"} 1"#
+        ),
+        "{text}"
+    );
+    assert!(!text.contains(&other.to_string()), "{text}");
+}
+
+#[test]
+fn no_tenant_labels_by_default() {
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    let org = Some(OrgId::new(Ulid::new()));
+    let served = RequestOutcome {
+        upstream: Some(Duration::from_millis(3)),
+        ttft: Some(Duration::from_millis(1)),
+        cost: Decimal::ONE,
+        ..outcome(StatusClass::Success)
+    };
+    registry.request(&labels(org), &served);
+    registry.request(&labels(None), &served);
+    registry.routing(&labels(org), RoutingEvent::AffinityMiss);
+    registry.cache(&labels(org), false);
+    registry.bridge_lossy("b1", "metadata");
+    registry.control_rejected("mock");
+    let text = registry.render();
+    let allowed: BTreeSet<&str> = [
+        "org",
+        "model_group",
+        "provider",
+        "protocol",
+        "status_class",
+        "direction",
+        "bridge",
+        "field",
+        "control",
+        "le",
+    ]
+    .into();
+    let used: BTreeSet<&str> = text
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once('{')?.1.split_once('}'))
+        .flat_map(|(inside, _)| inside.split(',').filter_map(|pair| pair.split_once('=')))
+        .map(|(name, _)| name)
+        .collect();
+    assert!(used.is_subset(&allowed), "{used:?} in {text}");
+    assert!(
+        !text.contains("team") && !text.contains("request_id"),
+        "{text}"
+    );
+}
+
+#[test]
+fn only_a_whitelisted_org_is_named() {
+    let listed = OrgId::new(Ulid::new());
+    let other = OrgId::new(Ulid::new());
+    let registry = MetricsRegistry::new(BTreeSet::from([listed])).unwrap();
+    registry.request(&labels(Some(listed)), &outcome(StatusClass::Success));
+    registry.request(&labels(Some(other)), &outcome(StatusClass::Success));
+    registry.request(&labels(None), &outcome(StatusClass::Success));
+    let text = registry.render();
+    assert!(text.contains(&format!(r#"org="{listed}""#)), "{text}");
+    assert!(text.contains(r#"org="other""#), "{text}");
+    assert!(text.contains(r#"org="global""#), "{text}");
+    assert!(!text.contains(&other.to_string()), "{text}");
+}
+
+#[test]
+fn durations_tokens_and_spend_are_recorded_from_the_outcome() {
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    registry.request(
+        &labels(None),
+        &RequestOutcome {
+            e2e: Duration::from_millis(400),
+            upstream: Some(Duration::from_millis(300)),
+            ttft: Some(Duration::from_millis(100)),
+            overhead: Duration::from_millis(100),
+            tokens_in: 7,
+            tokens_out: 11,
+            cost: Decimal::new(25, 2),
+            ..outcome(StatusClass::Success)
+        },
+    );
+    let text = registry.render();
+    for histogram in [
+        "litellm_request_duration_seconds",
+        "litellm_upstream_duration_seconds",
+        "litellm_ttft_seconds",
+        "litellm_gateway_overhead_seconds",
+    ] {
+        assert!(
+            text.contains(&format!("{histogram}_count{SERIES} 1")),
+            "{histogram}: {text}"
+        );
+    }
+    assert!(
+        text.contains(&format!(
+            r#"litellm_request_duration_seconds_sum{SERIES} 0.4"#
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            r#"litellm_ttft_seconds_bucket{model_group="gpt-4o",protocol="chat",provider="openai",le="0.1"} 1"#
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            r#"litellm_tokens_total{{direction="input",{}}} 7"#,
+            GLOBAL.replace(r#"org="global","#, "")
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            r#"litellm_tokens_total{{direction="output",{}}} 11"#,
+            GLOBAL.replace(r#"org="global","#, "")
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("litellm_spend_total{SERIES} 0.25")),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_stage_the_request_never_had_is_not_observed() {
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    registry.request(&labels(None), &outcome(StatusClass::Success));
+    let text = registry.render();
+    assert!(
+        !text.contains("litellm_upstream_duration_seconds_count"),
+        "{text}"
+    );
+    assert!(!text.contains("litellm_ttft_seconds_count"), "{text}");
+    assert!(
+        text.contains(&format!("litellm_gateway_overhead_seconds_count{SERIES} 1")),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_negative_cost_never_lowers_the_spend_counter() {
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    registry.request(
+        &labels(None),
+        &RequestOutcome {
+            cost: Decimal::new(-5, 0),
+            ..outcome(StatusClass::Success)
+        },
+    );
+    let text = registry.render();
+    assert!(
+        text.contains(&format!("litellm_spend_total{SERIES} 0")),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_token_count_has_its_own_protocol_label() {
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    let counted = RequestLabels {
+        surface: Surface::CountTokens,
+        ..labels(None)
+    };
+    registry.request(&counted, &outcome(StatusClass::Success));
+    registry.request(&labels(None), &outcome(StatusClass::Success));
+    let text = registry.render();
+    assert!(
+        text.contains(
+            r#"litellm_requests_total{model_group="gpt-4o",org="global",protocol="count_tokens",provider="openai",status_class="2xx"} 1"#
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            r#"litellm_requests_total{{{GLOBAL},status_class="2xx"}} 1"#
+        )),
+        "{text}"
+    );
+}
+
+#[test]
+fn every_routing_event_has_its_own_counter() {
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    let events = [
+        (RoutingEvent::Fallback, "litellm_fallbacks_total"),
+        (RoutingEvent::AffinityHit, "litellm_affinity_hits_total"),
+        (RoutingEvent::AffinityMiss, "litellm_affinity_misses_total"),
+        (
+            RoutingEvent::ProvenanceInvalid,
+            "litellm_continuity_provenance_invalid_total",
+        ),
+    ];
+    for (event, _) in events {
+        registry.routing(&labels(None), event);
+    }
+    registry.routing(&labels(None), RoutingEvent::Fallback);
+    let text = registry.render();
+    for (event, name) in events {
+        let expected = if event == RoutingEvent::Fallback {
+            2
+        } else {
+            1
+        };
+        assert!(
+            text.contains(&format!("{name}{SERIES} {expected}")),
+            "{name}: {text}"
+        );
+    }
+}
+
+#[test]
+fn bridge_lossy_counter_increments() {
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    registry.bridge_lossy("b1", "top_k");
+    registry.bridge_lossy("b1", "top_k");
+    registry.bridge_lossy("b3", "cache_control");
+    let text = registry.render();
+    assert!(
+        text.contains(r#"litellm_bridge_lossy_total{bridge="b1",field="top_k"} 2"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#"litellm_bridge_lossy_total{bridge="b3",field="cache_control"} 1"#),
+        "{text}"
+    );
+}
+
+#[test]
+fn control_rejections_and_cache_lookups_are_counted() {
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    registry.control_rejected("mock");
+    registry.cache(&labels(None), true);
+    registry.cache(&labels(None), false);
+    registry.cache(&labels(None), false);
+    let text = registry.render();
+    assert!(
+        text.contains(r#"litellm_request_control_rejected_total{control="mock"} 1"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("litellm_cache_hits_total{SERIES} 1")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("litellm_cache_misses_total{SERIES} 2")),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_cancelled_request_is_counted_but_is_not_a_failure() {
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    registry.request(&labels(None), &outcome(StatusClass::Cancelled));
+    let text = registry.render();
+    assert!(
+        text.contains(&format!(
+            r#"litellm_requests_total{{{GLOBAL},status_class="cancelled"}} 1"#
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("litellm_request_failures_total{"), "{text}");
+}
+
+#[derive(Clone, Default)]
+struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+
+#[test]
+fn a_clamped_negative_cost_is_warned_once_per_window_without_tenant_data() {
+    let logs = LogBuf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = litellm_test_suite::spans::set_thread_default(subscriber);
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    let tenant = Some(OrgId::new(Ulid::new()));
+    let negative = RequestOutcome {
+        cost: Decimal::new(-5, 0),
+        ..outcome(StatusClass::Success)
+    };
+    for _ in 0..3 {
+        registry.request(&labels(tenant), &negative);
+    }
+    let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        text.matches("metrics_negative_cost_clamped").count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        !text.contains("gpt-4o") && !text.contains("openai"),
+        "{text}"
+    );
+}
+
+#[test]
+fn every_protocol_has_its_own_label() {
+    let registry = MetricsRegistry::new(BTreeSet::new()).unwrap();
+    let protocols = [
+        (Protocol::Chat, "chat"),
+        (Protocol::Messages, "messages"),
+        (Protocol::Responses, "responses"),
+        (Protocol::TextCompletion, "text_completion"),
+        (Protocol::GenerateContent, "generate_content"),
+        (Protocol::Interactions, "interactions"),
+        (Protocol::A2a, "a2a"),
+        (Protocol::Embeddings, "embeddings"),
+    ];
+    for (protocol, _) in protocols {
+        let labels = RequestLabels {
+            surface: Surface::Call(protocol),
+            ..labels(None)
+        };
+        registry.request(&labels, &outcome(StatusClass::Success));
+    }
+    let text = registry.render();
+    for (_, label) in protocols {
+        assert!(
+            text.contains(&format!(
+                r#"litellm_requests_total{{model_group="gpt-4o",org="global",protocol="{label}",provider="openai",status_class="2xx"}} 1"#
+            )),
+            "{label}: {text}"
+        );
+    }
+}
+
+#[test]
+fn status_classes_follow_the_http_status() {
+    let cases = [
+        (200, StatusClass::Success, "2xx"),
+        (399, StatusClass::Success, "2xx"),
+        (400, StatusClass::ClientError, "4xx"),
+        (499, StatusClass::ClientError, "4xx"),
+        (500, StatusClass::ServerError, "5xx"),
+        (599, StatusClass::ServerError, "5xx"),
+    ];
+    for (status, class, label) in cases {
+        assert_eq!(StatusClass::of(status), class, "{status}");
+        assert_eq!(class.label(), label);
+    }
+    assert_eq!(StatusClass::Cancelled.label(), "cancelled");
+}

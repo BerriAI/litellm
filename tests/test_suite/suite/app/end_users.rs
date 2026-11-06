@@ -78,6 +78,7 @@ async fn env(case: &str, admission: u32) -> Env {
         },
         acquire_timeout: Duration::from_secs(30),
         analytics_statement_timeout: Duration::from_secs(30),
+        admission_statement_timeout: Duration::from_secs(30),
         application_name: "litellm-test-end-users".to_owned(),
         close_timeout: Duration::from_secs(30),
     })
@@ -227,6 +228,7 @@ fn admission(
     let effective = effective_policy(end_user, &org.org);
     let budget = effective.policy.and_then(|p| p.budget).unwrap();
     AdmissionBatch {
+        effects: Vec::new(),
         request_id: request,
         anchor: PeriodAnchor::Transaction,
         attribution: Attribution {

@@ -23,6 +23,8 @@ pub mod logins;
 pub mod models;
 pub mod partitions;
 pub mod pools;
+pub mod pricing;
+pub mod responses;
 pub mod revision;
 pub mod schema;
 pub mod scim;

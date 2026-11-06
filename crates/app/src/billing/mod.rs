@@ -26,8 +26,8 @@ use litellm_domain::money::Money;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::{
-    AdmissionBatch, Attribution, BillingError, BillingRepo, BudgetScope, OperationSpec,
-    PeriodAnchor, SettleItem, SettleOutcome,
+    AdmissionBatch, AdmitEffect, Attribution, BillingError, BillingRepo, BudgetScope, EventMeta,
+    OperationSpec, PeriodAnchor, SettleItem, SettleOutcome,
 };
 
 use crate::auth::Principal;
@@ -43,13 +43,14 @@ pub fn settlement_basis_for(end: CallEnd) -> SettlementBasis {
 /// scope with a budget (with its policy version, D5), and `ops`. All operations of a request are
 /// admitted together at its first admission (§4.2 step 5), whose transaction time anchors the
 /// budget period; a batch of later attempts only (`attempt_index > 0`) takes the root's anchor
-/// (D6). `None` for no operations.
+/// (D6). `effects` ride in the same transaction (design §8.15). `None` for no operations.
 pub fn to_port_batch(
     p: &Principal,
     end_user: Option<EndUserId>,
     tags: Vec<(TagId, String)>,
     scopes: &[EffectiveScope],
     ops: Vec<OperationSpec>,
+    effects: Vec<AdmitEffect>,
 ) -> Option<AdmissionBatch> {
     let request_id = ops.first()?.key.request_id;
     let anchor = if ops.iter().any(|op| op.key.attempt_index == 0) {
@@ -82,6 +83,7 @@ pub fn to_port_batch(
         },
         budgets,
         ops,
+        effects,
     })
 }
 
@@ -128,6 +130,7 @@ pub fn settle_item_for_end(
         usage_detail: detail,
         cost,
         evidence: None,
+        meta: EventMeta::default(),
     })
 }
 
@@ -156,6 +159,36 @@ pub fn settle_item_cache_hit(
         usage_detail: detail,
         cost: zero_cost(pricing),
         evidence: None,
+        meta: EventMeta::default(),
+    })
+}
+
+/// The settlement item of a mock response (A.3.13.6): no upstream call was made, so the reserved
+/// operation settles at amount 0 by the same transition as a cache hit (`CacheHitSettle`), and
+/// its usage event is not marked as a cache hit.
+pub fn settle_item_mock(
+    op: OperationId,
+    detail: UsageDetail,
+    pricing: &Pricing<'_>,
+) -> Result<SettleItem, BillingError> {
+    if !matches!(
+        detail,
+        UsageDetail::Llm {
+            cache_hit: false,
+            ..
+        }
+    ) {
+        return Err(BillingError::InvalidBatch(
+            "a mock settles as a model call that is not a cache hit",
+        ));
+    }
+    Ok(SettleItem {
+        op,
+        event: BillingEvent::CacheHitSettle,
+        usage_detail: detail,
+        cost: zero_cost(pricing),
+        evidence: None,
+        meta: EventMeta::default(),
     })
 }
 
@@ -183,6 +216,7 @@ pub fn settle_item_partial(
         usage_detail: detail,
         cost,
         evidence: Some(evidence),
+        meta: EventMeta::default(),
     })
 }
 
@@ -287,6 +321,7 @@ fn with_usage(detail: UsageDetail, usage: Usage) -> Result<UsageDetail, BillingE
             served_group,
             deployment,
             provider,
+            captured_model,
             cache_hit,
             ..
         } => Ok(UsageDetail::Llm {
@@ -294,6 +329,7 @@ fn with_usage(detail: UsageDetail, usage: Usage) -> Result<UsageDetail, BillingE
             served_group,
             deployment,
             provider,
+            captured_model,
             usage,
             cache_hit,
         }),

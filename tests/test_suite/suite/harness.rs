@@ -1,4 +1,5 @@
 mod faults;
+mod replay;
 
 use litellm_test_suite::{env::TestEnv, live, pg::TestDb, redis::TestRedis};
 use xtask::db::{DbKind, assert_owned_name, owned_db_name};

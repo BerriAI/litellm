@@ -7,7 +7,9 @@ use std::future::Future;
 use std::num::NonZeroU32;
 
 use bytes::Bytes;
-use litellm_domain::ids::TeamId;
+use futures_util::future::BoxFuture;
+use litellm_domain::cache::RetentionLimits;
+use litellm_domain::ids::{OrgId, TeamId};
 
 /// Where an entry lives: the team namespace plus the digest of the canonical request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -63,4 +65,21 @@ pub trait CacheStore: Send + Sync {
 
     /// Removes the entry at `k`; absent is not an error.
     fn delete(&self, k: &CacheKey) -> impl Future<Output = Result<(), CacheError>> + Send;
+}
+
+/// Why the retention limits of a team could not be read.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RetentionError {
+    #[error("retention limits unavailable")]
+    Unavailable,
+}
+
+/// Where the retention limits of an organization and a team come from (§8.5). Asked when an
+/// entry is written, never when one is read.
+pub trait RetentionSource: Send + Sync {
+    fn limits<'a>(
+        &'a self,
+        org: OrgId,
+        team: TeamId,
+    ) -> BoxFuture<'a, Result<RetentionLimits, RetentionError>>;
 }

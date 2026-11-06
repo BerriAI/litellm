@@ -19,6 +19,7 @@ use url::{Host, Url};
 use crate::error::{HttpError, PolicyViolation, chain_message, from_reqwest};
 use crate::k8s::{HickoryResolver, K8sDiscovery, PinnedResolver};
 use crate::policy::UrlPolicy;
+use crate::record::{AttemptRecording, FrameRecorder, record_failure, tee_frames};
 use crate::resolver::{NameResolver, PolicyResolver, SystemResolver};
 
 /// Settings shared by every pooled client.
@@ -473,6 +474,24 @@ impl OutboundClient {
     /// Sends `req` after the URL policy and origin binding pass. Redirects are returned to the
     /// caller, never followed.
     pub async fn send(&self, req: http::Request<Bytes>) -> Result<OutboundResponse, HttpError> {
+        self.dispatch(req, None).await
+    }
+
+    /// Like `send`, and writes the exchange (redacted request, response head, body frames) into
+    /// the recording. A recording failure fails the send.
+    pub async fn send_recorded(
+        &self,
+        req: http::Request<Bytes>,
+        recording: AttemptRecording,
+    ) -> Result<OutboundResponse, HttpError> {
+        self.dispatch(req, Some(recording)).await
+    }
+
+    async fn dispatch(
+        &self,
+        req: http::Request<Bytes>,
+        recording: Option<AttemptRecording>,
+    ) -> Result<OutboundResponse, HttpError> {
         // The Host header must follow the checked URL; its value is not echoed.
         if req.headers().contains_key(http::header::HOST) {
             return Err(HttpError::Request(
@@ -492,11 +511,36 @@ impl OutboundClient {
                 });
             }
         }
-        let response = self.inner.execute(req).await.map_err(from_reqwest)?;
+        let captured = recording.as_ref().map(|recording| {
+            let body = req
+                .body()
+                .and_then(reqwest::Body::as_bytes)
+                .unwrap_or_default();
+            recording.request(req.method(), req.url(), req.headers(), body)
+        });
+        let response = match self.inner.execute(req).await {
+            Ok(response) => response,
+            Err(err) => {
+                if let Some((recording, captured)) = recording.zip(captured) {
+                    recording
+                        .no_response(captured)
+                        .map_err(|e| record_failure(&e))?;
+                }
+                return Err(from_reqwest(err));
+            }
+        };
+        let frames = recording
+            .zip(captured)
+            .map(|(recording, captured)| {
+                recording.response_head(captured, response.status(), response.headers())
+            })
+            .transpose()
+            .map_err(|e| record_failure(&e))?;
         Ok(OutboundResponse {
             status: response.status(),
             headers: response.headers().clone(),
             body: response,
+            frames,
         })
     }
 }
@@ -508,6 +552,7 @@ pub struct OutboundResponse {
     /// Response headers.
     pub headers: http::HeaderMap,
     body: reqwest::Response,
+    frames: Option<FrameRecorder>,
 }
 
 // Manual: `reqwest::Response`'s Debug prints the request URL; header values may echo it.
@@ -523,7 +568,7 @@ impl fmt::Debug for OutboundResponse {
 impl OutboundResponse {
     /// The body as chunks in arrival order; a transport failure mid-body is the last item.
     pub fn into_stream(self) -> impl Stream<Item = Result<Bytes, HttpError>> + Send {
-        crate::stream::body_chunks(self.body)
+        tee_frames(crate::stream::body_chunks(self.body), self.frames)
     }
 
     /// Reads the whole body, failing once it exceeds `max` bytes.
@@ -539,7 +584,13 @@ impl OutboundResponse {
             if buf.len().saturating_add(chunk.len()) > max {
                 return Err(too_large);
             }
+            if let Some(frames) = self.frames.as_mut() {
+                frames.push(&chunk);
+            }
             buf.extend_from_slice(&chunk);
+        }
+        if let Some(frames) = self.frames.take() {
+            frames.finish().map_err(|e| record_failure(&e))?;
         }
         Ok(buf.freeze())
     }
