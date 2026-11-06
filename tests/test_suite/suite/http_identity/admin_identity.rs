@@ -48,8 +48,8 @@ use super::{BASE_URL, Base, PASSWORD, Req, audit, body_bytes, body_json, cookie_
 use crate::support::bounded;
 
 pub(super) const MASTER: &str = "master-break-glass-test-key-000000001";
-const ADMIN_EMAIL: &str = "first-admin@example.test";
-const ADMIN_PASSWORD: &str = "initial-admin-password";
+pub(super) const ADMIN_EMAIL: &str = "first-admin@example.test";
+pub(super) const ADMIN_PASSWORD: &str = "initial-admin-password";
 const SESSION_COOKIE: &str = "__Host-litellm_session";
 
 /// The services of `/admin/v1` over one test database, behind the routes of `/auth/v1` that sign

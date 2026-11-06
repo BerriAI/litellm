@@ -20,8 +20,9 @@ use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use ulid::Ulid;
 
-use super::{BASE_URL, Base, Req, body_json, edge, header};
+use super::{BASE_URL, Base, Req, body_bytes, body_json, edge, header};
 use crate::support::bounded;
+use crate::support::scim_replay::{self, ScimTransport, batches};
 
 const SCIM_JSON: &str = "application/scim+json";
 const ERROR_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:Error";
@@ -416,4 +417,41 @@ async fn token_failures_are_counted_with_the_configured_login_throttle() {
         }
     })
     .await;
+}
+
+impl ScimTransport for Rig {
+    async fn send(&self, method: &str, path: &str, body: Option<&Value>) -> scim_replay::Reply {
+        let method = Method::from_bytes(method.as_bytes()).unwrap();
+        let resp = self.call(method, &format!("/scim/v2{path}"), body).await;
+        let status = resp.status().as_u16();
+        let bytes = body_bytes(resp).await;
+        scim_replay::Reply {
+            status,
+            body: (!bytes.is_empty()).then(|| serde_json::from_slice(&bytes).unwrap()),
+        }
+    }
+}
+
+/// Replays the sample and the checked-in recording of `vendor` over HTTP against a platform
+/// SCIM provider (plan E-T28-3; live register G12).
+async fn replay_over_http(vendor: &str, case: &str) {
+    let batches = batches(vendor);
+    assert!(!batches.is_empty(), "{vendor} has no batch to replay");
+    for (n, batch) in batches.iter().enumerate() {
+        let rig = Rig::new(&format!("{case}_{n}"), json!({})).await;
+        let replayed = scim_replay::replay(&rig, batch).await;
+        assert_eq!(replayed, batch.exchanges.len());
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn recorded_okta_requests_replay() {
+    bounded(replay_over_http("okta", "http_rec_okta")).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn recorded_entra_requests_replay() {
+    bounded(replay_over_http("entra", "http_rec_entra")).await;
 }

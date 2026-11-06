@@ -121,8 +121,8 @@ struct Licensing {
     service: LicenseService<PgLicenseRepo, Ed25519Verifier, UlidGen>,
 }
 
-struct Rig {
-    fx: Fx,
+pub(in crate::app) struct Rig {
+    pub(in crate::app) fx: Fx,
     run: Running,
     identity: PgIdentityRepo,
     directory: IdentityDirectory<PgIdentityRepo>,
@@ -134,7 +134,7 @@ struct Rig {
 }
 
 impl Rig {
-    async fn new(case: &str) -> Rig {
+    pub(in crate::app) async fn new(case: &str) -> Rig {
         Rig::with_config(case, AuthConfig::default()).await
     }
 
@@ -207,7 +207,7 @@ impl Rig {
         }
     }
 
-    async fn stop(self) {
+    pub(in crate::app) async fn stop(self) {
         self.run.stop().await;
     }
 
@@ -221,7 +221,7 @@ impl Rig {
         ts_from_micros(us).unwrap()
     }
 
-    async fn grant(&self, features: &[&str]) -> LicenseId {
+    pub(in crate::app) async fn grant(&self, features: &[&str]) -> LicenseId {
         let now = self.pg_now().await;
         let id = LicenseId::new(Ulid::new());
         let key = self.licensing.keys.key("lic-test-a").unwrap();
@@ -246,7 +246,7 @@ impl Rig {
         id
     }
 
-    async fn revoke(&self, id: LicenseId) {
+    pub(in crate::app) async fn revoke(&self, id: LicenseId) {
         let key = self.licensing.keys.key("srl-test-a").unwrap();
         let payload = serde_json::to_vec(&json!({
             "srl_id": "srl-1",
@@ -309,7 +309,7 @@ impl Rig {
         }
     }
 
-    async fn create(
+    pub(in crate::app) async fn create(
         &self,
         name: &str,
         cidrs: Option<&[&str]>,

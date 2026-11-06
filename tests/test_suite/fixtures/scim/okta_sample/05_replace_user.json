@@ -1,0 +1,1 @@
+{"method": "PUT", "path": "/Users/{user}", "body": {"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"], "userName": "isaac.brock@example.com", "displayName": "Isaac B. Brock", "externalId": "00u1abcdEFGHijklMNOP", "active": true}, "status": 200, "expect": {"displayName": "Isaac B. Brock"}}

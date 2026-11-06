@@ -5,40 +5,67 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use axum::body::to_bytes;
+use axum::response::IntoResponse;
+use base64::Engine;
 use jiff::{SignedDuration, Timestamp};
+use litellm_api_http::admin::error::AdminError;
+use litellm_api_http::error::status_and_code;
+use litellm_api_http::ops::router as ops_router;
+use litellm_app::admin::keys::OwnerRef;
 use litellm_app::admin::tenancy::Tenancy;
+use litellm_app::admission::{AdmissionFailure, AdmissionShape};
+use litellm_app::auth::AuthError;
 use litellm_app::config::{ReloadConfig, Reloader};
+use litellm_app::error::AppError;
+use litellm_app::identity::providers::{
+    IdentityError, JwtKeyMappingDraft, MappingDraft, MappingTargetSpec,
+};
 use litellm_app::jobs::Job;
 use litellm_app::license::{
     Gate, GateCounters, GatedObject, ImportStatus, LicenseClockTick, LicenseError,
     LicenseEvaluator, LicenseHandle, LicenseService, LicenseStateRecord, LicenseUsageReconcile,
     RuntimeDecision,
 };
+use litellm_app::ops::{PostgresHealth, Readiness, ReadinessConfig, RedisHealth};
+use litellm_app::secrets::{CredentialService, PlaintextCache};
 use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::authz::{Role, RoleScope};
-use litellm_domain::ids::{EventId, InstanceId, LicenseId, OrgId, TeamId, UserId};
+use litellm_domain::credential::{CredentialKind, CredentialPayload};
+use litellm_domain::identity::mapping::MappingMatch;
+use litellm_domain::identity::provider::ProviderKind;
+use litellm_domain::ids::{ApiKeyId, EventId, InstanceId, LicenseId, OrgId, TeamId, UserId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::{GatedConfig, WriteClass};
 use litellm_domain::license::limits::{LimitPoint, Limits};
 use litellm_domain::license::select::CandidateStatus;
+use litellm_domain::secret_ref::SecretField;
 use litellm_domain::state::license::LicenseState;
 use litellm_infra_license::Ed25519Verifier;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
+use litellm_infra_postgres::credentials::PgCredentialRepo;
 use litellm_infra_postgres::ids::{to_uuid, ts_from_micros};
+use litellm_infra_postgres::kek::PgKekStore;
 use litellm_infra_postgres::license::PgLicenseRepo;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
+use litellm_infra_secrets::KeyRing;
 use litellm_license_signer::{sign_license, sign_srl};
 use litellm_ports::auth::PrincipalRepo;
+use litellm_ports::clock::Clock;
+use litellm_ports::config::{ConfigScope, SnapshotSource};
 use litellm_ports::idempotency::IdempotencyKey;
+use litellm_ports::identity::{ProviderDraft, ProviderPatch};
 use litellm_ports::jobs::{JobError, JobName, LeaderEpoch, LeaderLease};
+use litellm_ports::keys::KeyError;
 use litellm_ports::license::{
     ClockReading, FeatureAlert, GatedWrite, LicenseImport, LicenseInputs, LicenseRejection,
     LicenseRepo, LicenseRepoError, LimitContext, LimitRejected, NewLicenseRow, NewSrlRow,
     RecordOutcome, SrlImport, StateRecord, UsageDrift,
 };
+use litellm_ports::secrets::{KekId, KekStore};
 use litellm_ports::tenancy::{
     Actor, AuditActorKind, AuditEntry, CascadeMode, NewOrg, NewServiceAccount, NewTeam, NewUser,
     TenancyError, TenancyRepo,
@@ -46,12 +73,23 @@ use litellm_ports::tenancy::{
 use litellm_test_suite::license_keys::TestKeys;
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
 use litellm_util::secret::SecretValue;
+use rand::RngCore;
+use rand::rngs::OsRng;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
 use ulid::Ulid;
+use zeroize::Zeroizing;
 
+use super::admission::e2e::{Setup, Stack, policy, rates};
+use super::identity::network::Rig as NetRig;
+use super::identity::providers;
+use super::keys::{body, request};
 use super::tenancy::{at, session};
+use crate::http_identity::admin_license::core_http_survives;
+use crate::infra_postgres::billing::monthly;
+use crate::support::license_kit::Condition;
 use crate::support::{bounded, capture_logs};
 
 const DAY: SignedDuration = SignedDuration::from_hours(24);
@@ -1956,6 +1994,575 @@ async fn a_second_bootstrap_does_not_count_again() {
         assert!(attempt("second@example.test").await.is_err());
         assert_eq!(env.usage("users").await, 2);
         env.assert_usage_matches_rows().await;
+        env.close().await;
+    })
+    .await;
+}
+
+const P6_FEATURES: [&str; 9] = [
+    "saml_sso",
+    "org_idp",
+    "scim",
+    "jwt_auth",
+    "jwt_key_mapping",
+    "oauth2_introspection",
+    "custom_sso_webhook",
+    "scoped_ip_allowlist",
+    "key_route_acl",
+];
+
+const PROVIDER_FEATURES: [FeatureId; 6] = [
+    FeatureId::SamlSso,
+    FeatureId::OrgIdp,
+    FeatureId::Scim,
+    FeatureId::JwtAuth,
+    FeatureId::Oauth2Introspection,
+    FeatureId::CustomSsoWebhook,
+];
+
+fn provider_draft(env: &providers::Env, feature: FeatureId, name: &str) -> ProviderDraft {
+    match feature {
+        FeatureId::SamlSso => providers::saml(None, name),
+        FeatureId::OrgIdp => providers::oidc(Some(env.org_a()), name),
+        FeatureId::Scim => providers::draft(None, name, ProviderKind::Scim, json!({})),
+        FeatureId::JwtAuth => providers::jwt(None, name, name),
+        FeatureId::Oauth2Introspection => providers::draft(
+            None,
+            name,
+            ProviderKind::Oauth2Introspection,
+            json!({
+                "endpoint": "https://idp.example.test/introspect", "client_id": "cid",
+                "user_field": "sub", "team_field": "team",
+            }),
+        ),
+        FeatureId::CustomSsoWebhook => providers::draft(
+            None,
+            name,
+            ProviderKind::CustomSsoWebhook,
+            json!({"url": "https://hook.example.test/sso"}),
+        ),
+        other => panic!("{other:?} is not gated through a provider"),
+    }
+}
+
+fn claim(env: &providers::Env, value: &str) -> JwtKeyMappingDraft {
+    JwtKeyMappingDraft {
+        claim_name: "team".to_owned(),
+        claim_value: value.to_owned(),
+        key_id: ApiKeyId::new(env.a.key),
+    }
+}
+
+async fn audit_rows(pool: &PgPool, action: &str) -> i64 {
+    sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM audit_log WHERE action = $1"#,
+        action
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// §8.17.14 (plan D24): the four write classes of the features whose write points P6 owns, run
+/// as real writes with and without the license. Widening writes (create, enable) are refused
+/// with `license_required` when unlicensed, narrowing ones (lower the role ceiling, delete)
+/// succeed and are audited. A key allowlist and route ACL can only be written when a key is
+/// created, so for those two only the create class has a write point.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn gate_matrix_p6_owned_features() {
+    let enable = ProviderPatch {
+        enabled: Some(true),
+        ..ProviderPatch::default()
+    };
+    let lower = ProviderPatch {
+        max_role: Some(Role::Member),
+        ..ProviderPatch::default()
+    };
+    bounded(async {
+        let licensed = providers::setup("license_matrix_licensed").await;
+        licensed.grant(&P6_FEATURES).await;
+        for feature in PROVIDER_FEATURES {
+            let name = |suffix: &str| format!("{}-{suffix}", feature.id());
+            let off = ProviderDraft {
+                enabled: false,
+                ..provider_draft(&licensed, feature, &name("off"))
+            };
+            let off = licensed
+                .admin
+                .create(&licensed.root, off, &providers::idem())
+                .await
+                .unwrap();
+            let on = licensed
+                .admin
+                .create(
+                    &licensed.root,
+                    provider_draft(&licensed, feature, &name("on")),
+                    &providers::idem(),
+                )
+                .await
+                .unwrap();
+            let admin = &licensed.admin;
+            assert_eq!(
+                admin.update(&licensed.root, off, 1, enable.clone()).await,
+                Ok(2)
+            );
+            assert_eq!(
+                admin.update(&licensed.root, on, 1, lower.clone()).await,
+                Ok(2)
+            );
+            assert_eq!(admin.delete(&licensed.root, on).await, Ok(()));
+            assert_eq!(admin.delete(&licensed.root, off).await, Ok(()));
+        }
+        let jwt = providers::create(&licensed, providers::jwt(None, "mapped", "api-m")).await;
+        let mapping = licensed
+            .admin
+            .create_jwt_key_mapping(
+                &licensed.root,
+                jwt,
+                claim(&licensed, "eng"),
+                &providers::idem(),
+            )
+            .await
+            .unwrap();
+        licensed
+            .admin
+            .delete_jwt_key_mapping(&licensed.root, mapping)
+            .await
+            .unwrap();
+        assert_eq!(
+            audit_rows(&licensed.pool, "license.gated_write_denied").await,
+            0
+        );
+        assert_eq!(
+            audit_rows(&licensed.pool, "license.gated_config_narrowed").await,
+            0
+        );
+        licensed.close().await;
+    })
+    .await;
+    bounded(async {
+        let env = providers::setup("license_matrix_unlicensed").await;
+        let license = env.grant(&P6_FEATURES).await;
+        let mut existing = Vec::new();
+        for feature in PROVIDER_FEATURES {
+            let name = |suffix: &str| format!("{}-{suffix}", feature.id());
+            let off = ProviderDraft {
+                enabled: false,
+                ..provider_draft(&env, feature, &name("off"))
+            };
+            let off = env
+                .admin
+                .create(&env.root, off, &providers::idem())
+                .await
+                .unwrap();
+            let on = providers::create(&env, provider_draft(&env, feature, &name("on"))).await;
+            existing.push((feature, off, on));
+        }
+        let jwt = providers::create(&env, providers::jwt(None, "mapped", "api-m")).await;
+        let kept = env
+            .admin
+            .create_jwt_key_mapping(&env.root, jwt, claim(&env, "eng"), &providers::idem())
+            .await
+            .unwrap();
+        env.revoke(license).await;
+
+        for (feature, off, on) in existing {
+            let fresh = provider_draft(&env, feature, &format!("{}-new", feature.id()));
+            assert_eq!(
+                env.admin.create(&env.root, fresh, &providers::idem()).await,
+                Err(IdentityError::LicenseRequired { feature }),
+                "create {feature:?}"
+            );
+            assert_eq!(
+                env.admin.update(&env.root, off, 1, enable.clone()).await,
+                Err(IdentityError::LicenseRequired { feature }),
+                "enable {feature:?}"
+            );
+            assert_eq!(
+                env.admin.update(&env.root, on, 1, lower.clone()).await,
+                Ok(2),
+                "narrow {feature:?}"
+            );
+            assert_eq!(
+                env.admin.delete(&env.root, on).await,
+                Ok(()),
+                "delete {feature:?}"
+            );
+            assert_eq!(
+                env.admin.delete(&env.root, off).await,
+                Ok(()),
+                "delete {feature:?}"
+            );
+        }
+        assert_eq!(
+            env.admin
+                .create_jwt_key_mapping(&env.root, jwt, claim(&env, "ops"), &providers::idem())
+                .await,
+            Err(IdentityError::LicenseRequired {
+                feature: FeatureId::JwtKeyMapping
+            })
+        );
+        assert_eq!(
+            env.admin.delete_jwt_key_mapping(&env.root, kept).await,
+            Ok(())
+        );
+        assert_eq!(
+            audit_rows(&env.pool, "license.gated_write_denied").await,
+            13
+        );
+        assert_eq!(
+            audit_rows(&env.pool, "license.gated_config_narrowed").await,
+            19
+        );
+        env.close().await;
+    })
+    .await;
+    bounded(async {
+        let rig = NetRig::new("license_matrix_keys").await;
+        let key_license = rig.grant(&["scoped_ip_allowlist", "key_route_acl"]).await;
+        rig.create("licensed", Some(&["10.1.0.0/16"]), Some(&["/v1/chat/*"]))
+            .await
+            .unwrap();
+        rig.revoke(key_license).await;
+        assert!(matches!(
+            rig.create("cidrs", Some(&["10.1.0.0/16"]), None).await,
+            Err(KeyError::LicenseRequired {
+                feature: FeatureId::ScopedIpAllowlist
+            })
+        ));
+        assert!(matches!(
+            rig.create("routes", None, Some(&["/v1/chat/*"])).await,
+            Err(KeyError::LicenseRequired {
+                feature: FeatureId::KeyRouteAcl
+            })
+        ));
+        assert!(rig.create("plain", None, None).await.is_ok());
+        assert_eq!(
+            audit_rows(&rig.fx.h.pool, "license.gated_write_denied").await,
+            2
+        );
+        rig.stop().await;
+    })
+    .await;
+}
+
+async fn alert_keys(env: &Env, alert_type: &str, want: usize) -> Vec<Option<String>> {
+    let deadline = Instant::now() + POLL_DEADLINE;
+    loop {
+        let alerts = env.license_alerts(alert_type).await;
+        if alerts.len() >= want {
+            return alerts;
+        }
+        assert!(Instant::now() < deadline, "{alerts:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// §8.17.5: a `block_request` feature answers 403 `license_required` with its feature id, a
+/// `skip_with_alert` one is skipped, and both are counted and alerted once per feature and scope
+/// and hour.
+#[tokio::test]
+async fn runtime_block_and_skip_responses_and_dedup() {
+    bounded(async {
+        let env = setup("license_runtime_responses").await;
+        let block = FeatureId::JwtAuth;
+        let skip = FeatureId::PriorityReservation;
+
+        for _ in 0..2 {
+            assert_eq!(
+                env.gate.runtime(block, "provider-a"),
+                RuntimeDecision::Block
+            );
+        }
+        assert_eq!(
+            env.gate.runtime(block, "provider-b"),
+            RuntimeDecision::Block
+        );
+        assert_eq!(env.counters.blocked_total(block), 3);
+        let blocked = alert_keys(&env, "license_feature_blocked", 2).await;
+        assert_eq!(blocked.len(), 2, "one alert per scope: {blocked:?}");
+
+        for _ in 0..3 {
+            assert_eq!(
+                env.gate.runtime(skip, "model_group:g1"),
+                RuntimeDecision::Skip
+            );
+        }
+        assert_eq!(env.counters.skipped_total(skip), 3);
+        assert_eq!(env.counters.blocked_total(skip), 0);
+        alert_keys(&env, "license_feature_skipped", 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(env.license_alerts("license_feature_skipped").await.len(), 1);
+        assert_eq!(env.license_alerts("license_feature_blocked").await.len(), 2);
+
+        let error = AuthError::LicenseRequired { feature: block };
+        assert_eq!(
+            status_and_code(&AppError::Auth(error.clone())),
+            (http::StatusCode::FORBIDDEN, "license_required")
+        );
+        let admin = AdminError::from(error);
+        assert_eq!(
+            (admin.status(), admin.code()),
+            (http::StatusCode::FORBIDDEN, "license_required")
+        );
+        let body = to_bytes(admin.into_response().into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["details"]["feature_id"], "jwt_auth");
+
+        let mut spec = env.spec(env.pg_now().await + DAY * 100).await;
+        spec.features = vec!["jwt_auth", "priority_reservation"];
+        env.import(env.license(&spec)).await;
+        env.evaluator.evaluate_once().await.unwrap();
+        assert_eq!(
+            env.gate.runtime(block, "provider-a"),
+            RuntimeDecision::Allowed
+        );
+        assert_eq!(
+            env.gate.runtime(skip, "model_group:g1"),
+            RuntimeDecision::Allowed
+        );
+        assert_eq!(env.counters.blocked_total(block), 3);
+        assert_eq!(env.counters.skipped_total(skip), 3);
+        env.close().await;
+    })
+    .await;
+}
+
+async fn credential_opens(s: &Stack) {
+    let pools = &s.fx.h.pools;
+    let kek = KekId("kek-l1".to_owned());
+    let mut material = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *material);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(*material);
+    let ring = KeyRing::from_material(kek.clone(), SecretValue::new(encoded)).unwrap();
+    PgKekStore::new(pools).initialize(&kek).await.unwrap();
+    let service = CredentialService::new(
+        PgCredentialRepo::new(pools),
+        ring,
+        Arc::new(PlaintextCache::new(Duration::from_secs(300), 100)),
+    );
+    let source = PgSnapshotSource::new(
+        pools,
+        SecretValue::new(s.fx.h.db.url()),
+        format!("litellm-test-l1-{}", Ulid::new()),
+    );
+    let id = service
+        .create(
+            ConfigScope::Global,
+            None,
+            "l1-credential",
+            CredentialKind::ApiKey,
+            br#"{"api_key":"sk-l1-secret"}"#,
+            &kek,
+        )
+        .await
+        .unwrap();
+    let snapshot = source.load_full().await.unwrap();
+    let row = snapshot
+        .global
+        .credentials
+        .into_iter()
+        .find(|r| r.id == id)
+        .unwrap();
+    let CredentialPayload::ApiKey(payload) = service.open(&row).await.unwrap() else {
+        panic!("expected an api_key payload");
+    };
+    assert!(matches!(&payload.api_key, SecretField::Inline(v) if v.expose() == "sk-l1-secret"));
+}
+
+async fn ready_status(s: &Stack) -> http::StatusCode {
+    let (writer, handle) = Readiness::new(
+        ReadinessConfig {
+            config_deadline: Duration::from_secs(120),
+            probe_max_age: Duration::from_secs(15),
+            loaded_keks: BTreeSet::new(),
+        },
+        Arc::new(s.fx.clock.clone()),
+        s.running.handle.clone(),
+    );
+    writer.set_started();
+    writer.set_postgres(PostgresHealth::Ok, s.fx.clock.now());
+    writer.set_redis(RedisHealth::Up);
+    let request = http::Request::builder()
+        .uri("/health/ready")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    ops_router(handle).oneshot(request).await.unwrap().status()
+}
+
+async fn core_survives(condition: Condition) {
+    let case = format!("l1_{}", format!("{condition:?}").to_lowercase());
+    let state = core_http_survives(&format!("{case}_http"), condition, &P6_FEATURES).await;
+    let want = if condition == Condition::Lapsed {
+        "lapsed"
+    } else {
+        "community"
+    };
+    assert_eq!(state, want, "{condition:?}");
+
+    let s = Stack::open(
+        &case,
+        Setup {
+            team_policy: Some(policy(
+                Some(monthly("0.06")),
+                Some(rates(Some(100), Some(1_000_000), Some(5))),
+            )),
+            licensed: false,
+            ..Setup::default()
+        },
+    )
+    .await;
+    s.licensing.apply(condition, &P6_FEATURES).await;
+    assert_eq!(
+        ready_status(&s).await,
+        http::StatusCode::OK,
+        "{condition:?}"
+    );
+
+    let p = s.principal().await;
+    let ticket = s
+        .service
+        .admit(&p, AdmissionShape::CALL, s.plan(None))
+        .await
+        .unwrap();
+    let refused = s
+        .service
+        .admit(&p, AdmissionShape::CALL, s.plan(None))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, AdmissionFailure::BudgetExceeded { .. }),
+        "{condition:?}: {refused:?}"
+    );
+    s.service.abandon(ticket).await;
+
+    let before = audit_rows(&s.fx.h.pool, "key.create").await;
+    s.fx.keys
+        .create(
+            &s.fx.member,
+            request(s.fx.team, OwnerRef::User(s.fx.owner)),
+            "l1-key",
+            &body("l1-key"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit_rows(&s.fx.h.pool, "key.create").await, before + 1);
+
+    credential_opens(&s).await;
+    s.close().await;
+}
+
+/// §11, §8.17.14 (L-1): virtual-key authentication and admission, the hard budget refusal, local
+/// password sign-in, audit writes, credential decryption, `/health/ready` and the license view
+/// work in community mode, after the grace period, with a revoked license and with a license
+/// whose signature no longer verifies. The platform OIDC sign-in is the Keycloak case
+/// `app::identity::sso` (live, skipped without Keycloak).
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn l1_core_capabilities_survive_every_license_state() {
+    for condition in Condition::UNLICENSED {
+        bounded(core_survives(condition)).await;
+    }
+}
+
+async fn content_digest(pool: &PgPool) -> String {
+    let d = sqlx::query!(
+        r#"SELECT
+            (SELECT coalesce(md5(string_agg(t::text, '|' ORDER BY t::text)), '') FROM users t) AS "users!",
+            (SELECT coalesce(md5(string_agg(t::text, '|' ORDER BY t::text)), '') FROM memberships t) AS "memberships!",
+            (SELECT coalesce(md5(string_agg(t::text, '|' ORDER BY t::text)), '') FROM api_keys t) AS "api_keys!",
+            (SELECT coalesce(md5(string_agg(t::text, '|' ORDER BY t::text)), '') FROM identity_providers t) AS "providers!",
+            (SELECT coalesce(md5(string_agg(t::text, '|' ORDER BY t::text)), '') FROM idp_role_mappings t) AS "mappings!",
+            (SELECT coalesce(md5(string_agg(t::text, '|' ORDER BY t::text)), '') FROM jwt_key_mappings t) AS "jwt_mappings!",
+            (SELECT coalesce(md5(string_agg(t::text, '|' ORDER BY t::text)), '') FROM scim_tokens t) AS "scim_tokens!",
+            (SELECT coalesce(md5(string_agg(t::text, '|' ORDER BY t::text)), '') FROM scim_external_ids t) AS "scim_external_ids!",
+            (SELECT coalesce(md5(string_agg(t::text, '|' ORDER BY t::text)), '') FROM scim_groups t) AS "scim_groups!",
+            (SELECT coalesce(md5(string_agg(t::text, '|' ORDER BY t::text)), '') FROM scim_group_links t) AS "scim_group_links!""#
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    format!("{d:?}")
+}
+
+/// L-2: losing the license changes no stored identity data.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn license_loss_never_mutates_data() {
+    bounded(async {
+        let env = providers::setup("license_loss_data").await;
+        let license = env.grant(&P6_FEATURES).await;
+        let scim = providers::create(
+            &env,
+            providers::draft(None, "dir", ProviderKind::Scim, json!({})),
+        )
+        .await;
+        let saml = providers::create(&env, providers::saml(None, "corp-saml")).await;
+        let org_oidc = providers::create(&env, providers::oidc(Some(env.org_a()), "org-oidc")).await;
+        for provider in [saml, org_oidc] {
+            env.admin
+                .create_mapping(
+                    &env.root,
+                    provider,
+                    MappingDraft {
+                        match_: MappingMatch::Group("eng".to_owned()),
+                        target: MappingTargetSpec::Org(env.org_a(), Role::OrgAdmin),
+                        confirm_platform_role: false,
+                    },
+                    &providers::idem(),
+                )
+                .await
+                .unwrap();
+        }
+        let jwt = providers::create(&env, providers::jwt(None, "mapped", "api-m")).await;
+        env.admin
+            .create_jwt_key_mapping(&env.root, jwt, claim(&env, "eng"), &providers::idem())
+            .await
+            .unwrap();
+        sqlx::query!(
+            "INSERT INTO scim_tokens (id, provider_id, token_hash, token_prefix, expires_at, created_by)
+             VALUES ($1, $2, $3, 'abcd1234', now() + interval '1 day', 'test')",
+            to_uuid(Ulid::new()),
+            to_uuid(scim.ulid()),
+            &Ulid::new().to_bytes().repeat(2)[..]
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO scim_external_ids (provider_id, resource_type, external_id, resource_id)
+             VALUES ($1, 'User', 'ext-1', $2)",
+            to_uuid(scim.ulid()),
+            to_uuid(Ulid::new())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        let group = to_uuid(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO scim_groups (id, provider_id, display_name) VALUES ($1, $2, 'eng')",
+            group,
+            to_uuid(scim.ulid())
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO scim_group_links (provider_id, external_group, team_id, created_by)
+             VALUES ($1, 'eng', $2, 'test')",
+            to_uuid(scim.ulid()),
+            to_uuid(env.a.team)
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+        let before = content_digest(&env.pool).await;
+        env.revoke(license).await;
+        assert_eq!(content_digest(&env.pool).await, before);
         env.close().await;
     })
     .await;

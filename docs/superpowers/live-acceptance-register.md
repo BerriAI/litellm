@@ -64,7 +64,7 @@
 | G9 Keycloak | `LITELLM_TEST_KEYCLOAK_URL`、`..._ADMIN_USER`、`..._ADMIN_PASSWORD`（master realm 管理员），Keycloak 26 与 JDK 21 | OIDC、PKCE、email_verified、hd 钉扎、harness 的 realm 与浏览器登录 | 6，已写入 | P6 核心门槛（D31）；SAML Task 21、JWT Task 23、Task 28、Task 30 的同类用例尚未写入 | 否 | 用户已决定暂不安装（路线图 2026-11-03）。只在 loopback 访问，只创建 `lgwtest-` 前缀的 realm |
 | G10 Entra | `LITELLM_TEST_ENTRA_TENANT_ID`、`..._CLIENT_ID`，组超额另加 `..._CLIENT_SECRET`、`..._USER_OID`、`..._EXPECT_MIN_GROUPS`，并需 `LITELLM_TEST_NETWORK=1` | 租户钉扎对 `common` 占位 issuer 的拒绝，Graph 分页读组 | 2 | P6 live 验收行 | 租户可能免费，待核实 | 应用权限只给读组。client secret 视为长期凭据 |
 | G11 DNS | `LITELLM_TEST_DNS_TXT_DOMAIN`、`LITELLM_TEST_DNS_TXT_TOKEN`（已发布在 `_litellm-verify.<domain>` 的 TXT 值），`LITELLM_TEST_NETWORK=1` | 域名认领的真实 TXT 解析 | 1 需要域名，另 1（负向，example.com）只需外网 | P6 Task 22 live 行 | 域名与 DNS 托管费用待核实 | 只用测试域名，TXT 值是测试令牌 |
-| G12 SCIM 录制 | 目录 `tests/test_suite/fixtures/scim/okta_recorded` 与 `entra_recorded`；录制期需要 Okta 与 Entra 租户及公网可达的网关地址 | 回放 Okta 与 Entra 真实 SCIM 请求。目录不存在时 skip | 2 | P6 SCIM live 行 | 租户与公网入口待核实 | 录制内容入库前必须脱敏。录制变量只在计划里出现，代码里尚无（见第 6 节） |
+| G12 SCIM 录制 | 目录 `tests/test_suite/fixtures/scim/okta_recorded` 与 `entra_recorded`；录制期需要 Okta 与 Entra 租户及公网可达的网关地址 | 回放 Okta 与 Entra 真实 SCIM 请求。驱动已交付（P6 Task 30，`support/scim_replay.rs`），目录不存在时回放 `okta_sample`、`entra_sample` 而不是 skip；真实录制是用户环境欠账 | 0 skip（回放用例 4 个：`app::identity::scim` 与 `http_identity::scim` 各 okta、entra） | P6 SCIM live 行 | 租户与公网入口待核实 | 录制内容入库前必须脱敏，格式见 `fixtures/scim/SOURCE.md`。录制变量不存在，驱动只读目录 |
 | G13 PKCS#11 | `LITELLM_TEST_PKCS11_MODULE`、`..._TOKEN_LABEL`、`..._PIN`、`..._KEY_LABEL`（SoftHSM2 或真实 HSM 上的 Ed25519 测试 key） | license 签发器的 PKCS#11 往返 | 1 | P6 Task 11 live 行 | 否，SoftHSM2 免费，本机当前未安装 | PIN 只放 git 排除的 `test-env.local.sh` |
 | G14 G3 工具与基准环境 | 本机 `k6`；adr_007 第 2 节的基准环境（2 台网关、PgBouncer、PG 主 8 vCPU 64 GiB、Redis 3 主 3 从、mock 上游、16 vCPU 压测机），`calibration.toml`、`attestation.toml` | k6 冒烟 1 个用例（不出结论）。正式 G3 事务级测量与含 HTTP 的 k6 延迟测量不是 skip 用例，是人工运行的测量 | 1（冒烟，k6 当前未安装） | P2 退出前提（正式测量）；P3 Task 44，失败阻塞 P3 退出与切换 | 正式环境是，金额待核实 | 本机结果只能标 `non_conforming`，不得代替。负载 1 分钟均值 >= 35 时驱动会丢请求 |
 | G15 Ollama | 本机或可达的 Ollama 与模型，变量 `LITELLM_TEST_OLLAMA_URL`（基址，不含 `/v1`）、`LITELLM_TEST_OLLAMA_MODEL`（目录中有价格的聊天模型）、`LITELLM_TEST_OLLAMA_EMBED_MODEL`（`embeddings_live` 用）；缺变量时 local 模式 skip 并写 `skipped.tsv`，release/record 失败 | P3 首个端到端路径与真实流式用例 | 8 个已写入并 skip（P3 Task 32，E-T32-1）：`infra_providers::ollama::{chat_non_stream_and_stream_live, embeddings_live, generate_tc_live}`，`e2e::ollama::{chat_through_gateway_settles_authoritative, stream_disconnect_partial_evidence_live, hedge_loser_cancelled_and_settled_partial_live, sigterm_drains_inflight_stream_live, fault_proxy_cut_after_commit_live}` | P3 Task 32 验收行、D39 对冲败者结算、探活计费、SDK 流式的替代上游 | 否 | 用户已决定暂不安装。补验另含：org-private 发现与探活无法对本机假 ollama 演示（组织 deployment 的 endpoint 必须是公网地址，回环与私网被校验与 UrlPolicy 拒绝），需有可达的私有或公网 Ollama 的环境 |
@@ -144,8 +144,8 @@
 | 46 | `app::identity::local::hibp_rejects_breached_password` | P6 T18 | `LITELLM_TEST_NETWORK` | C | 本地密码策略用例，不含真实 HIBP 应答 |
 | 47 | `app::identity::domains::verify_job_marks_verified_on_matching_txt` | P6 T22 | `LITELLM_TEST_NETWORK`、`LITELLM_TEST_DNS_TXT_DOMAIN`、`..._DNS_TXT_TOKEN` | C | 脚本化解析器的本地用例，真实 `TxtResolver` 无替代 |
 | 48 | `app::identity::domains::verify_job_leaves_pending_without_txt` | P6 T22 | `LITELLM_TEST_NETWORK` | C | 同上 |
-| 49 | `app::identity::scim::recorded_okta_requests_replay` | P6 T26 | 目录 `tests/test_suite/fixtures/scim/okta_recorded` 不存在 | C | 规范示例（RFC 7644 与厂商公开文档）的本地 SCIM 用例 |
-| 50 | `app::identity::scim::recorded_entra_requests_replay` | P6 T26 | 目录 `tests/test_suite/fixtures/scim/entra_recorded` 不存在 | C | 同上 |
+| 49 | `app::identity::scim::recorded_okta_requests_replay`、`http_identity::scim::recorded_okta_requests_replay` | P6 T30 | 不再 skip：回放 `okta_sample`，`okta_recorded` 存在时追加回放；真实录制仍是欠账 | C | 样本由 Okta 公开文档写成，不代表真实租户的字节 |
+| 50 | `app::identity::scim::recorded_entra_requests_replay`、`http_identity::scim::recorded_entra_requests_replay` | P6 T30 | 同上，`entra_sample` 与 `entra_recorded` | C | 同上 |
 | 51 | `xtask::license::pkcs11_sign_roundtrip` | P6 T11 | `LITELLM_TEST_PKCS11_MODULE`、`..._TOKEN_LABEL`、`..._PIN`、`..._KEY_LABEL` | C | 软件密钥签发与验签用例 |
 
 ### 2.5 计划中尚未编写的 live 欠账（粗估，待核实）
@@ -245,9 +245,11 @@ P3 退出要求 Part B 全部通过，计划文字没有给出可缩减的 provi
 
 1. Entra 变量名。P6 计划的"用户需提供"表写 `LITELLM_TEST_ENTRA_OVERAGE_USER`、`..._OVERAGE_PASSWORD`、`LITELLM_TEST_PUBLIC_BASE_URL`，C 轨代码（`app/identity/sso.rs`）实际使用 `LITELLM_TEST_ENTRA_USER_OID`、`LITELLM_TEST_ENTRA_EXPECT_MIN_GROUPS`，且没有密码流程。本表以代码为准。
 2. SCIM 录制目录。计划写 `fixtures/scim/okta/` 与 `fixtures/scim/entra/`，代码回放读 `fixtures/scim/okta_recorded` 与 `entra_recorded`。目前 `fixtures/scim/` 下是 `entra_docs`、`okta_docs`、`rfc7644` 三个规范示例目录和 `SOURCE.md`。
-3. Okta 与 Entra 的 SCIM 录制变量（`LITELLM_TEST_OKTA_*`、`LITELLM_TEST_PUBLIC_BASE_URL`）只在 P6 计划里出现，C 轨代码中没有任何引用，录制驱动尚未实现。
+3. Okta 与 Entra 的 SCIM 录制变量（`LITELLM_TEST_OKTA_*`、`LITELLM_TEST_PUBLIC_BASE_URL`）只在 P6 计划里出现。P6 Task 30 交付的驱动只读目录，不使用变量，变量名作废。
 4. P6 计划正文仍写 `samael` 与 `libxmlsec1` 等系统库。用户决定 SAML 用纯 Rust（`bergshamra` 与 `uppsala`，adr_034 取代 adr_009），因此系统库不再是用户依赖。计划原文未更新，本表按 RESUME 的用户决定处理，待计划回写后核对。
 5. `LITELLM_TEST_OLLAMA_*` 的具体变量名只在 P3 计划里以通配形式出现，Task 32 尚未实现，待核实。
+
+7. P6 Task 30（2026-11-06）：第 49、50 行的用例不再 skip，G12 回放驱动读取样本目录。上文各表的合计 51 仍把这两行算在内，C 合入 A 后由控制方重新核对计数（预期 49）。
 6. `LITELLM_BENCH_*` 在 `ENVIRONMENT.md` 里是"基准驱动参数"，不是 skip 变量，代码中以通配形式出现，不计入第 1 节。
 7. 所有金额、租户是否免费、Conjur OSS 是否满足 CyberArk 用例，均为待核实，本表没有可复核的数据来源。
 8. C 轨与 A 轨尚未合并（C 到 A 的合并安排在 P6 阶段末）。合并后 51 个用例会出现在同一个 `skipped.tsv`，其中 28 个两边都有的不会重复计数。

@@ -7,12 +7,39 @@ use litellm_domain::ids::{IdentityProviderId, OrgId};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
-use super::admin_identity::{AdminRig, code};
+use super::admin_identity::{ADMIN_EMAIL, ADMIN_PASSWORD, AdminRig, code};
 use super::{PASSWORD, Req, body_bytes, body_json};
 use crate::support::bounded;
+use crate::support::license_kit::Condition;
 
 fn idem() -> String {
     Ulid::new().to_string()
+}
+
+/// Local password sign-in, a console session reading `GET /admin/v1/license` and the master key
+/// reading it, all under `condition` (plan Task 30, §8.17.14); returns the reported state.
+pub(crate) async fn core_http_survives(
+    case: &str,
+    condition: Condition,
+    features: &[&str],
+) -> String {
+    let rig = AdminRig::new(case).await;
+    rig.bootstrap().await;
+    rig.base.condition(condition, features).await;
+    let browser = rig.login(ADMIN_EMAIL, ADMIN_PASSWORD).await;
+    let seen = browser.get("/admin/v1/license").send(&rig.app).await;
+    assert_eq!(seen.status(), StatusCode::OK, "{condition:?}");
+    let by_key = rig
+        .key(Method::GET, "/admin/v1/license")
+        .send(&rig.app)
+        .await;
+    assert_eq!(by_key.status(), StatusCode::OK, "{condition:?}");
+    let state = body_json(by_key).await["state"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(body_json(seen).await["state"], json!(state));
+    state
 }
 
 #[tokio::test]

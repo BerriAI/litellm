@@ -42,6 +42,7 @@ use litellm_app::jobs::{
     JobScheduler, KeyLifecycle, ModelDiscovery, PartitionMaintenance, PriceBackfill, ProbeServices,
     PtuAccrual,
 };
+use litellm_app::license::{Gate, GateCounters, LicenseHandle, RuntimeGate};
 use litellm_app::ops::edge::{EventLogGate, EventLogThrottle, SharedStatus};
 use litellm_app::ops::readiness::run_publisher;
 use litellm_app::ops::{
@@ -72,6 +73,7 @@ use litellm_infra_postgres::instances::PgInstanceRegistry;
 use litellm_infra_postgres::jobs::{PgJobLock, PgJobRunRepo};
 use litellm_infra_postgres::kek::{PgKekStore, PgWrappedDekRepo};
 use litellm_infra_postgres::keys::PgKeyRepo;
+use litellm_infra_postgres::license::PgLicenseRepo;
 use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_postgres::partitions::{PartitionedTable, PgPartitionMaintenance};
 use litellm_infra_postgres::pools::PgPools;
@@ -690,6 +692,13 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         ),
         cfg.cache.lookup_timeout,
     );
+    let (license, _license_writer) = LicenseHandle::new();
+    let gate: Arc<dyn RuntimeGate> = Arc::new(Gate::new(
+        license,
+        PgLicenseRepo::new(pools, Arc::clone(&ids)),
+        UlidGen,
+        Arc::new(GateCounters::default()),
+    ));
     let admission = AdmissionService::new(
         AdmissionParts {
             repo: billing,
@@ -701,6 +710,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             snapshot: snapshot.clone(),
             clock: SystemClock,
             ids: UlidGen,
+            gate,
         },
         AdmissionConfig {
             config_deadline: cfg.config_sync.deadline,
