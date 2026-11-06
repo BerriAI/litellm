@@ -373,7 +373,7 @@ impl IntegrationDriver for FakeDestinationDriver {
     }
 }
 
-/// The registry that serves [`FakeDestinationDriver`] for `generic_api`.
+/// The registry that serves [`FakeDestinationDriver`] for every kind.
 pub struct FakeRegistry {
     driver: Arc<FakeDestinationDriver>,
 }
@@ -387,12 +387,8 @@ impl FakeRegistry {
 }
 
 impl DriverRegistry for FakeRegistry {
-    fn integration(&self, kind: IntegrationKind) -> Option<Arc<dyn IntegrationDriver>> {
-        match kind {
-            IntegrationKind::GenericApi => {
-                Some(Arc::clone(&self.driver) as Arc<dyn IntegrationDriver>)
-            }
-        }
+    fn integration(&self, _kind: IntegrationKind) -> Option<Arc<dyn IntegrationDriver>> {
+        Some(Arc::clone(&self.driver) as Arc<dyn IntegrationDriver>)
     }
 
     fn export(&self, _kind: IntegrationKind) -> Option<Arc<dyn ExportDriver>> {

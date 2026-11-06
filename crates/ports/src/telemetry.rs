@@ -199,6 +199,8 @@ pub trait ServiceMetrics: Send + Sync {
 
     fn integration_dlq(&self, kind: &'static str);
 
+    fn license_deferred_events(&self, kind: &'static str, evicted: u64);
+
     fn guardrail(&self, driver: &'static str, mode: Mode, status: GuardrailStatus, took: Duration);
 
     fn alert_sent(&self, t: AlertType, level: Level);
@@ -247,6 +249,8 @@ impl ServiceMetrics for NoopServiceMetrics {
     fn integration_lag(&self, _kind: &'static str, _lag: Duration) {}
 
     fn integration_dlq(&self, _kind: &'static str) {}
+
+    fn license_deferred_events(&self, _kind: &'static str, _evicted: u64) {}
 
     fn guardrail(
         &self,
