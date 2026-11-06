@@ -307,11 +307,16 @@ async fn seq_stays_dense_after_a_rolled_back_batch() {
         }
         // The outbox delete is the statement after the log insert: failing it rolls the whole
         // batch back.
-        sqlx::raw_sql(
+        sqlx::query!(
             "CREATE FUNCTION p8_fail_delete() RETURNS trigger LANGUAGE plpgsql AS
-               $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$;
-             CREATE TRIGGER p8_fail_delete BEFORE DELETE ON event_outbox
-               FOR EACH STATEMENT EXECUTE FUNCTION p8_fail_delete();",
+               $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$"
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "CREATE TRIGGER p8_fail_delete BEFORE DELETE ON event_outbox
+               FOR EACH STATEMENT EXECUTE FUNCTION p8_fail_delete()"
         )
         .execute(&h.pool)
         .await
@@ -322,7 +327,7 @@ async fn seq_stays_dense_after_a_rolled_back_batch() {
         assert_eq!(h.watermark().await, (0, 0));
         assert_eq!(h.outbox_len().await, 5);
 
-        sqlx::raw_sql("DROP TRIGGER p8_fail_delete ON event_outbox")
+        sqlx::query!("DROP TRIGGER p8_fail_delete ON event_outbox")
             .execute(&h.pool)
             .await
             .unwrap();
@@ -538,24 +543,22 @@ async fn read_range_by_org_uses_org_index() {
         .execute(&h.pool)
         .await
         .unwrap();
-        sqlx::raw_sql("ANALYZE event_log").execute(&h.pool).await.unwrap();
+        sqlx::query!("ANALYZE event_log")
+            .execute(&h.pool)
+            .await
+            .unwrap();
 
-        let org = Uuid::parse_str("00000000-0000-0000-0000-000000000007").unwrap();
-        let plan: Vec<String> = sqlx::query_scalar(
+        let plan: Vec<Option<String>> = sqlx::query_scalar!(
             "EXPLAIN SELECT seq, event_id, kind, org_id, team_id, key_id, metadata FROM event_log
-              WHERE org_id = $5 AND seq > $1 AND seq <= $2
-                AND (cardinality($3::text[]) = 0 OR kind = ANY($3))
-              ORDER BY seq LIMIT $4",
+              WHERE org_id = '00000000-0000-0000-0000-000000000007'::uuid
+                AND seq > 0 AND seq <= 30000
+                AND (cardinality('{}'::text[]) = 0 OR kind = ANY('{}'::text[]))
+              ORDER BY seq LIMIT 100"
         )
-        .bind(0_i64)
-        .bind(30_000_i64)
-        .bind(Vec::<String>::new())
-        .bind(100_i64)
-        .bind(org)
         .fetch_all(&h.pool)
         .await
         .unwrap();
-        let plan = plan.join("\n");
+        let plan = plan.into_iter().flatten().collect::<Vec<_>>().join("\n");
         assert!(plan.contains("org_id_seq_idx"), "{plan}");
         h.close().await;
     })
@@ -762,12 +765,8 @@ async fn sequencer_batch_span_carries_rows_and_ms() {
             (field(1, "rows"), field(1, "deduplicated"), field(1, "high")),
             ("1".to_owned(), "1".to_owned(), "2".to_owned())
         );
-        for i in 0..2 {
-            assert!(
-                field(i, "elapsed_ms").parse::<u64>().is_ok(),
-                "{:?}",
-                spans[i]
-            );
+        for (i, span) in spans.iter().enumerate() {
+            assert!(field(i, "elapsed_ms").parse::<u64>().is_ok(), "{span:?}");
         }
         h.close().await;
     })
