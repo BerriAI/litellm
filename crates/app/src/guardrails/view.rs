@@ -66,7 +66,7 @@ pub fn require_view(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Surface {
+pub(super) enum Surface {
     Chat,
     Messages,
     Responses,
@@ -76,7 +76,7 @@ enum Surface {
 }
 
 impl Surface {
-    fn of(protocol: Protocol) -> Option<Surface> {
+    pub(super) fn of(protocol: Protocol) -> Option<Surface> {
         match protocol {
             Protocol::Chat => Some(Surface::Chat),
             Protocol::Messages => Some(Surface::Messages),
@@ -140,15 +140,7 @@ impl GuardrailView for ProtocolView {
 
     fn chunk_text(&self, chunk: &Bytes) -> Option<ChunkText> {
         let frame = Frame::parse(chunk)?;
-        let scan = scan_chunk(self.0, &frame.json);
-        if scan.slots.is_empty() && !scan.finished {
-            return None;
-        }
-        Some(ChunkText {
-            delta: scan.slots.iter().map(|slot| slot.text.as_str()).collect(),
-            index: scan.slots.first().map_or(0, |slot| slot.index),
-            finished: scan.finished,
-        })
+        text_of(&scan_chunk(self.0, &frame.json))
     }
 
     fn rewrite_chunk(&self, chunk: &Bytes, new_delta: &str) -> Result<Bytes, EditError> {
@@ -169,8 +161,65 @@ impl GuardrailView for ProtocolView {
     }
 }
 
-fn chunk_error() -> EditError {
+pub(super) fn chunk_error() -> EditError {
     EditError::UnknownPosition(TextPath::new("chunk"))
+}
+
+pub(super) fn text_of(scan: &ChunkScan) -> Option<ChunkText> {
+    if scan.slots.is_empty() && !scan.finished {
+        return None;
+    }
+    Some(ChunkText {
+        delta: scan.slots.iter().map(|slot| slot.text.as_str()).collect(),
+        index: scan.slots.first().map_or(0, |slot| slot.index),
+        finished: scan.finished,
+    })
+}
+
+/// Whether the text slots of a chunk belong to more than one choice, candidate or output.
+pub(super) fn spans_several_indexes(scan: &ChunkScan) -> bool {
+    let mut indexes = scan.slots.iter().map(|slot| slot.index);
+    indexes
+        .next()
+        .is_some_and(|first| indexes.any(|index| index != first))
+}
+
+/// A tool call put back together from the fragments of a stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssembledToolCall {
+    pub key: String,
+    pub id: Option<String>,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// The input a guardrail sees for tool calls assembled from a stream: the call and every text
+/// leaf of its arguments, addressed like the same call in a complete response.
+pub fn tool_calls_input(calls: &[AssembledToolCall], model: ModelGroupId) -> GuardrailInput {
+    let mut input = GuardrailInput {
+        direction: Direction::Response,
+        texts: Vec::new(),
+        images: Vec::new(),
+        unscannable: Vec::new(),
+        tools: Vec::new(),
+        tool_calls: Vec::new(),
+        structured_messages: None,
+        mcp: None,
+        model,
+        stream_holdback_chars: None,
+    };
+    for (i, call) in calls.iter().enumerate() {
+        let mut segment = Segment::new(i, Role::Assistant);
+        segment.tool_call(
+            call.id.as_deref(),
+            &call.name,
+            &Value::String(call.arguments.clone()),
+            &join(&join("/tool_calls", &call.key), "arguments"),
+        );
+        input.texts.extend(segment.texts);
+        input.tool_calls.extend(segment.tool_calls);
+    }
+    input
 }
 
 fn escape(token: &str) -> String {
@@ -700,6 +749,17 @@ fn response_items(out: &mut Vec<Segment>, items: &Value, base: &str, default_rol
                 seg.call_in(id, o, &path);
                 out.push(seg);
             }
+            "reasoning" => {
+                let mut seg = Segment::new(i + 1, Role::Assistant);
+                for key in ["summary", "content"] {
+                    if let Some(parts) = o.get(key) {
+                        content_parts(&mut seg, parts, &join(&path, key));
+                    }
+                }
+                if !seg.texts.is_empty() {
+                    out.push(seg);
+                }
+            }
             "function_call_output" | "custom_tool_call_output" => {
                 let mut seg = Segment::new(i + 1, Role::Tool);
                 if let Some(output) = o.get("output") {
@@ -868,14 +928,14 @@ fn tool_defs(surface: Surface, body: &Value) -> Vec<ToolDef> {
     }
 }
 
-struct Frame {
+pub(super) struct Frame {
     lines: Vec<String>,
     data_at: Vec<usize>,
-    json: Value,
+    pub(super) json: Value,
 }
 
 impl Frame {
-    fn parse(chunk: &Bytes) -> Option<Frame> {
+    pub(super) fn parse(chunk: &Bytes) -> Option<Frame> {
         let text = std::str::from_utf8(chunk).ok()?;
         let lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
         let data_at: Vec<usize> = lines
@@ -902,7 +962,7 @@ impl Frame {
         })
     }
 
-    fn render(&self) -> Result<Bytes, EditError> {
+    pub(super) fn render(&self) -> Result<Bytes, EditError> {
         let body = serde_json::to_string(&self.json).map_err(|_| chunk_error())?;
         let Some(first) = self.data_at.first() else {
             return Ok(Bytes::from(body));
@@ -932,16 +992,16 @@ fn data_payload(line: &str) -> &str {
     rest.strip_prefix(' ').unwrap_or(rest)
 }
 
-struct Slot {
+pub(super) struct Slot {
     parent: String,
     key: &'static str,
     text: String,
     index: u32,
 }
 
-struct ChunkScan {
-    slots: Vec<Slot>,
-    finished: bool,
+pub(super) struct ChunkScan {
+    pub(super) slots: Vec<Slot>,
+    pub(super) finished: bool,
 }
 
 fn index_of(value: Option<&Value>, fallback: usize) -> u32 {
@@ -965,7 +1025,7 @@ fn non_null(value: Option<&Value>) -> bool {
     value.is_some_and(|v| !v.is_null())
 }
 
-fn scan_chunk(surface: Surface, json: &Value) -> ChunkScan {
+pub(super) fn scan_chunk(surface: Surface, json: &Value) -> ChunkScan {
     match surface {
         Surface::Chat | Surface::TextCompletion => scan_choices(surface, json),
         Surface::Messages => scan_messages_event(json),
@@ -994,11 +1054,14 @@ fn scan_choices(surface: Surface, json: &Value) -> ChunkScan {
             continue;
         };
         let delta_path = join(&base, "delta");
-        match slot_of(delta_path.clone(), "content", delta, index) {
-            Some(slot) => slots.push(slot),
-            None => {
-                first_delta.get_or_insert((delta_path, index));
-            }
+        let found: Vec<Slot> = ["content", "refusal", "reasoning_content"]
+            .into_iter()
+            .filter_map(|key| slot_of(delta_path.clone(), key, delta, index))
+            .collect();
+        if found.is_empty() {
+            first_delta.get_or_insert((delta_path, index));
+        } else {
+            slots.extend(found);
         }
     }
     if let Some((parent, index)) = first_delta.filter(|_| slots.is_empty() && finished) {
@@ -1019,19 +1082,26 @@ fn scan_messages_event(json: &Value) -> ChunkScan {
     let mut finished = false;
     match kind {
         Some("content_block_delta") => {
-            if let Some(delta) = json
-                .get("delta")
-                .filter(|d| d.get("type").and_then(Value::as_str) == Some("text_delta"))
+            if let Some((delta, key)) =
+                json.get("delta")
+                    .and_then(|d| match d.get("type").and_then(Value::as_str) {
+                        Some("text_delta") => Some((d, "text")),
+                        Some("thinking_delta") => Some((d, "thinking")),
+                        _ => None,
+                    })
             {
-                slots.extend(slot_of("/delta".to_owned(), "text", delta, index));
+                slots.extend(slot_of("/delta".to_owned(), key, delta, index));
             }
         }
         Some("content_block_start") => {
-            if let Some(block) = json
-                .get("content_block")
-                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-            {
-                slots.extend(slot_of("/content_block".to_owned(), "text", block, index));
+            if let Some((block, key)) = json.get("content_block").and_then(|b| {
+                match b.get("type").and_then(Value::as_str) {
+                    Some("text") => Some((b, "text")),
+                    Some("thinking") => Some((b, "thinking")),
+                    _ => None,
+                }
+            }) {
+                slots.extend(slot_of("/content_block".to_owned(), key, block, index));
             }
         }
         Some("message_delta") => {
@@ -1047,11 +1117,14 @@ fn scan_responses_event(json: &Value) -> ChunkScan {
     let kind = json.get("type").and_then(Value::as_str);
     let index = index_of(json.get("output_index"), 0);
     let slots = match kind {
-        Some("response.output_text.delta" | "response.refusal.delta") => {
-            slot_of(String::new(), "delta", json, index)
-                .into_iter()
-                .collect()
-        }
+        Some(
+            "response.output_text.delta"
+            | "response.refusal.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_summary_text.delta",
+        ) => slot_of(String::new(), "delta", json, index)
+            .into_iter()
+            .collect(),
         _ => Vec::new(),
     };
     let finished = matches!(
