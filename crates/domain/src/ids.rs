@@ -141,6 +141,7 @@ define_ulid_id!(
     CatalogVersionId,
     InstanceId,
     EndUserId,
+    ChannelId,
     MembershipId,
     GrantId,
     LicenseId,
