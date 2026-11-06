@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use super::storage_meter::StorageSizes;
 use super::{
     Activation, BindingTarget, CreateSpec, IdRewriter, ManagedResourceService, ResolvedRef,
     ResourceEndpoint, ResourceRefSet, binding_aad, seal_error, store_error,
@@ -1188,4 +1189,55 @@ fn render_file(
         );
     }
     serde_json::from_value(value).map_err(internal)
+}
+
+/// What the provider reports a vector store holds, for the storage meter: `None` when it cannot
+/// be read, so that the size the gateway recorded is used.
+pub struct VectorStoreSizes {
+    resources: Arc<ManagedResourceService>,
+    upstream: Arc<VectorStoreUpstream>,
+}
+
+impl VectorStoreSizes {
+    pub fn new(
+        resources: Arc<ManagedResourceService>,
+        upstream: Arc<VectorStoreUpstream>,
+    ) -> VectorStoreSizes {
+        VectorStoreSizes {
+            resources,
+            upstream,
+        }
+    }
+
+    async fn read(&self, row: &ResourceRow) -> Result<Option<u64>, AppError> {
+        let bindings = self
+            .resources
+            .repo
+            .bindings(&row.id)
+            .await
+            .map_err(store_error)?;
+        let Some(active) = bindings
+            .iter()
+            .find(|binding| binding.state == BindingState::Active)
+        else {
+            return Ok(None);
+        };
+        let provider = self.resources.open_ref(row, active).await?;
+        let snapshot = self.resources.snapshot.load();
+        let target = target_of(&snapshot, row.owner.org, active.deployment)?;
+        let view = self.upstream.get_store(&target, &provider).await?;
+        Ok(view.usage_bytes)
+    }
+}
+
+impl StorageSizes for VectorStoreSizes {
+    fn reported<'a>(&'a self, row: &'a ResourceRow) -> BoxFuture<'a, Option<u64>> {
+        Box::pin(async move {
+            self.read(row).await.unwrap_or_else(|error| {
+                tracing::warn!(event = "vector_store_size_unreadable", resource = %row.id,
+                    %error);
+                None
+            })
+        })
+    }
 }
