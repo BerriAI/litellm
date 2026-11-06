@@ -223,10 +223,12 @@ fn filter_block() -> GuardrailBlocked {
     )
 }
 
+type ProtocolCheck = (ContentFilterProtocol, fn(&Value));
+
 #[test]
 fn content_filter_presentation_per_protocol_and_actual_usage() {
     let blocked = filter_block();
-    let checks: [(ContentFilterProtocol, fn(&Value)); 3] = [
+    let checks: [ProtocolCheck; 3] = [
         (ContentFilterProtocol::Chat, chat_message_is_filtered),
         (
             ContentFilterProtocol::Messages,
