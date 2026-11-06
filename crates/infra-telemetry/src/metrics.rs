@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use litellm_domain::ids::OrgId;
 use litellm_ports::provider::Protocol;
 use litellm_ports::telemetry::{
-    Metrics, RequestLabels, RequestOutcome, RoutingEvent, ScrapeSource, ServiceMetrics, StatusClass,
-    Surface,
+    Metrics, RequestLabels, RequestOutcome, RoutingEvent, ScrapeSource, ServiceMetrics,
+    StatusClass, Surface,
 };
 use prometheus::{CounterVec, Encoder, HistogramOpts, HistogramVec, Opts, Registry, TextEncoder};
 use rust_decimal::prelude::ToPrimitive;
@@ -371,6 +371,10 @@ impl Metrics for MetricsRegistry {
     fn request(&self, l: &RequestLabels, outcome: &RequestOutcome) {
         let [group, provider, surface] = self.group_labels(l);
         let org = self.org_label(l);
+        let listed = l
+            .tenant
+            .org
+            .filter(|caller| self.org_whitelist.contains(caller));
         let labels = [
             org.as_str(),
             group,
@@ -378,14 +382,18 @@ impl Metrics for MetricsRegistry {
             surface,
             outcome.status_class.label(),
         ];
-        let mut folded = vec![self.requests.add(&labels, &l.tenant, 1.0).then_some("litellm_requests_total")];
+        let mut folded = vec![
+            self.requests
+                .add(&labels, &l.tenant, listed, 1.0)
+                .then_some("litellm_requests_total"),
+        ];
         if matches!(
             outcome.status_class,
             StatusClass::ClientError | StatusClass::ServerError
         ) {
             folded.push(
                 self.failures
-                    .add(&labels, &l.tenant, 1.0)
+                    .add(&labels, &l.tenant, listed, 1.0)
                     .then_some("litellm_request_failures_total"),
             );
         }
@@ -404,6 +412,7 @@ impl Metrics for MetricsRegistry {
                     .add(
                         &[group, provider, surface, direction],
                         &l.tenant,
+                        listed,
                         tokens.to_f64().unwrap_or(0.0),
                     )
                     .then_some("litellm_tokens_total"),
@@ -415,7 +424,7 @@ impl Metrics for MetricsRegistry {
         }
         folded.push(
             self.spend
-                .add(&series, &l.tenant, cost.max(0.0))
+                .add(&series, &l.tenant, listed, cost.max(0.0))
                 .then_some("litellm_spend_total"),
         );
         folded

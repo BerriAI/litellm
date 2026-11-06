@@ -24,6 +24,9 @@ pub enum Surface {
 /// configuration turns on (`telemetry.prometheus.tenant_labels`, default none).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TenantDims {
+    /// The organization of the caller (not the owner of the resource): only a whitelisted one has
+    /// its tenant values expanded.
+    pub org: Option<OrgId>,
     pub team: Option<String>,
     pub key_alias: Option<String>,
     pub user: Option<String>,
@@ -183,7 +186,7 @@ pub trait ServiceMetrics: Send + Sync {
 
     fn latency_per_output_token(&self, deployment: &DeploymentLabel, per_token: Duration);
 
-    fn zero_cost_request(&self, provider: &str);
+    fn zero_cost_request(&self, deployment: &DeploymentLabel);
 
     fn ratelimit_rejected(&self, scope_type: &'static str);
 
@@ -191,7 +194,7 @@ pub trait ServiceMetrics: Send + Sync {
 
     fn overhead_with_guardrails(&self, l: &RequestLabels, took: Duration);
 
-    fn media_units(&self, kind: &'static str, provider: &str, units: u64);
+    fn media_units(&self, kind: &'static str, deployment: &DeploymentLabel, units: u64);
 
     fn oversize_input(&self, driver: &'static str);
 
@@ -239,7 +242,7 @@ impl ServiceMetrics for NoopServiceMetrics {
 
     fn latency_per_output_token(&self, _deployment: &DeploymentLabel, _per_token: Duration) {}
 
-    fn zero_cost_request(&self, _provider: &str) {}
+    fn zero_cost_request(&self, _deployment: &DeploymentLabel) {}
 
     fn ratelimit_rejected(&self, _scope_type: &'static str) {}
 
@@ -247,7 +250,7 @@ impl ServiceMetrics for NoopServiceMetrics {
 
     fn overhead_with_guardrails(&self, _l: &RequestLabels, _took: Duration) {}
 
-    fn media_units(&self, _kind: &'static str, _provider: &str, _units: u64) {}
+    fn media_units(&self, _kind: &'static str, _deployment: &DeploymentLabel, _units: u64) {}
 
     fn oversize_input(&self, _driver: &'static str) {}
 

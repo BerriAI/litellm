@@ -148,7 +148,7 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
             model_group: row.name.clone(),
             provider: "none".to_owned(),
             surface: Surface::CountTokens,
-            tenant: tenant_dims(&principal, &[], None),
+            tenant: tenant_dims(&principal, &[]),
         });
         let ticket = svc
             .admission
