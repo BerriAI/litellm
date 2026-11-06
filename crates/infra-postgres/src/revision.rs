@@ -84,3 +84,26 @@ pub async fn read_all(conn: &mut PgConnection) -> Result<RevisionVector, Revisio
     }
     Ok(vector)
 }
+
+/// How long ago the database wrote `revision` of `scope`, by the database clock: the end-to-end
+/// latency of that revision's notification when read as it arrives. `None` when the row has moved
+/// on to another revision, whose write time would say nothing about this one.
+pub(crate) async fn revision_age(
+    pool: &sqlx::PgPool,
+    scope: &ConfigScope,
+    revision: u64,
+) -> Result<Option<std::time::Duration>, RevisionError> {
+    let Ok(revision) = i64::try_from(revision) else {
+        return Ok(None);
+    };
+    let seconds = sqlx::query_scalar!(
+        r#"SELECT extract(epoch FROM (clock_timestamp() - updated_at))::float8 AS "seconds!"
+             FROM config_revision
+            WHERE org_id IS NOT DISTINCT FROM $1 AND revision = $2"#,
+        scope_uuid(scope),
+        revision
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(seconds.and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok()))
+}

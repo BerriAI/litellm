@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO event_log (seq, event_day, event_id, kind, metadata, sequenced_at)\n             SELECT g, current_date, gen_random_uuid(), 'usage', '{}'::jsonb,\n                    clock_timestamp() - (600 - g * 100) * interval '1 second'\n               FROM generate_series(1, 5) AS g",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "10ff5b9cc25b0f0c86fe7ab9a6e1f78309083d78361d4baa986da8c5b4f950f0"
+}

@@ -1,7 +1,6 @@
 //! The [`ServiceMetrics`] families of the registry: routing health and K8s discovery, the
 //! per-deployment counters, the guardrail and integration families and the dependency latency.
-//! The alert, outbox and oversize-input methods record nothing until their family lands (plan
-//! Tasks 35 to 37).
+//! The alert and oversize-input methods record nothing until their family lands.
 
 use std::time::Duration;
 
@@ -44,7 +43,7 @@ fn counter(
     Ok(counter)
 }
 
-fn plain_counter(
+pub(crate) fn plain_counter(
     registry: &Registry,
     name: &str,
     help: &str,
@@ -347,7 +346,9 @@ impl ServiceMetrics for MetricsRegistry {
 
     fn alert_suppressed(&self, _t: AlertType, _why: Suppressed) {}
 
-    fn outbox_depth(&self, _depth: u64) {}
+    fn outbox_depth(&self, depth: u64) {
+        self.platform.set_outbox_depth(depth);
+    }
 
     fn deployment_cooldown_opened(&self, provider: &str) {
         self.service.cooldowns.with_label_values(&[provider]).inc();

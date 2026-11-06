@@ -25,6 +25,7 @@ pub mod pools;
 pub mod pricing;
 pub mod revision;
 pub mod schema;
+pub mod scrape_stats;
 pub mod seed;
 pub mod snapshot;
 pub mod team_deks;

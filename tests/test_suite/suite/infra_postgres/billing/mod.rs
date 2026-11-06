@@ -42,6 +42,7 @@ use super::bounded;
 
 mod admit;
 mod concurrency;
+mod metrics;
 mod schema;
 mod transitions;
 

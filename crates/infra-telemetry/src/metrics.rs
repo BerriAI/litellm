@@ -19,6 +19,7 @@ use prometheus::{CounterVec, Encoder, HistogramOpts, HistogramVec, Opts, Registr
 use rust_decimal::prelude::ToPrimitive;
 
 use crate::mapping::{MappingError, PrometheusConfig, RESERVED_FAMILY_PREFIXES, TenantCounter};
+use crate::platform::PlatformFamilies;
 use crate::service::ServiceFamilies;
 use crate::sources::{ScrapeSources, exposition};
 
@@ -53,6 +54,7 @@ pub struct MetricsRegistry {
     sources: ScrapeSources,
     families: Mutex<BTreeMap<&'static str, (&'static [&'static str], CounterVec)>>,
     pub(crate) service: ServiceFamilies,
+    pub(crate) platform: PlatformFamilies,
     started: Instant,
     last_negative_cost_warning: AtomicU64,
 }
@@ -251,6 +253,7 @@ impl MetricsRegistry {
             sources: ScrapeSources::new(&registry, DEFAULT_SCRAPE_TIMEOUT)?,
             families: Mutex::new(BTreeMap::new()),
             service: ServiceFamilies::new(&registry)?,
+            platform: PlatformFamilies::new(&registry)?,
             registry,
             org_whitelist,
             started: Instant::now(),

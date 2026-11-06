@@ -334,3 +334,91 @@ pub trait PlatformStats: Send + Sync {
 pub trait ScrapeSource: Send + Sync {
     fn collect(&self) -> BoxFuture<'_, Vec<GaugeSample>>;
 }
+
+/// One open ledger state of the billing operations: how many operations are in it and the age of
+/// the oldest, measured by the database clock (`None` when there are none).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OperationGauge {
+    pub state: String,
+    pub count: u64,
+    pub oldest_age_seconds: Option<f64>,
+}
+
+/// The oldest undelivered event of the most lagging active cursor of one destination kind.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorLag {
+    pub kind: String,
+    pub seconds: f64,
+}
+
+/// What the ledger and the event pipeline hold right now, read in one pass: no value carries an
+/// instance, tenant or destination identifier.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LedgerSnapshot {
+    pub operations: Vec<OperationGauge>,
+    /// How long the longest-expired lease of a reserved or dispatched operation has waited for
+    /// recovery, `0` when no lease is expired.
+    pub recovery_lag_seconds: f64,
+    /// Sequenced events the most lagging active cursor has not consumed yet.
+    pub event_log_backlog: u64,
+    pub cursor_lag: Vec<CursorLag>,
+}
+
+/// Reads of the ledger and the event pipeline for the scrape-time gauges. Every age is computed
+/// by the database clock, never by the process clock.
+pub trait LedgerStats: Send + Sync {
+    fn snapshot(&self) -> BoxFuture<'_, Result<LedgerSnapshot, StatsError>>;
+}
+
+/// The `job_runs` row of one background job.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobRunStat {
+    pub job: String,
+    /// Unix seconds of the last successful run, `None` before the first success.
+    pub last_success_epoch_seconds: Option<f64>,
+    pub total_failures: u64,
+}
+
+/// Reads of `job_runs` for the scrape-time job gauges.
+pub trait JobRunStats: Send + Sync {
+    fn runs(&self) -> BoxFuture<'_, Result<Vec<JobRunStat>, StatsError>>;
+}
+
+/// Ledger transaction and configuration propagation measurements (design §8.9). Kept apart from
+/// [`ServiceMetrics`] so that its implementers do not change.
+pub trait PlatformMetrics: Send + Sync {
+    /// `count` operations settled for the first time with a meter that had no price.
+    fn price_missing(&self, count: u64);
+
+    fn admission_took(&self, took: Duration);
+
+    fn settlement_took(&self, took: Duration);
+
+    /// How long a ledger transaction waited for the row locks of its budget accounts.
+    fn lock_wait(&self, took: Duration);
+
+    /// From the database time a configuration revision was written to the instance receiving its
+    /// notification, both ends read from the database clock.
+    fn config_notify_latency(&self, took: Duration);
+
+    /// The configuration `LISTEN` session was established again after a loss.
+    fn config_listen_reconnect(&self);
+}
+
+/// Discards every measurement.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopPlatformMetrics;
+
+impl PlatformMetrics for NoopPlatformMetrics {
+    fn price_missing(&self, _count: u64) {}
+
+    fn admission_took(&self, _took: Duration) {}
+
+    fn settlement_took(&self, _took: Duration) {}
+
+    fn lock_wait(&self, _took: Duration) {}
+
+    fn config_notify_latency(&self, _took: Duration) {}
+
+    fn config_listen_reconnect(&self) {}
+}
