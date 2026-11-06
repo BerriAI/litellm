@@ -335,6 +335,16 @@ impl CallAdmission for Admission {
         self.inner.settle(t, items, actual_tokens)
     }
 
+    fn accept_async<'a>(
+        &'a self,
+        t: Ticket,
+        key: &'a OperationKey,
+        job: litellm_ports::async_jobs::NewAsyncJob,
+        actual_tokens: u64,
+    ) -> BoxFuture<'a, Result<litellm_domain::managed::ManagedId, AdmissionFailure>> {
+        self.inner.accept_async(t, key, job, actual_tokens)
+    }
+
     fn abandon(&self, t: Ticket) -> BoxFuture<'_, ()> {
         self.inner.abandon(t)
     }
@@ -412,6 +422,7 @@ pub(crate) struct Rig {
     pub(in crate::app) stub_responses: Arc<StubResp>,
     pub(in crate::app) responses_repo: PgResponseRepo,
     pub(in crate::app) resources_repo: Arc<litellm_infra_postgres::resources::PgResourceRepo>,
+    pub(in crate::app) jobs_repo: Arc<litellm_infra_postgres::async_jobs::PgAsyncJobRepo>,
     pub(in crate::app) bindings_sealer: Arc<dyn litellm_app::resources::BindingSealer>,
     pub(in crate::app) store_counts: Arc<StoreCounts>,
     pub(in crate::app) cache_slot: Arc<Mutex<Option<CachedResponse>>>,
@@ -658,18 +669,40 @@ impl Rig {
             settle_retries: 3,
         };
         tune(&mut cfg);
+        let admission: Arc<dyn CallAdmission> = Arc::new(Admission {
+            inner: Arc::new(stack.service_with(stack.cfg)),
+            plans: Arc::clone(&plans),
+            delay: Arc::clone(&admit_delay),
+            window: Arc::clone(&admit_window),
+            retries: Arc::clone(&settle_retries),
+            settled: Arc::clone(&settled),
+            dropped: Arc::clone(&stub.dropped),
+            dropped_at_settle: Arc::clone(&dropped_at_settle),
+        });
+        let credentials: Arc<dyn CredentialResolver> = Arc::new(Keys(
+            IDS.iter()
+                .map(|id| ((*id).to_owned(), adapter(id, &stack.running.handle)))
+                .collect(),
+        ));
+        let jobs_repo = Arc::new(litellm_infra_postgres::async_jobs::PgAsyncJobRepo::new(
+            &stack.pools,
+        ));
+        let jobs = Arc::new(litellm_app::jobs::async_jobs::AsyncJobService::new(
+            litellm_app::jobs::async_jobs::JobServices {
+                repo: Arc::clone(&jobs_repo) as Arc<dyn litellm_ports::async_jobs::AsyncJobRepo>,
+                resources: Arc::clone(&resources),
+                admission: Arc::clone(&admission),
+                credentials: Arc::clone(&credentials),
+                sealer: Arc::clone(&bindings_sealer),
+                snapshot: handle.clone(),
+                clock: clock.clone(),
+                ids: Arc::new(UlidGen),
+            },
+            litellm_app::jobs::async_jobs::JobsConfig::default(),
+        ));
         let svc = PipelineServices {
             auth: ApiAuthenticator::new(stack.running.authenticator()),
-            admission: Arc::new(Admission {
-                inner: Arc::new(stack.service_with(stack.cfg)),
-                plans: Arc::clone(&plans),
-                delay: Arc::clone(&admit_delay),
-                window: Arc::clone(&admit_window),
-                retries: Arc::clone(&settle_retries),
-                settled: Arc::clone(&settled),
-                dropped: Arc::clone(&stub.dropped),
-                dropped_at_settle: Arc::clone(&dropped_at_settle),
-            }),
+            admission,
             router,
             cache: Arc::new(SeenCache {
                 seen: Arc::clone(&cache_seen),
@@ -686,13 +719,10 @@ impl Rig {
             ids: Arc::new(UlidGen),
             rng: Arc::new(Zero),
             capabilities: caps.clone(),
-            credentials: Arc::new(Keys(
-                IDS.iter()
-                    .map(|id| ((*id).to_owned(), adapter(id, &stack.running.handle)))
-                    .collect(),
-            )),
+            credentials,
             responses,
             resources,
+            jobs,
             cfg,
             tasks: tokio_util::task::TaskTracker::new(),
         };
@@ -703,6 +733,7 @@ impl Rig {
             sealer,
             responses_repo,
             resources_repo,
+            jobs_repo,
             bindings_sealer,
             store_counts,
             stub_responses,

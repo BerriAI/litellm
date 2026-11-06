@@ -17,6 +17,7 @@ use http::HeaderName;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::catalog::CatalogEntry;
 use litellm_domain::cost::version::PriceVersion;
+pub use litellm_domain::jobs::JobTerminal;
 use litellm_domain::router::policy::UnsupportedPolicy;
 use litellm_domain::router::{Timeouts, UpstreamErrorClass};
 use litellm_domain::usage::{Usage, UsageSource};
@@ -517,15 +518,6 @@ pub enum JobPoll<S> {
     Running(S),
     Terminal(S, JobTerminal),
     NotFound,
-}
-
-/// How an upstream job ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JobTerminal {
-    Completed,
-    Failed,
-    Cancelled,
-    Expired,
 }
 
 /// The upstream's answer to a cancel.

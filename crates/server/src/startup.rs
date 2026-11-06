@@ -698,7 +698,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         ResponseCache::new(
             Arc::new(MemoryCache::new(cfg.cache.l1_capacity_bytes.get())),
             Arc::new(RedisCache::new(redis.clone(), keys.clone())),
-            team_sealer,
+            Arc::clone(&team_sealer),
             snapshot.clone(),
             Arc::clone(&clock),
             Arc::new(RetentionNotRecorded),
@@ -741,9 +741,25 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         fail_open = cfg.ratelimit.fail_open,
         "pipeline_services_ready"
     );
+    let admission: Arc<dyn litellm_app::inference::CallAdmission> = Arc::new(admission);
+    let jobs = Arc::new(litellm_app::jobs::async_jobs::AsyncJobService::new(
+        litellm_app::jobs::async_jobs::JobServices {
+            repo: Arc::new(litellm_infra_postgres::async_jobs::PgAsyncJobRepo::new(
+                pools,
+            )),
+            resources: Arc::clone(&resources),
+            admission: Arc::clone(&admission),
+            credentials: Arc::clone(&credentials),
+            sealer: team_sealer as Arc<dyn litellm_app::resources::BindingSealer>,
+            snapshot: snapshot.clone(),
+            clock: Arc::clone(&clock),
+            ids: Arc::clone(&ids),
+        },
+        litellm_app::jobs::async_jobs::JobsConfig::default(),
+    ));
     let services = Arc::new(PipelineServices {
         auth: ApiAuthenticator::new(auth),
-        admission: Arc::new(admission),
+        admission,
         router,
         cache: Arc::new(cache),
         plugins: Arc::from(Vec::new()),
@@ -759,6 +775,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         credentials,
         responses,
         resources,
+        jobs,
         cfg: cfg
             .inference
             .inference_config(ESTIMATE_TOKENIZER, PLUGIN_POLICY_VERSION),

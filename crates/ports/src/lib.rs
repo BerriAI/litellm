@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 //! Trait contracts and shared wire types between the application layer and infrastructure.
 
+pub mod async_jobs;
 pub mod auth;
 pub mod billing;
 pub mod cache;

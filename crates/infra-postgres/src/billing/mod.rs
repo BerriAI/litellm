@@ -13,6 +13,7 @@
 
 mod admit;
 mod archive;
+mod async_jobs;
 mod effects;
 mod lease;
 mod ptu;
@@ -32,15 +33,18 @@ use litellm_domain::ids::{
 };
 use litellm_domain::limits::ScopeKind;
 use litellm_domain::limits::account::{AccountKey, account_id};
+use litellm_domain::managed::ManagedId;
 use litellm_domain::money::Money;
 use litellm_domain::usage::detail::UsageDetail;
+use litellm_ports::async_jobs::NewAsyncJob;
 use litellm_ports::billing::{
     Accrual, AdmissionAlert, AdmissionBatch, AdmitError, Admitted, BacklogSnapshot, BillingError,
     BillingRepo, Dispatched, ExpireOutcome, ExpiredOp, Lease, OperationScope, SettleEffect,
-    SettleOutcome, Settled, SettlementBatch,
+    SettleOutcome, Settled, SettlementBatch, Suspension,
 };
 use litellm_ports::clock::IdGen;
 use litellm_ports::jobs::LeaderLease;
+use litellm_ports::responses::SealedBytes;
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use sqlx::PgPool;
 use tracing::Instrument;
@@ -54,6 +58,7 @@ use crate::pools::PgPools;
 use crate::tenancy::{Audited, write_audit, write_audit_details};
 
 pub use admit::{LimitCopy, refresh_limit_copies};
+pub(crate) use async_jobs::register_derived;
 pub(crate) use settle::{RollupKey, RollupSource, rollup_keys};
 
 /// `budget_adjustments.reason` length bound (DDL CHECK).
@@ -217,6 +222,68 @@ impl BillingRepo for PgBillingRepo {
         let result = effects::apply(&self.jobs, &effects, &mut n)
             .instrument(span.clone())
             .await;
+        n.record(&span);
+        result
+    }
+
+    async fn accept_async(
+        &self,
+        op: OperationId,
+        job: NewAsyncJob,
+        lease: Lease,
+    ) -> Result<ManagedId, BillingError> {
+        let span = txn_span!("billing.accept_async_txn");
+        let mut n = Statements::default();
+        let result = async_jobs::accept_async(&self.pool, op, job, lease, &mut n)
+            .instrument(span.clone())
+            .await;
+        n.record(&span);
+        result
+    }
+
+    async fn record_provider_job(
+        &self,
+        op: OperationId,
+        lease: Lease,
+        sealed: SealedBytes,
+    ) -> Result<(), BillingError> {
+        let span = txn_span!("billing.record_job_txn");
+        let mut n = Statements::default();
+        let result = async_jobs::record_provider_job(&self.pool, op, lease, &sealed, &mut n)
+            .instrument(span.clone())
+            .await;
+        n.record(&span);
+        result
+    }
+
+    async fn suspend_async_job(
+        &self,
+        op: OperationId,
+        job: ManagedId,
+        poll_generation: u64,
+        cause: Suspension,
+    ) -> Result<(), BillingError> {
+        let event = match cause {
+            Suspension::DeadlinePassed => BillingEvent::AsyncJobTimeout,
+            Suspension::ProviderLost => BillingEvent::AsyncJobLost,
+        };
+        let item = Item {
+            op,
+            event,
+            payload: Payload::Expiry,
+        };
+        let effect = SettleEffect::SuspendAsyncJob {
+            op,
+            job,
+            poll_generation,
+            cause,
+        };
+        let span = txn_span!("billing.suspend_job_txn");
+        let mut n = Statements::default();
+        let result = settle::transact(&self.jobs, &*self.ids, None, vec![item], &[effect], &mut n)
+            .instrument(span.clone())
+            .await
+            .map(drop);
         n.record(&span);
         result
     }

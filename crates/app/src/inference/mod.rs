@@ -71,7 +71,7 @@ pub use stream::{
     post_commit_error_frames, strip_usage_chunk,
 };
 
-pub(crate) use settle::{completed, failed};
+pub(crate) use settle::{OwnedPricing, completed, failed, settle_with_retries};
 
 /// Settings of the call pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

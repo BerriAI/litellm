@@ -1172,6 +1172,36 @@ impl BillingRepo for LedgerDown {
         self.inner.rebound(op, new_bound, lease).await
     }
 
+    async fn accept_async(
+        &self,
+        op: OperationId,
+        job: litellm_ports::async_jobs::NewAsyncJob,
+        lease: ledger::Lease,
+    ) -> Result<litellm_domain::managed::ManagedId, ledger::BillingError> {
+        self.inner.accept_async(op, job, lease).await
+    }
+
+    async fn record_provider_job(
+        &self,
+        op: OperationId,
+        lease: ledger::Lease,
+        sealed: litellm_ports::responses::SealedBytes,
+    ) -> Result<(), ledger::BillingError> {
+        self.inner.record_provider_job(op, lease, sealed).await
+    }
+
+    async fn suspend_async_job(
+        &self,
+        op: OperationId,
+        job: litellm_domain::managed::ManagedId,
+        poll_generation: u64,
+        cause: ledger::Suspension,
+    ) -> Result<(), ledger::BillingError> {
+        self.inner
+            .suspend_async_job(op, job, poll_generation, cause)
+            .await
+    }
+
     async fn apply_effects(
         &self,
         effects: Vec<ledger::SettleEffect>,

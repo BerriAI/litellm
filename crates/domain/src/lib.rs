@@ -37,6 +37,7 @@ pub mod credential;
 pub mod error;
 pub mod identity;
 pub mod ids;
+pub mod jobs;
 pub mod keys;
 pub mod license;
 pub mod limits;

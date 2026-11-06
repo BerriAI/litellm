@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE async_jobs SET next_poll_at = clock_timestamp()\n                  WHERE job_id = $1\n                    AND state IN ('running', 'cancelling', 'finalizing', 'timed_out')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4ac21ba4e367bc1d4e6e79a99ffcfa43aabf7e851ed11a573d2071765610fb46"
+}

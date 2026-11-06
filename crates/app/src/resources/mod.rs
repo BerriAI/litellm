@@ -29,6 +29,7 @@ use crate::secrets::{SealError, TeamSealer};
 pub use reconcile::{DeletionProgress, ManagedResourceReconcile, ReconcileReport};
 pub use rewrite::{IdRewriter, RewriteError};
 pub use service::{Activation, CreateSpec, ManagedResourceService, Provisioned};
+pub(crate) use service::owner_of;
 
 /// Settings of the managed-resource feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
