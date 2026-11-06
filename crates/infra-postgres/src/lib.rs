@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod credentials;
 pub mod durability;
 pub mod end_users;
+pub mod event_log;
 pub mod error;
 pub mod idempotency;
 pub mod ids;

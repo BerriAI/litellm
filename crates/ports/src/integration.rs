@@ -130,6 +130,10 @@ pub enum EventLogError {
     Db(String),
 }
 
+/// The channel the sequencer notifies after every committed batch; the payload is the new high
+/// watermark.
+pub const EVENT_NOTIFY_CHANNEL: &str = "litellm_events";
+
 pub trait EventLogRepo: Send + Sync {
     fn sequence_batch<'a>(
         &'a self,
