@@ -29,6 +29,7 @@ impl AnthropicAdapter {
         &self,
         call: Call<'_, wire::Request>,
     ) -> Result<Outcome<wire::Response, wire::StreamEvent>, UpstreamError> {
+        litellm_infra_providers_core::media::gate_content("anthropic", &call.request.messages)?;
         let attempt = Attempt::of(&call);
         let model =
             upstream_model_of(call.deployment.row, call.deployment.captured_model).into_owned();

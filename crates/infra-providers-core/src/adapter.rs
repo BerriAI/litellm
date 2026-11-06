@@ -63,6 +63,8 @@ const DEFAULT_DONE_MARKER: &str = "[DONE]";
 const DEFAULT_RETRY_AFTER: &str = "retry-after";
 const JSON: &str = "application/json";
 const EVENT_STREAM: &str = "text/event-stream";
+const COUNT_TOKENS_QUIRK: &str = "count_tokens";
+const MEDIA_GATE: &str = "compat";
 
 /// What every adapter of one gateway shares.
 #[derive(Clone)]
@@ -187,6 +189,13 @@ impl CompatAdapter {
         if !spec.endpoints_for(&model).contains(W::PROTOCOL.protocol()) {
             return Err(refused(UpstreamErrorClass::BadRequest));
         }
+        let media = req
+            .client_media()
+            .map_err(|_| refused(UpstreamErrorClass::Server))?;
+        crate::media::check_media(MEDIA_GATE, &media).map_err(|err| {
+            tracing::debug!(reason = %err.reason, "compat_client_media_refused");
+            refused(UpstreamErrorClass::BadRequest)
+        })?;
         let unsafe_narrowing = spec.deployment_errors(&d.row.params);
         if !unsafe_narrowing.is_empty() {
             tracing::error!(deployment = %d.row.id, errors = ?unsafe_narrowing, "compat_deployment_removes_output_cap");
@@ -452,6 +461,10 @@ impl CompatAdapter {
         let credentials = call.credentials;
         let timeouts = call.timeouts;
         let budget = call.request_budget;
+        let content = serde_json::to_value(&call.request.messages)
+            .map_err(|_| refused(UpstreamErrorClass::Server))?;
+        crate::media::check_media(COUNT_TOKENS_QUIRK, &content)
+            .map_err(|_| refused(UpstreamErrorClass::BadRequest))?;
         let body = serde_json::to_vec(&messages::CountTokensRequest {
             model: model.clone(),
             ..call.request
@@ -954,6 +967,11 @@ trait Wire: ParamTarget + Send + 'static {
     fn wrap_response(resp: Self::Resp) -> UpstreamResponse;
     fn unwrap_response(resp: UpstreamResponse) -> Option<Self::Resp>;
 
+    /// The client-supplied content that can name media: checked before anything is sent.
+    fn client_media(&self) -> Result<Value, serde_json::Error> {
+        Ok(Value::Null)
+    }
+
     /// The output cap the request sends (the first cap alias it sets).
     fn output_cap(&self, spec: &ValidatedSpec) -> Option<u64> {
         spec.cap_aliases(Self::PROTOCOL)
@@ -991,6 +1009,10 @@ fn include_usage(options: &mut Option<chat::StreamOptions>) {
 
 impl Wire for chat::Request {
     type Resp = chat::Response;
+
+    fn client_media(&self) -> Result<Value, serde_json::Error> {
+        serde_json::to_value(&self.messages)
+    }
 
     fn into_body(self) -> FrozenBody {
         FrozenBody::Chat(self)
@@ -1172,6 +1194,10 @@ impl Streamed for completions::Request {
 impl Wire for responses::Request {
     type Resp = responses::Response;
 
+    fn client_media(&self) -> Result<Value, serde_json::Error> {
+        serde_json::to_value(&self.input)
+    }
+
     fn into_body(self) -> FrozenBody {
         FrozenBody::Responses(self)
     }
@@ -1226,6 +1252,10 @@ impl Streamed for responses::Request {
 
 impl Wire for messages::Request {
     type Resp = messages::Response;
+
+    fn client_media(&self) -> Result<Value, serde_json::Error> {
+        serde_json::to_value(&self.messages)
+    }
 
     fn into_body(self) -> FrozenBody {
         FrozenBody::Messages(self)

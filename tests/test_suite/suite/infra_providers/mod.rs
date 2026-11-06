@@ -6,6 +6,7 @@ mod compat;
 mod compat_response;
 mod core;
 mod google;
+mod media_gate;
 mod ollama;
 mod openai;
 mod spec;

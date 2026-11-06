@@ -99,6 +99,7 @@ impl BedrockAdapter {
         &self,
         call: Call<'_, messages::CountTokensRequest>,
     ) -> Result<messages::CountTokensResponse, UpstreamError> {
+        litellm_infra_providers_core::media::gate_content("bedrock", &call.request.messages)?;
         if !is_claude(call.deployment) {
             return Err(unexpressible("count_tokens_family"));
         }
