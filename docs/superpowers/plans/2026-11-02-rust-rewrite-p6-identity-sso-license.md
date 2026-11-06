@@ -1258,6 +1258,8 @@ CREATE TABLE invitations (
 
 ---
 
+**E-T28-3（控制方，2026-11-06）**：Task 28 没有交付 E-T21-3 登记的 SCIM 录制回放驱动，核对代码与测试均不存在，P12 Task 40b 依赖它，P12 的 G12 live 债也依赖它。裁定落点为本任务（Task 30）：Task 30 在回归集之前先交付该驱动（`tests/test_suite/support` 下的回放驱动加至少一份录制样本的回放用例，按 E-LIVE-1 在无环境时回放而不是 skip），作为 Task 30 的第一步。"已登录账户接受邀请"路径与邀请创建的每 actor 限流依赖 Task 29 的 `invitations` 资源，落点为 Task 29 完成后的 Task 31 评估，评估结论写入 Task 31 报告。
+
 ### Task 30: 门控接线收尾、D-P4 与 L-1 回归集（§8.17.1、§8.17.5、§8.17.14，D24、D25）
 
 **Files:**
