@@ -288,10 +288,10 @@ async fn drive(
     phase: Arc<Phase>,
     events: mpsc::Sender<Event>,
 ) {
-    if let Err(error) = run(&mut multipart, &limits, &phase, &events).await {
-        if events.send(Event::Failed(error)).await.is_err() {
-            tracing::debug!(event = "upload_consumer_gone", ?error);
-        }
+    if let Err(error) = run(&mut multipart, &limits, &phase, &events).await
+        && events.send(Event::Failed(error)).await.is_err()
+    {
+        tracing::debug!(event = "upload_consumer_gone", ?error);
     }
 }
 

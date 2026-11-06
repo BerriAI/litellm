@@ -649,8 +649,7 @@ impl FileCheck {
         let filename = safe_name(filename.ok_or(UploadError::UnsupportedMedia)?)?;
         let lowered = filename.as_str().to_ascii_lowercase();
         let rest: Vec<&str> = lowered.split('.').skip(1).collect();
-        let extension = *rest.last().ok_or(UploadError::UnsupportedMedia)?;
-        let middle = &rest[..rest.len().saturating_sub(1)];
+        let (extension, middle) = rest.split_last().ok_or(UploadError::UnsupportedMedia)?;
         if middle
             .iter()
             .any(|segment| EXECUTABLE_SEGMENTS.contains(segment))
@@ -659,7 +658,7 @@ impl FileCheck {
         }
         let rule = RULES
             .iter()
-            .find(|rule| rule.ext == extension && route.kinds().contains(&rule.kind))
+            .find(|rule| rule.ext == *extension && route.kinds().contains(&rule.kind))
             .ok_or(UploadError::UnsupportedMedia)?;
         let essence = declared_essence(content_type)?;
         if essence != GENERIC && !rule.types.contains(&essence.as_str()) {
@@ -881,7 +880,7 @@ impl Pump {
             return self.forward(chunk).await;
         }
         let room = SNIFF_WINDOW.saturating_sub(self.head.len());
-        self.head.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        self.head.extend(chunk.iter().take(room));
         self.held.push(chunk);
         if self.head.len() >= SNIFF_WINDOW {
             return self.release().await;
