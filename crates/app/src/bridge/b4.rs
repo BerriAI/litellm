@@ -11,8 +11,8 @@ use super::{
         search_result_text, system_texts, text_extra, thinking_effort, unsupported_params, user_id,
     },
     b7::{
-        ReplyCx, ResponseError, ResponsesReader, StreamFault, Streamed, drive, reply_from_responses,
-        respond,
+        ReplyCx, ResponseError, ResponsesReader, StreamFault, Streamed, drive,
+        reply_from_responses, respond,
     },
     data_url_of, from_raw, malformed, to_raw,
 };

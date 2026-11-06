@@ -724,7 +724,10 @@ pub(super) fn messages_response(
         .map(|tokens| messages_usage(tokens, rec))
         .transpose()?;
     let choice = only_choice(reply.choices, rec)?;
-    let refused = choice.parts.iter().any(|part| matches!(part, Out::Refusal(_)));
+    let refused = choice
+        .parts
+        .iter()
+        .any(|part| matches!(part, Out::Refusal(_)));
     let mut content: Vec<messages::ContentBlock> = Vec::new();
     for part in choice.parts {
         match part {
@@ -882,8 +885,10 @@ impl MessagesWriter {
         let index = match self.text {
             Some(index) => index,
             None => {
-                let (index, start) =
-                    self.block_start(messages::ContentBlock::Text(text_block(String::new(), None)));
+                let (index, start) = self.block_start(messages::ContentBlock::Text(text_block(
+                    String::new(),
+                    None,
+                )));
                 self.text = Some(index);
                 out.push(start);
                 index
@@ -950,7 +955,12 @@ impl MessagesWriter {
         out
     }
 
-    fn tool(&mut self, slot: u32, id: String, name: String) -> Result<Vec<messages::StreamEvent>, StreamFault> {
+    fn tool(
+        &mut self,
+        slot: u32,
+        id: String,
+        name: String,
+    ) -> Result<Vec<messages::StreamEvent>, StreamFault> {
         let input = empty_input().ok_or(StreamFault::Malformed)?;
         let mut out = self.close_thinking();
         out.extend(self.close_text());

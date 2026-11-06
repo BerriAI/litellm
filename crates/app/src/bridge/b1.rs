@@ -1412,7 +1412,11 @@ fn chat_message(parts: Vec<Out>) -> chat::AssistantMessage {
                 });
             }
             Out::Sealed(Sealed::Encrypted { id, value }) => {
-                items.push(reasoning_item(id.as_deref(), &std::mem::take(&mut thought), &value));
+                items.push(reasoning_item(
+                    id.as_deref(),
+                    &std::mem::take(&mut thought),
+                    &value,
+                ));
             }
             Out::Call {
                 id,
@@ -1532,9 +1536,8 @@ impl ChatWriter {
             choices: vec![chat::ChunkChoice {
                 index: choice,
                 delta,
-                finish_reason: finish.map_or(Nullable::Null, |reason| {
-                    Nullable::Value(reason.to_owned())
-                }),
+                finish_reason: finish
+                    .map_or(Nullable::Null, |reason| Nullable::Value(reason.to_owned())),
                 logprobs: Nullable::Absent,
                 extra: Extra::new(),
             }],
@@ -1567,7 +1570,8 @@ impl ChatWriter {
             },
             Sealed::Encrypted { id, value } => {
                 let mut delta = chat::Delta::default();
-                let item = reasoning_item(id.as_deref(), &std::mem::take(&mut self.thought), &value);
+                let item =
+                    reasoning_item(id.as_deref(), &std::mem::take(&mut self.thought), &value);
                 delta
                     .extra
                     .insert("reasoning_items".to_owned(), Value::Array(vec![item]));
@@ -1743,5 +1747,10 @@ where
         enabled: answer.0,
         slots: BTreeSet::new(),
     };
-    drive(dst, reader, ChatWriter::new(cx.created), cx.bridge.unsupported)
+    drive(
+        dst,
+        reader,
+        ChatWriter::new(cx.created),
+        cx.bridge.unsupported,
+    )
 }
