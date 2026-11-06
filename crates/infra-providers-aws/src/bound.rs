@@ -1,0 +1,135 @@
+//! The cost upper bound of a Bedrock call (§7.3.8, §8.2). Input is the exact CountTokens figure
+//! for Claude (documented as the billed number), else the catalog context window; output is the
+//! cap the call sends times `n`, which is the model's maximum when the call carries none. What
+//! cannot be bounded fails closed: reasoning of a model whose cap does not cover it, images of a
+//! model the gateway cannot count, and tools the upstream runs and bills by itself.
+
+use litellm_domain::cost::apply::PricingContext;
+use litellm_domain::cost::bound::{
+    BoundInputs, Unboundable, UpperBound, output_cap, price_upper_bound, token_bound_usage,
+};
+use litellm_domain::cost::version::PriceVersion;
+use litellm_domain::usage::Usage;
+use litellm_ports::provider::{
+    CostBoundProvider, DeploymentView, FrozenBody, FrozenRequest, Provider, upstream_model_of,
+};
+use litellm_protocol::messages;
+
+use crate::{BedrockAdapter, default_max_tokens, is_claude, smaller};
+
+const fn fail(unit: &'static str, reason: &'static str) -> Unboundable {
+    Unboundable { unit, reason }
+}
+
+const REASONING: &str = "reasoning";
+const REASONING_OFF: &str = "none";
+/// Anthropic's client-executed tool types: the model asks, the client runs them.
+const CLIENT_TOOL_PREFIXES: [&str; 3] = ["computer_", "bash_", "text_editor_"];
+
+fn client_tool(tool: &messages::Tool) -> bool {
+    tool.is_custom()
+        || tool.kind.as_deref().is_some_and(|kind| {
+            CLIENT_TOOL_PREFIXES
+                .iter()
+                .any(|prefix| kind.starts_with(prefix))
+        })
+}
+
+/// The request declares a tool the upstream runs and bills by itself, or one the gateway cannot
+/// classify.
+fn server_tool(body: &FrozenBody) -> bool {
+    match body {
+        FrozenBody::Chat(request) => {
+            request.web_search_options.is_some()
+                || request
+                    .tools
+                    .iter()
+                    .flatten()
+                    .any(|tool| tool.kind != "function")
+        }
+        FrozenBody::Messages(request) => {
+            request.mcp_servers.is_some() || !request.tools.iter().flatten().all(client_tool)
+        }
+        _ => false,
+    }
+}
+
+fn reasoning_requested(body: &FrozenBody) -> bool {
+    match body {
+        FrozenBody::Chat(request) => {
+            request
+                .reasoning_effort
+                .as_deref()
+                .is_some_and(|effort| effort != REASONING_OFF)
+                || request.extra.contains_key("thinking")
+        }
+        FrozenBody::Messages(request) => request
+            .thinking
+            .as_ref()
+            .is_some_and(|thinking| thinking.kind != "disabled"),
+        _ => false,
+    }
+}
+
+impl CostBoundProvider for BedrockAdapter {
+    fn bound(
+        &self,
+        d: &DeploymentView<'_>,
+        req: &FrozenRequest,
+        price: &PriceVersion,
+    ) -> Result<UpperBound, Unboundable> {
+        let model = upstream_model_of(d.row, d.captured_model);
+        let entry = self
+            .deps
+            .prices
+            .model(price, &self.id(), &model)
+            .ok_or(fail("cost", "price_missing"))?;
+        let caps = &entry.capabilities;
+        let claude = is_claude(d);
+        let requested = match &req.body {
+            FrozenBody::Chat(body) => smaller(body.max_completion_tokens, body.max_tokens),
+            FrozenBody::Messages(body) => Some(body.max_tokens),
+            _ => return Err(fail("output_text", "protocol_not_served")),
+        };
+        if server_tool(&req.body) {
+            return Err(fail("server_tool_calls", "unbounded"));
+        }
+        if !claude && req.has_images {
+            return Err(fail("image_in", "unbounded"));
+        }
+        let reasoning = caps.supports.contains(REASONING) || reasoning_requested(&req.body);
+        if reasoning && !claude {
+            return Err(fail("output_reasoning", "reasoning_not_in_cap"));
+        }
+        let sent = requested.or_else(|| default_max_tokens(d));
+        if sent
+            .zip(caps.max_output_tokens)
+            .is_some_and(|(sent, max)| sent > max)
+        {
+            return Err(fail("output_text", "cap_above_model_limit"));
+        }
+        let output = output_cap(sent, None, caps.max_output_tokens)?;
+        let input = match req.input_tokens.filter(|_| claude) {
+            Some(tokens) => tokens,
+            None => caps
+                .max_input_tokens
+                .ok_or(fail("input_uncached", "missing_input"))?,
+        };
+        let inputs = BoundInputs {
+            input_tokens: Some(input),
+            output_cap: Some(output),
+            n: req.n,
+            streaming: req.streaming,
+            ..BoundInputs::default()
+        };
+        let ctx = PricingContext {
+            at: self.deps.clock.now(),
+            explicit_cache: false,
+            price_version: *price,
+        };
+        let prices = &entry.lowered.prices;
+        let adjustments = &entry.lowered.adjustments;
+        let usage = token_bound_usage(prices, adjustments, &inputs, &Usage::estimated(), &ctx)?;
+        price_upper_bound(prices, adjustments, &usage, &ctx)
+    }
+}

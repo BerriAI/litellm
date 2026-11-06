@@ -1,0 +1,329 @@
+//! Sending a Bedrock request: the runtime endpoint of the deployment, the signing region, SigV4
+//! or bearer authorization, failure classification and the deadlines of one attempt.
+
+use std::time::{Instant, SystemTime};
+
+use bytes::Bytes;
+use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
+use http::header::{ACCEPT, CONTENT_TYPE};
+use http::{HeaderMap, HeaderValue, Method};
+use litellm_domain::router::{Timeouts, UpstreamErrorClass};
+use litellm_infra_cloud_auth::aws::is_valid_region;
+use litellm_infra_http::{HttpError, OutboundResponse};
+use litellm_infra_providers_core::deadline::{attempt_deadline, complete_by, stream_by};
+use litellm_infra_providers_core::error::{ErrorRule, classify, transport_error};
+use litellm_infra_providers_core::retry_after::retry_after;
+use litellm_infra_providers_core::stream::aws_event_frames;
+use litellm_infra_providers_core::transport::{PodRoute, Transport};
+use litellm_ports::provider::{
+    Call, DeploymentView, ResolvedCredentials, StreamItem, UpstreamError,
+};
+use url::Url;
+
+use crate::event_stream::{Dialect, events};
+use crate::{BedrockAdapter, refused};
+
+/// The SigV4 service name of Bedrock Runtime.
+pub const SERVICE: &str = "bedrock";
+/// Deployment parameter: the AWS region requests are signed for.
+pub const PARAM_REGION: &str = "region";
+/// Largest non-streaming response body read.
+pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// Largest error body read for classification.
+pub const MAX_ERROR_BYTES: usize = 64 * 1024;
+const MAX_ERROR_TYPE_BYTES: usize = 128;
+const JSON: &str = "application/json";
+pub(crate) const ACCEPT_JSON: &str = JSON;
+pub(crate) const ACCEPT_EVENT_STREAM: &str = "application/vnd.amazon.eventstream";
+const ERROR_TYPE_HEADER: &str = "x-amzn-errortype";
+const INPUT_TOO_LONG: &str = "Input is too long";
+
+/// What one attempt needs besides the request body.
+pub(crate) struct Attempt<'a> {
+    pub(crate) deployment: &'a DeploymentView<'a>,
+    pub(crate) credentials: &'a ResolvedCredentials,
+    pub(crate) timeouts: Timeouts,
+    pub(crate) request_budget: Instant,
+    pub(crate) route: PodRoute<'a>,
+}
+
+impl<'a> Attempt<'a> {
+    pub(crate) fn of<R>(call: &Call<'a, R>) -> Attempt<'a> {
+        Attempt {
+            deployment: call.deployment,
+            credentials: call.credentials,
+            timeouts: call.timeouts,
+            request_budget: call.request_budget,
+            route: PodRoute::of(call),
+        }
+    }
+}
+
+pub(crate) struct Outbound {
+    transport: Transport,
+    request: http::Request<Bytes>,
+}
+
+/// `[a-z0-9-]` region of a `bedrock-runtime[-fips].<region>.amazonaws.com[.cn]` host.
+fn region_of_host(host: &str) -> Option<&str> {
+    let mut labels = host.split('.');
+    let service = labels.next()?;
+    if service != "bedrock-runtime" && service != "bedrock-runtime-fips" {
+        return None;
+    }
+    let region = labels.next()?;
+    let rest: Vec<&str> = labels.collect();
+    matches!(
+        rest.as_slice(),
+        ["amazonaws", "com"] | ["amazonaws", "com", "cn"]
+    )
+    .then_some(region)
+}
+
+/// The region of an `arn:<partition>:bedrock:<region>:<account>:...` model id.
+fn region_of_arn(model: &str) -> Option<&str> {
+    let mut fields = model.split(':');
+    (fields.next()? == "arn").then_some(())?;
+    fields.next()?;
+    (fields.next()? == "bedrock").then_some(())?;
+    fields.next().filter(|region| !region.is_empty())
+}
+
+/// A platform deployment may override the runtime endpoint (D23, a gateway-wide private
+/// endpoint or a replay upstream). An organization's deployment reaches only an official
+/// `bedrock-runtime` host over https, in the region it names, so its credentials and the request
+/// never go to a host the tenant picked.
+fn endpoint_allowed(d: &DeploymentView<'_>) -> bool {
+    if d.row.owner_org.is_none() {
+        return true;
+    }
+    let url = d.base_url;
+    let host_region = url.host_str().and_then(region_of_host);
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && host_region.is_some()
+        && d.provider_params
+            .get(PARAM_REGION)
+            .is_none_or(|region| Some(region.as_str()) == host_region)
+}
+
+/// The signing region: the deployment's `region`, else the endpoint host's, else the model ARN's.
+pub(crate) fn region_of(d: &DeploymentView<'_>, model: &str) -> Option<String> {
+    d.provider_params
+        .get(PARAM_REGION)
+        .map(String::as_str)
+        .or_else(|| d.base_url.host_str().and_then(region_of_host))
+        .or_else(|| region_of_arn(model))
+        .filter(|region| is_valid_region(region))
+        .map(str::to_owned)
+}
+
+/// Percent-encodes everything but the unreserved characters, so that `:` and `/` of a model id
+/// or ARN stay inside one path segment (SigV4 then double-encodes it in the canonical request).
+pub(crate) fn encode_segment(segment: &str) -> String {
+    segment
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(byte).to_string()
+            }
+            other => format!("%{other:02X}"),
+        })
+        .collect()
+}
+
+/// `{base}/model/{model}/{action}` with the model encoded as one path segment.
+pub(crate) fn endpoint(base: &Url, model: &str, action: &str) -> String {
+    let base = base.as_str().trim_end_matches('/');
+    format!("{base}/model/{}/{action}", encode_segment(model))
+}
+
+fn error_rules() -> Vec<ErrorRule> {
+    vec![
+        ErrorRule {
+            status: Some(400),
+            body_contains: INPUT_TOO_LONG.to_owned(),
+            class: UpstreamErrorClass::ContextWindow,
+        },
+        ErrorRule {
+            status: Some(424),
+            body_contains: String::new(),
+            class: UpstreamErrorClass::Server,
+        },
+    ]
+}
+
+/// The error type Bedrock names in `x-amzn-errortype` (`ThrottlingException:http://...`).
+fn provider_code(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(ERROR_TYPE_HEADER)?.to_str().ok()?;
+    let name = value.split(':').next()?;
+    (!name.is_empty()
+        && name.len() <= MAX_ERROR_TYPE_BYTES
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+    .then(|| name.to_owned())
+}
+
+fn after_send(err: &HttpError) -> UpstreamError {
+    UpstreamError {
+        sent: true,
+        ..transport_error(err)
+    }
+}
+
+impl BedrockAdapter {
+    /// A signed (or bearer-authorized) POST of `body` to `action` of `model`.
+    pub(crate) async fn outbound(
+        &self,
+        attempt: &Attempt<'_>,
+        model: &str,
+        action: &str,
+        body: Bytes,
+        accept: &'static str,
+    ) -> Result<Outbound, UpstreamError> {
+        if !endpoint_allowed(attempt.deployment) {
+            tracing::error!(
+                deployment = %attempt.deployment.row.id,
+                "bedrock_endpoint_is_not_an_aws_runtime_host"
+            );
+            return Err(refused(UpstreamErrorClass::Server));
+        }
+        let url = endpoint(attempt.deployment.base_url, model, action);
+        let mut request = http::Request::builder()
+            .method(Method::POST)
+            .uri(url.as_str())
+            .body(body)
+            .map_err(|_| refused(UpstreamErrorClass::Server))?;
+        request
+            .headers_mut()
+            .insert(ACCEPT, HeaderValue::from_static(accept));
+        request
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
+        self.authorize(&mut request, attempt, model).await?;
+        let transport = Transport::new(
+            self.deps.http.clone(),
+            self.deps.global_policy.clone(),
+            attempt.deployment,
+            attempt.route,
+        )?;
+        Ok(Outbound { transport, request })
+    }
+
+    async fn authorize(
+        &self,
+        request: &mut http::Request<Bytes>,
+        attempt: &Attempt<'_>,
+        model: &str,
+    ) -> Result<(), UpstreamError> {
+        match attempt.credentials {
+            ResolvedCredentials::None if attempt.deployment.row.owner_org.is_some() => {
+                tracing::error!(
+                    deployment = %attempt.deployment.row.id,
+                    "bedrock_organization_deployment_without_credentials"
+                );
+                Err(refused(UpstreamErrorClass::Auth))
+            }
+            ResolvedCredentials::None => Ok(()),
+            ResolvedCredentials::Header { name, value } => {
+                let mut value = HeaderValue::from_str(value.expose())
+                    .map_err(|_| refused(UpstreamErrorClass::Auth))?;
+                value.set_sensitive(true);
+                request.headers_mut().insert(name.clone(), value);
+                Ok(())
+            }
+            ResolvedCredentials::AwsSigV4(signer) => {
+                let region = region_of(attempt.deployment, model).ok_or_else(|| {
+                    tracing::error!(
+                        deployment = %attempt.deployment.row.id,
+                        "bedrock_region_unresolved"
+                    );
+                    refused(UpstreamErrorClass::Server)
+                })?;
+                let at = SystemTime::from(self.deps.clock.now());
+                signer
+                    .sign(request, SERVICE, &region, at)
+                    .await
+                    .map_err(|error| {
+                        tracing::error!(%error, "bedrock_signing_failed");
+                        refused(UpstreamErrorClass::Auth)
+                    })
+            }
+            _ => Err(refused(UpstreamErrorClass::Auth)),
+        }
+    }
+
+    /// The response when its status is 2xx, else its classified failure.
+    async fn success(&self, response: OutboundResponse) -> Result<OutboundResponse, UpstreamError> {
+        if response.status.is_success() {
+            return Ok(response);
+        }
+        let status = response.status.as_u16();
+        let headers = response.headers.clone();
+        let body = response
+            .bytes_limited(MAX_ERROR_BYTES)
+            .await
+            .unwrap_or_default();
+        let class = classify(status, &body, &error_rules());
+        tracing::debug!(status, class = class.name(), "bedrock_upstream_error");
+        Err(UpstreamError {
+            class,
+            status: Some(status),
+            provider_code: provider_code(&headers),
+            retry_after: retry_after(&headers, &["retry-after"], self.deps.clock.now()),
+            sent: true,
+        })
+    }
+
+    /// One non-streaming exchange within `total_non_stream`: the body of a 2xx response.
+    pub(crate) async fn exchange(
+        &self,
+        out: Outbound,
+        attempt: &Attempt<'_>,
+        max_bytes: usize,
+    ) -> Result<Bytes, UpstreamError> {
+        let timeouts = attempt.timeouts;
+        let deadline = attempt_deadline(
+            Instant::now(),
+            timeouts.total_non_stream,
+            attempt.request_budget,
+        );
+        let exchange = async {
+            let sent = out.transport.send(out.request, &timeouts).await?;
+            let response = self.success(sent.response).await?;
+            response
+                .bytes_limited(max_bytes)
+                .await
+                .map_err(|err| after_send(&err))
+        };
+        complete_by(exchange, deadline).await
+    }
+
+    /// The items of an event-stream response: the stream opens within `ttft`, the first content
+    /// item arrives by it and every later item within `idle`.
+    pub(crate) async fn open_stream<D: Dialect>(
+        &self,
+        out: Outbound,
+        attempt: &Attempt<'_>,
+        dialect: D,
+    ) -> Result<BoxStream<'static, Result<StreamItem<D::Chunk>, UpstreamError>>, UpstreamError>
+    {
+        let timeouts = attempt.timeouts;
+        let first_by = attempt_deadline(Instant::now(), timeouts.ttft, attempt.request_budget);
+        let opened = async {
+            let sent = out.transport.send(out.request, &timeouts).await?;
+            self.success(sent.response).await
+        };
+        let response = complete_by(opened, first_by).await?;
+        let frames = aws_event_frames(response.into_stream()).boxed();
+        Ok(stream_by(
+            events(frames, dialect),
+            first_by,
+            timeouts.idle,
+            |item| matches!(item, StreamItem::Event(chunk) if D::carries_content(chunk)),
+        )
+        .boxed())
+    }
+}
