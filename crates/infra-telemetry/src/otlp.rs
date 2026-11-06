@@ -291,7 +291,7 @@ const LEGACY_KEYS: [(&str, &str); 10] = [
 /// name is reported as unsupported, never ignored silently.
 pub fn legacy_otel(variable: &str) -> Option<LegacyOtel> {
     if let Some((_, key)) = LEGACY_KEYS.iter().find(|(name, _)| *name == variable) {
-        return Some(LegacyOtel::Key(*key));
+        return Some(LegacyOtel::Key(key));
     }
     (variable.starts_with("OTEL_") || variable.starts_with("LITELLM_OTEL_"))
         .then_some(LegacyOtel::Unsupported)
