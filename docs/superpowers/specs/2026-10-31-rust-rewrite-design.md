@@ -4213,7 +4213,10 @@ pub struct GuardrailBlocked {
   - 校验 `Destination`、`Recipient`（等于本 provider 的 ACS）、`Audience`（等于 SP entityID）、`NotBefore`/`NotOnOrAfter`（允许 60s 偏差）、`SubjectConfirmationData`；断言有效期不得超过 7 天，超过即拒绝（重放缓存窗口上限为 7 天，窗口必须不短于断言可被接受的时间）。**实现期回写（E-T21-4）**：接受时的时钟偏差与重放保留的宽限是同一个常量 `ports::identity::SAML_CLOCK_SKEW_S`（60 秒），重放窗口上限为 `ports::sessions::MAX_REPLAY_MS`，不再各写一份。包装层自行以 `SamlExpectations.now` 判定 `NotBefore`、`NotOnOrAfter` 与 `IssueInstant`，`bergshamra` 只做 XML-DSig 验签。
   - SAML 邮箱信任：`email_verified` 必须为 `Some(true)` 才视为可信。SAML 协议没有 `email_verified` 概念，验证器只有当邮箱是从被已验证签名所覆盖的 Assertion 节点读出时才设为 `Some(true)`，邮箱不在签名覆盖的节点里则为 `None`（不可信）；SAML IdP 由管理员配置且证书被预置并固定，故签名覆盖的断言邮箱视为 IdP 声明的已验证邮箱（P6 计划 E-T21-0b）。组织级 JIT 仍要求邮箱域名属于该组织已验证的域名，`EmailInUse` 规则不变，邮箱规范化沿用 domain 的统一函数。
   - SP 发起时校验 `InResponseTo`，与 Redis 中 `saml_req:{id}` 绑定。IdP 发起默认关闭。重放缓存适用于**全部** SAML 流程（SP 发起与 IdP 发起）：Assertion ID 以 SET NX 写入 Redis `saml_replay:{assertion_id}`，保留到 NotOnOrAfter + 允许的时钟偏差（60s），重复使用即拒绝；Redis 不可用时 fail closed（adr_009 第 7 项）。重放键按 provider 隔离，同一 Assertion ID 出现在两个 provider 不算重放。
-  - **SP 发起的登录 CSRF 绑定（实现期回写，E-T21-2）**：与 OIDC 一致，`saml_start` 返回 32 字节随机 `binding`，FlowStore 只存其 SHA-256；`saml_acs` 在验签之前以常量时间比较，不符返回 `BindingMismatch`。`binding` 放入独立 cookie 由 api-http 负责（属性见 Task 28 落地后回写）。IdP 发起（unsolicited）默认关闭，开启时没有 binding 校验，但仍受重放缓存与 provider 的 allowed 配置约束。
+  - **SP 发起的登录 CSRF 绑定（实现期回写，E-T21-2）**：与 OIDC 一致，`saml_start` 返回 32 字节随机 `binding`，FlowStore 只存其 SHA-256；`saml_acs` 在验签之前以常量时间比较，不符返回 `BindingMismatch`。`binding` 放入独立 cookie 由 api-http 负责（实现期回写，P6 Task 28，见下一条）。IdP 发起（unsolicited）默认关闭，开启时没有 binding 校验，但仍受重放缓存与 provider 的 allowed 配置约束。
+  - **浏览器流的 binding cookie（实现期回写，P6 Task 28，E-T21-2(6) 的落地与偏离）**：OIDC 与 SAML 各用一个独立 cookie（`litellm_oidc_binding`、`litellm_saml_binding`），都是 `HttpOnly`、`Path` 限定在各自的路由前缀（`/auth/v1/oidc`、`/auth/v1/saml`）、`Max-Age` 600 秒，流程结束（成功或失败）时都清除，所有回复带 `Cache-Control: no-store`。OIDC 的 cookie 为 `Secure; SameSite=Lax`。**SAML 的 cookie 为 `Secure; SameSite=None`，不同于 OIDC，偏离 E-T21-2(6) 原写的"属性同 OIDC（Lax）"**：SAML 响应由 IdP 页面经跨站 POST 送到 ACS，浏览器不会在跨站 POST 上附带 `Lax` cookie，按 Lax 设置则每一次 SP 发起的登录都会因没有 binding 而失败。取舍是，`SameSite=None` 让这个 cookie 在跨站请求中也会发出，因此防登录 CSRF 的责任不再由 cookie 属性承担，而由两道校验承担：`InResponseTo` 与 Redis 中 `saml_req:{id}` 的 GETDEL 绑定（攻击者拿不到受害者发起的请求 id，也不能让同一请求被用两次），以及断言重放缓存（§8.21.4 加固条目）。binding 比较仍在验签之前以常量时间进行。仅在明文 http 的开发配置（`secure = false`）下，SAML cookie 退回 `Lax`，因为浏览器不接受不带 `Secure` 的 `SameSite=None`。
+  - **ACS 为每个 provider 一个地址（实现期回写，P6 Task 28）**：`POST /auth/v1/saml/{provider_id}/acs`，与 `Recipient`、`Destination` 的"等于本 provider 的 ACS"一致；Task 21 的实现曾用固定的 `/auth/v1/saml/acs`，已改为按 provider 推导。ACS 成功与失败都以 303 重定向（POST 之后必须用 GET 跟随），OIDC 回调为 302；请求体必须是 `application/x-www-form-urlencoded`，表单不超过 384 KiB（超出返回 413），其他媒体类型返回 415。
+  - **浏览器流的错误码（实现期回写，P6 Task 28，E-T20-1(6)）**：失败一律重定向到 `/ui/login?error=<code>`，`<code>` 只有 `login_failed` 与 `license_required` 两种。`SsoError` 因 E-T20-1(6) 保持粗粒度（`Refused` 同时覆盖邮箱已被占用、未被邀请、策略拒绝等），所以 `email_in_use` 与 `throttled` 不会出现在浏览器登录流中，这样登录页也不会成为邮箱存在性或限流状态的探测面。`return_to` 只接受同源相对路径，不合格时回到 `/`。
   - **拒绝原因的展示**：拒绝原因只进入 app 层与审计，不对终端用户展示。攻击者可控的文本（`Algorithm`、`Status` 等）在进入日志前截断到 128 字节并做 Debug 转义（`ports::identity::display_untrusted`）。
   - NameID 与属性值都从**规范化后的文本节点**读取，防止注释注入，对应 CVE-2017-11427 这一类问题。
 - SP metadata 通过 `GET /auth/v1/saml/{provider_id}/metadata` 提供。SP 签名证书来自该 provider 的 credential，支持请求签名（AuthnRequestsSigned）与双证书轮换。
@@ -4234,7 +4237,7 @@ pub struct GuardrailBlocked {
 - **平台级 IdP**：JIT 创建不属于任何组织的 User，不带角色，与 §8.1"未映射用户只获得登录资格"一致。组织成员关系只能来自 role mapping 或管理员邀请。
 - **组织级 IdP**：只有同时满足以下条件才允许 JIT：provider 开启了 `jit_enabled`；email 可信（§8.21.4）；email 域名属于**本组织已验证**的域名（`org_email_domains.status = verified`）。新用户的 `home_org_id` 等于该组织，并计入 `idp_users` 等计数器（§8.17.9，事务内执行）。
 - **域名认领**：org_admin 发起认领后，系统生成 DNS TXT 挑战（`_litellm-verify.<domain>`），由 §8.16 任务通过 `infra-http` 的 DNS resolver 验证。离线部署可以改由 platform_admin 人工批准。**同一个域名全局只能被一个组织认领**（唯一约束），防止组织 B 认领 `acme.com` 来截获 A 的用户。
-- **邀请与关联（实现期回写，P6 Task 27，E-T27-2、E-T27-3、E-T27-4）**：邀请不预建用户、不占席位，也不在邀请时检查邮箱是否已属于某个账户（预建全局唯一的用户行会使邮箱存在性在邀请时可被探测，是被推翻的旧设计）。`invitations` 行只带 org、可选 team、规范化邮箱、角色、邀请者与过期时间，同一邮箱可同时有多个组织的 pending 邀请。已有账户的判定只发生在 `claim`，对持有邮箱所发 token 的人才返回"该邮箱已有账户"（`AccountExists`），不泄露给邀请者；席位在 `claim` 创建用户时按 `InviteUser` 硬点计（超限返回 `LicenseLimit`），邀请本身不受席位限制。邀请链接永不返回给邀请者，只经 `InvitationDelivery` 端口发往被邀请邮箱（详见 §8.23.23）。SSO 登录按 §8.21.4 的邀请匹配规则消费邀请并创建新用户，不自动关联已有账户。其他账户合并只能由管理员显式发起（`POST /admin/v1/user-identities/merge`），这对应旧系统 SCIM 占位用户合并 `scim_v2.py:2106`；合并同时作废该邮箱的全部 pending 邀请（范围是全部组织，审计 details 记录作废条数）。**当前限制**：已有账户（含平台管理员与 SSO 用户）无法通过邀请加入第二个组织，"已登录且邮箱已验证的账户接受邀请，只加成员关系不建用户"的路径登记 Task 28，在其落地前由管理员直接加成员关系。
+- **邀请与关联（实现期回写，P6 Task 27，E-T27-2、E-T27-3、E-T27-4）**：邀请不预建用户、不占席位，也不在邀请时检查邮箱是否已属于某个账户（预建全局唯一的用户行会使邮箱存在性在邀请时可被探测，是被推翻的旧设计）。`invitations` 行只带 org、可选 team、规范化邮箱、角色、邀请者与过期时间，同一邮箱可同时有多个组织的 pending 邀请。已有账户的判定只发生在 `claim`，对持有邮箱所发 token 的人才返回"该邮箱已有账户"（`AccountExists`），不泄露给邀请者；席位在 `claim` 创建用户时按 `InviteUser` 硬点计（超限返回 `LicenseLimit`），邀请本身不受席位限制。邀请链接永不返回给邀请者，只经 `InvitationDelivery` 端口发往被邀请邮箱（详见 §8.23.23）。SSO 登录按 §8.21.4 的邀请匹配规则消费邀请并创建新用户，不自动关联已有账户。其他账户合并只能由管理员显式发起（`POST /admin/v1/user-identities/merge`），这对应旧系统 SCIM 占位用户合并 `scim_v2.py:2106`；合并同时作废该邮箱的全部 pending 邀请（范围是全部组织，审计 details 记录作废条数）。**当前限制**：已有账户（含平台管理员与 SSO 用户）无法通过邀请加入第二个组织，"已登录且邮箱已验证的账户接受邀请，只加成员关系不建用户"的路径在 Task 28 没有交付（公共面只有 `get_token` 与 `claim_token`，二者只服务本地密码新用户），仍然是未完成项，登记 Task 29 与 Task 31 评估落点，在其落地前由管理员直接加成员关系。
 - 旧 `ALLOWED_EMAIL_DOMAINS` 与"受限 SSO 组"（`ui_sso.py:3720`）在新系统中对应 provider config 的 `allowed_email_domains` 与 `required_groups`，校验在 `resolve_login` 第 5 步执行。
 
 #### 8.21.6 角色映射与上限
@@ -4260,6 +4263,11 @@ pub struct GuardrailBlocked {
   5. 授权失效时返回 403（§8.17.4），网关数据不变。IdP 侧的失败重试不会造成撤销。
 - **限额**：开户与重新激活在写事务内执行 `users` 与 `idp_users` 计数（§8.17.9）。
 - `externalId` 存在 `scim_external_ids` 中，按 `(provider_id, resource_type, external_id)` 唯一，保证幂等。PATCH 按 RFC 7644 的操作语义执行，过滤器只支持旧系统用到的子集（`userName eq`、`externalId eq`、`displayName eq`）。
+- **HTTP 路由层（实现期回写，P6 Task 28，E-T28-1）**：
+  - token 只从 `Authorization: Bearer` 读取，且只有 `Scim::authenticate` 解析 `scim-` 前缀的 token，所以 SCIM token 无法用于其他路由是结构性的，不靠路由层的检查。包括 `/scim/v2`、`/scim/v2/`、`ServiceProviderConfig`、`Schemas`、`ResourceTypes` 在内的发现路由也先认证。
+  - 先认证、后读请求体，请求体上限 1 MiB，所以未认证请求不付出解析成本。回复的 `Content-Type` 为 `application/scim+json`，错误体照 RFC 7644 §3.12（`schemas` 为 Error 消息、`status` 为字符串），熔断的 503 带 `Retry-After`。
+  - **每源失败节流**：token 无效的请求按来源（IPv6 按 /64 聚合）计入失败，成功请求不清零，封禁后返回 429；计数存储不可用时 fail closed，请求被拒绝而不是放行。节流参数不另设默认值，一律取 `platform_settings` 的 `login_throttle`，与密码登录同一策略（§8.21.10）。
+  - 旧 `/scim/v2/placeholders` 两条路径不提供，其能力由 `user-identities/merge` 承担（§8.21.14）。
 
 #### 8.21.8 API 认证：JWT、JWT → key、OAuth2、可信头、认证 webhook
 
@@ -4304,8 +4312,8 @@ pub struct GuardrailBlocked {
 
 - **本地凭证**：password hash 使用 argon2id（m=19 MiB，t=2，p=1，按 OWASP 建议；参数存在 hash 字符串中，可以升级）。密码策略存在 `platform_settings`，默认最短 12 位，可配置但不低于 8 位，最长 128 位；可选开启 HIBP k-anonymity 泄露检查（出站经过 `infra-http`，离线部署关闭）。默认值对齐旧 `password_policy.py:31-32`。
 - **组织认证策略** `organizations.auth_policy`：包括 `sso_enforced`（开启后本组织用户只能经指定的 IdP 登录，禁用本地密码）和 `allowed_providers`。platform_admin 的本地账户与 break-glass 不受组织策略影响。
-- **登录限流**（Redis，与旧 `login_throttle.py:44-48` 对齐）：每个来源（IPv6 按 /64 聚合）10 次失败、60s 窗口、封禁 300s；按"来源 + 用户名"组合单独计数。对单个用户名的跨来源失败不做硬锁定（硬锁定可被用来对用户发起 DoS），改为递增延迟（上限 5s）加告警。参数存在 `platform_settings`，可以调整，但不能关闭（旧系统可通过 `LITELLM_DISABLE_LOGIN_RATE_LIMIT` 关闭，新系统不保留）。
-- **会话**：服务端会话存在 Redis 的 `sess:{id}` 中，cookie 设置 `HttpOnly; Secure; SameSite=Strict`，并配合 CSRF 双提交 token（§8.1）。默认空闲超时 8h，绝对时长 24h，可在 `platform_settings` 中调整。会话记录 `user_id`、`provider_id`、`session_epoch`。用户被禁用、角色变更、密码修改、被 IdP 移除时，`users.session_epoch` 加一，旧会话在下一次请求时失效。`POST /auth/v1/logout` 删除会话；如果 IdP 配置了 `end_session_endpoint`，同时跳转到该地址（对应旧 `PROXY_LOGOUT_URL`）。
+- **登录限流**（Redis，与旧 `login_throttle.py:44-48` 对齐）：每个来源（IPv6 按 /64 聚合）10 次失败、60s 窗口、封禁 300s；按"来源 + 用户名"组合单独计数。对单个用户名的跨来源失败不做硬锁定（硬锁定可被用来对用户发起 DoS），改为递增延迟（上限 5s）加告警。参数存在 `platform_settings`，可以调整，但不能关闭（旧系统可通过 `LITELLM_DISABLE_LOGIN_RATE_LIMIT` 关闭，新系统不保留）。**实现期回写（P6 Task 28，E-T28-1）**：所有凭证失败一律按配置的 `login_throttle` 计数，没有内置默认参数。不带账户的路由（SCIM token、`onboarding` 的 `get_token` 与 `claim_token`）也一样，经 `ConfiguredThrottle` 读取目录当前的 `login_throttle`，与密码登录是同一策略；此前令牌类路由按 `ThrottleParams::default()` 计数，会使管理员调低或调高的阈值对这些路由不生效，已作为缺陷修正，回归用例为 `token_failures_are_counted_with_the_configured_login_throttle`（失败上限配为 2 时，同一来源的第 3 次请求被 429 拒绝；配为 15 时，连续 12 次失败仍只返回 401，不在默认的 10 次处封禁）。
+- **会话**：服务端会话存在 Redis 的 `sess:{id}` 中，cookie 设置 `HttpOnly; Secure; SameSite=Strict`，并配合 CSRF 双提交 token（§8.1）。默认空闲超时 8h，绝对时长 24h，可在 `platform_settings` 中调整。会话记录 `user_id`、`provider_id`、`session_epoch`。用户被禁用、角色变更、密码修改、被 IdP 移除时，`users.session_epoch` 加一，旧会话在下一次请求时失效。`POST /auth/v1/logout` 删除会话；如果 IdP 配置了 `end_session_endpoint`，同时跳转到该地址（对应旧 `PROXY_LOGOUT_URL`）。**HTTP 部分（实现期回写，P6 Task 28，D12）**：会话 cookie 为 `HttpOnly; SameSite=Strict; Path=/`，经 TLS 时带 `Secure`，名称在 `secure` 且未配置 `domain` 时加 `__Host-` 前缀（该前缀不允许 `Domain`，配置了 `domain` 则用无前缀名称）；CSRF cookie `litellm_csrf` 不带 `HttpOnly`，页面把它的值放进请求头 `X-CSRF-Token` 回显（双提交）。同名 cookie 在请求中出现不止一次时视为不存在（同级域名可能设置了第二个）。不安全方法一律校验 CSRF，`POST /auth/v1/logout` 也一样，所以其他来源的页面不能替用户登出；会话已失效时回 401 并清除两个 cookie。登录与 exchange 的 JSON 路由要求 `Content-Type: application/json`，否则返回 415，避免伪造的跨站表单到达处理器；每个回复带 `Cache-Control: no-store`。本地登录的错误码为 `invalid_credentials`（401）、`throttled`（429，带 `Retry-After`）、`account_disabled`、`sso_required`、`ip_not_allowed`（均 403）、`password_rejected`（400）与 `unavailable`（503）。
 - **CLI 登录**（对应旧 `/sso/cli/*` 与 PKCE 登录）：由 §8.27.1 的 CLI 登录流程承担，授权服务器与 MCP 客户端共用（§8.10.12）；浏览器授权页复用本节的会话登录（本地密码、OIDC、SAML）。CLI 取得的 access/refresh token 只能调用管理 API 与 MCP，推理用 key 由 CLI 以该 token 为用户签发（`api_keys.origin = cli_login`，短期、只有 `inference` scope、每用户数量上限，超出时吊销最旧的一个）。
 - **break-glass** 规则同 §8.1。
 
@@ -4370,7 +4378,17 @@ MCP 入站认证复用本节的解析链：virtual key、JWT、OAuth2，均受�
 | `POST /auth/v1/logout` | `/session/logout` |
 | §8.10.12 的 `/authorize`、`/token`、`/oauth/device_authorization`、`/.well-known/litellm-cli-auth`（§8.27.1） | `/sso/cli/start`、`/sso/cli/complete/{login_id}`、`/sso/cli/poll/{key_id}` |
 | `/scim/v2/*` | 同路径 |
+| `GET /onboarding/get_token`、`POST /onboarding/claim_token` | 同路径（§8.23.23） |
 | `/.well-known/oauth-authorization-server`、`/oauth/device_authorization`、`/token`、`/revoke` | 由 §8.10.12 的授权服务器承接（MCP 客户端、CLI 与 Claude Code 网关共用），身份解析复用本节 |
+
+**公共面的实现状态（实现期回写，P6 Task 28）**：`api-http` 已落地 `session.rs`（cookie 与 CSRF、回复辅助）、`auth_v1.rs`、`onboarding.rs`、`scim.rs`，表中除 §8.10.12 授权服务器（P7）外的公共端点都有路由与用例（`tests/test_suite/suite/http_identity/{auth_v1,onboarding,scim}.rs`）；接入 server 与启动装配在 Task 31，在此之前这些路由只在 in-process 用例中被调用，所以附录状态记"实现中"。其行为约定集中如下，细节见各节。
+
+- 路径：SAML ACS 每个 provider 一个地址，`POST /auth/v1/saml/{provider_id}/acs`，成功与失败都返回 303；OIDC 回调返回 302（§8.21.4）。`/onboarding/get_token` 与 `/onboarding/claim_token` 路径对等，字段名沿用旧名（§8.23.23）。
+- 浏览器流的错误：只有 `login_failed` 与 `license_required` 两个 `error` 码（§8.21.4）；JSON 的本地登录另有 `invalid_credentials`、`throttled` 等码（§8.21.10）。
+- binding cookie：OIDC 为 `Secure; SameSite=Lax`，SAML 为 `Secure; SameSite=None`，因 SAML 响应经跨站 POST 到达，防登录 CSRF 由 `InResponseTo` 绑定与重放防护承担（§8.21.4）；两者都 `HttpOnly`、`Path` 限定、`Max-Age` 600 秒、流程结束即清除，回复一律 `no-store`。
+- 节流与体积：未认证的 SCIM、`get_token`、`claim_token` 按来源计入失败，参数取配置的 `login_throttle`（E-T28-1）；SCIM 请求体上限 1 MiB，SAML 响应表单 384 KiB，JSON 登录体 16 KiB。
+- 邀请创建路由（`POST /admin/v1/invitations`）在 P8 邮件通道就绪前不暴露（§8.23.23）。
+- 分层：这些路由依赖的 route-facing trait（`SsoFlows`、`LocalFlows`、`SessionFlows`、`OnboardingFlows`、`ScimFlows`、`FailureGate`）定义在 `app` 层，不在 `api-http`：`xtask deps` 禁止 `api-http` 依赖 `ports`，trait 的签名只用 `app` 与 `domain` 的类型。
 
 ### 8.22 告警
 
@@ -5316,6 +5334,8 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - claim 在一个事务内创建新用户、写入成员关系并把邀请标为已接受（条件更新，一枚令牌只能用一次，并发 claim 只有一次成功）；邮箱已有账户（含 `users_email_live` 唯一性冲突与并发 claim）返回 `AccountExists`；席位超限返回 `LicenseLimit`，不留 user 行，邀请保持 pending；claim 创建的用户 `email_verified` 保持 false，下游不得把它当作已验证邮箱或域名所有者；claim 不重检邀请创建者当前的权限（设计接受）；密码哈希为 argon2，密码策略与泄露检查对等（§8.21 登录安全）；
   - 吊销该用户全部 UI 会话：删除 Redis session（§8.1），然后建立新的会话 cookie。
   - **[设计方决定]** 新系统的 UI 会话是服务端 session，不是 virtual key，所以不再签发 UI key（对应旧任务 `cleanup_expired_keys` 不适用，见定时任务映射）。
+- **公共路由（实现期回写，P6 Task 28，E-T28-1）**：`get_token` 与 `claim_token` 没有鉴权，因此按来源节流：持有失效令牌的请求（`InvalidToken`、`Expired`、`AlreadyAccepted`、`Revoked`）按来源计入失败，达到配置的 `login_throttle`（§8.21.10，与密码登录同一策略）后返回 429 与 `Retry-After`，计数存储不可用时 fail closed（503）。其余失败（账户已存在、席位超限、密码被拒等）不计入。`get_token` 的 `invite_link` 是邀请的链接 token；`claim_token` 的 `invitation_link` 字段沿用旧名，实际装的是 `get_token` 返回的 onboarding token；旧字段 `user_id` 被接受并忽略（邀请不预建用户）。claim 成功后的会话 cookie 与本地登录相同（§8.21.10），`LicenseLimit` 映射为 403 `license_limit_exceeded`。请求体上限 16 KiB，且必须是 `application/json`。
+- **邀请的每 actor 限流（未完成）**：邀请创建路由在 P8 邮件通道就绪前不暴露（见上），Task 28 没有该路由，也没有创建邀请的每 actor 限流；创建与撤销都带审计条目（Task 27，`app::identity::onboarding`）。每 actor 限流随邀请创建路由（Task 29 的 `invitations` 资源）一并落地，在其落地前保持未完成。
 - 邀请的 claim 只适用于本地密码用户。要求 SSO 的组织，claim 被 `PolicyRequiresSso` 拒绝，邀请保持 pending 直到过期；这类邀请由被邀请人经 SSO 登录消费（§8.21.4 的邀请匹配规则）。邀请邮箱仅支持 ASCII，不支持国际化邮箱，plus-address 不做规范化。
 
 ---
@@ -7533,69 +7553,73 @@ P2 已写入的正式 ADR（实现期回写（P2））：`adr_017`（PG 是预�
 
 #### SSO / SCIM / 登录 / 会话 / JWT 映射（50 条，Rust 归属：app::identity）
 
+**状态（实现期回写，P6 Task 28）**：50 行中 31 行已有路由与用例，状态记"实现中"，Task 31 接入 server 后验收；16 行依赖 Task 29 的管理面（`/jwt/key/mapping/*` 5、`allowed_ip` 3、`sso_settings` 2、`/user/password/change`、`/sso/readiness`、`/sso/debug/*` 2、`/scim/v2/placeholders*` 2），保持"未开始"；`/sso/cli/*` 3 行属 P7（D29）。计划原定的"47 行已验收"待 Task 29 与 Task 31 完成后达成。
+
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| POST | `/add/allowed_ip` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
-| POST | `/delete/allowed_ip` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
-| GET | `/fallback/login` | `P/proxy_server.py` |  | 未开始 |
-| GET | `/get/allowed_ips` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
-| GET | `/get/sso_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
-| POST | `/jwt/key/mapping/delete` | `P/management_endpoints/jwt_key_mapping_endpoints.py` |  | 未开始 |
-| GET | `/jwt/key/mapping/info` | `P/management_endpoints/jwt_key_mapping_endpoints.py` |  | 未开始 |
-| GET | `/jwt/key/mapping/list` | `P/management_endpoints/jwt_key_mapping_endpoints.py` |  | 未开始 |
-| POST | `/jwt/key/mapping/new` | `P/management_endpoints/jwt_key_mapping_endpoints.py` |  | 未开始 |
-| POST | `/jwt/key/mapping/update` | `P/management_endpoints/jwt_key_mapping_endpoints.py` |  | 未开始 |
-| POST | `/login` | `P/proxy_server.py` | ENT | 未开始 |
-| GET | `/scim/v2` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| GET | `/scim/v2/` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| GET | `/scim/v2/Groups` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| POST | `/scim/v2/Groups` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| DELETE | `/scim/v2/Groups/{group_id}` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| GET | `/scim/v2/Groups/{group_id}` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| PATCH | `/scim/v2/Groups/{group_id}` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| PUT | `/scim/v2/Groups/{group_id}` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| GET | `/scim/v2/ResourceTypes` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| GET | `/scim/v2/ResourceTypes/{resource_type_id}` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| GET | `/scim/v2/Schemas` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| GET | `/scim/v2/Schemas/{schema_id:path}` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| GET | `/scim/v2/ServiceProviderConfig` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| GET | `/scim/v2/Users` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| POST | `/scim/v2/Users` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| DELETE | `/scim/v2/Users/{user_id}` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| GET | `/scim/v2/Users/{user_id}` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| PATCH | `/scim/v2/Users/{user_id}` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| PUT | `/scim/v2/Users/{user_id}` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| GET | `/scim/v2/placeholders` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| POST | `/scim/v2/placeholders/{user_id}/merge` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始 |
-| POST | `/session/logout` | `P/management_endpoints/session_endpoints.py` |  | 未开始 |
-| GET | `/sso/callback` | `P/management_endpoints/ui_sso.py` |  | 未开始 |
-| POST | `/sso/cli/complete/{login_id}` | `P/management_endpoints/ui_sso.py` |  | 未开始 |
-| GET | `/sso/cli/poll/{key_id}` | `P/management_endpoints/ui_sso.py` |  | 未开始 |
-| POST | `/sso/cli/start` | `P/management_endpoints/ui_sso.py` |  | 未开始 |
-| GET | `/sso/debug/callback` | `P/management_endpoints/ui_sso.py` |  | 未开始 |
-| GET | `/sso/debug/login` | `P/management_endpoints/ui_sso.py` | ENT | 未开始 |
-| GET | `/sso/get/ui_settings` | `P/management_endpoints/ui_sso.py` |  | 未开始 |
-| GET | `/sso/key/generate` | `P/management_endpoints/ui_sso.py` |  | 未开始 |
-| GET | `/sso/readiness` | `P/management_endpoints/ui_sso.py` |  | 未开始 |
-| POST | `/sso/saml/callback` | `P/management_endpoints/ui_sso.py` |  | 未开始 |
-| GET | `/sso/saml/login` | `P/management_endpoints/ui_sso.py` |  | 未开始 |
-| GET | `/sso/saml/metadata` | `P/management_endpoints/ui_sso.py` |  | 未开始 |
-| PATCH | `/update/sso_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始 |
-| POST | `/user/password/change` | `P/management_endpoints/password_endpoints.py` |  | 未开始 |
-| POST | `/v2/login` | `P/proxy_server.py` | ENT | 未开始 |
-| POST | `/v3/login` | `P/proxy_server.py` | ENT | 未开始 |
-| POST | `/v3/login/exchange` | `P/proxy_server.py` |  | 未开始 |
+| POST | `/add/allowed_ip` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始（Task 29 管理面） |
+| POST | `/delete/allowed_ip` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始（Task 29 管理面） |
+| GET | `/fallback/login` | `P/proxy_server.py` |  | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `POST /auth/v1/local/login`） |
+| GET | `/get/allowed_ips` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始（Task 29 管理面） |
+| GET | `/get/sso_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始（Task 29 管理面） |
+| POST | `/jwt/key/mapping/delete` | `P/management_endpoints/jwt_key_mapping_endpoints.py` |  | 未开始（Task 29 管理面） |
+| GET | `/jwt/key/mapping/info` | `P/management_endpoints/jwt_key_mapping_endpoints.py` |  | 未开始（Task 29 管理面） |
+| GET | `/jwt/key/mapping/list` | `P/management_endpoints/jwt_key_mapping_endpoints.py` |  | 未开始（Task 29 管理面） |
+| POST | `/jwt/key/mapping/new` | `P/management_endpoints/jwt_key_mapping_endpoints.py` |  | 未开始（Task 29 管理面） |
+| POST | `/jwt/key/mapping/update` | `P/management_endpoints/jwt_key_mapping_endpoints.py` |  | 未开始（Task 29 管理面） |
+| POST | `/login` | `P/proxy_server.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `POST /auth/v1/local/login`） |
+| GET | `/scim/v2` | `P/management_endpoints/scim/scim_v2.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `/scim/v2/*`） |
+| GET | `/scim/v2/` | `P/management_endpoints/scim/scim_v2.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `/scim/v2/*`） |
+| GET | `/scim/v2/Groups` | `P/management_endpoints/scim/scim_v2.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `/scim/v2/*`） |
+| POST | `/scim/v2/Groups` | `P/management_endpoints/scim/scim_v2.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `/scim/v2/*`） |
+| DELETE | `/scim/v2/Groups/{group_id}` | `P/management_endpoints/scim/scim_v2.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `/scim/v2/*`） |
+| GET | `/scim/v2/Groups/{group_id}` | `P/management_endpoints/scim/scim_v2.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `/scim/v2/*`） |
+| PATCH | `/scim/v2/Groups/{group_id}` | `P/management_endpoints/scim/scim_v2.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `/scim/v2/*`） |
+| PUT | `/scim/v2/Groups/{group_id}` | `P/management_endpoints/scim/scim_v2.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `/scim/v2/*`） |
+| GET | `/scim/v2/ResourceTypes` | `P/management_endpoints/scim/scim_v2.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `/scim/v2/*`） |
+| GET | `/scim/v2/ResourceTypes/{resource_type_id}` | `P/management_endpoints/scim/scim_v2.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `/scim/v2/*`） |
+| GET | `/scim/v2/Schemas` | `P/management_endpoints/scim/scim_v2.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `/scim/v2/*`） |
+| GET | `/scim/v2/Schemas/{schema_id:path}` | `P/management_endpoints/scim/scim_v2.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `/scim/v2/*`） |
+| GET | `/scim/v2/ServiceProviderConfig` | `P/management_endpoints/scim/scim_v2.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `/scim/v2/*`） |
+| GET | `/scim/v2/Users` | `P/management_endpoints/scim/scim_v2.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `/scim/v2/*`） |
+| POST | `/scim/v2/Users` | `P/management_endpoints/scim/scim_v2.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `/scim/v2/*`） |
+| DELETE | `/scim/v2/Users/{user_id}` | `P/management_endpoints/scim/scim_v2.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `/scim/v2/*`） |
+| GET | `/scim/v2/Users/{user_id}` | `P/management_endpoints/scim/scim_v2.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `/scim/v2/*`） |
+| PATCH | `/scim/v2/Users/{user_id}` | `P/management_endpoints/scim/scim_v2.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `/scim/v2/*`） |
+| PUT | `/scim/v2/Users/{user_id}` | `P/management_endpoints/scim/scim_v2.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `/scim/v2/*`） |
+| GET | `/scim/v2/placeholders` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始（Task 29，`user-identities/merge`） |
+| POST | `/scim/v2/placeholders/{user_id}/merge` | `P/management_endpoints/scim/scim_v2.py` | ENT | 未开始（Task 29，`user-identities/merge`） |
+| POST | `/session/logout` | `P/management_endpoints/session_endpoints.py` |  | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `POST /auth/v1/logout`） |
+| GET | `/sso/callback` | `P/management_endpoints/ui_sso.py` |  | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `GET /auth/v1/oidc/callback`） |
+| POST | `/sso/cli/complete/{login_id}` | `P/management_endpoints/ui_sso.py` |  | 未开始（P7，D29） |
+| GET | `/sso/cli/poll/{key_id}` | `P/management_endpoints/ui_sso.py` |  | 未开始（P7，D29） |
+| POST | `/sso/cli/start` | `P/management_endpoints/ui_sso.py` |  | 未开始（P7，D29） |
+| GET | `/sso/debug/callback` | `P/management_endpoints/ui_sso.py` |  | 未开始（Task 29 管理面） |
+| GET | `/sso/debug/login` | `P/management_endpoints/ui_sso.py` | ENT | 未开始（Task 29 管理面） |
+| GET | `/sso/get/ui_settings` | `P/management_endpoints/ui_sso.py` |  | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `GET /auth/v1/providers`） |
+| GET | `/sso/key/generate` | `P/management_endpoints/ui_sso.py` |  | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `GET /auth/v1/oidc/{provider_id}/login`） |
+| GET | `/sso/readiness` | `P/management_endpoints/ui_sso.py` |  | 未开始（Task 29 管理面） |
+| POST | `/sso/saml/callback` | `P/management_endpoints/ui_sso.py` |  | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `POST /auth/v1/saml/{provider_id}/acs`） |
+| GET | `/sso/saml/login` | `P/management_endpoints/ui_sso.py` |  | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `GET /auth/v1/saml/{provider_id}/login`） |
+| GET | `/sso/saml/metadata` | `P/management_endpoints/ui_sso.py` |  | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `GET /auth/v1/saml/{provider_id}/metadata`） |
+| PATCH | `/update/sso_settings` | `P/ui_crud_endpoints/proxy_setting_endpoints.py` |  | 未开始（Task 29 管理面） |
+| POST | `/user/password/change` | `P/management_endpoints/password_endpoints.py` |  | 未开始（Task 29 管理面） |
+| POST | `/v2/login` | `P/proxy_server.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `POST /auth/v1/local/login`） |
+| POST | `/v3/login` | `P/proxy_server.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `POST /auth/v1/local/login`） |
+| POST | `/v3/login/exchange` | `P/proxy_server.py` |  | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；新路径 `POST /auth/v1/local/exchange`） |
 
 #### Onboarding / 邀请（6 条，Rust 归属：app::identity::onboarding）
 
+**状态（实现期回写，P6 Task 28）**：`get_token` 与 `claim_token` 2 行已有路由与用例，状态记"实现中"；`/invitation/*` 4 行经 Task 29 的 `invitations` 资源完成，保持"未开始"，创建路由在 P8 邮件通道就绪前不暴露（§8.23.23）。
+
 | 方法 | 旧路径 | 来源 | 企业 | 状态 |
 |---|---|---|---|---|
-| POST | `/invitation/delete` | `P/proxy_server.py` |  | 未开始 |
-| GET | `/invitation/info` | `P/proxy_server.py` |  | 未开始 |
-| POST | `/invitation/new` | `P/proxy_server.py` |  | 未开始 |
-| POST | `/invitation/update` | `P/proxy_server.py` |  | 未开始 |
-| POST | `/onboarding/claim_token` | `P/proxy_server.py` |  | 未开始 |
-| GET | `/onboarding/get_token` | `P/proxy_server.py` | ENT | 未开始 |
+| POST | `/invitation/delete` | `P/proxy_server.py` |  | 未开始（Task 29，`invitations` 资源） |
+| GET | `/invitation/info` | `P/proxy_server.py` |  | 未开始（Task 29，`invitations` 资源） |
+| POST | `/invitation/new` | `P/proxy_server.py` |  | 未开始（Task 29，`invitations` 资源） |
+| POST | `/invitation/update` | `P/proxy_server.py` |  | 未开始（Task 29，`invitations` 资源） |
+| POST | `/onboarding/claim_token` | `P/proxy_server.py` |  | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；同路径，字段名对等） |
+| GET | `/onboarding/get_token` | `P/proxy_server.py` | ENT | 实现中（P6，Task 28 路由与用例已落地，Task 31 接入 server 后验收；同路径，字段名对等） |
 
 #### Keys（16 条，Rust 归属：app::admin::keys）
 
@@ -8432,8 +8456,8 @@ master key、virtual key、JWT（含 JWT→key 映射）、OAuth2（introspectio
 | virtual key | `app::auth`（`Authenticator`：key 格式与 hash、唯一索引查找与常量时间比较、Principal 组装与按组织失效、负缓存、IP/前缀失败限速与 Redis 故障时的本地计数、推理 scope 检查）；`app::admin::keys`（签发、轮换、待领取、领取、吊销、封禁、幂等） | `app::auth::*`（Task 19）、`app::keys::*`（Task 16） | 已验收（Bearer / `x-api-key` / `x-litellm-api-key` 头的 HTTP 提取在 P3 推理端点接入同一 `Authenticator`） |
 | master key | `app::auth` 的 bootstrap（`bootstrap_state` 单行、advisory lock）与 break-glass 管理认证（≥ 32 字符、受 IP 限速、推理入口从不比较） | `app::auth::{bootstrap_once_then_master_key_is_break_glass_only, concurrent_bootstraps_conflict, master_key_guessing_is_throttled_and_not_an_oracle}` | 实现中（用例层已验收；`POST /admin/v1/bootstrap` 与管理路由在 P10） |
 | SAML 加密断言（EncryptedAssertion） | **不实现（V1）**：收到加密断言时在预检阶段明确拒绝，返回清晰错误，不尝试解密、不使用 SP 私钥参与解密；使用加密断言的 IdP 需在 IdP 侧改为只签名不加密，SAML provider 配置页提示（`adr_034`，§8.21.4） | `infra_identity::saml::encrypted_assertion_is_rejected_without_decrypting`（Task 21，拒绝路径的用例，不是解密能力的验收） | **已知缺口**（与"全量对等"的一处有意偏离）：原因是 RUSTSEC-2023-0071（Marvin）无补丁；重新启用条件为 Marvin 有补丁或有经测试的常量时间 RSA-OAEP 解密实现，并需新 ADR |
-| SSO（OIDC：Google、Microsoft、Generic） | `infra-identity::oidc`（授权码、PKCE S256、id_token 校验、Graph 组）、`infra-identity/src/jwks.rs`（JWS 验签唯一实现）与 `jwks_cache.rs`；`app::identity::sso`（`oidc_start`、回调）与 `resolve_login` | `infra_identity::oidc::*`、`infra_identity::jwt::*`、`app::identity::sso::*`、`app::identity::login::*`（Task 19、20） | 实现中（用例层已验收；`/auth/v1/oidc/*` 在 Task 28，Keycloak 与 Entra live 用例按 E-LIVE-1 跳过） |
-| SAML 2.0（签名断言） | `infra-identity::saml`（`guard` 预检、`verifier` 包装 `bergshamra`、`assertion` 响应检查、`metadata`、`request` AuthnRequest）；`app::identity::sso`（`saml_start`、`saml_acs`、`saml_metadata`） | `infra_identity::saml::*`、`app::identity::sso::*`（Task 21，含 XSW1 至 XSW8 与结构、预检、算法、重放、绑定用例） | 实现中（用例层已验收；`/auth/v1/saml/*` 在 Task 28；Keycloak 响应样本与 xmlsec1 交叉验证作业尚未真实运行，依赖审计不完整，均登记为 live 验收欠账） |
+| SSO（OIDC：Google、Microsoft、Generic） | `infra-identity::oidc`（授权码、PKCE S256、id_token 校验、Graph 组）、`infra-identity/src/jwks.rs`（JWS 验签唯一实现）与 `jwks_cache.rs`；`app::identity::sso`（`oidc_start`、回调）与 `resolve_login` | `infra_identity::oidc::*`、`infra_identity::jwt::*`、`app::identity::sso::*`、`app::identity::login::*`（Task 19、20） | 实现中（用例层已验收；`/auth/v1/oidc/*` 路由与用例已在 Task 28 落地（in-process），接入 server 在 Task 31，Keycloak 与 Entra live 用例按 E-LIVE-1 跳过） |
+| SAML 2.0（签名断言） | `infra-identity::saml`（`guard` 预检、`verifier` 包装 `bergshamra`、`assertion` 响应检查、`metadata`、`request` AuthnRequest）；`app::identity::sso`（`saml_start`、`saml_acs`、`saml_metadata`） | `infra_identity::saml::*`、`app::identity::sso::*`（Task 21，含 XSW1 至 XSW8 与结构、预检、算法、重放、绑定用例） | 实现中（用例层已验收；`/auth/v1/saml/*` 路由与用例已在 Task 28 落地（in-process，由纯 Rust 测试 IdP 驱动 SAML 浏览器流），接入 server 在 Task 31；Keycloak 响应样本与 xmlsec1 交叉验证作业尚未真实运行，依赖审计不完整，均登记为 live 验收欠账） |
 | JWT、JWT→key 映射、OAuth2 introspection | `infra-identity::{jwt, introspection}`；`app::identity::bearer`（`TokenAuth`、判决缓存）与 `ApiAuthenticator::with_bearer` | `infra_identity::jwt::*`、`app::identity::api_auth::*`（Task 23） | 实现中（用例层已验收；接入 server 在 Task 31，Keycloak 用例按 E-LIVE-1 跳过） |
 | 其余各项 | — | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行（SSO/SAML/SCIM/JWT/OAuth2 在 P6）及各项所在设计节的阶段验收 |
 
