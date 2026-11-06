@@ -31,6 +31,7 @@ use litellm_app::jobs::{
 };
 use litellm_domain::controls::rules::Capability;
 use litellm_domain::cost::catalog::MAX_CATALOG_BYTES;
+use litellm_domain::ids::OrgId;
 use litellm_domain::keys::RotationPolicy;
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_infra_catalog::remote::{RefreshSourceConfig, RemoteCatalogSource, RetryPolicy};
@@ -44,6 +45,7 @@ use litellm_infra_secrets::{
     AwsSecretsConfig, AzureSecretsConfig, CyberArkConfig, GcpSecretsConfig, KekConfig,
     SecretsConfig, VaultAuth, VaultConfig,
 };
+use litellm_infra_telemetry::metrics::DEFAULT_SCRAPE_TIMEOUT;
 use litellm_infra_telemetry::{LogConfig, build_subscriber};
 use litellm_ports::secrets::KekId;
 use litellm_util::error::value_free_de_message;
@@ -214,6 +216,8 @@ pub(crate) struct BootstrapConfig {
     pub(crate) cache: CacheSection,
     #[serde(default)]
     pub(crate) cost_bound: CostBoundSection,
+    #[serde(default)]
+    pub(crate) telemetry: TelemetrySection,
 }
 
 impl BootstrapConfig {
@@ -298,6 +302,7 @@ impl BootstrapConfig {
         }
         self.check_pre_dispatch()?;
         self.check_egress()?;
+        self.telemetry.metrics.check(self.server.listen)?;
         if let Some(SecretField::Inline(token)) = &self.server.drain_token {
             check_drain_token(token)?;
         }
@@ -1781,4 +1786,106 @@ impl Default for CacheSection {
             lookup_timeout: Duration::from_millis(200),
         }
     }
+}
+
+/// `[telemetry]`: the dedicated metrics port (plan Task 32, D2, D30).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct TelemetrySection {
+    pub(crate) metrics: MetricsSection,
+}
+
+/// `[telemetry.metrics]`: where `/metrics`, `/health/live` and `/health/ready` are served apart
+/// from the data and admin port, and how the port is protected. A reference is empty when unset.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct MetricsSection {
+    pub(crate) listen: SocketAddr,
+    #[serde(deserialize_with = "de_unset_secret_ref")]
+    pub(crate) bearer_token_ref: Option<SecretRef>,
+    #[serde(deserialize_with = "de_unset_secret_ref")]
+    pub(crate) tls_cert_ref: Option<SecretRef>,
+    #[serde(deserialize_with = "de_unset_secret_ref")]
+    pub(crate) tls_key_ref: Option<SecretRef>,
+    pub(crate) allow_plaintext: bool,
+    /// Organizations whose private resources keep their own label values on the metrics.
+    pub(crate) org_whitelist: Vec<OrgId>,
+    #[serde(deserialize_with = "de_duration")]
+    pub(crate) scrape_timeout: Duration,
+}
+
+impl Default for MetricsSection {
+    fn default() -> Self {
+        MetricsSection {
+            listen: SocketAddr::from(([127, 0, 0, 1], 9464)),
+            bearer_token_ref: None,
+            tls_cert_ref: None,
+            tls_key_ref: None,
+            allow_plaintext: false,
+            org_whitelist: Vec::new(),
+            scrape_timeout: DEFAULT_SCRAPE_TIMEOUT,
+        }
+    }
+}
+
+/// Shortest accepted `telemetry.metrics.bearer_token_ref` value.
+const METRICS_TOKEN_MIN_CHARS: usize = 16;
+const METRICS_BEARER_TOKEN: &str = "telemetry.metrics.bearer_token_ref";
+const METRICS_TLS_CERT: &str = "telemetry.metrics.tls_cert_ref";
+const METRICS_TLS_KEY: &str = "telemetry.metrics.tls_key_ref";
+
+/// The metrics token length rule, checked once the reference is resolved; the error never
+/// carries the value.
+pub(crate) fn check_metrics_token(token: &SecretValue) -> Result<(), ConfigError> {
+    if token.expose().chars().count() < METRICS_TOKEN_MIN_CHARS {
+        return Err(invalid(
+            METRICS_BEARER_TOKEN,
+            format!("must resolve to at least {METRICS_TOKEN_MIN_CHARS} characters"),
+        ));
+    }
+    Ok(())
+}
+
+impl MetricsSection {
+    /// A listener open beyond the loopback needs a token and TLS, or the operator's explicit
+    /// word that the network in between is trusted (D30).
+    fn check(&self, main_listen: SocketAddr) -> Result<(), ConfigError> {
+        if self.listen == main_listen {
+            return Err(invalid(
+                "telemetry.metrics.listen",
+                "must differ from server.listen",
+            ));
+        }
+        match (&self.tls_cert_ref, &self.tls_key_ref) {
+            (Some(_), None) => return Err(invalid(METRICS_TLS_KEY, "required with tls_cert_ref")),
+            (None, Some(_)) => return Err(invalid(METRICS_TLS_CERT, "required with tls_key_ref")),
+            _ => {}
+        }
+        if self.listen.ip().is_loopback() {
+            return Ok(());
+        }
+        if self.bearer_token_ref.is_none() {
+            return Err(invalid(
+                METRICS_BEARER_TOKEN,
+                "required when telemetry.metrics.listen is not a loopback address",
+            ));
+        }
+        if self.tls_cert_ref.is_none() && !self.allow_plaintext {
+            return Err(invalid(
+                METRICS_TLS_CERT,
+                "required (with tls_key_ref) when telemetry.metrics.listen is not a loopback \
+                 address, unless telemetry.metrics.allow_plaintext = true",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A `secret://` reference, or an empty string for none.
+fn de_unset_secret_ref<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SecretRef>, D::Error> {
+    let raw = String::deserialize(d)?;
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    parse_secret_ref(&raw).map(Some)
 }

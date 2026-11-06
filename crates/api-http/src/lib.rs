@@ -7,4 +7,5 @@ pub mod client_ip;
 pub mod error;
 pub mod inbound;
 pub mod inference;
+pub mod metrics;
 pub mod ops;

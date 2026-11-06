@@ -4,7 +4,6 @@
 //! Each completed step logs INFO `startup_step = <name>`; a failed one logs ERROR
 //! `startup_failed` with `step` and `error_kind` and maps to the exit code of D30.
 
-use std::collections::BTreeSet;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 use std::process::ExitCode;
@@ -13,6 +12,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::ConnectInfo;
+use futures_util::FutureExt;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
@@ -20,6 +20,7 @@ use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use litellm_api_http::inbound::{self, Plane};
 use litellm_api_http::inference::{self as inference_http, Edge};
+use litellm_api_http::metrics as metrics_http;
 use litellm_api_http::ops::{self, DrainState};
 use litellm_app::admission::backlog::BacklogGuard;
 use litellm_app::admission::degrade::LocalLimiter;
@@ -55,7 +56,7 @@ use litellm_app::secrets::{CredentialService, PlaintextCache, TeamSealer};
 use litellm_app::{OsRandom, SystemClock, UlidGen};
 use litellm_domain::cost::catalog::IntegrityLimits;
 use litellm_domain::ids::InstanceId;
-use litellm_domain::secret_ref::SecretField;
+use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_infra_cache_memory::MemoryCache;
 use litellm_infra_catalog::embedded::{self, EMBEDDED_PRICE_CATALOG};
 use litellm_infra_catalog::remote::RemoteCatalogSource;
@@ -88,6 +89,7 @@ use litellm_infra_redis::{
 };
 use litellm_infra_secrets::provenance::KeyRingSealer;
 use litellm_infra_secrets::{KeyRing, Resolver};
+use litellm_infra_telemetry::listener::{MetricsTls, ServeConfig, serve as serve_metrics};
 use litellm_infra_telemetry::metrics::MetricsRegistry;
 use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
 use litellm_infra_tokenizer::{Encoding, TiktokenTokenizer};
@@ -99,8 +101,8 @@ use litellm_ports::health::HealthStore;
 use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Role};
 use litellm_ports::provider::{PriceLookup, ProviderRegistry};
 use litellm_ports::secrets::KekId;
-use litellm_ports::telemetry::NoopServiceMetrics;
 use litellm_ports::secrets::{KekStore, SecretResolver};
+use litellm_ports::telemetry::NoopServiceMetrics;
 use litellm_ports::tokenizer::Tokenizer;
 use litellm_util::secret::SecretValue;
 use tokio::net::TcpListener;
@@ -111,9 +113,9 @@ use tokio_util::task::TaskTracker;
 use tower::ServiceExt;
 
 use crate::config::{
-    self, BootstrapConfig, LoadedConfig, POSTGRES_LISTEN_URL, POSTGRES_READ_REPLICA_URL,
-    POSTGRES_URL, REDIS_URL, RedisTopology, ServerSection, UrlKind, check_drain_token,
-    check_master_key, redis_node_key,
+    self, BootstrapConfig, LoadedConfig, MetricsSection, POSTGRES_LISTEN_URL,
+    POSTGRES_READ_REPLICA_URL, POSTGRES_URL, REDIS_URL, RedisTopology, ServerSection, UrlKind,
+    check_drain_token, check_master_key, check_metrics_token, redis_node_key,
 };
 use crate::hot_reload::ConfigWatcher;
 use crate::providers::{self, ProductionCredentials};
@@ -286,6 +288,7 @@ struct Lifecycle {
     grace: Duration,
     readiness: Option<Arc<ReadinessWriter>>,
     http: Option<(CancellationToken, JoinHandle<()>)>,
+    metrics: Option<(CancellationToken, JoinHandle<()>)>,
     inference: Option<InferenceHandles>,
     background_stop: CancellationToken,
     background: JoinSet<()>,
@@ -301,6 +304,7 @@ impl Lifecycle {
             grace: Duration::ZERO,
             readiness: None,
             http: None,
+            metrics: None,
             inference: None,
             background_stop: CancellationToken::new(),
             background: JoinSet::new(),
@@ -335,6 +339,10 @@ struct Secrets {
     master_key: Option<SecretValue>,
     /// `server.drain_token`, length-checked.
     drain_token: Option<SecretValue>,
+    /// `telemetry.metrics.bearer_token_ref`, length-checked.
+    metrics_bearer: Option<SecretValue>,
+    /// The certificate and key of `telemetry.metrics.tls_cert_ref` and `tls_key_ref`.
+    metrics_tls: Option<MetricsTls>,
 }
 
 /// Products of the `bootstrap_config` step.
@@ -438,6 +446,18 @@ async fn start(
         pg_health_feed,
         life.tasks(),
     );
+    let metrics = Arc::new(
+        MetricsRegistry::new(
+            cfg.telemetry
+                .metrics
+                .org_whitelist
+                .iter()
+                .copied()
+                .collect(),
+        )
+        .map_err(fail(SCHEDULER, Exit::Other, "metrics_invalid"))?
+        .with_scrape_timeout(cfg.telemetry.metrics.scrape_timeout),
+    );
     let serving = match backlog {
         Some(backlog) => {
             let live = live_instances(&pools, cfg, life.tasks()).await;
@@ -458,6 +478,7 @@ async fn start(
                 instance,
                 live,
                 readiness: readiness.handle.clone(),
+                metrics: Arc::clone(&metrics),
             })?;
             life.inference = Some(inference.shutdown_handles());
             Some(inference)
@@ -475,6 +496,7 @@ async fn start(
     spawn_tasks(&boot, &pools, jobs, loops, &readiness, life.tasks());
     life.completed(SCHEDULER);
     life.http = Some(http_listen(cfg, role, readiness.handle.clone(), serving).await?);
+    life.metrics = Some(metrics_listen(cfg, &secrets, metrics, readiness.handle.clone()).await?);
     life.completed(HTTP_LISTEN);
     // Logged first so that no `/health/ready` 200 precedes the `ready` step.
     life.completed(READY);
@@ -541,6 +563,7 @@ struct InferenceParts<'a> {
     instance: InstanceId,
     live: watch::Receiver<u32>,
     readiness: ReadinessHandle,
+    metrics: Arc<MetricsRegistry>,
 }
 
 /// The adapters, their registry and the credential resolver: the pipeline and the jobs that call
@@ -644,6 +667,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         instance,
         live,
         readiness,
+        metrics,
     } = parts;
     let cfg = &boot.loaded.config;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -705,11 +729,6 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         Exit::Other,
         "provenance_sealer_invalid",
     ))?;
-    let metrics = MetricsRegistry::new(BTreeSet::new()).map_err(fail(
-        SCHEDULER,
-        Exit::Other,
-        "metrics_invalid",
-    ))?;
     let capabilities = PlatformCapabilities::new(cfg.inference.capabilities());
     tracing::info!(
         call_resolver = true,
@@ -728,7 +747,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         snapshot: snapshot.clone(),
         tokenizers: Arc::new(tokenizers()?),
         sealer: Arc::new(sealer),
-        metrics: Arc::new(metrics),
+        metrics,
         service_metrics: Arc::new(NoopServiceMetrics),
         clock: Arc::clone(&clock),
         ids,
@@ -932,6 +951,11 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
         Some(source) => Some(resolve_drain_token(source, &resolver).await?),
         None => None,
     };
+    let metrics_bearer = match &cfg.telemetry.metrics.bearer_token_ref {
+        Some(reference) => Some(resolve_metrics_token(reference, &resolver).await?),
+        None => None,
+    };
+    let metrics_tls = resolve_metrics_tls(&cfg.telemetry.metrics, &resolver).await?;
     Ok(Secrets {
         keyring,
         resolver: Arc::new(resolver),
@@ -941,7 +965,53 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
         redis,
         master_key,
         drain_token,
+        metrics_bearer,
+        metrics_tls,
     })
+}
+
+/// Resolves `telemetry.metrics.bearer_token_ref`; the resolved token must meet the length rule
+/// (exit 2). Errors never carry the value.
+async fn resolve_metrics_token(
+    reference: &SecretRef,
+    resolver: &Resolver,
+) -> Result<SecretValue, StartupError> {
+    let value = resolve_reference(reference, resolver).await?;
+    check_metrics_token(&value).map_err(fail(
+        SECRETS_KEK,
+        Exit::Config,
+        "metrics_token_invalid",
+    ))?;
+    Ok(value)
+}
+
+async fn resolve_reference(
+    reference: &SecretRef,
+    resolver: &Resolver,
+) -> Result<SecretValue, StartupError> {
+    resolver.resolve(reference).await.map_err(fail(
+        SECRETS_KEK,
+        Exit::Dependency,
+        "secret_resolve_failed",
+    ))
+}
+
+/// Resolves the PEM certificate chain and private key of the metrics port, when both are
+/// configured, and builds the TLS acceptor from them (exit 2 when they are unusable).
+async fn resolve_metrics_tls(
+    metrics: &MetricsSection,
+    resolver: &Resolver,
+) -> Result<Option<MetricsTls>, StartupError> {
+    let (Some(cert), Some(key)) = (&metrics.tls_cert_ref, &metrics.tls_key_ref) else {
+        return Ok(None);
+    };
+    let cert = resolve_reference(cert, resolver).await?;
+    let key = resolve_reference(key, resolver).await?;
+    MetricsTls::from_pem(&cert, &key).map(Some).map_err(fail(
+        SECRETS_KEK,
+        Exit::Config,
+        "metrics_tls_invalid",
+    ))
 }
 
 /// Resolves `server.drain_token`; a resolved reference must meet the length rule (exit 2), an
@@ -1525,6 +1595,55 @@ async fn http_listen(
     Ok((stop, task))
 }
 
+/// Binds the dedicated metrics port and serves `/metrics`, `/health/live` and `/health/ready`
+/// on it (plan D2): over TLS when a certificate is configured, behind the bearer token when one
+/// is. On every role, since every instance has its own metrics and its own readiness.
+async fn metrics_listen(
+    cfg: &BootstrapConfig,
+    secrets: &Secrets,
+    registry: Arc<MetricsRegistry>,
+    readiness: ReadinessHandle,
+) -> Result<(CancellationToken, JoinHandle<()>), StartupError> {
+    let section = &cfg.telemetry.metrics;
+    let listener = TcpListener::bind(section.listen).await.map_err(fail(
+        HTTP_LISTEN,
+        Exit::Other,
+        "metrics_bind_failed",
+    ))?;
+    let transport = match (&secrets.metrics_tls, section.listen.ip().is_loopback()) {
+        (Some(_), _) => "tls",
+        (None, true) => "plaintext_loopback",
+        (None, false) => {
+            tracing::warn!(listen = %section.listen, "metrics_plaintext");
+            "plaintext"
+        }
+    };
+    tracing::info!(
+        listen = %section.listen,
+        transport,
+        authenticated = secrets.metrics_bearer.is_some(),
+        org_whitelist = section.org_whitelist.len(),
+        "metrics_listening"
+    );
+    let scrape: metrics_http::Scrape = Arc::new(move || {
+        let registry = Arc::clone(&registry);
+        async move { registry.scrape().await }.boxed()
+    });
+    let router = metrics_http::router(readiness, scrape, secrets.metrics_bearer.clone());
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(serve_metrics(
+        listener,
+        router,
+        secrets.metrics_tls.clone(),
+        ServeConfig {
+            header_read_timeout: cfg.server.header_read_timeout,
+            grace: cfg.server.shutdown_grace,
+        },
+        stop.clone(),
+    ));
+    Ok((stop, task))
+}
+
 /// HTTP/1.1 and HTTP/2 (h2c, prior knowledge) with the configured per-connection limits.
 fn connection_builder(server: &ServerSection) -> AutoBuilder<TokioExecutor> {
     let mut builder = AutoBuilder::new(TokioExecutor::new());
@@ -1626,6 +1745,12 @@ impl Lifecycle {
             stop.cancel();
             if let Err(error) = task.await {
                 tracing::error!(%error, "http server task failed");
+            }
+        }
+        if let Some((stop, task)) = self.metrics.take() {
+            stop.cancel();
+            if let Err(error) = task.await {
+                tracing::error!(%error, "metrics server task failed");
             }
         }
         if let Some(inference) = self.inference.take() {
