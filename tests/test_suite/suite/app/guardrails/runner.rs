@@ -1174,3 +1174,38 @@ async fn a_mounted_guardrail_without_driver_or_instance_fails_closed() {
     let outcome = run_with(&rig, &set, Mode::PreCall, &input(&["a"]), Vec::new(), false).await;
     assert_eq!(refusal(&outcome).error.cause, DriverFailure::ForcedClosed);
 }
+
+#[tokio::test]
+async fn an_unknown_part_type_is_blocked_by_default_and_passes_when_skipping() {
+    let vendor = FakeGuardrailVendor::start().await.unwrap();
+    let rig = vendor_rig();
+    let body = json!({"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "hello"},
+        {"type": "brand_new_part", "data": "opaque"}
+    ]}]});
+    let text = litellm_app::guardrails::view::view_for(litellm_ports::provider::Protocol::Chat)
+        .unwrap()
+        .extract(&body, Direction::Request, &ScanScope::default(), model());
+
+    let outcome = run_one(
+        &rig,
+        vendor_instance(gid(1), &vendor, closed(), ScanScope::default()),
+        &text,
+    )
+    .await;
+    assert!(matches!(outcome.verdict, Ok(Verdict::Block(_))));
+    assert_eq!(vendor.requests().len(), 0);
+
+    let skipping = ScanScope {
+        skip_unscannable_attachments: true,
+        ..ScanScope::default()
+    };
+    let outcome = run_one(
+        &rig,
+        vendor_instance(gid(2), &vendor, closed(), skipping),
+        &text,
+    )
+    .await;
+    assert_eq!(outcome.verdict, Ok(Verdict::Allow));
+    assert_eq!(vendor.requests().len(), 1);
+}

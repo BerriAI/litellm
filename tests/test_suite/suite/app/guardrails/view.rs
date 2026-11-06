@@ -859,3 +859,49 @@ fn attachments_outside_the_scan_scope_are_not_listed() {
     let input = extract(Protocol::Chat, &body, Direction::Request, &scope);
     assert!(input.unscannable.is_empty());
 }
+
+#[test]
+fn unknown_part_types_are_listed_as_unscannable_for_every_protocol() {
+    let chat = json!({"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "hi"},
+        {"type": "hologram", "payload": "x"},
+        {"payload": "no type and no text"}
+    ]}]});
+    assert_eq!(
+        attachment_kinds(Protocol::Chat, &chat),
+        vec![
+            ("/messages/0/content/1".to_owned(), "hologram".to_owned()),
+            ("/messages/0/content/2".to_owned(), "unknown".to_owned()),
+        ]
+    );
+    let responses = json!({"input": [{"type": "message", "role": "user", "content": [
+        {"type": "input_text", "text": "hi"},
+        {"type": "future_part", "blob": 1}
+    ]}]});
+    assert_eq!(
+        attachment_kinds(Protocol::Responses, &responses),
+        vec![("/input/0/content/1".to_owned(), "future_part".to_owned())]
+    );
+    let messages = json!({"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "hi"},
+        {"type": "search_result", "content": []},
+        {"type": "thinking", "thinking": "..."}
+    ]}]});
+    assert_eq!(
+        attachment_kinds(Protocol::Messages, &messages),
+        vec![(
+            "/messages/0/content/1".to_owned(),
+            "search_result".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn a_text_document_source_is_scanned_as_text() {
+    let body = json!({"messages": [{"role": "user", "content": [
+        {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "plain body"}}
+    ]}]});
+    let input = request(Protocol::Messages, &body);
+    assert_eq!(values(&input), ["plain body"]);
+    assert!(input.unscannable.is_empty());
+}
