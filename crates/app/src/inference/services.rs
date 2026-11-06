@@ -19,7 +19,7 @@ use litellm_ports::end_users::EndUserRepo;
 use litellm_ports::limits::{ConcurrencyLimiter, RateLimiter};
 use litellm_ports::provider::{ProviderRegistry, ResolvedCredentials};
 use litellm_ports::secrets::{Envelope, TeamDekRepo};
-use litellm_ports::telemetry::Metrics;
+use litellm_ports::telemetry::{Metrics, ServiceMetrics};
 use litellm_ports::tokenizer::Tokenizer;
 use litellm_util::secret::SecretValue;
 use tokio_util::task::TaskTracker;
@@ -211,6 +211,7 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub tokenizers: Arc<Tokenizers>,
     pub sealer: Arc<dyn ProvenanceSealer>,
     pub metrics: Arc<dyn Metrics>,
+    pub service_metrics: Arc<dyn ServiceMetrics>,
     pub clock: Arc<dyn Clock>,
     pub ids: Arc<dyn IdGen>,
     pub rng: Arc<dyn RandomDraw>,
