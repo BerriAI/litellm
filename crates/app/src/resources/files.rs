@@ -814,8 +814,9 @@ impl Tap for JsonlTap {
         Box::pin(async move {
             self.buffer.extend_from_slice(chunk);
             while let Some(end) = self.buffer.iter().position(|byte| *byte == b'\n') {
-                let line: Vec<u8> = self.buffer.drain(..=end).collect();
-                self.line(&line[..end]).await?;
+                let mut line: Vec<u8> = self.buffer.drain(..=end).collect();
+                line.pop();
+                self.line(&line).await?;
             }
             if self.buffer.len() > MAX_LINE_BYTES {
                 return Err(invalid("a line of the file is too long"));
