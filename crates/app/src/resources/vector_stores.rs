@@ -661,6 +661,9 @@ impl VectorStores {
         raw: &str,
     ) -> Result<files::DeleteResponse, AppError> {
         let row = self.store_row(principal, raw).await?;
+        self.resources
+            .authorize_delete(row.id.as_str(), principal)
+            .await?;
         self.cascade(&row.id).await?;
         self.resources.delete(row.id.as_str(), principal).await?;
         Ok(files::DeleteResponse {

@@ -456,9 +456,14 @@ impl ManagedResourceService {
         self.row(&current.id).await
     }
 
-    /// Deletes the resource: it is hidden at once, then every binding is deleted on its provider.
-    /// A binding that fails is retried by the compensation.
-    pub async fn delete(&self, raw: &str, principal: &Principal) -> Result<(), AppError> {
+    /// The resource a delete by `principal` would act on, with every check a delete makes before it
+    /// changes anything: visibility, not hidden, not `creating`. A caller that has side effects of
+    /// its own runs this first.
+    pub async fn authorize_delete(
+        &self,
+        raw: &str,
+        principal: &Principal,
+    ) -> Result<ResourceRow, AppError> {
         let row = self.visible_row(raw, &viewer_of(principal)).await?;
         if !client_visible(row.state) {
             return Err(AppError::NotFound);
@@ -466,6 +471,13 @@ impl ManagedResourceService {
         if row.state == ResourceState::Creating {
             return Err(AppError::ResourceNotReady);
         }
+        Ok(row)
+    }
+
+    /// Deletes the resource: it is hidden at once, then every binding is deleted on its provider.
+    /// A binding that fails is retried by the compensation.
+    pub async fn delete(&self, raw: &str, principal: &Principal) -> Result<(), AppError> {
+        let row = self.authorize_delete(raw, principal).await?;
         if !self.move_to(&row, ResourceEvent::Delete).await? {
             return Err(AppError::NotFound);
         }
