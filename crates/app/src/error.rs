@@ -33,6 +33,9 @@ pub enum AppError {
     JobNotCancellable,
     #[error("background mode requires response storage")]
     BackgroundRequiresStore,
+    /// This instance already runs its limit of background executions (429).
+    #[error("too many background responses are running on this instance")]
+    BackgroundCapacity,
     #[error("the file type is not supported")]
     UnsupportedMediaType,
     #[error("the model does not support provider-stored conversations")]
@@ -100,6 +103,7 @@ impl AppError {
             | AppError::ResourceNotReady
             | AppError::JobNotCancellable
             | AppError::BackgroundRequiresStore
+            | AppError::BackgroundCapacity
             | AppError::UnsupportedMediaType
             | AppError::ConversationNotSupported
             | AppError::Bridge(_)

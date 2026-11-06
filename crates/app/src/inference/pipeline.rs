@@ -15,7 +15,7 @@ use litellm_domain::controls::rules::{ControlField, ControlRule};
 use litellm_domain::controls::{ControlError, RequestControls, check_controls, parse_controls};
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
-use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
+use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId, ResponseId};
 use litellm_domain::money::Money;
 use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::ResourceRef;
@@ -50,7 +50,9 @@ use crate::config::Snapshot;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::plugins::PluginChain;
+use crate::responses::background::{BackgroundRun, Close, Stop, close_generating};
 use crate::router::{RoutingControls, group_deployments, group_row};
+use litellm_domain::responses::background::is_generating;
 use litellm_ports::billing::EventMeta;
 
 /// The request-level fallback lists, resolved to group ids.
@@ -800,6 +802,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             svc.router.affinity_lookup(&route_request)
         );
         let ticket = ticket?;
+        if f.meta
+            .as_ref()
+            .is_some_and(|meta| meta.background.is_some())
+        {
+            return self.serve_background(f, row, ticket, affinity).await;
+        }
         if f.streaming {
             if let Some(mock) = f.controls.mock.clone() {
                 return self.serve_mock_stream(f, row, ticket, mock, seen).await;
@@ -828,8 +836,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             admit_effects: f
                 .meta
                 .iter()
-                .filter(|_| key.attempt_index == 0)
-                .flat_map(E::admit_effects)
+                .flat_map(|meta| E::admit_effects(meta, key.attempt_index))
                 .collect(),
             served_group: group,
             deployment: deployment.map(|d| d.id),
@@ -1224,5 +1231,121 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 "fallback": false,
             })),
         }
+    }
+}
+
+impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
+    /// A request that runs in the background (§8.18.4.1), admitted with its `queued` row: the
+    /// client is answered with the queued resource at once, and a task of this instance carries
+    /// the call, whatever the client does, to a settlement.
+    pub(super) async fn serve_background(
+        &self,
+        f: Frozen<E>,
+        row: &ModelGroupRow,
+        ticket: Ticket,
+        affinity: Option<DeploymentId>,
+    ) -> Result<CallResponse<E>, AppError> {
+        let queued = f.meta.as_ref().and_then(|meta| E::queued(&f.req, meta));
+        let run = f.meta.as_ref().and_then(|meta| meta.background.clone());
+        let (Some(queued), Some(run)) = (queued, run) else {
+            self.svc.admission.abandon(ticket).await;
+            return Err(AppError::Internal("a background call has no run"));
+        };
+        let headers = self.headers(&f, f.requested.group, None, false, &ticket, row);
+        let pipeline = CallPipeline::<E, A>::new(Arc::clone(&self.svc));
+        let row = row.clone();
+        self.svc.tasks.spawn(
+            async move { pipeline.run_background(f, row, ticket, affinity, run).await }
+                .instrument(tracing::Span::current()),
+        );
+        Ok(CallResponse {
+            status: 200,
+            headers,
+            body: ResponseBody::Complete(queued),
+        })
+    }
+
+    /// Steps 6 to 9 of a background call as a stream (the client is not waiting for it): the
+    /// events are recorded as they come, and a call that ends without a settled resource ends the
+    /// row by what stopped it.
+    async fn run_background(
+        &self,
+        mut f: Frozen<E>,
+        row: ModelGroupRow,
+        ticket: Ticket,
+        affinity: Option<DeploymentId>,
+        run: BackgroundRun,
+    ) {
+        let svc = &*self.svc;
+        let (id, team) = (run.queued.id, run.queued.team);
+        f.cancel = run.registration.execution().token();
+        f.keepalive = None;
+        let recorder = svc.responses.recorder(team, id);
+        let mut seen = Observed::default();
+        let served = match f.controls.mock.clone() {
+            Some(mock) => {
+                self.serve_mock_stream(f, &row, ticket, mock, &mut seen)
+                    .await
+            }
+            None => {
+                self.serve_upstream(f, &row, ticket, affinity, &mut seen)
+                    .await
+            }
+        };
+        let failure = match served {
+            Ok(CallResponse {
+                body: ResponseBody::Stream(frames),
+                ..
+            }) => {
+                recorder.record(frames).await;
+                None
+            }
+            Ok(_) => Some(Close::Failed {
+                code: "gateway_error".to_owned(),
+                message: "the background call produced no stream".to_owned(),
+            }),
+            Err(error) => Some(failed_close(&error)),
+        };
+        self.end_unsettled(id, run.registration.execution().stop(), failure)
+            .await;
+    }
+
+    /// Ends the row of a background call that is still generating after its execution stopped: by
+    /// the stop that ended it, otherwise by the failure the call ended with.
+    async fn end_unsettled(&self, id: ResponseId, stop: Option<Stop>, failure: Option<Close>) {
+        let responses = &self.svc.responses;
+        let row = match responses.store.get(&id).await {
+            Ok(Some(row)) if is_generating(row.status) => row,
+            Ok(_) => return,
+            Err(error) => {
+                tracing::error!(event = "background_end_unreadable", response = %id, %error);
+                return;
+            }
+        };
+        let how = stop
+            .map(Close::Stopped)
+            .or(failure)
+            .unwrap_or(Close::Failed {
+                code: "gateway_error".to_owned(),
+                message: "the background call ended without a response".to_owned(),
+            });
+        if let Err(error) =
+            close_generating(&*responses.store, &row, how, responses.cfg.background.page).await
+        {
+            tracing::error!(event = "background_end_failed", response = %id, %error);
+        }
+    }
+}
+
+/// How a background call that failed before it could settle a response ends its row.
+fn failed_close(error: &AppError) -> Close {
+    let code = match error {
+        AppError::Upstream(_) => "upstream_error",
+        AppError::Admission(_) | AppError::Routing(_) => "gateway_unavailable",
+        _ => "gateway_error",
+    };
+    Close::Failed {
+        code: code.to_owned(),
+        message: error.to_string(),
     }
 }

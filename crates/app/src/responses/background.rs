@@ -17,7 +17,9 @@ use litellm_domain::responses::background::{
     CANCELLATION_UNCONFIRMED, GATEWAY_EXECUTION_LOST, GATEWAY_SHUTDOWN, Loss, is_generating,
 };
 use litellm_domain::state::response::{ResponseEvent, ResponseState};
-use litellm_ports::responses::{CancelSubscription, EventWake, ResponseRow, ResponseStoreError};
+use litellm_ports::responses::{
+    CancelSubscription, EventWake, NewResponseRow, ResponseRow, ResponseStoreError,
+};
 use litellm_protocol::responses::{Item, is_content_kind};
 use litellm_protocol::sse;
 use serde::{Deserialize, Serialize};
@@ -53,6 +55,9 @@ pub struct BackgroundConfig {
     pub cancel_grace: Duration,
     /// Period of the sweep for unanswered cancel requests.
     pub sweep_interval: Duration,
+    /// How long a cancel request waits for the executor to end the response before it answers
+    /// with the state the response is in.
+    pub cancel_wait: Duration,
 }
 
 impl Default for BackgroundConfig {
@@ -65,6 +70,7 @@ impl Default for BackgroundConfig {
             page: 256,
             cancel_grace: Duration::from_secs(10),
             sweep_interval: Duration::from_secs(2),
+            cancel_wait: Duration::from_secs(5),
         }
     }
 }
@@ -752,3 +758,81 @@ pub async fn close_generating(
         )
         .await
 }
+
+/// The `sequence_number` the events of one execution are stamped with: dense from zero across
+/// attempts and continuations, remembering which ones finished an output item and closed the
+/// response, for the table the envelope keeps.
+#[derive(Debug, Default)]
+pub struct SeqCounter {
+    next: std::sync::atomic::AtomicU64,
+    items: Mutex<Vec<u64>>,
+    terminal: OnceLock<u64>,
+}
+
+impl SeqCounter {
+    /// The number of the next event, which is of type `kind`.
+    pub fn stamp(&self, kind: &str) -> u64 {
+        let seq = self.next.fetch_add(1, Ordering::SeqCst);
+        match kind {
+            EVENT_OUTPUT_ITEM_DONE => self
+                .items
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(seq),
+            "response.completed" | "response.incomplete" | "response.failed" => {
+                self.terminal.get_or_init(|| seq);
+            }
+            _ => {}
+        }
+        seq
+    }
+
+    /// The table of what was stamped; a response that was cut closes at the next number.
+    pub fn table(&self) -> SeqTable {
+        SeqTable {
+            items: self
+                .items
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            terminal: Some(
+                self.terminal
+                    .get()
+                    .copied()
+                    .unwrap_or_else(|| self.next.load(Ordering::SeqCst)),
+            ),
+        }
+    }
+}
+
+/// What a call that runs in the background carries besides the stored resource: its place in the
+/// registry (held until the execution ends), the numbering of its events and the `queued` row the
+/// admission transaction writes.
+#[derive(Clone)]
+pub struct BackgroundRun {
+    pub registration: Arc<Registration>,
+    pub seq: Arc<SeqCounter>,
+    pub queued: Arc<NewResponseRow>,
+}
+
+impl ResponsesService {
+    /// Records the cancel request for `row` and waits up to `cancel_wait` for the executor to end
+    /// it, so that the answer shows the state the cancellation led to when it was prompt.
+    pub async fn cancel_and_wait(
+        &self,
+        id: &ResponseId,
+    ) -> Result<Option<ResponseRow>, ResponseStoreError> {
+        self.request_cancel(id).await?;
+        let deadline = Instant::now() + self.cfg.background.cancel_wait;
+        loop {
+            let row = self.store.get(id).await?;
+            let ended = row.as_ref().is_none_or(|row| !is_generating(row.status));
+            if ended || Instant::now() >= deadline {
+                return Ok(row);
+            }
+            tokio::time::sleep(CANCEL_POLL).await;
+        }
+    }
+}
+
+const CANCEL_POLL: Duration = Duration::from_millis(50);

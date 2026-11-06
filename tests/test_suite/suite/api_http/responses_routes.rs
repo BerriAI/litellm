@@ -273,3 +273,52 @@ async fn compact_without_a_declaring_deployment_is_400() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn background_controls_exist_under_every_prefix_with_the_read_visibility_rule() {
+    bounded(async {
+        let site = site("http_resp_background").await;
+        let finished = created(&site, json!({"model": MODEL, "input": "hi"})).await;
+        let outsider_missing = ResponseId::from_ulid(Ulid::new());
+        for prefix in ["/v1", "", "/openai/v1"] {
+            let cancel = |id: &str| {
+                post(
+                    &format!("{prefix}/responses/{id}/cancel"),
+                    site.key(),
+                    &json!({}),
+                )
+            };
+            let (status, _, _) = send(&site.app, cancel(&outsider_missing.to_string())).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{prefix} unknown id");
+            let (status, _, body) = send(&site.app, cancel(&finished)).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{prefix} a terminal resource is returned"
+            );
+            assert_eq!(json_of(&body)["status"], "completed");
+
+            let (status, _, body) = get(
+                &site,
+                &format!("{prefix}/responses/{finished}?stream=true&starting_after=abc"),
+                site.key(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{prefix} {body:?}");
+            let (status, _, _) = get(
+                &site,
+                &format!("{prefix}/responses/{finished}?stream=true&starting_after=0"),
+                site.key(),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{prefix} only a background response streams"
+            );
+        }
+        site.close().await;
+    })
+    .await;
+}

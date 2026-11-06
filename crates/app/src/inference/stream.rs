@@ -277,6 +277,7 @@ impl ErrorFields {
             | AppError::ResourceNotReady
             | AppError::JobNotCancellable
             | AppError::BackgroundRequiresStore
+            | AppError::BackgroundCapacity
             | AppError::UnsupportedMediaType
             | AppError::ConversationNotSupported
             | AppError::ModelUnavailable { .. }

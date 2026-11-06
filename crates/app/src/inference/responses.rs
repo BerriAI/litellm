@@ -11,6 +11,7 @@ use litellm_domain::ids::{
     ApiKeyId, CredentialId, DeploymentId, ModelGroupId, OperationId, ResponseId, ServiceAccountId,
     TeamId, UserId,
 };
+use litellm_domain::responses::background::{GATEWAY_SHUTDOWN, admit_background};
 use litellm_domain::responses::{
     Access, ItemHash, ResponseProtocol, Viewer, can_access, effective_store, retention,
 };
@@ -19,10 +20,11 @@ use litellm_domain::state::response::ResponseState;
 use litellm_domain::usage::Usage;
 use litellm_ports::billing::{AdmitEffect, SettleEffect};
 use litellm_ports::provider::{Call, CallResult, FrozenBody, Protocol, ProviderPorts};
-use litellm_ports::responses::{ConversationRecord, ResponseRecord};
+use litellm_ports::responses::{ConversationRecord, NewResponseRow, ResponseRecord};
 use litellm_protocol::Nullable;
 use litellm_protocol::responses::{Input, Item, Request, Response, Status, StreamEvent};
 use serde_json::{Number, Value, json};
+use std::sync::Arc;
 
 use super::mock_stream::pieces;
 use super::pipeline::count_texts;
@@ -31,6 +33,7 @@ use super::{CallEndpoint, MOCK_TEXT};
 use crate::auth::Principal;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
+use crate::responses::background::{BackgroundRun, Registration, ReserveError, SEQ_KEY, Stop};
 use crate::responses::expand::{
     expand_history, find_parent, history_hashes, input_items, viewer_of,
 };
@@ -107,6 +110,8 @@ pub struct PreparedMeta {
     pub store: Option<StoreTarget>,
     /// `Some` when the request runs against a conversation the provider stores (§8.18.4.6).
     pub conversation: Option<ConversationUse>,
+    /// `Some` when the request runs in the background (§8.18.4.1).
+    pub background: Option<BackgroundRun>,
 }
 
 impl PreparedMeta {
@@ -164,10 +169,11 @@ pub(super) async fn prepare_call<A: ApiAuthentication + 'static>(
     group: ModelGroupId,
     mut req: Request,
 ) -> Result<Prepared<Request>, AppError> {
-    if req.background == Some(true) {
-        return Err(invalid("background mode is not available yet"));
-    }
+    let background = req.background == Some(true);
     if req.conversation.is_some() {
+        if background {
+            return Err(invalid("background cannot be combined with conversation"));
+        }
         return prepare_conversation(svc, p, group, req).await;
     }
     let now = svc.clock.now();
@@ -176,6 +182,22 @@ pub(super) async fn prepare_call<A: ApiAuthentication + 'static>(
         .key
         .filter(|_| p.user.is_some() || p.service_account.is_some());
     let stores = effective_store(req.store, &policy) && key.is_some();
+    let response_id = ResponseId::from_ulid(svc.ids.ulid());
+    let registration = if background {
+        admit_background(req.store, &policy, key.is_some())
+            .map_err(|_| AppError::BackgroundRequiresStore)?;
+        Some(Arc::new(
+            svc.responses
+                .registry
+                .reserve(response_id)
+                .map_err(|error| match error {
+                    ReserveError::Capacity => AppError::BackgroundCapacity,
+                    ReserveError::Closing => AppError::ShuttingDown,
+                })?,
+        ))
+    } else {
+        None
+    };
     let echo = Echo {
         store: stores,
         metadata: req.metadata.clone(),
@@ -209,6 +231,10 @@ pub(super) async fn prepare_call<A: ApiAuthentication + 'static>(
         }
     };
     req.store = Some(false);
+    if background {
+        req.background = None;
+        req.stream = Some(true);
+    }
     let created_at = now;
     let store = key
         .filter(|_| stores)
@@ -229,14 +255,18 @@ pub(super) async fn prepare_call<A: ApiAuthentication + 'static>(
             })
         })
         .transpose()?;
-    let meta = PreparedMeta {
-        response_id: ResponseId::from_ulid(svc.ids.ulid()),
+    let mut meta = PreparedMeta {
+        response_id,
         created_at,
         parent,
         echo,
         store,
         conversation: None,
+        background: None,
     };
+    if let Some(registration) = registration {
+        meta.background = Some(queue(svc, &req, &meta, group, registration).await?);
+    }
     Ok(Prepared {
         req,
         meta: Some(meta),
@@ -315,6 +345,7 @@ async fn prepare_conversation<A: ApiAuthentication + 'static>(
             metadata: req.metadata.clone(),
             previous_response_id: None,
         },
+        background: None,
         store: None,
         conversation: Some(ConversationUse {
             id,
@@ -382,6 +413,7 @@ fn stored_state(status: Option<&Status>) -> ResponseState {
     match status {
         None | Some(Status::Completed) => ResponseState::Completed,
         Some(Status::Failed) => ResponseState::Failed,
+        Some(Status::Cancelled) => ResponseState::Cancelled,
         Some(_) => ResponseState::Incomplete,
     }
 }
@@ -445,6 +477,9 @@ async fn stored_effect<A: ApiAuthentication + 'static>(
         .map_err(|_| AppError::Internal("the response cannot be encoded"))?;
     if let Some(object) = envelope.as_object_mut() {
         object.remove("output");
+        if let Some(run) = &meta.background {
+            object.insert(SEQ_KEY.to_owned(), json!(run.seq.table()));
+        }
     }
     let envelope = store
         .seal_envelope(target.team, &meta.response_id, &envelope)
@@ -461,7 +496,7 @@ async fn stored_effect<A: ApiAuthentication + 'static>(
         previous_response: target.previous,
         depth: target.depth,
         protocol: ResponseProtocol::Responses,
-        background: false,
+        background: meta.background.is_some(),
         status: stored_state(terminal.resp.status.as_ref()),
         input_snapshot: target.history.iter().chain(input).copied().collect(),
         output_items: output.to_vec(),
@@ -476,8 +511,8 @@ async fn stored_effect<A: ApiAuthentication + 'static>(
     })
 }
 
-fn echo_fields(meta: &PreparedMeta) -> [(&'static str, Value); 4] {
-    [
+fn echo_fields(meta: &PreparedMeta) -> Vec<(&'static str, Value)> {
+    let mut fields = vec![
         ("store", json!(meta.echo.store)),
         (
             "metadata",
@@ -488,7 +523,77 @@ fn echo_fields(meta: &PreparedMeta) -> [(&'static str, Value); 4] {
             json!(meta.echo.previous_response_id),
         ),
         ("created_at", json!(meta.created_at.as_second())),
-    ]
+    ];
+    if meta.background.is_some() {
+        fields.push(("background", json!(true)));
+    }
+    fields
+}
+
+/// The resource as a poll sees it while it waits for its executor: what the request echoes and no
+/// output yet.
+fn queued_body(req: &Request, meta: &PreparedMeta) -> Value {
+    let mut body = skeleton(
+        &req.model,
+        &meta.response_id.to_string(),
+        u64::try_from(meta.created_at.as_second()).unwrap_or_default(),
+        "queued",
+        Vec::new(),
+    );
+    if let Some(object) = body.as_object_mut() {
+        object.insert("usage".to_owned(), Value::Null);
+        object.extend(
+            echo_fields(meta)
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value)),
+        );
+    }
+    body
+}
+
+/// Step 2 of a request that runs in the background: its input is stored now (the `queued` row
+/// needs the snapshot), and the row the admission transaction writes is sealed with the body a
+/// poll answers with.
+async fn queue<A: ApiAuthentication + 'static>(
+    svc: &PipelineServices<A>,
+    req: &Request,
+    meta: &PreparedMeta,
+    group: ModelGroupId,
+    registration: Arc<Registration>,
+) -> Result<BackgroundRun, AppError> {
+    let target = meta
+        .store
+        .as_ref()
+        .ok_or(AppError::Internal("a background call keeps its response"))?;
+    let store = &*svc.responses.store;
+    let input = store
+        .put_items(target.team, &target.fresh)
+        .await
+        .map_err(store_error)?;
+    let envelope = store
+        .seal_envelope(target.team, &meta.response_id, &queued_body(req, meta))
+        .await
+        .map_err(store_error)?;
+    let row = NewResponseRow {
+        id: meta.response_id,
+        team: target.team,
+        user: target.user,
+        service_account: target.service_account,
+        key: target.key,
+        model_group: group,
+        previous_response: target.previous,
+        depth: target.depth,
+        protocol: ResponseProtocol::Responses,
+        input_snapshot: target.history.iter().chain(&input).copied().collect(),
+        envelope,
+        created_at: meta.created_at,
+        expires_at: target.expires_at,
+    };
+    Ok(BackgroundRun {
+        registration,
+        seq: Arc::default(),
+        queued: Arc::new(row),
+    })
 }
 
 fn restamp_response(resp: &mut Response, meta: &PreparedMeta) {
@@ -644,14 +749,25 @@ impl CallEndpoint for ResponsesEndpoint {
         Box::pin(prepare_call(svc, p, group, req))
     }
 
-    fn admit_effects(meta: &PreparedMeta) -> Vec<AdmitEffect> {
-        meta.parent
+    fn admit_effects(meta: &PreparedMeta, attempt: u16) -> Vec<AdmitEffect> {
+        let bind = meta.store.iter().map(|_| AdmitEffect::BindResponse {
+            id: meta.response_id,
+        });
+        if attempt > 0 {
+            return bind.collect();
+        }
+        let lock = meta
+            .parent
             .iter()
             .map(|parent| AdmitEffect::LockParentResponse {
                 id: parent.id,
                 viewer: parent.viewer.clone(),
-            })
-            .collect()
+            });
+        let queued = meta
+            .background
+            .iter()
+            .map(|run| AdmitEffect::InsertQueuedResponse(Box::new((*run.queued).clone())));
+        bind.chain(lock).chain(queued).collect()
     }
 
     fn settle_effects<'a, A: ApiAuthentication + 'static>(
@@ -668,6 +784,16 @@ impl CallEndpoint for ResponsesEndpoint {
 
     fn restamp_chunk(chunk: &mut StreamEvent, meta: &PreparedMeta) {
         restamp_event(chunk, meta);
+        if let Some(run) = &meta.background {
+            let seq = run.seq.stamp(&chunk.kind);
+            chunk.data.insert("sequence_number".to_owned(), json!(seq));
+        }
+    }
+
+    fn queued(req: &Request, meta: &PreparedMeta) -> Option<Response> {
+        meta.background
+            .as_ref()
+            .and_then(|_| serde_json::from_value(queued_body(req, meta)).ok())
     }
 
     fn terminal_response(chunk: &StreamEvent) -> Option<Response> {
@@ -698,16 +824,36 @@ impl CallEndpoint for ResponsesEndpoint {
             .into_iter()
             .filter_map(|item| serde_json::from_value::<Item>(item).ok())
             .collect();
+        let stop = meta
+            .background
+            .as_ref()
+            .and_then(|run| run.registration.execution().stop());
+        let (status, error, incomplete_details) = match stop {
+            Some(Stop::Cancelled) => (Status::Cancelled, Nullable::Absent, Nullable::Absent),
+            Some(Stop::Shutdown) => (
+                Status::Failed,
+                Nullable::Value(json!({
+                    "code": GATEWAY_SHUTDOWN,
+                    "message": "the gateway shut down before this response was complete",
+                })),
+                Nullable::Absent,
+            ),
+            None => (
+                Status::Incomplete,
+                Nullable::Absent,
+                Nullable::Value(json!({ "reason": reason })),
+            ),
+        };
         let mut resp = Response {
             id: meta.response_id.to_string(),
             model: req.model.clone(),
             output,
             object: Some("response".to_owned()),
             created_at: Some(Number::from(meta.created_at.as_second())),
-            status: Some(Status::Incomplete),
+            status: Some(status),
             usage: Nullable::Absent,
-            error: Nullable::Absent,
-            incomplete_details: Nullable::Value(json!({ "reason": reason })),
+            error,
+            incomplete_details,
             extra: Default::default(),
         };
         restamp_response(&mut resp, meta);

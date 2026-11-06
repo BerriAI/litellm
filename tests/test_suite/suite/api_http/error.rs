@@ -631,6 +631,13 @@ fn other_rows() -> Vec<Row> {
             "invalid_request_error",
         ),
         row(
+            AppError::BackgroundCapacity,
+            429,
+            "background_capacity",
+            "rate_limit_error",
+            "rate_limit_error",
+        ),
+        row(
             AppError::UnsupportedMediaType,
             415,
             "unsupported_file_type",
@@ -741,6 +748,7 @@ fn variants_are_enumerated(e: &AppError) {
         | AppError::ResourceNotReady
         | AppError::JobNotCancellable
         | AppError::BackgroundRequiresStore
+        | AppError::BackgroundCapacity
         | AppError::UnsupportedMediaType
         | AppError::ConversationNotSupported
         | AppError::ModelUnavailable { .. }
@@ -1179,6 +1187,12 @@ fn p4_error_mappings_match_6_5_table() {
             400,
             "background_requires_store",
             "invalid_request_error",
+        ),
+        (
+            AppError::BackgroundCapacity,
+            429,
+            "background_capacity",
+            "rate_limit_error",
         ),
         (
             AppError::UnsupportedMediaType,
