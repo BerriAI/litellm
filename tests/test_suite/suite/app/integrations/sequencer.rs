@@ -199,14 +199,16 @@ async fn stop(run: JoinHandle<Result<(), JobError>>) {
     assert!(run.await.unwrap_err().is_cancelled());
 }
 
+type Calls = Arc<Mutex<Vec<(u32, u32)>>>;
+
 /// Delegates to a real log and records `(limit, rows consumed)` of every `sequence_batch`.
 struct Counting<R> {
     inner: R,
-    calls: Arc<Mutex<Vec<(u32, u32)>>>,
+    calls: Calls,
 }
 
 impl<R: EventLogRepo> Counting<R> {
-    fn new(inner: R) -> (Self, Arc<Mutex<Vec<(u32, u32)>>>) {
+    fn new(inner: R) -> (Self, Calls) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         (
             Self {
