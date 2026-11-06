@@ -13,6 +13,7 @@
 mod anthropic;
 mod azure;
 mod bedrock;
+mod compat;
 mod gemini;
 mod openai;
 mod vertex;

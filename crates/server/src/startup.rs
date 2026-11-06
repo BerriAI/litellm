@@ -930,11 +930,11 @@ fn bootstrap(path: &Path, log: &LogHandle) -> Result<Bootstrap, StartupError> {
         .map(config::load_seed)
         .transpose()
         .map_err(fail(BOOTSTRAP_CONFIG, Exit::Config, "config_invalid"))?;
-    let spec_set = SpecSet::builtin(&[]).map_err(fail(
-        BOOTSTRAP_CONFIG,
-        Exit::Other,
-        "builtin_specs_invalid",
-    ))?;
+    let spec_set = SpecSet::builtin(
+        &litellm_infra_providers_openai::adapter::TOKENIZERS,
+        &litellm_infra_providers_openai::QUIRKS,
+    )
+    .map_err(fail(BOOTSTRAP_CONFIG, Exit::Other, "builtin_specs_invalid"))?;
     let specs = spec_set.stored().into();
     Ok(Bootstrap {
         loaded,

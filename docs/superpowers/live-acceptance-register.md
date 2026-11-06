@@ -308,3 +308,20 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 | 响应与流解析 | 现用 AWS 官方文档字段清单构造的夹具（2026-11-06 核对，doc example, not recorded） | 录制到位后替换或确认 |
 | 凭证 | G16 的 bedrock 项：AWS 访问密钥或 Bedrock API key，及一个可调用 Claude 与 Nova 的区域 | 录制期使用专用凭证 |
 | 生产 SigV4 凭证装配 | server 的 `ProductionCredentials` 目前只接 Bedrock API key（bearer）。`Aws` 载荷（静态密钥、assume role）到 `AwsAuth` 的装配与缓存未接 | 适配器已提供 `BedrockAdapter::sigv4_credentials(Arc<AwsAuth>)`，装配留给 server 接线任务 |
+
+## 11. P3 Task 39 登记（compat 样板组响应方向）
+
+六个钩子的响应与错误改写已实现，用例写全。缺录制时 skip 并写入 `skipped.tsv`，验收行保持"实现中"。录制样本放 `tests/test_suite/fixtures/replay/<provider>/<cell>/<mode>/`，provider 为 `mistral`、`deepseek`、`xai`、`groq`、`fireworks_ai`、`together_ai`。凭证在 G16 的对应 provider 项，用户后期提供。
+
+| 用例 | 样本 cell | 说明 |
+|---|---|---|
+| `e2e::recorded::compat::<p>::{chat,emb,tc,msg,resp}_*` | `chat`、`emb`、`tc`、`msg`、`resp` | 按 D14：mistral 的 chat 与 emb，deepseek 的 chat 与 msg，xai 的 chat 与 resp，groq 的 chat，fireworks_ai 与 together_ai 的 chat、tc、emb，各含流式与非流式 |
+| `e2e::recorded::compat::xai::{chat_tool_call_finish_reason,chat_reasoning_usage_*,resp_reasoning_usage}` | `chat_tool_call`、`chat_reasoning`、`resp_reasoning` | finish_reason 修正与 reasoning tokens 折叠 |
+| `e2e::recorded::compat::deepseek::chat_cache_hit_*` | `chat_cache` | 缓存命中与未命中计量，样本必须有 `prompt_cache_hit_tokens` 大于 0 |
+| `e2e::recorded::compat::groq::{chat_response_format_*,chat_reasoning_*}` | `chat_response_format`、`chat_reasoning` | fake stream 还原与 reasoning 字段改名，响应格式须为非原生 json_schema 的模型 |
+| `e2e::recorded::compat::fireworks_ai::{chat_response_format_tools,chat_debug_fields_stripped}` | `chat_response_format`、`chat_debug` | schema 经工具往返，样本请求须带 `return_token_ids` 与 `perf_metrics_in_response` 以取得调试字段 |
+| `e2e::recorded::compat::together_ai::chat_reasoning_*` | `chat_reasoning` | `reasoning` 到 `reasoning_content`，用 GPT-OSS 类模型 |
+| `e2e::recorded::compat::{mistral,together_ai}::chat_error_context_window` | `chat_error` | 上下文超限 400，用于核对 `classify_error` 的短语表 |
+| 响应与流解析 | 官方文档示例或参考实现行为构造的夹具（2026-11-06 核对，doc example, not recorded） | 录制到位后替换或确认 |
+| xAI 用量折叠的计费侧 | 需要 core 的用量归一化支持 | 见任务报告 concerns，`UsageMapping` 目前对 xAI 的 reasoning 单列口径会得到错误计费 |
+

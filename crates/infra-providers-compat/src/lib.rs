@@ -10,7 +10,8 @@ pub mod quirks;
 pub mod validate;
 
 /// The built-in specs as `(id, TOML)`, compiled in (§7.4.1) and pinned with each activated price
-/// catalog version (D28).
+/// catalog version (D28). The first six are served by this crate's adapters, `openai` and `azure`
+/// by `infra-providers-openai`, which reads the same two files.
 pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("mistral", include_str!("../specs/mistral.toml")),
     ("deepseek", include_str!("../specs/deepseek.toml")),
@@ -18,4 +19,12 @@ pub const BUILTIN_SPECS: &[(&str, &str)] = &[
     ("groq", include_str!("../specs/groq.toml")),
     ("fireworks_ai", include_str!("../specs/fireworks_ai.toml")),
     ("together_ai", include_str!("../specs/together_ai.toml")),
+    (
+        "openai",
+        include_str!("../../infra-providers-openai/specs/openai.toml"),
+    ),
+    (
+        "azure",
+        include_str!("../../infra-providers-openai/specs/azure.toml"),
+    ),
 ];
