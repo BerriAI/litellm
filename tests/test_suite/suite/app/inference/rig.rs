@@ -1046,6 +1046,7 @@ impl StubChat {
             embeddings: None,
             count_tokens: None,
             models: None,
+            families: litellm_ports::provider::FamilyPorts::default(),
             bound: Arc::clone(self) as Arc<dyn litellm_ports::provider::CostBoundProvider>,
         }
     }
@@ -1372,6 +1373,7 @@ impl StubMessages {
             embeddings: None,
             count_tokens: None,
             models: None,
+            families: litellm_ports::provider::FamilyPorts::default(),
             bound: Arc::clone(self) as Arc<dyn litellm_ports::provider::CostBoundProvider>,
         }
     }
@@ -1646,6 +1648,7 @@ impl StubEmbeddings {
             ),
             count_tokens: None,
             models: None,
+            families: litellm_ports::provider::FamilyPorts::default(),
             bound: Arc::clone(self) as Arc<dyn litellm_ports::provider::CostBoundProvider>,
         }
     }
@@ -1875,6 +1878,7 @@ impl StubCount {
                 Arc::clone(self) as Arc<dyn litellm_ports::provider::CountTokensProvider>
             ),
             models: None,
+            families: litellm_ports::provider::FamilyPorts::default(),
             bound: Arc::clone(self) as Arc<dyn litellm_ports::provider::CostBoundProvider>,
         }
     }

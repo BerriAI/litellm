@@ -23,6 +23,7 @@ pub mod partitions;
 pub mod plugin;
 pub mod provider;
 pub mod secrets;
+pub mod session;
 pub mod telemetry;
 pub mod tenancy;
 pub mod tokenizer;

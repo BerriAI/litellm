@@ -133,6 +133,7 @@ impl OllamaAdapter {
             embeddings: Some(Arc::clone(&adapter) as Arc<dyn EmbeddingsProvider>),
             count_tokens: None,
             models: Some(Arc::clone(&adapter) as Arc<dyn ModelListingProvider>),
+            families: litellm_ports::provider::FamilyPorts::default(),
             bound: adapter,
         }
     }

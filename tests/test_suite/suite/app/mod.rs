@@ -15,6 +15,7 @@ mod jobs_p3;
 mod kek_rotation;
 mod keys;
 mod models;
+mod p4_ports;
 mod plugins;
 mod pricing;
 pub(crate) mod router;
