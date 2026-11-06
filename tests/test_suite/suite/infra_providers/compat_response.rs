@@ -28,15 +28,16 @@ use litellm_infra_http::{HttpClients, HttpConfig, UrlPolicy};
 use litellm_infra_providers_compat::BUILTIN_SPECS;
 use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps};
 use litellm_infra_providers_compat::quirks::{
-    QuirkCx, UpstreamChunk, UpstreamResponse, builtin_registry,
+    CompatQuirks, QuirkCx, QuirkError, QuirkRegistry, UpstreamChunk, UpstreamResponse, UsageExtras,
+    builtin_registry,
 };
 use litellm_infra_providers_compat::spec::{KnownIds, ProviderSpec};
 use litellm_infra_providers_compat::validate::{SpecSet, validate};
 use litellm_ports::clock::Clock;
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
-    Call, ChatProvider, DeploymentView, Outcome, PriceLookup, Protocol, ProviderId,
-    ResolvedCredentials, StreamItem, UpstreamError,
+    Call, ChatProvider, DeploymentView, Outcome, PriceLookup, Protocol, ProtocolSet, ProviderId,
+    ResolvedCredentials, ResponsesProvider, StreamItem, UpstreamError,
 };
 use litellm_protocol::{chat, completions, responses};
 use litellm_util::secret::SecretValue;
@@ -219,7 +220,15 @@ fn chat_request(model: &str, extra: Value) -> chat::Request {
 type ChatOutcome = Result<Outcome<chat::Response, chat::Chunk>, UpstreamError>;
 
 async fn chat_outcome(provider: &str, server: &DocServer, req: chat::Request) -> ChatOutcome {
-    let adapter = adapter(provider);
+    chat_with(&adapter(provider), provider, server, req).await
+}
+
+async fn chat_with(
+    adapter: &CompatAdapter,
+    provider: &str,
+    server: &DocServer,
+    req: chat::Request,
+) -> ChatOutcome {
     let row = row(provider, &server.base(), &req.model);
     let base = Url::parse(&server.base()).unwrap();
     let view = DeploymentView {
@@ -228,7 +237,7 @@ async fn chat_outcome(provider: &str, server: &DocServer, req: chat::Request) ->
         base_url: &base,
         provider_params: &row.params.provider,
     };
-    let creds = credentials(&adapter);
+    let creds = credentials(adapter);
     let span = tracing::Span::none();
     adapter.chat(call(req, &view, &creds, &span)).await
 }
@@ -489,12 +498,12 @@ fn json_schema_request(model: &str) -> chat::Request {
 }
 
 /// Groq structured outputs, https://console.groq.com/docs/structured-outputs: a model outside the
-/// native list answers the forced `json_tool_call` function. Reference behaviour, not recorded.
+/// native list answers the forced `litellm_json_response` function. Reference behaviour, not recorded.
 fn groq_json_tool_completion() -> Value {
     completion(
         json!({"role": "assistant", "content": null, "tool_calls": [{
             "id": "call_9", "type": "function",
-            "function": {"name": "json_tool_call", "arguments": "{\"city\":\"Paris\"}"}
+            "function": {"name": "litellm_json_response", "arguments": "{\"city\":\"Paris\"}"}
         }]}),
         json!("tool_calls"),
         json!({"prompt_tokens": 40, "completion_tokens": 8, "total_tokens": 48}),
@@ -659,9 +668,14 @@ fn deepseek_usage_extras_name_the_cache_counters() {
     assert_eq!(
         extras.counts.into_iter().collect::<Vec<_>>(),
         [
-            ("prompt_cache_hit_tokens".to_owned(), 64),
-            ("prompt_cache_miss_tokens".to_owned(), 36)
+            ("cache_read".to_owned(), 64),
+            ("input_uncached".to_owned(), 36)
         ]
+    );
+    let one = RawValue::from_string(json!({"prompt_cache_hit_tokens": 4}).to_string()).unwrap();
+    assert!(
+        hook.usage_extras(&one).unwrap().counts.is_empty(),
+        "hit without miss is not a split"
     );
     let none = RawValue::from_string(plain_usage().to_string()).unwrap();
     assert!(hook.usage_extras(&none).unwrap().counts.is_empty());
@@ -671,7 +685,7 @@ fn deepseek_usage_extras_name_the_cache_counters() {
     assert!(hook.usage_extras(&not_object).is_err());
     assert_eq!(
         specs().get("deepseek").unwrap().spec().usage.extras,
-        ["prompt_cache_hit_tokens", "prompt_cache_miss_tokens"]
+        ["cache_read", "input_uncached"]
     );
 }
 
@@ -1022,4 +1036,456 @@ fn a_spec_change_moves_the_pinned_hash() {
         .unwrap();
         assert_ne!(valid.hash(), row.spec_hash, "{id}");
     }
+}
+
+/// xAI Responses usage, https://docs.x.ai/docs/api-reference (Responses example), doc example,
+/// not recorded, read 2026-11-06: input 32 (8 cached), output 9, reasoning 110, total 151.
+fn xai_responses_body() -> Value {
+    json!({
+        "id": "resp_1", "model": "grok-4", "object": "response", "status": "completed",
+        "output": [],
+        "usage": {
+            "input_tokens": 32, "input_tokens_details": {"cached_tokens": 8},
+            "output_tokens": 9, "output_tokens_details": {"reasoning_tokens": 110},
+            "total_tokens": 151
+        }
+    })
+}
+
+#[tokio::test]
+async fn xai_responses_bill_reasoning_beside_the_output() {
+    let server = DocServer::json(200, &xai_responses_body()).await;
+    let adapter = adapter("xai");
+    let row = row("xai", &server.base(), "grok-4");
+    let base = Url::parse(&server.base()).unwrap();
+    let view = DeploymentView {
+        row: &row,
+        captured_model: None,
+        base_url: &base,
+        provider_params: &row.params.provider,
+    };
+    let creds = credentials(&adapter);
+    let span = tracing::Span::none();
+    let req: responses::Request =
+        serde_json::from_value(json!({"model": "grok-4", "input": "hi"})).unwrap();
+    let Ok(Outcome::Complete(resp, usage)) =
+        adapter.responses(call(req, &view, &creds, &span)).await
+    else {
+        panic!("expected a complete response")
+    };
+    assert_eq!(
+        (
+            usage.input_uncached,
+            usage.cache_read,
+            usage.output_text,
+            usage.output_reasoning
+        ),
+        (24, 8, 9, 110)
+    );
+    assert_eq!(
+        serde_json::to_value(resp).unwrap()["usage"]["output_tokens"],
+        json!(119)
+    );
+}
+
+#[tokio::test]
+async fn xai_chat_bills_reasoning_beside_the_output_and_refuses_an_unfitting_total() {
+    let usage = json!({
+        "prompt_tokens": 32, "completion_tokens": 9, "total_tokens": 151,
+        "completion_tokens_details": {"reasoning_tokens": 110}
+    });
+    let body = completion(
+        json!({"role": "assistant", "content": "x"}),
+        json!("stop"),
+        usage,
+        json!({}),
+    );
+    let server = DocServer::json(200, &body).await;
+    let (_, usage) = complete("xai", &server, chat_request("grok-4", json!({}))).await;
+    assert_eq!(
+        (
+            usage.input_uncached,
+            usage.output_text,
+            usage.output_reasoning
+        ),
+        (32, 9, 110)
+    );
+
+    let odd = json!({
+        "prompt_tokens": 32, "completion_tokens": 9, "total_tokens": 7,
+        "completion_tokens_details": {"reasoning_tokens": 110}
+    });
+    let server = DocServer::json(
+        200,
+        &completion(
+            json!({"role": "assistant", "content": "x"}),
+            json!("stop"),
+            odd,
+            json!({}),
+        ),
+    )
+    .await;
+    assert!(
+        chat_outcome("xai", &server, chat_request("grok-4", json!({})))
+            .await
+            .is_err()
+    );
+}
+
+struct Probe;
+
+impl CompatQuirks for Probe {
+    fn id(&self) -> &'static str {
+        "probe"
+    }
+
+    fn protocols(&self) -> ProtocolSet {
+        ProtocolSet::EMPTY
+            .with(Protocol::Chat)
+            .with(Protocol::Embeddings)
+    }
+
+    fn usage_extras(&self, raw: &RawValue) -> Result<UsageExtras, QuirkError> {
+        let value: Value = serde_json::from_str(raw.get()).unwrap();
+        let counts = value["probe"]
+            .as_object()
+            .map(|meters| {
+                meters
+                    .iter()
+                    .map(|(name, count)| (name.clone(), count.as_u64().unwrap()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(UsageExtras { counts })
+    }
+}
+
+static PROBE: Probe = Probe;
+
+static PROBE_QUIRKS: QuirkRegistry = phf::phf_map! { "probe" => &PROBE };
+
+fn probe_adapter(extras: &str) -> CompatAdapter {
+    let text = BUILTIN_SPECS
+        .iter()
+        .find(|(id, _)| *id == "mistral")
+        .map(|(_, text)| {
+            text.replace("id = \"mistral\"", "id = \"probe\"")
+                .replace("quirks = \"mistral\"", "quirks = \"probe\"")
+                .replace(
+                    "mapping = \"openai_chat\"",
+                    &format!("mapping = \"openai_chat\"\nextras = {extras}"),
+                )
+        })
+        .unwrap();
+    let spec = validate(
+        ProviderSpec::from_toml(&text).unwrap(),
+        &KnownIds::default(),
+        &[],
+        &PROBE_QUIRKS,
+    )
+    .unwrap();
+    let net: IpNet = "127.0.0.0/8".parse().unwrap();
+    let deps = CompatDeps {
+        http: HttpClients::new(HttpConfig::default()).unwrap(),
+        global_policy: UrlPolicy::with_allowed(vec![net]),
+        quirks: &PROBE_QUIRKS,
+        prices: Arc::new(NoPrices),
+        clock: Arc::new(FixedClock),
+        estimate_margin_permille: 100,
+    };
+    CompatAdapter::new(deps, Arc::new(spec)).unwrap()
+}
+
+fn probe_body(probe: Value) -> Value {
+    completion(
+        json!({"role": "assistant", "content": "x"}),
+        json!("stop"),
+        json!({"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30, "probe": probe}),
+        json!({}),
+    )
+}
+
+#[tokio::test]
+async fn usage_extras_of_the_hook_replace_the_meters_they_name() {
+    let adapter = probe_adapter("[\"output_reasoning\", \"cache_read\"]");
+    let server = DocServer::json(
+        200,
+        &probe_body(json!({"output_reasoning": 7, "cache_read": 3})),
+    )
+    .await;
+    let Ok(Outcome::Complete(_, usage)) =
+        chat_with(&adapter, "probe", &server, chat_request("m", json!({}))).await
+    else {
+        panic!("expected a complete response")
+    };
+    assert_eq!(
+        (
+            usage.input_uncached,
+            usage.cache_read,
+            usage.output_text,
+            usage.output_reasoning
+        ),
+        (10, 3, 20, 7)
+    );
+}
+
+#[tokio::test]
+async fn usage_extras_the_spec_does_not_list_fail_closed() {
+    let adapter = probe_adapter("[\"output_reasoning\"]");
+    let server = DocServer::json(200, &probe_body(json!({"cache_read": 3}))).await;
+    assert!(
+        chat_with(&adapter, "probe", &server, chat_request("m", json!({})))
+            .await
+            .is_err()
+    );
+    let server = DocServer::json(200, &probe_body(json!({"image_in": 3}))).await;
+    assert!(
+        chat_with(&adapter, "probe", &server, chat_request("m", json!({})))
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn a_spec_extra_that_is_not_a_meter_is_invalid() {
+    let text = BUILTIN_SPECS
+        .iter()
+        .find(|(id, _)| *id == "mistral")
+        .map(|(_, text)| {
+            text.replace(
+                "mapping = \"openai_chat\"",
+                "mapping = \"openai_chat\"\nextras = [\"image_in\"]",
+            )
+        })
+        .unwrap();
+    let errors = validate(
+        ProviderSpec::from_toml(&text).unwrap(),
+        &KnownIds::default(),
+        &[],
+        builtin_registry(),
+    )
+    .unwrap_err();
+    assert!(
+        errors.iter().any(|e| e.to_string().contains("image_in")),
+        "{errors:?}"
+    );
+}
+
+#[tokio::test]
+async fn upstream_error_codes_are_bounded_tokens_or_the_class_name() {
+    let long = "a".repeat(65);
+    let cases: [(Value, &str); 10] = [
+        (json!("context_length_exceeded"), "context_length_exceeded"),
+        (json!("rate-limit.exceeded_2"), "rate-limit.exceeded_2"),
+        (json!(429), "429"),
+        (json!(long), "bad_request"),
+        (
+            json!("https://gpu-node-17.internal.example/v1"),
+            "bad_request",
+        ),
+        (json!("10.0.0.7:8080"), "bad_request"),
+        (json!("line1\nline2"), "bad_request"),
+        (json!("bad\u{7}code"), "bad_request"),
+        (json!("caf\u{e9}"), "bad_request"),
+        (json!(""), "bad_request"),
+    ];
+    for (code, expected) in cases {
+        let server = DocServer::json(400, &json!({"error": {"code": code, "message": "x"}})).await;
+        let Err(err) = chat_outcome(
+            "mistral",
+            &server,
+            chat_request("mistral-small-latest", json!({})),
+        )
+        .await
+        else {
+            panic!("expected an error")
+        };
+        assert_eq!(err.provider_code.as_deref(), Some(expected), "{code}");
+    }
+    let server = DocServer::json(400, &json!({"error": {"message": "no code"}})).await;
+    let Err(err) = chat_outcome(
+        "mistral",
+        &server,
+        chat_request("mistral-small-latest", json!({})),
+    )
+    .await
+    else {
+        panic!("expected an error")
+    };
+    assert_eq!(err.provider_code, None);
+}
+
+/// Mistral reasoning, https://docs.mistral.ai/capabilities/reasoning/, doc example (reconstructed
+/// from the page's prose, which describes `content` as a list of `thinking` and `text` chunks),
+/// not recorded, read 2026-11-06.
+fn magistral_message() -> Value {
+    json!({"role": "assistant", "content": [
+        {"type": "thinking", "thinking": [{"type": "text", "text": "let me "}, {"type": "text", "text": "think"}]},
+        {"type": "text", "text": "The answer"}, {"type": "text", "text": " is 4."}
+    ]})
+}
+
+#[tokio::test]
+async fn mistral_content_parts_become_text_and_reasoning_content() {
+    let server = DocServer::json(
+        200,
+        &completion(magistral_message(), json!("stop"), plain_usage(), json!({})),
+    )
+    .await;
+    let (out, _) = complete(
+        "mistral",
+        &server,
+        chat_request("magistral-medium-latest", json!({})),
+    )
+    .await;
+    let message = &out["choices"][0]["message"];
+    assert_eq!(message["content"], json!("The answer is 4."));
+    assert_eq!(message["reasoning_content"], json!("let me think"));
+}
+
+#[tokio::test]
+async fn mistral_stream_content_parts_follow_the_three_phases() {
+    let frames = [
+        chunk_frame(
+            json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": [{"type": "text", "text": "hm"}]}]}),
+            json!(null),
+            json!({}),
+        ),
+        chunk_frame(
+            json!({"content": [
+                {"type": "thinking", "thinking": [{"type": "text", "text": "!"}]},
+                {"type": "text", "text": "Four"}]}),
+            json!(null),
+            json!({}),
+        ),
+        chunk_frame(json!({"content": " it is"}), json!("stop"), json!({})),
+    ];
+    let server = DocServer::sse(&frames).await;
+    let (chunks, _) = streamed(
+        "mistral",
+        &server,
+        chat_request("magistral-medium-latest", json!({"stream": true})),
+    )
+    .await;
+    let delta = |i: usize, key: &str| chunks[i]["choices"][0]["delta"][key].clone();
+    assert_eq!(delta(0, "reasoning_content"), json!("hm"));
+    assert_eq!(delta(1, "reasoning_content"), json!("!"));
+    assert_eq!(delta(1, "content"), json!("Four"));
+    assert_eq!(delta(2, "content"), json!(" it is"));
+}
+
+#[tokio::test]
+async fn mistral_content_part_types_outside_the_allow_list_are_refused() {
+    for part in [
+        json!({"type": "reference", "reference_ids": [1]}),
+        json!({"type": "text"}),
+        json!({"type": "thinking", "thinking": "plain"}),
+        json!({"type": "thinking", "thinking": [{"type": "image_url"}]}),
+        json!("bare string"),
+    ] {
+        let message = json!({"role": "assistant", "content": [part]});
+        let server = DocServer::json(
+            200,
+            &completion(message, json!("stop"), plain_usage(), json!({})),
+        )
+        .await;
+        assert!(
+            chat_outcome(
+                "mistral",
+                &server,
+                chat_request("magistral-medium-latest", json!({}))
+            )
+            .await
+            .is_err(),
+            "{part}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn other_providers_do_not_read_content_parts() {
+    let server = DocServer::json(
+        200,
+        &completion(magistral_message(), json!("stop"), plain_usage(), json!({})),
+    )
+    .await;
+    assert!(
+        chat_outcome(
+            "groq",
+            &server,
+            chat_request("openai/gpt-oss-20b", json!({}))
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_tenant_tool_with_the_reserved_name_is_refused_before_any_request() {
+    let tools = json!([{"type": "function", "function": {"name": "litellm_json_response", "parameters": {}}}]);
+    for provider in ["groq", "fireworks_ai"] {
+        let server = DocServer::json(200, &groq_json_tool_completion()).await;
+        let result = chat_outcome(
+            provider,
+            &server,
+            chat_request("accounts/fireworks/models/m", json!({"tools": tools})),
+        )
+        .await;
+        let Err(err) = result else {
+            panic!("{provider}: expected a refusal")
+        };
+        assert_eq!(err.class, UpstreamErrorClass::BadRequest, "{provider}");
+        assert!(!err.sent, "{provider}");
+        assert!(server.requests().is_empty(), "{provider}");
+    }
+}
+
+#[tokio::test]
+async fn fireworks_streamed_schema_tool_is_sent_unstreamed_and_restored_as_content() {
+    let server = DocServer::json(200, &groq_json_tool_completion()).await;
+    let req = chat_request(
+        "accounts/fireworks/models/m",
+        json!({
+            "stream": true,
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {}}}],
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": "answer", "schema": {"type": "object"}}}
+        }),
+    );
+    let (chunks, usage) = streamed("fireworks_ai", &server, req).await;
+    assert_eq!(server.requests()[0]["stream"], json!(false));
+    assert_eq!(chunks.len(), 1);
+    let choice = &chunks[0]["choices"][0];
+    assert_eq!(choice["delta"]["content"], json!("{\"city\":\"Paris\"}"));
+    assert!(choice["delta"].get("tool_calls").is_none());
+    assert_eq!(choice["finish_reason"], json!("stop"));
+    assert_eq!(usage.unwrap().output_text, 8);
+}
+
+#[tokio::test]
+async fn a_real_tool_call_survives_beside_a_response_format_tool_request() {
+    let real = completion(
+        json!({"role": "assistant", "content": null, "tool_calls": [{
+            "id": "call_2", "type": "function",
+            "function": {"name": "get_weather", "arguments": "{}"}}]}),
+        json!("tool_calls"),
+        plain_usage(),
+        json!({}),
+    );
+    let server = DocServer::json(200, &real).await;
+    let req = chat_request(
+        "accounts/fireworks/models/m",
+        json!({
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {}}}],
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": "answer", "schema": {"type": "object"}}}
+        }),
+    );
+    let (out, _) = complete("fireworks_ai", &server, req).await;
+    assert_eq!(
+        out["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        json!("get_weather")
+    );
+    assert_eq!(out["choices"][0]["finish_reason"], json!("tool_calls"));
 }

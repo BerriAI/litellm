@@ -14,8 +14,8 @@ use serde_json::{Map, Value};
 
 use super::{
     ChunkAction, CompatQuirks, QuirkCx, QuirkError, QuirkReport, UpstreamChunk, UpstreamRequest,
-    UpstreamResponse, chat_chunk, context_window_class, json_tool, restore_json_tool, strip_fields,
-    without_strict,
+    UpstreamResponse, chat_chunk, context_window_class, json_tool, refuse_reserved_tool,
+    restore_json_tool, strip_fields, without_strict,
 };
 
 const ID: &str = "fireworks_ai";
@@ -55,9 +55,17 @@ impl CompatQuirks for FireworksAi {
         let mut report = QuirkReport::default();
         let model = match &mut req.body {
             FrozenBody::Chat(body) => {
+                refuse_reserved_tool(ID, body.tools.as_deref())?;
                 match response_format_into_tools(body) {
                     Moved::Nothing => {}
-                    Moved::Tool => report.rewritten.push("response_format"),
+                    Moved::Tool => {
+                        report.rewritten.push("response_format");
+                        if body.stream == Some(true) {
+                            body.stream = Some(false);
+                            body.stream_options = None;
+                            report.rewritten.push("stream");
+                        }
+                    }
                     Moved::Dropped => {
                         report.rewritten.push("response_format");
                         report.lossy.push("response_format");

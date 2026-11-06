@@ -38,6 +38,17 @@ const CHAT: &str = "/v1/chat/completions";
 const GROUP: &str = "chat-main";
 const DEFAULT_UPSTREAM_MODEL: &str = "mistral-small-latest";
 const UPSTREAM_KEY: &str = "sk-upstream-test-credential";
+const NATIVE_PROVIDERS: [&str; 9] = [
+    "ollama",
+    "anthropic",
+    "openai",
+    "azure",
+    "gemini",
+    "vertex_ai",
+    "bedrock",
+    "azure_ai",
+    "cohere",
+];
 const COMPLETION: &str = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"mistral-small-latest","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#;
 const REQUEST_BODY: &str =
     r#"{"model":"chat-main","messages":[{"role":"user","content":"hi"}],"max_tokens":16}"#;
@@ -516,8 +527,8 @@ async fn inference_request_is_served_through_the_real_serve_path() {
     assert_eq!(ready["fields"]["capability_source"], true);
     assert_eq!(
         ready["fields"]["providers"],
-        litellm_infra_providers_compat::BUILTIN_SPECS.len() + 1,
-        "the built-in specs and the native ollama adapter"
+        litellm_infra_providers_compat::quirks::builtin_registry().len() + NATIVE_PROVIDERS.len(),
+        "the compat specs and the native adapters"
     );
 }
 

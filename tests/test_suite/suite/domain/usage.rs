@@ -593,3 +593,96 @@ fn gemini_omitted_candidates_count_is_zero_output() {
     let g: GeminiUsageMetadata = parse(without("gemini_cached.json", "candidatesTokenCount"));
     assert_eq!(g.normalize().unwrap().output_text, 0);
 }
+
+/// xAI counts reasoning tokens beside the output. Source: the Responses example of
+/// https://docs.x.ai/docs/api-reference (input 32 with 8 cached, output 9, reasoning 110, total
+/// 151), read 2026-11-06, doc example, not recorded. The chat rows apply the same accounting.
+/// Each row is (prompt, cached, output, reasoning, total) and the billed meters must add up to
+/// the upstream total, so a token class that is not billed fails the row.
+#[test]
+fn xai_reasoning_tokens_are_billed_beside_the_output() {
+    let rows: [(u64, u64, u64, u64, Option<u64>); 6] = [
+        (32, 8, 9, 110, Some(151)),
+        (10, 0, 20, 0, Some(30)),
+        (100, 40, 5, 0, Some(105)),
+        (10, 0, 20, 50, Some(80)),
+        (10, 0, 70, 50, Some(80)),
+        (10, 0, 20, 50, None),
+    ];
+    let expected: [(u64, u64, u64, u64); 6] = [
+        (24, 8, 9, 110),
+        (10, 0, 20, 0),
+        (60, 40, 5, 0),
+        (10, 0, 20, 50),
+        (10, 0, 20, 50),
+        (10, 0, 20, 50),
+    ];
+    for ((prompt, cached, output, reasoning, total), (uncached, read, text, thought)) in
+        rows.into_iter().zip(expected)
+    {
+        let mut chat = json!({
+            "prompt_tokens": prompt, "completion_tokens": output,
+            "prompt_tokens_details": {"cached_tokens": cached},
+            "completion_tokens_details": {"reasoning_tokens": reasoning}
+        });
+        let mut responses = json!({
+            "input_tokens": prompt, "output_tokens": output,
+            "input_tokens_details": {"cached_tokens": cached},
+            "output_tokens_details": {"reasoning_tokens": reasoning}
+        });
+        if let Some(total) = total {
+            chat["total_tokens"] = json!(total);
+            responses["total_tokens"] = json!(total);
+        }
+        let want = u(|x| {
+            x.input_uncached = uncached;
+            x.cache_read = read;
+            x.output_text = text;
+            x.output_reasoning = thought;
+        });
+        let case = format!("{prompt} {cached} {output} {reasoning} {total:?}");
+        assert_eq!(
+            parse::<XaiChatUsage>(chat).normalize().unwrap(),
+            want,
+            "{case}"
+        );
+        assert_eq!(
+            parse::<XaiResponsesUsage>(responses).normalize().unwrap(),
+            want,
+            "{case}"
+        );
+        if let Some(total) = total {
+            let billed =
+                want.input_uncached + want.cache_read + want.output_text + want.output_reasoning;
+            assert_eq!(billed, total, "{case}: every token of the total is billed");
+        }
+    }
+}
+
+#[test]
+fn xai_usage_with_a_total_that_fits_neither_accounting_is_refused() {
+    let usage: XaiChatUsage = parse(json!({
+        "prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 99,
+        "completion_tokens_details": {"reasoning_tokens": 50}
+    }));
+    assert_eq!(
+        usage.normalize(),
+        Err(UsageError::XaiTotalMismatch {
+            prompt: 10,
+            output: 20,
+            reasoning: 50,
+            total: 99
+        })
+    );
+    let no_reasoning: XaiChatUsage = parse(json!({
+        "prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 99
+    }));
+    assert!(
+        no_reasoning.normalize().is_ok(),
+        "no reasoning, nothing to reconcile"
+    );
+    assert_eq!(
+        parse::<XaiChatUsage>(json!({"completion_tokens": 1})).normalize(),
+        Err(UsageError::MissingField("prompt_tokens"))
+    );
+}

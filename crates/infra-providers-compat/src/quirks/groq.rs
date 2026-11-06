@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::{
     ChunkAction, CompatQuirks, JSON_TOOL, QuirkCx, QuirkError, QuirkReport, UpstreamChunk,
     UpstreamRequest, UpstreamResponse, chat_chunk, chat_mut, chat_response, context_window_class,
-    json_tool, reasoning_to_content, restore_json_tool,
+    json_tool, reasoning_to_content, refuse_reserved_tool, restore_json_tool,
 };
 
 const ID: &str = "groq";
@@ -46,6 +46,7 @@ impl CompatQuirks for Groq {
         let Some(body) = chat_mut(req) else {
             return Ok(QuirkReport::NONE);
         };
+        refuse_reserved_tool(ID, body.tools.as_deref())?;
         let mut report = QuirkReport::default();
         if body.response_format.is_none() {
             return Ok(report);
