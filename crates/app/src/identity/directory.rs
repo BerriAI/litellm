@@ -159,6 +159,22 @@ impl<R: IdentityRepo> IdentityDirectory<R> {
             .cloned()
     }
 
+    /// The platform's enabled, `Active` OIDC and SAML providers, by id.
+    pub fn platform_login_providers(&self) -> Vec<Arc<LoadedProvider>> {
+        self.inner
+            .current
+            .load()
+            .providers
+            .values()
+            .filter(|p| {
+                admits(p)
+                    && p.row.owner_org.is_none()
+                    && matches!(p.row.kind, ProviderKind::Oidc | ProviderKind::Saml)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// The enabled JWT provider that accepts tokens of `issuer` for `audience`.
     pub fn jwt_provider_for(&self, issuer: &str, audience: &str) -> Option<Arc<LoadedProvider>> {
         let directory = self.inner.current.load();

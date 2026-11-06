@@ -6,6 +6,7 @@
 //! changes pass the provider's change guard, and a `shadow` provider only has its would-be
 //! changes audited. Error bodies carry fixed texts, never request content or internals.
 
+use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -1116,5 +1117,118 @@ impl From<IdentityRepoError> for ScimAdminError {
             IdentityRepoError::NotFound => ScimAdminError::NotFound,
             other => ScimAdminError::Persistence(other.to_string()),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScimResource {
+    Users,
+    Groups,
+}
+
+/// The query of a list request, as received.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListParams {
+    pub filter: Option<String>,
+    pub start_index: Option<i64>,
+    pub count: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScimOp {
+    Create(Value),
+    Get(String),
+    List(ListParams),
+    Replace(String, Value),
+    Patch(String, Value),
+    Delete(String),
+}
+
+/// What the HTTP layer needs from the SCIM use cases.
+pub trait ScimFlows: Send + Sync + 'static {
+    fn authenticate(
+        &self,
+        token: &SecretValue,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<ScimCaller, ScimHttpError>> + Send;
+
+    fn handle(
+        &self,
+        caller: &ScimCaller,
+        resource: ScimResource,
+        op: ScimOp,
+    ) -> impl Future<Output = Result<ScimReply, ScimHttpError>> + Send;
+
+    fn service_provider_config(&self) -> Value;
+    fn schemas(&self) -> Value;
+    fn resource_types(&self) -> Value;
+}
+
+impl<R, I, L, G, C, S> ScimFlows for Scim<R, I, L, G, C, S>
+where
+    R: ScimRepo,
+    I: IdentityRepo + Clone,
+    L: LicenseRepo + 'static,
+    G: IdGen + 'static,
+    C: Clock,
+    S: SecretRng,
+    Scim<R, I, L, G, C, S>: Send + Sync + 'static,
+{
+    fn authenticate(
+        &self,
+        token: &SecretValue,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<ScimCaller, ScimHttpError>> + Send {
+        Scim::authenticate(self, token, ctx)
+    }
+
+    async fn handle(
+        &self,
+        caller: &ScimCaller,
+        resource: ScimResource,
+        op: ScimOp,
+    ) -> Result<ScimReply, ScimHttpError> {
+        match (resource, op) {
+            (ScimResource::Users, ScimOp::Create(body)) => self.create_user(caller, &body).await,
+            (ScimResource::Users, ScimOp::Get(id)) => self.get_user(caller, &id).await,
+            (ScimResource::Users, ScimOp::List(q)) => self.list_users(caller, query(&q)).await,
+            (ScimResource::Users, ScimOp::Replace(id, body)) => {
+                self.replace_user(caller, &id, &body).await
+            }
+            (ScimResource::Users, ScimOp::Patch(id, body)) => {
+                self.patch_user(caller, &id, &body).await
+            }
+            (ScimResource::Users, ScimOp::Delete(id)) => self.delete_user(caller, &id).await,
+            (ScimResource::Groups, ScimOp::Create(body)) => self.create_group(caller, &body).await,
+            (ScimResource::Groups, ScimOp::Get(id)) => self.get_group(caller, &id).await,
+            (ScimResource::Groups, ScimOp::List(q)) => self.list_groups(caller, query(&q)).await,
+            (ScimResource::Groups, ScimOp::Replace(id, body)) => {
+                self.replace_group(caller, &id, &body).await
+            }
+            (ScimResource::Groups, ScimOp::Patch(id, body)) => {
+                self.patch_group(caller, &id, &body).await
+            }
+            (ScimResource::Groups, ScimOp::Delete(id)) => self.delete_group(caller, &id).await,
+        }
+    }
+
+    fn service_provider_config(&self) -> Value {
+        Scim::service_provider_config(self)
+    }
+
+    fn schemas(&self) -> Value {
+        Scim::schemas(self)
+    }
+
+    fn resource_types(&self) -> Value {
+        Scim::resource_types(self)
+    }
+}
+
+fn query(params: &ListParams) -> ListQuery<'_> {
+    ListQuery {
+        filter: params.filter.as_deref(),
+        start_index: params.start_index,
+        count: params.count,
     }
 }

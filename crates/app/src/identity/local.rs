@@ -11,6 +11,7 @@
 //! a wrong one.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -414,6 +415,105 @@ where
             Err(error) => {
                 tracing::warn!(%error, "breached-password lookup failed; the password is accepted");
                 Ok(())
+            }
+        }
+    }
+}
+
+/// What the HTTP layer needs from the local-account login.
+pub trait LocalFlows: Send + Sync + 'static {
+    fn login(
+        &self,
+        email: &str,
+        password: SecretValue,
+        ctx: &RequestContext,
+        want_code: bool,
+    ) -> impl Future<Output = Result<LoginResult, LoginError>> + Send;
+
+    fn exchange(
+        &self,
+        code: SecretValue,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<IssuedSession, LoginError>> + Send;
+}
+
+impl<L, H, B, T, F, S, C, I, G> LocalFlows for LocalLogin<L, H, B, T, F, S, C, I, G>
+where
+    L: LoginRepo,
+    H: PasswordHasher,
+    B: BreachedPasswords,
+    T: LoginThrottle,
+    F: FlowStore,
+    S: SessionStore,
+    C: Clock,
+    I: IdentityRepo,
+    G: IdGen,
+    LocalLogin<L, H, B, T, F, S, C, I, G>: Send + Sync + 'static,
+{
+    fn login(
+        &self,
+        email: &str,
+        password: SecretValue,
+        ctx: &RequestContext,
+        want_code: bool,
+    ) -> impl Future<Output = Result<LoginResult, LoginError>> + Send {
+        LocalLogin::login(self, email, password, ctx, want_code)
+    }
+
+    fn exchange(
+        &self,
+        code: SecretValue,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<IssuedSession, LoginError>> + Send {
+        LocalLogin::exchange(self, code, ctx)
+    }
+}
+
+/// Why a source may not present a credential now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blocked {
+    Banned { retry_after: Duration },
+    Unavailable,
+}
+
+/// The failure count of a source on a route that has no account to count under (SCIM tokens,
+/// onboarding tokens): the same source throttle as a password login, keyed by the client address
+/// and a name of the route's choosing. A store that cannot answer refuses the source (fail
+/// closed); a store that cannot count is logged, since the request already failed.
+pub trait FailureGate: Send + Sync + 'static {
+    fn admit(
+        &self,
+        ctx: &RequestContext,
+        name: &str,
+    ) -> impl Future<Output = Result<(), Blocked>> + Send;
+
+    fn count_failure(&self, ctx: &RequestContext, name: &str) -> impl Future<Output = ()> + Send;
+}
+
+impl<T: LoginThrottle + 'static> FailureGate for T {
+    async fn admit(&self, ctx: &RequestContext, name: &str) -> Result<(), Blocked> {
+        match self.check(&ThrottleSource::of(ctx.client_ip), name).await {
+            Ok(ThrottleState::Allowed { .. }) => Ok(()),
+            Ok(ThrottleState::Banned { retry_after }) => Err(Blocked::Banned { retry_after }),
+            Err(error) => {
+                tracing::error!(%error, route = %ctx.route, "the failure throttle cannot answer");
+                Err(Blocked::Unavailable)
+            }
+        }
+    }
+
+    async fn count_failure(&self, ctx: &RequestContext, name: &str) {
+        let src = ThrottleSource::of(ctx.client_ip);
+        match self
+            .record_failure(&src, name, &ThrottleParams::default())
+            .await
+        {
+            Ok(outcome) if outcome.slow_alert => {
+                tracing::warn!(route = %ctx.route, name, "credential failures from many sources");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::error!(%error, route = %ctx.route, "counting a failed credential failed");
             }
         }
     }

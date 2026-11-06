@@ -1125,7 +1125,9 @@ async fn entra_group_overage_falls_back_to_graph() {
     );
 }
 
-const SAML_CASE_ACS: &str = "https://gw.example.test/auth/v1/saml/acs";
+fn saml_acs_of(provider: IdentityProviderId) -> String {
+    format!("https://gw.example.test/auth/v1/saml/{provider}/acs")
+}
 
 fn saml_config(keys: &[&IdpKey], extra: Value) -> Value {
     let mut config = json!({
@@ -1191,7 +1193,17 @@ impl SamlRig {
     }
 
     fn spec(&self) -> Spec {
-        Spec::at(self.now())
+        self.spec_for(self.provider)
+    }
+
+    /// A login response addressed to the ACS of `provider`.
+    fn spec_for(&self, provider: IdentityProviderId) -> Spec {
+        let acs = saml_acs_of(provider);
+        Spec {
+            destination: Some(acs.clone()),
+            recipient: Some(acs),
+            ..Spec::at(self.now())
+        }
     }
 
     async fn post(
@@ -1367,7 +1379,8 @@ async fn the_same_assertion_id_at_two_providers_is_not_a_replay() {
         s.post(&s.sso, &spec, None, None).await.unwrap();
         let other_user = Spec {
             name_id: "bob@acme.example".to_owned(),
-            ..spec
+            assertion_id: spec.assertion_id.clone(),
+            ..s.spec_for(other).unsolicited()
         };
         let elsewhere = s
             .sso
@@ -1419,6 +1432,10 @@ async fn idp_initiated_off_by_default() {
             None,
         )
         .await;
+        let unsolicited = Spec {
+            assertion_id: "_idp-initiated".to_owned(),
+            ..allowing.spec().unsolicited()
+        };
         let ok = allowing.post(&allowing.sso, &unsolicited, None, None).await;
         assert!(ok.is_ok(), "{ok:?}");
         let replay = allowing.post(&allowing.sso, &unsolicited, None, None).await;
@@ -1680,13 +1697,13 @@ async fn saml_org_jit_still_requires_verified_domain() {
         let pending = post(Spec {
             assertion_id: "_pending".to_owned(),
             name_id: "alice@pending.example".to_owned(),
-            ..s.spec().unsolicited()
+            ..s.spec_for(org_provider).unsolicited()
         })
         .await;
         let foreign = post(Spec {
             assertion_id: "_foreign".to_owned(),
             name_id: "mallory@other.example".to_owned(),
-            ..s.spec().unsolicited()
+            ..s.spec_for(org_provider).unsolicited()
         })
         .await;
         assert_eq!(pending.unwrap_err(), SsoError::Refused);
@@ -1713,7 +1730,7 @@ async fn saml_org_jit_still_requires_verified_domain() {
         s.rig.verify_domain("acme.example", s.rig.org()).await;
         let verified = post(Spec {
             assertion_id: "_verified".to_owned(),
-            ..s.spec().unsolicited()
+            ..s.spec_for(org_provider).unsolicited()
         })
         .await;
         assert!(verified.is_ok(), "{verified:?}");
@@ -1752,7 +1769,7 @@ async fn saml_email_in_use_does_not_auto_link() {
         let clash = Spec {
             assertion_id: "_second".to_owned(),
             name_id: "alice@acme.example".to_owned(),
-            ..s.spec().unsolicited()
+            ..s.spec_for(other_provider).unsolicited()
         };
         let outcome = s
             .sso
@@ -1802,7 +1819,7 @@ async fn saml_email_normalized_by_domain_function() {
         let shouting = Spec {
             assertion_id: "_shouting".to_owned(),
             name_id: "  ALICE@Acme.Example ".to_owned(),
-            ..s.spec().unsolicited()
+            ..s.spec_for(other_provider).unsolicited()
         };
         let outcome = s
             .sso
@@ -1854,7 +1871,7 @@ async fn saml_login_consumes_an_invitation_only_for_the_inviting_orgs_verified_d
 
         let spec = Spec {
             assertion_id: "_invited".to_owned(),
-            ..s.spec().unsolicited()
+            ..s.spec_for(org_provider).unsolicited()
         };
         let (session, _) = s
             .sso
@@ -1889,11 +1906,12 @@ async fn saml_end_to_end_keycloak() {
     };
     use litellm_test_suite::browser::{Browser, saml_post_form};
     use litellm_test_suite::keycloak::{SamlClientSpec, UserSpec};
+    let provider_id = IdentityProviderId::new(ulid::Ulid::new());
     let realm = admin.create_realm().await.unwrap();
     let client = realm
         .saml_client(SamlClientSpec {
             entity_id: SP_ENTITY.to_owned(),
-            acs_url: SAML_CASE_ACS.parse().unwrap(),
+            acs_url: saml_acs_of(provider_id).parse().unwrap(),
             sign_document: true,
             sign_assertions: true,
             signature_algorithm: "RSA_SHA256",
@@ -1926,7 +1944,8 @@ async fn saml_end_to_end_keycloak() {
         )
         .await;
         let provider = rig
-            .provider(
+            .provider_as(
+                provider_id,
                 None,
                 ProviderKind::Saml,
                 json!({
