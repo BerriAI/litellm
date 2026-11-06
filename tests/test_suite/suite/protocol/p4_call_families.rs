@@ -71,7 +71,10 @@ fn images_response_and_stream_events_round_trip() {
     }));
     let usage = completed.usage.value().unwrap();
     assert_eq!(usage.total_tokens, Some(100));
-    assert_eq!(usage.input_tokens_details.as_ref().unwrap().image_tokens, Some(40));
+    assert_eq!(
+        usage.input_tokens_details.as_ref().unwrap().image_tokens,
+        Some(40)
+    );
 }
 
 #[test]
@@ -106,7 +109,10 @@ fn audio_transcription_usage_tokens_and_duration_round_trip() {
     }));
     let usage = tokens.usage.as_ref().unwrap();
     assert_eq!(usage.kind.as_deref(), Some("tokens"));
-    assert_eq!(usage.input_token_details.as_ref().unwrap().audio_tokens, Some(14));
+    assert_eq!(
+        usage.input_token_details.as_ref().unwrap().audio_tokens,
+        Some(14)
+    );
 
     let duration = json!({
         "task": "transcribe", "language": "english", "duration": 0.5, "text": "Hello.",
@@ -175,7 +181,13 @@ fn rerank_billed_units_search_units_round_trips() {
         "meta": {"api_version": {"version": "1"}, "billed_units": {"search_units": 1}}
     });
     let response: rerank::Response = parse(wire.clone());
-    let billed = response.meta.as_ref().unwrap().billed_units.as_ref().unwrap();
+    let billed = response
+        .meta
+        .as_ref()
+        .unwrap()
+        .billed_units
+        .as_ref()
+        .unwrap();
     assert_eq!(billed.search_units, Some(1));
     assert_eq!(serde_json::to_value(&response).unwrap(), wire);
 }
@@ -219,7 +231,8 @@ fn ocr_usage_pages_processed_round_trips() {
 
 #[test]
 fn interactions_background_flag_round_trips() {
-    let wire = json!({"model": "gemini-2.5-flash", "input": "Summarize the report", "background": true});
+    let wire =
+        json!({"model": "gemini-2.5-flash", "input": "Summarize the report", "background": true});
     let request: interactions::CreateRequest = parse(wire.clone());
     assert_eq!(request.background, Some(true));
     assert_eq!(serde_json::to_value(&request).unwrap(), wire);
@@ -258,8 +271,17 @@ fn generate_content_candidates_parts_round_trip() {
         "modelVersion": "gemini-2.5-flash", "responseId": "example-response-id-123"
     });
     let chunk: generate_content::Chunk = parse(wire.clone());
-    let part = &chunk.candidates.as_ref().unwrap()[0].content.as_ref().unwrap().parts.as_ref().unwrap()[0];
-    assert_eq!(part.text.as_deref(), Some("The Gemini API generates content."));
+    let part = &chunk.candidates.as_ref().unwrap()[0]
+        .content
+        .as_ref()
+        .unwrap()
+        .parts
+        .as_ref()
+        .unwrap()[0];
+    assert_eq!(
+        part.text.as_deref(),
+        Some("The Gemini API generates content.")
+    );
     assert_eq!(serde_json::to_value(&chunk).unwrap(), wire);
 }
 
