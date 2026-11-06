@@ -37,6 +37,11 @@ pub enum SecretKind {
     DiscordBotToken,
     TelegramBotToken,
     SquareToken,
+    Artifactory,
+    Cloudant,
+    IbmCloudIam,
+    IbmCosHmac,
+    Softlayer,
     Keyword,
     HighEntropyBase64,
     HighEntropyHex,
@@ -67,6 +72,11 @@ persisted_names!(SecretKind, as_str, {
     DiscordBotToken => "discord_bot_token",
     TelegramBotToken => "telegram_bot_token",
     SquareToken => "square_token",
+    Artifactory => "artifactory",
+    Cloudant => "cloudant",
+    IbmCloudIam => "ibm_cloud_iam",
+    IbmCosHmac => "ibm_cos_hmac",
+    Softlayer => "softlayer",
     Keyword => "keyword",
     HighEntropyBase64 => "high_entropy_base64",
     HighEntropyHex => "high_entropy_hex",
@@ -120,7 +130,7 @@ const fn grouped(kind: SecretKind, pattern: &'static str, min_entropy: Option<f6
 }
 
 /// Order is priority: of two overlapping findings the earlier rule wins.
-static RULES: [Rule; 25] = [
+static RULES: [Rule; 30] = [
     rule(
         SecretKind::AwsAccessKey,
         r"(?-u:\b)(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ABIA|ACCA)[0-9A-Z]{16}(?-u:\b)",
@@ -195,6 +205,30 @@ static RULES: [Rule; 25] = [
     rule(
         SecretKind::SquareToken,
         r"(?-u:\b)sq0(?:atp|csp)-[0-9A-Za-z_\-]{22,43}",
+    ),
+    rule(
+        SecretKind::Artifactory,
+        r"(?-u:\b)(?:AKC[A-Za-z0-9]{10,}|AP[0-9A-F][A-Za-z0-9]{8,})",
+    ),
+    grouped(
+        SecretKind::Cloudant,
+        r#"(?i)cloudant[\w\-]{0,20}(?:pass(?:word)?|api[_\-]?key|secret)\s*[:=]\s*["']?([A-Za-z0-9]{24,64})"#,
+        None,
+    ),
+    grouped(
+        SecretKind::IbmCloudIam,
+        r#"(?i)(?:ibm|iam|cloud)[\w\-]{0,20}(?:api[_\-]?key|pwd|password|token)\s*[:=]\s*["']?([A-Za-z0-9_\-]{44})(?:[^A-Za-z0-9_\-]|$)"#,
+        None,
+    ),
+    grouped(
+        SecretKind::IbmCosHmac,
+        r#"(?i)(?:ibm|cos|cloud[_\-]?object)[\w\-]{0,20}secret[_\-]?access[_\-]?key\s*[:=]\s*["']?([0-9a-f]{48})"#,
+        None,
+    ),
+    grouped(
+        SecretKind::Softlayer,
+        r#"(?i)(?:softlayer|sl)[_\-]?(?:api)?[_\-]?(?:key|pwd|password|pass|token)[\w\-]{0,25}\s*[:=]\s*["']?([a-z0-9]{64})"#,
+        None,
     ),
     grouped(
         SecretKind::Keyword,
