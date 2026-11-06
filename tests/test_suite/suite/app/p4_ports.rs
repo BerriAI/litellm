@@ -400,7 +400,7 @@ async fn stub_realtime_plays_events_records_frames_and_closes() {
     let first = session.events.next().await.unwrap().unwrap();
     assert!(matches!(
         first,
-        UpstreamEvent::Event(realtime::ServerEvent::ResponseDone(_))
+        UpstreamEvent::Event(event) if matches!(*event, realtime::ServerEvent::ResponseDone(_))
     ));
     assert!(session.events.next().await.is_none());
 
