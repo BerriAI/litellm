@@ -8,6 +8,7 @@ mod catalog_doc;
 mod continuity;
 mod controls;
 mod cost_apply;
+mod cost_backfill;
 mod cost_lower;
 mod cost_rate;
 mod credential;
