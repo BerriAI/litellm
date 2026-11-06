@@ -1,6 +1,7 @@
 //! Guardrail framework domain rules (§8.20): the check input, verdicts, failure folding,
 //! stream policies, mount resolution and the CEL cost estimator.
 
+pub mod cel_cost;
 pub mod failure;
 pub mod input;
 pub mod mounts;
