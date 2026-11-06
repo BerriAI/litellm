@@ -109,6 +109,9 @@ cel-parser = "0.10.1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "with-serde"] }
+prost = "=0.14.4"
+serde_yaml = "=0.9.34"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

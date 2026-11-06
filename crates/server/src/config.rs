@@ -47,6 +47,10 @@ use litellm_infra_secrets::{
 };
 use litellm_infra_telemetry::mapping::{MappingError, PrometheusConfig};
 use litellm_infra_telemetry::metrics::DEFAULT_SCRAPE_TIMEOUT;
+use litellm_infra_telemetry::otlp::{
+    OtlpConfig, OtlpError, OtlpHeaders, OtlpTarget, check_options as check_otlp_options,
+};
+use litellm_infra_telemetry::sentry::{SentryConfig, SentryDsn};
 use litellm_infra_telemetry::{LogConfig, build_subscriber};
 use litellm_ports::secrets::KekId;
 use litellm_util::error::value_free_de_message;
@@ -308,6 +312,8 @@ impl BootstrapConfig {
             .prometheus
             .build()
             .map_err(|error| invalid("telemetry.prometheus", error.to_string()))?;
+        self.telemetry.otlp.check()?;
+        self.telemetry.sentry.check()?;
         if let Some(SecretField::Inline(token)) = &self.server.drain_token {
             check_drain_token(token)?;
         }
@@ -1799,6 +1805,8 @@ impl Default for CacheSection {
 pub(crate) struct TelemetrySection {
     pub(crate) metrics: MetricsSection,
     pub(crate) prometheus: PrometheusSection,
+    pub(crate) otlp: OtlpSection,
+    pub(crate) sentry: SentrySection,
 }
 
 /// `[telemetry.prometheus]`: the tenant labels of the request counters, off by default (plan
@@ -1933,4 +1941,133 @@ fn de_unset_secret_ref<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SecretR
         return Ok(None);
     }
     parse_secret_ref(&raw).map(Some)
+}
+
+/// `[telemetry.otlp]`: the platform trace export (plan Task 36, design §8.19.7). The exporter is
+/// off while `endpoint` is empty. `headers` values are secrets, inline or `secret://`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct OtlpSection {
+    endpoint: String,
+    protocol: String,
+    headers: BTreeMap<String, SecretField>,
+    service_name: String,
+    environment: String,
+    metrics: bool,
+    events: bool,
+}
+
+impl Default for OtlpSection {
+    fn default() -> Self {
+        OtlpSection {
+            endpoint: String::new(),
+            protocol: "http/protobuf".to_owned(),
+            headers: BTreeMap::new(),
+            service_name: "litellm".to_owned(),
+            environment: "production".to_owned(),
+            metrics: false,
+            events: false,
+        }
+    }
+}
+
+fn otlp_invalid(error: &OtlpError) -> ConfigError {
+    let key = match error {
+        OtlpError::Endpoint => "telemetry.otlp.endpoint",
+        OtlpError::Protocol | OtlpError::UnsupportedTransport => "telemetry.otlp.protocol",
+        OtlpError::UnsupportedSignal("metrics") => "telemetry.otlp.metrics",
+        OtlpError::UnsupportedSignal(_) => "telemetry.otlp.events",
+        OtlpError::Header => "telemetry.otlp.headers",
+        OtlpError::Resource => "telemetry.otlp.service_name",
+    };
+    invalid(key, error)
+}
+
+impl OtlpSection {
+    pub(crate) fn headers(&self) -> &BTreeMap<String, SecretField> {
+        &self.headers
+    }
+
+    /// The checked target, `None` while no endpoint is set. The protocol and the signals are
+    /// checked either way, so a `grpc` setting is refused even when the exporter is off.
+    fn target(&self) -> Result<Option<OtlpTarget>, ConfigError> {
+        if self.endpoint.is_empty() {
+            check_otlp_options(&self.protocol, self.metrics, self.events)
+                .map_err(|error| otlp_invalid(&error))?;
+            return Ok(None);
+        }
+        OtlpTarget::parse(&self.endpoint, &self.protocol, self.metrics, self.events)
+            .map(Some)
+            .map_err(|error| otlp_invalid(&error))
+    }
+
+    /// The exporter configuration once the header values are resolved.
+    pub(crate) fn config(&self, headers: OtlpHeaders) -> Result<Option<OtlpConfig>, ConfigError> {
+        let Some(target) = self.target()? else {
+            return Ok(None);
+        };
+        OtlpConfig::new(target, headers, &self.service_name, &self.environment)
+            .map(Some)
+            .map_err(|error| otlp_invalid(&error))
+    }
+
+    fn check(&self) -> Result<(), ConfigError> {
+        if self.target()?.is_none() && !self.headers.is_empty() {
+            return Err(invalid(
+                "telemetry.otlp.endpoint",
+                "required when telemetry.otlp.headers is set",
+            ));
+        }
+        for (name, source) in &self.headers {
+            let value = match source {
+                SecretField::Inline(value) => value.clone(),
+                SecretField::Reference(_) => SecretValue::new(String::new()),
+            };
+            OtlpHeaders::new([(name.clone(), value)]).map_err(|error| otlp_invalid(&error))?;
+        }
+        self.config(OtlpHeaders::default()).map(|_| ())
+    }
+}
+
+/// `[telemetry.sentry]`: error reporting (plan Task 36), off while `dsn` is unset or empty.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct SentrySection {
+    dsn: Option<SecretField>,
+    environment: String,
+}
+
+impl Default for SentrySection {
+    fn default() -> Self {
+        SentrySection {
+            dsn: None,
+            environment: "production".to_owned(),
+        }
+    }
+}
+
+impl SentrySection {
+    /// The DSN source; an empty inline value counts as unset.
+    pub(crate) fn dsn(&self) -> Option<&SecretField> {
+        match &self.dsn {
+            Some(SecretField::Inline(value)) if value.expose().is_empty() => None,
+            other => other.as_ref(),
+        }
+    }
+
+    /// The client configuration once the DSN is resolved; the error never carries the DSN.
+    pub(crate) fn config(&self, dsn: &SecretValue) -> Result<SentryConfig, ConfigError> {
+        let dsn = SentryDsn::parse(dsn).map_err(|error| invalid("telemetry.sentry.dsn", error))?;
+        Ok(SentryConfig::new(dsn, &self.environment))
+    }
+
+    fn check(&self) -> Result<(), ConfigError> {
+        if self.environment.is_empty() {
+            return Err(invalid("telemetry.sentry.environment", "must not be empty"));
+        }
+        match self.dsn() {
+            Some(SecretField::Inline(dsn)) => self.config(dsn).map(|_| ()),
+            _ => Ok(()),
+        }
+    }
 }

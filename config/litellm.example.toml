@@ -358,3 +358,25 @@ max_series_per_metric = 10000
 # A counter may narrow the labels, never widen them:
 # [telemetry.prometheus.metrics.litellm_requests_total]
 # labels = ["team"]
+
+[telemetry.otlp]
+# Platform traces over OTLP: the spans request, admission, router.attempt and provider.call, with
+# the gen_ai.* attributes and never a request or response body. Off while endpoint is empty. The
+# endpoint is a base URL (the path /v1/traces is added) without userinfo, query or fragment.
+endpoint = ""
+# "http/protobuf" or "http/json". "grpc" is refused (design appendix A.3.1).
+protocol = "http/protobuf"
+service_name = "litellm"
+environment = "production"
+# Values are secrets, inline or secret:// references; they never appear in logs or errors.
+# [telemetry.otlp.headers]
+# x-collector-token = "secret://env/OTLP_COLLECTOR_TOKEN"
+# Exporting OTLP metrics or events is not supported; true is refused.
+metrics = false
+events = false
+
+[telemetry.sentry]
+# Error reports and breadcrumbs. Off while dsn is unset or empty. The DSN is a secret, inline or
+# a secret:// reference. Event text passes the secret redactor and cuts SQL, URLs and host names.
+# dsn = "secret://env/SENTRY_DSN"
+environment = "production"

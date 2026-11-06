@@ -95,9 +95,14 @@ use litellm_infra_redis::{
 use litellm_infra_secrets::provenance::KeyRingSealer;
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_infra_telemetry::budget_sources::{COUNTS_TTL, OrgBudgetSource, PlatformCountsSource};
+use litellm_infra_telemetry::export::{ExportSource, ExportStats};
 use litellm_infra_telemetry::ledger_sources::{LEDGER_TTL, LedgerSource};
 use litellm_infra_telemetry::listener::{MetricsTls, ServeConfig, serve as serve_metrics};
 use litellm_infra_telemetry::metrics::MetricsRegistry;
+use litellm_infra_telemetry::otlp::{
+    LegacyOtel, OtlpConfig, OtlpExporter, OtlpHeaders, legacy_otel,
+};
+use litellm_infra_telemetry::sentry::{SentryClient, SentryConfig, install_panic_hook};
 use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
 use litellm_infra_tokenizer::{Encoding, TiktokenTokenizer};
 use litellm_ports::catalog::{CatalogStore, CatalogStoreError, DocKind, StoredSpec};
@@ -120,9 +125,10 @@ use tokio_util::task::TaskTracker;
 use tower::ServiceExt;
 
 use crate::config::{
-    self, BootstrapConfig, LoadedConfig, MetricsSection, POSTGRES_LISTEN_URL,
-    POSTGRES_READ_REPLICA_URL, POSTGRES_URL, REDIS_URL, RedisTopology, ServerSection, UrlKind,
-    check_drain_token, check_master_key, check_metrics_token, redis_node_key,
+    self, BootstrapConfig, LoadedConfig, MetricsSection, OtlpSection, POSTGRES_LISTEN_URL,
+    POSTGRES_READ_REPLICA_URL, POSTGRES_URL, REDIS_URL, RedisTopology, SentrySection,
+    ServerSection, UrlKind, check_drain_token, check_master_key, check_metrics_token,
+    redis_node_key,
 };
 use crate::hot_reload::ConfigWatcher;
 use crate::providers::{self, ProductionCredentials};
@@ -138,6 +144,7 @@ const BACKLOG_DRAIN: &str = "backlog_drain";
 const SCHEDULER: &str = "scheduler";
 const HTTP_LISTEN: &str = "http_listen";
 const READY: &str = "ready";
+const PLATFORM_EXPORT: &str = "platform_export";
 
 /// How often unled jobs try their lock (and the election `lock_timeout`).
 const ELECTION_INTERVAL: Duration = Duration::from_secs(5);
@@ -296,6 +303,7 @@ struct Lifecycle {
     readiness: Option<Arc<ReadinessWriter>>,
     http: Option<(CancellationToken, JoinHandle<()>)>,
     metrics: Option<(CancellationToken, JoinHandle<()>)>,
+    exports: Option<PlatformExport>,
     inference: Option<InferenceHandles>,
     background_stop: CancellationToken,
     background: JoinSet<()>,
@@ -312,6 +320,7 @@ impl Lifecycle {
             readiness: None,
             http: None,
             metrics: None,
+            exports: None,
             inference: None,
             background_stop: CancellationToken::new(),
             background: JoinSet::new(),
@@ -350,6 +359,10 @@ struct Secrets {
     metrics_bearer: Option<SecretValue>,
     /// The certificate and key of `telemetry.metrics.tls_cert_ref` and `tls_key_ref`.
     metrics_tls: Option<MetricsTls>,
+    /// `[telemetry.otlp]` with its header values resolved, when an endpoint is set.
+    otlp: Option<OtlpConfig>,
+    /// `[telemetry.sentry]` with its DSN resolved, when one is set.
+    sentry: Option<SentryConfig>,
 }
 
 /// Products of the `bootstrap_config` step.
@@ -383,9 +396,11 @@ async fn start(
         xff_hops = proxies.xff_hops,
         "bootstrap configuration loaded"
     );
+    report_legacy_otel_variables();
     life.completed(BOOTSTRAP_CONFIG);
     let secrets = secrets_kek(cfg, &boot.http).await?;
     life.completed(SECRETS_KEK);
+    life.exports = Some(platform_export(&secrets, &boot, &log)?);
     let heartbeat = InstanceHeartbeat {
         instance,
         role,
@@ -406,6 +421,9 @@ async fn start(
     let redis = RedisClient::connect_lazy(redis_config);
     life.completed(REDIS);
     let metrics = metrics_registry(cfg)?;
+    if let Some(exports) = &life.exports {
+        exports.register(&metrics);
+    }
     let (reloader, snapshot) = load_config(cfg, &pools, &secrets, &metrics, life).await?;
     let limiter = RedisLimiter::new(redis.clone(), keys.clone(), PERMIT_TTL);
     let auth = authenticator(cfg, &pools, limiter, &snapshot, secrets.master_key.clone())?;
@@ -1060,6 +1078,8 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
         None => None,
     };
     let metrics_tls = resolve_metrics_tls(&cfg.telemetry.metrics, &resolver).await?;
+    let otlp = resolve_otlp(&cfg.telemetry.otlp, &resolver).await?;
+    let sentry = resolve_sentry(&cfg.telemetry.sentry, &resolver).await?;
     Ok(Secrets {
         keyring,
         resolver: Arc::new(resolver),
@@ -1071,6 +1091,8 @@ async fn secrets_kek(cfg: &BootstrapConfig, http: &HttpClients) -> Result<Secret
         drain_token,
         metrics_bearer,
         metrics_tls,
+        otlp,
+        sentry,
     })
 }
 
@@ -1889,6 +1911,9 @@ impl Lifecycle {
         if let Some(lock) = &self.lock {
             lock.close().await;
         }
+        if let Some(exports) = self.exports.take() {
+            exports.shutdown().await;
+        }
         let closed = match &self.pools {
             Some(pools) => pools.close().await,
             None => Ok(()),
@@ -1955,5 +1980,133 @@ async fn finish_calls(inference: InferenceHandles, remaining: Duration) {
             tasks = inference.tasks.len(),
             "calls_left_to_recovery: their leases expire and billing recovery settles them"
         );
+    }
+}
+
+/// Names the old OpenTelemetry environment variables that are set. The gateway reads none of
+/// them: each one is reported with the `[telemetry.otlp]` key that replaces it, or as
+/// unsupported. Values are never read.
+fn report_legacy_otel_variables() {
+    for name in std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()) {
+        match legacy_otel(&name) {
+            Some(LegacyOtel::Key(key)) => tracing::warn!(
+                variable = %name,
+                replacement = key,
+                "legacy_otel_variable_ignored: set the telemetry.otlp key instead"
+            ),
+            Some(LegacyOtel::Unsupported) => {
+                tracing::warn!(variable = %name, "legacy_otel_variable_unsupported");
+            }
+            None => {}
+        }
+    }
+}
+
+/// Resolves one secret that is given inline or as a reference.
+async fn resolve_field(
+    source: &SecretField,
+    resolver: &Resolver,
+) -> Result<SecretValue, StartupError> {
+    match source {
+        SecretField::Inline(value) => Ok(value.clone()),
+        SecretField::Reference(reference) => resolve_reference(reference, resolver).await,
+    }
+}
+
+/// `[telemetry.otlp]` with the header values resolved (exit 2 when it is unusable). Errors never
+/// carry a header value.
+async fn resolve_otlp(
+    section: &OtlpSection,
+    resolver: &Resolver,
+) -> Result<Option<OtlpConfig>, StartupError> {
+    let mut pairs = Vec::with_capacity(section.headers().len());
+    for (name, source) in section.headers() {
+        pairs.push((name.clone(), resolve_field(source, resolver).await?));
+    }
+    let headers =
+        OtlpHeaders::new(pairs).map_err(fail(SECRETS_KEK, Exit::Config, "otlp_headers_invalid"))?;
+    section
+        .config(headers)
+        .map_err(fail(SECRETS_KEK, Exit::Config, "otlp_invalid"))
+}
+
+/// `[telemetry.sentry]` with the DSN resolved (exit 2 when it is unusable). Errors never carry
+/// the DSN.
+async fn resolve_sentry(
+    section: &SentrySection,
+    resolver: &Resolver,
+) -> Result<Option<SentryConfig>, StartupError> {
+    let Some(source) = section.dsn() else {
+        return Ok(None);
+    };
+    let dsn = resolve_field(source, resolver).await?;
+    section
+        .config(&dsn)
+        .map(Some)
+        .map_err(fail(SECRETS_KEK, Exit::Config, "sentry_dsn_invalid"))
+}
+
+/// The platform exporters that run: OTLP traces and Sentry reports.
+struct PlatformExport {
+    otlp: Option<OtlpExporter>,
+    sentry: Option<SentryClient>,
+}
+
+/// Starts the exporters of the resolved configuration. Their queues are bounded and their
+/// delivery runs in background tasks, so a collector that is down never reaches a request.
+fn platform_export(
+    secrets: &Secrets,
+    boot: &Bootstrap,
+    log: &LogHandle,
+) -> Result<PlatformExport, StartupError> {
+    let policy = boot.loaded.config.http.global_url_policy();
+    let otlp = secrets
+        .otlp
+        .as_ref()
+        .map(|config| OtlpExporter::start(config, &boot.http, policy.clone(), log.otlp_slot()))
+        .transpose()
+        .map_err(fail(PLATFORM_EXPORT, Exit::Config, "otlp_start_failed"))?;
+    let sentry = secrets
+        .sentry
+        .as_ref()
+        .map(|config| SentryClient::start(config, &boot.http, policy, log.sentry_slot()))
+        .transpose()
+        .map_err(fail(PLATFORM_EXPORT, Exit::Config, "sentry_start_failed"))?;
+    if sentry.is_some() {
+        install_panic_hook(log.sentry_slot());
+    }
+    tracing::info!(
+        otlp = otlp.is_some(),
+        sentry = sentry.is_some(),
+        "platform_export_started"
+    );
+    Ok(PlatformExport { otlp, sentry })
+}
+
+impl PlatformExport {
+    fn stats(&self) -> Vec<Arc<ExportStats>> {
+        let otlp = self
+            .otlp
+            .iter()
+            .map(|exporter| Arc::clone(exporter.stats()));
+        let sentry = self.sentry.iter().map(|client| Arc::clone(client.stats()));
+        otlp.chain(sentry).collect()
+    }
+
+    /// Publishes the export counters on `/metrics` when any exporter runs.
+    fn register(&self, metrics: &MetricsRegistry) {
+        let stats = self.stats();
+        if !stats.is_empty() {
+            metrics.register_source("platform_export", Arc::new(ExportSource::new(stats)));
+        }
+    }
+
+    async fn shutdown(self) {
+        if let Some(otlp) = self.otlp {
+            otlp.shutdown().await;
+        }
+        if let Some(sentry) = self.sentry {
+            sentry.shutdown().await;
+        }
     }
 }

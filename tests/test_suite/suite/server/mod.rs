@@ -70,7 +70,7 @@ impl Fixture {
     }
 
     /// The child's whole environment: the PostgreSQL URL and the KEK, by reference.
-    fn env(&self) -> Vec<(&'static str, String)> {
+    pub(crate) fn env(&self) -> Vec<(&'static str, String)> {
         vec![
             ("LITELLM_PG_URL", self.pg_url()),
             ("LITELLM_KEK_K1", self.kek.clone()),
@@ -160,7 +160,7 @@ fn unset(config: &mut toml::Table, path: &str) {
     table.remove(last).unwrap();
 }
 
-fn str_field<'a>(line: &'a Value, field: &str) -> Option<&'a str> {
+pub(crate) fn str_field<'a>(line: &'a Value, field: &str) -> Option<&'a str> {
     line.get("fields")?.get(field)?.as_str()
 }
 

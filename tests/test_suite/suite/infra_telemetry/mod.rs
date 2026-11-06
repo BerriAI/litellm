@@ -4,3 +4,5 @@ mod logging;
 mod mapping;
 mod metrics;
 mod platform_sources;
+mod platform_otel;
+mod slo_rules;
