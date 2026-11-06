@@ -290,6 +290,7 @@ live 项（Okta、Entra、DNS、PKCS#11、HIBP、生产公钥）不阻塞任何�
 | E-T30-5（Task 30，落实 E-T28-3，**[设计方决定]**） | SCIM 录制回放驱动在 `tests/test_suite/support/scim_replay.rs`：批目录里每个 JSON 文件是一次请求加期望状态与可选的响应子集，按文件名顺序回放，`{user}`、`{group}`、`{last}` 代入最近创建的资源 id。每个厂商始终回放入库样本（`okta_sample`、`entra_sample`，由公开文档写成），`<vendor>_recorded` 存在时追加回放，所以无租户时是回放不是 skip。同一批经两种传输发送：用例层（`ScimFlows::handle`，组织级 provider）与 HTTP 层（`/scim/v2`，平台级 provider）。真实录制仍是用户环境欠账，脱敏规则见 `fixtures/scim/SOURCE.md`；登记册 G12、第 49 与 50 行已更新 | Task 30、P12 Task 40b |
 | E-T30-6（Task 30 的第二阶段，**[设计方决定]**） | 合并 A 后 `admin::error::AdminError` 的 `From<AuthError>` 不再自带状态表：状态与 `code` 取自 `error::auth_status_and_code`（`status_and_code` 的同一份映射），只保留信封消息。随单一映射带来的差异：持久化失败为 503 `persistence_unavailable`（原 500 `internal_error`），限流为 `auth_throttled`（原 `throttled`），外部依赖失败为 `auth_unavailable`（原 `unavailable`） | Task 29、30 |
 | E-T31-1（Task 31 实现中裁定，**[设计方决定]**，设计与代码优先于计划原文） | (1) `license_evaluation` 在 `backlog_drain` 之后、`scheduler` 之前：`startup_high_water`、一次性导入、`evaluate_once`，三者失败都只 WARN（L-1）；`LicenseWriter` 只由此步骤构造的 `LicenseEvaluator` 持有，评估循环与 `IdentityDirectory::run` 在所有 role 启动，E-T30-1(2) 登记的"生产把 `priority_reservation` 当未授权"缺陷就此消除（回归：`license_evaluation_publishes_into_the_runtime_handle`，未发布的评估读出 epoch 的 `t_eval`）。(2) server 二进制只信任嵌入的生产公钥（D8），所以 `[license] import_file`/`import_secret_ref` 的"验签通过并入库"路径在 app 层验收：`LicenseService::import_bootstrap`（系统 actor，以内容 sha256 为幂等键，`one_time_license_import_is_deduplicated`），进程级用例验证拒绝路径只 WARN `license.rejected` 且 `/health/ready` 仍 200，计划原文"两个实例以同一文件启动 -> 1 行"在 server 进程内无法用测试密钥签名，按设计改为 app 层并发导入。(3) `[server] public_base_url` 缺失时以 `http://127.0.0.1:<listen 端口>/` 回退并 WARN `public_base_url_unset`；`[session] secure = false` 只在 `public_base_url` 为 `http://localhost` 或 `http://127.0.0.1` 时接受（否则退出码 2，只报键路径）；`[identity] login_return_default` 经 `Sso::with_default_return_to` 生效；`[license]` 两个来源互斥。(4) 邀请创建路由：`InvitationCreation::Withheld`（api-http `AdminState.invitation_creation`），`POST /admin/v1/invitations` 无处理器（405），列表、更新、撤销照常；生产 `InvitationDelivery` 为 fail closed 的 `WithheldDelivery`，P8 邮件通道落地时改 `Mounted` 并换投递实现。"已登录且邮箱已验证的账户接受邀请"与"邀请创建的每 actor 限流"的落点均为 P8（与邮件通道同一时刻才有可达路径）：限流放在 `Onboarding::invite` 用例内（两种传输共用），接受路径在 `claim` 之外另加已登录入口，设计 §8.21 写明当前限制。(5) `CredentialWebhookSecrets` 更名 `ProviderSecrets`，并实现 `OidcCredentials`、`SamlCredentials`（经 `SpKeypair::validated`，EC 私钥在加载时拒绝，E-T21-5(2)），凭证按 provider 所属组织作用域从配置快照取；`SubkeySource`、`SecretResolver` 增加 `Arc<T>` 实现，`KeyRingSubkeys` 随全局失效读取 KEK 状态 `follow`。(6) `ProviderAdmin::new` 增第 5 个参数 `Arc<dyn SamlVerifier>`：创建、带 config 的更新、启用时调用 `check_idp_metadata`，已过期证书与读不出的元数据拒绝（`IdentityError::Validation`），30 天内到期 WARN `saml_idp_certificate_ending`（E-T21-5(1)）。(7) 认证链单一实例：`ApiAuthentication for Arc<A>`，推理管线与管理面共用 `Arc<Api>`（`with_external` 加 `with_bearer`）；`Edge.identity_header_names`/`webhook_header_names` 改为 `AuthHeaderNames`（由 `IdentityDirectory` 现行配置给出），否则可信头与 webhook 头在生产恒为空。(8) 诊断：`POST identity-providers/{id}/test`（对应 `/sso/readiness`）、`POST .../jwks/refresh`（只刷新受理请求的实例，不 bump 全局 revision，其余实例按 TTL 与未知 kid 收敛，D23 的"清其他实例缓存"未实现）、`GET .../debug-login` 与公开回调 `GET /auth/v1/oidc/debug/callback`（只支持 OIDC，platform_admin，回调返回脱敏 claims，不建用户与会话，IdP 须登记该重定向 URI）。ConfiguredThrottle 以 `RedisLoginThrottle` 加目录构造，onboarding 与 SCIM 共用同一实例（E-T28-1）。错了的代价：低 | Task 31、32 |
+| E-T32-1（Task 32 批 3、批 4 回写，**[设计方决定]**，设计与代码优先于计划原文） | (1) 域名认领的验证、批准、撤销路由按认领记录 id 寻址，`POST /admin/v1/org-email-domains/{id}/verify`、`/approve`、`/revoke`，设计 §8.21.14 原写 `/{domain}/verify`，改为与实现一致。理由：`org_email_domains_live` 只在未撤销的行上保证域名唯一，同一域名可以有多条已撤销的历史行，只有 id 无歧义，且用例本就按 id 加载行并校验角色上限。(2) `license_usage_reconcile` 的 `admin_only = true`（E-T14-1），D35 原写四个任务全部为 false，只有它是例外，设计 §8.16 按此回写。(3) `identity-providers/{id}/jwks/refresh` 只刷新受理请求的实例，不递增全局 revision，D23 的"其他实例清缓存"没有实现，其余实例按 TTL 与未知 `kid` 收敛，设计 §8.21.14 如实写明，跨实例即时刷新归 P10。(4) 授权类告警实际产生 `license_feature_skipped` 与 `license_usage_drift` 两个设计原清单之外的类型，A.3.8 补入。(5) A.2-g24 的 47 行与 A.2-g25 的 5 行记"已验收"（Task 31 接入 server 后），涉及真实 IdP 的行另注 Keycloak live 欠账（E-LIVE-1），A.3.7 的 OIDC、SAML、JWT 行保持"实现中"，`/invitation/new` 保持"实现中"（P8）。(6) 三项未交付内容如实写入设计与路线图，不得回写为已完成：已登录账户接受邀请与邀请创建的每 actor 限流（落点 P8 邮件通道）、`AdminAuth` 构造请求上下文没有身份头与 webhook 头名称（可信头与 webhook 认证只在推理路径生效，登记给 Task 33 审计与 P10）、`scoped_ip_allowlist` 与 `key_route_acl` 的授权矩阵只有创建一个写入点（登记给 P10）。错了的代价：低 | Task 32 |
 
 **P6 入口核对总结（Task 0，2026-11-02；E-T21-0 之后，③ 的 samael 结论与 ④ 的系统库部分已取消，Keycloak 部分保留）**：**带条件通过**。① P2 核心退出按 2026-11-02 用户临时解除（与 P3 track A 同前提）；② R2（§8.17.4 表 B 含 P0-R 裁定 12/13/18/19）与 R5（adr_009 Accepted）成立；③ adr_009 重跑：samael 0.0.22 仍为最新且无新安全公告，Issue #82（xmlsec 1.2.3x）与 PR #90（AES-192/256）仍 OPEN，DTD 处理未显式禁用、时间校验硬编码墙钟 —— 确认 R-12（Task 21 包装层时间判定与前置守卫），adr_009 触发条件 #3 未出现，Task 21 不阻塞；④ 系统库与 Keycloak 未安装 → **Tasks 0–20, 22, 24–27 可正常推进；Tasks 21, 23, 28–33 需用户提供依赖后方可开工**（E-T0-3 列出安装命令）。控制方已告知用户。
 
@@ -1322,13 +1323,15 @@ CREATE TABLE invitations (
 - Create: `docs/adrs/adr_033_offline_license_mechanism.md`（设计 ADR-030：Ed25519 签名的离线授权文件、`FeatureId` 注册表为受控能力唯一清单；Context / Decision / Alternatives（在线校验、共享密钥 HMAC、按能力分散布尔量）/ Consequences，引用 §8.17 与本计划 D2、D5–D9、D32）
 - Modify: `docs/superpowers/specs/2026-10-31-rust-rewrite-design.md`：§14"两套编号的对应"加 030 → `adr_033`；§8.17.3（D32 验签顺序）、§8.17.4（D5"随配置快照发布"的实现方式）、§8.17.7（D7 时间读取载体）、§8.17.10 与 §8.16 表（D6 `license_state_record`、D35）、§8.17.11（D8、D9：PKCS#11/`cryptoki`、无测试开关）、§8.17.13（D26 → P8）、§8.21.2（D34 两个 credential 列、新 credential kind）、§8.21.4（D15、D17、D18、D38）、§8.21.7（D42、D43）、§8.21.8（D2 无 key Principal、D3 单一入口、D16）、§8.21.9（D4 算法与 `xff_hops`）、§8.21.10（D11–D14、D30、D40）、§8.21.14（D29、D30、D36）、§8.23.23（D21）、§8.12（新配置段、启动步骤）、§9（P6 新表与新列，含 `scim_groups`、`scim_group_members`、删除 `users.idp_subject`）、§5.2 ports 表（`LicenseVerifier`、`LicenseRepo`、`IdentityRepo`、`LoginRepo`、`ScimRepo`、`DomainRepo`、`UserIdentityRepo`、`InvitationRepo`、`SessionStore`、`FlowStore`、`ReplayGuard`、`LoginThrottle`、`PasswordHasher`、`BreachedPasswords`、`DnsTxtResolver`、`SsoWebhookClient`、`SubkeySource`）；附录 A.2-g24（47 行"已验收"，`/sso/cli/*` 3 行"实现中 → P7"）、A.2-g25（6 行）、A.2-g49 `/health/license`；A.3.3.1 D-P4；A.3.7 状态表（逐项 Rust 实现与用例前缀，MCP idp token exchange/bridge token → P7、agent subject enrollment → P9、CLI 登录 → P7/P11 保持"实现中"）；A.3.8 补授权与 SCIM 告警类型；A.3.12（门控部分已验收，各能力在所属阶段）
 - Modify: `docs/superpowers/plans/2026-11-01-rust-rewrite-roadmap.md`：P6 节加"范围调整"（D1、D24、D26、D28、D29）与"live 验收"（D31）；P7 节入口加"OauthGrantsRevoked 执行、`/sso/cli/*`"（D27、D29）；P8 节加"§8.17.13 outbox 延迟列与投递 worker 必须经 `Gate::runtime`"（D26）；P10 节加"在 P6 的 `api-http::admin` 骨架上扩展、`utoipa` 派生、model group `admission` 写入经 `Gate::check_write`"（D1、D25）；ADR 归属表 P6 行填 `adr_033`；后台任务归属 P6 行加 `license_state_record`
-- [ ] **Step 1:** 写 ADR；逐条回写；本计划"执行期裁定"表中改变设计语义的条目一并回写。E-T21-0 已先行回写设计 §8.21.4、§14、§15 与附录 A.3.7 及路线图 P6 节（adr_034）；本任务写的离线授权 ADR 文件名为 `adr_033_offline_license_mechanism.md`（原 `adr_023` 与 P3 计划预留的 `adr_023` 至 `adr_032` 冲突，故 SAML ADR 为 `adr_034`、本 ADR 为 `adr_033`）。回写按"已落地且已验收"分批进行，进度如下（依赖 Task 28 至 31 的项目在其完成前不得提前回写）。
+- [x] **Step 1:** 写 ADR；逐条回写；本计划"执行期裁定"表中改变设计语义的条目一并回写。E-T21-0 已先行回写设计 §8.21.4、§14、§15 与附录 A.3.7 及路线图 P6 节（adr_034）；本任务写的离线授权 ADR 文件名为 `adr_033_offline_license_mechanism.md`（原 `adr_023` 与 P3 计划预留的 `adr_023` 至 `adr_032` 冲突，故 SAML ADR 为 `adr_034`、本 ADR 为 `adr_033`）。回写按"已落地且已验收"分批进行，进度如下（依赖 Task 28 至 31 的项目在其完成前不得提前回写）。
   - [x] **批 1（Task 20、21、23、27 已验收，已回写设计 §8.21.4、§8.21.5、§8.21.8、§8.23.23 与 A.3.7 三行状态）**：OIDC 自写授权码流程与 JWS 验签（偏离 `openidconnect` 与 `jsonwebtoken`，`jwks.rs` 为 SSOT，E-T20-1）及验签规则；JWKS 缓存 OIDC 与 JWT 共用及冷却语义（每 provider 每 `(provider, jwks_uri)` 60 秒，拉取失败也计入冷却，`MAX_KEYS` 50，OIDC `ttl=max_age` 无过期副本，JWT 10 分钟加 1 小时过期副本）；SAML 措辞（纯 Rust 验签引擎 `BergshamraSamlVerifier`，不再有 samael 与系统库）及防线实现细节（预检顺序与限值、XSW 节点身份取用与多 Assertion 直接拒绝、`ds:Signature` 个数上限 2、V1 不支持 `EncryptedAssertion`、RSA-only 的 SP 密钥与 EC 加载时拒绝、单一时钟偏差常量、拒绝文本 128 字节截断与转义、SP 发起绑定与 IdP 发起默认关闭、证书到期规则）；E-T23-1（回退团队限定在 provider 的 `owner_org`、判决缓存键含方法、provider 与目录 generation）；API JWT 只靠 audience 不校验 `azp`；PS384 与 PS512 在允许表但未实现、fail closed；邀请改为地址制（不预建用户、不占席位、链接只经 `InvitationDelivery` 发往被邀请邮箱、claim 才判定已有账户与计席位，E-T27-2 至 E-T27-4）与 SSO 邀请匹配规则（E-T20-1）；A.3.7 加 SSO、SAML、JWT 三行（状态"实现中"，用例层已验收）。
   - [x] **批 2（Task 28 已验收，已回写设计 §8.21.4、§8.21.5、§8.21.7、§8.21.10、§8.21.14、§8.23.23、A.2-g24、A.2-g25 与 A.3.7 的 OIDC、SAML 两行；E-T28-1、E-T28-2）**：SAML ACS 每 provider 一个 `/auth/v1/saml/{provider_id}/acs`、成功与失败 303；binding cookie 属性（OIDC 为 HttpOnly、Secure、SameSite=Lax、Path 限定、Max-Age 600 秒、流程结束清除；SAML 为 SameSite=None 加 Secure，偏离 E-T21-2(6) 的"同 OIDC（Lax）"，理由与由 `InResponseTo` 绑定及重放防护承担 CSRF 防线已写明）与 `Cache-Control: no-store`；浏览器流错误码只有 `login_failed` 与 `license_required`（`email_in_use`、`throttled` 不输出，E-T20-1(6)）；get_token、claim 与 SCIM 的每源失败节流、SCIM 请求体 1 MiB 上限；凭证失败一律按配置的 `login_throttle` 计数、令牌路由与密码登录同一策略（E-T28-1）；邀请创建路由在 P8 邮件通道前不暴露；route-facing trait 放 `app` 层；会话 cookie 的 HTTP 细节；A.2-g24 的 50 行中 31 行记"实现中"（Task 31 接入 server 后验收）、`/sso/cli/*` 3 行 P7、其余 16 行依赖 Task 29；A.2-g25 的 6 行中 2 行记"实现中"、4 行依赖 Task 29。**批 2 保留项（未交付，不得回写为已完成）**：邀请创建的每 actor 限流（依赖 Task 29 的 `invitations` 资源，审计已由 Task 27 落地）、"已登录账户接受邀请"路径（Task 28 未交付，登记 Task 29 与 Task 31 评估落点）、E-T21-3 的"SCIM 录制回放驱动"（Task 28 未交付，代码中没有，登记 Task 32 收尾前补做，P12 Task 40b 依赖）。
-  - [ ] **批 3（依赖 Task 29、30、31）**：§8.21.2（D34 两个 credential 列与新 credential kind）、§8.21.14 管理资源（D29、D30、D36）、A.2-g49 `/health/license`、A.3.3.1 D-P4、A.3.12 门控部分；§8.12（新配置段、启动步骤）、§8.16 表与 `license_state_record`（D6、D35）；E-T21-5 登记的接线（`check_idp_metadata` 接入 provider 写入路径、`SamlCredentials` 生产实现经 `SpKeypair::validated`）落地后把设计 §8.21.4 证书到期一条改写为"已接线"；`Onboarding`、`KeyRingSubkeys`、`OidcCredentials`、`RedisFlowStore`、`OpenIdClient` 接线及邀请创建路由在 P8 邮件通道前不暴露的验收；批 2 保留项（邀请创建的每 actor 限流、"已登录账户接受邀请"路径、E-T21-3 的 SCIM 录制回放驱动）落地后回写；A.2-g24 的 16 行与 A.2-g25 的 4 行随 Task 29 回写，A.2-g24 与 A.2-g25 的"实现中"在 Task 31 接入 server 后改"已验收"；`ConfiguredThrottle` 以 `RedisLoginThrottle` 与目录接线（E-T28-1）。
-  - [ ] **批 4（授权块，Task 10 至 15 已验收但不在本批指令范围内，待单独回写）**：`adr_033_offline_license_mechanism.md`；§14 两套编号 030 -> `adr_033`；§8.17.3（D32 验签顺序）、§8.17.4（D5）、§8.17.7（D7）、§8.17.10、§8.17.11（D8、D9）、§8.17.13（D26 -> P8）；§9（P6 新表与新列）；§5.2 ports 表；E-T10-1、E-T11-1、E-T12-1、E-T15-1、E-T16-1 等裁定；A.3.8 授权与 SCIM 告警类型；路线图 P6、P7、P8、P10 各节、ADR 归属表与后台任务归属表（D1、D24 至 D28、D31、D41）。
-- [ ] **Step 2:** 自查：设计正文与本计划 D 表、对照表三者一致（逐条列出核对结果于提交正文）。
-- [ ] **Step 3: Commit**：`docs(spec): write back p6 decisions, adr_033 and appendix status`。
+  - [x] **批 3（Task 29、30、31 已验收，已回写）**：§8.21.2（D34 两个 credential 列与新 credential kind）、§8.21.14 管理资源（D29、D30、D36）、A.2-g49 `/health/license`、A.3.3.1 D-P4、A.3.12 门控部分；§8.12（新配置段、启动步骤）、§8.16 表与 `license_state_record`（D6、D35）；E-T21-5 登记的接线（`check_idp_metadata` 接入 provider 写入路径、`SamlCredentials` 生产实现经 `SpKeypair::validated`）落地后把设计 §8.21.4 证书到期一条改写为"已接线"；`Onboarding`、`KeyRingSubkeys`、`OidcCredentials`、`RedisFlowStore`、`OpenIdClient` 接线及邀请创建路由在 P8 邮件通道前不暴露的验收；批 2 保留项（邀请创建的每 actor 限流、"已登录账户接受邀请"路径、E-T21-3 的 SCIM 录制回放驱动）落地后回写；A.2-g24 的 16 行与 A.2-g25 的 4 行随 Task 29 回写，A.2-g24 与 A.2-g25 的"实现中"在 Task 31 接入 server 后改"已验收"；`ConfiguredThrottle` 以 `RedisLoginThrottle` 与目录接线（E-T28-1）。
+  - **批 3 回写结果**：设计 §8.21.2（D34 两个 credential 列与新 kind、`validate_keypair_pem`）、§8.21.4（证书到期改写为已接线，E-T21-5(1)(2)）、§8.21.13（SCIM 录制回放驱动已交付，E-T30-5）、§8.21.14（管理面实现状态：骨架约定、已落地资源、域名认领按认领记录 id 寻址、`/health/license` 由 `GET /admin/v1/license` 承接、SCIM token 轮换与组链接、诊断端点、错误映射收敛 E-T30-6、`AuthHeaderNames` 与各接线、邀请创建路由不暴露）、§8.23.23（邀请创建路由与限流、已登录账户接受邀请的限制）、§8.12（启动步骤共 11 步与四个配置段）、§8.16（`license_state_record` 与 `admin_only` 取值）、A.2-g24（47 行已验收）、A.2-g25（5 行已验收，`/invitation/new` 保持"实现中"）、A.2-g49（已验收）、A.3.3.1 D-P4（已验收，E-T30-1）、A.3.7（master key、OIDC、SAML、JWT 行更新，新增 SCIM、本地账户与会话、webhook 与可信头三行）、A.3.12（门控部分状态，E-T30-4）；E-T32-1 记录回写中的裁定。**批 3 保留项（未交付，不得回写为已完成）**：已登录账户接受邀请与邀请创建的每 actor 限流（落点 P8 邮件通道，已写入设计 §8.23.23、§8.21.14 与路线图 P8）、`AdminAuth` 构造请求上下文时没有身份头与 webhook 头名称（可信头与 webhook 认证只在推理路径生效，登记给 Task 33 审计与 P10，已写入设计 §8.21.14、A.3.7 与路线图 P10）、`scoped_ip_allowlist` 与 `key_route_acl` 的授权矩阵只有创建一个写入点（登记给 P10，已写入设计 §8.21.14、A.3.12 与路线图 P10）。
+  - [x] **批 4（授权块，Task 10 至 15 已验收，已回写）**：`adr_033_offline_license_mechanism.md`；§14 两套编号 030 -> `adr_033`；§8.17.3（D32 验签顺序）、§8.17.4（D5）、§8.17.7（D7）、§8.17.10、§8.17.11（D8、D9）、§8.17.13（D26 -> P8）；§9（P6 新表与新列）；§5.2 ports 表；E-T10-1、E-T11-1、E-T12-1、E-T15-1、E-T16-1 等裁定；A.3.8 授权与 SCIM 告警类型；路线图 P6、P7、P8、P10 各节、ADR 归属表与后台任务归属表（D1、D24 至 D28、D31、D41）。
+  - **批 4 回写结果**：`docs/adrs/adr_033_offline_license_mechanism.md` 已写入（编号确认前 `docs/adrs` 下不存在 `adr_033`）；设计 §14 两套编号与 "P6 已写入的正式 ADR" 段、§8.17.3（D32 验签顺序与半开签发窗口）、§8.17.4（D5 发布方式）、§8.17.6 至 §8.17.13（D6、D7、D8、D9、D26、D41、E-T7-1、E-T10-1、E-T11-1、E-T12-1、E-T13-1、E-T13-2、E-T14-1、E-T15-1）、§8.17.15（`GatedConfigSource` 来源）、§9（P6 表与新列、`event_outbox` 不含 `feature_id`、Redis 键族）、§6.1（删除 `idp_subject`）、§5.2 ports 表、A.3.8（实际产生的授权类告警）；路线图 P6、P7、P8、P10 各节、ADR 归属表与后台任务归属表。E-T16-1 已由批 3 的 §8.21.2 与 §8.21.4 承接。
+- [x] **Step 2:** 自查：设计正文与本计划 D 表、对照表三者一致（逐条列出核对结果于提交正文）。
+- [x] **Step 3: Commit**：`docs(spec): write back p6 decisions, adr_033 and appendix status`（批 3、批 4 合并为一次提交）。
 
 ---
 
@@ -1355,7 +1358,7 @@ CREATE TABLE invitations (
 | §2.4 不读取 `enterprise/` | 授权、SSO、SCIM 全部按设计行为规范实现；R2 结论只用文件名 | Global Constraints、0 | — |
 | §3 约束 | release-fast、唯一测试入口、DDL SSOT、`query!`、lints、无测试开关 | Global Constraints、7、8、33 | — |
 | §5.1 crate 清单（`infra-identity`、`infra-license`、`license-signer`） | 三个新 crate；`KeyPurpose` 在 domain（R-1）；`vendor/` 排除出 workspace（R-11） | 10、11、18、20、21 | `test-support` 不需要（D7） |
-| §5.2 依赖白名单与 ports 表 | 新 ports 与依赖边；`xtask deps` | 10、11、16–27、32、33 | — |
+| §5.2 依赖白名单与 ports 表 | 新 ports 与依赖边；`xtask deps` | 10、11、16–27、32（批 4）、33 | 设计 §5.2 已回写 P6 ports 与实现位置（批 4） |
 | §6.2 RBAC + §8.21.12 扩展 | 身份、会话、邀请、授权资源的角色判定；`Caller::External`（无 key 外部调用方，R-7） | 9′、4 | §8.10.7 MCP 扩展 P7；§8.11 完整表 P10 |
 | §8.1 管理 UI 登录方式（本地密码、OIDC、SAML） | 本地登录、OIDC、SAML、服务端会话 | 18、20、21、28 | CLI OAuth 登录 P7/P11 |
 | §8.1 CSRF（双提交 + SameSite=Strict） | D12 | 18、28、29 | — |
@@ -1363,29 +1366,29 @@ CREATE TABLE invitations (
 | §8.1 无效 key 防护的来源 IP | 可信代理解析接入 `source_ip`（P2 D35 遗留） | 9′、28 | — |
 | §8.11.1 `bootstrap`、`me`（GET、password、sessions）、`/auth/v1/*`、身份资源、`invitations` | HTTP 与用例 | 18、22、27、28、29 | `me/playground-keys`、`me/provider-connections`、`me/mcp-servers` P10；`oauth-clients` 与授权服务器端点 P7 |
 | §8.11 约定（JSON、游标分页、If-Match、幂等） | `api-http::admin` 骨架（D1） | 29 | 其余资源与 `utoipa` P10 |
-| §8.12 启动顺序插入 `LicenseEvaluation` | `license_evaluation` 步骤，失败只告警；`STARTUP_STEPS` 单一常量（R-16） | 31 | — |
-| §8.12 引导配置（`public_base_url`、可信代理、cookie、授权一次性导入） | `[server.trusted_proxies]`、`[session]`、`[license]`、`[identity]` | 31 | — |
-| §8.16 P6 任务行（授权时钟、授权计数对账、域名认领验证、`license_evaluate` 本地循环） | 四个选主任务 + 本地循环（D6、D35） | 14、22、31 | — |
+| §8.12 启动顺序插入 `LicenseEvaluation` | `license_evaluation` 步骤，失败只告警；`STARTUP_STEPS` 单一常量（R-16） | 31、32（批 3） | 设计 §8.12 已回写启动步骤（共 11 步） |
+| §8.12 引导配置（`public_base_url`、可信代理、cookie、授权一次性导入） | `[server.trusted_proxies]`、`[session]`、`[license]`、`[identity]` | 31、32（批 3） | 设计 §8.12 已回写 `[server.trusted_proxies]`、`[session]`、`[license]`、`[identity]` |
+| §8.16 P6 任务行（授权时钟、授权计数对账、域名认领验证、`license_evaluate` 本地循环） | 四个选主任务 + 本地循环（D6、D35） | 14、22、31、32（批 3） | 设计 §8.16 已回写 `license_state_record` 与 `admin_only` 取值（`license_usage_reconcile` 为 true，E-T14-1） |
 | §8.17 前言（只做离线校验、不回连、不实现计量回传） | 无任何出站授权调用 | 10、13 | — |
 | §8.17.1 不变量 L-1…L-6 | L-1/L-2 回归集；L-3 已有配置照常执行；L-4 收窄恒允许；L-5 同一时间源与 60 s 周期；L-6 发布镜像只有验签公钥 | 2、13、25、30、11 | L-6 的镜像扫描 P11 |
 | §8.17.2 冻结核心清单 | 核心能力不经 `Gate`（平台 OIDC、本地登录、平台 IP 白名单、oauth2-proxy、custom auth webhook、授权状态查看） | 16、18、20、24、25、29、30 | 其余核心项随所属阶段 |
-| §8.17.3 授权文件格式与校验步骤 | 信封、payload、`verify_strict`、`crit`、`install_id`（D32 顺序） | 3、10 | — |
-| §8.17.4 `FeatureId` 注册表、`entitled`、`classify_write` | 42 个 id、behavior、依赖、作用域、位集 | 2 | 各特性写入与运行时接线在所属阶段（D28） |
+| §8.17.3 授权文件格式与校验步骤 | 信封、payload、`verify_strict`、`crit`、`install_id`（D32 顺序） | 3、10、32（批 4） | 设计 §8.17.3 已回写 D32 顺序与半开签发窗口 |
+| §8.17.4 `FeatureId` 注册表、`entitled`、`classify_write` | 42 个 id、behavior、依赖、作用域、位集 | 2、32（批 4） | 各特性写入与运行时接线在所属阶段（D28）；D5 的发布方式已回写 §8.17.4 |
 | §8.17.4 表 A/B 归类 | 只作为注册表与核心清单的依据 | 2 | — |
 | §8.17.5 三种 behavior 语义 | `Gate::check_write`/`runtime`，403 `license_required`，告警去重与计数 | 13、30 | P3 协议映射需为 `LicenseRequired` 给出 403 |
-| §8.17.6 存储与分发 | `licenses`、导入/软删除、一次性导入、global revision、生效选择 | 3、7、12、13、31 | — |
-| §8.17.7 时间源与回拨 | `clock_reading`、高水位任务、回拨检测、启动交叉校验（D7） | 3、12、14、31 | — |
-| §8.17.8 吊销 | SRL 信封、sequence 单调、`min_srl_sequence`、无宽限；key 泄露靠 `revoked_key_ids` | 3、10、12、13 | — |
-| §8.17.9 limits 与执行点 | 计数器、执行点表、over_limit、对账 | 3、15、19、23、26、14 | auto router 执行点 P9 |
-| §8.17.10 状态机与宽限 | P0 纯函数 + 评估器 + `license_state_record`（D6） | 13、14 | — |
-| §8.17.11 签名密钥 | 内嵌公钥、签发窗口、PKCS#11 签发、CI 三项检查（D8、D9） | 10、11、33 | 镜像符号扫描 P11 |
-| §8.17.12 审计与可观测 | 全部 `license.*` 审计事件、进程内计数、告警 outbox（D33） | 12–15、30 | Prometheus 导出 P8 |
-| §8.17.13 受控集成 outbox | `entitled` 与 `Gate::runtime` | 13 | 延迟列与投递 worker P8（D26） |
+| §8.17.6 存储与分发 | `licenses`、导入/软删除、一次性导入、global revision、生效选择 | 3、7、12、13、31、32（批 4） | E-T7-1 ②、E-T13-1、E-T13-2 已回写 §8.17.6 |
+| §8.17.7 时间源与回拨 | `clock_reading`、高水位任务、回拨检测、启动交叉校验（D7） | 3、12、14、31、32（批 4） | D7 载体与 `job_runs` 围栏已回写 §8.17.7 |
+| §8.17.8 吊销 | SRL 信封、sequence 单调、`min_srl_sequence`、无宽限；key 泄露靠 `revoked_key_ids` | 3、10、12、13、32（批 4） | SRL 序号规则已回写 §8.17.8 |
+| §8.17.9 limits 与执行点 | 计数器、执行点表、over_limit、对账 | 3、15、19、23、26、14、32（批 4） | auto router 执行点 P9；E-T12-1、E-T15-1 已回写 §8.17.9 |
+| §8.17.10 状态机与宽限 | P0 纯函数 + 评估器 + `license_state_record`（D6） | 13、14、32（批 4） | `license_state_record` 已回写 §8.17.10 |
+| §8.17.11 签名密钥 | 内嵌公钥、签发窗口、PKCS#11 签发、CI 三项检查（D8、D9） | 10、11、32（批 4）、33 | 镜像符号扫描 P11；D8、D9、E-T10-1、E-T11-1 已回写 §8.17.11；PKCS#11 live 路径待用户提供 token |
+| §8.17.12 审计与可观测 | 全部 `license.*` 审计事件、进程内计数、告警 outbox（D33） | 12–15、30、32（批 4） | Prometheus 导出 P8；告警类型已回写 A.3.8 |
+| §8.17.13 受控集成 outbox | `entitled` 与 `Gate::runtime` | 13、32（批 4） | 延迟列与投递 worker P8（D26），已回写 §8.17.13 与 §9 |
 | §8.17.14 测试要点 | 签名、状态机、回拨、吊销、limits 争抢、behavior 矩阵、L-1、outbox | 3、10、13、14、15、26、30 | outbox 补投 P8 |
-| §8.17.15 管理 API | 全部 8 个端点 | 29 | — |
+| §8.17.15 管理 API | 全部 8 个端点 | 29、32（批 3） | `GatedConfigSource` 来源注册已回写 §8.17.15 |
 | §8.21 前言（外部断言不能直接携带权限） | 角色只经映射；webhook/introspection/可信头/SCIM 提权回归 | 5、19、23、24、26 | — |
 | §8.21.1 旧能力盘点 | 作为 A.2 对等核对依据 | 28、29、32 | — |
-| §8.21.2 IdentityProvider 与作用域 | kind × 作用域、FeatureId、组织级硬约束①–④、credential 引用（D34） ；`credential_kind` CHECK 并集（R-2） | 5、8、16、20 | — |
+| §8.21.2 IdentityProvider 与作用域 | kind × 作用域、FeatureId、组织级硬约束①–④、credential 引用（D34） ；`credential_kind` CHECK 并集（R-2） | 5、8、16、20、32（批 3） | D34 两个 credential 列、新 `credential_kind` 与 `validate_keypair_pem` 已回写 §8.21.2 |
 | §8.21.3 配置单一事实来源 | 引导配置 vs DB；旧环境变量一律不读 | 16、31 | — |
 | §8.21.4 OIDC | PKCE、state/nonce、ID token 校验、email 可信度、模板、Graph 组超额 | 5、20 | — |
 | §8.21.4 OIDC 实现期回写（自写授权码流程与 JWS 验签、`jwks.rs` 为 SSOT、验签规则、JWKS 缓存与 API JWT 共用及冷却语义、SSO 邀请匹配规则；E-T20-1、E-T23-1） | 设计已回写 §8.21.4；`jwks_cache.rs` 与 `jwks.rs` 的分工；`claim_map.subject` 白名单 | 20、23、32（批 1） | 是否换用 `jsonwebtoken` 在 Task 33 前评估；binding cookie 属性随 Task 28（批 2） |
@@ -1394,34 +1397,37 @@ CREATE TABLE invitations (
 | §8.21.4 SAML 邮箱信任（邮箱来自签名覆盖的 Assertion 节点才为 `Some(true)`，E-T21-0b；组织级 JIT 域名、`EmailInUse`、规范化三道防线不变）与断言有效期 ≤ 7 天（等于 Task 17 重放窗口） | Task 21 Interfaces；用例 `saml_email_trusted_only_when_covered_by_signature`、`saml_org_jit_still_requires_verified_domain`、`saml_email_in_use_does_not_auto_link`、`saml_email_normalized_by_domain_function`、`assertion_lifetime_over_replay_window_rejected` | 21 | — |
 | adr_034 入口条件（musl 与 aarch64-linux 构建、xmlsec1 交叉验证作业、ADFS SHA-384/512 样本、其余候选库攻击样本） | Task 21 Step 0 | 21 | — |
 | E-T16-1：`secret://` SP 密钥加载时再调 `validate_keypair_pem` | Task 21 `SpKeys` 加载；用例 `sp_keys_from_secret_ref_are_validated` | 21 | — |
-| §8.21.4 SAML 实现期回写（预检顺序与限值、多 Assertion 直接拒绝、`ds:Signature` 上限 2、单一时钟偏差常量、拒绝文本截断转义、SP 发起绑定、SP 密钥 RSA-only、证书到期规则；E-T21-2、E-T21-4、E-T21-5） | 设计已回写 §8.21.4；证书到期的"写入时拒绝"接线登记 Task 31 | 21、32（批 1） | `check_idp_metadata` 接入 provider 写入路径 Task 31（批 3）；binding cookie 已于 Task 28 落地并回写（批 2，E-T28-2：SAML 为 SameSite=None） |
+| §8.21.4 SAML 实现期回写（预检顺序与限值、多 Assertion 直接拒绝、`ds:Signature` 上限 2、单一时钟偏差常量、拒绝文本截断转义、SP 发起绑定、SP 密钥 RSA-only、证书到期规则；E-T21-2、E-T21-4、E-T21-5） | 设计已回写 §8.21.4；证书到期的"写入时拒绝"接线登记 Task 31 | 21、32（批 1、批 3） | `check_idp_metadata` 已接入 provider 写入路径并回写 §8.21.4（批 3，E-T21-5(1)(2)）；binding cookie 已于 Task 28 落地并回写（批 2，E-T28-2：SAML 为 SameSite=None） |
 | §8.21.4 回调后处理 1–6 | `resolve_login` 编排 | 5、19、24 | — |
 | §8.21.5 JIT、域名认领、邀请链接、账户合并 | 平台/组织 JIT、DNS TXT 任务、人工批准、`user-identities/merge` | 5、19、22、27 | — |
 | §8.21.6 角色映射与上限 | 上限链、写入与评估双重校验、sync/jit_only、最后 platform_admin 保护 | 5、16、19 | — |
-| §8.21.7 SCIM v2 | 路由、token、作用域、Group↔team、停用而非删除、熔断、影子模式、403、限额、externalId、过滤器子集 | 8、26、28、32（批 2） | HTTP 路由层已回写 §8.21.7（E-T28-1、E-T28-2）；录制回放驱动（E-T21-3）未交付，待 Task 32 收尾前补做 |
+| §8.21.7 SCIM v2 | 路由、token、作用域、Group↔team、停用而非删除、熔断、影子模式、403、限额、externalId、过滤器子集 | 8、26、28、30、32（批 2、批 3） | HTTP 路由层已回写 §8.21.7（E-T28-1、E-T28-2）；录制回放驱动（E-T21-3、E-T28-3）已于 Task 30 交付（E-T30-5）并回写 §8.21.13；`scim-tokens` 的 `rotate` 与 `scim-group-links` 已回写 §8.21.14 |
 | §8.21.8 JWT、JWT→key、OAuth2、可信头、认证 webhook、custom SSO webhook | 认证链单一入口（D3）、无 key Principal（D2） | 9′、23、24 | MCP 入站复用 P7；P3 推理入口经 `ApiAuthentication`（R-8） |
 | §8.21.8 实现期回写（回退团队限定在 provider 的 `owner_org`、判决缓存键含方法、provider 与目录 generation、API JWT 不校验 `azp`、PS384 与 PS512 未实现 fail closed、scopes 与 key 映射细节；E-T23-1） | 设计已回写 §8.21.8；回归用例见 E-T23-1 | 23、32（批 1） | 接入 server Task 31 |
 | §8.21.9 IP 白名单与可信代理 | `client_ip`（D4）、四层交集、登录端点白名单 | 9′、25、28 | HTTP 部分（登录端点白名单与 `client_ip` 在公共面的使用）随 Task 28 落地，设计 §8.21.9 正文无需改动，核对无偏差 |
 | §8.21.10 本地账户、登录安全、会话、break-glass | argon2id、密码策略、HIBP、限流、会话、组织 `auth_policy`、登出 | 6、17、18、28、32（批 2） | CLI 登录 P7/P11；会话 cookie 与限流的 HTTP 部分已回写 §8.21.10（E-T28-1） |
 | §8.21.11 MCP 身份流程 | — | — | P7 |
 | §8.21.12 RBAC 补充 | 逐格 | 4 | — |
-| §8.21.13 测试要点 | Keycloak OIDC/SAML、SCIM 录制、JWT、提权回归、限流与会话 | 18、20、21、23–26 | CLI 轮询 secret P7/P11 |
-| §8.21.14 管理 API 与公共认证端点 | 全部资源与端点 | 28、29、32（批 2 公共端点表） | 公共端点表已回写（ACS 每 provider、303、binding cookie、错误码、分层）；管理资源 Task 29、32（批 3）；`/authorize`、`/token`、device code 等 P7 |
-| §8.23.23 Onboarding | 邀请、AEAD onboarding token、claim；子密钥经 `SubkeyPurpose::Onboarding`（R-4） | 27、28、29、32（批 2） | get_token 与 claim 的节流与字段名已回写 §8.23.23；邀请创建的每 actor 限流随 Task 29 |
-| §8.21.5、§8.23.23 邀请实现期回写（地址制邀请、不预建用户、不占席位、链接只经 `InvitationDelivery` 发往被邀请邮箱、claim 才判定已有账户与计席位；E-T27-1 至 E-T27-4） | 设计已回写 §8.21.5、§8.23.23；`invitations` 去掉 `user_id` | 27、32（批 1） | 公共端点与每源限流已于 Task 28 落地（批 2）；"已登录账户接受邀请"与邀请创建的每 actor 限流 Task 28 未交付，随 Task 29；邀请创建路由在 P8 邮件通道前不暴露 Task 31（批 3） |
-| §9 P6 表与新列 | 授权块、身份块 | 7、8 | `event_outbox.feature_id` 等 P8 |
+| §8.21.13 测试要点 | Keycloak OIDC/SAML、SCIM 录制、JWT、提权回归、限流与会话 | 18、20、21、23–26、30、32（批 3） | CLI 轮询 secret P7/P11；SCIM 录制回放驱动已交付并回写（E-T30-5） |
+| §8.21.14 管理 API 与公共认证端点 | 全部资源与端点 | 28、29、30、31、32（批 2、批 3） | 公共端点表（批 2）与管理资源实现状态（批 3：域名认领按认领记录 id 寻址、诊断端点、错误映射收敛、装配、未交付项）已回写；`/authorize`、`/token`、device code 等 P7 |
+| §8.23.23 Onboarding | 邀请、AEAD onboarding token、claim；子密钥经 `SubkeyPurpose::Onboarding`（R-4） | 27、28、29、31、32（批 2、批 3） | get_token 与 claim 的节流与字段名已回写 §8.23.23；邀请创建路由不暴露已回写（批 3）；每 actor 限流与已登录账户接受邀请未交付，落点 P8 |
+| §8.21.5、§8.23.23 邀请实现期回写（地址制邀请、不预建用户、不占席位、链接只经 `InvitationDelivery` 发往被邀请邮箱、claim 才判定已有账户与计席位；E-T27-1 至 E-T27-4） | 设计已回写 §8.21.5、§8.23.23；`invitations` 去掉 `user_id` | 27、31、32（批 1、批 3） | 公共端点与每源限流已于 Task 28 落地（批 2）；邀请创建路由在 P8 邮件通道前不暴露已于 Task 31 落地并回写（批 3）；"已登录账户接受邀请"与邀请创建的每 actor 限流未交付，落点 P8（E-T31-1(4)） |
+| §9 P6 表与新列 | 授权块、身份块 | 7、8、32（批 4） | `event_outbox.feature_id` 等 P8（D26），已回写 §9；`scim_groups`、`scim_group_members`、`users` 新列、删除 `idp_subject` 已回写 §9 与 §6.1 |
 | §11 授权行、SAML 攻击样本与 SCIM 熔断行 | 见"P6 退出条件 → 测试" | 13、14、21、26、30 | — |
-| §14 设计 ADR-030 | `adr_033` | 32 | — |
+| §14 设计 ADR-030 | `adr_033` | 32（批 4） | `adr_033` 已写入，设计 §14 两套编号已回写 |
+| §6.1 `User`（删除 `idp_subject`，外部身份经 `user_identities`） | 与 DDL 一致 | 8、32（批 4） | — |
+| 路线图 P6、P7、P8、P10 各节、ADR 归属表与后台任务归属表（范围调整、live 验收、转出项） | 路线图回写 D1、D24 至 D29、D31、D41、E-T31-1 | 32（批 4） | P7 承接 `OauthGrantsRevoked` 与 `/sso/cli/*`；P8 承接 outbox 延迟投递、邀请创建与限流、告警投递；P10 承接 `AdminAuth` 头名称、key 更新门控、`utoipa` |
+| E-T32-1（域名认领按 id 寻址、`admin_only` 例外、`jwks/refresh` 本实例、告警类型、A.2 状态口径、三项未交付） | 设计与路线图已回写，三项未交付项如实登记 | 32（批 3、批 4） | — |
 | §15 SAML 风险（adr_034 改写为年轻、单维护者的纯 Rust 引擎；原 C 依赖风险已消除） | 入口条件、版本门（`Cargo.lock` 钉死与 vendor、`cargo audit`、`cargo deny`）、攻击套件进 CI、xmlsec1 交叉验证作业 | 21 | 镜像 CVE 扫描 P11 |
-| A.2-g24（50 行） | 47 行（50 行中 31 行 Task 28 记"实现中"，16 行 Task 29） | 28、29、32（批 2、批 3） | `/sso/cli/*` 3 行 P7（D29）；"已验收"待 Task 29 与 Task 31 |
-| A.2-g25（6 行） | 全部（2 行 Task 28 记"实现中"，4 行 Task 29） | 27、28、29、32（批 2、批 3） | 邀请创建路由在 P8 邮件通道前不暴露；"已验收"待 Task 29 与 Task 31 |
-| A.2-g49 `/health/license` | `GET /admin/v1/license`（D36） | 29 | 其余 `/health*` 按 P1 D24 |
-| A.3.3.1 D-P4 | 未授权 `priority_reservation` 运行时 `skip_with_alert`，接入点 `admit` → `priority_scope`（R-6） | 30 | 管理写入门控 P10（D25） |
-| A.3.7 | JWT（含映射）、OAuth2（introspection、oauth2-proxy）、SSO（Google、Microsoft、Generic OIDC）、SAML、SCIM、custom auth、custom SSO、IP 白名单与可信代理、登录限流、密码策略、RBAC 与 route checks | 4、18–26 | MCP idp token exchange 与 bridge token P7；agent subject enrollment P9；CLI 登录 P7/P11；virtual key 已在 P2 |
+| A.2-g24（50 行） | 47 行（31 行 Task 28，16 行 Task 29，全部经 Task 31 接入 server） | 28、29、31、32（批 2、批 3） | `/sso/cli/*` 3 行 P7（D29）；47 行已验收，涉及真实 IdP 的行另记 Keycloak live 欠账（E-LIVE-1） |
+| A.2-g25（6 行） | 5 行已验收（2 行 Task 28，3 行 Task 29），`/invitation/new` 保持"实现中" | 27、28、29、31、32（批 2、批 3） | 邀请创建路由在 P8 邮件通道前不暴露，`/invitation/new` 随 P8 验收 |
+| A.2-g49 `/health/license` | `GET /admin/v1/license`（D36） | 29、32（批 3） | 其余 `/health*` 按 P1 D24；已回写 A.2 状态为已验收 |
+| A.3.3.1 D-P4 | 未授权 `priority_reservation` 运行时 `skip_with_alert`，接入点 `admit` → `priority_scope`（R-6） | 30、31、32（批 3） | 管理写入门控 P10（D25）；已回写 A.3.3.1 的 D-P4 行与用例 id 表 |
+| A.3.7 | JWT（含映射）、OAuth2（introspection、oauth2-proxy）、SSO（Google、Microsoft、Generic OIDC）、SAML、SCIM、custom auth、custom SSO、IP 白名单与可信代理、登录限流、密码策略、RBAC 与 route checks | 4、18–26、31、32（批 3、批 4） | MCP idp token exchange 与 bridge token P7；agent subject enrollment P9；CLI 登录 P7/P11；virtual key 已在 P2；A.3.7 状态表已逐项回写（OIDC、SAML、JWT 保持"实现中"，Keycloak live 欠账） |
 | A.3.7 SSO、SAML、JWT 三行状态（批 1，状态"实现中"，E-LIVE-1） | 设计附录已加三行与加密断言用例路径更正 | 32（批 1） | 其余各项随批 2 至批 4 |
-| A.3.8 新告警类型 | `license_expiring`、`license_grace`、`license_over_limit`、`license_lapsed`、`license_clock_rollback`、`license_feature_blocked`、`scim_change_guard_tripped` 以 outbox 事件产生 | 12–15、26 | 路由与投递 P8 |
+| A.3.8 新告警类型 | `license_expiring`、`license_grace`、`license_over_limit`、`license_lapsed`、`license_clock_rollback`、`license_feature_blocked`、`scim_change_guard_tripped` 以 outbox 事件产生 | 12–15、26、32（批 4） | 路由与投递 P8；A.3.8 已回写实际产生的类型（含 `license_feature_skipped`、`license_usage_drift`） |
 | A.3.10 #12 `cleanup_expired_keys` | 不适用（会话在 Redis 带 TTL，§8.23.23） | 18（会话 TTL）、32 | — |
-| A.3.12 门控部分 | 注册表、`Gate`、门控矩阵 | 2、13、30 | 各 [ENT] 能力在所属阶段 |
+| A.3.12 门控部分 | 注册表、`Gate`、门控矩阵 | 2、13、30、32（批 3） | 各 [ENT] 能力在所属阶段；门控部分的状态已回写 A.3.12 |
 | adr_009 第 1–10 项（adr_034 沿用，逐项标注来源） | 全部（第 10 项改为 `Cargo.lock` 钉死、vendor、`cargo audit`/`cargo deny`、攻击套件与交叉验证作业） | 21 | 第 10 项的镜像扫描部分 P11 |
 | 路线图 Review Focus 第一条 | 完整启动顺序测试 | 31 | — |
 | 路线图"跨阶段的资源与编译纪律" | 编译次数预算、`lockf`、不并行编译；检查点规则与 P3 对齐（R-10） | Global Constraints | — |
@@ -1442,12 +1448,12 @@ CREATE TABLE invitations (
 | Task 7 | §9、§8.17.6–§8.17.9、§8.17.12（outbox kind） |
 | Task 8 | §9、§8.21.*、§8.23.23；预检 R-2 |
 | Task 9′ | §8.21.8（顺序、Principal 归属、凭证提取）、§8.21.9（客户端 IP、可信代理配置）、§8.1、§6.2（`Caller::External`）、§6.5（`AuthError` 三变体）、预检 R-3、R-5、R-7、R-8、R-9 |
-| Task 10 | §8.17.3、§8.17.8、§8.17.11；预检 R-1 |
-| Task 11 | §8.17.11；预检 R-1 |
-| Task 12 | §8.17.6–§8.17.9、§8.17.12 |
-| Task 13 | §8.17.4–§8.17.8、§8.17.15、§8.12（随 revision 重新评估）；预检 R-13 |
-| Task 14 | §8.17.7、§8.17.9、§8.17.10、§8.17.12、§8.16 |
-| Task 15 | §8.17.9、§8.2 锁顺序；预检 R-16 |
+| Task 10 | §8.17.3、§8.17.8、§8.17.11；预检 R-1；D8、D32、E-T10-1（设计回写见 Task 32 批 4） |
+| Task 11 | §8.17.11；预检 R-1；D9、E-T11-1（设计回写见 Task 32 批 4） |
+| Task 12 | §8.17.6–§8.17.9、§8.17.12；E-T7-1、E-T12-1（设计回写见 Task 32 批 4） |
+| Task 13 | §8.17.4–§8.17.8、§8.17.15、§8.12（随 revision 重新评估）；预检 R-13；D5、E-T13-1、E-T13-2（设计回写见 Task 32 批 4） |
+| Task 14 | §8.17.7、§8.17.9、§8.17.10、§8.17.12、§8.16；D6、D35、E-T14-1（设计回写见 Task 32 批 3、批 4） |
+| Task 15 | §8.17.9、§8.2 锁顺序；预检 R-16；D41、E-T15-1（设计回写见 Task 32 批 4） |
 | Task 16 | §8.21.2、§8.21.3、§8.21.6、§8.21.12、§8.21.14；预检 R-2 |
 | Task 17 | §8.21.4（Redis 一次性状态与重放缓存）、§8.21.10 |
 | Task 18 | §8.1、§8.21.10；预检 R-3、R-16 |
@@ -1461,10 +1467,10 @@ CREATE TABLE invitations (
 | Task 26 | §8.21.7、§8.17.9、§11 SCIM 行 |
 | Task 27 | §8.23.23、§8.11.1 `invitations`、§8.13（子密钥派生）；预检 R-4；E-T27-1 至 E-T27-4（设计回写见 Task 32 批 1） |
 | Task 28 | §8.21.14 公共端点、§8.1 CSRF、A.2-g24/g25；预检 R-5；E-T28-1、E-T28-2（设计回写见 Task 32 批 2；保留项见批 2 清单） |
-| Task 29 | §8.11.1、§8.17.15、§8.21.14、A.2-g24/g25/g49；预检 R-3、R-5 |
-| Task 30 | §8.17.1、§8.17.5、§8.17.14、A.3.3.1 D-P4；预检 R-6 |
-| Task 31 | §8.12、§8.16、§8.21.3、§4.1（role）；预检 R-16 |
-| Task 32 | §14、路线图"ADR 归属"、附录 A 状态；批 1 已回写 §8.21.4、§8.21.5、§8.21.8、§8.23.23、A.3.7 三行；批 2 已回写 §8.21.4、§8.21.5、§8.21.7、§8.21.10、§8.21.14、§8.23.23、A.2-g24、A.2-g25 与 A.3.7 的 OIDC、SAML 两行（批 3、4 见 Task 32 清单） |
+| Task 29 | §8.11.1、§8.17.15、§8.21.14、A.2-g24/g25/g49；预检 R-3、R-5；D1、D36、D45（设计回写见 Task 32 批 3） |
+| Task 30 | §8.17.1、§8.17.5、§8.17.14、A.3.3.1 D-P4；预检 R-6；E-T28-3、E-T30-1 至 E-T30-6（设计回写见 Task 32 批 3） |
+| Task 31 | §8.12、§8.16、§8.21.3、§4.1（role）；预检 R-16；E-T21-5、E-T31-1（设计回写见 Task 32 批 3） |
+| Task 32 | §14、路线图"ADR 归属"、附录 A 状态；批 1 已回写 §8.21.4、§8.21.5、§8.21.8、§8.23.23、A.3.7 三行；批 2 已回写 §8.21.4、§8.21.5、§8.21.7、§8.21.10、§8.21.14、§8.23.23、A.2-g24、A.2-g25 与 A.3.7 的 OIDC、SAML 两行；批 3 已回写 §8.21.2、§8.21.4（证书到期已接线）、§8.21.13、§8.21.14（管理面）、§8.23.23、§8.12、§8.16、A.2-g24、g25、g49、A.3.3.1 D-P4、A.3.7、A.3.12；批 4 已写入 `adr_033` 并回写 §14、§8.17.3、§8.17.4、§8.17.6 至 §8.17.13、§8.17.15、§9、§6.1、§5.2、A.3.8 与路线图 P6、P7、P8、P10、ADR 归属表、后台任务归属表；E-T32-1 |
 | Task 33 | §3、§11、§5.2、§8.17.11 CI；预检 R-9、R-10 |
 
 ## 审查结论
@@ -1526,3 +1532,5 @@ CREATE TABLE invitations (
 两个方向均无未处理项。设计更正清单在原有基础上增加 R-4（§8.23.23）、R-7（§6.2 `Caller::External`、§8.21.8 无 key Principal 字段语义）、R-12（§8.21.4 时间窗判定由包装层负责），由 Task 32 回写。需要用户提供的项不变（Keycloak 26.x + JDK 21、系统库为核心；其余 live），控制方已告知用户。
 
 **E-T21-0 匹配性复核（2026-11-03）**：核对范围为设计 §8.21.4（库选择、加密断言、10 项防线、加固条目、邮箱信任、断言有效期）、§11 SAML 行、§14（ADR 清单）、§15（SAML 风险行）、附录 A.3.7（加密断言缺口）、路线图 P6 节与 ADR 归属表，对应本计划 Tech Stack、Global Constraints、协议第 6 条、用户依赖与受阻任务表、"用户需提供"表、D17、文件结构、R-11、R-12、R-17、E-T0-2、E-T0-3、Task 0、Task 21、Task 32、两张对照表。正向（设计 -> 计划）：库选择、加密断言拒绝、10 项防线、邮箱信任、7 天上限、入口条件、E-T16-1 的 `secret://` 密钥校验在 Task 21 均有对应条目与用例；反向（计划 -> 设计）：Task 21 Step 0 的入口条件追溯到 adr_034 第五节，其余新增用例追溯到设计 §8.21.4 与 adr_034 第一节的收紧项。无未处理项。仍需控制方裁定的偏差有三处，见 `.superpowers/sdd/2026-11-02-rust-rewrite-p6-identity-sso-license/saml-adr-report.md`：`adr_023` 编号与 P3 计划预留的 `adr_023` 至 `adr_032` 冲突（控制方已裁定改为 `adr_034`，本 ADR 已改名）；协议第 6 条在系统库前提消失后是否仍保持阶段末合入 track A；SAML 邮箱信任规则（已由控制方裁定为 E-T21-0b：邮箱来自签名覆盖的 Assertion 节点即视为已验证，原"未声明则不可信"写法作废）。
+
+**Task 32 批 3、批 4 回写核对（2026-11-06）**：核对范围为设计 §5.2、§6.1、§8.12、§8.16、§8.17.3 至 §8.17.15、§8.21.2、§8.21.4（证书到期）、§8.21.13、§8.21.14、§8.23.23、§9、§14、附录 A.2-g24、g25、g49、A.3.3.1 D-P4、A.3.7、A.3.8、A.3.12，路线图 P6、P7、P8、P10 各节、ADR 归属表与后台任务归属表，对应本计划 D1、D5 至 D9、D23 至 D29、D31、D32、D34 至 D36、D39、D41、D44、D45 与 E-T7-1、E-T10-1、E-T11-1、E-T12-1、E-T13-1、E-T13-2、E-T14-1、E-T15-1、E-T16-1、E-T21-5、E-T28-3、E-T30-1 至 E-T30-6、E-T31-1、E-T32-1，逐条对照 Task 10 至 15、29 至 31 的报告与代码。正向（设计 → 计划）：对照表每个设计条目在 Task 栏都有 32 的对应批次，且上表新增的三行（§6.1 `User`、路线图各节、E-T32-1）补齐了批 4 新写的条目。反向（计划 → 设计）：Task 10 至 15、29 至 31 的行都注明了设计回写位置，Task 32 行列出批 3 与批 4 实际回写的章节，没有凭空新增的设计条目。核对中发现并已写入的偏差共 6 项（见 E-T32-1）：域名认领按 id 寻址、`license_usage_reconcile` 的 `admin_only`、`jwks/refresh` 只刷新本实例（D23 未实现的部分）、两个新增告警类型、A.2 状态口径、三项未交付内容。**无未处理项**；三项未交付内容（已登录账户接受邀请与邀请创建的每 actor 限流落点 P8、`AdminAuth` 头名称登记 Task 33 审计与 P10、`scoped_ip_allowlist` 与 `key_route_acl` 授权矩阵登记 P10）是有落点的保留项，不是遗漏。
