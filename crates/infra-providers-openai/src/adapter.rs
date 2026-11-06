@@ -12,10 +12,10 @@ use litellm_domain::cost::bound::{Unboundable, UpperBound};
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::usage::{ServiceTier, Usage};
-use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps, UnregisteredQuirk};
-use litellm_infra_providers_compat::quirks::QuirkRegistry;
-use litellm_infra_providers_compat::spec::{KnownIds, ProviderSpec, SpecError};
-use litellm_infra_providers_compat::validate::validate;
+use litellm_infra_providers_core::adapter::{CompatAdapter, CompatDeps, UnregisteredQuirk};
+use litellm_infra_providers_core::quirks::QuirkRegistry;
+use litellm_infra_providers_core::spec::{KnownIds, ProviderSpec, SpecError};
+use litellm_infra_providers_core::validate::validate;
 use litellm_ports::provider::{
     Call, CallResult, Capabilities, ChatProvider, CompletionProvider, CostBoundProvider,
     DeploymentView, EmbeddingsProvider, FamilyPorts, FrozenRequest, ListedModel,

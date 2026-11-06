@@ -1,12 +1,12 @@
 #![deny(warnings)]
 #![forbid(unsafe_code)]
-//! OpenAI-compatible provider adapters driven by declarative specs (design §7.4).
+//! OpenAI-compatible provider adapters driven by declarative specs (design §7.4). The adapter,
+//! parameter matrix, cost bound and spec validator are shared infrastructure in
+//! `infra-providers-core` and re-exported here.
 
-pub mod adapter;
-pub mod bound;
-pub mod params;
+pub use litellm_infra_providers_core::{adapter, bound, params, spec};
+
 pub mod quirks;
-pub mod spec;
 pub mod validate;
 
 /// The built-in specs as `(id, TOML)`, compiled in (§7.4.1) and pinned with each activated price

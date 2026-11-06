@@ -4,7 +4,6 @@
 
 use std::collections::BTreeSet;
 
-use http::HeaderName;
 use http::header::AUTHORIZATION;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_infra_cloud_auth::CloudAuthError;
@@ -119,7 +118,7 @@ pub(crate) fn base_url(
 /// The Azure AD token as the `Authorization` header the adapter sends.
 pub fn bearer(token: &SecretValue) -> ResolvedCredentials {
     ResolvedCredentials::Header {
-        name: HeaderName::from(AUTHORIZATION),
+        name: AUTHORIZATION,
         value: SecretValue::new(format!("Bearer {}", token.expose())),
     }
 }
