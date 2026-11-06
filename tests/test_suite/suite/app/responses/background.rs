@@ -1081,3 +1081,50 @@ async fn following_a_running_background_response_ends_with_its_closing_event() {
     })
     .await;
 }
+
+const INTERNAL_DETAIL: &str = "https://internal-host:5432/secret";
+const CREDENTIAL_ID: &str = "cred_01HZ0INTERNAL";
+
+fn leaky_upstream_error() -> UpstreamError {
+    UpstreamError {
+        class: litellm_domain::router::UpstreamErrorClass::Server,
+        status: Some(500),
+        provider_code: Some(format!("{INTERNAL_DETAIL} {CREDENTIAL_ID}")),
+        retry_after: None,
+        sent: true,
+    }
+}
+
+#[test]
+fn client_message_never_carries_internal_detail() {
+    for error in [
+        AppError::Upstream(leaky_upstream_error()),
+        AppError::Internal("db at https://internal-host:5432/secret cred_01HZ0INTERNAL"),
+    ] {
+        let shown = error.client_message();
+        assert!(!shown.contains("internal-host") && !shown.contains(CREDENTIAL_ID), "{shown}");
+        assert!(!shown.is_empty());
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_failed_background_response_stores_only_the_client_safe_message() {
+    bounded(async {
+        let w = world("bg_safe_message").await;
+        w.rig
+            .stub_responses
+            .script(vec![Scripted::Fail(leaky_upstream_error())]);
+        let queued = complete(create(&w.rig, background("hi")).await.unwrap());
+        let id = id_of(&queued);
+        let ended = until_status(&w, &id, ResponseState::Failed).await;
+        let body = envelope(&w.rig, &ended).await;
+        assert!(body["error"]["code"].is_string());
+        let shown = body["error"]["message"].as_str().unwrap();
+        assert_eq!(shown, AppError::Upstream(leaky_upstream_error()).client_message());
+        assert!(!body.to_string().contains("internal-host"), "{body}");
+        assert!(!body.to_string().contains(CREDENTIAL_ID), "{body}");
+        w.rig.close().await;
+    })
+    .await;
+}

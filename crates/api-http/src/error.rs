@@ -10,6 +10,7 @@ use std::time::Duration;
 use axum::body::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use litellm_app::admission::AdmissionFailure;
+use litellm_app::error::plugin_text;
 use litellm_app::auth::AuthError;
 use litellm_app::bridge::BridgeError;
 use litellm_app::error::AppError;
@@ -27,13 +28,8 @@ const CLIENT_CLOSED_REQUEST: StatusCode = match StatusCode::from_u16(499) {
     Ok(status) => status,
     Err(_) => StatusCode::BAD_REQUEST,
 };
-const INTERNAL_MESSAGE: &str = "internal error";
-const UNAVAILABLE_MESSAGE: &str = "the service is temporarily unavailable";
-const BACKLOG_MESSAGE: &str = "the service is temporarily unable to accept this request";
 const PLUGIN_CODE_MAX: usize = 64;
-const PLUGIN_MESSAGE_MAX: usize = 512;
 const PLUGIN_FALLBACK_CODE: &str = "plugin_rejected";
-const PLUGIN_FALLBACK_MESSAGE: &str = "the request was rejected by a plugin";
 
 /// Every code [`status_and_code`] can return. A plugin verdict that uses one of them is shown
 /// as `plugin_rejected`, so a plugin cannot pose as the gateway.
@@ -358,99 +354,12 @@ fn param(error: &AppError) -> Option<&str> {
     }
 }
 
-/// The text a client may read. Variants that carry internal detail get a fixed sentence.
-fn message(error: &AppError) -> String {
-    match error {
-        AppError::Auth(e) => match e {
-            AuthError::Validation(_) => "invalid request".to_owned(),
-            AuthError::Persistence(_) => UNAVAILABLE_MESSAGE.to_owned(),
-            AuthError::Unauthenticated
-            | AuthError::Throttled { .. }
-            | AuthError::Forbidden
-            | AuthError::NotReady
-            | AuthError::Conflict
-            | AuthError::LicenseRequired { .. }
-            | AuthError::Unavailable
-            | AuthError::CsrfFailed => e.to_string(),
-        },
-        AppError::Admission(AdmissionFailure::InvalidPlan(_)) | AppError::Internal(_) => {
-            INTERNAL_MESSAGE.to_owned()
-        }
-        AppError::Admission(AdmissionFailure::BacklogBlocked(_)) => BACKLOG_MESSAGE.to_owned(),
-        AppError::ModelUnavailable { .. } => "the model is temporarily unavailable".to_owned(),
-        AppError::Upstream(e) => upstream_message(e.class).to_owned(),
-        AppError::Plugin(PluginRejection::Rejected { message, .. }) => plugin_message(message),
-        AppError::Plugin(PluginRejection::RequiresReauthorization { .. }) => {
-            "a plugin changed fields that require a new authorization".to_owned()
-        }
-        AppError::InvalidRequest { reason } => reason.clone(),
-        AppError::LimiterUnavailable => UNAVAILABLE_MESSAGE.to_owned(),
-        AppError::Control(_)
-        | AppError::Admission(_)
-        | AppError::ModelNotFound
-        | AppError::NotFound
-        | AppError::ResourceNotReady
-        | AppError::JobNotCancellable
-        | AppError::BackgroundRequiresStore
-        | AppError::BackgroundCapacity
-        | AppError::UnsupportedMediaType
-        | AppError::ConversationNotSupported
-        | AppError::Routing(_)
-        | AppError::PluginAborted
-        | AppError::SettlementUnavailable
-        | AppError::SettlementUncertain
-        | AppError::Cancelled
-        | AppError::Bridge(_)
-        | AppError::BridgeUnavailable { .. }
-        | AppError::PayloadTooLarge { .. }
-        | AppError::BodyTimeout
-        | AppError::EdgeRateLimited { .. }
-        | AppError::ShuttingDown => error.to_string(),
-    }
-}
-
-/// Plugin text is the plugin's own, so it is bounded and stripped of control characters.
-fn plugin_text(text: &str, max: usize) -> String {
-    text.chars().filter(|c| !c.is_control()).take(max).collect()
-}
-
 fn plugin_code(code: &str) -> String {
     let code = plugin_text(code, PLUGIN_CODE_MAX);
     if code.is_empty() || RESERVED_CODES.contains(&code.as_str()) {
         PLUGIN_FALLBACK_CODE.to_owned()
     } else {
         code
-    }
-}
-
-fn plugin_message(message: &str) -> String {
-    let message = plugin_text(message, PLUGIN_MESSAGE_MAX);
-    if message.trim().is_empty() {
-        PLUGIN_FALLBACK_MESSAGE.to_owned()
-    } else {
-        message
-    }
-}
-
-fn upstream_message(class: UpstreamErrorClass) -> &'static str {
-    match class {
-        UpstreamErrorClass::RateLimited => "the upstream provider is rate limiting requests",
-        UpstreamErrorClass::Auth => "the gateway could not authenticate with the upstream provider",
-        UpstreamErrorClass::PaymentRequired => {
-            "the upstream provider refused the request for billing reasons"
-        }
-        UpstreamErrorClass::NotFound => {
-            "the upstream provider does not know the requested model or resource"
-        }
-        UpstreamErrorClass::Timeout => "the upstream provider did not answer in time",
-        UpstreamErrorClass::ContextWindow => "the request exceeds the context window of the model",
-        UpstreamErrorClass::ContentPolicy => {
-            "the request was refused by the content policy of the upstream provider"
-        }
-        UpstreamErrorClass::BadRequest => "the upstream provider rejected the request",
-        UpstreamErrorClass::Server => "the upstream provider failed to process the request",
-        UpstreamErrorClass::Overloaded => "the upstream provider is overloaded",
-        UpstreamErrorClass::Connection => "the upstream provider could not be reached",
     }
 }
 
@@ -478,7 +387,7 @@ fn body(error: &AppError, protocol: ErrorProtocol, status: StatusCode, code: &st
         Kind::of(error, status),
         &Fields {
             code: &code,
-            message: &message(error),
+            message: &error.client_message(),
             param: param(error),
             extras: extras(error),
         },

@@ -1278,6 +1278,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     ) {
         let svc = &*self.svc;
         let (id, team) = (run.queued.id, run.queued.team);
+        let request_id = f.request_id;
         f.cancel = run.registration.execution().token();
         f.keepalive = None;
         let recorder = svc.responses.recorder(team, id);
@@ -1304,7 +1305,15 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 code: "gateway_error".to_owned(),
                 message: "the background call produced no stream".to_owned(),
             }),
-            Err(error) => Some(failed_close(&error)),
+            Err(error) => {
+                tracing::error!(
+                    event = "background_call_failed",
+                    response = %id,
+                    request = %request_id,
+                    %error
+                );
+                Some(failed_close(&error))
+            }
         };
         self.end_unsettled(id, run.registration.execution().stop(), failure)
             .await;
@@ -1346,6 +1355,6 @@ fn failed_close(error: &AppError) -> Close {
     };
     Close::Failed {
         code: code.to_owned(),
-        message: error.to_string(),
+        message: error.client_message(),
     }
 }
