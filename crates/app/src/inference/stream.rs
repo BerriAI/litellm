@@ -273,6 +273,12 @@ impl ErrorFields {
             | AppError::InvalidRequest { .. }
             | AppError::Admission(_)
             | AppError::ModelNotFound
+            | AppError::NotFound
+            | AppError::ResourceNotReady
+            | AppError::JobNotCancellable
+            | AppError::BackgroundRequiresStore
+            | AppError::UnsupportedMediaType
+            | AppError::ConversationNotSupported
             | AppError::ModelUnavailable { .. }
             | AppError::Routing(_)
             | AppError::Cancelled
@@ -987,7 +993,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// Keeps back the closing event of a stream whose Response is stored: it goes out after the
     /// resource has committed, with the settlement.
     fn withhold(run: &mut Run<E>, chunks: Vec<E::Chunk>) -> Vec<E::Chunk> {
-        if !run.f.meta.as_ref().is_some_and(|meta| meta.store.is_some()) {
+        if !run.f.meta.as_ref().is_some_and(|meta| meta.persists()) {
             return chunks;
         }
         let (closing, rest): (Vec<_>, Vec<_>) = chunks
@@ -1017,7 +1023,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 .f
                 .meta
                 .as_ref()
-                .filter(|meta| meta.store.is_some())
+                .filter(|meta| meta.persists())
                 .and_then(|_| E::output_item(&chunk));
             let name = E::event_name(&chunk);
             let data =
@@ -1201,7 +1207,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             frames: Vec::new(),
             error,
         };
-        let Some(meta) = run.f.meta.clone().filter(|meta| meta.store.is_some()) else {
+        let Some(meta) = run.f.meta.clone().filter(|meta| meta.persists()) else {
             return nothing(None);
         };
         let held = run.held.take();

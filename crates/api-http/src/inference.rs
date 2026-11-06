@@ -578,7 +578,7 @@ async fn arrive<A: ApiAuthentication + 'static>(
 /// Runs `work` on the service's task tracker, apart from the request: a client that leaves
 /// drops the handler's future and cancels the call through its token, but the call itself still
 /// settles, and shutdown waits for it.
-async fn detached<T: Send + 'static>(
+pub(crate) async fn detached<T: Send + 'static>(
     tasks: &TaskTracker,
     work: impl Future<Output = T> + Send + 'static,
 ) -> Result<T, AppError> {
@@ -619,6 +619,13 @@ async fn call<E: CallEndpoint, A: ApiAuthentication + 'static>(
     }
 }
 
+/// What a counting route counts.
+#[derive(Clone, Copy)]
+enum CountKind {
+    Messages,
+    ResponsesInput,
+}
+
 /// `POST /v1/messages/count_tokens`: counted in the request rate, never billed.
 async fn count_tokens<A: ApiAuthentication + 'static>(
     State(http): State<Arc<Http<A>>>,
@@ -628,9 +635,31 @@ async fn count_tokens<A: ApiAuthentication + 'static>(
         pattern: COUNT_TOKENS_PATH,
         protocol: ErrorProtocol::Anthropic,
     };
+    serve_count(http, req, route, CountKind::Messages).await
+}
+
+/// `POST /v1/responses/input_tokens`, counted like `count_tokens`.
+pub(crate) fn input_tokens_route<A: ApiAuthentication + 'static>(
+    pattern: &'static str,
+) -> MethodRouter<Arc<Http<A>>> {
+    let route = Route {
+        pattern,
+        protocol: ErrorProtocol::OpenAi,
+    };
+    post(move |State(http): State<Arc<Http<A>>>, req: Request| {
+        serve_count(http, req, route, CountKind::ResponsesInput)
+    })
+}
+
+async fn serve_count<A: ApiAuthentication + 'static>(
+    http: Arc<Http<A>>,
+    req: Request,
+    route: Route,
+    kind: CountKind,
+) -> Response {
     let (parts, body) = req.into_parts();
     traced(&http, &parts.headers, route.pattern, |entry| {
-        count::<A>(&http, entry, route, &parts, body)
+        count::<A>(&http, entry, route, kind, &parts, body)
     })
     .await
 }
@@ -639,6 +668,7 @@ async fn count<A: ApiAuthentication + 'static>(
     http: &Arc<Http<A>>,
     entry: Arc<Entry>,
     route: Route,
+    kind: CountKind,
     parts: &Parts,
     body: Body,
 ) -> Response {
@@ -653,7 +683,10 @@ async fn count<A: ApiAuthentication + 'static>(
     let counting = CountTokens::new(Arc::clone(&http.svc));
     let drain = Arc::clone(&http.edge.drain);
     let finished = detached(&http.svc.tasks, async move {
-        let result = counting.run(inbound).await;
+        let result = match kind {
+            CountKind::Messages => counting.run(inbound).await,
+            CountKind::ResponsesInput => counting.run_input(inbound).await,
+        };
         drain.tally(result.as_ref().err());
         let _in_flight = in_flight;
         result
@@ -661,13 +694,20 @@ async fn count<A: ApiAuthentication + 'static>(
     .await;
     drop(client_gone.disarm());
     match finished {
-        Ok(Ok(counted)) => counted_response(&counted, route.protocol),
+        Ok(Ok(counted)) => counted_response(&counted, route.protocol, kind),
         Ok(Err(error)) | Err(error) => fail(&error, route.protocol),
     }
 }
 
-fn counted_response(counted: &Counted, protocol: ErrorProtocol) -> Response {
-    let Ok(bytes) = serde_json::to_vec(&counted.response) else {
+fn counted_response(counted: &Counted, protocol: ErrorProtocol, kind: CountKind) -> Response {
+    let encoded = match kind {
+        CountKind::Messages => serde_json::to_vec(&counted.response),
+        CountKind::ResponsesInput => serde_json::to_vec(&json!({
+            "object": "response.input_tokens",
+            "input_tokens": counted.response.input_tokens,
+        })),
+    };
+    let Ok(bytes) = encoded else {
         return fail(&AppError::Internal("response encoding"), protocol);
     };
     let mut headers = ratelimit_headers(&counted.ratelimit);

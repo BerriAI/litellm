@@ -23,6 +23,20 @@ pub enum AppError {
     Admission(#[from] AdmissionFailure),
     #[error("model not found")]
     ModelNotFound,
+    /// A resource that does not exist for this caller. Missing, foreign, deleted and expired are one
+    /// answer, so the existence of an id never leaks (§6.5).
+    #[error("not found")]
+    NotFound,
+    #[error("the resource is not ready")]
+    ResourceNotReady,
+    #[error("the job cannot be cancelled in its current state")]
+    JobNotCancellable,
+    #[error("background mode requires response storage")]
+    BackgroundRequiresStore,
+    #[error("the file type is not supported")]
+    UnsupportedMediaType,
+    #[error("the model does not support provider-stored conversations")]
+    ConversationNotSupported,
     /// The resolved group's stored settings do not load (E-T9-1).
     #[error("model group {group} is unavailable")]
     ModelUnavailable { group: ModelGroupId },
@@ -82,6 +96,12 @@ impl AppError {
             AppError::Control(_)
             | AppError::InvalidRequest { .. }
             | AppError::ModelNotFound
+            | AppError::NotFound
+            | AppError::ResourceNotReady
+            | AppError::JobNotCancellable
+            | AppError::BackgroundRequiresStore
+            | AppError::UnsupportedMediaType
+            | AppError::ConversationNotSupported
             | AppError::Bridge(_)
             | AppError::Cancelled
             | AppError::PayloadTooLarge { .. }

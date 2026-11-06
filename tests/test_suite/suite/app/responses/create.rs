@@ -145,7 +145,7 @@ async fn team_force_false_overrides_sdk_default_store_true() {
     .await;
 }
 
-fn answered(status: &str, extra: Value) -> Value {
+pub(super) fn answered(status: &str, extra: Value) -> Value {
     let mut body = StubResp::answer("partial text");
     body["status"] = json!(status);
     if let (Some(target), Some(fields)) = (body.as_object_mut(), extra.as_object()) {

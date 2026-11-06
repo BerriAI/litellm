@@ -321,7 +321,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             req: prepared,
             meta,
             continuity: replayed,
-        } = E::prepare(svc, &principal, req).await?;
+            needs,
+        } = E::prepare(svc, &principal, row.id, req).await?;
         req = prepared;
         let continuity = continuity.or(replayed);
         let price = price_version(&snapshot)?;
@@ -359,6 +360,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             identities: identities::<E>(&req, &controls),
             routing: RoutingControls {
                 deployment_id: controls.deployment_id,
+                needs,
             },
             requested_name: row.name.clone(),
             input: InputTokens {

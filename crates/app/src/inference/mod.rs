@@ -4,6 +4,7 @@
 
 mod attempt;
 mod chat;
+mod compact;
 mod completions;
 mod continuation;
 mod continuity;
@@ -29,7 +30,7 @@ use futures_util::future::BoxFuture;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::headers::RateLimitHeaders;
 use litellm_domain::controls::MockControls;
-use litellm_domain::ids::{DeploymentId, RequestId};
+use litellm_domain::ids::{DeploymentId, ModelGroupId, RequestId};
 use litellm_domain::money::Money;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::commit::EventKind;
@@ -48,6 +49,7 @@ use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 
 pub use chat::ChatEndpoint;
+pub use compact::CompactEndpoint;
 pub use completions::CompletionsEndpoint;
 pub use continuation::{Carried, Identity, Join, Seam, SeamOutput};
 pub use embeddings::{
@@ -57,7 +59,8 @@ pub use embeddings::{
 pub use messages::MessagesEndpoint;
 pub use pipeline::CallPipeline;
 pub use responses::{
-    Echo, ParentLink, Prepared, PreparedMeta, ResponsesEndpoint, StoreTarget, Terminal,
+    ConversationUse, Echo, ParentLink, Prepared, PreparedMeta, ResponsesEndpoint, StoreTarget,
+    Terminal,
 };
 pub use services::{
     BoundedCache, CallAdmission, CallCache, CapabilitySource, CredentialResolver, PipelineServices,
@@ -159,6 +162,7 @@ pub trait CallEndpoint: Send + Sync + 'static {
     fn prepare<'a, A: ApiAuthentication + 'static>(
         _svc: &'a PipelineServices<A>,
         _p: &'a Principal,
+        _group: ModelGroupId,
         req: Self::Req,
     ) -> BoxFuture<'a, Result<Prepared<Self::Req>, AppError>> {
         Box::pin(std::future::ready(Ok(Prepared::unchanged(req))))

@@ -3,12 +3,13 @@ use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use litellm_domain::authz::{Role, RoleGrant, RoleScope};
-use litellm_domain::ids::{ModelGroupId, OrgId, ResponseId, TeamId, UserId};
+use litellm_domain::ids::{InstanceId, ModelGroupId, OrgId, ResponseId, TeamId, UserId};
 use litellm_domain::responses::{ItemHash, Owner, ResponseProtocol, Viewer};
 use litellm_domain::state::response::ResponseState;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::pools::{PgPools, PoolsConfig};
 use litellm_infra_postgres::responses::PgResponseRepo;
+use litellm_ports::jobs::{JobError, JobName, LeaderEpoch, LeaderLease};
 use litellm_ports::responses::{
     DeleteOutcome, PersistOutcome, ResponseRecord, ResponseRepo, ResponseStoreError, SealedBytes,
 };
@@ -147,6 +148,18 @@ impl Harness {
 
 fn new_id() -> ResponseId {
     ResponseId::from_ulid(Ulid::new())
+}
+
+const JOB: JobName = JobName("responses_cleanup");
+
+/// A lease for a job that was never elected, so its epoch is the 0 the fence expects.
+fn lease() -> LeaderLease {
+    LeaderLease {
+        job: JOB,
+        epoch: LeaderEpoch(0),
+        instance: InstanceId::new(Ulid::new()),
+        last_started: None,
+    }
 }
 
 fn now() -> Timestamp {
@@ -597,9 +610,9 @@ async fn sweep_expired_removes_only_deleted_or_expired_terminal_rows() {
         let queued = new_id();
         h.insert_background(&queued, h.b, "queued", -5).await;
 
-        assert_eq!(h.repo.sweep_expired(2, now()).await.unwrap(), 2);
-        assert_eq!(h.repo.sweep_expired(100, now()).await.unwrap(), 1);
-        assert_eq!(h.repo.sweep_expired(100, now()).await.unwrap(), 0);
+        assert_eq!(h.repo.sweep_expired(&lease(), 2, now()).await.unwrap(), 2);
+        assert_eq!(h.repo.sweep_expired(&lease(), 100, now()).await.unwrap(), 1);
+        assert_eq!(h.repo.sweep_expired(&lease(), 100, now()).await.unwrap(), 0);
 
         let kept: BTreeSet<String> = [live.id, generating, queued]
             .iter()
@@ -672,9 +685,24 @@ async fn sweep_keeps_items_referenced_by_live_response() {
         .await
         .unwrap();
 
-        assert_eq!(h.repo.sweep_items(2, GRACE, now()).await.unwrap(), 2);
-        assert_eq!(h.repo.sweep_items(100, GRACE, now()).await.unwrap(), 2);
-        assert_eq!(h.repo.sweep_items(100, GRACE, now()).await.unwrap(), 0);
+        assert_eq!(
+            h.repo.sweep_items(&lease(), 2, GRACE, now()).await.unwrap(),
+            2
+        );
+        assert_eq!(
+            h.repo
+                .sweep_items(&lease(), 100, GRACE, now())
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            h.repo
+                .sweep_items(&lease(), 100, GRACE, now())
+                .await
+                .unwrap(),
+            0
+        );
 
         let key = |t: FixtureIds, i: &(ItemHash, SealedBytes)| (t.team, i.0.to_string());
         let kept: BTreeSet<(Ulid, String)> = [
@@ -712,7 +740,13 @@ async fn sweep_keeps_items_inside_grace() {
             .await
             .unwrap();
 
-        assert_eq!(h.repo.sweep_items(100, GRACE, now()).await.unwrap(), 1);
+        assert_eq!(
+            h.repo
+                .sweep_items(&lease(), 100, GRACE, now())
+                .await
+                .unwrap(),
+            1
+        );
         let remaining: BTreeSet<(Ulid, String)> =
             [(h.a.team, fresh.0.to_string())].into_iter().collect();
         assert_eq!(h.stored_items().await, remaining);
@@ -720,7 +754,7 @@ async fn sweep_keeps_items_inside_grace() {
         let past_grace = later(1);
         assert_eq!(
             h.repo
-                .sweep_items(100, Duration::ZERO, past_grace)
+                .sweep_items(&lease(), 100, Duration::ZERO, past_grace)
                 .await
                 .unwrap(),
             1
@@ -756,9 +790,15 @@ async fn delete_terminal_events_leaves_events_of_generating_responses() {
             }
         }
 
-        assert_eq!(h.repo.delete_terminal_events(2).await.unwrap(), 2);
-        assert_eq!(h.repo.delete_terminal_events(100).await.unwrap(), 1);
-        assert_eq!(h.repo.delete_terminal_events(100).await.unwrap(), 0);
+        assert_eq!(h.repo.delete_terminal_events(&lease(), 2).await.unwrap(), 2);
+        assert_eq!(
+            h.repo.delete_terminal_events(&lease(), 100).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            h.repo.delete_terminal_events(&lease(), 100).await.unwrap(),
+            0
+        );
 
         let left = sqlx::query!("SELECT response_id FROM response_events")
             .fetch_all(&h.pool)
@@ -766,6 +806,130 @@ async fn delete_terminal_events_leaves_events_of_generating_responses() {
             .unwrap();
         assert_eq!(left.len(), 3);
         assert!(left.iter().all(|r| r.response_id == generating.to_string()));
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn sweeps_are_fenced_by_the_leader_epoch() {
+    bounded(async {
+        let h = harness("resp_sweep_fenced").await;
+        let mut expired = h.record(h.a, ResponseState::Completed);
+        expired.expires_at = later(-1);
+        h.repo.persist_terminal(&expired).await.unwrap();
+        let orphan = item("fenced orphan");
+        h.repo
+            .insert_items(TeamId::new(h.a.team), std::slice::from_ref(&orphan))
+            .await
+            .unwrap();
+        h.age_items().await;
+        let finished = h.record(h.a, ResponseState::Failed);
+        h.repo.persist_terminal(&finished).await.unwrap();
+        sqlx::query!(
+            "INSERT INTO response_events (response_id, seq, event_type, payload_enc) \
+             VALUES ($1, 0, 'response.created', $2)",
+            finished.id.to_string(),
+            &[0u8][..]
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        sqlx::query!(
+            "INSERT INTO job_runs (job_name, leader_epoch) VALUES ($1, 3)",
+            JOB.0
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+        let stale = LeaderLease {
+            epoch: LeaderEpoch(2),
+            ..lease()
+        };
+        let fenced = |result: Result<usize, ResponseStoreError>| {
+            matches!(
+                result,
+                Err(ResponseStoreError::Fenced(JobError::Fenced { .. }))
+            )
+        };
+        assert!(fenced(h.repo.sweep_expired(&stale, 10, now()).await));
+        assert!(fenced(h.repo.sweep_items(&stale, 10, GRACE, now()).await));
+        assert!(fenced(h.repo.delete_terminal_events(&stale, 10).await));
+        assert_eq!(
+            h.response_ids().await.len(),
+            2,
+            "a deposed leader deleted a row"
+        );
+        assert_eq!(
+            h.stored_items().await.len(),
+            1,
+            "a deposed leader deleted an item"
+        );
+        let events = sqlx::query!(r#"SELECT count(*) AS "n!" FROM response_events"#)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+        assert_eq!(events.n, 1, "a deposed leader deleted an event");
+
+        let current = LeaderLease {
+            epoch: LeaderEpoch(3),
+            ..lease()
+        };
+        assert_eq!(h.repo.sweep_expired(&current, 10, now()).await.unwrap(), 1);
+        assert_eq!(
+            h.repo
+                .sweep_items(&current, 10, GRACE, now())
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            h.repo.delete_terminal_events(&current, 10).await.unwrap(),
+            1
+        );
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn storing_an_item_again_renews_its_grace() {
+    bounded(async {
+        let h = harness("resp_item_touch").await;
+        let team = TeamId::new(h.a.team);
+        let reused = item("stored by an earlier response");
+        let abandoned = item("stored and abandoned");
+        h.repo
+            .insert_items(team, &[reused.clone(), abandoned.clone()])
+            .await
+            .unwrap();
+        h.age_items().await;
+
+        assert_eq!(
+            h.repo
+                .insert_items(team, std::slice::from_ref(&reused))
+                .await
+                .unwrap(),
+            0,
+            "the item was already stored"
+        );
+        assert_eq!(
+            h.repo
+                .sweep_items(&lease(), 10, GRACE, now())
+                .await
+                .unwrap(),
+            1
+        );
+        let kept: BTreeSet<(Ulid, String)> =
+            [(h.a.team, reused.0.to_string())].into_iter().collect();
+        assert_eq!(
+            h.stored_items().await,
+            kept,
+            "an item a request has just stored again was swept before its resource committed"
+        );
         h.close().await;
     })
     .await;
