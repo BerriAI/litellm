@@ -75,6 +75,15 @@ pub enum BlockStatus {
 }
 
 impl BlockStatus {
+    /// A driver may ask for any status; only 403 and 422 are honoured, everything else is 400.
+    pub fn from_driver(status: u16) -> BlockStatus {
+        match status {
+            403 => BlockStatus::Forbidden,
+            422 => BlockStatus::Unprocessable,
+            _ => BlockStatus::BadRequest,
+        }
+    }
+
     pub fn code(self) -> u16 {
         match self {
             BlockStatus::BadRequest => 400,

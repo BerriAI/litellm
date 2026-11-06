@@ -693,6 +693,11 @@ fn variants_are_enumerated(e: &AppError) {
         | AppError::EdgeRateLimited { .. }
         | AppError::LimiterUnavailable
         | AppError::ShuttingDown
+        | AppError::GuardrailBlocked(_)
+        | AppError::GuardrailPipelineBlocked(_)
+        | AppError::GuardrailUnavailable { .. }
+        | AppError::GuardrailProtocolUnsupported(_)
+        | AppError::GuardrailModificationForbidden
         | AppError::Internal(_) => {}
     }
 }

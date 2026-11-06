@@ -2,12 +2,16 @@
 //! `api-http` (plan Task 24); this type only says what went wrong.
 
 use litellm_domain::controls::ControlError;
+use litellm_domain::guardrails::block::GuardrailBlocked;
+use litellm_domain::guardrails::failure::GuardrailUnavailable;
 use litellm_domain::ids::ModelGroupId;
 use litellm_ports::provider::{Protocol, UpstreamError};
 
 use crate::admission::AdmissionFailure;
 use crate::auth::AuthError;
 use crate::bridge::BridgeError;
+use crate::guardrails::errors::PipelineBlocked;
+use crate::guardrails::view::GuardrailProtocolUnsupported;
 use crate::plugins::PluginRejection;
 use crate::router::RouterError;
 
@@ -70,6 +74,23 @@ pub enum AppError {
     /// The instance is draining and takes no new inference work (503).
     #[error("the instance is shutting down")]
     ShuttingDown,
+    /// A guardrail refused the request or the response (§8.20.6).
+    #[error(transparent)]
+    GuardrailBlocked(Box<GuardrailBlocked>),
+    /// A guardrail pipeline refused the request (§8.20.6).
+    #[error(transparent)]
+    GuardrailPipelineBlocked(Box<PipelineBlocked>),
+    /// A fail-closed guardrail could not give a verdict; `retry_after` is the time the circuit
+    /// breaker has left (§8.20.4).
+    #[error("a guardrail is unavailable")]
+    GuardrailUnavailable {
+        cause: GuardrailUnavailable,
+        retry_after: Option<std::time::Duration>,
+    },
+    #[error(transparent)]
+    GuardrailProtocolUnsupported(#[from] GuardrailProtocolUnsupported),
+    #[error("the team may not modify guardrails")]
+    GuardrailModificationForbidden,
     #[error("internal error: {0}")]
     Internal(&'static str),
 }
@@ -86,7 +107,11 @@ impl AppError {
             | AppError::Cancelled
             | AppError::PayloadTooLarge { .. }
             | AppError::BodyTimeout
-            | AppError::EdgeRateLimited { .. } => true,
+            | AppError::EdgeRateLimited { .. }
+            | AppError::GuardrailBlocked(_)
+            | AppError::GuardrailPipelineBlocked(_)
+            | AppError::GuardrailProtocolUnsupported(_)
+            | AppError::GuardrailModificationForbidden => true,
             AppError::Auth(error) => match error {
                 AuthError::Unauthenticated
                 | AuthError::Throttled { .. }
@@ -121,6 +146,7 @@ impl AppError {
             | AppError::BridgeUnavailable { .. }
             | AppError::LimiterUnavailable
             | AppError::ShuttingDown
+            | AppError::GuardrailUnavailable { .. }
             | AppError::Internal(_) => false,
         }
     }
