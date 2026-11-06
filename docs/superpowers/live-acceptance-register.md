@@ -272,3 +272,9 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 | 运行期实际清单 | `dist/test_suite/skipped.tsv`，每个测试进程首次使用时截断，只反映最近一次运行 |
 
 用户提供凭据时，沿用既有约定：只放 git 排除的 `test-env.local.sh`，不进入对话、提交与日志。
+
+## 8. P4 Task 7 登记
+
+| 用例 | 变量 | 状态 |
+|---|---|---|
+| `e2e::p4_responses_live::create_continue_openai` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_RESPONSES_MODEL` | 缺变量时 skip 并写入 `skipped.tsv`。变量齐备时用例会失败并指出 OpenAI Responses 适配器（Task 21b）与服务端装配（Task 27）尚未接线，验收行保持"实现中" |

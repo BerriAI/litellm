@@ -36,6 +36,7 @@ use crate::config::SnapshotHandle;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::plugins::PluginBinding;
+use crate::responses::ResponsesService;
 use crate::router::Router;
 
 /// Public tokenizers by `Capabilities::tokenizer` name.
@@ -216,6 +217,8 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub rng: Arc<dyn RandomDraw>,
     pub capabilities: Arc<dyn CapabilitySource>,
     pub credentials: Arc<dyn CredentialResolver>,
+    /// The stored Responses of the Responses endpoint (§8.15).
+    pub responses: ResponsesService,
     pub cfg: InferenceConfig,
     /// Where the tasks that outlive a request run (the settlement of a stream, a call whose client
     /// left), so that shutdown can wait for them.

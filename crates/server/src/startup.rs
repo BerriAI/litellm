@@ -48,6 +48,7 @@ use litellm_app::ops::{
     HeartbeatCleanupJob, HeartbeatLoop, PgHealthFeed, PgHealthReceiver, PgHealthSender,
     PostgresHealth, Readiness, ReadinessConfig, ReadinessHandle, ReadinessWriter, RedisHealth,
 };
+use litellm_app::responses::{ResponsesConfig, ResponsesService, StoredResponses};
 use litellm_app::router::Router as CallRouter;
 use litellm_app::router::health::HealthView;
 use litellm_app::secrets::kek::KekRewrapJob;
@@ -75,6 +76,7 @@ use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_postgres::partitions::{PartitionedTable, PgPartitionMaintenance};
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::pricing::PgPricingRepo;
+use litellm_infra_postgres::responses::PgResponseRepo;
 use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
 use litellm_infra_postgres::seed::PgSeedRepo;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
@@ -663,18 +665,25 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         Arc::clone(&clock),
         Arc::clone(&rng),
     ));
-    let sealer = TeamSealer::new(
+    let team_sealer = Arc::new(TeamSealer::new(
         Arc::clone(&secrets.keyring),
         PgTeamDekRepo::new(pools),
         snapshot.clone(),
         TEAM_DEK_TTL,
         TEAM_DEK_CAPACITY,
-    );
+    ));
+    let responses = ResponsesService {
+        store: Arc::new(StoredResponses::new(
+            PgResponseRepo::new(pools),
+            Arc::clone(&team_sealer),
+        )),
+        cfg: ResponsesConfig::default(),
+    };
     let cache = BoundedCache::new(
         ResponseCache::new(
             Arc::new(MemoryCache::new(cfg.cache.l1_capacity_bytes.get())),
             Arc::new(RedisCache::new(redis.clone(), keys.clone())),
-            Arc::new(sealer),
+            team_sealer,
             snapshot.clone(),
             Arc::clone(&clock),
             Arc::new(RetentionNotRecorded),
@@ -733,6 +742,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         rng,
         capabilities: Arc::new(capabilities),
         credentials,
+        responses,
         cfg: cfg
             .inference
             .inference_config(ESTIMATE_TOKENIZER, PLUGIN_POLICY_VERSION),

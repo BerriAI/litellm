@@ -1088,3 +1088,25 @@ fn a_backlog_block_does_not_describe_the_billing_state() {
         }
     }
 }
+
+#[test]
+fn previous_response_errors_name_their_param_and_never_the_cause() {
+    for (failure, status, code) in [
+        (
+            AdmissionFailure::PreviousResponseNotFound,
+            404,
+            "previous_response_not_found",
+        ),
+        (
+            AdmissionFailure::PreviousResponseNotCompleted,
+            400,
+            "previous_response_not_completed",
+        ),
+    ] {
+        let (got, _, body) = render(&AppError::Admission(failure), ErrorProtocol::OpenAi);
+        assert_eq!(got.as_u16(), status);
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], code);
+        assert_eq!(body["error"]["param"], "previous_response_id");
+    }
+}

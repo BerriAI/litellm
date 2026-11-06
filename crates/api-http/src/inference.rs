@@ -210,6 +210,7 @@ pub fn router<A: ApiAuthentication + 'static>(
         .route(MODELS_PATH, get(list_models::<A>))
         .route("/v1/models/{*id}", get(get_model::<A>))
         .route(EVENT_LOGGING_PATH, post(event_logging::<A>))
+        .merge(crate::responses::routes::<A>())
         .merge(inference_health::<A>())
         .with_state(http)
 }
@@ -220,7 +221,7 @@ struct Route {
     protocol: ErrorProtocol,
 }
 
-fn call_route<E: CallEndpoint, A: ApiAuthentication + 'static>(
+pub(crate) fn call_route<E: CallEndpoint, A: ApiAuthentication + 'static>(
     protocol: ErrorProtocol,
     pattern: &'static str,
 ) -> MethodRouter<Arc<Http<A>>> {

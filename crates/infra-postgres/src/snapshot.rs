@@ -378,8 +378,8 @@ async fn fetch_teams(
 ) -> Result<BTreeMap<OrgId, Vec<TeamRow>>, SnapshotError> {
     let rows = sqlx::query!(
         "SELECT id, org_id, name, limit_policy, version, allowed_models, model_aliases, blocked, \
-         allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, is_system \
-         FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
+         allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, store_policy, \
+         is_system FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
         org_ids
     )
     .fetch_all(conn)
@@ -402,6 +402,11 @@ async fn fetch_teams(
             end_user_sources: end_user_sources(r.id, &r.end_user_sources)?,
             priority_class: r.priority_class,
             ptu_share: r.ptu_share,
+            store_policy: r
+                .store_policy
+                .map(|value| json("teams", r.id, "store_policy", value))
+                .transpose()?
+                .unwrap_or_default(),
             is_system: r.is_system,
         });
     }

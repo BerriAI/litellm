@@ -39,7 +39,8 @@ use litellm_domain::authz::{
     AuthMethod, Caller, KeyScope, Role, RoleGrant, RoleScope, Subject, membership_coverage,
 };
 use litellm_domain::ids::{
-    ApiKeyId, EventId, MembershipId, ModelGroupId, OrgId, ProjectId, TeamId, UserId,
+    ApiKeyId, EventId, MembershipId, ModelGroupId, OrgId, ProjectId, ServiceAccountId, TeamId,
+    UserId,
 };
 use litellm_domain::keys::{KeyHash, KeyPrefix, ParsedKey, hash_matches, hash_token, parse_key};
 use litellm_domain::license::feature::FeatureId;
@@ -85,6 +86,8 @@ pub struct Principal {
     pub project: Option<ProjectId>,
     /// The owner user; `None` for a ServiceAccount key.
     pub user: Option<UserId>,
+    /// The owner ServiceAccount; `None` for a user's key and for a caller without a key.
+    pub service_account: Option<ServiceAccountId>,
     /// The owner's most specific membership covering the key (its limits are the membership
     /// scope); `None` for a ServiceAccount key.
     pub membership: Option<MembershipId>,
@@ -648,11 +651,15 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
         .map(|found| found.ok_or(AuthError::NotReady))
         .transpose()?;
     let models = ModelNames::new(snap, org, key.team, key.project);
-    let (user, membership) = match &record.owner {
+    let (user, service_account, membership) = match &record.owner {
         OwnerRecord::User {
             id, memberships, ..
-        } => (Some(*id), covering(memberships, key.team, key.project)),
-        OwnerRecord::ServiceAccount { .. } => (None, None),
+        } => (
+            Some(*id),
+            None,
+            covering(memberships, key.team, key.project),
+        ),
+        OwnerRecord::ServiceAccount { id, .. } => (None, Some(*id), None),
     };
     let facts = PrincipalFacts {
         // The key-level budget accounts and rate-limit counters belong to the key's lineage, so
@@ -711,6 +718,7 @@ fn assemble(record: &PrincipalRecord, snap: &Snapshot) -> Result<Principal, Auth
         team: key.team,
         project: key.project,
         user,
+        service_account,
         membership: membership.map(|m| m.id),
         scopes: key.scopes.clone(),
         key_admission: KeyAdmission {
