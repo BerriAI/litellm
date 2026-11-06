@@ -14,7 +14,9 @@ use litellm_domain::identity::jwt::{
 };
 use litellm_domain::identity::provider::JwtConfig;
 use litellm_infra_http::{HttpClients, UrlPolicy};
-use litellm_ports::identity::{JwksSource, ProviderRow, UnverifiedJwt, VerifiedJwt};
+use litellm_ports::identity::{
+    IdpError, JwksSource, JwtProbe, ProviderRow, UnverifiedJwt, VerifiedJwt,
+};
 use litellm_util::secret::SecretValue;
 use serde_json::{Map, Value};
 
@@ -84,6 +86,18 @@ impl JwtVerifier {
                 },
             ),
         }
+    }
+}
+
+impl JwtProbe for JwtVerifier {
+    async fn refresh_jwks(&self, p: &ProviderRow, cfg: &JwtConfig) -> Result<(), IdpError> {
+        self.jwks
+            .refresh(p, &cfg.jwks_uri, Timestamp::now())
+            .await
+            .map_err(|error| match error {
+                KeysError::Policy => IdpError::PolicyViolation,
+                KeysError::UnknownKid | KeysError::Unavailable => IdpError::Jwks,
+            })
     }
 }
 

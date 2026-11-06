@@ -48,6 +48,7 @@ fn family(kind: FlowKind) -> &'static str {
         FlowKind::Oidc => "oidc",
         FlowKind::SamlRequest => "saml_req",
         FlowKind::LoginCode => "login_code",
+        FlowKind::OidcDebug => "oidc_debug",
     }
 }
 

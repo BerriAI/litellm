@@ -21,7 +21,7 @@ use axum::http::{HeaderMap, Request, StatusCode, header};
 use futures_util::StreamExt;
 use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::inbound::{InboundConfig, Plane, apply};
-use litellm_api_http::inference::{EVENT_LOGGING_MAX_BYTES, Edge, router};
+use litellm_api_http::inference::{AuthHeaderNames, EVENT_LOGGING_MAX_BYTES, Edge, router};
 use litellm_api_http::ops::DrainState;
 use litellm_app::SystemClock;
 use litellm_app::inference::models::Models;
@@ -51,6 +51,18 @@ use crate::support::bounded;
 
 const PRICED_MODEL: &str = "gpt-4o";
 const MAX_BODY: usize = 33_554_432;
+
+struct NoAuthHeaders;
+
+impl AuthHeaderNames for NoAuthHeaders {
+    fn identity(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn webhook(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)), 40_000);
 const CHAT: &str = "/v1/chat/completions";
 const MIB: usize = 1_048_576;
@@ -86,8 +98,7 @@ pub(super) fn edge(
             cidrs: Vec::new(),
             xff_hops: 1,
         },
-        identity_header_names: Vec::new(),
-        webhook_header_names: Vec::new(),
+        auth_headers: Arc::new(NoAuthHeaders),
         max_body_bytes: MAX_BODY,
         body_idle_timeout: Duration::from_secs(30),
         body_read_timeout: Duration::from_secs(120),

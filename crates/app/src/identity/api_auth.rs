@@ -35,8 +35,8 @@ use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::CredentialRow;
 use litellm_ports::credentials::CredentialRepo;
 use litellm_ports::identity::{
-    AuthWebhookClient, ClientCertificate, IdentityAlerts, IdentityRepo, IdpError, ProviderRow,
-    WebhookCredentials,
+    AuthWebhookClient, ClientCertificate, IdentityAlerts, IdentityRepo, IdpError, OidcCredentials,
+    ProviderRow, SamlCredentials, SpKeypair, SpKeys, WebhookCredentials,
 };
 use litellm_ports::limits::RateLimiter;
 use litellm_ports::secrets::{Envelope, SecretResolver};
@@ -427,6 +427,25 @@ impl<
     }
 }
 
+/// One authenticator, shared by the inference pipeline and the management API.
+impl<A: ApiAuthentication> ApiAuthentication for Arc<A> {
+    fn authenticate_inference(
+        &self,
+        creds: Option<&Credentials>,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<Arc<Principal>, AuthError>> + Send {
+        (**self).authenticate_inference(creds, ctx)
+    }
+
+    fn authenticate_admin(
+        &self,
+        creds: Option<&Credentials>,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<Actor, AuthError>> + Send {
+        (**self).authenticate_admin(creds, ctx)
+    }
+}
+
 fn ip_reason(layer: DeniedLayer) -> &'static str {
     match layer {
         DeniedLayer::Platform => "ip_not_allowed_platform",
@@ -734,22 +753,24 @@ impl<R: IdentityRepo, W: AuthWebhookClient, A: IdentityAlerts, C: Clock, G: IdGe
     }
 }
 
-/// [`WebhookCredentials`] over the credential service: the provider's `credential_id` holds the
-/// signing secret and `aux_credential_id` the optional mTLS identity. Webhook providers are
-/// platform-level, so both credentials are read from the snapshot's global scope.
-pub struct CredentialWebhookSecrets<R: CredentialRepo, E: Envelope, S: SecretResolver> {
+/// The secrets of an identity provider, opened through the credential service from the
+/// configuration snapshot (the provider's own organization scope, or the global one): the
+/// signing secret of a webhook, the client secret of an OIDC or introspection provider (all in
+/// `credential_id`), the optional mTLS identity of a webhook and the SP keypairs of a SAML
+/// provider (`credential_id` signs, `aux_credential_id` is published ahead of a rotation).
+pub struct ProviderSecrets<R: CredentialRepo, E: Envelope, S: SecretResolver> {
     service: Arc<CredentialService<R, E>>,
     resolver: S,
     snapshot: SnapshotHandle,
 }
 
-impl<R: CredentialRepo, E: Envelope, S: SecretResolver> CredentialWebhookSecrets<R, E, S> {
+impl<R: CredentialRepo, E: Envelope, S: SecretResolver> ProviderSecrets<R, E, S> {
     pub fn new(
         service: Arc<CredentialService<R, E>>,
         resolver: S,
         snapshot: SnapshotHandle,
-    ) -> CredentialWebhookSecrets<R, E, S> {
-        CredentialWebhookSecrets {
+    ) -> ProviderSecrets<R, E, S> {
+        ProviderSecrets {
             service,
             resolver,
             snapshot,
@@ -765,17 +786,19 @@ impl<R: CredentialRepo, E: Envelope, S: SecretResolver> CredentialWebhookSecrets
             return Ok(None);
         };
         let snap = self.snapshot.load();
-        let row: &CredentialRow = snap
-            .global
-            .credentials
-            .iter()
-            .find(|c| c.id == id)
-            .ok_or_else(|| {
-                tracing::error!(provider = %p.id, credential = %id, "webhook credential is not in the configuration snapshot");
-                IdpError::Unavailable
-            })?;
+        let rows: &[CredentialRow] = match p.owner_org {
+            None => &snap.global.credentials,
+            Some(org) => match snap.orgs.get(&org) {
+                Some(scope) => &scope.credentials,
+                None => &[],
+            },
+        };
+        let row = rows.iter().find(|c| c.id == id).ok_or_else(|| {
+            tracing::error!(provider = %p.id, credential = %id, "a provider credential is not in the configuration snapshot");
+            IdpError::Unavailable
+        })?;
         let payload = self.service.open(row).await.map_err(|error| {
-            tracing::error!(provider = %p.id, credential = %id, %error, "webhook credential could not be opened");
+            tracing::error!(provider = %p.id, credential = %id, %error, "a provider credential could not be opened");
             IdpError::Unavailable
         })?;
         Ok(Some(payload))
@@ -786,22 +809,55 @@ impl<R: CredentialRepo, E: Envelope, S: SecretResolver> CredentialWebhookSecrets
             SecretField::Inline(value) => Ok(value.clone()),
             SecretField::Reference(reference) => {
                 self.resolver.resolve(reference).await.map_err(|error| {
-                    tracing::error!(%error, "webhook secret reference could not be resolved");
+                    tracing::error!(%error, "a provider secret reference could not be resolved");
                     IdpError::Unavailable
                 })
             }
         }
     }
+
+    async fn identity_secret(
+        &self,
+        p: &ProviderRow,
+        id: Option<CredentialId>,
+    ) -> Result<Option<SecretValue>, IdpError> {
+        match self.open(p, id).await? {
+            None => Ok(None),
+            Some(CredentialPayload::IdentitySecret(payload)) => {
+                self.plain(&payload.secret).await.map(Some)
+            }
+            Some(_) => Err(IdpError::Unavailable),
+        }
+    }
+
+    async fn keypair(
+        &self,
+        p: &ProviderRow,
+        id: Option<CredentialId>,
+    ) -> Result<Option<SpKeypair>, IdpError> {
+        match self.open(p, id).await? {
+            None => Ok(None),
+            Some(CredentialPayload::SamlSpKeypair(payload)) => {
+                let key = self.plain(&payload.private_key_pem).await?;
+                SpKeypair::validated(key, payload.certificate_chain_pem)
+                    .map(Some)
+                    .map_err(|error| {
+                        tracing::error!(provider = %p.id, %error, "a stored SAML SP keypair is unusable");
+                        IdpError::Unavailable
+                    })
+            }
+            Some(_) => Err(IdpError::Unavailable),
+        }
+    }
 }
 
 impl<R: CredentialRepo, E: Envelope, S: SecretResolver> WebhookCredentials
-    for CredentialWebhookSecrets<R, E, S>
+    for ProviderSecrets<R, E, S>
 {
     async fn hmac_key(&self, p: &ProviderRow) -> Result<SecretValue, IdpError> {
-        match self.open(p, p.credential_id).await? {
-            Some(CredentialPayload::IdentitySecret(payload)) => self.plain(&payload.secret).await,
-            _ => Err(IdpError::Unavailable),
-        }
+        self.identity_secret(p, p.credential_id)
+            .await?
+            .ok_or(IdpError::Unavailable)
     }
 
     async fn client_certificate(
@@ -816,5 +872,25 @@ impl<R: CredentialRepo, E: Envelope, S: SecretResolver> WebhookCredentials
             })),
             Some(_) => Err(IdpError::Unavailable),
         }
+    }
+}
+
+impl<R: CredentialRepo, E: Envelope, S: SecretResolver> OidcCredentials
+    for ProviderSecrets<R, E, S>
+{
+    async fn client_secret(&self, p: &ProviderRow) -> Result<Option<SecretValue>, IdpError> {
+        self.identity_secret(p, p.credential_id).await
+    }
+}
+
+impl<R: CredentialRepo, E: Envelope, S: SecretResolver> SamlCredentials
+    for ProviderSecrets<R, E, S>
+{
+    async fn sp_keys(&self, p: &ProviderRow) -> Result<Option<SpKeys>, IdpError> {
+        let Some(current) = self.keypair(p, p.credential_id).await? else {
+            return Ok(None);
+        };
+        let next = self.keypair(p, p.aux_credential_id).await?;
+        Ok(Some(SpKeys { current, next }))
     }
 }

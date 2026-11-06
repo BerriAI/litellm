@@ -3573,6 +3573,8 @@ dependencies = [
  "litellm-infra-cache-memory",
  "litellm-infra-catalog",
  "litellm-infra-http",
+ "litellm-infra-identity",
+ "litellm-infra-license",
  "litellm-infra-postgres",
  "litellm-infra-providers-compat",
  "litellm-infra-providers-native",

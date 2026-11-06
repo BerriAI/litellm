@@ -2,6 +2,7 @@
 //! public routes `/auth/v1/*`, `/onboarding/*` and `/scim/v2/*` (plan Task 28) over PostgreSQL
 //! and Redis, driven in process through `tower::ServiceExt::oneshot`.
 
+mod admin_diagnostics;
 mod admin_identity;
 mod admin_invitations;
 pub(crate) mod admin_license;
@@ -284,6 +285,15 @@ impl Base {
     }
 
     pub(super) fn sso_with(&self, client_secret: Option<SecretValue>) -> Arc<TestSso> {
+        self.sso_returning_to(client_secret, None)
+    }
+
+    /// An `Sso` whose logins that name no path end at `default_return_to`.
+    pub(super) fn sso_returning_to(
+        &self,
+        client_secret: Option<SecretValue>,
+        default_return_to: Option<&str>,
+    ) -> Arc<TestSso> {
         let settings = OidcSettings {
             platform_policy: loopback_policy(),
             jwks_refresh_cooldown: Duration::ZERO,
@@ -307,6 +317,10 @@ impl Base {
             &url::Url::parse(BASE_URL).unwrap(),
         )
         .unwrap();
+        let sso = match default_return_to {
+            Some(path) => sso.with_default_return_to(path).unwrap(),
+            None => sso,
+        };
         Arc::new(sso)
     }
 

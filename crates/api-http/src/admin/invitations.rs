@@ -20,16 +20,30 @@ use super::extract::{AdminAuthority, AdminCaller, Group, Page, json_body};
 use super::{created, no_content, parsed, path_id, query_param};
 use crate::session::PublicEdge;
 
-pub fn router<Au, In>(auth: Au, service: Arc<In>, edge: PublicEdge) -> Router
+/// Whether `POST /admin/v1/invitations` is mounted. An invitation link may only reach the invited
+/// address, so creation stays unmounted until a mail channel delivers it (E-T27-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvitationCreation {
+    Mounted,
+    Withheld,
+}
+
+pub fn router<Au, In>(
+    auth: Au,
+    service: Arc<In>,
+    edge: PublicEdge,
+    creation: InvitationCreation,
+) -> Router
 where
     Au: AdminAuthority,
     In: InvitationAdminFlows,
 {
+    let collection = match creation {
+        InvitationCreation::Mounted => get(list::<Au, In>).post(create::<Au, In>),
+        InvitationCreation::Withheld => get(list::<Au, In>),
+    };
     Router::new()
-        .route(
-            "/admin/v1/invitations",
-            get(list::<Au, In>).post(create::<Au, In>),
-        )
+        .route("/admin/v1/invitations", collection)
         .route(
             "/admin/v1/invitations/{id}",
             axum::routing::patch(update::<Au, In>).delete(revoke::<Au, In>),

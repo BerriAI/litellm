@@ -48,6 +48,15 @@ impl Recording {
     }
 }
 
+impl Recording {
+    pub(super) fn is_empty(&self) -> bool {
+        self.sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+}
+
 impl InvitationDelivery for Recording {
     async fn deliver(&self, email: &str, link: SecretValue) -> Result<(), DeliveryError> {
         self.sent

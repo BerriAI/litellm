@@ -1,12 +1,15 @@
 //! License administration use cases (§8.17.6, §8.17.8, §8.17.15): import, removal and the
 //! read side of the license API. Every envelope is verified before anything is written.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use litellm_domain::authz::{Action, AdminResource, Decision, RoleScope, Target, authorize};
+use litellm_domain::authz::{
+    Action, AdminResource, AuthMethod, Caller, Decision, KeyScope, Role, RoleGrant, RoleScope,
+    Subject, Target, authorize,
+};
 use litellm_domain::ids::{EventId, LicenseId, OrgId};
 use litellm_domain::license::document::{DocError, KeyPurpose, ParsedSrl, parse_envelope};
 use litellm_domain::license::feature::FeatureId;
@@ -135,6 +138,16 @@ where
             }
         }
         Ok(report)
+    }
+
+    /// The one-time import of the bootstrap `[license]` file (§8.17.6): the same verified import as
+    /// `import`, by a system actor, under the content hash as its idempotency key, so instances that
+    /// start together import the file once and a restart with the same file changes nothing. A file
+    /// that does not verify is audited and refused like any other import.
+    pub async fn import_bootstrap(&self, envelope: &[u8]) -> Result<ImportReport, LicenseError> {
+        let idem_key = hex::encode(Sha256::digest(envelope));
+        self.import(&bootstrap_actor(), &[envelope.to_vec()], &idem_key)
+            .await
     }
 
     /// Imports one revocation list (`license:write`); returns its sequence.
@@ -303,6 +316,25 @@ where
             Err(LicenseRepoError::Duplicate) => Ok(ImportStatus::AlreadyImported),
             Err(e) => Err(e.into()),
         }
+    }
+}
+
+/// The actor of the startup import: no user, recorded in the audit log as the system, holding the
+/// platform administrator's `license:write` for this one use case.
+fn bootstrap_actor() -> Actor {
+    Actor {
+        subject: Subject {
+            caller: Caller::External {
+                user: None,
+                method: AuthMethod::VirtualKey,
+                scopes: BTreeSet::from([KeyScope::AdminWrite]),
+            },
+            grants: vec![RoleGrant {
+                role: Role::PlatformAdmin,
+                scope: RoleScope::Platform,
+            }],
+        },
+        audit_id: "bootstrap:license_import".to_owned(),
     }
 }
 

@@ -141,6 +141,15 @@ pub trait SecretResolver: Send + Sync {
     ) -> impl Future<Output = Result<SecretValue, SecretError>> + Send;
 }
 
+impl<T: SecretResolver> SecretResolver for std::sync::Arc<T> {
+    fn resolve(
+        &self,
+        r: &SecretRef,
+    ) -> impl Future<Output = Result<SecretValue, SecretError>> + Send {
+        (**self).resolve(r)
+    }
+}
+
 /// Why an envelope operation failed. No variant carries key material or plaintext.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EnvelopeError {
@@ -189,6 +198,15 @@ pub trait SubkeySource: Send + Sync {
         &self,
         purpose: SubkeyPurpose,
     ) -> Result<Vec<zeroize::Zeroizing<[u8; 32]>>, EnvelopeError>;
+}
+
+impl<T: SubkeySource> SubkeySource for std::sync::Arc<T> {
+    fn subkeys(
+        &self,
+        purpose: SubkeyPurpose,
+    ) -> Result<Vec<zeroize::Zeroizing<[u8; 32]>>, EnvelopeError> {
+        (**self).subkeys(purpose)
+    }
 }
 
 /// Envelope encryption: each record is sealed under its own random data key (DEK), which is

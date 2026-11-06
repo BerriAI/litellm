@@ -3,6 +3,7 @@
 
 use http::{Method, StatusCode};
 use jiff::{SignedDuration, Timestamp};
+use litellm_api_http::admin::InvitationCreation;
 use serde_json::{Value, json};
 
 use super::admin_identity::{AdminRig, code};
@@ -114,6 +115,44 @@ async fn legacy_invitation_routes_parity() {
         )
         .await;
         assert!(listed["items"][0]["revoked_at"].is_string());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn withheld_creation_mounts_no_invite_route_and_sends_nothing() {
+    bounded(async {
+        let rig =
+            AdminRig::with_invitations("admin_invitations_withheld", InvitationCreation::Withheld)
+                .await;
+        rig.bootstrap().await;
+        let org = rig.base.org;
+
+        let attempted = rig
+            .key(Method::POST, "/admin/v1/invitations")
+            .json(&json!({
+                "org_id": org.to_string(), "email": "nobody@example.test", "role": "member",
+            }))
+            .send(&rig.app)
+            .await;
+        assert_eq!(
+            attempted.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "no handler answers a create while no mail channel can deliver the link"
+        );
+        assert!(rig.delivery.is_empty(), "nothing reached the delivery port");
+
+        let listed = body_json(
+            rig.key(Method::GET, &format!("/admin/v1/invitations?org_id={org}"))
+                .send(&rig.app)
+                .await,
+        )
+        .await;
+        assert!(
+            listed["items"].as_array().unwrap().is_empty(),
+            "the refused create left no invitation row"
+        );
     })
     .await;
 }

@@ -7,16 +7,18 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::infra_identity::webhook::loopback_policy;
 use axum::Router;
 use http::{Method, StatusCode};
 use litellm_api_http::admin::extract::AdminAuth;
-use litellm_api_http::admin::{AdminState, router as admin_router};
+use litellm_api_http::admin::{AdminState, InvitationCreation, router as admin_router};
 use litellm_api_http::auth_v1::{AuthV1State, router as auth_router};
 use litellm_app::admin::keys::{KeyRequest, KeyStores, Keys, OwnerRef};
 use litellm_app::auth::bootstrap::Bootstrapper;
 use litellm_app::auth::{AuthConfig, Authenticator};
 use litellm_app::config::{ReloadConfig, Reloader};
 use litellm_app::identity::api_auth::ApiAuthenticator;
+use litellm_app::identity::diagnostics::ProviderDiagnostics;
 use litellm_app::identity::domains::{EmailDomains, IdentityLinks};
 use litellm_app::identity::providers::ProviderAdmin;
 use litellm_app::identity::scim::{Scim, ScimStores};
@@ -26,25 +28,35 @@ use litellm_domain::authz::{Caller, KeyScope, Role, RoleGrant, RoleScope, Subjec
 use litellm_domain::ids::{ApiKeyId, UserId};
 use litellm_domain::keys::RotationPolicy;
 use litellm_infra_http::TxtResolver;
-use litellm_infra_identity::Argon2Hasher;
+use litellm_infra_identity::saml::BergshamraSamlVerifier;
+use litellm_infra_identity::{
+    Argon2Hasher, HttpIntrospector, HttpWebhookClient, IntrospectionSettings, JwtSettings,
+    JwtVerifier, OidcSettings, OpenIdClient,
+};
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::idempotency::PgIdempotencyRepo;
+use litellm_infra_postgres::identity::PgIdentityRepo;
 use litellm_infra_postgres::identity::{PgDomainRepo, PgUserIdentityRepo};
 use litellm_infra_postgres::keys::PgKeyRepo;
 use litellm_infra_postgres::license::PgLicenseRepo;
 use litellm_infra_postgres::scim::PgScimRepo;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
+use litellm_infra_redis::RedisFlowStore;
 use litellm_infra_redis::{KeySpace, RedisLimiter};
+use litellm_ports::identity::{ClientCertificate, IdpError, ProviderRow, WebhookCredentials};
 use litellm_ports::identity::{LoginRepo, PasswordHasher};
 use litellm_ports::tenancy::{Actor, NewMembership, NewOrg, NewUser};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use ulid::Ulid;
+use url::Url;
 
 use super::onboarding::{Recording, build_onboarding};
-use super::{BASE_URL, Base, PASSWORD, Req, audit, body_bytes, body_json, cookie_named, edge};
+use super::{
+    BASE_URL, Base, PASSWORD, Req, Secrets, audit, body_bytes, body_json, cookie_named, edge,
+};
 use crate::support::bounded;
 
 pub(super) const MASTER: &str = "master-break-glass-test-key-000000001";
@@ -58,6 +70,61 @@ pub(super) struct AdminRig {
     pub(super) base: Base,
     pub(super) app: Router,
     pub(super) delivery: Recording,
+}
+
+struct NoWebhookSecrets;
+
+impl WebhookCredentials for NoWebhookSecrets {
+    async fn hmac_key(&self, _p: &ProviderRow) -> Result<SecretValue, IdpError> {
+        Err(IdpError::Unavailable)
+    }
+
+    async fn client_certificate(
+        &self,
+        _p: &ProviderRow,
+    ) -> Result<Option<ClientCertificate>, IdpError> {
+        Ok(None)
+    }
+}
+
+type Diagnostics = ProviderDiagnostics<
+    PgIdentityRepo,
+    OpenIdClient,
+    JwtVerifier,
+    Secrets,
+    HttpIntrospector,
+    HttpWebhookClient<NoWebhookSecrets>,
+    RedisFlowStore,
+>;
+
+fn diagnostics(base: &Base) -> Diagnostics {
+    let oidc = OidcSettings {
+        platform_policy: loopback_policy(),
+        jwks_refresh_cooldown: Duration::ZERO,
+        ..OidcSettings::default()
+    };
+    let jwt = JwtSettings {
+        platform_policy: loopback_policy(),
+        jwks_refresh_cooldown: Duration::ZERO,
+        ..JwtSettings::default()
+    };
+    let introspection = IntrospectionSettings {
+        platform_policy: loopback_policy(),
+        ..IntrospectionSettings::default()
+    };
+    ProviderDiagnostics::new(
+        base.directory.clone(),
+        OpenIdClient::with_settings(base.http.clone(), oidc),
+        JwtVerifier::with_settings(base.http.clone(), jwt),
+        Secrets(Some(SecretValue::new("diagnostics-client-secret"))),
+        HttpIntrospector::with_settings(base.http.clone(), introspection),
+        HttpWebhookClient::with_policy(&base.http, loopback_policy(), NoWebhookSecrets),
+        Arc::new(BergshamraSamlVerifier::new()),
+        base.flows(),
+        base.license.clone(),
+        &Url::parse(BASE_URL).unwrap(),
+    )
+    .unwrap()
 }
 
 /// A signed-in console user: the cookies of the session and the CSRF token to echo.
@@ -80,6 +147,10 @@ impl Browser {
 
 impl AdminRig {
     pub(super) async fn new(case: &str) -> AdminRig {
+        AdminRig::with_invitations(case, InvitationCreation::Mounted).await
+    }
+
+    pub(super) async fn with_invitations(case: &str, creation: InvitationCreation) -> AdminRig {
         let base = Base::new(case).await;
         let public_edge = edge(&[], true, None);
         let source = PgSnapshotSource::new(
@@ -129,6 +200,7 @@ impl AdminRig {
             gate(),
             base.license.clone(),
             UlidGen,
+            Arc::new(BergshamraSamlVerifier::new()),
         ));
         let scim = Arc::new(Scim::new(
             ScimStores {
@@ -170,6 +242,8 @@ impl AdminRig {
             sessions: Arc::clone(&base.sessions),
             invitations,
             local: base.local_login(),
+            diagnostics: Arc::new(diagnostics(&base)),
+            invitation_creation: creation,
             edge: public_edge.clone(),
         };
         let public = auth_router(AuthV1State {
@@ -225,6 +299,52 @@ impl AdminRig {
 
     pub(super) async fn admin_browser(&self) -> Browser {
         self.login(ADMIN_EMAIL, ADMIN_PASSWORD).await
+    }
+
+    /// A signed-in user with `platform_role` (`None` for a plain user) and, when `org_admin`, the
+    /// role of the fixture organization's administrator.
+    pub(super) async fn browser_with(
+        &self,
+        email: &str,
+        platform_role: Option<Role>,
+        org_admin: bool,
+    ) -> Browser {
+        let base = &self.base;
+        let user = base
+            .tenancy
+            .create_user(
+                &base.root,
+                NewUser {
+                    email: email.to_owned(),
+                    platform_role,
+                },
+            )
+            .await
+            .unwrap();
+        let phc = Argon2Hasher::new()
+            .hash(&SecretValue::new(PASSWORD))
+            .await
+            .unwrap();
+        base.logins
+            .set_password(&audit(), user, &phc)
+            .await
+            .unwrap();
+        if org_admin {
+            base.tenancy
+                .add_membership(
+                    &base.root,
+                    NewMembership {
+                        user,
+                        org: base.org,
+                        team: None,
+                        project: None,
+                        role: Role::OrgAdmin,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        self.login(email, PASSWORD).await
     }
 
     /// A key of a member of the fixture team.
@@ -799,6 +919,33 @@ async fn legacy_jwt_mapping_and_sso_settings_parity() {
         assert_eq!(logout.status(), StatusCode::OK);
         let after_logout = third.get("/admin/v1/me").send(&rig.app).await;
         assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+
+        // /sso/readiness
+        let idp = super::admin_diagnostics::debug_idp().await;
+        let oidc = super::admin_diagnostics::add_oidc(&rig, &idp).await;
+        let readiness = rig
+            .key(
+                Method::POST,
+                &format!("/admin/v1/identity-providers/{oidc}/test"),
+            )
+            .send(&rig.app)
+            .await;
+        assert_eq!(readiness.status(), StatusCode::OK);
+        let readiness = body_json(readiness).await;
+        let checks = readiness["checks"].as_array().unwrap();
+        assert_eq!(checks.len(), 2);
+        assert!(checks.iter().all(|check| check["status"] == json!("ok")));
+
+        // /sso/debug/login and /sso/debug/callback
+        let user = crate::support::fake_idp::FakeUser::new(
+            "debug-subject-1",
+            "dana@corp.example.test",
+        );
+        let callback =
+            super::admin_diagnostics::debug_round_trip(&rig, &idp, oidc, &user).await;
+        assert_eq!(callback.status(), StatusCode::OK);
+        let shown = body_json(callback).await;
+        assert_eq!(shown["claims"]["email"], json!("***@corp.example.test"));
     })
     .await;
 }

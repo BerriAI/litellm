@@ -16,7 +16,9 @@ use jiff::Timestamp;
 use litellm_domain::identity::login::VerifiedAssertion;
 use litellm_domain::identity::provider::{OidcConfig, OidcTemplate};
 use litellm_infra_http::{HttpClients, UrlPolicy};
-use litellm_ports::identity::{IdpError, OidcBegin, OidcClient, OidcExchange, ProviderRow};
+use litellm_ports::identity::{
+    IdpError, OidcBegin, OidcClient, OidcExchange, OidcProbe, ProviderRow,
+};
 use litellm_util::secret::SecretValue;
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -257,6 +259,16 @@ impl OpenIdClient {
         if let Some(found) = self.discovery.get(&cache_key) {
             return Ok(found);
         }
+        self.discover_fresh(p, cfg).await
+    }
+
+    /// Reads the discovery document whatever the cache holds, and caches the result.
+    async fn discover_fresh(
+        &self,
+        p: &ProviderRow,
+        cfg: &OidcConfig,
+    ) -> Result<Arc<Discovered>, IdpError> {
+        let cache_key = format!("{}|{}", p.id, cfg.issuer);
         let url = discovery_url(&cfg.issuer)?;
         let body = self
             .bridge
@@ -605,5 +617,22 @@ impl OidcClient for OpenIdClient {
             assertion.groups.extend(more);
         }
         Ok(assertion)
+    }
+}
+
+impl OidcProbe for OpenIdClient {
+    async fn probe_discovery(&self, p: &ProviderRow, cfg: &OidcConfig) -> Result<(), IdpError> {
+        self.discover_fresh(p, cfg).await.map(drop)
+    }
+
+    async fn refresh_jwks(&self, p: &ProviderRow, cfg: &OidcConfig) -> Result<(), IdpError> {
+        let found = self.discover(p, cfg).await?;
+        self.jwks
+            .refresh(p, &found.jwks_uri, Timestamp::now())
+            .await
+            .map_err(|error| match error {
+                KeysError::Policy => IdpError::PolicyViolation,
+                KeysError::UnknownKid | KeysError::Unavailable => IdpError::Jwks,
+            })
     }
 }

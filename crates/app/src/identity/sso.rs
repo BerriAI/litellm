@@ -180,6 +180,7 @@ pub struct Sso<L, S, C, I, G, W, F, O, K, V, P> {
     license: LicenseHandle,
     callback: Url,
     saml_base: Url,
+    default_return_to: String,
 }
 
 /// A provider the sign-in page may offer.
@@ -230,7 +231,17 @@ where
             license,
             callback: endpoint(public_base_url, &["auth", "v1", "oidc", "callback"])?,
             saml_base: endpoint(public_base_url, &["auth", "v1", "saml"])?,
+            default_return_to: DEFAULT_RETURN_TO.to_owned(),
         })
+    }
+
+    /// Where a login that named no path of its own ends (`[identity] login_return_default`).
+    pub fn with_default_return_to(mut self, path: &str) -> Result<Self, SsoError> {
+        if !same_origin_path(path) {
+            return Err(SsoError::InvalidReturnTo);
+        }
+        self.default_return_to = path.to_owned();
+        Ok(self)
     }
 
     fn acs_url(&self, provider: IdentityProviderId) -> Result<Url, SsoError> {
@@ -361,7 +372,7 @@ where
             session,
             record
                 .return_to
-                .unwrap_or_else(|| DEFAULT_RETURN_TO.to_owned()),
+                .unwrap_or_else(|| self.default_return_to.clone()),
         ))
     }
 
@@ -448,7 +459,7 @@ where
         let session = self.login.complete(verified.assertion, ctx).await?;
         let return_to = flow
             .and_then(|f| f.return_to)
-            .unwrap_or_else(|| DEFAULT_RETURN_TO.to_owned());
+            .unwrap_or_else(|| self.default_return_to.clone());
         Ok((session, return_to))
     }
 

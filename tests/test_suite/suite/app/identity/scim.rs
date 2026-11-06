@@ -28,6 +28,7 @@ use litellm_domain::ids::{
     ApiKeyId, EventId, IdentityProviderId, LicenseId, OrgId, RoleMappingId, ScimGroupId, TeamId,
     UserId,
 };
+use litellm_infra_identity::saml::BergshamraSamlVerifier;
 use litellm_infra_license::Ed25519Verifier;
 use litellm_infra_postgres::identity::{PgIdentityRepo, PgUserIdentityRepo};
 use litellm_infra_postgres::ids::{to_uuid, ts_from_micros};
@@ -202,7 +203,13 @@ impl Rig {
             directory.clone(),
             fx.clock.clone(),
         );
-        let admin = ProviderAdmin::new(identity.clone(), gate, handle, UlidGen);
+        let admin = ProviderAdmin::new(
+            identity.clone(),
+            gate,
+            handle,
+            UlidGen,
+            Arc::new(BergshamraSamlVerifier::new()),
+        );
         Rig {
             fx,
             _redis: redis,

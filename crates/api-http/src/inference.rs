@@ -66,6 +66,15 @@ const WITHHELD: [&str; 8] = [
     TRACESTATE,
 ];
 
+/// The request headers the authentication methods read besides the credentials: those a trusted
+/// proxy sets to identify the caller, and those the custom authentication webhook may receive.
+/// Both come from the identity providers' configuration, which changes while the gateway runs.
+pub trait AuthHeaderNames: Send + Sync {
+    fn identity(&self) -> Vec<String>;
+
+    fn webhook(&self) -> Vec<String>;
+}
+
 /// What the HTTP edge needs besides the pipeline's services.
 pub struct Edge {
     pub models: Arc<dyn ModelListing>,
@@ -73,10 +82,8 @@ pub struct Edge {
     pub shared_status: Arc<SharedStatus>,
     pub drain: Arc<DrainState>,
     pub trusted_proxies: TrustedProxies,
-    /// Headers a trusted proxy may set to identify the caller (`[server.trusted_proxies]`).
-    pub identity_header_names: Vec<String>,
-    /// Headers the configured authentication webhook may receive (`[identity]`).
-    pub webhook_header_names: Vec<String>,
+    /// The headers the authentication methods read besides the credentials.
+    pub auth_headers: Arc<dyn AuthHeaderNames>,
     /// Largest accepted request body (32 MiB by default).
     pub max_body_bytes: usize,
     /// Longest a request body may stay silent before the read is abandoned (408).
@@ -131,8 +138,8 @@ impl<A: ApiAuthentication + 'static> Http<A> {
             peer,
             &self.edge.trusted_proxies,
             route,
-            &self.edge.identity_header_names,
-            &self.edge.webhook_header_names,
+            &self.edge.auth_headers.identity(),
+            &self.edge.auth_headers.webhook(),
         ))
     }
 }

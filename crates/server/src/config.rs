@@ -17,6 +17,7 @@ use ipnet::IpNet;
 use jiff::SignedDuration;
 use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::inbound::InboundConfig;
+use litellm_api_http::session::CookieConfig;
 use litellm_app::admission::backlog::BacklogConfig;
 use litellm_app::auth::{AuthConfig, MASTER_KEY_MIN_CHARS};
 use litellm_app::billing::{
@@ -24,6 +25,7 @@ use litellm_app::billing::{
 };
 use litellm_app::config::ReloadConfig;
 use litellm_app::config::seed::{parse_seed, validate};
+use litellm_app::identity::sso::same_origin_path;
 use litellm_app::inference::{InferenceConfig, LEASE_TTL_BOUND_MULTIPLE, pre_dispatch_bound};
 use litellm_app::jobs::{
     DEFAULT_MONTH_MARGIN, DEFAULT_PTU_LOOKBACK_DAYS, DEFAULT_RETENTION_MONTHS, PtuConfigError,
@@ -214,6 +216,12 @@ pub(crate) struct BootstrapConfig {
     pub(crate) cache: CacheSection,
     #[serde(default)]
     pub(crate) cost_bound: CostBoundSection,
+    #[serde(default)]
+    pub(crate) session: SessionSection,
+    #[serde(default)]
+    pub(crate) license: LicenseSection,
+    #[serde(default)]
+    pub(crate) identity: IdentitySection,
 }
 
 impl BootstrapConfig {
@@ -290,6 +298,8 @@ impl BootstrapConfig {
             check_master_key(master_key)?;
         }
         self.billing.check()?;
+        self.session.check(self.server.public_base_url())?;
+        self.license.check()?;
         if self.http.record.is_some() {
             return Err(invalid(
                 "http.record",
@@ -1629,6 +1639,131 @@ impl Default for RatelimitSection {
             per_scope_headers: true,
         }
     }
+}
+
+/// `[session]` (plan Task 31, D12): the attributes of the console's cookies.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct SessionSection {
+    #[serde(deserialize_with = "de_cookie_domain")]
+    cookie_domain: Option<String>,
+    /// `false` is for plain-http development on this machine only.
+    secure: bool,
+}
+
+impl Default for SessionSection {
+    fn default() -> Self {
+        SessionSection {
+            cookie_domain: None,
+            secure: true,
+        }
+    }
+}
+
+impl SessionSection {
+    pub(crate) fn cookies(&self) -> CookieConfig {
+        CookieConfig {
+            secure: self.secure,
+            domain: self.cookie_domain.clone(),
+        }
+    }
+
+    /// `secure = false` is accepted only for a gateway reached at `http://localhost` or
+    /// `http://127.0.0.1`; a gateway whose address is unknown or public must keep cookies Secure.
+    fn check(&self, public_base_url: Option<&Url>) -> Result<(), ConfigError> {
+        if self.secure {
+            return Ok(());
+        }
+        let local = public_base_url.is_some_and(|url| {
+            url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
+        });
+        if local {
+            return Ok(());
+        }
+        Err(invalid(
+            "session.secure",
+            "false is allowed only when server.public_base_url is http://localhost or http://127.0.0.1",
+        ))
+    }
+}
+
+fn de_cookie_domain<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let domain = String::deserialize(d)?;
+    if domain.is_empty() {
+        return Ok(None);
+    }
+    let well_formed = domain
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.');
+    if !well_formed {
+        return Err(de::Error::custom("must be a host name or empty"));
+    }
+    Ok(Some(domain))
+}
+
+/// `[license]` (plan Task 31, §8.17.6): the one-time import of a license file, given by path or by
+/// a secret reference to its content. The database stays the source of truth afterwards.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct LicenseSection {
+    #[serde(deserialize_with = "de_empty_path")]
+    pub(crate) import_file: Option<PathBuf>,
+    #[serde(deserialize_with = "de_empty_secret_ref")]
+    pub(crate) import_secret_ref: Option<SecretRef>,
+}
+
+impl LicenseSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        if self.import_file.is_some() && self.import_secret_ref.is_some() {
+            return Err(invalid(
+                "license.import_secret_ref",
+                "set either license.import_file or license.import_secret_ref, not both",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn de_empty_path<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PathBuf>, D::Error> {
+    let path = String::deserialize(d)?;
+    Ok((!path.is_empty()).then(|| PathBuf::from(path)))
+}
+
+fn de_empty_secret_ref<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SecretRef>, D::Error> {
+    let reference = String::deserialize(d)?;
+    if reference.is_empty() {
+        return Ok(None);
+    }
+    SecretRef::from_str(&reference)
+        .map(Some)
+        .map_err(|_| de::Error::custom("must be a secret:// reference or empty"))
+}
+
+/// `[identity]` (plan Task 31).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct IdentitySection {
+    /// Where a console login that named no path ends.
+    #[serde(deserialize_with = "de_return_path")]
+    pub(crate) login_return_default: String,
+}
+
+impl Default for IdentitySection {
+    fn default() -> Self {
+        IdentitySection {
+            login_return_default: "/ui".to_owned(),
+        }
+    }
+}
+
+fn de_return_path<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let path = String::deserialize(d)?;
+    if !same_origin_path(&path) {
+        return Err(de::Error::custom("must be a path of this origin"));
+    }
+    Ok(path)
 }
 
 /// Hard caps of the `[inference]` limits that bound one request's upstream work.
