@@ -21,7 +21,7 @@ use litellm_domain::identity::login::VerifiedAssertion;
 use litellm_domain::identity::provider::{
     IntrospectionConfig, JwtConfig, ProviderConfig, Unregistered,
 };
-use litellm_domain::ids::{TeamId, UserId};
+use litellm_domain::ids::{IdentityProviderId, TeamId, UserId};
 use litellm_domain::license::feature::FeatureId;
 use litellm_ports::clock::Clock;
 use litellm_ports::identity::{
@@ -55,6 +55,16 @@ enum Verdict {
 struct Cached {
     verdict: Verdict,
     until: Timestamp,
+    generation: u64,
+}
+
+/// Where a verdict is cached: the sha256 of the method, the provider and the token, so a verdict
+/// is never shared between methods or providers, and the directory generation it was reached
+/// under, so a rebuilt directory never reuses it.
+#[derive(Clone, Copy)]
+struct Slot {
+    key: [u8; 32],
+    generation: u64,
 }
 
 /// The JWT and introspection methods over the identity directory.
@@ -112,26 +122,31 @@ where
         }
     }
 
-    async fn cached(&self, digest: &[u8; 32], now: Timestamp) -> Option<Verdict> {
-        let hit = self.cache.get(digest).await?;
-        (hit.until > now).then_some(hit.verdict)
+    async fn cached(&self, slot: &Slot, now: Timestamp) -> Option<Verdict> {
+        let hit = self.cache.get(&slot.key).await?;
+        (hit.generation == slot.generation && hit.until > now).then_some(hit.verdict)
     }
 
-    async fn remember(&self, digest: [u8; 32], verdict: Verdict, ttl: Duration, now: Timestamp) {
+    async fn remember(&self, slot: &Slot, verdict: Verdict, ttl: Duration, now: Timestamp) {
         if ttl.is_zero() {
             return;
         }
         if let Ok(until) = now.checked_add(ttl) {
-            self.cache.insert(digest, Cached { verdict, until }).await;
+            self.cache
+                .insert(
+                    slot.key,
+                    Cached {
+                        verdict,
+                        until,
+                        generation: slot.generation,
+                    },
+                )
+                .await;
         }
     }
 
-    async fn decided(
-        &self,
-        digest: &[u8; 32],
-        now: Timestamp,
-    ) -> Option<Result<Selection, AuthError>> {
-        match self.cached(digest, now).await? {
+    async fn decided(&self, slot: &Slot, now: Timestamp) -> Option<Result<Selection, AuthError>> {
+        match self.cached(slot, now).await? {
             Verdict::Allow(selection) => Some(Ok(selection)),
             Verdict::Deny => Some(Err(AuthError::Unauthenticated)),
         }
@@ -142,6 +157,7 @@ where
         token: &SecretValue,
         issuer: &str,
         audiences: &[String],
+        generation: u64,
         now: Timestamp,
     ) -> Result<Selection, AuthError> {
         let Some(provider) = audiences
@@ -159,8 +175,8 @@ where
             return Err(AuthError::Unauthenticated);
         };
         self.licensed(FeatureId::JwtAuth, &provider)?;
-        let digest = digest_of(token);
-        if let Some(decided) = self.decided(&digest, now).await {
+        let slot = slot_of("jwt", provider.row.id, token, generation);
+        if let Some(decided) = self.decided(&slot, now).await {
             return decided;
         }
         let verified = match self.jwks.verify_jwt(&provider.row, cfg, token, now).await {
@@ -171,13 +187,13 @@ where
             }
             Err(rejection) => {
                 tracing::info!(event = "auth_rejected", reason = "jwt", check = ?rejection, provider = %provider.row.id);
-                self.remember(digest, Verdict::Deny, DENY_CACHE, now).await;
+                self.remember(&slot, Verdict::Deny, DENY_CACHE, now).await;
                 return Err(AuthError::Unauthenticated);
             }
         };
         let selection = self.jwt_selection(&provider, cfg, &verified).await?;
         let ttl = until(verified.expires_at, now);
-        self.remember(digest, Verdict::Allow(selection.clone()), ttl, now)
+        self.remember(&slot, Verdict::Allow(selection.clone()), ttl, now)
             .await;
         Ok(selection)
     }
@@ -216,6 +232,7 @@ where
             method,
             entity,
             scopes: scopes_of(cfg, &verified.claims),
+            scope_org: provider.row.owner_org,
         })
     }
 
@@ -303,6 +320,7 @@ where
     async fn select_introspected(
         &self,
         token: &SecretValue,
+        generation: u64,
         now: Timestamp,
     ) -> Result<Selection, AuthError> {
         let provider = self
@@ -313,8 +331,8 @@ where
             return Err(AuthError::Unauthenticated);
         };
         self.licensed(FeatureId::Oauth2Introspection, &provider)?;
-        let digest = digest_of(token);
-        if let Some(decided) = self.decided(&digest, now).await {
+        let slot = slot_of("introspection", provider.row.id, token, generation);
+        if let Some(decided) = self.decided(&slot, now).await {
             return decided;
         }
         let secret = self
@@ -345,13 +363,13 @@ where
                     },
                     entity,
                 );
-                self.remember(digest, Verdict::Allow(selection.clone()), ttl, now)
+                self.remember(&slot, Verdict::Allow(selection.clone()), ttl, now)
                     .await;
                 Ok(selection)
             }
             None => {
                 tracing::info!(event = "auth_rejected", reason = "introspection", provider = %provider.row.id);
-                self.remember(digest, Verdict::Deny, DENY_CACHE, now).await;
+                self.remember(&slot, Verdict::Deny, DENY_CACHE, now).await;
                 Err(AuthError::Unauthenticated)
             }
         }
@@ -377,19 +395,34 @@ where
 
     async fn select(&self, creds: &Credentials) -> Result<Selection, AuthError> {
         let token = creds.token();
+        let generation = self.directory.generation();
         let now = self.clock.now();
         match self.jwks.peek(token) {
             Some(jwt) if self.directory.jwt_issuer_known(&jwt.issuer) => {
-                self.select_jwt(token, &jwt.issuer, &jwt.audiences, now)
+                self.select_jwt(token, &jwt.issuer, &jwt.audiences, generation, now)
                     .await
             }
-            _ => self.select_introspected(token, now).await,
+            _ => self.select_introspected(token, generation, now).await,
         }
     }
 }
 
-fn digest_of(token: &SecretValue) -> [u8; 32] {
-    Sha256::digest(token.expose().as_bytes()).into()
+fn slot_of(
+    method: &str,
+    provider: IdentityProviderId,
+    token: &SecretValue,
+    generation: u64,
+) -> Slot {
+    let mut hasher = Sha256::new();
+    hasher.update(method.as_bytes());
+    hasher.update([0]);
+    hasher.update(provider.to_string().as_bytes());
+    hasher.update([0]);
+    hasher.update(token.expose().as_bytes());
+    Slot {
+        key: hasher.finalize().into(),
+        generation,
+    }
 }
 
 fn until(end: Timestamp, now: Timestamp) -> Duration {
