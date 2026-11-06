@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE integration_cursors SET state = 'paused' WHERE integration_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ebc96b8b05feb124e12128a03bb57518e97b2735eb0fa7aa48390a738ba067ac"
+}
