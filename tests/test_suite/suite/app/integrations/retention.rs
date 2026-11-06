@@ -76,7 +76,7 @@ impl Window {
         let mut day = from;
         while day <= to {
             days.push(day);
-            day = day + 1.day();
+            day += 1.day();
         }
         days
     }
