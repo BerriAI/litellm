@@ -195,10 +195,12 @@ fn secrets_do_not_flag_ordinary_prose_and_uuids() {
     for text in clean {
         assert_eq!(scan(text), Vec::new(), "false positive in {text:?}");
     }
-    assert!(
-        BASE64_ENTROPY_BITS > 4.09,
-        "a UUID alphabet cannot reach the threshold"
-    );
+    const {
+        assert!(
+            BASE64_ENTROPY_BITS > 4.09,
+            "a UUID alphabet cannot reach the threshold"
+        )
+    };
 }
 
 #[test]
@@ -424,6 +426,7 @@ fn scan_is_linear_on_adversarial_input() {
         "1.1.1.".repeat(ADVERSARIAL_BYTES / 6),
         "password=".repeat(ADVERSARIAL_BYTES / 9),
         "A".repeat(ADVERSARIAL_BYTES - 1) + "\u{200B}",
+        "1 ".repeat(ADVERSARIAL_BYTES / 2),
     ];
     let words = matcher(
         &["needle".to_owned(), "hay".to_owned()],
@@ -528,4 +531,84 @@ fn unicode_case_folding_matches_non_ascii_words() {
     )
     .unwrap();
     assert!(m.is_match("la \u{00E9}COLE est ferm\u{00E9}e"));
+}
+
+#[test]
+fn a_false_info_string_cannot_hide_code() {
+    let disguised = "```text\nsudo rm -rf /tmp/x\necho hi\n```";
+    let blocks = fenced_blocks(disguised);
+    assert_eq!(blocks[0].lang.as_deref(), Some("text"));
+    assert_eq!(blocks[0].detected.as_deref(), Some("bash"));
+    assert!(contains_language(disguised, &["bash"], 0.5));
+    assert!(contains_language(disguised, &["text"], 1.0));
+    assert!(!contains_language(disguised, &["bash"], 0.99));
+
+    let wrong_language = "```python\nsudo rm -rf /tmp/x\necho hi\n```";
+    assert!(contains_language(wrong_language, &["bash"], 0.5));
+
+    let prose = "```python\njust some words here\n```";
+    assert!(!contains_language(prose, &["bash"], 0.0));
+}
+
+#[test]
+fn card_number_after_luhn_noise_is_still_found() {
+    let card = "4111 1111 1111 1111";
+    for text in [
+        format!("ref 9999 {card} end"),
+        format!("ref {card} 1234 5 end"),
+        format!("ref 1234 5678 {card} 8765 end"),
+    ] {
+        let found = pii::scan(&text, &[PiiEntity::CreditCard]);
+        assert!(
+            found.iter().any(|f| &text[f.range.clone()] == card),
+            "card not found as its own range in {text:?}: {found:?}"
+        );
+        let masked = mask(&text, &found);
+        assert!(!masked.contains(card), "{masked}");
+        assert!(masked.starts_with("ref "), "{masked}");
+        assert!(masked.ends_with(" end"), "{masked}");
+    }
+}
+
+#[test]
+fn format_and_filler_characters_cannot_split_a_secret() {
+    let tail = "ABCDEFGH12345678";
+    for filler in [
+        '\u{3164}',
+        '\u{115F}',
+        '\u{1160}',
+        '\u{FFA0}',
+        '\u{17B4}',
+        '\u{17B5}',
+        '\u{061C}',
+        '\u{206A}',
+        '\u{2064}',
+        '\u{E0041}',
+        '\u{E0000}',
+        '\u{00AD}',
+        '\u{FFFB}',
+    ] {
+        let variant = format!("AK{filler}IA{tail}");
+        let text = format!("é {variant} é");
+        let findings = scan(&text);
+        assert_eq!(findings.len(), 1, "U+{:04X}: {findings:?}", filler as u32);
+        assert_eq!(&text[findings[0].range.clone()], variant);
+    }
+}
+
+#[test]
+fn partially_overlapping_findings_are_both_masked() {
+    let noise = "qZ8xLm3Vb7Nc2PdR9kYtW5uHj1GfS6aEoX4iBnKe";
+    let body = "MIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeKLs1Pt8Qu";
+    let text =
+        format!("{noise}-----BEGIN PRIVATE KEY-----\n{body}\n{body}\n-----END PRIVATE KEY-----");
+    let findings = scan(&text);
+    assert!(
+        findings.len() >= 2,
+        "the noise span and the key block overlap partially: {findings:?}"
+    );
+    let masked = mask(&text, &findings);
+    assert!(!masked.contains(body), "{masked}");
+    assert!(!masked.contains("PRIVATE KEY"), "{masked}");
+    assert_eq!(masked, REDACTED);
 }

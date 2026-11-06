@@ -2,6 +2,7 @@
 //! checksums that separate real identifiers from look-alike digit runs.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::ops::Range;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
@@ -42,47 +43,55 @@ impl PiiEntity {
     ];
 }
 
+/// How a regex match is turned into findings: validated as a whole, or split into the
+/// validated sub-ranges it contains (offsets relative to the match).
+#[derive(Clone, Copy)]
+enum Check {
+    Whole(fn(&str) -> bool),
+    Parts(fn(&str) -> Vec<Range<usize>>),
+}
+
 struct Rule {
     entity: PiiEntity,
     pattern: &'static str,
-    valid: fn(&str) -> bool,
+    check: Check,
 }
 
 static RULES: [Rule; 7] = [
     Rule {
         entity: PiiEntity::Email,
         pattern: r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}",
-        valid: always,
+        check: Check::Whole(always),
     },
     Rule {
         entity: PiiEntity::Phone,
         pattern: r"\+[1-9][0-9]{6,14}(?-u:\b)|(?:\([0-9]{3}\)|(?-u:\b)[0-9]{3})[\s.\-][0-9]{3}[\s.\-][0-9]{4}(?-u:\b)|(?-u:\b)1[3-9][0-9]{9}(?-u:\b)",
-        valid: always,
+        check: Check::Whole(always),
     },
     Rule {
         entity: PiiEntity::CreditCard,
-        pattern: r"(?-u:\b)[0-9](?:[ \-]?[0-9]){12,18}(?-u:\b)",
-        valid: payment_card,
+        pattern: r"(?-u:\b)[0-9]+(?:[ \-][0-9]+)*(?-u:\b)",
+        check: Check::Parts(card_parts),
     },
     Rule {
         entity: PiiEntity::UsSsn,
         pattern: r"(?-u:\b)[0-9]{3}-[0-9]{2}-[0-9]{4}(?-u:\b)",
-        valid: us_ssn,
+        check: Check::Whole(us_ssn),
     },
     Rule {
         entity: PiiEntity::CnIdCard,
         pattern: r"(?-u:\b)[1-9][0-9]{5}(?:19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx](?-u:\b)",
-        valid: cn_id_card,
+        check: Check::Whole(cn_id_card),
     },
     Rule {
         entity: PiiEntity::IpAddress,
         pattern: r"(?-u:\b)(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?-u:\b)",
-        valid: ipv4,
+        check: Check::Whole(ipv4),
     },
     Rule {
         entity: PiiEntity::IpAddress,
         pattern: r"(?i)(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}",
-        valid: ipv6,
+        check: Check::Whole(ipv6),
     },
 ];
 
@@ -94,25 +103,74 @@ fn digits(s: &str) -> Vec<u32> {
     s.chars().filter_map(|c| c.to_digit(10)).collect()
 }
 
-fn payment_card(s: &str) -> bool {
-    let d = digits(s);
-    if !(13..=19).contains(&d.len()) {
-        return false;
-    }
-    let sum: u32 = d
-        .iter()
-        .rev()
-        .enumerate()
-        .map(|(i, v)| {
-            if i % 2 == 1 {
-                let doubled = v * 2;
-                if doubled > 9 { doubled - 9 } else { doubled }
-            } else {
-                *v
+const CARD_DIGITS: std::ops::RangeInclusive<usize> = 13..=19;
+
+fn doubled(d: u32) -> u32 {
+    let twice = d * 2;
+    if twice > 9 { twice - 9 } else { twice }
+}
+
+/// Every Luhn-valid run of 13 to 19 digits that starts and ends on a separator boundary of
+/// `run` (digit groups split by spaces or dashes). Noise groups before or after a real card
+/// number cannot hide it, and overlapping candidates are all reported.
+fn card_parts(run: &str) -> Vec<Range<usize>> {
+    let mut groups: Vec<(Range<usize>, usize, usize)> = Vec::new();
+    let mut digits: Vec<u32> = Vec::new();
+    let mut open: Option<usize> = None;
+    for (i, c) in run.char_indices().chain(std::iter::once((run.len(), ' '))) {
+        match (c.to_digit(10), open) {
+            (Some(d), None) => {
+                open = Some(i);
+                groups.push((i..i, digits.len(), 0));
+                digits.push(d);
             }
-        })
-        .sum();
-    sum % 10 == 0
+            (Some(d), Some(_)) => digits.push(d),
+            (None, Some(start)) => {
+                open = None;
+                if let Some(g) = groups.last_mut() {
+                    g.0 = start..i;
+                    g.2 = digits.len() - g.1;
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    let mut dbl_even = vec![0u32];
+    let mut dbl_odd = vec![0u32];
+    for (j, d) in digits.iter().enumerate() {
+        let (even, odd) = if j % 2 == 0 {
+            (doubled(*d), *d)
+        } else {
+            (*d, doubled(*d))
+        };
+        dbl_even.push(dbl_even.last().copied().unwrap_or(0) + even);
+        dbl_odd.push(dbl_odd.last().copied().unwrap_or(0) + odd);
+    }
+    let luhn = |from: usize, to: usize| {
+        let table = if (to - 1).is_multiple_of(2) {
+            &dbl_odd
+        } else {
+            &dbl_even
+        };
+        match (table.get(to), table.get(from)) {
+            (Some(hi), Some(lo)) => (hi - lo) % 10 == 0,
+            _ => false,
+        }
+    };
+    let mut parts = Vec::new();
+    for (a, (first, from, _)) in groups.iter().enumerate() {
+        let mut count = 0;
+        for (last, _, n) in groups.get(a..).into_iter().flatten() {
+            count += n;
+            if count > *CARD_DIGITS.end() {
+                break;
+            }
+            if CARD_DIGITS.contains(&count) && luhn(*from, from + count) {
+                parts.push(first.start..last.end);
+            }
+        }
+    }
+    parts
 }
 
 fn us_ssn(s: &str) -> bool {
@@ -148,7 +206,7 @@ fn ipv6(s: &str) -> bool {
 struct Compiled {
     entity: PiiEntity,
     re: Regex,
-    valid: fn(&str) -> bool,
+    check: Check,
 }
 
 static COMPILED: LazyLock<Result<Vec<Compiled>, regex::Error>> = LazyLock::new(|| {
@@ -158,7 +216,7 @@ static COMPILED: LazyLock<Result<Vec<Compiled>, regex::Error>> = LazyLock::new(|
             Regex::new(r.pattern).map(|re| Compiled {
                 entity: r.entity,
                 re,
-                valid: r.valid,
+                check: r.check,
             })
         })
         .collect()
@@ -175,12 +233,20 @@ pub fn scan(text: &str, entities: &[PiiEntity]) -> Vec<Finding<PiiEntity>> {
         .iter()
         .filter(|r| entities.contains(&r.entity))
         .flat_map(|r| {
-            r.re.find_iter(&normalized.text)
-                .filter(move |m| (r.valid)(m.as_str()))
-                .map(move |m| Finding {
+            r.re.find_iter(&normalized.text).flat_map(move |m| {
+                let ranges = match r.check {
+                    Check::Whole(valid) if valid(m.as_str()) => vec![m.range()],
+                    Check::Whole(_) => Vec::new(),
+                    Check::Parts(split) => split(m.as_str())
+                        .into_iter()
+                        .map(|p| m.start() + p.start..m.start() + p.end)
+                        .collect(),
+                };
+                ranges.into_iter().map(move |range| Finding {
                     kind: r.entity,
-                    range: m.range(),
+                    range,
                 })
+            })
         })
         .collect();
     resolve(found)
