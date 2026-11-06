@@ -20,6 +20,7 @@ use litellm_infra_providers_anthropic::{
 use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps, UnregisteredQuirk};
 use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_providers_native::ollama::{self, OllamaAdapter, OllamaDeps};
+use litellm_infra_providers_openai::{AZURE_ID, AzureOpenAiAdapter, BuildError, OPENAI_ID, OpenAiAdapter};
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_ports::config::{CredentialRow, DeploymentRow};
 use litellm_ports::provider::{ProviderRegistry, RegistryError, ResolvedCredentials};
@@ -33,6 +34,8 @@ pub(crate) enum ProvidersError {
     Quirk(#[from] UnregisteredQuirk),
     #[error(transparent)]
     Registry(#[from] RegistryError),
+    #[error(transparent)]
+    OpenAi(#[from] BuildError),
 }
 
 /// The registry of the providers calls are routed to, and the adapters that format their
@@ -42,6 +45,8 @@ pub(crate) struct Providers {
     adapters: BTreeMap<String, CompatAdapter>,
     ollama: OllamaAdapter,
     anthropic: AnthropicAdapter,
+    openai: OpenAiAdapter,
+    azure: AzureOpenAiAdapter,
 }
 
 fn anthropic_deps(deps: &CompatDeps, betas: &BTreeSet<String>) -> AnthropicDeps {
@@ -66,6 +71,8 @@ pub(crate) fn build(
     let mut ports = vec![
         OllamaAdapter::new(ollama.clone()).ports(),
         AnthropicAdapter::new(anthropic_deps(deps, &anthropic_betas)).ports(),
+        OpenAiAdapter::openai(deps)?.ports(),
+        AzureOpenAiAdapter::azure(deps)?.ports(),
     ];
     let mut adapters = BTreeMap::new();
     for spec in specs.iter() {
@@ -80,6 +87,8 @@ pub(crate) fn build(
         adapters,
         ollama: OllamaAdapter::new(ollama),
         anthropic: AnthropicAdapter::new(anthropic_deps(deps, &anthropic_betas)),
+        openai: OpenAiAdapter::openai(deps)?,
+        azure: AzureOpenAiAdapter::azure(deps)?,
     })
 }
 
@@ -98,6 +107,8 @@ impl Providers {
             adapters: self.adapters,
             ollama: self.ollama,
             anthropic: self.anthropic,
+            openai: self.openai,
+            azure: self.azure,
         }
     }
 }
@@ -112,12 +123,14 @@ pub(crate) struct ProductionCredentials {
     adapters: BTreeMap<String, CompatAdapter>,
     ollama: OllamaAdapter,
     anthropic: AnthropicAdapter,
+    openai: OpenAiAdapter,
+    azure: AzureOpenAiAdapter,
 }
 
 impl ProductionCredentials {
     /// How many providers this resolver formats credentials for.
     pub(crate) fn provider_count(&self) -> usize {
-        self.adapters.len().saturating_add(2)
+        self.adapters.len().saturating_add(4)
     }
 
     /// `key` as the provider's adapter sends it.
@@ -126,6 +139,10 @@ impl ProductionCredentials {
             self.ollama.credentials_for(key)
         } else if provider == ANTHROPIC_ID {
             self.anthropic.credentials_for(key)
+        } else if provider == OPENAI_ID {
+            self.openai.credentials_for(key)
+        } else if provider == AZURE_ID {
+            self.azure.credentials_for(key)
         } else {
             self.adapters
                 .get(provider)
@@ -140,6 +157,8 @@ impl ProductionCredentials {
     fn serves(&self, provider: &str) -> bool {
         provider == ollama::PROVIDER_ID
             || provider == ANTHROPIC_ID
+            || provider == OPENAI_ID
+            || provider == AZURE_ID
             || self.adapters.contains_key(provider)
     }
 
@@ -157,7 +176,7 @@ impl ProductionCredentials {
             tracing::error!(credential = %row.id, %error, "a stored credential cannot be opened");
             AppError::Internal("a stored credential cannot be opened")
         })?;
-        let CredentialPayload::ApiKey(api_key) = payload else {
+        let (CredentialPayload::ApiKey(api_key) | CredentialPayload::AzureApiKey(api_key)) = payload else {
             tracing::error!(credential = %row.id, kind = row.kind.name(), "the credential kind is not served by this provider");
             return Err(AppError::Internal(
                 "the credential kind is not served by this provider",
