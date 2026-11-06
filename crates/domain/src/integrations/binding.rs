@@ -56,8 +56,9 @@ pub fn scope_owner(scope: &IntegrationScope) -> Option<OrgId> {
 
 /// A platform destination may use only platform credentials; an organization, team or key
 /// destination only credentials of its own organization. Personal credentials are never usable
-/// by a destination. The endpoint must be covered by `allowed_origins` (none listed means none
-/// allowed).
+/// by a destination. A secret only travels over https, and only to an origin the credential
+/// lists: an exact entry matches as written, a `.suffix` entry only on the default port (none
+/// listed means none allowed).
 pub fn check_binding(
     scope: &IntegrationScope,
     endpoint: Option<&Url>,
@@ -67,10 +68,10 @@ pub fn check_binding(
         return Err(BindingError::NotFound);
     }
     let allowed = endpoint.is_some_and(|url| {
-        credential
-            .allowed_origins
-            .iter()
-            .any(|entry| origin_matches(entry, url))
+        url.scheme() == "https"
+            && credential.allowed_origins.iter().any(|entry| {
+                origin_matches(entry, url) && (!entry.starts_with('.') || url.port().is_none())
+            })
     });
     if allowed {
         Ok(())
