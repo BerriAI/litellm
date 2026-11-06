@@ -15,7 +15,7 @@ use litellm_domain::router::affinity::AffinityMode;
 use litellm_domain::router::continuity::ContinuityPolicy;
 use litellm_domain::router::policy::{
     AffinityPolicy, ClientCredentials, ClientCredentialsMode, CooldownPolicy, DeploymentParams,
-    Endpoint, Hedge, K8sEndpoint, K8sScheme, PodSelection, PolicyError, PromptTemplate,
+    Endpoint, FailedJobBilling, Hedge, K8sEndpoint, K8sScheme, PodSelection, PolicyError, PromptTemplate,
     RoleAffixes, RoutingPolicy, TimeoutPolicy, UnsupportedPolicy, validate_deployment_tags,
     validate_upstream_model,
 };
@@ -127,6 +127,13 @@ pub(crate) fn full_deployment_params() -> DeploymentParams {
         forward_end_user_as_user: true,
         embeddings_max_batch: Some(nz(16)),
         provider: BTreeMap::from([("region".to_owned(), "eastus2".to_owned())]),
+        webrtc_allowed: true,
+        max_call_seconds: Some(nz(900)),
+        compact: true,
+        conversation_store: true,
+        max_response_output_tokens: Some(nz(2048)),
+        agent_max_cost: Some(rust_decimal::Decimal::new(25, 1)),
+        failed_job_billing: Some(FailedJobBilling::Charged),
     }
 }
 
