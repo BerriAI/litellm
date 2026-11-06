@@ -625,11 +625,13 @@ fn provider_services(
         clock,
         ids: Arc::new(UlidGen),
     };
-    let built = providers::build(&boot.spec_set, &deps, ollama).map_err(fail(
-        SCHEDULER,
-        Exit::Other,
-        "providers_invalid",
-    ))?;
+    let built = providers::build(
+        &boot.spec_set,
+        &deps,
+        ollama,
+        cfg.providers.anthropic.betas.clone(),
+    )
+    .map_err(fail(SCHEDULER, Exit::Other, "providers_invalid"))?;
     let registry = Arc::clone(&built.registry);
     let credentials = built.credentials(
         snapshot.clone(),

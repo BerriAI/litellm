@@ -222,6 +222,8 @@ pub(crate) struct BootstrapConfig {
     pub(crate) license: LicenseSection,
     #[serde(default)]
     pub(crate) identity: IdentitySection,
+    #[serde(default)]
+    pub(crate) providers: ProvidersSection,
 }
 
 impl BootstrapConfig {
@@ -1882,6 +1884,38 @@ fn de_capabilities<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeSet<Capabilit
                 "unknown capability (mock, deployment_pin, byok_request, redaction_opt_out)",
             )
         })
+}
+
+/// `[providers]`: settings of the provider adapters that belong to the process, not to a
+/// deployment.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct ProvidersSection {
+    pub(crate) anthropic: AnthropicSection,
+}
+
+/// `[providers.anthropic]` (plan Task 35): the `anthropic-beta` values the gateway may send. An
+/// empty list, the default, sends none.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct AnthropicSection {
+    #[serde(deserialize_with = "de_betas")]
+    pub(crate) betas: BTreeSet<String>,
+}
+
+fn de_betas<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeSet<String>, D::Error> {
+    let betas = Vec::<String>::deserialize(d)?;
+    if let Some(bad) = betas.iter().find(|beta| {
+        beta.is_empty()
+            || !beta
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    }) {
+        return Err(de::Error::custom(format!(
+            "beta `{bad}` must be lowercase letters, digits, `-` and `_`"
+        )));
+    }
+    Ok(betas.into_iter().collect())
 }
 
 /// `[cost_bound]` (E-T10-1): the margin added to a `count_tokens` estimate when a call is bounded.

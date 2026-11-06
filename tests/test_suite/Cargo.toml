@@ -46,6 +46,7 @@ litellm-ports.workspace = true
 litellm-app.workspace = true
 litellm-infra-http.workspace = true
 litellm-infra-providers-core.workspace = true
+litellm-infra-providers-anthropic.workspace = true
 litellm-infra-providers-compat.workspace = true
 litellm-infra-providers-native.workspace = true
 phf.workspace = true

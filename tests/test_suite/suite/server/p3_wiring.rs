@@ -1092,6 +1092,21 @@ async fn inference_sections_reject_unknown_and_out_of_range_values() {
             toml::Value::Integer(100),
             "estimate_margin_permille",
         ),
+        (
+            "providers.anthropic.betas",
+            toml::Value::Array(vec![text("web-search-2025-03-05,other")]),
+            "must be lowercase",
+        ),
+        (
+            "providers.anthropic.betas",
+            toml::Value::Array(vec![text("")]),
+            "must be lowercase",
+        ),
+        (
+            "providers.anthropic.unknown",
+            toml::Value::Boolean(true),
+            "unknown",
+        ),
         ("http.record.dir", text("/tmp/recordings"), "not wired"),
         (
             "http.egress.allow_private_cidrs",
@@ -1231,6 +1246,14 @@ async fn inference_sections_reject_unknown_and_out_of_range_values() {
             config,
             "cost_bound.estimate_margin_permille",
             toml::Value::Integer(1000),
+        );
+        set(
+            config,
+            "providers.anthropic.betas",
+            toml::Value::Array(vec![
+                text("web-search-2025-03-05"),
+                text("context-management-2025-06-27"),
+            ]),
         );
         set(
             config,

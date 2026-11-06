@@ -2,7 +2,7 @@
 //! design §7.3, §8.13). Part A registers the adapters of the built-in OpenAI-compatible specs;
 //! the native adapters of Part B are added to [`build`] as their tasks land (ollama, Task 32).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
@@ -14,6 +14,9 @@ use litellm_domain::credential::CredentialPayload;
 use litellm_domain::ids::CredentialId;
 use litellm_domain::secret_ref::SecretField;
 use litellm_infra_postgres::credentials::PgCredentialRepo;
+use litellm_infra_providers_anthropic::{
+    AnthropicAdapter, AnthropicDeps, BetaPolicy, PROVIDER_ID as ANTHROPIC_ID,
+};
 use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps, UnregisteredQuirk};
 use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_providers_native::ollama::{self, OllamaAdapter, OllamaDeps};
@@ -38,6 +41,18 @@ pub(crate) struct Providers {
     pub(crate) registry: Arc<ProviderRegistry>,
     adapters: BTreeMap<String, CompatAdapter>,
     ollama: OllamaAdapter,
+    anthropic: AnthropicAdapter,
+}
+
+fn anthropic_deps(deps: &CompatDeps, betas: &BTreeSet<String>) -> AnthropicDeps {
+    AnthropicDeps {
+        http: deps.http.clone(),
+        global_policy: deps.global_policy.clone(),
+        prices: Arc::clone(&deps.prices),
+        clock: Arc::clone(&deps.clock),
+        betas: BetaPolicy::new(betas.iter().cloned()),
+        estimate_margin_permille: deps.estimate_margin_permille,
+    }
 }
 
 /// One adapter per built-in spec and the native adapters. The adapter that serves calls is
@@ -46,8 +61,12 @@ pub(crate) fn build(
     specs: &SpecSet,
     deps: &CompatDeps,
     ollama: OllamaDeps,
+    anthropic_betas: BTreeSet<String>,
 ) -> Result<Providers, ProvidersError> {
-    let mut ports = vec![OllamaAdapter::new(ollama.clone()).ports()];
+    let mut ports = vec![
+        OllamaAdapter::new(ollama.clone()).ports(),
+        AnthropicAdapter::new(anthropic_deps(deps, &anthropic_betas)).ports(),
+    ];
     let mut adapters = BTreeMap::new();
     for spec in specs.iter() {
         ports.push(CompatAdapter::new(deps.clone(), Arc::clone(spec))?.ports());
@@ -60,6 +79,7 @@ pub(crate) fn build(
         registry: Arc::new(ProviderRegistry::new(ports)?),
         adapters,
         ollama: OllamaAdapter::new(ollama),
+        anthropic: AnthropicAdapter::new(anthropic_deps(deps, &anthropic_betas)),
     })
 }
 
@@ -77,6 +97,7 @@ impl Providers {
             secrets,
             adapters: self.adapters,
             ollama: self.ollama,
+            anthropic: self.anthropic,
         }
     }
 }
@@ -90,18 +111,21 @@ pub(crate) struct ProductionCredentials {
     secrets: Arc<Resolver>,
     adapters: BTreeMap<String, CompatAdapter>,
     ollama: OllamaAdapter,
+    anthropic: AnthropicAdapter,
 }
 
 impl ProductionCredentials {
     /// How many providers this resolver formats credentials for.
     pub(crate) fn provider_count(&self) -> usize {
-        self.adapters.len().saturating_add(1)
+        self.adapters.len().saturating_add(2)
     }
 
     /// `key` as the provider's adapter sends it.
     fn format(&self, provider: &str, key: &SecretValue) -> Result<ResolvedCredentials, AppError> {
         let formatted = if provider == ollama::PROVIDER_ID {
             self.ollama.credentials_for(key)
+        } else if provider == ANTHROPIC_ID {
+            self.anthropic.credentials_for(key)
         } else {
             self.adapters
                 .get(provider)
@@ -114,7 +138,9 @@ impl ProductionCredentials {
     }
 
     fn serves(&self, provider: &str) -> bool {
-        provider == ollama::PROVIDER_ID || self.adapters.contains_key(provider)
+        provider == ollama::PROVIDER_ID
+            || provider == ANTHROPIC_ID
+            || self.adapters.contains_key(provider)
     }
 
     fn row(&self, deployment: &DeploymentRow, id: CredentialId) -> Option<CredentialRow> {
