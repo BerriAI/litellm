@@ -13,11 +13,13 @@ use jiff::{SignedDuration, Timestamp};
 use litellm_ports::clock::Clock;
 use litellm_ports::jobs::{JobError, JobLock, JobRunRepo, LeaderLease};
 use litellm_ports::ops::Role;
+use litellm_ports::telemetry::JobRunStats;
 use tokio::sync::watch;
 use tokio::task::{Id, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
+use super::metrics::{JobMetricsSource, LeaderBoard};
 use super::{DynJob, Schedule, align_daily};
 
 /// Runs registered jobs on this instance while it leads them.
@@ -28,6 +30,7 @@ pub struct JobScheduler<L: JobLock, R: JobRunRepo, C: Clock> {
     role: Role,
     election_interval: Duration,
     jobs: Vec<Arc<dyn DynJob>>,
+    leaders: LeaderBoard,
 }
 
 /// How one run ended.
@@ -75,6 +78,7 @@ impl<L: JobLock, R: JobRunRepo + 'static, C: Clock> JobScheduler<L, R, C> {
             role,
             election_interval,
             jobs: Vec::new(),
+            leaders: LeaderBoard::default(),
         }
     }
 
@@ -82,8 +86,19 @@ impl<L: JobLock, R: JobRunRepo + 'static, C: Clock> JobScheduler<L, R, C> {
         self.jobs.push(Arc::from(job));
     }
 
+    /// The gauges of every job registered so far, whichever role runs it. Call it after the last
+    /// `register`: a job registered later has no series.
+    pub fn metrics_source(&self, stats: Arc<dyn JobRunStats>) -> JobMetricsSource {
+        JobMetricsSource::new(
+            self.jobs.iter().map(|job| job.name()).collect(),
+            self.leaders.clone(),
+            stats,
+        )
+    }
+
     /// Runs until `shutdown`; then cancels running jobs, waits for them and releases every lock.
     pub async fn run(self, shutdown: CancellationToken) {
+        let leaders = self.leaders.clone();
         let mut slots = self.slots();
         let mut lost = self.lock.lost();
         lost.mark_unchanged();
@@ -95,6 +110,12 @@ impl<L: JobLock, R: JobRunRepo + 'static, C: Clock> JobScheduler<L, R, C> {
             slots_by_task: HashMap::new(),
         };
         loop {
+            leaders.publish(
+                slots
+                    .iter()
+                    .filter(|slot| slot.lease.is_some())
+                    .map(|slot| slot.job.name()),
+            );
             self.start_due(&mut slots, &mut runs);
             let wake = self.next_wake(&slots);
             tokio::select! {
@@ -117,6 +138,7 @@ impl<L: JobLock, R: JobRunRepo + 'static, C: Clock> JobScheduler<L, R, C> {
             }
         }
         self.stop(slots, runs).await;
+        leaders.publish(std::iter::empty());
     }
 
     fn slots(&self) -> Vec<Slot> {

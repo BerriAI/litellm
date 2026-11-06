@@ -493,3 +493,64 @@ async fn prometheus_tenant_labels_refuse_request_id_and_widening_with_exit_2() {
     assert_eq!(code, Some(2), "{stderr}");
     assert!(stderr.contains("telemetry.prometheus"), "{stderr}");
 }
+
+/// The names in `job_runs` once the elections have settled: one row per job a leader was elected
+/// for, and the table stops growing.
+async fn elected_jobs(gateway: &Gateway) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut previous = Vec::new();
+    let mut unchanged = 0;
+    loop {
+        let mut names = sqlx::query_scalar!("SELECT job_name FROM job_runs")
+            .fetch_all(gateway.pool())
+            .await
+            .unwrap();
+        names.sort();
+        unchanged = if !names.is_empty() && names == previous {
+            unchanged + 1
+        } else {
+            0
+        };
+        if unchanged >= 3 {
+            return names;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "elections never settled: {names:?}"
+        );
+        previous = names;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn every_job_the_server_runs_has_job_series_and_the_platform_gauges_are_served() {
+    let (gateway, _) = gateway_with_private_group("metrics_job_coverage", false).await;
+    let jobs = elected_jobs(&gateway).await;
+    let (status, body) = gateway.server().get_metrics("/metrics", &[]).await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    for job in &jobs {
+        for family in [
+            "litellm_job_last_success_timestamp_seconds",
+            "litellm_job_failures_total",
+            "litellm_job_leader",
+        ] {
+            assert!(
+                body.contains(&format!(r#"{family}{{job="{job}"}} "#)),
+                "{job} has no {family} series:\n{body}"
+            );
+        }
+    }
+    for series in [
+        r#"litellm_billing_operations{state="reserved"} 0"#,
+        r#"litellm_billing_oldest_operation_age_seconds{state="uncertain"} 0"#,
+        "litellm_billing_recovery_lag_seconds 0",
+        "litellm_event_log_backlog 0",
+        "litellm_config_snapshot_revision ",
+        "litellm_config_snapshot_age_seconds ",
+        "litellm_outbox_depth ",
+    ] {
+        assert!(body.contains(series), "{series} is not served:\n{body}");
+    }
+}

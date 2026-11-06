@@ -15,6 +15,7 @@ use litellm_ports::config::{
     ConfigNotification, ConfigScope, ConfigSubscription, GlobalConfig, RevisionVector,
     SnapshotError, SnapshotSource, SubscriptionEvent,
 };
+use litellm_ports::telemetry::{NoopPlatformMetrics, PlatformMetrics};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -88,6 +89,9 @@ pub struct Reloader<S: SnapshotSource, K: CatalogStore, C: Clock> {
     events: broadcast::Sender<ReloaderEvent>,
     /// End-user changes go to the EndUser cache, never to the snapshot (D16, R5).
     end_users: broadcast::Sender<EndUserInvalidation>,
+    metrics: Arc<dyn PlatformMetrics>,
+    /// Whether a subscription was established before, so that the next one is a reconnect.
+    subscribed_before: bool,
 }
 
 impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
@@ -105,8 +109,16 @@ impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
             shared,
             events,
             end_users,
+            metrics: Arc::new(NoopPlatformMetrics),
+            subscribed_before: false,
         };
         (reloader, handle)
+    }
+
+    /// Counts every subscription established after the first as a LISTEN reconnect.
+    pub fn with_metrics(mut self, metrics: Arc<dyn PlatformMetrics>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// Best-effort event feed for observers: a receiver that falls more than `EVENT_CAPACITY`
@@ -228,6 +240,10 @@ impl<S: SnapshotSource, K: CatalogStore, C: Clock> Reloader<S, K, C> {
     async fn subscribe_inner(&mut self) -> Result<(), ReloadError> {
         let subscription = self.source.subscribe().await?;
         self.subscription = Some(subscription);
+        if self.subscribed_before {
+            self.metrics.config_listen_reconnect();
+        }
+        self.subscribed_before = true;
         tracing::info!("configuration subscription established");
         self.send_end_user(EndUserInvalidation::Clear);
         self.emit(ReloaderEvent::Subscribed);

@@ -32,7 +32,7 @@ use litellm_app::cache::{ResponseCache, RetentionNotRecorded};
 use litellm_app::catalog::CatalogRefreshJob;
 use litellm_app::catalog::SnapshotPrices;
 use litellm_app::config::seed::{SeedError, SeedImporter};
-use litellm_app::config::{ReloadError, Reloader, SnapshotHandle};
+use litellm_app::config::{ConfigSnapshotSource, ReloadError, Reloader, SnapshotHandle};
 use litellm_app::end_users::EndUserCache;
 use litellm_app::identity::api_auth::ApiAuthenticator;
 use litellm_app::inference::models::Models;
@@ -81,6 +81,7 @@ use litellm_infra_postgres::platform_stats::PgPlatformStats;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::pricing::PgPricingRepo;
 use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
+use litellm_infra_postgres::scrape_stats::{PgJobRunStats, PgLedgerStats};
 use litellm_infra_postgres::seed::PgSeedRepo;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
@@ -94,6 +95,7 @@ use litellm_infra_redis::{
 use litellm_infra_secrets::provenance::KeyRingSealer;
 use litellm_infra_secrets::{KeyRing, Resolver};
 use litellm_infra_telemetry::budget_sources::{COUNTS_TTL, OrgBudgetSource, PlatformCountsSource};
+use litellm_infra_telemetry::ledger_sources::{LEDGER_TTL, LedgerSource};
 use litellm_infra_telemetry::listener::{MetricsTls, ServeConfig, serve as serve_metrics};
 use litellm_infra_telemetry::metrics::MetricsRegistry;
 use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
@@ -107,7 +109,7 @@ use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Rol
 use litellm_ports::provider::{PriceLookup, ProviderRegistry};
 use litellm_ports::secrets::KekId;
 use litellm_ports::secrets::{KekStore, SecretResolver};
-use litellm_ports::telemetry::{PlatformStats, ServiceMetrics};
+use litellm_ports::telemetry::{PlatformMetrics, PlatformStats, ServiceMetrics};
 use litellm_ports::tokenizer::Tokenizer;
 use litellm_util::secret::SecretValue;
 use tokio::net::TcpListener;
@@ -403,7 +405,8 @@ async fn start(
     let keys = KeySpace::new(&redis_config.key_prefix);
     let redis = RedisClient::connect_lazy(redis_config);
     life.completed(REDIS);
-    let (reloader, snapshot) = load_config(cfg, &pools, &secrets, life).await?;
+    let metrics = metrics_registry(cfg)?;
+    let (reloader, snapshot) = load_config(cfg, &pools, &secrets, &metrics, life).await?;
     let limiter = RedisLimiter::new(redis.clone(), keys.clone(), PERMIT_TTL);
     let auth = authenticator(cfg, &pools, limiter, &snapshot, secrets.master_key.clone())?;
     let end_users = Arc::new(EndUserCache::new(
@@ -425,9 +428,10 @@ async fn start(
         .await
         .map_err(fail(SCHEDULER, Exit::Dependency, "postgres_error"))?;
     life.lock = Some(lock.clone());
-    let billing = PgBillingRepo::new(&pools, cfg.billing.billing_config(), Arc::new(UlidGen));
+    let billing = PgBillingRepo::new(&pools, cfg.billing.billing_config(), Arc::new(UlidGen))
+        .with_metrics(Arc::clone(&metrics) as Arc<dyn PlatformMetrics>);
     let health_store = Arc::new(RedisHealthStore::new(redis.clone(), keys.clone()));
-    let metrics = metrics_registry(cfg, &pools, &snapshot, &health_store)?;
+    register_scrape_sources(&metrics, cfg, &pools, &snapshot, &health_store);
     let providers = provider_services(&boot, &pools, &secrets, &snapshot, &metrics)?;
     let jobs = scheduler(
         &boot,
@@ -443,6 +447,10 @@ async fn start(
             instance,
         },
     )?;
+    metrics.register_source(
+        "jobs",
+        Arc::new(jobs.metrics_source(Arc::new(PgJobRunStats::new(&pools)))),
+    );
     let (pg_health, pg_health_feed) = PgHealthFeed::channel();
     let backlog = billing_loops(
         cfg,
@@ -570,13 +578,8 @@ struct ProviderServices {
     served: usize,
 }
 
-/// The registry of the process, with the gauges read from the route health at scrape time.
-fn metrics_registry(
-    cfg: &BootstrapConfig,
-    pools: &PgPools,
-    snapshot: &SnapshotHandle,
-    health: &Arc<RedisHealthStore>,
-) -> Result<Arc<MetricsRegistry>, StartupError> {
+/// The registry of the process, built before anything that reports into it.
+fn metrics_registry(cfg: &BootstrapConfig) -> Result<Arc<MetricsRegistry>, StartupError> {
     let org_whitelist: BTreeSet<OrgId> = cfg
         .telemetry
         .metrics
@@ -584,14 +587,33 @@ fn metrics_registry(
         .iter()
         .copied()
         .collect();
-    let prometheus = cfg
-        .telemetry
-        .prometheus
-        .build()
-        .map_err(fail(SCHEDULER, Exit::Config, "metrics_invalid"))?;
-    let metrics = MetricsRegistry::with_prometheus(org_whitelist.clone(), &prometheus)
+    let prometheus = cfg.telemetry.prometheus.build().map_err(fail(
+        SCHEDULER,
+        Exit::Config,
+        "metrics_invalid",
+    ))?;
+    let metrics = MetricsRegistry::with_prometheus(org_whitelist, &prometheus)
         .map_err(fail(SCHEDULER, Exit::Other, "metrics_invalid"))?
         .with_scrape_timeout(cfg.telemetry.metrics.scrape_timeout);
+    Ok(Arc::new(metrics))
+}
+
+/// The gauges read at scrape time from the ledger, the tenancy tables, the route health and the
+/// published snapshot. The job gauges are registered with the scheduler, once every job is.
+fn register_scrape_sources(
+    metrics: &MetricsRegistry,
+    cfg: &BootstrapConfig,
+    pools: &PgPools,
+    snapshot: &SnapshotHandle,
+    health: &Arc<RedisHealthStore>,
+) {
+    let org_whitelist: BTreeSet<OrgId> = cfg
+        .telemetry
+        .metrics
+        .org_whitelist
+        .iter()
+        .copied()
+        .collect();
     let stats: Arc<dyn PlatformStats> = Arc::new(PgPlatformStats::new(pools));
     metrics.register_source(
         "platform_counts",
@@ -618,7 +640,20 @@ fn metrics_registry(
             org_whitelist,
         )),
     );
-    Ok(Arc::new(metrics))
+    metrics.register_source(
+        "ledger",
+        Arc::new(LedgerSource::new(
+            Arc::new(PgLedgerStats::new(pools)),
+            LEDGER_TTL,
+        )),
+    );
+    metrics.register_source(
+        "config_snapshot",
+        Arc::new(ConfigSnapshotSource::new(
+            snapshot.clone(),
+            Arc::new(SystemClock),
+        )),
+    );
 }
 
 /// Feeds the results of K8s pod discovery into the registry.
@@ -1286,19 +1321,23 @@ async fn load_config(
     cfg: &BootstrapConfig,
     pools: &PgPools,
     secrets: &Secrets,
+    metrics: &Arc<MetricsRegistry>,
     life: &mut Lifecycle,
 ) -> Result<(PgReloader, SnapshotHandle), StartupError> {
+    let platform = Arc::clone(metrics) as Arc<dyn PlatformMetrics>;
     let source = PgSnapshotSource::new(
         pools,
         secrets.listen_url.clone(),
         format!("litellm_listen_{}", instance_suffix(life.instance)),
-    );
-    let (mut reloader, snapshot) = Reloader::new(
+    )
+    .with_metrics(Arc::clone(&platform));
+    let (reloader, snapshot) = Reloader::new(
         source,
         PgCatalogStore::new(pools, Arc::new(UlidGen)),
         SystemClock,
         cfg.config_sync.reload_config(),
     );
+    let mut reloader = reloader.with_metrics(platform);
     reloader
         .subscribe()
         .await

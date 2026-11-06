@@ -1,5 +1,6 @@
 //! Leader-elected background jobs (design §8.16).
 
+mod metrics;
 mod scheduler;
 
 use std::fmt;
@@ -16,6 +17,7 @@ use litellm_ports::keys::KeyError;
 use litellm_ports::ops::RegistryError;
 use litellm_ports::secrets::{DekRepoError, KekStoreError};
 
+pub use metrics::JobMetricsSource;
 pub use scheduler::JobScheduler;
 
 use crate::config::Snapshot;

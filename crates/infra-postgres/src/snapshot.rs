@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
+use std::sync::Arc;
 
 use litellm_domain::admission::end_user::EndUserSource;
 use litellm_domain::admission::models::{
@@ -28,6 +29,7 @@ use litellm_ports::config::{
     RevisionVector, SnapshotError, SnapshotSource, TagRow, TeamRow,
 };
 use litellm_ports::secrets::{KekId, KekState, SealedRecord};
+use litellm_ports::telemetry::{NoopPlatformMetrics, PlatformMetrics};
 use litellm_util::error::value_free_de_message;
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
@@ -43,11 +45,20 @@ use crate::pools::PgPools;
 use crate::revision;
 
 /// Reads configuration through the admin pool and listens on a dedicated direct connection.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PgSnapshotSource {
     pool: PgPool,
     listen_url: SecretValue,
     application_name: String,
+    metrics: Arc<dyn PlatformMetrics>,
+}
+
+impl std::fmt::Debug for PgSnapshotSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgSnapshotSource")
+            .field("application_name", &self.application_name)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PgSnapshotSource {
@@ -61,7 +72,15 @@ impl PgSnapshotSource {
             pool: pools.admin().clone(),
             listen_url,
             application_name,
+            metrics: Arc::new(NoopPlatformMetrics),
         }
+    }
+
+    /// Reports the latency of each configuration notification this source's subscriptions
+    /// receive to `metrics`.
+    pub fn with_metrics(mut self, metrics: Arc<dyn PlatformMetrics>) -> PgSnapshotSource {
+        self.metrics = metrics;
+        self
     }
 
     async fn begin(&self) -> Result<Transaction<'static, Postgres>, SnapshotError> {
@@ -78,7 +97,13 @@ impl SnapshotSource for PgSnapshotSource {
     type Subscription = PgConfigSubscription;
 
     async fn subscribe(&self) -> Result<PgConfigSubscription, SnapshotError> {
-        PgConfigSubscription::connect(&self.listen_url, &self.application_name).await
+        PgConfigSubscription::connect(
+            &self.listen_url,
+            &self.application_name,
+            self.pool.clone(),
+            Arc::clone(&self.metrics),
+        )
+        .await
     }
 
     async fn load_full(&self) -> Result<ConfigSnapshotData, SnapshotError> {
