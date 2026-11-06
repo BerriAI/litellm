@@ -11,6 +11,7 @@ use litellm_domain::controls::{
     ControlContext, FaultInjection, FaultKind, PriorityInputs, RequestControls,
 };
 use litellm_domain::ids::ModelGroupId;
+use litellm_domain::integrations::binding::origin_matches;
 use litellm_domain::router::policy::{ClientCredentialsMode, Hedge, UnsupportedPolicy};
 use litellm_domain::router::retry::RetryPolicy;
 use litellm_domain::router::timeouts::request_budget;
@@ -227,16 +228,6 @@ pub fn byok<'a>(
         key: &credentials.api_key,
         base,
     }))
-}
-
-/// An exact `scheme://host[:port]` origin, or a `.suffix` of the host (§8.4.1.3).
-fn origin_matches(entry: &str, base: &Url) -> bool {
-    match entry.strip_prefix('.') {
-        Some(suffix) => base
-            .host_str()
-            .is_some_and(|host| host.ends_with(&format!(".{suffix}"))),
-        None => base.origin().ascii_serialization() == entry,
-    }
 }
 
 /// The failure an injected fault produces on attempt `attempt_index`, without any upstream call:

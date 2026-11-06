@@ -1,6 +1,7 @@
 //! Callback integration domain model (§8.19): events, scopes, delivery errors and the logging
 //! policy that bounds what content leaves the gateway.
 
+pub mod binding;
 pub mod delivery;
 pub mod event;
 pub mod kind;
