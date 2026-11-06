@@ -6,6 +6,7 @@ mod credentials;
 mod event_log;
 mod ids;
 mod instances;
+mod integrations;
 mod jobs;
 mod models;
 mod p4_schema;

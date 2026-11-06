@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE integrations\n                SET name = $3, config = $4, credential_id = $5, event_kinds = $6, status = $7,\n                    suppress_inherited = $8, content = $9, version = version + 1, updated_at = now()\n              WHERE id = $1 AND version = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Text",
+        "Jsonb",
+        "Uuid",
+        "TextArray",
+        "Text",
+        "Bool",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a817695c701c5bca886c300770355e8d31a68ebe8735263df0ed9fa0944d8641"
+}

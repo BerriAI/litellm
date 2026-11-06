@@ -64,7 +64,7 @@ struct Harness {
     log: PgEventLog,
 }
 
-fn t0() -> Timestamp {
+pub(super) fn t0() -> Timestamp {
     "2026-03-10T10:30:00Z".parse().unwrap()
 }
 
@@ -195,11 +195,11 @@ fn lease(epoch: i64) -> LeaderLease {
     }
 }
 
-fn u(n: u64) -> Ulid {
+pub(super) fn u(n: u64) -> Ulid {
     Ulid::from_parts(n, u128::from(n))
 }
 
-fn usage_event(n: u64, org: Ulid, team: Ulid, key: Option<Ulid>) -> UsageEvent {
+pub(super) fn usage_event(n: u64, org: Ulid, team: Ulid, key: Option<Ulid>) -> UsageEvent {
     UsageEvent {
         event_id: EventId::new(u(1000 + n)),
         operation_id: OperationId::new(u(2000 + n)),
