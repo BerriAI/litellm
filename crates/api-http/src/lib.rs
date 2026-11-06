@@ -4,6 +4,7 @@
 
 pub mod auth;
 pub mod client_ip;
+pub mod content_filter;
 pub mod error;
 pub mod inbound;
 pub mod inference;

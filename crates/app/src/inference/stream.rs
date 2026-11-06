@@ -14,6 +14,7 @@ use futures_util::stream::{self, BoxStream};
 use litellm_domain::admission::models::ResolvedModel;
 use litellm_domain::billing::{PartialEvidence, PartialReason, SafetyFactor, partial_usage};
 use litellm_domain::continuity::Provenance;
+use litellm_domain::guardrails::failure::GuardrailUnavailable;
 use litellm_domain::ids::{DeploymentId, ModelGroupId};
 use litellm_domain::router::commit::{CommitAction, CommitBuffer, EventKind};
 use litellm_domain::router::continuation::{Emitted, disqualifying};
@@ -39,6 +40,7 @@ use super::{CallEndpoint, CallResponse, ResponseBody};
 use crate::admission::Ticket;
 use crate::billing::{settle_item_mock, settle_item_partial};
 use crate::error::AppError;
+use crate::guardrails::errors::guardrail_field;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::plugins::PluginChain;
 use crate::router::{AttemptFailure, InFlight};
@@ -202,7 +204,7 @@ pub fn post_commit_error_frames(protocol: Protocol, e: &AppError) -> Vec<Bytes> 
             Some("error"),
             json!({
                 "type": "error",
-                "error": { "type": fields.messages_kind, "message": fields.message },
+                "error": fields.object(json!({ "type": fields.messages_kind, "message": fields.message })),
             }),
         ),
         Protocol::Responses => (
@@ -212,7 +214,7 @@ pub fn post_commit_error_frames(protocol: Protocol, e: &AppError) -> Vec<Bytes> 
                 "response": {
                     "object": "response",
                     "status": "failed",
-                    "error": { "code": fields.code, "message": fields.message },
+                    "error": fields.object(json!({ "code": fields.code, "message": fields.message })),
                 },
             }),
         ),
@@ -224,12 +226,12 @@ pub fn post_commit_error_frames(protocol: Protocol, e: &AppError) -> Vec<Bytes> 
         | Protocol::Embeddings => (
             None,
             json!({
-                "error": {
+                "error": fields.object(json!({
                     "message": fields.message,
                     "type": fields.kind,
                     "param": null,
                     "code": fields.code,
-                },
+                })),
             }),
         ),
     };
@@ -244,9 +246,17 @@ struct ErrorFields {
     messages_kind: &'static str,
     code: String,
     message: String,
+    guardrail: Option<Value>,
 }
 
 impl ErrorFields {
+    fn object(&self, mut error: Value) -> Value {
+        if let (Some(guardrail), Some(fields)) = (&self.guardrail, error.as_object_mut()) {
+            fields.insert("guardrail".to_owned(), guardrail.clone());
+        }
+        error
+    }
+
     fn of(e: &AppError) -> ErrorFields {
         match e {
             AppError::Upstream(error) => ErrorFields::upstream(error),
@@ -260,7 +270,26 @@ impl ErrorFields {
                     }
                 },
                 message: rejection.to_string(),
+                guardrail: None,
             },
+            AppError::GuardrailBlocked(blocked) => ErrorFields {
+                kind: "guardrail_blocked",
+                messages_kind: "invalid_request_error",
+                code: "content_policy_violation".to_owned(),
+                message: blocked.public_reason(),
+                guardrail: Some(guardrail_field(blocked)),
+            },
+            AppError::GuardrailPipelineBlocked(blocked) => ErrorFields {
+                kind: "guardrail_pipeline_error",
+                messages_kind: "invalid_request_error",
+                code: "guardrail_pipeline_blocked".to_owned(),
+                message: blocked.message(),
+                guardrail: None,
+            },
+            AppError::GuardrailUnavailable { .. } => ErrorFields::server(
+                GuardrailUnavailable::CODE,
+                "the guardrail check is temporarily unavailable",
+            ),
             AppError::PluginAborted => ErrorFields::server("plugin_aborted", &e.to_string()),
             AppError::SettlementUnavailable => {
                 ErrorFields::server("settlement_unavailable", &e.to_string())
@@ -283,6 +312,8 @@ impl ErrorFields {
             | AppError::EdgeRateLimited { .. }
             | AppError::LimiterUnavailable
             | AppError::ShuttingDown
+            | AppError::GuardrailProtocolUnsupported(_)
+            | AppError::GuardrailModificationForbidden
             | AppError::Internal(_) => {
                 ErrorFields::server("internal_error", "the gateway could not finish the stream")
             }
@@ -295,6 +326,7 @@ impl ErrorFields {
             messages_kind: "api_error",
             code: code.to_owned(),
             message: message.to_owned(),
+            guardrail: None,
         }
     }
 
@@ -317,6 +349,7 @@ impl ErrorFields {
             messages_kind,
             code: format!("upstream_{}", error.class.name()),
             message: error.to_string(),
+            guardrail: None,
         }
     }
 }
