@@ -373,6 +373,37 @@ impl ResourceRepo for PgResourceRepo {
         })
     }
 
+    fn active_by_kind<'a>(
+        &'a self,
+        kind: &'a str,
+        after: Option<&'a ManagedId>,
+        max: u32,
+    ) -> BoxFuture<'a, Result<Vec<ResourceRow>, ResourceStoreError>> {
+        Box::pin(async move {
+            let raw = sqlx::query_as!(
+                RawResource,
+                r#"SELECT r.id, r.internal_id, r.kind, r.parent_id, r.team_id, t.org_id,
+                          r.owner_user_id, r.owner_service_account_id, r.key_id, r.state,
+                          r.placement, r.min_bindings, r.min_bindings_any, r.purpose, r.metadata,
+                          r.bytes, r.version,
+                          (extract(epoch from r.created_at) * 1000000)::bigint AS "created_us!",
+                          (extract(epoch from r.expires_at) * 1000000)::bigint AS "expires_us",
+                          (extract(epoch from r.deleted_at) * 1000000)::bigint AS "deleted_us"
+                     FROM managed_resources r JOIN teams t ON t.id = r.team_id
+                    WHERE r.kind = $1 AND r.state = 'active'
+                      AND ($2::text IS NULL OR r.id > $2)
+                    ORDER BY r.id LIMIT $3"#,
+                kind,
+                after.map(ManagedId::as_str),
+                limit(max)
+            )
+            .fetch_all(&self.jobs)
+            .await
+            .map_err(db)?;
+            rows(raw)
+        })
+    }
+
     fn put_binding(&self, b: NewBinding) -> BoxFuture<'_, Result<(), ResourceStoreError>> {
         Box::pin(async move { put_binding_in(&self.pool, &b).await })
     }

@@ -15,6 +15,7 @@ use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::resources::misc::{ListQuery, MiscResources, placement_model};
+use litellm_app::resources::vector_store_api::VectorStoreResources;
 use litellm_app::responses::read::Read;
 use litellm_protocol::{assistants, containers, evals};
 use serde::de::DeserializeOwned;
@@ -84,6 +85,7 @@ pub(crate) fn routes<A: ApiAuthentication + 'static>() -> Router<Arc<Http<A>>> {
             .merge(containers_routes::<A>(prefix))
             .merge(evals_routes::<A>(prefix))
             .merge(skills_routes::<A>(prefix))
+            .merge(vector_stores_routes::<A>(prefix))
     })
 }
 
@@ -584,4 +586,170 @@ fn answered(answer: Read<Value>) -> Response {
         HeaderValue::from_static("application/json"),
     );
     response
+}
+
+/// As [`serve`], over the vector store use cases.
+async fn serve_vector_stores<A, B, F, Fut>(
+    http: Arc<Http<A>>,
+    req: Request,
+    route: &'static str,
+    work: F,
+) -> Response
+where
+    A: ApiAuthentication + 'static,
+    B: DeserializeOwned + Send + 'static,
+    F: FnOnce(VectorStoreResources<A>, Arc<Principal>, B, Placement) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<Read<Value>, AppError>> + Send + 'static,
+{
+    let svc = Arc::clone(&http.svc);
+    serve(http, req, route, move |_, p, body, at| {
+        work(VectorStoreResources::over(svc), p, body, at)
+    })
+    .await
+}
+
+/// As [`serve_placed`], over the vector store use cases.
+async fn serve_vector_stores_placed<A, B, F, Fut>(
+    http: Arc<Http<A>>,
+    req: Request,
+    route: &'static str,
+    work: F,
+) -> Response
+where
+    A: ApiAuthentication + 'static,
+    B: DeserializeOwned + Send + 'static,
+    F: FnOnce(VectorStoreResources<A>, Arc<Principal>, B, Placement) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<Read<Value>, AppError>> + Send + 'static,
+{
+    let svc = Arc::clone(&http.svc);
+    serve_placed(http, req, route, move |_, p, body, at| {
+        work(VectorStoreResources::over(svc), p, body, at)
+    })
+    .await
+}
+
+/// Vector stores under `/vector_stores` and the `/indexes` alias, with their files and search.
+fn vector_stores_routes<A: ApiAuthentication + 'static>(prefix: &str) -> Router<Arc<Http<A>>> {
+    ["/vector_stores", "/indexes"]
+        .into_iter()
+        .fold(Router::new(), |router, base| {
+            router.merge(vector_stores_family::<A>(prefix, base))
+        })
+}
+
+fn vector_stores_family<A: ApiAuthentication + 'static>(
+    prefix: &str,
+    base: &str,
+) -> Router<Arc<Http<A>>> {
+    let collection = leaked(prefix, base);
+    let one = leaked(prefix, &format!("{base}/{{id}}"));
+    let search = leaked(prefix, &format!("{base}/{{id}}/search"));
+    let files = leaked(prefix, &format!("{base}/{{id}}/files"));
+    let file = leaked(prefix, &format!("{base}/{{id}}/files/{{file}}"));
+    Router::new()
+        .route(
+            collection,
+            post(move |State(http): State<Arc<Http<A>>>, req: Request| {
+                serve_vector_stores_placed(
+                    http,
+                    req,
+                    collection,
+                    |vs, p, body: litellm_protocol::vector_stores::CreateRequest, at| async move {
+                        vs.create(&p, at.model()?, body).await
+                    },
+                )
+            })
+            .get(move |State(http): State<Arc<Http<A>>>, req: Request| {
+                serve_vector_stores(http, req, collection, |vs, p, _: Empty, at| async move {
+                    vs.list(&p, &at.list()?).await
+                })
+            }),
+        )
+        .route(
+            one,
+            get(
+                move |State(http): State<Arc<Http<A>>>, Path(id): Path<String>, req: Request| {
+                    serve_vector_stores(http, req, one, move |vs, p, _: Empty, _| async move {
+                        vs.get(&p, &id).await
+                    })
+                },
+            )
+            .post(
+                move |State(http): State<Arc<Http<A>>>, Path(id): Path<String>, req: Request| {
+                    serve_vector_stores(
+                        http,
+                        req,
+                        one,
+                        move |vs, p, body: litellm_protocol::vector_stores::UpdateRequest, _| async move {
+                            vs.update(&p, &id, body).await
+                        },
+                    )
+                },
+            )
+            .delete(
+                move |State(http): State<Arc<Http<A>>>, Path(id): Path<String>, req: Request| {
+                    serve_vector_stores(http, req, one, move |vs, p, _: Empty, _| async move {
+                        vs.delete(&p, &id).await
+                    })
+                },
+            ),
+        )
+        .route(
+            search,
+            post(
+                move |State(http): State<Arc<Http<A>>>, Path(id): Path<String>, req: Request| {
+                    serve_vector_stores(
+                        http,
+                        req,
+                        search,
+                        move |vs, p, body: litellm_protocol::vector_stores::SearchRequest, _| async move {
+                            vs.search(&p, &id, body).await
+                        },
+                    )
+                },
+            ),
+        )
+        .route(
+            files,
+            post(
+                move |State(http): State<Arc<Http<A>>>, Path(id): Path<String>, req: Request| {
+                    serve_vector_stores(
+                        http,
+                        req,
+                        files,
+                        move |vs, p, body: litellm_protocol::vector_stores::CreateFileRequest, _| async move {
+                            vs.attach(&p, &id, body).await
+                        },
+                    )
+                },
+            )
+            .get(
+                move |State(http): State<Arc<Http<A>>>, Path(id): Path<String>, req: Request| {
+                    serve_vector_stores(http, req, files, move |vs, p, _: Empty, at| async move {
+                        vs.list_files(&p, &id, &at.list()?).await
+                    })
+                },
+            ),
+        )
+        .route(
+            file,
+            get(
+                move |State(http): State<Arc<Http<A>>>,
+                      Path((id, file_id)): Path<(String, String)>,
+                      req: Request| {
+                    serve_vector_stores(http, req, file, move |vs, p, _: Empty, _| async move {
+                        vs.get_file(&p, &id, &file_id).await
+                    })
+                },
+            )
+            .delete(
+                move |State(http): State<Arc<Http<A>>>,
+                      Path((id, file_id)): Path<(String, String)>,
+                      req: Request| {
+                    serve_vector_stores(http, req, file, move |vs, p, _: Empty, _| async move {
+                        vs.delete_file(&p, &id, &file_id).await
+                    })
+                },
+            ),
+        )
 }
