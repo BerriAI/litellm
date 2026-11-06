@@ -4,7 +4,7 @@
 //! structure of D3 (adr_007 §1 caps, `BEGIN` counted, `COMMIT` not). The span of each
 //! transaction (`billing.admit_txn`, `billing.dispatch_txn`, `billing.settle_txn`,
 //! `billing.rebound_txn`, `billing.abort_txn`, `billing.accrue_txn`, `billing.evidence_txn`,
-//! `billing.take_over_txn`, `billing.resolve_txn`, `billing.adjust_txn`, `billing.renew_txn`,
+//! `billing.take_over_txn`, `billing.effects_txn`, `billing.resolve_txn`, `billing.adjust_txn`, `billing.renew_txn`,
 //! `billing.claim_txn`, `billing.expire_txn`, `billing.backlog_txn`, `billing.archive_txn`) records
 //! `db.statements`, `db.statements_after_lock` (statements after the `budget_accounts` lock) and
 //! `db.lock_held_us` (from the return of the locking statement to the end of the transaction;
@@ -13,6 +13,7 @@
 
 mod admit;
 mod archive;
+mod effects;
 mod lease;
 mod ptu;
 mod settle;
@@ -35,8 +36,8 @@ use litellm_domain::money::Money;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::{
     Accrual, AdmissionAlert, AdmissionBatch, AdmitError, Admitted, BacklogSnapshot, BillingError,
-    BillingRepo, Dispatched, ExpireOutcome, ExpiredOp, Lease, OperationScope, SettleOutcome,
-    Settled, SettlementBatch,
+    BillingRepo, Dispatched, ExpireOutcome, ExpiredOp, Lease, OperationScope, SettleEffect,
+    SettleOutcome, Settled, SettlementBatch,
 };
 use litellm_ports::clock::IdGen;
 use litellm_ports::jobs::LeaderLease;
@@ -53,6 +54,7 @@ use crate::pools::PgPools;
 use crate::tenancy::{Audited, write_audit, write_audit_details};
 
 pub use admit::{LimitCopy, refresh_limit_copies};
+pub(crate) use settle::{RollupKey, RollupSource, rollup_keys};
 
 /// `budget_adjustments.reason` length bound (DDL CHECK).
 const REASON_MAX_CHARS: usize = 1000;
@@ -67,8 +69,10 @@ pub struct BillingConfig {
     pub accrual_lookback_days: u32,
 }
 
-/// [`BillingRepo`] over the admission pool; the archive job runs on the jobs pool so it never
-/// holds admission connections (E-T12-1). Every id it writes (operations and their
+/// [`BillingRepo`]: admit and dispatch run on the admission pool, whose statement timeout bounds the
+/// time before a call is dispatched; settlement, lease renewal, takeover and recovery wait on hot
+/// account row locks as long as they must and run on the jobs pool (E-T26-3), as does the archive
+/// job (E-T12-1). Every id it writes (operations and their
 /// events, outbox rows, resolutions, adjustments, audit records) comes from `ids` (D5).
 #[derive(Clone)]
 pub struct PgBillingRepo {
@@ -185,7 +189,7 @@ impl BillingRepo for PgBillingRepo {
     async fn settle(&self, b: SettlementBatch) -> Result<Settled, BillingError> {
         let span = txn_span!("billing.settle_txn");
         let mut n = Statements::default();
-        let result = settle::settle(&self.pool, &*self.ids, b, &mut n)
+        let result = settle::settle(&self.jobs, &*self.ids, b, &mut n)
             .instrument(span.clone())
             .await;
         n.record(&span);
@@ -201,6 +205,16 @@ impl BillingRepo for PgBillingRepo {
         let span = txn_span!("billing.rebound_txn");
         let mut n = Statements::default();
         let result = admit::rebound(&self.pool, op, new_bound, lease, &mut n)
+            .instrument(span.clone())
+            .await;
+        n.record(&span);
+        result
+    }
+
+    async fn apply_effects(&self, effects: Vec<SettleEffect>) -> Result<(), BillingError> {
+        let span = txn_span!("billing.effects_txn");
+        let mut n = Statements::default();
+        let result = effects::apply(&self.jobs, &effects, &mut n)
             .instrument(span.clone())
             .await;
         n.record(&span);
@@ -251,6 +265,7 @@ impl BillingRepo for PgBillingRepo {
                 detail,
                 cost,
                 evidence: Some(evidence),
+                meta: litellm_ports::billing::EventMeta::default(),
             })),
         };
         self.transact_one(txn_span!("billing.evidence_txn"), None, item)
@@ -260,7 +275,7 @@ impl BillingRepo for PgBillingRepo {
     async fn take_over(&self, op: OperationId, owner: InstanceId) -> Result<Lease, BillingError> {
         let span = txn_span!("billing.take_over_txn");
         let mut n = Statements::default();
-        let result = take_over(&self.pool, self.cfg, op, owner, &mut n)
+        let result = take_over(&self.jobs, self.cfg, op, owner, &mut n)
             .instrument(span.clone())
             .await;
         n.record(&span);
@@ -393,7 +408,7 @@ impl BillingRepo for PgBillingRepo {
     ) -> Result<jiff::Timestamp, BillingError> {
         let span = txn_span!("billing.renew_txn");
         let mut n = Statements::default();
-        let result = lease::renew(&self.pool, self.cfg, ops, lease, &mut n)
+        let result = lease::renew(&self.jobs, self.cfg, ops, lease, &mut n)
             .instrument(span.clone())
             .await;
         n.record(&span);
@@ -408,7 +423,7 @@ impl BillingRepo for PgBillingRepo {
     ) -> Result<Vec<ExpiredOp>, BillingError> {
         let span = txn_span!("billing.claim_txn");
         let mut n = Statements::default();
-        let result = lease::claim_expired(&self.pool, limit, skip_dispatched, retry_after, &mut n)
+        let result = lease::claim_expired(&self.jobs, limit, skip_dispatched, retry_after, &mut n)
             .instrument(span.clone())
             .await;
         n.record(&span);
@@ -541,7 +556,7 @@ impl PgBillingRepo {
         items: Vec<Item>,
     ) -> Result<Settled, BillingError> {
         let mut n = Statements::default();
-        let result = settle::transact(&self.pool, &*self.ids, lease, items, &mut n)
+        let result = settle::transact(&self.jobs, &*self.ids, lease, items, &[], &mut n)
             .instrument(span.clone())
             .await;
         n.record(&span);

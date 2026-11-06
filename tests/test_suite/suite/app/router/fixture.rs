@@ -118,6 +118,7 @@ impl Provider for Declared {
             max_batch: None,
             tokenizer: None,
             count_tokens_native: false,
+            assistant_prefill: false,
         }
     }
 }
@@ -514,6 +515,7 @@ impl World {
                 embeddings: None,
                 count_tokens: None,
                 models: None,
+                families: litellm_ports::provider::FamilyPorts::default(),
                 bound: Arc::new(Declared {
                     id,
                     native: protocols.iter().copied().collect(),
@@ -583,6 +585,7 @@ impl World {
                 credentials: Vec::new(),
                 active_catalog,
                 kek: self.kek.clone(),
+                overrides_revision: 0,
             },
             orgs: BTreeMap::from([(self.org, org)]),
         };
@@ -613,6 +616,7 @@ impl World {
             team: self.team,
             project: self.project,
             user: None,
+            service_account: None,
             membership: None,
             scopes: BTreeSet::from([KeyScope::Inference]),
             key_admission: KeyAdmission::default(),

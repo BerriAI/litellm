@@ -1,0 +1,1487 @@
+//! Streaming through the commit point (design §8.3, §8.4, ADR-018): the events before the first
+//! content event are held back, so a failure there stays a retryable attempt; after it, the stream
+//! can only end, with the protocol's own error ending when the upstream fails. The call settles
+//! on how the stream ended: complete, cut by the client, cut by the upstream, or stopped by a
+//! plugin.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use futures_util::StreamExt;
+use futures_util::stream::{self, BoxStream};
+use litellm_domain::admission::models::ResolvedModel;
+use litellm_domain::billing::{PartialEvidence, PartialReason, SafetyFactor, partial_usage};
+use litellm_domain::continuity::Provenance;
+use litellm_domain::ids::{DeploymentId, ModelGroupId};
+use litellm_domain::router::commit::{CommitAction, CommitBuffer, EventKind};
+use litellm_domain::router::continuation::{Emitted, disqualifying};
+use litellm_domain::router::{ContinuityDomain, UpstreamErrorClass};
+use litellm_domain::usage::{Usage, UsageSource};
+use litellm_ports::billing::SettleItem;
+use litellm_ports::config::{DeploymentRow, ModelGroupRow};
+use litellm_ports::plugin::ChunkView;
+use litellm_ports::provider::{Protocol, StreamItem, UpstreamError};
+use litellm_ports::telemetry::{RequestLabels, RequestOutcome, StatusClass};
+use litellm_protocol::{Extra, Nullable, chat, sse};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
+
+use super::attempt::{AttemptEnd, Produced, Served};
+use super::continuation::{Carried, Continued, Cutoff, Identity, Join, Seam};
+use super::pipeline::{CallPipeline, Frozen, Observed, plugin_error};
+use super::settle::{Admitted, failed_item, llm_detail, settle_with_retries, tokens_of};
+use super::{CallEndpoint, CallResponse, ResponseBody};
+use crate::admission::Ticket;
+use crate::billing::{settle_item_mock, settle_item_partial};
+use crate::error::AppError;
+use crate::identity::api_auth::ApiAuthentication;
+use crate::plugins::PluginChain;
+use crate::router::{AttemptFailure, InFlight};
+
+/// The SSE frames of a stream that has passed its commit point.
+pub type ClientStream = BoxStream<'static, Bytes>;
+
+pub(super) type UpstreamStream<C> = BoxStream<'static, Result<StreamItem<C>, UpstreamError>>;
+
+/// A comment line: no client parses it as an event, and it keeps an idle connection open.
+pub(super) const KEEPALIVE_FRAME: &[u8] = b": keepalive\n\n";
+
+/// What the commit point does with one chunk.
+#[derive(Debug)]
+pub enum Release<C> {
+    /// Kept back until the first content event.
+    Held,
+    /// To send now: the held chunks followed by this one, or this one alone.
+    Emit(Vec<C>),
+    /// The upstream put an error event into the stream itself; `committed` says whether the client
+    /// has already seen the stream.
+    Failed { committed: bool },
+    /// The stream is over; nothing more is sent.
+    Closed,
+}
+
+/// The commit point of one attempt (§8.3), over the pure state machine of the domain.
+pub struct Committer<E: CallEndpoint> {
+    buffer: CommitBuffer,
+    held: Vec<E::Chunk>,
+}
+
+impl<E: CallEndpoint> Committer<E> {
+    pub fn new(buffer: CommitBuffer) -> Committer<E> {
+        Committer {
+            buffer,
+            held: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, chunk: E::Chunk) -> Release<E::Chunk> {
+        let kind = E::kind(&chunk);
+        if kind == EventKind::Error {
+            return Release::Failed {
+                committed: self.fail(),
+            };
+        }
+        match self.buffer.push(kind) {
+            CommitAction::Buffer => {
+                self.held.push(chunk);
+                Release::Held
+            }
+            CommitAction::FlushAndEmit => {
+                let mut out = std::mem::take(&mut self.held);
+                out.push(chunk);
+                Release::Emit(out)
+            }
+            CommitAction::Emit => Release::Emit(vec![chunk]),
+            CommitAction::Drop => Release::Closed,
+        }
+    }
+
+    /// The upstream ended normally: whatever is still held goes out with it (a stream that never
+    /// carried content still shows its metadata and usage).
+    pub fn finish(&mut self) -> Vec<E::Chunk> {
+        match self.buffer.push(EventKind::Terminal) {
+            CommitAction::FlushAndEmit => std::mem::take(&mut self.held),
+            CommitAction::Buffer | CommitAction::Emit | CommitAction::Drop => Vec::new(),
+        }
+    }
+
+    /// The upstream failed. Whether the client has already seen the stream: when it has not,
+    /// the held events are dropped and the attempt can be retried.
+    pub fn fail(&mut self) -> bool {
+        self.buffer.push(EventKind::Error);
+        self.held.clear();
+        self.buffer.committed()
+    }
+
+    pub fn committed(&self) -> bool {
+        self.buffer.committed()
+    }
+
+    pub fn held(&self) -> usize {
+        self.held.len()
+    }
+}
+
+/// How a stream ended, which decides how its call settles (§8.7.1).
+#[derive(Debug)]
+pub enum StreamOutcome {
+    /// The upstream finished and reported its usage.
+    Completed { usage: Usage },
+    /// The client went away: the upstream is cancelled and the forwarded output settles on
+    /// `PartialEvidence`.
+    ClientCancelled { evidence: PartialEvidence },
+    /// The upstream failed after the client had seen the stream.
+    UpstreamFailedAfterCommit {
+        evidence: PartialEvidence,
+        error: UpstreamError,
+    },
+    /// A plugin stopped the stream.
+    PluginAborted {
+        evidence: PartialEvidence,
+        error: AppError,
+    },
+    /// The upstream failed before the commit point: the attempt is retryable and nothing was
+    /// sent to the client.
+    Rejected { error: UpstreamError },
+}
+
+/// Evidence of a cut stream: `forwarded_output` tokens went to the client (§8.7.1).
+pub(super) fn evidence_of(
+    observed_input: Option<u64>,
+    forwarded_output: u64,
+    reason: PartialReason,
+) -> PartialEvidence {
+    PartialEvidence {
+        observed_input,
+        forwarded_output,
+        safety_factor: SafetyFactor::DEFAULT,
+        reason,
+    }
+}
+
+/// Asks an OpenAI-shaped upstream for usage in the stream; whether the client asked for it
+/// itself (so that the usage chunk is only stripped when it did not).
+pub fn inject_include_usage(req: &mut chat::Request) -> bool {
+    let requested = req
+        .stream_options
+        .as_ref()
+        .is_some_and(|options| options.include_usage == Some(true));
+    req.stream_options
+        .get_or_insert_with(|| chat::StreamOptions {
+            include_usage: None,
+            extra: Extra::new(),
+        })
+        .include_usage = Some(true);
+    requested
+}
+
+/// The chunk without the usage the client did not ask for: the usage-only chunk disappears, a
+/// usage figure riding on a content chunk is removed from it.
+pub fn strip_usage_chunk(mut chunk: chat::Chunk) -> Option<chat::Chunk> {
+    if chunk.usage.value().is_none() {
+        return Some(chunk);
+    }
+    if chunk.choices.is_empty() {
+        return None;
+    }
+    chunk.usage = Nullable::Absent;
+    Some(chunk)
+}
+
+/// The error a stream ends with once the client has already seen it (§8.3): the protocol's own
+/// in-stream error, and for chat no `[DONE]`, since the stream did not finish.
+pub fn post_commit_error_frames(protocol: Protocol, e: &AppError) -> Vec<Bytes> {
+    let fields = ErrorFields::of(e);
+    let (name, body) = match protocol {
+        Protocol::Messages => (
+            Some("error"),
+            json!({
+                "type": "error",
+                "error": { "type": fields.messages_kind, "message": fields.message },
+            }),
+        ),
+        Protocol::Responses => (
+            Some("response.failed"),
+            json!({
+                "type": "response.failed",
+                "response": {
+                    "object": "response",
+                    "status": "failed",
+                    "error": { "code": fields.code, "message": fields.message },
+                },
+            }),
+        ),
+        Protocol::Chat
+        | Protocol::TextCompletion
+        | Protocol::GenerateContent
+        | Protocol::Interactions
+        | Protocol::A2a
+        | Protocol::Embeddings => (
+            None,
+            json!({
+                "error": {
+                    "message": fields.message,
+                    "type": fields.kind,
+                    "param": null,
+                    "code": fields.code,
+                },
+            }),
+        ),
+    };
+    let frame = sse::encode_event(name, &body.to_string()).unwrap_or_else(|_| {
+        Bytes::from_static(b"data: {\"error\":{\"type\":\"server_error\"}}\n\n")
+    });
+    vec![frame]
+}
+
+struct ErrorFields {
+    kind: &'static str,
+    messages_kind: &'static str,
+    code: String,
+    message: String,
+}
+
+impl ErrorFields {
+    fn of(e: &AppError) -> ErrorFields {
+        match e {
+            AppError::Upstream(error) => ErrorFields::upstream(error),
+            AppError::Plugin(rejection) => ErrorFields {
+                kind: "invalid_request_error",
+                messages_kind: "invalid_request_error",
+                code: match rejection {
+                    crate::plugins::PluginRejection::Rejected { code, .. } => code.clone(),
+                    crate::plugins::PluginRejection::RequiresReauthorization { .. } => {
+                        "plugin_rejected".to_owned()
+                    }
+                },
+                message: rejection.to_string(),
+            },
+            AppError::PluginAborted => ErrorFields::server("plugin_aborted", &e.to_string()),
+            AppError::SettlementUnavailable => {
+                ErrorFields::server("settlement_unavailable", &e.to_string())
+            }
+            AppError::SettlementUncertain => {
+                ErrorFields::server("settlement_uncertain", &e.to_string())
+            }
+            AppError::Auth(_)
+            | AppError::Control(_)
+            | AppError::InvalidRequest { .. }
+            | AppError::Admission(_)
+            | AppError::ModelNotFound
+            | AppError::ModelUnavailable { .. }
+            | AppError::Routing(_)
+            | AppError::Cancelled
+            | AppError::Bridge(_)
+            | AppError::BridgeUnavailable { .. }
+            | AppError::PayloadTooLarge { .. }
+            | AppError::BodyTimeout
+            | AppError::EdgeRateLimited { .. }
+            | AppError::LimiterUnavailable
+            | AppError::ShuttingDown
+            | AppError::Internal(_) => {
+                ErrorFields::server("internal_error", "the gateway could not finish the stream")
+            }
+        }
+    }
+
+    fn server(code: &str, message: &str) -> ErrorFields {
+        ErrorFields {
+            kind: "server_error",
+            messages_kind: "api_error",
+            code: code.to_owned(),
+            message: message.to_owned(),
+        }
+    }
+
+    fn upstream(error: &UpstreamError) -> ErrorFields {
+        let (kind, messages_kind) = match error.class {
+            UpstreamErrorClass::RateLimited => ("rate_limit_error", "rate_limit_error"),
+            UpstreamErrorClass::Overloaded => ("server_error", "overloaded_error"),
+            UpstreamErrorClass::ContextWindow
+            | UpstreamErrorClass::ContentPolicy
+            | UpstreamErrorClass::BadRequest => ("invalid_request_error", "invalid_request_error"),
+            UpstreamErrorClass::Auth
+            | UpstreamErrorClass::PaymentRequired
+            | UpstreamErrorClass::NotFound
+            | UpstreamErrorClass::Timeout
+            | UpstreamErrorClass::Server
+            | UpstreamErrorClass::Connection => ("server_error", "api_error"),
+        };
+        ErrorFields {
+            kind,
+            messages_kind,
+            code: format!("upstream_{}", error.class.name()),
+            message: error.to_string(),
+        }
+    }
+}
+
+/// A chunk of an upstream stream, as the commit point and the accounting see it.
+pub(super) enum Step<C> {
+    Chunks(Vec<C>),
+    Ended,
+    Failed(UpstreamError),
+}
+
+/// The upstream stream of one attempt with its commit point and the accounting of what was
+/// forwarded.
+pub(super) struct Feed<E: CallEndpoint> {
+    upstream: UpstreamStream<E::Chunk>,
+    committer: Committer<E>,
+    client_usage: bool,
+    pub(super) usage: Option<Usage>,
+    pub(super) text: String,
+    pub(super) observed_input: Option<u64>,
+    ended: bool,
+}
+
+/// The failure of an upstream that put an error event of `class` into the stream itself.
+fn in_band_error(class: UpstreamErrorClass) -> UpstreamError {
+    UpstreamError {
+        class,
+        status: None,
+        provider_code: None,
+        retry_after: None,
+        sent: true,
+    }
+}
+
+impl<E: CallEndpoint> Feed<E> {
+    pub(super) fn new(upstream: UpstreamStream<E::Chunk>, client_usage: bool) -> Feed<E> {
+        Feed {
+            upstream,
+            committer: Committer::new(CommitBuffer::default()),
+            client_usage,
+            usage: None,
+            text: String::new(),
+            observed_input: None,
+            ended: false,
+        }
+    }
+
+    /// The next chunks to send, the end of the stream, or its failure.
+    pub(super) async fn next(&mut self) -> Step<E::Chunk> {
+        loop {
+            if self.ended {
+                return Step::Ended;
+            }
+            match self.upstream.next().await {
+                Some(Ok(StreamItem::Event(chunk))) => {
+                    if let Some(step) = self.admit(chunk) {
+                        return step;
+                    }
+                }
+                Some(Ok(StreamItem::Usage(usage))) => self.usage = Some(usage),
+                Some(Err(error)) => {
+                    self.ended = true;
+                    self.committer.fail();
+                    return Step::Failed(error);
+                }
+                None => {
+                    self.ended = true;
+                    let held = self.committer.finish();
+                    if !held.is_empty() {
+                        self.account(&held);
+                        return Step::Chunks(held);
+                    }
+                }
+            }
+        }
+    }
+
+    fn admit(&mut self, chunk: E::Chunk) -> Option<Step<E::Chunk>> {
+        if let Some(input) = E::observed_input(&chunk) {
+            self.observed_input = Some(input);
+        }
+        let class = E::in_band_error_class(&chunk);
+        let chunk = if self.client_usage {
+            chunk
+        } else {
+            E::strip_usage(chunk)?
+        };
+        match self.committer.push(chunk) {
+            Release::Held | Release::Closed => None,
+            Release::Emit(chunks) => {
+                self.account(&chunks);
+                Some(Step::Chunks(chunks))
+            }
+            Release::Failed { .. } => {
+                self.ended = true;
+                Some(Step::Failed(in_band_error(class)))
+            }
+        }
+    }
+
+    fn account(&mut self, chunks: &[E::Chunk]) {
+        chunks
+            .iter()
+            .for_each(|chunk| E::generated_text(chunk, &mut self.text));
+    }
+
+    /// Reads the upstream up to the commit point: the chunks that open the client's stream, or
+    /// the reason there is no stream. Nothing has been forwarded yet, so a cut here settles on
+    /// no output.
+    pub(super) async fn until_commit(
+        &mut self,
+        client: &CancellationToken,
+        parent: &CancellationToken,
+        plugin_stop: &CancellationToken,
+        chain: &PluginChain,
+    ) -> Result<Vec<E::Chunk>, Box<StreamOutcome>> {
+        let step = tokio::select! {
+            biased;
+            () = client.cancelled() => {
+                return Err(Box::new(StreamOutcome::ClientCancelled {
+                    evidence: self.evidence(0, cancelled_by(parent)),
+                }));
+            }
+            () = plugin_stop.cancelled() => {
+                return Err(Box::new(StreamOutcome::PluginAborted {
+                    evidence: self.evidence(0, PartialReason::PluginAborted),
+                    error: stopped_by_plugin(chain).await,
+                }));
+            }
+            step = self.next() => step,
+        };
+        match step {
+            Step::Chunks(chunks) => Ok(chunks),
+            Step::Ended => Ok(Vec::new()),
+            Step::Failed(error) => Err(Box::new(StreamOutcome::Rejected { error })),
+        }
+    }
+
+    pub(super) fn evidence(&self, forwarded_output: u64, reason: PartialReason) -> PartialEvidence {
+        evidence_of(self.observed_input, forwarded_output, reason)
+    }
+}
+
+/// Why an attempt before its commit point was cancelled: the client left (the call's own token), or
+/// the attempt lost a hedged call.
+fn cancelled_by(call: &CancellationToken) -> PartialReason {
+    if call.is_cancelled() {
+        PartialReason::ClientCancelled
+    } else {
+        PartialReason::HedgeLost
+    }
+}
+
+/// The frames that end a stream that finished: the protocol's terminator, when it has one.
+pub(super) fn done_frames<E: CallEndpoint>() -> Vec<Bytes> {
+    E::DONE
+        .map(|marker| vec![Bytes::from_static(marker)])
+        .unwrap_or_default()
+}
+
+/// Wraps the opaque values of a chunk (thinking signatures) with the family that issued them
+/// (§8.15); chunks without any pass untouched.
+pub(super) fn wrap_chunk(
+    sealer: &dyn litellm_ports::continuity::ProvenanceSealer,
+    provenance: &litellm_domain::continuity::Provenance,
+    data: String,
+) -> String {
+    if !data.contains("signature")
+        && !data.contains("redacted_thinking")
+        && !data.contains("encrypted_content")
+    {
+        return data;
+    }
+    let Ok(mut value) = serde_json::from_str::<Value>(&data) else {
+        return data;
+    };
+    if super::continuity::wrap_response(sealer, provenance, &mut value) {
+        value.to_string()
+    } else {
+        data
+    }
+}
+
+/// The error of a call whose upstream a blocking plugin stopped: that plugin's rejection.
+pub(super) async fn stopped_by_plugin(chain: &PluginChain) -> AppError {
+    chain
+        .await_during()
+        .await
+        .map_or_else(plugin_error, |()| AppError::PluginAborted)
+}
+
+/// How many frames may wait for a slow client before the upstream is no longer read.
+const CLIENT_BACKLOG: usize = 32;
+
+/// Why an attempt's stream did not open: the upstream failed before the commit point (retryable
+/// on another deployment), or the call ended (client left, plugin stopped it).
+pub(super) enum Unopened {
+    Rejected {
+        error: UpstreamError,
+        deployment: DeploymentId,
+    },
+    Ended(AppError),
+}
+
+impl From<Unopened> for AppError {
+    fn from(unopened: Unopened) -> AppError {
+        match unopened {
+            Unopened::Rejected { error, .. } => AppError::Upstream(error),
+            Unopened::Ended(error) => error,
+        }
+    }
+}
+
+/// How an attempt that reached the upstream's stream stands, owned until it is settled.
+pub(super) struct LiveAttempt {
+    pub(super) ticket: Ticket,
+    pub(super) admitted: Admitted,
+    /// Absent for a mock, which never reached a deployment.
+    pub(super) in_flight: Option<InFlight>,
+    pub(super) mock: bool,
+    pub(super) probe: bool,
+    pub(super) deployment: DeploymentRow,
+    pub(super) family: String,
+    pub(super) fallback: bool,
+    pub(super) started: Instant,
+    pub(super) upstream_cancel: CancellationToken,
+    /// The groups this call has been to, the attempt's own last.
+    pub(super) path: Vec<ModelGroupId>,
+}
+
+/// An attempt whose stream has passed its commit point: the chunks that open the client's
+/// stream and the rest of the upstream behind them.
+pub(super) struct StreamSuccess<E: CallEndpoint> {
+    pub(super) live: LiveAttempt,
+    pub(super) target: ResolvedModel,
+    pub(super) feed: Feed<E>,
+    pub(super) opening: Vec<E::Chunk>,
+    pub(super) ttft: Duration,
+}
+
+/// How the settlement of a stream's attempt is decided.
+enum Ending {
+    /// A mock stream: whatever its end, it settles at zero (A.3.13.6).
+    Mock,
+    Completed(Usage),
+    Partial(PartialEvidence),
+    Failed(UpstreamError),
+}
+
+/// What an attempt cost, as settled.
+struct Billed {
+    usage: Usage,
+    cost: Decimal,
+}
+
+/// An attempt that has been settled.
+struct Spent {
+    billed: Result<Billed, AppError>,
+    failed: DeploymentId,
+    path: Vec<ModelGroupId>,
+    attempt: u16,
+}
+
+/// How the last attempt of a stream came out, for its closing frames and the request metrics.
+struct Ended {
+    completed: bool,
+    client_left: bool,
+    error: Option<AppError>,
+    /// The closing events withheld until the settlement is confirmed.
+    frames: Vec<Bytes>,
+    ttft: Duration,
+    upstream: Option<Duration>,
+    cost: Decimal,
+    carried: Carried,
+}
+
+impl StreamOutcome {
+    fn ending(&self, mock: bool) -> Ending {
+        if mock {
+            return Ending::Mock;
+        }
+        match self {
+            StreamOutcome::Completed { usage } => Ending::Completed(usage.clone()),
+            StreamOutcome::ClientCancelled { evidence }
+            | StreamOutcome::UpstreamFailedAfterCommit { evidence, .. }
+            | StreamOutcome::PluginAborted { evidence, .. } => Ending::Partial(*evidence),
+            StreamOutcome::Rejected { error } => Ending::Failed(error.clone()),
+        }
+    }
+
+    /// The error the call ends with; `None` for a stream that finished and for a client that left.
+    fn into_error(self) -> Option<AppError> {
+        match self {
+            StreamOutcome::Completed { .. } | StreamOutcome::ClientCancelled { .. } => None,
+            StreamOutcome::UpstreamFailedAfterCommit { error, .. }
+            | StreamOutcome::Rejected { error } => Some(AppError::Upstream(error)),
+            StreamOutcome::PluginAborted { error, .. } => Some(error),
+        }
+    }
+}
+
+/// How the pump of a committed stream stopped.
+enum End {
+    Upstream,
+    Cut(Cut),
+}
+
+/// Why a committed stream was cut.
+enum Cut {
+    Failed(UpstreamError),
+    Client,
+    Stopped(AppError),
+}
+
+/// The state of a committed stream, owned by the task that runs it.
+struct Run<E: CallEndpoint> {
+    f: Frozen<E>,
+    live: LiveAttempt,
+    target: ResolvedModel,
+    feed: Feed<E>,
+    provenance: Provenance,
+    index: u64,
+    tx: mpsc::Sender<Bytes>,
+    labels: RequestLabels,
+    ttft: Duration,
+    /// What the client has been sent of the answer, across continuations.
+    emitted: Emitted,
+    /// The id and creation time the client's stream opened with.
+    identity: Option<Identity>,
+    /// How this attempt's chunks join the client's stream; none for the first attempt.
+    join: Option<Join>,
+    /// What the attempts before this one were settled at.
+    carried: Carried,
+    /// The continuations the stream has had.
+    continuations: u8,
+    /// The deployments the stream has been cut on or refused by.
+    excluded: BTreeSet<DeploymentId>,
+    /// The closing event of a stream whose Response is stored: withheld until the resource has
+    /// committed with the settlement (§8.15).
+    held: Option<E::Chunk>,
+    /// The output items the stream has finished, kept for the Response a cut stream leaves.
+    items: Vec<Value>,
+}
+
+/// What a stream that stores its Response closes with: the Response to save, the frames that
+/// close the stream once the settlement is confirmed, and why it cannot.
+struct StoredEnd<E: CallEndpoint> {
+    response: Option<E::Resp>,
+    frames: Vec<Bytes>,
+    error: Option<AppError>,
+}
+
+/// Why a cut stream's Response is incomplete; only a stream the client or the upstream cut leaves
+/// one (a plugin's verdict keeps its output out of the store).
+fn incomplete_reason(reason: PartialReason) -> Option<&'static str> {
+    match reason {
+        PartialReason::ClientCancelled => Some("client_cancelled"),
+        PartialReason::StreamInterrupted => Some("upstream_interrupted"),
+        _ => None,
+    }
+}
+
+impl<E: CallEndpoint> Run<E> {
+    /// Takes note of a chunk that goes to the client.
+    fn record(&mut self, chunk: &E::Chunk) {
+        if self.identity.is_none() {
+            self.identity = E::identity(chunk);
+        }
+        if let Some(text) = E::answer_text(chunk) {
+            self.emitted.text.push_str(text);
+        }
+        self.emitted.disqualified |= disqualifying(&E::delta_facts(chunk));
+    }
+}
+
+/// Sends `frame`, unless the client is gone; whether it was sent.
+async fn deliver(
+    tx: &mpsc::Sender<Bytes>,
+    cancel: &CancellationToken,
+    stall: Duration,
+    frame: Bytes,
+) -> bool {
+    tokio::select! {
+        sent = tx.send(frame) => sent.is_ok(),
+        () = cancel.cancelled() => false,
+        () = tokio::time::sleep(stall) => false,
+    }
+}
+
+impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
+    /// Reads an attempt's stream up to the commit point (§8.3). Before it, a failure is a failed
+    /// attempt like a non-streaming one (retryable, settled on its status) and a client that
+    /// leaves cancels the upstream; at it, the attempt is returned open with the chunks that
+    /// open the client's stream.
+    pub(super) async fn stream_attempt(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        upstream: UpstreamStream<E::Chunk>,
+        live: LiveAttempt,
+        cancel: &CancellationToken,
+    ) -> Result<AttemptEnd<E>, AppError> {
+        match self.open_stream(f, target, upstream, live, cancel).await {
+            Ok(success) => Ok(AttemptEnd::Served(Served::Stream(Box::new(success)))),
+            Err(Unopened::Rejected { error, deployment }) => {
+                Ok(AttemptEnd::Failed { error, deployment })
+            }
+            Err(Unopened::Ended(error)) => Err(error),
+        }
+    }
+
+    /// [`CallPipeline::stream_attempt`] without the attempt's wrapping: the open stream, or why
+    /// there is none (the attempt is settled by then).
+    pub(super) async fn open_stream(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        upstream: UpstreamStream<E::Chunk>,
+        live: LiveAttempt,
+        cancel: &CancellationToken,
+    ) -> Result<StreamSuccess<E>, Unopened> {
+        let mut feed = Feed::<E>::new(upstream, f.client_usage);
+        let reached = feed
+            .until_commit(cancel, &f.cancel, &live.upstream_cancel, &f.chain)
+            .await;
+        let ttft = live.started.elapsed();
+        let outcome = match reached {
+            Ok(opening) => {
+                return Ok(StreamSuccess {
+                    live,
+                    target: target.clone(),
+                    feed,
+                    opening,
+                    ttft,
+                });
+            }
+            Err(outcome) => *outcome,
+        };
+        drop(feed);
+        let ending = outcome.ending(live.mock);
+        let LiveAttempt {
+            ticket,
+            admitted,
+            in_flight,
+            probe,
+            deployment,
+            fallback,
+            upstream_cancel,
+            ..
+        } = live;
+        upstream_cancel.cancel();
+        let failure = match &outcome {
+            StreamOutcome::Rejected { error } => Some(AttemptFailure {
+                status: error.status,
+                class: error.class,
+            }),
+            _ => None,
+        };
+        if failure.is_some() {
+            self.report_attempt(f, target, in_flight, probe, ttft, 0, failure);
+        } else {
+            drop(in_flight);
+        }
+        if let Err(error) = self
+            .settle_ending(
+                f,
+                target,
+                (ticket, admitted, &deployment, fallback),
+                ending,
+                None,
+            )
+            .await
+        {
+            tracing::error!(event = "attempt_settlement_failed", %error);
+        }
+        match outcome {
+            StreamOutcome::Rejected { error } => Err(Unopened::Rejected {
+                error,
+                deployment: deployment.id,
+            }),
+            other => Err(Unopened::Ended(
+                other.into_error().unwrap_or(AppError::Cancelled),
+            )),
+        }
+    }
+
+    /// Hands the committed stream to the client: the response is returned at once and a task
+    /// carries the stream, its settlement and its ending behind it.
+    pub(super) async fn begin_stream(
+        &self,
+        f: Frozen<E>,
+        row: &ModelGroupRow,
+        success: StreamSuccess<E>,
+        seen: &mut Observed,
+    ) -> Result<CallResponse<E>, AppError> {
+        let StreamSuccess {
+            live,
+            target,
+            feed,
+            opening,
+            ttft,
+        } = success;
+        let mut headers = self.headers(
+            &f,
+            target.group,
+            Some(live.deployment.id),
+            live.fallback,
+            &live.ticket,
+            row,
+        );
+        headers.response_cost = None;
+        let labels = self.labels(row, &live.deployment.provider);
+        seen.labels = Some(labels.clone());
+        let provenance = Provenance {
+            domain: ContinuityDomain::ProviderFamily(live.family.clone()),
+            team: f.principal.team,
+            issued_at_ms: u64::try_from(self.svc.clock.now().as_millisecond()).unwrap_or(0),
+        };
+        let (tx, rx) = mpsc::channel(CLIENT_BACKLOG);
+        let run = Run {
+            f,
+            live,
+            target,
+            feed,
+            provenance,
+            index: 0,
+            tx,
+            labels,
+            ttft,
+            emitted: Emitted::default(),
+            identity: None,
+            join: None,
+            carried: Carried::default(),
+            continuations: 0,
+            excluded: BTreeSet::new(),
+            held: None,
+            items: Vec::new(),
+        };
+        let pipeline = CallPipeline::<E, A>::new(Arc::clone(&self.svc));
+        self.svc.tasks.spawn(
+            async move { pipeline.carry(run, opening).await }.instrument(tracing::Span::current()),
+        );
+        Ok(CallResponse {
+            status: 200,
+            headers,
+            body: ResponseBody::Stream(client_stream(rx)),
+        })
+    }
+
+    /// Runs a committed stream to its end and settles it.
+    async fn carry(self, run: Run<E>, opening: Vec<E::Chunk>) {
+        let mut next = Some((run, opening));
+        while let Some((mut run, opening)) = next.take() {
+            let end = self.pump(&mut run, opening).await;
+            let outcome = self.outcome_of(&mut run, end).await;
+            next = self.close_stream(run, outcome).await;
+        }
+    }
+
+    async fn pump(&self, run: &mut Run<E>, opening: Vec<E::Chunk>) -> End {
+        let every = run.f.keepalive;
+        let stall = self.svc.cfg.stream_write_timeout;
+        let mut due = every.map(|every| tokio::time::Instant::now() + every);
+        let opening = self.stitched(run, opening);
+        if !opening.is_empty()
+            && let Some(end) = self.forward(run, opening, &mut due).await
+        {
+            return end;
+        }
+        loop {
+            let step = tokio::select! {
+                biased;
+                () = run.f.cancel.cancelled() => return End::Cut(Cut::Client),
+                () = run.tx.closed() => return End::Cut(Cut::Client),
+                () = run.live.upstream_cancel.cancelled() => {
+                    return End::Cut(Cut::Stopped(stopped_by_plugin(&run.f.chain).await));
+                }
+                () = wait_until(due) => {
+                    if !deliver(&run.tx, &run.f.cancel, stall, Bytes::from_static(KEEPALIVE_FRAME)).await {
+                        return End::Cut(Cut::Client);
+                    }
+                    due = every.map(|every| tokio::time::Instant::now() + every);
+                    continue;
+                }
+                step = run.feed.next() => step,
+            };
+            match step {
+                Step::Chunks(chunks) => {
+                    let chunks = self.stitched(run, chunks);
+                    if let Some(end) = self.forward(run, chunks, &mut due).await {
+                        return end;
+                    }
+                }
+                Step::Ended => {
+                    if let Some(end) = self.drain_seam(run, &mut due).await {
+                        return end;
+                    }
+                    return match run.f.chain.await_during().await {
+                        Ok(()) => End::Upstream,
+                        Err(rejection) => End::Cut(Cut::Stopped(plugin_error(rejection))),
+                    };
+                }
+                Step::Failed(error) => return End::Cut(Cut::Failed(error)),
+            }
+        }
+    }
+
+    /// The chunks of a continuation as the client's stream continues them (D46).
+    fn stitched(&self, run: &mut Run<E>, chunks: Vec<E::Chunk>) -> Vec<E::Chunk> {
+        let identity = run.identity.clone();
+        let Some(join) = run.join.as_mut() else {
+            return chunks;
+        };
+        let mut joined = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            if E::ends_text(&chunk) {
+                let held = join.seam.flush();
+                joined.extend(E::text_chunk(identity.as_ref(), &held).filter(|_| !held.is_empty()));
+            }
+            joined.extend(E::join(chunk, join));
+        }
+        joined
+    }
+
+    /// Sends the text a finished continuation still held; `Some` when the stream can go no further.
+    async fn drain_seam(
+        &self,
+        run: &mut Run<E>,
+        due: &mut Option<tokio::time::Instant>,
+    ) -> Option<End> {
+        let held = run.join.as_mut().map(|join| join.seam.flush())?;
+        let chunk = E::text_chunk(run.identity.as_ref(), &held).filter(|_| !held.is_empty())?;
+        self.forward(run, vec![chunk], due).await
+    }
+
+    /// Frames `chunks`, passes them through the plugins and sends them; `Some` when the stream
+    /// can go no further.
+    async fn forward(
+        &self,
+        run: &mut Run<E>,
+        chunks: Vec<E::Chunk>,
+        due: &mut Option<tokio::time::Instant>,
+    ) -> Option<End> {
+        chunks.iter().for_each(|chunk| run.record(chunk));
+        let chunks = Self::withhold(run, chunks);
+        let frames = match self.encode(run, chunks).await {
+            Ok(frames) => frames,
+            Err(error) => return Some(End::Cut(Cut::Stopped(error))),
+        };
+        for frame in frames {
+            if !deliver(
+                &run.tx,
+                &run.f.cancel,
+                self.svc.cfg.stream_write_timeout,
+                frame,
+            )
+            .await
+            {
+                return Some(End::Cut(Cut::Client));
+            }
+        }
+        if let (Some(at), Some(every)) = (due.as_mut(), run.f.keepalive) {
+            *at = tokio::time::Instant::now() + every;
+        }
+        None
+    }
+
+    /// Keeps back the closing event of a stream whose Response is stored: it goes out after the
+    /// resource has committed, with the settlement.
+    fn withhold(run: &mut Run<E>, chunks: Vec<E::Chunk>) -> Vec<E::Chunk> {
+        if !run.f.meta.as_ref().is_some_and(|meta| meta.store.is_some()) {
+            return chunks;
+        }
+        let (closing, rest): (Vec<_>, Vec<_>) = chunks
+            .into_iter()
+            .partition(|chunk| E::kind(chunk) == EventKind::Terminal);
+        if let Some(last) = closing.into_iter().last() {
+            run.held = Some(last);
+        }
+        rest
+    }
+
+    /// The SSE frames of `chunks`: stamped with the call's own identity, opaque values wrapped
+    /// (§8.15), then each chunk through the `on_stream_chunk` plugins. A chunk a plugin rejects is
+    /// not framed.
+    async fn encode(
+        &self,
+        run: &mut Run<E>,
+        chunks: Vec<E::Chunk>,
+    ) -> Result<Vec<Bytes>, AppError> {
+        let svc = &*self.svc;
+        let mut frames = Vec::with_capacity(chunks.len());
+        for mut chunk in chunks {
+            if let Some(meta) = &run.f.meta {
+                E::restamp_chunk(&mut chunk, meta);
+            }
+            let kept = run
+                .f
+                .meta
+                .as_ref()
+                .filter(|meta| meta.store.is_some())
+                .and_then(|_| E::output_item(&chunk));
+            let name = E::event_name(&chunk);
+            let data =
+                serde_json::to_string(&chunk).map_err(|_| AppError::Internal("chunk encoding"))?;
+            let mut data = wrap_chunk(&*svc.sealer, &run.provenance, data);
+            if !svc.plugins.is_empty() {
+                let view = ChunkView {
+                    index: run.index,
+                    data: Bytes::from(data),
+                };
+                let out = run
+                    .f
+                    .chain
+                    .on_chunk(&run.f.view, view)
+                    .await
+                    .map_err(plugin_error)?;
+                data = String::from_utf8(out.data.to_vec())
+                    .map_err(|_| AppError::Internal("a plugin produced an invalid chunk"))?;
+            }
+            run.index += 1;
+            run.items.extend(kept);
+            frames.push(
+                sse::encode_event(name.as_deref(), &data)
+                    .map_err(|_| AppError::Internal("chunk framing"))?,
+            );
+        }
+        Ok(frames)
+    }
+
+    /// How the stream ended, with the evidence of what was forwarded when it was cut.
+    async fn outcome_of(&self, run: &mut Run<E>, end: End) -> StreamOutcome {
+        let cut = match end {
+            End::Upstream => {
+                return StreamOutcome::Completed {
+                    usage: self.final_usage(run).await,
+                };
+            }
+            End::Cut(cut) => cut,
+        };
+        let forwarded = self.count_text(std::mem::take(&mut run.feed.text)).await;
+        let evidence = |reason| run.feed.evidence(forwarded, reason);
+        match cut {
+            Cut::Failed(error) => StreamOutcome::UpstreamFailedAfterCommit {
+                evidence: evidence(PartialReason::StreamInterrupted),
+                error,
+            },
+            Cut::Client => StreamOutcome::ClientCancelled {
+                evidence: evidence(PartialReason::ClientCancelled),
+            },
+            Cut::Stopped(error) => StreamOutcome::PluginAborted {
+                evidence: evidence(PartialReason::PluginAborted),
+                error,
+            },
+        }
+    }
+
+    /// The usage a finished stream settles on: the upstream's own figures, and for an estimate
+    /// (an upstream that reports no streamed usage) the admitted prompt and the counted output,
+    /// since the adapter's estimate carries no figures (§8.7.1 `ContractEstimated`).
+    async fn final_usage(&self, run: &mut Run<E>) -> Usage {
+        let mut usage = run.feed.usage.take().unwrap_or_else(Usage::estimated);
+        if usage.usage_source != UsageSource::Estimated {
+            return usage;
+        }
+        if usage.prompt_total().unwrap_or(u64::MAX) == 0 {
+            usage.input_uncached = run.f.input.uncached;
+        }
+        if usage.output_text == 0 && usage.output_reasoning == 0 {
+            usage.output_text = self.count_text(std::mem::take(&mut run.feed.text)).await;
+        }
+        usage
+    }
+
+    /// Settles the attempt a stream ended on and ends the stream towards the client: the error
+    /// ending first when the stream failed, the settlement, and for a finished stream its
+    /// terminator only once the settlement is confirmed (ADR-020). A stream cut after plain text
+    /// may go on at another deployment (D46): the cut attempt is settled first, then the next
+    /// one is returned with the chunks that open it.
+    async fn close_stream(
+        &self,
+        mut run: Run<E>,
+        outcome: StreamOutcome,
+    ) -> Option<(Run<E>, Vec<E::Chunk>)> {
+        let ending = outcome.ending(run.live.mock);
+        let (failure, cut) = match &outcome {
+            StreamOutcome::UpstreamFailedAfterCommit { error, .. } => (
+                Some(AttemptFailure {
+                    status: error.status,
+                    class: error.class,
+                }),
+                Some(error.class),
+            ),
+            _ => (None, None),
+        };
+        let completed = matches!(outcome, StreamOutcome::Completed { .. });
+        let client_left = matches!(outcome, StreamOutcome::ClientCancelled { .. });
+        let error = outcome.into_error();
+        let StoredEnd {
+            response,
+            frames,
+            error: unstored,
+        } = self.stored_end(&mut run, &ending).await;
+        drop(run.feed);
+        let report = (completed || failure.is_some()).then_some((run.ttft, failure));
+        let upstream = (!run.live.mock).then(|| run.live.started.elapsed());
+        let spent = self
+            .settle_attempt(&run.f, &run.target, run.live, ending, report, response)
+            .await;
+        if let (Some(class), Ok(billed)) = (cut, &spent.billed) {
+            let carried = run.carried.plus(&billed.usage).plus_cost(billed.cost);
+            let cutoff = Cutoff {
+                emitted: &run.emitted,
+                target: &run.target,
+                failed: spent.failed,
+                class,
+                path: &spent.path,
+                next_attempt: spent.attempt.saturating_add(1),
+                continuations: run.continuations,
+                excluded: run.excluded.clone(),
+                client: &run.tx,
+            };
+            if let Some(Continued {
+                success,
+                prefill,
+                excluded,
+            }) = self.continue_stream(&run.f, cutoff).await
+            {
+                let join = Join {
+                    seam: Seam::new(&prefill),
+                    identity: run.identity.clone(),
+                    prior: carried,
+                };
+                let StreamSuccess {
+                    live,
+                    target,
+                    feed,
+                    opening,
+                    ttft,
+                } = success;
+                let next = Run {
+                    live,
+                    target,
+                    feed,
+                    ttft,
+                    join: Some(join),
+                    carried,
+                    continuations: run.continuations.saturating_add(1),
+                    excluded,
+                    ..run
+                };
+                return Some((next, opening));
+            }
+        }
+        let cost = spent
+            .billed
+            .as_ref()
+            .map_or(Decimal::ZERO, |billed| billed.cost)
+            .checked_add(run.carried.cost)
+            .unwrap_or(Decimal::MAX);
+        let ended = Ended {
+            completed: completed && unstored.is_none(),
+            client_left,
+            error: error.or(unstored),
+            frames,
+            ttft: run.ttft,
+            upstream,
+            cost,
+            carried: run.carried,
+        };
+        self.end_stream(&run.f, &run.tx, &run.labels, ended, spent.billed)
+            .await;
+        None
+    }
+
+    /// The Response a stream that stores it leaves (§8.15): the one its closing event carried, or
+    /// the incomplete one made of the items it finished when it was cut. The closing event itself
+    /// is framed now and goes out once the settlement is confirmed.
+    async fn stored_end(&self, run: &mut Run<E>, ending: &Ending) -> StoredEnd<E> {
+        let nothing = |error| StoredEnd {
+            response: None,
+            frames: Vec::new(),
+            error,
+        };
+        let Some(meta) = run.f.meta.clone().filter(|meta| meta.store.is_some()) else {
+            return nothing(None);
+        };
+        let held = run.held.take();
+        let items = std::mem::take(&mut run.items);
+        let partial = |reason: &str| E::partial_response(&run.f.req, &meta, items.clone(), reason);
+        let resp = match (ending, held.as_ref()) {
+            (Ending::Completed(_) | Ending::Mock, Some(chunk)) => {
+                E::terminal_response(chunk).or_else(|| partial("stream_ended_early"))
+            }
+            (Ending::Completed(_) | Ending::Mock, None) => partial("stream_ended_early"),
+            (Ending::Partial(evidence), _) => incomplete_reason(evidence.reason).and_then(partial),
+            (Ending::Failed(_), _) => None,
+        };
+        let closing = held.filter(|_| matches!(ending, Ending::Completed(_) | Ending::Mock));
+        let frames = match closing {
+            Some(chunk) => match self.encode(run, vec![chunk]).await {
+                Ok(frames) => frames,
+                Err(error) => return nothing(Some(error)),
+            },
+            None => Vec::new(),
+        };
+        let Some(resp) = resp else {
+            return StoredEnd {
+                response: None,
+                frames,
+                error: None,
+            };
+        };
+        match self.identified(&run.f, resp, Some(run.live.family.as_str())) {
+            Ok(resp) => StoredEnd {
+                response: Some(resp),
+                frames,
+                error: None,
+            },
+            Err(error) => nothing(Some(error)),
+        }
+    }
+
+    /// Settles the attempt a stream ended on and reports its outcome to the router (`report` is
+    /// the time to the first token and the failure, when the attempt says something about the
+    /// deployment's health).
+    async fn settle_attempt(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        live: LiveAttempt,
+        ending: Ending,
+        report: Option<(Duration, Option<AttemptFailure>)>,
+        stored: Option<E::Resp>,
+    ) -> Spent {
+        let LiveAttempt {
+            ticket,
+            admitted,
+            in_flight,
+            probe,
+            deployment,
+            fallback,
+            upstream_cancel,
+            path,
+            ..
+        } = live;
+        upstream_cancel.cancel();
+        let attempt = admitted.key.attempt_index;
+        let billed = self
+            .settle_ending(
+                f,
+                target,
+                (ticket, admitted, &deployment, fallback),
+                ending,
+                stored,
+            )
+            .await;
+        match report {
+            Some((ttft, failure)) => {
+                let tokens = billed.as_ref().map_or(0, |billed| tokens_of(&billed.usage));
+                self.report_attempt(f, target, in_flight, probe, ttft, tokens, failure);
+            }
+            None => drop(in_flight),
+        }
+        Spent {
+            billed,
+            failed: deployment.id,
+            path,
+            attempt,
+        }
+    }
+
+    /// Writes the closing frames of a stream and records the request.
+    async fn end_stream(
+        &self,
+        f: &Frozen<E>,
+        tx: &mpsc::Sender<Bytes>,
+        labels: &RequestLabels,
+        ended: Ended,
+        billed: Result<Billed, AppError>,
+    ) {
+        let settled = billed.is_ok();
+        let closing = match (&ended.error, &billed) {
+            (Some(error), _) => post_commit_error_frames(E::PROTOCOL, error),
+            (None, Ok(_)) if ended.completed => ended
+                .frames
+                .iter()
+                .cloned()
+                .chain(done_frames::<E>())
+                .collect(),
+            (None, Err(error)) if ended.completed => post_commit_error_frames(E::PROTOCOL, error),
+            (None, _) => Vec::new(),
+        };
+        for frame in closing {
+            if !deliver(tx, &f.cancel, self.svc.cfg.stream_write_timeout, frame).await {
+                break;
+            }
+        }
+        let usage = billed.map(|billed| billed.usage).unwrap_or_default();
+        let status_class = if ended.completed && settled {
+            StatusClass::Success
+        } else if ended.client_left {
+            StatusClass::Cancelled
+        } else {
+            StatusClass::ServerError
+        };
+        self.svc.metrics.request(
+            labels,
+            &RequestOutcome {
+                status_class,
+                e2e: f.started.elapsed(),
+                upstream: ended.upstream,
+                ttft: Some(ended.ttft),
+                overhead: f
+                    .started
+                    .elapsed()
+                    .saturating_sub(ended.upstream.unwrap_or_default()),
+                tokens_in: usage
+                    .input_uncached
+                    .saturating_add(usage.cache_read)
+                    .saturating_add(ended.carried.prompt),
+                tokens_out: usage
+                    .output_text
+                    .saturating_add(usage.output_reasoning)
+                    .saturating_add(ended.carried.output),
+                cost: ended.cost,
+            },
+        );
+    }
+
+    /// Settles an attempt on how its stream ended. A settlement item that cannot be built still
+    /// ends the ticket, as an attempt with no evidence (§8.7.1), so that nothing is left
+    /// reserved (E-T21-1).
+    async fn settle_ending(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        (mut ticket, admitted, deployment, fallback): (Ticket, Admitted, &DeploymentRow, bool),
+        ending: Ending,
+        stored: Option<E::Resp>,
+    ) -> Result<Billed, AppError> {
+        let (item, usage) =
+            match self.ending_item(f, target, admitted, deployment, fallback, &ending) {
+                Ok(built) => built,
+                Err(error) => {
+                    self.settle_cancelled(f, target, ticket, admitted, deployment, fallback)
+                        .await;
+                    return Err(error);
+                }
+            };
+        let cost = item.cost.total.amount();
+        let tokens = match ending {
+            Ending::Failed(_) | Ending::Mock => 0,
+            Ending::Completed(_) | Ending::Partial(_) => tokens_of(&usage),
+        };
+        let unsaved = match &stored {
+            Some(resp) => {
+                let produced = Produced {
+                    op: admitted.op,
+                    deployment: Some(deployment.id),
+                    usage: &usage,
+                };
+                self.attach_effects(f, resp, &mut ticket, produced)
+                    .await
+                    .err()
+            }
+            None => None,
+        };
+        settle_with_retries(
+            &*self.svc.admission,
+            self.svc.cfg.settle_retries,
+            ticket,
+            vec![item],
+            tokens,
+        )
+        .await?;
+        match unsaved {
+            Some(error) => Err(error),
+            None => Ok(Billed { usage, cost }),
+        }
+    }
+
+    fn ending_item(
+        &self,
+        f: &Frozen<E>,
+        target: &ResolvedModel,
+        admitted: Admitted,
+        deployment: &DeploymentRow,
+        fallback: bool,
+        ending: &Ending,
+    ) -> Result<(SettleItem, Usage), AppError> {
+        let captured = target.captured.as_deref();
+        let pricing = self.pricing(f, admitted.event_at, deployment, captured);
+        let detail = |usage: Usage| {
+            llm_detail(
+                f.requested.group,
+                target.group,
+                deployment.id,
+                &deployment.provider,
+                captured,
+                usage,
+            )
+        };
+        let (mut item, usage) = match ending {
+            Ending::Mock => {
+                let item = settle_item_mock(admitted.op, detail(Usage::default()), &pricing.view())
+                    .map_err(|_| AppError::Internal("the mock stream cannot be settled"))?;
+                (item, Usage::default())
+            }
+            Ending::Completed(usage) => (
+                self.completion_item(f, admitted, deployment, target.group, usage, fallback)?,
+                usage.clone(),
+            ),
+            Ending::Partial(evidence) => {
+                let usage = partial_usage(evidence, f.input.uncached)
+                    .map_err(|_| AppError::Internal("the partial evidence overflows"))?;
+                let item = settle_item_partial(
+                    admitted.op,
+                    *evidence,
+                    f.input.uncached,
+                    detail(usage.clone()),
+                    &pricing.view(),
+                )
+                .map_err(|_| AppError::Internal("the cut stream cannot be settled"))?;
+                (item, usage)
+            }
+            Ending::Failed(error) => {
+                let proven_zero = self.proven_zero(deployment, captured);
+                let item = failed_item(
+                    admitted.op,
+                    error,
+                    &proven_zero,
+                    detail(Usage::default()),
+                    &pricing.view(),
+                )?;
+                (item, Usage::default())
+            }
+        };
+        item.meta = if matches!(ending, Ending::Mock) {
+            Self::mock_meta(f, deployment, target.group)
+        } else {
+            self.event_meta(
+                f,
+                deployment,
+                target.group,
+                admitted.key.attempt_index,
+                fallback,
+            )
+        };
+        Ok((item, usage))
+    }
+}
+
+/// Resolves at `due`; never when there is none.
+pub(super) async fn wait_until(due: Option<tokio::time::Instant>) {
+    match due {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The stream of the frames received on `rx`.
+pub(super) fn client_stream(rx: mpsc::Receiver<Bytes>) -> ClientStream {
+    stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|frame| (frame, rx))
+    })
+    .boxed()
+}

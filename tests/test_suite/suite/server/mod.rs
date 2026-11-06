@@ -3,6 +3,7 @@
 
 mod config;
 mod p2_wiring;
+pub(crate) mod p3_wiring;
 mod roles;
 mod seed;
 mod startup;
@@ -20,7 +21,7 @@ use rand::RngCore;
 use serde_json::Value;
 
 /// Startup of a server against a fresh database stays well below this.
-const STARTUP: Duration = Duration::from_secs(60);
+pub(crate) const STARTUP: Duration = Duration::from_secs(60);
 
 const STARTUP_STEPS: [&str; 10] = [
     "bootstrap_config",
@@ -36,8 +37,8 @@ const STARTUP_STEPS: [&str; 10] = [
 ];
 
 /// The services and secrets one test hands to its server processes.
-struct Fixture {
-    db: TestDb,
+pub(crate) struct Fixture {
+    pub(crate) db: TestDb,
     redis: TestRedis,
     /// Base64 KEK material of `k1`, passed only through the environment.
     kek: String,
@@ -47,7 +48,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(case: &str) -> Fixture {
+    pub(crate) fn new(case: &str) -> Fixture {
         Fixture::with_db(case, TestDb::fresh(case).unwrap())
     }
 
@@ -77,7 +78,7 @@ impl Fixture {
 
     /// A complete configuration with test-sized pools and fast loops; `durability` is
     /// `single_node_dev`.
-    fn config(&self) -> toml::Table {
+    pub(crate) fn config(&self) -> toml::Table {
         let sizes = test_pool_sizes();
         let text = format!(
             r#"
@@ -125,7 +126,7 @@ probe_interval = "1s"
         toml::from_str(&text).unwrap()
     }
 
-    fn spawn(&self, case: &str, config: &toml::Table, args: &[&str]) -> ServerProcess {
+    pub(crate) fn spawn(&self, case: &str, config: &toml::Table, args: &[&str]) -> ServerProcess {
         let env = self.env();
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         ServerProcess::spawn(case, &toml::to_string(config).unwrap(), args, &env).unwrap()
@@ -133,7 +134,7 @@ probe_interval = "1s"
 }
 
 /// Sets `table.path = value` (creating intermediate tables).
-fn set(config: &mut toml::Table, path: &str, value: toml::Value) {
+pub(crate) fn set(config: &mut toml::Table, path: &str, value: toml::Value) {
     let mut keys: Vec<&str> = path.split('.').collect();
     let last = keys.pop().unwrap();
     let mut table = config;
@@ -162,7 +163,7 @@ fn str_field<'a>(line: &'a Value, field: &str) -> Option<&'a str> {
     line.get("fields")?.get(field)?.as_str()
 }
 
-fn is_step(line: &Value, step: &str) -> bool {
+pub(crate) fn is_step(line: &Value, step: &str) -> bool {
     str_field(line, "startup_step") == Some(step)
 }
 

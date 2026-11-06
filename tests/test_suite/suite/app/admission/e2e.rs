@@ -31,13 +31,15 @@ use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::error::DomainError;
 use litellm_domain::ids::{
     CatalogVersionId, DeploymentId, GuardrailId, InstanceId, ModelGroupId, OperationId, OrgId,
-    RequestId,
+    RequestId, ResponseId,
 };
 use litellm_domain::limits::{
     Budget, BudgetPeriod, Enforce, LimitPolicy, LimitScope, RATE_LIMIT_MAX, RateLimits, ScopeKind,
 };
 use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::ResourceRef;
+use litellm_domain::responses::ResponseProtocol;
+use litellm_domain::state::response::ResponseState;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
@@ -49,10 +51,13 @@ use litellm_infra_redis::limiter::keys::ScopeKeys;
 use litellm_infra_redis::{
     KeySpace, RedisClient, RedisConfig, RedisLimiter, RedisMode, RedisStatus,
 };
-use litellm_ports::billing::{BillingError, BillingRepo, OperationKey, SettleItem, SettleOutcome};
+use litellm_ports::billing::{
+    AdmitEffect, BillingError, BillingRepo, OperationKey, SettleEffect, SettleItem, SettleOutcome,
+};
 use litellm_ports::config::ConfigScope;
 use litellm_ports::keys::Issued;
 use litellm_ports::limits::{ConcurrencyLimiter, LimitKind};
+use litellm_ports::responses::{NewResponseRow, ResponseRecord, SealedBytes};
 use litellm_ports::tenancy::LimitTarget;
 use litellm_test_suite::env::TestEnv;
 use litellm_test_suite::pg::{terminate_own_backends, test_pool_sizes};
@@ -86,7 +91,7 @@ type Service = AdmissionService<
 
 /// Which Redis the admission limiter talks to.
 #[derive(Clone)]
-pub(super) enum RedisChoice {
+pub(crate) enum RedisChoice {
     /// The shared test server under the case prefix.
     Case,
     /// A closed port: every limiter call fails `Unavailable`.
@@ -97,30 +102,30 @@ pub(super) enum RedisChoice {
 
 /// What one stack is configured with before the reloader starts.
 #[derive(Clone)]
-pub(in crate::app) struct Setup {
-    pub(super) team_policy: Option<LimitPolicy>,
-    pub(super) key_policy: Option<LimitPolicy>,
-    pub(super) key_models: Vec<String>,
-    pub(super) admission: &'static str,
+pub(crate) struct Setup {
+    pub(crate) team_policy: Option<LimitPolicy>,
+    pub(crate) key_policy: Option<LimitPolicy>,
+    pub(crate) key_models: Vec<String>,
+    pub(crate) admission: &'static str,
     /// `(tpm, ptu_count)` of each deployment of the group; the first is the plan's.
-    pub(super) deployments: Vec<(Option<i64>, Option<i32>)>,
-    pub(super) ptu_share: Option<Decimal>,
-    pub(super) end_user_cap: i32,
-    pub(super) auto_create: bool,
-    pub(super) end_user_default: Option<LimitPolicy>,
-    pub(super) permit_ttl: Duration,
-    pub(super) lease_ttl: Duration,
-    pub(super) fail_open: bool,
-    pub(super) redis: RedisChoice,
-    pub(super) backlog_org_threshold: u64,
-    pub(super) key_allowed_tags: Vec<String>,
-    pub(super) key_default_tags: Vec<String>,
+    pub(crate) deployments: Vec<(Option<i64>, Option<i32>)>,
+    pub(crate) ptu_share: Option<Decimal>,
+    pub(crate) end_user_cap: i32,
+    pub(crate) auto_create: bool,
+    pub(crate) end_user_default: Option<LimitPolicy>,
+    pub(crate) permit_ttl: Duration,
+    pub(crate) lease_ttl: Duration,
+    pub(crate) fail_open: bool,
+    pub(crate) redis: RedisChoice,
+    pub(crate) backlog_org_threshold: u64,
+    pub(crate) key_allowed_tags: Vec<String>,
+    pub(crate) key_default_tags: Vec<String>,
     /// The key's end-user sources (`None` = not configured).
-    pub(super) key_sources: Option<Vec<String>>,
-    pub(super) key_class: Option<String>,
-    pub(super) team_allowed_tags: Vec<String>,
+    pub(crate) key_sources: Option<Vec<String>>,
+    pub(crate) key_class: Option<String>,
+    pub(crate) team_allowed_tags: Vec<String>,
     /// Tags of the organization: `(name, policy)`.
-    pub(super) tags: Vec<(String, Option<LimitPolicy>)>,
+    pub(crate) tags: Vec<(String, Option<LimitPolicy>)>,
 }
 
 impl Default for Setup {
@@ -150,7 +155,7 @@ impl Default for Setup {
     }
 }
 
-pub(super) fn rates(rpm: Option<u64>, tpm: Option<u64>, conc: Option<u32>) -> RateLimits {
+pub(crate) fn rates(rpm: Option<u64>, tpm: Option<u64>, conc: Option<u32>) -> RateLimits {
     RateLimits {
         rpm,
         tpm,
@@ -159,7 +164,7 @@ pub(super) fn rates(rpm: Option<u64>, tpm: Option<u64>, conc: Option<u32>) -> Ra
     }
 }
 
-pub(super) fn policy(budget: Option<Budget>, rate: Option<RateLimits>) -> LimitPolicy {
+pub(crate) fn policy(budget: Option<Budget>, rate: Option<RateLimits>) -> LimitPolicy {
     LimitPolicy {
         budget,
         rate,
@@ -192,7 +197,7 @@ fn unreachable_client() -> RedisClient {
     }))
 }
 
-pub(super) async fn wait_up(client: &RedisClient) {
+pub(in crate::app) async fn wait_up(client: &RedisClient) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while client.status() != RedisStatus::Up {
         assert!(Instant::now() < deadline, "redis did not come up");
@@ -201,24 +206,24 @@ pub(super) async fn wait_up(client: &RedisClient) {
 }
 
 /// Everything one admission case runs on.
-pub(in crate::app) struct Stack {
+pub(crate) struct Stack {
     pub(in crate::app) fx: Fx,
-    pub(super) running: Running,
-    pub(super) redis: TestRedis,
-    pub(super) client: RedisClient,
-    pub(super) limiter: Arc<RedisLimiter>,
-    pub(super) pools: PgPools,
-    pub(super) app_name: String,
-    pub(super) repo: PgBillingRepo,
-    pub(super) end_users: Arc<EndUserCache<PgEndUserRepo>>,
-    pub(super) backlog: BacklogGuard,
+    pub(in crate::app) running: Running,
+    pub(crate) redis: TestRedis,
+    pub(in crate::app) client: RedisClient,
+    pub(in crate::app) limiter: Arc<RedisLimiter>,
+    pub(in crate::app) pools: PgPools,
+    pub(in crate::app) app_name: String,
+    pub(in crate::app) repo: PgBillingRepo,
+    pub(in crate::app) end_users: Arc<EndUserCache<PgEndUserRepo>>,
+    pub(in crate::app) backlog: BacklogGuard,
     pub(in crate::app) service: Service,
-    pub(super) cfg: AdmissionConfig,
+    pub(in crate::app) cfg: AdmissionConfig,
     pub(in crate::app) price: PriceVersion,
     pub(in crate::app) group: ModelGroupId,
     pub(in crate::app) deployment: DeploymentId,
-    pub(super) key: Issued,
-    pub(super) shutdown: CancellationToken,
+    pub(crate) key: Issued,
+    pub(in crate::app) shutdown: CancellationToken,
 }
 
 impl Stack {
@@ -354,6 +359,7 @@ impl Stack {
             },
             acquire_timeout: Duration::from_secs(30),
             analytics_statement_timeout: Duration::from_secs(30),
+            admission_statement_timeout: Duration::from_secs(30),
             application_name: app_name.clone(),
             close_timeout: Duration::from_secs(30),
         })
@@ -410,7 +416,7 @@ impl Stack {
     }
 
     /// Another service over the same parts with `cfg`.
-    pub(super) fn service_with(&self, cfg: AdmissionConfig) -> Service {
+    pub(in crate::app) fn service_with(&self, cfg: AdmissionConfig) -> Service {
         service_over(
             &self.repo,
             &self.limiter,
@@ -424,7 +430,11 @@ impl Stack {
 
     /// Another service over `repo` whose limiter talks to a closed port (Redis gone for this
     /// instance only), with `fail_open`.
-    pub(super) fn service_without_redis(&self, repo: &PgBillingRepo, fail_open: bool) -> Service {
+    pub(in crate::app) fn service_without_redis(
+        &self,
+        repo: &PgBillingRepo,
+        fail_open: bool,
+    ) -> Service {
         let limiter = Arc::new(RedisLimiter::new(
             unreachable_client(),
             KeySpace::new(self.redis.prefix()),
@@ -448,19 +458,25 @@ impl Stack {
         self.running.auth(&self.key.secret).await.unwrap()
     }
 
-    pub(super) fn org(&self) -> OrgId {
+    pub(in crate::app) fn org(&self) -> OrgId {
         self.fx.org
     }
 
-    pub(super) fn key_scope(&self) -> LimitScope {
+    pub(in crate::app) fn key_scope(&self) -> LimitScope {
         LimitScope::owner(ScopeKind::Key, self.key.key.to_string())
     }
 
-    pub(super) fn team_scope(&self) -> LimitScope {
+    pub(crate) fn team_scope(&self) -> LimitScope {
         LimitScope::owner(ScopeKind::Team, self.fx.team.to_string())
     }
 
-    pub(super) fn op(&self, request: RequestId, part: u32, slot: u16, bound: &str) -> PlannedOp {
+    pub(in crate::app) fn op(
+        &self,
+        request: RequestId,
+        part: u32,
+        slot: u16,
+        bound: &str,
+    ) -> PlannedOp {
         PlannedOp {
             key: OperationKey {
                 request_id: request,
@@ -487,9 +503,15 @@ impl Stack {
         self.plan_tokens(user, 1_000, 200)
     }
 
-    pub(super) fn plan_tokens(&self, user: Option<&str>, input: u64, output: u64) -> CallPlan {
+    pub(in crate::app) fn plan_tokens(
+        &self,
+        user: Option<&str>,
+        input: u64,
+        output: u64,
+    ) -> CallPlan {
         let request = RequestId::from_ulid(Ulid::new());
         CallPlan {
+            admit_effects: Vec::new(),
             served_group: self.group,
             deployment: Some(self.deployment),
             provider: Some("openai".to_owned()),
@@ -506,13 +528,14 @@ impl Stack {
                 cache_read: 0,
             },
             max_output: output,
+            unboundable: None,
             n: 1,
             ops: vec![self.op(request, 0, 0, BOUND)],
         }
     }
 
     /// An `Authoritative` settlement of `op` at `total` (zero metered usage: no contract overage).
-    pub(super) fn item(&self, op: OperationId, total: &str) -> SettleItem {
+    pub(in crate::app) fn item(&self, op: OperationId, total: &str) -> SettleItem {
         SettleItem {
             op,
             event: BillingEvent::Settle {
@@ -523,6 +546,7 @@ impl Stack {
                 served_group: self.group,
                 deployment: self.deployment,
                 provider: "openai".to_owned(),
+                captured_model: None,
                 usage: Usage::default(),
                 cache_hit: false,
             },
@@ -534,6 +558,7 @@ impl Stack {
                 price_version: self.price,
             },
             evidence: None,
+            meta: Default::default(),
         }
     }
 
@@ -553,16 +578,16 @@ impl Stack {
         cur.unwrap_or(0)
     }
 
-    pub(super) async fn rpm(&self, scope: &LimitScope) -> u64 {
+    pub(in crate::app) async fn rpm(&self, scope: &LimitScope) -> u64 {
         self.current(&self.keys(scope).rpm).await
     }
 
-    pub(super) async fn tpm(&self, scope: &LimitScope) -> u64 {
+    pub(in crate::app) async fn tpm(&self, scope: &LimitScope) -> u64 {
         self.current(&self.keys(scope).tpm).await
     }
 
     /// `(member, expiry ms)` of every permit of `scope`.
-    pub(super) async fn permits(&self, scope: &LimitScope) -> Vec<(String, f64)> {
+    pub(in crate::app) async fn permits(&self, scope: &LimitScope) -> Vec<(String, f64)> {
         let mut conn = self.redis.connection().await.unwrap();
         redis::cmd("ZRANGE")
             .arg(self.keys(scope).conc)
@@ -575,7 +600,7 @@ impl Stack {
     }
 
     /// `(rpm, tpm, permits)` of `scope`.
-    pub(super) async fn counters(&self, scope: &LimitScope) -> (u64, u64, usize) {
+    pub(in crate::app) async fn counters(&self, scope: &LimitScope) -> (u64, u64, usize) {
         (
             self.rpm(scope).await,
             self.tpm(scope).await,
@@ -584,7 +609,11 @@ impl Stack {
     }
 
     /// Polls until `scope`'s counters equal `want` (the release after settlement is asynchronous).
-    pub(super) async fn counters_become(&self, scope: &LimitScope, want: (u64, u64, usize)) {
+    pub(in crate::app) async fn counters_become(
+        &self,
+        scope: &LimitScope,
+        want: (u64, u64, usize),
+    ) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let now = self.counters(scope).await;
@@ -596,14 +625,14 @@ impl Stack {
         }
     }
 
-    pub(super) async fn operations(&self) -> i64 {
+    pub(crate) async fn operations(&self) -> i64 {
         sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM billing_operations"#)
             .fetch_one(&self.fx.h.pool)
             .await
             .unwrap()
     }
 
-    pub(super) async fn in_state(&self, state: &str) -> i64 {
+    pub(crate) async fn in_state(&self, state: &str) -> i64 {
         sqlx::query_scalar!(
             r#"SELECT count(*) AS "n!" FROM billing_operations WHERE state = $1"#,
             state
@@ -613,7 +642,7 @@ impl Stack {
         .unwrap()
     }
 
-    pub(super) async fn state(&self, op: OperationId) -> String {
+    pub(in crate::app) async fn state(&self, op: OperationId) -> String {
         sqlx::query_scalar!(
             "SELECT state FROM billing_operations WHERE id = $1",
             to_uuid(op.ulid())
@@ -626,7 +655,7 @@ impl Stack {
     /// Recovery, as another instance, of every reserved or dispatched operation of `request`:
     /// their leases are set in the past and each claimed one is expired, until none is left (a
     /// renewal of the lease keeper in between makes an expiry miss; the next round retries).
-    pub(super) async fn recover_request(&self, request: RequestId) {
+    pub(in crate::app) async fn recover_request(&self, request: RequestId) {
         let other = InstanceId::new(Ulid::new());
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -662,7 +691,7 @@ impl Stack {
         }
     }
 
-    pub(super) async fn end_users(&self) -> (i64, i32, i64) {
+    pub(in crate::app) async fn end_users(&self) -> (i64, i32, i64) {
         let rows = sqlx::query_scalar!(
             r#"SELECT count(*) AS "n!" FROM end_users WHERE org_id = $1"#,
             to_uuid(self.org().ulid())
@@ -682,7 +711,7 @@ impl Stack {
         (rows, used, alerts)
     }
 
-    pub(super) async fn outbox(&self, kind: &str) -> i64 {
+    pub(in crate::app) async fn outbox(&self, kind: &str) -> i64 {
         sqlx::query_scalar!(
             r#"SELECT count(*) AS "n!" FROM event_outbox WHERE kind = $1"#,
             kind
@@ -694,7 +723,7 @@ impl Stack {
 
     /// Updates the organization's end-user settings, bumps its revision and waits until the
     /// snapshot carries the change.
-    pub(super) async fn update_org(&mut self, cap: i32, auto_create: bool) {
+    pub(in crate::app) async fn update_org(&mut self, cap: i32, auto_create: bool) {
         let mut tx = self.fx.h.pool.begin().await.unwrap();
         sqlx::query!(
             "UPDATE organizations SET end_user_cap = $2, end_user_auto_create = $3,
@@ -2387,6 +2416,7 @@ async fn upstream_pressure_limits_fail_closed_when_unknown() {
         }
         // No deployment to ask about: enforced.
         let without_deployment = || CallPlan {
+            admit_effects: Vec::new(),
             deployment: None,
             ..s.plan(None)
         };
@@ -2604,6 +2634,7 @@ async fn retry_attempt_takes_the_root_period_anchor() {
                 &p,
                 AdmissionShape::CALL,
                 CallPlan {
+                    admit_effects: Vec::new(),
                     ops: vec![retry],
                     ..s.plan(None)
                 },
@@ -2727,6 +2758,7 @@ async fn degraded_alert_write_failure_is_logged() {
             sizes: test_pool_sizes(),
             acquire_timeout: Duration::from_secs(1),
             analytics_statement_timeout: Duration::from_secs(30),
+            admission_statement_timeout: Duration::from_secs(30),
             application_name: s.app_name.clone(),
             close_timeout: Duration::from_secs(30),
         })
@@ -2928,6 +2960,7 @@ async fn unconfirmed_settlement_keeps_the_ticket_for_a_retry() {
             sizes: test_pool_sizes(),
             acquire_timeout: Duration::from_secs(1),
             analytics_statement_timeout: Duration::from_secs(30),
+            admission_statement_timeout: Duration::from_secs(30),
             application_name: s.app_name.clone(),
             close_timeout: Duration::from_secs(30),
         })
@@ -3051,6 +3084,307 @@ async fn settlement_after_a_lost_lease_goes_through_evidence() {
     .await;
 }
 
+fn terminal_response(s: &Stack) -> ResponseRecord {
+    let now = jiff::Timestamp::now();
+    ResponseRecord {
+        id: ResponseId::from_ulid(Ulid::new()),
+        team: s.fx.team,
+        user: Some(s.fx.owner),
+        service_account: None,
+        key: s.key.key,
+        model_group: s.group,
+        origin_deployment: Some(s.deployment),
+        previous_response: None,
+        depth: 0,
+        protocol: ResponseProtocol::Responses,
+        background: false,
+        status: ResponseState::Completed,
+        input_snapshot: Vec::new(),
+        output_items: Vec::new(),
+        envelope: SealedBytes::new(vec![7, 7, 7]),
+        usage: None,
+        created_at: now,
+        expires_at: now + jiff::SignedDuration::from_hours(24),
+    }
+}
+
+async fn response_status(s: &Stack, id: &ResponseId) -> Option<String> {
+    sqlx::query_scalar!("SELECT status FROM responses WHERE id = $1", id.to_string())
+        .fetch_optional(&s.fx.h.pool)
+        .await
+        .unwrap()
+}
+
+async fn response_saved(s: &Stack, op: OperationId) -> bool {
+    sqlx::query_scalar!(
+        "SELECT response_saved FROM billing_operations WHERE id = $1",
+        to_uuid(op.ulid())
+    )
+    .fetch_one(&s.fx.h.pool)
+    .await
+    .unwrap()
+}
+
+/// Plan Task 6: a request whose lease was lost settles its operations one by one, and the
+/// attached effects follow in a single transaction after the last of them: the response is saved
+/// once, with the settlement evidence, and the operation carries the saved flag.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn lease_lost_settlement_applies_effects_once_after_items() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_effects_lease_lost",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let cap = SpanCapture::install();
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        s.service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        s.recover_request(key.request_id).await;
+        assert_eq!(s.state(op).await, "uncertain");
+
+        let saved = terminal_response(&s);
+        t.attach(SettleEffect::SaveResponse {
+            op,
+            record: Box::new(saved.clone()),
+        });
+        s.service
+            .settle(t, vec![s.item(op, "0.02")], 700)
+            .await
+            .unwrap();
+        assert_eq!(s.state(op).await, "settled");
+        assert_eq!(
+            response_status(&s, &saved.id).await.as_deref(),
+            Some("completed")
+        );
+        assert!(response_saved(&s, op).await);
+        assert_eq!(cap.closed("billing.effects_txn").len(), 1);
+        permits_become(&s, &s.team_scope(), 0).await;
+        s.close().await;
+    })
+    .await;
+}
+
+/// Plan Task 6 (design §8.15): the confirmed terminal response is saved even though its operation
+/// stays uncertain for lack of evidence; the budget is not released and the operation is not
+/// settled.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn lease_lost_with_uncertain_item_persists_terminal_without_settling() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_effects_uncertain",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        s.service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        s.recover_request(key.request_id).await;
+
+        let saved = terminal_response(&s);
+        t.attach(SettleEffect::SaveResponse {
+            op,
+            record: Box::new(saved.clone()),
+        });
+        let mut unknown = s.item(op, "0");
+        unknown.event = BillingEvent::Settle {
+            basis: SettlementBasis::Unknown,
+        };
+        match s.service.settle(t, vec![unknown], 0).await {
+            Err(SettleError::Uncertain { settled, uncertain }) => {
+                assert!(settled.items.is_empty());
+                assert_eq!(uncertain, vec![op]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(s.state(op).await, "uncertain");
+        assert_eq!(response_status(&s, &saved.id).await.as_deref(), Some("completed"));
+        assert!(response_saved(&s, op).await);
+        let held = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!" FROM budget_reservations WHERE operation_id = $1 AND state = 'held'"#,
+            to_uuid(op.ulid())
+        )
+        .fetch_one(&s.fx.h.pool)
+        .await
+        .unwrap();
+        assert!(held > 0, "the reservation of an uncertain operation is kept");
+        permits_become(&s, &s.team_scope(), 0).await;
+        s.close().await;
+    })
+    .await;
+}
+
+/// Plan Task 6: a settlement PostgreSQL did not confirm hands the ticket back with the effects
+/// still attached: the response is not saved by the failed attempt and is saved by the retry.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn settle_retry_keeps_attached_effects() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_effects_retry",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let quick = PgPools::connect(&PoolsConfig {
+            url: SecretValue::new(s.fx.h.db.url()),
+            read_replica_url: None,
+            sizes: test_pool_sizes(),
+            acquire_timeout: Duration::from_secs(1),
+            analytics_statement_timeout: Duration::from_secs(30),
+            admission_statement_timeout: Duration::from_secs(30),
+            application_name: s.app_name.clone(),
+            close_timeout: Duration::from_secs(30),
+        })
+        .await
+        .unwrap();
+        let repo = PgBillingRepo::new(
+            &quick,
+            BillingConfig {
+                lease_ttl: Duration::from_secs(600),
+                accrual_lookback_days: 7,
+            },
+            Arc::new(UlidGen),
+        );
+        let service = service_over(
+            &repo,
+            &s.limiter,
+            &s.end_users,
+            &s.backlog,
+            &s.running,
+            &s.fx,
+            s.cfg,
+        );
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = service.admit(&p, AdmissionShape::CALL, plan).await.unwrap();
+        service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        let saved = terminal_response(&s);
+        t.attach(SettleEffect::SaveResponse {
+            op,
+            record: Box::new(saved.clone()),
+        });
+        let (closed, _) = s.fx.h.db.close_to_new_connections().await.unwrap();
+        let retry = match service.settle(t, vec![s.item(op, "0.01")], 700).await {
+            Err(SettleError::Retry(retry)) => retry,
+            other => panic!("{other:?}"),
+        };
+        closed.reopen().await.unwrap();
+        assert_eq!(response_status(&s, &saved.id).await, None);
+        assert!(!response_saved(&s, op).await);
+        let SettleRetry { ticket, items, .. } = *retry;
+        service.settle(ticket, items, 700).await.unwrap();
+        assert_eq!(s.state(op).await, "settled");
+        assert_eq!(
+            response_status(&s, &saved.id).await.as_deref(),
+            Some("completed")
+        );
+        assert!(response_saved(&s, op).await);
+        permits_become(&s, &s.team_scope(), 0).await;
+        quick.close().await.unwrap();
+        s.close().await;
+    })
+    .await;
+}
+
+/// An admission effect refusal reaches the caller as the failure of its own name and the Redis
+/// counts of the request are compensated like any refused admission.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn refused_parent_is_a_named_failure_and_compensates_the_limiter() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_effects_refused",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let viewer = litellm_domain::responses::Viewer {
+            org: s.fx.org,
+            team: s.fx.team,
+            user: Some(s.fx.owner),
+            service_account: None,
+            grants: Vec::new(),
+        };
+        let mut plan = s.plan(None);
+        plan.admit_effects = vec![AdmitEffect::LockParentResponse {
+            id: ResponseId::from_ulid(Ulid::new()),
+            viewer,
+        }];
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap_err();
+        assert_eq!(failure, AdmissionFailure::PreviousResponseNotFound);
+        assert_eq!(s.operations().await, 0);
+        s.counters_become(&s.team_scope(), (0, 0, 0)).await;
+
+        let mut unbillable = s.plan(None);
+        unbillable.admit_effects = vec![AdmitEffect::InsertQueuedResponse(Box::new(
+            queued_response(&s),
+        ))];
+        let failure = s
+            .service
+            .admit(&p, AdmissionShape::COUNT_TOKENS, unbillable)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(failure, AdmissionFailure::InvalidPlan(_)),
+            "{failure:?}"
+        );
+        s.close().await;
+    })
+    .await;
+}
+
+fn queued_response(s: &Stack) -> NewResponseRow {
+    let now = jiff::Timestamp::now();
+    NewResponseRow {
+        id: ResponseId::from_ulid(Ulid::new()),
+        team: s.fx.team,
+        user: Some(s.fx.owner),
+        service_account: None,
+        key: s.key.key,
+        model_group: s.group,
+        previous_response: None,
+        depth: 0,
+        protocol: ResponseProtocol::Responses,
+        input_snapshot: Vec::new(),
+        created_at: now,
+        expires_at: now + jiff::SignedDuration::from_hours(24),
+    }
+}
+
 /// E-FR-2 (review R1): the key limit is the lineage's, stored on the root row. With a pending
 /// successor, a limit edit through the successor, then a block and unblock of the predecessor
 /// (which bump only its row `version`), an admission through the predecessor presents the
@@ -3136,6 +3470,155 @@ async fn state_changes_never_revert_a_lineage_limit_edit() {
             (copy.hard_limit, copy.policy_version),
             (Some(Decimal::new(3, 2)), 2)
         );
+        s.close().await;
+    })
+    .await;
+}
+
+impl Stack {
+    /// Replaces the caller's team policy and PTU share (after the groups it names exist) and
+    /// waits until the snapshot has the change.
+    pub(crate) async fn set_team(
+        &mut self,
+        policy: &litellm_domain::limits::LimitPolicy,
+        ptu_share: Option<Decimal>,
+    ) {
+        let allowed_tags: &[String] = &[];
+        sqlx::query!(
+            "UPDATE teams SET limit_policy = $2, ptu_share = $3, allowed_tags = $4,
+                              version = version + 1
+              WHERE id = $1",
+            to_uuid(self.fx.team.ulid()),
+            serde_json::to_value(policy).unwrap(),
+            ptu_share,
+            allowed_tags
+        )
+        .execute(&self.fx.h.pool)
+        .await
+        .unwrap();
+        self.publish().await;
+    }
+
+    /// Declares `deployment` a provisioned-throughput deployment of 90 000 tpm and publishes it.
+    pub(crate) async fn make_ptu(&mut self, deployment: DeploymentId) {
+        sqlx::query!(
+            "UPDATE deployments SET rpm = 600, tpm = 90000, ptu_count = 2, \
+             cost_per_ptu_per_hour = 1.25 WHERE id = $1",
+            to_uuid(deployment.ulid())
+        )
+        .execute(&self.fx.h.pool)
+        .await
+        .unwrap();
+        self.publish().await;
+    }
+
+    async fn publish(&mut self) {
+        let mut tx = self.fx.h.pool.begin().await.unwrap();
+        bump(&mut tx, &ConfigScope::Global).await.unwrap();
+        tx.commit().await.unwrap();
+        self.running.caught_up(&self.fx).await;
+    }
+}
+
+/// An abandon the ledger cannot confirm is logged and leaves the reservation to recovery, but the
+/// request's limiter counts and permit are still given back.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn abandon_with_the_ledger_down_still_gives_the_limiter_back() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_abandon_ledger_down",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let (logs, _guard) = capture_logs();
+        let quick = PgPools::connect(&PoolsConfig {
+            url: SecretValue::new(s.fx.h.db.url()),
+            read_replica_url: None,
+            sizes: test_pool_sizes(),
+            acquire_timeout: Duration::from_secs(1),
+            analytics_statement_timeout: Duration::from_secs(30),
+            admission_statement_timeout: Duration::from_secs(30),
+            application_name: s.app_name.clone(),
+            close_timeout: Duration::from_secs(30),
+        })
+        .await
+        .unwrap();
+        let repo = PgBillingRepo::new(
+            &quick,
+            BillingConfig {
+                lease_ttl: Duration::from_secs(600),
+                accrual_lookback_days: 7,
+            },
+            Arc::new(UlidGen),
+        );
+        let service = service_over(
+            &repo,
+            &s.limiter,
+            &s.end_users,
+            &s.backlog,
+            &s.running,
+            &s.fx,
+            s.cfg,
+        );
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let t = service.admit(&p, AdmissionShape::CALL, plan).await.unwrap();
+        let op = t.operation(&key).unwrap();
+        assert_eq!(s.permits(&s.team_scope()).await.len(), 1);
+
+        let (closed, _) = s.fx.h.db.close_to_new_connections().await.unwrap();
+        service.abandon(t).await;
+        closed.reopen().await.unwrap();
+
+        logged_times(&logs, "admission_abort_failed", 1).await;
+        permits_become(&s, &s.team_scope(), 0).await;
+        assert_eq!(s.state(op).await, "reserved");
+        quick.close().await.unwrap();
+        s.close().await;
+    })
+    .await;
+}
+
+/// A settlement the ledger refuses as a caller defect is not retried: the error carries the
+/// refusal, the ticket is finished (its permit is released) and the operation is unchanged.
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn refused_settlement_finishes_the_ticket_without_a_retry() {
+    bounded(async {
+        let s = Stack::open(
+            "adm_settle_refused",
+            Setup {
+                team_policy: Some(team_limits()),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let p = s.principal().await;
+        let plan = s.plan(None);
+        let key = plan.ops[0].key;
+        let mut t = s
+            .service
+            .admit(&p, AdmissionShape::CALL, plan)
+            .await
+            .unwrap();
+        s.service.dispatch(&mut t, &[key]).await.unwrap();
+        let op = t.operation(&key).unwrap();
+
+        let mut proven_zero = s.item(op, "0.01");
+        proven_zero.event = BillingEvent::Settle {
+            basis: SettlementBasis::ProvenZero,
+        };
+        match s.service.settle(t, vec![proven_zero], 0).await {
+            Err(SettleError::Failed(BillingError::InvalidBatch(_))) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(s.state(op).await, "dispatched");
+        permits_become(&s, &s.team_scope(), 0).await;
         s.close().await;
     })
     .await;

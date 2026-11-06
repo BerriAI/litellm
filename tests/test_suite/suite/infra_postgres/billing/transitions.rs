@@ -57,6 +57,7 @@ async fn settle_one(l: &Ledger, lease: Option<Lease>, item: SettleItem) -> Settl
     let settled = l
         .repo
         .settle(SettlementBatch {
+            effects: Vec::new(),
             release: Vec::new(),
             lease,
             items: vec![item],
@@ -1125,6 +1126,7 @@ async fn archived_operations_replay_from_tombstones() {
         let mixed = l
             .repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(lease),
                 items: vec![
@@ -1178,6 +1180,7 @@ async fn evidence_needs_an_uncertain_operation_and_estimates_need_estimated_usag
         assert!(matches!(
             l.repo
                 .settle(SettlementBatch {
+                    effects: Vec::new(),
                     release: Vec::new(),
                     lease: Some(lease),
                     items: vec![upstream],
@@ -1192,6 +1195,7 @@ async fn evidence_needs_an_uncertain_operation_and_estimates_need_estimated_usag
         assert!(matches!(
             l.repo
                 .settle(SettlementBatch {
+                    effects: Vec::new(),
                     release: Vec::new(),
                     lease: Some(lease),
                     items: vec![resolve_event],
@@ -1368,4 +1372,32 @@ fn today_start() -> jiff::Timestamp {
         .start_of_day()
         .unwrap()
         .timestamp()
+}
+
+#[tokio::test]
+async fn a_settlement_waits_for_a_hot_account_lock_past_the_admission_timeout() {
+    bounded(async {
+        let l = Ledger::open_with("billing_settle_lock_wait", 2, Duration::from_millis(400)).await;
+        let op = admit_one(&l, team_budget(&l, "1.00"), "0.40").await;
+        let lease = dispatch(&l, op.id).await;
+
+        let mut holder = l.pool.begin().await.unwrap();
+        sqlx::query!("SELECT scope_id FROM budget_accounts FOR UPDATE")
+            .fetch_all(&mut *holder)
+            .await
+            .unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+            holder.commit().await.unwrap();
+        });
+        let item = settlement(&l, op.id, money("0.40"), SettlementBasis::Authoritative);
+        let outcome = settle_one(&l, Some(lease), item).await;
+        release.await.unwrap();
+        assert!(
+            matches!(outcome, SettleOutcome::Applied { .. }),
+            "{outcome:?}"
+        );
+        l.close().await;
+    })
+    .await;
 }

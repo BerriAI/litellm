@@ -76,6 +76,7 @@ async fn harness_with(case: &str, admin: u32) -> Harness {
         },
         acquire_timeout: Duration::from_secs(30),
         analytics_statement_timeout: Duration::from_secs(30),
+        admission_statement_timeout: Duration::from_secs(30),
         application_name: "litellm-test-scim-repo".to_owned(),
         close_timeout: Duration::from_secs(30),
     })

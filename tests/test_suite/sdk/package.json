@@ -1,0 +1,10 @@
+{
+  "name": "litellm-sdk-contract-cases",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.1.0",
+    "openai": "7.41.0"
+  }
+}

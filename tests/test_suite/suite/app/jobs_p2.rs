@@ -28,6 +28,7 @@ async fn idempotency_records_expire() {
             sizes: test_pool_sizes(),
             acquire_timeout: Duration::from_secs(5),
             analytics_statement_timeout: Duration::from_secs(30),
+            admission_statement_timeout: Duration::from_secs(30),
             application_name: "litellm-test-jobs-p2".to_owned(),
             close_timeout: Duration::from_secs(30),
         };
@@ -274,6 +275,7 @@ async fn settled_op(
     let settled = l
         .repo
         .settle(SettlementBatch {
+            effects: Vec::new(),
             release: Vec::new(),
             lease: Some(lease),
             items: vec![settlement(
@@ -313,6 +315,7 @@ async fn uncertain_at(l: &Ledger, at: Timestamp) -> OperationId {
     let settled = l
         .repo
         .settle(SettlementBatch {
+            effects: Vec::new(),
             release: Vec::new(),
             lease: Some(lease),
             items: vec![item],
@@ -797,6 +800,7 @@ async fn replay_after_archive_is_rejected_by_tombstone() {
         let replay = l
             .repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: None,
                 items: vec![settlement(

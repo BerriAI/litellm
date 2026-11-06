@@ -42,6 +42,15 @@ impl GroupView<'_> {
             .count()
     }
 
+    /// The enabled deployments of the group that `org` may use.
+    pub(super) fn enabled(&self, org: OrgId) -> impl Iterator<Item = &DeploymentRow> {
+        self.deployments.iter().filter(move |row| {
+            row.model_group_id == self.row.id
+                && row.enabled
+                && row.owner_org.is_none_or(|owner| owner == org)
+        })
+    }
+
     /// The deployment `id` if it belongs to the group.
     pub(super) fn deployment(&self, id: DeploymentId) -> Option<&DeploymentRow> {
         self.deployments

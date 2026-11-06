@@ -8,7 +8,7 @@
 use aes_gcm::aead::rand_core::RngCore;
 use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
-use litellm_ports::secrets::{DataKey, Envelope, EnvelopeError, KekId, SealedDek, SealedRecord};
+use litellm_ports::secrets::{Envelope, EnvelopeError, KekId, SealedDek, SealedRecord};
 use zeroize::Zeroizing;
 
 use crate::keyring::{KEY_LEN, KeyRing};
@@ -16,12 +16,31 @@ use crate::keyring::{KEY_LEN, KeyRing};
 const NONCE_LEN: usize = 12;
 const DEK_AAD_PREFIX: &str = "litellm-dek-v1|";
 
+/// A plaintext AES-256 data key, zeroized on drop and never rendered.
+pub struct DataKey(Zeroizing<[u8; KEY_LEN]>);
+
+impl std::fmt::Debug for DataKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DataKey(<redacted>)")
+    }
+}
+
+fn random_dek() -> Zeroizing<[u8; KEY_LEN]> {
+    let mut dek = Zeroizing::new([0u8; KEY_LEN]);
+    OsRng.fill_bytes(dek.as_mut_slice());
+    dek
+}
+
 fn dek_aad(kek: &KekId) -> Vec<u8> {
     format!("{DEK_AAD_PREFIX}{}", kek.0).into_bytes()
 }
 
 /// `nonce || AES-256-GCM(key, nonce, msg, aad)` with a fresh random nonce.
-fn seal_with(key: &[u8; KEY_LEN], aad: &[u8], msg: &[u8]) -> Result<Vec<u8>, EnvelopeError> {
+pub(crate) fn seal_with(
+    key: &[u8; KEY_LEN],
+    aad: &[u8],
+    msg: &[u8],
+) -> Result<Vec<u8>, EnvelopeError> {
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
     let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
     let sealed = cipher
@@ -34,7 +53,7 @@ fn seal_with(key: &[u8; KEY_LEN], aad: &[u8], msg: &[u8]) -> Result<Vec<u8>, Env
 }
 
 /// Inverse of [`seal_with`]; any authentication failure or truncated input is `Decrypt`.
-fn open_with(
+pub(crate) fn open_with(
     key: &[u8; KEY_LEN],
     aad: &[u8],
     sealed: &[u8],
@@ -71,6 +90,8 @@ impl KeyRing {
 }
 
 impl Envelope for KeyRing {
+    type DataKey = DataKey;
+
     fn seal(
         &self,
         kek: &KekId,
@@ -79,8 +100,7 @@ impl Envelope for KeyRing {
     ) -> Result<SealedRecord, EnvelopeError> {
         // Resolve the KEK before generating anything, so an unknown id fails first.
         self.kek(kek)?;
-        let mut dek = Zeroizing::new([0u8; KEY_LEN]);
-        OsRng.fill_bytes(dek.as_mut_slice());
+        let dek = random_dek();
         let ciphertext = seal_with(&dek, aad, plaintext)?;
         let wrapped_dek = self.wrap_dek(kek, &dek)?;
         Ok(SealedRecord {
@@ -108,8 +128,7 @@ impl Envelope for KeyRing {
 
     fn new_wrapped_data_key(&self, kek: &KekId) -> Result<SealedDek, EnvelopeError> {
         self.kek(kek)?;
-        let mut dek = Zeroizing::new([0u8; KEY_LEN]);
-        OsRng.fill_bytes(dek.as_mut_slice());
+        let dek = random_dek();
         Ok(SealedDek {
             kek_id: kek.clone(),
             wrapped_dek: self.wrap_dek(kek, &dek)?,
@@ -117,7 +136,7 @@ impl Envelope for KeyRing {
     }
 
     fn unwrap_data_key(&self, kek: &KekId, wrapped_dek: &[u8]) -> Result<DataKey, EnvelopeError> {
-        self.unwrap_dek(kek, wrapped_dek).map(DataKey::new)
+        self.unwrap_dek(kek, wrapped_dek).map(DataKey)
     }
 
     fn seal_with_data_key(
@@ -126,7 +145,7 @@ impl Envelope for KeyRing {
         aad: &[u8],
         plaintext: &[u8],
     ) -> Result<Vec<u8>, EnvelopeError> {
-        seal_with(dek.expose(), aad, plaintext)
+        seal_with(&dek.0, aad, plaintext)
     }
 
     fn open_with_data_key(
@@ -135,6 +154,6 @@ impl Envelope for KeyRing {
         aad: &[u8],
         sealed: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, EnvelopeError> {
-        open_with(dek.expose(), aad, sealed)
+        open_with(&dek.0, aad, sealed)
     }
 }

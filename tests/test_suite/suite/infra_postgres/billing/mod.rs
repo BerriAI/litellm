@@ -42,6 +42,7 @@ use super::bounded;
 
 mod admit;
 mod concurrency;
+mod effects;
 mod schema;
 mod transitions;
 
@@ -73,6 +74,7 @@ fn pools_config(db: &TestDb, sizes: PoolSizes) -> PoolsConfig {
         sizes,
         acquire_timeout: Duration::from_secs(30),
         analytics_statement_timeout: Duration::from_secs(30),
+        admission_statement_timeout: Duration::from_secs(30),
         application_name: LEDGER_APP.to_owned(),
         close_timeout: Duration::from_secs(30),
     }
@@ -108,15 +110,27 @@ pub(crate) struct Ledger {
 impl Ledger {
     /// `admission` is the admission pool size (concurrency cases contend through it).
     pub(crate) async fn open(case: &str, admission: u32) -> Ledger {
+        Ledger::open_with(case, admission, Duration::from_secs(30)).await
+    }
+
+    /// As [`Ledger::open`], with the statement timeout of the admission pool.
+    pub(crate) async fn open_with(
+        case: &str,
+        admission: u32,
+        statement_timeout: Duration,
+    ) -> Ledger {
         let db = TestDb::fresh(case).unwrap();
         let catalog = activate_embedded_catalog(&db).await;
-        let pools = PgPools::connect(&pools_config(
-            &db,
-            PoolSizes {
-                admission,
-                ..test_pool_sizes()
-            },
-        ))
+        let pools = PgPools::connect(&PoolsConfig {
+            admission_statement_timeout: statement_timeout,
+            ..pools_config(
+                &db,
+                PoolSizes {
+                    admission,
+                    ..test_pool_sizes()
+                },
+            )
+        })
         .await
         .unwrap();
         let pool = db.pool().await.unwrap();
@@ -222,6 +236,7 @@ impl Ledger {
     pub(crate) fn batch(&self, budgets: Vec<BudgetScope>, bound: &str) -> AdmissionBatch {
         let request = RequestId::from_ulid(Ulid::new());
         AdmissionBatch {
+            effects: Vec::new(),
             request_id: request,
             anchor: PeriodAnchor::Transaction,
             attribution: self.attribution(self.tenant),
@@ -348,6 +363,7 @@ pub(crate) async fn settle_item(
     let settled = l
         .repo
         .settle(SettlementBatch {
+            effects: Vec::new(),
             release: Vec::new(),
             lease,
             items: vec![item],
@@ -377,6 +393,7 @@ pub(crate) fn settlement(
             served_group: l.group,
             deployment: DeploymentId::new(Ulid::new()),
             provider: "openai".to_owned(),
+            captured_model: None,
             usage: Usage::default(),
             cache_hit: false,
         },
@@ -388,6 +405,7 @@ pub(crate) fn settlement(
             price_version: l.price,
         },
         evidence: None,
+        meta: Default::default(),
     }
 }
 
@@ -504,6 +522,7 @@ pub(crate) fn llm_detail(l: &Ledger, deployment: DeploymentId, usage: Usage) -> 
         served_group: l.group,
         deployment,
         provider: "openai".to_owned(),
+        captured_model: None,
         usage,
         cache_hit: false,
     }

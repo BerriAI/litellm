@@ -30,8 +30,8 @@ use litellm_domain::usage::detail::UsageDetail;
 use litellm_domain::usage::event::{UsageEvent, UsageEventStatus};
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::billing::{
-    Accrual, BillingError, ExpireOutcome, Lease, SettleItem, SettleOutcome, Settled, SettledItem,
-    SettlementBatch,
+    Accrual, BillingError, EventMeta, ExpireOutcome, Lease, SettleEffect, SettleItem,
+    SettleOutcome, Settled, SettledItem, SettlementBatch,
 };
 use litellm_ports::clock::IdGen;
 use rust_decimal::Decimal;
@@ -40,7 +40,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::admit::{Account, Load, covers, insert_accounts};
-use super::{BillingConfig, Statements, bump_lease, parse_state, persistence};
+use super::{BillingConfig, Statements, bump_lease, effects, parse_state, persistence};
 use crate::error::DbError;
 use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 
@@ -60,6 +60,7 @@ pub(super) struct Metered {
     pub(super) detail: UsageDetail,
     pub(super) cost: CostBreakdown,
     pub(super) evidence: Option<Value>,
+    pub(super) meta: EventMeta,
 }
 
 /// A manual resolution (§8.7.1): the verified amount (`None`: not executed), its evidence and
@@ -142,6 +143,7 @@ struct Settlement {
     detail: UsageDetail,
     cost: CostBreakdown,
     evidence: Option<Value>,
+    meta: EventMeta,
     status: UsageEventStatus,
     /// Meters beyond the operation's bound (R8).
     overage: Vec<Meter>,
@@ -193,6 +195,13 @@ pub(super) async fn settle(
     b: SettlementBatch,
     n: &mut Statements,
 ) -> Result<Settled, BillingError> {
+    if b.effects.iter().any(|effect| match effect {
+        SettleEffect::SaveResponse { op, .. } => !b.items.iter().any(|item| item.op == *op),
+    }) {
+        return Err(BillingError::InvalidBatch(
+            "an effect names an operation outside the batch",
+        ));
+    }
     let mut items = Vec::with_capacity(b.items.len() + b.release.len());
     for item in b.items {
         if !matches!(
@@ -210,7 +219,7 @@ pub(super) async fn settle(
         event: BillingEvent::AbortBeforeDispatch,
         payload: Payload::Bare,
     }));
-    transact(pool, idgen, b.lease, items, n).await
+    transact(pool, idgen, b.lease, items, &b.effects, n).await
 }
 
 fn metered(item: SettleItem) -> Item {
@@ -221,6 +230,7 @@ fn metered(item: SettleItem) -> Item {
             detail: item.usage_detail,
             cost: item.cost,
             evidence: item.evidence,
+            meta: item.meta,
         })),
     }
 }
@@ -232,6 +242,7 @@ pub(super) async fn transact(
     idgen: &dyn IdGen,
     lease: Option<Lease>,
     items: Vec<Item>,
+    effects: &[SettleEffect],
     n: &mut Statements,
 ) -> Result<Settled, BillingError> {
     if items.is_empty() {
@@ -244,7 +255,7 @@ pub(super) async fn transact(
     let presented = lease.map_or(0, |lease| lease.generation);
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;
-    match decide_and_write(&mut tx, idgen, presented, items, &ids, n).await {
+    match decide_and_write(&mut tx, idgen, presented, items, &ids, effects, n).await {
         Ok(settled) => {
             tx.commit().await.map_err(persistence)?;
             Ok(settled)
@@ -360,6 +371,7 @@ async fn decide_and_write(
     presented: u64,
     items: Vec<Item>,
     ids: &[Uuid],
+    effects: &[SettleEffect],
     n: &mut Statements,
 ) -> Result<Settled, BillingError> {
     n.sent();
@@ -410,6 +422,7 @@ async fn decide_and_write(
             }
         }
     }
+    effects::settle_effects(tx, effects, n).await?;
     write(tx, &applied, idgen, n).await?;
     Ok(Settled { items: outcomes })
 }
@@ -611,7 +624,7 @@ fn settlement(
             "the cost is priced under another price version than the admission",
         ));
     }
-    let usage = usage_of(&m.detail);
+    let usage = m.detail.usage();
     if basis == Some(SettlementBasis::ContractEstimated)
         && usage.is_some_and(|u| u.usage_source != UsageSource::Estimated)
     {
@@ -631,6 +644,7 @@ fn settlement(
         detail: m.detail,
         cost: m.cost,
         evidence: m.evidence,
+        meta: m.meta,
         status: UsageEventStatus::Settled,
         overage,
     })
@@ -643,6 +657,7 @@ fn resolved(row: &OpRow, verified: Money) -> Result<Settlement, BillingError> {
         detail: row_detail(row)?,
         cost: row_cost(row, verified)?,
         evidence: None,
+        meta: EventMeta::default(),
         status: UsageEventStatus::Resolved,
         overage: Vec::new(),
     })
@@ -673,6 +688,7 @@ fn contract_settlement(
             detail,
             cost: row_cost(row, Money::new(row.upper_bound))?,
             evidence: Some(evidence),
+            meta: EventMeta::default(),
         },
     )
 }
@@ -692,6 +708,7 @@ fn row_detail(row: &OpRow) -> Result<UsageDetail, BillingError> {
                 served_group: group,
                 deployment,
                 provider: row.provider.clone().unwrap_or_default(),
+                captured_model: None,
                 usage: Usage::default(),
                 cache_hit: false,
             }
@@ -802,14 +819,14 @@ struct AccountDelta {
 
 /// One `spend_rollups` row key (D22).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct RollupKey {
-    scope_type: &'static str,
-    scope_id: String,
-    period_type: &'static str,
-    period_start: String,
-    resource_kind: String,
-    resource_id: Uuid,
-    provider: String,
+pub(crate) struct RollupKey {
+    pub(crate) scope_type: &'static str,
+    pub(crate) scope_id: String,
+    pub(crate) period_type: &'static str,
+    pub(crate) period_start: String,
+    pub(crate) resource_kind: String,
+    pub(crate) resource_id: Uuid,
+    pub(crate) provider: String,
 }
 
 #[derive(Debug, Default)]
@@ -1026,55 +1043,95 @@ fn status_name(s: UsageEventStatus) -> &'static str {
     }
 }
 
+/// The facts of an operation that select its rollup rows (D22).
+pub(crate) struct RollupSource<'a> {
+    pub(crate) team: Uuid,
+    pub(crate) org: Uuid,
+    pub(crate) key: Option<Uuid>,
+    pub(crate) project: Option<Uuid>,
+    pub(crate) membership: Option<Uuid>,
+    pub(crate) end_user: Option<Uuid>,
+    pub(crate) tags: &'a [Uuid],
+    pub(crate) resource_kind: &'a str,
+    pub(crate) resource_id: Uuid,
+    pub(crate) provider: Option<&'a str>,
+    pub(crate) event_at: jiff::Timestamp,
+}
+
 /// The rollup rows of one operation (D22): its key, team, org, project, membership, end user and
-/// every tag, each by UTC day and month of the operation's `event_at`. `MeteredOnly` adds to
-/// `metered_only_cost` instead of `cost`; `requests` counts only user-originated operations.
+/// every tag, each by UTC day and month of the operation's `event_at`.
+pub(crate) fn rollup_keys(source: &RollupSource<'_>) -> Vec<RollupKey> {
+    let mut scopes: Vec<(&'static str, Uuid)> = vec![("team", source.team), ("org", source.org)];
+    for (kind, id) in [
+        ("key", source.key),
+        ("project", source.project),
+        ("membership", source.membership),
+        ("end_user", source.end_user),
+    ] {
+        if let Some(id) = id {
+            scopes.push((kind, id));
+        }
+    }
+    scopes.extend(source.tags.iter().map(|id| ("tag", *id)));
+    scopes
+        .into_iter()
+        .flat_map(|(scope_type, scope_id)| {
+            [("day", BudgetPeriod::Day), ("month", BudgetPeriod::Month)].map(
+                |(period_type, period)| RollupKey {
+                    scope_type,
+                    scope_id: from_uuid(scope_id).to_string(),
+                    period_type,
+                    period_start: period_start(period, source.event_at).to_string(),
+                    resource_kind: source.resource_kind.to_owned(),
+                    resource_id: source.resource_id,
+                    provider: source.provider.unwrap_or_default().to_owned(),
+                },
+            )
+        })
+        .collect()
+}
+
+/// The rollup rows of one operation (D22). `MeteredOnly` adds to `metered_only_cost` instead of
+/// `cost`; `requests` counts only user-originated operations.
 fn add_rollups(
     rollups: &mut BTreeMap<RollupKey, RollupDelta>,
     a: &Applied,
     s: &Settlement,
 ) -> Result<(), BillingError> {
     let r = &a.row;
-    let event_at = ts_from_micros(r.event_at_us).map_err(persistence)?;
-    let usage = usage_of(&s.detail);
-    let tokens = usage.map(token_columns).transpose()?.unwrap_or_default();
-    let mut scopes: Vec<(&'static str, Uuid)> = vec![("team", r.team_id), ("org", r.org_id)];
-    for (kind, id) in [
-        ("key", r.key_id),
-        ("project", r.project_id),
-        ("membership", r.membership_id),
-        ("end_user", r.end_user_id),
-    ] {
-        if let Some(id) = id {
-            scopes.push((kind, id));
-        }
-    }
-    scopes.extend(r.tag_ids.iter().map(|id| ("tag", *id)));
+    let tokens = s
+        .detail
+        .usage()
+        .map(token_columns)
+        .transpose()?
+        .unwrap_or_default();
     let (cost, metered_only_cost) = match a.charge {
         ChargePolicy::Billable => (a.amount.amount(), Decimal::ZERO),
         ChargePolicy::MeteredOnly => (Decimal::ZERO, a.amount.amount()),
     };
     let requests = i64::from(a.origin.counts_as_request());
-    for (scope_type, scope_id) in scopes {
-        for (period_type, period) in [("day", BudgetPeriod::Day), ("month", BudgetPeriod::Month)] {
-            let key = RollupKey {
-                scope_type,
-                scope_id: from_uuid(scope_id).to_string(),
-                period_type,
-                period_start: period_start(period, event_at).to_string(),
-                resource_kind: r.resource_kind.clone(),
-                resource_id: r.resource_id,
-                provider: r.provider.clone().unwrap_or_default(),
-            };
-            let d = rollups.entry(key).or_default();
-            d.cost = add(d.cost, cost)?;
-            d.metered_only_cost = add(d.metered_only_cost, metered_only_cost)?;
-            d.input_tokens = add_count(d.input_tokens, tokens.input)?;
-            d.output_tokens = add_count(d.output_tokens, tokens.output)?;
-            d.cache_read_tokens = add_count(d.cache_read_tokens, tokens.cache_read)?;
-            d.cache_write_tokens = add_count(d.cache_write_tokens, tokens.cache_write)?;
-            d.requests = add_count(d.requests, requests)?;
-        }
+    let source = RollupSource {
+        team: r.team_id,
+        org: r.org_id,
+        key: r.key_id,
+        project: r.project_id,
+        membership: r.membership_id,
+        end_user: r.end_user_id,
+        tags: &r.tag_ids,
+        resource_kind: &r.resource_kind,
+        resource_id: r.resource_id,
+        provider: r.provider.as_deref(),
+        event_at: ts_from_micros(r.event_at_us).map_err(persistence)?,
+    };
+    for key in rollup_keys(&source) {
+        let d = rollups.entry(key).or_default();
+        d.cost = add(d.cost, cost)?;
+        d.metered_only_cost = add(d.metered_only_cost, metered_only_cost)?;
+        d.input_tokens = add_count(d.input_tokens, tokens.input)?;
+        d.output_tokens = add_count(d.output_tokens, tokens.output)?;
+        d.cache_read_tokens = add_count(d.cache_read_tokens, tokens.cache_read)?;
+        d.cache_write_tokens = add_count(d.cache_write_tokens, tokens.cache_write)?;
+        d.requests = add_count(d.requests, requests)?;
     }
     Ok(())
 }
@@ -1085,15 +1142,6 @@ struct TokenColumns {
     output: i64,
     cache_read: i64,
     cache_write: i64,
-}
-
-fn usage_of(detail: &UsageDetail) -> Option<&Usage> {
-    match detail {
-        UsageDetail::Llm { usage, .. }
-        | UsageDetail::Service { usage, .. }
-        | UsageDetail::Storage { usage, .. } => Some(usage),
-        UsageDetail::Tool { .. } | UsageDetail::Operation { .. } => None,
-    }
 }
 
 /// The rollup token columns: input = uncached text, audio, image and video input; output = text,
@@ -1207,6 +1255,10 @@ struct TransitionColumns {
     requested_groups: Vec<Option<Uuid>>,
     served_groups: Vec<Option<Uuid>>,
     cache_hits: Vec<bool>,
+    mocks: Vec<bool>,
+    controls_used: Vec<Value>,
+    credential_sources: Vec<Option<String>>,
+    routing_decisions: Vec<Option<Value>>,
     rz_ids: Vec<Uuid>,
     rz_ops: Vec<Uuid>,
     rz_decisions: Vec<String>,
@@ -1263,6 +1315,11 @@ impl TransitionColumns {
                 c.requested_groups.push(requested);
                 c.served_groups.push(served);
                 c.cache_hits.push(cache_hit);
+                c.mocks.push(s.meta.mock);
+                c.controls_used
+                    .push(serde_json::to_value(&s.meta.controls_used).map_err(persistence)?);
+                c.credential_sources.push(s.meta.credential_source.clone());
+                c.routing_decisions.push(s.meta.routing_decision.clone());
             }
             if let Some(r) = &a.resolution {
                 c.rz_ids.push(to_uuid(idgen.ulid()));
@@ -1350,7 +1407,8 @@ async fn write_transitions(
                 team_id, project_id, key_id, user_id, end_user_id, tags, resource_kind,
                 resource_id, deployment_id, provider, charge_policy, settlement_basis, status,
                 catalog_version_id, overrides_revision, cost, price_missing, detail,
-                cost_breakdown, evidence, requested_group_id, served_group_id, cache_hit)
+                cost_breakdown, evidence, requested_group_id, served_group_id, cache_hit,
+                mock, controls_used, credential_source, routing_decision)
              SELECT u.event_at, u.event_id, u.id, u.request_id, u.attempt_index, u.part_index,
                     u.slot, u.role, u.attached_role, u.origin, u.parent_operation_id,
                     e.parent_request_id, u.org_id, u.team_id, u.project_id, u.key_id, u.user_id,
@@ -1358,12 +1416,15 @@ async fn write_transitions(
                     u.provider, u.charge_policy, u.settlement_basis, e.status,
                     u.catalog_version_id, u.overrides_revision, u.settled_amount,
                     e.price_missing, e.detail, e.cost_breakdown, u.evidence, e.requested_group,
-                    e.served_group, e.cache_hit
+                    e.served_group, e.cache_hit, e.mock, e.controls_used,
+                    e.credential_source, e.routing_decision
                FROM upd u
                JOIN unnest($14::uuid[], $15::uuid[], $16::bool[], $17::jsonb[], $18::jsonb[],
-                           $19::text[], $48::uuid[], $49::uuid[], $50::bool[])
+                           $19::text[], $48::uuid[], $49::uuid[], $50::bool[], $51::bool[], $52::jsonb[],
+                           $53::text[], $54::jsonb[])
                     AS e(id, parent_request_id, price_missing, detail, cost_breakdown, status,
-                         requested_group, served_group, cache_hit)
+                         requested_group, served_group, cache_hit, mock, controls_used,
+                         credential_source, routing_decision)
                  ON e.id = u.id
              RETURNING event_id),
            ru AS (
@@ -1476,7 +1537,11 @@ async fn write_transitions(
         &c.rz_after,
         &c.requested_groups as &[Option<Uuid>],
         &c.served_groups as &[Option<Uuid>],
-        &c.cache_hits
+        &c.cache_hits,
+        &c.mocks,
+        &c.controls_used,
+        &c.credential_sources as &[Option<String>],
+        &c.routing_decisions as &[Option<Value>]
     )
     .fetch_one(&mut **tx)
     .await
@@ -1679,6 +1744,7 @@ async fn accrue_in(
             detail: a.detail,
             cost: a.cost,
             evidence: None,
+            meta: EventMeta::default(),
         },
     )?;
     let amount = settlement.cost.total;

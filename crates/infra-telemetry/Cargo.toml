@@ -16,3 +16,7 @@ serde_json.workspace = true
 jiff.workspace = true
 thiserror.workspace = true
 litellm-util.workspace = true
+prometheus.workspace = true
+rust_decimal.workspace = true
+litellm-domain.workspace = true
+litellm-ports.workspace = true

@@ -66,6 +66,8 @@ file_input = "unbounded"
 
 [capabilities]
 tools = true
+# M1: an assistant message with `prefix: true` is continued by the model.
+assistant_prefill = true
 
 [model_listing]
 kind = "openai_models"

@@ -237,6 +237,7 @@ async fn ack_loss_replay_and_recovery_race_settle_once() {
         unknown.usage_detail = llm_detail(&l, deployment, Usage::default());
         l.repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(lease),
                 items: vec![unknown],
@@ -288,6 +289,7 @@ async fn ack_loss_replay_and_recovery_race_settle_once() {
         let _lost_ack = l
             .repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(lease2),
                 items: vec![item()],
@@ -298,6 +300,7 @@ async fn ack_loss_replay_and_recovery_race_settle_once() {
             let settled = l
                 .repo
                 .settle(SettlementBatch {
+                    effects: Vec::new(),
                     release: Vec::new(),
                     lease: Some(lease2),
                     items: vec![item()],
@@ -351,6 +354,7 @@ async fn cross_month_replay_keeps_event_at() {
             item
         };
         let batch = || SettlementBatch {
+            effects: Vec::new(),
             release: Vec::new(),
             lease: Some(lease),
             items: vec![item()],
@@ -424,6 +428,7 @@ async fn in_flight_stream_survives_connection_loss_and_settles_with_original_gen
         item.cost = cost.clone();
         let settled = repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(lease),
                 items: vec![item],
@@ -467,6 +472,7 @@ async fn taken_over_worker_submits_evidence() {
         // The original worker's settlement is fenced by the new generation...
         assert_eq!(
             repo.settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(lease),
                 items: vec![item],
@@ -1170,6 +1176,7 @@ async fn settling_a_still_reserved_attached_op_is_an_invalid_transition() {
         let err = l
             .repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(lease),
                 items: vec![settlement(

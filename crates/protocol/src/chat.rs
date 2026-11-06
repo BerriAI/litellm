@@ -474,6 +474,35 @@ pub struct Delta {
     pub extra: Extra,
 }
 
+impl Chunk {
+    /// Whether a choice carries generated output (text, refusal, tool call or reasoning), the
+    /// event that commits a stream (design §8.3).
+    pub fn carries_content(&self) -> bool {
+        self.choices
+            .iter()
+            .any(|choice| choice.delta.carries_content())
+    }
+}
+
+impl Delta {
+    pub fn carries_content(&self) -> bool {
+        self.content.value().is_some_and(|text| !text.is_empty())
+            || self.refusal.value().is_some_and(|text| !text.is_empty())
+            || self
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty())
+            || self
+                .reasoning_content
+                .as_deref()
+                .is_some_and(|text| !text.is_empty())
+            || self
+                .thinking_blocks
+                .as_ref()
+                .is_some_and(|blocks| !blocks.is_empty())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolCallDelta {
     pub index: u32,

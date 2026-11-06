@@ -5,17 +5,23 @@
 
 pub mod key;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
-use litellm_domain::ids::{DeploymentId, ModelGroupId, OperationId, TeamId};
+use futures_util::future::BoxFuture;
+use litellm_domain::cache::{RetentionLimits, cache_ttl};
+use litellm_domain::ids::{DeploymentId, ModelGroupId, OperationId, OrgId, TeamId};
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
-use litellm_ports::billing::{BillingError, SettleItem};
-use litellm_ports::cache::{CacheEntry, CacheError, CacheKey, CacheStore};
+use litellm_ports::billing::{BillingError, SettleItem, SettleOutcome};
+use litellm_ports::cache::{
+    CacheEntry, CacheError, CacheKey, CacheStore, RetentionError, RetentionSource,
+};
 use litellm_ports::clock::Clock;
 use litellm_ports::provider::Protocol;
 use litellm_ports::secrets::{Envelope, TeamDekRepo};
@@ -24,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use crate::auth::Principal;
 use crate::billing::{Pricing, settle_item_cache_hit};
 use crate::config::SnapshotHandle;
-use crate::router::{group_cache_ttl, origin_authorized};
+use crate::router::{Origin, OriginPins, group_cache_ttl, origin_provider};
 use crate::secrets::TeamSealer;
 use key::cache_key;
 
@@ -36,17 +42,19 @@ pub struct CacheProvenance {
     pub requested_group: ModelGroupId,
     pub served_group: ModelGroupId,
     pub deployment: DeploymentId,
-    pub provider: String,
     pub authorized_groups: Vec<ModelGroupId>,
 }
 
 /// A reusable inference result before output plugins: the body, the usage of the call that
-/// produced it (for rate-limit token settlement) and its provenance. `Debug` omits the body.
+/// produced it (for rate-limit token settlement) and its provenance. `complete` is true
+/// only for a finished result (a stream aggregated to its end); the cache refuses to store any
+/// other. `Debug` omits the body.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedResponse {
     pub provenance: CacheProvenance,
     pub usage: Usage,
     pub body: serde_json::Value,
+    pub complete: bool,
 }
 
 impl fmt::Debug for CachedResponse {
@@ -54,6 +62,7 @@ impl fmt::Debug for CachedResponse {
         f.debug_struct("CachedResponse")
             .field("provenance", &self.provenance)
             .field("usage", &self.usage)
+            .field("complete", &self.complete)
             .field("body", &"<redacted>")
             .finish()
     }
@@ -66,6 +75,7 @@ impl CachedResponse {
     pub fn settle_item(
         &self,
         op: OperationId,
+        provider: &str,
         pricing: &Pricing<'_>,
     ) -> Result<SettleItem, BillingError> {
         settle_item_cache_hit(
@@ -74,7 +84,8 @@ impl CachedResponse {
                 requested_group: self.provenance.requested_group,
                 served_group: self.provenance.served_group,
                 deployment: self.provenance.deployment,
-                provider: self.provenance.provider.clone(),
+                provider: provider.to_owned(),
+                captured_model: None,
                 usage: Usage::default(),
                 cache_hit: true,
             },
@@ -83,7 +94,52 @@ impl CachedResponse {
     }
 }
 
-/// The cache-relevant view of one request.
+/// The result-affecting request controls (`litellm.*` and header-only controls) that select
+/// what answer a request gets. Each is part of the cache key. Delivery-only controls (`cache`,
+/// `trace`, `metadata`, `spend_metadata`, `logging`, `end_user`, `session_id`, `timeout`,
+/// `stream_timeout`, `keepalive_seconds`, `priority`, `num_retries`) and `credentials` have no
+/// field here and never reach the digest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyedControls {
+    pub drop_params: Option<bool>,
+    pub drop: Vec<String>,
+    pub upstream_headers: BTreeMap<String, String>,
+    pub response: BTreeMap<String, serde_json::Value>,
+    pub search_tool: Option<String>,
+    /// Route to exactly this deployment; also re-checked against the origin on every hit.
+    pub deployment_id: Option<DeploymentId>,
+    /// Route within this region; also re-checked against the origin on every hit.
+    pub region: Option<String>,
+    /// Route to a deployment carrying one of these tags; also re-checked on every hit.
+    pub tags: Vec<String>,
+    /// Request fallback lists by control name (`fallbacks`, `context_window_fallbacks`, ...).
+    pub fallbacks: BTreeMap<String, Vec<ModelGroupId>>,
+    /// Header-only `semantic_filter*` controls by header name.
+    pub semantic_filter: BTreeMap<String, String>,
+    pub min_quality_tier: Option<String>,
+}
+
+/// What makes a request ineligible for the cache in both directions: it carries its own upstream
+/// credentials (BYOK), asks for a mock response, or injects a fault. The cache enforces it on
+/// lookup and on store.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Bypass {
+    pub credentials: bool,
+    pub mock: bool,
+    pub fault_injection: bool,
+}
+
+impl Bypass {
+    fn any(self) -> bool {
+        self.credentials || self.mock || self.fault_injection
+    }
+}
+
+/// The cache-relevant view of one request. `normalized` is the client body: `stream`,
+/// `stream_options`, `user` and `litellm` are removed from the digest, and the result-affecting
+/// parts of `litellm` and the headers are carried by `controls`. `plugin_influence` holds, by
+/// plugin id, the value of whatever request attribute (`user`, metadata) a plugin used to shape
+/// the result; a plugin that does so without declaring it disables caching for the request.
 #[derive(Debug, Clone, Copy)]
 pub struct CacheRequest<'a> {
     pub protocol: Protocol,
@@ -92,9 +148,9 @@ pub struct CacheRequest<'a> {
     pub routing_version: u64,
     pub plugin_policy_version: u64,
     pub normalized: &'a serde_json::Value,
-    /// The request carries its own upstream credentials (BYOK): such a request neither reads
-    /// nor writes the cache.
-    pub byok: bool,
+    pub controls: &'a KeyedControls,
+    pub plugin_influence: &'a BTreeMap<String, String>,
+    pub bypass: Bypass,
 }
 
 /// Request-level cache controls (A.3.13.2).
@@ -106,15 +162,16 @@ pub struct CacheControls {
     pub no_store: bool,
     /// Lifetime of the written entry; never longer than the group's.
     pub ttl: Option<NonZeroU32>,
-    /// Accept only an entry written at most this many seconds ago.
+    /// Accept only an entry written at most this many seconds ago. A request age limit of 0
+    /// seconds accepts nothing and has no representation here: the caller sets `no_cache`.
     pub max_age: Option<NonZeroU32>,
 }
 
 /// Why a lookup did not produce a hit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissReason {
-    /// The request carries its own credentials.
-    Byok,
+    /// The request carries its own credentials, asks for a mock or injects a fault.
+    Bypass,
     /// The request asked not to read the cache.
     NoCache,
     /// The group does not cache, or the principal may not use it.
@@ -140,6 +197,7 @@ pub enum CacheDecision {
         entry: Box<CachedResponse>,
         served_group: ModelGroupId,
         deployment: DeploymentId,
+        provider: String,
     },
     Miss(MissReason),
 }
@@ -151,6 +209,7 @@ pub struct ResponseCache<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDek
     sealer: Arc<TeamSealer<E, R>>,
     snapshot: SnapshotHandle,
     clock: Arc<dyn Clock>,
+    retention: Arc<dyn RetentionSource>,
 }
 
 impl<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> ResponseCache<L1, L2, E, R> {
@@ -160,6 +219,7 @@ impl<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> ResponseCache<
         sealer: Arc<TeamSealer<E, R>>,
         snapshot: SnapshotHandle,
         clock: Arc<dyn Clock>,
+        retention: Arc<dyn RetentionSource>,
     ) -> Self {
         ResponseCache {
             l1,
@@ -167,6 +227,7 @@ impl<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> ResponseCache<
             sealer,
             snapshot,
             clock,
+            retention,
         }
     }
 
@@ -180,8 +241,8 @@ impl<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> ResponseCache<
         req: &CacheRequest<'_>,
         controls: &CacheControls,
     ) -> CacheDecision {
-        if req.byok {
-            return CacheDecision::Miss(MissReason::Byok);
+        if req.bypass.any() {
+            return CacheDecision::Miss(MissReason::Bypass);
         }
         if controls.no_cache {
             return CacheDecision::Miss(MissReason::NoCache);
@@ -189,7 +250,7 @@ impl<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> ResponseCache<
         if group_cache_ttl(&self.snapshot.load(), p, req.group).is_none() {
             return CacheDecision::Miss(MissReason::NotEnabled);
         }
-        let key = request_key(p.team, req);
+        let key = cache_key(p.team, req);
         let stored = match self.read(&key).await {
             Ok(Some(stored)) => stored,
             Ok(None) => return CacheDecision::Miss(MissReason::NotFound),
@@ -208,23 +269,26 @@ impl<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> ResponseCache<
         self.authorize(p, req, entry)
     }
 
-    /// Runs `commit` (the ledger settlement of the call) and, only when it succeeds, writes
-    /// `response` to the cache; a failed commit leaves no entry. A failed cache write is logged
+    /// Runs `commit` (the ledger settlement of the call) and, only when this call made the
+    /// transition (`Applied`), writes `response` to the cache; a failed commit, a dropped commit
+    /// future or an operation that was already final (`Existing`) leaves no entry. A failed cache write is logged
     /// and does not change the committed result (§8.5).
-    pub async fn store_after_commit<T, F, Err>(
+    pub async fn store_after_commit<F, Err>(
         &self,
         p: &Principal,
         req: &CacheRequest<'_>,
         controls: &CacheControls,
         response: &CachedResponse,
         commit: F,
-    ) -> Result<T, Err>
+    ) -> Result<SettleOutcome, Err>
     where
-        F: Future<Output = Result<T, Err>>,
+        F: Future<Output = Result<SettleOutcome, Err>>,
     {
-        let committed = commit.await?;
-        self.store(p, req, controls, response).await;
-        Ok(committed)
+        let outcome = commit.await?;
+        if matches!(outcome, SettleOutcome::Applied { .. }) {
+            self.store(p, req, controls, response).await;
+        }
+        Ok(outcome)
     }
 
     fn authorize(
@@ -240,20 +304,29 @@ impl<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> ResponseCache<
         if !complete {
             return CacheDecision::Miss(MissReason::NoProvenance);
         }
-        let allowed = origin_authorized(
+        let pins = OriginPins {
+            deployment: req.controls.deployment_id,
+            region: req.controls.region.as_deref(),
+            tags: &req.controls.tags,
+        };
+        let provider = origin_provider(
             &self.snapshot.load(),
             p,
-            &origin.authorized_groups,
-            origin.served_group,
-            origin.deployment,
+            &Origin {
+                groups: &origin.authorized_groups,
+                served: origin.served_group,
+                deployment: origin.deployment,
+            },
+            &pins,
         );
-        if !allowed {
+        let Some(provider) = provider else {
             tracing::info!(team = %p.team, group = %req.group, served = %origin.served_group, "cache entry is not authorized for the caller");
             return CacheDecision::Miss(MissReason::Unauthorized);
-        }
+        };
         CacheDecision::Hit {
             served_group: origin.served_group,
             deployment: origin.deployment,
+            provider,
             entry: Box::new(entry),
         }
     }
@@ -303,10 +376,21 @@ impl<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> ResponseCache<
         controls: &CacheControls,
         response: &CachedResponse,
     ) {
-        if req.byok || controls.no_store {
+        if req.bypass.any() || controls.no_store || !response.complete {
             return;
         }
         let Some(group_ttl) = group_cache_ttl(&self.snapshot.load(), p, req.group) else {
+            return;
+        };
+        let requested = controls.ttl.map_or(group_ttl, |ttl| ttl.min(group_ttl));
+        let limits = match self.retention.limits(p.org, p.team).await {
+            Ok(limits) => limits,
+            Err(error) => {
+                tracing::warn!(team = %p.team, %error, "retention limits unavailable, cache entry not written");
+                return;
+            }
+        };
+        let Some(ttl_s) = retained_ttl(requested, &limits) else {
             return;
         };
         let payload = match serde_json::to_vec(response) {
@@ -316,11 +400,11 @@ impl<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> ResponseCache<
                 return;
             }
         };
-        let key = request_key(p.team, req);
+        let key = cache_key(p.team, req);
         let entry = |payload: Vec<u8>| CacheEntry {
             payload: Bytes::from(payload),
             stored_at_ms: u64::try_from(self.clock.now().as_millisecond()).unwrap_or(0),
-            ttl_s: controls.ttl.map_or(group_ttl, |ttl| ttl.min(group_ttl)),
+            ttl_s,
         };
         match self.sealer.seal(p.team, &key.digest, &payload).await {
             Ok(sealed) => {
@@ -338,16 +422,25 @@ impl<L1: CacheStore, L2: CacheStore, E: Envelope, R: TeamDekRepo> ResponseCache<
     }
 }
 
-fn request_key(team: TeamId, req: &CacheRequest<'_>) -> CacheKey {
-    cache_key(
-        team,
-        req.protocol,
-        req.group,
-        req.captured,
-        req.routing_version,
-        req.plugin_policy_version,
-        req.normalized,
-    )
+/// The whole seconds an entry lives under `limits`; `None` when the retention leaves none.
+fn retained_ttl(ttl: NonZeroU32, limits: &RetentionLimits) -> Option<NonZeroU32> {
+    let kept = cache_ttl(Duration::from_secs(u64::from(ttl.get())), limits)?;
+    NonZeroU32::new(u32::try_from(kept.as_secs()).ok()?)
+}
+
+/// The retention source until retention limits are recorded (P9): no organization or team
+/// limit, so the cache TTL stands.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RetentionNotRecorded;
+
+impl RetentionSource for RetentionNotRecorded {
+    fn limits<'a>(
+        &'a self,
+        _org: OrgId,
+        _team: TeamId,
+    ) -> BoxFuture<'a, Result<RetentionLimits, RetentionError>> {
+        Box::pin(async { Ok(RetentionLimits::default()) })
+    }
 }
 
 fn store_miss(error: &CacheError) -> MissReason {

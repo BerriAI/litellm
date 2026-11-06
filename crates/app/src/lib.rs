@@ -11,10 +11,15 @@ pub mod cache;
 pub mod catalog;
 pub mod config;
 pub mod end_users;
+pub mod error;
 pub mod identity;
+pub mod inference;
 pub mod jobs;
 pub mod license;
 pub mod ops;
+pub mod plugins;
+pub mod pricing;
+pub mod responses;
 pub mod router;
 pub mod secrets;
 

@@ -6,6 +6,7 @@ use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
 use litellm_domain::admission::priority::GroupAdmission;
 use litellm_domain::cache::CachePolicy;
 use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId};
+use litellm_domain::keys::parse_key;
 use litellm_domain::router::policy::{DeploymentParams, Endpoint, RoutingPolicy};
 use litellm_infra_postgres::ids::to_uuid;
 use sqlx::PgPool;
@@ -79,6 +80,39 @@ impl TenantFixture {
             user,
             key,
         })
+    }
+
+    /// As [`TenantFixture::insert_org_team_key`], with the key row carrying the hash and prefix
+    /// of `secret`, a well-formed key string, so that a server started over the database accepts
+    /// it as a bearer token.
+    pub async fn insert_org_team_key_with_secret(
+        pool: &PgPool,
+        secret: &str,
+    ) -> Result<FixtureIds, SupportError> {
+        let ids = TenantFixture::insert_org_team_key(pool).await?;
+        let parsed = parse_key(secret)
+            .map_err(|error| SupportError::Fixture(format!("test key: {error:?}")))?;
+        sqlx::query!(
+            "UPDATE api_keys SET key_hash = $2, key_prefix = $3 WHERE id = $1",
+            to_uuid(ids.key),
+            parsed.hash.0.as_slice(),
+            parsed.prefix.to_string()
+        )
+        .execute(pool)
+        .await?;
+        sqlx::query!(
+            "INSERT INTO memberships (id, user_id, org_id, team_id, role, project_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            to_uuid(Ulid::new()),
+            to_uuid(ids.user),
+            to_uuid(ids.org),
+            Some(to_uuid(ids.team)),
+            "member",
+            None::<uuid::Uuid>
+        )
+        .execute(pool)
+        .await?;
+        Ok(ids)
     }
 
     /// Inserts `orgs` with their teams, one owner user per organization (homed there) and every

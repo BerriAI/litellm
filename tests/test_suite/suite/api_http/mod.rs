@@ -37,6 +37,11 @@ use ulid::Ulid;
 
 use crate::support::{LogBuf, bounded};
 
+mod admission_http;
+mod error;
+mod inference;
+mod ops;
+
 type TestReloader = Reloader<PgSnapshotSource, PgCatalogStore, SystemClock>;
 
 const CONFIG_DEADLINE: Duration = Duration::from_secs(120);
@@ -81,6 +86,7 @@ async fn env(case: &str) -> Env {
         sizes: test_pool_sizes(),
         acquire_timeout: Duration::from_secs(5),
         analytics_statement_timeout: Duration::from_secs(30),
+        admission_statement_timeout: Duration::from_secs(30),
         application_name: "litellm-test-ready-pools".to_owned(),
         close_timeout: Duration::from_secs(30),
     };
