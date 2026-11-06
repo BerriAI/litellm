@@ -1092,3 +1092,76 @@ async fn a_file_cannot_be_attached_twice() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_refused_store_delete_leaves_its_files_untouched() {
+    bounded(async {
+        let mut v = vs_world("vs_delete_checks_first", 2, true).await;
+        let owner = v.w.owner().await;
+        let other = v.w.other_team().await;
+        let file = v.file(&owner, "a").await;
+        let store = v.store(&owner, &[&file]).await;
+        let store_id = ManagedId::parse(&store.id).unwrap();
+        let children =
+            v.w.rig
+                .resources_repo
+                .children(&store_id, None, 10)
+                .await
+                .unwrap();
+        assert_eq!(children.len(), 1);
+
+        let foreign = v.vs.delete(&other, &store.id).await;
+        assert!(matches!(foreign, Err(AppError::NotFound)), "{foreign:?}");
+        assert_eq!(v.w.row(&children[0].id).await.state, ResourceState::Active);
+
+        let row = v.w.row(&store_id).await;
+        assert!(
+            v.w.rig
+                .resources_repo
+                .transition(
+                    &store_id,
+                    ResourceState::Active,
+                    ResourceState::Creating,
+                    row.version
+                )
+                .await
+                .unwrap()
+        );
+        let creating = v.vs.delete(&owner, &store.id).await;
+        assert!(
+            matches!(creating, Err(AppError::ResourceNotReady)),
+            "{creating:?}"
+        );
+        assert_eq!(
+            v.w.row(&children[0].id).await.state,
+            ResourceState::Active,
+            "a refused delete removed no child"
+        );
+        assert!(locked(&v.stub.deleted_files).is_empty());
+
+        let row = v.w.row(&store_id).await;
+        assert!(
+            v.w.rig
+                .resources_repo
+                .transition(
+                    &store_id,
+                    ResourceState::Creating,
+                    ResourceState::Active,
+                    row.version
+                )
+                .await
+                .unwrap()
+        );
+        v.vs.delete(&owner, &store.id).await.unwrap();
+        let again = v.vs.delete(&owner, &store.id).await;
+        assert!(matches!(again, Err(AppError::NotFound)), "{again:?}");
+        assert_eq!(
+            locked(&v.stub.deleted_stores).len(),
+            1,
+            "the repeat deleted nothing more"
+        );
+        v.close().await;
+    })
+    .await;
+}
