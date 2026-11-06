@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use url::{Host, Url};
 
 use crate::error::{HttpError, PolicyViolation, chain_message, from_reqwest};
-use crate::k8s::{HickoryResolver, K8sDiscovery, PinnedResolver};
+use crate::k8s::{HickoryResolver, K8sDiscovery, K8sObserver, PinnedResolver};
 use crate::policy::UrlPolicy;
 use crate::record::{AttemptRecording, FrameRecorder, record_failure, tee_frames};
 use crate::resolver::{NameResolver, PolicyResolver, SystemResolver};
@@ -300,6 +300,13 @@ impl HttpClients {
             k8s: K8sDiscovery::new(k8s_resolver),
             k8s_pools,
         })
+    }
+
+    /// The same clients, with K8s discovery reporting to `observer`. Clones made before this call
+    /// keep their discovery silent.
+    pub fn with_k8s_observer(mut self, observer: Arc<dyn K8sObserver>) -> Self {
+        self.k8s = self.k8s.with_observer(observer);
+        self
     }
 
     /// Pod discovery and selection of K8s Service endpoints.

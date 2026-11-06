@@ -150,11 +150,22 @@ struct Inner {
     cursors: Mutex<HashMap<DeploymentId, usize>>,
 }
 
+/// Receives what discovery learns, for metrics (`lgw_k8s_pods`, `lgw_k8s_dns_errors_total`).
+pub trait K8sObserver: Send + Sync {
+    /// A lookup for `deployment` succeeded and found `n` pods (zero is an authoritative answer).
+    fn pods(&self, deployment: &str, n: u32);
+
+    /// A lookup failed without an authoritative answer: a timeout, SERVFAIL or an unusable
+    /// resolver configuration.
+    fn dns_error(&self);
+}
+
 /// DNS pod discovery and pod selection, shared by every K8s deployment of the instance.
 #[derive(Clone)]
 pub struct K8sDiscovery {
     resolver: Arc<dyn NameResolver>,
     inner: Arc<Inner>,
+    observer: Option<Arc<dyn K8sObserver>>,
 }
 
 impl std::fmt::Debug for K8sDiscovery {
@@ -172,14 +183,26 @@ impl K8sDiscovery {
         Self {
             resolver,
             inner: Arc::default(),
+            observer: None,
         }
+    }
+
+    /// The same discovery, reporting to `observer`.
+    pub fn with_observer(mut self, observer: Arc<dyn K8sObserver>) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     /// The Service's pods, sorted. Looked up again once `refresh_secs` passed, by one task per
     /// Service while the others keep the previous set. An empty answer (NXDOMAIN/NODATA) is an
     /// empty set; a failure or a lookup slower than `dns_timeout_ms` keeps the previous set,
-    /// and is an error when there is none.
-    pub async fn pods(&self, ep: &K8sEndpoint) -> Result<Vec<IpAddr>, HttpError> {
+    /// and is an error when there is none. The observer hears of each lookup made for
+    /// `deployment`.
+    pub async fn pods(
+        &self,
+        deployment: DeploymentId,
+        ep: &K8sEndpoint,
+    ) -> Result<Vec<IpAddr>, HttpError> {
         let entry = self.entry(ep);
         let refresh = Duration::from_secs(u64::from(ep.refresh_secs.get()));
         if let Some(ips) = entry.fresh(refresh, Instant::now()) {
@@ -202,10 +225,26 @@ impl K8sDiscovery {
                 ips.sort_unstable();
                 ips.dedup();
                 state.ips = Some(ips.clone());
+                if let Some(observer) = &self.observer {
+                    let pods = u32::try_from(ips.len()).unwrap_or(u32::MAX);
+                    observer.pods(&deployment.to_string(), pods);
+                }
                 Ok(ips)
             }
-            Ok(Err(err)) => keep_previous(&mut state, ep, &err.to_string()),
-            Err(_) => keep_previous(&mut state, ep, "lookup timed out"),
+            Ok(Err(err)) => {
+                self.dns_error();
+                keep_previous(&mut state, ep, &err.to_string())
+            }
+            Err(_) => {
+                self.dns_error();
+                keep_previous(&mut state, ep, "lookup timed out")
+            }
+        }
+    }
+
+    fn dns_error(&self) {
+        if let Some(observer) = &self.observer {
+            observer.dns_error();
         }
     }
 

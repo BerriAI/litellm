@@ -7,6 +7,7 @@ pub mod listener;
 mod logging;
 pub mod metrics;
 mod redact_layer;
+mod service;
 mod sources;
 
 pub use logging::{LogConfig, LogHandle, TelemetryError, build_subscriber, init_global};

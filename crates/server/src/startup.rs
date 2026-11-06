@@ -4,6 +4,7 @@
 //! Each completed step logs INFO `startup_step = <name>`; a failed one logs ERROR
 //! `startup_failed` with `step` and `error_kind` and maps to the exit code of D30.
 
+use std::collections::BTreeSet;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 use std::process::ExitCode;
@@ -50,17 +51,19 @@ use litellm_app::ops::{
     PostgresHealth, Readiness, ReadinessConfig, ReadinessHandle, ReadinessWriter, RedisHealth,
 };
 use litellm_app::router::Router as CallRouter;
+use litellm_app::router::deployment_metrics::{DeploymentCapacitySource, DeploymentStateSource};
 use litellm_app::router::health::HealthView;
 use litellm_app::secrets::kek::KekRewrapJob;
 use litellm_app::secrets::{CredentialService, PlaintextCache, TeamSealer};
 use litellm_app::{OsRandom, SystemClock, UlidGen};
 use litellm_domain::cost::catalog::IntegrityLimits;
-use litellm_domain::ids::InstanceId;
+use litellm_domain::ids::{InstanceId, OrgId};
 use litellm_domain::secret_ref::{SecretField, SecretRef};
 use litellm_infra_cache_memory::MemoryCache;
 use litellm_infra_catalog::embedded::{self, EMBEDDED_PRICE_CATALOG};
 use litellm_infra_catalog::remote::RemoteCatalogSource;
 use litellm_infra_http::HttpClients;
+use litellm_infra_http::k8s::K8sObserver;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
@@ -102,7 +105,7 @@ use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Rol
 use litellm_ports::provider::{PriceLookup, ProviderRegistry};
 use litellm_ports::secrets::KekId;
 use litellm_ports::secrets::{KekStore, SecretResolver};
-use litellm_ports::telemetry::NoopServiceMetrics;
+use litellm_ports::telemetry::ServiceMetrics;
 use litellm_ports::tokenizer::Tokenizer;
 use litellm_util::secret::SecretValue;
 use tokio::net::TcpListener;
@@ -422,7 +425,8 @@ async fn start(
     life.lock = Some(lock.clone());
     let billing = PgBillingRepo::new(&pools, cfg.billing.billing_config(), Arc::new(UlidGen));
     let health_store = Arc::new(RedisHealthStore::new(redis.clone(), keys.clone()));
-    let providers = provider_services(&boot, &pools, &secrets, &snapshot)?;
+    let metrics = metrics_registry(cfg, &snapshot, &health_store)?;
+    let providers = provider_services(&boot, &pools, &secrets, &snapshot, &metrics)?;
     let jobs = scheduler(
         &boot,
         &pools,
@@ -445,18 +449,6 @@ async fn start(
         role,
         pg_health_feed,
         life.tasks(),
-    );
-    let metrics = Arc::new(
-        MetricsRegistry::new(
-            cfg.telemetry
-                .metrics
-                .org_whitelist
-                .iter()
-                .copied()
-                .collect(),
-        )
-        .map_err(fail(SCHEDULER, Exit::Other, "metrics_invalid"))?
-        .with_scrape_timeout(cfg.telemetry.metrics.scrape_timeout),
     );
     let serving = match backlog {
         Some(backlog) => {
@@ -575,17 +567,72 @@ struct ProviderServices {
     served: usize,
 }
 
+/// The registry of the process, with the gauges read from the route health at scrape time.
+fn metrics_registry(
+    cfg: &BootstrapConfig,
+    snapshot: &SnapshotHandle,
+    health: &Arc<RedisHealthStore>,
+) -> Result<Arc<MetricsRegistry>, StartupError> {
+    let org_whitelist: BTreeSet<OrgId> = cfg
+        .telemetry
+        .metrics
+        .org_whitelist
+        .iter()
+        .copied()
+        .collect();
+    let metrics = MetricsRegistry::new(org_whitelist.clone())
+        .map_err(fail(SCHEDULER, Exit::Other, "metrics_invalid"))?
+        .with_scrape_timeout(cfg.telemetry.metrics.scrape_timeout);
+    let store: Arc<dyn HealthStore> = Arc::clone(health) as Arc<dyn HealthStore>;
+    metrics.register_source(
+        "deployment_state",
+        Arc::new(DeploymentStateSource::new(
+            Arc::clone(&store),
+            snapshot.clone(),
+            org_whitelist.clone(),
+        )),
+    );
+    metrics.register_source(
+        "deployment_capacity",
+        Arc::new(DeploymentCapacitySource::new(
+            store,
+            snapshot.clone(),
+            org_whitelist,
+        )),
+    );
+    Ok(Arc::new(metrics))
+}
+
+/// Feeds the results of K8s pod discovery into the registry.
+struct K8sMetrics(Arc<dyn ServiceMetrics>);
+
+impl K8sObserver for K8sMetrics {
+    fn pods(&self, deployment: &str, n: u32) {
+        self.0.k8s_pods(deployment, n);
+    }
+
+    fn dns_error(&self) {
+        self.0.k8s_dns_error();
+    }
+}
+
 fn provider_services(
     boot: &Bootstrap,
     pools: &PgPools,
     secrets: &Secrets,
     snapshot: &SnapshotHandle,
+    metrics: &Arc<MetricsRegistry>,
 ) -> Result<ProviderServices, StartupError> {
     let cfg = &boot.loaded.config;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let prices: Arc<dyn PriceLookup> = Arc::new(SnapshotPrices::new(snapshot.clone()));
+    let service_metrics: Arc<dyn ServiceMetrics> = Arc::clone(metrics) as Arc<dyn ServiceMetrics>;
+    let http = boot
+        .http
+        .clone()
+        .with_k8s_observer(Arc::new(K8sMetrics(service_metrics)));
     let deps = CompatDeps {
-        http: boot.http.clone(),
+        http: http.clone(),
         global_policy: cfg.http.global_url_policy(),
         quirks: builtin_registry(),
         prices: Arc::clone(&prices),
@@ -593,7 +640,7 @@ fn provider_services(
         estimate_margin_permille: cfg.cost_bound.estimate_margin_permille,
     };
     let ollama = OllamaDeps {
-        http: boot.http.clone(),
+        http,
         global_policy: cfg.http.global_url_policy(),
         prices,
         clock,
@@ -674,7 +721,11 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
     let ids: Arc<dyn IdGen> = Arc::new(UlidGen);
     let rng: Arc<dyn RandomDraw> = Arc::new(OsRandom);
     let limiter = Arc::new(RedisLimiter::new(redis.clone(), keys.clone(), PERMIT_TTL));
-    let health = Arc::new(HealthView::new(store.clone(), Arc::clone(&clock)));
+    let service_metrics: Arc<dyn ServiceMetrics> = Arc::clone(&metrics) as Arc<dyn ServiceMetrics>;
+    let health = Arc::new(
+        HealthView::new(store.clone(), Arc::clone(&clock))
+            .with_cooldown_metrics(snapshot.clone(), Arc::clone(&service_metrics)),
+    );
     let ProviderServices {
         registry,
         credentials,
@@ -748,7 +799,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         tokenizers: Arc::new(tokenizers()?),
         sealer: Arc::new(sealer),
         metrics,
-        service_metrics: Arc::new(NoopServiceMetrics),
+        service_metrics,
         clock: Arc::clone(&clock),
         ids,
         rng,

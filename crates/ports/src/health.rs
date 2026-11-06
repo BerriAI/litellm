@@ -68,6 +68,22 @@ pub struct HealthReport {
     pub probe: Option<ProbeResult>,
 }
 
+/// The breaker scope a cooldown was opened on: the whole key, or one organization's share of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreakerScope {
+    Total,
+    Org(OrgId),
+}
+
+/// A `Healthy -> CoolingDown` transition that this very `report` call performed. The store gives
+/// it to exactly one caller per opening, so counting these counts cooldowns once across instances.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CooldownOpened {
+    pub key: HealthKey,
+    pub scope: BreakerScope,
+    pub until_ms: u64,
+}
+
 /// What the current UTC minute used of one deployment, summed over every instance.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MinuteUsage {
@@ -100,8 +116,12 @@ pub trait HealthStore: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<HealthState>, HealthError>>;
 
     /// Adds counters, applies probe results and trips breakers whose `should_cooldown` holds.
-    /// Every item is attempted; the first failure is returned.
-    fn report<'a>(&'a self, batch: &'a [HealthReport]) -> BoxFuture<'a, Result<(), HealthError>>;
+    /// Every item is attempted; the first failure is returned. The openings this call won are
+    /// returned, one per breaker that went from healthy to cooling down by this call's own update.
+    fn report<'a>(
+        &'a self,
+        batch: &'a [HealthReport],
+    ) -> BoxFuture<'a, Result<Vec<CooldownOpened>, HealthError>>;
 
     /// The current minute's usage of every key's whole deployment (all captured models of a
     /// wildcard deployment included), in order and whatever the key's organization.

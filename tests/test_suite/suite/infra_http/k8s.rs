@@ -31,14 +31,14 @@ const SERVICE: &str = "llm.models.svc.cluster.local";
 /// DNS stand-in whose answer the test switches: `Ok(vec![])` is an authoritative NXDOMAIN or
 /// NODATA, `Err` any other failure. Counts lookups and can delay each answer.
 #[derive(Clone)]
-struct ScriptedResolver {
+pub(super) struct ScriptedResolver {
     answer: Arc<Mutex<Result<Vec<IpAddr>, io::ErrorKind>>>,
     delay: Duration,
     lookups: Arc<AtomicUsize>,
 }
 
 impl ScriptedResolver {
-    fn new(ips: &[IpAddr]) -> Self {
+    pub(super) fn new(ips: &[IpAddr]) -> Self {
         Self {
             answer: Arc::new(Mutex::new(Ok(ips.to_vec()))),
             delay: Duration::ZERO,
@@ -46,11 +46,11 @@ impl ScriptedResolver {
         }
     }
 
-    fn delayed(self, delay: Duration) -> Self {
+    pub(super) fn delayed(self, delay: Duration) -> Self {
         Self { delay, ..self }
     }
 
-    fn set(&self, answer: Result<Vec<IpAddr>, io::ErrorKind>) {
+    pub(super) fn set(&self, answer: Result<Vec<IpAddr>, io::ErrorKind>) {
         *self.answer.lock().unwrap() = answer;
     }
 
@@ -72,7 +72,7 @@ impl NameResolver for ScriptedResolver {
     }
 }
 
-fn ip(s: &str) -> IpAddr {
+pub(super) fn ip(s: &str) -> IpAddr {
     IpAddr::from_str(s).unwrap()
 }
 
@@ -80,7 +80,7 @@ fn nets(list: &[&str]) -> Vec<IpNet> {
     list.iter().map(|n| n.parse().unwrap()).collect()
 }
 
-fn endpoint(port: u16, cidrs: &[&str]) -> K8sEndpoint {
+pub(super) fn endpoint(port: u16, cidrs: &[&str]) -> K8sEndpoint {
     K8sEndpoint {
         scheme: K8sScheme::Http,
         service_host: SERVICE.to_owned(),
@@ -94,7 +94,7 @@ fn endpoint(port: u16, cidrs: &[&str]) -> K8sEndpoint {
     }
 }
 
-fn deployment() -> DeploymentId {
+pub(super) fn deployment() -> DeploymentId {
     DeploymentId::new(Ulid::new())
 }
 
@@ -102,7 +102,7 @@ fn discovery(resolver: &ScriptedResolver) -> K8sDiscovery {
     K8sDiscovery::new(Arc::new(resolver.clone()))
 }
 
-const REFRESH_PASSED: Duration = Duration::from_millis(1100);
+pub(super) const REFRESH_PASSED: Duration = Duration::from_millis(1100);
 
 #[test]
 fn rendezvous_matches_reference_vectors() {
@@ -199,14 +199,14 @@ async fn nxdomain_is_empty_other_errors_keep_old() {
     let d = discovery(&resolver);
     let ep = endpoint(8000, &["10.0.0.0/8"]);
     assert_eq!(
-        d.pods(&ep).await.unwrap(),
+        d.pods(deployment(), &ep).await.unwrap(),
         vec![ip("10.0.0.1"), ip("10.0.0.2")]
     );
     assert_eq!(resolver.lookups(), 1);
     // Within the refresh interval the cached set is served without a lookup.
     resolver.set(Ok(vec![ip("10.0.0.9")]));
     assert_eq!(
-        d.pods(&ep).await.unwrap(),
+        d.pods(deployment(), &ep).await.unwrap(),
         vec![ip("10.0.0.1"), ip("10.0.0.2")]
     );
     assert_eq!(resolver.lookups(), 1);
@@ -214,27 +214,36 @@ async fn nxdomain_is_empty_other_errors_keep_old() {
     resolver.set(Err(io::ErrorKind::TimedOut));
     tokio::time::sleep(REFRESH_PASSED).await;
     assert_eq!(
-        d.pods(&ep).await.unwrap(),
+        d.pods(deployment(), &ep).await.unwrap(),
         vec![ip("10.0.0.1"), ip("10.0.0.2")]
     );
     assert_eq!(resolver.lookups(), 2);
 
     resolver.set(Ok(Vec::new()));
     tokio::time::sleep(REFRESH_PASSED).await;
-    assert_eq!(d.pods(&ep).await.unwrap(), Vec::<IpAddr>::new());
+    assert_eq!(
+        d.pods(deployment(), &ep).await.unwrap(),
+        Vec::<IpAddr>::new()
+    );
     assert_eq!(resolver.lookups(), 3);
 
     // No earlier set: a failed lookup is an error, and so is a lookup slower than the timeout.
     let failing = ScriptedResolver::new(&[]);
     failing.set(Err(io::ErrorKind::ConnectionRefused));
-    let err = discovery(&failing).pods(&ep).await.unwrap_err();
+    let err = discovery(&failing)
+        .pods(deployment(), &ep)
+        .await
+        .unwrap_err();
     assert!(matches!(err, HttpError::Connect(_)), "{err:?}");
     let slow = ScriptedResolver::new(&[ip("10.0.0.1")]).delayed(Duration::from_millis(500));
     let quick = K8sEndpoint {
         dns_timeout_ms: NonZeroU32::new(50).unwrap(),
         ..ep.clone()
     };
-    let err = discovery(&slow).pods(&quick).await.unwrap_err();
+    let err = discovery(&slow)
+        .pods(deployment(), &quick)
+        .await
+        .unwrap_err();
     assert!(matches!(err, HttpError::Connect(_)), "{err:?}");
 }
 
@@ -246,7 +255,7 @@ async fn one_refresher_per_service() {
     let calls = (0..8).map(|_| {
         let d = Arc::clone(&d);
         let ep = ep.clone();
-        tokio::spawn(async move { d.pods(&ep).await })
+        tokio::spawn(async move { d.pods(deployment(), &ep).await })
     });
     for call in calls.collect::<Vec<_>>() {
         assert_eq!(call.await.unwrap().unwrap(), vec![ip("10.0.0.1")]);
@@ -259,10 +268,13 @@ async fn one_refresher_per_service() {
     let refresher = {
         let d = Arc::clone(&d);
         let ep = ep.clone();
-        tokio::spawn(async move { d.pods(&ep).await })
+        tokio::spawn(async move { d.pods(deployment(), &ep).await })
     };
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(d.pods(&ep).await.unwrap(), vec![ip("10.0.0.1")]);
+    assert_eq!(
+        d.pods(deployment(), &ep).await.unwrap(),
+        vec![ip("10.0.0.1")]
+    );
     assert_eq!(refresher.await.unwrap().unwrap(), vec![ip("10.0.0.2")]);
     assert_eq!(resolver.lookups(), 2);
 }
@@ -276,12 +288,12 @@ async fn idle_service_is_evicted() {
         refresh_secs: NonZeroU32::new(60).unwrap(),
         ..endpoint(8000, &["10.0.0.0/8"])
     };
-    d.pods(&ep).await.unwrap();
+    d.pods(deployment(), &ep).await.unwrap();
     resolver.set(Err(io::ErrorKind::TimedOut));
     tokio::time::sleep(REFRESH_PASSED).await;
     // Not evicted, the 60 s refresh interval would still serve the cached set; evicted, the
     // entry starts over and the failed lookup has no earlier set to fall back to.
-    let err = d.pods(&ep).await.unwrap_err();
+    let err = d.pods(deployment(), &ep).await.unwrap_err();
     assert!(matches!(err, HttpError::Connect(_)), "{err:?}");
     assert_eq!(resolver.lookups(), 2);
 }
@@ -361,7 +373,10 @@ async fn pinned_ip_must_be_resolved() {
     let resolver = ScriptedResolver::new(&[ip("10.0.0.1")]);
     let http =
         HttpClients::with_resolver(HttpConfig::default(), Arc::new(resolver.clone())).unwrap();
-    assert_eq!(http.k8s().pods(&ep).await.unwrap(), vec![ip("10.0.0.1")]);
+    assert_eq!(
+        http.k8s().pods(deployment(), &ep).await.unwrap(),
+        vec![ip("10.0.0.1")]
+    );
     let timeouts = ClientTimeouts {
         connect: Duration::from_secs(1),
         total: Some(Duration::from_secs(2)),
@@ -562,7 +577,7 @@ async fn services_on_default_ports_get_a_canonical_pool_origin() {
     for (scheme, port) in [(K8sScheme::Http, 80), (K8sScheme::Https, 443)] {
         let mut ep = endpoint(port, &["10.0.0.0/8"]);
         ep.scheme = scheme;
-        http.k8s().pods(&ep).await.unwrap();
+        http.k8s().pods(deployment(), &ep).await.unwrap();
 
         let client = http
             .k8s_client(&ep, deployment(), ip("10.0.0.7"), timeouts)

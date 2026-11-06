@@ -3,10 +3,18 @@
 //! token and the TLS references, and what the running port serves. Each server is a child
 //! process over a real database.
 
+use std::time::{Duration, Instant};
+
+use litellm_domain::admission::models::ModelGroupKind;
+use litellm_domain::ids::OrgId;
+use litellm_domain::router::policy::{DeploymentParams, Endpoint};
 use litellm_test_suite::dist_dir;
 use litellm_test_suite::server::{ServerProcess, free_port, run};
+use litellm_test_suite::tenant::{GroupPolicy, ModelFixture};
 use serial_test::serial;
+use url::Url;
 
+use super::p3_wiring::Gateway;
 use super::{Fixture, STARTUP, set, str_field};
 use crate::infra_telemetry::listener::{bearer, certificate, tls_get};
 
@@ -320,4 +328,132 @@ async fn tls_port_built_from_references_serves_https_with_that_certificate() {
         "plaintext HTTP must not be served on the TLS port"
     );
     assert!(!server.output_text().contains(issued.key.expose()));
+}
+
+const PRIVATE_GROUP: &str = "tenant-private-g";
+
+/// A gateway whose organization owns the model group `tenant-private-g`, with that organization
+/// on the metrics whitelist when `listed`.
+async fn gateway_with_private_group(case: &str, listed: bool) -> (Gateway, OrgId) {
+    let gateway = Gateway::open_configured(
+        case,
+        "http://127.0.0.1:9/v1",
+        "mistral-small-latest",
+        None,
+        move |ids, config| {
+            if listed {
+                set(
+                    config,
+                    "telemetry.metrics.org_whitelist",
+                    toml::Value::Array(vec![text(&OrgId::new(ids.org).to_string())]),
+                );
+            }
+        },
+    )
+    .await;
+    let org = OrgId::new(gateway.ids().org);
+    let group = ModelFixture::group(
+        gateway.pool(),
+        Some(org),
+        PRIVATE_GROUP,
+        ModelGroupKind::Exact,
+        &GroupPolicy::default(),
+    )
+    .await
+    .unwrap();
+    ModelFixture::deployment(
+        gateway.pool(),
+        group,
+        "mistral",
+        &Endpoint::Url {
+            base_url: Url::parse("https://tenant.example/v1").unwrap(),
+        },
+        "mistral-small-latest",
+        &DeploymentParams::default(),
+    )
+    .await
+    .unwrap();
+    gateway.publish_org_config(PRIVATE_GROUP).await;
+    (gateway, org)
+}
+
+/// The metrics body once the request to the organization's group has been counted.
+async fn metrics_after_private_request(gateway: &Gateway) -> String {
+    gateway.chat_model(PRIVATE_GROUP).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (status, body) = gateway.server().get_metrics("/metrics", &[]).await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        if body.contains("litellm_requests_total{") {
+            return body;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the request was never counted:\n{body}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn a_whitelisted_organizations_requests_are_labelled_with_it() {
+    let (gateway, org) = gateway_with_private_group("metrics_org_listed", true).await;
+    let body = metrics_after_private_request(&gateway).await;
+    let counted = body
+        .lines()
+        .find(|line| line.starts_with("litellm_requests_total{"))
+        .expect("a request series");
+    assert!(counted.contains(&format!(r#"org="{org}""#)), "{counted}");
+    assert!(
+        counted.contains(&format!(r#"model_group="{PRIVATE_GROUP}""#)),
+        "{counted}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn another_organizations_requests_fold_into_org_private() {
+    let (gateway, org) = gateway_with_private_group("metrics_org_folded", false).await;
+    let body = metrics_after_private_request(&gateway).await;
+    let counted = body
+        .lines()
+        .find(|line| line.starts_with("litellm_requests_total{"))
+        .expect("a request series");
+    assert!(counted.contains(r#"org="other""#), "{counted}");
+    assert!(
+        counted.contains(r#"model_group="org_private""#),
+        "{counted}"
+    );
+    for private in [org.to_string(), PRIVATE_GROUP.to_owned()] {
+        assert!(!body.contains(&private), "{private} leaked:\n{body}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn the_running_server_serves_the_deployment_gauges() {
+    let (gateway, _) = gateway_with_private_group("metrics_org_gauges", false).await;
+    let (_, body) = gateway.server().get_metrics("/metrics", &[]).await.unwrap();
+    let state = body
+        .lines()
+        .filter(|line| line.starts_with("litellm_deployment_state{"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        state.len(),
+        2,
+        "the global deployment and the folded one:\n{body}"
+    );
+    assert!(
+        state
+            .iter()
+            .any(|line| line.contains(r#"model_group="chat-main""#) && line.ends_with(" 0")),
+        "{state:?}"
+    );
+    assert!(
+        state
+            .iter()
+            .any(|line| line.contains(r#"deployment="org_private""#) && line.ends_with(" 0")),
+        "{state:?}"
+    );
 }
