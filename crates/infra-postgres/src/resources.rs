@@ -5,11 +5,12 @@ use jiff::Timestamp;
 use litellm_domain::ids::{
     ApiKeyId, DeploymentId, ModelGroupId, OrgId, ServiceAccountId, TeamId, UserId,
 };
+use litellm_domain::jobs::bounds::{BatchEndpoint, GroupBound};
 use litellm_domain::managed::ManagedId;
 use litellm_domain::responses::Owner;
 use litellm_domain::state::managed_resource::{BindingState, MinBindings, ResourceState};
 use litellm_ports::resources::{
-    BindingRow, MetadataPatch, NewBinding, NewResource, ResourceRepo, ResourceRow,
+    BindingRow, Finish, MetadataPatch, NewBinding, NewResource, ResourceRepo, ResourceRow,
     ResourceStoreError,
 };
 use litellm_ports::responses::SealedBytes;
@@ -576,4 +577,192 @@ impl ResourceRepo for PgResourceRepo {
             rows(raw)
         })
     }
+
+    fn insert_metered(
+        &self,
+        r: NewResource,
+        quota: u64,
+    ) -> BoxFuture<'_, Result<bool, ResourceStoreError>> {
+        Box::pin(async move {
+            let placement: Vec<Uuid> = r.placement.iter().map(|g| ulid_uuid(g.ulid())).collect();
+            let required = i32::try_from(r.required).map_err(|_| corrupt("min_bindings"))?;
+            let bytes = r
+                .bytes
+                .map(|b| i64::try_from(b).map_err(|_| corrupt("bytes")))
+                .transpose()?;
+            let quota = i64::try_from(quota).map_err(|_| corrupt("quota"))?;
+            let owner_user = r.owner.user.map(|u| ulid_uuid(u.ulid()));
+            let owner_account = r.owner.service_account.map(|u| ulid_uuid(u.ulid()));
+            let lock_name = format!(
+                "storage:{}:{}:{}",
+                r.owner.team.ulid(),
+                owner_user.map_or_else(|| "-".to_owned(), |u| u.to_string()),
+                owner_account.map_or_else(|| "-".to_owned(), |u| u.to_string()),
+            );
+            let mut tx = self.pool.begin().await.map_err(db)?;
+            sqlx::query!(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                lock_name
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+            let inserted = sqlx::query!(
+                "INSERT INTO managed_resources (id, internal_id, kind, parent_id, team_id,
+                        owner_user_id, owner_service_account_id, key_id, state, placement,
+                        min_bindings, min_bindings_any, purpose, metadata, bytes, expires_at)
+                 SELECT $1::text, $2::uuid, $3::text, $4::text, $5::uuid, $6::uuid, $7::uuid,
+                        $8::uuid, 'creating', $9::uuid[], $10::int, $11::boolean, $12::text,
+                        $13::jsonb, $14::bigint,
+                        CASE WHEN $15::bigint IS NULL THEN NULL
+                             ELSE timestamptz 'epoch' + $15::bigint * interval '1 microsecond' END
+                  WHERE COALESCE((SELECT SUM(m.bytes) FROM managed_resources m
+                                   WHERE m.team_id = $5::uuid
+                                     AND m.owner_user_id IS NOT DISTINCT FROM $6::uuid
+                                     AND m.owner_service_account_id IS NOT DISTINCT FROM $7::uuid
+                                     AND m.kind = $3::text
+                                     AND m.state IN ('creating', 'active')), 0)
+                        + COALESCE($14::bigint, 0) <= $16::bigint",
+                r.id.as_str(),
+                ulid_uuid(r.internal_id),
+                r.kind,
+                r.parent.as_ref().map(ManagedId::as_str),
+                ulid_uuid(r.owner.team.ulid()),
+                owner_user,
+                owner_account,
+                ulid_uuid(r.key.ulid()),
+                &placement,
+                required,
+                r.min == MinBindings::Any,
+                r.purpose,
+                r.metadata,
+                bytes,
+                r.expires_at.map(ts_to_micros),
+                quota,
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?
+            .rows_affected();
+            tx.commit().await.map_err(db)?;
+            Ok(inserted == 1)
+        })
+    }
+
+    fn transition_finished<'a>(
+        &'a self,
+        id: &'a ManagedId,
+        from: ResourceState,
+        to: ResourceState,
+        version: u64,
+        finish: &'a Finish,
+    ) -> BoxFuture<'a, Result<bool, ResourceStoreError>> {
+        Box::pin(async move {
+            let version = i64::try_from(version).map_err(|_| corrupt("version"))?;
+            let bytes = i64::try_from(finish.bytes).map_err(|_| corrupt("bytes"))?;
+            let mut tx = self.pool.begin().await.map_err(db)?;
+            let moved = sqlx::query!(
+                "UPDATE managed_resources
+                    SET state = $3, version = version + 1, bytes = $5
+                  WHERE id = $1 AND state = $2 AND version = $4",
+                id.as_str(),
+                from.name(),
+                to.name(),
+                version,
+                bytes
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?
+            .rows_affected();
+            if moved != 1 {
+                tx.rollback().await.map_err(db)?;
+                return Ok(false);
+            }
+            for bound in &finish.bounds {
+                sqlx::query!(
+                    "INSERT INTO batch_input_bounds (file_id, endpoint, model_group_id, line_count,
+                            input_token_bound, output_token_bound, image_units_bound, computed_with)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                    id.as_str(),
+                    bound.endpoint.url(),
+                    ulid_uuid(bound.model_group.ulid()),
+                    count(bound.line_count)?,
+                    count(bound.input_tokens)?,
+                    count(bound.output_tokens)?,
+                    count(bound.image_units)?,
+                    bound.computed_with
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+            }
+            tx.commit().await.map_err(db)?;
+            Ok(true)
+        })
+    }
+
+    fn bounds_of<'a>(
+        &'a self,
+        id: &'a ManagedId,
+    ) -> BoxFuture<'a, Result<Vec<GroupBound>, ResourceStoreError>> {
+        Box::pin(async move {
+            let raw = sqlx::query!(
+                "SELECT endpoint, model_group_id, line_count, input_token_bound,
+                        output_token_bound, image_units_bound, computed_with
+                   FROM batch_input_bounds WHERE file_id = $1
+                  ORDER BY endpoint, model_group_id",
+                id.as_str()
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?;
+            raw.into_iter()
+                .map(|row| {
+                    Ok::<GroupBound, ResourceStoreError>(GroupBound {
+                        endpoint: BatchEndpoint::from_url(&row.endpoint)
+                            .ok_or_else(|| corrupt("endpoint"))?,
+                        model_group: ModelGroupId::new(from_uuid(row.model_group_id)),
+                        line_count: unsigned(row.line_count)?,
+                        input_tokens: unsigned(row.input_token_bound)?,
+                        output_tokens: unsigned(row.output_token_bound)?,
+                        image_units: unsigned(row.image_units_bound)?,
+                        computed_with: row.computed_with,
+                    })
+                })
+                .collect()
+        })
+    }
+
+    fn stored_bytes<'a>(
+        &'a self,
+        owner: &'a Owner,
+        kind: &'a str,
+    ) -> BoxFuture<'a, Result<u64, ResourceStoreError>> {
+        Box::pin(async move {
+            let held = sqlx::query_scalar!(
+                r#"SELECT COALESCE(SUM(bytes), 0)::bigint AS "held!"
+                     FROM managed_resources
+                    WHERE team_id = $1 AND owner_user_id IS NOT DISTINCT FROM $2
+                      AND owner_service_account_id IS NOT DISTINCT FROM $3
+                      AND kind = $4 AND state IN ('creating', 'active')"#,
+                ulid_uuid(owner.team.ulid()),
+                owner.user.map(|u| ulid_uuid(u.ulid())),
+                owner.service_account.map(|u| ulid_uuid(u.ulid())),
+                kind
+            )
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db)?;
+            unsigned(held)
+        })
+    }
+}
+
+fn count(value: u64) -> Result<i64, ResourceStoreError> {
+    i64::try_from(value).map_err(|_| corrupt("bound"))
+}
+
+fn unsigned(value: i64) -> Result<u64, ResourceStoreError> {
+    u64::try_from(value).map_err(|_| corrupt("bound"))
 }
