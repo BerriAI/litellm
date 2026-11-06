@@ -95,19 +95,14 @@ fn messages_message(blocked: &GuardrailBlocked, call: &CallIdentity<'_>) -> Valu
     })
 }
 
-fn responses_object(blocked: Option<&GuardrailBlocked>, call: &CallIdentity<'_>) -> Value {
-    let output: Vec<Value> = blocked
-        .map(|b| {
-            json!({
-                "type": "message",
-                "id": format!("msg_{}", call.id),
-                "status": "incomplete",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": b.public_reason(), "annotations": []}],
-            })
-        })
-        .into_iter()
-        .collect();
+fn responses_object(blocked: &GuardrailBlocked, call: &CallIdentity<'_>) -> Value {
+    let output = json!([{
+        "type": "message",
+        "id": format!("msg_{}", call.id),
+        "status": "incomplete",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": blocked.public_reason(), "annotations": []}],
+    }]);
     json!({
         "id": call.id,
         "object": "response",
@@ -133,7 +128,7 @@ pub fn response(
     let body = match protocol {
         ContentFilterProtocol::Chat => chat_message(blocked, call),
         ContentFilterProtocol::Messages => messages_message(blocked, call),
-        ContentFilterProtocol::Responses => responses_object(Some(blocked), call),
+        ContentFilterProtocol::Responses => responses_object(blocked, call),
     };
     (
         StatusCode::OK,
@@ -161,21 +156,21 @@ fn frame(name: Option<&str>, body: &Value) -> Result<Bytes, SseError> {
 }
 
 fn chat_chunk(call: &CallIdentity<'_>, delta: Value, finish: Option<&str>) -> Value {
-    let mut chunk = json!({
+    let usage = finish.map(|_| {
+        json!({
+            "prompt_tokens": call.usage.input_tokens,
+            "completion_tokens": call.usage.output_tokens,
+            "total_tokens": call.usage.total(),
+        })
+    });
+    json!({
         "id": call.id,
         "object": "chat.completion.chunk",
         "created": call.created,
         "model": call.model,
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
-    });
-    if finish.is_some() {
-        chunk["usage"] = json!({
-            "prompt_tokens": call.usage.input_tokens,
-            "completion_tokens": call.usage.output_tokens,
-            "total_tokens": call.usage.total(),
-        });
-    }
-    chunk
+        "usage": usage,
+    })
 }
 
 fn chat_frames(
@@ -279,10 +274,16 @@ fn responses_frames(
 ) -> Result<Vec<Bytes>, SseError> {
     let opening = match position {
         StreamPosition::NotStarted => {
-            let mut created = responses_object(None, call);
-            created["status"] = json!("in_progress");
-            created["incomplete_details"] = Value::Null;
-            created["usage"] = Value::Null;
+            let created = json!({
+                "id": call.id,
+                "object": "response",
+                "created_at": call.created,
+                "status": "in_progress",
+                "model": call.model,
+                "incomplete_details": null,
+                "output": [],
+                "usage": null,
+            });
             Some(frame(
                 Some("response.created"),
                 &json!({"type": "response.created", "response": created}),
@@ -294,7 +295,7 @@ fn responses_frames(
         Some("response.incomplete"),
         &json!({
             "type": "response.incomplete",
-            "response": responses_object(Some(blocked), call),
+            "response": responses_object(blocked, call),
         }),
     )?;
     Ok(opening.into_iter().chain([incomplete]).collect())
