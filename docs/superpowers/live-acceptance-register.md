@@ -156,7 +156,6 @@
 | P3 Task 33 至 42 | 14 个 provider 的录制批次、回放、桥接器响应方向、路由与流式端到端 | G16、G17 | 数量由 adr_010 的 `N_min` 公式决定，待核实。Task 33 的流程与清单已交付：`tests/test_suite/fixtures/replay/README.md`（批次流程、O2 导出放置、审阅签字）与 `e2e::record_plan::cells_cover_minimums`（由附录 A.1 的 15 行推导 74 格并核对清单，本地运行）。待补验：Task 33 Step 2（每批录制、导入、审阅、扫描、提交）与 Step 3（批次关闭 72 小时后的 O2 对账），依赖 G16、G17，尚无任何批次 |
 | P3 Task 43 | `sdk::stream_openai_parses_chunks_and_usage` 等 5 个流式契约 | G1 加 Task 34、35 录制或 G15 | 5 |
 | P3 Task 35 | `overload_before_commit_retried`：无机会样本时写 skip 行，属规定内的跳过 | G16 | 1，机会项最少为 0，release 下不失败但须列入发布报告 |
-| P3 Task 34 | 17 个 skip 用例：`e2e::recorded::openai::{chat,resp,tc}_{non_stream,stream}`、`emb_non_stream`、`error_samples_401_400_404_context`，`e2e::recorded::azure::` 的同名 7 个加 `content_filter_sample`（无录制时 local 记 skip，release 失败），`e2e::recorded::openai::service_tier_flex_priced`（变量 `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_FLEX_MODEL`）。响应与流解析另有依据官方文档示例构造的夹具（标注 doc example, not recorded），录制到位后替换或确认 | G16 | 17（16 个录制格加 1 个 live）。回放为适配器层比较（F3、F5、F6、F9 与上游错误码），F1、F7、F8、F10 待网关层回放。Azure AD 经服务端解析凭证未接线，只验证 api-key 路径 |
 | P3 Task 44 与 P2 Task 9 | 正式 G3 测量，非 skip 用例，是人工运行的协议 | G14 | 2 项测量 |
 | P6 Task 21、23、28、30 | SAML 的 Keycloak 用例、JWT 与 introspection、`oidc_and_saml_full_browser_flows`、`l1_core_capabilities_survive_every_license_state` 的平台 OIDC 部分 | G9 | 待核实，任务尚未完成 |
 | P6 Task 21 入口条件 | musl 与 aarch64 构建检查、xmlsec1 交叉对比、ADFS SHA-384/512 样本、公开真实样本 | 本机工具与公开样本 | 不是环境变量，是欠账登记中明确要补做的项 |
@@ -281,3 +280,16 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 | 用例 | 变量 | 状态 |
 |---|---|---|
 | `e2e::p4_responses_live::create_continue_openai` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_RESPONSES_MODEL` | 缺变量时 skip 并写入 `skipped.tsv`。变量齐备时用例会失败并指出 OpenAI Responses 适配器（Task 21b）与服务端装配（Task 27）尚未接线，验收行保持"实现中" |
+
+## 10. P3 Task 36 登记（bedrock）
+
+代码与用例已写全，缺录制或凭证时 skip 并写入 `skipped.tsv`，验收行保持"实现中"。录制样本放 `tests/test_suite/fixtures/replay/bedrock/<chat|msg|ct>/<mode>/`，其中 `chat` 是 Converse，`msg` 是 InvokeModel Claude，`ct` 是 CountTokens。
+
+| 用例 | 变量或样本 | 说明 |
+|---|---|---|
+| `e2e::recorded::bedrock::{chat,msg}_{non_stream,stream}`、`ct_non_stream` | 录制样本 `replay/bedrock/...` | 适配器级回放，SigV4 与 live 同一代码路径，回放上游为回环地址 |
+| `e2e::recorded::bedrock::error_samples_403_400_404_context` | 样本 `replay/bedrock/chat/non_stream/` 内 403、400、404 与 `context*` 命名的 400 样本 | adr_010 第 2 节必需的四类上游错误 |
+| `e2e::recorded::bedrock::claude_thinking_continues_on_bedrock` | 样本 `replay/bedrock/chat/non_stream/claude_thinking_*`，含 `request-2.json` 与两次 exchange | 与 Task 41 共用，thinking 签名原样回传 |
+| 响应与流解析 | 现用 AWS 官方文档字段清单构造的夹具（2026-11-06 核对，doc example, not recorded） | 录制到位后替换或确认 |
+| 凭证 | G16 的 bedrock 项：AWS 访问密钥或 Bedrock API key，及一个可调用 Claude 与 Nova 的区域 | 录制期使用专用凭证 |
+| 生产 SigV4 凭证装配 | server 的 `ProductionCredentials` 目前只接 Bedrock API key（bearer）。`Aws` 载荷（静态密钥、assume role）到 `AwsAuth` 的装配与缓存未接 | 适配器已提供 `BedrockAdapter::sigv4_credentials(Arc<AwsAuth>)`，装配留给 server 接线任务 |

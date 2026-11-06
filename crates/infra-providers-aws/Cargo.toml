@@ -11,3 +11,18 @@ workspace = true
 
 [dependencies]
 litellm-infra-providers-core.workspace = true
+litellm-infra-cloud-auth.workspace = true
+litellm-infra-http.workspace = true
+litellm-domain.workspace = true
+litellm-ports.workspace = true
+litellm-protocol.workspace = true
+litellm-util.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+http.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+url.workspace = true
