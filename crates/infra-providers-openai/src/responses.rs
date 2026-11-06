@@ -7,18 +7,10 @@ use litellm_ports::provider::FrozenBody;
 
 pub const ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";
 
-pub(crate) fn rewrite(
-    quirk: &'static str,
-    req: &mut UpstreamRequest,
-) -> Result<QuirkReport, QuirkError> {
+pub(crate) fn rewrite(req: &mut UpstreamRequest) -> Result<QuirkReport, QuirkError> {
     let FrozenBody::Responses(body) = &mut req.body else {
         return Ok(QuirkReport::NONE);
     };
-    let input = serde_json::to_value(&body.input).map_err(|e| QuirkError {
-        quirk,
-        reason: format!("unreadable input: {e}"),
-    })?;
-    crate::chat::check_media(quirk, &input)?;
     let include = body.include.get_or_insert_with(Vec::new);
     if include.iter().any(|item| item == ENCRYPTED_REASONING) {
         return Ok(QuirkReport::NONE);

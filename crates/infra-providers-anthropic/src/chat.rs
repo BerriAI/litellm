@@ -903,6 +903,7 @@ impl AnthropicAdapter {
         &self,
         call: Call<'_, chat::Request>,
     ) -> Result<Outcome<chat::Response, chat::Chunk>, UpstreamError> {
+        litellm_infra_providers_core::media::gate_content("anthropic", &call.request.messages)?;
         let attempt = Attempt::of(&call);
         let model =
             upstream_model_of(call.deployment.row, call.deployment.captured_model).into_owned();

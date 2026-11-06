@@ -204,6 +204,7 @@ impl BedrockAdapter {
         &self,
         call: Call<'_, messages::Request>,
     ) -> Result<Outcome<messages::Response, messages::StreamEvent>, UpstreamError> {
+        litellm_infra_providers_core::media::gate_content("bedrock", &call.request.messages)?;
         let attempt = Attempt::of(&call);
         let model = upstream_model_of(call.deployment.row, call.deployment.captured_model);
         let bytes = body(&call.request, call.deployment)?;

@@ -6,7 +6,6 @@
 use litellm_infra_providers_core::quirks::{QuirkError, QuirkReport, UpstreamRequest};
 use litellm_ports::provider::FrozenBody;
 use litellm_protocol::chat;
-use serde_json::Value;
 
 const EFFORT_NONE: &str = "none";
 const LEGACY_O1: [&str; 2] = ["o1-mini", "o1-preview"];
@@ -72,9 +71,6 @@ pub(crate) fn rewrite(
     let FrozenBody::Chat(body) = &mut req.body else {
         return Ok(QuirkReport::NONE);
     };
-    let messages = serde_json::to_value(&body.messages)
-        .map_err(|e| refuse(quirk, format!("unreadable messages: {e}")))?;
-    check_media(quirk, &messages)?;
     let mut report = QuirkReport::NONE;
     if LEGACY_O1.iter().any(|legacy| model.starts_with(legacy)) {
         report.rewritten = system_to_user(body);
@@ -118,62 +114,3 @@ fn system_to_user(body: &mut chat::Request) -> Vec<&'static str> {
     }
 }
 
-fn url_allowed(url: &str) -> bool {
-    let lower = url.trim_start().to_ascii_lowercase();
-    lower.starts_with("https://") || lower.starts_with("data:")
-}
-
-fn check_url(quirk: &'static str, url: &str) -> Result<(), QuirkError> {
-    if url_allowed(url) {
-        Ok(())
-    } else {
-        Err(refuse(
-            quirk,
-            "a media URL must be https or a data URL".to_owned(),
-        ))
-    }
-}
-
-fn has_id(value: Option<&Value>) -> bool {
-    value.is_some_and(|id| !id.is_null())
-}
-
-fn foreign_file(quirk: &'static str) -> QuirkError {
-    refuse(
-        quirk,
-        "a file id cannot be proven to belong to the caller".to_owned(),
-    )
-}
-
-/// Refuses media the gateway's upstream credential must not be lent to: a URL other than `https`
-/// or `data`, and a file id the gateway cannot prove belongs to the caller.
-pub(crate) fn check_media(quirk: &'static str, value: &Value) -> Result<(), QuirkError> {
-    match value {
-        Value::Array(items) => items.iter().try_for_each(|item| check_media(quirk, item)),
-        Value::Object(map) => {
-            let url_of = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
-            let checked = match map.get("type").and_then(Value::as_str) {
-                Some("image_url") => {
-                    let image = map.get("image_url");
-                    let url = url_of(image.and_then(|i| i.get("url")).or(image));
-                    url.map_or(Ok(()), |u| check_url(quirk, &u))
-                }
-                Some("input_image") if has_id(map.get("file_id")) => Err(foreign_file(quirk)),
-                Some("input_image") => {
-                    url_of(map.get("image_url")).map_or(Ok(()), |u| check_url(quirk, &u))
-                }
-                Some("file") if has_id(map.get("file").and_then(|f| f.get("file_id"))) => {
-                    Err(foreign_file(quirk))
-                }
-                Some("input_file") if has_id(map.get("file_id")) => Err(foreign_file(quirk)),
-                Some("input_file") => {
-                    url_of(map.get("file_url")).map_or(Ok(()), |u| check_url(quirk, &u))
-                }
-                _ => Ok(()),
-            };
-            checked?;
-            map.values().try_for_each(|item| check_media(quirk, item))
-        }
-        _ => Ok(()),
-    }
-}

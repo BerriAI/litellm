@@ -46,7 +46,7 @@ impl CompatQuirks for OpenAiQuirks {
     ) -> Result<QuirkReport, QuirkError> {
         match cx.protocol {
             Protocol::Chat => chat::rewrite(self.id, cx.model, req),
-            Protocol::Responses => responses::rewrite(self.id, req),
+            Protocol::Responses => responses::rewrite(req),
             _ => Ok(QuirkReport::NONE),
         }
     }

@@ -491,6 +491,7 @@ impl VertexAdapter {
         &self,
         call: Call<'_, messages::Request>,
     ) -> Result<Outcome<messages::Response, messages::StreamEvent>, UpstreamError> {
+        litellm_infra_providers_core::media::gate_content("vertex_ai", &call.request.messages)?;
         let d = call.deployment;
         self.pinned(d.base_url)?;
         if publisher_of(d) != Publisher::Anthropic {
@@ -564,6 +565,7 @@ impl VertexAdapter {
         &self,
         call: Call<'_, messages::CountTokensRequest>,
     ) -> Result<messages::CountTokensResponse, UpstreamError> {
+        litellm_infra_providers_core::media::gate_content("vertex_ai", &call.request.messages)?;
         let d = call.deployment;
         self.pinned(d.base_url)?;
         if publisher_of(d) != Publisher::Anthropic {
