@@ -307,3 +307,23 @@ fn narrows(class: WriteClass) -> bool {
         WriteClass::Narrow | WriteClass::Disable | WriteClass::Delete
     )
 }
+
+impl<T: GatedConfigSource> GatedConfigSource for Arc<T> {
+    fn gated_configs(
+        &self,
+        org: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<GatedConfigEntry>, LicenseError>> + Send {
+        T::gated_configs(self, org)
+    }
+}
+
+impl<A: GatedConfigSource, B: GatedConfigSource> GatedConfigSource for (A, B) {
+    async fn gated_configs(
+        &self,
+        org: Option<OrgId>,
+    ) -> Result<Vec<GatedConfigEntry>, LicenseError> {
+        let mut entries = self.0.gated_configs(org).await?;
+        entries.extend(self.1.gated_configs(org).await?);
+        Ok(entries)
+    }
+}

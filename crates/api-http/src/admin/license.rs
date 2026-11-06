@@ -1,0 +1,274 @@
+//! `/admin/v1/license*`, `/licenses`, `/license-revocations`, `/deployment-identity` (design
+//! §8.17.15; plan Task 29, D36, D45).
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Path, RawQuery, Request, State};
+use axum::response::Response;
+use axum::routing::get;
+use litellm_app::license::{
+    GatedConfigEntry, ImportStatus, LicenseAdminFlows, LicenseSummary, LicenseView,
+};
+use litellm_domain::ids::{LicenseId, OrgId};
+use litellm_domain::license::select::CandidateStatus;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::error::AdminError;
+use super::extract::{AdminAuthority, AdminCaller, Group, IdempotencyKey, Page, json_body};
+use super::{created, no_content, ok, path_id, query_param};
+use crate::session::PublicEdge;
+
+const MAX_ENVELOPES: usize = 16;
+
+pub fn router<Au, L>(auth: Au, service: Arc<L>, edge: PublicEdge) -> Router
+where
+    Au: AdminAuthority,
+    L: LicenseAdminFlows,
+{
+    Router::new()
+        .route("/admin/v1/license", get(view::<Au, L>))
+        .route("/admin/v1/license/entitlements", get(entitlements::<Au, L>))
+        .route(
+            "/admin/v1/license/gated-configs",
+            get(gated_configs::<Au, L>),
+        )
+        .route(
+            "/admin/v1/licenses",
+            get(list_licenses::<Au, L>).post(import_licenses::<Au, L>),
+        )
+        .route(
+            "/admin/v1/licenses/{id}",
+            get(get_license::<Au, L>).delete(remove_license::<Au, L>),
+        )
+        .route(
+            "/admin/v1/license-revocations",
+            get(revocations::<Au, L>).post(import_revocation::<Au, L>),
+        )
+        .route(
+            "/admin/v1/deployment-identity",
+            get(deployment_identity::<Au, L>),
+        )
+        .with_state(Group {
+            auth,
+            service,
+            edge,
+        })
+}
+
+fn timestamp(at: Option<jiff::Timestamp>) -> Value {
+    at.map_or(Value::Null, |at| json!(at.to_string()))
+}
+
+fn candidate_status(status: CandidateStatus) -> &'static str {
+    match status {
+        CandidateStatus::Effective => "effective",
+        CandidateStatus::Superseded => "superseded",
+        CandidateStatus::PendingSrl => "pending_srl",
+        CandidateStatus::NotYetValid => "not_yet_valid",
+        CandidateStatus::InstallMismatch => "install_mismatch",
+        CandidateStatus::Revoked => "revoked",
+        CandidateStatus::Invalid => "invalid",
+    }
+}
+
+fn summary_json(license: &LicenseSummary) -> Value {
+    json!({
+        "id": license.id,
+        "licensee_name": license.licensee_name,
+        "issued_at": license.issued_at.to_string(),
+        "not_before": license.not_before.to_string(),
+        "expires_at": license.expires_at.to_string(),
+        "features": license.features,
+        "status": candidate_status(license.status),
+    })
+}
+
+fn view_json(view: &LicenseView) -> Value {
+    json!({
+        "state": view.state.name(),
+        "effective": view.effective.as_ref().map(summary_json),
+        "features": view.features.iter().map(|feature| feature.id()).collect::<Vec<_>>(),
+        "limits": {
+            "max_users": view.limits.max_users,
+            "max_orgs": view.limits.max_orgs,
+            "max_teams": view.limits.max_teams,
+            "max_idp_users": view.limits.max_idp_users,
+        },
+        "usage": view.usage,
+        "t_eval": view.t_eval.to_string(),
+        "expires_at": timestamp(view.expires_at),
+        "grace_until": timestamp(view.grace_until),
+        "rollback_detected_at": timestamp(view.rollback_detected_at),
+        "blocked_by_feature": view.blocked_by_feature,
+        "skipped_by_feature": view.skipped_by_feature,
+    })
+}
+
+fn gated_json(entry: &GatedConfigEntry) -> Value {
+    json!({
+        "feature_id": entry.feature.id(),
+        "owner_org": entry.owner_org,
+        "object_kind": entry.object_kind,
+        "object_id": entry.object_id,
+        "summary": entry.summary,
+    })
+}
+
+async fn view<Au: AdminAuthority, L: LicenseAdminFlows>(
+    State(st): State<Group<Au, L>>,
+    caller: AdminCaller,
+) -> Result<Response, AdminError> {
+    let view = st.service.view(&caller.actor)?;
+    Ok(ok(&view_json(&view)))
+}
+
+async fn entitlements<Au: AdminAuthority, L: LicenseAdminFlows>(
+    State(st): State<Group<Au, L>>,
+    caller: AdminCaller,
+) -> Result<Response, AdminError> {
+    let entitlements = st.service.entitlements(&caller.actor)?;
+    Ok(ok(&json!(entitlements)))
+}
+
+async fn gated_configs<Au: AdminAuthority, L: LicenseAdminFlows>(
+    State(st): State<Group<Au, L>>,
+    caller: AdminCaller,
+    page: Page,
+    RawQuery(query): RawQuery,
+) -> Result<Response, AdminError> {
+    let org: Option<OrgId> = query_param(&query, "org_id")?;
+    let entries = st.service.gated_configs(&caller.actor, org).await?;
+    Ok(page.reply(
+        entries,
+        |entry| {
+            format!(
+                "{}/{}/{}",
+                entry.object_kind,
+                entry.object_id,
+                entry.feature.id()
+            )
+        },
+        gated_json,
+    ))
+}
+
+async fn list_licenses<Au: AdminAuthority, L: LicenseAdminFlows>(
+    State(st): State<Group<Au, L>>,
+    caller: AdminCaller,
+    page: Page,
+) -> Result<Response, AdminError> {
+    let licenses = st.service.list(&caller.actor)?;
+    Ok(page.reply(licenses, |license| license.id.to_string(), summary_json))
+}
+
+async fn get_license<Au: AdminAuthority, L: LicenseAdminFlows>(
+    State(st): State<Group<Au, L>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let id: LicenseId = path_id(&id)?;
+    let licenses = st.service.list(&caller.actor)?;
+    let license = licenses
+        .iter()
+        .find(|license| license.id == id)
+        .ok_or_else(AdminError::not_found)?;
+    Ok(ok(&summary_json(license)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportBody {
+    envelopes: Vec<String>,
+}
+
+fn import_status(status: ImportStatus) -> &'static str {
+    match status {
+        ImportStatus::Inserted => "inserted",
+        ImportStatus::Restored => "restored",
+        ImportStatus::AlreadyImported => "already_imported",
+    }
+}
+
+async fn import_licenses<Au: AdminAuthority, L: LicenseAdminFlows>(
+    State(st): State<Group<Au, L>>,
+    caller: AdminCaller,
+    idem: IdempotencyKey,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let idem = idem.require()?;
+    let (parts, body) = req.into_parts();
+    let body: ImportBody = json_body(&parts.headers, body).await?;
+    if body.envelopes.is_empty() || body.envelopes.len() > MAX_ENVELOPES {
+        return Err(AdminError::bad_request(
+            "`envelopes` must hold 1 to 16 license or revocation envelopes",
+        ));
+    }
+    let envelopes: Vec<Vec<u8>> = body.envelopes.into_iter().map(String::into_bytes).collect();
+    let report = st.service.import(&caller.actor, &envelopes, &idem).await?;
+    let licenses: Vec<Value> = report
+        .licenses
+        .iter()
+        .map(|(id, status)| json!({"id": id, "status": import_status(*status)}))
+        .collect();
+    Ok(created(&json!({"licenses": licenses, "srl": report.srl})))
+}
+
+async fn remove_license<Au: AdminAuthority, L: LicenseAdminFlows>(
+    State(st): State<Group<Au, L>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let id: LicenseId = path_id(&id)?;
+    st.service.remove(&caller.actor, id).await?;
+    Ok(no_content())
+}
+
+async fn revocations<Au: AdminAuthority, L: LicenseAdminFlows>(
+    State(st): State<Group<Au, L>>,
+    caller: AdminCaller,
+) -> Result<Response, AdminError> {
+    let srl = st.service.revocations(&caller.actor).await?;
+    let body = srl.map(|srl| {
+        json!({
+            "srl_id": srl.srl_id,
+            "sequence": srl.sequence,
+            "issued_at": srl.issued_at.to_string(),
+            "revoked": srl.revoked.iter().map(|r| json!({
+                "license_id": r.license_id,
+                "revoked_at": r.revoked_at.to_string(),
+                "reason": r.reason,
+            })).collect::<Vec<_>>(),
+        })
+    });
+    Ok(ok(&json!({"srl": body})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevocationBody {
+    envelope: String,
+}
+
+async fn import_revocation<Au: AdminAuthority, L: LicenseAdminFlows>(
+    State(st): State<Group<Au, L>>,
+    caller: AdminCaller,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let (parts, body) = req.into_parts();
+    let body: RevocationBody = json_body(&parts.headers, body).await?;
+    let sequence = st
+        .service
+        .import_srl(&caller.actor, body.envelope.as_bytes())
+        .await?;
+    Ok(created(&json!({"sequence": sequence})))
+}
+
+async fn deployment_identity<Au: AdminAuthority, L: LicenseAdminFlows>(
+    State(st): State<Group<Au, L>>,
+    caller: AdminCaller,
+) -> Result<Response, AdminError> {
+    let install_id = st.service.install_id(&caller.actor).await?;
+    Ok(ok(&json!({"install_id": install_id.to_string()})))
+}

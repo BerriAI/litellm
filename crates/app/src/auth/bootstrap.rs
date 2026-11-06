@@ -2,7 +2,9 @@
 //! master key creates the first `platform_admin`) → `initialized`, after which the master key is
 //! break-glass only ([`Authenticator::authenticate_key_admin`](super::Authenticator)).
 
+use std::future::Future;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use litellm_domain::identity::password::{PasswordPolicy, check_password};
 use litellm_domain::ids::{OrgId, TeamId, UserId};
@@ -63,5 +65,51 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
             .await?;
         tracing::warn!(event = "platform_bootstrapped", user = %user, org = %org, audit = %audit.id);
         Ok(user)
+    }
+}
+
+/// What the HTTP layer needs from the bootstrap: the master-key check, the first administrator's
+/// password hash and the throttle of the caller's source address in one call.
+pub trait BootstrapFlows: Send + Sync + 'static {
+    fn bootstrap(
+        &self,
+        master_key: &SecretValue,
+        email: &str,
+        password: &SecretValue,
+        source_ip: IpAddr,
+    ) -> impl Future<Output = Result<UserId, AuthError>> + Send;
+}
+
+/// The authenticator together with the password hasher the first administrator's password goes
+/// through.
+pub struct Bootstrapper<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen, H> {
+    auth: Arc<Authenticator<P, L, C, G>>,
+    hasher: H,
+}
+
+impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen, H> Bootstrapper<P, L, C, G, H> {
+    pub fn new(auth: Arc<Authenticator<P, L, C, G>>, hasher: H) -> Self {
+        Self { auth, hasher }
+    }
+}
+
+impl<P, L, C, G, H> BootstrapFlows for Bootstrapper<P, L, C, G, H>
+where
+    P: PrincipalRepo,
+    L: RateLimiter,
+    C: Clock,
+    G: IdGen,
+    H: PasswordHasher,
+    Bootstrapper<P, L, C, G, H>: Send + Sync + 'static,
+{
+    fn bootstrap(
+        &self,
+        master_key: &SecretValue,
+        email: &str,
+        password: &SecretValue,
+        source_ip: IpAddr,
+    ) -> impl Future<Output = Result<UserId, AuthError>> + Send {
+        self.auth
+            .bootstrap(master_key, email, password, &self.hasher, source_ip)
     }
 }

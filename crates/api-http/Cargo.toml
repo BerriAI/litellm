@@ -25,3 +25,4 @@ serde.workspace = true
 url.workspace = true
 tracing.workspace = true
 cookie.workspace = true
+jiff.workspace = true

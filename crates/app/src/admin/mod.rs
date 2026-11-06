@@ -3,3 +3,5 @@
 pub mod cascade;
 pub mod keys;
 pub mod tenancy;
+
+pub use litellm_ports::tenancy::Actor;

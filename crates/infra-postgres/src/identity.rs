@@ -149,7 +149,7 @@ fn version(raw: i64) -> Result<u64, IdentityRepoError> {
 }
 
 /// A live record of the idempotency key, or the slot taken for this transaction.
-enum Slot {
+pub(crate) enum Slot {
     Taken,
     Replay(String),
 }
@@ -157,7 +157,7 @@ enum Slot {
 /// Takes the caller's idempotency slot for `resource` as the transaction's first write (the P2
 /// `take_slot` pattern): a live record of another request is `IdempotencyMismatch`, an expired
 /// one is replaced, and a live record of the same request replays its resource id.
-async fn take_slot(
+pub(crate) async fn take_slot(
     conn: &mut PgConnection,
     idem: &IdempotencyKey,
     resource: &str,

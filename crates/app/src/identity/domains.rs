@@ -5,6 +5,7 @@
 //! a claim, the provider and owner of a link, the home organization and roles of a merge party.
 //! A request names only ids and the domain to claim.
 
+use std::future::Future;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -17,10 +18,10 @@ use litellm_domain::identity::login::{
 };
 use litellm_domain::ids::{EmailDomainClaimId, EventId, OrgId, UserId, UserIdentityId};
 use litellm_ports::clock::IdGen;
+pub use litellm_ports::identity::{ClaimRow, MergeReport, UserIdentityRow};
 use litellm_ports::identity::{
-    ClaimRow, DnsTxtResolver, DomainError, DomainRepo, IdentityRepoError, MergeError, MergeParty,
-    MergeReport, MergeRequest, NewClaim, PendingClaim, UserIdentityRepo, UserIdentityRow,
-    VerifyActor, scope_of,
+    DnsTxtResolver, DomainError, DomainRepo, IdentityRepoError, MergeError, MergeParty,
+    MergeRequest, NewClaim, PendingClaim, UserIdentityRepo, VerifyActor, scope_of,
 };
 use litellm_ports::jobs::{JobError, JobName, LeaderLease};
 use litellm_ports::tenancy::{Actor, AuditEntry};
@@ -549,5 +550,144 @@ where
 
     fn audit(&self, actor: &Actor) -> AuditEntry {
         audit_entry(actor, EventId::new(self.ids.ulid()))
+    }
+}
+
+/// What the HTTP layer needs from organization e-mail domain claims.
+pub trait EmailDomainFlows: Send + Sync + 'static {
+    fn claim(
+        &self,
+        actor: &Actor,
+        org: OrgId,
+        domain: &str,
+    ) -> impl Future<Output = Result<ClaimInfo, DomainsError>> + Send;
+
+    fn verify_now(
+        &self,
+        actor: &Actor,
+        id: EmailDomainClaimId,
+    ) -> impl Future<Output = Result<VerifyOutcome, DomainsError>> + Send;
+
+    fn approve(
+        &self,
+        actor: &Actor,
+        id: EmailDomainClaimId,
+    ) -> impl Future<Output = Result<(), DomainsError>> + Send;
+
+    fn revoke(
+        &self,
+        actor: &Actor,
+        id: EmailDomainClaimId,
+    ) -> impl Future<Output = Result<(), DomainsError>> + Send;
+
+    fn list(
+        &self,
+        actor: &Actor,
+        org: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<ClaimView>, DomainsError>> + Send;
+}
+
+impl<R, D, G> EmailDomainFlows for EmailDomains<R, D, G>
+where
+    R: DomainRepo,
+    D: DnsTxtResolver,
+    G: IdGen,
+    EmailDomains<R, D, G>: Send + Sync + 'static,
+{
+    fn claim(
+        &self,
+        actor: &Actor,
+        org: OrgId,
+        domain: &str,
+    ) -> impl Future<Output = Result<ClaimInfo, DomainsError>> + Send {
+        EmailDomains::claim(self, actor, org, domain)
+    }
+
+    fn verify_now(
+        &self,
+        actor: &Actor,
+        id: EmailDomainClaimId,
+    ) -> impl Future<Output = Result<VerifyOutcome, DomainsError>> + Send {
+        EmailDomains::verify_now(self, actor, id)
+    }
+
+    fn approve(
+        &self,
+        actor: &Actor,
+        id: EmailDomainClaimId,
+    ) -> impl Future<Output = Result<(), DomainsError>> + Send {
+        EmailDomains::approve(self, actor, id)
+    }
+
+    fn revoke(
+        &self,
+        actor: &Actor,
+        id: EmailDomainClaimId,
+    ) -> impl Future<Output = Result<(), DomainsError>> + Send {
+        EmailDomains::revoke(self, actor, id)
+    }
+
+    fn list(
+        &self,
+        actor: &Actor,
+        org: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<ClaimView>, DomainsError>> + Send {
+        EmailDomains::list(self, actor, org)
+    }
+}
+
+/// What the HTTP layer needs from identity link administration.
+pub trait IdentityLinkFlows: Send + Sync + 'static {
+    fn list(
+        &self,
+        actor: &Actor,
+        user: Option<UserId>,
+        org: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<UserIdentityRow>, DomainsError>> + Send;
+
+    fn unlink(
+        &self,
+        actor: &Actor,
+        id: UserIdentityId,
+    ) -> impl Future<Output = Result<(), DomainsError>> + Send;
+
+    fn merge(
+        &self,
+        actor: &Actor,
+        from: UserId,
+        into: UserId,
+    ) -> impl Future<Output = Result<MergeReport, DomainsError>> + Send;
+}
+
+impl<R, G> IdentityLinkFlows for IdentityLinks<R, G>
+where
+    R: UserIdentityRepo,
+    G: IdGen,
+    IdentityLinks<R, G>: Send + Sync + 'static,
+{
+    fn list(
+        &self,
+        actor: &Actor,
+        user: Option<UserId>,
+        org: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<UserIdentityRow>, DomainsError>> + Send {
+        IdentityLinks::list(self, actor, user, org)
+    }
+
+    fn unlink(
+        &self,
+        actor: &Actor,
+        id: UserIdentityId,
+    ) -> impl Future<Output = Result<(), DomainsError>> + Send {
+        IdentityLinks::unlink(self, actor, id)
+    }
+
+    fn merge(
+        &self,
+        actor: &Actor,
+        from: UserId,
+        into: UserId,
+    ) -> impl Future<Output = Result<MergeReport, DomainsError>> + Send {
+        IdentityLinks::merge(self, actor, from, into)
     }
 }

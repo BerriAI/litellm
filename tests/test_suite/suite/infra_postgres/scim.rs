@@ -145,6 +145,7 @@ impl Harness {
                 .checked_add(SignedDuration::from_hours(24))
                 .unwrap(),
             allowed_cidrs: None,
+            idempotency: None,
         }
     }
 

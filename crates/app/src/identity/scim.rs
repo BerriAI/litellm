@@ -29,15 +29,17 @@ use litellm_domain::keys::{KeyFormatError, hash_token};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::limits::LimitPoint;
 use litellm_ports::clock::{Clock, IdGen, SecretRng};
+use litellm_ports::idempotency::{IdempotencyKey, principal_id};
 use litellm_ports::identity::{
-    GuardRequest, GuardState, IdentityRepo, IdentityRepoError, NewScimGroup, NewScimToken,
-    NewScimUser, ProviderMode, ScimContext, ScimGroupRow, ScimRepo, ScimRepoError, ScimTokenError,
-    ScimTokenMeta, ScimUserRow,
+    GuardRequest, IdentityRepo, IdentityRepoError, NewScimGroup, NewScimToken, NewScimUser,
+    ProviderMode, ScimContext, ScimGroupRow, ScimRepo, ScimRepoError, ScimTokenError, ScimUserRow,
 };
+pub use litellm_ports::identity::{GuardState, ScimTokenMeta};
 use litellm_ports::license::{LicenseRepo, LimitContext};
 use litellm_ports::tenancy::{Actor, AuditActorKind, AuditEntry};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::directory::{IdentityDirectory, LoadedProvider};
@@ -46,6 +48,8 @@ use crate::admin::tenancy::audit_entry;
 use crate::auth::RequestContext;
 use crate::license::{Gate, LicenseHandle, RuntimeDecision};
 
+/// `idempotency_keys.key` length bound (DDL CHECK).
+const IDEMPOTENCY_KEY_MAX: usize = 255;
 const DEFAULT_PAGE: i64 = 100;
 const MAX_PAGE: i64 = 200;
 const RENDER_ATTEMPTS: usize = 4;
@@ -223,6 +227,11 @@ pub enum ScimAdminError {
     TooManyTokens,
     #[error("invalid input: {0}")]
     Invalid(&'static str),
+    #[error("idempotency key reused with a different request")]
+    IdempotencyMismatch,
+    /// A retry of a committed issue: the secret is not shown again.
+    #[error("token already issued")]
+    AlreadyIssued(ScimTokenId),
     #[error("persistence failed: {0}")]
     Persistence(String),
 }
@@ -241,6 +250,8 @@ impl From<ScimTokenError> for ScimAdminError {
         match e {
             ScimTokenError::TooMany => ScimAdminError::TooManyTokens,
             ScimTokenError::NotFound => ScimAdminError::NotFound,
+            ScimTokenError::IdempotencyMismatch => ScimAdminError::IdempotencyMismatch,
+            ScimTokenError::AlreadyIssued(id) => ScimAdminError::AlreadyIssued(id),
             ScimTokenError::Persistence(error) => ScimAdminError::Persistence(error),
         }
     }
@@ -259,6 +270,10 @@ pub struct IssuedScimToken {
 pub struct TokenRequest {
     pub ttl: Option<SignedDuration>,
     pub allowed_cidrs: Option<Vec<IpNet>>,
+    /// The caller's `Idempotency-Key` (1 to 255 bytes): a retry of the same request is
+    /// `AlreadyIssued` and returns no secret, another request under the key is
+    /// `IdempotencyMismatch`.
+    pub idempotency_key: Option<String>,
 }
 
 /// What the SCIM service reads and writes through.
@@ -937,6 +952,7 @@ where
         let now = self.clock.now();
         let expires_at = token_expires_at(now, request.ttl)
             .ok_or(ScimAdminError::Invalid("token lifetime out of range"))?;
+        let idempotency = token_idempotency(actor, provider, &request)?;
         let (secret, prefix) = self.render_token()?;
         let id = ScimTokenId::new(self.ids.ulid());
         let row = NewScimToken {
@@ -945,6 +961,7 @@ where
             prefix: prefix.to_string(),
             expires_at,
             allowed_cidrs: request.allowed_cidrs,
+            idempotency,
         };
         self.repo
             .create_token(
@@ -1068,6 +1085,39 @@ where
             .guard_state(provider, &config.guard, self.clock.now())
             .await?)
     }
+}
+
+/// The idempotency slot of a token request: the digest covers the provider and the requested
+/// lifetime and allowlist, never a secret.
+fn token_idempotency(
+    actor: &Actor,
+    provider: IdentityProviderId,
+    request: &TokenRequest,
+) -> Result<Option<IdempotencyKey>, ScimAdminError> {
+    let Some(key) = &request.idempotency_key else {
+        return Ok(None);
+    };
+    if key.is_empty() || key.len() > IDEMPOTENCY_KEY_MAX {
+        return Err(ScimAdminError::Invalid(
+            "`Idempotency-Key` must be 1 to 255 bytes",
+        ));
+    }
+    let digest = json!({
+        "op": "scim_token.create",
+        "provider": provider.to_string(),
+        "ttl_s": request.ttl.map(|ttl| ttl.as_secs()),
+        "allowed_cidrs": request
+            .allowed_cidrs
+            .as_ref()
+            .map(|cidrs| cidrs.iter().map(ToString::to_string).collect::<Vec<_>>()),
+    });
+    let canonical = serde_json::to_vec(&digest)
+        .map_err(|_| ScimAdminError::Persistence("request does not encode".to_owned()))?;
+    Ok(Some(IdempotencyKey {
+        principal_id: principal_id(actor),
+        key: key.clone(),
+        request_sha256: Sha256::digest(canonical).into(),
+    }))
 }
 
 /// A missing provider is `NotFound` only to an actor allowed to administer tokens everywhere;
@@ -1230,5 +1280,109 @@ fn query(params: &ListParams) -> ListQuery<'_> {
         filter: params.filter.as_deref(),
         start_index: params.start_index,
         count: params.count,
+    }
+}
+
+/// What the HTTP layer needs from SCIM token and change-guard administration.
+pub trait ScimAdminFlows: Send + Sync + 'static {
+    fn create_token(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        request: TokenRequest,
+    ) -> impl Future<Output = Result<IssuedScimToken, ScimAdminError>> + Send;
+
+    fn revoke_token(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        token: ScimTokenId,
+    ) -> impl Future<Output = Result<(), ScimAdminError>> + Send;
+
+    fn list_tokens(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+    ) -> impl Future<Output = Result<Vec<ScimTokenMeta>, ScimAdminError>> + Send;
+
+    fn approve_guard(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        until: Timestamp,
+    ) -> impl Future<Output = Result<(), ScimAdminError>> + Send;
+
+    fn reset_guard(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+    ) -> impl Future<Output = Result<(), ScimAdminError>> + Send;
+
+    fn guard_state(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+    ) -> impl Future<Output = Result<GuardState, ScimAdminError>> + Send;
+}
+
+impl<R, I, L, G, C, S> ScimAdminFlows for Scim<R, I, L, G, C, S>
+where
+    R: ScimRepo,
+    I: IdentityRepo + Clone,
+    L: LicenseRepo + 'static,
+    G: IdGen + 'static,
+    C: Clock,
+    S: SecretRng,
+    Scim<R, I, L, G, C, S>: Send + Sync + 'static,
+{
+    fn create_token(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        request: TokenRequest,
+    ) -> impl Future<Output = Result<IssuedScimToken, ScimAdminError>> + Send {
+        Scim::create_token(self, actor, provider, request)
+    }
+
+    fn revoke_token(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        token: ScimTokenId,
+    ) -> impl Future<Output = Result<(), ScimAdminError>> + Send {
+        Scim::revoke_token(self, actor, provider, token)
+    }
+
+    fn list_tokens(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+    ) -> impl Future<Output = Result<Vec<ScimTokenMeta>, ScimAdminError>> + Send {
+        Scim::list_tokens(self, actor, provider)
+    }
+
+    fn approve_guard(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        until: Timestamp,
+    ) -> impl Future<Output = Result<(), ScimAdminError>> + Send {
+        Scim::approve_guard(self, actor, provider, until)
+    }
+
+    fn reset_guard(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+    ) -> impl Future<Output = Result<(), ScimAdminError>> + Send {
+        Scim::reset_guard(self, actor, provider)
+    }
+
+    fn guard_state(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+    ) -> impl Future<Output = Result<GuardState, ScimAdminError>> + Send {
+        Scim::guard_state(self, actor, provider)
     }
 }

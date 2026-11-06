@@ -416,3 +416,70 @@ where
         Sessions::logout(self, session_id)
     }
 }
+
+impl SessionInfo {
+    /// The id the administration API addresses the session by: the lowercase hex of the sha256
+    /// of the session token.
+    pub fn id(&self) -> String {
+        self.hash
+            .0
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+}
+
+fn parse_session_id(id: &str) -> Option<SessionHash> {
+    if id.len() != 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let mut bytes = [0_u8; 32];
+    for (slot, pair) in bytes.iter_mut().zip(id.as_bytes().chunks_exact(2)) {
+        let text = std::str::from_utf8(pair).ok()?;
+        *slot = u8::from_str_radix(text, 16).ok()?;
+    }
+    Some(SessionHash(bytes))
+}
+
+/// What the HTTP layer needs from session administration.
+pub trait SessionAdminFlows: Send + Sync + 'static {
+    fn list(
+        &self,
+        actor: &Actor,
+        user: UserId,
+    ) -> impl Future<Output = Result<Vec<SessionInfo>, SessionError>> + Send;
+
+    /// Ends the session addressed by `id` (see [`SessionInfo::id`]); an id that is not one is
+    /// `NotFound`.
+    fn revoke(
+        &self,
+        actor: &Actor,
+        id: &str,
+    ) -> impl Future<Output = Result<(), SessionError>> + Send;
+}
+
+impl<L, S, C, I> SessionAdminFlows for Sessions<L, S, C, I>
+where
+    L: LoginRepo,
+    S: SessionStore,
+    C: Clock,
+    I: IdentityRepo,
+    Sessions<L, S, C, I>: Send + Sync + 'static,
+{
+    fn list(
+        &self,
+        actor: &Actor,
+        user: UserId,
+    ) -> impl Future<Output = Result<Vec<SessionInfo>, SessionError>> + Send {
+        Sessions::list(self, actor, user)
+    }
+
+    async fn revoke(&self, actor: &Actor, id: &str) -> Result<(), SessionError> {
+        let hash = parse_session_id(id).ok_or(SessionError::NotFound)?;
+        Sessions::revoke(self, actor, &hash).await
+    }
+}
