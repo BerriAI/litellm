@@ -103,6 +103,9 @@ http-body-util.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
+opentelemetry-proto.workspace = true
+prost.workspace = true
+serde_yaml.workspace = true
 
 [lints]
 workspace = true

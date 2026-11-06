@@ -8351,6 +8351,8 @@ P3 已写入的正式 ADR（实现期回写（P3），计划 Task 45）：`adr_0
 
 模块族与归属以 §8.19.1、§8.19.2 为准：tracing（`infra-integrations-tracing`）、日志与存储 sink（`infra-integrations-sinks`）、指标（`infra-telemetry` 与租户 OTLP 指标）、计费与 FinOps（`infra-integrations-finops`）；拦截类、prompt 来源、告警渠道、旧式 guardrail 名称分别归管道插件（§8.6）、prompt 管理（§8.23.1）、告警（§8.22）与 guardrail（§8.20）。
 
+**OTLP gRPC transport（OTLP gRPC 传输）：不适用**（P8 Task 36，OD-2）。平台 OTel（§8.9）与租户 OTLP 导出只实现 http/protobuf 与 http/json，`[telemetry.otlp] protocol = "grpc"` 在 `check-config` 与启动校验阶段以 `UnsupportedTransport` 拒绝，错误文本指向本行。理由：当前无 trailers 需求，gRPC 库选择未定（tonic 与 reqwest 同为 hyper 与 h2 栈，不以第二套栈为由），http 两种协议已覆盖全部预设的 HTTP 端点，后续单独立项。
+
 #### A.3.2 Guardrails
 
 可注册名称（64，来自 `SupportedGuardrailIntegrations`），Rust 归属 `infra-guardrails-*`（§8.20），逐项按 §8.20.10 的驱动清单验收：
