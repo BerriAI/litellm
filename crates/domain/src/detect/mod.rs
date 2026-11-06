@@ -24,17 +24,35 @@ pub struct Finding<K> {
     pub range: Range<usize>,
 }
 
-/// Characters that render as nothing and are only ever used to break up a token.
+/// Characters that render as nothing or only steer layout, so they can only be used to break
+/// up a token: the whole Unicode `Cf` (format) category, plus the Hangul and Khmer
+/// filler code points that are `Lo` or `Mn` but invisible.
 fn is_invisible(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
             | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 
@@ -106,15 +124,16 @@ impl<'a> Normalized<'a> {
     }
 }
 
-/// Sorts findings by position and drops every finding that overlaps an earlier one; of two
-/// findings with the same span the one reported first wins.
+/// Sorts findings by position and drops a finding only when an earlier one already covers it
+/// entirely; of two findings with the same span the one reported first wins. Partially
+/// overlapping findings are both kept so that [`mask`] covers their union.
 pub(crate) fn resolve<K>(mut findings: Vec<Finding<K>>) -> Vec<Finding<K>> {
     findings.sort_by_key(|f| (f.range.start, std::cmp::Reverse(f.range.end)));
     let mut kept: Vec<Finding<K>> = Vec::with_capacity(findings.len());
     let mut covered = 0;
     for f in findings {
-        if f.range.start >= covered {
-            covered = f.range.end;
+        if f.range.end > covered || kept.is_empty() {
+            covered = covered.max(f.range.end);
             kept.push(f);
         }
     }

@@ -1,7 +1,7 @@
 //! Fenced code block detection for `block_code_execution` and the CEL `code.*` functions.
 //!
-//! A block that names its language is trusted at confidence 1.0; an untagged block is
-//! classified by distinctive tokens and its confidence grows with the number of hits. An
+//! A declared tag counts at confidence 1.0 but is only a hint: every body is classified too,
+//! and an untagged block's confidence grows with the number of distinctive tokens. An
 //! unclosed fence runs to the end of the text so omitting the closing fence hides nothing.
 
 use std::ops::Range;
@@ -10,8 +10,12 @@ use super::Normalized;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CodeBlock {
+    /// The language the fence declares, or the guess when it declares none.
     pub lang: Option<String>,
     pub confidence: f32,
+    /// What the body looks like regardless of the declared tag; the tag is only a hint.
+    pub detected: Option<String>,
+    pub detected_confidence: f32,
     pub range: Range<usize>,
 }
 
@@ -209,22 +213,29 @@ fn block(
 ) -> CodeBlock {
     let body = normalized.text.get(body).unwrap_or_default();
     let tag = fence.info.split_whitespace().next().unwrap_or_default();
+    let (detected, detected_confidence) = guess(body);
     let (lang, confidence) = if tag.is_empty() {
-        guess(body)
+        (detected.clone(), detected_confidence)
     } else {
         (Some(canonical_language(tag)), 1.0)
     };
     CodeBlock {
         lang,
         confidence,
+        detected,
+        detected_confidence,
         range: normalized.original(whole),
     }
 }
 
-/// Whether any fenced block is one of `langs` at `min_confidence` or better.
+/// Whether any fenced block is one of `langs` at `min_confidence` or better, by its declared
+/// tag or by what its body looks like: a false tag cannot hide code.
 pub fn contains_language(text: &str, langs: &[&str], min_confidence: f32) -> bool {
     let wanted: Vec<String> = langs.iter().map(|l| canonical_language(l)).collect();
-    fenced_blocks(text).iter().any(|b| {
-        b.confidence >= min_confidence && b.lang.as_ref().is_some_and(|l| wanted.contains(l))
-    })
+    let matches = |lang: &Option<String>, confidence: f32| {
+        confidence >= min_confidence && lang.as_ref().is_some_and(|l| wanted.contains(l))
+    };
+    fenced_blocks(text)
+        .iter()
+        .any(|b| matches(&b.lang, b.confidence) || matches(&b.detected, b.detected_confidence))
 }
