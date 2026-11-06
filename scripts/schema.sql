@@ -723,8 +723,9 @@ CREATE TABLE async_jobs (
 );
 CREATE INDEX async_jobs_next_poll ON async_jobs (next_poll_at) WHERE state IN ('running','cancelling','finalizing');
 CREATE TABLE enqueued_token_reservations (
-  operation_id uuid PRIMARY KEY, scope_kind text NOT NULL CHECK (scope_kind IN ('key','team')), scope_id text NOT NULL,
-  tokens bigint NOT NULL CHECK (tokens >= 0), created_at timestamptz NOT NULL DEFAULT now(), released_at timestamptz
+  operation_id uuid NOT NULL, scope_kind text NOT NULL CHECK (scope_kind IN ('key','team')), scope_id text NOT NULL,
+  tokens bigint NOT NULL CHECK (tokens >= 0), created_at timestamptz NOT NULL DEFAULT now(), released_at timestamptz,
+  PRIMARY KEY (operation_id, scope_kind, scope_id)
 );
 CREATE INDEX enqueued_token_reservations_open ON enqueued_token_reservations (scope_kind, scope_id) WHERE released_at IS NULL;
 -- batch 硬预算的数量上界（§8.18.6.4）：存数量不存金额
