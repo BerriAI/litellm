@@ -11,6 +11,7 @@ mod jobs;
 mod models;
 mod p4_schema;
 mod partitions;
+mod platform_stats;
 mod pools;
 mod revision;
 mod schema;

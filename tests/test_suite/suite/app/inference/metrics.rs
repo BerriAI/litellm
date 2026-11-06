@@ -11,9 +11,10 @@ use rust_decimal::prelude::ToPrimitive;
 
 use std::time::Duration;
 
-use litellm_domain::admission::models::ModelGroupKind;
+use litellm_domain::admission::models::{ModelGroupKind, UnknownModelPolicy, WildcardPolicy};
 use litellm_domain::router::affinity::AffinityMode;
 use litellm_domain::router::policy::AffinityPolicy;
+use litellm_infra_telemetry::mapping::PrometheusConfig;
 use serde_json::json;
 
 use super::rig::{Rig, STUB, Scripted, chat, closed_base, delta};
@@ -357,6 +358,272 @@ async fn a_cache_hit_is_counted_under_the_provider_of_its_cache_lookup() {
             !text.contains(r#"model_group="cached",org="global",protocol="chat",provider="none""#),
             "{text}"
         );
+        rig.close().await;
+    })
+    .await;
+}
+
+fn capped(model: &str) -> serde_json::Value {
+    json!({"model": model, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})
+}
+
+fn server_failure() -> litellm_ports::provider::UpstreamError {
+    litellm_ports::provider::UpstreamError {
+        class: litellm_domain::router::UpstreamErrorClass::Server,
+        status: Some(500),
+        provider_code: None,
+        retry_after: None,
+        sent: true,
+    }
+}
+
+fn sum_of(text: &str, name: &str) -> f64 {
+    text.lines()
+        .filter(|line| line.starts_with(&format!("{name}{{")))
+        .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
+        .sum()
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn deployment_counters_and_latency_per_output_token_follow_attempt_settlement() {
+    bounded(async {
+        let mut rig = Rig::open("met_attempts", Setup::default()).await;
+        let group = rig
+            .group("attempted", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        for _ in 0..2 {
+            rig.deployment(group, STUB, closed_base(), PRICED_MODEL)
+                .await;
+        }
+        rig.publish().await;
+        let body = json!({"model": "attempted", "messages": [{"role": "user", "content": "hi"}],
+                          "litellm": {"num_retries": 0, "disable_fallbacks": true}});
+        *rig.stub.fail.lock().unwrap() = Some(server_failure());
+        let failed = rig.call(body.clone(), &[]).await;
+        assert!(
+            matches!(failed, Err(litellm_app::error::AppError::Upstream(_))),
+            "{failed:?}"
+        );
+        *rig.stub.fail.lock().unwrap() = None;
+        rig.call(body, &[]).await.unwrap();
+        let text = rig.metrics.render();
+        assert_eq!(
+            sum_of(&text, "litellm_deployment_failure_responses_total"),
+            1.0,
+            "{text}"
+        );
+        assert_eq!(
+            sum_of(&text, "litellm_deployment_success_responses_total"),
+            1.0,
+            "{text}"
+        );
+        assert_eq!(
+            sum_of(&text, "litellm_deployment_total_requests_total"),
+            2.0,
+            "{text}"
+        );
+        assert_eq!(
+            sum_of(
+                &text,
+                "litellm_deployment_latency_per_output_token_seconds_count"
+            ),
+            1.0,
+            "only the served call has output tokens: {text}"
+        );
+        assert_eq!(
+            value_of(
+                &text,
+                r#"litellm_upstream_failures_total{model_group="attempted",provider="stubchat",status_class="5xx"}"#
+            ),
+            1.0,
+            "{text}"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_fallback_that_serves_or_fails_is_counted_once() {
+    bounded(async {
+        let mut rig = Rig::open("met_fallback", Setup::default()).await;
+        let served_backup = rig
+            .group("served_backup", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        rig.deployment(served_backup, STUB, closed_base(), PRICED_MODEL)
+            .await;
+        let dead_backup = rig
+            .group("dead_backup", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        rig.deployment(
+            dead_backup,
+            "mistral",
+            closed_base(),
+            "mistral-small-latest",
+        )
+        .await;
+        for (name, backup) in [("recovers", served_backup), ("gives_up", dead_backup)] {
+            let group = rig
+                .group(
+                    name,
+                    ModelGroupKind::Exact,
+                    quick(|routing| routing.fallbacks.generic = vec![backup]),
+                )
+                .await;
+            rig.deployment(group, "mistral", closed_base(), "mistral-small-latest")
+                .await;
+        }
+        rig.publish().await;
+        let call = |model: &str| {
+            json!({"model": model, "messages": [{"role": "user", "content": "hi"}],
+                   "litellm": {"num_retries": 0}})
+        };
+        rig.call(call("recovers"), &[]).await.unwrap();
+        let text = rig.metrics.render();
+        assert_eq!(
+            value_of(&text, "litellm_deployment_successful_fallbacks_total "),
+            1.0,
+            "{text}"
+        );
+        assert_eq!(
+            value_of(&text, "litellm_deployment_failed_fallbacks_total "),
+            0.0,
+            "{text}"
+        );
+        assert!(rig.call(call("gives_up"), &[]).await.is_err());
+        let text = rig.metrics.render();
+        assert_eq!(
+            value_of(&text, "litellm_deployment_failed_fallbacks_total "),
+            1.0,
+            "{text}"
+        );
+        assert_eq!(
+            value_of(&text, "litellm_deployment_successful_fallbacks_total "),
+            1.0,
+            "{text}"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn zero_cost_counter_excludes_cache_hits() {
+    bounded(async {
+        let mut rig = Rig::open("met_zero_cost", Setup::default()).await;
+        let priced = rig
+            .group("priced", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        rig.deployment(priced, STUB, closed_base(), PRICED_MODEL)
+            .await;
+        let unpriced = rig
+            .wildcard(
+                "any/*",
+                WildcardPolicy {
+                    unknown_model_policy: UnknownModelPolicy::AllowUnpriced,
+                    ..WildcardPolicy::default()
+                },
+            )
+            .await;
+        rig.deployment(unpriced, STUB, closed_base(), "{capture}")
+            .await;
+        rig.publish().await;
+        rig.call(chat("priced"), &[]).await.unwrap();
+        assert!(
+            !has_series(&rig.metrics.render(), "litellm_zero_cost_requests_total"),
+            "a priced call is not zero cost"
+        );
+        rig.call(capped("any/model-nobody-prices"), &[]).await.unwrap();
+        let series = r#"litellm_zero_cost_requests_total{provider="stubchat"}"#;
+        assert_eq!(value_of(&rig.metrics.render(), series), 1.0);
+        rig.cache_reuse
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        rig.call(capped("any/model-nobody-prices"), &[]).await.unwrap();
+        let text = rig.metrics.render();
+        assert_eq!(
+            sum_of(&text, "litellm_cache_hits_total"),
+            1.0,
+            "the second call was a cache hit: {text}"
+        );
+        assert_eq!(value_of(&text, series), 1.0, "{text}");
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_rate_limit_refusal_is_counted_by_scope_type() {
+    bounded(async {
+        let mut rig = Rig::open(
+            "met_ratelimit",
+            Setup {
+                team_policy: Some(crate::app::admission::e2e::policy(
+                    None,
+                    Some(crate::app::admission::e2e::rates(Some(1), None, None)),
+                )),
+                ..Setup::default()
+            },
+        )
+        .await;
+        stubbed(&mut rig, "limited").await;
+        rig.call(chat("limited"), &[]).await.unwrap();
+        let refused = rig.call(chat("limited"), &[]).await;
+        let Err(litellm_app::error::AppError::Admission(
+            litellm_app::admission::AdmissionFailure::RateLimited(rejection),
+        )) = refused
+        else {
+            panic!("expected a rate limit refusal: {refused:?}");
+        };
+        let text = rig.metrics.render();
+        let series = format!(
+            r#"litellm_ratelimit_rejections_total{{scope_type="{}"}}"#,
+            rejection.scope.kind.as_str()
+        );
+        assert_eq!(value_of(&text, &series), 1.0, "{text}");
+        assert_eq!(
+            sum_of(&text, "litellm_ratelimit_rejections_total"),
+            1.0,
+            "{text}"
+        );
+        rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_callers_team_and_user_label_the_request_counters_when_configured() {
+    bounded(async {
+        let prometheus = PrometheusConfig::new(
+            &["team".to_owned(), "user".to_owned()],
+            100,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        let mut rig = Rig::open_configured(
+            "met_tenant",
+            Setup::default(),
+            false,
+            Vec::new(),
+            Duration::from_secs(30),
+            |_| {},
+            &prometheus,
+        )
+        .await;
+        stubbed(&mut rig, "metered").await;
+        rig.call(chat("metered"), &[]).await.unwrap();
+        let text = rig.metrics.render();
+        let series = format!(
+            r#"litellm_requests_total{{{},status_class="2xx",team="{}",user="{}"}}"#,
+            group_labels("metered"),
+            rig.stack.fx.team,
+            rig.stack.fx.owner
+        );
+        assert_eq!(value_of(&text, &series), 1.0, "{text}");
         rig.close().await;
     })
     .await;

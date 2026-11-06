@@ -345,3 +345,16 @@ org_whitelist = []
 # Longest a scrape waits for one gauge source that reads outside state; the source is left out of
 # that scrape and counted.
 scrape_timeout = "2s"
+
+[telemetry.prometheus]
+# Tenant labels on litellm_requests_total, litellm_request_failures_total, litellm_tokens_total and
+# litellm_spend_total: any of "team", "key_alias" (the key id), "user", "end_user", "tag". Empty by
+# default. request_id is refused.
+tenant_labels = []
+# At most this many label sets per counter get their own series. Later sets are counted under
+# "other" and in litellm_metric_series_folded_total{metric}.
+max_series_per_metric = 10000
+
+# A counter may narrow the labels, never widen them:
+# [telemetry.prometheus.metrics.litellm_requests_total]
+# labels = ["team"]

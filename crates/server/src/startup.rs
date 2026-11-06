@@ -9,7 +9,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::ConnectInfo;
@@ -77,6 +77,7 @@ use litellm_infra_postgres::kek::{PgKekStore, PgWrappedDekRepo};
 use litellm_infra_postgres::keys::PgKeyRepo;
 use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_postgres::partitions::{PartitionedTable, PgPartitionMaintenance};
+use litellm_infra_postgres::platform_stats::PgPlatformStats;
 use litellm_infra_postgres::pools::PgPools;
 use litellm_infra_postgres::pricing::PgPricingRepo;
 use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
@@ -92,6 +93,7 @@ use litellm_infra_redis::{
 };
 use litellm_infra_secrets::provenance::KeyRingSealer;
 use litellm_infra_secrets::{KeyRing, Resolver};
+use litellm_infra_telemetry::budget_sources::{COUNTS_TTL, OrgBudgetSource, PlatformCountsSource};
 use litellm_infra_telemetry::listener::{MetricsTls, ServeConfig, serve as serve_metrics};
 use litellm_infra_telemetry::metrics::MetricsRegistry;
 use litellm_infra_telemetry::{LogConfig, LogHandle, init_global};
@@ -105,7 +107,7 @@ use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Rol
 use litellm_ports::provider::{PriceLookup, ProviderRegistry};
 use litellm_ports::secrets::KekId;
 use litellm_ports::secrets::{KekStore, SecretResolver};
-use litellm_ports::telemetry::ServiceMetrics;
+use litellm_ports::telemetry::{PlatformStats, ServiceMetrics};
 use litellm_ports::tokenizer::Tokenizer;
 use litellm_util::secret::SecretValue;
 use tokio::net::TcpListener;
@@ -425,7 +427,7 @@ async fn start(
     life.lock = Some(lock.clone());
     let billing = PgBillingRepo::new(&pools, cfg.billing.billing_config(), Arc::new(UlidGen));
     let health_store = Arc::new(RedisHealthStore::new(redis.clone(), keys.clone()));
-    let metrics = metrics_registry(cfg, &snapshot, &health_store)?;
+    let metrics = metrics_registry(cfg, &pools, &snapshot, &health_store)?;
     let providers = provider_services(&boot, &pools, &secrets, &snapshot, &metrics)?;
     let jobs = scheduler(
         &boot,
@@ -482,6 +484,7 @@ async fn start(
         snapshot,
         redis,
         pg_health,
+        metrics: Arc::clone(&metrics) as Arc<dyn ServiceMetrics>,
         log,
         path,
     };
@@ -570,6 +573,7 @@ struct ProviderServices {
 /// The registry of the process, with the gauges read from the route health at scrape time.
 fn metrics_registry(
     cfg: &BootstrapConfig,
+    pools: &PgPools,
     snapshot: &SnapshotHandle,
     health: &Arc<RedisHealthStore>,
 ) -> Result<Arc<MetricsRegistry>, StartupError> {
@@ -580,9 +584,23 @@ fn metrics_registry(
         .iter()
         .copied()
         .collect();
-    let metrics = MetricsRegistry::new(org_whitelist.clone())
+    let prometheus = cfg
+        .telemetry
+        .prometheus
+        .build()
+        .map_err(fail(SCHEDULER, Exit::Config, "metrics_invalid"))?;
+    let metrics = MetricsRegistry::with_prometheus(org_whitelist.clone(), &prometheus)
         .map_err(fail(SCHEDULER, Exit::Other, "metrics_invalid"))?
         .with_scrape_timeout(cfg.telemetry.metrics.scrape_timeout);
+    let stats: Arc<dyn PlatformStats> = Arc::new(PgPlatformStats::new(pools));
+    metrics.register_source(
+        "platform_counts",
+        Arc::new(PlatformCountsSource::new(Arc::clone(&stats), COUNTS_TTL)),
+    );
+    metrics.register_source(
+        "org_budget",
+        Arc::new(OrgBudgetSource::new(stats, &org_whitelist)),
+    );
     let store: Arc<dyn HealthStore> = Arc::clone(health) as Arc<dyn HealthStore>;
     metrics.register_source(
         "deployment_state",
@@ -1496,6 +1514,7 @@ struct Loops<'a> {
     redis: RedisClient,
     /// Where every PostgreSQL probe result also goes (billing recovery, R6).
     pg_health: PgHealthSender,
+    metrics: Arc<dyn ServiceMetrics>,
     log: LogHandle,
     path: &'a Path,
 }
@@ -1526,6 +1545,7 @@ fn spawn_tasks(
         Probes {
             writer: Arc::clone(&readiness.writer),
             pg_health: loops.pg_health,
+            metrics: loops.metrics,
             pools: pools.clone(),
             required: cfg.postgres.durability,
             redis: loops.redis,
@@ -1547,6 +1567,7 @@ fn spawn_tasks(
 struct Probes {
     writer: Arc<ReadinessWriter>,
     pg_health: PgHealthSender,
+    metrics: Arc<dyn ServiceMetrics>,
     pools: PgPools,
     required: Durability,
     redis: RedisClient,
@@ -1560,6 +1581,7 @@ async fn probe_loop(probes: Probes, stop: CancellationToken) {
     let Probes {
         writer,
         pg_health,
+        metrics,
         pools,
         required,
         redis,
@@ -1573,7 +1595,14 @@ async fn probe_loop(probes: Probes, stop: CancellationToken) {
             () = stop.cancelled() => return,
             _ = ticker.tick() => {}
         }
+        let probed = Instant::now();
         let postgres = probe_postgres(&pools, required, timeout).await;
+        if postgres == PostgresHealth::Ok {
+            metrics.dependency_latency("postgres", probed.elapsed());
+        }
+        if let Ok(Ok(took)) = tokio::time::timeout(timeout, redis.ping()).await {
+            metrics.dependency_latency("redis", took);
+        }
         let redis_health = match redis.status() {
             RedisStatus::Up => RedisHealth::Up,
             RedisStatus::Down { .. } => RedisHealth::Down,

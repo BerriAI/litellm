@@ -457,3 +457,39 @@ async fn the_running_server_serves_the_deployment_gauges() {
         "{state:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial(pg_heavy)]
+async fn prometheus_tenant_labels_refuse_request_id_and_widening_with_exit_2() {
+    let fx = Fixture::new("metrics_port_tenant_labels");
+    let case = "metrics_port_tenant_labels";
+    let labels = |values: &[&str]| toml::Value::Array(values.iter().map(|v| text(v)).collect());
+
+    let mut request_id = fx.config();
+    set(
+        &mut request_id,
+        "telemetry.prometheus.tenant_labels",
+        labels(&["team", "request_id"]),
+    );
+    let (code, stderr) = check(case, &request_id);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("telemetry.prometheus") && stderr.contains("request_id"),
+        "{stderr}"
+    );
+
+    let mut widened = fx.config();
+    set(
+        &mut widened,
+        "telemetry.prometheus.tenant_labels",
+        labels(&["team"]),
+    );
+    set(
+        &mut widened,
+        "telemetry.prometheus.metrics.litellm_requests_total.labels",
+        labels(&["team", "user"]),
+    );
+    let (code, stderr) = check(case, &widened);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("telemetry.prometheus"), "{stderr}");
+}

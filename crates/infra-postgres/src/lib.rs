@@ -20,6 +20,7 @@ pub mod keys;
 pub mod listener;
 pub mod models;
 pub mod partitions;
+pub mod platform_stats;
 pub mod pools;
 pub mod pricing;
 pub mod revision;

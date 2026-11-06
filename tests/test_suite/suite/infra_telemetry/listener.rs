@@ -30,6 +30,7 @@ use litellm_ports::clock::Clock;
 use litellm_ports::provider::Protocol;
 use litellm_ports::telemetry::{
     GaugeSample, Metrics, RequestLabels, RequestOutcome, ScrapeSource, StatusClass, Surface,
+    TenantDims,
 };
 use litellm_test_suite::dist_dir;
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
@@ -577,6 +578,7 @@ async fn metrics_body_has_no_secret_or_tenant_text() {
                     "openai".to_owned()
                 },
                 surface: Surface::Call(Protocol::Chat),
+                tenant: TenantDims::default(),
             },
             &RequestOutcome {
                 status_class: StatusClass::Success,

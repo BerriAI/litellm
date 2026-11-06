@@ -4,7 +4,7 @@
 //! secret resolver, which reads backend credentials from the environment (a failure there also
 //! exits 2). Errors name the key path and never echo a value.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -45,6 +45,7 @@ use litellm_infra_secrets::{
     AwsSecretsConfig, AzureSecretsConfig, CyberArkConfig, GcpSecretsConfig, KekConfig,
     SecretsConfig, VaultAuth, VaultConfig,
 };
+use litellm_infra_telemetry::mapping::{MappingError, PrometheusConfig};
 use litellm_infra_telemetry::metrics::DEFAULT_SCRAPE_TIMEOUT;
 use litellm_infra_telemetry::{LogConfig, build_subscriber};
 use litellm_ports::secrets::KekId;
@@ -303,6 +304,10 @@ impl BootstrapConfig {
         self.check_pre_dispatch()?;
         self.check_egress()?;
         self.telemetry.metrics.check(self.server.listen)?;
+        self.telemetry
+            .prometheus
+            .build()
+            .map_err(|error| invalid("telemetry.prometheus", error.to_string()))?;
         if let Some(SecretField::Inline(token)) = &self.server.drain_token {
             check_drain_token(token)?;
         }
@@ -1793,6 +1798,46 @@ impl Default for CacheSection {
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct TelemetrySection {
     pub(crate) metrics: MetricsSection,
+    pub(crate) prometheus: PrometheusSection,
+}
+
+/// `[telemetry.prometheus]`: the tenant labels of the request counters, off by default (plan
+/// Task 34, design §8.19.7). `request_id` is refused in every setting.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct PrometheusSection {
+    pub(crate) tenant_labels: Vec<String>,
+    pub(crate) max_series_per_metric: usize,
+    /// `[telemetry.prometheus.metrics.<name>] labels = [...]`: a subset of `tenant_labels` for one
+    /// request counter.
+    pub(crate) metrics: BTreeMap<String, PrometheusMetricSection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PrometheusMetricSection {
+    pub(crate) labels: Vec<String>,
+}
+
+impl Default for PrometheusSection {
+    fn default() -> Self {
+        PrometheusSection {
+            tenant_labels: Vec::new(),
+            max_series_per_metric: PrometheusConfig::default().max_series_per_metric(),
+            metrics: BTreeMap::new(),
+        }
+    }
+}
+
+impl PrometheusSection {
+    pub(crate) fn build(&self) -> Result<PrometheusConfig, MappingError> {
+        let per_metric = self
+            .metrics
+            .iter()
+            .map(|(name, section)| (name.clone(), section.labels.clone()))
+            .collect();
+        PrometheusConfig::new(&self.tenant_labels, self.max_series_per_metric, &per_metric)
+    }
 }
 
 /// `[telemetry.metrics]`: where `/metrics`, `/health/live` and `/health/ready` are served apart

@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use super::Inbound;
 use super::controls::call_policy;
-use super::pipeline::{check_wildcard, deployment_url};
+use super::pipeline::{check_wildcard, deployment_url, tenant_dims};
 use super::services::PipelineServices;
 use super::settle::settle_with_retries;
 use crate::admission::{AdmissionShape, CallPlan};
@@ -148,6 +148,7 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
             model_group: row.name.clone(),
             provider: "none".to_owned(),
             surface: Surface::CountTokens,
+            tenant: tenant_dims(&principal, &[], None),
         });
         let ticket = svc
             .admission

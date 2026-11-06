@@ -20,7 +20,10 @@ use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
     Call, DeploymentView, Outcome, Protocol, ProviderId, signature_family, upstream_model_of,
 };
-use litellm_ports::telemetry::{RoutingEvent, Surface};
+use litellm_ports::telemetry::{
+    DeploymentLabel, MEDIA_IMAGES_GENERATED, MEDIA_VIDEO_SECONDS, RoutingEvent, StatusClass, Surface,
+};
+use rust_decimal::prelude::ToPrimitive;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
@@ -33,7 +36,8 @@ use super::pipeline::{
     CallPipeline, Frozen, Observed, context_capacity, deployment_url, plugin_error,
 };
 use super::settle::{
-    Admitted, OwnedPricing, completed, failed_item, llm_detail, settle_with_retries, tokens_of,
+    Admitted, OwnedPricing, completed, failed_item, llm_detail, media_generated,
+    settle_with_retries, tokens_of,
 };
 use super::stream::{LiveAttempt, StreamSuccess, UpstreamStream};
 use super::{CallEndpoint, CallResponse, ResponseBody};
@@ -175,11 +179,19 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let mut target = f.requested.clone();
         loop {
             let class = match self.drive_target(f, &target, st).await? {
-                TargetEnd::Served(served) => return Ok(served),
+                TargetEnd::Served(served) => {
+                    if st.path.len() > 1 {
+                        self.svc.service_metrics.fallback_outcome(true);
+                    }
+                    return Ok(served);
+                }
                 TargetEnd::Exhausted(class) => class,
             };
             let next = class.and_then(|class| self.next_target(f, &st.path, class));
             let Some(next) = next else {
+                if st.path.len() > 1 {
+                    self.svc.service_metrics.fallback_outcome(false);
+                }
                 return Err(match (st.last.take(), st.last_route.take()) {
                     (Some(upstream), ..) => AppError::Upstream(upstream),
                     (None, ..) if st.bridged.is_some() => AppError::BridgeUnavailable {
@@ -211,6 +223,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             model_group: f.requested_name.clone(),
             provider: provider.to_owned(),
             surface: Surface::Call(E::PROTOCOL),
+            tenant: litellm_ports::telemetry::TenantDims::default(),
         }
     }
 
@@ -1057,6 +1070,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             commit,
         )
         .await?;
+        self.served_metrics(&f, &deployment, &usage, upstream, cost);
         seen.labels = Some(self.labels(row, &deployment.provider));
         seen.tokens_in = usage.input_uncached.saturating_add(usage.cache_read);
         seen.tokens_out = usage.output_text.saturating_add(usage.output_reasoning);
@@ -1179,6 +1193,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             drop(in_flight);
             return;
         }
+        self.attempt_metrics(f, in_flight.deployment(), failure.as_ref());
         self.svc.router.observe(
             in_flight,
             AttemptOutcome {
@@ -1191,6 +1206,71 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 failure,
             },
         );
+    }
+
+    /// The attempt counters of the deployment that answered and, for a failure, the upstream
+    /// failure of the group that was asked.
+    fn attempt_metrics(
+        &self,
+        f: &Frozen<E>,
+        deployment: DeploymentId,
+        failure: Option<&AttemptFailure>,
+    ) {
+        let Some(label) = self.deployment_label(f, deployment) else {
+            return;
+        };
+        let metrics = &self.svc.service_metrics;
+        let Some(failure) = failure else {
+            metrics.deployment_attempt(&label, litellm_ports::telemetry::AttemptOutcome::Success);
+            return;
+        };
+        metrics.deployment_attempt(&label, litellm_ports::telemetry::AttemptOutcome::Failure);
+        let status_class = failure
+            .status
+            .map_or(StatusClass::ServerError, StatusClass::of);
+        metrics.upstream_failure(&self.labels_for(f, &label.provider), status_class);
+    }
+
+    fn deployment_label(&self, f: &Frozen<E>, deployment: DeploymentId) -> Option<DeploymentLabel> {
+        let (row, group) = f.snapshot.deployment(f.principal.org, deployment)?;
+        Some(DeploymentLabel {
+            org: row.owner_org,
+            model_group: group.to_owned(),
+            provider: row.provider.clone(),
+            deployment: row.id.to_string(),
+        })
+    }
+
+    /// What a served call adds to the per-deployment latency and the cost and media counters.
+    fn served_metrics(
+        &self,
+        f: &Frozen<E>,
+        deployment: &DeploymentRow,
+        usage: &Usage,
+        upstream: Duration,
+        cost: Option<Money>,
+    ) {
+        let metrics = &self.svc.service_metrics;
+        let output = usage.output_text.saturating_add(usage.output_reasoning);
+        let per_token = output
+            .to_f64()
+            .filter(|tokens| *tokens > 0.0)
+            .and_then(|tokens| Duration::try_from_secs_f64(upstream.as_secs_f64() / tokens).ok());
+        if let (Some(per_token), Some(label)) =
+            (per_token, self.deployment_label(f, deployment.id))
+        {
+            metrics.latency_per_output_token(&label, per_token);
+        }
+        if cost.is_some_and(|cost| cost.amount().is_zero()) {
+            metrics.zero_cost_request(&deployment.provider);
+        }
+        let (images, video_seconds) = media_generated(usage);
+        if images > 0 {
+            metrics.media_units(MEDIA_IMAGES_GENERATED, &deployment.provider, images);
+        }
+        if video_seconds > 0 {
+            metrics.media_units(MEDIA_VIDEO_SECONDS, &deployment.provider, video_seconds);
+        }
     }
 
     /// Whether the deployment accepts `stream_options`, which is how the gateway asks an

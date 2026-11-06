@@ -20,6 +20,17 @@ pub enum Surface {
     CountTokens,
 }
 
+/// The tenant dimensions of a request. The registry reads only the ones the bootstrap
+/// configuration turns on (`telemetry.prometheus.tenant_labels`, default none).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TenantDims {
+    pub team: Option<String>,
+    pub key_alias: Option<String>,
+    pub user: Option<String>,
+    pub end_user: Option<String>,
+    pub tag: Option<String>,
+}
+
 /// The labels every request metric carries. `org` is the owner of an organization-private
 /// resource (`None` for a global one); the registry folds such a resource into `org_private`
 /// unless the organization is whitelisted (§8.9 cardinality).
@@ -29,6 +40,7 @@ pub struct RequestLabels {
     pub model_group: String,
     pub provider: String,
     pub surface: Surface,
+    pub tenant: TenantDims,
 }
 
 /// The class of an HTTP status, as the `status_class` label.
@@ -134,6 +146,11 @@ pub struct GaugeSample {
     pub value: f64,
 }
 
+/// The `kind` of [`ServiceMetrics::media_units`] for generated images.
+pub const MEDIA_IMAGES_GENERATED: &str = "images_generated";
+/// The `kind` of [`ServiceMetrics::media_units`] for generated video seconds.
+pub const MEDIA_VIDEO_SECONDS: &str = "video_seconds";
+
 /// Integration, guardrail, alert and routing-health metrics (plan D1). Kept apart from
 /// [`Metrics`] so the request hot path and its implementers do not change. Every `kind` and
 /// `driver` comes from a closed set (a generated enum's `name()`), never free text.
@@ -235,6 +252,43 @@ impl ServiceMetrics for NoopServiceMetrics {
     fn oversize_input(&self, _driver: &'static str) {}
 
     fn metric_series_folded(&self, _metric: &'static str) {}
+}
+
+/// The platform-wide counts behind `litellm_active_users`, `litellm_total_users`,
+/// `litellm_teams_count` and `litellm_team_members_metric`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlatformCounts {
+    pub active_users: u64,
+    pub total_users: u64,
+    pub teams: u64,
+    pub team_members: u64,
+}
+
+/// The tightest budget of one organization in its current period: `remaining` is
+/// `hard_limit + adjustments - settled - reserved`, `max` the hard limit, and `remaining_hours`
+/// the time left in the period (`None` for a budget that never resets).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrgBudgetBalance {
+    pub org: OrgId,
+    pub remaining: Decimal,
+    pub max: Decimal,
+    pub remaining_hours: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("platform statistics unavailable: {0}")]
+pub struct StatsError(pub String);
+
+/// Reads of the ledger and the tenancy tables for the scrape-time gauges.
+pub trait PlatformStats: Send + Sync {
+    fn counts(&self) -> BoxFuture<'_, Result<PlatformCounts, StatsError>>;
+
+    /// The tightest hard budget of each of `orgs` that has one; an organization without a hard
+    /// budget is absent.
+    fn org_budgets<'a>(
+        &'a self,
+        orgs: &'a [OrgId],
+    ) -> BoxFuture<'a, Result<Vec<OrgBudgetBalance>, StatsError>>;
 }
 
 /// A gauge family read at scrape time (e.g. deployment state from routing health), so it
