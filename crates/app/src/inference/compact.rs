@@ -98,6 +98,7 @@ async fn prepare_compact<A: ApiAuthentication + 'static>(
             compact: true,
             ..DeploymentNeeds::default()
         },
+        resources: crate::resources::ResourceRefSet::default(),
     })
 }
 

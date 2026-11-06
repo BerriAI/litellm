@@ -36,8 +36,10 @@ use litellm_ports::provider::{Protocol, ProviderRegistry};
 use crate::auth::Principal;
 use crate::bridge::Bridge;
 use crate::config::{Snapshot, SnapshotHandle};
+use crate::resources::ResourceRefSet;
 use candidates::{Candidate, authorized, build, find_group};
 use health::{Failure, HealthView, Outcome};
+use litellm_domain::usage::detail::EndpointFamily;
 pub use load::InFlight;
 use load::Load;
 
@@ -53,6 +55,9 @@ pub struct DeploymentNeeds {
     pub compact: bool,
     /// The provider stores conversations for the deployment.
     pub conversation_store: bool,
+    /// The endpoint family of the request: a deployment whose catalog entry contradicts it is
+    /// not a candidate (§8.18.2).
+    pub family: Option<EndpointFamily>,
 }
 
 /// Controls of the request that narrow routing beyond the group's own policy.
@@ -79,6 +84,9 @@ pub struct RouteRequest<'a> {
     pub region: Option<String>,
     /// Deployments this request already failed on.
     pub excluded: &'a BTreeSet<DeploymentId>,
+    /// The managed resources the request references: only a deployment with an active binding
+    /// of each of them is a candidate (§8.18.7.3).
+    pub resources: &'a ResourceRefSet,
 }
 
 /// The deployment to call. `probe` marks the attempt that holds the probe right of a deployment
@@ -708,4 +716,22 @@ pub fn group_deployments(
         .filter(|view| authorized(snapshot, p, view.row))
         .map(|view| view.enabled(p.org).cloned().collect())
         .unwrap_or_default()
+}
+
+/// The deployment `id` as `org` sees it, enabled or not: the gateway-wide ones and the
+/// organization's own. A resource's copy stays on a deployment that was switched off.
+pub fn deployment_row(snapshot: &Snapshot, org: OrgId, id: DeploymentId) -> Option<&DeploymentRow> {
+    snapshot
+        .global
+        .deployments
+        .iter()
+        .find(|row| row.id == id && row.owner_org.is_none_or(|owner| owner == org))
+        .or_else(|| {
+            snapshot
+                .orgs
+                .get(&org)?
+                .deployments
+                .iter()
+                .find(|row| row.id == id)
+        })
 }

@@ -411,6 +411,8 @@ pub(crate) struct Rig {
     pub(in crate::app) stub_count: Arc<StubCount>,
     pub(in crate::app) stub_responses: Arc<StubResp>,
     pub(in crate::app) responses_repo: PgResponseRepo,
+    pub(in crate::app) resources_repo: Arc<litellm_infra_postgres::resources::PgResourceRepo>,
+    pub(in crate::app) bindings_sealer: Arc<dyn litellm_app::resources::BindingSealer>,
     pub(in crate::app) store_counts: Arc<StoreCounts>,
     pub(in crate::app) cache_slot: Arc<Mutex<Option<CachedResponse>>>,
     pub(in crate::app) cache_reuse: Arc<AtomicBool>,
@@ -608,7 +610,10 @@ impl Rig {
         let store_counts = Arc::new(StoreCounts::default());
         let responses = ResponsesService {
             store: Arc::new(CountingStore {
-                inner: Arc::new(StoredResponses::new(responses_repo.clone(), team_sealer)),
+                inner: Arc::new(StoredResponses::new(
+                    responses_repo.clone(),
+                    Arc::clone(&team_sealer),
+                )),
                 counts: Arc::clone(&store_counts),
             }),
             cfg: ResponsesConfig::default(),
@@ -620,6 +625,19 @@ impl Rig {
                 KeySpace::new(health_redis.prefix()),
             )),
         };
+        let bindings_sealer: Arc<dyn litellm_app::resources::BindingSealer> = team_sealer;
+        let resources_repo = Arc::new(litellm_infra_postgres::resources::PgResourceRepo::new(
+            &stack.pools,
+        ));
+        let resources = Arc::new(litellm_app::resources::ManagedResourceService::new(
+            Arc::clone(&resources_repo) as Arc<dyn litellm_ports::resources::ResourceRepo>,
+            Arc::clone(&bindings_sealer),
+            handle.clone(),
+            clock.clone(),
+            Arc::new(UlidGen),
+            litellm_app::resources::Deleters::default(),
+            litellm_app::resources::ResourcesConfig::default(),
+        ));
         let tokenizers: Tokenizers = BTreeMap::from([
             (
                 "o200k_base",
@@ -674,6 +692,7 @@ impl Rig {
                     .collect(),
             )),
             responses,
+            resources,
             cfg,
             tasks: tokio_util::task::TaskTracker::new(),
         };
@@ -683,6 +702,8 @@ impl Rig {
             svc,
             sealer,
             responses_repo,
+            resources_repo,
+            bindings_sealer,
             store_counts,
             stub_responses,
             stub,

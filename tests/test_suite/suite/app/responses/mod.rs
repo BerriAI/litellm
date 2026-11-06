@@ -407,6 +407,11 @@ pub(super) async fn world_limited(case: &str, rpm: u64) -> World {
         )),
         ..Setup::default()
     };
+    world_setup(case, setup).await
+}
+
+/// A world over the admission stack `setup` describes.
+pub(super) async fn world_setup(case: &str, setup: Setup) -> World {
     let mut rig = Rig::open_full(case, setup, false, Vec::new()).await;
     let group = rig
         .group(MODEL, ModelGroupKind::Exact, GroupPolicy::default())

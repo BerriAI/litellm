@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE managed_resource_bindings SET updated_at = now() - interval '1 hour' WHERE resource_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dcb62d1dc5d0f55c308d2e385dc720a043b405b4b47ccd77fabb5449410c6896"
+}

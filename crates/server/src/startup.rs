@@ -683,6 +683,17 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         registry: BackgroundRegistry::new(ResponsesConfig::default().background.max_executions),
         wake: Arc::new(RedisEventWake::new(redis.clone(), keys.clone())),
     };
+    let resources = Arc::new(litellm_app::resources::ManagedResourceService::new(
+        Arc::new(litellm_infra_postgres::resources::PgResourceRepo::new(
+            pools,
+        )),
+        Arc::clone(&team_sealer) as Arc<dyn litellm_app::resources::BindingSealer>,
+        snapshot.clone(),
+        Arc::clone(&clock),
+        Arc::clone(&ids),
+        litellm_app::resources::Deleters::default(),
+        litellm_app::resources::ResourcesConfig::default(),
+    ));
     let cache = BoundedCache::new(
         ResponseCache::new(
             Arc::new(MemoryCache::new(cfg.cache.l1_capacity_bytes.get())),
@@ -747,6 +758,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         capabilities: Arc::new(capabilities),
         credentials,
         responses,
+        resources,
         cfg: cfg
             .inference
             .inference_config(ESTIMATE_TOKENIZER, PLUGIN_POLICY_VERSION),

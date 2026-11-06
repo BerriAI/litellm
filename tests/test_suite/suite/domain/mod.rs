@@ -17,6 +17,7 @@ mod ids;
 mod keys;
 mod license;
 mod limits;
+mod managed;
 mod models;
 mod money;
 mod net;

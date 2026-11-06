@@ -9,6 +9,7 @@ use litellm_domain::cost::catalog::CatalogEntry;
 use litellm_domain::cost::meter::{InputUnit, Meter, OutputUnit, TokenKind};
 use litellm_domain::cost::price::{Price, When};
 use litellm_domain::ids::{DeploymentId, ModelGroupId, OrgId};
+use litellm_domain::managed::placement::catalog_serves;
 use litellm_domain::money::UnitPrice;
 use litellm_domain::router::health::Admission;
 use litellm_domain::router::policy::Endpoint;
@@ -167,7 +168,9 @@ fn candidate<'a>(
         health: Admission::Admit,
         capacity_ok: true,
         protocols_reachable: target.is_some()
-            && meets(req.controls.needs, row, providers, target.as_ref()),
+            && meets(req.controls.needs, row, providers, target.as_ref())
+            && catalog_admits(req.controls.needs, entry)
+            && req.resources.allows(row.id),
         tags: row.tags.clone(),
         region: row.region.clone(),
         context_window: entry.and_then(|entry| entry.capabilities.max_input_tokens),
@@ -243,6 +246,20 @@ fn unit_cost(entry: &CatalogEntry) -> Option<Decimal> {
         (input, output) => input
             .unwrap_or_default()
             .checked_add(output.unwrap_or_default()),
+    }
+}
+
+/// Whether the catalog entry of the deployment's model contradicts the endpoint family of the
+/// request (§8.18.2). A request without a family, or a model the catalog does not know, is not
+/// refused here.
+fn catalog_admits(needs: DeploymentNeeds, entry: Option<&CatalogEntry>) -> bool {
+    match (needs.family, entry) {
+        (Some(family), Some(entry)) => catalog_serves(
+            entry.capabilities.mode.as_deref(),
+            &entry.capabilities.supported_endpoints,
+            family,
+        ),
+        _ => true,
     }
 }
 

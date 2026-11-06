@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE managed_resource_bindings SET updated_at = now() - interval '12 hours', attempts = $2\n          WHERE resource_id = $1 AND state = 'deleting'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "60472ab7d75a3059606a355f454453cf73e10eb31e240a04ba997b1ba5742013"
+}

@@ -18,6 +18,7 @@ use crate::responses::{
     ParentLock, insert_queued, lock_parent, persist_terminal_in, record_conversation_in,
 };
 use litellm_domain::ids::OperationId;
+use litellm_domain::managed::ManagedId;
 
 /// Runs the admission effects in order; the results are in the same order. `admitted` are the
 /// operations of the batch, the ones a `BindResponse` marks.
@@ -82,9 +83,38 @@ pub(super) async fn settle_effects(
                     .await
                     .map_err(persistence)?;
             }
+            SettleEffect::ActivateResource { op, resource } => {
+                activate_resource(tx, *op, resource, n).await?;
+            }
         }
     }
     Ok(())
+}
+
+/// Activates `resource` when `op` is a live operation (present and not cancelled) and the
+/// resource still is `creating` with at least `min_bindings` active bindings, all in the
+/// settlement transaction. The version check and the state check are the statement's own
+/// predicates, so a concurrent delete or timeout wins or loses atomically.
+async fn activate_resource(
+    tx: &mut Transaction<'static, Postgres>,
+    op: OperationId,
+    resource: &ManagedId,
+    n: &mut Statements,
+) -> Result<(), BillingError> {
+    n.sent();
+    sqlx::query!(
+        "UPDATE managed_resources r SET state = 'active', version = r.version + 1
+          WHERE r.id = $2 AND r.state = 'creating'
+            AND EXISTS (SELECT 1 FROM billing_operations o WHERE o.id = $1 AND o.state <> 'cancelled')
+            AND (SELECT count(*) FROM managed_resource_bindings b
+                  WHERE b.resource_id = r.id AND b.state = 'active') >= r.min_bindings",
+        to_uuid(op.ulid()),
+        resource.as_str()
+    )
+    .execute(&mut **tx)
+    .await
+    .map(drop)
+    .map_err(persistence)
 }
 
 /// One transaction applying `effects` with no operation transition (`BillingRepo::apply_effects`).

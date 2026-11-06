@@ -406,6 +406,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             tags: f.controls.tags.clone(),
             region: f.controls.region.clone(),
             excluded,
+            resources: &f.resources,
         }
     }
 

@@ -2508,6 +2508,7 @@ dependencies = [
 name = "litellm-infra-postgres"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "hex",
  "jiff",
  "litellm-domain",

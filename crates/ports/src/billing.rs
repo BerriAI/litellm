@@ -21,6 +21,7 @@ use litellm_domain::ids::{
 };
 use litellm_domain::limits::account::AccountKey;
 use litellm_domain::limits::{Budget, LimitScope};
+use litellm_domain::managed::ManagedId;
 use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::responses::Viewer;
@@ -149,6 +150,14 @@ pub enum SettleEffect {
     /// Records which credential first served a provider-stored conversation; idempotent, an
     /// existing record is never changed.
     RecordConversation(Box<ConversationRecord>),
+    /// Moves the `creating` managed resource `resource` to `active` when `op` settles, for a
+    /// creation that has a price. A cancelled or missing operation, or a resource that no longer
+    /// is `creating` with enough active bindings, changes nothing, so a creation that was not
+    /// paid for never becomes usable.
+    ActivateResource {
+        op: OperationId,
+        resource: ManagedId,
+    },
 }
 
 /// All operations of one request admitted in one transaction (§8.18.1).

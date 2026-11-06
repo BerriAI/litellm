@@ -33,6 +33,7 @@ use super::{CallEndpoint, MOCK_TEXT};
 use crate::auth::Principal;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
+use crate::resources::ResourceRefSet;
 use crate::responses::background::{BackgroundRun, Registration, ReserveError, SEQ_KEY, Stop};
 use crate::responses::expand::{
     expand_history, find_parent, history_hashes, input_items, viewer_of,
@@ -52,6 +53,8 @@ pub struct Prepared<R> {
     pub continuity: Option<ContinuityDomain>,
     /// What the request needs of the deployment that serves it.
     pub needs: DeploymentNeeds,
+    /// The managed resources the request references, resolved and authorized for the caller.
+    pub resources: ResourceRefSet,
 }
 
 impl<R> Prepared<R> {
@@ -62,6 +65,7 @@ impl<R> Prepared<R> {
             meta: None,
             continuity: None,
             needs: DeploymentNeeds::default(),
+            resources: ResourceRefSet::default(),
         }
     }
 }
@@ -272,6 +276,7 @@ pub(super) async fn prepare_call<A: ApiAuthentication + 'static>(
         meta: Some(meta),
         continuity,
         needs: DeploymentNeeds::default(),
+        resources: ResourceRefSet::default(),
     })
 }
 
@@ -363,6 +368,7 @@ async fn prepare_conversation<A: ApiAuthentication + 'static>(
             conversation_store: true,
             ..DeploymentNeeds::default()
         },
+        resources: ResourceRefSet::default(),
     })
 }
 

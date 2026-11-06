@@ -36,6 +36,7 @@ use crate::config::SnapshotHandle;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
 use crate::plugins::PluginBinding;
+use crate::resources::ManagedResourceService;
 use crate::responses::ResponsesService;
 use crate::router::Router;
 
@@ -219,6 +220,8 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub credentials: Arc<dyn CredentialResolver>,
     /// The stored Responses of the Responses endpoint (§8.15).
     pub responses: ResponsesService,
+    /// The managed resources the endpoints reference and own (§8.18.7).
+    pub resources: Arc<ManagedResourceService>,
     pub cfg: InferenceConfig,
     /// Where the tasks that outlive a request run (the settlement of a stream, a call whose client
     /// left), so that shutdown can wait for them.
