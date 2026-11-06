@@ -38,3 +38,5 @@ bergshamra-keys.workspace = true
 uppsala.workspace = true
 flate2.workspace = true
 pem-rfc7468.workspace = true
+x509-cert.workspace = true
+der.workspace = true

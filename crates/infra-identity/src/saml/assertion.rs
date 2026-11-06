@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use jiff::Timestamp;
 use litellm_domain::identity::login::VerifiedAssertion;
 use litellm_domain::identity::provider::SamlConfig;
-use litellm_ports::identity::{SamlExpectations, SamlRejection};
+use litellm_ports::identity::{SAML_CLOCK_SKEW_S, SamlExpectations, SamlRejection};
 use litellm_ports::sessions::MAX_REPLAY_MS;
 use uppsala::{Document, NodeId, NodeKind};
 
@@ -17,7 +17,7 @@ use super::metadata::{NS_SAML, NS_SAMLP};
 const STATUS_SUCCESS: &str = "urn:oasis:names:tc:SAML:2.0:status:Success";
 const BEARER: &str = "urn:oasis:names:tc:SAML:2.0:cm:bearer";
 const NAMEID_EMAIL: &str = "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress";
-const SKEW_MS: i64 = 60_000;
+const SKEW_MS: i64 = SAML_CLOCK_SKEW_S * 1000;
 const MAX_NAME_ID_BYTES: usize = 512;
 const MAX_ASSERTION_ATTRIBUTES: usize = 128;
 const MAX_VALUES_PER_ATTRIBUTE: usize = 128;
@@ -62,9 +62,7 @@ pub(crate) fn locate(doc: &Document<'_>) -> Result<Located, SamlRejection> {
         [] => return Err(SamlRejection::Structure("missing_assertion")),
         [only] => *only,
         many => {
-            let nested = many
-                .iter()
-                .any(|a| many.iter().any(|b| a != b && doc.ancestors(*a).contains(b)));
+            let nested = many.iter().any(|a| has_assertion_ancestor(doc, *a));
             return Err(SamlRejection::Structure(if nested {
                 "nested_assertion"
             } else {
@@ -78,6 +76,14 @@ pub(crate) fn locate(doc: &Document<'_>) -> Result<Located, SamlRejection> {
         ));
     }
     Ok(Located { root, assertion })
+}
+
+/// Walks the parent chain, which the depth guard keeps short, instead of collecting ancestors.
+fn has_assertion_ancestor(doc: &Document<'_>, node: NodeId) -> bool {
+    std::iter::successors(doc.parent(node), |parent| doc.parent(*parent)).any(|ancestor| {
+        doc.element(ancestor)
+            .is_some_and(|e| e.matches_name_ns(NS_SAML, "Assertion"))
+    })
 }
 
 fn reject_duplicate_ids(doc: &Document<'_>) -> Result<(), SamlRejection> {

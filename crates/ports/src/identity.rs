@@ -1388,18 +1388,19 @@ pub trait InvitationDelivery: Send + Sync {
 /// public half. Loaders build it with [`SpKeypair::validated`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpKeypair {
-    pub key_pem: SecretValue,
-    pub cert_chain_pem: String,
+    key_pem: SecretValue,
+    cert_chain_pem: String,
 }
 
 impl SpKeypair {
-    /// Checks the pair with the same function that vets a keypair written inline, so a key
-    /// resolved from `secret://` is held to the rules of an inline one.
+    /// Checks the pair with the function that vets a keypair written inline, so a key resolved from
+    /// `secret://` is held to the rules of an inline one, and refuses an EC key: the gateway signs
+    /// requests with RSA only (RUSTSEC-2026-0387 on the EC curves of this workspace).
     pub fn validated(
         key_pem: SecretValue,
         cert_chain_pem: String,
     ) -> Result<SpKeypair, litellm_domain::credential::CredentialError> {
-        litellm_domain::credential::validate_keypair_pem(key_pem.expose(), &cert_chain_pem)?;
+        litellm_domain::credential::validate_rsa_keypair_pem(key_pem.expose(), &cert_chain_pem)?;
         Ok(SpKeypair {
             key_pem,
             cert_chain_pem,
@@ -1456,7 +1457,7 @@ pub enum SamlRejection {
     EncryptedAssertionUnsupported,
     #[error("structure: {0}")]
     Structure(&'static str),
-    #[error("algorithm not allowed: {0}")]
+    #[error("algorithm not allowed: {}", display_untrusted(.0))]
     Algorithm(String),
     #[error("signing key is not trusted")]
     UntrustedKey,
@@ -1464,6 +1465,14 @@ pub enum SamlRejection {
     Signature,
     #[error("clock: {0}")]
     Clock(&'static str),
+
+    pub fn key_pem(&self) -> &SecretValue {
+        &self.key_pem
+    }
+
+    pub fn cert_chain_pem(&self) -> &str {
+        &self.cert_chain_pem
+    }
     #[error("audience mismatch")]
     Audience,
     #[error("recipient mismatch")]
@@ -1473,10 +1482,26 @@ pub enum SamlRejection {
     #[error("in-response-to mismatch")]
     InResponseTo,
     #[error("browser binding missing or wrong")]
+/// Clock skew a SAML message is accepted within, in seconds, and the time past its own end that an
+/// assertion is remembered as used.
+pub const SAML_CLOCK_SKEW_S: i64 = 60;
+
+const UNTRUSTED_DISPLAY_BYTES: usize = 128;
+
+/// Text taken from a message before its signature was checked, made safe for a log line: cut to
+/// 128 bytes and shown Debug-escaped.
+pub fn display_untrusted(text: &str) -> String {
+    let cut = (0..=UNTRUSTED_DISPLAY_BYTES.min(text.len()))
+        .rev()
+        .find(|i| text.is_char_boundary(*i))
+        .unwrap_or(0);
+    format!("{:?}", text.get(..cut).unwrap_or_default())
+}
+
     BindingMismatch,
     #[error("unsolicited response not allowed")]
     UnsolicitedNotAllowed,
-    #[error("status not success: {0}")]
+    #[error("status not success: {}", display_untrusted(.0))]
     Status(String),
     #[error("assertion replayed")]
     Replay,
@@ -1526,3 +1551,19 @@ pub trait SamlCredentials: Send + Sync {
         p: &ProviderRow,
     ) -> impl Future<Output = Result<Option<SpKeys>, IdpError>> + Send;
 }
+
+    /// The state of the signing certificates in the provider's metadata at `now`. Verification
+    /// never consults certificate dates (a pinned key outlives its certificate), so this is what a
+    /// provider write refuses an expired certificate with and what logs a nearing expiry.
+    fn check_idp_metadata(
+        &self,
+        cfg: &SamlConfig,
+        now: Timestamp,
+    ) -> Result<IdpMetadataStatus, SamlRejection>;
+}
+
+/// How far the pinned signing certificates of an identity provider are from their end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdpMetadataStatus {
+    pub expired: bool,
+    pub expires_within_30_days: bool,

@@ -38,7 +38,7 @@ use crate::infra_redis::limiter::connect;
 use crate::support::bounded;
 use crate::support::fake_idp::{FakeClient, FakeIdp, FakeUser, Fault, Mint};
 use crate::support::saml_idp::{
-    IDP_ENTITY, IdpKey, SP_ENTITY, Sign, Spec, ec_key, metadata_xml, rsa_key, second_rsa_key,
+    IDP_ENTITY, IdpKey, SP_ENTITY, Sign, Spec, metadata_xml, rsa_key, second_rsa_key,
 };
 use litellm_app::identity::sessions::IssuedSession;
 use litellm_test_suite::redis::kill_client;
@@ -1245,7 +1245,7 @@ async fn saml_end_to_end_with_sp_signed_authn_request() {
     bounded(async {
         let sp_keys = SpKeys {
             current: sp_keypair(second_rsa_key()),
-            next: Some(sp_keypair(ec_key())),
+            next: Some(sp_keypair(rsa_key())),
         };
         let s = SamlRig::with(
             "sso_saml_e2e",
@@ -1281,7 +1281,7 @@ async fn saml_end_to_end_with_sp_signed_authn_request() {
         let metadata = s.sso.saml_metadata(s.provider).await.unwrap();
         assert!(metadata.contains(&second_rsa_key().cert_b64()));
         assert!(
-            metadata.contains(&ec_key().cert_b64()),
+            metadata.contains(&rsa_key().cert_b64()),
             "the rotation certificate is published"
         );
         assert!(metadata.contains("AuthnRequestsSigned=\"true\""));

@@ -115,6 +115,8 @@ sha1 = "0.10"
 bergshamra-dsig = { version = "=0.11.1", default-features = false, features = ["rustcrypto"] }
 bergshamra-keys = { version = "=0.11.1", default-features = false, features = ["rustcrypto"] }
 uppsala = "=0.12.0"
+x509-cert = "=0.2.5"
+der = "0.7"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -4,7 +4,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use litellm_domain::identity::provider::SamlConfig;
-use litellm_ports::identity::{SamlRejection, SpKeypair, SpKeys};
+use litellm_ports::identity::{IdpMetadataStatus, SamlRejection, SpKeypair, SpKeys};
 use uppsala::{Document, NodeId, Parser};
 use url::Url;
 
@@ -108,11 +108,9 @@ fn escape(text: &str) -> String {
 
 /// The leaf certificate of a PEM chain as base64 of its DER.
 fn leaf_base64(pair: &SpKeypair) -> Result<String, SamlRejection> {
-    let start = pair
-        .cert_chain_pem
-        .find(BEGIN)
-        .ok_or(SamlRejection::Configuration)?;
-    let block = &pair.cert_chain_pem[start..];
+    let chain = pair.cert_chain_pem();
+    let start = chain.find(BEGIN).ok_or(SamlRejection::Configuration)?;
+    let block = chain.get(start..).ok_or(SamlRejection::Configuration)?;
     let end = block.find(END).ok_or(SamlRejection::Configuration)? + END.len();
     let pem = block
         .as_bytes()
@@ -153,3 +151,36 @@ pub(crate) fn sp_metadata_xml(
 }
 
 const UNSPECIFIED: &str = "urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified";
+
+const SOON_SECONDS: i64 = 30 * 24 * 3600;
+
+/// Whether any pinned signing certificate of the metadata has ended at `now`, and whether one
+/// ends within 30 days. A certificate that cannot be read is a configuration error.
+pub(crate) fn certificate_status(
+    cfg: &SamlConfig,
+    now: jiff::Timestamp,
+) -> Result<IdpMetadataStatus, SamlRejection> {
+    use der::Decode;
+    let metadata = parse_idp_metadata(&cfg.idp_metadata_xml, &cfg.idp_entity_id)?;
+    let now_s = now.as_second();
+    let mut status = IdpMetadataStatus {
+        expired: false,
+        expires_within_30_days: false,
+    };
+    for der in &metadata.signing_certificates {
+        let certificate =
+            x509_cert::Certificate::from_der(der).map_err(|_| SamlRejection::Configuration)?;
+        let end = i64::try_from(
+            certificate
+                .tbs_certificate
+                .validity
+                .not_after
+                .to_unix_duration()
+                .as_secs(),
+        )
+        .map_err(|_| SamlRejection::Configuration)?;
+        status.expired |= end <= now_s;
+        status.expires_within_30_days |= end > now_s && end - now_s <= SOON_SECONDS;
+    }
+    Ok(status)
+}

@@ -10,7 +10,7 @@ use bergshamra_keys::loader::load_x509_cert_der;
 use bergshamra_keys::{Key, KeysManager};
 use litellm_domain::identity::provider::SamlConfig;
 use litellm_ports::identity::{
-    SamlExpectations, SamlRejection, SamlVerifier, SpKeys, VerifiedSaml,
+    IdpMetadataStatus, SamlExpectations, SamlRejection, SamlVerifier, SpKeys, VerifiedSaml,
 };
 use rsa::pkcs8::DecodePublicKey;
 use rsa::traits::PublicKeyParts;
@@ -19,7 +19,7 @@ use url::Url;
 
 use super::assertion::{self, Located};
 use super::guard::{self, MAX_RESPONSE_BYTES, NS_DS};
-use super::metadata::{parse_idp_metadata, sp_metadata_xml};
+use super::metadata::{certificate_status, parse_idp_metadata, sp_metadata_xml};
 use super::request;
 
 /// Base64 grows its input by a third; whitespace in it is ignored, so this bounds the text before
@@ -86,6 +86,14 @@ impl SamlVerifier for BergshamraSamlVerifier {
         acs: &Url,
     ) -> Result<String, SamlRejection> {
         sp_metadata_xml(cfg, sp_keys, acs)
+    }
+
+    fn check_idp_metadata(
+        &self,
+        cfg: &SamlConfig,
+        now: jiff::Timestamp,
+    ) -> Result<IdpMetadataStatus, SamlRejection> {
+        certificate_status(cfg, now)
     }
 }
 

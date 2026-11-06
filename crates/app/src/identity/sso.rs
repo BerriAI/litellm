@@ -28,8 +28,8 @@ use litellm_domain::license::gate::{Entitlement, entitled};
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::identity::{
     IdentityRepo, IdpError, LoginRepo, OidcClient, OidcCredentials, OidcExchange, ProviderRow,
-    SamlCredentials, SamlExpectations, SamlRejection, SamlVerifier, SpKeys, SsoWebhookClient,
-    VerifiedSaml,
+    SAML_CLOCK_SKEW_S, SamlCredentials, SamlExpectations, SamlRejection, SamlVerifier, SpKeys,
+    SsoWebhookClient, VerifiedSaml,
 };
 use litellm_ports::sessions::{FlowKind, FlowStore, ReplayGuard, SessionStore, SessionStoreError};
 use litellm_util::secret::SecretValue;
@@ -48,9 +48,6 @@ const FLOW_TTL: Duration = Duration::from_secs(600);
 const MAX_STATE_CHARS: usize = 128;
 const MAX_RETURN_TO_CHARS: usize = 2048;
 const DEFAULT_RETURN_TO: &str = "/";
-/// The clock skew an assertion is accepted within; an assertion is remembered as used for that long
-/// past its own end.
-const REPLAY_SKEW_S: i64 = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SsoError {
@@ -348,10 +345,23 @@ where
         let (loaded, cfg) = self.saml_provider(provider)?;
         let keys = self.sp_keys(&loaded.row).await?;
         let acs = self.saml_acs.clone();
-        let (id, url) = self
-            .blocking(move |verifier| verifier.authn_request(&cfg, keys.as_ref(), &acs))
-            .await?
-            .map_err(|rejection| refused(provider, rejection))?;
+        let now = self.sessions.now();
+        let (status, request) = self
+            .blocking(move |verifier| {
+                (
+                    verifier.check_idp_metadata(&cfg, now),
+                    verifier.authn_request(&cfg, keys.as_ref(), &acs),
+                )
+            })
+            .await?;
+        match status {
+            Ok(status) if status.expired || status.expires_within_30_days => {
+                tracing::warn!(event = "saml_idp_certificate_ending", provider = %provider, expired = status.expired);
+            }
+            Ok(_) => {}
+            Err(rejection) => return Err(refused(provider, rejection)),
+        }
+        let (id, url) = request.map_err(|rejection| refused(provider, rejection))?;
         let record = SamlFlowRecord {
             provider: provider.to_string(),
             return_to: return_to.map(str::to_owned),
@@ -459,7 +469,7 @@ where
     ) -> Result<(), SsoError> {
         let until = verified
             .not_on_or_after
-            .checked_add(SignedDuration::from_secs(REPLAY_SKEW_S))
+            .checked_add(SignedDuration::from_secs(SAML_CLOCK_SKEW_S))
             .map_err(unavailable)?;
         let key = format!("{provider}:{}", verified.assertion_id);
         match self.flows.first_use(&key, until).await {
