@@ -307,8 +307,14 @@ impl SentryCore {
         format!("{header}\n{item}\n{payload}\n").into_bytes()
     }
 
-    fn base_event(&self, id: &str, level: &str, message: &str) -> serde_json::Value {
-        json!({
+    fn base_event(
+        &self,
+        id: &str,
+        level: &str,
+        message: &str,
+        extra: Vec<(&str, serde_json::Value)>,
+    ) -> serde_json::Value {
+        let mut event = json!({
             "event_id": id,
             "timestamp": now(),
             "platform": "other",
@@ -318,14 +324,25 @@ impl SentryCore {
             "message": self.sanitizer.clean(message),
             "sdk": {"name": SDK_NAME, "version": SDK_VERSION},
             "breadcrumbs": {"values": self.breadcrumbs()},
-        })
+        });
+        if let serde_json::Value::Object(map) = &mut event {
+            map.extend(
+                extra
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value)),
+            );
+        }
+        event
     }
 
     fn capture(&self, target: &str, fields: EventFields) {
         let id = event_id();
-        let mut event = self.base_event(&id, "error", &fields.message);
-        event["logger"] = json!(target);
-        event["tags"] = json!(fields.tags);
+        let event = self.base_event(
+            &id,
+            "error",
+            &fields.message,
+            vec![("logger", json!(target)), ("tags", json!(fields.tags))],
+        );
         self.queue.offer(self.envelope(&event, &id));
     }
 
@@ -333,19 +350,22 @@ impl SentryCore {
     /// file name.
     pub fn capture_panic(&self, message: &str, location: Option<(&str, u32)>) {
         let id = event_id();
-        let mut event = self.base_event(&id, "fatal", message);
-        event["exception"] = json!({"values": [{
-            "type": "panic",
-            "value": self.sanitizer.clean(message),
-            "mechanism": {"type": "panic", "handled": false},
-        }]});
+        let mut extra = vec![(
+            "exception",
+            json!({"values": [{
+                "type": "panic",
+                "value": self.sanitizer.clean(message),
+                "mechanism": {"type": "panic", "handled": false},
+            }]}),
+        )];
         if let Some((file, line)) = location {
             let name = Path::new(file)
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or_default();
-            event["tags"] = json!({"location": format!("{name}:{line}")});
+            extra.push(("tags", json!({"location": format!("{name}:{line}")})));
         }
+        let event = self.base_event(&id, "fatal", message, extra);
         self.queue.offer(self.envelope(&event, &id));
     }
 }
