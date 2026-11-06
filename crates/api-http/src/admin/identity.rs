@@ -18,7 +18,7 @@ use litellm_app::identity::providers::{
     JwtKeyMappingDraft, JwtKeyMappingPatch, JwtKeyMappingRow, MappingDraft, MappingRow,
     MappingTargetSpec, ProviderDraft, ProviderFlows, ProviderPatch, ProviderRow,
 };
-use litellm_app::identity::scim::{ScimAdminFlows, TokenRequest};
+use litellm_app::identity::scim::{ScimAdminFlows, ScimGroupLink, TokenRequest};
 use litellm_app::identity::sessions::SessionAdminFlows;
 use litellm_domain::authz::{Caller, Role};
 use litellm_domain::identity::login::OrgAuthPolicy;
@@ -540,6 +540,20 @@ where
             delete(revoke_scim_token::<Au, S>),
         )
         .route(
+            "/admin/v1/identity-providers/{id}/scim-tokens/{token_id}/rotate",
+            post(rotate_scim_token::<Au, S>),
+        )
+        .route(
+            "/admin/v1/identity-providers/{id}/scim-group-links",
+            get(list_group_links::<Au, S>).post(create_group_link::<Au, S>),
+        )
+        .route(
+            "/admin/v1/identity-providers/{id}/scim-group-links/{external_group}",
+            get(get_group_link::<Au, S>)
+                .put(update_group_link::<Au, S>)
+                .delete(delete_group_link::<Au, S>),
+        )
+        .route(
             "/admin/v1/identity-providers/{id}/scim-guard",
             get(scim_guard::<Au, S>),
         )
@@ -626,6 +640,118 @@ async fn revoke_scim_token<Au: AdminAuthority, S: ScimAdminFlows>(
     let token: ScimTokenId = path_id(&token)?;
     st.service
         .revoke_token(&caller.actor, provider, token)
+        .await?;
+    Ok(no_content())
+}
+
+async fn rotate_scim_token<Au: AdminAuthority, S: ScimAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    idem: IdempotencyKey,
+    Path((provider, token)): Path<(String, String)>,
+) -> Result<Response, AdminError> {
+    let idem = idem.require()?;
+    let provider: IdentityProviderId = path_id(&provider)?;
+    let token: ScimTokenId = path_id(&token)?;
+    let issued = st
+        .service
+        .rotate_token(&caller.actor, provider, token, idem)
+        .await?;
+    Ok(created(&json!({
+        "id": issued.id,
+        "token": issued.secret.expose(),
+        "prefix": issued.prefix,
+        "expires_at": issued.expires_at.to_string(),
+    })))
+}
+
+fn group_link_json(link: &ScimGroupLink) -> Value {
+    json!({
+        "external_group": link.external_group,
+        "team_id": link.team,
+        "created_by": link.created_by,
+        "created_at": link.created_at.to_string(),
+    })
+}
+
+async fn list_group_links<Au: AdminAuthority, S: ScimAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    page: Page,
+    Path(id): Path<String>,
+) -> Result<Response, AdminError> {
+    let provider: IdentityProviderId = path_id(&id)?;
+    let links = st.service.list_group_links(&caller.actor, provider).await?;
+    Ok(page.reply(links, |link| link.external_group.clone(), group_link_json))
+}
+
+async fn get_group_link<Au: AdminAuthority, S: ScimAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path((provider, external_group)): Path<(String, String)>,
+) -> Result<Response, AdminError> {
+    let provider: IdentityProviderId = path_id(&provider)?;
+    let links = st.service.list_group_links(&caller.actor, provider).await?;
+    links
+        .iter()
+        .find(|link| link.external_group == external_group)
+        .map(|link| ok(&group_link_json(link)))
+        .ok_or_else(AdminError::not_found)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateGroupLinkBody {
+    external_group: String,
+    team_id: TeamId,
+}
+
+async fn create_group_link<Au: AdminAuthority, S: ScimAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let provider: IdentityProviderId = path_id(&id)?;
+    let (parts, body) = req.into_parts();
+    let body: CreateGroupLinkBody = json_body(&parts.headers, body).await?;
+    let link = st
+        .service
+        .create_group_link(&caller.actor, provider, &body.external_group, body.team_id)
+        .await?;
+    Ok(created(&group_link_json(&link)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateGroupLinkBody {
+    team_id: TeamId,
+}
+
+async fn update_group_link<Au: AdminAuthority, S: ScimAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path((provider, external_group)): Path<(String, String)>,
+    req: Request,
+) -> Result<Response, AdminError> {
+    let provider: IdentityProviderId = path_id(&provider)?;
+    let (parts, body) = req.into_parts();
+    let body: UpdateGroupLinkBody = json_body(&parts.headers, body).await?;
+    let link = st
+        .service
+        .update_group_link(&caller.actor, provider, &external_group, body.team_id)
+        .await?;
+    Ok(ok(&group_link_json(&link)))
+}
+
+async fn delete_group_link<Au: AdminAuthority, S: ScimAdminFlows>(
+    State(st): State<Group<Au, S>>,
+    caller: AdminCaller,
+    Path((provider, external_group)): Path<(String, String)>,
+) -> Result<Response, AdminError> {
+    let provider: IdentityProviderId = path_id(&provider)?;
+    st.service
+        .delete_group_link(&caller.actor, provider, &external_group)
         .await?;
     Ok(no_content())
 }

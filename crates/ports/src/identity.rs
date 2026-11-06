@@ -1157,6 +1157,29 @@ pub struct GuardState {
     pub in_window: u64,
 }
 
+/// An administrator's link of an external group to an existing team (§8.21.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimGroupLink {
+    pub external_group: String,
+    pub team: TeamId,
+    pub created_by: String,
+    pub created_at: Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GroupLinkError {
+    #[error("not found")]
+    NotFound,
+    #[error("the external group is already linked")]
+    Duplicate,
+    /// The team does not exist, is deleted or a system team, or lies outside the provider's
+    /// organization.
+    #[error("the team cannot be linked")]
+    TeamNotLinkable,
+    #[error("persistence failed: {0}")]
+    Persistence(String),
+}
+
 /// SCIM provisioning persistence. Every write is one transaction that also audits; a write that
 /// removes people first takes the provider's change-guard row `FOR UPDATE` and asks
 /// `guard_admit`. All reads and writes address only rows of the context's provider.
@@ -1186,6 +1209,36 @@ pub trait ScimRepo: Send + Sync {
         &self,
         provider: IdentityProviderId,
     ) -> impl Future<Output = Result<Vec<ScimTokenMeta>, ScimRepoError>> + Send;
+
+    fn list_group_links(
+        &self,
+        provider: IdentityProviderId,
+    ) -> impl Future<Output = Result<Vec<ScimGroupLink>, ScimRepoError>> + Send;
+
+    /// Links `external_group` to `team`, which must be a live non-system team of the provider's
+    /// organization (any organization for a platform provider).
+    fn create_group_link(
+        &self,
+        audit: &AuditEntry,
+        provider: IdentityProviderId,
+        external_group: &str,
+        team: TeamId,
+    ) -> impl Future<Output = Result<ScimGroupLink, GroupLinkError>> + Send;
+
+    fn update_group_link(
+        &self,
+        audit: &AuditEntry,
+        provider: IdentityProviderId,
+        external_group: &str,
+        team: TeamId,
+    ) -> impl Future<Output = Result<ScimGroupLink, GroupLinkError>> + Send;
+
+    fn delete_group_link(
+        &self,
+        audit: &AuditEntry,
+        provider: IdentityProviderId,
+        external_group: &str,
+    ) -> impl Future<Output = Result<(), GroupLinkError>> + Send;
 
     /// Creates a user managed by the provider. `limit` is counted only for an active user.
     fn create_user(

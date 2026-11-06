@@ -27,9 +27,9 @@ use litellm_domain::state::api_key::{
 use litellm_ports::clock::IdGen;
 use litellm_ports::config::ConfigScope;
 use litellm_ports::identity::{
-    GuardRequest, GuardState, IdentityRepoError, LoginRepoError, NewScimGroup, NewScimToken,
-    NewScimUser, ScimContext, ScimGroupRow, ScimRepo, ScimRepoError, ScimTokenError, ScimTokenMeta,
-    ScimTokenRow, ScimUserRow, scope_of,
+    GroupLinkError, GuardRequest, GuardState, IdentityRepoError, LoginRepoError, NewScimGroup,
+    NewScimToken, NewScimUser, ScimContext, ScimGroupLink, ScimGroupRow, ScimRepo, ScimRepoError,
+    ScimTokenError, ScimTokenMeta, ScimTokenRow, ScimUserRow, scope_of,
 };
 use litellm_ports::license::LimitContext;
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry, CascadeEffects, TenancyError};
@@ -78,6 +78,68 @@ fn db(e: impl std::fmt::Display) -> ScimRepoError {
 
 fn token_db(e: impl std::fmt::Display) -> ScimTokenError {
     ScimTokenError::Persistence(e.to_string())
+}
+
+fn link_db(e: impl std::fmt::Display) -> GroupLinkError {
+    GroupLinkError::Persistence(e.to_string())
+}
+
+fn link_scim(e: ScimRepoError) -> GroupLinkError {
+    match e {
+        ScimRepoError::NotFound => GroupLinkError::NotFound,
+        other => GroupLinkError::Persistence(other.to_string()),
+    }
+}
+
+/// `team` must be a live non-system team, of `owner`'s organization when the provider has one.
+async fn linkable_team(
+    conn: &mut PgConnection,
+    team: TeamId,
+    owner: Option<Uuid>,
+) -> Result<(), GroupLinkError> {
+    sqlx::query_scalar!(
+        "SELECT id FROM teams
+          WHERE id = $1 AND deleted_at IS NULL AND NOT is_system
+            AND ($2::uuid IS NULL OR org_id = $2)",
+        to_uuid(team.ulid()),
+        owner
+    )
+    .fetch_optional(conn)
+    .await
+    .map_err(link_db)?
+    .map(drop)
+    .ok_or(GroupLinkError::TeamNotLinkable)
+}
+
+struct LinkChange<'a> {
+    action: &'static str,
+    provider: IdentityProviderId,
+    external_group: &'a str,
+    team: TeamId,
+    owner: Option<Uuid>,
+}
+
+async fn audit_link(
+    conn: &mut PgConnection,
+    audit: &AuditEntry,
+    change: &LinkChange<'_>,
+) -> Result<(), GroupLinkError> {
+    let details = json!({
+        "provider": change.provider.to_string(),
+        "external_group": change.external_group,
+        "team": change.team.to_string(),
+    });
+    audit_scim(
+        conn,
+        audit,
+        change.action,
+        "scim_group_link",
+        format!("{}:{}", change.provider, change.external_group),
+        change.owner.map(org_id),
+        &details,
+    )
+    .await
+    .map_err(link_scim)
 }
 
 /// Unique violations are `Uniqueness`; everything else is a persistence failure.
@@ -1406,6 +1468,146 @@ impl ScimRepo for PgScimRepo {
             })
         })
         .collect()
+    }
+
+    async fn list_group_links(
+        &self,
+        provider: IdentityProviderId,
+    ) -> Result<Vec<ScimGroupLink>, ScimRepoError> {
+        sqlx::query!(
+            r#"SELECT external_group, team_id, created_by,
+                      (extract(epoch from created_at) * 1000000)::bigint AS "created_us!"
+                 FROM scim_group_links WHERE provider_id = $1 ORDER BY external_group"#,
+            to_uuid(provider.ulid())
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?
+        .into_iter()
+        .map(|r| {
+            Ok(ScimGroupLink {
+                external_group: r.external_group,
+                team: team_id(r.team_id),
+                created_by: r.created_by,
+                created_at: micros(r.created_us)?,
+            })
+        })
+        .collect()
+    }
+
+    async fn create_group_link(
+        &self,
+        audit: &AuditEntry,
+        provider: IdentityProviderId,
+        external_group: &str,
+        team: TeamId,
+    ) -> Result<ScimGroupLink, GroupLinkError> {
+        let mut tx = self.pool.begin().await.map_err(link_db)?;
+        let owner = lock_provider(&mut tx, to_uuid(provider.ulid()))
+            .await
+            .map_err(link_scim)?;
+        linkable_team(&mut tx, team, owner).await?;
+        let created = sqlx::query_scalar!(
+            r#"INSERT INTO scim_group_links (provider_id, external_group, team_id, created_by)
+               VALUES ($1, $2, $3, $4)
+               ON CONFLICT DO NOTHING
+               RETURNING (extract(epoch from created_at) * 1000000)::bigint AS "created_us!""#,
+            to_uuid(provider.ulid()),
+            external_group,
+            to_uuid(team.ulid()),
+            audit.actor_id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(link_db)?
+        .ok_or(GroupLinkError::Duplicate)?;
+        let change = LinkChange {
+            action: "scim.group_link.create",
+            provider,
+            external_group,
+            team,
+            owner,
+        };
+        audit_link(&mut tx, audit, &change).await?;
+        tx.commit().await.map_err(link_db)?;
+        Ok(ScimGroupLink {
+            external_group: external_group.to_owned(),
+            team,
+            created_by: audit.actor_id.clone(),
+            created_at: micros(created).map_err(link_scim)?,
+        })
+    }
+
+    async fn update_group_link(
+        &self,
+        audit: &AuditEntry,
+        provider: IdentityProviderId,
+        external_group: &str,
+        team: TeamId,
+    ) -> Result<ScimGroupLink, GroupLinkError> {
+        let mut tx = self.pool.begin().await.map_err(link_db)?;
+        let owner = lock_provider(&mut tx, to_uuid(provider.ulid()))
+            .await
+            .map_err(link_scim)?;
+        linkable_team(&mut tx, team, owner).await?;
+        let row = sqlx::query!(
+            r#"UPDATE scim_group_links SET team_id = $3
+                WHERE provider_id = $1 AND external_group = $2
+            RETURNING created_by, (extract(epoch from created_at) * 1000000)::bigint AS "created_us!""#,
+            to_uuid(provider.ulid()),
+            external_group,
+            to_uuid(team.ulid())
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(link_db)?
+        .ok_or(GroupLinkError::NotFound)?;
+        let change = LinkChange {
+            action: "scim.group_link.update",
+            provider,
+            external_group,
+            team,
+            owner,
+        };
+        audit_link(&mut tx, audit, &change).await?;
+        tx.commit().await.map_err(link_db)?;
+        Ok(ScimGroupLink {
+            external_group: external_group.to_owned(),
+            team,
+            created_by: row.created_by,
+            created_at: micros(row.created_us).map_err(link_scim)?,
+        })
+    }
+
+    async fn delete_group_link(
+        &self,
+        audit: &AuditEntry,
+        provider: IdentityProviderId,
+        external_group: &str,
+    ) -> Result<(), GroupLinkError> {
+        let mut tx = self.pool.begin().await.map_err(link_db)?;
+        let owner = lock_provider(&mut tx, to_uuid(provider.ulid()))
+            .await
+            .map_err(link_scim)?;
+        let team = sqlx::query_scalar!(
+            "DELETE FROM scim_group_links WHERE provider_id = $1 AND external_group = $2
+          RETURNING team_id",
+            to_uuid(provider.ulid()),
+            external_group
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(link_db)?
+        .ok_or(GroupLinkError::NotFound)?;
+        let change = LinkChange {
+            action: "scim.group_link.delete",
+            provider,
+            external_group,
+            team: team_id(team),
+            owner,
+        };
+        audit_link(&mut tx, audit, &change).await?;
+        tx.commit().await.map_err(link_db)
     }
 
     async fn create_user(
