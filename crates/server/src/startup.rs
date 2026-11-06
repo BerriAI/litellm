@@ -99,6 +99,7 @@ use litellm_ports::health::HealthStore;
 use litellm_ports::ops::{InstanceHeartbeat, InstanceRegistry, RegistryError, Role};
 use litellm_ports::provider::{PriceLookup, ProviderRegistry};
 use litellm_ports::secrets::KekId;
+use litellm_ports::telemetry::NoopServiceMetrics;
 use litellm_ports::secrets::{KekStore, SecretResolver};
 use litellm_ports::tokenizer::Tokenizer;
 use litellm_util::secret::SecretValue;
@@ -728,6 +729,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         tokenizers: Arc::new(tokenizers()?),
         sealer: Arc::new(sealer),
         metrics: Arc::new(metrics),
+        service_metrics: Arc::new(NoopServiceMetrics),
         clock: Arc::clone(&clock),
         ids,
         rng,

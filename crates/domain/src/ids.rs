@@ -140,6 +140,7 @@ define_ulid_id!(
     EventId,
     CatalogVersionId,
     InstanceId,
+    IntegrationId,
     EndUserId,
     ChannelId,
     MembershipId,

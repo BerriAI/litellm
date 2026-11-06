@@ -3,6 +3,10 @@
 
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
+use litellm_domain::alerting::{AlertType, Level};
+use litellm_domain::guardrails::Mode;
+use litellm_domain::guardrails::failure::GuardrailStatus;
 use litellm_domain::ids::OrgId;
 use rust_decimal::Decimal;
 
@@ -87,4 +91,154 @@ pub trait Metrics: Send + Sync {
     fn control_rejected(&self, control: &str);
 
     fn cache(&self, l: &RequestLabels, hit: bool);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryOutcome {
+    Delivered,
+    Retryable,
+    PermanentBatch,
+    PermanentEvent,
+    CircuitOpen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Suppressed {
+    Silenced,
+    Deduplicated,
+    RateLimited,
+    BelowMinLevel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptOutcome {
+    Success,
+    Failure,
+}
+
+/// The labels of a per-deployment metric. `org` is the owner of an organization-private
+/// deployment (`None` for a global one); the registry folds a private one into `org_private`
+/// unless the organization is whitelisted, as it does for [`RequestLabels`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeploymentLabel {
+    pub org: Option<OrgId>,
+    pub model_group: String,
+    pub provider: String,
+    pub deployment: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GaugeSample {
+    pub name: &'static str,
+    pub labels: Vec<(&'static str, String)>,
+    pub value: f64,
+}
+
+/// Integration, guardrail, alert and routing-health metrics (plan D1). Kept apart from
+/// [`Metrics`] so the request hot path and its implementers do not change. Every `kind` and
+/// `driver` comes from a closed set (a generated enum's `name()`), never free text.
+pub trait ServiceMetrics: Send + Sync {
+    fn integration_delivery(&self, kind: &'static str, outcome: DeliveryOutcome);
+
+    fn integration_lag(&self, kind: &'static str, lag: Duration);
+
+    fn integration_dlq(&self, kind: &'static str);
+
+    fn guardrail(&self, driver: &'static str, mode: Mode, status: GuardrailStatus, took: Duration);
+
+    fn alert_sent(&self, t: AlertType, level: Level);
+
+    fn alert_suppressed(&self, t: AlertType, why: Suppressed);
+
+    fn outbox_depth(&self, depth: u64);
+
+    fn deployment_cooldown_opened(&self, provider: &str);
+
+    fn deployment_attempt(&self, deployment: &DeploymentLabel, outcome: AttemptOutcome);
+
+    fn fallback_outcome(&self, ok: bool);
+
+    fn k8s_pods(&self, deployment: &str, pods: u32);
+
+    fn k8s_dns_error(&self);
+
+    fn upstream_failure(&self, l: &RequestLabels, status_class: StatusClass);
+
+    fn latency_per_output_token(&self, deployment: &DeploymentLabel, per_token: Duration);
+
+    fn zero_cost_request(&self, provider: &str);
+
+    fn ratelimit_rejected(&self, scope_type: &'static str);
+
+    fn dependency_latency(&self, dependency: &'static str, took: Duration);
+
+    fn overhead_with_guardrails(&self, l: &RequestLabels, took: Duration);
+
+    fn media_units(&self, kind: &'static str, provider: &str, units: u64);
+
+    fn oversize_input(&self, driver: &'static str);
+
+    fn metric_series_folded(&self, metric: &'static str);
+}
+
+/// Discards every sample: the [`ServiceMetrics`] of a process whose registry does not yet
+/// implement the family.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopServiceMetrics;
+
+impl ServiceMetrics for NoopServiceMetrics {
+    fn integration_delivery(&self, _kind: &'static str, _outcome: DeliveryOutcome) {}
+
+    fn integration_lag(&self, _kind: &'static str, _lag: Duration) {}
+
+    fn integration_dlq(&self, _kind: &'static str) {}
+
+    fn guardrail(
+        &self,
+        _driver: &'static str,
+        _mode: Mode,
+        _status: GuardrailStatus,
+        _took: Duration,
+    ) {
+    }
+
+    fn alert_sent(&self, _t: AlertType, _level: Level) {}
+
+    fn alert_suppressed(&self, _t: AlertType, _why: Suppressed) {}
+
+    fn outbox_depth(&self, _depth: u64) {}
+
+    fn deployment_cooldown_opened(&self, _provider: &str) {}
+
+    fn deployment_attempt(&self, _deployment: &DeploymentLabel, _outcome: AttemptOutcome) {}
+
+    fn fallback_outcome(&self, _ok: bool) {}
+
+    fn k8s_pods(&self, _deployment: &str, _pods: u32) {}
+
+    fn k8s_dns_error(&self) {}
+
+    fn upstream_failure(&self, _l: &RequestLabels, _status_class: StatusClass) {}
+
+    fn latency_per_output_token(&self, _deployment: &DeploymentLabel, _per_token: Duration) {}
+
+    fn zero_cost_request(&self, _provider: &str) {}
+
+    fn ratelimit_rejected(&self, _scope_type: &'static str) {}
+
+    fn dependency_latency(&self, _dependency: &'static str, _took: Duration) {}
+
+    fn overhead_with_guardrails(&self, _l: &RequestLabels, _took: Duration) {}
+
+    fn media_units(&self, _kind: &'static str, _provider: &str, _units: u64) {}
+
+    fn oversize_input(&self, _driver: &'static str) {}
+
+    fn metric_series_folded(&self, _metric: &'static str) {}
+}
+
+/// A gauge family read at scrape time (e.g. deployment state from routing health), so it
+/// reflects now rather than the last write. The registry calls it with a 2 s timeout.
+pub trait ScrapeSource: Send + Sync {
+    fn collect(&self) -> BoxFuture<'_, Vec<GaugeSample>>;
 }

@@ -55,6 +55,7 @@ use litellm_ports::config::{ConfigScope, DeploymentRow};
 use litellm_ports::health::{HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage};
 use litellm_ports::provider::{ProviderRegistry, ResolvedCredentials};
 use litellm_ports::secrets::KekId;
+use litellm_ports::telemetry::NoopServiceMetrics;
 use litellm_test_suite::redis::TestRedis;
 use litellm_test_suite::tenant::{GroupPolicy, ModelFixture};
 use litellm_util::secret::SecretValue;
@@ -606,6 +607,7 @@ impl Rig {
             tokenizers: Arc::new(tokenizers),
             sealer: Arc::clone(&sealer) as Arc<_>,
             metrics: metrics.clone(),
+            service_metrics: Arc::new(NoopServiceMetrics),
             clock,
             ids: Arc::new(UlidGen),
             rng: Arc::new(Zero),
