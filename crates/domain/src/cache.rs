@@ -2,6 +2,7 @@
 //! JSONB (D27).
 
 use std::num::NonZeroU32;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -33,4 +34,22 @@ impl CachePolicy {
     pub fn ttl(&self) -> Option<NonZeroU32> {
         self.enabled.then_some(self.ttl_s)
     }
+}
+
+/// How long the organization and the team allow request data to be kept; `None` is no limit.
+/// The data source is P9's retention fields (plan Task 45b, E-T45-1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RetentionLimits {
+    pub org: Option<Duration>,
+    pub team: Option<Duration>,
+}
+
+/// The lifetime of a cache entry written under `limits` (§8.5): the shortest of the configured
+/// TTL and the retention limits. A zero lifetime means nothing is written, `None`.
+pub fn cache_ttl(configured: Duration, limits: &RetentionLimits) -> Option<Duration> {
+    let kept = [limits.org, limits.team]
+        .into_iter()
+        .flatten()
+        .fold(configured, Duration::min);
+    (!kept.is_zero()).then_some(kept)
 }

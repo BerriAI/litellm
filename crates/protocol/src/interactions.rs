@@ -137,9 +137,36 @@ pub struct Usage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_reasoning_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_thought_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub total_tool_use_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_tokens: Option<u64>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// The create request under its design name (§8.18.3).
+pub type CreateRequest = Request;
+
+/// The interaction resource under its design name (§8.18.3).
+pub type Interaction = Response;
+
+/// A streamed interaction event, named by `event_type` (`interaction.created`,
+/// `interaction.status_update`, `step.start`, `step.delta`, `step.stop`,
+/// `interaction.completed`, `error`). Names added later pass through unchanged.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StreamEvent {
+    #[serde(rename = "event_type")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interaction_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
     #[serde(flatten)]
     pub extra: Extra,
 }

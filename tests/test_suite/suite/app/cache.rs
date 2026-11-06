@@ -9,20 +9,21 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use futures_util::future::BoxFuture;
 use litellm_app::auth::Principal;
 use litellm_app::billing::Pricing;
 use litellm_app::billing::settle_item_cache_hit;
 use litellm_app::cache::key::cache_key;
 use litellm_app::cache::{
     Bypass, CacheControls, CacheDecision, CacheProvenance, CacheRequest, CachedResponse,
-    KeyedControls, MissReason, ResponseCache,
+    KeyedControls, MissReason, ResponseCache, RetentionNotRecorded,
 };
 use litellm_app::secrets::TeamSealer;
 use litellm_domain::admission::scopes::AllowedModels;
 use litellm_domain::billing::{BillingOpState, SettlementBasis};
-use litellm_domain::cache::CachePolicy;
+use litellm_domain::cache::{CachePolicy, RetentionLimits, cache_ttl};
 use litellm_domain::cost::apply::PricingContext;
-use litellm_domain::ids::{DeploymentId, InstanceId, ModelGroupId, TeamId};
+use litellm_domain::ids::{DeploymentId, InstanceId, ModelGroupId, OrgId, TeamId};
 use litellm_domain::limits::ScopeKind;
 use litellm_domain::money::Money;
 use litellm_domain::router::policy::RoutingPolicy;
@@ -36,7 +37,7 @@ use litellm_infra_postgres::team_deks::PgTeamDekRepo;
 use litellm_infra_redis::{KeySpace, RedisCache};
 use litellm_infra_secrets::KeyRing;
 use litellm_ports::billing::{BillingError, BillingRepo, SettleOutcome};
-use litellm_ports::cache::{CacheEntry, CacheKey, CacheStore};
+use litellm_ports::cache::{CacheEntry, CacheKey, CacheStore, RetentionError, RetentionSource};
 use litellm_ports::provider::Protocol;
 use litellm_ports::secrets::{KekId, KekState, KekStore, RewrapPhase};
 use litellm_test_suite::pg::{TestDb, test_pool_sizes};
@@ -130,7 +131,7 @@ impl Rig {
     }
 
     async fn cache(&self, world: &World) -> TestCache {
-        self.build(world, Arc::clone(&self.l1)).await
+        self.cache_with(world, Arc::new(RetentionNotRecorded)).await
     }
 
     /// A cache with the same L2 and an empty L1, as another instance would have.
@@ -140,10 +141,23 @@ impl Rig {
 
     async fn cold_cache_with_l1(&self, world: &World) -> (TestCache, Arc<MemoryCache>) {
         let l1 = Arc::new(MemoryCache::new(1 << 20));
-        (self.build(world, Arc::clone(&l1)).await, l1)
+        (
+            self.build(world, Arc::clone(&l1), Arc::new(RetentionNotRecorded))
+                .await,
+            l1,
+        )
     }
 
-    async fn build(&self, world: &World, l1: Arc<MemoryCache>) -> TestCache {
+    async fn cache_with(&self, world: &World, retention: Arc<dyn RetentionSource>) -> TestCache {
+        self.build(world, Arc::clone(&self.l1), retention).await
+    }
+
+    async fn build(
+        &self,
+        world: &World,
+        l1: Arc<MemoryCache>,
+        retention: Arc<dyn RetentionSource>,
+    ) -> TestCache {
         let snapshot = world.publish().await;
         let ring =
             KeyRing::from_material(kek_id(), SecretValue::new(self.material.clone())).unwrap();
@@ -160,6 +174,7 @@ impl Rig {
             Arc::new(sealer),
             snapshot,
             self.clock.clone(),
+            retention,
         )
     }
 
@@ -1195,4 +1210,237 @@ fn every_protocol_and_body_shape_has_its_own_key() {
         .map(|shape| cache_key(team, &request(group, shape)).digest)
         .collect();
     assert_eq!(keyed.len(), shapes.len());
+}
+
+fn limits(org: Option<u64>, team: Option<u64>) -> RetentionLimits {
+    RetentionLimits {
+        org: org.map(Duration::from_secs),
+        team: team.map(Duration::from_secs),
+    }
+}
+
+struct Retention {
+    limits: Result<RetentionLimits, RetentionError>,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl Retention {
+    fn of(limits: Result<RetentionLimits, RetentionError>) -> Arc<Retention> {
+        Arc::new(Retention {
+            limits,
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl RetentionSource for Retention {
+    fn limits<'a>(
+        &'a self,
+        _org: OrgId,
+        _team: TeamId,
+    ) -> BoxFuture<'a, Result<RetentionLimits, RetentionError>> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let limits = self.limits.clone();
+        Box::pin(async move { limits })
+    }
+}
+
+struct NeverAsked;
+
+impl RetentionSource for NeverAsked {
+    fn limits<'a>(
+        &'a self,
+        _org: OrgId,
+        _team: TeamId,
+    ) -> BoxFuture<'a, Result<RetentionLimits, RetentionError>> {
+        panic!("the read path must not ask for retention limits")
+    }
+}
+
+#[test]
+fn the_cache_ttl_is_the_shortest_of_the_configured_ttl_and_the_retention_limits() {
+    let configured = Duration::from_secs(600);
+    let ttl = |org, team| cache_ttl(configured, &limits(org, team));
+    assert_eq!(
+        ttl(None, None),
+        Some(configured),
+        "no limit does not narrow"
+    );
+    assert_eq!(ttl(Some(300), None), Some(Duration::from_secs(300)));
+    assert_eq!(ttl(None, Some(200)), Some(Duration::from_secs(200)));
+    assert_eq!(ttl(Some(300), Some(100)), Some(Duration::from_secs(100)));
+    assert_eq!(ttl(Some(100), Some(300)), Some(Duration::from_secs(100)));
+    assert_eq!(
+        ttl(Some(900), Some(800)),
+        Some(configured),
+        "a longer limit does not widen"
+    );
+    assert_eq!(ttl(Some(0), None), None, "zero retention is no cache");
+    assert_eq!(ttl(None, Some(0)), None);
+    assert_eq!(ttl(Some(300), Some(0)), None);
+    assert_eq!(cache_ttl(Duration::ZERO, &RetentionLimits::default()), None);
+    let unbounded = RetentionLimits {
+        org: Some(Duration::MAX),
+        team: Some(Duration::MAX),
+    };
+    assert_eq!(cache_ttl(configured, &unbounded), Some(configured));
+    assert_eq!(
+        cache_ttl(Duration::MAX, &limits(None, Some(5))),
+        Some(Duration::from_secs(5))
+    );
+}
+
+#[tokio::test]
+async fn retention_limits_shorten_the_entry_and_leave_other_entries_alone() {
+    bounded(async {
+        let rig = Rig::open("cache_retention_ttl").await;
+        let mut world = rig.world();
+        let (group, deployment) = caching_group(&mut world, "gpt");
+        let p = world.principal();
+        let stored = answer(group, group, deployment, &[group]);
+        let default = CacheControls::default();
+        let secs = |n: u32| NonZeroU32::new(n);
+        let ttl_ms = |source: Result<RetentionLimits, RetentionError>,
+                      controls: CacheControls,
+                      text: &'static str| {
+            let (rig, world, p, stored) = (&rig, &world, &p, &stored);
+            async move {
+                let cache = rig.cache_with(world, Retention::of(source)).await;
+                let body = prompt(text);
+                let req = request(group, &body);
+                put(&cache, p, &req, &controls, stored).await;
+                rig.pttl_ms(&key_of(rig.team_a, &req)).await
+            }
+        };
+
+        let org = ttl_ms(Ok(limits(Some(120), None)), default, "org").await;
+        assert!((110_000..=120_000).contains(&org), "{org}");
+        let team = ttl_ms(Ok(limits(Some(120), Some(60))), default, "team").await;
+        assert!((50_000..=60_000).contains(&team), "{team}");
+        let unlimited = ttl_ms(Ok(limits(None, None)), default, "none").await;
+        assert!((590_000..=600_000).contains(&unlimited), "{unlimited}");
+        let longer = ttl_ms(Ok(limits(Some(900), Some(900))), default, "longer").await;
+        assert!((590_000..=600_000).contains(&longer), "{longer}");
+        let shorter_request = CacheControls {
+            ttl: secs(30),
+            ..default
+        };
+        let own = ttl_ms(Ok(limits(Some(120), None)), shorter_request, "own").await;
+        assert!((20_000..=30_000).contains(&own), "{own}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_retention_of_zero_or_unreadable_retention_writes_nothing() {
+    bounded(async {
+        let rig = Rig::open("cache_retention_zero").await;
+        let mut world = rig.world();
+        let (group, deployment) = caching_group(&mut world, "gpt");
+        let p = world.principal();
+        let stored = answer(group, group, deployment, &[group]);
+        let controls = CacheControls::default();
+        let sources = [
+            ("org zero", Ok(limits(Some(0), None))),
+            ("team zero", Ok(limits(Some(300), Some(0)))),
+            (
+                "below a second",
+                Ok(RetentionLimits {
+                    org: Some(Duration::from_millis(900)),
+                    team: None,
+                }),
+            ),
+            ("unreadable", Err(RetentionError::Unavailable)),
+        ];
+        for (text, source) in sources {
+            let source = Retention::of(source);
+            let cache = rig
+                .cache_with(&world, Arc::clone(&source) as Arc<dyn RetentionSource>)
+                .await;
+            let body = prompt(text);
+            let req = request(group, &body);
+            let key = key_of(rig.team_a, &req);
+            put(&cache, &p, &req, &controls, &stored).await;
+            assert_eq!(source.asked(), 1, "{text}");
+            assert!(rig.raw_value(&key).await.is_none(), "{text}: L2");
+            assert!(rig.l1.get(&key).await.unwrap().is_none(), "{text}: L1");
+            assert_eq!(
+                miss(&cache.lookup(&p, &req, &controls).await),
+                Some(MissReason::NotFound),
+                "{text}"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_read_path_never_asks_for_retention_limits() {
+    bounded(async {
+        let rig = Rig::open("cache_retention_read").await;
+        let mut world = rig.world();
+        let (group, deployment) = caching_group(&mut world, "gpt");
+        let p = world.principal();
+        let stored = answer(group, group, deployment, &[group]);
+        let controls = CacheControls::default();
+        let body = prompt("read only");
+        let req = request(group, &body);
+        let writer = rig
+            .cache_with(&world, Retention::of(Ok(limits(Some(120), None))))
+            .await;
+        put(&writer, &p, &req, &controls, &stored).await;
+
+        let reader = rig
+            .build(
+                &world,
+                Arc::new(MemoryCache::new(1 << 20)),
+                Arc::new(NeverAsked),
+            )
+            .await;
+        assert!(matches!(
+            reader.lookup(&p, &req, &controls).await,
+            CacheDecision::Hit { .. }
+        ));
+        let absent = prompt("absent");
+        assert_eq!(
+            miss(&reader.lookup(&p, &request(group, &absent), &controls).await),
+            Some(MissReason::NotFound)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_unfinished_response_is_dropped_before_retention_is_consulted() {
+    bounded(async {
+        let rig = Rig::open("cache_retention_unfinished").await;
+        let mut world = rig.world();
+        let (group, deployment) = caching_group(&mut world, "gpt");
+        let p = world.principal();
+        let source = Retention::of(Ok(RetentionLimits::default()));
+        let cache = rig
+            .cache_with(&world, Arc::clone(&source) as Arc<dyn RetentionSource>)
+            .await;
+        let unfinished = CachedResponse {
+            complete: false,
+            ..answer(group, group, deployment, &[group])
+        };
+        let body = prompt("continued stream");
+        let req = request(group, &body);
+        put(&cache, &p, &req, &CacheControls::default(), &unfinished).await;
+        assert_eq!(source.asked(), 0);
+        assert!(rig.raw_value(&key_of(rig.team_a, &req)).await.is_none());
+        assert!(
+            rig.l1
+                .get(&key_of(rig.team_a, &req))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    })
+    .await;
 }

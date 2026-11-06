@@ -123,7 +123,7 @@ pub(crate) fn completed(usage: &Usage) -> CallEnd {
 /// How a failed attempt ends (§8.7.1): a request that never left is not invoked; a status the adapter
 /// contract declares as not billed is proven zero; any other outcome after the send (a 5xx, a
 /// timeout, a reset) cannot prove that nothing was generated and settles as unknown.
-pub(super) fn failed(error: &UpstreamError, proven_zero: &BTreeSet<u16>) -> CallEnd {
+pub(crate) fn failed(error: &UpstreamError, proven_zero: &BTreeSet<u16>) -> CallEnd {
     match (error.sent, error.status) {
         (false, _) => CallEnd::NotInvoked,
         (true, status) => CallEnd::ErrorBeforeCommit {

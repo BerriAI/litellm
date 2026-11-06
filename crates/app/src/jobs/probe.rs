@@ -11,11 +11,17 @@
 //! `AdmissionService`, which is the admission of a key's request: a probe holds no key or team
 //! principal and must not take a tenant's rate limit or concurrency permit.
 //!
-//! A probe never leaves anything open. Everything it needs (adapter, credentials, cost bound,
-//! system team) is gathered before the probe right is taken, so a probe that cannot be billed is
-//! not sent and does not hold the right. A probe that fails upstream settles as `ProvenZero`: the
-//! call is one token, and an uncertain operation would count toward the deployment's backlog and
-//! block the tenants that use it (D9).
+//! A probe holds the probe right only while it is being sent. Everything it needs (adapter,
+//! credentials, cost bound, system team) is gathered and its operation admitted and dispatched
+//! before the right is taken, so a probe that cannot be prepared or billed is not sent, takes no
+//! right and reports nothing; a group whose probe cannot be prepared is tried again after its
+//! interval, with one WARN. A probe settles by the rule of every call (§8.7.1, `failed`): a call
+//! that never left, or a status the adapter declares as not billed, settles as proven zero. Any
+//! other failure after the send settles on `PartialEvidence` at the one-token estimate of the
+//! probe (E-T32-2): a probe is never left `uncertain`, since an uncertain operation does not
+//! expire and a failing upstream would otherwise fill the deployment backlog (D9) and block
+//! tenants. A deployment whose probe operation could not be settled is not probed again by this
+//! leader. An error after the operation is open settles it as not invoked before it returns.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,12 +30,13 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::billing::{
-    CallEnd, ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin,
+    CallEnd, ChargePolicy, OperationRole, PartialEvidence, PartialReason, SafetyFactor,
+    SettlementContract, Slot, UsageOrigin,
 };
 use litellm_domain::cost::apply::PricingContext;
 use litellm_domain::cost::bound::UpperBound;
 use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
-use litellm_domain::ids::{InstanceId, ModelGroupId, OperationId, RequestId};
+use litellm_domain::ids::{DeploymentId, InstanceId, ModelGroupId, OperationId, RequestId};
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::router::cooldown::{FailureClass, MinuteStats, counts_toward_failure_rate};
 use litellm_domain::router::health::HealthState;
@@ -54,10 +61,10 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::{Job, RunFailure, Schedule, Target, targets};
-use crate::billing::{Pricing, settle_item_for_end};
+use crate::billing::{Pricing, settle_item_for_end, settle_item_partial};
 use crate::catalog::lookup;
 use crate::config::{Snapshot, SnapshotHandle};
-use crate::inference::{CredentialResolver, completed};
+use crate::inference::{CredentialResolver, completed, failed};
 
 const ACTIVE_PROBE: JobName = JobName("active_probe");
 const EVENT: &str = "active_probe_failed";
@@ -70,6 +77,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const PROBE_RIGHT_TTL: Duration = Duration::from_secs(120);
 const PROBE_PROMPT: &str = "ping";
 const PROBE_MAX_TOKENS: u64 = 1;
+/// What the prompt of a probe is estimated at when a failed probe settles.
+const PROBE_PROMPT_TOKENS: u64 = 1;
 
 /// The services a probe uses.
 pub struct ProbeServices<B, T> {
@@ -90,6 +99,7 @@ pub struct ProbeServices<B, T> {
 pub struct ActiveProbe<B, T> {
     services: ProbeServices<B, T>,
     last: Mutex<HashMap<ModelGroupId, jiff::Timestamp>>,
+    unsettled: Mutex<BTreeSet<DeploymentId>>,
 }
 
 impl<B, T> ActiveProbe<B, T> {
@@ -97,7 +107,23 @@ impl<B, T> ActiveProbe<B, T> {
         ActiveProbe {
             services,
             last: Mutex::new(HashMap::new()),
+            unsettled: Mutex::new(BTreeSet::new()),
         }
+    }
+
+    /// Records that the probe operation of `deployment` could not be settled.
+    fn mark_unsettled(&self, deployment: DeploymentId) {
+        self.unsettled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(deployment);
+    }
+
+    fn is_unsettled(&self, deployment: DeploymentId) -> bool {
+        self.unsettled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&deployment)
     }
 
     /// Records that a probe of `group` was made at `now`.
@@ -252,21 +278,23 @@ struct Prepared {
     bound: UpperBound,
     team: SystemTeam,
     credentials: ResolvedCredentials,
+    /// The statuses the adapter's contract declares as not billed (§8.7.1).
+    proven_zero: BTreeSet<u16>,
 }
 
-/// What a probe sent and settled; `upstream` is `None` when the call was never sent.
+/// What a probe sent and how its ledger write went.
 struct Ran {
-    upstream: Option<Result<(), UpstreamError>>,
+    upstream: Result<(), UpstreamError>,
     ledger: Result<(), String>,
 }
 
-impl Ran {
-    fn unsent(reason: impl Into<String>) -> Ran {
-        Ran {
-            upstream: None,
-            ledger: Err(reason.into()),
-        }
-    }
+/// What looking at one deployment came to.
+enum Looked {
+    /// Nothing to probe: healthy, cooling still, or the probe right was not ours.
+    Idle,
+    Probed,
+    /// What a probe needs is missing; the reason.
+    Unprepared(String),
 }
 
 /// The result a probe reports: an error the request itself earns (a 4xx) shows the deployment
@@ -279,7 +307,38 @@ fn probe_result(error: &UpstreamError, cooldown_ms: u64) -> ProbeResult {
     }
 }
 
+/// How a probe operation is closed.
+#[derive(Debug, Clone, Copy)]
+enum Closing {
+    End(CallEnd),
+    /// Sent and failed with no declared no-charge status: the estimated cost of the probe.
+    Estimated,
+}
+
+impl Closing {
+    fn of(sent: &Result<Usage, UpstreamError>, proven_zero: &BTreeSet<u16>) -> Closing {
+        match sent {
+            Ok(usage) => Closing::End(completed(usage)),
+            Err(error) => match failed(error, proven_zero) {
+                CallEnd::ErrorBeforeCommit {
+                    no_charge_declared: false,
+                } => Closing::Estimated,
+                end => Closing::End(end),
+            },
+        }
+    }
+}
+
+/// The evidence a failed probe settles on: the one-token prompt, nothing generated.
+const PROBE_EVIDENCE: PartialEvidence = PartialEvidence {
+    observed_input: None,
+    forwarded_output: 0,
+    safety_factor: SafetyFactor::DEFAULT,
+    reason: PartialReason::ProbeFailed,
+};
+
 /// The dispatched probe operation: what its settlement needs.
+#[derive(Clone, Copy)]
 struct Dispatch {
     op: OperationId,
     event_at: jiff::Timestamp,
@@ -321,12 +380,14 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
             .resolve(row, None)
             .await
             .map_err(|error| format!("credentials: {error}"))?;
+        let proven_zero = ports.provider().proven_zero_statuses(&view);
         Ok(Prepared {
             ping,
             base,
             bound,
             team,
             credentials,
+            proven_zero,
         })
     }
 
@@ -392,18 +453,29 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
         })
     }
 
-    /// One probe of a deployment that holds its probe right: admission, the call, settlement.
+    fn detail(target: &Target<'_>, usage: Usage) -> UsageDetail {
+        UsageDetail::Llm {
+            requested_group: target.group.id,
+            served_group: target.group.id,
+            deployment: target.deployment.id,
+            provider: target.deployment.provider.clone(),
+            captured_model: None,
+            usage,
+            cache_hit: false,
+        }
+    }
+
+    /// Sends the probe of a deployment whose probe right is held and settles it: a failure
+    /// settles by the rule of every call (§8.7.1), a status the adapter declares as not billed, or
+    /// a call that never left, as proven zero.
     async fn execute(
         &self,
         snapshot: &Snapshot,
         target: &Target<'_>,
         price: PriceVersion,
         p: Prepared,
+        dispatch: Dispatch,
     ) -> Ran {
-        let dispatch = match self.open(&p, target).await {
-            Ok(dispatch) => dispatch,
-            Err(reason) => return Ran::unsent(reason),
-        };
         let row = target.deployment;
         let view = DeploymentView {
             row,
@@ -413,29 +485,22 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
         };
         let timeouts = probe_timeouts(target.settings.routing.timeouts.timeouts);
         let sent = p.ping.send(&view, &p.credentials, timeouts).await;
-        let (end, usage) = match &sent {
-            Ok(usage) => (completed(usage), usage.clone()),
-            Err(_) => (
-                CallEnd::ErrorBeforeCommit {
-                    no_charge_declared: true,
-                },
-                Usage::estimated(),
-            ),
-        };
-        let detail = UsageDetail::Llm {
-            requested_group: target.group.id,
-            served_group: target.group.id,
-            deployment: row.id,
-            provider: row.provider.clone(),
-            captured_model: None,
-            usage,
-            cache_hit: false,
-        };
+        let closing = Closing::of(&sent, &p.proven_zero);
+        let usage = sent
+            .as_ref()
+            .map_or_else(|_| Usage::estimated(), Usage::clone);
         let ledger = self
-            .settle(snapshot, target, price, dispatch, end, detail)
+            .settle(
+                snapshot,
+                target,
+                price,
+                dispatch,
+                closing,
+                Self::detail(target, usage),
+            )
             .await;
         Ran {
-            upstream: Some(sent.map(drop)),
+            upstream: sent.map(drop),
             ledger,
         }
     }
@@ -446,7 +511,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
         target: &Target<'_>,
         price: PriceVersion,
         dispatch: Dispatch,
-        end: CallEnd,
+        closing: Closing,
         detail: UsageDetail,
     ) -> Result<(), String> {
         let row = target.deployment;
@@ -472,33 +537,70 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
                 price_version: price,
             },
         };
-        let item = settle_item_for_end(dispatch.op, end, detail, &pricing)
-            .map_err(|error| format!("settlement item: {error}"))?;
-        self.services
-            .billing
-            .settle(SettlementBatch {
-                lease: Some(dispatch.lease),
-                items: vec![item],
-                release: Vec::new(),
-            })
-            .await
-            .map(drop)
-            .map_err(|error| format!("settlement: {error}"))
+        let item = match closing {
+            Closing::End(end) => settle_item_for_end(dispatch.op, end, detail, &pricing),
+            Closing::Estimated => settle_item_partial(
+                dispatch.op,
+                PROBE_EVIDENCE,
+                PROBE_PROMPT_TOKENS,
+                detail,
+                &pricing,
+            ),
+        }
+        .map_err(|error| format!("settlement item: {error}"));
+        let settled = match item {
+            Ok(item) => self
+                .services
+                .billing
+                .settle(SettlementBatch {
+                    lease: Some(dispatch.lease),
+                    items: vec![item],
+                    release: Vec::new(),
+                })
+                .await
+                .map(drop)
+                .map_err(|error| format!("settlement: {error}")),
+            Err(reason) => Err(reason),
+        };
+        if settled.is_err() {
+            self.mark_unsettled(row.id);
+        }
+        settled
     }
 
-    /// Whether `key`'s deployment is cooling down with no probe running, without taking the
-    /// right.
-    async fn is_cooling(&self, key: &HealthKey) -> Result<bool, String> {
+    /// Settles an open probe operation that will not be sent.
+    async fn abandon(
+        &self,
+        snapshot: &Snapshot,
+        target: &Target<'_>,
+        price: PriceVersion,
+        dispatch: Dispatch,
+    ) -> Result<(), String> {
+        let detail = Self::detail(target, Usage::estimated());
+        self.settle(
+            snapshot,
+            target,
+            price,
+            dispatch,
+            Closing::End(CallEnd::NotInvoked),
+            detail,
+        )
+        .await
+    }
+
+    /// When `key`'s deployment stops cooling down (epoch milliseconds); `None` when it is not
+    /// cooling down. Reads the state without taking the probe right.
+    async fn cooling_until(&self, key: &HealthKey) -> Result<Option<u64>, String> {
         let states = self
             .services
             .health
             .snapshot(std::slice::from_ref(key))
             .await
             .map_err(|error| format!("health state: {error}"))?;
-        Ok(matches!(
-            states.first(),
-            Some(HealthState::CoolingDown { .. })
-        ))
+        Ok(match states.first() {
+            Some(HealthState::CoolingDown { until_ms }) => Some(*until_ms),
+            _ => None,
+        })
     }
 
     /// Takes the probe right; `false` when its cooldown still runs or another holds it.
@@ -510,32 +612,57 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
             .map_err(|error| format!("probe right: {error}"))
     }
 
-    /// One deployment: when it is cooling down and can be probed, the probe and its result for
-    /// the shared health state. `true` when a probe was made.
+    /// One deployment: when its cooldown has ended, everything is prepared and the probe operation
+    /// is open, the probe right is taken, the probe is sent and its result goes to the shared
+    /// health state. Nothing is reported unless a probe was sent, so a failure before the right
+    /// is taken holds nothing; if the right is lost to another, the operation settles as not
+    /// invoked.
     async fn probe(
         &self,
         snapshot: &Snapshot,
         target: &Target<'_>,
         price: PriceVersion,
-    ) -> Result<bool, String> {
+    ) -> Result<Looked, String> {
         let key = HealthKey {
             deployment: target.deployment.id,
             captured: None,
-            org: None,
+            org: target.deployment.owner_org,
         };
-        if !self.is_cooling(&key).await? {
-            return Ok(false);
+        if self.is_unsettled(target.deployment.id) {
+            return Ok(Looked::Idle);
         }
-        let prepared = self.prepare(target, price).await?;
-        if !self.take_right(&key).await? {
-            return Ok(false);
+        let Some(until_ms) = self.cooling_until(&key).await? else {
+            return Ok(Looked::Idle);
+        };
+        let now_ms = u64::try_from(self.services.clock.now().as_millisecond()).unwrap_or(0);
+        if now_ms < until_ms {
+            return Ok(Looked::Idle);
         }
-        let ran = self.execute(snapshot, target, price, prepared).await;
+        let prepared = match self.prepare(target, price).await {
+            Ok(prepared) => prepared,
+            Err(reason) => return Ok(Looked::Unprepared(reason)),
+        };
+        let dispatch = self.open(&prepared, target).await?;
+        let held = match self.take_right(&key).await {
+            Ok(held) => held,
+            Err(reason) => {
+                if let Err(settle) = self.abandon(snapshot, target, price, dispatch).await {
+                    tracing::error!(event = EVENT, deployment = %target.deployment.id, reason = %settle);
+                }
+                return Err(reason);
+            }
+        };
+        if !held {
+            self.abandon(snapshot, target, price, dispatch).await?;
+            return Ok(Looked::Idle);
+        }
+        let ran = self
+            .execute(snapshot, target, price, prepared, dispatch)
+            .await;
         let cooldown_ms = target.settings.routing.cooldown.cooldown_ms.get();
         let result = match &ran.upstream {
-            Some(Ok(())) => ProbeResult::Succeeded,
-            Some(Err(error)) => probe_result(error, cooldown_ms),
-            None => ProbeResult::Failed { cooldown_ms },
+            Ok(()) => ProbeResult::Succeeded,
+            Err(error) => probe_result(error, cooldown_ms),
         };
         tracing::info!(
             event = "active_probe_result",
@@ -558,7 +685,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
             .report(std::slice::from_ref(&report))
             .await
             .map_err(|error| format!("health report: {error}"))?;
-        ran.ledger.map(|()| true)
+        ran.ledger.map(|()| Looked::Probed)
     }
 }
 
@@ -595,8 +722,16 @@ impl<B: BillingRepo, T: SystemTeamRepo> Job for ActiveProbe<B, T> {
         let mut failures = 0usize;
         for target in &due {
             match self.probe(&snapshot, target, price).await {
-                Ok(true) => self.mark(target.group.id, now),
-                Ok(false) => {}
+                Ok(Looked::Probed) => self.mark(target.group.id, now),
+                Ok(Looked::Idle) => {}
+                Ok(Looked::Unprepared(reason)) => {
+                    self.mark(target.group.id, now);
+                    tracing::warn!(
+                        event = "active_probe_unprepared",
+                        deployment = %target.deployment.id,
+                        %reason
+                    );
+                }
                 Err(reason) => {
                     failures += 1;
                     tracing::error!(event = EVENT, deployment = %target.deployment.id, %reason);

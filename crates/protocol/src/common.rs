@@ -8,7 +8,7 @@ use serde::{
 };
 use serde_json::{Value, value::RawValue};
 
-use crate::Extra;
+use crate::{Extra, Nullable};
 
 /// Where a `document` (or Anthropic image/document block) gets its bytes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -122,4 +122,73 @@ pub(crate) fn parse_body<T: TaggedBody, E: de::Error>(raw: &RawValue, key: &str)
     let mut body: T = parse_raw(raw)?;
     body.extra_mut().remove(key);
     Ok(body)
+}
+
+/// A string-valued status the gateway reads but never rewrites: the listed literals are named,
+/// any other literal a provider sends is kept in `Other` and serialized back unchanged.
+macro_rules! literal_enum {
+    ($(#[$meta:meta])* $name:ident { $($variant:ident => $literal:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub enum $name {
+            $($variant,)+
+            Other(String),
+        }
+
+        impl $name {
+            pub fn as_str(&self) -> &str {
+                match self {
+                    $(Self::$variant => $literal,)+
+                    Self::Other(literal) => literal,
+                }
+            }
+        }
+
+        impl serde::Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let literal = <String as serde::Deserialize>::deserialize(deserializer)?;
+                Ok(match literal.as_str() {
+                    $($literal => Self::$variant,)+
+                    _ => Self::Other(literal),
+                })
+            }
+        }
+    };
+}
+pub(crate) use literal_enum;
+
+/// A cursor-paginated list (`object: "list"`). `first_id` and `last_id` are `null` on an empty
+/// page, which [`Nullable`] keeps apart from an absent key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Page<T> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+    pub data: Vec<T>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub first_id: Nullable<String>,
+    #[serde(default, skip_serializing_if = "Nullable::is_absent")]
+    pub last_id: Nullable<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// The cursor query shared by the OpenAI list endpoints.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ListParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order: Option<String>,
 }

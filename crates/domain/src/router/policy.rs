@@ -8,6 +8,7 @@ use std::net::IpAddr;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
 
 use ipnet::IpNet;
+use rust_decimal::Decimal;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use url::{Host, Url};
@@ -40,6 +41,10 @@ const MAX_HEDGE_PARALLEL: u32 = 5;
 /// A hedge starts after at most the longest wait one attempt is given by default (the 600 s `ttft`);
 /// a later start could never run inside any request budget the defaults allow.
 const MAX_HEDGE_DELAY_MS: u64 = 600_000;
+/// Every probe is a real, billed call to a deployment that is already failing, and the probing
+/// job looks for due groups every few seconds: a shorter interval would turn a cooling deployment
+/// into a stream of calls (§8.3).
+pub const MIN_PROBE_INTERVAL_S: u32 = 30;
 /// The upstream model of a wildcard deployment is a template around the captured name (§8.4.2.2).
 pub const CAPTURE_PLACEHOLDER: &str = "{capture}";
 
@@ -149,6 +154,8 @@ pub enum PolicyError {
     HedgeParallel(u32),
     #[error("fastest_response.hedge_delay_ms must be at most {MAX_HEDGE_DELAY_MS}, got {0}")]
     HedgeDelay(u64),
+    #[error("probe_interval_s must be at least {MIN_PROBE_INTERVAL_S}, got {0}")]
+    ProbeInterval(u32),
     #[error("{field} `{tag}`: {error}")]
     Tag {
         field: &'static str,
@@ -185,6 +192,10 @@ pub enum PolicyError {
         "upstream_model must contain `{CAPTURE_PLACEHOLDER}` exactly once in a wildcard group and never in an exact one"
     )]
     UpstreamModel,
+    #[error("max_call_seconds needs webrtc_allowed")]
+    CallSecondsWithoutWebrtc,
+    #[error("agent_max_cost must be greater than zero")]
+    AgentMaxCost,
 }
 
 impl RoutingPolicy {
@@ -207,6 +218,11 @@ impl RoutingPolicy {
             && hedge.hedge_delay_ms > MAX_HEDGE_DELAY_MS
         {
             return Err(PolicyError::HedgeDelay(hedge.hedge_delay_ms));
+        }
+        if let Some(interval) = self.probe_interval_s
+            && interval.get() < MIN_PROBE_INTERVAL_S
+        {
+            return Err(PolicyError::ProbeInterval(interval.get()));
         }
         Ok(())
     }
@@ -410,10 +426,41 @@ pub struct DeploymentParams {
     pub embeddings_max_batch: Option<NonZeroU32>,
     /// Deployment location such as region, project or location; identity lives in the credential.
     pub provider: BTreeMap<String, String>,
+    /// `/v1/realtime/calls` is open only to a deployment that declares it (§8.18.3).
+    pub webrtc_allowed: bool,
+    /// Longest realtime call; the admission upper bound is this times the audio price.
+    pub max_call_seconds: Option<NonZeroU32>,
+    /// The deployment serves `CompactProvider` (§8.18.4.4).
+    pub compact: bool,
+    /// The provider stores conversations for this deployment (§8.18.4.6).
+    pub conversation_store: bool,
+    /// Session cap on response output tokens (§8.18.5.3).
+    pub max_response_output_tokens: Option<NonZeroU32>,
+    /// Upper bound on the cost of one agent interaction.
+    pub agent_max_cost: Option<Decimal>,
+    /// How a failed asynchronous job is settled; a video deployment must declare it.
+    pub failed_job_billing: Option<FailedJobBilling>,
+}
+
+/// Settlement of an async job whose upstream run failed (§8.18.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailedJobBilling {
+    Charged,
+    Free,
 }
 
 impl DeploymentParams {
     pub fn validate(&self) -> Result<(), PolicyError> {
+        if self.max_call_seconds.is_some() && !self.webrtc_allowed {
+            return Err(PolicyError::CallSecondsWithoutWebrtc);
+        }
+        if self
+            .agent_max_cost
+            .is_some_and(|cost| cost <= Decimal::ZERO)
+        {
+            return Err(PolicyError::AgentMaxCost);
+        }
         if self.params_remove.iter().any(String::is_empty) {
             return Err(PolicyError::EmptyParam);
         }
