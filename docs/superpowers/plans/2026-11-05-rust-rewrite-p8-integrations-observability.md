@@ -942,6 +942,19 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite app::guardrails::view`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(guardrails): per-protocol views that extract and write back inspected positions`。
 
+**实现期裁定汇总（Task 38，控制方，2026-11-06）**
+
+- **E-T38-1**：`GuardrailView::extract` 增加第四个参数 `model: ModelGroupId`，因为 `GuardrailInput.model` 必填（设计 §8.20.1），而请求体不携带已解析的 model group。Task 39 至 46 按四参数签名消费。
+- **E-T38-2**：`TextPath` 是指向请求体的 JSON Pointer。装着 JSON 的字符串（chat `function.arguments`、Responses `function_call.arguments`）写成 `<pointer>#<解析后值内的 pointer>`，键里的 `#` 写成 `~2`，写回时只重新序列化那个字符串。
+- **E-T38-3**：`extract` 不截断。`max_input_chars` 由 domain 的 `apply_oversize` 对已提取的输入按 `on_oversize` 处理（Task 5 语义），由 Task 40 运行器调用。
+- **E-T38-4**：`latest_role_message_only` 按位置保留最后一条消息的全部片段（含 Anthropic 同一条 user 消息里的 text 块与 `tool_result` 块）。`only_scan_new_messages` 保留最后一条 assistant 消息之后的消息。历史与角色类范围标志只作用于请求，从不收窄响应（否则 `n>1` 的 choices 或 `scan_only_tool_results` 会藏起输出）。
+- **E-T38-5**：`apply` 原子化（在克隆上暂存，成功才替换请求体）。失效位置（缺失或非字符串）返回 `EditError::UnknownPosition`。
+- **E-T38-6**：Gemini 在线上同时接受 camelCase 与 snake_case（protocol crate 别名），视图两种拼写都读，否则 snake_case 请求体会绕过检查。
+- **E-T38-7**：不支持的协议：`view_for` 对 Interactions 与 A2a 返回 `None`，`require_view` 返回 `GuardrailProtocolUnsupported`（`STATUS = 400`，`CODE = "guardrail_protocol_unsupported"`），映射为 HTTP 错误在 Task 42。
+- **E-T38-8**：chunk 帧是 SSE（`data:` 行，`event:` 等其他行原样保留，CRLF 保留）或单个裸 JSON 对象。含多个带文本的 choice 或 candidate part 的 chunk 以第一个槽位的 index 返回拼接文本，`rewrite_chunk` 把新文本写入第一个槽位并清空其余槽位，不留未检查的文本。没有 `delta.content` 的结束 chat chunk 接受注入文本（给 Task 41 的 holdback 冲刷用）。Messages 的 `message_stop` 与 Responses 的 `response.completed` 不能携带文本，`rewrite_chunk` 对它们返回 `UnknownPosition`。
+
+**遗留项（Task 38 转来）**：流式 tool call 参数分片（chat `delta.tool_calls[].function.arguments`、Anthropic `input_json_delta`）不经 `chunk_text` 暴露，Task 41 必须在组装完的响应或缓冲路径上检查工具参数。工具参数与工具结果里的对象键不提取（键无法经 `TextPath` 写回），数字不是文本，不扫描。非图片附件（音频、文件、视频）视图忽略不提取，由 Task 40 运行器按 `skip_unscannable_attachments` 处理（E-T40-5）。`structured_messages` 每个非空片段一条 `Message`（片段内文本以换行连接），Embeddings 为 `None`。
+
 ### Task 39: 挂载解析、授权门控与同意检查（§8.20.3，D21、D34、OD-1、OD-11）
 
 **Files:**
