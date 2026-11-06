@@ -198,7 +198,11 @@ async fn columns_by_table(pool: &PgPool) -> BTreeMap<String, BTreeMap<String, bo
     let tables: Vec<String> = NEW_TABLES
         .iter()
         .map(|(table, _)| (*table).to_owned())
-        .chain(ADDED_COLUMNS.iter().map(|(table, _, _)| (*table).to_owned()))
+        .chain(
+            ADDED_COLUMNS
+                .iter()
+                .map(|(table, _, _)| (*table).to_owned()),
+        )
         .collect();
     let rows = sqlx::query!(
         r#"SELECT table_name::text AS "table_name!", column_name::text AS "column_name!",
