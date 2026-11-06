@@ -106,13 +106,6 @@ fn value_of(text: &str, series: &str) -> f64 {
         .unwrap_or_else(|| panic!("no series {series} in:\n{text}"))
 }
 
-fn sum_of(text: &str, name: &str) -> f64 {
-    series_of(text, name)
-        .iter()
-        .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
-        .sum()
-}
-
 fn exposes(text: &str, name: &str) -> bool {
     let header = format!("# TYPE {name} ");
     text.lines().any(|line| line.starts_with(&header))
