@@ -14,13 +14,15 @@ use std::time::{Duration, Instant};
 
 use jiff::{SignedDuration, Timestamp};
 use litellm_domain::alerting::outbox_dedup_window;
-use litellm_domain::ids::{ApiKeyId, EventId, OrgId, TeamId};
+use litellm_domain::ids::{ApiKeyId, EventId, IntegrationId, OrgId, TeamId};
 use litellm_domain::integrations::{EventBody, EventKind, IntegrationEvent, IntegrationScope};
 use litellm_ports::clock::Clock;
 use litellm_ports::integration::{
-    EVENT_NOTIFY_CHANNEL, EventLogError, EventLogRepo, RangeQuery, SequenceOutcome,
+    DEFAULT_EVENT_LOG_RETENTION, EVENT_NOTIFY_CHANNEL, EventLogError, EventLogRepo,
+    EventLogRetentionRepo, RangeQuery, RetentionOutcome, SequenceOutcome, StalledDestination,
 };
 use litellm_ports::jobs::{JobError, LeaderEpoch, LeaderLease};
+use litellm_ports::partitions::PartitionedTable;
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -35,9 +37,6 @@ use crate::pools::PgPools;
 
 /// `IntegrationEvent.schema_version` written by this build (§8.19.4).
 pub const EVENT_SCHEMA_VERSION: u16 = 1;
-
-/// How long `event_log` rows are kept when the configuration does not say (§8.19.3, seven days).
-pub const DEFAULT_EVENT_LOG_RETENTION: Duration = Duration::from_secs(7 * 86_400);
 
 /// The all-zero uuid stands for "no key" in the arrays handed to the log insert, which cannot
 /// carry NULL elements through the static query macros.
@@ -497,6 +496,227 @@ impl EventLogRepo for PgEventLog {
                 .await
                 .map_err(db)?;
             u64::try_from(depth).map_err(|_| db(DbError::IntegerOutOfRange("depth")))
+        })
+    }
+}
+
+/// The event log's retention pass over the jobs pool (design §8.19.3): the partition drop, the
+/// skipped-range records and the cursor moves share one transaction, so no destination can lose
+/// events without a gap row, and a rewind or a lease holder racing the drop is ordered by the
+/// cursor row locks.
+#[derive(Clone)]
+pub struct PgEventLogRetention {
+    pool: PgPool,
+    lock_timeout: String,
+}
+
+impl std::fmt::Debug for PgEventLogRetention {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgEventLogRetention")
+            .field("lock_timeout", &self.lock_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The error a retention failure shows to operators: the stage and nothing the database said,
+/// which can carry statement text or connection details. The cause goes to the log as its
+/// SQLSTATE only.
+fn retention_failed(stage: &'static str, error: impl Into<DbError>) -> JobError {
+    let error: DbError = error.into();
+    let code = match &error {
+        DbError::Query(sqlx::Error::Database(database)) => {
+            database.code().map(|code| code.into_owned())
+        }
+        _ => None,
+    };
+    tracing::error!(
+        event = "event_log_retention_failed",
+        stage,
+        sqlstate = code.as_deref().unwrap_or("none")
+    );
+    JobError::Job(format!("event_log_retention_failed: {stage}"))
+}
+
+impl PgEventLogRetention {
+    pub fn new(pools: &PgPools, lock_timeout: Duration) -> PgEventLogRetention {
+        PgEventLogRetention {
+            pool: pools.jobs().clone(),
+            lock_timeout: format!("{}ms", lock_timeout.as_millis().max(1)),
+        }
+    }
+
+    async fn enforce_in_tx(
+        &self,
+        lease: &LeaderLease,
+        cutoff: Timestamp,
+    ) -> Result<RetentionOutcome, JobError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| retention_failed("begin", e))?;
+        fence(&mut tx, lease).await?;
+        crate::partitions::set_lock_timeout(&mut tx, &self.lock_timeout)
+            .await
+            .map_err(|e| retention_failed("lock_timeout", e))?;
+        let dropped_high = sqlx::query_scalar!(
+            r#"SELECT max(e.seq) AS "high"
+                 FROM event_log e JOIN pg_class c ON c.oid = e.tableoid
+                WHERE c.relname ~ $2::text
+                  AND e.event_day <
+                      ((timestamptz 'epoch' + $1::bigint * interval '1 microsecond')
+                         AT TIME ZONE 'UTC')::date"#,
+            ts_to_micros(cutoff),
+            PartitionedTable::EventLog.partition_name_pattern()
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| retention_failed("dropped_range", e))?;
+        let mut stalled = 0_u32;
+        let mut gaps = 0_u32;
+        if let Some(high) = dropped_high {
+            let moved = sqlx::query!(
+                r#"WITH lagging AS (
+                     SELECT integration_id, cursor_seq, state FROM integration_cursors
+                      WHERE cursor_seq < $1 FOR UPDATE),
+                   gaps AS (
+                     INSERT INTO integration_gaps (integration_id, from_seq, to_seq, reason)
+                     SELECT integration_id, cursor_seq + 1, $1,
+                            CASE WHEN state = 'deferred_unlicensed'
+                                 THEN 'deferred_evicted' ELSE 'retention' END
+                       FROM lagging
+                     ON CONFLICT (integration_id, from_seq) DO UPDATE
+                       SET to_seq = GREATEST(integration_gaps.to_seq, EXCLUDED.to_seq)
+                     RETURNING integration_id)
+                   UPDATE integration_cursors c
+                      SET cursor_seq = $1,
+                          state = CASE WHEN c.state = 'active' THEN 'stalled' ELSE c.state END,
+                          lease_epoch = c.lease_epoch + 1, lease_owner = NULL, lease_until = NULL
+                     FROM lagging l
+                    WHERE c.integration_id = l.integration_id
+                RETURNING l.state AS "was!""#,
+                high
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| retention_failed("stall_lagging", e))?;
+            gaps = u32::try_from(moved.len()).unwrap_or(u32::MAX);
+            stalled = u32::try_from(moved.iter().filter(|row| row.was == "active").count())
+                .unwrap_or(u32::MAX);
+        }
+        let dropped_partitions =
+            crate::partitions::drop_before(&mut tx, PartitionedTable::EventLog, cutoff)
+                .await
+                .map_err(|e| retention_failed(partition_stage(&e), e))?;
+        tx.commit()
+            .await
+            .map_err(|e| retention_failed("commit", e))?;
+        Ok(RetentionOutcome {
+            dropped_partitions,
+            stalled,
+            gaps,
+        })
+    }
+}
+
+fn partition_stage(error: &DbError) -> &'static str {
+    match error {
+        DbError::PartitionName { .. } => "partition_name",
+        _ => "drop_partitions",
+    }
+}
+
+impl EventLogRetentionRepo for PgEventLogRetention {
+    fn enforce<'a>(
+        &'a self,
+        lease: &'a LeaderLease,
+        cutoff: Timestamp,
+    ) -> Boxed<'a, Result<RetentionOutcome, JobError>> {
+        Box::pin(self.enforce_in_tx(lease, cutoff))
+    }
+
+    fn stalled(&self) -> Boxed<'_, Result<Vec<StalledDestination>, JobError>> {
+        Box::pin(async move {
+            let rows = sqlx::query!(
+                r#"SELECT c.integration_id, i.org_id, i.kind
+                     FROM integration_cursors c JOIN integrations i ON i.id = c.integration_id
+                    WHERE c.state = 'stalled' ORDER BY c.integration_id"#
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| retention_failed("list_stalled", e))?;
+            Ok(rows
+                .into_iter()
+                .map(|row| StalledDestination {
+                    integration_id: IntegrationId::new(from_uuid(row.integration_id)),
+                    org: row.org_id.map(|org| OrgId::new(from_uuid(org))),
+                    kind: row.kind,
+                })
+                .collect())
+        })
+    }
+
+    fn purge_dedup<'a>(
+        &'a self,
+        lease: &'a LeaderLease,
+        now: Timestamp,
+        limit: u32,
+    ) -> Boxed<'a, Result<u64, JobError>> {
+        Box::pin(async move {
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|e| retention_failed("begin", e))?;
+            fence(&mut tx, lease).await?;
+            let done = sqlx::query!(
+                "DELETE FROM event_dedup
+                  WHERE dedup_key IN (
+                    SELECT dedup_key FROM event_dedup
+                     WHERE expires_at < timestamptz 'epoch' + $1::bigint * interval '1 microsecond'
+                     ORDER BY expires_at LIMIT $2)",
+                ts_to_micros(now),
+                i64::from(limit)
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| retention_failed("purge_dedup", e))?;
+            tx.commit()
+                .await
+                .map_err(|e| retention_failed("commit", e))?;
+            Ok(done.rows_affected())
+        })
+    }
+
+    fn purge_payloads<'a>(
+        &'a self,
+        lease: &'a LeaderLease,
+        now: Timestamp,
+        limit: u32,
+    ) -> Boxed<'a, Result<u64, JobError>> {
+        Box::pin(async move {
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|e| retention_failed("begin", e))?;
+            fence(&mut tx, lease).await?;
+            let done = sqlx::query!(
+                "DELETE FROM event_payloads p
+                  USING (SELECT event_day, payload_ref FROM event_payloads
+                          WHERE expires_at < timestamptz 'epoch' + $1::bigint * interval '1 microsecond'
+                          ORDER BY expires_at LIMIT $2) d
+                  WHERE p.event_day = d.event_day AND p.payload_ref = d.payload_ref",
+                ts_to_micros(now),
+                i64::from(limit)
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| retention_failed("purge_payloads", e))?;
+            tx.commit()
+                .await
+                .map_err(|e| retention_failed("commit", e))?;
+            Ok(done.rows_affected())
         })
     }
 }

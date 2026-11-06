@@ -154,6 +154,61 @@ pub trait EventLogRepo: Send + Sync {
     fn outbox_depth(&self) -> BoxFuture<'_, Result<u64, EventLogError>>;
 }
 
+/// What one retention pass did to the event log and to the destinations behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RetentionOutcome {
+    pub dropped_partitions: i32,
+    /// Destinations whose cursor was `active` and fell behind the dropped range.
+    pub stalled: u32,
+    /// Destinations that received a skipped-range record, whatever their state.
+    pub gaps: u32,
+}
+
+/// A destination whose cursor is `stalled`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StalledDestination {
+    pub integration_id: IntegrationId,
+    pub org: Option<OrgId>,
+    pub kind: String,
+}
+
+/// The cleanup the daily `EventLogRetention` job performs (§8.19.3, §8.19.8).
+pub trait EventLogRetentionRepo: Send + Sync {
+    /// In one transaction under the job's fence: drops the `event_log` partitions that end at or
+    /// before `cutoff` and, for every destination whose cursor sits before the dropped range,
+    /// records the skipped seq range in `integration_gaps` and moves the cursor to the end of
+    /// it. An `active` cursor becomes `stalled`, a `deferred_unlicensed` one keeps its state
+    /// and records `deferred_evicted`. A leased holder is fenced out. Nothing is dropped when
+    /// any partition name is outside the naming rule.
+    fn enforce<'a>(
+        &'a self,
+        lease: &'a LeaderLease,
+        cutoff: Timestamp,
+    ) -> BoxFuture<'a, Result<RetentionOutcome, JobError>>;
+
+    fn stalled(&self) -> BoxFuture<'_, Result<Vec<StalledDestination>, JobError>>;
+
+    /// Deletes up to `limit` dedup entries that expired before `now`; returns how many went.
+    fn purge_dedup<'a>(
+        &'a self,
+        lease: &'a LeaderLease,
+        now: Timestamp,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<u64, JobError>>;
+
+    /// Deletes up to `limit` sealed payloads whose own `expires_at` is before `now`, whatever
+    /// their team or day; returns how many went.
+    fn purge_payloads<'a>(
+        &'a self,
+        lease: &'a LeaderLease,
+        now: Timestamp,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<u64, JobError>>;
+}
+
+/// How long `event_log` rows are kept when the configuration does not say (§8.19.3, seven days).
+pub const DEFAULT_EVENT_LOG_RETENTION: Duration = Duration::from_secs(7 * 86_400);
+
 /// How long a cursor lease lasts without renewal.
 pub const LEASE_TTL: Duration = Duration::from_secs(60);
 
@@ -263,6 +318,9 @@ pub struct DlqEntry {
     pub reason: String,
     pub attempts: u32,
     pub parked_at: Timestamp,
+    /// The event carried content when it was parked; the copy does not, so a replay can only
+    /// report that the content is gone (§8.19.4).
+    pub had_content: bool,
 }
 
 pub trait DlqRepo: Send + Sync {

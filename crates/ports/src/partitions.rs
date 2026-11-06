@@ -25,6 +25,14 @@ impl Granularity {
             Granularity::Day => "day",
         }
     }
+
+    /// Digits of the date suffix of a partition name: `YYYYMM` or `YYYYMMDD`.
+    pub fn suffix_digits(&self) -> u8 {
+        match self {
+            Granularity::Month => 6,
+            Granularity::Day => 8,
+        }
+    }
 }
 
 /// A range-partitioned table with a DEFAULT partition.
@@ -66,6 +74,16 @@ impl PartitionedTable {
             PartitionedTable::SpendEvents | PartitionedTable::BillingArchive => Granularity::Month,
             PartitionedTable::EventLog | PartitionedTable::EventPayloads => Granularity::Day,
         }
+    }
+
+    /// The only partition names a drop may act on: `<name>_p` and the granularity's date suffix,
+    /// as an anchored regular expression. Everything else is left alone or refused.
+    pub fn partition_name_pattern(&self) -> String {
+        format!(
+            "^{}_p[0-9]{{{}}}$",
+            self.name(),
+            self.granularity().suffix_digits()
+        )
     }
 }
 

@@ -530,6 +530,18 @@ async fn data_plane_runs_recovery_not_admin_jobs() {
     .await
     .unwrap();
     assert_eq!(partitions, 2);
+    let day_partitions = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM pg_inherits inh JOIN pg_class c ON c.oid = inh.inhrelid
+            WHERE inh.inhparent IN ('event_log'::regclass, 'event_payloads'::regclass)
+              AND c.relname ~ '_p[0-9]{8}$'"#
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        day_partitions, 16,
+        "the daily event log tables start with the same week ahead the daily job keeps"
+    );
 
     // Recovery cancels the expired reservation even inside its start-up grace.
     let deadline = Instant::now() + Duration::from_secs(30);

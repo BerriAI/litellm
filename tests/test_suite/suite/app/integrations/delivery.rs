@@ -63,23 +63,23 @@ use zeroize::Zeroizing;
 
 use crate::support::{bounded, capture_logs};
 
-const WIDE: BatchPolicy = BatchPolicy {
+pub(super) const WIDE: BatchPolicy = BatchPolicy {
     max_events: 512,
     max_bytes: 4 * 1024 * 1024,
     max_linger: Duration::ZERO,
 };
 
-type Worker = DeliveryWorker<PgEventLog, PgIntegrations, PgIntegrations, PgIntegrations>;
+pub(super) type Worker = DeliveryWorker<PgEventLog, PgIntegrations, PgIntegrations, PgIntegrations>;
 
-struct ManualClock(AtomicI64);
+pub(super) struct ManualClock(AtomicI64);
 
 impl ManualClock {
-    fn new() -> Arc<ManualClock> {
+    pub(super) fn new() -> Arc<ManualClock> {
         let start = Timestamp::now() + SignedDuration::from_secs(5);
         Arc::new(ManualClock(AtomicI64::new(start.as_microsecond())))
     }
 
-    fn advance(&self, secs: i64) {
+    pub(super) fn advance(&self, secs: i64) {
         self.0.fetch_add(secs * 1_000_000, Ordering::SeqCst);
     }
 }
@@ -91,14 +91,14 @@ impl Clock for ManualClock {
 }
 
 /// Model time that runs `factor` times faster than the wall clock.
-struct ScaledClock {
+pub(super) struct ScaledClock {
     base: Timestamp,
     started: Instant,
     factor: u32,
 }
 
 impl ScaledClock {
-    fn new(factor: u32) -> Arc<ScaledClock> {
+    pub(super) fn new(factor: u32) -> Arc<ScaledClock> {
         Arc::new(ScaledClock {
             base: Timestamp::now() + SignedDuration::from_secs(5),
             started: Instant::now(),
@@ -115,13 +115,13 @@ impl Clock for ScaledClock {
 }
 
 #[derive(Default)]
-struct Recorder {
-    outcomes: Mutex<Vec<DeliveryOutcome>>,
-    dlq: AtomicU32,
+pub(super) struct Recorder {
+    pub(super) outcomes: Mutex<Vec<DeliveryOutcome>>,
+    pub(super) dlq: AtomicU32,
 }
 
 impl Recorder {
-    fn outcomes(&self) -> Vec<DeliveryOutcome> {
+    pub(super) fn outcomes(&self) -> Vec<DeliveryOutcome> {
         self.outcomes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -193,7 +193,7 @@ impl ServiceMetrics for Recorder {
     fn metric_series_folded(&self, _metric: &'static str) {}
 }
 
-struct NoSecrets;
+pub(super) struct NoSecrets;
 
 impl IntegrationSecrets for NoSecrets {
     fn authorize<'a>(
@@ -211,7 +211,7 @@ impl IntegrationSecrets for NoSecrets {
     }
 }
 
-struct FixedToken(&'static str);
+pub(super) struct FixedToken(&'static str);
 
 impl IntegrationSecrets for FixedToken {
     fn authorize<'a>(
@@ -231,22 +231,22 @@ impl IntegrationSecrets for FixedToken {
 }
 
 /// What a test varies about the worker it starts.
-struct Rig {
-    driver: FakeDestinationDriver,
+pub(super) struct Rig {
+    pub(super) driver: FakeDestinationDriver,
     clock: Arc<dyn Clock>,
     metrics: Arc<dyn ServiceMetrics>,
     secrets: Arc<dyn IntegrationSecrets>,
-    renew_every: Duration,
-    round_budget: Duration,
-    loopback_for_every_scope: bool,
+    pub(super) renew_every: Duration,
+    pub(super) round_budget: Duration,
+    pub(super) loopback_for_every_scope: bool,
 }
 
 impl Rig {
-    fn new(policy: BatchPolicy) -> Rig {
+    pub(super) fn new(policy: BatchPolicy) -> Rig {
         Rig::with_driver(FakeDestinationDriver::new(policy))
     }
 
-    fn with_driver(driver: FakeDestinationDriver) -> Rig {
+    pub(super) fn with_driver(driver: FakeDestinationDriver) -> Rig {
         let defaults = DeliveryConfig::new(InstanceId::new(Ulid::new()));
         Rig {
             driver,
@@ -259,45 +259,45 @@ impl Rig {
         }
     }
 
-    fn clock(mut self, clock: Arc<dyn Clock>) -> Rig {
+    pub(super) fn clock(mut self, clock: Arc<dyn Clock>) -> Rig {
         self.clock = clock;
         self
     }
 
-    fn metrics(mut self, metrics: Arc<dyn ServiceMetrics>) -> Rig {
+    pub(super) fn metrics(mut self, metrics: Arc<dyn ServiceMetrics>) -> Rig {
         self.metrics = metrics;
         self
     }
 
-    fn secrets(mut self, secrets: Arc<dyn IntegrationSecrets>) -> Rig {
+    pub(super) fn secrets(mut self, secrets: Arc<dyn IntegrationSecrets>) -> Rig {
         self.secrets = secrets;
         self
     }
 
-    fn renew_every(mut self, every: Duration) -> Rig {
+    pub(super) fn renew_every(mut self, every: Duration) -> Rig {
         self.renew_every = every;
         self
     }
 
-    fn loopback_for_every_scope(mut self) -> Rig {
+    pub(super) fn loopback_for_every_scope(mut self) -> Rig {
         self.loopback_for_every_scope = true;
         self
     }
 
-    fn round_budget(mut self, budget: Duration) -> Rig {
+    pub(super) fn round_budget(mut self, budget: Duration) -> Rig {
         self.round_budget = budget;
         self
     }
 }
 
-struct Env {
-    _db: TestDb,
-    pool: PgPool,
-    pools: PgPools,
-    egress: Arc<EgressFactory>,
+pub(super) struct Env {
+    pub(super) _db: TestDb,
+    pub(super) pool: PgPool,
+    pub(super) pools: PgPools,
+    pub(super) egress: Arc<EgressFactory>,
 }
 
-async fn setup(case: &str) -> Env {
+pub(super) async fn setup(case: &str) -> Env {
     let db = TestDb::fresh(case).unwrap();
     let pool = db.pool().await.unwrap();
     let pools = PgPools::connect(&PoolsConfig {
@@ -333,24 +333,24 @@ async fn setup(case: &str) -> Env {
     }
 }
 
-struct CursorRow {
-    cursor_seq: i64,
-    state: String,
-    lease_epoch: i64,
-    consecutive_failures: i32,
-    breaker_state: String,
-    last_error: Option<String>,
-    leased: bool,
-    next_micros: i64,
+pub(super) struct CursorRow {
+    pub(super) cursor_seq: i64,
+    pub(super) state: String,
+    pub(super) lease_epoch: i64,
+    pub(super) consecutive_failures: i32,
+    pub(super) breaker_state: String,
+    pub(super) last_error: Option<String>,
+    pub(super) leased: bool,
+    pub(super) next_micros: i64,
 }
 
-struct Running {
-    shutdown: CancellationToken,
-    task: JoinHandle<()>,
+pub(super) struct Running {
+    pub(super) shutdown: CancellationToken,
+    pub(super) task: JoinHandle<()>,
 }
 
 impl Running {
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.shutdown.cancel();
         tokio::time::timeout(Duration::from_secs(10), self.task)
             .await
@@ -358,20 +358,20 @@ impl Running {
             .unwrap();
     }
 
-    async fn abort(self) {
+    pub(super) async fn abort(self) {
         self.task.abort();
         assert!(self.task.await.unwrap_err().is_cancelled());
     }
 }
 
-fn start(worker: Arc<Worker>) -> Running {
+pub(super) fn start(worker: Arc<Worker>) -> Running {
     let shutdown = CancellationToken::new();
     let signal = shutdown.clone();
     let task = tokio::spawn(worker.run(signal));
     Running { shutdown, task }
 }
 
-async fn eventually<F, Fut>(what: &str, mut condition: F)
+pub(super) async fn eventually<F, Fut>(what: &str, mut condition: F)
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = bool>,
@@ -383,18 +383,18 @@ where
     }
 }
 
-fn org_scope(ids: &FixtureIds) -> IntegrationScope {
+pub(super) fn org_scope(ids: &FixtureIds) -> IntegrationScope {
     IntegrationScope::Org(OrgId::new(ids.org))
 }
 
-fn team_scope(ids: &FixtureIds) -> IntegrationScope {
+pub(super) fn team_scope(ids: &FixtureIds) -> IntegrationScope {
     IntegrationScope::Team {
         org: OrgId::new(ids.org),
         team: TeamId::new(ids.team),
     }
 }
 
-fn key_scope(ids: &FixtureIds) -> IntegrationScope {
+pub(super) fn key_scope(ids: &FixtureIds) -> IntegrationScope {
     IntegrationScope::Key {
         org: OrgId::new(ids.org),
         team: TeamId::new(ids.team),
@@ -403,12 +403,12 @@ fn key_scope(ids: &FixtureIds) -> IntegrationScope {
 }
 
 impl Env {
-    async fn close(self) {
+    pub(super) async fn close(self) {
         self.pool.close().await;
         self.pools.close().await.unwrap();
     }
 
-    fn worker(&self, rig: Rig) -> Arc<Worker> {
+    pub(super) fn worker(&self, rig: Rig) -> Arc<Worker> {
         let mut cfg = DeliveryConfig::new(InstanceId::new(Ulid::new()));
         cfg.poll_interval = Duration::from_millis(20);
         cfg.idle_reclaim = Duration::from_millis(50);
@@ -436,11 +436,11 @@ impl Env {
         ))
     }
 
-    fn repo(&self) -> PgIntegrations {
+    pub(super) fn repo(&self) -> PgIntegrations {
         PgIntegrations::new(&self.pools)
     }
 
-    async fn add(&self, name: &str, scope: IntegrationScope, endpoint: &str) -> IntegrationId {
+    pub(super) async fn add(&self, name: &str, scope: IntegrationScope, endpoint: &str) -> IntegrationId {
         let rec = IntegrationRecord {
             id: IntegrationId::new(Ulid::new()),
             kind: IntegrationKind::GenericApi,
@@ -459,14 +459,14 @@ impl Env {
         rec.id
     }
 
-    async fn tenant(&self) -> FixtureIds {
+    pub(super) async fn tenant(&self) -> FixtureIds {
         TenantFixture::insert_org_team_key(&self.pool)
             .await
             .unwrap()
     }
 
     /// Appends `from..=to` to the event log and moves the watermark.
-    async fn log_events(
+    pub(super) async fn log_events(
         &self,
         from: i64,
         to: i64,
@@ -494,7 +494,7 @@ impl Env {
             .unwrap();
     }
 
-    async fn event_ids(&self) -> BTreeMap<i64, String> {
+    pub(super) async fn event_ids(&self) -> BTreeMap<i64, String> {
         sqlx::query!("SELECT seq, event_id FROM event_log ORDER BY seq")
             .fetch_all(&self.pool)
             .await
@@ -504,7 +504,7 @@ impl Env {
             .collect()
     }
 
-    async fn cursor(&self, id: IntegrationId) -> CursorRow {
+    pub(super) async fn cursor(&self, id: IntegrationId) -> CursorRow {
         sqlx::query_as!(
             CursorRow,
             r#"SELECT cursor_seq, state, lease_epoch, consecutive_failures, breaker_state, last_error,
@@ -518,21 +518,21 @@ impl Env {
         .unwrap()
     }
 
-    async fn wait_cursor(&self, id: IntegrationId, seq: i64) {
+    pub(super) async fn wait_cursor(&self, id: IntegrationId, seq: i64) {
         eventually("the cursor to reach the seq", || async move {
             self.cursor(id).await.cursor_seq == seq
         })
         .await;
     }
 
-    async fn wait_failures(&self, id: IntegrationId, failures: i32) {
+    pub(super) async fn wait_failures(&self, id: IntegrationId, failures: i32) {
         eventually("the failure count", || async move {
             self.cursor(id).await.consecutive_failures == failures
         })
         .await;
     }
 
-    async fn consent(&self, org: Ulid, id: IntegrationId) {
+    pub(super) async fn consent(&self, org: Ulid, id: IntegrationId) {
         sqlx::query!(
             "INSERT INTO plugin_consents (org_id, target_kind, target_id, consented_by)
              VALUES ($1, 'integration', $2, 'tests')",
@@ -544,7 +544,7 @@ impl Env {
         .unwrap();
     }
 
-    async fn outbox_ops_text(&self) -> String {
+    pub(super) async fn outbox_ops_text(&self) -> String {
         sqlx::query_scalar!(r#"SELECT metadata::text AS "m!" FROM event_outbox WHERE kind = 'ops'"#)
             .fetch_all(&self.pool)
             .await
@@ -553,7 +553,7 @@ impl Env {
     }
 }
 
-fn micros(t: Timestamp) -> i64 {
+pub(super) fn micros(t: Timestamp) -> i64 {
     t.as_microsecond()
 }
 

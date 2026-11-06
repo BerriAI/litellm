@@ -426,6 +426,7 @@ fn parked(event: IntegrationEvent, reason: &str, attempts: u32) -> DlqEntry {
         reason: reason.to_owned(),
         attempts,
         parked_at: parked_at(),
+        had_content: false,
     }
 }
 
@@ -435,7 +436,10 @@ async fn dlq_push_replay_discard_roundtrip() {
         let h = harness("integrations_dlq").await;
         let id = h.add("dlq").await;
         let usage = parked(usage_ie(5), "bad request", 3);
-        let alert = parked(alert_ie(9), "payload too large", 1);
+        let alert = DlqEntry {
+            had_content: true,
+            ..parked(alert_ie(9), "payload too large", 1)
+        };
         h.repo.push(id, &alert).await.unwrap();
         h.repo.push(id, &usage).await.unwrap();
 

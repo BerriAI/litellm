@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DO $$ BEGIN\n               EXECUTE format('ALTER DATABASE %I SET search_path = public, pg_catalog',\n                              current_database());\n             END $$",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "cf4c2c3162dfc29d8246d4535be2143bd3e865952ebf77c484a1a1999425072c"
+}

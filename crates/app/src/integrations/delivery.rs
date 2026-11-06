@@ -13,7 +13,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_domain::alerting::AlertType;
-use litellm_domain::ids::{InstanceId, OrgId};
+use litellm_domain::ids::{InstanceId, IntegrationId, OrgId};
 use litellm_domain::integrations::binding::{endpoint_of, scope_owner};
 use litellm_domain::integrations::{
     BatchPolicy, DeliveryError, EventBody, IntegrationEvent, IntegrationScope, RETRY_AFTER_CAP,
@@ -28,7 +28,7 @@ use litellm_ports::egress::{DriverRegistry, EgressError, EgressProvider};
 use litellm_ports::integration::{
     ClaimedCursor, CursorError, CursorRepo, DeliveryCx, DlqEntry, DlqRepo, EventLogRepo,
     FailureRecord, IntegrationDriver, IntegrationRecord, IntegrationRepo, LEASE_TTL, RangeQuery,
-    ResolvedConfig,
+    RepoError, ResolvedConfig,
 };
 use litellm_ports::telemetry::{DeliveryOutcome, ServiceMetrics};
 use rand::RngCore;
@@ -37,6 +37,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::bisect::{BisectOutcome, Probe, bisect};
 use super::secret_opener::{IntegrationSecrets, SecretOpenError};
 
 /// The longest one destination keeps a slot in one round, bisection included (D25).
@@ -88,6 +89,27 @@ pub struct DeliveryServices {
     pub ops: Arc<dyn OpsAlertWriter>,
     pub metrics: Arc<dyn ServiceMetrics>,
     pub clock: Arc<dyn Clock>,
+}
+
+/// How a dead letter replay ended: the event reached the destination and left the dead letter
+/// queue. `content_expired` says the event had content that the metadata copy no longer carries,
+/// so it was sent without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayOutcome {
+    pub content_expired: bool,
+}
+
+/// Why a replay did not deliver; the dead letter stays parked in every case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ReplayError {
+    #[error("destination or dead letter not found")]
+    NotFound,
+    #[error("no driver serves the destination")]
+    NoDriver,
+    #[error("the destination did not take the event: {0}")]
+    Delivery(DeliveryError),
+    #[error("the dead letter store is unavailable")]
+    Unavailable,
 }
 
 pub struct DeliveryWorker<E, C, D, R> {
@@ -229,6 +251,51 @@ where
     /// holds up the others or the leasing loop.
     pub fn run(self: Arc<Self>, shutdown: CancellationToken) -> BoxFuture<'static, ()> {
         Box::pin(async move { self.run_loop(shutdown).await })
+    }
+
+    /// Sends the dead letter `seq` of `integration` to its destination once, from the stored
+    /// metadata copy, and removes it from the queue when the destination takes it. The event log
+    /// row is not consulted: it may be gone by retention.
+    pub async fn replay(
+        &self,
+        integration: IntegrationId,
+        seq: u64,
+    ) -> Result<ReplayOutcome, ReplayError> {
+        let rec = self
+            .integrations
+            .by_id(integration)
+            .await
+            .map_err(store_failure)?
+            .ok_or(ReplayError::NotFound)?;
+        let driver = self
+            .svc
+            .drivers
+            .integration(rec.kind)
+            .ok_or(ReplayError::NoDriver)?;
+        let entry = self
+            .dlq
+            .replay(integration, seq)
+            .await
+            .map_err(store_failure)?;
+        let sent = tokio::time::timeout(
+            self.cfg.round_budget,
+            self.attempt(&rec, driver.as_ref(), std::slice::from_ref(&entry.event)),
+        )
+        .await
+        .unwrap_or(Err(DeliveryError::Retryable { retry_after: None }));
+        sent.map_err(ReplayError::Delivery)?;
+        self.svc
+            .metrics
+            .integration_delivery(rec.kind.id(), DeliveryOutcome::Delivered);
+        match self.dlq.discard(integration, seq).await {
+            Ok(()) | Err(RepoError::NotFound) => {}
+            Err(error) => {
+                tracing::warn!(integration = %integration, seq, %error, "replayed dead letter was not removed");
+            }
+        }
+        Ok(ReplayOutcome {
+            content_expired: entry.had_content,
+        })
     }
 
     async fn run_loop(self: &Arc<Self>, shutdown: CancellationToken) {
@@ -514,9 +581,7 @@ where
                 Ok(()) => return self.succeed(round, &batch, plan.to).await,
                 Err(DeliveryError::PermanentEvent { index }) => {
                     let Some(rejected) = rejected_index(index, batch.len()) else {
-                        return Err(self
-                            .fail(round, DeliveryError::PermanentEvent { index })
-                            .await);
+                        return self.isolate(round, &batch, plan.to).await;
                     };
                     self.park(round, &batch.remove(rejected)).await?;
                     if batch.is_empty() {
@@ -583,6 +648,7 @@ where
             reason: "rejected by the destination".to_owned(),
             attempts: 1,
             parked_at: self.svc.clock.now(),
+            had_content: event.content.is_some(),
         };
         self.dlq.push(round.rec.id, &entry).await.map_err(|error| {
             tracing::error!(integration = %round.rec.id, seq = event.seq, %error, "dead letter write failed");
@@ -593,6 +659,56 @@ where
             .metrics
             .integration_delivery(round.rec.kind.id(), DeliveryOutcome::PermanentEvent);
         Ok(())
+    }
+
+    /// The destination refused the batch without naming an event: halves it until the bad
+    /// events are known, parks them and moves the cursor over everything that was resolved. A
+    /// search that has to stop leaves the cursor behind the first unresolved event and backs
+    /// off, or pauses the destination when it is misconfigured.
+    async fn isolate(
+        &self,
+        round: &mut Round<'_, C>,
+        batch: &[IntegrationEvent],
+        to: u64,
+    ) -> Result<(), Stop> {
+        let mut probe = RoundProbe {
+            worker: self,
+            round: &mut *round,
+            interrupt: None,
+        };
+        let outcome = bisect(batch, &mut probe).await;
+        let interrupt = probe.interrupt;
+        for event in batch
+            .iter()
+            .filter(|event| outcome.poisoned.contains(&event.seq))
+        {
+            self.park(round, event).await?;
+        }
+        if let Some(interrupt) = interrupt {
+            return Err(interrupt.into());
+        }
+        if !outcome.stopped() {
+            return if outcome.delivered.is_empty() {
+                self.move_cursor(round, to, round.breaker).await
+            } else {
+                self.succeed(round, batch, to).await
+            };
+        }
+        if let Some(resolved) = resolved_through(batch, &outcome) {
+            self.move_cursor(round, resolved, round.breaker).await?;
+        }
+        Err(match outcome.refused {
+            Some(reason) => {
+                self.pause(&round.lease.cursor, round.breaker, &round.rec, reason)
+                    .await
+            }
+            None => {
+                let error = DeliveryError::Retryable {
+                    retry_after: outcome.retry_after,
+                };
+                self.retry(round, error, outcome.retry_after).await
+            }
+        })
     }
 
     async fn fail(&self, round: &mut Round<'_, C>, error: DeliveryError) -> Stop {
@@ -662,6 +778,68 @@ where
             tracing::warn!(integration = %rec.id, %error, "misconfigured alert was not written");
         }
         Stop::Yield
+    }
+}
+
+/// The batch's sends during a bisection: each probe renews the lease on schedule and gives up at
+/// the round deadline like any other send. A lost lease or a shutdown ends the search as a
+/// failed probe and is reported through `interrupt`.
+struct RoundProbe<'a, 'r, E, C, D, R> {
+    worker: &'a DeliveryWorker<E, C, D, R>,
+    round: &'a mut Round<'r, C>,
+    interrupt: Option<Interrupt>,
+}
+
+impl<E, C, D, R> Probe for RoundProbe<'_, '_, E, C, D, R>
+where
+    E: EventLogRepo + 'static,
+    C: CursorRepo + 'static,
+    D: DlqRepo + 'static,
+    R: IntegrationRepo + 'static,
+{
+    fn send<'a>(
+        &'a mut self,
+        events: &'a [IntegrationEvent],
+    ) -> BoxFuture<'a, Result<(), DeliveryError>> {
+        Box::pin(async move {
+            let round = &mut *self.round;
+            let sent = round
+                .lease
+                .guard(
+                    self.worker
+                        .attempt(&round.rec, round.driver.as_ref(), events),
+                )
+                .await;
+            match sent {
+                Ok(result) => result,
+                Err(Interrupt::Budget) => Err(DeliveryError::Retryable { retry_after: None }),
+                Err(other) => {
+                    self.interrupt = Some(other);
+                    Err(DeliveryError::Retryable { retry_after: None })
+                }
+            }
+        })
+    }
+}
+
+/// The seq of the last event of the longest leading run of `batch` the search resolved.
+fn resolved_through(batch: &[IntegrationEvent], outcome: &BisectOutcome) -> Option<u64> {
+    batch
+        .iter()
+        .take_while(|event| {
+            outcome.delivered.contains(&event.seq) || outcome.poisoned.contains(&event.seq)
+        })
+        .last()
+        .map(|event| event.seq)
+}
+
+fn store_failure(error: RepoError) -> ReplayError {
+    match error {
+        RepoError::NotFound => ReplayError::NotFound,
+        other => {
+            tracing::warn!(error = %other, "dead letter store failed");
+            ReplayError::Unavailable
+        }
     }
 }
 

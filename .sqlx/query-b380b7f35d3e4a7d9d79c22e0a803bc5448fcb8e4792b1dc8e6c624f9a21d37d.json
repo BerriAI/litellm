@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT job_name,\n                      extract(epoch FROM last_success_at)::float8 AS last_success,\n                      total_failures\n                 FROM job_runs",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "last_success",
+        "type_info": "Float8"
+      },
+      {
+        "ordinal": 2,
+        "name": "total_failures",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      null,
+      false
+    ]
+  },
+  "hash": "b380b7f35d3e4a7d9d79c22e0a803bc5448fcb8e4792b1dc8e6c624f9a21d37d"
+}

@@ -42,7 +42,7 @@ use litellm_app::inference::{
 use litellm_app::jobs::{
     ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, IdempotencyCleanup,
     JobScheduler, KeyLifecycle, ModelDiscovery, PartitionMaintenance, PriceBackfill, ProbeServices,
-    PtuAccrual,
+    PtuAccrual, partitions_ahead,
 };
 use litellm_app::ops::edge::{EventLogGate, EventLogThrottle, SharedStatus};
 use litellm_app::ops::readiness::run_publisher;
@@ -1208,14 +1208,15 @@ async fn postgres(
     Ok((pools, state.active))
 }
 
-/// Creates the ledger partitions of this UTC month and the months ahead before the instance takes
-/// traffic (E-T12-1): until an admin instance's `partition_maintenance` runs, a settlement would
-/// otherwise land in a DEFAULT partition, which makes that month's creation fail for good.
+/// Creates the ledger partitions of this UTC month and the months (days for the daily event log
+/// tables) ahead before the instance takes traffic (E-T12-1): until an admin instance's
+/// `partition_maintenance` runs, a settlement would otherwise land in a DEFAULT partition, which
+/// makes that month's creation fail for good.
 async fn ensure_partitions(pools: &PgPools, lock_timeout: Duration) -> Result<(), StartupError> {
     let partitions = PgPartitionMaintenance::new(pools, lock_timeout, Arc::new(UlidGen));
     for t in PartitionedTable::ALL {
         let created = partitions
-            .ensure_unfenced(t, DEFAULT_AHEAD_MONTHS)
+            .ensure_unfenced(t, partitions_ahead(t, DEFAULT_AHEAD_MONTHS))
             .await
             .map_err(fail(POSTGRES, Exit::Dependency, "partition_ensure_failed"))?;
         tracing::info!(event = "partitions_ensured", table = t.name(), created);
