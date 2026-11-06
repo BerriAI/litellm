@@ -10,6 +10,7 @@ pub mod reconcile;
 pub mod misc;
 mod rewrite;
 mod service;
+pub mod vector_stores;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -79,7 +80,11 @@ pub trait ResourceEndpoint: Send + Sync {
 
     /// The deployments of the placement a creation goes to. The default is all of them; a kind
     /// that lives on one deployment narrows the list.
-    fn select_targets(&self, targets: Vec<DeploymentRow>, _req: &Self::Create) -> Vec<DeploymentRow> {
+    fn select_targets(
+        &self,
+        targets: Vec<DeploymentRow>,
+        _req: &Self::Create,
+    ) -> Vec<DeploymentRow> {
         targets
     }
 

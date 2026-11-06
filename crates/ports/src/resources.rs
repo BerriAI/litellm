@@ -115,6 +115,21 @@ pub trait ResourceRepo: Send + Sync {
         limit: u32,
     ) -> BoxFuture<'a, Result<Vec<ResourceRow>, ResourceStoreError>>;
 
+    /// The `creating` and `active` children of `parent` after the cursor, oldest id first.
+    fn children<'a>(
+        &'a self,
+        parent: &'a ManagedId,
+        after: Option<&'a ManagedId>,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<ResourceRow>, ResourceStoreError>>;
+
+    /// The `creating` or `active` child of `parent` whose metadata `file_id` is `file`.
+    fn child_by_file<'a>(
+        &'a self,
+        parent: &'a ManagedId,
+        file: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ResourceRow>, ResourceStoreError>>;
+
     /// Records the binding, replacing the one of the same deployment; the attempt counter of an
     /// existing binding is kept.
     fn put_binding(&self, binding: NewBinding) -> BoxFuture<'_, Result<(), ResourceStoreError>>;
