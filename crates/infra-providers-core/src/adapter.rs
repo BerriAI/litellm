@@ -22,11 +22,11 @@ use litellm_domain::usage::normalize::{
     AnthropicUsage, DeepSeekUsage, OpenAiChatUsage, OpenAiResponsesUsage, UsageMapping,
 };
 use litellm_infra_http::{HttpClients, OutboundResponse, UrlPolicy};
-use litellm_infra_providers_core::deadline::{attempt_deadline, complete_by, stream_by};
-use litellm_infra_providers_core::error::{classify, transport_error};
-use litellm_infra_providers_core::retry_after::retry_after;
-use litellm_infra_providers_core::stream::{Frame, ndjson_frames, sse_frames};
-use litellm_infra_providers_core::transport::{PodRoute, Transport};
+use crate::deadline::{attempt_deadline, complete_by, stream_by};
+use crate::error::{classify, transport_error};
+use crate::retry_after::retry_after;
+use crate::stream::{Frame, ndjson_frames, sse_frames};
+use crate::transport::{PodRoute, Transport};
 use litellm_ports::clock::Clock;
 use litellm_ports::provider::{
     Call, CallResult, Capabilities, ChatProvider, CompletionProvider, CostBoundProvider,

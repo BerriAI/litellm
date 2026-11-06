@@ -7,7 +7,7 @@ use std::fmt;
 use globset::GlobMatcher;
 use litellm_domain::router::policy::DeploymentParams;
 use litellm_domain::usage::UsageSource;
-use litellm_infra_providers_core::error::ErrorRule;
+use crate::error::ErrorRule;
 use litellm_ports::provider::{Capabilities, DeploymentView, ParamMatrix, Protocol, ProtocolSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

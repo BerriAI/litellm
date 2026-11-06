@@ -3391,9 +3391,6 @@ dependencies = [
 name = "litellm-infra-providers-compat"
 version = "0.1.0"
 dependencies = [
- "bytes",
- "futures-util",
- "globset",
  "http",
  "litellm-domain",
  "litellm-infra-http",
@@ -3404,9 +3401,7 @@ dependencies = [
  "phf",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "thiserror 2.0.21",
- "toml",
  "tracing",
  "url",
 ]
@@ -3417,14 +3412,24 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "globset",
  "http",
  "jiff",
  "litellm-domain",
  "litellm-infra-http",
  "litellm-ports",
+ "litellm-protocol",
  "litellm-util",
+ "phf",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "toml",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -3479,7 +3484,6 @@ dependencies = [
  "http",
  "litellm-domain",
  "litellm-infra-cloud-auth",
- "litellm-infra-providers-compat",
  "litellm-infra-providers-core",
  "litellm-ports",
  "litellm-protocol",

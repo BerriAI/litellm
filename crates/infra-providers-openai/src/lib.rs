@@ -7,7 +7,7 @@ pub mod azure;
 pub mod chat;
 pub mod responses;
 
-use litellm_infra_providers_compat::quirks::{
+use litellm_infra_providers_core::quirks::{
     CompatQuirks, QuirkCx, QuirkError, QuirkRegistry, QuirkReport, UpstreamRequest,
 };
 use litellm_ports::provider::{Protocol, ProtocolSet};
@@ -63,7 +63,7 @@ pub static QUIRKS: QuirkRegistry = phf::phf_map! {
 
 impl OpenAiAdapter {
     pub fn openai(
-        deps: &litellm_infra_providers_compat::adapter::CompatDeps,
+        deps: &litellm_infra_providers_core::adapter::CompatDeps,
     ) -> Result<OpenAiAdapter, BuildError> {
         OpenAiAdapter::new(deps, &QUIRKS)
     }
@@ -71,7 +71,7 @@ impl OpenAiAdapter {
 
 impl AzureOpenAiAdapter {
     pub fn azure(
-        deps: &litellm_infra_providers_compat::adapter::CompatDeps,
+        deps: &litellm_infra_providers_core::adapter::CompatDeps,
     ) -> Result<AzureOpenAiAdapter, BuildError> {
         AzureOpenAiAdapter::new(deps, &QUIRKS)
     }

@@ -3,7 +3,7 @@
 //! than 1 and, from gpt-5.1 on, sampling parameters are accepted only while the reasoning effort is
 //! `none`. Which parameters a model never takes is in the spec's model rules.
 
-use litellm_infra_providers_compat::quirks::{QuirkError, QuirkReport, UpstreamRequest};
+use litellm_infra_providers_core::quirks::{QuirkError, QuirkReport, UpstreamRequest};
 use litellm_ports::provider::FrozenBody;
 use litellm_protocol::chat;
 use serde_json::Value;

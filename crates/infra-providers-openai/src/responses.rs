@@ -2,7 +2,7 @@
 //! adapter forces it), so every reasoning item must come back with its encrypted content or the
 //! next turn cannot replay it (design 8.4).
 
-use litellm_infra_providers_compat::quirks::{QuirkError, QuirkReport, UpstreamRequest};
+use litellm_infra_providers_core::quirks::{QuirkError, QuirkReport, UpstreamRequest};
 use litellm_ports::provider::FrozenBody;
 
 pub const ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";
