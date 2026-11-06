@@ -442,4 +442,50 @@ mod binding {
             Err(BindingError::OriginNotAllowed)
         );
     }
+
+    #[test]
+    fn credential_travels_only_over_https_and_suffix_entries_only_on_the_default_port() {
+        let org = OrgId::new(Ulid::new());
+        let scope = IntegrationScope::Org(org);
+        let check = |entries: &[&str], endpoint: &str| {
+            let origins: Vec<String> = entries.iter().map(|e| (*e).to_owned()).collect();
+            check_binding(
+                &scope,
+                Some(&url(endpoint)),
+                CredentialFacts {
+                    owner_org: Some(org),
+                    owner_user: None,
+                    allowed_origins: &origins,
+                },
+            )
+        };
+        let suffix = [".example.com"];
+        assert_eq!(check(&suffix, "https://x.example.com/in"), Ok(()));
+        assert_eq!(check(&suffix, "https://x.example.com:443/in"), Ok(()));
+        assert_eq!(
+            check(&suffix, "http://x.example.com/in"),
+            Err(BindingError::OriginNotAllowed)
+        );
+        assert_eq!(
+            check(&suffix, "https://x.example.com:8443/in"),
+            Err(BindingError::OriginNotAllowed)
+        );
+        assert_eq!(
+            check(&["http://x.example.com"], "http://x.example.com/in"),
+            Err(BindingError::OriginNotAllowed),
+            "an exact http entry still does not carry a secret"
+        );
+        assert_eq!(
+            check(
+                &["https://x.example.com:8443"],
+                "https://x.example.com:8443/in"
+            ),
+            Ok(()),
+            "an exact entry that names the port allows it"
+        );
+        assert!(
+            origin_matches(".example.com", &url("http://x.example.com:8080/")),
+            "without a credential the shared matcher keeps its upstream meaning"
+        );
+    }
 }
