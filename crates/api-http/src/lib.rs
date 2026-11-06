@@ -8,4 +8,5 @@ pub mod error;
 pub mod inbound;
 pub mod inference;
 pub mod ops;
+mod resources;
 mod responses;

@@ -2357,6 +2357,7 @@ dependencies = [
  "ipnet",
  "litellm-app",
  "litellm-domain",
+ "litellm-protocol",
  "litellm-util",
  "serde",
  "serde_json",

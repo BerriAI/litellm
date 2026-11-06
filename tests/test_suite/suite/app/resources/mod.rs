@@ -5,6 +5,7 @@
 //! `Kind`. It returns ids and failures the tests choose and imitates no provider's bytes. The
 //! ownership, state machines, sealing, id translation and compensation run for real.
 
+mod misc;
 mod reconcile;
 mod rewrite;
 mod router_filter;

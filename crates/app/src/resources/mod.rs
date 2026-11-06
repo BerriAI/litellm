@@ -6,6 +6,7 @@
 //! [`ResourceRefSet`] of a request that was authorized to use them.
 
 pub mod reconcile;
+pub mod misc;
 mod rewrite;
 mod service;
 
