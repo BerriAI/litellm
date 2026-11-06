@@ -159,6 +159,11 @@ fn bucket(t: AlertType, at: Timestamp) -> i64 {
         .map_or(0, |w| at.as_second().div_euclid(w))
 }
 
+/// Length-prefixed so free text containing `:` cannot forge another alert's key.
+fn component(s: &str) -> String {
+    format!("{}#{s}", s.len())
+}
+
 pub fn dedup_key(a: &AlertFacts) -> String {
     match a {
         AlertFacts::LlmException {
@@ -167,7 +172,13 @@ pub fn dedup_key(a: &AlertFacts) -> String {
             at,
         } => {
             let t = AlertType::LlmExceptions;
-            format!("{}:{deployment}:{error_class}:{}", t.name(), bucket(t, *at))
+            format!(
+                "{}:{}:{}:{}",
+                t.name(),
+                component(deployment),
+                component(error_class),
+                bucket(t, *at)
+            )
         }
         AlertFacts::Budget {
             scope,
@@ -175,8 +186,12 @@ pub fn dedup_key(a: &AlertFacts) -> String {
             threshold,
             limit_fingerprint,
         } => format!(
-            "{}:{scope}:{period}:{threshold}:{limit_fingerprint}",
-            AlertType::BudgetAlerts.name()
+            "{}:{}:{}:{}:{}",
+            AlertType::BudgetAlerts.name(),
+            component(scope),
+            component(period),
+            component(threshold),
+            component(limit_fingerprint)
         ),
         AlertFacts::UserSpend {
             alert_type,
@@ -191,8 +206,9 @@ pub fn dedup_key(a: &AlertFacts) -> String {
             report,
             window_start,
         } => format!(
-            "{}:{report}:{}",
+            "{}:{}:{}",
             alert_type.name(),
+            component(report),
             window_start.as_second()
         ),
         AlertFacts::Mcp {
@@ -200,7 +216,12 @@ pub fn dedup_key(a: &AlertFacts) -> String {
             server,
             kind,
             signature,
-        } => format!("{}:{server}:{kind}:{signature}", alert_type.name()),
+        } => format!(
+            "{}:{server}:{}:{}",
+            alert_type.name(),
+            component(kind),
+            component(signature)
+        ),
         AlertFacts::Operation { operation } => {
             format!("{}:{operation}", AlertType::LlmRequestsHanging.name())
         }
@@ -213,8 +234,9 @@ pub fn dedup_key(a: &AlertFacts) -> String {
             subject,
             at,
         } => format!(
-            "{}:{subject}:{}",
+            "{}:{}:{}",
             alert_type.name(),
+            component(subject),
             bucket(*alert_type, *at)
         ),
     }

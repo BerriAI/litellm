@@ -425,64 +425,118 @@ fn deprecation_tiers_by_distance() {
 #[test]
 fn org_admin_cannot_route_platform_alerts() {
     let own = org(1);
-    let scoped = route(AlertPattern::Any, RouteScope::Org(own), Level::Low, 1);
+    let typed = |ty, scope| route(AlertPattern::Type(ty), scope, Level::Low, 1);
     let admin = RouteActor::OrgAdmin(own);
-    assert_eq!(may_route(admin, &scoped, AlertType::BudgetAlerts), Ok(()));
-    assert_eq!(may_route(admin, &scoped, AlertType::TeamUpdated), Ok(()));
-    assert_eq!(may_route(admin, &scoped, AlertType::OutageAlerts), Ok(()));
+    let own_scope = RouteScope::Org(own);
+    for ty in [
+        AlertType::BudgetAlerts,
+        AlertType::TeamUpdated,
+        AlertType::OutageAlerts,
+    ] {
+        assert_eq!(may_route(admin, &typed(ty, own_scope)), Ok(()), "{ty:?}");
+    }
+    for ty in [
+        AlertType::DbExceptions,
+        AlertType::JobFailed,
+        AlertType::SpendReports,
+    ] {
+        assert_eq!(
+            may_route(admin, &typed(ty, own_scope)),
+            Err(RouteForbidden::PlatformAlert(ty))
+        );
+    }
+
+    let wildcard = route(AlertPattern::Any, own_scope, Level::Low, 1);
     assert_eq!(
-        may_route(admin, &scoped, AlertType::DbExceptions),
-        Err(RouteForbidden::PlatformAlert(AlertType::DbExceptions))
-    );
-    assert_eq!(
-        may_route(admin, &scoped, AlertType::JobFailed),
-        Err(RouteForbidden::PlatformAlert(AlertType::JobFailed))
-    );
-    assert_eq!(
-        may_route(admin, &scoped, AlertType::SpendReports),
-        Err(RouteForbidden::PlatformAlert(AlertType::SpendReports))
+        may_route(admin, &wildcard),
+        Err(RouteForbidden::WildcardNotAllowed)
     );
 
-    let in_team = route(
-        AlertPattern::Any,
-        RouteScope::Team {
-            org: own,
-            team: team(5),
-        },
-        Level::Low,
-        1,
-    );
-    assert_eq!(may_route(admin, &in_team, AlertType::BudgetAlerts), Ok(()));
-    let global = route(AlertPattern::Any, RouteScope::Global, Level::Low, 1);
+    let in_team = RouteScope::Team {
+        org: own,
+        team: team(5),
+    };
     assert_eq!(
-        may_route(admin, &global, AlertType::BudgetAlerts),
-        Err(RouteForbidden::ForeignScope)
+        may_route(admin, &typed(AlertType::BudgetAlerts, in_team)),
+        Ok(())
     );
-    let other = route(AlertPattern::Any, RouteScope::Org(org(2)), Level::Low, 1);
-    assert_eq!(
-        may_route(admin, &other, AlertType::BudgetAlerts),
-        Err(RouteForbidden::ForeignScope)
-    );
-    let foreign_team = route(
-        AlertPattern::Any,
+    let budget = |scope| typed(AlertType::BudgetAlerts, scope);
+    for foreign in [
+        RouteScope::Global,
+        RouteScope::Org(org(2)),
         RouteScope::Team {
             org: org(2),
             team: team(5),
         },
-        Level::Low,
-        1,
-    );
-    assert_eq!(
-        may_route(admin, &foreign_team, AlertType::BudgetAlerts),
-        Err(RouteForbidden::ForeignScope)
-    );
+    ] {
+        assert_eq!(
+            may_route(admin, &budget(foreign)),
+            Err(RouteForbidden::ForeignScope)
+        );
+    }
 
     let platform = RouteActor::PlatformAdmin;
+    let global = RouteScope::Global;
     assert_eq!(
-        may_route(platform, &global, AlertType::DbExceptions),
+        may_route(platform, &typed(AlertType::DbExceptions, global)),
         Ok(())
     );
-    assert_eq!(may_route(platform, &other, AlertType::JobFailed), Ok(()));
+    assert_eq!(
+        may_route(platform, &route(AlertPattern::Any, global, Level::Low, 1)),
+        Ok(())
+    );
+}
+
+#[test]
+fn dedup_key_parts_cannot_be_forged_with_separators() {
+    let keyed = |subject: &str, at| {
+        dedup_key(&AlertFacts::Keyed {
+            alert_type: AlertType::JobFailed,
+            subject: subject.to_owned(),
+            at: t(at),
+        })
+    };
+    assert_ne!(keyed("a:1", 0), keyed("a", 0));
+    assert_eq!(keyed("a:1", 0), keyed("a:1", 0));
+
+    let exception = |dep: &str, class: &str| {
+        dedup_key(&AlertFacts::LlmException {
+            deployment: dep.to_owned(),
+            error_class: class.to_owned(),
+            at: t(0),
+        })
+    };
+    assert_ne!(exception("a:b", "c"), exception("a", "b:c"));
+    assert_eq!(exception("a:b", "c"), exception("a:b", "c"));
+
+    let budget = |scope: &str, period: &str| {
+        dedup_key(&AlertFacts::Budget {
+            scope: scope.to_owned(),
+            period: period.to_owned(),
+            threshold: "95".to_owned(),
+            limit_fingerprint: "f".to_owned(),
+        })
+    };
+    assert_ne!(budget("x:y", "z"), budget("x", "y:z"));
+
+    let mcp = |kind: &str, sig: &str| {
+        dedup_key(&AlertFacts::Mcp {
+            alert_type: AlertType::McpPinnedToolsChanged,
+            server: McpServerId::new(u(3)),
+            kind: kind.to_owned(),
+            signature: sig.to_owned(),
+        })
+    };
+    assert_ne!(mcp("a:b", "c"), mcp("a", "b:c"));
+
+    let report = |name: &str| {
+        dedup_key(&AlertFacts::Report {
+            alert_type: AlertType::DailyReports,
+            report: name.to_owned(),
+            window_start: t(0),
+        })
+    };
+    assert_ne!(report("a:1"), report("a"));
 }
 
 #[test]

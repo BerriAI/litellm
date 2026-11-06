@@ -92,6 +92,8 @@ pub enum RouteActor {
 pub enum RouteForbidden {
     #[error("only a platform admin may configure routes for {0:?} alerts")]
     PlatformAlert(AlertType),
+    #[error("an org admin may not configure a wildcard route")]
+    WildcardNotAllowed,
     #[error("an org admin may only configure routes scoped to their own organization")]
     ForeignScope,
 }
@@ -122,12 +124,16 @@ fn org_configurable(t: AlertType) -> bool {
     )
 }
 
-pub fn may_route(actor: RouteActor, r: &AlertRoute, a: AlertType) -> Result<(), RouteForbidden> {
+pub fn may_route(actor: RouteActor, r: &AlertRoute) -> Result<(), RouteForbidden> {
     let RouteActor::OrgAdmin(own) = actor else {
         return Ok(());
     };
-    if !org_configurable(a) {
-        return Err(RouteForbidden::PlatformAlert(a));
+    match r.pattern {
+        AlertPattern::Any => return Err(RouteForbidden::WildcardNotAllowed),
+        AlertPattern::Type(t) if !org_configurable(t) => {
+            return Err(RouteForbidden::PlatformAlert(t));
+        }
+        AlertPattern::Type(_) => {}
     }
     match r.scope {
         RouteScope::Org(org) | RouteScope::Team { org, .. } if org == own => Ok(()),
