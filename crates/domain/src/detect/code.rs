@@ -13,9 +13,9 @@ pub struct CodeBlock {
     /// The language the fence declares, or the guess when it declares none.
     pub lang: Option<String>,
     pub confidence: f32,
-    /// What the body looks like regardless of the declared tag; the tag is only a hint.
-    pub detected: Option<String>,
-    pub detected_confidence: f32,
+    /// Every language the body has signature tokens of, best first. A body can mix languages,
+    /// so a target language counts when it appears anywhere in this list.
+    pub detected: Vec<(String, f32)>,
     pub range: Range<usize>,
 }
 
@@ -136,21 +136,16 @@ pub fn canonical_language(tag: &str) -> String {
         .map_or(tag, |(_, canonical)| (*canonical).to_owned())
 }
 
-fn guess(body: &str) -> (Option<String>, f32) {
-    let best = SIGNATURES
+fn classify(body: &str) -> Vec<(String, f32)> {
+    let mut hits: Vec<(&str, usize)> = SIGNATURES
         .iter()
         .map(|(lang, tokens)| (*lang, tokens.iter().filter(|t| body.contains(**t)).count()))
-        .fold(None, |best: Option<(&str, usize)>, candidate| match best {
-            Some((_, hits)) if hits >= candidate.1 => best,
-            _ => Some(candidate),
-        });
-    match best {
-        Some((lang, hits)) if hits > 0 => {
-            let confidence = (1.0 - 1.0 / (hits as f32 + 1.0)).min(0.9);
-            (Some(lang.to_owned()), confidence)
-        }
-        _ => (None, 0.0),
-    }
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    hits.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    hits.into_iter()
+        .map(|(lang, n)| (lang.to_owned(), (1.0 - 1.0 / (n as f32 + 1.0)).min(0.9)))
+        .collect()
 }
 
 struct Fence {
@@ -213,9 +208,11 @@ fn block(
 ) -> CodeBlock {
     let body = normalized.text.get(body).unwrap_or_default();
     let tag = fence.info.split_whitespace().next().unwrap_or_default();
-    let (detected, detected_confidence) = guess(body);
+    let detected = classify(body);
     let (lang, confidence) = if tag.is_empty() {
-        (detected.clone(), detected_confidence)
+        detected
+            .first()
+            .map_or((None, 0.0), |(l, c)| (Some(l.clone()), *c))
     } else {
         (Some(canonical_language(tag)), 1.0)
     };
@@ -223,19 +220,20 @@ fn block(
         lang,
         confidence,
         detected,
-        detected_confidence,
         range: normalized.original(whole),
     }
 }
 
 /// Whether any fenced block is one of `langs` at `min_confidence` or better, by its declared
-/// tag or by what its body looks like: a false tag cannot hide code.
+/// tag or by any language its body looks like: neither a false tag nor tokens of another
+/// language mixed into the body can hide code.
 pub fn contains_language(text: &str, langs: &[&str], min_confidence: f32) -> bool {
     let wanted: Vec<String> = langs.iter().map(|l| canonical_language(l)).collect();
-    let matches = |lang: &Option<String>, confidence: f32| {
-        confidence >= min_confidence && lang.as_ref().is_some_and(|l| wanted.contains(l))
+    let wants = |lang: &str, confidence: f32| {
+        confidence >= min_confidence && wanted.iter().any(|w| w == lang)
     };
-    fenced_blocks(text)
-        .iter()
-        .any(|b| matches(&b.lang, b.confidence) || matches(&b.detected, b.detected_confidence))
+    fenced_blocks(text).iter().any(|b| {
+        b.lang.as_deref().is_some_and(|l| wants(l, b.confidence))
+            || b.detected.iter().any(|(l, c)| wants(l, *c))
+    })
 }
