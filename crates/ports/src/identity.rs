@@ -1465,6 +1465,14 @@ impl SpKeypair {
             cert_chain_pem,
         })
     }
+
+    pub fn key_pem(&self) -> &SecretValue {
+        &self.key_pem
+    }
+
+    pub fn cert_chain_pem(&self) -> &str {
+        &self.cert_chain_pem
+    }
 }
 
 /// The SP keys of a SAML provider: `current` signs, `next` is published ahead of a rotation.
@@ -1472,6 +1480,22 @@ impl SpKeypair {
 pub struct SpKeys {
     pub current: SpKeypair,
     pub next: Option<SpKeypair>,
+}
+
+/// Clock skew a SAML message is accepted within, in seconds, and the time past its own end that an
+/// assertion is remembered as used.
+pub const SAML_CLOCK_SKEW_S: i64 = 60;
+
+const UNTRUSTED_DISPLAY_BYTES: usize = 128;
+
+/// Text taken from a message before its signature was checked, made safe for a log line: cut to
+/// 128 bytes and shown Debug-escaped.
+pub fn display_untrusted(text: &str) -> String {
+    let cut = (0..=UNTRUSTED_DISPLAY_BYTES.min(text.len()))
+        .rev()
+        .find(|i| text.is_char_boundary(*i))
+        .unwrap_or(0);
+    format!("{:?}", text.get(..cut).unwrap_or_default())
 }
 
 /// What the ACS endpoint knows about the response it just received.
@@ -1524,14 +1548,6 @@ pub enum SamlRejection {
     Signature,
     #[error("clock: {0}")]
     Clock(&'static str),
-
-    pub fn key_pem(&self) -> &SecretValue {
-        &self.key_pem
-    }
-
-    pub fn cert_chain_pem(&self) -> &str {
-        &self.cert_chain_pem
-    }
     #[error("audience mismatch")]
     Audience,
     #[error("recipient mismatch")]
@@ -1541,22 +1557,6 @@ pub enum SamlRejection {
     #[error("in-response-to mismatch")]
     InResponseTo,
     #[error("browser binding missing or wrong")]
-/// Clock skew a SAML message is accepted within, in seconds, and the time past its own end that an
-/// assertion is remembered as used.
-pub const SAML_CLOCK_SKEW_S: i64 = 60;
-
-const UNTRUSTED_DISPLAY_BYTES: usize = 128;
-
-/// Text taken from a message before its signature was checked, made safe for a log line: cut to
-/// 128 bytes and shown Debug-escaped.
-pub fn display_untrusted(text: &str) -> String {
-    let cut = (0..=UNTRUSTED_DISPLAY_BYTES.min(text.len()))
-        .rev()
-        .find(|i| text.is_char_boundary(*i))
-        .unwrap_or(0);
-    format!("{:?}", text.get(..cut).unwrap_or_default())
-}
-
     BindingMismatch,
     #[error("unsolicited response not allowed")]
     UnsolicitedNotAllowed,
@@ -1600,16 +1600,6 @@ pub trait SamlVerifier: Send + Sync {
         sp_keys: Option<&SpKeys>,
         acs: &Url,
     ) -> Result<String, SamlRejection>;
-}
-
-/// The SP keypairs of a SAML provider, opened through the credential service; `None` when the
-/// provider has no `SamlSpKeypair` credential.
-pub trait SamlCredentials: Send + Sync {
-    fn sp_keys(
-        &self,
-        p: &ProviderRow,
-    ) -> impl Future<Output = Result<Option<SpKeys>, IdpError>> + Send;
-}
 
     /// The state of the signing certificates in the provider's metadata at `now`. Verification
     /// never consults certificate dates (a pinned key outlives its certificate), so this is what a
@@ -1626,3 +1616,13 @@ pub trait SamlCredentials: Send + Sync {
 pub struct IdpMetadataStatus {
     pub expired: bool,
     pub expires_within_30_days: bool,
+}
+
+/// The SP keypairs of a SAML provider, opened through the credential service; `None` when the
+/// provider has no `SamlSpKeypair` credential.
+pub trait SamlCredentials: Send + Sync {
+    fn sp_keys(
+        &self,
+        p: &ProviderRow,
+    ) -> impl Future<Output = Result<Option<SpKeys>, IdpError>> + Send;
+}
