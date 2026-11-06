@@ -10,7 +10,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 thiserror.workspace = true
 ulid.workspace = true
 url.workspace = true

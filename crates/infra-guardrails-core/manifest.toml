@@ -1,0 +1,34 @@
+# Guardrail driver manifest (design §8.20.1, §8.20.10). `xtask gen-integrations` validates it
+# and generates `domain::guardrails::driver_kind` (and the server registry once a P8 driver is
+# listed). Append one `[[driver]]` block per registered name; never edit generated files.
+#
+# `owner = "p8"` entries need `crate` and `driver`; `owner = "p7"` entries only reserve the
+# registered name (their behaviour lives in the MCP pipeline, §8.10).
+
+[[driver]]
+id = "mcp_end_user_permission"
+owner = "p7"
+aliases = []
+legacy_names = []
+supported_modes = ["pre_call"]
+inspects = ["tools"]
+capabilities = ["modify"]
+cost_units = []
+config_schema = ""
+secrets = []
+request_overridable = []
+data_categories = []
+
+[[driver]]
+id = "mcp_jwt_signer"
+owner = "p7"
+aliases = []
+legacy_names = []
+supported_modes = ["pre_mcp_call"]
+inspects = ["mcp_args"]
+capabilities = []
+cost_units = []
+config_schema = ""
+secrets = []
+request_overridable = []
+data_categories = []

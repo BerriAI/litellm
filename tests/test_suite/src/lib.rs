@@ -6,6 +6,7 @@ pub mod billing;
 pub mod catalog_fixture;
 pub mod env;
 pub mod fake_ollama;
+pub mod fake_guardrail_vendor;
 pub mod faults;
 pub mod http_fixture;
 pub mod license_keys;

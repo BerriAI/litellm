@@ -9,7 +9,7 @@
 use bytes::Bytes;
 use litellm_domain::guardrails::input::{
     Direction, GuardrailInput, ImageRef, Message, Role, ScanScope, TextPath, TextRef, ToolCall,
-    ToolDef,
+    ToolDef, UnscannableRef,
 };
 use litellm_domain::guardrails::verdict::{AppliedEdits, EditError, MAX_EDITED_TEXT_BYTES};
 use litellm_domain::ids::ModelGroupId;
@@ -109,6 +109,7 @@ impl GuardrailView for ProtocolView {
             direction: dir,
             texts: Vec::new(),
             images: Vec::new(),
+            unscannable: Vec::new(),
             tools: match dir {
                 Direction::Request => tool_defs(self.0, body),
                 Direction::Response => Vec::new(),
@@ -122,6 +123,7 @@ impl GuardrailView for ProtocolView {
         for segment in kept {
             input.texts.extend(segment.texts);
             input.images.extend(segment.images);
+            input.unscannable.extend(segment.unscannable);
             input.tool_calls.extend(segment.tool_calls);
         }
         input
@@ -231,6 +233,7 @@ struct Segment {
     role: Role,
     texts: Vec<TextRef>,
     images: Vec<ImageRef>,
+    unscannable: Vec<UnscannableRef>,
     tool_calls: Vec<ToolCall>,
 }
 
@@ -241,6 +244,7 @@ impl Segment {
             role,
             texts: Vec::new(),
             images: Vec::new(),
+            unscannable: Vec::new(),
             tool_calls: Vec::new(),
         }
     }
@@ -278,6 +282,13 @@ impl Segment {
                 .filter(|media| !media.is_empty())
                 .map(str::to_owned),
             size_bytes,
+        });
+    }
+
+    fn attachment(&mut self, path: &str, kind: &str) {
+        self.unscannable.push(UnscannableRef {
+            path: TextPath::new(path),
+            kind: kind.to_owned(),
         });
     }
 
@@ -444,6 +455,16 @@ fn content_parts(seg: &mut Segment, content: &Value, path: &str) {
     }
 }
 
+/// Content part types that carry audio, files or video: nothing a driver can read.
+const UNSCANNABLE_PART_TYPES: [&str; 6] = [
+    "input_audio",
+    "audio_url",
+    "file",
+    "input_file",
+    "video_url",
+    "input_video",
+];
+
 fn part_object(seg: &mut Segment, o: &Map<String, Value>, path: &str) {
     for key in ["text", "refusal"] {
         if let Some(Value::String(text)) = o.get(key) {
@@ -460,6 +481,13 @@ fn part_object(seg: &mut Segment, o: &Map<String, Value>, path: &str) {
             _ => None,
         };
         seg.url_image(path, url);
+    }
+    if let Some(kind) = o
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|kind| UNSCANNABLE_PART_TYPES.contains(kind))
+    {
+        seg.attachment(path, kind);
     }
 }
 
@@ -586,6 +614,8 @@ fn anthropic_block(
                 .and_then(|s| s.get("data"))
             {
                 main.text(join(&join(path, "source"), "data"), data);
+            } else {
+                main.attachment(path, "document");
             }
         }
         result if result.ends_with("tool_result") => {
