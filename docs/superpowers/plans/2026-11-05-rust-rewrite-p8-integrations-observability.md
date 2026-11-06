@@ -72,7 +72,7 @@
 
 P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只在 trackc（trackb 没有 `Gate`、`signature_header`、`InvitationDelivery`、`identity_wiring.rs`），P4 只有计划。因此按任务给出真实入口，未满足的依赖在任务内的对应步骤顺延，其余步骤先行：
 
-| 入口 | 任务（全部 79 个任务都在下表恰好出现一次，括号内为部分顺延的步骤） | 说明 |
+| 入口 | 任务（全部 80 个任务都在下表恰好出现一次，括号内为部分顺延的步骤） | 说明 |
 |---|---|---|
 | 只依赖 P3（trackb 现状）即可开工 | 1 至 13、17、19、21、21b、22 至 31、32 至 37、38、39b、40、40b、41、42、46、47 至 54、55、56 至 60、62、62b、65、65b、66、67、68、71 | 其中 39b 在 39 与 40b 之后；41、42 涉及附属计费的用例与 65 的 mcp 映射分别顺延到 P4、P7；47、48、51、56、58、59 与 39 中的授权测试（D21）顺延到 P6；15 的 classify 与 SSRF 部分可先行，签名部分等 P6 |
 | 等 P6（trackc 的 `Gate`、`FeatureId`、`signature_header`、P6 Task 29 的 admin 骨架、P6 Task 31 的 `identity_wiring.rs`、`InvitationDelivery`） | 14、15（签名步骤）、16b（`request_callback_override`）、18、20（含 D35 改 P6 生产者）、39（授权门控步骤）、44、45（用 P6 `signature_header`）、63、64、69、70 | trackc 合入主线后开工，合入前这些步骤不开始，其余步骤照常 |
@@ -529,6 +529,22 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 3: 实现。**
 - [ ] **Step 4: `xtask sqlx-prepare`，过滤测试** `cargo test --profile release-fast --test test_suite infra_postgres::p8_events app::pricing_p8`，期望 PASS，并复跑 P3 `app::pricing` 与 `infra_postgres::billing` 过滤集确认无回归。
 - [ ] **Step 5: 提交** `feat(billing): trace and timeline on usage events, adjustment export and persisted captured model`。
+
+### Task 17b: 会话摘要写入与 `GET /v1/sessions/{session_id}/summary`（§8.26.3 Redis 会话摘要，P11 `litellm statusline` 依赖）
+
+**Files:**
+- Create: `crates/ports/src/session_summary.rs`、`crates/infra-redis/src/session_summary.rs`、`crates/app/src/session_summary.rs`、`crates/api-http/src/session_summary.rs`；Modify: `crates/app/src/inference/{settle.rs, services.rs}`（§4.2 第 10 步异步记账，与 P3、P4 对这些文件的修改串行）、`crates/api-http/src/lib.rs`、`crates/ports/src/lib.rs`
+- Test: `tests/test_suite/suite/infra_redis/session_summary.rs`、`suite/app/session_summary.rs`、`suite/api_http/session_summary.rs`
+
+**Interfaces:**
+- Consumes：P3 的会话 id 解析（`RequestControls` 的 `session_id`，`x-litellm-session-id`），P2 的 `Principal`（key 与 owner user），`infra_redis` 客户端。
+- Produces：`ports::session_summary::SessionSummaryStore { fn record<'a>(&'a self, k: &'a SessionKey, d: &'a SessionDelta) -> BoxFuture<'a, Result<(), SessionSummaryError>>; fn get<'a>(&'a self, k: &'a SessionKey) -> BoxFuture<'a, Result<Option<SessionSummary>, SessionSummaryError>>; }`；`SessionKey { team: TeamId, session_id: String }`；`SessionDelta { owner: SessionOwner, cost_display: Decimal, served_model: String }`；`SessionOwner`（调用 key 的 owner user，keyless 主体取其 user 或 service account，取自 `Principal`）；`SessionSummary { session_id: String, requests: u64, cost_display: String, last_served_model: String }`（`cost_display` 是十进制字符串，不经 f64；`last_served_model` 取 model group 名，不取 `captured_model` 或客户端模型名，与 §8.9 同口径）。Redis 键 `lgw:sess_sum:{team}:{session_id}`（hash，`session_id` 经 sha256 前 16 字节编码后入键，客户端可控文本不直接成为键，hash tag 取 `{team}`），字段 `requests`、`cost_display`、`last_served_model`、`owner`，`HINCRBY`/`HSET` 在一个脚本里完成，TTL 24 小时（每次写刷新）。写入在 §4.2 第 10 步**异步**执行，失败只记 WARN 并计数，**不影响响应与结算**。**路由**：`GET /v1/sessions/{session_id}/summary`（数据面，key 认证，经 `ApiAuthentication`），响应 `200 SessionSummary`；授权：调用者只能读自己 owner 的会话，`owner` 不匹配、会话不存在、已过期、`session_id` 超长（上限 256 字符）一律返回**同一个** 404（体与耗时形态不区分原因）；响应**不含** prompt、response、tool 内容，也不含 key、team、user 标识；不分页（单个固定大小对象）；经 §8.2 限流（计入 rpm，statusline 每会话按 TTL 至多请求一次）。**数据丢失与回源**：设计写"丢失时从 `request_logs` 回源"，`request_logs` 在 P10（§8.26），因此本任务只定义回源端口 `SessionSummaryFallback { fn rebuild(&self, k: &SessionKey, owner: &SessionOwner) -> BoxFuture<Option<SessionSummary>> }`，P8 的默认实现返回 `None`（Redis 丢失即 404，statusline 容忍），P10 提供真实实现。**保留与脱敏**：摘要不含正文，保留 24 小时，与 `logging_policy` 无关（只含计数、费用与模型组名），org 的 `redact_identity` 不影响它因为它不含身份。
+
+- [ ] **Step 1: 写失败测试**：`session_summary::record_increments_requests_and_keeps_last_model_and_ttl_24h`（真实 Redis，三次 `record`，`requests = 3`，TTL 在 24 小时附近）、`session_summary::cost_is_accumulated_as_a_decimal_string_without_float_error`（0.1 加 0.2 精确为 0.3）、`session_summary::session_id_is_hashed_in_the_key`（键里不含原文，含 `{` `}` 的恶意 id 不能改变 hash tag 或碰撞他人键）、`session_summary::write_failure_never_fails_the_request_or_settlement`（Redis 不可用，推理 200 且结算正常，WARN 与失败计数各一）、`session_summary::summary_uses_group_name_not_captured_model`、`session_summary::route_returns_the_callers_own_session`、**`session_summary::other_owner_gets_404_identical_to_missing`**（同 team 另一用户的 key、他 team 的 key、不存在、已过期、超长 id，状态码与响应体逐字节相同，改坏版本：返回 403 或不同体必须失败）、`session_summary::response_has_no_content_or_identity_fields`（响应字段集合固定为四个）、`session_summary::unauthenticated_is_401_and_route_counts_against_rpm`、`session_summary::redis_miss_with_default_fallback_is_404_and_fallback_port_is_consulted`（注入测试回源实现只放 test-suite，窄例外）。
+- [ ] **Step 2: CP 红灯。**
+- [ ] **Step 3: 实现。**
+- [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite infra_redis::session_summary app::session_summary api_http::session_summary`，并复跑 P3 `app::inference::`，期望 PASS。
+- [ ] **Step 5: 提交** `feat(sessions): redis session summary written after settlement and served to the owning key`。
 
 ### Task 18: 集成管理 API（§8.22.6 integrations 各行、§8.11.9，D16）
 
@@ -1604,6 +1620,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 | 附录 A.3.1 | callback 验收 | 19、20 至 31、72 |
 | 附录 A.3.2 | guardrail 验收 | 45 至 61、72 |
 | 附录 A.3.8 | 告警验收 | 62、62b、63 至 69、65b、72 |
+| §8.26.3 Redis 会话摘要与 `GET /v1/sessions/{id}/summary`（P11 statusline 依赖，控制方裁定归 P8） | 写入、读取、授权与回源端口 | 17b |
 | 附录 A.3.13 的 13.5 | `x-litellm-disable-callbacks`、trace 命名与脱敏 | 16b |
 | 设计 ADR-031、ADR-035 | webhook 与 CEL 取代用户 Python、单写者排序器 | 72 |
 
@@ -1696,7 +1713,7 @@ Task 72 阶段收尾时列出被跳过的用例名全集并追加到欠账总表
 
 ## writing-plans 自审
 
-1. **覆盖**：对照表正向每一行都有任务，没有空行。设计中 P8 直接范围约 1 200 行密集条文，本计划 79 个任务（含 7 个字母后缀的拆分任务），每个任务可由一个 sonnet 实现者独立完成，驱动批次表格化而非逐驱动写成任务。
+1. **覆盖**：对照表正向每一行都有任务，没有空行。设计中 P8 直接范围约 1 200 行密集条文，本计划 80 个任务（含 8 个字母后缀任务），每个任务可由一个 sonnet 实现者独立完成，驱动批次表格化而非逐驱动写成任务。
 2. **步骤**：每步一个可检查动作，签名与测试名已定，未写函数体，没有"待补充""处理边界情况"之类不决定任何事的行；设计无判据处全部进"开放决策"表并给出推荐与理由。
 3. **类型一致**：`BreakerSnapshot`、`Admit`、`DeliveryError { Retryable, PermanentBatch, PermanentEvent }`、`IntegrationEvent`、`IntegrationScope`、`LoggingPolicy`、`GuardrailInput`、`Verdict`、`FailurePolicy`、`StreamPolicy`、`FrozenGuardrailSet`、`PluginBinding.during`、`AlertType`、`Alert`、`ServiceMetrics`、`ScrapeSource`、`Egress`、`ResolvedConfig` 在定义任务（2、3、5、7、8）与使用任务中的名称与字段一致。
 4. **Review Focus**：八条均在所属任务 Step 1 有对应测试名。
@@ -1768,3 +1785,7 @@ Task 72 阶段收尾时列出被跳过的用例名全集并追加到欠账总表
 | nit：`outbox_dedup_window` 缺 mcp 与 ops；Task 64 写"BlockRequest/SkipWithAlert"而 `alert.*` 全是 Skip；引用错位（Task 62 应为 62b，Task 16 应为 16b） | 均已改正 |
 
 数量不变：任务 79 个，开放决策 14 行。
+
+### 补充：会话摘要端点（控制方裁定归 P8）
+
+P11 的 `litellm statusline` 依赖 `GET /v1/sessions/{id}/summary`，此前所有计划都没有任务交付该端点。按设计 §8.26.3 新增 **Task 17b**（数据面，key 认证，只读自己 owner 的会话，越权与不存在同一个 404，响应不含正文与身份，Redis 24 小时 TTL，回源 `request_logs` 的端口留给 P10）。入口：只依赖 P3，已列入入口矩阵。任务数更新为 80 个（含 8 个字母后缀任务），开放决策仍为 14 行。
