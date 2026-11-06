@@ -17,6 +17,7 @@ mod integrations;
 mod keys;
 mod license;
 mod limits;
+mod logging_policy;
 mod models;
 mod money;
 mod net;
