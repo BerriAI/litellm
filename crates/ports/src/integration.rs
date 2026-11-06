@@ -12,6 +12,7 @@ use litellm_domain::integrations::policy::ContentMode;
 use litellm_domain::integrations::{
     BatchPolicy, DeliveryError, EventKind, IntegrationEvent, IntegrationKind, IntegrationScope,
 };
+use litellm_domain::license::feature::FeatureId;
 use litellm_domain::resilience::BreakerSnapshot;
 use litellm_util::secret::SecretValue;
 
@@ -296,6 +297,63 @@ pub trait CursorRepo: Send + Sync {
         integration: IntegrationId,
         now: Timestamp,
     ) -> BoxFuture<'_, Result<(), CursorError>>;
+
+    /// Parks an unlicensed destination (§8.17.13): the cursor stays where it is, no failure is
+    /// counted, the state becomes `deferred_unlicensed` and the destination is due again at
+    /// `retry_at`.
+    fn defer_unlicensed<'a>(
+        &'a self,
+        c: &'a ClaimedCursor,
+        retry_at: Timestamp,
+    ) -> BoxFuture<'a, Result<(), CursorError>>;
+
+    /// Returns every `deferred_unlicensed` cursor of a destination of one of `kinds` to
+    /// `active`, due at `now`, and reports how many moved. Cursors of other kinds stay parked.
+    fn resume_deferred<'a>(
+        &'a self,
+        kinds: &'a [IntegrationKind],
+        now: Timestamp,
+    ) -> BoxFuture<'a, Result<u64, CursorError>>;
+}
+
+/// Whether the license lets a destination use `feature` right now. The adapter over the license
+/// gate lives with the license code; `scope_key` names the owner of the destination for the
+/// gate's once-per-hour alert.
+pub trait DeliveryEntitlement: Send + Sync {
+    fn entitled(&self, feature: FeatureId, scope_key: &str) -> bool;
+}
+
+/// The bounds `[integrations] deferred_retention` and `deferred_capacity` put on the events an
+/// unlicensed destination holds back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeferredLimits {
+    pub retention: Duration,
+    pub capacity_bytes: u64,
+}
+
+/// A range of events an unlicensed destination gave up on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredEviction {
+    pub integration_id: IntegrationId,
+    pub org: Option<OrgId>,
+    pub kind: IntegrationKind,
+    pub from_seq: u64,
+    pub to_seq: u64,
+    /// Events of the range the destination would have received.
+    pub events: u64,
+}
+
+pub trait DeferredBacklogRepo: Send + Sync {
+    /// In one transaction under the job's fence: for every `deferred_unlicensed` cursor, takes
+    /// the oldest events beyond `limits` out of its range, records them in `integration_gaps`
+    /// (reason `deferred_evicted`) and moves the cursor past them. A leased holder is fenced
+    /// out. Only events the destination would receive count towards the capacity.
+    fn evict<'a>(
+        &'a self,
+        lease: &'a LeaderLease,
+        now: Timestamp,
+        limits: DeferredLimits,
+    ) -> BoxFuture<'a, Result<Vec<DeferredEviction>, JobError>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

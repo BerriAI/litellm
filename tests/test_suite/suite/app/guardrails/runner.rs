@@ -185,6 +185,8 @@ impl ServiceMetrics for Recorder {
 
     fn integration_dlq(&self, _kind: &'static str) {}
 
+    fn license_deferred_events(&self, _kind: &'static str, _evicted: u64) {}
+
     fn alert_sent(&self, _t: AlertType, _level: Level) {}
 
     fn alert_suppressed(&self, _t: AlertType, _why: Suppressed) {}

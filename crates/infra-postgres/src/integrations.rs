@@ -15,6 +15,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Display;
 use std::future::Future;
 use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use jiff::{SignedDuration, Timestamp};
@@ -30,9 +31,11 @@ use litellm_domain::resilience::{BreakerSnapshot, BreakerState};
 use litellm_ports::alerting::{AlertWriteError, OpsAlert, OpsAlertWriter};
 use litellm_ports::clock::Clock;
 use litellm_ports::integration::{
-    ClaimedCursor, CursorError, CursorRepo, DlqEntry, DlqRepo, FailureRecord, Gap, GapReason,
-    GapRepo, IntegrationRecord, IntegrationRepo, LEASE_TTL, RepoError,
+    ClaimedCursor, CursorError, CursorRepo, DeferredBacklogRepo, DeferredEviction, DeferredLimits,
+    DlqEntry, DlqRepo, FailureRecord, Gap, GapReason, GapRepo, IntegrationRecord, IntegrationRepo,
+    LEASE_TTL, RepoError,
 };
+use litellm_ports::jobs::{JobError, LeaderLease};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -41,6 +44,7 @@ use uuid::Uuid;
 
 use crate::error::DbError;
 use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros, ts_to_micros};
+use crate::jobs::fence;
 use crate::pools::PgPools;
 
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -223,7 +227,8 @@ impl PgIntegrations {
                     breaker_window_start = timestamptz 'epoch' + $6::bigint * interval '1 microsecond',
                     breaker_window_total = $7, breaker_window_failed = $8,
                     next_attempt_at = timestamptz 'epoch' + $9::bigint * interval '1 microsecond',
-                    last_error = NULL
+                    last_error = NULL,
+                    state = CASE WHEN state = 'deferred_unlicensed' THEN 'active' ELSE state END
               WHERE integration_id = $1 AND lease_epoch = $2",
             to_uuid(c.integration_id.ulid()),
             to_i64(c.lease_epoch, "lease_epoch").map_err(cursor_db)?,
@@ -254,7 +259,9 @@ impl PgIntegrations {
                     breaker_window_total = $6, breaker_window_failed = $7,
                     next_attempt_at = timestamptz 'epoch' + $8::bigint * interval '1 microsecond',
                     last_error = $9,
-                    state = CASE WHEN $10::boolean THEN 'misconfigured' ELSE state END
+                    state = CASE WHEN $10::boolean THEN 'misconfigured'
+                                 WHEN state = 'deferred_unlicensed' THEN 'active'
+                                 ELSE state END
               WHERE integration_id = $1 AND lease_epoch = $2",
             to_uuid(c.integration_id.ulid()),
             to_i64(c.lease_epoch, "lease_epoch").map_err(cursor_db)?,
@@ -350,6 +357,49 @@ impl PgIntegrations {
             Err(CursorError::NotFound)
         }
     }
+
+    async fn defer_cursor(
+        &self,
+        c: &ClaimedCursor,
+        retry_at: Timestamp,
+    ) -> Result<(), CursorError> {
+        let done = sqlx::query!(
+            "UPDATE integration_cursors
+                SET state = 'deferred_unlicensed',
+                    next_attempt_at = timestamptz 'epoch' + $3::bigint * interval '1 microsecond'
+              WHERE integration_id = $1 AND lease_epoch = $2",
+            to_uuid(c.integration_id.ulid()),
+            to_i64(c.lease_epoch, "lease_epoch").map_err(cursor_db)?,
+            ts_to_micros(retry_at)
+        )
+        .execute(&self.jobs)
+        .await
+        .map_err(cursor_db)?;
+        held(done.rows_affected())
+    }
+
+    async fn resume_kinds(
+        &self,
+        kinds: &[IntegrationKind],
+        now: Timestamp,
+    ) -> Result<u64, CursorError> {
+        let names: Vec<String> = kinds.iter().map(|kind| kind.id().to_owned()).collect();
+        let done = sqlx::query!(
+            "UPDATE integration_cursors c
+                SET state = 'active',
+                    next_attempt_at = LEAST(c.next_attempt_at,
+                      timestamptz 'epoch' + $2::bigint * interval '1 microsecond')
+               FROM integrations i
+              WHERE i.id = c.integration_id AND c.state = 'deferred_unlicensed'
+                AND i.kind = ANY($1::text[])",
+            &names,
+            ts_to_micros(now)
+        )
+        .execute(&self.jobs)
+        .await
+        .map_err(cursor_db)?;
+        Ok(done.rows_affected())
+    }
 }
 
 fn held(rows: u64) -> Result<(), CursorError> {
@@ -439,6 +489,169 @@ impl CursorRepo for PgIntegrations {
         now: Timestamp,
     ) -> Boxed<'_, Result<(), CursorError>> {
         Box::pin(self.resume_cursor(integration, now))
+    }
+
+    fn defer_unlicensed<'a>(
+        &'a self,
+        c: &'a ClaimedCursor,
+        retry_at: Timestamp,
+    ) -> Boxed<'a, Result<(), CursorError>> {
+        Box::pin(self.defer_cursor(c, retry_at))
+    }
+
+    fn resume_deferred<'a>(
+        &'a self,
+        kinds: &'a [IntegrationKind],
+        now: Timestamp,
+    ) -> Boxed<'a, Result<u64, CursorError>> {
+        Box::pin(self.resume_kinds(kinds, now))
+    }
+}
+
+/// [`DeferredBacklogRepo`] over the jobs pool.
+#[derive(Debug, Clone)]
+pub struct PgDeferredBacklog {
+    pool: PgPool,
+}
+
+/// What a failed sweep shows to operators: the stage and nothing the database said, which can
+/// carry statement text or connection details. The cause goes to the log as its SQLSTATE only.
+fn sweep_failed(stage: &'static str, error: &sqlx::Error) -> JobError {
+    let code = match error {
+        sqlx::Error::Database(database) => database.code().map(|code| code.into_owned()),
+        _ => None,
+    };
+    tracing::error!(
+        event = "entitlement_sweep_failed",
+        stage,
+        sqlstate = code.as_deref().unwrap_or("none")
+    );
+    JobError::Job(format!("entitlement_sweep_failed: {stage}"))
+}
+
+impl PgDeferredBacklog {
+    pub fn new(pools: &PgPools) -> PgDeferredBacklog {
+        PgDeferredBacklog {
+            pool: pools.jobs().clone(),
+        }
+    }
+
+    async fn evict_in_tx(
+        &self,
+        lease: &LeaderLease,
+        now: Timestamp,
+        limits: DeferredLimits,
+    ) -> Result<Vec<DeferredEviction>, JobError> {
+        let retention = duration_to_micros(limits.retention).map_err(|_| {
+            JobError::Job("entitlement_sweep_failed: retention_out_of_range".to_owned())
+        })?;
+        let capacity = to_i64(limits.capacity_bytes, "capacity_bytes").map_err(|_| {
+            JobError::Job("entitlement_sweep_failed: capacity_out_of_range".to_owned())
+        })?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| sweep_failed("begin", &e))?;
+        fence(&mut tx, lease).await?;
+        let rows = sqlx::query_as!(
+            EvictionRow,
+            r#"WITH due AS (
+                 SELECT c.integration_id, c.cursor_seq, i.scope, i.org_id, i.team_id, i.key_id,
+                        i.event_kinds, i.kind
+                   FROM integration_cursors c JOIN integrations i ON i.id = c.integration_id
+                  WHERE c.state = 'deferred_unlicensed'
+                    FOR UPDATE OF c),
+               sized AS (
+                 SELECT d.integration_id, e.seq, e.sequenced_at,
+                        sum(pg_column_size(e.*)::bigint)
+                          OVER (PARTITION BY d.integration_id ORDER BY e.seq DESC)::bigint
+                          AS newest_first
+                   FROM due d JOIN event_log e ON e.seq > d.cursor_seq
+                  WHERE (d.scope = 'global'
+                         OR (d.scope = 'org' AND e.org_id = d.org_id)
+                         OR (d.scope = 'team' AND e.org_id = d.org_id AND e.team_id = d.team_id)
+                         OR (d.scope = 'key' AND e.org_id = d.org_id AND e.team_id = d.team_id
+                             AND e.key_id = d.key_id))
+                    AND (cardinality(d.event_kinds) = 0 OR e.kind = ANY(d.event_kinds))),
+               cut AS (
+                 SELECT integration_id, max(seq) AS to_seq
+                   FROM sized
+                  WHERE sequenced_at < timestamptz 'epoch'
+                          + ($1::bigint - $2::bigint) * interval '1 microsecond'
+                     OR newest_first > $3
+                  GROUP BY integration_id),
+               counted AS (
+                 SELECT k.integration_id, k.to_seq, count(s.seq) AS events
+                   FROM cut k JOIN sized s
+                     ON s.integration_id = k.integration_id AND s.seq <= k.to_seq
+                  GROUP BY k.integration_id, k.to_seq),
+               gaps AS (
+                 INSERT INTO integration_gaps (integration_id, from_seq, to_seq, reason)
+                 SELECT d.integration_id, d.cursor_seq + 1, k.to_seq, 'deferred_evicted'
+                   FROM counted k JOIN due d ON d.integration_id = k.integration_id
+                 ON CONFLICT (integration_id, from_seq) DO UPDATE
+                   SET to_seq = GREATEST(integration_gaps.to_seq, EXCLUDED.to_seq)
+                 RETURNING integration_id),
+               moved AS (
+                 UPDATE integration_cursors c
+                    SET cursor_seq = k.to_seq, lease_epoch = c.lease_epoch + 1,
+                        lease_owner = NULL, lease_until = NULL
+                   FROM counted k
+                  WHERE c.integration_id = k.integration_id
+                 RETURNING c.integration_id)
+               SELECT d.integration_id AS "integration_id!", d.org_id AS "org_id?", d.kind AS "kind!",
+                      d.cursor_seq + 1 AS "from_seq!",
+                      k.to_seq AS "to_seq!", k.events AS "events!"
+                 FROM counted k
+                 JOIN due d ON d.integration_id = k.integration_id
+                 JOIN moved m ON m.integration_id = k.integration_id
+                ORDER BY d.integration_id"#,
+            ts_to_micros(now),
+            retention,
+            capacity
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| sweep_failed("evict", &e))?;
+        tx.commit().await.map_err(|e| sweep_failed("commit", &e))?;
+        Ok(rows.into_iter().filter_map(eviction_of).collect())
+    }
+}
+
+struct EvictionRow {
+    integration_id: Uuid,
+    org_id: Option<Uuid>,
+    kind: String,
+    from_seq: i64,
+    to_seq: i64,
+    events: i64,
+}
+
+fn eviction_of(row: EvictionRow) -> Option<DeferredEviction> {
+    let kind = IntegrationKind::from_str(&row.kind)
+        .inspect_err(|_| {
+            tracing::error!(integration = %from_uuid(row.integration_id), "evicted destination has an unknown kind");
+        })
+        .ok()?;
+    Some(DeferredEviction {
+        integration_id: IntegrationId::new(from_uuid(row.integration_id)),
+        org: row.org_id.map(|org| OrgId::new(from_uuid(org))),
+        kind,
+        from_seq: u64::try_from(row.from_seq).ok()?,
+        to_seq: u64::try_from(row.to_seq).ok()?,
+        events: u64::try_from(row.events).ok()?,
+    })
+}
+
+impl DeferredBacklogRepo for PgDeferredBacklog {
+    fn evict<'a>(
+        &'a self,
+        lease: &'a LeaderLease,
+        now: Timestamp,
+        limits: DeferredLimits,
+    ) -> Boxed<'a, Result<Vec<DeferredEviction>, JobError>> {
+        Box::pin(self.evict_in_tx(lease, now, limits))
     }
 }
 
@@ -974,10 +1187,7 @@ impl IntegrationRepo for PgIntegrations {
         })
     }
 
-    fn consenting_orgs(
-        &self,
-        id: IntegrationId,
-    ) -> Boxed<'_, Result<BTreeSet<OrgId>, RepoError>> {
+    fn consenting_orgs(&self, id: IntegrationId) -> Boxed<'_, Result<BTreeSet<OrgId>, RepoError>> {
         Box::pin(async move {
             let orgs = sqlx::query_scalar!(
                 "SELECT org_id FROM plugin_consents

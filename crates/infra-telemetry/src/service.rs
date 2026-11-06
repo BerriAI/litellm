@@ -140,6 +140,7 @@ struct IntegrationFamilies {
     delivery_failures: CounterVec,
     lag: GaugeVec,
     dlq: CounterVec,
+    deferred: CounterVec,
 }
 
 pub(crate) struct ServiceFamilies {
@@ -219,6 +220,12 @@ impl ServiceFamilies {
                     "litellm_integration_dlq_total",
                     "Events moved to the dead-letter queue.",
                     &["integration_kind"],
+                )?,
+                deferred: counter(
+                    registry,
+                    "litellm_license_deferred_events",
+                    "Events an unlicensed integration gave up on after the deferral limits.",
+                    &["integration"],
                 )?,
             },
             upstream_failures: counter(
@@ -327,6 +334,14 @@ impl ServiceMetrics for MetricsRegistry {
             .dlq
             .with_label_values(&[kind])
             .inc();
+    }
+
+    fn license_deferred_events(&self, kind: &'static str, evicted: u64) {
+        self.service
+            .integrations
+            .deferred
+            .with_label_values(&[kind])
+            .inc_by(evicted.to_f64().unwrap_or(0.0));
     }
 
     fn guardrail(&self, driver: &'static str, mode: Mode, status: GuardrailStatus, took: Duration) {

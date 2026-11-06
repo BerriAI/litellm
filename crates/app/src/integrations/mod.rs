@@ -2,6 +2,7 @@
 
 mod bisect;
 mod delivery;
+mod entitlement;
 mod retention;
 mod secret_opener;
 mod sequencer;
@@ -11,6 +12,7 @@ pub use delivery::{
     DEFAULT_SLOTS, DeliveryConfig, DeliveryServices, DeliveryWorker, IDLE_RECLAIM,
     LEASE_RENEW_EVERY, POLL_INTERVAL, ROUND_BUDGET, ReplayError, ReplayOutcome,
 };
+pub use entitlement::{DEFERRED_RECHECK, EntitlementSweeper, resume_entitled};
 pub use retention::{EventLogRetention, MAX_PURGE_BATCHES, PURGE_BATCH};
 pub use secret_opener::{CredentialRows, IntegrationSecrets, SecretOpenError, SecretOpener};
 pub use sequencer::{BATCH_LIMIT, DEPTH_REPORT_PERIOD, EMPTY_POLL, OutboxSequencer};

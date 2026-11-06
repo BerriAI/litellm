@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE integration_cursors c\n                SET state = 'active',\n                    next_attempt_at = LEAST(c.next_attempt_at,\n                      timestamptz 'epoch' + $2::bigint * interval '1 microsecond')\n               FROM integrations i\n              WHERE i.id = c.integration_id AND c.state = 'deferred_unlicensed'\n                AND i.kind = ANY($1::text[])",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0de0c0db2383009804d75fb0c45c306bd635e86c2c1f7d90f7f711ad4b75ab99"
+}

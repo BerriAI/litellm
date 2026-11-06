@@ -40,7 +40,10 @@ use litellm_infra_secrets::KeyRing;
 use litellm_ports::clock::Clock;
 use litellm_ports::config::{ConfigScope, CredentialRow, SnapshotSource};
 use litellm_ports::egress::{Egress, EgressError, EgressProvider};
-use litellm_ports::integration::{CursorRepo, DlqRepo, IntegrationRecord, IntegrationRepo};
+use litellm_domain::license::feature::FeatureId;
+use litellm_ports::integration::{
+    CursorRepo, DeliveryEntitlement, DlqRepo, IntegrationRecord, IntegrationRepo,
+};
 use litellm_ports::secrets::{Envelope, KekId, KekStore, SecretError, SecretResolver};
 use litellm_ports::telemetry::{
     AttemptOutcome, DeliveryOutcome, DeploymentLabel, RequestLabels, ServiceMetrics, StatusClass,
@@ -118,6 +121,7 @@ impl Clock for ScaledClock {
 pub(super) struct Recorder {
     pub(super) outcomes: Mutex<Vec<DeliveryOutcome>>,
     pub(super) dlq: AtomicU32,
+    pub(super) deferred: Mutex<Vec<(String, u64)>>,
 }
 
 impl Recorder {
@@ -141,6 +145,13 @@ impl ServiceMetrics for Recorder {
 
     fn integration_dlq(&self, _kind: &'static str) {
         self.dlq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn license_deferred_events(&self, kind: &'static str, evicted: u64) {
+        self.deferred
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((kind.to_owned(), evicted));
     }
 
     fn guardrail(
@@ -211,6 +222,14 @@ impl IntegrationSecrets for NoSecrets {
     }
 }
 
+pub(super) struct AllEntitled;
+
+impl DeliveryEntitlement for AllEntitled {
+    fn entitled(&self, _feature: FeatureId, _scope_key: &str) -> bool {
+        true
+    }
+}
+
 pub(super) struct FixedToken(&'static str);
 
 impl IntegrationSecrets for FixedToken {
@@ -236,6 +255,7 @@ pub(super) struct Rig {
     clock: Arc<dyn Clock>,
     metrics: Arc<dyn ServiceMetrics>,
     secrets: Arc<dyn IntegrationSecrets>,
+    entitlement: Arc<dyn DeliveryEntitlement>,
     pub(super) renew_every: Duration,
     pub(super) round_budget: Duration,
     pub(super) loopback_for_every_scope: bool,
@@ -253,6 +273,7 @@ impl Rig {
             clock: Arc::new(SystemClock),
             metrics: Arc::new(Recorder::default()),
             secrets: Arc::new(NoSecrets),
+            entitlement: Arc::new(AllEntitled),
             renew_every: defaults.lease_renew_every,
             round_budget: defaults.round_budget,
             loopback_for_every_scope: false,
@@ -271,6 +292,11 @@ impl Rig {
 
     pub(super) fn secrets(mut self, secrets: Arc<dyn IntegrationSecrets>) -> Rig {
         self.secrets = secrets;
+        self
+    }
+
+    pub(super) fn entitlement(mut self, entitlement: Arc<dyn DeliveryEntitlement>) -> Rig {
+        self.entitlement = entitlement;
         self
     }
 
@@ -422,6 +448,7 @@ impl Env {
                 self.egress.clone()
             },
             secrets: rig.secrets,
+            entitlement: rig.entitlement,
             ops: Arc::new(PgOpsAlertWriter::new(&self.pools, rig.clock.clone())),
             metrics: rig.metrics,
             clock: rig.clock.clone(),
@@ -440,10 +467,26 @@ impl Env {
         PgIntegrations::new(&self.pools)
     }
 
-    pub(super) async fn add(&self, name: &str, scope: IntegrationScope, endpoint: &str) -> IntegrationId {
+    pub(super) async fn add(
+        &self,
+        name: &str,
+        scope: IntegrationScope,
+        endpoint: &str,
+    ) -> IntegrationId {
+        self.add_kind(name, IntegrationKind::GenericApi, scope, endpoint)
+            .await
+    }
+
+    pub(super) async fn add_kind(
+        &self,
+        name: &str,
+        kind: IntegrationKind,
+        scope: IntegrationScope,
+        endpoint: &str,
+    ) -> IntegrationId {
         let rec = IntegrationRecord {
             id: IntegrationId::new(Ulid::new()),
-            kind: IntegrationKind::GenericApi,
+            kind,
             scope,
             name: name.to_owned(),
             enabled: true,

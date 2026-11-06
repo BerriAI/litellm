@@ -26,9 +26,9 @@ use litellm_ports::alerting::{OpsAlert, OpsAlertWriter};
 use litellm_ports::clock::Clock;
 use litellm_ports::egress::{DriverRegistry, EgressError, EgressProvider};
 use litellm_ports::integration::{
-    ClaimedCursor, CursorError, CursorRepo, DeliveryCx, DlqEntry, DlqRepo, EventLogRepo,
-    FailureRecord, IntegrationDriver, IntegrationRecord, IntegrationRepo, LEASE_TTL, RangeQuery,
-    RepoError, ResolvedConfig,
+    ClaimedCursor, CursorError, CursorRepo, DeliveryCx, DeliveryEntitlement, DlqEntry, DlqRepo,
+    EventLogRepo, FailureRecord, IntegrationDriver, IntegrationRecord, IntegrationRepo, LEASE_TTL,
+    RangeQuery, RepoError, ResolvedConfig,
 };
 use litellm_ports::telemetry::{DeliveryOutcome, ServiceMetrics};
 use rand::RngCore;
@@ -38,6 +38,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::bisect::{BisectOutcome, Probe, bisect};
+use super::entitlement::{permits, recheck_at, scope_key};
 use super::secret_opener::{IntegrationSecrets, SecretOpenError};
 
 /// The longest one destination keeps a slot in one round, bisection included (D25).
@@ -86,6 +87,7 @@ pub struct DeliveryServices {
     pub drivers: Arc<dyn DriverRegistry>,
     pub egress: Arc<dyn EgressProvider>,
     pub secrets: Arc<dyn IntegrationSecrets>,
+    pub entitlement: Arc<dyn DeliveryEntitlement>,
     pub ops: Arc<dyn OpsAlertWriter>,
     pub metrics: Arc<dyn ServiceMetrics>,
     pub clock: Arc<dyn Clock>,
@@ -106,6 +108,8 @@ pub enum ReplayError {
     NotFound,
     #[error("no driver serves the destination")]
     NoDriver,
+    #[error("the license does not cover the destination")]
+    Unlicensed,
     #[error("the destination did not take the event: {0}")]
     Delivery(DeliveryError),
     #[error("the dead letter store is unavailable")]
@@ -267,6 +271,13 @@ where
             .await
             .map_err(store_failure)?
             .ok_or(ReplayError::NotFound)?;
+        if !permits(
+            self.svc.entitlement.as_ref(),
+            rec.kind,
+            &scope_key(&rec.scope),
+        ) {
+            return Err(ReplayError::Unlicensed);
+        }
         let driver = self
             .svc
             .drivers
@@ -404,6 +415,13 @@ where
                 return Err(Stop::Yield);
             }
         };
+        if !permits(
+            self.svc.entitlement.as_ref(),
+            rec.kind,
+            &scope_key(&rec.scope),
+        ) {
+            return Err(self.defer(&claimed, &rec).await);
+        }
         let Some(driver) = self.svc.drivers.integration(rec.kind) else {
             return Err(self
                 .pause(&claimed, claimed.breaker, &rec, "no_driver")
@@ -427,6 +445,16 @@ where
             breaker: claimed.breaker,
             worked: false,
         })
+    }
+
+    /// Parks a destination the license does not cover: no failure, no dead letter, the cursor
+    /// stays and the destination is looked at again shortly.
+    async fn defer(&self, claimed: &ClaimedCursor, rec: &IntegrationRecord) -> Stop {
+        let retry_at = recheck_at(self.svc.clock.now());
+        match self.cursors.defer_unlicensed(claimed, retry_at).await {
+            Ok(()) => Stop::Yield,
+            Err(error) => self.cursor_stop(rec, &error),
+        }
     }
 
     async fn consented(&self, rec: &IntegrationRecord) -> Result<BTreeSet<OrgId>, Stop> {
