@@ -2,6 +2,7 @@
 //! "details"}}`. Messages are fixed texts or validation findings and never carry a secret or the
 //! text of an infrastructure failure, which is logged instead.
 
+use crate::error::auth_status_and_code;
 use axum::response::{IntoResponse, Response};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderValue, StatusCode};
@@ -141,38 +142,33 @@ impl IntoResponse for AdminError {
 
 impl From<AuthError> for AdminError {
     fn from(error: AuthError) -> AdminError {
+        let (status, code) = auth_status_and_code(&error);
         match error {
-            AuthError::Unauthenticated => AdminError::new(
-                StatusCode::UNAUTHORIZED,
-                "unauthenticated",
-                "authentication is required",
-            ),
-            AuthError::Throttled { retry_after } => AdminError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "throttled",
-                "too many failed attempts",
-            )
-            .with_retry_after(retry_after.secs.max(1)),
-            AuthError::Forbidden => AdminError::forbidden(),
-            AuthError::NotReady => AdminError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "not_ready",
-                "the configuration is not ready",
-            ),
-            AuthError::Conflict => AdminError::new(
-                StatusCode::CONFLICT,
-                "already_initialized",
-                "the gateway is already initialized",
-            ),
-            AuthError::Validation(message) => AdminError::bad_request(&message),
-            AuthError::Persistence(error) => AdminError::internal(&error),
-            AuthError::LicenseRequired { feature } => AdminError::license_required(feature),
-            AuthError::Unavailable => AdminError::unavailable(),
-            AuthError::CsrfFailed => AdminError::new(
-                StatusCode::FORBIDDEN,
-                "csrf_failed",
-                "the CSRF token is missing or wrong",
-            ),
+            AuthError::Unauthenticated => {
+                AdminError::new(status, code, "authentication is required")
+            }
+            AuthError::Throttled { retry_after } => {
+                AdminError::new(status, code, "too many failed attempts")
+                    .with_retry_after(retry_after.secs.max(1))
+            }
+            AuthError::Forbidden => AdminError::new(status, code, "not permitted"),
+            AuthError::NotReady => AdminError::new(status, code, "the configuration is not ready"),
+            AuthError::Conflict => {
+                AdminError::new(status, code, "the gateway is already initialized")
+            }
+            AuthError::Validation(message) => AdminError::new(status, code, &message),
+            AuthError::Persistence(error) => {
+                tracing::error!(%error, "a management request failed");
+                AdminError::new(status, code, "the service is unavailable")
+            }
+            AuthError::LicenseRequired { feature } => {
+                AdminError::new(status, code, "the feature requires a license")
+                    .with_details(json!({"feature_id": feature.id()}))
+            }
+            AuthError::Unavailable => AdminError::new(status, code, "the service is unavailable"),
+            AuthError::CsrfFailed => {
+                AdminError::new(status, code, "the CSRF token is missing or wrong")
+            }
         }
     }
 }
