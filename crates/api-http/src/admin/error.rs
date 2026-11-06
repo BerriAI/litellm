@@ -200,6 +200,11 @@ impl From<ScimAdminError> for AdminError {
         match error {
             ScimAdminError::Forbidden => AdminError::forbidden(),
             ScimAdminError::NotFound => AdminError::not_found(),
+            ScimAdminError::Duplicate => AdminError::new(
+                StatusCode::CONFLICT,
+                "duplicate",
+                "a resource with the same identity exists",
+            ),
             ScimAdminError::TooManyTokens => AdminError::new(
                 StatusCode::CONFLICT,
                 "too_many_tokens",

@@ -31,10 +31,11 @@ use litellm_domain::license::limits::LimitPoint;
 use litellm_ports::clock::{Clock, IdGen, SecretRng};
 use litellm_ports::idempotency::{IdempotencyKey, principal_id};
 use litellm_ports::identity::{
-    GuardRequest, IdentityRepo, IdentityRepoError, NewScimGroup, NewScimToken, NewScimUser,
-    ProviderMode, ScimContext, ScimGroupRow, ScimRepo, ScimRepoError, ScimTokenError, ScimUserRow,
+    GroupLinkError, GuardRequest, IdentityRepo, IdentityRepoError, NewScimGroup, NewScimToken,
+    NewScimUser, ProviderMode, ScimContext, ScimGroupRow, ScimRepo, ScimRepoError, ScimTokenError,
+    ScimUserRow,
 };
-pub use litellm_ports::identity::{GuardState, ScimTokenMeta};
+pub use litellm_ports::identity::{GuardState, ScimGroupLink, ScimTokenMeta};
 use litellm_ports::license::{LicenseRepo, LimitContext};
 use litellm_ports::tenancy::{Actor, AuditActorKind, AuditEntry};
 use litellm_util::secret::SecretValue;
@@ -225,6 +226,8 @@ pub enum ScimAdminError {
     NotFound,
     #[error("the provider already has the most valid tokens it may")]
     TooManyTokens,
+    #[error("already exists")]
+    Duplicate,
     #[error("invalid input: {0}")]
     Invalid(&'static str),
     #[error("idempotency key reused with a different request")]
@@ -241,6 +244,19 @@ impl From<ScimRepoError> for ScimAdminError {
         match e {
             ScimRepoError::NotFound => ScimAdminError::NotFound,
             other => ScimAdminError::Persistence(other.to_string()),
+        }
+    }
+}
+
+impl From<GroupLinkError> for ScimAdminError {
+    fn from(e: GroupLinkError) -> ScimAdminError {
+        match e {
+            GroupLinkError::NotFound => ScimAdminError::NotFound,
+            GroupLinkError::Duplicate => ScimAdminError::Duplicate,
+            GroupLinkError::TeamNotLinkable => {
+                ScimAdminError::Invalid("the team cannot be linked to this provider")
+            }
+            GroupLinkError::Persistence(error) => ScimAdminError::Persistence(error),
         }
     }
 }
@@ -949,10 +965,50 @@ where
     ) -> Result<IssuedScimToken, ScimAdminError> {
         self.provider_for(actor, provider, Action::Write(AdminResource::ScimTokens))
             .await?;
+        self.issue_token(actor, provider, request, None).await
+    }
+
+    /// Issues a successor of the valid token `token`: the same lifetime and allowlist, so the
+    /// IdP can switch over while the old token still works. The old token stays valid until it is
+    /// revoked, and at most two valid tokens may exist, so a rotation is refused while the
+    /// provider holds two.
+    pub async fn rotate_token(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        token: ScimTokenId,
+        idempotency_key: String,
+    ) -> Result<IssuedScimToken, ScimAdminError> {
+        self.provider_for(actor, provider, Action::Write(AdminResource::ScimTokens))
+            .await?;
+        let now = self.clock.now();
+        let old = self
+            .repo
+            .list_tokens(provider)
+            .await?
+            .into_iter()
+            .find(|t| t.id == token && t.revoked_at.is_none() && t.expires_at > now)
+            .ok_or(ScimAdminError::NotFound)?;
+        let request = TokenRequest {
+            ttl: Some(old.expires_at.duration_since(old.created_at)),
+            allowed_cidrs: old.allowed_cidrs,
+            idempotency_key: Some(idempotency_key),
+        };
+        self.issue_token(actor, provider, request, Some(token))
+            .await
+    }
+
+    async fn issue_token(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        request: TokenRequest,
+        rotates: Option<ScimTokenId>,
+    ) -> Result<IssuedScimToken, ScimAdminError> {
         let now = self.clock.now();
         let expires_at = token_expires_at(now, request.ttl)
             .ok_or(ScimAdminError::Invalid("token lifetime out of range"))?;
-        let idempotency = token_idempotency(actor, provider, &request)?;
+        let idempotency = token_idempotency(actor, provider, &request, rotates)?;
         let (secret, prefix) = self.render_token()?;
         let id = ScimTokenId::new(self.ids.ulid());
         let row = NewScimToken {
@@ -1027,6 +1083,77 @@ where
         Ok(self.repo.list_tokens(provider).await?)
     }
 
+    pub async fn list_group_links(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+    ) -> Result<Vec<ScimGroupLink>, ScimAdminError> {
+        self.provider_for(actor, provider, Action::Read(AdminResource::RoleMappings))
+            .await?;
+        Ok(self.repo.list_group_links(provider).await?)
+    }
+
+    /// Links the IdP group `external_group` to `team`: a SCIM `POST /Groups` of that name then
+    /// lands in the team instead of creating one. Takes effect for groups created afterwards.
+    pub async fn create_group_link(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        external_group: &str,
+        team: TeamId,
+    ) -> Result<ScimGroupLink, ScimAdminError> {
+        self.provider_for(actor, provider, Action::Write(AdminResource::RoleMappings))
+            .await?;
+        check_external_group(external_group)?;
+        Ok(self
+            .repo
+            .create_group_link(
+                &audit_entry(actor, EventId::new(self.ids.ulid())),
+                provider,
+                external_group,
+                team,
+            )
+            .await?)
+    }
+
+    pub async fn update_group_link(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        external_group: &str,
+        team: TeamId,
+    ) -> Result<ScimGroupLink, ScimAdminError> {
+        self.provider_for(actor, provider, Action::Write(AdminResource::RoleMappings))
+            .await?;
+        Ok(self
+            .repo
+            .update_group_link(
+                &audit_entry(actor, EventId::new(self.ids.ulid())),
+                provider,
+                external_group,
+                team,
+            )
+            .await?)
+    }
+
+    pub async fn delete_group_link(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        external_group: &str,
+    ) -> Result<(), ScimAdminError> {
+        self.provider_for(actor, provider, Action::Write(AdminResource::RoleMappings))
+            .await?;
+        Ok(self
+            .repo
+            .delete_group_link(
+                &audit_entry(actor, EventId::new(self.ids.ulid())),
+                provider,
+                external_group,
+            )
+            .await?)
+    }
+
     /// Lets destructive requests through until `until` (at most a day away) after an
     /// administrator checked a trip.
     pub async fn approve_guard(
@@ -1093,6 +1220,7 @@ fn token_idempotency(
     actor: &Actor,
     provider: IdentityProviderId,
     request: &TokenRequest,
+    rotates: Option<ScimTokenId>,
 ) -> Result<Option<IdempotencyKey>, ScimAdminError> {
     let Some(key) = &request.idempotency_key else {
         return Ok(None);
@@ -1103,8 +1231,9 @@ fn token_idempotency(
         ));
     }
     let digest = json!({
-        "op": "scim_token.create",
+        "op": if rotates.is_some() { "scim_token.rotate" } else { "scim_token.create" },
         "provider": provider.to_string(),
+        "rotates": rotates.map(|token| token.to_string()),
         "ttl_s": request.ttl.map(|ttl| ttl.as_secs()),
         "allowed_cidrs": request
             .allowed_cidrs
@@ -1118,6 +1247,18 @@ fn token_idempotency(
         key: key.clone(),
         request_sha256: Sha256::digest(canonical).into(),
     }))
+}
+
+/// Longest external group name a link takes (the SCIM `displayName` it is matched against).
+const EXTERNAL_GROUP_MAX: usize = 255;
+
+fn check_external_group(name: &str) -> Result<(), ScimAdminError> {
+    if name.is_empty() || name.len() > EXTERNAL_GROUP_MAX || name.chars().any(char::is_control) {
+        return Err(ScimAdminError::Invalid(
+            "the external group name must be 1 to 255 bytes without control characters",
+        ));
+    }
+    Ok(())
 }
 
 /// A missing provider is `NotFound` only to an actor allowed to administer tokens everywhere;
@@ -1292,6 +1433,14 @@ pub trait ScimAdminFlows: Send + Sync + 'static {
         request: TokenRequest,
     ) -> impl Future<Output = Result<IssuedScimToken, ScimAdminError>> + Send;
 
+    fn rotate_token(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        token: ScimTokenId,
+        idempotency_key: String,
+    ) -> impl Future<Output = Result<IssuedScimToken, ScimAdminError>> + Send;
+
     fn revoke_token(
         &self,
         actor: &Actor,
@@ -1304,6 +1453,35 @@ pub trait ScimAdminFlows: Send + Sync + 'static {
         actor: &Actor,
         provider: IdentityProviderId,
     ) -> impl Future<Output = Result<Vec<ScimTokenMeta>, ScimAdminError>> + Send;
+
+    fn list_group_links(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+    ) -> impl Future<Output = Result<Vec<ScimGroupLink>, ScimAdminError>> + Send;
+
+    fn create_group_link(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        external_group: &str,
+        team: TeamId,
+    ) -> impl Future<Output = Result<ScimGroupLink, ScimAdminError>> + Send;
+
+    fn update_group_link(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        external_group: &str,
+        team: TeamId,
+    ) -> impl Future<Output = Result<ScimGroupLink, ScimAdminError>> + Send;
+
+    fn delete_group_link(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        external_group: &str,
+    ) -> impl Future<Output = Result<(), ScimAdminError>> + Send;
 
     fn approve_guard(
         &self,
@@ -1344,6 +1522,16 @@ where
         Scim::create_token(self, actor, provider, request)
     }
 
+    fn rotate_token(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        token: ScimTokenId,
+        idempotency_key: String,
+    ) -> impl Future<Output = Result<IssuedScimToken, ScimAdminError>> + Send {
+        Scim::rotate_token(self, actor, provider, token, idempotency_key)
+    }
+
     fn revoke_token(
         &self,
         actor: &Actor,
@@ -1359,6 +1547,43 @@ where
         provider: IdentityProviderId,
     ) -> impl Future<Output = Result<Vec<ScimTokenMeta>, ScimAdminError>> + Send {
         Scim::list_tokens(self, actor, provider)
+    }
+
+    fn list_group_links(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+    ) -> impl Future<Output = Result<Vec<ScimGroupLink>, ScimAdminError>> + Send {
+        Scim::list_group_links(self, actor, provider)
+    }
+
+    fn create_group_link(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        external_group: &str,
+        team: TeamId,
+    ) -> impl Future<Output = Result<ScimGroupLink, ScimAdminError>> + Send {
+        Scim::create_group_link(self, actor, provider, external_group, team)
+    }
+
+    fn update_group_link(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        external_group: &str,
+        team: TeamId,
+    ) -> impl Future<Output = Result<ScimGroupLink, ScimAdminError>> + Send {
+        Scim::update_group_link(self, actor, provider, external_group, team)
+    }
+
+    fn delete_group_link(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        external_group: &str,
+    ) -> impl Future<Output = Result<(), ScimAdminError>> + Send {
+        Scim::delete_group_link(self, actor, provider, external_group)
     }
 
     fn approve_guard(
