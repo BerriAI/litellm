@@ -1166,6 +1166,7 @@ tests/test_suite/src/{fake_*,canary.rs}   tests/test_suite/suite/{domain,app,inf
 - [ ] **Step 1: 写 ADR 与回写**：每条回写与代码一致，设计、计划、代码三者一致才可合并（全局流程约束）。
 - [ ] **Step 2: 阶段收尾验证（只在此处各一次）**：`cargo fmt --all -- --check`、`cargo clippy --profile release-fast --workspace --all-targets -- -D warnings`、`xtask sqlx-prepare --check`、`xtask zero-python`、`xtask deps`、`cargo build --profile release-fast --workspace`、`cargo test --profile release-fast --test test_suite`、`cargo llvm-cov` 对 `litellm-domain` 行覆盖率 100% 与新增 app 模块达到 CLAUDE.md 要求。
 - [ ] **Step 3: 列出被跳过的 live 用例全集**，逐条核对已写入欠账表。
+- [ ] **Step 3b: 台账回填与 parity 退出项**：回填 `docs/parity/ledger.toml` 本阶段对应的附录 A 行（状态与 test id，凡仍依赖 live 的行保持"实现中"并登记欠账），运行 `xtask parity --profile rc`，退出码 0。本步依赖 P12 Task 5 的工具层（`xtask parity`）已落地，工具层未就绪时本步写作"工具层落地后补做"，不阻塞阶段代码退出。阶段退出条件含本步（或其顺延记录）。
 - [ ] **Step 4: 编译次数自查**：报告本阶段全量编译次数（目标为阶段 4 一次加提交前一次），超出时说明原因。
 - [ ] **Step 5: 提交** `docs(platform): record p9 decisions, appendix status and live debts`（设计、路线图、登记表可拆为同一提交内的三个文件）。
 
