@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE responses SET deleted_at = timestamptz 'epoch' + $2::bigint * interval '1 microsecond', version = version + 1 WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c26c5d146a9964420e8373da4877cea921f885e5d66c6cee2c93dd8cbfdb23b2"
+}

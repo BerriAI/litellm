@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO response_items (team_id, content_hash, body_enc) SELECT $1, u.h, u.b FROM UNNEST($2::bytea[], $3::bytea[]) AS u(h, b) ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "ByteaArray",
+        "ByteaArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c006e016ed28a3c2091235d35b245f231108c7ee440654600efec71616658d9b"
+}
