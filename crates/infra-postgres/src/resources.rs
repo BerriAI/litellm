@@ -179,43 +179,77 @@ fn ulid_uuid(id: Ulid) -> Uuid {
     to_uuid(id)
 }
 
+/// Writes the resource row in `state`: `creating` for a resource that still has to be bound, and
+/// `active` for one that is complete when it is written (a job, an output of a job).
+pub(crate) async fn insert_in<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    r: &NewResource,
+    state: ResourceState,
+) -> Result<(), ResourceStoreError> {
+    let placement: Vec<Uuid> = r.placement.iter().map(|g| ulid_uuid(g.ulid())).collect();
+    let required = i32::try_from(r.required).map_err(|_| corrupt("min_bindings"))?;
+    let bytes = r
+        .bytes
+        .map(|b| i64::try_from(b).map_err(|_| corrupt("bytes")))
+        .transpose()?;
+    sqlx::query!(
+        "INSERT INTO managed_resources (id, internal_id, kind, parent_id, team_id,
+                owner_user_id, owner_service_account_id, key_id, state, placement,
+                min_bindings, min_bindings_any, purpose, metadata, bytes, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $16, $9, $10, $11, $12, $13, $14,
+                CASE WHEN $15::bigint IS NULL THEN NULL
+                     ELSE timestamptz 'epoch' + $15::bigint * interval '1 microsecond' END)",
+        r.id.as_str(),
+        ulid_uuid(r.internal_id),
+        r.kind,
+        r.parent.as_ref().map(ManagedId::as_str),
+        ulid_uuid(r.owner.team.ulid()),
+        r.owner.user.map(|u| ulid_uuid(u.ulid())),
+        r.owner.service_account.map(|u| ulid_uuid(u.ulid())),
+        ulid_uuid(r.key.ulid()),
+        &placement,
+        required,
+        r.min == MinBindings::Any,
+        r.purpose,
+        r.metadata,
+        bytes,
+        r.expires_at.map(ts_to_micros),
+        state.name(),
+    )
+    .execute(executor)
+    .await
+    .map(drop)
+    .map_err(db)
+}
+
+/// Writes the binding row of `b`, replacing the one of the same deployment.
+pub(crate) async fn put_binding_in<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    b: &NewBinding,
+) -> Result<(), ResourceStoreError> {
+    sqlx::query!(
+        "INSERT INTO managed_resource_bindings
+                (resource_id, deployment_id, provider_resource_id_enc, state, last_error)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (resource_id, deployment_id) DO UPDATE
+            SET provider_resource_id_enc = EXCLUDED.provider_resource_id_enc,
+                state = EXCLUDED.state, last_error = EXCLUDED.last_error,
+                updated_at = now()",
+        b.resource.as_str(),
+        ulid_uuid(b.deployment.ulid()),
+        b.provider_ref.as_slice(),
+        b.state.name(),
+        b.last_error
+    )
+    .execute(executor)
+    .await
+    .map(drop)
+    .map_err(db)
+}
+
 impl ResourceRepo for PgResourceRepo {
     fn insert(&self, r: NewResource) -> BoxFuture<'_, Result<(), ResourceStoreError>> {
-        Box::pin(async move {
-            let placement: Vec<Uuid> = r.placement.iter().map(|g| ulid_uuid(g.ulid())).collect();
-            let required = i32::try_from(r.required).map_err(|_| corrupt("min_bindings"))?;
-            let bytes = r
-                .bytes
-                .map(|b| i64::try_from(b).map_err(|_| corrupt("bytes")))
-                .transpose()?;
-            sqlx::query!(
-                "INSERT INTO managed_resources (id, internal_id, kind, parent_id, team_id,
-                        owner_user_id, owner_service_account_id, key_id, state, placement,
-                        min_bindings, min_bindings_any, purpose, metadata, bytes, expires_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'creating', $9, $10, $11, $12, $13, $14,
-                        CASE WHEN $15::bigint IS NULL THEN NULL
-                             ELSE timestamptz 'epoch' + $15::bigint * interval '1 microsecond' END)",
-                r.id.as_str(),
-                ulid_uuid(r.internal_id),
-                r.kind,
-                r.parent.as_ref().map(ManagedId::as_str),
-                ulid_uuid(r.owner.team.ulid()),
-                r.owner.user.map(|u| ulid_uuid(u.ulid())),
-                r.owner.service_account.map(|u| ulid_uuid(u.ulid())),
-                ulid_uuid(r.key.ulid()),
-                &placement,
-                required,
-                r.min == MinBindings::Any,
-                r.purpose,
-                r.metadata,
-                bytes,
-                r.expires_at.map(ts_to_micros),
-            )
-            .execute(&self.pool)
-            .await
-            .map(drop)
-            .map_err(db)
-        })
+        Box::pin(async move { insert_in(&self.pool, &r, ResourceState::Creating).await })
     }
 
     fn get<'a>(
@@ -278,26 +312,7 @@ impl ResourceRepo for PgResourceRepo {
     }
 
     fn put_binding(&self, b: NewBinding) -> BoxFuture<'_, Result<(), ResourceStoreError>> {
-        Box::pin(async move {
-            sqlx::query!(
-                "INSERT INTO managed_resource_bindings
-                        (resource_id, deployment_id, provider_resource_id_enc, state, last_error)
-                 VALUES ($1, $2, $3, $4, $5)
-                 ON CONFLICT (resource_id, deployment_id) DO UPDATE
-                    SET provider_resource_id_enc = EXCLUDED.provider_resource_id_enc,
-                        state = EXCLUDED.state, last_error = EXCLUDED.last_error,
-                        updated_at = now()",
-                b.resource.as_str(),
-                ulid_uuid(b.deployment.ulid()),
-                b.provider_ref.as_slice(),
-                b.state.name(),
-                b.last_error
-            )
-            .execute(&self.pool)
-            .await
-            .map(drop)
-            .map_err(db)
-        })
+        Box::pin(async move { put_binding_in(&self.pool, &b).await })
     }
 
     fn bindings<'a>(

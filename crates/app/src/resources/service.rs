@@ -567,7 +567,9 @@ impl ManagedResourceService {
     }
 }
 
-fn owner_of(principal: &Principal) -> Result<(Owner, litellm_domain::ids::ApiKeyId), AppError> {
+pub(crate) fn owner_of(
+    principal: &Principal,
+) -> Result<(Owner, litellm_domain::ids::ApiKeyId), AppError> {
     let owned = principal.user.is_some() != principal.service_account.is_some();
     let key = principal
         .key

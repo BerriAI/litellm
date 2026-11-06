@@ -1,4 +1,5 @@
 mod admission;
+mod async_jobs;
 mod authz;
 mod authz_identity;
 mod billing;

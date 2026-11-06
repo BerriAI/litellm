@@ -25,6 +25,8 @@ use litellm_domain::billing::{
 use litellm_domain::cost::apply::{CostBreakdown, PricingContext, apply};
 use litellm_domain::cost::price::{Adjustments, Prices};
 use litellm_domain::ids::{EndUserId, InstanceId, OperationId, TagId, UserId};
+use litellm_domain::jobs::JobTerminal;
+use litellm_domain::jobs::billing::terminal_to_event;
 use litellm_domain::money::Money;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
@@ -133,6 +135,34 @@ pub fn settle_item_for_end(
         usage_detail: detail,
         cost,
         evidence: None,
+        meta: EventMeta::default(),
+    })
+}
+
+/// The settlement item of an asynchronous job that reached `terminal` with usage known on `basis`
+/// (§8.18.6.2): `AsyncJobFinished` at the price of `detail`'s usage, or at amount 0 when the
+/// basis is proven zero. The evidence is saved with the settlement.
+pub fn settle_item_for_job(
+    op: OperationId,
+    terminal: JobTerminal,
+    basis: SettlementBasis,
+    detail: UsageDetail,
+    evidence: Option<serde_json::Value>,
+    pricing: &Pricing<'_>,
+) -> Result<SettleItem, BillingError> {
+    let event = terminal_to_event(terminal, basis).map_err(|_| {
+        BillingError::InvalidBatch("the end of the job cannot settle on this basis")
+    })?;
+    let cost = match basis {
+        SettlementBasis::ProvenZero => zero_cost(pricing),
+        _ => price(&detail, pricing)?,
+    };
+    Ok(SettleItem {
+        op,
+        event,
+        usage_detail: detail,
+        cost,
+        evidence,
         meta: EventMeta::default(),
     })
 }

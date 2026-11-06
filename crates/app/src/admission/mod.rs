@@ -53,8 +53,10 @@ use litellm_domain::cost::bound::{Unboundable, UpperBound, output_cap};
 use litellm_domain::error::DomainError;
 use litellm_domain::ids::{DeploymentId, InstanceId, ModelGroupId, OperationId, TagId};
 use litellm_domain::limits::{LimitScope, RateLimits, ScopeKind, TpmBasis};
+use litellm_domain::managed::ManagedId;
 use litellm_domain::ratelimit::{InputTokens, RetryAfter, reserved_tokens};
 use litellm_domain::resource::ResourceRef;
+use litellm_ports::async_jobs::NewAsyncJob;
 use litellm_ports::billing::{
     AdmitEffect, AdmitEffectResult, AdmitError, AdmittedOp, BillingError, BillingRepo, EffectError,
     Lease, OperationKey, OperationSpec, SettleEffect, SettleItem, Settled, SettledItem,
@@ -79,6 +81,9 @@ use degrade::{DegradedAlarm, LocalLimiter};
 const MIN_RENEWAL: Duration = Duration::from_millis(1);
 /// The evidence recorded for a late settlement whose item carried none (`submit_evidence`).
 const LATE_EVIDENCE: &str = "settlement_after_lease_lost";
+/// How often the hand-off of an async job is asked for, and the pause that grows with each ask.
+const ACCEPT_ATTEMPTS: u32 = 3;
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 /// The tokens of an estimate that overflows `u64` cannot be reserved or bounded.
 const TOKEN_OVERFLOW: Unboundable = Unboundable {
@@ -1039,6 +1044,52 @@ where
             lease_renewal(self.repo.lease_ttl()),
         ));
         Ok(())
+    }
+
+    /// The hand-off of an asynchronous job (§8.18.6.2), step 8 of the AsyncJob shape: the
+    /// dispatched operation of `key` becomes `async_pending` together with the job, in one ledger
+    /// transaction, and only then are the token reservation settled to `actual_tokens` and the
+    /// permits released. A confirmation PostgreSQL did not give is asked for again (the hand-off
+    /// is idempotent), and when it never comes the sealed provider reference is kept with the
+    /// operation, the ticket is given up and recovery makes the operation uncertain.
+    pub async fn accept_async(
+        &self,
+        t: Ticket,
+        key: &OperationKey,
+        job: NewAsyncJob,
+        actual_tokens: u64,
+    ) -> Result<ManagedId, AdmissionFailure> {
+        let (Some(op), Some(lease)) = (t.operation(key), t.lease()) else {
+            self.abandon(t).await;
+            return Err(AdmissionFailure::InvalidPlan(
+                "an async job is accepted for a dispatched operation".to_owned(),
+            ));
+        };
+        let sealed = job.provider_job_ref.clone();
+        let mut last = None;
+        for attempt in 0..ACCEPT_ATTEMPTS {
+            match self.repo.accept_async(op, job.clone(), lease).await {
+                Ok(id) => {
+                    self.finish_settled(t, actual_tokens).await;
+                    return Ok(id);
+                }
+                Err(error @ (BillingError::Persistence(_) | BillingError::Conflict)) => {
+                    tracing::warn!(event = "async_accept_retryable", attempt, %error);
+                    last = Some(error);
+                    tokio::time::sleep(ACCEPT_BACKOFF * (attempt + 1)).await;
+                }
+                Err(error) => {
+                    last = Some(error);
+                    break;
+                }
+            }
+        }
+        let error = last.unwrap_or(BillingError::Conflict);
+        if let Err(note) = self.repo.record_provider_job(op, lease, sealed).await {
+            tracing::error!(event = "async_job_reference_not_recorded", operation = %op, error = %note);
+        }
+        self.abandon(t).await;
+        Err(AdmissionFailure::from(error))
     }
 
     /// Steps 8 + 10: settles `items`, and cancels every admitted operation neither dispatched

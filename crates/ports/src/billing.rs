@@ -27,8 +27,9 @@ use litellm_domain::resource::ResourceRef;
 use litellm_domain::responses::Viewer;
 use litellm_domain::usage::detail::UsageDetail;
 
+use crate::async_jobs::{NewAsyncJob, NewDerivedResource};
 use crate::jobs::{JobError, LeaderLease};
-use crate::responses::{ConversationRecord, NewResponseRow, ResponseRecord};
+use crate::responses::{ConversationRecord, NewResponseRow, ResponseRecord, SealedBytes};
 
 /// The idempotency key of one operation: `(request_id, attempt_index, part_index, slot)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -158,6 +159,44 @@ pub enum SettleEffect {
         op: OperationId,
         resource: ManagedId,
     },
+    /// Moves the job `job` from finalizing to finished and registers what it produced, when its
+    /// poll generation still is `poll_generation`: the item of `op` settles the operation with
+    /// `AsyncJobFinished`. A superseded poller finds another generation and the whole
+    /// transaction rolls back (`StaleGeneration`).
+    FinishAsyncJob {
+        op: OperationId,
+        job: ManagedId,
+        poll_generation: u64,
+        provider_status: String,
+        derived: Vec<NewDerivedResource>,
+    },
+    /// Moves the job to `timed_out` or `lost` with its operation made uncertain; carried by
+    /// `BillingRepo::suspend_async_job` only.
+    SuspendAsyncJob {
+        op: OperationId,
+        job: ManagedId,
+        poll_generation: u64,
+        cause: Suspension,
+    },
+}
+
+/// Why a job that was still being polled stops settling by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Suspension {
+    /// The deadline of its kind passed (`async_job_timeout`).
+    DeadlinePassed,
+    /// The provider no longer knows the job (`async_job_lost`).
+    ProviderLost,
+}
+
+impl Suspension {
+    /// The text kept as the job's last error, fixed because a client may read it.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Suspension::DeadlinePassed => "the job did not finish within its time limit",
+            Suspension::ProviderLost => "the provider no longer has the job",
+        }
+    }
 }
 
 /// All operations of one request admitted in one transaction (§8.18.1).
@@ -462,6 +501,38 @@ pub trait BillingRepo: Send + Sync {
     fn apply_effects(
         &self,
         effects: Vec<SettleEffect>,
+    ) -> impl Future<Output = Result<(), BillingError>> + Send;
+
+    /// One transaction: the dispatched operation `op` becomes `async_pending` and the job (with
+    /// the managed resource carrying its id) is inserted, so a client is told of the job only
+    /// once both are committed (§8.18.6.2). Fenced by the dispatch lease. A repeat for an
+    /// operation that already handed off returns the existing job.
+    fn accept_async(
+        &self,
+        op: OperationId,
+        job: NewAsyncJob,
+        lease: Lease,
+    ) -> impl Future<Output = Result<ManagedId, BillingError>> + Send;
+
+    /// Keeps the sealed provider job reference with a dispatched operation whose hand-off could
+    /// not be committed, so the reference is on record when recovery makes the operation
+    /// uncertain (§8.18.6.2). Fenced by the dispatch lease.
+    fn record_provider_job(
+        &self,
+        op: OperationId,
+        lease: Lease,
+        sealed: SealedBytes,
+    ) -> impl Future<Output = Result<(), BillingError>> + Send;
+
+    /// One transaction: the `async_pending` operation becomes uncertain (`async_job_timeout` or
+    /// `async_job_lost`) and its job moves to `timed_out` or `lost`, when the job's poll
+    /// generation still is `poll_generation`.
+    fn suspend_async_job(
+        &self,
+        op: OperationId,
+        job: ManagedId,
+        poll_generation: u64,
+        cause: Suspension,
     ) -> impl Future<Output = Result<(), BillingError>> + Send;
 
     /// Cancels reserved operations that were never dispatched and releases their reservations.

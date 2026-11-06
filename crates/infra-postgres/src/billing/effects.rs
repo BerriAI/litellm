@@ -12,7 +12,7 @@ use litellm_ports::billing::{
 use litellm_ports::responses::ResponseRecord;
 use sqlx::{PgPool, Postgres, Transaction};
 
-use super::{Statements, persistence};
+use super::{Statements, async_jobs, persistence};
 use crate::ids::to_uuid;
 use crate::responses::{
     ParentLock, insert_queued, lock_parent, persist_terminal_in, record_conversation_in,
@@ -86,6 +86,24 @@ pub(super) async fn settle_effects(
             SettleEffect::ActivateResource { op, resource } => {
                 activate_resource(tx, *op, resource, n).await?;
             }
+            SettleEffect::FinishAsyncJob {
+                op,
+                job,
+                poll_generation,
+                provider_status,
+                derived,
+            } => {
+                async_jobs::finish_job(tx, *op, job, *poll_generation, provider_status, derived, n)
+                    .await?;
+            }
+            SettleEffect::SuspendAsyncJob {
+                op,
+                job,
+                poll_generation,
+                cause,
+            } => {
+                async_jobs::suspend_job(tx, *op, job, *poll_generation, *cause, n).await?;
+            }
         }
     }
     Ok(())
@@ -125,6 +143,16 @@ pub(super) async fn apply(
 ) -> Result<(), BillingError> {
     if effects.is_empty() {
         return Ok(());
+    }
+    if effects.iter().any(|effect| {
+        matches!(
+            effect,
+            SettleEffect::FinishAsyncJob { .. } | SettleEffect::SuspendAsyncJob { .. }
+        )
+    }) {
+        return Err(BillingError::InvalidBatch(
+            "a job effect needs the transition of its operation",
+        ));
     }
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;

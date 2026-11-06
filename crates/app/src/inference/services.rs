@@ -10,6 +10,8 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use litellm_domain::controls::rules::Capability;
 use litellm_domain::ids::ModelGroupId;
+use litellm_domain::managed::ManagedId;
+use litellm_ports::async_jobs::NewAsyncJob;
 use litellm_ports::billing::{BillingRepo, OperationKey, SettleItem, SettleOutcome, Settled};
 use litellm_ports::cache::CacheStore;
 use litellm_ports::clock::{Clock, IdGen, RandomDraw};
@@ -35,6 +37,7 @@ use crate::cache::{
 use crate::config::SnapshotHandle;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
+use crate::jobs::async_jobs::AsyncJobService;
 use crate::plugins::PluginBinding;
 use crate::resources::ManagedResourceService;
 use crate::responses::ResponsesService;
@@ -95,6 +98,14 @@ pub trait CallAdmission: Send + Sync {
         actual_tokens: u64,
     ) -> BoxFuture<'_, Result<Settled, SettleError>>;
 
+    fn accept_async<'a>(
+        &'a self,
+        t: Ticket,
+        key: &'a OperationKey,
+        job: NewAsyncJob,
+        actual_tokens: u64,
+    ) -> BoxFuture<'a, Result<ManagedId, AdmissionFailure>>;
+
     fn abandon(&self, t: Ticket) -> BoxFuture<'_, ()>;
 }
 
@@ -148,6 +159,22 @@ where
         actual_tokens: u64,
     ) -> BoxFuture<'_, Result<Settled, SettleError>> {
         Box::pin(AdmissionService::settle(self, t, items, actual_tokens))
+    }
+
+    fn accept_async<'a>(
+        &'a self,
+        t: Ticket,
+        key: &'a OperationKey,
+        job: NewAsyncJob,
+        actual_tokens: u64,
+    ) -> BoxFuture<'a, Result<ManagedId, AdmissionFailure>> {
+        Box::pin(AdmissionService::accept_async(
+            self,
+            t,
+            key,
+            job,
+            actual_tokens,
+        ))
     }
 
     fn abandon(&self, t: Ticket) -> BoxFuture<'_, ()> {
@@ -222,6 +249,8 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub responses: ResponsesService,
     /// The managed resources the endpoints reference and own (§8.18.7).
     pub resources: Arc<ManagedResourceService>,
+    /// The asynchronous provider jobs the endpoints create and read (§8.18.6).
+    pub jobs: Arc<AsyncJobService>,
     pub cfg: InferenceConfig,
     /// Where the tasks that outlive a request run (the settlement of a stream, a call whose client
     /// left), so that shutdown can wait for them.
