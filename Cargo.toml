@@ -100,6 +100,9 @@ hyper-util = { version = "0.1.21", features = ["tokio", "server", "server-auto",
 hdrhistogram = { version = "7", default-features = false }
 http-body-util = "0.1"
 ed25519-dalek = "2.2"
+regex = "1"
+aho-corasick = "1"
+unicode-normalization = "0.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

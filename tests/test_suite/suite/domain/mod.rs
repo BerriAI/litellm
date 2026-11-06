@@ -11,6 +11,7 @@ mod cost_apply;
 mod cost_lower;
 mod cost_rate;
 mod credential;
+mod detect;
 mod identity;
 mod ids;
 mod integrations;

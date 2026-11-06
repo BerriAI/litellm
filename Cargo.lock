@@ -2402,12 +2402,14 @@ dependencies = [
 name = "litellm-domain"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "base64 0.22.1",
  "hex",
  "hmac 0.12.1",
  "ipnet",
  "jiff",
  "litellm-util",
+ "regex",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -2416,6 +2418,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "ulid",
+ "unicode-normalization",
  "url",
  "uuid",
  "zeroize",
