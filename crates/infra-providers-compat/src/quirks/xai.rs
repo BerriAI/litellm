@@ -66,10 +66,15 @@ impl CompatQuirks for Xai {
         let mut report = QuirkReport::default();
         match resp {
             UpstreamResponse::Chat(resp) => {
-                if resp.choices.iter_mut().fold(false, |fixed, choice| {
-                    fix_finish_reason(&mut choice.finish_reason, has_calls(&choice.message))
-                        || fixed
-                }) {
+                let fixed = resp
+                    .choices
+                    .iter_mut()
+                    .map(|choice| {
+                        fix_finish_reason(&mut choice.finish_reason, has_calls(&choice.message))
+                    })
+                    .filter(|fixed| *fixed)
+                    .count();
+                if fixed > 0 {
                     report.rewritten.push("finish_reason");
                 }
                 if value_mut(&mut resp.usage).is_some_and(fold_chat_usage) {

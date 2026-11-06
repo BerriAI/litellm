@@ -204,7 +204,9 @@ fn reasoning_to_content(extra: &mut Extra, reasoning_content: &mut Option<String
 fn strip_fields(extra: &mut Extra, names: &[&str]) -> bool {
     names
         .iter()
-        .fold(false, |found, name| extra.remove(*name).is_some() || found)
+        .filter(|name| extra.remove(**name).is_some())
+        .count()
+        > 0
 }
 
 fn value_mut<T>(field: &mut Nullable<T>) -> Option<&mut T> {
