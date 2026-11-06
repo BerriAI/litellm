@@ -332,11 +332,15 @@ fn chat_end() -> Bytes {
 }
 
 fn chat_tool(first: bool, args: &str) -> Bytes {
+    chat_tool_at(0, first, args)
+}
+
+fn chat_tool_at(index: u32, first: bool, args: &str) -> Bytes {
     let call = if first {
-        json!({"index": 0, "id": "call_1", "type": "function",
+        json!({"index": index, "id": "call_1", "type": "function",
                "function": {"name": "send_message", "arguments": args}})
     } else {
-        json!({"index": 0, "function": {"arguments": args}})
+        json!({"index": index, "function": {"arguments": args}})
     };
     chat(json!({"tool_calls": [call]}), None)
 }
@@ -1054,7 +1058,7 @@ fn chunk_classification_is_a_whitelist_for_every_protocol() {
                 id: Some("call_1".to_owned()),
                 name: Some("send_message".to_owned()),
                 text: "{\"a\":".to_owned(),
-                complete: false,
+                whole: false,
             }],
             text: None,
         }
@@ -1111,6 +1115,9 @@ fn chunk_classification_is_a_whitelist_for_every_protocol() {
         &[
             json!({"type": "response.code_interpreter_call_code.delta", "delta": "x"}),
             json!({"type": "response.audio.delta", "delta": "x"}),
+            json!({"type": "response.output_item.added", "item": {"type": "web_search_call"}}),
+            json!({"type": "response.content_part.done", "part": {"type": "audio"}}),
+            json!({"type": "response.completed", "response": {"output": [{"type": "code_interpreter_call"}]}}),
             json!({"type": "response.output_text.annotation.added", "annotation": {}}),
             json!({"output_text": "no type"}),
         ],
@@ -1392,4 +1399,128 @@ async fn invalid_stream_configuration_is_rejected() {
     )
     .err();
     assert!(matches!(unsupported, Some(StreamGuardError::Protocol(_))));
+}
+
+#[tokio::test]
+async fn parallel_function_calls_at_one_position_are_each_checked() {
+    let rig = rig(Probe::BlockSecret(BlockStatus::Forbidden));
+    let Built { mut guard, .. } =
+        guard_for(&rig, Protocol::GenerateContent, StreamPolicy::default());
+    let call = |args: Value| {
+        Bytes::from(
+            json!({"candidates": [{"index": 0, "content": {"parts": [
+                {"functionCall": {"name": "send", "args": args}}]}}]})
+            .to_string(),
+        )
+    };
+    let finish =
+        Bytes::from(json!({"candidates": [{"index": 0, "finishReason": "STOP"}]}).to_string());
+    assert!(
+        guard
+            .push(call(json!({"note": "hello"})))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        guard
+            .push(call(json!({"token": SECRET})))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let abort = guard.push(finish).await.unwrap_err();
+    assert!(matches!(abort.cause, AbortCause::Blocked(_)));
+    assert!(!abort.emitted);
+    assert_eq!(rig.seen().last().map(|s| s.tool_args.len()), Some(2));
+}
+
+#[tokio::test]
+async fn embedded_items_the_view_cannot_read_are_refused_by_default() {
+    let item = |kind: &str| {
+        Bytes::from(
+            json!({"type": "response.output_item.added", "item": {"type": kind}}).to_string(),
+        )
+    };
+    let rig = rig(Probe::Observe);
+    let Built {
+        mut guard,
+        upstream,
+    } = guard_for(&rig, Protocol::Responses, StreamPolicy::default());
+    let abort = guard.push(item("web_search_call")).await.unwrap_err();
+    assert_eq!(block_reason(&abort.cause), UNKNOWN_CHUNK_REASON);
+    assert!(upstream.is_cancelled());
+
+    let unreadable_part = Bytes::from(
+        json!({"type": "response.output_item.done", "item": {"type": "message",
+            "content": [{"type": "output_audio", "data": "AAAA"}]}})
+        .to_string(),
+    );
+    let Built { mut guard, .. } = guard_for(&rig, Protocol::Responses, StreamPolicy::default());
+    let abort = guard.push(unreadable_part).await.unwrap_err();
+    assert_eq!(block_reason(&abort.cause), UNKNOWN_CHUNK_REASON);
+
+    let lenient = ScanScope {
+        skip_unscannable_attachments: true,
+        ..ScanScope::default()
+    };
+    let Built { mut guard, .. } = build(
+        &rig,
+        Protocol::Responses,
+        vec![checked(StreamPolicy::default())],
+        lenient,
+        4096,
+    )
+    .unwrap();
+    assert_eq!(guard.push(item("web_search_call")).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_filled_window_never_drops_text_that_was_not_checked() {
+    let rig = rig(Probe::BlockSecret(BlockStatus::Forbidden));
+    let Built { mut guard, .. } = build(
+        &rig,
+        Protocol::Chat,
+        vec![checked(StreamPolicy::Sampled { every: 1000 })],
+        ScanScope::default(),
+        30,
+    )
+    .unwrap();
+    assert_eq!(guard.push(chat_text(SECRET)).await.unwrap().len(), 1);
+    let abort = guard.push(chat_text("0123456789")).await.unwrap_err();
+    assert!(matches!(abort.cause, AbortCause::Blocked(_)));
+}
+
+#[tokio::test]
+async fn a_new_tool_call_is_still_checked_after_an_oversize_one() {
+    let first = [
+        chat_tool_at(0, true, "{\"note\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        chat_tool_at(0, false, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        chat_tool_at(0, false, "cc\"}"),
+    ];
+    let limit = first[0].len() + first[0].len() / 2;
+    let prefix = ScanScope {
+        on_oversize: OnOversize::EvaluatePrefix,
+        ..ScanScope::default()
+    };
+    let rig = rig(Probe::BlockSecret(BlockStatus::Forbidden));
+    let Built { mut guard, .. } = build(
+        &rig,
+        Protocol::Chat,
+        vec![checked(StreamPolicy::default())],
+        prefix,
+        limit,
+    )
+    .unwrap();
+    assert!(guard.push(first[0].clone()).await.unwrap().is_empty());
+    assert_eq!(guard.push(first[1].clone()).await.unwrap().len(), 2);
+    assert_eq!(guard.push(first[2].clone()).await.unwrap().len(), 1);
+
+    let second = chat_tool_at(1, true, &format!("{{\"token\":\"{SECRET}\"}}"));
+    assert!(guard.push(second).await.unwrap().is_empty());
+    let abort = guard
+        .push(chat(json!({}), Some("tool_calls")))
+        .await
+        .unwrap_err();
+    assert!(matches!(abort.cause, AbortCause::Blocked(_)));
 }

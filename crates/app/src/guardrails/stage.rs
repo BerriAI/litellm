@@ -36,12 +36,12 @@ pub type TokenMap = BTreeMap<String, String>;
 /// Why a guard stopped the stream.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AbortCause {
-    Blocked(Blocked),
-    Unavailable(GuardrailRefusal),
+    Blocked(Box<Blocked>),
+    Unavailable(Box<GuardrailRefusal>),
 }
 
 pub(super) fn refused(reason: &'static str) -> AbortCause {
-    AbortCause::Blocked(Blocked {
+    AbortCause::Blocked(Box::new(Blocked {
         guardrail: "stream".to_owned(),
         reason: reason.to_owned(),
         categories: Vec::new(),
@@ -49,7 +49,7 @@ pub(super) fn refused(reason: &'static str) -> AbortCause {
         presentation: BlockPresentation::Error {
             status: BlockStatus::BadRequest,
         },
-    })
+    }))
 }
 
 /// Where a chunk ends something: a content block, or the whole message.
@@ -127,8 +127,8 @@ impl Checker {
             .run(&self.set, Mode::PostCall, input, &ctx)
             .await;
         let verdict = match outcome.verdict {
-            Err(refusal) => Err(AbortCause::Unavailable(refusal)),
-            Ok(Verdict::Block(blocked)) => Err(AbortCause::Blocked(blocked)),
+            Err(refusal) => Err(AbortCause::Unavailable(Box::new(refusal))),
+            Ok(Verdict::Block(blocked)) => Err(AbortCause::Blocked(Box::new(blocked))),
             Ok(Verdict::Allow | Verdict::Modify(_) | Verdict::Flag(_) | Verdict::Route(_)) => {
                 Ok(outcome.edits)
             }
@@ -144,13 +144,13 @@ impl Checker {
     }
 
     pub(super) fn forced_closed(&self) -> AbortCause {
-        AbortCause::Unavailable(GuardrailRefusal {
+        AbortCause::Unavailable(Box::new(GuardrailRefusal {
             guardrail: self.first,
             error: GuardrailUnavailable {
                 cause: DriverFailure::ForcedClosed,
             },
             retry_after: None,
-        })
+        }))
     }
 }
 
@@ -374,9 +374,12 @@ impl Sampled {
         self.poll(results)?;
         if !delta.is_empty() {
             self.window.push_str(delta);
+            self.dirty = true;
+            if chars(&self.window) > self.cap {
+                self.conclude(results).await?;
+            }
             trim_front(&mut self.window, self.cap);
             self.since_launch = self.since_launch.saturating_add(1);
-            self.dirty = true;
         }
         if edge == Some(Edge::End) {
             self.conclude(results).await?;
