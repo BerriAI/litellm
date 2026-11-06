@@ -15,9 +15,9 @@ use litellm_domain::router::affinity::AffinityMode;
 use litellm_domain::router::continuity::ContinuityPolicy;
 use litellm_domain::router::policy::{
     AffinityPolicy, ClientCredentials, ClientCredentialsMode, CooldownPolicy, DeploymentParams,
-    Endpoint, FailedJobBilling, Hedge, K8sEndpoint, K8sScheme, PodSelection, PolicyError, PromptTemplate,
-    RoleAffixes, RoutingPolicy, TimeoutPolicy, UnsupportedPolicy, validate_deployment_tags,
-    validate_upstream_model,
+    Endpoint, FailedJobBilling, Hedge, K8sEndpoint, K8sScheme, PodSelection, PolicyError,
+    PromptTemplate, RoleAffixes, RoutingPolicy, TimeoutPolicy, UnsupportedPolicy,
+    validate_deployment_tags, validate_upstream_model,
 };
 use litellm_domain::router::retry::RetryPolicy;
 use litellm_domain::router::strategy::Strategy;
@@ -714,7 +714,10 @@ fn policy_error_messages_name_the_offending_setting() {
             PolicyError::K8sPathPrefix,
             "k8s path_prefix must be empty or an absolute path",
         ),
-        (PolicyError::K8sNoCidrs, "k8s allowed_cidrs must not be empty"),
+        (
+            PolicyError::K8sNoCidrs,
+            "k8s allowed_cidrs must not be empty",
+        ),
         (
             PolicyError::K8sPrivate,
             "a k8s service endpoint is only allowed on a global deployment",
@@ -739,7 +742,10 @@ fn policy_error_messages_name_the_offending_setting() {
             PolicyError::NoOrigins,
             "clientside_credentials mode api_key_and_base needs allowed_origins",
         ),
-        (PolicyError::ExtraEndpoint, "`provisioned` is not an endpoint"),
+        (
+            PolicyError::ExtraEndpoint,
+            "`provisioned` is not an endpoint",
+        ),
         (
             PolicyError::EmptyParam,
             "params_remove entries must not be empty",
@@ -782,7 +788,10 @@ fn routing_policy_reports_the_first_broken_rule() {
         hedge_delay_ms: u64::MAX,
     };
     let mut p = broken(hedge);
-    assert!(matches!(p.validate(), Err(PolicyError::RetryBackoff { .. })));
+    assert!(matches!(
+        p.validate(),
+        Err(PolicyError::RetryBackoff { .. })
+    ));
     p.retry.base_ms = 1;
     assert_eq!(p.validate(), Err(PolicyError::ZeroTimeout));
     p.timeouts.timeouts.idle = Duration::from_secs(1);

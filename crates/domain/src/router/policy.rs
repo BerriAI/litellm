@@ -455,7 +455,10 @@ impl DeploymentParams {
         if self.max_call_seconds.is_some() && !self.webrtc_allowed {
             return Err(PolicyError::CallSecondsWithoutWebrtc);
         }
-        if self.agent_max_cost.is_some_and(|cost| cost <= Decimal::ZERO) {
+        if self
+            .agent_max_cost
+            .is_some_and(|cost| cost <= Decimal::ZERO)
+        {
             return Err(PolicyError::AgentMaxCost);
         }
         if self.params_remove.iter().any(String::is_empty) {

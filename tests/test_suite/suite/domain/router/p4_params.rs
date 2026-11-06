@@ -94,7 +94,11 @@ fn agent_max_cost_must_be_positive() {
         ..DeploymentParams::default()
     };
     for bad in [Decimal::ZERO, Decimal::new(-1, 6), Decimal::new(-5, 0)] {
-        assert_eq!(cost(bad).validate(), Err(PolicyError::AgentMaxCost), "{bad}");
+        assert_eq!(
+            cost(bad).validate(),
+            Err(PolicyError::AgentMaxCost),
+            "{bad}"
+        );
     }
     for ok in [Decimal::new(1, 28), Decimal::ONE, Decimal::new(5_000, 0)] {
         assert_eq!(cost(ok).validate(), Ok(()), "{ok}");
