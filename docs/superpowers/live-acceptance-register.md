@@ -156,6 +156,7 @@
 | P3 Task 33 至 42 | 14 个 provider 的录制批次、回放、桥接器响应方向、路由与流式端到端 | G16、G17 | 数量由 adr_010 的 `N_min` 公式决定，待核实。Task 33 的流程与清单已交付：`tests/test_suite/fixtures/replay/README.md`（批次流程、O2 导出放置、审阅签字）与 `e2e::record_plan::cells_cover_minimums`（由附录 A.1 的 15 行推导 74 格并核对清单，本地运行）。待补验：Task 33 Step 2（每批录制、导入、审阅、扫描、提交）与 Step 3（批次关闭 72 小时后的 O2 对账），依赖 G16、G17，尚无任何批次 |
 | P3 Task 43 | `sdk::stream_openai_parses_chunks_and_usage` 等 5 个流式契约 | G1 加 Task 34、35 录制或 G15 | 5 |
 | P3 Task 35 | `overload_before_commit_retried`：无机会样本时写 skip 行，属规定内的跳过 | G16 | 1，机会项最少为 0，release 下不失败但须列入发布报告 |
+| P3 Task 34 | 17 个 skip 用例：`e2e::recorded::openai::{chat,resp,tc}_{non_stream,stream}`、`emb_non_stream`、`error_samples_401_400_404_context`，`e2e::recorded::azure::` 的同名 7 个加 `content_filter_sample`（无录制时 local 记 skip，release 失败），`e2e::recorded::openai::service_tier_flex_priced`（变量 `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_FLEX_MODEL`）。响应与流解析另有依据官方文档示例构造的夹具（标注 doc example, not recorded），录制到位后替换或确认 | G16 | 17（16 个录制格加 1 个 live）。回放为适配器层比较（F3、F5、F6、F9 与上游错误码），F1、F7、F8、F10 待网关层回放。Azure AD 经服务端解析凭证未接线，只验证 api-key 路径 |
 | P3 Task 44 与 P2 Task 9 | 正式 G3 测量，非 skip 用例，是人工运行的协议 | G14 | 2 项测量 |
 | P6 Task 21、23、28、30 | SAML 的 Keycloak 用例、JWT 与 introspection、`oidc_and_saml_full_browser_flows`、`l1_core_capabilities_survive_every_license_state` 的平台 OIDC 部分 | G9 | 待核实，任务尚未完成 |
 | P6 Task 21 入口条件 | musl 与 aarch64 构建检查、xmlsec1 交叉对比、ADFS SHA-384/512 样本、公开真实样本 | 本机工具与公开样本 | 不是环境变量，是欠账登记中明确要补做的项 |
@@ -280,6 +281,20 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 | 用例 | 变量 | 状态 |
 |---|---|---|
 | `e2e::p4_responses_live::create_continue_openai` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_RESPONSES_MODEL` | 缺变量时 skip 并写入 `skipped.tsv`。变量齐备时用例会失败并指出 OpenAI Responses 适配器（Task 21b）与服务端装配（Task 27）尚未接线，验收行保持"实现中" |
+
+## 9. P3 Task 37 登记（vertex_ai 与 gemini）
+
+代码与用例已写全，缺录制或凭证时 skip 并写入 `skipped.tsv`，验收行保持"实现中"。录制样本放 `tests/test_suite/fixtures/replay/<vertex_ai|gemini>/<family>/<mode>/`。
+
+| 用例 | 变量或样本 | 说明 |
+|---|---|---|
+| `e2e::recorded::vertex::{chat,msg}_{non_stream,stream}`、`emb_non_stream`、`ct_non_stream` | 录制样本 `replay/vertex_ai/...` | chat 为 Gemini，msg 为 Claude rawPredict，ct 为 Claude count-tokens |
+| `e2e::recorded::vertex::grounding_server_tool_counted` | 样本 `replay/vertex_ai/chat/non_stream/grounding_*` | grounding 查询计为 server tool |
+| `e2e::recorded::vertex::{chat,claude,embeddings,grounding,thought_signature}_live` | `LITELLM_TEST_GCP_SA_JSON_PATH`、`LITELLM_TEST_VERTEX_PROJECT`、`LITELLM_TEST_VERTEX_LOCATION`、`LITELLM_TEST_VERTEX_GEMINI_MODEL`、`LITELLM_TEST_VERTEX_CLAUDE_MODEL`、`LITELLM_TEST_VERTEX_EMBEDDINGS_MODEL` | 真实 Vertex AI 调用 |
+| `e2e::recorded::gemini::{chat_non_stream,chat_stream,emb_non_stream,grounding_server_tool_counted}` | 样本 `replay/gemini/...` | 同上 |
+| `e2e::recorded::gemini::{chat,embeddings,grounding,thought_signature}_live` | `LITELLM_TEST_GEMINI_API_KEY`、`LITELLM_TEST_GEMINI_CHAT_MODEL`、`LITELLM_TEST_GEMINI_EMBEDDINGS_MODEL` | 真实 Gemini API 调用 |
+| 响应与流解析 | 现用官方文档字段清单构造的夹具（2026-11-06 核对，doc example, not recorded） | 录制到位后替换或确认 |
+| `fileData` 与客户端 `file_id` | P4 Task 21e 的托管文件所有权判定 | 现阶段 `gs://`、http(s)、`file_id` 一律拒绝，所有权可证明后再放开 |
 
 ## 10. P3 Task 36 登记（bedrock）
 

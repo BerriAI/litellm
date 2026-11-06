@@ -48,6 +48,7 @@ litellm-infra-http.workspace = true
 litellm-infra-providers-core.workspace = true
 litellm-infra-providers-anthropic.workspace = true
 litellm-infra-providers-compat.workspace = true
+litellm-infra-providers-google.workspace = true
 litellm-infra-providers-native.workspace = true
 litellm-infra-providers-aws.workspace = true
 phf.workspace = true

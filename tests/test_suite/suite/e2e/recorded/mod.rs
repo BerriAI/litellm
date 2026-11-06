@@ -12,7 +12,9 @@
 
 mod anthropic;
 mod azure;
+mod gemini;
 mod openai;
+mod vertex;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
