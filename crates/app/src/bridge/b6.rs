@@ -453,7 +453,11 @@ fn status_of(finish: Finish) -> (responses::Status, Option<&'static str>) {
 }
 
 /// Items of a finished response, with ids derived from the response id and the call id.
-fn output_items(id: &str, parts: Vec<Out>) -> Result<Vec<responses::Item>, BridgeError> {
+pub(super) fn output_items(
+    id: &str,
+    parts: Vec<Out>,
+    rec: &mut Recorder,
+) -> Result<Vec<responses::Item>, BridgeError> {
     let mut items = Vec::new();
     let mut content: Vec<Value> = Vec::new();
     let flush =
@@ -479,6 +483,7 @@ fn output_items(id: &str, parts: Vec<Out>) -> Result<Vec<responses::Item>, Bridg
                 content.push(json!({"type": "output_text", "text": text, "annotations": []}));
             }
             Out::Refusal(refusal) => content.push(json!({"type": "refusal", "refusal": refusal})),
+            Out::Sealed(state) => rec.lossy(state.lost()),
             Out::Thought(text) => {
                 flush(&mut items, &mut content)?;
                 let summary: Vec<Value> = (!text.is_empty())
@@ -515,7 +520,7 @@ fn output_items(id: &str, parts: Vec<Out>) -> Result<Vec<responses::Item>, Bridg
     Ok(items)
 }
 
-fn responses_response(
+pub(super) fn responses_response(
     reply: Reply,
     cx: &ReplyCx<'_>,
     rec: &mut Recorder,
@@ -529,7 +534,7 @@ fn responses_response(
     Ok(responses::Response {
         id: resp_id(&reply.id),
         model: reply.model,
-        output: output_items(&reply.id, choice.parts)?,
+        output: output_items(&reply.id, choice.parts, rec)?,
         object: Some("response".to_owned()),
         created_at: Some(cx.created.into()),
         status: Some(status),
@@ -909,6 +914,7 @@ impl Writer for ResponsesWriter {
             Ev::Text { text, .. } => self.message_text(text, false, &mut out),
             Ev::Refusal { text, .. } => self.message_text(text, true, &mut out),
             Ev::Thought { text, .. } => self.thought(text, &mut out),
+            Ev::Sealed { state, .. } => rec.lossy(state.lost()),
             Ev::ToolStart { slot, id, name, .. } => {
                 let item = Item::Call {
                     id: format!("fc_{id}"),

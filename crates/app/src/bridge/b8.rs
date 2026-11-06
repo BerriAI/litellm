@@ -618,6 +618,7 @@ fn gemini_parts(parts: Vec<Out>, rec: &mut Recorder) -> Result<Vec<gc::Part>, Br
             }
             Out::Thought(text) if text.is_empty() => {}
             Out::Thought(text) => out.push(text_part(text, true)),
+            Out::Sealed(state) => rec.lossy(state.lost()),
             Out::Call {
                 id,
                 name,
@@ -769,6 +770,10 @@ impl Writer for GeminiWriter {
             }
             Ev::Thought { text, .. } if text.is_empty() => Ok(Vec::new()),
             Ev::Thought { choice, text } => Ok(vec![self.delta(choice, text_part(text, true))]),
+            Ev::Sealed { state, .. } => {
+                rec.lossy(state.lost());
+                Ok(Vec::new())
+            }
             Ev::ToolStart {
                 choice,
                 slot,
