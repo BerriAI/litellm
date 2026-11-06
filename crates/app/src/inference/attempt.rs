@@ -24,6 +24,7 @@ use litellm_ports::telemetry::{
     DeploymentLabel, MEDIA_IMAGES_GENERATED, MEDIA_VIDEO_SECONDS, RoutingEvent, StatusClass,
     Surface,
 };
+use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
@@ -37,7 +38,7 @@ use super::pipeline::{
     CallPipeline, Frozen, Observed, context_capacity, deployment_url, plugin_error,
 };
 use super::settle::{
-    Admitted, OwnedPricing, completed, failed_item, llm_detail, media_generated,
+    Admitted, OwnedPricing, completed, extra_tokens, failed_item, llm_detail, media_generated,
     settle_with_retries, tokens_of,
 };
 use super::stream::{LiveAttempt, StreamSuccess, UpstreamStream};
@@ -1071,7 +1072,14 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             commit,
         )
         .await?;
-        self.served_metrics(&f, &deployment, &usage, upstream, cost);
+        self.served_metrics(
+            &f,
+            &deployment,
+            &usage,
+            upstream,
+            cost.map(|cost| cost.amount()),
+        );
+        seen.extra_tokens = extra_tokens(&usage);
         seen.labels = Some(self.labels(row, &deployment.provider));
         seen.tokens_in = usage.input_uncached.saturating_add(usage.cache_read);
         seen.tokens_out = usage.output_text.saturating_add(usage.output_reasoning);
@@ -1250,13 +1258,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     }
 
     /// What a served call adds to the per-deployment latency and the cost and media counters.
-    fn served_metrics(
+    pub(super) fn served_metrics(
         &self,
         f: &Frozen<E>,
         deployment: &DeploymentRow,
         usage: &Usage,
         upstream: Duration,
-        cost: Option<Money>,
+        cost: Option<Decimal>,
     ) {
         let metrics = &self.svc.service_metrics;
         let Some(label) = self.deployment_label(f, deployment.id) else {
@@ -1270,7 +1278,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         if let Some(per_token) = per_token {
             metrics.latency_per_output_token(&label, per_token);
         }
-        if cost.is_some_and(|cost| cost.amount().is_zero()) {
+        if cost.is_some_and(|cost| cost.is_zero()) {
             metrics.zero_cost_request(&label);
         }
         let (images, video_seconds) = media_generated(usage);

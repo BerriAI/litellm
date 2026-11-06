@@ -14,7 +14,9 @@ use litellm_domain::controls::RequestControls;
 use litellm_domain::ratelimit::InputTokens;
 use litellm_ports::config::{DeploymentRow, GroupSettings};
 use litellm_ports::provider::{Call, DeploymentView, ProviderId, upstream_model_of};
-use litellm_ports::telemetry::{RequestLabels, RequestOutcome, StatusClass, Surface};
+use litellm_ports::telemetry::{
+    RequestLabels, RequestOutcome, StatusClass, Surface, TokenDirections,
+};
 use litellm_protocol::messages::{CountTokensRequest, CountTokensResponse};
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -112,6 +114,7 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
                     .map_or(0, |counted| counted.response.input_tokens),
                 tokens_out: 0,
                 cost: Decimal::ZERO,
+                extra_tokens: TokenDirections::default(),
             },
         );
     }

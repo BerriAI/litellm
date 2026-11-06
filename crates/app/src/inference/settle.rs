@@ -16,6 +16,7 @@ use litellm_domain::usage::detail::UsageDetail;
 use litellm_domain::usage::{ServiceUnit, Usage, UsageSource};
 use litellm_ports::billing::{OperationKey, SettleItem, Settled};
 use litellm_ports::provider::UpstreamError;
+use litellm_ports::telemetry::TokenDirections;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
@@ -162,6 +163,23 @@ pub(super) fn tokens_of(usage: &Usage) -> u64 {
     ]
     .into_iter()
     .fold(0, u64::saturating_add)
+}
+
+/// The token directions of a call beyond input and output, as the token metric counts them.
+pub(super) fn extra_tokens(usage: &Usage) -> TokenDirections {
+    TokenDirections {
+        cache_read: usage.cache_read,
+        cache_write: [
+            usage.cache_write_5m,
+            usage.cache_write_1h,
+            usage.cache_write_12h,
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add),
+        reasoning: usage.output_reasoning,
+        audio_in: usage.audio_in,
+        audio_out: usage.audio_out,
+    }
 }
 
 /// The settlement item of an attempt that did not complete.

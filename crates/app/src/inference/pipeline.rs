@@ -26,7 +26,7 @@ use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
 use litellm_ports::plugin::{CallContextView, PrincipalSummary, ResponseView};
 use litellm_ports::provider::{DeploymentView, FrozenRequest, ProviderId, upstream_model_of};
 use litellm_ports::telemetry::{
-    RequestLabels, RequestOutcome, RoutingEvent, StatusClass, Surface, TenantDims,
+    RequestLabels, RequestOutcome, RoutingEvent, StatusClass, Surface, TenantDims, TokenDirections,
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -105,6 +105,7 @@ pub(super) struct Spent {
     pub(super) tokens_in: u64,
     pub(super) tokens_out: u64,
     pub(super) cost: Decimal,
+    pub(super) extra_tokens: TokenDirections,
 }
 
 /// What the request metrics need of a run.
@@ -117,6 +118,7 @@ pub(super) struct Observed {
     pub(super) tokens_in: u64,
     pub(super) tokens_out: u64,
     pub(super) cost: Decimal,
+    pub(super) extra_tokens: TokenDirections,
     pub(super) spent: Arc<Mutex<Spent>>,
 }
 
@@ -248,6 +250,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 tokens_in: seen.tokens_in.saturating_add(spent.tokens_in),
                 tokens_out: seen.tokens_out.saturating_add(spent.tokens_out),
                 cost: seen.cost.checked_add(spent.cost).unwrap_or(Decimal::MAX),
+                extra_tokens: seen.extra_tokens.plus(spent.extra_tokens),
             },
         );
     }
