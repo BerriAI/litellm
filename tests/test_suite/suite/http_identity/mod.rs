@@ -4,7 +4,8 @@
 
 mod admin_identity;
 mod admin_invitations;
-mod admin_license;
+pub(crate) mod admin_license;
+mod admin_scim;
 mod auth_v1;
 mod extract;
 mod onboarding;
@@ -14,6 +15,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::support::license_kit::{Applier, Condition};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -383,6 +385,19 @@ impl Base {
             .await
             .unwrap();
         self.evaluate().await;
+    }
+
+    /// Brings the stored licenses to `condition` for `features` and publishes the evaluation.
+    pub(crate) async fn condition(&self, condition: Condition, features: &[&str]) {
+        Applier {
+            keys: &self.keys,
+            pool: &self.pool,
+            root: &self.root,
+            service: self.service.as_ref(),
+            evaluator: &self.evaluator,
+        }
+        .apply(condition, features)
+        .await;
     }
 
     /// Publishes the evaluation of the licenses stored now.

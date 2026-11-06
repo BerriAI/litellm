@@ -49,24 +49,24 @@ use crate::support::bounded;
 const DAY: SignedDuration = SignedDuration::from_hours(24);
 const POLL_DEADLINE: Duration = Duration::from_secs(20);
 
-type Admin = ProviderAdmin<PgIdentityRepo, PgLicenseRepo, UlidGen>;
+pub(in crate::app) type Admin = ProviderAdmin<PgIdentityRepo, PgLicenseRepo, UlidGen>;
 
-struct Env {
+pub(in crate::app) struct Env {
     db: TestDb,
-    pool: PgPool,
+    pub(in crate::app) pool: PgPool,
     pools: PgPools,
     keys: TestKeys,
     handle: LicenseHandle,
     evaluator: LicenseEvaluator<PgLicenseRepo, Ed25519Verifier>,
     service: LicenseService<PgLicenseRepo, Ed25519Verifier, UlidGen>,
     repo: PgIdentityRepo,
-    admin: Admin,
-    root: Actor,
-    a: FixtureIds,
+    pub(in crate::app) admin: Admin,
+    pub(in crate::app) root: Actor,
+    pub(in crate::app) a: FixtureIds,
     b: FixtureIds,
 }
 
-async fn setup(case: &str) -> Env {
+pub(in crate::app) async fn setup(case: &str) -> Env {
     let db = TestDb::fresh(case).unwrap();
     let pool = db.pool().await.unwrap();
     let pools = PgPools::connect(&PoolsConfig {
@@ -124,12 +124,12 @@ async fn setup(case: &str) -> Env {
 }
 
 impl Env {
-    async fn close(self) {
+    pub(in crate::app) async fn close(self) {
         self.pool.close().await;
         self.pools.close().await.unwrap();
     }
 
-    fn org_a(&self) -> OrgId {
+    pub(in crate::app) fn org_a(&self) -> OrgId {
         OrgId::new(self.a.org)
     }
 
@@ -162,7 +162,7 @@ impl Env {
     }
 
     /// Imports a license granting `features` and publishes its evaluation.
-    async fn grant(&self, features: &[&str]) -> LicenseId {
+    pub(in crate::app) async fn grant(&self, features: &[&str]) -> LicenseId {
         let now = self.pg_now().await;
         let id = LicenseId::new(Ulid::new());
         let key = self.keys.key("lic-test-a").unwrap();
@@ -187,7 +187,7 @@ impl Env {
     }
 
     /// Revokes `id` with a revocation list and publishes the new evaluation.
-    async fn revoke(&self, id: LicenseId) {
+    pub(in crate::app) async fn revoke(&self, id: LicenseId) {
         let key = self.keys.key("srl-test-a").unwrap();
         let payload = serde_json::to_vec(&json!({
             "srl_id": "srl-1",
@@ -284,7 +284,12 @@ fn jwt_config(audience: &str) -> Value {
     })
 }
 
-fn draft(owner: Option<OrgId>, name: &str, kind: ProviderKind, config: Value) -> ProviderDraft {
+pub(in crate::app) fn draft(
+    owner: Option<OrgId>,
+    name: &str,
+    kind: ProviderKind,
+    config: Value,
+) -> ProviderDraft {
     ProviderDraft {
         owner_org: owner,
         name: name.to_owned(),
@@ -300,15 +305,15 @@ fn draft(owner: Option<OrgId>, name: &str, kind: ProviderKind, config: Value) ->
     }
 }
 
-fn oidc(owner: Option<OrgId>, name: &str) -> ProviderDraft {
+pub(in crate::app) fn oidc(owner: Option<OrgId>, name: &str) -> ProviderDraft {
     draft(owner, name, ProviderKind::Oidc, oidc_config())
 }
 
-fn saml(owner: Option<OrgId>, name: &str) -> ProviderDraft {
+pub(in crate::app) fn saml(owner: Option<OrgId>, name: &str) -> ProviderDraft {
     draft(owner, name, ProviderKind::Saml, saml_config())
 }
 
-fn jwt(owner: Option<OrgId>, name: &str, audience: &str) -> ProviderDraft {
+pub(in crate::app) fn jwt(owner: Option<OrgId>, name: &str, audience: &str) -> ProviderDraft {
     draft(owner, name, ProviderKind::Jwt, jwt_config(audience))
 }
 
@@ -320,11 +325,11 @@ fn group(target: MappingTargetSpec, confirm: bool) -> MappingDraft {
     }
 }
 
-fn idem() -> String {
+pub(in crate::app) fn idem() -> String {
     Ulid::new().to_string()
 }
 
-async fn create(env: &Env, draft: ProviderDraft) -> IdentityProviderId {
+pub(in crate::app) async fn create(env: &Env, draft: ProviderDraft) -> IdentityProviderId {
     env.admin.create(&env.root, draft, &idem()).await.unwrap()
 }
 

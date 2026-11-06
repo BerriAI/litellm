@@ -1,0 +1,1 @@
+{"method": "PATCH", "path": "/Groups/{group}", "body": {"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": [{"op": "Remove", "path": "members", "value": [{"value": "{user}"}]}]}, "status": 200}

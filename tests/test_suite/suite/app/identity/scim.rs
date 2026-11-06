@@ -14,7 +14,8 @@ use litellm_app::identity::providers::{
     IdentityError, MappingDraft, MappingTargetSpec, ProviderAdmin,
 };
 use litellm_app::identity::scim::{
-    ListQuery, Scim, ScimAdminError, ScimCaller, ScimHttpError, ScimStores, TokenRequest,
+    ListParams, ListQuery, Scim, ScimAdminError, ScimCaller, ScimFlows, ScimHttpError, ScimOp,
+    ScimResource, ScimStores, TokenRequest,
 };
 use litellm_app::identity::sessions::Sessions;
 use litellm_app::license::{Gate, GateCounters, LicenseEvaluator, LicenseHandle, LicenseService};
@@ -44,7 +45,7 @@ use litellm_ports::tenancy::{AuditActorKind, AuditEntry};
 use litellm_test_suite::license_keys::TestKeys;
 use litellm_test_suite::redis::TestRedis;
 use litellm_test_suite::tenant::{fixture_key_hash, fixture_key_prefix};
-use litellm_test_suite::{fixture_path, live, read_json};
+use litellm_test_suite::{fixture_path, read_json};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use ulid::Ulid;
@@ -54,6 +55,7 @@ use crate::app::keys::{Fx, TestClock, fixture};
 use crate::app::tenancy::{at, session};
 use crate::infra_redis::limiter::connect;
 use crate::support::bounded;
+use crate::support::scim_replay::{self, ScimTransport, batches};
 
 const DAY: SignedDuration = SignedDuration::from_hours(24);
 const FEATURES: [&str; 2] = ["scim", "org_idp"];
@@ -2249,82 +2251,86 @@ async fn error_bodies_name_no_internals() {
     .await;
 }
 
-async fn replay(vendor: &str, test: &str) {
-    let dir = fixture_path(&format!("scim/{vendor}_recorded"));
-    if !dir.exists() {
-        let missing = format!("fixtures/scim/{vendor}_recorded");
-        live::evaluate(
-            live::mode().unwrap(),
-            test,
-            &[&missing],
-            live::skip_log().unwrap(),
-        )
-        .unwrap();
-        return;
-    }
-    let rig = Rig::new(test).await;
-    rig.grant(&FEATURES, json!({})).await;
-    let caller = rig.caller(rig.org_provider().await).await;
-    let mut files: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
-    files.sort();
-    let mut last = String::new();
-    for file in files {
-        let recorded = read_json(&file).unwrap();
-        let path = recorded["path"].as_str().unwrap().replace("{last}", &last);
-        let (collection, id) = match path.trim_start_matches('/').split_once('/') {
-            Some((collection, id)) => (collection.to_owned(), id.to_owned()),
-            None => (path.trim_start_matches('/').to_owned(), String::new()),
-        };
-        let body = &recorded["body"];
-        let reply = match (recorded["method"].as_str().unwrap(), collection.as_str()) {
-            ("POST", "Users") => rig.scim.create_user(&caller, body).await,
-            ("POST", "Groups") => rig.scim.create_group(&caller, body).await,
-            ("GET", "Users") if id.is_empty() => {
-                rig.scim.list_users(&caller, ListQuery::default()).await
-            }
-            ("GET", "Users") => rig.scim.get_user(&caller, &id).await,
-            ("PUT", "Users") => rig.scim.replace_user(&caller, &id, body).await,
-            ("PATCH", "Users") => rig.scim.patch_user(&caller, &id, body).await,
-            ("DELETE", "Users") => rig.scim.delete_user(&caller, &id).await,
-            ("GET", "Groups") if id.is_empty() => {
-                rig.scim.list_groups(&caller, ListQuery::default()).await
-            }
-            ("GET", "Groups") => rig.scim.get_group(&caller, &id).await,
-            ("PUT", "Groups") => rig.scim.replace_group(&caller, &id, body).await,
-            ("PATCH", "Groups") => rig.scim.patch_group(&caller, &id, body).await,
-            ("DELETE", "Groups") => rig.scim.delete_group(&caller, &id).await,
-            (method, other) => panic!("unsupported recorded request {method} {other}"),
-        };
-        if let Some(created) = reply
-            .as_ref()
-            .ok()
-            .and_then(|r| r.body.as_ref())
-            .and_then(|b| b["id"].as_str())
-        {
-            last = created.to_owned();
+struct AppTransport<'a> {
+    rig: &'a Rig,
+    caller: &'a ScimCaller,
+}
+
+fn list_params(query: &str) -> ListParams {
+    let mut params = ListParams::default();
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "filter" => params.filter = Some(value.into_owned()),
+            "startIndex" => params.start_index = value.parse().ok(),
+            "count" => params.count = value.parse().ok(),
+            other => panic!("unsupported recorded query parameter {other}"),
         }
-        assert_eq!(
-            reply.map(|r| r.status),
-            Ok(u16::try_from(recorded["status"].as_u64().unwrap()).unwrap()),
-            "{}",
-            file.display()
-        );
+    }
+    params
+}
+
+impl ScimTransport for AppTransport<'_> {
+    async fn send(&self, method: &str, path: &str, body: Option<&Value>) -> scim_replay::Reply {
+        let (target, query) = path.split_once('?').unwrap_or((path, ""));
+        let mut segments = target.trim_start_matches('/').splitn(2, '/');
+        let resource = match segments.next() {
+            Some("Users") => ScimResource::Users,
+            Some("Groups") => ScimResource::Groups,
+            other => panic!("unsupported recorded path {other:?}"),
+        };
+        let id = segments.next().map(str::to_owned);
+        let body = body.cloned().unwrap_or(Value::Null);
+        let op = match (method, id) {
+            ("POST", None) => ScimOp::Create(body),
+            ("GET", None) => ScimOp::List(list_params(query)),
+            ("GET", Some(id)) => ScimOp::Get(id),
+            ("PUT", Some(id)) => ScimOp::Replace(id, body),
+            ("PATCH", Some(id)) => ScimOp::Patch(id, body),
+            ("DELETE", Some(id)) => ScimOp::Delete(id),
+            (method, id) => panic!("unsupported recorded request {method} {id:?}"),
+        };
+        match self.rig.scim.handle(self.caller, resource, op).await {
+            Ok(reply) => scim_replay::Reply {
+                status: reply.status,
+                body: reply.body,
+            },
+            Err(error) => scim_replay::Reply {
+                status: error.status,
+                body: Some(error.body()),
+            },
+        }
+    }
+}
+
+/// Replays the sample and, when checked in, the recording of `vendor` against an organization
+/// provider whose verified domain is the one recordings are redacted to.
+async fn replay(vendor: &str, domain: &str, test: &str) {
+    let batches = batches(vendor);
+    assert!(!batches.is_empty(), "{vendor} has no batch to replay");
+    for (n, batch) in batches.iter().enumerate() {
+        let rig = Rig::new(&format!("{test}_{n}")).await;
+        rig.grant(&FEATURES, json!({})).await;
+        let provider = rig.org_provider_of(rig.org(), domain).await;
+        let caller = rig.caller(provider).await;
+        let transport = AppTransport {
+            rig: &rig,
+            caller: &caller,
+        };
+        let replayed = scim_replay::replay(&transport, batch).await;
+        assert_eq!(replayed, batch.exchanges.len());
     }
 }
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn recorded_okta_requests_replay() {
-    bounded(replay("okta", "recorded_okta_requests_replay")).await;
+    bounded(replay("okta", "example.com", "rec_okta")).await;
 }
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn recorded_entra_requests_replay() {
-    bounded(replay("entra", "recorded_entra_requests_replay")).await;
+    bounded(replay("entra", "testuser.com", "rec_entra")).await;
 }
 
 #[tokio::test]

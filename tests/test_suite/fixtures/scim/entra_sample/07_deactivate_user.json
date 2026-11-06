@@ -1,0 +1,1 @@
+{"method": "PATCH", "path": "/Users/{user}", "body": {"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": [{"op": "Replace", "path": "active", "value": "False"}]}, "status": 200, "expect": {"active": false}}
