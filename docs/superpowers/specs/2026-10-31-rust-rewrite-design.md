@@ -4189,10 +4189,13 @@ pub struct GuardrailBlocked {
 
 #### 8.21.4 浏览器 SSO：OIDC 与 SAML
 
-**OIDC**（库选 `openidconnect` crate，纯 Rust，通过其自定义 HTTP client trait 接入 `infra-http`，以遵守"reqwest 只在 infra-http 构建"的禁令）：
+**OIDC**（**实现期回写，P6 Task 20，E-T20-1**：授权码流程在 `infra-identity::oidc` 自写，不使用 `openidconnect` 与 `jsonwebtoken`。原因是 `openidconnect` 不在 lock 中，且密钥族与算法必须显式绑定。出站 HTTP 一律经 `infra-identity::http_bridge` 取得的 `infra-http` 客户端，遵守"reqwest 只在 infra-http 构建"的禁令。JWS 解析与验签只有一处实现，即 `infra-identity/src/jwks.rs`，OIDC id_token 与 API JWT（§8.21.8）共用，不得再写第二套。是否换用 `jsonwebtoken` 在 Task 33 前评估）：
 
 - 只使用授权码流程，**PKCE（S256）强制开启**。`state`、`nonce`、`code_verifier`、`provider_id`、`return_to` 存在 Redis 的 `oidc:{state}` 中，TTL 10 分钟，回调时用 GETDEL 取出，保证只能用一次。`return_to` 只允许同源相对路径，旧系统 `validate_return_to` 的语义在 `ui_sso.py` 中。
 - ID token 校验：签名（JWKS，算法白名单为 RS256/RS384/RS512/PS256/ES256/ES384/EdDSA）、`iss` 与 `aud` 精确匹配、`exp`/`iat`/`nbf` 允许 60s 时钟偏差、`nonce`、`azp`（多 aud 时）。从 discovery 文档获取端点，只在配置时与每 24h 刷新一次。
+- **JWS 验签规则（实现期回写，E-T20-1）**：`alg` 只接受白名单，`none`、HMAC、`crit` 头一律拒绝，`jku`、`x5u` 与内嵌 `jwk` 头不读取；密钥族与算法绑定（P-256 密钥不能验 ES384），ES\* 签名只接受固定宽度的 r‖s（拒绝 DER），EdDSA 用 `verify_strict`，RSA 至少 2048 位；没有 `kid` 且 JWKS 有多个密钥时，只在允许该算法的受信密钥中逐个验证。身份键恒为 `(provider_id, sub)`，`claim_map.subject` 只允许 `sub` 或 `oid`，`email` 等可变标识在域层校验时拒绝。Microsoft 的 `tid` 与 Google 的 `hd` 在 provider 上固定。
+- **JWKS 缓存（OIDC 与 API JWT 共用，实现期回写，P6 Task 20、23）**：缓存与拉取策略在 `infra-identity/src/jwks_cache.rs`，解析与验签在 `jwks.rs`。每个 `(provider, jwks_uri)` 一个槽位，每个 provider 在冷却窗口内最多拉取一次，**拉取失败也计入冷却**，所以冷缓存拉取失败后 60 秒内不会重试；一个 JWKS 最多 50 个 key，超过则整份拒绝；时间一律取调用方传入的 `now`。OIDC 的 `jwks_ttl` 默认 1 小时，没有过期副本（`max_age` 等于 `ttl`）；API JWT 的参数见 §8.21.8。同一 provider 的并发请求在槽位锁上串行，拉取不做单飞合并（接受）。
+- **邀请与 SSO 开户（实现期回写，E-T20-1、E-T27-3）**：`jit_enabled=false` 的 provider 仍可因有效邀请开户（管理员的邀请动作即授权开户），无邀请则拒绝。邀请只在同时满足下列条件时匹配：IdP 断言邮箱可信（`email_verified=true` 或 §8.21.4 SAML 邮箱信任规则）、邮箱为 ASCII 且域名不在保留的 `.invalid` 下、邮箱域名属于**被邀请组织已验证**的域名（`verified_domain_org` 等于邀请的 `org_id`，否则组织可对任意第三方邮箱发邀请并经自己的 IdP 抢占全局唯一的邮箱）、组织级 provider 的组织等于邀请的组织。匹配只能消费邀请并创建新用户（`LoginPlan::InvitedJit`，按 `InviteUser` 硬点占席位），不得自动关联已有账户。Entra 默认不发 `email_verified`，因此无法经 SSO 消费邀请，这是已知限制（是否引入 `xms_edov` 另议）。
 - **email 可信度**：每个 provider 配置 `email_trust`，取值为 `verified_claim`（要求 `email_verified=true`）或 `tenant_pinned`（issuer 固定到单一租户，例如 `https://login.microsoftonline.com/{tid}/v2.0`、带 `hd` 限定的 Google Workspace）。两者都不满足时，email **不能**用于 JIT 归属判断，也不能用于关联已有账户。
 - 预置模板：`google`（可选 `hd` 限定）、`microsoft`（租户固定的 issuer；Graph 组拉取可选，所需权限为 `GroupMember.Read.All`，出站经 `infra-http`；组超额时按 `_claim_names` 回退到 Graph）、`generic`（Okta、Keycloak、Auth0 等）。旧 `GENERIC_USER_*_ATTRIBUTE` 对应 config 中的 `claim_map`。
 
@@ -4202,16 +4205,20 @@ pub struct GuardrailBlocked {
 - **加密断言（EncryptedAssertion）：V1 不支持，见 adr_034**（**已知缺口**，附录 A.3.7 登记）：解密需要用 SP 私钥做 RSA-OAEP，受无补丁的 RUSTSEC-2023-0071（Marvin）影响。收到加密断言时明确拒绝、返回清晰错误、不尝试解密；使用加密断言的 IdP 需在 IdP 侧改为只签名不加密，SAML provider 配置页提示这一点。重新启用的条件：Marvin 有补丁，或有经测试的常量时间 RSA-OAEP 解密实现，并需要新 ADR。
 - **adr_009 的 10 项防线**（沿用，adr_034 逐项标注"库自带 / 包装层补 / 库层无法实现"；P6 必须实现并以真实样本先写失败测试，与库选择无关）：① XML 库之前的预解析守卫（256 KiB、拒绝 `<!DOCTYPE`/`<!ENTITY`、限深度与属性数）；② 签名包装（XSW）攻击测试，至少 8 种经典变体加重复 ID、多 Assertion、签名覆盖元素与消费元素不一致；③ 默认拒绝的算法表（只允许 RSA/ECDSA-SHA256/384/512、SHA-256/384/512 摘要、exc-c14n；无条件拒绝 SHA-1、MD5、HMAC、DSA、< 2048 位 RSA、`rsa-1_5`，拒绝表不可配置）；④ 只用预配置证书，忽略 `KeyInfo`；⑤ 时钟界限（60s 偏差，Conditions 与 SubjectConfirmationData 两端都校验）；⑥ Audience、Recipient、Destination、InResponseTo（`saml_req:{id}` GETDEL）；⑦ 重放缓存（全部 SAML 流程）`saml_replay:{assertion_id}` SET NX 至 NotOnOrAfter+偏差，Redis 不可用时 fail closed；⑧ Assertion 结构（默认 `WantAssertionsSigned`、任何加密 Assertion 一律明确拒绝且不尝试解密（V1 不支持，adr_034）、拒绝非 success `StatusCode`）；⑨ 身份字段只读规范化文本节点；⑩ 库版本门（`Cargo.lock` 钉死与 vendor、`cargo audit`、`cargo deny`，全套攻击样本进 CI，外加仅测试用的 xmlsec1 交叉验证作业；无系统 C 库，adr_034）。下列加固条目是这 10 项的设计侧摘要。
 - **加固**：
-  - SAMLResponse 解码后不超过 256 KiB；禁用 DTD 与外部实体（XXE），限制节点深度。
+  - SAMLResponse 解码后不超过 256 KiB；禁用 DTD 与外部实体（XXE），限制节点深度。**预检（实现期回写，P6 Task 21，E-T21-4）**：全部在 XML 库解析之前、对原始字节完成，依次为大小上限 256 KiB、拒绝 `<!DOCTYPE`/`<!ENTITY`、嵌套深度不超过 64、单个元素的属性数不超过 32、出现 `EncryptedAssertion` 即拒绝；随后对每个 `ds:Signature` 检查算法、变换与 Reference URI（相对路径、`file:`、xpointer 形式的引用一律拒绝，缺少 `Algorithm` 属性拒绝，XSLT 与 XPath 变换拒绝），`ds:Signature` 个数不超过 2（合法响应最多有 Response 与 Assertion 各一个，命名常量），再做唯一一次解析。解析后 NameID、属性个数与属性值长度另有上限。
   - 签名算法白名单为 RSA-SHA256 及以上与 ECDSA-SHA256 及以上；SHA-1（签名与摘要）、MD5、HMAC、DSA **无条件拒绝**：拒绝表固定在代码中、不可配置，配置只能收窄允许表（adr_009 第 3 项）。
   - 验签只使用 IdP metadata 中**预先配置的证书**，忽略消息自带的 KeyInfo 证书。
   - 默认要求 `WantAssertionsSigned=true`。
-  - 只使用**被已验证签名的 Reference 实际覆盖的那个 Assertion 节点**（按节点身份取用，不按 ID 重新查找）；拒绝含多个 Assertion、重复 ID、任何加密 Assertion（V1 不支持，adr_034）、签名覆盖 Response 但 Assertion 在其外部等结构；Assertion 必须是根 Response 的直接子节点。
-  - 校验 `Destination`、`Recipient`（等于本 provider 的 ACS）、`Audience`（等于 SP entityID）、`NotBefore`/`NotOnOrAfter`（允许 60s 偏差）、`SubjectConfirmationData`；断言有效期不得超过 7 天，超过即拒绝（重放缓存窗口上限为 7 天，窗口必须不短于断言可被接受的时间）。
+  - 只使用**被已验证签名的 Reference 实际覆盖的那个 Assertion 节点**（按节点身份取用，不按 ID 重新查找）；拒绝含多个 Assertion、重复 ID、任何加密 Assertion（V1 不支持，adr_034）、签名覆盖 Response 但 Assertion 在其外部等结构；Assertion 必须是根 Response 的直接子节点。**实现期回写（E-T21-4）**：Assertion 个数大于 1 一律直接拒绝，区分"嵌套"与"并列"只用于审计，沿 parent 链判断，不做两两祖先比较，使验签前对未认证输入的开销有界（1.2 万个同级 Assertion 在 2 秒内返回）。包装层用的 XSW 攻击样本为自行重建，编号对照 adr_034 评估报告 §3.1（`adr_xsw1` 至 `adr_xsw8`，另有"只有一个 Assertion 但签名覆盖不对"的 `extra_*` 变体）。
+  - 校验 `Destination`、`Recipient`（等于本 provider 的 ACS）、`Audience`（等于 SP entityID）、`NotBefore`/`NotOnOrAfter`（允许 60s 偏差）、`SubjectConfirmationData`；断言有效期不得超过 7 天，超过即拒绝（重放缓存窗口上限为 7 天，窗口必须不短于断言可被接受的时间）。**实现期回写（E-T21-4）**：接受时的时钟偏差与重放保留的宽限是同一个常量 `ports::identity::SAML_CLOCK_SKEW_S`（60 秒），重放窗口上限为 `ports::sessions::MAX_REPLAY_MS`，不再各写一份。包装层自行以 `SamlExpectations.now` 判定 `NotBefore`、`NotOnOrAfter` 与 `IssueInstant`，`bergshamra` 只做 XML-DSig 验签。
   - SAML 邮箱信任：`email_verified` 必须为 `Some(true)` 才视为可信。SAML 协议没有 `email_verified` 概念，验证器只有当邮箱是从被已验证签名所覆盖的 Assertion 节点读出时才设为 `Some(true)`，邮箱不在签名覆盖的节点里则为 `None`（不可信）；SAML IdP 由管理员配置且证书被预置并固定，故签名覆盖的断言邮箱视为 IdP 声明的已验证邮箱（P6 计划 E-T21-0b）。组织级 JIT 仍要求邮箱域名属于该组织已验证的域名，`EmailInUse` 规则不变，邮箱规范化沿用 domain 的统一函数。
-  - SP 发起时校验 `InResponseTo`，与 Redis 中 `saml_req:{id}` 绑定。IdP 发起默认关闭。重放缓存适用于**全部** SAML 流程（SP 发起与 IdP 发起）：Assertion ID 以 SET NX 写入 Redis `saml_replay:{assertion_id}`，保留到 NotOnOrAfter + 允许的时钟偏差（60s），重复使用即拒绝；Redis 不可用时 fail closed（adr_009 第 7 项）。
+  - SP 发起时校验 `InResponseTo`，与 Redis 中 `saml_req:{id}` 绑定。IdP 发起默认关闭。重放缓存适用于**全部** SAML 流程（SP 发起与 IdP 发起）：Assertion ID 以 SET NX 写入 Redis `saml_replay:{assertion_id}`，保留到 NotOnOrAfter + 允许的时钟偏差（60s），重复使用即拒绝；Redis 不可用时 fail closed（adr_009 第 7 项）。重放键按 provider 隔离，同一 Assertion ID 出现在两个 provider 不算重放。
+  - **SP 发起的登录 CSRF 绑定（实现期回写，E-T21-2）**：与 OIDC 一致，`saml_start` 返回 32 字节随机 `binding`，FlowStore 只存其 SHA-256；`saml_acs` 在验签之前以常量时间比较，不符返回 `BindingMismatch`。`binding` 放入独立 cookie 由 api-http 负责（属性见 Task 28 落地后回写）。IdP 发起（unsolicited）默认关闭，开启时没有 binding 校验，但仍受重放缓存与 provider 的 allowed 配置约束。
+  - **拒绝原因的展示**：拒绝原因只进入 app 层与审计，不对终端用户展示。攻击者可控的文本（`Algorithm`、`Status` 等）在进入日志前截断到 128 字节并做 Debug 转义（`ports::identity::display_untrusted`）。
   - NameID 与属性值都从**规范化后的文本节点**读取，防止注释注入，对应 CVE-2017-11427 这一类问题。
 - SP metadata 通过 `GET /auth/v1/saml/{provider_id}/metadata` 提供。SP 签名证书来自该 provider 的 credential，支持请求签名（AuthnRequestsSigned）与双证书轮换。
+- **SP 密钥只支持 RSA（实现期回写，E-T21-2、E-T21-4）**：`authn_requests_signed` 开启时，SP 私钥只能是 RSA（至少 2048 位）。EC 私钥在加载时由 `SpKeypair::validated`（经 `domain::credential::validate_rsa_keypair_pem`）拒绝，不是每次 `saml_start` 才拒；`SpKeypair` 字段私有，防止绕过校验。原因是 `crypto-bigint 0.5.5`（经 `p256 0.13`）的 RUSTSEC-2026-0387 与 SP 的 ECDSA 签名相关，且没有兼容的升级可采用；EC 公钥仍可发布在 metadata 中。RSA 私钥签名 AuthnRequest 恰好是 RUSTSEC-2023-0071（Marvin）的私钥运算面，而 `saml_start` 是未认证路由，该公告在 `deny.toml` 中记录了原因与复核日期（2026-12-05），不得静默忽略。
+- **IdP 证书到期（实现期回写，E-T21-4 S8）**：验签时不查证书有效期（避免 IdP 证书轮换事故）。写入 provider 配置时拒绝已过期证书、30 天内到期告警；运行期到期临近记 WARN（`saml_start` 已实现）。`SamlVerifier::check_idp_metadata` 已交付，接入 provider 创建与更新路径随 Task 31 接线。
 
 **两种 SSO 共用的回调后处理**（对每次登录运行同一个 domain 用例 `resolve_login(assertion) -> LoginOutcome`）：
 
@@ -4227,7 +4234,7 @@ pub struct GuardrailBlocked {
 - **平台级 IdP**：JIT 创建不属于任何组织的 User，不带角色，与 §8.1"未映射用户只获得登录资格"一致。组织成员关系只能来自 role mapping 或管理员邀请。
 - **组织级 IdP**：只有同时满足以下条件才允许 JIT：provider 开启了 `jit_enabled`；email 可信（§8.21.4）；email 域名属于**本组织已验证**的域名（`org_email_domains.status = verified`）。新用户的 `home_org_id` 等于该组织，并计入 `idp_users` 等计数器（§8.17.9，事务内执行）。
 - **域名认领**：org_admin 发起认领后，系统生成 DNS TXT 挑战（`_litellm-verify.<domain>`），由 §8.16 任务通过 `infra-http` 的 DNS resolver 验证。离线部署可以改由 platform_admin 人工批准。**同一个域名全局只能被一个组织认领**（唯一约束），防止组织 B 认领 `acme.com` 来截获 A 的用户。
-- **邀请与关联**：管理员可以预建 User 并发出邀请。被邀请人首次登录时，在"email 可信且域名匹配邀请"的前提下，把 `(provider_id, subject)` 链接到预建用户，链接后以 subject 为准。其他账户合并只能由管理员显式发起（`POST /admin/v1/user-identities/merge`），这对应旧系统 SCIM 占位用户合并 `scim_v2.py:2106`。
+- **邀请与关联（实现期回写，P6 Task 27，E-T27-2、E-T27-3、E-T27-4）**：邀请不预建用户、不占席位，也不在邀请时检查邮箱是否已属于某个账户（预建全局唯一的用户行会使邮箱存在性在邀请时可被探测，是被推翻的旧设计）。`invitations` 行只带 org、可选 team、规范化邮箱、角色、邀请者与过期时间，同一邮箱可同时有多个组织的 pending 邀请。已有账户的判定只发生在 `claim`，对持有邮箱所发 token 的人才返回"该邮箱已有账户"（`AccountExists`），不泄露给邀请者；席位在 `claim` 创建用户时按 `InviteUser` 硬点计（超限返回 `LicenseLimit`），邀请本身不受席位限制。邀请链接永不返回给邀请者，只经 `InvitationDelivery` 端口发往被邀请邮箱（详见 §8.23.23）。SSO 登录按 §8.21.4 的邀请匹配规则消费邀请并创建新用户，不自动关联已有账户。其他账户合并只能由管理员显式发起（`POST /admin/v1/user-identities/merge`），这对应旧系统 SCIM 占位用户合并 `scim_v2.py:2106`；合并同时作废该邮箱的全部 pending 邀请（范围是全部组织，审计 details 记录作废条数）。**当前限制**：已有账户（含平台管理员与 SSO 用户）无法通过邀请加入第二个组织，"已登录且邮箱已验证的账户接受邀请，只加成员关系不建用户"的路径登记 Task 28，在其落地前由管理员直接加成员关系。
 - 旧 `ALLOWED_EMAIL_DOMAINS` 与"受限 SSO 组"（`ui_sso.py:3720`）在新系统中对应 provider config 的 `allowed_email_domains` 与 `required_groups`，校验在 `resolve_login` 第 5 步执行。
 
 #### 8.21.6 角色映射与上限
@@ -4261,10 +4268,13 @@ pub struct GuardrailBlocked {
 **JWT**（需 `jwt_auth` 授权）：
 
 - provider 由 `(iss, aud)` 唯一确定，启用的 jwt provider 在 `(issuer, audience)` 上有唯一约束。对于多租户 issuer（Entra common、Google），组织级 provider 必须固定租户 claim（`tid` 或 `hd`），写入时校验。
-- JWKS 规则：`jwks_uri` 经过 `UrlPolicy`；缓存 TTL 默认 10 分钟（对应旧 `public_key_ttl`），JWKS 拉取失败时最长可使用过期副本 1 小时（对应旧 `public_key_stale_ttl`）；遇到未知 `kid` 时触发刷新，每个 provider 每分钟最多 1 次；JWKS 最多 50 个 key。
-- 算法使用白名单，禁止 `none` 与 HS\*，以免出现非对称/对称算法混淆。`kid` 必填。要求 `exp - iat ≤ max_token_lifetime`（默认 24h），时钟偏差 60s。
+- JWKS 规则：`jwks_uri` 经过 `UrlPolicy`；缓存 TTL 默认 10 分钟（对应旧 `public_key_ttl`），JWKS 拉取失败时最长可使用过期副本 1 小时（对应旧 `public_key_stale_ttl`）；遇到未知 `kid` 时触发刷新，每个 provider 每分钟最多 1 次；JWKS 最多 50 个 key。**实现期回写（P6 Task 23）**：缓存与拉取策略与 OIDC 共用同一实现（`infra-identity/src/jwks_cache.rs`，见 §8.21.4）。冷却是每个 `(provider, jwks_uri)` 的拉取间隔，默认 60 秒，**拉取失败同样启动冷却**，不论到来多少 token；冷却内以及拉取失败时，只要副本年龄不超过 1 小时（`jwks_max_age`），仍用它已有的 key，更老的副本绝不使用；副本在 10 分钟内（`jwks_ttl`）且含所需 `kid` 与算法的 key 时不拉取。一个 JWKS 超过 50 个 key 整份拒绝（OIDC 此前的上限 32 随之改为 50，OIDC 因共用冷却，拉取失败后同样 60 秒内不重试）。key 解析与验签只在 `jwks.rs`，`jwt.rs` 只有 claim 规则。
+- 算法使用白名单，禁止 `none` 与 HS\*，以免出现非对称/对称算法混淆。`kid` 必填。要求 `exp - iat ≤ max_token_lifetime`（默认 24h），时钟偏差 60s。**实现期回写（Task 23）**：域层允许表为 RS256/RS384/RS512/PS256/PS384/PS512/ES256/ES384/EdDSA，验签只实现 RS256/RS384/RS512/PS256/ES256/ES384/EdDSA；PS384 与 PS512 在允许表中但没有实现，按 fail closed 以 `AlgNotAllowed` 拒绝。header 的 `kid` 与 `alg` 在取 key 之前先检查，缺失则不发起任何拉取。API JWT 只靠 `audience` 绑定 provider，不校验 `azp`（`JwtConfig` 没有期望的 client id，与 OIDC id_token 不同）。
 - **claims 映射**（config 的 `claim_map`，对应旧 `LiteLLM_JWTAuth` 中的字段）：`user_id`、`email`、`team_id`/`team_ids`、`org_id`（组织级 provider 中忽略该字段，组织固定为 owner_org）、`roles`（经 `idp_role_mappings` 映射，不直接采信）、`scopes`（经映射表转换为 §6.2 的 key scopes，`admin:*` 需要 provider 显式允许并受上限链约束）、`end_user`。
 - **Principal 归属**：domain 规则是"每个计费请求必须有确定的 team"（§6.1）。因此 JWT principal 的 team 必须解析为该 provider 作用域内一个存在且可用的 team；解析不出时按 `unregistered_behavior ∈ {reject, default_team}` 处理，默认 `reject`。限额与模型权限取 team、membership、组织的交集，与 key principal 相同。`user_id_upsert` 视为 JIT，遵守 §8.21.5 与 §8.17.9。
+- **回退团队必须落在 provider 的 `owner_org` 内（实现期回写，E-T23-1，安全）**：JWT 与 introspection 选出团队时，`team: None` 的回退、`default_team` 回退与显式声明的团队都被限制在 provider 的 `owner_org`（`Selection.scope_org`）内。`default_team` 落在 provider 组织之外时拒绝并记 `team_outside_provider_scope` 警告；声明的团队落在作用域之外即使配置了默认团队也拒绝，多个候选团队声明时取第一个在作用域内者。用户属于多个组织时，回退团队仍是 provider 组织内的那个。平台级 provider 的作用域不受此限。
+- **判决缓存（Task 23、E-T23-1）**：JWT 与 introspection 的判决共用一个缓存，键为 `sha256(方法 ‖ provider id ‖ token)` 加身份目录的 `generation`（`Directory` 快照内单调递增的重建计数，在查 provider 之前读取）。所以同一 token 在不同方法或不同 provider 下不会共用判决，目录重建（包括 issuer 被移除）后旧判决立即失效。允许判决缓存不超过 60 秒，拒绝判决缓存 10 秒。`owner_org` 创建后不可变，因此没有"重载缩小 `owner_org`"的情形。
+- **claims 与 scopes 的实现细节（Task 23）**：映射得到的 scopes 只有 inference 与 mcp，`admin:*` 仅在 provider 的 `allow_admin_scopes` 开启时保留，`guardrails`、`workflows`、`key:claim_self` 丢弃；管理权限取 scope 与用户角色行的交集。`roles` claim 经 `idp_role_mappings` 与 provider 的 `max_role` 同步为成员关系，复用 SSO 登录代码（渠道 `Jwt`，限额点 `JwtUpsert`，不处理邀请，不调 SSO webhook）。JWT 命中 key 映射时 `actor = subject` 目前只写日志（`jwt_key_mapped`），`Principal` 没有对应字段，写入 trace 与审计随 api-http 与审计接线再落地。
 - OIDC userinfo 补充 claims（旧 `oidc_userinfo_enabled`）可选，结果按 token hash 缓存，TTL 不超过 token 剩余有效期。
 
 **JWT → virtual key 映射**（需 `jwt_key_mapping` 授权）：`jwt_key_mappings` 的键为 `(provider_id, claim_name, claim_value)`，目标是一个 key_id。被映射的 key 必须属于该 provider 的作用域（组织级 provider 只能映射本组织的 key）。命中映射后，principal **就是该 key**，限额、计费和 scopes 全部来自该 key，JWT 的 subject 作为 `actor` 写入 trace 与审计。对等附录 A.2 的 `/jwt/key/mapping/*`。
@@ -5299,14 +5309,14 @@ Lens 远程适配是否实现见附录 A.4"Lens 远程适配"一行（待用户�
   - 吊销该用户全部 UI 会话 key，签发新的 UI 会话；签发失败则回滚。
 
 **新设计**
-- 表 `invitations`：`id`、`org_id`、`team_id NULL`、`user_id`、`token_hash`、`expires_at`、`accepted_at`、`created_by`。
-- 管理 API：`POST /admin/v1/invitations`。权限：org_admin 邀请进本组织；platform_admin 可邀请进任意组织。
+- 表 `invitations`（**实现期回写，E-T27-2、E-T27-3**）：`id`、`org_id`、`team_id NULL`、`email`（NOT NULL，规范化小写）、`role`、`token_sha256`（链接 token 的 SHA-256，只存哈希）、`expires_at`（默认 7 天）、`accepted_at`、`revoked_at`、`created_by`、`created_at`。**没有 `user_id`**：邀请不预建用户（原设计的 `user_id` 列已删除）。
+- 管理 API：`POST /admin/v1/invitations`。权限：org_admin 邀请进本组织；platform_admin 可邀请进任意组织；被邀请角色不得高于邀请者。**邀请链接永不返回给邀请者**（E-T27-3）：否则邀请者可 `get_token` 加 `claim` 为任意邮箱创建由自己设置密码的账户，并借 `AccountExists` 探测邮箱。邀请创建后链接只经 `ports::InvitationDelivery::deliver(email, link)` 发往被邀请的规范化邮箱，响应只含邀请 id、org/team、角色、邮箱与 `expires_at`；投递失败则整个邀请失败并回滚邀请行（fail closed，不留不可达邀请）。生产实现随 P8 邮件通道与 Task 31 接线，在其落地前 server 不得暴露邀请创建路由。邀请与撤销只作废邀请行，响应形状对所有邮箱一致，不泄露邮箱是否已有账户。
 - `GET /onboarding/get_token` 与 `POST /onboarding/claim_token` 路径对等：
-  - onboarding token 改为 AEAD 短期令牌，15 分钟有效，使用 KEK 派生子密钥，不再用 master key 签名；
-  - claim 时在同一事务中检查 `accepted_at IS NULL` 并设置；密码哈希为 argon2，密码策略与泄露检查对等（§8.21 登录安全）；
+  - onboarding token 改为 AEAD 短期令牌（AES-256-GCM），15 分钟有效，使用 KEK 派生子密钥（经 `KeyRing::derive_subkey` 的 `SubkeyPurpose::Onboarding`，不另写一套派生），不再用 master key 签名；令牌所指的邀请、组织与团队在 claim 时再次对照数据库复核（组织或团队已被软删则拒绝），用其他用途的子密钥封装的同内容令牌被拒；对持有畸形、外来、被篡改或不匹配令牌的人，一律回答 `InvalidToken`，不泄露用户或邀请是否存在；
+  - claim 在一个事务内创建新用户、写入成员关系并把邀请标为已接受（条件更新，一枚令牌只能用一次，并发 claim 只有一次成功）；邮箱已有账户（含 `users_email_live` 唯一性冲突与并发 claim）返回 `AccountExists`；席位超限返回 `LicenseLimit`，不留 user 行，邀请保持 pending；claim 创建的用户 `email_verified` 保持 false，下游不得把它当作已验证邮箱或域名所有者；claim 不重检邀请创建者当前的权限（设计接受）；密码哈希为 argon2，密码策略与泄露检查对等（§8.21 登录安全）；
   - 吊销该用户全部 UI 会话：删除 Redis session（§8.1），然后建立新的会话 cookie。
   - **[设计方决定]** 新系统的 UI 会话是服务端 session，不是 virtual key，所以不再签发 UI key（对应旧任务 `cleanup_expired_keys` 不适用，见定时任务映射）。
-- 邀请只适用于本地密码用户。启用 OIDC 的组织，邀请改为发送 SSO 登录链接。
+- 邀请的 claim 只适用于本地密码用户。要求 SSO 的组织，claim 被 `PolicyRequiresSso` 拒绝，邀请保持 pending 直到过期；这类邀请由被邀请人经 SSO 登录消费（§8.21.4 的邀请匹配规则）。邀请邮箱仅支持 ASCII，不支持国际化邮箱，plus-address 不做规范化。
 
 ---
 
@@ -8421,7 +8431,10 @@ master key、virtual key、JWT（含 JWT→key 映射）、OAuth2（introspectio
 |---|---|---|---|
 | virtual key | `app::auth`（`Authenticator`：key 格式与 hash、唯一索引查找与常量时间比较、Principal 组装与按组织失效、负缓存、IP/前缀失败限速与 Redis 故障时的本地计数、推理 scope 检查）；`app::admin::keys`（签发、轮换、待领取、领取、吊销、封禁、幂等） | `app::auth::*`（Task 19）、`app::keys::*`（Task 16） | 已验收（Bearer / `x-api-key` / `x-litellm-api-key` 头的 HTTP 提取在 P3 推理端点接入同一 `Authenticator`） |
 | master key | `app::auth` 的 bootstrap（`bootstrap_state` 单行、advisory lock）与 break-glass 管理认证（≥ 32 字符、受 IP 限速、推理入口从不比较） | `app::auth::{bootstrap_once_then_master_key_is_break_glass_only, concurrent_bootstraps_conflict, master_key_guessing_is_throttled_and_not_an_oracle}` | 实现中（用例层已验收；`POST /admin/v1/bootstrap` 与管理路由在 P10） |
-| SAML 加密断言（EncryptedAssertion） | **不实现（V1）**：收到加密断言时在预检阶段明确拒绝，返回清晰错误，不尝试解密、不使用 SP 私钥参与解密；使用加密断言的 IdP 需在 IdP 侧改为只签名不加密，SAML provider 配置页提示（`adr_034`，§8.21.4） | `app::identity::sso::encrypted_assertion_is_rejected_without_decrypting`（Task 21，拒绝路径的用例，不是解密能力的验收） | **已知缺口**（与"全量对等"的一处有意偏离）：原因是 RUSTSEC-2023-0071（Marvin）无补丁；重新启用条件为 Marvin 有补丁或有经测试的常量时间 RSA-OAEP 解密实现，并需新 ADR |
+| SAML 加密断言（EncryptedAssertion） | **不实现（V1）**：收到加密断言时在预检阶段明确拒绝，返回清晰错误，不尝试解密、不使用 SP 私钥参与解密；使用加密断言的 IdP 需在 IdP 侧改为只签名不加密，SAML provider 配置页提示（`adr_034`，§8.21.4） | `infra_identity::saml::encrypted_assertion_is_rejected_without_decrypting`（Task 21，拒绝路径的用例，不是解密能力的验收） | **已知缺口**（与"全量对等"的一处有意偏离）：原因是 RUSTSEC-2023-0071（Marvin）无补丁；重新启用条件为 Marvin 有补丁或有经测试的常量时间 RSA-OAEP 解密实现，并需新 ADR |
+| SSO（OIDC：Google、Microsoft、Generic） | `infra-identity::oidc`（授权码、PKCE S256、id_token 校验、Graph 组）、`infra-identity/src/jwks.rs`（JWS 验签唯一实现）与 `jwks_cache.rs`；`app::identity::sso`（`oidc_start`、回调）与 `resolve_login` | `infra_identity::oidc::*`、`infra_identity::jwt::*`、`app::identity::sso::*`、`app::identity::login::*`（Task 19、20） | 实现中（用例层已验收；`/auth/v1/oidc/*` 在 Task 28，Keycloak 与 Entra live 用例按 E-LIVE-1 跳过） |
+| SAML 2.0（签名断言） | `infra-identity::saml`（`guard` 预检、`verifier` 包装 `bergshamra`、`assertion` 响应检查、`metadata`、`request` AuthnRequest）；`app::identity::sso`（`saml_start`、`saml_acs`、`saml_metadata`） | `infra_identity::saml::*`、`app::identity::sso::*`（Task 21，含 XSW1 至 XSW8 与结构、预检、算法、重放、绑定用例） | 实现中（用例层已验收；`/auth/v1/saml/*` 在 Task 28；Keycloak 响应样本与 xmlsec1 交叉验证作业尚未真实运行，依赖审计不完整，均登记为 live 验收欠账） |
+| JWT、JWT→key 映射、OAuth2 introspection | `infra-identity::{jwt, introspection}`；`app::identity::bearer`（`TokenAuth`、判决缓存）与 `ApiAuthenticator::with_bearer` | `infra_identity::jwt::*`、`app::identity::api_auth::*`（Task 23） | 实现中（用例层已验收；接入 server 在 Task 31，Keycloak 用例按 E-LIVE-1 跳过） |
 | 其余各项 | — | — | 按路线图"设计 ↔ 计划对照表"§A.3.7 行（SSO/SAML/SCIM/JWT/OAuth2 在 P6）及各项所在设计节的阶段验收 |
 
 #### A.3.8 告警
