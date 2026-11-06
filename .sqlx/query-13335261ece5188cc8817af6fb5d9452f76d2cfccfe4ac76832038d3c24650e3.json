@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "CREATE TRIGGER skip_bindings BEFORE UPDATE ON managed_resource_bindings FOR EACH ROW EXECUTE FUNCTION skip_update()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "13335261ece5188cc8817af6fb5d9452f76d2cfccfe4ac76832038d3c24650e3"
+}

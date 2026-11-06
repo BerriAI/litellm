@@ -179,7 +179,7 @@ impl ManagedResourceService {
                 self.activate(endpoint, &created, req).await?
             }
             (event, _) => {
-                self.move_to(&created, event).await?;
+                self.move_or_conflict(&created, event).await?;
                 event
             }
         };
@@ -231,14 +231,14 @@ impl ManagedResourceService {
         let finish = match endpoint.finish(req) {
             Ok(Some(finish)) => finish,
             Ok(None) => {
-                self.move_to(created, ResourceEvent::BindingsSatisfied)
+                self.move_or_conflict(created, ResourceEvent::BindingsSatisfied)
                     .await?;
                 return Ok(ResourceEvent::BindingsSatisfied);
             }
             Err(refused) => {
                 tracing::error!(event = "resource_finish_refused", resource = %created.id,
                     error = %refused);
-                self.move_to(created, ResourceEvent::BindingsInsufficient)
+                self.move_or_conflict(created, ResourceEvent::BindingsInsufficient)
                     .await?;
                 return Ok(ResourceEvent::BindingsInsufficient);
             }
@@ -251,15 +251,35 @@ impl ManagedResourceService {
             .await;
         self.evict(created.owner.team, &created.id).await;
         match written {
-            Ok(_) => Ok(ResourceEvent::BindingsSatisfied),
+            Ok(true) => Ok(ResourceEvent::BindingsSatisfied),
+            Ok(false) => self.lost_activation(created).await,
             Err(error) => {
                 let refused = store_error(error);
                 tracing::error!(event = "resource_activation_failed", resource = %created.id,
                     error = %refused);
-                self.move_to(created, ResourceEvent::BindingsInsufficient)
+                self.move_or_conflict(created, ResourceEvent::BindingsInsufficient)
                     .await?;
                 Ok(ResourceEvent::BindingsInsufficient)
             }
+        }
+    }
+
+    /// The activation write did not take because the row version moved: what the row is now
+    /// decides. Already active is the same outcome, still creating goes to deletion at its new
+    /// version, and a row someone else is already deleting stays failed. A lost write is never
+    /// reported as satisfied.
+    async fn lost_activation(&self, created: &ResourceRow) -> Result<ResourceEvent, AppError> {
+        let fresh = self.row(&created.id).await?;
+        tracing::warn!(event = "resource_activation_lost", resource = %created.id,
+            now = fresh.state.name());
+        match fresh.state {
+            ResourceState::Active => Ok(ResourceEvent::BindingsSatisfied),
+            ResourceState::Creating => {
+                self.move_or_conflict(&fresh, ResourceEvent::BindingsInsufficient)
+                    .await?;
+                Ok(ResourceEvent::BindingsInsufficient)
+            }
+            _ => Ok(ResourceEvent::BindingsInsufficient),
         }
     }
 
@@ -499,8 +519,11 @@ impl ManagedResourceService {
                 .map_err(store_error)?;
             let last = page.len() < usize::try_from(self.cfg.batch).unwrap_or(usize::MAX);
             cursor = page.last().map(|child| child.id.clone());
-            for child in page.iter().filter(|child| child.state == ResourceState::Active) {
-                self.move_to(child, ResourceEvent::Delete).await?;
+            for child in page
+                .iter()
+                .filter(|child| child.state == ResourceState::Active)
+            {
+                self.move_or_conflict(child, ResourceEvent::Delete).await?;
             }
             if last {
                 return Ok(());
@@ -537,7 +560,8 @@ impl ManagedResourceService {
             .iter()
             .filter(|binding| binding.state == BindingState::Deleting)
             .count();
-        self.move_to(&row, ResourceEvent::AdminAbandon).await?;
+        self.move_or_conflict(&row, ResourceEvent::AdminAbandon)
+            .await?;
         tracing::warn!(event = "managed_resource_abandoned", resource = %id, kind = %row.kind,
             team = %row.owner.team, provider_copies_left = left);
         Ok(())
@@ -681,6 +705,24 @@ impl ManagedResourceService {
             .map_err(store_error)?;
         self.evict(row.owner.team, &row.id).await;
         Ok(moved)
+    }
+
+    /// Applies `event` to `row`; a lost version race is judged on the row as it is now: the
+    /// target state already reached is the same outcome, anything else is a conflict.
+    pub(super) async fn move_or_conflict(
+        &self,
+        row: &ResourceRow,
+        event: ResourceEvent,
+    ) -> Result<(), AppError> {
+        if self.move_to(row, event).await? {
+            return Ok(());
+        }
+        let to = transition(row.state, event)
+            .map_err(|_| AppError::Internal("a resource event does not apply to its state"))?;
+        if self.row(&row.id).await?.state == to {
+            return Ok(());
+        }
+        Err(AppError::Internal("a resource changed state concurrently"))
     }
 
     pub(super) fn deleter_of(&self, kind: &str) -> Option<&dyn BindingDeleter> {

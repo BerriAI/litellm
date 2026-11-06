@@ -71,14 +71,15 @@ impl ManagedResourceService {
                 ResourceState::Orphaned => ResourceEvent::ReconcileDeleted,
                 _ => ResourceEvent::AllBindingsGone,
             };
-            self.move_to(row, event).await?;
+            self.move_or_conflict(row, event).await?;
             return Ok(DeletionProgress::Deleted);
         }
         let exhausted = remaining
             .iter()
             .any(|b| compensation_backoff(b.attempts, first, now).is_none());
         if exhausted && row.state == ResourceState::Deleting {
-            self.move_to(row, ResourceEvent::RetriesExhausted).await?;
+            self.move_or_conflict(row, ResourceEvent::RetriesExhausted)
+                .await?;
             tracing::warn!(event = "managed_resource_orphaned", resource = %row.id,
                 kind = %row.kind, team = %row.owner.team, bindings_left = remaining.len());
             return Ok(DeletionProgress::Orphaned);
@@ -132,18 +133,10 @@ impl ManagedResourceService {
             org: row.owner.org,
         };
         match deleter.delete_binding(&target, &provider).await {
-            Ok(DeleteOutcome::Deleted | DeleteOutcome::AlreadyGone) => self
-                .repo
-                .finish_binding(
-                    &row.id,
-                    binding.deployment,
-                    claimed,
-                    BindingState::Deleted,
-                    None,
-                )
-                .await
-                .map(drop)
-                .map_err(store_error),
+            Ok(DeleteOutcome::Deleted | DeleteOutcome::AlreadyGone) => {
+                self.finish(row, binding, claimed, BindingState::Deleted, None)
+                    .await
+            }
             Err(error) => {
                 tracing::warn!(event = "binding_delete_failed", resource = %row.id,
                     deployment = %binding.deployment, class = ?error.class, status = ?error.status);
@@ -160,17 +153,30 @@ impl ManagedResourceService {
         claimed: u32,
         text: &str,
     ) -> Result<(), AppError> {
-        self.repo
-            .finish_binding(
-                &row.id,
-                binding.deployment,
-                claimed,
-                BindingState::Deleting,
-                Some(text),
-            )
+        self.finish(row, binding, claimed, BindingState::Deleting, Some(text))
             .await
-            .map(drop)
-            .map_err(store_error)
+    }
+
+    /// Ends attempt `claimed` of a binding. A newer attempt that took over refuses the write, which
+    /// is logged: the newer attempt decides the binding.
+    async fn finish(
+        &self,
+        row: &ResourceRow,
+        binding: &BindingRow,
+        claimed: u32,
+        to: BindingState,
+        text: Option<&str>,
+    ) -> Result<(), AppError> {
+        let written = self
+            .repo
+            .finish_binding(&row.id, binding.deployment, claimed, to, text)
+            .await
+            .map_err(store_error)?;
+        if !written {
+            tracing::warn!(event = "binding_attempt_superseded", resource = %row.id,
+                deployment = %binding.deployment, claimed);
+        }
+        Ok(())
     }
 
     /// One compensation pass: stale `creating` and expired resources go to `deleting`, then every
