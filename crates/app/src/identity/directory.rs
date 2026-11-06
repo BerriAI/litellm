@@ -116,6 +116,11 @@ impl<R: IdentityRepo> IdentityDirectory<R> {
         }
     }
 
+    /// The repository the directory was built over, for lookups the directory does not cache.
+    pub(crate) fn repo(&self) -> &R {
+        &self.inner.repo
+    }
+
     pub fn provider(&self, id: IdentityProviderId) -> Option<Arc<LoadedProvider>> {
         self.inner.current.load().providers.get(&id).cloned()
     }
@@ -150,6 +155,16 @@ impl<R: IdentityRepo> IdentityDirectory<R> {
             .jwt
             .get(&(issuer.to_owned(), audience.to_owned()))?;
         directory.providers.get(id).cloned()
+    }
+
+    /// Whether some enabled JWT provider accepts tokens of `issuer`, for whatever audience.
+    pub fn jwt_issuer_known(&self, issuer: &str) -> bool {
+        self.inner
+            .current
+            .load()
+            .jwt
+            .keys()
+            .any(|(known, _)| known == issuer)
     }
 
     pub fn introspection(&self) -> Option<Arc<LoadedProvider>> {

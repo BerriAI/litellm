@@ -9,44 +9,68 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
-use jiff::SignedDuration;
+use jiff::{SignedDuration, Timestamp};
 use litellm_api_http::client_ip::{TrustedProxies, request_context};
 use litellm_app::UlidGen;
 use litellm_app::admin::keys::OwnerRef;
 use litellm_app::auth::{AuthConfig, AuthError, Credentials, Principal, RequestContext};
-use litellm_app::identity::api_auth::{ApiAuthentication, ApiAuthenticator, IdentityAuth};
+use litellm_app::identity::api_auth::{
+    ApiAuthentication, ApiAuthenticator, IdentityAuth, NoExternalAuth,
+};
+use litellm_app::identity::bearer::TokenAuth;
 use litellm_app::identity::directory::IdentityDirectory;
+use litellm_app::identity::login::{LoginOrchestrator, NoSsoWebhook};
+use litellm_app::identity::sessions::Sessions;
+use litellm_app::license::{Gate, GateCounters, LicenseEvaluator, LicenseHandle, LicenseService};
 use litellm_domain::authz::{
     Action, AdminResource, AuthMethod, Caller, Decision, DenyReason, KeyScope, Role, RoleGrant,
     RoleScope, Target, authorize,
 };
 use litellm_domain::identity::AuthSettings;
-use litellm_domain::identity::mapping::RoleSync;
-use litellm_domain::identity::provider::ProviderKind;
+use litellm_domain::identity::jwt::JwtRejection;
+use litellm_domain::identity::login::JIT_PLACEHOLDER_DOMAIN;
+use litellm_domain::identity::mapping::{MappingMatch, MappingTarget, RoleSync};
+use litellm_domain::identity::provider::{JwtConfig, ProviderKind, ProviderScope, validate_config};
 use litellm_domain::ids::{
-    ApiKeyId, EventId, IdentityProviderId, ServiceAccountId, TeamId, UserId,
+    ApiKeyId, EventId, IdentityProviderId, JwtKeyMappingId, LicenseId, OrgId, RoleMappingId,
+    ServiceAccountId, TeamId, UserId,
 };
+use litellm_domain::license::feature::FeatureId;
 use litellm_infra_http::{HttpClients, HttpConfig};
-use litellm_infra_identity::HttpWebhookClient;
+use litellm_infra_identity::{
+    HttpIntrospector, HttpWebhookClient, IntrospectionSettings, JwtSettings, JwtVerifier,
+};
+use litellm_infra_license::Ed25519Verifier;
 use litellm_infra_postgres::identity::PgIdentityRepo;
-use litellm_infra_postgres::ids::to_uuid;
-use litellm_infra_redis::RedisLimiter;
+use litellm_infra_postgres::ids::{to_uuid, ts_from_micros};
+use litellm_infra_postgres::license::PgLicenseRepo;
+use litellm_infra_postgres::logins::PgLoginRepo;
+use litellm_infra_redis::{KeySpace, RedisLimiter, RedisSessionStore};
+use litellm_license_signer::sign_license;
+use litellm_ports::clock::Clock;
 use litellm_ports::identity::{
-    DirectoryRows, IdentityRepo, NewProvider, ProviderDraft, ProviderMode,
+    DirectoryRows, IdentityRepo, IdpError, JwksSource, JwtKeyMappingRow, MappingRow, NewProvider,
+    OidcCredentials, ProviderDraft, ProviderMode, ProviderRow, TokenIntrospector, UnverifiedJwt,
+    VerifiedJwt,
 };
 use litellm_ports::tenancy::{Actor, AuditActorKind, AuditEntry, NewServiceAccount};
+use litellm_test_suite::license_keys::TestKeys;
+use litellm_test_suite::redis::TestRedis;
 use litellm_test_suite::webhook_peer::{Reply, WebhookPeer};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use ulid::Ulid;
+use url::Url;
 
 use crate::app::auth::{CountingRepo, Running, random_key, start};
 use crate::app::keys::{Fx, TestClock, body, fixture, request};
 use crate::infra_identity::webhook::{
     Redirected, SECRET, StaticSecrets, loopback_policy, provider_row,
 };
+use crate::infra_redis::limiter::connect;
 use crate::support::bounded;
+use crate::support::fake_idp::{FakeClient, FakeIdp, Fault, Mint};
 
 const PROXY: [u8; 4] = [10, 0, 0, 2];
 const WEBHOOK_URL: &str = "https://webhook.example.test/auth";
@@ -1222,4 +1246,1453 @@ async fn directory_serves_no_disabled_provider() {
         }
     })
     .await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// JWT, JWT -> key mapping and OAuth2 introspection (plan Task 23, design §8.21.8). The provider is
+// the scripted local one of `support::fake_idp`; its keys, JWK Set and introspection endpoint are
+// real HTTP served on loopback, and the entities are real rows.
+
+const AUD: &str = "gateway-api";
+const INTRO_CLIENT: &str = "gw-introspect";
+const INTRO_SECRET: &str = "introspect-secret-for-tests";
+const DAY: SignedDuration = SignedDuration::from_hours(24);
+
+#[derive(Clone)]
+struct StaticClientSecret;
+
+impl OidcCredentials for StaticClientSecret {
+    async fn client_secret(&self, _p: &ProviderRow) -> Result<Option<SecretValue>, IdpError> {
+        Ok(Some(SecretValue::new(INTRO_SECRET)))
+    }
+}
+
+/// The real verifier with the JWK Set address pinned to the local provider: an organization's
+/// provider must name an https address, which no local peer can serve, so the fetch is redirected
+/// and held to the platform's loopback policy. Everything else is the real verification.
+#[derive(Clone)]
+struct RedirectedJwks {
+    inner: JwtVerifier,
+    jwks_uri: Url,
+}
+
+impl JwksSource for RedirectedJwks {
+    fn peek(&self, token: &SecretValue) -> Option<UnverifiedJwt> {
+        self.inner.peek(token)
+    }
+
+    async fn verify_jwt(
+        &self,
+        p: &ProviderRow,
+        cfg: &JwtConfig,
+        token: &SecretValue,
+        now: Timestamp,
+    ) -> Result<VerifiedJwt, JwtRejection> {
+        let cfg = JwtConfig {
+            jwks_uri: self.jwks_uri.clone(),
+            ..cfg.clone()
+        };
+        let p = ProviderRow {
+            owner_org: None,
+            ..p.clone()
+        };
+        self.inner.verify_jwt(&p, &cfg, token, now).await
+    }
+}
+
+type Orch = LoginOrchestrator<
+    PgLoginRepo,
+    RedisSessionStore,
+    TestClock,
+    PgIdentityRepo,
+    UlidGen,
+    NoSsoWebhook,
+>;
+type Tokens = TokenAuth<
+    PgIdentityRepo,
+    RedirectedJwks,
+    HttpIntrospector,
+    Orch,
+    StaticClientSecret,
+    Gate<PgLicenseRepo, UlidGen>,
+    TestClock,
+>;
+type TokenApi =
+    ApiAuthenticator<CountingRepo, RedisLimiter, TestClock, UlidGen, NoExternalAuth, Tokens>;
+
+struct JwtRig {
+    fx: Fx,
+    run: Running,
+    idp: FakeIdp,
+    repo: PgIdentityRepo,
+    directory: IdentityDirectory<PgIdentityRepo>,
+    api: TokenApi,
+    keys: TestKeys,
+    service: LicenseService<PgLicenseRepo, Ed25519Verifier, UlidGen>,
+    evaluator: LicenseEvaluator<PgLicenseRepo, Ed25519Verifier>,
+    _redis: TestRedis,
+}
+
+fn mapping_audit() -> AuditEntry {
+    AuditEntry {
+        id: EventId::new(Ulid::new()),
+        actor_kind: AuditActorKind::System,
+        actor_id: "test".to_owned(),
+    }
+}
+
+impl JwtRig {
+    /// No license is installed: every gated method is refused until `grant` runs.
+    async fn new(case: &str) -> JwtRig {
+        let fx = fixture(case).await;
+        let run = start(&fx, case, AuthConfig::default()).await;
+        let idp = FakeIdp::start(FakeClient {
+            client_id: INTRO_CLIENT.to_owned(),
+            secret: Some(INTRO_SECRET.to_owned()),
+            redirect_uri: Url::parse("https://gw.example.test/cb").unwrap(),
+            require_pkce: false,
+        })
+        .await
+        .unwrap();
+        let repo = PgIdentityRepo::new(&fx.h.pools);
+        let directory = IdentityDirectory::load(repo.clone()).await.unwrap();
+        let keys = TestKeys::load().unwrap();
+        let license_repo = PgLicenseRepo::new(&fx.h.pools, Arc::new(UlidGen));
+        let (handle, writer) = LicenseHandle::new();
+        let verifier = || Ed25519Verifier::new(keys.trusted().unwrap());
+        let evaluator = LicenseEvaluator::new(license_repo.clone(), verifier(), writer);
+        let counters = Arc::new(GateCounters::default());
+        let service = LicenseService::new(
+            license_repo.clone(),
+            verifier(),
+            handle.clone(),
+            Arc::clone(&counters),
+            UlidGen,
+        );
+        let gate = Gate::new(handle.clone(), license_repo, UlidGen, counters);
+        let session_redis = TestRedis::new(&format!("{case}_sessions")).unwrap();
+        let sessions = Sessions::new(
+            Arc::new(PgLoginRepo::new(&fx.h.pools)),
+            RedisSessionStore::new(
+                connect(&session_redis).await,
+                KeySpace::new(session_redis.prefix()),
+            ),
+            directory.clone(),
+            fx.clock.clone(),
+        );
+        let orchestrator =
+            LoginOrchestrator::new(Arc::new(sessions), handle, UlidGen, NoSsoWebhook);
+        let http = HttpClients::new(HttpConfig::default()).unwrap();
+        let jwks = RedirectedJwks {
+            inner: JwtVerifier::with_settings(
+                http.clone(),
+                JwtSettings {
+                    platform_policy: loopback_policy(),
+                    request_timeout: Duration::from_secs(5),
+                    ..JwtSettings::default()
+                },
+            ),
+            jwks_uri: Url::parse(&format!("{}/jwks", idp.issuer())).unwrap(),
+        };
+        let introspector = HttpIntrospector::with_settings(
+            http,
+            IntrospectionSettings {
+                platform_policy: loopback_policy(),
+                request_timeout: Duration::from_secs(5),
+                ..IntrospectionSettings::default()
+            },
+        );
+        let tokens = TokenAuth::new(
+            directory.clone(),
+            jwks,
+            introspector,
+            orchestrator,
+            StaticClientSecret,
+            gate,
+            fx.clock.clone(),
+        );
+        let api = ApiAuthenticator::new(run.authenticator()).with_bearer(tokens);
+        JwtRig {
+            fx,
+            run,
+            idp,
+            repo,
+            directory,
+            api,
+            keys,
+            service,
+            evaluator,
+            _redis: session_redis,
+        }
+    }
+
+    async fn pg_now(&self) -> Timestamp {
+        let us = sqlx::query_scalar!(
+            r#"SELECT (extract(epoch from transaction_timestamp()) * 1000000)::bigint AS "us!""#
+        )
+        .fetch_one(&self.fx.h.pool)
+        .await
+        .unwrap();
+        ts_from_micros(us).unwrap()
+    }
+
+    async fn grant(&self, features: &[&str], limits: Value) {
+        let now = self.pg_now().await;
+        let key = self.keys.key("lic-test-a").unwrap();
+        let payload = serde_json::to_vec(&json!({
+            "license_id": LicenseId::new(Ulid::new()).to_string(),
+            "licensee": {"name": "Example Licensee", "contact": "ops@example.invalid"},
+            "issued_at": (now - DAY).to_string(),
+            "not_before": (now - DAY * 200).to_string(),
+            "expires_at": (now + DAY * 100).to_string(),
+            "grace_days": 14,
+            "features": features,
+            "limits": limits,
+        }))
+        .unwrap();
+        let envelope = sign_license(&payload, &key.signer(), &key.trusted_key()).unwrap();
+        self.service
+            .import(&self.fx.h.root, &[envelope], &Ulid::new().to_string())
+            .await
+            .unwrap();
+        self.evaluator.evaluate_once().await.unwrap();
+    }
+
+    fn now_s(&self) -> i64 {
+        self.fx.clock.now().as_second()
+    }
+
+    fn advance(&self, seconds: i64) {
+        self.fx.clock.advance(SignedDuration::from_secs(seconds));
+    }
+
+    fn issuer(&self) -> String {
+        self.idp.issuer().to_string()
+    }
+
+    async fn provider_of(
+        &self,
+        owner: Option<OrgId>,
+        kind: ProviderKind,
+        config: Value,
+        max_role: Role,
+    ) -> IdentityProviderId {
+        let id = IdentityProviderId::new(Ulid::new());
+        let new = NewProvider {
+            id,
+            draft: ProviderDraft {
+                owner_org: owner,
+                name: format!("provider-{id}"),
+                kind,
+                enabled: true,
+                mode: ProviderMode::Active,
+                config,
+                credential_id: None,
+                aux_credential_id: None,
+                max_role,
+                role_sync: RoleSync::Sync,
+                jit_enabled: false,
+            },
+            created_by_user: None,
+            created_by_role: Some(Role::PlatformAdmin),
+        };
+        self.repo
+            .create_provider(&mapping_audit(), &new, None)
+            .await
+            .unwrap();
+        self.directory.reload().await.unwrap();
+        id
+    }
+
+    /// A JWT provider of the local issuer; `extra` overrides or adds config keys.
+    async fn jwt_provider(
+        &self,
+        owner: Option<OrgId>,
+        claim_map: Value,
+        extra: Value,
+        max_role: Role,
+    ) -> IdentityProviderId {
+        let jwks = match owner {
+            None => format!("{}/jwks", self.issuer()),
+            Some(_) => "https://jwks.example.test/keys".to_owned(),
+        };
+        let mut config = json!({
+            "issuer": self.issuer(), "audience": AUD, "jwks_uri": jwks, "claim_map": claim_map,
+        });
+        if let (Some(base), Some(more)) = (config.as_object_mut(), extra.as_object()) {
+            base.extend(more.clone());
+        }
+        self.provider_of(owner, ProviderKind::Jwt, config, max_role)
+            .await
+    }
+
+    fn introspection_config(&self, extra: &Value) -> Value {
+        let mut config = json!({
+            "endpoint": self.idp.introspection_url().to_string(), "client_id": INTRO_CLIENT,
+            "user_field": "uid", "team_field": "tid",
+        });
+        if let (Some(base), Some(more)) = (config.as_object_mut(), extra.as_object()) {
+            base.extend(more.clone());
+        }
+        config
+    }
+
+    async fn introspection_provider(&self) -> IdentityProviderId {
+        self.provider_of(
+            None,
+            ProviderKind::Oauth2Introspection,
+            self.introspection_config(&json!({})),
+            Role::Member,
+        )
+        .await
+    }
+
+    async fn set_config(&self, provider: IdentityProviderId, config: Value) {
+        sqlx::query!(
+            "UPDATE identity_providers SET config = $2 WHERE id = $1",
+            to_uuid(provider.ulid()),
+            config
+        )
+        .execute(&self.fx.h.pool)
+        .await
+        .unwrap();
+        self.directory.reload().await.unwrap();
+    }
+
+    async fn set_mode(&self, provider: IdentityProviderId, mode: &str) {
+        sqlx::query!(
+            "UPDATE identity_providers SET mode = $2 WHERE id = $1",
+            to_uuid(provider.ulid()),
+            mode
+        )
+        .execute(&self.fx.h.pool)
+        .await
+        .unwrap();
+        self.directory.reload().await.unwrap();
+    }
+
+    /// Links `user` to the provider's `subject`, the state an earlier login leaves behind.
+    async fn link(&self, provider: IdentityProviderId, user: UserId, subject: &str) {
+        sqlx::query!(
+            "INSERT INTO user_identities (id, user_id, provider_id, subject, channel, linked_by, last_login_at)
+             VALUES ($1, $2, $3, $4, 'jwt', 'test', now())",
+            to_uuid(Ulid::new()),
+            to_uuid(user.ulid()),
+            to_uuid(provider.ulid()),
+            subject
+        )
+        .execute(&self.fx.h.pool)
+        .await
+        .unwrap();
+    }
+
+    /// A token of the local issuer as of the rig's clock; `extra` overrides or adds claims.
+    fn claims(&self, extra: Value) -> Value {
+        let now = self.now_s();
+        let mut claims = json!({
+            "iss": self.issuer(), "aud": AUD, "sub": "alice", "iat": now - 10, "exp": now + 3600,
+        });
+        if let (Some(base), Some(more)) = (claims.as_object_mut(), extra.as_object()) {
+            base.extend(more.clone());
+        }
+        claims
+    }
+
+    fn jwt(&self, extra: Value) -> String {
+        self.idp.mint_jwt(self.claims(extra), &Mint::default())
+    }
+
+    fn tampered(&self, extra: Value) -> String {
+        let mint = Mint {
+            tamper_signature: true,
+            ..Mint::default()
+        };
+        self.idp.mint_jwt(self.claims(extra), &mint)
+    }
+
+    async fn inference(&self, token: &str) -> Result<Arc<Principal>, AuthError> {
+        self.api
+            .authenticate_inference(Some(&bearer(token)), &ctx([203, 0, 113, 9]))
+            .await
+    }
+
+    async fn admin(&self, token: &str) -> Result<Actor, AuthError> {
+        self.api
+            .authenticate_admin(Some(&bearer(token)), &ctx([203, 0, 113, 9]))
+            .await
+    }
+
+    fn introspect_active(&self, token: &str, extra: Value) {
+        let mut body = json!({
+            "active": true, "exp": self.now_s() + 3600, "uid": self.fx.owner.to_string(),
+            "tid": self.fx.team.to_string(), "client_id": "svc-a",
+        });
+        if let (Some(base), Some(more)) = (body.as_object_mut(), extra.as_object()) {
+            base.extend(more.clone());
+        }
+        self.idp.set_introspection(token, body);
+    }
+
+    async fn jwt_identities(&self) -> i64 {
+        sqlx::query_scalar!(
+            r#"SELECT count(*) AS "count!" FROM user_identities WHERE channel = 'jwt'"#
+        )
+        .fetch_one(&self.fx.h.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn stop(self) {
+        self.run.stop().await;
+    }
+}
+
+fn jwt_method(provider: IdentityProviderId) -> AuthMethod {
+    AuthMethod::Jwt { provider }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn jwt_principal_is_keyless_with_team_limits() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_keyless").await;
+        rig.grant(&["jwt_auth"], json!({})).await;
+        let provider = rig
+            .jwt_provider(None, json!({"team_id": "team"}), json!({}), Role::Member)
+            .await;
+        rig.link(provider, rig.fx.owner, "alice").await;
+        let (owner, team, org) = (rig.fx.owner, rig.fx.team, rig.fx.org);
+
+        let token = rig.jwt(json!({"team": team.to_string()}));
+        let p = rig.inference(&token).await.unwrap();
+
+        assert_eq!(p.key, None);
+        assert_eq!(p.via, jwt_method(provider));
+        assert_eq!((p.user, p.team, p.org), (Some(owner), team, org));
+        assert_eq!(p.scopes, BTreeSet::from([KeyScope::Inference]));
+        assert!(p.facts.key.is_none(), "no key-level limits for a caller without a key");
+        assert!(p.membership.is_some(), "the member's own limits apply");
+        assert!(matches!(
+            &p.subject.caller,
+            Caller::External { user: Some(u), method, .. } if *u == owner && *method == jwt_method(provider)
+        ));
+        assert_eq!(p.subject.grants, member_grant(team));
+
+        // The verdict is cached, but the entity is read again every time.
+        assert!(rig.inference(&token).await.is_ok());
+        sqlx::query!(
+            "UPDATE users SET status = 'disabled' WHERE id = $1",
+            to_uuid(owner.ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.inference(&token).await.map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn unregistered_user_and_team_follow_the_provider() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_unregistered").await;
+        rig.grant(&["jwt_auth"], json!({})).await;
+        let provider = rig
+            .jwt_provider(None, json!({"team_id": "team"}), json!({}), Role::Member)
+            .await;
+        let team = rig.fx.team;
+
+        assert_eq!(
+            rig.inference(&rig.jwt(json!({"team": team.to_string()})))
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated),
+            "a subject no identity row links is refused when the provider does not upsert"
+        );
+
+        rig.link(provider, rig.fx.owner, "alice").await;
+        let ghost_team = TeamId::new(Ulid::new());
+        assert_eq!(
+            rig.inference(&rig.jwt(json!({"team": ghost_team.to_string()})))
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated),
+            "a team that does not exist"
+        );
+        assert_eq!(
+            rig.inference(&rig.jwt(json!({"team": "not-an-id"})))
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        let sole = rig.inference(&rig.jwt(json!({}))).await.unwrap();
+        assert_eq!(
+            sole.team, team,
+            "without a team claim the user's only team applies"
+        );
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn org_provider_cannot_map_other_org_team_or_key() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_org_scope").await;
+        rig.grant(&["jwt_auth", "jwt_key_mapping"], json!({})).await;
+        let (org, team, owner) = (rig.fx.org, rig.fx.team, rig.fx.owner);
+
+        let other_org = rig.fx.h.org("other").await;
+        let other_team = rig.fx.h.team(other_org, "elsewhere").await;
+        let other_user = rig.fx.h.user("other@example.test", None).await;
+        let other_actor = rig
+            .fx
+            .h
+            .member(other_user, other_org, Some(other_team), Role::Member)
+            .await;
+        let other_key = rig
+            .fx
+            .keys
+            .create(
+                &other_actor,
+                request(other_team, OwnerRef::User(other_user)),
+                "other-key",
+                &body("other-key"),
+            )
+            .await
+            .unwrap();
+        let own_key = rig.fx.issue("own-key").await;
+
+        let provider = rig
+            .jwt_provider(Some(org), json!({"team_id": "team"}), json!({}), Role::Member)
+            .await;
+        rig.link(provider, owner, "alice").await;
+
+        // The write path refuses a key outside the organization ...
+        let foreign = JwtKeyMappingRow {
+            id: JwtKeyMappingId::new(Ulid::new()),
+            provider_id: provider,
+            claim_name: "client_id".to_owned(),
+            claim_value: "svc-other".to_owned(),
+            key_id: other_key.key,
+            created_by: "test".to_owned(),
+            version: 1,
+        };
+        assert!(matches!(
+            rig.repo
+                .create_jwt_key_mapping(&mapping_audit(), &foreign, None)
+                .await,
+            Err(litellm_ports::identity::IdentityRepoError::Invalid(_))
+        ));
+        // ... and a row that got there anyway is still not honored at authentication.
+        sqlx::query!(
+            "INSERT INTO jwt_key_mappings (id, provider_id, claim_name, claim_value, key_id, created_by)
+             VALUES ($1, $2, $3, $4, $5, 'test')",
+            to_uuid(foreign.id.ulid()),
+            to_uuid(provider.ulid()),
+            foreign.claim_name,
+            foreign.claim_value,
+            to_uuid(other_key.key.ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        let own = JwtKeyMappingRow {
+            id: JwtKeyMappingId::new(Ulid::new()),
+            claim_name: "client_id".to_owned(),
+            claim_value: "svc-own".to_owned(),
+            key_id: own_key.key,
+            ..foreign.clone()
+        };
+        rig.repo
+            .create_jwt_key_mapping(&mapping_audit(), &own, None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            rig.inference(&rig.jwt(json!({"client_id": "svc-other"})))
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated),
+            "another organization's key"
+        );
+        let mapped = rig
+            .inference(&rig.jwt(json!({"client_id": "svc-own"})))
+            .await
+            .unwrap();
+        assert_eq!(mapped.key, Some(own_key.key), "the organization's own key");
+
+        assert_eq!(
+            rig.inference(&rig.jwt(json!({"team": other_team.to_string()})))
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated),
+            "another organization's team"
+        );
+        let in_scope = rig
+            .inference(&rig.jwt(json!({"team": team.to_string()})))
+            .await
+            .unwrap();
+        assert_eq!((in_scope.team, in_scope.org), (team, org));
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn multi_tenant_issuer_requires_tenant_pin() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_tenant").await;
+        rig.grant(&["jwt_auth"], json!({})).await;
+        let provider = rig
+            .jwt_provider(
+                None,
+                json!({"team_id": "team"}),
+                json!({"tenant_claim": ["tid", "tenant-a"]}),
+                Role::Member,
+            )
+            .await;
+        rig.link(provider, rig.fx.owner, "alice").await;
+        let team = rig.fx.team.to_string();
+
+        assert!(
+            rig.inference(&rig.jwt(json!({"team": team, "tid": "tenant-a"})))
+                .await
+                .is_ok()
+        );
+        for claims in [
+            json!({"team": team, "tid": "tenant-b"}),
+            json!({"team": team}),
+        ] {
+            assert_eq!(
+                rig.inference(&rig.jwt(claims)).await.map(|_| ()),
+                Err(AuthError::Unauthenticated)
+            );
+        }
+
+        let unpinned = json!({
+            "issuer": "https://login.microsoftonline.com/common/v2.0", "audience": AUD,
+            "jwks_uri": "https://login.microsoftonline.com/common/discovery/v2.0/keys",
+        });
+        let org = ProviderScope::Org(rig.fx.org);
+        assert!(validate_config(ProviderKind::Jwt, org, &unpinned).is_err());
+        let mut pinned = unpinned;
+        pinned["tenant_claim"] = json!(["tid", "tenant-a"]);
+        assert!(validate_config(ProviderKind::Jwt, org, &pinned).is_ok());
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn jwt_key_mapping_uses_mapped_key_limits() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_key_map").await;
+        rig.grant(&["jwt_auth", "jwt_key_mapping"], json!({})).await;
+        let provider = rig
+            .jwt_provider(None, json!({}), json!({}), Role::Member)
+            .await;
+        let issued = rig.fx.issue("mapped").await;
+        let mapping = JwtKeyMappingRow {
+            id: JwtKeyMappingId::new(Ulid::new()),
+            provider_id: provider,
+            claim_name: "client_id".to_owned(),
+            claim_value: "svc-a".to_owned(),
+            key_id: issued.key,
+            created_by: "test".to_owned(),
+            version: 1,
+        };
+        rig.repo
+            .create_jwt_key_mapping(&mapping_audit(), &mapping, None)
+            .await
+            .unwrap();
+
+        let token = rig.jwt(json!({"client_id": "svc-a"}));
+        let p = rig.inference(&token).await.unwrap();
+        assert_eq!(p.key, Some(issued.key));
+        assert_eq!(p.via, jwt_method(provider));
+        assert!(p.facts.key.is_some(), "the mapped key's own limits apply");
+        assert_eq!(p.scopes, BTreeSet::from([KeyScope::Inference]));
+        assert!(matches!(&p.subject.caller, Caller::Key { key, .. } if *key == issued.key));
+        let actor = rig.admin(&token).await;
+        assert!(matches!(
+            actor.map(|a| a.subject.caller),
+            Ok(Caller::Key { key, .. }) if key == issued.key
+        ));
+
+        assert_eq!(
+            rig.inference(&rig.jwt(json!({"client_id": "svc-b"})))
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated),
+            "an unmapped claim value selects nothing"
+        );
+
+        // The mapped key is read again every time: revoking it ends the access at once.
+        sqlx::query!(
+            "UPDATE api_keys SET state = 'revoked' WHERE id = $1",
+            to_uuid(issued.key.ulid())
+        )
+        .execute(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.inference(&token).await.map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn jwt_verdict_is_cached_for_sixty_seconds() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_cache").await;
+        rig.grant(&["jwt_auth", "jwt_key_mapping"], json!({})).await;
+        let provider = rig
+            .jwt_provider(None, json!({}), json!({}), Role::Member)
+            .await;
+        let issued = rig.fx.issue("mapped").await;
+        let mapping = JwtKeyMappingRow {
+            id: JwtKeyMappingId::new(Ulid::new()),
+            provider_id: provider,
+            claim_name: "client_id".to_owned(),
+            claim_value: "svc-a".to_owned(),
+            key_id: issued.key,
+            created_by: "test".to_owned(),
+            version: 1,
+        };
+        rig.repo
+            .create_jwt_key_mapping(&mapping_audit(), &mapping, None)
+            .await
+            .unwrap();
+        let token = rig.jwt(json!({"client_id": "svc-a"}));
+        assert!(rig.inference(&token).await.is_ok());
+
+        rig.repo
+            .delete_jwt_key_mapping(&mapping_audit(), mapping.id, issued.key)
+            .await
+            .unwrap();
+        rig.advance(59);
+        assert!(
+            rig.inference(&token).await.is_ok(),
+            "the selection of a verified token is remembered"
+        );
+        rig.advance(2);
+        assert_eq!(
+            rig.inference(&token).await.map(|_| ()),
+            Err(AuthError::Unauthenticated),
+            "and forgotten after a minute: the mapping is gone"
+        );
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn format_match_but_invalid_never_falls_through() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_no_fallthrough").await;
+        rig.grant(&["jwt_auth", "oauth2_introspection"], json!({}))
+            .await;
+        let provider = rig
+            .jwt_provider(None, json!({"team_id": "team"}), json!({}), Role::Member)
+            .await;
+        rig.link(provider, rig.fx.owner, "alice").await;
+        rig.introspection_provider().await;
+
+        // The introspection endpoint would accept this very string; the JWT method must not ask.
+        let forged = rig.tampered(json!({"team": rig.fx.team.to_string()}));
+        rig.introspect_active(&forged, json!({}));
+        assert_eq!(
+            rig.inference(&forged).await.map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        assert_eq!(rig.idp.introspect_calls().len(), 0);
+
+        // A token of an issuer no provider knows is not in the JWT format: introspection decides.
+        let foreign = rig.idp.mint_jwt(
+            rig.claims(json!({"iss": "https://other-issuer.example.test"})),
+            &Mint::default(),
+        );
+        rig.introspect_active(&foreign, json!({}));
+        assert!(rig.inference(&foreign).await.is_ok());
+        assert_eq!(rig.idp.introspect_calls().len(), 1);
+
+        // So is an opaque token.
+        rig.introspect_active("opaque-token", json!({}));
+        assert!(rig.inference("opaque-token").await.is_ok());
+        assert_eq!(rig.idp.introspect_calls().len(), 2);
+
+        // A known issuer with an audience no provider accepts is still the JWT method's: refused.
+        let wrong_audience = rig.jwt(json!({"aud": "someone-else"}));
+        rig.introspect_active(&wrong_audience, json!({}));
+        assert_eq!(
+            rig.inference(&wrong_audience).await.map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        assert_eq!(rig.idp.introspect_calls().len(), 2);
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn unlicensed_jwt_auth_blocks_but_virtual_keys_work() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_unlicensed").await;
+        let provider = rig
+            .jwt_provider(None, json!({"team_id": "team"}), json!({}), Role::Member)
+            .await;
+        rig.link(provider, rig.fx.owner, "alice").await;
+        rig.introspection_provider().await;
+        let issued = rig.fx.issue("k-1").await;
+
+        let token = rig.jwt(json!({"team": rig.fx.team.to_string()}));
+        assert_eq!(
+            rig.inference(&token).await.map(|_| ()),
+            Err(AuthError::LicenseRequired {
+                feature: FeatureId::JwtAuth
+            })
+        );
+        assert_eq!(rig.idp.jwks_hits(), 0, "an unlicensed method does no work");
+        rig.introspect_active("opaque-token", json!({}));
+        assert_eq!(
+            rig.inference("opaque-token").await.map(|_| ()),
+            Err(AuthError::LicenseRequired {
+                feature: FeatureId::Oauth2Introspection
+            })
+        );
+        assert_eq!(rig.idp.introspect_calls().len(), 0);
+
+        let by_key = rig.inference(issued.secret.expose()).await.unwrap();
+        assert_eq!(by_key.key, Some(issued.key));
+        assert_eq!(by_key.via, AuthMethod::VirtualKey);
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn unlicensed_jwt_key_mapping_blocks_only_the_mapping() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_unlicensed_map").await;
+        rig.grant(&["jwt_auth"], json!({})).await;
+        let provider = rig
+            .jwt_provider(None, json!({"team_id": "team"}), json!({}), Role::Member)
+            .await;
+        rig.link(provider, rig.fx.owner, "alice").await;
+        let issued = rig.fx.issue("mapped").await;
+        let mapping = JwtKeyMappingRow {
+            id: JwtKeyMappingId::new(Ulid::new()),
+            provider_id: provider,
+            claim_name: "client_id".to_owned(),
+            claim_value: "svc-a".to_owned(),
+            key_id: issued.key,
+            created_by: "test".to_owned(),
+            version: 1,
+        };
+        rig.repo
+            .create_jwt_key_mapping(&mapping_audit(), &mapping, None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            rig.inference(&rig.jwt(json!({"client_id": "svc-a"})))
+                .await
+                .map(|_| ()),
+            Err(AuthError::LicenseRequired {
+                feature: FeatureId::JwtKeyMapping
+            })
+        );
+        let plain = rig
+            .inference(&rig.jwt(json!({"team": rig.fx.team.to_string()})))
+            .await
+            .unwrap();
+        assert_eq!(plain.key, None);
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn jwks_outage_is_503_and_bad_tokens_count_against_the_ip() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_outage").await;
+        rig.grant(&["jwt_auth"], json!({})).await;
+        let provider = rig
+            .jwt_provider(None, json!({"team_id": "team"}), json!({}), Role::Member)
+            .await;
+        rig.link(provider, rig.fx.owner, "alice").await;
+        let team = rig.fx.team.to_string();
+
+        rig.idp.set_jwks_fault(Some(Fault::Status(500)));
+        assert_eq!(
+            rig.inference(&rig.jwt(json!({"team": team})))
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unavailable)
+        );
+        rig.idp.set_jwks_fault(None);
+        rig.advance(61);
+
+        let attacker = ctx([203, 0, 113, 77]);
+        for n in 0..AuthConfig::default().fail_threshold {
+            let forged = rig.tampered(json!({"team": team, "jti": n}));
+            assert_eq!(
+                rig.api
+                    .authenticate_inference(Some(&bearer(&forged)), &attacker)
+                    .await
+                    .map(|_| ()),
+                Err(AuthError::Unauthenticated),
+                "failure {n}"
+            );
+        }
+        let valid = rig.jwt(json!({"team": team}));
+        let throttled = rig
+            .api
+            .authenticate_inference(Some(&bearer(&valid)), &attacker)
+            .await;
+        assert!(
+            matches!(throttled, Err(AuthError::Throttled { .. })),
+            "{throttled:?}"
+        );
+        assert!(
+            rig.inference(&valid).await.is_ok(),
+            "another source is unaffected"
+        );
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn shadow_jwt_provider_never_authenticates() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_shadow").await;
+        rig.grant(&["jwt_auth"], json!({})).await;
+        let provider = rig
+            .jwt_provider(None, json!({"team_id": "team"}), json!({}), Role::Member)
+            .await;
+        rig.link(provider, rig.fx.owner, "alice").await;
+        let token = rig.jwt(json!({"team": rig.fx.team.to_string()}));
+        assert!(rig.inference(&token).await.is_ok());
+
+        rig.set_mode(provider, "shadow").await;
+        rig.advance(61);
+        let hits = rig.idp.jwks_hits();
+        assert_eq!(
+            rig.inference(&token).await.map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        assert_eq!(
+            rig.idp.jwks_hits(),
+            hits,
+            "a shadow provider is not even recognized"
+        );
+
+        rig.set_mode(provider, "active").await;
+        assert!(rig.inference(&token).await.is_ok());
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn jwt_scopes_are_gated_and_intersect_the_roles() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_scopes").await;
+        rig.grant(&["jwt_auth"], json!({})).await;
+        let team = rig.fx.team.to_string();
+        let claim_map = json!({"team_id": "team", "scopes": "scope"});
+        let closed = rig
+            .jwt_provider(None, claim_map, json!({}), Role::Member)
+            .await;
+        rig.link(closed, rig.fx.owner, "alice").await;
+        let token = rig.jwt(json!({"team": team, "scope": "inference admin:write admin:read mcp bogus key:claim_self"}));
+
+        let p = rig.inference(&token).await.unwrap();
+        assert_eq!(
+            p.scopes,
+            BTreeSet::from([KeyScope::Inference, KeyScope::Mcp]),
+            "admin scopes need allow_admin_scopes, key-specific scopes are never mapped"
+        );
+        let actor = rig.admin(&token).await.unwrap();
+        assert_eq!(
+            authorize(&actor.subject, &Action::Write(AdminResource::Organizations), &Target::default()),
+            Decision::Deny(DenyReason::MissingKeyScope(KeyScope::AdminWrite))
+        );
+
+        rig.set_config(
+            closed,
+            json!({"issuer": rig.issuer(), "audience": AUD, "jwks_uri": format!("{}/jwks", rig.issuer()),
+                   "claim_map": {"team_id": "team", "scopes": "scope"}, "allow_admin_scopes": true}),
+        )
+        .await;
+        rig.advance(61);
+        let p = rig.inference(&token).await.unwrap();
+        assert!(p.scopes.contains(&KeyScope::AdminWrite) && p.scopes.contains(&KeyScope::AdminRead));
+        assert!(!p.scopes.contains(&KeyScope::KeyClaimSelf));
+        let actor = rig.admin(&token).await.unwrap();
+        assert_eq!(
+            authorize(&actor.subject, &Action::Write(AdminResource::Organizations), &Target::default()),
+            Decision::Deny(DenyReason::NotPermitted),
+            "the admin scope passes the gate, but a member's roles still decide: the two intersect"
+        );
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn jwt_roles_go_through_mappings_and_the_provider_ceiling() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_roles").await;
+        rig.grant(&["jwt_auth"], json!({})).await;
+        let (org, team) = (rig.fx.org, rig.fx.team);
+        let provider = rig
+            .jwt_provider(
+                None,
+                json!({"team_id": "team", "roles": "roles"}),
+                json!({}),
+                Role::Member,
+            )
+            .await;
+        let erin = rig.fx.h.user("erin@example.test", None).await;
+        rig.link(provider, erin, "erin").await;
+        for (group, role) in [("g-member", Role::Member), ("g-admin", Role::TeamAdmin)] {
+            let mapping = MappingRow {
+                id: RoleMappingId::new(Ulid::new()),
+                provider_id: provider,
+                match_: MappingMatch::Group(group.to_owned()),
+                target: MappingTarget::Team(org, team, role),
+                confirm_platform_role: false,
+                created_by_user: None,
+            };
+            rig.repo
+                .create_mapping(&mapping_audit(), &mapping, None)
+                .await
+                .unwrap();
+        }
+        rig.directory.reload().await.unwrap();
+        let claims = |roles: Value| {
+            rig.jwt(json!({"sub": "erin", "team": team.to_string(), "roles": roles}))
+        };
+
+        assert_eq!(
+            rig.inference(&claims(json!(["unmapped"])))
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated),
+            "a role no mapping names grants nothing, so the user has no membership"
+        );
+        assert_eq!(
+            rig.inference(&claims(json!(["g-admin"]))).await.map(|_| ()),
+            Err(AuthError::Unauthenticated),
+            "a mapping above the provider's max_role is dropped at evaluation"
+        );
+        let p = rig.inference(&claims(json!(["g-member"]))).await.unwrap();
+        assert_eq!(p.user, Some(erin));
+        assert_eq!(p.subject.grants, member_grant(team));
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn user_id_upsert_is_a_hard_limit_jit_with_no_verified_placeholder() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_upsert").await;
+        rig.grant(&["jwt_auth"], json!({"max_idp_users": 1})).await;
+        let team = rig.fx.team;
+        let provider = rig
+            .jwt_provider(
+                None,
+                json!({"email": "email"}),
+                json!({"user_id_upsert": true, "unregistered_behavior": {"default_team": team.to_string()}}),
+                Role::Member,
+            )
+            .await;
+
+        let carol = rig
+            .jwt(json!({"sub": "carol", "email": "carol@example.test", "email_verified": false}));
+        let p = rig.inference(&carol).await.unwrap();
+        assert_eq!((p.team, p.via), (team, jwt_method(provider)));
+        assert!(p.membership.is_none(), "the default team is not a membership");
+        let created = p.user.unwrap();
+        let stored = sqlx::query_scalar!(
+            "SELECT email FROM users WHERE id = $1",
+            to_uuid(created.ulid())
+        )
+        .fetch_one(&rig.fx.h.pool)
+        .await
+        .unwrap();
+        assert!(
+            stored.ends_with(&format!("@{JIT_PLACEHOLDER_DOMAIN}")),
+            "an unverified e-mail is never stored: {stored}"
+        );
+
+        assert_eq!(
+            rig.inference(&rig.jwt(json!({"sub": "dave", "email": "dave@example.test", "email_verified": true})))
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated),
+            "the license limit on idp users is hard"
+        );
+        assert_eq!(rig.jwt_identities().await, 1);
+
+        assert_eq!(
+            rig.inference(&rig.jwt(json!({"sub": "mallory", "email": "dev@example.test", "email_verified": true})))
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated),
+            "an asserted e-mail never links, or takes over, an existing account"
+        );
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn introspection_active_and_cache() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_introspect").await;
+        rig.grant(&["oauth2_introspection"], json!({})).await;
+        let provider = rig.introspection_provider().await;
+        let (owner, team) = (rig.fx.owner, rig.fx.team);
+        rig.introspect_active("tok-a", json!({}));
+
+        let p = rig.inference("tok-a").await.unwrap();
+        assert_eq!((p.key, p.user, p.team), (None, Some(owner), team));
+        assert_eq!(p.via, AuthMethod::Introspection { provider });
+        assert_eq!(p.scopes, BTreeSet::from([KeyScope::Inference]));
+        let calls = rig.idp.introspect_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].basic,
+            Some((INTRO_CLIENT.to_owned(), INTRO_SECRET.to_owned()))
+        );
+        assert_eq!(
+            calls[0].form.get("token").map(String::as_str),
+            Some("tok-a")
+        );
+        assert_eq!(
+            calls[0].form.get("token_type_hint").map(String::as_str),
+            Some("access_token")
+        );
+
+        assert!(rig.inference("tok-a").await.is_ok());
+        assert_eq!(
+            rig.idp.introspect_calls().len(),
+            1,
+            "a positive answer is cached"
+        );
+        rig.introspect_active("tok-b", json!({}));
+        assert!(rig.inference("tok-b").await.is_ok());
+        assert_eq!(
+            rig.idp.introspect_calls().len(),
+            2,
+            "the cache is keyed by the token"
+        );
+
+        rig.idp.revoke("tok-a");
+        rig.advance(59);
+        assert!(
+            rig.inference("tok-a").await.is_ok(),
+            "within a minute the cache still answers"
+        );
+        rig.advance(2);
+        assert_eq!(
+            rig.inference("tok-a").await.map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        assert_eq!(rig.idp.introspect_calls().len(), 3);
+        assert_eq!(
+            rig.inference("tok-a").await.map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        assert_eq!(
+            rig.idp.introspect_calls().len(),
+            3,
+            "a negative answer is cached"
+        );
+        rig.advance(11);
+        assert_eq!(
+            rig.inference("tok-a").await.map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        assert_eq!(rig.idp.introspect_calls().len(), 4, "for ten seconds only");
+
+        // The positive cache never outlives the token's own end.
+        let soon = rig.now_s() + 30;
+        rig.introspect_active("tok-soon", json!({"exp": soon}));
+        assert!(rig.inference("tok-soon").await.is_ok());
+        assert_eq!(rig.idp.introspect_calls().len(), 5);
+        rig.advance(31);
+        assert_eq!(
+            rig.inference("tok-soon").await.map(|_| ()),
+            Err(AuthError::Unauthenticated)
+        );
+        assert_eq!(rig.idp.introspect_calls().len(), 6);
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn introspection_endpoint_failure_is_503() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_introspect_down").await;
+        rig.grant(&["oauth2_introspection"], json!({})).await;
+        let provider = rig.introspection_provider().await;
+        rig.introspect_active("tok-a", json!({}));
+
+        for fault in [Fault::Status(500), Fault::Garbage, Fault::Oversize] {
+            rig.idp.set_introspection_fault(Some(fault.clone()));
+            assert_eq!(
+                rig.inference("tok-a").await.map(|_| ()),
+                Err(AuthError::Unavailable),
+                "{fault:?}"
+            );
+        }
+        rig.idp.set_introspection_fault(None);
+        assert!(
+            rig.inference("tok-a").await.is_ok(),
+            "a failure is never cached"
+        );
+        rig.advance(61);
+
+        rig.set_config(
+            provider,
+            rig.introspection_config(&json!({"endpoint": "http://127.0.0.1:1/introspect"})),
+        )
+        .await;
+        assert_eq!(
+            rig.inference("tok-a").await.map(|_| ()),
+            Err(AuthError::Unavailable),
+            "an endpoint nobody listens on fails closed"
+        );
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn introspection_role_field_is_not_trusted() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_introspect_role").await;
+        rig.grant(&["oauth2_introspection"], json!({})).await;
+        rig.introspection_provider().await;
+        rig.introspect_active(
+            "tok-a",
+            json!({"role": "platform_admin", "roles": ["platform_admin"], "scope": "admin:write inference",
+                   "is_admin": true, "groups": ["admins"]}),
+        );
+
+        let p = rig.inference("tok-a").await.unwrap();
+        assert_eq!(p.scopes, BTreeSet::from([KeyScope::Inference]));
+        assert_eq!(p.subject.grants, member_grant(rig.fx.team));
+        let actor = rig.admin("tok-a").await.unwrap();
+        assert!(!actor.subject.grants.iter().any(|g| g.scope == RoleScope::Platform));
+        assert_eq!(
+            authorize(&actor.subject, &Action::Write(AdminResource::Organizations), &Target::default()),
+            Decision::Deny(DenyReason::MissingKeyScope(KeyScope::AdminWrite))
+        );
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn introspection_checks_what_it_is_configured_to_check() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_introspect_checks").await;
+        rig.grant(&["oauth2_introspection"], json!({})).await;
+        let provider = rig.introspection_provider().await;
+        let ghost = UserId::new(Ulid::new()).to_string();
+        rig.introspect_active("tok-inactive", json!({"active": false}));
+        rig.introspect_active("tok-ghost", json!({"uid": ghost}));
+        rig.introspect_active("tok-not-an-id", json!({"uid": "not-an-id"}));
+        rig.introspect_active("tok-no-user", json!({"uid": null}));
+        rig.introspect_active("tok-bad-team", json!({"tid": "not-an-id"}));
+        rig.introspect_active("tok-a", json!({"aud": ["gateway-api"]}));
+        for rejected in [
+            "tok-inactive",
+            "tok-ghost",
+            "tok-not-an-id",
+            "tok-no-user",
+            "tok-bad-team",
+        ] {
+            assert_eq!(
+                rig.inference(rejected).await.map(|_| ()),
+                Err(AuthError::Unauthenticated),
+                "{rejected}"
+            );
+        }
+        assert!(rig.inference("tok-a").await.is_ok());
+
+        rig.set_config(
+            provider,
+            rig.introspection_config(&json!({"expected_client_id": "svc-b"})),
+        )
+        .await;
+        rig.introspect_active("tok-b", json!({"aud": ["gateway-api"]}));
+        assert_eq!(
+            rig.inference("tok-b").await.map(|_| ()),
+            Err(AuthError::Unauthenticated),
+            "another client's token"
+        );
+        rig.set_config(
+            provider,
+            rig.introspection_config(
+                &json!({"expected_client_id": "svc-a", "expected_aud": "other-api"}),
+            ),
+        )
+        .await;
+        rig.introspect_active("tok-c", json!({"aud": ["gateway-api"]}));
+        assert_eq!(
+            rig.inference("tok-c").await.map(|_| ()),
+            Err(AuthError::Unauthenticated),
+            "a token for another audience"
+        );
+        rig.set_config(
+            provider,
+            rig.introspection_config(
+                &json!({"expected_client_id": "svc-a", "expected_aud": "gateway-api"}),
+            ),
+        )
+        .await;
+        rig.introspect_active("tok-d", json!({"aud": ["gateway-api"]}));
+        assert!(rig.inference("tok-d").await.is_ok());
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn tokens_never_reach_logs_or_errors() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_secrecy").await;
+        rig.grant(&["jwt_auth", "oauth2_introspection"], json!({}))
+            .await;
+        let provider = rig
+            .jwt_provider(None, json!({"team_id": "team"}), json!({}), Role::Member)
+            .await;
+        rig.link(provider, rig.fx.owner, "alice").await;
+        rig.introspection_provider().await;
+        let (logs, _guard) = crate::support::capture_logs();
+
+        let forged = rig.tampered(json!({"team": rig.fx.team.to_string()}));
+        let valid = rig.jwt(json!({"team": rig.fx.team.to_string()}));
+        let opaque = "opaque-secret-credential-0123456789";
+        rig.introspect_active(opaque, json!({}));
+        let mut outcomes = vec![
+            rig.inference(&forged).await.map(|_| ()),
+            rig.inference(&valid).await.map(|_| ()),
+            rig.inference(opaque).await.map(|_| ()),
+        ];
+        rig.idp.set_jwks_fault(Some(Fault::Status(500)));
+        rig.advance(601);
+        rig.idp.set_introspection_fault(Some(Fault::Status(500)));
+        outcomes.push(
+            rig.inference(&rig.jwt(json!({"jti": "x"})))
+                .await
+                .map(|_| ()),
+        );
+        outcomes.push(
+            rig.inference("opaque-secret-credential-other")
+                .await
+                .map(|_| ()),
+        );
+
+        let text = logs.text();
+        let shown = format!("{outcomes:?}");
+        for token in [
+            forged.as_str(),
+            valid.as_str(),
+            opaque,
+            "opaque-secret-credential-other",
+        ] {
+            assert!(!text.contains(token) && !shown.contains(token));
+            for part in token.split('.').filter(|p| p.len() > 20) {
+                assert!(!text.contains(part) && !shown.contains(part));
+            }
+        }
+        assert!(!text.contains(INTRO_SECRET));
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(pg_heavy)]
+async fn introspection_active_and_cache_keycloak() {
+    let Some(admin) = litellm_test_suite::keycloak::KeycloakAdmin::connect(
+        "app::identity::api_auth::introspection_active_and_cache_keycloak",
+    )
+    .unwrap() else {
+        return;
+    };
+    let realm = admin.create_realm().await.unwrap();
+    let client = realm
+        .oidc_client(litellm_test_suite::keycloak::OidcClientSpec {
+            client_id: "svc".to_owned(),
+            redirect_uri: Url::parse("https://gw.example.test/cb").unwrap(),
+            confidential: true,
+            require_pkce: false,
+        })
+        .await
+        .unwrap();
+    let token = realm.service_account_token(&client).await.unwrap();
+    let introspector = HttpIntrospector::with_settings(
+        HttpClients::new(HttpConfig::default()).unwrap(),
+        IntrospectionSettings {
+            platform_policy: loopback_policy(),
+            ..IntrospectionSettings::default()
+        },
+    );
+    let cfg = litellm_domain::identity::provider::IntrospectionConfig {
+        endpoint: Url::parse(&format!(
+            "{}/protocol/openid-connect/token/introspect",
+            realm.issuer
+        ))
+        .unwrap(),
+        client_id: client.client_id.clone(),
+        expected_client_id: None,
+        expected_aud: None,
+        user_field: "sub".to_owned(),
+        team_field: "team".to_owned(),
+    };
+    let row = crate::infra_identity::webhook::provider_row(ProviderKind::Oauth2Introspection);
+    let secret = client.secret.clone().unwrap();
+    let live = introspector.introspect(&row, &cfg, &secret, &token).await;
+    let bogus = introspector
+        .introspect(&row, &cfg, &secret, &SecretValue::new("not-a-token"))
+        .await;
+    realm.delete().await.unwrap();
+    assert!(live.unwrap().active);
+    assert!(!bogus.unwrap().active);
 }

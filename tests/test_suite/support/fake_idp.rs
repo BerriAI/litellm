@@ -160,6 +160,14 @@ pub struct TokenCall {
     pub form: BTreeMap<String, String>,
 }
 
+/// One request that reached the introspection endpoint.
+#[derive(Debug, Clone)]
+pub struct IntrospectCall {
+    /// The client id and secret of its Basic header, decoded.
+    pub basic: Option<(String, String)>,
+    pub form: BTreeMap<String, String>,
+}
+
 struct Keys {
     rsa1: RsaPrivateKey,
     rsa2: RsaPrivateKey,
@@ -326,6 +334,10 @@ struct Idp {
     token_auth_methods: Option<Vec<String>>,
     discovery_hits: usize,
     jwks_hits: usize,
+    jwks_extra: usize,
+    introspections: BTreeMap<String, Value>,
+    introspect_fault: Option<Fault>,
+    introspect_calls: Vec<IntrospectCall>,
     token_calls: Vec<TokenCall>,
     graph_groups: Vec<String>,
     graph_page_size: usize,
@@ -367,6 +379,10 @@ impl FakeIdp {
             token_auth_methods: None,
             discovery_hits: 0,
             jwks_hits: 0,
+            jwks_extra: 0,
+            introspections: BTreeMap::new(),
+            introspect_fault: None,
+            introspect_calls: Vec::new(),
             token_calls: Vec::new(),
             graph_groups: Vec::new(),
             graph_page_size: 100,
@@ -442,6 +458,42 @@ impl FakeIdp {
 
     pub fn jwks_hits(&self) -> usize {
         lock(&self.state).jwks_hits
+    }
+
+    /// Adds `count` extra signature keys to the published JWK Set.
+    pub fn set_jwks_extra(&self, count: usize) {
+        lock(&self.state).jwks_extra = count;
+    }
+
+    /// The introspection endpoint the platform provider is configured with.
+    pub fn introspection_url(&self) -> Url {
+        Url::parse(&format!("{}{REALM_PATH}/introspect", self.base)).unwrap()
+    }
+
+    /// Makes the endpoint answer `body` for `token`; every other token is inactive.
+    pub fn set_introspection(&self, token: &str, body: Value) {
+        lock(&self.state)
+            .introspections
+            .insert(token.to_owned(), body);
+    }
+
+    /// Ends the session behind `token`: the endpoint answers inactive from now on.
+    pub fn revoke(&self, token: &str) {
+        lock(&self.state).introspections.remove(token);
+    }
+
+    pub fn set_introspection_fault(&self, fault: Option<Fault>) {
+        lock(&self.state).introspect_fault = fault;
+    }
+
+    pub fn introspect_calls(&self) -> Vec<IntrospectCall> {
+        lock(&self.state).introspect_calls.clone()
+    }
+
+    /// A compact JWT over `claims` signed the way `mint` says; `mint`'s claim overrides apply.
+    pub fn mint_jwt(&self, claims: Value, mint: &Mint) -> String {
+        let claims = claims.as_object().cloned().unwrap_or_default();
+        compact(mint, claims)
     }
 
     pub fn token_calls(&self) -> Vec<TokenCall> {
@@ -589,6 +641,9 @@ async fn handle(
         }
         ("GET", p) if p == format!("{REALM_PATH}/jwks") => jwks(&shared).await,
         ("POST", p) if p == format!("{REALM_PATH}/token") => token(&shared, &headers, &body).await,
+        ("POST", p) if p == format!("{REALM_PATH}/introspect") => {
+            introspect(&shared, &headers, &body).await
+        }
         ("POST", p) if p.starts_with("/graph-login/") && p.ends_with("/oauth2/v2.0/token") => {
             graph_token(&shared, &body)
         }
@@ -635,7 +690,14 @@ async fn jwks(shared: &Shared) -> Response {
     let (fault, document) = {
         let mut st = lock(shared);
         st.jwks_hits += 1;
-        let keys: Vec<Value> = st.published.iter().map(|k| jwk(*k)).collect();
+        let mut keys: Vec<Value> = st.published.iter().map(|k| jwk(*k)).collect();
+        keys.extend((0..st.jwks_extra).map(|n| {
+            let mut extra = jwk(KeyChoice::Ec);
+            if let Some(map) = extra.as_object_mut() {
+                map.insert("kid".to_owned(), json!(format!("extra-{n}")));
+            }
+            extra
+        }));
         (st.jwks_fault.clone(), json!({ "keys": keys }))
     };
     match fault {
@@ -690,19 +752,24 @@ fn id_token(st: &Idp, grant: &Grant) -> String {
         claims.insert("groups".to_owned(), json!(grant.user.groups));
     }
     claims.extend(grant.user.extra.clone());
-    for (name, value) in &st.mint.claims {
+    compact(&st.mint, claims)
+}
+
+/// The compact JWS of `claims` as `mint` says to sign it, with its claim overrides applied.
+fn compact(mint: &Mint, mut claims: Map<String, Value>) -> String {
+    for (name, value) in &mint.claims {
         match value {
             Some(value) => claims.insert(name.clone(), value.clone()),
             None => claims.remove(name),
         };
     }
     let mut header = Map::new();
-    header.insert("alg".to_owned(), json!(alg_name(st.mint.alg)));
+    header.insert("alg".to_owned(), json!(alg_name(mint.alg)));
     header.insert("typ".to_owned(), json!("JWT"));
-    match &st.mint.kid {
+    match &mint.kid {
         None => {
-            if st.mint.alg != SignAlg::None {
-                header.insert("kid".to_owned(), json!(kid_of(st.mint.key)));
+            if mint.alg != SignAlg::None {
+                header.insert("kid".to_owned(), json!(kid_of(mint.key)));
             }
         }
         Some(Some(kid)) => {
@@ -710,13 +777,13 @@ fn id_token(st: &Idp, grant: &Grant) -> String {
         }
         Some(None) => {}
     }
-    header.extend(st.mint.header.clone());
+    header.extend(mint.header.clone());
     let input = format!(
         "{}.{}",
         b64(Value::Object(header).to_string().as_bytes()),
         b64(Value::Object(claims).to_string().as_bytes())
     );
-    let signature = sign(&st.mint, input.as_bytes());
+    let signature = sign(mint, input.as_bytes());
     format!("{input}.{}", b64(&signature))
 }
 
@@ -848,4 +915,32 @@ fn graph_page(shared: &Shared, headers: &HeaderMap, uri: &Uri) -> Response {
         );
     }
     json_response(200, &body)
+}
+
+async fn introspect(shared: &Shared, headers: &HeaderMap, body: &[u8]) -> Response {
+    let fields = form(body);
+    let basic = basic_credentials(headers);
+    let (fault, reply) = {
+        let mut st = lock(shared);
+        st.introspect_calls.push(IntrospectCall {
+            basic: basic.clone(),
+            form: fields.clone(),
+        });
+        let authenticated = basic.as_ref().is_some_and(|(id, secret)| {
+            *id == st.client.client_id && Some(secret) == st.client.secret.as_ref()
+        });
+        let reply = if authenticated {
+            let found = fields
+                .get("token")
+                .and_then(|token| st.introspections.get(token));
+            json_response(200, found.unwrap_or(&json!({"active": false})))
+        } else {
+            json_response(401, &json!({"error": "invalid_client"}))
+        };
+        (st.introspect_fault.clone(), reply)
+    };
+    match fault {
+        Some(fault) => faulted(&fault, || reply).await,
+        None => reply,
+    }
 }

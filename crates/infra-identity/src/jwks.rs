@@ -18,7 +18,7 @@ use sha2::{Sha256, Sha384, Sha512};
 
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
 const MIN_RSA_BITS: usize = 2048;
-const MAX_KEYS: usize = 32;
+const MAX_KEYS: usize = 50;
 
 /// The signature algorithms an id token may use (design §8.21.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +46,7 @@ impl Algorithm {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Algorithm::Rs256 => "RS256",
             Algorithm::Rs384 => "RS384",
@@ -263,6 +263,20 @@ pub(crate) struct Jws {
     pub(crate) claims: Map<String, Value>,
     signing_input: String,
     signature: Vec<u8>,
+}
+
+/// The payload of a compact JWS as a JSON object, nothing else checked.
+pub(crate) fn unverified_payload(token: &str) -> Option<Map<String, Value>> {
+    if token.len() > MAX_TOKEN_BYTES {
+        return None;
+    }
+    let mut parts = token.split('.');
+    let (Some(_), Some(payload), Some(_), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()
 }
 
 impl Jws {

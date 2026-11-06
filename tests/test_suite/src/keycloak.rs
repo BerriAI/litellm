@@ -276,6 +276,19 @@ impl Realm {
         Ok(())
     }
 
+    /// Sets the lifespan of the realm's access tokens.
+    pub async fn set_access_token_lifespan(&self, lifespan: Duration) -> Result<(), SupportError> {
+        self.admin
+            .call(
+                Method::PUT,
+                &format!("admin/realms/{}", self.name),
+                Some(json!({ "accessTokenLifespan": lifespan.as_secs() })),
+                &[StatusCode::NO_CONTENT],
+            )
+            .await
+            .map(drop)
+    }
+
     pub async fn oidc_client(&self, spec: OidcClientSpec) -> Result<ClientCreds, SupportError> {
         let uuid = self
             .create(

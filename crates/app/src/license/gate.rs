@@ -34,6 +34,22 @@ pub enum RuntimeDecision {
     Block,
 }
 
+/// The runtime side of the gate, which request-path components take instead of a `Gate` with its
+/// repository and id generator types.
+pub trait RuntimeGate: Send + Sync {
+    fn runtime(&self, f: FeatureId, scope_key: &str) -> RuntimeDecision;
+}
+
+impl<R, G> RuntimeGate for Gate<R, G>
+where
+    R: LicenseRepo + 'static,
+    G: IdGen + 'static,
+{
+    fn runtime(&self, f: FeatureId, scope_key: &str) -> RuntimeDecision {
+        Gate::runtime(self, f, scope_key)
+    }
+}
+
 /// The object a gated write touches, for the audit record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatedObject {

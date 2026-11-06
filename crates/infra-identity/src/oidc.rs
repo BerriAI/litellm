@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -27,6 +27,7 @@ use url::Url;
 
 use crate::http_bridge::Bridge;
 use crate::jwks::{Jws, KeySet};
+use crate::jwks_cache::{CachePolicy, JwksCache, KeysError};
 
 const RANDOM_BYTES: usize = 32;
 const MAX_GRAPH_PAGES: usize = 50;
@@ -91,11 +92,6 @@ struct Discovered {
     basic_auth: bool,
 }
 
-struct CachedKeys {
-    keys: KeySet,
-    fetched: Instant,
-}
-
 #[derive(Deserialize)]
 struct DiscoveryDocument {
     issuer: String,
@@ -134,7 +130,7 @@ pub struct OpenIdClient {
     bridge: Bridge,
     settings: OidcSettings,
     discovery: moka::sync::Cache<String, Arc<Discovered>>,
-    keys: moka::sync::Cache<String, Arc<CachedKeys>>,
+    jwks: JwksCache,
 }
 
 fn rejected(check: &str) -> IdpError {
@@ -228,20 +224,25 @@ impl OpenIdClient {
     }
 
     pub fn with_settings(http: HttpClients, settings: OidcSettings) -> OpenIdClient {
+        let bridge = Bridge::new(
+            http,
+            settings.platform_policy.clone(),
+            settings.request_timeout,
+            settings.max_body_bytes,
+        );
         OpenIdClient {
-            bridge: Bridge::new(
-                http,
-                settings.platform_policy.clone(),
-                settings.request_timeout,
-                settings.max_body_bytes,
+            jwks: JwksCache::new(
+                bridge.clone(),
+                CachePolicy {
+                    ttl: settings.jwks_ttl,
+                    max_age: settings.jwks_ttl,
+                    cooldown: settings.jwks_refresh_cooldown,
+                },
             ),
+            bridge,
             discovery: moka::sync::Cache::builder()
                 .max_capacity(CACHE_CAPACITY)
                 .time_to_live(settings.discovery_ttl)
-                .build(),
-            keys: moka::sync::Cache::builder()
-                .max_capacity(CACHE_CAPACITY)
-                .time_to_live(settings.jwks_ttl)
                 .build(),
             settings,
         }
@@ -276,36 +277,15 @@ impl OpenIdClient {
         p: &ProviderRow,
         jwks_uri: &Url,
         jws: &Jws,
-    ) -> Result<Arc<CachedKeys>, IdpError> {
-        let cache_key = format!("{}|{jwks_uri}", p.id);
-        let cached = self.keys.get(&cache_key);
-        if let Some(hit) = cached
-            .as_ref()
-            .filter(|c| c.keys.has_key_for(jws.alg, jws.kid.as_deref()))
-        {
-            return Ok(Arc::clone(hit));
-        }
-        let refreshable = cached
-            .as_ref()
-            .is_none_or(|c| c.fetched.elapsed() >= self.settings.jwks_refresh_cooldown);
-        if !refreshable {
-            return Err(rejected("kid"));
-        }
-        let body = self
-            .bridge
-            .get(p, jwks_uri, None)
+    ) -> Result<Arc<KeySet>, IdpError> {
+        self.jwks
+            .keys_for(p, jwks_uri, jws.alg, jws.kid.as_deref(), Timestamp::now())
             .await
-            .map_err(|e| e.into_idp(IdpError::Jwks))?;
-        let fetched = Arc::new(CachedKeys {
-            keys: KeySet::parse(&body).ok_or(IdpError::Jwks)?,
-            fetched: Instant::now(),
-        });
-        self.keys.insert(cache_key, Arc::clone(&fetched));
-        if fetched.keys.has_key_for(jws.alg, jws.kid.as_deref()) {
-            Ok(fetched)
-        } else {
-            Err(rejected("kid"))
-        }
+            .map_err(|error| match error {
+                KeysError::UnknownKid => rejected("kid"),
+                KeysError::Policy => IdpError::PolicyViolation,
+                KeysError::Unavailable => IdpError::Jwks,
+            })
     }
 
     async fn id_token_claims(
@@ -318,7 +298,7 @@ impl OpenIdClient {
     ) -> Result<Map<String, Value>, IdpError> {
         let jws = Jws::parse(token).map_err(|e| rejected(e.reason()))?;
         let keys = self.keys_for(p, &found.jwks_uri, &jws).await?;
-        jws.verify(&keys.keys).map_err(|e| rejected(e.reason()))?;
+        jws.verify(&keys).map_err(|e| rejected(e.reason()))?;
         self.check_claims(cfg, &jws.claims, nonce)
             .map_err(rejected)?;
         Ok(jws.claims)

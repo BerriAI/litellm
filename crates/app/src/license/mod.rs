@@ -10,6 +10,7 @@ mod service;
 pub use evaluator::{LicenseEvaluator, LicenseHandle, LicenseSummary, LicenseWriter, Published};
 pub use gate::{
     Gate, GateCounters, GatedConfigEntry, GatedConfigSource, GatedObject, RuntimeDecision,
+    RuntimeGate,
 };
 pub use jobs::{LicenseClockTick, LicenseStateRecord, LicenseUsageReconcile};
 pub use service::{ImportReport, ImportStatus, LicenseService, LicenseView};
