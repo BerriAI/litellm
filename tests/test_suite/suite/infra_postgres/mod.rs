@@ -3,6 +3,7 @@ use crate::support::bounded;
 pub(crate) mod billing;
 mod catalog;
 mod credentials;
+mod event_log;
 mod ids;
 mod instances;
 mod jobs;

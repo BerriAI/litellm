@@ -26,7 +26,10 @@ const NEW_TABLES: &[(&str, &[&str])] = &[
             "sequenced_at",
         ],
     ),
-    ("event_log_watermark", &["singleton", "high", "leader_epoch"]),
+    (
+        "event_log_watermark",
+        &["singleton", "high", "leader_epoch"],
+    ),
     ("event_dedup", &["dedup_key", "first_seq", "expires_at"]),
     (
         "event_payloads",
@@ -93,7 +96,13 @@ const NEW_TABLES: &[(&str, &[&str])] = &[
     ),
     (
         "integration_gaps",
-        &["integration_id", "from_seq", "to_seq", "reason", "recorded_at"],
+        &[
+            "integration_id",
+            "from_seq",
+            "to_seq",
+            "reason",
+            "recorded_at",
+        ],
     ),
     (
         "export_runs",
@@ -197,7 +206,14 @@ const NEW_TABLES: &[(&str, &[&str])] = &[
     ),
     (
         "alert_channels",
-        &["id", "kind", "owner_org", "config", "credential_id", "status"],
+        &[
+            "id",
+            "kind",
+            "owner_org",
+            "config",
+            "credential_id",
+            "status",
+        ],
     ),
     (
         "alert_routes",
@@ -215,11 +231,24 @@ const NEW_TABLES: &[(&str, &[&str])] = &[
     ),
     (
         "alert_state",
-        &["alert_type", "dedup_key", "first_sent_at", "last_sent_at", "count"],
+        &[
+            "alert_type",
+            "dedup_key",
+            "first_sent_at",
+            "last_sent_at",
+            "count",
+        ],
     ),
     (
         "alert_silences",
-        &["id", "matcher", "starts_at", "ends_at", "created_by", "reason"],
+        &[
+            "id",
+            "matcher",
+            "starts_at",
+            "ends_at",
+            "created_by",
+            "reason",
+        ],
     ),
     (
         "alert_deliveries",
@@ -366,7 +395,10 @@ async fn p8_tables_exist_with_design_columns() {
     .unwrap();
     let mut actual: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for row in rows {
-        actual.entry(row.table_name).or_default().insert(row.column_name);
+        actual
+            .entry(row.table_name)
+            .or_default()
+            .insert(row.column_name);
     }
     for (table, columns) in NEW_TABLES {
         let expected: BTreeSet<String> = columns.iter().map(|c| (*c).to_owned()).collect();
@@ -374,7 +406,9 @@ async fn p8_tables_exist_with_design_columns() {
     }
     for (table, column) in ADDED_COLUMNS {
         assert!(
-            actual.get(*table).is_some_and(|cols| cols.contains(*column)),
+            actual
+                .get(*table)
+                .is_some_and(|cols| cols.contains(*column)),
             "column {table}.{column}"
         );
     }
@@ -433,9 +467,17 @@ async fn integrations_scope_must_match_its_id_columns() {
     insert_integration(&pool, "team", Some(org), Some(team), None, "t", "paused")
         .await
         .unwrap();
-    insert_integration(&pool, "key", Some(org), Some(team), Some(key), "k", "active")
-        .await
-        .unwrap();
+    insert_integration(
+        &pool,
+        "key",
+        Some(org),
+        Some(team),
+        Some(key),
+        "k",
+        "active",
+    )
+    .await
+    .unwrap();
 
     let bad = [
         ("org", None, None, None),
@@ -607,7 +649,10 @@ async fn event_outbox_accepts_the_p8_kinds_and_rejects_unknown_ones() {
     for kind in ["guardrail_verdict", "alert", "mcp", "usage"] {
         insert_outbox(&pool, kind).await.unwrap();
     }
-    assert_eq!(violation(insert_outbox(&pool, "x").await).await, CHECK_VIOLATION);
+    assert_eq!(
+        violation(insert_outbox(&pool, "x").await).await,
+        CHECK_VIOLATION
+    );
 }
 
 #[tokio::test]
@@ -675,7 +720,11 @@ async fn day_partition_functions_manage_event_log_and_payloads() {
         .unwrap();
         assert_eq!(dropped, Some(2), "{parent}");
         let left = day_partitions(&pool, parent).await;
-        assert_eq!(left.len(), 3, "{parent}: two newer days and the default remain");
+        assert_eq!(
+            left.len(),
+            3,
+            "{parent}: two newer days and the default remain"
+        );
         assert!(left.contains(&default));
     }
 }

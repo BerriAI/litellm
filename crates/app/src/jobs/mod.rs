@@ -180,7 +180,8 @@ mod partitions;
 
 pub use archive::{BillingArchive, DEFAULT_ARCHIVE_BATCH, fence_age};
 pub use partitions::{
-    DEFAULT_AHEAD_MONTHS, DEFAULT_MONTH_MARGIN, DEFAULT_RETENTION_MONTHS, PartitionMaintenance,
+    DAY_PARTITIONS_AHEAD, DEFAULT_AHEAD_MONTHS, DEFAULT_MONTH_MARGIN, DEFAULT_RETENTION_MONTHS,
+    PartitionMaintenance,
 };
 
 mod backfill;

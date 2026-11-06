@@ -211,3 +211,33 @@ async fn archive_partitions_use_date_bounds() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn day_partitioned_tables_follow_the_day_granularity() {
+    bounded(async {
+        let db = TestDb::fresh("partitions_day_tables").unwrap();
+        let pool = db.pool().await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let today = Timestamp::now().to_zoned(TimeZone::UTC).date();
+        for t in [PartitionedTable::EventLog, PartitionedTable::EventPayloads] {
+            assert_eq!(ensure(&mut conn, t, 3).await.unwrap(), 4, "{}", t.name());
+            assert_eq!(ensure(&mut conn, t, 3).await.unwrap(), 0, "{}", t.name());
+            let mut expected: Vec<String> = (0..4)
+                .map(|i| format!("{}_p{}", t.name(), (today + i.days()).strftime("%Y%m%d")))
+                .collect();
+            expected.push(format!("{}_default", t.name()));
+            expected.sort();
+            assert_eq!(partitions(&pool, t).await, expected);
+            assert_eq!(default_rows(&mut conn, t).await.unwrap(), 0);
+
+            let cutoff = utc_midnight(today + 2.days());
+            assert_eq!(drop_before(&mut conn, t, cutoff).await.unwrap(), 2);
+            assert_eq!(
+                partitions(&pool, t).await.len(),
+                3,
+                "two days and the default remain"
+            );
+        }
+    })
+    .await;
+}
