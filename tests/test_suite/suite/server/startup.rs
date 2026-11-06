@@ -9,7 +9,7 @@ use super::{
     Fixture, STARTUP, STARTUP_STEPS, instance_id, is_step, readiness, set, str_field, unset,
 };
 
-fn startup_steps(server: &ServerProcess) -> Vec<String> {
+pub(super) fn startup_steps(server: &ServerProcess) -> Vec<String> {
     server
         .log_lines()
         .iter()

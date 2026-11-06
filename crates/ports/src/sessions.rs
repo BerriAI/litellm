@@ -112,6 +112,7 @@ pub enum FlowKind {
     Oidc,
     SamlRequest,
     LoginCode,
+    OidcDebug,
 }
 
 pub trait FlowStore: Send + Sync {

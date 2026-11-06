@@ -214,6 +214,26 @@ impl<R: IdentityRepo> IdentityDirectory<R> {
         Arc::clone(&self.inner.current.load().settings)
     }
 
+    /// The request headers the trusted proxy provider reads (its user, team and email headers);
+    /// none without one.
+    pub fn identity_header_names(&self) -> Vec<String> {
+        match self.trusted_header().as_deref().map(|p| &p.config) {
+            Some(ProviderConfig::Oauth2Proxy(cfg)) => std::iter::once(cfg.user_id_header.clone())
+                .chain(cfg.team_header.clone())
+                .chain(cfg.email_header.clone())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The request headers the custom authentication webhook may receive; none without one.
+    pub fn webhook_header_names(&self) -> Vec<String> {
+        match self.webhook().as_deref().map(|p| &p.config) {
+            Some(ProviderConfig::AuthWebhook(cfg)) => cfg.header_allowlist.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     /// `None` when the organization is unknown to the directory, which callers treat as a
     /// missing policy and fail closed (E-T5-2).
     pub fn org_policy(&self, org: OrgId) -> Option<OrgAuthPolicy> {

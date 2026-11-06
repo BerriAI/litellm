@@ -23,6 +23,7 @@ use litellm_domain::ids::{
     ApiKeyId, CredentialId, IdentityProviderId, LicenseId, OrgId, TeamId, UserId,
 };
 use litellm_domain::license::feature::FeatureId;
+use litellm_infra_identity::saml::BergshamraSamlVerifier;
 use litellm_infra_license::Ed25519Verifier;
 use litellm_infra_postgres::catalog::PgCatalogStore;
 use litellm_infra_postgres::identity::PgIdentityRepo;
@@ -45,6 +46,7 @@ use ulid::Ulid;
 
 use crate::app::tenancy::{at, session};
 use crate::support::bounded;
+use crate::support::saml_idp::{IDP_ENTITY, IdpKey, expired_key, metadata_xml, rsa_key, soon_key};
 
 const DAY: SignedDuration = SignedDuration::from_hours(24);
 const POLL_DEADLINE: Duration = Duration::from_secs(20);
@@ -106,7 +108,13 @@ pub(in crate::app) async fn setup(case: &str) -> Env {
     );
     let gate = Gate::new(handle.clone(), license_repo, UlidGen, counters);
     let repo = PgIdentityRepo::new(&pools);
-    let admin = ProviderAdmin::new(repo.clone(), gate, handle.clone(), UlidGen);
+    let admin = ProviderAdmin::new(
+        repo.clone(),
+        gate,
+        handle.clone(),
+        UlidGen,
+        Arc::new(BergshamraSamlVerifier::new()),
+    );
     Env {
         db,
         pool,
@@ -270,11 +278,15 @@ fn oidc_config() -> Value {
     })
 }
 
-fn saml_config() -> Value {
+fn saml_config_pinning(keys: &[&IdpKey]) -> Value {
     json!({
-        "idp_metadata_xml": "<EntityDescriptor/>", "idp_entity_id": "https://idp.example.test",
+        "idp_metadata_xml": metadata_xml(keys), "idp_entity_id": IDP_ENTITY,
         "sp_entity_id": "https://sp.example.test",
     })
+}
+
+fn saml_config() -> Value {
+    saml_config_pinning(&[rsa_key()])
 }
 
 fn jwt_config(audience: &str) -> Value {
@@ -1418,6 +1430,174 @@ async fn enabling_a_provider_revalidates_its_stored_config() {
             Ok(3)
         );
         assert!(!env.admin.get(&env.root, provider).await.unwrap().enabled);
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn saml_provider_writes_refuse_an_expired_signing_certificate() {
+    bounded(async {
+        let env = setup("identity_providers_saml_expired_cert").await;
+        env.grant(&["saml_sso"]).await;
+
+        let refused = env
+            .admin
+            .create(
+                &env.root,
+                draft(
+                    None,
+                    "expired",
+                    ProviderKind::Saml,
+                    saml_config_pinning(&[expired_key()]),
+                ),
+                &idem(),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(IdentityError::Validation(_))),
+            "an ended certificate is refused at creation: {refused:?}"
+        );
+        assert_eq!(env.count("providers").await, 0);
+
+        let both = env
+            .admin
+            .create(
+                &env.root,
+                draft(
+                    None,
+                    "one-ended",
+                    ProviderKind::Saml,
+                    saml_config_pinning(&[rsa_key(), expired_key()]),
+                ),
+                &idem(),
+            )
+            .await;
+        assert!(
+            matches!(both, Err(IdentityError::Validation(_))),
+            "one ended certificate among live ones is refused too: {both:?}"
+        );
+
+        let ending = create(
+            &env,
+            draft(
+                None,
+                "ending",
+                ProviderKind::Saml,
+                saml_config_pinning(&[soon_key()]),
+            ),
+        )
+        .await;
+        let healthy = create(&env, saml(None, "healthy")).await;
+        assert_eq!(env.count("providers").await, 2);
+
+        let swap_in_expired = ProviderPatch {
+            config: Some(saml_config_pinning(&[expired_key()])),
+            ..ProviderPatch::default()
+        };
+        let updated = env
+            .admin
+            .update(&env.root, healthy, 1, swap_in_expired)
+            .await;
+        assert!(
+            matches!(updated, Err(IdentityError::Validation(_))),
+            "an update that stores an ended certificate is refused: {updated:?}"
+        );
+        assert_eq!(
+            env.admin.get(&env.root, healthy).await.unwrap().version,
+            1,
+            "a refused update changes nothing"
+        );
+
+        let disable = ProviderPatch {
+            enabled: Some(false),
+            ..ProviderPatch::default()
+        };
+        assert_eq!(env.admin.update(&env.root, ending, 1, disable).await, Ok(2));
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn enabling_a_saml_provider_rechecks_its_stored_certificate() {
+    bounded(async {
+        let env = setup("identity_providers_saml_enable_recheck").await;
+        env.grant(&["saml_sso"]).await;
+        let provider = create(&env, saml(None, "will-expire")).await;
+        let disable = ProviderPatch {
+            enabled: Some(false),
+            ..ProviderPatch::default()
+        };
+        assert_eq!(
+            env.admin.update(&env.root, provider, 1, disable).await,
+            Ok(2)
+        );
+        sqlx::query!(
+            "UPDATE identity_providers SET config = $2 WHERE id = $1",
+            to_uuid(provider.ulid()),
+            saml_config_pinning(&[expired_key()])
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+        let enable = ProviderPatch {
+            enabled: Some(true),
+            ..ProviderPatch::default()
+        };
+        assert!(matches!(
+            env.admin.update(&env.root, provider, 2, enable).await,
+            Err(IdentityError::Validation(_))
+        ));
+        env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn directory_names_the_headers_the_authentication_methods_read() {
+    bounded(async {
+        let env = setup("identity_providers_header_names").await;
+        let empty = IdentityDirectory::load(env.repo.clone()).await.unwrap();
+        assert!(empty.identity_header_names().is_empty());
+        assert!(empty.webhook_header_names().is_empty());
+
+        create(
+            &env,
+            draft(
+                None,
+                "proxy",
+                ProviderKind::Oauth2Proxy,
+                json!({
+                    "user_id_header": "X-Forwarded-User",
+                    "email_header": "X-Forwarded-Email",
+                    "team_header": "X-Forwarded-Team",
+                }),
+            ),
+        )
+        .await;
+        create(
+            &env,
+            draft(
+                None,
+                "hook",
+                ProviderKind::CustomAuthWebhook,
+                json!({
+                    "url": "https://hook.example.test/auth", "timeout_ms": 2000,
+                    "mode": "exclusive", "header_allowlist": ["X-Tenant"],
+                }),
+            ),
+        )
+        .await;
+        let directory = IdentityDirectory::load(env.repo.clone()).await.unwrap();
+        let mut identity = directory.identity_header_names();
+        identity.sort();
+        assert_eq!(
+            identity,
+            ["X-Forwarded-Email", "X-Forwarded-Team", "X-Forwarded-User"]
+        );
+        assert_eq!(directory.webhook_header_names(), ["X-Tenant"]);
         env.close().await;
     })
     .await;

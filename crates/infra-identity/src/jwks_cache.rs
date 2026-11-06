@@ -120,6 +120,28 @@ impl JwksCache {
         }
     }
 
+    /// Fetches the provider's key set now, whatever the copy's age and the cooldown, and keeps it.
+    pub(crate) async fn refresh(
+        &self,
+        p: &ProviderRow,
+        jwks_uri: &Url,
+        now: Timestamp,
+    ) -> Result<(), KeysError> {
+        let slot = self.slots.get_with(format!("{}|{jwks_uri}", p.id), || {
+            Arc::new(tokio::sync::Mutex::new(Slot::default()))
+        });
+        let mut slot = slot.lock().await;
+        slot.last_attempt = Some(now);
+        match self.fetch(p, jwks_uri).await {
+            Ok(keys) => {
+                slot.copy = Some((keys, now));
+                Ok(())
+            }
+            Err(BridgeError::Policy) => Err(KeysError::Policy),
+            Err(BridgeError::Failed) => Err(KeysError::Unavailable),
+        }
+    }
+
     async fn fetch(&self, p: &ProviderRow, jwks_uri: &Url) -> Result<Arc<KeySet>, BridgeError> {
         let body = self
             .bridge

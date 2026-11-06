@@ -3,6 +3,7 @@
 
 pub mod api_auth;
 pub mod bearer;
+pub mod diagnostics;
 pub mod directory;
 pub mod domains;
 pub mod local;

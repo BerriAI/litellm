@@ -367,6 +367,31 @@ async fn oidc_callback_never_redirects_off_origin() {
 
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
+async fn a_login_that_names_no_path_ends_at_the_configured_default() {
+    bounded(async {
+        let base = Base::new("http_oidc_default_return").await;
+        let idp = oidc_idp().await;
+        let provider = IdentityProviderId::new(Ulid::new());
+        base.provider(provider, None, ProviderKind::Oidc, oidc_config(&idp))
+            .await;
+        let app = router(AuthV1State {
+            sso: base.sso_returning_to(None, Some("/ui")),
+            local: base.local_login(),
+            sessions: std::sync::Arc::clone(&base.sessions),
+            edge: edge(&[], true, None),
+        });
+        let alice = FakeUser::new("sub-alice", "alice@example.test");
+
+        let unnamed = oidc_round_trip(&app, &idp, provider, None, &alice).await;
+        assert_eq!(header(&unnamed, "location").as_deref(), Some("/ui"));
+        let named = oidc_round_trip(&app, &idp, provider, Some("/ui/keys"), &alice).await;
+        assert_eq!(header(&named, "location").as_deref(), Some("/ui/keys"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
 async fn oidc_callback_without_the_binding_of_this_browser_ends_at_the_login_page() {
     bounded(async {
         let base = Base::new("http_oidc_binding").await;

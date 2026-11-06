@@ -8,7 +8,9 @@
 
 use std::collections::BTreeSet;
 use std::future::Future;
+use std::sync::Arc;
 
+use jiff::Timestamp;
 use litellm_domain::authz::{
     Action, AdminResource, Caller, Decision, Role, Target, authorize, owner_reach,
 };
@@ -29,7 +31,9 @@ use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::{Entitlement, GatedConfig, entitled};
 use litellm_ports::clock::IdGen;
 use litellm_ports::idempotency::{IdempotencyKey, principal_id};
-use litellm_ports::identity::{IdentityRepo, IdentityRepoError, NewProvider, scope_of};
+use litellm_ports::identity::{
+    IdentityRepo, IdentityRepoError, NewProvider, SamlVerifier, scope_of,
+};
 pub use litellm_ports::identity::{
     JwtKeyMappingPatch, JwtKeyMappingRow, MappingRow, ProviderDraft, ProviderPatch, ProviderRow,
 };
@@ -134,6 +138,7 @@ pub struct ProviderAdmin<R, L, G> {
     gate: Gate<L, G>,
     license: LicenseHandle,
     ids: G,
+    saml: Arc<dyn SamlVerifier>,
 }
 
 impl<R, L, G> ProviderAdmin<R, L, G>
@@ -142,12 +147,21 @@ where
     L: LicenseRepo + 'static,
     G: IdGen + 'static,
 {
-    pub fn new(repo: R, gate: Gate<L, G>, license: LicenseHandle, ids: G) -> Self {
+    /// `saml` judges the signing certificates of a SAML provider's metadata at every write that
+    /// stores or enables its configuration.
+    pub fn new(
+        repo: R,
+        gate: Gate<L, G>,
+        license: LicenseHandle,
+        ids: G,
+        saml: Arc<dyn SamlVerifier>,
+    ) -> Self {
         Self {
             repo,
             gate,
             license,
             ids,
+            saml,
         }
     }
 
@@ -169,6 +183,7 @@ where
         let config = validate_config(draft.kind, scope, &draft.config)?;
         self.check_teams(&config, scope).await?;
         let id = IdentityProviderId::new(self.ids.ulid());
+        self.check_idp_metadata(id, &config)?;
         let after = idp_gate(draft.enabled, BTreeSet::new(), draft.max_role);
         self.gate_provider(actor, draft.kind, draft.owner_org, id, None, Some(&after))
             .await?;
@@ -227,6 +242,7 @@ where
         if let Some(json) = patch.config.as_ref().or(enabling) {
             let config = validate_config(row.kind, scope, json)?;
             self.check_teams(&config, scope).await?;
+            self.check_idp_metadata(id, &config)?;
         }
         let mappings = self.mapping_ids(id).await?;
         let before = idp_gate(row.enabled, mappings.clone(), row.max_role);
@@ -815,6 +831,34 @@ where
             owner_reach: Some(owner_reach(&mapped.held, mapped.org)),
             ..Target::default()
         })
+    }
+
+    /// Refuses a SAML provider whose metadata pins an expired signing certificate or cannot be read,
+    /// and warns while one ends within 30 days. Verification never consults certificate dates, so
+    /// this write-time check is where an ended certificate is caught (E-T21-5).
+    fn check_idp_metadata(
+        &self,
+        id: IdentityProviderId,
+        config: &ProviderConfig,
+    ) -> Result<(), IdentityError> {
+        let ProviderConfig::Saml(saml) = config else {
+            return Ok(());
+        };
+        let status = self
+            .saml
+            .check_idp_metadata(saml, Timestamp::now())
+            .map_err(|rejection| {
+                IdentityError::Validation(format!("the SAML metadata is unusable: {rejection}"))
+            })?;
+        if status.expired {
+            return Err(IdentityError::Validation(
+                "the SAML metadata pins an expired signing certificate".to_owned(),
+            ));
+        }
+        if status.expires_within_30_days {
+            tracing::warn!(event = "saml_idp_certificate_ending", provider = %id, expired = false);
+        }
+        Ok(())
     }
 
     /// Runs the license gate for every feature the provider's kind and scope need.

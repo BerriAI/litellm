@@ -1687,3 +1687,30 @@ pub trait SamlCredentials: Send + Sync {
         p: &ProviderRow,
     ) -> impl Future<Output = Result<Option<SpKeys>, IdpError>> + Send;
 }
+
+/// Fetches an OIDC provider's discovery document and JWK Set on demand, past every cache and
+/// cooldown (design §8.21.14 `test` and `jwks/refresh`). Failures name the step, never a URL or body.
+pub trait OidcProbe: Send + Sync {
+    /// Reads the discovery document again and keeps it as the cached copy.
+    fn probe_discovery(
+        &self,
+        p: &ProviderRow,
+        cfg: &OidcConfig,
+    ) -> impl Future<Output = Result<(), IdpError>> + Send;
+
+    /// Fetches the JWK Set named by the discovery document again and keeps it as the cached copy.
+    fn refresh_jwks(
+        &self,
+        p: &ProviderRow,
+        cfg: &OidcConfig,
+    ) -> impl Future<Output = Result<(), IdpError>> + Send;
+}
+
+/// The same for the JWK Set of an API JWT provider.
+pub trait JwtProbe: Send + Sync {
+    fn refresh_jwks(
+        &self,
+        p: &ProviderRow,
+        cfg: &JwtConfig,
+    ) -> impl Future<Output = Result<(), IdpError>> + Send;
+}

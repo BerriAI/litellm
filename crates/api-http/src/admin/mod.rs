@@ -10,6 +10,7 @@
 //! `{"error": {"code", "message", "details"}}`.
 
 pub mod bootstrap;
+pub mod diagnostics;
 pub mod error;
 pub mod extract;
 pub mod identity;
@@ -24,6 +25,7 @@ use axum::Router;
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use litellm_app::auth::bootstrap::BootstrapFlows;
+use litellm_app::identity::diagnostics::DiagnosticsFlows;
 use litellm_app::identity::domains::{EmailDomainFlows, IdentityLinkFlows};
 use litellm_app::identity::local::LocalFlows;
 use litellm_app::identity::onboarding::InvitationAdminFlows;
@@ -36,9 +38,10 @@ use serde_json::Value;
 use crate::session::{PublicEdge, json_reply};
 use error::AdminError;
 use extract::AdminAuthority;
+pub use invitations::InvitationCreation;
 
 /// The services behind `/admin/v1`.
-pub struct AdminState<Au, B, L, P, Sc, D, I, Se, In, Lo> {
+pub struct AdminState<Au, B, L, P, Sc, D, I, Se, In, Lo, Dg> {
     pub auth: Au,
     pub bootstrap: Arc<B>,
     pub license: Arc<L>,
@@ -49,12 +52,14 @@ pub struct AdminState<Au, B, L, P, Sc, D, I, Se, In, Lo> {
     pub sessions: Arc<Se>,
     pub invitations: Arc<In>,
     pub local: Arc<Lo>,
+    pub diagnostics: Arc<Dg>,
+    pub invitation_creation: InvitationCreation,
     pub edge: PublicEdge,
 }
 
 /// The management routes of this phase; later phases `merge` their own resources into it.
-pub fn router<Au, B, L, P, Sc, D, I, Se, In, Lo>(
-    state: AdminState<Au, B, L, P, Sc, D, I, Se, In, Lo>,
+pub fn router<Au, B, L, P, Sc, D, I, Se, In, Lo, Dg>(
+    state: AdminState<Au, B, L, P, Sc, D, I, Se, In, Lo, Dg>,
 ) -> Router
 where
     Au: AdminAuthority,
@@ -67,6 +72,7 @@ where
     Se: SessionAdminFlows,
     In: InvitationAdminFlows,
     Lo: LocalFlows,
+    Dg: DiagnosticsFlows,
 {
     let AdminState {
         auth,
@@ -79,6 +85,8 @@ where
         sessions,
         invitations,
         local,
+        diagnostics,
+        invitation_creation,
         edge,
     } = state;
     bootstrap::router(bootstrap, edge.clone())
@@ -104,8 +112,14 @@ where
             sessions,
             edge.clone(),
         ))
-        .merge(invitations::router(auth.clone(), invitations, edge.clone()))
-        .merge(me::router(auth, local, edge))
+        .merge(invitations::router(
+            auth.clone(),
+            invitations,
+            edge.clone(),
+            invitation_creation,
+        ))
+        .merge(me::router(auth.clone(), local, edge.clone()))
+        .merge(diagnostics::router(auth, diagnostics, edge))
 }
 
 /// An id taken from a path: one that does not parse names nothing, so it is not found.
