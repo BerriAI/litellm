@@ -515,6 +515,7 @@ impl Rig {
 
     /// As [`Rig::open_tuned`], with the registry built from `prometheus` and, when
     /// `whitelist_caller`, the caller's organization on the metrics whitelist.
+    #[allow(clippy::too_many_arguments)] // the rig's knobs, kept apart rather than boxed
     pub(in crate::app) async fn open_configured(
         case: &str,
         setup: Setup,
