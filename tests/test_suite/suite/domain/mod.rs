@@ -1,4 +1,5 @@
 mod admission;
+mod alerting;
 mod authz;
 mod authz_identity;
 mod billing;
