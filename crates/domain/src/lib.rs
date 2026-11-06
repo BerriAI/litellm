@@ -44,6 +44,7 @@ pub mod money;
 pub mod net;
 pub mod ratelimit;
 pub mod resource;
+pub mod responses;
 pub mod router;
 pub mod scope;
 pub mod secret_ref;

@@ -22,6 +22,7 @@ pub mod ops;
 pub mod partitions;
 pub mod plugin;
 pub mod provider;
+pub mod responses;
 pub mod secrets;
 pub mod session;
 pub mod telemetry;
