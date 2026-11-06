@@ -52,6 +52,8 @@ fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+type Check = fn(&AppError) -> bool;
+
 fn is_invalid(error: &AppError) -> bool {
     matches!(error, AppError::InvalidRequest { .. })
 }
@@ -83,9 +85,6 @@ fn connection_lost() -> UpstreamError {
 
 struct Stored {
     deployment: DeploymentId,
-    reference: String,
-    filename: Option<String>,
-    content_type: Option<String>,
     bytes: Vec<u8>,
 }
 
@@ -176,9 +175,6 @@ impl FilesProvider for UploadFiles {
             locked(&self.contents).insert(reference.clone(), bytes.clone());
             locked(&self.stored).push(Stored {
                 deployment,
-                reference: reference.clone(),
-                filename: part.filename.clone(),
-                content_type: part.content_type.clone(),
                 bytes: bytes.clone(),
             });
             Ok(Created {
@@ -733,7 +729,7 @@ async fn batch_rules_refuse_the_file_and_leave_nothing_behind() {
         let owner = f.w.owner().await;
         let good = |n: usize| batch_line(&format!("c{n}"), MODEL);
         let many: Vec<String> = (0..50_001).map(good).collect();
-        let cases: Vec<(&str, Vec<String>, fn(&AppError) -> bool)> = vec![
+        let cases: Vec<(&str, Vec<String>, Check)> = vec![
             (
                 "duplicate custom_id",
                 vec![good(1), good(1)],
@@ -793,7 +789,7 @@ async fn names_types_and_purposes_are_refused_before_anything_is_stored() {
         let f = F::open("files_refusals", 2, FilesConfig::default()).await;
         let owner = f.w.owner().await;
         let content = b"data".as_slice();
-        let cases: Vec<(&str, Vec<u8>, fn(&AppError) -> bool)> = vec![
+        let cases: Vec<(&str, Vec<u8>, Check)> = vec![
             (
                 "traversal in the name",
                 upload_body("assistants", "../../etc/passwd.txt", "text/plain", content),
@@ -971,7 +967,7 @@ async fn a_trailing_part_after_the_file_removes_the_file_again() {
         let f = F::open("files_trailing", 2, FilesConfig::default()).await;
         let owner = f.w.owner().await;
         let mut raw = text_file(b"abc");
-        let end = format!("--X-FILES-BOUNDARY--\r\n").len();
+        let end = "--X-FILES-BOUNDARY--\r\n".len();
         raw.truncate(raw.len() - end);
         raw.extend_from_slice(
             b"--X-FILES-BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"b.txt\"\r\nContent-Type: text/plain\r\n\r\nzzz\r\n--X-FILES-BOUNDARY--\r\n",
@@ -1266,7 +1262,7 @@ async fn every_entry_that_accepts_file_bytes_enforces_the_ownership_gate() {
 #[serial_test::serial(pg_heavy)]
 async fn the_storage_meter_counts_by_owner_and_gives_deletions_back() {
     bounded(async {
-        let mut f = F::open("files_meter", 1, small(3_000)).await;
+        let f = F::open("files_meter", 1, small(3_000)).await;
         let owner = f.w.owner().await;
         let peer = f.w.peer().await;
         let content = vec![b'a'; 1_000];
