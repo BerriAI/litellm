@@ -24,6 +24,7 @@ litellm-infra-catalog.workspace = true
 litellm-infra-providers-anthropic.workspace = true
 litellm-infra-providers-compat.workspace = true
 litellm-infra-providers-native.workspace = true
+litellm-infra-providers-openai.workspace = true
 litellm-infra-http.workspace = true
 litellm-infra-secrets.workspace = true
 litellm-infra-redis.workspace = true

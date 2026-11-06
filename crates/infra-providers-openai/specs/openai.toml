@@ -1,0 +1,196 @@
+# OpenAI (design section 7.3.8 row 1, cost-bound matrix rows "openai . chat / resp / tc / emb",
+# evidence O1 to O11 of the matrix, checked 2026-11-02; O1 = chat create reference, O2 = responses
+# create reference, O3 = completions create reference, O4 = embeddings create reference).
+schema_version = 1
+id = "openai"
+display_name = "OpenAI"
+family = "compat_quirks"
+quirks = "openai"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://api.openai.com/v1"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+responses = "/responses"
+text_completion = "/completions"
+embeddings = "/embeddings"
+models = "/models"
+
+[auth]
+kind = "header"
+header = "Authorization"
+format = "Bearer {key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "stream_options"
+
+[protocols.responses]
+stream = true
+
+[protocols.text_completion]
+stream = true
+stream_usage = "stream_options"
+
+[protocols.embeddings]
+dimensions = true
+encoding_formats = ["float", "base64"]
+
+[[protocols.model_rules]]
+match = "gpt-*"
+endpoints = ["chat", "responses"]
+
+[[protocols.model_rules]]
+match = "o[0-9]*"
+endpoints = ["chat", "responses"]
+
+[[protocols.model_rules]]
+match = "chatgpt-*"
+endpoints = ["chat", "responses"]
+
+[[protocols.model_rules]]
+match = "*embedding*"
+endpoints = ["embeddings"]
+
+[[protocols.model_rules]]
+match = "gpt-3.5-turbo-instruct*"
+endpoints = ["text_completion"]
+
+[[protocols.model_rules]]
+match = "davinci-002"
+endpoints = ["text_completion"]
+
+[[protocols.model_rules]]
+match = "babbage-002"
+endpoints = ["text_completion"]
+
+# `store` and `metadata` are not offered on chat: the gateway never lets the upstream keep a
+# completion (design 8.15). Audio output has no cost-bound row in the matrix.
+[params.chat]
+output_cap = "max_completion_tokens"
+supported = [
+  "max_completion_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools",
+  "tool_choice", "parallel_tool_calls", "response_format", "seed", "user", "logprobs", "top_logprobs",
+  "logit_bias", "presence_penalty", "frequency_penalty", "reasoning_effort", "service_tier",
+  "prediction", "web_search_options", "verbosity", "prompt_cache_key", "safety_identifier",
+]
+renames = { max_tokens = "max_completion_tokens" }
+
+# o-series (reference `o_series_transformation.py`): no sampling penalties, top_p or logprobs.
+[[params.chat.model_rules]]
+match = "o[0-9]*"
+remove = ["logprobs", "top_logprobs", "top_p", "presence_penalty", "frequency_penalty"]
+
+# o1-mini and o1-preview take no tools, tool choice or response format.
+[[params.chat.model_rules]]
+match = "o1-mini*"
+remove = ["tools", "tool_choice", "parallel_tool_calls", "response_format", "reasoning_effort"]
+
+[[params.chat.model_rules]]
+match = "o1-preview*"
+remove = ["tools", "tool_choice", "parallel_tool_calls", "response_format", "reasoning_effort"]
+
+# gpt-5 (reference `gpt_reasoning_transformation.py`): sampling params and logprobs are refused
+# unless reasoning_effort is "none", which only gpt-5.1 and later accept; the hook enforces that
+# case. gpt-5 itself never takes them.
+[[params.chat.model_rules]]
+match = "gpt-5*"
+remove = [
+  "presence_penalty", "frequency_penalty", "stop", "logit_bias", "prediction", "web_search_options",
+]
+
+[[params.chat.model_rules]]
+match = "gpt-5"
+remove = ["logprobs", "top_logprobs", "top_p"]
+
+[[params.chat.model_rules]]
+match = "gpt-5-*"
+remove = ["logprobs", "top_logprobs", "top_p"]
+
+[[params.chat.model_rules]]
+match = "gpt-6*"
+remove = [
+  "presence_penalty", "frequency_penalty", "stop", "logit_bias", "prediction", "web_search_options",
+]
+
+# gpt-5-chat is not a reasoning model.
+[[params.chat.model_rules]]
+match = "gpt-5-chat*"
+add = [
+  "presence_penalty", "frequency_penalty", "stop", "logit_bias", "prediction", "web_search_options",
+  "logprobs", "top_logprobs", "top_p",
+]
+
+# Search models take a small fixed set.
+[[params.chat.model_rules]]
+match = "gpt-5*search*"
+remove = [
+  "temperature", "top_p", "tools", "tool_choice", "parallel_tool_calls", "seed",
+  "reasoning_effort", "logprobs", "top_logprobs", "prediction", "logit_bias", "presence_penalty",
+  "frequency_penalty", "stop",
+]
+add = ["web_search_options"]
+
+[params.responses]
+output_cap = "max_output_tokens"
+supported = [
+  "max_output_tokens", "max_tool_calls", "instructions", "previous_response_id", "tools",
+  "tool_choice", "parallel_tool_calls", "temperature", "top_p", "stream", "store", "reasoning", "text",
+  "include", "truncation", "user", "service_tier", "prompt_cache_key", "safety_identifier",
+]
+
+[params.text_completion]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stream", "stream_options", "logprobs", "echo", "stop",
+  "presence_penalty", "frequency_penalty", "best_of", "logit_bias", "seed", "user", "suffix",
+]
+
+[params.embeddings]
+supported = ["encoding_format", "dimensions", "user"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[[errors.rules]]
+status = 400
+body_contains = "context_length_exceeded"
+class = "ContextWindow"
+
+[[errors.rules]]
+status = 429
+body_contains = "insufficient_quota"
+class = "PaymentRequired"
+
+# O8 lists the rejection reasons only, no statement that a rejected request is not billed.
+[settlement]
+proven_zero = [400, 401, 403, 404, 429]
+
+# O1 and O2: both caps include reasoning tokens and are enforced. Images: the largest per-image
+# figure of the matrix (patch family, original detail 10,000 patches x 2.46) bounds every family.
+# Files, server tools and tool schema overhead have no bound in the matrix (O6, O7, O10).
+[cost_bound]
+input = "tokenizer:o200k_base"
+output_cap_enforced = true
+default_output_cap = "catalog"
+image_input = "per_image_tokens:24600"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = true
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+vision = true
+tools = true
+reasoning = true
+prompt_caching = true
+
+[model_listing]
+kind = "openai_models"

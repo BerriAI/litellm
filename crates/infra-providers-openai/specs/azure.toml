@@ -1,0 +1,149 @@
+# Azure OpenAI (design section 7.3.8 row 2, cost-bound matrix row "azure . chat / resp / tc / emb",
+# evidence Z1 = https://learn.microsoft.com/en-us/rest/api/microsoft-foundry/azureopenai/chat,
+# Z2 = https://learn.microsoft.com/en-us/azure/ai-foundry/openai/concepts/content-filter, checked
+# 2026-11-02). The base URL is the resource endpoint, set on every deployment. The deployment URL
+# and `api-version` are composed by the adapter.
+schema_version = 1
+id = "azure"
+display_name = "Azure OpenAI"
+family = "compat_quirks"
+quirks = "azure"
+trust = "builtin"
+
+[endpoint]
+base_url = "https://resource-name.openai.azure.com"
+base_url_override = "deployment"
+
+[endpoint.paths]
+chat = "/chat/completions"
+responses = "/responses"
+text_completion = "/completions"
+embeddings = "/embeddings"
+models = "/models"
+
+[auth]
+kind = "header"
+header = "api-key"
+format = "{key}"
+
+[protocols.chat]
+stream = true
+stream_usage = "stream_options"
+
+[protocols.responses]
+stream = true
+
+[protocols.text_completion]
+stream = true
+stream_usage = "stream_options"
+
+[protocols.embeddings]
+dimensions = true
+encoding_formats = ["float", "base64"]
+
+[params.chat]
+output_cap = "max_completion_tokens"
+supported = [
+  "max_completion_tokens", "temperature", "top_p", "n", "stop", "stream", "stream_options", "tools",
+  "tool_choice", "parallel_tool_calls", "response_format", "seed", "user", "logprobs", "top_logprobs",
+  "logit_bias", "presence_penalty", "frequency_penalty", "reasoning_effort", "prediction",
+  "verbosity",
+]
+renames = { max_tokens = "max_completion_tokens" }
+
+[[params.chat.model_rules]]
+match = "o[0-9]*"
+remove = ["logprobs", "top_logprobs", "top_p", "presence_penalty", "frequency_penalty"]
+
+[[params.chat.model_rules]]
+match = "o1-mini*"
+remove = ["tools", "tool_choice", "parallel_tool_calls", "response_format", "reasoning_effort"]
+
+[[params.chat.model_rules]]
+match = "o1-preview*"
+remove = ["tools", "tool_choice", "parallel_tool_calls", "response_format", "reasoning_effort"]
+
+[[params.chat.model_rules]]
+match = "gpt-5*"
+remove = ["presence_penalty", "frequency_penalty", "stop", "logit_bias", "prediction"]
+
+[[params.chat.model_rules]]
+match = "gpt-5"
+remove = ["logprobs", "top_logprobs", "top_p"]
+
+[[params.chat.model_rules]]
+match = "gpt-5-*"
+remove = ["logprobs", "top_logprobs", "top_p"]
+
+[[params.chat.model_rules]]
+match = "gpt-6*"
+remove = ["presence_penalty", "frequency_penalty", "stop", "logit_bias", "prediction"]
+
+[[params.chat.model_rules]]
+match = "gpt-5-chat*"
+add = [
+  "presence_penalty", "frequency_penalty", "stop", "logit_bias", "prediction", "logprobs",
+  "top_logprobs", "top_p",
+]
+
+[params.responses]
+output_cap = "max_output_tokens"
+supported = [
+  "max_output_tokens", "instructions", "previous_response_id", "tools", "tool_choice",
+  "parallel_tool_calls", "temperature", "top_p", "stream", "store", "reasoning", "text", "include",
+  "truncation", "user", "prompt_cache_key", "safety_identifier",
+]
+
+[params.text_completion]
+output_cap = "max_tokens"
+supported = [
+  "max_tokens", "temperature", "top_p", "n", "stream", "stream_options", "logprobs", "echo", "stop",
+  "presence_penalty", "frequency_penalty", "best_of", "logit_bias", "seed", "user", "suffix",
+]
+
+[params.embeddings]
+supported = ["encoding_format", "dimensions", "user"]
+
+[usage]
+source = "upstream"
+mapping = "openai_chat"
+
+[errors]
+retry_after_headers = ["retry-after"]
+
+[[errors.rules]]
+status = 400
+body_contains = "context_length_exceeded"
+class = "ContextWindow"
+
+[[errors.rules]]
+status = 400
+body_contains = "content_filter"
+class = "ContentPolicy"
+
+# Z2: a prompt filtered by the content filter returns 400 before it runs. Other statuses are not
+# in the documents read, the recording batch adds them.
+[settlement]
+proven_zero = [400]
+
+# Z1: max_completion_tokens is enforced and includes reasoning tokens. The Azure text for the
+# responses and completions caps was not read, so they count as not enforced (matrix).
+[cost_bound]
+input = "tokenizer:o200k_base"
+output_cap_enforced = true
+output_cap_unenforced = ["responses", "text_completion"]
+default_output_cap = "catalog"
+image_input = "per_image_tokens:24600"
+tool_schema_overhead = "context_window"
+reasoning_in_cap = true
+server_tools = "unbounded"
+file_input = "unbounded"
+
+[capabilities]
+vision = true
+tools = true
+reasoning = true
+prompt_caching = true
+
+[model_listing]
+kind = "openai_models"
