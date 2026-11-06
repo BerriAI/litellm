@@ -17,15 +17,17 @@ use litellm_domain::cost::meter::Meter;
 use litellm_domain::cost::version::PriceVersion;
 use litellm_domain::ids::{
     ApiKeyId, DeploymentId, EndUserId, EventId, InstanceId, MembershipId, OperationId, OrgId,
-    ProjectId, RequestId, TagId, TeamId, UserId,
+    ProjectId, RequestId, ResponseId, TagId, TeamId, UserId,
 };
 use litellm_domain::limits::account::AccountKey;
 use litellm_domain::limits::{Budget, LimitScope};
 use litellm_domain::money::Money;
 use litellm_domain::resource::ResourceRef;
+use litellm_domain::responses::Viewer;
 use litellm_domain::usage::detail::UsageDetail;
 
 use crate::jobs::{JobError, LeaderLease};
+use crate::responses::{NewResponseRow, ResponseRecord};
 
 /// The idempotency key of one operation: `(request_id, attempt_index, part_index, slot)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -85,6 +87,62 @@ pub struct OperationSpec {
     pub bound: UpperBound,
 }
 
+/// A write the admission transaction makes together with the operations (design §8.15, §8.18.1).
+/// It runs after the operations exist and before any budget account is locked; a refusal rolls
+/// the whole admission back, reservations included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmitEffect {
+    /// Locks the parent response `FOR SHARE` and checks that `viewer` may continue it: the
+    /// soft delete takes the same row lock, so a delete that committed first refuses the
+    /// continuation and one that comes later waits for this admission to commit (the boundary
+    /// of §8.15).
+    LockParentResponse { id: ResponseId, viewer: Viewer },
+    /// Writes the `queued` row of a background response, idempotent on its id.
+    InsertQueuedResponse(Box<NewResponseRow>),
+}
+
+/// The parent response as the admission transaction found it under its lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParentSnapshot {
+    pub depth: u32,
+    pub version: u64,
+}
+
+/// What one [`AdmitEffect`] did; `Admitted::effects` holds one per effect, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmitEffectResult {
+    ParentLocked(ParentSnapshot),
+    /// `inserted` is false when the row already existed (a replayed admission).
+    QueuedInserted {
+        inserted: bool,
+    },
+}
+
+/// Why an [`AdmitEffect`] refused the admission. Every cause of `ParentNotFound` reads the same
+/// to the caller (missing, foreign, deleted, expired): the existence of a response never leaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EffectError {
+    #[error("previous response not found")]
+    ParentNotFound,
+    /// The viewer may address the parent, but it is not a completed response.
+    #[error("previous response is not completed")]
+    ParentNotCompleted,
+}
+
+/// A write the settlement transaction makes together with the operations' transitions (design
+/// §4.2 step 8, §8.15). It runs in the same transaction, so a rollback discards it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettleEffect {
+    /// Saves the terminal state of the response `op` produced and sets the operation's
+    /// `response_saved` flag. An operation whose flag is already set, or that was cancelled,
+    /// writes nothing, so a late settlement never revives a response that was deleted, expired
+    /// or swept after it was saved.
+    SaveResponse {
+        op: OperationId,
+        record: Box<ResponseRecord>,
+    },
+}
+
 /// All operations of one request admitted in one transaction (§8.18.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmissionBatch {
@@ -93,6 +151,7 @@ pub struct AdmissionBatch {
     pub attribution: Attribution,
     pub budgets: Vec<BudgetScope>,
     pub ops: Vec<OperationSpec>,
+    pub effects: Vec<AdmitEffect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +166,7 @@ pub struct AdmittedOp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Admitted {
     pub ops: Vec<AdmittedOp>,
+    pub effects: Vec<AdmitEffectResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -132,6 +192,9 @@ pub enum AdmitError {
     /// overflowing bound sum); nothing was written.
     #[error("invalid admission batch: {0}")]
     InvalidBatch(&'static str),
+    /// An effect refused the admission; nothing was written.
+    #[error(transparent)]
+    Effect(EffectError),
     /// `rebound` on an operation that does not exist, cannot be rebound in its state, or
     /// presents a stale lease: only `BillingError::{NotFound, InvalidTransition,
     /// StaleGeneration}` (a persistence failure is `AdmitError::Persistence`).
@@ -264,6 +327,8 @@ pub struct SettlementBatch {
     /// (attachments not run, unused fan-out parts): cancelled with their reservations released
     /// in the same transaction (`AbortBeforeDispatch`; one already final keeps its result).
     pub release: Vec<OperationId>,
+    /// Each effect names an operation of `items`; it commits and rolls back with them.
+    pub effects: Vec<SettleEffect>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,6 +434,16 @@ pub trait BillingRepo: Send + Sync {
         new_bound: UpperBound,
         lease: Option<Lease>,
     ) -> impl Future<Output = Result<(), AdmitError>> + Send;
+
+    /// Applies `effects` in one transaction without touching any operation's state: the
+    /// settlement of a request whose lease was lost settles its operations one by one, and the
+    /// effects follow once, here. Each effect carries its own guard (`SettleEffect`), so an effect
+    /// already applied is skipped, and a terminal response is saved even while its operation is
+    /// still uncertain.
+    fn apply_effects(
+        &self,
+        effects: Vec<SettleEffect>,
+    ) -> impl Future<Output = Result<(), BillingError>> + Send;
 
     /// Cancels reserved operations that were never dispatched and releases their reservations.
     fn abort_before_dispatch(

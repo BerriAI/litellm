@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO responses (id, team_id, owner_user_id, owner_service_account_id, key_id, model_group_id, previous_response_id, depth, protocol, background, status, input_snapshot, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, 'queued', $10, timestamptz 'epoch' + $11::bigint * interval '1 microsecond', timestamptz 'epoch' + $12::bigint * interval '1 microsecond') ON CONFLICT (id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int4",
+        "Text",
+        "Jsonb",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a8583317122463ed885b7199ec1f0947e0d436ba0409791383855f251c01c4f6"
+}

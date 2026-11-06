@@ -132,6 +132,7 @@ async fn admit_statement_counts_match_adr_007() {
             .unwrap();
         l.repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(dispatched.lease),
                 items: vec![gpt4o_settlement(&l, op.id, op.event_at)],
@@ -510,6 +511,7 @@ async fn stale_generation_is_rejected() {
         let err = l
             .repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(Lease {
                     owner,
@@ -577,6 +579,7 @@ async fn resource_budgets_reserve_and_settle_only_their_own_operations() {
             .lease;
         l.repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(lease),
                 items: vec![
@@ -633,6 +636,7 @@ async fn invalid_batches_are_rejected_without_writes() {
 
         let op = OperationId::new(Ulid::new());
         let twice = SettlementBatch {
+            effects: Vec::new(),
             release: Vec::new(),
             lease: None,
             items: vec![
@@ -669,6 +673,7 @@ async fn settlement_amount_must_match_basis_and_price_version() {
             .lease;
         let settle = |item: SettleItem| {
             l.repo.settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(lease),
                 items: vec![item],

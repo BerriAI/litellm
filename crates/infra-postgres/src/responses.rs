@@ -13,11 +13,13 @@ use litellm_domain::responses::{
     Access, ItemHash, Owner, ResponseProtocol, Viewer, can_access, effective_state,
 };
 use litellm_domain::state::response::ResponseState;
+use litellm_ports::billing::ParentSnapshot;
 use litellm_ports::responses::{
-    DeleteOutcome, PersistOutcome, ResponseRecord, ResponseRepo, ResponseRow, ResponseStoreError,
-    SealedBytes,
+    DeleteOutcome, NewResponseRow, PersistOutcome, ResponseRecord, ResponseRepo, ResponseRow,
+    ResponseStoreError, SealedBytes,
 };
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
 
 use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::pools::PgPools;
@@ -91,6 +93,156 @@ fn hashes_from_json(
 
 fn response_id(column: &'static str, value: &str) -> Result<ResponseId, ResponseStoreError> {
     ResponseId::from_str(value).map_err(|_| corrupt(column))
+}
+
+fn owner_of(org: Uuid, team: Uuid, user: Option<Uuid>, service_account: Option<Uuid>) -> Owner {
+    Owner {
+        org: OrgId::new(from_uuid(org)),
+        team: TeamId::new(from_uuid(team)),
+        user: user.map(|u| UserId::new(from_uuid(u))),
+        service_account: service_account.map(|u| ServiceAccountId::new(from_uuid(u))),
+    }
+}
+
+/// What the admission transaction found when it locked a parent response.
+pub(crate) enum ParentLock {
+    Locked(ParentSnapshot),
+    /// Missing, foreign, deleted or expired: one answer for all of them.
+    NotFound,
+    /// The viewer may address it, but it is not a completed response.
+    NotCompleted,
+}
+
+/// Locks the parent response `FOR SHARE` on `conn` (inside the admission transaction) and judges
+/// the viewer's access at the transaction's time. The soft delete takes `FOR UPDATE` on the same
+/// row, so the two serialise: whichever commits first decides.
+pub(crate) async fn lock_parent(
+    conn: &mut PgConnection,
+    id: &ResponseId,
+    viewer: &Viewer,
+) -> Result<ParentLock, ResponseStoreError> {
+    let found = sqlx::query!(
+        r#"SELECT r.team_id, t.org_id, r.owner_user_id, r.owner_service_account_id, r.status,
+                  r.depth, r.version,
+                  (extract(epoch from r.deleted_at) * 1000000)::bigint AS "deleted_us",
+                  (extract(epoch from r.expires_at) * 1000000)::bigint AS "expires_us!",
+                  (extract(epoch from transaction_timestamp()) * 1000000)::bigint AS "now_us!"
+             FROM responses r JOIN teams t ON t.id = r.team_id
+            WHERE r.id = $1
+            FOR SHARE OF r"#,
+        id.to_string()
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db)?;
+    let Some(row) = found else {
+        return Ok(ParentLock::NotFound);
+    };
+    let owner = owner_of(
+        row.org_id,
+        row.team_id,
+        row.owner_user_id,
+        row.owner_service_account_id,
+    );
+    let state = effective_state(
+        status_from_column(&row.status)?,
+        row.deleted_us
+            .map(|us| micros("deleted_at", us))
+            .transpose()?,
+        micros("expires_at", row.expires_us)?,
+        micros("transaction_timestamp", row.now_us)?,
+    );
+    if can_access(viewer, &owner, state) == Access::NotFound {
+        return Ok(ParentLock::NotFound);
+    }
+    if state != ResponseState::Completed {
+        return Ok(ParentLock::NotCompleted);
+    }
+    Ok(ParentLock::Locked(ParentSnapshot {
+        depth: u32::try_from(row.depth).map_err(|_| corrupt("depth"))?,
+        version: u64::try_from(row.version).map_err(|_| corrupt("version"))?,
+    }))
+}
+
+/// Writes the `queued` row of a background response on `conn`; false when the id already exists.
+pub(crate) async fn insert_queued(
+    conn: &mut PgConnection,
+    row: &NewResponseRow,
+) -> Result<bool, ResponseStoreError> {
+    let done = sqlx::query!(
+        "INSERT INTO responses (id, team_id, owner_user_id, owner_service_account_id, key_id, \
+             model_group_id, previous_response_id, depth, protocol, background, status, \
+             input_snapshot, created_at, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, 'queued', $10, \
+             timestamptz 'epoch' + $11::bigint * interval '1 microsecond', \
+             timestamptz 'epoch' + $12::bigint * interval '1 microsecond') \
+         ON CONFLICT (id) DO NOTHING",
+        row.id.to_string(),
+        to_uuid(row.team.ulid()),
+        row.user.map(|u| to_uuid(u.ulid())),
+        row.service_account.map(|u| to_uuid(u.ulid())),
+        to_uuid(row.key.ulid()),
+        to_uuid(row.model_group.ulid()),
+        row.previous_response.map(|p| p.to_string()),
+        i32::try_from(row.depth).map_err(|_| db("depth is out of range"))?,
+        row.protocol.name(),
+        hashes_to_json(&row.input_snapshot)?,
+        ts_to_micros(row.created_at),
+        ts_to_micros(row.expires_at)
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// Writes a terminal state on `conn` (see [`ResponseRepo::persist_terminal`]).
+pub(crate) async fn persist_terminal_in(
+    conn: &mut PgConnection,
+    record: &ResponseRecord,
+) -> Result<PersistOutcome, ResponseStoreError> {
+    let done = sqlx::query!(
+        "INSERT INTO responses (id, team_id, owner_user_id, owner_service_account_id, key_id, \
+             model_group_id, origin_deployment_id, previous_response_id, depth, protocol, \
+             background, status, input_snapshot, output_items, response_envelope, usage, \
+             created_at, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
+             timestamptz 'epoch' + $17::bigint * interval '1 microsecond', \
+             timestamptz 'epoch' + $18::bigint * interval '1 microsecond') \
+         ON CONFLICT (id) DO UPDATE SET \
+             origin_deployment_id = EXCLUDED.origin_deployment_id, \
+             status = EXCLUDED.status, input_snapshot = EXCLUDED.input_snapshot, \
+             output_items = EXCLUDED.output_items, \
+             response_envelope = EXCLUDED.response_envelope, usage = EXCLUDED.usage, \
+             version = responses.version + 1 \
+         WHERE responses.status IN ('queued', 'in_progress')",
+        record.id.to_string(),
+        to_uuid(record.team.ulid()),
+        record.user.map(|u| to_uuid(u.ulid())),
+        record.service_account.map(|u| to_uuid(u.ulid())),
+        to_uuid(record.key.ulid()),
+        to_uuid(record.model_group.ulid()),
+        record.origin_deployment.map(|d| to_uuid(d.ulid())),
+        record.previous_response.map(|p| p.to_string()),
+        i32::try_from(record.depth).map_err(|_| db("depth is out of range"))?,
+        record.protocol.name(),
+        record.background,
+        record.status.name(),
+        hashes_to_json(&record.input_snapshot)?,
+        hashes_to_json(&record.output_items)?,
+        record.envelope.as_slice(),
+        record.usage.as_ref(),
+        ts_to_micros(record.created_at),
+        ts_to_micros(record.expires_at)
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
+    Ok(if done.rows_affected() == 1 {
+        PersistOutcome::Saved
+    } else {
+        PersistOutcome::AlreadySaved
+    })
 }
 
 impl ResponseRepo for PgResponseRepo {
@@ -174,14 +326,12 @@ impl ResponseRepo for PgResponseRepo {
         row.map(|r| {
             Ok(ResponseRow {
                 id: *id,
-                owner: Owner {
-                    org: OrgId::new(from_uuid(r.org_id)),
-                    team: TeamId::new(from_uuid(r.team_id)),
-                    user: r.owner_user_id.map(|u| UserId::new(from_uuid(u))),
-                    service_account: r
-                        .owner_service_account_id
-                        .map(|u| ServiceAccountId::new(from_uuid(u))),
-                },
+                owner: owner_of(
+                    r.org_id,
+                    r.team_id,
+                    r.owner_user_id,
+                    r.owner_service_account_id,
+                ),
                 key: ApiKeyId::new(from_uuid(r.key_id)),
                 model_group: ModelGroupId::new(from_uuid(r.model_group_id)),
                 origin_deployment: r
@@ -220,48 +370,8 @@ impl ResponseRepo for PgResponseRepo {
         &self,
         record: &ResponseRecord,
     ) -> Result<PersistOutcome, ResponseStoreError> {
-        let done = sqlx::query!(
-            "INSERT INTO responses (id, team_id, owner_user_id, owner_service_account_id, key_id, \
-                 model_group_id, origin_deployment_id, previous_response_id, depth, protocol, \
-                 background, status, input_snapshot, output_items, response_envelope, usage, \
-                 created_at, expires_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
-                 timestamptz 'epoch' + $17::bigint * interval '1 microsecond', \
-                 timestamptz 'epoch' + $18::bigint * interval '1 microsecond') \
-             ON CONFLICT (id) DO UPDATE SET \
-                 origin_deployment_id = EXCLUDED.origin_deployment_id, \
-                 status = EXCLUDED.status, input_snapshot = EXCLUDED.input_snapshot, \
-                 output_items = EXCLUDED.output_items, \
-                 response_envelope = EXCLUDED.response_envelope, usage = EXCLUDED.usage, \
-                 version = responses.version + 1 \
-             WHERE responses.status IN ('queued', 'in_progress')",
-            record.id.to_string(),
-            to_uuid(record.team.ulid()),
-            record.user.map(|u| to_uuid(u.ulid())),
-            record.service_account.map(|u| to_uuid(u.ulid())),
-            to_uuid(record.key.ulid()),
-            to_uuid(record.model_group.ulid()),
-            record.origin_deployment.map(|d| to_uuid(d.ulid())),
-            record.previous_response.map(|p| p.to_string()),
-            i32::try_from(record.depth).map_err(|_| db("depth is out of range"))?,
-            record.protocol.name(),
-            record.background,
-            record.status.name(),
-            hashes_to_json(&record.input_snapshot)?,
-            hashes_to_json(&record.output_items)?,
-            record.envelope.as_slice(),
-            record.usage.as_ref(),
-            ts_to_micros(record.created_at),
-            ts_to_micros(record.expires_at)
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(db)?;
-        Ok(if done.rows_affected() == 1 {
-            PersistOutcome::Saved
-        } else {
-            PersistOutcome::AlreadySaved
-        })
+        let mut conn = self.pool.acquire().await.map_err(db)?;
+        persist_terminal_in(&mut conn, record).await
     }
 
     async fn soft_delete(
@@ -286,14 +396,12 @@ impl ResponseRepo for PgResponseRepo {
         let Some(row) = found else {
             return Ok(DeleteOutcome::NotFound);
         };
-        let owner = Owner {
-            org: OrgId::new(from_uuid(row.org_id)),
-            team: TeamId::new(from_uuid(row.team_id)),
-            user: row.owner_user_id.map(|u| UserId::new(from_uuid(u))),
-            service_account: row
-                .owner_service_account_id
-                .map(|u| ServiceAccountId::new(from_uuid(u))),
-        };
+        let owner = owner_of(
+            row.org_id,
+            row.team_id,
+            row.owner_user_id,
+            row.owner_service_account_id,
+        );
         let state = effective_state(
             status_from_column(&row.status)?,
             row.deleted_us

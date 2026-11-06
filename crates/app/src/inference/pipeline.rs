@@ -801,6 +801,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         (bound, unboundable): (UpperBound, Option<Unboundable>),
     ) -> CallPlan {
         CallPlan {
+            admit_effects: Vec::new(),
             served_group: group,
             deployment: deployment.map(|d| d.id),
             provider: deployment.map(|d| d.provider.clone()),

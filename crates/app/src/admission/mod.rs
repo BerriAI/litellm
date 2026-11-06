@@ -55,8 +55,9 @@ use litellm_domain::limits::{LimitScope, RateLimits, ScopeKind, TpmBasis};
 use litellm_domain::ratelimit::{InputTokens, RetryAfter, reserved_tokens};
 use litellm_domain::resource::ResourceRef;
 use litellm_ports::billing::{
-    AdmitError, AdmittedOp, BillingError, BillingRepo, Lease, OperationKey, OperationSpec,
-    SettleItem, Settled, SettledItem, SettlementBatch,
+    AdmitEffect, AdmitEffectResult, AdmitError, AdmittedOp, BillingError, BillingRepo, EffectError,
+    Lease, OperationKey, OperationSpec, SettleEffect, SettleItem, Settled, SettledItem,
+    SettlementBatch,
 };
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::{DeploymentRow, OrgConfig, OrgRow, TeamRow};
@@ -150,6 +151,10 @@ pub struct CallPlan {
     pub unboundable: Option<Unboundable>,
     pub n: u32,
     pub ops: Vec<PlannedOp>,
+    /// Writes the admission transaction makes with the operations (design §8.15: the parent
+    /// response lock of a continuation, the queued row of a background response); a plan with
+    /// effects must be billable.
+    pub admit_effects: Vec<AdmitEffect>,
 }
 
 /// A 429: the first rejecting scope, which limit, when to retry (`reset_at` = rejection time +
@@ -235,6 +240,13 @@ pub enum AdmissionFailure {
     /// The cost or token reservation cannot be bounded (a hard-budget call is refused).
     #[error(transparent)]
     Unboundable(Unboundable),
+    /// 404: the parent response of a continuation is missing, foreign, deleted or expired (one
+    /// answer for every cause, §8.15).
+    #[error("previous response not found")]
+    PreviousResponseNotFound,
+    /// 400: the viewer may address the parent response, but it is not completed.
+    #[error("previous response is not completed")]
+    PreviousResponseNotCompleted,
     /// The plan contradicts what was admitted (a caller defect).
     #[error("invalid call plan: {0}")]
     InvalidPlan(String),
@@ -264,6 +276,12 @@ impl AdmissionFailure {
                 reason: self.to_string(),
             }),
             AdmissionFailure::Unboundable(_) => Some(DomainError::Unboundable),
+            AdmissionFailure::PreviousResponseNotFound => Some(DomainError::InvalidRequest {
+                reason: self.to_string(),
+            }),
+            AdmissionFailure::PreviousResponseNotCompleted => {
+                Some(DomainError::PreviousResponseNotCompleted)
+            }
             AdmissionFailure::BacklogBlocked(_)
             | AdmissionFailure::ConcurrencyUnavailable
             | AdmissionFailure::RateLimiterUnavailable
@@ -312,6 +330,8 @@ impl AdmissionFailure {
             AdmissionFailure::NotReady => "not_ready",
             AdmissionFailure::LeaseLost => "lease_lost",
             AdmissionFailure::Unboundable(_) => "cost_unbounded",
+            AdmissionFailure::PreviousResponseNotFound => "previous_response_not_found",
+            AdmissionFailure::PreviousResponseNotCompleted => "previous_response_not_completed",
             AdmissionFailure::InvalidPlan(_) => "invalid_plan",
         }
     }
@@ -324,6 +344,12 @@ impl AdmissionFailure {
                 AdmissionFailure::PersistenceUnavailable
             }
             AdmitError::TeamDeleted => AdmissionFailure::Blocked(team.clone()),
+            AdmitError::Effect(EffectError::ParentNotFound) => {
+                AdmissionFailure::PreviousResponseNotFound
+            }
+            AdmitError::Effect(EffectError::ParentNotCompleted) => {
+                AdmissionFailure::PreviousResponseNotCompleted
+            }
             AdmitError::Fenced | AdmitError::RootMissing | AdmitError::InvalidBatch(_) => {
                 AdmissionFailure::InvalidPlan(e.to_string())
             }
@@ -551,6 +577,11 @@ pub struct Ticket {
     shape: AdmissionShape,
     limited: Limited,
     ops: Vec<AdmittedOp>,
+    /// What each admission effect of the plan did, in plan order.
+    admit_effects: Vec<AdmitEffectResult>,
+    /// The writes the settlement transaction makes with the items; they stay with the ticket, so
+    /// a settlement retried with the returned ticket keeps them.
+    effects: Vec<SettleEffect>,
     dispatched: BTreeSet<OperationId>,
     lease: Option<Lease>,
     keeper: Option<LeaseKeeperHandle>,
@@ -580,6 +611,17 @@ impl Ticket {
     /// The id of the operation admitted for `key`.
     pub fn operation(&self, key: &OperationKey) -> Option<OperationId> {
         self.ops.iter().find(|op| op.key == *key).map(|op| op.id)
+    }
+
+    /// What each effect of the plan's `admit_effects` did, in plan order.
+    pub fn admit_effects(&self) -> &[AdmitEffectResult] {
+        &self.admit_effects
+    }
+
+    /// Adds a write to the settlement transaction (§4.2 step 8): it commits with the items,
+    /// and is rolled back with them.
+    pub fn attach(&mut self, effect: SettleEffect) {
+        self.effects.push(effect);
     }
 
     /// The rate-limit headers of the success response (D-H1).
@@ -862,6 +904,11 @@ where
         } else {
             Vec::new()
         };
+        if ops.is_empty() && !plan.admit_effects.is_empty() {
+            return Err(AdmissionFailure::InvalidPlan(
+                "admit effects need billable operations".to_owned(),
+            ));
+        }
         if shape.billable {
             let hard_budget = scopes
                 .iter()
@@ -893,20 +940,21 @@ where
             cleanup: Some(self.cleanup(&limited, &token)),
             renewal: self.renewal(&limited, &token),
         };
-        let admitted = match to_port_batch(p, end_user, tags, &scopes, ops) {
-            None => Vec::new(),
-            Some(batch) => match self.repo.admit(batch).await {
-                Ok(admitted) => admitted.ops,
-                Err(e) => {
-                    // The guard is the one compensation path: dropping it compensates in the
-                    // background, so a cancellation from here on cannot lose it.
-                    drop(armed);
-                    let failure = AdmissionFailure::from_admit(e, &team_scope);
-                    tracing::info!(event = "admission_refused", code = failure.code());
-                    return Err(failure);
-                }
-            },
-        };
+        let (admitted, admit_effects) =
+            match to_port_batch(p, end_user, tags, &scopes, ops, plan.admit_effects) {
+                None => (Vec::new(), Vec::new()),
+                Some(batch) => match self.repo.admit(batch).await {
+                    Ok(admitted) => (admitted.ops, admitted.effects),
+                    Err(e) => {
+                        // The guard is the one compensation path: dropping it compensates in the
+                        // background, so a cancellation from here on cannot lose it.
+                        drop(armed);
+                        let failure = AdmissionFailure::from_admit(e, &team_scope);
+                        tracing::info!(event = "admission_refused", code = failure.code());
+                        return Err(failure);
+                    }
+                },
+            };
         let usages: Vec<ScopeUsage> = limited.grants.iter().map(|g| g.usage.clone()).collect();
         let (cleanup, renewal) = armed.hand_over();
         Ok(Ticket {
@@ -915,6 +963,8 @@ where
             headers: render(&usages, self.cfg.per_scope_headers),
             limited,
             ops: admitted,
+            admit_effects,
+            effects: Vec::new(),
             dispatched: BTreeSet::new(),
             lease: None,
             keeper: None,
@@ -982,7 +1032,7 @@ where
         actual_tokens: u64,
     ) -> Result<Settled, SettleError> {
         let release = t.unsettled_reserved(&items);
-        let outcome = if items.is_empty() && release.is_empty() {
+        let outcome = if items.is_empty() && release.is_empty() && t.effects.is_empty() {
             Ok(Settled { items: Vec::new() })
         } else {
             self.repo
@@ -990,6 +1040,7 @@ where
                     lease: t.lease,
                     items: items.clone(),
                     release: release.clone(),
+                    effects: t.effects.clone(),
                 })
                 .await
         };
@@ -997,7 +1048,7 @@ where
             Ok(settled) => Ok((settled, Vec::new())),
             Err(BillingError::StaleGeneration { .. } | BillingError::LeaseLost) => {
                 tracing::warn!(event = "settlement_after_lease_lost", token = %t.token);
-                self.settle_after_lease_lost(t.lease, &items, &release)
+                self.settle_after_lease_lost(t.lease, &items, &release, &t.effects)
                     .await
             }
             Err(error) => Err(error),
@@ -1029,12 +1080,16 @@ where
     /// The settlement of a request whose lease was lost, one operation per transaction: an
     /// operation still held by the lease (or already final) settles as usual; one recovery made
     /// uncertain settles through `submit_evidence` when its item carries authoritative or partial
-    /// evidence, else it is returned as uncertain. The undispatched operations are cancelled.
+    /// evidence, else it is returned as uncertain. The undispatched operations are cancelled. The
+    /// `effects` follow in one transaction after all of them, each guarded by its own
+    /// idempotence (`BillingRepo::apply_effects`): a response is saved even for an operation that
+    /// stayed uncertain.
     async fn settle_after_lease_lost(
         &self,
         lease: Option<Lease>,
         items: &[SettleItem],
         release: &[OperationId],
+        effects: &[SettleEffect],
     ) -> Result<(Settled, Vec<OperationId>), BillingError> {
         let mut settled = Vec::with_capacity(items.len() + release.len());
         let mut uncertain = Vec::new();
@@ -1043,6 +1098,7 @@ where
                 lease,
                 items: vec![item.clone()],
                 release: Vec::new(),
+                effects: Vec::new(),
             };
             match self.repo.settle(single).await {
                 Ok(s) => settled.extend(s.items),
@@ -1077,6 +1133,9 @@ where
         }
         if !release.is_empty() {
             settled.extend(self.repo.abort_before_dispatch(release).await?.items);
+        }
+        if !effects.is_empty() {
+            self.repo.apply_effects(effects.to_vec()).await?;
         }
         Ok((Settled { items: settled }, uncertain))
     }

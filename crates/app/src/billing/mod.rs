@@ -26,8 +26,8 @@ use litellm_domain::money::Money;
 use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::UsageDetail;
 use litellm_ports::billing::{
-    AdmissionBatch, Attribution, BillingError, BillingRepo, BudgetScope, EventMeta, OperationSpec,
-    PeriodAnchor, SettleItem, SettleOutcome,
+    AdmissionBatch, AdmitEffect, Attribution, BillingError, BillingRepo, BudgetScope, EventMeta,
+    OperationSpec, PeriodAnchor, SettleItem, SettleOutcome,
 };
 
 use crate::auth::Principal;
@@ -43,13 +43,14 @@ pub fn settlement_basis_for(end: CallEnd) -> SettlementBasis {
 /// scope with a budget (with its policy version, D5), and `ops`. All operations of a request are
 /// admitted together at its first admission (§4.2 step 5), whose transaction time anchors the
 /// budget period; a batch of later attempts only (`attempt_index > 0`) takes the root's anchor
-/// (D6). `None` for no operations.
+/// (D6). `effects` ride in the same transaction (design §8.15). `None` for no operations.
 pub fn to_port_batch(
     p: &Principal,
     end_user: Option<EndUserId>,
     tags: Vec<(TagId, String)>,
     scopes: &[EffectiveScope],
     ops: Vec<OperationSpec>,
+    effects: Vec<AdmitEffect>,
 ) -> Option<AdmissionBatch> {
     let request_id = ops.first()?.key.request_id;
     let anchor = if ops.iter().any(|op| op.key.attempt_index == 0) {
@@ -82,6 +83,7 @@ pub fn to_port_batch(
         },
         budgets,
         ops,
+        effects,
     })
 }
 
