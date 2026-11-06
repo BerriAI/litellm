@@ -1,0 +1,12 @@
+//! Callback integration domain model (§8.19): events, scopes, delivery errors and the logging
+//! policy that bounds what content leaves the gateway.
+
+pub mod delivery;
+pub mod event;
+pub mod scope;
+
+pub use delivery::{
+    BACKOFF_BASE, BACKOFF_CAP, BatchPolicy, DeliveryError, RETRY_AFTER_CAP, backoff,
+};
+pub use event::{EventBody, EventContent, EventError, EventKind, IntegrationEvent};
+pub use scope::{IntegrationScope, delivers_to};
