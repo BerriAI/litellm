@@ -47,6 +47,7 @@ fn input_with(texts: &[(&str, &str)]) -> GuardrailInput {
             })
             .collect(),
         images: Vec::new(),
+        unscannable: Vec::new(),
         tools: Vec::new(),
         tool_calls: Vec::new(),
         structured_messages: None,

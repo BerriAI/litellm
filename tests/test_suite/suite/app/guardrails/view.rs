@@ -802,3 +802,60 @@ fn unicode_and_base64_inputs_are_passed_through_unmodified_for_drivers() {
     assert_eq!(structured[0].text, homoglyphs);
     assert_eq!(structured[1].text, encoded);
 }
+
+fn attachment_kinds(protocol: Protocol, body: &Value) -> Vec<(String, String)> {
+    request(protocol, body)
+        .unscannable
+        .iter()
+        .map(|a| (a.path.as_str().to_owned(), a.kind.clone()))
+        .collect()
+}
+
+#[test]
+fn non_image_attachments_are_listed_for_the_runner_not_dropped() {
+    let chat = json!({"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "listen"},
+        {"type": "input_audio", "input_audio": {"data": "QUJD", "format": "wav"}},
+        {"type": "file", "file": {"file_id": "file-1"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJDRA=="}}
+    ]}]});
+    assert_eq!(
+        attachment_kinds(Protocol::Chat, &chat),
+        vec![
+            ("/messages/0/content/1".to_owned(), "input_audio".to_owned()),
+            ("/messages/0/content/2".to_owned(), "file".to_owned()),
+        ]
+    );
+    let responses = json!({"input": [{"type": "message", "role": "user", "content": [
+        {"type": "input_text", "text": "read"},
+        {"type": "input_file", "file_id": "file-2"}
+    ]}]});
+    assert_eq!(
+        attachment_kinds(Protocol::Responses, &responses),
+        vec![("/input/0/content/1".to_owned(), "input_file".to_owned())]
+    );
+    let messages = json!({"messages": [{"role": "user", "content": [
+        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "QUJD"}},
+        {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "plain"}}
+    ]}]});
+    assert_eq!(
+        attachment_kinds(Protocol::Messages, &messages),
+        vec![("/messages/0/content/0".to_owned(), "document".to_owned())],
+        "a text document is scanned as text, a binary one is listed"
+    );
+}
+
+#[test]
+fn attachments_outside_the_scan_scope_are_not_listed() {
+    let body = json!({"messages": [
+        {"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "QUJD", "format": "wav"}}]},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "now text only"}
+    ]});
+    let scope = ScanScope {
+        latest_role_message_only: true,
+        ..ScanScope::default()
+    };
+    let input = extract(Protocol::Chat, &body, Direction::Request, &scope);
+    assert!(input.unscannable.is_empty());
+}

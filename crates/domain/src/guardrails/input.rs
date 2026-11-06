@@ -33,6 +33,15 @@ pub struct TextRef {
     pub text: String,
 }
 
+/// An attachment no driver can read as text or image metadata (audio, files, video). The view
+/// lists it so the runner can apply `skip_unscannable_attachments` instead of letting it pass
+/// unseen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnscannableRef {
+    pub path: TextPath,
+    pub kind: String,
+}
+
 /// Image metadata only; the bytes never reach a driver through this type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageRef {
@@ -88,6 +97,7 @@ pub struct GuardrailInput {
     pub direction: Direction,
     pub texts: Vec<TextRef>,
     pub images: Vec<ImageRef>,
+    pub unscannable: Vec<UnscannableRef>,
     pub tools: Vec<ToolDef>,
     pub tool_calls: Vec<ToolCall>,
     pub structured_messages: Option<Vec<Message>>,

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
+use litellm_domain::guardrails::failure::DriverFailure;
 use litellm_domain::ids::CredentialId;
 use litellm_domain::integrations::{IntegrationKind, IntegrationScope};
 use url::Url;
@@ -33,6 +34,19 @@ pub enum EgressError {
     TooLarge,
     #[error("tls handshake failed")]
     Tls,
+}
+
+impl EgressError {
+    /// How a guardrail framework counts the failure (§8.20.4): transport trouble is
+    /// `Unreachable`, a refused or oversized exchange is an `Error`.
+    pub fn driver_failure(self) -> DriverFailure {
+        match self {
+            EgressError::Connect | EgressError::Timeout | EgressError::Tls => {
+                DriverFailure::Unreachable
+            }
+            EgressError::Policy | EgressError::TooLarge => DriverFailure::Error,
+        }
+    }
 }
 
 pub trait Egress: Send + Sync {

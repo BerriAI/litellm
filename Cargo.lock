@@ -2471,6 +2471,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "hex",
+ "http",
  "im",
  "jiff",
  "litellm-domain",
@@ -2561,6 +2562,20 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "litellm-infra-guardrails-core"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "litellm-domain",
+ "litellm-ports",
+ "litellm-util",
+ "serde_json",
+ "thiserror 2.0.21",
+ "url",
 ]
 
 [[package]]
@@ -2897,6 +2912,7 @@ dependencies = [
  "litellm-infra-cache-memory",
  "litellm-infra-catalog",
  "litellm-infra-cloud-auth",
+ "litellm-infra-guardrails-core",
  "litellm-infra-http",
  "litellm-infra-license",
  "litellm-infra-postgres",
@@ -5689,10 +5705,12 @@ dependencies = [
  "litellm-infra-catalog",
  "litellm-infra-http",
  "litellm-ports",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "toml",
  "ulid",
  "url",
 ]

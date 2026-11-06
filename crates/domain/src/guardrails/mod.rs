@@ -2,6 +2,7 @@
 //! stream policies, mount resolution and the CEL cost estimator.
 
 pub mod cel_cost;
+pub mod driver_kind;
 pub mod failure;
 pub mod input;
 pub mod mounts;
