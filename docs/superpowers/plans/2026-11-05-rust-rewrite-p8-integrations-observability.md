@@ -74,7 +74,7 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 
 | 入口 | 任务（全部 80 个任务都在下表恰好出现一次，括号内为部分顺延的步骤） | 说明 |
 |---|---|---|
-| 只依赖 P3（trackb 现状）即可开工 | 1 至 13、17、19、21、21b、22 至 31、32 至 37、38、39b、40、40b、41、42、46、47 至 54、55、56 至 60、62、62b、65、65b、66、67、68、71 | 其中 39b 在 39 与 40b 之后；41、42 涉及附属计费的用例与 65 的 mcp 映射分别顺延到 P4、P7；47、48、51、56、58、59 与 39 中的授权测试（D21）顺延到 P6；15 的 classify 与 SSRF 部分可先行，签名部分等 P6 |
+| 只依赖 P3（trackb 现状）即可开工 | 1 至 13、17、17b、19、21、21b、22 至 31、32 至 37、38、39b、40、40b、41、42、46、47 至 54、55、56 至 60、62、62b、65、65b、66、67、68、71 | 其中 39b 在 39 与 40b 之后；41、42 涉及附属计费的用例与 65 的 mcp 映射分别顺延到 P4、P7；47、48、51、56、58、59 与 39 中的授权测试（D21）顺延到 P6；15 的 classify 与 SSRF 部分可先行，签名部分等 P6 |
 | 等 P6（trackc 的 `Gate`、`FeatureId`、`signature_header`、P6 Task 29 的 admin 骨架、P6 Task 31 的 `identity_wiring.rs`、`InvitationDelivery`） | 14、15（签名步骤）、16b（`request_callback_override`）、18、20（含 D35 改 P6 生产者）、39（授权门控步骤）、44、45（用 P6 `signature_header`）、63、64、69、70 | trackc 合入主线后开工，合入前这些步骤不开始，其余步骤照常 |
 | 等 P4（Task 6 的 `SettleEffect`、Task 23 的 `AttachedPlan`、Task 10 的 `TranscriptionCheck` 与 `infra-http::ws`） | 16、43、55b、61（realtime 部分） | P4 合入前相应步骤顺延 |
 | 等 P7（`McpCallHooks`、`ToolCallPipeline`、MCP 告警行） | 61（`GuardrailMcpHooks` 部分）、65（mcp 映射部分）、72 的 MCP 三模式子项 | 未合入则按 `live::require` 风格 skip 并登记，验收行保持"实现中" |
