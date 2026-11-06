@@ -37,6 +37,7 @@ pub mod cost;
 pub mod credential;
 pub mod detect;
 pub mod error;
+pub mod guardrails;
 pub mod identity;
 pub mod ids;
 pub mod integrations;

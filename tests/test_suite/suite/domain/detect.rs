@@ -131,66 +131,70 @@ fn sample(kind: SecretKind) -> Option<Sample> {
     })
 }
 
-const ALL_KINDS: [SecretKind; 31] = [
-    SecretKind::AwsAccessKey,
-    SecretKind::AwsSecretKey,
-    SecretKind::AzureStorageKey,
-    SecretKind::GcpApiKey,
-    SecretKind::GcpOauthToken,
-    SecretKind::GithubToken,
-    SecretKind::GitlabToken,
-    SecretKind::SlackToken,
-    SecretKind::SlackWebhook,
-    SecretKind::StripeKey,
-    SecretKind::Jwt,
-    SecretKind::PrivateKey,
-    SecretKind::BasicAuthUrl,
-    SecretKind::OpenAiKey,
-    SecretKind::NpmToken,
-    SecretKind::PypiToken,
-    SecretKind::SendGridKey,
-    SecretKind::MailchimpKey,
-    SecretKind::TwilioKey,
-    SecretKind::DiscordBotToken,
-    SecretKind::TelegramBotToken,
-    SecretKind::SquareToken,
-    SecretKind::Artifactory,
-    SecretKind::Cloudant,
-    SecretKind::IbmCloudIam,
-    SecretKind::IbmCosHmac,
-    SecretKind::Softlayer,
-    SecretKind::Keyword,
-    SecretKind::HighEntropyBase64,
-    SecretKind::HighEntropyHex,
-    SecretKind::RuleSetUnavailable,
-];
+fn assert_category_is_found_and_masked(kind: SecretKind) {
+    let s = sample(kind).unwrap();
+    let text = format!("before {} after", s.text);
+    let findings = scan(&text);
+    assert!(
+        findings.iter().any(|f| f.kind == kind),
+        "{kind:?} not found in {findings:?}"
+    );
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.kind == SecretKind::RuleSetUnavailable),
+        "{kind:?}: the rule set must compile"
+    );
+    let masked = mask(&text, &findings);
+    assert!(!masked.contains(&s.secret), "{kind:?} left in {masked}");
+    assert!(masked.starts_with("before "), "{kind:?}: {masked}");
+    assert!(masked.ends_with(" after"), "{kind:?}: {masked}");
+}
 
-#[test]
-fn secrets_cover_every_listed_category() {
-    let mut covered = 0;
-    for kind in ALL_KINDS {
-        let Some(s) = sample(kind) else {
-            continue;
-        };
-        covered += 1;
-        let text = format!("before {} after", s.text);
-        let findings = scan(&text);
-        assert!(
-            findings.iter().any(|f| f.kind == kind),
-            "{kind:?} not found in {findings:?}"
-        );
-        assert!(
-            !findings
-                .iter()
-                .any(|f| f.kind == SecretKind::RuleSetUnavailable),
-            "{kind:?}: the rule set must compile"
-        );
-        let masked = mask(&text, &findings);
-        assert!(!masked.contains(&s.secret), "{kind:?} left in {masked}");
-        assert!(masked.starts_with("before "), "{kind:?}: {masked}");
-        assert!(masked.ends_with(" after"), "{kind:?}: {masked}");
-    }
-    assert_eq!(covered, ALL_KINDS.len() - 1);
+/// One test per category so a mutation in one rule is attributed to its own test name.
+macro_rules! secret_category_tests {
+    ($($test:ident => $kind:ident),+ $(,)?) => {
+        const ALL_KINDS: [SecretKind; 31] = [$(SecretKind::$kind,)+ SecretKind::RuleSetUnavailable];
+        $(
+            #[test]
+            fn $test() {
+                assert_category_is_found_and_masked(SecretKind::$kind);
+            }
+        )+
+    };
+}
+
+secret_category_tests! {
+    secret_category_aws_access_key => AwsAccessKey,
+    secret_category_aws_secret_key => AwsSecretKey,
+    secret_category_azure_storage_key => AzureStorageKey,
+    secret_category_gcp_api_key => GcpApiKey,
+    secret_category_gcp_oauth_token => GcpOauthToken,
+    secret_category_github_token => GithubToken,
+    secret_category_gitlab_token => GitlabToken,
+    secret_category_slack_token => SlackToken,
+    secret_category_slack_webhook => SlackWebhook,
+    secret_category_stripe_key => StripeKey,
+    secret_category_jwt => Jwt,
+    secret_category_private_key => PrivateKey,
+    secret_category_basic_auth_url => BasicAuthUrl,
+    secret_category_openai_key => OpenAiKey,
+    secret_category_npm_token => NpmToken,
+    secret_category_pypi_token => PypiToken,
+    secret_category_sendgrid_key => SendGridKey,
+    secret_category_mailchimp_key => MailchimpKey,
+    secret_category_twilio_key => TwilioKey,
+    secret_category_discord_bot_token => DiscordBotToken,
+    secret_category_telegram_bot_token => TelegramBotToken,
+    secret_category_square_token => SquareToken,
+    secret_category_artifactory => Artifactory,
+    secret_category_cloudant => Cloudant,
+    secret_category_ibm_cloud_iam => IbmCloudIam,
+    secret_category_ibm_cos_hmac => IbmCosHmac,
+    secret_category_softlayer => Softlayer,
+    secret_category_keyword => Keyword,
+    secret_category_high_entropy_base64 => HighEntropyBase64,
+    secret_category_high_entropy_hex => HighEntropyHex,
 }
 
 #[test]

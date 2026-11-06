@@ -13,6 +13,7 @@ mod cost_lower;
 mod cost_rate;
 mod credential;
 mod detect;
+mod guardrails;
 mod identity;
 mod ids;
 mod integrations;
