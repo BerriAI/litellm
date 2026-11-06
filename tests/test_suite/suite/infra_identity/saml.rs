@@ -1641,3 +1641,124 @@ fn manager_for_public(key: &IdpKey) -> bergshamra_keys::KeysManager {
     manager.add_key(bergshamra_keys::loader::load_x509_cert_der(&key.cert_der).unwrap());
     manager
 }
+
+fn signature_xml(signed_info: &str) -> String {
+    format!(
+        "<r xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:Signature><ds:SignedInfo>{signed_info}</ds:SignedInfo></ds:Signature></r>"
+    )
+}
+
+fn preflight(xml: &str) -> Result<(), SamlRejection> {
+    let allowed = ALLOWED_SIGNATURE_ALGORITHMS.map(str::to_owned);
+    let signed = guard::parse_signed_document(xml.as_bytes()).unwrap();
+    guard::preflight_signatures(&signed.doc, &allowed)
+}
+
+#[test]
+fn signatures_missing_an_algorithm_a_reference_or_naming_an_xpointer_are_rejected() {
+    let c14n = format!("<ds:CanonicalizationMethod Algorithm=\"{EXC_C14N}\"/>");
+    let method = format!("<ds:SignatureMethod Algorithm=\"{RSA_SHA256}\"/>");
+    let digest = format!("<ds:DigestMethod Algorithm=\"{SHA256}\"/>");
+    let reference = |uri: &str| format!("<ds:Reference URI=\"{uri}\">{digest}</ds:Reference>");
+
+    let ok = signature_xml(&format!("{c14n}{method}{}", reference("#_abc-1.2")));
+    assert_eq!(preflight(&ok), Ok(()));
+
+    let no_algorithm = signature_xml(&format!(
+        "{c14n}<ds:SignatureMethod/>{}",
+        reference("#_abc")
+    ));
+    assert_eq!(
+        preflight(&no_algorithm),
+        Err(SamlRejection::Algorithm(String::new()))
+    );
+    let no_c14n_algorithm = signature_xml(&format!(
+        "<ds:CanonicalizationMethod/>{method}{}",
+        reference("#_abc")
+    ));
+    assert_eq!(
+        preflight(&no_c14n_algorithm),
+        Err(SamlRejection::Algorithm(String::new()))
+    );
+    let no_reference = signature_xml(&format!("{c14n}{method}"));
+    assert_eq!(preflight(&no_reference), Err(SamlRejection::Signature));
+    let no_signed_info =
+        "<r xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:Signature/></r>".to_owned();
+    assert_eq!(preflight(&no_signed_info), Err(SamlRejection::Signature));
+    for uri in [
+        "#xpointer(id('x'))",
+        "#xpointer(/)",
+        "#a(b)",
+        "#a b",
+        "#",
+        "other.xml",
+    ] {
+        let attack = signature_xml(&format!("{c14n}{method}{}", reference(uri)));
+        assert_eq!(
+            preflight(&attack),
+            Err(SamlRejection::Structure("unexpected_reference_uri")),
+            "{uri}"
+        );
+    }
+}
+
+#[test]
+fn a_utf16_little_endian_document_type_is_found() {
+    let utf16: Vec<u8> = std::iter::once(0xFEFFu16)
+        .chain("<!DOCTYPE r [<!ENTITY e \"x\">]><r/>".encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert_eq!(guard::pre_parse(&utf16), Err(SamlRejection::Doctype));
+    let clean: Vec<u8> = std::iter::once(0xFEFFu16)
+        .chain("<r/>".encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert_eq!(guard::pre_parse(&clean), Err(SamlRejection::BadEncoding));
+}
+
+#[test]
+fn a_response_without_a_status_code_or_with_oversized_attributes_is_rejected() {
+    let doc = Spec {
+        sign: Sign::Assertion,
+        ..spec()
+    }
+    .xml(rsa_key());
+    let no_status = doc.replace(
+        "<samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/>",
+        "",
+    );
+    assert_eq!(
+        verify_xml(&no_status).unwrap_err(),
+        SamlRejection::Status("missing".to_owned())
+    );
+
+    let flood = Spec {
+        attributes: (0..129)
+            .map(|i| (format!("a{i}"), vec!["v".to_owned()]))
+            .collect(),
+        ..spec()
+    }
+    .xml(rsa_key());
+    assert_eq!(
+        verify_xml(&flood).unwrap_err(),
+        SamlRejection::TooManyAttributes
+    );
+    let many_values = Spec {
+        attributes: vec![("g".to_owned(), (0..129).map(|i| format!("v{i}")).collect())],
+        ..spec()
+    }
+    .xml(rsa_key());
+    assert_eq!(
+        verify_xml(&many_values).unwrap_err(),
+        SamlRejection::TooManyAttributes
+    );
+    let long_value = Spec {
+        attributes: vec![("g".to_owned(), vec!["x".repeat(4097)])],
+        ..spec()
+    }
+    .xml(rsa_key());
+    assert_eq!(
+        structure(&verify_xml(&long_value).unwrap_err()),
+        "value_too_long"
+    );
+}

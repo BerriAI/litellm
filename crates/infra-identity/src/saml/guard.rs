@@ -246,9 +246,18 @@ fn preflight_signature(
         .try_for_each(|reference| preflight_reference(doc, reference))
 }
 
+/// A same-document reference names an element by its ID, an `NCName` without a colon. Anything
+/// else after the `#`, such as `xpointer(...)`, is an expression the library would evaluate.
+fn is_id_reference(fragment: &str) -> bool {
+    !fragment.is_empty()
+        && fragment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
 fn preflight_reference(doc: &Document<'_>, reference: NodeId) -> Result<(), SamlRejection> {
     let uri = doc.get_attribute(reference, "URI").unwrap_or("");
-    if !(uri.is_empty() || (uri.len() > 1 && uri.starts_with('#'))) {
+    if !(uri.is_empty() || uri.strip_prefix('#').is_some_and(is_id_reference)) {
         return Err(SamlRejection::Structure("unexpected_reference_uri"));
     }
     algorithm_of(doc, reference, "DigestMethod", |digest| {
