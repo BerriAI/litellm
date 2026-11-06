@@ -588,7 +588,10 @@ fn a_false_info_string_cannot_hide_code() {
     let disguised = "```text\nsudo rm -rf /tmp/x\necho hi\n```";
     let blocks = fenced_blocks(disguised);
     assert_eq!(blocks[0].lang.as_deref(), Some("text"));
-    assert_eq!(blocks[0].detected.as_deref(), Some("bash"));
+    assert_eq!(
+        blocks[0].detected.first().map(|d| d.0.as_str()),
+        Some("bash")
+    );
     assert!(contains_language(disguised, &["bash"], 0.5));
     assert!(contains_language(disguised, &["text"], 1.0));
     assert!(!contains_language(disguised, &["bash"], 0.99));
@@ -663,3 +666,31 @@ fn partially_overlapping_findings_are_both_masked() {
     assert_eq!(masked, REDACTED);
 }
 
+#[test]
+fn tokens_of_another_language_cannot_steal_the_classification() {
+    let stuffed = "```\nsudo rm -rf /tmp/x\ndef elif print( import self.\n```";
+    let blocks = fenced_blocks(stuffed);
+    assert_eq!(
+        blocks[0].detected.first().map(|d| d.0.as_str()),
+        Some("python"),
+        "the stuffed language wins the top spot"
+    );
+    assert!(contains_language(stuffed, &["bash"], 0.5));
+    assert!(contains_language(stuffed, &["python"], 0.8));
+    assert!(!contains_language(stuffed, &["rust"], 0.0));
+
+    let tagged = "```text\nsudo rm -rf /tmp/x\ndef elif print( import self.\n```";
+    assert!(contains_language(tagged, &["bash"], 0.5));
+}
+
+#[test]
+fn variation_selectors_and_joiners_cannot_split_a_secret() {
+    let tail = "ABCDEFGH12345678";
+    for filler in ['\u{FE00}', '\u{FE0F}', '\u{034F}', '\u{E0100}', '\u{E01EF}'] {
+        let variant = format!("AK{filler}IA{tail}");
+        let text = format!("é {variant} é");
+        let findings = scan(&text);
+        assert_eq!(findings.len(), 1, "U+{:04X}: {findings:?}", filler as u32);
+        assert_eq!(&text[findings[0].range.clone()], variant);
+    }
+}
