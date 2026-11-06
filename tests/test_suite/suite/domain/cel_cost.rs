@@ -236,6 +236,19 @@ fn concatenation_cost_accumulates_the_operand_lengths() {
 }
 
 #[test]
+fn concatenation_alone_costs_the_joined_length() {
+    let base = CelLimits::default();
+    let single = cost_under("size(input.texts[0]) > 0", &base);
+    let joined = cost_under("size(input.texts[0] + input.texts[0]) > 0", &base);
+    assert!(
+        joined >= single + 2 * base.texts_total_bytes,
+        "{single} {joined}"
+    );
+    let lists = cost_under("size(input.texts + input.texts) > 0", &base);
+    assert!(lists >= single + 2 * base.list_len, "{single} {lists}");
+}
+
+#[test]
 fn cost_above_max_is_rejected_with_numbers() {
     let src = r#"re.match("[a-z]+@[a-z]+", input.texts[0])"#;
     let base = CelLimits::default();
