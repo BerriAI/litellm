@@ -28,7 +28,9 @@ use litellm_domain::money::{Money, Quantity};
 use litellm_domain::usage::Usage;
 use litellm_infra_postgres::billing::{BillingConfig, PgBillingRepo};
 use litellm_infra_postgres::ids::to_uuid;
-use litellm_ports::billing::{AdmitError, BillingError, BillingRepo, SettleItem, SettlementBatch};
+use litellm_ports::billing::{
+    AdmitError, BillingError, BillingRepo, EffectError, SettleItem, SettlementBatch,
+};
 use litellm_ports::end_users::EndUserError;
 use litellm_ports::jobs::JobError;
 use litellm_ports::limits::{AdmitOutcome, AdmitRequest, LimitKind, PriorityCheck, ScopeRequest};
@@ -99,6 +101,7 @@ async fn uncertain(l: &Ledger, tenant: FixtureIds, deployment: DeploymentId, n: 
         .collect();
     l.repo
         .settle(SettlementBatch {
+            effects: Vec::new(),
             release: Vec::new(),
             lease: Some(lease),
             items,
@@ -241,6 +244,7 @@ async fn contract_pause_blocks_only_hard_budget_admissions() {
         item.usage_detail = llm_detail(&l, d, usage);
         l.repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(lease),
                 items: vec![item],
@@ -379,6 +383,14 @@ fn admit_errors_map_explicitly() {
                 current: 2,
             }),
             AdmissionFailure::LeaseLost,
+        ),
+        (
+            AdmitError::Effect(EffectError::ParentNotFound),
+            AdmissionFailure::PreviousResponseNotFound,
+        ),
+        (
+            AdmitError::Effect(EffectError::ParentNotCompleted),
+            AdmissionFailure::PreviousResponseNotCompleted,
         ),
     ];
     for (error, want) in cases {
@@ -772,6 +784,7 @@ async fn org_level_backlog_blocks_only_operations_without_deployment() {
             .collect();
         l.repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 lease: Some(lease),
                 items,
                 release: Vec::new(),

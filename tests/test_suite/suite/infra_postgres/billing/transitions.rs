@@ -57,6 +57,7 @@ async fn settle_one(l: &Ledger, lease: Option<Lease>, item: SettleItem) -> Settl
     let settled = l
         .repo
         .settle(SettlementBatch {
+            effects: Vec::new(),
             release: Vec::new(),
             lease,
             items: vec![item],
@@ -1125,6 +1126,7 @@ async fn archived_operations_replay_from_tombstones() {
         let mixed = l
             .repo
             .settle(SettlementBatch {
+                effects: Vec::new(),
                 release: Vec::new(),
                 lease: Some(lease),
                 items: vec![
@@ -1178,6 +1180,7 @@ async fn evidence_needs_an_uncertain_operation_and_estimates_need_estimated_usag
         assert!(matches!(
             l.repo
                 .settle(SettlementBatch {
+                    effects: Vec::new(),
                     release: Vec::new(),
                     lease: Some(lease),
                     items: vec![upstream],
@@ -1192,6 +1195,7 @@ async fn evidence_needs_an_uncertain_operation_and_estimates_need_estimated_usag
         assert!(matches!(
             l.repo
                 .settle(SettlementBatch {
+                    effects: Vec::new(),
                     release: Vec::new(),
                     lease: Some(lease),
                     items: vec![resolve_event],

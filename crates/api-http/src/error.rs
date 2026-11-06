@@ -97,6 +97,8 @@ pub const RESERVED_CODES: &[&str] = &[
     "request_timeout",
     "rate_limiter_unavailable",
     "shutting_down",
+    "previous_response_not_found",
+    "previous_response_not_completed",
     "invalid_plan",
 ];
 
@@ -239,9 +241,10 @@ fn admission_status(failure: &AdmissionFailure) -> StatusCode {
         | AdmissionFailure::Forbidden
         | AdmissionFailure::EndUserCapacityExceeded
         | AdmissionFailure::EndUserAutoCreateDisabled => StatusCode::FORBIDDEN,
-        AdmissionFailure::TagNotAllowed { .. } | AdmissionFailure::PtuShareExceeded(_) => {
-            StatusCode::BAD_REQUEST
-        }
+        AdmissionFailure::TagNotAllowed { .. }
+        | AdmissionFailure::PtuShareExceeded(_)
+        | AdmissionFailure::PreviousResponseNotCompleted => StatusCode::BAD_REQUEST,
+        AdmissionFailure::PreviousResponseNotFound => StatusCode::NOT_FOUND,
         AdmissionFailure::BacklogBlocked(_)
         | AdmissionFailure::ConcurrencyUnavailable
         | AdmissionFailure::RateLimiterUnavailable

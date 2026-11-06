@@ -116,6 +116,7 @@ fn batch(fx: &ProbeFixture) -> Result<AdmissionBatch, SupportError> {
     let request = RequestId::from_ulid(Ulid::new());
     let team = TeamId::new(ulid(&fx.team)?);
     Ok(AdmissionBatch {
+        effects: Vec::new(),
         request_id: request,
         anchor: PeriodAnchor::Transaction,
         attribution: Attribution {

@@ -181,6 +181,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             });
         }
         Ok(CallPlan {
+            admit_effects: Vec::new(),
             ops,
             unboundable,
             ..plan

@@ -306,6 +306,7 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
 /// The plan of a count: the served group and nothing to reserve.
 fn plan(group: litellm_domain::ids::ModelGroupId) -> CallPlan {
     CallPlan {
+        admit_effects: Vec::new(),
         served_group: group,
         deployment: None,
         provider: None,

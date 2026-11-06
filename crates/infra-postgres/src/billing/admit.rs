@@ -25,7 +25,7 @@ use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use super::{BillingConfig, Statements};
+use super::{BillingConfig, Statements, effects};
 use crate::error::DbError;
 use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros};
 
@@ -232,7 +232,14 @@ pub(super) async fn admit(
     n: &mut Statements,
 ) -> Result<Admitted, AdmitError> {
     if b.ops.is_empty() {
-        return Ok(Admitted { ops: Vec::new() });
+        return if b.effects.is_empty() {
+            Ok(Admitted {
+                ops: Vec::new(),
+                effects: Vec::new(),
+            })
+        } else {
+            Err(AdmitError::InvalidBatch("effects need operations"))
+        };
     }
     let coverage = validate(&b)?;
     let cols = OpColumns::of(&b, ids)?;
@@ -244,13 +251,23 @@ pub(super) async fn admit(
         Ok(found) => found,
         Err(e) => return rollback(tx, e).await,
     };
+    let effects = match effects::admit_effects(&mut tx, &b.effects, n).await {
+        Ok(results) => results,
+        Err(e) => return rollback(tx, e).await,
+    };
     let S1Outcome::Inserted { anchor_us } = outcome else {
         tx.commit().await.map_err(persistence)?;
-        return Ok(Admitted { ops: admitted });
+        return Ok(Admitted {
+            ops: admitted,
+            effects,
+        });
     };
     if coverage.is_empty() {
         tx.commit().await.map_err(persistence)?;
-        return Ok(Admitted { ops: admitted });
+        return Ok(Admitted {
+            ops: admitted,
+            effects,
+        });
     }
     let loads: Vec<Load<'_>> = coverage
         .into_iter()
@@ -272,7 +289,10 @@ pub(super) async fn admit(
     match reserve(&mut tx, &loads, anchor_us, n).await {
         Ok(()) => {
             tx.commit().await.map_err(persistence)?;
-            Ok(Admitted { ops: admitted })
+            Ok(Admitted {
+                ops: admitted,
+                effects,
+            })
         }
         Err(e) => rollback(tx, e).await,
     }

@@ -1172,6 +1172,13 @@ impl BillingRepo for LedgerDown {
         self.inner.rebound(op, new_bound, lease).await
     }
 
+    async fn apply_effects(
+        &self,
+        effects: Vec<ledger::SettleEffect>,
+    ) -> Result<(), ledger::BillingError> {
+        self.inner.apply_effects(effects).await
+    }
+
     async fn abort_before_dispatch(
         &self,
         ops: &[OperationId],

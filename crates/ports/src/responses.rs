@@ -39,8 +39,26 @@ impl fmt::Debug for SealedBytes {
     }
 }
 
+/// A background Response admitted and waiting for its executor: written as a `queued` row by the
+/// admission transaction (`AdmitEffect::InsertQueuedResponse`), with no envelope and no output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewResponseRow {
+    pub id: ResponseId,
+    pub team: TeamId,
+    pub user: Option<UserId>,
+    pub service_account: Option<ServiceAccountId>,
+    pub key: ApiKeyId,
+    pub model_group: ModelGroupId,
+    pub previous_response: Option<ResponseId>,
+    pub depth: u32,
+    pub protocol: ResponseProtocol,
+    pub input_snapshot: Vec<ItemHash>,
+    pub created_at: Timestamp,
+    pub expires_at: Timestamp,
+}
+
 /// A Response in a stored terminal state, as written by the settlement transaction.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponseRecord {
     pub id: ResponseId,
     pub team: TeamId,

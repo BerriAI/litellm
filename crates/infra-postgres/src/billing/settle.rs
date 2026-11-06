@@ -30,8 +30,8 @@ use litellm_domain::usage::detail::UsageDetail;
 use litellm_domain::usage::event::{UsageEvent, UsageEventStatus};
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::billing::{
-    Accrual, BillingError, EventMeta, ExpireOutcome, Lease, SettleItem, SettleOutcome, Settled,
-    SettledItem, SettlementBatch,
+    Accrual, BillingError, EventMeta, ExpireOutcome, Lease, SettleEffect, SettleItem,
+    SettleOutcome, Settled, SettledItem, SettlementBatch,
 };
 use litellm_ports::clock::IdGen;
 use rust_decimal::Decimal;
@@ -40,7 +40,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::admit::{Account, Load, covers, insert_accounts};
-use super::{BillingConfig, Statements, bump_lease, parse_state, persistence};
+use super::{BillingConfig, Statements, bump_lease, effects, parse_state, persistence};
 use crate::error::DbError;
 use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 
@@ -195,6 +195,13 @@ pub(super) async fn settle(
     b: SettlementBatch,
     n: &mut Statements,
 ) -> Result<Settled, BillingError> {
+    if b.effects.iter().any(|effect| match effect {
+        SettleEffect::SaveResponse { op, .. } => !b.items.iter().any(|item| item.op == *op),
+    }) {
+        return Err(BillingError::InvalidBatch(
+            "an effect names an operation outside the batch",
+        ));
+    }
     let mut items = Vec::with_capacity(b.items.len() + b.release.len());
     for item in b.items {
         if !matches!(
@@ -212,7 +219,7 @@ pub(super) async fn settle(
         event: BillingEvent::AbortBeforeDispatch,
         payload: Payload::Bare,
     }));
-    transact(pool, idgen, b.lease, items, n).await
+    transact(pool, idgen, b.lease, items, &b.effects, n).await
 }
 
 fn metered(item: SettleItem) -> Item {
@@ -235,6 +242,7 @@ pub(super) async fn transact(
     idgen: &dyn IdGen,
     lease: Option<Lease>,
     items: Vec<Item>,
+    effects: &[SettleEffect],
     n: &mut Statements,
 ) -> Result<Settled, BillingError> {
     if items.is_empty() {
@@ -247,7 +255,7 @@ pub(super) async fn transact(
     let presented = lease.map_or(0, |lease| lease.generation);
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;
-    match decide_and_write(&mut tx, idgen, presented, items, &ids, n).await {
+    match decide_and_write(&mut tx, idgen, presented, items, &ids, effects, n).await {
         Ok(settled) => {
             tx.commit().await.map_err(persistence)?;
             Ok(settled)
@@ -363,6 +371,7 @@ async fn decide_and_write(
     presented: u64,
     items: Vec<Item>,
     ids: &[Uuid],
+    effects: &[SettleEffect],
     n: &mut Statements,
 ) -> Result<Settled, BillingError> {
     n.sent();
@@ -413,6 +422,7 @@ async fn decide_and_write(
             }
         }
     }
+    effects::settle_effects(tx, effects, n).await?;
     write(tx, &applied, idgen, n).await?;
     Ok(Settled { items: outcomes })
 }

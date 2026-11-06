@@ -72,6 +72,7 @@ async fn admitted(
 
 async fn settle(repo: &PgBillingRepo, lease: Lease, item: SettleItem) {
     repo.settle(SettlementBatch {
+        effects: Vec::new(),
         release: Vec::new(),
         lease: Some(lease),
         items: vec![item],

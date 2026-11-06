@@ -394,6 +394,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
     /// The admission of one probe: no budget scope, so no tenant limit applies.
     fn batch(&self, p: &Prepared, target: &Target<'_>, key: OperationKey) -> AdmissionBatch {
         AdmissionBatch {
+            effects: Vec::new(),
             request_id: key.request_id,
             anchor: PeriodAnchor::Transaction,
             attribution: Attribution {
@@ -553,6 +554,7 @@ impl<B: BillingRepo, T: SystemTeamRepo> ActiveProbe<B, T> {
                 .services
                 .billing
                 .settle(SettlementBatch {
+                    effects: Vec::new(),
                     lease: Some(dispatch.lease),
                     items: vec![item],
                     release: Vec::new(),

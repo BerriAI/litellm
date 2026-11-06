@@ -302,6 +302,17 @@ fn admission_rows() -> Vec<Row> {
         unavailable(AdmissionFailure::NotReady, "not_ready"),
         unavailable(AdmissionFailure::LeaseLost, "lease_lost"),
         row(
+            AdmissionFailure::PreviousResponseNotFound,
+            404,
+            "previous_response_not_found",
+            "not_found_error",
+            "not_found_error",
+        ),
+        invalid(
+            AdmissionFailure::PreviousResponseNotCompleted,
+            "previous_response_not_completed",
+        ),
+        row(
             AdmissionFailure::InvalidPlan("op 3 has no parent".to_owned()),
             500,
             "invalid_plan",
@@ -651,6 +662,8 @@ fn variants_are_enumerated(e: &AppError) {
             | AdmissionFailure::NotReady
             | AdmissionFailure::LeaseLost
             | AdmissionFailure::Unboundable(_)
+            | AdmissionFailure::PreviousResponseNotFound
+            | AdmissionFailure::PreviousResponseNotCompleted
             | AdmissionFailure::InvalidPlan(_) => {}
         },
         AppError::Routing(r) => match r {
