@@ -247,6 +247,14 @@ impl ManagedResourceService {
 
     /// The enabled deployments of every group the caller may use; a group the caller may not use,
     /// or one without a deployment, fails the creation.
+    pub fn candidates(
+        &self,
+        principal: &Principal,
+        groups: &[ModelGroupId],
+    ) -> Result<Vec<DeploymentRow>, AppError> {
+        self.targets(principal, groups)
+    }
+
     fn targets(
         &self,
         principal: &Principal,
@@ -385,6 +393,52 @@ impl ManagedResourceService {
             }
         }
         Ok(())
+    }
+
+    /// The children of `parent` the caller may see, from the cursor, at most `limit`.
+    pub async fn list_children(
+        &self,
+        principal: &Principal,
+        parent: &ManagedId,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<ResourceRow>, AppError> {
+        let viewer = viewer_of(principal);
+        let now = self.clock.now();
+        let cursor = after
+            .map(ManagedId::parse)
+            .transpose()
+            .map_err(|_| AppError::NotFound)?;
+        let rows = self
+            .repo
+            .children(parent, cursor.as_ref(), limit)
+            .await
+            .map_err(store_error)?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| listed(&viewer, row, now))
+            .collect())
+    }
+
+    /// Hides the active children of a resource that was deleted. Their provider copies go with
+    /// the parent's, so the compensation finds them already gone.
+    pub async fn cascade(&self, parent: &ResourceRow) -> Result<(), AppError> {
+        let mut cursor: Option<ManagedId> = None;
+        loop {
+            let page = self
+                .repo
+                .children(&parent.id, cursor.as_ref(), self.cfg.batch)
+                .await
+                .map_err(store_error)?;
+            let last = page.len() < usize::try_from(self.cfg.batch).unwrap_or(usize::MAX);
+            cursor = page.last().map(|child| child.id.clone());
+            for child in page.iter().filter(|child| child.state == ResourceState::Active) {
+                self.move_to(child, ResourceEvent::Delete).await?;
+            }
+            if last {
+                return Ok(());
+            }
+        }
     }
 
     /// Gives up the provider copies of an orphaned resource on the word of an operator holding

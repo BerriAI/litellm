@@ -611,6 +611,16 @@ impl AssistantsProvider for StubRefusing {
         refuse!()
     }
 
+    fn update_assistant_on<'a>(
+        &'a self,
+        _: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        _: &'a ProviderResourceRef,
+        _: &'a assistants::UpdateAssistantRequest,
+    ) -> ProviderFuture<'a, assistants::Assistant> {
+        refuse!()
+    }
+
     fn delete_assistant_on<'a>(
         &'a self,
         _: &'a DeploymentView<'a>,
@@ -632,6 +642,16 @@ impl AssistantsProvider for StubRefusing {
         _: &'a DeploymentView<'a>,
         _: &'a ResolvedCredentials,
         _: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, assistants::Thread> {
+        refuse!()
+    }
+
+    fn update_thread_on<'a>(
+        &'a self,
+        _: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        _: &'a ProviderResourceRef,
+        _: &'a assistants::UpdateThreadRequest,
     ) -> ProviderFuture<'a, assistants::Thread> {
         refuse!()
     }
@@ -660,6 +680,27 @@ impl AssistantsProvider for StubRefusing {
         _: &'a ProviderResourceRef,
         _: &'a ProviderResourceRef,
     ) -> ProviderFuture<'a, assistants::Message> {
+        refuse!()
+    }
+
+    fn update_message_on<'a>(
+        &'a self,
+        _: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        _: &'a ProviderResourceRef,
+        _: &'a ProviderResourceRef,
+        _: &'a assistants::UpdateMessageRequest,
+    ) -> ProviderFuture<'a, assistants::Message> {
+        refuse!()
+    }
+
+    fn delete_message_on<'a>(
+        &'a self,
+        _: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        _: &'a ProviderResourceRef,
+        _: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, DeleteOutcome> {
         refuse!()
     }
 
@@ -772,6 +813,16 @@ impl EvalsProvider for StubRefusing {
         refuse!()
     }
 
+    fn update_on<'a>(
+        &'a self,
+        _: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        _: &'a ProviderResourceRef,
+        _: &'a evals::UpdateRequest,
+    ) -> ProviderFuture<'a, evals::Eval> {
+        refuse!()
+    }
+
     fn delete_on<'a>(
         &'a self,
         _: &'a DeploymentView<'a>,
@@ -814,6 +865,26 @@ impl EvalsProvider for StubRefusing {
         _: &'a ProviderJobRef,
         _: &'a evals::EvalRun,
     ) -> ProviderFuture<'a, Usage> {
+        refuse!()
+    }
+
+    fn get_run_on<'a>(
+        &'a self,
+        _: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        _: &'a ProviderResourceRef,
+        _: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, evals::EvalRun> {
+        refuse!()
+    }
+
+    fn delete_run_on<'a>(
+        &'a self,
+        _: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        _: &'a ProviderResourceRef,
+        _: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, DeleteOutcome> {
         refuse!()
     }
 }

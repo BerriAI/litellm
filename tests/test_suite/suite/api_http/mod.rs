@@ -41,6 +41,7 @@ mod admission_http;
 mod error;
 mod inference;
 mod ops;
+mod resources_routes;
 mod responses_routes;
 
 type TestReloader = Reloader<PgSnapshotSource, PgCatalogStore, SystemClock>;

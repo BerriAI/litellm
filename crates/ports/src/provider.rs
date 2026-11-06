@@ -807,6 +807,14 @@ pub trait AssistantsProvider: Provider {
         assistant: &'a ProviderResourceRef,
     ) -> ProviderFuture<'a, assistants::Assistant>;
 
+    fn update_assistant_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        assistant: &'a ProviderResourceRef,
+        request: &'a assistants::UpdateAssistantRequest,
+    ) -> ProviderFuture<'a, assistants::Assistant>;
+
     fn delete_assistant_on<'a>(
         &'a self,
         d: &'a DeploymentView<'a>,
@@ -824,6 +832,14 @@ pub trait AssistantsProvider: Provider {
         d: &'a DeploymentView<'a>,
         c: &'a ResolvedCredentials,
         thread: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, assistants::Thread>;
+
+    fn update_thread_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        thread: &'a ProviderResourceRef,
+        request: &'a assistants::UpdateThreadRequest,
     ) -> ProviderFuture<'a, assistants::Thread>;
 
     fn delete_thread_on<'a>(
@@ -846,6 +862,23 @@ pub trait AssistantsProvider: Provider {
         thread: &'a ProviderResourceRef,
         message: &'a ProviderResourceRef,
     ) -> ProviderFuture<'a, assistants::Message>;
+
+    fn update_message_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        thread: &'a ProviderResourceRef,
+        message: &'a ProviderResourceRef,
+        request: &'a assistants::UpdateMessageRequest,
+    ) -> ProviderFuture<'a, assistants::Message>;
+
+    fn delete_message_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        thread: &'a ProviderResourceRef,
+        message: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, DeleteOutcome>;
 
     /// Starts a non-streaming run on `thread` (§8.18.3 D); a streamed run is a Call.
     fn submit_run<'a>(
@@ -933,6 +966,14 @@ pub trait EvalsProvider: Provider {
         eval: &'a ProviderResourceRef,
     ) -> ProviderFuture<'a, evals::Eval>;
 
+    fn update_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        eval: &'a ProviderResourceRef,
+        request: &'a evals::UpdateRequest,
+    ) -> ProviderFuture<'a, evals::Eval>;
+
     fn delete_on<'a>(
         &'a self,
         d: &'a DeploymentView<'a>,
@@ -967,6 +1008,22 @@ pub trait EvalsProvider: Provider {
         job: &'a ProviderJobRef,
         status: &'a evals::EvalRun,
     ) -> ProviderFuture<'a, Usage>;
+
+    fn get_run_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        eval: &'a ProviderResourceRef,
+        run: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, evals::EvalRun>;
+
+    fn delete_run_on<'a>(
+        &'a self,
+        d: &'a DeploymentView<'a>,
+        c: &'a ResolvedCredentials,
+        eval: &'a ProviderResourceRef,
+        run: &'a ProviderResourceRef,
+    ) -> ProviderFuture<'a, DeleteOutcome>;
 }
 
 pub trait VectorStoresProvider: Provider {

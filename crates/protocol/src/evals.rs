@@ -57,9 +57,30 @@ literal_enum! {
     }
 }
 
+/// What a run status means to the gateway. A literal outside the list is `Unknown`, never read
+/// as a finished run: settlement waits for a status it recognises.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunPhase {
+    Active,
+    Completed,
+    Failed,
+    Canceled,
+    Unknown,
+}
+
 impl RunStatus {
     pub fn is_canceled(&self) -> bool {
         matches!(self, Self::Canceled | Self::Cancelled)
+    }
+
+    pub fn phase(&self) -> RunPhase {
+        match self {
+            Self::Queued | Self::InProgress => RunPhase::Active,
+            Self::Completed => RunPhase::Completed,
+            Self::Failed => RunPhase::Failed,
+            Self::Canceled | Self::Cancelled => RunPhase::Canceled,
+            Self::Other(_) => RunPhase::Unknown,
+        }
     }
 }
 
@@ -98,3 +119,13 @@ pub struct ModelUsage {
 }
 
 pub type EvalRunPage = Page<EvalRun>;
+
+/// `POST /v1/evals/{id}`. Only these fields are forwarded; an unknown one is refused.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+}

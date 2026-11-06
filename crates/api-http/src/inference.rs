@@ -211,6 +211,7 @@ pub fn router<A: ApiAuthentication + 'static>(
         .route("/v1/models/{*id}", get(get_model::<A>))
         .route(EVENT_LOGGING_PATH, post(event_logging::<A>))
         .merge(crate::responses::routes::<A>())
+        .merge(crate::resources::routes::<A>())
         .merge(inference_health::<A>())
         .with_state(http)
 }
@@ -456,6 +457,25 @@ async fn read_chunks(
         }
     }
     Ok(kept.freeze())
+}
+
+/// The body of a management request under the edge's size limit and read timeouts.
+pub(crate) async fn read_managed_body<A: ApiAuthentication>(
+    http: &Http<A>,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<Bytes, AppError> {
+    let limit = http.edge.max_body_bytes;
+    read_body(
+        body,
+        headers,
+        limit,
+        http.edge.body_idle_timeout,
+        http.edge.body_read_timeout,
+        true,
+    )
+    .await
+    .map_err(|error| body_failure(&error, limit))
 }
 
 fn body_failure(error: &BodyError, limit: usize) -> AppError {
