@@ -2736,6 +2736,26 @@ async fn jwt_fallback_team_is_confined_to_the_provider_org() {
         );
         let own = rig.inference(&rig.jwt(json!({}))).await.unwrap();
         assert_eq!((own.team, own.org), (rig.fx.team, org));
+
+        let dave = rig.fx.h.user("dave@example.test", None).await;
+        rig.fx
+            .h
+            .member(dave, org, Some(rig.fx.team), Role::Member)
+            .await;
+        rig.fx
+            .h
+            .member(dave, other_org, Some(other_team), Role::Member)
+            .await;
+        rig.link(provider, dave, "dave").await;
+        let both = rig
+            .inference(&rig.jwt(json!({"sub": "dave"})))
+            .await
+            .unwrap();
+        assert_eq!(
+            (both.team, both.org),
+            (rig.fx.team, org),
+            "memberships of other organizations do not make the user's team ambiguous"
+        );
         rig.stop().await;
     })
     .await;
