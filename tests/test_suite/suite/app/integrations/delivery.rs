@@ -21,7 +21,9 @@ use litellm_domain::alerting::{AlertType, Level};
 use litellm_domain::credential::{CredentialKind, credential_aad};
 use litellm_domain::guardrails::Mode;
 use litellm_domain::guardrails::failure::GuardrailStatus;
-use litellm_domain::ids::{ApiKeyId, CredentialId, InstanceId, IntegrationId, OrgId, TeamId};
+use litellm_domain::ids::{
+    ApiKeyId, CredentialId, InstanceId, IntegrationId, OrgId, TeamId, UserId,
+};
 use litellm_domain::integrations::policy::ContentMode;
 use litellm_domain::integrations::{BatchPolicy, IntegrationKind, IntegrationScope};
 use litellm_domain::secret_ref::SecretRef;
@@ -194,6 +196,13 @@ impl ServiceMetrics for Recorder {
 struct NoSecrets;
 
 impl IntegrationSecrets for NoSecrets {
+    fn authorize<'a>(
+        &'a self,
+        _rec: &'a IntegrationRecord,
+    ) -> BoxFuture<'a, Result<(), SecretOpenError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn open<'a>(
         &'a self,
         _rec: &'a IntegrationRecord,
@@ -205,6 +214,13 @@ impl IntegrationSecrets for NoSecrets {
 struct FixedToken(&'static str);
 
 impl IntegrationSecrets for FixedToken {
+    fn authorize<'a>(
+        &'a self,
+        _rec: &'a IntegrationRecord,
+    ) -> BoxFuture<'a, Result<(), SecretOpenError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn open<'a>(
         &'a self,
         _rec: &'a IntegrationRecord,
@@ -1285,14 +1301,15 @@ async fn partial_batch_waits_max_linger_and_coalesces_late_events() {
     .await;
 }
 
+const ORIGIN: &str = "https://hooks.example.test";
+const ENDPOINT: &str = "https://hooks.example.test/ingest";
+const FOREIGN_ENDPOINT: &str = "https://collector.attacker.test/ingest";
+
 struct Rows(Vec<CredentialRow>);
 
 impl CredentialRows for Rows {
-    fn row(&self, owner: Option<OrgId>, id: CredentialId) -> Option<CredentialRow> {
-        self.0
-            .iter()
-            .find(|row| row.id == id && row.owner_org == owner)
-            .cloned()
+    fn row(&self, id: CredentialId) -> Option<CredentialRow> {
+        self.0.iter().find(|row| row.id == id).cloned()
     }
 }
 
@@ -1324,14 +1341,18 @@ fn kek() -> KekId {
     KekId("kek-1".to_owned())
 }
 
-fn destination(scope: IntegrationScope, credential: Option<CredentialId>) -> IntegrationRecord {
+fn destination(
+    scope: IntegrationScope,
+    credential: Option<CredentialId>,
+    endpoint: &str,
+) -> IntegrationRecord {
     IntegrationRecord {
         id: IntegrationId::new(Ulid::new()),
         kind: IntegrationKind::GenericApi,
         scope,
         name: "dest".to_owned(),
         enabled: true,
-        config: json!({}),
+        config: json!({ "endpoint": endpoint }),
         credential_id: credential,
         event_kinds: vec![],
         suppress_inherited: false,
@@ -1341,129 +1362,289 @@ fn destination(scope: IntegrationScope, credential: Option<CredentialId>) -> Int
     }
 }
 
+type Opener = SecretOpener<PgCredentialRepo, Arc<KeyRing>, Resolver, Rows>;
+
+/// Credentials of two organizations and of the platform, all bound to [`ORIGIN`] except the
+/// ones named for what they lack.
+struct OpenerFixture {
+    env: Env,
+    opener: Opener,
+    cache: Arc<PlaintextCache>,
+    org_a: OrgId,
+    team_a: TeamId,
+    org_b: OrgId,
+    global: CredentialId,
+    org_a_cred: CredentialId,
+    org_b_cred: CredentialId,
+    api_key: CredentialId,
+    external: CredentialId,
+    personal: CredentialId,
+    no_origins: CredentialId,
+}
+
+async fn opener_fixture(case: &str) -> OpenerFixture {
+    let env = setup(case).await;
+    PgKekStore::new(&env.pools)
+        .initialize(&kek())
+        .await
+        .unwrap();
+    let ring = Arc::new(key_ring());
+    let cache = Arc::new(PlaintextCache::new(Duration::from_secs(300), 100));
+    let service = Arc::new(CredentialService::new(
+        PgCredentialRepo::new(&env.pools),
+        Arc::clone(&ring),
+        Arc::clone(&cache),
+    ));
+    let (a, b) = (env.tenant().await, env.tenant().await);
+    let (org_a, org_b) = (OrgId::new(a.org), OrgId::new(b.org));
+    let create = |scope, name: &'static str, kind, payload: &'static [u8]| {
+        let service = Arc::clone(&service);
+        async move {
+            service
+                .create(scope, None, name, kind, payload, &kek())
+                .await
+                .unwrap()
+        }
+    };
+    let secret = CredentialKind::IntegrationSecret;
+    let global = create(
+        ConfigScope::Global,
+        "g",
+        secret,
+        br#"{"values":{"token":"inline-tok","signing":"secret://env/OPENER_TEST_REF"}}"#,
+    )
+    .await;
+    let org_a_cred = create(
+        ConfigScope::Org(org_a),
+        "a",
+        secret,
+        br#"{"values":{"token":"org-a-tok"}}"#,
+    )
+    .await;
+    let org_b_cred = create(
+        ConfigScope::Org(org_b),
+        "b",
+        secret,
+        br#"{"values":{"token":"org-b-tok"}}"#,
+    )
+    .await;
+    let no_origins = create(
+        ConfigScope::Org(org_a),
+        "n",
+        secret,
+        br#"{"values":{"token":"no-origin-tok"}}"#,
+    )
+    .await;
+    let api_key = create(
+        ConfigScope::Global,
+        "k",
+        CredentialKind::ApiKey,
+        br#"{"api_key":"k"}"#,
+    )
+    .await;
+    let source = PgSnapshotSource::new(
+        &env.pools,
+        SecretValue::new(env._db.url()),
+        format!("litellm-test-delivery-{}", Ulid::new()),
+    );
+    let snapshot = source.load_full().await.unwrap();
+    let mut rows: Vec<CredentialRow> = snapshot
+        .global
+        .credentials
+        .into_iter()
+        .chain(snapshot.orgs.into_values().flat_map(|o| o.credentials))
+        .map(|mut row| {
+            if row.id != no_origins {
+                row.allowed_origins = vec![ORIGIN.to_owned()];
+            }
+            row
+        })
+        .collect();
+    let manual = |id: CredentialId, user: Option<UserId>, payload: &[u8]| CredentialRow {
+        id,
+        owner_org: Some(org_a),
+        owner_user_id: user,
+        name: id.to_string(),
+        kind: secret,
+        allowed_provider: None,
+        allowed_origins: vec![ORIGIN.to_owned()],
+        sealed: ring.seal(&kek(), &credential_aad(id), payload).unwrap(),
+        version: 1,
+    };
+    let external = CredentialId::new(Ulid::new());
+    let personal = CredentialId::new(Ulid::new());
+    rows.push(manual(
+        external,
+        None,
+        br#"{"values":{"token":"secret://env/OPENER_TEST_REF"}}"#,
+    ));
+    rows.push(manual(
+        personal,
+        Some(UserId::new(Ulid::new())),
+        br#"{"values":{"token":"personal-tok"}}"#,
+    ));
+    OpenerFixture {
+        env,
+        opener: SecretOpener::new(service, Resolver, Rows(rows)),
+        cache,
+        org_a,
+        team_a: TeamId::new(a.team),
+        org_b,
+        global,
+        org_a_cred,
+        org_b_cred,
+        api_key,
+        external,
+        personal,
+        no_origins,
+    }
+}
+
+impl OpenerFixture {
+    async fn open(
+        &self,
+        scope: IntegrationScope,
+        credential: CredentialId,
+        endpoint: &str,
+    ) -> Result<BTreeMap<String, SecretValue>, SecretOpenError> {
+        self.opener
+            .open(&destination(scope, Some(credential), endpoint))
+            .await
+    }
+
+    async fn decrypted(&self, credential: CredentialId) -> bool {
+        self.cache.get(credential, 1).await.is_some()
+    }
+}
+
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
 async fn secret_opener_opens_the_destinations_own_credential() {
     bounded(async {
-        let env = setup("delivery_opener").await;
-        PgKekStore::new(&env.pools)
-            .initialize(&kek())
-            .await
-            .unwrap();
-        let ring = Arc::new(key_ring());
-        let service = Arc::new(CredentialService::new(
-            PgCredentialRepo::new(&env.pools),
-            Arc::clone(&ring),
-            Arc::new(PlaintextCache::new(Duration::from_secs(300), 100)),
-        ));
-        let ids = env.tenant().await;
-        let org = OrgId::new(ids.org);
-        let global_cred = service
-            .create(
-                ConfigScope::Global,
-                None,
-                "g",
-                CredentialKind::IntegrationSecret,
-                br#"{"values":{"token":"inline-tok","signing":"secret://env/OPENER_TEST_REF"}}"#,
-                &kek(),
-            )
-            .await
-            .unwrap();
-        let org_cred = service
-            .create(
-                ConfigScope::Org(org),
-                None,
-                "o",
-                CredentialKind::IntegrationSecret,
-                br#"{"values":{"token":"org-tok"}}"#,
-                &kek(),
-            )
-            .await
-            .unwrap();
-        let api_key_cred = service
-            .create(
-                ConfigScope::Global,
-                None,
-                "k",
-                CredentialKind::ApiKey,
-                br#"{"api_key":"k"}"#,
-                &kek(),
-            )
-            .await
-            .unwrap();
-        let source = PgSnapshotSource::new(
-            &env.pools,
-            SecretValue::new(env._db.url()),
-            format!("litellm-test-delivery-{}", Ulid::new()),
-        );
-        let snapshot = source.load_full().await.unwrap();
-        let mut rows: Vec<CredentialRow> = snapshot
-            .global
-            .credentials
-            .into_iter()
-            .chain(snapshot.orgs.into_values().flat_map(|o| o.credentials))
-            .collect();
-        let external = CredentialId::new(Ulid::new());
-        rows.push(CredentialRow {
-            id: external,
-            owner_org: Some(org),
-            owner_user_id: None,
-            name: "external".to_owned(),
-            kind: CredentialKind::IntegrationSecret,
-            allowed_provider: None,
-            allowed_origins: vec![],
-            sealed: ring
-                .seal(
-                    &kek(),
-                    &credential_aad(external),
-                    br#"{"values":{"token":"secret://env/OPENER_TEST_REF"}}"#,
-                )
-                .unwrap(),
-            version: 1,
-        });
-        let opener = SecretOpener::new(service, Resolver, Rows(rows));
-        let secrets = |scope, credential| {
-            let rec = destination(scope, credential);
-            let opener = &opener;
-            async move { opener.open(&rec).await }
+        let fx = opener_fixture("delivery_opener").await;
+        let global = IntegrationScope::Global;
+        let org = IntegrationScope::Org(fx.org_a);
+        let team = IntegrationScope::Team {
+            org: fx.org_a,
+            team: fx.team_a,
         };
 
-        let opened = secrets(IntegrationScope::Global, Some(global_cred))
-            .await
-            .unwrap();
+        let opened = fx.open(global, fx.global, ENDPOINT).await.unwrap();
         assert_eq!(opened["token"].expose(), "inline-tok");
         assert_eq!(opened["signing"].expose(), "resolved-value");
-        let opened = secrets(IntegrationScope::Org(org), Some(org_cred))
-            .await
-            .unwrap();
+        let opened = fx.open(org, fx.org_a_cred, ENDPOINT).await.unwrap();
         assert_eq!(opened.len(), 1);
-        assert_eq!(opened["token"].expose(), "org-tok");
-        assert!(
-            secrets(IntegrationScope::Global, None)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(opened["token"].expose(), "org-a-tok");
+        let opened = fx.open(team, fx.org_a_cred, ENDPOINT).await.unwrap();
+        assert_eq!(opened["token"].expose(), "org-a-tok");
+        let bare = destination(global, None, ENDPOINT);
+        assert!(fx.opener.open(&bare).await.unwrap().is_empty());
         assert_eq!(
-            secrets(IntegrationScope::Org(org), Some(global_cred))
-                .await
-                .unwrap_err(),
-            SecretOpenError::NotFound,
-            "an org destination cannot use a gateway-wide credential"
-        );
-        assert_eq!(
-            secrets(IntegrationScope::Org(org), Some(external))
-                .await
-                .unwrap_err(),
+            fx.open(org, fx.external, ENDPOINT).await.unwrap_err(),
             SecretOpenError::ReferenceNotAllowed
         );
         assert_eq!(
-            secrets(IntegrationScope::Global, Some(api_key_cred))
-                .await
-                .unwrap_err(),
+            fx.open(global, fx.api_key, ENDPOINT).await.unwrap_err(),
             SecretOpenError::Invalid
         );
-        env.close().await;
+        fx.env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn credential_of_another_scope_is_refused_without_revealing_existence() {
+    bounded(async {
+        let fx = opener_fixture("delivery_opener_scope").await;
+        let org_a = IntegrationScope::Org(fx.org_a);
+        let missing = CredentialId::new(Ulid::new());
+        let cases = [
+            ("org A destination, org B credential", org_a, fx.org_b_cred),
+            ("org A destination, platform credential", org_a, fx.global),
+            (
+                "platform destination, org credential",
+                IntegrationScope::Global,
+                fx.org_a_cred,
+            ),
+            (
+                "org B destination, org A credential",
+                IntegrationScope::Org(fx.org_b),
+                fx.org_a_cred,
+            ),
+            ("org A destination, personal credential", org_a, fx.personal),
+            ("org A destination, unknown credential", org_a, missing),
+        ];
+        for (what, scope, credential) in cases {
+            assert_eq!(
+                fx.open(scope, credential, ENDPOINT).await.unwrap_err(),
+                SecretOpenError::NotFound,
+                "{what}: the answer must be the same as for a credential that does not exist"
+            );
+            assert!(
+                !fx.decrypted(credential).await,
+                "{what}: nothing was decrypted"
+            );
+        }
+        fx.env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn endpoint_outside_allowed_origins_is_refused_before_decrypting() {
+    bounded(async {
+        let fx = opener_fixture("delivery_opener_origin").await;
+        let org = IntegrationScope::Org(fx.org_a);
+        for (credential, endpoint) in [
+            (fx.org_a_cred, FOREIGN_ENDPOINT),
+            (fx.org_a_cred, "http://hooks.example.test/ingest"),
+            (fx.no_origins, ENDPOINT),
+        ] {
+            assert_eq!(
+                fx.open(org, credential, endpoint).await.unwrap_err(),
+                SecretOpenError::OriginNotAllowed,
+                "{endpoint}"
+            );
+            let rec = destination(org, Some(credential), endpoint);
+            assert_eq!(
+                fx.opener.authorize(&rec).await.unwrap_err(),
+                SecretOpenError::OriginNotAllowed
+            );
+            assert!(
+                !fx.decrypted(credential).await,
+                "{endpoint}: nothing was decrypted"
+            );
+        }
+        let valid = destination(org, Some(fx.org_a_cred), ENDPOINT);
+        fx.opener.authorize(&valid).await.unwrap();
+        assert!(
+            !fx.decrypted(fx.org_a_cred).await,
+            "authorize never decrypts"
+        );
+        fx.env.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn updated_endpoint_is_checked_again_on_the_next_open() {
+    bounded(async {
+        let fx = opener_fixture("delivery_opener_update").await;
+        let org = IntegrationScope::Org(fx.org_a);
+        let mut rec = destination(org, Some(fx.org_a_cred), ENDPOINT);
+        fx.opener.open(&rec).await.unwrap();
+        assert!(fx.decrypted(fx.org_a_cred).await);
+
+        rec.config = json!({ "endpoint": FOREIGN_ENDPOINT });
+        assert_eq!(
+            fx.opener.open(&rec).await.unwrap_err(),
+            SecretOpenError::OriginNotAllowed,
+            "a plaintext cached for the old endpoint is not handed to the new one"
+        );
+        fx.env.close().await;
     })
     .await;
 }

@@ -1,14 +1,20 @@
 //! Opens the secrets of a destination (plan D5): the `integration_secret` credential the
 //! destination references, decrypted through the credential service and its plaintext cache.
-//! The values live only as long as the caller keeps the returned map.
+//! Before anything is decrypted the credential is bound to the destination: it must belong to
+//! the destination's own scope (a platform destination uses platform credentials, an
+//! organization, team or key destination its organization's) and its `allowed_origins` must
+//! cover the destination's current endpoint. The values live only as long as the caller keeps
+//! the returned map.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use litellm_domain::credential::CredentialPayload;
-use litellm_domain::ids::{CredentialId, OrgId};
-use litellm_domain::integrations::IntegrationScope;
+use litellm_domain::ids::CredentialId;
+use litellm_domain::integrations::binding::{
+    BindingError, CredentialFacts, check_binding, endpoint_of, scope_owner,
+};
 use litellm_domain::secret_ref::SecretField;
 use litellm_ports::config::CredentialRow;
 use litellm_ports::credentials::CredentialRepo;
@@ -20,40 +26,68 @@ use crate::config::SnapshotHandle;
 use crate::secrets::{CredentialService, CredentialServiceError};
 
 /// Why a destination's secrets could not be opened. No variant carries credential material.
+/// `NotFound` covers both a missing credential and one that is not the destination's to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SecretOpenError {
-    #[error("the destination's credential is not in the configuration")]
+    #[error("the destination's credential is not available to it")]
     NotFound,
     #[error("the destination's credential cannot be opened")]
     Invalid,
     #[error("an external secret reference is only allowed on global destinations")]
     ReferenceNotAllowed,
+    #[error("the destination endpoint is not an allowed origin of its credential")]
+    OriginNotAllowed,
     #[error("the secret backend is unavailable")]
     Unavailable,
 }
 
+impl From<BindingError> for SecretOpenError {
+    fn from(error: BindingError) -> Self {
+        match error {
+            BindingError::NotFound => Self::NotFound,
+            BindingError::OriginNotAllowed => Self::OriginNotAllowed,
+        }
+    }
+}
+
 /// The secrets of a destination, by name.
 pub trait IntegrationSecrets: Send + Sync {
+    /// Checks, without decrypting, that the destination's credential (if any) belongs to its
+    /// scope and covers its endpoint. Destination writes call it so a bad configuration is
+    /// refused when it is stored; every send goes through [`IntegrationSecrets::open`], which
+    /// repeats it against the current record.
+    fn authorize<'a>(
+        &'a self,
+        rec: &'a IntegrationRecord,
+    ) -> BoxFuture<'a, Result<(), SecretOpenError>>;
+
     fn open<'a>(
         &'a self,
         rec: &'a IntegrationRecord,
     ) -> BoxFuture<'a, Result<BTreeMap<String, SecretValue>, SecretOpenError>>;
 }
 
-/// Where stored credential rows are found: the gateway-wide ones for `owner = None`, the
-/// organization's own otherwise.
+/// Where stored credential rows are found, whatever their owner: the caller decides whether
+/// the owner fits.
 pub trait CredentialRows: Send + Sync {
-    fn row(&self, owner: Option<OrgId>, id: CredentialId) -> Option<CredentialRow>;
+    fn row(&self, id: CredentialId) -> Option<CredentialRow>;
 }
 
 impl CredentialRows for SnapshotHandle {
-    fn row(&self, owner: Option<OrgId>, id: CredentialId) -> Option<CredentialRow> {
+    fn row(&self, id: CredentialId) -> Option<CredentialRow> {
         let snapshot = self.load();
-        let rows = match owner {
-            None => &snapshot.global.credentials,
-            Some(org) => &snapshot.orgs.get(&org)?.credentials,
-        };
-        rows.iter().find(|row| row.id == id).cloned()
+        snapshot
+            .global
+            .credentials
+            .iter()
+            .chain(
+                snapshot
+                    .orgs
+                    .values()
+                    .flat_map(|org| org.credentials.iter()),
+            )
+            .find(|row| row.id == id)
+            .cloned()
     }
 }
 
@@ -74,15 +108,33 @@ impl<R: CredentialRepo, E: Envelope, S: SecretResolver, C: CredentialRows>
         }
     }
 
+    /// The destination's credential row once it is bound to the destination, `None` when the
+    /// destination has no credential.
+    fn bound_row(&self, rec: &IntegrationRecord) -> Result<Option<CredentialRow>, SecretOpenError> {
+        let Some(id) = rec.credential_id else {
+            return Ok(None);
+        };
+        let row = self.rows.row(id).ok_or(SecretOpenError::NotFound)?;
+        check_binding(
+            &rec.scope,
+            endpoint_of(&rec.config).as_ref(),
+            CredentialFacts {
+                owner_org: row.owner_org,
+                owner_user: row.owner_user_id,
+                allowed_origins: &row.allowed_origins,
+            },
+        )?;
+        Ok(Some(row))
+    }
+
     async fn open_secrets(
         &self,
         rec: &IntegrationRecord,
     ) -> Result<BTreeMap<String, SecretValue>, SecretOpenError> {
-        let Some(id) = rec.credential_id else {
+        let Some(row) = self.bound_row(rec)? else {
             return Ok(BTreeMap::new());
         };
-        let owner = owner_of(&rec.scope);
-        let row = self.rows.row(owner, id).ok_or(SecretOpenError::NotFound)?;
+        let platform = scope_owner(&rec.scope).is_none();
         let payload = self.service.open(&row).await.map_err(service_error)?;
         let CredentialPayload::IntegrationSecret(secrets) = payload else {
             return Err(SecretOpenError::Invalid);
@@ -91,7 +143,7 @@ impl<R: CredentialRepo, E: Envelope, S: SecretResolver, C: CredentialRows>
         for (name, field) in secrets.values {
             let value = match field {
                 SecretField::Inline(value) => value,
-                SecretField::Reference(_) if owner.is_some() => {
+                SecretField::Reference(_) if !platform => {
                     return Err(SecretOpenError::ReferenceNotAllowed);
                 }
                 SecretField::Reference(reference) => self
@@ -109,20 +161,18 @@ impl<R: CredentialRepo, E: Envelope, S: SecretResolver, C: CredentialRows>
 impl<R: CredentialRepo, E: Envelope, S: SecretResolver, C: CredentialRows> IntegrationSecrets
     for SecretOpener<R, E, S, C>
 {
+    fn authorize<'a>(
+        &'a self,
+        rec: &'a IntegrationRecord,
+    ) -> BoxFuture<'a, Result<(), SecretOpenError>> {
+        Box::pin(async move { self.bound_row(rec).map(|_| ()) })
+    }
+
     fn open<'a>(
         &'a self,
         rec: &'a IntegrationRecord,
     ) -> BoxFuture<'a, Result<BTreeMap<String, SecretValue>, SecretOpenError>> {
         Box::pin(self.open_secrets(rec))
-    }
-}
-
-fn owner_of(scope: &IntegrationScope) -> Option<OrgId> {
-    match scope {
-        IntegrationScope::Global => None,
-        IntegrationScope::Org(org)
-        | IntegrationScope::Team { org, .. }
-        | IntegrationScope::Key { org, .. } => Some(*org),
     }
 }
 
