@@ -344,6 +344,14 @@ P8 的路线图入口是 P4 退出与 P6 退出，但本计划起草时 P6 只�
 - [ ] **Step 4: 过滤测试** `cargo test --profile release-fast --test test_suite domain::alerting`，期望 PASS。
 - [ ] **Step 5: 提交** `feat(domain): alert types, dedup rules, route selection and detector rules`。
 
+**实现期裁定汇总（Task 5 至 7，控制方，2026-11-06）**
+
+- **E-T5-1**：`fold_failure` 返回 `(Result<Verdict, GuardrailUnavailable>, GuardrailStatus)`，不是计划写的 `(Verdict, Status)`，因为设计要求 `fail_closed` 对外为 503，`Verdict` 表达不了。`OversizeOutcome` 新增 `Skipped`，`CelRejection` 新增 `DynamicSchema`，`ScanScope.max_input_chars` 默认 `None`（设计没有通用默认）。Task 38 至 46 按此签名消费。
+- **E-T6-1**：CEL 代价模型偏保守，默认限额下两层各 1000 元素的推导式会超过 10^7。`max_cost` 的默认值与每个驱动的上限由 Task 45 在拿到真实规则样本后校准，不在 domain 里放宽估算。依赖 `cel-parser 0.10.1`，纯 Rust，`xtask deps` 已通过。
+- **E-T7-1**：`may_route(actor, r)` 不再接收独立的告警类型，授权只由路由自身推出，组织管理员的 `Any` 路由返回 `WildcardNotAllowed`。去重键的自由文本分量一律长度前缀。
+- **E-T7-2**：计划未写而由实现者定下的 16 个运维类告警与 `failed_tracking_spend` 的类别、默认级别、去重窗口，以及组织管理员可路由的类型集合，视为已采纳，合入前回写设计 §8.22.1 与对照表。`outbox_dedup_window` 另处理 kind `alert`（设计 §8.22.1），预算告警窗口为日 1 天、周 8 天、月或累计 32 天，缺失或未知周期 1 天。
+- **E-T7-3**：`matches`、`select`、`silenced` 增加 `filter_ok: &dyn Fn(&str) -> bool`（CEL 结果由调用方提供），`take` 接 `&TokenBucket`，`projected_limit_exceeded` 接 `period_start: Date`。Task 62、62b 按此消费。
+
 ### Task 8: 端口（§8.19.6、§8.20.1、§8.22.3、D1、D4）
 
 **Files:**
