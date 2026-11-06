@@ -1,6 +1,7 @@
 mod anthropic;
 mod bedrock;
 mod compat;
+mod compat_response;
 mod core;
 mod google;
 mod ollama;

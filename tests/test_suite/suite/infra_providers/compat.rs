@@ -94,9 +94,20 @@ fn deps(quirks: &'static QuirkRegistry) -> CompatDeps {
     }
 }
 
+const TOKENIZERS: [&str; 2] = litellm_infra_providers_openai::adapter::TOKENIZERS;
+static NATIVE_QUIRKS: &QuirkRegistry = &litellm_infra_providers_openai::QUIRKS;
+
+fn registry_of(id: &str) -> &'static QuirkRegistry {
+    if builtin_registry().contains_key(id) {
+        builtin_registry()
+    } else {
+        NATIVE_QUIRKS
+    }
+}
+
 fn builtins() -> &'static SpecSet {
     static SET: OnceLock<SpecSet> = OnceLock::new();
-    SET.get_or_init(|| SpecSet::builtin(&[]).unwrap())
+    SET.get_or_init(|| SpecSet::builtin(&TOKENIZERS, NATIVE_QUIRKS).unwrap())
 }
 
 fn builtin(id: &str) -> Arc<ValidatedSpec> {
@@ -299,7 +310,7 @@ async fn refused(id: &str, model: &str, body: Body) -> UpstreamError {
 
 #[test]
 fn builtin_specs_validate() {
-    let set = SpecSet::builtin(&[]).unwrap();
+    let set = builtins();
     let ids: BTreeSet<&str> = set.iter().map(|s| s.spec().id.as_str()).collect();
     assert_eq!(ids, BTreeSet::from(IDS));
     assert_eq!(builtin_registry().len(), IDS.len());
@@ -312,16 +323,16 @@ fn builtin_specs_validate() {
         let again = validate(
             ProviderSpec::from_toml(text).unwrap(),
             &KnownIds::default(),
-            &[],
-            builtin_registry(),
+            &TOKENIZERS,
+            registry_of(id),
         )
         .unwrap();
         assert_eq!(again.hash(), spec.hash(), "{id}: the hash is stable");
         let reparsed = validate(
             ProviderSpec::from_toml(&canonical).unwrap(),
             &KnownIds::default(),
-            &[],
-            builtin_registry(),
+            &TOKENIZERS,
+            registry_of(id),
         )
         .unwrap();
         assert_eq!(
@@ -329,10 +340,10 @@ fn builtin_specs_validate() {
             spec.hash(),
             "{id}: the canonical text hashes the same"
         );
-        assert!(!spec.unboundable(), "{id}");
+        assert!(IDS.contains(id) <= !spec.unboundable(), "{id}");
     }
     let stored = set.stored();
-    assert_eq!(stored.len(), IDS.len());
+    assert_eq!(stored.len(), BUILTIN_SPECS.len());
     for row in &stored {
         assert_eq!(row.spec_hash, set.get(&row.spec_id).unwrap().hash());
     }

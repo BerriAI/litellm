@@ -91,7 +91,13 @@ type Window = Arc<Mutex<Option<(Instant, Instant)>>>;
 
 fn spec_set() -> &'static SpecSet {
     static SET: std::sync::OnceLock<SpecSet> = std::sync::OnceLock::new();
-    SET.get_or_init(|| SpecSet::builtin(&[]).unwrap())
+    SET.get_or_init(|| {
+        SpecSet::builtin(
+            &litellm_infra_providers_openai::adapter::TOKENIZERS,
+            &litellm_infra_providers_openai::QUIRKS,
+        )
+        .unwrap()
+    })
 }
 
 fn adapter(id: &str, snapshot: &SnapshotHandle) -> CompatAdapter {

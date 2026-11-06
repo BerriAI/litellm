@@ -1,8 +1,10 @@
 //! The hooks of the built-in `compat_quirks` specs (§7.3.8 #8, #10–14) and the helpers they share.
 //! The hook trait and its types live in `infra-providers-core`.
 
+use litellm_domain::router::UpstreamErrorClass;
 use litellm_ports::provider::FrozenBody;
 use litellm_protocol::{Extra, Nullable, chat};
+use serde_json::Value;
 use serde_json::value::RawValue;
 
 pub use litellm_infra_providers_core::quirks::*;
@@ -109,5 +111,105 @@ fn json_tool(schema: Box<RawValue>) -> chat::Tool {
             extra: Extra::new(),
         }),
         extra: Extra::new(),
+    }
+}
+
+/// The chat response of an upstream response, if it is one.
+fn chat_response(resp: &mut UpstreamResponse) -> Option<&mut chat::Response> {
+    match resp {
+        UpstreamResponse::Chat(resp) => Some(resp),
+        _ => None,
+    }
+}
+
+fn chat_chunk(chunk: &mut UpstreamChunk) -> Option<&mut chat::Chunk> {
+    match chunk {
+        UpstreamChunk::Chat(chunk) => Some(chunk),
+        _ => None,
+    }
+}
+
+const CONTEXT_MARKERS: [&str; 3] = [
+    "maximum context length",
+    "`inputs` tokens + `max_new_tokens` must be",
+    "exceeds the available context size",
+];
+
+/// `ContextWindow` for a 400, 413 or 422 whose error names the context limit by code or by one of
+/// the known phrases. Only the class leaves this function, nothing of the body does.
+fn context_window_class(status: u16, body: &[u8]) -> Option<UpstreamErrorClass> {
+    if !matches!(status, 400 | 413 | 422) {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let error = value.get("error")?;
+    let code = error.get("code").and_then(Value::as_str);
+    let message = error
+        .as_str()
+        .or_else(|| error.get("message").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let overflow = code == Some("context_length_exceeded")
+        || CONTEXT_MARKERS
+            .iter()
+            .any(|marker| message.contains(marker));
+    overflow.then_some(UpstreamErrorClass::ContextWindow)
+}
+
+/// A schema sent as the `json_tool_call` tool comes back as that tool's call. When it is a
+/// choice's only call, its arguments are the message content again.
+fn restore_json_tool(resp: &mut chat::Response) -> bool {
+    let mut restored = false;
+    for choice in &mut resp.choices {
+        let only_json_tool = matches!(
+            choice.message.tool_calls.as_deref(),
+            Some([call]) if call.function.name == JSON_TOOL
+        );
+        if !only_json_tool {
+            continue;
+        }
+        let Some(call) = choice
+            .message
+            .tool_calls
+            .take()
+            .and_then(|calls| calls.into_iter().next())
+        else {
+            continue;
+        };
+        choice.message.content = Nullable::Value(call.function.arguments);
+        if choice
+            .finish_reason
+            .value()
+            .is_some_and(|reason| reason == "tool_calls")
+        {
+            choice.finish_reason = Nullable::Value("stop".to_owned());
+        }
+        restored = true;
+    }
+    restored
+}
+
+/// Moves a string `reasoning` field of a message or delta to `reasoning_content`.
+fn reasoning_to_content(extra: &mut Extra, reasoning_content: &mut Option<String>) -> bool {
+    let Some(Value::String(text)) = extra.remove("reasoning") else {
+        return false;
+    };
+    if reasoning_content.is_none() {
+        *reasoning_content = Some(text);
+    }
+    true
+}
+
+/// Removes the named upstream-only fields; whether any was there.
+fn strip_fields(extra: &mut Extra, names: &[&str]) -> bool {
+    names
+        .iter()
+        .fold(false, |found, name| extra.remove(*name).is_some() || found)
+}
+
+fn value_mut<T>(field: &mut Nullable<T>) -> Option<&mut T> {
+    match field {
+        Nullable::Value(value) => Some(value),
+        Nullable::Absent | Nullable::Null => None,
     }
 }

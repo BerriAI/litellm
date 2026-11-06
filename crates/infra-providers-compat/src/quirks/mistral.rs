@@ -4,6 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use http::HeaderMap;
+use litellm_domain::router::UpstreamErrorClass;
 use litellm_ports::provider::{Protocol, ProtocolSet};
 use litellm_protocol::chat::{self, Content, ContentPart};
 use litellm_protocol::{Extra, Nullable};
@@ -11,7 +13,7 @@ use serde_json::Value;
 
 use super::{
     CompatQuirks, QuirkCx, QuirkError, QuirkReport, UpstreamRequest, chat_mut, content_of,
-    is_falsy_content, set_content,
+    context_window_class, is_falsy_content, set_content,
 };
 
 const ID: &str = "mistral";
@@ -71,6 +73,16 @@ impl CompatQuirks for Mistral {
             report.rewritten.push("messages");
         }
         Ok(report)
+    }
+
+    fn classify_error(
+        &self,
+        _cx: &QuirkCx<'_>,
+        status: u16,
+        _headers: &HeaderMap,
+        body: &[u8],
+    ) -> Option<UpstreamErrorClass> {
+        context_window_class(status, body)
     }
 }
 
