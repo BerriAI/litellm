@@ -8,8 +8,8 @@ use super::{
     BridgeCx, BridgeError, LossyReport, Recorder, SchemaFormat,
     b1::{ChatWriter, chat_response, other_field},
     b7::{
-        ReplyCx, ResponseError, ResponsesReader, StreamFault, Streamed, drive, reply_from_responses,
-        respond,
+        ReplyCx, ResponseError, ResponsesReader, StreamFault, Streamed, drive,
+        reply_from_responses, respond,
     },
     from_value, gated_effort, malformed, to_raw,
 };

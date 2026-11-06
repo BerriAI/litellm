@@ -157,15 +157,20 @@ fn b1_response_maps_thinking_text_tool_and_usage() {
         json!({"input_tokens": 25, "cache_read_input_tokens": 10,
                "cache_creation_input_tokens": 5, "output_tokens": 40}),
     );
-    let (out, report) =
-        with_cx(Reject, &none(), |cx| b1::response(src, cx, JsonAnswer::default())).unwrap();
+    let (out, report) = with_cx(Reject, &none(), |cx| {
+        b1::response(src, cx, JsonAnswer::default())
+    })
+    .unwrap();
     let body = to_json(&out);
     let message = &body["choices"][0]["message"];
     assert_eq!(message["content"], "Checking.");
     assert_eq!(message["reasoning_content"], "Let me think.");
     assert_eq!(message["thinking_blocks"][0]["signature"], "EqQBCgIYAhIM");
     assert_eq!(message["thinking_blocks"][0]["thinking"], "Let me think.");
-    assert_eq!(message["tool_calls"][0]["id"], "toolu_01A09q90qw90lq917835lq9");
+    assert_eq!(
+        message["tool_calls"][0]["id"],
+        "toolu_01A09q90qw90lq917835lq9"
+    );
     assert_eq!(message["tool_calls"][0]["function"]["name"], "get_weather");
     assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
     assert_eq!(body["created"], CREATED);
@@ -173,7 +178,11 @@ fn b1_response_maps_thinking_text_tool_and_usage() {
     assert_eq!(body["usage"]["completion_tokens"], 40);
     assert_eq!(body["usage"]["total_tokens"], 80);
     assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 10);
-    assert!(has(&report, "usage.cache_creation_input_tokens", Fidelity::Lossy));
+    assert!(has(
+        &report,
+        "usage.cache_creation_input_tokens",
+        Fidelity::Lossy
+    ));
     assert!(report.dropped().next().is_none());
 }
 
@@ -188,19 +197,35 @@ fn b1_stop_reason_rows() {
         ("pause_turn", "stop", true),
     ] {
         let src = anthropic_response(json!([{"type": "text", "text": "x"}]), stop, simple_usage());
-        let (out, report) =
-            with_cx(Reject, &none(), |cx| b1::response(src, cx, JsonAnswer::default())).unwrap();
-        assert_eq!(to_json(&out)["choices"][0]["finish_reason"], finish, "{stop}");
-        assert_eq!(has(&report, "stop_reason", Fidelity::Lossy), lossy, "{stop}");
+        let (out, report) = with_cx(Reject, &none(), |cx| {
+            b1::response(src, cx, JsonAnswer::default())
+        })
+        .unwrap();
+        assert_eq!(
+            to_json(&out)["choices"][0]["finish_reason"],
+            finish,
+            "{stop}"
+        );
+        assert_eq!(
+            has(&report, "stop_reason", Fidelity::Lossy),
+            lossy,
+            "{stop}"
+        );
     }
 }
 
 #[test]
 fn b1_stop_sequence_value_is_reported_lost() {
-    let mut src = anthropic_response(json!([{"type": "text", "text": "x"}]), "stop_sequence", simple_usage());
+    let mut src = anthropic_response(
+        json!([{"type": "text", "text": "x"}]),
+        "stop_sequence",
+        simple_usage(),
+    );
     src.stop_sequence = litellm_protocol::Nullable::Value("END".to_owned());
-    let (_, report) =
-        with_cx(Reject, &none(), |cx| b1::response(src, cx, JsonAnswer::default())).unwrap();
+    let (_, report) = with_cx(Reject, &none(), |cx| {
+        b1::response(src, cx, JsonAnswer::default())
+    })
+    .unwrap();
     assert!(has(&report, "stop_sequence", Fidelity::Lossy));
 }
 
@@ -242,7 +267,8 @@ fn b1_forced_json_tool_is_restored_as_content() {
 
 #[test]
 fn b1_client_tool_named_like_the_forced_tool_stays_a_tool_call() {
-    let src: chat::Request = parse(json!({"model": "g", "messages": [{"role": "user", "content": "x"}]}));
+    let src: chat::Request =
+        parse(json!({"model": "g", "messages": [{"role": "user", "content": "x"}]}));
     let table = EffortTable::default();
     let bridge = cx(&table, ModelCaps::default(), Reject);
     let (sent, _) = b1::request(&src, &bridge).unwrap();
@@ -254,7 +280,10 @@ fn b1_client_tool_named_like_the_forced_tool_stays_a_tool_call() {
     );
     let (out, _) = with_cx(Reject, &none(), |cx| b1::response(reply, cx, answer)).unwrap();
     let body = to_json(&out);
-    assert_eq!(body["choices"][0]["message"]["tool_calls"][0]["function"]["name"], b1::RESPONSE_FORMAT_TOOL);
+    assert_eq!(
+        body["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        b1::RESPONSE_FORMAT_TOOL
+    );
     assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
 }
 
@@ -271,14 +300,21 @@ fn rewritten_sent_id() -> String {
     let table = EffortTable::default();
     let bridge = cx(&table, ModelCaps::default(), Reject);
     let (sent, _) = b1::request(&src, &bridge).unwrap();
-    to_json(&sent)["messages"][1]["content"][0]["id"].as_str().unwrap().to_owned()
+    to_json(&sent)["messages"][1]["content"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }
 
 #[test]
 fn b1_rewritten_tool_id_is_restored_and_others_pass() {
     let sent_id = rewritten_sent_id();
     assert_ne!(sent_id, "call|1");
-    assert!(sent_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+    assert!(
+        sent_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    );
     let ids = IdRestore::new(["call|1"]).unwrap();
     let reply = anthropic_response(
         json!([
@@ -288,7 +324,10 @@ fn b1_rewritten_tool_id_is_restored_and_others_pass() {
         "tool_use",
         simple_usage(),
     );
-    let (out, _) = with_cx(Reject, &ids, |cx| b1::response(reply, cx, JsonAnswer::default())).unwrap();
+    let (out, _) = with_cx(Reject, &ids, |cx| {
+        b1::response(reply, cx, JsonAnswer::default())
+    })
+    .unwrap();
     let body = to_json(&out);
     let calls = &body["choices"][0]["message"]["tool_calls"];
     assert_eq!(calls[0]["id"], "call|1");
@@ -304,16 +343,27 @@ fn b1_unknown_block_and_envelope_are_never_silent() {
         {"type": "future_block", "x": 1}
     ]);
     let src = anthropic_response(blocks, "end_turn", simple_usage());
-    let err = with_cx(Reject, &none(), |cx| b1::response(src.clone(), cx, JsonAnswer::default())).unwrap_err();
+    let err = with_cx(Reject, &none(), |cx| {
+        b1::response(src.clone(), cx, JsonAnswer::default())
+    })
+    .unwrap_err();
     assert_eq!(err, unsupported("server_tool_use"));
-    let (out, report) = with_cx(Drop, &none(), |cx| b1::response(src, cx, JsonAnswer::default())).unwrap();
+    let (out, report) = with_cx(Drop, &none(), |cx| {
+        b1::response(src, cx, JsonAnswer::default())
+    })
+    .unwrap();
     assert!(report.dropped().any(|f| f == "server_tool_use"));
     assert!(report.dropped().any(|f| f == "future_block"));
     assert_eq!(to_json(&out)["choices"][0]["message"]["content"], "a");
 
     let mut extra = anthropic_response(json!([]), "end_turn", simple_usage());
-    extra.extra.insert("container".to_owned(), json!({"id": "c"}));
-    let (_, report) = with_cx(Reject, &none(), |cx| b1::response(extra, cx, JsonAnswer::default())).unwrap();
+    extra
+        .extra
+        .insert("container".to_owned(), json!({"id": "c"}));
+    let (_, report) = with_cx(Reject, &none(), |cx| {
+        b1::response(extra, cx, JsonAnswer::default())
+    })
+    .unwrap();
     assert!(has(&report, "response.container", Fidelity::Lossy));
 }
 
@@ -324,7 +374,10 @@ fn b1_citations_are_reported_lost() {
         "end_turn",
         simple_usage(),
     );
-    let (out, report) = with_cx(Reject, &none(), |cx| b1::response(src, cx, JsonAnswer::default())).unwrap();
+    let (out, report) = with_cx(Reject, &none(), |cx| {
+        b1::response(src, cx, JsonAnswer::default())
+    })
+    .unwrap();
     assert_eq!(to_json(&out)["choices"][0]["message"]["content"], "a");
     assert!(has(&report, "citations", Fidelity::Lossy));
 }
@@ -351,7 +404,11 @@ fn anthropic_stream_text_and_tool() -> Vec<Value> {
     ]
 }
 
-async fn b1_stream(values: Vec<Value>, policy: UnsupportedPolicy, answer: JsonAnswer) -> Outcome<chat::Chunk> {
+async fn b1_stream(
+    values: Vec<Value>,
+    policy: UnsupportedPolicy,
+    answer: JsonAnswer,
+) -> Outcome<chat::Chunk> {
     let out = with_cx(policy, &none(), |cx| {
         b1::stream(feed::<messages::StreamEvent>(values), cx, answer)
     });
@@ -360,17 +417,31 @@ async fn b1_stream(values: Vec<Value>, policy: UnsupportedPolicy, answer: JsonAn
 
 #[tokio::test]
 async fn b1_stream_orders_role_content_tool_finish_usage() {
-    let out = b1_stream(anthropic_stream_text_and_tool(), Reject, JsonAnswer::default()).await;
+    let out = b1_stream(
+        anthropic_stream_text_and_tool(),
+        Reject,
+        JsonAnswer::default(),
+    )
+    .await;
     assert_eq!(out.fault, None);
     let chunks = out.json();
     assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
     assert_eq!(chunk_texts(&chunks, "/choices/0/delta/content"), "Hello");
-    let calls: Vec<Value> = delta_values(&chunks, "tool_calls").into_iter().flat_map(|c| c.as_array().cloned().unwrap_or_default()).collect();
+    let calls: Vec<Value> = delta_values(&chunks, "tool_calls")
+        .into_iter()
+        .flat_map(|c| c.as_array().cloned().unwrap_or_default())
+        .collect();
     assert_eq!(calls[0]["id"], "toolu_1");
     assert_eq!(calls[0]["function"]["name"], "get_weather");
-    let args: String = calls.iter().filter_map(|c| c["function"]["arguments"].as_str()).collect();
+    let args: String = calls
+        .iter()
+        .filter_map(|c| c["function"]["arguments"].as_str())
+        .collect();
     assert_eq!(args, "{\"city\":\"SF\"}");
-    let finish = chunks.iter().position(|c| c["choices"][0]["finish_reason"].is_string()).unwrap();
+    let finish = chunks
+        .iter()
+        .position(|c| c["choices"][0]["finish_reason"].is_string())
+        .unwrap();
     assert_eq!(chunks[finish]["choices"][0]["finish_reason"], "tool_calls");
     let last = chunks.last().unwrap();
     assert_eq!(last["choices"], json!([]));
@@ -395,15 +466,30 @@ async fn b1_stream_thinking_signature_and_redacted_survive() {
     ];
     let out = b1_stream(values, Reject, JsonAnswer::default()).await;
     let chunks = out.json();
-    assert_eq!(chunk_texts(&chunks, "/choices/0/delta/reasoning_content"), "hmm");
-    let blocks: Vec<Value> = delta_values(&chunks, "thinking_blocks").into_iter().flat_map(|b| b.as_array().cloned().unwrap_or_default()).collect();
-    assert!(blocks.iter().any(|b| b["signature"] == "SIG" && b["thinking"] == "hmm"));
-    assert!(blocks.iter().any(|b| b["type"] == "redacted_thinking" && b["data"] == "OPAQUE"));
+    assert_eq!(
+        chunk_texts(&chunks, "/choices/0/delta/reasoning_content"),
+        "hmm"
+    );
+    let blocks: Vec<Value> = delta_values(&chunks, "thinking_blocks")
+        .into_iter()
+        .flat_map(|b| b.as_array().cloned().unwrap_or_default())
+        .collect();
+    assert!(
+        blocks
+            .iter()
+            .any(|b| b["signature"] == "SIG" && b["thinking"] == "hmm")
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|b| b["type"] == "redacted_thinking" && b["data"] == "OPAQUE")
+    );
 }
 
 #[tokio::test]
 async fn b1_stream_error_truncation_and_empty_end_with_a_fixed_fault() {
-    let error_event = json!({"type": "error", "error": {"type": "overloaded_error", "message": SECRET}});
+    let error_event =
+        json!({"type": "error", "error": {"type": "overloaded_error", "message": SECRET}});
     let mut after_error = anthropic_stream_text_and_tool();
     after_error.truncate(4);
     after_error.push(error_event);
@@ -419,7 +505,10 @@ async fn b1_stream_error_truncation_and_empty_end_with_a_fixed_fault() {
     ] {
         let out = b1_stream(values, Reject, JsonAnswer::default()).await;
         assert_eq!(out.fault, Some(fault), "{name}");
-        assert!(out.report.is_some(), "{name}: the report precedes the fault");
+        assert!(
+            out.report.is_some(),
+            "{name}: the report precedes the fault"
+        );
         assert_clean(fault, &out.json(), name);
     }
 }
@@ -433,7 +522,10 @@ async fn b1_stream_unknown_event_follows_the_policy() {
     let out = b1_stream(values, Drop, JsonAnswer::default()).await;
     assert_eq!(out.fault, None);
     assert!(out.report().dropped().any(|f| f == "future_event"));
-    assert_eq!(chunk_texts(&out.json(), "/choices/0/delta/content"), "Hello");
+    assert_eq!(
+        chunk_texts(&out.json(), "/choices/0/delta/content"),
+        "Hello"
+    );
 }
 
 #[tokio::test]
@@ -449,9 +541,16 @@ async fn b1_stream_forced_json_tool_streams_as_content() {
     ];
     let out = b1_stream(values, Reject, answer).await;
     let chunks = out.json();
-    assert_eq!(chunk_texts(&chunks, "/choices/0/delta/content"), "{\"t\":21}");
+    assert_eq!(
+        chunk_texts(&chunks, "/choices/0/delta/content"),
+        "{\"t\":21}"
+    );
     assert!(delta_values(&chunks, "tool_calls").is_empty());
-    assert!(chunks.iter().any(|c| c["choices"][0]["finish_reason"] == "stop"));
+    assert!(
+        chunks
+            .iter()
+            .any(|c| c["choices"][0]["finish_reason"] == "stop")
+    );
     assert!(has(out.report(), "response_format", Fidelity::Lossy));
 }
 
@@ -507,10 +606,19 @@ fn b2_response_maps_items_and_hides_item_ids() {
     assert_eq!(body["usage"]["prompt_tokens"], 36);
     assert_eq!(body["usage"]["completion_tokens"], 87);
     assert_eq!(body["usage"]["total_tokens"], 123);
-    assert_eq!(body["usage"]["completion_tokens_details"]["reasoning_tokens"], 30);
-    assert_eq!(message["reasoning_items"][0]["encrypted_content"], "gAAAAAB-opaque");
+    assert_eq!(
+        body["usage"]["completion_tokens_details"]["reasoning_tokens"],
+        30
+    );
+    assert_eq!(
+        message["reasoning_items"][0]["encrypted_content"],
+        "gAAAAAB-opaque"
+    );
     let text = body.to_string();
-    assert!(!text.contains("fc_67ccd") && !text.contains("msg_67ccd"), "{text}");
+    assert!(
+        !text.contains("fc_67ccd") && !text.contains("msg_67ccd"),
+        "{text}"
+    );
     assert!(report.lossless(), "{report:?}");
 }
 
@@ -543,7 +651,10 @@ fn b2_incomplete_refusal_and_builtin_items() {
     let src = responses_body(refusal, "completed", responses_usage_value());
     let (out, _) = with_cx(Reject, &none(), |cx| b2::response(src, cx)).unwrap();
     assert_eq!(to_json(&out)["choices"][0]["message"]["refusal"], "No.");
-    for (reason, finish) in [("max_output_tokens", "length"), ("content_filter", "content_filter")] {
+    for (reason, finish) in [
+        ("max_output_tokens", "length"),
+        ("content_filter", "content_filter"),
+    ] {
         let mut src = responses_body(json!([]), "incomplete", responses_usage_value());
         src.incomplete_details = litellm_protocol::Nullable::Value(json!({"reason": reason}));
         let (out, _) = with_cx(Reject, &none(), |cx| b2::response(src, cx)).unwrap();
@@ -568,7 +679,13 @@ fn b2_failed_or_unfinished_status_is_refused() {
     for status in ["cancelled", "in_progress", "queued"] {
         let src = responses_body(json!([]), status, responses_usage_value());
         let err = with_cx(Drop, &none(), |cx| b2::response(src, cx)).unwrap_err();
-        assert_eq!(err, ResponseError::Bridge(BridgeError::Malformed { field: "status".to_owned() }), "{status}");
+        assert_eq!(
+            err,
+            ResponseError::Bridge(BridgeError::Malformed {
+                field: "status".to_owned()
+            }),
+            "{status}"
+        );
     }
 }
 
@@ -581,7 +698,8 @@ fn b2_unknown_envelope_field_is_reported_not_dropped() {
 }
 
 fn responses_stream() -> Vec<Value> {
-    let resp = |status: &str| json!({"id": "resp_1", "model": "gpt-5", "status": status, "output": []});
+    let resp =
+        |status: &str| json!({"id": "resp_1", "model": "gpt-5", "status": status, "output": []});
     vec![
         json!({"type": "response.created", "response": resp("in_progress"), "sequence_number": 0}),
         json!({"type": "response.in_progress", "response": resp("in_progress")}),
@@ -605,7 +723,9 @@ fn responses_stream() -> Vec<Value> {
 }
 
 async fn b2_stream(values: Vec<Value>, policy: UnsupportedPolicy) -> Outcome<chat::Chunk> {
-    let out = with_cx(policy, &none(), |cx| b2::stream(feed::<responses::StreamEvent>(values), cx));
+    let out = with_cx(policy, &none(), |cx| {
+        b2::stream(feed::<responses::StreamEvent>(values), cx)
+    });
     collect(out).await
 }
 
@@ -615,11 +735,20 @@ async fn b2_stream_maps_items_to_chunks() {
     assert_eq!(out.fault, None);
     let chunks = out.json();
     assert_eq!(chunk_texts(&chunks, "/choices/0/delta/content"), "Hello");
-    assert_eq!(chunk_texts(&chunks, "/choices/0/delta/reasoning_content"), "Plan");
+    assert_eq!(
+        chunk_texts(&chunks, "/choices/0/delta/reasoning_content"),
+        "Plan"
+    );
     let all = Value::Array(chunks.clone()).to_string();
-    assert!(all.contains("\"id\":\"call_1\"") && !all.contains("fc_1") && !all.contains("msg_1"), "{all}");
+    assert!(
+        all.contains("\"id\":\"call_1\"") && !all.contains("fc_1") && !all.contains("msg_1"),
+        "{all}"
+    );
     assert!(all.contains("reasoning_items") && all.contains("ENC"));
-    let finish = chunks.iter().find(|c| c["choices"][0]["finish_reason"].is_string()).unwrap();
+    let finish = chunks
+        .iter()
+        .find(|c| c["choices"][0]["finish_reason"].is_string())
+        .unwrap();
     assert_eq!(finish["choices"][0]["finish_reason"], "tool_calls");
     let last = chunks.last().unwrap();
     assert_eq!(last["usage"]["prompt_tokens"], 36);
@@ -644,12 +773,19 @@ async fn b2_stream_failed_error_truncated_and_unknown() {
         assert_clean(fault, &out.json(), name);
     }
     let mut values = responses_stream();
-    values.insert(3, json!({"type": "response.web_search_call.searching", "output_index": 9}));
+    values.insert(
+        3,
+        json!({"type": "response.web_search_call.searching", "output_index": 9}),
+    );
     let out = b2_stream(values.clone(), Reject).await;
     assert_eq!(out.fault, Some(StreamFault::Unsupported));
     let out = b2_stream(values, Drop).await;
     assert_eq!(out.fault, None);
-    assert!(out.report().dropped().any(|f| f == "response.web_search_call.searching"));
+    assert!(
+        out.report()
+            .dropped()
+            .any(|f| f == "response.web_search_call.searching")
+    );
 }
 
 fn chat_body(message: Value, finish: &str, usage: Value) -> chat::Response {
@@ -685,7 +821,10 @@ fn b3_response_maps_reasoning_text_tool_and_usage() {
     assert_eq!(body["type"], "message");
     assert_eq!(body["content"][0]["type"], "thinking");
     assert_eq!(body["content"][0]["thinking"], "Think.");
-    assert_eq!(body["content"][0]["signature"], "", "unsigned reasoning never gets a signature");
+    assert_eq!(
+        body["content"][0]["signature"], "",
+        "unsigned reasoning never gets a signature"
+    );
     assert_eq!(body["content"][1], json!({"type": "text", "text": "Hi!"}));
     assert_eq!(body["content"][2]["id"], "call_9");
     assert_eq!(body["content"][2]["input"], json!({"a": 1}));
@@ -694,7 +833,10 @@ fn b3_response_maps_reasoning_text_tool_and_usage() {
     assert_eq!(body["usage"]["cache_read_input_tokens"], 20);
     assert_eq!(body["usage"]["output_tokens"], 50);
     assert!(has(&report, "usage.reasoning_tokens", Fidelity::Lossy));
-    assert!(!has(&report, "usage.prediction_tokens", Fidelity::Lossy), "zero counts are not a loss");
+    assert!(
+        !has(&report, "usage.prediction_tokens", Fidelity::Lossy),
+        "zero counts are not a loss"
+    );
 }
 
 #[test]
@@ -707,31 +849,54 @@ fn b3_finish_reason_rows_signed_blocks_and_extra_content() {
         ("function_call", "tool_use", false),
         ("weird", "end_turn", true),
     ] {
-        let src = chat_body(json!({"role": "assistant", "content": "x"}), finish, json!({"prompt_tokens": 1, "completion_tokens": 1}));
+        let src = chat_body(
+            json!({"role": "assistant", "content": "x"}),
+            finish,
+            json!({"prompt_tokens": 1, "completion_tokens": 1}),
+        );
         let (out, report) = with_cx(Reject, &none(), |cx| b3::response(src, cx)).unwrap();
         assert_eq!(to_json(&out)["stop_reason"], stop, "{finish}");
-        assert_eq!(has(&report, "finish_reason", Fidelity::Lossy), lossy, "{finish}");
+        assert_eq!(
+            has(&report, "finish_reason", Fidelity::Lossy),
+            lossy,
+            "{finish}"
+        );
     }
     let signed = json!({"role": "assistant", "content": "x", "reasoning_content": "deep",
         "thinking_blocks": [{"type": "thinking", "thinking": "deep", "signature": "SIG"},
                             {"type": "redacted_thinking", "data": "RED"}]});
-    let src = chat_body(signed, "stop", json!({"prompt_tokens": 1, "completion_tokens": 1}));
+    let src = chat_body(
+        signed,
+        "stop",
+        json!({"prompt_tokens": 1, "completion_tokens": 1}),
+    );
     let (out, _) = with_cx(Reject, &none(), |cx| b3::response(src, cx)).unwrap();
     let content = &to_json(&out)["content"];
     assert_eq!(content[0]["thinking"], "deep");
     assert_eq!(content[0]["signature"], "SIG");
-    assert_eq!(content[1], json!({"type": "redacted_thinking", "data": "RED"}));
+    assert_eq!(
+        content[1],
+        json!({"type": "redacted_thinking", "data": "RED"})
+    );
     assert_eq!(content[2]["text"], "x");
 
     let audio = json!({"role": "assistant", "content": "x", "audio": {"id": "a"}});
-    let src = chat_body(audio, "stop", json!({"prompt_tokens": 1, "completion_tokens": 1}));
+    let src = chat_body(
+        audio,
+        "stop",
+        json!({"prompt_tokens": 1, "completion_tokens": 1}),
+    );
     let (_, report) = with_cx(Reject, &none(), |cx| b3::response(src, cx)).unwrap();
     assert!(has(&report, "message.audio", Fidelity::Lossy));
 }
 
 #[test]
 fn b3_refusal_logprobs_and_extra_choices_are_reported() {
-    let mut src = chat_body(json!({"role": "assistant", "content": null, "refusal": "No."}), "stop", json!({"prompt_tokens": 1, "completion_tokens": 1}));
+    let mut src = chat_body(
+        json!({"role": "assistant", "content": null, "refusal": "No."}),
+        "stop",
+        json!({"prompt_tokens": 1, "completion_tokens": 1}),
+    );
     src.choices[0].logprobs = litellm_protocol::Nullable::Value(json!({"content": []}));
     let (out, report) = with_cx(Reject, &none(), |cx| b3::response(src.clone(), cx)).unwrap();
     let body = to_json(&out);
@@ -748,24 +913,40 @@ fn b3_refusal_logprobs_and_extra_choices_are_reported() {
 }
 
 fn chat_chunks_text_and_tool() -> Vec<Value> {
-    let chunk = |delta: Value, finish: Value| json!({"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "m",
-        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+    let chunk = |delta: Value, finish: Value| {
+        json!({"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "m",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+    };
     vec![
         chunk(json!({"role": "assistant", "content": ""}), Value::Null),
         chunk(json!({"reasoning_content": "Th"}), Value::Null),
         chunk(json!({"content": "Hel"}), Value::Null),
         chunk(json!({"content": "lo"}), Value::Null),
-        chunk(json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "f", "arguments": ""}}]}), Value::Null),
-        chunk(json!({"tool_calls": [{"index": 0, "function": {"arguments": "{\"a\":"}}]}), Value::Null),
-        chunk(json!({"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]}), Value::Null),
+        chunk(
+            json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "f", "arguments": ""}}]}),
+            Value::Null,
+        ),
+        chunk(
+            json!({"tool_calls": [{"index": 0, "function": {"arguments": "{\"a\":"}}]}),
+            Value::Null,
+        ),
+        chunk(
+            json!({"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]}),
+            Value::Null,
+        ),
         chunk(json!({}), json!("tool_calls")),
         json!({"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": [],
                "usage": chat_usage_value()}),
     ]
 }
 
-async fn b3_stream(values: Vec<Value>, policy: UnsupportedPolicy) -> Outcome<messages::StreamEvent> {
-    let out = with_cx(policy, &none(), |cx| b3::stream(feed::<chat::Chunk>(values), cx));
+async fn b3_stream(
+    values: Vec<Value>,
+    policy: UnsupportedPolicy,
+) -> Outcome<messages::StreamEvent> {
+    let out = with_cx(policy, &none(), |cx| {
+        b3::stream(feed::<chat::Chunk>(values), cx)
+    });
     collect(out).await
 }
 
@@ -778,10 +959,26 @@ async fn b3_stream_orders_blocks_and_carries_usage_on_message_delta() {
     assert_eq!(kinds.first().map(String::as_str), Some("message_start"));
     assert_eq!(kinds[kinds.len() - 2], "message_delta");
     assert_eq!(kinds.last().map(String::as_str), Some("message_stop"));
-    let starts: Vec<&Value> = events.iter().filter(|e| e["type"] == "content_block_start").collect();
-    assert_eq!(starts.iter().map(|e| e["content_block"]["type"].as_str().unwrap()).collect::<Vec<_>>(), ["thinking", "text", "tool_use"]);
+    let starts: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "content_block_start")
+        .collect();
+    assert_eq!(
+        starts
+            .iter()
+            .map(|e| e["content_block"]["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["thinking", "text", "tool_use"]
+    );
     assert_eq!(starts[2]["content_block"]["id"], "call_1");
-    assert_eq!(events.iter().filter(|e| e["type"] == "content_block_stop").count(), starts.len(), "every opened block is closed");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["type"] == "content_block_stop")
+            .count(),
+        starts.len(),
+        "every opened block is closed"
+    );
     assert_eq!(chunk_texts(&events, "/delta/text"), "Hello");
     assert_eq!(chunk_texts(&events, "/delta/partial_json"), "{\"a\":1}");
     let delta = &events[events.len() - 2];
@@ -797,27 +994,54 @@ async fn b3_stream_thinking_blocks_signature_error_truncation_and_empty() {
     let chunk = |delta: Value, finish: Value| json!({"id": "c", "model": "m", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
     let out = b3_stream(
         vec![
-            chunk(json!({"thinking_blocks": [{"type": "thinking", "thinking": "deep"}]}), Value::Null),
-            chunk(json!({"thinking_blocks": [{"type": "thinking", "signature": "SIG"}]}), Value::Null),
-            chunk(json!({"thinking_blocks": [{"type": "redacted_thinking", "data": "RED"}]}), Value::Null),
+            chunk(
+                json!({"thinking_blocks": [{"type": "thinking", "thinking": "deep"}]}),
+                Value::Null,
+            ),
+            chunk(
+                json!({"thinking_blocks": [{"type": "thinking", "signature": "SIG"}]}),
+                Value::Null,
+            ),
+            chunk(
+                json!({"thinking_blocks": [{"type": "redacted_thinking", "data": "RED"}]}),
+                Value::Null,
+            ),
             chunk(json!({"content": "x"}), json!("stop")),
         ],
         Reject,
     )
     .await;
     let events = out.json();
-    assert!(events.iter().any(|e| e["delta"]["type"] == "signature_delta" && e["delta"]["signature"] == "SIG"));
-    assert!(events.iter().any(|e| e["content_block"]["type"] == "redacted_thinking" && e["content_block"]["data"] == "RED"));
+    assert!(
+        events
+            .iter()
+            .any(|e| e["delta"]["type"] == "signature_delta" && e["delta"]["signature"] == "SIG")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["content_block"]["type"] == "redacted_thinking"
+                && e["content_block"]["data"] == "RED")
+    );
     let error = json!({"id": "c", "choices": [], "error": {"message": SECRET, "type": "server_error", "code": "x"}});
     for (name, values) in [
-        ("error chunk", vec![chunk(json!({"content": "a"}), Value::Null), error]),
-        ("truncated", vec![chunk(json!({"content": "a"}), Value::Null)]),
+        (
+            "error chunk",
+            vec![chunk(json!({"content": "a"}), Value::Null), error],
+        ),
+        (
+            "truncated",
+            vec![chunk(json!({"content": "a"}), Value::Null)],
+        ),
         ("empty", Vec::new()),
     ] {
         let out = b3_stream(values, Reject).await;
         let fault = out.fault.unwrap_or_else(|| panic!("{name}: no fault"));
         assert_clean(fault, &out.json(), name);
-        assert!(out.json().iter().all(|e| e["type"] != "message_stop"), "{name}");
+        assert!(
+            out.json().iter().all(|e| e["type"] != "message_stop"),
+            "{name}"
+        );
     }
 }
 
@@ -854,21 +1078,37 @@ fn b4_response_maps_reasoning_without_leaking_encrypted_content() {
     assert_eq!(body["usage"]["cache_read_input_tokens"], 12);
     assert_eq!(body["usage"]["output_tokens"], 87);
     let text = body.to_string();
-    assert!(!text.contains("gAAAAAB-opaque") && !text.contains("fc_67ccd"), "{text}");
+    assert!(
+        !text.contains("gAAAAAB-opaque") && !text.contains("fc_67ccd"),
+        "{text}"
+    );
     assert!(has(&report, "reasoning.encrypted_content", Fidelity::Lossy));
     assert!(has(&report, "usage.reasoning_tokens", Fidelity::Lossy));
 }
 
 #[test]
 fn b4_stop_reasons_and_unsupported_items() {
-    for (reason, expected) in [("max_output_tokens", "max_tokens"), ("content_filter", "refusal")] {
-        let mut src = responses_body(json!([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "t"}]}]), "incomplete", responses_usage_value());
+    for (reason, expected) in [
+        ("max_output_tokens", "max_tokens"),
+        ("content_filter", "refusal"),
+    ] {
+        let mut src = responses_body(
+            json!([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "t"}]}]),
+            "incomplete",
+            responses_usage_value(),
+        );
         src.incomplete_details = litellm_protocol::Nullable::Value(json!({"reason": reason}));
         let (out, _) = with_cx(Reject, &none(), |cx| b4::response(src, cx)).unwrap();
         assert_eq!(to_json(&out)["stop_reason"], expected);
     }
     let refusal = json!([{"type": "message", "role": "assistant", "content": [{"type": "refusal", "refusal": "No."}]}]);
-    let (out, _) = with_cx(Reject, &none(), |cx| b4::response(responses_body(refusal, "completed", responses_usage_value()), cx)).unwrap();
+    let (out, _) = with_cx(Reject, &none(), |cx| {
+        b4::response(
+            responses_body(refusal, "completed", responses_usage_value()),
+            cx,
+        )
+    })
+    .unwrap();
     assert_eq!(to_json(&out)["stop_reason"], "refusal");
     let search = json!([{"type": "web_search_call", "id": "ws_1", "status": "completed"},
                         {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "t"}]}]);
@@ -880,8 +1120,13 @@ fn b4_stop_reasons_and_unsupported_items() {
     assert!(report.dropped().any(|f| f == "web_search_call"));
 }
 
-async fn b4_stream(values: Vec<Value>, policy: UnsupportedPolicy) -> Outcome<messages::StreamEvent> {
-    let out = with_cx(policy, &none(), |cx| b4::stream(feed::<responses::StreamEvent>(values), cx));
+async fn b4_stream(
+    values: Vec<Value>,
+    policy: UnsupportedPolicy,
+) -> Outcome<messages::StreamEvent> {
+    let out = with_cx(policy, &none(), |cx| {
+        b4::stream(feed::<responses::StreamEvent>(values), cx)
+    });
     collect(out).await
 }
 
@@ -894,7 +1139,11 @@ async fn b4_stream_maps_events_in_order_and_hides_encrypted_content() {
     assert_eq!(kinds.first().map(String::as_str), Some("message_start"));
     assert_eq!(kinds[kinds.len() - 2], "message_delta");
     assert_eq!(kinds.last().map(String::as_str), Some("message_stop"));
-    let starts: Vec<&str> = events.iter().filter(|e| e["type"] == "content_block_start").map(|e| e["content_block"]["type"].as_str().unwrap()).collect();
+    let starts: Vec<&str> = events
+        .iter()
+        .filter(|e| e["type"] == "content_block_start")
+        .map(|e| e["content_block"]["type"].as_str().unwrap())
+        .collect();
     assert_eq!(starts, ["thinking", "text", "tool_use"]);
     assert_eq!(chunk_texts(&events, "/delta/thinking"), "Plan");
     assert_eq!(chunk_texts(&events, "/delta/text"), "Hello");
@@ -903,7 +1152,11 @@ async fn b4_stream_maps_events_in_order_and_hides_encrypted_content() {
     assert_eq!(delta["usage"]["input_tokens"], 24);
     assert_eq!(delta["usage"]["output_tokens"], 87);
     assert!(!Value::Array(events).to_string().contains("ENC"));
-    assert!(has(out.report(), "reasoning.encrypted_content", Fidelity::Lossy));
+    assert!(has(
+        out.report(),
+        "reasoning.encrypted_content",
+        Fidelity::Lossy
+    ));
 }
 
 #[tokio::test]
@@ -930,7 +1183,13 @@ fn b5_response_builds_items_and_keeps_call_ids() {
     assert_eq!(body["object"], "response");
     assert_eq!(body["status"], "completed");
     let output = body["output"].as_array().unwrap();
-    assert_eq!(output.iter().map(|i| i["type"].as_str().unwrap()).collect::<Vec<_>>(), ["reasoning", "message", "function_call"]);
+    assert_eq!(
+        output
+            .iter()
+            .map(|i| i["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["reasoning", "message", "function_call"]
+    );
     assert_eq!(output[0]["summary"][0]["text"], "Think.");
     assert_eq!(output[1]["content"][0]["text"], "Hi!");
     assert_eq!(output[2]["call_id"], "call_9");
@@ -938,15 +1197,26 @@ fn b5_response_builds_items_and_keeps_call_ids() {
     assert!(ids[0].starts_with("rs_") && ids[1].starts_with("msg_") && ids[2].starts_with("fc_"));
     assert_eq!(body["usage"]["input_tokens"], 100);
     assert_eq!(body["usage"]["input_tokens_details"]["cached_tokens"], 20);
-    assert_eq!(body["usage"]["output_tokens_details"]["reasoning_tokens"], 10);
+    assert_eq!(
+        body["usage"]["output_tokens_details"]["reasoning_tokens"],
+        10
+    );
     assert_eq!(body["usage"]["total_tokens"], 150);
     assert!(report.lossless(), "{report:?}");
 }
 
 #[test]
 fn b5_finish_reasons_and_signatures() {
-    for (finish, status, reason) in [("length", "incomplete", Some("max_output_tokens")), ("content_filter", "incomplete", Some("content_filter")), ("stop", "completed", None)] {
-        let src = chat_body(json!({"role": "assistant", "content": "x"}), finish, json!({"prompt_tokens": 1, "completion_tokens": 1}));
+    for (finish, status, reason) in [
+        ("length", "incomplete", Some("max_output_tokens")),
+        ("content_filter", "incomplete", Some("content_filter")),
+        ("stop", "completed", None),
+    ] {
+        let src = chat_body(
+            json!({"role": "assistant", "content": "x"}),
+            finish,
+            json!({"prompt_tokens": 1, "completion_tokens": 1}),
+        );
         let (out, _) = with_cx(Reject, &none(), |cx| b5::response(src, cx)).unwrap();
         let body = to_json(&out);
         assert_eq!(body["status"], status);
@@ -954,7 +1224,11 @@ fn b5_finish_reasons_and_signatures() {
     }
     let signed = json!({"role": "assistant", "content": "x", "thinking_blocks": [
         {"type": "thinking", "thinking": "deep", "signature": "SIG"}, {"type": "redacted_thinking", "data": "RED"}]});
-    let src = chat_body(signed, "stop", json!({"prompt_tokens": 1, "completion_tokens": 1}));
+    let src = chat_body(
+        signed,
+        "stop",
+        json!({"prompt_tokens": 1, "completion_tokens": 1}),
+    );
     let (out, report) = with_cx(Reject, &none(), |cx| b5::response(src, cx)).unwrap();
     let text = to_json(&out).to_string();
     assert!(!text.contains("SIG") && !text.contains("RED"), "{text}");
@@ -963,8 +1237,13 @@ fn b5_finish_reasons_and_signatures() {
     assert!(has(&report, "reasoning.redacted", Fidelity::Lossy));
 }
 
-async fn b5_stream(values: Vec<Value>, policy: UnsupportedPolicy) -> Outcome<responses::StreamEvent> {
-    let out = with_cx(policy, &none(), |cx| b5::stream(feed::<chat::Chunk>(values), cx));
+async fn b5_stream(
+    values: Vec<Value>,
+    policy: UnsupportedPolicy,
+) -> Outcome<responses::StreamEvent> {
+    let out = with_cx(policy, &none(), |cx| {
+        b5::stream(feed::<chat::Chunk>(values), cx)
+    });
     collect(out).await
 }
 
@@ -976,36 +1255,64 @@ async fn b5_stream_emits_item_lifecycle_and_completed_response() {
     let kinds = kinds(&events);
     assert_eq!(kinds[0], "response.created");
     assert_eq!(kinds.last().map(String::as_str), Some("response.completed"));
-    assert_eq!(typed_texts(&events, "response.output_text.delta", "delta"), "Hello");
-    assert_eq!(typed_texts(&events, "response.function_call_arguments.delta", "delta"), "{\"a\":1}");
-    let seq: Vec<u64> = events.iter().map(|e| e["sequence_number"].as_u64().unwrap()).collect();
+    assert_eq!(
+        typed_texts(&events, "response.output_text.delta", "delta"),
+        "Hello"
+    );
+    assert_eq!(
+        typed_texts(&events, "response.function_call_arguments.delta", "delta"),
+        "{\"a\":1}"
+    );
+    let seq: Vec<u64> = events
+        .iter()
+        .map(|e| e["sequence_number"].as_u64().unwrap())
+        .collect();
     assert!(seq.windows(2).all(|w| w[0] < w[1]), "{seq:?}");
     let done = events.last().unwrap();
     assert_eq!(done["response"]["usage"]["input_tokens"], 100);
     assert_eq!(done["response"]["usage"]["output_tokens"], 50);
     let output = done["response"]["output"].as_array().unwrap();
-    assert!(output.iter().any(|i| i["type"] == "function_call" && i["call_id"] == "call_1" && i["arguments"] == "{\"a\":1}"));
+    assert!(output.iter().any(|i| i["type"] == "function_call"
+        && i["call_id"] == "call_1"
+        && i["arguments"] == "{\"a\":1}"));
     assert!(output.iter().any(|i| i["type"] == "message"));
 }
 
 #[tokio::test]
 async fn b5_stream_length_error_truncation_and_empty() {
     let chunk = |delta: Value, finish: Value| json!({"id": "c", "model": "m", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
-    let out = b5_stream(vec![chunk(json!({"content": "a"}), json!("length"))], Reject).await;
+    let out = b5_stream(
+        vec![chunk(json!({"content": "a"}), json!("length"))],
+        Reject,
+    )
+    .await;
     assert_eq!(out.fault, None);
     let last = out.json().pop().unwrap();
     assert_eq!(last["type"], "response.incomplete");
-    assert_eq!(last["response"]["incomplete_details"]["reason"], "max_output_tokens");
-    let error = json!({"id": "c", "choices": [], "error": {"message": SECRET, "type": "server_error"}});
+    assert_eq!(
+        last["response"]["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+    let error =
+        json!({"id": "c", "choices": [], "error": {"message": SECRET, "type": "server_error"}});
     for (name, values) in [
-        ("error chunk", vec![chunk(json!({"content": "a"}), Value::Null), error]),
-        ("truncated", vec![chunk(json!({"content": "a"}), Value::Null)]),
+        (
+            "error chunk",
+            vec![chunk(json!({"content": "a"}), Value::Null), error],
+        ),
+        (
+            "truncated",
+            vec![chunk(json!({"content": "a"}), Value::Null)],
+        ),
         ("empty", Vec::new()),
     ] {
         let out = b5_stream(values, Reject).await;
         let fault = out.fault.unwrap_or_else(|| panic!("{name}: no fault"));
         assert_clean(fault, &out.json(), name);
-        assert!(out.json().iter().all(|e| e["type"] != "response.completed"), "{name}");
+        assert!(
+            out.json().iter().all(|e| e["type"] != "response.completed"),
+            "{name}"
+        );
     }
 }
 
@@ -1022,24 +1329,56 @@ async fn stream_reasoning_maps_across() {
         json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}),
         json!({"type": "message_stop"}),
     ];
-    let chunks = b1_stream(values, Reject, JsonAnswer::default()).await.json();
-    assert_eq!(chunk_texts(&chunks, "/choices/0/delta/reasoning_content"), "T", "B1: thinking_delta -> reasoning_content");
-    assert!(Value::Array(chunks).to_string().contains("SIG"), "B1: signature kept for the continuity wrapper");
+    let chunks = b1_stream(values, Reject, JsonAnswer::default())
+        .await
+        .json();
+    assert_eq!(
+        chunk_texts(&chunks, "/choices/0/delta/reasoning_content"),
+        "T",
+        "B1: thinking_delta -> reasoning_content"
+    );
+    assert!(
+        Value::Array(chunks).to_string().contains("SIG"),
+        "B1: signature kept for the continuity wrapper"
+    );
 
     let chunks = b2_stream(responses_stream(), Reject).await.json();
-    assert_eq!(chunk_texts(&chunks, "/choices/0/delta/reasoning_content"), "Plan", "B2: reasoning summary -> reasoning_content");
-    assert!(Value::Array(chunks).to_string().contains("ENC"), "B2: encrypted_content kept for replay");
+    assert_eq!(
+        chunk_texts(&chunks, "/choices/0/delta/reasoning_content"),
+        "Plan",
+        "B2: reasoning summary -> reasoning_content"
+    );
+    assert!(
+        Value::Array(chunks).to_string().contains("ENC"),
+        "B2: encrypted_content kept for replay"
+    );
 
-    let chat_reasoning = vec![json!({"id": "c", "model": "m", "choices": [{"index": 0, "delta": {"reasoning_content": "R"}, "finish_reason": "stop"}]})];
+    let chat_reasoning = vec![
+        json!({"id": "c", "model": "m", "choices": [{"index": 0, "delta": {"reasoning_content": "R"}, "finish_reason": "stop"}]}),
+    ];
     let events = b3_stream(chat_reasoning.clone(), Reject).await.json();
-    assert_eq!(chunk_texts(&events, "/delta/thinking"), "R", "B3: reasoning_content -> thinking_delta");
+    assert_eq!(
+        chunk_texts(&events, "/delta/thinking"),
+        "R",
+        "B3: reasoning_content -> thinking_delta"
+    );
 
     let events = b4_stream(responses_stream(), Reject).await.json();
-    assert_eq!(chunk_texts(&events, "/delta/thinking"), "Plan", "B4: reasoning summary -> thinking_delta");
-    assert!(!Value::Array(events).to_string().contains("ENC"), "B4: encrypted_content never shown as a signature");
+    assert_eq!(
+        chunk_texts(&events, "/delta/thinking"),
+        "Plan",
+        "B4: reasoning summary -> thinking_delta"
+    );
+    assert!(
+        !Value::Array(events).to_string().contains("ENC"),
+        "B4: encrypted_content never shown as a signature"
+    );
 
     let events = b5_stream(chat_reasoning, Reject).await.json();
-    assert!(Value::Array(events).to_string().contains("\"R\""), "B5: reasoning_content -> reasoning item");
+    assert!(
+        Value::Array(events).to_string().contains("\"R\""),
+        "B5: reasoning_content -> reasoning item"
+    );
 }
 
 /// Every pair of usage protocols: the prompt-side and output-side totals survive, so a
@@ -1056,11 +1395,56 @@ struct UsageCase {
 }
 
 const USAGE_CASES: [UsageCase; 5] = [
-    UsageCase { name: "plain", input: 120, cache_read: 0, cache_write: 0, audio_in: 0, output: 30, reasoning: 0, audio_out: 0 },
-    UsageCase { name: "cache read", input: 120, cache_read: 100, cache_write: 0, audio_in: 0, output: 30, reasoning: 0, audio_out: 0 },
-    UsageCase { name: "cache write", input: 120, cache_read: 10, cache_write: 40, audio_in: 0, output: 30, reasoning: 0, audio_out: 0 },
-    UsageCase { name: "reasoning", input: 7, cache_read: 0, cache_write: 0, audio_in: 0, output: 900, reasoning: 800, audio_out: 0 },
-    UsageCase { name: "audio", input: 50, cache_read: 5, cache_write: 0, audio_in: 20, output: 60, reasoning: 10, audio_out: 15 },
+    UsageCase {
+        name: "plain",
+        input: 120,
+        cache_read: 0,
+        cache_write: 0,
+        audio_in: 0,
+        output: 30,
+        reasoning: 0,
+        audio_out: 0,
+    },
+    UsageCase {
+        name: "cache read",
+        input: 120,
+        cache_read: 100,
+        cache_write: 0,
+        audio_in: 0,
+        output: 30,
+        reasoning: 0,
+        audio_out: 0,
+    },
+    UsageCase {
+        name: "cache write",
+        input: 120,
+        cache_read: 10,
+        cache_write: 40,
+        audio_in: 0,
+        output: 30,
+        reasoning: 0,
+        audio_out: 0,
+    },
+    UsageCase {
+        name: "reasoning",
+        input: 7,
+        cache_read: 0,
+        cache_write: 0,
+        audio_in: 0,
+        output: 900,
+        reasoning: 800,
+        audio_out: 0,
+    },
+    UsageCase {
+        name: "audio",
+        input: 50,
+        cache_read: 5,
+        cache_write: 0,
+        audio_in: 20,
+        output: 60,
+        reasoning: 10,
+        audio_out: 15,
+    },
 ];
 
 impl UsageCase {
@@ -1091,7 +1475,12 @@ fn n(value: &Value, key: &str) -> u64 {
 }
 
 fn messages_totals(usage: &Value) -> (u64, u64) {
-    (n(usage, "input_tokens") + n(usage, "cache_read_input_tokens") + n(usage, "cache_creation_input_tokens"), n(usage, "output_tokens"))
+    (
+        n(usage, "input_tokens")
+            + n(usage, "cache_read_input_tokens")
+            + n(usage, "cache_creation_input_tokens"),
+        n(usage, "output_tokens"),
+    )
 }
 
 fn flat_totals(usage: &Value, input: &str, output: &str) -> (u64, u64) {
@@ -1105,32 +1494,84 @@ fn usage_totals_survive_every_bridge() {
         let text_chat = json!({"role": "assistant", "content": "x"});
         let message_output = json!([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "x"}]}]);
 
-        let src = anthropic_response(json!([{"type": "text", "text": "x"}]), "end_turn", case.messages());
-        let (out, _) = with_cx(Reject, &none(), |cx| b1::response(src, cx, JsonAnswer::default())).unwrap();
+        let src = anthropic_response(
+            json!([{"type": "text", "text": "x"}]),
+            "end_turn",
+            case.messages(),
+        );
+        let (out, _) = with_cx(Reject, &none(), |cx| {
+            b1::response(src, cx, JsonAnswer::default())
+        })
+        .unwrap();
         let usage = to_json(&out)["usage"].clone();
-        assert_eq!(flat_totals(&usage, "prompt_tokens", "completion_tokens"), want, "b1 {}", case.name);
-        assert_eq!(n(&usage, "total_tokens"), want.0 + want.1, "b1 {}", case.name);
-        assert_eq!(n(&usage["prompt_tokens_details"], "cached_tokens"), case.cache_read, "b1 {}", case.name);
+        assert_eq!(
+            flat_totals(&usage, "prompt_tokens", "completion_tokens"),
+            want,
+            "b1 {}",
+            case.name
+        );
+        assert_eq!(
+            n(&usage, "total_tokens"),
+            want.0 + want.1,
+            "b1 {}",
+            case.name
+        );
+        assert_eq!(
+            n(&usage["prompt_tokens_details"], "cached_tokens"),
+            case.cache_read,
+            "b1 {}",
+            case.name
+        );
 
         let src = responses_body(message_output.clone(), "completed", case.responses());
         let (out, _) = with_cx(Reject, &none(), |cx| b2::response(src, cx)).unwrap();
         let usage = to_json(&out)["usage"].clone();
-        assert_eq!(flat_totals(&usage, "prompt_tokens", "completion_tokens"), want, "b2 {}", case.name);
-        assert_eq!(n(&usage["completion_tokens_details"], "reasoning_tokens"), case.reasoning, "b2 {}", case.name);
+        assert_eq!(
+            flat_totals(&usage, "prompt_tokens", "completion_tokens"),
+            want,
+            "b2 {}",
+            case.name
+        );
+        assert_eq!(
+            n(&usage["completion_tokens_details"], "reasoning_tokens"),
+            case.reasoning,
+            "b2 {}",
+            case.name
+        );
 
         let src = chat_body(text_chat.clone(), "stop", case.chat());
         let (out, _) = with_cx(Reject, &none(), |cx| b3::response(src, cx)).unwrap();
-        assert_eq!(messages_totals(&to_json(&out)["usage"]), want, "b3 {}", case.name);
+        assert_eq!(
+            messages_totals(&to_json(&out)["usage"]),
+            want,
+            "b3 {}",
+            case.name
+        );
 
         let src = responses_body(message_output, "completed", case.responses());
         let (out, _) = with_cx(Reject, &none(), |cx| b4::response(src, cx)).unwrap();
-        assert_eq!(messages_totals(&to_json(&out)["usage"]), want, "b4 {}", case.name);
+        assert_eq!(
+            messages_totals(&to_json(&out)["usage"]),
+            want,
+            "b4 {}",
+            case.name
+        );
 
         let src = chat_body(text_chat, "stop", case.chat());
         let (out, _) = with_cx(Reject, &none(), |cx| b5::response(src, cx)).unwrap();
         let usage = to_json(&out)["usage"].clone();
-        assert_eq!(flat_totals(&usage, "input_tokens", "output_tokens"), want, "b5 {}", case.name);
-        assert_eq!(n(&usage, "total_tokens"), want.0 + want.1, "b5 {}", case.name);
+        assert_eq!(
+            flat_totals(&usage, "input_tokens", "output_tokens"),
+            want,
+            "b5 {}",
+            case.name
+        );
+        assert_eq!(
+            n(&usage, "total_tokens"),
+            want.0 + want.1,
+            "b5 {}",
+            case.name
+        );
     }
 }
 
@@ -1145,27 +1586,51 @@ async fn usage_totals_survive_every_stream() {
             json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": output}}),
             json!({"type": "message_stop"}),
         ];
-        let chunks = b1_stream(values, Reject, JsonAnswer::default()).await.json();
+        let chunks = b1_stream(values, Reject, JsonAnswer::default())
+            .await
+            .json();
         let last = chunks.last().unwrap()["usage"].clone();
-        assert_eq!(flat_totals(&last, "prompt_tokens", "completion_tokens"), want, "b1 stream {}", case.name);
+        assert_eq!(
+            flat_totals(&last, "prompt_tokens", "completion_tokens"),
+            want,
+            "b1 stream {}",
+            case.name
+        );
 
         let values = vec![
             json!({"id": "c", "model": "m", "choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": "stop"}]}),
             json!({"id": "c", "model": "m", "choices": [], "usage": case.chat()}),
         ];
         let events = b3_stream(values.clone(), Reject).await.json();
-        let delta = events.iter().find(|e| e["type"] == "message_delta").unwrap();
-        assert_eq!(messages_totals(&delta["usage"]), want, "b3 stream {}", case.name);
+        let delta = events
+            .iter()
+            .find(|e| e["type"] == "message_delta")
+            .unwrap();
+        assert_eq!(
+            messages_totals(&delta["usage"]),
+            want,
+            "b3 stream {}",
+            case.name
+        );
         let events = b5_stream(values, Reject).await.json();
         let done = events.last().unwrap();
-        assert_eq!(flat_totals(&done["response"]["usage"], "input_tokens", "output_tokens"), want, "b5 stream {}", case.name);
+        assert_eq!(
+            flat_totals(&done["response"]["usage"], "input_tokens", "output_tokens"),
+            want,
+            "b5 stream {}",
+            case.name
+        );
     }
 }
 
 #[test]
 fn usage_lossy_rows_name_the_lost_breakdown() {
     let audio = &USAGE_CASES[4];
-    let src = chat_body(json!({"role": "assistant", "content": "x"}), "stop", audio.chat());
+    let src = chat_body(
+        json!({"role": "assistant", "content": "x"}),
+        "stop",
+        audio.chat(),
+    );
     let (_, report) = with_cx(Reject, &none(), |cx| b3::response(src.clone(), cx)).unwrap();
     assert!(has(&report, "usage.reasoning_tokens", Fidelity::Lossy));
     assert!(has(&report, "usage.audio_tokens", Fidelity::Lossy));
@@ -1176,11 +1641,22 @@ fn usage_lossy_rows_name_the_lost_breakdown() {
 
 #[test]
 fn usage_inconsistent_subsets_and_absent_counts_are_not_invented() {
-    let bad = chat_body(json!({"role": "assistant", "content": "x"}), "stop", json!({"prompt_tokens": 10, "completion_tokens": 1, "prompt_tokens_details": {"cached_tokens": 20}}));
+    let bad = chat_body(
+        json!({"role": "assistant", "content": "x"}),
+        "stop",
+        json!({"prompt_tokens": 10, "completion_tokens": 1, "prompt_tokens_details": {"cached_tokens": 20}}),
+    );
     let err = with_cx(Reject, &none(), |cx| b3::response(bad, cx)).unwrap_err();
-    assert_eq!(err, ResponseError::Bridge(BridgeError::Malformed { field: "usage".to_owned() }));
-    let missing: chat::Response = parse(json!({"id": "i", "object": "chat.completion", "created": 1, "model": "m",
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": "x"}, "finish_reason": "stop"}]}));
+    assert_eq!(
+        err,
+        ResponseError::Bridge(BridgeError::Malformed {
+            field: "usage".to_owned()
+        })
+    );
+    let missing: chat::Response = parse(
+        json!({"id": "i", "object": "chat.completion", "created": 1, "model": "m",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "x"}, "finish_reason": "stop"}]}),
+    );
     let (out, _) = with_cx(Reject, &none(), |cx| b3::response(missing, cx)).unwrap();
     assert!(to_json(&out).get("usage").is_none_or(Value::is_null));
 }
@@ -1195,8 +1671,18 @@ fn bridge_lossy_counter_counts_response_losses() {
     let (_, report) = with_cx(Reject, &none(), |cx| b4::response(src, cx)).unwrap();
     report.record(Bridge::B4, &registry);
     let text = registry.render();
-    assert!(text.contains(r#"litellm_bridge_lossy_total{bridge="b4",field="reasoning.encrypted_content"} 1"#), "{text}");
-    assert!(text.contains(r#"litellm_bridge_lossy_total{bridge="b4",field="usage.reasoning_tokens"} 1"#), "{text}");
+    assert!(
+        text.contains(
+            r#"litellm_bridge_lossy_total{bridge="b4",field="reasoning.encrypted_content"} 1"#
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            r#"litellm_bridge_lossy_total{bridge="b4",field="usage.reasoning_tokens"} 1"#
+        ),
+        "{text}"
+    );
 }
 
 /// Recorded rows: each reads `upstream.json` (the upstream body the adapter produced, or an
@@ -1206,15 +1692,22 @@ fn bridge_lossy_counter_counts_response_losses() {
 fn recorded(bridge: &str, row: &str) {
     use litellm_test_suite::live;
     let name = format!("bridge::recorded::{bridge}_{row}");
-    let dir = litellm_test_suite::workspace_root().join(format!("tests/test_suite/fixtures/replay/bridges/{bridge}/{row}"));
+    let dir = litellm_test_suite::workspace_root().join(format!(
+        "tests/test_suite/fixtures/replay/bridges/{bridge}/{row}"
+    ));
     let sample = dir.join("upstream.json");
     let label = format!("sample bridges/{bridge}/{row}");
-    let missing: Vec<&str> = [label.as_str()].into_iter().filter(|_| !sample.is_file()).collect();
+    let missing: Vec<&str> = [label.as_str()]
+        .into_iter()
+        .filter(|_| !sample.is_file())
+        .collect();
     let mode = live::mode().unwrap();
     if !live::evaluate(mode, &name, &missing, live::skip_log().unwrap()).unwrap() {
         return;
     }
-    let read = |file: &str| -> Value { serde_json::from_slice(&std::fs::read(dir.join(file)).unwrap()).unwrap() };
+    let read = |file: &str| -> Value {
+        serde_json::from_slice(&std::fs::read(dir.join(file)).unwrap()).unwrap()
+    };
     let upstream = read("upstream.json");
     let expect = read("expect.json");
     let (output, report) = match row {
@@ -1227,9 +1720,18 @@ fn recorded(bridge: &str, row: &str) {
         .cloned()
         .unwrap_or_default()
         .iter()
-        .map(|p| (p[0].as_str().unwrap().to_owned(), p[1].as_str().unwrap().to_owned()))
+        .map(|p| {
+            (
+                p[0].as_str().unwrap().to_owned(),
+                p[1].as_str().unwrap().to_owned(),
+            )
+        })
         .collect();
-    let got: Vec<(String, String)> = report.fields.iter().map(|(f, fid)| (f.clone(), format!("{fid:?}").to_lowercase())).collect();
+    let got: Vec<(String, String)> = report
+        .fields
+        .iter()
+        .map(|(f, fid)| (f.clone(), format!("{fid:?}").to_lowercase()))
+        .collect();
     assert_eq!(got, want, "{name}");
 }
 
@@ -1238,9 +1740,12 @@ fn strip_time(mut value: Value) -> Value {
         Value::Object(map) => {
             map.remove("created");
             map.remove("created_at");
-            map.values_mut().for_each(|member| *member = strip_time(member.take()));
+            map.values_mut()
+                .for_each(|member| *member = strip_time(member.take()));
         }
-        Value::Array(items) => items.iter_mut().for_each(|item| *item = strip_time(item.take())),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| *item = strip_time(item.take())),
         _ => {}
     }
     value
@@ -1248,7 +1753,9 @@ fn strip_time(mut value: Value) -> Value {
 
 fn recorded_stream(bridge: &str, upstream: Value) -> (Value, LossyReport) {
     let values: Vec<Value> = upstream.as_array().cloned().unwrap_or_default();
-    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
     let (events, report) = runtime.block_on(async {
         match bridge {
             "b1" => {
@@ -1278,7 +1785,9 @@ fn recorded_stream(bridge: &str, upstream: Value) -> (Value, LossyReport) {
 
 fn recorded_response(bridge: &str, upstream: Value) -> (Value, LossyReport) {
     let (output, report) = with_cx(Reject, &none(), |cx| match bridge {
-        "b1" => b1::response(parse(upstream), cx, JsonAnswer::default()).map(|(o, r)| (to_json(&o), r)),
+        "b1" => {
+            b1::response(parse(upstream), cx, JsonAnswer::default()).map(|(o, r)| (to_json(&o), r))
+        }
         "b2" => b2::response(parse(upstream), cx).map(|(o, r)| (to_json(&o), r)),
         "b3" => b3::response(parse(upstream), cx).map(|(o, r)| (to_json(&o), r)),
         "b4" => b4::response(parse(upstream), cx).map(|(o, r)| (to_json(&o), r)),
@@ -1293,7 +1802,13 @@ mod recorded_b1 {
     macro_rules! row {
         ($($row:ident),+) => { $( #[test] fn $row() { recorded("b1", stringify!($row)); } )+ };
     }
-    row!(response_thinking, response_stop_reason, response_format_forced_tool, usage_cache, stream);
+    row!(
+        response_thinking,
+        response_stop_reason,
+        response_format_forced_tool,
+        usage_cache,
+        stream
+    );
 }
 
 mod recorded_b2 {
@@ -1301,7 +1816,12 @@ mod recorded_b2 {
     macro_rules! row {
         ($($row:ident),+) => { $( #[test] fn $row() { recorded("b2", stringify!($row)); } )+ };
     }
-    row!(response_reasoning_item, response_refusal_item, usage_reasoning, stream);
+    row!(
+        response_reasoning_item,
+        response_refusal_item,
+        usage_reasoning,
+        stream
+    );
 }
 
 mod recorded_b3 {
@@ -1309,7 +1829,12 @@ mod recorded_b3 {
     macro_rules! row {
         ($($row:ident),+) => { $( #[test] fn $row() { recorded("b3", stringify!($row)); } )+ };
     }
-    row!(response_reasoning_content, response_finish_reason, usage_cache, stream);
+    row!(
+        response_reasoning_content,
+        response_finish_reason,
+        usage_cache,
+        stream
+    );
 }
 
 mod recorded_b4 {
@@ -1317,7 +1842,13 @@ mod recorded_b4 {
     macro_rules! row {
         ($($row:ident),+) => { $( #[test] fn $row() { recorded("b4", stringify!($row)); } )+ };
     }
-    row!(response_reasoning, response_tool_use_id, response_web_search, usage_reasoning, stream);
+    row!(
+        response_reasoning,
+        response_tool_use_id,
+        response_web_search,
+        usage_reasoning,
+        stream
+    );
 }
 
 mod recorded_b5 {
