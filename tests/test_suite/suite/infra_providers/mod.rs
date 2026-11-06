@@ -1,5 +1,7 @@
 mod anthropic;
+mod azure_ai;
 mod bedrock;
+mod cohere;
 mod compat;
 mod compat_response;
 mod core;

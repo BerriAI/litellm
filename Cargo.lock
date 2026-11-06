@@ -3384,7 +3384,18 @@ dependencies = [
 name = "litellm-infra-providers-azure-ai"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
+ "http",
+ "litellm-domain",
+ "litellm-infra-cloud-auth",
  "litellm-infra-providers-core",
+ "litellm-ports",
+ "litellm-protocol",
+ "litellm-util",
+ "phf",
+ "serde_json",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -3640,6 +3651,7 @@ dependencies = [
  "litellm-infra-postgres",
  "litellm-infra-providers-anthropic",
  "litellm-infra-providers-aws",
+ "litellm-infra-providers-azure-ai",
  "litellm-infra-providers-compat",
  "litellm-infra-providers-google",
  "litellm-infra-providers-native",
@@ -3700,6 +3712,7 @@ dependencies = [
  "litellm-infra-postgres",
  "litellm-infra-providers-anthropic",
  "litellm-infra-providers-aws",
+ "litellm-infra-providers-azure-ai",
  "litellm-infra-providers-compat",
  "litellm-infra-providers-core",
  "litellm-infra-providers-google",

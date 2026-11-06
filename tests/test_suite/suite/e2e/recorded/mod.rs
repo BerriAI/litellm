@@ -12,7 +12,9 @@
 
 mod anthropic;
 mod azure;
+mod azure_ai;
 mod bedrock;
+mod cohere;
 mod compat;
 mod gemini;
 mod openai;

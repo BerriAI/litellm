@@ -30,7 +30,7 @@ use crate::transport::{PodRoute, Transport};
 use litellm_ports::clock::Clock;
 use litellm_ports::provider::{
     Call, CallResult, Capabilities, ChatProvider, CompletionProvider, CostBoundProvider,
-    DeploymentView, EmbeddingsProvider, FrozenBody, FrozenRequest, ListedModel, MessagesProvider,
+    CountTokensProvider, DeploymentView, EmbeddingsProvider, FrozenBody, FrozenRequest, ListedModel, MessagesProvider,
     ModelListingProvider, Outcome, ParamMatrix, PriceLookup, Provider, ProviderId, ProviderPorts,
     ResolvedCredentials, ResponsesProvider, StreamItem, UpstreamError,
 };
@@ -146,6 +146,14 @@ impl CompatAdapter {
             .collect::<BTreeSet<_>>();
         let listing =
             self.upstream.spec.spec().model_listing.kind == ModelListingKind::OpenaiModels;
+        let counts = self
+            .upstream
+            .spec
+            .spec()
+            .endpoint
+            .paths
+            .count_tokens
+            .is_some();
         let adapter = Arc::new(self);
         let has = |p: SpecProtocol| declared.contains(&p);
         ProviderPorts {
@@ -158,7 +166,8 @@ impl CompatAdapter {
                 .then(|| Arc::clone(&adapter) as Arc<dyn CompletionProvider>),
             embeddings: has(SpecProtocol::Embeddings)
                 .then(|| Arc::clone(&adapter) as Arc<dyn EmbeddingsProvider>),
-            count_tokens: None,
+            count_tokens: (has(SpecProtocol::Messages) && counts)
+                .then(|| Arc::clone(&adapter) as Arc<dyn CountTokensProvider>),
             models: listing.then(|| Arc::clone(&adapter) as Arc<dyn ModelListingProvider>),
             families: litellm_ports::provider::FamilyPorts::default(),
             bound: adapter,
@@ -410,6 +419,58 @@ impl CompatAdapter {
                 ))
             }
         }
+    }
+
+    async fn count_tokens_call(
+        &self,
+        call: Call<'_, messages::CountTokensRequest>,
+    ) -> Result<messages::CountTokensResponse, UpstreamError> {
+        let spec = &self.upstream.spec;
+        let d = call.deployment;
+        let path = spec
+            .spec()
+            .endpoint
+            .paths
+            .count_tokens
+            .as_deref()
+            .ok_or_else(|| refused(UpstreamErrorClass::BadRequest))?;
+        let model = model_of(d).into_owned();
+        let protocol = SpecProtocol::Messages;
+        if !spec.endpoints_for(&model).contains(protocol.protocol()) {
+            return Err(refused(UpstreamErrorClass::BadRequest));
+        }
+        let base = spec
+            .base_url(d.base_url)
+            .map_err(|_| refused(UpstreamErrorClass::Server))?;
+        let cx = QuirkCx {
+            spec,
+            protocol: protocol.protocol(),
+            model: &model,
+        };
+        let mut url = self.upstream.url(&cx, path, base, &d.row.endpoint);
+        let route = PodRoute::of(&call);
+        let credentials = call.credentials;
+        let timeouts = call.timeouts;
+        let budget = call.request_budget;
+        let body = serde_json::to_vec(&messages::CountTokensRequest {
+            model: model.clone(),
+            ..call.request
+        })
+        .map_err(|_| refused(UpstreamErrorClass::Server))?;
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
+        headers.insert(ACCEPT, HeaderValue::from_static(JSON));
+        self.authorize(&mut headers, &mut url, credentials, Some(protocol))?;
+        let request = build(Method::POST, &url, headers, Bytes::from(body))?;
+        let transport = Transport::new(self.http.clone(), self.global_policy.clone(), d, route)?;
+        let out = Outbound {
+            transport,
+            request,
+            model,
+            streaming: false,
+        };
+        let bytes = self.exchange(out, protocol, &timeouts, budget).await?;
+        serde_json::from_slice(&bytes).map_err(|_| malformed())
     }
 
     async fn models(
@@ -1331,4 +1392,47 @@ impl CostBoundProvider for CompatAdapter {
     {
         self.bound.bound(d, req, price)
     }
+}
+
+impl CountTokensProvider for CompatAdapter {
+    fn count_tokens<'a>(
+        &'a self,
+        call: Call<'a, messages::CountTokensRequest>,
+    ) -> BoxFuture<'a, Result<messages::CountTokensResponse, UpstreamError>> {
+        Box::pin(self.count_tokens_call(call))
+    }
+}
+
+/// Why a built-in spec cannot become an adapter.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BuildError {
+    #[error("the built-in spec does not parse: {0}")]
+    Parse(crate::spec::SpecError),
+    #[error("the built-in spec is invalid: {0:?}")]
+    Invalid(Vec<crate::spec::SpecError>),
+    #[error(transparent)]
+    Quirk(#[from] UnregisteredQuirk),
+}
+
+/// The adapter of a built-in provider spec: parsed, validated against `tokenizers` and
+/// `quirks`, and bound to `deps` with that quirk registry.
+pub fn build_builtin(
+    text: &str,
+    tokenizers: &[&'static str],
+    deps: &CompatDeps,
+    quirks: &'static QuirkRegistry,
+) -> Result<CompatAdapter, BuildError> {
+    let parsed = crate::spec::ProviderSpec::from_toml(text).map_err(BuildError::Parse)?;
+    let spec = crate::validate::validate(
+        parsed,
+        &crate::spec::KnownIds::default(),
+        tokenizers,
+        quirks,
+    )
+    .map_err(BuildError::Invalid)?;
+    let deps = CompatDeps {
+        quirks,
+        ..deps.clone()
+    };
+    Ok(CompatAdapter::new(deps, Arc::new(spec))?)
 }

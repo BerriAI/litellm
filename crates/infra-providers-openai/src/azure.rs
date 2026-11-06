@@ -8,6 +8,7 @@ use http::header::AUTHORIZATION;
 use litellm_domain::router::UpstreamErrorClass;
 use litellm_infra_cloud_auth::CloudAuthError;
 use litellm_infra_cloud_auth::azure::AzureAuth;
+pub use litellm_infra_providers_core::azure_hosts::{COGNITIVE_SERVICES_SCOPE, ad_host_allowed};
 use litellm_ports::provider::{
     DeploymentView, ResolvedCredentials, UpstreamError, upstream_model_of,
 };
@@ -16,12 +17,6 @@ use url::Url;
 
 pub const DEFAULT_API_VERSION: &str = "2025-02-01-preview";
 pub const DEFAULT_RESPONSES_API_VERSION: &str = "preview";
-pub const COGNITIVE_SERVICES_SCOPE: &str = "https://cognitiveservices.azure.com/.default";
-const AD_HOST_SUFFIXES: [&str; 3] = [
-    ".openai.azure.com",
-    ".cognitiveservices.azure.com",
-    ".services.ai.azure.com",
-];
 const API_VERSION_PARAM: &str = "api-version";
 const VERSION_KEY: &str = "api_version";
 const RESPONSES_VERSION_KEY: &str = "responses_api_version";
@@ -128,16 +123,6 @@ pub async fn ad_credentials(auth: &AzureAuth) -> Result<ResolvedCredentials, Clo
     auth.token(COGNITIVE_SERVICES_SCOPE)
         .await
         .map(ResolvedCredentials::AzureAd)
-}
-
-/// Whether a gateway-issued Azure AD token may be sent to `url`: an Azure OpenAI resource host
-/// over https, never an arbitrary host a deployment names.
-pub fn ad_host_allowed(url: &Url) -> bool {
-    url.scheme() == "https"
-        && url.host_str().is_some_and(|host| {
-            let host = host.to_ascii_lowercase();
-            AD_HOST_SUFFIXES.iter().any(|suffix| host.ends_with(suffix))
-        })
 }
 
 /// A dated GA version (`2024-10-21`) predates the Responses API on Azure, so a deployment pinned
