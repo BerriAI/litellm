@@ -31,7 +31,7 @@ pub struct ClientFrameBytes(pub Bytes);
 /// One item the upstream sent.
 #[derive(Debug, Clone)]
 pub enum UpstreamEvent {
-    Event(realtime::ServerEvent),
+    Event(Box<realtime::ServerEvent>),
     Binary(Bytes),
 }
 

@@ -154,7 +154,11 @@ impl RealtimeProvider for StubRealtime {
                     Ok::<(), UpstreamError>(())
                 }
             });
-            let events = stream::iter(events.into_iter().map(|e| Ok(UpstreamEvent::Event(e))));
+            let events = stream::iter(
+                events
+                    .into_iter()
+                    .map(|e| Ok(UpstreamEvent::Event(Box::new(e)))),
+            );
             Ok(UpstreamSession::new(
                 Box::pin(sink),
                 events.boxed(),
