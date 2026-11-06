@@ -1,0 +1,14 @@
+# Provenance of the samples in suite/domain/detect.rs.
+# Every sample is built inside the test from the vendor's publicly documented token shape
+# (prefix, alphabet, length). None of them is a real credential, and no sample is copied from
+# a vendor repository. Concatenation keeps the literals out of secret scanners.
+design = "docs/superpowers/specs/2026-10-31-rust-rewrite-design.md sections 8.19.8, 8.20.10, 8.20.11"
+retrieved = "2026-11-06"
+
+[credit_card]
+sample = "4111 1111 1111 1111"
+note = "Standard payment-processor test number, passes the Luhn check."
+
+[cn_id_card]
+sample = "11010519491231002X"
+note = "Widely published checksum example for the GB 11643-1999 identity number format; the check digit X is recomputed by the test."

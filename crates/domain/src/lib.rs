@@ -34,6 +34,7 @@ pub mod continuity;
 pub mod controls;
 pub mod cost;
 pub mod credential;
+pub mod detect;
 pub mod error;
 pub mod identity;
 pub mod ids;
