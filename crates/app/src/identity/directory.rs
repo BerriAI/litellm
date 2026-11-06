@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -33,6 +34,7 @@ pub struct LoadedProvider {
 }
 
 struct Directory {
+    generation: u64,
     providers: BTreeMap<IdentityProviderId, Arc<LoadedProvider>>,
     jwt: BTreeMap<(String, String), IdentityProviderId>,
     singletons: BTreeMap<ProviderKind, Arc<LoadedProvider>>,
@@ -43,6 +45,7 @@ struct Directory {
 struct Inner<R> {
     repo: R,
     current: ArcSwap<Directory>,
+    reloads: AtomicU64,
 }
 
 pub struct IdentityDirectory<R> {
@@ -69,14 +72,16 @@ impl<R: IdentityRepo> IdentityDirectory<R> {
         IdentityDirectory {
             inner: Arc::new(Inner {
                 repo,
-                current: ArcSwap::from_pointee(build(rows)),
+                current: ArcSwap::from_pointee(build(rows, 0)),
+                reloads: AtomicU64::new(0),
             }),
         }
     }
 
     pub async fn reload(&self) -> Result<(), IdentityRepoError> {
         let rows = self.inner.repo.load_directory().await?;
-        self.inner.current.store(Arc::new(build(rows)));
+        let generation = self.inner.reloads.fetch_add(1, Ordering::SeqCst) + 1;
+        self.inner.current.store(Arc::new(build(rows, generation)));
         Ok(())
     }
 
@@ -119,6 +124,12 @@ impl<R: IdentityRepo> IdentityDirectory<R> {
     /// The repository the directory was built over, for lookups the directory does not cache.
     pub(crate) fn repo(&self) -> &R {
         &self.inner.repo
+    }
+
+    /// Counts the rebuilds: a value taken before a lookup is never newer than what the lookup saw,
+    /// so a verdict cached under it is dropped by the next rebuild.
+    pub fn generation(&self) -> u64 {
+        self.inner.current.load().generation
     }
 
     pub fn provider(&self, id: IdentityProviderId) -> Option<Arc<LoadedProvider>> {
@@ -226,7 +237,7 @@ const SINGLETON_KINDS: [ProviderKind; 4] = [
     ProviderKind::CustomSsoWebhook,
 ];
 
-fn build(rows: DirectoryRows) -> Directory {
+fn build(rows: DirectoryRows, generation: u64) -> Directory {
     let mut mappings: BTreeMap<IdentityProviderId, Vec<RoleMapping>> = BTreeMap::new();
     for m in &rows.mappings {
         mappings
@@ -272,6 +283,7 @@ fn build(rows: DirectoryRows) -> Directory {
         }
     }
     Directory {
+        generation,
         providers,
         jwt,
         singletons,

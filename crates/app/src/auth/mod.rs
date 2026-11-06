@@ -124,6 +124,9 @@ pub struct Selection {
     pub entity: Selected,
     /// The scopes of a caller that names no key; a selected key keeps its own.
     pub scopes: BTreeSet<KeyScope>,
+    /// The organization a provider-owned method is confined to: a team it falls back to, the
+    /// user's only team or a configured default, must lie in it. `None` for a platform method.
+    pub scope_org: Option<OrgId>,
 }
 
 impl Selection {
@@ -133,6 +136,15 @@ impl Selection {
             method,
             entity,
             scopes: BTreeSet::from([KeyScope::Inference]),
+            scope_org: None,
+        }
+    }
+
+    /// The same selection confined to `org` (`None` leaves it unconfined).
+    pub fn scoped_to(self, org: Option<OrgId>) -> Selection {
+        Selection {
+            scope_org: org,
+            ..self
         }
     }
 }
@@ -510,9 +522,9 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
                     return Err(AuthError::Unauthenticated);
                 }
                 let team = team
-                    .or_else(|| sole_team(&found.memberships))
+                    .or_else(|| sole_team(&found.memberships, selection.scope_org))
                     .ok_or(AuthError::Unauthenticated)?;
-                member_of(found, team, snap, selection.method)
+                member_of(found, team, snap, selection)
             }
             Selected::ServiceAccount(id) => {
                 let found = self
@@ -542,11 +554,11 @@ impl<P: PrincipalRepo, L: RateLimiter, C: Clock, G: IdGen> Authenticator<P, L, C
                     .await?
                     .filter(|u| u.active)
                     .ok_or(AuthError::Unauthenticated)?;
-                if let Some(own) = sole_team(&found.memberships) {
-                    return member_of(found, own, snap, selection.method);
+                if let Some(own) = sole_team(&found.memberships, selection.scope_org) {
+                    return member_of(found, own, snap, selection);
                 }
                 let (org, row) = find_team(snap, *team).ok_or(AuthError::Unauthenticated)?;
-                if row.blocked {
+                if row.blocked || outside_scope(selection, org) {
                     return Err(AuthError::Unauthenticated);
                 }
                 Ok(Resolved::Keyless {
@@ -1041,10 +1053,10 @@ fn member_of(
     found: ExternalUser,
     team: TeamId,
     snap: &Snapshot,
-    method: AuthMethod,
+    selection: &Selection,
 ) -> Result<Resolved, AuthError> {
     let (org, row) = find_team(snap, team).ok_or(AuthError::Unauthenticated)?;
-    if row.blocked {
+    if row.blocked || outside_scope(selection, org) {
         return Err(AuthError::Unauthenticated);
     }
     let memberships: Vec<MembershipRecord> = found
@@ -1054,7 +1066,7 @@ fn member_of(
         .map(|(_, m)| m)
         .collect();
     if covering(&memberships, team, None).is_none() {
-        tracing::info!(event = "auth_rejected", reason = "owner_unavailable", method = ?method);
+        tracing::info!(event = "auth_rejected", reason = "owner_unavailable", method = ?selection.method);
         return Err(AuthError::Unauthenticated);
     }
     Ok(Resolved::Keyless {
@@ -1067,6 +1079,15 @@ fn member_of(
             memberships,
         },
     })
+}
+
+/// Whether `org` lies outside the organization the selection is confined to.
+fn outside_scope(selection: &Selection, org: &OrgConfig) -> bool {
+    let outside = selection.scope_org.is_some_and(|scope| scope != org.org.id);
+    if outside {
+        tracing::warn!(event = "auth_rejected", reason = "team_outside_provider_scope", method = ?selection.method);
+    }
+    outside
 }
 
 /// The organization and team rows of `team`, if the snapshot has them.
@@ -1215,9 +1236,17 @@ impl ModelNames {
 }
 
 /// The one team the user's team- or project-level memberships name; none when there are none
-/// or several (the caller must then name the team).
-fn sole_team(memberships: &[(OrgId, MembershipRecord)]) -> Option<TeamId> {
-    let teams: BTreeSet<TeamId> = memberships.iter().filter_map(|(_, m)| m.team).collect();
+/// or several (the caller must then name the team). Under a `scope_org` only the memberships of
+/// that organization count.
+fn sole_team(
+    memberships: &[(OrgId, MembershipRecord)],
+    scope_org: Option<OrgId>,
+) -> Option<TeamId> {
+    let teams: BTreeSet<TeamId> = memberships
+        .iter()
+        .filter(|(org, _)| scope_org.is_none_or(|scope| scope == *org))
+        .filter_map(|(_, m)| m.team)
+        .collect();
     let mut all = teams.into_iter();
     match (all.next(), all.next()) {
         (Some(team), None) => Some(team),

@@ -2696,3 +2696,156 @@ async fn introspection_active_and_cache_keycloak() {
     assert!(live.unwrap().active);
     assert!(!bogus.unwrap().active);
 }
+
+fn org_jwt_config(rig: &JwtRig, extra: Value) -> Value {
+    let mut config = json!({
+        "issuer": rig.issuer(), "audience": AUD, "jwks_uri": "https://jwks.example.test/keys",
+    });
+    if let (Some(base), Some(more)) = (config.as_object_mut(), extra.as_object()) {
+        base.extend(more.clone());
+    }
+    config
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn jwt_fallback_team_is_confined_to_the_provider_org() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_fallback_scope").await;
+        rig.grant(&["jwt_auth"], json!({})).await;
+        let org = rig.fx.org;
+        let other_org = rig.fx.h.org("other").await;
+        let other_team = rig.fx.h.team(other_org, "elsewhere").await;
+        let bob = rig.fx.h.user("bob@example.test", None).await;
+        rig.fx
+            .h
+            .member(bob, other_org, Some(other_team), Role::Member)
+            .await;
+        let provider = rig
+            .jwt_provider(Some(org), json!({}), json!({}), Role::Member)
+            .await;
+        rig.link(provider, bob, "bob").await;
+        rig.link(provider, rig.fx.owner, "alice").await;
+
+        assert_eq!(
+            rig.inference(&rig.jwt(json!({"sub": "bob"})))
+                .await
+                .map(|_| ()),
+            Err(AuthError::Unauthenticated),
+            "the only team of a user of another organization is not this provider's to give"
+        );
+        let own = rig.inference(&rig.jwt(json!({}))).await.unwrap();
+        assert_eq!((own.team, own.org), (rig.fx.team, org));
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn default_team_outside_the_provider_org_is_refused() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_default_scope").await;
+        rig.grant(&["jwt_auth"], json!({})).await;
+        let org = rig.fx.org;
+        let other_org = rig.fx.h.org("other").await;
+        let other_team = rig.fx.h.team(other_org, "elsewhere").await;
+        let carol = rig.fx.h.user("carol@example.test", None).await;
+        let provider = rig
+            .jwt_provider(
+                Some(org),
+                json!({}),
+                json!({"unregistered_behavior": {"default_team": other_team.to_string()}}),
+                Role::Member,
+            )
+            .await;
+        rig.link(provider, carol, "carol").await;
+        let token = rig.jwt(json!({"sub": "carol"}));
+
+        assert_eq!(
+            rig.inference(&token).await.map(|_| ()),
+            Err(AuthError::Unauthenticated),
+            "a default team of another organization"
+        );
+        rig.set_config(
+            provider,
+            org_jwt_config(
+                &rig,
+                json!({"unregistered_behavior": {"default_team": rig.fx.team.to_string()}}),
+            ),
+        )
+        .await;
+        let p = rig.inference(&token).await.unwrap();
+        assert_eq!((p.team, p.org, p.user), (rig.fx.team, org, Some(carol)));
+        assert!(p.membership.is_none());
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn verdict_cache_is_dropped_when_the_directory_is_rebuilt() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_cache_generation").await;
+        rig.grant(&["jwt_auth"], json!({})).await;
+        let claim_map = json!({"team_id": "team", "scopes": "scope"});
+        let provider = rig
+            .jwt_provider(
+                None,
+                claim_map.clone(),
+                json!({"allow_admin_scopes": true}),
+                Role::Member,
+            )
+            .await;
+        rig.link(provider, rig.fx.owner, "alice").await;
+        let token = rig.jwt(json!({"team": rig.fx.team.to_string(), "scope": "admin:write"}));
+
+        let before = rig.inference(&token).await.unwrap();
+        assert!(before.scopes.contains(&KeyScope::AdminWrite));
+
+        rig.set_config(
+            provider,
+            json!({"issuer": rig.issuer(), "audience": AUD, "jwks_uri": format!("{}/jwks", rig.issuer()),
+                   "claim_map": claim_map, "allow_admin_scopes": false}),
+        )
+        .await;
+        let after = rig.inference(&token).await.unwrap();
+        assert!(
+            !after.scopes.contains(&KeyScope::AdminWrite),
+            "the same token is judged again under the rebuilt directory, inside the cache window"
+        );
+        rig.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_removed_issuer_does_not_keep_its_jwt_verdict() {
+    bounded(async {
+        let rig = JwtRig::new("api_auth_jwt_cache_method").await;
+        rig.grant(&["jwt_auth", "oauth2_introspection"], json!({}))
+            .await;
+        let provider = rig
+            .jwt_provider(None, json!({"team_id": "team"}), json!({}), Role::Member)
+            .await;
+        rig.link(provider, rig.fx.owner, "alice").await;
+        rig.introspection_provider().await;
+        let token = rig.jwt(json!({"team": rig.fx.team.to_string()}));
+        assert!(rig.inference(&token).await.is_ok());
+
+        rig.set_mode(provider, "shadow").await;
+        assert_eq!(
+            rig.inference(&token).await.map(|_| ()),
+            Err(AuthError::Unauthenticated),
+            "with the issuer gone the token is an opaque one, and introspection has never seen it"
+        );
+        assert_eq!(rig.idp.introspect_calls().len(), 1);
+
+        rig.set_mode(provider, "active").await;
+        assert!(rig.inference(&token).await.is_ok());
+        rig.stop().await;
+    })
+    .await;
+}
