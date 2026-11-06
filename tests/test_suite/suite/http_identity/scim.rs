@@ -66,7 +66,7 @@ impl Rig {
             .secret;
         let app = router(ScimState {
             scim,
-            throttle: Arc::new(base.throttle()),
+            throttle: Arc::new(base.gate()),
             edge: edge(&[], true, None),
         });
         Rig {
@@ -376,6 +376,42 @@ async fn tokens_that_do_not_work_throttle_their_source() {
                 ok.status(),
                 StatusCode::OK,
                 "valid tokens are never counted"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn token_failures_are_counted_with_the_configured_login_throttle() {
+    bounded(async {
+        let rig = Rig::new("http_scim_configured_throttle", json!({})).await;
+        let guess = |n: usize, source: [u8; 4]| {
+            Req::get("/scim/v2/Users").from(source).header(
+                "authorization",
+                &format!("Bearer scim-guess{n:03}-{}", "a".repeat(32)),
+            )
+        };
+
+        rig._base.set_max_failures(2).await;
+        for n in 0..2 {
+            guess(n, [203, 0, 113, 61]).send(&rig.app).await;
+        }
+        let tight = guess(2, [203, 0, 113, 61]).send(&rig.app).await;
+        assert_eq!(
+            tight.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "banned at the configured 2, not at the default 10"
+        );
+
+        rig._base.set_max_failures(15).await;
+        for n in 0..12 {
+            let resp = guess(n, [203, 0, 113, 62]).send(&rig.app).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "a relaxed limit is not the default 10 (failure {n})"
             );
         }
     })

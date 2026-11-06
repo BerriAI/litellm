@@ -22,7 +22,7 @@ use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::session::{CookieConfig, PublicEdge};
 use litellm_app::admin::tenancy::Tenancy;
 use litellm_app::identity::directory::IdentityDirectory;
-use litellm_app::identity::local::LocalLogin;
+use litellm_app::identity::local::{ConfiguredThrottle, LocalLogin};
 use litellm_app::identity::login::{LoginOrchestrator, NoSsoWebhook};
 use litellm_app::identity::sessions::Sessions;
 use litellm_app::identity::sso::Sso;
@@ -240,6 +240,22 @@ impl Base {
 
     pub(super) fn throttle(&self) -> RedisLoginThrottle {
         RedisLoginThrottle::new(self.client.clone(), self.keyspace())
+    }
+
+    /// The source throttle of the token routes, counting with the configured parameters.
+    pub(super) fn gate(&self) -> ConfiguredThrottle<RedisLoginThrottle, PgIdentityRepo> {
+        ConfiguredThrottle::new(self.throttle(), self.directory.clone())
+    }
+
+    /// Sets `auth.login_throttle.max_failures` of the platform and reloads the directory.
+    pub(super) async fn set_max_failures(&self, max_failures: u32) {
+        let (mut settings, version) = self.identity.get_auth_settings().await.unwrap();
+        settings.login_throttle.max_failures = max_failures;
+        self.identity
+            .update_auth_settings(&audit(), version, &settings)
+            .await
+            .unwrap();
+        self.directory.reload().await.unwrap();
     }
 
     pub(super) fn flows(&self) -> RedisFlowStore {

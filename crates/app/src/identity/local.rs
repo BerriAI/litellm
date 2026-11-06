@@ -36,6 +36,7 @@ use litellm_ports::sessions::{
 use litellm_ports::tenancy::{Actor, AuditActorKind, AuditEntry};
 use litellm_util::secret::SecretValue;
 
+use super::directory::IdentityDirectory;
 use super::sessions::{IssuedSession, Sessions, random_token, token_hash, well_formed};
 use crate::auth::RequestContext;
 
@@ -490,9 +491,33 @@ pub trait FailureGate: Send + Sync + 'static {
     fn count_failure(&self, ctx: &RequestContext, name: &str) -> impl Future<Output = ()> + Send;
 }
 
-impl<T: LoginThrottle + 'static> FailureGate for T {
+/// The source throttle of a route without accounts, counting with the platform's configured
+/// `login_throttle`, the same parameters the password login uses.
+pub struct ConfiguredThrottle<T, I> {
+    throttle: T,
+    directory: IdentityDirectory<I>,
+}
+
+impl<T, I> ConfiguredThrottle<T, I> {
+    pub fn new(throttle: T, directory: IdentityDirectory<I>) -> Self {
+        Self {
+            throttle,
+            directory,
+        }
+    }
+}
+
+impl<T, I> FailureGate for ConfiguredThrottle<T, I>
+where
+    T: LoginThrottle + 'static,
+    I: IdentityRepo + 'static,
+{
     async fn admit(&self, ctx: &RequestContext, name: &str) -> Result<(), Blocked> {
-        match self.check(&ThrottleSource::of(ctx.client_ip), name).await {
+        match self
+            .throttle
+            .check(&ThrottleSource::of(ctx.client_ip), name)
+            .await
+        {
             Ok(ThrottleState::Allowed { .. }) => Ok(()),
             Ok(ThrottleState::Banned { retry_after }) => Err(Blocked::Banned { retry_after }),
             Err(error) => {
@@ -504,10 +529,8 @@ impl<T: LoginThrottle + 'static> FailureGate for T {
 
     async fn count_failure(&self, ctx: &RequestContext, name: &str) {
         let src = ThrottleSource::of(ctx.client_ip);
-        match self
-            .record_failure(&src, name, &ThrottleParams::default())
-            .await
-        {
+        let params = self.directory.auth_settings().login_throttle;
+        match self.throttle.record_failure(&src, name, &params).await {
             Ok(outcome) if outcome.slow_alert => {
                 tracing::warn!(route = %ctx.route, name, "credential failures from many sources");
             }

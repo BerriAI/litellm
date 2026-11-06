@@ -112,7 +112,7 @@ impl Rig {
         });
         let app = router(OnboardingState {
             onboarding: Arc::clone(&onboarding),
-            throttle: Arc::new(base.throttle()),
+            throttle: Arc::new(base.gate()),
             edge: edge(&[], true, None),
         });
         Rig {
