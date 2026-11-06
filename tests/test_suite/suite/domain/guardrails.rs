@@ -156,7 +156,7 @@ fn edits_reject_bad_spans_overlong_text_and_duplicates() {
         Err(EditError::SpanOutOfBounds(path("m/0")))
     );
     assert_eq!(
-        span(4..2).apply(&input),
+        span(std::ops::Range { start: 4, end: 2 }).apply(&input),
         Err(EditError::SpanOutOfBounds(path("m/0")))
     );
     assert_eq!(

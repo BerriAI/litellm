@@ -70,7 +70,7 @@ pub struct FrozenMember {
 }
 
 impl FrozenMember {
-    fn from_policy_engine(&self) -> bool {
+    fn is_policy_member(&self) -> bool {
         self.sources.contains(&MountSource::Policy)
     }
 
@@ -118,7 +118,7 @@ pub fn resolve(cands: &MountCandidates, opts: &ResolveOptions) -> FrozenGuardrai
             }
         })
         .collect();
-    members.sort_by_key(|m| (!m.from_policy_engine(), m.priority, m.level(), m.guardrail));
+    members.sort_by_key(|m| (!m.is_policy_member(), m.priority, m.level(), m.guardrail));
     FrozenGuardrailSet { members }
 }
 

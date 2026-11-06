@@ -429,6 +429,9 @@ fn pii_scan_sees_through_fullwidth_digits_and_zero_width_characters() {
     assert_eq!(&text[found[0].range.clone()], "1\u{200B}23-45-67\u{FF18}9");
 }
 
+type InputMaker = fn(usize) -> String;
+type ScanFn<'a> = &'a dyn Fn(&str);
+
 const BASE_BYTES: usize = 512 * 1024;
 const GROWTH_ALLOWANCE: u32 = 3;
 const TIMER_FLOOR: Duration = Duration::from_millis(20);
@@ -463,7 +466,7 @@ fn scan_time_grows_linearly_with_adversarial_input() {
         MatchMode::WholeWord,
     )
     .unwrap();
-    let inputs: [(&str, fn(usize) -> String); 7] = [
+    let inputs: [(&str, InputMaker); 7] = [
         ("plain run", |n| "a".repeat(n)),
         ("key headers without footer", |n| {
             "-----BEGIN PRIVATE KEY-----\n".repeat(n / 28)
@@ -474,7 +477,7 @@ fn scan_time_grows_linearly_with_adversarial_input() {
         ("non-ascii", |n| "A".repeat(n - 1) + "\u{200B}"),
         ("digit groups", |n| "1 ".repeat(n / 2)),
     ];
-    let functions: [(&str, &dyn Fn(&str)); 4] = [
+    let functions: [(&str, ScanFn); 4] = [
         ("secrets", &|s| {
             scan(s);
         }),
