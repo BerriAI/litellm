@@ -1596,6 +1596,7 @@
 - [ ] **Step 1: 写失败测试**：
   - `p10_maintenance::maintenance_true_refuses_new_billable_calls_with_503_and_creates_no_operation`、`p10_maintenance::ready_endpoint_reports_maintenance_and_not_ready`、`p10_maintenance::billing_recovery_replay_is_paused_in_maintenance`、`p10_maintenance::leaving_maintenance_resumes_admission`。
   - `billing_import::import_is_idempotent_by_operation_and_event_id`、`billing_import::same_id_with_different_content_is_conflict_and_not_overwritten`、`billing_import::refused_outside_maintenance_mode`、`billing_import::only_billing_admin_may_import`（platform_admin 与 org_admin 为 403）、`billing_import::imported_events_update_accounts_and_rollups_consistently`（与结算路径同一累加）、`billing_import::each_item_is_audited_and_requires_idempotency_key_over_http`、`billing_import::cli_requires_an_active_billing_admin_actor`。
+- P12 Task 36 的验收依赖本任务（维护开关与幂等导入）。
 - [ ] **Step 2: 红灯。** **Step 3: 实现**，`xtask sqlx-prepare`。**Step 4: 绿灯** `app::admin::billing_import::`、`server::p10_maintenance::`、`http_admin::billing_import::`（后者待 P6 合入）。**Step 5: 提交** 两个，`feat(billing): maintenance mode for out-of-band restores` 与 `feat(billing): idempotent ledger import for billing admins`。
 
 ---
@@ -1634,6 +1635,7 @@
 
 - [ ] **Step 1: 写失败测试。** **Step 2: 红灯。** **Step 3: 补齐缺口。**
 - [ ] **Step 4: 全量门禁（本阶段唯一一次全量）**：`cargo fmt --all -- --check`、`cargo clippy --profile release-fast --workspace --all-targets -- -D warnings`、`xtask sqlx-prepare --check`、`xtask zero-python`、`xtask deps`、`xtask console-check`、`xtask openapi --check`、`cargo build --profile release-fast --all-features`、`cargo test --profile release-fast --test test_suite`、对 `litellm-domain` 的 `cargo llvm-cov`（`domain::request_log`、`domain::permissions`、`domain::admin::fallback_graph` 行覆盖率 100%，整体不低于阶段入口值）。把本次被 skip 的用例名全集（Playwright 各批、Keycloak 相关页面、真实 GitHub 设备流、真实上游健康检查、`LITELLM_TEST_NETWORK` 下的 `npm audit`）写入 `dist/test_suite/skipped.tsv` 并列入下文"live 与欠账"。
+- [ ] **Step 4b: 台账回填与 parity 退出项**：回填 `docs/parity/ledger.toml` 本阶段对应的附录 A 行（状态与 test id，凡仍依赖 live 的行保持"实现中"并登记欠账），运行 `xtask parity --profile rc`，退出码 0。本步依赖 P12 Task 5 的工具层（`xtask parity`）已落地，工具层未就绪时本步写作"工具层落地后补做"，不阻塞阶段代码退出。阶段退出条件含本步（或其顺延记录）。
 - [ ] **Step 5: 提交** `test: p10 closure checks`。
 
 ---
