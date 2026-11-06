@@ -16,6 +16,7 @@ mod messages;
 mod mock_stream;
 pub mod models;
 mod pipeline;
+mod responses;
 mod services;
 mod settle;
 mod stream;
@@ -24,6 +25,7 @@ use std::num::NonZeroU32;
 use std::ops::Range;
 
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::headers::RateLimitHeaders;
 use litellm_domain::controls::MockControls;
@@ -33,6 +35,7 @@ use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::commit::EventKind;
 use litellm_domain::router::continuation::DeltaFacts;
 use litellm_domain::router::policy::DeploymentParams;
+use litellm_ports::billing::{AdmitEffect, SettleEffect};
 use litellm_ports::provider::{
     Call, CallResult, Capabilities, FrozenBody, Protocol, ProviderPorts,
 };
@@ -40,7 +43,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::{Credentials, RequestContext};
+use crate::auth::{Credentials, Principal, RequestContext};
+use crate::error::AppError;
+use crate::identity::api_auth::ApiAuthentication;
 
 pub use chat::ChatEndpoint;
 pub use completions::CompletionsEndpoint;
@@ -51,6 +56,9 @@ pub use embeddings::{
 };
 pub use messages::MessagesEndpoint;
 pub use pipeline::CallPipeline;
+pub use responses::{
+    Echo, ParentLink, Prepared, PreparedMeta, ResponsesEndpoint, StoreTarget, Terminal,
+};
 pub use services::{
     BoundedCache, CallAdmission, CallCache, CapabilitySource, CredentialResolver, PipelineServices,
     PlatformCapabilities, Tokenizers, within_lookup_timeout,
@@ -144,6 +152,65 @@ pub trait CallEndpoint: Send + Sync + 'static {
     fn inject_usage(req: &mut Self::Req);
     /// The chunk without the usage the client did not ask for; `None` when nothing is left of it.
     fn strip_usage(chunk: Self::Chunk) -> Option<Self::Chunk>;
+
+    /// Step 2 for an endpoint that keeps state (§8.15): the request as it goes upstream, and what
+    /// the admission and the settlement need of that state. Reads, takes no lock and opens no
+    /// transaction. The default leaves the request as it is.
+    fn prepare<'a, A: ApiAuthentication + 'static>(
+        _svc: &'a PipelineServices<A>,
+        _p: &'a Principal,
+        req: Self::Req,
+    ) -> BoxFuture<'a, Result<Prepared<Self::Req>, AppError>> {
+        Box::pin(std::future::ready(Ok(Prepared::unchanged(req))))
+    }
+
+    /// The writes the admission transaction makes with the reservations (the lock of the parent a
+    /// call continues).
+    fn admit_effects(_meta: &PreparedMeta) -> Vec<AdmitEffect> {
+        Vec::new()
+    }
+
+    /// The writes the settlement transaction makes with the ledger items (saving the resource),
+    /// built from the response that goes to the client.
+    fn settle_effects<'a, A: ApiAuthentication + 'static>(
+        _svc: &'a PipelineServices<A>,
+        _meta: &'a PreparedMeta,
+        _terminal: Terminal<'a, Self::Resp>,
+    ) -> BoxFuture<'a, Result<Vec<SettleEffect>, AppError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Gives a response this call's own id, creation time and echoed request fields, whatever the
+    /// upstream or the cache said.
+    fn restamp(_resp: &mut Self::Resp, _meta: &PreparedMeta) {}
+
+    /// The same for a stream event that carries the response.
+    fn restamp_chunk(_chunk: &mut Self::Chunk, _meta: &PreparedMeta) {}
+
+    /// The final response a closing stream event carries, when the event is one that does.
+    fn terminal_response(_chunk: &Self::Chunk) -> Option<Self::Resp> {
+        None
+    }
+
+    /// The complete output item a stream event announces, kept in case the stream is cut.
+    fn output_item(_chunk: &Self::Chunk) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// The incomplete response a cut stream leaves: the items it finished, and why it stopped.
+    fn partial_response(
+        _req: &Self::Req,
+        _meta: &PreparedMeta,
+        _items: Vec<serde_json::Value>,
+        _reason: &str,
+    ) -> Option<Self::Resp> {
+        None
+    }
+
+    /// Whether a response body may be reused from the cache (§8.5).
+    fn cacheable(_body: &serde_json::Value) -> bool {
+        true
+    }
 
     /// Why the request may not be served, judged before anything is spent on it.
     fn check(_req: &Self::Req, _cfg: &InferenceConfig) -> Result<(), String> {

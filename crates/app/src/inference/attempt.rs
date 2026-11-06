@@ -36,7 +36,7 @@ use super::settle::{
     Admitted, OwnedPricing, completed, failed_item, llm_detail, settle_with_retries, tokens_of,
 };
 use super::stream::{LiveAttempt, StreamSuccess, UpstreamStream};
-use super::{CallEndpoint, CallResponse, ResponseBody};
+use super::{CallEndpoint, CallResponse, ResponseBody, Terminal};
 use crate::admission::{AdmissionShape, Ticket};
 use crate::billing::settle_item_for_end;
 use crate::cache::{CacheProvenance, CachedResponse};
@@ -971,7 +971,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             resp,
             usage,
             upstream,
-            ticket,
+            mut ticket,
             admitted,
             served,
             deployment,
@@ -1023,6 +1023,31 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 return Err(rejection);
             }
         };
+        let produced = Produced {
+            op: admitted.op,
+            deployment: Some(deployment.id),
+            usage: &usage,
+        };
+        let body = match self
+            .seal(&f, final_resp, Some(family.as_str()), &mut ticket, produced)
+            .await
+        {
+            Ok(body) => body,
+            Err(error) => {
+                if let Err(settle) = settle_with_retries(
+                    &*svc.admission,
+                    svc.cfg.settle_retries,
+                    ticket,
+                    items,
+                    tokens,
+                )
+                .await
+                {
+                    tracing::error!(event = "unsaved_call_settlement_failed", error = %settle);
+                }
+                return Err(error);
+            }
+        };
         let keyed = self.keyed(&f);
         let influence = self.plugin_influence(&f);
         let request = self.cache_request(&f, &keyed, &influence, row);
@@ -1062,7 +1087,6 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         seen.tokens_out = usage.output_text.saturating_add(usage.output_reasoning);
         seen.cost = cost.map(|cost| cost.amount()).unwrap_or_default();
         seen.upstream = Some(upstream);
-        let body = self.wrap(&f, final_resp, &family)?;
         Ok(CallResponse {
             status: 200,
             headers,
@@ -1085,7 +1109,8 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         served: ModelGroupId,
         commit: futures_util::future::BoxFuture<'_, Result<SettleOutcome, AppError>>,
     ) -> Result<SettleOutcome, AppError> {
-        let Some(reusable) = reusable.filter(|value| !carries_opaque(value)) else {
+        let Some(reusable) = reusable.filter(|value| !carries_opaque(value) && E::cacheable(value))
+        else {
             return commit.await;
         };
         let entry = CachedResponse {
@@ -1105,6 +1130,66 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .await
     }
 
+    /// The response of a call as it goes to the client and into the store: this call's own
+    /// identity, the opaque values wrapped with the family that issued them (a cache hit has none),
+    /// and the save of the stored resource attached to the ticket, so that it commits with the
+    /// settlement or not at all.
+    pub(super) async fn seal(
+        &self,
+        f: &Frozen<E>,
+        resp: E::Resp,
+        family: Option<&str>,
+        ticket: &mut Ticket,
+        produced: Produced<'_>,
+    ) -> Result<E::Resp, AppError> {
+        let resp = self.identified(f, resp, family)?;
+        self.attach_effects(f, &resp, ticket, produced).await?;
+        Ok(resp)
+    }
+
+    /// `resp` restamped with this call's identity and wrapped with `family`'s provenance.
+    pub(super) fn identified(
+        &self,
+        f: &Frozen<E>,
+        mut resp: E::Resp,
+        family: Option<&str>,
+    ) -> Result<E::Resp, AppError> {
+        if let Some(meta) = &f.meta {
+            E::restamp(&mut resp, meta);
+        }
+        match family {
+            Some(family) => self.wrap(f, resp, family),
+            None => Ok(resp),
+        }
+    }
+
+    /// Attaches the writes the settlement transaction makes for `resp` to `ticket`.
+    pub(super) async fn attach_effects(
+        &self,
+        f: &Frozen<E>,
+        resp: &E::Resp,
+        ticket: &mut Ticket,
+        produced: Produced<'_>,
+    ) -> Result<(), AppError> {
+        let Some(meta) = &f.meta else {
+            return Ok(());
+        };
+        let effects = E::settle_effects(
+            &self.svc,
+            meta,
+            Terminal {
+                resp,
+                op: produced.op,
+                deployment: produced.deployment,
+                group: f.requested.group,
+                usage: produced.usage,
+            },
+        )
+        .await?;
+        effects.into_iter().for_each(|effect| ticket.attach(effect));
+        Ok(())
+    }
+
     /// The response for the client: the opaque values it carries are wrapped with the sealed
     /// provenance of the deployment family that issued them (§8.15).
     fn wrap(&self, f: &Frozen<E>, resp: E::Resp, family: &str) -> Result<E::Resp, AppError> {
@@ -1120,6 +1205,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         }
         serde_json::from_value(value).map_err(|_| AppError::Internal("response encoding"))
     }
+}
+
+/// What a call produced, as the stored resource of its response records it.
+pub(super) struct Produced<'a> {
+    pub(super) op: litellm_domain::ids::OperationId,
+    pub(super) deployment: Option<DeploymentId>,
+    pub(super) usage: &'a Usage,
 }
 
 /// What an upstream call opened: the complete response, or the stream of one.

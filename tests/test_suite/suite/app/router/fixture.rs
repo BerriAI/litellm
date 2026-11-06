@@ -616,6 +616,7 @@ impl World {
             team: self.team,
             project: self.project,
             user: None,
+            service_account: None,
             membership: None,
             scopes: BTreeSet::from([KeyScope::Inference]),
             key_admission: KeyAdmission::default(),

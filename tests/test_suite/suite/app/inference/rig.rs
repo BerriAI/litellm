@@ -27,8 +27,10 @@ use litellm_app::inference::{
     Inbound, InferenceConfig, PipelineServices, Tokenizers,
 };
 use litellm_app::plugins::PluginBinding;
+use litellm_app::responses::{ResponsesConfig, ResponsesService, StoredResponses};
 use litellm_app::router::Router;
 use litellm_app::router::health::HealthView;
+use litellm_app::secrets::TeamSealer;
 use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::admission::models::{ModelGroupKind, WildcardPolicy};
 use litellm_domain::controls::rules::Capability;
@@ -38,7 +40,10 @@ use litellm_domain::router::health::HealthState;
 use litellm_domain::router::policy::{DeploymentParams, Endpoint};
 use litellm_infra_http::{HttpClients, HttpConfig, UrlPolicy};
 use litellm_infra_postgres::ids::to_uuid;
+use litellm_infra_postgres::kek::PgKekStore;
+use litellm_infra_postgres::responses::PgResponseRepo;
 use litellm_infra_postgres::revision::bump;
+use litellm_infra_postgres::team_deks::PgTeamDekRepo;
 use litellm_infra_providers_compat::adapter::{CompatAdapter, CompatDeps};
 use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::validate::SpecSet;
@@ -55,6 +60,7 @@ use litellm_ports::config::{ConfigScope, DeploymentRow};
 use litellm_ports::health::{HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage};
 use litellm_ports::provider::{ProviderRegistry, ResolvedCredentials};
 use litellm_ports::secrets::KekId;
+use litellm_ports::secrets::KekStore;
 use litellm_test_suite::redis::TestRedis;
 use litellm_test_suite::tenant::{GroupPolicy, ModelFixture};
 use litellm_util::secret::SecretValue;
@@ -127,6 +133,7 @@ impl CredentialResolver for Keys {
             STUB,
             STUB_MESSAGES,
             STUB_EMBED,
+            STUB_RESPONSES,
             STUB_COUNT,
             ollama::PROVIDER_ID,
         ]
@@ -402,6 +409,9 @@ pub(crate) struct Rig {
     pub(in crate::app) stub_messages: Arc<StubMessages>,
     pub(in crate::app) stub_embed: Arc<StubEmbeddings>,
     pub(in crate::app) stub_count: Arc<StubCount>,
+    pub(in crate::app) stub_responses: Arc<StubResp>,
+    pub(in crate::app) responses_repo: PgResponseRepo,
+    pub(in crate::app) store_counts: Arc<StoreCounts>,
     pub(in crate::app) cache_slot: Arc<Mutex<Option<CachedResponse>>>,
     pub(in crate::app) cache_reuse: Arc<AtomicBool>,
     pub(in crate::app) settle_retries: Arc<AtomicU64>,
@@ -496,6 +506,17 @@ impl Rig {
     ) -> Rig {
         let mut stack = Stack::open(case, setup).await;
         stack.running.caught_up(&stack.fx).await;
+        let responses_kek = KekId("responses-kek".to_owned());
+        PgKekStore::new(&stack.pools)
+            .initialize(&responses_kek)
+            .await
+            .unwrap();
+        {
+            let mut tx = stack.fx.h.pool.begin().await.unwrap();
+            bump(&mut tx, &ConfigScope::Global).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        stack.running.caught_up(&stack.fx).await;
         let handle = stack.running.handle.clone();
         let health_redis = TestRedis::new(&format!("{case}-health")).unwrap();
         let affinity_delay = Arc::new(AtomicU64::new(0));
@@ -513,6 +534,7 @@ impl Rig {
         let stub_messages = Arc::new(StubMessages::default());
         let stub_embed = Arc::new(StubEmbeddings::default());
         let stub_count = Arc::new(StubCount::default());
+        let stub_responses = Arc::new(StubResp::default());
         let providers = Arc::new(
             ProviderRegistry::new(
                 IDS.map(|id| adapter(id, &handle).ports())
@@ -522,6 +544,7 @@ impl Rig {
                         stub_messages.ports(),
                         stub_embed.ports(),
                         stub_count.ports(),
+                        stub_responses.ports(),
                         tokenizing_adapter(&handle).ports(),
                         ollama_adapter(&handle).ports(),
                     ]),
@@ -561,6 +584,34 @@ impl Rig {
             )
             .unwrap();
             Arc::new(KeyRingSealer::new(&ring, id).unwrap())
+        };
+        let responses_repo = PgResponseRepo::new(&stack.pools);
+        let team_sealer = {
+            let mut material = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut material);
+            let ring = KeyRing::from_material(
+                responses_kek,
+                SecretValue::new(base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    material,
+                )),
+            )
+            .unwrap();
+            Arc::new(TeamSealer::new(
+                ring,
+                PgTeamDekRepo::new(&stack.pools),
+                handle.clone(),
+                Duration::from_secs(60),
+                16,
+            ))
+        };
+        let store_counts = Arc::new(StoreCounts::default());
+        let responses = ResponsesService {
+            store: Arc::new(CountingStore {
+                inner: Arc::new(StoredResponses::new(responses_repo.clone(), team_sealer)),
+                counts: Arc::clone(&store_counts),
+            }),
+            cfg: ResponsesConfig::default(),
         };
         let tokenizers: Tokenizers = BTreeMap::from([
             (
@@ -615,6 +666,7 @@ impl Rig {
                     .map(|id| ((*id).to_owned(), adapter(id, &stack.running.handle)))
                     .collect(),
             )),
+            responses,
             cfg,
             tasks: tokio_util::task::TaskTracker::new(),
         };
@@ -623,6 +675,9 @@ impl Rig {
             pipe: CallPipeline::new(Arc::clone(&svc)),
             svc,
             sealer,
+            responses_repo,
+            store_counts,
+            stub_responses,
             stub,
             stub_messages,
             stub_embed,
@@ -1951,5 +2006,304 @@ impl litellm_ports::provider::CountTokensProvider for StubCount {
                 extra: Default::default(),
             }),
         }))
+    }
+}
+
+/// The provider id of [`StubResp`].
+pub(in crate::app) const STUB_RESPONSES: &str = "stubresponses";
+
+/// A typed `ResponsesProvider` injected through the port (same D2 exception as [`StubChat`]): it
+/// answers with the responses and stream events a test scripts, only to drive the repository's
+/// stored-Response state, settlement and ending. It imitates no provider's bytes; real-byte
+/// replays are the live case `e2e::p4_responses_live`.
+pub(in crate::app) struct StubResp {
+    pub(in crate::app) calls: AtomicUsize,
+    pub(in crate::app) seen: Mutex<Vec<litellm_protocol::responses::Request>>,
+    pub(in crate::app) usage: litellm_domain::usage::Usage,
+    /// The responses the next non-streaming calls return; a call with none left gets
+    /// [`StubResp::answer`].
+    pub(in crate::app) replies: Mutex<VecDeque<Value>>,
+    /// The streams the next streaming calls return, one script per call.
+    pub(in crate::app) scripts: Mutex<VecDeque<Vec<Scripted>>>,
+    /// Hold the next non-streaming call until `release` (after announcing itself on `entered`).
+    pub(in crate::app) pause: AtomicBool,
+    pub(in crate::app) entered: tokio::sync::Notify,
+    pub(in crate::app) release: tokio::sync::Notify,
+    /// Report an estimated usage instead of the upstream's own figures.
+    pub(in crate::app) estimated: AtomicBool,
+}
+
+impl Default for StubResp {
+    fn default() -> StubResp {
+        StubResp {
+            pause: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            estimated: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+            seen: Mutex::new(Vec::new()),
+            usage: litellm_domain::usage::Usage {
+                input_uncached: 10,
+                output_text: 20,
+                ..litellm_domain::usage::Usage::default()
+            },
+            replies: Mutex::new(VecDeque::new()),
+            scripts: Mutex::new(VecDeque::new()),
+        }
+    }
+}
+
+impl StubResp {
+    /// A completed response whose single message says `text`.
+    pub(in crate::app) fn answer(text: &str) -> Value {
+        json!({
+            "id": "resp_upstream", "object": "response", "created_at": 1, "model": "stub",
+            "status": "completed",
+            "output": [{
+                "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                "content": [{"type": "output_text", "text": text, "annotations": []}],
+            }],
+            "usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30},
+        })
+    }
+
+    pub(in crate::app) fn reply(&self, body: Value) {
+        self.replies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(body);
+    }
+
+    pub(in crate::app) fn script(&self, steps: Vec<Scripted>) {
+        self.scripts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(steps);
+    }
+
+    pub(in crate::app) fn requests(&self) -> Vec<litellm_protocol::responses::Request> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn ports(self: &Arc<StubResp>) -> litellm_ports::provider::ProviderPorts {
+        litellm_ports::provider::ProviderPorts {
+            chat: None,
+            messages: None,
+            responses: Some(Arc::clone(self) as Arc<dyn litellm_ports::provider::ResponsesProvider>),
+            completions: None,
+            embeddings: None,
+            count_tokens: None,
+            models: None,
+            families: litellm_ports::provider::FamilyPorts::default(),
+            bound: Arc::clone(self) as Arc<dyn litellm_ports::provider::CostBoundProvider>,
+        }
+    }
+}
+
+impl litellm_ports::provider::Provider for StubResp {
+    fn id(&self) -> litellm_ports::provider::ProviderId {
+        litellm_ports::provider::ProviderId(STUB_RESPONSES.to_owned())
+    }
+
+    fn capabilities(
+        &self,
+        _: &litellm_ports::provider::DeploymentView<'_>,
+    ) -> litellm_ports::provider::Capabilities {
+        litellm_ports::provider::Capabilities {
+            native: [litellm_ports::provider::Protocol::Responses]
+                .into_iter()
+                .collect(),
+            params: litellm_ports::provider::ParamMatrix::default(),
+            usage_source: BTreeMap::new(),
+            max_batch: None,
+            tokenizer: None,
+            count_tokens_native: false,
+            assistant_prefill: false,
+        }
+    }
+}
+
+impl litellm_ports::provider::CostBoundProvider for StubResp {
+    fn bound(
+        &self,
+        _: &litellm_ports::provider::DeploymentView<'_>,
+        _: &litellm_ports::provider::FrozenRequest,
+        price: &litellm_domain::cost::version::PriceVersion,
+    ) -> Result<litellm_domain::cost::bound::UpperBound, litellm_domain::cost::bound::Unboundable>
+    {
+        Ok(litellm_domain::cost::bound::UpperBound {
+            amount: litellm_domain::money::Money::new(rust_decimal::Decimal::new(1, 2)),
+            units: BTreeMap::new(),
+            price_version: *price,
+        })
+    }
+}
+
+impl litellm_ports::provider::ResponsesProvider for StubResp {
+    fn responses<'a>(
+        &'a self,
+        call: litellm_ports::provider::Call<'a, litellm_protocol::responses::Request>,
+    ) -> litellm_ports::provider::CallResult<
+        'a,
+        litellm_protocol::responses::Response,
+        litellm_protocol::responses::StreamEvent,
+    > {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(call.request.clone());
+        if call.request.stream == Some(true) {
+            let script = self
+                .scripts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front()
+                .unwrap_or_default();
+            let stalls = script.iter().any(|step| matches!(step, Scripted::Stall));
+            let steps = futures_util::StreamExt::then(
+                futures_util::stream::iter(timed(
+                    script
+                        .into_iter()
+                        .take_while(|step| !matches!(step, Scripted::Stall)),
+                )),
+                |(wait, hook, item)| async move {
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                    item
+                },
+            );
+            let tail = if stalls {
+                futures_util::StreamExt::boxed(futures_util::stream::pending())
+            } else {
+                futures_util::StreamExt::boxed(futures_util::stream::empty())
+            };
+            let stream =
+                futures_util::StreamExt::boxed(futures_util::StreamExt::chain(steps, tail));
+            return Box::pin(std::future::ready(Ok(
+                litellm_ports::provider::Outcome::Stream(stream),
+            )));
+        }
+        let body = self
+            .replies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or_else(|| StubResp::answer("hello"));
+        let usage = if self.estimated.load(Ordering::SeqCst) {
+            litellm_domain::usage::Usage::estimated()
+        } else {
+            self.usage.clone()
+        };
+        let paused = self.pause.swap(false, Ordering::SeqCst);
+        Box::pin(async move {
+            if paused {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            serde_json::from_value(body)
+                .map(|response| litellm_ports::provider::Outcome::Complete(response, usage))
+                .map_err(|_| stub_failure())
+        })
+    }
+}
+
+/// How often the pipeline used the Responses store, and a one-shot step to run right after the
+/// next parent read (a delete landing between the read and the admission).
+#[derive(Default)]
+pub(in crate::app) struct StoreCounts {
+    pub(in crate::app) gets: AtomicUsize,
+    pub(in crate::app) loads: AtomicUsize,
+    pub(in crate::app) after_get: Mutex<Option<BoxFuture<'static, ()>>>,
+}
+
+/// The real store, counting its calls.
+struct CountingStore {
+    inner: Arc<dyn litellm_app::responses::ResponseStore>,
+    counts: Arc<StoreCounts>,
+}
+
+impl litellm_app::responses::ResponseStore for CountingStore {
+    fn get<'a>(
+        &'a self,
+        id: &'a litellm_domain::ids::ResponseId,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            Option<litellm_ports::responses::ResponseRow>,
+            litellm_ports::responses::ResponseStoreError,
+        >,
+    > {
+        self.counts.gets.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let found = self.inner.get(id).await;
+            let step = self
+                .counts
+                .after_get
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(step) = step {
+                step.await;
+            }
+            found
+        })
+    }
+
+    fn load_items<'a>(
+        &'a self,
+        team: litellm_domain::ids::TeamId,
+        hashes: &'a [litellm_domain::responses::ItemHash],
+    ) -> BoxFuture<
+        'a,
+        Result<
+            Vec<litellm_protocol::responses::Item>,
+            litellm_ports::responses::ResponseStoreError,
+        >,
+    > {
+        self.counts.loads.fetch_add(1, Ordering::SeqCst);
+        self.inner.load_items(team, hashes)
+    }
+
+    fn put_items<'a>(
+        &'a self,
+        team: litellm_domain::ids::TeamId,
+        items: &'a [litellm_protocol::responses::Item],
+    ) -> BoxFuture<
+        'a,
+        Result<
+            Vec<litellm_domain::responses::ItemHash>,
+            litellm_ports::responses::ResponseStoreError,
+        >,
+    > {
+        self.inner.put_items(team, items)
+    }
+
+    fn seal_envelope<'a>(
+        &'a self,
+        team: litellm_domain::ids::TeamId,
+        id: &'a litellm_domain::ids::ResponseId,
+        envelope: &'a Value,
+    ) -> BoxFuture<
+        'a,
+        Result<litellm_ports::responses::SealedBytes, litellm_ports::responses::ResponseStoreError>,
+    > {
+        self.inner.seal_envelope(team, id, envelope)
+    }
+
+    fn open_envelope<'a>(
+        &'a self,
+        team: litellm_domain::ids::TeamId,
+        id: &'a litellm_domain::ids::ResponseId,
+        sealed: &'a litellm_ports::responses::SealedBytes,
+    ) -> BoxFuture<'a, Result<Value, litellm_ports::responses::ResponseStoreError>> {
+        self.inner.open_envelope(team, id, sealed)
     }
 }

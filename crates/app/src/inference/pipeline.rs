@@ -31,13 +31,16 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
+use super::attempt::Produced;
 use super::continuity::unwrap_request;
 use super::controls::{
     CallPolicy, bypass, cache_controls, call_policy, control_context, keyed_controls,
 };
 use super::services::PipelineServices;
-use super::settle::{OwnedPricing, llm_detail, settle_with_retries, tokens_of};
-use super::{CallEndpoint, CallResponse, Inbound, ResponseBody, ResponseHeaders};
+use super::settle::{Admitted, OwnedPricing, llm_detail, settle_with_retries, tokens_of};
+use super::{
+    CallEndpoint, CallResponse, Inbound, Prepared, PreparedMeta, ResponseBody, ResponseHeaders,
+};
 use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp, Ticket};
 use crate::auth::{Principal, resolve_requested_model};
 use crate::billing::settle_item_mock;
@@ -95,6 +98,8 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) view: Arc<CallContextView>,
     /// What a failed call had already been billed for, for the request metrics.
     pub(super) spent: Arc<Mutex<Spent>>,
+    /// The stored-resource state of an endpoint that keeps one (§8.15).
+    pub(super) meta: Option<PreparedMeta>,
 }
 
 /// Tokens and cost of the parts of a fan-out that were billed although the call failed.
@@ -312,6 +317,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .run_pre_call(&principal, &row, &mut req, &controls)
             .await?;
         let dropped = drop_params(&mut req, &controls)?;
+        let Prepared {
+            req: prepared,
+            meta,
+            continuity: replayed,
+        } = E::prepare(svc, &principal, req).await?;
+        req = prepared;
+        let continuity = continuity.or(replayed);
         let price = price_version(&snapshot)?;
         let rows = group_deployments(&snapshot, &principal, row.id);
         let max_output = if E::GENERATES {
@@ -342,6 +354,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let deadline = started + Duration::from_millis(policy.budget_ms);
         let frozen = Frozen {
             spent: Arc::default(),
+            meta,
             request_id: inbound.request_id,
             identities: identities::<E>(&req, &controls),
             routing: RoutingControls {
@@ -503,29 +516,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     /// The tokens of each of `texts`, counted on one blocking thread; a text that cannot be
     /// counted counts its byte length.
     pub(super) async fn count_each(&self, texts: Vec<String>) -> Vec<u64> {
-        let lengths: Vec<u64> = texts
-            .iter()
-            .map(|text| u64::try_from(text.len()).unwrap_or(u64::MAX))
-            .collect();
-        let Some(tokenizer) = self.svc.tokenizers.get(self.svc.cfg.estimate_tokenizer) else {
-            return lengths;
-        };
-        let tokenizer = Arc::clone(tokenizer);
-        let counted = tokio::task::spawn_blocking(move || {
-            texts
-                .iter()
-                .map(|text| tokenizer.count(text).ok())
-                .collect::<Vec<_>>()
-        })
-        .await;
-        match counted {
-            Ok(counts) => counts
-                .into_iter()
-                .zip(lengths)
-                .map(|(count, length)| count.unwrap_or(length))
-                .collect(),
-            Err(_) => lengths,
-        }
+        count_texts(&self.svc, texts).await
     }
 
     /// The largest bound over the group's deployments (the router picks one later). A
@@ -588,6 +579,37 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             provider_params: &row.params.provider,
         };
         ports.bound.bound(&view, frozen, &price)
+    }
+}
+
+/// The tokens of each of `texts` under the configured public tokenizer, counted on one blocking
+/// thread; a text that cannot be counted counts its byte length.
+pub(super) async fn count_texts<A: ApiAuthentication>(
+    svc: &PipelineServices<A>,
+    texts: Vec<String>,
+) -> Vec<u64> {
+    let lengths: Vec<u64> = texts
+        .iter()
+        .map(|text| u64::try_from(text.len()).unwrap_or(u64::MAX))
+        .collect();
+    let Some(tokenizer) = svc.tokenizers.get(svc.cfg.estimate_tokenizer) else {
+        return lengths;
+    };
+    let tokenizer = Arc::clone(tokenizer);
+    let counted = tokio::task::spawn_blocking(move || {
+        texts
+            .iter()
+            .map(|text| tokenizer.count(text).ok())
+            .collect::<Vec<_>>()
+    })
+    .await;
+    match counted {
+        Ok(counts) => counts
+            .into_iter()
+            .zip(lengths)
+            .map(|(count, length)| count.unwrap_or(length))
+            .collect(),
+        Err(_) => lengths,
     }
 }
 
@@ -801,7 +823,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         (bound, unboundable): (UpperBound, Option<Unboundable>),
     ) -> CallPlan {
         CallPlan {
-            admit_effects: Vec::new(),
+            admit_effects: f
+                .meta
+                .iter()
+                .filter(|_| key.attempt_index == 0)
+                .flat_map(E::admit_effects)
+                .collect(),
             served_group: group,
             deployment: deployment.map(|d| d.id),
             provider: deployment.map(|d| d.provider.clone()),
@@ -890,7 +917,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         &self,
         f: &Frozen<E>,
         row: &ModelGroupRow,
-        ticket: Ticket,
+        mut ticket: Ticket,
         seen: &mut Observed,
     ) -> Result<Cached<E>, AppError> {
         let svc = &*self.svc;
@@ -931,6 +958,22 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 return Err(error);
             }
         };
+        let produced = Admitted::of(&ticket, &first_key(f)).map(|admitted| Produced {
+            op: admitted.op,
+            deployment: Some(entry.provenance.deployment),
+            usage: &entry.usage,
+        });
+        let response = match produced {
+            Ok(produced) => self.seal(f, response, None, &mut ticket, produced).await,
+            Err(error) => Err(error),
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                svc.admission.abandon(ticket).await;
+                return Err(error);
+            }
+        };
         let item = match Self::cache_hit_item(f, &ticket, &entry, &provider) {
             Ok(item) => item,
             Err(error) => {
@@ -963,7 +1006,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         &self,
         f: Frozen<E>,
         row: &ModelGroupRow,
-        ticket: Ticket,
+        mut ticket: Ticket,
         mock: litellm_domain::controls::MockControls,
         seen: &mut Observed,
     ) -> Result<CallResponse<E>, AppError> {
@@ -978,6 +1021,23 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let response = E::mock_response(&f.req, E::model(&f.req), &mock, &id, created)
             .map_err(|_| AppError::Internal("mock response"))?;
         let response = match self.after_upstream(&f, response, &ticket).await {
+            Ok(response) => response,
+            Err(error) => {
+                svc.admission.abandon(ticket).await;
+                return Err(error);
+            }
+        };
+        let none = Usage::default();
+        let produced = Admitted::of(&ticket, &first_key(&f)).map(|admitted| Produced {
+            op: admitted.op,
+            deployment: Some(deployment.id),
+            usage: &none,
+        });
+        let response = match produced {
+            Ok(produced) => self.seal(&f, response, None, &mut ticket, produced).await,
+            Err(error) => Err(error),
+        };
+        let response = match response {
             Ok(response) => response,
             Err(error) => {
                 svc.admission.abandon(ticket).await;

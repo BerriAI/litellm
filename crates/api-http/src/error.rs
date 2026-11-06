@@ -332,6 +332,10 @@ fn param(error: &AppError) -> Option<&str> {
         }
         AppError::Bridge(BridgeError::NGreaterThanOne) => Some("n"),
         AppError::Bridge(BridgeError::OutputCapRequired) => Some("max_tokens"),
+        AppError::Admission(
+            AdmissionFailure::PreviousResponseNotFound
+            | AdmissionFailure::PreviousResponseNotCompleted,
+        ) => Some("previous_response_id"),
         _ => None,
     }
 }
