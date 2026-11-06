@@ -436,6 +436,14 @@ pub trait LocalFlows: Send + Sync + 'static {
         code: SecretValue,
         ctx: &RequestContext,
     ) -> impl Future<Output = Result<IssuedSession, LoginError>> + Send;
+
+    fn change_password(
+        &self,
+        actor: &Actor,
+        current: SecretValue,
+        new: SecretValue,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<IssuedSession, LoginError>> + Send;
 }
 
 impl<L, H, B, T, F, S, C, I, G> LocalFlows for LocalLogin<L, H, B, T, F, S, C, I, G>
@@ -467,6 +475,16 @@ where
         ctx: &RequestContext,
     ) -> impl Future<Output = Result<IssuedSession, LoginError>> + Send {
         LocalLogin::exchange(self, code, ctx)
+    }
+
+    fn change_password(
+        &self,
+        actor: &Actor,
+        current: SecretValue,
+        new: SecretValue,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<IssuedSession, LoginError>> + Send {
+        LocalLogin::change_password(self, actor, current, new, ctx)
     }
 }
 

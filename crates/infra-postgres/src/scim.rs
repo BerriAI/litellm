@@ -27,9 +27,9 @@ use litellm_domain::state::api_key::{
 use litellm_ports::clock::IdGen;
 use litellm_ports::config::ConfigScope;
 use litellm_ports::identity::{
-    GuardRequest, GuardState, LoginRepoError, NewScimGroup, NewScimToken, NewScimUser, ScimContext,
-    ScimGroupRow, ScimRepo, ScimRepoError, ScimTokenError, ScimTokenMeta, ScimTokenRow,
-    ScimUserRow, scope_of,
+    GuardRequest, GuardState, IdentityRepoError, LoginRepoError, NewScimGroup, NewScimToken,
+    NewScimUser, ScimContext, ScimGroupRow, ScimRepo, ScimRepoError, ScimTokenError, ScimTokenMeta,
+    ScimTokenRow, ScimUserRow, scope_of,
 };
 use litellm_ports::license::LimitContext;
 use litellm_ports::tenancy::{AuditActorKind, AuditEntry, CascadeEffects, TenancyError};
@@ -37,6 +37,7 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::identity::{Slot, take_slot};
 use crate::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::license::{UsageChange, adjust_usage};
 use crate::logins::{add_grant, remove_grant};
@@ -1265,6 +1266,20 @@ impl ScimRepo for PgScimRepo {
         row: &NewScimToken,
     ) -> Result<(), ScimTokenError> {
         let mut tx = self.pool.begin().await.map_err(token_db)?;
+        if let Some(idem) = &row.idempotency {
+            match take_slot(&mut tx, idem, &row.id.to_string()).await {
+                Ok(Slot::Taken) => {}
+                Ok(Slot::Replay(stored)) => {
+                    return Err(ScimTokenError::AlreadyIssued(
+                        ScimTokenId::from_str(&stored).map_err(token_db)?,
+                    ));
+                }
+                Err(IdentityRepoError::IdempotencyMismatch) => {
+                    return Err(ScimTokenError::IdempotencyMismatch);
+                }
+                Err(other) => return Err(token_db(other)),
+            }
+        }
         let provider_id = to_uuid(provider.ulid());
         let owner = lock_provider(&mut tx, provider_id)
             .await

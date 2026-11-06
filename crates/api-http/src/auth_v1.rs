@@ -467,7 +467,7 @@ async fn local_exchange<B: LocalFlows>(State(st): State<Surface<B>>, req: Reques
     }
 }
 
-fn csrf_header(headers: &HeaderMap) -> Option<SecretValue> {
+pub(crate) fn csrf_header(headers: &HeaderMap) -> Option<SecretValue> {
     let mut values = headers.get_all(CSRF_HEADER).iter();
     match (values.next(), values.next()) {
         (Some(value), None) => value.to_str().ok().map(SecretValue::new),

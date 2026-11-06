@@ -2,6 +2,9 @@
 //! public routes `/auth/v1/*`, `/onboarding/*` and `/scim/v2/*` (plan Task 28) over PostgreSQL
 //! and Redis, driven in process through `tower::ServiceExt::oneshot`.
 
+mod admin_identity;
+mod admin_invitations;
+mod admin_license;
 mod auth_v1;
 mod extract;
 mod onboarding;
@@ -131,7 +134,7 @@ pub(super) struct Base {
     pub(super) sessions: Arc<Sess>,
     pub(super) http: HttpClients,
     pub(super) license: LicenseHandle,
-    service: LicenseService<PgLicenseRepo, Ed25519Verifier, UlidGen>,
+    service: Arc<LicenseService<PgLicenseRepo, Ed25519Verifier, UlidGen>>,
     evaluator: LicenseEvaluator<PgLicenseRepo, Ed25519Verifier>,
     keys: TestKeys,
     tenancy: Tenancy<PgTenancyRepo, UlidGen>,
@@ -174,13 +177,13 @@ impl Base {
         let (license, writer) = LicenseHandle::new();
         let verifier = || Ed25519Verifier::new(keys.trusted().unwrap());
         let evaluator = LicenseEvaluator::new(license_repo.clone(), verifier(), writer);
-        let service = LicenseService::new(
+        let service = Arc::new(LicenseService::new(
             license_repo,
             verifier(),
             license.clone(),
             Arc::new(GateCounters::default()),
             UlidGen,
-        );
+        ));
         let tenancy = Tenancy::new(PgTenancyRepo::new(&pools), UlidGen, license.clone());
         let org = tenancy
             .create_org(
@@ -373,6 +376,21 @@ impl Base {
 
     /// Imports a license for `features` signed with the test key and publishes its evaluation.
     pub(super) async fn grant(&self, features: &[&str]) {
+        let envelope = self.license_envelope(features).await;
+        self.service
+            .import(&self.root, &[envelope], &Ulid::new().to_string())
+            .await
+            .unwrap();
+        self.evaluate().await;
+    }
+
+    /// Publishes the evaluation of the licenses stored now.
+    pub(super) async fn evaluate(&self) {
+        self.evaluator.evaluate_once().await.unwrap();
+    }
+
+    /// A license for `features` signed with the test key, valid around the database's now.
+    pub(super) async fn license_envelope(&self, features: &[&str]) -> Vec<u8> {
         let now = self.pg_now().await;
         let key = self.keys.key("lic-test-a").unwrap();
         let payload = serde_json::to_vec(&json!({
@@ -386,12 +404,7 @@ impl Base {
             "limits": json!({}),
         }))
         .unwrap();
-        let envelope = sign_license(&payload, &key.signer(), &key.trusted_key()).unwrap();
-        self.service
-            .import(&self.root, &[envelope], &Ulid::new().to_string())
-            .await
-            .unwrap();
-        self.evaluator.evaluate_once().await.unwrap();
+        sign_license(&payload, &key.signer(), &key.trusted_key()).unwrap()
     }
 }
 

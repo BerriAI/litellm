@@ -28,9 +28,10 @@ use litellm_domain::identity::provider::ProviderKind;
 use litellm_domain::ids::{EventId, InvitationId, MembershipId, OrgId, TeamId, UserId};
 use litellm_domain::license::limits::LimitPoint;
 use litellm_ports::clock::{Clock, IdGen};
+pub use litellm_ports::identity::InvitationRow;
 use litellm_ports::identity::{
     BreachedPasswords, ClaimError, IdentityRepo, IdentityRepoError, InvitationClaim,
-    InvitationDelivery, InvitationRepo, InvitationRow, LoginRepo, NewInvitation, PasswordHasher,
+    InvitationDelivery, InvitationRepo, LoginRepo, NewInvitation, PasswordHasher,
 };
 use litellm_ports::license::LimitContext;
 use litellm_ports::secrets::{SubkeyPurpose, SubkeySource};
@@ -662,5 +663,85 @@ where
         ctx: &RequestContext,
     ) -> impl Future<Output = Result<IssuedSession, OnboardingError>> + Send {
         Onboarding::claim(self, token, password, ctx)
+    }
+}
+
+/// What the HTTP layer needs from invitation administration.
+pub trait InvitationAdminFlows: Send + Sync + 'static {
+    fn invite(
+        &self,
+        actor: &Actor,
+        req: InviteRequest,
+    ) -> impl Future<Output = Result<InvitationCreated, OnboardingError>> + Send;
+
+    fn list(
+        &self,
+        actor: &Actor,
+        org: OrgId,
+    ) -> impl Future<Output = Result<Vec<InvitationRow>, OnboardingError>> + Send;
+
+    fn revoke(
+        &self,
+        actor: &Actor,
+        id: InvitationId,
+    ) -> impl Future<Output = Result<(), OnboardingError>> + Send;
+
+    fn update(
+        &self,
+        actor: &Actor,
+        id: InvitationId,
+        expires_at: Timestamp,
+        role: Role,
+    ) -> impl Future<Output = Result<(), OnboardingError>> + Send;
+}
+
+impl<R, T, L, H, B, S, C, I, G, K, D> InvitationAdminFlows
+    for Onboarding<R, T, L, H, B, S, C, I, G, K, D>
+where
+    D: InvitationDelivery,
+    R: InvitationRepo,
+    T: TenancyRepo,
+    L: LoginRepo,
+    H: PasswordHasher,
+    B: BreachedPasswords,
+    S: SessionStore,
+    C: Clock,
+    I: IdentityRepo,
+    G: IdGen,
+    K: SubkeySource,
+    Onboarding<R, T, L, H, B, S, C, I, G, K, D>: Send + Sync + 'static,
+{
+    fn invite(
+        &self,
+        actor: &Actor,
+        req: InviteRequest,
+    ) -> impl Future<Output = Result<InvitationCreated, OnboardingError>> + Send {
+        Onboarding::invite(self, actor, req)
+    }
+
+    fn list(
+        &self,
+        actor: &Actor,
+        org: OrgId,
+    ) -> impl Future<Output = Result<Vec<InvitationRow>, OnboardingError>> + Send {
+        Onboarding::list(self, actor, org)
+    }
+
+    fn revoke(
+        &self,
+        actor: &Actor,
+        id: InvitationId,
+    ) -> impl Future<Output = Result<(), OnboardingError>> + Send {
+        Onboarding::revoke(self, actor, id)
+    }
+
+    fn update(
+        &self,
+        actor: &Actor,
+        id: InvitationId,
+        expires_at: Timestamp,
+        role: Role,
+    ) -> impl Future<Output = Result<(), OnboardingError>> + Send {
+        Onboarding::update(self, actor, id, expires_at, role)
     }
 }

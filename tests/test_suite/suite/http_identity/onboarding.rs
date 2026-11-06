@@ -30,12 +30,12 @@ use super::{
 use crate::support::bounded;
 
 #[derive(Clone, Default)]
-struct Recording {
+pub(super) struct Recording {
     sent: Arc<Mutex<Vec<(String, SecretValue)>>>,
 }
 
 impl Recording {
-    fn link_to(&self, email: &str) -> SecretValue {
+    pub(super) fn link_to(&self, email: &str) -> SecretValue {
         let wanted = email.to_lowercase();
         self.sent
             .lock()
@@ -79,7 +79,7 @@ struct Rig {
     onboarding: Arc<TestOnboarding>,
 }
 
-type TestOnboarding = Onboarding<
+pub(super) type TestOnboarding = Onboarding<
     PgInvitationRepo,
     PgTenancyRepo,
     litellm_infra_postgres::logins::PgLoginRepo,
@@ -93,23 +93,29 @@ type TestOnboarding = Onboarding<
     Recording,
 >;
 
+/// The invitation use cases over `base` and the delivery that records every link sent.
+pub(super) fn build_onboarding(base: &Base) -> (Arc<TestOnboarding>, Recording) {
+    let delivery = Recording::default();
+    let onboarding = Arc::new(Onboarding {
+        invitations: PgInvitationRepo::new(&base.pools),
+        delivery: delivery.clone(),
+        tenancy: PgTenancyRepo::new(&base.pools),
+        hasher: Argon2Hasher::new(),
+        breached: HibpClient::new(&base.http),
+        sessions: Arc::clone(&base.sessions),
+        subkeys: subkeys(),
+        clock: SystemClock,
+        ids: UlidGen,
+        license: base.license.clone(),
+        public_base_url: Url::parse(BASE_URL).unwrap(),
+    });
+    (onboarding, delivery)
+}
+
 impl Rig {
     async fn new(case: &str) -> Rig {
         let base = Base::new(case).await;
-        let delivery = Recording::default();
-        let onboarding = Arc::new(Onboarding {
-            invitations: PgInvitationRepo::new(&base.pools),
-            delivery: delivery.clone(),
-            tenancy: PgTenancyRepo::new(&base.pools),
-            hasher: Argon2Hasher::new(),
-            breached: HibpClient::new(&base.http),
-            sessions: Arc::clone(&base.sessions),
-            subkeys: subkeys(),
-            clock: SystemClock,
-            ids: UlidGen,
-            license: base.license.clone(),
-            public_base_url: Url::parse(BASE_URL).unwrap(),
-        });
+        let (onboarding, delivery) = build_onboarding(&base);
         let app = router(OnboardingState {
             onboarding: Arc::clone(&onboarding),
             throttle: Arc::new(base.gate()),

@@ -2,12 +2,13 @@
 //! read side of the license API. Every envelope is verified before anything is written.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use litellm_domain::authz::{Action, AdminResource, Decision, Target, authorize};
-use litellm_domain::ids::{EventId, LicenseId};
-use litellm_domain::license::document::{DocError, KeyPurpose, parse_envelope};
+use litellm_domain::authz::{Action, AdminResource, Decision, RoleScope, Target, authorize};
+use litellm_domain::ids::{EventId, LicenseId, OrgId};
+use litellm_domain::license::document::{DocError, KeyPurpose, ParsedSrl, parse_envelope};
 use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::{Entitlement, entitled};
 use litellm_domain::license::limits::Limits;
@@ -22,7 +23,9 @@ use litellm_ports::tenancy::{Actor, AuditEntry};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{GateCounters, LicenseError, LicenseHandle, LicenseSummary};
+use super::{
+    GateCounters, GatedConfigEntry, GatedConfigSource, LicenseError, LicenseHandle, LicenseSummary,
+};
 use crate::admin::tenancy::audit_entry;
 
 const IDEMPOTENCY_KEY_MAX: usize = 255;
@@ -347,5 +350,176 @@ impl Slots {
             key: hex::encode(slot),
             request_sha256: self.request_sha256,
         }
+    }
+}
+
+impl<R, V, G> LicenseService<R, V, G>
+where
+    R: LicenseRepo,
+    V: LicenseVerifier,
+    G: IdGen,
+{
+    /// The stored revocation list (`license:read`); `None` before the first import. A stored
+    /// list is verified again, so a list signed by a key that has since been dropped is not shown.
+    pub async fn revocations(&self, actor: &Actor) -> Result<Option<ParsedSrl>, LicenseError> {
+        permit(actor, Action::Read(AdminResource::License))?;
+        let Some(envelope) = self.repo.load_inputs().await?.srl else {
+            return Ok(None);
+        };
+        let verified = self
+            .verifier
+            .verify_srl(&envelope)
+            .map_err(LicenseError::Rejected)?;
+        Ok(Some(verified.parsed))
+    }
+}
+
+/// The license service together with the sources of gated configurations (`gated-configs`).
+pub struct LicenseApi<R, V, G, S> {
+    service: Arc<LicenseService<R, V, G>>,
+    sources: S,
+}
+
+impl<R, V, G, S> LicenseApi<R, V, G, S> {
+    pub fn new(service: Arc<LicenseService<R, V, G>>, sources: S) -> Self {
+        Self { service, sources }
+    }
+}
+
+/// What the HTTP layer needs from license administration.
+pub trait LicenseAdminFlows: Send + Sync + 'static {
+    fn view(&self, actor: &Actor) -> Result<LicenseView, LicenseError>;
+
+    fn entitlements(&self, actor: &Actor) -> Result<BTreeMap<&'static str, bool>, LicenseError>;
+
+    fn list(&self, actor: &Actor) -> Result<Vec<LicenseSummary>, LicenseError>;
+
+    /// The configurations that use an unlicensed feature, as far as the actor may see them: all
+    /// for a platform role, those of its own organizations for an organization admin.
+    fn gated_configs(
+        &self,
+        actor: &Actor,
+        org: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<GatedConfigEntry>, LicenseError>> + Send;
+
+    fn import(
+        &self,
+        actor: &Actor,
+        envelopes: &[Vec<u8>],
+        idem_key: &str,
+    ) -> impl Future<Output = Result<ImportReport, LicenseError>> + Send;
+
+    fn import_srl(
+        &self,
+        actor: &Actor,
+        envelope: &[u8],
+    ) -> impl Future<Output = Result<u64, LicenseError>> + Send;
+
+    fn remove(
+        &self,
+        actor: &Actor,
+        id: LicenseId,
+    ) -> impl Future<Output = Result<(), LicenseError>> + Send;
+
+    fn revocations(
+        &self,
+        actor: &Actor,
+    ) -> impl Future<Output = Result<Option<ParsedSrl>, LicenseError>> + Send;
+
+    fn install_id(&self, actor: &Actor) -> impl Future<Output = Result<Uuid, LicenseError>> + Send;
+}
+
+fn may_read_gated(actor: &Actor, org: Option<OrgId>) -> bool {
+    authorize(
+        &actor.subject,
+        &Action::Read(AdminResource::GatedConfigs),
+        &Target {
+            org,
+            ..Target::default()
+        },
+    ) == Decision::Allow
+}
+
+impl<R, V, G, S> LicenseAdminFlows for LicenseApi<R, V, G, S>
+where
+    R: LicenseRepo,
+    V: LicenseVerifier,
+    G: IdGen,
+    S: GatedConfigSource,
+    LicenseApi<R, V, G, S>: Send + Sync + 'static,
+{
+    fn view(&self, actor: &Actor) -> Result<LicenseView, LicenseError> {
+        self.service.view(actor)
+    }
+
+    fn entitlements(&self, actor: &Actor) -> Result<BTreeMap<&'static str, bool>, LicenseError> {
+        self.service.entitlements(actor)
+    }
+
+    fn list(&self, actor: &Actor) -> Result<Vec<LicenseSummary>, LicenseError> {
+        self.service.list(actor)
+    }
+
+    async fn gated_configs(
+        &self,
+        actor: &Actor,
+        org: Option<OrgId>,
+    ) -> Result<Vec<GatedConfigEntry>, LicenseError> {
+        let org_scopes = actor
+            .subject
+            .grants
+            .iter()
+            .filter_map(|grant| match grant.scope {
+                RoleScope::Org(org) => Some(org),
+                RoleScope::Platform | RoleScope::Team(_) | RoleScope::Project(_) => None,
+            });
+        let may_list = may_read_gated(actor, None)
+            || org_scopes
+                .into_iter()
+                .any(|own| may_read_gated(actor, Some(own)));
+        if !may_list {
+            return Err(LicenseError::Forbidden);
+        }
+        let entries = self.sources.gated_configs(org).await?;
+        Ok(entries
+            .into_iter()
+            .filter(|entry| may_read_gated(actor, entry.owner_org))
+            .collect())
+    }
+
+    fn import(
+        &self,
+        actor: &Actor,
+        envelopes: &[Vec<u8>],
+        idem_key: &str,
+    ) -> impl Future<Output = Result<ImportReport, LicenseError>> + Send {
+        self.service.import(actor, envelopes, idem_key)
+    }
+
+    fn import_srl(
+        &self,
+        actor: &Actor,
+        envelope: &[u8],
+    ) -> impl Future<Output = Result<u64, LicenseError>> + Send {
+        self.service.import_srl(actor, envelope)
+    }
+
+    fn remove(
+        &self,
+        actor: &Actor,
+        id: LicenseId,
+    ) -> impl Future<Output = Result<(), LicenseError>> + Send {
+        self.service.remove(actor, id)
+    }
+
+    fn revocations(
+        &self,
+        actor: &Actor,
+    ) -> impl Future<Output = Result<Option<ParsedSrl>, LicenseError>> + Send {
+        self.service.revocations(actor)
+    }
+
+    fn install_id(&self, actor: &Actor) -> impl Future<Output = Result<Uuid, LicenseError>> + Send {
+        self.service.install_id(actor)
     }
 }

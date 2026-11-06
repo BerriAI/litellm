@@ -7,6 +7,7 @@
 //! secrets are only ever referenced by credential id.
 
 use std::collections::BTreeSet;
+use std::future::Future;
 
 use litellm_domain::authz::{
     Action, AdminResource, Caller, Decision, Role, Target, authorize, owner_reach,
@@ -28,9 +29,9 @@ use litellm_domain::license::feature::FeatureId;
 use litellm_domain::license::gate::{Entitlement, GatedConfig, entitled};
 use litellm_ports::clock::IdGen;
 use litellm_ports::idempotency::{IdempotencyKey, principal_id};
-use litellm_ports::identity::{
-    IdentityRepo, IdentityRepoError, JwtKeyMappingPatch, JwtKeyMappingRow, MappingRow, NewProvider,
-    ProviderDraft, ProviderPatch, ProviderRow, scope_of,
+use litellm_ports::identity::{IdentityRepo, IdentityRepoError, NewProvider, scope_of};
+pub use litellm_ports::identity::{
+    JwtKeyMappingPatch, JwtKeyMappingRow, MappingRow, ProviderDraft, ProviderPatch, ProviderRow,
 };
 use litellm_ports::license::LicenseRepo;
 use litellm_ports::tenancy::{Actor, AuditEntry};
@@ -1071,4 +1072,261 @@ fn merge_patch(target: Value, patch: &Value) -> Value {
         }
     }
     Value::Object(merged)
+}
+
+/// What the HTTP layer needs from provider administration.
+pub trait ProviderFlows: Send + Sync + 'static {
+    fn create(
+        &self,
+        actor: &Actor,
+        draft: ProviderDraft,
+        idem_key: &str,
+    ) -> impl Future<Output = Result<IdentityProviderId, IdentityError>> + Send;
+
+    fn update(
+        &self,
+        actor: &Actor,
+        id: IdentityProviderId,
+        expected_version: u64,
+        patch: ProviderPatch,
+    ) -> impl Future<Output = Result<u64, IdentityError>> + Send;
+
+    fn delete(
+        &self,
+        actor: &Actor,
+        id: IdentityProviderId,
+    ) -> impl Future<Output = Result<(), IdentityError>> + Send;
+
+    fn list(
+        &self,
+        actor: &Actor,
+        owner: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<ProviderRow>, IdentityError>> + Send;
+
+    fn get(
+        &self,
+        actor: &Actor,
+        id: IdentityProviderId,
+    ) -> impl Future<Output = Result<ProviderRow, IdentityError>> + Send;
+
+    fn create_mapping(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        draft: MappingDraft,
+        idem_key: &str,
+    ) -> impl Future<Output = Result<RoleMappingId, IdentityError>> + Send;
+
+    fn delete_mapping(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        id: RoleMappingId,
+    ) -> impl Future<Output = Result<(), IdentityError>> + Send;
+
+    fn list_mappings(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+    ) -> impl Future<Output = Result<Vec<MappingRow>, IdentityError>> + Send;
+
+    fn create_jwt_key_mapping(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        draft: JwtKeyMappingDraft,
+        idem_key: &str,
+    ) -> impl Future<Output = Result<JwtKeyMappingId, IdentityError>> + Send;
+
+    fn update_jwt_key_mapping(
+        &self,
+        actor: &Actor,
+        id: JwtKeyMappingId,
+        expected_version: u64,
+        patch: JwtKeyMappingPatch,
+    ) -> impl Future<Output = Result<u64, IdentityError>> + Send;
+
+    fn delete_jwt_key_mapping(
+        &self,
+        actor: &Actor,
+        id: JwtKeyMappingId,
+    ) -> impl Future<Output = Result<(), IdentityError>> + Send;
+
+    fn list_jwt_key_mappings(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+    ) -> impl Future<Output = Result<Vec<JwtKeyMappingRow>, IdentityError>> + Send;
+
+    fn auth_settings(
+        &self,
+        actor: &Actor,
+    ) -> impl Future<Output = Result<(AuthSettings, u64), IdentityError>> + Send;
+
+    fn patch_auth_settings(
+        &self,
+        actor: &Actor,
+        expected_version: u64,
+        patch: &Value,
+    ) -> impl Future<Output = Result<u64, IdentityError>> + Send;
+
+    fn auth_policy(
+        &self,
+        actor: &Actor,
+        org: OrgId,
+    ) -> impl Future<Output = Result<OrgAuthPolicy, IdentityError>> + Send;
+
+    fn put_auth_policy(
+        &self,
+        actor: &Actor,
+        org: OrgId,
+        policy: OrgAuthPolicy,
+    ) -> impl Future<Output = Result<(), IdentityError>> + Send;
+}
+
+impl<R, L, G> ProviderFlows for ProviderAdmin<R, L, G>
+where
+    R: IdentityRepo,
+    L: LicenseRepo + 'static,
+    G: IdGen + 'static,
+    ProviderAdmin<R, L, G>: Send + Sync + 'static,
+{
+    fn create(
+        &self,
+        actor: &Actor,
+        draft: ProviderDraft,
+        idem_key: &str,
+    ) -> impl Future<Output = Result<IdentityProviderId, IdentityError>> + Send {
+        ProviderAdmin::create(self, actor, draft, idem_key)
+    }
+
+    fn update(
+        &self,
+        actor: &Actor,
+        id: IdentityProviderId,
+        expected_version: u64,
+        patch: ProviderPatch,
+    ) -> impl Future<Output = Result<u64, IdentityError>> + Send {
+        ProviderAdmin::update(self, actor, id, expected_version, patch)
+    }
+
+    fn delete(
+        &self,
+        actor: &Actor,
+        id: IdentityProviderId,
+    ) -> impl Future<Output = Result<(), IdentityError>> + Send {
+        ProviderAdmin::delete(self, actor, id)
+    }
+
+    fn list(
+        &self,
+        actor: &Actor,
+        owner: Option<OrgId>,
+    ) -> impl Future<Output = Result<Vec<ProviderRow>, IdentityError>> + Send {
+        ProviderAdmin::list(self, actor, owner)
+    }
+
+    fn get(
+        &self,
+        actor: &Actor,
+        id: IdentityProviderId,
+    ) -> impl Future<Output = Result<ProviderRow, IdentityError>> + Send {
+        ProviderAdmin::get(self, actor, id)
+    }
+
+    fn create_mapping(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        draft: MappingDraft,
+        idem_key: &str,
+    ) -> impl Future<Output = Result<RoleMappingId, IdentityError>> + Send {
+        ProviderAdmin::create_mapping(self, actor, provider, draft, idem_key)
+    }
+
+    fn delete_mapping(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        id: RoleMappingId,
+    ) -> impl Future<Output = Result<(), IdentityError>> + Send {
+        ProviderAdmin::delete_mapping(self, actor, provider, id)
+    }
+
+    fn list_mappings(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+    ) -> impl Future<Output = Result<Vec<MappingRow>, IdentityError>> + Send {
+        ProviderAdmin::list_mappings(self, actor, provider)
+    }
+
+    fn create_jwt_key_mapping(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+        draft: JwtKeyMappingDraft,
+        idem_key: &str,
+    ) -> impl Future<Output = Result<JwtKeyMappingId, IdentityError>> + Send {
+        ProviderAdmin::create_jwt_key_mapping(self, actor, provider, draft, idem_key)
+    }
+
+    fn update_jwt_key_mapping(
+        &self,
+        actor: &Actor,
+        id: JwtKeyMappingId,
+        expected_version: u64,
+        patch: JwtKeyMappingPatch,
+    ) -> impl Future<Output = Result<u64, IdentityError>> + Send {
+        ProviderAdmin::update_jwt_key_mapping(self, actor, id, expected_version, patch)
+    }
+
+    fn delete_jwt_key_mapping(
+        &self,
+        actor: &Actor,
+        id: JwtKeyMappingId,
+    ) -> impl Future<Output = Result<(), IdentityError>> + Send {
+        ProviderAdmin::delete_jwt_key_mapping(self, actor, id)
+    }
+
+    fn list_jwt_key_mappings(
+        &self,
+        actor: &Actor,
+        provider: IdentityProviderId,
+    ) -> impl Future<Output = Result<Vec<JwtKeyMappingRow>, IdentityError>> + Send {
+        ProviderAdmin::list_jwt_key_mappings(self, actor, provider)
+    }
+
+    fn auth_settings(
+        &self,
+        actor: &Actor,
+    ) -> impl Future<Output = Result<(AuthSettings, u64), IdentityError>> + Send {
+        ProviderAdmin::auth_settings(self, actor)
+    }
+
+    fn patch_auth_settings(
+        &self,
+        actor: &Actor,
+        expected_version: u64,
+        patch: &Value,
+    ) -> impl Future<Output = Result<u64, IdentityError>> + Send {
+        ProviderAdmin::patch_auth_settings(self, actor, expected_version, patch)
+    }
+
+    fn auth_policy(
+        &self,
+        actor: &Actor,
+        org: OrgId,
+    ) -> impl Future<Output = Result<OrgAuthPolicy, IdentityError>> + Send {
+        ProviderAdmin::auth_policy(self, actor, org)
+    }
+
+    fn put_auth_policy(
+        &self,
+        actor: &Actor,
+        org: OrgId,
+        policy: OrgAuthPolicy,
+    ) -> impl Future<Output = Result<(), IdentityError>> + Send {
+        ProviderAdmin::put_auth_policy(self, actor, org, policy)
+    }
 }

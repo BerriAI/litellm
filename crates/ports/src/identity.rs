@@ -1004,6 +1004,8 @@ pub struct NewScimToken {
     pub prefix: String,
     pub expires_at: Timestamp,
     pub allowed_cidrs: Option<Vec<IpNet>>,
+    /// Taken in the transaction that stores the token, so a retry cannot issue a second secret.
+    pub idempotency: Option<IdempotencyKey>,
 }
 
 impl std::fmt::Debug for NewScimToken {
@@ -1036,6 +1038,12 @@ pub enum ScimTokenError {
     TooMany,
     #[error("not found")]
     NotFound,
+    /// The idempotency key was used with a different request.
+    #[error("idempotency key reused with a different request")]
+    IdempotencyMismatch,
+    /// A retry of a committed issue: the secret is not shown again.
+    #[error("token already issued")]
+    AlreadyIssued(ScimTokenId),
     #[error("persistence failed: {0}")]
     Persistence(String),
 }

@@ -13,7 +13,9 @@ pub use gate::{
     RuntimeGate,
 };
 pub use jobs::{LicenseClockTick, LicenseStateRecord, LicenseUsageReconcile};
-pub use service::{ImportReport, ImportStatus, LicenseService, LicenseView};
+pub use service::{
+    ImportReport, ImportStatus, LicenseAdminFlows, LicenseApi, LicenseService, LicenseView,
+};
 
 use litellm_domain::ids::LicenseId;
 use litellm_domain::license::feature::FeatureId;
