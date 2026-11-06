@@ -452,9 +452,11 @@ struct StoredEvent {
     team: Option<TeamId>,
     key: Option<ApiKeyId>,
     body: Value,
+    #[serde(default)]
+    had_content: bool,
 }
 
-fn store_event(ev: &IntegrationEvent) -> Result<Value, RepoError> {
+fn store_event(ev: &IntegrationEvent, had_content: bool) -> Result<Value, RepoError> {
     serde_json::to_value(StoredEvent {
         schema_version: ev.schema_version,
         kind: ev.kind.as_str().to_owned(),
@@ -462,6 +464,7 @@ fn store_event(ev: &IntegrationEvent) -> Result<Value, RepoError> {
         team: ev.team,
         key: ev.key,
         body: serde_json::to_value(&ev.body).map_err(repo_db)?,
+        had_content,
     })
     .map_err(repo_db)
 }
@@ -493,6 +496,7 @@ fn dlq_entry(row: DlqRow) -> Result<DlqEntry, RepoError> {
         reason: row.reason,
         attempts: to_u32(row.attempts, "attempts").map_err(repo_db)?,
         parked_at: ts_from_micros(row.failed_micros).map_err(repo_db)?,
+        had_content: stored.had_content,
     })
 }
 
@@ -507,7 +511,7 @@ impl PgIntegrations {
             to_uuid(integration.ulid()),
             to_i64(entry.event.seq, "seq").map_err(repo_db)?,
             to_uuid(entry.event.event_id.ulid()),
-            store_event(&entry.event)?,
+            store_event(&entry.event, entry.had_content)?,
             entry.reason,
             to_i32(entry.attempts, "attempts").map_err(repo_db)?,
             ts_to_micros(entry.parked_at)

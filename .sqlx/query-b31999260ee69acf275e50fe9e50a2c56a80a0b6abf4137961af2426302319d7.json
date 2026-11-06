@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE config_revision SET updated_at = updated_at - interval '30 seconds'\n              WHERE org_id IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "b31999260ee69acf275e50fe9e50a2c56a80a0b6abf4137961af2426302319d7"
+}

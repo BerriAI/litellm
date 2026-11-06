@@ -40,12 +40,33 @@ pub async fn ensure(
 }
 
 /// Detaches and drops every partition whose upper bound is at or before `cutoff`, returning how
-/// many were dropped. The DEFAULT partition is never touched.
+/// many were dropped. The DEFAULT partition is never touched. The partition names come from the
+/// catalog, never from the caller: the drop function acts on `<name>_pYYYYMM` and
+/// `<name>_pYYYYMMDD` children, and this call refuses before any DDL when one of them does not
+/// match the granularity of `t`.
 pub async fn drop_before(
     conn: &mut PgConnection,
     t: PartitionedTable,
     cutoff: Timestamp,
 ) -> Result<i32, DbError> {
+    let stray = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "stray!"
+             FROM pg_inherits inh JOIN pg_class c ON c.oid = inh.inhrelid
+            WHERE inh.inhparent = $1::text::regclass
+              AND left(c.relname, length($1::text) + 2) = $1::text || '_p'
+              AND substr(c.relname, length($1::text) + 3) ~ '^([0-9]{6}|[0-9]{8})$'
+              AND c.relname !~ $2::text"#,
+        t.name(),
+        t.partition_name_pattern()
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if stray > 0 {
+        return Err(DbError::PartitionName {
+            table: t.name(),
+            count: stray,
+        });
+    }
     let dropped = sqlx::query_scalar!(
         r#"SELECT litellm_drop_partitions_before($1::text::regclass,
              timestamptz 'epoch' + $2::bigint * interval '1 microsecond') AS "dropped!""#,
@@ -142,7 +163,10 @@ impl PgPartitionMaintenance {
 }
 
 /// Sets `lock_timeout` for the rest of the transaction.
-async fn set_lock_timeout(conn: &mut PgConnection, lock_timeout: &str) -> Result<(), DbError> {
+pub(crate) async fn set_lock_timeout(
+    conn: &mut PgConnection,
+    lock_timeout: &str,
+) -> Result<(), DbError> {
     sqlx::query_scalar!("SELECT set_config('lock_timeout', $1, true)", lock_timeout)
         .fetch_one(conn)
         .await?;

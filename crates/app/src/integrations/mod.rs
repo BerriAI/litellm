@@ -1,12 +1,16 @@
 //! Integration delivery pipeline (design §8.19.3).
 
+mod bisect;
 mod delivery;
+mod retention;
 mod secret_opener;
 mod sequencer;
 
+pub use bisect::{BisectOutcome, Probe, bisect};
 pub use delivery::{
     DEFAULT_SLOTS, DeliveryConfig, DeliveryServices, DeliveryWorker, IDLE_RECLAIM,
-    LEASE_RENEW_EVERY, POLL_INTERVAL, ROUND_BUDGET,
+    LEASE_RENEW_EVERY, POLL_INTERVAL, ROUND_BUDGET, ReplayError, ReplayOutcome,
 };
+pub use retention::{EventLogRetention, MAX_PURGE_BATCHES, PURGE_BATCH};
 pub use secret_opener::{CredentialRows, IntegrationSecrets, SecretOpenError, SecretOpener};
 pub use sequencer::{BATCH_LIMIT, DEPTH_REPORT_PERIOD, EMPTY_POLL, OutboxSequencer};

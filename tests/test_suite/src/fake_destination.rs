@@ -35,6 +35,13 @@ pub enum Behavior {
     Delay(Duration),
     /// 400 with `{"index": n}` while the batch holds the event, 200 otherwise.
     RejectEvent(String),
+    /// 400 without an index while the batch holds any of the events, 200 otherwise.
+    RejectBatchHolding {
+        ids: Vec<String>,
+        delay: Duration,
+    },
+    /// The steps for the next requests in order, the last one for every request after them.
+    Script(Vec<Behavior>),
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +49,8 @@ pub struct Received {
     pub headers: HeaderMap,
     pub body: Bytes,
     pub event_ids: Vec<String>,
+    /// The status the destination answered, 0 while the request is in flight.
+    pub status: u16,
 }
 
 struct Shared {
@@ -98,6 +107,15 @@ impl FakeDestination {
             .clone()
     }
 
+    /// The event ids of the requests the destination accepted, in arrival order.
+    pub fn accepted_ids(&self) -> Vec<String> {
+        self.received()
+            .into_iter()
+            .filter(|request| (200..300).contains(&request.status))
+            .flat_map(|request| request.event_ids)
+            .collect()
+    }
+
     /// The event ids of every request, in arrival order.
     pub fn delivered_ids(&self) -> Vec<String> {
         self.received()
@@ -150,23 +168,20 @@ fn answer(status: u16, retry_after: Option<&str>, body: String) -> Response {
     response
 }
 
-async fn ingest(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Bytes) -> Response {
-    let _inflight = Inflight::enter(&shared);
-    let event_ids = event_ids_of(&body);
-    shared
-        .received
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(Received {
-            headers,
-            body,
-            event_ids: event_ids.clone(),
-        });
-    let behavior = shared
+/// The behavior for the next request: a script hands out its steps in order and repeats the last.
+fn next_behavior(shared: &Shared) -> Behavior {
+    let mut current = shared
         .behavior
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
+        .unwrap_or_else(PoisonError::into_inner);
+    match &mut *current {
+        Behavior::Script(steps) if steps.len() > 1 => steps.remove(0),
+        Behavior::Script(steps) => steps.first().cloned().unwrap_or(Behavior::Ok),
+        other => other.clone(),
+    }
+}
+
+async fn respond(behavior: Behavior, event_ids: &[String]) -> Response {
     match behavior {
         Behavior::Ok => answer(200, None, String::new()),
         Behavior::Status(status) => answer(status, None, String::new()),
@@ -181,7 +196,44 @@ async fn ingest(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Byt
             Some(index) => answer(400, None, format!("{{\"index\":{index}}}")),
             None => answer(200, None, String::new()),
         },
+        Behavior::RejectBatchHolding { ids, delay } => {
+            tokio::time::sleep(delay).await;
+            if event_ids.iter().any(|seen| ids.contains(seen)) {
+                answer(400, None, String::new())
+            } else {
+                answer(200, None, String::new())
+            }
+        }
+        Behavior::Script(_) => answer(500, None, String::new()),
     }
+}
+
+async fn ingest(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Bytes) -> Response {
+    let _inflight = Inflight::enter(&shared);
+    let event_ids = event_ids_of(&body);
+    let at = {
+        let mut received = shared
+            .received
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        received.push(Received {
+            headers,
+            body,
+            event_ids: event_ids.clone(),
+            status: 0,
+        });
+        received.len() - 1
+    };
+    let response = respond(next_behavior(&shared), &event_ids).await;
+    if let Some(entry) = shared
+        .received
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(at)
+    {
+        entry.status = response.status().as_u16();
+    }
+    response
 }
 
 /// Lets a test freeze the driver right after the destination accepted a batch, before the

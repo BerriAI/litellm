@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DROP TABLE spend_events_p20200101",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "7672e1da6e6ba93a06e6c62dc317406c6dff3deddd408f96482961cdf19bfeaa"
+}
