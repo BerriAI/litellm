@@ -438,10 +438,7 @@ fn parse_session_id(id: &str) -> Option<SessionHash> {
         return None;
     }
     let mut bytes = [0_u8; 32];
-    for (slot, pair) in bytes.iter_mut().zip(id.as_bytes().chunks_exact(2)) {
-        let text = std::str::from_utf8(pair).ok()?;
-        *slot = u8::from_str_radix(text, 16).ok()?;
-    }
+    hex::decode_to_slice(id, &mut bytes).ok()?;
     Some(SessionHash(bytes))
 }
 
