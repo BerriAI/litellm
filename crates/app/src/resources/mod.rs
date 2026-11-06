@@ -5,6 +5,7 @@
 //! provider ids stay sealed under the team data key and are opened only into the
 //! [`ResourceRefSet`] of a request that was authorized to use them.
 
+pub mod files;
 pub mod reconcile;
 pub mod misc;
 mod rewrite;
@@ -20,7 +21,7 @@ use litellm_domain::managed::placement::binding_allows;
 use litellm_domain::state::managed_resource::BindingState;
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{Created, DeleteOutcome, ProviderResourceRef, UpstreamError};
-use litellm_ports::resources::ResourceStoreError;
+use litellm_ports::resources::{Finish, ResourceStoreError};
 use litellm_ports::secrets::{Envelope, TeamDekRepo};
 use ulid::Ulid;
 use zeroize::Zeroizing;
@@ -75,6 +76,26 @@ pub trait ResourceEndpoint: Send + Sync {
     const KIND: &'static str;
     /// The lower-case prefix of the gateway ids of the kind (`file` in `file-lgw_<ULID>`).
     const PREFIX: &'static str;
+
+    /// The deployments of the placement a creation goes to. The default is all of them; a kind
+    /// that lives on one deployment narrows the list.
+    fn select_targets(&self, targets: Vec<DeploymentRow>, _req: &Self::Create) -> Vec<DeploymentRow> {
+        targets
+    }
+
+    /// The bytes the owner of the creation may hold in resources of this kind, the new one
+    /// included (`CreateSpec.bytes` is what the creation reserves); `None` for a kind without a
+    /// quota.
+    fn byte_quota(&self, _req: &Self::Create) -> Option<u64> {
+        None
+    }
+
+    /// What the creation turned out to be once every provider call has ended, committed with the
+    /// activation; `None` for a kind that records nothing of the sort, an error when the
+    /// creation cannot be taken as complete.
+    fn finish(&self, _req: &Self::Create) -> Result<Option<Finish>, AppError> {
+        Ok(None)
+    }
 
     fn create_on<'a>(
         &'a self,

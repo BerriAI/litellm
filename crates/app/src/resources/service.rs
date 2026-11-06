@@ -123,7 +123,10 @@ impl ManagedResourceService {
         req: &E::Create,
     ) -> Result<Provisioned<E::View>, AppError> {
         let (owner, key) = owner_of(principal)?;
-        let targets = self.targets(principal, &spec.groups)?;
+        let targets = endpoint.select_targets(self.targets(principal, &spec.groups)?, req);
+        if targets.is_empty() {
+            return Err(AppError::ModelNotFound);
+        }
         let parent = match &spec.parent {
             Some(raw) => Some(
                 self.usable(raw, &viewer_of(principal))
@@ -137,25 +140,23 @@ impl ManagedResourceService {
         let required = required_bindings(targets.len(), spec.min);
         let id = ManagedId::generate(E::PREFIX, self.ids.ulid())
             .map_err(|_| AppError::Internal("a resource id could not be generated"))?;
-        self.repo
-            .insert(NewResource {
-                id: id.clone(),
-                internal_id: self.ids.ulid(),
-                kind: E::KIND.to_owned(),
-                parent,
-                owner,
-                key,
-                placement: spec.groups.clone(),
-                min: spec.min,
-                required: u32::try_from(required)
-                    .map_err(|_| AppError::Internal("too many deployments"))?,
-                purpose: spec.purpose.clone(),
-                metadata: spec.metadata.clone(),
-                bytes: spec.bytes,
-                expires_at: spec.expires_at,
-            })
-            .await
-            .map_err(store_error)?;
+        let new = NewResource {
+            id: id.clone(),
+            internal_id: self.ids.ulid(),
+            kind: E::KIND.to_owned(),
+            parent,
+            owner,
+            key,
+            placement: spec.groups.clone(),
+            min: spec.min,
+            required: u32::try_from(required)
+                .map_err(|_| AppError::Internal("too many deployments"))?,
+            purpose: spec.purpose.clone(),
+            metadata: spec.metadata.clone(),
+            bytes: spec.bytes,
+            expires_at: spec.expires_at,
+        };
+        self.insert_new(endpoint.byte_quota(req), new).await?;
         let outcomes = join_all(
             targets
                 .iter()
@@ -172,12 +173,16 @@ impl ManagedResourceService {
         }
         let event = creation_event(views.len(), targets.len(), spec.min);
         let created = self.row(&id).await?;
-        match (event, spec.activation) {
-            (ResourceEvent::BindingsSatisfied, Activation::OnSettle) => {}
+        let event = match (event, spec.activation) {
+            (ResourceEvent::BindingsSatisfied, Activation::OnSettle) => event,
+            (ResourceEvent::BindingsSatisfied, Activation::Now) => {
+                self.activate(endpoint, &created, req).await?
+            }
             (event, _) => {
                 self.move_to(&created, event).await?;
+                event
             }
-        }
+        };
         if event == ResourceEvent::BindingsInsufficient {
             let deleting = self.row(&id).await?;
             self.drive_deletion(endpoint, &deleting, false).await?;
@@ -194,6 +199,68 @@ impl ManagedResourceService {
             record: self.row(&id).await?,
             view,
         })
+    }
+
+    /// Writes the `creating` row; within `quota` bytes of the owner's when the kind has a quota.
+    async fn insert_new(&self, quota: Option<u64>, new: NewResource) -> Result<(), AppError> {
+        let Some(quota) = quota else {
+            return self.repo.insert(new).await.map_err(store_error);
+        };
+        if self
+            .repo
+            .insert_metered(new, quota)
+            .await
+            .map_err(store_error)?
+        {
+            return Ok(());
+        }
+        Err(AppError::PayloadTooLarge {
+            limit_bytes: usize::try_from(quota).unwrap_or(usize::MAX),
+        })
+    }
+
+    /// Moves a resource whose bindings are enough to `active`, with what the endpoint learned of
+    /// the upload in the same transaction. A write that fails sends the resource to deletion,
+    /// since its provider copies exist.
+    async fn activate<E: ResourceEndpoint>(
+        &self,
+        endpoint: &E,
+        created: &ResourceRow,
+        req: &E::Create,
+    ) -> Result<ResourceEvent, AppError> {
+        let finish = match endpoint.finish(req) {
+            Ok(Some(finish)) => finish,
+            Ok(None) => {
+                self.move_to(created, ResourceEvent::BindingsSatisfied)
+                    .await?;
+                return Ok(ResourceEvent::BindingsSatisfied);
+            }
+            Err(refused) => {
+                tracing::error!(event = "resource_finish_refused", resource = %created.id,
+                    error = %refused);
+                self.move_to(created, ResourceEvent::BindingsInsufficient)
+                    .await?;
+                return Ok(ResourceEvent::BindingsInsufficient);
+            }
+        };
+        let to = transition(created.state, ResourceEvent::BindingsSatisfied)
+            .map_err(|_| AppError::Internal("a resource event does not apply to its state"))?;
+        let written = self
+            .repo
+            .transition_finished(&created.id, created.state, to, created.version, &finish)
+            .await;
+        self.evict(created.owner.team, &created.id).await;
+        match written {
+            Ok(_) => Ok(ResourceEvent::BindingsSatisfied),
+            Err(error) => {
+                let refused = store_error(error);
+                tracing::error!(event = "resource_activation_failed", resource = %created.id,
+                    error = %refused);
+                self.move_to(created, ResourceEvent::BindingsInsufficient)
+                    .await?;
+                Ok(ResourceEvent::BindingsInsufficient)
+            }
+        }
     }
 
     async fn bind<E: ResourceEndpoint>(

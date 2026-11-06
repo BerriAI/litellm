@@ -30,3 +30,4 @@ pub mod session;
 pub mod telemetry;
 pub mod tenancy;
 pub mod tokenizer;
+pub mod upload;

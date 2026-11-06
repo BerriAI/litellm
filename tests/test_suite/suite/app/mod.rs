@@ -20,6 +20,7 @@ mod p4_ports;
 mod plugins;
 mod pricing;
 mod resources;
+mod uploads;
 pub(crate) mod responses;
 pub(crate) mod router;
 mod scheduler;

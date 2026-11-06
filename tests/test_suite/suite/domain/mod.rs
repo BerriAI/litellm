@@ -15,6 +15,7 @@ mod cost_rate;
 mod credential;
 mod identity;
 mod ids;
+mod jobs;
 mod keys;
 mod license;
 mod limits;

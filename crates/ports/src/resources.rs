@@ -5,6 +5,7 @@
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use litellm_domain::ids::{ApiKeyId, DeploymentId, ModelGroupId, TeamId};
+use litellm_domain::jobs::bounds::GroupBound;
 use litellm_domain::managed::ManagedId;
 use litellm_domain::responses::Owner;
 use litellm_domain::state::managed_resource::{BindingState, MinBindings, ResourceState};
@@ -86,6 +87,14 @@ pub struct BindingRow {
 pub struct MetadataPatch {
     pub metadata: Option<Value>,
     pub expires_at: Option<Option<Timestamp>>,
+}
+
+/// What an upload turned out to be, committed with the activation of its resource: the bytes the
+/// file really has and, for a batch input file, the bounds of its lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finish {
+    pub bytes: u64,
+    pub bounds: Vec<GroupBound>,
 }
 
 pub trait ResourceRepo: Send + Sync {
@@ -179,4 +188,38 @@ pub trait ResourceRepo: Send + Sync {
         &self,
         limit: u32,
     ) -> BoxFuture<'_, Result<Vec<ResourceRow>, ResourceStoreError>>;
+
+    /// Inserts `resource` as `creating` when the owner's `creating` and `active` resources of
+    /// the same kind, with `resource.bytes`, stay within `quota` bytes; false when they would
+    /// not. The owner's inserts take one lock, so concurrent uploads cannot overshoot, and a
+    /// resource that leaves `creating` or `active` stops counting at once.
+    fn insert_metered(
+        &self,
+        resource: NewResource,
+        quota: u64,
+    ) -> BoxFuture<'_, Result<bool, ResourceStoreError>>;
+
+    /// As `transition`, and in the same transaction records the bytes the upload turned out to
+    /// have and the batch input bounds it computed.
+    fn transition_finished<'a>(
+        &'a self,
+        id: &'a ManagedId,
+        from: ResourceState,
+        to: ResourceState,
+        version: u64,
+        finish: &'a Finish,
+    ) -> BoxFuture<'a, Result<bool, ResourceStoreError>>;
+
+    /// The batch input bounds stored with the file `id`.
+    fn bounds_of<'a>(
+        &'a self,
+        id: &'a ManagedId,
+    ) -> BoxFuture<'a, Result<Vec<GroupBound>, ResourceStoreError>>;
+
+    /// The bytes the owner's `creating` and `active` resources of `kind` hold.
+    fn stored_bytes<'a>(
+        &'a self,
+        owner: &'a Owner,
+        kind: &'a str,
+    ) -> BoxFuture<'a, Result<u64, ResourceStoreError>>;
 }
