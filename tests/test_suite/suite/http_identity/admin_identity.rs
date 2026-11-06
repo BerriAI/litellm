@@ -37,13 +37,14 @@ use litellm_infra_postgres::scim::PgScimRepo;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
 use litellm_infra_postgres::tenancy::PgTenancyRepo;
 use litellm_infra_redis::{KeySpace, RedisLimiter};
-use litellm_ports::tenancy::{Actor, NewMembership, NewOrg};
+use litellm_ports::identity::{LoginRepo, PasswordHasher};
+use litellm_ports::tenancy::{Actor, NewMembership, NewOrg, NewUser};
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use ulid::Ulid;
 
 use super::onboarding::{Recording, build_onboarding};
-use super::{BASE_URL, Base, PASSWORD, Req, body_bytes, body_json, cookie_named, edge};
+use super::{BASE_URL, Base, PASSWORD, Req, audit, body_bytes, body_json, cookie_named, edge};
 use crate::support::bounded;
 
 pub(super) const MASTER: &str = "master-break-glass-test-key-000000001";
@@ -937,6 +938,119 @@ async fn authorization_reads_rows_and_enforces_the_role_ceiling() {
             .send(&rig.app)
             .await;
         assert_eq!(elsewhere.status(), StatusCode::FORBIDDEN);
+    })
+    .await;
+}
+
+/// Platform viewers read every provider and write none. Roles by (read, write) on an
+/// organization-owned provider: platform_admin (yes, yes), platform_viewer (yes, no), org_admin of
+/// the owning org (yes, yes), every other role (no, no).
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_read_only_role_cannot_update_an_org_identity_provider() {
+    bounded(async {
+        let rig = AdminRig::new("admin_read_only_provider").await;
+        rig.base.grant(&["org_idp"]).await;
+        rig.bootstrap().await;
+        let base = &rig.base;
+        let created = rig
+            .key(Method::POST, "/admin/v1/identity-providers")
+            .header("idempotency-key", &idem())
+            .json(&json!({
+                "owner_org": base.org.to_string(), "name": "org-sso", "kind": "oidc",
+                "max_role": "member",
+                "config": {
+                    "template": "generic", "issuer": "https://idp.example.test",
+                    "client_id": "cid", "scopes": ["openid", "email"],
+                    "email_trust": "verified_claim",
+                },
+            }))
+            .send(&rig.app)
+            .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let id = body_json(created).await["id"].as_str().unwrap().to_owned();
+        let uri = format!("/admin/v1/identity-providers/{id}");
+
+        let viewer = base
+            .tenancy
+            .create_user(
+                &base.root,
+                NewUser {
+                    email: "viewer@example.test".to_owned(),
+                    platform_role: Some(Role::PlatformViewer),
+                },
+            )
+            .await
+            .unwrap();
+        let phc = Argon2Hasher::new()
+            .hash(&SecretValue::new(PASSWORD))
+            .await
+            .unwrap();
+        base.logins
+            .set_password(&audit(), viewer, &phc)
+            .await
+            .unwrap();
+        let viewer = rig.login("viewer@example.test", PASSWORD).await;
+
+        let read = viewer.get(&uri).send(&rig.app).await;
+        assert_eq!(
+            read.status(),
+            StatusCode::OK,
+            "the viewer reads the provider"
+        );
+        let update = viewer
+            .write(Method::PATCH, &uri)
+            .header("if-match", "1")
+            .json(&json!({"name": "hijacked"}))
+            .send(&rig.app)
+            .await;
+        assert_eq!(update.status(), StatusCode::FORBIDDEN);
+        let delete = viewer.write(Method::DELETE, &uri).send(&rig.app).await;
+        assert_eq!(delete.status(), StatusCode::FORBIDDEN);
+        let mapping = viewer
+            .write(Method::POST, &format!("{uri}/role-mappings"))
+            .header("idempotency-key", &idem())
+            .json(&json!({
+                "match": {"type": "group", "value": "g"},
+                "target": {"scope": "org", "org_id": base.org.to_string(), "role": "member"},
+            }))
+            .send(&rig.app)
+            .await;
+        assert_eq!(mapping.status(), StatusCode::FORBIDDEN);
+
+        let org_admin = base
+            .user_with_password("owner-admin@example.test", PASSWORD)
+            .await;
+        base.tenancy
+            .add_membership(
+                &base.root,
+                NewMembership {
+                    user: org_admin,
+                    org: base.org,
+                    team: None,
+                    project: None,
+                    role: Role::OrgAdmin,
+                },
+            )
+            .await
+            .unwrap();
+        let org_admin = rig.login("owner-admin@example.test", PASSWORD).await;
+        let by_org_admin = org_admin
+            .write(Method::PATCH, &uri)
+            .header("if-match", "1")
+            .json(&json!({"name": "renamed-by-org-admin"}))
+            .send(&rig.app)
+            .await;
+        assert_eq!(by_org_admin.status(), StatusCode::OK);
+        let by_platform_admin = rig
+            .key(Method::PATCH, &uri)
+            .header("if-match", "2")
+            .json(&json!({"name": "renamed-by-platform-admin"}))
+            .send(&rig.app)
+            .await;
+        assert_eq!(by_platform_admin.status(), StatusCode::OK);
+        let after = body_json(rig.key(Method::GET, &uri).send(&rig.app).await).await;
+        assert_eq!(after["name"], json!("renamed-by-platform-admin"));
     })
     .await;
 }
