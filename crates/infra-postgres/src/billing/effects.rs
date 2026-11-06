@@ -7,7 +7,7 @@
 
 use litellm_domain::billing::BillingOpState;
 use litellm_ports::billing::{
-    AdmitEffect, AdmitEffectResult, AdmitError, BillingError, EffectError, SettleEffect,
+    AdmitEffect, AdmitEffectResult, AdmitError, AdmittedOp, BillingError, EffectError, SettleEffect,
 };
 use litellm_ports::responses::ResponseRecord;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -19,10 +19,12 @@ use crate::responses::{
 };
 use litellm_domain::ids::OperationId;
 
-/// Runs the admission effects in order; the results are in the same order.
+/// Runs the admission effects in order; the results are in the same order. `admitted` are the
+/// operations of the batch, the ones a `BindResponse` marks.
 pub(super) async fn admit_effects(
     tx: &mut Transaction<'static, Postgres>,
     effects: &[AdmitEffect],
+    admitted: &[AdmittedOp],
     n: &mut Statements,
 ) -> Result<Vec<AdmitEffectResult>, AdmitError> {
     let mut results = Vec::with_capacity(effects.len());
@@ -46,6 +48,18 @@ pub(super) async fn admit_effects(
                     .await
                     .map_err(|e| AdmitError::Persistence(e.to_string()))?;
                 AdmitEffectResult::QueuedInserted { inserted }
+            }
+            AdmitEffect::BindResponse { id } => {
+                let ops: Vec<_> = admitted.iter().map(|op| to_uuid(op.id.ulid())).collect();
+                sqlx::query!(
+                    "UPDATE billing_operations SET response_id = $2 WHERE id = ANY($1)",
+                    &ops,
+                    id.to_string()
+                )
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| AdmitError::Persistence(e.to_string()))?;
+                AdmitEffectResult::Bound
             }
         };
         results.push(result);

@@ -99,6 +99,10 @@ pub enum AdmitEffect {
     LockParentResponse { id: ResponseId, viewer: Viewer },
     /// Writes the `queued` row of a background response, idempotent on its id.
     InsertQueuedResponse(Box<NewResponseRow>),
+    /// Records on every operation of the batch the response the call generates, so that the
+    /// resource is identified while it is still being produced (design §8.15) and recovery finds
+    /// the row of an operation whose executor was lost (§8.18.4.1). Idempotent.
+    BindResponse { id: ResponseId },
 }
 
 /// The parent response as the admission transaction found it under its lock.
@@ -116,6 +120,7 @@ pub enum AdmitEffectResult {
     QueuedInserted {
         inserted: bool,
     },
+    Bound,
 }
 
 /// Why an [`AdmitEffect`] refused the admission. Every cause of `ParentNotFound` reads the same
@@ -271,6 +276,8 @@ pub struct ExpiredOp {
     pub lease_owner: Option<InstanceId>,
     pub org: OrgId,
     pub deployment: Option<DeploymentId>,
+    /// The response the operation generates, when it was admitted with one (`BindResponse`).
+    pub response: Option<ResponseId>,
 }
 
 /// What recovery did with an expired operation (§8.7.1 `LeaseExpired`).

@@ -25,7 +25,7 @@ use litellm_app::admission::backlog::BacklogGuard;
 use litellm_app::admission::degrade::LocalLimiter;
 use litellm_app::admission::{AdmissionConfig, AdmissionParts, AdmissionService};
 use litellm_app::auth::Authenticator;
-use litellm_app::billing::RecoveryLoop;
+use litellm_app::billing::{ExpiredOpHook, RecoveryLoop};
 use litellm_app::cache::{ResponseCache, RetentionNotRecorded};
 use litellm_app::catalog::CatalogRefreshJob;
 use litellm_app::catalog::SnapshotPrices;
@@ -48,6 +48,7 @@ use litellm_app::ops::{
     HeartbeatCleanupJob, HeartbeatLoop, PgHealthFeed, PgHealthReceiver, PgHealthSender,
     PostgresHealth, Readiness, ReadinessConfig, ReadinessHandle, ReadinessWriter, RedisHealth,
 };
+use litellm_app::responses::background::BackgroundRegistry;
 use litellm_app::responses::{ResponsesConfig, ResponsesService, StoredResponses};
 use litellm_app::router::Router as CallRouter;
 use litellm_app::router::health::HealthView;
@@ -86,7 +87,8 @@ use litellm_infra_providers_compat::quirks::builtin_registry;
 use litellm_infra_providers_compat::validate::SpecSet;
 use litellm_infra_providers_native::ollama::OllamaDeps;
 use litellm_infra_redis::{
-    KeySpace, RedisCache, RedisClient, RedisHealthStore, RedisLimiter, RedisMode, RedisStatus,
+    KeySpace, RedisCache, RedisClient, RedisEventWake, RedisHealthStore, RedisLimiter, RedisMode,
+    RedisStatus,
 };
 use litellm_infra_secrets::provenance::KeyRingSealer;
 use litellm_infra_secrets::{KeyRing, Resolver};
@@ -678,6 +680,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             Arc::clone(&team_sealer),
         )),
         cfg: ResponsesConfig::default(),
+        registry: BackgroundRegistry::new(ResponsesConfig::default().background.max_executions),
+        wake: Arc::new(RedisEventWake::new(redis.clone(), keys.clone())),
     };
     let cache = BoundedCache::new(
         ResponseCache::new(
@@ -1371,6 +1375,7 @@ fn billing_loops(
         instance,
         pg_health,
         cfg.billing.recovery_config(),
+        Arc::from(Vec::<Arc<dyn ExpiredOpHook>>::new()),
         stop.clone(),
     ));
     Some(guard)

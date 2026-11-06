@@ -142,16 +142,14 @@ impl Subject {
 pub(crate) async fn counted_in_rate<A, T>(
     svc: &PipelineServices<A>,
     principal: &Principal,
+    shape: AdmissionShape,
     group: ModelGroupId,
     work: impl Future<Output = Result<T, AppError>>,
 ) -> Result<(T, RateLimitHeaders), AppError>
 where
     A: ApiAuthentication + 'static,
 {
-    let ticket = svc
-        .admission
-        .admit(principal, AdmissionShape::COUNT_TOKENS, plan(group))
-        .await?;
+    let ticket = svc.admission.admit(principal, shape, plan(group)).await?;
     let ratelimit = ticket.headers().clone();
     let outcome = work.await;
     if let Err(error) = settle_with_retries(
@@ -255,6 +253,7 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
         let ((response, estimated), ratelimit) = counted_in_rate(
             svc,
             &principal,
+            AdmissionShape::COUNT_TOKENS,
             requested.group,
             self.count(inbound, &principal, &requested, settings, &subject),
         )

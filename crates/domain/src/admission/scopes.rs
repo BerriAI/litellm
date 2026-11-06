@@ -78,6 +78,26 @@ pub fn admission_scopes(
     p: &PrincipalFacts,
     served: ModelGroupId,
 ) -> Result<Vec<EffectiveScope>, ScopeRejection> {
+    ensure_entities_usable(p)?;
+    if allowed_models(p).is_some_and(|allowed| !allowed.contains(&served)) {
+        return Err(ScopeRejection::ModelNotAllowed);
+    }
+    Ok(expand_scopes(p, served))
+}
+
+/// The scopes a read of a resource the caller owns is counted against (design §8.15, §4.2
+/// Resource shape): the same expansion as [`admission_scopes`], without the model permission. The
+/// resource is judged by who owns it, and an owner may read what it created even after its
+/// access to the model group ended.
+pub fn owned_resource_scopes(
+    p: &PrincipalFacts,
+    served: ModelGroupId,
+) -> Result<Vec<EffectiveScope>, ScopeRejection> {
+    ensure_entities_usable(p)?;
+    Ok(expand_scopes(p, served))
+}
+
+fn ensure_entities_usable(p: &PrincipalFacts) -> Result<(), ScopeRejection> {
     for entity in p.entities() {
         if entity.blocked {
             return Err(ScopeRejection::Blocked(entity.scope.clone()));
@@ -86,9 +106,10 @@ pub fn admission_scopes(
             return Err(ScopeRejection::Expired(entity.scope.clone()));
         }
     }
-    if allowed_models(p).is_some_and(|allowed| !allowed.contains(&served)) {
-        return Err(ScopeRejection::ModelNotAllowed);
-    }
+    Ok(())
+}
+
+fn expand_scopes(p: &PrincipalFacts, served: ModelGroupId) -> Vec<EffectiveScope> {
     let resource = ResourceRef::ModelGroup(served);
     let mut scopes = Vec::new();
     for entity in p.entities() {
@@ -101,7 +122,7 @@ pub fn admission_scopes(
             ));
         }
     }
-    Ok(scopes)
+    scopes
 }
 
 /// The scopes one entity's `policy` contributes for `resource`: its own scope when the policy

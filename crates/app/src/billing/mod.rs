@@ -6,11 +6,14 @@
 
 pub mod lease;
 pub mod recovery;
+pub mod recovery_background;
 
 pub use lease::{
     ConfigError, LeaseKeeper, LeaseKeeperHandle, LeaseSettings, lease_renewal, validate,
 };
-pub use recovery::{RecoveryConfig, RecoveryLoop, worker_is_gone};
+pub use recovery::{
+    ExpiredOpHook, RecoveryConfig, RecoveryHookError, RecoveryLoop, worker_is_gone,
+};
 
 use std::collections::BTreeSet;
 

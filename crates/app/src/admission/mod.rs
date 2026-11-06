@@ -42,6 +42,7 @@ use litellm_domain::admission::priority::{
 };
 use litellm_domain::admission::scopes::{
     AllowedModels, EffectiveScope, EntityFacts, PrincipalFacts, ScopeRejection, admission_scopes,
+    owned_resource_scopes,
 };
 use litellm_domain::admission::tags::{TagCheck, check_request_tags};
 use litellm_domain::authz::{Action, Decision, Target, authorize};
@@ -93,6 +94,9 @@ pub struct AdmissionShape {
     pub counts_concurrency: bool,
     /// Creates billing operations (and so passes the backlog guard and the PTU share).
     pub billable: bool,
+    /// Whether the served model group must be allowed to the caller. A read of a resource the
+    /// caller owns is judged by ownership, not by the model it was made with.
+    pub checks_model_access: bool,
 }
 
 impl AdmissionShape {
@@ -103,6 +107,7 @@ impl AdmissionShape {
         counts_tpm: false,
         counts_concurrency: false,
         billable: false,
+        checks_model_access: true,
     };
     /// A model call (§4.2): every limit, a concurrency permit and its billing operations.
     pub const CALL: AdmissionShape = AdmissionShape {
@@ -110,6 +115,16 @@ impl AdmissionShape {
         counts_tpm: true,
         counts_concurrency: true,
         billable: true,
+        checks_model_access: true,
+    };
+    /// The read, delete and cancel of a stored resource (§8.15, §4.2 Resource shape): rpm only, no
+    /// operation, no model permission check.
+    pub const OWNED_READ: AdmissionShape = AdmissionShape {
+        counts_rpm: true,
+        counts_tpm: false,
+        counts_concurrency: false,
+        billable: false,
+        checks_model_access: false,
     };
 }
 
@@ -424,6 +439,20 @@ pub struct SettleRetry {
     pub ticket: Ticket,
     pub items: Vec<SettleItem>,
     pub error: BillingError,
+}
+
+/// The scopes of a request of `shape`: with the model permission check unless the shape is a read of
+/// an owned resource.
+fn scopes_of(
+    shape: AdmissionShape,
+    facts: &PrincipalFacts,
+    served: ModelGroupId,
+) -> Result<Vec<EffectiveScope>, ScopeRejection> {
+    if shape.checks_model_access {
+        admission_scopes(facts, served)
+    } else {
+        owned_resource_scopes(facts, served)
+    }
 }
 
 fn rejected(r: ScopeRejection) -> AdmissionFailure {
@@ -877,7 +906,7 @@ where
             .ok_or(AdmissionFailure::Forbidden)?;
         let team_scope = p.facts.team.scope.clone();
         let (mut facts, tags) = with_tags(&p.facts, org, team, &p.key_admission, &plan.tags)?;
-        admission_scopes(&facts, plan.served_group).map_err(rejected)?;
+        scopes_of(shape, &facts, plan.served_group).map_err(rejected)?;
         let key_sources = Some(p.key_admission.end_user_sources.as_slice());
         let end_user = match self
             .end_users
@@ -890,7 +919,7 @@ where
             }
             EndUserResolution::None => None,
         };
-        let scopes = admission_scopes(&facts, plan.served_group).map_err(rejected)?;
+        let scopes = scopes_of(shape, &facts, plan.served_group).map_err(rejected)?;
         if let Some(reason) = &plan.unboundable
             && scopes
                 .iter()

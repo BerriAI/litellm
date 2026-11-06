@@ -113,6 +113,7 @@ fn queued_row(l: &Ledger) -> NewResponseRow {
         depth: 0,
         protocol: ResponseProtocol::Responses,
         input_snapshot: vec![ItemHash::of(b"queued input")],
+        envelope: litellm_ports::responses::SealedBytes::new(b"queued".to_vec()),
         created_at: now(),
         expires_at: later(24),
     }
@@ -827,6 +828,38 @@ async fn conversation_record_commits_with_the_settlement() {
             .await
             .unwrap();
         assert!(repo.get_conversation("conv_tx").await.unwrap().is_some());
+        l.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn bind_response_marks_the_operations_and_identifies_the_in_flight_resource() {
+    bounded(async {
+        let (l, repo) = open("effects_bind_response").await;
+        let id = new_id();
+        let admitted = l
+            .repo
+            .admit(with_effects(
+                l.batch(vec![l.budget(ScopeKind::Team, monthly("10.00"))], "0.05"),
+                vec![AdmitEffect::BindResponse { id }],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(admitted.effects, vec![AdmitEffectResult::Bound]);
+        let bound = sqlx::query_scalar!(
+            r#"SELECT response_id AS "response_id!" FROM billing_operations WHERE id = $1"#,
+            litellm_infra_postgres::ids::to_uuid(admitted.ops[0].id.ulid())
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(bound, id.to_string());
+        let owner = repo.in_flight_owner(&id).await.unwrap().unwrap();
+        assert_eq!(owner.team, TeamId::new(l.tenant.team));
+        assert_eq!(owner.user, Some(UserId::new(l.tenant.user)));
+        assert!(repo.in_flight_owner(&new_id()).await.unwrap().is_none());
         l.close().await;
     })
     .await;

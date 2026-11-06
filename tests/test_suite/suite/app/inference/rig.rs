@@ -612,6 +612,13 @@ impl Rig {
                 counts: Arc::clone(&store_counts),
             }),
             cfg: ResponsesConfig::default(),
+            registry: litellm_app::responses::background::BackgroundRegistry::new(
+                ResponsesConfig::default().background.max_executions,
+            ),
+            wake: Arc::new(litellm_infra_redis::RedisEventWake::new(
+                connect(&health_redis).await,
+                KeySpace::new(health_redis.prefix()),
+            )),
         };
         let tokenizers: Tokenizers = BTreeMap::from([
             (
@@ -2254,6 +2261,8 @@ impl litellm_ports::provider::CompactProvider for StubResp {
 pub(in crate::app) struct StoreCounts {
     pub(in crate::app) gets: AtomicUsize,
     pub(in crate::app) loads: AtomicUsize,
+    /// The sizes of the event batches appended, in order.
+    pub(in crate::app) appended: Mutex<Vec<usize>>,
     pub(in crate::app) after_get: Mutex<Option<BoxFuture<'static, ()>>>,
 }
 
@@ -2366,5 +2375,76 @@ impl litellm_app::responses::ResponseStore for CountingStore {
         sealed: &'a litellm_ports::responses::SealedBytes,
     ) -> BoxFuture<'a, Result<Value, litellm_ports::responses::ResponseStoreError>> {
         self.inner.open_envelope(team, id, sealed)
+    }
+
+    fn in_flight_owner<'a>(
+        &'a self,
+        id: &'a litellm_domain::ids::ResponseId,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            Option<litellm_domain::responses::Owner>,
+            litellm_ports::responses::ResponseStoreError,
+        >,
+    > {
+        self.inner.in_flight_owner(id)
+    }
+
+    fn append_events<'a>(
+        &'a self,
+        team: litellm_domain::ids::TeamId,
+        id: &'a litellm_domain::ids::ResponseId,
+        events: &'a [litellm_app::responses::Event],
+        first_content: bool,
+    ) -> BoxFuture<'a, Result<u64, litellm_ports::responses::ResponseStoreError>> {
+        self.counts
+            .appended
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(events.len());
+        self.inner.append_events(team, id, events, first_content)
+    }
+
+    fn events_after<'a>(
+        &'a self,
+        team: litellm_domain::ids::TeamId,
+        id: &'a litellm_domain::ids::ResponseId,
+        after: Option<u64>,
+        limit: u32,
+    ) -> BoxFuture<
+        'a,
+        Result<Vec<litellm_app::responses::Event>, litellm_ports::responses::ResponseStoreError>,
+    > {
+        self.inner.events_after(team, id, after, limit)
+    }
+
+    fn request_cancel<'a>(
+        &'a self,
+        id: &'a litellm_domain::ids::ResponseId,
+    ) -> BoxFuture<'a, Result<bool, litellm_ports::responses::ResponseStoreError>> {
+        self.inner.request_cancel(id)
+    }
+
+    fn end_generation<'a>(
+        &'a self,
+        team: litellm_domain::ids::TeamId,
+        id: &'a litellm_domain::ids::ResponseId,
+        end: litellm_app::responses::Ending,
+    ) -> BoxFuture<'a, Result<bool, litellm_ports::responses::ResponseStoreError>> {
+        self.inner.end_generation(team, id, end)
+    }
+
+    fn cancel_overdue(
+        &self,
+        older_than: std::time::Duration,
+        limit: u32,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            Vec<litellm_ports::responses::ResponseRow>,
+            litellm_ports::responses::ResponseStoreError,
+        >,
+    > {
+        self.inner.cancel_overdue(older_than, limit)
     }
 }

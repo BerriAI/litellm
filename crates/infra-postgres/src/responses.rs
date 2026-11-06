@@ -10,16 +10,20 @@ use litellm_domain::ids::{
     ApiKeyId, CredentialId, DeploymentId, ModelGroupId, OrgId, ResponseId, ServiceAccountId,
     TeamId, UserId,
 };
+use litellm_domain::responses::background::is_generating;
 use litellm_domain::responses::{
     Access, ItemHash, Owner, ResponseProtocol, Viewer, can_access, effective_state,
 };
-use litellm_domain::state::response::ResponseState;
+use litellm_domain::state::response::{ResponseState, transition};
 use litellm_ports::billing::ParentSnapshot;
 use litellm_ports::jobs::LeaderLease;
 use litellm_ports::responses::{
-    ConversationRecord, ConversationRow, DeleteOutcome, NewResponseRow, PersistOutcome,
-    ResponseRecord, ResponseRepo, ResponseRow, ResponseStoreError, SealedBytes,
+    CANCEL_CHANNEL, CancelSubscription, ConversationRecord, ConversationRow, DeleteOutcome,
+    EventRow, GenerationEnd, NewResponseRow, PersistOutcome, ResponseRecord, ResponseRepo,
+    ResponseRow, ResponseStoreError, SealedBytes,
 };
+use litellm_util::secret::SecretValue;
+use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -175,10 +179,10 @@ pub(crate) async fn insert_queued(
     let done = sqlx::query!(
         "INSERT INTO responses (id, team_id, owner_user_id, owner_service_account_id, key_id, \
              model_group_id, previous_response_id, depth, protocol, background, status, \
-             input_snapshot, created_at, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, 'queued', $10, \
-             timestamptz 'epoch' + $11::bigint * interval '1 microsecond', \
-             timestamptz 'epoch' + $12::bigint * interval '1 microsecond') \
+             input_snapshot, response_envelope, created_at, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, 'queued', $10, $11, \
+             timestamptz 'epoch' + $12::bigint * interval '1 microsecond', \
+             timestamptz 'epoch' + $13::bigint * interval '1 microsecond') \
          ON CONFLICT (id) DO NOTHING",
         row.id.to_string(),
         to_uuid(row.team.ulid()),
@@ -190,6 +194,7 @@ pub(crate) async fn insert_queued(
         i32::try_from(row.depth).map_err(|_| db("depth is out of range"))?,
         row.protocol.name(),
         hashes_to_json(&row.input_snapshot)?,
+        row.envelope.as_slice(),
         ts_to_micros(row.created_at),
         ts_to_micros(row.expires_at)
     )
@@ -262,11 +267,19 @@ pub(crate) async fn persist_terminal_in(
     .execute(&mut *conn)
     .await
     .map_err(db)?;
-    Ok(if done.rows_affected() == 1 {
-        PersistOutcome::Saved
-    } else {
-        PersistOutcome::AlreadySaved
-    })
+    if done.rows_affected() != 1 {
+        return Ok(PersistOutcome::AlreadySaved);
+    }
+    if record.background {
+        sqlx::query!(
+            "DELETE FROM response_events WHERE response_id = $1",
+            record.id.to_string()
+        )
+        .execute(&mut *conn)
+        .await
+        .map_err(db)?;
+    }
+    Ok(PersistOutcome::Saved)
 }
 
 impl ResponseRepo for PgResponseRepo {
@@ -581,5 +594,259 @@ impl ResponseRepo for PgResponseRepo {
         .map_err(db)?;
         tx.commit().await.map_err(db)?;
         count(done.rows_affected())
+    }
+    async fn in_flight_owner(&self, id: &ResponseId) -> Result<Option<Owner>, ResponseStoreError> {
+        let found = sqlx::query!(
+            "SELECT o.team_id, t.org_id, k.owner_user_id, k.owner_service_account_id \
+               FROM billing_operations o \
+               JOIN teams t ON t.id = o.team_id \
+               JOIN api_keys k ON k.id = o.key_id \
+              WHERE o.response_id = $1 AND o.state IN ('reserved', 'dispatched') \
+              LIMIT 1",
+            id.to_string()
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(found.map(|r| {
+            owner_of(
+                r.org_id,
+                r.team_id,
+                r.owner_user_id,
+                r.owner_service_account_id,
+            )
+        }))
+    }
+
+    async fn append_events(
+        &self,
+        id: &ResponseId,
+        events: &[EventRow],
+        first_content: bool,
+    ) -> Result<u64, ResponseStoreError> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let seqs = events
+            .iter()
+            .map(|e| i64::try_from(e.seq).map_err(|_| db("event sequence is out of range")))
+            .collect::<Result<Vec<i64>, _>>()?;
+        let types: Vec<String> = events.iter().map(|e| e.event_type.clone()).collect();
+        let payloads: Vec<Vec<u8>> = events
+            .iter()
+            .map(|e| e.payload.as_slice().to_vec())
+            .collect();
+        let id = id.to_string();
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let generating = sqlx::query_scalar!(
+            "SELECT status FROM responses \
+              WHERE id = $1 AND status IN ('queued', 'in_progress') FOR SHARE",
+            id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        if generating.is_none() {
+            return Ok(0);
+        }
+        let written = sqlx::query!(
+            "INSERT INTO response_events (response_id, seq, event_type, payload_enc) \
+             SELECT $1, u.seq, u.event_type, u.payload \
+               FROM UNNEST($2::int8[], $3::text[], $4::bytea[]) AS u(seq, event_type, payload) \
+             ON CONFLICT (response_id, seq) DO NOTHING",
+            id,
+            &seqs,
+            &types,
+            &payloads
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        if first_content {
+            sqlx::query!(
+                "UPDATE responses SET status = 'in_progress', version = version + 1 \
+                  WHERE id = $1 AND status = 'queued'",
+                id
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(written.rows_affected())
+    }
+
+    async fn events_after(
+        &self,
+        id: &ResponseId,
+        after: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<EventRow>, ResponseStoreError> {
+        let after = after
+            .map(|seq| i64::try_from(seq).map_err(|_| db("event sequence is out of range")))
+            .transpose()?;
+        let rows = sqlx::query!(
+            "SELECT seq, event_type, payload_enc FROM response_events \
+              WHERE response_id = $1 AND ($2::int8 IS NULL OR seq > $2) \
+              ORDER BY seq LIMIT $3",
+            id.to_string(),
+            after,
+            i64::from(limit)
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(EventRow {
+                    seq: u64::try_from(r.seq).map_err(|_| corrupt("seq"))?,
+                    event_type: r.event_type,
+                    payload: SealedBytes::new(r.payload_enc),
+                })
+            })
+            .collect()
+    }
+
+    async fn request_cancel(&self, id: &ResponseId) -> Result<bool, ResponseStoreError> {
+        let id = id.to_string();
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let marked = sqlx::query!(
+            "UPDATE responses SET \
+                 version = version + CASE WHEN cancel_requested_at IS NULL THEN 1 ELSE 0 END, \
+                 cancel_requested_at = COALESCE(cancel_requested_at, now()) \
+              WHERE id = $1 AND background AND status IN ('queued', 'in_progress')",
+            id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        if marked.rows_affected() != 1 {
+            return Ok(false);
+        }
+        sqlx::query!("SELECT pg_notify($1, $2)", CANCEL_CHANNEL, id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(true)
+    }
+
+    async fn end_generation(
+        &self,
+        id: &ResponseId,
+        end: GenerationEnd,
+    ) -> Result<bool, ResponseStoreError> {
+        let id = id.to_string();
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let Some(found) = sqlx::query!(
+            "SELECT status, version FROM responses WHERE id = $1 FOR UPDATE",
+            id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?
+        else {
+            return Ok(false);
+        };
+        let stored = status_from_column(&found.status)?;
+        let stale = end
+            .expected_version
+            .is_some_and(|version| i64::try_from(version).ok() != Some(found.version));
+        let target = transition(stored, end.event)
+            .ok()
+            .filter(|state| is_generating(stored) && state.is_readable());
+        let (false, Some(target)) = (stale, target) else {
+            return Ok(false);
+        };
+        sqlx::query!(
+            "UPDATE responses SET status = $2, output_items = $3, response_envelope = $4, \
+                 version = version + 1 \
+              WHERE id = $1",
+            id,
+            target.name(),
+            hashes_to_json(&end.output_items)?,
+            end.envelope.as_slice()
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(true)
+    }
+
+    async fn cancel_overdue(
+        &self,
+        older_than: Duration,
+        limit: u32,
+    ) -> Result<Vec<ResponseRow>, ResponseStoreError> {
+        let ids = sqlx::query_scalar!(
+            "SELECT id FROM responses \
+              WHERE background AND status IN ('queued', 'in_progress') \
+                AND cancel_requested_at < now() - $1::bigint * interval '1 microsecond' \
+              ORDER BY cancel_requested_at, id LIMIT $2",
+            duration_to_micros(older_than).map_err(db)?,
+            i64::from(limit)
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        let mut rows = Vec::with_capacity(ids.len());
+        for raw in ids {
+            let id = response_id("id", &raw)?;
+            rows.extend(self.get(&id).await?);
+        }
+        Ok(rows)
+    }
+}
+
+/// A dedicated connection listening on [`CANCEL_CHANNEL`] (design §8.18.4.1). Like the
+/// configuration listener it needs a direct connection: `LISTEN` does not survive a transaction
+/// pooler.
+#[derive(Debug)]
+pub struct PgCancelSubscription {
+    listener: PgListener,
+}
+
+impl PgCancelSubscription {
+    /// Opens a direct connection named `application_name` and issues the `LISTEN` before
+    /// returning, so every cancel requested afterwards is delivered.
+    pub async fn connect(
+        url: &SecretValue,
+        application_name: &str,
+    ) -> Result<PgCancelSubscription, ResponseStoreError> {
+        let options = PgConnectOptions::from_str(url.expose())
+            .map_err(|_| db("the listen url is not a valid connection url"))?
+            .application_name(application_name);
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .min_connections(0)
+            .connect_lazy_with(options);
+        let mut listener = PgListener::connect_with(&pool).await.map_err(db)?;
+        listener.listen(CANCEL_CHANNEL).await.map_err(db)?;
+        Ok(PgCancelSubscription { listener })
+    }
+}
+
+impl CancelSubscription for PgCancelSubscription {
+    async fn next(&mut self) -> Option<ResponseId> {
+        loop {
+            match self.listener.try_recv().await {
+                Ok(Some(notification)) => match ResponseId::from_str(notification.payload()) {
+                    Ok(id) => return Some(id),
+                    Err(_) => tracing::warn!(
+                        event = "cancel_notification_unreadable",
+                        payload_len = notification.payload().len()
+                    ),
+                },
+                Ok(None) => {
+                    tracing::warn!(event = "cancel_listener_connection_lost");
+                    return None;
+                }
+                Err(error) => {
+                    tracing::warn!(event = "cancel_listener_failed", %error);
+                    return None;
+                }
+            }
+        }
     }
 }
