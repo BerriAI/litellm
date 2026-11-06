@@ -11,12 +11,18 @@
 //! `serde_json::Value` alike.
 
 pub mod a2a;
+pub mod assistants;
 pub mod audio;
+pub mod batches;
 pub mod chat;
 mod common;
 pub mod completions;
+pub mod containers;
 pub mod embeddings;
+pub mod evals;
 mod extra;
+pub mod files;
+pub mod fine_tuning;
 pub mod generate_content;
 pub mod images;
 pub mod interactions;
@@ -25,11 +31,15 @@ pub mod models;
 pub mod moderations;
 mod nullable;
 pub mod ocr;
+pub mod realtime;
 pub mod rerank;
 pub mod responses;
+pub mod skills;
 pub mod sse;
 pub mod utils;
+pub mod vector_stores;
+pub mod video;
 
-pub use common::{CitationsConfig, ContentSource};
+pub use common::{CitationsConfig, ContentSource, ListParams, Page};
 pub use extra::Extra;
 pub use nullable::Nullable;
