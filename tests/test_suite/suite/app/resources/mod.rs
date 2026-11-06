@@ -12,6 +12,7 @@ mod reconcile;
 mod rewrite;
 mod router_filter;
 mod service;
+mod vector_stores;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};

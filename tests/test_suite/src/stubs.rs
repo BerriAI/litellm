@@ -952,6 +952,14 @@ impl VectorStoresProvider for StubRefusing {
     ) -> ProviderFuture<'a, DeleteOutcome> {
         refuse!()
     }
+
+    fn search_on<'a>(
+        &'a self,
+        _: &'a ProviderResourceRef,
+        _: Call<'a, vector_stores::SearchRequest>,
+    ) -> UnaryResult<'a, vector_stores::SearchResponse> {
+        refuse!()
+    }
 }
 
 impl SkillsProvider for StubRefusing {

@@ -1075,6 +1075,13 @@ pub trait VectorStoresProvider: Provider {
         store: &'a ProviderResourceRef,
         file: &'a ProviderResourceRef,
     ) -> ProviderFuture<'a, DeleteOutcome>;
+
+    /// The query travels in the request body; only the store reference is part of the path.
+    fn search_on<'a>(
+        &'a self,
+        store: &'a ProviderResourceRef,
+        call: Call<'a, vector_stores::SearchRequest>,
+    ) -> UnaryResult<'a, vector_stores::SearchResponse>;
 }
 
 pub trait SkillsProvider: Provider {
