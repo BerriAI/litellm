@@ -6,18 +6,25 @@
 //! repository's state, arithmetic and control flow; it imitates no provider's bytes. The real
 //! upstream is the live case `e2e::p4_responses_live`.
 
+mod cleanup;
+mod compact;
 mod continuation;
+mod conversation;
 mod create;
+mod read;
 
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
 use litellm_app::admin::keys::OwnerRef;
-use litellm_app::auth::Credentials;
+use litellm_app::auth::{Credentials, Principal};
 use litellm_app::error::AppError;
+use litellm_app::identity::api_auth::ApiAuthentication;
 use litellm_app::inference::{CallResponse, ClientStream, ResponseBody, ResponsesEndpoint};
+use litellm_app::responses::read::ResponsesRead;
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::authz::Role;
 use litellm_domain::ids::{DeploymentId, ModelGroupId, ResponseId};
@@ -29,7 +36,7 @@ use litellm_test_suite::tenant::GroupPolicy;
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 
-use super::inference::rig::{Rig, STUB_RESPONSES, Scripted, closed_base};
+use super::inference::rig::{Api, Rig, STUB_RESPONSES, Scripted, closed_base};
 use super::keys::{body, request};
 use crate::app::admission::e2e::Setup;
 
@@ -196,7 +203,7 @@ pub(super) async fn seed(w: &World, id: ResponseId, state: ResponseState, depth:
 }
 
 /// A key of another member of the caller's team.
-pub(super) async fn member_key(rig: &Rig, email: &str) -> SecretValue {
+pub(crate) async fn member_key(rig: &Rig, email: &str) -> SecretValue {
     let fx = &rig.stack.fx;
     let user = fx.h.user(email, None).await;
     let actor = fx.h.member(user, fx.org, Some(fx.team), Role::Member).await;
@@ -213,7 +220,7 @@ pub(super) async fn member_key(rig: &Rig, email: &str) -> SecretValue {
 }
 
 /// A key of a member of another team of the caller's organization.
-pub(super) async fn other_team_key(rig: &mut Rig, name: &str) -> SecretValue {
+pub(crate) async fn other_team_key(rig: &mut Rig, name: &str) -> SecretValue {
     let secret = {
         let fx = &rig.stack.fx;
         let team = fx.h.team(fx.org, name).await;
@@ -305,4 +312,110 @@ pub(super) fn id_of_event(frame: &str) -> ResponseId {
             .expect("the event names a response"),
     )
     .expect("the event carries a gateway id")
+}
+
+/// A world whose one deployment declares `params`.
+pub(super) async fn world_declaring(
+    case: &str,
+    params: &litellm_domain::router::policy::DeploymentParams,
+) -> World {
+    let mut rig = Rig::open_full(case, Setup::default(), false, Vec::new()).await;
+    let group = rig
+        .group(MODEL, ModelGroupKind::Exact, GroupPolicy::default())
+        .await;
+    let deployment = rig
+        .deployment_with(group, STUB_RESPONSES, closed_base(), PRICED_MODEL, params)
+        .await;
+    rig.publish().await;
+    World {
+        rig,
+        group,
+        deployment,
+    }
+}
+
+/// The caller `secret` authenticates as.
+pub(super) async fn principal(rig: &Rig, secret: &SecretValue) -> Arc<Principal> {
+    let inbound = rig.inbound(json!({}), &[]);
+    rig.svc
+        .auth
+        .authenticate_inference(Some(&Credentials::Bearer(secret.clone())), &inbound.ctx)
+        .await
+        .expect("the key authenticates")
+}
+
+pub(super) fn reader(rig: &Rig) -> ResponsesRead<Api> {
+    ResponsesRead::new(Arc::clone(&rig.svc))
+}
+
+/// A background resource that is still generating, owned by the fixture's key owner, whose frozen
+/// input is `inputs` (one user message each).
+pub(super) async fn insert_generating(w: &World, id: ResponseId, status: &str, inputs: &[&str]) {
+    let fx = &w.rig.stack.fx;
+    let items: Vec<litellm_protocol::responses::Item> = inputs
+        .iter()
+        .map(|text| serde_json::from_value(json!({"role": "user", "content": text})).unwrap())
+        .collect();
+    let hashes = w
+        .rig
+        .svc
+        .responses
+        .store
+        .put_items(fx.team, &items)
+        .await
+        .unwrap();
+    sqlx::query!(
+        "INSERT INTO responses (id, team_id, owner_user_id, key_id, model_group_id, protocol, \
+             background, status, input_snapshot, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, 'responses', true, $6, $7, now() + interval '1 hour')",
+        id.to_string(),
+        litellm_infra_postgres::ids::to_uuid(fx.team.ulid()),
+        litellm_infra_postgres::ids::to_uuid(fx.owner.ulid()),
+        litellm_infra_postgres::ids::to_uuid(w.rig.stack.key.key.ulid()),
+        litellm_infra_postgres::ids::to_uuid(w.group.ulid()),
+        status,
+        serde_json::to_value(&hashes).unwrap()
+    )
+    .execute(&w.rig.stack.fx.h.pool)
+    .await
+    .unwrap();
+}
+
+/// Moves the expiry of a stored resource into the past.
+pub(super) async fn expire(rig: &Rig, id: &ResponseId) {
+    sqlx::query!(
+        "UPDATE responses SET expires_at = now() - interval '1 hour' WHERE id = $1",
+        id.to_string()
+    )
+    .execute(&rig.stack.fx.h.pool)
+    .await
+    .unwrap();
+}
+
+/// A world whose team may make `rpm` requests a minute.
+pub(super) async fn world_limited(case: &str, rpm: u64) -> World {
+    let setup = Setup {
+        team_policy: Some(crate::app::admission::e2e::policy(
+            None,
+            Some(crate::app::admission::e2e::rates(
+                Some(rpm),
+                Some(100_000),
+                Some(5),
+            )),
+        )),
+        ..Setup::default()
+    };
+    let mut rig = Rig::open_full(case, setup, false, Vec::new()).await;
+    let group = rig
+        .group(MODEL, ModelGroupKind::Exact, GroupPolicy::default())
+        .await;
+    let deployment = rig
+        .deployment(group, STUB_RESPONSES, closed_base(), PRICED_MODEL)
+        .await;
+    rig.publish().await;
+    World {
+        rig,
+        group,
+        deployment,
+    }
 }

@@ -100,6 +100,12 @@ pub const RESERVED_CODES: &[&str] = &[
     "previous_response_not_found",
     "previous_response_not_completed",
     "invalid_plan",
+    "not_found",
+    "resource_not_ready",
+    "job_not_cancellable",
+    "background_requires_store",
+    "unsupported_file_type",
+    "conversation_not_supported",
 ];
 
 /// The error dialect of the endpoint that was called.
@@ -189,6 +195,16 @@ pub fn status_and_code(error: &AppError) -> (StatusCode, &'static str) {
         AppError::InvalidRequest { .. } => (StatusCode::BAD_REQUEST, "invalid_request"),
         AppError::Admission(failure) => (admission_status(failure), failure.code()),
         AppError::ModelNotFound => (StatusCode::NOT_FOUND, "model_not_found"),
+        AppError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+        AppError::ResourceNotReady => (StatusCode::CONFLICT, "resource_not_ready"),
+        AppError::JobNotCancellable => (StatusCode::CONFLICT, "job_not_cancellable"),
+        AppError::BackgroundRequiresStore => (StatusCode::BAD_REQUEST, "background_requires_store"),
+        AppError::UnsupportedMediaType => {
+            (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_file_type")
+        }
+        AppError::ConversationNotSupported => {
+            (StatusCode::BAD_REQUEST, "conversation_not_supported")
+        }
         AppError::ModelUnavailable { .. } => (StatusCode::SERVICE_UNAVAILABLE, "model_unavailable"),
         AppError::Routing(e) => routing(e),
         AppError::Upstream(e) => upstream(e.class),
@@ -370,6 +386,12 @@ fn message(error: &AppError) -> String {
         AppError::Control(_)
         | AppError::Admission(_)
         | AppError::ModelNotFound
+        | AppError::NotFound
+        | AppError::ResourceNotReady
+        | AppError::JobNotCancellable
+        | AppError::BackgroundRequiresStore
+        | AppError::UnsupportedMediaType
+        | AppError::ConversationNotSupported
         | AppError::Routing(_)
         | AppError::PluginAborted
         | AppError::SettlementUnavailable

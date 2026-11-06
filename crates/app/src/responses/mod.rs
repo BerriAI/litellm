@@ -2,15 +2,19 @@
 //! pipeline reads parents and writes resources through, over the team-scoped item repository and
 //! the team data key. Item bodies and envelopes are sealed here; the repository only sees bytes.
 
+pub mod cleanup;
 pub mod expand;
+pub mod read;
 
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use jiff::SignedDuration;
+use jiff::{SignedDuration, Timestamp};
 use litellm_domain::ids::{ResponseId, TeamId};
-use litellm_domain::responses::ItemHash;
-use litellm_ports::responses::{ResponseRepo, ResponseRow, ResponseStoreError, SealedBytes};
+use litellm_domain::responses::{ItemHash, Viewer};
+use litellm_ports::responses::{
+    ConversationRow, DeleteOutcome, ResponseRepo, ResponseRow, ResponseStoreError, SealedBytes,
+};
 use litellm_ports::secrets::{Envelope, TeamDekRepo};
 use litellm_protocol::responses::Item;
 use serde_json::Value;
@@ -56,6 +60,21 @@ pub trait ResponseStore: Send + Sync {
         &'a self,
         id: &'a ResponseId,
     ) -> BoxFuture<'a, Result<Option<ResponseRow>, ResponseStoreError>>;
+
+    /// Soft-deletes the stored terminal resource `id` for `viewer`; `NotFound` for every case the
+    /// viewer must not tell apart.
+    fn delete<'a>(
+        &'a self,
+        id: &'a ResponseId,
+        viewer: &'a Viewer,
+        now: Timestamp,
+    ) -> BoxFuture<'a, Result<DeleteOutcome, ResponseStoreError>>;
+
+    /// The provider-stored conversation `id` as first used, `None` when it was never seen.
+    fn conversation<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ConversationRow>, ResponseStoreError>>;
 
     /// The items of `hashes` in the order given, one query.
     fn load_items<'a>(
@@ -120,6 +139,22 @@ impl<R: ResponseRepo, E: Envelope, D: TeamDekRepo> ResponseStore for StoredRespo
         id: &'a ResponseId,
     ) -> BoxFuture<'a, Result<Option<ResponseRow>, ResponseStoreError>> {
         Box::pin(self.repo.get(id))
+    }
+
+    fn delete<'a>(
+        &'a self,
+        id: &'a ResponseId,
+        viewer: &'a Viewer,
+        now: Timestamp,
+    ) -> BoxFuture<'a, Result<DeleteOutcome, ResponseStoreError>> {
+        Box::pin(self.repo.soft_delete(id, viewer, now))
+    }
+
+    fn conversation<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ConversationRow>, ResponseStoreError>> {
+        Box::pin(self.repo.get_conversation(id))
     }
 
     fn load_items<'a>(
@@ -207,6 +242,10 @@ pub fn store_error(error: ResponseStoreError) -> AppError {
         ResponseStoreError::Db(detail) => {
             tracing::error!(event = "response_store_unavailable", %detail);
             AppError::Admission(AdmissionFailure::PersistenceUnavailable)
+        }
+        ResponseStoreError::Fenced(fenced) => {
+            tracing::error!(event = "response_store_fenced", %fenced);
+            AppError::Internal("a fenced sweep ran on a request path")
         }
         ResponseStoreError::ItemMissing(hash) => {
             tracing::error!(event = "response_item_missing", %hash);

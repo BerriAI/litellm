@@ -14,7 +14,9 @@ use sqlx::{PgPool, Postgres, Transaction};
 
 use super::{Statements, persistence};
 use crate::ids::to_uuid;
-use crate::responses::{ParentLock, insert_queued, lock_parent, persist_terminal_in};
+use crate::responses::{
+    ParentLock, insert_queued, lock_parent, persist_terminal_in, record_conversation_in,
+};
 use litellm_domain::ids::OperationId;
 
 /// Runs the admission effects in order; the results are in the same order.
@@ -60,6 +62,12 @@ pub(super) async fn settle_effects(
     for effect in effects {
         match effect {
             SettleEffect::SaveResponse { op, record } => save_response(tx, *op, record, n).await?,
+            SettleEffect::RecordConversation(record) => {
+                n.sent();
+                record_conversation_in(tx, record)
+                    .await
+                    .map_err(persistence)?;
+            }
         }
     }
     Ok(())

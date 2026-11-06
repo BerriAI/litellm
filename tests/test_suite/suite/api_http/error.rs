@@ -603,6 +603,48 @@ fn other_rows() -> Vec<Row> {
             "rate_limit_error",
         ),
         row(
+            AppError::NotFound,
+            404,
+            "not_found",
+            "not_found_error",
+            "not_found_error",
+        ),
+        row(
+            AppError::ResourceNotReady,
+            409,
+            "resource_not_ready",
+            "conflict",
+            "invalid_request_error",
+        ),
+        row(
+            AppError::JobNotCancellable,
+            409,
+            "job_not_cancellable",
+            "conflict",
+            "invalid_request_error",
+        ),
+        row(
+            AppError::BackgroundRequiresStore,
+            400,
+            "background_requires_store",
+            "invalid_request_error",
+            "invalid_request_error",
+        ),
+        row(
+            AppError::UnsupportedMediaType,
+            415,
+            "unsupported_file_type",
+            "invalid_request_error",
+            "invalid_request_error",
+        ),
+        row(
+            AppError::ConversationNotSupported,
+            400,
+            "conversation_not_supported",
+            "invalid_request_error",
+            "invalid_request_error",
+        ),
+        row(
             AppError::LimiterUnavailable,
             503,
             "rate_limiter_unavailable",
@@ -695,6 +737,12 @@ fn variants_are_enumerated(e: &AppError) {
         },
         AppError::InvalidRequest { .. }
         | AppError::ModelNotFound
+        | AppError::NotFound
+        | AppError::ResourceNotReady
+        | AppError::JobNotCancellable
+        | AppError::BackgroundRequiresStore
+        | AppError::UnsupportedMediaType
+        | AppError::ConversationNotSupported
         | AppError::ModelUnavailable { .. }
         | AppError::PluginAborted
         | AppError::SettlementUnavailable
@@ -1108,5 +1156,54 @@ fn previous_response_errors_name_their_param_and_never_the_cause() {
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["error"]["code"], code);
         assert_eq!(body["error"]["param"], "previous_response_id");
+    }
+}
+
+#[test]
+fn p4_error_mappings_match_6_5_table() {
+    let table = [
+        (
+            AppError::ResourceNotReady,
+            409,
+            "resource_not_ready",
+            "conflict",
+        ),
+        (
+            AppError::JobNotCancellable,
+            409,
+            "job_not_cancellable",
+            "conflict",
+        ),
+        (
+            AppError::BackgroundRequiresStore,
+            400,
+            "background_requires_store",
+            "invalid_request_error",
+        ),
+        (
+            AppError::UnsupportedMediaType,
+            415,
+            "unsupported_file_type",
+            "invalid_request_error",
+        ),
+        (AppError::NotFound, 404, "not_found", "not_found_error"),
+        (
+            AppError::ConversationNotSupported,
+            400,
+            "conversation_not_supported",
+            "invalid_request_error",
+        ),
+    ];
+    for (error, status, code, openai) in table {
+        let (got, got_code) = status_and_code(&error);
+        assert_eq!((got.as_u16(), got_code), (status, code), "{error:?}");
+        assert!(
+            RESERVED_CODES.contains(&code),
+            "{code} can be posed as by a plugin"
+        );
+        let (_, _, body) = render(&error, ErrorProtocol::OpenAi);
+        let body = json(&body);
+        assert_eq!(body["error"]["type"], openai, "{error:?}");
+        assert_eq!(body["error"]["code"], code, "{error:?}");
     }
 }

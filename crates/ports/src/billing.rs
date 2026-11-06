@@ -27,7 +27,7 @@ use litellm_domain::responses::Viewer;
 use litellm_domain::usage::detail::UsageDetail;
 
 use crate::jobs::{JobError, LeaderLease};
-use crate::responses::{NewResponseRow, ResponseRecord};
+use crate::responses::{ConversationRecord, NewResponseRow, ResponseRecord};
 
 /// The idempotency key of one operation: `(request_id, attempt_index, part_index, slot)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -141,6 +141,9 @@ pub enum SettleEffect {
         op: OperationId,
         record: Box<ResponseRecord>,
     },
+    /// Records which credential first served a provider-stored conversation; idempotent, an
+    /// existing record is never changed.
+    RecordConversation(Box<ConversationRecord>),
 }
 
 /// All operations of one request admitted in one transaction (§8.18.1).

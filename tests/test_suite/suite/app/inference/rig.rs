@@ -2010,7 +2010,7 @@ impl litellm_ports::provider::CountTokensProvider for StubCount {
 }
 
 /// The provider id of [`StubResp`].
-pub(in crate::app) const STUB_RESPONSES: &str = "stubresponses";
+pub(crate) const STUB_RESPONSES: &str = "stubresponses";
 
 /// A typed `ResponsesProvider` injected through the port (same D2 exception as [`StubChat`]): it
 /// answers with the responses and stream events a test scripts, only to drive the repository's
@@ -2031,6 +2031,8 @@ pub(in crate::app) struct StubResp {
     pub(in crate::app) release: tokio::sync::Notify,
     /// Report an estimated usage instead of the upstream's own figures.
     pub(in crate::app) estimated: AtomicBool,
+    /// The compaction requests the stub served.
+    pub(in crate::app) compacted: Mutex<Vec<litellm_protocol::responses::CompactRequest>>,
 }
 
 impl Default for StubResp {
@@ -2040,6 +2042,7 @@ impl Default for StubResp {
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
             estimated: AtomicBool::new(false),
+            compacted: Mutex::new(Vec::new()),
             calls: AtomicUsize::new(0),
             seen: Mutex::new(Vec::new()),
             usage: litellm_domain::usage::Usage {
@@ -2097,7 +2100,10 @@ impl StubResp {
             embeddings: None,
             count_tokens: None,
             models: None,
-            families: litellm_ports::provider::FamilyPorts::default(),
+            families: litellm_ports::provider::FamilyPorts {
+                compact: Some(Arc::clone(self) as Arc<dyn litellm_ports::provider::CompactProvider>),
+                ..litellm_ports::provider::FamilyPorts::default()
+            },
             bound: Arc::clone(self) as Arc<dyn litellm_ports::provider::CostBoundProvider>,
         }
     }
@@ -2215,6 +2221,33 @@ impl litellm_ports::provider::ResponsesProvider for StubResp {
     }
 }
 
+impl litellm_ports::provider::CompactProvider for StubResp {
+    fn compact<'a>(
+        &'a self,
+        call: litellm_ports::provider::Call<'a, litellm_protocol::responses::CompactRequest>,
+    ) -> litellm_ports::provider::UnaryResult<'a, litellm_protocol::responses::CompactResponse>
+    {
+        self.compacted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(call.request.clone());
+        let usage = self.usage.clone();
+        Box::pin(async move {
+            let response = serde_json::from_value(json!({
+                "id": "resp_compact_upstream", "object": "response.compaction",
+                "created_at": 1,
+                "output": [{
+                    "type": "message", "id": "msg_c", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": "compacted", "annotations": []}],
+                }],
+                "usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30},
+            }))
+            .map_err(|_| stub_failure())?;
+            Ok((response, usage))
+        })
+    }
+}
+
 /// How often the pipeline used the Responses store, and a one-shot step to run right after the
 /// next parent read (a delete landing between the read and the admission).
 #[derive(Default)]
@@ -2255,6 +2288,34 @@ impl litellm_app::responses::ResponseStore for CountingStore {
             }
             found
         })
+    }
+
+    fn delete<'a>(
+        &'a self,
+        id: &'a litellm_domain::ids::ResponseId,
+        viewer: &'a litellm_domain::responses::Viewer,
+        now: jiff::Timestamp,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            litellm_ports::responses::DeleteOutcome,
+            litellm_ports::responses::ResponseStoreError,
+        >,
+    > {
+        self.inner.delete(id, viewer, now)
+    }
+
+    fn conversation<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            Option<litellm_ports::responses::ConversationRow>,
+            litellm_ports::responses::ResponseStoreError,
+        >,
+    > {
+        self.inner.conversation(id)
     }
 
     fn load_items<'a>(

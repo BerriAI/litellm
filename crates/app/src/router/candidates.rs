@@ -21,8 +21,8 @@ use litellm_ports::provider::{
 use rust_decimal::Decimal;
 use url::Url;
 
-use super::RouteRequest;
 use super::load::LocalStats;
+use super::{DeploymentNeeds, RouteRequest};
 use crate::auth::Principal;
 use crate::bridge::{Bridge, select_target};
 use crate::config::Snapshot;
@@ -166,7 +166,8 @@ fn candidate<'a>(
         enabled: row.enabled,
         health: Admission::Admit,
         capacity_ok: true,
-        protocols_reachable: target.is_some(),
+        protocols_reachable: target.is_some()
+            && meets(req.controls.needs, row, providers, target.as_ref()),
         tags: row.tags.clone(),
         region: row.region.clone(),
         context_window: entry.and_then(|entry| entry.capabilities.max_input_tokens),
@@ -243,4 +244,21 @@ fn unit_cost(entry: &CatalogEntry) -> Option<Decimal> {
             .unwrap_or_default()
             .checked_add(output.unwrap_or_default()),
     }
+}
+
+/// Whether the deployment declares what the request needs of it. Compact is served only over
+/// the native protocol: a bridge would not carry the compaction call.
+fn meets(
+    needs: DeploymentNeeds,
+    row: &DeploymentRow,
+    providers: &ProviderRegistry,
+    target: Option<&(Protocol, Option<Bridge>)>,
+) -> bool {
+    let compact = !needs.compact
+        || (row.params.compact
+            && target.is_some_and(|(_, bridge)| bridge.is_none())
+            && providers
+                .get(&ProviderId(row.provider.clone()))
+                .is_some_and(|ports| ports.families.compact.is_some()));
+    compact && (!needs.conversation_store || row.params.conversation_store)
 }

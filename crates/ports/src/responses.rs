@@ -10,10 +10,13 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use litellm_domain::ids::{
-    ApiKeyId, DeploymentId, ModelGroupId, ResponseId, ServiceAccountId, TeamId, UserId,
+    ApiKeyId, CredentialId, DeploymentId, ModelGroupId, ResponseId, ServiceAccountId, TeamId,
+    UserId,
 };
 use litellm_domain::responses::{ItemHash, Owner, ResponseProtocol, Viewer};
 use litellm_domain::state::response::ResponseState;
+
+use crate::jobs::{JobError, LeaderLease};
 
 /// Ciphertext produced by the application layer. `Debug` shows the length only.
 #[derive(Clone, PartialEq, Eq)]
@@ -106,6 +109,24 @@ pub struct ResponseRow {
     pub version: u64,
 }
 
+/// A provider-stored conversation the gateway has seen: who first used it and through which
+/// credential, so later requests for it stay in that credential's continuity domain (§8.18.4.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConversationRow {
+    pub owner: Owner,
+    pub credential: CredentialId,
+}
+
+/// The first use of a conversation, as the settlement transaction records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationRecord {
+    pub id: String,
+    pub team: TeamId,
+    pub user: Option<UserId>,
+    pub service_account: Option<ServiceAccountId>,
+    pub credential: CredentialId,
+}
+
 /// What [`ResponseRepo::persist_terminal`] did with the record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PersistOutcome {
@@ -132,6 +153,9 @@ pub enum ResponseStoreError {
     ItemMissing(ItemHash),
     #[error("stored response data is unreadable: {0}")]
     Corrupt(String),
+    /// A sweep ran under a stale leader epoch and wrote nothing.
+    #[error("{0}")]
+    Fenced(JobError),
 }
 
 pub trait ResponseRepo: Send + Sync {
@@ -172,9 +196,17 @@ pub trait ResponseRepo: Send + Sync {
         now: Timestamp,
     ) -> impl Future<Output = Result<DeleteOutcome, ResponseStoreError>> + Send;
 
-    /// Removes up to `batch` terminal rows that are deleted or past `expires_at`; returns the count.
+    /// The conversation `id` as first used, `None` when the gateway has not seen it.
+    fn get_conversation(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<ConversationRow>, ResponseStoreError>> + Send;
+
+    /// Removes up to `batch` terminal rows that are deleted or past `expires_at`; returns the
+    /// count. Fenced by `lease`: a deposed leader writes nothing.
     fn sweep_expired(
         &self,
+        lease: &LeaderLease,
         batch: usize,
         now: Timestamp,
     ) -> impl Future<Output = Result<usize, ResponseStoreError>> + Send;
@@ -183,6 +215,7 @@ pub trait ResponseRepo: Send + Sync {
     /// that no live (undeleted, unexpired) response of the team references; returns the count.
     fn sweep_items(
         &self,
+        lease: &LeaderLease,
         batch: usize,
         grace: Duration,
         now: Timestamp,
@@ -191,6 +224,7 @@ pub trait ResponseRepo: Send + Sync {
     /// Removes up to `batch` residual events of responses in a stored terminal state.
     fn delete_terminal_events(
         &self,
+        lease: &LeaderLease,
         batch: usize,
     ) -> impl Future<Output = Result<usize, ResponseStoreError>> + Send;
 }

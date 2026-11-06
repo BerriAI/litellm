@@ -7,21 +7,24 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use litellm_domain::ids::{
-    ApiKeyId, DeploymentId, ModelGroupId, OrgId, ResponseId, ServiceAccountId, TeamId, UserId,
+    ApiKeyId, CredentialId, DeploymentId, ModelGroupId, OrgId, ResponseId, ServiceAccountId,
+    TeamId, UserId,
 };
 use litellm_domain::responses::{
     Access, ItemHash, Owner, ResponseProtocol, Viewer, can_access, effective_state,
 };
 use litellm_domain::state::response::ResponseState;
 use litellm_ports::billing::ParentSnapshot;
+use litellm_ports::jobs::LeaderLease;
 use litellm_ports::responses::{
-    DeleteOutcome, NewResponseRow, PersistOutcome, ResponseRecord, ResponseRepo, ResponseRow,
-    ResponseStoreError, SealedBytes,
+    ConversationRecord, ConversationRow, DeleteOutcome, NewResponseRow, PersistOutcome,
+    ResponseRecord, ResponseRepo, ResponseRow, ResponseStoreError, SealedBytes,
 };
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros, ts_to_micros};
+use crate::jobs::fence;
 use crate::pools::PgPools;
 
 const STORED_STATES: [ResponseState; 6] = [
@@ -196,6 +199,27 @@ pub(crate) async fn insert_queued(
     Ok(done.rows_affected() == 1)
 }
 
+/// Records the first use of a conversation on `conn`; an existing record is kept.
+pub(crate) async fn record_conversation_in(
+    conn: &mut PgConnection,
+    record: &ConversationRecord,
+) -> Result<(), ResponseStoreError> {
+    sqlx::query!(
+        "INSERT INTO provider_conversations (conversation_id, team_id, owner_user_id, \
+             owner_service_account_id, credential_id) \
+         VALUES ($1, $2, $3, $4, $5) ON CONFLICT (conversation_id) DO NOTHING",
+        record.id,
+        to_uuid(record.team.ulid()),
+        record.user.map(|u| to_uuid(u.ulid())),
+        record.service_account.map(|u| to_uuid(u.ulid())),
+        to_uuid(record.credential.ulid())
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
 /// Writes a terminal state on `conn` (see [`ResponseRepo::persist_terminal`]).
 pub(crate) async fn persist_terminal_in(
     conn: &mut PgConnection,
@@ -256,18 +280,27 @@ impl ResponseRepo for PgResponseRepo {
         }
         let hashes: Vec<Vec<u8>> = items.iter().map(|(h, _)| h.as_bytes().to_vec()).collect();
         let bodies: Vec<Vec<u8>> = items.iter().map(|(_, b)| b.as_slice().to_vec()).collect();
-        let done = sqlx::query!(
-            "INSERT INTO response_items (team_id, content_hash, body_enc) \
-             SELECT $1, u.h, u.b FROM UNNEST($2::bytea[], $3::bytea[]) AS u(h, b) \
-             ON CONFLICT DO NOTHING",
-            to_uuid(team.ulid()),
+        let team = to_uuid(team.ulid());
+        let inserted = sqlx::query_scalar!(
+            r#"WITH wanted AS (
+                   SELECT DISTINCT ON (u.h) u.h, u.b
+                     FROM UNNEST($2::bytea[], $3::bytea[]) AS u(h, b)),
+               touched AS (
+                   UPDATE response_items i SET created_at = now()
+                     FROM wanted w WHERE i.team_id = $1 AND i.content_hash = w.h
+                   RETURNING 1),
+               inserted AS (
+                   INSERT INTO response_items (team_id, content_hash, body_enc)
+                   SELECT $1, w.h, w.b FROM wanted w ON CONFLICT DO NOTHING RETURNING 1)
+               SELECT count(*) AS "inserted!" FROM inserted"#,
+            team,
             &hashes,
             &bodies
         )
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(db)?;
-        Ok(done.rows_affected())
+        u64::try_from(inserted).map_err(|_| db("row count is out of range"))
     }
 
     async fn load_items(
@@ -431,11 +464,41 @@ impl ResponseRepo for PgResponseRepo {
         Ok(DeleteOutcome::Deleted)
     }
 
+    async fn get_conversation(
+        &self,
+        id: &str,
+    ) -> Result<Option<ConversationRow>, ResponseStoreError> {
+        let row = sqlx::query!(
+            "SELECT c.team_id, t.org_id, c.owner_user_id, c.owner_service_account_id, \
+                    c.credential_id \
+               FROM provider_conversations c JOIN teams t ON t.id = c.team_id \
+              WHERE c.conversation_id = $1",
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(row.map(|r| ConversationRow {
+            owner: owner_of(
+                r.org_id,
+                r.team_id,
+                r.owner_user_id,
+                r.owner_service_account_id,
+            ),
+            credential: CredentialId::new(from_uuid(r.credential_id)),
+        }))
+    }
+
     async fn sweep_expired(
         &self,
+        lease: &LeaderLease,
         batch: usize,
         now: Timestamp,
     ) -> Result<usize, ResponseStoreError> {
+        let mut tx = self.jobs.begin().await.map_err(db)?;
+        fence(&mut tx, lease)
+            .await
+            .map_err(ResponseStoreError::Fenced)?;
         let done = sqlx::query!(
             "WITH doomed AS ( \
                  SELECT id FROM responses \
@@ -447,18 +510,24 @@ impl ResponseRepo for PgResponseRepo {
             limit(batch)?,
             ts_to_micros(now)
         )
-        .execute(&self.jobs)
+        .execute(&mut *tx)
         .await
         .map_err(db)?;
+        tx.commit().await.map_err(db)?;
         count(done.rows_affected())
     }
 
     async fn sweep_items(
         &self,
+        lease: &LeaderLease,
         batch: usize,
         grace: Duration,
         now: Timestamp,
     ) -> Result<usize, ResponseStoreError> {
+        let mut tx = self.jobs.begin().await.map_err(db)?;
+        fence(&mut tx, lease)
+            .await
+            .map_err(ResponseStoreError::Fenced)?;
         let done = sqlx::query!(
             "WITH live AS ( \
                  SELECT DISTINCT r.team_id, h.hash \
@@ -481,13 +550,22 @@ impl ResponseRepo for PgResponseRepo {
             duration_to_micros(grace).map_err(db)?,
             ts_to_micros(now)
         )
-        .execute(&self.jobs)
+        .execute(&mut *tx)
         .await
         .map_err(db)?;
+        tx.commit().await.map_err(db)?;
         count(done.rows_affected())
     }
 
-    async fn delete_terminal_events(&self, batch: usize) -> Result<usize, ResponseStoreError> {
+    async fn delete_terminal_events(
+        &self,
+        lease: &LeaderLease,
+        batch: usize,
+    ) -> Result<usize, ResponseStoreError> {
+        let mut tx = self.jobs.begin().await.map_err(db)?;
+        fence(&mut tx, lease)
+            .await
+            .map_err(ResponseStoreError::Fenced)?;
         let done = sqlx::query!(
             "WITH doomed AS ( \
                  SELECT e.response_id, e.seq FROM response_events e \
@@ -498,9 +576,10 @@ impl ResponseRepo for PgResponseRepo {
               WHERE e.response_id = doomed.response_id AND e.seq = doomed.seq",
             limit(batch)?
         )
-        .execute(&self.jobs)
+        .execute(&mut *tx)
         .await
         .map_err(db)?;
+        tx.commit().await.map_err(db)?;
         count(done.rows_affected())
     }
 }

@@ -197,6 +197,7 @@ pub(super) async fn settle(
 ) -> Result<Settled, BillingError> {
     if b.effects.iter().any(|effect| match effect {
         SettleEffect::SaveResponse { op, .. } => !b.items.iter().any(|item| item.op == *op),
+        SettleEffect::RecordConversation(_) => false,
     }) {
         return Err(BillingError::InvalidBatch(
             "an effect names an operation outside the batch",

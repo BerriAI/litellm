@@ -30,28 +30,44 @@ pub fn viewer_of(p: &Principal) -> Viewer {
     }
 }
 
-/// The completed parent `viewer` may continue from. Every case the viewer must not tell apart
-/// (not an id of ours, missing, another team or owner, deleted, expired, another protocol) is the
-/// same `PreviousResponseNotFound`; only an authorized viewer of a response that is not completed
-/// learns that (`PreviousResponseNotCompleted`).
+/// The Responses resource `raw_id` names when `viewer` may address it, with the state the viewer
+/// sees. Every case the viewer must not tell apart (not an id of ours, missing, another team or
+/// owner, deleted, expired, another protocol) is the same `None`.
+pub(crate) async fn visible(
+    store: &dyn ResponseStore,
+    viewer: &Viewer,
+    raw_id: &str,
+    now: Timestamp,
+) -> Result<Option<(ResponseRow, ResponseState)>, AppError> {
+    let Ok(id) = ResponseId::from_str(raw_id) else {
+        return Ok(None);
+    };
+    let Some(row) = store
+        .get(&id)
+        .await
+        .map_err(store_error)?
+        .filter(|row| row.protocol == ResponseProtocol::Responses)
+    else {
+        return Ok(None);
+    };
+    let state = effective_state(row.status, row.deleted_at, row.expires_at, now);
+    Ok((can_access(viewer, &row.owner, state) == Access::Granted).then_some((row, state)))
+}
+
+/// The completed parent `viewer` may continue from. Every case the viewer must not tell apart is
+/// the same `PreviousResponseNotFound`; only an authorized viewer of a response that is not
+/// completed learns that (`PreviousResponseNotCompleted`).
 pub async fn find_parent(
     store: &dyn ResponseStore,
     viewer: &Viewer,
     raw_id: &str,
     now: Timestamp,
 ) -> Result<ResponseRow, AppError> {
-    let not_found = || AppError::Admission(AdmissionFailure::PreviousResponseNotFound);
-    let id = ResponseId::from_str(raw_id).map_err(|_| not_found())?;
-    let row = store
-        .get(&id)
-        .await
-        .map_err(store_error)?
-        .filter(|row| row.protocol == ResponseProtocol::Responses)
-        .ok_or_else(not_found)?;
-    let state = effective_state(row.status, row.deleted_at, row.expires_at, now);
-    if can_access(viewer, &row.owner, state) == Access::NotFound {
-        return Err(not_found());
-    }
+    let (row, state) = visible(store, viewer, raw_id, now)
+        .await?
+        .ok_or(AppError::Admission(
+            AdmissionFailure::PreviousResponseNotFound,
+        ))?;
     if state != ResponseState::Completed {
         return Err(AppError::Admission(
             AdmissionFailure::PreviousResponseNotCompleted,

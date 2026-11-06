@@ -45,11 +45,22 @@ use load::Load;
 /// caller holds (recovery "now") is polled instead of spun on (E-T6-1).
 const MIN_WAIT_MS: u64 = 50;
 
+/// What a request needs of a deployment beyond the protocol it speaks: a deployment that does
+/// not declare it is not a candidate (§8.18.4.4, §8.18.4.6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeploymentNeeds {
+    /// The deployment serves `CompactProvider` natively.
+    pub compact: bool,
+    /// The provider stores conversations for the deployment.
+    pub conversation_store: bool,
+}
+
 /// Controls of the request that narrow routing beyond the group's own policy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RoutingControls {
     /// Route to exactly this deployment of the group.
     pub deployment_id: Option<DeploymentId>,
+    pub needs: DeploymentNeeds,
 }
 
 /// One routing question.
