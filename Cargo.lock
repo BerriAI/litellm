@@ -3342,7 +3342,20 @@ dependencies = [
 name = "litellm-infra-providers-anthropic"
 version = "0.1.0"
 dependencies = [
+ "bytes"
+ "futures-util"
+ "http"
+ "litellm-domain"
+ "litellm-infra-http"
  "litellm-infra-providers-core",
+ "litellm-ports"
+ "litellm-protocol"
+ "litellm-util"
+ "serde"
+ "serde_json"
+ "sha2 0.10.9"
+ "tracing"
+ "url"
 ]
 
 [[package]]
@@ -3576,6 +3589,7 @@ dependencies = [
  "litellm-infra-identity",
  "litellm-infra-license",
  "litellm-infra-postgres",
+ "litellm-infra-providers-anthropic",
  "litellm-infra-providers-compat",
  "litellm-infra-providers-native",
  "litellm-infra-redis",
@@ -3632,6 +3646,7 @@ dependencies = [
  "litellm-infra-identity",
  "litellm-infra-license",
  "litellm-infra-postgres",
+ "litellm-infra-providers-anthropic",
  "litellm-infra-providers-compat",
  "litellm-infra-providers-core",
  "litellm-infra-providers-native",
