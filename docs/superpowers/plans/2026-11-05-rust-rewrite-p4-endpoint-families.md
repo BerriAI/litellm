@@ -780,6 +780,17 @@ P4 不新增 `FeatureId`，不读取 `LicenseEvaluation`。若 P6 的 `Gate` 在
 | OD-13 **[设计方已定：采纳推荐]**（计划审查新增） | §8.18.6.4 与 §10 写"读取 `batch_input_bounds` 可与准入事务合并为事务内首个查询"，但金额上界是准入的输入，不能由准入事务产出 | 17 | 推荐：创建前做一次只读查询取得 bounds 与 `bounds_digest` 并据此算上界，准入事务内以 `AdmitEffect::VerifyBatchBounds` 复核该行未变（防文件被删或重算），提交次数不变。Task 29 回写设计该句 |
 | OD-14 **[设计方已定：采纳推荐]**（计划审查新增） | Realtime 每个回合的 Redis tpm、tpd 是否逐回合预占。§8.18.5.1 只写建立时 rpm 计 1 与并发 1，回合的限流口径未写 | 10 | 推荐：逐回合按 `turn_bound` 的输入输出 token 上界计入 tpm、tpd，回合结束按实际校正，与 Call 形态一致，rpm 与并发只在建立时计一次。理由：长会话不应绕过 tpm 与 tpd 限额 |
 
+## 实现期裁定汇总
+
+**实现期裁定汇总（Task 1 至 4b，控制方，2026-11-06）**
+
+- **E-T1-1**：DDL 在计划列之外增加了让设计可被约束强制的部分。`async_jobs (job_id, internal_id)` 复合外键指向 `managed_resources(id, internal_id)`（需要 `managed_resources` 上的 `UNIQUE (id, internal_id)`）。`responses` 前台行只允许终态的 CHECK（`background OR status IN ('completed','failed','incomplete')`，并要求 `cancel_requested_at IS NULL OR background`）。`auth='none'` 的透传端点只能是全局且无注入凭证的 CHECK。`passthrough_endpoints.id` 为 uuid 主键，供 `(passthrough, endpoint_id)` 资源作用域引用。新表的 owner 约束统一为 `num_nonnulls(owner_user_id, owner_service_account_id) = 1`，与 `api_keys` 一致。`previous_response_id` 与 `async_jobs.operation_id` 不建外键，前者的父行可能先被清理，后者是逻辑引用。`enqueued_tokens` 的 `ScopeKind` 缺口不在本任务处理，仍归 Task 17。
+- **E-T2-1**：计划写的 `interactions::{CreateRequest, Interaction}` 与现有代码和 app 桥接使用的 `interactions::{Request, Response}` 不一致。以类型别名对接，不改名，桥接代码不动。`generate_content::Chunk` 是 `Response` 的别名，流式块与响应同形。
+- **E-T3-1**：`responses::Response.status` 由 `Option<String>` 改为 `Option<Status>`，未知字面量进 `Other`。`error` 与 `incomplete_details` 仍是 `Nullable<Value>`，避免触动桥接，`ResponseError` 与 `IncompleteDetails` 只供解析 `response.failed` 载荷的读取方使用（Task 9）。
+- **E-T3-2**：新增 `images::CompletedEvent`（最终流事件携带权威 `usage`）、`interactions::Usage.total_thought_tokens`、`common.rs` 的 `literal_enum!`、`Page<T>` 与 `ListParams`。
+- **E-T4-1**：`ProviderPorts` 用嵌套的 `FamilyPorts`（实现 `Default`）分组所有族端口，不是每个端口一个字段，已有的 `ProviderPorts` 字面量只需加一行。`create_on` 与 `submit` 接 `Call` 入参并返回 `Created { reference, view }`，省去一次 GET。族级候选过滤留给后续端点任务，因为 `ProtocolSet` 的 8 位已满，路由仍按 `Protocol` 与 `Capabilities.native` 过滤。
+- **E-T4-2**：protocol 缺类型导致端口缺口，端口不先于类型。Task 11 补 realtime `client_secrets`、`calls`、`transcription_sessions`。Task 14 补 vector store search 与 `SearchProvider`。Task 15 补 assistants 与 evals 的 update。Task 19 补 video `edits`、`extensions`、`characters`。各任务先补 protocol 类型，再扩对应端口。
+
 ## 设计 ↔ 计划对照表
 
 ### 正向（设计条目 → 任务）
