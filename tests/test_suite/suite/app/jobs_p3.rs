@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::num::{NonZeroU32, NonZeroU64};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -22,17 +23,28 @@ use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::admission::models::{
     Discover, ModelGroupKind, UnknownModelPolicy, WildcardPolicy,
 };
-use litellm_domain::ids::{CredentialId, DeploymentId, InstanceId, ModelGroupId, OrgId, TeamId};
+use litellm_domain::billing::SettlementBasis;
+use litellm_domain::cost::apply::CostBreakdown;
+use litellm_domain::cost::bound::UpperBound;
+use litellm_domain::ids::{
+    CredentialId, DeploymentId, InstanceId, ModelGroupId, OperationId, OrgId, TeamId, UserId,
+};
+use litellm_domain::limits::account::AccountKey;
+use litellm_domain::money::Money;
+use litellm_domain::router::affinity::AffinityKey;
 use litellm_domain::router::cooldown::{FailureClass, MinuteStats};
 use litellm_domain::router::health::HealthState;
 use litellm_domain::router::policy::{CooldownPolicy, RoutingPolicy};
+use litellm_domain::usage::detail::UsageDetail;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_redis::{KeySpace, RedisHealthStore};
-use litellm_ports::billing::{SystemTeam, SystemTeamRepo};
+use litellm_ports::billing::{self as ledger, BillingRepo, SystemTeam, SystemTeamRepo};
 use litellm_ports::clock::Clock;
 use litellm_ports::config::DeploymentRow;
-use litellm_ports::health::{FailureSample, HealthKey, HealthReport, HealthStore};
+use litellm_ports::health::{
+    FailureSample, HealthError, HealthKey, HealthReport, HealthStore, MinuteUsage,
+};
 use litellm_ports::jobs::{JobError, JobName, LeaderEpoch, LeaderLease};
 use litellm_ports::models::DiscoveryRepo;
 use litellm_ports::provider::{
@@ -688,13 +700,28 @@ impl ProbeWorld {
         teams: T,
         providers: Arc<ProviderRegistry>,
     ) -> ActiveProbe<litellm_infra_postgres::billing::PgBillingRepo, T> {
+        self.job_over(
+            self.rig.stack.repo.clone(),
+            Arc::clone(&self.store) as Arc<dyn HealthStore>,
+            teams,
+            providers,
+        )
+    }
+
+    fn job_over<B: BillingRepo, T: SystemTeamRepo>(
+        &self,
+        billing: B,
+        health: Arc<dyn HealthStore>,
+        teams: T,
+        providers: Arc<ProviderRegistry>,
+    ) -> ActiveProbe<B, T> {
         let services = self.rig.services();
         ActiveProbe::new(ProbeServices {
             snapshot: services.snapshot.clone(),
             providers,
             credentials: Arc::clone(&services.credentials),
-            health: Arc::clone(&self.store) as Arc<dyn HealthStore>,
-            billing: self.rig.stack.repo.clone(),
+            health,
+            billing,
             teams,
             clock: Arc::clone(&self.clock) as Arc<dyn Clock>,
             ids: Arc::new(UlidGen),
@@ -912,13 +939,375 @@ async fn a_failed_probe_keeps_the_deployment_cooling_and_settles_like_any_call()
         );
         assert_eq!(
             world.operation_states().await,
-            [("uncertain".to_owned(), None)],
-            "a 5xx after the send cannot prove that nothing was generated (§8.7.1), no exception for probes"
+            [("settled".to_owned(), Some("partial_evidence".to_owned()))],
+            "a 5xx after the send cannot prove zero, so it settles on the probe's estimate and is never left uncertain (E-T32-2)"
+        );
+        let events = world.events().await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].origin, "system");
+        assert_eq!(
+            events[0].detail.pointer("/llm/usage/input_uncached"),
+            Some(&json!(1)),
+            "the one-token estimate is visible in the usage event"
         );
         assert_eq!(world.tenant_events().await, 0);
         world.rig.close().await;
     })
     .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn probes_of_a_failing_upstream_leave_no_uncertain_backlog() {
+    bounded(async {
+        let world = probe_world(
+            "jobs_p3_probe_backlog",
+            Some(30),
+            Behavior::Status(500, "boom".to_owned(), Vec::new()),
+        )
+        .await;
+        insert_system_team(&world.rig).await;
+        let lease = lease_of(&world.rig, PROBE, 1).await;
+        let job = world.job();
+        let rounds = 4;
+        for _ in 0..rounds {
+            world.cool().await;
+            job.run_once(&lease).await.unwrap();
+            world.clock.advance(30);
+        }
+        assert_eq!(world.upstream.requests_to("/api/chat").len(), rounds);
+        assert_eq!(
+            world.operation_states().await,
+            vec![("settled".to_owned(), Some("partial_evidence".to_owned())); rounds]
+        );
+        let backlog = world.rig.stack.repo.backlog(0, 0).await.unwrap();
+        assert_eq!(
+            backlog,
+            ledger::BacklogSnapshot::default(),
+            "no uncertain operation counts against the deployment"
+        );
+        assert_eq!(
+            world.events().await.len(),
+            rounds,
+            "each estimate is on the ledger"
+        );
+        world.rig.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_probe_whose_operation_cannot_be_settled_is_not_repeated() {
+    bounded(async {
+        let world = probe_world(
+            "jobs_p3_probe_unsettled",
+            Some(30),
+            Behavior::Status(500, "boom".to_owned(), Vec::new()),
+        )
+        .await;
+        insert_system_team(&world.rig).await;
+        let lease = lease_of(&world.rig, PROBE, 1).await;
+        let down = Arc::new(AtomicBool::new(true));
+        let providers = Arc::clone(&world.rig.services().providers);
+        let job = world.job_over(
+            LedgerDown {
+                inner: world.rig.stack.repo.clone(),
+                down: Arc::clone(&down),
+            },
+            Arc::clone(&world.store) as Arc<dyn HealthStore>,
+            world.rig.stack.repo.clone(),
+            providers,
+        );
+        world.cool().await;
+        assert!(
+            job.run_once(&lease).await.is_err(),
+            "the ledger write failed"
+        );
+        assert_eq!(world.upstream.requests_to("/api/chat").len(), 1);
+        assert_eq!(
+            world.operation_states().await,
+            [("dispatched".to_owned(), None)]
+        );
+
+        down.store(false, Ordering::SeqCst);
+        for _ in 0..3 {
+            world.cool().await;
+            world.clock.advance(30);
+            job.run_once(&lease).await.unwrap();
+        }
+        assert_eq!(
+            world.upstream.requests_to("/api/chat").len(),
+            1,
+            "a deployment with an unsettled probe operation is not probed again"
+        );
+        assert_eq!(world.operation_states().await.len(), 1);
+        world.rig.close().await;
+    })
+    .await;
+}
+
+/// A health store whose probe right cannot be taken.
+struct NoProbeRight(Arc<RedisHealthStore>);
+
+impl HealthStore for NoProbeRight {
+    fn snapshot<'a>(
+        &'a self,
+        keys: &'a [HealthKey],
+    ) -> BoxFuture<'a, Result<Vec<HealthState>, HealthError>> {
+        self.0.snapshot(keys)
+    }
+
+    fn report<'a>(&'a self, batch: &'a [HealthReport]) -> BoxFuture<'a, Result<(), HealthError>> {
+        self.0.report(batch)
+    }
+
+    fn usage<'a>(
+        &'a self,
+        keys: &'a [HealthKey],
+    ) -> BoxFuture<'a, Result<Vec<MinuteUsage>, HealthError>> {
+        self.0.usage(keys)
+    }
+
+    fn try_probe<'a>(
+        &'a self,
+        _: &'a HealthKey,
+        _: Duration,
+    ) -> BoxFuture<'a, Result<bool, HealthError>> {
+        Box::pin(async { Err(HealthError::Unavailable) })
+    }
+
+    fn affinity_get<'a>(
+        &'a self,
+        key: &'a AffinityKey,
+        group: ModelGroupId,
+    ) -> BoxFuture<'a, Result<Option<DeploymentId>, HealthError>> {
+        self.0.affinity_get(key, group)
+    }
+
+    fn affinity_set<'a>(
+        &'a self,
+        key: &'a AffinityKey,
+        group: ModelGroupId,
+        deployment: DeploymentId,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<(), HealthError>> {
+        self.0.affinity_set(key, group, deployment, ttl)
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn a_probe_right_that_cannot_be_taken_leaves_no_dispatched_operation() {
+    bounded(async {
+        let world = probe_world("jobs_p3_probe_right", Some(30), answer(Some((4, 1)))).await;
+        insert_system_team(&world.rig).await;
+        let lease = lease_of(&world.rig, PROBE, 1).await;
+        world.cool().await;
+        let providers = Arc::clone(&world.rig.services().providers);
+        let job = world.job_over(
+            world.rig.stack.repo.clone(),
+            Arc::new(NoProbeRight(Arc::clone(&world.store))),
+            world.rig.stack.repo.clone(),
+            providers,
+        );
+        let result = job.run_once(&lease).await;
+        assert!(
+            matches!(&result, Err(JobError::Job(reason)) if reason.starts_with("active_probe_failed")),
+            "{result:?}"
+        );
+        assert!(world.upstream.requests().is_empty(), "nothing was sent");
+        assert_eq!(
+            world.operation_states().await,
+            [("settled".to_owned(), Some("proven_zero".to_owned()))],
+            "the opened operation settles as not invoked"
+        );
+        world.rig.close().await;
+    })
+    .await;
+}
+
+/// A ledger whose settlements fail while `down`; everything else is the real ledger.
+struct LedgerDown {
+    inner: litellm_infra_postgres::billing::PgBillingRepo,
+    down: Arc<AtomicBool>,
+}
+
+impl BillingRepo for LedgerDown {
+    fn lease_ttl(&self) -> Duration {
+        self.inner.lease_ttl()
+    }
+
+    async fn admit(
+        &self,
+        b: ledger::AdmissionBatch,
+    ) -> Result<ledger::Admitted, ledger::AdmitError> {
+        self.inner.admit(b).await
+    }
+
+    async fn dispatch(
+        &self,
+        ops: &[OperationId],
+        owner: InstanceId,
+    ) -> Result<ledger::Dispatched, ledger::BillingError> {
+        self.inner.dispatch(ops, owner).await
+    }
+
+    async fn settle(
+        &self,
+        b: ledger::SettlementBatch,
+    ) -> Result<ledger::Settled, ledger::BillingError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(ledger::BillingError::Persistence("injected".to_owned()));
+        }
+        self.inner.settle(b).await
+    }
+
+    async fn rebound(
+        &self,
+        op: OperationId,
+        new_bound: UpperBound,
+        lease: Option<ledger::Lease>,
+    ) -> Result<(), ledger::AdmitError> {
+        self.inner.rebound(op, new_bound, lease).await
+    }
+
+    async fn abort_before_dispatch(
+        &self,
+        ops: &[OperationId],
+    ) -> Result<ledger::Settled, ledger::BillingError> {
+        self.inner.abort_before_dispatch(ops).await
+    }
+
+    async fn accrue(&self, a: ledger::Accrual) -> Result<ledger::Settled, ledger::BillingError> {
+        self.inner.accrue(a).await
+    }
+
+    async fn submit_evidence(
+        &self,
+        op: OperationId,
+        basis: SettlementBasis,
+        detail: UsageDetail,
+        cost: CostBreakdown,
+        evidence: Value,
+    ) -> Result<ledger::SettleOutcome, ledger::BillingError> {
+        self.inner
+            .submit_evidence(op, basis, detail, cost, evidence)
+            .await
+    }
+
+    async fn take_over(
+        &self,
+        op: OperationId,
+        owner: InstanceId,
+    ) -> Result<ledger::Lease, ledger::BillingError> {
+        self.inner.take_over(op, owner).await
+    }
+
+    async fn resolve(
+        &self,
+        op: OperationId,
+        lease: ledger::Lease,
+        verified: Money,
+        evidence: Value,
+        actor: UserId,
+    ) -> Result<ledger::SettleOutcome, ledger::BillingError> {
+        self.inner
+            .resolve(op, lease, verified, evidence, actor)
+            .await
+    }
+
+    async fn resolve_not_executed(
+        &self,
+        op: OperationId,
+        lease: ledger::Lease,
+        evidence: Value,
+        actor: UserId,
+    ) -> Result<ledger::SettleOutcome, ledger::BillingError> {
+        self.inner
+            .resolve_not_executed(op, lease, evidence, actor)
+            .await
+    }
+
+    async fn adjust_budget(
+        &self,
+        account: AccountKey,
+        amount: Money,
+        reason: String,
+        actor: UserId,
+    ) -> Result<(), ledger::BillingError> {
+        self.inner
+            .adjust_budget(account, amount, reason, actor)
+            .await
+    }
+
+    async fn contract_pauses(&self) -> Result<BTreeSet<DeploymentId>, ledger::BillingError> {
+        self.inner.contract_pauses().await
+    }
+
+    async fn clear_contract_pause(
+        &self,
+        deployment: DeploymentId,
+        actor: UserId,
+    ) -> Result<(), ledger::BillingError> {
+        self.inner.clear_contract_pause(deployment, actor).await
+    }
+
+    async fn operation_scope(
+        &self,
+        op: OperationId,
+    ) -> Result<ledger::OperationScope, ledger::BillingError> {
+        self.inner.operation_scope(op).await
+    }
+
+    async fn renew(
+        &self,
+        ops: &[OperationId],
+        lease: ledger::Lease,
+    ) -> Result<jiff::Timestamp, ledger::BillingError> {
+        self.inner.renew(ops, lease).await
+    }
+
+    async fn claim_expired(
+        &self,
+        limit: u32,
+        skip_dispatched: bool,
+        retry_after: Duration,
+    ) -> Result<Vec<ledger::ExpiredOp>, ledger::BillingError> {
+        self.inner
+            .claim_expired(limit, skip_dispatched, retry_after)
+            .await
+    }
+
+    async fn expire(
+        &self,
+        op: OperationId,
+        observed_generation: u64,
+        owner: InstanceId,
+    ) -> Result<ledger::ExpireOutcome, ledger::BillingError> {
+        self.inner.expire(op, observed_generation, owner).await
+    }
+
+    async fn backlog(
+        &self,
+        org_threshold: u64,
+        platform_threshold: u64,
+    ) -> Result<ledger::BacklogSnapshot, ledger::BillingError> {
+        self.inner.backlog(org_threshold, platform_threshold).await
+    }
+
+    async fn alert(&self, alert: ledger::AdmissionAlert) -> Result<(), ledger::BillingError> {
+        self.inner.alert(alert).await
+    }
+
+    async fn archive_batch(
+        &self,
+        lease: &LeaderLease,
+        older_than: Duration,
+        limit: u32,
+    ) -> Result<u64, ledger::BillingError> {
+        self.inner.archive_batch(lease, older_than, limit).await
+    }
 }
 
 #[tokio::test]
