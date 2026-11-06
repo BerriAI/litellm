@@ -324,6 +324,7 @@ impl FileCopier for StubCopier {
 
 struct Vs {
     w: World,
+    upstream: Arc<VectorStoreUpstream>,
     vs: VectorStores,
     stub: Arc<StubStores>,
     copier: Arc<StubCopier>,
@@ -354,11 +355,12 @@ async fn vs_world(case: &str, deployments: usize, with_copier: bool) -> Vs {
         svc,
         stores,
         files,
-        upstream,
+        Arc::clone(&upstream),
         with_copier.then(|| Arc::clone(&copier) as Arc<dyn FileCopier>),
     );
     Vs {
         w,
+        upstream,
         vs,
         stub,
         copier,
@@ -1359,6 +1361,33 @@ async fn storage_meter_falls_back_to_the_recorded_size_and_fails_when_it_has_non
             v.accruals(owner.team).await,
             vec!["0.30".parse::<rust_decimal::Decimal>().unwrap()],
             "the recorded size is charged and the unmeasurable store is not"
+        );
+        v.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn the_provider_reported_size_is_what_the_meter_reads() {
+    use litellm_app::resources::vector_stores::VectorStoreSizes;
+    bounded(async {
+        let v = vs_world("vs_sizes", 2, true).await;
+        let owner = v.w.owner().await;
+        let store = v.store(&owner, &[]).await;
+        let row = v.w.row(&ManagedId::parse(&store.id).unwrap()).await;
+        let sizes = VectorStoreSizes::new(
+            Arc::new(super::service_of(
+                &v.w.rig,
+                Deleters::default(),
+                ResourcesConfig::default(),
+            )),
+            Arc::clone(&v.upstream),
+        );
+        assert_eq!(
+            sizes.reported(&row).await,
+            Some(7),
+            "usage_bytes of the provider's view"
         );
         v.close().await;
     })
