@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use litellm_domain::alerting::{AlertType, Level};
-use litellm_domain::ids::{ApiKeyId, InstanceId, IntegrationId, OrgId, TeamId};
+use litellm_domain::ids::{ApiKeyId, CredentialId, InstanceId, IntegrationId, OrgId, TeamId};
 use litellm_domain::integrations::policy::ContentMode;
 use litellm_domain::integrations::{
     EventBody, EventKind, IntegrationEvent, IntegrationKind, IntegrationScope,
@@ -963,6 +963,91 @@ async fn ops_writer_failure_is_logged_rate_limited_and_never_raised() {
             "the alert text stays out of the log"
         );
         h.pool.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn integration_credential_reference_roundtrips() {
+    bounded(async {
+        let h = harness("integrations_credential_ref").await;
+        let credential = CredentialId::new(Ulid::new());
+        sqlx::query!(
+            "INSERT INTO credentials (id, name, credential_kind, ciphertext, wrapped_dek, kek_id)
+             VALUES ($1, 'dest-secret', 'integration_secret', $2, $3, 'kek-1')",
+            to_uuid(credential.ulid()),
+            &b"sealed"[..],
+            &b"wrapped"[..]
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+        let mut rec = record("with-credential");
+        rec.credential_id = Some(credential);
+        h.repo.create(&rec).await.unwrap();
+        let stored = h.repo.by_id(rec.id).await.unwrap().unwrap();
+        assert_eq!(stored.credential_id, Some(credential));
+        let listed = IntegrationRepo::list(&h.repo).await.unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .find(|r| r.id == rec.id)
+                .unwrap()
+                .credential_id,
+            Some(credential)
+        );
+
+        let mut detached = stored.clone();
+        detached.credential_id = None;
+        h.repo.update(&detached).await.unwrap();
+        assert_eq!(
+            h.repo.by_id(rec.id).await.unwrap().unwrap().credential_id,
+            None
+        );
+        h.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn consenting_orgs_lists_only_integration_consents_of_that_destination() {
+    bounded(async {
+        let h = harness("integrations_consents").await;
+        let a = TenantFixture::insert_org_team_key(&h.pool).await.unwrap();
+        let b = TenantFixture::insert_org_team_key(&h.pool).await.unwrap();
+        let c = TenantFixture::insert_org_team_key(&h.pool).await.unwrap();
+        let id = h.add("global").await;
+        let other = h.add("other").await;
+        for (org, kind, target) in [
+            (a.org, "integration", id),
+            (b.org, "integration", id),
+            (c.org, "integration", other),
+            (c.org, "guardrail", id),
+        ] {
+            sqlx::query!(
+                "INSERT INTO plugin_consents (org_id, target_kind, target_id, consented_by)
+                 VALUES ($1, $2, $3, 'tests')",
+                to_uuid(org),
+                kind,
+                to_uuid(target.ulid())
+            )
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            h.repo.consenting_orgs(id).await.unwrap(),
+            BTreeSet::from([OrgId::new(a.org), OrgId::new(b.org)])
+        );
+        assert!(
+            h.repo
+                .consenting_orgs(IntegrationId::new(Ulid::new()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        h.close().await;
     })
     .await;
 }

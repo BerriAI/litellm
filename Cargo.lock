@@ -2603,6 +2603,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-infra-integrations-core"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http",
+ "ipnet",
+ "litellm-domain",
+ "litellm-infra-http",
+ "litellm-ports",
+ "url",
+]
+
+[[package]]
 name = "litellm-infra-license"
 version = "0.1.0"
 dependencies = [
@@ -2914,6 +2928,7 @@ dependencies = [
  "litellm-infra-cloud-auth",
  "litellm-infra-guardrails-core",
  "litellm-infra-http",
+ "litellm-infra-integrations-core",
  "litellm-infra-license",
  "litellm-infra-postgres",
  "litellm-infra-providers-compat",
