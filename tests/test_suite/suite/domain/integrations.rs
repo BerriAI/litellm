@@ -326,3 +326,120 @@ fn non_usage_metadata_stays_opaque_and_malformed_usage_is_refused() {
     assert!(EventBody::from_metadata(EventKind::Usage, broken).is_err());
     assert!(EventBody::from_metadata(EventKind::Usage, json!({"cost": "1"})).is_err());
 }
+
+mod binding {
+    use litellm_domain::ids::{OrgId, TeamId, UserId};
+    use litellm_domain::integrations::IntegrationScope;
+    use litellm_domain::integrations::binding::{
+        BindingError, CredentialFacts, check_binding, origin_matches,
+    };
+    use ulid::Ulid;
+    use url::Url;
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn origin_entries_match_exactly_and_suffixes_only_below_the_domain() {
+        let base = url("https://api.example.com:8443/v1");
+        assert!(origin_matches("https://api.example.com:8443", &base));
+        assert!(
+            !origin_matches("https://api.example.com", &base),
+            "port must match"
+        );
+        assert!(
+            !origin_matches("http://api.example.com:8443", &base),
+            "scheme must match"
+        );
+        assert!(
+            !origin_matches("https://api.example.com:8443/v1", &base),
+            "entries are origins"
+        );
+
+        assert!(origin_matches(".example.com", &base));
+        assert!(
+            !origin_matches(".example.com", &url("https://example.com/")),
+            "bare domain"
+        );
+        assert!(!origin_matches(
+            ".example.com",
+            &url("https://evil-example.com/")
+        ));
+        assert!(!origin_matches(
+            ".example.com",
+            &url("https://example.com.evil.test/")
+        ));
+        assert!(!origin_matches(
+            ".example.com",
+            &url("https://a.example.com.evil.test/")
+        ));
+    }
+
+    #[test]
+    fn credential_binds_to_scope_owner_and_origin() {
+        let (a, b) = (OrgId::new(Ulid::new()), OrgId::new(Ulid::new()));
+        let origins = vec!["https://hooks.example.test".to_owned()];
+        let facts = |owner_org, owner_user| CredentialFacts {
+            owner_org,
+            owner_user,
+            allowed_origins: &origins,
+        };
+        let endpoint = url("https://hooks.example.test/ingest");
+        let team = IntegrationScope::Team {
+            org: a,
+            team: TeamId::new(Ulid::new()),
+        };
+        for scope in [IntegrationScope::Org(a), team] {
+            assert_eq!(
+                check_binding(&scope, Some(&endpoint), facts(Some(a), None)),
+                Ok(())
+            );
+            assert_eq!(
+                check_binding(&scope, Some(&endpoint), facts(Some(b), None)),
+                Err(BindingError::NotFound)
+            );
+            assert_eq!(
+                check_binding(&scope, Some(&endpoint), facts(None, None)),
+                Err(BindingError::NotFound)
+            );
+        }
+        assert_eq!(
+            check_binding(
+                &IntegrationScope::Global,
+                Some(&endpoint),
+                facts(None, None)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_binding(
+                &IntegrationScope::Global,
+                Some(&endpoint),
+                facts(Some(a), None)
+            ),
+            Err(BindingError::NotFound)
+        );
+        assert_eq!(
+            check_binding(
+                &IntegrationScope::Org(a),
+                Some(&endpoint),
+                facts(Some(a), Some(UserId::new(Ulid::new())))
+            ),
+            Err(BindingError::NotFound)
+        );
+        let foreign = url("https://elsewhere.test/");
+        assert_eq!(
+            check_binding(
+                &IntegrationScope::Org(a),
+                Some(&foreign),
+                facts(Some(a), None)
+            ),
+            Err(BindingError::OriginNotAllowed)
+        );
+        assert_eq!(
+            check_binding(&IntegrationScope::Org(a), None, facts(Some(a), None)),
+            Err(BindingError::OriginNotAllowed)
+        );
+    }
+}
