@@ -397,7 +397,11 @@ mod token_throttle {
         let wait = throttle
             .refused(address(9), start + Duration::from_secs(5))
             .unwrap();
-        assert_eq!(wait, WINDOW - Duration::from_secs(5));
+        let left = WINDOW - Duration::from_secs(5);
+        assert!(
+            wait <= left && wait > left - Duration::from_secs(1),
+            "the global window opened when the throttle was built, a moment before `start`: {wait:?}"
+        );
         assert_eq!(throttle.refused(address(9), start + WINDOW), None);
     }
 }
