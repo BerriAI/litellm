@@ -9,6 +9,7 @@
 //! foreign, tampered or mismatched token is `InvalidToken`: it never tells whether a user or an
 //! invitation exists.
 
+use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -613,5 +614,53 @@ fn missing(actor: &Actor) -> OnboardingError {
         OnboardingError::NotFound
     } else {
         OnboardingError::Forbidden
+    }
+}
+
+/// What the HTTP layer needs from the invitation use cases.
+pub trait OnboardingFlows: Send + Sync + 'static {
+    fn get_token(
+        &self,
+        link: &SecretValue,
+    ) -> impl Future<Output = Result<OnboardingToken, OnboardingError>> + Send;
+
+    fn claim(
+        &self,
+        token: SecretValue,
+        password: SecretValue,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<IssuedSession, OnboardingError>> + Send;
+}
+
+impl<R, T, L, H, B, S, C, I, G, K, D> OnboardingFlows
+    for Onboarding<R, T, L, H, B, S, C, I, G, K, D>
+where
+    D: InvitationDelivery,
+    R: InvitationRepo,
+    T: TenancyRepo,
+    L: LoginRepo,
+    H: PasswordHasher,
+    B: BreachedPasswords,
+    S: SessionStore,
+    C: Clock,
+    I: IdentityRepo,
+    G: IdGen,
+    K: SubkeySource,
+    Onboarding<R, T, L, H, B, S, C, I, G, K, D>: Send + Sync + 'static,
+{
+    fn get_token(
+        &self,
+        link: &SecretValue,
+    ) -> impl Future<Output = Result<OnboardingToken, OnboardingError>> + Send {
+        Onboarding::get_token(self, link)
+    }
+
+    fn claim(
+        &self,
+        token: SecretValue,
+        password: SecretValue,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<IssuedSession, OnboardingError>> + Send {
+        Onboarding::claim(self, token, password, ctx)
     }
 }

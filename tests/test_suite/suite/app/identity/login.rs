@@ -202,7 +202,24 @@ impl<W: SsoWebhookClient> Rig<W> {
         config: Value,
         max_role: Role,
     ) -> IdentityProviderId {
-        let id = IdentityProviderId::new(Ulid::new());
+        self.provider_as(
+            IdentityProviderId::new(Ulid::new()),
+            owner,
+            kind,
+            config,
+            max_role,
+        )
+        .await
+    }
+
+    pub(super) async fn provider_as(
+        &self,
+        id: IdentityProviderId,
+        owner: Option<OrgId>,
+        kind: ProviderKind,
+        config: Value,
+        max_role: Role,
+    ) -> IdentityProviderId {
         let draft = ProviderDraft {
             owner_org: owner,
             name: format!("provider-{id}"),

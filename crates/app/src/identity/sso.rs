@@ -15,6 +15,7 @@
 //! The errors a caller may show are deliberately coarse: whether an account, an invitation or a
 //! domain exists is never told, only logged.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -118,7 +119,8 @@ fn binding_hash(binding: &SecretValue) -> String {
     hex::encode(Sha256::digest(binding.expose().as_bytes()))
 }
 
-fn same_origin_path(raw: &str) -> bool {
+/// Whether `raw` is a path of this origin a browser may be sent back to.
+pub fn same_origin_path(raw: &str) -> bool {
     raw.chars().count() <= MAX_RETURN_TO_CHARS
         && raw.starts_with('/')
         && !raw.starts_with("//")
@@ -158,7 +160,7 @@ fn refused(provider: IdentityProviderId, rejection: SamlRejection) -> SsoError {
     SsoError::Saml(rejection)
 }
 
-fn endpoint(base: &Url, segments: [&str; 4]) -> Result<Url, SsoError> {
+fn endpoint(base: &Url, segments: &[&str]) -> Result<Url, SsoError> {
     let mut url = base.clone();
     url.path_segments_mut()
         .map_err(|()| unavailable("public base url cannot carry a path"))?
@@ -177,7 +179,15 @@ pub struct Sso<L, S, C, I, G, W, F, O, K, V, P> {
     saml_credentials: P,
     license: LicenseHandle,
     callback: Url,
-    saml_acs: Url,
+    saml_base: Url,
+}
+
+/// A provider the sign-in page may offer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginProvider {
+    pub id: IdentityProviderId,
+    pub name: String,
+    pub kind: ProviderKind,
 }
 
 impl<L, S, C, I, G, W, F, O, K, V, P> Sso<L, S, C, I, G, W, F, O, K, V, P>
@@ -196,7 +206,7 @@ where
 {
     /// `public_base_url` is the address the browser reaches the gateway under; an OIDC provider is
     /// told to return to `<base>/auth/v1/oidc/callback`, a SAML one to post to
-    /// `<base>/auth/v1/saml/acs`.
+    /// `<base>/auth/v1/saml/<provider id>/acs`.
     #[allow(clippy::too_many_arguments)] // one argument per collaborator, wired once at startup
     pub fn new(
         sessions: Arc<Sessions<L, S, C, I>>,
@@ -218,9 +228,35 @@ where
             saml: Arc::new(saml),
             saml_credentials,
             license,
-            callback: endpoint(public_base_url, ["auth", "v1", "oidc", "callback"])?,
-            saml_acs: endpoint(public_base_url, ["auth", "v1", "saml", "acs"])?,
+            callback: endpoint(public_base_url, &["auth", "v1", "oidc", "callback"])?,
+            saml_base: endpoint(public_base_url, &["auth", "v1", "saml"])?,
         })
+    }
+
+    fn acs_url(&self, provider: IdentityProviderId) -> Result<Url, SsoError> {
+        endpoint(&self.saml_base, &[provider.to_string().as_str(), "acs"])
+    }
+
+    /// The platform providers the sign-in page offers: enabled, active, OIDC or SAML, and
+    /// licensed. An organization's provider is never listed; its members are sent to it by their
+    /// organization's policy.
+    pub fn login_providers(&self) -> Vec<LoginProvider> {
+        let license = self.license.load();
+        self.sessions
+            .directory()
+            .platform_login_providers()
+            .into_iter()
+            .filter(|p| {
+                required_features(p.row.kind, p.row.scope())
+                    .into_iter()
+                    .all(|feature| matches!(entitled(&license, feature), Entitlement::Entitled))
+            })
+            .map(|p| LoginProvider {
+                id: p.row.id,
+                name: p.row.name.clone(),
+                kind: p.row.kind,
+            })
+            .collect()
     }
 
     /// Starts a login at `provider`: the URL to send the browser to and its binding secret.
@@ -344,7 +380,7 @@ where
         let binding = random_token();
         let (loaded, cfg) = self.saml_provider(provider)?;
         let keys = self.sp_keys(&loaded.row).await?;
-        let acs = self.saml_acs.clone();
+        let acs = self.acs_url(provider)?;
         let now = self.sessions.now();
         let (status, request) = self
             .blocking(move |verifier| {
@@ -397,7 +433,7 @@ where
         let expectations = SamlExpectations {
             provider,
             sp_entity_id: cfg.sp_entity_id.clone(),
-            acs_url: self.saml_acs.clone(),
+            acs_url: self.acs_url(provider)?,
             in_response_to: flow.as_ref().map(|f| f.request_id.clone()),
             allow_idp_initiated: cfg.allow_idp_initiated,
             now: self.sessions.now(),
@@ -420,7 +456,7 @@ where
     pub async fn saml_metadata(&self, provider: IdentityProviderId) -> Result<String, SsoError> {
         let (loaded, cfg) = self.saml_provider(provider)?;
         let keys = self.sp_keys(&loaded.row).await?;
-        let acs = self.saml_acs.clone();
+        let acs = self.acs_url(provider)?;
         self.blocking(move |verifier| verifier.sp_metadata(&cfg, keys.as_ref(), &acs))
             .await?
             .map_err(|rejection| refused(provider, rejection))
@@ -559,5 +595,112 @@ where
             return Err(SsoError::LicenseRequired(FeatureId::OrgIdp));
         }
         Ok(loaded)
+    }
+}
+
+/// What the HTTP layer needs from the single sign-on flows.
+pub trait SsoFlows: Send + Sync + 'static {
+    fn login_providers(&self) -> Vec<LoginProvider>;
+
+    fn oidc_start(
+        &self,
+        provider: IdentityProviderId,
+        return_to: Option<&str>,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<OidcStarted, SsoError>> + Send;
+
+    fn oidc_callback(
+        &self,
+        state: &str,
+        code: SecretValue,
+        binding: &SecretValue,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<(IssuedSession, String), SsoError>> + Send;
+
+    fn saml_start(
+        &self,
+        provider: IdentityProviderId,
+        return_to: Option<&str>,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<SamlStarted, SsoError>> + Send;
+
+    fn saml_acs(
+        &self,
+        provider: IdentityProviderId,
+        saml_response: SecretValue,
+        relay_state: Option<&str>,
+        binding: Option<&SecretValue>,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<(IssuedSession, String), SsoError>> + Send;
+
+    fn saml_metadata(
+        &self,
+        provider: IdentityProviderId,
+    ) -> impl Future<Output = Result<String, SsoError>> + Send;
+}
+
+impl<L, S, C, I, G, W, F, O, K, V, P> SsoFlows for Sso<L, S, C, I, G, W, F, O, K, V, P>
+where
+    L: LoginRepo,
+    S: SessionStore,
+    C: Clock,
+    I: IdentityRepo,
+    G: IdGen,
+    W: SsoWebhookClient,
+    F: FlowStore + ReplayGuard,
+    O: OidcClient,
+    K: OidcCredentials,
+    V: SamlVerifier + 'static,
+    P: SamlCredentials,
+    Sso<L, S, C, I, G, W, F, O, K, V, P>: Send + Sync + 'static,
+{
+    fn login_providers(&self) -> Vec<LoginProvider> {
+        Sso::login_providers(self)
+    }
+
+    fn oidc_start(
+        &self,
+        provider: IdentityProviderId,
+        return_to: Option<&str>,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<OidcStarted, SsoError>> + Send {
+        Sso::oidc_start(self, provider, return_to, ctx)
+    }
+
+    fn oidc_callback(
+        &self,
+        state: &str,
+        code: SecretValue,
+        binding: &SecretValue,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<(IssuedSession, String), SsoError>> + Send {
+        Sso::oidc_callback(self, state, code, binding, ctx)
+    }
+
+    fn saml_start(
+        &self,
+        provider: IdentityProviderId,
+        return_to: Option<&str>,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<SamlStarted, SsoError>> + Send {
+        Sso::saml_start(self, provider, return_to, ctx)
+    }
+
+    fn saml_acs(
+        &self,
+        provider: IdentityProviderId,
+        saml_response: SecretValue,
+        relay_state: Option<&str>,
+        binding: Option<&SecretValue>,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<(IssuedSession, String), SsoError>> + Send {
+        Sso::saml_acs(self, provider, saml_response, relay_state, binding, ctx)
+    }
+
+    fn saml_metadata(
+        &self,
+        provider: IdentityProviderId,
+    ) -> impl Future<Output = Result<String, SsoError>> + Send {
+        Sso::saml_metadata(self, provider)
     }
 }

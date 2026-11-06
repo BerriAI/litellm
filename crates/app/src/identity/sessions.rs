@@ -5,6 +5,7 @@
 //! is stored. Every call to `issue` draws a fresh id, so a session id presented before a login is
 //! never carried over (session fixation). Every store failure refuses the request.
 
+use std::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -362,5 +363,56 @@ where
             store_failed(error);
             SessionError::Unavailable
         })
+    }
+}
+
+/// What the HTTP layer needs from the session store.
+pub trait SessionFlows: Send + Sync + 'static {
+    fn authenticate(
+        &self,
+        session_id: &SecretValue,
+        csrf_header: Option<&SecretValue>,
+        csrf_cookie: Option<&SecretValue>,
+        unsafe_method: bool,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<Actor, AuthError>> + Send;
+
+    fn logout(
+        &self,
+        session_id: &SecretValue,
+    ) -> impl Future<Output = Result<Option<Url>, SessionError>> + Send;
+}
+
+impl<L, S, C, I> SessionFlows for Sessions<L, S, C, I>
+where
+    L: LoginRepo,
+    S: SessionStore,
+    C: Clock,
+    I: IdentityRepo,
+    Sessions<L, S, C, I>: Send + Sync + 'static,
+{
+    fn authenticate(
+        &self,
+        session_id: &SecretValue,
+        csrf_header: Option<&SecretValue>,
+        csrf_cookie: Option<&SecretValue>,
+        unsafe_method: bool,
+        ctx: &RequestContext,
+    ) -> impl Future<Output = Result<Actor, AuthError>> + Send {
+        Sessions::authenticate(
+            self,
+            session_id,
+            csrf_header,
+            csrf_cookie,
+            unsafe_method,
+            ctx,
+        )
+    }
+
+    fn logout(
+        &self,
+        session_id: &SecretValue,
+    ) -> impl Future<Output = Result<Option<Url>, SessionError>> + Send {
+        Sessions::logout(self, session_id)
     }
 }
