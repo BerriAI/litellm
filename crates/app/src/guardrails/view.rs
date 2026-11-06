@@ -455,14 +455,17 @@ fn content_parts(seg: &mut Segment, content: &Value, path: &str) {
     }
 }
 
-/// Content part types that carry audio, files or video: nothing a driver can read.
-const UNSCANNABLE_PART_TYPES: [&str; 6] = [
-    "input_audio",
-    "audio_url",
-    "file",
-    "input_file",
-    "video_url",
-    "input_video",
+/// Part types whose content the view extracts as text or image metadata. Any other type,
+/// including one this code has never heard of, is listed as unscannable.
+const SCANNED_PART_TYPES: [&str; 8] = [
+    "text",
+    "input_text",
+    "output_text",
+    "refusal",
+    "summary_text",
+    "reasoning_text",
+    "image_url",
+    "input_image",
 ];
 
 fn part_object(seg: &mut Segment, o: &Map<String, Value>, path: &str) {
@@ -482,12 +485,11 @@ fn part_object(seg: &mut Segment, o: &Map<String, Value>, path: &str) {
         };
         seg.url_image(path, url);
     }
-    if let Some(kind) = o
-        .get("type")
-        .and_then(Value::as_str)
-        .filter(|kind| UNSCANNABLE_PART_TYPES.contains(kind))
-    {
-        seg.attachment(path, kind);
+    match o.get("type").and_then(Value::as_str) {
+        Some(kind) if SCANNED_PART_TYPES.contains(&kind) => {}
+        Some(kind) => seg.attachment(path, kind),
+        None if matches!(o.get("text"), Some(Value::String(_))) => {}
+        None => seg.attachment(path, "unknown"),
     }
 }
 
@@ -626,6 +628,9 @@ fn anthropic_block(
         _ => {
             if let Some(Value::String(text)) = o.get("text") {
                 main.text(join(path, "text"), text);
+            }
+            if !matches!(kind, "text" | "thinking" | "redacted_thinking") {
+                main.attachment(path, kind);
             }
         }
     }
