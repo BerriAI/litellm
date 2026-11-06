@@ -40,6 +40,10 @@ const MAX_HEDGE_PARALLEL: u32 = 5;
 /// A hedge starts after at most the longest wait one attempt is given by default (the 600 s `ttft`);
 /// a later start could never run inside any request budget the defaults allow.
 const MAX_HEDGE_DELAY_MS: u64 = 600_000;
+/// Every probe is a real, billed call to a deployment that is already failing, and the probing
+/// job looks for due groups every few seconds: a shorter interval would turn a cooling deployment
+/// into a stream of calls (§8.3).
+pub const MIN_PROBE_INTERVAL_S: u32 = 30;
 /// The upstream model of a wildcard deployment is a template around the captured name (§8.4.2.2).
 pub const CAPTURE_PLACEHOLDER: &str = "{capture}";
 
@@ -149,6 +153,8 @@ pub enum PolicyError {
     HedgeParallel(u32),
     #[error("fastest_response.hedge_delay_ms must be at most {MAX_HEDGE_DELAY_MS}, got {0}")]
     HedgeDelay(u64),
+    #[error("probe_interval_s must be at least {MIN_PROBE_INTERVAL_S}, got {0}")]
+    ProbeInterval(u32),
     #[error("{field} `{tag}`: {error}")]
     Tag {
         field: &'static str,
@@ -207,6 +213,11 @@ impl RoutingPolicy {
             && hedge.hedge_delay_ms > MAX_HEDGE_DELAY_MS
         {
             return Err(PolicyError::HedgeDelay(hedge.hedge_delay_ms));
+        }
+        if let Some(interval) = self.probe_interval_s
+            && interval.get() < MIN_PROBE_INTERVAL_S
+        {
+            return Err(PolicyError::ProbeInterval(interval.get()));
         }
         Ok(())
     }

@@ -50,6 +50,8 @@ use url::Url;
 pub const PROVIDER_ID: &str = "ollama";
 /// Largest non-streaming response body read.
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// Largest `/api/tags` body read: a model list is small, so a tight bound.
+pub const MAX_TAGS_BYTES: usize = 1024 * 1024;
 /// Largest error body read for classification.
 pub const MAX_ERROR_BYTES: usize = 64 * 1024;
 /// The public tokenizer that estimates this provider's input (D33).
@@ -402,15 +404,17 @@ fn top_k(extra: &Extra) -> Result<Option<u64>, UpstreamError> {
 /// The cap sent as `options.num_predict`: the request's, else the deployment's configured
 /// default. Without one Ollama would generate without limit.
 fn num_predict(requested: Option<u64>, d: &DeploymentView<'_>) -> Result<u64, UpstreamError> {
-    let configured = || {
-        d.provider_params
-            .get(PARAM_DEFAULT_MAX_TOKENS)
-            .and_then(|raw| raw.parse::<u64>().ok())
-    };
-    requested.or_else(configured).ok_or_else(|| {
+    requested.or_else(|| default_max_tokens(d)).ok_or_else(|| {
         tracing::debug!("ollama_call_without_output_cap");
         refused(UpstreamErrorClass::BadRequest)
     })
+}
+
+/// The output cap the deployment names for a call that carries none.
+fn default_max_tokens(d: &DeploymentView<'_>) -> Option<u64> {
+    d.provider_params
+        .get(PARAM_DEFAULT_MAX_TOKENS)
+        .and_then(|raw| raw.parse::<u64>().ok())
 }
 
 fn num_ctx(d: &DeploymentView<'_>) -> Result<Option<u32>, UpstreamError> {
@@ -1314,13 +1318,14 @@ impl OllamaAdapter {
         out: Outbound,
         timeouts: &Timeouts,
         budget: Instant,
+        max_bytes: usize,
     ) -> Result<Bytes, UpstreamError> {
         let deadline = attempt_deadline(Instant::now(), timeouts.total_non_stream, budget);
         let attempt = async {
             let sent = out.transport.send(out.request, timeouts).await?;
             let response = self.success(sent.response).await?;
             response
-                .bytes_limited(MAX_RESPONSE_BYTES)
+                .bytes_limited(max_bytes)
                 .await
                 .map_err(|err| after_send(&err))
         };
@@ -1338,7 +1343,12 @@ impl OllamaAdapter {
         let meta = Meta::new(&self.deps, model);
         if !streaming {
             let bytes = self
-                .exchange(out, &attempt.timeouts, attempt.request_budget)
+                .exchange(
+                    out,
+                    &attempt.timeouts,
+                    attempt.request_budget,
+                    MAX_RESPONSE_BYTES,
+                )
                 .await?;
             let text = std::str::from_utf8(&bytes).map_err(|_| malformed())?;
             let reply = Reply::parse(text)?;
@@ -1414,7 +1424,12 @@ impl OllamaAdapter {
         let base64 = call.request.encoding_format == Some(embeddings::EncodingFormat::Base64);
         let out = self.post(&attempt, "/api/embed", &body, JSON)?;
         let bytes = self
-            .exchange(out, &attempt.timeouts, attempt.request_budget)
+            .exchange(
+                out,
+                &attempt.timeouts,
+                attempt.request_budget,
+                MAX_RESPONSE_BYTES,
+            )
             .await?;
         embed_response(&bytes, &model, count, base64)
     }
@@ -1440,7 +1455,7 @@ impl OllamaAdapter {
         };
         let out = self.outbound(&attempt, Method::GET, "/api/tags", Bytes::new(), JSON)?;
         let bytes = self
-            .exchange(out, &timeouts, attempt.request_budget)
+            .exchange(out, &timeouts, attempt.request_budget, MAX_TAGS_BYTES)
             .await?;
         let tags: Tags = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
         Ok(tags
@@ -1546,9 +1561,13 @@ const fn fail(unit: &'static str, reason: &'static str) -> Unboundable {
 
 impl OllamaAdapter {
     /// The output cap the request sends; embeddings produce none.
+    /// The cap the call sends (the request's, else the deployment's default) must not exceed the
+    /// model's own output limit the bound is computed under: a call that would send more than it
+    /// is bounded at is refused as unboundable.
     fn output_bound(
         req: &FrozenRequest,
         max_output: Option<u64>,
+        default_cap: Option<u64>,
         reasoning: bool,
     ) -> Result<u64, Unboundable> {
         let requested = match &req.body {
@@ -1562,7 +1581,25 @@ impl OllamaAdapter {
         if reasoning {
             return Err(fail("output_reasoning", "reasoning_not_in_cap"));
         }
-        output_cap(requested, None, max_output)
+        let sent = requested.or(default_cap);
+        if sent.zip(max_output).is_some_and(|(sent, max)| sent > max) {
+            return Err(fail("output_text", "cap_above_model_limit"));
+        }
+        output_cap(sent, None, max_output)
+    }
+
+    /// The inputs one call sends: an embeddings call sends every input of its batch.
+    fn input_count(req: &FrozenRequest) -> u64 {
+        let count = match &req.body {
+            FrozenBody::Embeddings(body) => match &body.input {
+                embeddings::Input::Text(_) => 1,
+                embeddings::Input::Texts(texts) => texts.len(),
+                embeddings::Input::Tokens(_) => 1,
+                embeddings::Input::TokenArrays(arrays) => arrays.len(),
+            },
+            _ => 1,
+        };
+        u64::try_from(count).unwrap_or(u64::MAX).max(1)
     }
 }
 
@@ -1598,10 +1635,22 @@ impl CostBoundProvider for OllamaAdapter {
             return Err(fail("image_in", "unbounded"));
         }
         let reasoning = caps.supports.contains(REASONING) || reasoning_requested(&req.body);
-        let output = Self::output_bound(req, caps.max_output_tokens, reasoning)?;
-        let input = caps
+        let output = Self::output_bound(
+            req,
+            caps.max_output_tokens,
+            default_max_tokens(d),
+            reasoning,
+        )?;
+        let window = caps
             .max_input_tokens
             .ok_or(fail("input_uncached", "missing_input"))?;
+        let sent_ctx = num_ctx(d).map_err(|_| fail("input_uncached", "invalid_num_ctx"))?;
+        if sent_ctx.is_some_and(|ctx| u64::from(ctx) > window) {
+            return Err(fail("input_uncached", "context_above_catalog"));
+        }
+        let input = window
+            .checked_mul(Self::input_count(req))
+            .ok_or(fail("input_uncached", "overflow"))?;
         let inputs = BoundInputs {
             input_tokens: Some(input),
             output_cap: Some(output),

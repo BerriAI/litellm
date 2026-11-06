@@ -67,7 +67,7 @@
 | G12 SCIM 录制 | 目录 `tests/test_suite/fixtures/scim/okta_recorded` 与 `entra_recorded`；录制期需要 Okta 与 Entra 租户及公网可达的网关地址 | 回放 Okta 与 Entra 真实 SCIM 请求。目录不存在时 skip | 2 | P6 SCIM live 行 | 租户与公网入口待核实 | 录制内容入库前必须脱敏。录制变量只在计划里出现，代码里尚无（见第 6 节） |
 | G13 PKCS#11 | `LITELLM_TEST_PKCS11_MODULE`、`..._TOKEN_LABEL`、`..._PIN`、`..._KEY_LABEL`（SoftHSM2 或真实 HSM 上的 Ed25519 测试 key） | license 签发器的 PKCS#11 往返 | 1 | P6 Task 11 live 行 | 否，SoftHSM2 免费，本机当前未安装 | PIN 只放 git 排除的 `test-env.local.sh` |
 | G14 G3 工具与基准环境 | 本机 `k6`；adr_007 第 2 节的基准环境（2 台网关、PgBouncer、PG 主 8 vCPU 64 GiB、Redis 3 主 3 从、mock 上游、16 vCPU 压测机），`calibration.toml`、`attestation.toml` | k6 冒烟 1 个用例（不出结论）。正式 G3 事务级测量与含 HTTP 的 k6 延迟测量不是 skip 用例，是人工运行的测量 | 1（冒烟，k6 当前未安装） | P2 退出前提（正式测量）；P3 Task 44，失败阻塞 P3 退出与切换 | 正式环境是，金额待核实 | 本机结果只能标 `non_conforming`，不得代替。负载 1 分钟均值 >= 35 时驱动会丢请求 |
-| G15 Ollama | 本机 Ollama 与模型，变量 `LITELLM_TEST_OLLAMA_*`（具体名待核实，P3 Task 32 尚未实现） | P3 首个端到端路径与真实流式用例 | 0（未写入），计划约 10 至 11（待核实） | P3 Task 32 验收行、D39 对冲败者结算、探活计费、SDK 流式的替代上游 | 否 | 用户已决定暂不安装 |
+| G15 Ollama | 本机或可达的 Ollama 与模型，变量 `LITELLM_TEST_OLLAMA_URL`（基址，不含 `/v1`）、`LITELLM_TEST_OLLAMA_MODEL`（目录中有价格的聊天模型）、`LITELLM_TEST_OLLAMA_EMBED_MODEL`（`embeddings_live` 用）；缺变量时 local 模式 skip 并写 `skipped.tsv`，release/record 失败 | P3 首个端到端路径与真实流式用例 | 8 个已写入并 skip（P3 Task 32，E-T32-1）：`infra_providers::ollama::{chat_non_stream_and_stream_live, embeddings_live, generate_tc_live}`，`e2e::ollama::{chat_through_gateway_settles_authoritative, stream_disconnect_partial_evidence_live, hedge_loser_cancelled_and_settled_partial_live, sigterm_drains_inflight_stream_live, fault_proxy_cut_after_commit_live}` | P3 Task 32 验收行、D39 对冲败者结算、探活计费、SDK 流式的替代上游 | 否 | 用户已决定暂不安装。补验另含：org-private 发现与探活无法对本机假 ollama 演示（组织 deployment 的 endpoint 必须是公网地址，回环与私网被校验与 UrlPolicy 拒绝），需有可达的私有或公网 Ollama 的环境 |
 | G16 provider 凭证 | 15 个样板 provider 中除 Ollama 外 14 个的专用凭证：openai、azure（OpenAI）、anthropic、bedrock、vertex_ai、gemini、azure_ai、cohere、mistral、deepseek、xai、groq、fireworks_ai、together_ai | Task 33 至 44 的录制与回放，Task 40 至 43 依赖其录制 | 0（未写入） | P3 退出（`LITELLM_TEST_MODE=release` 下 Part B 全过）、P5 与 P12 对等 | 是，金额待核实 | 每个批次用专用凭证或专用项目、关闭时间窗，录制钩子在捕获时替换鉴权头。凭证只经 `SecretValue`，不得进日志与录制 |
 | G17 录制流程人力 | 录制审阅人，批次关闭 72 小时后的 provider 用量导出（adr_010 的 O2） | Task 33 的批次流程与对账 | 0 | P3 退出、P12 离线回放门禁（R6） | 否 | 无导出的 provider 只靠人工审阅，见 adr_010 |
 
@@ -152,7 +152,7 @@
 
 | 阶段与任务 | 内容 | 依赖 | 已知数量 |
 |---|---|---|---|
-| P3 Task 32 | `infra_providers::ollama`、`e2e::ollama`、`app::jobs_p3` 的 live 用例，含 D39 对冲败者取消、SIGTERM 排空、FaultProxy 断流 | G15 | 计划列出约 10 至 11 个（`count_tokens_estimated_header` 是否 live 待核实） |
+| P3 Task 32 | 8 个具名 live 用例（见 G15 行，变量 `LITELLM_TEST_OLLAMA_{URL,MODEL,EMBED_MODEL}`）；`count_tokens_estimated_header` 与 D39/SIGTERM/断流的等价用例对 `FakeOllama` 已在任何环境运行；另需补验 org-private 发现与探活 | G15 | 8 个 live 用例 + 1 项 org-private 补验 |
 | P3 Task 33 至 42 | 14 个 provider 的录制批次、回放、桥接器响应方向、路由与流式端到端 | G16、G17 | 数量由 adr_010 的 `N_min` 公式决定，待核实 |
 | P3 Task 43 | `sdk::stream_openai_parses_chunks_and_usage` 等 5 个流式契约 | G1 加 Task 34、35 录制或 G15 | 5 |
 | P3 Task 35 | `overload_before_commit_retried`：无机会样本时写 skip 行，属规定内的跳过 | G16 | 1，机会项最少为 0，release 下不失败但须列入发布报告 |
