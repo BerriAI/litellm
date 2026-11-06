@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT high, leader_epoch FROM event_log_watermark",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "high",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "leader_epoch",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "1220e4ddab0bea6a33834f45bc8c83c634cbe0cfb8e90d3e48003940661dd794"
+}

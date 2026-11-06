@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT litellm_ensure_partitions($1::text::regclass, 'day', 3)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "litellm_ensure_partitions",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c3ec23bb216eeb90ab338be56df500cc5378beb90689d3b98eaf7405e12b633d"
+}
