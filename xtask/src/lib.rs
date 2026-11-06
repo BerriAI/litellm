@@ -3,6 +3,7 @@
 //! Workspace automation tasks (subcommands are added by later tasks).
 
 pub mod bench_outbox;
+pub mod bench_sequencer;
 pub mod bench_upstream;
 pub mod catalog_sync;
 pub mod db;

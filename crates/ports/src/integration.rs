@@ -147,6 +147,9 @@ pub trait EventLogRepo: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<IntegrationEvent>, EventLogError>>;
 
     fn watermark(&self) -> BoxFuture<'_, Result<u64, EventLogError>>;
+
+    /// Rows still waiting in `event_outbox`.
+    fn outbox_depth(&self) -> BoxFuture<'_, Result<u64, EventLogError>>;
 }
 
 /// Proof of a cursor lease. `advance`, `fail` and `release` check `lease_epoch` against the

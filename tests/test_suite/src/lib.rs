@@ -16,6 +16,7 @@ pub mod process;
 pub mod redis;
 pub mod replay;
 pub mod sdk;
+pub mod sequencer_bench;
 pub mod server;
 pub mod spans;
 pub mod tenant;

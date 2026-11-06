@@ -14,6 +14,7 @@ pub mod end_users;
 pub mod error;
 pub mod identity;
 pub mod inference;
+pub mod integrations;
 pub mod jobs;
 pub mod ops;
 pub mod plugins;
