@@ -350,6 +350,12 @@ fn routing_policy_validation() {
         }),
         Err(PolicyError::HedgeDelay(u64::MAX))
     );
+    assert_eq!(
+        with(|p| p.probe_interval_s = NonZeroU32::new(29)),
+        Err(PolicyError::ProbeInterval(29)),
+        "a probe is a billed call to a failing deployment, never more often than every 30 s"
+    );
+    assert!(with(|p| p.probe_interval_s = NonZeroU32::new(30)).is_ok());
     assert!(
         with(|p| {
             p.fastest_response = Some(Hedge {

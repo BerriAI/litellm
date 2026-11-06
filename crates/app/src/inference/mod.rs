@@ -60,7 +60,7 @@ pub use stream::{
     post_commit_error_frames, strip_usage_chunk,
 };
 
-pub(crate) use settle::completed;
+pub(crate) use settle::{completed, failed};
 
 /// Settings of the call pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

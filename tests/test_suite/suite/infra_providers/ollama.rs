@@ -25,8 +25,8 @@ use litellm_domain::usage::{Usage, UsageSource};
 use litellm_infra_http::{HttpClients, HttpConfig, UrlPolicy};
 use litellm_infra_providers_core::stream::MAX_NDJSON_LINE_BYTES;
 use litellm_infra_providers_native::ollama::{
-    MAX_RESPONSE_BYTES, OllamaAdapter, OllamaDeps, PARAM_DEFAULT_MAX_TOKENS, PARAM_NUM_CTX,
-    PROVIDER_ID, TOKENIZER,
+    MAX_RESPONSE_BYTES, MAX_TAGS_BYTES, OllamaAdapter, OllamaDeps, PARAM_DEFAULT_MAX_TOKENS,
+    PARAM_NUM_CTX, PROVIDER_ID, TOKENIZER,
 };
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::DeploymentRow;
@@ -1533,6 +1533,119 @@ fn an_embeddings_bound_has_no_output() {
     assert_eq!(
         output.unwrap_or(Quantity::from_u64(0)),
         Quantity::from_u64(0)
+    );
+}
+
+#[test]
+fn an_embeddings_bound_covers_every_input_of_the_batch() {
+    let target = Target::new("http://127.0.0.1:1");
+    let batch = |inputs: usize| {
+        let texts: Vec<String> = (0..inputs).map(|i| format!("text {i}")).collect();
+        let request: embeddings::Request =
+            serde_json::from_value(json!({ "model": MODEL, "input": texts })).unwrap();
+        FrozenRequest {
+            body: FrozenBody::Embeddings(request),
+            raw: bytes::Bytes::new(),
+            input_tokens: None,
+            n: 1,
+            has_images: false,
+            image_count: 0,
+            tool_schema_bytes: 0,
+            streaming: false,
+        }
+    };
+    let (one, _) = units_of(
+        &target
+            .adapter
+            .bound(&target.view(), &batch(1), &price())
+            .unwrap(),
+    );
+    let (hundred, _) = units_of(
+        &target
+            .adapter
+            .bound(&target.view(), &batch(100), &price())
+            .unwrap(),
+    );
+    assert_eq!(one, Some(Quantity::from_u64(8192)));
+    assert_eq!(
+        hundred,
+        Some(Quantity::from_u64(819_200)),
+        "a hundred inputs are a hundred context windows"
+    );
+}
+
+#[test]
+fn a_call_that_sends_more_than_the_bound_covers_is_unboundable() {
+    let target = Target::new("http://127.0.0.1:1");
+    let bound = |target: &Target, body: Value| {
+        target
+            .adapter
+            .bound(&target.view(), &frozen(body, false), &price())
+    };
+    let over = bound(
+        &target,
+        json!({ "model": MODEL, "max_tokens": 100_000,
+                                     "messages": [{ "role": "user", "content": "hi" }] }),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (over.unit, over.reason),
+        ("output_text", "cap_above_model_limit")
+    );
+    assert!(bound(&target, wants(MODEL)).is_ok());
+
+    let configured = |params: &[(&str, &str)]| {
+        let params = DeploymentParams {
+            provider: params
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            ..DeploymentParams::default()
+        };
+        Target::with(
+            adapter(loopback()),
+            row("http://127.0.0.1:1", MODEL, None, params),
+        )
+    };
+    let uncapped = json!({ "model": MODEL, "messages": [{ "role": "user", "content": "hi" }] });
+    let default_over = bound(
+        &configured(&[(PARAM_DEFAULT_MAX_TOKENS, "100000")]),
+        uncapped.clone(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (default_over.unit, default_over.reason),
+        ("output_text", "cap_above_model_limit")
+    );
+    let (_, output) = units_of(
+        &bound(
+            &configured(&[(PARAM_DEFAULT_MAX_TOKENS, "64")]),
+            uncapped.clone(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        output,
+        Some(Quantity::from_u64(64)),
+        "the default the call would send"
+    );
+    let ctx_over = bound(&configured(&[(PARAM_NUM_CTX, "1000000")]), wants(MODEL)).unwrap_err();
+    assert_eq!(
+        (ctx_over.unit, ctx_over.reason),
+        ("input_uncached", "context_above_catalog")
+    );
+    assert!(bound(&configured(&[(PARAM_NUM_CTX, "4096")]), wants(MODEL)).is_ok());
+}
+
+#[tokio::test]
+async fn a_model_list_over_its_small_limit_is_refused() {
+    let upstream = fake(Behavior::Json(reply("x", None))).await;
+    let target = Target::new(&upstream.base_url());
+    upstream.queue(Behavior::Filler(MAX_TAGS_BYTES + 1));
+    let error = target.models().await.unwrap_err();
+    assert_eq!(
+        (error.class, error.sent),
+        (UpstreamErrorClass::Server, true)
     );
 }
 
