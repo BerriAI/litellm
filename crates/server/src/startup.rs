@@ -749,7 +749,8 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
             )),
             resources: Arc::clone(&resources),
             admission: Arc::clone(&admission),
-            credentials: Arc::clone(&credentials),
+            credentials: Arc::clone(&credentials)
+                as Arc<dyn litellm_app::inference::CredentialResolver>,
             sealer: team_sealer as Arc<dyn litellm_app::resources::BindingSealer>,
             snapshot: snapshot.clone(),
             clock: Arc::clone(&clock),
