@@ -44,6 +44,7 @@ pub mod limits;
 pub mod managed;
 pub mod money;
 pub mod net;
+pub mod passthrough;
 pub mod ratelimit;
 pub mod resource;
 pub mod responses;

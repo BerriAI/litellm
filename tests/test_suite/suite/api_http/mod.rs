@@ -42,6 +42,7 @@ mod error;
 mod files_routes;
 mod inference;
 mod ops;
+mod passthrough_routes;
 mod resources_routes;
 mod responses_routes;
 
