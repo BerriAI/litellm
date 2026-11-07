@@ -37,6 +37,10 @@ pub(super) struct Admitted {
     pub(super) op: OperationId,
     pub(super) key: OperationKey,
     pub(super) event_at: jiff::Timestamp,
+    /// When the operation moved to dispatched; `None` before the dispatch.
+    pub(super) dispatched: Option<jiff::Timestamp>,
+    /// When the stream committed its first chunks; only a stream has one.
+    pub(super) first_token: Option<jiff::Timestamp>,
 }
 
 impl Admitted {
@@ -56,6 +60,8 @@ impl Admitted {
             op,
             key: *key,
             event_at,
+            dispatched: None,
+            first_token: None,
         })
     }
 }

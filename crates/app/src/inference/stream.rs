@@ -19,6 +19,7 @@ use litellm_domain::ids::{DeploymentId, ModelGroupId};
 use litellm_domain::router::commit::{CommitAction, CommitBuffer, EventKind};
 use litellm_domain::router::continuation::{Emitted, disqualifying};
 use litellm_domain::router::{ContinuityDomain, UpstreamErrorClass};
+use litellm_domain::usage::event::ErrorClass;
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::billing::SettleItem;
 use litellm_ports::config::{DeploymentRow, ModelGroupRow};
@@ -742,7 +743,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         f: &Frozen<E>,
         target: &ResolvedModel,
         upstream: UpstreamStream<E::Chunk>,
-        live: LiveAttempt,
+        mut live: LiveAttempt,
         cancel: &CancellationToken,
     ) -> Result<StreamSuccess<E>, Unopened> {
         let mut feed = Feed::<E>::new(upstream, f.client_usage);
@@ -750,6 +751,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .until_commit(cancel, &f.cancel, &live.upstream_cancel, &f.chain)
             .await;
         let ttft = live.started.elapsed();
+        if reached.is_ok() {
+            live.admitted.first_token = Some(self.svc.clock.now());
+        }
         let outcome = match reached {
             Ok(opening) => {
                 return Ok(StreamSuccess {
@@ -1362,14 +1366,11 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         item.meta = if matches!(ending, Ending::Mock) {
             Self::mock_meta(f, deployment, target.group)
         } else {
-            self.event_meta(
-                f,
-                deployment,
-                target.group,
-                admitted.key.attempt_index,
-                fallback,
-            )
+            self.event_meta(f, deployment, target.group, admitted, fallback)
         };
+        if let Ending::Failed(error) = ending {
+            item.meta.error = Some(ErrorClass::Upstream(error.class));
+        }
         Ok((item, usage))
     }
 }

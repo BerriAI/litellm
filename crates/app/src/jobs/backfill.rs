@@ -69,7 +69,8 @@ impl<R: PricingRepo, G: IdGen> Job for PriceBackfill<R, G> {
                     already_applied = report.already_applied,
                     unchanged = report.unchanged,
                     unresolved = report.unresolved,
-                    failed = report.failed
+                    failed = report.failed,
+                    truncated = report.truncated
                 );
                 Ok(())
             }

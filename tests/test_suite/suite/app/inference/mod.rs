@@ -5,6 +5,7 @@ mod embeddings;
 mod hedge;
 mod metrics;
 mod mock_stream;
+mod p8_events;
 mod pipeline;
 mod services;
 

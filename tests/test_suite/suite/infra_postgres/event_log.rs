@@ -240,6 +240,10 @@ pub(super) fn usage_event(n: u64, org: Ulid, team: Ulid, key: Option<Ulid>) -> U
         session_id: None,
         credential_source: Some(CredentialSource::Deployment),
         event_at: t0(),
+        trace: None,
+        timeline: None,
+        error: None,
+        adjusts_event_id: None,
     }
 }
 

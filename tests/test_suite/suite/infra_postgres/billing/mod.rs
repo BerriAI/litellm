@@ -44,6 +44,7 @@ mod admit;
 mod concurrency;
 mod metrics;
 pub(crate) mod payload_txn;
+mod p8_events;
 mod schema;
 mod transitions;
 
@@ -223,6 +224,7 @@ impl Ledger {
             resource: ResourceRef::ModelGroup(self.group),
             deployment: None,
             provider: Some("openai".to_owned()),
+            captured_model: None,
             contract: SettlementContract::Metered,
             charge,
             bound: UpperBound {

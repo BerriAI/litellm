@@ -31,6 +31,7 @@ use litellm_app::inference::{
 };
 use litellm_app::ops::edge::{EventLogGate, EventLogVerdict, SharedStatus};
 use litellm_domain::ids::RequestId;
+use litellm_domain::usage::event::TraceRef;
 use litellm_util::secret::SecretValue;
 use serde_json::{Value, json};
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -567,6 +568,11 @@ async fn arrive<A: ApiAuthentication + 'static>(
             headers: forwarded(&parts.headers, &entry.ids),
             body: raw,
             request_id: entry.request_id,
+            trace: entry
+                .ids
+                .traceparent
+                .as_deref()
+                .and_then(TraceRef::from_traceparent),
             cancel,
         },
         in_flight,
