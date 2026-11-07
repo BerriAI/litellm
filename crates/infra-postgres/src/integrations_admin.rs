@@ -30,8 +30,8 @@ use uuid::Uuid;
 use crate::error::DbError;
 use crate::ids::{from_uuid, to_uuid, ts_from_micros, ts_to_micros};
 use crate::integrations::{
-    Boxed, IntegrationRow, PgIntegrations, breaker_state, insert_rows, record_of, repo_db,
-    replace_rows, scope_from, to_i64, to_u32, to_u64, write_error,
+    Boxed, IntegrationRow, PgIntegrations, breaker_state, insert_rows, record_of, replace_rows,
+    repo_db, scope_from, to_i64, to_u32, to_u64, write_error,
 };
 use crate::revision::bump;
 use crate::tenancy::{Audited, write_audit_details};
@@ -476,35 +476,46 @@ impl PgIntegrations {
 
     async fn owner_of(&self, r: PolicyRef) -> Result<Option<PolicyOwner>, RepoError> {
         match r {
-            PolicyRef::Org(org) => Ok(self.resolve(ScopeRef::Org(org)).await?.map(|_| PolicyOwner {
-                org,
-                team: None,
-                key: None,
-            })),
-            PolicyRef::Team(team) => Ok(self.resolve(ScopeRef::Team(team)).await?.and_then(
-                |scope| match scope {
-                    IntegrationScope::Team { org, team } => Some(PolicyOwner {
+            PolicyRef::Org(org) => {
+                Ok(self
+                    .resolve(ScopeRef::Org(org))
+                    .await?
+                    .map(|_| PolicyOwner {
                         org,
-                        team: Some(team),
+                        team: None,
                         key: None,
-                    }),
-                    IntegrationScope::Global
-                    | IntegrationScope::Org(_)
-                    | IntegrationScope::Key { .. } => None,
-                },
-            )),
-            PolicyRef::Key(key) => Ok(self.resolve(ScopeRef::Key(key)).await?.and_then(
-                |scope| match scope {
-                    IntegrationScope::Key { org, team, key } => Some(PolicyOwner {
-                        org,
-                        team: Some(team),
-                        key: Some(key),
-                    }),
-                    IntegrationScope::Global
-                    | IntegrationScope::Org(_)
-                    | IntegrationScope::Team { .. } => None,
-                },
-            )),
+                    }))
+            }
+            PolicyRef::Team(team) => {
+                Ok(self
+                    .resolve(ScopeRef::Team(team))
+                    .await?
+                    .and_then(|scope| match scope {
+                        IntegrationScope::Team { org, team } => Some(PolicyOwner {
+                            org,
+                            team: Some(team),
+                            key: None,
+                        }),
+                        IntegrationScope::Global
+                        | IntegrationScope::Org(_)
+                        | IntegrationScope::Key { .. } => None,
+                    }))
+            }
+            PolicyRef::Key(key) => {
+                Ok(self
+                    .resolve(ScopeRef::Key(key))
+                    .await?
+                    .and_then(|scope| match scope {
+                        IntegrationScope::Key { org, team, key } => Some(PolicyOwner {
+                            org,
+                            team: Some(team),
+                            key: Some(key),
+                        }),
+                        IntegrationScope::Global
+                        | IntegrationScope::Org(_)
+                        | IntegrationScope::Team { .. } => None,
+                    }))
+            }
         }
     }
 
@@ -667,11 +678,7 @@ impl PgIntegrations {
         Ok(platform_level.map(|platform_level| ConsentTargetFacts { platform_level }))
     }
 
-    async fn upsert_consent(
-        &self,
-        entry: &AuditEntry,
-        consent: &Consent,
-    ) -> Result<(), RepoError> {
+    async fn upsert_consent(&self, entry: &AuditEntry, consent: &Consent) -> Result<(), RepoError> {
         let categories: Vec<String> = consent
             .data_categories
             .iter()
@@ -749,10 +756,7 @@ impl PgIntegrations {
 }
 
 impl IntegrationAdminRepo for PgIntegrations {
-    fn resolve_scope(
-        &self,
-        r: ScopeRef,
-    ) -> Boxed<'_, Result<Option<IntegrationScope>, RepoError>> {
+    fn resolve_scope(&self, r: ScopeRef) -> Boxed<'_, Result<Option<IntegrationScope>, RepoError>> {
         Box::pin(self.resolve(r))
     }
 
@@ -808,10 +812,7 @@ impl IntegrationAdminRepo for PgIntegrations {
         Box::pin(self.audit_only(entry, action, rec))
     }
 
-    fn status(
-        &self,
-        id: IntegrationId,
-    ) -> Boxed<'_, Result<Option<IntegrationStatus>, RepoError>> {
+    fn status(&self, id: IntegrationId) -> Boxed<'_, Result<Option<IntegrationStatus>, RepoError>> {
         Box::pin(self.read_status(id))
     }
 
@@ -828,10 +829,7 @@ impl IntegrationAdminRepo for PgIntegrations {
         Box::pin(self.owner_of(r))
     }
 
-    fn policy(
-        &self,
-        r: PolicyRef,
-    ) -> Boxed<'_, Result<Option<Option<LoggingPolicy>>, RepoError>> {
+    fn policy(&self, r: PolicyRef) -> Boxed<'_, Result<Option<Option<LoggingPolicy>>, RepoError>> {
         Box::pin(self.read_policy(r))
     }
 

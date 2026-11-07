@@ -256,10 +256,17 @@ impl ListQuery {
             limit: None,
             cursor: None,
         };
-        let pairs = parts.uri.query().unwrap_or_default().split('&').filter(|pair| !pair.is_empty());
+        let pairs = parts
+            .uri
+            .query()
+            .unwrap_or_default()
+            .split('&')
+            .filter(|pair| !pair.is_empty());
         for pair in pairs {
             let (name, value) = pair.split_once('=').ok_or_else(bad_request)?;
-            let plain = value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+            let plain = value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
             if !plain {
                 return Err(bad_request());
             }
@@ -485,10 +492,7 @@ fn consent_target(raw: &str) -> Result<ConsentTarget, Fault> {
 
 type Api<A, S> = Arc<IntegrationsApi<A, S>>;
 
-async fn list_integrations<A, S>(
-    State(api): State<Api<A, S>>,
-    req: Request,
-) -> Response
+async fn list_integrations<A, S>(State(api): State<Api<A, S>>, req: Request) -> Response
 where
     A: ApiAuthentication + 'static,
     S: AdminStore,
@@ -562,10 +566,15 @@ where
     A: ApiAuthentication + 'static,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/integrations/{id}", |call| async move {
-        let rec = call.admin.get(&call.actor, parse_id(&id)?).await?;
-        Ok(record_response(StatusCode::OK, &rec))
-    })
+    run(
+        &api,
+        req,
+        "/admin/v1/integrations/{id}",
+        |call| async move {
+            let rec = call.admin.get(&call.actor, parse_id(&id)?).await?;
+            Ok(record_response(StatusCode::OK, &rec))
+        },
+    )
     .await
 }
 
@@ -578,28 +587,33 @@ where
     A: ApiAuthentication + 'static,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/integrations/{id}", |call| async move {
-        let id: IntegrationId = parse_id(&id)?;
-        let version = if_match(&call.parts)?;
-        let body: PatchBody = read_json(call.body).await?;
-        let rec = call
-            .admin
-            .update(
-                &call.actor,
-                id,
-                version,
-                IntegrationPatch {
-                    name: body.name,
-                    config: body.config,
-                    credential_id: body.credential_id,
-                    event_kinds: body.event_kinds,
-                    suppress_inherited: body.suppress_inherited,
-                    content: body.content,
-                },
-            )
-            .await?;
-        Ok(record_response(StatusCode::OK, &rec))
-    })
+    run(
+        &api,
+        req,
+        "/admin/v1/integrations/{id}",
+        |call| async move {
+            let id: IntegrationId = parse_id(&id)?;
+            let version = if_match(&call.parts)?;
+            let body: PatchBody = read_json(call.body).await?;
+            let rec = call
+                .admin
+                .update(
+                    &call.actor,
+                    id,
+                    version,
+                    IntegrationPatch {
+                        name: body.name,
+                        config: body.config,
+                        credential_id: body.credential_id,
+                        event_kinds: body.event_kinds,
+                        suppress_inherited: body.suppress_inherited,
+                        content: body.content,
+                    },
+                )
+                .await?;
+            Ok(record_response(StatusCode::OK, &rec))
+        },
+    )
     .await
 }
 
@@ -612,10 +626,15 @@ where
     A: ApiAuthentication + 'static,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/integrations/{id}", |call| async move {
-        call.admin.delete(&call.actor, parse_id(&id)?).await?;
-        Ok(StatusCode::NO_CONTENT.into_response())
-    })
+    run(
+        &api,
+        req,
+        "/admin/v1/integrations/{id}",
+        |call| async move {
+            call.admin.delete(&call.actor, parse_id(&id)?).await?;
+            Ok(StatusCode::NO_CONTENT.into_response())
+        },
+    )
     .await
 }
 
@@ -628,23 +647,28 @@ where
     A: ApiAuthentication + 'static,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/integrations/{id}/test", |call| async move {
-        let summary = call.admin.test(&call.actor, parse_id(&id)?).await?;
-        let (delivered, phase) = match summary.verdict {
-            TestVerdict::Delivered => (true, None),
-            TestVerdict::Failed(phase) => (false, Some(phase)),
-        };
-        Ok(json_response(
-            StatusCode::OK,
-            &json!({
-                "delivered": delivered,
-                "phase": phase,
-                "status": summary.status,
-                "elapsed_ms": u64::try_from(summary.elapsed.as_millis()).unwrap_or(u64::MAX),
-                "body": summary.body,
-            }),
-        ))
-    })
+    run(
+        &api,
+        req,
+        "/admin/v1/integrations/{id}/test",
+        |call| async move {
+            let summary = call.admin.test(&call.actor, parse_id(&id)?).await?;
+            let (delivered, phase) = match summary.verdict {
+                TestVerdict::Delivered => (true, None),
+                TestVerdict::Failed(phase) => (false, Some(phase)),
+            };
+            Ok(json_response(
+                StatusCode::OK,
+                &json!({
+                    "delivered": delivered,
+                    "phase": phase,
+                    "status": summary.status,
+                    "elapsed_ms": u64::try_from(summary.elapsed.as_millis()).unwrap_or(u64::MAX),
+                    "body": summary.body,
+                }),
+            ))
+        },
+    )
     .await
 }
 
@@ -657,10 +681,15 @@ where
     A: ApiAuthentication + 'static,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/integrations/{id}/status", |call| async move {
-        let status = call.admin.status(&call.actor, parse_id(&id)?).await?;
-        Ok(json_response(StatusCode::OK, &status_json(&status)))
-    })
+    run(
+        &api,
+        req,
+        "/admin/v1/integrations/{id}/status",
+        |call| async move {
+            let status = call.admin.status(&call.actor, parse_id(&id)?).await?;
+            Ok(json_response(StatusCode::OK, &status_json(&status)))
+        },
+    )
     .await
 }
 
@@ -673,10 +702,15 @@ where
     A: ApiAuthentication + 'static,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/integrations/{id}/pause", |call| async move {
-        let rec = call.admin.pause(&call.actor, parse_id(&id)?).await?;
-        Ok(record_response(StatusCode::OK, &rec))
-    })
+    run(
+        &api,
+        req,
+        "/admin/v1/integrations/{id}/pause",
+        |call| async move {
+            let rec = call.admin.pause(&call.actor, parse_id(&id)?).await?;
+            Ok(record_response(StatusCode::OK, &rec))
+        },
+    )
     .await
 }
 
@@ -689,10 +723,15 @@ where
     A: ApiAuthentication + 'static,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/integrations/{id}/resume", |call| async move {
-        let rec = call.admin.resume(&call.actor, parse_id(&id)?).await?;
-        Ok(record_response(StatusCode::OK, &rec))
-    })
+    run(
+        &api,
+        req,
+        "/admin/v1/integrations/{id}/resume",
+        |call| async move {
+            let rec = call.admin.resume(&call.actor, parse_id(&id)?).await?;
+            Ok(record_response(StatusCode::OK, &rec))
+        },
+    )
     .await
 }
 
@@ -705,15 +744,20 @@ where
     A: ApiAuthentication + 'static,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/integrations/{id}/rewind", |call| async move {
-        let id: IntegrationId = parse_id(&id)?;
-        let body: RewindBody = read_json(call.body).await?;
-        call.admin.rewind(&call.actor, id, body.to_seq).await?;
-        Ok(json_response(
-            StatusCode::OK,
-            &json!({ "cursor_seq": body.to_seq }),
-        ))
-    })
+    run(
+        &api,
+        req,
+        "/admin/v1/integrations/{id}/rewind",
+        |call| async move {
+            let id: IntegrationId = parse_id(&id)?;
+            let body: RewindBody = read_json(call.body).await?;
+            call.admin.rewind(&call.actor, id, body.to_seq).await?;
+            Ok(json_response(
+                StatusCode::OK,
+                &json!({ "cursor_seq": body.to_seq }),
+            ))
+        },
+    )
     .await
 }
 
@@ -726,29 +770,34 @@ where
     A: ApiAuthentication + 'static,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/integrations/{id}/dlq", |call| async move {
-        let query = ListQuery::parse(&call.parts)?;
-        let limit = query.limit.map(|limit| limit.min(DLQ_PAGE_MAX));
-        let entries = call
-            .admin
-            .dead_letters(&call.actor, parse_id(&id)?, limit)
-            .await?;
-        let data: Vec<Value> = entries
-            .iter()
-            .map(|view| {
-                json!({
-                    "seq": view.seq,
-                    "event_id": view.entry.event.event_id.to_string(),
-                    "kind": view.entry.event.kind.as_str(),
-                    "reason": view.entry.reason,
-                    "attempts": view.entry.attempts,
-                    "parked_at": timestamp(view.entry.parked_at),
-                    "had_content": view.entry.had_content,
+    run(
+        &api,
+        req,
+        "/admin/v1/integrations/{id}/dlq",
+        |call| async move {
+            let query = ListQuery::parse(&call.parts)?;
+            let limit = query.limit.map(|limit| limit.min(DLQ_PAGE_MAX));
+            let entries = call
+                .admin
+                .dead_letters(&call.actor, parse_id(&id)?, limit)
+                .await?;
+            let data: Vec<Value> = entries
+                .iter()
+                .map(|view| {
+                    json!({
+                        "seq": view.seq,
+                        "event_id": view.entry.event.event_id.to_string(),
+                        "kind": view.entry.event.kind.as_str(),
+                        "reason": view.entry.reason,
+                        "attempts": view.entry.attempts,
+                        "parked_at": timestamp(view.entry.parked_at),
+                        "had_content": view.entry.had_content,
+                    })
                 })
-            })
-            .collect();
-        Ok(json_response(StatusCode::OK, &json!({ "data": data })))
-    })
+                .collect();
+            Ok(json_response(StatusCode::OK, &json!({ "data": data })))
+        },
+    )
     .await
 }
 
@@ -807,17 +856,19 @@ where
     A: ApiAuthentication + 'static,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/integration-kinds", |call| async move {
-        let kinds: Vec<Value> = call.admin.kinds().iter().map(kind_json).collect();
-        Ok(json_response(StatusCode::OK, &json!({ "data": kinds })))
-    })
+    run(
+        &api,
+        req,
+        "/admin/v1/integration-kinds",
+        |call| async move {
+            let kinds: Vec<Value> = call.admin.kinds().iter().map(kind_json).collect();
+            Ok(json_response(StatusCode::OK, &json!({ "data": kinds })))
+        },
+    )
     .await
 }
 
-async fn list_exports<A, S>(
-    State(api): State<Api<A, S>>,
-    req: Request,
-) -> Response
+async fn list_exports<A, S>(State(api): State<Api<A, S>>, req: Request) -> Response
 where
     A: ApiAuthentication + 'static,
     S: AdminStore,
@@ -849,10 +900,15 @@ where
     A: ApiAuthentication + 'static,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/exports/{integration_id}/run", |call| async move {
-        call.admin.run_export(&call.actor, parse_id(&id)?).await?;
-        Ok(StatusCode::ACCEPTED.into_response())
-    })
+    run(
+        &api,
+        req,
+        "/admin/v1/exports/{integration_id}/run",
+        |call| async move {
+            call.admin.run_export(&call.actor, parse_id(&id)?).await?;
+            Ok(StatusCode::ACCEPTED.into_response())
+        },
+    )
     .await
 }
 
@@ -874,11 +930,16 @@ where
     A: ApiAuthentication + 'static,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/{owner}/{id}/logging-policy", |call| async move {
-        let owner = policy_ref(call.parts.uri.path(), &id)?;
-        let policy = call.admin.logging_policy(&call.actor, owner).await?;
-        Ok(json_response(StatusCode::OK, &json!({ "policy": policy })))
-    })
+    run(
+        &api,
+        req,
+        "/admin/v1/{owner}/{id}/logging-policy",
+        |call| async move {
+            let owner = policy_ref(call.parts.uri.path(), &id)?;
+            let policy = call.admin.logging_policy(&call.actor, owner).await?;
+            Ok(json_response(StatusCode::OK, &json!({ "policy": policy })))
+        },
+    )
     .await
 }
 
@@ -891,14 +952,19 @@ where
     A: ApiAuthentication + 'static,
     S: AdminStore,
 {
-    run(&api, req, "/admin/v1/{owner}/{id}/logging-policy", |call| async move {
-        let owner = policy_ref(call.parts.uri.path(), &id)?;
-        let policy: Option<LoggingPolicy> = read_json(call.body).await?;
-        call.admin
-            .put_logging_policy(&call.actor, owner, policy.clone())
-            .await?;
-        Ok(json_response(StatusCode::OK, &json!({ "policy": policy })))
-    })
+    run(
+        &api,
+        req,
+        "/admin/v1/{owner}/{id}/logging-policy",
+        |call| async move {
+            let owner = policy_ref(call.parts.uri.path(), &id)?;
+            let policy: Option<LoggingPolicy> = read_json(call.body).await?;
+            call.admin
+                .put_logging_policy(&call.actor, owner, policy.clone())
+                .await?;
+            Ok(json_response(StatusCode::OK, &json!({ "policy": policy })))
+        },
+    )
     .await
 }
 
@@ -985,11 +1051,26 @@ where
                 .patch(patch_integration::<A, S>)
                 .delete(delete_integration::<A, S>),
         )
-        .route(&p("/integrations/{id}/test"), post(test_integration::<A, S>))
-        .route(&p("/integrations/{id}/status"), get(integration_status::<A, S>))
-        .route(&p("/integrations/{id}/pause"), post(pause_integration::<A, S>))
-        .route(&p("/integrations/{id}/resume"), post(resume_integration::<A, S>))
-        .route(&p("/integrations/{id}/rewind"), post(rewind_integration::<A, S>))
+        .route(
+            &p("/integrations/{id}/test"),
+            post(test_integration::<A, S>),
+        )
+        .route(
+            &p("/integrations/{id}/status"),
+            get(integration_status::<A, S>),
+        )
+        .route(
+            &p("/integrations/{id}/pause"),
+            post(pause_integration::<A, S>),
+        )
+        .route(
+            &p("/integrations/{id}/resume"),
+            post(resume_integration::<A, S>),
+        )
+        .route(
+            &p("/integrations/{id}/rewind"),
+            post(rewind_integration::<A, S>),
+        )
         .route(&p("/integrations/{id}/dlq"), get(list_dead_letters::<A, S>))
         .route(
             &p("/integrations/{id}/dlq/{seq}/replay"),
@@ -1001,7 +1082,10 @@ where
         )
         .route(&p("/integration-kinds"), get(integration_kinds::<A, S>))
         .route(&p("/exports"), get(list_exports::<A, S>))
-        .route(&p("/exports/{integration_id}/run"), post(run_export::<A, S>))
+        .route(
+            &p("/exports/{integration_id}/run"),
+            post(run_export::<A, S>),
+        )
         .route(
             &p("/orgs/{id}/logging-policy"),
             get(get_policy::<A, S>).put(put_policy::<A, S>),

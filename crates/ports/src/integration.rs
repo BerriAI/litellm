@@ -660,8 +660,7 @@ pub trait IntegrationAdminRepo: Send + Sync {
         limit: u32,
     ) -> BoxFuture<'a, Result<Vec<(ExportRun, IntegrationScope)>, RepoError>>;
 
-    fn policy_owner(&self, r: PolicyRef)
-    -> BoxFuture<'_, Result<Option<PolicyOwner>, RepoError>>;
+    fn policy_owner(&self, r: PolicyRef) -> BoxFuture<'_, Result<Option<PolicyOwner>, RepoError>>;
 
     /// `None` when the row is missing, `Some(None)` when it has no policy of its own.
     fn policy(

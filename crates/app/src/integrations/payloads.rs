@@ -14,8 +14,8 @@ use litellm_domain::detect::{Finding, mask, secrets};
 use litellm_domain::ids::TeamId;
 use litellm_domain::integrations::EventContent;
 use litellm_domain::integrations::policy::{
-    ContentMode, LoggingPolicy, RedactionRule, RequestOverride, effective_content, header_permitted,
-    merge,
+    ContentMode, LoggingPolicy, RedactionRule, RequestOverride, effective_content,
+    header_permitted, merge,
 };
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::event_payloads::{PayloadRef, PayloadRepo, PayloadRepoError, SealedPayload};
