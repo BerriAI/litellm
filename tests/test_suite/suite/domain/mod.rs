@@ -29,6 +29,7 @@ mod ratelimit;
 mod resource;
 mod responses;
 pub(crate) mod router;
+mod session;
 mod state_key;
 mod state_lifecycle;
 mod usage;

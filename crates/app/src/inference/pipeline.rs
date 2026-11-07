@@ -623,7 +623,7 @@ pub(super) async fn count_texts<A: ApiAuthentication>(
 }
 
 /// The URL a call to `row` is made against: the base URL, or the Service URL of a K8s endpoint.
-pub(super) fn deployment_url(row: &DeploymentRow) -> Option<url::Url> {
+pub(crate) fn deployment_url(row: &DeploymentRow) -> Option<url::Url> {
     match &row.endpoint {
         litellm_domain::router::policy::Endpoint::Url { base_url } => Some(base_url.clone()),
         litellm_domain::router::policy::Endpoint::K8sService(service) => service.service_url().ok(),
@@ -637,7 +637,7 @@ pub(super) struct Bound {
     pub(super) unboundable: Option<Unboundable>,
 }
 
-pub(super) fn zero_bound(price: PriceVersion) -> UpperBound {
+pub(crate) fn zero_bound(price: PriceVersion) -> UpperBound {
     UpperBound {
         amount: Money::ZERO,
         units: BTreeMap::new(),
@@ -647,7 +647,7 @@ pub(super) fn zero_bound(price: PriceVersion) -> UpperBound {
 
 /// The price version the call is priced under: the snapshot's active catalog and its newest
 /// price-override revision.
-fn price_version(snapshot: &Snapshot) -> Result<PriceVersion, AppError> {
+pub(crate) fn price_version(snapshot: &Snapshot) -> Result<PriceVersion, AppError> {
     let catalog = snapshot
         .global
         .active_catalog

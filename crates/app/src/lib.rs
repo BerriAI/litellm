@@ -23,6 +23,7 @@ pub mod resources;
 pub mod responses;
 pub mod router;
 pub mod secrets;
+pub mod session;
 pub mod uploads;
 
 use litellm_ports::clock::{Clock, IdGen, RandomDraw, SecretRng};

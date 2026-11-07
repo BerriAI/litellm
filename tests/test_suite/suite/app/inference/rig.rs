@@ -134,6 +134,7 @@ impl CredentialResolver for Keys {
             STUB_MESSAGES,
             STUB_EMBED,
             STUB_RESPONSES,
+            crate::app::session::STUB_REALTIME,
             STUB_COUNT,
             ollama::PROVIDER_ID,
         ]
@@ -303,6 +304,28 @@ impl CallAdmission for Admission {
         self.inner.dispatch(t, keys)
     }
 
+    fn arm<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+    ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>> {
+        self.inner.arm(p, shape, plan)
+    }
+
+    fn settle_and_arm<'a>(
+        &'a self,
+        p: &'a Principal,
+        prev: Ticket,
+        items: Vec<SettleItem>,
+        shape: AdmissionShape,
+        next: CallPlan,
+        actual_tokens: u64,
+    ) -> BoxFuture<'a, Result<Ticket, Box<litellm_app::admission::NotArmed>>> {
+        self.inner
+            .settle_and_arm(p, prev, items, shape, next, actual_tokens)
+    }
+
     fn settle(
         &self,
         t: Ticket,
@@ -420,6 +443,7 @@ pub(crate) struct Rig {
     pub(in crate::app) stub_embed: Arc<StubEmbeddings>,
     pub(in crate::app) stub_count: Arc<StubCount>,
     pub(in crate::app) stub_responses: Arc<StubResp>,
+    pub(in crate::app) stub_realtime: Arc<crate::app::session::StubRealtimeProvider>,
     pub(in crate::app) responses_repo: PgResponseRepo,
     pub(in crate::app) resources_repo: Arc<litellm_infra_postgres::resources::PgResourceRepo>,
     pub(in crate::app) jobs_repo: Arc<litellm_infra_postgres::async_jobs::PgAsyncJobRepo>,
@@ -548,6 +572,7 @@ impl Rig {
         let stub_embed = Arc::new(StubEmbeddings::default());
         let stub_count = Arc::new(StubCount::default());
         let stub_responses = Arc::new(StubResp::default());
+        let stub_realtime = Arc::new(crate::app::session::StubRealtimeProvider::default());
         let providers = Arc::new(
             ProviderRegistry::new(
                 IDS.map(|id| adapter(id, &handle).ports())
@@ -558,6 +583,7 @@ impl Rig {
                         stub_embed.ports(),
                         stub_count.ports(),
                         stub_responses.ports(),
+                        stub_realtime.ports(),
                         tokenizing_adapter(&handle).ports(),
                         ollama_adapter(&handle).ports(),
                     ]),
@@ -737,6 +763,7 @@ impl Rig {
             bindings_sealer,
             store_counts,
             stub_responses,
+            stub_realtime,
             stub,
             stub_messages,
             stub_embed,
@@ -879,6 +906,32 @@ impl Rig {
             request_id: RequestId::from_ulid(Ulid::new()),
             cancel: tokio_util::sync::CancellationToken::new(),
         }
+    }
+
+    pub(in crate::app) fn session_inbound(
+        &self,
+        query: &[(&str, &str)],
+    ) -> litellm_app::session::SessionInbound {
+        litellm_app::session::SessionInbound {
+            creds: Some(Credentials::Bearer(self.stack.key.secret.clone())),
+            ctx: RequestContext {
+                peer: [127, 0, 0, 1].into(),
+                client_ip: [127, 0, 0, 1].into(),
+                route: "/v1/realtime".to_owned(),
+                trusted_peer: false,
+                identity_headers: BTreeMap::new(),
+            },
+            query: query
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+            request_id: RequestId::from_ulid(Ulid::new()),
+            cancel: tokio_util::sync::CancellationToken::new(),
+        }
+    }
+
+    pub(in crate::app) fn pg(&self) -> &sqlx::PgPool {
+        &self.stack.fx.h.pool
     }
 
     pub(crate) async fn call(

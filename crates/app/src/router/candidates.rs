@@ -14,6 +14,7 @@ use litellm_domain::money::UnitPrice;
 use litellm_domain::router::health::Admission;
 use litellm_domain::router::policy::Endpoint;
 use litellm_domain::router::select::CandidateFacts;
+use litellm_domain::usage::detail::EndpointFamily;
 use litellm_ports::config::{DeploymentRow, Grantee, ModelGroupRow};
 use litellm_ports::health::HealthKey;
 use litellm_ports::provider::{
@@ -277,5 +278,9 @@ fn meets(
             && providers
                 .get(&ProviderId(row.provider.clone()))
                 .is_some_and(|ports| ports.families.compact.is_some()));
-    compact && (!needs.conversation_store || row.params.conversation_store)
+    let realtime = needs.family != Some(EndpointFamily::Realtime)
+        || providers
+            .get(&ProviderId(row.provider.clone()))
+            .is_some_and(|ports| ports.families.realtime.is_some());
+    compact && realtime && (!needs.conversation_store || row.params.conversation_store)
 }

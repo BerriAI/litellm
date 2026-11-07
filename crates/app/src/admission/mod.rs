@@ -58,9 +58,9 @@ use litellm_domain::ratelimit::{InputTokens, RetryAfter, reserved_tokens};
 use litellm_domain::resource::ResourceRef;
 use litellm_ports::async_jobs::NewAsyncJob;
 use litellm_ports::billing::{
-    AdmitEffect, AdmitEffectResult, AdmitError, AdmittedOp, BillingError, BillingRepo, EffectError,
-    Lease, OperationKey, OperationSpec, SettleEffect, SettleItem, Settled, SettledItem,
-    SettlementBatch,
+    AdmissionBatch, AdmitEffect, AdmitEffectResult, AdmitError, Admitted, AdmittedOp, BillingError,
+    BillingRepo, Dispatched, EffectError, Lease, OperationKey, OperationSpec, SettleEffect,
+    SettleItem, Settled, SettledItem, SettlementBatch,
 };
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::{DeploymentRow, OrgConfig, OrgRow, TeamRow};
@@ -119,6 +119,23 @@ impl AdmissionShape {
         counts_rpm: true,
         counts_tpm: true,
         counts_concurrency: true,
+        billable: true,
+        checks_model_access: true,
+    };
+    /// The session itself (§8.18.5.1): one request and one concurrency permit, no operation.
+    pub const SESSION: AdmissionShape = AdmissionShape {
+        counts_rpm: true,
+        counts_tpm: false,
+        counts_concurrency: true,
+        billable: false,
+        checks_model_access: true,
+    };
+    /// One turn of a session (§8.18.5.2, OD-14): its tokens count against tpm and tpd, its
+    /// operation is billable, and rpm and the permit were taken by the session.
+    pub const TURN: AdmissionShape = AdmissionShape {
+        counts_rpm: false,
+        counts_tpm: true,
+        counts_concurrency: false,
         billable: true,
         checks_model_access: true,
     };
@@ -466,6 +483,35 @@ pub enum SettleError {
     /// batch); the ticket is finished.
     #[error(transparent)]
     Failed(BillingError),
+}
+
+/// The request of a ledger write that was refused: the limiter grants are compensated by
+/// dropping `pending`, and the refusal is its client-facing failure.
+fn refused(pending: Pending, e: AdmitError) -> AdmissionFailure {
+    let failure = AdmissionFailure::from_admit(e, &pending.team_scope);
+    drop(pending);
+    tracing::info!(event = "admission_refused", code = failure.code());
+    failure
+}
+
+/// The limits granted and the ledger batch built for a request, before the ledger write.
+struct Pending {
+    token: String,
+    shape: AdmissionShape,
+    limited: Limited,
+    headers: RateLimitHeaders,
+    /// The one compensation path of the granted limits while the ledger write is open.
+    armed: Armed,
+    batch: Option<AdmissionBatch>,
+    team_scope: LimitScope,
+}
+
+/// A turn boundary the ledger did not commit: nothing was settled and nothing armed. `prev` is
+/// still unfinished, holding its lease and permits.
+#[derive(Debug)]
+pub struct NotArmed {
+    pub prev: Ticket,
+    pub failure: AdmissionFailure,
 }
 
 /// A settlement to try again: the unfinished ticket, the same items and the failure.
@@ -930,6 +976,26 @@ where
         shape: AdmissionShape,
         plan: CallPlan,
     ) -> Result<Ticket, AdmissionFailure> {
+        let pending = self.pending(p, shape, plan).await?;
+        let (admitted, admit_effects) = match pending.batch.clone() {
+            None => (Vec::new(), Vec::new()),
+            Some(batch) => match self.repo.admit(batch).await {
+                Ok(admitted) => (admitted.ops, admitted.effects),
+                Err(e) => return Err(refused(pending, e)),
+            },
+        };
+        Ok(self.into_ticket(pending, admitted, admit_effects))
+    }
+
+    /// Steps 3 and the checks before 5, up to the ledger write: every limit of the plan's scopes
+    /// granted, the batch the ledger will write built. Dropping the result compensates the
+    /// limiter.
+    async fn pending(
+        &self,
+        p: &Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+    ) -> Result<Pending, AdmissionFailure> {
         let snap = self.ready(p)?;
         // The principal was assembled from a snapshot that had both rows; a newer snapshot
         // without them means they were deleted since (S4).
@@ -1004,29 +1070,32 @@ where
             cleanup: Some(self.cleanup(&limited, &token)),
             renewal: self.renewal(&limited, &token),
         };
-        let (admitted, admit_effects) =
-            match to_port_batch(p, end_user, tags, &scopes, ops, plan.admit_effects) {
-                None => (Vec::new(), Vec::new()),
-                Some(batch) => match self.repo.admit(batch).await {
-                    Ok(admitted) => (admitted.ops, admitted.effects),
-                    Err(e) => {
-                        // The guard is the one compensation path: dropping it compensates in the
-                        // background, so a cancellation from here on cannot lose it.
-                        drop(armed);
-                        let failure = AdmissionFailure::from_admit(e, &team_scope);
-                        tracing::info!(event = "admission_refused", code = failure.code());
-                        return Err(failure);
-                    }
-                },
-            };
         let usages: Vec<ScopeUsage> = limited.grants.iter().map(|g| g.usage.clone()).collect();
-        let (cleanup, renewal) = armed.hand_over();
-        Ok(Ticket {
+        Ok(Pending {
             token,
             shape,
             headers: render(&usages, self.cfg.per_scope_headers),
             limited,
-            ops: admitted,
+            armed,
+            batch: to_port_batch(p, end_user, tags, &scopes, ops, plan.admit_effects),
+            team_scope,
+        })
+    }
+
+    /// The ticket of a request whose ledger write succeeded.
+    fn into_ticket(
+        &self,
+        pending: Pending,
+        ops: Vec<AdmittedOp>,
+        admit_effects: Vec<AdmitEffectResult>,
+    ) -> Ticket {
+        let (cleanup, renewal) = pending.armed.hand_over();
+        Ticket {
+            token: pending.token,
+            shape: pending.shape,
+            headers: pending.headers,
+            limited: pending.limited,
+            ops,
             admit_effects,
             effects: Vec::new(),
             dispatched: BTreeSet::new(),
@@ -1034,7 +1103,107 @@ where
             keeper: None,
             renewal,
             cleanup,
-        })
+        }
+    }
+
+    /// The first turn of a realtime session (§8.18.5.2): admits `plan` and dispatches its
+    /// operations in one ledger transaction, so the upstream has a committed intent before it can
+    /// bill anything. A failure leaves nothing reserved and the limiter compensated.
+    pub async fn arm(
+        &self,
+        p: &Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+    ) -> Result<Ticket, AdmissionFailure> {
+        let pending = self.pending(p, shape, plan).await?;
+        let Some(batch) = pending.batch.clone() else {
+            return Err(AdmissionFailure::InvalidPlan(
+                "a turn to arm has billable operations".to_owned(),
+            ));
+        };
+        let nothing = SettlementBatch {
+            lease: None,
+            items: Vec::new(),
+            release: Vec::new(),
+            effects: Vec::new(),
+        };
+        match self
+            .repo
+            .settle_and_arm(nothing, batch, self.instance)
+            .await
+        {
+            Ok(armed) => Ok(self.armed_ticket(pending, armed.admitted, armed.dispatched)),
+            Err(e) => Err(refused(pending, e)),
+        }
+    }
+
+    /// The boundary of two turns (§8.18.5.2): settles the ended turn `prev` on `items` and
+    /// admits and dispatches `next` in one ledger transaction. The limits of `next` are granted
+    /// first and compensated when the transaction does not commit; `prev` stays unfinished then,
+    /// holding its lease and permits, so the caller can settle it on its own
+    /// ([`SettleAndArmError::Admit`]) or retry.
+    pub async fn settle_and_arm(
+        &self,
+        p: &Principal,
+        prev: Ticket,
+        items: Vec<SettleItem>,
+        shape: AdmissionShape,
+        next: CallPlan,
+        actual_tokens: u64,
+    ) -> Result<Ticket, Box<NotArmed>> {
+        let pending = match self.pending(p, shape, next).await {
+            Ok(pending) => pending,
+            Err(failure) => return Err(Box::new(NotArmed { prev, failure })),
+        };
+        let Some(batch) = pending.batch.clone() else {
+            return Err(Box::new(NotArmed {
+                prev,
+                failure: AdmissionFailure::InvalidPlan(
+                    "a turn to arm has billable operations".to_owned(),
+                ),
+            }));
+        };
+        let release = prev.unsettled_reserved(&items);
+        let settlement = SettlementBatch {
+            lease: prev.lease,
+            items,
+            release,
+            effects: prev.effects.clone(),
+        };
+        match self
+            .repo
+            .settle_and_arm(settlement, batch, self.instance)
+            .await
+        {
+            Ok(armed) => {
+                self.finish_settled(prev, actual_tokens).await;
+                Ok(self.armed_ticket(pending, armed.admitted, armed.dispatched))
+            }
+            Err(e) => Err(Box::new(NotArmed {
+                prev,
+                failure: refused(pending, e),
+            })),
+        }
+    }
+
+    /// The ticket of a turn armed by the ledger: dispatched under its lease, which a keeper
+    /// renews.
+    fn armed_ticket(
+        &self,
+        pending: Pending,
+        admitted: Admitted,
+        dispatched: Dispatched,
+    ) -> Ticket {
+        let mut ticket = self.into_ticket(pending, admitted.ops, admitted.effects);
+        ticket.dispatched = ticket.ops.iter().map(|op| op.id).collect();
+        ticket.lease = Some(dispatched.lease);
+        ticket.keeper = Some(LeaseKeeper::spawn(
+            self.repo.clone(),
+            ticket.ops.iter().map(|op| op.id).collect(),
+            dispatched.lease,
+            lease_renewal(self.repo.lease_ttl()),
+        ));
+        ticket
     }
 
     /// Step 6: moves the operations of `keys` to dispatched; the upstream call may start only

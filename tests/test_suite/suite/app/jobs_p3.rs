@@ -1153,6 +1153,18 @@ impl BillingRepo for LedgerDown {
         self.inner.dispatch(ops, owner).await
     }
 
+    async fn settle_and_arm(
+        &self,
+        settlement: ledger::SettlementBatch,
+        next: ledger::AdmissionBatch,
+        owner: InstanceId,
+    ) -> Result<ledger::ArmedTurn, ledger::AdmitError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(ledger::AdmitError::Persistence("injected".to_owned()));
+        }
+        self.inner.settle_and_arm(settlement, next, owner).await
+    }
+
     async fn settle(
         &self,
         b: ledger::SettlementBatch,
