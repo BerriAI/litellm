@@ -7,6 +7,10 @@
     },
     "event_kinds": {
       "items": {
+        "enum": [
+          "usage",
+          "usage_failed"
+        ],
         "type": "string"
       },
       "type": "array"
@@ -38,6 +42,13 @@
       "type": "object"
     },
     "template": {
+      "enum": [
+        "sample_callback",
+        "rubrik",
+        "sumologic",
+        "qualifire_eval",
+        "ramp"
+      ],
       "type": "string"
     }
   },

@@ -2644,6 +2644,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-infra-integrations-sinks"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http",
+ "jiff",
+ "litellm-domain",
+ "litellm-infra-integrations-core",
+ "litellm-ports",
+ "litellm-util",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "thiserror 2.0.21",
+ "toml",
+ "url",
+]
+
+[[package]]
 name = "litellm-infra-license"
 version = "0.1.0"
 dependencies = [
@@ -2968,6 +2988,7 @@ dependencies = [
  "litellm-infra-guardrails-core",
  "litellm-infra-http",
  "litellm-infra-integrations-core",
+ "litellm-infra-integrations-sinks",
  "litellm-infra-license",
  "litellm-infra-postgres",
  "litellm-infra-providers-compat",

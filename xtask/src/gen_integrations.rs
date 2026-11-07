@@ -991,9 +991,14 @@ fn render_registry(manifest: &IntegrationManifest) -> Option<String> {
             .iter()
             .filter(|entry| entry.delivery == delivery)
             .collect();
-        let deps = if arms.is_empty() { "_deps" } else { "deps" };
+        if arms.is_empty() {
+            out.push_str(&format!(
+                "pub fn {name}(_kind: IntegrationKind, _deps: &DriverDeps) -> Option<Arc<dyn {trait_name}>> {{\n    None\n}}\n\n"
+            ));
+            continue;
+        }
         out.push_str(&format!(
-            "pub fn {name}(kind: IntegrationKind, {deps}: &DriverDeps) -> Option<Arc<dyn {trait_name}>> {{\n    match kind {{\n"
+            "pub fn {name}(kind: IntegrationKind, deps: &DriverDeps) -> Option<Arc<dyn {trait_name}>> {{\n    match kind {{\n"
         ));
         for entry in &arms {
             let krate = entry

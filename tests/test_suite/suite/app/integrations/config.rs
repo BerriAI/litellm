@@ -20,7 +20,7 @@ use litellm_domain::integrations::{
 use litellm_infra_http::{HttpClients, HttpConfig};
 use litellm_infra_integrations_core::schema::ManifestSchemas;
 use litellm_infra_integrations_core::{EgressConfig, EgressFactory};
-use litellm_ports::integration::IntegrationRecord;
+use litellm_ports::integration::{ConfigSchemas, IntegrationRecord};
 use litellm_test_suite::fake_destination::{
     Behavior, FakeDestination, FakeDestinationDriver, FakeRegistry,
 };
@@ -131,9 +131,23 @@ fn inline_secret_keys_are_rejected() {
     }
 }
 
+/// Accepts every configuration, so a test about references sees the reference rules only and
+/// not the fields one kind's schema happens to declare.
+struct AnySchema;
+
+impl ConfigSchemas for AnySchema {
+    fn check(&self, _kind: IntegrationKind, _config: &Value) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn schema(&self, _kind: IntegrationKind) -> Option<Value> {
+        None
+    }
+}
+
 #[test]
 fn secret_ref_only_for_global_scope() {
-    let v = validator(&[]);
+    let v = ConfigValidator::new(Arc::new(AnySchema), platform_factory(), BTreeMap::new());
     let configs = [
         json!({"endpoint": GOOD, "headers": {"X-Hook-Id": "secret://env/WEBHOOK_SECRET"}}),
         json!({"endpoint": GOOD, "template": "  SECRET://env/WEBHOOK_SECRET"}),

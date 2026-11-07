@@ -60,6 +60,11 @@ fn with_block(extra: &str) -> String {
     format!("{}\n{extra}", read(INTEGRATION_MANIFEST))
 }
 
+fn undriven(text: &str) -> String {
+    text.replace("crate = \"infra-integrations-sinks\"\n", "")
+        .replace("driver = \"generic_api::GenericApiDriver\"\n", "")
+}
+
 fn rejection(src: &str) -> String {
     match parse_integration_manifest(src) {
         Err(XtaskError::Manifest(why)) => why,
@@ -218,6 +223,7 @@ fn check_detects_stale_generated_files() {
 #[test]
 fn leftovers_of_removed_manifest_entries_count_as_stale() {
     let root = sandbox("gen_integrations_orphans");
+    edit(&root, INTEGRATION_MANIFEST, undriven);
     run(&root, false).unwrap();
     let ghost = format!("{SCHEMA_DIR}/ghost.schema.json");
     std::fs::write(root.join(&ghost), "{}\n").unwrap();
@@ -539,7 +545,7 @@ fn a_driver_renders_an_explicit_registry_without_implicit_registration() {
     assert!(
         registry
             .content
-            .contains("pub fn build_export_driver(kind: IntegrationKind, _deps: &DriverDeps)")
+            .contains("pub fn build_export_driver(_kind: IntegrationKind, _deps: &DriverDeps)")
     );
     assert!(registry.content.contains("_ => None,"));
     assert!(registry.content.contains("match kind"));
@@ -564,7 +570,8 @@ fn a_driver_renders_an_explicit_registry_without_implicit_registration() {
 fn a_scheduled_driver_goes_to_the_export_builder() {
     let (_, owners, names) = committed();
     let scheduled = DRIVEN.replace("delivery = \"event\"", "delivery = \"scheduled\"");
-    let manifest = parse_integration_manifest(&with_block(&scheduled)).unwrap();
+    let base = undriven(&read(INTEGRATION_MANIFEST));
+    let manifest = parse_integration_manifest(&format!("{base}\n{scheduled}")).unwrap();
     let files = generate_integrations(&manifest, &owners, &names).unwrap();
     let registry = &files
         .iter()
@@ -582,7 +589,8 @@ fn a_scheduled_driver_goes_to_the_export_builder() {
 
 #[test]
 fn without_a_driver_no_registry_is_generated() {
-    let (manifest, owners, names) = committed();
+    let (_, owners, names) = committed();
+    let manifest = parse_integration_manifest(&undriven(&read(INTEGRATION_MANIFEST))).unwrap();
     let files = generate_integrations(&manifest, &owners, &names).unwrap();
     let mut paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
     paths.sort_unstable();

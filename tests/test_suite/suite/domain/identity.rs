@@ -772,7 +772,7 @@ mod network_session_tokens {
         assert_eq!(
             header,
             format!(
-                "t={t}, v1={}",
+                "t={t},v1={}",
                 hex::encode(reference_hmac_sha256(secret, &signed))
             )
         );

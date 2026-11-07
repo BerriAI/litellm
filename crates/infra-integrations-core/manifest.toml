@@ -2,6 +2,8 @@
 id = "generic_api"
 aliases = ["custom_callback_api"]
 family = "logs"
+crate = "infra-integrations-sinks"
+driver = "generic_api::GenericApiDriver"
 delivery = "event"
 consumes = ["usage", "usage_failed"]
 requires_content = "optional"
@@ -30,7 +32,7 @@ enum = ["json_array", "ndjson", "single"]
 
 [integration.schema.properties.event_kinds]
 type = "array"
-items = { type = "string" }
+items = { type = "string", enum = ["usage", "usage_failed"] }
 
 [integration.schema.properties.signing]
 type = "object"
@@ -44,6 +46,7 @@ type = "string"
 
 [integration.schema.properties.template]
 type = "string"
+enum = ["sample_callback", "rubrik", "sumologic", "qualifire_eval", "ramp"]
 
 [[integration]]
 id = "gcs_bucket"

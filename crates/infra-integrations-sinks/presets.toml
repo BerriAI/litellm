@@ -1,0 +1,36 @@
+[[preset]]
+name = "sample_callback"
+event_kinds = ["usage", "usage_failed"]
+secrets = ["api_key"]
+
+[preset.headers]
+Authorization = "Bearer {{secrets.api_key}}"
+
+[[preset]]
+name = "rubrik"
+event_kinds = ["usage"]
+secrets = ["api_key"]
+
+[preset.headers]
+Authorization = "Bearer {{secrets.api_key}}"
+
+[[preset]]
+name = "sumologic"
+log_format = "ndjson"
+
+[[preset]]
+name = "qualifire_eval"
+event_kinds = ["usage"]
+secrets = ["api_key"]
+
+[preset.headers]
+X-Qualifire-API-Key = "{{secrets.api_key}}"
+
+[[preset]]
+name = "ramp"
+endpoint = "https://api.ramp.com/developer/v1/ai-usage/litellm"
+event_kinds = ["usage"]
+secrets = ["api_key"]
+
+[preset.headers]
+Authorization = "Bearer {{secrets.api_key}}"

@@ -110,10 +110,10 @@ struct SsoWire {
     groups: Vec<String>,
 }
 
-/// `t=<t>, v1=<hex HMAC-SHA256(secret, "<t>.<body>")>`.
+/// `t=<t>,v1=<hex HMAC-SHA256(secret, "<t>.<body>")>`, no space after the comma (§8.20.9).
 pub fn signature_header(secret: &[u8], t: i64, body: &[u8]) -> Result<String, WebhookSigError> {
     let tag = signed(keyed(secret)?, t, body).finalize().into_bytes();
-    Ok(format!("t={t}, v1={}", hex::encode(tag)))
+    Ok(format!("t={t},v1={}", hex::encode(tag)))
 }
 
 /// Accepts a well-formed header whose timestamp is within `tolerance_s` of `now` (either side)
