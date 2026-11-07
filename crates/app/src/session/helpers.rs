@@ -32,13 +32,12 @@ use serde_json::Value;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::admission::{AdmissionShape, CallPlan, PlannedOp};
+use crate::admission::{AdmissionFailure, AdmissionShape, CallPlan, PlannedOp};
 use crate::auth::{Credentials, Principal, RequestContext, resolve_requested_model};
 use crate::billing::{Pricing, settle_item_for_end};
 use crate::catalog::lookup;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
-use crate::inference::count_tokens::counted_in_rate;
 use crate::inference::{
     PipelineServices, deployment_url, price_version, settle_with_retries, unique_keys, zero_bound,
 };
@@ -94,12 +93,8 @@ pub struct RealtimeHelpers<A: ApiAuthentication> {
     cfg: HelperConfig,
 }
 
-/// The pointers into a JSON helper body that name the model, in the order they are read.
-const MODEL_POINTERS: [&str; 3] = [
-    "/session/model",
-    "/model",
-    "/input_audio_transcription/model",
-];
+/// The shortest key lifetime the realtime API accepts.
+const MIN_KEY_SECONDS: u64 = 10;
 
 impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
     pub fn new(svc: Arc<PipelineServices<A>>, cfg: HelperConfig) -> RealtimeHelpers<A> {
@@ -112,30 +107,12 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
             .auth
             .authenticate_inference(inbound.creds.as_ref(), &inbound.ctx)
             .await?;
-        let shape = match inbound.helper {
-            RealtimeHelper::Call => AdmissionShape::WEBRTC_CALL,
-            RealtimeHelper::ClientSecret | RealtimeHelper::TranscriptionSession => {
-                AdmissionShape::COUNT_TOKENS
-            }
-        };
-        svc.admission.gate(&principal, shape).await?;
+        svc.admission
+            .gate(&principal, AdmissionShape::WEBRTC_CALL)
+            .await?;
         let (name, body) = self.named(&inbound)?;
         let requested = self.resolve(&principal, &name)?;
-        match inbound.helper {
-            RealtimeHelper::Call => self.call(&principal, &inbound, requested, body).await,
-            RealtimeHelper::ClientSecret | RealtimeHelper::TranscriptionSession => {
-                let group = requested.group;
-                let (reply, ratelimit) = counted_in_rate(
-                    svc,
-                    &principal,
-                    shape,
-                    group,
-                    self.exchange(&principal, &inbound, requested, body, None),
-                )
-                .await?;
-                Ok(HelperOutcome { reply, ratelimit })
-            }
-        }
+        self.call(&principal, &inbound, requested, body).await
     }
 
     /// The model the request names and the body to forward. A JSON body is judged and forwarded
@@ -173,12 +150,16 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
         if !document.is_object() {
             return Err(invalid("the body must be a JSON object"));
         }
-        let name = MODEL_POINTERS
-            .iter()
-            .find_map(|pointer| document.pointer(pointer).and_then(Value::as_str))
-            .map(str::to_owned)
-            .or(query)
+        let mut names =
+            models_in(&document).ok_or_else(|| invalid("a model field is not a string"))?;
+        names.extend(query);
+        let name = names
+            .first()
+            .cloned()
             .ok_or_else(|| invalid("the request needs a model"))?;
+        if names.iter().any(|other| *other != name) {
+            return Err(invalid("the request names more than one model"));
+        }
         Ok((name, inbound.body.clone()))
     }
 
@@ -241,16 +222,13 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
         inbound: &HelperInbound,
         requested: ResolvedModel,
         body: Bytes,
-        routed: Option<RouteDecision>,
+        decision: RouteDecision,
+        limits: KeyLimits,
     ) -> Result<HelperReply, AppError> {
         let svc = &*self.svc;
-        let decision = match routed {
-            Some(decision) => decision,
-            None => self.route(principal, &requested).await?,
-        };
         let started = Instant::now();
         let outcome = self
-            .forward(inbound, &decision.deployment, &requested, body)
+            .forward(inbound, &decision.deployment, &requested, body, limits)
             .await;
         svc.router.observe(
             decision.in_flight,
@@ -279,6 +257,7 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
         deployment: &DeploymentRow,
         requested: &ResolvedModel,
         body: Bytes,
+        limits: KeyLimits,
     ) -> Result<HelperReply, AppError> {
         let svc = &*self.svc;
         let ports = svc
@@ -305,7 +284,7 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
         let request = HelperRequest {
             helper: inbound.helper,
             content_type: inbound.content_type.clone(),
-            body: with_upstream_model(inbound.helper, body, &upstream_model)?,
+            body: constrain(inbound.helper, body, &upstream_model, limits)?,
             query: inbound
                 .query
                 .iter()
@@ -348,33 +327,33 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
             .params
             .max_call_seconds
             .map(|s| u64::from(s.get()));
-        let (call_bound, unboundable) = match seconds {
-            None => (
-                zero_bound(price),
-                Some(Unboundable {
-                    unit: "audio_seconds",
-                    reason: "call_not_capped",
-                }),
-            ),
-            Some(secs) => {
-                let ctx = TurnCtx {
-                    prices: &prices,
-                    adjustments: &adjustments,
-                    at: svc.clock.now(),
-                    context_tokens: Some(0),
-                    max_turn_window: Duration::from_secs(secs),
-                    audio_tokens_per_second: self.cfg.audio_tokens_per_second,
-                    max_output_tokens: deployment
-                        .params
-                        .max_response_output_tokens
-                        .map(|cap| u64::from(cap.get())),
-                    transcription: false,
-                };
-                match bound(&ctx, &price) {
-                    Ok(bound) => (bound, None),
-                    Err(reason) => (zero_bound(price), Some(reason)),
-                }
-            }
+        let secs = seconds.ok_or(AdmissionFailure::Unboundable(Unboundable {
+            unit: "audio_seconds",
+            reason: "call_not_capped",
+        }))?;
+        let ctx = TurnCtx {
+            prices: &prices,
+            adjustments: &adjustments,
+            at: svc.clock.now(),
+            context_tokens: Some(0),
+            max_turn_window: Duration::from_secs(secs),
+            audio_tokens_per_second: self.cfg.audio_tokens_per_second,
+            max_output_tokens: deployment
+                .params
+                .max_response_output_tokens
+                .map(|cap| u64::from(cap.get())),
+            transcription: false,
+        };
+        let (call_bound, unboundable) = match bound(&ctx, &price) {
+            Ok(bound) => (bound, None),
+            Err(reason) => (zero_bound(price), Some(reason)),
+        };
+        let limits = KeyLimits {
+            seconds: secs,
+            output_cap: deployment
+                .params
+                .max_response_output_tokens
+                .map(|cap| u64::from(cap.get())),
         };
         let key = OperationKey {
             request_id: inbound.request_id,
@@ -397,15 +376,22 @@ impl<A: ApiAuthentication + 'static> RealtimeHelpers<A> {
             return Err(failure.into());
         }
         let outcome = self
-            .exchange(principal, inbound, requested.clone(), body, Some(decision))
+            .exchange(
+                principal,
+                inbound,
+                requested.clone(),
+                body,
+                decision,
+                limits,
+            )
             .await;
         let end = match &outcome {
             Ok(_) => CallEnd::CompletedEstimated,
             Err(AppError::Upstream(failure)) if !failure.sent => CallEnd::NotInvoked,
             Err(_) => CallEnd::NoEvidence,
         };
-        let usage = match (end, seconds) {
-            (CallEnd::CompletedEstimated, Some(secs)) => self.call_usage(secs, &deployment),
+        let usage = match end {
+            CallEnd::CompletedEstimated => self.call_usage(secs, &deployment),
             _ => Usage::estimated(),
         };
         let item = ticket.operations().first().and_then(|admitted| {
@@ -517,26 +503,109 @@ fn call_plan(
     }
 }
 
-/// The body with the model the client named replaced by the deployment's own. An SDP offer has
-/// no model in it and goes as it is.
-fn with_upstream_model(
+/// What the gateway lets a short-lived key it issues amount to: it lives at most `seconds` and
+/// its sessions are capped to `output_cap`, the figures the call's bound is computed from.
+#[derive(Debug, Clone, Copy)]
+struct KeyLimits {
+    seconds: u64,
+    output_cap: Option<u64>,
+}
+
+/// Every `model` string of a JSON document, at any depth: the upstream may read any of them.
+/// `None` when a `model` field is not a string.
+fn models_in(value: &Value) -> Option<Vec<String>> {
+    match value {
+        Value::Object(object) => object
+            .iter()
+            .try_fold(Vec::new(), |mut found, (key, inner)| {
+                if key == "model" {
+                    found.push(inner.as_str()?.to_owned());
+                } else {
+                    found.extend(models_in(inner)?);
+                }
+                Some(found)
+            }),
+        Value::Array(items) => items.iter().try_fold(Vec::new(), |mut found, inner| {
+            found.extend(models_in(inner)?);
+            Some(found)
+        }),
+        _ => Some(Vec::new()),
+    }
+}
+
+fn set_models(value: &mut Value, model: &str) {
+    match value {
+        Value::Object(object) => {
+            for (key, inner) in object.iter_mut() {
+                if key == "model" {
+                    *inner = Value::String(model.to_owned());
+                } else {
+                    set_models(inner, model);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|inner| set_models(inner, model)),
+        _ => {}
+    }
+}
+
+fn clamp_number(slot: &mut Value, limit: u64) {
+    if slot.as_u64().is_none_or(|held| held > limit) {
+        *slot = Value::from(limit);
+    }
+}
+
+/// The body that goes upstream: every model the client named replaced by the deployment's own,
+/// the key's lifetime and its sessions' output cap held to `limits`. An SDP offer carries none
+/// of these and goes as it is.
+fn constrain(
     helper: RealtimeHelper,
     body: Bytes,
     upstream_model: &str,
+    limits: KeyLimits,
 ) -> Result<Bytes, AppError> {
-    if helper == RealtimeHelper::Call || body.is_empty() {
+    if helper == RealtimeHelper::Call {
         return Ok(body);
     }
-    let mut document: Value =
+    let mut document: Value = if body.is_empty() {
+        Value::Object(serde_json::Map::new())
+    } else {
         serde_json::from_slice(&body).map_err(|_| AppError::InvalidRequest {
             reason: "the body is not JSON".to_owned(),
-        })?;
-    if let Some(pointer) = MODEL_POINTERS
-        .iter()
-        .find(|pointer| document.pointer(pointer).is_some_and(Value::is_string))
-        && let Some(slot) = document.pointer_mut(pointer)
+        })?
+    };
+    set_models(&mut document, upstream_model);
+    if helper == RealtimeHelper::ClientSecret
+        && let Some(root) = document.as_object_mut()
     {
-        *slot = Value::String(upstream_model.to_owned());
+        let expiry = root
+            .entry("expires_after")
+            .or_insert_with(|| serde_json::json!({"anchor": "created_at"}));
+        if let Some(expiry) = expiry.as_object_mut() {
+            expiry
+                .entry("anchor")
+                .or_insert_with(|| Value::String("created_at".to_owned()));
+            let slot = expiry.entry("seconds").or_insert(Value::Null);
+            clamp_number(slot, limits.seconds);
+            if slot.as_u64().is_some_and(|held| held < MIN_KEY_SECONDS) {
+                *slot = Value::from(limits.seconds.max(MIN_KEY_SECONDS));
+            }
+        } else {
+            *expiry = serde_json::json!({"anchor": "created_at", "seconds": limits.seconds});
+        }
+        if let Some(cap) = limits.output_cap
+            && let Some(session) = root.get_mut("session").and_then(Value::as_object_mut)
+        {
+            let names = ["max_output_tokens", "max_response_output_tokens"];
+            if !names.iter().any(|name| session.contains_key(*name)) {
+                session.insert("max_output_tokens".to_owned(), Value::Null);
+            }
+            for name in names {
+                if let Some(slot) = session.get_mut(name) {
+                    clamp_number(slot, cap);
+                }
+            }
+        }
     }
     serde_json::to_vec(&document)
         .map(Bytes::from)
