@@ -292,3 +292,9 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 |---|---|---|
 | `e2e::p4_realtime_live::openai_turn_billing` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_REALTIME_MODEL` | 回合 `response.done` 真实字节对每回合结算的验收。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时因 Task 11、Task 27 未接线而失败，验收行保持"实现中" |
 | `e2e::p4_realtime_live::gemini_live_turn_billing` | `LITELLM_TEST_GEMINI_API_KEY`、`LITELLM_TEST_GEMINI_LIVE_MODEL` | Gemini Live `usageMetadata` 真实字节验收。Gemini 事件夹具来自 https://ai.google.dev/api/live 的文档示例形状（核对日期 2026-11-07，doc example, not recorded）。缺变量时 skip；变量齐备时因 Task 21e、Task 27 未接线而失败 |
+
+## 11. P4 Task 25 登记
+
+| 用例 | 变量 | 状态 |
+|---|---|---|
+| `e2e::p4_passthrough_usage_live::recorded_exchanges_parse_for_every_handler` | `LITELLM_TEST_PASSTHROUGH_RECORDINGS`（目录，布局 `<handler>/<case>.json`，见用例文件头） | 14 个用量解析器（anthropic、assembly、azure_speech、cohere、comprehend_medical、cursor、deepgram_listen、fal_ai、gemini、openai、tinyfish、transcribe、vertex_ai_live、vertex）对真实录制字节的验收。单元夹具是凭记忆写出的官方文档形状（doc example from memory, not verified against source, not recorded），来源页面写在 `suite/domain/passthrough/usage.rs` 的夹具里，尚未对照原文核对，列入待核对清单：14 个夹具的字段名、Gemini Live `responseTokenCount` 与 `responseTokensDetails` 的命名、Anthropic 与 Vertex 批次创建响应的 id 形态。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时缺任一处理器的录制即失败，验收行保持"实现中" |

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use litellm_domain::ids::{OrgId, PassthroughEndpointId};
 use litellm_domain::passthrough::headers::ProviderHeaderDecl;
 use litellm_domain::passthrough::route::{PassthroughRoute, RouteError};
+use litellm_domain::passthrough::usage::{JsonPathError, JsonUsageSpec};
 use litellm_ports::clock::IdGen;
 use litellm_ports::passthrough::{
     EndpointAuth, EndpointDraft, EndpointRow, PassthroughRepo, PassthroughStoreError,
@@ -15,7 +16,7 @@ use rust_decimal::Decimal;
 use url::{Host, Url};
 
 use super::routes::RouteTable;
-use super::{FlatCost, PassthroughTarget};
+use super::{FlatCost, PassthroughTarget, UsageSpec};
 
 const DENIED_HOSTS: [&str; 3] = ["metadata.google.internal", "metadata", "instance-data"];
 
@@ -37,6 +38,8 @@ pub enum ConfigError {
     Cost(&'static str),
     #[error("a header name is not valid")]
     HeaderName,
+    #[error("the usage parser is not acceptable: {0}")]
+    UsageParser(#[from] JsonPathError),
     #[error("the path is already used by another endpoint of the owner")]
     PathTaken,
     #[error("the endpoint changed since it was read")]
@@ -105,6 +108,9 @@ pub fn validate(draft: &EndpointDraft) -> Result<Url, ConfigError> {
     PassthroughRoute::configured(&draft.path, &draft.methods, draft.include_subpath)?;
     let url = check_target(&draft.target)?;
     check_headers(&draft.allowed_headers)?;
+    if let Some(spec) = &draft.usage_parser {
+        JsonUsageSpec::from_value(spec)?;
+    }
     if draft.cost_per_request.is_sign_negative() && !draft.cost_per_request.is_zero() {
         return Err(ConfigError::Cost("negative cost_per_request"));
     }
@@ -157,7 +163,10 @@ impl PassthroughTarget {
                 per_request: d.cost_per_request,
                 max_per_request: d.max_cost_per_request,
             },
-            has_parser: d.usage_parser.is_some(),
+            usage: match &d.usage_parser {
+                Some(spec) => UsageSpec::Jsonpath(Arc::new(JsonUsageSpec::from_value(spec)?)),
+                None => UsageSpec::None,
+            },
             body_limit: limit,
             allow_streaming: d.allow_streaming,
             allowed_headers: check_headers(&d.allowed_headers)?,

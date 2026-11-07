@@ -8,6 +8,7 @@
 
 mod config;
 mod core;
+mod usage;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -264,6 +265,7 @@ pub(crate) fn wire(rig: &Rig, anonymous_per_minute: u64) -> Wiring {
     );
     let services = rig.services();
     let service = Arc::new(PassthroughService::new(PassthroughParts {
+        jobs: Some(Arc::clone(&services.jobs)),
         repo: Arc::clone(&repo) as Arc<dyn PassthroughRepo>,
         upstream: Arc::new(upstream),
         credentials: Arc::clone(&creds) as Arc<dyn PassthroughCredentials>,

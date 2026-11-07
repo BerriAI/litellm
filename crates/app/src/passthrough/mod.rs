@@ -6,6 +6,7 @@
 mod config;
 mod forward;
 mod routes;
+mod usage;
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -32,6 +33,7 @@ use litellm_domain::money::{Money, Quantity};
 use litellm_domain::passthrough::acl::{PassthroughRouteAcl, permits};
 use litellm_domain::passthrough::headers::{ProviderHeaderDecl, request_headers, response_headers};
 use litellm_domain::passthrough::route::{HttpMethod, PassthroughRoute, suffix_of};
+use litellm_domain::passthrough::usage::{BatchCreated, MAX_BODY_BYTES, UsageParser, parser};
 use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::ratelimit::LimitCheck;
 use litellm_domain::resource::ResourceRef;
@@ -43,10 +45,10 @@ use litellm_ports::passthrough::{
     EndpointAuth, FaultKind, PassthroughCredentials, PassthroughRepo, PassthroughUpstream,
     UpstreamFault, UpstreamRequest, UpstreamResponse, UpstreamScope,
 };
-use litellm_ports::provider::{ResolvedCredentials, UpstreamError};
+use litellm_ports::provider::{ProviderJobRef, ResolvedCredentials, UpstreamError};
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use url::Url;
@@ -56,12 +58,16 @@ use crate::auth::{AuthError, Principal};
 use crate::config::SnapshotHandle;
 use crate::error::AppError;
 use crate::inference::CallAdmission;
+use crate::jobs::async_jobs::{Adoption, AsyncJobService};
+use crate::jobs::batches::BatchesEndpoint;
 use crate::resources::{IdRewriter, ManagedResourceService};
 use forward::{Charge, End, Forward, Ledger};
+use usage::{BATCH_WINDOW, Rater, Sent, Tap};
 
 pub use config::{ConfigError, PassthroughConfigService, validate};
 pub use litellm_ports::passthrough::EndpointAuth as Auth;
 pub use routes::{Audience, Hit, RouteTable};
+pub use usage::UsageSpec;
 
 const GATEWAY_ID_MARK: &[u8] = b"-lgw_";
 const ULID_LEN: usize = 26;
@@ -90,6 +96,14 @@ pub struct FlatCost {
     pub max_per_request: Option<Decimal>,
 }
 
+impl FlatCost {
+    /// The most a request of the endpoint is declared to cost.
+    pub fn bound(&self) -> Decimal {
+        self.per_request
+            .max(self.max_per_request.unwrap_or_default())
+    }
+}
+
 /// Where a passthrough request goes and under which rules.
 #[derive(Debug, Clone)]
 pub struct PassthroughTarget {
@@ -100,7 +114,7 @@ pub struct PassthroughTarget {
     pub credential: Option<CredentialId>,
     pub auth: EndpointAuth,
     pub cost: FlatCost,
-    pub has_parser: bool,
+    pub usage: UsageSpec,
     pub body_limit: usize,
     pub allow_streaming: bool,
     pub allowed_headers: BTreeSet<String>,
@@ -201,6 +215,9 @@ impl<L: RateLimiter + 'static> AnonymousGate for AnonymousThrottle<L> {
 }
 
 pub struct PassthroughParts {
+    /// Where provider batches announced by a passthrough response are registered; without it
+    /// they are billed at the declared bound.
+    pub jobs: Option<Arc<AsyncJobService>>,
     pub repo: Arc<dyn PassthroughRepo>,
     pub upstream: Arc<dyn PassthroughUpstream>,
     pub credentials: Arc<dyn PassthroughCredentials>,
@@ -343,17 +360,30 @@ fn wants_stream(req: &PassthroughRequest) -> bool {
             .unwrap_or(false)
 }
 
-fn reported_charge(headers: &[(String, String)], max: Option<Decimal>) -> Option<Money> {
-    let cost = header(headers, COST_HEADER);
-    let tokens = header(headers, TOKENS_HEADER);
-    if cost.is_none() && tokens.is_none() {
-        return None;
-    }
-    let amount = cost
-        .and_then(|raw| Decimal::from_str(raw.trim()).ok())
+/// What an upstream response says about its own cost in the `x-litellm-*` headers.
+enum Reported {
+    Absent,
+    Cost(Money),
+    /// A report with no cost in it, or a cost that is not a non-negative number: the call is
+    /// billed at the declared bound, not at what an unreadable report would make of it.
+    Unusable,
+}
+
+fn reported_charge(headers: &[(String, String)], max: Option<Decimal>) -> Reported {
+    let Some(raw) = header(headers, COST_HEADER) else {
+        return if header(headers, TOKENS_HEADER).is_some() {
+            Reported::Unusable
+        } else {
+            Reported::Absent
+        };
+    };
+    match Decimal::from_str(raw.trim())
+        .ok()
         .filter(|d| !d.is_sign_negative() || d.is_zero())
-        .map_or(Decimal::ZERO, |d| max.map_or(d, |m| d.min(m)));
-    Some(Money::new(amount))
+    {
+        Some(cost) => Reported::Cost(Money::new(max.map_or(cost, |m| cost.min(m)))),
+        None => Reported::Unusable,
+    }
 }
 
 fn upstream_error(fault: UpstreamFault) -> AppError {
@@ -641,7 +671,7 @@ impl PassthroughService {
         version: PriceVersion,
     ) -> CallPlan {
         let cost = &target.cost;
-        let (amount, unboundable) = match (target.has_parser, cost.max_per_request) {
+        let (amount, unboundable) = match (target.usage.declared(), cost.max_per_request) {
             (true, None) => (Decimal::ZERO, Some(UNBOUNDABLE)),
             (true, Some(max)) => (max, None),
             (false, max) => (cost.per_request.max(max.unwrap_or_default()), None),
@@ -763,6 +793,8 @@ impl PassthroughService {
             credential_query,
             rewriter,
         } = prepared;
+        let request_side = (ledger.is_some() && target.usage.declared())
+            .then(|| Sent::new(req.method, &url, &req.headers, &body));
         let request = UpstreamRequest {
             method: req.method,
             url,
@@ -783,8 +815,14 @@ impl PassthroughService {
         };
         match sent {
             Some(Ok(response)) => {
-                self.respond(response, target, ledger, ratelimit, rewriter, flat)
-                    .await
+                let served = Served {
+                    ledger,
+                    ratelimit,
+                    rewriter,
+                    flat,
+                    sent: request_side,
+                };
+                self.respond(&caller, response, target, served).await
             }
             Some(Err(fault)) => {
                 let end = if fault.sent {
@@ -804,20 +842,43 @@ impl PassthroughService {
 
     async fn respond(
         &self,
+        caller: &Caller<'_>,
         response: UpstreamResponse,
         target: &PassthroughTarget,
-        ledger: Option<Ledger>,
-        ratelimit: Option<RateLimitHeaders>,
-        rewriter: Option<IdRewriter>,
-        flat: Charge,
+        served: Served,
     ) -> Result<PassthroughResponse, AppError> {
+        let Served {
+            ledger,
+            ratelimit,
+            rewriter,
+            flat,
+            sent,
+        } = served;
         let UpstreamResponse {
             status,
             headers,
             body,
         } = response;
-        let charge =
-            reported_charge(&headers, target.cost.max_per_request).map_or(flat, Charge::Reported);
+        let rater = ledger.as_ref().map(|l| {
+            Rater::new(
+                self.p.snapshot.clone(),
+                l.version,
+                l.op.event_at,
+                &target.usage,
+                target.cost.bound(),
+                target.cost.max_per_request,
+            )
+        });
+        let charge = match (
+            reported_charge(&headers, target.cost.max_per_request),
+            &rater,
+        ) {
+            (Reported::Cost(amount), _) => Charge::Reported(amount),
+            (Reported::Unusable, Some(rater)) if status < 400 => {
+                rater.declared(json!({ "usage_parse": "unusable_reported_cost" }))
+            }
+            (Reported::Unusable | Reported::Absent, _) => flat,
+        };
         if !target.allow_streaming && is_event_stream(&headers) {
             drop(body);
             settle_now(ledger, End::Unknown, charge).await;
@@ -826,28 +887,68 @@ impl PassthroughService {
         let out_headers = response_headers(&headers);
         let error_status = status >= 400;
         let rewriter = rewriter.filter(|_| is_json(&headers));
-        let body = match rewriter {
-            Some(rewriter) => {
-                let bytes = self.buffered(body, target, status, &rewriter).await;
-                match bytes {
-                    Ok(bytes) => {
-                        let end = if error_status {
-                            End::UpstreamError
-                        } else {
-                            End::Completed
-                        };
-                        settle_now(ledger, end, charge).await;
-                        PassthroughBody::Complete(bytes)
-                    }
-                    Err(error) => {
-                        settle_now(ledger, End::Unknown, charge).await;
-                        return Err(error);
-                    }
+        let reading = UsageContext::new(&charge, status, sent, rater);
+        let batch_parser = reading
+            .as_ref()
+            .and_then(|context| context.batch_parser(target, status));
+        let body = match (reading, ledger, batch_parser) {
+            (Some(context), Some(ledger), Some(parser)) => {
+                let call = BatchCall {
+                    caller,
+                    target,
+                    status,
+                    parser,
+                    context: &context,
+                    rewriter: rewriter.as_ref(),
+                };
+                PassthroughBody::Complete(self.announce_batch(call, ledger, body).await?)
+            }
+            (reading, ledger, _) => {
+                let tap = reading.and_then(|context| {
+                    Tap::open(
+                        &target.usage,
+                        context.sent,
+                        status,
+                        is_event_stream(&headers),
+                        context.rater,
+                    )
+                });
+                match rewriter {
+                    Some(rewriter) => match self.buffered(body, target, status, &rewriter).await {
+                        Ok(bytes) => {
+                            let end = if error_status {
+                                End::UpstreamError
+                            } else {
+                                End::Completed
+                            };
+                            let charge = match tap {
+                                Some(mut tap) => {
+                                    tap.push(&bytes);
+                                    tap.finish()
+                                }
+                                None => charge,
+                            };
+                            settle_now(ledger, end, charge).await;
+                            PassthroughBody::Complete(bytes)
+                        }
+                        Err(error) => {
+                            settle_now(ledger, End::Unknown, charge).await;
+                            return Err(error);
+                        }
+                    },
+                    None => PassthroughBody::Stream(
+                        Forward::new(
+                            body,
+                            ledger,
+                            charge,
+                            tap,
+                            error_status,
+                            self.p.tasks.clone(),
+                        )
+                        .boxed(),
+                    ),
                 }
             }
-            None => PassthroughBody::Stream(
-                Forward::new(body, ledger, charge, error_status, self.p.tasks.clone()).boxed(),
-            ),
         };
         Ok(PassthroughResponse {
             status,
@@ -857,34 +958,211 @@ impl PassthroughService {
         })
     }
 
+    /// Reads the creation response of a provider batch, registers the batch as an asynchronous
+    /// job of the caller, and answers the client with the response. The job is registered only
+    /// from the response to this call, on the creation route of the batch collection: a batch id
+    /// that arrives in a request, or on any other route, is never registered.
+    async fn announce_batch(
+        &self,
+        call: BatchCall<'_>,
+        ledger: Ledger,
+        body: BoxStream<'static, Result<Bytes, UpstreamFault>>,
+    ) -> Result<Bytes, AppError> {
+        let BatchCall {
+            caller,
+            target,
+            status,
+            parser,
+            context,
+            rewriter,
+        } = call;
+        let limit = target.body_limit.min(MAX_BODY_BYTES);
+        let raw = match collect(body, limit, status).await {
+            Ok(raw) => raw,
+            Err(error) => {
+                let unread = context
+                    .rater
+                    .declared(json!({ "usage_parse": "batch_response_unreadable" }));
+                ledger.settle(End::Unknown, unread).await;
+                return Err(error);
+            }
+        };
+        let created = parser.batch(&context.sent.exchange(status), &raw);
+        self.register_batch(caller, target, created, ledger, &context.rater)
+            .await;
+        match rewriter {
+            Some(rewriter) => rewritten(raw, target, rewriter),
+            None => Ok(Bytes::from(raw)),
+        }
+    }
+
+    async fn register_batch(
+        &self,
+        caller: &Caller<'_>,
+        target: &PassthroughTarget,
+        created: Option<BatchCreated>,
+        ledger: Ledger,
+        rater: &Rater,
+    ) {
+        let claim = match self.batch_claim(caller, target, created) {
+            Ok(claim) => claim,
+            Err(reason) => {
+                tracing::warn!(event = "passthrough_batch_not_registered", endpoint = %target.id, reason);
+                let unregistered = rater
+                    .declared(json!({ "usage_parse": "batch_not_registered", "reason": reason }));
+                ledger.settle(End::Completed, unregistered).await;
+                return;
+            }
+        };
+        let Ledger { ticket, op, .. } = ledger;
+        let reference = ProviderJobRef::new(claim.provider_ref);
+        let adoption = Adoption {
+            principal: claim.principal,
+            ticket,
+            op: &op.key,
+            deployment: claim.deployment,
+            reference: &reference,
+            metadata: json!({
+                "source": "passthrough",
+                "endpoint": target.id.to_string(),
+                "model": claim.model,
+            }),
+            window: BATCH_WINDOW,
+        };
+        match claim.jobs.adopt::<BatchesEndpoint>(adoption).await {
+            Ok(job) => {
+                tracing::info!(event = "passthrough_batch_registered", endpoint = %target.id, %job)
+            }
+            Err(error) => {
+                tracing::error!(event = "passthrough_batch_registration_failed", endpoint = %target.id, %error);
+            }
+        }
+    }
+
+    fn batch_claim<'a>(
+        &'a self,
+        caller: &'a Caller<'_>,
+        target: &PassthroughTarget,
+        created: Option<BatchCreated>,
+    ) -> Result<BatchClaim<'a>, &'static str> {
+        let created = created.ok_or("response_without_batch")?;
+        let jobs = self.p.jobs.as_deref().ok_or("jobs_unavailable")?;
+        let Caller::Keyed(principal) = caller else {
+            return Err("anonymous_caller");
+        };
+        let deployment = target.deployment.ok_or("endpoint_without_deployment")?;
+        Ok(BatchClaim {
+            jobs,
+            principal,
+            deployment,
+            provider_ref: created.provider_ref,
+            model: created.model,
+        })
+    }
+
     async fn buffered(
         &self,
-        mut body: BoxStream<'static, Result<Bytes, UpstreamFault>>,
+        body: BoxStream<'static, Result<Bytes, UpstreamFault>>,
         target: &PassthroughTarget,
         status: u16,
         rewriter: &IdRewriter,
     ) -> Result<Bytes, AppError> {
-        let mut buf: Vec<u8> = Vec::new();
-        while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(upstream_error)?;
-            if buf.len().saturating_add(chunk.len()) > target.body_limit {
-                return Err(bad_gateway(status));
-            }
-            buf.extend_from_slice(&chunk);
-        }
-        let Ok(mut value) = serde_json::from_slice::<Value>(&buf) else {
-            return Ok(Bytes::from(buf));
-        };
-        let fields: Vec<&str> = target
-            .response_id_fields
-            .iter()
-            .map(String::as_str)
-            .collect();
-        rewriter.rewrite_response(&mut value, &fields);
-        serde_json::to_vec(&value)
-            .map(Bytes::from)
-            .map_err(|_| AppError::Internal("response encoding"))
+        let buf = collect(body, target.body_limit, status).await?;
+        rewritten(buf, target, rewriter)
     }
+}
+
+async fn collect(
+    mut body: BoxStream<'static, Result<Bytes, UpstreamFault>>,
+    limit: usize,
+    status: u16,
+) -> Result<Vec<u8>, AppError> {
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(upstream_error)?;
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(bad_gateway(status));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn rewritten(
+    buf: Vec<u8>,
+    target: &PassthroughTarget,
+    rewriter: &IdRewriter,
+) -> Result<Bytes, AppError> {
+    let Ok(mut value) = serde_json::from_slice::<Value>(&buf) else {
+        return Ok(Bytes::from(buf));
+    };
+    let fields: Vec<&str> = target
+        .response_id_fields
+        .iter()
+        .map(String::as_str)
+        .collect();
+    rewriter.rewrite_response(&mut value, &fields);
+    serde_json::to_vec(&value)
+        .map(Bytes::from)
+        .map_err(|_| AppError::Internal("response encoding"))
+}
+
+/// What a call carries from its request to its response.
+struct Served {
+    ledger: Option<Ledger>,
+    ratelimit: Option<RateLimitHeaders>,
+    rewriter: Option<IdRewriter>,
+    flat: Charge,
+    sent: Option<Sent>,
+}
+
+/// A response that is billed by what it says.
+struct UsageContext {
+    sent: Sent,
+    rater: Rater,
+}
+
+impl UsageContext {
+    fn new(charge: &Charge, status: u16, sent: Option<Sent>, rater: Option<Rater>) -> Option<Self> {
+        if !matches!(charge, Charge::Flat(_)) || !(200..300).contains(&status) {
+            return None;
+        }
+        Some(UsageContext {
+            sent: sent?,
+            rater: rater?,
+        })
+    }
+
+    fn batch_parser(
+        &self,
+        target: &PassthroughTarget,
+        status: u16,
+    ) -> Option<&'static dyn UsageParser> {
+        let UsageSpec::Provider(handler) = &target.usage else {
+            return None;
+        };
+        let parser = parser(*handler);
+        parser
+            .batch_route(&self.sent.exchange(status))
+            .then_some(parser)
+    }
+}
+
+struct BatchCall<'a> {
+    caller: &'a Caller<'a>,
+    target: &'a PassthroughTarget,
+    status: u16,
+    parser: &'static dyn UsageParser,
+    context: &'a UsageContext,
+    rewriter: Option<&'a IdRewriter>,
+}
+
+struct BatchClaim<'a> {
+    jobs: &'a AsyncJobService,
+    principal: &'a Principal,
+    deployment: DeploymentId,
+    provider_ref: String,
+    model: Option<String>,
 }
 
 async fn settle_now(ledger: Option<Ledger>, end: End, charge: Charge) {

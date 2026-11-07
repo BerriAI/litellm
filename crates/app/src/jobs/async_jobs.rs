@@ -539,6 +539,30 @@ pub struct JobCreate<'a, E: JobEndpoint> {
     pub admission: JobAdmission,
 }
 
+/// A job the provider started on a request the gateway forwarded.
+pub struct Adoption<'a> {
+    pub principal: &'a Principal,
+    pub ticket: crate::admission::Ticket,
+    pub op: &'a OperationKey,
+    pub deployment: litellm_domain::ids::DeploymentId,
+    pub reference: &'a ProviderJobRef,
+    pub metadata: Value,
+    pub window: Duration,
+}
+
+struct HandOff<'a> {
+    ticket: crate::admission::Ticket,
+    op: &'a OperationKey,
+    owner: litellm_domain::responses::Owner,
+    key: litellm_domain::ids::ApiKeyId,
+    deployment: litellm_domain::ids::DeploymentId,
+    placement: Vec<ModelGroupId>,
+    reference: &'a ProviderJobRef,
+    metadata: Value,
+    window: Duration,
+    tokens: u64,
+}
+
 /// A job with what its provider currently says of it.
 #[derive(Debug)]
 pub struct JobView<S> {
@@ -698,39 +722,76 @@ impl AsyncJobService {
                 return Err(AppError::Upstream(error));
             }
         };
-        let job = ManagedId::generate(E::PREFIX, self.ids.ulid())
-            .map_err(|_| AppError::Internal("a job id could not be generated"))?;
-        let sealed = match self.access.seal(owner.team, &job, &reference).await {
-            Ok(sealed) => sealed,
-            Err(error) => {
-                self.admission.abandon(ticket).await;
-                return Err(error);
-            }
-        };
-        let now = self.clock.now();
-        let new = NewAsyncJob {
-            job: job.clone(),
-            internal_id: self.ids.ulid(),
-            kind: E::KIND,
-            owner,
-            key,
-            deployment: deployment.id,
-            placement: vec![group],
-            metadata: admission.metadata,
-            provider_job_ref: sealed,
-            deadline_at: deadline::at(E::KIND, now, admission.completion_window),
-            first_poll_in: self.cfg.first_poll_in,
-        };
         let id = self
-            .admission
-            .accept_async(ticket, &op_key, new, tokens)
-            .await
-            .map_err(AppError::Admission)?;
+            .hand_off::<E>(HandOff {
+                ticket,
+                op: &op_key,
+                owner,
+                key,
+                deployment: deployment.id,
+                placement: vec![group],
+                reference: &reference,
+                metadata: admission.metadata,
+                window: admission.completion_window,
+                tokens,
+            })
+            .await?;
         self.repo
             .get(&id)
             .await
             .map_err(job_store_error)?
             .ok_or(AppError::Internal("a job vanished after its hand-off"))
+    }
+
+    /// Registers a job the provider already started on the caller's own request (a batch created
+    /// through a passthrough): the operation of the call becomes `async_pending` and the job is
+    /// inserted for the owner of the caller's key, in one transaction. Nothing here reads an id
+    /// from a request: `reference` is what the provider answered to this very call.
+    pub async fn adopt<E: JobEndpoint>(&self, a: Adoption<'_>) -> Result<ManagedId, AppError> {
+        let (owner, key) = owner_of(a.principal)?;
+        self.hand_off::<E>(HandOff {
+            ticket: a.ticket,
+            op: a.op,
+            owner,
+            key,
+            deployment: a.deployment,
+            placement: Vec::new(),
+            reference: a.reference,
+            metadata: a.metadata,
+            window: a.window,
+            tokens: 0,
+        })
+        .await
+    }
+
+    async fn hand_off<E: JobEndpoint>(&self, h: HandOff<'_>) -> Result<ManagedId, AppError> {
+        let job = ManagedId::generate(E::PREFIX, self.ids.ulid())
+            .map_err(|_| AppError::Internal("a job id could not be generated"))?;
+        let sealed = match self.access.seal(h.owner.team, &job, h.reference).await {
+            Ok(sealed) => sealed,
+            Err(error) => {
+                self.admission.abandon(h.ticket).await;
+                return Err(error);
+            }
+        };
+        let now = self.clock.now();
+        let new = NewAsyncJob {
+            job,
+            internal_id: self.ids.ulid(),
+            kind: E::KIND,
+            owner: h.owner,
+            key: h.key,
+            deployment: h.deployment,
+            placement: h.placement,
+            metadata: h.metadata,
+            provider_job_ref: sealed,
+            deadline_at: deadline::at(E::KIND, now, h.window),
+            first_poll_in: self.cfg.first_poll_in,
+        };
+        self.admission
+            .accept_async(h.ticket, h.op, new, h.tokens)
+            .await
+            .map_err(AppError::Admission)
     }
 
     /// Settles an operation whose submission did not start a job.
