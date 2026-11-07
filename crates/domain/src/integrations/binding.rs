@@ -7,7 +7,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::ids::{OrgId, UserId};
-use crate::integrations::IntegrationScope;
+use crate::integrations::{IntegrationScope, Template};
 
 /// The config key naming a destination's URL.
 pub const ENDPOINT_KEY: &str = "endpoint";
@@ -101,8 +101,16 @@ fn is_secret_key(key: &str) -> bool {
     SECRET_KEYS.contains(&key.as_str()) || SECRET_SUFFIXES.iter().any(|s| key.ends_with(s))
 }
 
+fn is_secret_reference(value: &Value) -> bool {
+    value
+        .as_str()
+        .and_then(|text| Template::parse(text).ok())
+        .is_some_and(|template| template.is_secret_reference())
+}
+
 /// The path of the first field of a destination's config that is named like a secret and holds
-/// a value: secrets live in credentials, the config only ever names them.
+/// a value: secrets live in credentials, the config only ever names them. A value that only
+/// refers to a credential secret (`Bearer {{secrets.NAME}}`) holds none.
 pub fn inline_secret_path(config: &Value) -> Option<String> {
     secret_field(config, "")
 }
@@ -115,7 +123,7 @@ fn secret_field(config: &Value, path: &str) -> Option<String> {
             } else {
                 format!("{path}.{key}")
             };
-            if is_secret_key(key) && !value.is_null() {
+            if is_secret_key(key) && !value.is_null() && !is_secret_reference(value) {
                 return Some(here);
             }
             secret_field(value, &here)

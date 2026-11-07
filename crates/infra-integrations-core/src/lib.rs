@@ -12,3 +12,9 @@ pub mod sink;
 mod schema_table_gen;
 
 pub use egress::{EgressConfig, EgressFactory, RESPONSE_LIMIT};
+
+/// What the composition root hands every driver constructor. Drivers that need a shared service
+/// add it here when they land, so the generated registry keeps one constructor shape.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct DriverDeps {}
