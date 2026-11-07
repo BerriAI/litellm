@@ -213,6 +213,7 @@ impl CallEndpoint for GenerateContentEndpoint {
     type Chunk = Chunk;
     const PROTOCOL: Protocol = Protocol::GenerateContent;
     const DONE: Option<&'static [u8]> = None;
+    const STRICT_BODY: bool = true;
 
     fn model(req: &Invocation) -> &str {
         &req.model

@@ -26,7 +26,7 @@ use serde_json::Value;
 use super::Inbound;
 use super::controls::call_policy;
 use super::gemini_native::{self, Countable, MEDIA_PART_TOKENS};
-use super::media_gate::pointer_free;
+use super::media_gate::{pointer_free, unique_keys};
 use super::pipeline::{check_wildcard, deployment_url};
 use super::services::PipelineServices;
 use super::settle::settle_with_retries;
@@ -129,6 +129,9 @@ fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, AppError> {
 
 impl Subject {
     fn parse(kind: Kind, body: &[u8]) -> Result<Subject, AppError> {
+        if matches!(kind, Kind::Messages | Kind::Gemini | Kind::TokenCounter) {
+            unique_keys(body).map_err(|reason| AppError::InvalidRequest { reason })?;
+        }
         match kind {
             Kind::Messages => messages_subject(body),
             Kind::ResponsesInput => parse(body).map(Subject::Input),
