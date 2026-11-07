@@ -795,3 +795,149 @@ async fn every_batch_entry_point_enforces_ownership() {
     })
     .await;
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Admitted,
+    QuotaRefused,
+    AccessRefused,
+    Unbounded,
+}
+
+fn verdict<T>(result: Result<T, AppError>) -> Verdict {
+    match result {
+        Ok(_) => Verdict::Admitted,
+        Err(AppError::Admission(AdmissionFailure::RateLimited(rejection)))
+            if rejection.scope.kind == ScopeKind::EnqueuedTokens =>
+        {
+            Verdict::QuotaRefused
+        }
+        Err(AppError::Admission(AdmissionFailure::Unboundable(_))) => Verdict::Unbounded,
+        Err(
+            AppError::Auth(AuthError::Forbidden) | AppError::ModelNotFound | AppError::NotFound,
+        ) => Verdict::AccessRefused,
+        Err(other) => panic!("{other:?}"),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Case {
+    WithinQuota,
+    OverQuota,
+    NoGroupAccess,
+    Unestimable,
+}
+
+/// The batches endpoint and a passthrough that announces a batch, admitted in the same world
+/// with the same caller: what each says of `case`.
+async fn both_entries(name: &str, case: Case) -> (Verdict, Verdict) {
+    use crate::app::passthrough::{Capture, Reply, draft, request, wire};
+    use litellm_app::passthrough::{Audience, Caller, Hit, UsageSpec};
+    use litellm_domain::passthrough::route::HttpMethod::{Get, Post};
+    use litellm_domain::passthrough::usage::Handler;
+    use litellm_ports::passthrough::PassthroughRepo;
+
+    let cap = match case {
+        Case::OverQuota => 1_000,
+        _ => 40_000,
+    };
+    let b = batches_world(name, hard("100"), Some(rate(None, Some(cap)))).await;
+    let owner = b.w.owner().await;
+    let ungranted = b.w.rig.ungranted_group("parity-ungranted").await;
+    let foreign =
+        b.w.rig
+            .deployment(
+                ungranted,
+                STUB_RESPONSES,
+                crate::app::inference::rig::closed_base(),
+                "gpt-4o",
+            )
+            .await;
+    let bounds = match case {
+        Case::WithinQuota | Case::OverQuota => vec![bound(b.w.group, 20_000, 10_000)],
+        Case::NoGroupAccess => vec![bound(ungranted, 100, 100)],
+        Case::Unestimable => Vec::new(),
+    };
+    let file = b.file(&owner, "batch", bounds).await;
+    let created = verdict(b.create(&owner, &file).await);
+
+    let wiring = wire(&b.w.rig, 1000);
+    let capture = Capture::start().await;
+    capture.reply_with(Reply {
+        body: br#"{"id":"msgbatch_parity1","type":"message_batch"}"#.to_vec(),
+        ..Reply::default()
+    });
+    let mut d = draft("/pt/anth", &capture.url());
+    d.max_cost_per_request = (!matches!(case, Case::Unestimable)).then(|| "3".parse().unwrap());
+    wiring
+        .repo
+        .write(
+            litellm_domain::ids::PassthroughEndpointId::new(Ulid::new()),
+            None,
+            &d,
+        )
+        .await
+        .unwrap();
+    wiring.config.reload().await.unwrap();
+    let Hit::Endpoint(found) = wiring
+        .table
+        .lookup(Get, "/pt/anth/x", Audience::Org(owner.org))
+    else {
+        panic!("no endpoint");
+    };
+    let mut target = (*found).clone();
+    target.usage = UsageSpec::Provider(Handler::Anthropic);
+    target.deployment = Some(match case {
+        Case::NoGroupAccess => foreign,
+        _ => b.w.deployment,
+    });
+    let body = match case {
+        Case::OverQuota => "x".repeat(2_000),
+        _ => "x".repeat(100),
+    };
+    let announced = verdict(
+        wiring
+            .service
+            .call(
+                Caller::Keyed(&owner),
+                &target,
+                request(Post, "/pt/anth/v1/messages/batches", body.as_bytes()),
+            )
+            .await,
+    );
+    let sent = capture.seen().len();
+    assert_eq!(
+        sent == 1,
+        announced == Verdict::Admitted,
+        "{name}: only an admitted batch is sent"
+    );
+    b.w.close().await;
+    (created, announced)
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn create_and_passthrough_batch_registration_admit_alike() {
+    bounded(async {
+        let table = [
+            ("batch_parity_within", Case::WithinQuota, Verdict::Admitted),
+            ("batch_parity_over", Case::OverQuota, Verdict::QuotaRefused),
+            (
+                "batch_parity_access",
+                Case::NoGroupAccess,
+                Verdict::AccessRefused,
+            ),
+            (
+                "batch_parity_unbounded",
+                Case::Unestimable,
+                Verdict::Unbounded,
+            ),
+        ];
+        for (name, case, expected) in table {
+            let (created, announced) = both_entries(name, case).await;
+            assert_eq!(created, expected, "{case:?}: the batches endpoint");
+            assert_eq!(announced, expected, "{case:?}: the passthrough");
+        }
+    })
+    .await;
+}

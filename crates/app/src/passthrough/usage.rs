@@ -21,7 +21,11 @@ use serde_json::json;
 use url::Url;
 
 use super::forward::{Charge, Declared, Metered};
-use crate::config::SnapshotHandle;
+use litellm_domain::ids::{DeploymentId, ModelGroupId};
+
+use crate::auth::Principal;
+use crate::config::{Snapshot, SnapshotHandle};
+use crate::router::group_deployments;
 
 /// How long the provider has to finish a batch a passthrough announced.
 pub(super) const BATCH_WINDOW: Duration = Duration::from_secs(24 * 3600);
@@ -53,6 +57,7 @@ pub(super) struct Sent {
     query: Option<String>,
     headers: Vec<(String, String)>,
     body: Bytes,
+    truncated: bool,
 }
 
 impl Sent {
@@ -72,6 +77,7 @@ impl Sent {
             } else {
                 Bytes::new()
             },
+            truncated: body.len() > MAX_BODY_BYTES,
         }
     }
 
@@ -82,6 +88,7 @@ impl Sent {
             query: self.query.as_deref(),
             request_headers: &self.headers,
             request_body: &self.body,
+            request_truncated: self.truncated,
             status,
         }
     }
@@ -345,4 +352,30 @@ impl Tap {
         self.rater
             .declared(json!({ "usage_parse": "cut", "partial_usage": partial }))
     }
+}
+
+/// The model groups the caller may use that hold `deployment`: where a batch created on it is
+/// placed. None means the caller has no access to the deployment, and no batch is created.
+pub(super) fn placement_of(
+    snapshot: &Snapshot,
+    principal: &Principal,
+    deployment: DeploymentId,
+) -> Vec<ModelGroupId> {
+    let org_groups = snapshot
+        .orgs
+        .get(&principal.org)
+        .into_iter()
+        .flat_map(|org| org.model_groups.iter());
+    snapshot
+        .global
+        .model_groups
+        .iter()
+        .chain(org_groups)
+        .map(|group| group.id)
+        .filter(|group| {
+            group_deployments(snapshot, principal, *group)
+                .iter()
+                .any(|row| row.id == deployment)
+        })
+        .collect()
 }

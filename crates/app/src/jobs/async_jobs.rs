@@ -548,6 +548,10 @@ pub struct Adoption<'a> {
     pub reference: &'a ProviderJobRef,
     pub metadata: Value,
     pub window: Duration,
+    /// The model groups of the deployment the caller may use; empty is refused.
+    pub placement: Vec<ModelGroupId>,
+    /// The enqueued tokens the call reserved at admission.
+    pub tokens: u64,
 }
 
 struct HandOff<'a> {
@@ -749,17 +753,21 @@ impl AsyncJobService {
     /// from a request: `reference` is what the provider answered to this very call.
     pub async fn adopt<E: JobEndpoint>(&self, a: Adoption<'_>) -> Result<ManagedId, AppError> {
         let (owner, key) = owner_of(a.principal)?;
+        if a.placement.is_empty() {
+            self.admission.abandon(a.ticket).await;
+            return Err(AppError::ModelNotFound);
+        }
         self.hand_off::<E>(HandOff {
             ticket: a.ticket,
             op: a.op,
             owner,
             key,
             deployment: a.deployment,
-            placement: Vec::new(),
+            placement: a.placement,
             reference: a.reference,
             metadata: a.metadata,
             window: a.window,
-            tokens: 0,
+            tokens: a.tokens,
         })
         .await
     }

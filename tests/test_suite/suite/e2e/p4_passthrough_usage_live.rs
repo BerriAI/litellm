@@ -46,6 +46,7 @@ fn check(handler: Handler, file: &Path) -> Result<(), String> {
         query,
         request_headers: &headers,
         request_body: text(&recording, "request_body").as_bytes(),
+        request_truncated: false,
         status: recording
             .get("status")
             .and_then(Value::as_u64)

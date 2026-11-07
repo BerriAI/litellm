@@ -110,6 +110,20 @@ fn file_spec(id: &str, role: &'static str) -> DerivedSpec {
     }
 }
 
+/// The admission effect that reserves `tokens` of the enqueued-token quotas of the caller's key
+/// and team; `None` when no quota is set. Every batch, created through the batches endpoint or
+/// announced by a passthrough, is admitted through it.
+pub(crate) fn reserve_enqueued(
+    facts: &litellm_domain::admission::scopes::PrincipalFacts,
+    tokens: u64,
+) -> Option<AdmitEffect> {
+    let quotas: Vec<EnqueuedQuota> = enqueued_quotas(facts)
+        .into_iter()
+        .map(|(scope, cap)| EnqueuedQuota { scope, cap })
+        .collect();
+    (!quotas.is_empty()).then_some(AdmitEffect::ReserveEnqueued { quotas, tokens })
+}
+
 impl JobEndpoint for BatchesEndpoint {
     type Create = BatchCreate;
     type Status = batches::Batch;
@@ -365,17 +379,11 @@ impl BatchesService {
         let version = price_version(&snapshot)?;
         let plan = self.plan(&snapshot, principal, &deployment, &bounds, &row, version)?;
         let tokens = plan.input.saturating_add(plan.output);
-        let quotas: Vec<EnqueuedQuota> = enqueued_quotas(&principal.facts)
-            .into_iter()
-            .map(|(scope, cap)| EnqueuedQuota { scope, cap })
-            .collect();
         let mut effects = vec![AdmitEffect::VerifyBatchBounds {
             file: file.id.clone(),
             expected: bounds_digest(&bounds),
         }];
-        if !quotas.is_empty() {
-            effects.push(AdmitEffect::ReserveEnqueued { quotas, tokens });
-        }
+        effects.extend(reserve_enqueued(&principal.facts, tokens));
         let metadata = json!({
             "input_file_id": req.input_file_id,
             "endpoint": req.endpoint,
