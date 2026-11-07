@@ -296,6 +296,7 @@ async def test_call_tool_threads_logging_obj_into_both_hooks():
         auth_profile_id=None,
         additional_auth=None,
         auth_profiles_unreadable=False,
+        dynamic_url=None,
     )
     mgr._resolve_oauth2_headers_for_tool_call = mock.AsyncMock(return_value=None)
     mgr._call_regular_mcp_tool = mock.AsyncMock(return_value=mock.MagicMock())
