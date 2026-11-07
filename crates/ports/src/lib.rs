@@ -13,6 +13,7 @@ pub mod continuity;
 pub mod credentials;
 pub mod egress;
 pub mod end_users;
+pub mod event_payloads;
 pub mod guardrail;
 pub mod health;
 pub mod idempotency;

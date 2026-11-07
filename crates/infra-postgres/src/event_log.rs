@@ -17,6 +17,7 @@ use litellm_domain::alerting::outbox_dedup_window;
 use litellm_domain::ids::{ApiKeyId, EventId, IntegrationId, OrgId, TeamId};
 use litellm_domain::integrations::{EventBody, EventKind, IntegrationEvent, IntegrationScope};
 use litellm_ports::clock::Clock;
+use litellm_ports::event_payloads::{PayloadRef, PayloadRepo, PayloadRepoError, StoredPayload};
 use litellm_ports::integration::{
     DEFAULT_EVENT_LOG_RETENTION, EVENT_NOTIFY_CHANNEL, EventLogError, EventLogRepo,
     EventLogRetentionRepo, RangeQuery, RetentionOutcome, SequenceOutcome, StalledDestination,
@@ -717,6 +718,68 @@ impl EventLogRetentionRepo for PgEventLogRetention {
                 .await
                 .map_err(|e| retention_failed("commit", e))?;
             Ok(done.rows_affected())
+        })
+    }
+}
+
+/// [`PayloadRepo`] over the jobs pool: reads the sealed bodies the settlement transaction wrote
+/// (§8.19.8). Rows are only ever deleted by [`PgEventLogRetention`].
+#[derive(Clone)]
+pub struct PgEventPayloads {
+    pool: PgPool,
+}
+
+impl std::fmt::Debug for PgEventPayloads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgEventPayloads").finish_non_exhaustive()
+    }
+}
+
+impl PgEventPayloads {
+    pub fn new(pools: &PgPools) -> PgEventPayloads {
+        PgEventPayloads {
+            pool: pools.jobs().clone(),
+        }
+    }
+}
+
+impl PayloadRepo for PgEventPayloads {
+    fn get<'a>(
+        &'a self,
+        team: TeamId,
+        payload_ref: PayloadRef,
+    ) -> Boxed<'a, Result<Option<StoredPayload>, PayloadRepoError>> {
+        Box::pin(async move {
+            let row = sqlx::query!(
+                r#"SELECT sealed, redaction_version,
+                          (extract(epoch FROM expires_at) * 1000000)::bigint AS "expires_us!"
+                     FROM event_payloads WHERE payload_ref = $1 AND team_id = $2"#,
+                to_uuid(payload_ref.ulid()),
+                to_uuid(team.ulid())
+            )
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| {
+                let code = match &e {
+                    sqlx::Error::Database(database) => database.code().map(|c| c.into_owned()),
+                    _ => None,
+                };
+                tracing::error!(
+                    event = "event_payload_read_failed",
+                    sqlstate = code.as_deref().unwrap_or("none")
+                );
+                PayloadRepoError("read")
+            })?;
+            row.map(|r| {
+                Ok(StoredPayload {
+                    sealed: r.sealed,
+                    redaction_version: u32::try_from(r.redaction_version)
+                        .map_err(|_| PayloadRepoError("redaction_version"))?,
+                    expires_at: Timestamp::from_microsecond(r.expires_us)
+                        .map_err(|_| PayloadRepoError("expires_at"))?,
+                })
+            })
+            .transpose()
         })
     }
 }

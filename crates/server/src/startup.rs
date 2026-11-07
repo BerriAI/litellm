@@ -39,6 +39,7 @@ use litellm_app::inference::models::Models;
 use litellm_app::inference::{
     BoundedCache, CredentialResolver, PipelineServices, PlatformCapabilities, Tokenizers,
 };
+use litellm_app::integrations::NoContent;
 use litellm_app::jobs::{
     ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, IdempotencyCleanup,
     JobScheduler, KeyLifecycle, ModelDiscovery, PartitionMaintenance, PriceBackfill, ProbeServices,
@@ -875,6 +876,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         ids,
         rng,
         capabilities: Arc::new(capabilities),
+        content: Arc::new(NoContent),
         credentials,
         cfg: cfg
             .inference

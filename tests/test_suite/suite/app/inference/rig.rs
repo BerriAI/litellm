@@ -653,6 +653,7 @@ impl Rig {
                     .map(|id| ((*id).to_owned(), adapter(id, &stack.running.handle)))
                     .collect(),
             )),
+            content: Arc::new(litellm_app::integrations::NoContent),
             cfg,
             tasks: tokio_util::task::TaskTracker::new(),
         };

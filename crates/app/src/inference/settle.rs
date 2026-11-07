@@ -22,8 +22,10 @@ use rust_decimal::prelude::ToPrimitive;
 
 use super::services::CallAdmission;
 use crate::admission::{SettleError, Ticket};
+use crate::auth::Principal;
 use crate::billing::{Pricing, settle_item_for_end};
 use crate::error::AppError;
+use crate::integrations::CallContent;
 
 /// Pause before the first retry of a ledger write that PostgreSQL did not confirm; it grows with each.
 const SETTLE_BACKOFF: Duration = Duration::from_millis(100);
@@ -221,4 +223,32 @@ pub(super) async fn settle_with_retries(
         }
     }
     Err(AppError::SettlementUnavailable)
+}
+
+/// Seals the content of a completed call under its logging policy and attaches it to the
+/// settlement item of `op`, so the settlement transaction stores it beside the usage event. A
+/// call whose policy keeps no content costs nothing here: the request and response are not
+/// serialized.
+pub(super) async fn attach_content(
+    content: &dyn CallContent,
+    principal: &Principal,
+    request: &serde_json::Value,
+    response: &(impl serde::Serialize + Sync),
+    op: OperationId,
+    items: &mut [SettleItem],
+) {
+    let Some(plan) = content.plan(principal, None) else {
+        return;
+    };
+    let Ok(response) = serde_json::to_value(response) else {
+        tracing::warn!(
+            event = "event_content_not_kept",
+            reason = "response_not_serializable"
+        );
+        return;
+    };
+    let Some(item) = items.iter_mut().find(|item| item.op == op) else {
+        return;
+    };
+    item.meta.payload = content.seal(&plan, request, &response).await;
 }

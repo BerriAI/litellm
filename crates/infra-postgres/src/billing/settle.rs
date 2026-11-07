@@ -34,6 +34,7 @@ use litellm_ports::billing::{
     SettledItem, SettlementBatch,
 };
 use litellm_ports::clock::IdGen;
+use litellm_ports::event_payloads::SealedPayload;
 use rust_decimal::Decimal;
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -433,6 +434,7 @@ async fn write(
         return Ok(());
     }
     let billable: Vec<Uuid> = applied
+    write_payloads(tx, applied, n).await?;
         .iter()
         .filter(|a| a.moves_reservations() && a.charge.counts_toward_budget())
         .map(|a| a.row.id)
@@ -839,6 +841,7 @@ struct OutboxRow {
     metadata: Value,
     dedup_key: Option<String>,
 }
+    payload_ref: Option<Uuid>,
 
 /// One `deployment_contract_pauses` row (R8).
 struct PauseRow {
@@ -893,6 +896,11 @@ impl Plan {
                 if let (Some(deployment), false) = (a.row.deployment_id, s.overage.is_empty()) {
                     let (row, pause) = overage(a, deployment, &s.overage, idgen)?;
                     outbox.push(row);
+                    payload_ref: s
+                        .meta
+                        .payload
+                        .as_ref()
+                        .map(|p| to_uuid(p.payload_ref.ulid())),
                     if paused.insert(deployment) {
                         pauses.push(pause);
                     }
@@ -949,6 +957,7 @@ fn overage(
             deployment_id: deployment,
             operation_id: a.row.id,
             meters,
+            payload_ref: None,
         },
     ))
 }
@@ -1013,6 +1022,7 @@ fn alerts(
                 )),
             });
         }
+                payload_ref: None,
     }
     Ok(rows)
 }
@@ -1615,6 +1625,57 @@ async fn write_outbox(
 ) -> Result<(), BillingError> {
     let event_ids: Vec<Uuid> = plan.outbox.iter().map(|row| row.event_id).collect();
     let kinds: Vec<String> = plan.outbox.iter().map(|row| row.kind.to_owned()).collect();
+/// The sealed bodies of the settled events (§8.19.8, D28), in one statement ahead of the account
+/// lock so that the statements after the lock stay at two. Nothing is sent when no event carries
+/// a body.
+async fn write_payloads(
+    tx: &mut Transaction<'static, Postgres>,
+    applied: &[Applied],
+    n: &mut Statements,
+) -> Result<(), BillingError> {
+    let payloads: Vec<&SealedPayload> = applied
+        .iter()
+        .filter_map(Applied::settlement)
+        .filter_map(|s| s.meta.payload.as_ref())
+        .collect();
+    if payloads.is_empty() {
+        return Ok(());
+    }
+    let refs: Vec<Uuid> = payloads
+        .iter()
+        .map(|p| to_uuid(p.payload_ref.ulid()))
+        .collect();
+    let teams: Vec<Uuid> = payloads.iter().map(|p| to_uuid(p.team.ulid())).collect();
+    let sealed: Vec<Vec<u8>> = payloads.iter().map(|p| p.sealed.clone()).collect();
+    let versions: Vec<i32> = payloads
+        .iter()
+        .map(|p| i32::try_from(p.redaction_version))
+        .collect::<Result<_, _>>()
+        .map_err(persistence)?;
+    let expiries: Vec<i64> = payloads
+        .iter()
+        .map(|p| ts_to_micros(p.expires_at))
+        .collect();
+    n.sent();
+    sqlx::query!(
+        "INSERT INTO event_payloads (payload_ref, event_day, team_id, sealed, redaction_version,
+                                     expires_at)
+         SELECT p.payload_ref, (clock_timestamp() AT TIME ZONE 'UTC')::date, p.team_id, p.sealed,
+                p.redaction_version, timestamptz 'epoch' + p.expires_us * interval '1 microsecond'
+           FROM unnest($1::uuid[], $2::uuid[], $3::bytea[], $4::int4[], $5::int8[])
+                AS p(payload_ref, team_id, sealed, redaction_version, expires_us)",
+        &refs,
+        &teams,
+        &sealed,
+        &versions,
+        &expiries
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(persistence)?;
+    Ok(())
+}
+
     let orgs: Vec<Uuid> = plan.outbox.iter().map(|row| row.org_id).collect();
     let teams: Vec<Uuid> = plan.outbox.iter().map(|row| row.team_id).collect();
     let metadata: Vec<Value> = plan.outbox.iter().map(|row| row.metadata.clone()).collect();
@@ -1628,11 +1689,12 @@ async fn write_outbox(
     let pause_meters: Vec<Value> = plan.pauses.iter().map(|p| p.meters.clone()).collect();
     let usage_rows = sqlx::query_scalar!(
         r#"WITH ob AS (
-             INSERT INTO event_outbox (event_id, kind, org_id, team_id, metadata, dedup_key)
-             SELECT e.event_id, e.kind, e.org_id, e.team_id, e.metadata, e.dedup_key
-               FROM unnest($1::uuid[], $2::text[], $3::uuid[], $4::uuid[], $5::jsonb[], $6::text[])
-                    WITH ORDINALITY AS e(event_id, kind, org_id, team_id, metadata, dedup_key, ord)
+             INSERT INTO event_outbox (event_id, kind, org_id, team_id, metadata, dedup_key, payload_ref)
+             SELECT e.event_id, e.kind, e.org_id, e.team_id, e.metadata, e.dedup_key, e.payload_ref
+               FROM unnest($1::uuid[], $2::text[], $3::uuid[], $4::uuid[], $5::jsonb[], $6::text[], $10::uuid[])
+                    WITH ORDINALITY AS e(event_id, kind, org_id, team_id, metadata, dedup_key, payload_ref, ord)
               ORDER BY e.ord
+    let payload_refs: Vec<Option<Uuid>> = plan.outbox.iter().map(|row| row.payload_ref).collect();
              ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
              RETURNING kind),
            pz AS (
@@ -1643,7 +1705,7 @@ async fn write_outbox(
               ORDER BY p.deployment_id
              ON CONFLICT (deployment_id) DO NOTHING
              RETURNING 1 AS one)
-           SELECT count(*) FILTER (WHERE kind = 'usage') AS "usage!" FROM ob"#,
+           SELECT count(*) FILTER (WHERE kind IN ('usage', 'usage_failed')) AS "usage!" FROM ob"#,
         &event_ids,
         &kinds,
         &orgs,
@@ -1652,7 +1714,8 @@ async fn write_outbox(
         &dedup as &[Option<String>],
         &pause_deployments,
         &pause_ops,
-        &pause_meters
+        &pause_meters,
+        &payload_refs as &[Option<Uuid>]
     )
     .fetch_one(&mut **tx)
     .await

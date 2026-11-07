@@ -1,6 +1,6 @@
 //! The stable event shape handed to every destination (§8.19.4).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ids::{ApiKeyId, EventId, OrgId, TeamId};
@@ -91,7 +91,7 @@ impl EventBody {
 
 /// Redacted message and response bodies; present only when the effective logging policy and
 /// the destination both allow content.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventContent {
     pub messages: Value,
     pub response: Value,

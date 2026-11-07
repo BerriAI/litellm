@@ -38,8 +38,8 @@ use super::pipeline::{
     CallPipeline, Frozen, Observed, context_capacity, deployment_url, plugin_error,
 };
 use super::settle::{
-    Admitted, OwnedPricing, completed, extra_tokens, failed_item, llm_detail, media_generated,
-    settle_with_retries, tokens_of,
+    Admitted, OwnedPricing, attach_content, completed, extra_tokens, failed_item, llm_detail,
+    media_generated, settle_with_retries, tokens_of,
 };
 use super::stream::{LiveAttempt, StreamSuccess, UpstreamStream};
 use super::{CallEndpoint, CallResponse, ResponseBody};
@@ -1013,6 +1013,16 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 return Err(error);
             }
         };
+        let mut items = items;
+        attach_content(
+            &*svc.content,
+            &f.principal,
+            &f.body,
+            &resp,
+            admitted.op,
+            &mut items,
+        )
+        .await;
         let cost = items
             .iter()
             .try_fold(Money::ZERO, |sum, item| sum.checked_add(item.cost.total))
@@ -1393,6 +1403,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 "attempt": attempt,
                 "fallback": fallback,
             })),
+            payload: None,
         }
     }
 
