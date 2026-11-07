@@ -25,8 +25,11 @@ pub enum PassthroughStoreError {
     Corrupt(String),
     #[error("the path is already used by another endpoint of the owner")]
     PathTaken,
-    #[error("the endpoint changed or does not exist")]
+    #[error("the endpoint changed since it was read")]
     Conflict,
+    /// No endpoint of that id in the owner scope: missing and another owner's are one answer.
+    #[error("no such endpoint")]
+    NotFound,
 }
 
 /// Whether callers of an endpoint must present an API key.
@@ -90,10 +93,11 @@ pub trait PassthroughRepo: Send + Sync {
         draft: &'a EndpointDraft,
     ) -> BoxFuture<'a, Result<EndpointRow, PassthroughStoreError>>;
 
-    /// Soft-deletes the endpoint while it is at `expected_version`.
+    /// Soft-deletes the endpoint of the owner scope `scope` while it is at `expected_version`.
     fn delete(
         &self,
         id: PassthroughEndpointId,
+        scope: Option<OrgId>,
         expected_version: u64,
     ) -> BoxFuture<'_, Result<(), PassthroughStoreError>>;
 

@@ -369,7 +369,7 @@ impl World {
     }
 
     pub(crate) fn target(&self, method: HttpMethod, path: &str) -> Arc<PassthroughTarget> {
-        match self.table.lookup(method, path, Audience::Anyone) {
+        match self.table.lookup(method, path, Audience::Org(self.principal.org)) {
             Hit::Endpoint(target) => target,
             Hit::Pass => panic!("no endpoint serves {path}"),
         }

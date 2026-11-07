@@ -20,15 +20,21 @@ const HOP_BY_HOP: [&str; 9] = [
     "upgrade",
 ];
 
+/// The headers the gateway accepts a caller's API key in. The one list: the HTTP edge reads its
+/// credentials from these names, and none of them ever goes upstream.
+pub const AUTHORIZATION: &str = "authorization";
+pub const X_API_KEY: &str = "x-api-key";
+pub const X_LITELLM_API_KEY: &str = "x-litellm-api-key";
+pub const X_GOOG_API_KEY: &str = "x-goog-api-key";
+pub const INBOUND_CREDENTIAL_HEADERS: [&str; 4] =
+    [AUTHORIZATION, X_API_KEY, X_LITELLM_API_KEY, X_GOOG_API_KEY];
+
 /// Never leave the gateway, whatever an endpoint allows: the caller's credentials and the
 /// headers that name the caller's route.
-const CLIENT_FLOOR: [&str; 15] = [
-    "authorization",
-    "x-api-key",
+const CLIENT_FLOOR: [&str; 12] = [
     "api-key",
     "anthropic-api-key",
     "ocp-apim-subscription-key",
-    "x-litellm-api-key",
     "cookie",
     "cookie2",
     "forwarded",
@@ -121,7 +127,8 @@ fn connection_tokens(headers: &[(String, String)]) -> BTreeSet<String> {
 }
 
 fn client_floor(name: &str) -> bool {
-    CLIENT_FLOOR.contains(&name)
+    INBOUND_CREDENTIAL_HEADERS.contains(&name)
+        || CLIENT_FLOOR.contains(&name)
         || HOP_BY_HOP.contains(&name)
         || CLIENT_FLOOR_PREFIXES.iter().any(|p| name.starts_with(p))
 }
