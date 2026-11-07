@@ -2,6 +2,7 @@
 //! policy that bounds what content leaves the gateway.
 
 pub mod binding;
+pub mod consent;
 pub mod delivery;
 pub mod event;
 pub mod kind_gen;

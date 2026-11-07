@@ -14,6 +14,7 @@ pub mod idempotency;
 pub mod ids;
 pub mod instances;
 pub mod integrations;
+mod integrations_admin;
 pub mod jobs;
 pub mod kek;
 pub mod keys;

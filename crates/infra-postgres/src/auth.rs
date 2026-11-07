@@ -14,6 +14,7 @@ use litellm_domain::authz::{KeyScope, Role};
 use litellm_domain::ids::{
     ApiKeyId, MembershipId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId,
 };
+use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::keys::KeyHash;
 use litellm_domain::limits::LimitPolicy;
 use litellm_ports::auth::{
@@ -137,6 +138,7 @@ async fn lookup(
                   k.key_hash AS "key_hash!", k.state,
                   k.block_reasons, k.scopes, k.allowed_models, k.allowed_tags, k.default_tags,
                   k.end_user_sources, k.priority_class, r.limit_policy, r.limit_version,
+                  r.logging_policy,
                   k.bound_role, k.owner_user_id, k.owner_service_account_id,
                   (extract(epoch from k.expires_at) * 1000000)::bigint AS "expires_us",
                   (extract(epoch from k.grace_until) * 1000000)::bigint AS "grace_us",
@@ -208,6 +210,11 @@ async fn lookup(
             priority_class: r.priority_class,
             limit_policy: policy(r.limit_policy)?,
             limit_version: unsigned("api_keys.limit_version", r.limit_version)?,
+            logging_policy: r
+                .logging_policy
+                .map(serde_json::from_value::<LoggingPolicy>)
+                .transpose()
+                .map_err(|_| persistence("stored logging policy is invalid"))?,
             expires_at: ts(r.expires_us)?,
             grace_until: ts(r.grace_us)?,
         },
