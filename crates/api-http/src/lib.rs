@@ -9,5 +9,6 @@ pub mod files;
 pub mod inbound;
 pub mod inference;
 pub mod ops;
+pub mod passthrough;
 mod resources;
 mod responses;

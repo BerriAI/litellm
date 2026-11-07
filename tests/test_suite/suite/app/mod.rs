@@ -17,6 +17,7 @@ mod kek_rotation;
 mod keys;
 mod models;
 mod p4_ports;
+pub(crate) mod passthrough;
 mod plugins;
 mod pricing;
 mod resources;

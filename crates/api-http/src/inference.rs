@@ -214,7 +214,11 @@ pub fn router<A: ApiAuthentication + 'static>(
         .merge(crate::files::routes::<A>())
         .merge(crate::resources::routes::<A>())
         .merge(inference_health::<A>())
-        .with_state(http)
+        .with_state(Arc::clone(&http))
+        .layer(axum::middleware::from_fn_with_state(
+            http,
+            crate::passthrough::intercept::<A>,
+        ))
 }
 
 #[derive(Clone, Copy)]
@@ -467,6 +471,25 @@ pub(crate) async fn read_managed_body<A: ApiAuthentication>(
     body: Body,
 ) -> Result<Bytes, AppError> {
     let limit = http.edge.max_body_bytes;
+    read_body(
+        body,
+        headers,
+        limit,
+        http.edge.body_idle_timeout,
+        http.edge.body_read_timeout,
+        true,
+    )
+    .await
+    .map_err(|error| body_failure(&error, limit))
+}
+
+/// The body of a passthrough request under the endpoint's own limit and the edge read timeouts.
+pub(crate) async fn read_limited_body<A: ApiAuthentication>(
+    http: &Http<A>,
+    headers: &HeaderMap,
+    body: Body,
+    limit: usize,
+) -> Result<Bytes, AppError> {
     read_body(
         body,
         headers,

@@ -23,6 +23,7 @@ mod managed;
 mod models;
 mod money;
 mod net;
+mod passthrough;
 mod persist;
 mod ratelimit;
 mod resource;

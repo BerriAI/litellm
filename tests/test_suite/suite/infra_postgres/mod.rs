@@ -9,6 +9,7 @@ mod jobs;
 mod models;
 mod p4_schema;
 mod partitions;
+mod passthrough;
 mod pools;
 mod resources;
 mod responses;

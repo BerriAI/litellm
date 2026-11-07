@@ -21,6 +21,7 @@ pub mod limits;
 pub mod models;
 pub mod ops;
 pub mod partitions;
+pub mod passthrough;
 pub mod plugin;
 pub mod provider;
 pub mod resources;
