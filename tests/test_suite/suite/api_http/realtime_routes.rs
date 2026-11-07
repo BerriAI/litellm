@@ -60,19 +60,21 @@ fn params(webrtc: bool) -> DeploymentParams {
 }
 
 async fn world(case: &str, webrtc: bool, tune: impl FnOnce(&mut RealtimeEdge)) -> World {
+    world_with(case, params(webrtc), tune).await
+}
+
+async fn world_with(
+    case: &str,
+    deployment: DeploymentParams,
+    tune: impl FnOnce(&mut RealtimeEdge),
+) -> World {
     let mut site = Site::open(case, Setup::default(), 100).await;
     let realtime = site
         .rig
         .group(GROUP, ModelGroupKind::Exact, GroupPolicy::default())
         .await;
     site.rig
-        .deployment_with(
-            realtime,
-            STUB_REALTIME,
-            closed_base(),
-            MODEL,
-            &params(webrtc),
-        )
+        .deployment_with(realtime, STUB_REALTIME, closed_base(), MODEL, &deployment)
         .await;
     let responses = site
         .rig
@@ -535,9 +537,14 @@ async fn client_secrets_returned_value_is_not_logged() {
         );
         assert_eq!(
             operations(&w).await,
-            0,
-            "a client secret creates no operation"
+            1,
+            "issuing a key is one billed operation"
         );
+        let basis = sqlx::query_scalar!(r#"SELECT settlement_basis FROM billing_operations"#)
+            .fetch_one(w.site.rig.pg())
+            .await
+            .unwrap();
+        assert_eq!(basis.as_deref(), Some("contract_estimated"));
         assert!(
             !logs.text().contains("ek_secret_value_8f3a"),
             "the secret reached a log line"
@@ -676,6 +683,93 @@ async fn responses_socket_frame_with_a_repeated_key_is_refused() {
         let event: Value = serde_json::from_str(text.as_str()).unwrap();
         assert_eq!(event["type"], "error");
         assert_eq!(event["error"]["code"], "invalid_request_error");
+        assert_eq!(operations(&w).await, 0);
+        w.site.close().await;
+    })
+    .await;
+}
+
+const SECRET_PATHS: [&str; 4] = [
+    "/v1/realtime/client_secrets",
+    "/openai/v1/realtime/client_secrets",
+    "/v1/realtime/transcription_sessions",
+    "/openai/v1/realtime/transcription_sessions",
+];
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn short_lived_key_requests_are_refused_unless_unambiguous_and_bounded() {
+    bounded(async {
+        let w = world("rt_key_bodies", true, |_| {}).await;
+        w.site.rig.stub_realtime.set_helper_body("{}");
+        let refused = [
+            r#"{"model":"realtime","session":{"model":"other"}}"#,
+            r#"{"session":{"model":"realtime","audio":{"input":{"transcription":{"model":"unlisted"}}}}}"#,
+            r#"{"input_audio_transcription":{"model":"realtime"},"session":{"model":"other"}}"#,
+            r#"{"session":{"model":"realtime","model":"realtime"}}"#,
+            r#"{"session":{"model":7}}"#,
+        ];
+        for path in SECRET_PATHS {
+            for body in refused {
+                let (status, _, _) = send(
+                    &w.site.app,
+                    post(path, Some(w.site.key()), "application/json", body),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {body}");
+            }
+        }
+        assert!(w.site.rig.stub_realtime.helper_calls().is_empty());
+        assert_eq!(operations(&w).await, 0);
+
+        let greedy = json!({
+            "expires_after": {"anchor": "created_at", "seconds": 7200},
+            "session": {"model": GROUP, "max_output_tokens": 1_000_000,
+                        "audio": {"input": {"transcription": {"model": GROUP}}}},
+        })
+        .to_string();
+        for path in &SECRET_PATHS[..2] {
+            let (status, _, _) = send(
+                &w.site.app,
+                post(path, Some(w.site.key()), "application/json", &greedy),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+        }
+        for sent in w.site.rig.stub_realtime.helper_calls() {
+            let body: Value = serde_json::from_slice(&sent.body).unwrap();
+            assert_eq!(body["expires_after"]["seconds"], 60, "{body}");
+            assert_eq!(body["session"]["max_output_tokens"], CAP, "{body}");
+            assert_eq!(body["session"]["model"], MODEL);
+            assert_eq!(
+                body["session"]["audio"]["input"]["transcription"]["model"],
+                MODEL
+            );
+        }
+        w.site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn key_helpers_without_a_declared_longest_call_fail_closed() {
+    bounded(async {
+        let uncapped = DeploymentParams {
+            webrtc_allowed: true,
+            max_call_seconds: None,
+            ..params(true)
+        };
+        let w = world_with("rt_key_uncapped", uncapped, |_| {}).await;
+        for (path, content_type, body) in HELPER_PATHS {
+            let (status, _, _) = send(
+                &w.site.app,
+                post(path, Some(w.site.key()), content_type, body),
+            )
+            .await;
+            assert!(!status.is_success(), "{path}: {status}");
+        }
+        assert!(w.site.rig.stub_realtime.helper_calls().is_empty());
         assert_eq!(operations(&w).await, 0);
         w.site.close().await;
     })
