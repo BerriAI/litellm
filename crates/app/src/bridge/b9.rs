@@ -12,7 +12,7 @@ use super::{
     b7::{
         ChatReader, Dialog, Ev, Finish, Format, FunctionTool, Media, MediaData, MessagesReader,
         Named, Out, Piece, Reasoning, Reply, ReplyCx, ResponseError, ResponsesReader, Role,
-        StreamFault, Streamed, Tokens, ToolMode, Turn, Writer, chat_request, drive,
+        StreamFault, Streamed, Tokens, ToolMode, Turn, Writer, chat_request, drive, lose_tier,
         messages_request, only_choice, reply_from_chat, reply_from_messages, reply_from_responses,
         respond, responses_request,
     },
@@ -441,6 +441,7 @@ fn interaction_status(finish: Finish) -> &'static str {
 /// `total_output_tokens` leaves out thoughts, which `total_thought_tokens` carries, so the
 /// counts add up to `total_tokens`.
 fn interactions_usage(tokens: &Tokens, rec: &mut Recorder) -> interactions::Usage {
+    lose_tier(tokens, rec);
     if tokens.cache_write > 0 {
         rec.lossy("usage.cache_creation_input_tokens");
     }

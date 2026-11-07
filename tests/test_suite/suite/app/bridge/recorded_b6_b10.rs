@@ -1370,3 +1370,261 @@ fn recorded_b10_message_stream_events() {
         run_b10,
     );
 }
+
+// ---- service tier and untracked metadata ----------------------------------------------------
+
+fn messages_on_tier(tier: &str) -> messages::Response {
+    parse(json!({
+        "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-x",
+        "content": [{"type": "text", "text": "x"}], "stop_reason": "end_turn", "stop_sequence": null,
+        "usage": {"input_tokens": 10, "output_tokens": 20, "service_tier": tier}
+    }))
+}
+
+#[test]
+fn b6_service_tier_reaches_the_responses_body_under_its_openai_name() {
+    for (tier, carried) in [("standard", "default"), ("priority", "priority")] {
+        let (resp, report) = with_cx(Reject, &none(), |cx| {
+            b6::response(messages_on_tier(tier), cx)
+        })
+        .unwrap();
+        assert_eq!(to_json(&resp)["service_tier"], json!(carried), "{tier}");
+        assert!(
+            !has(&report, "service_tier", Fidelity::Lossy),
+            "{tier}: {report:?}"
+        );
+    }
+}
+
+#[test]
+fn b6_a_tier_responses_has_no_name_for_is_lossy_not_dropped_silently() {
+    let (resp, report) = with_cx(Reject, &none(), |cx| {
+        b6::response(messages_on_tier("batch"), cx)
+    })
+    .unwrap();
+    assert!(to_json(&resp).get("service_tier").is_none());
+    assert!(has(&report, "service_tier", Fidelity::Lossy));
+}
+
+#[test]
+fn an_unknown_tier_is_refused_instead_of_billed_as_standard() {
+    let err = with_cx(Reject, &none(), |cx| {
+        b6::response(messages_on_tier("scale-x"), cx)
+    })
+    .unwrap_err();
+    assert_eq!(
+        err,
+        ResponseError::Bridge(BridgeError::Malformed {
+            field: "service_tier".to_owned()
+        })
+    );
+}
+
+#[test]
+fn sources_without_a_tier_field_report_it_for_every_target() {
+    let tiered_chat = || {
+        let mut body = to_json(&chat_doc());
+        body["service_tier"] = json!("flex");
+        parse::<chat::Response>(body)
+    };
+    let tiered_responses = || {
+        let mut body = to_json(&responses_doc());
+        body["service_tier"] = json!("priority");
+        parse::<responses::Response>(body)
+    };
+    let reports = [
+        with_cx(Reject, &none(), |cx| b8::from_chat(tiered_chat(), cx))
+            .unwrap()
+            .1,
+        with_cx(Reject, &none(), |cx| b9::from_chat(tiered_chat(), cx))
+            .unwrap()
+            .1,
+        with_cx(Reject, &none(), |cx| b7::from_chat(tiered_chat(), cx))
+            .unwrap()
+            .1,
+        with_cx(Reject, &none(), |cx| {
+            b8::from_responses(tiered_responses(), cx)
+        })
+        .unwrap()
+        .1,
+        with_cx(Reject, &none(), |cx| {
+            b9::from_messages(messages_on_tier("priority"), cx)
+        })
+        .unwrap()
+        .1,
+        with_cx(Reject, &none(), |cx| {
+            b7::from_messages(messages_on_tier("batch"), cx)
+        })
+        .unwrap()
+        .1,
+    ];
+    for report in reports {
+        assert!(has(&report, "service_tier", Fidelity::Lossy), "{report:?}");
+    }
+    let (_, untiered) = with_cx(Reject, &none(), |cx| b8::from_chat(chat_doc(), cx)).unwrap();
+    assert!(!has(&untiered, "service_tier", Fidelity::Lossy));
+}
+
+#[test]
+fn an_unknown_chat_or_responses_tier_is_refused() {
+    let mut body = to_json(&chat_doc());
+    body["service_tier"] = json!("turbo");
+    let err = with_cx(Reject, &none(), |cx| b8::from_chat(parse(body), cx)).unwrap_err();
+    assert_eq!(
+        err,
+        ResponseError::Bridge(BridgeError::Malformed {
+            field: "service_tier".to_owned()
+        })
+    );
+    let mut body = to_json(&responses_doc());
+    body["service_tier"] = json!("turbo");
+    assert!(with_cx(Reject, &none(), |cx| b8::from_responses(parse(body), cx)).is_err());
+}
+
+#[tokio::test]
+async fn b6_stream_carries_the_tier_of_the_final_usage() {
+    let mut events = messages_stream(text_blocks(), "end_turn");
+    let delta = events.len() - 2;
+    events[delta]["usage"] = json!({"output_tokens": 15, "service_tier": "priority"});
+    let dst = feed::<messages::StreamEvent>(events);
+    let out = with_cx(Reject, &none(), |cx| collect(b6::stream(dst, cx))).await;
+    let done = out.events.last().unwrap();
+    assert_eq!(done.data["response"]["service_tier"], json!("priority"));
+    assert!(!has(&out.report.unwrap(), "service_tier", Fidelity::Lossy));
+}
+
+#[tokio::test]
+async fn chat_and_responses_streams_read_the_tier() {
+    let chunks = vec![
+        json!({"id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m", "service_tier": "flex",
+            "choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": "stop"}]}),
+        json!({"id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": [],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}),
+    ];
+    let out = with_cx(Reject, &none(), |cx| {
+        collect(b8::stream_from_chat(feed::<chat::Chunk>(chunks), cx))
+    })
+    .await;
+    assert!(has(&out.report.unwrap(), "service_tier", Fidelity::Lossy));
+    let events = vec![
+        json!({"type": "response.created", "response": {"id": "r", "model": "m", "service_tier": "auto"}}),
+        json!({"type": "response.completed", "response": {"id": "r", "status": "completed",
+            "service_tier": "priority", "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}),
+    ];
+    let out = with_cx(Reject, &none(), |cx| {
+        collect(b8::stream_from_responses(
+            feed::<responses::StreamEvent>(events),
+            cx,
+        ))
+    })
+    .await;
+    assert!(has(&out.report.unwrap(), "service_tier", Fidelity::Lossy));
+}
+
+#[test]
+fn system_fingerprint_is_the_only_untracked_metadata() {
+    let mut body = to_json(&chat_doc());
+    body["system_fingerprint"] = json!("fp_44709d6fcb");
+    let (_, report) = with_cx(Reject, &none(), |cx| b8::from_chat(parse(body), cx)).unwrap();
+    assert!(report.fields.is_empty(), "{report:?}");
+    let mut body = to_json(&messages_doc());
+    body["system_fingerprint"] = json!("fp_1");
+    body["provider_extra"] = json!(1);
+    let (_, report) = with_cx(Reject, &none(), |cx| b8::from_messages(parse(body), cx)).unwrap();
+    assert!(!has(
+        &report,
+        "response.system_fingerprint",
+        Fidelity::Lossy
+    ));
+    assert!(has(&report, "response.provider_extra", Fidelity::Lossy));
+}
+
+// ---- every tier reader treats a non-string tier as malformed ---------------------------------
+
+fn malformed_tier() -> ResponseError {
+    ResponseError::Bridge(BridgeError::Malformed {
+        field: "service_tier".to_owned(),
+    })
+}
+
+fn tier_values() -> Vec<(Value, bool)> {
+    vec![
+        (json!("priority"), true),
+        (json!("turbo"), false),
+        (json!(1), false),
+        (json!({"name": "priority"}), false),
+        (json!(["priority"]), false),
+    ]
+}
+
+#[test]
+fn tier_of_the_wrong_type_is_malformed_in_every_body_reader() {
+    for (value, accepted) in tier_values() {
+        let mut messages_body = to_json(&messages_doc());
+        messages_body["usage"]["service_tier"] = value.clone();
+        let got = with_cx(Reject, &none(), |cx| b6::response(parse(messages_body), cx));
+        assert_eq!(got.is_ok(), accepted, "messages {value}");
+        if !accepted {
+            assert_eq!(got.unwrap_err(), malformed_tier(), "messages {value}");
+        }
+        let mut responses_body = to_json(&responses_doc());
+        responses_body["service_tier"] = value.clone();
+        let got = with_cx(Reject, &none(), |cx| {
+            b8::from_responses(parse(responses_body), cx)
+        });
+        assert_eq!(got.is_ok(), accepted, "responses {value}");
+        if !accepted {
+            assert_eq!(got.unwrap_err(), malformed_tier(), "responses {value}");
+        }
+    }
+    for null_or_missing in [json!(null), Value::Null] {
+        let mut body = to_json(&responses_doc());
+        body["service_tier"] = null_or_missing;
+        let (_, report) =
+            with_cx(Reject, &none(), |cx| b8::from_responses(parse(body), cx)).unwrap();
+        assert!(!has(&report, "service_tier", Fidelity::Lossy));
+    }
+    let (_, report) = with_cx(Reject, &none(), |cx| {
+        b8::from_responses(responses_doc(), cx)
+    })
+    .unwrap();
+    assert!(!has(&report, "service_tier", Fidelity::Lossy));
+}
+
+#[tokio::test]
+async fn tier_of_the_wrong_type_is_a_malformed_fault_in_every_stream_reader() {
+    for (value, accepted) in tier_values() {
+        let mut events = messages_stream(text_blocks(), "end_turn");
+        let delta = events.len() - 2;
+        events[delta]["usage"] = json!({"output_tokens": 15, "service_tier": value.clone()});
+        let dst = feed::<messages::StreamEvent>(events);
+        let out = with_cx(Reject, &none(), |cx| collect(b6::stream(dst, cx))).await;
+        assert_eq!(out.fault.is_none(), accepted, "messages stream {value}");
+        if !accepted {
+            assert_eq!(
+                out.fault,
+                Some(StreamFault::Malformed),
+                "messages stream {value}"
+            );
+        }
+        let events = vec![
+            json!({"type": "response.created", "response": {"id": "r", "model": "m"}}),
+            json!({"type": "response.completed", "response": {"id": "r", "status": "completed",
+                "service_tier": value.clone(),
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}),
+        ];
+        let dst = feed::<responses::StreamEvent>(events);
+        let out = with_cx(Reject, &none(), |cx| {
+            collect(b8::stream_from_responses(dst, cx))
+        })
+        .await;
+        assert_eq!(out.fault.is_none(), accepted, "responses stream {value}");
+        if !accepted {
+            assert_eq!(
+                out.fault,
+                Some(StreamFault::Malformed),
+                "responses stream {value}"
+            );
+        }
+    }
+}
