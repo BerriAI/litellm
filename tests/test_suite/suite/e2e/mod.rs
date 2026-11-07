@@ -2,4 +2,5 @@
 
 mod ollama;
 mod p4_batches_live;
+mod p4_realtime_live;
 mod p4_responses_live;
