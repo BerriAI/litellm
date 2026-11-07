@@ -75,6 +75,7 @@ pub use stream::{
     post_commit_error_frames, strip_usage_chunk,
 };
 
+pub(crate) use media_gate::unique_keys;
 pub(crate) use pipeline::{deployment_url, price_version, zero_bound};
 pub(crate) use settle::{OwnedPricing, completed, failed, settle_with_retries};
 

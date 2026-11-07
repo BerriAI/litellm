@@ -282,5 +282,8 @@ fn meets(
         || providers
             .get(&ProviderId(row.provider.clone()))
             .is_some_and(|ports| ports.families.realtime.is_some());
-    compact && realtime && (!needs.conversation_store || row.params.conversation_store)
+    compact
+        && realtime
+        && (!needs.conversation_store || row.params.conversation_store)
+        && (!needs.webrtc || row.params.webrtc_allowed)
 }

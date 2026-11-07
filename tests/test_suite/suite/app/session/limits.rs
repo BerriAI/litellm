@@ -53,7 +53,8 @@ async fn limit_hit_sends_error_event_then_settles_as_disconnect() {
             }
             let error = run.client.next().await;
             assert_eq!(error["type"], "error", "{code}");
-            assert_eq!(error["error"]["code"], code);
+            assert_eq!(error["error"]["code"], "session_limit_reached", "{code}");
+            assert_eq!(error["error"]["message"], hit.message(), "{code}");
             let summary = run.finished().await.unwrap();
             assert_eq!(summary.end, SessionEnd::Limit(hit), "{code}");
             assert!(

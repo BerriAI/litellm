@@ -8,6 +8,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::sink::Sink;
 use futures_util::stream::BoxStream;
+use litellm_domain::router::UpstreamErrorClass;
 use litellm_protocol::realtime;
 use tokio_util::sync::CancellationToken;
 
@@ -68,6 +69,44 @@ impl UpstreamSession {
     }
 }
 
+/// The HTTP helpers of the realtime API (§8.18.3): none of them is a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RealtimeHelper {
+    ClientSecret,
+    TranscriptionSession,
+    /// The WebRTC SDP exchange.
+    Call,
+}
+
+/// A helper call as it goes upstream: the body and content type the client sent, and nothing
+/// else of the client's request.
+#[derive(Debug, Clone)]
+pub struct HelperRequest {
+    pub helper: RealtimeHelper,
+    pub content_type: String,
+    pub body: Bytes,
+    pub query: Vec<(String, String)>,
+}
+
+/// The upstream's answer. Headers other than the content type stay behind, so that no upstream
+/// URL or pointer reaches the client.
+#[derive(Clone)]
+pub struct HelperReply {
+    pub status: u16,
+    pub content_type: String,
+    pub body: Bytes,
+}
+
+// Manual: the body of a client secret answer must not reach a log.
+impl std::fmt::Debug for HelperReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HelperReply")
+            .field("status", &self.status)
+            .field("content_type", &self.content_type)
+            .finish_non_exhaustive()
+    }
+}
+
 pub trait RealtimeProvider: Provider {
     fn connect<'a>(
         &'a self,
@@ -75,4 +114,20 @@ pub trait RealtimeProvider: Provider {
         c: &'a ResolvedCredentials,
         open: SessionOpen,
     ) -> BoxFuture<'a, Result<UpstreamSession, UpstreamError>>;
+
+    /// One of the HTTP helpers. A provider that does not serve them refuses every one.
+    fn helper<'a>(
+        &'a self,
+        _d: &'a DeploymentView<'a>,
+        _c: &'a ResolvedCredentials,
+        _request: HelperRequest,
+    ) -> BoxFuture<'a, Result<HelperReply, UpstreamError>> {
+        Box::pin(std::future::ready(Err(UpstreamError {
+            class: UpstreamErrorClass::BadRequest,
+            status: Some(501),
+            provider_code: None,
+            retry_after: None,
+            sent: false,
+        })))
+    }
 }

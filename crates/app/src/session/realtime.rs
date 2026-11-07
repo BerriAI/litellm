@@ -12,7 +12,13 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
 use super::{ClientFrameKind, SessionEndpoint, SessionOverrides, TurnEnd, UpstreamEventKind};
-use crate::auth::Principal;
+use litellm_domain::admission::models::Resolution;
+
+use crate::auth::{Principal, resolve_requested_model};
+use crate::error::AppError;
+use crate::identity::api_auth::ApiAuthentication;
+use crate::inference::PipelineServices;
+use crate::router::group_deployments;
 
 /// Providers whose realtime upstream takes `turn_detection.create_response = false`.
 const MANUAL_RESPONSE_PROVIDERS: [&str; 2] = ["openai", "azure"];
@@ -453,5 +459,41 @@ impl SessionEndpoint for GeminiLiveEndpoint {
 
     fn error_frame(code: &str, message: &str) -> Bytes {
         json_frame(&json!({"error": {"code": code, "message": message}}))
+    }
+}
+
+/// The wire a session takes on a route that serves both families (`/v1/live/sessions`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveWire {
+    Realtime,
+    GeminiLive,
+}
+
+/// Providers whose realtime port speaks Gemini Live.
+const GEMINI_LIVE_PROVIDERS: [&str; 2] = ["gemini", "vertex_ai"];
+
+/// The wire of the group `model` names for `principal`, from its deployments' providers. A group
+/// that mixes the two wires cannot be served by one adapter and is refused.
+pub fn live_wire<A: ApiAuthentication + 'static>(
+    svc: &PipelineServices<A>,
+    principal: &Principal,
+    model: &str,
+) -> Result<LiveWire, AppError> {
+    let snapshot = svc.snapshot.load();
+    let Resolution::Resolved(requested) = resolve_requested_model(&snapshot, principal, model)
+    else {
+        return Ok(LiveWire::Realtime);
+    };
+    let rows = group_deployments(&snapshot, principal, requested.group);
+    let gemini = rows
+        .iter()
+        .filter(|row| GEMINI_LIVE_PROVIDERS.contains(&row.provider.as_str()))
+        .count();
+    match gemini {
+        0 => Ok(LiveWire::Realtime),
+        count if count == rows.len() => Ok(LiveWire::GeminiLive),
+        _ => Err(AppError::InvalidRequest {
+            reason: "the model group mixes realtime protocols".to_owned(),
+        }),
     }
 }

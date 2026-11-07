@@ -139,6 +139,15 @@ impl AdmissionShape {
         billable: true,
         checks_model_access: true,
     };
+    /// One WebRTC call (§8.18.3): one request and one operation settled on its bound, no tokens
+    /// and no permit because the media never passes the gateway.
+    pub const WEBRTC_CALL: AdmissionShape = AdmissionShape {
+        counts_rpm: true,
+        counts_tpm: false,
+        counts_concurrency: false,
+        billable: true,
+        checks_model_access: true,
+    };
     /// The read, delete and cancel of a stored resource (§8.15, §4.2 Resource shape): rpm only, no
     /// operation, no model permission check.
     pub const OWNED_READ: AdmissionShape = AdmissionShape {

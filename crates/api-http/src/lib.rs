@@ -11,5 +11,6 @@ pub mod inference;
 pub mod jobs;
 pub mod ops;
 pub mod passthrough;
+pub mod realtime;
 mod resources;
 mod responses;

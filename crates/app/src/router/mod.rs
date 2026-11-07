@@ -55,6 +55,8 @@ pub struct DeploymentNeeds {
     pub compact: bool,
     /// The provider stores conversations for the deployment.
     pub conversation_store: bool,
+    /// The deployment declares `webrtc_allowed` (§8.18.3).
+    pub webrtc: bool,
     /// The endpoint family of the request: a deployment whose catalog entry contradicts it is
     /// not a candidate (§8.18.2).
     pub family: Option<EndpointFamily>,

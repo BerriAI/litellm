@@ -23,6 +23,7 @@ use litellm_api_http::client_ip::TrustedProxies;
 use litellm_api_http::inbound::{InboundConfig, Plane, apply};
 use litellm_api_http::inference::{EVENT_LOGGING_MAX_BYTES, Edge, router};
 use litellm_api_http::ops::DrainState;
+use litellm_api_http::realtime::RealtimeEdge;
 use litellm_app::SystemClock;
 use litellm_app::inference::models::Models;
 use litellm_app::ops::edge::{EventLogGate, EventLogThrottle, SharedStatus};
@@ -31,6 +32,7 @@ use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::ids::{DeploymentId, RequestId};
 use litellm_domain::ratelimit::LimitCheck;
 use litellm_domain::router::UpstreamErrorClass;
+use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::models::PgDiscoveryRepo;
 use litellm_infra_redis::{KeySpace, RedisClient, RedisConfig, RedisLimiter, RedisMode};
 use litellm_ports::limits::{AuthFailureScope, RateLimiter};
@@ -94,6 +96,7 @@ pub(super) fn edge(
         drain_token: drain_token.map(SecretValue::new),
         drain_timeout: shutdown_grace,
         shutdown: CancellationToken::new(),
+        realtime: RealtimeEdge::new(Arc::new(PgAuditSink::new(rig.pools()))),
     }
 }
 
@@ -149,6 +152,24 @@ impl Site {
             gate,
             shared,
         }
+    }
+
+    /// A router over the same services with `realtime` as the realtime edge.
+    pub(super) fn app_with_realtime(&self, realtime: RealtimeEdge) -> Router {
+        router(
+            self.rig.services(),
+            Edge {
+                realtime,
+                ..edge(
+                    &self.rig,
+                    Arc::clone(&self.gate),
+                    Arc::clone(&self.shared),
+                    DrainState::new(),
+                    None,
+                    Duration::from_secs(1),
+                )
+            },
+        )
     }
 
     /// Another router over the same services, with its own draining state.

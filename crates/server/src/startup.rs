@@ -21,6 +21,7 @@ use hyper_util::service::TowerToHyperService;
 use litellm_api_http::inbound::{self, Plane};
 use litellm_api_http::inference::{self as inference_http, Edge};
 use litellm_api_http::ops::{self, DrainState};
+use litellm_api_http::realtime::RealtimeEdge;
 use litellm_app::admission::backlog::BacklogGuard;
 use litellm_app::admission::degrade::LocalLimiter;
 use litellm_app::admission::{AdmissionConfig, AdmissionParts, AdmissionService};
@@ -62,6 +63,7 @@ use litellm_infra_cache_memory::MemoryCache;
 use litellm_infra_catalog::embedded::{self, EMBEDDED_PRICE_CATALOG};
 use litellm_infra_catalog::remote::RemoteCatalogSource;
 use litellm_infra_http::HttpClients;
+use litellm_infra_postgres::audit::PgAuditSink;
 use litellm_infra_postgres::auth::PgPrincipalRepo;
 use litellm_infra_postgres::billing::PgBillingRepo;
 use litellm_infra_postgres::catalog::PgCatalogStore;
@@ -806,6 +808,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         drain_token: secrets.drain_token.clone(),
         drain_timeout: cfg.server.drain_timeout,
         shutdown: CancellationToken::new(),
+        realtime: RealtimeEdge::new(Arc::new(PgAuditSink::new(pools))),
     };
     Ok(Inference {
         services,

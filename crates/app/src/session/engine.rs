@@ -63,6 +63,10 @@ use crate::router::{
 use litellm_domain::usage::detail::EndpointFamily;
 use litellm_ports::provider::Protocol;
 
+/// The `code` of the error event a session that reached a limit ends with (§6.5); the limit is
+/// in the summary and the message.
+pub const SESSION_LIMIT_CODE: &str = "session_limit_reached";
+
 /// Settings of the session engine (`[realtime]`, plan Task 27 wires them).
 #[derive(Debug, Clone, Copy)]
 pub struct SessionConfig {
@@ -684,7 +688,7 @@ fn tokens_of(usage: &Usage) -> u64 {
     .fold(0, u64::saturating_add)
 }
 
-fn error_code(error: &AppError) -> &'static str {
+pub(super) fn error_code(error: &AppError) -> &'static str {
     match error {
         AppError::Admission(AdmissionFailure::BudgetExceeded { .. }) => "insufficient_quota",
         AppError::Admission(AdmissionFailure::RateLimited(_)) => "rate_limit_exceeded",
@@ -1047,7 +1051,7 @@ impl<S: SessionEndpoint, A: ApiAuthentication + 'static> Driver<'_, S, A> {
     async fn finish(&mut self, close: Close) -> SessionEnd {
         match close {
             Close::Limit(hit) => {
-                let frame = S::error_frame(hit.name(), hit.message());
+                let frame = S::error_frame(SESSION_LIMIT_CODE, hit.message());
                 self.send_client(frame).await;
             }
             Close::Shutdown => {

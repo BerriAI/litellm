@@ -19,7 +19,8 @@ use litellm_ports::provider::{
     Protocol, Provider, ProviderId, ProviderPorts, ResolvedCredentials, UpstreamError,
 };
 use litellm_ports::session::{
-    ClientFrameBytes, RealtimeProvider, SessionOpen, UpstreamEvent, UpstreamSession,
+    ClientFrameBytes, HelperReply, HelperRequest, RealtimeHelper, RealtimeProvider, SessionOpen,
+    UpstreamEvent, UpstreamSession,
 };
 use litellm_protocol::realtime::ServerEvent;
 use rust_decimal::Decimal;
@@ -44,6 +45,10 @@ pub(crate) struct StubRealtimeProvider {
     feed: Mutex<Option<mpsc::UnboundedSender<Result<UpstreamEvent, UpstreamError>>>>,
     /// The query and cap the last connect carried.
     pub(crate) opened: Mutex<Option<SessionOpenSeen>>,
+    /// The helper calls the gateway sent upstream, in order.
+    pub(crate) helpers: Mutex<Vec<HelperRequest>>,
+    /// The body the next helper calls answer with.
+    pub(crate) helper_body: Mutex<Bytes>,
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +68,8 @@ impl Default for StubRealtimeProvider {
             on_connect: Mutex::new(None),
             feed: Mutex::new(None),
             opened: Mutex::new(None),
+            helpers: Mutex::new(Vec::new()),
+            helper_body: Mutex::new(Bytes::new()),
         }
     }
 }
@@ -101,6 +108,20 @@ impl StubRealtimeProvider {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+    }
+
+    pub(crate) fn helper_calls(&self) -> Vec<HelperRequest> {
+        self.helpers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set_helper_body(&self, body: &str) {
+        *self
+            .helper_body
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Bytes::from(body.to_owned());
     }
 
     pub(crate) fn frames(&self) -> Vec<Value> {
@@ -184,6 +205,36 @@ impl CostBoundProvider for StubRealtimeProvider {
 }
 
 impl RealtimeProvider for StubRealtimeProvider {
+    fn helper<'a>(
+        &'a self,
+        _: &'a DeploymentView<'a>,
+        _: &'a ResolvedCredentials,
+        request: HelperRequest,
+    ) -> BoxFuture<'a, Result<HelperReply, UpstreamError>> {
+        Box::pin(async move {
+            let content_type = match request.helper {
+                RealtimeHelper::Call => "application/sdp",
+                RealtimeHelper::ClientSecret | RealtimeHelper::TranscriptionSession => {
+                    "application/json"
+                }
+            };
+            self.helpers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request);
+            let body = self
+                .helper_body
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            Ok(HelperReply {
+                status: 200,
+                content_type: content_type.to_owned(),
+                body,
+            })
+        })
+    }
+
     fn connect<'a>(
         &'a self,
         _: &'a DeploymentView<'a>,

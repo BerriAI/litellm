@@ -26,5 +26,5 @@ pub(crate) mod responses;
 pub(crate) mod router;
 mod scheduler;
 mod seed;
-mod session;
+pub(crate) mod session;
 mod tenancy;

@@ -5,7 +5,9 @@
 //! [`SessionEndpoint`].
 
 mod engine;
+mod helpers;
 mod realtime;
+mod ws_responses;
 
 use bytes::Bytes;
 use litellm_domain::cost::bound::{Unboundable, UpperBound};
@@ -22,8 +24,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Credentials, RequestContext};
 
-pub use engine::{SessionConfig, SessionPipeline};
-pub use realtime::{AllowAll, GeminiLiveEndpoint, RealtimeEndpoint, TranscriptionCheck};
+pub use engine::{SESSION_LIMIT_CODE, SessionConfig, SessionPipeline};
+pub use helpers::{HelperConfig, HelperInbound, HelperOutcome, MAX_HELPER_BODY_BYTES, RealtimeHelpers};
+pub use realtime::{
+    AllowAll, GeminiLiveEndpoint, LiveWire, RealtimeEndpoint, TranscriptionCheck, live_wire,
+};
+pub use ws_responses::{WsResponsesConfig, WsResponsesEndpoint};
+pub use litellm_ports::audit::AuditSink;
+pub use litellm_ports::session::RealtimeHelper;
 
 /// What the edge hands the session engine after the upgrade request.
 pub struct SessionInbound {

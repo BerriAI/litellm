@@ -128,6 +128,7 @@ pub(super) struct Observed {
 
 pub struct CallPipeline<E: CallEndpoint, A: ApiAuthentication> {
     pub(super) svc: Arc<PipelineServices<A>>,
+    pub(super) shape: AdmissionShape,
     marker: PhantomData<fn() -> E>,
 }
 
@@ -166,8 +167,15 @@ pub(super) fn plugin_error(error: crate::plugins::PluginRejection) -> AppError {
 
 impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     pub fn new(svc: Arc<PipelineServices<A>>) -> CallPipeline<E, A> {
+        CallPipeline::with_shape(svc, AdmissionShape::CALL)
+    }
+
+    /// A pipeline whose calls are counted as `shape` (a turn of a session whose request and permit
+    /// the session holds counts only its tokens).
+    pub fn with_shape(svc: Arc<PipelineServices<A>>, shape: AdmissionShape) -> CallPipeline<E, A> {
         CallPipeline {
             svc,
+            shape,
             marker: PhantomData,
         }
     }
@@ -240,7 +248,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             .authenticate_inference(inbound.creds.as_ref(), &inbound.ctx)
             .await?;
         let (mut body, controls) = self.parse_body(&inbound)?;
-        svc.admission.gate(&principal, AdmissionShape::CALL).await?;
+        svc.admission.gate(&principal, self.shape).await?;
         let provenance = unwrap_request(&*svc.sealer, principal.team, &mut body);
         let (frozen, row) = self
             .freeze(
@@ -806,7 +814,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         let route_request = self.route_request(&f, &f.requested, &excluded);
         let (ticket, affinity) = tokio::join!(
             svc.admission
-                .admit(&f.principal, AdmissionShape::CALL, plan)
+                .admit(&f.principal, self.shape, plan)
                 .instrument(tracing::info_span!("admission")),
             svc.router.affinity_lookup(&route_request)
         );
