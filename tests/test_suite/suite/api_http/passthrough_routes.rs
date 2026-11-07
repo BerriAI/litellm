@@ -132,7 +132,7 @@ async fn body_over_the_endpoint_limit_is_413() {
         let s = open("http_pt_413", 100).await;
         let mut small = draft("/pt/small", &s.capture.url());
         small.body_limit_bytes = Some(8);
-        s.wiring.config.upsert(false, None, small).await.unwrap();
+        s.wiring.config.upsert(true, None, small).await.unwrap();
         let key = s.site.key().to_owned();
         let (status, _, _) = send(
             &s.app,
@@ -147,6 +147,48 @@ async fn body_over_the_endpoint_limit_is_413() {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(s.capture.seen().len(), 1);
+        s.site.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn organization_routes_never_answer_an_unauthenticated_request() {
+    bounded(async {
+        let s = open("http_pt_org_routes", 100).await;
+        let org = s.site.rig.org();
+        let mut open_global = draft("/pt/same", &s.capture.url());
+        open_global.auth = EndpointAuth::None;
+        s.wiring.config.upsert(true, None, open_global).await.unwrap();
+        for path in ["/pt/same", "/pt/only-org"] {
+            let mut own = draft(path, "http://10.0.0.5:9/");
+            own.org = Some(org);
+            s.wiring
+                .repo
+                .write(
+                    litellm_domain::ids::PassthroughEndpointId::new(ulid::Ulid::new()),
+                    None,
+                    &own,
+                )
+                .await
+                .unwrap();
+        }
+        s.wiring.config.reload().await.unwrap();
+        let key = s.site.key().to_owned();
+
+        let (status, _, _) = send(&s.app, request("GET", "/pt/same/x", None, Body::empty())).await;
+        assert_eq!(status, StatusCode::OK, "an anonymous request reaches only the global open route");
+        assert_eq!(s.capture.seen().len(), 1);
+        let (status, _, _) = send(&s.app, request("GET", "/pt/only-org/x", None, Body::empty())).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) =
+            send(&s.app, request("GET", "/pt/only-org/x", Some("sk-wrong"), Body::empty())).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) =
+            send(&s.app, request("GET", "/pt/only-org/x", Some(&key), Body::empty())).await;
+        assert_ne!(status, StatusCode::UNAUTHORIZED, "the owner's key reaches the organization route");
+        assert_eq!(s.capture.seen().len(), 1, "the organization route never reached the global target");
         s.site.close().await;
     })
     .await;

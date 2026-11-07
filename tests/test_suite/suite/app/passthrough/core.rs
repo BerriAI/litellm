@@ -212,7 +212,7 @@ async fn auth_none_is_platform_admin_only_and_ip_limited() {
         let mut open = draft("/pt/open", &w.capture.url());
         open.auth = EndpointAuth::None;
         let refused = w.config.upsert(false, None, open.clone()).await.unwrap_err();
-        assert_eq!(refused, litellm_app::passthrough::ConfigError::AuthNone);
+        assert_eq!(refused, litellm_app::passthrough::ConfigError::PlatformAdminOnly);
         w.config.upsert(true, None, open).await.unwrap();
         w.register(&draft("/pt/closed", &w.capture.url())).await;
 
@@ -583,7 +583,11 @@ impl World {
         target: &str,
     ) -> std::sync::Arc<litellm_app::passthrough::PassthroughTarget> {
         self.register(&draft(path, target)).await;
-        match self.table.lookup(Get, &format!("{path}/x"), Audience::Anyone) {
+        match self.table.lookup(
+            Get,
+            &format!("{path}/x"),
+            Audience::Org(self.principal.org),
+        ) {
             Hit::Endpoint(target) => target,
             Hit::Pass => panic!("not registered"),
         }
@@ -599,7 +603,16 @@ async fn org_endpoint_of_another_org_is_not_found() {
         let mut d = draft("/pt/theirs", &w.capture.url());
         d.org = Some(other_org);
         w.register(&d).await;
-        let error = w.call(Get, "/pt/theirs/x", b"").await.err().unwrap();
+        let target = match w.table.lookup(Get, "/pt/theirs/x", Audience::Org(other_org)) {
+            Hit::Endpoint(target) => target,
+            Hit::Pass => panic!("the other organization's route is registered"),
+        };
+        let error = w
+            .service
+            .call(Caller::Keyed(&w.principal), &target, request(Get, "/pt/theirs/x", b""))
+            .await
+            .err()
+            .unwrap();
         assert!(matches!(error, AppError::NotFound), "{error:?}");
         assert!(w.capture.seen().is_empty());
         w.close().await;

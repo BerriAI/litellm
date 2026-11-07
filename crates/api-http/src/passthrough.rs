@@ -84,15 +84,20 @@ pub(crate) async fn intercept<A: ApiAuthentication + 'static>(
     let Ok(method) = req.method().as_str().parse::<HttpMethod>() else {
         return next.run(req).await;
     };
-    let Hit::Endpoint(first) = service
+    let global = service
         .table()
-        .lookup(method, req.uri().path(), Audience::Anyone)
-    else {
-        return next.run(req).await;
+        .lookup(method, req.uri().path(), Audience::Global);
+    let open = match &global {
+        Hit::Endpoint(target) => target.auth == Auth::None,
+        Hit::Pass => false,
     };
+    let may_need_caller = matches!(global, Hit::Endpoint(_))
+        || service.table().org_candidate(method, req.uri().path());
+    if !open && !may_need_caller {
+        return next.run(req).await;
+    }
     let (parts, body) = req.into_parts();
-    let open = first.auth == Auth::None && first.org.is_none();
-    let (principal, target) = if open {
+    let (principal, target) = if let (true, Hit::Endpoint(first)) = (open, global) {
         (None, first)
     } else {
         let principal = match http.authenticate(&parts, ROUTE_LABEL).await {

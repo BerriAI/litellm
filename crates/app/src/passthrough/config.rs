@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use litellm_domain::ids::PassthroughEndpointId;
+use litellm_domain::ids::{OrgId, PassthroughEndpointId};
 use litellm_domain::passthrough::headers::ProviderHeaderDecl;
 use litellm_domain::passthrough::route::{PassthroughRoute, RouteError};
 use litellm_ports::clock::IdGen;
@@ -37,8 +37,12 @@ pub enum ConfigError {
     HeaderName,
     #[error("the path is already used by another endpoint of the owner")]
     PathTaken,
-    #[error("the endpoint changed or does not exist")]
+    #[error("the endpoint changed since it was read")]
     Conflict,
+    #[error("no such endpoint")]
+    NotFound,
+    #[error("only a platform admin acts on the gateway-wide endpoints")]
+    PlatformAdminOnly,
     #[error("the registry is unavailable: {0}")]
     Store(String),
 }
@@ -48,6 +52,7 @@ impl From<PassthroughStoreError> for ConfigError {
         match error {
             PassthroughStoreError::PathTaken => ConfigError::PathTaken,
             PassthroughStoreError::Conflict => ConfigError::Conflict,
+            PassthroughStoreError::NotFound => ConfigError::NotFound,
             PassthroughStoreError::Db(detail) | PassthroughStoreError::Corrupt(detail) => {
                 tracing::error!(event = "passthrough_registry_failed", %detail);
                 ConfigError::Store("storage failed".to_owned())
@@ -154,6 +159,15 @@ impl PassthroughTarget {
     }
 }
 
+/// The gateway-wide endpoints (`None`) belong to platform admins; an organization's are written by
+/// whoever the admin API authorized for that organization.
+fn check_scope(by_platform_admin: bool, scope: Option<OrgId>) -> Result<(), ConfigError> {
+    if scope.is_none() && !by_platform_admin {
+        return Err(ConfigError::PlatformAdminOnly);
+    }
+    Ok(())
+}
+
 /// Writes of the registry and the reload of the route table from it.
 pub struct PassthroughConfigService {
     repo: Arc<dyn PassthroughRepo>,
@@ -177,8 +191,15 @@ impl PassthroughConfigService {
         }
     }
 
-    pub async fn list(&self) -> Result<Vec<EndpointRow>, ConfigError> {
-        Ok(self.repo.live().await?)
+    /// The endpoints of the owner scope `scope` (`None`: the gateway-wide ones).
+    pub async fn list(
+        &self,
+        by_platform_admin: bool,
+        scope: Option<OrgId>,
+    ) -> Result<Vec<EndpointRow>, ConfigError> {
+        check_scope(by_platform_admin, scope)?;
+        let rows = self.repo.live().await?;
+        Ok(rows.into_iter().filter(|row| row.draft.org == scope).collect())
     }
 
     /// Creates an endpoint (`existing` `None`) or replaces one at its version. An endpoint without
@@ -190,6 +211,7 @@ impl PassthroughConfigService {
         draft: EndpointDraft,
     ) -> Result<EndpointRow, ConfigError> {
         validate(&draft)?;
+        check_scope(by_platform_admin, draft.org)?;
         if draft.auth == EndpointAuth::None && !by_platform_admin {
             return Err(ConfigError::AuthNone);
         }
@@ -208,12 +230,17 @@ impl PassthroughConfigService {
         Ok(row)
     }
 
+    /// Deletes the endpoint `id` of the owner scope `scope`; an endpoint of another owner and a
+    /// missing one are both `NotFound`.
     pub async fn delete(
         &self,
+        by_platform_admin: bool,
+        scope: Option<OrgId>,
         id: PassthroughEndpointId,
         version: u64,
     ) -> Result<(), ConfigError> {
-        self.repo.delete(id, version).await?;
+        check_scope(by_platform_admin, scope)?;
+        self.repo.delete(id, scope, version).await?;
         self.reload().await
     }
 

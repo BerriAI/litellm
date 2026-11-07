@@ -61,6 +61,26 @@ fn bytes_of(limit: Option<u64>) -> Result<Option<i64>, PassthroughStoreError> {
         .transpose()
 }
 
+impl PgPassthroughRepo {
+    /// Why a write of `id` in owner scope `scope` changed nothing: `Conflict` when the endpoint is
+    /// there at another version, `NotFound` for a missing endpoint and another owner's alike.
+    async fn miss(&self, id: PassthroughEndpointId, scope: Option<OrgId>) -> PassthroughStoreError {
+        let found = sqlx::query_scalar!(
+            "SELECT version FROM passthrough_endpoints
+             WHERE id = $1 AND org_id IS NOT DISTINCT FROM $2 AND deleted_at IS NULL",
+            to_uuid(id.ulid()),
+            scope.map(|o| to_uuid(o.ulid())),
+        )
+        .fetch_optional(&self.pool)
+        .await;
+        match found {
+            Ok(Some(_)) => PassthroughStoreError::Conflict,
+            Ok(None) => PassthroughStoreError::NotFound,
+            Err(error) => db(error),
+        }
+    }
+}
+
 impl PassthroughRepo for PgPassthroughRepo {
     fn live(&self) -> BoxFuture<'_, Result<Vec<EndpointRow>, PassthroughStoreError>> {
         Box::pin(async move {
@@ -150,7 +170,7 @@ impl PassthroughRepo for PgPassthroughRepo {
                 .map_err(write_error)?,
                 Some(expected) => {
                     let expected = i64::try_from(expected).map_err(|_| corrupt("version"))?;
-                    sqlx::query_scalar!(
+                    let updated = sqlx::query_scalar!(
                         r#"UPDATE passthrough_endpoints
                            SET path = $3, target = $4, inject_credential_id = $5, auth = $6,
                                cost_per_request = $7, max_cost_per_request = $8,
@@ -178,8 +198,11 @@ impl PassthroughRepo for PgPassthroughRepo {
                     )
                     .fetch_optional(&self.pool)
                     .await
-                    .map_err(write_error)?
-                    .ok_or(PassthroughStoreError::Conflict)?
+                    .map_err(write_error)?;
+                    match updated {
+                        Some(version) => version,
+                        None => return Err(self.miss(id, d.org).await),
+                    }
                 }
             };
             Ok(EndpointRow {
@@ -193,6 +216,7 @@ impl PassthroughRepo for PgPassthroughRepo {
     fn delete(
         &self,
         id: PassthroughEndpointId,
+        scope: Option<OrgId>,
         expected_version: u64,
     ) -> BoxFuture<'_, Result<(), PassthroughStoreError>> {
         Box::pin(async move {
@@ -200,9 +224,11 @@ impl PassthroughRepo for PgPassthroughRepo {
             let done = sqlx::query!(
                 "UPDATE passthrough_endpoints
                  SET deleted_at = now(), version = version + 1, updated_at = now()
-                 WHERE id = $1 AND version = $2 AND deleted_at IS NULL",
+                 WHERE id = $1 AND version = $2 AND deleted_at IS NULL
+                   AND org_id IS NOT DISTINCT FROM $3",
                 to_uuid(id.ulid()),
                 expected,
+                scope.map(|o| to_uuid(o.ulid())),
             )
             .execute(&self.pool)
             .await
@@ -210,7 +236,7 @@ impl PassthroughRepo for PgPassthroughRepo {
             if done.rows_affected() == 1 {
                 Ok(())
             } else {
-                Err(PassthroughStoreError::Conflict)
+                Err(self.miss(id, scope).await)
             }
         })
     }

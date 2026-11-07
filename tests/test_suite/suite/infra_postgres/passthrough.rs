@@ -64,17 +64,14 @@ async fn endpoints_round_trip_with_versioned_writes_and_owner_scoped_paths() {
         let stale = repo.write(first, Some(1), &changed).await.unwrap_err();
         assert_eq!(stale, PassthroughStoreError::Conflict);
         let foreign_org = repo.write(first, Some(2), &draft(None, "/pt/a")).await.unwrap_err();
-        assert!(
-            matches!(foreign_org, PassthroughStoreError::Conflict | PassthroughStoreError::PathTaken),
-            "an endpoint never moves to another owner: {foreign_org:?}"
-        );
+        assert_eq!(foreign_org, PassthroughStoreError::NotFound, "an endpoint never moves to another owner");
         let stored = repo.live().await.unwrap();
         let mine = stored.iter().find(|r| r.id == first).unwrap();
         assert_eq!(mine.draft.methods.len(), 5, "no methods means the default set");
 
-        assert_eq!(repo.delete(first, 1).await.unwrap_err(), PassthroughStoreError::Conflict);
-        repo.delete(first, 2).await.unwrap();
-        assert_eq!(repo.delete(first, 3).await.unwrap_err(), PassthroughStoreError::Conflict);
+        assert_eq!(repo.delete(first, Some(org), 1).await.unwrap_err(), PassthroughStoreError::Conflict);
+        repo.delete(first, Some(org), 2).await.unwrap();
+        assert_eq!(repo.delete(first, Some(org), 3).await.unwrap_err(), PassthroughStoreError::NotFound);
         repo.write(id(), None, &draft(Some(org), "/pt/a")).await.unwrap();
         l.close().await;
     })

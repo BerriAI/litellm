@@ -136,3 +136,65 @@ fn injected_credential_overrides_a_same_named_client_header() {
     assert_eq!(out.injected[0].1.expose(), "gateway-credential");
     assert!(!format!("{out:?}").contains("gateway-credential"));
 }
+
+#[test]
+fn every_credential_header_the_edge_accepts_stays_at_the_gateway() {
+    use axum::http::{HeaderMap, HeaderName, HeaderValue};
+    use litellm_domain::passthrough::headers::INBOUND_CREDENTIAL_HEADERS;
+
+    let read = |name: &str| {
+        let mut map = HeaderMap::new();
+        let value = if name == "authorization" { "Bearer tok" } else { "tok" };
+        map.insert(
+            HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            HeaderValue::from_static(value),
+        );
+        litellm_api_http::auth::credentials(&map).unwrap().is_some()
+    };
+    for name in INBOUND_CREDENTIAL_HEADERS {
+        assert!(read(name), "{name} is on the list but the edge does not read it");
+    }
+    for candidate in [
+        "authorization",
+        "x-api-key",
+        "x-litellm-api-key",
+        "x-goog-api-key",
+        "api-key",
+        "anthropic-api-key",
+        "ocp-apim-subscription-key",
+        "cookie",
+    ] {
+        assert!(
+            !read(candidate) || INBOUND_CREDENTIAL_HEADERS.contains(&candidate),
+            "the edge reads {candidate} as a credential but the passthrough floor does not know it"
+        );
+    }
+
+    let decls = [
+        ProviderHeaderDecl::default(),
+        ProviderHeaderDecl::new(&[], &["x-goog-"]),
+        ProviderHeaderDecl::new(&[], &["x-"]),
+        ProviderHeaderDecl::new(&[], &[""]),
+    ];
+    for name in INBOUND_CREDENTIAL_HEADERS {
+        let inbound = h(&[(name, "client-secret"), ("x-goog-user-project", "p")]);
+        for decl in decls.iter().chain([&ProviderHeaderDecl::new(&[name], &[])]) {
+            for allowed in [allow(&[]), allow(&[name])] {
+                let out = request_headers(&inbound, decl, &allowed, &[], 0);
+                assert!(
+                    !out.forwarded.iter().any(|(n, _)| n == name),
+                    "{name} left the gateway: {:?}",
+                    names(&out)
+                );
+            }
+        }
+    }
+    let goog = request_headers(
+        &h(&[("x-goog-api-key", "k"), ("x-goog-user-project", "p")]),
+        &ProviderHeaderDecl::new(&[], &["x-goog-"]),
+        &allow(&[]),
+        &[],
+        0,
+    );
+    assert_eq!(names(&goog), vec!["x-goog-user-project"]);
+}

@@ -23,8 +23,6 @@ pub enum Hit {
 /// Whose endpoints a lookup considers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Audience {
-    /// Every endpoint: used before the caller is known.
-    Anyone,
     /// The gateway-wide endpoints: a caller without a key.
     Global,
     /// The gateway-wide endpoints and those of one organization, the organization's first.
@@ -69,8 +67,8 @@ impl View {
 }
 
 struct Registry {
-    anyone: View,
     global: View,
+    org_only: View,
     orgs: BTreeMap<OrgId, View>,
 }
 
@@ -82,14 +80,14 @@ pub struct RouteTable {
 
 impl RouteTable {
     pub fn new(builtin: Vec<PassthroughRoute>, builtin_first: bool) -> RouteTable {
-        let (anyone, _) = View::build(&builtin, Vec::new());
         let (global, _) = View::build(&builtin, Vec::new());
+        let (org_only, _) = View::build(&[], Vec::new());
         RouteTable {
             builtin,
             builtin_first,
             state: ArcSwap::from_pointee(Registry {
-                anyone,
                 global,
+                org_only,
                 orgs: BTreeMap::new(),
             }),
         }
@@ -109,25 +107,31 @@ impl RouteTable {
                 (org, View::build(&self.builtin, ordered).0)
             })
             .collect();
-        let anyone_order = org_targets
-            .iter()
-            .chain(global_targets.iter())
-            .cloned()
-            .collect();
-        let (anyone, warns) = View::build(&self.builtin, anyone_order);
-        let (global, _) = View::build(&self.builtin, global_targets);
+        let (_, org_warns) = View::build(&self.builtin, org_targets.clone());
+        let (org_only, _) = View::build(&[], org_targets);
+        let (global, global_warns) = View::build(&self.builtin, global_targets);
+        let warns = global_warns.into_iter().chain(org_warns).collect();
         self.state.store(Arc::new(Registry {
-            anyone,
             global,
+            org_only,
             orgs,
         }));
         warns
     }
 
+    /// Whether an endpoint of some organization serves `method` `path`. Only a hint that the
+    /// caller must be authenticated before the table can answer; it never admits a request.
+    pub fn org_candidate(&self, method: HttpMethod, path: &str) -> bool {
+        let state = self.state.load();
+        matches!(
+            state.org_only.resolve(method, path, false),
+            Hit::Endpoint(_)
+        )
+    }
+
     pub fn lookup(&self, method: HttpMethod, path: &str, audience: Audience) -> Hit {
         let state = self.state.load();
         let view = match audience {
-            Audience::Anyone => &state.anyone,
             Audience::Global => &state.global,
             Audience::Org(org) => state.orgs.get(&org).unwrap_or(&state.global),
         };
