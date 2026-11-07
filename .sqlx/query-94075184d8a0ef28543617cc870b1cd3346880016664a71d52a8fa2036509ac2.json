@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH ob AS (\n             INSERT INTO event_outbox (event_id, kind, org_id, team_id, metadata, dedup_key)\n             SELECT e.event_id, 'usage', e.org_id, e.team_id, e.metadata, e.dedup_key\n               FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::jsonb[], $5::text[])\n                    WITH ORDINALITY AS e(event_id, org_id, team_id, metadata, dedup_key, ord)\n              ORDER BY e.ord\n             ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING\n             RETURNING 1 AS one)\n           SELECT count(*) AS \"written!\" FROM ob",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "written!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "UuidArray",
+        "UuidArray",
+        "JsonbArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "94075184d8a0ef28543617cc870b1cd3346880016664a71d52a8fa2036509ac2"
+}

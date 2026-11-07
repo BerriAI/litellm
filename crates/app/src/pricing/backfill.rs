@@ -22,17 +22,22 @@ use litellm_domain::ids::EventId;
 use litellm_domain::money::Money;
 use litellm_domain::router::policy::CAPTURE_PLACEHOLDER;
 use litellm_ports::billing::{
-    AdjustmentItem, BackfillCandidate, EventCursor, PricingError, PricingRepo,
+    ADJUSTMENT_OUTBOX_BATCH, AdjustmentItem, BackfillCandidate, EventCursor, PricingError,
+    PricingRepo,
 };
 use litellm_ports::clock::IdGen;
 use litellm_ports::jobs::LeaderLease;
+
+/// The adjustments one run writes at most; the rest stays for the next run, which skips what is
+/// already applied (a version that prices millions of events must not fill the outbox at once).
+pub const MAX_ADJUSTMENTS_PER_RUN: u64 = 10_000;
 
 /// What bounds a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackfillConfig {
     /// How far back events are backfilled; older events are left as they settled.
     pub retention: Duration,
-    /// Events read and adjusted per transaction.
+    /// Events read and adjusted per transaction, at most `ADJUSTMENT_OUTBOX_BATCH`.
     pub batch: NonZeroU32,
 }
 
@@ -60,6 +65,9 @@ pub struct BackfillReport {
     pub unresolved: u64,
     /// Events that could not be priced (an amount overflow) and were skipped.
     pub failed: u64,
+    /// The run stopped at `MAX_ADJUSTMENTS_PER_RUN` with events left; the version is not recorded
+    /// as done.
+    pub truncated: bool,
 }
 
 enum Outcome {
@@ -91,7 +99,7 @@ pub async fn run<R: PricingRepo, G: IdGen>(
     if !parsed.prices.is_empty() {
         scan(repo, ids, lease, cfg, &parsed.prices, &mut report).await?;
     }
-    if !latest.finished {
+    if !latest.finished && !report.truncated {
         repo.mark_revision(lease, revision).await?;
     }
     if report.unresolved > 0 {
@@ -113,10 +121,14 @@ async fn scan<R: PricingRepo, G: IdGen>(
     report: &mut BackfillReport,
 ) -> Result<(), BackfillError> {
     let revision = report.revision;
+    let batch = cfg
+        .batch
+        .get()
+        .min(u32::try_from(ADJUSTMENT_OUTBOX_BATCH).unwrap_or(u32::MAX));
     let mut after: Option<EventCursor> = None;
     loop {
         let page = repo
-            .missing_since(revision, cfg.retention, after, cfg.batch.get())
+            .missing_since(revision, cfg.retention, after, batch)
             .await?;
         let mut items = Vec::new();
         for candidate in &page {
@@ -135,13 +147,20 @@ async fn scan<R: PricingRepo, G: IdGen>(
                 }
             }
         }
+        let room = MAX_ADJUSTMENTS_PER_RUN.saturating_sub(report.applied);
+        let cut = items.len() > usize::try_from(room).unwrap_or(usize::MAX);
+        items.truncate(usize::try_from(room).unwrap_or(usize::MAX));
         if !items.is_empty() {
             let applied = repo.apply_adjustments(lease, revision, items).await?;
             report.applied += u64::from(applied.applied);
             report.already_applied += u64::from(applied.already_applied);
         }
+        if cut || report.applied >= MAX_ADJUSTMENTS_PER_RUN {
+            report.truncated = cut || page.len() == usize::try_from(batch).unwrap_or(usize::MAX);
+            return Ok(());
+        }
         after = page.last().map(|candidate| candidate.at);
-        if page.len() < usize::try_from(cfg.batch.get()).unwrap_or(usize::MAX) {
+        if page.len() < usize::try_from(batch).unwrap_or(usize::MAX) {
             return Ok(());
         }
     }

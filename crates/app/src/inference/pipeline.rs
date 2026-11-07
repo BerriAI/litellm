@@ -21,6 +21,7 @@ use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::router::ContinuityDomain;
 use litellm_domain::usage::Usage;
+use litellm_domain::usage::event::TraceRef;
 use litellm_ports::billing::OperationKey;
 use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
 use litellm_ports::plugin::{CallContextView, PrincipalSummary, ResponseView};
@@ -88,6 +89,9 @@ pub(super) struct Frozen<E: CallEndpoint> {
     pub(super) cancel: CancellationToken,
     pub(super) started: Instant,
     pub(super) deadline: Instant,
+    /// When the request reached the gateway, for the usage event's timeline.
+    pub(super) received: jiff::Timestamp,
+    pub(super) trace: Option<TraceRef>,
     pub(super) streaming: bool,
     /// Whether the client asked for usage in the stream; when it did not, the usage the gateway
     /// asked for is stripped before the chunks reach it (§8.4).
@@ -393,6 +397,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             },
             cancel: inbound.cancel.clone(),
             started,
+            received: svc
+                .clock
+                .now()
+                .checked_sub(started.elapsed())
+                .unwrap_or_else(|_| svc.clock.now()),
+            trace: inbound.trace,
             streaming: E::stream(&req),
             client_usage: E::requested_usage(&req),
             keepalive: controls.keepalive_seconds,
@@ -802,6 +812,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             &f,
             f.requested.group,
             None,
+            None,
             first,
             (f.bound.clone(), f.unboundable),
         );
@@ -836,6 +847,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         f: &Frozen<E>,
         group: ModelGroupId,
         deployment: Option<&DeploymentRow>,
+        captured: Option<&str>,
         key: OperationKey,
         (bound, unboundable): (UpperBound, Option<Unboundable>),
     ) -> CallPlan {
@@ -843,6 +855,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             served_group: group,
             deployment: deployment.map(|d| d.id),
             provider: deployment.map(|d| d.provider.clone()),
+            captured_model: deployment.and(captured).map(str::to_owned),
             tags: f.controls.tags.clone(),
             requested_class: f.controls.priority.clone(),
             end_user: f.identities.clone(),
@@ -1199,6 +1212,9 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 "attempt": 0,
                 "fallback": false,
             })),
+            trace: f.trace,
+            timeline: None,
+            error: None,
             payload: None,
         }
     }

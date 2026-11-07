@@ -802,6 +802,7 @@ impl Rig {
                 .collect(),
             body: Bytes::from(body.to_string()),
             request_id: RequestId::from_ulid(Ulid::new()),
+            trace: None,
             cancel: tokio_util::sync::CancellationToken::new(),
         }
     }

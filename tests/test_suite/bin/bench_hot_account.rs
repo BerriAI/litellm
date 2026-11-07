@@ -816,6 +816,7 @@ fn admission(data: &Dataset, p: &Plan) -> Result<AdmissionBatch, String> {
             resource: ResourceRef::ModelGroup(*group),
             deployment: None,
             provider: Some("openai".to_owned()),
+            captured_model: None,
             contract: SettlementContract::Metered,
             charge: ChargePolicy::Billable,
             bound: UpperBound {
@@ -827,7 +828,6 @@ fn admission(data: &Dataset, p: &Plan) -> Result<AdmissionBatch, String> {
     })
 }
 
-fn settlement(data: &Dataset, p: &Plan, op: OperationId) -> Result<SettleItem, String> {
 /// The sealed body of `--content redacted`: opaque bytes of the size of a typical redacted
 /// conversation, which the ledger stores without opening.
 fn sealed_body(data: &Dataset, p: &Plan) -> Option<SealedPayload> {
@@ -846,6 +846,7 @@ fn sealed_body(data: &Dataset, p: &Plan) -> Option<SealedPayload> {
     })
 }
 
+fn settlement(data: &Dataset, p: &Plan, op: OperationId) -> Result<SettleItem, String> {
     let (group, deployments) = data.groups.get(p.group).ok_or("model group out of range")?;
     let deployment = deployments
         .get(p.deployment)
@@ -1581,8 +1582,8 @@ struct Config {
     background_rate_per_instance: u32,
     warmup_s: f64,
     window_s: f64,
-    runs: u32,
     content: &'static str,
+    runs: u32,
     in_flight_cap: usize,
 }
 
@@ -1830,8 +1831,8 @@ impl Bench {
                     Mode::Step => "step".to_owned(),
                 },
                 background_rate_per_instance: s.background_per_instance,
-                warmup_s: s.warmup.as_secs_f64(),
                 content: s.content.name(),
+                warmup_s: s.warmup.as_secs_f64(),
                 window_s: s.window.as_secs_f64(),
                 runs: s.runs,
                 in_flight_cap: s.in_flight_cap(),

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE spend_events\n                    SET detail = jsonb_set(detail, '{llm,captured_model}', to_jsonb($2::text))\n                  WHERE operation_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f912be8b66e148ac9b2cfd24e6051f8a4fba2ebff7a86d3fe13e0588200c6e1f"
+}

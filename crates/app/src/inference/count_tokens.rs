@@ -313,6 +313,7 @@ fn plan(group: litellm_domain::ids::ModelGroupId) -> CallPlan {
         served_group: group,
         deployment: None,
         provider: None,
+        captured_model: None,
         tags: Vec::new(),
         requested_class: None,
         end_user: RequestIdentities {

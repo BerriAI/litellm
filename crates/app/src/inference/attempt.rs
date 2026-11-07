@@ -15,6 +15,7 @@ use litellm_domain::router::retry::next_delay;
 use litellm_domain::router::timeouts::{RequestBudget, budget_allows};
 use litellm_domain::router::{ContinuityDomain, UpstreamErrorClass};
 use litellm_domain::usage::Usage;
+use litellm_domain::usage::event::{ErrorClass, Timeline};
 use litellm_ports::billing::{OperationKey, SettleOutcome};
 use litellm_ports::config::DeploymentRow;
 use litellm_ports::provider::{
@@ -536,6 +537,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             f,
             target.group,
             Some(deployment),
+            target.captured.as_deref(),
             key,
             (bound.bound, bound.unboundable),
         );
@@ -635,6 +637,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             svc.admission.abandon(ticket).await;
             return Err(error.into());
         }
+        let admitted = Admitted {
+            dispatched: Some(svc.clock.now()),
+            ..admitted
+        };
         let started = Instant::now();
         let upstream_cancel = self.start_upstream(f, stop);
         let Some(result) = self
@@ -892,12 +898,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             Usage::default(),
         );
         let settled = async {
-            let key = admitted.key;
             let pricing =
                 self.pricing(f, admitted.event_at, deployment, target.captured.as_deref());
             let proven_zero = self.proven_zero(deployment, target.captured.as_deref());
             let mut item = failed_item(admitted.op, error, &proven_zero, detail, &pricing.view())?;
-            item.meta = self.event_meta(f, deployment, target.group, key.attempt_index, fallback);
+            item.meta = self.event_meta(f, deployment, target.group, admitted, fallback);
+            item.meta.error = Some(ErrorClass::Upstream(error.class));
             settle_with_retries(
                 &*self.svc.admission,
                 self.svc.cfg.settle_retries,
@@ -933,13 +939,13 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             Usage::default(),
         );
         let settled = async {
-            let key = admitted.key;
             let pricing =
                 self.pricing(f, admitted.event_at, deployment, target.captured.as_deref());
             let mut item =
                 settle_item_for_end(admitted.op, CallEnd::NoEvidence, detail, &pricing.view())
                     .map_err(|_| AppError::Internal("the cancelled attempt cannot be settled"))?;
-            item.meta = self.event_meta(f, deployment, target.group, key.attempt_index, fallback);
+            item.meta = self.event_meta(f, deployment, target.group, admitted, fallback);
+            item.meta.error = Some(ErrorClass::Cancelled);
             settle_with_retries(
                 &*self.svc.admission,
                 self.svc.cfg.settle_retries,
@@ -1383,9 +1389,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         f: &Frozen<E>,
         deployment: &DeploymentRow,
         served: ModelGroupId,
-        attempt: u16,
+        admitted: Admitted,
         fallback: bool,
     ) -> EventMeta {
+        let attempt = admitted.key.attempt_index;
         EventMeta {
             mock: false,
             controls_used: f.controls_used.clone(),
@@ -1403,6 +1410,15 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 "attempt": attempt,
                 "fallback": fallback,
             })),
+            trace: f.trace,
+            timeline: admitted.dispatched.map(|dispatched| Timeline {
+                received: f.received,
+                admitted: admitted.event_at,
+                dispatched,
+                first_token: admitted.first_token,
+                completed: self.svc.clock.now(),
+            }),
+            error: None,
             payload: None,
         }
     }
@@ -1434,7 +1450,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
         );
         let mut item = settle_item_for_end(admitted.op, completed(usage), detail, &pricing.view())
             .map_err(|_| AppError::Internal("the completed call cannot be settled"))?;
-        item.meta = self.event_meta(f, deployment, served, admitted.key.attempt_index, fallback);
+        item.meta = self.event_meta(f, deployment, served, admitted, fallback);
         Ok(item)
     }
 }

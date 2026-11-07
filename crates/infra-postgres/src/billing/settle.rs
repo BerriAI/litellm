@@ -116,6 +116,7 @@ struct OpRow {
     event_id: Uuid,
     event_at_us: i64,
     session_id: Option<String>,
+    captured_model: Option<String>,
     /// `lease_until < clock_timestamp()` under the lock (false without a lease).
     lease_expired: bool,
 }
@@ -433,8 +434,8 @@ async fn write(
     if applied.is_empty() {
         return Ok(());
     }
-    let billable: Vec<Uuid> = applied
     write_payloads(tx, applied, n).await?;
+    let billable: Vec<Uuid> = applied
         .iter()
         .filter(|a| a.moves_reservations() && a.charge.counts_toward_budget())
         .map(|a| a.row.id)
@@ -700,7 +701,7 @@ fn row_detail(row: &OpRow) -> Result<UsageDetail, BillingError> {
                 served_group: group,
                 deployment,
                 provider: row.provider.clone().unwrap_or_default(),
-                captured_model: None,
+                captured_model: row.captured_model.clone(),
                 usage: Usage::default(),
                 cache_hit: false,
             }
@@ -740,6 +741,7 @@ async fn lock_operations(
                   o.catalog_version_id, o.overrides_revision, o.upper_bound, o.bound_units,
                   o.event_id, (extract(epoch FROM o.event_at) * 1000000)::bigint AS "event_at_us!",
                   o.session_id,
+                  o.captured_model,
                   COALESCE(o.lease_until < clock_timestamp(), false) AS "lease_expired!"
              FROM billing_operations o
              LEFT JOIN billing_operations p ON p.id = o.parent_operation_id
@@ -839,9 +841,9 @@ struct OutboxRow {
     org_id: Uuid,
     team_id: Uuid,
     metadata: Value,
+    payload_ref: Option<Uuid>,
     dedup_key: Option<String>,
 }
-    payload_ref: Option<Uuid>,
 
 /// One `deployment_contract_pauses` row (R8).
 struct PauseRow {
@@ -885,22 +887,26 @@ impl Plan {
             if let Some(s) = a.settlement() {
                 outbox.push(OutboxRow {
                     event_id: a.row.event_id,
-                    kind: "usage",
+                    kind: if s.meta.error.is_some() {
+                        "usage_failed"
+                    } else {
+                        "usage"
+                    },
                     org_id: a.row.org_id,
                     team_id: a.row.team_id,
                     metadata: serde_json::to_value(usage_event(a, s).map_err(persistence)?)
                         .map_err(persistence)?,
+                    payload_ref: s
+                        .meta
+                        .payload
+                        .as_ref()
+                        .map(|p| to_uuid(p.payload_ref.ulid())),
                     dedup_key: None,
                 });
                 add_rollups(&mut rollups, a, s)?;
                 if let (Some(deployment), false) = (a.row.deployment_id, s.overage.is_empty()) {
                     let (row, pause) = overage(a, deployment, &s.overage, idgen)?;
                     outbox.push(row);
-                    payload_ref: s
-                        .meta
-                        .payload
-                        .as_ref()
-                        .map(|p| to_uuid(p.payload_ref.ulid())),
                     if paused.insert(deployment) {
                         pauses.push(pause);
                     }
@@ -951,13 +957,13 @@ fn overage(
                 "bound": a.row.upper_bound,
                 "cost": a.amount,
             }),
+            payload_ref: None,
             dedup_key: Some(format!("contract_overage:{deployment_id}:{op}")),
         },
         PauseRow {
             deployment_id: deployment,
             operation_id: a.row.id,
             meters,
-            payload_ref: None,
         },
     ))
 }
@@ -1016,13 +1022,13 @@ fn alerts(
                     "soft_limit": row.soft_limit,
                     "adjustments": row.adjustments,
                 }),
+                payload_ref: None,
                 dedup_key: Some(format!(
                     "budget_alert:{}:{}{resource}:{}:{}:{name}",
                     row.scope_kind, row.scope_id, row.period_type, row.period_start
                 )),
             });
         }
-                payload_ref: None,
     }
     Ok(rows)
 }
@@ -1209,6 +1215,10 @@ fn usage_event(a: &Applied, s: &Settlement) -> Result<UsageEvent, DbError> {
         session_id: r.session_id.clone(),
         credential_source: None,
         event_at: ts_from_micros(r.event_at_us)?,
+        trace: s.meta.trace,
+        timeline: s.meta.timeline,
+        error: s.meta.error,
+        adjusts_event_id: None,
     })
 }
 
@@ -1615,16 +1625,6 @@ impl RollupColumns {
     }
 }
 
-/// S4: the usage events, budget alerts and contract-overage events (a row already pending under
-/// its dedup key is skipped), and the contract pauses of the overrunning deployments (an existing
-/// pause stays; R8), in one statement.
-async fn write_outbox(
-    tx: &mut Transaction<'static, Postgres>,
-    applied: &[Applied],
-    plan: &Plan,
-) -> Result<(), BillingError> {
-    let event_ids: Vec<Uuid> = plan.outbox.iter().map(|row| row.event_id).collect();
-    let kinds: Vec<String> = plan.outbox.iter().map(|row| row.kind.to_owned()).collect();
 /// The sealed bodies of the settled events (§8.19.8, D28), in one statement ahead of the account
 /// lock so that the statements after the lock stay at two. Nothing is sent when no event carries
 /// a body.
@@ -1676,6 +1676,16 @@ async fn write_payloads(
     Ok(())
 }
 
+/// S4: the usage events, budget alerts and contract-overage events (a row already pending under
+/// its dedup key is skipped), and the contract pauses of the overrunning deployments (an existing
+/// pause stays; R8), in one statement.
+async fn write_outbox(
+    tx: &mut Transaction<'static, Postgres>,
+    applied: &[Applied],
+    plan: &Plan,
+) -> Result<(), BillingError> {
+    let event_ids: Vec<Uuid> = plan.outbox.iter().map(|row| row.event_id).collect();
+    let kinds: Vec<String> = plan.outbox.iter().map(|row| row.kind.to_owned()).collect();
     let orgs: Vec<Uuid> = plan.outbox.iter().map(|row| row.org_id).collect();
     let teams: Vec<Uuid> = plan.outbox.iter().map(|row| row.team_id).collect();
     let metadata: Vec<Value> = plan.outbox.iter().map(|row| row.metadata.clone()).collect();
@@ -1684,6 +1694,7 @@ async fn write_payloads(
         .iter()
         .map(|row| row.dedup_key.clone())
         .collect();
+    let payload_refs: Vec<Option<Uuid>> = plan.outbox.iter().map(|row| row.payload_ref).collect();
     let pause_deployments: Vec<Uuid> = plan.pauses.iter().map(|p| p.deployment_id).collect();
     let pause_ops: Vec<Uuid> = plan.pauses.iter().map(|p| p.operation_id).collect();
     let pause_meters: Vec<Value> = plan.pauses.iter().map(|p| p.meters.clone()).collect();
@@ -1694,7 +1705,6 @@ async fn write_payloads(
                FROM unnest($1::uuid[], $2::text[], $3::uuid[], $4::uuid[], $5::jsonb[], $6::text[], $10::uuid[])
                     WITH ORDINALITY AS e(event_id, kind, org_id, team_id, metadata, dedup_key, payload_ref, ord)
               ORDER BY e.ord
-    let payload_refs: Vec<Option<Uuid>> = plan.outbox.iter().map(|row| row.payload_ref).collect();
              ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
              RETURNING kind),
            pz AS (
@@ -1989,6 +1999,7 @@ async fn create_accrual(
             event_id,
             event_at_us,
             session_id: None,
+            captured_model: None,
             lease_expired: false,
         })));
     }

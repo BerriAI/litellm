@@ -14,6 +14,7 @@ use futures_util::{StreamExt, stream};
 use litellm_domain::admission::models::ResolvedModel;
 use litellm_domain::billing::{CallEnd, Slot};
 use litellm_domain::ids::{ModelGroupId, RequestId};
+use litellm_domain::usage::event::ErrorClass;
 use litellm_domain::usage::{Usage, UsageSource};
 use litellm_ports::billing::{OperationKey, SettleItem};
 use litellm_ports::config::DeploymentRow;
@@ -251,7 +252,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             f,
             &routed.deployment,
             routed.target.group,
-            admitted.key.attempt_index,
+            admitted,
             routed.fallback,
         );
         Ok(item)
@@ -281,9 +282,12 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             PartEnd::Failed(_) if halted_by_plugin => {
                 self.zero_item(f, routed, *admitted, CallEnd::NoEvidence)
             }
-            PartEnd::Failed(error) => {
-                self.zero_item(f, routed, *admitted, failed(error, &proven_zero))
-            }
+            PartEnd::Failed(error) => self
+                .zero_item(f, routed, *admitted, failed(error, &proven_zero))
+                .map(|mut item| {
+                    item.meta.error = Some(ErrorClass::Upstream(error.class));
+                    item
+                }),
             PartEnd::Skipped => self.zero_item(f, routed, *admitted, CallEnd::NotInvoked),
         });
         std::iter::once(Ok(root_item)).chain(part_items).collect()
@@ -371,6 +375,18 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
             self.svc.admission.abandon(routed.ticket).await;
             return Err(error.into());
         }
+        let dispatched = self.svc.clock.now();
+        let root = Admitted {
+            dispatched: Some(dispatched),
+            ..root
+        };
+        let parts: Vec<Admitted> = parts
+            .into_iter()
+            .map(|part| Admitted {
+                dispatched: Some(dispatched),
+                ..part
+            })
+            .collect();
         let ran = self.call_parts(f, &routed, &ranges, in_flight).await;
         match self.part_items(f, &routed, root, &parts, &ran.ends, ran.plugin_halted) {
             Ok(items) => self.conclude(f, ranges, routed, root, items, ran).await,

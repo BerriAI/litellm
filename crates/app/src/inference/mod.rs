@@ -33,6 +33,7 @@ use litellm_domain::router::UpstreamErrorClass;
 use litellm_domain::router::commit::EventKind;
 use litellm_domain::router::continuation::DeltaFacts;
 use litellm_domain::router::policy::DeploymentParams;
+use litellm_domain::usage::event::TraceRef;
 use litellm_ports::provider::{
     Call, CallResult, Capabilities, FrozenBody, Protocol, ProviderPorts,
 };
@@ -252,6 +253,9 @@ pub struct Inbound {
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
     pub request_id: RequestId,
+    /// The W3C trace context the client sent, validated by the edge (`traceparent` itself is
+    /// withheld from `headers`).
+    pub trace: Option<TraceRef>,
     pub cancel: CancellationToken,
 }
 
