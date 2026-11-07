@@ -136,6 +136,7 @@ impl CredentialResolver for Keys {
             STUB_RESPONSES,
             crate::app::session::STUB_REALTIME,
             STUB_COUNT,
+            super::gemini_native::STUB_GEMINI,
             ollama::PROVIDER_ID,
         ]
         .contains(&deployment.provider.as_str())
@@ -442,6 +443,7 @@ pub(crate) struct Rig {
     pub(in crate::app) stub_messages: Arc<StubMessages>,
     pub(in crate::app) stub_embed: Arc<StubEmbeddings>,
     pub(in crate::app) stub_count: Arc<StubCount>,
+    pub(crate) stub_gemini: Arc<super::gemini_native::StubGemini>,
     pub(in crate::app) stub_responses: Arc<StubResp>,
     pub(in crate::app) stub_realtime: Arc<crate::app::session::StubRealtimeProvider>,
     pub(in crate::app) responses_repo: PgResponseRepo,
@@ -571,6 +573,7 @@ impl Rig {
         let stub_messages = Arc::new(StubMessages::default());
         let stub_embed = Arc::new(StubEmbeddings::default());
         let stub_count = Arc::new(StubCount::default());
+        let stub_gemini = Arc::new(super::gemini_native::StubGemini::default());
         let stub_responses = Arc::new(StubResp::default());
         let stub_realtime = Arc::new(crate::app::session::StubRealtimeProvider::default());
         let providers = Arc::new(
@@ -582,6 +585,7 @@ impl Rig {
                         stub_messages.ports(),
                         stub_embed.ports(),
                         stub_count.ports(),
+                        stub_gemini.ports(),
                         stub_responses.ports(),
                         stub_realtime.ports(),
                         tokenizing_adapter(&handle).ports(),
@@ -768,6 +772,7 @@ impl Rig {
             stub_messages,
             stub_embed,
             stub_count,
+            stub_gemini,
             cache_slot,
             cache_reuse,
             settle_retries,

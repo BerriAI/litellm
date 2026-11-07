@@ -360,7 +360,7 @@ impl OcrProvider for StubRefusing {
 impl GeminiGenerateProvider for StubRefusing {
     fn generate<'a>(
         &'a self,
-        _: Call<'a, generate_content::Request>,
+        _: Call<'a, generate_content::Invocation>,
     ) -> CallResult<'a, generate_content::Response, generate_content::Chunk> {
         refuse!()
     }

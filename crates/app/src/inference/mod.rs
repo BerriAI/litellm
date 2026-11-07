@@ -12,6 +12,7 @@ pub mod controls;
 pub mod count_tokens;
 mod embeddings;
 mod fanout;
+mod gemini_native;
 mod hedge;
 mod messages;
 mod mock_stream;
@@ -21,6 +22,7 @@ mod responses;
 mod services;
 mod settle;
 mod stream;
+pub mod utils;
 
 use std::num::NonZeroU32;
 use std::ops::Range;
@@ -56,6 +58,7 @@ pub use embeddings::{
     EmbeddingsEndpoint, Never, convert_encoding, effective_batch, merge as merge_embeddings,
     split as split_embeddings,
 };
+pub use gemini_native::GenerateContentEndpoint;
 pub use messages::MessagesEndpoint;
 pub use pipeline::CallPipeline;
 pub use responses::{

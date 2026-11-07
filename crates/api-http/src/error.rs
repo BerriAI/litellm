@@ -111,6 +111,7 @@ pub const RESERVED_CODES: &[&str] = &[
 pub enum ErrorProtocol {
     OpenAi,
     Anthropic,
+    Google,
 }
 
 /// The family of a status, which picks the `type` of each protocol.
@@ -164,6 +165,20 @@ impl Kind {
             Kind::InvalidRequest | Kind::TooLarge => "invalid_request_error",
             Kind::RateLimit => "rate_limit_error",
             Kind::Server | Kind::Unavailable | Kind::Timeout | Kind::Overloaded => "server_error",
+        }
+    }
+
+    fn google(self) -> &'static str {
+        match self {
+            Kind::Authentication => "UNAUTHENTICATED",
+            Kind::Permission => "PERMISSION_DENIED",
+            Kind::NotFound => "NOT_FOUND",
+            Kind::Conflict => "ABORTED",
+            Kind::Billing | Kind::RateLimit => "RESOURCE_EXHAUSTED",
+            Kind::InvalidRequest | Kind::TooLarge => "INVALID_ARGUMENT",
+            Kind::Server => "INTERNAL",
+            Kind::Unavailable | Kind::Overloaded => "UNAVAILABLE",
+            Kind::Timeout => "DEADLINE_EXCEEDED",
         }
     }
 
@@ -392,11 +407,13 @@ fn body(error: &AppError, protocol: ErrorProtocol, status: StatusCode, code: &st
             message: &error.client_message(),
             param: param(error),
             extras: extras(error),
+            status: status.as_u16(),
         },
     )
 }
 
 struct Fields<'a> {
+    status: u16,
     code: &'a str,
     message: &'a str,
     param: Option<&'a str>,
@@ -420,6 +437,13 @@ fn envelope(protocol: ErrorProtocol, kind: Kind, fields: &Fields<'_>) -> Value {
         ErrorProtocol::Anthropic => json!({
             "type": "error",
             "error": {"type": kind.anthropic(), "message": fields.message},
+        }),
+        ErrorProtocol::Google => json!({
+            "error": {
+                "code": fields.status,
+                "message": fields.message,
+                "status": kind.google(),
+            },
         }),
     }
 }

@@ -149,12 +149,17 @@ pub enum Credentials {
     Bearer(SecretValue),
     XApiKey(SecretValue),
     XLitellmApiKey(SecretValue),
+    /// `x-goog-api-key`, the header Gemini clients send.
+    XGoogApiKey(SecretValue),
 }
 
 impl Credentials {
     pub fn token(&self) -> &SecretValue {
         match self {
-            Credentials::Bearer(t) | Credentials::XApiKey(t) | Credentials::XLitellmApiKey(t) => t,
+            Credentials::Bearer(t)
+            | Credentials::XApiKey(t)
+            | Credentials::XLitellmApiKey(t)
+            | Credentials::XGoogApiKey(t) => t,
         }
     }
 }
