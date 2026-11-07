@@ -20,6 +20,7 @@ pub mod replay;
 pub mod sdk;
 pub mod sequencer_bench;
 pub mod server;
+pub mod sigv4;
 pub mod spans;
 pub mod tenant;
 

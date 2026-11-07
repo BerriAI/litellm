@@ -11,9 +11,9 @@ mod sequencer;
 
 pub use bisect::{BisectOutcome, Probe, bisect};
 pub use config::{
-    Audience, ConfigActor, ConfigSchemas, ConfigValidator, ConnectionTester,
-    IntegrationConfigError, SUMMARY_BODY_LIMIT, TestSendError, TestSendServices, TestSummary,
-    TestVerdict, ValidatedIntegration,
+    Audience, ConfigActor, ConfigValidator, ConnectionTester, IntegrationConfigError,
+    SUMMARY_BODY_LIMIT, TestSendError, TestSendServices, TestSummary, TestVerdict,
+    ValidatedIntegration,
 };
 pub use delivery::{
     DEFAULT_SLOTS, DeliveryConfig, DeliveryServices, DeliveryWorker, IDLE_RECLAIM,

@@ -19,7 +19,8 @@ use litellm_ports::egress::{
     DriverRegistry, Egress, EgressError, EgressProvider, EgressResponse, EndpointPolicy,
 };
 use litellm_ports::integration::{
-    DeliveryCx, DeliveryEntitlement, IntegrationRecord, IntegrationRepo, RepoError, ResolvedConfig,
+    ConfigSchemas, DeliveryCx, DeliveryEntitlement, IntegrationRecord, IntegrationRepo, RepoError,
+    ResolvedConfig,
 };
 use litellm_util::redaction::{REDACTED, SecretRedactor};
 use serde_json::{Value, json};
@@ -37,13 +38,6 @@ pub const SUMMARY_BODY_LIMIT: usize = 512;
 pub enum ConfigActor {
     PlatformAdmin,
     OrgAdmin(OrgId),
-}
-
-/// The fields a kind's configuration may carry. Replaced by the schema generated from the
-/// manifest (plan Task 19).
-pub trait ConfigSchemas: Send + Sync {
-    /// The path of the first field the kind's schema refuses.
-    fn check(&self, kind: IntegrationKind, config: &Value) -> Result<(), String>;
 }
 
 /// Why a destination configuration is refused. Paths name the writer's own fields, nothing else

@@ -6,6 +6,9 @@
 
 pub mod classify;
 pub mod egress;
+pub mod schema;
 pub mod sink;
+
+mod schema_table_gen;
 
 pub use egress::{EgressConfig, EgressFactory, RESPONSE_LIMIT};

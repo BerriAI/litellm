@@ -1,0 +1,109 @@
+[[integration]]
+id = "generic_api"
+aliases = ["custom_callback_api"]
+family = "logs"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "core"
+config_schema = "GenericApiConfig"
+secrets = ["signing_secret"]
+batch = { max_events = 512, max_bytes = "4MiB", max_linger = "5s" }
+legacy_names = ["generic_api", "custom_callback_api", "sample_callback", "rubrik", "sumologic", "qualifire_eval", "ramp"]
+legacy_source = "litellm/integrations/generic_api/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[integration.schema.properties.headers]
+type = "object"
+additionalProperties = { type = "string" }
+
+[integration.schema.properties.log_format]
+type = "string"
+enum = ["json_array", "ndjson", "single"]
+
+[integration.schema.properties.event_kinds]
+type = "array"
+items = { type = "string" }
+
+[integration.schema.properties.signing]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.signing.properties.secret_ref]
+type = "string"
+
+[integration.schema.properties.signing.properties.secret_next_ref]
+type = "string"
+
+[integration.schema.properties.template]
+type = "string"
+
+[[integration]]
+id = "gcs_bucket"
+aliases = []
+family = "sinks"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "callback.gcs_bucket"
+config_schema = "GcsBucketConfig"
+secrets = ["service_account"]
+legacy_names = ["gcs_bucket"]
+legacy_source = "litellm/integrations/gcs_bucket/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[[integration]]
+id = "azure_blob"
+aliases = []
+family = "sinks"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "callback.azure_blob"
+config_schema = "AzureBlobConfig"
+secrets = ["account_key"]
+legacy_names = ["azure_storage"]
+legacy_source = "litellm/integrations/azure_storage/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
+
+[[integration]]
+id = "gcs_pubsub"
+aliases = []
+family = "sinks"
+delivery = "event"
+consumes = ["usage", "usage_failed"]
+requires_content = "optional"
+scopes = ["global", "org", "team", "key"]
+feature = "callback.gcs_pubsub"
+config_schema = "GcsPubsubConfig"
+secrets = ["service_account"]
+legacy_names = ["gcs_pubsub"]
+legacy_source = "litellm/integrations/gcs_pubsub/"
+
+[integration.schema]
+type = "object"
+additionalProperties = false
+
+[integration.schema.properties.endpoint]
+type = "string"
