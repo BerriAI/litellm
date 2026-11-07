@@ -46,13 +46,19 @@ async fn endpoints_round_trip_with_versioned_writes_and_owner_scoped_paths() {
         let repo = PgPassthroughRepo::new(&l.pools);
         let org = OrgId::new(l.tenant.org);
         let first = id();
-        let row = repo.write(first, None, &draft(Some(org), "/pt/a")).await.unwrap();
+        let row = repo
+            .write(first, None, &draft(Some(org), "/pt/a"))
+            .await
+            .unwrap();
         assert_eq!(row.version, 1);
         let live = repo.live().await.unwrap();
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].draft, draft(Some(org), "/pt/a"));
 
-        let taken = repo.write(id(), None, &draft(Some(org), "/pt/a")).await.unwrap_err();
+        let taken = repo
+            .write(id(), None, &draft(Some(org), "/pt/a"))
+            .await
+            .unwrap_err();
         assert_eq!(taken, PassthroughStoreError::PathTaken);
         repo.write(id(), None, &draft(None, "/pt/a")).await.unwrap();
 
@@ -63,16 +69,35 @@ async fn endpoints_round_trip_with_versioned_writes_and_owner_scoped_paths() {
         assert_eq!(v2.version, 2);
         let stale = repo.write(first, Some(1), &changed).await.unwrap_err();
         assert_eq!(stale, PassthroughStoreError::Conflict);
-        let foreign_org = repo.write(first, Some(2), &draft(None, "/pt/a")).await.unwrap_err();
-        assert_eq!(foreign_org, PassthroughStoreError::NotFound, "an endpoint never moves to another owner");
+        let foreign_org = repo
+            .write(first, Some(2), &draft(None, "/pt/a"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            foreign_org,
+            PassthroughStoreError::NotFound,
+            "an endpoint never moves to another owner"
+        );
         let stored = repo.live().await.unwrap();
         let mine = stored.iter().find(|r| r.id == first).unwrap();
-        assert_eq!(mine.draft.methods.len(), 5, "no methods means the default set");
+        assert_eq!(
+            mine.draft.methods.len(),
+            5,
+            "no methods means the default set"
+        );
 
-        assert_eq!(repo.delete(first, Some(org), 1).await.unwrap_err(), PassthroughStoreError::Conflict);
+        assert_eq!(
+            repo.delete(first, Some(org), 1).await.unwrap_err(),
+            PassthroughStoreError::Conflict
+        );
         repo.delete(first, Some(org), 2).await.unwrap();
-        assert_eq!(repo.delete(first, Some(org), 3).await.unwrap_err(), PassthroughStoreError::NotFound);
-        repo.write(id(), None, &draft(Some(org), "/pt/a")).await.unwrap();
+        assert_eq!(
+            repo.delete(first, Some(org), 3).await.unwrap_err(),
+            PassthroughStoreError::NotFound
+        );
+        repo.write(id(), None, &draft(Some(org), "/pt/a"))
+            .await
+            .unwrap();
         l.close().await;
     })
     .await;

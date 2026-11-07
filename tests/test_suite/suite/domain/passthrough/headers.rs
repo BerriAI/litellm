@@ -38,7 +38,13 @@ fn client_auth_headers_never_reach_upstream() {
         ("transfer-encoding", "chunked"),
         ("x-trace", "kept only when allowed"),
     ]);
-    let out = request_headers(&inbound, &ProviderHeaderDecl::default(), &allow(&[]), &[], 0);
+    let out = request_headers(
+        &inbound,
+        &ProviderHeaderDecl::default(),
+        &allow(&[]),
+        &[],
+        0,
+    );
     assert!(out.forwarded.is_empty(), "{:?}", names(&out));
 }
 
@@ -53,7 +59,13 @@ fn allowlisted_header_cannot_override_client_credential_floor() {
         ("x-hop", "no"),
     ]);
     let decl = ProviderHeaderDecl::new(&["authorization", "x-hop"], &["x-forwarded-"]);
-    let allowed = allow(&["authorization", "cookie", "x-forwarded-host", "x-custom", "x-hop"]);
+    let allowed = allow(&[
+        "authorization",
+        "cookie",
+        "x-forwarded-host",
+        "x-custom",
+        "x-hop",
+    ]);
     let out = request_headers(&inbound, &decl, &allowed, &[], 0);
     assert_eq!(names(&out), vec!["x-custom"]);
 }
@@ -71,7 +83,12 @@ fn provider_declared_signing_headers_pass_through() {
     let out = request_headers(&inbound, &decl, &allow(&[]), &[], 0);
     assert_eq!(
         names(&out),
-        vec!["x-goog-api-client", "x-amz-date", "x-ms-version", "anthropic-version"]
+        vec![
+            "x-goog-api-client",
+            "x-amz-date",
+            "x-ms-version",
+            "anthropic-version"
+        ]
     );
     assert!(
         is_never_forwarded("x-goog-api-client") && is_never_forwarded("x-amz-date"),
@@ -82,10 +99,19 @@ fn provider_declared_signing_headers_pass_through() {
 #[test]
 fn content_type_is_rederived_and_multipart_boundary_kept() {
     let inbound = h(&[
-        ("content-type", "multipart/form-data; boundary=----abc123; foo=bar"),
+        (
+            "content-type",
+            "multipart/form-data; boundary=----abc123; foo=bar",
+        ),
         ("content-length", "999999"),
     ]);
-    let out = request_headers(&inbound, &ProviderHeaderDecl::default(), &allow(&[]), &[], 42);
+    let out = request_headers(
+        &inbound,
+        &ProviderHeaderDecl::default(),
+        &allow(&[]),
+        &[],
+        42,
+    );
     assert_eq!(
         out.forwarded,
         h(&[
@@ -100,7 +126,13 @@ fn content_type_is_rederived_and_multipart_boundary_kept() {
     assert_eq!(content_type("multipart/form-data"), None);
     assert_eq!(content_type("multipart/form-data; boundary=a\r\nb"), None);
     assert_eq!(content_type("not a type"), None);
-    let none = request_headers(&h(&[("content-length", "5")]), &ProviderHeaderDecl::default(), &allow(&[]), &[], 0);
+    let none = request_headers(
+        &h(&[("content-length", "5")]),
+        &ProviderHeaderDecl::default(),
+        &allow(&[]),
+        &[],
+        0,
+    );
     assert!(none.forwarded.is_empty());
 }
 
@@ -120,15 +152,25 @@ fn set_cookie_and_hop_by_hop_response_headers_are_stripped() {
     ]);
     assert_eq!(
         response_headers(&upstream),
-        h(&[("content-type", "application/json"), ("x-request-id", "abc")])
+        h(&[
+            ("content-type", "application/json"),
+            ("x-request-id", "abc")
+        ])
     );
 }
 
 #[test]
 fn injected_credential_overrides_a_same_named_client_header() {
-    let inbound = h(&[("x-api-key", "client"), ("anthropic-beta", "b"), ("x-custom", "c")]);
+    let inbound = h(&[
+        ("x-api-key", "client"),
+        ("anthropic-beta", "b"),
+        ("x-custom", "c"),
+    ]);
     let decl = ProviderHeaderDecl::new(&["x-api-key", "anthropic-beta"], &[]);
-    let injected = [("X-Api-Key".to_owned(), SecretValue::new("gateway-credential"))];
+    let injected = [(
+        "X-Api-Key".to_owned(),
+        SecretValue::new("gateway-credential"),
+    )];
     let out = request_headers(&inbound, &decl, &allow(&["x-custom"]), &injected, 0);
     assert_eq!(names(&out), vec!["anthropic-beta", "x-custom"]);
     assert_eq!(out.injected.len(), 1);
@@ -144,7 +186,11 @@ fn every_credential_header_the_edge_accepts_stays_at_the_gateway() {
 
     let read = |name: &str| {
         let mut map = HeaderMap::new();
-        let value = if name == "authorization" { "Bearer tok" } else { "tok" };
+        let value = if name == "authorization" {
+            "Bearer tok"
+        } else {
+            "tok"
+        };
         map.insert(
             HeaderName::from_bytes(name.as_bytes()).unwrap(),
             HeaderValue::from_static(value),
@@ -152,7 +198,10 @@ fn every_credential_header_the_edge_accepts_stays_at_the_gateway() {
         litellm_api_http::auth::credentials(&map).unwrap().is_some()
     };
     for name in INBOUND_CREDENTIAL_HEADERS {
-        assert!(read(name), "{name} is on the list but the edge does not read it");
+        assert!(
+            read(name),
+            "{name} is on the list but the edge does not read it"
+        );
     }
     for candidate in [
         "authorization",

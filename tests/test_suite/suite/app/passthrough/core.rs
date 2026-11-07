@@ -8,9 +8,7 @@ use litellm_app::admission::AdmissionFailure;
 use litellm_app::auth::AuthError;
 use litellm_app::error::AppError;
 use litellm_app::passthrough::{Audience, Caller, Hit, PassthroughBody};
-use litellm_app::resources::{
-    Activation, BindingTarget, CreateSpec, ResourceEndpoint,
-};
+use litellm_app::resources::{Activation, BindingTarget, CreateSpec, ResourceEndpoint};
 use litellm_domain::admission::models::ModelGroupKind;
 use litellm_domain::billing::{BillingEvent, SettlementBasis};
 use litellm_domain::limits::{Budget, BudgetPeriod};
@@ -20,17 +18,14 @@ use litellm_domain::state::managed_resource::MinBindings;
 use litellm_infra_postgres::ids::to_uuid;
 use litellm_ports::billing::SettleItem;
 use litellm_ports::passthrough::EndpointAuth;
-use litellm_ports::provider::{
-    Created, DeleteOutcome, ProviderResourceRef, UpstreamError,
-};
+use litellm_ports::provider::{Created, DeleteOutcome, ProviderResourceRef, UpstreamError};
 use litellm_test_suite::tenant::GroupPolicy;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{
-    CLIENT_KEY, Reply, SECRET, World, draft, principal_of, read_all, request, world,
-    world_with,
+    CLIENT_KEY, Reply, SECRET, World, draft, principal_of, read_all, request, world, world_with,
 };
 use crate::app::admission::e2e::{Setup, policy};
 use crate::app::inference::rig::{STUB_RESPONSES, closed_base};
@@ -80,10 +75,17 @@ async fn target_to_private_range_is_refused() {
                 .unwrap_err();
             assert!(unsent(&error), "{target}: {error:?}");
         }
-        assert!(w.capture.seen().is_empty(), "nothing reached the local server");
+        assert!(
+            w.capture.seen().is_empty(),
+            "nothing reached the local server"
+        );
         let items = settled(&w);
         assert_eq!(items.len(), targets.len());
-        assert!(items.iter().all(|i| i.event == BillingEvent::SettleNotInvoked));
+        assert!(
+            items
+                .iter()
+                .all(|i| i.event == BillingEvent::SettleNotInvoked)
+        );
         w.close().await;
     })
     .await;
@@ -103,7 +105,10 @@ async fn hostname_resolving_to_private_address_is_refused_once_resolved() {
         global.org = None;
         w.register(&global).await;
         let error = w.call(Get, "/pt/named-global/x", b"").await.unwrap_err();
-        assert!(unsent(&error), "the name resolves to 10.0.0.9, outside the allowed networks: {error:?}");
+        assert!(
+            unsent(&error),
+            "the name resolves to 10.0.0.9, outside the allowed networks: {error:?}"
+        );
         w.close().await;
     })
     .await;
@@ -123,14 +128,21 @@ async fn redirect_to_private_range_is_not_followed() {
         )))
         .await
         .unwrap();
-        w.register(&draft("/pt/redir", &format!("http://127.0.0.1:{}", first.port())))
-            .await;
+        w.register(&draft(
+            "/pt/redir",
+            &format!("http://127.0.0.1:{}", first.port()),
+        ))
+        .await;
         let response = w.call(Get, "/pt/redir/redirect", b"").await.unwrap();
         let (status, headers, _) = read_all(response).await;
         assert_eq!(status, 302, "the redirect goes back to the client");
         assert!(headers.iter().any(|(n, _)| n == "location"));
         assert_eq!(first.connections(), 1);
-        assert_eq!(hidden.connections(), 0, "the redirect target was never contacted");
+        assert_eq!(
+            hidden.connections(),
+            0,
+            "the redirect target was never contacted"
+        );
         w.close().await;
     })
     .await;
@@ -195,7 +207,10 @@ async fn oversized_body_is_413() {
         d.body_limit_bytes = Some(10);
         w.register(&d).await;
         let error = w.call(Post, "/pt/small/x", &[b'a'; 11]).await.unwrap_err();
-        assert!(matches!(error, AppError::PayloadTooLarge { limit_bytes: 10 }), "{error:?}");
+        assert!(
+            matches!(error, AppError::PayloadTooLarge { limit_bytes: 10 }),
+            "{error:?}"
+        );
         assert!(w.capture.seen().is_empty());
         let ok = w.call(Post, "/pt/small/x", &[b'a'; 10]).await.unwrap();
         assert_eq!(read_all(ok).await.0, 200);
@@ -211,8 +226,15 @@ async fn auth_none_is_platform_admin_only_and_ip_limited() {
         let w = world_with("pt_anon", Setup::default(), 2).await;
         let mut open = draft("/pt/open", &w.capture.url());
         open.auth = EndpointAuth::None;
-        let refused = w.config.upsert(false, None, open.clone()).await.unwrap_err();
-        assert_eq!(refused, litellm_app::passthrough::ConfigError::PlatformAdminOnly);
+        let refused = w
+            .config
+            .upsert(false, None, open.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            litellm_app::passthrough::ConfigError::PlatformAdminOnly
+        );
         w.config.upsert(true, None, open).await.unwrap();
         w.register(&draft("/pt/closed", &w.capture.url())).await;
 
@@ -222,21 +244,36 @@ async fn auth_none_is_platform_admin_only_and_ip_limited() {
         for _ in 0..2 {
             let response = w
                 .service
-                .call(Caller::Anonymous(ip), &open_target, request(Get, "/pt/open/x", b""))
+                .call(
+                    Caller::Anonymous(ip),
+                    &open_target,
+                    request(Get, "/pt/open/x", b""),
+                )
                 .await
                 .unwrap();
             assert_eq!(read_all(response).await.0, 200);
         }
         let limited = w
             .service
-            .call(Caller::Anonymous(ip), &open_target, request(Get, "/pt/open/x", b""))
+            .call(
+                Caller::Anonymous(ip),
+                &open_target,
+                request(Get, "/pt/open/x", b""),
+            )
             .await
             .err()
             .unwrap();
-        assert!(matches!(limited, AppError::EdgeRateLimited { .. }), "{limited:?}");
+        assert!(
+            matches!(limited, AppError::EdgeRateLimited { .. }),
+            "{limited:?}"
+        );
         let elsewhere = w
             .service
-            .call(Caller::Anonymous(other), &open_target, request(Get, "/pt/open/x", b""))
+            .call(
+                Caller::Anonymous(other),
+                &open_target,
+                request(Get, "/pt/open/x", b""),
+            )
             .await
             .unwrap();
         assert_eq!(read_all(elsewhere).await.0, 200);
@@ -244,13 +281,23 @@ async fn auth_none_is_platform_admin_only_and_ip_limited() {
         let closed_target = w.target(Get, "/pt/closed/x");
         let error = w
             .service
-            .call(Caller::Anonymous(other), &closed_target, request(Get, "/pt/closed/x", b""))
+            .call(
+                Caller::Anonymous(other),
+                &closed_target,
+                request(Get, "/pt/closed/x", b""),
+            )
             .await
             .err()
             .unwrap();
-        assert!(matches!(error, AppError::Auth(AuthError::Unauthenticated)), "{error:?}");
+        assert!(
+            matches!(error, AppError::Auth(AuthError::Unauthenticated)),
+            "{error:?}"
+        );
         let seen = w.capture.seen();
-        assert!(seen.iter().all(|s| s.header("x-api-key").is_empty()), "no credential on an open endpoint");
+        assert!(
+            seen.iter().all(|s| s.header("x-api-key").is_empty()),
+            "no credential on an open endpoint"
+        );
         assert!(settled(&w).is_empty(), "an open endpoint bills nothing");
         w.close().await;
     })
@@ -278,7 +325,10 @@ async fn key_with_denied_route_gets_403_and_allowed_route_passes() {
         assert_eq!(read_all(ok).await.0, 200);
         for path in ["/pt/deny/x", "/pt/other/x"] {
             let error = w.call(Get, path, b"").await.err().unwrap();
-            assert!(matches!(error, AppError::Auth(AuthError::Forbidden)), "{path}: {error:?}");
+            assert!(
+                matches!(error, AppError::Auth(AuthError::Forbidden)),
+                "{path}: {error:?}"
+            );
         }
         assert_eq!(w.capture.seen().len(), 1);
         w.close().await;
@@ -304,7 +354,10 @@ async fn unresolvable_cost_under_hard_budget_is_unboundable_402() {
         parsed.usage_parser = Some(json!({"cost": "$.cost"}));
         w.register(&parsed).await;
         let error = w.call(Get, "/pt/parsed/x", b"").await.err().unwrap();
-        assert!(matches!(error, AppError::Admission(AdmissionFailure::Unboundable(_))), "{error:?}");
+        assert!(
+            matches!(error, AppError::Admission(AdmissionFailure::Unboundable(_))),
+            "{error:?}"
+        );
         assert!(w.capture.seen().is_empty());
 
         let mut bounded_parser = draft("/pt/bounded", &w.capture.url());
@@ -319,7 +372,10 @@ async fn unresolvable_cost_under_hard_budget_is_unboundable_402() {
         w.register(&flat).await;
         let over = w.call(Get, "/pt/flat/x", b"").await.err().unwrap();
         assert!(
-            matches!(over, AppError::Admission(AdmissionFailure::BudgetExceeded { .. })),
+            matches!(
+                over,
+                AppError::Admission(AdmissionFailure::BudgetExceeded { .. })
+            ),
             "a flat cost is its own bound: {over:?}"
         );
         w.close().await;
@@ -341,12 +397,48 @@ async fn cost_per_request_default_zero_prefers_upstream_reported_usage() {
         w.register(&flat).await;
 
         let cases: [(&str, Option<&str>, u16, SettlementBasis, Decimal); 6] = [
-            ("/pt/free/x", None, 200, SettlementBasis::ContractEstimated, Decimal::ZERO),
-            ("/pt/flat/x", None, 200, SettlementBasis::ContractEstimated, dec("0.5")),
-            ("/pt/flat/x", Some("0.125"), 200, SettlementBasis::Authoritative, dec("0.125")),
-            ("/pt/flat/x", Some("not-a-number"), 200, SettlementBasis::Authoritative, Decimal::ZERO),
-            ("/pt/flat/x", Some("99"), 200, SettlementBasis::Authoritative, dec("1")),
-            ("/pt/flat/x", None, 500, SettlementBasis::ProvenZero, Decimal::ZERO),
+            (
+                "/pt/free/x",
+                None,
+                200,
+                SettlementBasis::ContractEstimated,
+                Decimal::ZERO,
+            ),
+            (
+                "/pt/flat/x",
+                None,
+                200,
+                SettlementBasis::ContractEstimated,
+                dec("0.5"),
+            ),
+            (
+                "/pt/flat/x",
+                Some("0.125"),
+                200,
+                SettlementBasis::Authoritative,
+                dec("0.125"),
+            ),
+            (
+                "/pt/flat/x",
+                Some("not-a-number"),
+                200,
+                SettlementBasis::Authoritative,
+                Decimal::ZERO,
+            ),
+            (
+                "/pt/flat/x",
+                Some("99"),
+                200,
+                SettlementBasis::Authoritative,
+                dec("1"),
+            ),
+            (
+                "/pt/flat/x",
+                None,
+                500,
+                SettlementBasis::ProvenZero,
+                Decimal::ZERO,
+            ),
         ];
         for (path, reported, status, basis, total) in cases {
             let mut reply = Reply {
@@ -354,7 +446,9 @@ async fn cost_per_request_default_zero_prefers_upstream_reported_usage() {
                 ..Reply::default()
             };
             if let Some(value) = reported {
-                reply.headers.push(("x-litellm-response-cost", value.to_owned()));
+                reply
+                    .headers
+                    .push(("x-litellm-response-cost", value.to_owned()));
             }
             w.capture.reply_with(reply);
             let before = settled(&w).len();
@@ -363,7 +457,11 @@ async fn cost_per_request_default_zero_prefers_upstream_reported_usage() {
             let items = settled(&w);
             assert_eq!(items.len(), before + 1, "{path} {reported:?}");
             let item = &items[before];
-            assert_eq!(item.event, BillingEvent::Settle { basis }, "{path} {reported:?}");
+            assert_eq!(
+                item.event,
+                BillingEvent::Settle { basis },
+                "{path} {reported:?}"
+            );
             assert_eq!(item.cost.total.amount(), total, "{path} {reported:?}");
         }
         w.close().await;
@@ -435,7 +533,10 @@ impl ResourceEndpoint for FileKind {
         _: &'a String,
     ) -> BoxFuture<'a, Result<Created<String>, UpstreamError>> {
         Box::pin(std::future::ready(Ok(Created {
-            reference: ProviderResourceRef::new(format!("prov-file-{}", target.deployment.id.ulid())),
+            reference: ProviderResourceRef::new(format!(
+                "prov-file-{}",
+                target.deployment.id.ulid()
+            )),
             view: String::new(),
         })))
     }
@@ -513,7 +614,11 @@ async fn managed_resource_ids_in_body_are_rewritten_both_ways() {
                 .into_bytes(),
             ..Reply::default()
         });
-        let mut req = request(Post, "/pt/ids/files", json!({"file_id": gateway, "n": 1}).to_string().as_bytes());
+        let mut req = request(
+            Post,
+            "/pt/ids/files",
+            json!({"file_id": gateway, "n": 1}).to_string().as_bytes(),
+        );
         req.query = Some(format!("ref={gateway}&keep=1"));
         let response = w
             .service
@@ -526,7 +631,11 @@ async fn managed_resource_ids_in_body_are_rewritten_both_ways() {
         assert_eq!(sent, json!({"file_id": provider, "n": 1}));
         assert_eq!(seen[0].target, format!("/files?ref={provider}&keep=1"));
         let back: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(back["file"], json!(gateway), "the provider id never reaches the client");
+        assert_eq!(
+            back["file"],
+            json!(gateway),
+            "the provider id never reaches the client"
+        );
 
         let foreign = litellm_domain::managed::ManagedId::generate("file", ulid::Ulid::new())
             .unwrap()
@@ -536,7 +645,11 @@ async fn managed_resource_ids_in_body_are_rewritten_both_ways() {
             .call(
                 Caller::Keyed(&w.principal),
                 &target,
-                request(Post, "/pt/ids/files", json!({"file_id": foreign}).to_string().as_bytes()),
+                request(
+                    Post,
+                    "/pt/ids/files",
+                    json!({"file_id": foreign}).to_string().as_bytes(),
+                ),
             )
             .await
             .err()
@@ -550,12 +663,19 @@ async fn managed_resource_ids_in_body_are_rewritten_both_ways() {
             .call(
                 Caller::Keyed(&other),
                 &target,
-                request(Post, "/pt/ids/files", json!({"file_id": gateway}).to_string().as_bytes()),
+                request(
+                    Post,
+                    "/pt/ids/files",
+                    json!({"file_id": gateway}).to_string().as_bytes(),
+                ),
             )
             .await
             .err()
             .unwrap();
-        assert!(matches!(error, AppError::NotFound), "a foreign team's id is a 404: {error:?}");
+        assert!(
+            matches!(error, AppError::NotFound),
+            "a foreign team's id is a 404: {error:?}"
+        );
 
         let mut plain = target.clone();
         plain.deployment = None;
@@ -564,13 +684,24 @@ async fn managed_resource_ids_in_body_are_rewritten_both_ways() {
             .call(
                 Caller::Keyed(&w.principal),
                 &plain,
-                request(Post, "/pt/ids/files", json!({"file_id": gateway}).to_string().as_bytes()),
+                request(
+                    Post,
+                    "/pt/ids/files",
+                    json!({"file_id": gateway}).to_string().as_bytes(),
+                ),
             )
             .await
             .err()
             .unwrap();
-        assert!(matches!(error, AppError::InvalidRequest { .. }), "{error:?}");
-        assert_eq!(w.capture.seen().len(), 1, "only the first request was forwarded");
+        assert!(
+            matches!(error, AppError::InvalidRequest { .. }),
+            "{error:?}"
+        );
+        assert_eq!(
+            w.capture.seen().len(),
+            1,
+            "only the first request was forwarded"
+        );
         w.close().await;
     })
     .await;
@@ -583,11 +714,10 @@ impl World {
         target: &str,
     ) -> std::sync::Arc<litellm_app::passthrough::PassthroughTarget> {
         self.register(&draft(path, target)).await;
-        match self.table.lookup(
-            Get,
-            &format!("{path}/x"),
-            Audience::Org(self.principal.org),
-        ) {
+        match self
+            .table
+            .lookup(Get, &format!("{path}/x"), Audience::Org(self.principal.org))
+        {
             Hit::Endpoint(target) => target,
             Hit::Pass => panic!("not registered"),
         }
@@ -603,13 +733,20 @@ async fn org_endpoint_of_another_org_is_not_found() {
         let mut d = draft("/pt/theirs", &w.capture.url());
         d.org = Some(other_org);
         w.register(&d).await;
-        let target = match w.table.lookup(Get, "/pt/theirs/x", Audience::Org(other_org)) {
+        let target = match w
+            .table
+            .lookup(Get, "/pt/theirs/x", Audience::Org(other_org))
+        {
             Hit::Endpoint(target) => target,
             Hit::Pass => panic!("the other organization's route is registered"),
         };
         let error = w
             .service
-            .call(Caller::Keyed(&w.principal), &target, request(Get, "/pt/theirs/x", b""))
+            .call(
+                Caller::Keyed(&w.principal),
+                &target,
+                request(Get, "/pt/theirs/x", b""),
+            )
             .await
             .err()
             .unwrap();

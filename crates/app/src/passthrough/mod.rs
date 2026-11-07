@@ -15,9 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
-use futures_util::StreamExt;
 use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::headers::RateLimitHeaders;
 use litellm_domain::billing::{ChargePolicy, OperationRole, SettlementContract, Slot, UsageOrigin};
@@ -33,8 +33,10 @@ use litellm_domain::passthrough::acl::{PassthroughRouteAcl, permits};
 use litellm_domain::passthrough::headers::{ProviderHeaderDecl, request_headers, response_headers};
 use litellm_domain::passthrough::route::{HttpMethod, PassthroughRoute, suffix_of};
 use litellm_domain::ratelimit::InputTokens;
+use litellm_domain::ratelimit::LimitCheck;
 use litellm_domain::resource::ResourceRef;
 use litellm_domain::router::UpstreamErrorClass;
+use litellm_ports::billing::OperationKey;
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::limits::{AuthFailureScope, RateLimiter};
 use litellm_ports::passthrough::{
@@ -42,8 +44,6 @@ use litellm_ports::passthrough::{
     UpstreamFault, UpstreamRequest, UpstreamResponse, UpstreamScope,
 };
 use litellm_ports::provider::{ResolvedCredentials, UpstreamError};
-use litellm_ports::billing::OperationKey;
-use litellm_domain::ratelimit::LimitCheck;
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -237,26 +237,29 @@ fn is_gateway_id_char(b: u8) -> bool {
 fn gateway_ids(text: &[u8]) -> Vec<(Range<usize>, ManagedId)> {
     let mut found = Vec::new();
     let mut from = 0;
-    while let Some(offset) = text[from..]
-        .windows(GATEWAY_ID_MARK.len())
-        .position(|w| w == GATEWAY_ID_MARK)
-    {
+    while let Some(offset) = text.get(from..).and_then(|rest| {
+        rest.windows(GATEWAY_ID_MARK.len())
+            .position(|w| w == GATEWAY_ID_MARK)
+    }) {
         let mark = from + offset;
         from = mark + GATEWAY_ID_MARK.len();
         let mut start = mark;
-        while start > 0 && mark - start < MAX_PREFIX && text[start - 1].is_ascii_lowercase() {
+        while start > 0
+            && mark - start < MAX_PREFIX
+            && text.get(start - 1).is_some_and(u8::is_ascii_lowercase)
+        {
             start -= 1;
         }
         let end = from + ULID_LEN;
-        let bounded = start == 0 || !is_gateway_id_char(text[start - 1]);
-        let closed = end >= text.len() || !is_gateway_id_char(text[end]);
-        if !bounded || !closed || end > text.len() {
+        let bounded = start == 0 || text.get(start - 1).is_none_or(|b| !is_gateway_id_char(*b));
+        let closed = text.get(end).is_none_or(|b| !is_gateway_id_char(*b));
+        if !bounded || !closed {
             continue;
         }
-        let candidate = &text[start..end];
-        if let Ok(id) = std::str::from_utf8(candidate)
-            .map_err(|_| ())
-            .and_then(|s| ManagedId::parse(s).map_err(|_| ()))
+        if let Some(id) = text
+            .get(start..end)
+            .and_then(|c| std::str::from_utf8(c).ok())
+            .and_then(|s| ManagedId::parse(s).ok())
         {
             found.push((start..end, id));
         }
@@ -272,11 +275,11 @@ fn replace_ids(
     let mut out = Vec::with_capacity(text.len());
     let mut at = 0;
     for (range, id) in found {
-        out.extend_from_slice(&text[at..range.start]);
+        out.extend_from_slice(text.get(at..range.start).unwrap_or_default());
         out.extend_from_slice(&with(id));
         at = range.end;
     }
-    out.extend_from_slice(&text[at..]);
+    out.extend_from_slice(text.get(at..).unwrap_or_default());
     out
 }
 
@@ -311,7 +314,12 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
 
 fn is_json(headers: &[(String, String)]) -> bool {
     header(headers, "content-type").is_some_and(|ct| {
-        let media = ct.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+        let media = ct
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
         media == "application/json" || media.ends_with("+json")
     })
 }
@@ -322,7 +330,9 @@ fn is_event_stream(headers: &[(String, String)]) -> bool {
 }
 
 fn wants_stream(req: &PassthroughRequest) -> bool {
-    if header(&req.headers, "accept").is_some_and(|a| a.to_ascii_lowercase().contains("text/event-stream")) {
+    if header(&req.headers, "accept")
+        .is_some_and(|a| a.to_ascii_lowercase().contains("text/event-stream"))
+    {
         return true;
     }
     is_json(&req.headers)
@@ -523,7 +533,12 @@ impl PassthroughService {
     ) -> Result<(Vec<u8>, Option<Vec<u8>>, Bytes, Option<IdRewriter>), AppError> {
         let query = req.query.as_deref().map(str::as_bytes);
         let Caller::Keyed(principal) = caller else {
-            return Ok((suffix.as_bytes().to_vec(), query.map(<[u8]>::to_vec), req.body.clone(), None));
+            return Ok((
+                suffix.as_bytes().to_vec(),
+                query.map(<[u8]>::to_vec),
+                req.body.clone(),
+                None,
+            ));
         };
         let in_path = gateway_ids(suffix.as_bytes());
         let in_query = query.map(gateway_ids).unwrap_or_default();
@@ -535,7 +550,12 @@ impl PassthroughService {
             .map(|(_, id)| id.as_str().to_owned())
             .collect();
         if named.is_empty() {
-            return Ok((suffix.as_bytes().to_vec(), query.map(<[u8]>::to_vec), req.body.clone(), None));
+            return Ok((
+                suffix.as_bytes().to_vec(),
+                query.map(<[u8]>::to_vec),
+                req.body.clone(),
+                None,
+            ));
         }
         if named.len() > MAX_REFERENCED_IDS {
             return Err(invalid("the request names too many resources"));
@@ -560,7 +580,9 @@ impl PassthroughService {
                 Err(_) => id.as_str().as_bytes().to_vec(),
             }
         };
-        let path = replace_ids(suffix.as_bytes(), &in_path, |id| provider_text(id, true, false));
+        let path = replace_ids(suffix.as_bytes(), &in_path, |id| {
+            provider_text(id, true, false)
+        });
         let query = query.map(|q| replace_ids(q, &in_query, |id| provider_text(id, true, false)));
         let json = is_json(&req.headers);
         let body = replace_ids(&req.body, &in_body, |id| provider_text(id, false, json));
@@ -603,7 +625,9 @@ impl PassthroughService {
             .global
             .active_catalog
             .as_ref()
-            .ok_or(AppError::Admission(crate::admission::AdmissionFailure::NotReady))?;
+            .ok_or(AppError::Admission(
+                crate::admission::AdmissionFailure::NotReady,
+            ))?;
         Ok(PriceVersion {
             catalog: catalog.id,
             overrides: OverridesRevision(snapshot.global.overrides_revision),
@@ -674,13 +698,19 @@ impl PassthroughService {
             slot: Slot::PRIMARY,
         };
         let plan = self.plan(target, key, version);
-        let mut ticket = self.p.admission.admit(principal, PASSTHROUGH_SHAPE, plan).await?;
+        let mut ticket = self
+            .p
+            .admission
+            .admit(principal, PASSTHROUGH_SHAPE, plan)
+            .await?;
         let op = ticket
             .operations()
             .iter()
             .find(|op| op.key == key)
             .cloned()
-            .ok_or(AppError::Internal("the passthrough operation was not admitted"))?;
+            .ok_or(AppError::Internal(
+                "the passthrough operation was not admitted",
+            ))?;
         if req.cancel.is_cancelled() {
             self.p.admission.abandon(ticket).await;
             return Err(AppError::Cancelled);
@@ -757,7 +787,11 @@ impl PassthroughService {
                     .await
             }
             Some(Err(fault)) => {
-                let end = if fault.sent { End::Unknown } else { End::NotInvoked };
+                let end = if fault.sent {
+                    End::Unknown
+                } else {
+                    End::NotInvoked
+                };
                 settle_now(ledger, end, flat).await;
                 Err(upstream_error(fault))
             }
@@ -794,12 +828,14 @@ impl PassthroughService {
         let rewriter = rewriter.filter(|_| is_json(&headers));
         let body = match rewriter {
             Some(rewriter) => {
-                let bytes = self
-                    .buffered(body, target, status, &rewriter)
-                    .await;
+                let bytes = self.buffered(body, target, status, &rewriter).await;
                 match bytes {
                     Ok(bytes) => {
-                        let end = if error_status { End::UpstreamError } else { End::Completed };
+                        let end = if error_status {
+                            End::UpstreamError
+                        } else {
+                            End::Completed
+                        };
                         settle_now(ledger, end, charge).await;
                         PassthroughBody::Complete(bytes)
                     }
@@ -826,7 +862,8 @@ impl PassthroughService {
         mut body: BoxStream<'static, Result<Bytes, UpstreamFault>>,
         target: &PassthroughTarget,
         status: u16,
-        rewriter: &IdRewriter,    ) -> Result<Bytes, AppError> {
+        rewriter: &IdRewriter,
+    ) -> Result<Bytes, AppError> {
         let mut buf: Vec<u8> = Vec::new();
         while let Some(chunk) = body.next().await {
             let chunk = chunk.map_err(upstream_error)?;
@@ -838,7 +875,11 @@ impl PassthroughService {
         let Ok(mut value) = serde_json::from_slice::<Value>(&buf) else {
             return Ok(Bytes::from(buf));
         };
-        let fields: Vec<&str> = target.response_id_fields.iter().map(String::as_str).collect();
+        let fields: Vec<&str> = target
+            .response_id_fields
+            .iter()
+            .map(String::as_str)
+            .collect();
         rewriter.rewrite_response(&mut value, &fields);
         serde_json::to_vec(&value)
             .map(Bytes::from)

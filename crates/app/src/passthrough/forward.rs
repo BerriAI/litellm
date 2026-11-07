@@ -181,14 +181,8 @@ impl Ledger {
     /// left of it.
     pub(super) async fn settle(self, end: End, charge: Charge) {
         let item = self.item(end, charge);
-        let result = settle_with_retries(
-            &*self.admission,
-            self.retries,
-            self.ticket,
-            vec![item],
-            0,
-        )
-        .await;
+        let result =
+            settle_with_retries(&*self.admission, self.retries, self.ticket, vec![item], 0).await;
         if let Err(error) = result {
             tracing::error!(event = "passthrough_settlement_failed", endpoint = %self.endpoint, %error);
         }
@@ -252,7 +246,7 @@ impl Stream for Forward {
         let this = &mut *self;
         loop {
             if let Some(handle) = this.settling.as_mut() {
-                let _ = ready!(Pin::new(handle).poll(cx));
+                drop(ready!(Pin::new(handle).poll(cx)));
                 this.settling = None;
                 return Poll::Ready(this.failure.take().map(Err));
             }

@@ -33,12 +33,12 @@ use litellm_app::passthrough::{
 use litellm_domain::ids::{CredentialId, OrgId, RequestId};
 use litellm_domain::passthrough::route::HttpMethod;
 use litellm_infra_http::{ClientTimeouts, HttpClients, HttpConfig};
-use litellm_test_suite::http_fixture::StaticResolver;
 use litellm_infra_postgres::passthrough::PgPassthroughRepo;
 use litellm_ports::passthrough::{
     CredentialRefusal, EndpointAuth, EndpointDraft, PassthroughCredentials, PassthroughRepo,
 };
 use litellm_ports::provider::ResolvedCredentials;
+use litellm_test_suite::http_fixture::StaticResolver;
 use litellm_util::secret::SecretValue;
 use rust_decimal::Decimal;
 use tokio_util::sync::CancellationToken;
@@ -143,7 +143,9 @@ impl Capture {
         let state = Arc::new(CaptureState::default());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = Router::new().fallback(record).with_state(Arc::clone(&state));
+        let app = Router::new()
+            .fallback(record)
+            .with_state(Arc::clone(&state));
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
@@ -246,10 +248,14 @@ pub(crate) fn wire(rig: &Rig, anonymous_per_minute: u64) -> Wiring {
         origins: Mutex::new(Vec::new()),
     });
     let upstream = litellm_infra_http::passthrough::HttpPassthroughUpstream::new(
-        HttpClients::with_resolver(HttpConfig::default(), Arc::new(StaticResolver::new(&[(
-            "internal.example",
-            &["10.0.0.9".parse::<std::net::IpAddr>().unwrap()],
-        )]))).unwrap(),
+        HttpClients::with_resolver(
+            HttpConfig::default(),
+            Arc::new(StaticResolver::new(&[(
+                "internal.example",
+                &["10.0.0.9".parse::<std::net::IpAddr>().unwrap()],
+            )])),
+        )
+        .unwrap(),
         litellm_infra_http::UrlPolicy::with_allowed(vec!["127.0.0.0/8".parse().unwrap()]),
         ClientTimeouts {
             connect: Duration::from_secs(5),
@@ -362,14 +368,21 @@ impl World {
     /// Writes `draft` to the registry (bypassing the config checks) and reloads the table.
     pub(crate) async fn register(&self, draft: &EndpointDraft) {
         self.repo
-            .write(litellm_domain::ids::PassthroughEndpointId::new(Ulid::new()), None, draft)
+            .write(
+                litellm_domain::ids::PassthroughEndpointId::new(Ulid::new()),
+                None,
+                draft,
+            )
             .await
             .unwrap();
         self.config.reload().await.unwrap();
     }
 
     pub(crate) fn target(&self, method: HttpMethod, path: &str) -> Arc<PassthroughTarget> {
-        match self.table.lookup(method, path, Audience::Org(self.principal.org)) {
+        match self
+            .table
+            .lookup(method, path, Audience::Org(self.principal.org))
+        {
             Hit::Endpoint(target) => target,
             Hit::Pass => panic!("no endpoint serves {path}"),
         }
@@ -397,7 +410,9 @@ impl World {
 }
 
 /// The whole body of a response, consuming the stream to its end (the settlement has run then).
-pub(crate) async fn read_all(response: PassthroughResponse) -> (u16, Vec<(String, String)>, Vec<u8>) {
+pub(crate) async fn read_all(
+    response: PassthroughResponse,
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
     let body = match response.body {
         PassthroughBody::Complete(bytes) => bytes.to_vec(),
         PassthroughBody::Stream(mut stream) => {
