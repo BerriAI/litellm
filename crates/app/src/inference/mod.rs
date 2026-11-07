@@ -14,6 +14,7 @@ mod embeddings;
 mod fanout;
 mod gemini_native;
 mod hedge;
+mod media_gate;
 mod messages;
 mod mock_stream;
 pub mod models;

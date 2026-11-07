@@ -12,6 +12,7 @@ use litellm_protocol::generate_content::{
 };
 use serde_json::json;
 
+use super::media_gate::pointer_free;
 use super::mock_stream::pieces;
 use super::{CallEndpoint, MOCK_TEXT};
 
@@ -80,23 +81,35 @@ fn contents_of(request: &gc::Request) -> impl Iterator<Item = &Content> {
 /// (a `fileData` URI, a cached content name) or a part or tool this gate does not recognize.
 /// Everything that is not recognized is refused.
 pub(crate) fn reject_foreign_pointers(request: &gc::Request) -> Result<(), String> {
-    if request.cached_content.is_some() {
-        return Err(
-            "`cachedContent` names a resource of the upstream account and is not accepted"
-                .to_owned(),
-        );
+    if !request.extra.is_empty() {
+        return Err("the request has a field that is not accepted".to_owned());
     }
+    let whole = serde_json::to_value(request).map_err(|_| unreadable())?;
+    pointer_free(&whole)?;
     reject_content_pointers(contents_of(request))?;
     reject_tool_pointers(request.tools.as_deref().unwrap_or_default())
 }
 
 fn reject_content_pointers<'a>(contents: impl Iterator<Item = &'a Content>) -> Result<(), String> {
-    for part in contents.flat_map(|content| content.parts.iter().flatten()) {
-        if part.file_data.is_some() {
-            return Err(
-                "`fileData` is not accepted: send the media inline with `inlineData`".to_owned(),
-            );
-        }
+    let contents: Vec<&Content> = contents.collect();
+    let value = serde_json::to_value(&contents).map_err(|_| unreadable())?;
+    pointer_free(&value)?;
+    let unknown_content = contents.iter().any(|content| {
+        !content.extra.is_empty()
+            || content
+                .parts
+                .iter()
+                .flatten()
+                .filter_map(|part| part.inline_data.as_ref())
+                .any(|blob| !blob.extra.is_empty())
+    });
+    if unknown_content {
+        return Err("the request has a field that is not accepted".to_owned());
+    }
+    for part in contents
+        .iter()
+        .flat_map(|content| content.parts.iter().flatten())
+    {
         if part
             .extra
             .keys()
@@ -106,6 +119,10 @@ fn reject_content_pointers<'a>(contents: impl Iterator<Item = &'a Content>) -> R
         }
     }
     Ok(())
+}
+
+fn unreadable() -> String {
+    "the request cannot be read".to_owned()
 }
 
 fn reject_tool_pointers(tools: &[Tool]) -> Result<(), String> {

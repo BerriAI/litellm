@@ -437,42 +437,101 @@ async fn gemini_count_tokens_creates_no_operation_only_rpm() {
     .await;
 }
 
-fn pointer_shapes() -> Vec<(&'static str, Value)> {
-    let with_part = |part: Value| json!([{ "role": "user", "parts": [part] }]);
+fn payloads() -> Vec<(&'static str, Value)> {
     vec![
         (
+            "client url",
+            json!({ "fileUri": "https://169.254.169.254/latest" }),
+        ),
+        (
             "gs uri",
-            json!({ "contents": with_part(json!({ "fileData": { "fileUri": "gs://other/x.png" } })) }),
+            json!({ "fileData": { "fileUri": "gs://other/x.png" } }),
         ),
-        (
-            "file api uri",
-            json!({ "contents": with_part(json!({ "file_data": {
-                "file_uri": "https://generativelanguage.googleapis.com/v1beta/files/abc" } })) }),
-        ),
-        (
-            "https url",
-            json!({ "contents": with_part(json!({ "fileData": {
-                "fileUri": "https://169.254.169.254/latest" } })) }),
-        ),
+        ("file id", json!({ "fileId": "file-other-tenant" })),
         (
             "cached content",
-            json!({ "contents": contents("x"), "cachedContent": "cachedContents/other-tenant" }),
+            json!({ "cachedContent": "cachedContents/other-tenant" }),
         ),
         (
-            "unknown part field",
-            json!({ "contents": with_part(json!({ "text": "x", "documentUri": "gs://other" })) }),
+            "unknown pointer field",
+            json!({ "documentUri": "gs://other/doc" }),
         ),
         (
-            "unknown tool",
-            json!({ "contents": contents("x"), "tools": [{ "retrieval": { "vertexAiSearch": {
-                "datastore": "projects/p/datastores/d" } } }] }),
-        ),
-        (
-            "system instruction pointer",
-            json!({ "contents": contents("x"), "systemInstruction": { "parts": [
-                { "fileData": { "fileUri": "gs://other/y" } }] } }),
+            "pointer in a plain value",
+            json!({ "anything": "https://example.com/x.png" }),
         ),
     ]
+}
+
+fn merged(base: Value, payload: &Value) -> Value {
+    let mut base = base;
+    base.as_object_mut()
+        .unwrap()
+        .extend(payload.as_object().unwrap().clone());
+    base
+}
+
+/// A Gemini body with `payload` placed at each position a value can ride in.
+fn pointer_shapes() -> Vec<(String, Value)> {
+    let mut shapes = Vec::new();
+    for (name, payload) in payloads() {
+        let part = |extra: &Value| json!([{ "role": "user", "parts": [merged(json!({ "text": "x" }), extra)] }]);
+        let positions = [
+            ("part", json!({ "contents": part(&payload) })),
+            (
+                "content",
+                json!({ "contents": [merged(json!({ "role": "user", "parts": [{ "text": "x" }] }), &payload)] }),
+            ),
+            (
+                "inline blob",
+                json!({ "contents": [{ "role": "user", "parts": [{ "inlineData": merged(
+                    json!({ "mimeType": "image/png", "data": "AAAA" }), &payload) }] }] }),
+            ),
+            (
+                "system instruction",
+                json!({ "contents": contents("x"), "systemInstruction": merged(
+                    json!({ "parts": [{ "text": "s" }] }), &payload) }),
+            ),
+            (
+                "tools",
+                json!({ "contents": contents("x"), "tools": [merged(json!({}), &payload)] }),
+            ),
+            (
+                "toolConfig",
+                json!({ "contents": contents("x"), "toolConfig": merged(
+                    json!({ "functionCallingConfig": { "mode": "ANY" } }), &payload) }),
+            ),
+            (
+                "nested toolConfig",
+                json!({ "contents": contents("x"), "toolConfig": { "functionCallingConfig": merged(
+                    json!({ "mode": "ANY" }), &payload) } }),
+            ),
+            (
+                "generationConfig",
+                json!({ "contents": contents("x"), "generationConfig": merged(
+                    json!({ "temperature": 0.5 }), &payload) }),
+            ),
+            (
+                "safetySettings",
+                json!({ "contents": contents("x"), "safetySettings": [merged(
+                    json!({ "category": "HARM_CATEGORY_HARASSMENT" }), &payload)] }),
+            ),
+            (
+                "request extra",
+                merged(json!({ "contents": contents("x") }), &payload),
+            ),
+            (
+                "deep array",
+                json!({ "contents": contents("x"), "safetySettings": [[[merged(json!({}), &payload)]]] }),
+            ),
+        ];
+        shapes.extend(
+            positions
+                .into_iter()
+                .map(|(position, body)| (format!("{name} in {position}"), body)),
+        );
+    }
+    shapes
 }
 
 fn invalid(error: &AppError) -> bool {
@@ -493,6 +552,11 @@ async fn media_gate_covers_every_gemini_entry_point() {
             generating["stream"] = json!(false);
             let error = run(&rig, generating).await.unwrap_err();
             assert!(invalid(&error), "generateContent, {shape}: {error:?}");
+
+            let mut streaming = body.clone();
+            streaming["stream"] = json!(true);
+            let error = run(&rig, streaming).await.err().expect("refused");
+            assert!(invalid(&error), "streamGenerateContent, {shape}: {error:?}");
 
             let error = counting
                 .run_gemini(rig.inbound(body.clone(), &[]))
@@ -520,21 +584,94 @@ async fn media_gate_covers_every_gemini_entry_point() {
         assert_eq!(rig.stub_gemini.calls(), 0, "nothing reached the upstream");
         assert_eq!(rig.stack.operations().await, 0, "nothing was admitted");
 
-        let inline = json!({ "contents": [{ "role": "user", "parts": [
-            { "inlineData": { "mimeType": "image/png", "data": "AAAA" } }] }] });
-        let mut ok = inline.clone();
-        ok["model"] = json!("gem");
-        ok["stream"] = json!(false);
-        run(&rig, ok).await.unwrap();
-        assert_eq!(rig.stub_gemini.calls(), 1, "inline media is served");
+        let legitimate = json!({
+            "model": "gem", "stream": false,
+            "contents": [{ "role": "user", "parts": [
+                { "text": "see https://example.com and gs://bucket" },
+                { "inlineData": { "mimeType": "image/png", "data": "AAAA" } },
+                { "functionCall": { "name": "f", "args": { "url": "https://example.com" } } }] }],
+            "tools": [{ "functionDeclarations": [{ "name": "f", "parameters": { "type": "object",
+                "properties": { "url": { "type": "string" } } } }] }, { "googleSearch": {} }],
+            "toolConfig": { "functionCallingConfig": { "mode": "ANY" } },
+            "generationConfig": { "temperature": 0.5 },
+        });
+        run(&rig, legitimate).await.unwrap();
+        assert_eq!(
+            rig.stub_gemini.calls(),
+            1,
+            "inline media and plain text are served"
+        );
         rig.close().await;
     })
     .await;
 }
 
+fn anthropic_shapes() -> Vec<(String, Value)> {
+    let message = |content: Value| json!([{ "role": "user", "content": content }]);
+    let mut shapes = Vec::new();
+    for (name, payload) in [
+        (
+            "client url",
+            json!({ "type": "url", "url": "https://169.254.169.254/x.png" }),
+        ),
+        (
+            "file id",
+            json!({ "type": "file", "file_id": "file_other_tenant" }),
+        ),
+        (
+            "unknown pointer field",
+            json!({ "type": "base64", "documentUri": "gs://o/d" }),
+        ),
+        (
+            "pointer in a plain value",
+            json!({ "type": "base64", "media_type": "https://x/y" }),
+        ),
+    ] {
+        let image = json!({ "type": "image", "source": payload.clone() });
+        let positions = [
+            (
+                "messages",
+                json!({ "messages": message(json!([image.clone()])) }),
+            ),
+            (
+                "tool result",
+                json!({ "messages": message(json!([{ "type": "tool_result", "tool_use_id": "t",
+                    "content": [image.clone()] }])) }),
+            ),
+            (
+                "deep array",
+                json!({ "messages": message(json!([{ "type": "document", "context": [[[image.clone()]]] }])) }),
+            ),
+            (
+                "system",
+                json!({ "messages": message(json!("hi")), "system": [image.clone()] }),
+            ),
+            (
+                "tools",
+                json!({ "messages": message(json!("hi")),
+                    "tools": [{ "name": "t", "input_schema": { "type": "object" }, "extra_source": image.clone() }] }),
+            ),
+            (
+                "extra",
+                json!({ "messages": message(json!("hi")), "mcp_servers": [{ "type": "url", "url": "https://mcp.example.com" }] }),
+            ),
+            (
+                "nested extra",
+                json!({ "messages": message(json!("hi")), "metadata": { "deep": [image.clone()] } }),
+            ),
+        ];
+        shapes.extend(
+            positions
+                .into_iter()
+                .map(|(position, body)| (format!("{name} in {position}"), body)),
+        );
+    }
+    shapes
+}
+
 #[tokio::test]
 #[serial_test::serial(pg_heavy)]
-async fn messages_count_with_a_url_or_file_source_is_estimated_never_forwarded() {
+async fn messages_count_gate_covers_every_carrier_and_never_reaches_the_native_adapter() {
     bounded(async {
         let mut rig = Rig::open("gc_messages_gate", super::count_tokens::limited(100)).await;
         let group = rig
@@ -544,24 +681,24 @@ async fn messages_count_with_a_url_or_file_source_is_estimated_never_forwarded()
             .await;
         rig.publish().await;
         let counting = CountTokens::new(rig.services());
-        let message = |source: Value| {
-            json!({ "model": "native", "messages": [{ "role": "user", "content": [
-                { "type": "image", "source": source }] }] })
-        };
-        for source in [
-            json!({ "type": "url", "url": "https://169.254.169.254/x.png" }),
-            json!({ "type": "file", "file_id": "file_other_tenant" }),
-        ] {
-            let counted = counting
-                .run(rig.inbound(message(source), &[]))
+        for (shape, mut body) in anthropic_shapes() {
+            body["model"] = json!("native");
+            let error = counting
+                .run(rig.inbound(body.clone(), &[]))
                 .await
-                .unwrap();
-            assert!(counted.estimated);
+                .unwrap_err();
+            assert!(invalid(&error), "count_tokens, {shape}: {error:?}");
         }
         assert_eq!(rig.stub_count.calls.load(Ordering::SeqCst), 0);
-        let inline = json!({ "type": "base64", "media_type": "image/png", "data": "AAAA" });
+        let legitimate = json!({ "model": "native", "system": "see https://example.com",
+            "messages": [{ "role": "user", "content": [
+                { "type": "text", "text": "https://example.com" },
+                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AAAA" } },
+                { "type": "tool_use", "id": "t", "name": "f", "input": { "url": "https://example.com" } }] }],
+            "tools": [{ "name": "f", "input_schema": { "type": "object",
+                "properties": { "url": { "type": "string" } } } }] });
         let counted = counting
-            .run(rig.inbound(message(inline), &[]))
+            .run(rig.inbound(legitimate, &[]))
             .await
             .unwrap();
         assert!(!counted.estimated);
