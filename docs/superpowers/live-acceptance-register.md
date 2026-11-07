@@ -285,3 +285,10 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 | 用例 | 变量 | 状态 |
 |---|---|---|
 | `e2e::p4_batches_live::openai_roundtrip` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_BATCH_MODEL` | 上传 batch 输入文件、创建、轮询、读取 output file 与结算对真实 OpenAI 字节的验收。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时因 Task 21c、Task 27 未接线而失败，验收行保持"实现中" |
+
+## 10. P4 Task 10 登记
+
+| 用例 | 变量 | 状态 |
+|---|---|---|
+| `e2e::p4_realtime_live::openai_turn_billing` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_REALTIME_MODEL` | 回合 `response.done` 真实字节对每回合结算的验收。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时因 Task 11、Task 27 未接线而失败，验收行保持"实现中" |
+| `e2e::p4_realtime_live::gemini_live_turn_billing` | `LITELLM_TEST_GEMINI_API_KEY`、`LITELLM_TEST_GEMINI_LIVE_MODEL` | Gemini Live `usageMetadata` 真实字节验收。Gemini 事件夹具来自 https://ai.google.dev/api/live 的文档示例形状（核对日期 2026-11-07，doc example, not recorded）。缺变量时 skip；变量齐备时因 Task 21e、Task 27 未接线而失败 |
