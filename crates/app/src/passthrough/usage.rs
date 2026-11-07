@@ -240,13 +240,13 @@ impl Rater {
             Some(max) => (max, None),
             None => (amount, breakdown),
         };
-        Charge::Metered(Metered {
+        Charge::Metered(Box::new(Metered {
             amount: Money::new(amount),
             usage,
             breakdown,
             upstream,
             note,
-        })
+        }))
     }
 }
 

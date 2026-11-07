@@ -527,7 +527,7 @@ async fn stream_interrupt_settles_partial_evidence() {
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 8192];
-            let _ = socket.read(&mut buf).await;
+            drop(socket.read(&mut buf).await);
             let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
             let event = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-3-5-sonnet-20241022\",\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}\n\n";
             let chunk = format!("{:x}\r\n{event}\r\n", event.len());

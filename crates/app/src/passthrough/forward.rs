@@ -59,7 +59,7 @@ pub(super) enum Charge {
     /// What the upstream reported for the request.
     Reported(Money),
     /// What the response's usage costs.
-    Metered(Metered),
+    Metered(Box<Metered>),
     /// The declared upper bound, because the response could not be read.
     Declared(Declared),
 }
