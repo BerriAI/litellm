@@ -136,14 +136,14 @@ impl ContentCapture {
 
 fn exclude(root: &mut Value, path: &str) {
     let segments: Vec<&str> = path.split('.').collect();
-    if segments.iter().any(|s| s.is_empty()) || !ROOTS.contains(&segments[0]) {
+    if segments.iter().any(|s| s.is_empty()) {
         return;
     }
-    if let [only] = segments[..] {
-        root[only] = Value::Null;
-        return;
+    match segments[..] {
+        [only] if ROOTS.contains(&only) => root[only] = Value::Null,
+        [first, ..] if ROOTS.contains(&first) => remove_at(root, &segments),
+        _ => {}
     }
-    remove_at(root, &segments);
 }
 
 fn remove_at(node: &mut Value, segments: &[&str]) {
@@ -449,7 +449,7 @@ impl<E: Envelope, R: TeamDekRepo, P: PayloadRepo> CallContent for ContentRecorde
     fn plan(&self, principal: &Principal, request: Option<RequestOverride>) -> Option<ContentPlan> {
         let policy = self.policies.policy(principal);
         let mode = effective_content(&policy, None, request);
-        (mode != ContentMode::None && policy.retention_days > 0).then(|| ContentPlan {
+        (mode != ContentMode::None && policy.retention_days > 0).then_some(ContentPlan {
             team: principal.team,
             policy,
             mode,
