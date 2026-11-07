@@ -13,19 +13,23 @@ use litellm_domain::admission::end_user::RequestIdentities;
 use litellm_domain::admission::models::Resolution;
 use litellm_domain::controls::RequestControls;
 use litellm_domain::ratelimit::InputTokens;
-use litellm_ports::config::{DeploymentRow, GroupSettings};
+use litellm_ports::config::{DeploymentRow, GroupSettings, ModelGroupRow};
 use litellm_ports::provider::{Call, DeploymentView, ProviderId, upstream_model_of};
 use litellm_ports::telemetry::{RequestLabels, RequestOutcome, StatusClass, Surface};
+use litellm_protocol::generate_content as gc;
 use litellm_protocol::messages::{CountTokensRequest, CountTokensResponse};
 use litellm_protocol::responses::InputTokensRequest;
+use litellm_protocol::utils::TokenCounterRequest;
 use rust_decimal::Decimal;
 use serde_json::Value;
 
 use super::Inbound;
 use super::controls::call_policy;
+use super::gemini_native::{self, Countable, MEDIA_PART_TOKENS};
 use super::pipeline::{check_wildcard, deployment_url};
 use super::services::PipelineServices;
 use super::settle::settle_with_retries;
+use super::utils::token_counter_input;
 use crate::admission::{AdmissionShape, CallPlan};
 use crate::auth::{Principal, resolve_requested_model};
 use crate::error::AppError;
@@ -43,7 +47,16 @@ pub struct Counted {
     pub response: CountTokensResponse,
     /// The gateway counted with a public tokenizer (`x-litellm-token-count: estimated`).
     pub estimated: bool,
+    /// The tokenizer that counted; `None` for an upstream's own count.
+    pub tokenizer: Option<&'static str>,
     pub ratelimit: RateLimitHeaders,
+}
+
+/// The answer of a count before it carries the rate-limit headers.
+struct Answer {
+    response: CountTokensResponse,
+    estimated: bool,
+    tokenizer: Option<&'static str>,
 }
 
 pub struct CountTokens<A: ApiAuthentication> {
@@ -61,12 +74,44 @@ fn invalid(reason: &str) -> AppError {
 enum Kind {
     Messages,
     ResponsesInput,
+    Gemini,
+    TokenCounter,
 }
 
 /// The request a count reads.
 enum Subject {
     Messages(CountTokensRequest),
     Input(InputTokensRequest),
+    Gemini { model: String, input: Countable },
+    TokenCounter { model: String, input: Countable },
+}
+
+fn token_counter_subject(body: &[u8]) -> Result<Subject, AppError> {
+    let request: TokenCounterRequest = parse(body)?;
+    let input = token_counter_input(&request)?;
+    Ok(Subject::TokenCounter {
+        model: request.model,
+        input,
+    })
+}
+
+/// The count request of a Gemini `countTokens` call. The edge puts the model of the path into the
+/// body; the gate refuses the request before any group is resolved.
+fn gemini_subject(body: &[u8]) -> Result<Subject, AppError> {
+    let mut value: Value =
+        serde_json::from_slice(body).map_err(|_| invalid("the request body is not valid JSON"))?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| invalid("the request body must be a JSON object"))?;
+    let Some(Value::String(model)) = object.remove("model") else {
+        return Err(invalid("the request must name a model"));
+    };
+    object.remove("litellm");
+    let request: gc::CountTokensRequest = serde_json::from_value(value)
+        .map_err(|_| invalid("the request does not match the endpoint's schema"))?;
+    let input = gemini_native::count_input(&request)
+        .map_err(|reason| AppError::InvalidRequest { reason })?;
+    Ok(Subject::Gemini { model, input })
 }
 
 /// The request as the client sent it, without the `litellm` object a count does not take.
@@ -86,6 +131,8 @@ impl Subject {
         match kind {
             Kind::Messages => parse(body).map(Subject::Messages),
             Kind::ResponsesInput => parse(body).map(Subject::Input),
+            Kind::Gemini => gemini_subject(body),
+            Kind::TokenCounter => token_counter_subject(body),
         }
     }
 
@@ -93,6 +140,7 @@ impl Subject {
     fn model(&self) -> Result<&str, AppError> {
         match self {
             Subject::Messages(req) => Ok(&req.model),
+            Subject::Gemini { model, .. } | Subject::TokenCounter { model, .. } => Ok(model),
             Subject::Input(req) => req
                 .model
                 .as_deref()
@@ -102,13 +150,16 @@ impl Subject {
 
     /// The text a count reads. Messages: the system prompt, the messages and the tool
     /// definitions. Responses: the instructions, the history of `previous_response_id`, the input
-    /// and the tool definitions.
+    /// and the tool definitions. Gemini and the token counter: what their gate already read.
     async fn text<A: ApiAuthentication + 'static>(
         &self,
         svc: &PipelineServices<A>,
         principal: &Principal,
-    ) -> Result<String, AppError> {
+    ) -> Result<Countable, AppError> {
         match self {
+            Subject::Gemini { input, .. } | Subject::TokenCounter { input, .. } => {
+                Ok(input.clone())
+            }
             Subject::Messages(req) => {
                 let system = req.system.as_ref().map_or("", |system| system.get());
                 let messages = serde_json::to_string(&req.messages).unwrap_or_default();
@@ -117,7 +168,10 @@ impl Subject {
                     .as_ref()
                     .and_then(|tools| serde_json::to_string(tools).ok())
                     .unwrap_or_default();
-                Ok(format!("{system}{messages}{tools}"))
+                Ok(Countable {
+                    text: format!("{system}{messages}{tools}"),
+                    media: 0,
+                })
             }
             Subject::Input(req) => {
                 let store = &*svc.responses.store;
@@ -131,10 +185,43 @@ impl Subject {
                 };
                 let input = input_items(req.input.clone())?;
                 serde_json::to_string(&(&req.instructions, &history, &input, &req.tools))
+                    .map(|text| Countable { text, media: 0 })
                     .map_err(|_| AppError::Internal("the count input cannot be encoded"))
             }
         }
     }
+}
+
+/// The model group a request that names a model is served by, for a caller that may use it.
+pub(super) struct Target {
+    pub(super) requested: ResolvedModel,
+    pub(super) row: ModelGroupRow,
+    pub(super) settings: GroupSettings,
+}
+
+/// Resolves `model` for `principal`: a group the caller may not use does not exist for it.
+pub(super) fn resolve_target<A: ApiAuthentication + 'static>(
+    svc: &PipelineServices<A>,
+    principal: &Principal,
+    model: &str,
+) -> Result<Target, AppError> {
+    let snapshot = svc.snapshot.load();
+    let requested = match resolve_requested_model(&snapshot, principal, model) {
+        Resolution::Resolved(resolved) => resolved,
+        Resolution::Unavailable(group) => return Err(AppError::ModelUnavailable { group }),
+        Resolution::NotFound => return Err(AppError::ModelNotFound),
+    };
+    let row = group_row(&snapshot, principal, requested.group).ok_or(AppError::ModelNotFound)?;
+    let settings = row
+        .settings
+        .as_ref()
+        .ok_or(AppError::ModelUnavailable { group: row.id })?;
+    check_wildcard(&snapshot, principal, row, settings, &requested)?;
+    Ok(Target {
+        requested,
+        row: row.clone(),
+        settings: settings.clone(),
+    })
 }
 
 /// Counts one request in the request rate of `principal` and bills nothing: the work runs between
@@ -180,6 +267,17 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
     /// (`POST /v1/responses/input_tokens`, design §8.18.3): rpm only, always an estimate.
     pub async fn run_input(&self, inbound: Inbound) -> Result<Counted, AppError> {
         self.measured(inbound, Kind::ResponsesInput).await
+    }
+
+    /// Counts the input tokens of the Gemini `countTokens` request `inbound` carries; the model of
+    /// the path is in the body. Always an estimate.
+    pub async fn run_gemini(&self, inbound: Inbound) -> Result<Counted, AppError> {
+        self.measured(inbound, Kind::Gemini).await
+    }
+
+    /// Counts the request any protocol's body `inbound` carries (`POST /v1/utils/token_counter`).
+    pub async fn run_token_counter(&self, inbound: Inbound) -> Result<Counted, AppError> {
+        self.measured(inbound, Kind::TokenCounter).await
     }
 
     async fn measured(&self, inbound: Inbound, kind: Kind) -> Result<Counted, AppError> {
@@ -231,36 +329,29 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
             .gate(&principal, AdmissionShape::COUNT_TOKENS)
             .await?;
         let subject = Subject::parse(kind, &inbound.body)?;
-        let snapshot = svc.snapshot.load();
-        let requested = match resolve_requested_model(&snapshot, &principal, subject.model()?) {
-            Resolution::Resolved(resolved) => resolved,
-            Resolution::Unavailable(group) => return Err(AppError::ModelUnavailable { group }),
-            Resolution::NotFound => return Err(AppError::ModelNotFound),
-        };
-        let row =
-            group_row(&snapshot, &principal, requested.group).ok_or(AppError::ModelNotFound)?;
-        let settings = row
-            .settings
-            .as_ref()
-            .ok_or(AppError::ModelUnavailable { group: row.id })?;
-        check_wildcard(&snapshot, &principal, row, settings, &requested)?;
+        let Target {
+            requested,
+            row,
+            settings,
+        } = resolve_target(svc, &principal, subject.model()?)?;
         *labels = Some(RequestLabels {
             org: row.owner_org,
-            model_group: row.name.clone(),
+            model_group: row.name,
             provider: "none".to_owned(),
             surface: Surface::CountTokens,
         });
-        let ((response, estimated), ratelimit) = counted_in_rate(
+        let (answer, ratelimit) = counted_in_rate(
             svc,
             &principal,
             AdmissionShape::COUNT_TOKENS,
             requested.group,
-            self.count(inbound, &principal, &requested, settings, &subject),
+            self.count(inbound, &principal, &requested, &settings, &subject),
         )
         .await?;
         Ok(Counted {
-            response,
-            estimated,
+            response: answer.response,
+            estimated: answer.estimated,
+            tokenizer: answer.tokenizer,
             ratelimit,
         })
     }
@@ -272,30 +363,37 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
         requested: &ResolvedModel,
         settings: &GroupSettings,
         subject: &Subject,
-    ) -> Result<(CountTokensResponse, bool), AppError> {
+    ) -> Result<Answer, AppError> {
         let snapshot = self.svc.snapshot.load();
         let rows = group_deployments(&snapshot, principal, requested.group);
         let captured = requested.captured.as_deref();
         if let Subject::Messages(req) = subject
+            && messages_pointer_free(req)
             && let Some(native) = rows.iter().find(|row| self.counts_natively(row, captured))
         {
             let response = self
                 .ask(inbound, native, captured, settings, req.clone())
                 .await?;
-            return Ok((response, false));
+            return Ok(Answer {
+                response,
+                estimated: false,
+                tokenizer: None,
+            });
         }
         let first = rows
             .first()
             .ok_or(AppError::Routing(RouterError::NoAuthorizedCandidate))?;
-        let text = subject.text(&*self.svc, principal).await?;
-        let tokens = self.estimate(first, captured, text).await;
-        Ok((
-            CountTokensResponse {
-                input_tokens: tokens,
+        let input = subject.text(&*self.svc, principal).await?;
+        let (counted, tokenizer) = self.estimate(first, captured, input.text).await;
+        let media = input.media.saturating_mul(MEDIA_PART_TOKENS);
+        Ok(Answer {
+            response: CountTokensResponse {
+                input_tokens: counted.saturating_add(media),
                 extra: litellm_protocol::Extra::new(),
             },
-            true,
-        ))
+            estimated: true,
+            tokenizer: Some(tokenizer),
+        })
     }
 
     fn counts_natively(&self, row: &DeploymentRow, captured: Option<&str>) -> bool {
@@ -361,8 +459,14 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
     }
 
     /// The tokens of `text` under the tokenizer the deployment names, else the gateway's
-    /// estimate tokenizer; its byte length when none is built in.
-    async fn estimate(&self, row: &DeploymentRow, captured: Option<&str>, text: String) -> u64 {
+    /// estimate tokenizer; its byte length when none is built in. The name of what counted comes
+    /// with the count.
+    async fn estimate(
+        &self,
+        row: &DeploymentRow,
+        captured: Option<&str>,
+        text: String,
+    ) -> (u64, &'static str) {
         let named = deployment_url(row).and_then(|base| {
             self.svc
                 .providers
@@ -382,14 +486,41 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
         let name = named.unwrap_or(self.svc.cfg.estimate_tokenizer);
         let fallback = u64::try_from(text.len()).unwrap_or(u64::MAX);
         let Some(tokenizer) = self.svc.tokenizers.get(name) else {
-            return fallback;
+            return (fallback, BYTE_LENGTH);
         };
         let tokenizer = Arc::clone(tokenizer);
         match tokio::task::spawn_blocking(move || tokenizer.count(&text)).await {
-            Ok(Ok(count)) => count,
-            _ => fallback,
+            Ok(Ok(count)) => (count, name),
+            _ => (fallback, BYTE_LENGTH),
         }
     }
+}
+
+/// The name reported when no tokenizer counted and the byte length stands in.
+const BYTE_LENGTH: &str = "byte_length";
+
+/// Whether the count request names nothing the upstream would have to fetch or look up with the
+/// gateway's credentials: every `source` is inline (`base64` or `text`) and no `file_id` stands
+/// anywhere. Content that cannot be read is not pointer free.
+fn messages_pointer_free(req: &CountTokensRequest) -> bool {
+    fn clean(value: &Value) -> bool {
+        match value {
+            Value::Object(map) => {
+                let source_inline = map.get("source").is_none_or(|source| {
+                    source
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|kind| matches!(kind, "base64" | "text" | "content"))
+                });
+                source_inline && !map.contains_key("file_id") && map.values().all(clean)
+            }
+            Value::Array(items) => items.iter().all(clean),
+            _ => true,
+        }
+    }
+    req.messages.iter().all(|message| {
+        serde_json::from_str::<Value>(message.content.get()).is_ok_and(|content| clean(&content))
+    })
 }
 
 /// The plan of a count: the served group and nothing to reserve.

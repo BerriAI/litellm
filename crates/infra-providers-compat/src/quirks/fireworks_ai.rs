@@ -67,7 +67,10 @@ impl CompatQuirks for FireworksAi {
                 &mut body.model
             }
             FrozenBody::Completions(body) => &mut body.model,
-            FrozenBody::Embeddings(_) | FrozenBody::Messages(_) | FrozenBody::Responses(_) => {
+            FrozenBody::Embeddings(_)
+            | FrozenBody::Messages(_)
+            | FrozenBody::Responses(_)
+            | FrozenBody::GenerateContent(_) => {
                 return Ok(report);
             }
         };

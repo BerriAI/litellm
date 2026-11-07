@@ -263,3 +263,36 @@ pub struct ModalityTokenCount {
     #[serde(flatten)]
     pub extra: Extra,
 }
+
+/// One generateContent call as the gateway handles it: the model and the streaming choice come
+/// from the request path, the rest of the body is the [`Request`]. The body is parsed from a map
+/// of its fields, never through a flattened field, because `RawValue` cannot sit in one.
+#[derive(Clone, Debug, Serialize)]
+pub struct Invocation {
+    pub model: String,
+    pub stream: bool,
+    #[serde(flatten)]
+    pub request: Request,
+}
+
+impl<'de> Deserialize<'de> for Invocation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Invocation, D::Error> {
+        use serde::de::Error;
+        let mut fields = serde_json::Map::<String, Value>::deserialize(deserializer)?;
+        let model = match fields.remove("model") {
+            Some(Value::String(model)) => model,
+            _ => return Err(D::Error::custom("`model` must be a string")),
+        };
+        let stream = match fields.remove("stream") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(stream)) => stream,
+            Some(_) => return Err(D::Error::custom("`stream` must be a boolean")),
+        };
+        let request = Request::deserialize(Value::Object(fields)).map_err(D::Error::custom)?;
+        Ok(Invocation {
+            model,
+            stream,
+            request,
+        })
+    }
+}

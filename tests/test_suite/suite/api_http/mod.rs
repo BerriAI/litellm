@@ -40,6 +40,7 @@ use crate::support::{LogBuf, bounded};
 mod admission_http;
 mod error;
 mod files_routes;
+mod gemini_routes;
 mod inference;
 mod ops;
 mod passthrough_routes;

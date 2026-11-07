@@ -216,9 +216,15 @@ pub fn post_commit_error_frames(protocol: Protocol, e: &AppError) -> Vec<Bytes> 
                 },
             }),
         ),
+        Protocol::GenerateContent => {
+            let (code, status) = google_status(fields.kind);
+            (
+                None,
+                json!({ "error": { "code": code, "message": fields.message, "status": status } }),
+            )
+        }
         Protocol::Chat
         | Protocol::TextCompletion
-        | Protocol::GenerateContent
         | Protocol::Interactions
         | Protocol::A2a
         | Protocol::Embeddings => (
@@ -237,6 +243,18 @@ pub fn post_commit_error_frames(protocol: Protocol, e: &AppError) -> Vec<Bytes> 
         Bytes::from_static(b"data: {\"error\":{\"type\":\"server_error\"}}\n\n")
     });
     vec![frame]
+}
+
+/// The HTTP code and canonical status Google's error body carries for an OpenAI error type.
+fn google_status(kind: &str) -> (u16, &'static str) {
+    match kind {
+        "invalid_request_error" => (400, "INVALID_ARGUMENT"),
+        "authentication_error" => (401, "UNAUTHENTICATED"),
+        "permission_error" => (403, "PERMISSION_DENIED"),
+        "not_found_error" => (404, "NOT_FOUND"),
+        "rate_limit_error" => (429, "RESOURCE_EXHAUSTED"),
+        _ => (500, "INTERNAL"),
+    }
 }
 
 struct ErrorFields {

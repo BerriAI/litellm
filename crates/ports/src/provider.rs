@@ -221,6 +221,7 @@ pub enum FrozenBody {
     Completions(completions::Request),
     Embeddings(embeddings::Request),
     Responses(responses::Request),
+    GenerateContent(generate_content::Invocation),
 }
 
 impl FrozenBody {
@@ -231,6 +232,7 @@ impl FrozenBody {
             FrozenBody::Completions(_) => Protocol::TextCompletion,
             FrozenBody::Embeddings(_) => Protocol::Embeddings,
             FrozenBody::Responses(_) => Protocol::Responses,
+            FrozenBody::GenerateContent(_) => Protocol::GenerateContent,
         }
     }
 }
@@ -619,7 +621,7 @@ pub trait OcrProvider: Provider {
 pub trait GeminiGenerateProvider: Provider {
     fn generate<'a>(
         &'a self,
-        call: Call<'a, generate_content::Request>,
+        call: Call<'a, generate_content::Invocation>,
     ) -> CallResult<'a, generate_content::Response, generate_content::Chunk>;
 }
 
