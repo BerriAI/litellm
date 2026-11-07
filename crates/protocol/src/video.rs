@@ -48,3 +48,31 @@ pub struct Video {
 }
 
 pub type VideoPage = Page<Video>;
+
+/// A reference to an existing video, `{"id": "video_123"}`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VideoRef {
+    pub id: String,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// `POST /v1/videos/edits`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EditRequest {
+    pub prompt: String,
+    pub video: VideoRef,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// `POST /v1/videos/extensions`; `seconds` is the length added, a string like the other lengths.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExtensionRequest {
+    pub prompt: String,
+    pub video: VideoRef,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<String>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}

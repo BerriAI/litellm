@@ -2,8 +2,10 @@
 
 pub mod async_jobs;
 pub mod batches;
+pub mod fine_tuning;
 pub mod poll;
 mod scheduler;
+pub mod video;
 
 use std::fmt;
 use std::future::Future;

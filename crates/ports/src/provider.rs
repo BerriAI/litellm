@@ -561,7 +561,8 @@ pub enum ImageStreamEvent {
     Completed(images::CompletedEvent),
 }
 
-/// The request that creates a video job: a new clip, or a remix of an existing one.
+/// The request that creates a video job: a new clip, a remix, an edit or an extension of an
+/// existing one. `source` is the upstream's own id of that video, never one the client wrote.
 #[derive(Debug, Clone)]
 pub enum VideoRequest {
     Create(video::CreateRequest),
@@ -569,6 +570,30 @@ pub enum VideoRequest {
         source: ProviderResourceRef,
         request: video::RemixRequest,
     },
+    Edit {
+        source: ProviderResourceRef,
+        request: video::EditRequest,
+    },
+    Extend {
+        source: ProviderResourceRef,
+        request: video::ExtensionRequest,
+    },
+}
+
+/// What a fine-tuning job's provider can prove of the training it did. The gateway settles a
+/// job that was cut short only on one of the first three, and keeps one that is `Unreported`
+/// unsettled rather than bill it at a guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrainingReport {
+    /// The tokens the provider reports it trained.
+    Tokens(u64),
+    /// No training took place.
+    NotStarted,
+    /// Whole epochs were trained but no token count is reported.
+    Epochs {
+        completed: u64,
+    },
+    Unreported,
 }
 
 pub trait ImagesProvider: Provider {
@@ -760,7 +785,7 @@ pub trait FineTuningProvider: Provider {
         c: &'a ResolvedCredentials,
         job: &'a ProviderJobRef,
         status: &'a fine_tuning::FineTuningJob,
-    ) -> ProviderFuture<'a, Usage>;
+    ) -> ProviderFuture<'a, TrainingReport>;
 }
 
 pub trait VideoProvider: Provider {

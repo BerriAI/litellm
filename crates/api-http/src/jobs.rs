@@ -4,15 +4,23 @@
 
 use std::sync::Arc;
 
+use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use axum::routing::{MethodRouter, get, post};
 use axum::{Extension, Router};
-use http::StatusCode;
+use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
+use futures_util::stream::BoxStream;
+use http::{HeaderMap, HeaderValue, StatusCode, header};
 use litellm_app::auth::Principal;
 use litellm_app::error::AppError;
 use litellm_app::identity::api_auth::ApiAuthentication;
+use litellm_app::jobs::async_jobs::decode_body;
 use litellm_app::jobs::batches::BatchesService;
+use litellm_app::jobs::fine_tuning::FineTuningService;
+use litellm_app::jobs::video::VideoService;
+use litellm_app::uploads::{BodyError, BodyStream};
 use litellm_domain::ids::RequestId;
 use litellm_protocol::batches;
 use serde::Serialize;
@@ -130,10 +138,7 @@ async fn run(
     let id = id.unwrap_or_default();
     match op {
         Op::Create => {
-            let request: batches::CreateRequest = serde_json::from_slice(&body.unwrap_or_default())
-                .map_err(|_| AppError::InvalidRequest {
-                    reason: "the request body is not a valid batch request".to_owned(),
-                })?;
+            let request: batches::CreateRequest = decode_body(&body.unwrap_or_default())?;
             json(&service.create(principal, request_id, request).await?)
         }
         Op::List => {
@@ -169,4 +174,327 @@ fn list_query(query: Option<&str>) -> Result<(Option<String>, Option<u32>), AppE
         }
     }
     Ok((after, limit))
+}
+
+/// Makes the fine-tuning and video services available to their routes of `router`.
+pub fn attach_services(
+    router: Router,
+    fine_tuning: Arc<FineTuningService>,
+    video: Arc<VideoService>,
+) -> Router {
+    router.layer(Extension(fine_tuning)).layer(Extension(video))
+}
+
+enum Want {
+    Nothing,
+    Json,
+    Stream,
+}
+
+enum Input {
+    Empty,
+    Json(bytes::Bytes),
+    Stream(BodyStream, HeaderMap),
+}
+
+enum Answer {
+    Json(serde_json::Value),
+    Bytes(BoxStream<'static, Result<bytes::Bytes, AppError>>),
+}
+
+type Work = Box<
+    dyn FnOnce(Arc<Principal>, RequestId, Input) -> BoxFuture<'static, Result<Answer, AppError>>
+        + Send,
+>;
+
+async fn serve<A: ApiAuthentication + 'static>(
+    http: Arc<Http<A>>,
+    req: Request,
+    route: &'static str,
+    want: Want,
+    work: Work,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    traced(&http, &parts.headers, route, |_| async {
+        let Some(in_flight) = http.edge.drain.enter() else {
+            return fail(&AppError::ShuttingDown, ErrorProtocol::OpenAi);
+        };
+        let principal = match http.authenticate(&parts, route).await {
+            Ok(principal) => principal,
+            Err(error) => return fail(&error, ErrorProtocol::OpenAi),
+        };
+        let request_id = RequestId::from_ulid(http.svc.ids.ulid());
+        let input = match want {
+            Want::Nothing => Input::Empty,
+            Want::Json => match read_managed_body(&http, &parts.headers, body).await {
+                Ok(bytes) => Input::Json(bytes),
+                Err(error) => return fail(&error, ErrorProtocol::OpenAi),
+            },
+            Want::Stream => Input::Stream(
+                body.into_data_stream()
+                    .map(|chunk| chunk.map_err(|_| BodyError::Read))
+                    .boxed(),
+                parts.headers.clone(),
+            ),
+        };
+        let drain = Arc::clone(&http.edge.drain);
+        let finished = detached(&http.svc.tasks, async move {
+            let result = work(principal, request_id, input).await;
+            drain.tally(result.as_ref().err());
+            let _in_flight = in_flight;
+            result
+        })
+        .await;
+        match finished {
+            Ok(Ok(Answer::Json(value))) => json_response(StatusCode::OK, &value),
+            Ok(Ok(Answer::Bytes(stream))) => {
+                let mut response = Response::new(Body::from_stream(
+                    stream.map(|chunk| chunk.map_err(std::io::Error::other)),
+                ));
+                response.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                );
+                response
+            }
+            Ok(Err(error)) | Err(error) => fail(&error, ErrorProtocol::OpenAi),
+        }
+    })
+    .await
+}
+
+fn answer<T: Serialize>(value: &T) -> Result<Answer, AppError> {
+    json(value).map(Answer::Json)
+}
+
+fn json_input(input: Input) -> Result<bytes::Bytes, AppError> {
+    match input {
+        Input::Json(bytes) => Ok(bytes),
+        Input::Empty | Input::Stream(..) => Err(AppError::UnsupportedMediaType),
+    }
+}
+
+const FT: [&str; 2] = ["/v1/fine_tuning/jobs", "/fine_tuning/jobs"];
+const VIDEOS: [&str; 2] = ["/v1/videos", "/videos"];
+
+pub(crate) fn service_routes<A: ApiAuthentication + 'static>() -> Router<Arc<Http<A>>> {
+    let ft = FT.into_iter().fold(Router::new(), |router, base| {
+        router
+            .route(base, ft_collection::<A>(base))
+            .route(&format!("{base}/{{id}}"), ft_item::<A>(base))
+            .route(&format!("{base}/{{id}}/cancel"), ft_cancel::<A>(base))
+    });
+    VIDEOS.into_iter().fold(ft, |router, base| {
+        router
+            .route(base, video_collection::<A>(base))
+            .route(&format!("{base}/edits"), video_edit::<A>(base))
+            .route(&format!("{base}/extensions"), video_extend::<A>(base))
+            .route(&format!("{base}/{{id}}"), video_item::<A>(base))
+            .route(&format!("{base}/{{id}}/content"), video_content::<A>(base))
+            .route(&format!("{base}/{{id}}/remix"), video_remix::<A>(base))
+    })
+}
+
+fn ft_collection<A: ApiAuthentication + 'static>(
+    route: &'static str,
+) -> MethodRouter<Arc<Http<A>>> {
+    post(
+        move |State(http): State<Arc<Http<A>>>,
+              Extension(svc): Extension<Arc<FineTuningService>>,
+              req: Request| {
+            let work: Work = Box::new(move |p, id, input| {
+                Box::pin(async move {
+                    let request = decode_body(&json_input(input)?)?;
+                    answer(&svc.create(&p, id, request).await?)
+                })
+            });
+            serve(http, req, route, Want::Json, work)
+        },
+    )
+    .get(
+        move |State(http): State<Arc<Http<A>>>,
+              Extension(svc): Extension<Arc<FineTuningService>>,
+              req: Request| {
+            let query = req.uri().query().map(str::to_owned);
+            let work: Work = Box::new(move |p, _, _| {
+                Box::pin(async move {
+                    let (after, limit) = list_query(query.as_deref())?;
+                    answer(&svc.list(&p, after.as_deref(), limit).await?)
+                })
+            });
+            serve(http, req, route, Want::Nothing, work)
+        },
+    )
+}
+
+fn ft_item<A: ApiAuthentication + 'static>(route: &'static str) -> MethodRouter<Arc<Http<A>>> {
+    get(
+        move |State(http): State<Arc<Http<A>>>,
+              Extension(svc): Extension<Arc<FineTuningService>>,
+              Path(id): Path<String>,
+              req: Request| {
+            let work: Work =
+                Box::new(move |p, _, _| Box::pin(async move { answer(&svc.get(&p, &id).await?) }));
+            serve(http, req, route, Want::Nothing, work)
+        },
+    )
+}
+
+fn ft_cancel<A: ApiAuthentication + 'static>(route: &'static str) -> MethodRouter<Arc<Http<A>>> {
+    post(
+        move |State(http): State<Arc<Http<A>>>,
+              Extension(svc): Extension<Arc<FineTuningService>>,
+              Path(id): Path<String>,
+              req: Request| {
+            let work: Work = Box::new(move |p, _, _| {
+                Box::pin(async move { answer(&svc.cancel(&p, &id).await?) })
+            });
+            serve(http, req, route, Want::Nothing, work)
+        },
+    )
+}
+
+fn is_multipart(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .to_ascii_lowercase()
+                .starts_with("multipart/form-data")
+        })
+}
+
+fn video_collection<A: ApiAuthentication + 'static>(
+    route: &'static str,
+) -> MethodRouter<Arc<Http<A>>> {
+    post(
+        move |State(http): State<Arc<Http<A>>>,
+              Extension(svc): Extension<Arc<VideoService>>,
+              req: Request| {
+            let want = if is_multipart(req.headers()) {
+                Want::Stream
+            } else {
+                Want::Json
+            };
+            let work: Work = Box::new(move |p, id, input| {
+                Box::pin(async move {
+                    let request = match input {
+                        Input::Stream(body, headers) => svc.form(&headers, body).await?,
+                        other => decode_body(&json_input(other)?)?,
+                    };
+                    answer(&svc.create(&p, id, request).await?)
+                })
+            });
+            serve(http, req, route, want, work)
+        },
+    )
+    .get(
+        move |State(http): State<Arc<Http<A>>>,
+              Extension(svc): Extension<Arc<VideoService>>,
+              req: Request| {
+            let query = req.uri().query().map(str::to_owned);
+            let work: Work = Box::new(move |p, _, _| {
+                Box::pin(async move {
+                    let (after, limit) = list_query(query.as_deref())?;
+                    answer(&svc.list(&p, after.as_deref(), limit).await?)
+                })
+            });
+            serve(http, req, route, Want::Nothing, work)
+        },
+    )
+}
+
+fn video_edit<A: ApiAuthentication + 'static>(route: &'static str) -> MethodRouter<Arc<Http<A>>> {
+    post(
+        move |State(http): State<Arc<Http<A>>>,
+              Extension(svc): Extension<Arc<VideoService>>,
+              req: Request| {
+            let work: Work = Box::new(move |p, id, input| {
+                Box::pin(async move {
+                    let request = decode_body(&json_input(input)?)?;
+                    answer(&svc.edit(&p, id, request).await?)
+                })
+            });
+            serve(http, req, route, Want::Json, work)
+        },
+    )
+}
+
+fn video_extend<A: ApiAuthentication + 'static>(route: &'static str) -> MethodRouter<Arc<Http<A>>> {
+    post(
+        move |State(http): State<Arc<Http<A>>>,
+              Extension(svc): Extension<Arc<VideoService>>,
+              req: Request| {
+            let work: Work = Box::new(move |p, id, input| {
+                Box::pin(async move {
+                    let request = decode_body(&json_input(input)?)?;
+                    answer(&svc.extend(&p, id, request).await?)
+                })
+            });
+            serve(http, req, route, Want::Json, work)
+        },
+    )
+}
+
+fn video_remix<A: ApiAuthentication + 'static>(route: &'static str) -> MethodRouter<Arc<Http<A>>> {
+    post(
+        move |State(http): State<Arc<Http<A>>>,
+              Extension(svc): Extension<Arc<VideoService>>,
+              Path(source): Path<String>,
+              req: Request| {
+            let work: Work = Box::new(move |p, id, input| {
+                Box::pin(async move {
+                    let request = decode_body(&json_input(input)?)?;
+                    answer(&svc.remix(&p, id, &source, request).await?)
+                })
+            });
+            serve(http, req, route, Want::Json, work)
+        },
+    )
+}
+
+fn video_item<A: ApiAuthentication + 'static>(route: &'static str) -> MethodRouter<Arc<Http<A>>> {
+    get(
+        move |State(http): State<Arc<Http<A>>>,
+              Extension(svc): Extension<Arc<VideoService>>,
+              Path(id): Path<String>,
+              req: Request| {
+            let work: Work =
+                Box::new(move |p, _, _| Box::pin(async move { answer(&svc.get(&p, &id).await?) }));
+            serve(http, req, route, Want::Nothing, work)
+        },
+    )
+    .delete(
+        move |State(http): State<Arc<Http<A>>>,
+              Extension(svc): Extension<Arc<VideoService>>,
+              Path(id): Path<String>,
+              req: Request| {
+            let work: Work = Box::new(move |p, _, _| {
+                Box::pin(async move {
+                    svc.delete(&p, &id).await?;
+                    answer(&serde_json::json!({
+                        "id": id, "object": "video.deleted", "deleted": true
+                    }))
+                })
+            });
+            serve(http, req, route, Want::Nothing, work)
+        },
+    )
+}
+
+fn video_content<A: ApiAuthentication + 'static>(
+    route: &'static str,
+) -> MethodRouter<Arc<Http<A>>> {
+    get(
+        move |State(http): State<Arc<Http<A>>>,
+              Extension(svc): Extension<Arc<VideoService>>,
+              Path(id): Path<String>,
+              req: Request| {
+            let work: Work = Box::new(move |p, _, _| {
+                Box::pin(async move { Ok(Answer::Bytes(svc.content(&p, &id).await?)) })
+            });
+            serve(http, req, route, Want::Nothing, work)
+        },
+    )
 }

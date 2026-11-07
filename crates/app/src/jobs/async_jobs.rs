@@ -7,28 +7,32 @@
 //! error that reaches a client-visible field goes through `AppError::client_message` first.
 
 use std::any::Any;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use jiff::Timestamp;
 use litellm_domain::admission::end_user::RequestIdentities;
+use litellm_domain::admission::models::Resolution;
 use litellm_domain::billing::{
     CallEnd, ChargePolicy, OperationRole, SettlementBasis, SettlementContract, Slot, UsageOrigin,
 };
-use litellm_domain::cost::apply::CostBreakdown;
-use litellm_domain::cost::bound::{Unboundable, UpperBound};
+use litellm_domain::cost::apply::{CostBreakdown, PricingContext};
+use litellm_domain::cost::bound::{Unboundable, UpperBound, price_upper_bound};
+use litellm_domain::cost::version::{OverridesRevision, PriceVersion};
 use litellm_domain::ids::{ModelGroupId, OperationId, OrgId, RequestId};
 use litellm_domain::jobs::{JobKind, JobTerminal, deadline};
 use litellm_domain::managed::ManagedId;
 use litellm_domain::managed::ownership::{client_visible, visible};
+use litellm_domain::money::{Money, Quantity};
 use litellm_domain::ratelimit::InputTokens;
 use litellm_domain::resource::{ResourceRef, TargetRef};
 use litellm_domain::responses::Access;
 use litellm_domain::state::async_job::AsyncJobState;
-use litellm_domain::usage::Usage;
 use litellm_domain::usage::detail::{EndpointFamily, UsageDetail};
+use litellm_domain::usage::{ServiceUnit, Usage};
 use litellm_ports::async_jobs::{
     AsyncJobRepo, AsyncJobRow, CancelRequest, JobStoreError, NewAsyncJob,
 };
@@ -45,10 +49,10 @@ use litellm_ports::responses::SealedBytes;
 use serde_json::Value;
 
 use crate::admission::{AdmissionShape, CallPlan, PlannedOp};
-use crate::auth::Principal;
+use crate::auth::{Principal, resolve_requested_model};
 use crate::billing::{Pricing, settle_item_for_end};
 use crate::catalog::lookup;
-use crate::config::SnapshotHandle;
+use crate::config::{Snapshot, SnapshotHandle};
 use crate::error::AppError;
 use crate::inference::{
     CallAdmission, CredentialResolver, OwnedPricing, failed, settle_with_retries,
@@ -94,6 +98,8 @@ pub struct JobTarget<'a> {
     pub credentials: &'a ResolvedCredentials,
     /// The organization the job belongs to.
     pub org: OrgId,
+    /// What the creation recorded of the job; empty while the job is being created.
+    pub metadata: &'a Value,
 }
 
 impl fmt::Debug for JobTarget<'_> {
@@ -399,6 +405,123 @@ pub(crate) fn service_detail(
     }
 }
 
+/// A job request body as `T`. The body is one JSON document in which no object repeats a key:
+/// a parser that keeps the first of two equal keys and one that keeps the last read different
+/// requests, so the one the gateway checked could differ from the one the provider is sent.
+pub fn decode_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, AppError> {
+    crate::inference::unique_keys(body).map_err(|reason| AppError::InvalidRequest { reason })?;
+    serde_json::from_slice(body).map_err(|_| AppError::InvalidRequest {
+        reason: "the request body is not a valid request for this endpoint".to_owned(),
+    })
+}
+
+/// The model group a request that names `model` is placed on, and the model a wildcard group
+/// captured.
+pub(crate) fn resolve_group(
+    snapshot: &Snapshot,
+    principal: &Principal,
+    model: &str,
+) -> Result<(ModelGroupId, Option<String>), AppError> {
+    match resolve_requested_model(snapshot, principal, model) {
+        Resolution::Resolved(resolved) => Ok((resolved.group, resolved.captured)),
+        Resolution::Unavailable(group) => Err(AppError::ModelUnavailable { group }),
+        Resolution::NotFound => Err(AppError::ModelNotFound),
+    }
+}
+
+/// The price version a job created now is admitted under.
+pub(crate) fn current_price_version(snapshot: &Snapshot) -> Result<PriceVersion, AppError> {
+    let catalog = snapshot
+        .global
+        .active_catalog
+        .as_ref()
+        .ok_or(AppError::Admission(
+            crate::admission::AdmissionFailure::NotReady,
+        ))?;
+    Ok(PriceVersion {
+        catalog: catalog.id,
+        overrides: OverridesRevision(snapshot.global.overrides_revision),
+    })
+}
+
+/// The money bound of `service` units on the model `deployment` serves, at the catalog price of
+/// the version the job is admitted under. A unit the catalog does not price makes the bound
+/// unboundable, which a hard budget refuses.
+pub(crate) fn service_bound(
+    snapshot: &Snapshot,
+    deployment: &DeploymentRow,
+    model: &str,
+    service: BTreeMap<ServiceUnit, Quantity>,
+    version: PriceVersion,
+    now: Timestamp,
+) -> Result<UpperBound, Unboundable> {
+    let entry = snapshot
+        .catalog
+        .as_deref()
+        .and_then(|catalog| lookup(catalog, &deployment.provider, model))
+        .ok_or(Unboundable {
+            unit: "cost",
+            reason: "price_missing",
+        })?;
+    let ctx = PricingContext {
+        at: now,
+        explicit_cache: false,
+        price_version: version,
+    };
+    let usage = Usage {
+        service,
+        ..Usage::estimated()
+    };
+    price_upper_bound(
+        &entry.lowered.prices,
+        &entry.lowered.adjustments,
+        &usage,
+        &ctx,
+    )
+}
+
+impl JobAdmission {
+    /// The admission of a job that is metered in service units and takes no inference tokens: the
+    /// bound when the units are priced, else a zero bound the hard budgets refuse.
+    pub(crate) fn for_service(
+        bound: Result<UpperBound, Unboundable>,
+        version: PriceVersion,
+        metadata: Value,
+    ) -> JobAdmission {
+        let (bound, unboundable) = match bound {
+            Ok(bound) => (bound, None),
+            Err(reason) => (
+                UpperBound {
+                    amount: Money::ZERO,
+                    units: BTreeMap::new(),
+                    price_version: version,
+                },
+                Some(reason),
+            ),
+        };
+        JobAdmission {
+            bound,
+            unboundable,
+            input: InputTokens {
+                uncached: 0,
+                cache_read: 0,
+            },
+            max_output: 0,
+            tags: Vec::new(),
+            requested_class: None,
+            end_user: RequestIdentities {
+                header: None,
+                body_user: None,
+                anthropic_user_id: None,
+                safety_identifier: None,
+            },
+            completion_window: Duration::ZERO,
+            metadata,
+            effects: Vec::new(),
+        }
+    }
+}
+
 const STATUS_MAX: usize = 64;
 
 /// A provider's status word as the gateway keeps it: short, and only letters, digits and `_-.`.
@@ -417,6 +540,7 @@ pub(crate) struct OpenJob {
     pub(crate) credentials: ResolvedCredentials,
     pub(crate) reference: ProviderJobRef,
     pub(crate) org: OrgId,
+    pub(crate) metadata: Value,
 }
 
 impl OpenJob {
@@ -425,6 +549,7 @@ impl OpenJob {
             deployment: &self.deployment,
             credentials: &self.credentials,
             org: self.org,
+            metadata: &self.metadata,
         }
     }
 }
@@ -475,6 +600,7 @@ impl JobAccess {
             credentials,
             reference: ProviderJobRef::new(text),
             org: row.owner.org,
+            metadata: row.metadata.clone(),
         })
     }
 
@@ -714,6 +840,7 @@ impl AsyncJobService {
             deployment,
             credentials: &credentials,
             org: owner.org,
+            metadata: &admission.metadata,
         };
         let reference = match endpoint.submit(&target, req).await {
             Ok(reference) => reference,
@@ -846,6 +973,19 @@ impl AsyncJobService {
             Access::Granted if client_visible(row.resource_state) => Ok(row),
             Access::Granted | Access::NotFound => Err(AppError::NotFound),
         }
+    }
+
+    /// The job `raw` names when the caller may see it, with its provider side opened: the source of
+    /// a remix, an edit or an extension, and the content of a video, are read through it.
+    pub(crate) async fn opened(
+        &self,
+        kind: JobKind,
+        raw: &str,
+        principal: &Principal,
+    ) -> Result<(AsyncJobRow, OpenJob), AppError> {
+        let row = self.visible(raw, kind, principal).await?;
+        let open = self.access.open(&row).await?;
+        Ok((row, open))
     }
 
     /// The job and what its provider says of it now. A terminal answer only wakes the poller:

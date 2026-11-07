@@ -1522,6 +1522,56 @@ impl Rig {
     }
 }
 
+impl Rig {
+    /// Activates the embedded price catalog with `field` set to `value` on `model` and reloads the
+    /// snapshot.
+    pub(in crate::app) async fn swap_catalog_with(
+        &self,
+        model: &str,
+        field: &str,
+        value: serde_json::Value,
+    ) {
+        let bytes = crate::support::catalog_with(model, field, value);
+        let doc = litellm_domain::cost::catalog::parse_document(&bytes).unwrap();
+        let outcome = litellm_infra_postgres::catalog::PgCatalogStore::new(
+            &self.stack.fx.h.pools,
+            Arc::new(UlidGen),
+        )
+        .upsert_embedded(
+            litellm_ports::catalog::DocKind::PriceCatalog,
+            &bytes,
+            &doc,
+            &[],
+        )
+        .await
+        .unwrap();
+        let mut tx = self.stack.fx.h.pool.begin().await.unwrap();
+        sqlx::query!("UPDATE catalog_versions SET is_active = false WHERE is_active")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query!(
+            "UPDATE catalog_versions SET is_active = true WHERE id = $1",
+            to_uuid(outcome.id.ulid())
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        bump(&mut tx, &ConfigScope::Global).await.unwrap();
+        tx.commit().await.unwrap();
+        let handle = self.stack.running.handle.clone();
+        while handle
+            .load()
+            .global
+            .active_catalog
+            .as_ref()
+            .is_none_or(|active| active.id != outcome.id)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
 /// The provider id of [`StubMessages`].
 pub(in crate::app) const STUB_MESSAGES: &str = "stubmessages";
 

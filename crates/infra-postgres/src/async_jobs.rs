@@ -102,6 +102,7 @@ struct RawJob {
     key_id: Uuid,
     deployment_id: Uuid,
     resource_state: String,
+    metadata: serde_json::Value,
     state: String,
     provider_status: Option<String>,
     provider_job_ref: Option<Vec<u8>>,
@@ -135,6 +136,7 @@ impl RawJob {
                 .into_iter()
                 .find(|s| s.name() == self.resource_state)
                 .ok_or_else(|| corrupt("managed_resources.state"))?,
+            metadata: self.metadata,
             state: STATES
                 .into_iter()
                 .find(|s| s.name() == self.state)
@@ -334,7 +336,7 @@ impl AsyncJobRepo for PgAsyncJobRepo {
                 RawJob,
                 r#"SELECT j.job_id, j.internal_id, j.kind, j.operation_id, j.team_id, t.org_id,
                           j.owner_user_id, j.owner_service_account_id, r.key_id, j.deployment_id,
-                          r.state AS resource_state, j.state, j.provider_status, j.provider_job_ref, j.poll_generation,
+                          r.state AS resource_state, r.metadata, j.state, j.provider_status, j.provider_job_ref, j.poll_generation,
                           j.last_error,
                           (extract(epoch from j.next_poll_at) * 1000000)::bigint AS "next_poll_us",
                           (extract(epoch from j.deadline_at) * 1000000)::bigint AS "deadline_us!",
@@ -389,7 +391,7 @@ impl AsyncJobRepo for PgAsyncJobRepo {
                           up.team_id AS "team_id!", t.org_id AS "org_id!", up.owner_user_id,
                           up.owner_service_account_id, r.key_id AS "key_id!",
                           up.deployment_id AS "deployment_id!",
-                          r.state AS "resource_state!", up.state AS "state!",
+                          r.state AS "resource_state!", r.metadata AS "metadata!", up.state AS "state!",
                           up.provider_status, up.provider_job_ref,
                           up.poll_generation AS "poll_generation!", up.last_error,
                           (extract(epoch from up.next_poll_at) * 1000000)::bigint AS "next_poll_us",
@@ -428,6 +430,7 @@ impl AsyncJobRepo for PgAsyncJobRepo {
                             key_id: r.key_id,
                             deployment_id: r.deployment_id,
                             resource_state: r.resource_state,
+                            metadata: r.metadata,
                             state: r.state,
                             provider_status: r.provider_status,
                             provider_job_ref: r.provider_job_ref,
