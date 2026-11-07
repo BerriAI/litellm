@@ -13,7 +13,8 @@ use super::{
     BridgeCx, BridgeError, EffortRequest, LossyReport, Recorder, SchemaFormat,
     b7::{
         Ev, Finish, MessagesReader, Named, Out, Reader, Reply, ReplyChoice, ReplyCx, ResponseError,
-        Sealed, StreamFault, Streamed, Writer, chat_usage, drive, reply_from_messages, respond,
+        Sealed, StreamFault, Streamed, Tier, Writer, carry_tier, chat_usage, drive,
+        reply_from_messages, respond,
     },
     data_url, effort_request, from_value, is_http_url, malformed, required_output_cap, to_raw,
     type_name,
@@ -1465,6 +1466,10 @@ pub(super) fn chat_response(
     rec: &mut Recorder,
 ) -> Result<chat::Response, ResponseError> {
     let usage = reply.usage.as_ref().map(|tokens| chat_usage(tokens, rec));
+    let tier = reply
+        .usage
+        .as_ref()
+        .and_then(|tokens| carry_tier(tokens, Tier::openai_name, rec));
     let choices = reply
         .choices
         .into_iter()
@@ -1484,7 +1489,7 @@ pub(super) fn chat_response(
         choices,
         usage: usage.map_or(Nullable::Absent, Nullable::Value),
         system_fingerprint: Nullable::Absent,
-        service_tier: Nullable::Absent,
+        service_tier: tier.map_or(Nullable::Absent, |name| Nullable::Value(name.to_owned())),
         extra: Extra::new(),
     })
 }
@@ -1675,6 +1680,8 @@ impl Writer for ChatWriter {
                 let mut chunk = self.chunk(0, chat::Delta::default(), None);
                 chunk.choices.clear();
                 chunk.usage = Nullable::Value(chat_usage(&tokens, rec));
+                chunk.service_tier = carry_tier(&tokens, Tier::openai_name, rec)
+                    .map_or(Nullable::Absent, |name| Nullable::Value(name.to_owned()));
                 vec![chunk]
             }
             Ev::End => Vec::new(),

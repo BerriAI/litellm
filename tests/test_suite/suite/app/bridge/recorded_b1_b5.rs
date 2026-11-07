@@ -1858,3 +1858,186 @@ mod recorded_b5 {
     }
     row!(response_items, response_finish_reason, usage_cache, stream);
 }
+
+// Service tier changes the price, so every bridge either writes it back or records it lost.
+const TIERS: [(&str, &str); 4] = [
+    ("default", "default"),
+    ("priority", "priority"),
+    ("flex", "flex"),
+    ("batch", "batch"),
+];
+
+fn tier_in_chat(tier: &str) -> chat::Response {
+    let mut body = chat_body(
+        json!({"role": "assistant", "content": "x"}),
+        "stop",
+        json!({"prompt_tokens": 1, "completion_tokens": 1}),
+    );
+    body.service_tier = litellm_protocol::Nullable::Value(tier.to_owned());
+    body
+}
+
+fn tier_in_responses(tier: &str) -> responses::Response {
+    let mut body = responses_body(
+        json!([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "x"}]}]),
+        "completed",
+        responses_usage_value(),
+    );
+    body.extra.insert("service_tier".to_owned(), json!(tier));
+    body
+}
+
+fn tier_in_messages(tier: &str) -> messages::Response {
+    let normalized = if tier == "default" { "standard" } else { tier };
+    anthropic_response(
+        json!([{"type": "text", "text": "x"}]),
+        "end_turn",
+        json!({"input_tokens": 1, "output_tokens": 1, "service_tier": normalized}),
+    )
+}
+
+#[test]
+fn service_tier_is_written_back_or_recorded_lost_in_every_target() {
+    for (tier, _) in TIERS {
+        let openai_ok = tier != "batch";
+        let anthropic_ok = tier != "flex";
+
+        let (out, report) = with_cx(Reject, &none(), |cx| {
+            b1::response(tier_in_messages(tier), cx, JsonAnswer::default())
+        })
+        .unwrap();
+        let want = if tier == "default" { "default" } else { tier };
+        let got = to_json(&out)["service_tier"].as_str().map(str::to_owned);
+        assert_eq!(got.as_deref(), openai_ok.then_some(want), "b1 {tier}");
+        assert_eq!(
+            has(&report, "service_tier", Fidelity::Lossy),
+            !openai_ok,
+            "b1 {tier}"
+        );
+
+        let (out, report) = with_cx(Reject, &none(), |cx| {
+            b2::response(tier_in_responses(tier), cx)
+        })
+        .unwrap();
+        assert_eq!(
+            to_json(&out)["service_tier"].as_str(),
+            openai_ok.then_some(want),
+            "b2 {tier}"
+        );
+        assert_eq!(
+            has(&report, "service_tier", Fidelity::Lossy),
+            !openai_ok,
+            "b2 {tier}"
+        );
+
+        let (out, report) =
+            with_cx(Reject, &none(), |cx| b3::response(tier_in_chat(tier), cx)).unwrap();
+        let expected = match tier {
+            "default" => Some("standard"),
+            "flex" => None,
+            other => Some(other),
+        };
+        assert_eq!(
+            to_json(&out)["usage"]["service_tier"].as_str(),
+            expected,
+            "b3 {tier}"
+        );
+        assert_eq!(
+            has(&report, "service_tier", Fidelity::Lossy),
+            !anthropic_ok,
+            "b3 {tier}"
+        );
+
+        let (out, report) = with_cx(Reject, &none(), |cx| {
+            b4::response(tier_in_responses(tier), cx)
+        })
+        .unwrap();
+        assert_eq!(
+            to_json(&out)["usage"]["service_tier"].as_str(),
+            expected,
+            "b4 {tier}"
+        );
+        assert_eq!(
+            has(&report, "service_tier", Fidelity::Lossy),
+            !anthropic_ok,
+            "b4 {tier}"
+        );
+
+        let (out, report) =
+            with_cx(Reject, &none(), |cx| b5::response(tier_in_chat(tier), cx)).unwrap();
+        assert_eq!(
+            to_json(&out)["service_tier"].as_str(),
+            openai_ok.then_some(want),
+            "b5 {tier}"
+        );
+        assert_eq!(
+            has(&report, "service_tier", Fidelity::Lossy),
+            !openai_ok,
+            "b5 {tier}"
+        );
+    }
+}
+
+#[test]
+fn unknown_service_tier_is_refused_not_billed_as_standard() {
+    let err = with_cx(Reject, &none(), |cx| {
+        b3::response(tier_in_chat("turbo"), cx)
+    })
+    .unwrap_err();
+    assert_eq!(
+        err,
+        ResponseError::Bridge(BridgeError::Malformed {
+            field: "service_tier".to_owned()
+        })
+    );
+    let err = with_cx(Reject, &none(), |cx| {
+        b2::response(tier_in_responses("turbo"), cx)
+    })
+    .unwrap_err();
+    assert_eq!(
+        err,
+        ResponseError::Bridge(BridgeError::Malformed {
+            field: "service_tier".to_owned()
+        })
+    );
+}
+
+#[tokio::test]
+async fn service_tier_is_written_back_in_streams() {
+    let usage_chunk = json!({"id": "c", "model": "m", "choices": [], "service_tier": "priority",
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1}});
+    let values = vec![
+        json!({"id": "c", "model": "m", "choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": "stop"}]}),
+        usage_chunk,
+    ];
+    let events = b3_stream(values.clone(), Reject).await.json();
+    let delta = events
+        .iter()
+        .find(|e| e["type"] == "message_delta")
+        .unwrap();
+    assert_eq!(delta["usage"]["service_tier"], "priority");
+    let events = b5_stream(values, Reject).await.json();
+    assert_eq!(
+        events.last().unwrap()["response"]["service_tier"],
+        "priority"
+    );
+
+    let mut resp = responses_stream();
+    let last = resp.len() - 1;
+    resp[last]["response"]["service_tier"] = json!("flex");
+    let chunks = b2_stream(resp.clone(), Reject).await.json();
+    assert!(chunks.iter().any(|c| c["service_tier"] == "flex"));
+    let events = b4_stream(resp, Reject).await;
+    assert!(has(events.report(), "service_tier", Fidelity::Lossy));
+
+    let start = json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "model": "c", "content": [], "usage": {"input_tokens": 1, "output_tokens": 1, "service_tier": "priority"}}});
+    let values = vec![
+        start,
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}),
+        json!({"type": "message_stop"}),
+    ];
+    let chunks = b1_stream(values, Reject, JsonAnswer::default())
+        .await
+        .json();
+    assert!(chunks.iter().any(|c| c["service_tier"] == "priority"));
+}

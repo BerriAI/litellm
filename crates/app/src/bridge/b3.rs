@@ -12,7 +12,8 @@ use super::{
     b1::{text_block, tool_input},
     b7::{
         ChatReader, Ev, Finish, Out, Reply, ReplyCx, ResponseError, Sealed, StreamFault, Streamed,
-        Tokens, Writer, drive, only_choice, refuse_stream, reply_from_chat, respond,
+        Tier, Tokens, Writer, carry_tier, drive, only_choice, refuse_stream, reply_from_chat,
+        respond,
     },
     data_url_of, from_raw, malformed, to_raw, type_name,
 };
@@ -683,12 +684,16 @@ fn messages_usage(tokens: &Tokens, rec: &mut Recorder) -> Result<messages::Usage
         0 => Nullable::Absent,
         value => Nullable::Value(value),
     };
+    let mut extra = Extra::new();
+    if let Some(name) = carry_tier(tokens, Tier::anthropic_name, rec) {
+        extra.insert("service_tier".to_owned(), name.into());
+    }
     Ok(messages::Usage {
         input_tokens: Nullable::Value(fresh),
         output_tokens: Some(tokens.output),
         cache_creation_input_tokens: count(tokens.cache_write),
         cache_read_input_tokens: count(tokens.cache_read),
-        extra: Extra::new(),
+        extra: extra,
     })
 }
 
