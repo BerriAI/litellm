@@ -26,6 +26,7 @@ use serde_json::Value;
 use super::Inbound;
 use super::controls::call_policy;
 use super::gemini_native::{self, Countable, MEDIA_PART_TOKENS};
+use super::media_gate::pointer_free;
 use super::pipeline::{check_wildcard, deployment_url};
 use super::services::PipelineServices;
 use super::settle::settle_with_retries;
@@ -129,7 +130,7 @@ fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, AppError> {
 impl Subject {
     fn parse(kind: Kind, body: &[u8]) -> Result<Subject, AppError> {
         match kind {
-            Kind::Messages => parse(body).map(Subject::Messages),
+            Kind::Messages => messages_subject(body),
             Kind::ResponsesInput => parse(body).map(Subject::Input),
             Kind::Gemini => gemini_subject(body),
             Kind::TokenCounter => token_counter_subject(body),
@@ -368,7 +369,6 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
         let rows = group_deployments(&snapshot, principal, requested.group);
         let captured = requested.captured.as_deref();
         if let Subject::Messages(req) = subject
-            && messages_pointer_free(req)
             && let Some(native) = rows.iter().find(|row| self.counts_natively(row, captured))
         {
             let response = self
@@ -499,28 +499,13 @@ impl<A: ApiAuthentication + 'static> CountTokens<A> {
 /// The name reported when no tokenizer counted and the byte length stands in.
 const BYTE_LENGTH: &str = "byte_length";
 
-/// Whether the count request names nothing the upstream would have to fetch or look up with the
-/// gateway's credentials: every `source` is inline (`base64` or `text`) and no `file_id` stands
-/// anywhere. Content that cannot be read is not pointer free.
-fn messages_pointer_free(req: &CountTokensRequest) -> bool {
-    fn clean(value: &Value) -> bool {
-        match value {
-            Value::Object(map) => {
-                let source_inline = map.get("source").is_none_or(|source| {
-                    source
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .is_some_and(|kind| matches!(kind, "base64" | "text" | "content"))
-                });
-                source_inline && !map.contains_key("file_id") && map.values().all(clean)
-            }
-            Value::Array(items) => items.iter().all(clean),
-            _ => true,
-        }
-    }
-    req.messages.iter().all(|message| {
-        serde_json::from_str::<Value>(message.content.get()).is_ok_and(|content| clean(&content))
-    })
+/// The Messages count request, held to the shared media gate over every field it carries.
+fn messages_subject(body: &[u8]) -> Result<Subject, AppError> {
+    let request: CountTokensRequest = parse(body)?;
+    let whole =
+        serde_json::to_value(&request).map_err(|_| invalid("the request cannot be read"))?;
+    pointer_free(&whole).map_err(|reason| AppError::InvalidRequest { reason })?;
+    Ok(Subject::Messages(request))
 }
 
 /// The plan of a count: the served group and nothing to reserve.
