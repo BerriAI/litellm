@@ -56,8 +56,14 @@ pub(super) struct Sent {
     path: String,
     query: Option<String>,
     headers: Vec<(String, String)>,
-    body: Bytes,
-    truncated: bool,
+    body: Captured,
+}
+
+/// The request body as the parsers see it: kept whole, or dropped because it was larger than
+/// the parse buffer. One decision makes both, so the bytes and the flag cannot disagree.
+enum Captured {
+    Kept(Bytes),
+    Dropped,
 }
 
 impl Sent {
@@ -73,22 +79,25 @@ impl Sent {
             query: url.query().map(str::to_owned),
             headers: headers.to_vec(),
             body: if body.len() <= MAX_BODY_BYTES {
-                body.clone()
+                Captured::Kept(body.clone())
             } else {
-                Bytes::new()
+                Captured::Dropped
             },
-            truncated: body.len() > MAX_BODY_BYTES,
         }
     }
 
     pub(super) fn exchange(&self, status: u16) -> Exchange<'_> {
+        let (request_body, request_truncated) = match &self.body {
+            Captured::Kept(bytes) => (bytes.as_ref(), false),
+            Captured::Dropped => (&[][..], true),
+        };
         Exchange {
             method: self.method,
             path: &self.path,
             query: self.query.as_deref(),
             request_headers: &self.headers,
-            request_body: &self.body,
-            request_truncated: self.truncated,
+            request_body,
+            request_truncated,
             status,
         }
     }
