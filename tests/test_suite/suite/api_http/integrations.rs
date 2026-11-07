@@ -219,7 +219,7 @@ fn kek() -> KekId {
 }
 
 struct Site {
-    db: TestDb,
+    _db: TestDb,
     pool: PgPool,
     pools: PgPools,
     store: PgIntegrations,
@@ -326,7 +326,7 @@ impl Site {
             identity_header_names: Vec::new(),
         });
         Site {
-            db,
+            _db: db,
             pool,
             pools,
             store,
