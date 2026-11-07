@@ -48,7 +48,7 @@ use crate::ids::{duration_to_micros, from_uuid, to_uuid, ts_from_micros, ts_to_m
 use crate::jobs::fence;
 use crate::pools::PgPools;
 
-type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub(crate) type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// The longest `last_error` kept on a cursor, in characters.
 const LAST_ERROR_CHARS: usize = 512;
@@ -62,15 +62,15 @@ fn cursor_db(e: impl Display) -> CursorError {
     CursorError::Db(e.to_string())
 }
 
-fn repo_db(e: impl Display) -> RepoError {
+pub(crate) fn repo_db(e: impl Display) -> RepoError {
     RepoError::Db(e.to_string())
 }
 
-fn to_i64(v: u64, what: &'static str) -> Result<i64, DbError> {
+pub(crate) fn to_i64(v: u64, what: &'static str) -> Result<i64, DbError> {
     i64::try_from(v).map_err(|_| DbError::IntegerOutOfRange(what))
 }
 
-fn to_u64(v: i64, what: &'static str) -> Result<u64, DbError> {
+pub(crate) fn to_u64(v: i64, what: &'static str) -> Result<u64, DbError> {
     u64::try_from(v).map_err(|_| DbError::IntegerOutOfRange(what))
 }
 
@@ -78,7 +78,7 @@ fn to_i32(v: u32, what: &'static str) -> Result<i32, DbError> {
     i32::try_from(v).map_err(|_| DbError::IntegerOutOfRange(what))
 }
 
-fn to_u32(v: i32, what: &'static str) -> Result<u32, DbError> {
+pub(crate) fn to_u32(v: i32, what: &'static str) -> Result<u32, DbError> {
     u32::try_from(v).map_err(|_| DbError::IntegerOutOfRange(what))
 }
 
@@ -90,7 +90,7 @@ fn breaker_name(s: BreakerState) -> &'static str {
     }
 }
 
-fn breaker_state(name: &str) -> Result<BreakerState, DbError> {
+pub(crate) fn breaker_state(name: &str) -> Result<BreakerState, DbError> {
     match name {
         "closed" => Ok(BreakerState::Closed),
         "open" => Ok(BreakerState::Open),
@@ -130,7 +130,7 @@ fn truncated(error: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct PgIntegrations {
     jobs: PgPool,
-    admin: PgPool,
+    pub(crate) admin: PgPool,
 }
 
 impl PgIntegrations {
@@ -884,14 +884,14 @@ impl GapRepo for PgIntegrations {
     }
 }
 
-fn check_config(config: &Value) -> Result<(), RepoError> {
+pub(crate) fn check_config(config: &Value) -> Result<(), RepoError> {
     match inline_secret_path(config) {
         Some(path) => Err(RepoError::SecretInConfig { path }),
         None => Ok(()),
     }
 }
 
-fn scope_cols(
+pub(crate) fn scope_cols(
     scope: &IntegrationScope,
 ) -> (&'static str, Option<Uuid>, Option<Uuid>, Option<Uuid>) {
     match scope {
@@ -912,7 +912,7 @@ fn scope_cols(
     }
 }
 
-fn content_name(c: ContentMode) -> &'static str {
+pub(crate) fn content_name(c: ContentMode) -> &'static str {
     match c {
         ContentMode::None => "none",
         ContentMode::Redacted => "redacted",
@@ -932,45 +932,56 @@ fn content_mode(name: &str) -> Result<ContentMode, DbError> {
     }
 }
 
-struct IntegrationRow {
-    id: Uuid,
-    scope: String,
-    org_id: Option<Uuid>,
-    team_id: Option<Uuid>,
-    key_id: Option<Uuid>,
-    kind: String,
-    name: String,
-    config: Value,
-    credential_id: Option<Uuid>,
-    event_kinds: Vec<String>,
-    status: String,
-    suppress_inherited: bool,
-    content: String,
-    version: i64,
-    created_by: String,
+pub(crate) struct IntegrationRow {
+    pub(crate) id: Uuid,
+    pub(crate) scope: String,
+    pub(crate) org_id: Option<Uuid>,
+    pub(crate) team_id: Option<Uuid>,
+    pub(crate) key_id: Option<Uuid>,
+    pub(crate) kind: String,
+    pub(crate) name: String,
+    pub(crate) config: Value,
+    pub(crate) credential_id: Option<Uuid>,
+    pub(crate) event_kinds: Vec<String>,
+    pub(crate) status: String,
+    pub(crate) suppress_inherited: bool,
+    pub(crate) content: String,
+    pub(crate) version: i64,
+    pub(crate) created_by: String,
 }
 
-fn unreadable_scope(row: &IntegrationRow) -> RepoError {
+fn unreadable_scope(scope: &str) -> RepoError {
     repo_db(DbError::Unreadable {
         column: "scope",
-        value: row.scope.clone(),
+        value: scope.to_owned(),
     })
 }
 
 fn scope_of(row: &IntegrationRow) -> Result<IntegrationScope, RepoError> {
-    let org = row.org_id.map(|id| OrgId::new(from_uuid(id)));
-    let team = row.team_id.map(|id| TeamId::new(from_uuid(id)));
-    let key = row.key_id.map(|id| ApiKeyId::new(from_uuid(id)));
-    match (row.scope.as_str(), org, team, key) {
+    scope_from(&row.scope, row.org_id, row.team_id, row.key_id)
+}
+
+/// The scope a row's `scope` column and its owner columns describe; any other combination is
+/// unreadable.
+pub(crate) fn scope_from(
+    scope: &str,
+    org: Option<Uuid>,
+    team: Option<Uuid>,
+    key: Option<Uuid>,
+) -> Result<IntegrationScope, RepoError> {
+    let org = org.map(|id| OrgId::new(from_uuid(id)));
+    let team = team.map(|id| TeamId::new(from_uuid(id)));
+    let key = key.map(|id| ApiKeyId::new(from_uuid(id)));
+    match (scope, org, team, key) {
         ("global", None, None, None) => Ok(IntegrationScope::Global),
         ("org", Some(org), None, None) => Ok(IntegrationScope::Org(org)),
         ("team", Some(org), Some(team), None) => Ok(IntegrationScope::Team { org, team }),
         ("key", Some(org), Some(team), Some(key)) => Ok(IntegrationScope::Key { org, team, key }),
-        _ => Err(unreadable_scope(row)),
+        _ => Err(unreadable_scope(scope)),
     }
 }
 
-fn record_of(row: IntegrationRow) -> Result<IntegrationRecord, RepoError> {
+pub(crate) fn record_of(row: IntegrationRow) -> Result<IntegrationRecord, RepoError> {
     let scope = scope_of(&row)?;
     let event_kinds = row
         .event_kinds
@@ -993,15 +1004,15 @@ fn record_of(row: IntegrationRow) -> Result<IntegrationRecord, RepoError> {
     })
 }
 
-fn status_name(enabled: bool) -> &'static str {
+pub(crate) fn status_name(enabled: bool) -> &'static str {
     if enabled { "active" } else { "paused" }
 }
 
-fn kind_names(kinds: &[EventKind]) -> Vec<String> {
+pub(crate) fn kind_names(kinds: &[EventKind]) -> Vec<String> {
     kinds.iter().map(|k| k.as_str().to_owned()).collect()
 }
 
-fn write_error(e: sqlx::Error) -> RepoError {
+pub(crate) fn write_error(e: sqlx::Error) -> RepoError {
     let unique = e
         .as_database_error()
         .and_then(|d| d.code())
@@ -1013,83 +1024,102 @@ fn write_error(e: sqlx::Error) -> RepoError {
     }
 }
 
+/// The destination row and its cursor, starting at the current watermark.
+pub(crate) async fn insert_rows(
+    tx: &mut sqlx::PgConnection,
+    rec: &IntegrationRecord,
+) -> Result<(), RepoError> {
+    check_config(&rec.config)?;
+    let (scope, org, team, key) = scope_cols(&rec.scope);
+    let id = to_uuid(rec.id.ulid());
+    sqlx::query!(
+        "INSERT INTO integrations (id, scope, org_id, team_id, key_id, kind, name, config,
+                                   credential_id, event_kinds, status, suppress_inherited,
+                                   content, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+        id,
+        scope,
+        org,
+        team,
+        key,
+        rec.kind.id(),
+        rec.name,
+        rec.config,
+        rec.credential_id.map(|c| to_uuid(c.ulid())),
+        &kind_names(&rec.event_kinds),
+        status_name(rec.enabled),
+        rec.suppress_inherited,
+        content_name(rec.content),
+        rec.created_by
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(write_error)?;
+    sqlx::query!(
+        "INSERT INTO integration_cursors (integration_id, cursor_seq)
+         SELECT $1, high FROM event_log_watermark WHERE singleton",
+        id
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(repo_db)?;
+    Ok(())
+}
+
+/// Replaces the editable columns of the destination if `rec.version` is still the stored one
+/// and bumps the version: `Conflict` when it is not, `NotFound` when the row is gone.
+pub(crate) async fn replace_rows(
+    conn: &mut sqlx::PgConnection,
+    rec: &IntegrationRecord,
+) -> Result<(), RepoError> {
+    check_config(&rec.config)?;
+    let id = to_uuid(rec.id.ulid());
+    let version = to_i64(rec.version, "version").map_err(repo_db)?;
+    let done = sqlx::query!(
+        "UPDATE integrations
+            SET name = $3, config = $4, credential_id = $5, event_kinds = $6, status = $7,
+                suppress_inherited = $8, content = $9, version = version + 1, updated_at = now()
+          WHERE id = $1 AND version = $2",
+        id,
+        version,
+        rec.name,
+        rec.config,
+        rec.credential_id.map(|c| to_uuid(c.ulid())),
+        &kind_names(&rec.event_kinds),
+        status_name(rec.enabled),
+        rec.suppress_inherited,
+        content_name(rec.content)
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(write_error)?;
+    if done.rows_affected() > 0 {
+        return Ok(());
+    }
+    let exists = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM integrations WHERE id = $1) AS "exists!""#,
+        id
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(repo_db)?;
+    Err(if exists {
+        RepoError::Conflict
+    } else {
+        RepoError::NotFound
+    })
+}
+
 impl PgIntegrations {
     async fn insert(&self, rec: &IntegrationRecord) -> Result<(), RepoError> {
-        check_config(&rec.config)?;
-        let (scope, org, team, key) = scope_cols(&rec.scope);
-        let id = to_uuid(rec.id.ulid());
         let mut tx = self.admin.begin().await.map_err(repo_db)?;
-        sqlx::query!(
-            "INSERT INTO integrations (id, scope, org_id, team_id, key_id, kind, name, config,
-                                       credential_id, event_kinds, status, suppress_inherited,
-                                       content, created_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
-            id,
-            scope,
-            org,
-            team,
-            key,
-            rec.kind.id(),
-            rec.name,
-            rec.config,
-            rec.credential_id.map(|c| to_uuid(c.ulid())),
-            &kind_names(&rec.event_kinds),
-            status_name(rec.enabled),
-            rec.suppress_inherited,
-            content_name(rec.content),
-            rec.created_by
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(write_error)?;
-        sqlx::query!(
-            "INSERT INTO integration_cursors (integration_id, cursor_seq)
-             SELECT $1, high FROM event_log_watermark WHERE singleton",
-            id
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(repo_db)?;
+        insert_rows(&mut tx, rec).await?;
         tx.commit().await.map_err(repo_db)
     }
 
     async fn replace(&self, rec: &IntegrationRecord) -> Result<(), RepoError> {
-        check_config(&rec.config)?;
-        let id = to_uuid(rec.id.ulid());
-        let version = to_i64(rec.version, "version").map_err(repo_db)?;
-        let done = sqlx::query!(
-            "UPDATE integrations
-                SET name = $3, config = $4, credential_id = $5, event_kinds = $6, status = $7,
-                    suppress_inherited = $8, content = $9, version = version + 1, updated_at = now()
-              WHERE id = $1 AND version = $2",
-            id,
-            version,
-            rec.name,
-            rec.config,
-            rec.credential_id.map(|c| to_uuid(c.ulid())),
-            &kind_names(&rec.event_kinds),
-            status_name(rec.enabled),
-            rec.suppress_inherited,
-            content_name(rec.content)
-        )
-        .execute(&self.admin)
-        .await
-        .map_err(write_error)?;
-        if done.rows_affected() > 0 {
-            return Ok(());
-        }
-        let exists = sqlx::query_scalar!(
-            r#"SELECT EXISTS (SELECT 1 FROM integrations WHERE id = $1) AS "exists!""#,
-            id
-        )
-        .fetch_one(&self.admin)
-        .await
-        .map_err(repo_db)?;
-        Err(if exists {
-            RepoError::Conflict
-        } else {
-            RepoError::NotFound
-        })
+        let mut conn = self.admin.acquire().await.map_err(repo_db)?;
+        replace_rows(&mut conn, rec).await
     }
 }
 

@@ -18,6 +18,7 @@ use litellm_domain::credential::CredentialKind;
 use litellm_domain::ids::{
     CredentialId, DeploymentId, GrantId, ModelGroupId, OrgId, ProjectId, TagId, TeamId, UserId,
 };
+use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::limits::LimitPolicy;
 use litellm_domain::router::policy::{
     DeploymentParams, Endpoint, RoutingPolicy, validate_deployment_tags, validate_upstream_model,
@@ -212,6 +213,16 @@ fn policy(
     value.map(|v| json(table, id, field, v)).transpose()
 }
 
+fn logging_policy(
+    table: &'static str,
+    id: Uuid,
+    value: Option<serde_json::Value>,
+) -> Result<Option<LoggingPolicy>, SnapshotError> {
+    value
+        .map(|v| json_value_free(table, id, "logging_policy", v))
+        .transpose()
+}
+
 /// An integer column whose CHECK keeps it non-negative, converted to its unsigned type.
 fn unsigned<S: Copy + Display, T: TryFrom<S>>(
     table: &'static str,
@@ -313,7 +324,7 @@ async fn fetch_orgs(
 ) -> Result<BTreeMap<OrgId, OrgRow>, SnapshotError> {
     let rows = sqlx::query!(
         "SELECT id, name, limit_policy, version, allowed_models, end_user_auto_create, \
-         end_user_cap, end_user_default_policy, is_system FROM organizations \
+         end_user_cap, end_user_default_policy, logging_policy, is_system FROM organizations \
          WHERE deleted_at IS NULL AND id = ANY($1) ORDER BY id",
         ids
     )
@@ -336,6 +347,7 @@ async fn fetch_orgs(
                 "end_user_default_policy",
                 r.end_user_default_policy,
             )?,
+            logging_policy: logging_policy("organizations", r.id, r.logging_policy)?,
             is_system: r.is_system,
         };
         out.insert(row.id, row);
@@ -403,7 +415,7 @@ async fn fetch_teams(
 ) -> Result<BTreeMap<OrgId, Vec<TeamRow>>, SnapshotError> {
     let rows = sqlx::query!(
         "SELECT id, org_id, name, limit_policy, version, allowed_models, model_aliases, blocked, \
-         allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, is_system \
+         allowed_tags, default_tags, end_user_sources, priority_class, ptu_share, logging_policy, is_system \
          FROM teams WHERE org_id = ANY($1) AND deleted_at IS NULL ORDER BY id",
         org_ids
     )
@@ -427,6 +439,7 @@ async fn fetch_teams(
             end_user_sources: end_user_sources(r.id, &r.end_user_sources)?,
             priority_class: r.priority_class,
             ptu_share: r.ptu_share,
+            logging_policy: logging_policy("teams", r.id, r.logging_policy)?,
             is_system: r.is_system,
         });
     }

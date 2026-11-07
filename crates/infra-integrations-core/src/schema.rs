@@ -41,6 +41,10 @@ impl ConfigSchemas for ManifestSchemas {
         let schema = self.schemas.get(&kind).ok_or_else(String::new)?;
         validate(schema, config)
     }
+
+    fn schema(&self, kind: IntegrationKind) -> Option<Value> {
+        self.schemas.get(&kind).cloned()
+    }
 }
 
 /// `Err` carries the path of the first field the schema refuses, empty for the value itself.

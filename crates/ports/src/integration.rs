@@ -7,8 +7,11 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
-use litellm_domain::ids::{CredentialId, EventId, InstanceId, IntegrationId, OrgId};
-use litellm_domain::integrations::policy::ContentMode;
+use litellm_domain::ids::{
+    ApiKeyId, CredentialId, EventId, InstanceId, IntegrationId, OrgId, TeamId,
+};
+use litellm_domain::integrations::consent::{ConsentTarget, DataCategory};
+use litellm_domain::integrations::policy::{ContentMode, LoggingPolicy};
 use litellm_domain::integrations::{
     BatchPolicy, DeliveryError, EventKind, IntegrationEvent, IntegrationKind, IntegrationScope,
 };
@@ -17,7 +20,9 @@ use litellm_domain::resilience::BreakerSnapshot;
 use litellm_util::secret::SecretValue;
 
 use crate::egress::Egress;
+use crate::idempotency::IdempotencyKey;
 use crate::jobs::{JobError, LeaderLease};
+use crate::tenancy::AuditEntry;
 
 /// A destination's configuration with its secrets already opened. `Debug` prints secret names
 /// only.
@@ -64,6 +69,9 @@ pub enum ConfigError {
 pub trait ConfigSchemas: Send + Sync {
     /// The path of the first field the kind's schema refuses.
     fn check(&self, kind: IntegrationKind, config: &serde_json::Value) -> Result<(), String>;
+
+    /// The JSON Schema the manifest generated for the kind.
+    fn schema(&self, kind: IntegrationKind) -> Option<serde_json::Value>;
 }
 
 pub trait IntegrationDriver: Send + Sync {
@@ -370,6 +378,8 @@ pub enum RepoError {
     Conflict,
     #[error("config field {path} holds a secret value, store it as a credential")]
     SecretInConfig { path: String },
+    #[error("the idempotency key was used with a different request")]
+    IdempotencyMismatch,
     #[error("database error: {0}")]
     Db(String),
 }
@@ -479,4 +489,219 @@ pub trait IntegrationRepo: Send + Sync {
         &self,
         id: IntegrationId,
     ) -> BoxFuture<'_, Result<BTreeSet<OrgId>, RepoError>>;
+}
+
+/// A scope as a writer names it, before the database says what the named row belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeRef {
+    Global,
+    Org(OrgId),
+    Team(TeamId),
+    Key(ApiKeyId),
+}
+
+/// Who owns the row a policy or consent is attached to, read from the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolicyOwner {
+    pub org: OrgId,
+    pub team: Option<TeamId>,
+    pub key: Option<ApiKeyId>,
+}
+
+/// Where a logging policy lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyRef {
+    Org(OrgId),
+    Team(TeamId),
+    Key(ApiKeyId),
+}
+
+/// The rows a list may touch, derived from the caller's grants. It only narrows the query,
+/// every returned row is still authorized one by one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Visibility {
+    pub platform: bool,
+    pub orgs: Vec<OrgId>,
+    pub teams: Vec<TeamId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorState {
+    Active,
+    Stalled,
+    Misconfigured,
+    DeferredUnlicensed,
+}
+
+/// Where a destination stands: its cursor against the log, its breaker and its dead letters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntegrationStatus {
+    pub enabled: bool,
+    pub state: CursorState,
+    pub cursor_seq: u64,
+    pub watermark: u64,
+    pub consecutive_failures: u32,
+    pub breaker: litellm_domain::resilience::BreakerState,
+    pub next_attempt_at: Timestamp,
+    pub last_error: Option<String>,
+    pub dlq_depth: u64,
+    pub gaps: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportRun {
+    pub integration_id: IntegrationId,
+    pub window_start: Timestamp,
+    pub window_end: Timestamp,
+    pub status: String,
+    pub rows: u64,
+    pub started_at: Timestamp,
+    pub finished_at: Option<Timestamp>,
+}
+
+/// Keyset position in the export list: newest window first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportCursor {
+    pub window_start: Timestamp,
+    pub integration_id: IntegrationId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Consent {
+    pub org: OrgId,
+    pub target_kind: ConsentTarget,
+    pub target_id: ulid::Ulid,
+    pub data_categories: Vec<DataCategory>,
+    pub consented_at: Timestamp,
+    pub consented_by: String,
+}
+
+/// What a consent target is, as its table says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsentTargetFacts {
+    /// Owned by no organization, so a consent can matter.
+    pub platform_level: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateOutcome {
+    Created,
+    /// The idempotency key was used before with the same request: nothing was written.
+    Replayed(IntegrationId),
+}
+
+/// What the management API reads and writes beyond [`IntegrationRepo`]: scope resolution from
+/// the rows, tenant-visible lists, audited writes, destination status, the logging policies
+/// and the plugin consents.
+pub trait IntegrationAdminRepo: Send + Sync {
+    /// The scope `r` names with the organization and team the rows say it belongs to; `None`
+    /// when the row does not exist (or is deleted).
+    fn resolve_scope(
+        &self,
+        r: ScopeRef,
+    ) -> BoxFuture<'_, Result<Option<IntegrationScope>, RepoError>>;
+
+    /// Up to `limit` destinations after `after`, by id, within `visible`.
+    fn page<'a>(
+        &'a self,
+        visible: &'a Visibility,
+        after: Option<IntegrationId>,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<IntegrationRecord>, RepoError>>;
+
+    /// Stores the destination with its cursor and the audit record in one transaction. With
+    /// `idem`, the key's record is taken in the same transaction: a key already used with the
+    /// same request answers `Replayed`, with another request `IdempotencyMismatch`.
+    fn create_audited<'a>(
+        &'a self,
+        audit: &'a AuditEntry,
+        rec: &'a IntegrationRecord,
+        idem: Option<&'a IdempotencyKey>,
+    ) -> BoxFuture<'a, Result<CreateOutcome, RepoError>>;
+
+    fn update_audited<'a>(
+        &'a self,
+        audit: &'a AuditEntry,
+        rec: &'a IntegrationRecord,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    fn delete_audited<'a>(
+        &'a self,
+        audit: &'a AuditEntry,
+        rec: &'a IntegrationRecord,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    /// Sets the administrator's intent (`paused` or `active`) and bumps the version.
+    fn set_enabled_audited<'a>(
+        &'a self,
+        audit: &'a AuditEntry,
+        rec: &'a IntegrationRecord,
+        enabled: bool,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    /// Records an audited action that changed nothing in this repository's tables.
+    fn record_audit<'a>(
+        &'a self,
+        audit: &'a AuditEntry,
+        action: &'static str,
+        rec: &'a IntegrationRecord,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    fn status(
+        &self,
+        id: IntegrationId,
+    ) -> BoxFuture<'_, Result<Option<IntegrationStatus>, RepoError>>;
+
+    /// Export runs of destinations within `visible`, newest window first.
+    fn export_runs<'a>(
+        &'a self,
+        visible: &'a Visibility,
+        after: Option<ExportCursor>,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<(ExportRun, IntegrationScope)>, RepoError>>;
+
+    fn policy_owner(&self, r: PolicyRef)
+    -> BoxFuture<'_, Result<Option<PolicyOwner>, RepoError>>;
+
+    /// `None` when the row is missing, `Some(None)` when it has no policy of its own.
+    fn policy(
+        &self,
+        r: PolicyRef,
+    ) -> BoxFuture<'_, Result<Option<Option<LoggingPolicy>>, RepoError>>;
+
+    /// Stores (or with `None` clears) the policy and bumps the organization's configuration
+    /// revision in one transaction with the audit record. A key's policy lives on its lineage
+    /// root.
+    fn put_policy_audited<'a>(
+        &'a self,
+        audit: &'a AuditEntry,
+        r: PolicyRef,
+        owner: PolicyOwner,
+        policy: Option<&'a LoggingPolicy>,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    fn consents<'a>(
+        &'a self,
+        visible: &'a Visibility,
+    ) -> BoxFuture<'a, Result<Vec<Consent>, RepoError>>;
+
+    fn consent_target(
+        &self,
+        kind: ConsentTarget,
+        id: ulid::Ulid,
+    ) -> BoxFuture<'_, Result<Option<ConsentTargetFacts>, RepoError>>;
+
+    fn put_consent_audited<'a>(
+        &'a self,
+        audit: &'a AuditEntry,
+        consent: &'a Consent,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
+
+    fn delete_consent_audited<'a>(
+        &'a self,
+        audit: &'a AuditEntry,
+        org: OrgId,
+        kind: ConsentTarget,
+        id: ulid::Ulid,
+    ) -> BoxFuture<'a, Result<(), RepoError>>;
 }

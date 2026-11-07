@@ -12,6 +12,7 @@ use litellm_domain::ids::{
     CredentialId, DeploymentId, GrantId, InstanceId, ModelGroupId, OrgId, ProjectId, TagId, TeamId,
     UserId,
 };
+use litellm_domain::integrations::policy::LoggingPolicy;
 use litellm_domain::limits::LimitPolicy;
 use litellm_domain::router::policy::{DeploymentParams, Endpoint, RoutingPolicy};
 use rust_decimal::Decimal;
@@ -131,6 +132,8 @@ pub struct OrgRow {
     pub end_user_cap: u32,
     /// Policy of auto-created end users.
     pub end_user_default_policy: Option<LimitPolicy>,
+    /// The organization's logging policy (§8.19.8); `None` leaves the defaults.
+    pub logging_policy: Option<LoggingPolicy>,
     /// The platform system organization (D30).
     pub is_system: bool,
 }
@@ -154,6 +157,8 @@ pub struct TeamRow {
     pub priority_class: Option<String>,
     /// Share of the PTU capacity one request may estimate, in (0, 1].
     pub ptu_share: Option<Decimal>,
+    /// The team's logging policy (§8.19.8); `None` adds nothing to the organization's.
+    pub logging_policy: Option<LoggingPolicy>,
     /// The organization's `org-system` team (D30).
     pub is_system: bool,
 }

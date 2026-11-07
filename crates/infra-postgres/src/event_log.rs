@@ -409,6 +409,10 @@ impl PgEventLog {
                     "SELECT seq, event_id, kind, org_id, team_id, key_id, metadata FROM event_log
                       WHERE org_id = $5 AND team_id = $6 AND seq > $1 AND seq <= $2
                         AND (cardinality($3::text[]) = 0 OR kind = ANY($3))
+                        AND NOT EXISTS (
+                          SELECT 1 FROM integrations k
+                           WHERE k.scope = 'key' AND k.key_id = event_log.key_id
+                             AND k.suppress_inherited AND k.status = 'active')
                       ORDER BY seq LIMIT $4",
                     after,
                     up_to,
