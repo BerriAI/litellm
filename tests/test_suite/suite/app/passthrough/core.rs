@@ -480,11 +480,12 @@ async fn client_disconnect_mid_stream_settles_partial_and_drops_upstream() {
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 4096];
-            let _ = socket.read(&mut buf).await;
+            let received = socket.read(&mut buf).await.unwrap();
+            assert!(received > 0);
             let head = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n";
             socket.write_all(head.as_bytes()).await.unwrap();
             while matches!(socket.read(&mut buf).await, Ok(n) if n > 0) {}
-            let _ = closed_tx.send(());
+            closed_tx.send(()).unwrap();
         });
         let mut d = draft("/pt/stream", &format!("http://127.0.0.1:{port}"));
         d.cost_per_request = dec("0.5");

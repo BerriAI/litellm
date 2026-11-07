@@ -705,7 +705,7 @@ async fn cancelled_partial_lines_settle_authoritative() {
 #[serial_test::serial(pg_heavy)]
 async fn line_model_without_grant_is_403() {
     bounded(async {
-        let mut b = batches_world("batch_no_grant", hard("100"), None).await;
+        let b = batches_world("batch_no_grant", hard("100"), None).await;
         let owner = b.w.owner().await;
         let stranger =
             b.w.rig

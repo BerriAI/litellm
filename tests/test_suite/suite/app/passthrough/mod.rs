@@ -53,7 +53,6 @@ pub(crate) const CLIENT_KEY: &str = "client-presented-key";
 
 #[derive(Clone)]
 pub(crate) struct Seen {
-    pub(crate) method: String,
     pub(crate) target: String,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Vec<u8>,
@@ -105,7 +104,6 @@ async fn record(State(state): State<Arc<CaptureState>>, req: Request) -> Respons
         .await
         .unwrap_or_default();
     let seen = Seen {
-        method: parts.method.to_string(),
         target: parts
             .uri
             .path_and_query()
@@ -148,7 +146,7 @@ impl Capture {
             .fallback(record)
             .with_state(Arc::clone(&state));
         let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            axum::serve(listener, app).await.unwrap();
         });
         Capture { addr, state, task }
     }
