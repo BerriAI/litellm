@@ -1199,6 +1199,7 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
                 "attempt": 0,
                 "fallback": false,
             })),
+            payload: None,
         }
     }
 }

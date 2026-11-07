@@ -243,6 +243,9 @@ pub struct EventMeta {
 }
 
 /// One operation's settlement event with the metered usage and its priced cost.
+    /// The sealed body of the event, written in the settlement transaction and referenced by
+    /// the event's outbox row.
+    pub payload: Option<crate::event_payloads::SealedPayload>,
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettleItem {
     pub op: OperationId,

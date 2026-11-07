@@ -35,6 +35,7 @@ use crate::cache::{
 use crate::config::SnapshotHandle;
 use crate::error::AppError;
 use crate::identity::api_auth::ApiAuthentication;
+use crate::integrations::CallContent;
 use crate::plugins::PluginBinding;
 use crate::router::Router;
 
@@ -217,6 +218,7 @@ pub struct PipelineServices<A: ApiAuthentication> {
     pub rng: Arc<dyn RandomDraw>,
     pub capabilities: Arc<dyn CapabilitySource>,
     pub credentials: Arc<dyn CredentialResolver>,
+    pub content: Arc<dyn CallContent>,
     pub cfg: InferenceConfig,
     /// Where the tasks that outlive a request run (the settlement of a stream, a call whose client
     /// left), so that shutdown can wait for them.
