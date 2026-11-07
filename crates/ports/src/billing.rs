@@ -443,6 +443,15 @@ pub struct Settled {
     pub items: Vec<SettledItem>,
 }
 
+/// The result of one turn boundary of a realtime session: the settlement of the turn that ended
+/// (nothing for the first turn), and the next turn admitted and dispatched under one lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArmedTurn {
+    pub settled: Settled,
+    pub admitted: Admitted,
+    pub dispatched: Dispatched,
+}
+
 /// A charge accrued without admission (storage accrual, §8.7.1 `Accrue`): the operation is
 /// created settled as `ContractEstimated`, idempotent on `spec.key`; the budget accounts take
 /// the amount without a hard-budget check.
@@ -511,6 +520,18 @@ pub trait BillingRepo: Send + Sync {
         &self,
         b: SettlementBatch,
     ) -> impl Future<Output = Result<Settled, BillingError>> + Send;
+
+    /// One transaction: settles `settlement` (turn N; an empty batch for the first turn), admits
+    /// `next` and dispatches its operations under one new lease of `owner`. Any step failing rolls
+    /// all of them back, so a turn is never settled without its successor armed (§8.18.5.2). A
+    /// settlement failure is `AdmitError::Billing` (or `Persistence`), a refused admission its own
+    /// `AdmitError`.
+    fn settle_and_arm(
+        &self,
+        settlement: SettlementBatch,
+        next: AdmissionBatch,
+        owner: InstanceId,
+    ) -> impl Future<Output = Result<ArmedTurn, AdmitError>> + Send;
 
     /// Raises a reserved or dispatched operation's bound to `new_bound` (same price version),
     /// reserving only the increase on the accounts already holding it; when an account cannot

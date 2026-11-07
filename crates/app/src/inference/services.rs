@@ -28,7 +28,7 @@ use tokio_util::task::TaskTracker;
 
 use super::InferenceConfig;
 use crate::admission::{
-    AdmissionFailure, AdmissionService, AdmissionShape, CallPlan, SettleError, Ticket,
+    AdmissionFailure, AdmissionService, AdmissionShape, CallPlan, NotArmed, SettleError, Ticket,
 };
 use crate::auth::Principal;
 use crate::cache::{
@@ -107,6 +107,23 @@ pub trait CallAdmission: Send + Sync {
     ) -> BoxFuture<'a, Result<ManagedId, AdmissionFailure>>;
 
     fn abandon(&self, t: Ticket) -> BoxFuture<'_, ()>;
+
+    fn arm<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+    ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>>;
+
+    fn settle_and_arm<'a>(
+        &'a self,
+        p: &'a Principal,
+        prev: Ticket,
+        items: Vec<SettleItem>,
+        shape: AdmissionShape,
+        next: CallPlan,
+        actual_tokens: u64,
+    ) -> BoxFuture<'a, Result<Ticket, Box<NotArmed>>>;
 }
 
 impl<B, L, E, C, G> CallAdmission for AdmissionService<B, L, E, C, G>
@@ -179,6 +196,35 @@ where
 
     fn abandon(&self, t: Ticket) -> BoxFuture<'_, ()> {
         Box::pin(AdmissionService::abandon(self, t))
+    }
+
+    fn arm<'a>(
+        &'a self,
+        p: &'a Principal,
+        shape: AdmissionShape,
+        plan: CallPlan,
+    ) -> BoxFuture<'a, Result<Ticket, AdmissionFailure>> {
+        Box::pin(AdmissionService::arm(self, p, shape, plan))
+    }
+
+    fn settle_and_arm<'a>(
+        &'a self,
+        p: &'a Principal,
+        prev: Ticket,
+        items: Vec<SettleItem>,
+        shape: AdmissionShape,
+        next: CallPlan,
+        actual_tokens: u64,
+    ) -> BoxFuture<'a, Result<Ticket, Box<NotArmed>>> {
+        Box::pin(AdmissionService::settle_and_arm(
+            self,
+            p,
+            prev,
+            items,
+            shape,
+            next,
+            actual_tokens,
+        ))
     }
 }
 

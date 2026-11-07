@@ -52,6 +52,7 @@ pub mod router;
 pub mod scope;
 pub mod secret_ref;
 mod serde_pairs;
+pub mod session;
 pub mod state;
 pub mod usage;
 

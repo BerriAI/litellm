@@ -196,6 +196,29 @@ pub(super) async fn settle(
     b: SettlementBatch,
     n: &mut Statements,
 ) -> Result<Settled, BillingError> {
+    let prepared = prepare(b)?;
+    transact(
+        pool,
+        idgen,
+        prepared.lease,
+        prepared.items,
+        &prepared.effects,
+        n,
+    )
+    .await
+}
+
+/// A settlement batch that passed its checks, ready to run inside a transaction.
+pub(super) struct Prepared {
+    lease: Option<Lease>,
+    items: Vec<Item>,
+    effects: Vec<SettleEffect>,
+}
+
+/// The checks of `settle` before any statement: only settlement events, effects naming
+/// operations of the batch, a job's end carrying its finish effect; the `release` operations
+/// become `AbortBeforeDispatch` items.
+pub(super) fn prepare(b: SettlementBatch) -> Result<Prepared, BillingError> {
     if b.effects.iter().any(|effect| match effect {
         SettleEffect::SaveResponse { op, .. }
         | SettleEffect::ActivateResource { op, .. }
@@ -241,7 +264,45 @@ pub(super) async fn settle(
         event: BillingEvent::AbortBeforeDispatch,
         payload: Payload::Bare,
     }));
-    transact(pool, idgen, b.lease, items, &b.effects, n).await
+    Ok(Prepared {
+        lease: b.lease,
+        items,
+        effects: b.effects,
+    })
+}
+
+/// The settlement of `prepared` inside the open transaction `tx`, the first half of a
+/// settle-and-arm; nothing to settle runs no statement.
+pub(super) async fn settle_in(
+    tx: &mut Transaction<'static, Postgres>,
+    idgen: &dyn IdGen,
+    prepared: Prepared,
+    n: &mut Statements,
+) -> Result<Settled, BillingError> {
+    if prepared.items.is_empty() {
+        return Ok(Settled { items: Vec::new() });
+    }
+    let ids = operation_ids(&prepared.items)?;
+    let presented = prepared.lease.map_or(0, |lease| lease.generation);
+    decide_and_write(
+        tx,
+        idgen,
+        presented,
+        prepared.items,
+        &ids,
+        &prepared.effects,
+        n,
+    )
+    .await
+}
+
+/// The operation ids of `items`, which must not repeat.
+fn operation_ids(items: &[Item]) -> Result<Vec<Uuid>, BillingError> {
+    let ids: Vec<Uuid> = items.iter().map(|item| to_uuid(item.op.ulid())).collect();
+    if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
+        return Err(BillingError::InvalidBatch("operation listed twice"));
+    }
+    Ok(ids)
 }
 
 fn metered(item: SettleItem) -> Item {
@@ -270,10 +331,7 @@ pub(super) async fn transact(
     if items.is_empty() {
         return Ok(Settled { items: Vec::new() });
     }
-    let ids: Vec<Uuid> = items.iter().map(|item| to_uuid(item.op.ulid())).collect();
-    if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
-        return Err(BillingError::InvalidBatch("operation listed twice"));
-    }
+    let ids = operation_ids(&items)?;
     let presented = lease.map_or(0, |lease| lease.generation);
     n.sent();
     let mut tx = pool.begin().await.map_err(persistence)?;

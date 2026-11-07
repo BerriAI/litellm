@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE billing_operations SET lease_until = now() - interval '1 minute'\n              WHERE request_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1c7084e90695fd48c0a7fb679beb5ec5c5084f511c7dcb57745cdac71517addc"
+}
