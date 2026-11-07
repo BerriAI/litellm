@@ -168,7 +168,7 @@ impl FilesEndpoint {
     }
 }
 
-fn gateway_fault(class: UpstreamErrorClass) -> UpstreamError {
+pub(crate) fn gateway_fault(class: UpstreamErrorClass) -> UpstreamError {
     UpstreamError {
         class,
         status: None,
@@ -178,7 +178,7 @@ fn gateway_fault(class: UpstreamErrorClass) -> UpstreamError {
     }
 }
 
-fn base_url(row: &DeploymentRow) -> Result<url::Url, UpstreamError> {
+pub(crate) fn base_url(row: &DeploymentRow) -> Result<url::Url, UpstreamError> {
     match &row.endpoint {
         litellm_domain::router::policy::Endpoint::Url { base_url } => Ok(base_url.clone()),
         litellm_domain::router::policy::Endpoint::K8sService(service) => service
@@ -187,7 +187,7 @@ fn base_url(row: &DeploymentRow) -> Result<url::Url, UpstreamError> {
     }
 }
 
-fn view_of<'a>(row: &'a DeploymentRow, base: &'a url::Url) -> DeploymentView<'a> {
+pub(crate) fn view_of<'a>(row: &'a DeploymentRow, base: &'a url::Url) -> DeploymentView<'a> {
     DeploymentView {
         row,
         captured_model: None,

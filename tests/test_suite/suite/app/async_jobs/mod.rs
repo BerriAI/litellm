@@ -5,6 +5,7 @@
 //! `StubJobs`. It answers what the case scripts and imitates no provider's bytes. Admission, the
 //! hand-off, the poller, fencing, settlement, sealing and ownership run for real.
 
+mod batches;
 mod poller;
 mod service;
 
@@ -239,10 +240,18 @@ pub(super) async fn world(case: &str) -> World {
         soft_limit: None,
         period: BudgetPeriod::Month,
     };
+    world_limited(case, budget, None).await
+}
+
+pub(super) async fn world_limited(
+    case: &str,
+    budget: Budget,
+    rate: Option<litellm_domain::limits::RateLimits>,
+) -> World {
     let mut rig = Rig::open_full(
         case,
         Setup {
-            key_policy: Some(policy(Some(budget), None)),
+            key_policy: Some(policy(Some(budget), rate)),
             ..Setup::default()
         },
         false,
@@ -337,6 +346,7 @@ impl World {
             },
             completion_window: Duration::from_secs(24 * 3600),
             metadata: json!({}),
+            effects: Vec::new(),
         }
     }
 

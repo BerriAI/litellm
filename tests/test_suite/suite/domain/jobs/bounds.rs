@@ -245,3 +245,27 @@ fn bounds_are_summed_per_endpoint_and_group() {
     assert_eq!((embed_a.line_count, embed_a.output_tokens), (1, 0));
     assert!(result.iter().all(|g| g.computed_with == "trusted:test"));
 }
+
+fn group_bound(group: ModelGroupId, input: u64) -> litellm_domain::jobs::bounds::GroupBound {
+    litellm_domain::jobs::bounds::GroupBound {
+        endpoint: BatchEndpoint::ChatCompletions,
+        model_group: group,
+        line_count: 2,
+        input_tokens: input,
+        output_tokens: 7,
+        image_units: 0,
+        computed_with: "test".to_owned(),
+    }
+}
+
+#[test]
+fn bounds_digest_ignores_order_and_follows_every_quantity() {
+    use litellm_domain::jobs::bounds::bounds_digest;
+    let (a, b) = (ModelGroupId::new(Ulid::new()), ModelGroupId::new(Ulid::new()));
+    let rows = [group_bound(a, 10), group_bound(b, 20)];
+    let reversed = [group_bound(b, 20), group_bound(a, 10)];
+    assert_eq!(bounds_digest(&rows), bounds_digest(&reversed));
+    let changed = [group_bound(a, 10), group_bound(b, 21)];
+    assert_ne!(bounds_digest(&rows), bounds_digest(&changed));
+    assert_ne!(bounds_digest(&rows), bounds_digest(&rows[..1]));
+}

@@ -156,6 +156,19 @@ pub fn entity_scopes(
     scopes
 }
 
+/// The scopes that cap the tokens queued in batches, with the cap of each: the key and the team
+/// whose own policy sets `enqueued_tokens` (design §8.18.6.4).
+pub fn enqueued_quotas(p: &PrincipalFacts) -> Vec<(LimitScope, u64)> {
+    p.key
+        .iter()
+        .chain(std::iter::once(&p.team))
+        .filter_map(|entity| {
+            let cap = entity.policy.as_ref()?.rate?.enqueued_tokens?;
+            Some((entity.scope.clone(), cap))
+        })
+        .collect()
+}
+
 /// Intersection of every restricting layer's set; `None` = unrestricted.
 pub fn allowed_models(p: &PrincipalFacts) -> Option<BTreeSet<ModelGroupId>> {
     p.entities()

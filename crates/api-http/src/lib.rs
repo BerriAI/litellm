@@ -8,6 +8,7 @@ pub mod error;
 pub mod files;
 pub mod inbound;
 pub mod inference;
+pub mod jobs;
 pub mod ops;
 pub mod passthrough;
 mod resources;

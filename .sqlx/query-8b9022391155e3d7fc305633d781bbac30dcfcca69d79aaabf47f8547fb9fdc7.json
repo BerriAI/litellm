@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO enqueued_token_reservations (operation_id, scope_kind, scope_id, tokens)\n             VALUES ($1, $2, $3, $4)\n             ON CONFLICT (operation_id, scope_kind, scope_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8b9022391155e3d7fc305633d781bbac30dcfcca69d79aaabf47f8547fb9fdc7"
+}

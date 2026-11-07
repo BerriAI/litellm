@@ -212,6 +212,7 @@ pub fn router<A: ApiAuthentication + 'static>(
         .route(EVENT_LOGGING_PATH, post(event_logging::<A>))
         .merge(crate::responses::routes::<A>())
         .merge(crate::files::routes::<A>())
+        .merge(crate::jobs::routes::<A>())
         .merge(crate::resources::routes::<A>())
         .merge(inference_health::<A>())
         .with_state(Arc::clone(&http))

@@ -1,6 +1,7 @@
 //! Leader-elected background jobs (design §8.16).
 
 pub mod async_jobs;
+pub mod batches;
 pub mod poll;
 mod scheduler;
 

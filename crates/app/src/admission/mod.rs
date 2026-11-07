@@ -198,7 +198,7 @@ impl RateLimitRejection {
             LimitKind::Requests => "requests",
             LimitKind::Tokens => "tokens",
             LimitKind::Concurrency => "concurrency",
-            LimitKind::DailyTokens => "daily_tokens",
+            LimitKind::DailyTokens => "tokens",
             LimitKind::PriorityShare => "priority_share",
             LimitKind::IterationCap => "iteration_cap",
         }
@@ -267,6 +267,10 @@ pub enum AdmissionFailure {
     /// 400: the viewer may address the parent response, but it is not completed.
     #[error("previous response is not completed")]
     PreviousResponseNotCompleted,
+    /// 409: the stored bounds of the batch input file changed between the read that priced the
+    /// batch and its admission.
+    #[error("the batch input file changed")]
+    BatchInputChanged,
     /// The plan contradicts what was admitted (a caller defect).
     #[error("invalid call plan: {0}")]
     InvalidPlan(String),
@@ -302,6 +306,9 @@ impl AdmissionFailure {
             AdmissionFailure::PreviousResponseNotCompleted => {
                 Some(DomainError::PreviousResponseNotCompleted)
             }
+            AdmissionFailure::BatchInputChanged => Some(DomainError::InvalidRequest {
+                reason: self.to_string(),
+            }),
             AdmissionFailure::BacklogBlocked(_)
             | AdmissionFailure::ConcurrencyUnavailable
             | AdmissionFailure::RateLimiterUnavailable
@@ -352,6 +359,7 @@ impl AdmissionFailure {
             AdmissionFailure::Unboundable(_) => "cost_unbounded",
             AdmissionFailure::PreviousResponseNotFound => "previous_response_not_found",
             AdmissionFailure::PreviousResponseNotCompleted => "previous_response_not_completed",
+            AdmissionFailure::BatchInputChanged => "batch_input_changed",
             AdmissionFailure::InvalidPlan(_) => "invalid_plan",
         }
     }
@@ -370,11 +378,33 @@ impl AdmissionFailure {
             AdmitError::Effect(EffectError::ParentNotCompleted) => {
                 AdmissionFailure::PreviousResponseNotCompleted
             }
+            AdmitError::Effect(EffectError::BatchInputChanged) => AdmissionFailure::BatchInputChanged,
+            AdmitError::Effect(EffectError::EnqueuedExceeded { scope, cap }) => {
+                AdmissionFailure::enqueued_exceeded(&scope, cap)
+            }
             AdmitError::Fenced | AdmitError::RootMissing | AdmitError::InvalidBatch(_) => {
                 AdmissionFailure::InvalidPlan(e.to_string())
             }
             AdmitError::Billing(e) => AdmissionFailure::from(e),
         }
+    }
+
+    /// The 429 of a batch that would take `scope` over its cap of queued tokens: no window frees
+    /// room, only a batch that ends does, so there is no retry time.
+    fn enqueued_exceeded(scope: &LimitScope, cap: u64) -> AdmissionFailure {
+        let scope = LimitScope::owner(
+            ScopeKind::EnqueuedTokens,
+            format!("{}:{}", scope.kind, scope.id),
+        );
+        AdmissionFailure::RateLimited(Box::new(RateLimitRejection {
+            message: format!("Batch enqueued token limit exceeded for {scope}. Limit: {cap}"),
+            headers: RateLimitHeaders::default(),
+            kind: LimitKind::Tokens,
+            retry_after: None,
+            reset_at: None,
+            limit_is_zero: cap == 0,
+            scope,
+        }))
     }
 }
 

@@ -105,6 +105,24 @@ pub enum AdmitEffect {
     /// resource is identified while it is still being produced (design §8.15) and recovery finds
     /// the row of an operation whose executor was lost (§8.18.4.1). Idempotent.
     BindResponse { id: ResponseId },
+    /// Checks that the stored input bounds of the batch file `file` still are the ones the batch
+    /// was priced from (`expected`, `bounds_digest`), so that a file replaced between the read
+    /// and the admission cannot be run on a bound it does not have (design §8.18.6.4).
+    VerifyBatchBounds { file: ManagedId, expected: String },
+    /// Reserves `tokens` of the batch operation against each quota in the same transaction: the
+    /// open reservations of a scope, with this one, must stay within its cap. A replayed admission
+    /// finds its reservation and takes no second one.
+    ReserveEnqueued {
+        quotas: Vec<EnqueuedQuota>,
+        tokens: u64,
+    },
+}
+
+/// A scope (a key or a team) and the tokens it may have queued in batches at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnqueuedQuota {
+    pub scope: LimitScope,
+    pub cap: u64,
 }
 
 /// The parent response as the admission transaction found it under its lock.
@@ -123,17 +141,25 @@ pub enum AdmitEffectResult {
         inserted: bool,
     },
     Bound,
+    BoundsVerified,
+    EnqueuedReserved,
 }
 
 /// Why an [`AdmitEffect`] refused the admission. Every cause of `ParentNotFound` reads the same
 /// to the caller (missing, foreign, deleted, expired): the existence of a response never leaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EffectError {
     #[error("previous response not found")]
     ParentNotFound,
     /// The viewer may address the parent, but it is not a completed response.
     #[error("previous response is not completed")]
     ParentNotCompleted,
+    /// The stored bounds of the batch file are not the ones the batch was priced from.
+    #[error("the batch input changed")]
+    BatchInputChanged,
+    /// The batch would take `scope` over its cap of queued tokens.
+    #[error("enqueued token limit exceeded for {scope}")]
+    EnqueuedExceeded { scope: LimitScope, cap: u64 },
 }
 
 /// A write the settlement transaction makes together with the operations' transitions (design
@@ -178,6 +204,9 @@ pub enum SettleEffect {
         poll_generation: u64,
         cause: Suspension,
     },
+    /// Releases the tokens `op` reserved against the queued-token quotas. Idempotent: an operation
+    /// without a reservation, or one already released, changes nothing.
+    ReleaseEnqueued { op: OperationId },
 }
 
 /// Why a job that was still being polled stops settling by itself.

@@ -313,6 +313,13 @@ fn admission_rows() -> Vec<Row> {
             "previous_response_not_completed",
         ),
         row(
+            AdmissionFailure::BatchInputChanged,
+            409,
+            "batch_input_changed",
+            "conflict",
+            "invalid_request_error",
+        ),
+        row(
             AdmissionFailure::InvalidPlan("op 3 has no parent".to_owned()),
             500,
             "invalid_plan",
@@ -713,6 +720,7 @@ fn variants_are_enumerated(e: &AppError) {
             | AdmissionFailure::Unboundable(_)
             | AdmissionFailure::PreviousResponseNotFound
             | AdmissionFailure::PreviousResponseNotCompleted
+            | AdmissionFailure::BatchInputChanged
             | AdmissionFailure::InvalidPlan(_) => {}
         },
         AppError::Routing(r) => match r {
