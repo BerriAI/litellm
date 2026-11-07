@@ -494,6 +494,7 @@ fn content_truncated_at_max_bytes_and_excluded_fields_removed() {
     }
     let kept = |part: &Value| part["text"].as_str().unwrap().len();
     assert!(kept(&content.messages) + kept(&content.response) <= 200);
+    assert!(kept(&content.messages) >= 100, "the request keeps its half");
     assert!(
         kept(&content.response) >= 100,
         "the response keeps its half"
