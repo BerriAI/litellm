@@ -15,6 +15,7 @@ mod admit;
 mod archive;
 mod async_jobs;
 mod effects;
+mod enqueued;
 mod lease;
 mod ptu;
 mod settle;
@@ -272,15 +273,18 @@ impl BillingRepo for PgBillingRepo {
             event,
             payload: Payload::Expiry,
         };
-        let effect = SettleEffect::SuspendAsyncJob {
-            op,
-            job,
-            poll_generation,
-            cause,
-        };
+        let effects = [
+            SettleEffect::SuspendAsyncJob {
+                op,
+                job,
+                poll_generation,
+                cause,
+            },
+            SettleEffect::ReleaseEnqueued { op },
+        ];
         let span = txn_span!("billing.suspend_job_txn");
         let mut n = Statements::default();
-        let result = settle::transact(&self.jobs, &*self.ids, None, vec![item], &[effect], &mut n)
+        let result = settle::transact(&self.jobs, &*self.ids, None, vec![item], &effects, &mut n)
             .instrument(span.clone())
             .await
             .map(drop);
@@ -926,7 +930,8 @@ fn owner_entity_id(account: &AccountKey) -> Result<Option<Uuid>, BillingError> {
         | ScopeKind::ModelGroup
         | ScopeKind::AgentSession
         | ScopeKind::McpServer
-        | ScopeKind::ShadowEvalJob => Ok(None),
+        | ScopeKind::ShadowEvalJob
+        | ScopeKind::EnqueuedTokens => Ok(None),
     }
 }
 

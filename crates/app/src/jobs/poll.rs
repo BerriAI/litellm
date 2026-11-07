@@ -412,13 +412,16 @@ impl AsyncJobPoller {
             lease: None,
             items: vec![item],
             release: Vec::new(),
-            effects: vec![SettleEffect::FinishAsyncJob {
-                op: row.operation,
-                job: row.job.clone(),
-                poll_generation: row.poll_generation,
-                provider_status: sanitize_status(label),
-                derived,
-            }],
+            effects: vec![
+                SettleEffect::FinishAsyncJob {
+                    op: row.operation,
+                    job: row.job.clone(),
+                    poll_generation: row.poll_generation,
+                    provider_status: sanitize_status(label),
+                    derived,
+                },
+                SettleEffect::ReleaseEnqueued { op: row.operation },
+            ],
         };
         match self.ledger.settle(batch).await {
             Ok(_) => {

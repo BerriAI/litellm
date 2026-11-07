@@ -12,7 +12,7 @@ use litellm_ports::billing::{
 use litellm_ports::responses::ResponseRecord;
 use sqlx::{PgPool, Postgres, Transaction};
 
-use super::{Statements, async_jobs, persistence};
+use super::{Statements, async_jobs, enqueued, persistence};
 use crate::ids::to_uuid;
 use crate::responses::{
     ParentLock, insert_queued, lock_parent, persist_terminal_in, record_conversation_in,
@@ -62,6 +62,14 @@ pub(super) async fn admit_effects(
                 .map_err(|e| AdmitError::Persistence(e.to_string()))?;
                 AdmitEffectResult::Bound
             }
+            AdmitEffect::VerifyBatchBounds { file, expected } => {
+                enqueued::verify_bounds(tx, file, expected, n).await?;
+                AdmitEffectResult::BoundsVerified
+            }
+            AdmitEffect::ReserveEnqueued { quotas, tokens } => {
+                enqueued::reserve(tx, admitted, quotas, *tokens, n).await?;
+                AdmitEffectResult::EnqueuedReserved
+            }
         };
         results.push(result);
     }
@@ -104,6 +112,7 @@ pub(super) async fn settle_effects(
             } => {
                 async_jobs::suspend_job(tx, *op, job, *poll_generation, *cause, n).await?;
             }
+            SettleEffect::ReleaseEnqueued { op } => enqueued::release(tx, *op, n).await?,
         }
     }
     Ok(())

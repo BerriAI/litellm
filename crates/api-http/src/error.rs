@@ -95,6 +95,7 @@ pub const RESERVED_CODES: &[&str] = &[
     "shutting_down",
     "previous_response_not_found",
     "previous_response_not_completed",
+    "batch_input_changed",
     "invalid_plan",
     "not_found",
     "resource_not_ready",
@@ -259,6 +260,7 @@ fn admission_status(failure: &AdmissionFailure) -> StatusCode {
         | AdmissionFailure::PtuShareExceeded(_)
         | AdmissionFailure::PreviousResponseNotCompleted => StatusCode::BAD_REQUEST,
         AdmissionFailure::PreviousResponseNotFound => StatusCode::NOT_FOUND,
+        AdmissionFailure::BatchInputChanged => StatusCode::CONFLICT,
         AdmissionFailure::BacklogBlocked(_)
         | AdmissionFailure::ConcurrencyUnavailable
         | AdmissionFailure::RateLimiterUnavailable

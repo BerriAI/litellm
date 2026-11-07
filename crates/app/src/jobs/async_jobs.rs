@@ -33,7 +33,8 @@ use litellm_ports::async_jobs::{
     AsyncJobRepo, AsyncJobRow, CancelRequest, JobStoreError, NewAsyncJob,
 };
 use litellm_ports::billing::{
-    BillingError, BillingRepo, OperationKey, SettleOutcome, Settled, SettlementBatch, Suspension,
+    AdmitEffect, BillingError, BillingRepo, OperationKey, SettleEffect, SettleOutcome, Settled,
+    SettlementBatch, Suspension,
 };
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::config::DeploymentRow;
@@ -522,6 +523,9 @@ pub struct JobAdmission {
     /// The batch's own completion window; other kinds ignore it.
     pub completion_window: Duration,
     pub metadata: Value,
+    /// Writes the admission transaction makes with the job's operation (a batch's checks of its
+    /// input and its queued-token reservation).
+    pub effects: Vec<AdmitEffect>,
 }
 
 /// A request to create a job of kind `E`.
@@ -639,7 +643,7 @@ impl AsyncJobService {
                 charge: ChargePolicy::Billable,
                 bound: admission.bound,
             }],
-            admit_effects: Vec::new(),
+            admit_effects: admission.effects,
         };
         let mut ticket = self
             .admission
@@ -732,12 +736,13 @@ impl AsyncJobService {
     /// Settles an operation whose submission did not start a job.
     async fn settle_refusal<E: JobEndpoint>(
         &self,
-        ticket: crate::admission::Ticket,
+        mut ticket: crate::admission::Ticket,
         op: OperationId,
         deployment: &DeploymentRow,
         end: CallEnd,
         pricing: &Pricing<'_>,
     ) -> Result<(), AppError> {
+        ticket.attach(SettleEffect::ReleaseEnqueued { op });
         let detail = service_detail(E::KIND, deployment, Usage::default());
         let item = settle_item_for_end(op, end, detail, pricing)
             .map_err(|_| AppError::Internal("the refused submission cannot be settled"))?;

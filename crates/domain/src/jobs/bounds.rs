@@ -278,3 +278,25 @@ impl BoundsAggregate {
             .collect()
     }
 }
+
+/// The stored bounds of one file as one canonical text, so that the bounds a batch was priced from
+/// can be compared with the stored rows again, whatever order they are read in.
+pub fn bounds_digest(bounds: &[GroupBound]) -> String {
+    let mut rows: Vec<&GroupBound> = bounds.iter().collect();
+    rows.sort_by_key(|row| (row.endpoint, row.model_group));
+    rows.iter()
+        .map(|row| {
+            format!(
+                "{}|{}|{}|{}|{}|{}|{}",
+                row.endpoint.url(),
+                row.model_group,
+                row.line_count,
+                row.input_tokens,
+                row.output_tokens,
+                row.image_units,
+                row.computed_with
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}

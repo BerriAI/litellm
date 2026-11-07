@@ -1,7 +1,7 @@
 //! Cost upper bounds for hard-budget admission (spec §6.4 "CostBound 规则"): the per-unit
 //! quantity bound, and the amount a bounded usage prices to at the non-off-peak rates.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -574,6 +574,17 @@ pub fn price_upper_bound(
     units: &Usage,
     ctx: &PricingContext,
 ) -> Result<UpperBound, Unboundable> {
+    priced_upper_bound(prices, adjustments, units, ctx).map(|(bound, _)| bound)
+}
+
+/// As [`price_upper_bound`], with the meters that were priced on the online channel because the
+/// requested batch or decisions channel has no price (`price_tier_fallback`, spec §8.18.6.4).
+pub fn priced_upper_bound(
+    prices: &Prices,
+    adjustments: &Adjustments,
+    units: &Usage,
+    ctx: &PricingContext,
+) -> Result<(UpperBound, BTreeSet<Meter>), Unboundable> {
     let breakdown = apply_peak(prices, adjustments, units, ctx)?;
     if let Some(meter) = breakdown.price_missing.iter().next() {
         return Err(Unboundable {
@@ -581,7 +592,7 @@ pub fn price_upper_bound(
             reason: "price_missing",
         });
     }
-    Ok(UpperBound {
+    let bound = UpperBound {
         amount: breakdown.total,
         units: breakdown
             .lines
@@ -589,7 +600,8 @@ pub fn price_upper_bound(
             .map(|line| (line.meter, line.quantity))
             .collect(),
         price_version: breakdown.price_version,
-    })
+    };
+    Ok((bound, breakdown.price_tier_fallback))
 }
 
 /// The unit a bound and a usage are compared in by [`exceeds`]. The meters of one upstream cap

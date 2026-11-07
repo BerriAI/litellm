@@ -199,6 +199,7 @@ pub(super) async fn settle(
     if b.effects.iter().any(|effect| match effect {
         SettleEffect::SaveResponse { op, .. }
         | SettleEffect::ActivateResource { op, .. }
+        | SettleEffect::ReleaseEnqueued { op }
         | SettleEffect::FinishAsyncJob { op, .. } => !b.items.iter().any(|item| item.op == *op),
         SettleEffect::RecordConversation(_) => false,
         SettleEffect::SuspendAsyncJob { .. } => true,

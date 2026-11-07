@@ -279,3 +279,9 @@ git grep -ho "LITELLM_[A-Z0-9_]*" -- tests xtask crates | sort | uniq -c
 |---|---|---|
 | `e2e::p4_responses_live::create_continue_openai` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_RESPONSES_MODEL` | 缺变量时 skip 并写入 `skipped.tsv`。变量齐备时用例会失败并指出 OpenAI Responses 适配器（Task 21b）与服务端装配（Task 27）尚未接线，验收行保持"实现中" |
 | `e2e::p4_responses_live::background_openai` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_RESPONSES_MODEL` | background 创建、轮询、`starting_after` 续传与 cancel 对真实 OpenAI 流字节的验收（P4 Task 9）。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时因 Task 21b、Task 27 未接线而失败，验收行保持"实现中" |
+
+## 9. P4 Task 17 登记
+
+| 用例 | 变量 | 状态 |
+|---|---|---|
+| `e2e::p4_batches_live::openai_roundtrip` | `LITELLM_TEST_OPENAI_API_KEY`、`LITELLM_TEST_OPENAI_BATCH_MODEL` | 上传 batch 输入文件、创建、轮询、读取 output file 与结算对真实 OpenAI 字节的验收。缺变量时 skip 并写入 `skipped.tsv`；变量齐备时因 Task 21c、Task 27 未接线而失败，验收行保持"实现中" |
