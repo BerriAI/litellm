@@ -135,7 +135,10 @@ impl PassthroughRepo for PgPassthroughRepo {
     ) -> BoxFuture<'a, Result<EndpointRow, PassthroughStoreError>> {
         Box::pin(async move {
             let methods: Vec<String> = if d.methods.is_empty() {
-                HttpMethod::DEFAULT.iter().map(|m| m.name().to_owned()).collect()
+                HttpMethod::DEFAULT
+                    .iter()
+                    .map(|m| m.name().to_owned())
+                    .collect()
             } else {
                 d.methods.iter().map(|m| m.name().to_owned()).collect()
             };

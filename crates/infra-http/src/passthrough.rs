@@ -7,8 +7,7 @@ use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use http::header::{HeaderName, HeaderValue};
 use litellm_ports::passthrough::{
-    FaultKind, PassthroughUpstream, UpstreamFault, UpstreamRequest, UpstreamResponse,
-    UpstreamScope,
+    FaultKind, PassthroughUpstream, UpstreamFault, UpstreamRequest, UpstreamResponse, UpstreamScope,
 };
 
 use crate::client::{ClientTimeouts, Egress, HttpClients, PoolKey, TlsProfile};
@@ -62,10 +61,7 @@ fn fault_of(error: &HttpError) -> UpstreamFault {
 }
 
 impl HttpPassthroughUpstream {
-    async fn exchange(
-        &self,
-        request: UpstreamRequest,
-    ) -> Result<UpstreamResponse, UpstreamFault> {
+    async fn exchange(&self, request: UpstreamRequest) -> Result<UpstreamResponse, UpstreamFault> {
         let UpstreamRequest {
             method,
             mut url,
@@ -79,14 +75,11 @@ impl HttpPassthroughUpstream {
         if let Some((name, value)) = &credential_query {
             url.query_pairs_mut().append_pair(name, value.expose());
         }
-        let origin =
-            PoolKey::origin_of(&url).ok_or_else(|| before_send(FaultKind::Request))?;
+        let origin = PoolKey::origin_of(&url).ok_or_else(|| before_send(FaultKind::Request))?;
         let (policy, egress) = match scope {
             UpstreamScope::Org => (
                 UrlPolicy::public_only(),
-                self.clients
-                    .org_egress(&url)
-                    .map_err(|e| fault_of(&e))?,
+                self.clients.org_egress(&url).map_err(|e| fault_of(&e))?,
             ),
             UpstreamScope::Global => (self.global_policy.clone(), Egress::Configured),
         };
@@ -101,9 +94,10 @@ impl HttpPassthroughUpstream {
             .client_with(key, policy, self.timeouts, egress)
             .map_err(|e| fault_of(&e))?;
         let mut builder = http::Request::builder()
-            .method(http::Method::from_bytes(method.name().as_bytes()).map_err(|_| {
-                before_send(FaultKind::Request)
-            })?)
+            .method(
+                http::Method::from_bytes(method.name().as_bytes())
+                    .map_err(|_| before_send(FaultKind::Request))?,
+            )
             .uri(url.as_str());
         for (name, value) in &headers.forwarded {
             let (Ok(name), Ok(value)) = (

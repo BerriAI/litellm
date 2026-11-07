@@ -6,12 +6,12 @@
 use std::io;
 use std::sync::Arc;
 
+use axum::Extension;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
-use axum::Extension;
 use futures_util::StreamExt;
 use http::{HeaderName, HeaderValue, StatusCode};
 use litellm_app::error::AppError;

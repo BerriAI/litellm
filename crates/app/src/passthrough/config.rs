@@ -25,7 +25,9 @@ pub enum ConfigError {
     Route(#[from] RouteError),
     #[error("the target is not acceptable: {0}")]
     Target(&'static str),
-    #[error("an endpoint without authentication is a gateway-wide endpoint of a platform admin that injects no credential and costs nothing")]
+    #[error(
+        "an endpoint without authentication is a gateway-wide endpoint of a platform admin that injects no credential and costs nothing"
+    )]
     AuthNone,
     #[error("an organization's endpoint requires authentication")]
     OrgEndpointNeedsAuth,
@@ -110,14 +112,18 @@ pub fn validate(draft: &EndpointDraft) -> Result<Url, ConfigError> {
         .max_cost_per_request
         .is_some_and(|max| max < draft.cost_per_request)
     {
-        return Err(ConfigError::Cost("max_cost_per_request below cost_per_request"));
+        return Err(ConfigError::Cost(
+            "max_cost_per_request below cost_per_request",
+        ));
     }
     match (draft.auth, draft.org) {
         (EndpointAuth::None, Some(_)) => return Err(ConfigError::OrgEndpointNeedsAuth),
         (EndpointAuth::None, None)
             if draft.credential.is_some()
                 || draft.cost_per_request != Decimal::ZERO
-                || draft.max_cost_per_request.is_some_and(|m| m != Decimal::ZERO) =>
+                || draft
+                    .max_cost_per_request
+                    .is_some_and(|m| m != Decimal::ZERO) =>
         {
             return Err(ConfigError::AuthNone);
         }
@@ -129,7 +135,10 @@ pub fn validate(draft: &EndpointDraft) -> Result<Url, ConfigError> {
 impl PassthroughTarget {
     /// The target of a stored endpoint. `default_body_limit` applies to an endpoint without its
     /// own.
-    pub fn from_row(row: &EndpointRow, default_body_limit: usize) -> Result<PassthroughTarget, ConfigError> {
+    pub fn from_row(
+        row: &EndpointRow,
+        default_body_limit: usize,
+    ) -> Result<PassthroughTarget, ConfigError> {
         let d = &row.draft;
         let base = validate(d)?;
         let limit = match d.body_limit_bytes {
@@ -199,7 +208,10 @@ impl PassthroughConfigService {
     ) -> Result<Vec<EndpointRow>, ConfigError> {
         check_scope(by_platform_admin, scope)?;
         let rows = self.repo.live().await?;
-        Ok(rows.into_iter().filter(|row| row.draft.org == scope).collect())
+        Ok(rows
+            .into_iter()
+            .filter(|row| row.draft.org == scope)
+            .collect())
     }
 
     /// Creates an endpoint (`existing` `None`) or replaces one at its version. An endpoint without

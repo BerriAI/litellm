@@ -19,7 +19,10 @@ fn builtin_route_wins_on_same_path_and_overlapping_method_and_warns() {
         builtin("/v1/models", &[Get], false),
         configured("/v1/models", &[Get, Post], false),
     ];
-    assert_eq!(resolve(&routes, Get, "/v1/models", false), Resolution::Builtin);
+    assert_eq!(
+        resolve(&routes, Get, "/v1/models", false),
+        Resolution::Builtin
+    );
     assert_eq!(
         resolve(&routes, Post, "/v1/models", false),
         Resolution::None,
@@ -37,8 +40,14 @@ fn builtin_route_wins_on_same_path_and_overlapping_method_and_warns() {
         configured("/v1/models", &[Post], false),
     ];
     assert!(warnings(&disjoint).is_empty());
-    assert_eq!(resolve(&disjoint, Post, "/v1/models", false), Resolution::Configured(1));
-    assert_eq!(resolve(&disjoint, Get, "/v1/models", false), Resolution::Builtin);
+    assert_eq!(
+        resolve(&disjoint, Post, "/v1/models", false),
+        Resolution::Configured(1)
+    );
+    assert_eq!(
+        resolve(&disjoint, Get, "/v1/models", false),
+        Resolution::Builtin
+    );
 }
 
 #[test]
@@ -47,9 +56,18 @@ fn configured_route_inside_builtin_wildcard_wins_unless_builtin_first() {
         builtin("/openai", &[], true),
         configured("/openai/custom", &[], false),
     ];
-    assert_eq!(resolve(&routes, Get, "/openai/custom", false), Resolution::Configured(1));
-    assert_eq!(resolve(&routes, Get, "/openai/custom", true), Resolution::Builtin);
-    assert_eq!(resolve(&routes, Get, "/openai/other", false), Resolution::Builtin);
+    assert_eq!(
+        resolve(&routes, Get, "/openai/custom", false),
+        Resolution::Configured(1)
+    );
+    assert_eq!(
+        resolve(&routes, Get, "/openai/custom", true),
+        Resolution::Builtin
+    );
+    assert_eq!(
+        resolve(&routes, Get, "/openai/other", false),
+        Resolution::Builtin
+    );
     let exact = vec![
         builtin("/openai/v1/files", &[], false),
         configured("/openai", &[], true),
@@ -59,7 +77,10 @@ fn configured_route_inside_builtin_wildcard_wins_unless_builtin_first() {
         Resolution::Builtin,
         "a broader registry route does not beat a more specific built-in route"
     );
-    assert_eq!(resolve(&exact, Get, "/openai/x", false), Resolution::Configured(1));
+    assert_eq!(
+        resolve(&exact, Get, "/openai/x", false),
+        Resolution::Configured(1)
+    );
 }
 
 #[test]
@@ -98,7 +119,10 @@ fn suffixes_cannot_leave_the_target() {
     let exact = configured("/svc", &[], false);
     assert_eq!(suffix_of(&exact, "/svc/a"), Err(RouteError::Suffix));
     for bad in ["svc", "/", "/a/../b", "/a b", "/a?b", "/a%2eb", "/{x}"] {
-        assert!(PassthroughRoute::configured(bad, &[], false).is_err(), "{bad}");
+        assert!(
+            PassthroughRoute::configured(bad, &[], false).is_err(),
+            "{bad}"
+        );
     }
 }
 
@@ -108,9 +132,15 @@ fn hot_update_removes_routes_not_in_registry() {
     let x = configured("/x", &[], false);
     let y = configured("/y", &[], false);
     let before = with_registry(&base, &[x.clone(), y.clone()]);
-    assert_eq!(resolve(&before, Get, "/x", false), Resolution::Configured(1));
+    assert_eq!(
+        resolve(&before, Get, "/x", false),
+        Resolution::Configured(1)
+    );
     let after = with_registry(&base, std::slice::from_ref(&y));
     assert_eq!(resolve(&after, Get, "/x", false), Resolution::None);
     assert_eq!(resolve(&after, Get, "/y", false), Resolution::Configured(1));
-    assert_eq!(resolve(&after, Get, "/openai/a", false), Resolution::Builtin);
+    assert_eq!(
+        resolve(&after, Get, "/openai/a", false),
+        Resolution::Builtin
+    );
 }

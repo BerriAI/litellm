@@ -190,10 +190,13 @@ pub fn resolve(
         .iter()
         .enumerate()
         .filter(|(_, r)| !r.builtin && r.matches(method, path) && !shadowed(routes, r))
-        .fold(None::<(usize, &PassthroughRoute)>, |best, (i, r)| match best {
-            Some((_, held)) if held.rank() >= r.rank() => best,
-            _ => Some((i, r)),
-        });
+        .fold(
+            None::<(usize, &PassthroughRoute)>,
+            |best, (i, r)| match best {
+                Some((_, held)) if held.rank() >= r.rank() => best,
+                _ => Some((i, r)),
+            },
+        );
     match (builtin, configured) {
         (None, None) => Resolution::None,
         (Some(_), None) => Resolution::Builtin,
@@ -221,7 +224,9 @@ pub fn with_registry(
 /// is a plain path: no empty, dot or encoded dot segment, no backslash, no control character,
 /// so appending it to the target can never leave the target's own path.
 pub fn suffix_of<'a>(route: &PassthroughRoute, path: &'a str) -> Result<&'a str, RouteError> {
-    let suffix = path.strip_prefix(route.path.as_str()).ok_or(RouteError::Suffix)?;
+    let suffix = path
+        .strip_prefix(route.path.as_str())
+        .ok_or(RouteError::Suffix)?;
     if suffix.is_empty() {
         return Ok(suffix);
     }

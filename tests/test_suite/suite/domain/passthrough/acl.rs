@@ -11,7 +11,10 @@ fn acl(allowed: Option<&[&str]>, denied: &[&str]) -> PassthroughRouteAcl {
 fn route_acl_denied_beats_allowed_and_empty_allowed_means_all() {
     assert!(permits(&acl(None, &[]), "/any"));
     assert!(permits(&acl(Some(&[]), &[]), "/any"));
-    assert!(permits(&PassthroughRouteAcl::from_columns(None, None), "/any"));
+    assert!(permits(
+        &PassthroughRouteAcl::from_columns(None, None),
+        "/any"
+    ));
     let only = acl(Some(&["/a", "/b/*"]), &[]);
     assert!(permits(&only, "/a"));
     assert!(permits(&only, "/b"));
