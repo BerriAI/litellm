@@ -1,5 +1,6 @@
 //! Integration delivery pipeline (design §8.19.3).
 
+mod admin;
 mod bisect;
 mod config;
 mod delivery;
@@ -9,7 +10,17 @@ mod retention;
 mod secret_opener;
 mod sequencer;
 
+pub use admin::{
+    AdminError, AdminServices, AdminStore, ConflictReason, Created, DLQ_PAGE_MAX, DeadLetterReplay,
+    DeadLetterView, ExportRunError, ExportRunner, IntegrationAdmin, IntegrationPatch,
+    InvalidReason, KindInfo, NewIntegration, PAGE_DEFAULT, PAGE_MAX, Page,
+};
 pub use bisect::{BisectOutcome, Probe, bisect};
+pub use litellm_ports::integration::{
+    Consent, CursorState, ExportCursor, ExportRun, IntegrationRecord, IntegrationStatus, PolicyRef,
+    ScopeRef,
+};
+pub use litellm_ports::tenancy::Actor;
 pub use config::{
     Audience, ConfigActor, ConfigValidator, ConnectionTester, IntegrationConfigError,
     SUMMARY_BODY_LIMIT, TestSendError, TestSendServices, TestSummary, TestVerdict,
@@ -22,7 +33,7 @@ pub use delivery::{
 pub use entitlement::{DEFERRED_RECHECK, EntitlementSweeper, resume_entitled};
 pub use payloads::{
     CallContent, ContentCapture, ContentPlan, ContentRecorder, LoggingPolicySource, NoContent,
-    PayloadError, PayloadStore, REDACTION_VERSION,
+    PayloadError, PayloadStore, REDACTION_VERSION, SnapshotPolicies,
 };
 pub use retention::{EventLogRetention, MAX_PURGE_BATCHES, PURGE_BATCH};
 pub use secret_opener::{CredentialRows, IntegrationSecrets, SecretOpenError, SecretOpener};

@@ -39,7 +39,7 @@ use litellm_app::inference::models::Models;
 use litellm_app::inference::{
     BoundedCache, CredentialResolver, PipelineServices, PlatformCapabilities, Tokenizers,
 };
-use litellm_app::integrations::NoContent;
+use litellm_app::integrations::{ContentRecorder, PayloadStore, SnapshotPolicies};
 use litellm_app::jobs::{
     ActiveProbe, BillingArchive, DEFAULT_AHEAD_MONTHS, DEFAULT_ARCHIVE_BATCH, IdempotencyCleanup,
     JobScheduler, KeyLifecycle, ModelDiscovery, PartitionMaintenance, PriceBackfill, ProbeServices,
@@ -85,6 +85,7 @@ use litellm_infra_postgres::schema::{SCHEMA_SHA256, SchemaError, verify_schema};
 use litellm_infra_postgres::scrape_stats::{PgJobRunStats, PgLedgerStats};
 use litellm_infra_postgres::seed::PgSeedRepo;
 use litellm_infra_postgres::snapshot::PgSnapshotSource;
+use litellm_infra_postgres::event_log::PgEventPayloads;
 use litellm_infra_postgres::team_deks::PgTeamDekRepo;
 use litellm_infra_providers_compat::adapter::CompatDeps;
 use litellm_infra_providers_compat::quirks::builtin_registry;
@@ -811,18 +812,18 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         Arc::clone(&clock),
         Arc::clone(&rng),
     ));
-    let sealer = TeamSealer::new(
+    let team_sealer = Arc::new(TeamSealer::new(
         Arc::clone(&secrets.keyring),
         PgTeamDekRepo::new(pools),
         snapshot.clone(),
         TEAM_DEK_TTL,
         TEAM_DEK_CAPACITY,
-    );
+    ));
     let cache = BoundedCache::new(
         ResponseCache::new(
             Arc::new(MemoryCache::new(cfg.cache.l1_capacity_bytes.get())),
             Arc::new(RedisCache::new(redis.clone(), keys.clone())),
-            Arc::new(sealer),
+            Arc::clone(&team_sealer),
             snapshot.clone(),
             Arc::clone(&clock),
             Arc::new(RetentionNotRecorded),
@@ -860,6 +861,16 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         fail_open = cfg.ratelimit.fail_open,
         "pipeline_services_ready"
     );
+    let content = Arc::new(ContentRecorder::new(
+        Arc::new(SnapshotPolicies::new(snapshot.clone())),
+        PayloadStore::new(
+            team_sealer,
+            PgEventPayloads::new(pools),
+            Arc::clone(&ids),
+            Arc::clone(&clock),
+        ),
+        Arc::clone(&clock),
+    ));
     let services = Arc::new(PipelineServices {
         auth: ApiAuthenticator::new(auth),
         admission: Arc::new(admission),
@@ -876,7 +887,7 @@ fn inference(parts: InferenceParts<'_>) -> Result<Inference, StartupError> {
         ids,
         rng,
         capabilities: Arc::new(capabilities),
-        content: Arc::new(NoContent),
+        content,
         credentials,
         cfg: cfg
             .inference

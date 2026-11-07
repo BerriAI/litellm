@@ -240,6 +240,11 @@ impl<R: IntegrationRepo> ConnectionTester<R> {
             .integration(rec.kind)
             .ok_or(TestSendError::NoDriver)?;
         let endpoint = endpoint_of(&rec.config).ok_or(TestSendError::EndpointMissing)?;
+        self.svc
+            .secrets
+            .authorize(&rec)
+            .await
+            .map_err(secret_failure)?;
         let secrets = self.svc.secrets.open(&rec).await.map_err(secret_failure)?;
         let egress = self
             .svc
