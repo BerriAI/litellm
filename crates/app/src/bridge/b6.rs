@@ -19,7 +19,8 @@ use super::{
     },
     b7::{
         Ev, Finish, MessagesReader, Out, Reply, ReplyCx, ResponseError, StreamFault, Streamed,
-        Tokens, Writer, drive, only_choice, reply_from_messages, respond, responses_usage,
+        Tier, Tokens, Writer, carry_tier, drive, only_choice, reply_from_messages, respond,
+        responses_usage,
     },
     data_url, from_raw, malformed, required_output_cap, to_raw,
 };
@@ -529,6 +530,10 @@ pub(super) fn responses_response(
         .usage
         .as_ref()
         .map(|tokens| responses_usage(tokens, rec));
+    let tier = reply
+        .usage
+        .as_ref()
+        .and_then(|tokens| carry_tier(tokens, Tier::openai_name, rec));
     let choice = only_choice(reply.choices, rec)?;
     let (status, incomplete) = status_of(choice.finish);
     Ok(responses::Response {
@@ -544,7 +549,9 @@ pub(super) fn responses_response(
             Some(reason) => Nullable::Value(json!({"reason": reason})),
             None => Nullable::Null,
         },
-        extra: Extra::new(),
+        extra: tier
+            .map(|name| Extra::from([("service_tier".to_owned(), json!(name))]))
+            .unwrap_or_default(),
     })
 }
 
@@ -871,6 +878,9 @@ impl ResponsesWriter {
         if let Some(tokens) = self.usage.take() {
             let usage = responses_usage(&tokens, rec);
             merge(&mut response, json!({"usage": usage}));
+            if let Some(name) = carry_tier(&tokens, Tier::openai_name, rec) {
+                merge(&mut response, json!({"service_tier": name}));
+            }
         }
         let kind = match incomplete {
             Some(reason) => {

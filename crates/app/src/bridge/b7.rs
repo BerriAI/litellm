@@ -1152,10 +1152,16 @@ pub(super) fn refuse_stream(rec: &mut Recorder, field: &str) -> Result<(), Strea
 }
 
 /// Keys the typed response does not name are reported, never dropped without a trace.
+/// Metadata of the exchange that no source protocol carries and that no client or ledger reads;
+/// the only keys a response may leave out without a Lossy record.
+const UNTRACKED_METADATA: &[&str] = &["system_fingerprint"];
+
 pub(super) fn lossy_unknown(rec: &mut Recorder, prefix: &str, extra: &Extra, allowed: &[&str]) {
     extra
         .keys()
-        .filter(|key| !allowed.contains(&key.as_str()))
+        .filter(|key| {
+            !allowed.contains(&key.as_str()) && !UNTRACKED_METADATA.contains(&key.as_str())
+        })
         .for_each(|key| rec.lossy(&format!("{prefix}.{key}")));
 }
 
@@ -1225,6 +1231,63 @@ pub(super) struct Reply {
     pub(super) usage: Option<Tokens>,
 }
 
+/// The price tier an upstream served a request on. It changes the price per token, so a bridge
+/// never drops it without a record, and an unknown tier is refused rather than billed as standard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tier {
+    Standard,
+    Priority,
+    Batch,
+    Flex,
+}
+
+impl Tier {
+    fn parse(name: &str) -> Result<Tier, BridgeError> {
+        match name {
+            "standard" | "default" => Ok(Tier::Standard),
+            "priority" => Ok(Tier::Priority),
+            "batch" => Ok(Tier::Batch),
+            "flex" => Ok(Tier::Flex),
+            _ => Err(malformed("service_tier")),
+        }
+    }
+
+    /// The name chat and Responses use; they have no batch tier.
+    pub(super) fn openai_name(self) -> Option<&'static str> {
+        match self {
+            Tier::Standard => Some("default"),
+            Tier::Priority => Some("priority"),
+            Tier::Flex => Some("flex"),
+            Tier::Batch => None,
+        }
+    }
+}
+
+fn tier_of(name: Option<&str>) -> Result<Option<Tier>, BridgeError> {
+    name.map(Tier::parse).transpose()
+}
+
+/// The tier name a source protocol carries, or a Lossy record when its vocabulary lacks the tier.
+pub(super) fn carry_tier(
+    tokens: &Tokens,
+    name: fn(Tier) -> Option<&'static str>,
+    rec: &mut Recorder,
+) -> Option<&'static str> {
+    let tier = tokens.tier?;
+    let carried = name(tier);
+    if carried.is_none() {
+        rec.lossy("service_tier");
+    }
+    carried
+}
+
+/// A source protocol with no field for the tier records that the tier was lost.
+pub(super) fn lose_tier(tokens: &Tokens, rec: &mut Recorder) {
+    if tokens.tier.is_some() {
+        rec.lossy("service_tier");
+    }
+}
+
 /// Token counts with the OpenAI convention: `input` holds every prompt token (cached, written
 /// to the cache, audio), `output` every generated token (reasoning, audio). The detail counts
 /// are subsets, so converting between protocols never changes `input + output` (§6.4).
@@ -1237,6 +1300,7 @@ pub(super) struct Tokens {
     pub(super) reasoning: u64,
     pub(super) audio_in: u64,
     pub(super) audio_out: u64,
+    pub(super) tier: Option<Tier>,
 }
 
 impl Tokens {
@@ -1299,6 +1363,7 @@ fn tokens_of_chat(usage: &chat::Usage, rec: &mut Recorder) -> Result<Tokens, Bri
         reasoning: completion.and_then(|d| d.reasoning_tokens).unwrap_or(0),
         audio_in: prompt.and_then(|d| d.audio_tokens).unwrap_or(0),
         audio_out: completion.and_then(|d| d.audio_tokens).unwrap_or(0),
+        tier: None,
     }
     .checked()
 }
@@ -1306,6 +1371,20 @@ fn tokens_of_chat(usage: &chat::Usage, rec: &mut Recorder) -> Result<Tokens, Bri
 /// `service_tier` and the cache breakdown are not token counts; every other extra key is
 /// reported.
 const MESSAGES_USAGE_NAMED: &[&str] = &["cache_creation", "service_tier"];
+
+/// The one reader of a tier held as an untyped value: a value of any other type than a string is
+/// refused, never read as "no tier".
+fn extra_tier(value: Option<&Value>) -> Result<Option<Tier>, BridgeError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) => tier_of(Some(name)),
+        Some(_) => Err(malformed("service_tier")),
+    }
+}
+
+fn messages_tier(extra: &Extra) -> Result<Option<Tier>, BridgeError> {
+    extra_tier(extra.get("service_tier"))
+}
 
 fn tokens_of_messages(usage: &messages::Usage, rec: &mut Recorder) -> Result<Tokens, BridgeError> {
     lossy_unknown(rec, "usage", &usage.extra, MESSAGES_USAGE_NAMED);
@@ -1321,6 +1400,7 @@ fn tokens_of_messages(usage: &messages::Usage, rec: &mut Recorder) -> Result<Tok
         output: usage.output_tokens.unwrap_or(0),
         cache_read: read,
         cache_write: write,
+        tier: messages_tier(&usage.extra)?,
         ..Tokens::default()
     }
     .checked()
@@ -1454,23 +1534,36 @@ fn chat_finish(reason: Option<&str>, rec: &mut Recorder) -> Finish {
     }
 }
 
+/// The tier belongs to the usage the ledger reads; with no usage to carry it, it is reported lost.
+fn with_tier(usage: Option<Tokens>, tier: Option<Tier>, rec: &mut Recorder) -> Option<Tokens> {
+    match (usage, tier) {
+        (Some(tokens), Some(tier)) => Some(Tokens {
+            tier: Some(tier),
+            ..tokens
+        }),
+        (usage, Some(_)) => {
+            rec.lossy("service_tier");
+            usage
+        }
+        (usage, None) => usage,
+    }
+}
+
 pub(super) fn reply_from_chat(
     resp: chat::Response,
     cx: &ReplyCx<'_>,
     rec: &mut Recorder,
 ) -> Result<Reply, ResponseError> {
     lossy_unknown(rec, "response", &resp.extra, &[]);
-    if resp.system_fingerprint.value().is_some() {
-        rec.lossy("system_fingerprint");
-    }
-    if resp.service_tier.value().is_some() {
-        rec.lossy("service_tier");
-    }
-    let usage = resp
-        .usage
-        .into_value()
-        .map(|usage| tokens_of_chat(&usage, rec))
-        .transpose()?;
+    let tier = tier_of(resp.service_tier.value().map(String::as_str))?;
+    let usage = with_tier(
+        resp.usage
+            .into_value()
+            .map(|usage| tokens_of_chat(&usage, rec))
+            .transpose()?,
+        tier,
+        rec,
+    );
     let choices = resp
         .choices
         .into_iter()
@@ -1600,7 +1693,9 @@ fn messages_block(
             vec![Out::Text(text.text)]
         }
         ContentBlock::Thinking(thinking) => {
-            let signature = thinking.signature.map(|s| Out::Sealed(Sealed::Signature(s)));
+            let signature = thinking
+                .signature
+                .map(|s| Out::Sealed(Sealed::Signature(s)));
             std::iter::once(Out::Thought(thinking.thinking))
                 .chain(signature)
                 .collect()
@@ -1693,6 +1788,7 @@ pub(super) fn reply_from_responses(
     rec: &mut Recorder,
 ) -> Result<Reply, ResponseError> {
     lossy_unknown(rec, "response", &resp.extra, RESPONSES_NAMED);
+    let tier = extra_tier(resp.extra.get("service_tier"))?;
     let finish = match resp.status.as_ref().map(responses::Status::as_str) {
         Some("completed") | None => None,
         Some("incomplete") => Some(responses_incomplete(&resp.incomplete_details, rec)),
@@ -1702,11 +1798,14 @@ pub(super) fn reply_from_responses(
         }
         Some(_) => return Err(malformed("status").into()),
     };
-    let usage = resp
-        .usage
-        .into_value()
-        .map(|usage| tokens_of_responses(&usage, rec))
-        .transpose()?;
+    let usage = with_tier(
+        resp.usage
+            .into_value()
+            .map(|usage| tokens_of_responses(&usage, rec))
+            .transpose()?,
+        tier,
+        rec,
+    );
     let mut parts = Vec::new();
     for item in resp.output {
         parts.extend(responses_item(item, cx, rec)?);
@@ -1972,6 +2071,7 @@ struct ChatChoiceState {
 
 pub(super) struct ChatReader {
     ids: IdRestore,
+    tier: Option<Tier>,
     started: bool,
     choices: BTreeMap<u32, ChatChoiceState>,
 }
@@ -1980,6 +2080,7 @@ impl ChatReader {
     pub(super) fn new(ids: &IdRestore) -> ChatReader {
         ChatReader {
             ids: ids.clone(),
+            tier: None,
             started: false,
             choices: BTreeMap::new(),
         }
@@ -2004,12 +2105,10 @@ impl ChatReader {
             .map(chat_thinking)
             .unwrap_or_default();
         let thought = delta.reasoning_content.unwrap_or(blocks);
-        let events = [
-            (!thought.is_empty()).then_some(Ev::Thought {
-                choice: index,
-                text: thought,
-            }),
-        ];
+        let events = [(!thought.is_empty()).then_some(Ev::Thought {
+            choice: index,
+            text: thought,
+        })];
         out.extend(events.into_iter().flatten());
         out.extend(sealed.into_iter().map(|state| Ev::Sealed {
             choice: index,
@@ -2104,12 +2203,9 @@ impl Reader for ChatReader {
             return Err(StreamFault::of_error(error));
         }
         lossy_unknown(rec, "chunk", &chunk.extra, &[]);
-        if chunk.system_fingerprint.value().is_some() {
-            rec.lossy("system_fingerprint");
-        }
-        if chunk.service_tier.value().is_some() {
-            rec.lossy("service_tier");
-        }
+        let tier = tier_of(chunk.service_tier.value().map(String::as_str))
+            .map_err(|_| StreamFault::Malformed)?;
+        self.tier = tier.or(self.tier);
         let mut out = Vec::new();
         if !self.started {
             self.started = true;
@@ -2123,7 +2219,10 @@ impl Reader for ChatReader {
         }
         if let Some(usage) = chunk.usage.into_value() {
             let tokens = tokens_of_chat(&usage, rec).map_err(|_| StreamFault::Malformed)?;
-            out.push(Ev::Usage(tokens));
+            out.push(Ev::Usage(Tokens {
+                tier: self.tier,
+                ..tokens
+            }));
         }
         Ok(out)
     }
@@ -2151,11 +2250,14 @@ struct MessagesUsage {
     output: Option<u64>,
     cache_read: Option<u64>,
     cache_write: Option<u64>,
+    tier: Option<Tier>,
 }
 
 impl MessagesUsage {
-    fn merge(&mut self, usage: &messages::Usage, rec: &mut Recorder) {
+    fn merge(&mut self, usage: &messages::Usage, rec: &mut Recorder) -> Result<(), StreamFault> {
         lossy_unknown(rec, "usage", &usage.extra, MESSAGES_USAGE_NAMED);
+        let tier = messages_tier(&usage.extra).map_err(|_| StreamFault::Malformed)?;
+        self.tier = tier.or(self.tier);
         self.input = usage.input_tokens.value().copied().or(self.input);
         self.output = usage.output_tokens.or(self.output);
         self.cache_read = usage
@@ -2168,6 +2270,7 @@ impl MessagesUsage {
             .value()
             .copied()
             .or(self.cache_write);
+        Ok(())
     }
 
     fn tokens(&self) -> Option<Tokens> {
@@ -2186,6 +2289,7 @@ impl MessagesUsage {
             output: self.output.unwrap_or(0),
             cache_read: read,
             cache_write: write,
+            tier: self.tier,
             ..Tokens::default()
         })
     }
@@ -2338,7 +2442,7 @@ impl Reader for MessagesReader {
             StreamEvent::MessageStart(start) => {
                 self.started = true;
                 if let Some(usage) = start.message.usage.value() {
-                    self.usage.merge(usage, rec);
+                    self.usage.merge(usage, rec)?;
                 }
                 Ok(vec![Ev::Start {
                     id: start.message.id,
@@ -2350,7 +2454,7 @@ impl Reader for MessagesReader {
             StreamEvent::ContentBlockStop(_) | StreamEvent::Ping(_) => Ok(Vec::new()),
             StreamEvent::MessageDelta(delta) => {
                 if let Some(usage) = &delta.usage {
-                    self.usage.merge(usage, rec);
+                    self.usage.merge(usage, rec)?;
                 }
                 if delta.delta.stop_sequence.value().is_some() {
                     rec.lossy("stop_sequence");
@@ -2555,9 +2659,11 @@ impl ResponsesReader {
             Some(usage) => {
                 let usage: responses::Usage =
                     from_value(usage, "usage").map_err(|_| StreamFault::Malformed)?;
-                Some(Ev::Usage(
-                    tokens_of_responses(&usage, rec).map_err(|_| StreamFault::Malformed)?,
-                ))
+                let tier =
+                    extra_tier(response.get("service_tier")).map_err(|_| StreamFault::Malformed)?;
+                let tokens =
+                    tokens_of_responses(&usage, rec).map_err(|_| StreamFault::Malformed)?;
+                Some(Ev::Usage(Tokens { tier, ..tokens }))
             }
             None => None,
         };
@@ -2698,6 +2804,9 @@ fn completions_response(
     rec: &mut Recorder,
 ) -> Result<completions::Response, ResponseError> {
     let usage = reply.usage.as_ref().map(|tokens| chat_usage(tokens, rec));
+    if let Some(tokens) = &reply.usage {
+        lose_tier(tokens, rec);
+    }
     let choices = reply
         .choices
         .into_iter()
@@ -2951,6 +3060,7 @@ impl Writer for CompletionsWriter {
                     })
                     .collect();
                 if let Some(tokens) = self.usage.take() {
+                    lose_tier(&tokens, rec);
                     chunks.push(self.chunk(Vec::new(), Some(chat_usage(&tokens, rec))));
                 }
                 Ok(chunks)
