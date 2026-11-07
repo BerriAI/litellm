@@ -15,6 +15,7 @@ use litellm_domain::ids::TeamId;
 use litellm_domain::integrations::EventContent;
 use litellm_domain::integrations::policy::{
     ContentMode, LoggingPolicy, RedactionRule, RequestOverride, effective_content, header_permitted,
+    merge,
 };
 use litellm_ports::clock::{Clock, IdGen};
 use litellm_ports::event_payloads::{PayloadRef, PayloadRepo, PayloadRepoError, SealedPayload};
@@ -23,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::Principal;
+use crate::config::SnapshotHandle;
 use crate::secrets::TeamSealer;
 
 /// Written into `event_payloads.redaction_version`: bumped when the redaction output changes.
@@ -384,6 +386,45 @@ impl<E: Envelope, R: TeamDekRepo, P: PayloadRepo> PayloadStore<E, R, P> {
 /// The logging policy in force for a call: the strictest of its org, team and key policies.
 pub trait LoggingPolicySource: Send + Sync {
     fn policy(&self, principal: &Principal) -> Arc<LoggingPolicy>;
+}
+
+/// Reads the policies from the configuration snapshot (organization, team) and from the
+/// principal (key). The organization's policy is the root, a team or key policy can only tighten
+/// what is above it, and a scope with no policy of its own inherits the defaults, which keep no
+/// content.
+pub struct SnapshotPolicies {
+    snapshot: SnapshotHandle,
+    defaults: Arc<LoggingPolicy>,
+}
+
+impl SnapshotPolicies {
+    pub fn new(snapshot: SnapshotHandle) -> SnapshotPolicies {
+        SnapshotPolicies {
+            snapshot,
+            defaults: Arc::new(LoggingPolicy::default()),
+        }
+    }
+}
+
+impl LoggingPolicySource for SnapshotPolicies {
+    fn policy(&self, principal: &Principal) -> Arc<LoggingPolicy> {
+        let snapshot = self.snapshot.load();
+        let org = snapshot.orgs.get(&principal.org);
+        let from_org = org.and_then(|config| config.org.logging_policy.as_ref());
+        let from_team = org
+            .and_then(|config| config.teams.iter().find(|team| team.id == principal.team))
+            .and_then(|team| team.logging_policy.as_ref());
+        let from_key = principal.key_admission.logging_policy.as_ref();
+        if from_org.is_none() && from_team.is_none() && from_key.is_none() {
+            return Arc::clone(&self.defaults);
+        }
+        let root = from_org.unwrap_or(&self.defaults);
+        let merged = [from_team, from_key]
+            .into_iter()
+            .flatten()
+            .fold(root.clone(), |parent, child| merge(&parent, child));
+        Arc::new(merged)
+    }
 }
 
 /// A call's decision to keep content: the policy and the content mode it allows.

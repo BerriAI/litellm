@@ -1444,7 +1444,15 @@ async fn opener_fixture(case: &str) -> OpenerFixture {
         let service = Arc::clone(&service);
         async move {
             service
-                .create(scope, None, name, kind, payload, &kek())
+                .create(
+                    scope,
+                    None,
+                    name,
+                    kind,
+                    payload,
+                    vec![ORIGIN.to_owned()],
+                    &kek(),
+                )
                 .await
                 .unwrap()
         }
@@ -1471,13 +1479,6 @@ async fn opener_fixture(case: &str) -> OpenerFixture {
         br#"{"values":{"token":"org-b-tok"}}"#,
     )
     .await;
-    let no_origins = create(
-        ConfigScope::Org(org_a),
-        "n",
-        secret,
-        br#"{"values":{"token":"no-origin-tok"}}"#,
-    )
-    .await;
     let api_key = create(
         ConfigScope::Global,
         "k",
@@ -1496,12 +1497,6 @@ async fn opener_fixture(case: &str) -> OpenerFixture {
         .credentials
         .into_iter()
         .chain(snapshot.orgs.into_values().flat_map(|o| o.credentials))
-        .map(|mut row| {
-            if row.id != no_origins {
-                row.allowed_origins = vec![ORIGIN.to_owned()];
-            }
-            row
-        })
         .collect();
     let manual = |id: CredentialId, user: Option<UserId>, payload: &[u8]| CredentialRow {
         id,
@@ -1515,6 +1510,15 @@ async fn opener_fixture(case: &str) -> OpenerFixture {
         version: 1,
     };
     let external = CredentialId::new(Ulid::new());
+    let no_origins = CredentialId::new(Ulid::new());
+    rows.push(CredentialRow {
+        allowed_origins: Vec::new(),
+        ..manual(
+            no_origins,
+            None,
+            br#"{"values":{"token":"no-origin-tok"}}"#,
+        )
+    });
     let personal = CredentialId::new(Ulid::new());
     rows.push(manual(
         external,
