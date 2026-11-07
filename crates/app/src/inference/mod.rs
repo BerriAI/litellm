@@ -125,6 +125,9 @@ pub trait CallEndpoint: Send + Sync + 'static {
     const BATCHED: bool = false;
     /// Whether a call generates output tokens, so that an output cap bounds it and is sent with it.
     const GENERATES: bool = true;
+    /// Whether a body that repeats an object key is refused (the media gate must see the one
+    /// document the upstream acts on).
+    const STRICT_BODY: bool = false;
 
     fn model(req: &Self::Req) -> &str;
     fn max_tokens(req: &Self::Req) -> Option<u64>;

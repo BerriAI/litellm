@@ -745,3 +745,127 @@ fn invocation_takes_model_and_stream_from_the_body_and_keeps_raw_fields() {
 fn parsed_back(body: &Value) -> Invocation {
     serde_json::from_value(body.clone()).unwrap()
 }
+
+fn duplicate_shapes() -> Vec<(String, String)> {
+    let clean = r#"{"mimeType":"image/png","data":"AAAA"}"#;
+    let pointer = r#"{"fileUri":"gs://other/x.png"}"#;
+    let mut shapes = Vec::new();
+    for (order, (first, second)) in [
+        ("clean first", (clean, pointer)),
+        ("pointer first", (pointer, clean)),
+    ] {
+        let positions = [
+            (
+                "top level",
+                format!(r#""toolConfig":{first},"toolConfig":{second}"#),
+            ),
+            (
+                "contents",
+                format!(
+                    r#""contents":[{{"role":"user","parts":[{{"text":"x","inlineData":{first},"inlineData":{second}}}]}}]"#
+                ),
+            ),
+            (
+                "messages",
+                format!(
+                    r#""messages":[{{"role":"user","content":[{{"type":"image","source":{first},"source":{second}}}]}}]"#
+                ),
+            ),
+            (
+                "extra",
+                format!(r#""futureField":{first},"futureField":{second}"#),
+            ),
+            (
+                "deep array",
+                format!(r#""safetySettings":[[[{{"k":{first},"k":{second}}}]]]"#),
+            ),
+            (
+                "repeated model",
+                format!(r#""model":"other","model":"gem","extra":{first}"#),
+            ),
+        ];
+        shapes.extend(
+            positions
+                .into_iter()
+                .map(|(position, member)| (format!("{position}, {order}"), member)),
+        );
+    }
+    shapes
+}
+
+#[tokio::test]
+#[serial_test::serial(pg_heavy)]
+async fn repeated_keys_are_refused_at_every_entry_point() {
+    bounded(async {
+        let mut rig = Rig::open("gc_duplicates", super::count_tokens::limited(1000)).await;
+        gemini_group(&mut rig, "gem").await;
+        let native = rig
+            .group("native", ModelGroupKind::Exact, quick(|_| {}))
+            .await;
+        rig.deployment(native, STUB_COUNT, closed_base(), "claude-x")
+            .await;
+        rig.publish().await;
+        let counting = CountTokens::new(rig.services());
+        let raw = |model: &str, member: &str, tail: &str| {
+            let mut inbound = rig.inbound(json!({}), &[]);
+            inbound.body = format!(r#"{{"model":"{model}",{member}{tail}}}"#).into();
+            inbound
+        };
+        for (shape, member) in duplicate_shapes() {
+            let error = rig
+                .pipeline::<GenerateContentEndpoint>()
+                .run(raw(
+                    "gem",
+                    &member,
+                    r#","contents":[{"parts":[{"text":"x"}]}]"#,
+                ))
+                .await
+                .err()
+                .expect("refused");
+            assert!(invalid(&error), "generateContent, {shape}: {error:?}");
+            let error = counting
+                .run_gemini(raw("gem", &member, ""))
+                .await
+                .unwrap_err();
+            assert!(invalid(&error), "countTokens, {shape}: {error:?}");
+            let error = counting
+                .run_token_counter(raw(
+                    "gem",
+                    &member,
+                    r#","contents":[{"parts":[{"text":"x"}]}]"#,
+                ))
+                .await
+                .unwrap_err();
+            assert!(invalid(&error), "token_counter, {shape}: {error:?}");
+            let error = counting
+                .run(raw(
+                    "native",
+                    &member,
+                    r#","messages":[{"role":"user","content":"hi"}]"#,
+                ))
+                .await
+                .unwrap_err();
+            assert!(invalid(&error), "count_tokens, {shape}: {error:?}");
+        }
+        assert_eq!(rig.stub_gemini.calls(), 0);
+        assert_eq!(rig.stub_count.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(rig.stack.operations().await, 0);
+
+        let unique = raw(
+            "gem",
+            r#""contents":[{"parts":[{"text":"x"}]}],"generationConfig":{"temperature":0.5}"#,
+            "",
+        );
+        rig.pipeline::<GenerateContentEndpoint>()
+            .run(unique)
+            .await
+            .unwrap();
+        assert_eq!(
+            rig.stub_gemini.calls(),
+            1,
+            "a body without repeated keys is served"
+        );
+        rig.close().await;
+    })
+    .await;
+}

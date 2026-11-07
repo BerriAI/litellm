@@ -262,6 +262,10 @@ impl<E: CallEndpoint, A: ApiAuthentication + 'static> CallPipeline<E, A> {
     }
 
     fn parse_body(&self, inbound: &Inbound) -> Result<(Value, RequestControls), AppError> {
+        if E::STRICT_BODY {
+            super::media_gate::unique_keys(&inbound.body)
+                .map_err(|reason| AppError::InvalidRequest { reason })?;
+        }
         let mut body: Value = serde_json::from_slice(&inbound.body)
             .map_err(|_| invalid("the request body is not valid JSON"))?;
         let object = body
