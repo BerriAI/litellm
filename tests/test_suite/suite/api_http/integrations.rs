@@ -49,8 +49,8 @@ use litellm_infra_postgres::pools::{PgPools, PoolSizes, PoolsConfig};
 use litellm_infra_secrets::KeyRing;
 use litellm_ports::config::ConfigScope;
 use litellm_ports::integration::{
-    ConfigSchemas, CursorRepo, DeliveryEntitlement, DlqEntry, DlqRepo, EventLogRepo, IntegrationRecord,
-    IntegrationRepo, RangeQuery,
+    ConfigSchemas, CursorRepo, DeliveryEntitlement, DlqEntry, DlqRepo, EventLogRepo,
+    IntegrationRecord, IntegrationRepo, RangeQuery,
 };
 use litellm_ports::secrets::{KekId, KekStore};
 use litellm_test_suite::fake_destination::{
@@ -206,7 +206,11 @@ impl DeadLetterReplay for ReplayProbe {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((integration, seq));
-        Box::pin(async { Ok(ReplayOutcome { content_expired: false }) })
+        Box::pin(async {
+            Ok(ReplayOutcome {
+                content_expired: false,
+            })
+        })
     }
 }
 
@@ -269,11 +273,7 @@ impl Site {
         let admin = IntegrationAdmin::new(
             store.clone(),
             AdminServices {
-                validator: ConfigValidator::new(
-                    schemas.clone(),
-                    egress.clone(),
-                    BTreeMap::new(),
-                ),
+                validator: ConfigValidator::new(schemas.clone(), egress.clone(), BTreeMap::new()),
                 schemas,
                 secrets: secrets.clone(),
                 entitlement: entitlement.clone(),
@@ -388,9 +388,7 @@ impl Site {
     }
 
     async fn post(&self, token: &str, path: &str, body: Value) -> (StatusCode, Value) {
-        let (status, _, body) = self
-            .call(Some(token), "POST", path, Some(body), &[])
-            .await;
+        let (status, _, body) = self.call(Some(token), "POST", path, Some(body), &[]).await;
         (status, body)
     }
 
@@ -406,7 +404,11 @@ impl Site {
 
     async fn create_org(&self, token: &str, ids: &FixtureIds, name: &str) -> IntegrationId {
         let (status, body) = self
-            .create_in(token, json!({"type": "org", "org_id": ids.org.to_string()}), name)
+            .create_in(
+                token,
+                json!({"type": "org", "org_id": ids.org.to_string()}),
+                name,
+            )
             .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         body["id"].as_str().unwrap().parse().unwrap()
@@ -629,7 +631,11 @@ async fn team_scope_requires_scoped_callbacks_feature() {
         let (status, _, _) = site
             .call(Some(ORG_A), "DELETE", &path(id, ""), None, &[])
             .await;
-        assert_eq!(status, StatusCode::NO_CONTENT, "delete never needs the license");
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "delete never needs the license"
+        );
         site.close().await;
     })
     .await;
@@ -716,7 +722,10 @@ async fn secret_values_never_appear_in_any_response_or_audit_row() {
         seen.push(patched.to_string());
 
         let audit = site.audit_text().await;
-        assert!(audit.contains("integration"), "audit rows were written: {audit}");
+        assert!(
+            audit.contains("integration"),
+            "audit rows were written: {audit}"
+        );
         for text in seen.iter().map(String::as_str).chain([audit.as_str()]) {
             for secret in [SECRET_TOKEN, SECRET_PAYLOAD] {
                 assert!(!text.contains(secret), "{secret} leaked into {text}");
@@ -808,16 +817,22 @@ async fn rewind_beyond_retention_is_409() {
             .unwrap();
         site.cursor(id, 8, "active", 0, "closed").await;
 
-        let (status, body) = site.post(ORG_A, &path(id, "/rewind"), json!({"to_seq": 2})).await;
+        let (status, body) = site
+            .post(ORG_A, &path(id, "/rewind"), json!({"to_seq": 2}))
+            .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         let (_, state) = site.get(ORG_A, &path(id, "/status")).await;
         assert_eq!(state["cursor_seq"], 8, "a refused rewind moves nothing");
 
-        let (status, body) = site.post(ORG_A, &path(id, "/rewind"), json!({"to_seq": 9})).await;
+        let (status, body) = site
+            .post(ORG_A, &path(id, "/rewind"), json!({"to_seq": 9}))
+            .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(body["error"]["field"], "to_seq");
 
-        let (status, body) = site.post(ORG_A, &path(id, "/rewind"), json!({"to_seq": 5})).await;
+        let (status, body) = site
+            .post(ORG_A, &path(id, "/rewind"), json!({"to_seq": 5}))
+            .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let (_, state) = site.get(ORG_A, &path(id, "/status")).await;
         assert_eq!(state["cursor_seq"], 5);
@@ -859,7 +874,10 @@ async fn pause_stops_claims_and_resume_continues_from_cursor() {
             .await
             .unwrap();
         assert_eq!(claimed.len(), 1);
-        assert_eq!(claimed[0].cursor_seq, 3, "delivery continues from the cursor");
+        assert_eq!(
+            claimed[0].cursor_seq, 3,
+            "delivery continues from the cursor"
+        );
         assert_eq!(site.audit_actions("integration.pause").await, 1);
         assert_eq!(site.audit_actions("integration.resume").await, 1);
         site.close().await;
@@ -1012,8 +1030,7 @@ async fn kinds_endpoint_matches_the_manifest() {
             assert_eq!(row["aliases"], json!(kind.aliases()));
             assert_eq!(
                 row["schema"],
-                ConfigSchemas::schema(&schemas, kind)
-                    .unwrap_or(Value::Null),
+                ConfigSchemas::schema(&schemas, kind).unwrap_or(Value::Null),
                 "{}",
                 kind.id()
             );
@@ -1033,7 +1050,11 @@ async fn health_services_row_is_covered_by_the_test_endpoint() {
     bounded(async {
         let site = Site::open("itg_api_health").await;
         let (status, _) = site.get(PLATFORM, "/health/services").await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "the legacy path does not exist");
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "the legacy path does not exist"
+        );
 
         let id = site
             .insert(IntegrationScope::Global, "reachable", &site.fake.endpoint())
@@ -1059,11 +1080,7 @@ async fn test_send_authorizes_the_credential_before_opening_it() {
     bounded(async {
         let site = Site::open("itg_api_authorize_first").await;
         let id = site
-            .insert(
-                IntegrationScope::Global,
-                "guarded",
-                &site.fake.endpoint(),
-            )
+            .insert(IntegrationScope::Global, "guarded", &site.fake.endpoint())
             .await;
         site.secrets.refuse.store(true, Ordering::SeqCst);
         site.secrets.take();
@@ -1103,17 +1120,25 @@ async fn dead_letters_list_replay_and_discard_stay_inside_the_org() {
         assert_eq!(rows[0]["reason"], "destination_rejected");
         assert!(rows[0].get("event").is_none() && rows[0].get("content").is_none());
 
-        let (status, _) = site.post(ORG_B, &path(id, "/dlq/7/replay"), json!({})).await;
+        let (status, _) = site
+            .post(ORG_B, &path(id, "/dlq/7/replay"), json!({}))
+            .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let (status, _) = site.post(ORG_B, &path(id, "/dlq/7/discard"), json!({})).await;
+        let (status, _) = site
+            .post(ORG_B, &path(id, "/dlq/7/discard"), json!({}))
+            .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(site.replays.0.lock().unwrap().is_empty());
 
-        let (status, body) = site.post(ORG_A, &path(id, "/dlq/7/replay"), json!({})).await;
+        let (status, body) = site
+            .post(ORG_A, &path(id, "/dlq/7/replay"), json!({}))
+            .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["replayed"], true);
         assert_eq!(*site.replays.0.lock().unwrap(), vec![(id, 7)]);
-        let (status, _) = site.post(ORG_A, &path(id, "/dlq/7/discard"), json!({})).await;
+        let (status, _) = site
+            .post(ORG_A, &path(id, "/dlq/7/discard"), json!({}))
+            .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         let (_, body) = site.get(ORG_A, &path(id, "/dlq")).await;
         assert!(body["data"].as_array().unwrap().is_empty());
@@ -1199,7 +1224,13 @@ async fn logging_policy_is_scoped_to_its_owner() {
             assert_eq!(status, StatusCode::NOT_FOUND, "{target}");
         }
         let (status, _, body) = site
-            .call(Some(ORG_A), "PUT", &org, Some(json!({"content": "everything"})), &[])
+            .call(
+                Some(ORG_A),
+                "PUT",
+                &org,
+                Some(json!({"content": "everything"})),
+                &[],
+            )
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         let (status, _, _) = site
@@ -1219,7 +1250,11 @@ async fn plugin_consents_belong_to_their_org_and_name_platform_targets() {
     bounded(async {
         let site = Site::open("itg_api_consents").await;
         let platform = site
-            .insert(IntegrationScope::Global, "platform sink", &site.fake.endpoint())
+            .insert(
+                IntegrationScope::Global,
+                "platform sink",
+                &site.fake.endpoint(),
+            )
             .await;
         let private = site.create_org(ORG_A, &site.a, "private").await;
         let body = |target: IntegrationId, categories: Value| {
@@ -1230,7 +1265,13 @@ async fn plugin_consents_belong_to_their_org_and_name_platform_targets() {
             let site = &site;
             async move {
                 let (status, _, body) = site
-                    .call(Some(token), "PUT", "/admin/v1/plugin-consents", Some(payload), &[])
+                    .call(
+                        Some(token),
+                        "PUT",
+                        "/admin/v1/plugin-consents",
+                        Some(payload),
+                        &[],
+                    )
                     .await;
                 (status, body)
             }
@@ -1250,7 +1291,11 @@ async fn plugin_consents_belong_to_their_org_and_name_platform_targets() {
             "only platform-level resources take a consent"
         );
         let (status, _) = put(ORG_B, body(platform, json!(["content"]))).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "another org cannot consent for this one");
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "another org cannot consent for this one"
+        );
 
         let (_, listed) = site.get(ORG_A, "/admin/v1/plugin-consents").await;
         assert_eq!(listed["data"].as_array().unwrap().len(), 1);
@@ -1290,24 +1335,23 @@ fn probes() -> Vec<Probe> {
         headers,
     };
     vec![
-        probe("get", "GET", "", None, &[], ),
+        probe("get", "GET", "", None, &[]),
         probe(
             "patch",
             "PATCH",
             "",
             Some(json!({"name": "renamed"})),
             &[("if-match", "1")],
-            
         ),
-        probe("status", "GET", "/status", None, &[], ),
-        probe("pause", "POST", "/pause", Some(json!({})), &[], ),
-        probe("resume", "POST", "/resume", Some(json!({})), &[], ),
-        probe("rewind", "POST", "/rewind", Some(json!({"to_seq": 0})), &[], ),
-        probe("test", "POST", "/test", Some(json!({})), &[], ),
-        probe("dlq", "GET", "/dlq", None, &[], ),
-        probe("replay", "POST", "/dlq/7/replay", Some(json!({})), &[], ),
-        probe("discard", "POST", "/dlq/7/discard", Some(json!({})), &[], ),
-        probe("delete", "DELETE", "", None, &[], ),
+        probe("status", "GET", "/status", None, &[]),
+        probe("pause", "POST", "/pause", Some(json!({})), &[]),
+        probe("resume", "POST", "/resume", Some(json!({})), &[]),
+        probe("rewind", "POST", "/rewind", Some(json!({"to_seq": 0})), &[]),
+        probe("test", "POST", "/test", Some(json!({})), &[]),
+        probe("dlq", "GET", "/dlq", None, &[]),
+        probe("replay", "POST", "/dlq/7/replay", Some(json!({})), &[]),
+        probe("discard", "POST", "/dlq/7/discard", Some(json!({})), &[]),
+        probe("delete", "DELETE", "", None, &[]),
     ]
 }
 
@@ -1395,7 +1439,11 @@ async fn another_orgs_integration_answers_exactly_like_a_missing_one() {
                 );
             }
         }
-        assert_eq!(site.replays.0.lock().unwrap().len(), 2, "only callers that found the row replayed");
+        assert_eq!(
+            site.replays.0.lock().unwrap().len(),
+            2,
+            "only callers that found the row replayed"
+        );
 
         let list_of = |token: &'static str| {
             let site = &site;
@@ -1403,9 +1451,11 @@ async fn another_orgs_integration_answers_exactly_like_a_missing_one() {
         };
         let (_, listed) = list_of(ORG_B).await;
         assert!(
-            listed["data"].as_array().unwrap().iter().all(|row| {
-                row["scope"]["org_id"] == site.b.org.to_string()
-            }),
+            listed["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| { row["scope"]["org_id"] == site.b.org.to_string() }),
             "{listed}"
         );
 
@@ -1417,7 +1467,11 @@ async fn another_orgs_integration_answers_exactly_like_a_missing_one() {
             }
         };
         let foreign = site
-            .insert(IntegrationScope::Org(site.org(&site.a)), "export", &site.fake.endpoint())
+            .insert(
+                IntegrationScope::Org(site.org(&site.a)),
+                "export",
+                &site.fake.endpoint(),
+            )
             .await;
         let other_org = export(ORG_B, foreign).await;
         assert_eq!(other_org, export(ORG_B, missing).await);

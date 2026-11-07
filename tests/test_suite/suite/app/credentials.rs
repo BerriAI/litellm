@@ -570,8 +570,14 @@ async fn integration_secret_is_refused_without_a_valid_origin_and_keeps_the_ones
         };
         for refused in [
             (Vec::new(), CredentialError::OriginsRequired),
-            (vec!["http://hooks.example.com".to_owned()], CredentialError::InvalidOrigin),
-            (vec!["hooks.example.com".to_owned()], CredentialError::InvalidOrigin),
+            (
+                vec!["http://hooks.example.com".to_owned()],
+                CredentialError::InvalidOrigin,
+            ),
+            (
+                vec!["hooks.example.com".to_owned()],
+                CredentialError::InvalidOrigin,
+            ),
         ] {
             assert_eq!(
                 create(refused.0).await,
@@ -580,7 +586,10 @@ async fn integration_secret_is_refused_without_a_valid_origin_and_keeps_the_ones
         }
         assert_eq!(h.rows().await, 0, "nothing was written");
 
-        let origins = vec!["https://hooks.example.com".to_owned(), ".example.org".to_owned()];
+        let origins = vec![
+            "https://hooks.example.com".to_owned(),
+            ".example.org".to_owned(),
+        ];
         let id = create(origins.clone()).await.unwrap();
         assert_eq!(h.row(id).await.allowed_origins, origins);
         h.close().await;

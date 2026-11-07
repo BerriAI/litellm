@@ -96,7 +96,9 @@ impl InvalidReason {
             InvalidReason::Name => "the name must be 1 to 128 printable characters",
             InvalidReason::Kind => "the integration kind is not known",
             InvalidReason::Config => "the configuration does not match the kind's schema",
-            InvalidReason::InlineSecret => "secrets belong in a credential, not in the configuration",
+            InvalidReason::InlineSecret => {
+                "secrets belong in a credential, not in the configuration"
+            }
             InvalidReason::SecretReference => "external secret references are not allowed here",
             InvalidReason::EndpointMissing => "the configuration has no valid endpoint",
             InvalidReason::EndpointRefused => "the endpoint is not allowed",
@@ -109,7 +111,9 @@ impl InvalidReason {
             InvalidReason::SuppressInheritedScope => {
                 "suppress_inherited applies to key-level integrations only"
             }
-            InvalidReason::IdempotencyKey => "the idempotency key must be 1 to 255 visible characters",
+            InvalidReason::IdempotencyKey => {
+                "the idempotency key must be 1 to 255 visible characters"
+            }
             InvalidReason::Policy => "the logging policy is not valid",
             InvalidReason::Categories => "the data categories are not valid",
             InvalidReason::RewindAhead => "the target is ahead of the cursor",
@@ -704,7 +708,11 @@ impl<S: AdminStore> IntegrationAdmin<S> {
         }
     }
 
-    async fn named_scope(&self, actor: &Actor, named: ScopeRef) -> Result<IntegrationScope, AdminError> {
+    async fn named_scope(
+        &self,
+        actor: &Actor,
+        named: ScopeRef,
+    ) -> Result<IntegrationScope, AdminError> {
         let scope = self
             .store
             .resolve_scope(named)
@@ -946,18 +954,25 @@ impl<S: AdminStore> IntegrationAdmin<S> {
     pub async fn run_export(&self, actor: &Actor, id: IntegrationId) -> Result<(), AdminError> {
         let rec = self.managed_record(actor, id).await?;
         self.gate(rec.kind, &rec.scope)?;
-        self.svc.exports.run_now(id).await.map_err(|error| match error {
-            ExportRunError::NotScheduled => AdminError::Conflict(ConflictReason::NotScheduled),
-            ExportRunError::Running => AdminError::Conflict(ConflictReason::ExportRunning),
-            ExportRunError::Unavailable => AdminError::Unavailable,
-        })?;
+        self.svc
+            .exports
+            .run_now(id)
+            .await
+            .map_err(|error| match error {
+                ExportRunError::NotScheduled => AdminError::Conflict(ConflictReason::NotScheduled),
+                ExportRunError::Running => AdminError::Conflict(ConflictReason::ExportRunning),
+                ExportRunError::Unavailable => AdminError::Unavailable,
+            })?;
         self.store
             .record_audit(&self.audit(actor), "integration.export_run", &rec)
             .await
             .map_err(store_failure)
     }
 
-    async fn policy_target(&self, r: PolicyRef) -> Result<(Target, litellm_ports::integration::PolicyOwner), AdminError> {
+    async fn policy_target(
+        &self,
+        r: PolicyRef,
+    ) -> Result<(Target, litellm_ports::integration::PolicyOwner), AdminError> {
         let owner = self
             .store
             .policy_owner(r)
@@ -1088,7 +1103,9 @@ fn config_failure(error: IntegrationConfigError) -> AdminError {
     match error {
         IntegrationConfigError::Forbidden => AdminError::Forbidden,
         IntegrationConfigError::InvalidField { path } => invalid(&path, InvalidReason::Config),
-        IntegrationConfigError::InlineSecret { path } => invalid(&path, InvalidReason::InlineSecret),
+        IntegrationConfigError::InlineSecret { path } => {
+            invalid(&path, InvalidReason::InlineSecret)
+        }
         IntegrationConfigError::ReferenceNotAllowed => {
             invalid("config", InvalidReason::SecretReference)
         }
@@ -1096,7 +1113,9 @@ fn config_failure(error: IntegrationConfigError) -> AdminError {
             invalid("endpoint", InvalidReason::EndpointMissing)
         }
         IntegrationConfigError::UrlRefused => invalid("endpoint", InvalidReason::EndpointRefused),
-        IntegrationConfigError::HostNotAllowed => invalid("endpoint", InvalidReason::HostNotAllowed),
+        IntegrationConfigError::HostNotAllowed => {
+            invalid("endpoint", InvalidReason::HostNotAllowed)
+        }
     }
 }
 
@@ -1108,7 +1127,9 @@ fn credential_failure(error: SecretOpenError) -> AdminError {
         SecretOpenError::Unavailable => AdminError::Unavailable,
         SecretOpenError::NotFound
         | SecretOpenError::Invalid
-        | SecretOpenError::ReferenceNotAllowed => invalid("credential_id", InvalidReason::Credential),
+        | SecretOpenError::ReferenceNotAllowed => {
+            invalid("credential_id", InvalidReason::Credential)
+        }
     }
 }
 
@@ -1119,8 +1140,9 @@ fn feature_of(rec: &IntegrationRecord) -> Option<FeatureId> {
 fn test_failure(error: TestSendError, rec: &IntegrationRecord) -> AdminError {
     match error {
         TestSendError::NotFound => AdminError::NotFound,
-        TestSendError::Unlicensed => feature_of(rec)
-            .map_or(AdminError::Forbidden, AdminError::LicenseRequired),
+        TestSendError::Unlicensed => {
+            feature_of(rec).map_or(AdminError::Forbidden, AdminError::LicenseRequired)
+        }
         TestSendError::NoDriver => AdminError::Conflict(ConflictReason::NoDriver),
         TestSendError::EndpointMissing => invalid("endpoint", InvalidReason::EndpointMissing),
         TestSendError::CredentialUnusable => invalid("credential_id", InvalidReason::Credential),
@@ -1136,8 +1158,9 @@ fn replay_failure(error: ReplayError, rec: &IntegrationRecord) -> AdminError {
     match error {
         ReplayError::NotFound => AdminError::NotFound,
         ReplayError::NoDriver => AdminError::Conflict(ConflictReason::NoDriver),
-        ReplayError::Unlicensed => feature_of(rec)
-            .map_or(AdminError::Forbidden, AdminError::LicenseRequired),
+        ReplayError::Unlicensed => {
+            feature_of(rec).map_or(AdminError::Forbidden, AdminError::LicenseRequired)
+        }
         ReplayError::Delivery(_) => AdminError::DestinationRejected,
         ReplayError::Unavailable => AdminError::Unavailable,
     }

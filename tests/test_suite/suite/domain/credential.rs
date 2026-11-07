@@ -847,11 +847,17 @@ fn integration_secret_origins_are_required_and_https_only() {
         );
     }
     assert_eq!(
-        validate_allowed_origins(secret, &owned(&["https://hooks.example.com", ".example.org"])),
+        validate_allowed_origins(
+            secret,
+            &owned(&["https://hooks.example.com", ".example.org"])
+        ),
         Ok(())
     );
     assert_eq!(
-        validate_allowed_origins(secret, &owned(&["https://hooks.example.com", "http://x.test"])),
+        validate_allowed_origins(
+            secret,
+            &owned(&["https://hooks.example.com", "http://x.test"])
+        ),
         Err(CredentialError::InvalidOrigin),
         "one bad entry refuses the list"
     );
@@ -860,7 +866,10 @@ fn integration_secret_origins_are_required_and_https_only() {
 #[test]
 fn other_kinds_may_carry_no_origins_but_never_malformed_ones() {
     use litellm_domain::credential::validate_allowed_origins;
-    assert_eq!(validate_allowed_origins(CredentialKind::ApiKey, &[]), Ok(()));
+    assert_eq!(
+        validate_allowed_origins(CredentialKind::ApiKey, &[]),
+        Ok(())
+    );
     assert_eq!(
         validate_allowed_origins(CredentialKind::ApiKey, &["not an origin".to_owned()]),
         Err(CredentialError::InvalidOrigin)

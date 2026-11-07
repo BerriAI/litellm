@@ -26,6 +26,7 @@ use litellm_domain::ids::{
 };
 use litellm_domain::integrations::policy::ContentMode;
 use litellm_domain::integrations::{BatchPolicy, IntegrationKind, IntegrationScope};
+use litellm_domain::license::feature::FeatureId;
 use litellm_domain::secret_ref::SecretRef;
 use litellm_infra_http::{HttpClients, HttpConfig};
 use litellm_infra_integrations_core::{EgressConfig, EgressFactory};
@@ -40,7 +41,6 @@ use litellm_infra_secrets::KeyRing;
 use litellm_ports::clock::Clock;
 use litellm_ports::config::{ConfigScope, CredentialRow, SnapshotSource};
 use litellm_ports::egress::{Egress, EgressError, EgressProvider};
-use litellm_domain::license::feature::FeatureId;
 use litellm_ports::integration::{
     CursorRepo, DeliveryEntitlement, DlqRepo, IntegrationRecord, IntegrationRepo,
 };
@@ -1513,11 +1513,7 @@ async fn opener_fixture(case: &str) -> OpenerFixture {
     let no_origins = CredentialId::new(Ulid::new());
     rows.push(CredentialRow {
         allowed_origins: Vec::new(),
-        ..manual(
-            no_origins,
-            None,
-            br#"{"values":{"token":"no-origin-tok"}}"#,
-        )
+        ..manual(no_origins, None, br#"{"values":{"token":"no-origin-tok"}}"#)
     });
     let personal = CredentialId::new(Ulid::new());
     rows.push(manual(
