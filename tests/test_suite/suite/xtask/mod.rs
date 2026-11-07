@@ -3,6 +3,7 @@ mod db;
 mod deps;
 mod deps_p3;
 mod gen_guardrails;
+mod gen_integrations;
 mod replay;
 mod single_api_authenticator;
 mod zero_python;

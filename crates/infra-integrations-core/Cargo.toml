@@ -20,4 +20,5 @@ litellm-ports.workspace = true
 litellm-infra-http.workspace = true
 jiff.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 litellm-util.workspace = true

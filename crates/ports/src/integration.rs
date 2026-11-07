@@ -60,6 +60,12 @@ pub enum ConfigError {
     MissingSecret { name: String },
 }
 
+/// The fields a kind's configuration may carry, generated from the manifest (§8.19.6).
+pub trait ConfigSchemas: Send + Sync {
+    /// The path of the first field the kind's schema refuses.
+    fn check(&self, kind: IntegrationKind, config: &serde_json::Value) -> Result<(), String>;
+}
+
 pub trait IntegrationDriver: Send + Sync {
     fn kind(&self) -> IntegrationKind;
 

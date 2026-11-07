@@ -12,6 +12,7 @@ use xtask::db::{DbKind, reset, sqlx_prepare, target_from_env};
 use xtask::deps::{CrateGraph, cargo_metadata, check};
 use xtask::gen_integrations::run as run_gen_integrations;
 use xtask::k6_quantiles::compute as compute_k6_quantiles;
+use xtask::p8_guards::{exit_code as p8_guards_exit_code, run as run_p8_guards};
 use xtask::replay::{
     DEFAULT_FIXTURES, ImportArgs, exit_code as scan_exit_code, import as replay_import,
     parse_flags, scan as replay_scan,
@@ -30,6 +31,7 @@ fn main() -> ExitCode {
         Some("zero-python") => zero_python_command(args.get(1..).unwrap_or_default()),
         Some("deps") => deps_command(args.get(1..).unwrap_or_default()),
         Some("gen-integrations") => gen_integrations_command(args.get(1..).unwrap_or_default()),
+        Some("p8-guards") => p8_guards_command(args.get(1..).unwrap_or_default()),
         Some("db-reset") => db_reset_command(args.get(1..).unwrap_or_default()),
         Some("sqlx-prepare") => sqlx_prepare_command(args.get(1..).unwrap_or_default()),
         Some("catalog-sync") => catalog_sync_command(args.get(1..).unwrap_or_default()),
@@ -123,6 +125,28 @@ fn gen_integrations_command(flags: &[String]) -> ExitCode {
         }
         Err(err) => {
             eprintln!("xtask gen-integrations: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn p8_guards_command(flags: &[String]) -> ExitCode {
+    if !flags.is_empty() {
+        eprintln!("usage: xtask p8-guards");
+        return ExitCode::from(2);
+    }
+    match workspace_root().and_then(|root| run_p8_guards(&root)) {
+        Ok(violations) => {
+            for violation in &violations {
+                println!(
+                    "{} {}: {}",
+                    violation.rule, violation.path, violation.message
+                );
+            }
+            ExitCode::from(p8_guards_exit_code(&violations))
+        }
+        Err(err) => {
+            eprintln!("xtask p8-guards: {err}");
             ExitCode::from(2)
         }
     }

@@ -11,19 +11,23 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri, header};
 use axum::response::Response;
 use axum::routing::post;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
+use jiff::Timestamp;
+use litellm_domain::identity::webhook::verify_signature;
 use litellm_domain::integrations::{BatchPolicy, DeliveryError, IntegrationEvent, IntegrationKind};
 use litellm_infra_integrations_core::classify;
+use litellm_infra_integrations_core::sink::SIGNATURE;
 use litellm_ports::egress::{DriverRegistry, EgressError};
 use litellm_ports::integration::{ConfigError, DeliveryCx, ExportDriver, IntegrationDriver};
 use tokio::sync::Notify;
 use url::Url;
 
 use crate::SupportError;
+use crate::sigv4::{self, SigV4Credentials, SigV4Error, SignedRequest};
 
 pub const INGEST_PATH: &str = "/ingest";
 
@@ -43,17 +47,76 @@ pub enum Behavior {
         ids: Vec<String>,
         delay: Duration,
     },
+    /// Answers 200, then cuts the connection before the body is complete.
+    Disconnect,
+    /// A 3xx answer pointing at `Location`.
+    Redirect(u16, String),
+    /// 403 `SignatureDoesNotMatch` unless the request carries a valid signature, 200 otherwise.
+    RequireSignature(SignatureRule),
     /// The steps for the next requests in order, the last one for every request after them.
     Script(Vec<Behavior>),
 }
 
+/// The signature a request must carry for [`Behavior::RequireSignature`].
+#[derive(Debug, Clone)]
+pub enum SignatureRule {
+    /// `X-LiteLLM-Signature` made with one of `secrets`, at most `tolerance_s` from now.
+    Hmac {
+        secrets: Vec<String>,
+        tolerance_s: i64,
+    },
+    SigV4(SigV4Credentials),
+}
+
 #[derive(Debug, Clone)]
 pub struct Received {
+    pub method: Method,
+    /// The path with its query string.
+    pub uri: String,
     pub headers: HeaderMap,
     pub body: Bytes,
     pub event_ids: Vec<String>,
+    pub at: Timestamp,
     /// The status the destination answered, 0 while the request is in flight.
     pub status: u16,
+}
+
+impl Received {
+    /// Whether some `X-LiteLLM-Signature` value of the request verifies with `secret`.
+    pub fn hmac_valid(&self, secret: &str, tolerance_s: i64) -> bool {
+        let now = Timestamp::now().as_second();
+        self.headers
+            .get_all(&SIGNATURE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .any(|value| {
+                verify_signature(secret.as_bytes(), value, &self.body, now, tolerance_s).is_ok()
+            })
+    }
+
+    pub fn sigv4(&self, credentials: &SigV4Credentials) -> Result<(), SigV4Error> {
+        sigv4::verify(
+            credentials,
+            &SignedRequest {
+                method: self.method.as_str(),
+                uri: &self.uri,
+                headers: &self.headers,
+                body: &self.body,
+            },
+        )
+    }
+
+    fn signature_valid(&self, rule: &SignatureRule) -> bool {
+        match rule {
+            SignatureRule::Hmac {
+                secrets,
+                tolerance_s,
+            } => secrets
+                .iter()
+                .all(|secret| self.hmac_valid(secret, *tolerance_s)),
+            SignatureRule::SigV4(credentials) => self.sigv4(credentials).is_ok(),
+        }
+    }
 }
 
 struct Shared {
@@ -81,6 +144,7 @@ impl FakeDestination {
         });
         let app = Router::new()
             .route(INGEST_PATH, post(ingest))
+            .fallback(ingest)
             .with_state(Arc::clone(&shared));
         let task = tokio::spawn(async move {
             if let Err(err) = axum::serve(listener, app).await {
@@ -92,6 +156,11 @@ impl FakeDestination {
 
     pub fn endpoint(&self) -> String {
         format!("http://{}{INGEST_PATH}", self.addr)
+    }
+
+    /// The address of any path: every method and path is recorded and answered as programmed.
+    pub fn url(&self, path_and_query: &str) -> String {
+        format!("http://{}{path_and_query}", self.addr)
     }
 
     pub fn set(&self, behavior: Behavior) {
@@ -184,7 +253,30 @@ fn next_behavior(shared: &Shared) -> Behavior {
     }
 }
 
-async fn respond(behavior: Behavior, event_ids: &[String]) -> Response {
+fn cut_connection() -> Response {
+    let body = Body::from_stream(futures_util::stream::once(async {
+        Err::<Bytes, std::io::Error>(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection cut",
+        ))
+    }));
+    let mut response = Response::new(body);
+    response
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from_static("1024"));
+    response
+}
+
+fn redirect(status: u16, location: &str) -> Response {
+    let mut response = answer(status, None, String::new());
+    if let Ok(value) = HeaderValue::from_str(location) {
+        response.headers_mut().insert(header::LOCATION, value);
+    }
+    response
+}
+
+async fn respond(behavior: Behavior, request: &Received) -> Response {
+    let event_ids = &request.event_ids;
     match behavior {
         Behavior::Ok => answer(200, None, String::new()),
         Behavior::Status(status) => answer(status, None, String::new()),
@@ -210,27 +302,48 @@ async fn respond(behavior: Behavior, event_ids: &[String]) -> Response {
                 answer(200, None, String::new())
             }
         }
+        Behavior::Disconnect => cut_connection(),
+        Behavior::Redirect(status, location) => redirect(status, &location),
+        Behavior::RequireSignature(rule) if request.signature_valid(&rule) => {
+            answer(200, None, String::new())
+        }
+        Behavior::RequireSignature(_) => answer(
+            403,
+            None,
+            "<Error><Code>SignatureDoesNotMatch</Code></Error>".to_owned(),
+        ),
         Behavior::Script(_) => answer(500, None, String::new()),
     }
 }
 
-async fn ingest(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn ingest(
+    State(shared): State<Arc<Shared>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let _inflight = Inflight::enter(&shared);
-    let event_ids = event_ids_of(&body);
+    let request = Received {
+        method,
+        uri: uri
+            .path_and_query()
+            .map_or_else(|| uri.path().to_owned(), |pq| pq.as_str().to_owned()),
+        event_ids: event_ids_of(&body),
+        headers,
+        body,
+        at: Timestamp::now(),
+        status: 0,
+    };
     let at = {
         let mut received = shared
             .received
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        received.push(Received {
-            headers,
-            body,
-            event_ids: event_ids.clone(),
-            status: 0,
-        });
+        received.push(request.clone());
         received.len() - 1
     };
-    let response = respond(next_behavior(&shared), &event_ids).await;
+    let response = respond(next_behavior(&shared), &request).await;
     if let Some(entry) = shared
         .received
         .lock()

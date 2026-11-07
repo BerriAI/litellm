@@ -37,7 +37,7 @@ pub(super) fn scope_key(scope: &IntegrationScope) -> String {
 
 /// Whether `kind` may deliver now. Core kinds never reach the gate.
 pub(super) fn permits(gate: &dyn DeliveryEntitlement, kind: IntegrationKind, key: &str) -> bool {
-    kind.feature_of()
+    kind.feature()
         .is_none_or(|feature| gate.entitled(feature, key))
 }
 

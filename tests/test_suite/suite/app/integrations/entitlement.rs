@@ -803,7 +803,7 @@ async fn every_delivery_entry_applies_the_gate_to_controlled_kinds_only() {
 
                 let replayed = worker.replay(id, seq).await;
                 let label = format!("replay of {} licensed={licensed}", kind.id());
-                if kind.feature_of().is_some() && !licensed {
+                if kind.feature().is_some() && !licensed {
                     assert_eq!(replayed, Err(ReplayError::Unlicensed), "{label}");
                     let kept = DlqRepo::list(&env.repo(), id, 10).await.unwrap();
                     assert_eq!(kept.len(), 1, "{label}: the dead letter stays parked");
@@ -817,10 +817,10 @@ async fn every_delivery_entry_applies_the_gate_to_controlled_kinds_only() {
                 let calls = gate.calls();
                 assert_eq!(
                     calls.len(),
-                    usize::from(kind.feature_of().is_some()),
+                    usize::from(kind.feature().is_some()),
                     "{label}"
                 );
-                if let (Some(feature), Some((called, _))) = (kind.feature_of(), calls.first()) {
+                if let (Some(feature), Some((called, _))) = (kind.feature(), calls.first()) {
                     assert_eq!(*called, feature, "{label}");
                 }
             }
@@ -935,7 +935,7 @@ async fn request_path_and_settlement_ignore_license_state() {
 fn feature_of_maps_every_controlled_kind_to_its_own_feature_and_core_kinds_to_none() {
     let features: Vec<Option<FeatureId>> = IntegrationKind::CONTROLLED
         .into_iter()
-        .map(IntegrationKind::feature_of)
+        .map(IntegrationKind::feature)
         .collect();
     assert_eq!(
         features,
@@ -945,7 +945,7 @@ fn feature_of_maps_every_controlled_kind_to_its_own_feature_and_core_kinds_to_no
             Some(FeatureId::CallbackGcsPubsub)
         ]
     );
-    assert_eq!(IntegrationKind::GenericApi.feature_of(), None);
+    assert_eq!(IntegrationKind::GenericApi.feature(), None);
 }
 
 #[test]

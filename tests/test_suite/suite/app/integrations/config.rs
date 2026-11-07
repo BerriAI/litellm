@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use litellm_app::integrations::{
-    Audience, ConfigActor, ConfigSchemas, ConfigValidator, ConnectionTester,
-    IntegrationConfigError, IntegrationSecrets, SUMMARY_BODY_LIMIT, SecretOpenError, TestSendError,
-    TestSendServices, TestVerdict,
+    Audience, ConfigActor, ConfigValidator, ConnectionTester, IntegrationConfigError,
+    IntegrationSecrets, SUMMARY_BODY_LIMIT, SecretOpenError, TestSendError, TestSendServices,
+    TestVerdict,
 };
 use litellm_app::{SystemClock, UlidGen};
 use litellm_domain::ids::{ApiKeyId, CredentialId, EventId, IntegrationId, OrgId, TeamId};
@@ -18,6 +18,7 @@ use litellm_domain::integrations::{
     EventBody, EventKind, IntegrationEvent, IntegrationKind, IntegrationScope, delivers_to,
 };
 use litellm_infra_http::{HttpClients, HttpConfig};
+use litellm_infra_integrations_core::schema::ManifestSchemas;
 use litellm_infra_integrations_core::{EgressConfig, EgressFactory};
 use litellm_ports::integration::IntegrationRecord;
 use litellm_test_suite::fake_destination::{
@@ -31,29 +32,6 @@ use ulid::Ulid;
 use super::delivery::{AllEntitled, Env, NoSecrets, WIDE, org_scope, setup};
 use crate::support::{bounded, capture_logs};
 
-const FIELDS: [&str; 6] = [
-    "endpoint",
-    "auth",
-    "headers",
-    "sinks",
-    "log_format",
-    "event_kinds",
-];
-
-struct FieldTable;
-
-impl ConfigSchemas for FieldTable {
-    fn check(&self, _kind: IntegrationKind, config: &Value) -> Result<(), String> {
-        let Some(map) = config.as_object() else {
-            return Err(String::new());
-        };
-        match map.keys().find(|key| !FIELDS.contains(&key.as_str())) {
-            Some(unknown) => Err(unknown.clone()),
-            None => Ok(()),
-        }
-    }
-}
-
 fn platform_factory() -> Arc<EgressFactory> {
     Arc::new(EgressFactory::new(
         Arc::new(HttpClients::new(HttpConfig::default()).unwrap()),
@@ -66,7 +44,7 @@ fn platform_factory() -> Arc<EgressFactory> {
 
 fn validator(allowed_hosts: &[(IntegrationKind, &[&str])]) -> ConfigValidator {
     ConfigValidator::new(
-        Arc::new(FieldTable),
+        Arc::new(ManifestSchemas::load().unwrap()),
         platform_factory(),
         allowed_hosts
             .iter()
@@ -157,9 +135,10 @@ fn inline_secret_keys_are_rejected() {
 fn secret_ref_only_for_global_scope() {
     let v = validator(&[]);
     let configs = [
-        json!({"endpoint": GOOD, "auth": "secret://env/WEBHOOK_SECRET"}),
-        json!({"endpoint": GOOD, "auth": "  SECRET://env/WEBHOOK_SECRET"}),
-        json!({"endpoint": GOOD, "auth": {"a": ["x", "secret://env/WEBHOOK_SECRET"]}}),
+        json!({"endpoint": GOOD, "headers": {"X-Hook-Id": "secret://env/WEBHOOK_SECRET"}}),
+        json!({"endpoint": GOOD, "template": "  SECRET://env/WEBHOOK_SECRET"}),
+        json!({"endpoint": GOOD, "signing": {"secret_ref": "secret://env/WEBHOOK_SECRET"}}),
+        json!({"endpoint": GOOD, "event_kinds": ["usage", "secret://env/WEBHOOK_SECRET"]}),
     ];
     let org = org_id();
     for config in &configs {
@@ -180,7 +159,7 @@ fn secret_ref_only_for_global_scope() {
             }
         }
     }
-    let plain = json!({"endpoint": GOOD, "auth": "plain text"});
+    let plain = json!({"endpoint": GOOD, "template": "plain text"});
     for (_, scope) in scopes_of(org_id()) {
         assert!(check(&v, ConfigActor::PlatformAdmin, &scope, &plain).is_ok());
     }
@@ -275,18 +254,33 @@ fn unknown_fields_and_missing_endpoints_are_refused() {
             path: "surprise".to_owned()
         })
     );
-    for config in [
-        json!({}),
-        json!({"endpoint": 5}),
-        json!({"endpoint": "not a url"}),
-        json!({"endpoint": null}),
-    ] {
+    for config in [json!({}), json!({"endpoint": "not a url"})] {
         assert_eq!(
             check(&v, actor, &scope, &config),
             Err(IntegrationConfigError::EndpointMissing),
             "{config}"
         );
     }
+    for config in [json!({"endpoint": 5}), json!({"endpoint": null})] {
+        assert_eq!(
+            check(&v, actor, &scope, &config),
+            Err(IntegrationConfigError::InvalidField {
+                path: "endpoint".to_owned()
+            }),
+            "{config}"
+        );
+    }
+    assert_eq!(
+        check(
+            &v,
+            actor,
+            &scope,
+            &json!({"endpoint": GOOD, "signing": {"surprise": 1}})
+        ),
+        Err(IntegrationConfigError::InvalidField {
+            path: "signing.surprise".to_owned()
+        })
+    );
 }
 
 #[test]

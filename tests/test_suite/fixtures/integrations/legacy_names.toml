@@ -1,0 +1,35 @@
+# Copied from design 8.19.2 and appendix A.3.1. `literal` is the 56 names of
+# `_custom_logger_compatible_callbacks_literal` (litellm/__init__.py:102-158), `outside_literal`
+# the 13 verified names outside it, `table_names` every further name the 8.19.2 tables carry.
+
+literal = [
+  "agentops", "anthropic_cache_control_hook", "argilla", "arize",
+  "arize_phoenix", "aws_sqs", "azure_sentinel", "azure_storage",
+  "bitbucket", "braintrust", "clickhouse", "cloudzero",
+  "compression_interception", "datadog", "datadog_llm_observability", "datadog_metrics",
+  "deepeval", "dotprompt", "dynamic_rate_limiter", "dynamic_rate_limiter_v3",
+  "focus", "galileo", "gcs_bucket", "gcs_pubsub",
+  "generic_api", "gitlab", "humanloop", "lago",
+  "langfuse", "langfuse_otel", "langsmith", "langtrace",
+  "levo", "litellm_agent", "literalai", "logfire",
+  "mavvrik", "mlflow", "newrelic", "openmeter",
+  "opik", "otel", "pagerduty", "pointfive",
+  "posthog", "prometheus", "resend_email", "s3_v2",
+  "sendgrid_email", "signoz", "smtp_email", "ternary",
+  "vantage", "vector_store_pre_call_hook", "weave_otel", "zerobus",
+]
+
+outside_literal = [
+  "helicone", "lunary", "supabase", "dynamodb", "s3", "sentry", "athina", "traceloop",
+  "greenscale", "promptlayer", "wandb", "rubrik", "shadow_eval_logger",
+]
+
+table_names = [
+  "opentelemetry", "sqs", "custom_callback_api", "sample_callback", "sumologic", "qualifire_eval",
+  "ramp", "slack", "prometheus_services", "datadog_cost_management",
+  "code_interpreter_interception", "websearch_interception",
+  "llamaguard_moderations", "presidio", "hide_secrets", "openai_moderations",
+  "lakera_prompt_injection", "aporia_prompt_injection", "google_text_moderation",
+  "llmguard_moderations", "blocked_user_check", "banned_keywords", "detect_prompt_injection",
+  "azure_content_safety", "batch_redis_requests",
+]

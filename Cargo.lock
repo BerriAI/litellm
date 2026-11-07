@@ -2637,6 +2637,7 @@ dependencies = [
  "litellm-ports",
  "litellm-util",
  "serde_json",
+ "thiserror 2.0.21",
  "url",
 ]
 
@@ -2949,6 +2950,7 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "hex",
+ "hmac 0.12.1",
  "http",
  "http-body-util",
  "hyper",

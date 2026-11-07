@@ -38,6 +38,7 @@ path = "bin/billing_probe.rs"
 [dependencies]
 serde_json.workspace = true
 thiserror.workspace = true
+hmac.workspace = true
 xtask.workspace = true
 ulid.workspace = true
 tokio.workspace = true

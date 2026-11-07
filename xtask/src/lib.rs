@@ -10,6 +10,7 @@ pub mod db;
 pub mod deps;
 pub mod gen_integrations;
 pub mod k6_quantiles;
+pub mod p8_guards;
 pub mod replay;
 pub mod repo;
 pub mod ttfb_probe;

@@ -4,7 +4,7 @@
 pub mod binding;
 pub mod delivery;
 pub mod event;
-pub mod kind;
+pub mod kind_gen;
 pub mod policy;
 pub mod scope;
 
@@ -12,5 +12,5 @@ pub use delivery::{
     BACKOFF_BASE, BACKOFF_CAP, BatchPolicy, DeliveryError, RETRY_AFTER_CAP, backoff,
 };
 pub use event::{EventBody, EventContent, EventError, EventKind, IntegrationEvent};
-pub use kind::IntegrationKind;
+pub use kind_gen::{DeliveryMode, IntegrationFamily, IntegrationKind, LegacyTarget, legacy_target};
 pub use scope::{IntegrationScope, delivers_to};
