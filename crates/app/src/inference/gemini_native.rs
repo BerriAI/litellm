@@ -386,19 +386,19 @@ impl CallEndpoint for GenerateContentEndpoint {
             .iter()
             .enumerate()
             .map(|(index, piece)| {
-                let mut candidate = json!({
-                    "content": { "role": "model", "parts": [{ "text": piece }] },
-                    "index": 0,
-                });
-                let mut chunk = json!({ "modelVersion": model, "responseId": id });
-                if index == last {
-                    candidate["finishReason"] = json!("STOP");
-                    chunk["usageMetadata"] = json!({
+                let closing = index == last;
+                serde_json::from_value(json!({
+                    "candidates": [{
+                        "content": { "role": "model", "parts": [{ "text": piece }] },
+                        "index": 0,
+                        "finishReason": closing.then_some("STOP"),
+                    }],
+                    "usageMetadata": closing.then(|| json!({
                         "promptTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 0,
-                    });
-                }
-                chunk["candidates"] = json!([candidate]);
-                serde_json::from_value(chunk)
+                    })),
+                    "modelVersion": model,
+                    "responseId": id,
+                }))
             })
             .collect()
     }

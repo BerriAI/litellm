@@ -267,7 +267,7 @@ async fn generate_content_native_and_bridged_bill_like_chat() {
         *rig.stub_gemini.usage.lock().unwrap() = rig.stub.usage.clone();
 
         let native = run(&rig, generate("gem")).await.unwrap();
-        let native_cost = native.headers.response_cost.clone();
+        let native_cost = native.headers.response_cost;
         assert!(complete(native).candidates.is_some());
         let chatted = rig.call(super::rig::chat("chatg"), &[]).await.unwrap();
         assert!(native_cost.is_some());
@@ -555,7 +555,7 @@ async fn media_gate_covers_every_gemini_entry_point() {
 
             let mut streaming = body.clone();
             streaming["stream"] = json!(true);
-            let error = run(&rig, streaming).await.err().expect("refused");
+            let error = run(&rig, streaming).await.expect_err("refused");
             assert!(invalid(&error), "streamGenerateContent, {shape}: {error:?}");
 
             let error = counting
@@ -726,7 +726,7 @@ fn invocation_takes_model_and_stream_from_the_body_and_keeps_raw_fields() {
         Some(5)
     );
     assert_eq!(parsed.request.extra.get("futureField"), Some(&json!(1)));
-    let again = serde_json::to_value(&parsed_back(&body)).unwrap();
+    let again = serde_json::to_value(parsed_back(&body)).unwrap();
     assert_eq!(again["model"], "gem");
     assert_eq!(again["stream"], true);
     assert_eq!(
@@ -820,8 +820,7 @@ async fn repeated_keys_are_refused_at_every_entry_point() {
                     r#","contents":[{"parts":[{"text":"x"}]}]"#,
                 ))
                 .await
-                .err()
-                .expect("refused");
+                .expect_err("refused");
             assert!(invalid(&error), "generateContent, {shape}: {error:?}");
             let error = counting
                 .run_gemini(raw("gem", &member, ""))
