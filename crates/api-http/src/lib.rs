@@ -8,5 +8,6 @@ pub mod content_filter;
 pub mod error;
 pub mod inbound;
 pub mod inference;
+pub mod integrations;
 pub mod metrics;
 pub mod ops;

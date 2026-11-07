@@ -8232,7 +8232,7 @@ P3 已写入的正式 ADR（实现期回写（P3），计划 Task 45）：`adr_0
 | GET | `/health/readiness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名）|
 | OPTIONS | `/health/readiness` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P1，Task 25 已落地路由与用例，Task 26 装配后验收；新路径 `/health/live`、`/health/ready`，不保留旧路径别名）|
 | GET | `/health/readiness/details` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
-| GET | `/health/services` | `P/health_endpoints/_health_endpoints.py` |  | 未开始 |
+| GET | `/health/services` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P8，Task 18：新系统不提供旧路径，由 `POST /admin/v1/integrations/{id}/test` 取代，`/health/services` 返回 404）|
 | GET | `/health/shared-status` | `P/health_endpoints/_health_endpoints.py` |  | 实现中（P3，D34：返回 `{shared_health_enabled, redis_available, cooling_deployments}`，访问控制同 `/health/backlog`） |
 | POST | `/health/test_connection` | `P/health_endpoints/_health_endpoints.py` | ENT | 未开始 |
 | POST | `/lazy/warm/{name}` | `P/_lazy_features.py` |  | 未开始 |
