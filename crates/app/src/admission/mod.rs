@@ -984,7 +984,7 @@ where
                 Err(e) => return Err(refused(pending, e)),
             },
         };
-        Ok(self.into_ticket(pending, admitted, admit_effects))
+        Ok(self.ticket_from(pending, admitted, admit_effects))
     }
 
     /// Steps 3 and the checks before 5, up to the ledger write: every limit of the plan's scopes
@@ -1083,7 +1083,7 @@ where
     }
 
     /// The ticket of a request whose ledger write succeeded.
-    fn into_ticket(
+    fn ticket_from(
         &self,
         pending: Pending,
         ops: Vec<AdmittedOp>,
@@ -1194,7 +1194,7 @@ where
         admitted: Admitted,
         dispatched: Dispatched,
     ) -> Ticket {
-        let mut ticket = self.into_ticket(pending, admitted.ops, admitted.effects);
+        let mut ticket = self.ticket_from(pending, admitted.ops, admitted.effects);
         ticket.dispatched = ticket.ops.iter().map(|op| op.id).collect();
         ticket.lease = Some(dispatched.lease);
         ticket.keeper = Some(LeaseKeeper::spawn(
